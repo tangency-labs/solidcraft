@@ -1,10 +1,14 @@
-//! Option A Refined — Unified Single-Header Tree-Table Presenter + Responsive Inspector host.
+//! Unified Single-Header Tree-Table Presenter + Responsive Adaptive Toolbar & Inspector Host.
 //!
-//! Renders the 2-row header/action toolbar, leftmost `⋮⋮` drag handles, `│ / ├─ / └─` tree
-//! connector guides, first-class folder group rows (`Ungrouped`, `servo.`, nested `mounting.`,
-//! `pcb.`, `Enclosure`, empty `Thermal 0`), continuous vertical `Name | Expression` divider,
-//! full drag-and-drop (parameter reorder, parameter-to-group drop, group sibling reorder &
-//! reparenting), and framed sibling Right/Bottom contextual inspector.
+//! Features:
+//! - Streamlined single-row adaptive toolbar (`Favorites | Groups | Dimensions`, `+ New Group`,
+//!   unified intelligent search, consolidated `Import / Export ▾`, Inspector toggle, Overflow `…`).
+//! - Contextual right-aligned `+ Add Parameter` on every editable group header (including `Ungrouped`),
+//!   adapting cleanly across Wide / Medium / Narrow widths.
+//! - Collapsed-only group count pills with full group-statistics tooltips.
+//! - Hover/focus/reorder-mode `⋮⋮` drag handles without horizontal layout shift.
+//! - Crisp half-pixel snapped `│ / ├─ / └─` tree guides and continuous `Name | Expression` divider.
+//! - Interactive draggable vertical (Right) and horizontal (Bottom) table/inspector splitters.
 
 use std::collections::HashSet;
 
@@ -12,9 +16,9 @@ use serde_json::json;
 use solidcraft_theme::Tokens;
 
 use super::super::*;
-use super::layout::{self, DEFAULT_WIDTH, InspectorDock, TYPE_FILTER_WIDTH};
-use super::model::{FilterChip, Scope, tab};
-use super::{actions, import_flow, inspector, tags_ui};
+use super::layout::{self, DEFAULT_WIDTH, InspectorDock, LayoutTier};
+use super::model::{Scope, row_kind, tab};
+use super::{actions, import_flow, inspector, search_bar, tags_ui};
 
 /// Drag payload for reordering sibling user parameter groups or reparenting via drag-and-drop.
 #[derive(Clone, Debug)]
@@ -51,7 +55,8 @@ pub(in crate::params_dialog) fn bands<'a>(d: &ParamsDialog, sections: &Sections<
         return vec![NamedBand { depth: 0, key: "fav".into(), label: tr!("parameters.redesign.key").into(), rows: sections.favorites.clone() }];
     }
     let filtered = d.workbench.filtered(&d.filter);
-    let mut bands = named_bands(sections, &d.user_groups, filtered);
+    let draft_group = d.adding.then_some(d.new_group);
+    let mut bands = named_bands(sections, &d.user_groups, filtered, draft_group);
     bands.retain(|b| b.key != "fav");
     let dims: Vec<_> = sections.users.iter().copied().filter(|r| r.source != "user").collect();
     if let Some(first) = bands.first_mut() {
@@ -72,13 +77,14 @@ pub(in crate::params_dialog) fn bands<'a>(d: &ParamsDialog, sections: &Sections<
             }
         }
     }
+    let keep_ungrouped_for_draft = draft_group == Some(None);
     let mut closed = None;
     bands.retain(|b| {
         if closed.is_some_and(|depth| b.depth > depth) {
             return false;
         }
         closed = (d.bands.get(&b.key) == Some(&false)).then_some(b.depth);
-        !filtered || b.key != "user" || !b.rows.is_empty()
+        !filtered || b.key != "user" || !b.rows.is_empty() || keep_ungrouped_for_draft
     });
     bands
 }
@@ -207,55 +213,192 @@ pub(in crate::params_dialog) fn toolbar(app: &mut SolveApp, ui: &mut egui::Ui, d
 
 fn vertical_divider(ui: &mut egui::Ui) {
     let t = Tokens::get();
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(t.space_8, t.control_height), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(t.space_6, t.control_height), egui::Sense::hover());
     if ui.is_rect_visible(rect) {
-        let cx = rect.center().x;
+        let ppp = ui.ctx().pixels_per_point().max(0.5);
+        let cx = snap_half(rect.center().x, ppp);
         let top = rect.top() + t.space_4;
         let bottom = rect.bottom() - t.space_4;
         ui.painter().vline(cx, top..=bottom, egui::Stroke::new(1.0, t.border));
     }
 }
 
-fn filter_dropdown(ui: &mut egui::Ui, d: &mut ParamsDialog) {
-    let page = tab(d);
-    let chips = [
-        ("all", tr!("ui.all"), FilterChip::All),
-        ("formulas", tr!("parameters.sheet.formulas"), FilterChip::Formulas),
-        ("literals", tr!("parameters.sheet.values"), FilterChip::Literals),
-        ("text", tr!("ui.text"), FilterChip::Text),
-        ("unused", tr!("parameters.sheet.unused"), FilterChip::Unused),
-        ("errors", tr!("parameters.sheet.errors"), FilterChip::Errors),
-    ];
-    let mut label = String::new();
-    let mut items = Vec::new();
-    for (idx, (key, text, chip)) in chips.iter().enumerate() {
-        let count = d.workbench.index.chip_count(page, idx);
-        let text_with_count = format!("{text} ({count})");
-        let mut item = ui_kit::Item::action(&format!("chip:{key}"), &text_with_count, "");
-        item.checked = Some(d.workbench.chip == *chip);
-        item.radio = true;
-        if *chip == d.workbench.chip {
-            label = if *chip == FilterChip::All { format!("{}: {}", tr!("Type"), tr!("ui.all")) } else { text_with_count.clone() };
-        }
-        items.push(item);
+fn io_menu_items() -> Vec<ui_kit::Item> {
+    let mut import = ui_kit::Item::action("import", tr!("parameters.redesign.import"), "import_tray");
+    import.aliases.push("params:import".to_owned());
+    let mut export_json = ui_kit::Item::action("export_json", tr!("parameters.redesign.export_json"), "export_tray");
+    export_json.aliases.push("params:export_json".to_owned());
+    let mut export_flat = ui_kit::Item::action("export_flat_json", tr!("parameters.export.flat_json"), "export_tray");
+    export_flat.aliases.push("params:export_flat_json".to_owned());
+    let mut export_csv = ui_kit::Item::action("export_csv", tr!("parameters.redesign.export_csv"), "export_tray");
+    export_csv.aliases.push("params:export_csv".to_owned());
+    let mut export_struct_csv = ui_kit::Item::action("export_structured_csv", tr!("parameters.export.structured_csv"), "export_tray");
+    export_struct_csv.aliases.push("params:export_structured_csv".to_owned());
+    vec![import, export_json, export_flat, export_csv, export_struct_csv]
+}
+
+fn dispatch_io_pick(app: &mut SolveApp, id: &str) {
+    match id {
+        "import" => import_flow::start_import(app),
+        "export_json" => import_flow::start_export_json(app, None),
+        "export_flat_json" => import_flow::start_export_json(app, Some(false)),
+        "export_csv" => import_flow::start_export_csv(app, false),
+        "export_structured_csv" => import_flow::start_export_csv(app, true),
+        _ => {}
     }
-    let button_label = format!("{label} ▾");
-    let _names = solidcraft_ui_text::resolved_labels();
+}
+
+fn show_io_dropdown(app: &mut SolveApp, ui: &mut egui::Ui, labelled: bool) {
     let t = Tokens::get();
-    let btn = ui
-        .allocate_ui_with_layout(
-            egui::vec2(TYPE_FILTER_WIDTH, t.control_height),
-            egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
-            |ui| ui_kit::button(ui, &button_label, ui_kit::Button::Normal),
-        )
-        .inner;
-    crate::scenario::publish_target("params:wb:type_filter", btn.rect);
-    if let Some(pick) = ui_kit::Menu::button_items(&btn, &items)
-        && let Some((_, _, chip)) = chips.iter().find(|(key, ..)| pick.id.strip_prefix("chip:") == Some(*key))
-    {
-        d.workbench.chip = *chip;
-        d.reset_scroll = true;
+    let label = tr!("parameters.io.menu");
+    let btn = if labelled {
+        let text = format!("{label} ▾");
+        let _names = solidcraft_ui_text::resolved_labels();
+        ui_kit::icon_label_button(ui, &text, "import_tray", true, false)
+    } else {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(t.control_height + t.space_8, t.control_height), egui::Sense::hover());
+        let resp =
+            ui.interact(rect, ui.make_persistent_id("params_io_menu_btn"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        if ui.is_rect_visible(rect) {
+            let hot = resp.hovered() || ui_kit::Menu::response_is_open(&resp);
+            if hot {
+                ui.painter().rect_filled(rect, t.control_radius, t.hover);
+            }
+            let icon_rect = egui::Rect::from_center_size(egui::pos2(rect.left() + t.space_12, rect.center().y), egui::vec2(t.space_14, t.space_14));
+            ui_kit::icons::paint_ink(ui.painter(), icon_rect, "import_tray", if hot { t.form_ink } else { t.form_dim });
+            ui.painter().text(
+                egui::pos2(rect.right() - t.space_6, rect.center().y),
+                egui::Align2::CENTER_CENTER,
+                "▾",
+                egui::FontId::proportional(t.font_small),
+                if hot { t.form_ink } else { t.form_dim },
+            );
+        }
+        resp.backing_on_hover_text(label)
+    };
+    crate::scenario::publish_target("params:io:menu", btn.rect);
+    let items = io_menu_items();
+    let _names = solidcraft_ui_text::resolved_labels();
+    if let Some(pick) = ui_kit::Menu::button_items(&btn, &items) {
+        dispatch_io_pick(app, &pick.id);
     }
+}
+
+fn show_inspector_toggle(ui: &mut egui::Ui, d: &mut ParamsDialog, all: &[Row]) {
+    let t = Tokens::get();
+    let active = d.workbench.inspector_enabled;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(t.control_height, t.control_height), egui::Sense::hover());
+    if active && ui.is_rect_visible(rect) {
+        ui.painter().rect_filled(rect, t.control_radius, t.selected_bg);
+    }
+    let btn = ui_kit::icon_button_at(ui, rect, "list", tr!("parameters.inspector.toggle"));
+    crate::scenario::publish_target("params:wb:inspector_toggle", btn.rect);
+    if btn.clicked() {
+        d.workbench.inspector_enabled = !d.workbench.inspector_enabled;
+        layout::remember_inspector_pref(ui.ctx(), d.workbench.inspector_enabled);
+        if d.workbench.inspector_enabled && d.workbench.inspected.is_none() {
+            d.workbench.inspected =
+                d.redesign.selected.iter().next().cloned().or_else(|| all.iter().find(|r| redesign::named(r)).map(|r| r.name.clone()));
+            if let Some(name) = &d.workbench.inspected {
+                d.redesign.selected.insert(name.clone());
+            }
+        }
+    }
+}
+
+fn show_overflow_menu(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, all: &[Row], include_narrow_actions: bool) {
+    let more = ui_kit::compact_button(ui, "…", tr!("parameters.redesign.actions"), true, false);
+    crate::scenario::publish_target("params:header:actions", more.rect);
+    ui_kit::Container::new(ui.ctx(), ui_kit::Surface::Popup).menu(&more).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        if include_narrow_actions {
+            if tab(d) == 1 {
+                let create = ui_kit::button(ui, tr!("parameters.tree.new_group"), ui_kit::Button::Normal);
+                crate::scenario::publish_target("params:user-group:create", create.rect);
+                if create.clicked() {
+                    redesign::new_group(d);
+                    ui.close();
+                }
+            }
+            let io_btn = ui_kit::button(ui, format!("{} ▸", tr!("parameters.io.menu")), ui_kit::Button::Normal);
+            crate::scenario::publish_target("params:io:menu", io_btn.rect);
+            let items = io_menu_items();
+            let _names = solidcraft_ui_text::resolved_labels();
+            if let Some(pick) = ui_kit::Menu::button_items(&io_btn, &items) {
+                dispatch_io_pick(app, &pick.id);
+                ui.close();
+            }
+            ui_kit::divider(ui, "narrow_header_actions");
+        }
+        if tab(d) == 1 {
+            let reorder = ui_kit::checkbox(ui, tr!("parameters.tree.reorder_mode"), &mut d.workbench.reorder_mode);
+            crate::scenario::publish_target("params:reorder_mode", reorder.rect);
+            let expand = ui_kit::button(ui, tr!("parameters.tree.expand_all"), ui_kit::Button::Normal);
+            crate::scenario::publish_target("params:tree:expand_all", expand.rect);
+            if expand.clicked() {
+                actions::expand_all(d);
+                ui.close();
+            }
+            let collapse = ui_kit::button(ui, tr!("parameters.tree.collapse_all"), ui_kit::Button::Normal);
+            crate::scenario::publish_target("params:tree:collapse_all", collapse.rect);
+            if collapse.clicked() {
+                actions::collapse_all(d);
+                ui.close();
+            }
+            ui_kit::divider(ui, "tree_controls");
+        }
+        let select_all = ui_kit::button(ui, tr!("parameters.actions.select_visible"), ui_kit::Button::Normal);
+        crate::scenario::publish_target("params:actions:select_visible", select_all.rect);
+        if select_all.clicked() {
+            let visible = d.workbench.index.visible_rows(all);
+            let visible_sections = params::model::filtered_sections(&visible, d);
+            d.redesign.selected.clear();
+            if tab(d) == 2 {
+                for name in visible_dimension_names(app, d, &visible_sections) {
+                    d.redesign.selected.insert(name.to_owned());
+                }
+            } else {
+                for band in bands(d, &visible_sections) {
+                    if d.bands.get(&band.key) != Some(&false) {
+                        for r in band.rows {
+                            d.redesign.selected.insert(r.name.clone());
+                        }
+                    }
+                }
+            }
+            ui.close();
+        }
+        if !d.workbench.index.doc_tags().is_empty() || !d.workbench.tag_filters.is_empty() {
+            let manage_tags = ui_kit::button(ui, tr!("parameters.tags.manage"), ui_kit::Button::Normal);
+            crate::scenario::publish_target("params:tags:manage_menu", manage_tags.rect);
+            if manage_tags.clicked() {
+                d.workbench.manage_tags_open = true;
+                d.workbench.manage_tags_rename = None;
+                ui.close();
+            }
+        }
+        ui_kit::divider(ui, "view_prefs");
+        let ranges = ui_kit::checkbox(ui, tr!("parameters.redesign.cell_ranges"), &mut d.redesign.ranges);
+        crate::scenario::publish_target("params:cell_ranges", ranges.rect);
+        if ranges.changed() {
+            d.forget_grids(ui.ctx());
+        }
+        let show_comments = ui_kit::checkbox(ui, tr!("parameters.view.show_comments"), &mut d.workbench.show_comments_col);
+        crate::scenario::publish_target("params:show_comments", show_comments.rect);
+        group_checkbox(app, ui);
+        let restore = ui_kit::button(ui, tr!("parameters.view.restore_size"), ui_kit::Button::Normal);
+        crate::scenario::publish_target("params:view:restore_size", restore.rect);
+        if restore.clicked() {
+            d.workbench.restore_default_size = true;
+            ui.close();
+        }
+        if d.redesign.selected.len() >= 2 {
+            ui_kit::divider(ui, "bulk_naming");
+            let selected_rows: Vec<_> = all.iter().filter(|r| d.redesign.selected.contains(&r.name)).collect();
+            redesign::name_prefix(app, ui, d, &selected_rows);
+            ui_kit::divider(ui, "bulk_tags");
+            tags_ui::bulk_tag_controls(app, ui, d, &selected_rows);
+        }
+    });
 }
 
 fn header_row(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, all: &[Row], counts: &[usize; 3], selected: &mut usize) -> bool {
@@ -267,331 +410,99 @@ fn header_row(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, all: 
     ]);
     let t = Tokens::get();
     let avail = ui.available_width();
-    let narrow = avail < t.control_height * 21.0;
-    let has_tags = !d.workbench.index.doc_tags().is_empty() || !d.workbench.tag_filters.is_empty();
-    let actions = [
-        (tr!("parameters.redesign.export_json"), "export_tray", "json"),
-        (tr!("parameters.redesign.export_csv"), "export_tray", "csv"),
-        (tr!("parameters.redesign.import"), "import_tray", ""),
-    ];
+    let tier = layout::resolve_tier(avail, d.workbench.tier);
+    d.workbench.tier = Some(tier);
+    let narrow_tier = tier == LayoutTier::Narrow;
     let natural_page_width = pages.width(ui);
-    let icons_only = avail < 1140.0;
-    let labelled_width: f32 = actions.iter().map(|(label, icon, _)| ui_kit::icon_label_width(ui, label, Some(icon), false)).sum();
-    let actions_width = if icons_only { t.control_height * actions.len() as f32 } else { labelled_width };
-    let tags_w = if has_tags { 68.0 } else { 0.0 };
-    let search_target = if narrow { t.space_24 * 5.0 + t.space_10 } else { t.space_24 * 5.2 };
-    let extra_tools = t.control_height + t.form_close_size + TYPE_FILTER_WIDTH + tags_w + t.space_6 * 9.0;
-    let stacked = natural_page_width + search_target + actions_width + extra_tools > avail;
+    let show_new_group = tab(d) == 1 && !narrow_tier;
+    let new_group_labelled = avail >= 740.0;
+    let io_labelled = avail >= 1060.0;
+    let new_group_w = if !show_new_group {
+        0.0
+    } else if new_group_labelled {
+        ui_kit::icon_label_width(ui, tr!("parameters.tree.new_group"), Some("plus"), false) + t.space_8
+    } else {
+        t.control_height + t.space_6
+    };
+    let io_w = if narrow_tier {
+        0.0
+    } else if io_labelled {
+        let lbl = format!("{} ▾", tr!("parameters.io.menu"));
+        ui_kit::icon_label_width(ui, &lbl, Some("import_tray"), false) + t.space_6
+    } else {
+        t.control_height + t.space_12
+    };
+    let right_tools_w = io_w + t.control_height + t.form_close_size + t.space_6 * 4.0;
+    let inline_search_space = avail - natural_page_width - new_group_w - right_tools_w - t.space_12;
+    let split_search_row = narrow_tier || inline_search_space < 168.0;
 
     // Report a bounded header width so the dialog opens strictly at <= 880 pt (<= 900 pt ceiling).
     d.redesign.header_width = (DEFAULT_WIDTH - t.space_12 * 2.0 - t.space_16).max(t.form_card_width * 2.0);
 
-    let mut changed = false;
-    let mut pages = Some(pages);
-    if stacked && let Some(switch) = pages.take() {
-        changed = switch.show(ui, selected);
-    }
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = t.space_4;
-        if let Some(switch) = pages {
-            changed = ui.allocate_ui(egui::vec2(natural_page_width, t.control_height + t.space_2), |ui| switch.show(ui, selected)).inner;
-            vertical_divider(ui);
-        }
-        // Compatibility alias so existing tests clicking `params:view:named` reach Groups.
-        if let Some(groups_rect) = crate::scenario::rect_of("params:view:groups") {
-            crate::scenario::publish_target("params:view:named", groups_rect);
-        }
+    let changed = ui
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = t.space_4;
+            let page_w = natural_page_width.min((avail - t.control_height - t.form_close_size - t.space_16).max(160.0));
+            let changed = ui.allocate_ui(egui::vec2(page_w, t.control_height + t.space_2), |ui| pages.show(ui, selected)).inner;
+            if let Some(groups_rect) = crate::scenario::rect_of("params:view:groups") {
+                crate::scenario::publish_target("params:view:named", groups_rect);
+            }
 
-        let more = ui_kit::compact_button(ui, "…", tr!("parameters.redesign.actions"), true, false);
-        crate::scenario::publish_target("params:header:actions", more.rect);
-        ui_kit::Container::new(ui.ctx(), ui_kit::Surface::Popup).menu(&more).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(
-            |ui| {
-                let ranges = ui_kit::checkbox(ui, tr!("parameters.redesign.cell_ranges"), &mut d.redesign.ranges);
-                crate::scenario::publish_target("params:cell_ranges", ranges.rect);
-                if ranges.changed() {
-                    d.forget_grids(ui.ctx());
-                }
-                let show_comments = ui_kit::checkbox(ui, tr!("parameters.view.show_comments"), &mut d.workbench.show_comments_col);
-                crate::scenario::publish_target("params:show_comments", show_comments.rect);
-                group_checkbox(app, ui);
-                ui_kit::divider(ui, "header_extra");
-                if ui_kit::button(ui, tr!("parameters.export.flat_json"), ui_kit::Button::Normal).clicked() {
-                    import_flow::start_export_json(app, Some(false));
-                    ui.close();
-                }
-                if ui_kit::button(ui, tr!("parameters.export.structured_csv"), ui_kit::Button::Normal).clicked() {
-                    import_flow::start_export_csv(app, true);
-                    ui.close();
-                }
-                let manage_tags = ui_kit::button(ui, tr!("parameters.tags.manage"), ui_kit::Button::Normal);
-                crate::scenario::publish_target("params:tags:manage_menu", manage_tags.rect);
-                if manage_tags.clicked() {
-                    d.workbench.manage_tags_open = true;
-                    d.workbench.manage_tags_rename = None;
-                    ui.close();
-                }
-                let select_all = ui_kit::button(ui, tr!("parameters.actions.select_visible"), ui_kit::Button::Normal);
-                crate::scenario::publish_target("params:actions:select_visible", select_all.rect);
-                if select_all.clicked() {
-                    let visible = d.workbench.index.visible_rows(all);
-                    let visible_sections = params::model::filtered_sections(&visible, d);
-                    d.redesign.selected.clear();
-                    if tab(d) == 2 {
-                        for name in visible_dimension_names(app, d, &visible_sections) {
-                            d.redesign.selected.insert(name.to_owned());
-                        }
-                    } else {
-                        for band in bands(d, &visible_sections) {
-                            if d.bands.get(&band.key) != Some(&false) {
-                                for r in band.rows {
-                                    d.redesign.selected.insert(r.name.clone());
-                                }
-                            }
-                        }
-                    }
-                    ui.close();
-                }
-                if d.redesign.selected.len() >= 2 {
-                    ui_kit::divider(ui, "bulk_naming");
-                    let selected_rows: Vec<_> = all.iter().filter(|r| d.redesign.selected.contains(&r.name)).collect();
-                    redesign::name_prefix(app, ui, d, &selected_rows);
-                    ui_kit::divider(ui, "bulk_tags");
-                    tags_ui::bulk_tag_controls(app, ui, d, &selected_rows);
-                }
-            },
-        );
-
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = t.space_6;
-            // Right-to-left order gives crisp left-to-right alignment:
-            // [Search] [Type: All ▾] [Tags ▾] [Inspector] [Import] [Export CSV] [Export JSON]
-            for (label, icon, ext) in actions {
-                let response = if icons_only {
-                    let (rect, _) = ui.allocate_exact_size(egui::vec2(t.control_height, t.control_height), egui::Sense::hover());
-                    ui_kit::icon_button_at(ui, rect, icon, label)
+            if show_new_group {
+                vertical_divider(ui);
+                let create = if new_group_labelled {
+                    ui_kit::icon_label_button(ui, tr!("parameters.tree.new_group"), "plus", true, false)
                 } else {
-                    ui_kit::icon_label_button(ui, label, icon, true, false)
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(t.control_height, t.control_height), egui::Sense::hover());
+                    ui_kit::icon_button_at(ui, rect, "plus", tr!("parameters.tree.new_group"))
                 };
-                let key = if ext.is_empty() { "params:import".to_owned() } else { format!("params:export_{ext}") };
-                crate::scenario::publish_target(&key, response.rect);
-                let response = if icons_only { response } else { response.backing_on_hover_text(label) };
-                if response.clicked() {
-                    match ext {
-                        "" => import_flow::start_import(app),
-                        "json" => import_flow::start_export_json(app, None),
-                        _ => import_flow::start_export_csv(app, false),
-                    }
+                crate::scenario::publish_target("params:user-group:create", create.rect);
+                if create.clicked() {
+                    redesign::new_group(d);
                 }
             }
 
-            let insp_rect = ui.allocate_exact_size(egui::vec2(t.control_height, t.control_height), egui::Sense::hover()).0;
-            let insp_btn = ui_kit::icon_button_at(ui, insp_rect, "list", tr!("parameters.inspector.toggle"));
-            crate::scenario::publish_target("params:wb:inspector_toggle", insp_btn.rect);
-            if insp_btn.clicked() {
-                d.workbench.inspector_enabled = !d.workbench.inspector_enabled;
-                if d.workbench.inspector_enabled && d.workbench.inspected.is_none() {
-                    d.workbench.inspected = d.redesign.selected.iter().next().cloned();
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = t.space_4;
+                show_overflow_menu(app, ui, d, all, narrow_tier);
+                show_inspector_toggle(ui, d, all);
+                if !narrow_tier {
+                    show_io_dropdown(app, ui, io_labelled);
                 }
-            }
-
-            tags_ui::filter_dropdown(ui, d);
-            filter_dropdown(ui, d);
-
-            let search_w = search_target.min((ui.available_width() - t.space_6).max(t.space_24 * 2.0));
-            ui.allocate_ui(egui::vec2(search_w, t.control_height), |ui| {
-                let id = ui.make_persistent_id("parameter_filter");
-                let response = ui_kit::search_field(ui, id, &mut d.filter, tr!("parameters.sheet.search"));
-                if std::mem::take(&mut d.workbench.focus_search) {
-                    response.request_focus();
+                if !split_search_row {
+                    let search_w = (ui.available_width() - t.space_6).clamp(160.0, 420.0);
+                    search_bar::show(ui, d, search_w);
                 }
-                crate::scenario::publish_target("dialog:Filter", response.rect);
-                if response.changed() {
-                    d.reset_scroll = true;
-                }
-                let _ = response.backing_on_hover_text("g:servo   t:critical   fx:   lit:   text:   fav:   u:mm   unused:   err:");
             });
-        });
-        changed
-    })
-    .inner
-}
+            changed
+        })
+        .inner;
 
-/// Row 2 action toolbar matching the target Tree-Table header:
-/// `[+ New Group] [+ Add Parameter] | [Reorder] [Delete]` on left, `[…]` overflow on right.
-fn tree_action_bar(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, all: &[Row]) {
-    let t = Tokens::get();
-    let selected_users: Vec<&Row> = all.iter().filter(|r| d.redesign.selected.contains(&r.name) && r.source == "user").collect();
-    let single_user = if selected_users.len() == 1 {
-        selected_users.first().copied()
-    } else {
-        d.workbench.inspected.as_deref().and_then(|n| all.iter().find(|r| r.name == n && r.source == "user"))
-    };
-    let can_delete = !selected_users.is_empty() && selected_users.iter().all(|r| r.readers.is_empty());
-    let (prev, next, move_places) = if let Some(active) = single_user {
-        let can_move_order = d.sort == ui_kit::Sort::Listed && !is_text_param(active);
-        let group_peers: Vec<&Row> = if can_move_order {
-            all.iter().filter(|r| r.source == "user" && !is_text_param(r) && r.user_group == active.user_group).collect()
-        } else {
-            Vec::new()
-        };
-        let pos = group_peers.iter().position(|r| r.name == active.name);
-        let prev = pos.and_then(|i| i.checked_sub(1)).and_then(|i| group_peers.get(i)).map(|r| r.name.clone());
-        let next = pos.and_then(|i| group_peers.get(i + 1)).map(|r| r.name.clone());
-
-        let qualified = active.name.rsplit_once('.');
-        let leaf = qualified.map_or(active.name.as_str(), |(_, leaf)| leaf);
-        let mut places = Vec::new();
-        if let Some((cmd, params)) = move_param_command(d, active, None) {
-            let (label, icon) = if cmd == "parameters.rename" {
-                (tr!("parameters.hierarchy.to_named", name = leaf), "rename")
-            } else {
-                (tr!("parameters.sheet.ungrouped").to_owned(), "folder")
-            };
-            let mut item = ui_kit::Item::action("assign:none", &label, icon);
-            item.params = Some(params);
-            places.push(item);
-        }
-        for group in &d.user_groups {
-            let Some((cmd, params)) = move_param_command(d, active, Some(group.id)) else { continue };
-            let Some(path) = d.group_paths.get(&group.id) else { continue };
-            let (label, icon) = if cmd == "parameters.rename" { (format!("{path}.{leaf}"), "rename") } else { (path.clone(), "folder") };
-            let mut item = ui_kit::Item::action(&format!("assign:{}", group.id), &label, icon);
-            item.params = Some(params);
-            places.push(item);
-        }
-        (prev, next, places)
-    } else {
-        (None, None, Vec::new())
-    };
-    let can_reorder = single_user.is_some() && (prev.is_some() || next.is_some() || !move_places.is_empty());
-
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = t.space_6;
-        let create = ui_kit::icon_label_button(ui, tr!("parameters.tree.new_group"), "plus", true, false);
-        crate::scenario::publish_target("params:user-group:create", create.rect);
-        if create.clicked() {
-            redesign::new_group(d);
-        }
-
-        let add = ui_kit::icon_label_button(ui, tr!("parameters.tree.add_parameter"), "plus", true, false);
-        crate::scenario::publish_target("params:wb:add_scoped", add.rect);
-        if add.clicked() && redesign::finish_view_edit(app, ui.ctx(), d, all) {
-            let target = if let Scope::Group(id) = d.workbench.scope { Some(id) } else { None };
-            actions::quick_add(app, d, target);
-        }
-
-        vertical_divider(ui);
-
-        // Inline Reorder menu button (accessible non-drag alternative for reordering & moving).
-        let reorder_btn = ui_kit::icon_label_button(ui, tr!("parameters.tree.reorder"), "reorder", can_reorder, false);
-        crate::scenario::publish_target("params:tree:reorder", reorder_btn.rect);
-        if let Some(active) = single_user
-            && can_reorder
-        {
-            let mut items = vec![
-                ui_kit::Item::action("param_up", tr!("parameters.tree.move_up"), "reorder").on_if(prev.is_some()),
-                ui_kit::Item::action("param_down", tr!("parameters.tree.move_down"), "reorder").on_if(next.is_some()),
-            ];
-            if !move_places.is_empty() {
-                items.push(ui_kit::Item::submenu("assign", tr!("parameters.hierarchy.move"), "folder", move_places));
-            }
-            let _names = solidcraft_ui_text::resolved_labels();
-            if let Some(pick) = ui_kit::Menu::button_items(&reorder_btn, &items) {
-                match pick.id.as_str() {
-                    "param_up" => {
-                        if let Some(before) = prev {
-                            d.error = app.run("parameters.move", json!({"name": active.name, "before": before})).err();
-                        }
-                    }
-                    "param_down" => {
-                        if let Some(after) = next {
-                            d.error = app.run("parameters.move", json!({"name": active.name, "after": after})).err();
-                        }
-                    }
-                    id_str if id_str.starts_with("assign:") => {
-                        if let Some(params) = pick.params {
-                            let command = if params.get("new_name").is_some() { "parameters.rename" } else { "parameters.group.assign" };
-                            d.group_action = Some((command, params));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        let delete_btn = ui_kit::icon_label_button(ui, tr!("ui.delete"), "delete", can_delete, false);
-        crate::scenario::publish_target("params:tree:delete", delete_btn.rect);
-        if delete_btn.clicked() && can_delete {
-            let steps: Vec<(&str, serde_json::Value)> = selected_users.iter().map(|r| ("parameters.delete", json!({"name": r.name}))).collect();
-            d.error = app.run_as_one(&steps).err();
-            if d.error.is_none() {
-                d.redesign.selected.clear();
-                d.workbench.inspected = None;
-            }
-        }
-
-        // Active Focus Group breadcrumb chip (Option B drill-down without tab overflow).
-        if let Scope::Group(id) = d.workbench.scope {
-            let path = d.group_paths.get(&id).map_or("", String::as_str);
-            let _names = solidcraft_ui_text::resolved_labels();
-            let crumb = ui_kit::button(ui, format!("{path}. ×"), ui_kit::Button::Normal).backing_on_hover_text(tr!("parameters.tree.clear_focus"));
-            crate::scenario::publish_target("params:tree:focus_clear", crumb.rect);
-            if crumb.clicked() {
-                actions::select_scope(d, Scope::All);
-            }
-        }
-
-        // Far-right overflow `…` housing Expand all, Collapse all, Manage tags, Flat JSON export.
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let more = ui_kit::compact_button(ui, "…", tr!("parameters.redesign.actions"), true, false);
-            crate::scenario::publish_target("params:tree:more", more.rect);
-            let mut exp = ui_kit::Item::action("expand_all", tr!("parameters.tree.expand_all"), "list");
-            exp.aliases.push("params:tree:expand_all".to_owned());
-            let mut col = ui_kit::Item::action("collapse_all", tr!("parameters.tree.collapse_all"), "list");
-            col.aliases.push("params:tree:collapse_all".to_owned());
-            let items = [
-                exp,
-                col,
-                ui_kit::Item::action("manage_tags", tr!("parameters.tags.manage"), "filter"),
-                ui_kit::Item::action("export_flat", tr!("parameters.export.flat_json"), "export_tray"),
-                ui_kit::Item::action("export_csv_struct", tr!("parameters.export.structured_csv"), "export_tray"),
-            ];
-            let _names = solidcraft_ui_text::resolved_labels();
-            if let Some(pick) = ui_kit::Menu::button_items(&more, &items) {
-                match pick.id.as_str() {
-                    "expand_all" => actions::expand_all(d),
-                    "collapse_all" => actions::collapse_all(d),
-                    "manage_tags" => {
-                        d.workbench.manage_tags_open = true;
-                        d.workbench.manage_tags_rename = None;
-                    }
-                    "export_flat" => import_flow::start_export_json(app, Some(false)),
-                    "export_csv_struct" => import_flow::start_export_csv(app, true),
-                    _ => {}
-                }
-            }
-        });
-    });
+    if split_search_row {
+        search_bar::show(ui, d, ui.available_width());
+    }
+    changed
 }
 
 pub(in crate::params_dialog) fn body(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, sections: &Sections<'_>, floor: f32, all: &[Row]) {
     let t = Tokens::get();
-    let group_view = tab(d) == 1;
-    if group_view {
-        tree_action_bar(app, ui, d, all);
-    }
-    tags_ui::active_filter_strip(ui, d);
+    search_bar::active_filter_strip(ui, d);
 
     let filtered = d.workbench.filtered(&d.filter);
     if tab(d) == 1 {
         if filtered && d.workbench.unfiltered.is_none() {
             d.workbench.unfiltered = Some(d.bands.clone());
+            d.workbench.pre_filter_scroll = Some(d.workbench.last_scroll_y);
             d.bands.insert("user".to_owned(), true);
             for group in &d.user_groups {
                 d.bands.insert(format!("user-group:{}", group.id), true);
             }
         } else if !filtered && let Some(previous) = d.workbench.unfiltered.take() {
             d.bands = previous;
+            if let Some(prev_y) = d.workbench.pre_filter_scroll.take() {
+                d.workbench.restore_scroll_y = Some(prev_y);
+                d.reset_scroll = false;
+            }
         }
     }
 
@@ -612,22 +523,40 @@ pub(in crate::params_dialog) fn body(app: &mut SolveApp, ui: &mut egui::Ui, d: &
         }
     }
 
+    let avail_w = (ui.available_width().min((ui.clip_rect().right() - ui.cursor().left() - t.space_12).max(240.0)) - 2.0).max(240.0);
+    let avail_h = ui.clip_rect().bottom() - ui.cursor().top() - t.space_12;
+    let tier = layout::resolve_tier(avail_w, d.workbench.tier);
+    d.workbench.tier = Some(tier);
+
+    // Narrow layout defaults to a collapsed inspector on first open unless user explicitly enabled it.
+    if !d.workbench.inspector_initialized {
+        d.workbench.inspector_initialized = true;
+        if let Some(pref) = layout::remembered_inspector_pref(ui.ctx()) {
+            d.workbench.inspector_enabled = pref;
+        } else if tier == LayoutTier::Narrow {
+            d.workbench.inspector_enabled = false;
+        }
+    }
+
     let inspected = d
         .workbench
         .inspected
         .as_ref()
         .filter(|_| d.workbench.inspector_enabled && d.redesign.compact.is_none() && !d.redesign.ranges)
         .and_then(|n| all.iter().find(|r| r.name == *n));
-    let avail_w = (ui.available_width().min((ui.clip_rect().right() - ui.cursor().left() - t.space_12).max(240.0)) - 2.0).max(240.0);
-    let avail_h = ui.clip_rect().bottom() - ui.cursor().top() - t.space_12;
-    let plan = layout::compute_layout(avail_w, avail_h, inspected.is_some());
+
+    let custom_right = layout::persisted_right_width(ui.ctx());
+    let custom_bottom = layout::persisted_bottom_height(ui.ctx());
+    let plan = layout::compute_layout(avail_w, avail_h, inspected.is_some(), d.workbench.tier, custom_right, custom_bottom);
+    d.workbench.tier = Some(plan.tier);
     d.workbench.dock = plan.dock;
 
     match plan.dock {
         InspectorDock::Right => {
             ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = t.space_8;
+                ui.spacing_mut().item_spacing.x = 0.0;
                 show_table_pane(app, ui, d, sections, floor, all, egui::vec2(plan.table_width, plan.table_height));
+                layout::vertical_splitter(ui, plan.table_height, plan.inspector_width, avail_w);
                 if let Some(row) = inspected {
                     inspector::show(app, ui, d, row, all, InspectorDock::Right, egui::vec2(plan.inspector_width, plan.inspector_height));
                 }
@@ -635,7 +564,7 @@ pub(in crate::params_dialog) fn body(app: &mut SolveApp, ui: &mut egui::Ui, d: &
         }
         InspectorDock::Bottom => {
             show_table_pane(app, ui, d, sections, floor, all, egui::vec2(plan.table_width, plan.table_height));
-            ui.add_space(t.space_6);
+            layout::horizontal_splitter(ui, plan.table_width, plan.inspector_height, avail_h);
             if let Some(row) = inspected {
                 inspector::show(app, ui, d, row, all, InspectorDock::Bottom, egui::vec2(plan.inspector_width, plan.inspector_height));
             }
@@ -661,11 +590,18 @@ fn show_table_pane(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, 
             .max_height(size.y)
             .min_scrolled_height(0.0)
             .auto_shrink([false, false]);
-        let scroll = if d.reset_scroll { scroll.vertical_scroll_offset(0.0) } else { scroll };
+        let scroll = if let Some(y) = d.workbench.restore_scroll_y.take() {
+            scroll.vertical_scroll_offset(y)
+        } else if d.reset_scroll {
+            scroll.vertical_scroll_offset(0.0)
+        } else {
+            scroll
+        };
         let output = scroll.show(ui, |ui| {
             ui.set_max_width(size.x);
             table(app, ui, d, sections, floor, all);
         });
+        d.workbench.last_scroll_y = output.state.clamped_offset().y;
         crate::scenario::publish_rect("params:wb:sheet", output.inner_rect);
     });
 }
@@ -720,31 +656,34 @@ pub(in crate::params_dialog) fn paint_row_tree_lines(ui: &egui::Ui, rect: egui::
 }
 
 /// Paint the continuous full-height vertical divider separating the left Tree/`Name` pane from
-/// the right Data columns (`Expression | Value | Unit | Used by | …`) across header, groups,
-/// and parameter rows.
-pub(in crate::params_dialog) fn paint_name_expr_divider(ui: &egui::Ui) {
-    let Some(viewport) = crate::scenario::rect_of("dialog:table:parameters:viewport") else { return };
+/// the right Data columns (`Expression | Value | Unit | Used by | …`), strictly bounded inside
+/// the actual drawn table card rect (`table_rect`).
+pub(in crate::params_dialog) fn paint_name_expr_divider(ui: &egui::Ui, table_rect: egui::Rect) {
     let Some(expr_col) = crate::scenario::rect_of("dialog:column:parameters:Expression") else { return };
     let t = Tokens::get();
-    let ppp = ui.ctx().pixels_per_point().max(0.5);
-    let divider_x = snap_half(expr_col.left() - t.space_4, ppp);
-    if divider_x <= viewport.left() + 8.0 || divider_x >= viewport.right() - 8.0 {
+    // `ui_kit::table_custom` wraps its `CardSurface` in `outer_margin(t.space_12)`; shrink to the
+    // drawn card bounds so the vertical divider never overhangs past the rounded table border.
+    let bounds = table_rect.shrink(t.space_12).intersect(ui.clip_rect());
+    if !bounds.is_positive() {
         return;
     }
-    let top = viewport.top();
-    let bottom = viewport.bottom();
+    let ppp = ui.ctx().pixels_per_point().max(0.5);
+    let divider_x = snap_half(expr_col.left() - t.space_4, ppp);
+    if divider_x <= bounds.left() + 8.0 || divider_x >= bounds.right() - 8.0 {
+        return;
+    }
+    let top = (bounds.top() + 1.0).min(bounds.bottom());
+    let bottom = (bounds.bottom() - 1.0).max(top);
     let stroke = egui::Stroke::new(1.0, t.form_dim.gamma_multiply(0.45));
-    ui.painter().with_clip_rect(ui.clip_rect().intersect(viewport)).vline(divider_x, top..=bottom, stroke);
+    ui.painter().with_clip_rect(bounds).vline(divider_x, top..=bottom, stroke);
 }
 
 /// Open the inline blank draft row under `group` (`None` for Ungrouped), refusing cleanly and
 /// auto-expanding collapsed draft ancestors if an unfinished draft exists in another group.
-fn begin_inline_add_in_group(app: &mut SolveApp, d: &mut ParamsDialog, group: Option<u64>) {
+pub(in crate::params_dialog) fn begin_inline_add_in_group(app: &mut SolveApp, d: &mut ParamsDialog, group: Option<u64>) {
     let missing = d.new_group.is_some_and(|id| app.session.doc.user_parameter_groups.group(id).is_err());
     if d.adding && d.new_group != group && !missing && has_draft(d) {
-        d.filter.clear();
-        d.workbench.chip = FilterChip::All;
-        d.workbench.tag_filters.clear();
+        d.workbench.clear_filters(&mut d.filter);
         if let Some(previous) = d.workbench.unfiltered.take() {
             d.bands = previous;
         }
@@ -783,8 +722,98 @@ fn handle_parameter_drop_on_group(ui: &egui::Ui, d: &mut ParamsDialog, response:
     }
 }
 
-/// Draw the `Ungrouped` folder row using `table.tree_group` so it matches user groups as a
-/// first-class tree node (`[⋮⋮] [▾] [📁] Ungrouped [count]`) with drop-to-ungroup and inline `+`.
+/// Adaptive presentation of the right-aligned contextual `+ Add Parameter` action on group headers.
+#[derive(Clone, Copy)]
+enum HeaderAddStyle {
+    Full,
+    Compact,
+    IconOnly,
+}
+
+fn header_add_style(avail_w: f32) -> HeaderAddStyle {
+    if avail_w >= 560.0 {
+        HeaderAddStyle::Full
+    } else if avail_w >= 430.0 {
+        HeaderAddStyle::Compact
+    } else {
+        HeaderAddStyle::IconOnly
+    }
+}
+
+fn header_add_button_width(ui: &egui::Ui, style: HeaderAddStyle) -> f32 {
+    let t = Tokens::get();
+    match style {
+        HeaderAddStyle::Full => {
+            let label = tr!("parameters.tree.add_parameter");
+            let text_w = ui.painter().layout_no_wrap(label.to_owned(), egui::FontId::proportional(t.font_small), t.form_dim).size().x;
+            text_w + t.space_12 + t.space_16 + t.space_4
+        }
+        HeaderAddStyle::Compact => {
+            let label = tr!("parameters.tree.add_short");
+            let text_w = ui.painter().layout_no_wrap(label.to_owned(), egui::FontId::proportional(t.font_small), t.form_dim).size().x;
+            text_w + t.space_12 + t.space_16 + t.space_4
+        }
+        HeaderAddStyle::IconOnly => (t.control_height - t.space_4).max(20.0),
+    }
+}
+
+fn draw_header_add_button(ui: &mut egui::Ui, style: HeaderAddStyle, width: f32, salt: &str) -> egui::Response {
+    let t = Tokens::get();
+    let h = (t.control_height - t.space_4).max(20.0);
+    let tip = tr!("parameters.tree.add_in_group");
+    match style {
+        HeaderAddStyle::IconOnly => {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(h, h), egui::Sense::hover());
+            ui_kit::icon_button_at(ui, rect, "plus", tip)
+        }
+        HeaderAddStyle::Full | HeaderAddStyle::Compact => {
+            let label = match style {
+                HeaderAddStyle::Full => tr!("parameters.tree.add_parameter"),
+                HeaderAddStyle::Compact => tr!("parameters.tree.add_short"),
+                HeaderAddStyle::IconOnly => "",
+            };
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(width, h), egui::Sense::hover());
+            let resp = ui
+                .interact(rect, ui.make_persistent_id(("group_add_btn", salt)), egui::Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if ui.is_rect_visible(rect) {
+                let hot = resp.hovered() || resp.has_focus();
+                if hot {
+                    ui.painter().rect_filled(rect, t.control_radius, t.hover);
+                }
+                let ink = if hot { t.form_ink } else { t.form_dim };
+                let icon_rect =
+                    egui::Rect::from_center_size(egui::pos2(rect.left() + t.space_10, rect.center().y), egui::vec2(t.space_12, t.space_12));
+                ui_kit::icons::paint_ink(ui.painter(), icon_rect, "plus", ink);
+                let galley = ui.painter().layout_no_wrap(label.to_owned(), egui::FontId::proportional(t.font_small), ink);
+                let half_h = galley.rect.height() * 0.5;
+                let text_pos = egui::pos2(icon_rect.right() + t.space_4, rect.center().y - half_h);
+                ui.painter().with_clip_rect(ui.clip_rect().intersect(rect)).galley(text_pos, galley, ink);
+                if resp.has_focus() {
+                    ui.painter().rect_stroke(rect, t.control_radius, egui::Stroke::new(1.5, t.form_primary), egui::StrokeKind::Inside);
+                }
+            }
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
+            resp.backing_on_hover_text(tip)
+        }
+    }
+}
+
+fn group_stats_tooltip(title: &str, rows: &[&Row], subgroup_count: usize) -> String {
+    let count = rows.len();
+    let formulas = rows.iter().filter(|r| matches!(row_kind(r), super::model::RowKind::Formula | super::model::RowKind::TextFormula)).count();
+    let mut parts = vec![title.to_owned(), format!("{count} {}", tr!("parameters.sheet.all").to_lowercase())];
+    if formulas > 0 {
+        parts.push(format!("{formulas} {}", tr!("parameters.sheet.formulas").to_lowercase()));
+    }
+    if subgroup_count > 0 {
+        parts.push(format!("{subgroup_count} {}", tr!("parameters.sheet.groups").to_lowercase()));
+    }
+    parts.join(" · ")
+}
+
+/// Draw the `Ungrouped` folder row using `table.tree_group` with collapsed-only count pill,
+/// group-stats tooltip, drop-to-ungroup, and right-aligned `+ Add Parameter`.
 pub(in crate::params_dialog) fn draw_ungrouped_band(
     app: &mut SolveApp,
     ui: &mut egui::Ui,
@@ -796,8 +825,10 @@ pub(in crate::params_dialog) fn draw_ungrouped_band(
     let t = Tokens::get();
     let mut open = *d.bands.entry("user".to_owned()).or_insert(true);
     let mut add_clicked = false;
-    let btn_side = (t.control_height - t.space_4).max(20.0);
-    let trail_w = btn_side + t.space_4;
+    let style = header_add_style(ui.available_width());
+    let add_w = header_add_button_width(ui, style);
+    let trail_w = add_w + t.space_4;
+    let tip = group_stats_tooltip(label, rows, 0);
 
     let response = table.tree_group(
         ui,
@@ -805,17 +836,17 @@ pub(in crate::params_dialog) fn draw_ungrouped_band(
             key: "user",
             label,
             count: rows.len(),
+            show_count: !open,
             depth: 0,
             icon: "folder",
             colour_bar: None,
             preserve_case: true,
             trailing_width: trail_w,
-            tip: None,
+            tip: Some(&tip),
         },
         &mut open,
         |ui| {
-            let (add_rect, _) = ui.allocate_exact_size(egui::vec2(btn_side, btn_side), egui::Sense::hover());
-            let add_btn = ui_kit::icon_button_at(ui, add_rect, "plus", tr!("parameters.tree.add_in_group"));
+            let add_btn = draw_header_add_button(ui, style, add_w, "user");
             crate::scenario::publish_target("dialog:table:user:add", add_btn.rect);
             crate::scenario::publish_target("dialog:table:parameters:add", add_btn.rect);
             if add_btn.clicked() {
@@ -824,11 +855,6 @@ pub(in crate::params_dialog) fn draw_ungrouped_band(
         },
     );
     d.bands.insert("user".to_owned(), open);
-
-    // Subtle `⋮⋮` gutter alignment matching user group rows.
-    let ppp = ui.ctx().pixels_per_point().max(0.5);
-    let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(response.rect));
-    paint_drag_grip(&painter, response.rect, ppp, t.text_dim.gamma_multiply(0.55));
 
     // Allow dropping any dragged parameter onto `Ungrouped` to unassign its group.
     handle_parameter_drop_on_group(ui, d, &response, None);
@@ -840,9 +866,10 @@ pub(in crate::params_dialog) fn draw_ungrouped_band(
     (response, open)
 }
 
-/// Draw a user group folder band inside `ui_kit::Table` using `tree_group`, with `⋮⋮` drag grip,
-/// folder icon, rounded pill count, inline `+` and `…` buttons, context menu, parameter drop
-/// highlight, sibling drag-to-reorder (`parameters.group.reorder`), and drag-to-reparent.
+/// Draw a user group folder band inside `ui_kit::Table` using `tree_group`, with hover/focus/
+/// reorder-mode `⋮⋮` drag grip, folder icon, collapsed-only count pill, stats tooltip,
+/// right-aligned `+ Add Parameter` and `…` buttons, context menu, parameter drop highlight,
+/// sibling drag-to-reorder (`parameters.group.reorder`), and drag-to-reparent.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::params_dialog) fn draw_user_group_band(
     app: &mut SolveApp,
@@ -859,12 +886,16 @@ pub(in crate::params_dialog) fn draw_user_group_band(
     let group_meta = d.user_groups.iter().find(|g| g.id == id).cloned();
     let is_namespace = group_meta.as_ref().is_some_and(|g| g.namespace);
     let parent_id = group_meta.as_ref().and_then(|g| g.parent);
-    let tip = d.group_paths.get(&id).cloned();
+    let subgroup_count = d.user_groups.iter().filter(|g| g.parent == Some(id)).count();
+    let path_title = d.group_paths.get(&id).map_or(label, String::as_str);
+    let tip = group_stats_tooltip(path_title, rows, subgroup_count);
     let mut open = *d.bands.entry(salt.to_owned()).or_insert(true);
     let mut quick_add_clicked = false;
     let mut menu_btn_response: Option<egui::Response> = None;
     let btn_side = (t.control_height - t.space_4).max(20.0);
-    let trail_w = btn_side * 2.0 + t.space_8;
+    let style = header_add_style(ui.available_width());
+    let add_w = header_add_button_width(ui, style);
+    let trail_w = btn_side + add_w + t.space_8;
 
     let response = table.tree_group(
         ui,
@@ -872,12 +903,13 @@ pub(in crate::params_dialog) fn draw_user_group_band(
             key: salt,
             label,
             count: rows.len(),
+            show_count: !open,
             depth: meta.depth,
             icon: "folder",
             colour_bar: None,
             preserve_case: true,
             trailing_width: trail_w,
-            tip: tip.as_deref(),
+            tip: Some(&tip),
         },
         &mut open,
         |ui| {
@@ -885,8 +917,7 @@ pub(in crate::params_dialog) fn draw_user_group_band(
             crate::scenario::publish_target(&format!("params:group:menu:{id}"), more.rect);
             menu_btn_response = Some(more);
 
-            let (add_rect, _) = ui.allocate_exact_size(egui::vec2(btn_side, btn_side), egui::Sense::hover());
-            let add_btn = ui_kit::icon_button_at(ui, add_rect, "plus", tr!("parameters.tree.add_in_group"));
+            let add_btn = draw_header_add_button(ui, style, add_w, salt);
             crate::scenario::publish_target(&format!("params:group:quick_add:{id}"), add_btn.rect);
             crate::scenario::publish_target(&format!("dialog:table:user-group:{id}:add"), add_btn.rect);
             if add_btn.clicked() {
@@ -897,11 +928,15 @@ pub(in crate::params_dialog) fn draw_user_group_band(
     d.bands.insert(salt.to_owned(), open);
     crate::scenario::publish_handle(&format!("params:user-group:{id}"), response.rect.center());
 
-    // Paint the leftmost 6-dot `⋮⋮` drag grip on every group row + continuation trunk for nested sibling groups.
+    // Reveal the leftmost 6-dot `⋮⋮` drag grip ONLY on hover, focus, active group drag, or Reorder mode.
     let ppp = ui.ctx().pixels_per_point().max(0.5);
     let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(response.rect));
-    let grip_color = if response.hovered() { t.form_ink } else { t.text_dim };
-    paint_drag_grip(&painter, response.rect, ppp, grip_color);
+    let show_grip =
+        response.hovered() || response.has_focus() || d.workbench.reorder_mode || egui::DragAndDrop::has_payload_of_type::<GroupDrag>(ui.ctx());
+    if show_grip {
+        let grip_color = if response.hovered() || response.has_focus() { t.form_ink } else { t.text_dim };
+        paint_drag_grip(&painter, response.rect, ppp, grip_color);
+    }
     if meta.depth > 0 && meta.ancestor_continuing.get(meta.depth - 1) == Some(&true) {
         let left = response.rect.left();
         let bottom = response.rect.bottom();
@@ -910,10 +945,10 @@ pub(in crate::params_dialog) fn draw_user_group_band(
         painter.vline(gx, cy..=bottom, egui::Stroke::new(1.25, t.form_dim.gamma_multiply(0.55)));
     }
 
-    // Allow dropping any dragged parameter onto this group header (`parameters.group.assign`).
+    // Allow dropping any dragged parameter onto this group header (`parameters.group.assign` / atomic rename).
     handle_parameter_drop_on_group(ui, d, &response, Some(id));
 
-    // Group drag-to-reorder (top/bottom 25% of sibling) and drag-to-reparent (middle 50% of compatible group).
+    // Group drag-to-reorder (top/bottom 28% of sibling) and drag-to-reparent (middle of compatible group).
     let siblings: Vec<u64> = d.user_groups.iter().filter(|g| g.parent == parent_id).map(|g| g.id).collect();
     if let Some(meta_group) = &group_meta {
         if response.drag_started_by(egui::PointerButton::Primary) {

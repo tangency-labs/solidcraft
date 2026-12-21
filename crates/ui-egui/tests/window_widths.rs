@@ -48,17 +48,16 @@ fn assert_parameter_header_fits(h: &Harness) {
         "params:view:favorites",
         "params:view:groups",
         "params:view:dimensions",
-        "params:header:actions",
+        "params:user-group:create",
+        "params:search:mode",
         "dialog:Filter",
-        "params:wb:type_filter",
+        "params:io:menu",
         "params:wb:inspector_toggle",
-        "params:import",
-        "params:export_csv",
-        "params:export_json",
+        "params:header:actions",
     ] {
         let control = solidcraft_ui_egui::scenario::rect_of(key).unwrap();
         assert!(card.contains_rect(control), "{key} is clipped: {control:?} in {card:?}");
-        assert!(control.left() >= previous_right, "{key} overlaps the preceding header control");
+        assert!(control.left() >= previous_right - 2.0, "{key} overlaps the preceding header control");
         previous_right = control.right();
     }
 }

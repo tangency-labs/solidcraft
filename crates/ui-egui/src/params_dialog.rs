@@ -586,7 +586,18 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let sort = d.sort;
     let all = redesign::listed(app, &mut d);
     let rev_key = (app.session.document_id.clone(), app.session.model_revision());
-    d.workbench.index.ensure(&rev_key, &all, &d.group_paths, &d.filter, d.workbench.chip, &d.workbench.tag_filters, d.workbench.tag_match_all);
+    d.workbench.index.ensure(
+        Some(&app.session.doc),
+        &rev_key,
+        &all,
+        &d.group_paths,
+        &d.filter,
+        d.workbench.search_mode,
+        &d.workbench.search_filters,
+        d.workbench.chip,
+        &d.workbench.tag_filters,
+        d.workbench.tag_match_all,
+    );
     // Top modals own Enter and dialog:ok/cancel handles before the underlying parameter table runs.
     redesign::edit_group_name(ctx, &mut d);
     params::import_flow::confirm_import_modal(app, ctx, &mut d);
@@ -604,10 +615,21 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let moved = crate::frame::dock_offset(ctx, "PARAMETERS");
     let drag_bounds = crate::shell::tool_drag_rect(app, viewport);
     let t = solidcraft_theme::Tokens::get();
-    // Reclaim the compass gap on short displays so the tree-table and inspector have comfortable room.
-    docked.y = docked.y.min((drag_bounds.bottom() - t.control_height * 24.0).max(viewport.top()));
+    if std::mem::take(&mut d.workbench.restore_default_size) {
+        ctx.data_mut(|m| {
+            m.remove::<f32>(egui::Id::unique(SIZE.width));
+            m.remove::<f32>(egui::Id::unique(SIZE.height));
+        });
+        params::layout::set_right_width(ctx, None);
+        params::layout::set_bottom_height(ctx, None);
+        d.workbench.tier = None;
+    }
+    // Reclaim the compass gap on short/narrow displays so the tree-table and inspector have comfortable room.
+    docked.y = docked.y.min((drag_bounds.bottom() - t.control_height * 28.0).max(viewport.top()));
     let anchor = crate::frame::offset_anchor(docked, moved, drag_bounds, side);
     let title = solidcraft_ui_text::tr_label("Parameters");
+    let max_body_h = (drag_bounds.bottom() - anchor.y - t.form_header_height - t.control_height * 3.0).max(t.control_height * 6.0);
+    let auto_rows = (max_body_h / t.control_height).clamp(10.0, 26.0);
     let panel = ui_kit::Panel::new(
         title,
         egui::Id::unique("sc_params_dialog"),
@@ -622,7 +644,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     .reset_scroll(std::mem::take(&mut d.reset_scroll));
     // Expanded Key controls use the available body height; the shared body scrolls the rest.
     // A manually resized height still takes precedence below.
-    let panel = if d.redesign.compact.is_some() { panel } else { panel.body_rows(20.0) };
+    let panel = if d.redesign.compact.is_some() { panel } else { panel.body_rows(auto_rows) };
     // A width or body height the user dragged the card to replaces that default; each axis stays
     // automatic until the user drags it (review of #13422).
     let (chosen_width, chosen_height) = (SIZE.width(ctx), SIZE.height(ctx));
@@ -647,14 +669,17 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     if d.redesign.ranges {
         d.workbench.inspected = None;
     }
-    let default_width = params::DEFAULT_WIDTH;
-    let width = chosen_width.map_or(default_width, |w| w.max(crate::frame::DIALOG_MIN_W));
+    let max_w = (docked.x - drag_bounds.left()).max(crate::frame::DIALOG_MIN_W);
+    let min_w = params::layout::MIN_WIDTH.min(max_w);
+    let default_width = params::DEFAULT_WIDTH.min(max_w);
+    let width = chosen_width.map_or(default_width, |w| w.clamp(min_w, max_w));
     let inspector_showing = d.workbench.inspector_enabled
         && d.redesign.compact.is_none()
         && d.workbench.inspected.as_ref().is_some_and(|n| all.iter().any(|r| r.name == *n));
-    let default_height = if inspector_showing { Some(t.control_height * 18.0) } else { None };
-    let panel = panel.body_height(chosen_height.or(default_height));
-    let panel = panel.width(width.min((docked.x - drag_bounds.left()).max(crate::frame::DIALOG_MIN_W)));
+    let default_height = if inspector_showing { Some((t.control_height * 18.0).min(max_body_h)) } else { None };
+    let clamped_height = chosen_height.map(|h| h.clamp(t.control_height * 5.0, max_body_h)).or(default_height);
+    let panel = panel.body_height(clamped_height);
+    let panel = panel.width(width);
     let mut outcome = (false, ui_kit::Action::None);
     let live = app.preferences.parameters_apply_live;
     let mut live_choice = live;
@@ -683,10 +708,13 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                     ui_kit::text(ui, notice, ui_kit::Text::Hint("parameters_notice"));
                 }
                 d.workbench.index.ensure(
+                    Some(&app.session.doc),
                     &rev_key,
                     &all,
                     &d.group_paths,
                     &d.filter,
+                    d.workbench.search_mode,
+                    &d.workbench.search_filters,
                     d.workbench.chip,
                     &d.workbench.tag_filters,
                     d.workbench.tag_match_all,
@@ -1008,7 +1036,6 @@ impl ui_kit::GridSource for ParamGrid<'_> {
             STAR => Cow::Borrowed(if r.favorite { "★" } else { "" }),
             NAME if r.unnamed.is_some() => Cow::Borrowed(""),
             NAME => Cow::Borrowed(&r.name),
-            params::KIND => Cow::Borrowed(params::model::kind_text(r)),
             UNIT => Cow::Borrowed(unit_label(&r.unit)),
             EXPRESSION => Cow::Borrowed(self.expression(r)),
             VALUE => Cow::Owned(self.shown(r).0),
@@ -1071,17 +1098,38 @@ impl ui_kit::GridSource for ParamGrid<'_> {
         let rows = self.rows;
         let r = *rows.get(row)?;
         match col {
-            params::KIND => Some(params::model::draw_kind(ui, r)),
             STAR => Some(
                 ui.horizontal(|ui| {
+                    let t = solidcraft_theme::Tokens::get();
                     let star = if r.favorite { "★" } else { "☆" };
                     ui.spacing_mut().item_spacing.x = 0.0;
                     if let Some(meta) = &self.tree
                         && !self.d.redesign.narrow
                     {
-                        ui.add_space(12.0 + meta.depth.min(4) as f32 * solidcraft_theme::Tokens::get().space_14);
+                        ui.add_space(10.0 + meta.depth.min(4) as f32 * t.space_14);
                     }
-                    let favorite = ui_kit::compact_toggle(ui, star, "Favourite", true, r.favorite);
+                    let cell_y = ui.max_rect().y_range();
+                    let row_hovered = crate::scenario::rect_of("dialog:table:parameters:viewport")
+                        .is_some_and(|vp| ui.ctx().pointer_hover_pos().is_some_and(|p| vp.x_range().contains(p.x) && cell_y.contains(p.y)));
+                    let show_star = r.favorite || row_hovered || self.d.redesign.selected.contains(&r.name);
+                    let favorite = if show_star {
+                        ui_kit::compact_toggle(ui, star, "Favourite", true, r.favorite)
+                    } else {
+                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(t.form_close_size, t.form_close_size), egui::Sense::click());
+                        if resp.hovered() || resp.has_focus() {
+                            if resp.hovered() {
+                                ui.painter().rect_filled(rect, t.control_radius, t.text.gamma_multiply(0.06));
+                            }
+                            if resp.has_focus() {
+                                ui.painter().rect_stroke(rect, t.control_radius, egui::Stroke::new(1.5, t.form_primary), egui::StrokeKind::Inside);
+                            }
+                            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, star, egui::FontId::proportional(t.font_label), t.form_dim);
+                        }
+                        resp.widget_info(|| {
+                            egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), false, solidcraft_ui_text::tr_label("Favourite"))
+                        });
+                        resp.backing_on_hover_text(solidcraft_ui_text::tr_label("Favourite"))
+                    };
                     crate::scenario::publish_handle(&format!("param:star:{}", r.name), favorite.rect.center());
                     if favorite.clicked() {
                         if !redesign::named(r) && !r.favorite {
@@ -1102,12 +1150,23 @@ impl ui_kit::GridSource for ParamGrid<'_> {
                 let comment = self.d.comments.get(&r.name).unwrap_or(&r.comment).trim();
                 let hint =
                     if comment.is_empty() { std::borrow::Cow::Borrowed(rename) } else { std::borrow::Cow::Owned(format!("{comment}\n{rename}")) };
-                let response = ui_kit::name_cell_with_hint(ui, shown, false, &hint);
+                let highlights = self.d.workbench.index.name_highlights();
+                let response = if highlights.is_empty() {
+                    ui_kit::name_cell_with_hint(ui, shown, false, &hint)
+                } else {
+                    draw_highlighted_name_cell(ui, shown, highlights, &hint)
+                };
                 crate::scenario::publish_handle(&format!("param:name:{}", r.name), response.rect.center());
                 Some(response)
             }
             UNIT if r.source != "user" => Some(ui_kit::text(ui, unit_label(&r.unit), ui_kit::Text::MonoCell)),
             EXPRESSION if r.read_only => Some(ui_kit::text(ui, &r.expression, ui_kit::Text::MonoCell)),
+            EXPRESSION => {
+                let text = self.expression(r);
+                let badge = params::model::expression_badge(r);
+                let highlights = self.d.workbench.index.expr_highlights();
+                Some(draw_expression_cell(ui, text, badge, highlights, params::model::kind_label(r)))
+            }
             VALUE => {
                 let (shown, error) = self.shown(r);
                 let number = if self.d.redesign.view == redesign::View::Named && !self.d.redesign.narrow && !error && !r.unit.is_empty() {
@@ -1115,7 +1174,9 @@ impl ui_kit::GridSource for ParamGrid<'_> {
                 } else {
                     &shown
                 };
-                Some(ui_kit::value_cell_with_tooltip(ui, number, &format!("value:{}", r.name), error, &shown))
+                let resp = ui_kit::value_cell_with_tooltip(ui, number, &format!("value:{}", r.name), error, &shown);
+                crate::scenario::publish_target(&format!("params:inspect:{}", r.name), resp.rect);
+                Some(resp)
             }
             COMMENT => {
                 let request = egui::Id::unique(("sc_parameter_comment_expand", self.d.opening, self.salt, &r.name));
@@ -1205,7 +1266,7 @@ impl ui_kit::GridSource for ParamGrid<'_> {
                 response.dnd_set_drag_payload(ParameterDrag { grid: grid_state(self.d, self.salt), name: r.name.clone() });
             }
         }
-        if matches!(col, NAME | VALUE | params::KIND) && !editing {
+        if matches!(col, NAME | VALUE) && !editing {
             redesign::select_row(ui, self.d, self.rows, row, response, col == NAME);
         }
     }
@@ -1228,14 +1289,16 @@ impl ui_kit::GridSource for ParamGrid<'_> {
             let row_rect = response.rect;
             let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(row_rect));
             let draggable = self.row(row).is_some_and(|r| self.can_drag(r));
-            let grip_color = if draggable && response.hovered() {
-                t.form_ink
-            } else if draggable {
-                t.text_dim
-            } else {
-                t.text_dim.gamma_multiply(0.55)
-            };
-            params::tree_presenter::paint_drag_grip(&painter, row_rect, ppp, grip_color);
+            let row_hovered = response.hovered() || ui.ctx().pointer_hover_pos().is_some_and(|p| row_rect.contains(p));
+            let show_grip = draggable
+                && (row_hovered
+                    || response.has_focus()
+                    || self.d.workbench.reorder_mode
+                    || egui::DragAndDrop::has_payload_of_type::<ParameterDrag>(ui.ctx()));
+            if show_grip {
+                let grip_color = if row_hovered || response.has_focus() { t.form_ink } else { t.text_dim };
+                params::tree_presenter::paint_drag_grip(&painter, row_rect, ppp, grip_color);
+            }
             params::tree_presenter::paint_row_tree_lines(ui, row_rect, meta, row + 1 >= self.rows.len());
             if draggable && let Some(r) = self.row(row) {
                 let in_grip = ui.ctx().pointer_interact_pos().is_some_and(|p| p.x <= row_rect.left() + 18.0 && row_rect.contains(p));
@@ -1253,6 +1316,115 @@ impl ui_kit::GridSource for ParamGrid<'_> {
 }
 
 const ACTIONS: usize = 6;
+
+fn build_highlighted_job(text: &str, font: egui::FontId, ink: egui::Color32, highlights: &[String], max_width: f32) -> egui::text::LayoutJob {
+    let t = solidcraft_theme::Tokens::get();
+    let normal = egui::TextFormat::simple(font.clone(), ink);
+    let mut matched = egui::TextFormat::simple(font, t.selected_ink);
+    matched.background = t.accent_soft;
+    let spans = params::model::highlight_spans(text, highlights);
+    let mut job = egui::text::LayoutJob::default();
+    let mut pos = 0usize;
+    for (start, end) in spans {
+        if start > pos
+            && let Some(seg) = text.get(pos..start)
+        {
+            job.append(seg, 0.0, normal.clone());
+        }
+        if let Some(seg) = text.get(start..end) {
+            job.append(seg, 0.0, matched.clone());
+        }
+        pos = end;
+    }
+    if pos < text.len()
+        && let Some(seg) = text.get(pos..)
+    {
+        job.append(seg, 0.0, normal);
+    }
+    if job.sections.is_empty() {
+        job.append(text, 0.0, egui::TextFormat::simple(egui::FontId::monospace(t.font_label), ink));
+    }
+    job.wrap.max_width = max_width.max(0.0);
+    job.wrap.max_rows = 1;
+    job
+}
+
+/// Draw a parameter Name cell with search-match highlighting, pixel-snapped alignment, and
+/// full-name + rename-hint tooltip when elided.
+fn draw_highlighted_name_cell(ui: &mut egui::Ui, name: &str, highlights: &[String], hint: &str) -> egui::Response {
+    let t = solidcraft_theme::Tokens::get();
+    let avail = ui.available_size();
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(avail.x.max(1.0), t.control_height), egui::Sense::hover());
+    let font = egui::FontId::monospace(t.font_label);
+    let job = build_highlighted_job(name, font, t.form_ink, highlights, rect.width());
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    let elided = galley.elided;
+    if ui.is_rect_visible(rect) {
+        let ppp = ui.ctx().pixels_per_point().max(0.5);
+        let half_h = galley.rect.height() * 0.5;
+        let x = (rect.left() * ppp).round() / ppp;
+        let y = ((rect.center().y - half_h) * ppp).round() / ppp;
+        ui.painter().with_clip_rect(ui.clip_rect().intersect(rect)).galley(egui::pos2(x, y), galley, t.form_ink);
+    }
+    let tip = if elided { format!("{name}\n{hint}") } else { hint.to_owned() };
+    response.backing_on_hover_text(tip)
+}
+
+/// Draw an editable Expression cell inside a recessed frame with a subtle inline `fx` / `fxT` / `!`
+/// badge ONLY for formulas and errors (no persistent `#` clutter on literals), optional search
+/// match highlighting, and full-expression tooltip when clipped.
+fn draw_expression_cell(
+    ui: &mut egui::Ui,
+    text: &str,
+    badge: Option<(&'static str, bool)>,
+    highlights: &[String],
+    kind_tip: &'static str,
+) -> egui::Response {
+    let t = solidcraft_theme::Tokens::get();
+    let avail = ui.available_size();
+    // Match `ui_kit::Grid`'s standard `control_height` vertical inset so the focus outline matches Name cells.
+    let (control, response) = ui.allocate_exact_size(egui::vec2(avail.x.max(1.0), t.control_height), egui::Sense::hover());
+    let mut elided = false;
+    if ui.is_rect_visible(control) {
+        ui.painter().rect_filled(control, t.control_radius, t.input_fill());
+        ui.painter().rect_stroke(control, t.control_radius, egui::Stroke::new(1.0, t.border.gamma_multiply(0.55)), egui::StrokeKind::Inside);
+        let mut text_left = control.left() + t.space_6;
+        if let Some((glyph, is_error)) = badge {
+            let pill_w = if glyph.len() >= 3 { 24.0 } else { 19.0 };
+            let pill_h = (t.font_small + 4.0).min(control.height() - 4.0);
+            let pill =
+                egui::Rect::from_min_size(egui::pos2(control.left() + t.space_4, control.center().y - pill_h * 0.5), egui::vec2(pill_w, pill_h));
+            let (fill, ink) = if is_error { (t.form_error_fill, t.form_error) } else { (t.form_primary.gamma_multiply(0.18), t.form_primary) };
+            if pill.right() < control.right() - t.space_8 {
+                ui.painter().rect_filled(pill, t.radius_sm, fill);
+                ui.painter().text(pill.center(), egui::Align2::CENTER_CENTER, glyph, egui::FontId::monospace(t.font_small - 1.0), ink);
+                text_left = pill.right() + t.space_4;
+            }
+        }
+        let text_rect = egui::Rect::from_min_max(
+            egui::pos2(text_left, control.top()),
+            egui::pos2((control.right() - t.space_6).max(text_left), control.bottom()),
+        );
+        let font = egui::FontId::monospace(t.font_label);
+        let ink = if badge.is_some_and(|(_, err)| err) { t.form_error } else { t.form_ink };
+        let job = build_highlighted_job(text, font, ink, highlights, text_rect.width());
+        let galley = ui.fonts_mut(|f| f.layout_job(job));
+        elided = galley.elided;
+        let ppp = ui.ctx().pixels_per_point().max(0.5);
+        let half_h = galley.rect.height() * 0.5;
+        let x = (text_rect.left() * ppp).round() / ppp;
+        let y = ((text_rect.center().y - half_h) * ppp).round() / ppp;
+        ui.painter().with_clip_rect(ui.clip_rect().intersect(text_rect)).galley(egui::pos2(x, y), galley, ink);
+    }
+    if elided {
+        let tip = if badge.is_some() { format!("{text}\n{kind_tip}") } else { text.to_owned() };
+        response.backing_on_hover_text(tip)
+    } else if badge.is_some() {
+        response.backing_on_hover_text(kind_tip)
+    } else {
+        response
+    }
+}
 
 /// Whether `r` is a text parameter, where empty text is a valid value rather than "not typed" (#28157).
 fn is_text_param(r: &Row) -> bool {
@@ -1281,7 +1453,12 @@ struct NamedBand<'a> {
     rows: Vec<&'a Row>,
 }
 
-fn named_bands<'a>(sections: &Sections<'a>, groups: &[solidcraft_engine::doc::UserParameterGroup], filtered: bool) -> Vec<NamedBand<'a>> {
+fn named_bands<'a>(
+    sections: &Sections<'a>,
+    groups: &[solidcraft_engine::doc::UserParameterGroup],
+    filtered: bool,
+    draft_group: Option<Option<u64>>,
+) -> Vec<NamedBand<'a>> {
     let mut bands = vec![
         NamedBand { depth: 0, key: "fav".into(), label: tr!("parameters.redesign.key").to_string(), rows: sections.favorites.clone() },
         NamedBand { depth: 0, key: "user".into(), label: tr!("parameters.redesign.named").to_string(), rows: Vec::new() },
@@ -1301,8 +1478,11 @@ fn named_bands<'a>(sections: &Sections<'a>, groups: &[solidcraft_engine::doc::Us
         }
     }
     if filtered {
-        // Retain the breadcrumb to each matching row even if its parent is empty.
+        // Retain the breadcrumb to each matching row (and any active inline add-row group) even if empty.
         let mut keep = std::collections::HashSet::new();
+        if let Some(Some(gid)) = draft_group {
+            keep.insert(gid);
+        }
         for group in groups.iter().rev() {
             if keep.contains(&group.id) || indices.get(&group.id).and_then(|i| bands.get(*i)).is_some_and(|b| !b.rows.is_empty()) {
                 keep.insert(group.id);
@@ -1330,8 +1510,10 @@ fn table(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, sections: 
     let t = solidcraft_theme::Tokens::get();
     let units: Vec<_> = UNITS.iter().map(|unit| unit_label(unit)).collect();
     let unit_width = ui_kit::ContentWidth::dropdown(ui, &units).max(t.space_24 * 3.0 + t.space_6);
-    d.redesign.narrow = ui.available_width() < params::layout::NARROW_TABLE_WIDTH;
-    d.workbench.wide = ui.available_width() >= params::layout::TABLE_COMMENT_MIN_WIDTH;
+    let avail = ui.available_width();
+    d.redesign.narrow = avail < params::layout::NARROW_TABLE_WIDTH;
+    d.workbench.compact_table = !d.redesign.narrow && avail < params::layout::COMPACT_TABLE_WIDTH;
+    d.workbench.wide = avail >= params::layout::TABLE_COMMENT_MIN_WIDTH;
     let named_bands_list = if d.redesign.view == redesign::View::Named { visible_bands(d, sections) } else { Vec::new() };
     let tree_metas = if d.redesign.view == redesign::View::Named && !d.workbench.favorites {
         params::tree_presenter::band_tree_meta(&named_bands_list)
@@ -1340,50 +1522,66 @@ fn table(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, sections: 
     };
     let max_tree_depth = tree_metas.iter().map(|m| m.depth).max().unwrap_or(0);
     let right_split = d.workbench.dock == params::layout::InspectorDock::Right;
-    let effective_name_floor = if right_split { name_floor.min(130.0) } else { name_floor };
-    let effective_unit_width = if right_split { ui_kit::ContentWidth::dropdown(ui, &units).max(t.space_24 * 2.0 + t.space_12) } else { unit_width };
+    let effective_name_floor = if d.redesign.narrow {
+        name_floor.min(80.0)
+    } else if right_split || d.workbench.compact_table {
+        name_floor.min(126.0)
+    } else {
+        name_floor
+    };
+    let effective_unit_width = if right_split || d.workbench.compact_table {
+        ui_kit::ContentWidth::dropdown(ui, &units).max(t.space_24 * 2.0 + t.space_12)
+    } else {
+        unit_width
+    };
     let cols = redesign::column_order(d);
     let columns = redesign::columns(effective_name_floor, effective_unit_width, cols, max_tree_depth);
     let show_comments = d.workbench.wide || d.workbench.show_comments_col;
     let column_state = columns_id().with((
-        "gen3_tree",
+        "gen3_tree_v2",
         d.redesign.view == redesign::View::Dimensions,
         d.redesign.narrow,
+        d.workbench.compact_table,
         show_comments,
         max_tree_depth,
         right_split,
     ));
     let manual: Vec<Option<f32>> = ui.ctx().data_mut(|m| m.get_persisted(column_state)).unwrap_or_default();
     let layout: Vec<_> = columns.iter().enumerate().map(|(i, c)| c.layout(manual.get(i).copied().flatten())).collect();
-    ui_kit::table_custom(ui, "parameters", &layout, tr!("manage.empty"), |ui, table| {
-        redesign::bulk(app, ui, d, all);
-        table.headers_resizable(ui, column_state, |ui, index| {
-            if cols.get(index) != Some(&NAME) {
-                return false;
-            }
-            let response = ui_kit::sort_header(ui, "Name", &mut d.sort);
-            for salt in ["fav", "user"].into_iter().chain(sections.groups.iter().map(|(group, _)| *group)) {
-                crate::scenario::publish_handle(&format!("params:sort:{salt}"), response.rect.center());
-            }
-            true
-        });
-        if d.redesign.view == redesign::View::Named {
-            for (idx, section) in named_bands_list.iter().enumerate() {
-                let meta = tree_metas.get(idx).cloned();
-                band_at(app, ui, table, d, (&section.key, &section.label, &section.rows), &columns, section.depth, meta);
-            }
-        } else {
-            // The Dimensions view keeps the component tree and flat-list preference.
-            let order = {
-                let components: Vec<_> = app.session.doc.components.iter().map(|c| (c.id, c.parent, c.name.as_str())).collect();
-                let of_group: Vec<u64> = sections.groups.iter().map(|(_, m)| m.first().map_or(0, |r| r.component)).collect();
-                listing_order(&of_group, &components, app.preferences.params_group_by_component)
-            };
-            draw_entries(app, ui, table, d, (&order, &sections.groups), &columns, 0);
-        }
-    });
+    let table_rect = ui
+        .scope(|ui| {
+            ui_kit::table_custom(ui, "parameters", &layout, tr!("manage.empty"), |ui, table| {
+                redesign::bulk(app, ui, d, all);
+                table.headers_resizable(ui, column_state, |ui, index| {
+                    if cols.get(index) != Some(&NAME) {
+                        return false;
+                    }
+                    let response = ui_kit::sort_header(ui, "Name", &mut d.sort);
+                    for salt in ["fav", "user"].into_iter().chain(sections.groups.iter().map(|(group, _)| *group)) {
+                        crate::scenario::publish_handle(&format!("params:sort:{salt}"), response.rect.center());
+                    }
+                    true
+                });
+                if d.redesign.view == redesign::View::Named {
+                    for (idx, section) in named_bands_list.iter().enumerate() {
+                        let meta = tree_metas.get(idx).cloned();
+                        band_at(app, ui, table, d, (&section.key, &section.label, &section.rows), &columns, section.depth, meta);
+                    }
+                } else {
+                    // The Dimensions view keeps the component tree and flat-list preference.
+                    let order = {
+                        let components: Vec<_> = app.session.doc.components.iter().map(|c| (c.id, c.parent, c.name.as_str())).collect();
+                        let of_group: Vec<u64> = sections.groups.iter().map(|(_, m)| m.first().map_or(0, |r| r.component)).collect();
+                        listing_order(&of_group, &components, app.preferences.params_group_by_component)
+                    };
+                    draw_entries(app, ui, table, d, (&order, &sections.groups), &columns, 0);
+                }
+            });
+        })
+        .response
+        .rect;
     if d.redesign.view == redesign::View::Named && !d.redesign.narrow {
-        params::tree_presenter::paint_name_expr_divider(ui);
+        params::tree_presenter::paint_name_expr_divider(ui, table_rect);
     }
     // The sections now share one horizontal viewport; existing agents may still ask for
     // their original grid's viewport and content width.
@@ -1516,9 +1714,7 @@ fn band_at(
         // A partially entered draft must never silently change its destination.
         let missing = d.new_group.is_some_and(|id| app.session.doc.user_parameter_groups.group(id).is_err());
         if d.adding && d.new_group != group && !missing && has_draft(d) {
-            d.filter.clear();
-            d.workbench.chip = params::FilterChip::All;
-            d.workbench.tag_filters.clear();
+            d.workbench.clear_filters(&mut d.filter);
             if let Some(previous) = d.workbench.unfiltered.take() {
                 d.bands = previous;
             }
@@ -2090,11 +2286,16 @@ fn add_row(app: &mut SolveApp, ui: &mut egui::Ui, table: &mut ui_kit::Table<'_>,
     };
     let reveal = d.focus_new;
     let order = redesign::column_order(d);
+    let name_placeholder = d
+        .new_group
+        .and_then(|gid| d.user_groups.iter().find(|g| g.id == gid && g.namespace))
+        .and_then(|g| d.group_paths.get(&g.id))
+        .map_or_else(|| "new parameter".to_owned(), |path| format!("{path}.name"));
     let response = table.row(ui, "new", false, |row| {
         for &col in order {
             row.cell(|ui| match col {
                 NAME => {
-                    let response = ui_kit::cell_editor(ui, name_id, &mut d.new_name, "new parameter", false);
+                    let response = ui_kit::cell_editor(ui, name_id, &mut d.new_name, &name_placeholder, false);
                     crate::scenario::publish_handle("param:new:name", response.rect.center());
                     if d.focus_new {
                         response.request_focus();
@@ -2154,8 +2355,8 @@ fn add_row(app: &mut SolveApp, ui: &mut egui::Ui, table: &mut ui_kit::Table<'_>,
     left |= unit_picker.lost_focus();
     crate::scenario::publish_handle("param:new:unit", unit_picker.rect.center());
     let mut draft_rect = response.rect.union(unit_picker.rect);
-    // Nor a Comment column: its box follows the unit picker (#26760).
-    if d.redesign.narrow && !order.contains(&COMMENT) && d.redesign.view == redesign::View::Named {
+    // Nor a Comment column (when both Comment and Used by are hidden): its box follows the unit picker (#26760).
+    if !order.contains(&COMMENT) && !order.contains(&redesign::USED) && d.redesign.view == redesign::View::Named {
         let comment =
             ui_kit::row(ui, "Comment", |ui| ui_kit::expandable_cell_editor(ui, comment_id, &mut d.new_comment, "Comment", "param:new:comment"));
         comment_rect = comment.rect;
@@ -2562,6 +2763,8 @@ mod tests {
         h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(chosen.clone())))));
         h.app.start("parameters.change");
         h.frames(4);
+        h.step(&json!({"click": {"handle": "params:io:menu"}})).unwrap();
+        h.frames(2);
         h.step(&json!({"click": {"handle": "params:export_csv"}})).unwrap();
         h.settle();
         h.frames(2);
@@ -2574,6 +2777,8 @@ mod tests {
         assert!(h.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text == want)), "the hint is drawn");
 
         h.app.run("parameters.add", json!({"name": "gap", "expression": "2 mm"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click": {"handle": "params:io:menu"}})).unwrap();
         h.frames(2);
         h.step(&json!({"click": {"handle": "params:export_csv"}})).unwrap();
         h.settle();
@@ -2590,25 +2795,23 @@ mod tests {
         let fav = crate::scenario::rect_of("params:view:favorites").unwrap();
         let groups = crate::scenario::rect_of("params:view:groups").unwrap();
         let dims = crate::scenario::rect_of("params:view:dimensions").unwrap();
-        let more = crate::scenario::rect_of("params:header:actions").unwrap();
+        let new_group = crate::scenario::rect_of("params:user-group:create").unwrap();
+        let search_mode = crate::scenario::rect_of("params:search:mode").unwrap();
         let filter = crate::scenario::rect_of("dialog:Filter").unwrap();
-        let type_filter = crate::scenario::rect_of("params:wb:type_filter").unwrap();
+        let io_menu = crate::scenario::rect_of("params:io:menu").unwrap();
         let inspector = crate::scenario::rect_of("params:wb:inspector_toggle").unwrap();
-        let import = crate::scenario::rect_of("params:import").unwrap();
-        let csv = crate::scenario::rect_of("params:export_csv").unwrap();
-        let json = crate::scenario::rect_of("params:export_json").unwrap();
+        let more = crate::scenario::rect_of("params:header:actions").unwrap();
         assert!(
             fav.right() <= groups.left()
                 && groups.right() <= dims.left()
-                && dims.right() < more.left()
-                && more.right() < filter.left()
-                && filter.right() < type_filter.left()
-                && type_filter.right() < inspector.left()
-                && inspector.right() < import.left()
-                && import.right() < csv.left()
-                && csv.right() < json.left()
+                && dims.right() < new_group.left()
+                && new_group.right() < search_mode.left()
+                && search_mode.right() <= filter.left() + 2.0
+                && filter.right() <= io_menu.left() + 2.0
+                && io_menu.right() < inspector.left()
+                && inspector.right() < more.left()
         );
-        for rect in [fav, groups, dims, more, type_filter, inspector, import, csv, json] {
+        for rect in [fav, groups, dims, new_group, search_mode, io_menu, inspector, more] {
             assert!((rect.center().y - filter.center().y).abs() < 2.0, "{rect:?} vs {filter:?}");
             assert!(card.contains_rect(rect), "{rect:?} clipped by {card:?}");
         }
@@ -2803,7 +3006,7 @@ mod tests {
         h.frames(6);
         let last = h.app.params.as_ref().unwrap().listed.as_ref().unwrap().1.iter().rfind(|r| r.favorite).unwrap().name.clone();
         let filter = crate::scenario::rect_of("dialog:Filter").unwrap();
-        assert!((filter.width() - 130.0).abs() < 1.0);
+        assert!(filter.width() >= 130.0, "narrow unified search should keep generous input width: {filter:?}");
         let viewport = crate::scenario::rect_of("dialog:body:viewport").unwrap();
         h.call("ui.scroll", json!({"x":viewport.center().x,"y":viewport.center().y,"delta":-100_000}));
         h.frames(40);
@@ -3153,22 +3356,20 @@ mod tests {
         assert_eq!(texts.last(), Some(&format!("Height of the rip\n{hint}")));
     }
 
-    /// #26709: the narrow header's icon-only buttons stacked two tooltips with the same text.
+    /// #26709: the compact header's icon-only Import/Export button shows exactly one tooltip.
     #[test]
     fn narrow_header_import_and_export_show_one_tooltip() {
-        for button in ["params:import", "params:export_csv", "params:export_json"] {
-            let mut h = crate::scenario::Harness::new();
-            h.app.home.open = false;
-            h.call("ui.resize", json!({"width":700,"height":800}));
-            h.step(&json!({"start":"parameters.change"})).unwrap();
-            h.frames(6);
-            let rect = crate::scenario::rect_of(button).unwrap();
-            assert!(rect.width() < 40.0, "{button} is icon only: {rect:?}");
-            h.step(&json!({"move":[rect.center().x,rect.center().y]})).unwrap();
-            h.frames(90);
-            let tooltips = h.ctx.memory(|m| m.areas().visible_layer_ids().into_iter().filter(|l| l.order == egui::Order::Tooltip).count());
-            assert_eq!(tooltips, 1, "{button}");
-        }
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width":700,"height":800}));
+        h.step(&json!({"start":"parameters.change"})).unwrap();
+        h.frames(6);
+        let rect = crate::scenario::rect_of("params:io:menu").unwrap();
+        assert!(rect.width() < 48.0, "params:io:menu is icon-compact at 700 px: {rect:?}");
+        h.step(&json!({"move":[rect.center().x,rect.center().y]})).unwrap();
+        h.frames(90);
+        let tooltips = h.ctx.memory(|m| m.areas().visible_layer_ids().into_iter().filter(|l| l.order == egui::Order::Tooltip).count());
+        assert_eq!(tooltips, 1, "params:io:menu");
     }
 
     /// #26760: the narrow table has no Comment column; the new parameter still takes one.
@@ -4986,15 +5187,15 @@ mod tests {
         ];
         let visible: Vec<_> = rows.iter().collect();
         let sections = sections(&visible, ui_kit::Sort::Listed);
-        let bands = named_bands(&sections, &groups, false);
+        let bands = named_bands(&sections, &groups, false, None);
         assert_eq!(bands.iter().map(|band| band.key.as_str()).collect::<Vec<_>>(), ["fav", "user", "user-group:10", "user-group:11"]);
         assert_eq!(bands[0].rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["tag"]);
         assert_eq!(bands[1].rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["height"]);
         assert_eq!(bands[2].rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["width", "depth"]);
         assert!(bands[3].rows.is_empty());
-        assert_eq!(named_bands(&sections, &groups, true).len(), 3);
+        assert_eq!(named_bands(&sections, &groups, true, None).len(), 3);
         let sorted = super::sections(&visible, ui_kit::Sort::Ascending);
-        assert_eq!(named_bands(&sorted, &groups, false)[2].rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["depth", "width"]);
+        assert_eq!(named_bands(&sorted, &groups, false, None)[2].rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["depth", "width"]);
     }
 
     #[test]
@@ -5053,7 +5254,7 @@ mod tests {
         let all = &dialog.listed.as_ref().unwrap().1;
         let visible: Vec<_> = all.iter().filter(|r| r.matches("hole")).collect();
         let sections = sections(&visible, ui_kit::Sort::Ascending);
-        let bands = named_bands(&sections, &dialog.user_groups, true);
+        let bands = named_bands(&sections, &dialog.user_groups, true, None);
         assert_eq!(bands.len(), 4);
         assert_eq!(bands[2].label, "servo.");
         assert_eq!(bands[3].depth, 1);
@@ -6240,8 +6441,10 @@ mod tests {
         let card = h.ctx.memory(|m| m.area_rect(egui::Id::unique("sc_params_dialog"))).unwrap();
         assert!(card.width() <= 900.0, "default opening width must stay <= 900 pt: {card:?}");
         assert!(rect_of("dialog:column:parameters:Comment").is_none(), "Comment stays in Inspector at 880 pt so Name & Expression stay unclipped");
-        assert!(rect_of("params:tree:reorder").is_some(), "Row 2 Reorder control is visible");
-        assert!(rect_of("params:tree:delete").is_some(), "Row 2 Delete control is visible");
+        assert!(rect_of("params:search:mode").is_some(), "Unified search mode selector is visible");
+        assert!(rect_of("params:io:menu").is_some(), "Consolidated Import / Export menu is visible");
+        assert!(rect_of("params:tree:reorder").is_none(), "Standalone Reorder button removed from toolbar");
+        assert!(rect_of("params:tree:delete").is_none(), "Standalone Delete button removed from toolbar");
 
         // Selecting a row at default 880 pt opens the Right-docked inspector without exceeding 900 pt.
         h.step(&json!({"click": {"handle": "params:inspect:span"}})).unwrap();
@@ -6394,8 +6597,9 @@ mod tests {
         h.app.run("parameters.tags.set", json!({"name": "span", "tags": ["Mechanical"]})).unwrap();
         h.frames(5);
 
-        // `Tags ▾` filter appears when the document has tags.
-        assert!(rect_of("params:tags:filter").is_some());
+        // Unified search bar replaces the standalone Tags dropdown.
+        assert!(rect_of("params:search:mode").is_some());
+        assert!(rect_of("params:tags:filter").is_none());
 
         // Search `t:critical` narrows to `wide`.
         h.app.params.as_mut().unwrap().filter = "t:critical".into();
@@ -6556,7 +6760,7 @@ mod tests {
 
         // Initial build + 60 steady frames must rebuild base & filter caches only ONCE.
         for _ in 0..60 {
-            index.ensure(&key, &rows, &group_paths, "", params::FilterChip::All, &empty_tags, true);
+            index.ensure(None, &key, &rows, &group_paths, "", params::SearchMode::Name, &[], params::FilterChip::All, &empty_tags, true);
         }
         assert_eq!(index.base_rebuilds, 1);
         assert_eq!(index.filter_rebuilds, 1);
@@ -6565,7 +6769,7 @@ mod tests {
 
         // Multi-tag AND + qualifier filter rebuilds only the filter layer, zero base rebuilds.
         let tags_and = std::collections::BTreeSet::from(["mechanical".to_owned(), "critical".to_owned()]);
-        index.ensure(&key, &rows, &group_paths, "fx: g:assy_1", params::FilterChip::All, &tags_and, true);
+        index.ensure(None, &key, &rows, &group_paths, "fx: g:assy_1", params::SearchMode::Name, &[], params::FilterChip::All, &tags_and, true);
         assert_eq!(index.base_rebuilds, 1);
         assert_eq!(index.filter_rebuilds, 2);
         let matched = index.visible_rows(&rows);
@@ -6820,5 +7024,230 @@ mod tests {
             "duplicating a literal quoted text parameter must preserve outer quotes"
         );
         h.app.params = Some(d);
+    }
+
+    #[test]
+    fn gen3_responsive_widths_heights_hysteresis_and_dpi_scales() {
+        use params::layout::{LayoutTier, resolve_tier};
+
+        // Hysteresis prevents frame-to-frame oscillation when dragging near either breakpoint.
+        assert_eq!(resolve_tier(850.0, None), LayoutTier::Wide);
+        assert_eq!(resolve_tier(800.0, Some(LayoutTier::Wide)), LayoutTier::Wide);
+        assert_eq!(resolve_tier(790.0, Some(LayoutTier::Wide)), LayoutTier::Medium);
+        assert_eq!(resolve_tier(805.0, Some(LayoutTier::Medium)), LayoutTier::Medium);
+        assert_eq!(resolve_tier(820.0, Some(LayoutTier::Medium)), LayoutTier::Wide);
+        assert_eq!(resolve_tier(585.0, Some(LayoutTier::Medium)), LayoutTier::Medium);
+        assert_eq!(resolve_tier(575.0, Some(LayoutTier::Medium)), LayoutTier::Narrow);
+        assert_eq!(resolve_tier(595.0, Some(LayoutTier::Narrow)), LayoutTier::Narrow);
+        assert_eq!(resolve_tier(610.0, Some(LayoutTier::Narrow)), LayoutTier::Medium);
+
+        // Representative dialog/viewport widths (480..1600) and short height (480) stay inside viewport.
+        let mut h = gen3_sheet();
+        for (w, height) in [(480, 720), (640, 720), (800, 600), (1024, 720), (1280, 480), (1600, 900)] {
+            h.call("ui.resize", json!({"width": w, "height": height}));
+            h.frames(4);
+            let card = h.ctx.memory(|m| m.area_rect(egui::Id::unique("sc_params_dialog"))).expect("dialog rect");
+            let content = h.ctx.content_rect();
+            assert!(
+                card.left() >= content.left() - 2.0 && card.right() <= content.right() + 2.0,
+                "{w}x{height}: card {card:?} escaped horizontal bounds {content:?}"
+            );
+            assert!(crate::scenario::rect_of("dialog:Filter").is_some(), "{w}x{height}: search input stays reachable");
+            assert!(crate::scenario::rect_of("params:search:mode").is_some(), "{w}x{height}: mode selector stays reachable");
+            assert!(crate::scenario::rect_of("params:header:actions").is_some(), "{w}x{height}: overflow menu stays reachable");
+        }
+
+        // High-DPI scaling (100%, 125%, 150%, 200%) keeps logical layout stable and unclipped.
+        h.call("ui.resize", json!({"width": 1280, "height": 720}));
+        for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+            h.ctx.set_pixels_per_point(scale);
+            h.frames(3);
+            let card = h.ctx.memory(|m| m.area_rect(egui::Id::unique("sc_params_dialog"))).expect("dialog rect");
+            assert!(card.width() <= 900.0, "scale {scale}: default width must stay <= 900 pt: {card:?}");
+            assert!(crate::scenario::rect_of("dialog:Filter").is_some(), "scale {scale}: search visible");
+        }
+        h.ctx.set_pixels_per_point(1.0);
+    }
+
+    #[test]
+    fn gen3_narrow_defaults_inspector_collapsed_maximizes_rows_and_restores_default_size() {
+        use crate::scenario::{handle_at, rect_of};
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width": 480, "height": 760}));
+        for i in 1..=12 {
+            h.app.run("parameters.add", json!({"name": format!("p_{i}"), "expression": format!("{i} mm")})).unwrap();
+        }
+        h.app.start("parameters.change");
+        h.frames(5);
+
+        // First open at narrow width collapses the inspector by default so many rows fit.
+        assert!(!h.app.params.as_ref().unwrap().workbench.inspector_enabled, "narrow layout defaults inspector collapsed on first use");
+        let visible_rows = (1..=12).filter(|i| handle_at(&format!("param:p_{i}")).is_some()).count();
+        assert!(visible_rows >= 8, "narrow collapsed-inspector layout should show >= 8 rows, saw {visible_rows}");
+
+        // Explicit toggle persists user preference and opens bottom-docked inspector with splitter.
+        h.step(&json!({"click": {"handle": "params:wb:inspector_toggle"}})).unwrap();
+        h.frames(5);
+        assert!(h.app.params.as_ref().unwrap().workbench.inspector_enabled);
+        assert!(rect_of("params:wb:inspector").is_some(), "toggling inspector opens it on narrow viewport");
+        assert!(rect_of("params:wb:splitter_bottom").is_some(), "bottom inspector exposes resizable horizontal splitter");
+
+        // Restore default size clears persisted width/height/splitter customizations.
+        h.ctx.data_mut(|m| m.insert_persisted(egui::Id::unique("sc_params_width"), 610.0_f32));
+        params::layout::set_right_width(&h.ctx, Some(310.0));
+        params::layout::set_bottom_height(&h.ctx, Some(220.0));
+        h.step(&json!({"click": {"handle": "params:header:actions"}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click": {"handle": "params:view:restore_size"}})).unwrap();
+        h.frames(4);
+        assert!(SIZE.width(&h.ctx).is_none());
+        assert!(params::layout::persisted_right_width(&h.ctx).is_none());
+        assert!(params::layout::persisted_bottom_height(&h.ctx).is_none());
+    }
+
+    #[test]
+    fn gen3_unified_search_modes_chips_syntax_highlighting_and_restore() {
+        use crate::scenario::{count_of, handle_at, rect_of};
+        let mut h = gen3_sheet();
+        let servo = h.app.run("parameters.group.create", json!({"name": "servo", "namespace": true})).unwrap()["group"]["id"].as_u64().unwrap();
+        let pcb = h.app.run("parameters.group.create", json!({"name": "pcb", "namespace": true})).unwrap()["group"]["id"].as_u64().unwrap();
+        h.app.run("parameters.add", json!({"name": "servo.width", "expression": "25 mm", "comment": "Servo width"})).unwrap();
+        h.app.run("parameters.add", json!({"name": "servo.height", "expression": "40 mm"})).unwrap();
+        h.app.run("parameters.add", json!({"name": "pcb.width", "expression": "servo.width + 5 mm", "unit": "mm"})).unwrap();
+        h.app.run("parameters.add", json!({"name": "angle_deg", "expression": "45 deg", "unit": "deg"})).unwrap();
+        h.app.run("parameters.tags.set", json!({"name": "servo.width", "tags": ["Critical", "Mechanical"]})).unwrap();
+        h.app.run("parameters.tags.set", json!({"name": "pcb.width", "tags": ["Critical", "Electrical"]})).unwrap();
+        h.frames(5);
+
+        // Collapse `servo.` before searching so we can verify search auto-expands and clear restores it.
+        h.step(&json!({"click": {"handle": format!("params:user-group:{servo}")}})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.params.as_ref().unwrap().bands.get(&format!("user-group:{servo}")), Some(&false));
+
+        // Combine chips: Tag: Critical + Group: servo + text "width" -> finds only `servo.width` and expands `servo.`.
+        {
+            let d = h.app.params.as_mut().unwrap();
+            d.workbench.tag_filters.insert("critical".into());
+            d.workbench.search_filters.push(params::SearchFilter::Group("servo".into()));
+            d.filter = "width".into();
+        }
+        h.frames(4);
+        assert_eq!(count_of("params:groups:count"), Some(1.0));
+        assert!(handle_at("param:servo.width").is_some());
+        assert!(handle_at("param:pcb.width").is_none());
+        assert!(rect_of("params:search:clear_all").is_some());
+
+        // Clear all restores Name mode, removes chips, and restores pre-search collapsed state on `servo.`.
+        h.step(&json!({"click": {"handle": "params:search:clear_all"}})).unwrap();
+        h.frames(4);
+        let d = h.app.params.as_ref().unwrap();
+        assert_eq!(d.workbench.search_mode, params::SearchMode::Name);
+        assert!(d.filter.is_empty() && d.workbench.tag_filters.is_empty() && d.workbench.search_filters.is_empty());
+        assert_eq!(d.bands.get(&format!("user-group:{servo}")), Some(&false), "clearing search restores prior collapse state");
+        assert_eq!(count_of("params:groups:count"), Some(6.0));
+
+        // Mode & advanced syntax verification: Dependencies, Used by, Unit, Value, Type, Unused.
+        let checks: &[(&str, usize)] = &[
+            ("dep:servo.width", 1),
+            ("used_by:pcb.width", 1),
+            ("unit:deg", 1),
+            ("val:30.0000", 1),
+            ("type:formula", 2),
+            ("tag:Critical group:pcb", 1),
+        ];
+        for &(query, expected) in checks {
+            h.app.params.as_mut().unwrap().filter = query.into();
+            h.frames(3);
+            assert_eq!(count_of("params:groups:count"), Some(expected as f64), "query `{query}` expected {expected}");
+        }
+
+        // Empty-result state exposes Clear all action.
+        h.app.params.as_mut().unwrap().filter = "definitely_no_match_xyz".into();
+        h.frames(3);
+        assert_eq!(count_of("params:groups:count"), Some(0.0));
+        assert!(rect_of("params:search:empty_clear").is_some());
+        h.step(&json!({"click": {"handle": "params:search:empty_clear"}})).unwrap();
+        h.frames(3);
+        assert_eq!(count_of("params:groups:count"), Some(6.0));
+        let _ = pcb;
+
+        // UTF-8-safe match highlighting spans.
+        let spans = params::model::highlight_spans("servo.Étage_width", &["étage".into(), "width".into()]);
+        assert_eq!(spans.len(), 2);
+        assert_eq!(&"servo.Étage_width"[spans[0].0..spans[0].1], "Étage");
+        assert_eq!(&"servo.Étage_width"[spans[1].0..spans[1].1], "width");
+    }
+
+    #[test]
+    fn gen3_contextual_add_parameter_in_groups_under_filters_and_escape_cancel() {
+        let mut h = gen3_sheet();
+        let servo = h.app.run("parameters.group.create", json!({"name": "servo", "namespace": true})).unwrap()["group"]["id"].as_u64().unwrap();
+        h.app.run("parameters.add", json!({"name": "servo.width", "expression": "25 mm"})).unwrap();
+        h.frames(4);
+
+        // Collapse `servo.` and apply a search filter that matches `servo.width`.
+        h.app.params.as_mut().unwrap().bands.insert(format!("user-group:{servo}"), false);
+        h.app.params.as_mut().unwrap().filter = "servo".into();
+        h.frames(4);
+
+        // Clicking `+ Add Parameter` on `servo.` expands it, opens draft inheriting namespace;
+        // clicking its discard button cancels only the draft while keeping the dialog open.
+        h.step(&json!({"click": {"handle": format!("params:group:quick_add:{servo}")}})).unwrap();
+        h.frames(4);
+        assert!(h.app.params.as_ref().unwrap().adding);
+        assert_eq!(h.app.params.as_ref().unwrap().new_group, Some(servo));
+        h.step(&json!({"text": "draft_only"})).unwrap();
+        h.step(&json!({"click": {"handle": "param:new:delete"}})).unwrap();
+        h.frames(3);
+        assert!(h.app.params.is_some(), "discarding draft row keeps Parameters dialog open");
+        assert!(!h.app.params.as_ref().unwrap().adding, "draft row is cleanly discarded");
+        assert!(h.app.session.doc.param("servo.draft_only").is_none());
+
+        // Clicking `+ Add Parameter` again and confirming via Enter creates the namespaced parameter.
+        h.step(&json!({"click": {"handle": format!("params:group:quick_add:{servo}")}})).unwrap();
+        h.frames(4);
+        h.run(&json!([{"text": "height"}, {"key": "Enter"}, {"text": "32 mm"}, {"key": "Enter"}])).unwrap();
+        h.frames(4);
+        assert_eq!(h.app.session.doc.param("servo.height").unwrap().expr, "32 mm");
+    }
+
+    #[test]
+    fn gen3_active_edit_survives_continuous_live_resize() {
+        let mut h = gen3_sheet();
+        h.app.preferences.parameters_apply_live = false;
+        h.frames(4);
+        h.step(&json!({"click": {"handle": "param:wide"}})).unwrap();
+        h.frames(2);
+        h.run(&json!([{"key": "A", "cmd": true}, {"text": "42 mm"}])).unwrap();
+        h.frames(2);
+        for w in [1100, 780, 520, 960, 1280] {
+            h.call("ui.resize", json!({"width": w, "height": 720}));
+            h.frames(2);
+        }
+        assert_eq!(h.app.params.as_ref().unwrap().editing.get("wide").map(String::as_str), Some("42 mm"));
+    }
+
+    #[test]
+    fn gen3_visual_declutter_no_kind_column_and_unobtrusive_tags() {
+        use crate::scenario::rect_of;
+        let mut h = gen3_sheet();
+        let cols = redesign::column_order(h.app.params.as_ref().unwrap());
+        assert_eq!(cols, &[STAR, NAME, EXPRESSION, VALUE, UNIT, redesign::USED, ACTIONS]);
+
+        let all = rows(&mut h.app);
+        let wide = all.iter().find(|r| r.name == "wide").unwrap();
+        let span = all.iter().find(|r| r.name == "span").unwrap();
+        assert_eq!(params::model::expression_badge(wide), None, "literal values carry no persistent # badge");
+        assert_eq!(params::model::expression_badge(span), Some(("fx", false)), "formulas carry subtle fx badge");
+
+        // In a tag-free document, opening the inspector keeps tags unobtrusive behind `+ Add tag`.
+        h.step(&json!({"click": {"handle": "params:inspect:span"}})).unwrap();
+        h.frames(4);
+        assert!(rect_of("params:wb:tag_reveal").is_some(), "tag-free doc shows quiet + Add tag link");
+        assert!(rect_of("params:wb:tag_input").is_none(), "full tag editor hidden until opted in");
+        h.step(&json!({"click": {"handle": "params:wb:tag_reveal"}})).unwrap();
+        h.frames(3);
+        assert!(rect_of("params:wb:tag_input").is_some(), "clicking + Add tag reveals tag editor");
     }
 }

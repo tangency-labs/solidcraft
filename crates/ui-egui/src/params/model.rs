@@ -1,13 +1,13 @@
-//! Cached display model, classification badges, and multi-qualifier/tag search matching.
+//! Cached display model, classification helpers, multi-mode / multi-chip search matching,
+//! autocomplete catalogs, and UTF-8-safe match highlighting.
 //!
-//! Pre-lowers row haystacks once per `(document_id, model_revision)` and caches filtered indices,
-//! tab counts, per-chip counts, and document tag frequency counts so steady frames perform zero
-//! per-row allocations or repeated string lowercasing even on 1,000–5,000 parameter collections.
+//! Pre-lowers row haystacks and parses expression dependencies ONCE per `(document_id,
+//! model_revision)` so steady frames perform zero per-row allocations, zero repeated string
+//! lowercasing, and zero repeated dependency analysis even on 1,000–5,000 parameter collections.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use solidcraft_engine::doc::expr;
-use solidcraft_theme::Tokens;
 
 use super::super::*;
 
@@ -29,6 +29,154 @@ pub(in crate::params_dialog) enum FilterChip {
     Errors,
 }
 
+impl FilterChip {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => tr!("ui.all"),
+            Self::Formulas => tr!("parameters.sheet.formulas"),
+            Self::Literals => tr!("parameters.sheet.values"),
+            Self::Text => tr!("ui.text"),
+            Self::Unused => tr!("parameters.sheet.unused"),
+            Self::Errors => tr!("parameters.sheet.errors"),
+        }
+    }
+
+    pub fn from_token(token: &str) -> Option<Self> {
+        match token.trim().to_lowercase().as_str() {
+            "all" => Some(Self::All),
+            "fx" | "formula" | "formulas" => Some(Self::Formulas),
+            "lit" | "literal" | "literals" | "value" | "values" | "number" | "numeric" => Some(Self::Literals),
+            "text" | "str" | "string" => Some(Self::Text),
+            "unused" | "orphan" => Some(Self::Unused),
+            "err" | "error" | "errors" | "invalid" => Some(Self::Errors),
+            _ => None,
+        }
+    }
+}
+
+/// Active mode selected on the unified search bar (`[ Name ▾ | Search parameters… × ]`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(in crate::params_dialog) enum SearchMode {
+    #[default]
+    Name,
+    Group,
+    Tags,
+    Type,
+    Expression,
+    Value,
+    Unit,
+    Comment,
+    Dependencies,
+    UsedBy,
+    Unused,
+    Errors,
+}
+
+impl SearchMode {
+    pub const CORE: [Self; 5] = [Self::Name, Self::Group, Self::Tags, Self::Type, Self::Expression];
+    pub const EXTRA: [Self; 7] = [Self::Value, Self::Unit, Self::Comment, Self::Dependencies, Self::UsedBy, Self::Unused, Self::Errors];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Name => "name",
+            Self::Group => "group",
+            Self::Tags => "tags",
+            Self::Type => "type",
+            Self::Expression => "expression",
+            Self::Value => "value",
+            Self::Unit => "unit",
+            Self::Comment => "comment",
+            Self::Dependencies => "dependencies",
+            Self::UsedBy => "used_by",
+            Self::Unused => "unused",
+            Self::Errors => "errors",
+        }
+    }
+
+    /// Full localized mode label shown in the mode selector dropdown.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Name => solidcraft_ui_text::tr_label("Name"),
+            Self::Group => tr!("parameters.inspector.group"),
+            Self::Tags => tr!("parameters.tags.filter"),
+            Self::Type => solidcraft_ui_text::tr_label("Type"),
+            Self::Expression => tr!("parameters.inspector.expression"),
+            Self::Value => solidcraft_ui_text::tr_label("Value"),
+            Self::Unit => solidcraft_ui_text::tr_label("Unit"),
+            Self::Comment => solidcraft_ui_text::tr_label("Comment"),
+            Self::Dependencies => tr!("parameters.inspector.dependencies"),
+            Self::UsedBy => tr!("parameters.inspector.used_by"),
+            Self::Unused => tr!("parameters.sheet.unused"),
+            Self::Errors => tr!("parameters.sheet.errors"),
+        }
+    }
+
+    /// Concise button label inside the search selector segment so the text input stays roomy.
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Expression => tr!("parameters.search.mode_expr_short"),
+            Self::Dependencies => tr!("parameters.search.mode_deps_short"),
+            _ => self.label(),
+        }
+    }
+
+    /// Contextual placeholder shown inside the search text box for each mode.
+    pub fn placeholder(self) -> &'static str {
+        match self {
+            Self::Name => tr!("parameters.sheet.search"),
+            Self::Group => tr!("parameters.search.placeholder_group"),
+            Self::Tags => tr!("parameters.search.placeholder_tags"),
+            Self::Type => tr!("parameters.search.placeholder_type"),
+            Self::Expression => tr!("parameters.search.placeholder_expression"),
+            Self::Value => tr!("parameters.search.placeholder_value"),
+            Self::Unit => tr!("parameters.search.placeholder_unit"),
+            Self::Comment => tr!("parameters.search.placeholder_comment"),
+            Self::Dependencies => tr!("parameters.search.placeholder_deps"),
+            Self::UsedBy => tr!("parameters.search.placeholder_used_by"),
+            Self::Unused => tr!("parameters.search.placeholder_unused"),
+            Self::Errors => tr!("parameters.search.placeholder_errors"),
+        }
+    }
+}
+
+/// Removable structured filter chip combined with active tags, type filter, and live query text.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(in crate::params_dialog) enum SearchFilter {
+    Group(String),
+    Expression(String),
+    Value(String),
+    Unit(String),
+    Comment(String),
+    DependsOn(String),
+    UsedBy(String),
+}
+
+impl SearchFilter {
+    pub fn chip_text(&self) -> String {
+        match self {
+            Self::Group(v) => format!("{}: {v}", tr!("parameters.inspector.group")),
+            Self::Expression(v) => format!("{}: {v}", tr!("parameters.search.mode_expr_short")),
+            Self::Value(v) => format!("{}: {v}", solidcraft_ui_text::tr_label("Value")),
+            Self::Unit(v) => format!("{}: {v}", solidcraft_ui_text::tr_label("Unit")),
+            Self::Comment(v) => format!("{}: {v}", solidcraft_ui_text::tr_label("Comment")),
+            Self::DependsOn(v) => format!("{}: {v}", tr!("parameters.search.mode_deps_short")),
+            Self::UsedBy(v) => format!("{}: {v}", tr!("parameters.inspector.used_by")),
+        }
+    }
+
+    pub fn handle_key(&self) -> String {
+        match self {
+            Self::Group(v) => format!("group:{}", v.to_lowercase()),
+            Self::Expression(v) => format!("expr:{}", v.to_lowercase()),
+            Self::Value(v) => format!("value:{}", v.to_lowercase()),
+            Self::Unit(v) => format!("unit:{}", v.to_lowercase()),
+            Self::Comment(v) => format!("comment:{}", v.to_lowercase()),
+            Self::DependsOn(v) => format!("dep:{}", v.to_lowercase()),
+            Self::UsedBy(v) => format!("used_by:{}", v.to_lowercase()),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::params_dialog) enum RowKind {
     Error,
@@ -45,6 +193,7 @@ struct RowHaystack {
     name_lower: String,
     leaf: String,
     expr_lower: String,
+    value_lower: String,
     comment_lower: String,
     group_lower: String,
     group_path_lower: String,
@@ -53,6 +202,8 @@ struct RowHaystack {
     unit_lower: String,
     unit_label_lower: String,
     tags_lower: Vec<String>,
+    deps_lower: Vec<String>,
+    readers_lower: Vec<String>,
     kind: RowKind,
     is_named: bool,
     is_text: bool,
@@ -62,14 +213,27 @@ struct RowHaystack {
 }
 
 impl RowHaystack {
-    fn from_row(r: &Row, group_paths: &BTreeMap<u64, String>) -> Self {
+    fn from_row(doc: Option<&solidcraft_engine::doc::Document>, r: &Row, group_paths: &BTreeMap<u64, String>) -> Self {
         let leaf = r.name.rsplit_once('.').map_or(r.name.as_str(), |(_, leaf)| leaf).to_owned();
         let group_path = r.user_group.and_then(|id| group_paths.get(&id).map(String::as_str)).unwrap_or("");
+        let deps = match doc {
+            Some(doc) => reads(doc, r, &r.expression),
+            None => {
+                if !is_text_param(r) {
+                    expr::references(&r.expression)
+                } else if r.built_text {
+                    solidcraft_engine::doc::text_params::references(&r.expression)
+                } else {
+                    Vec::new()
+                }
+            }
+        };
         Self {
             name: r.name.clone(),
             name_lower: r.name.to_lowercase(),
             leaf,
             expr_lower: r.expression.to_lowercase(),
+            value_lower: show_value(r).to_lowercase(),
             comment_lower: r.comment.to_lowercase(),
             group_lower: r.group.to_lowercase(),
             group_path_lower: group_path.to_lowercase(),
@@ -78,6 +242,8 @@ impl RowHaystack {
             unit_lower: r.unit.to_lowercase(),
             unit_label_lower: unit_label(&r.unit).to_lowercase(),
             tags_lower: r.tags.iter().map(|t| t.to_lowercase()).collect(),
+            deps_lower: deps.into_iter().map(|d| d.to_lowercase()).collect(),
+            readers_lower: r.readers.iter().map(|reader| reader.strip_prefix("Feature:").unwrap_or(reader).to_lowercase()).collect(),
             kind: row_kind(r),
             is_named: redesign::named(r),
             is_text: is_text_param(r),
@@ -87,8 +253,14 @@ impl RowHaystack {
         }
     }
 
-    fn matches_plain(&self, default_label_lower: &str, lower: &str) -> bool {
+    fn matches_name(&self, lower: &str) -> bool {
         self.name_lower.contains(lower)
+            || solidcraft_engine::doc::name_words_match(&self.name, lower)
+            || solidcraft_engine::doc::name_words_match(&self.leaf, lower)
+    }
+
+    fn matches_plain(&self, default_label_lower: &str, lower: &str) -> bool {
+        self.matches_name(lower)
             || self.expr_lower.contains(lower)
             || self.comment_lower.contains(lower)
             || self.group_lower.contains(lower)
@@ -97,14 +269,86 @@ impl RowHaystack {
             || self.group_path_lower.contains(lower)
             || (!default_label_lower.is_empty() && default_label_lower.contains(lower))
             || self.tags_lower.iter().any(|tag| tag.contains(lower))
-            || solidcraft_engine::doc::name_words_match(&self.name, lower)
-            || solidcraft_engine::doc::name_words_match(&self.leaf, lower)
     }
 
-    fn matches_tokens(&self, tokens: &[QueryToken], default_label_lower: &str) -> bool {
+    fn matches_group(&self, default_label_lower: &str, lower: &str) -> bool {
+        lower.is_empty()
+            || self.group_path_lower.contains(lower)
+            || (!default_label_lower.is_empty() && default_label_lower.contains(lower))
+            || self.group_lower.contains(lower)
+    }
+
+    fn matches_unit(&self, lower: &str) -> bool {
+        lower.is_empty() || self.unit_lower.contains(lower) || self.unit_label_lower.contains(lower)
+    }
+
+    fn matches_tag(&self, lower: &str) -> bool {
+        if lower.is_empty() { !self.tags_lower.is_empty() } else { self.tags_lower.iter().any(|tag| tag.contains(lower)) }
+    }
+
+    fn matches_type_text(&self, lower: &str) -> bool {
+        if lower.is_empty() {
+            return true;
+        }
+        if let Some(chip) = FilterChip::from_token(lower) {
+            return self.matches_chip(chip);
+        }
+        let kind_name = match self.kind {
+            RowKind::Error => "error",
+            RowKind::Driven => "driven",
+            RowKind::TextFormula => "text formula",
+            RowKind::TextLiteral => "text",
+            RowKind::Formula => "formula",
+            RowKind::Literal => "literal value",
+        };
+        kind_name.contains(lower)
+            || (self.unused && "unused".contains(lower))
+            || (self.has_error && "errors".contains(lower))
+            || (self.is_text && "text".contains(lower))
+    }
+
+    fn matches_filter(&self, filter: &SearchFilter, default_label_lower: &str) -> bool {
+        match filter {
+            SearchFilter::Group(v) => self.matches_group(default_label_lower, &v.to_lowercase()),
+            SearchFilter::Expression(v) => {
+                let lower = v.to_lowercase();
+                self.expr_lower.contains(&lower) || (!self.text_lower.is_empty() && self.text_lower.contains(&lower))
+            }
+            SearchFilter::Value(v) => self.value_lower.contains(&v.to_lowercase()),
+            SearchFilter::Unit(v) => self.matches_unit(&v.to_lowercase()),
+            SearchFilter::Comment(v) => self.comment_lower.contains(&v.to_lowercase()),
+            SearchFilter::DependsOn(v) => {
+                let lower = v.to_lowercase();
+                self.deps_lower.iter().any(|dep| dep.contains(&lower))
+            }
+            SearchFilter::UsedBy(v) => {
+                let lower = v.to_lowercase();
+                self.readers_lower.iter().any(|reader| reader.contains(&lower))
+            }
+        }
+    }
+
+    fn matches_tokens(&self, tokens: &[QueryToken], mode: SearchMode, default_label_lower: &str) -> bool {
+        if mode == SearchMode::Unused && !self.unused {
+            return false;
+        }
+        if mode == SearchMode::Errors && !self.has_error {
+            return false;
+        }
         for token in tokens {
             let ok = match token {
-                QueryToken::Plain(t) => self.matches_plain(default_label_lower, t),
+                QueryToken::Plain(t) => match mode {
+                    SearchMode::Name | SearchMode::Unused | SearchMode::Errors => self.matches_plain(default_label_lower, t),
+                    SearchMode::Group => self.matches_group(default_label_lower, t),
+                    SearchMode::Tags => self.matches_tag(t),
+                    SearchMode::Type => self.matches_type_text(t),
+                    SearchMode::Expression => self.expr_lower.contains(t) || (!self.text_lower.is_empty() && self.text_lower.contains(t)),
+                    SearchMode::Value => self.value_lower.contains(t),
+                    SearchMode::Unit => self.matches_unit(t),
+                    SearchMode::Comment => self.comment_lower.contains(t),
+                    SearchMode::Dependencies => self.deps_lower.iter().any(|dep| dep.contains(t)),
+                    SearchMode::UsedBy => self.readers_lower.iter().any(|reader| reader.contains(t)),
+                },
                 QueryToken::Formula(rest) => {
                     matches!(self.kind, RowKind::Formula | RowKind::TextFormula) && (rest.is_empty() || self.matches_plain(default_label_lower, rest))
                 }
@@ -113,18 +357,25 @@ impl RowHaystack {
                 QueryToken::Fav(rest) => self.favorite && (rest.is_empty() || self.matches_plain(default_label_lower, rest)),
                 QueryToken::Unused(rest) => self.unused && (rest.is_empty() || self.matches_plain(default_label_lower, rest)),
                 QueryToken::Err(rest) => self.has_error && (rest.is_empty() || self.matches_plain(default_label_lower, rest)),
-                QueryToken::Group(rest) => {
-                    rest.is_empty()
-                        || self.group_path_lower.contains(rest)
-                        || (!default_label_lower.is_empty() && default_label_lower.contains(rest))
-                        || self.group_lower.contains(rest)
-                }
-                QueryToken::Unit(rest) => rest.is_empty() || self.unit_lower.contains(rest) || self.unit_label_lower.contains(rest),
-                QueryToken::Tag(rest) => {
+                QueryToken::Group(rest) => self.matches_group(default_label_lower, rest),
+                QueryToken::Unit(rest) => self.matches_unit(rest),
+                QueryToken::Tag(rest) => self.matches_tag(rest),
+                QueryToken::Type(rest) => self.matches_type_text(rest),
+                QueryToken::Expr(rest) => rest.is_empty() || self.expr_lower.contains(rest),
+                QueryToken::Value(rest) => rest.is_empty() || self.value_lower.contains(rest),
+                QueryToken::Comment(rest) => rest.is_empty() || self.comment_lower.contains(rest),
+                QueryToken::Dep(rest) => {
                     if rest.is_empty() {
-                        !self.tags_lower.is_empty()
+                        !self.deps_lower.is_empty()
                     } else {
-                        self.tags_lower.iter().any(|tag| tag.contains(rest))
+                        self.deps_lower.iter().any(|dep| dep.contains(rest))
+                    }
+                }
+                QueryToken::UsedBy(rest) => {
+                    if rest.is_empty() {
+                        !self.readers_lower.is_empty()
+                    } else {
+                        self.readers_lower.iter().any(|reader| reader.contains(rest))
                     }
                 }
             };
@@ -170,6 +421,12 @@ enum QueryToken {
     Group(String),
     Unit(String),
     Tag(String),
+    Type(String),
+    Expr(String),
+    Value(String),
+    Comment(String),
+    Dep(String),
+    UsedBy(String),
 }
 
 fn parse_query(raw: &str) -> Vec<QueryToken> {
@@ -178,15 +435,21 @@ fn parse_query(raw: &str) -> Vec<QueryToken> {
             let lower = tok.to_lowercase();
             if let Some(rest) = lower.strip_prefix("fx:").or_else(|| lower.strip_prefix("formula:")) {
                 QueryToken::Formula(rest.to_owned())
-            } else if let Some(rest) = lower.strip_prefix("lit:").or_else(|| lower.strip_prefix("val:")) {
+            } else if let Some(rest) = lower.strip_prefix("lit:") {
                 QueryToken::Literal(rest.to_owned())
+            } else if let Some(rest) = lower.strip_prefix("val:").or_else(|| lower.strip_prefix("value:")) {
+                QueryToken::Value(rest.to_owned())
+            } else if let Some(rest) = lower.strip_prefix("expr:").or_else(|| lower.strip_prefix("expression:")) {
+                QueryToken::Expr(rest.to_owned())
+            } else if let Some(rest) = lower.strip_prefix("type:") {
+                QueryToken::Type(rest.to_owned())
             } else if let Some(rest) = lower.strip_prefix("text:") {
                 QueryToken::Text(rest.to_owned())
             } else if let Some(rest) = lower.strip_prefix("fav:") {
                 QueryToken::Fav(rest.to_owned())
             } else if let Some(rest) = lower.strip_prefix("unused:") {
                 QueryToken::Unused(rest.to_owned())
-            } else if let Some(rest) = lower.strip_prefix("err:") {
+            } else if let Some(rest) = lower.strip_prefix("err:").or_else(|| lower.strip_prefix("error:")) {
                 QueryToken::Err(rest.to_owned())
             } else if let Some(rest) = lower.strip_prefix("g:").or_else(|| lower.strip_prefix("group:")) {
                 QueryToken::Group(rest.to_owned())
@@ -194,6 +457,14 @@ fn parse_query(raw: &str) -> Vec<QueryToken> {
                 QueryToken::Unit(rest.to_owned())
             } else if let Some(rest) = lower.strip_prefix("t:").or_else(|| lower.strip_prefix("tag:")) {
                 QueryToken::Tag(rest.to_owned())
+            } else if let Some(rest) = lower.strip_prefix("comment:").or_else(|| lower.strip_prefix("note:")) {
+                QueryToken::Comment(rest.to_owned())
+            } else if let Some(rest) = lower.strip_prefix("dep:").or_else(|| lower.strip_prefix("deps:")).or_else(|| lower.strip_prefix("reads:")) {
+                QueryToken::Dep(rest.to_owned())
+            } else if let Some(rest) =
+                lower.strip_prefix("used_by:").or_else(|| lower.strip_prefix("usedby:")).or_else(|| lower.strip_prefix("used:"))
+            {
+                QueryToken::UsedBy(rest.to_owned())
             } else {
                 QueryToken::Plain(lower)
             }
@@ -201,10 +472,109 @@ fn parse_query(raw: &str) -> Vec<QueryToken> {
         .collect()
 }
 
+fn collect_highlights(tokens: &[QueryToken], mode: SearchMode, extra: &[SearchFilter]) -> (Vec<String>, Vec<String>) {
+    let mut name_terms = Vec::new();
+    let mut expr_terms = Vec::new();
+    for token in tokens {
+        match token {
+            QueryToken::Plain(t) if !t.is_empty() => match mode {
+                SearchMode::Name | SearchMode::Unused | SearchMode::Errors => {
+                    name_terms.push(t.clone());
+                    expr_terms.push(t.clone());
+                }
+                SearchMode::Expression => expr_terms.push(t.clone()),
+                _ => {}
+            },
+            QueryToken::Expr(t) if !t.is_empty() => expr_terms.push(t.clone()),
+            QueryToken::Formula(t)
+            | QueryToken::Literal(t)
+            | QueryToken::Text(t)
+            | QueryToken::Fav(t)
+            | QueryToken::Unused(t)
+            | QueryToken::Err(t)
+                if !t.is_empty() =>
+            {
+                name_terms.push(t.clone());
+                expr_terms.push(t.clone());
+            }
+            _ => {}
+        }
+    }
+    for f in extra {
+        if let SearchFilter::Expression(t) = f {
+            let l = t.trim().to_lowercase();
+            if !l.is_empty() {
+                expr_terms.push(l);
+            }
+        }
+    }
+    (name_terms, expr_terms)
+}
+
+/// Find non-overlapping byte ranges inside `text` matching any lowercase needle in `needles`,
+/// preserving UTF-8 character boundaries even when Unicode case folding changes byte lengths.
+pub(in crate::params_dialog) fn highlight_spans(text: &str, needles: &[String]) -> Vec<(usize, usize)> {
+    if text.is_empty() || needles.is_empty() {
+        return Vec::new();
+    }
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for needle in needles {
+        if needle.is_empty() {
+            continue;
+        }
+        let mut cursor = 0usize;
+        while cursor < text.len() {
+            let Some(tail) = text.get(cursor..) else { break };
+            let mut found = None;
+            for (rel_start, _) in tail.char_indices() {
+                let abs_start = cursor + rel_start;
+                let Some(slice) = text.get(abs_start..) else { break };
+                let mut lowered = String::new();
+                for (offset, ch) in slice.char_indices() {
+                    lowered.extend(ch.to_lowercase());
+                    if lowered == *needle {
+                        found = Some((abs_start, abs_start + offset + ch.len_utf8()));
+                        break;
+                    }
+                    if !needle.starts_with(&lowered) {
+                        break;
+                    }
+                }
+                if found.is_some() {
+                    break;
+                }
+            }
+            if let Some((start, end)) = found {
+                ranges.push((start, end));
+                cursor = end;
+            } else {
+                break;
+            }
+        }
+    }
+    if ranges.len() <= 1 {
+        return ranges;
+    }
+    ranges.sort_unstable_by_key(|&(start, end)| (start, end));
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+        } else {
+            merged.push((start, end));
+        }
+    }
+    merged
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct FilterKey {
     base: (String, u64),
     query: String,
+    mode: SearchMode,
+    extra: Vec<SearchFilter>,
     chip: FilterChip,
     tag_filters: BTreeSet<String>,
     tag_match_all: bool,
@@ -216,8 +586,17 @@ pub(in crate::params_dialog) struct DisplayIndex {
     haystacks: Vec<RowHaystack>,
     /// Unique document tags as `(display_name, param_count)`, sorted by usage desc then alpha.
     doc_tags: Vec<(String, usize)>,
+    /// Unique document units as `(label, param_count)` for `Unit` search autocomplete.
+    doc_units: Vec<(String, usize)>,
+    /// Unique parameter names for `Dependencies` autocomplete.
+    doc_param_names: Vec<String>,
+    /// Unique reader names (parameters & features) for `Used by` autocomplete.
+    doc_readers: Vec<String>,
     filter_key: Option<FilterKey>,
     visible_indices: Vec<usize>,
+    /// Lowercase highlight terms active for `Name` and `Expression` cells.
+    name_highlights: Vec<String>,
+    expr_highlights: Vec<String>,
     /// Tab counts `[favorites, groups, dimensions]` under active query + chip + tag filters.
     tab_counts: [usize; 3],
     /// Per-page chip counts `[page][chip_index]` under active query + tag filters (ignoring active chip).
@@ -228,40 +607,72 @@ pub(in crate::params_dialog) struct DisplayIndex {
 }
 
 impl DisplayIndex {
+    #[allow(clippy::too_many_arguments)]
     pub fn ensure(
         &mut self,
+        doc: Option<&solidcraft_engine::doc::Document>,
         key: &(String, u64),
         all: &[Row],
         group_paths: &BTreeMap<u64, String>,
         query: &str,
+        mode: SearchMode,
+        extra: &[SearchFilter],
         chip: FilterChip,
         tag_filters: &BTreeSet<String>,
         tag_match_all: bool,
     ) {
         let base_stale = self.base_key.as_ref() != Some(key) || self.haystacks.len() != all.len();
         if base_stale {
-            self.haystacks = all.iter().map(|r| RowHaystack::from_row(r, group_paths)).collect();
-            let mut counts: BTreeMap<String, (String, usize)> = BTreeMap::new();
+            self.haystacks = all.iter().map(|r| RowHaystack::from_row(doc, r, group_paths)).collect();
+            let mut tag_counts: BTreeMap<String, (String, usize)> = BTreeMap::new();
+            let mut unit_counts: BTreeMap<String, (String, usize)> = BTreeMap::new();
+            let mut readers_set: BTreeSet<String> = BTreeSet::new();
+            let mut names = Vec::with_capacity(all.len());
             for row in all {
+                if row.unnamed.is_none() {
+                    names.push(row.name.clone());
+                }
+                let ulabel = unit_label(&row.unit);
+                unit_counts.entry(ulabel.to_lowercase()).and_modify(|(_, c)| *c += 1).or_insert_with(|| (ulabel.to_owned(), 1));
                 for tag in &row.tags {
                     let lower = tag.to_lowercase();
-                    counts.entry(lower).and_modify(|(_, c)| *c += 1).or_insert_with(|| (tag.clone(), 1));
+                    tag_counts.entry(lower).and_modify(|(_, c)| *c += 1).or_insert_with(|| (tag.clone(), 1));
+                }
+                for reader in &row.readers {
+                    readers_set.insert(reader.strip_prefix("Feature:").unwrap_or(reader).to_owned());
                 }
             }
-            let mut doc_tags: Vec<(String, usize)> = counts.into_values().collect();
+            let mut doc_tags: Vec<(String, usize)> = tag_counts.into_values().collect();
             doc_tags.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())).then_with(|| a.0.cmp(&b.0)));
+            let mut doc_units: Vec<(String, usize)> = unit_counts.into_values().collect();
+            doc_units.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             self.doc_tags = doc_tags;
+            self.doc_units = doc_units;
+            self.doc_param_names = names;
+            self.doc_readers = readers_set.into_iter().collect();
             self.base_key = Some(key.clone());
             self.filter_key = None;
             self.base_rebuilds = self.base_rebuilds.saturating_add(1);
         }
 
-        let fk = FilterKey { base: key.clone(), query: query.trim().to_owned(), chip, tag_filters: tag_filters.clone(), tag_match_all };
+        let fk = FilterKey {
+            base: key.clone(),
+            query: query.trim().to_owned(),
+            mode,
+            extra: extra.to_vec(),
+            chip,
+            tag_filters: tag_filters.clone(),
+            tag_match_all,
+        };
         if self.filter_key.as_ref() == Some(&fk) {
             return;
         }
 
         let tokens = parse_query(&fk.query);
+        let (name_hl, expr_hl) = collect_highlights(&tokens, fk.mode, &fk.extra);
+        self.name_highlights = name_hl;
+        self.expr_highlights = expr_hl;
+
         let ungrouped_lower = tr!("parameters.sheet.ungrouped").to_lowercase();
         self.visible_indices.clear();
         self.tab_counts = [0; 3];
@@ -269,7 +680,10 @@ impl DisplayIndex {
         let chips = [FilterChip::All, FilterChip::Formulas, FilterChip::Literals, FilterChip::Text, FilterChip::Unused, FilterChip::Errors];
         for (idx, (row, hay)) in all.iter().zip(&self.haystacks).enumerate() {
             let default_label = if row.source == "user" && row.user_group.is_none() { ungrouped_lower.as_str() } else { "" };
-            if !hay.matches_tokens(&tokens, default_label) || !hay.matches_tag_filters(&fk.tag_filters, fk.tag_match_all) {
+            if !hay.matches_tokens(&tokens, fk.mode, default_label)
+                || !fk.extra.iter().all(|f| hay.matches_filter(f, default_label))
+                || !hay.matches_tag_filters(&fk.tag_filters, fk.tag_match_all)
+            {
                 continue;
             }
             let on_page = [hay.is_named && hay.favorite, hay.is_named, !hay.is_named];
@@ -311,6 +725,26 @@ impl DisplayIndex {
         &self.doc_tags
     }
 
+    pub fn doc_units(&self) -> &[(String, usize)] {
+        &self.doc_units
+    }
+
+    pub fn doc_param_names(&self) -> &[String] {
+        &self.doc_param_names
+    }
+
+    pub fn doc_readers(&self) -> &[String] {
+        &self.doc_readers
+    }
+
+    pub fn name_highlights(&self) -> &[String] {
+        &self.name_highlights
+    }
+
+    pub fn expr_highlights(&self) -> &[String] {
+        &self.expr_highlights
+    }
+
     /// Resolve a lowercase canonical tag key to its display casing in the document.
     pub fn display_tag<'a>(&'a self, lower_key: &'a str) -> &'a str {
         self.doc_tags.iter().find(|(name, _)| name.to_lowercase() == lower_key).map_or(lower_key, |(name, _)| name.as_str())
@@ -318,7 +752,7 @@ impl DisplayIndex {
 }
 
 /// Classify a parameter row so formulas, direct literals, text, driven dimensions, and errors
-/// are visually distinguishable at a glance (#11978).
+/// are visually distinguishable where appropriate (#11978).
 pub(in crate::params_dialog) fn row_kind(r: &Row) -> RowKind {
     if r.error.is_some() {
         return RowKind::Error;
@@ -332,11 +766,7 @@ pub(in crate::params_dialog) fn row_kind(r: &Row) -> RowKind {
     if expr::is_literal(&r.expression) { RowKind::Literal } else { RowKind::Formula }
 }
 
-pub(in crate::params_dialog) fn kind_column() -> ui_kit::GridColumn {
-    let t = Tokens::get();
-    ui_kit::GridColumn::new("kind", "", 0.0, ui_kit::CellKind::Custom).icon_only().min_content_width(t.control_height)
-}
-
+#[cfg(test)]
 pub(in crate::params_dialog) fn kind_text(r: &Row) -> &'static str {
     match row_kind(r) {
         RowKind::Error => "!",
@@ -345,6 +775,16 @@ pub(in crate::params_dialog) fn kind_text(r: &Row) -> &'static str {
         RowKind::TextLiteral => "T",
         RowKind::Formula => "fx",
         RowKind::Literal => "#",
+    }
+}
+
+/// Subtle expression badge shown inline beside formula/error expressions (no persistent `#` clutter).
+pub(in crate::params_dialog) fn expression_badge(r: &Row) -> Option<(&'static str, bool)> {
+    match row_kind(r) {
+        RowKind::Error => Some(("!", true)),
+        RowKind::Formula => Some(("fx", false)),
+        RowKind::TextFormula => Some(("fxT", false)),
+        RowKind::Literal | RowKind::TextLiteral | RowKind::Driven => None,
     }
 }
 
@@ -359,42 +799,14 @@ pub(in crate::params_dialog) fn kind_label(r: &Row) -> &'static str {
     }
 }
 
-pub(in crate::params_dialog) fn draw_kind(ui: &mut egui::Ui, r: &Row) -> egui::Response {
-    let t = Tokens::get();
-    let kind = row_kind(r);
-    let badge = kind_text(r);
-    let size = egui::vec2(ui.available_width().max(t.control_height), ui.available_height().max(t.space_16 + t.space_4));
-    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
-    if ui.is_rect_visible(rect) {
-        let is_formula = matches!(kind, RowKind::Formula | RowKind::TextFormula);
-        let is_error = kind == RowKind::Error;
-        if is_formula || is_error {
-            let pill_w = (rect.width() - t.space_2).clamp(22.0, 30.0);
-            let pill_h = t.font_small + t.space_6;
-            let pill = egui::Rect::from_center_size(rect.center(), egui::vec2(pill_w, pill_h));
-            let (fill, stroke_col, ink) = if is_error {
-                (t.form_error_fill, t.form_error.gamma_multiply(0.5), t.form_error)
-            } else {
-                (t.form_primary.gamma_multiply(0.24), t.form_primary.gamma_multiply(0.55), t.form_primary)
-            };
-            ui.painter().rect_filled(pill, t.radius_sm, fill);
-            ui.painter().rect_stroke(pill, t.radius_sm, egui::Stroke::new(1.0, stroke_col), egui::StrokeKind::Inside);
-            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, badge, egui::FontId::monospace(t.font_small), ink);
-        } else {
-            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, badge, egui::FontId::monospace(t.font_small), t.form_dim);
-        }
-    }
-    crate::scenario::publish_target(&format!("params:inspect:{}", r.name), rect);
-    response.backing_on_hover_text(kind_label(r))
-}
-
-/// Direct per-row matcher used by unit tests and Shift-selection snapshot.
+/// Direct per-row matcher used by unit tests, navigation, and Shift-selection snapshot.
 pub(in crate::params_dialog) fn matches_row(d: &ParamsDialog, r: &Row) -> bool {
-    let hay = RowHaystack::from_row(r, &d.group_paths);
+    let hay = RowHaystack::from_row(None, r, &d.group_paths);
     let tokens = parse_query(d.filter.trim());
     let ungrouped_lower = tr!("parameters.sheet.ungrouped").to_lowercase();
     let default_label = if r.source == "user" && r.user_group.is_none() { ungrouped_lower.as_str() } else { "" };
-    hay.matches_tokens(&tokens, default_label)
+    hay.matches_tokens(&tokens, d.workbench.search_mode, default_label)
+        && d.workbench.search_filters.iter().all(|f| hay.matches_filter(f, default_label))
         && hay.matches_chip(d.workbench.chip)
         && hay.matches_tag_filters(&d.workbench.tag_filters, d.workbench.tag_match_all)
 }

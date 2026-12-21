@@ -1,27 +1,34 @@
 //! Generation 3 Parameter Manager submodules: shared state, cached display model, responsive
-//! width/dock budgeting, unified hierarchical tree-table presenter, responsive contextual
-//! inspector, global parameter tags UI, and opt-in hierarchical import/export flow (#11978).
+//! width/dock budgeting with hysteresis and resizable splitters, unified intelligent search,
+//! hierarchical tree-table presenter, responsive contextual inspector, global parameter tags UI,
+//! and opt-in hierarchical import/export flow (#11978).
 
 pub(super) mod actions;
 pub(super) mod import_flow;
 pub(super) mod inspector;
 pub(super) mod layout;
 pub(super) mod model;
+pub(super) mod search_bar;
 pub(super) mod tags_ui;
 pub(super) mod tree_presenter;
 
 use std::collections::{BTreeSet, HashMap};
 
-pub(super) const KIND: usize = 9;
 pub(super) const DEFAULT_WIDTH: f32 = layout::DEFAULT_WIDTH;
 
-pub(super) use model::{FilterChip, Scope};
+pub(super) use model::{FilterChip, Scope, SearchFilter, SearchMode};
 
 /// Shared Generation 3 UI state held inside [`super::ParamsDialog`].
 pub(super) struct State {
     pub favorites: bool,
     pub scope: Scope,
     pub chip: FilterChip,
+    /// Active unified search mode (`Name` by default; restored to `Name` on clear-all).
+    pub search_mode: SearchMode,
+    /// Active removable structured search filter chips (Group, Unit, Expr, Value, Comment, Deps, UsedBy).
+    /// Tag chips live in `tag_filters` (preserving multi-tag AND/OR matching) and Type/Unused/Errors
+    /// live in `chip` so all existing commands and tests remain synchronized.
+    pub search_filters: Vec<SearchFilter>,
     /// Active global tag filters stored in canonical lowercase for case-insensitive matching.
     pub tag_filters: BTreeSet<String>,
     /// `true` = AND (parameter must carry every active tag); `false` = OR (any active tag).
@@ -33,6 +40,10 @@ pub(super) struct State {
     pub pending_inspect: Option<(String, f64)>,
     /// Whether the contextual inspector is allowed to display when a parameter is selected.
     pub inspector_enabled: bool,
+    /// Whether initial persisted inspector preference / narrow-first-use default has been resolved.
+    pub inspector_initialized: bool,
+    /// Explicit reorder mode toggled from overflow `…` menu: reveals `⋮⋮` drag handles steadily.
+    pub reorder_mode: bool,
     /// Newly created parameter queued to enter inline leaf-rename on the next frame.
     pub focus_created: Option<String>,
     /// Newly created parameter currently editing its leaf segment.
@@ -41,18 +52,32 @@ pub(super) struct State {
     pub scroll_to_param: Option<String>,
     /// Outer row rect recorded during grid rendering and forwarded to `ui_kit::Table::reveal_row`.
     pub pending_reveal_rect: Option<egui::Rect>,
-    /// Pre-filter band expansion snapshot restored when search, type chip, and tag filters clear.
+    /// Pre-filter band expansion snapshot restored when all search filters clear.
     pub unfiltered: Option<HashMap<String, bool>>,
+    /// Pre-filter vertical scroll offset restored when all search filters clear.
+    pub pre_filter_scroll: Option<f32>,
+    /// One-shot vertical scroll offset applied to the table scroll area after clearing search.
+    pub restore_scroll_y: Option<f32>,
+    /// Most recent vertical scroll offset observed on the parameter table.
+    pub last_scroll_y: f32,
+    /// Last resolved responsive layout tier (used for `±12 pt` hysteresis).
+    pub tier: Option<layout::LayoutTier>,
     /// Current responsive inspector dock computed for the frame.
     pub dock: layout::InspectorDock,
-    /// Whether the table viewport is wide enough to show the inline Comment column simultaneously.
+    /// Whether the table viewport is wide enough to show the inline Comment column automatically.
     pub wide: bool,
+    /// Whether the table viewport is too narrow to keep the `Used by` column inline.
+    pub compact_table: bool,
     /// Active literal scrubber gesture: `(parameter_name, live_value, symmetric_bound)`.
     pub slider: Option<(String, f64, f64)>,
     /// Pending flat-dotted import awaiting explicit user opt-in via `ui_kit::Confirm`.
     pub pending_import: Option<import_flow::PendingImport>,
     /// Inline `+ Add tag…` input text inside the inspector.
     pub tag_input: String,
+    /// Parameter for which the unobtrusive `+ Add tag` disclosure in the inspector was explicitly opened.
+    pub show_tag_editor_for: Option<String>,
+    /// Request focus for `params:wb:tag_input` on the next frame after opening `+ Add tag`.
+    pub focus_tag_input: bool,
     /// Whether the document-wide Tag Manager `ui_kit::Confirm` modal is open.
     pub manage_tags_open: bool,
     /// Active inline rename inside the Tag Manager: `(old_tag, draft_new_tag)`.
@@ -67,7 +92,9 @@ pub(super) struct State {
     pub show_comments_col: bool,
     /// Set by `Ctrl+F` to focus the search box on the current frame.
     pub focus_search: bool,
-    /// Cached pre-lowered row index, counts, and tag catalog keyed by document revision & filters.
+    /// Set by "Restore default size" in overflow menu; consumed in `params_dialog::show`.
+    pub restore_default_size: bool,
+    /// Cached pre-lowered row index, counts, and autocomplete catalogs keyed by doc revision & filters.
     pub index: model::DisplayIndex,
 }
 
@@ -77,21 +104,32 @@ impl Default for State {
             favorites: false,
             scope: Scope::All,
             chip: FilterChip::All,
+            search_mode: SearchMode::Name,
+            search_filters: Vec::new(),
             tag_filters: BTreeSet::new(),
             tag_match_all: true,
             inspected: None,
             pending_inspect: None,
             inspector_enabled: true,
+            inspector_initialized: false,
+            reorder_mode: false,
             focus_created: None,
             naming_created: None,
             scroll_to_param: None,
             pending_reveal_rect: None,
             unfiltered: None,
+            pre_filter_scroll: None,
+            restore_scroll_y: None,
+            last_scroll_y: 0.0,
+            tier: None,
             dock: layout::InspectorDock::Hidden,
             wide: false,
+            compact_table: false,
             slider: None,
             pending_import: None,
             tag_input: String::new(),
+            show_tag_editor_for: None,
+            focus_tag_input: false,
             manage_tags_open: false,
             manage_tags_rename: None,
             bulk_tag_input: String::new(),
@@ -99,6 +137,7 @@ impl Default for State {
             properties_open: false,
             show_comments_col: false,
             focus_search: false,
+            restore_default_size: false,
             index: model::DisplayIndex::default(),
         }
     }
@@ -120,11 +159,26 @@ impl State {
 
     pub fn reset_document(&mut self) {
         let inspector_enabled = self.inspector_enabled;
-        *self = Self { inspector_enabled, ..Self::default() };
+        let inspector_initialized = self.inspector_initialized;
+        let tier = self.tier;
+        *self = Self { inspector_enabled, inspector_initialized, tier, ..Self::default() };
     }
 
     pub fn filtered(&self, query: &str) -> bool {
-        !query.trim().is_empty() || self.chip != FilterChip::All || !self.tag_filters.is_empty()
+        !query.trim().is_empty()
+            || self.chip != FilterChip::All
+            || !self.tag_filters.is_empty()
+            || !self.search_filters.is_empty()
+            || matches!(self.search_mode, SearchMode::Unused | SearchMode::Errors)
+    }
+
+    /// Clear every active search filter, tag filter, chip, and reset mode back to `Name`.
+    pub fn clear_filters(&mut self, query: &mut String) {
+        query.clear();
+        self.search_mode = SearchMode::Name;
+        self.search_filters.clear();
+        self.chip = FilterChip::All;
+        self.tag_filters.clear();
     }
 
     pub fn has_modal(&self) -> bool {

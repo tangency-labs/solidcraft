@@ -11,7 +11,7 @@ use solidcraft_theme::Tokens;
 
 use super::super::*;
 use super::layout::InspectorDock;
-use super::model::{RowKind, kind_label, kind_text, reads, row_kind};
+use super::model::{RowKind, expression_badge, kind_label, reads, row_kind};
 use super::{actions, tags_ui};
 
 pub(in crate::params_dialog) fn show(
@@ -48,16 +48,13 @@ pub(in crate::params_dialog) fn show(
                     (None, None) => (show_value(row), false),
                 };
 
-                // Card header: type glyph, bold parameter name, favorite star, right-pinned close button.
+                // Card header: subtle formula/error indicator (only when non-literal), bold name, star, close.
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = t.space_6;
-                    let kind = row_kind(row);
-                    let glyph_color = match kind {
-                        RowKind::Error => t.form_error,
-                        RowKind::Formula | RowKind::TextFormula => t.form_primary,
-                        _ => t.form_dim,
-                    };
-                    ui.add(egui::Label::new(egui::RichText::new(kind_text(row)).monospace().strong().color(glyph_color)));
+                    if let Some((badge, is_error)) = expression_badge(row) {
+                        let glyph_color = if is_error { t.form_error } else { t.form_primary };
+                        ui.add(egui::Label::new(egui::RichText::new(badge).monospace().strong().color(glyph_color)));
+                    }
                     let title = if row.unnamed.is_some() { tr!("parameters.redesign.unnamed_driven") } else { row.name.as_str() };
                     let tip = format!("{title} · {}", kind_label(row));
                     let title_max = if dock == InspectorDock::Bottom {
@@ -114,8 +111,8 @@ pub(in crate::params_dialog) fn show(
                         tags_ui::inspector_section(app, ui, d, row);
                         // Multi-line framed Comment editor
                         comment_section(app, ui, d, row, inner_w);
-                        // Collapsible Properties drawer (Qualified Path + Copy, Group, Source)
-                        properties_section(ui, d, row);
+                        // Collapsible Properties drawer (Qualified Path + Copy, Group, Unit, Source)
+                        properties_section(app, ui, d, row);
                     });
             });
         })
@@ -243,7 +240,7 @@ fn dependency_section(
             ui.spacing_mut().item_spacing.x = t.space_4;
             ui.spacing_mut().item_spacing.y = t.space_4;
             for dep in &uses {
-                let prefix = all.iter().find(|r| r.name == *dep).map_or("#", kind_text);
+                let prefix = all.iter().find(|r| r.name == *dep).and_then(expression_badge).map(|(b, _)| b);
                 let chip = nav_pill(ui, prefix, dep);
                 crate::scenario::publish_target(&format!("params:wb:dep:{dep}"), chip.rect);
                 if chip.clicked() {
@@ -266,8 +263,8 @@ fn dependency_section(
             ui.spacing_mut().item_spacing.y = t.space_4;
             for reader in &row.readers {
                 let (prefix, display) = match reader.strip_prefix("Feature:") {
-                    Some(feature) => ("▸", feature),
-                    None => (all.iter().find(|r| r.name == *reader).map_or("#", kind_text), reader.as_str()),
+                    Some(feature) => (Some("▸"), feature),
+                    None => (all.iter().find(|r| r.name == *reader).and_then(expression_badge).map(|(b, _)| b), reader.as_str()),
                 };
                 let chip = nav_pill(ui, prefix, display);
                 crate::scenario::publish_target(&format!("params:wb:used_by:{reader}"), chip.rect);
@@ -283,10 +280,13 @@ fn dependency_section(
     }
 }
 
-/// Clickable read-only navigation pill (`# servo.width`) with NO `×` delete button.
-fn nav_pill(ui: &mut egui::Ui, prefix: &str, name: &str) -> egui::Response {
+/// Clickable read-only navigation pill (`servo.width` or `fx  span`) with NO `×` delete button.
+fn nav_pill(ui: &mut egui::Ui, prefix: Option<&str>, name: &str) -> egui::Response {
     let t = Tokens::get();
-    let text = format!("{prefix}  {name}");
+    let text = match prefix {
+        Some(p) => format!("{p}  {name}"),
+        None => name.to_owned(),
+    };
     let font = egui::FontId::monospace(t.font_small);
     let galley = ui.painter().layout_no_wrap(text.clone(), font, t.form_ink);
     let pad_x = t.space_8;
@@ -352,7 +352,7 @@ fn comment_section(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, 
     }
 }
 
-fn properties_section(ui: &mut egui::Ui, d: &mut ParamsDialog, row: &Row) {
+fn properties_section(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, row: &Row) {
     let t = Tokens::get();
     ui.add_space(t.space_2);
     let arrow = if d.workbench.properties_open { "▾" } else { "▸" };
@@ -399,7 +399,22 @@ fn properties_section(ui: &mut egui::Ui, d: &mut ParamsDialog, row: &Row) {
             ui.add(egui::Label::new(egui::RichText::new(tr!("parameters.inspector.group")).color(t.form_dim)));
             ui.add(egui::Label::new(egui::RichText::new(group_label).monospace()).truncate());
         });
-        // Source / Kind
+        // Unit & Source / Kind (ensures unit stays editable/visible in Inspector on narrow layouts)
+        if row.source == "user" && !row.read_only {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = t.space_6;
+                ui.add(egui::Label::new(egui::RichText::new(solidcraft_ui_text::tr_label("Unit")).color(t.form_dim)));
+                let units: Vec<_> = UNITS.iter().map(|u| unit_label(u)).collect();
+                let mut selected = UNITS.iter().position(|u| *u == row.unit).unwrap_or(0);
+                let before = selected;
+                let _ = ui_kit::dropdown(ui, &format!("inspector_unit:{}", row.name), &mut selected, &units);
+                if selected != before
+                    && let Some(&next_unit) = UNITS.get(selected)
+                {
+                    redesign::edit_cell(app, ui.ctx(), d, row, "inspector", UNIT, unit_label(next_unit).to_owned());
+                }
+            });
+        }
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = t.space_6;
             ui.add(egui::Label::new(egui::RichText::new(tr!("parameters.inspector.source")).color(t.form_dim)));

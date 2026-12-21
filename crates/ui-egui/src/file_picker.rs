@@ -851,6 +851,8 @@ mod tests {
         }));
         crate::params_dialog::open(&mut h.app);
         h.frames(2);
+        h.step(&json!({"click": {"handle": "params:io:menu"}})).unwrap();
+        h.frames(2);
         h.step(&json!({"click": {"handle": "params:import"}})).unwrap();
         h.frames(2);
         h.app.params = None;

@@ -17,6 +17,10 @@ fn setup(dark: bool, ppp: f32) -> Harness {
 }
 
 fn capture(h: &mut Harness, name: &str) -> (image::RgbaImage, egui::FullOutput) {
+    capture_after(h, name, None)
+}
+
+fn capture_after(h: &mut Harness, name: &str, click_handle: Option<&str>) -> (image::RgbaImage, egui::FullOutput) {
     // Control calls run layout frames. A fresh context ensures this renderer receives
     // the initial font atlas and every icon texture, including the white fill texel.
     h.ctx = egui::Context::default();
@@ -26,6 +30,23 @@ fn capture(h: &mut Harness, name: &str) -> (image::RgbaImage, egui::FullOutput) 
     let mut textures: HashMap<TextureId, ColorImage> = HashMap::new();
     for _ in 0..8 {
         raster::paint(h, &mut textures, vec![]);
+    }
+    if let Some(handle) = click_handle {
+        let at = scenario::rect_of(handle).unwrap().center();
+        raster::paint(h, &mut textures, vec![egui::Event::PointerMoved(at)]);
+        raster::paint(
+            h,
+            &mut textures,
+            vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }],
+        );
+        raster::paint(
+            h,
+            &mut textures,
+            vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }],
+        );
+        for _ in 0..3 {
+            raster::paint(h, &mut textures, vec![]);
+        }
     }
     if name.starts_with("crash-") {
         // ScrollAreaOutput reports the viewport before auto-shrink; use the painted list bounds.
@@ -67,27 +88,41 @@ fn parameter_transfer_buttons_use_existing_distinct_tray_arrows_at_1x_and_2x() {
             let (image, out) = capture(&mut h, &format!("parameters-{dark}-{ppp}x"));
             let meshes = h.ctx.tessellate(out.shapes, ppp);
             let t = Tokens::get();
+            let io_button = scenario::rect_of("params:io:menu").unwrap();
+            let expected_io = format!("icon:import_tray:{}", (t.space_14 * ppp) as u32);
+            assert!(
+                meshes.iter().any(|clipped| match &clipped.primitive {
+                    egui::epaint::Primitive::Mesh(mesh) =>
+                        h.ctx.tex_manager().read().meta(mesh.texture_id).is_some_and(|meta| meta.name == expected_io)
+                            && mesh.vertices.iter().any(|v| io_button.contains(v.pos)),
+                    _ => false,
+                }),
+                "Import / Export trigger must render {expected_io} inside its own button"
+            );
+            let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/popup-regressions");
+            crop(&image, io_button, ppp).save(dir.join(format!("import_tray-menu-{dark}-{ppp}x.png"))).unwrap();
+
+            // Open the consolidated Import / Export dropdown inside the raster pass and verify distinct tray icons.
+            let (menu_image, menu_out) = capture_after(&mut h, &format!("parameters-io-menu-{dark}-{ppp}x"), Some("params:io:menu"));
+            let menu_meshes = h.ctx.tessellate(menu_out.shapes, ppp);
             for (label, id, handle) in [
                 ("Import", "import_tray", "params:import"),
                 ("Export CSV", "export_tray", "params:export_csv"),
                 ("Export JSON", "export_tray", "params:export_json"),
             ] {
-                let button = scenario::rect_of(handle).unwrap();
-                // Narrow headers use the kit's icon-only button; labelled actions keep 14 pt icons.
-                let icon_side = if button.width() <= t.control_height { button.width() - 2.0 * t.form_icon_inset } else { t.space_14 };
-                let expected = format!("icon:{id}:{}", (icon_side * ppp) as u32);
+                let row = scenario::rect_of(handle).unwrap();
                 assert_ne!(solidcraft_ui_egui::icon_svg::resolve(id).master, "placeholder");
+                let prefix = format!("icon:{id}:");
                 assert!(
-                    meshes.iter().any(|clipped| match &clipped.primitive {
+                    menu_meshes.iter().any(|clipped| match &clipped.primitive {
                         egui::epaint::Primitive::Mesh(mesh) =>
-                            h.ctx.tex_manager().read().meta(mesh.texture_id).is_some_and(|meta| meta.name == expected)
-                                && mesh.vertices.iter().any(|v| button.contains(v.pos)),
+                            h.ctx.tex_manager().read().meta(mesh.texture_id).is_some_and(|meta| meta.name.starts_with(&prefix))
+                                && mesh.vertices.iter().any(|v| row.contains(v.pos)),
                         _ => false,
                     }),
-                    "{label} must render {expected} inside its own button"
+                    "{label} must render {id} inside its menu row"
                 );
-                let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/popup-regressions");
-                crop(&image, button, ppp).save(dir.join(format!("{id}-{label}-{dark}-{ppp}x.png"))).unwrap();
+                crop(&menu_image, row, ppp).save(dir.join(format!("{id}-{label}-{dark}-{ppp}x.png"))).unwrap();
             }
             assert_ne!(solidcraft_ui_egui::icon_svg::resolve("import_tray").master, solidcraft_ui_egui::icon_svg::resolve("export_tray").master);
         }

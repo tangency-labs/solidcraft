@@ -160,10 +160,12 @@ pub(super) fn column_order(d: &ParamsDialog) -> &'static [usize] {
         &[STAR, NAME, MEASURES, EXPRESSION, VALUE, ACTIONS]
     } else if d.redesign.narrow {
         &[STAR, NAME, EXPRESSION, VALUE, ACTIONS]
+    } else if d.workbench.compact_table {
+        &[STAR, NAME, EXPRESSION, VALUE, UNIT, ACTIONS]
     } else if d.workbench.wide || d.workbench.show_comments_col {
-        &[STAR, params::KIND, NAME, EXPRESSION, VALUE, UNIT, COMMENT, USED, ACTIONS]
+        &[STAR, NAME, EXPRESSION, VALUE, UNIT, COMMENT, USED, ACTIONS]
     } else {
-        &[STAR, params::KIND, NAME, EXPRESSION, VALUE, UNIT, USED, ACTIONS]
+        &[STAR, NAME, EXPRESSION, VALUE, UNIT, USED, ACTIONS]
     }
 }
 
@@ -181,19 +183,19 @@ pub(super) fn columns(name_floor: f32, unit_width: f32, order: &[usize], tree_de
     if !order.contains(&MEASURES) {
         let narrow = !order.contains(&UNIT);
         if !narrow {
-            // Reserve space inside STAR for the leftmost `⋮⋮` drag grip + `│ / ├─ / └─` tree lines + `★`.
-            let star_gutter = (t.control_height + 12.0 + tree_depth.min(4) as f32 * t.space_14).min(82.0);
+            // Reserve space inside STAR for the hover/focus `⋮⋮` drag grip + `│ / ├─ / └─` tree lines + `★`.
+            let star_gutter = (t.control_height + 10.0 + tree_depth.min(4) as f32 * t.space_14).min(78.0);
             all[STAR] = all[STAR].clone().min_content_width(star_gutter);
         }
-        all[NAME] = ui_kit::GridColumn::new("name", "Name", 2.0, ui_kit::CellKind::Text).flex().min_content_width(name_floor);
-        all[EXPRESSION] = ui_kit::GridColumn::new("expression", "Expression", 1.85, ui_kit::CellKind::Expression)
+        all[NAME] = ui_kit::GridColumn::new("name", "Name", 2.05, ui_kit::CellKind::Text).flex().min_content_width(name_floor);
+        all[EXPRESSION] = ui_kit::GridColumn::new("expression", "Expression", 1.95, ui_kit::CellKind::Expression)
             .flex()
             .edit_on_click()
-            .min_content_width(if narrow { 82.0 } else { 108.0 });
-        all[VALUE] = all[VALUE].clone().min_content_width(if narrow { 56.0 } else { 64.0 });
+            .min_content_width(if narrow { 72.0 } else { 116.0 });
+        // Keep numeric readouts like `27.0000` / `27.0000 mm` completely unclipped across widths.
+        all[VALUE] = all[VALUE].clone().min_content_width(if narrow { 92.0 } else { 72.0 });
         all[USED] = all[USED].clone().min_content_width(42.0);
     }
-    all.push(params::model::kind_column());
     order.iter().filter_map(|index| all.get(*index).cloned()).collect()
 }
 
@@ -1039,16 +1041,37 @@ pub(super) fn name_prefix(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsD
 
 pub(super) fn states(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, all: &[Row], filtered: &[&Row]) {
     let visible = filtered.iter().any(|r| named(r) == (d.redesign.view == View::Named));
+    let is_filtered = d.workbench.filtered(&d.filter);
     if !visible {
-        let key = match (d.redesign.view, d.filter.is_empty()) {
+        let key = match (d.redesign.view, !is_filtered) {
             (View::Named, true) => "parameters.redesign.empty_named",
             (View::Dimensions, true) => "parameters.redesign.empty_dimensions",
             _ => "parameters.redesign.no_matches",
         };
         ui_kit::text(ui, tr(key), ui_kit::Text::Hint("empty_parameters"));
-        if d.redesign.view == View::Named && ui_kit::button(ui, tr!("parameters.redesign.browse"), ui_kit::Button::Normal).clicked() {
-            d.redesign.view = View::Dimensions;
-        }
+        ui.horizontal(|ui| {
+            if is_filtered {
+                let clear = ui_kit::button(ui, tr!("parameters.search.clear_all"), ui_kit::Button::Normal);
+                crate::scenario::publish_target("params:search:empty_clear", clear.rect);
+                if clear.clicked() {
+                    d.workbench.clear_filters(&mut d.filter);
+                    d.workbench.scope = params::Scope::All;
+                }
+            }
+            if d.redesign.view == View::Named {
+                if !d.workbench.favorites {
+                    let add = ui_kit::icon_label_button(ui, tr!("parameters.tree.add_parameter"), "plus", true, false);
+                    crate::scenario::publish_target("params:search:empty_add", add.rect);
+                    if add.clicked() {
+                        let target = if let params::Scope::Group(id) = d.workbench.scope { Some(id) } else { None };
+                        params::tree_presenter::begin_inline_add_in_group(app, d, target);
+                    }
+                }
+                if ui_kit::button(ui, tr!("parameters.redesign.browse"), ui_kit::Button::Normal).clicked() {
+                    d.redesign.view = View::Dimensions;
+                }
+            }
+        });
     }
     for r in all.iter().filter(|r| r.error.is_some()) {
         let message = tr!("parameters.redesign.row_error", name = &r.name, error = r.error.as_deref().unwrap_or_default());

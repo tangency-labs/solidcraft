@@ -1,102 +1,40 @@
-//! Global Parameter Tags UI: multi-tag filter dropdown (AND/OR), active filter strip,
-//! inspector tag chip editor with autocomplete, document-wide Tag Manager modal, and bulk tag
-//! assignment for multi-selected parameters.
+//! Global Parameter Tags UI: unobtrusive inspector tag editor with autocomplete, document-wide
+//! Tag Manager modal, and bulk tag assignment for multi-selected parameters.
+//!
+//! Tag filtering itself lives cleanly inside the unified search bar (`params/search_bar.rs`).
+//! When neither the selected parameter nor the document uses any tags yet, the inspector shows
+//! only a quiet `+ Add tag` disclosure button so tag-free workflows stay completely uncluttered.
 
 use serde_json::{Value, json};
 use solidcraft_theme::Tokens;
 
 use super::super::*;
 
-/// Compact `Tags ▾` filter dropdown in the header bar (shown when the document has tags or an
-/// active tag filter).
-pub(in crate::params_dialog) fn filter_dropdown(ui: &mut egui::Ui, d: &mut ParamsDialog) {
-    let doc_tags: Vec<(String, usize)> = d.workbench.index.doc_tags().to_vec();
-    if doc_tags.is_empty() && d.workbench.tag_filters.is_empty() {
-        return;
-    }
-    let active_count = d.workbench.tag_filters.len();
-    let label = if active_count == 0 {
-        format!("{} ▾", tr!("parameters.tags.filter"))
-    } else {
-        format!("{} ({active_count}) ▾", tr!("parameters.tags.filter"))
-    };
-    let mut items = Vec::new();
-    for (index, (tag, count)) in doc_tags.iter().enumerate() {
-        let lower = tag.to_lowercase();
-        let mut item = ui_kit::Item::action(&format!("tag:{index}"), &format!("{tag} ({count})"), "filter");
-        item.checked = Some(d.workbench.tag_filters.contains(&lower));
-        items.push(item);
-    }
-    if active_count >= 2 {
-        let mode_label = if d.workbench.tag_match_all { tr!("parameters.tags.any_match") } else { tr!("parameters.tags.all_match") };
-        items.push(ui_kit::Item::action("mode:toggle", mode_label, "filter"));
-    }
-    if active_count > 0 {
-        items.push(ui_kit::Item::action("tags:clear", tr!("parameters.redesign.clear_selection"), "close"));
-    }
-    items.push(ui_kit::Item::action("tags:manage", tr!("parameters.tags.manage"), "rename"));
-
-    let _names = solidcraft_ui_text::resolved_labels();
-    let btn = ui_kit::button(ui, &label, ui_kit::Button::Normal);
-    crate::scenario::publish_target("params:tags:filter", btn.rect);
-    if let Some(pick) = ui_kit::Menu::button_items(&btn, &items) {
-        if pick.id == "tags:clear" {
-            d.workbench.tag_filters.clear();
-            d.reset_scroll = true;
-        } else if pick.id == "mode:toggle" {
-            d.workbench.tag_match_all = !d.workbench.tag_match_all;
-            d.reset_scroll = true;
-        } else if pick.id == "tags:manage" {
-            d.workbench.manage_tags_open = true;
-            d.workbench.manage_tags_rename = None;
-        } else if let Some(idx) = pick.id.strip_prefix("tag:").and_then(|s| s.parse::<usize>().ok())
-            && let Some((tag, _)) = doc_tags.get(idx)
-        {
-            let lower = tag.to_lowercase();
-            if !d.workbench.tag_filters.remove(&lower) {
-                d.workbench.tag_filters.insert(lower);
-            }
-            d.reset_scroll = true;
-        }
-    }
-}
-
-/// Active tag filter pills strip directly below the toolbar (zero height when no tag is active).
-pub(in crate::params_dialog) fn active_filter_strip(ui: &mut egui::Ui, d: &mut ParamsDialog) {
-    if d.workbench.tag_filters.is_empty() {
-        return;
-    }
-    let active: Vec<(String, String)> = d.workbench.tag_filters.iter().map(|k| (k.clone(), d.workbench.index.display_tag(k).to_owned())).collect();
-    ui.horizontal_wrapped(|ui| {
-        let t = Tokens::get();
-        ui.spacing_mut().item_spacing.x = t.space_4;
-        if active.len() >= 2 {
-            let mode_text = if d.workbench.tag_match_all { tr!("parameters.tags.all_match") } else { tr!("parameters.tags.any_match") };
-            let toggle = ui_kit::button(ui, mode_text, ui_kit::Button::Normal);
-            crate::scenario::publish_target("params:tags:mode", toggle.rect);
-            if toggle.clicked() {
-                d.workbench.tag_match_all = !d.workbench.tag_match_all;
-                d.reset_scroll = true;
-            }
-        }
-        let _names = solidcraft_ui_text::resolved_labels();
-        for (lower, display) in active {
-            let pill = ui_kit::button(ui, format!("{display} ×"), ui_kit::Button::Normal);
-            crate::scenario::publish_target(&format!("params:tags:active:{lower}"), pill.rect);
-            if pill.clicked() {
-                d.workbench.tag_filters.remove(&lower);
-                d.reset_scroll = true;
-            }
-        }
-    });
-}
-
-/// Contextual Inspector tag chips (with `×` remove) and `+ Add tag…` autocomplete input.
+/// Contextual Inspector tag chips (with `×` remove) and unobtrusive `+ Add tag…` input.
 pub(in crate::params_dialog) fn inspector_section(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, row: &Row) {
     if row.unnamed.is_some() {
         return;
     }
     let t = Tokens::get();
+    let doc_has_tags = !d.workbench.index.doc_tags().is_empty();
+    let explicitly_shown = d.workbench.show_tag_editor_for.as_deref() == Some(row.name.as_str());
+
+    // Keep tag controls unobtrusive when neither this parameter nor the design uses tags yet.
+    if row.tags.is_empty() && !doc_has_tags && !explicitly_shown {
+        let add_link = ui
+            .add(
+                egui::Button::new(egui::RichText::new(format!("+ {}", tr!("parameters.tags.add_placeholder"))).size(t.font_small).color(t.form_dim))
+                    .frame(false),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        crate::scenario::publish_target("params:wb:tag_reveal", add_link.rect);
+        if add_link.clicked() {
+            d.workbench.show_tag_editor_for = Some(row.name.clone());
+            d.workbench.focus_tag_input = true;
+        }
+        return;
+    }
+
     let mut remove_tag: Option<String> = None;
     let id = ui.make_persistent_id(("inspector_tag_add", &row.name));
     let mut commit_tag: Option<String> = None;
@@ -134,6 +72,9 @@ pub(in crate::params_dialog) fn inspector_section(app: &mut SolveApp, ui: &mut e
         }
         ui_kit::cell_editor(ui, id, &mut d.workbench.tag_input, tr!("parameters.tags.add_placeholder"), false)
     };
+    if std::mem::take(&mut d.workbench.focus_tag_input) {
+        response.request_focus();
+    }
     crate::scenario::publish_target("params:wb:tag_input", response.rect);
 
     if response.has_focus() {

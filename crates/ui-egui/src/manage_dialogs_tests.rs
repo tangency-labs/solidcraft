@@ -433,9 +433,16 @@ fn parameter_inventory_remains_reachable_with_regular_draft_rows() {
     h.app.preferences.language = "en".into();
     h.app.start("parameters.change");
     h.frames(4);
-    for handle in ["dialog:Filter", "params:import", "params:export_csv", "params:export_json", "params:view:named", "params:view:dimensions"] {
+    for handle in ["dialog:Filter", "params:search:mode", "params:io:menu", "params:view:named", "params:view:dimensions"] {
         assert!(scenario::handle_at(handle).is_some(), "missing inventory control {handle}");
     }
+    h.step(&json!({"click":{"handle":"params:io:menu"}})).unwrap();
+    h.frames(2);
+    for handle in ["params:import", "params:export_csv", "params:export_json"] {
+        assert!(scenario::handle_at(handle).is_some(), "missing consolidated I/O menu item {handle}");
+    }
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.frames(2);
     h.step(&json!({"click":{"handle":"params:view:dimensions"}})).unwrap();
     assert!(scenario::handle_at("param:width").is_none(), "Named inputs stay out of Dimensions");
     assert_eq!(scenario::count_of("params:dimensions:count"), Some(3.0));

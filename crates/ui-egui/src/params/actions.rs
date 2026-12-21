@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use serde_json::{Value, json};
 
 use super::super::*;
-use super::{FilterChip, Scope};
+use super::Scope;
 
 pub(in crate::params_dialog) fn reveal_group(d: &mut ParamsDialog, group: Option<u64>) {
     let mut next = group;
@@ -56,9 +56,7 @@ fn taken_parameter_names<'a>(doc: &'a solidcraft_engine::doc::Document, d: &'a P
 
 pub(in crate::params_dialog) fn quick_add(app: &mut SolveApp, d: &mut ParamsDialog, group: Option<u64>) {
     if d.adding && has_draft(d) {
-        d.filter.clear();
-        d.workbench.chip = FilterChip::All;
-        d.workbench.tag_filters.clear();
+        d.workbench.clear_filters(&mut d.filter);
         if let Some(previous) = d.workbench.unfiltered.take() {
             d.bands = previous;
         }
@@ -103,9 +101,7 @@ pub(in crate::params_dialog) fn quick_add(app: &mut SolveApp, d: &mut ParamsDial
     }
     d.error = None;
     d.clear_add();
-    d.filter.clear();
-    d.workbench.chip = FilterChip::All;
-    d.workbench.tag_filters.clear();
+    d.workbench.clear_filters(&mut d.filter);
     if let Some(previous) = d.workbench.unfiltered.take() {
         d.bands = previous;
     }
@@ -183,9 +179,7 @@ pub(in crate::params_dialog) fn duplicate_parameter(app: &mut SolveApp, d: &mut 
         d.workbench.favorites = false;
     }
     if d.workbench.filtered(&d.filter) {
-        d.filter.clear();
-        d.workbench.chip = FilterChip::All;
-        d.workbench.tag_filters.clear();
+        d.workbench.clear_filters(&mut d.filter);
         if let Some(previous) = d.workbench.unfiltered.take() {
             d.bands = previous;
         }
@@ -213,9 +207,7 @@ pub(in crate::params_dialog) fn navigate_to_parameter(d: &mut ParamsDialog, all:
         d.workbench.favorites = false;
     }
     if !super::model::matches_row(d, row) {
-        d.filter.clear();
-        d.workbench.chip = FilterChip::All;
-        d.workbench.tag_filters.clear();
+        d.workbench.clear_filters(&mut d.filter);
         if let Some(previous) = d.workbench.unfiltered.take() {
             d.bands = previous;
         }

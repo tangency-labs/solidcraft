@@ -404,6 +404,8 @@ pub struct TreeBand<'a> {
     pub key: &'a str,
     pub label: &'a str,
     pub count: usize,
+    /// Whether to display the rounded count pill beside the group label (typically only when collapsed).
+    pub show_count: bool,
     pub depth: usize,
     pub icon: &'a str,
     pub colour_bar: Option<egui::Color32>,
@@ -864,19 +866,23 @@ impl<'a> Table<'a> {
         }
         let text = if band.preserve_case { band.label.to_owned() } else { band.label.to_uppercase() };
         let mut job = egui::text::LayoutJob::single_section(text, format);
-        let count_text = band.count.to_string();
-        let count_galley = painter.layout_no_wrap(count_text, egui::FontId::proportional(t.font_panel), t.form_dim);
-        let count_width = count_galley.size().x + t.space_12;
-        job.wrap.max_width = (trail_left - t.space_8 - count_width - t.space_8 - left).max(0.0);
+        let count_galley =
+            band.show_count.then(|| painter.layout_no_wrap(band.count.to_string(), egui::FontId::proportional(t.font_panel), t.form_dim));
+        let count_reserve = count_galley.as_ref().map_or(0.0, |g| g.size().x + t.space_12 + t.space_8);
+        job.wrap.max_width = (trail_left - t.space_8 - count_reserve - left).max(0.0);
         job.wrap.max_rows = 1;
         let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
         let label_width = galley.size().x;
         let label_half = galley.size().y * 0.5;
         painter.galley(egui::pos2(left, rect.center().y - label_half), galley, t.form_ink);
-        let pill = egui::Rect::from_min_size(egui::pos2(left + label_width + t.space_8, rect.center().y - t.space_8), vec2(count_width, t.space_16));
-        if pill.right() <= trail_left {
-            painter.rect_filled(pill, (t.space_16 * 0.5).round() as u8, t.selected_bg);
-            painter.galley(crate::text::centred_in(&painter, &count_galley, pill.center()), count_galley, t.form_dim);
+        if let Some(count_galley) = count_galley {
+            let count_width = count_galley.size().x + t.space_12;
+            let pill =
+                egui::Rect::from_min_size(egui::pos2(left + label_width + t.space_8, rect.center().y - t.space_8), vec2(count_width, t.space_16));
+            if pill.right() <= trail_left {
+                painter.rect_filled(pill, (t.space_16 * 0.5).round() as u8, t.selected_bg);
+                painter.galley(crate::text::centred_in(&painter, &count_galley, pill.center()), count_galley, t.form_dim);
+            }
         }
         if response.has_focus() {
             painter.add(super::CardSurface(t).focus(rect.shrink2(vec2(t.space_4, t.space_2 * 0.5)), t.radius_md));
