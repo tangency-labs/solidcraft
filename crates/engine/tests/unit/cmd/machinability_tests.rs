@@ -357,3 +357,49 @@ fn narrow_gaps_cover_boss_channels_and_ignore_rib_separated_grooves() {
     assert_eq!(found(&r, "narrow_gap"), 0, "{r}");
     assert_eq!(r["narrow_gaps_checked"], false, "{r}");
 }
+
+/// The surface kinds of the faces the reply names as not judged, sorted.
+fn unjudged_kinds(r: &Value) -> Vec<String> {
+    let mut kinds: Vec<String> =
+        r["unjudged_faces"].as_array().map_or_else(Vec::new, |a| a.iter().filter_map(|f| f["surface"].as_str().map(str::to_string)).collect());
+    kinds.sort();
+    kinds
+}
+
+#[test]
+fn faces_on_a_cone_or_a_sphere_are_named_as_not_judged() {
+    // An apex-down cone: its side is not a plane or a cylinder, so it is never judged (not an
+    // undercut either, which this check does not change), and the reply must say so.
+    let mut s = crate::session();
+    run(&mut s, "solid.cone", json!({"radius": 10, "top_radius": 0, "height": 15, "base": [0, 0, 20], "axis": [0, 0, -1], "body_name": "Cone"}));
+    let r = run(&mut s, "inspect.machinability", json!({}));
+    assert_eq!(unjudged_kinds(&r), ["cone"], "{r}");
+    assert_eq!(r["summary"]["unjudged_faces"], 1, "{r}");
+    assert_eq!(r["summary"]["undercuts"], 0, "{r}");
+    assert_eq!(r["unjudged_faces"][0]["body"], "Cone", "{r}");
+    let warnings = r["warnings"].as_array().cloned().unwrap_or_default();
+    assert_eq!(warnings.len(), 1, "{r}");
+    let text = warnings[0].as_str().unwrap_or_default();
+    assert!(text.contains("1 face was not judged") && text.contains("1 cone"), "{text}");
+
+    // A sphere is one face on a surface that is not judged.
+    let mut s = crate::session();
+    run(&mut s, "solid.sphere", json!({"radius": 8, "center": [0, 0, 0], "body_name": "Ball"}));
+    let r = run(&mut s, "inspect.machinability", json!({"setups": [[0, 0, 1], [1, 0, 0]]}));
+    assert_eq!(unjudged_kinds(&r), ["sphere"], "{r}");
+    assert_eq!(r["summary"]["unjudged_faces"], 1, "{r}");
+    assert_eq!(r["warnings"].as_array().map(Vec::len), Some(1), "{r}");
+}
+
+#[test]
+fn a_prismatic_body_names_no_unjudged_faces() {
+    // Planes and cylinders are judged: a plate with a pocket, and a drilled hole, list none.
+    let mut s = crate::session();
+    plate(&mut s, 40.0, 30.0, 10.0);
+    pocket(&mut s, (10.0, 8.0), (20.0, 14.0), 4.0);
+    run(&mut s, "solid.cylinder", json!({"diameter": 4, "height": 20, "base": [5, 5, -5], "operation": "cut"}));
+    let r = run(&mut s, "inspect.machinability", json!({"setups": [[0, 0, 1], [1, 0, 0]]}));
+    assert_eq!(r["unjudged_faces"], json!([]), "{r}");
+    assert_eq!(r["warnings"], json!([]), "{r}");
+    assert_eq!(r["summary"]["unjudged_faces"], 0, "{r}");
+}
