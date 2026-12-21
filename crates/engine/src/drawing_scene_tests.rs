@@ -1141,7 +1141,12 @@ fn a_view_the_sheet_refuses_names_the_line() {
     let shown = Shown { index: 0, path: Vec::new(), body: "Block".into(), reference: false };
     let owners = Owners {
         bodies: vec![shown],
-        items: vec![Some((0, Source::Edge { edge: 2, tangent: false })), Some((0, Source::Edge { edge: 5, tangent: false }))],
+        items: [2, 5]
+            .into_iter()
+            .map(|edge| {
+                Some(Owner { shown: 0, source: Source::Edge { edge, tangent: false }, visibility: Visibility::Visible, interval: Some([0.0, 1.0]) })
+            })
+            .collect(),
     };
     let drawn = Drawn {
         hatches: Vec::new(),
