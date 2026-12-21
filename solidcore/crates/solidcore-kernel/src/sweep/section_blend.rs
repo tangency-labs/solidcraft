@@ -905,7 +905,17 @@ pub fn section_frames_outward(
         .ok_or_else(|| frames_invalid("the support face has no surface"))?;
     at.iter()
         .zip(leaves)
-        .map(|(s, w)| frame_at(k, surf, s.p, w, SpanSide::Material))
+        .map(|(s, w)| {
+            frame_at(
+                k,
+                surf,
+                s.p,
+                w,
+                SpanSide::Material {
+                    along_in_edge: s.along_in_edge,
+                },
+            )
+        })
         .collect()
 }
 
@@ -1052,6 +1062,7 @@ struct Station {
     edge: crate::topology::EdgeId,
     t: f64,
     p: Point3,
+    along_in_edge: Option<Vec3>,
 }
 
 /// One edge of a walked chain: the edge, its curve and interval, and whether it runs backwards
@@ -1237,10 +1248,28 @@ impl Walk {
             } else {
                 t
             };
+            let span = (ivl.max() - ivl.min()).abs();
+            let end_tol = 1e-12 * span.max(1.0);
+            let along_in_edge = if t <= ivl.min() + end_tol {
+                curve
+                    .evaluate(k, ivl.min(), 1, true, true)
+                    .ok()
+                    .and_then(|d| d.get(1).copied())
+                    .and_then(|v| v.unitize().ok())
+            } else if t >= ivl.max() - end_tol {
+                curve
+                    .evaluate(k, ivl.max(), 1, false, true)
+                    .ok()
+                    .and_then(|d| d.get(1).copied())
+                    .and_then(|v| (-v).unitize().ok())
+            } else {
+                None
+            };
             out.push(Station {
                 edge: run.edge,
                 t,
                 p: curve.evaluate_point(k, t)?,
+                along_in_edge,
             });
         }
         Ok(out)
@@ -1260,14 +1289,15 @@ impl Walk {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
 enum SpanSide {
     /// Evaluate derivatives on the span `leave` enters (`section_frames`).
     Outgoing,
-    /// Evaluate derivatives on the support face's material span opposite `leave`
-    /// (`section_frames_outward`), so an interior knot on a trimmed boundary does not
-    /// read the trimmed-away portion of the underlying surface.
-    Material,
+    /// Evaluate derivatives on the support face's material span (`section_frames_outward`):
+    /// opposite `leave` along the inward binormal, and at a chain-edge endpoint guided
+    /// lexicographically by `along_in_edge` first so a sheared corner does not cross
+    /// the adjacent trim boundary into a discarded span.
+    Material { along_in_edge: Option<Vec3> },
 }
 
 /// The frame at `p` on `surf` leaving along `leave`'s part in the tangent plane
@@ -1334,11 +1364,29 @@ fn frame_at(
                 current
             }
         };
-        let probe = match span_side {
-            SpanSide::Outgoing => 1.0,
-            SpanSide::Material => -1.0,
+        let target = match span_side {
+            SpanSide::Outgoing => (side(du, sides.0), side(dv, sides.1)),
+            SpanSide::Material { along_in_edge } => {
+                let (du_in, dv_in) = (-du, -dv);
+                if let Some(along) = along_in_edge {
+                    let t_proj = along - n * along.dot(n);
+                    let du_a = (c * t_proj.dot(su) - bb * t_proj.dot(sv)) / det;
+                    let dv_a = (a * t_proj.dot(sv) - bb * t_proj.dot(su)) / det;
+                    let scale = det::hypot(du_a, dv_a);
+                    let pick = |d_a: f64, d_in: f64, cur| {
+                        let d = if scale > 1e-12 && d_a.abs() > 1e-9 * scale {
+                            d_a
+                        } else {
+                            d_in
+                        };
+                        side(d, cur)
+                    };
+                    (pick(du_a, du_in, sides.0), pick(dv_a, dv_in, sides.1))
+                } else {
+                    (side(du_in, sides.0), side(dv_in, sides.1))
+                }
+            }
         };
-        let target = (side(probe * du, sides.0), side(probe * dv, sides.1));
         if target != sides {
             sides = target;
             continue;
@@ -1362,7 +1410,7 @@ fn frame_at(
     }
     let msg = match span_side {
         SpanSide::Outgoing => "no consistent outgoing span for the support frame",
-        SpanSide::Material => "no consistent material span for the support frame",
+        SpanSide::Material { .. } => "no consistent material span for the support frame",
     };
     Err(frames_invalid(msg))
 }
