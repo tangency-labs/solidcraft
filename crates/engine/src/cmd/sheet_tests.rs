@@ -943,6 +943,28 @@ fn a_library_material_flattens_by_its_closed_form_bend_allowance() {
     }
 }
 
+/// A library pick whose radius is under the material's published minimum says so in the design's length unit: 6061-T6 at
+/// 16 ga is 0.0508 in (1.29032 mm) thick with a minimum of twice that, which an inch design says in inches and a
+/// millimetre design in millimetres.
+#[test]
+fn the_note_about_a_radius_under_the_minimum_names_its_lengths_in_the_designs_unit() {
+    let note = |units: &str| {
+        let mut s = Session::default();
+        s.doc_mut().units = units.into();
+        let made =
+            run(&mut s, "sheet.manage_rules", json!({"name": "AL", "material": "Aluminium 6061-T6", "gauge": "16", "bend_radius": "Thickness"}));
+        made["notes"].to_string()
+    };
+    let mm = note("mm");
+    assert!(mm.contains("the bend radius 1.290 mm is under Aluminium 6061-T6's published minimum of 2.581 mm at 1.290 mm thick"), "{mm}");
+    let inch = note("in");
+    assert!(
+        inch.contains("the bend radius 0.0508 in is under Aluminium 6061-T6's published minimum of 0.1016 in at 0.0508 in thick")
+            && !inch.contains(" mm"),
+        "{inch}"
+    );
+}
+
 #[test]
 fn library_rules_keep_the_values_given_beside_them_and_refuse_what_the_library_lacks() {
     let mut s = Session::default();
@@ -2628,6 +2650,9 @@ fn an_older_designs_fold_gets_its_side_once_as_it_opens_and_keeps_it() {
     }
 }
 
+/// The last design format before folds kept their side (`fold-side-as-before`, format 97).
+const BEFORE_FOLD_SIDE: u32 = 96;
+
 /// A fold saved before folds kept their side, with no fixed point, folds the side it folded then
 /// as the design opens (#10606): the larger side of the base itself (x < 60 here), though a tall
 /// flange on the other side holds more of the sheet, which a fold made now keeps.
@@ -2645,10 +2670,12 @@ fn an_older_designs_fold_keeps_the_side_the_build_that_saved_it_kept() {
     assert_eq!(fold_stays(&s), Some(Right));
     let made = bbox(&mut s);
     let volume_made = volume(&mut s);
-    // The file such a build saved: no side on the fold, and a format before this change's.
+    // The file such a build saved: no side on the fold, and a format before this change's (the
+    // last without `fold-side-as-before`, which 0.69.0 folded into format 97).
     let mut file: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
     strip_stays(&mut file);
-    file["format_pending"].as_array_mut().unwrap().retain(|n| n != "fold-side-as-before");
+    file["format"] = json!(solidcraft_doc::format::format_string(BEFORE_FOLD_SIDE));
+    file.as_object_mut().unwrap().remove("format_pending");
     let older = solidcraft_doc::Document::from_json(&file.to_string()).unwrap();
     assert!(as_before(&older));
     let mut s = Session::new(older);
