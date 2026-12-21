@@ -14,7 +14,7 @@ use crate::{
 use serde_json::Value;
 
 pub static COMMANDS: &[CommandSpec] = &[
-    CommandSpec::new("ui.point_at", "Point at Host Control", checked!("ui.point_at", point_at)).noundo().doc_only()
+    CommandSpec::new("ui.point_at", "Point at Host Control", checked!("ui.point_at", point_at)).icon("help").noundo().doc_only()
         .contract(&TypedContract::<crate::schema::plugin::PointAtParams>::new())
         .output(output_schema_for::<crate::schema::plugin::PointAtResult>)
         .params("plugin, panel, target: host command id, browser, timeline-marker, or null to clear; requires point-at@0.1"),
