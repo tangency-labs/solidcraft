@@ -1469,8 +1469,10 @@ mod tests {
                 }
                 damaged
             });
-            let writers: Vec<_> =
-                [&long, &short, &long, &short].into_iter().map(|kv| s.spawn(|| (0..40).for_each(|_| crate::settings_file::save(&path, kv)))).collect();
+            let writers: Vec<_> = [&long, &short, &long, &short]
+                .into_iter()
+                .map(|kv| s.spawn(|| (0..40).for_each(|_| crate::settings_file::save(&path, kv))))
+                .collect();
             writers.into_iter().for_each(|w| w.join().unwrap());
             saving.store(false, std::sync::atomic::Ordering::Relaxed);
             reader.join().unwrap()
