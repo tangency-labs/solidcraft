@@ -762,20 +762,25 @@ impl ControlJob {
         }
     }
 
-    /// Return this job's request to a held queue if it was not cancelled meanwhile.
-    pub(crate) fn into_requeued_request(self) -> Option<ControlRequest> {
+    fn cancel_progress(&self) {
         if let Some(steps) = &self.steps {
             steps.progress.cancel();
         }
         match &self.work {
             Work::Plugin { progress, .. } => progress.cancel(),
             #[cfg(not(target_arch = "wasm32"))]
-            Work::ExtractComponent { progress, .. } => {
-                progress.cancel();
-                let _ = self.req.reply.send(stopped_reply(&self.label, true));
-                return None;
-            }
+            Work::ExtractComponent { progress, .. } => progress.cancel(),
             _ => {}
+        }
+    }
+
+    /// Return this job's request to a held queue if it was not cancelled meanwhile.
+    pub(crate) fn into_requeued_request(self) -> Option<ControlRequest> {
+        self.cancel_progress();
+        #[cfg(not(target_arch = "wasm32"))]
+        if matches!(&self.work, Work::ExtractComponent { .. }) {
+            let _ = self.req.reply.send(stopped_reply(&self.label, true));
+            return None;
         }
         if self.req.ticket.wait_again() {
             self.req.started.store(false, Ordering::Relaxed);
@@ -794,15 +799,7 @@ impl ControlJob {
 
     pub(crate) fn cancel_for_close(self) {
         self.req.ticket.stop();
-        if let Some(steps) = &self.steps {
-            steps.progress.cancel();
-        }
-        match &self.work {
-            Work::Plugin { progress, .. } => progress.cancel(),
-            #[cfg(not(target_arch = "wasm32"))]
-            Work::ExtractComponent { progress, .. } => progress.cancel(),
-            _ => {}
-        }
+        self.cancel_progress();
         let reply = if self.req.chat_turn.is_some() {
             crate::control::cancelled_chat_response()
         } else if cfg!(not(target_arch = "wasm32")) && work_writes_file(&self.work) {
@@ -2209,6 +2206,7 @@ impl SolveApp {
                 JobTarget::Chat => self.chat_jobs.job.take(),
             };
             if let Some(job) = taken {
+                job.cancel_progress();
                 let _ = job.req.reply.send(design_replaced_for(&job.label, work_writes_file(&job.work)));
             }
             return;
@@ -2447,7 +2445,11 @@ impl SolveApp {
                     }
                     self.big_operation = true;
                     self.home.open = false;
+                    let camera = self.cam;
                     crate::open_meshing::start(self, None);
+                    self.cam = camera;
+                    self.pending_fit = None;
+                    crate::open_meshing::keep_camera(self);
                     out
                 })
             }
@@ -2597,6 +2599,7 @@ impl SolveApp {
                 let left = work_left(&slot.session, &job.work);
                 if left {
                     if let Some(job) = slot.jobs.chat_jobs.job.take() {
+                        job.cancel_progress();
                         let _ = job.req.reply.send(design_replaced_for(&job.label, work_writes_file(&job.work)));
                         check_idle_release = true;
                     }
@@ -3571,7 +3574,7 @@ fn start_extract_component_worker(
                 .run_copy_command("component.extract", &worker_params, |session| {
                     let out = session.execute("component.extract", &worker_params).map_err(|e| e.to_string())?;
                     if worker_progress.is_cancelled() {
-                        return Err("file operation cancelled".into());
+                        return Err(format!("file operation cancelled; {file_note} may already have been written"));
                     }
                     let world = crate::open_meshing::session_world(session);
                     solidcraft_engine::kernel::for_each_on_threads(&world.bodies, 16, |b| {
@@ -5151,6 +5154,8 @@ mod tests {
         h.app.apply_off_thread = Some(std::time::Duration::ZERO);
         h.app.preferences.agent_off_thread = false;
         let plate = add_plate_component(&mut h.app.session);
+        h.app.cam.distance = 250.0;
+        let camera = h.app.cam;
         let (tx, rx) = std::sync::mpsc::channel();
         h.app.control_rx = Some(rx);
         let file = h.dir.join("plate.solidcraft");
@@ -5167,6 +5172,8 @@ mod tests {
         let got = frames_until(&mut h, &reply);
         assert_eq!(got["ok"], true, "{got}");
         assert!(file.exists(), "extracted design file must exist on disk");
+        assert_eq!(h.app.cam, camera, "foreground component.extract must preserve the viewport camera");
+        assert!(h.app.pending_fit.is_none(), "foreground component.extract must not schedule a refit");
         let link = h.app.session.doc.links.get(&plate).expect("component must become a link");
         assert!(solidcraft_engine::plugin::link_read_scope(&link.path).is_none(), "non-app_only request must not record a process-wide link scope");
         assert_eq!(h.app.session.undo.len(), undo_before + 1, "extract must preserve undo step");
