@@ -108,6 +108,7 @@ pub fn repair_mesh(
     let stopped = || crate::cancel::is_cancelled() || stop();
     let repaired = repair::repair(&points, triangles, &stopped).map_err(|error| match error {
         RepairError::Cancelled => Error::Cancelled,
+        RepairError::Limit => Error::Mesh(limit_refusal(triangles.len()).into()),
         other => Error::Mesh(other.to_string().into()),
     })?;
     let (points, triangles) = repaired.mesh.into_parts();
@@ -119,6 +120,20 @@ pub fn repair_mesh(
         triangles,
         report: repaired.report,
     })
+}
+
+/// What the repair's [`RepairError::Limit`] means for a mesh of `triangles` (#36058): more
+/// triangles than [`repair::MOST_TRIANGLES`], with the size conversion takes after it, or holes
+/// that need more filling work than the repair allows. The repair's own words say neither.
+fn limit_refusal(triangles: usize) -> String {
+    if triangles > repair::MOST_TRIANGLES {
+        format!(
+            "the mesh has {triangles} triangles, more than the {} the repair can take; reduce the mesh to {MAX_TRIANGLES} triangles or fewer, what conversion takes, before converting",
+            repair::MOST_TRIANGLES
+        )
+    } else {
+        "the mesh has holes too large for the repair to fill within its work limit; close the largest holes (for example in the program that made the mesh) before converting".to_string()
+    }
 }
 
 #[cfg(test)]
@@ -285,5 +300,36 @@ mod tests {
                 Err(Error::Mesh(_))
             ));
         }
+    }
+
+    /// #36058: a mesh past the repair's size is refused with its count, the repair's limit and
+    /// the size to reduce it to (conversion's, the smaller), not "the mesh is too large to
+    /// repair"; a limit reached under that size is the holes' filling work, and says so.
+    #[test]
+    fn a_mesh_too_large_to_repair_is_refused_with_its_size_the_limit_and_the_route() {
+        let most = repair::MOST_TRIANGLES;
+        let corners = [
+            Vec3::ZERO,
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        ];
+        let refused = match repair_mesh(&corners, &vec![[0, 1, 2]; most + 1], &|| false) {
+            Err(Error::Mesh(why)) => why.to_string(),
+            other => panic!("expected a mesh refusal, got {other:?}"),
+        };
+        for words in [
+            format!("{} triangles", most + 1),
+            format!("more than the {most} the repair can take"),
+            format!("reduce the mesh to {MAX_TRIANGLES} triangles or fewer"),
+        ] {
+            assert!(refused.contains(&words), "{refused}");
+        }
+        // The limit at or under that size is the filling work: the holes, not the size.
+        let holes = limit_refusal(most);
+        assert!(
+            holes.contains("holes too large for the repair to fill"),
+            "{holes}"
+        );
+        assert!(!holes.contains("triangles"), "{holes}");
     }
 }
