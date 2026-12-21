@@ -3049,16 +3049,19 @@ mod imp {
     }
 
     /// The loft through `sections` (as [`loft`] takes them) guided by 3…16 `rails`: solidcore's
-    /// ([`railed_skin`]), capped into a solid. With `runs`, each run of one drawn curve is one
-    /// curve of the skin ([`rail_sections`]), as along one or two rails.
+    /// ([`railed_skin_with_ends`]), capped into a solid, leaving its ends as `ends` say (in the
+    /// order of `sections`; both free, as it always did). With `runs`, each run of one drawn
+    /// curve is one curve of the skin ([`rail_sections`]), as along one or two rails.
     pub(crate) fn loft_many_rails(
         sections: &[(Plane, Vec<Piece>)],
         first: usize,
         rails: &[Vec<Vec3>],
         fit: crate::RailFit,
         runs: bool,
+        ends: [solidcore_ops::sweep::LoftEnd; 2],
     ) -> Result<Body> {
-        loft_roles(body_from_record(&railed_skin(&skin_sections(&rail_sections(sections, runs)?)?, rails, fit, true)?, "loft")?, sections, first)
+        let skin = railed_skin_with_ends(&skin_sections(&rail_sections(sections, runs)?)?, rails, fit, true, ends)?;
+        loft_roles(body_from_record(&skin, "loft")?, sections, first)
     }
 
     /// The loft through `sections` (as [`loft`] takes them, each on the plane it was drawn on)
@@ -3095,6 +3098,19 @@ mod imp {
     /// the rule the one or two rails' loft uses too; the rails pass through every section, so
     /// their points stand for the loft's.
     pub(crate) fn railed_skin(sections: &[SkinSection], rails: &[Vec<Vec3>], fit: crate::RailFit, cap: bool) -> Result<solidcore_record::brep::Brep> {
+        railed_skin_with_ends(sections, rails, fit, cap, [solidcore_ops::sweep::LoftEnd::Free; 2])
+    }
+
+    /// [`railed_skin`] leaving its first section and arriving at its last as `ends` say
+    /// (`solidcore_ops::sweep::railed::RailLoft::ends`): square or drafted ends need planar end
+    /// sections, and the guided edges are certified as without them.
+    pub(crate) fn railed_skin_with_ends(
+        sections: &[SkinSection],
+        rails: &[Vec<Vec3>],
+        fit: crate::RailFit,
+        cap: bool,
+        ends: [solidcore_ops::sweep::LoftEnd; 2],
+    ) -> Result<solidcore_record::brep::Brep> {
         check_rail_count(rails.len())?;
         let rail_curves: Vec<SkinCurve> = rails
             .iter()
@@ -3109,6 +3125,7 @@ mod imp {
                 crate::RailFit::Stretch => SkinFit::Stretch,
             },
             cap,
+            ends,
             ..RailLoft::relative(1e-4)
         };
         let skin = solidcore_ops::sweep::railed::loft_rails_space(sections, &rail_curves, &how).map_err(|e| KernelError::Invalid(e.to_string()))?;

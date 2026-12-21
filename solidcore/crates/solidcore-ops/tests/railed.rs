@@ -88,6 +88,63 @@ fn four_straight_rails_loft_the_square_frustum() {
     assert!((v - want).abs() <= 1e-6 * want, "{v} against {want}");
 }
 
+/// Ends square to their sections on a loft along four rails (tangency-labs/solidcraft#7830):
+/// four straight rails up the corners of a square of side 2 from z = 0 to 10 leave every
+/// station that square and leave each section square already, so with either end square, to
+/// any order, the solid is still the box, 2 · 2 · 10 = 40. Along the frustum's slanting rails
+/// (as [`four_straight_rails_loft_the_square_frustum`]) square ends bend the walls near the
+/// sections; the loft still builds with every guided edge certified within the tolerance asked
+/// (`RailLoft::relative(1e-4)`, the application's): the certificate is what is checked.
+#[test]
+fn four_rails_take_square_ends() {
+    use solidcore_ops::sweep::LoftEnd;
+    let corners = [[1.0, -1.0], [1.0, 1.0], [-1.0, 1.0], [-1.0, -1.0]];
+    let up: Vec<Curve> = corners
+        .iter()
+        .map(|c| line([c[0], c[1], 0.0], [c[0], c[1], 10.0]))
+        .collect();
+    for order in 1..=3 {
+        let square = LoftEnd::Square { weight: 1.0, order };
+        for ends in [
+            [square, LoftEnd::Free],
+            [LoftEnd::Free, square],
+            [square, square],
+        ] {
+            let how = RailLoft {
+                ends,
+                ..RailLoft::new(1e-6)
+            };
+            let body = loft_rails(&[section(1.0, 0.0), section(1.0, 10.0)], &up, &how).unwrap();
+            let v = body.volume(1e-10).unwrap();
+            assert!((v - 40.0).abs() <= 1e-6 * 40.0, "{ends:?}: {v}");
+        }
+    }
+    let slanting: Vec<Curve> = corners
+        .iter()
+        .map(|c| line([c[0], c[1], 0.0], [2.0 * c[0], 2.0 * c[1], 10.0]))
+        .collect();
+    for order in 1..=3 {
+        let square = LoftEnd::Square { weight: 1.0, order };
+        let how = RailLoft {
+            ends: [square, square],
+            ..RailLoft::relative(1e-4)
+        };
+        let body = loft_rails(&[section(1.0, 0.0), section(2.0, 10.0)], &slanting, &how)
+            .unwrap_or_else(|e| panic!("order {order}: {e}"));
+        let v = body.volume(1e-10).unwrap();
+        assert!(v > 0.0, "order {order}: {v}");
+    }
+    // Both free, the loft is the frustum as before.
+    let how = RailLoft {
+        ends: [LoftEnd::Free; 2],
+        ..RailLoft::new(1e-6)
+    };
+    let body = loft_rails(&[section(1.0, 0.0), section(2.0, 10.0)], &slanting, &how).unwrap();
+    let want = 10.0 / 3.0 * 28.0;
+    let v = body.volume(1e-10).unwrap();
+    assert!((v - want).abs() <= 1e-6 * want, "{v} against {want}");
+}
+
 /// The kernel's refusal past the wires reaches ops as its own error, naming the bound.
 #[test]
 fn a_rail_loft_past_its_wires_is_refused_naming_the_bound() {
