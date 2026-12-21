@@ -26,7 +26,7 @@
 )] // test helpers
 
 use solidcore::blend::blend_refusal::{
-    chain_continuation, chains_among, round_too_small, tangent_chain, BlendRefusal, NotBlendable,
+    chain_continuation, round_too_small, tangent_chain, BlendRefusal, NotBlendable,
     SetbackTooLongWhy, SetbackTooShortWhy,
 };
 use solidcore::blend::fillet_executive::api::fillet_edges;
@@ -259,7 +259,7 @@ fn a_thousand_edge_rim_preserves_chain_labels_and_order() {
         (angle * 1_000_000_000.0).round() as u64
     });
     let tangency = 0.5_f64.to_radians();
-    let labels = chains_among(&k, &mut b, &rim, tangency).unwrap();
+    let labels = solidcore::blend::blend_refusal::chains_among(&k, &mut b, &rim, tangency).unwrap();
     assert_eq!(labels, vec![0; EDGES]);
 
     let chain = tangent_chain(&k, &mut b, std::slice::from_ref(&rim[0]), tangency).unwrap();
