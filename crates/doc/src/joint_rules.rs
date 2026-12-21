@@ -390,6 +390,12 @@ pub struct TimberSpacing {
     pub end_unloaded: Limit,
     /// a₄: to the timber's side.
     pub side: Limit,
+    /// a₂ across the grain (α = 90°), which a member running through the joint takes: its
+    /// fasteners carry the other members' force across its grain.
+    pub a2_through: Limit,
+    /// a₄,t across the grain for d under 5 mm, then from 5 mm (Table 8.2: (3 + 2 sin α) d and
+    /// (3 + 4 sin α) d; Table 8.4: max((2 + 2 sin α) d, 3 d)), on a member running through.
+    pub side_through: [Limit; 2],
 }
 
 /// The Timber set's limits (Appendix A, Timber), as a plate stores them.
@@ -463,6 +469,11 @@ pub struct TimberMins<'a> {
     pub end_unloaded: f64,
     /// a₄, × the company set's edge factor: the band the holes keep to.
     pub side: f64,
+    /// a₂ and a₄ on a member running through the joint (across its grain), factored as a₂ and a₄,
+    /// and the a₄ limit for this fastener's d.
+    pub gauge_through: f64,
+    pub side_through: f64,
+    pub side_through_rule: &'a Limit,
     /// A plywood plate's least edge distance at a loaded and at an unloaded member, × the company
     /// set's edge factor, under the nail rules (8.3.1.3 is a nailed panel's clause); none for a
     /// steel plate (ruling 6) or under the bolt rules.
@@ -800,12 +811,14 @@ pub fn snapshot(set: Set) -> Option<Snapshot> {
                 edge: None,
             });
             let t = |v: f64, clause: &str| checked(v, clause, EN_1995);
-            let family = |clause: &str, [a1, a2, end_loaded, end_unloaded, side]: [f64; 5]| TimberSpacing {
+            let family = |clause: &str, [a1, a2, end_loaded, end_unloaded, side, a2_through, small, large]: [f64; 8]| TimberSpacing {
                 a1: t(a1, clause),
                 a2: t(a2, clause),
                 end_loaded: t(end_loaded, clause),
                 end_unloaded: t(end_unloaded, clause),
                 side: t(side, clause),
+                a2_through: t(a2_through, clause),
+                side_through: [t(small, clause), t(large, clause)],
             };
             Some(Snapshot {
                 set,
@@ -834,8 +847,9 @@ pub fn snapshot(set: Set) -> Option<Snapshot> {
                 timber: Some(Timber {
                     screws,
                     nail_max_d: t(6.0, "EN 1995-1-1 8.7.1 + A2"),
-                    nail: family("EN 1995-1-1 Table 8.2", [5.0, 3.0, 12.0, 7.0, 3.0]),
-                    bolt: family("EN 1995-1-1 Table 8.4", [5.0, 4.0, 7.0, 4.0, 3.0]),
+                    // A member running through the joint at α = 90° (Paul, 2026-12-21).
+                    nail: family("EN 1995-1-1 Table 8.2", [5.0, 3.0, 12.0, 7.0, 3.0, 4.0, 5.0, 7.0]),
+                    bolt: family("EN 1995-1-1 Table 8.4", [5.0, 4.0, 7.0, 4.0, 3.0, 4.0, 4.0, 4.0]),
                     bolt_end_floor: t(80.0, "EN 1995-1-1 Table 8.4"),
                     steel_plate: t(0.7, "EN 1995-1-1 8.3.1.4"),
                     plywood_plate: t(0.85, "EN 1995-1-1 8.3.1.3"),
@@ -1028,7 +1042,10 @@ impl Snapshot {
                 if steel.iter().chain(&other).any(|l| l.is_some()) || self.edge_min_cut.is_some() || self.pitch_max_weathering.is_some() {
                     return Err("the Timber rule set stores no steel limits".into());
                 }
-                let spacing = |s: &TimberSpacing| [s.a1.value, s.a2.value, s.end_loaded.value, s.end_unloaded.value, s.side.value];
+                let spacing = |s: &TimberSpacing| {
+                    let [small, large] = &s.side_through;
+                    [s.a1.value, s.a2.value, s.end_loaded.value, s.end_unloaded.value, s.side.value, s.a2_through.value, small.value, large.value]
+                };
                 let factors = [
                     t.nail_max_d.value,
                     t.bolt_end_floor.value,
@@ -1047,6 +1064,10 @@ impl Snapshot {
                 }
                 if t.screws.iter().any(|s| self.bolts.iter().any(|b| b.name == s.name)) {
                     return Err("the Timber rule set's stored screws and bolts must be named apart".into());
+                }
+                // A fastener passes its hole: each stored hole is wider than its d.
+                if let Some(b) = t.screws.iter().chain(&self.bolts).find(|b| b.hole.value <= b.d) {
+                    return Err(format!("the Timber rule set's stored hole for {} must be wider than its {} mm", b.name, b.d));
                 }
                 Ok(())
             }
@@ -1080,6 +1101,8 @@ impl Snapshot {
         let (d, ef) = (bolt.d, self.edge_factor());
         let pf = self.pitch_factor() * plate_factor.map_or(1.0, |l| l.value);
         let floor = if family == Family::Bolt { t.bolt_end_floor.value } else { 0.0 };
+        let [small, large] = &rules.side_through;
+        let side_through = if d < 5.0 { small } else { large };
         Some(TimberMins {
             family,
             rules,
@@ -1089,6 +1112,9 @@ impl Snapshot {
             end_loaded: (rules.end_loaded.value * d).max(floor) * ef,
             end_unloaded: rules.end_unloaded.value * d * ef,
             side: rules.side.value * d * ef,
+            gauge_through: rules.a2_through.value * d * pf,
+            side_through: side_through.value * d * ef,
+            side_through_rule: side_through,
             plywood_edge: (plate == PlateMaterial::Plywood && family == Family::Nail)
                 .then_some([t.plywood_edge_loaded.value * d * ef, t.plywood_edge_unloaded.value * d * ef]),
         })
@@ -1233,6 +1259,8 @@ impl Snapshot {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Use {
+    /// Stored by stages 4 to 6 of #21885 in their own shape too ([`stored_snapshot`]).
+    #[serde(deserialize_with = "stored_snapshot")]
     pub snapshot: Snapshot,
     pub mode: Mode,
     /// For display: a rebuild never re-applies it.
@@ -1255,6 +1283,93 @@ pub struct Use {
     /// The plate's material, which the Timber set's checks read; steel when missing.
     #[serde(default, skip_serializing_if = "PlateMaterial::is_steel")]
     pub plate: PlateMaterial,
+}
+
+/// A snapshot as stages 4 to 6 of #21885 stored it: Eurocode's numbers with the hole clearance by
+/// bolt size in place of a bolt table, and no options the other sets brought. Those builds reach
+/// main and nightlies one stage at a time, so their plates are read, never written.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Stage4Snapshot {
+    set: Set,
+    edition: String,
+    draft: bool,
+    clearance_small: Limit,
+    clearance_medium: Limit,
+    clearance_large: Limit,
+    edge_min: Limit,
+    end_min: Limit,
+    pitch_min: Limit,
+    gauge_min: Limit,
+    pitch_max_factor: Limit,
+    pitch_max_cap: Limit,
+    edge_max_factor: Limit,
+    edge_max_add: Limit,
+    stagger_gauge: Limit,
+    stagger_pair: Limit,
+    punch: Limit,
+    #[serde(default)]
+    setscrew_engagement: Option<Limit>,
+    #[serde(default)]
+    company: Option<Company>,
+}
+
+impl Stage4Snapshot {
+    /// The snapshot it was: the Eurocode bolt table with its clearances (M12–M14, M16–M24, M27 up),
+    /// edge distances by d₀ and the greatest edge only when exposed, as stage 4 checked them, and
+    /// the options it didn't have at their Eurocode values.
+    fn snapshot(self) -> Snapshot {
+        let hole = |d: f64| {
+            let c = if d <= 14.0 {
+                &self.clearance_small
+            } else if d <= 24.0 {
+                &self.clearance_medium
+            } else {
+                &self.clearance_large
+            };
+            Limit { value: d + c.value, ..c.clone() }
+        };
+        let bolts = BOLTS.iter().map(|&(name, d)| BoltRow { name: name.into(), d, hole: hole(d), edge: None }).collect();
+        let p3_radius = snapshot(Set::Eurocode).and_then(|s| s.p3_radius);
+        Snapshot {
+            set: self.set,
+            edition: self.edition,
+            draft: self.draft,
+            basis: Basis::D0,
+            bolts,
+            edge_min: Some(self.edge_min),
+            edge_min_cut: None,
+            end_min: Some(self.end_min),
+            pitch_min: Some(self.pitch_min),
+            gauge_min: Some(self.gauge_min),
+            pitch_max_factor: Some(self.pitch_max_factor),
+            pitch_max_cap: Some(self.pitch_max_cap),
+            pitch_max_weathering: None,
+            edge_max_factor: Some(self.edge_max_factor),
+            edge_max_add: Some(self.edge_max_add),
+            edge_max_cap: None,
+            edge_max_exposed_only: true,
+            stagger_gauge: Some(self.stagger_gauge),
+            stagger_pair: Some(self.stagger_pair),
+            punch: Some(self.punch),
+            p3_radius,
+            setscrew_engagement: self.setscrew_engagement,
+            company: self.company,
+            timber: None,
+        }
+    }
+}
+
+/// A stored snapshot: this build's shape, or stage 4 to 6's ([`Stage4Snapshot`], one with hole
+/// clearances and no bolt table) as the snapshot it stood for.
+fn stored_snapshot<'de, D: Deserializer<'de>>(de: D) -> Result<Snapshot, D::Error> {
+    let v = serde_json::Value::deserialize(de)?;
+    let stage4 = v.get("bolts").is_none() && v.get("clearance_small").is_some();
+    if stage4 {
+        serde_json::from_value::<Stage4Snapshot>(v).map(Stage4Snapshot::snapshot).map_err(serde::de::Error::custom)
+    } else {
+        serde_json::from_value(v).map_err(serde::de::Error::custom)
+    }
 }
 
 /// A preset's edge distance, pitch, gauge and end clearance.
@@ -1308,7 +1423,8 @@ pub fn preset(s: &Snapshot, bolt: &BoltRow, preset: Preset, staggered: bool, cut
 pub fn timber_preset(s: &Snapshot, bolt: &BoltRow, preset: Preset, plate: PlateMaterial) -> Option<Spacing> {
     let m = s.timber_mins(bolt, plate)?;
     let edge = |f: fn(f64) -> f64| m.plywood_edge.map_or_else(|| round_up(m.side, 0.1), |[loaded, _]| f(loaded));
-    let at = |f: fn(f64) -> f64| Spacing { edge: edge(f), pitch: f(m.pitch), gauge: f(m.gauge), end: f(m.end_loaded) };
+    // The gauge holds on a member running through the joint too, across its grain.
+    let at = |f: fn(f64) -> f64| Spacing { edge: edge(f), pitch: f(m.pitch), gauge: f(m.gauge.max(m.gauge_through)), end: f(m.end_loaded) };
     match preset {
         Preset::Minimum => Some(at(|v| round_up(v, 0.1))),
         Preset::Typical => Some(at(typical)),
@@ -1318,6 +1434,37 @@ pub fn timber_preset(s: &Snapshot, bolt: &BoltRow, preset: Preset, plate: PlateM
 
 #[cfg(test)]
 mod tests {
+    /// A plate stored by stage 4 to 6 (Eurocode with M12–M14 +1, M16–M24 +2, M27 up +3 clearances
+    /// and no bolt table) opens: its snapshot is the Eurocode table with those holes, d₀ the basis,
+    /// the greatest edge only when exposed.
+    #[test]
+    fn a_stage_4_snapshot_reads_as_eurocode() {
+        let l = |v: f64, clause: &str, ed: &str| serde_json::json!({"value": v, "clause": clause, "edition": ed, "confidence": "checked"});
+        let (t33, n5, t11, e93, e90) = (TABLE_3_3, NOTE_5, TABLE_11, EN_1993, EN_1090);
+        let snapshot = serde_json::json!({
+            "set": "eurocode", "edition": format!("{e93} + {e90}"), "draft": true,
+            "clearance_small": l(1.0, t11, e90), "clearance_medium": l(2.0, t11, e90), "clearance_large": l(3.0, t11, e90),
+            "edge_min": l(1.2, t33, e93), "end_min": l(1.2, "EN 1993-1-8 1.5", e93), "pitch_min": l(2.2, t33, e93),
+            "gauge_min": l(2.4, t33, e93), "pitch_max_factor": l(14.0, t33, e93), "pitch_max_cap": l(200.0, t33, e93),
+            "edge_max_factor": l(4.0, t33, e93), "edge_max_add": l(40.0, t33, e93), "stagger_gauge": l(1.2, n5, e93),
+            "stagger_pair": l(2.4, n5, e93), "punch": l(1.4, "EN 1090-2 6.6.3", e90),
+        });
+        let stored = serde_json::json!({
+            "snapshot": snapshot, "mode": "enforce", "preset": "typical", "bolt": "M20", "bolt_grade": "8.8", "exc": "exc2",
+            "edge_grade": "p1", "holes": "drilled", "exposed": true,
+        });
+        let used: Use = serde_json::from_value(stored).unwrap();
+        let s = &used.snapshot;
+        assert_eq!((s.set, s.basis, s.edge_max_exposed_only), (Set::Eurocode, Basis::D0, true));
+        for (name, d0) in [("M12", 13.0), ("M14", 15.0), ("M16", 18.0), ("M20", 22.0), ("M24", 26.0), ("M27", 30.0), ("M36", 39.0)] {
+            assert_eq!(s.hole(name), Some(d0), "{name}");
+        }
+        assert_eq!(s.edge_max(10.0, true), Some(80.0));
+        assert_eq!(s.edge_max(10.0, false), None);
+        // A stored limit stays as it was stored: a later edition doesn't change a plate already made.
+        assert_eq!(s.punch.as_ref().map(|p| p.value), Some(1.4));
+    }
+
     use super::*;
     use cad_geom::det::DetMath;
 
@@ -1606,8 +1753,19 @@ mod tests {
             pilot,
         }) = timber
         {
-            for (family, TimberSpacing { a1, a2, end_loaded, end_unloaded, side }) in [("nail", nail), ("bolt", bolt)] {
-                for (n, l) in [("a1", a1), ("a2", a2), ("end_loaded", end_loaded), ("end_unloaded", end_unloaded), ("side", side)] {
+            for (family, TimberSpacing { a1, a2, end_loaded, end_unloaded, side, a2_through, side_through: [small, large] }) in
+                [("nail", nail), ("bolt", bolt)]
+            {
+                for (n, l) in [
+                    ("a1", a1),
+                    ("a2", a2),
+                    ("end_loaded", end_loaded),
+                    ("end_unloaded", end_unloaded),
+                    ("side", side),
+                    ("a2_through", a2_through),
+                    ("side_through_small", small),
+                    ("side_through", large),
+                ] {
                     out.push((format!("{family} {n}"), l));
                 }
             }
@@ -1913,13 +2071,14 @@ mod tests {
         let l = |l: Limit| (l.value, l.clause, l.edition, l.confidence);
         let want = |v: f64, clause: &str| (v, clause.to_string(), ed.to_string(), Confidence::Checked);
         let family = |f: TimberSpacing| {
-            let TimberSpacing { a1, a2, end_loaded, end_unloaded, side } = f;
-            [a1, a2, end_loaded, end_unloaded, side].map(l)
+            let TimberSpacing { a1, a2, end_loaded, end_unloaded, side, a2_through, side_through: [small, large] } = f;
+            [a1, a2, end_loaded, end_unloaded, side, a2_through, small, large].map(l)
         };
         let t82 = "EN 1995-1-1 Table 8.2";
         let t84 = "EN 1995-1-1 Table 8.4";
-        assert_eq!(family(nail), [5.0, 3.0, 12.0, 7.0, 3.0].map(|v| want(v, t82)));
-        assert_eq!(family(bolt), [5.0, 4.0, 7.0, 4.0, 3.0].map(|v| want(v, t84)));
+        // Then a₂ and a₄,t (d < 5, d ≥ 5) across the grain, on a member running through.
+        assert_eq!(family(nail), [5.0, 3.0, 12.0, 7.0, 3.0, 4.0, 5.0, 7.0].map(|v| want(v, t82)));
+        assert_eq!(family(bolt), [5.0, 4.0, 7.0, 4.0, 3.0, 4.0, 4.0, 4.0].map(|v| want(v, t84)));
         assert_eq!(
             [nail_max_d, bolt_end_floor, steel_plate, plywood_plate, plywood_edge_loaded, plywood_edge_unloaded, pilot].map(l),
             [
@@ -2005,14 +2164,21 @@ mod tests {
     }
 
     /// A stored snapshot is held to its set: a steel set missing a limit or carrying Timber's
-    /// block, Timber carrying a steel limit, missing its block, or with a factor that isn't
-    /// positive or a pilot of 1 d or more, is refused naming the set.
+    /// block, Timber carrying a steel limit, missing its block, with a factor that isn't positive,
+    /// a pilot of 1 d or more, or a screw's or bolt's hole no wider than its d, is refused naming
+    /// the set.
     #[test]
     fn stored_snapshots_fit_their_set() {
         let t = timber();
         let block = t.timber.clone();
         let e = eurocode();
-        let bad: [(Snapshot, &str); 7] = [
+        // A screw or bolt row whose hole is no wider than its d (CodeRabbit 4917972012).
+        let narrow =
+            |rows: &[BoltRow]| rows.iter().map(|b| BoltRow { hole: Limit { value: b.d, ..b.hole.clone() }, ..b.clone() }).collect::<Vec<_>>();
+        let narrow_screws = block.clone().map(|b| Timber { screws: narrow(&b.screws), ..b });
+        let bad: [(Snapshot, &str); 9] = [
+            (Snapshot { timber: narrow_screws, ..t.clone() }, "the Timber rule set's stored hole for 4 mm must be wider than its 4 mm"),
+            (Snapshot { bolts: narrow(&t.bolts), ..t.clone() }, "the Timber rule set's stored hole for M12 must be wider than its 12 mm"),
             (Snapshot { pitch_min: None, ..eurocode() }, "the Eurocode rule set's stored limits are incomplete"),
             (Snapshot { timber: block.clone(), ..aisc() }, "the AISC rule set stores no timber limits"),
             (Snapshot { timber: None, ..t.clone() }, "the Timber rule set's stored limits are missing"),

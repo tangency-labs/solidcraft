@@ -360,6 +360,9 @@ fn timber_limits(t: &joint_rules::Timber) -> Vec<(String, Limit, Option<bool>)> 
             (named("ui.joint_rules.timber_end_loaded"), f.end_loaded.clone(), Some(true)),
             (named("ui.joint_rules.timber_end_unloaded"), f.end_unloaded.clone(), Some(true)),
             (named("ui.joint_rules.timber_side"), f.side.clone(), Some(true)),
+            (named("ui.joint_rules.timber_a2_through"), f.a2_through.clone(), Some(false)),
+            (named("ui.joint_rules.timber_side_through_small"), f.side_through[0].clone(), Some(true)),
+            (named("ui.joint_rules.timber_side_through"), f.side_through[1].clone(), Some(true)),
         ]);
     }
     rows.extend([
