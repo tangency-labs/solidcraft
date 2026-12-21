@@ -345,6 +345,9 @@ pub enum FaceSurfaceLocation {
 pub struct FaceSurfaceTransfer {
     owned: Option<Surface>,
     installed_face: Option<FaceId>,
+    /// Not upstream: the orientation of the new face's face use that lies outside the solid
+    /// the face alone closes, as its maker knows it ([`FaceSurfaceTransfer::with_outside`]).
+    outside: Option<OrientType>,
 }
 
 impl FaceSurfaceTransfer {
@@ -353,7 +356,24 @@ impl FaceSurfaceTransfer {
         Self {
             owned: Some(surface),
             installed_face: None,
+            outside: None,
         }
+    }
+
+    /// The transfer, with the orientation (relative to the surface) of the new face's face
+    /// use that lies on the outside of the solid the face closes by itself (a whole sphere
+    /// or torus, made alone in an empty B-rep). Not upstream. The split of the infinite
+    /// region the closed face makes then takes the half that face use is in as the infinite
+    /// one ([`InfiniteHalf::Of`]) instead of firing a ray to find it. The caller answers
+    /// for the premise; `None` searches as upstream.
+    pub(crate) fn with_outside(mut self, outside: Option<OrientType>) -> Self {
+        self.outside = outside;
+        self
+    }
+
+    /// The outside face use's orientation [`FaceSurfaceTransfer::with_outside`] gave.
+    pub(crate) const fn outside(&self) -> Option<OrientType> {
+        self.outside
     }
 
     /// The face the surface is installed on, once it is.
@@ -651,6 +671,7 @@ pub(crate) fn make_face_topology_attempt_with_state(
     let mut transfer = FaceSurfaceTransfer {
         owned: surface,
         installed_face: None,
+        outside: None,
     };
     let attempt = make_face_topology_transfer_attempt_with_state(
         k,
@@ -1031,14 +1052,14 @@ fn build_face(
     // Next - see if new Face splits the existing region - move shell children
     // appropriately
     if !options.edge_loops.is_empty() {
-        let split = test_closure_split_region_attempt_with_state(
-            k,
-            brep,
-            marks,
-            env,
-            InfiniteHalf::Searched,
-            fu2,
-        )?;
+        // (not upstream) the face use its maker knows to lie outside the solid the face
+        // closes, where it knows one: no ray tells the halves of a split apart
+        let half = match transfer.outside() {
+            Some(outside) if brep.faceuse(fu1)?.orientation == outside => InfiniteHalf::Of(fu1),
+            Some(_) => InfiniteHalf::Of(fu2),
+            None => InfiniteHalf::Searched,
+        };
+        let split = test_closure_split_region_attempt_with_state(k, brep, marks, env, half, fu2)?;
         out.shell = split.shell;
         out.region = split.region;
         split.status?;

@@ -1003,7 +1003,8 @@ fn make_face_transfer_attempt_with_state(
     let attempt = if legacy {
         // The copy shares the original's caches: upstream builds the face on the one
         // surface `MakeFace` keeps, so a cache made while building it stays with it.
-        let mut copy = p6::FaceSurfaceTransfer::new(owned_surface(transfer)?.clone_sharing_cache());
+        let mut copy = p6::FaceSurfaceTransfer::new(owned_surface(transfer)?.clone_sharing_cache())
+            .with_outside(transfer.outside());
         p6::make_face_topology_transfer_attempt_with_state(
             k,
             b,
@@ -1219,7 +1220,44 @@ pub fn make_face_with_curves(
         b,
         region,
         input,
-        surface,
+        p6::FaceSurfaceTransfer::new(surface),
+        uv_domain,
+        orientation,
+        crv_on_surf,
+        this_face,
+        &mut Vec::new(),
+        &mut ed::NotifyState::from_env(env),
+    )
+}
+
+/// [`make_face_with_curves`] of a face that closes a solid by itself, whose face use of
+/// orientation `outside` (relative to the surface) its maker knows to lie outside that
+/// solid: the split of the infinite region the face makes takes that face use's half as
+/// the infinite one, with no ray fired
+/// ([`p6::FaceSurfaceTransfer::with_outside`]). Not upstream.
+///
+/// # Errors
+/// As [`make_face_with_curves`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn make_face_with_curves_outside(
+    k: &mut Kernel,
+    b: &mut Brep,
+    region: Option<RegionId>,
+    input: FaceCurvesInput,
+    surface: Surface,
+    uv_domain: &Extent2d,
+    orientation: OrientType,
+    crv_on_surf: Option<bool>,
+    outside: Option<OrientType>,
+    this_face: &dyn Fn(FaceId) -> ObjectRef,
+    env: &mut ed::NotifyEnv<'_>,
+) -> Result<NewFace> {
+    make_face_with_curves_impl(
+        k,
+        b,
+        region,
+        input,
+        p6::FaceSurfaceTransfer::new(surface).with_outside(outside),
         uv_domain,
         orientation,
         crv_on_surf,
@@ -1377,7 +1415,7 @@ pub fn make_face_with_curves_with_state(
         b,
         region,
         input,
-        surface,
+        p6::FaceSurfaceTransfer::new(surface),
         uv_domain,
         orientation,
         crv_on_surf,
@@ -1393,7 +1431,7 @@ fn make_face_with_curves_impl(
     b: &mut Brep,
     region: Option<RegionId>,
     input: FaceCurvesInput,
-    surface: Surface,
+    mut transfer: p6::FaceSurfaceTransfer,
     uv_domain: &Extent2d,
     orientation: OrientType,
     crv_on_surf: Option<bool>,
@@ -1401,7 +1439,6 @@ fn make_face_with_curves_impl(
     curve_owners: &mut Vec<Option<EdgeId>>,
     state: &mut ed::NotifyState<'_>,
 ) -> Result<NewFace> {
-    let mut transfer = p6::FaceSurfaceTransfer::new(surface);
     let mut out = NewFace::default();
     make_face_with_curves_transfer_impl(
         k,
