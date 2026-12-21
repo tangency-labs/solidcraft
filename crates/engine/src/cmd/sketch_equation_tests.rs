@@ -549,6 +549,91 @@ fn a_3d_curve_a_constraint_names_keeps_its_points() {
     );
 }
 
+/// A construction point on a 3D equation curve's fit point, named by its index (`curve:index`),
+/// stays at the same place along the curve when a parameter change takes the curve out of its
+/// tolerance (#29376): the curve keeps its points, so the index is still the same value of `t`.
+#[test]
+fn a_3d_curve_a_feature_names_a_fit_point_of_keeps_its_points() {
+    let mut s = Session::default();
+    let id = helix(&mut s, "10 mm");
+    let before = wire_points(&s, &id);
+    let index = before.len() / 2;
+    let point = run(&mut s, "construct.point.vertex", json!({"point": {"sketch": "S", "point": format!("{id}:{index}")}, "name": "Mid"}))["feature"]
+        .as_u64()
+        .unwrap();
+    let at = |s: &Session| {
+        let st = s.model.state();
+        match st.construct.iter().find(|c| c.feature == point).map(|c| &c.geom) {
+            Some(solidcraft_doc::construct::ConstructGeom::Point(p)) => *p,
+            other => panic!("{other:?}"),
+        }
+    };
+    let was = at(&s);
+    assert!((was.x - before[index].x).abs() < 1e-9 && (was.z - before[index].z).abs() < 1e-9, "{was:?}");
+    run(&mut s, "parameters.change", json!({"name": "r", "expression": "200 mm"}));
+    no_trouble(&s);
+    let after = wire_points(&s, &id);
+    assert_eq!(after.len(), before.len(), "a refit would put index {index} at another t");
+    // The same t: x and y 20 times as far out, z (4 * t) as it was.
+    let now = at(&s);
+    assert!((now.x - was.x * 20.0).abs() < 1e-6 && (now.y - was.y * 20.0).abs() < 1e-6 && (now.z - was.z).abs() < 1e-9, "{was:?} -> {now:?}");
+}
+
+/// A design saved by a build that kept a 3D equation curve's count after a parameter change
+/// (0.69.0) holds the coarse curve, outside its tolerance, under the sketch number before this
+/// one (#29376). Opening it keeps results only up to that sketch, solves it again and gets the
+/// curve a new design has. Saved under this build's number, the stored sketch is kept as it is.
+#[test]
+fn a_design_saved_with_a_3d_curve_kept_out_of_tolerance_is_fitted_again_on_open() {
+    let mut s = Session::default();
+    // A feature before the sketch, whose saved result the open keeps.
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"}));
+    let id = helix(&mut s, "10 mm");
+    let small = wire_points(&s, &id);
+    run(&mut s, "parameters.change", json!({"name": "r", "expression": "200 mm"}));
+    let fitted = wire_points(&s, &id);
+    assert!(fitted.len() > small.len());
+    let sketch = s.doc.find_feature("S").unwrap().id;
+    let saved = s.model.saved(&s.doc).expect("the model saves");
+    let sketch_now = solidcraft_kernel::result_versions::version(solidcraft_kernel::result_versions::Family::Sketch);
+    // What the older build stored: the 10 mm curve's count, placed again at 200 mm.
+    let coarse: Vec<Vec3> = small.iter().map(|p| Vec3::new(p.x * 20.0, p.y * 20.0, p.z)).collect();
+    let stale = |number| {
+        let mut model = solidcraft_doc::SavedModel { records: saved.records.clone(), bodies: saved.bodies.clone() };
+        let features = model.records["features"].as_array_mut().unwrap();
+        let at = features.iter().position(|f| f["id"] == json!(sketch)).expect("the helix sketch");
+        assert_eq!(features[at]["results"]["sketch"], json!(sketch_now));
+        features[at]["results"]["sketch"] = json!(number);
+        for record in model.records["sketches"].as_array_mut().unwrap() {
+            if record["feature"] != json!(sketch) {
+                continue;
+            }
+            let mut held: solidcraft_sketch::Sketch = serde_json::from_value(record["sketch"].clone()).unwrap();
+            let wi = held.wire_index(&id).unwrap();
+            held.refit_equation_wire(wi, &coarse).unwrap();
+            record["sketch"] = serde_json::to_value(&held).unwrap();
+        }
+        (model, at)
+    };
+    let doc = (*s.doc).clone();
+    let (older, at) = stale(sketch_now - 1);
+    let kept = older.up_to_first_changed(&doc).expect("kept up to the helix sketch");
+    assert!(kept.records["features"][at].get("state").is_none(), "the older sketch number is solved again");
+    assert!(kept.records["features"][at - 1].get("state").is_some(), "the block before the sketch stays as saved");
+    let opened = Session::opened(doc.clone(), Some(&kept));
+    assert!(opened.model.last_recomputed >= 1, "the older sketch number solves the sketch again");
+    let now = wire_points(&opened, &id);
+    assert_eq!(now.len(), fitted.len(), "the curve a new design has");
+    assert!(now.iter().zip(&fitted).all(|(a, b)| a.dist(*b) < 1e-9));
+    // This build's own number keeps the stored sketch, coarse curve and all.
+    let (current, _) = stale(sketch_now);
+    let kept_now = current.up_to_first_changed(&doc).expect("this build's number keeps every feature");
+    assert!(kept_now.records["features"][at].get("state").is_some(), "this build's number keeps the sketch");
+    let kept = Session::opened(doc, Some(&kept_now));
+    assert_eq!(kept.model.last_recomputed, 0, "this build's number keeps the stored sketch");
+    assert_eq!(wire_points(&kept, &id).len(), small.len());
+}
+
 /// A circle swept up a 3D curve from a formula: the path is a line straight up, so the sweep is a
 /// tube 30 long.
 #[test]

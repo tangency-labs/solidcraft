@@ -434,6 +434,30 @@ pub fn fit3(vals: &BTreeMap<String, Value>, eq: &EquationCurve) -> Result<Equati
 }
 
 impl crate::Document {
+    /// Whether a feature of the design (a sketch's links included) names a fit point of a 3D
+    /// equation curve `curve` by its index, as `curve:index`: a construction point or plane, a
+    /// move's point, a frame's corner. The reference counts when the sketch it names (the nearest
+    /// `sketch` number around it) draws a 3D equation curve `curve`, or when it names none, so a
+    /// reference whose sketch is not known holds the curve's points too. Called only for a curve
+    /// that would otherwise be fitted again, so a design without one never walks its features.
+    fn names_equation_fit_point(&self, curve: &str) -> bool {
+        let draws = |sketch: u64| self.sketch(sketch).is_ok_and(|sk| sk.equations.iter().any(|e| e.is_3d() && e.curve == curve));
+        fn walk(v: &serde_json::Value, sketch: Option<u64>, curve: &str, draws: &dyn Fn(u64) -> bool) -> bool {
+            match v {
+                serde_json::Value::String(s) => {
+                    s.rsplit_once(':').is_some_and(|(w, n)| w == curve && n.parse::<usize>().is_ok()) && sketch.is_none_or(draws)
+                }
+                serde_json::Value::Array(a) => a.iter().any(|v| walk(v, sketch, curve, draws)),
+                serde_json::Value::Object(o) => {
+                    let sketch = o.get("sketch").and_then(serde_json::Value::as_u64).or(sketch);
+                    o.values().any(|v| walk(v, sketch, curve, draws))
+                }
+                _ => false,
+            }
+        }
+        self.features.iter().any(|f| serde_json::to_value(f).is_ok_and(|v| walk(&v, None, curve, &draws)))
+    }
+
     /// Place the points of the sketch's equation curves where their formulas put them now (in
     /// place), with the number of points each has; a 3D curve those points no longer keep within
     /// its tolerance is fitted again. Their points are fixed, so the solve keeps
@@ -452,10 +476,13 @@ impl crate::Document {
                 // constraint names keeps its points: the constraint names a fit point by its
                 // index. Whether the curve closes comes from the points the formulas give now,
                 // not from the ones it had (#12662). A refit the sketch's point budget refuses
-                // leaves the curve as it was, and the curve keeps its count as before.
+                // leaves the curve as it was, and the curve keeps its count as before. So does a
+                // curve whose fit point a feature or another sketch names as `curve:index`: that
+                // index would be another place on a refitted curve.
                 let count = w.fit.len();
                 let fit = sample3(vals, &eq, count, None).map_err(|e| DocError::Expr(format!("equation curve {}: {e}", eq.curve)))?;
-                let held = || sk.wire_constraints.iter().any(|c| c.kind.wires().contains(&eq.curve.as_str()));
+                let held =
+                    || sk.wire_constraints.iter().any(|c| c.kind.wires().contains(&eq.curve.as_str())) || self.names_equation_fit_point(&eq.curve);
                 if fit.deviation > eq.tolerance
                     && !held()
                     && let Ok(refit) = fit3(vals, &eq)
