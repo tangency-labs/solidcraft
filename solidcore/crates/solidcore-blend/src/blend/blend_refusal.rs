@@ -813,22 +813,14 @@ mod tests {
         assert!((reach_90 - 10.0).abs() < 1e-12, "{reach_90}");
 
         // 120° obtuse dihedral (normal turn = 60°): reach == 0.5 * r.
-        let n_obtuse = Vec3::new(
-            0.0,
-            60.0_f64.to_radians().sin(),
-            60.0_f64.to_radians().cos(),
-        );
+        let n_obtuse = Vec3::new(0.0, 3.0_f64.sqrt() / 2.0, 0.5);
         let reach_120 = wall_band_reach_from_normals(n_common, n_obtuse, radius)
             .unwrap()
             .unwrap();
         assert!((reach_120 - 5.0).abs() < 1e-12, "{reach_120}");
 
         // 60° acute dihedral (normal turn = 120°): reach == 1.5 * r.
-        let n_acute = Vec3::new(
-            0.0,
-            120.0_f64.to_radians().sin(),
-            120.0_f64.to_radians().cos(),
-        );
+        let n_acute = Vec3::new(0.0, 3.0_f64.sqrt() / 2.0, -0.5);
         let reach_60 = wall_band_reach_from_normals(n_common, n_acute, radius)
             .unwrap()
             .unwrap();
