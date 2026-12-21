@@ -28,8 +28,20 @@ pub trait PlaneGeom {
     fn to_local(&self, p: Vec3) -> Vec2;
     /// Signed distance of `p` above the plane (along the normal).
     fn height(&self, p: Vec3) -> f64;
+    /// Whether a planar face point and unit normal agree with this oriented plane.
+    /// Alignment must exceed `min_alignment`; absolute height may equal `max_height`.
+    fn matches_oriented_face(
+        &self,
+        point: Vec3,
+        normal: Vec3,
+        min_alignment: f64,
+        max_height: f64,
+    ) -> bool;
     /// The plane moved along its normal by `d`.
     fn offset(&self, d: f64) -> Plane;
+    /// The plane turned about its normal by `angle` (radians, from its x axis towards its y axis):
+    /// the same origin and normal.
+    fn turned(&self, angle: f64) -> Plane;
     /// Intersection of the ray `o + t·dir` with the plane (t may be negative).
     fn intersect_ray(&self, o: Vec3, dir: Vec3) -> Option<Vec3>;
 }
@@ -78,10 +90,27 @@ impl PlaneGeom for Plane {
     fn height(&self, p: Vec3) -> f64 {
         (p - self.origin).dot(self.normal())
     }
+    fn matches_oriented_face(
+        &self,
+        point: Vec3,
+        normal: Vec3,
+        min_alignment: f64,
+        max_height: f64,
+    ) -> bool {
+        normal.dot(self.normal()) > min_alignment && self.height(point).abs() <= max_height
+    }
     fn offset(&self, d: f64) -> Plane {
         Plane {
             origin: self.origin + self.normal() * d,
             ..*self
+        }
+    }
+    fn turned(&self, angle: f64) -> Plane {
+        let (s, c) = crate::det::DetMath::det_sin_cos(angle);
+        Plane {
+            origin: self.origin,
+            x: self.x * c + self.y * s,
+            y: self.y * c - self.x * s,
         }
     }
     fn intersect_ray(&self, o: Vec3, dir: Vec3) -> Option<Vec3> {
@@ -241,6 +270,16 @@ pub fn gap_to_plane(
         return Some((0.0, x, x));
     }
     Some((h.abs(), v - normal * h, v))
+}
+
+/// Whether two cutting planes, each a point on it and its unit normal, are one cut as stored: the
+/// points within 1e-9 of each other, relative to how far from the origin they lie, and the
+/// normals within 1e-9. Planes copied from one another, or read back from a saved number, are;
+/// the same plane through another of its points is not.
+#[must_use]
+pub fn same_cut(a: (Vec3, Vec3), b: (Vec3, Vec3)) -> bool {
+    let tol = 1e-9 * (1.0 + a.0.len().max(b.0.len()));
+    (a.0 - b.0).len() <= tol && (a.1 - b.1).len() <= 1e-9
 }
 
 /// The point of a shape given as points (its corners, or samples along it) farthest from a plane
@@ -515,6 +554,23 @@ mod face_onto_plane_tests {
 mod flush_tests {
     use super::*;
 
+    #[test]
+    fn oriented_face_matching_preserves_alignment_and_height_boundaries() {
+        let plane = Plane {
+            origin: Vec3::new(3.0, 5.0, 7.0),
+            x: Vec3::X,
+            y: Vec3::Y,
+        };
+        // In-plane displacement is irrelevant; the height bound is inclusive.
+        assert!(plane.matches_oriented_face(Vec3::new(100.0, -20.0, 7.25), Vec3::Z, 0.5, 0.25));
+        assert!(plane.matches_oriented_face(Vec3::new(100.0, -20.0, 6.75), Vec3::Z, 0.5, 0.25));
+        assert!(!plane.matches_oriented_face(Vec3::new(3.0, 5.0, 7.5), Vec3::Z, 0.5, 0.25));
+        assert!(!plane.matches_oriented_face(plane.origin, -Vec3::Z, 0.5, 0.25));
+        // The alignment bound is strict, even at exact equality.
+        assert!(!plane.matches_oriented_face(plane.origin, Vec3::Z, 1.0, 0.25));
+        assert!(!plane.matches_oriented_face(plane.origin, Vec3::X, 0.0, 0.25));
+    }
+
     const DOWN: Vec3 = Vec3::new(0.0, 0.0, -1.0);
 
     /// The square 0..10 × 0..10 at height `z`, by its corners, facing `normal`.
@@ -616,6 +672,45 @@ mod outline_tests {
             "the outer circle's reach"
         );
         assert_eq!(FlatOutline::default().centre(), None);
+    }
+}
+
+#[cfg(test)]
+mod turned_tests {
+    use super::*;
+
+    /// `turned(a)` turns the frame about its normal from x towards y:
+    /// x' = x·cos a + y·sin a, y' = y·cos a − x·sin a. On XY (x = X, y = Y, normal Z):
+    /// a = 90° gives x' = Y, y' = −X; a = 30° gives x' = (√3/2, 1/2, 0), y' = (−1/2, √3/2, 0).
+    /// The normal x' × y' = (x × y)(cos² a + sin² a) and the origin stay as they were, so the
+    /// turned plane's local (1, 0) is the world point origin + x'.
+    #[test]
+    fn a_turned_plane_keeps_its_origin_and_normal_and_turns_x_towards_y() {
+        let near = |a: Vec3, b: Vec3| {
+            (a.x - b.x).abs() < 1e-12 && (a.y - b.y).abs() < 1e-12 && (a.z - b.z).abs() < 1e-12
+        };
+        let base = Plane {
+            origin: Vec3::new(1.0, 2.0, 3.0),
+            ..Plane::XY
+        };
+        let quarter = base.turned(std::f64::consts::FRAC_PI_2);
+        assert!(near(quarter.x, Vec3::Y), "{:?}", quarter.x);
+        assert!(
+            near(quarter.y, Vec3::new(-1.0, 0.0, 0.0)),
+            "{:?}",
+            quarter.y
+        );
+        assert!(near(quarter.origin, base.origin) && near(quarter.normal(), Vec3::Z));
+        let local = quarter.to_local(Vec3::new(1.0, 3.0, 3.0));
+        assert!(
+            (local.x - 1.0).abs() < 1e-12 && local.y.abs() < 1e-12,
+            "{local:?}"
+        );
+        let h = 3f64.sqrt() / 2.0;
+        let third = base.turned(std::f64::consts::FRAC_PI_6);
+        assert!(near(third.x, Vec3::new(h, 0.5, 0.0)), "{:?}", third.x);
+        assert!(near(third.y, Vec3::new(-0.5, h, 0.0)), "{:?}", third.y);
+        assert!(near(third.normal(), Vec3::Z));
     }
 }
 
@@ -772,5 +867,21 @@ mod gap_to_plane_tests {
         assert!(lowest_point_in_box(Vec3::ZERO, Vec3::Z, around(20.0), 1.0, ball(20.0)).is_none());
         let x = point_on_both_in_box(Vec3::ZERO, Vec3::Z, around(3.0), ball(3.0));
         assert!(x.is_some_and(|x| x.z.abs() <= 1e-7), "{x:?}");
+    }
+}
+
+#[cfg(test)]
+mod same_cut_tests {
+    use super::*;
+
+    /// A cut is the same as itself read back with a rounding, and not the same moved by a
+    /// micrometre, turned over, or through another point of the same plane.
+    #[test]
+    fn a_cut_is_the_same_to_a_rounding_only() {
+        let cut = (Vec3::new(20.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0));
+        assert!(same_cut(cut, (Vec3::new(20.0 + 1e-12, 0.0, 0.0), cut.1)));
+        assert!(!same_cut(cut, (Vec3::new(20.001, 0.0, 0.0), cut.1)));
+        assert!(!same_cut(cut, (cut.0, Vec3::new(-1.0, 0.0, 0.0))));
+        assert!(!same_cut(cut, (Vec3::new(20.0, 5.0, 0.0), cut.1)));
     }
 }
