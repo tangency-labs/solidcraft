@@ -143,6 +143,28 @@ fn a_dense_loft_rebuilds_lighter_within_its_tolerance_and_is_refused_past_it() {
     assert!(why.contains("past_tolerance"), "{why}");
 }
 
+/// The dense loft as SolidCraft 0.69.0 saved it (`dense-wave-loft-0.69.0.sc`: its
+/// `solidcraft-cli run --save` of [`dense_loft`]'s commands, the waves' points computed with
+/// `math.sin`), opened in a window. 0.69.0 skinned the sections on the exact union of their knots:
+/// 2 × 129 control points, shown at once as saved. Its Surface Loft is in the `make` family, whose
+/// number this build raises (`make-loft-sections-common-knots.txt`), so the rebuild beside the
+/// window builds it again, on each section's knots within the kernel's approximation tolerance
+/// (tangency-labs/solidcraft#34057): 2 × 112, T3's count. The net differs, so the note says the
+/// loft came out differently and the body is kept as saved; Undo takes this build's.
+#[test]
+fn a_dense_loft_saved_by_0_69_0_says_it_came_out_differently_and_undo_shows_the_lighter_net() {
+    let on = [50.0, 3.0 * cad_geom::det::sin(2.0 * std::f64::consts::PI * 50.0 / 19.0), 0.0];
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/dense-wave-loft-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert_eq!(count(&mut opened, "Wave", on), (2, 129), "shown as 0.69.0 saved it at first");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert_eq!(count(&mut opened, "Wave", on), (2, 129), "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    assert_eq!(count(&mut opened, "Wave", on), (2, 112), "rebuilt as built here");
+}
+
 /// T4: a solid whose top wall is a 21-point wave (y = 10 + 3 sin(2πx/19), x = 0…100) closed by
 /// three straight sides and extruded 20. The wave wall rebuilt to 40 spans within 0.05 mm: the
 /// caps follow its new edges, the faces and edges stay as many as they were, and the volume moves
