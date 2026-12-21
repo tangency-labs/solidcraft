@@ -1593,16 +1593,19 @@ fn conjure_set_parameter(b: &mut dyn Backend, a: &Map<String, Value>, opts: Opti
         Ok(w) => w,
         Err(e) => return text_result(&Value::String(format!("set_parameter: {e}")), true, opts),
     };
-    let cp = want_rollback.then(|| crate::conjure::take_internal_checkpoint(b)).flatten();
     let before = crate::step_delta::Snapshot::take(b);
+    let mut cp = want_rollback.then(|| crate::conjure::take_rollback_point(b)).flatten();
     match dispatch(b, "set_parameter", a) {
         Ok(mut v) => {
+            if let Some(ref mut rp) = cp {
+                rp.mark_after_command(b);
+            }
             let d = crate::step_delta::delta(b, "parameters.change", &before, &v);
-            if want_rollback && let Some(mut rolled) = crate::conjure::validate_or_rollback(b, "parameters.change", cp, &d, opts) {
+            if want_rollback && let Some(mut rolled) = crate::conjure::validate_or_rollback(b, "parameters.change", cp.take(), &d, opts) {
                 crate::conjure::attach_auto_screenshot(b, &mut rolled, want_shot);
                 return rolled;
-            } else if !want_rollback && let Some(id) = cp {
-                crate::conjure::forget_internal_checkpoint(b, id);
+            } else if !want_rollback && let Some(rp) = cp.take() {
+                crate::conjure::forget_internal_checkpoint(b, rp.checkpoint);
             }
             if !v.is_object() {
                 v = json!({"result": v});
@@ -1613,8 +1616,8 @@ fn conjure_set_parameter(b: &mut dyn Backend, a: &Map<String, Value>, opts: Opti
             out
         }
         Err(e) => {
-            if let Some(id) = cp {
-                crate::conjure::forget_internal_checkpoint(b, id);
+            if let Some(rp) = cp {
+                crate::conjure::forget_internal_checkpoint(b, rp.checkpoint);
             }
             let mut out = crate::conjure::error_with_suggestion(b, "parameters.change", &e, opts);
             crate::conjure::attach_auto_screenshot(b, &mut out, want_shot);
@@ -1645,8 +1648,8 @@ fn execute(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options, ctx: &Cal
     let params = a.get("params").cloned().unwrap_or(Value::Null);
     let shot_eligible = want_shot && crate::conjure::should_auto_screenshot_command(command);
     let need_rollback = want_rollback && crate::conjure::should_auto_rollback(command) && crate::step_delta::applies_to(command);
-    let cp = need_rollback.then(|| crate::conjure::take_internal_checkpoint(b)).flatten();
     let before = (delta || need_rollback).then(|| crate::step_delta::Snapshot::take(b));
+    let mut cp = need_rollback.then(|| crate::conjure::take_rollback_point(b)).flatten();
     let row = |outcome, expectation| crate::step_log::Row {
         tool: "execute",
         index: None,
@@ -1658,23 +1661,26 @@ fn execute(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options, ctx: &Cal
     };
     match dispatch(b, "execute", a) {
         Ok(mut v) => {
+            if let Some(ref mut rp) = cp {
+                rp.mark_after_command(b);
+            }
             let Some(before) = &before else {
-                if let Some(id) = cp {
-                    crate::conjure::forget_internal_checkpoint(b, id);
+                if let Some(rp) = cp {
+                    crate::conjure::forget_internal_checkpoint(b, rp.checkpoint);
                 }
                 let mut out = with_expectation(b, v, expect, opts);
                 crate::conjure::attach_auto_screenshot(b, &mut out, shot_eligible);
                 return out;
             };
             let d = crate::step_delta::delta(b, command, before, &v);
-            if need_rollback && let Some(mut rolled) = crate::conjure::validate_or_rollback(b, command, cp, &d, opts) {
+            if need_rollback && let Some(mut rolled) = crate::conjure::validate_or_rollback(b, command, cp.take(), &d, opts) {
                 if delta {
                     ctx.log_step(row(Ok(&d), None));
                 }
                 crate::conjure::attach_auto_screenshot(b, &mut rolled, want_shot);
                 return rolled;
-            } else if let Some(id) = cp {
-                crate::conjure::forget_internal_checkpoint(b, id);
+            } else if let Some(rp) = cp.take() {
+                crate::conjure::forget_internal_checkpoint(b, rp.checkpoint);
             }
             if !delta {
                 let mut out = with_expectation(b, v, expect, opts);
@@ -1698,8 +1704,8 @@ fn execute(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options, ctx: &Cal
             out
         }
         Err(e) => {
-            if let Some(id) = cp {
-                crate::conjure::forget_internal_checkpoint(b, id);
+            if let Some(rp) = cp {
+                crate::conjure::forget_internal_checkpoint(b, rp.checkpoint);
             }
             if delta {
                 ctx.log_step(row(Err(&e), None));
@@ -3451,17 +3457,20 @@ fn batch(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options, ctx: &CallC
     // session for preflight, every step, and the final expectation or checkpoint restore.
     let b = if let Some(active) = b.batch_backend() { active } else { b };
     let safe_for_outer_cp = opts.conjure && !dry_run && want_rollback && batch_steps_safe_for_outer_checkpoint(a);
-    let outer_cp = safe_for_outer_cp.then(|| crate::conjure::take_internal_checkpoint(b)).flatten();
+    let mut outer_cp = safe_for_outer_cp.then(|| crate::conjure::take_rollback_point(b)).flatten();
     let outcome = batch_run(b, a, dry_run, report, delta, expect.as_ref(), opts, ctx);
     if outcome.is_error {
-        if let Some(id) = outer_cp {
-            crate::conjure::forget_internal_checkpoint(b, id);
+        if let Some(rp) = outer_cp {
+            crate::conjure::forget_internal_checkpoint(b, rp.checkpoint);
         }
         let mut out = text_result(&outcome.reply, true, opts);
         if opts.conjure && !dry_run {
             crate::conjure::attach_auto_screenshot(b, &mut out, want_shot);
         }
         return out;
+    }
+    if let Some(ref mut rp) = outer_cp {
+        rp.mark_after_command(b);
     }
     let failing = outcome.reply.get("failing").cloned();
     let has_failing = failing.as_ref().and_then(Value::as_array).is_some_and(|list| !list.is_empty());
@@ -3485,8 +3494,8 @@ fn batch(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options, ctx: &CallC
             crate::conjure::attach_auto_screenshot(b, &mut rolled, want_shot);
             return rolled;
         }
-    } else if let Some(id) = outer_cp {
-        crate::conjure::forget_internal_checkpoint(b, id);
+    } else if let Some(rp) = outer_cp {
+        crate::conjure::forget_internal_checkpoint(b, rp.checkpoint);
     }
     let result = if dry_run {
         match outcome.expectation {

@@ -172,7 +172,7 @@ pub trait Backend {
     fn disconnect(&mut self) {}
     /// Take a temporary internal checkpoint without evicting user-created milestone checkpoints.
     fn take_internal_checkpoint(&mut self) -> Option<u64> {
-        self.call("engine.execute", json!({"command": "edit.checkpoint", "params": {}})).ok().and_then(|v| v["checkpoint"].as_u64())
+        self.call("engine.execute", json!({"command": "edit.checkpoint", "params": {"internal": true}})).ok().and_then(|v| v["checkpoint"].as_u64())
     }
     /// Snapshot the current camera/view before a temporary render so automatic feedback or
     /// `capture_views` does not alter the user's viewport camera.
@@ -184,7 +184,7 @@ pub trait Backend {
         if self.has_ui()
             && let Some(cam) = saved
         {
-            let _ = self.call("engine.execute", json!({"command": "view.apply", "params": {"camera": cam}}));
+            let _ = self.call("ui.camera", cam);
         }
     }
 }

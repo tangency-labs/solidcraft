@@ -41,15 +41,9 @@ pub const STEP_MODE_ENV: &str = "SOLIDCRAFT_MCP_STEP_MODE";
 /// `finalize_part`).
 pub const CONJURE_FLAG: &str = "--conjure";
 
-/// The environment variable that does what [`CONJURE_FLAG`] does: `1`, `true`, `yes` or `on`.
-pub const CONJURE_ENV: &str = "SOLIDCRAFT_MCP_CONJURE";
-
 /// The command-line flag that keeps Conjure mode's numeric loop, rollback and tools while skipping
 /// automatic per-mutation screenshot attachments (for text-only models or ablations).
 pub const CONJURE_TEXT_ONLY_FLAG: &str = "--conjure-text-only";
-
-/// The environment variable that does what [`CONJURE_TEXT_ONLY_FLAG`] does: `1`, `true`, `yes` or `on`.
-pub const CONJURE_TEXT_ONLY_ENV: &str = "SOLIDCRAFT_MCP_CONJURE_TEXT_ONLY";
 
 /// Output options of the MCP server.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -106,9 +100,8 @@ impl Options {
         let structured = args.iter().any(|a| a == STRUCTURED_FLAG);
         let all_tools = args.iter().any(|a| a == ALL_TOOLS_FLAG) || switch(ALL_TOOLS_ENV, std::env::var(ALL_TOOLS_ENV).ok().as_deref())?;
         let step_mode = args.iter().any(|a| a == STEP_MODE_FLAG) || switch(STEP_MODE_ENV, std::env::var(STEP_MODE_ENV).ok().as_deref())?;
-        let conjure = args.iter().any(|a| a == CONJURE_FLAG) || switch(CONJURE_ENV, std::env::var(CONJURE_ENV).ok().as_deref())?;
-        let conjure_text_only =
-            args.iter().any(|a| a == CONJURE_TEXT_ONLY_FLAG) || switch(CONJURE_TEXT_ONLY_ENV, std::env::var(CONJURE_TEXT_ONLY_ENV).ok().as_deref())?;
+        let conjure = args.iter().any(|a| a == CONJURE_FLAG);
+        let conjure_text_only = args.iter().any(|a| a == CONJURE_TEXT_ONLY_FLAG);
         Self::resolve(args.iter().any(|a| a == COMPACT_FLAG), std::env::var(COMPACT_ENV).ok().as_deref()).map(|o| Self {
             structured,
             core_tools: !all_tools,
@@ -238,7 +231,7 @@ mod tests {
     }
 
     #[test]
-    fn conjure_mode_from_flag_env_and_app() {
+    fn conjure_mode_from_flag_and_app() {
         let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let off = Options::default();
         assert!(!off.conjure && !off.conjure_text_only && !off.effective_step_mode() && !off.auto_screenshot());
@@ -252,9 +245,5 @@ mod tests {
         let from_app = Options::from_app(&serde_json::json!({"conjure": true}));
         assert!(from_app.conjure && from_app.effective_step_mode() && from_app.auto_screenshot());
         assert!(off.or(from_app).conjure && from_app.or(off).conjure);
-        assert_eq!(switch(CONJURE_ENV, Some("yes")), Ok(true));
-        assert!(switch(CONJURE_ENV, Some("invalid")).is_err_and(|e| e.contains(CONJURE_ENV)));
-        assert_eq!(switch(CONJURE_TEXT_ONLY_ENV, Some("1")), Ok(true));
-        assert!(switch(CONJURE_TEXT_ONLY_ENV, Some("invalid")).is_err_and(|e| e.contains(CONJURE_TEXT_ONLY_ENV)));
     }
 }

@@ -10258,6 +10258,190 @@ fn conjure_mode_tool_swaps_mcp_in_memory_and_emits_list_changed() {
     assert_eq!(restored_names, crate::CORE_TOOLS);
 }
 
+#[test]
+fn conjure_bridged_internal_checkpoint_preserves_all_16_user_slots() {
+    use crate::Backend;
+    use std::sync::{Arc, Mutex};
+    solidcraft_engine_app::install();
+    let app = Arc::new(Mutex::new(Headless::new(solidcraft_engine_app::session())));
+    let app_for_srv = Arc::clone(&app);
+    let (addr, _seen) = scripted_app(move |request| {
+        let method = request["method"].as_str().unwrap_or("");
+        let params = request["params"].clone();
+        let mut h = app_for_srv.lock().unwrap();
+        let res = match method {
+            "document.revision" => h.call("engine.execute", json!({"command": "document.revision", "params": {}})),
+            _ => h.call(method, params),
+        };
+        match res {
+            Ok(result) => json!({"ok": true, "result": result}),
+            Err(error) => json!({"ok": false, "error": error}),
+        }
+    });
+    let remote = crate::Remote::connect_with_token(&addr, Some("0123456789abcdef0123456789abcdef")).unwrap();
+    let mut s =
+        Server::new(Box::new(remote)).with_options(crate::Options { core_tools: true, conjure: true, conjure_text_only: true, ..Default::default() });
+    let _ = call(&mut s, 1, "tools/list", json!({}));
+
+    // Fill all 16 user checkpoint slots on the bridged app.
+    let mut user_cps = Vec::new();
+    for _ in 0..16 {
+        let cp = tool(&mut s, "execute", json!({"command": "edit.checkpoint", "params": {}}));
+        user_cps.push(cp["checkpoint"].as_u64().unwrap());
+    }
+
+    // Run Conjure mutating steps (both valid and auto-rolled-back) through the bridged backend.
+    let _ = tool(&mut s, "call_command", json!({"id": "parameters.add", "params": {"name": "hdepth", "expression": "8 mm"}}));
+    let _ = tool(&mut s, "call_command", json!({"id": "solid.box", "params": {"length": 40, "width": 30, "height": 10}}));
+    let _ = tool(&mut s, "call_command", json!({"id": "solid.hole", "params": {"position": [20, 15, 10], "diameter": 6, "depth": "hdepth"}}));
+    let broken = raw_tool(&mut s, "call_command", json!({"id": "parameters.change", "params": {"name": "hdepth", "expression": "0 mm"}}));
+    assert_eq!(broken["result"]["isError"], true, "{broken}");
+    let broken_body: Value = serde_json::from_str(broken["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(broken_body["rolled_back"], true, "{broken_body}");
+
+    // Every single one of the 16 user checkpoints must still be intact and restorable.
+    for id in &user_cps {
+        let r = raw_tool(&mut s, "execute", json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": id, "keep": true}}));
+        assert_ne!(r["result"]["isError"], true, "user checkpoint {id} was evicted: {r}");
+    }
+}
+
+#[test]
+fn conjure_bridged_rollback_refuses_when_revision_moved_externally() {
+    use crate::Backend;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    solidcraft_engine_app::install();
+    let app = Arc::new(Mutex::new(Headless::new(solidcraft_engine_app::session())));
+    let app_for_srv = Arc::clone(&app);
+    let inject_user_edit = Arc::new(AtomicBool::new(false));
+    let inject_for_srv = Arc::clone(&inject_user_edit);
+    let saw_change = Arc::new(AtomicBool::new(false));
+    let saw_change_for_srv = Arc::clone(&saw_change);
+    let (addr, _seen) = scripted_app(move |request| {
+        let method = request["method"].as_str().unwrap_or("");
+        let params = request["params"].clone();
+        let mut h = app_for_srv.lock().unwrap();
+        // Simulate a user editing the open app while Conjure's post-command inspection runs,
+        // after `parameters.change` has completed and before `edit.restore_checkpoint`.
+        if method == "engine.execute" && params["command"].as_str() == Some("parameters.change") && inject_for_srv.load(Ordering::SeqCst) {
+            saw_change_for_srv.store(true, Ordering::SeqCst);
+        } else if method == "document.inspect" && saw_change_for_srv.swap(false, Ordering::SeqCst) && inject_for_srv.swap(false, Ordering::SeqCst) {
+            h.session
+                .execute(
+                    "solid.box",
+                    &json!({"length": 5, "width": 5, "height": 5, "corner": [100, 0, 0], "operation": "new", "body_name": "UserBox"}),
+                )
+                .unwrap();
+        }
+        let res = match method {
+            "document.revision" => h.call("engine.execute", json!({"command": "document.revision", "params": {}})),
+            _ => h.call(method, params),
+        };
+        match res {
+            Ok(result) => json!({"ok": true, "result": result}),
+            Err(error) => json!({"ok": false, "error": error}),
+        }
+    });
+    let remote = crate::Remote::connect_with_token(&addr, Some("0123456789abcdef0123456789abcdef")).unwrap();
+    let mut s =
+        Server::new(Box::new(remote)).with_options(crate::Options { core_tools: true, conjure: true, conjure_text_only: true, ..Default::default() });
+    let _ = call(&mut s, 1, "tools/list", json!({}));
+
+    let _ = tool(&mut s, "call_command", json!({"id": "parameters.add", "params": {"name": "hdepth", "expression": "8 mm"}}));
+    let _ = tool(&mut s, "call_command", json!({"id": "solid.box", "params": {"length": 40, "width": 30, "height": 10}}));
+    let _ = tool(&mut s, "call_command", json!({"id": "solid.hole", "params": {"position": [20, 15, 10], "diameter": 6, "depth": "hdepth"}}));
+
+    // Arm the concurrent external edit, then trigger an invalid parameter edit.
+    inject_user_edit.store(true, Ordering::SeqCst);
+    let broken = raw_tool(&mut s, "call_command", json!({"id": "parameters.change", "params": {"name": "hdepth", "expression": "0 mm"}}));
+    assert_eq!(broken["result"]["isError"], true, "{broken}");
+    let body: Value = serde_json::from_str(broken["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(body["rolled_back"], false, "rollback must be refused when external edit moved revision: {body}");
+    assert!(body["rollback_refused"].as_str().is_some_and(|m| m.contains("revision moved")), "reply must explain why rollback was refused: {body}");
+
+    // The user's concurrent edit (`UserBox`) must still exist in the live design.
+    let measured = tool(&mut s, "measure", json!({}));
+    let names: Vec<&str> = measured["bodies"].as_array().into_iter().flatten().filter_map(|b| b["name"].as_str()).collect();
+    assert!(names.contains(&"UserBox"), "external user edit must not be discarded: {measured}");
+}
+
+#[test]
+fn conjure_bridged_camera_is_restored_via_ui_camera() {
+    use crate::Backend;
+    use std::sync::{Arc, Mutex};
+    solidcraft_engine_app::install();
+    let app = Arc::new(Mutex::new(Headless::new(solidcraft_engine_app::session())));
+    // Simulate a live desktop viewport camera whose `ui.camera` reply includes `up: "z"`
+    // (which `view.apply` rejects, while `ui.camera` accepts verbatim).
+    let initial_cam = json!({
+        "target": [12.5, -4.0, 8.0],
+        "yaw": 1.23,
+        "pitch": 0.45,
+        "roll": 0.0,
+        "distance": 180.0,
+        "fov": 0.7853981633974483,
+        "up": "z",
+        "frame": null,
+    });
+    let current_cam = Arc::new(Mutex::new(initial_cam.clone()));
+    let app_for_srv = Arc::clone(&app);
+    let cam_for_srv = Arc::clone(&current_cam);
+    let saw_view_apply = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_view_apply_for_srv = Arc::clone(&saw_view_apply);
+    let ui_camera_restores = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ui_camera_restores_for_srv = Arc::clone(&ui_camera_restores);
+    let (addr, _seen) = scripted_app(move |request| {
+        let method = request["method"].as_str().unwrap_or("");
+        let params = request["params"].clone();
+        if method == "ui.camera" {
+            let mut cam = cam_for_srv.lock().unwrap();
+            if params.as_object().is_some_and(|o| !o.is_empty()) {
+                *cam = params;
+                ui_camera_restores_for_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            return json!({"ok": true, "result": cam.clone()});
+        }
+        if method == "ui.view" {
+            // Standard view move alters the live viewport camera away from the user's view.
+            *cam_for_srv.lock().unwrap() = json!({"target": [0.0, 0.0, 0.0], "yaw": 0.0, "pitch": 0.0, "distance": 50.0, "up": "z"});
+            return json!({"ok": true, "result": {}});
+        }
+        if method == "engine.execute" && params["command"].as_str() == Some("view.apply") {
+            saw_view_apply_for_srv.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        let mut h = app_for_srv.lock().unwrap();
+        let res = match method {
+            "document.revision" => h.call("engine.execute", json!({"command": "document.revision", "params": {}})),
+            _ => h.call(method, params),
+        };
+        match res {
+            Ok(result) => json!({"ok": true, "result": result}),
+            Err(error) => json!({"ok": false, "error": error}),
+        }
+    });
+    let remote = crate::Remote::connect_with_token(&addr, Some("0123456789abcdef0123456789abcdef")).unwrap();
+    let mut s = Server::new(Box::new(remote)).with_options(crate::Options {
+        core_tools: true,
+        conjure: true,
+        conjure_text_only: false,
+        ..Default::default()
+    });
+    let _ = call(&mut s, 1, "tools/list", json!({}));
+
+    let _ = tool(&mut s, "call_command", json!({"id": "solid.box", "params": {"length": 20, "width": 20, "height": 10}}));
+    assert_eq!(*current_cam.lock().unwrap(), initial_cam, "auto-screenshot must restore the user's exact ui.camera");
+
+    let _ = raw_tool(&mut s, "capture_views", json!({"views": ["top", "front"]}));
+    assert_eq!(*current_cam.lock().unwrap(), initial_cam, "capture_views must restore the user's exact ui.camera");
+
+    assert!(ui_camera_restores.load(std::sync::atomic::Ordering::SeqCst) >= 2, "restore_camera must have restored the saved camera via ui.camera");
+    assert!(
+        !saw_view_apply.load(std::sync::atomic::Ordering::SeqCst),
+        "restore_camera must use ui.camera directly instead of view.apply (which rejects `up`)"
+    );
+}
+
 /// The calls the server makes of its session refuse text or list `params` too: each ran the
 /// command as if it had none.
 #[test]

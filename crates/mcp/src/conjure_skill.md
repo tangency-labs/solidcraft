@@ -5,7 +5,7 @@ description: Use in SolidCraft Conjure mode (--conjure) for visual+numeric close
 
 # SolidCraft Conjure Mode
 
-Enter Conjure mode at any time by calling `conjure_mode {}` (or starting with `--conjure` / `SOLIDCRAFT_MCP_CONJURE=1`). Load `reference.md` via `skill_reference {"skill": "solidcraft-conjure"}` for command shapes, sketch-plane axes, and parameter tables.
+Enter Conjure mode at any time by calling `conjure_mode {}` (or starting with `--conjure`). Load `reference.md` via `skill_reference {"skill": "solidcraft-conjure"}` for command shapes, sketch-plane axes, and parameter tables.
 
 ## Two Eyes on Every Step
 

@@ -1,4 +1,4 @@
-//! Conjure mode (`--conjure` / `SOLIDCRAFT_MCP_CONJURE=1`): a closed visual + numeric agent loop
+//! Conjure mode (`--conjure` / `conjure_mode`): a closed visual + numeric agent loop
 //! built natively on SolidCraft's exact B-rep engine, headless renderer, checkpoints, and step
 //! deltas.
 //!
@@ -172,6 +172,32 @@ pub(crate) fn should_auto_screenshot_command(command: &str) -> bool {
     crate::step_delta::applies_to(id)
 }
 
+/// Pre-call rollback state for an automatic Conjure safety checkpoint: remembers the internal
+/// checkpoint id, the document id when it was taken, and (once the command returns) the design
+/// revision immediately after the command finished so an intervening external edit in a live app
+/// (`--connect`) is never silently discarded by automatic rollback.
+pub(crate) struct RollbackPoint {
+    pub(crate) checkpoint: u64,
+    pub(crate) document_id: Option<String>,
+    pub(crate) after_command: Option<crate::DesignState>,
+}
+
+impl RollbackPoint {
+    /// Record the design's `(document_id, revision)` immediately after the mutating command
+    /// returns, before any post-call inspection RPCs run.
+    pub(crate) fn mark_after_command(&mut self, b: &mut dyn Backend) {
+        self.after_command = b.design_state();
+    }
+}
+
+/// Take an internal engine checkpoint together with the current document identity for guarded
+/// automatic rollback.
+pub(crate) fn take_rollback_point(b: &mut dyn Backend) -> Option<RollbackPoint> {
+    let checkpoint = take_internal_checkpoint(b)?;
+    let document_id = b.design_state().map(|s| s.document_id);
+    Some(RollbackPoint { checkpoint, document_id, after_command: None })
+}
+
 /// Take an internal engine checkpoint without evicting user milestone slots.
 pub(crate) fn take_internal_checkpoint(b: &mut dyn Backend) -> Option<u64> {
     b.take_internal_checkpoint()
@@ -183,9 +209,15 @@ pub(crate) fn forget_internal_checkpoint(b: &mut dyn Backend, id: u64) {
     let _ = b.call("engine.execute", json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": id, "forget": true}}));
 }
 
-/// Restore an internal checkpoint to roll back an invalid mutation.
-pub(crate) fn restore_internal_checkpoint(b: &mut dyn Backend, id: u64) -> bool {
-    b.call("engine.execute", json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": id}})).is_ok()
+/// Restore an internal checkpoint only if the active design's revision still matches
+/// `expected_revision` (when known). Returns `Err(reason)` when the engine refuses because an
+/// external edit moved the revision.
+fn restore_internal_checkpoint_checked(b: &mut dyn Backend, id: u64, expected_revision: Option<u64>) -> Result<(), String> {
+    let params = match expected_revision {
+        Some(rev) => json!({"checkpoint": id, "expected_revision": rev}),
+        None => json!({"checkpoint": id}),
+    };
+    b.call("engine.execute", json!({"command": "edit.restore_checkpoint", "params": params})).map(|_| ())
 }
 
 /// Check if `command` is a cut/modify operation that is expected to alter existing body geometry.
@@ -360,21 +392,45 @@ fn current_measurements_summary(b: &mut dyn Backend) -> Value {
 }
 
 /// After a mutating command ran with a pre-call checkpoint in Conjure mode, check `delta["valid"]`.
-/// If invalid: roll back the checkpoint, emit a structured corrective reprompt error, and return
+/// If invalid: roll back the checkpoint (refusing if the design changed externally in a live app
+/// since the command ran), emit a structured corrective reprompt error, and return
 /// `Some(error_result)`. If valid: forget the checkpoint and return `None`.
-pub(crate) fn validate_or_rollback(b: &mut dyn Backend, command: &str, checkpoint: Option<u64>, delta: &Value, opts: Options) -> Option<Value> {
+pub(crate) fn validate_or_rollback(
+    b: &mut dyn Backend,
+    command: &str,
+    rollback: Option<RollbackPoint>,
+    delta: &Value,
+    opts: Options,
+) -> Option<Value> {
     let valid = delta.get("valid").and_then(Value::as_bool).unwrap_or(true);
     if valid {
-        if let Some(cp) = checkpoint {
-            forget_internal_checkpoint(b, cp);
+        if let Some(rp) = rollback {
+            forget_internal_checkpoint(b, rp.checkpoint);
         }
         return None;
     }
-    let rolled_back = checkpoint.is_some_and(|cp| restore_internal_checkpoint(b, cp));
+    let (rolled_back, rollback_refused) = match rollback {
+        None => (false, None),
+        Some(rp) => {
+            let doc_switched = rp.document_id.as_deref().zip(rp.after_command.as_ref().map(|s| s.document_id.as_str())).is_some_and(|(a, b)| a != b);
+            if doc_switched {
+                (false, Some("refused to restore checkpoint: active document changed while the command ran".to_string()))
+            } else {
+                let expected_rev = rp.after_command.as_ref().map(|s| s.revision);
+                match restore_internal_checkpoint_checked(b, rp.checkpoint, expected_rev) {
+                    Ok(()) => (true, None),
+                    Err(reason) => {
+                        forget_internal_checkpoint(b, rp.checkpoint);
+                        (false, Some(reason))
+                    }
+                }
+            }
+        }
+    };
     let problems = delta.get("problems").cloned().unwrap_or_else(|| json!([]));
     let joined = problems.as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("; ");
     let (failure_type, suggestion) = corrective_suggestion(command, &joined);
-    let payload = json!({
+    let mut payload = json!({
         "ok": false,
         "command": command,
         "failure_type": failure_type,
@@ -383,6 +439,9 @@ pub(crate) fn validate_or_rollback(b: &mut dyn Backend, command: &str, checkpoin
         "suggestion": suggestion,
         "current_measurements": current_measurements_summary(b),
     });
+    if let Some(reason) = rollback_refused {
+        payload["rollback_refused"] = json!(reason);
+    }
     let text = opts.json_text(&payload);
     Some(solidcraft_mcp_server::text_result(text, true))
 }
@@ -658,11 +717,12 @@ pub(crate) fn cross_section(b: &mut dyn Backend, a: &Map<String, Value>, opts: O
     let sec_val = match sec_reply {
         Ok(v) => v,
         Err(e) => {
-            let _ = restore_internal_checkpoint(b, cp_id);
+            forget_internal_checkpoint(b, cp_id);
             b.restore_camera(saved_cam);
             return solidcraft_mcp_server::text_result(format!("cross_section: {e}"), true);
         }
     };
+    let expected_rev = b.design_state().map(|s| s.revision);
 
     let origin = xyz_arr(&sec_val["section"]["origin"]).unwrap_or([0.0, 0.0, 0.0]);
     let normal = xyz_arr(&sec_val["section"]["normal"]).unwrap_or([0.0, 0.0, 1.0]);
@@ -670,12 +730,17 @@ pub(crate) fn cross_section(b: &mut dyn Backend, a: &Map<String, Value>, opts: O
     let (intersected, missed) = section_intersections(b, origin, normal);
     let rendered = render_view_png(b, &view, width, height, grid, axes);
 
-    // Always restore prior section state & camera before returning.
-    let restored_ok = restore_internal_checkpoint(b, cp_id);
+    // Always restore prior section state & camera before returning, refusing to revert the
+    // document if an external edit moved the revision while rendering.
+    let restore_res = restore_internal_checkpoint_checked(b, cp_id, expected_rev);
     b.restore_camera(saved_cam);
-    if !restored_ok {
+    if let Err(reason) = restore_res {
+        forget_internal_checkpoint(b, cp_id);
         let _ = b.call("engine.execute", json!({"command": "inspect.section", "params": {"clear": true}}));
-        return solidcraft_mcp_server::text_result("cross_section: failed to restore the pre-section checkpoint; active section was cleared", true);
+        return solidcraft_mcp_server::text_result(
+            format!("cross_section: did not restore the pre-section checkpoint ({reason}); active section was cleared instead"),
+            true,
+        );
     }
 
     match rendered {
@@ -961,7 +1026,7 @@ pub(crate) fn conjure_mode_tool(b: &mut dyn Backend, a: &Map<String, Value>, opt
     let mut effective = opts;
     effective.conjure = enable;
     effective.conjure_text_only = text_only;
-    let active_tools: Vec<String> = if effective.conjure {
+    let active_tools: Vec<String> = if effective.conjure && effective.core_tools {
         crate::CONJURE_TOOLS.iter().map(|s| (*s).to_owned()).collect()
     } else if effective.core_tools {
         crate::CORE_TOOLS.iter().map(|s| (*s).to_owned()).collect()
@@ -1098,14 +1163,16 @@ pub(crate) fn finalize_part(b: &mut dyn Backend, a: &Map<String, Value>, opts: O
         None
     };
     let mut posed_bbox = pre_bbox;
+    let mut pose_expected_rev = None;
     if canonical_pose && let Some((lo, hi)) = pre_bbox {
         let matrix = canonical_pose_matrix(lo, hi, flip_z);
         if let Err(e) = b.call("engine.execute", json!({"command": "solid.move", "params": {"bodies": export_names, "matrix": matrix}})) {
             if let Some(cp) = pose_cp {
-                let _ = restore_internal_checkpoint(b, cp);
+                forget_internal_checkpoint(b, cp);
             }
             return solidcraft_mcp_server::text_result(format!("finalize_part: canonical pose failed: {e}"), true);
         }
+        pose_expected_rev = b.design_state().map(|s| s.revision);
         if let Ok(m2) = b.call("engine.execute", json!({"command": "inspect.measure", "params": {}})) {
             let posed_bodies: Vec<Value> = m2["bodies"]
                 .as_array()
@@ -1165,11 +1232,16 @@ pub(crate) fn finalize_part(b: &mut dyn Backend, a: &Map<String, Value>, opts: O
     };
     b.restore_camera(saved_cam);
 
-    // Restore live design coordinates if canonical_pose moved the body.
+    // Restore live design coordinates if canonical_pose moved the body, refusing if an external
+    // edit moved the revision while STEP export/verification ran.
     if let Some(cp) = pose_cp
-        && !restore_internal_checkpoint(b, cp)
+        && let Err(reason) = restore_internal_checkpoint_checked(b, cp, pose_expected_rev)
     {
-        return solidcraft_mcp_server::text_result("finalize_part: failed to restore pre-pose checkpoint after canonical pose export", true);
+        forget_internal_checkpoint(b, cp);
+        return solidcraft_mcp_server::text_result(
+            format!("finalize_part: did not restore pre-pose checkpoint after canonical pose export ({reason})"),
+            true,
+        );
     }
 
     let file_bytes = vfs::read(path, 256 << 20).map(|bytes| bytes.len()).ok();
