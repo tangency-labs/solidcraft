@@ -1,0 +1,1 @@
+offset: Surface Extend up to a target builds the extension first a little past the target, not 50 body sizes long, lengthening or shortening it from there, and shortens one the kernel refuses as too far by its reason (a tangent or curvature extension continues differently past the edge; #32273)
