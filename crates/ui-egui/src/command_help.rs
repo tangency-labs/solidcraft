@@ -397,6 +397,7 @@ pub const DOCUMENTED: &[&str] = &[
     "surface.extrude",
     "surface.fair",
     "surface.fillet",
+    "surface.inset",
     "surface.loft",
     "surface.match",
     "surface.midsurface",

@@ -2200,6 +2200,76 @@ form_case!(thicken, "surface.thicken", ["Thickness", "Direction", "Operation"]);
 form_case!(surface_extend, "surface.extend", ["Extent Type", "Distance", "Continuity"]);
 form_case!(surface_trim, "surface.trim", []);
 form_case!(surface_untrim, "surface.untrim", ["Holes"]);
+form_case!(surface_inset, "surface.inset", ["Distance"]);
+
+/// Inset Surface's dialog sends the surface, a keep point per pick on its face and the distance,
+/// and Edit Feature brings them back. The 40 x 30 sheet at z = 25 (the box's top face offset by 5)
+/// inset by 5 keeps (40 - 10) x (30 - 10) = 600 mm2; reopened unchanged it keeps 600, and with 3
+/// it keeps (40 - 6) x (30 - 6) = 816.
+#[test]
+fn inset_dialog_sends_the_surface_and_keep_points_and_edits_back() {
+    use crate::dialogs_surface::Surf;
+
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+    h.app.run("surface.offset", json!({"faces": [[20, 15, 20]], "body": "Block", "distance": 5, "body_name": "Sheet"})).unwrap();
+    let area = |h: &mut Harness| {
+        let measured = h.app.run("inspect.measure", json!({})).unwrap();
+        let sheet = measured["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "Sheet").unwrap();
+        sheet["area_mm2"].as_f64().unwrap()
+    };
+    let apply = |h: &mut Harness| {
+        let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        h.app.dialog = None;
+        commands
+    };
+
+    let mut d = Dialog::for_command(&h.app, "surface.inset").unwrap();
+    assert!(matches!(d.kind, Kind::Surface(Surf::Inset { .. })), "{:?}", d.kind);
+    assert_eq!(d.inputs.len(), 2);
+    assert!(d.inputs[1].places, "the keep input takes places on the face");
+    // Nothing picked: refused with the Trim message, never sent half made.
+    assert!(apply_commands(&h.app, &d).is_err());
+    d.inputs[0].items = vec![Sel::Body { name: "Sheet".into() }];
+    assert!(apply_commands(&h.app, &d).is_err(), "no keep point yet");
+    d.inputs[1].items = vec![crate::dialogs::face_sel(&h.app.session, Vec3::new(20.0, 15.0, 25.0)).unwrap()];
+    if let Kind::Surface(Surf::Inset { distance }) = &mut d.kind {
+        *distance = "5 mm".into();
+    }
+    h.app.dialog = Some(d);
+    let commands = apply(&mut h);
+    assert_eq!(commands.len(), 1);
+    let (name, sent) = &commands[0];
+    assert_eq!(name, "surface.inset");
+    assert_eq!(sent["body"], "Sheet", "{sent}");
+    assert_eq!(sent["distance"], "5 mm", "{sent}");
+    let keep = sent["keep"].as_array().unwrap();
+    assert_eq!(keep.len(), 1, "{sent}");
+    assert!((keep[0][2].as_f64().unwrap() - 25.0).abs() < 1e-9, "{sent}");
+    let id = h.app.run(name, sent.clone()).unwrap()["feature"].as_u64().unwrap();
+    assert!((area(&mut h) - 600.0).abs() < 1e-6, "{}", area(&mut h));
+
+    // Edit Feature: the surface, the keep point and the distance come back; OK unchanged keeps it.
+    for (distance, expected) in [(None, 600.0), (Some("3 mm"), 816.0)] {
+        h.app.edit_feature(id);
+        {
+            let d = h.app.dialog.as_mut().unwrap();
+            assert_eq!(d.inputs[0].items, vec![Sel::Body { name: "Sheet".into() }]);
+            assert_eq!(d.inputs[1].items.len(), 1);
+            let Kind::Surface(Surf::Inset { distance: shown }) = &mut d.kind else { panic!("{:?}", d.kind) };
+            if let Some(new) = distance {
+                *shown = new.into();
+            }
+        }
+        let commands = apply(&mut h);
+        crate::dialogs::roll_marker(&mut h.app, None).unwrap();
+        for (name, sent) in commands {
+            h.app.run(&name, sent.clone()).unwrap_or_else(|e| panic!("{name} {sent}: {e:?}"));
+        }
+        let got = area(&mut h);
+        assert!((got - expected).abs() < 1e-6, "{distance:?}: {got} mm2, expected {expected}");
+    }
+}
 form_case!(split_face, "solid.split_face", []);
 form_case!(flange, "sheet.flange", ["Type", "Rule"]);
 form_case!(path_flange, "sheet.path_flange", ["Bend Radius"]);
