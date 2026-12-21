@@ -2580,6 +2580,7 @@ impl Dialog {
             (index == 1 && matches!(self.kind, Kind::Primitive { cmd: "solid.coil", .. }))
                 || (index == 0 && matches!(self.kind, Kind::Align { .. }))
                 || matches!(self.inputs[index].label, "joint.side_1_snap" | "joint.side_2_snap")
+                || crate::dialogs_move::optional_pivot(&self.kind, index)
                 || crate::hole_refs::hidden_input(self, index)
                 || (circled && matches!(self.kind, Kind::Hole { .. }) && self.inputs[index].label == targets::TARGETS)
         };
@@ -6958,9 +6959,14 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
         let typing = ui.ctx().memory(|m| m.focused().is_some());
         if reveal_refusal(d.error.as_ref() == Some(&error), typing, ui.data(|m| m.get_temp::<String>(shown_id)).as_deref(), &error) {
             // The remedy for an unknown name sits by its editor. Scrolling to the
-            // bottom error instead can hide both the editor and its action on Enter.
+            // bottom error instead can hide both the editor and its action on Enter. Edit Joint
+            // says what to pick again beside its picks: that line is brought into view instead,
+            // from above or below (#32614).
+            let lost_pick = crate::dialogs_assembly::names_lost_pick(d, &error).then(|| crate::scenario::rect_of("dialog:joint_error_0")).flatten();
             if let Some(offer) = crate::scenario::rect_of("dialog:create_variable") {
                 ui.scroll_to_rect(offer, Some(egui::Align::Center));
+            } else if let Some(line) = lost_pick {
+                ui.scroll_to_rect(line, None);
             } else {
                 ui.scroll_to_rect(rect, None);
             }
@@ -8996,7 +9002,7 @@ fn saved_rows(d: &Dialog, key: &str) -> Vec<(Sel, Value)> {
 /// input's key), so a reference that no selection chip can show does not ask for one (#28024).
 fn input_needs_pick(d: &Dialog, index: usize) -> bool {
     let Some(input) = d.inputs.get(index) else { return false };
-    if !input.items.is_empty() {
+    if !input.items.is_empty() || crate::dialogs_move::optional_pivot(&d.kind, index) {
         return false;
     }
     // A list parameter takes everything picked: `feature_commands` never falls back for it.
@@ -12090,6 +12096,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             let [pick @ Sel::Face { body, .. }] = sels(d, 0) else { return Err("select a face first".into()) };
             if let Some(input) = transform_face::pivot_input(d) {
                 return Err(pick_first(input));
+            }
+            if is_mesh_body(s, body) {
+                return Err(tr!("ui.transform_face.mesh_body", body = body));
             }
             let at = transform_face::pick_point(s, pick).ok_or_else(|| tr!("ui.transform_face.pick_interior").to_owned())?;
             let pivot = explicit_pivot.then_some(origin);
