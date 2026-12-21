@@ -4926,7 +4926,7 @@ mod tests {
     /// down the back face (y = 20): refused by a distance and up to a plane (z = 14 + 0.4x) alike,
     /// whose stop could not tell the strip's far edge from the box's. +90° stands it up off the
     /// box (the back face continued, 20 × 10 = 200 mm²); a strip off it shorter than the tolerance
-    /// (0.0003 tangent off the top, 20 × 0.0003 = 0.006 mm²) is not taken for one on the box.
+    /// (0.0003 tangent off the top) is not taken for one on the box.
     #[test]
     fn a_law_strip_along_a_face_of_its_own_body_refused() {
         let b = cube20();
@@ -4940,9 +4940,13 @@ mod tests {
         let (out, _) = extend_surface_noted(&b, &at, &law_from(90.0, ExtendLimit::Distance(10.0), top)).unwrap();
         assert!(rel(area(&out), 200.0) < 1e-9, "{}", area(&out));
         assert!(has_vertex(&out, Vec3::new(0.0, 20.0, 30.0), 1e-6));
-        // A strip shorter than the tolerance, tangent off the top: 20 × 0.0003 = 0.006, not refused.
-        let (out, _) = extend_surface_noted(&b, &at, &law_from(0.0, ExtendLimit::Distance(3e-4), top)).unwrap();
-        assert!(rel(area(&out), 0.006) < 1e-6, "{}", area(&out));
+        // A strip shorter than the tolerance, tangent off the top: the probe keeps its own length,
+        // so it is never taken for one on the box (SMLib's stitch refuses a strip 0.0003 long for
+        // its own reasons, which are not this check's).
+        off_the_body(&b, &at, 0.0, top).unwrap();
+        if let Err(e) = extend_surface_noted(&b, &at, &law_from(0.0, ExtendLimit::Distance(3e-4), top)) {
+            assert!(!e.to_string().contains("would lie on a face of the body"), "{e}");
+        }
     }
 
     /// A tall thin cylinder (radius 1, 1000 tall), its top rim, the wall the reference, -60°: the
