@@ -1684,7 +1684,7 @@ crates/kernel-solidcore/src/smooth_edges.rs:whole_joins dot=1,normalized=1
 crates/kernel-solidcore/src/splitface.rs:Measured::near cross=1,dot=1,normalized=1
 crates/kernel-solidcore/src/splitface.rs:Patch::bounded components=2,cross=1,dot=8
 crates/kernel-solidcore/src/splitface.rs:curve_patches cross=2,normalized=4
-crates/kernel-solidcore/src/splitface.rs:cutters cross=1,normalized=2
+crates/kernel-solidcore/src/splitface.rs:cutters_reaching cross=1,normalized=2
 crates/kernel-solidcore/src/splitface.rs:extruded components=1,dot=2,normalized=1
 crates/kernel-solidcore/src/splitface.rs:sweep_of dot=2,normalized=2
 crates/kernel-solidcore/src/step_in/records.rs:mesh_part triangles=3

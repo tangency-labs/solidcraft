@@ -8135,7 +8135,18 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             Expr::new(format!("{d} mm"))
         }
         (None, Some(tapped), None) => Expr::new(format!("{} mm", tapped.tap_drill().map_err(|e| bad(cmd, e))?)),
-        (None, None, None) => return Err(bad(cmd, "needs `diameter`, `thread` (a tapped hole) or `clearance` (a bolt size)")),
+        (None, None, None) => {
+            // Nothing to size the hole by. A value given for one of the three but of no usable kind
+            // (`true`, a list, `6` for `M6`) is named, rather than said to be missing.
+            let of_no_kind = |v: &Value| !matches!(v, Value::Null | Value::String(_));
+            if p.get("diameter").is_some_and(of_no_kind) {
+                return Err(bad(cmd, format!("`diameter` {}", expr_problem(p.get("diameter")))));
+            }
+            if let Some(key) = ["thread", "clearance"].into_iter().find(|k| p.get(k).is_some_and(of_no_kind)) {
+                return Err(bad(cmd, format!("`{key}` must be text, such as \"M6\"")));
+            }
+            return Err(bad(cmd, "needs `diameter`, `thread` (a tapped hole) or `clearance` (a bolt size)"));
+        }
     };
     // A bare diameter is in the design's unit, as the hole keeps it: the drill is checked at that size.
     let diameter: Expr = s.doc.with_design_unit(&diameter, Kind::Length).into();
