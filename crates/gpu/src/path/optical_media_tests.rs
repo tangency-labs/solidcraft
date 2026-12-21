@@ -142,7 +142,7 @@ fn subsurface_random_walk_preserves_zero_rate_and_matches_energy_and_absorption_
 #[test]
 fn nested_media_camera_inside_before_opaque_geometry_attenuates_the_visible_emitter_from_the_actual_origin() {
     use solidcraft_render::job::{AreaLight, AreaLights, StudioLighting};
-    let Some(executor) = executor() else { return };
+    let Some(executor) = camera_origin_executor() else { return };
     let radiance = [2.0, 3.0, 5.0];
     let render = |inside: bool, absorbing: bool, reverse: bool| {
         let outer_sigma = if absorbing { Vec3::new(2.0_f64.ln(), 2.0_f64.ln(), 0.0) } else { Vec3::ZERO };
@@ -243,7 +243,7 @@ fn nested_media_camera_inside_before_opaque_geometry_attenuates_the_visible_emit
 
 #[test]
 fn gpu_origin_query_uses_only_closed_boundaries_and_refuses_surface_and_silhouette_ambiguity() {
-    let Some(executor) = executor() else { return };
+    let Some(executor) = camera_origin_executor() else { return };
     let context = &executor.context;
     let source = [
         SHADER,
@@ -494,7 +494,7 @@ fn gpu_photon_origin_uses_optical_bounds_with_low_parts_and_all_proposal_layouts
     naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
         .validate(&parsed)
         .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&source)));
-    let Some(executor) = executor() else { return };
+    let Some(executor) = camera_origin_executor() else { return };
     let context = &executor.context;
     let pipelines = photons::Pipelines::shared(context).unwrap();
     let pipeline = checked_creation(&context.device, || {
@@ -651,7 +651,7 @@ fn origin_emitter_fixture() -> ProductScene {
 #[test]
 fn gpu_actual_sampled_pupils_normalize_initial_beer_before_visible_emission_without_new_variates() {
     use solidcraft_render::job::{AreaLight, AreaLights, StudioLighting};
-    let Some(executor) = executor() else { return };
+    let Some(executor) = camera_origin_executor() else { return };
     let mut image = request(1);
     image.camera.target = Vec3::new(0.25, 0.0, -0.5);
     image.camera.distance = 0.5;
@@ -745,7 +745,7 @@ fn gpu_actual_sampled_pupils_normalize_initial_beer_before_visible_emission_with
 #[test]
 fn gpu_boundary_origins_refuse_through_existing_diagnostics_and_non_nested_outside_pixels_stay_exact() {
     use solidcraft_render::job::{AreaLight, AreaLights, StudioLighting};
-    let Some(executor) = executor() else { return };
+    let Some(executor) = camera_origin_executor() else { return };
     for z in [-2.0, 2.0] {
         let mut image = request(4);
         image.camera.fov = 0.0;

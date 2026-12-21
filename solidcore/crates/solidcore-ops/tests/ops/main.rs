@@ -33,6 +33,8 @@ mod blend_overflow_first;
 mod blend_room;
 #[path = "../blend_seam_band.rs"]
 mod blend_seam_band;
+#[path = "../blend_sphere_seam_corner.rs"]
+mod blend_sphere_seam_corner;
 #[path = "../blend_surface.rs"]
 mod blend_surface;
 #[path = "../centerline.rs"]
@@ -127,8 +129,12 @@ mod measure;
 mod normal_drop;
 #[path = "../offset_history.rs"]
 mod offset_history;
+#[path = "../offset_split_step.rs"]
+mod offset_split_step;
 #[path = "../offset_surface.rs"]
 mod offset_surface;
+#[path = "../offset_turned_top_tangent_boss.rs"]
+mod offset_turned_top_tangent_boss;
 #[path = "../pick.rs"]
 mod pick;
 #[path = "../pie_slices_off_centre_arc.rs"]
@@ -157,6 +163,8 @@ mod round_on_noisy_cylinders;
 mod round_runs_out_past_its_side_edge;
 #[path = "../sheet_reverse.rs"]
 mod sheet_reverse;
+#[path = "../shell_narrow_faces.rs"]
+mod shell_narrow_faces;
 #[path = "../shell_rib_at_width.rs"]
 mod shell_rib_at_width;
 #[path = "../step_assembly_real.rs"]
@@ -185,6 +193,8 @@ mod tube_smb_round_trip;
 mod turn_over;
 #[path = "../turns_about.rs"]
 mod turns_about;
+#[path = "../variable_round_square_to_edge.rs"]
+mod variable_round_square_to_edge;
 #[path = "../wedge.rs"]
 mod wedge;
 
