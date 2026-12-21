@@ -84,8 +84,6 @@ pub fn tangent_chain_order_with(
                 let d = sub(p, at);
                 dot(d, d).sqrt() <= tolerance(at)
             };
-            // Count a return to a visited curve as a way on, even when it is the
-            // seed. A tail at that junction is a fork. Only exclude the incoming curve.
             let incoming = out.last().map_or(i, |&(k, _)| k);
             let next: Vec<(usize, bool, PointDir)> = curves
                 .iter()
@@ -99,7 +97,12 @@ pub fn tangent_chain_order_with(
                         None
                     }
                 })
-                .filter(|&(k, ..)| k != incoming)
+                .filter(|&(k, ..)| match branch {
+                    // A measured path can only continue along a curve new to this walk.
+                    AtBranch::Refuse => k != i && !out.iter().any(|&(o, _)| o == k),
+                    // Selection counts a return to the seed as a way on, so a tail is a fork.
+                    AtBranch::Stop => k != incoming,
+                })
                 .collect();
             match next.as_slice() {
                 [(k, reversed, on)] if take(*k) => {
@@ -294,8 +297,14 @@ mod tests {
             },
             line(X, [1.0, 1.0, 0.0]),
         ];
+        // From 0 both 1 and the tail are unused. From 1 the walk returns
+        // to its start via 0, leaving only the tail for a measured path.
+        assert_eq!(tangent_chain_order(&curves, 0, 0.99, tol), Err(Branches));
+        assert_eq!(
+            tangent_chain_order(&curves, 1, 0.99, tol),
+            Ok(Some(vec![(1, false), (0, false), (2, false)]))
+        );
         for i in 0..2 {
-            assert_eq!(tangent_chain_order(&curves, i, 0.99, tol), Err(Branches));
             let order = tangent_chain_order_with(&curves, i, 0.99, tol, AtBranch::Stop)
                 .unwrap()
                 .unwrap();
