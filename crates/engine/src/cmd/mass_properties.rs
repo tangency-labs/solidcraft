@@ -423,9 +423,11 @@ pub fn assembly(doc: &Document, state: &ModelState, every_placement: bool) -> Re
     let owners = doc.model_body_components(state);
     let world_names = WorldNames::new(doc, state);
     let placed: HashSet<u64> = ids.iter().map(|id| if *id == 0 { 0 } else { occ_by_id.get(id).map_or(u64::MAX, |o| o.component) }).collect();
-    let measured: Vec<usize> = (0..state.bodies.len()).filter(|i| owners.get(*i).is_some_and(|c| placed.contains(c))).collect();
+    // A body left out of the mass (`body.mass`) is not measured and not listed: it adds nothing.
+    let adds_mass = |i: usize| state.bodies.get(i).is_some_and(|b| doc.adds_mass(&b.name));
+    let measured: Vec<usize> = (0..state.bodies.len()).filter(|i| adds_mass(*i) && owners.get(*i).is_some_and(|c| placed.contains(c))).collect();
     let mut bodies_by_comp: HashMap<u64, Vec<usize>> = HashMap::new();
-    for (k, &owner) in owners.iter().enumerate() {
+    for (k, &owner) in owners.iter().enumerate().filter(|(k, _)| adds_mass(*k)) {
         bodies_by_comp.entry(owner).or_default().push(k);
     }
     let shapes = solidcraft_kernel::map_on_threads(&measured, 16, |&i| -> Shape {
