@@ -1,0 +1,373 @@
+//! Not upstream (solidcore#3774): a crossing curve that ends where the intersection's crossing
+//! curves meet (a node: the two surfaces touch there, and their normals are parallel) ends on
+//! one span from the last trace station clear of the node, instead of the marcher's crawl into
+//! it.
+//!
+//! The marcher's step shrinks as the normals turn parallel, so a trace that runs into a node
+//! takes its last steps down to `1e-7` to `1e-9` in parameter (a cylinder tangent to a sphere at
+//! its pole: the last 5e-6 mm in ten steps of 5e-7). Written one Hermite piece per step, those
+//! spans have control legs under the check's coincident-point tolerance (`SmBSplineCurve` test 15)
+//! and tangents the near-parallel normals leave ill-conditioned (test 14). Where the node is on a
+//! surface's parametric singularity (the sphere's pole, where `u` is any), the point inversion
+//! gives the end a `u` other than the branch's, and the UV curve turns there (test 13).
+//!
+//! [`end_at_nodes`] replaces that run, at an end of a crossing curve that one other crossing
+//! curve's end at least meets (within the trace's tolerance), with one cubic span: from the trace
+//! station that ends the last span longer than [`CRAWL_SHARE`] of the curve's domain, with that
+//! station's point and tangent, to the curve's own end point, the span a parabola (its end
+//! tangent `2 (P1 - P0) / h - d0`, the branch's direction as the station sees it). Each UV
+//! curve's span is made the same way, and where its surface's parameters are singular at the
+//! end (moving the end's `u` or `v` to the station's leaves its point where it is), the end takes
+//! the station's `u` (or `v`): the branch's, not the inversion's. The new family is kept only
+//! where each of its spans' sampled points lies within the trace's tolerance of both surfaces
+//! (the 3D curve) or of the 3D curve (each UV image), and where the check passes all three
+//! curves; anywhere else the curve stays as traced. The ends stay where they are: the edges'
+//! vertices do not move.
+//!
+//! Upstream: none.
+
+use crate::curve::curve::{Curve, CurveKind};
+use crate::error::{ignored, Result};
+use crate::geom::assert_array::ObjectKey;
+use crate::geom::vector2d::Point2;
+use crate::geom::vector3d::{Point3, Vec3};
+use crate::kernel::Kernel;
+use crate::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
+use crate::surface::surface::p2::TsectCurveType;
+use crate::surface::surface::Surface;
+
+/// The share of a traced curve's domain under which [`end_at_nodes`] reads a run of spans at an
+/// end as the marcher's crawl into a node (as the trace refit's floor, `TRACE_SPAN_SHARE`).
+const CRAWL_SHARE: f64 = 1e-3;
+
+/// The points along the new span at which [`end_at_nodes`] measures it.
+const SAMPLES: usize = 16;
+
+/// A piecewise cubic Bézier curve as the trace writes it (degree 3, every inner knot held three
+/// times, the ends four): its unique knots and its control points (`3 n + 1` for `n` spans).
+struct Pieces {
+    knots: Vec<f64>,
+    points: Vec<Point3>,
+}
+
+/// `c` as [`Pieces`], `None` where it is not one (another degree, a rational curve, other
+/// multiplicities: a curve the trace did not write as it is).
+fn pieces(c: &Curve) -> Result<Option<Pieces>> {
+    let CurveKind::BSpline(b) = c.kind() else {
+        return Ok(None);
+    };
+    if b.degree()? != 3 || b.is_rational()? {
+        return Ok(None);
+    }
+    let (knots, mults) = b.knots(None)?;
+    let n = knots.len();
+    if n < 2 {
+        return Ok(None);
+    }
+    let held = mults
+        .iter()
+        .enumerate()
+        .all(|(i, &m)| m == if i == 0 || i + 1 == n { 4 } else { 3 });
+    let cps = b.control_points()?;
+    if !held || cps.len() != 3 * (n - 1) + 1 {
+        return Ok(None);
+    }
+    let points = cps
+        .iter()
+        .map(|p| {
+            Point3::new(
+                p.x,
+                p.y,
+                if p.z.is_finite() && p.z.abs() < 1e300 {
+                    p.z
+                } else {
+                    0.0
+                },
+            )
+        })
+        .collect();
+    Ok(Some(Pieces { knots, points }))
+}
+
+/// The curve of `dim` with `knots` (unique) and the Bézier `points`, as the trace writes one.
+fn curve_of(dim: u64, knots: &[f64], points: &[Point3]) -> Result<Curve> {
+    let n = knots.len();
+    let mults: Vec<usize> = (0..n)
+        .map(|i| if i == 0 || i + 1 == n { 4 } else { 3 })
+        .collect();
+    Ok(Curve::from(BSplineCurve::create_canonical(
+        &CanonicalData {
+            dim,
+            degree: 3,
+            control_points: points,
+            form: BSplineCurveForm::Unspecified,
+            knot_multiplicities: &mults,
+            knots,
+            knot_type: KnotType::Unspecified,
+            weights: None,
+            trim: None,
+        },
+    )?))
+}
+
+/// The point and first derivative of `c` at `t`, taken from the side of `t` away from the end
+/// that `start` names (the span kept).
+fn point_and_tangent(k: &Kernel, c: &Curve, t: f64, start: bool) -> Result<(Point3, Vec3)> {
+    let d = c.evaluate(k, t, 1, !start, false)?;
+    match d.as_slice() {
+        [p, v, ..] => Ok((*p, *v)),
+        _ => Err(crate::error::SolidError::invalid_input(
+            "intersect::node_ends",
+            "an evaluation without its derivative",
+        )),
+    }
+}
+
+/// `p` with its run at the end `start` names (from knot index `m` on, for the end, or up to it,
+/// for the start) replaced by one span from the station at that knot, with tangent `d0` (per unit
+/// parameter), to the curve's end point `end`.
+fn with_end_span(p: &Pieces, m: usize, start: bool, d0: Vec3, end: Point3) -> Option<Pieces> {
+    let n = p.knots.len();
+    if start {
+        // the run is spans 0 .. m: kept from knot m on
+        let t_end = *p.knots.first()?;
+        let t0 = *p.knots.get(m)?;
+        let h = t0 - t_end;
+        let p0 = *p.points.get(3 * m)?;
+        // the span runs from `end` (at t_end) to `p0` (at t0), arriving with d0
+        let d_end = (p0 - end) * (2.0 / h) - d0;
+        let mut knots = vec![t_end];
+        knots.extend_from_slice(p.knots.get(m..)?);
+        let mut points = vec![end, end + d_end * (h / 3.0), p0 - d0 * (h / 3.0)];
+        points.extend_from_slice(p.points.get(3 * m..)?);
+        Some(Pieces { knots, points })
+    } else {
+        let t_end = *p.knots.get(n - 1)?;
+        let t0 = *p.knots.get(m)?;
+        let h = t_end - t0;
+        let p0 = *p.points.get(3 * m)?;
+        let d_end = (end - p0) * (2.0 / h) - d0;
+        let mut knots = p.knots.get(..=m)?.to_vec();
+        knots.push(t_end);
+        let mut points = p.points.get(..=3 * m)?.to_vec();
+        points.extend_from_slice(&[p0 + d0 * (h / 3.0), end - d_end * (h / 3.0), end]);
+        Some(Pieces { knots, points })
+    }
+}
+
+/// The knot index the run of short spans at the end `start` names begins at (the knot the last
+/// long span ends on), `None` where the end has no such run or the curve is all short spans.
+fn crawl_start(knots: &[f64], start: bool) -> Option<usize> {
+    let n = knots.len();
+    let (first, last) = (*knots.first()?, *knots.last()?);
+    let floor = CRAWL_SHARE * (last - first);
+    if !(floor.is_finite() && floor > 0.0) || n < 3 {
+        return None;
+    }
+    let short = |i: usize| {
+        knots
+            .get(i + 1)
+            .zip(knots.get(i))
+            .is_some_and(|(b, a)| b - a < floor)
+    };
+    if start {
+        let mut m = 0;
+        while m + 1 < n && short(m) {
+            m += 1;
+        }
+        // at least two short spans, and a long one kept after them
+        (m >= 2 && m + 1 < n).then_some(m)
+    } else {
+        let mut m = n - 1;
+        while m >= 1 && short(m - 1) {
+            m -= 1;
+        }
+        (n - 1 - m >= 2 && m >= 1).then_some(m)
+    }
+}
+
+/// `uv_end`, the end of a UV curve on `srf`, moved onto the branch where `srf`'s parameters are
+/// singular there: the station's `u` (or `v`) where moving the end to it leaves the end's point
+/// within `same` of where it is (the sphere's pole: any `u`). The end as it is otherwise.
+fn branch_end(
+    k: &Kernel,
+    srf: &Surface,
+    uv_end: Point3,
+    uv_station: Point3,
+    same: f64,
+) -> Result<Point3> {
+    let Some(at) = ignored(srf.evaluate_point(k, Point2::new(uv_end.x, uv_end.y)))? else {
+        return Ok(uv_end);
+    };
+    for cand in [
+        Point3::new(uv_station.x, uv_end.y, 0.0),
+        Point3::new(uv_end.x, uv_station.y, 0.0),
+    ] {
+        if cand == uv_end {
+            continue;
+        }
+        if let Some(p) = ignored(srf.evaluate_point(k, Point2::new(cand.x, cand.y)))? {
+            if p.distance(at) <= same {
+                return Ok(cand);
+            }
+        }
+    }
+    Ok(uv_end)
+}
+
+/// Whether the check passes `c` (on `surface` for a UV curve); a check that fails to run passes.
+fn passes(k: &Kernel, c: &Curve, surface: Option<&Surface>) -> Result<bool> {
+    let CurveKind::BSpline(b) = c.kind() else {
+        return Ok(true);
+    };
+    Ok(ignored(b.assert_valid_on(k, None, true, ObjectKey(0), surface))?.unwrap_or(true))
+}
+
+/// See the module docs: each crossing curve's ends at a node, their crawl replaced by one span
+/// where that holds within `tol_3d` and passes the check. `deviations` grow to what the new
+/// spans were measured at, where larger.
+///
+/// # Errors
+///
+/// The unported and cancelled statuses of the evaluations and checks.
+#[allow(clippy::too_many_arguments)] // the intersector's curve arrays
+pub(crate) fn end_at_nodes(
+    k: &Kernel,
+    srf1: &Surface,
+    srf2: &Surface,
+    tol_3d: f64,
+    curves_3d: &mut [Curve],
+    uv1_curves: &mut [Curve],
+    uv2_curves: &mut [Curve],
+    curve_types: &[TsectCurveType],
+    deviations: &mut [f64],
+) -> Result<()> {
+    if !(tol_3d.is_finite() && tol_3d > 0.0) {
+        return Ok(());
+    }
+    let crossing = |i: usize| {
+        matches!(
+            curve_types.get(i),
+            Some(TsectCurveType::Crossing | TsectCurveType::NearTangent)
+        )
+    };
+    // every crossing curve's two end points, to find the ends another curve meets
+    let mut ends: Vec<(usize, Point3)> = Vec::new();
+    for (i, c) in curves_3d.iter().enumerate() {
+        if !crossing(i) || !matches!(c.kind(), CurveKind::BSpline(_)) {
+            continue;
+        }
+        let ivl = c.natural_interval();
+        ends.push((i, c.evaluate_point(k, ivl.min())?));
+        ends.push((i, c.evaluate_point(k, ivl.max())?));
+    }
+    for ii in 0..curves_3d.len() {
+        if !crossing(ii) {
+            continue;
+        }
+        for start in [true, false] {
+            k.check_cancelled("intersect::node_ends")?;
+            let (Some(c3), Some(u1), Some(u2)) =
+                (curves_3d.get(ii), uv1_curves.get(ii), uv2_curves.get(ii))
+            else {
+                continue;
+            };
+            let (Some(p3), Some(q1), Some(q2)) = (pieces(c3)?, pieces(u1)?, pieces(u2)?) else {
+                continue;
+            };
+            if p3.knots != q1.knots || p3.knots != q2.knots {
+                continue;
+            }
+            let Some(m) = crawl_start(&p3.knots, start) else {
+                continue;
+            };
+            let end3 = if start {
+                p3.points.first()
+            } else {
+                p3.points.last()
+            };
+            let Some(&end3) = end3 else {
+                continue;
+            };
+            // a node: another crossing curve's end meets this one
+            let met = ends
+                .iter()
+                .filter(|&&(j, p)| p.distance(end3) <= tol_3d && !(j == ii && p == end3))
+                .count();
+            if met == 0 {
+                continue;
+            }
+            let Some(&t0) = p3.knots.get(m) else {
+                continue;
+            };
+            let (_, d3) = point_and_tangent(k, c3, t0, start)?;
+            let (station1, d1) = point_and_tangent(k, u1, t0, start)?;
+            let (station2, d2) = point_and_tangent(k, u2, t0, start)?;
+            let same = 1e-9 * (1.0 + end3.length());
+            let end_uv = |q: &Pieces| {
+                if start {
+                    q.points.first().copied()
+                } else {
+                    q.points.last().copied()
+                }
+            };
+            let (Some(e1), Some(e2)) = (end_uv(&q1), end_uv(&q2)) else {
+                continue;
+            };
+            let e1 = branch_end(k, srf1, e1, station1, same)?;
+            let e2 = branch_end(k, srf2, e2, station2, same)?;
+            let (Some(n3), Some(n1), Some(n2)) = (
+                with_end_span(&p3, m, start, d3, end3),
+                with_end_span(&q1, m, start, d1, e1),
+                with_end_span(&q2, m, start, d2, e2),
+            ) else {
+                continue;
+            };
+            let c3n = curve_of(3, &n3.knots, &n3.points)?;
+            let u1n = curve_of(2, &n1.knots, &n1.points)?;
+            let u2n = curve_of(2, &n2.knots, &n2.points)?;
+            // the new span measured: its 3D points on both surfaces' images of its UV points
+            let (lo, hi) = if start {
+                (*n3.knots.first().unwrap_or(&t0), t0)
+            } else {
+                (t0, *n3.knots.last().unwrap_or(&t0))
+            };
+            let mut worst = 0.0_f64;
+            for s in 0..=SAMPLES {
+                let t = lo + (hi - lo) * (s as f64) / (SAMPLES as f64);
+                let p = c3n.evaluate_point(k, t)?;
+                let a = u1n.evaluate_point(k, t)?;
+                let b = u2n.evaluate_point(k, t)?;
+                let (Some(sa), Some(sb)) = (
+                    ignored(srf1.evaluate_point(k, Point2::new(a.x, a.y)))?,
+                    ignored(srf2.evaluate_point(k, Point2::new(b.x, b.y)))?,
+                ) else {
+                    worst = f64::INFINITY;
+                    break;
+                };
+                worst = worst.max(p.distance(sa)).max(p.distance(sb));
+            }
+            if worst.is_nan() || worst > tol_3d {
+                continue;
+            }
+            if !passes(k, &c3n, None)?
+                || !passes(k, &u1n, Some(srf1))?
+                || !passes(k, &u2n, Some(srf2))?
+            {
+                continue;
+            }
+            if let (Some(c), Some(a), Some(b), Some(d)) = (
+                curves_3d.get_mut(ii),
+                uv1_curves.get_mut(ii),
+                uv2_curves.get_mut(ii),
+                deviations.get_mut(ii),
+            ) {
+                *c = c3n;
+                *a = u1n;
+                *b = u2n;
+                *d = d.max(worst);
+            }
+        }
+    }
+    Ok(())
+}
