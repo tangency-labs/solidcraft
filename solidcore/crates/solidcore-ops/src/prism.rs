@@ -270,17 +270,23 @@ fn subtract_planar_openings_in_region(
             }
             Ok((cut, Vec::new()))
         };
-        if let Ok((cut, holes)) = attempt() {
-            material = cut;
-            deferred.extend(holes);
-        } else {
-            skipped += 1;
-            deferred.extend(
-                indices
-                    .iter()
-                    .filter(|i| originals.get(**i) == Some(&true))
-                    .filter_map(|i| tools.get(*i).cloned()),
-            );
+        match attempt() {
+            Ok((cut, holes)) => {
+                material = cut;
+                deferred.extend(holes);
+            }
+            // A cancelled or exhausted run stops here; only a group the boolean refuses is
+            // left closed and counted.
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+            Err(_) => {
+                skipped += 1;
+                deferred.extend(
+                    indices
+                        .iter()
+                        .filter(|i| originals.get(**i) == Some(&true))
+                        .filter_map(|i| tools.get(*i).cloned()),
+                );
+            }
         }
     }
     // An opening's inner loops retain islands of material. Place all those islands first,
