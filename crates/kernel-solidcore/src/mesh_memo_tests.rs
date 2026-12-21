@@ -105,6 +105,8 @@ fn cylinder_end_at_obeys_a_cancelled_watch() {
 
     let body = cylinder(Vec3::ZERO, Vec3::Z, 2.0, 5.0).unwrap().keeping_meshes();
     assert!(crate::watch::watching(std::sync::Arc::new(Cancelled), || crate::cylinder_end_at(&body, Vec3::ZERO)).is_none());
+    let [(face, _)] = cylinder_walls(&body)[..] else { panic!("expected one cylindrical wall") };
+    assert!(crate::watch::watching(std::sync::Arc::new(Cancelled), || crate::cylinder_face(&body, face)).is_none());
     assert!(body.meshes.as_ref().unwrap().made.lock().unwrap().is_empty());
 }
 

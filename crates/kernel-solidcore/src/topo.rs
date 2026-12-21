@@ -944,17 +944,32 @@ fn exact_cylinder(b: &Body, faces: &Faces<'_>, face: usize) -> Option<CylinderFa
 /// Face `face` as a cylinder in its surface frame. The boundary curves give the axial extent
 /// and the face sense gives the side. Returns `None` for a non-cylinder or an unreadable boundary.
 pub fn cylinder_face(b: &Body, face: usize) -> Option<CylinderFace> {
-    let crate::FaceSurface::Cylinder { origin: axis_point, axis, radius } = crate::face_surface(b, face)? else { return None };
-    let internal = !b.face_sense(face)?;
-    let tolerance = b.tolerance();
+    if b.is_mesh() || crate::watch::cancelled() {
+        return None;
+    }
     // As with the point pick, keep the geometry-derived range when the boundary query
     // reaches its subdivision budget.
-    let [start, end] = if let Some(query) = b.held_query() {
-        query.cylinder_axial_extent(face, tolerance)?.range
-    } else {
-        solidcore_ops::query::Query::new(b.record()).cylinder_axial_extent(face, tolerance)?.range
+    let from_held = || {
+        let held = b.held_body()?;
+        let crate::FaceSurface::Cylinder { origin, axis, radius } = crate::face_surface(b, face)? else { return None };
+        let internal = !b.face_sense(face)?;
+        let tolerance = crate::guard("held cylinder tolerance", || Ok(held.tolerance())).ok().flatten()?;
+        let extent = b.held_query()?.cylinder_axial_extent(face, tolerance)?;
+        Some((origin, axis, radius, internal, extent.range))
     };
-    (start.is_finite() && end.is_finite() && start < end).then_some(CylinderFace { axis_point, axis, radius, start, end, internal })
+    let (axis_point, axis, radius, internal, [start, end]) = from_held().or_else(|| {
+        if crate::watch::cancelled() {
+            return None;
+        }
+        // The exported B-rep uses the body's canonical face index as well.
+        let record = b.record();
+        let Surf::Cylinder { o, a, r, convex } = surf_of(record, face)? else { return None };
+        let axis = a.unit()?;
+        let extent = solidcore_ops::query::Query::new(record).cylinder_axial_extent(face, record.tolerance)?;
+        Some((o, axis, r, !convex, extent.range))
+    })?;
+    (start.is_finite() && end.is_finite() && start < end && !crate::watch::cancelled())
+        .then_some(CylinderFace { axis_point, axis, radius, start, end, internal })
 }
 
 /// Where a thread on `cyl`, the cylinder `b` has at `p` ([`cylinder_face_at`]), starts: round the

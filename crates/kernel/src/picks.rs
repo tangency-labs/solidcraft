@@ -8,8 +8,8 @@
 
 #[cfg(feature = "solidcore")]
 use solidcraft_kernel_api::FacePicks;
-use solidcraft_kernel_api::record::Vec3;
 use solidcraft_kernel_api::OpKind;
+use solidcraft_kernel_api::record::Vec3;
 
 pub use solidcraft_kernel_api::picks::{CylinderFace, CylinderStart, EdgeCircle, FieldKind, PieceSides};
 
