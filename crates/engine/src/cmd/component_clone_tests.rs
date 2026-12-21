@@ -2880,6 +2880,51 @@ fn a_part_pasted_from_another_design_follows_the_parameters_its_move_was_typed_w
     assert!(moved.iter().any(|d| (d.abs() - 15.0).abs() < 1e-6), "the pasted part follows the copied parameter by 15 mm: {moved:?}");
 }
 
+/// A source design with a part `Kid` in `Knob`, moved by the translation `translate` makes from the name of
+/// a generated parameter of the source that belongs to nothing in `Knob` (so it does not come), pasted into a
+/// target that has a generated parameter of that name of its own, or not. Gives the target and the reply.
+fn pasted_with_a_move(translate: impl Fn(&str) -> Value, target_has_one: bool) -> (Session, Value) {
+    let mut source = Session::default();
+    run(&mut source, "parameters.add", json!({"name": "dy", "expression": "10 mm"}));
+    let generated = source.doc_mut().new_model_param("4 mm", "mm").unwrap();
+    let knob = component(&mut source, "Knob");
+    let kid = run(&mut source, "component.create", json!({"name": "Kid", "grounded": false}));
+    run(&mut source, "solid.box", json!({"length":1,"width":1,"height":1,"body_name":"KidBox"}));
+    run(&mut source, "component.activate", json!({"component": knob}));
+    run(&mut source, "occurrence.move", json!({"occurrence": kid["occurrence"], "translate": translate(&generated)}));
+    let occ = source.doc.occurrence_of(knob).unwrap().id;
+    let mut target = Session {
+        foreign_copy: Some(std::sync::Arc::new(crate::ForeignCopy::of(&source, Vec::new(), vec![vec![occ]]).unwrap())),
+        ..Session::default()
+    };
+    if target_has_one {
+        assert_eq!(target.doc_mut().new_model_param("9 mm", "mm").unwrap(), generated, "the target's own parameter has the source's name");
+    }
+    let pasted = run(&mut target, "component.paste_from_design", json!({"translate":[0,80,0]}));
+    (target, pasted)
+}
+
+/// A move typed with a generated parameter that did not come does not follow the pasted design's own parameter
+/// of the same name: it is left out, and the reply says so.
+#[test]
+fn a_part_pasted_from_another_design_does_not_follow_a_parameter_of_the_same_name_that_did_not_come() {
+    let (target, pasted) = pasted_with_a_move(|g| json!(["0 mm", g, 0]), true);
+    let first = pasted["paths"][0][0].as_u64().unwrap();
+    let comp = target.doc.occurrences.iter().find(|o| o.id == first).unwrap().component;
+    let made = target.doc.occurrences.iter().find(|o| o.parent == comp).unwrap();
+    assert!(made.expressed_moves.is_empty(), "{:?}", made.expressed_moves);
+    assert!(pasted.to_string().contains("Kid keeps its place but not the move"), "{pasted}");
+}
+
+/// The user parameters a move names are not brought for a move that is left out: `dy` comes only if
+/// something that stays uses it.
+#[test]
+fn a_parameter_only_a_left_out_move_names_is_not_brought_with_the_paste() {
+    let (target, pasted) = pasted_with_a_move(|g| json!(["0 mm", format!("dy + {g}"), 0]), false);
+    assert!(pasted.to_string().contains("Kid keeps its place but not the move"), "{pasted}");
+    assert!(target.doc.param("dy").is_none() && target.doc.param("dy_2").is_none(), "{:?}", target.doc.params);
+}
+
 #[test]
 fn a_part_pasted_from_a_design_in_other_units_says_its_move_was_left_out() {
     let mut source = Session::default();
