@@ -56,6 +56,35 @@ pub struct JointPlate {
     pub end_clearance: String,
     /// Editing: the step's id, which finding the joints leaves out as `timeline.redefine` does.
     pub step: Option<u64>,
+    /// The values of the rows that can be hidden as the dialog opened with them: an edited plate's
+    /// saved ones, a new plate's defaults. A hidden row sends this, so an edit keeps what was saved
+    /// there (its expression too) and a draft typed into a row now hidden is neither checked nor kept.
+    pub opened: Hidden,
+}
+
+/// The rows of a [`JointPlate`] that can be hidden: the reach (while fitted), the hole sizes
+/// (without hole lines) and the gauge (without two lines).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Hidden {
+    pub reach: String,
+    pub hole_diameter: String,
+    pub edge_distance: String,
+    pub pitch: String,
+    pub gauge: String,
+    pub end_clearance: String,
+}
+
+impl Hidden {
+    fn of(k: &JointPlate) -> Self {
+        Hidden {
+            reach: k.reach.clone(),
+            hole_diameter: k.hole_diameter.clone(),
+            edge_distance: k.edge_distance.clone(),
+            pitch: k.pitch.clone(),
+            gauge: k.gauge.clone(),
+            end_clearance: k.end_clearance.clone(),
+        }
+    }
 }
 
 /// One joint in the list.
@@ -75,7 +104,7 @@ pub struct JointRow {
 
 impl Default for JointPlate {
     fn default() -> Self {
-        Self {
+        let mut k = Self {
             joints: Vec::new(),
             found_for: None,
             find_error: None,
@@ -99,7 +128,10 @@ impl Default for JointPlate {
             gauge: "55 mm".into(),
             end_clearance: "30 mm".into(),
             step: None,
-        }
+            opened: Hidden::default(),
+        };
+        k.opened = Hidden::of(&k);
+        k
     }
 }
 
@@ -180,7 +212,7 @@ pub fn for_feature(app: &SolveApp, id: u64, kind: &FeatureKind, component: u64, 
         input.items = first.into_iter().collect();
     }
     let dropped = joints.len().saturating_sub(MAX_JOINTS);
-    let k = JointPlate {
+    let mut k = JointPlate {
         joints: rows,
         note: (dropped > 0).then(|| too_many(joints.len())),
         dropped,
@@ -207,6 +239,7 @@ pub fn for_feature(app: &SolveApp, id: u64, kind: &FeatureKind, component: u64, 
         step: Some(id),
         ..JointPlate::default()
     };
+    k.opened = Hidden::of(&k);
     Some((Kind::JointPlate(k), inputs, Map::new()))
 }
 
@@ -463,7 +496,8 @@ fn too_many(count: usize) -> String {
 
 /// `frame.joint_plate` with the ticked joints, in list order, and the values as typed. A value
 /// whose row is hidden (the reach when fitted, the gauge without two lines, the hole sizes without
-/// lines) goes as its default, so a draft left in it is neither checked nor kept.
+/// lines) goes as the dialog opened with it ([`JointPlate::opened`]): an edited plate's saved value,
+/// a new plate's default. A draft left in it is neither checked nor kept.
 pub fn commands(app: &SolveApp, k: &JointPlate, _inputs: &[SelInput], extra: &Map<String, Value>) -> Result<Vec<(String, Value)>, String> {
     if k.dropped > 0 {
         return Err(too_many(k.joints.len().saturating_add(k.dropped)));
@@ -487,12 +521,12 @@ pub fn commands(app: &SolveApp, k: &JointPlate, _inputs: &[SelInput], extra: &Ma
         return Err(tr!(app, "error.joint_plate_none").into());
     }
     let word = |words: &[&'static str], i: usize| words.get(i).or(words.first()).copied().unwrap_or_default();
-    let default = JointPlate::default();
-    let shown = |on: bool, typed: &String, default: &String| if on { typed.clone() } else { default.clone() };
+    let opened = &k.opened;
+    let shown = |on: bool, typed: &String, opened: &String| if on { typed.clone() } else { opened.clone() };
     let holes = k.lines != 0;
     let mut args = json!({
         "joints": joints,
-        "reach": shown(!fitting(k), &k.reach, &default.reach),
+        "reach": shown(!fitting(k), &k.reach, &opened.reach),
         "edges": word(&EDGES, k.edges),
         "thickness": k.thickness,
         "sides": word(&SIDES, k.sides),
@@ -500,11 +534,11 @@ pub fn commands(app: &SolveApp, k: &JointPlate, _inputs: &[SelInput], extra: &Ma
         "setback": k.setback,
         "lines": word(&LINES, k.lines),
         "pattern": word(&PATTERNS, k.pattern),
-        "hole_diameter": shown(holes, &k.hole_diameter, &default.hole_diameter),
-        "edge_distance": shown(holes, &k.edge_distance, &default.edge_distance),
-        "pitch": shown(holes, &k.pitch, &default.pitch),
-        "gauge": shown(k.lines == 2, &k.gauge, &default.gauge),
-        "end_clearance": shown(holes, &k.end_clearance, &default.end_clearance),
+        "hole_diameter": shown(holes, &k.hole_diameter, &opened.hole_diameter),
+        "edge_distance": shown(holes, &k.edge_distance, &opened.edge_distance),
+        "pitch": shown(holes, &k.pitch, &opened.pitch),
+        "gauge": shown(k.lines == 2, &k.gauge, &opened.gauge),
+        "end_clearance": shown(holes, &k.end_clearance, &opened.end_clearance),
     });
     if fitting(k) {
         // A whole number as the count field steps it ("2" or "2.0"), within the counts fitted.
