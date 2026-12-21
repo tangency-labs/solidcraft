@@ -171,6 +171,41 @@ fn a_full_tube_insets_to_the_shorter_tube_and_a_point_on_its_seam_is_kept() {
     }
 }
 
+/// A sheet of two faces side by side in one plane (two 20 × 20 walls in a row, 40 × 20), inset
+/// 5: the 30 × 10 rectangle across both, 300, the same as one 40 × 20 face. The edge the faces
+/// share is no boundary: the outline runs straight on across it.
+#[test]
+fn a_sheet_of_two_faces_in_a_row_insets_across_both() {
+    let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) };
+    let body = extrude_sheet(&Plane::XY, &[vec![line((0.0, 0.0), (20.0, 0.0)), line((20.0, 0.0), (40.0, 0.0))]], 0.0, 20.0).unwrap();
+    assert_eq!(body.face_count(), 2);
+    let cut = inset_face(&body, 0, 5.0, &[Vec3::new(10.0, 0.0, 10.0)], TOL).unwrap();
+    assert!((area(&cut) - 300.0).abs() < 1e-6, "{}", area(&cut));
+    let b = cut.exact_bounds().unwrap();
+    assert!(b.min.dist(Vec3::new(5.0, 0.0, 5.0)) < 1e-6 && b.max.dist(Vec3::new(35.0, 0.0, 15.0)) < 1e-6, "{b:?}");
+    // A point on either face keeps the same region.
+    let other = inset_face(&body, 0, 5.0, &[Vec3::new(30.0, 0.0, 10.0)], TOL).unwrap();
+    assert!((area(&other) - 300.0).abs() < 1e-6, "{}", area(&other));
+}
+
+/// A flat 20 × 20 face running tangent into a quarter of the cylinder of radius 10 (a sheet bent
+/// round, 20 high): unrolled, the (20 + 5π) × 20 rectangle; inset 2 along it,
+/// (20 + 5π − 4) × 16, the band's edge running from the flat face onto the round one.
+#[test]
+fn a_flat_face_running_into_a_round_insets_along_both() {
+    let line = Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(20.0, 0.0) };
+    let arc = Seg2::Arc { center: Vec2::new(20.0, 10.0), radius: 10.0, start: -PI / 2.0, sweep: PI / 2.0 };
+    let body = extrude_sheet(&Plane::XY, &[vec![line, arc]], 0.0, 20.0).unwrap();
+    assert_eq!(body.face_count(), 2);
+    let cut = inset_face(&body, 0, 2.0, &[Vec3::new(10.0, 0.0, 10.0)], TOL).unwrap();
+    let want = (20.0 + 5.0 * PI - 4.0) * 16.0;
+    assert!((area(&cut) - want).abs() < 1e-3, "{} vs {want}", area(&cut));
+    let b = cut.exact_bounds().unwrap();
+    // From x = 2 on the flat face to 0.2 rad short of the round's far end, z from 2 to 18.
+    assert!((b.min.x - 2.0).abs() < 1e-5 && (b.min.z - 2.0).abs() < 1e-5 && (b.max.z - 18.0).abs() < 1e-5, "{b:?}");
+    assert!((b.max.x - (20.0 + 10.0 * (PI / 2.0 - 0.2).det_sin())).abs() < 1e-4, "{b:?}");
+}
+
 fn cut_refused(e: solidcraft_smlib::Error) -> KernelError {
     KernelError::Invalid(e.to_string())
 }

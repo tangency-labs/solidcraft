@@ -60,14 +60,20 @@ struct Offset {
     /// The vertices the use starts and ends at, in the loop's direction: two uses meet at a
     /// corner only where one ends at the vertex the next starts at (not across a seam left out).
     vertices: [u32; 2],
+    /// The face the use is on.
+    face: usize,
 }
 
-/// Face `face` of the one-face sheet `body` trimmed back from its edges by `distance` (mm, > 0)
-/// measured along the face, keeping the regions of what is left that `keep` (points on the
-/// face) lie in; `tolerance` (mm) the offsets' fit. See the module notes.
+/// The sheet `body` trimmed back from its boundary edges by `distance` (mm, > 0) measured along
+/// it, keeping the regions of what is left that `keep` (points on the sheet) lie in; `tolerance`
+/// (mm) the offsets' fit. `face` is 0: the whole sheet is inset, every face of it. Each boundary
+/// edge's offset runs on its own face to where that face ends; on a sheet of several faces the
+/// outline must run straight on where it passes from one face to the next (as a line runs into
+/// a round's face), so that the offsets on the two faces meet end to end. See the module notes.
 ///
 /// # Errors
-/// [`KernelError::Invalid`] for a body that is not a one-face sheet, a face with no edges to
+/// [`KernelError::Invalid`] for a `face` other than 0, an outline that turns a corner where two
+/// faces meet (not supported yet), a sheet with no edges to
 /// inset from, a distance or tolerance that is not a positive number, no point to keep, an
 /// offset the kernel refuses (it folds over itself, it leaves the surface), and a kept region
 /// that would reach the face's edges (the distance too large for the face, or a point picked
@@ -85,53 +91,77 @@ pub fn inset_face(body: &Body, face: usize, distance: f64, keep: &[Vec3], tolera
         return Err(KernelError::Invalid(format!("{NAME}: pick a point on the part of the face to keep")));
     }
     let r = body.record();
-    if r.faces.len() != 1 || face != 0 {
-        return Err(KernelError::Invalid(format!(
-            "{NAME}: not supported yet: a surface body of {} faces; inset works on a surface of one face",
-            r.faces.len()
-        )));
+    if face != 0 {
+        return Err(KernelError::Invalid(format!("{NAME}: the whole sheet is inset; name its first face (0)")));
     }
-    let f = r.faces.first().ok_or_else(|| KernelError::Invalid(format!("{NAME}: the body has no face")))?;
-    let planar = matches!(f.surface, brep::Surface::Plane { .. });
+    if r.faces.is_empty() {
+        return Err(KernelError::Invalid(format!("{NAME}: the body has no face")));
+    }
+    // An edge two faces share, or a seam one loop runs along both ways, is no boundary.
+    let inner = inner_edges(r);
+    let planar = r.faces.iter().all(|f| matches!(f.surface, brep::Surface::Plane { .. }));
     let mut chains: Vec<Vec<Curve>> = Vec::new();
+    let mut ends: Vec<Offset> = Vec::new();
     let mut edges = 0usize;
-    for wire in &f.loops {
-        let brep::Loop::Edges { edges: uses } = wire else { continue };
-        // A seam (an edge the loop runs along both ways) is not a boundary.
-        let uses: Vec<Use> = uses
-            .iter()
-            .filter(|u| uses.iter().filter(|o| o.edge == u.edge).count() == 1)
-            .map(|u| Use { edge: u.edge as usize, forward: u.forward })
-            .collect();
-        edges += uses.len();
-        if edges > MAX_EDGES {
-            return Err(KernelError::Invalid(format!("{NAME}: not supported yet: a face of more than {MAX_EDGES} edges")));
+    for (fi, f) in r.faces.iter().enumerate() {
+        for wire in &f.loops {
+            let brep::Loop::Edges { edges: uses } = wire else { continue };
+            let uses: Vec<Use> =
+                uses.iter().filter(|u| !inner.contains(&(u.edge as usize))).map(|u| Use { edge: u.edge as usize, forward: u.forward }).collect();
+            edges += uses.len();
+            if edges > MAX_EDGES {
+                return Err(KernelError::Invalid(format!("{NAME}: not supported yet: a sheet of more than {MAX_EDGES} edges")));
+            }
+            let flat = matches!(f.surface, brep::Surface::Plane { .. });
+            let offsets = uses.iter().map(|u| offset_of(body, fi, *u, distance, tolerance)).collect::<Result<Vec<_>>>()?;
+            chains.extend(loop_chains(body, fi, flat, &offsets, distance, tolerance)?);
+            ends.extend(offsets);
         }
-        let offsets = uses.iter().map(|u| offset_of(body, face, *u, distance, tolerance)).collect::<Result<Vec<_>>>()?;
-        chains.extend(loop_chains(body, face, planar, &offsets, distance, tolerance)?);
     }
+    outline_smooth_where_faces_meet(&ends)?;
     if chains.is_empty() {
         return Err(KernelError::Invalid(format!("{NAME}: the face has no edges to inset from")));
     }
-    let seams = seams(f);
-    keeps_inside(body, keep, distance, planar, &seams)?;
+    keeps_inside(body, keep, distance, planar, &inner)?;
     let cut = crate::surface_trim::trim_dropped_curves(NAME, body, &chains, keep, refusal)?;
-    reaches_no_edge(body, &cut, distance, &seams)?;
+    reaches_no_edge(body, &cut, distance, &inner)?;
     Ok(cut)
 }
 
-/// The face's seams: the edges one of its loops runs along both ways.
-fn seams(f: &brep::Face) -> Vec<usize> {
-    let mut out = Vec::new();
-    for wire in &f.loops {
-        let brep::Loop::Edges { edges: uses } = wire else { continue };
-        for u in uses {
-            if uses.iter().filter(|o| o.edge == u.edge).count() > 1 && !out.contains(&(u.edge as usize)) {
-                out.push(u.edge as usize);
+/// The sheet's edges that are no boundary: those its faces' loops use more than once (an edge
+/// two faces share, or a seam one loop runs along both ways).
+fn inner_edges(r: &brep::Brep) -> Vec<usize> {
+    let mut count = vec![0usize; r.edges.len()];
+    for f in &r.faces {
+        for wire in &f.loops {
+            let brep::Loop::Edges { edges: uses } = wire else { continue };
+            for u in uses {
+                if let Some(c) = count.get_mut(u.edge as usize) {
+                    *c += 1;
+                }
             }
         }
     }
-    out
+    count.iter().enumerate().filter(|(_, c)| **c > 1).map(|(i, _)| i).collect()
+}
+
+/// Where the outline passes from one face to the next (a boundary edge ends on an edge two
+/// faces share and the next boundary edge starts there, on the other face), the two offsets
+/// meet end to end only if the outline runs straight on: no spoke or corner arc joins offsets
+/// on two faces. Refused, as not supported yet, where it turns.
+fn outline_smooth_where_faces_meet(uses: &[Offset]) -> Result<()> {
+    for a in uses {
+        let Some(b) = uses.iter().find(|b| b.vertices[0] == a.vertices[1] && !std::ptr::eq(*b, a)) else { continue };
+        if a.face == b.face {
+            continue;
+        }
+        if !solidcore_ops::curve::runs_straight_on(arr(a.tangents[1]), arr(b.tangents[0]), SMOOTH) {
+            return Err(KernelError::Invalid(
+                "inset surface: not supported yet: the sheet's outline turns a corner where two of its faces meet".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The cut lines of one loop of the face, whose edge uses' offsets are `offsets` (in the loop's
@@ -266,7 +296,7 @@ fn offset_of(body: &Body, face: usize, u: Use, distance: f64, tolerance: f64) ->
         let d = near.dist(corner);
         (d <= distance * (1.0 + 1e-6) + tolerance && d >= 0.5 * distance).then_some((corner, near))
     };
-    Ok(Offset { start: spoke(first), end: spoke(last), pieces: made.curves, tangents, forward: u.forward, vertices })
+    Ok(Offset { start: spoke(first), end: spoke(last), pieces: made.curves, tangents, forward: u.forward, vertices, face })
 }
 
 /// The arc that closes the gap between two offsets at a corner where the face turns in, from
@@ -309,11 +339,11 @@ fn corner_arc(
 }
 
 /// Refused when `cut` (what the inset kept of `body`) still reaches one of `body`'s edges: an
-/// edge of it whose middle lies within half the distance of the original boundary (`seams`, no
-/// boundary, left out). The kept
+/// edge of it whose middle lies within half the distance of the original boundary (`inner`
+/// edges, no boundary, left out). The kept
 /// region's own boundary lies the distance from every edge along the face, and nearer than half
 /// of it in space only on a face folded tighter than any inset reaches.
-fn reaches_no_edge(body: &Body, cut: &Body, distance: f64, seams: &[usize]) -> Result<()> {
+fn reaches_no_edge(body: &Body, cut: &Body, distance: f64, inner: &[usize]) -> Result<()> {
     let r = body.record();
     let c = cut.record();
     let size = body.size().max(1e-9);
@@ -321,7 +351,7 @@ fn reaches_no_edge(body: &Body, cut: &Body, distance: f64, seams: &[usize]) -> R
         let Ok(curve) = solidcore_ops::eval_curve::ExactCurve::read(e.parameters()) else { continue };
         let [a, b] = e.interval;
         let Some(mid) = curve.point(0.5 * (a + b)) else { continue };
-        for (_, o) in r.edges.iter().enumerate().filter(|(i, _)| !seams.contains(i)) {
+        for (_, o) in r.edges.iter().enumerate().filter(|(i, _)| !inner.contains(i)) {
             let Ok(Some(near)) = solidcore_ops::curve::closest_point_over(o.parameters(), o.interval, mid.into(), size * 1e-9) else { continue };
             if near.distance < 0.5 * distance {
                 return Err(too_far(distance));
@@ -331,19 +361,19 @@ fn reaches_no_edge(body: &Body, cut: &Body, distance: f64, seams: &[usize]) -> R
     Ok(())
 }
 
-/// Refused when a point to keep lies within `distance` of one of the face's edges (`seams` left
-/// out): it is in the
+/// Refused when a point to keep lies within `distance` of one of the sheet's boundary edges
+/// (`inner`, no boundary, left out): it is in the
 /// band the inset trims away, and where the face is narrower than twice the distance the
 /// offsets of facing edges cross and bound a piece of that band too, which the cut would keep.
 /// Measured in space, where on a plane the distance is the one along the face; on a curved face
 /// a chord is a little shorter than the geodesic it spans (a thousandth shorter where the
 /// surface turns about 0.15 rad along it), which the check allows.
-fn keeps_inside(body: &Body, keep: &[Vec3], distance: f64, planar: bool, seams: &[usize]) -> Result<()> {
+fn keeps_inside(body: &Body, keep: &[Vec3], distance: f64, planar: bool, inner: &[usize]) -> Result<()> {
     let r = body.record();
     let size = body.size().max(1e-9);
     let slack = if planar { 1e-9 } else { 1e-3 };
     for k in keep {
-        for (_, e) in r.edges.iter().enumerate().filter(|(i, _)| !seams.contains(i)) {
+        for (_, e) in r.edges.iter().enumerate().filter(|(i, _)| !inner.contains(i)) {
             let Ok(Some(near)) = solidcore_ops::curve::closest_point_over(e.parameters(), e.interval, (*k).into(), size * 1e-9) else { continue };
             if near.distance < distance * (1.0 - slack) {
                 return Err(too_far(distance));
