@@ -4852,6 +4852,15 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // (#17974).
         "move-about-bodies-frame-17974".hash(&mut h);
     }
+    if matches!(&f.kind, FeatureKind::Extrude { extent, .. } | FeatureKind::SurfaceExtrude { extent, .. }
+        if extent.to.is_some() || extent.from.is_some() || extent.to2.is_some())
+        || matches!(&f.kind, FeatureKind::Revolve { to: Some(_), .. })
+    {
+        // Saved extrudes and revolves to an object picked by a point rebuild once: the face the point
+        // is on is now found by the exact distance to the trimmed faces, not by the display mesh, which
+        // beside a thin curved wall can lie nearer the wall's other side.
+        "to-object-face-exact-34550".hash(&mut h);
+    }
     if let FeatureKind::Loft { sections, .. } = &f.kind
         && sections.iter().any(|s| doc.feature(s.sketch.0).is_some_and(|g| g.component != f.component))
     {
@@ -32298,7 +32307,7 @@ fn face_at(st: &ModelState, p: Vec3, normal: Option<Vec3>) -> Option<(usize, usi
 /// past the whole body and try to trim it, even when the tool never intersects that body.
 /// Only settle a distance tie; a nearby plane must not steal a pick on another face.
 fn nearest_object_face(b: &ModelBody, p: Vec3, normal: Option<Vec3>) -> Option<(f64, usize)> {
-    let nearest = crate::appearance::nearest_face(b, p)?;
+    let nearest = b.body.nearest_face(p)?;
     let Some(n) = normal else { return Some(nearest) };
     if nearest.0 > crate::appearance::pick_tolerance(b) {
         return Some(nearest);
@@ -32311,15 +32320,10 @@ fn nearest_object_face(b: &ModelBody, p: Vec3, normal: Option<Vec3>) -> Option<(
         return Some(nearest);
     }
     let tie = (b.body.size() * 1e-9).max(1e-7);
-    let mesh = b.mesh();
-    mesh.triangles
-        .iter()
-        .zip(&mesh.tri_face)
-        .filter(|(_, fi)| caps.contains(&(**fi as usize)))
-        .filter_map(|(tri, fi)| {
-            let [a, b, c] = mesh.tri(tri)?;
-            let d = crate::appearance::closest_on_triangle(p, a, b, c).dist(p);
-            (d <= nearest.0 + tie).then_some((d, *fi as usize))
+    caps.iter()
+        .filter_map(|&face| {
+            let d = b.body.closest_to_point(&[face], &[], [p.x, p.y, p.z]).ok().flatten()?.distance;
+            (d <= nearest.0 + tie).then_some((d, face))
         })
         .min_by(|a, b| a.0.total_cmp(&b.0))
         .or(Some(nearest))
