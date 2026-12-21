@@ -162,4 +162,43 @@ mod tests {
         assert_eq!(all.ends.iter().map(|e| e.2).collect::<Vec<_>>(), [5.0, 5.0]);
         assert_eq!(all.release(), Ok(json!({"mark": encode(7), "overshoot_mm": 5.0})));
     }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(400))]
+        /// Fuzz (#32741): an end of any centre mark or line, dragged any way, runs between its rim and
+        /// a sheet's length, and an end of no length keeps its length; with Shift every end of it takes
+        /// the dragged end's length, and the release leaves `end` out.
+        #[test]
+        fn an_end_stays_between_its_rim_and_a_sheet_and_shift_sets_every_end(
+            ends in proptest::collection::vec(((-1e3f64..1e3, -1e3f64..1e3), (-50.0f64..50.0, -50.0f64..50.0), 0.0f64..1e3), 1..5),
+            pick in 0usize..4,
+            by in (-1e7f64..1e7, -1e7f64..1e7),
+        ) {
+            const KEYS: [&str; 4] = ["+x", "-x", "+y", "-y"];
+            let ends: Vec<(CentreEnd, f64, f64)> = ends
+                .into_iter()
+                .zip(KEYS)
+                .map(|(((fx, fy), (dx, dy), length), key)| {
+                    let from_mm = Vec2::new(fx, fy);
+                    (CentreEnd { key, end_mm: from_mm + Vec2::new(dx, dy), from_mm }, length, length)
+                })
+                .collect();
+            let by = Vec2::new(by.0, by.1);
+            for (end, length, _) in &ends {
+                let reached = reach(end, *length, by);
+                proptest::prop_assert!((0.0..=MAX_SIDE_MM).contains(&reached) || reached == *length, "{reached}");
+                if end.end_mm == end.from_mm {
+                    proptest::prop_assert_eq!(reached, *length);
+                }
+            }
+            let grip = pick % ends.len();
+            let mark = Ends { object: 7, kind: ObjectKind::CentreMark, ends, dragged: None };
+            let all = mark.reshape(grip, Vec2::ZERO, by, Modifiers::SHIFT);
+            let first = all.ends[0].2;
+            proptest::prop_assert!(all.ends.iter().all(|e| e.2 == first), "{:?}", all.ends);
+            if all.dragged.is_some() {
+                proptest::prop_assert!(all.release().unwrap().get("end").is_none());
+            }
+        }
+    }
 }

@@ -123,4 +123,59 @@ mod tests {
             line
         );
     }
+
+    /// Fuzz (#32741): under maps turned any way and scaled from a millionth to a million, with lines
+    /// anywhere from tiny to huge, a turn keeps the line's middle and its length and lies it level (or
+    /// upright) on the paper; a move through a point keeps its direction and its length and passes
+    /// through that point.
+    #[test]
+    fn lining_up_keeps_the_middle_the_length_and_the_way_under_any_map() {
+        let mut rng = crate::test_rng::Rng::new(0x3274_1001);
+        for case in 0..4000 {
+            let scale = rng.wide();
+            let map = Similarity2::new(scale, rng.range(-7.0, 7.0), rng.point(1e4)).unwrap();
+            let size = rng.wide();
+            let (a, b) = (rng.point(size), rng.point(size));
+            let length = a.dist(b);
+            let tol = 1e-9 * (1.0 + a.len().max(b.len()));
+            for to in [LineUp::Horizontal, LineUp::Vertical] {
+                let [p, q] = lined_up(&map, [a, b], to);
+                assert!(
+                    (p.dist(q) - length).abs() <= tol,
+                    "case {case} {to:?}: length"
+                );
+                assert!(
+                    p.lerp(q, 0.5).dist(a.lerp(b, 0.5)) <= tol,
+                    "case {case} {to:?}: middle"
+                );
+                let (pp, qq) = (map.apply(p), map.apply(q));
+                let off = if to == LineUp::Horizontal {
+                    pp.y - qq.y
+                } else {
+                    pp.x - qq.x
+                };
+                assert!(
+                    off.abs() <= 4.0 * tol * scale,
+                    "case {case} {to:?}: {off} off the paper axis"
+                );
+            }
+            let through = rng.point(1e4);
+            let [p, q] = lined_up(&map, [a, b], LineUp::Through(through));
+            let Some(way) = (b - a).normalized() else {
+                assert_eq!([p, q], [a, b], "case {case}: a line of no length stays");
+                continue;
+            };
+            let centre = map.unapply(through);
+            let tol_c = 1e-9 * (1.0 + a.len().max(b.len()) + centre.len());
+            assert!(
+                (p.dist(q) - length).abs() <= tol_c,
+                "case {case}: moved length"
+            );
+            assert!((q - p).cross(way).abs() <= tol_c, "case {case}: moved way");
+            assert!(
+                (centre - p).cross(way).abs() <= tol_c,
+                "case {case}: not through the point"
+            );
+        }
+    }
 }

@@ -135,4 +135,60 @@ mod tests {
             "the point that isn't a number is passed over"
         );
     }
+
+    /// Fuzz (#32741): a pointer among points and paths from tiny to huge lands on a point within
+    /// its reach, or on paths within theirs (each one held on the point it runs through), or stays;
+    /// a pointer that isn't a number stays as it is.
+    #[test]
+    fn a_pointer_lands_within_reach_of_what_it_takes_or_stays() {
+        let mut rng = crate::test_rng::Rng::new(0x3274_1004);
+        for case in 0..4000 {
+            let spread = rng.wide();
+            let pointer = rng.point(spread);
+            let points: Vec<Vec2> = (0..rng.pick(8))
+                .map(|_| pointer + rng.point(spread))
+                .collect();
+            let paths: Vec<Vec2> = (0..rng.pick(8))
+                .map(|_| pointer + rng.point(spread))
+                .collect();
+            let (point_radius, path_radius) = (rng.range(0.0, spread), rng.range(0.0, spread));
+            let got = paper_snap(pointer, &points, &paths, point_radius, path_radius);
+            let tol = 1e-9 * (1.0 + pointer.len() + spread);
+            if let Some(i) = got.point {
+                assert_eq!(got.at, points[i], "case {case}: on the point it took");
+                assert!(
+                    points[i].dist(pointer) <= point_radius + tol,
+                    "case {case}: point in reach"
+                );
+                continue;
+            }
+            assert!(
+                (got.at.x - pointer.x).abs() <= path_radius + tol,
+                "case {case}: x within reach"
+            );
+            assert!(
+                (got.at.y - pointer.y).abs() <= path_radius + tol,
+                "case {case}: y within reach"
+            );
+            match got.held[0] {
+                Some(j) => assert!(
+                    (got.at.y - paths[j].y).abs() <= tol,
+                    "case {case}: on the horizontal path"
+                ),
+                None => assert_eq!(got.at.y, pointer.y, "case {case}: y free"),
+            }
+            match got.held[1] {
+                Some(j) => assert!(
+                    (got.at.x - paths[j].x).abs() <= tol,
+                    "case {case}: on the vertical path"
+                ),
+                None => assert_eq!(got.at.x, pointer.x, "case {case}: x free"),
+            }
+        }
+        let lost = v(f64::NAN, 1.0);
+        assert_eq!(
+            paper_snap(lost, &[v(0.0, 0.0)], &[v(0.0, 0.0)], 5.0, 5.0).point,
+            None
+        );
+    }
 }

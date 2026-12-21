@@ -368,4 +368,48 @@ mod tests {
         let json = slid.release().unwrap();
         assert_eq!(json["set"]["line"]["kind"], "half");
     }
+
+    /// Every grip of `c`: the whole line, the arrows, both ends, each corner and each leg.
+    fn grips_of(c: &Cut) -> Vec<Grip> {
+        let last = c.points.len() - 1;
+        let mut grips = vec![Grip::Whole, Grip::Arrow, Grip::End(0), Grip::End(last)];
+        grips.extend((1..last).map(Grip::Corner));
+        grips.extend((0..last).map(Grip::Leg));
+        grips
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(400))]
+        /// Fuzz (#32741): any grip of a full, half, offset or aligned line on a view turned any way,
+        /// pressed anywhere and dragged any way, a little or far past a sheet, leaves every point a
+        /// number, and its release answers (the line, or why the drawing would refuse it). A drag of
+        /// nothing changes nothing, unless Shift squares a full line's end or the press itself is
+        /// across from the arrows.
+        #[test]
+        fn any_drag_of_any_grip_keeps_the_line_sound(
+            kind in 0usize..4,
+            pick in 0usize..16,
+            angle in -7.0f64..7.0,
+            press in (-2e3f64..2e3, -2e3f64..2e3),
+            by in (-1e6f64..1e6, -1e6f64..1e6),
+            shift in proptest::bool::ANY,
+        ) {
+            let c = match kind {
+                0 => cut(SectionKind::Full, &[(-20.0, 0.0), (20.0, 0.0)], ArrowSide::Left, angle),
+                1 => cut(SectionKind::Half, &[(-20.0, 0.0), (0.0, 0.0), (0.0, -20.0)], ArrowSide::Left, angle),
+                2 => cut(SectionKind::Offset, &[(-30.0, 0.0), (0.0, 0.0), (0.0, 10.0), (30.0, 10.0)], ArrowSide::Left, angle),
+                _ => cut(SectionKind::Aligned, &[(-20.0, 0.0), (0.0, 0.0), (14.0, 14.0)], ArrowSide::Left, angle),
+            };
+            let grips = grips_of(&c);
+            let grip = grips[pick % grips.len()];
+            let press = Vec2::new(press.0, press.1);
+            let held = if shift { Modifiers::SHIFT } else { NONE };
+            let moved = c.reshape(grip, press, Vec2::new(by.0, by.1), held);
+            proptest::prop_assert!(moved.points.iter().all(|p| p.is_finite()), "{grip:?} gave {:?}", moved.points);
+            let _ = moved.release();
+            if !shift && !(grip == Grip::Arrow && c.across_from_arrows(press)) {
+                proptest::prop_assert_eq!(c.reshape(grip, press, Vec2::ZERO, NONE), c.clone());
+            }
+        }
+    }
 }

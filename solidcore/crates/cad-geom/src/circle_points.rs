@@ -359,4 +359,54 @@ mod tests {
             assert_eq!(moved_along(from, Vec2::new(0.0, bad), 1.0), None);
         }
     }
+
+    /// Fuzz (#32741): for circles from tiny to huge anywhere, and any way, both sides lie a radius
+    /// from the centre on a line along the way, either side of it; no sides only for a way of no
+    /// length or a rim on the centre, and none for a value that isn't a number.
+    #[test]
+    fn a_circles_sides_lie_a_radius_either_way_for_any_circle_and_way() {
+        let mut rng = crate::test_rng::Rng::new(0x3274_1002);
+        for case in 0..4000 {
+            let centre = rng.point(1e4);
+            let size = rng.wide();
+            let rim = centre + rng.point(size);
+            let way = rng.point(rng.wide());
+            let radius = centre.dist(rim);
+            match sides_along(centre, rim, way) {
+                Some([back, on]) => {
+                    let tol = 1e-9 * (1.0 + centre.len() + radius);
+                    assert!(
+                        (back.dist(centre) - radius).abs() <= tol,
+                        "case {case}: back side"
+                    );
+                    assert!(
+                        (on.dist(centre) - radius).abs() <= tol,
+                        "case {case}: on side"
+                    );
+                    let unit = way.normalized().unwrap();
+                    assert!(
+                        (on - back).dot(unit) > 0.0,
+                        "case {case}: sides along the way"
+                    );
+                    assert!(
+                        (on - back).cross(unit).abs() <= tol,
+                        "case {case}: sides off the way"
+                    );
+                }
+                None => assert!(
+                    radius == 0.0 || way.normalized().is_none(),
+                    "case {case}: no sides"
+                ),
+            }
+        }
+        let nan = Vec2::new(f64::NAN, 0.0);
+        let one = Vec2::new(1.0, 0.0);
+        assert_eq!(sides_along(nan, one, one), None);
+        assert_eq!(sides_along(Vec2::ZERO, nan, one), None);
+        assert_eq!(sides_along(Vec2::ZERO, one, nan), None);
+        assert_eq!(
+            sides_along(Vec2::ZERO, Vec2::new(f64::INFINITY, 0.0), one),
+            None
+        );
+    }
 }

@@ -250,4 +250,46 @@ mod tests {
         };
         assert!((radius - 0.35).abs() < 1e-12, "{radius}");
     }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(400))]
+        /// Fuzz (#32741): a circle or rectangle region, dragged by its centre, its radius or any side
+        /// or corner, pressed anywhere and moved any way, stays a region of numbers no smaller than
+        /// the least window (a circle half of it across its radius, as its grip keeps it).
+        #[test]
+        fn any_drag_keeps_a_region_of_at_least_the_least_window(
+            circle in proptest::bool::ANY,
+            centre in (-1e3f64..1e3, -1e3f64..1e3),
+            size in (0.0f64..1e3, 0.0f64..1e3),
+            pick in 0usize..10,
+            press in (-2e3f64..2e3, -2e3f64..2e3),
+            by in (-1e6f64..1e6, -1e6f64..1e6),
+            symmetric in proptest::bool::ANY,
+        ) {
+            let centre = Vec2::new(centre.0, centre.1);
+            let half = Vec2::new(size.0.max(LEAST), size.1.max(LEAST)) * 0.5;
+            let shape = if circle {
+                Shape::Circle { centre, radius: half.x.max(LEAST * 0.5) }
+            } else {
+                Shape::Rectangle(Aabb2 { min: centre - half, max: centre + half })
+            };
+            let grip = match pick {
+                0 => Grip::Move,
+                1 => Grip::Radius,
+                k => Grip::Side(HANDLES[(k - 2) % HANDLES.len()]),
+            };
+            let got = reshape(shape, grip, Vec2::new(press.0, press.1), Vec2::new(by.0, by.1), symmetric);
+            match got {
+                Shape::Circle { centre, radius } => {
+                    proptest::prop_assert!(centre.is_finite() && radius.is_finite(), "{got:?}");
+                    proptest::prop_assert!(radius >= LEAST * 0.5, "{got:?}");
+                }
+                Shape::Rectangle(b) => {
+                    proptest::prop_assert!(b.min.is_finite() && b.max.is_finite(), "{got:?}");
+                    let least = LEAST * (1.0 - 1e-9) - 1e-9;
+                    proptest::prop_assert!(b.max.x - b.min.x >= least && b.max.y - b.min.y >= least, "{got:?}");
+                }
+            }
+        }
+    }
 }

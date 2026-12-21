@@ -477,4 +477,73 @@ mod tests {
             None
         );
     }
+
+    /// Fuzz (#32741): a box dragged among target boxes from tiny to huge moves at most `reach` past
+    /// the pointer's way on each axis, and an axis that snapped has one of the box's sides on that
+    /// line; a reach that is negative or not a number, or a way that isn't, snaps nothing.
+    #[test]
+    fn a_dragged_box_snaps_within_reach_onto_a_line_or_not_at_all() {
+        let mut rng = crate::test_rng::Rng::new(0x3274_1005);
+        for case in 0..4000 {
+            let spread = rng.wide();
+            let corner = |rng: &mut crate::test_rng::Rng| {
+                let (a, b) = (rng.point(spread), rng.point(spread));
+                boxed([a.x.min(b.x), a.y.min(b.y)], [a.x.max(b.x), a.y.max(b.y)])
+            };
+            let targets: Vec<Aabb2> = (0..rng.pick(6)).map(|_| corner(&mut rng)).collect();
+            let snap = EdgeSnap::new(targets.iter().copied());
+            let moving = corner(&mut rng);
+            let (by, reach) = (rng.point(spread), rng.range(0.0, spread));
+            let got = snap.snap(moving, by, reach);
+            let tol = 1e-9 * (1.0 + spread + by.len());
+            assert!(
+                (got.by.x - by.x).abs() <= reach + tol,
+                "case {case}: x past reach"
+            );
+            assert!(
+                (got.by.y - by.y).abs() <= reach + tol,
+                "case {case}: y past reach"
+            );
+            if let Some(x) = got.lines[0] {
+                let (low, high) = (moving.min.x + got.by.x, moving.max.x + got.by.x);
+                assert!(
+                    (low - x).abs().min((high - x).abs()) <= tol,
+                    "case {case}: a side on x = {x}"
+                );
+                assert!(
+                    targets.iter().any(|t| t.min.x == x || t.max.x == x),
+                    "case {case}: x is a target's side"
+                );
+            } else {
+                assert_eq!(got.by.x, by.x, "case {case}: x free");
+            }
+            if let Some(y) = got.lines[1] {
+                let (low, high) = (moving.min.y + got.by.y, moving.max.y + got.by.y);
+                assert!(
+                    (low - y).abs().min((high - y).abs()) <= tol,
+                    "case {case}: a side on y = {y}"
+                );
+                assert!(
+                    targets.iter().any(|t| t.min.y == y || t.max.y == y),
+                    "case {case}: y is a target's side"
+                );
+            } else {
+                assert_eq!(got.by.y, by.y, "case {case}: y free");
+            }
+            for unsound in [-1.0, f64::NAN] {
+                let free = snap.snap(moving, by, unsound);
+                assert_eq!(
+                    (free.by, free.lines),
+                    (by, [None, None]),
+                    "case {case}: reach {unsound}"
+                );
+            }
+            let lost = snap.snap(moving, Vec2::new(f64::NAN, 0.0), reach);
+            assert_eq!(
+                lost.lines,
+                [None, None],
+                "case {case}: a way that isn't a number"
+            );
+        }
+    }
 }

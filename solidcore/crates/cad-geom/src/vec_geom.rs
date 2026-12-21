@@ -863,4 +863,64 @@ mod off_unrolled_chord_tests {
         assert!(off_unrolled_chord(&helix[..1], 150.0).is_none());
         assert!(off_unrolled_chord(&[helix[0], helix[0]], 150.0).is_none());
     }
+
+    /// Fuzz (#32741): over points anywhere from tiny to huge, a quarter turn keeps the distance to
+    /// the centre and four make a whole turn; a move split along a line adds back up to itself with
+    /// its part across square to the line; and the scale and turn about a centre take the pressed
+    /// point onto the pointer, the turn at most half a turn.
+    #[test]
+    fn turns_splits_and_stretches_hold_for_any_points() {
+        let mut rng = crate::test_rng::Rng::new(0x3274_1003);
+        for case in 0..4000 {
+            let size = rng.wide();
+            let (centre, p) = (rng.point(1e4), rng.point(size));
+            let tol = 1e-9 * (1.0 + centre.len() + p.len());
+            let quarters = u8::try_from(rng.pick(8)).unwrap();
+            let turned = turned_quarters(p, centre, quarters);
+            assert!(
+                (turned.dist(centre) - p.dist(centre)).abs() <= tol,
+                "case {case}: quarter turn distance"
+            );
+            let back = turned_quarters(turned, centre, (4 - quarters % 4) % 4);
+            assert!(back.dist(p) <= tol, "case {case}: four quarter turns");
+
+            let (a, b, by) = (rng.point(size), rng.point(size), rng.point(rng.wide()));
+            match split_along(by, a, b) {
+                Some((along, across)) => {
+                    let tol = 1e-9 * (1.0 + by.len());
+                    assert!(
+                        (along + across).dist(by) <= tol,
+                        "case {case}: split adds back up"
+                    );
+                    let way = (b - a).normalized().unwrap();
+                    assert!(
+                        across.dot(way).abs() <= tol,
+                        "case {case}: across is square"
+                    );
+                    assert!(along.cross(way).abs() <= tol, "case {case}: along is along");
+                }
+                None => assert!((b - a).normalized().is_none(), "case {case}: no split"),
+            }
+
+            let (from, to) = (centre + rng.point(size), centre + rng.point(rng.wide()));
+            match scale_and_turn_about(centre, from, to) {
+                Some((stretch, turn)) => {
+                    assert!(
+                        turn.abs() <= std::f64::consts::PI + 1e-12,
+                        "case {case}: turn {turn}"
+                    );
+                    let (sin, cos) = crate::det::sin_cos(turn);
+                    let d = from - centre;
+                    let landed =
+                        centre + Vec2::new(d.x * cos - d.y * sin, d.x * sin + d.y * cos) * stretch;
+                    let tol = 1e-9 * (1.0 + centre.len() + (to - centre).len());
+                    assert!(
+                        landed.dist(to) <= tol,
+                        "case {case}: stretch and turn land on the pointer"
+                    );
+                }
+                None => assert!(from == centre || to == centre, "case {case}: no stretch"),
+            }
+        }
+    }
 }
