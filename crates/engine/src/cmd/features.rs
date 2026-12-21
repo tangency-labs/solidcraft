@@ -5178,7 +5178,16 @@ fn add_copy_of_features(
     // A pattern whose component stands at identity keeps its typed text (an axis origin written
     // with parameters).
     if !captured_plane && !(in_owner && solidcraft_doc::is_identity(&into_owner)) {
+        let world_kind = in_owner.then(|| kind.clone());
         kind.transform_geometry(&into_owner);
+        // An axis origin the evaluator accepts in the world can leave its range in the
+        // component's frame (1e9 is the limit). Keep the pattern at the top level then, as before.
+        if let (Some(world_kind), FeatureKind::Pattern { pattern: solidcraft_doc::PatternKind::Circular { origin, .. }, .. }) = (world_kind, &kind) {
+            let number = |e: &solidcraft_doc::Expr| e.trim().trim_end_matches("mm").trim().parse::<f64>().ok();
+            if origin.iter().any(|e| number(e).is_some_and(|v| !(v.is_finite() && v.abs() < 1e9))) {
+                return add_feature_in(s, p, world_kind, true);
+            }
+        }
         mirror_plane_into(s, &mut kind, &owner_frame);
     }
     let saved = (s.active_component, s.active_occurrence_path.take());

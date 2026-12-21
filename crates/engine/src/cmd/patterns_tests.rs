@@ -516,6 +516,19 @@ fn a_top_level_circular_pattern_made_after_the_component_moved_keeps_its_copies(
     assert_part_ring(&mut s, part, 4, "after a further move");
 }
 
+/// A world axis origin the evaluator accepts (under 1e9) can fall outside that range in the
+/// component's frame. The pattern is then made as before, at the top level, rather than refused.
+#[test]
+fn a_top_level_circular_pattern_whose_axis_origin_leaves_range_in_the_component_stays_at_the_top() {
+    let mut s = Session::default();
+    let part = part_with_pocket(&mut s, "Part");
+    at_top(&mut s);
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [0, 0, -50]}));
+    let made = circular_pocket(&mut s, json!([0, 0, 999_999_999]), json!([0, 0, 1]), 4);
+    assert_eq!(owner_of(&s, &made), 0, "the pattern stays at the top level");
+    assert_part_ring(&mut s, part, 4, "made");
+}
+
 /// Part inside an Assembly that moves.
 #[test]
 fn a_top_level_circular_pattern_of_a_nested_component_cut_follows_its_parent() {
