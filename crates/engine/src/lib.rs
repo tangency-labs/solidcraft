@@ -2502,6 +2502,19 @@ fn doc_has_import_payload(doc: &Document) -> bool {
     doc.features.iter().any(|f| matches!(&f.kind, solidcraft_doc::FeatureKind::Import { step, records, .. } if !step.is_empty() || records.is_some()))
 }
 
+/// The import payloads of `doc`, in its features' order, as [`collect_doc_import_payloads`]
+/// keys them: each STEP text by address and length (none when empty), each records by address.
+/// Two designs with the same keys add the same payloads.
+fn import_payload_keys(doc: &Document, out: &mut Vec<(Option<(usize, usize)>, Option<usize>)>) {
+    out.clear();
+    for feature in &doc.features {
+        if let solidcraft_doc::FeatureKind::Import { step, records, .. } = &feature.kind {
+            let step = (!step.is_empty()).then(|| (step.as_ptr() as usize, step.len()));
+            out.push((step, records.as_ref().map(|records| Arc::as_ptr(records.as_arc()) as usize)));
+        }
+    }
+}
+
 fn collect_doc_import_payloads(
     doc: &Document,
     seen_steps: &mut std::collections::HashSet<(usize, usize)>,
@@ -7630,18 +7643,25 @@ impl Session {
         let mut evict = self.undo.len().saturating_sub(max_steps);
         let remaining = &self.undo[evict..];
         if remaining.len() > min_steps && remaining.iter().any(|step| doc_has_import_payload(&step.doc)) {
-            let mut seen_docs = std::collections::HashSet::new();
             let mut seen_steps = std::collections::HashSet::new();
             let mut seen_records = std::collections::HashSet::new();
-            seen_docs.insert(Arc::as_ptr(&self.doc) as usize);
             let _ = collect_doc_import_payloads(&self.doc, &mut seen_steps, &mut seen_records);
+            // The keys of the design counted last (the live one first): all of them are counted
+            // by then, so a step whose design has the same keys adds nothing and is not hashed
+            // again. A design counted before (the live one, or one two steps share) adds nothing
+            // either way. The steps of a drag share the live design's payloads: each is compared,
+            // none is hashed.
+            let (mut counted, mut keys) = (Vec::new(), Vec::new());
+            import_payload_keys(&self.doc, &mut counted);
             let mut retained_bytes = 0usize;
             for (offset_from_end, step) in remaining.iter().rev().enumerate() {
                 let kept_from_newest = offset_from_end + 1;
-                let added = if seen_docs.insert(Arc::as_ptr(&step.doc) as usize) {
-                    collect_doc_import_payloads(&step.doc, &mut seen_steps, &mut seen_records)
-                } else {
+                import_payload_keys(&step.doc, &mut keys);
+                let added = if keys == counted {
                     0
+                } else {
+                    std::mem::swap(&mut keys, &mut counted);
+                    collect_doc_import_payloads(&step.doc, &mut seen_steps, &mut seen_records)
                 };
                 if kept_from_newest > min_steps && added > 0 && retained_bytes.saturating_add(added) > max_superseded_bytes {
                     evict += remaining.len() - offset_from_end;
