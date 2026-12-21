@@ -168,7 +168,7 @@ use crate::topology::brep::p5::{
 use crate::topology::brep::validation::assert_valid;
 use crate::topology::edgeuse::p1::primary_edgeuse;
 use crate::topology::edgeuse::p3::normalized_evaluate;
-use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, FaceuseId, VertexId};
+use crate::topology::{edge, vertex, Brep, EdgeId, EdgeuseId, FaceId, FaceuseId, VertexId};
 
 mod holes;
 pub mod lumps;
@@ -1791,14 +1791,17 @@ fn lies_on_extension(k: &Kernel, s: &Surface, target: &Surface, tol: f64) -> Res
 /// and the face beside it has no image (the moved surface and its wall share no point there),
 /// which the local operation refuses (`OffsetFailure::SideMissesFace`). Faces of a surface the
 /// proof does not cover (a net, a torus), or a feature only partly past the surface, are not
-/// taken.
+/// taken. Nor is a feature that meets the moved face along a concave edge (solidcraft#33729): it
+/// stands out from the face (a boss on a drafted side), material the move does not take away,
+/// which stays and runs on to the face's new surface. A passed feature is cut into the
+/// material: it meets the moved face only along convex edges.
 ///
 /// # Errors
 ///
 /// Those of the topology walk, the boxes, the normals and the proof.
 fn passed_features(
     k: &Kernel,
-    b: &Brep,
+    b: &mut Brep,
     faces: &[FaceId],
     surfaces: &[Surface],
     excluded: &[FaceId],
@@ -1841,10 +1844,79 @@ fn passed_features(
                     }
                 }
             }
-            found.push(feature);
+            if cut_into(k, b, moved, &feature, convex_on_moved)? {
+                found.push(feature);
+            }
         }
     }
     Ok(found)
+}
+
+/// (not in the fork, solidcraft#33729) Whether every edge between the moved face `moved` and
+/// the faces of `feature` is convex on `moved`'s side (`convex` on `moved`'s use of the edge;
+/// [`convex_on_moved`] in the move): the feature is cut into the material (a notch), not
+/// standing out from the face (a boss). A feature with no such edge, or an edge `moved` has
+/// no use of, is not shown cut in.
+///
+/// The test only chooses between taking a feature off as passed and leaving it to the local
+/// operation, so where it fails (an edge use with no radial partner, a binormal that cannot be
+/// evaluated) the answer is main's before #33729: passed. Only a cancel goes on up.
+///
+/// # Errors
+///
+/// [`SolidError::is_cancelled`] errors of the topology walk and of `convex`.
+fn cut_into(
+    k: &Kernel,
+    b: &mut Brep,
+    moved: FaceId,
+    feature: &[FaceId],
+    convex: impl FnMut(&Kernel, &mut Brep, EdgeuseId) -> Result<bool>,
+) -> Result<bool> {
+    match edges_cut_in(k, b, moved, feature, convex) {
+        Err(e) if !e.is_cancelled() => Ok(true),
+        r => r,
+    }
+}
+
+/// [`cut_into`]'s walk, its errors not yet read.
+fn edges_cut_in(
+    k: &Kernel,
+    b: &mut Brep,
+    moved: FaceId,
+    feature: &[FaceId],
+    mut convex: impl FnMut(&Kernel, &mut Brep, EdgeuseId) -> Result<bool>,
+) -> Result<bool> {
+    let Some(own) = crate::topology::face::p2::outer_faceuse(b, moved)? else {
+        return Ok(false);
+    };
+    let mut met = false;
+    for e in crate::topology::face::p4::edges(b, moved, None, false, None)? {
+        if !edge::faces(b, e, None)?.iter().any(|g| feature.contains(g)) {
+            continue;
+        }
+        let mut used = None;
+        for u in edge::edgeuses(b, e, None, None)? {
+            if crate::topology::edgeuse::p1::faceuse(b, u)? == Some(own) {
+                used = Some(u);
+            }
+        }
+        let Some(used) = used else {
+            return Ok(false);
+        };
+        if !convex(k, b, used)? {
+            return Ok(false);
+        }
+        met = true;
+    }
+    Ok(met)
+}
+
+/// The sector test [`passed_features`] gives [`cut_into`]: [`is_convex_radial_sector`] at
+/// five points, within [`TANGENCY_TOL_DEG`].
+///
+/// [`is_convex_radial_sector`]: crate::topology::edgeuse::p2::is_convex_radial_sector
+fn convex_on_moved(k: &Kernel, b: &mut Brep, u: EdgeuseId) -> Result<bool> {
+    crate::topology::edgeuse::p2::is_convex_radial_sector(k, b, u, 5, false, TANGENCY_TOL_DEG)
 }
 
 // One boundary can have two shells: each owns one use of every face.
@@ -5499,6 +5571,39 @@ mod tests {
             .unwrap();
         fillet_edges(k, &mut b, &[foot], 2.0, 1, 1, 1.0).unwrap();
         b
+    }
+
+    /// solidcraft#33729 review: `cut_into`'s sector test only chooses between passing a feature
+    /// and keeping it, so where the test fails the answer is main's (passed) and the move goes
+    /// on; a cancel still goes up. On a block every edge of the top is convex, so its side is
+    /// cut in by the real test, and one sector the test calls concave keeps the feature.
+    #[test]
+    fn a_failing_sector_test_passes_the_feature_as_main_did() {
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 20.0, 20.0, 10.0).unwrap();
+        let top = face_where(&b, |p| (p.z - 10.0).abs() < 1e-9);
+        let side = face_where(&b, |p| (p.x - 20.0).abs() < 1e-9);
+        let feature = [side];
+
+        assert!(cut_into(&k, &mut b, top, &feature, convex_on_moved).unwrap());
+        assert!(!cut_into(&k, &mut b, top, &feature, |_, _, _| Ok(false)).unwrap());
+
+        let mut asked = 0;
+        let failing = |_: &Kernel, _: &mut Brep, _: EdgeuseId| -> Result<bool> {
+            asked += 1;
+            Err(SolidError::null_pointer(
+                "IsConvexRadialSector: edge use without radial",
+            ))
+        };
+        assert!(cut_into(&k, &mut b, top, &feature, failing).unwrap());
+        assert_eq!(asked, 1, "the shared edge is tested");
+
+        let cancelled = |_: &Kernel, _: &mut Brep, _: EdgeuseId| -> Result<bool> {
+            Err(SolidError::cancelled("is_convex_radial_sector"))
+        };
+        assert!(cut_into(&k, &mut b, top, &feature, cancelled)
+            .unwrap_err()
+            .is_cancelled());
     }
 
     fn draft_rim_fixture() -> (Kernel, Brep, FaceId, Surface) {
