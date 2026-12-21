@@ -1661,6 +1661,26 @@ fn a_title_blocks_text_follows_the_model_state_alone() {
     assert_ne!(shown(&s), with_tower, "the mass read from the model's state as it is");
 }
 
+/// The window's read of a sheet weighs no body on its own thread (#36128): the default title block
+/// shows the design's mass, and a design of thousands of parts would freeze the window for seconds.
+/// The volumes are measured beside the window, so after the read none is cached yet.
+#[test]
+fn extract_measures_no_volume_on_the_callers_thread() {
+    let mut s = Session::default();
+    for i in 0..4 {
+        let name = format!("Block {i}");
+        let block = json!({"length": 10, "width": 10, "height": 10, "corner": [30 * i, 0, 0], "body_name": name, "operation": "new_body"});
+        run(&mut s, "solid.box", block);
+    }
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let cold = |s: &Session| s.model.state().bodies.iter().filter(|body| !body.has_cached_volume()).count();
+    let before = cold(&s);
+    assert_eq!(before, 4, "no body is weighed before the sheet is read");
+    extract(&mut s, sheet).unwrap();
+    assert_eq!(cold(&s), before, "reading the sheet measured a volume on its own thread");
+}
+
 /// Closing the drawing drops its scenes and the world states they hold, and keeps each view's lines,
 /// and each dimension's, with no world state. Opened again with nothing changed, its views show those
 /// lines, up to date, and none is drawn: only its dimensions are read again.

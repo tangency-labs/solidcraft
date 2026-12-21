@@ -597,8 +597,8 @@ impl ModelBody {
         }
     }
 
-    /// Whether [`ModelBody::volume`] is already cached for the current body.
-    pub(crate) fn has_cached_volume(&self) -> bool {
+    /// Whether [`ModelBody::volume`] is already cached for the current body (an answer of none too).
+    pub fn has_cached_volume(&self) -> bool {
         self.volume.get().is_some_and(|(b, _)| b.same(&self.body)) || self.measured.get().is_some_and(|(b, _)| b.same(&self.body))
     }
 
