@@ -12,6 +12,9 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         "ui.mass_unit",
         "ui.mass_decimals",
         "prefs.parameter_list_rows",
+        "prefs.grid_match_design_unit",
+        "prefs.grid_step",
+        "prefs.grid_unit",
         "prefs.origin_plane_names",
         "prefs.origin_plane_size",
         "prefs.stand_up_unknown",
@@ -303,9 +306,8 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         export_name(app, ui, label_width);
         folders(app, ui, label_width);
         origin_plane_names(app, ui, label_width);
+        viewport_grid(app, ui, label_width);
         ui_kit::settings_section(ui, "forms", tr!(app, "prefs.forms"), |ui| {
-            let response = setting::forms_compact_editor(app, ui).backing_on_hover_text(tr!(app, "prefs.forms_compact_editor_help"));
-            crate::scenario::publish_target("prefs:forms_compact_editor", response.rect);
             let response = setting::forms_drag_feedback(app, ui).backing_on_hover_text(tr!(app, "prefs.forms_drag_feedback_help"));
             crate::scenario::publish_target("prefs:forms_drag_feedback", response.rect);
             if cfg!(not(target_arch = "wasm32")) {
@@ -500,6 +502,46 @@ fn folder_row(app: &mut SolveApp, ui: &mut egui::Ui, folder: Folder) {
             }
             let (_, response) = ui_kit::text_field_reserving(ui, folder.value(&mut app.preferences), &hint, 0.0);
             crate::scenario::publish_target(&format!("prefs:{name}"), response.rect);
+        });
+    });
+}
+
+fn viewport_grid(app: &mut SolveApp, ui: &mut egui::Ui, label_width: f32) {
+    ui_kit::settings_section(ui, "viewport_grid", tr!(app, "prefs.grid"), |ui| {
+        ui_kit::settings_form(ui, label_width, |ui| {
+            let match_unit =
+                ui_kit::row(ui, tr!(app, "prefs.grid_match_design_unit"), |ui| ui_kit::checkbox(ui, "", &mut app.preferences.grid_match_design_unit))
+                    .backing_on_hover_text(tr!(app, "prefs.grid_match_design_unit_hint"));
+            crate::scenario::publish_target("prefs:grid_match_design_unit", match_unit.rect);
+            ui_kit::row(ui, tr!(app, "prefs.grid_unit"), |ui| {
+                let shown = crate::prefs::grid_length_unit(&app.preferences, &app.session.doc.units);
+                let mut selected = UNITS.iter().position(|u| **u == *shown).unwrap_or(0);
+                ui.add_enabled_ui(!app.preferences.grid_match_design_unit, |ui| {
+                    if ui_kit::segmented(
+                        ui,
+                        &mut selected,
+                        UNITS,
+                        ui_kit::Segments {
+                            intrinsic: true,
+                            targets: &[
+                                "prefs:grid_units:mm",
+                                "prefs:grid_units:cm",
+                                "prefs:grid_units:m",
+                                "prefs:grid_units:in",
+                                "prefs:grid_units:ft",
+                            ],
+                            ..Default::default()
+                        },
+                    ) && let Some(unit) = UNITS.get(selected)
+                    {
+                        app.preferences.grid_units = (*unit).into();
+                    }
+                })
+                .response
+            })
+            .backing_on_hover_text(tr!(app, "prefs.grid_unit_hint"));
+            ui_kit::row(ui, tr!(app, "prefs.grid_step"), |ui| ui_kit::whole_number_field(ui, &mut app.preferences.grid_subdivisions, 2..=1000, ""))
+                .backing_on_hover_text(tr!(app, "prefs.grid_subdivisions_hint"));
         });
     });
 }

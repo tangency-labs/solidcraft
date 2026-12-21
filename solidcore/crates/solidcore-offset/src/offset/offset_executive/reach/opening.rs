@@ -19,8 +19,9 @@
 //! The rule: bridge, unless the wall's offset is a plane, cone or cylinder whose straight
 //! lines across the edge are certified here to cross the open face's surface, for every
 //! point along the whole edge, more than the body's tolerance inside the open face's side,
-//! and the open face's other boundary edges are clear of that crossing ([`holds`]). Anything
-//! else, and anything undecided, keeps the bridge. The case is decided from the input's
+//! and the open face's other boundary edges are clear of that crossing ([`holds`]) or the walls
+//! beyond the edge's ends cut it off there ([`super::opening_sides`]). Anything else, and
+//! anything undecided, keeps the bridge. The case is decided from the input's
 //! geometry before anything is built: nothing is built, found refused and built again.
 //!
 //! The certificate is a line's meeting with a quadric ([`along_line`], [`plan_of`]), in
@@ -49,21 +50,25 @@
 //!
 //! Bounds: no recursion; the pieces are halved by [`interval_maximum`] under its caps.
 
+use std::collections::BTreeSet;
+
+use super::opening_sides::{cut_off_at_both_ends, InsetOf};
 use super::{
     along_line, edge_nurbs, edge_pieces, euclidean, exact_class, interval_maximum, mean_value,
     plan_of, plane_trace, point_and_tangent, quadric, roots, round_up, sqrt, Di, Dv, Exact,
     Implicit, Ivl, PieceBound, Plan, Slack, Trace,
 };
+use crate::curve::curve::{Curve, CurveKind};
+use crate::curve::ellipse::Ellipse;
 use crate::error::Result;
+use crate::geom::extent1d::Extent1d;
 use crate::kernel::Kernel;
+use crate::nurbs::curve_enclosure::NurbsCurve;
 use crate::surface::surface::Surface;
 use crate::topology::edgeuse::{p1 as eu, p3 as eu3};
 use crate::topology::{edge, loopuse, vertex, Brep, EdgeId, EdgeuseId, FaceId};
 
 const OP: &str = "offset::offset_executive::reach::opening_crossing";
-
-/// A line of the wall's offset through an edge point, from the point and the edge's tangent.
-type Line<'a> = Box<dyn Fn(Dv, Dv) -> Option<Trace> + 'a>;
 
 /// The ruling of the cone (a cylinder for `tan_angle = 0`) `cone` in the meridian half-plane
 /// of `p`, on the nappe of positive radius: the line through
@@ -144,6 +149,16 @@ fn box_gap(a: &([f64; 3], [f64; 3]), b: &([f64; 3], [f64; 3])) -> f64 {
     sqrt(sum)
 }
 
+/// What [`holds`] finds of the strip between a tangent edge and the crossing.
+enum Strip {
+    /// Every other edge of the open face is clear of it.
+    Clear,
+    /// Edges may run into it: the faces beyond them.
+    Near(BTreeSet<FaceId>),
+    /// An edge may run into it that has no face beyond it, or no enclosure.
+    Cut,
+}
+
 /// Whether the open face `face` holds the strip between its tangent edge `e` (the edge of
 /// `open_use`) and the crossing found `reach` from it: every point of that strip is within
 /// `reach` of the edge, so the strip is clear of every other edge of the face that stays
@@ -155,9 +170,13 @@ fn box_gap(a: &([f64; 3], [f64; 3]), b: &([f64; 3], [f64; 3])) -> f64 {
 ///   below the crossing, or split there into a second face, is not: the wall's offset would
 ///   be mated to a surface whose face ends before the crossing);
 /// - an edge that starts on `e` is a side of the strip (a slot's round end between its two
-///   flat faces): its other end must be clear.
+///   flat faces): its other end must be clear, unless it is another piece of `e` that a seam
+///   splits off it, with the same wall beyond. An edge on that wall that does not meet `e`
+///   (the rim past a notch) is still in the way.
 ///
-/// `false` where an edge has no box, so the edge is bridged.
+/// [`Strip::Cut`] where an edge has no box, so the edge is bridged. An edge that is not clear
+/// but has a face beyond it is [`Strip::Near`] with that face: where it is a wall whose inset
+/// cuts the crossing off, the edge is no hindrance ([`super::opening_sides`]).
 fn holds(
     b: &Brep,
     open_use: EdgeuseId,
@@ -165,10 +184,15 @@ fn holds(
     face: FaceId,
     reach: f64,
     tolerance: f64,
-) -> Result<bool> {
+) -> Result<Strip> {
     let (Some(of_e), Some(faceuse)) = (edge_box(b, e)?, eu::faceuse(b, open_use)?) else {
-        return Ok(false);
+        return Ok(Strip::Cut);
     };
+    let wall = match eu::radial(b, open_use)? {
+        Some(r) if r != open_use => eu::face(b, r)?,
+        _ => None,
+    };
+    let mut near = BTreeSet::new();
     let (e0, e1) = edge::start_end_vertices(b, e)?;
     let clear = reach + tolerance;
     for lu in eu::faceuse_loopuses(b, faceuse, false, None)? {
@@ -179,11 +203,14 @@ fn holds(
             if g == e {
                 continue;
             }
-            if let Some(r) = eu::radial(b, u)? {
-                if r != u && eu::face(b, r)? == Some(face) {
-                    continue;
-                }
+            let beyond = match eu::radial(b, u)? {
+                Some(r) if r != u => eu::face(b, r)?,
+                _ => None,
+            };
+            if beyond == Some(face) {
+                continue;
             }
+            let mut clear_of_it = true;
             let ends = edge::start_end_vertices(b, g)?;
             let on_e = |v: Option<crate::topology::VertexId>| v.is_some() && (v == e0 || v == e1);
             if on_e(ends.0) || on_e(ends.1) {
@@ -192,25 +219,37 @@ fn holds(
                         continue;
                     }
                     let Some(v) = v else {
-                        return Ok(false);
+                        return Ok(Strip::Cut);
                     };
                     let p = vertex::point(b, v)?;
                     let at = ([p.x, p.y, p.z], [p.x, p.y, p.z]);
-                    if box_gap(&at, &of_e) <= clear {
-                        return Ok(false);
-                    }
+                    clear_of_it &= box_gap(&at, &of_e) > clear;
                 }
             } else {
                 let Some(of_g) = edge_box(b, g)? else {
-                    return Ok(false);
+                    return Ok(Strip::Cut);
                 };
-                if box_gap(&of_g, &of_e) <= clear {
-                    return Ok(false);
+                clear_of_it = box_gap(&of_g, &of_e) > clear;
+            }
+            if !clear_of_it {
+                // another piece of the tangent edge itself, which a seam splits off it: it meets
+                // `e` at a vertex, with the same wall beyond, so it is no edge in the way. One on
+                // the wall elsewhere, past a notch, still is.
+                if beyond.is_some() && beyond == wall && (on_e(ends.0) || on_e(ends.1)) {
+                    continue;
                 }
+                match beyond {
+                    Some(beyond) => near.insert(beyond),
+                    None => return Ok(Strip::Cut),
+                };
             }
         }
     }
-    Ok(true)
+    Ok(if near.is_empty() {
+        Strip::Clear
+    } else {
+        Strip::Near(near)
+    })
 }
 
 /// One piece of the edge ([`opening_crossing`]): the line `trace` gives through each of its
@@ -295,6 +334,216 @@ fn piece(
     }
 }
 
+/// The normal sections of a tangent edge between an open face and a wall: the edge's curve, the
+/// open face's surface, the wall's offset, and which way the open face lies.
+pub(super) struct Section {
+    cn: NurbsCurve,
+    /// For an arc, the rest of its circle, on from the curve's last point to its first.
+    rest: Option<NurbsCurve>,
+    interval: Extent1d,
+    moved: Exact,
+    target: Implicit,
+    sign: Di,
+}
+
+impl Section {
+    /// The sections along the edge of `open_use`, whose wall has the offset `moved`; `None`
+    /// where they are not decided: a surface of a class not decided here, a flat open face, or
+    /// the open face's side of the edge not told at its middle.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`opening_crossing`].
+    pub(super) fn of(
+        k: &Kernel,
+        b: &mut Brep,
+        open_use: EdgeuseId,
+        moved: &Surface,
+    ) -> Result<Option<Self>> {
+        let tolerance = b.tolerance();
+        let (Some(e), Some(face)) = (eu::edge(b, open_use)?, eu::face(b, open_use)?) else {
+            return Ok(None);
+        };
+        let interval = edge::interval(b, e)?;
+        let middle = interval.evaluate(0.5);
+        // the open face's own side of the edge, at the edge's middle
+        let binormal = eu3::evaluate_binormal(
+            k,
+            b,
+            open_use,
+            middle,
+            false,
+            &eu3::BinormalOptions::default(),
+        )?
+        .binormal;
+        if !(binormal.x.is_finite() && binormal.y.is_finite() && binormal.z.is_finite()) {
+            return Ok(None);
+        }
+        let Some(open) = crate::topology::face::p2::surface(b, face)? else {
+            return Ok(None);
+        };
+        let (Some(open), Some(moved)) = (
+            exact_class(k, open, tolerance)?,
+            exact_class(k, moved, tolerance)?,
+        ) else {
+            return Ok(None);
+        };
+        let Some(cn) = edge_nurbs(b, e)? else {
+            return Ok(None);
+        };
+        // a flat open face is met by no wall straight across the edge: its offset is parallel
+        let Exact::Quadric(target) = open else {
+            return Ok(None);
+        };
+        // which way round `n × t` points into the open face: decided once, at the middle
+        let Some((pm, tm)) = point_and_tangent(&cn, Ivl::from(middle))? else {
+            return Ok(None);
+        };
+        let Some(across) = quadric::gradient(&target, pm).map(|n| n.cross(tm)) else {
+            return Ok(None);
+        };
+        let across =
+            crate::geom::vector3d::Vec3::new(across.x.v.mid(), across.y.v.mid(), across.z.v.mid());
+        let along = across.dot(binormal);
+        // the binormal is across the edge in the open surface's tangent plane, as `n × t` is
+        if !(along.is_finite() && along.abs() > 0.5 * across.length() * binormal.length()) {
+            return Ok(None);
+        }
+        let sign = Di::constant(if along > 0.0 { 1.0 } else { -1.0 });
+        match moved {
+            Exact::Plane(_) | Exact::Quadric(Implicit::Cone { .. }) => Ok(Some(Self {
+                rest: rest_of_circle(k, b, e, &cn, tolerance)?,
+                cn,
+                interval,
+                moved,
+                target,
+                sign,
+            })),
+            Exact::Quadric(_) | Exact::Net(_) | Exact::Torus(_) => Ok(None),
+        }
+    }
+
+    /// The edge's parameters.
+    pub(super) const fn interval(&self) -> Extent1d {
+        self.interval
+    }
+
+    /// The open face's surface.
+    pub(super) const fn target(&self) -> &Implicit {
+        &self.target
+    }
+
+    /// The wall's offset.
+    pub(super) const fn moved(&self) -> &Exact {
+        &self.moved
+    }
+
+    /// The edge's curve, or (`past`) the rest of its circle.
+    pub(super) const fn curve(&self, past: bool) -> Option<&NurbsCurve> {
+        if past {
+            self.rest.as_ref()
+        } else {
+            Some(&self.cn)
+        }
+    }
+
+    /// The line of the wall's offset straight across the edge at the point `p` with the
+    /// tangent `t`.
+    pub(super) fn trace(&self, p: Dv, t: Dv) -> Option<Trace> {
+        match &self.moved {
+            Exact::Plane(plane) => plane_trace(p, t, plane.point, plane.raw),
+            Exact::Quadric(cone) => ruling(p, cone),
+            Exact::Net(_) | Exact::Torus(_) => None,
+        }
+    }
+
+    /// The direction into the open face across the edge there (not unit).
+    pub(super) fn open_side(&self, p: Dv, t: Dv) -> Option<Dv> {
+        quadric::gradient(&self.target, p).map(|n| n.cross(t).scale(self.sign))
+    }
+}
+
+/// Where the curve `cn` of edge `e` is an arc of a circle, the rest of that circle: on from the
+/// arc's last point, the way the arc runs, to its first. It is the arc's own circle, with its
+/// placement and radius, over the angles the arc leaves out, and is proved to go on from the arc
+/// within `tolerance` at both ends and the same way round. `None` where it is not, for another
+/// curve, and for a whole circle.
+///
+/// What the certificate reads of it ([`super::opening_sides`]) carries no error of its own: a
+/// point of the crossing is where a line of the wall's offset meets the open face's surface, so
+/// it lies on both, wherever near the circle the line was drawn from.
+///
+/// # Errors
+///
+/// Those of the curves' enclosures; a failure to make the rest is `None`.
+fn rest_of_circle(
+    k: &Kernel,
+    b: &Brep,
+    e: EdgeId,
+    cn: &NurbsCurve,
+    tolerance: f64,
+) -> Result<Option<NurbsCurve>> {
+    let Some(CurveKind::Ellipse(arc)) = edge::curve(b, e)?.map(Curve::kind) else {
+        return Ok(None);
+    };
+    let (start, end) = (arc.start_angle_deg(), arc.end_angle_deg());
+    let round = arc.radius_x.to_bits() == arc.radius_y.to_bits();
+    let left = 360.0 - (end - start);
+    if !(round && start < end && left > k.tolerances.ang_tol_deg) {
+        return Ok(None);
+    }
+    let made = Ellipse::create_canonical_circle(
+        k,
+        arc.position(),
+        arc.radius_x,
+        Some(&Extent1d::from_min_max(end, start + 360.0)),
+        Some(arc.inside_out()),
+    );
+    let Some(made) = crate::error::ignored(made)? else {
+        return Ok(None);
+    };
+    let Some(rest) = crate::error::ignored(NurbsCurve::of(made.base()))? else {
+        return Ok(None);
+    };
+    let ends = |curve: &NurbsCurve| -> Result<Option<[(Dv, Dv); 2]>> {
+        let (Some(&first), Some(&last)) = (curve.u.get(curve.p), curve.u.get(curve.n)) else {
+            return Ok(None);
+        };
+        let first = point_and_tangent(curve, Ivl::from(first))?;
+        let last = point_and_tangent(curve, Ivl::from(last))?;
+        Ok(first.zip(last).map(|(first, last)| [first, last]))
+    };
+    let (Some([first, last]), Some([from, to])) = (ends(cn)?, ends(&rest)?) else {
+        return Ok(None);
+    };
+    let goes_on = |(p, t): (Dv, Dv), (q, u): (Dv, Dv)| {
+        let gap = q.sub(p);
+        gap.dot(gap).v.hi <= tolerance * tolerance && t.dot(u).v.lo > 0.0
+    };
+    Ok((goes_on(last, from) && goes_on(to, first)).then_some(rest))
+}
+
+/// A certified crossing of a wall's offset with the open face's surface.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(in crate::offset) struct Crossing {
+    /// Its largest distance from the edge, certified from above.
+    pub(in crate::offset) reach: f64,
+    /// Whether the open face holds it.
+    pub(in crate::offset) held: Held,
+}
+
+/// Whether an open face holds a wall's crossing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::offset) enum Held {
+    /// Its other edges are clear of the strip up to it ([`holds`]).
+    Clear,
+    /// The walls beyond the tangent edge's ends cut it off there
+    /// ([`super::opening_sides::cut_off_at_both_ends`]).
+    CutOff,
+    /// Not proved either way: the edge is bridged.
+    No,
+}
+
 /// Whether the surface `moved`, the offset of the wall beside the open face of edge use
 /// `open_use`, run straight on across the edge, crosses that face's surface on the open
 /// face's side all along the edge (module docs): the certified largest distance from the
@@ -302,90 +551,63 @@ fn piece(
 /// has no straight lines across the edge, they never meet the open surface there or meet
 /// it only within the body's tolerance of the edge, the surfaces are of classes not decided
 /// here, a piece stayed undecided under the caps, or the open face does not hold the strip
-/// up to the crossing, [`holds`]).
+/// up to the crossing: [`holds`], and the insets `inset` gives of the walls beyond the
+/// edge's ends do not cut the crossing off, [`cut_off_at_both_ends`]). The last is a crossing
+/// that is not [`Crossing::held`].
 ///
 /// # Errors
 ///
-/// Those of the surfaces' exact classes ([`exact_class`]), of the edge use's binormal and
-/// of the edge's enclosures; a cancel; [`crate::error::SolidError::NotFound`] for a
-/// dangling id.
-pub fn opening_crossing(
+/// Those of the surfaces' exact classes ([`exact_class`]), of the edge use's binormal, of
+/// the edge's enclosures and of `inset`; a cancel; [`crate::error::SolidError::NotFound`] for
+/// a dangling id.
+pub(in crate::offset) fn opening_crossing(
     k: &Kernel,
     b: &mut Brep,
     open_use: EdgeuseId,
     moved: &Surface,
-) -> Result<Option<f64>> {
+    inset: InsetOf<'_>,
+) -> Result<Option<Crossing>> {
     let tolerance = b.tolerance();
     let (Some(e), Some(face)) = (eu::edge(b, open_use)?, eu::face(b, open_use)?) else {
         return Ok(None);
     };
-    let interval = edge::interval(b, e)?;
-    let middle = interval.evaluate(0.5);
-    // the open face's own side of the edge, at the edge's middle
-    let binormal = eu3::evaluate_binormal(
-        k,
-        b,
-        open_use,
-        middle,
-        false,
-        &eu3::BinormalOptions::default(),
-    )?
-    .binormal;
-    if !(binormal.x.is_finite() && binormal.y.is_finite() && binormal.z.is_finite()) {
-        return Ok(None);
-    }
-    let Some(open) = crate::topology::face::p2::surface(b, face)? else {
+    let Some(section) = Section::of(k, b, open_use, moved)? else {
         return Ok(None);
     };
-    let (Some(open), Some(moved)) = (
-        exact_class(k, open, tolerance)?,
-        exact_class(k, moved, tolerance)?,
-    ) else {
-        return Ok(None);
-    };
-    let Some(cn) = edge_nurbs(b, e)? else {
-        return Ok(None);
-    };
-    // a flat open face is met by no wall straight across the edge: its offset is parallel
-    let Exact::Quadric(target) = open else {
-        return Ok(None);
-    };
-    // the open surface's normal direction at an edge point (not unit, either way round)
-    let normal = |p: Dv| quadric::gradient(&target, p);
-    // which way round `n × t` points into the open face: decided once, at the middle
-    let Some((pm, tm)) = point_and_tangent(&cn, Ivl::from(middle))? else {
-        return Ok(None);
-    };
-    let Some(across) = normal(pm).map(|n| n.cross(tm)) else {
-        return Ok(None);
-    };
-    let across =
-        crate::geom::vector3d::Vec3::new(across.x.v.mid(), across.y.v.mid(), across.z.v.mid());
-    let along = across.dot(binormal);
-    // the binormal is across the edge in the open surface's tangent plane, as `n × t` is
-    if !(along.is_finite() && along.abs() > 0.5 * across.length() * binormal.length()) {
-        return Ok(None);
-    }
-    let sign = Di::constant(if along > 0.0 { 1.0 } else { -1.0 });
-    let into = |p: Dv, t: Dv| normal(p).map(|n| n.cross(t).scale(sign));
-    // the wall's offset, straight across the edge
-    let trace: Line<'_> = match &moved {
-        Exact::Plane(plane) => {
-            let (point, raw) = (plane.point, plane.raw);
-            Box::new(move |p, t| plane_trace(p, t, point, raw))
-        }
-        Exact::Quadric(cone @ Implicit::Cone { .. }) => Box::new(move |p, _| ruling(p, cone)),
-        Exact::Quadric(_) | Exact::Net(_) | Exact::Torus(_) => return Ok(None),
-    };
+    let trace = |p: Dv, t: Dv| section.trace(p, t);
+    let into = |p: Dv, t: Dv| section.open_side(p, t);
     let f = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
         k.check_cancelled(OP)?;
-        Ok(piece(over, mid, dt, &*trace, &target, &into, tolerance))
+        Ok(piece(
+            over,
+            mid,
+            dt,
+            &trace,
+            &section.target,
+            &into,
+            tolerance,
+        ))
     };
-    let reach = match interval_maximum(&cn, interval, &f, tolerance, Slack::Tolerance)? {
+    let found = interval_maximum(
+        k,
+        &section.cn,
+        section.interval,
+        &f,
+        tolerance,
+        Slack::Tolerance,
+    )?;
+    let reach = match found {
         Some((reach, false, true)) if reach.is_finite() => reach,
         _ => return Ok(None),
     };
-    Ok(holds(b, open_use, e, face, reach, tolerance)?.then_some(reach))
+    let held = match holds(b, open_use, e, face, reach, tolerance)? {
+        Strip::Clear => Held::Clear,
+        Strip::Near(near) if cut_off_at_both_ends(k, b, open_use, moved, &near, inset)? => {
+            Held::CutOff
+        }
+        Strip::Near(_) | Strip::Cut => Held::No,
+    };
+    Ok(Some(Crossing { reach, held }))
 }
 
 #[cfg(test)]
