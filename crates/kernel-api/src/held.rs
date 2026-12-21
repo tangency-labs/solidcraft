@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use solidcore_record::brep::history::{EdgeOrigin, FaceProv};
 use solidcore_record::brep::{Curve, Surface};
 
+use crate::body_values::Penetration;
 use crate::{BackendError, BackendId, ClassifiedPoint, Exported, FaceHit};
 
 /// A held body's triangles ([`HeldBody::tessellate`]): what a viewport draws and picks. A
@@ -887,6 +888,13 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// Greatest depth that either body's boundary reaches inside the other body.
+    /// Charge the search against `remaining` and name exhaustion in the answer.
+    /// The outer `None` leaves the budget to the router to read the records.
+    fn penetration(&self, _other: &dyn HeldBody, _tol: f64, _remaining: &mut usize) -> Option<Result<Penetration, BackendError>> {
+        None
+    }
+
     /// The point of the faces `faces`, or else of the edges `edges` (its [`HeldTopology`] ids; one
     /// list is empty), nearest `point`, on the exact trimmed faces or edges, and how far it is:
     /// `Ok(None)` when it finds none. What following a picked place on a face asks. `None`: the
@@ -1194,6 +1202,13 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _rails: &[Vec<crate::Vec3>],
         _fit: crate::RailFit,
     ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// `body`'s faces as a surface body (a closed solid a closed surface, no shell bounding a
+    /// region), held by this kernel, with its history over `[body]` (each face and edge the
+    /// body's). `None`: the router runs solidcore's.
+    fn as_surface(&self, _body: &dyn HeldBody) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         None
     }
 
