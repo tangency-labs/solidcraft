@@ -707,6 +707,10 @@ pub struct FilletExecutive<O> {
     /// ([`crate::blend::contact_crossings`]; `FilletSession::set_seam_split`): its solvers are
     /// marked so ([`crate::blend::fillet_solver::p1::FilletSolver::seam_split`]).
     pub seam_split: bool,
+    /// Not upstream (`-1`, the default, from the constructor): the roll-over's tangency
+    /// tolerance (degrees) for a seam split session whose pieces roll over a crease steeper
+    /// than the default (`FilletSession::set_seam_roll_turn`): the steepest such crease's turn.
+    pub seam_roll_tan_tol_deg: f64,
     /// Not upstream (owner 2026-12-06; `true` from the constructor): a concave blend whose
     /// rail runs off its face across convex rims is trimmed by the planar walls beyond them
     /// (`FilletSession::set_concave_overflow_trim`).

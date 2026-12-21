@@ -1,0 +1,1 @@
+blend: a round whose ball's contact lies past a crease of its face steeper than the roll-over's 10 degrees (but under half the round's own turn) is split there too and rolls over within that crease's turn

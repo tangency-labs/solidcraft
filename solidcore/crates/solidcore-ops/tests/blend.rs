@@ -2779,7 +2779,8 @@ fn a_round_s_edge_is_split_where_its_ball_crosses_a_tangent_seam() {
         );
         let pieces = split_at_contact_crossings(&mut k, &mut brep, &[e], &[r])
             .unwrap()
-            .unwrap_or_else(|| panic!("r {r}: the edge is not split"));
+            .unwrap_or_else(|| panic!("r {r}: the edge is not split"))
+            .pieces;
         assert_eq!(pieces.len(), 1, "r {r}: {pieces:?}");
         assert_eq!(pieces[0].len(), 2, "r {r}: pieces {pieces:?}");
         let low = pieces[0][0];
@@ -2799,9 +2800,12 @@ fn a_round_s_edge_is_split_where_its_ball_crosses_a_tangent_seam() {
 /// the side climbs as z = 1.2 + x tan(`ahead`), and the two arches meet at x = 0 `ahead` degrees
 /// apart. The block is cut off by a wall tilted 3 degrees about z, x = -(y + 1) tan 3: it crosses
 /// x = 0 on the arch at y = -1, so the wall's rim runs up the side and the first metre of the arch
-/// on a sliver behind x = 0 (at most 0.052 wide) and on along the arch ahead. Made of a box, two
-/// extrusions of one profile (one sheared) and a box turned about z.
-fn tunnel_through_a_tilted_wall(ahead: f64) -> Body {
+/// on a sliver behind x = 0 (at most 0.052 wide) and on along the arch ahead. Ahead of x = 0 the
+/// section is also sheared `turn` degrees sideways, into the block (y grows as x tan(`turn`)), so
+/// the side there turns `turn` degrees off the side behind, along the line x = y = 0: the wall's
+/// rim up the side runs on a strip behind x = 0 (0.052 wide) beside that crease. Made of a box,
+/// two extrusions of one profile (one sheared) and a box turned about z.
+fn tunnel_through_a_tilted_wall(ahead: f64, turn: f64) -> Body {
     use solidcore_ops::{boolean::boolean, BooleanOp};
     let (big, spring) = (3.0, 1.2);
     let at = |y: f64, z: f64| [0.0, y, z];
@@ -2820,7 +2824,7 @@ fn tunnel_through_a_tilted_wall(ahead: f64) -> Body {
         line(at(-6.0, spring + big), at(-6.0, -1.0)),
         line(at(-6.0, -1.0), at(0.0, -1.0)),
     ];
-    let tunnel = |along: f64, shear: f64| {
+    let tunnel = |along: f64, shear: f64, aside: f64| {
         let b = extrude(
             &profile,
             [along, 0.0, 0.0],
@@ -2830,9 +2834,14 @@ fn tunnel_through_a_tilted_wall(ahead: f64) -> Body {
             true,
         )
         .unwrap();
-        // x goes to (1, 0, tan shear): the section at x = 0 stays where it is
+        // x goes to (1, tan aside, tan shear): the section at x = 0 stays where it is
         b.transform(&[
-            [1.0, 0.0, det::tan(shear.to_radians()), 0.0],
+            [
+                1.0,
+                det::tan(aside.to_radians()),
+                det::tan(shear.to_radians()),
+                0.0,
+            ],
             [0.0, 1.0, 0.0, 0.0],
             [0.0, 0.0, 1.0, 0.0],
             [0.0, 0.0, 0.0, 1.0],
@@ -2841,10 +2850,10 @@ fn tunnel_through_a_tilted_wall(ahead: f64) -> Body {
         b
     };
     let block = make_box([-2.0, -2.2, 0.0], [3.5, 4.2, 5.0]).unwrap();
-    let b = boolean(block, tunnel(1.0, ahead), BooleanOp::Subtract)
+    let b = boolean(block, tunnel(1.0, ahead, turn), BooleanOp::Subtract)
         .unwrap()
         .unwrap();
-    let b = boolean(b, tunnel(-1.0, 0.0), BooleanOp::Subtract)
+    let b = boolean(b, tunnel(-1.0, 0.0, 0.0), BooleanOp::Subtract)
         .unwrap()
         .unwrap();
     // what lies behind the wall: x < 0 of a box turned 3 degrees about z, moved to y = -1
@@ -2880,15 +2889,45 @@ fn tunnel_through_a_tilted_wall(ahead: f64) -> Body {
 /// block's side at a slant, at most r times the larger section.
 #[test]
 fn a_round_along_a_tunnel_side_sliver_builds_where_its_ball_crosses_a_climbing_seam() {
+    tunnel_rim_rounds(13.0, 0.0, &[0.1, 0.2, 0.3]);
+}
+
+/// The tunnel of [`tunnel_through_a_tilted_wall`] with its side ahead of x = 0 turned 12 degrees
+/// into the block as well, as the part from the app has it (a side that widens past the point the
+/// wall crosses; there its crease with the side behind turns 16.2 degrees). The wall's rim up the
+/// side now runs on a strip 0.052 wide behind that crease, and the ball's contact lies past it, on
+/// the side ahead: rolling the round over onto that side takes the two faces as tangent only within
+/// 12 degrees, past the roll-over's default 10, and no contact was looked for past a crease
+/// steeper than that, so the split was not tried; the round was refused (`TooLarge`, a corner
+/// not built). Now the contacts are looked for on the faces across creases turning less than half
+/// the round's own turn, the split pass rolls over at the steepest crease its contacts lie past,
+/// and the round builds at r 0.2 and 0.3: a valid body, nothing dropped, its volume within its
+/// sections' bounds. (At r 0.1 a corner of this tunnel is not built, with or without this; the
+/// part from the app, not included, builds at r 0.1 too.)
+#[test]
+fn a_round_along_a_tunnel_side_strip_builds_where_its_ball_rolls_past_a_crease() {
+    tunnel_rim_rounds(13.0, 12.0, &[0.2, 0.3]);
+}
+
+/// The wall's rim of [`tunnel_through_a_tilted_wall`]`(ahead, turn)` rounded at each of `radii`:
+/// a valid body with nothing dropped, the volume taken within the bounds of the round's sections
+/// along the rim. The tunnel's faces ahead are parallel to (1, tan `turn`, tan `ahead`), `tilt`
+/// off x, so the cosine of the angle between the wall and the tunnel is at most
+/// m = sin `tilt` + sin 3 (sin `ahead` + sin 3 with no turn).
+fn tunnel_rim_rounds(ahead: f64, turn: f64, radii: &[f64]) {
     all_fixes();
-    let ahead = 13.0_f64;
     let t = det::tan(3.0_f64.to_radians());
     let wall = |y: f64| -(y + 1.0) * t;
     // the rim, by a point on each edge: the side, the sliver arch, the arch ahead
     let arch = |y: f64| 1.2 + det::sqrt(9.0 - (y + 3.0) * (y + 3.0));
     let on_rim = |y: f64, z: f64| {
         let x = wall(y);
-        [x, y, z + x.max(0.0) * det::tan(ahead.to_radians())]
+        let ahead_of = x.max(0.0);
+        [
+            x,
+            y + ahead_of * det::tan(turn.to_radians()),
+            z + ahead_of * det::tan(ahead.to_radians()),
+        ]
     };
     let picks = [
         on_rim(0.0, 0.6),
@@ -2914,11 +2953,15 @@ fn a_round_along_a_tunnel_side_sliver_builds_where_its_ball_crosses_a_climbing_s
         }
         length
     };
-    let m = det::sin(ahead.to_radians()) + det::sin(3.0_f64.to_radians());
+    let tilt = det::atan(det::hypot(
+        det::tan(turn.to_radians()),
+        det::tan(ahead.to_radians()),
+    ));
+    let m = det::sin(tilt) + det::sin(3.0_f64.to_radians());
     let section = |r: f64, a: f64| r * r * (1.0 / det::tan(a / 2.0) - (PI - a) / 2.0);
     let (narrow, wide) = (det::acos(m), PI - det::acos(m));
-    for r in [0.1, 0.2, 0.3] {
-        let b = tunnel_through_a_tilted_wall(ahead);
+    for &r in radii {
+        let b = tunnel_through_a_tilted_wall(ahead, turn);
         assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
         let edges: Vec<usize> = picks.iter().map(|&p| nearest_edge(&b, p)).collect();
         let length = rim_length(&b, &edges);
