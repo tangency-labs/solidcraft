@@ -112,10 +112,7 @@ fn expand(function: &ItemFn, pins: &syn::punctuated::Punctuated<syn::MetaNameVal
         };
         match &role {
             Role::Text { by_ref } => {
-                decode.push(quote! {
-                    let #json = __call.json(#key);
-                    let #local: ::std::string::String = crate::plugin_ui::decode(&#json, #name, #key)?;
-                });
+                decode.push(quote! { let #local: ::std::string::String = __call.text(#key)?; });
                 args.push(if *by_ref {
                     quote! { &#local }
                 } else {

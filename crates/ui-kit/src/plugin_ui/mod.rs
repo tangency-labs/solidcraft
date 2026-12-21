@@ -25,6 +25,7 @@ mod tests;
 pub const VERSION: u32 = 3;
 pub const MAX_NODES: usize = 512;
 pub const MAX_DEPTH: usize = 16;
+pub const MAX_TEXT: usize = 4096;
 
 /// Every kit function a plugin may call: the ones marked `#[plugin]`.
 pub static KIT: &[&Export] = &[
@@ -187,6 +188,11 @@ fn bind_path(value: &Value) -> Option<&str> {
     object.get("bind")?.as_str().filter(|path| path.starts_with('/'))
 }
 
+/// Text a node may show: at most [`MAX_TEXT`] characters, none of them control characters.
+pub fn printable(text: &str) -> bool {
+    text.chars().count() <= MAX_TEXT && !text.chars().any(char::is_control)
+}
+
 /// Resolve a literal or bound flag. An absent prop uses the default; an unresolved
 /// binding uses the caller's fallback for missing data.
 pub fn resolve_flag(value: Option<&Value>, data: &dyn Fn(&str) -> Option<Value>, default: bool, missing: bool) -> bool {
@@ -229,6 +235,8 @@ pub struct Outcome {
     pub rect: Option<egui::Rect>,
     /// Pressed, for `on_press`.
     pub pressed: bool,
+    /// The user changed the value this frame (a click, a drag step, a key).
+    pub changed: bool,
     /// The user is still editing (dragging, typing): the value is held as a draft.
     pub editing: bool,
 }
@@ -240,7 +248,14 @@ pub trait IntoOutcome {
 
 impl IntoOutcome for egui::Response {
     fn outcome(&self) -> Outcome {
-        Outcome { rect: Some(self.rect), pressed: self.clicked(), editing: self.dragged() || (self.has_focus() && !self.lost_focus()) }
+        Outcome {
+            rect: Some(self.rect),
+            pressed: self.clicked(),
+            // egui also marks a change it made itself (a slider clamping a value outside its
+            // range, every frame): only a change under the user's pointer or keys counts.
+            changed: self.changed() && (self.is_pointer_button_down_on() || self.clicked() || self.drag_stopped() || self.has_focus()),
+            editing: self.dragged() || (self.has_focus() && !self.lost_focus()),
+        }
     }
 }
 
@@ -319,12 +334,36 @@ impl Call<'_, '_> {
         self.resolved(key).map(|value| value.to_string()).unwrap_or_default()
     }
 
-    /// The control's value: the user's draft while the plugin still has the old one.
-    pub fn value<T: serde::de::DeserializeOwned>(&mut self, ui: &egui::Ui, key: &str) -> Result<T, Refusal> {
+    /// A text arg. A literal must be printable text. Bound data shows as UI version 2 showed it:
+    /// a number as written, and data that is missing, not text or not printable as nothing, so a
+    /// panel keeps drawing while the plugin's data arrives.
+    pub fn text(&self, key: &str) -> Result<String, Refusal> {
+        let Some(raw) = self.object.get(key) else { return Ok(String::new()) };
+        let Some(path) = bind_path(raw) else {
+            return match raw {
+                Value::String(text) if printable(text) => Ok(text.clone()),
+                _ => Err(Refusal::BadValue { control: self.export.name.into(), prop: key.into(), why: "printable text".into() }),
+            };
+        };
+        Ok(match (self.out.host.data)(path) {
+            Some(Value::String(text)) if printable(&text) => text,
+            Some(Value::Number(number)) => number.to_string(),
+            _ => String::new(),
+        })
+    }
+
+    /// The control's value: the user's draft while the plugin still has the old one. Left out,
+    /// or bound to data that is missing or of another kind, it is the type's zero (`false`, `0`,
+    /// empty), as in UI version 2; a literal of the wrong kind is refused.
+    pub fn value<T: serde::de::DeserializeOwned + Default>(&mut self, ui: &egui::Ui, key: &str) -> Result<T, Refusal> {
+        let bound = self.object.get(key).is_some_and(|raw| bind_path(raw).is_some());
         let source = self.resolved(key).unwrap_or(Value::Null);
         let shown = self.out.shown(ui, self.id, &source);
-        let json = if shown.is_null() { String::new() } else { shown.to_string() };
-        let value = decode::<T>(&json, self.export.name, key)?;
+        let value = match T::deserialize(&shown) {
+            Ok(value) => value,
+            Err(_) if bound || shown.is_null() => T::default(),
+            Err(error) => return Err(Refusal::BadValue { control: self.export.name.into(), prop: key.into(), why: error.to_string() }),
+        };
         self.value = Some((source, shown));
         Ok(value)
     }
@@ -345,7 +384,10 @@ impl Call<'_, '_> {
             self.fire(EventKind::Press, "on_press", None);
         }
         let (Some(value), Some((source, shown))) = (value, self.value.take()) else { return };
-        if value != shown {
+        // Only the user's own edits become drafts. A value the kit adjusts on its own (a slider
+        // clamping to its range, `2` read back as `2.0`, a left-out value read as `false`) is
+        // shown but never sent, as in UI version 2.
+        if (outcome.changed || outcome.editing) && value != shown {
             self.out.hold(ui, self.id, source.clone(), value);
         }
         // One change per user action: when the edit ends (a click at once, a drag when let go,
@@ -467,7 +509,7 @@ pub fn package_file(ui: &egui::Ui, path: &str) -> Option<std::sync::Arc<[u8]>> {
 pub fn draw(ui: &mut egui::Ui, root: &Value, version: u32, host: &Host<'_>, entry: &dyn Fn(&str) -> bool) -> Result<Vec<Fired>, Refusal> {
     let upgraded;
     let root = if version < VERSION {
-        upgraded = legacy::upgrade(root);
+        upgraded = legacy::upgrade(root, host.prefix);
         &upgraded
     } else {
         root

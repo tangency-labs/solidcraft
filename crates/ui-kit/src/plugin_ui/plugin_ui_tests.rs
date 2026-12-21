@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 
 use super::*;
-use crate::test_support::{context, frame, pointer};
+use crate::test_support::{context, frame, frame_output, pointer, text_shapes};
 
 const ENTRIES: &[&str] = &["post", "set-peck", "set-depth", "set-notes"];
 
@@ -93,7 +93,7 @@ fn generated_plugin_ui_files_are_current() {
 #[test]
 fn a_tree_outside_the_kit_is_refused_by_name() {
     assert_eq!(check(&kit_panel(), &declared), Ok(()));
-    assert_eq!(check(&legacy::upgrade(&v2_panel()), &declared), Ok(()));
+    assert_eq!(check(&legacy::upgrade(&v2_panel(), "plugin-panel:drill:main"), &declared), Ok(()));
     let refused = |tree: Value| check(&tree, &declared).unwrap_err();
     assert_eq!(refused(json!({"control": "webview", "id": "a"})), Refusal::UnknownControl { control: "webview".into() });
     assert_eq!(
@@ -193,4 +193,166 @@ fn toolbar_flags_resolve_with_disabled_missing_data() {
         assert_eq!(super::resolve_flag(Some(&value), &data, true, false), expected, "{value}");
     }
     assert!(super::resolve_flag(None, &data, true, false));
+}
+
+/// The `ui_version` 2 plugin manifest in `plugin-ui/v2-plugin.json`: every version 2 control and
+/// prop (`column`, `line`, `label` in each role, `checkbox`, `slider`, `button` with `tone` and
+/// `enabled`), literal and bound.
+fn v2_manifest_tree() -> Value {
+    let manifest: Value = serde_json::from_str(include_str!("../../plugin-ui/v2-plugin.json")).unwrap();
+    assert_eq!(manifest["runtime"]["ui"]["ui_version"], json!(2));
+    manifest["runtime"]["ui"]["panels"][0]["layout"]["nodes"][0]["widget"]["controls"]["root"].clone()
+}
+
+const V2_ENTRIES: &[&str] = &["set-peck", "set-coolant", "set-depth", "set-feed", "preview", "post"];
+
+fn v2_data(path: &str) -> Option<Value> {
+    match path {
+        "/count" => Some(json!(3)),
+        "/peck" => Some(json!(false)),
+        "/depth" => Some(json!(2.0)),
+        "/ready" => Some(json!(false)),
+        "/coolant-label" => Some(json!("Coolant")),
+        // `/status` and `/feed-label` are not set yet: their text shows nothing.
+        _ => None,
+    }
+}
+
+/// Every version 2 control draws as the kit call it always drew: same handles, same layout, same
+/// text, and the same events with the same values. Missing data and a value outside a slider's
+/// range draw without refusing and send nothing the user didn't do.
+#[test]
+fn a_version_2_manifest_with_every_control_draws_and_sends_what_it_did_before() {
+    let tree = v2_manifest_tree();
+    let ctx = context();
+    let host = host("plugin-panel:drill:main", &v2_data);
+    let entry = |name: &str| V2_ENTRIES.contains(&name);
+    let fired: std::cell::RefCell<Vec<Vec<Fired>>> = std::cell::RefCell::default();
+    let mut step = |events: Vec<egui::Event>| {
+        let mut this = Vec::new();
+        let output = frame_output(&ctx, events, |ui| {
+            ui.set_width(400.0);
+            this = draw(ui, &tree, 2, &host, &entry).unwrap();
+        });
+        fired.borrow_mut().push(this);
+        text_shapes(&output).map(|shape| shape.galley.text().to_owned()).collect::<Vec<_>>()
+    };
+    let texts = step(Vec::new());
+    for shown in ["Peck drilling", "3", "Peck", "Coolant", "Peck depth", "Retracts fully after each peck.", "Preview", "Post"] {
+        assert!(texts.iter().any(|text| text == shown), "{shown:?} is drawn: {texts:?}");
+    }
+    let rect =
+        |id: &str| solidcraft_ui_registry::rect_of(&format!("plugin-panel:drill:main:{id}")).unwrap_or_else(|| panic!("{id} publishes its handle"));
+    for id in ["title", "count", "status", "peck", "coolant", "depth", "feed", "hint", "preview", "post"] {
+        rect(id);
+    }
+    // A version 2 label's text handle is scoped to its panel, as it was.
+    assert!(solidcraft_ui_registry::rect_of("dialog:report:plugin-panel:drill:main:title").is_some());
+    // `column` stacks, `line` puts its children side by side.
+    let order = ["title", "count", "peck", "depth", "feed", "hint", "post"].map(|id| rect(id).center().y);
+    assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "column order {order:?}");
+    assert_eq!(rect("peck").center().y, rect("coolant").center().y);
+    assert!(rect("coolant").left() > rect("peck").right());
+    assert_eq!(rect("preview").center().y, rect("post").center().y);
+
+    // Nothing touched yet: no event, even with `feed` (3) outside its 0..1 range.
+    for _ in 0..3 {
+        step(Vec::new());
+    }
+    assert!(fired.borrow().iter().all(Vec::is_empty), "{fired:?}");
+
+    let click = |step: &mut dyn FnMut(Vec<egui::Event>) -> Vec<String>, at: egui::Pos2| {
+        step(pointer(at, true));
+        step(pointer(at, false));
+        step(Vec::new());
+    };
+    // `preview` is bound to `/ready` = false: greyed out, it sends nothing.
+    click(&mut step, rect("preview").center());
+    click(&mut step, rect("post").center());
+    click(&mut step, rect("peck").left_center() + egui::vec2(6.0, 0.0));
+    // `coolant` has no value: it starts off, and a click turns it on.
+    click(&mut step, rect("coolant").left_center() + egui::vec2(6.0, 0.0));
+    let before_drag = fired.borrow().len();
+    // Drag the depth slider from its thumb to near its right end: one change, when let go.
+    let track = rect("depth");
+    let (y, from) = (track.center().y, track.left() + track.width() * (1.5 / 9.5));
+    step(vec![egui::Event::PointerMoved(egui::pos2(from, y))]);
+    step(vec![egui::Event::PointerButton {
+        pos: egui::pos2(from, y),
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: Default::default(),
+    }]);
+    let to = track.right() - 4.0;
+    let mut x = from;
+    while x < to {
+        x = (x + 10.0).min(to);
+        step(vec![egui::Event::PointerMoved(egui::pos2(x, y))]);
+    }
+    let dragging = fired.borrow().len();
+    step(vec![egui::Event::PointerButton {
+        pos: egui::pos2(to, y),
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: Default::default(),
+    }]);
+    step(Vec::new());
+    for _ in 0..3 {
+        step(Vec::new());
+    }
+
+    let fired = fired.into_inner();
+    let flat: Vec<Fired> = fired.iter().flatten().cloned().collect();
+    let depth: Vec<&Fired> = flat.iter().filter(|fired| fired.id == "depth").collect();
+    assert!(fired[before_drag + 2..dragging].iter().flatten().all(|fired| fired.id != "depth"), "no change while dragging: {fired:?}");
+    assert_eq!(depth.len(), 1, "one change per drag: {depth:?}");
+    let value = depth[0].value.as_ref().and_then(Value::as_f64).unwrap();
+    assert!(value > 9.0 && value <= 10.0 && (value * 2.0).fract() == 0.0, "on the 0.5 grid near the end: {value}");
+    assert_eq!(depth[0].entry, "set-depth");
+    assert_eq!(depth[0].kind, EventKind::Change);
+    assert_eq!(
+        flat.into_iter().filter(|fired| fired.id != "depth").collect::<Vec<_>>(),
+        vec![
+            Fired { id: "post".into(), kind: EventKind::Press, entry: "post".into(), value: None },
+            Fired { id: "peck".into(), kind: EventKind::Change, entry: "set-peck".into(), value: Some(json!(true)) },
+            Fired { id: "coolant".into(), kind: EventKind::Change, entry: "set-coolant".into(), value: Some(json!(true)) },
+        ]
+    );
+}
+
+/// What version 2 refused is still refused, by the same name, after the rewrite.
+#[test]
+fn a_version_2_tree_outside_its_vocabulary_is_still_refused() {
+    let entry = |name: &str| V2_ENTRIES.contains(&name);
+    let checked = |tree: Value| check(&legacy::upgrade(&tree, "plugin-panel:x:y"), &entry);
+    assert_eq!(checked(v2_manifest_tree()), Ok(()));
+    assert_eq!(checked(json!({"control": "webview", "id": "a"})), Err(Refusal::UnknownControl { control: "webview".into() }));
+    assert_eq!(
+        checked(json!({"control": "button", "id": "a", "label": "Go", "color": "red"})),
+        Err(Refusal::UnknownProp { control: "button".into(), prop: "color".into() })
+    );
+    assert_eq!(checked(json!({"control": "button", "id": "a"})), Err(Refusal::MissingProp { control: "button".into(), prop: "label".into() }));
+    assert_eq!(
+        checked(json!({"control": "button", "id": "a", "label": "Go", "on_press": "format-disk"})),
+        Err(Refusal::UnknownEntry { id: "a".into(), entry: "on_press=format-disk".into() })
+    );
+    assert_eq!(
+        checked(json!({"control": "button", "id": "a", "label": "Go", "children": []})),
+        Err(Refusal::NoChildren { control: "button".into() })
+    );
+    // A slider's row never takes a plugin's id: `depth` and `depth-row` are both the plugin's.
+    assert_eq!(
+        checked(json!({"control": "column", "id": "c", "children": [
+            {"control": "slider", "id": "depth", "label": "Depth"},
+            {"control": "label", "id": "depth-row", "text": "x"}
+        ]})),
+        Ok(())
+    );
+    // A literal of the wrong kind is refused as it is drawn, as version 2 refused it before.
+    let ctx = context();
+    for tree in [json!({"control": "label", "id": "a", "text": 3}), json!({"control": "checkbox", "id": "a", "label": "On", "value": "yes"})] {
+        let mut result = None;
+        frame(&ctx, Vec::new(), |ui| result = Some(draw(ui, &tree, 2, &host("plugin-panel:x:y", &data), &entry)));
+        assert!(matches!(result, Some(Err(Refusal::BadValue { .. }))), "{tree}: {result:?}");
+    }
 }

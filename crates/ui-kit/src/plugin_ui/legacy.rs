@@ -6,19 +6,20 @@
 use serde_json::{Map, Value, json};
 
 /// The kit tree a version 2 tree means. Unknown nodes pass through, so [`super::check`] refuses
-/// them with the usual message.
-pub fn upgrade(node: &Value) -> Value {
+/// them with the usual message. `prefix` is the panel's handle prefix: a version 2 label's text
+/// handle was `<prefix>:<id>`, which keeps two plugins' labels apart.
+pub fn upgrade(node: &Value, prefix: &str) -> Value {
     let Some(object) = node.as_object() else { return node.clone() };
     let mut out: Map<String, Value> = object.clone();
     if let Some(Value::Array(children)) = object.get("children") {
-        out.insert("children".into(), Value::Array(children.iter().map(upgrade).collect()));
+        out.insert("children".into(), Value::Array(children.iter().map(|child| upgrade(child, prefix)).collect()));
     }
     let id = object.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
     match object.get("control").and_then(Value::as_str) {
         Some("label") => {
             let role = out.remove("role").and_then(|role| role.as_str().map(str::to_owned)).unwrap_or_else(|| "note".into());
             out.insert("control".into(), "text".into());
-            out.insert("style".into(), json!({ role: id }));
+            out.insert("style".into(), json!({ role: format!("{prefix}:{id}") }));
         }
         Some("button") => {
             let tone = out.remove("tone").and_then(|tone| tone.as_str().map(str::to_owned)).unwrap_or_else(|| "normal".into());
@@ -35,7 +36,8 @@ pub fn upgrade(node: &Value) -> Value {
             }
             out.insert("range".into(), json!({"start": min, "end": max}));
             out.insert("options".into(), json!({"step": (step > 0.0).then_some(step)}));
-            return json!({"control": "row", "id": format!("{id}-row"), "text": label, "children": [Value::Object(out)]});
+            // The row's id has a `/`, which no version 2 id may have, so it can't take a plugin's.
+            return json!({"control": "row", "id": format!("{id}/row"), "text": label, "children": [Value::Object(out)]});
         }
         _ => {}
     }

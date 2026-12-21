@@ -1745,7 +1745,9 @@ function takes as `&mut` is the control's value: it is sent with `on_change` onc
 An `image` reads a PNG inside the plugin's package. A tree naming a function the app doesn't have,
 or a parameter it doesn't take, draws the "needs a newer SolidCraft" placeholder. UI version 2
 trees (`label`, `button` with `tone`, `slider` with `label`/`min`/`max`) keep working: the host
-rewrites them into kit calls.
+rewrites them into kit calls with the same events and values. Their schema and Rust builders stay,
+frozen, in [solidcraft-ui.v2.schema.json](../crates/ui-kit/plugin-ui/solidcraft-ui.v2.schema.json) and
+[solidcraft_ui.rs](../crates/ui-kit/plugin-ui/solidcraft_ui.rs).
 
 ## Live screens on a face
 
