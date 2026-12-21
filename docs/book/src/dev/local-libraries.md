@@ -144,7 +144,7 @@ It is supplied metadata, not verified permission or a publisher signature. URLs 
 fetched. The default `LicenseRef-User-Provided` does not claim that user data is openly
 licensed. No external art/data is bundled in this slice. Catalog provenance/revisions stay
 in the catalog: values are copied into existing `Look`/`UserMaterial` records without a
-persistent catalog-origin/update receipt. Card source records and property conditions
+receipt (a copy from a listed library keeps one: see Copies and receipts). Card source records and property conditions
 belong to the card and are copied exactly. Resource embedding and explicit update
 links remain separate work.
 
@@ -256,6 +256,51 @@ would take the library past a limit in the table above. Every path follows the n
 design's links follow. After a write the library is read again, as a scan reads it, so the next
 command sees the write. The writes are in the plugins' "file" group, and the in-app Assistant asks
 before each one.
+
+### Copies and receipts
+
+```json
+{"command":"material.assign","params":{"bodies":["Body1"],"entry":"user.shop/material-steel"}}
+{"command":"appearance.assign","params":{"bodies":["Body1"],"entry":"user.shop/appearance-blue"}}
+{"command":"library.entry.status","params":{}}
+{"command":"library.entry.update","params":{"materials":["Steel"],"looks":["user.shop/appearance-blue"]}}
+```
+
+`material.assign` and `appearance.assign` take `entry`, an entry of a listed library, in place of a
+material name or the look keys. The entry's values are copied into the design in the same undo step,
+with a receipt: the library, the entry, its revision and a hash of the values copied. The design
+owns the copy, so it opens and computes the same without the library. One of the 14 materials
+SolidCraft has always had (Steel, ABS Plastic, ...) is named, never copied. The same entry again
+reuses its copy; another material of that name is refused.
+
+`library.entry.status` lists each copy with a receipt (design materials, then each look once with
+its number of targets) and compares it with its entry as the session holds it now, reading no files:
+`up_to_date`, `changed_here` (edited in the design), `out_of_date` (a newer revision, with
+`changed_here_too`), `entry_missing`, `library_unavailable` (while its place is read or can't be),
+`library_not_listed` or `receipt_damaged`. A rename isn't a change: the values hash leaves names out.
+
+`library.entry.update` replaces copies' values with their entries' current ones in one undo step (or
+`all: true`). A material keeps its name and bodies; every body, face and component showing a look's
+copy gets the new look. A copy changed in the design needs `discard_changes: true`, and a copy that
+can't be compared is refused with the reason; nothing changes then. A design without receipts is
+unchanged, and the last release keeps the receipts it doesn't know and saves them back.
+
+### Starred and recent entries
+
+```json
+{"command":"library.entry.favorite","params":{"entry":"user.shop/material-steel","favorite":true}}
+{"command":"library.entry.picks","params":{}}
+```
+
+The user's picks are the app's, per user and never the design's. `library.entry.favorite` stars an
+entry the session's libraries can use, or takes any star away, and the app keeps it: a material's
+star in `library_favorites` (at most 256), by its id; an appearance's in `render_library_favorites`,
+by its look, as `appearance.favorite` keeps one, so the Appearance panel and the Render library show
+one list. Every entry copied into a design with `entry` goes first in `library_recent` (at most 32).
+`library.entry.picks` lists the starred material entries and the recent ones, each with its state as
+`library.entry.status` words it; one that can't be used now (its place is offline, say) is listed
+with why, never left out or forgotten. `library.entry.list` marks a starred material entry
+`favorite: true`. Without the app (the CLI, a headless MCP server) nothing is kept.
 
 ## Scope
 

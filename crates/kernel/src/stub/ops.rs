@@ -550,6 +550,14 @@ pub fn blend_between(
     refused("blend between")
 }
 
+/// A body's faces as a surface body.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn as_surface(_body: &Body) -> Result<Body> {
+    refused("as surface")
+}
+
 /// Faces of a body, picked by points on them, copied out as a surface body.
 ///
 /// # Errors
