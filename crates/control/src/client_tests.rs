@@ -481,3 +481,29 @@ fn a_remote_address_is_never_connected_to() {
     assert!(!c.is_connected());
     assert_eq!(c.serial(), 0);
 }
+
+#[test]
+fn a_localhost_that_resolves_to_another_machine_is_never_connected_to() {
+    let mut c = Connection::new(APP, "localhost:7878", Some(TOKEN));
+    c.set_resolver(|_| Ok(vec![([192, 0, 2, 1], 7878).into()]));
+    for err in [c.connect().unwrap_err(), c.open_stream().unwrap_err()] {
+        assert_eq!(err.kind(), std::io::ErrorKind::NotConnected, "{err}");
+        assert!(err.to_string().contains("resolves to 192.0.2.1:7878, not this machine"), "{err}");
+    }
+    assert!(!c.is_connected());
+    assert_eq!(c.serial(), 0);
+}
+
+#[test]
+fn only_the_loopback_address_of_a_name_is_connected_to() {
+    static PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+    let app = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = app.local_addr().unwrap();
+    PORT.store(addr.port(), Ordering::SeqCst);
+    let mut c = Connection::new(APP, &format!("localhost:{}", addr.port()), Some(TOKEN));
+    c.set_resolver(|_| {
+        let port = PORT.load(Ordering::SeqCst);
+        Ok(vec![([192, 0, 2, 1], port).into(), ([127, 0, 0, 1], port).into()])
+    });
+    assert_eq!(c.open_stream().unwrap().peer_addr().unwrap(), addr);
+}
