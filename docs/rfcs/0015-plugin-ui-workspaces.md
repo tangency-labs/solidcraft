@@ -775,7 +775,7 @@ A guided panel walks someone through a task beside the model: a lesson for a new
 own setup steps, a checklist that waits for the user to do each step and then moves on. It is a
 docked panel plugin (section 1, amendment 2) that reads the design and the view, points at what to
 do next, and reacts when the user has done it. Most of that works today. This amendment lists only
-what such a plugin still can't do, as eleven separate additive capabilities. Each follows amendment
+what such a plugin still can't do, as fourteen separate additive capabilities. Each follows amendment
 1's [rules for every new capability](#rules-for-every-new-capability): nothing that loads today
 changes, a host without the capability refuses it with the existing message, and each one is shown
 on the install confirmation.
@@ -891,6 +891,30 @@ Two notes:
   shows it needs more, with its measured sizes in that PR.
 
 `storage@0.1` (data inside one design) remains the fallback for hosts without `user-storage`.
+
+### 4l. A file for one run, and folder grants after install
+
+A plugin's folders are granted at install, and Preferences › Plugins has no way to grant one later.
+A missing grant fails the whole run with a host error the plugin can't catch. Two changes:
+- An entry can ask the host for a save or open dialog for one run. The person picks the file, the
+  plugin gets that one file for that run, and nothing is kept.
+- Each plugin's card can add, change, or remove its folder grants, as the install confirmation does.
+
+[#25116](https://github.com/tangency-labs/solidcraft/pull/25116) already gives a panel a file control
+that grants read access to one chosen file. This builds on it for command entries and save dialogs,
+and doesn't change it.
+
+### 4m. A panel's first data
+
+A panel's data is empty until one of its entries runs, so a freshly opened panel says "No rows
+yet". Proposed: a panel may name a read-only `on_show` entry, which the host runs when the panel is
+first shown, as a workspace's on-enter does, under the same listener rules.
+
+### 4n. What this plugin was granted
+
+A plugin can't tell whether an optional grant (a folder, the clock) was approved, so it can't grey
+out a button that would fail. Proposed: a read-only call that lists this plugin's own granted
+permissions and folder names (names only, never paths), and its granted optional capabilities.
 
 ### Open work this leans on
 
