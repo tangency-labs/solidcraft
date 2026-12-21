@@ -621,7 +621,7 @@ fn fitted_pieces(
             sharpest = (k + 1, cos);
         }
     }
-    let at = sharpest.0.clamp(2, uv.len() - 3);
+    let at = sharpest.0.min(uv.len().checked_sub(3)?).max(2);
     let mut out = fitted_pieces(t, uv.get(..=at)?, tolerance, splits - 1)?;
     out.extend(fitted_pieces(t, uv.get(at..)?, tolerance, splits - 1)?);
     Some(out)
@@ -752,7 +752,7 @@ fn seeds(uv: &[[f64; 2]]) -> Vec<[f64; 2]> {
         return uv.to_vec();
     }
     (0..SEEDS)
-        .filter_map(|k| uv.get(k * (n - 1) / (SEEDS - 1)).copied())
+        .filter_map(|k| uv.get((k * (n - 1)).checked_div(SEEDS - 1)?).copied())
         .collect()
 }
 
@@ -808,7 +808,7 @@ fn fitted(t: &Traceable<'_>, chain: Vec<[f64; 2]>, tolerance: f64) -> Option<Fit
         let pts: Vec<V> = uv.iter().map(|q| t.point(*q)).collect::<Option<_>>()?;
         let (knots, ctrl) = fit(&pts)?;
         let params = parameters(&pts)?;
-        let mut refined = Vec::with_capacity(2 * uv.len());
+        let mut refined = Vec::new();
         let mut added: Vec<usize> = Vec::new();
         let mut worst = 0.0f64;
         let full = dirty.is_none();
