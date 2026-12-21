@@ -175,8 +175,8 @@ pub struct Comparison {
     pub only_in_b: SideTotal,
     /// Regions beyond `max_regions`, counted but not measured.
     pub unlisted_regions: usize,
-    /// What makes the comparison less certain: a body with faces that don't mesh (the comparison
-    /// reads its surface without them), a cut that couldn't be made or was stopped (after 30 s or
+    /// What makes the comparison less certain: a body with faces that couldn't be read (the
+    /// comparison reads its surface without them), a cut that couldn't be made or was stopped (after 30 s or
     /// at its work budget), a body that encloses no volume.
     pub warnings: Vec<String>,
     /// How the surfaces were sampled.
@@ -248,8 +248,8 @@ pub struct Region {
     /// that lie there, or estimated by sampling (`measured_by: "sampled"`) if that cut failed,
     /// ran past its work budget, or timed out; `null` when it isn't measured.
     pub volume_mm3: Option<f64>,
-    /// `boolean` when measured on the cut, `sampled` when estimated from mesh line sampling after
-    /// a cut failure/limit, else `not measured`.
+    /// `boolean` when measured on the cut, `sampled` when estimated along lines through the
+    /// region after a cut failure/limit, else `not measured`.
     pub measured_by: MeasuredBy,
     /// Why it isn't measured (the cut was cancelled or wasn't asked for; a body encloses no volume;
     /// no piece fell here; or sampling found no volume after a cut failure); `null` when it is.
@@ -321,8 +321,8 @@ pub struct SideTotal {
 pub struct Sampling {
     /// The sample spacing used (mm).
     pub spacing_mm: f64,
-    /// How closely the meshes follow the surfaces (mm): a quarter of the tolerance.
-    pub chord_mm: f64,
-    pub triangles_a: usize,
-    pub triangles_b: usize,
+    /// How many points of each surface were read: of a B-rep's exact faces, or of a mesh body's
+    /// own triangles.
+    pub points_a: usize,
+    pub points_b: usize,
 }

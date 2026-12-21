@@ -522,7 +522,7 @@ fn a_cancelled_cut_does_not_fall_back_to_sampled() {
     assert_eq!(c.regions.len(), 2, "{:?}", c.regions);
     let stop = solidcraft_kernel::Stop::new();
     stop.stop();
-    let (measures, notes) = stop.within(|| super::exact_regions(&a.body, &b.body, &c, c.spacing.max(0.01)));
+    let (measures, notes) = stop.within(|| super::exact_regions(&a.body, &b.body, &c, c.spacing.max(0.01), &|_| None));
     assert_eq!(measures.len(), 2);
     assert!(measures.iter().all(|m| matches!(m, super::RegionMeasure::Unmeasured)), "{measures:?}");
     assert_eq!(notes.iter().filter(|n| n.contains("was cancelled: its regions' volumes are not measured")).count(), 2, "{notes:?}");
@@ -574,40 +574,29 @@ fn a_rod_and_its_copy_turned_about_its_own_axis_are_identical() {
     assert!(f(&r["difference"]["volume_mm3"]).abs() <= 1e-9 * std::f64::consts::PI * 0.25 * 5000.0, "{}", r["difference"]);
 }
 
-/// A body whose comparison mesh leaves faces out (as a mesher that cannot mesh them does) is
-/// read without them: a warning names it and how many faces, in words for one. The two boxes'
-/// meshes, made as `inspect.compare` makes them, hold all six faces each and give no warning;
-/// with the top of `A` and the top and an end of `A (2)` taken out, each box gets its own count.
+/// A body some faces of which the comparison could not read (the kernel could not open, cut or
+/// evaluate them) is read without them: a warning names it and how many faces, in words for one.
+/// The two boxes' faces are all read, at 0.5 mm: each face a × b in ⌈a / 0.5⌉ × ⌈b / 0.5⌉
+/// pieces, the 40, 30 and 10 mm sides in 80, 60 and 20 (one more each where the side's length on
+/// the surface rounds up), so 2 (80·60 + 80·20 + 60·20) = 15 200 to 2 (81·61 + 81·21 + 61·21) =
+/// 15 846 points of each box, and no warning.
 #[test]
-fn faces_the_comparison_mesh_leaves_out_make_a_warning() {
-    let s = two_boxes();
-    let st = s.model.state();
-    let (Some(a), Some(b)) = (st.body("A"), st.body("A (2)")) else { panic!("the boxes are missing") };
-    let chord = solidcraft_kernel::MeshTolerance::chord(0.0025);
-    let (Ok(mesh_a), Ok(mesh_b)) = (a.body.mesh(&chord), b.body.mesh(&chord)) else { panic!("the boxes do not mesh") };
-    assert_eq!((a.body.face_count(), b.body.face_count()), (6, 6));
-    assert!(super::warnings([("A", a, &mesh_a), ("A (2)", b, &mesh_b)]).is_empty());
-    let face_at = |body: &solidcraft_doc::ModelBody, at: [f64; 3]| match body.body.face_at_point(cad_values::Vec3::new(at[0], at[1], at[2])) {
-        Ok(Some(f)) => u32::try_from(f).unwrap_or(u32::MAX),
-        other => panic!("no face of {} at {at:?}: {other:?}", body.name),
-    };
-    let without = |mesh: &solidcraft_geom::Mesh, faces: &[u32]| {
-        let mut kept = mesh.clone();
-        let _ = kept.remap_faces(|f| Ok::<_, ()>((!faces.contains(&f)).then_some(f)));
-        kept
-    };
-    let top = [20.0, 15.0, 10.0];
-    let end = [40.0, 15.0, 5.0];
-    let a_left = without(&mesh_a, &[face_at(a, top)]);
-    let b_left = without(&mesh_b, &[face_at(b, top), face_at(b, end)]);
+fn faces_the_comparison_could_not_read_make_a_warning() {
+    let mut s = two_boxes();
+    let r = run(&mut s, "inspect.compare", json!({"a": "A", "b": "A (2)"}));
+    assert_eq!(r["warnings"], json!([]), "{r}");
+    let points = (r["sampling"]["points_a"].as_i64(), r["sampling"]["points_b"].as_i64());
+    assert!(points.0 == points.1 && points.0.is_some_and(|n| (15_200..=15_846).contains(&n)), "{r}");
+    assert_eq!(f(&r["sampling"]["spacing_mm"]), 0.5, "{r}");
+    assert!(super::warnings([("A", 0), ("A (2)", 0)]).is_empty());
     assert_eq!(
-        super::warnings([("A", a, &a_left), ("A (2)", b, &b_left)]),
+        super::warnings([("A", 1), ("A (2)", 2)]),
         [
-            "`A`: one of its faces does not mesh, so the comparison reads its surface without them and the regions near them are unreliable",
-            "`A (2)`: 2 of its faces do not mesh, so the comparison reads its surface without them and the regions near them are unreliable",
+            "`A`: one of its faces could not be read, so the comparison reads its surface without them and the regions near them are unreliable",
+            "`A (2)`: 2 of its faces could not be read, so the comparison reads its surface without them and the regions near them are unreliable",
         ]
     );
-    assert_eq!(super::warnings([("A", a, &mesh_a), ("A (2)", b, &b_left)]).len(), 1);
+    assert_eq!(super::warnings([("A", 0), ("A (2)", 3)]).len(), 1);
 }
 
 #[test]
