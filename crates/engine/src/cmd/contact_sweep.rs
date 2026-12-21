@@ -124,18 +124,25 @@ type Outlines = Arc<OnceLock<Vec<Outline>>>;
 /// Bodies [`ContactMeshes`] keeps; it starts over when full.
 const MAX_CACHED_MESHES: usize = 4 * MAX_BODIES;
 
-/// A body's contact mesh, what is measured on it, and its outlines, made once per body content.
+/// A body's contact mesh, what is measured on it, its exact box and its outlines, made once per body
+/// content.
 #[derive(Clone)]
 pub(crate) struct ContactMesh {
     mesh: Arc<Mesh>,
     chord: f64,
     /// Its thinnest width across its facet directions (the sweep's step is a quarter of it).
     thickness: f64,
+    /// Its exact box in its own frame. Each drive of a drag asked every body for it again.
+    exact_box: Aabb3,
     outlines: Outlines,
 }
 
 /// Contact meshes by the body's geometry ([`solidcraft_doc::ModelBody::geometry_key`]), shared
 /// by a session and its scratch copies: driving a joint again meshes no body that did not change.
+/// Everything in an entry is in the body's own frame and read from its geometry alone, which the key
+/// stands for: where the body is placed, which contact sets it is in, and whether they are on, play no
+/// part. A body whose geometry changes has another key and is read anew; one without a key is read on
+/// every drive.
 #[derive(Default)]
 pub(crate) struct ContactMeshes(HashMap<u64, ContactMesh>);
 
@@ -300,7 +307,8 @@ fn contact_mesh(body: &solidcraft_doc::ModelBody, setup: BodySetup, place: &dyn 
     let faces = body.body.face_count();
     let flat = faces <= 1024 && (0..faces).all(|i| body.body.face_plane(i).is_some());
     let chord = if flat { 0.0 } else { tolerance };
-    Ok(ContactMesh { mesh: Arc::new(mesh), chord, thickness, outlines: Outlines::default() })
+    let exact_box = body.body.exact_bounds()?;
+    Ok(ContactMesh { mesh: Arc::new(mesh), chord, thickness, exact_box, outlines: Outlines::default() })
 }
 
 /// Most steps a joint drive takes closing in on a contact. Each moves the pair by up to half its
@@ -545,7 +553,7 @@ fn bodies_under(s: &Session, members: &BTreeSet<u64>, step: &mut f64, setup: Bod
         return Err(setup.too_many_bodies(total_bodies, counts));
     }
     let mut bodies = Vec::with_capacity(total_bodies);
-    let mut meshes: HashMap<String, (Arc<Mesh>, f64, Outlines)> = HashMap::new();
+    let mut meshes: HashMap<String, (Arc<Mesh>, f64, Outlines, Aabb3)> = HashMap::new();
     for (component, path) in kept_placements {
         let Some(component_bodies) = bodies_by_component.get(&component) else {
             continue;
@@ -554,7 +562,7 @@ fn bodies_under(s: &Session, members: &BTreeSet<u64>, step: &mut f64, setup: Bod
             if body.body.is_mesh() {
                 return Err(setup.mesh_refused(&body.name));
             }
-            let (mesh, chord, outlines) = if let Some(cached) = meshes.get(&body.name) {
+            let (mesh, chord, outlines, exact_box) = if let Some(cached) = meshes.get(&body.name) {
                 cached.clone()
             } else {
                 let key = body.geometry_key();
@@ -577,7 +585,7 @@ fn bodies_under(s: &Session, members: &BTreeSet<u64>, step: &mut f64, setup: Bod
                     }
                 };
                 *step = step.min(made.thickness * 0.25);
-                let made = (made.mesh, made.chord, made.outlines);
+                let made = (made.mesh, made.chord, made.outlines, made.exact_box);
                 meshes.insert(body.name.clone(), made.clone());
                 made
             };
@@ -586,7 +594,7 @@ fn bodies_under(s: &Session, members: &BTreeSet<u64>, step: &mut f64, setup: Bod
                 path: path.clone(),
                 offset: s.doc.model_body_offset(body).copied().unwrap_or(IDENTITY),
                 body: body.body.clone(),
-                exact_box: body.body.exact_bounds()?,
+                exact_box,
                 mesh,
                 size: body.body.size(),
                 chord,

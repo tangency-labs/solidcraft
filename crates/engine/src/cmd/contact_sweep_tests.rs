@@ -366,6 +366,37 @@ fn contact_meshes_are_made_once_per_body() {
     assert!(changed.iter().map(|m| m.bounds().max.z).fold(0.0, f64::max) > 11.0, "the joined box is in the contact mesh");
 }
 
+/// A body's exact box is kept with its contact mesh across drives: made again from what was kept, each
+/// body's box is its solid's own, to the bit; a part moved keeps its box, and a part that grew between
+/// two drives is boxed as it is now, and a block slid toward it stops on it.
+#[test]
+fn a_kept_exact_box_is_the_bodys_own_and_follows_a_change() {
+    let mut s = Session::default();
+    part(&mut s, "Base", &[block([0.0, 0.0, 0.0], [10.0, 10.0, 10.0], "new")]);
+    part(&mut s, "Block", &[block([20.0, 0.0, 0.0], [30.0, 10.0, 10.0], "new")]);
+    jointed(&mut s, "slider", [1.0, 0.0, 0.0], "Base", "Block");
+    let bits = |b: &Aabb3| [b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z].map(f64::to_bits);
+    let boxes = |s: &Session| -> Vec<[u64; 6]> {
+        let g = super::ContactGeometry::new(s).unwrap();
+        for b in &g.bodies {
+            assert_eq!(bits(&b.exact_box), bits(&b.body.exact_bounds().unwrap()), "{}", b.name);
+        }
+        g.bodies.iter().map(|b| bits(&b.exact_box)).collect()
+    };
+    let first = boxes(&s);
+    let (value, stopped) = drive(&mut s, json!(-30));
+    assert!(stopped && (value + 10.0).abs() < 2e-3, "{value}");
+    assert_eq!(boxes(&s), first, "moved, not changed");
+    assert!(!drive(&mut s, json!(0)).1);
+    run(&mut s, "component.activate", json!({"component": "Base"}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 10, "height": 10, "corner": [10, 0, 0], "operation": "join"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let grown = boxes(&s);
+    assert!(grown.iter().any(|b| (f64::from_bits(b[3]) - 14.0).abs() < 1e-6) && grown != first, "{grown:?}");
+    let (value, stopped) = drive(&mut s, json!(-30));
+    assert!(stopped && (value + 6.0).abs() < 2e-3, "stopped on the grown part: {value}");
+}
+
 /// A linkage of four parts in one contact set: making its contact geometry reads each occurrence of
 /// the design once to find the parts placed in each component, not once for each placement the walk
 /// down the design passes.
