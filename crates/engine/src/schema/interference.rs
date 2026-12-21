@@ -63,6 +63,21 @@ pub struct InterferenceParams {
     /// `thread_engagements`. Default false: they are reported as any other pair.
     #[serde(default, deserialize_with = "super::clearance::ignore_thread_engagement_key")]
     pub ignore_thread_engagement: Option<bool>,
+    /// List only the largest this many overlaps in `interferences`, by volume, largest first (0: none
+    /// listed, for the totals alone). `count` still counts them all, and `total_volume_mm3` and
+    /// `omitted` say what the list leaves out. Default (or `null`): all of them, as before.
+    #[serde(default, deserialize_with = "list_limit")]
+    #[schemars(with = "Option<u64>")]
+    pub limit: Option<usize>,
+}
+
+/// `limit`: a whole number of 0 or more, or `null`, as the handler reads it (the check names the
+/// key).
+fn list_limit<'de, D: Deserializer<'de>>(d: D) -> Result<Option<usize>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        v => v.as_u64().and_then(|n| usize::try_from(n).ok()).map(Some).ok_or_else(|| D::Error::custom("must be a whole number of 0 or more")),
+    }
 }
 
 /// `budget_s`: seconds above 0, at most a day, or `null`, as the handler reads it (with
@@ -166,8 +181,16 @@ pub struct PlacedUnchecked {
 pub struct InterferenceResult {
     /// The pairs above the volume threshold, with the volume, its surface area, its box and its centre.
     pub interferences: Vec<PlacedOverlap>,
-    /// How many. Check `pairs_below_threshold` and `unchecked` even when this is zero.
+    /// How many. Check `pairs_below_threshold` and `unchecked` even when this is zero. All of them,
+    /// whatever `limit` lists.
     pub count: usize,
+    /// With `limit`: the volume all `count` overlaps share together (mm³). Absent without `limit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_volume_mm3: Option<f64>,
+    /// With `limit`: how many of the `count` overlaps `interferences` leaves out (the smaller
+    /// ones). Absent without `limit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub omitted: Option<usize>,
     /// The pairs of `interferences` that are a threaded part in a tapped hole of its own thread.
     /// Absent when there are none; left out of `interferences` and `count` with
     /// `ignore_thread_engagement`.
@@ -213,6 +236,10 @@ pub struct InterferenceResult {
     pub slowest: Vec<PairTime>,
     /// The time the whole call took, in ms.
     pub ms: f64,
+    /// Why nothing was compared, when the call's parameters make no pair of solid bodies (one body
+    /// in `bodies` and no `against`, or nothing for `against`). Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
