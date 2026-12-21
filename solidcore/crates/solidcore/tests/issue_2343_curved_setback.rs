@@ -25,7 +25,9 @@
     clippy::indexing_slicing
 )] // test helpers
 use solidcore::blend::blend_corner::BlendCornerEvent;
-use solidcore::blend::blend_refusal::{BlendRefusal, SetbackTooLongWhy, SetbackTooShortWhy};
+use solidcore::blend::blend_refusal::{
+    BlendRefusal, SetbackTooLongWhy, SetbackTooShortWhy, SetbackUncertifiedWhy,
+};
 use solidcore::blend::blend_setback::SpringCurve;
 use solidcore::blend::fillet_executive::session::FilletSession;
 use solidcore::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
@@ -58,7 +60,7 @@ use solidcore::topology::brep::p5::{stitch_and_orient, StitchAndOrientOptions};
 use solidcore::topology::brep::validation::{check_brep, CheckLevel};
 use solidcore::topology::face::p4 as face4;
 use solidcore::topology::{edge, EdgeId, FaceId, VertexId};
-use solidcore::{Brep, EntityRef, Kernel};
+use solidcore::{Brep, Kernel};
 use std::f64::consts::PI;
 
 /// Every fix.
@@ -889,9 +891,12 @@ fn unequal_rounds_are_refused_at_the_cylindrical_spring_trim_limit() {
     assert!(!rounded.ok);
     assert_eq!(rounded.fit, 0.0);
     assert_eq!(
-        rounded.refusal.map(|refusal| refusal.entity()),
-        Some(EntityRef::Vertex(v)),
-        "untyped: {}",
+        rounded.refusal,
+        Some(BlendRefusal::SetbackUncertified {
+            vertex: v,
+            why: SetbackUncertifiedWhy::SpringLeaves,
+        }),
+        "{}",
         rounded.reason
     );
     assert!(
@@ -2205,9 +2210,12 @@ fn a_bore_every_corner_piece_holds_is_refused_as_data() {
     assert!(!r.ok, "built over the bore");
     assert_eq!(r.fit, 0.0, "{}", r.reason);
     assert_eq!(
-        r.refusal.map(|refusal| refusal.entity()),
-        Some(EntityRef::Vertex(v)),
-        "untyped: {}",
+        r.refusal,
+        Some(BlendRefusal::SetbackUncertified {
+            vertex: v,
+            why: SetbackUncertifiedWhy::PieceHoldsEdge,
+        }),
+        "{}",
         r.reason
     );
 }
@@ -2399,9 +2407,12 @@ fn hip_roof_apex_is_refused(asked: Option<f64>) {
     assert!(!r.ok, "built");
     assert_eq!(r.fit, 0.0, "{}", r.reason);
     assert_eq!(
-        r.refusal.map(|refusal| refusal.entity()),
-        Some(EntityRef::Vertex(v)),
-        "untyped: {}",
+        r.refusal,
+        Some(BlendRefusal::SetbackUncertified {
+            vertex: v,
+            why: SetbackUncertifiedWhy::ConcaveFill,
+        }),
+        "{}",
         r.reason
     );
 }

@@ -29,7 +29,9 @@ use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
 use crate::topology::{edge, face, vertex, Brep, EdgeId, EdgeuseId, FaceId, VertexId};
 use crate::{EntityRef, Kernel, Result, SolidError};
 
-pub use crate::error::blend::{BlendRefusal, SetbackTooLongWhy, SetbackTooShortWhy};
+pub use crate::error::blend::{
+    BlendRefusal, SetbackTooLongWhy, SetbackTooShortWhy, SetbackUncertifiedWhy,
+};
 pub use crate::topology::edge::NotBlendable;
 
 const OP: &str = "blend::blend_refusal";

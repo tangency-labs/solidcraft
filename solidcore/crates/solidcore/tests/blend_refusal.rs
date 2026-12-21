@@ -27,7 +27,7 @@
 
 use solidcore::blend::blend_refusal::{
     chain_continuation, round_too_small, tangent_chain, BlendRefusal, NotBlendable,
-    SetbackTooLongWhy, SetbackTooShortWhy,
+    SetbackTooLongWhy, SetbackTooShortWhy, SetbackUncertifiedWhy,
 };
 use solidcore::blend::fillet_executive::api::fillet_edges;
 use solidcore::blend::fillet_executive::session::FilletSession;
@@ -45,7 +45,6 @@ use solidcore::primitive::api_primitives::{create_box, create_cylinder};
 use solidcore::query::api_queries::edge_closest_point;
 use solidcore::sweep::api_brep::create_linear_sweep;
 use solidcore::topology::{edge, Brep, EdgeId, VertexId};
-use solidcore::EntityRef;
 use std::f64::consts::PI;
 
 /// A point on the plate's R2 corner arc at x > 0.
@@ -569,12 +568,19 @@ fn a_box_corner_with_no_room_for_a_convex_fill_is_refused_at_its_vertex() {
     let err = result.unwrap_err();
     assert_eq!(err.sm_status(), Some(SM_ERR));
     assert_eq!(fit, 0.0);
-    match err {
-        SolidError::BlendRefused { refusal, .. } => {
-            assert_eq!(refusal.entity(), EntityRef::Vertex(v));
-        }
-        other => panic!("{other:?}"),
-    }
+    assert!(
+        matches!(
+            err,
+            SolidError::BlendRefused {
+                refusal: BlendRefusal::SetbackUncertified {
+                    vertex,
+                    why: SetbackUncertifiedWhy::ConvexFill,
+                },
+                ..
+            } if vertex == v
+        ),
+        "{err:?}"
+    );
 }
 
 /// Rounds of 3 at a box corner asked a setback of 3.5: the fill is convex only from 3.5595
@@ -587,12 +593,19 @@ fn a_setback_that_builds_only_past_its_edge_is_refused_at_its_vertex() {
     let err = result.unwrap_err();
     assert_eq!(err.sm_status(), Some(SM_ERR));
     assert_eq!(fit, 0.0);
-    match err {
-        SolidError::BlendRefused { refusal, .. } => {
-            assert_eq!(refusal.entity(), EntityRef::Vertex(v));
-        }
-        other => panic!("{other:?}"),
-    }
+    assert!(
+        matches!(
+            err,
+            SolidError::BlendRefused {
+                refusal: BlendRefusal::SetbackUncertified {
+                    vertex,
+                    why: SetbackUncertifiedWhy::PastRoom,
+                },
+                ..
+            } if vertex == v
+        ),
+        "{err:?}"
+    );
 }
 
 /// A setback asked with an ease past where a far corner cuts a round (#2835). The box's top

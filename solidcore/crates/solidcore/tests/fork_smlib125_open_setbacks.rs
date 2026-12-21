@@ -24,7 +24,7 @@
 )] // test helpers
 
 use solidcore::blend::blend_corner::BlendCornerEvent;
-use solidcore::blend::blend_refusal::BlendRefusal;
+use solidcore::blend::blend_refusal::{BlendRefusal, SetbackUncertifiedWhy};
 use solidcore::blend::fillet_executive::session::FilletSession;
 use solidcore::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
 use solidcore::boolean::api_brep::boolean_difference;
@@ -39,7 +39,7 @@ use solidcore::query::api_queries::{get_edges, get_faces};
 use solidcore::topology::brep::p2::is_manifold_solid;
 use solidcore::topology::brep::p5::{stitch_and_orient, StitchAndOrientOptions};
 use solidcore::topology::{edge, EdgeId, VertexId};
-use solidcore::{Brep, EntityRef, Kernel, SolidError};
+use solidcore::{Brep, Kernel, SolidError};
 
 /// Every fix.
 fn all_fixes() -> Kernel {
@@ -434,9 +434,12 @@ fn setback_beside_a_curved_face_is_the_setback_through_either_door() {
             r.comment
         );
         assert_eq!(
-            r.refusal.map(|refusal| refusal.entity()),
-            Some(EntityRef::Vertex(v)),
-            "{fill} {dist}: untyped"
+            r.refusal,
+            Some(BlendRefusal::SetbackUncertified {
+                vertex: v,
+                why: SetbackUncertifiedWhy::ConcaveFill,
+            }),
+            "{fill} {dist}"
         );
     }
 }
