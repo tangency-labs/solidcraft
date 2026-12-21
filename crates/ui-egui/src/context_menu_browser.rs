@@ -272,14 +272,16 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
         }
         "ui.moveOccurrence" => {
             if let Some(o) = id_of(p, "occurrence") {
-                if crate::joint_handles::begin(app, o) {
-                    return true;
-                }
-                // Move/Copy on the component: it moves by its placement, at the placement named.
                 let path: Vec<u64> =
                     p.get("path").and_then(Value::as_array).map(|p| p.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
                 let path = if path.last() == Some(&o) { path } else { crate::dialogs_move::first_path(app, o) };
-                crate::dialogs_move::open_on_occurrence(app, path, false);
+                let paths = crate::browser::selected_occurrence_paths(app, &path);
+                if paths.len() > 1 {
+                    crate::joint_handles::close(app);
+                } else if crate::joint_handles::begin(app, o) {
+                    return true;
+                }
+                crate::dialogs_move::open_on_occurrences(app, paths, false);
             }
         }
         "ui.canvasVisible" | "ui.canvasLocked" => {
