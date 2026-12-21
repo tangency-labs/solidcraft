@@ -219,20 +219,25 @@ pub enum SetbackTooLongWhy {
 #[non_exhaustive]
 pub enum SetbackUncertifiedWhy {
     /// Beside a curved face, the fill is not certified no more concave than its faces at the
-    /// corner's setbacks, nor at twice them, each held within its edge's room.
+    /// corner's setbacks, nor at the largest its growth tries: twice them, or less where the
+    /// rule's meet their edge's room or a larger one places no fill. Setbacks whose vertices
+    /// are not placed count as not certified.
     ConcaveFill,
-    /// Between planes, the G1 fill is not certified convex at the corner's setbacks, nor at
-    /// twice them, each of the rule's held within its edge's room.
+    /// Between planes, the G1 fill is not certified convex at the corner's setbacks, nor at the
+    /// largest its growth tries: twice them, or less where the rule's meet their edge's room.
+    /// Setbacks whose vertices are not placed count as not certified.
     ConvexFill,
-    /// The fill is certified at a larger setback than the one asked, which with its ease does
-    /// not fit on the corner's edges.
+    /// The fill is certified (between planes it may be the one on the corner's model rounds)
+    /// only at a larger setback than the one asked, which with its ease does not fit on the
+    /// corner's edges.
     PastRoom,
     /// Beside a curved face, the setbacks whose piece of each face is shown to hold no other
     /// edge or loop of it ([`SetbackTooLongWhy::PieceHoldsEdge`]) are none, or none at which
-    /// the fill is certified.
+    /// the fill is certified. Where none is, this is the test the corner's own setbacks fail.
     PieceHoldsEdge,
     /// Beside a curved face, the setbacks that are shown to keep every spring curve on its face
     /// ([`SetbackTooLongWhy::SpringLeaves`]) are none, or none at which the fill is certified.
+    /// Where none is, this is the test the corner's own setbacks fail.
     SpringLeaves,
 }
 
