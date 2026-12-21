@@ -1297,3 +1297,22 @@ fn balloon_edit_moves_tip_and_along_and_resets_to_edge() {
     run(&mut s, "edit.undo", json!({}));
     assert!(read(&mut s, &balloon_str)["record"].get("tip").is_none());
 }
+
+/// The pick is one quarter along an 80 mm edge. Translating its occurrence by 30 mm
+/// takes the tip to x = 50, even after the design is reopened.
+#[test]
+fn picked_balloon_follows_its_occurrence_through_reopen() {
+    let (mut s, view, [_, bracket]) = placed();
+    let drawing = s.drawing("test").unwrap().id;
+    let edge = json!({"point": [20, 0, 0], "path": [bracket]});
+    let added = run(&mut s, ADD, json!({"view": ids::encode(view), "edge": edge, "at": [60, 40], "at_edge": "picked"}));
+    ends_at(&added, [20.0, 0.0, 0.0]);
+    let id = added["balloon"].as_str().unwrap();
+    in_the_model(&mut s, "occurrence.move", json!({"occurrence": bracket, "space": "world", "translate": [30, 0, 0]}));
+    ends_at(&read(&mut s, id), [50.0, 0.0, 0.0]);
+    let mut opened = crate::drawing_scene::tests::reopened(&mut s, drawing, "picked-balloon.solidcraft");
+    let again = read(&mut opened, id);
+    assert_eq!(again["record"], added["record"]);
+    assert_eq!(again["occurrence"], json!([bracket]));
+    ends_at(&again, [50.0, 0.0, 0.0]);
+}
