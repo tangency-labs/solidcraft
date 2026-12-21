@@ -2002,6 +2002,8 @@ impl SolveApp {
         let target = renderer.target();
         documents::forget_view_uploads(self);
         self.view_windows.forget_uploads();
+        // A preview whose scenes the old renderer took is computed again for the new one.
+        self.preview.layer_not_drawn();
         let stats = solidcraft_viewport_egui::upgrade(rs, renderer);
         if let Some(gpu) = self.viewport.gpu.as_mut() {
             gpu.oit = target.oit;
