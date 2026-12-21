@@ -1433,6 +1433,15 @@ impl FilletSession<'_> {
         angle: f64,
         along: &[crate::topology::FaceId],
     ) -> Result<Vec<(crate::topology::FaceId, f64, f64)>> {
+        // Preparation appends members reached across seam vertices. Its returned
+        // offsets include them, so measure that same ordered list: the input
+        // tangent chain alone can omit a whole planar wall at a seam.
+        let (members, _, supports_along) = self.chamfers_run_on(
+            k,
+            edges,
+            &[ChamferSize::DistanceAngle { distance, angle }],
+            along,
+        )?;
         let offsets = self.prepare_chamfers_along(
             k,
             edges,
@@ -1440,25 +1449,26 @@ impl FilletSession<'_> {
             along,
         )?;
         let mut supports = Vec::new();
-        for &id in edges {
+        for &id in &members {
             supports.extend(edge::faces(self.objects.target, id, None)?);
         }
         let mut out = Vec::new();
-        for ((&id, &first), &[r0, r1]) in edges.iter().zip(along).zip(&offsets) {
+        for ((&id, &support), &[r0, r1]) in members.iter().zip(&supports_along).zip(&offsets) {
             let u0 = self.blendable_edgeuse(k, id)?;
             let b = &mut *self.objects.target;
-            let u1 =
-                eu1::radial(b, u0)?.ok_or_else(|| defect(OP_ALONG, RADIAL_OF_BLENDABLE))?;
+            let u1 = eu1::radial(b, u0)?.ok_or_else(|| defect(OP_ALONG, RADIAL_OF_BLENDABLE))?;
             if !on_plane(b, u0)? || !on_plane(b, u1)? {
                 continue;
             }
-            let f0 =
-                eu1::face(b, u0)?.ok_or_else(|| defect(OP_ALONG, RADIAL_OF_BLENDABLE))?;
-            let f1 =
-                eu1::face(b, u1)?.ok_or_else(|| defect(OP_ALONG, RADIAL_OF_BLENDABLE))?;
+            let f0 = eu1::face(b, u0)?.ok_or_else(|| defect(OP_ALONG, RADIAL_OF_BLENDABLE))?;
+            let f1 = eu1::face(b, u1)?.ok_or_else(|| defect(OP_ALONG, RADIAL_OF_BLENDABLE))?;
             let t = b.edge(id)?.interval.evaluate(0.5);
             let w = wedge_at(k, b, u0, u1, t)?;
-            let (r_first, r_other) = if first == f0 { (r0, r1) } else { (r1, r0) };
+            let second = match support {
+                Along::Face(face) => face != f0,
+                Along::Support { second } => second,
+            };
+            let (r_first, r_other) = if second { (r1, r0) } else { (r0, r1) };
             // Name the individual wall, rather than the common reference face,
             // including when the user flips which support owns the first size.
             let count = |face| supports.iter().filter(|&&f| f == face).count();

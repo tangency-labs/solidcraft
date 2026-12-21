@@ -8768,14 +8768,27 @@ pub fn chamfer_planar_dimensions(
         };
         let mut leans = Vec::new();
         for &e in &picked {
-            leans.push(faces_along(k, b, e, Vec3::new(facing[0], facing[1], facing[2]))?);
+            leans.push(faces_along(
+                k,
+                b,
+                e,
+                Vec3::new(facing[0], facing[1], facing[2]),
+            )?);
         }
         let along = sides_kept_along_chains_tied(k, b, &picked, &leans)?.0;
         let mut session = FilletSession::new(k, b)?;
         let dimensions = session.chamfer_planar_dimensions(k, &picked, distance, angle, &along)?;
-        Ok(dimensions.into_iter().map(|(f, d, a)| {
-            mapped.faces.iter().position(|&g| g == f).map(|i| (i, d, a)).ok_or(Error::Exception)
-        }).collect())
+        Ok(dimensions
+            .into_iter()
+            .map(|(f, d, a)| {
+                mapped
+                    .faces
+                    .iter()
+                    .position(|&g| g == f)
+                    .map(|i| (i, d, a))
+                    .ok_or(Error::Exception)
+            })
+            .collect())
     })?
 }
 

@@ -1210,10 +1210,7 @@ fn distance_angle_chamfer_builds_around_a_slanted_rounded_pocket_mouth() {
             let text = format!("{value:.6}");
             text.trim_end_matches('0').trim_end_matches('.').to_owned()
         };
-        for (name, factor, degrees) in [
-            (&wall_names[0], 0.504041439_f64, 26.749997_f64),
-            (&wall_names[1], 1.983963863_f64, 63.250003_f64),
-        ] {
+        for (name, factor, degrees) in [(&wall_names[0], 0.504041439_f64, 26.749997_f64), (&wall_names[1], 1.983963863_f64, 63.250003_f64)] {
             let setback = formatted(distance * factor);
             let angle = formatted(degrees);
             let member = warning.split("; Shared reference section:").find(|part| part.contains(&format!("wall `{name}`"))).expect(warning);
@@ -1276,9 +1273,8 @@ fn distance_angle_chamfer_builds_around_a_slanted_rounded_pocket_mouth() {
                 let top = Vec3::new(0.0, edge_y + sign * setback, 0.0);
                 let wall = Vec3::new(0.0, edge_y + b * setback, c * setback);
                 let middle = Vec3::new(0.0, (top.y + wall.y) / 2.0, wall.z / 2.0);
-                let face = (0..query.face_count())
-                    .find(|&f| query.face_contains(f, middle, tolerance))
-                    .expect("chamfer face at the slanted wall's section");
+                let face =
+                    (0..query.face_count()).find(|&f| query.face_contains(f, middle, tolerance)).expect("chamfer face at the slanted wall's section");
                 for rail in [top, wall] {
                     assert!(query.face_contains(face, rail, tolerance));
                     assert!(query.faces_at(rail, tolerance).iter().any(|&(_, f)| f != face));
