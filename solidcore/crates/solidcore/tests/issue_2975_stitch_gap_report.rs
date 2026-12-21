@@ -840,7 +840,7 @@ fn lifted_sheets_beside(
     let surface = b.face(b.face_list()[0]).unwrap().surface.as_ref().unwrap();
     let shared_start = surface.evaluate_point(k, Point2::new(1.0, 0.0)).unwrap();
     let shared_end = surface.evaluate_point(k, Point2::new(1.0, 1.0)).unwrap();
-    let mut lifted = Vec::new();
+    let mut lifted = 0;
     for e in b.edge_list().to_vec() {
         let data = b.edge_mut(e).unwrap();
         data.tolerance = edge_zone;
@@ -851,19 +851,10 @@ fn lifted_sheets_beside(
             || (a.distance(shared_end) < 1e-12 && z.distance(shared_start) < 1e-12)
         {
             curve.transform(k, &translation, None).unwrap();
-            lifted.push(e);
+            lifted += 1;
         }
     }
-    assert_eq!(lifted.len(), 2);
-    // The faces keep their natural sides as UV trims, which stay on the plane under the
-    // lifted curve. The bare stitch covers only trimless faces (`cover_joined_faces`);
-    // given trims are covered by `stitch_and_orient`'s `cover_joined_trims`. Drop the
-    // lifted edges' trims so this tests the bare stitch's rule, as before the trims.
-    for &e in &lifted {
-        for eu in solidcore::topology::edge::edgeuses(&b, e, None, None).unwrap() {
-            b.edgeuse_mut(eu).unwrap().uv_trim_curve = None;
-        }
-    }
+    assert_eq!(lifted, 2);
     // The fixture edits the stored geometry directly, so clear any gaps the
     // face constructor measured before that edit.
     for eu in b.edgeuses().iter().map(|(id, _)| id).collect::<Vec<_>>() {
