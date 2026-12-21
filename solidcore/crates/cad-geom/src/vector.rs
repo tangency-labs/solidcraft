@@ -481,6 +481,60 @@ pub fn arc_reach_along(
     reach_along(&points, direction)
 }
 
+/// How far along the line through `from` in the unit direction `axis` lies its point nearest the
+/// ray from `origin` in `direction` (any length): what a handle dragged along `axis` follows the
+/// pointer by. `None` when the line runs along the ray (the sine squared of the angle between
+/// them at most 1e-6), when `direction` is zero, or when an input is not finite.
+#[must_use]
+pub fn line_parameter_nearest_ray(
+    from: [f64; 3],
+    axis: [f64; 3],
+    origin: [f64; 3],
+    direction: [f64; 3],
+) -> Option<f64> {
+    let d = unit(direction)?;
+    let b = dot(axis, d);
+    let square = 1.0 - b * b;
+    if square.is_nan() || square <= 1e-6 {
+        return None;
+    }
+    let w = sub(from, origin);
+    let s = (b * dot(d, w) - dot(axis, w)) / square;
+    s.is_finite().then_some(s)
+}
+
+#[cfg(test)]
+mod line_ray_tests {
+    use super::line_parameter_nearest_ray;
+
+    /// The x line at height 5 and a ray along y through x = 3 come nearest at x = 3, whatever
+    /// the ray's length; a ray along the line, or with no direction, gives none.
+    #[test]
+    fn a_line_comes_nearest_a_crossing_ray_where_the_ray_passes_and_not_along_it() {
+        let (from, x) = ([0.0, 0.0, 5.0], [1.0, 0.0, 0.0]);
+        assert_eq!(
+            line_parameter_nearest_ray(from, x, [3.0, -10.0, 0.0], [0.0, 1.0, 0.0]),
+            Some(3.0)
+        );
+        assert_eq!(
+            line_parameter_nearest_ray(from, x, [3.0, -10.0, 0.0], [0.0, 4.0, 0.0]),
+            Some(3.0)
+        );
+        assert_eq!(
+            line_parameter_nearest_ray(from, x, [3.0, -10.0, 0.0], [-2.0, 0.0, 0.0]),
+            None
+        );
+        assert_eq!(
+            line_parameter_nearest_ray(from, x, [3.0, -10.0, 0.0], [0.0, 0.0, 0.0]),
+            None
+        );
+        assert_eq!(
+            line_parameter_nearest_ray(from, x, [f64::NAN, 0.0, 0.0], [0.0, 1.0, 0.0]),
+            None
+        );
+    }
+}
+
 #[cfg(test)]
 mod select_tests {
     use super::{Reach, arc_reach_along, direction_between, reach_along};

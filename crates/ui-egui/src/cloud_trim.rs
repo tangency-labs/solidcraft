@@ -98,15 +98,7 @@ pub(crate) fn over(app: &SolveApp, proj: &Proj, pos: Pos2) -> bool {
 /// nearest the pointer's ray at `pos`; `None` when the line runs along the view.
 fn along(proj: &Proj, pos: Pos2, from: Vec3, axis: Vec3) -> Option<f64> {
     let (o, d) = proj.ray(pos);
-    let d = d.normalized()?;
-    let b = axis.dot(d);
-    let square = 1.0 - b * b;
-    if square.is_nan() || square <= 1e-6 {
-        return None;
-    }
-    let w = from - o;
-    let s = (b * d.dot(w) - axis.dot(w)) / square;
-    s.is_finite().then_some(s)
+    cad_geom::vector::line_parameter_nearest_ray(from.into(), axis.into(), o.into(), d.into())
 }
 
 /// A drag starting on a handle (true: the handles took it).
