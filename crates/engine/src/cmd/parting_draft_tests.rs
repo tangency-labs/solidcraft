@@ -1818,3 +1818,26 @@ fn a_body_whose_only_side_is_freeform_is_judged_not_refused_up_front() {
     let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 2})).expect_err("refused").to_string();
     assert!(e.contains("undercut") && !e.contains("drafted before"), "{e}");
 }
+
+/// #35612 (QA, 12-21): a tube (r 5) swept along a gentle S in the XY plane, parted through its
+/// centre plane. Its side is one long swept net, past the work bound of the kernel's range of its
+/// normals, so it had no range and was refused as one that "can't be checked". The kernel's
+/// answer about its normals has its own bound and proves it: nowhere leaning back, and 0° on the
+/// parting line, so it is a freeform face with less than the draft angle, as a loft cut through
+/// its middle is (natural draft isn't recognised on freeform faces yet).
+#[test]
+fn a_swept_tube_parted_through_its_middle_is_judged_not_unchecked() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    let path = run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [10, 0], [40, 6], [70, -6], [100, 0], [110, 0]]}))["curves"][0]
+        .as_str()
+        .expect("the path")
+        .to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Profile"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.sweep", json!({"sketch": "Profile", "path_sketch": "Path", "path": [path], "body_name": "B", "name": "Sweep"}));
+    let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": "3 deg"})).expect_err("refused").to_string();
+    assert!(e.contains("freeform face") && e.contains("Sweep") && !e.contains("can't be checked") && !e.contains("undercut"), "{e}");
+}

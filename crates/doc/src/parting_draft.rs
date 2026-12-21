@@ -172,9 +172,11 @@ fn rides_drafted_planes(facts: &[FaceFacts], i: usize, angle: f64, hi: Option<f6
 /// What the kernel proves (`kernel::normals_past`) about the freeform faces of one side `body`
 /// (`facts`, its faces' facts against `pull`) whose proved range of normals can't settle their
 /// draft at `angle`: not kept (`kept`), a spline caught by nothing, with a range that doesn't
-/// show the angle everywhere. Those whose range reaches past the undercut threshold are asked
-/// whether a point of them leans back past it; the rest of them, whether a point has less than
-/// the angle. By face; `None` for a face not asked about (and an empty list when none is).
+/// show the angle everywhere or no range at all (a long swept net past the range's own work
+/// bound: the tube of #35612's QA). Those whose range reaches past the undercut threshold, or
+/// that have none, are asked whether a point of them leans back past it; the rest of them,
+/// whether a point has less than the angle. By face; `None` for a face not asked about (and an
+/// empty list when none is).
 ///
 /// # Errors
 /// The kernel's, as [`kernel::normals_past`] gives them (a cancel among them).
@@ -189,7 +191,9 @@ fn freeform_proofs(body: &kernel::Body, facts: &[FaceFacts], pull: &Pull, angle:
                 && matches!(f.lie, Lie::RoundAcross | Lie::Other)
                 && f.shape == Shape::Other
                 && f.catch == Catch::Free
-                && hi(i).is_some_and(|hi| !has_angle(hi, angle))
+                // no range at all is asked too: the range has its own work bound, which a long
+                // swept net passes (a tube along a curve), where the kernel's answer has its own
+                && hi(i).is_none_or(|hi| !has_angle(hi, angle))
         })
         .map(|(i, _)| i)
         .collect();
@@ -197,7 +201,7 @@ fn freeform_proofs(body: &kernel::Body, facts: &[FaceFacts], pull: &Pull, angle:
         return Ok(Vec::new());
     }
     let mut proved: Vec<Option<Proved>> = vec![None; facts.len()];
-    let back: Vec<usize> = asked.iter().copied().filter(|&i| hi(i).is_some_and(|hi| hi > FRAC_PI_2 + UNDERCUT_SLACK)).collect();
+    let back: Vec<usize> = asked.iter().copied().filter(|&i| hi(i).is_none_or(|hi| hi > FRAC_PI_2 + UNDERCUT_SLACK)).collect();
     let mut leaning = BTreeSet::new();
     if !back.is_empty() {
         let found = kernel::normals_past(body, &back, pull, FRAC_PI_2 + UNDERCUT_SLACK)?;
