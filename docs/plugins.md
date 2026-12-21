@@ -1671,6 +1671,8 @@ A row is a set of cells under the bound path: `/tree/<key>/label` (or `name`) is
 numeric keys first and in number order, then the others as text, so give the rows keys that sort in tree order
 (`0`, `1`, `2`, … or zero-padded). The host keeps which rows are folded and which one is selected across
 `set-data`. A press on a row selects it and calls `on_select` with `row` set to its key, as for lists and tables.
+A tree's pick goes only to its own `on_select`: a button's `row` stays the selection of the table or item list picked in last.
+A row that leaves the data is no longer selected.
 
 The phase 2 host draws groups, tabs, splits, forms, buttons, toolbars, lists, tables, trees, text,
 progress and empty states. Charts and newer widget versions show a placeholder.

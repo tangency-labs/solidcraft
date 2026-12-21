@@ -482,7 +482,7 @@ struct TextDraft {
     submitted: Option<String>,
 }
 
-fn panel_selection_id(panel: &PanelSnapshot) -> egui::Id {
+pub(super) fn panel_selection_id(panel: &PanelSnapshot) -> egui::Id {
     egui::Id::unique((&panel.plugin, &panel.panel.id, "active-selection"))
 }
 
@@ -851,16 +851,24 @@ fn table(ui: &mut egui::Ui, panel: &PanelSnapshot, spec: &model::TableSpec, acti
 /// panel's `on_select` the row's key.
 fn item_tree(ui: &mut egui::Ui, panel: &PanelSnapshot, spec: &model::TreeSpec, actions: &mut Actions) {
     let rows = panel.data.rows(&spec.bind);
-    if rows.is_empty() {
-        ui.label(tr!("ui.plugin_panel_empty"));
-        return;
-    }
     let folds_id = ui.scope_id().with("plugin-tree-folds");
     let selected_id = ui.scope_id().with("plugin-tree-selection");
     let mut folds = ui.ctx().data_mut(|data| data.get_temp::<BTreeMap<String, bool>>(folds_id).unwrap_or_default());
     let mut selected = ui.ctx().data_mut(|data| data.get_temp::<String>(selected_id));
+    // A row that left the data cannot stay selected, and folds of rows that left the data are dropped, so the map
+    // cannot grow without a limit. Both are also done for empty data.
+    let present: std::collections::BTreeSet<&str> = rows.iter().map(|(key, _)| key.as_str()).collect();
+    folds.retain(|key, _| present.contains(key.as_str()));
+    if selected.as_deref().is_some_and(|key| !present.contains(key)) {
+        selected = None;
+        ui.ctx().data_mut(|data| data.remove::<String>(selected_id));
+    }
+    ui.ctx().data_mut(|data| data.insert_temp(folds_id, folds.clone()));
+    if rows.is_empty() {
+        ui.label(tr!("ui.plugin_panel_empty"));
+        return;
+    }
     let depths: Vec<usize> = rows.iter().map(|(_, fields)| tree_depth(fields)).collect();
-    let mut picked = false;
     // A folded row hides the rows after it that are nested deeper than it.
     let mut hidden_below: Option<usize> = None;
     egui::ScrollArea::vertical().id_salt("plugin-tree").show(ui, |ui| {
@@ -896,7 +904,6 @@ fn item_tree(ui: &mut egui::Ui, panel: &PanelSnapshot, spec: &model::TreeSpec, a
             }
             if response.clicked && !response.fold {
                 selected = Some(key.clone());
-                picked = true;
                 if let Some(entry) = &spec.on_select {
                     actions.push((entry.clone(), event(panel, model::EventKind::Select, &spec.bind, Some(key.clone()), None)));
                 }
@@ -908,9 +915,8 @@ fn item_tree(ui: &mut egui::Ui, panel: &PanelSnapshot, spec: &model::TreeSpec, a
     });
     ui.ctx().data_mut(|data| {
         data.insert_temp(folds_id, folds);
-        if picked {
-            data.insert_temp(panel_selection_id(panel), selected.clone());
-        }
+        // The tree's pick goes to its own `on_select` only: a button's `row` stays the selection of the table or item
+        // list picked in last, as documented.
         // Nothing selected stores nothing: an empty row id would have every press of the panel's buttons refused (#23395).
         if let Some(selected) = selected {
             data.insert_temp(selected_id, selected);
