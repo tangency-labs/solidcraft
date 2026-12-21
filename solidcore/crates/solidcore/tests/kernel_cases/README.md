@@ -77,8 +77,10 @@ with its independent expected volume.
 For a hand-written case whose expected result is relative to an unchanged operand, `expected`
 may name that body with `volume_increase_over` and give `volume_increase_upper_mm3`. The runner
 measures the unchanged body and requires the result volume to be strictly greater and no more
-than that upper bound above it. Derive the bound independently from the operation's geometry;
-the measured operand is only the baseline, not an expected output value.
+than that upper bound above it. It may also give `volume_increase_lower_mm3` (finite, not negative,
+at most the upper bound): the increase must then be at least that. Derive the bounds independently
+from the operation's geometry; the measured operand is only the baseline, not an expected output
+value.
 
 ### Seam expectations
 
