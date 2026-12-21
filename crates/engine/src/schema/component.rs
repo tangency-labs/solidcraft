@@ -12,6 +12,7 @@ use solidcraft_doc::Occurrence;
 
 use super::check::{located, whole};
 use super::component_link::{ComponentRef, component_key, require};
+use super::edit::FailingFeature;
 use super::types::{AngleExpr, Direction3, IdOrName, LengthExpr, Move3, Point3, PointExpr3, StringList, not_blank_pattern, present};
 use crate::cmd::{MirrorAs, mirror_as_form, mirror_symmetry_form};
 use crate::params;
@@ -1170,7 +1171,8 @@ pub struct RenameResult {
 }
 
 /// Delete a component with its subcomponents, placements and features. Refused for the design
-/// itself, and for a tree that supplies a body transfer recorded outside it.
+/// itself, and for a tree that supplies a body transfer recorded outside it. Features outside it
+/// that fail without it stay and are named in `failing`.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = component_required)]
 pub struct DeleteParams {
@@ -1188,6 +1190,10 @@ pub struct DeleteResult {
     pub deleted: Vec<u64>,
     /// The features that were inside them, by id.
     pub features: Vec<u64>,
+    /// Features outside them that worked before and fail now (a plane made on the component's
+    /// origin, a sketch on that plane, an extrude of the sketch). Absent when there are none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failing: Option<Vec<FailingFeature>>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
