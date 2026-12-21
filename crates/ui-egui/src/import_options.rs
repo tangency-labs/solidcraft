@@ -416,7 +416,11 @@ mod tests {
             assert!(v.fields.iter().all(|f| f.param != "structure"), "{path}: structure is STEP split only");
         }
         let board = Values::for_path("b.kicad_pcb", &["components", "copper", "silkscreen", "holes", "color"], &none).unwrap();
-        assert_eq!(board.fields.iter().map(|f| f.param).collect::<Vec<_>>(), ["thickness", "representation"], "`skip` leaves options out");
+        assert_eq!(
+            board.fields.iter().map(|f| f.param).collect::<Vec<_>>(),
+            ["thickness", "component_bodies", "representation"],
+            "`skip` leaves options out"
+        );
     }
 
     /// Every label and choice the dialog shows is in the catalogs, so it is translated.
@@ -831,6 +835,7 @@ mod tests {
                 ("holes", Choice::Choice(1)),
                 ("color", Choice::Color([13, 84, 46])),
                 ("thickness", Choice::Number(2.2)),
+                ("component_bodies", Choice::Choice(0)),
                 ("representation", Choice::Choice(0)),
             ],
             "every option the old window had, the holes, and the board as a solid or a mesh"
@@ -852,6 +857,7 @@ mod tests {
             Choice::Choice(3),
             Choice::Color([1, 2, 3]),
             Choice::Number(2.4),
+            Choice::Choice(0),
             Choice::Choice(1),
         ];
         for (field, value) in v.fields.iter_mut().zip(changes) {

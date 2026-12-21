@@ -1067,12 +1067,16 @@ pub(super) fn relation_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Optio
         Some(v) if !three(plane_key) => plane_target(s, id, v, cmd)?,
         _ => None,
     };
-    // A model edge picked with the drawn curve, `{edge: [x,y,z], body?}`, is included first
-    // (#27810), at its true height, as 3D Coincident takes it. Equal takes drawn curves only.
+    // A model edge or another sketch's curve picked with the drawn curve (`{edge: [x,y,z], body?}`
+    // or `{sketch, curve}`) is included first (#27810, #29799), at its true 3D position, as 3D
+    // Coincident takes it. Equal takes drawn curves only.
     let takes_fixed_edge =
         matches!(cmd, "sketch.constraint.parallel" | "sketch.constraint.perpendicular" | "sketch.constraint.collinear" | "sketch.constraint.tangent");
     let included;
-    let p = if plane.is_none() && takes_fixed_edge && p.get(plane_key).is_some_and(|v| v.get("edge").is_some()) {
+    let p = if plane.is_none()
+        && takes_fixed_edge
+        && p.get(plane_key).is_some_and(|v| v.get("edge").is_some() || (v.get("sketch").is_some() && v.get("curve").is_some()))
+    {
         included = super::sketch_project::project_3d_coincident_operands(s, p, cmd)?;
         &included
     } else {
@@ -1164,7 +1168,7 @@ pub(super) fn relation_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Optio
         _ => {
             return Err(bad(
                 cmd,
-                "this takes two lines, at least one a drawn 3D line (the other may be an included straight model edge or a 2D line)",
+                "this takes two lines, at least one a drawn 3D line (the other may be an included straight model edge, another sketch's line, or a 2D line)",
             ));
         }
     };
@@ -1716,18 +1720,19 @@ fn edit_drawn(
 
 /// Apply simultaneous fit/control point moves with the same constraints as sketch Move/Copy.
 /// The caller resolves coordinates, and keeps any carried exact records in sync with their points.
+///
+/// The selection moves as one rigid piece: a translation stays a translation and a turn keeps
+/// every length, and where the 3D constraints allow only part of the motion (a line held
+/// perpendicular to another loses the turn that would tilt it) it moves as far as they allow.
+/// A translation of a selection with a fixed point is refused by name, since no part of a
+/// translation can leave that point where it is.
 pub(super) fn move_drawn_points_checked(sk: &mut solidcraft_sketch::Sketch, cmd: &str, moves: &[(String, usize, Vec3)]) -> Result<usize> {
-    if let Some((wire, index, _)) = moves.iter().find(|(w, i, _)| sk.wire_point_fixed(&WirePoint { wire: w.clone(), index: *i })) {
+    if sk.drawn_move_is_translation(moves)
+        && let Some((wire, index, _)) = moves.iter().find(|(w, i, _)| sk.wire_point_fixed(&WirePoint { wire: w.clone(), index: *i }))
+    {
         return Err(bad(cmd, format!("`{wire}` point {index} is fixed, or joined to a fixed point (unfix it to move it)")));
     }
-    let held_before = sk.wire_constraints_holding();
-    sk.move_drawn_points(moves)?;
-    if !held_before.is_empty() {
-        let held_after = sk.wire_constraints_holding();
-        if held_before.iter().any(|id| !held_after.contains(id)) {
-            return Err(bad(cmd, "the sketch's 3D constraints cannot hold the moved points there"));
-        }
-    }
+    sk.move_drawn_points_towards(moves)?;
     Ok(moves.len())
 }
 
