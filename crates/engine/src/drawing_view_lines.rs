@@ -286,14 +286,15 @@ fn meshed(
     let LineRequest { shows, hidden, reference_hidden, reference_hides_model, tangent_edges, .. } = *request;
     let started = web_time::Instant::now();
     let of = exact::MeshesOf::new(shown, placed, model_chord_mm, tangent_edges);
-    let want_hidden = hidden || reference_hidden;
+    let has_reference = shown.bodies.iter().any(|body| body.reference);
+    let want_hidden = hidden || (has_reference && reference_hidden);
     // A section can clip its edges and a reference can change which parts hide others.
     // Only a plain model view uses the saved intervals, and only in the state that made them.
     let cacheable = shown.section_edges.is_empty()
         && shown.cut.is_empty()
         && shown.uncut.is_none()
         && shown.closed.is_none()
-        && !shown.bodies.iter().any(|body| body.reference)
+        && !has_reference
         && prepared.serves(&shown.state);
     let key = cacheable.then(|| exact::ProjectionOf::new(of.clone(), &frame.basis()));
     let saved = key.as_ref().and_then(|key| prepared.projection(key));
@@ -1174,6 +1175,11 @@ mod tests {
             lines_with(&s, &set, &frame, &LineRequest { hidden, ..request }, &budget, prepared, "test").unwrap()
         };
         let mut prepared = PreparedBodies::default();
+        // A reference-only style on a model-only view must not precompute hidden intervals.
+        let reference_only = LineRequest { hidden: false, reference_hidden: true, ..request };
+        let visible = lines_with(&s, &set, &frame, &reference_only, &budget, &mut prepared, "test").unwrap();
+        assert_eq!(visible.lines, draw(false, &mut PreparedBodies::default()).lines);
+        prepared.rest();
         let first = draw(true, &mut prepared);
         assert_eq!(first.made.provenance(), "mesh_projection");
         assert!(!edges(&first, Some(Visibility::Hidden)).is_empty());
