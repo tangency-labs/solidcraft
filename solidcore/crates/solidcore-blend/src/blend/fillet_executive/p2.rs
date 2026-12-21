@@ -1334,10 +1334,6 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
     {
         sequence.clear();
 
-        if state.live_count < 2 {
-            return Ok(());
-        }
-
         // Check whether these FilletSolvers are in a Law sequence.
         let start_edge = state.active_start_edge(&self.law_sequence_edges);
 
@@ -2339,15 +2335,17 @@ mod tests {
         }
     }
 
+    type MockSolver = (
+        TestId,
+        Option<TestId>,
+        Option<TestId>,
+        Option<TestId>,
+        Option<TestId>,
+    );
+
     struct MockSmoothAccess {
         // Each solver i maps to (edge, corner0, corner1, tangent_at_c0, tangent_at_c1).
-        solvers: Vec<(
-            TestId,
-            Option<TestId>,
-            Option<TestId>,
-            Option<TestId>,
-            Option<TestId>,
-        )>,
+        solvers: Vec<MockSolver>,
         edge_uses: std::collections::BTreeMap<TestId, Vec<TestId>>,
     }
 
@@ -2650,6 +2648,27 @@ mod tests {
             }
 
             assert_eq!(opt_seqs, ref_seqs, "parity mismatch at n={n}");
+        }
+
+        // 3. Standalone collect with a lone live solver or all-empty slots must clear residuals.
+        let (lone_ex, lone_access) = build_chain_fixture(1, 1, false);
+        for input in [vec![Some(TestId(0)), None], vec![None, None]] {
+            let mut ref_solvers = input.clone();
+            let mut opt_solvers = input;
+            let mut ref_seq = Vec::new();
+            let mut opt_seq = Vec::new();
+            reference_collect(&lone_ex, &k, &lone_access, &mut ref_solvers, &mut ref_seq).unwrap();
+            lone_ex
+                .collect_tangent_edge_sequence_narrow(
+                    &k,
+                    &lone_access,
+                    &mut opt_solvers,
+                    &mut opt_seq,
+                )
+                .unwrap();
+            assert_eq!(opt_seq, ref_seq);
+            assert_eq!(opt_solvers, ref_solvers);
+            assert!(opt_solvers.is_empty());
         }
     }
 }
