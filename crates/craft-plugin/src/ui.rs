@@ -12,7 +12,9 @@ mod controls;
 pub use controls::{CONTROLS_SINCE, ControlsSpec, MAX_DEPTH as CONTROLS_MAX_DEPTH, event_prop};
 
 /// 2 adds the `controls` widget: a tree of the app's own UI kit controls.
-pub const UI_VERSION: u32 = 2;
+/// 3 adds the `file` control.
+/// 4 adds paragraphs, headings, and package pictures.
+pub const UI_VERSION: u32 = 4;
 pub const MAX_PANELS: usize = 8;
 pub const MAX_WIDGETS: usize = 512;
 pub const MAX_PANEL_BYTES: usize = 1024 * 1024;
@@ -52,6 +54,15 @@ pub struct PanelSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_height: Option<f32>,
     pub layout: Layout,
+}
+impl PanelSpec {
+    /// The `controls` node with this id, in any of the panel's `controls` widgets.
+    pub fn control_node(&self, id: &str) -> Option<&serde_json::Map<String, Value>> {
+        self.layout.nodes.iter().find_map(|node| match &node.widget {
+            Widget::Controls(controls) => controls.node(id),
+            _ => None,
+        })
+    }
 }
 fn shown() -> bool {
     true
@@ -535,6 +546,10 @@ impl Declarations {
     pub fn panel(&self, id: &str) -> Option<&PanelSpec> {
         self.panels.iter().find(|panel| panel.id == id)
     }
+    /// The declared `controls` node with this id in a panel.
+    pub fn control_node(&self, panel: &str, id: &str) -> Option<&serde_json::Map<String, Value>> {
+        self.panel(panel)?.control_node(id)
+    }
     /// Resolve an action only through the declaration, never a plugin-supplied command id.
     pub fn action_command(&self, plugin: &str, node: u32, event: &UiEvent) -> Result<String> {
         event.validate()?;
@@ -899,4 +914,32 @@ pub(crate) fn resolve_layout_files(manifest: &mut Value, read: &mut impl FnMut(&
         resolved.push((index, file));
     }
     Ok(resolved)
+}
+
+impl Declarations {
+    /// Package pictures named by panel control trees, in a stable, distinct order.
+    pub fn panel_images(&self) -> Vec<String> {
+        fn visit(node: &Value, paths: &mut BTreeSet<String>, depth: usize) {
+            if depth >= 16 {
+                return;
+            }
+            if node.get("control").and_then(Value::as_str) == Some("image")
+                && let Some(path) = node.get("file").and_then(Value::as_str)
+            {
+                paths.insert(path.to_owned());
+            }
+            for child in node.get("children").and_then(Value::as_array).into_iter().flatten() {
+                visit(child, paths, depth + 1);
+            }
+        }
+        let mut paths = BTreeSet::new();
+        for panel in &self.panels {
+            for node in &panel.layout.nodes {
+                if let Widget::Controls(tree) = &node.widget {
+                    visit(&tree.root, &mut paths, 0);
+                }
+            }
+        }
+        paths.into_iter().collect()
+    }
 }

@@ -4683,7 +4683,7 @@ mod native {
         let asks = json!({"ok":true,"result":{"forms":[{"plugin":"boxes","entry":"make","params":{"length":7}}],"result":{}}});
         let opened = |h: &crate::scenario::Harness| h.app.plugin_menu.dialogs.iter().find(|d| d.entry == "make").map(|d| d.form_guard.clone());
         // The action is dispatched on this design: its reply opens the form.
-        run_panel(&mut h.app, "sample.make".into(), json!({})).unwrap();
+        run_panel(&mut h.app, "sample.make".into(), json!({}), None).unwrap();
         let request = h.app.control_held.pop_back().unwrap();
         check_dispatch(&mut h.app, &request).unwrap();
         request.reply.send(asks.clone()).unwrap();
@@ -4697,7 +4697,7 @@ mod native {
         h.app.plugin_menu.dialogs.clear();
         // Another design comes to the front before the reply: the form waits for its own design.
         let first = h.app.docs.current_tab();
-        run_panel(&mut h.app, "sample.make".into(), json!({})).unwrap();
+        run_panel(&mut h.app, "sample.make".into(), json!({}), None).unwrap();
         let request = h.app.control_held.pop_back().unwrap();
         check_dispatch(&mut h.app, &request).unwrap();
         crate::documents::open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
@@ -4731,7 +4731,7 @@ mod native {
     fn quick_changes_of_a_panel_field_wait_as_one_run_for_the_latest_value() {
         let mut h = crate::scenario::Harness::new();
         for step in 0..40 {
-            run_panel(&mut h.app, "sample.set".into(), panel_call("change", "/depth", json!(step))).expect("the queue never fills");
+            run_panel(&mut h.app, "sample.set".into(), panel_call("change", "/depth", json!(step)), None).expect("the queue never fills");
         }
         assert_eq!(waiting_panel_calls(&h), [("/depth".to_owned(), json!(39))]);
         assert_eq!((h.app.plugin_menu.panel_runs.len(), h.app.plugin_menu.pending.len()), (1, 1));
@@ -4739,7 +4739,7 @@ mod native {
         assert_eq!(request.params["params"]["ui_event"], request.params["params"]["params"], "the run and its event agree");
         // Once the run has left the queue, the next change waits as a run of its own.
         let started = h.app.control_held.pop_front().unwrap();
-        run_panel(&mut h.app, "sample.set".into(), panel_call("change", "/depth", json!(40))).unwrap();
+        run_panel(&mut h.app, "sample.set".into(), panel_call("change", "/depth", json!(40)), None).unwrap();
         assert_eq!(started.params["params"]["params"]["value"], json!(39));
         assert_eq!(waiting_panel_calls(&h), [("/depth".to_owned(), json!(40))]);
         assert_eq!(h.app.plugin_menu.panel_runs.len(), 2);
@@ -4751,7 +4751,7 @@ mod native {
     #[test]
     fn a_panel_change_replaces_no_other_waiting_run() {
         let mut h = crate::scenario::Harness::new();
-        let send = |h: &mut crate::scenario::Harness, command: &str, params: Value| run_panel(&mut h.app, command.into(), params).unwrap();
+        let send = |h: &mut crate::scenario::Harness, command: &str, params: Value| run_panel(&mut h.app, command.into(), params, None).unwrap();
         let depth = |value: i32| panel_call("change", "/depth", json!(value));
         send(&mut h, "sample.set", depth(1));
         send(&mut h, "sample.go", panel_call("press", "go", Value::Null));
@@ -4908,7 +4908,7 @@ mod native {
 
         // A real plugin trap from a panel action still raises an error toast offering Report….
         h.app.status = None;
-        run_panel(&mut h.app, "sample.crash".into(), json!({"approval": inspected["approval"], "params": {}})).unwrap();
+        run_panel(&mut h.app, "sample.crash".into(), json!({"approval": inspected["approval"], "params": {}}), None).unwrap();
         settle(&mut h);
         let (msg, _, is_error) = h.app.status.clone().expect("error toast for plugin trap");
         assert!(is_error, "plugin trap must remain an error toast: {msg}");

@@ -217,3 +217,35 @@ restarts. Nothing is drawn halfway.
 
 `shaders@0.2` is a superset of `shaders@0.1`: backgrounds work the same under it, and 0.1
 plugins keep working unchanged. While it is 0.x, a later minor version may change it, and SolidCraft then asks you to update the plugin rather than drawing it wrongly.
+
+### Text and package pictures (UI version 4)
+
+Declare `ui@0.4` and `runtime.ui.ui_version: 4` to use `paragraph`, `heading`,
+and `image` in a controls tree. Earlier UI versions keep their existing controls.
+The install confirmation lists the capability; an older host refuses an unsupported
+capability before running the plugin.
+
+`paragraph` takes `text`: plain plugin text that wraps within the panel, without
+links. `heading` takes `text` and introduces a section above the smaller
+`label` with `role: "heading"`. Neither accepts styling properties.
+
+`image` takes a literal `file` path inside the plugin package and optional `alt`
+text. It preserves the picture's proportions and fits within the panel width.
+Only still PNG and JPEG pictures are accepted: at most 512 KiB per file,
+1024 pixels per side before decoding, and 64 distinct pictures per package.
+Decoded pictures are kept at most 512 pixels per side, within a 64 MiB total.
+The host checks paths, file size,
+and decoded dimensions before drawing; missing files and invalid pictures are
+refused with a plain message. Pictures never read granted folders or URLs.
+
+For example, a column's children can include:
+
+```json
+[
+  {"control":"heading","id":"intro","text":"Make a bracket"},
+  {"control":"paragraph","id":"instructions","text":"Choose the dimensions, and then make the part."},
+  {"control":"image","id":"diagram","file":"pictures/bracket.png","alt":"The bracket and its two mounting holes"}
+]
+```
+
+This vocabulary addition builds on the version 3 file control in PR #25116.

@@ -259,7 +259,8 @@ fn run_importer<R>(
         craft_plugin::prepare_input(&schema, &with_schema_defaults(&schema, options))?
     };
     let options = &prepared;
-    let input_folders = folders::for_entry(session, &package, &importer.entry, options, consent)?;
+    let input_folders: Vec<_> =
+        folders::for_entry(session, &package, &importer.entry, options, consent)?.into_iter().map(InputGrant::Folder).collect();
     // The caller's file scope covers the file, and with input_folder, the folder it is in. The
     // folder is read only when the manifest asks for it and the user approved it at install, for
     // this exact package (the grant above).

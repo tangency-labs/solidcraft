@@ -2534,6 +2534,20 @@ fn folder_read_annotations_are_explicit_bounded_and_only_on_top_level_directorie
 }
 
 #[test]
+fn a_schema_file_field_is_plain_text_that_grants_nothing() {
+    // Read access to one chosen file is a panel `file` control's `grant`, not a schema annotation.
+    let file = json!({"type":"string","format":"file"});
+    let mut value = manifest();
+    value["capabilities"] = json!(["commands@0.2", "folders@0.1"]);
+    value["runtime"]["entries"] = json!([{"name":"make","input_schema":{"type":"object","properties":{"mesh":file}}}]);
+    assert!(parse(&value).is_ok());
+    assert!(directory_read_fields(&value["runtime"]["entries"][0]["input_schema"]).unwrap().is_empty());
+    value["runtime"]["entries"][0]["input_schema"] =
+        json!({"type":"object","properties":{"mesh":{"type":"string","format":"file","x-solidcraft-grant":"read"}}});
+    assert!(matches!(parse(&value), Err(HostError::InvalidManifest { .. })));
+}
+
+#[test]
 fn folder_read_annotations_under_other_schema_keywords_are_rejected_at_manifest_load() {
     let directory = json!({"type":"string","format":"directory","x-solidcraft-grant":"read"});
     let plain_directory = json!({"type":"string","format":"directory"});
@@ -2821,4 +2835,47 @@ fn panel_icons_collect_svg_paths_and_allow_up_to_package_path_limit() {
             ("runtime.ui.panels.ops.layout.nodes.2.widget.button.icon".into(), long_svg),
         ]
     );
+}
+
+#[test]
+fn panel_pictures_refuse_missing_bad_oversized_and_animated_files() {
+    let mut value = panel_manifest();
+    value["capabilities"] = json!(["commands@0.2", "ui@0.4"]);
+    value["runtime"]["ui"]["ui_version"] = json!(4);
+    value["runtime"]["ui"]["panels"][0]["layout"]["nodes"][0]["widget"] = json!({"controls":{"root":
+        {"control":"image", "id":"picture", "file":"step.png", "alt":"The next step"}
+    }});
+    let declarations: ui::Declarations = serde_json::from_value(value["runtime"]["ui"].clone()).unwrap();
+    assert_eq!(declarations.panel_images(), vec!["step.png"]);
+    assert!(swatches::check_panel_images(&declarations, |_| Err("not found in the package".into())).unwrap_err().contains("not found"));
+    assert!(swatches::check_panel_images(&declarations, |_| Ok(b"bad".to_vec())).is_err());
+    let encoded = |width, height| {
+        let pixels = image::RgbImage::from_pixel(width, height, image::Rgb([20, 40, 60]));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        pixels.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        bytes.into_inner()
+    };
+    let png = encoded(100, 50);
+    assert_eq!(swatches::check_panel_images(&declarations, |_| Ok(png.clone())).unwrap()["step.png"].size, [100, 50]);
+    assert!(swatches::check_panel_images(&declarations, |_| Ok(encoded(1025, 1))).is_err());
+    assert!(swatches::check_panel_images(&declarations, |_| Ok(vec![0; swatches::IMAGE_MAX_BYTES + 1])).is_err());
+    let mut animated = png;
+    animated.extend_from_slice(&[0, 0, 0, 8]);
+    animated.extend_from_slice(b"acTL");
+    animated.extend_from_slice(&[0; 12]);
+    assert!(swatches::check_panel_images(&declarations, |_| Ok(animated.clone())).unwrap_err().contains("animated"));
+    let mut hostile = declarations.clone();
+    let ui::Widget::Controls(tree) = &mut hostile.panels[0].layout.nodes[0].widget else { panic!("controls") };
+    tree.root["file"] = json!("../step.png");
+    assert!(swatches::check_panel_images(&hostile, |_| panic!("unsafe path reached reader")).is_err());
+    let ui::Widget::Controls(tree) = &mut hostile.panels[0].layout.nodes[0].widget else { panic!("controls") };
+    tree.root = json!({"control":"column", "id":"all", "children": (0..65).map(|index|
+        json!({"control":"image", "id":format!("picture-{index}"), "file":format!("picture-{index}.png")})
+    ).collect::<Vec<_>>()});
+    assert!(swatches::check_panel_images(&hostile, |_| panic!("over cap reached reader")).unwrap_err().contains("64 distinct"));
+    for control in ["paragraph", "heading", "image"] {
+        value["runtime"]["ui"]["ui_version"] = json!(3);
+        value["runtime"]["ui"]["panels"][0]["layout"]["nodes"][0]["widget"]["controls"]["root"]["control"] = json!(control);
+        assert!(parse(&value).is_err());
+    }
 }
