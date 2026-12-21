@@ -3899,7 +3899,6 @@ pub struct SqueezedFace {
     pub deleted_edges: Vec<EdgeId>,
 }
 
-/// Deletes a degenerate face and stitches its former boundary topology.
 /// Removes from both lists every edge that is in both: an edge the stitch made and then
 /// deleted again was only temporary. Each list keeps its order. Looks edges up in sets, so
 /// the cost is `O((n + d) log(n + d))`, not `O(n d)` (#35731).
@@ -3910,6 +3909,7 @@ fn drop_shared_edges(new_edges: &mut Vec<EdgeId>, deleted_edges: &mut Vec<EdgeId
     deleted_edges.retain(|edge| !made.contains(edge));
 }
 
+/// Deletes a degenerate face and stitches its former boundary topology.
 pub fn squeeze_face(
     k: &mut Kernel,
     b: &mut Brep,
