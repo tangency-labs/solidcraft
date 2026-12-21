@@ -2494,14 +2494,50 @@ mod tests {
         assert!(app.agent_chat.queued.is_some());
         assert!(app.agent_chat.queued_control_scope.is_some());
 
-        // Closing Tab A while still `Starting` skips `leave_document` and activates out-of-scope Tab B.
+        // Case 1: Closing Tab A while `Starting` calls `leave_document`, moving `queued` into
+        // `pending` immediately with its scope intact and paused so `Event::Ready` never sends it on
+        // out-of-scope Tab B.
         crate::documents::close(&mut app, 0, true);
         assert_eq!(app.session.doc.name, "TabB");
+        assert!(app.agent_chat.queued.is_none());
+        assert!(!app.agent_chat.queued_from_control);
+        assert!(app.agent_chat.queued_control_scope.is_none());
+        assert!(app.agent_chat.stopped);
+        assert!(matches!(
+            app.agent_chat.pending.as_slice(),
+            [Pending { text, from_control: true, control_scope: Some(_), .. }] if text == "when ready"
+        ));
+        assert!(app.agent_chat.items.iter().all(|item| !matches!(item, Item::User { text, .. } if text == "when ready")));
+
+        probe.push_event(Event::Ready { agent: "probe".into(), images: false });
+        super::super::poll(&mut app, &ctx);
+
+        assert!(app.agent_chat.stopped);
+        assert!(matches!(
+            app.agent_chat.pending.as_slice(),
+            [Pending { text, from_control: true, control_scope: Some(_), .. }] if text == "when ready"
+        ));
+        assert!(probe.calls().iter().all(|c| !c.contains("when ready")), "{:?}", probe.calls());
+
+        // Case 2: In-place path change while `queued` is still waiting for startup — when
+        // `Event::Ready` arrives, `poll()` must hold the prompt in `pending` with its scope intact
+        // rather than calling `start_turn` on out-of-scope Tab B.
+        let (mut app, probe, ctx) = app_starting();
+        app.preferences.agent_shared_session = true;
+        app.session.doc_mut().name = "TabA".into();
+        app.session.path = Some(tab_a.to_string_lossy().into_owned());
+        let (req, _) = ControlRequest::new("assistant.send", json!({"prompt": "when ready", "allow_paths": [inside.to_string_lossy()]}));
+        let crate::control::Outcome::Done(held) = crate::control::handle(&mut app, &ctx, &req) else {
+            panic!("expected synchronous assistant.send reply");
+        };
+        assert_eq!(held["ok"], true, "{held}");
+        assert_eq!(held["result"]["status"], "waiting_for_agent", "{held}");
         assert!(app.agent_chat.queued.is_some());
         assert!(app.agent_chat.queued_control_scope.is_some());
 
-        // When `Event::Ready` arrives, `poll()` must hold the prompt in `pending` with its scope intact
-        // rather than calling `start_turn` on out-of-scope Tab B.
+        app.session.path = Some(tab_b.to_string_lossy().into_owned());
+        app.session.doc_mut().name = "TabB".into();
+
         probe.push_event(Event::Ready { agent: "probe".into(), images: false });
         super::super::poll(&mut app, &ctx);
 
