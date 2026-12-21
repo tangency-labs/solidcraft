@@ -409,6 +409,14 @@ fn right_click_keeps_the_picks_while_composing_and_replays_them_together() {
     assert!(h.app.review.draft.is_none());
     assert_eq!(listed(&h).len(), 1);
     let original = listed(&h).remove(0);
+    let mut partial = original.clone();
+    for state in ["gone", "hidden"] {
+        partial.found.state = state.into();
+        partial.targets[0].found.state = state.into();
+        partial.targets[0].item = None;
+        assert_eq!(partial.look(), Look::Open);
+        assert_eq!(partial.place(), pick_point(&frozen[1]));
+    }
     h.app.run("body.rename", json!({"body":body.name,"name":"Lid"})).unwrap();
     h.frames(3);
     select(&mut h.app, &original);

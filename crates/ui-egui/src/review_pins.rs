@@ -177,8 +177,14 @@ impl Row {
         p.is_finite().then_some(p)
     }
 
+    // A group stays on its first selectable target even if the original pick disappeared.
+    fn pin_state(&self) -> &str {
+        let found = self.targets.iter().find(|t| t.item.is_some()).map_or(&self.found, |t| &t.found);
+        &found.state
+    }
+
     pub(crate) fn look(&self) -> Look {
-        match (self.status.as_str(), self.found.state.as_str()) {
+        match (self.status.as_str(), self.pin_state()) {
             (_, "hidden") => Look::Hidden,
             ("resolved", _) => Look::Done,
             ("rejected", _) => Look::Rejected,
@@ -1612,7 +1618,7 @@ fn read_card(app: &mut SolveApp, ui: &mut egui::Ui, row: &Row) -> Option<Do> {
         _ if row.uncertain() => drop(ui.add(egui::Label::new(RichText::new(tr!(app, "review.uncertain")).size(t.font_small).color(t.error)).wrap())),
         Look::Gone => drop(ui.label(RichText::new(app.tr("review.gone_line")).size(t.font_small).color(t.error))),
         Look::Hidden => drop(ui.label(RichText::new(app.tr("review.hidden_line")).size(t.font_small).color(t.text_dim))),
-        _ if row.found.state == "moved" => drop(ui.label(RichText::new(app.tr("review.moved_line")).size(t.font_small).color(t.text_dim))),
+        _ if row.pin_state() == "moved" => drop(ui.label(RichText::new(app.tr("review.moved_line")).size(t.font_small).color(t.text_dim))),
         _ => {}
     }
     ui.add_space(t.space_4);
