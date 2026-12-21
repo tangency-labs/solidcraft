@@ -413,16 +413,34 @@ mod tests {
             ],
             swap: false,
         };
-        let face = FacePlan {
+        let mut face = FacePlan {
             face: 0,
             surface: Some(0),
-            uv: vec![[0.0, 0.0], [0.0, 1.5], [1.0, 0.0], [1.0, 1.5]],
+            uv: vec![[0.0, 0.0], [0.0, 2.0], [1.0, 0.0], [1.0, 1.0], [1.0, 2.0]],
             fixed: vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(-0.0, 0.0, 0.0)],
-            triangles: vec![[0, 2, 3], [0, 3, 1]],
+            triangles: vec![[0, 2, 3], [0, 3, 4], [1, 4, 2]],
             ..Default::default()
         };
         let mut found = turning(&cone, &face, 1e-6);
         found.sort_unstable();
         assert_eq!(found, vec![0, 1]);
+
+        split_turning(&cone, &mut face, 1e-6);
+        assert_eq!(face.fixed.len(), 3);
+        assert_eq!(face.uv.len(), 6);
+        assert_eq!(face.triangles, vec![[0, 3, 4], [2, 4, 5], [1, 5, 3]]);
+
+        let pole_ids = [0, 1, 2];
+        for t in &face.triangles {
+            let k = t[0];
+            let q = face.uv[k as usize];
+            let (_, n) = cone.eval(q[0], q[1]).unwrap();
+            let eval_n = solidcore_convert::record_vec3(n);
+            let limit_n = limit_normal(&cone, &face, k, t, 1, &pole_ids, 1e-6).unwrap();
+            assert!(
+                (limit_n - eval_n).len() <= TURN,
+                "triangle {t:?} pole {k} normal mismatch: eval={eval_n:?}, limit={limit_n:?}"
+            );
+        }
     }
 }
