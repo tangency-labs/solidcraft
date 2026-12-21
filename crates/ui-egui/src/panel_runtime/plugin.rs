@@ -418,8 +418,7 @@ pub(crate) fn plugin_row_menu(app: &crate::SolveApp, plugin: &str, approval: &st
 /// Run the chosen item as a press of its entry with the row's key, like a toolbar button.
 pub(crate) fn run_plugin_row_menu(app: &mut crate::SolveApp, params: &serde_json::Value) {
     let text = |key: &str| params.get(key).and_then(serde_json::Value::as_str).unwrap_or_default().to_string();
-    let (plugin, approval, panel, bind, row, entry) =
-        (text("plugin"), text("approval"), text("panel"), text("bind"), text("row"), text("entry"));
+    let (plugin, approval, panel, bind, row, entry) = (text("plugin"), text("approval"), text("panel"), text("bind"), text("row"), text("entry"));
     // Only an entry the panel lists is run, whatever the params say.
     if !plugin_row_menu(app, &plugin, &approval, &panel).iter().any(|(_, listed)| *listed == entry) {
         return;

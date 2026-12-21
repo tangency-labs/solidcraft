@@ -4199,8 +4199,10 @@ pub fn pick(app: &mut SolveApp, key: &str) -> Result<Value, String> {
     let target = app.menu.target.clone();
     let mut all = if radial_active(app) { radial_items(app) } else { Vec::new() };
     all.extend(entries(app, &target));
-    let item =
-        all.into_iter().find(|i| !i.is_sep() && !i.is_heading() && (i.id == key || i.label == key || i.aliases.iter().any(|alias| alias == key))).ok_or_else(|| format!("no menu item `{key}`"))?;
+    let item = all
+        .into_iter()
+        .find(|i| !i.is_sep() && !i.is_heading() && (i.id == key || i.label == key || i.aliases.iter().any(|alias| alias == key)))
+        .ok_or_else(|| format!("no menu item `{key}`"))?;
     if !item.enabled {
         return Err(format!("`{}` is disabled", item.label));
     }
