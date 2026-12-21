@@ -9152,10 +9152,14 @@ fn fillet_variable_impl(
                 radii.first().copied().unwrap_or(0.0),
                 radii.last().copied().unwrap_or(0.0),
             );
-            // a law linear along a straight edge between planes, built in closed form as its cone
-            // ([`exact_round::cone`]); anything it does not cover, or a result that does not
-            // finish, goes to the fillet session as before
-            if solidcore::blend::exact_round::law_is_linear(degree, knots, radii) {
+            // a rolling-ball law linear along a straight edge between planes, built in closed
+            // form as its cone ([`exact_round::cone`]); the cone is the rolling ball's envelope,
+            // so a section square to the edge ([`RoundSection::SquareToEdge`]), whose closed
+            // form differs, goes to the fillet session with anything else the cone does not
+            // cover, as does a result that does not finish
+            if section == RoundSection::RollingBall
+                && solidcore::blend::exact_round::law_is_linear(degree, knots, radii)
+            {
                 let edge = b.edge(e)?;
                 if let Some(curve) = edge.curve.as_ref() {
                     let lo = curve.evaluate_point(k, edge.interval.min())?;
