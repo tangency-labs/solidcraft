@@ -225,9 +225,13 @@ fn ends_within(b: &Brep, o: EdgeId, p: Point3, r: f64) -> Result<bool> {
 /// [`ball_is_clear`], only what the raise newly reaches refuses it: a vertex within an end's
 /// tolerance plus its own (the offset faces' copies of that end) or within `e`'s own tolerance
 /// plus its own of `e`'s stored curve (already on `e`, as the copies of `e` the offset faces
-/// hold until they are merged) is left out, and so is an edge with such a vertex; the stored
-/// curve, not the new one, says what `e` already reached (#34749 review). Edges at `e`'s ends
-/// meet it at a vertex whose ball is proved clear separately.
+/// hold until they are merged) is left out; the stored curve, not the new one, says what `e`
+/// already reached (#34749 review). An edge with such a vertex meets `e` there: near an end of
+/// `e`, at an angle whose sine is at least [`MEETING_SINE`], it leaves the tube within
+/// `(r + tolerances) / sine` of the meeting point, so it is left out only within twice that
+/// ([`meeting_sine`]) and proved apart beyond (#34749 review); one that runs along `e` there,
+/// or meets it away from its ends, is left out, as the ball about that vertex is proved clear
+/// separately.
 ///
 /// Pinned by `a_raised_edges_tube_that_reaches_another_edge_is_not_clear` and, through the
 /// shell, `shells_of_a_loft_with_nearly_tangent_sides_build_at_every_wall` (engine): without the
@@ -284,19 +288,30 @@ fn tube_is_clear(
         if o == e {
             continue;
         }
-        let mut touches = false;
+        let Some(other) = b.edge(o)?.curve.clone() else {
+            continue;
+        };
+        let (o_ivl, o_tol) = (b.edge(o)?.interval, b.edge(o)?.tolerance);
+        // where `o` meets `e`, the ball it may lie in before it leaves the tube
+        let mut zones: Vec<(Point3, f64)> = Vec::new();
+        let mut along = false;
         for w in edge::vertices(b, o, None)?.into_iter().flatten() {
-            touches |= at_an_end(w)?;
+            if !at_an_end(w)? {
+                continue;
+            }
+            let x = b.vertex(w)?;
+            let near = r + x.tolerance + o_tol;
+            match meeting_sine(kernel, (curve, ivl), (&other, &o_ivl), x.point, near)? {
+                Some(sine) if sine >= MEETING_SINE => zones.push((x.point, 2.0 * near / sine)),
+                _ => along = true,
+            }
         }
-        if touches {
+        if along {
             continue;
         }
         kernel.check_cancelled(OP)?;
-        let Some(other) = b.edge(o)?.curve.as_ref() else {
-            continue;
-        };
-        let room = r + b.edge(o)?.tolerance;
-        if curves_apart(kernel, curve, ivl, other, &b.edge(o)?.interval, room)? != Some(true) {
+        let room = r + o_tol;
+        if curves_apart(kernel, curve, ivl, &other, &o_ivl, room, &zones)? != Some(true) {
             return Ok(false);
         }
     }
@@ -304,7 +319,8 @@ fn tube_is_clear(
 }
 
 /// Not upstream (#34749 review): whether the curves `a` over `ia` and `c` over `ic` lie apart
-/// by more than `gap` everywhere, proved with boxes that hold them
+/// by more than `gap` everywhere outside the balls `zones` (a piece of `c` whose box lies in
+/// one is left out), proved with boxes that hold them
 /// ([`Curve::certified_bounding_box`]): pairs of pieces are halved, the one with the larger box
 /// first, until each pair's boxes lie apart by more than `gap` and the rounding of their
 /// distance (`Some(true)`), or the pieces' middles lie within `gap` (`Some(false)`). `None` when
@@ -323,6 +339,7 @@ fn curves_apart(
     c: &Curve,
     ic: &Extent1d,
     gap: f64,
+    zones: &[(Point3, f64)],
 ) -> Result<Option<bool>> {
     const OP: &str = "step_gaps::curves_apart";
     let point = |curve: &Curve, t: f64| -> Result<Option<Point3>> {
@@ -352,6 +369,14 @@ fn curves_apart(
         if !apart.is_nan() && apart > 0.0 {
             continue;
         }
+        // (within a zone with the rounding of the box's distance)
+        let inside = zones.iter().any(|&(q, rad)| {
+            let far = bc.max_distance_to_point(q) + 64.0 * f64::EPSILON * (size + rad);
+            !far.is_nan() && far <= rad
+        });
+        if inside {
+            continue;
+        }
         let (am, cm) = (0.5 * (alo + ahi), 0.5 * (clo + chi));
         match (point(a, am)?, point(c, cm)?) {
             (Some(p), Some(q)) if p.distance(q) <= gap => return Ok(Some(false)),
@@ -367,6 +392,49 @@ fn curves_apart(
         }
     }
     Ok(Some(true))
+}
+
+/// The least sine of the angle at which an edge meeting a raised edge at its end is proved
+/// apart from its tube beyond the meeting point's ball ([`tube_is_clear`]): below it the two
+/// run together near the vertex and the edge is left out, as before (#34749 review).
+const MEETING_SINE: f64 = 0.1;
+
+/// Not upstream (#34749 review): the sine of the angle between `a` and `c` where they meet at
+/// `p`: each curve's direction at its end within `near` of `p`. `None` when either curve has no
+/// end there (`c` meets `a` away from its ends) or a direction cannot be evaluated.
+///
+/// # Errors
+///
+/// A cancellation or a kernel defect of the evaluations.
+fn meeting_sine(
+    kernel: &Kernel,
+    (a, ia): (&Curve, &Extent1d),
+    (c, ic): (&Curve, &Extent1d),
+    p: Point3,
+    near: f64,
+) -> Result<Option<f64>> {
+    let direction = |curve: &Curve, ivl: &Extent1d| -> Result<Option<Vec3>> {
+        for t in [ivl.min(), ivl.max()] {
+            let at = match curve.evaluate(kernel, t, 1, false, false) {
+                Ok(v) => v,
+                Err(e) if e.is_cancelled() || e.is_defect() => return Err(e),
+                Err(_) => return Ok(None),
+            };
+            let (Some(&q), Some(&d)) = (at.first(), at.get(1)) else {
+                return Ok(None);
+            };
+            if Point3::from(q).distance(p) <= near {
+                return Ok(Some(d));
+            }
+        }
+        Ok(None)
+    };
+    let (Some(da), Some(dc)) = (direction(a, ia)?, direction(c, ic)?) else {
+        return Ok(None);
+    };
+    let lengths = da.length() * dc.length();
+    let sine = da.cross(dc).length() / lengths;
+    Ok((lengths > 0.0 && sine.is_finite()).then_some(sine))
 }
 
 /// The most certified boxes [`curve_clears`] takes for one edge before it gives up.
@@ -421,7 +489,10 @@ fn curve_clears(
         else {
             return Ok(None);
         };
-        if bounds.min_distance(&at) > reach {
+        // past the rounding of the box's distance, as in [`curves_apart`] (#34749 review)
+        let size = bounds.max_length() + reach;
+        let beyond = bounds.min_distance(&at) - (reach + 64.0 * f64::EPSILON * size);
+        if !beyond.is_nan() && beyond > 0.0 {
             continue;
         }
         let mid = 0.5 * (lo + hi);
@@ -5933,6 +6004,48 @@ mod tests {
         let ivl = b.edge(e).unwrap().interval;
         assert!(tube_is_clear(&kernel, &b, e, &curve, &ivl, 9.9).unwrap());
         assert!(!tube_is_clear(&kernel, &b, e, &curve, &ivl, 10.5).unwrap());
+    }
+
+    /// (#34749 review) A curve meeting another at an end is left out only within the ball given
+    /// for that end. The line (0, 0, 0) to (10, 0, 0) and a polyline from the same origin up to
+    /// (0, 5, 0) and on to (8, 3, 0), 3 mm off the line, lie more than 1 mm apart beyond a ball
+    /// of 2 mm about the origin, while at the origin they meet; and a polyline that comes back
+    /// to (8, 0.5, 0) is within 1 mm of the line far from the ball, so it is not apart.
+    #[test]
+    fn a_curve_meeting_another_at_an_end_is_proved_apart_beyond_its_ball() {
+        let kernel = Kernel::default();
+        let line = Curve::from(spline(
+            &[[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]],
+            1,
+            &[0.0, 0.0, 1.0, 1.0],
+        ));
+        let knots = [0.0, 0.0, 0.5, 1.0, 1.0];
+        let away = Curve::from(spline(
+            &[[0.0, 0.0, 0.0], [0.0, 5.0, 0.0], [8.0, 3.0, 0.0]],
+            1,
+            &knots,
+        ));
+        let back = Curve::from(spline(
+            &[[0.0, 0.0, 0.0], [0.0, 5.0, 0.0], [8.0, 0.5, 0.0]],
+            1,
+            &knots,
+        ));
+        let unit = Extent1d::from_min_max(0.0, 1.0);
+        let ball = [(Point3::ZERO, 2.0)];
+        let apart = |c: &Curve, zones: &[(Point3, f64)]| {
+            curves_apart(&kernel, &line, &unit, c, &unit, 1.0, zones).unwrap()
+        };
+        assert_eq!(apart(&away, &[]), Some(false), "they meet at the origin");
+        assert_eq!(apart(&away, &ball), Some(true), "apart beyond the ball");
+        assert_eq!(
+            apart(&back, &ball),
+            Some(false),
+            "it comes back within 1 mm"
+        );
+        let sine = meeting_sine(&kernel, (&line, &unit), (&away, &unit), Point3::ZERO, 1e-6)
+            .unwrap()
+            .unwrap();
+        assert!((sine - 1.0).abs() < 1e-12, "{sine}");
     }
 
     /// (#34749 review) What a raised edge already reached is read on its stored curve, not on
