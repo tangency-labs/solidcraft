@@ -3101,8 +3101,8 @@ mod tests {
     /// faces finds nothing there, and the one-face test was made only on a sheet of one face, so
     /// on #34728 10 mm on built through the hook with nothing said. Now each grown face is tested
     /// against itself as it was, as a one-face sheet is: 3 mm on, short of the line, it is checked
-    /// and builds two faces saying nothing; 10 mm on, to y = −4, the check cannot split the plane
-    /// piece along the spline face (as on one face), so it builds and says it was not checked.
+    /// and builds two faces saying nothing; 10 mm on, to y = −4, the check finds the crossing and
+    /// the extension is refused, as on one face.
     #[test]
     fn a_hooked_face_of_a_two_face_sheet_run_back_through_itself_is_never_passed_in_silence() {
         let v = Vec2::new;
@@ -3118,10 +3118,8 @@ mod tests {
         assert_eq!(short.face_count(), 2);
         assert!(notes.is_empty(), "{notes:?}");
         assert!((measure(&short).unwrap().bbox.min.y - 0.0).abs() < 1e-6, "{:?}", measure(&short).unwrap().bbox);
-        let (long, notes) = extend_surface_noted(&sheet, &[end], &tangent(10.0)).unwrap();
-        assert_eq!(long.face_count(), 2);
-        assert!((measure(&long).unwrap().bbox.min.y + 4.0).abs() < 1e-6, "{:?}", measure(&long).unwrap().bbox);
-        assert!(matches!(notes.as_slice(), [ExtendNote::SelfCrossingUnchecked { .. }]), "{notes:?}");
+        let e = extend_surface_noted(&sheet, &[end], &tangent(10.0)).unwrap_err().to_string();
+        assert!(e.contains("run back through the face it extends"), "{e}");
     }
 
     /// The verdict on #34464's self-crossing read: a crossing is the typed refusal, none passes
