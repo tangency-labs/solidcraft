@@ -247,7 +247,7 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
         ("cable_body", json!({"type": "cable_body", "route": 7})),
         (
             "solid_sweep",
-            json!({"type": "solid_sweep", "tool": "T", "motion": "screw", "path_sketch": 1, "path": ["l1"], "axis": ["solid_sweep.ax", "0", "1"], "origin": ["solid_sweep.x", "solid_sweep.y", "solid_sweep.z"], "distance": "solid_sweep.distance", "angle": "solid_sweep.angle", "pitch": "solid_sweep.pitch"}),
+            json!({"type": "solid_sweep", "tool": "B", "motion": "screw", "path_sketch": 1, "path": ["l1"], "axis": ["solid_sweep.ax", "0", "1"], "origin": ["solid_sweep.x", "solid_sweep.y", "solid_sweep.z"], "distance": "solid_sweep.distance", "angle": "solid_sweep.angle", "pitch": "solid_sweep.pitch"}),
         ),
         (
             "frame_member",

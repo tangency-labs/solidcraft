@@ -15771,6 +15771,20 @@ fn apply_traced_with(
     if op == Operation::Join && !named && tools.iter().all(|t| !t.body.is_mesh() && !t.body.is_surface()) {
         target_idx.retain(|&i| state.bodies.get(i).is_none_or(|b| !b.is_surface()));
     }
+    // A Solid Sweep's tool stays as it is: its swept volume holds where it starts, so a cut would
+    // remove it and a join swallow it. Left out of the bodies taken by default, refused by name.
+    if op != Operation::NewBody
+        && let Some(carried) = solid_sweep::carried_index(state, f)
+        && target_idx.contains(&carried)
+    {
+        if named {
+            let tool = state.bodies.get(carried).map_or("", |b| b.name.as_str());
+            return Err(DocError::Invalid(format!(
+                "solid sweep: `{tool}` is the tool, which stays as it is; pick the other bodies the sweep works on"
+            )));
+        }
+        target_idx.retain(|&i| i != carried);
+    }
     // Bodies that take part besides the feature's own targets: the body a Join extrude runs to
     // joins with the tool (#6424), when it is in the feature's own component. A body of another
     // component (the shell a connector's boss runs up to) joins only when the feature names it:

@@ -18,10 +18,23 @@ pub(crate) fn tool(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
     let FeatureKind::SolidSweep { tool, motion, path_sketch, path, axis, origin, distance, angle, pitch, .. } = &f.kind else {
         return Err(DocError::Invalid("not a solid sweep".into()));
     };
-    let carried = st.bodies.iter().find(|b| b.name == tool.0).ok_or_else(|| DocError::Unknown(format!("body `{}`", tool.0)))?;
-    if carried.body.is_mesh() {
+    let stored = carried_index(st, f).and_then(|i| st.bodies.get(i)).ok_or_else(|| DocError::Unknown(format!("body `{}`", tool.0)))?;
+    if stored.body.is_mesh() {
         return Err(DocError::Invalid("solid sweep: the tool is a mesh body; convert it to a solid first".into()));
     }
+    // The tool is swept from where it is shown in the feature's component, the frame the path,
+    // the motion and the result are in: a tool of another component, moved or turned, or a body
+    // with an offset, is carried from there. The stored tool is left as it is.
+    let frame = doc.component_transform(f.component);
+    let inv = crate::mat_inverse(&frame).ok_or_else(|| DocError::Invalid(format!("component {}'s frame cannot be inverted", f.component)))?;
+    let m = body_frame_in(doc, f.component, &frame, &inv, &[], stored);
+    let placed;
+    let carried = if crate::is_identity(&m) {
+        stored
+    } else {
+        placed = st.body_in_frame(stored, &m)?;
+        &placed
+    };
     let need = |e: &Option<crate::Expr>, what: &str, k: Kind| -> Result<f64> {
         let e = e.as_ref().ok_or_else(|| DocError::Invalid(format!("solid sweep: give the {what}")))?;
         let v = val(vals, e, k)?;
@@ -53,9 +66,15 @@ pub(crate) fn tool(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             kernel::swept_volume(&carried.body, &SolidMotion::Slide { by: d * by })?
         }
         SolidSweepMotion::Turn | SolidSweepMotion::Screw => {
-            let a = direction(vals, axis, "axis")?;
+            let mut a = direction(vals, axis, "axis")?;
             let o = point(vals, origin)?;
-            let turn = need(angle, "angle", Kind::Angle)?;
+            let mut turn = need(angle, "angle", Kind::Angle)?;
+            // A negative angle turns the other way: the same motion as that turn about the
+            // reversed axis. A screw keeps its hand: the rise goes along the reversed axis too.
+            if turn < 0.0 {
+                a = -a;
+                turn = -turn;
+            }
             let motion = if *motion == SolidSweepMotion::Turn {
                 SolidMotion::Turn { point: o, axis: a, angle: turn }
             } else {
@@ -66,4 +85,11 @@ pub(crate) fn tool(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
         }
     };
     Ok(swept)
+}
+
+/// The index in `st` of the body a Solid Sweep `f` carries, `None` for any other feature or a
+/// tool body that is gone.
+pub(crate) fn carried_index(st: &ModelState, f: &Feature) -> Option<usize> {
+    let FeatureKind::SolidSweep { tool, .. } = &f.kind else { return None };
+    st.bodies.iter().position(|b| b.name == tool.0)
 }
