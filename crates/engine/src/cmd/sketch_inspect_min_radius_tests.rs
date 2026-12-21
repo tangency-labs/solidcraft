@@ -312,12 +312,17 @@ fn a_rounds_radius_is_its_definitions() {
 }
 
 /// In the listing, a face whose exact reading is refused gets no radius and the faces after it
-/// are still listed, each with its own reading: one face never fails the reply.
+/// are still listed. Only the refused face carries a note; a flat reading has none.
 #[test]
 fn a_refused_face_in_the_listing_leaves_the_others_listed() {
     let readings: [Result<Option<(f64, Vec3)>, &str>; 4] =
         [Ok(Some((2.0, Vec3::ZERO))), Err("a surface the kernel cannot read"), Ok(None), Ok(Some((0.5, Vec3::new(1.0, 2.0, 3.0))))];
-    assert_eq!(listed_radii(readings), vec![Some((2.0, Vec3::ZERO)), None, None, Some((0.5, Vec3::new(1.0, 2.0, 3.0)))]);
+    let listed = listed_radii("Part", readings);
+    assert_eq!(listed.len(), 4);
+    assert_eq!(listed[0], (Some((2.0, Vec3::ZERO)), None));
+    assert_eq!(listed[1], (None, Some("Part:face1: a surface the kernel cannot read".into())));
+    assert_eq!(listed[2], (None, None), "a flat face has no refusal note");
+    assert_eq!(listed[3], (Some((0.5, Vec3::new(1.0, 2.0, 3.0))), None));
 }
 
 /// A box cap is planar (both principal curvatures zero), hence has no finite radius.

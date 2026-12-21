@@ -397,13 +397,10 @@ fn minimum_radius_with(
             let body = world.bodies.get(bi).ok_or_else(|| bad(cmd, "body"))?;
             items.push((item, mesh_body_minimum_radii(body, Some(f))?.into_iter().next().flatten()));
         } else if let Some((_, body, f)) = nearest {
-            let radius = match read(&body.body, f) {
-                Ok(radius) => radius,
-                Err(error) => {
-                    notes.insert(items.len(), format!("{}:face{f}: {error}", body.name));
-                    None
-                }
-            };
+            let (radius, note) = radius_reading(&body.name, f, read(&body.body, f));
+            if let Some(note) = note {
+                notes.insert(items.len(), note);
+            }
             items.push((item, radius));
         } else {
             return Err(query_error.unwrap_or_else(|| bad(cmd, "no face there")));
@@ -419,7 +416,10 @@ fn minimum_radius_with(
                 }
             } else {
                 let readings = (0..b.body.face_count().min(100_000)).map(|f| crate::kernel::face_min_radius(&b.body, f));
-                for (f, found) in listed_radii(readings).into_iter().enumerate() {
+                for (f, (found, note)) in listed_radii(&b.name, readings).into_iter().enumerate() {
+                    if let Some(note) = note {
+                        notes.insert(items.len(), note);
+                    }
                     items.push((format!("{}:face{f}", b.name), found));
                 }
             }
@@ -437,8 +437,23 @@ fn minimum_radius_with(
 /// Each face's exact smallest radius for the listing, in face order. A face whose exact reading
 /// the kernel refuses (a surface it cannot read, trims it cannot rebuild) gets no radius, and the
 /// other faces are still listed: one face never fails the reply, and no radius is guessed.
-fn listed_radii<E>(readings: impl IntoIterator<Item = std::result::Result<Option<(f64, Vec3)>, E>>) -> Vec<Option<(f64, Vec3)>> {
-    readings.into_iter().map(|reading| reading.ok().flatten()).collect()
+fn listed_radii<E: std::fmt::Display>(
+    body: &str,
+    readings: impl IntoIterator<Item = std::result::Result<Option<(f64, Vec3)>, E>>,
+) -> Vec<(Option<(f64, Vec3)>, Option<String>)> {
+    readings.into_iter().enumerate().map(|(face, reading)| radius_reading(body, face, reading)).collect()
+}
+
+/// Keep a refused exact reading distinct from a flat face, for both picks and the listing.
+fn radius_reading<E: std::fmt::Display>(
+    body: &str,
+    face: usize,
+    reading: std::result::Result<Option<(f64, Vec3)>, E>,
+) -> (Option<(f64, Vec3)>, Option<String>) {
+    match reading {
+        Ok(radius) => (radius, None),
+        Err(error) => (None, Some(format!("{body}:face{face}: {error}"))),
+    }
 }
 
 /// How far from a face a pick of it may be at least (mm), as far as the mesh pick reached.
