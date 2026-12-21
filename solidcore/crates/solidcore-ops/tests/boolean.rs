@@ -16096,6 +16096,8 @@ fn a_sphere_cut_by_a_cylinder_touching_its_pole_passes_the_check() {
             (got - want).abs() < 1e-9 * want,
             "z {z} rho {rho}: volume {got} vs {want}"
         );
+    }
+}
 
 /// #33723: a union of a lower eighth-ball (`ball ∩ wedge`, volume `(1/8)·(4/3)π·8³ = 256π/3`)
 /// and the upper hemisphere of the same R=8 sphere turned π about z (`top`, volume
