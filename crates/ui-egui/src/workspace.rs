@@ -76,6 +76,40 @@ pub fn enter(app: &mut crate::SolveApp, workspace: &str) -> Result<(), String> {
     enter_legacy(app, workspace)
 }
 
+/// The workspace shown, as [`enter`] takes it: `design`, `drawing`, `render`, or a plugin
+/// workspace's namespaced id.
+pub fn current_workspace(app: &crate::SolveApp) -> &str {
+    if let Some(id) = crate::plugin_workspaces::active_id(app) {
+        id
+    } else if crate::drawing_workspace::active(app) {
+        "drawing"
+    } else if crate::render_workspace::active(app) {
+        "render"
+    } else {
+        "design"
+    }
+}
+
+/// Where the user is now, most specific first, for a device that shows a screen for each place
+/// (a device app on the navigation bridge): `SKETCH` while a sketch is being edited, then the
+/// ribbon tab shown (in a plugin workspace, the tab of its own ribbon), then the tab a contextual
+/// tab such as SKETCH goes back to, then the workspace ([`current_workspace`]). Each name once,
+/// as the app keeps it: ribbon tabs by their registry names ("SHEET METAL"). A sketch suspended
+/// because another view has the focus (the workspace follows the view) is not where the user is:
+/// [`focused_sketch`] decides, as it does for the ribbon.
+pub fn where_now(app: &crate::SolveApp) -> Vec<&str> {
+    let sketching = (app.session.active_sketch.is_some() || app.session.sheet_sketching()) && focused_sketch(app).is_some();
+    let tab = crate::plugin_workspaces::ribbon_tab(app).unwrap_or(&app.ui.tab);
+    let places = [sketching.then_some("SKETCH"), Some(tab), app.ui.mode_return_tab.as_deref(), Some(current_workspace(app))];
+    let mut names: Vec<&str> = Vec::new();
+    for name in places.into_iter().flatten() {
+        if !name.is_empty() && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
 fn enter_legacy(app: &mut crate::SolveApp, workspace: &str) -> Result<(), String> {
     match workspace {
         "drawing" => {
@@ -641,7 +675,15 @@ pub fn groups(tab: &str, panel: &str) -> &'static [CommandGroup] {
             },
             CommandGroup {
                 label: "Bodies",
-                ids: &["solid.shell", "solid.combine", "solid.finger_joint", "solid.split_body", "solid.scale", "solid.remove"],
+                ids: &[
+                    "solid.shell",
+                    "solid.combine",
+                    "solid.finger_joint",
+                    "solid.split_body",
+                    "solid.parting_draft",
+                    "solid.scale",
+                    "solid.remove",
+                ],
             },
             CommandGroup { label: "Specialise", ids: &["sheet.convert", "solid.dogbone", "solid.tab_slot"] },
         ],
@@ -784,7 +826,7 @@ pub const SECTIONS: &[Section] = &[
         tab: "MODEL",
         panel: "CREATE",
         promoted: 3,
-        ids: &["solid.extrude", "solid.revolve", "solid.hole", "solid.cell_grid", "solid.living_hinge"],
+        ids: &["solid.extrude", "solid.revolve", "solid.hole", "solid.cell_grid", "solid.living_hinge", "form.prototype.create"],
     },
     Section {
         tab: "MODEL",
@@ -825,7 +867,7 @@ pub const SECTIONS: &[Section] = &[
         tab: "SURFACE",
         panel: "FORMS",
         promoted: 3,
-        ids: &["form.prototype.create", "form.pipe", "form.surface", "form.refined_weld", "form.blend.import", "form.blend.export"],
+        ids: &["form.prototype.create", "form.pipe", "form.surface", "form.edit_face", "form.refined_weld", "form.blend.import", "form.blend.export"],
     },
     Section {
         tab: "SURFACE",
@@ -907,6 +949,8 @@ pub const SECTIONS: &[Section] = &[
     // The tab a Form opens while it is edited (`environment::Form`): the cage tools, and Finish
     // and Cancel pinned at the right as on SKETCH. The buttons start the Form panel's own tools
     // (`forms_prototype::start_from_header`).
+    // The ways to start a Form's shape from the design, as Form tools.
+    Section { tab: crate::environment::FORM_TAB, panel: "CREATE", promoted: 2, ids: &["form.surface", "form.pipe"] },
     Section {
         tab: crate::environment::FORM_TAB,
         panel: "EDIT",
@@ -914,6 +958,7 @@ pub const SECTIONS: &[Section] = &[
         ids: &["form.prototype.insert_edge", "form.prototype.insert_points", "form.prototype.weld", "form.prototype.unweld"],
     },
     Section { tab: crate::environment::FORM_TAB, panel: "SYMMETRY", promoted: 1, ids: &["form.prototype.make_symmetric"] },
+    Section { tab: crate::environment::FORM_TAB, panel: "INSPECT", promoted: 1, ids: &["form.prototype.validate"] },
     Section { tab: crate::environment::FORM_TAB, panel: "FINISH FORM", promoted: 2, ids: &["form.prototype.commit", "form.prototype.close"] },
     Section {
         tab: "INSERT",
@@ -1261,6 +1306,7 @@ pub const RIBBON_LABELS: &[(&str, &str)] = &[
     ("form.prototype.insert_edge", "Insert Edge"),
     ("form.prototype.insert_points", "Insert Point"),
     ("form.prototype.make_symmetric", "Symmetric"),
+    ("form.prototype.validate", "Check"),
     ("frame.rotate_member", "Rotate"),
     ("frame.trim", "Trim"),
     ("generator.insert", "Ordering Code"),
@@ -1379,6 +1425,8 @@ pub(crate) fn legacy_render_destination(c: &CommandSpec) -> Option<(&'static str
         "sheet.flat_pattern" => Some(("SHEET METAL", "FLAT")),
         "sheet.manage_rules" => Some(("MANAGE", "RULES")),
         "sheet.convert" | "solid.split_body" => Some(("MODEL", "MODIFY")),
+        // Create Form is on the Model tab too, where it starts a solid Form.
+        "form.prototype.create" => Some(("SURFACE", "FORMS")),
         "parameters.change" => Some(("MANAGE", "PARAMETERS")),
         "file.insert_mesh" | "file.save_mesh" => Some(("INSERT", "FILES")),
         "config.table" | "config.configure" => Some(("MANAGE", "CONFIGURATIONS")),
@@ -1551,6 +1599,16 @@ pub fn choosable_tabs() -> impl Iterator<Item = &'static str> {
     TABS.iter().copied().chain(SPECIALTY_TABS.iter().map(|o| o.tab))
 }
 
+/// Every ribbon tab SolidCraft itself has, the ones a sketch, Assemble mode or a form opens and the
+/// drawing and render tabs included; not a plugin workspace's own. Besides the workspaces, these
+/// are the places [`where_now`] can name.
+pub fn builtin_tabs() -> impl Iterator<Item = &'static str> {
+    choosable_tabs()
+        .chain(DRAWING_TABS.iter().copied())
+        .chain(RENDER_TABS.iter().copied())
+        .chain(crate::environment::ENVIRONMENTS.iter().map(|environment| environment.tab()))
+}
+
 /// The person's choice. Every tab is on until explicitly hidden.
 pub fn tab_turned_on(app: &crate::SolveApp, tab: &str) -> bool {
     choosable_tabs().any(|t| t == tab) && !app.preferences.hidden_toolbar_tabs.iter().any(|t| t == tab)
@@ -1578,10 +1636,6 @@ pub fn visible_tabs(app: &crate::SolveApp) -> Vec<&'static str> {
     }
     if crate::render_workspace::active(app) {
         return Vec::new();
-    }
-    // An environment drawing its own view (Form) shows only its own tab.
-    if let Some(env) = crate::environment::own_view(app) {
-        return vec![env.tab()];
     }
     if !app.toolbar_custom.tab_order.is_empty() {
         return ordered_tabs(app, &app.toolbar_custom.tab_order);
@@ -1815,6 +1869,48 @@ mod tests {
             screen_shader: None,
             screen_frames: false,
         }
+    }
+
+    /// Where the user is, most specific first: an open sketch, the tab it was opened from, the
+    /// workspace; in a plugin workspace, its ribbon's tab and its id.
+    #[test]
+    fn where_now_names_the_sketch_the_tab_and_the_workspace() {
+        let mut h = crate::scenario::Harness::new();
+        assert_eq!(where_now(&h.app), ["MODEL", "design"]);
+        h.app.ui.tab = "SHEET METAL".into();
+        assert_eq!(where_now(&h.app), ["SHEET METAL", "design"]);
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        assert_eq!(where_now(&h.app), ["SKETCH", "SHEET METAL", "design"]);
+        h.app.session.active_sketch = None;
+        h.app.ui.tab = "INSPECT".into();
+        h.app.ui.mode_return_tab = None;
+        crate::plugin_workspaces::discovered(&mut h.app, &[workspace_plugin()]);
+        enter(&mut h.app, "plugin:manufacture/cam").unwrap();
+        assert_eq!(current_workspace(&h.app), "plugin:manufacture/cam");
+        assert_eq!(where_now(&h.app), ["Machining", "plugin:manufacture/cam"]);
+    }
+
+    /// With the workspace following the view, a sketch suspended in another view is not where the
+    /// user is: the focused view's place is; back in the sketch's own view, the sketch is again.
+    /// Without that preference the sketch stays where the user is in every view.
+    #[test]
+    fn where_now_names_a_sketch_only_in_the_view_that_edits_it() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        assert!(h.app.preferences.workspace_follows_view);
+        let owner = h.app.docs.views.active().id;
+        let other = crate::documents::view_duplicate(&mut h.app, owner).unwrap();
+        crate::documents::focus_view(&mut h.app, owner);
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        assert_eq!(where_now(&h.app).first(), Some(&"SKETCH"));
+        crate::documents::focus_view(&mut h.app, other);
+        assert!(h.app.session.active_sketch.is_some(), "the sketch is suspended, not finished");
+        assert!(!where_now(&h.app).contains(&"SKETCH"), "{:?}", where_now(&h.app));
+        crate::documents::focus_view(&mut h.app, owner);
+        assert_eq!(where_now(&h.app).first(), Some(&"SKETCH"));
+        h.app.preferences.workspace_follows_view = false;
+        crate::documents::focus_view(&mut h.app, other);
+        assert_eq!(where_now(&h.app).first(), Some(&"SKETCH"), "without the preference the sketch is global");
     }
 
     #[test]
@@ -2412,7 +2508,9 @@ mod tests {
         assert_eq!(panels("DRAWING REVIEW"), ["CHANGES", "REVISION", "OUTPUT"]);
         let (tables, _) = layout("DRAWING PARTS", "TABLES", &specs).unwrap();
         assert_eq!(tables.iter().map(|command| command.id).collect::<Vec<_>>(), ["drawing.revision_table", "drawing.table.edit.planned"]);
-        assert!(tables.iter().all(|command| command.planned.is_some() && !command.info(&h.app.session).enabled));
+        // Revision Table works; Edit Table is still to come.
+        assert!(tables.iter().skip(1).all(|command| command.planned.is_some() && !command.info(&h.app.session).enabled));
+        assert!(tables.first().is_some_and(|command| command.planned.is_none()));
         h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
         h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[40,30]})).unwrap();
         h.app.run("sketch.finish", json!({})).unwrap();
@@ -2582,6 +2680,7 @@ mod tests {
                 "solid.combine",
                 "solid.finger_joint",
                 "solid.split_body",
+                "solid.parting_draft",
                 "solid.scale",
                 "solid.remove",
                 "sheet.convert",
