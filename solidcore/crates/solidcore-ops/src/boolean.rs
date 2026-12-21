@@ -1582,20 +1582,22 @@ mod tests {
             "subtract witness within vertex tolerance must not refute empty"
         );
         let sub_past = make_outer_shifted(0.005, 0.002);
-        let sub_refuted = session::run("witness_sub_past", |k| {
+        let sub_refuted_at = session::run("witness_sub_past", |k| {
             let a = sub_past.lock();
             let b = tool.lock();
             let w = Witnesses::of(k, &a, &b, BooleanOp::Subtract, Expect::SOLID)?;
-            Ok(Some(matches!(
-                w.refute(k),
-                Done::Refused(Error::EmptyRefuted { .. })
-            )))
+            Ok(Some(match w.refute(k) {
+                Done::Refused(Error::EmptyRefuted { at }) => Some(at),
+                _ => None,
+            }))
         })
         .unwrap()
         .unwrap();
-        assert!(
-            sub_refuted,
-            "subtract witness past vertex tolerance must still refute empty"
+        let at = sub_refuted_at.expect("subtract witness past vertex tolerance must refute empty");
+        assert_eq!(
+            sub_past.classify_point(at).unwrap(),
+            crate::PointClass::OnBoundary
         );
+        assert_eq!(tool.classify_point(at).unwrap(), crate::PointClass::Outside);
     }
 }

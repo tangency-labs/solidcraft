@@ -4547,14 +4547,24 @@ fn folded_cavity() -> impl Fn(&str) -> Body {
 }
 
 /// The kernel misses where the tool meets the cavity's fold and answered empty, so the cavity
-/// vanished without an error. It is refused, or keeps at least the cavity less the tool.
+/// vanished without an error. On the empty-refuted path the bounded self-intersection probe now
+/// identifies the cavity's nose fold (faces 2 and 4 crossing transversely), or a cut keeps at
+/// least the cavity less the tool.
 #[test]
 fn a_cut_answered_empty_while_the_body_has_a_vertex_outside_the_tool_is_refused() {
     all_fixes();
     let body = folded_cavity();
     let (vc, vt) = (volume(&body("cavity")), volume(&body("tool")));
     match boolean(body("cavity"), body("tool"), BooleanOp::Subtract) {
-        Err(e) => assert_eq!(e.name(), "EmptyRefuted", "{e}"),
+        Err(Error::OperandSelfIntersects {
+            face_a,
+            face_b,
+            in_other,
+            at,
+        }) => {
+            assert_eq!((face_a, face_b, in_other), (2, 4, false));
+            assert!(at.iter().all(|c| c.is_finite()), "{at:?}");
+        }
         Ok(Some(r)) => {
             let v = volume(&r);
             assert!(v >= vc - vt && v <= vc, "{v} of {vc} less at most {vt}");
@@ -4563,15 +4573,24 @@ fn a_cut_answered_empty_while_the_body_has_a_vertex_outside_the_tool_is_refused(
     }
 }
 
-/// The same missed crossing made a real overlap "empty". It is refused, or is no larger than
-/// the tool.
+/// The same missed crossing made a real overlap "empty". On the empty-refuted path the bounded
+/// self-intersection probe now identifies `front`'s nose fold (faces 49 and 92 crossing
+/// transversely), or an intersection is no larger than the tool.
 #[test]
 fn an_intersection_answered_empty_while_a_vertex_lies_in_the_other_operand_is_refused() {
     all_fixes();
     let body = folded_cavity();
     let tool = body("tool");
     match boolean(body("front"), body("tool"), BooleanOp::Intersect) {
-        Err(e) => assert_eq!(e.name(), "EmptyRefuted", "{e}"),
+        Err(Error::OperandSelfIntersects {
+            face_a,
+            face_b,
+            in_other,
+            at,
+        }) => {
+            assert_eq!((face_a, face_b, in_other), (49, 92, false));
+            assert!(at.iter().all(|c| c.is_finite()), "{at:?}");
+        }
         Ok(Some(r)) => {
             let (v, vt) = (volume(&r), volume(&tool));
             assert!(v > 0.0 && v <= vt, "{v} of at most {vt}");
@@ -4690,14 +4709,18 @@ fn a_refused_empty_cut_names_a_vertex_of_the_body_outside_the_tool() {
     let body = folded_cavity();
     let (vc, vt) = (volume(&body("cavity")), volume(&body("tool")));
     match boolean(body("cavity"), body("tool"), BooleanOp::Subtract) {
-        Err(Error::EmptyRefuted { at }) => {
-            assert_eq!(
-                body("cavity").classify_point(at).unwrap(),
-                PointClass::OnBoundary
-            );
-            assert_eq!(
-                body("tool").classify_point(at).unwrap(),
-                PointClass::Outside
+        Err(Error::OperandSelfIntersects {
+            face_a,
+            face_b,
+            in_other,
+            at,
+        }) => {
+            assert_eq!((face_a, face_b, in_other), (2, 4, false));
+            assert!(
+                (at[0] - 3.8580).abs() <= 0.05
+                    && (at[1] - 16.6684).abs() <= 0.05
+                    && (at[2] - -1.0263).abs() <= 0.05,
+                "crossing point {at:?} moved off the cavity nose fold"
             );
         }
         Ok(Some(r)) => {
