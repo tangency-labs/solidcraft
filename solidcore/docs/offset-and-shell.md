@@ -904,10 +904,14 @@ test still handles individual rounds at r ≤ t.
 **A collapsed rim on a collapsing round.** A section of a cap's rim can run
 along a round that also disappears in the inset. The ordinary collapse mating
 then finds no surviving face opposite the cap along that section's rails.
-When the rim is a closed chain of convex circular sections and each radius is
-within the wall, the shell removes the chain together on its cavity copy. The
-chain removal joins the cap and its supports along their sharp intersections.
-The offset then mates across the collapsed support rounds as usual.
+When the rim is the single loop of a plane cap, its four-sided convex circular
+sections form a closed chain, and each radius is within the wall, the shell can
+remove the chain on its cavity copy. It compares the stored analytic supports
+with the current neighbours and proves the full rail contacts. The chain edit
+joins the cap and its supports along their sharp intersections. If that
+replacement cannot be constructed, the cavity uses the original source.
+After a replacement, the offset mates across the collapsed support rounds as
+usual.
 
 In the section plane, take the rolling circle's centre as the origin. Its two
 support lines have unit outward normals n₀ and n₁ and stand at distance r.

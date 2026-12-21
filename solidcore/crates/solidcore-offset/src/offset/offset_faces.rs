@@ -2591,17 +2591,32 @@ pub(super) fn sharpen_inside_rounds(
     }
     let faces = crate::topology::brep::p1::faces(b, None)?;
     let collapsed_rim = collapsed_round_rim(k, b, &faces, open, wall)?;
+    let removed_rim = if collapsed_rim.is_empty() {
+        false
+    } else {
+        let members: Vec<_> = collapsed_rim.into_iter().collect();
+        match remove_cavity_rounds(k, b, open, &members) {
+            Ok(()) => true,
+            // Chain removal plans the sharp intersections and rolls back an
+            // unremovable edit. Such a rim cannot supply a cavity operand.
+            Err(e) if e.kind() == crate::error::ErrorKind::NotARemovableFillet => false,
+            Err(e) => return Err(e),
+        }
+    };
+    let faces = if removed_rim {
+        crate::topology::brep::p1::faces(b, None)?
+    } else {
+        faces
+    };
     let mut rounds = Vec::new();
     for f in faces {
         k.check_cancelled(OP)?;
-        if collapsed_rim.contains(&f)
-            || (!open.contains(&f) && inside_round_supports(k, b, f, open, wall, false)?.is_some())
-        {
+        if !open.contains(&f) && inside_round_supports(k, b, f, open, wall, false)?.is_some() {
             rounds.push(f);
         }
     }
     if rounds.is_empty() {
-        return Ok(false);
+        return Ok(removed_rim);
     }
     // Only the faces bordering the whole selection need to grow. A section at
     // the end of another section goes away with it.
@@ -2619,24 +2634,34 @@ pub(super) fn sharpen_inside_rounds(
                 continue;
             }
             let Some(s) = crate::topology::face::p2::surface(b, other)? else {
-                return Ok(false);
+                return Ok(removed_rim);
             };
             if !grows_exactly(s)? {
-                return Ok(false);
+                return Ok(removed_rim);
             }
         }
         // The chain edit joins opposite ends of four-sided sections. A lone
         // ring has no joins and uses the ordinary ring edit instead.
         if joins > 0 && (edges.len() != 4 || joins > 2) {
-            return Ok(false);
+            return Ok(removed_rim);
         }
     }
 
     // At a smooth corner all four edges of a section can be tangent. Remove
     // adjoining sections together so the chain identifies each section's ends.
+    remove_cavity_rounds(k, b, open, &rounds)?;
+    Ok(true)
+}
+
+fn remove_cavity_rounds(
+    k: &mut Kernel,
+    b: &mut Brep,
+    open: &[FaceId],
+    rounds: &[FaceId],
+) -> Result<()> {
     let editing = b.editing_enabled();
     b.set_editing_enabled(true);
-    let result = crate::blend::fillet_removal::delete_fillet_faces(k, b, &rounds, None);
+    let result = crate::blend::fillet_removal::delete_fillet_faces(k, b, rounds, None);
     b.set_editing_enabled(editing);
     result?;
     // A cap at a round's end may disappear if no area remains. Each selected
@@ -2648,7 +2673,7 @@ pub(super) fn sharpen_inside_rounds(
             SM_ERR,
         ));
     }
-    Ok(true)
+    Ok(())
 }
 
 /// Find whole planar rims made of collapsing round sections. At least one section
@@ -2775,6 +2800,21 @@ fn rim_contacts_proved(
             let Some(section) = rounds.get(f) else {
                 return Ok(false);
             };
+            let edges = face_edges(b, *f)?;
+            let [first, second, third, fourth] = edges.as_slice() else {
+                return Ok(false);
+            };
+            let opposite_rails = [[first, third], [second, fourth]]
+                .into_iter()
+                .any(|pair| pair.into_iter().all(|edge| section.rails.contains(edge)));
+            if !opposite_rails {
+                return Ok(false);
+            }
+            for edge in edges.iter().filter(|e| !section.rails.contains(e)) {
+                if !face_across(b, *edge, *f)?.is_some_and(|other| rim.contains(&other)) {
+                    return Ok(false);
+                }
+            }
             sections.extend(
                 section
                     .supports
