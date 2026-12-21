@@ -1168,6 +1168,64 @@ impl<'a> TangentTracer<'a> {
         Ok(false)
     }
 
+    /// One pass of [`Self::probe`] at radius `r`: the contact found along each of the
+    /// probe's directions into `hits`, and whether three neighbouring directions found it
+    /// along themselves (the surfaces read as coincident around `p`).
+    ///
+    /// # Errors
+    ///
+    /// Those of the evaluations and the solves.
+    fn probe_pass(
+        &self,
+        k: &Kernel,
+        p: &TcPt,
+        e1: Vec3,
+        e2: Vec3,
+        r: f64,
+        hits: &mut Vec<Vec3>,
+    ) -> Result<bool> {
+        let n = p.n;
+        hits.clear();
+        // whether the contact found in each direction lies along it
+        let mut along = [false; PROBE_DIRS as usize];
+        let cos_half_step = det::cos(PI / f64::from(PROBE_DIRS));
+        for (jj, along_jj) in (0..PROBE_DIRS).zip(along.iter_mut()) {
+            let th = 2.0 * PI * f64::from(jj) / f64::from(PROBE_DIRS);
+            let d = e1 * det::cos(th) + e2 * det::sin(th);
+            let Some(duv) = self.drop_dir(k, &p.x, d)? else {
+                continue;
+            };
+            let mut xg = [
+                p.x[0] + r * duv[0],
+                p.x[1] + r * duv[1],
+                p.x[2] + r * duv[2],
+                p.x[3] + r * duv[3],
+            ];
+            let q_pt = p.p + d * r;
+            let Some(q) = self.solve(k, &mut xg, SolveMode::Plane, q_pt, d, None, 0.0)? else {
+                continue;
+            };
+            let off = len(q.p - q_pt);
+            if off > 0.35 * r {
+                continue;
+            }
+            // a point where the surfaces are only within tolerance of each other is on
+            // no crossing to continue along (#18930)
+            if !self.tangent && self.meets(k, &q.x)? == Some(false) {
+                continue;
+            }
+            let h = q.p - p.p;
+            let h_t = h - n * n.dot(h);
+            *along_jj = h_t.dot(d) > cos_half_step * len(h_t);
+            hits.push(unit(h));
+        }
+        Ok(along
+            .iter()
+            .zip(along.iter().cycle().skip(1))
+            .zip(along.iter().cycle().skip(2))
+            .any(|((&a, &b), &c)| a && b && c))
+    }
+
     /// Not the fork's (#33606): whether the first surface, stepped from `p` by `r` both ways
     /// along some direction of the plane of `e1` and `e2` (unit, across the normal), lies
     /// farther than the tolerance from the second surface on both sides: a contact of higher
@@ -1194,11 +1252,13 @@ impl<'a> TangentTracer<'a> {
     /// Not the fork's (#33606): for [`Self::parts_within`], whether the first surface stepped
     /// from `p` by `r` along `d` lies farther than the tolerance from the second; `None` where
     /// the step leaves the first surface's domain, its point or drop cannot be made, or the
-    /// drop lands on the second surface's domain edge.
+    /// drop lands on the second surface's domain edge, or an evaluation or the drop fails
+    /// (main's probe read the point as coincident without them, #35153).
     ///
     /// # Errors
     ///
-    /// Those of the evaluations and the drops.
+    /// [`SolidError::Cancelled`] (and `OutOfFuel`) from the evaluations and the drops; every
+    /// other error reads as `None`.
     fn parts_along(&self, k: &Kernel, p: &TcPt, d: Vec3, r: f64) -> Result<Option<bool>> {
         let (Some(&first), Some(other), Some(&dom_a), Some(&dom_b)) = (
             self.surfaces.first(),
@@ -1208,7 +1268,7 @@ impl<'a> TangentTracer<'a> {
         ) else {
             return Ok(None);
         };
-        let Some(duv) = self.drop_dir(k, &p.x, d)? else {
+        let Some(duv) = unless_cancelled(self.drop_dir(k, &p.x, d))?.flatten() else {
             return Ok(None);
         };
         let uv = Point2::new(p.x[0] + r * duv[0], p.x[1] + r * duv[1]);
@@ -1218,12 +1278,16 @@ impl<'a> TangentTracer<'a> {
         let Ok(q) = first.evaluate_point(k, uv) else {
             return Ok(None);
         };
-        let drop = other.drop_point::<crate::surface::surface::p4::NoObject>(
-            k,
-            q,
-            &dom_b,
-            &crate::surface::surface::p5::DropPointOptions::default(),
-        )?;
+        let Some(drop) =
+            unless_cancelled(other.drop_point::<crate::surface::surface::p4::NoObject>(
+                k,
+                q,
+                &dom_b,
+                &crate::surface::surface::p5::DropPointOptions::default(),
+            ))?
+        else {
+            return Ok(None);
+        };
         let edge = 1e-9 * dom_b.max_dimension();
         if !drop.success || dom_b.is_point_on_boundary(drop.result_uv, edge).0 {
             return Ok(None);
@@ -1293,46 +1357,18 @@ impl<'a> TangentTracer<'a> {
         // largest radius ([`Self::parts_within`]).
         let mut r = 2e-3 * self.size;
         let mut hits: Vec<Vec3> = Vec::new();
+        let was_higher_order = self.higher_order.get();
         for attempt in 0..4 {
-            hits.clear();
-            // whether the contact found in each direction lies along it
-            let mut along = [false; PROBE_DIRS as usize];
-            let cos_half_step = det::cos(PI / f64::from(PROBE_DIRS));
-            for (jj, along_jj) in (0..PROBE_DIRS).zip(along.iter_mut()) {
-                let th = 2.0 * PI * f64::from(jj) / f64::from(PROBE_DIRS);
-                let d = e1 * det::cos(th) + e2 * det::sin(th);
-                let Some(duv) = self.drop_dir(k, &p.x, d)? else {
-                    continue;
-                };
-                let mut xg = [
-                    p.x[0] + r * duv[0],
-                    p.x[1] + r * duv[1],
-                    p.x[2] + r * duv[2],
-                    p.x[3] + r * duv[3],
-                ];
-                let q_pt = p.p + d * r;
-                let Some(q) = self.solve(k, &mut xg, SolveMode::Plane, q_pt, d, None, 0.0)? else {
-                    continue;
-                };
-                let off = len(q.p - q_pt);
-                if off > 0.35 * r {
-                    continue;
+            let coincident = match self.probe_pass(k, p, e1, e2, r, &mut hits) {
+                Ok(coincident) => coincident,
+                // past the first radius the point already read as coincident, main's answer
+                // (#35153): a pass that fails there keeps it, as any error but a cancellation
+                Err(e) if attempt > 0 && !e.is_cancelled() => {
+                    self.higher_order.set(was_higher_order);
+                    return Ok(-1);
                 }
-                // a point where the surfaces are only within tolerance of each other is on
-                // no crossing to continue along (#18930)
-                if !self.tangent && self.meets(k, &q.x)? == Some(false) {
-                    continue;
-                }
-                let h = q.p - p.p;
-                let h_t = h - n * n.dot(h);
-                *along_jj = h_t.dot(d) > cos_half_step * len(h_t);
-                hits.push(unit(h));
-            }
-            let coincident = along
-                .iter()
-                .zip(along.iter().cycle().skip(1))
-                .zip(along.iter().cycle().skip(2))
-                .any(|((&a, &b), &c)| a && b && c);
+                Err(e) => return Err(e),
+            };
             if !coincident {
                 break;
             }
@@ -1525,6 +1561,15 @@ pub(crate) fn tc_tangents(c: &[TcPt], closed: bool) -> Result<(Vec<Vec3>, Vec<f6
     Ok((tan, fd))
 }
 
+/// `r`, with any error but a cancellation (or `OutOfFuel`) as `None`.
+fn unless_cancelled<T>(r: Result<T>) -> Result<Option<T>> {
+    match r {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if e.is_cancelled() => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1620,6 +1665,66 @@ mod tests {
         let mut dirs = Vec::new();
         let n = tr.probe(&k, &p, &mut dirs).unwrap();
         (n, dirs)
+    }
+
+    /// #35153: two coincident patches read as coincident at the probe's first radius, as on
+    /// main. The second has a bare face owner, so its drops fail (`Unported`: the face's
+    /// tolerance cannot be reached); the higher-order test's drops failing must keep main's
+    /// answer, -1, not fail the probe. A cancellation is still let through.
+    #[test]
+    fn a_failed_drop_keeps_the_probe_coincident_but_a_cancellation_passes() {
+        use crate::geom::assert_array::labels::FACE_TYPE;
+        use crate::geom::attribute::ObjectKey;
+        use crate::geom::object::ObjectRef;
+        let a = plane_z(0.0);
+        let mut b = plane_z(0.0);
+        b.set_owner(Some(ObjectRef {
+            type_code: FACE_TYPE,
+            key: ObjectKey(1),
+        }));
+        let probe = |k: &Kernel| -> Result<i32> {
+            let doms = [
+                a.natural_uv_domain_with_nurb(k)?,
+                b.natural_uv_domain_with_nurb(k)?,
+            ];
+            // the drop the higher-order test makes does fail
+            assert!(matches!(
+                b.drop_point::<crate::surface::surface::p4::NoObject>(
+                    k,
+                    Vec3::ZERO,
+                    &doms[1],
+                    &crate::surface::surface::p5::DropPointOptions::default(),
+                ),
+                Err(SolidError::Unported { .. })
+            ));
+            let tr = TangentTracer::new([&a, &b], doms, 1e-6, 2.0);
+            let mut x = [0.5; 4];
+            let p = tr
+                .solve(
+                    k,
+                    &mut x,
+                    SolveMode::Free,
+                    Vec3::ZERO,
+                    Vec3::ZERO,
+                    None,
+                    0.0,
+                )?
+                .expect("the coincident patches meet");
+            let n = tr.probe(k, &p, &mut Vec::new())?;
+            // main's answer keeps the solves undamped
+            assert!(!tr.higher_order.get());
+            Ok(n)
+        };
+        assert_eq!(probe(&Kernel::default()).unwrap(), -1);
+        // that drop polls no cancellation before it fails; one that does is let through
+        assert!(matches!(
+            unless_cancelled::<()>(Err(SolidError::cancelled("drop"))),
+            Err(SolidError::Cancelled { .. })
+        ));
+        assert!(matches!(
+            unless_cancelled::<()>(Err(SolidError::unported("drop", "test"))),
+            Ok(None)
+        ));
     }
 
     /// The plane `z = 0` over `[cx - 1, cx + 1] x [cy - 1, cy + 1]`, as a plane.
