@@ -9062,11 +9062,13 @@ pub fn fillet_variable_chain_from_section(
     })
 }
 
-/// The (position, radius) points of the rolling-ball law along the chain `edges` (indices into
-/// the body's native edge list, one open chain between the same two faces, 0 at its end nearest
-/// `start`) whose round touches the face the hold line `hold` lies on along that line: the
-/// kernel's [`FilletLaw::hold_line_radii`], in order of position from 0 to 1, for the law of
-/// [`fillet_variable_chain_from`]. Each point of `hold` is taken to the nearest point of its face.
+/// The points of the rolling-ball law along the chain `edges` (indices into the body's native
+/// edge list, one open chain between the same two faces, 0 at its end nearest `start`) whose
+/// round touches one of the two, the face whose surface is nearer the point `on`, along the hold
+/// line `hold`: the kernel's [`FilletLaw::hold_line_radii`], each `[position, radius, reach]`
+/// (`reach` how far the line lies from the chain there), in order of position from 0 to 1, for
+/// the law of [`fillet_variable_chain_from`]. Each point of `hold` is taken to the nearest point
+/// of the face's surface.
 ///
 /// # Errors
 /// [`Error::Argument`] for no edges, an edge index out of range or named twice, or a point that
@@ -9079,9 +9081,15 @@ pub fn hold_line_radii(
     edges: &[usize],
     start: [f64; 3],
     hold: &[[f64; 3]],
-) -> Result<Vec<(f64, f64)>> {
+    on: [f64; 3],
+) -> Result<Vec<[f64; 3]>> {
     let finite = |p: &[f64; 3]| p.iter().all(|x| x.is_finite());
-    if edges.is_empty() || !finite(&start) || hold.len() < 2 || !hold.iter().all(finite) {
+    if edges.is_empty()
+        || !finite(&start)
+        || !finite(&on)
+        || hold.len() < 2
+        || !hold.iter().all(finite)
+    {
         return Err(Error::Argument);
     }
     read_body("hold_line_radii", body, |k, b| {
@@ -9097,10 +9105,13 @@ pub fn hold_line_radii(
             ids.push(e);
         }
         let pts: Vec<Vec3> = hold.iter().map(|&[x, y, z]| Vec3::new(x, y, z)).collect();
-        let [x, y, z] = start;
+        let at = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
         Ok(
-            match FilletLaw::hold_line_radii(k, b, &ids, Vec3::new(x, y, z), &pts)? {
-                Ok(law) => Ok(law),
+            match FilletLaw::hold_line_radii(k, b, &ids, at(start), &pts, at(on))? {
+                Ok(law) => Ok(law
+                    .iter()
+                    .map(|p| [p.position, p.radius, p.reach])
+                    .collect()),
                 Err(why) => Err(Error::Unsupported(why)),
             },
         )

@@ -20,7 +20,7 @@ mod hold_line;
 mod radii;
 
 pub use arc_length::ArcLengthMap;
-pub use hold_line::{HoldRefusal, HOLD_END_SLACK, HOLD_SAMPLES};
+pub use hold_line::{HoldPoint, HoldRefusal, HOLD_END_SLACK, HOLD_SAMPLES};
 
 /// Why an evaluation asked for one derivative has it: it returns the point and the
 /// derivative.

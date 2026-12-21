@@ -1743,7 +1743,7 @@ pub fn fillet_variable_spline(_body: &Body, _edge_at: Vec3, _start: Vec3, _splin
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn fillet_hold_line(_body: &Body, _edges: &[Vec3], _hold: &[Vec3]) -> Result<Body> {
+pub fn fillet_hold_line(_body: &Body, _edges: &[Vec3], _hold: &[Vec3], _first: usize, _at: Vec3) -> Result<Body> {
     refused("fillet hold line")
 }
 

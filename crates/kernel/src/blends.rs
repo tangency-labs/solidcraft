@@ -176,19 +176,21 @@ pub fn fillet_variable_spline_chain(body: &Body, edges: &[Vec3], start: Vec3, sp
     }
 }
 
-/// Round a chain of edges between the same two faces with the rolling ball whose contact with one
-/// of them follows the hold line `hold`, a polyline on or near that face from one end of the chain
-/// to the other: the radius varies along the chain so that the round meets that face along the
-/// line.
+/// Round the seam at `edges` (a chain of edges between the same two faces) of a body sewn from two
+/// with the rolling ball whose contact with one of the faces follows the hold line `hold`, a
+/// polyline on or near that face from one end of the seam to the other: the face sewn from body
+/// `first` of the two (where the stitch's history does not say which, the face nearest `at`). The
+/// radius varies along the seam so that the round meets that face along the line
+/// ([`adapter::hold_line_law`]); [`fillet_variable_spline_chain`] makes the round.
 ///
 /// # Errors
-/// A hold line no round follows (it touches the other face, turns back along the chain or stops
-/// short of an end), refused with why; those of [`fillet_variable_spline_chain`].
-pub fn fillet_hold_line(body: &Body, edges: &[Vec3], hold: &[Vec3]) -> Result<Body> {
-    let op = OpKind::Fillet;
-    match which(op) {
-        Which::Solidcore => crate::held_kernel::reran(op.name(), || adapter::fillet_hold_line_chain(body, edges, hold)),
-    }
+/// A hold line no round follows (it touches the other face, turns back along the seam, stops
+/// short of an end or bends too often), refused with why; those of
+/// [`fillet_variable_spline_chain`].
+pub fn fillet_hold_line(body: &Body, edges: &[Vec3], hold: &[Vec3], first: usize, at: Vec3) -> Result<Body> {
+    let law = adapter::hold_line_law(body, edges, hold, first, at)?;
+    let start = hold.first().copied().unwrap_or(at);
+    fillet_variable_spline_chain(body, edges, start, &law)
 }
 
 /// [`crate::fillet`] of `radius`, each edge whose round is too large for its faces tapered to

@@ -19,10 +19,12 @@
 //! On two planes at an angle `phi` meeting in a straight edge, a hold line at the distance `w` from
 //! the edge gives `r = w tan(phi / 2)`; at a right angle `r = w`.
 //!
-//! The hold line is sampled at [`HOLD_SAMPLES`] points evenly along its length, each taken to the
-//! nearest point of `A`'s surface. The positions must run one way along the chain, and the line must
-//! reach both ends of it: within [`HOLD_END_SLACK`] of the chain an end is carried on from the two
-//! samples nearest it, and a line running past an end is cut where its position passes it.
+//! The hold line is read at each of its own points and at [`HOLD_SAMPLES`] more evenly along its
+//! length, each taken to the nearest point of `A`'s surface. The positions must run one way along the
+//! chain, and the line must reach both ends of it: within [`HOLD_END_SLACK`] of the chain an end is
+//! carried on from the two samples nearest it. A line running past an end is cut there: past the end
+//! of an edge the position goes on along the edge's tangent, so it passes 0 or 1 and is cut where it
+//! does; where `A`'s surface itself ends first, the line is cut at the surface's end.
 //!
 //! No recursion.
 
@@ -41,8 +43,29 @@ use crate::{Result, SolidError, Vec3};
 
 const OP: &str = "blend::fillet_law::FilletLaw::hold_line_radii";
 
-/// How many points of the hold line the law is taken through.
-pub const HOLD_SAMPLES: usize = 33;
+/// How many points evenly along the hold line are read besides its own.
+pub const HOLD_SAMPLES: usize = 129;
+
+/// Points of the line nearer than this share of its length are read as one.
+const SAME_POINT: f64 = 1e-6;
+
+/// How far off the end of a surface, as a share of the chain, a point of the line is past it.
+const OFF_END: f64 = 1e-7;
+
+/// Bisections that find where the line runs off the end of its surface.
+const END_STEPS: usize = 60;
+
+/// One point of a hold line's law: the position along the chain (0 to 1), the ball's radius
+/// there, and how far the hold line lies from the chain.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HoldPoint {
+    /// Along the chain, 0 at its start and 1 at its end.
+    pub position: f64,
+    /// The ball's radius there.
+    pub radius: f64,
+    /// The hold line's distance from the chain there.
+    pub reach: f64,
+}
 
 /// How far, as a share of the chain, the hold line may stop short of an end of the chain and
 /// still be carried on to it.
@@ -77,16 +100,24 @@ impl Side3<'_> {
         }
         Ok((near.closest.point, n * (1.0 / len)))
     }
+
+    /// Whether `p` lies past an end of the surface, by more than `slack`: its nearest point is
+    /// then on the surface's boundary, off to the side of the normal there.
+    fn past_end(&self, k: &Kernel, p: Vec3, slack: f64) -> Result<bool> {
+        let (q, n) = self.foot(k, p)?;
+        let w = p - q;
+        Ok((w - n * w.dot(n)).length() > slack)
+    }
 }
 
 impl FilletLaw {
-    /// The (position, radius) points of the rolling-ball law along the chain `edges` (of `b`, one
-    /// open chain between the same two faces, 0 at its end nearest `start`) whose round touches
-    /// the face the hold line `hold` lies on along that line (module docs), in order of position,
-    /// the first at 0 and the last at 1.
+    /// The points of the rolling-ball law along the chain `edges` (of `b`, one open chain between
+    /// the same two faces, 0 at its end nearest `start`) whose round touches the face `on` lies on
+    /// (the one of the two whose surface is nearer that point) along the hold line `hold` (module
+    /// docs), in order of position, the first at 0 and the last at 1.
     ///
     /// `Ok(Err(why))` for a hold line no law follows: edges that are not one open chain between
-    /// two faces, a line of fewer than two points or off both faces, one that touches the other
+    /// two faces, a line of fewer than two points or off the face, one that touches the other
     /// face, one whose ball finds no radius, one that turns back along the chain, or one that
     /// does not reach both ends of it.
     ///
@@ -98,11 +129,12 @@ impl FilletLaw {
         edges: &[EdgeId],
         start: Vec3,
         hold: &[Vec3],
-    ) -> Result<std::result::Result<Vec<(f64, f64)>, HoldRefusal>> {
+        on: Vec3,
+    ) -> Result<std::result::Result<Vec<HoldPoint>, HoldRefusal>> {
         if hold.len() < 2
             || hold
                 .iter()
-                .chain([&start])
+                .chain([&start, &on])
                 .any(|p| ![p.x, p.y, p.z].iter().all(|x| x.is_finite()))
         {
             return Ok(Err("a hold line needs two or more finite points"));
@@ -119,10 +151,8 @@ impl FilletLaw {
             ));
         };
         let (sa, sb) = (face_surface(b, fa)?, face_surface(b, fb)?);
-        // the hold line's face: the one nearer its first point
-        let p0 = hold.first().copied().unwrap_or(start);
-        let da = surface_closest_point(k, sa, p0)?.closest.distance;
-        let db = surface_closest_point(k, sb, p0)?.closest.distance;
+        let da = surface_closest_point(k, sa, on)?.closest.distance;
+        let db = surface_closest_point(k, sb, on)?.closest.distance;
         let (on, other, other_face) = if da <= db {
             (Side3 { surface: sa }, Side3 { surface: sb }, fb)
         } else {
@@ -147,8 +177,12 @@ impl FilletLaw {
         }
         let other_points = face_points(b, other_face)?;
         let scale = chain_scale(k, b, edges)?;
-        let mut samples: Vec<(f64, f64)> = Vec::new();
-        for p in resample(hold, HOLD_SAMPLES) {
+        let line = match on_surface(k, &on, &stations(hold, HOLD_SAMPLES), OFF_END * scale)? {
+            Ok(line) => line,
+            Err(why) => return Ok(Err(why)),
+        };
+        let mut samples: Vec<HoldPoint> = Vec::new();
+        for p in line {
             let (h, n) = on.foot(k, p)?;
             // the side of the hold line's face the other face stands on
             let lean = other_points
@@ -180,10 +214,14 @@ impl FilletLaw {
                 return Ok(Err("no ball on the hold line touches the other face"));
             };
             let c = h + n * r;
-            let Some(s) = position(k, b, &parts, c)? else {
+            let Some((position, foot)) = position(k, b, &parts, c, scale)? else {
                 return Ok(Err("a ball on the hold line finds no point of the chain"));
             };
-            samples.push((s, r));
+            samples.push(HoldPoint {
+                position,
+                radius: r,
+                reach: h.distance(foot),
+            });
         }
         Ok(ends(samples))
     }
@@ -236,43 +274,103 @@ fn chain_scale(k: &Kernel, b: &Brep, edges: &[EdgeId]) -> Result<f64> {
     })
 }
 
-/// `n` points evenly along the polyline `pts` by length, its ends among them.
-fn resample(pts: &[Vec3], n: usize) -> Vec<Vec3> {
-    let lengths: Vec<f64> = pts
-        .windows(2)
-        .map(|w| match w {
-            [a, b] => a.distance(*b),
-            _ => 0.0,
-        })
-        .collect();
-    let total: f64 = lengths.iter().sum();
+/// The points of the polyline `pts` and `n` more evenly along it by length, in order, none
+/// nearer than [`SAME_POINT`] of its length to the one before (its ends always among them).
+fn stations(pts: &[Vec3], n: usize) -> Vec<Vec3> {
+    let mut along = vec![0.0];
+    let mut total = 0.0;
+    for w in pts.windows(2) {
+        if let [a, b] = w {
+            total += a.distance(*b);
+        }
+        along.push(total);
+    }
     let (Some(&first), Some(&last)) = (pts.first(), pts.last()) else {
         return Vec::new();
     };
     if total.is_nan() || total <= 0.0 || n < 2 {
         return vec![first, last];
     }
-    let mut out = Vec::new();
-    let (mut seg, mut before) = (0usize, 0.0);
-    for j in 0..n {
-        let at = total * j as f64 / (n - 1) as f64;
-        while seg + 1 < lengths.len() && before + lengths.get(seg).copied().unwrap_or(0.0) < at {
-            before += lengths.get(seg).copied().unwrap_or(0.0);
-            seg += 1;
+    let mut out = vec![first];
+    let mut at_last = 0.0;
+    let mut push = |at: f64, p: Vec3| {
+        if at - at_last > SAME_POINT * total && total - at > SAME_POINT * total {
+            out.push(p);
+            at_last = at;
         }
-        let len = lengths.get(seg).copied().unwrap_or(0.0);
-        let (Some(&a), Some(&b)) = (pts.get(seg), pts.get(seg + 1)) else {
-            out.push(last);
+    };
+    let mut j = 1;
+    for (w, span) in pts.windows(2).zip(along.windows(2)) {
+        let ([a, b], [from, to]) = (w, span) else {
             continue;
         };
-        let t = if len > 0.0 {
-            ((at - before) / len).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        out.push(if j + 1 == n { last } else { a + (b - a) * t });
+        #[allow(clippy::cast_precision_loss)]
+        let even = |j: usize| total * j as f64 / (n - 1) as f64;
+        while j + 1 < n && even(j) < *to {
+            let t = ((even(j) - from) / (to - from)).clamp(0.0, 1.0);
+            push(even(j), *a + (*b - *a) * t);
+            j += 1;
+        }
+        push(*to, *b);
     }
+    out.push(last);
     out
+}
+
+/// The stretch of the line `pts` over the surface of `on`: the points past an end of it
+/// ([`Side3::past_end`]) left out, the line cut where it crosses the end. A line that leaves
+/// the surface and comes back is refused, and one that never meets it.
+fn on_surface(
+    k: &Kernel,
+    on: &Side3<'_>,
+    pts: &[Vec3],
+    slack: f64,
+) -> Result<std::result::Result<Vec<Vec3>, HoldRefusal>> {
+    let mut over = Vec::new();
+    for p in pts {
+        over.push(!on.past_end(k, *p, slack)?);
+    }
+    let (Some(from), Some(to)) = (over.iter().position(|o| *o), over.iter().rposition(|o| *o))
+    else {
+        return Ok(Err("the hold line is off its surface"));
+    };
+    if over.iter().take(to).skip(from).any(|o| !o) {
+        return Ok(Err("the hold line leaves its surface and comes back"));
+    }
+    // the last point over the surface on the way from `inside`, over it, to `outside`
+    let end = |inside: Vec3, outside: Vec3| -> Result<Vec3> {
+        let (mut a, mut b) = (0.0, 1.0);
+        for _ in 0..END_STEPS {
+            let m = 0.5 * (a + b);
+            if on.past_end(k, inside + (outside - inside) * m, slack)? {
+                b = m;
+            } else {
+                a = m;
+            }
+        }
+        Ok(inside + (outside - inside) * a)
+    };
+    let mut out: Vec<Vec3> = pts.iter().take(to + 1).skip(from).copied().collect();
+    let length: f64 = pts.windows(2).fold(0.0, |sum, w| match w {
+        [a, b] => sum + a.distance(*b),
+        _ => sum,
+    });
+    let apart = SAME_POINT * length;
+    if let (Some(&inside), Some(&outside)) = (pts.get(to), pts.get(to + 1)) {
+        let cut = end(inside, outside)?;
+        if cut.distance(inside) > apart {
+            out.push(cut);
+        }
+    }
+    if let (Some(&inside), Some(&outside)) =
+        (pts.get(from), from.checked_sub(1).and_then(|i| pts.get(i)))
+    {
+        let cut = end(inside, outside)?;
+        if cut.distance(inside) > apart {
+            out.insert(0, cut);
+        }
+    }
+    Ok(Ok(out))
 }
 
 /// The root of `f` above 0, `f(0) = f0 > 0`: bracketed by doubling from the scale's millionth,
@@ -325,16 +423,19 @@ fn root(f: &impl Fn(f64) -> Result<f64>, f0: f64, scale: f64) -> Result<Option<f
     Ok(Some(0.5 * (lo + hi)))
 }
 
-/// The position along the chain (its parts: edge, reversed, from, to) of the foot of `c` on it:
-/// the edge whose nearest point is nearest, the position in proportion to its parameter.
+/// The position along the chain (its parts: edge, reversed, from, to) of the foot of `c` on it,
+/// and that foot: the edge whose nearest point is nearest, the position in proportion to its
+/// parameter. Past an end of the chain (`c` ahead of the edge's end along its tangent there) the
+/// position goes on, below 0 or above 1, by the distance over the chain's length `scale`.
 fn position(
     k: &Kernel,
     b: &Brep,
     parts: &[(EdgeId, bool, f64, f64)],
     c: Vec3,
-) -> Result<Option<f64>> {
-    let mut best: Option<(f64, f64)> = None;
-    for &(e, reversed, from, to) in parts {
+    scale: f64,
+) -> Result<Option<(f64, Vec3)>> {
+    let mut best: Option<(f64, f64, Vec3)> = None;
+    for (n, &(e, reversed, from, to)) in parts.iter().enumerate() {
         let Some(curve) = b.edge(e)?.curve.as_ref() else {
             return Ok(None);
         };
@@ -343,56 +444,83 @@ fn position(
         if hi.is_nan() || lo.is_nan() || hi <= lo {
             return Ok(None);
         }
+        // how far `c` lies past the edge's end at `t`, along its tangent out of the edge there
+        let past = |t: f64, out: f64| -> Result<f64> {
+            let d = curve.evaluate(k, t, 1, false, true)?;
+            let (Some(&p), Some(&v)) = (d.first(), d.get(1)) else {
+                return Ok(0.0);
+            };
+            let beyond = (c - p).dot(v) * out / v.length();
+            Ok(if beyond.is_finite() {
+                beyond.max(0.0)
+            } else {
+                0.0
+            })
+        };
         let t = curve_closest_point(k, curve, c)?.parameter.max(lo).min(hi);
-        let d = curve.evaluate_point(k, t)?.distance(c);
+        let foot = curve.evaluate_point(k, t)?;
+        let d = foot.distance(c);
         let along = (t - lo) / (hi - lo);
         let along = if reversed { 1.0 - along } else { along };
-        let s = from + along * (to - from);
-        if best.is_none_or(|(bd, _)| d < bd) {
-            best = Some((d, s));
+        let mut s = from + along * (to - from);
+        if along <= 0.0 && n == 0 {
+            s -= past(t, if reversed { 1.0 } else { -1.0 })? / scale;
+        } else if along >= 1.0 && n + 1 == parts.len() {
+            s += past(t, if reversed { -1.0 } else { 1.0 })? / scale;
+        }
+        if best.is_none_or(|(bd, _, _)| d < bd) {
+            best = Some((d, s, foot));
         }
     }
-    Ok(best.map(|(_, s)| s))
+    Ok(best.map(|(_, s, foot)| (s, foot)))
 }
 
 /// The samples as a law from 0 to 1: in order of position (turned round if they run back), cut
 /// where they pass an end and carried on to an end they stop short of (module docs).
-fn ends(mut samples: Vec<(f64, f64)>) -> std::result::Result<Vec<(f64, f64)>, HoldRefusal> {
-    if matches!((samples.first(), samples.last()), (Some(a), Some(b)) if a.0 > b.0) {
+fn ends(mut samples: Vec<HoldPoint>) -> std::result::Result<Vec<HoldPoint>, HoldRefusal> {
+    if matches!((samples.first(), samples.last()), (Some(a), Some(b)) if a.position > b.position) {
         samples.reverse();
     }
     if samples
         .windows(2)
-        .any(|w| matches!(w, [a, b] if b.0 <= a.0))
+        .any(|w| matches!(w, [a, b] if b.position <= a.position))
     {
         return Err("the hold line turns back along the chain");
     }
-    // the radius at `s`, straight between (or on from) the samples `a` and `b`
-    let along = |a: (f64, f64), b: (f64, f64), s: f64| a.1 + (b.1 - a.1) * (s - a.0) / (b.0 - a.0);
-    let mut out: Vec<(f64, f64)> = Vec::new();
+    // the point at `s`, straight between (or on from) the samples `a` and `b`
+    let along = |a: HoldPoint, b: HoldPoint, s: f64| {
+        let t = (s - a.position) / (b.position - a.position);
+        HoldPoint {
+            position: s,
+            radius: a.radius + (b.radius - a.radius) * t,
+            reach: a.reach + (b.reach - a.reach) * t,
+        }
+    };
+    let mut out: Vec<HoldPoint> = Vec::new();
     for (i, &p) in samples.iter().enumerate() {
         let next = samples.get(i + 1).copied();
-        if p.0 < 0.0 {
-            if let Some(q) = next.filter(|q| q.0 > 0.0) {
-                out.push((0.0, along(p, q, 0.0)));
+        if p.position < 0.0 {
+            if let Some(q) = next.filter(|q| q.position > 0.0) {
+                out.push(along(p, q, 0.0));
             }
             continue;
         }
-        if p.0 > 1.0 {
-            if let Some(&a) = out.last().filter(|a| a.0 < 1.0) {
-                out.push((1.0, along(a, p, 1.0)));
+        if p.position > 1.0 {
+            let before = i.checked_sub(1).and_then(|j| samples.get(j)).copied();
+            if let Some(a) = before.filter(|a| a.position < 1.0) {
+                out.push(along(a, p, 1.0));
             }
             break;
         }
         out.push(p);
     }
     match (out.first().copied(), out.get(1).copied()) {
-        (Some(a), Some(b)) if a.0 > 0.0 && a.0 <= HOLD_END_SLACK => {
+        (Some(a), Some(b)) if a.position > 0.0 && a.position <= HOLD_END_SLACK => {
             if let Some(first) = out.first_mut() {
-                *first = (0.0, along(a, b, 0.0));
+                *first = along(a, b, 0.0);
             }
         }
-        (Some(a), Some(_)) if a.0 > 0.0 => {
+        (Some(a), Some(_)) if a.position > 0.0 => {
             return Err("the hold line stops short of the start of the chain")
         }
         (Some(_), Some(_)) => {}
@@ -400,17 +528,20 @@ fn ends(mut samples: Vec<(f64, f64)>) -> std::result::Result<Vec<(f64, f64)>, Ho
     }
     let n = out.len();
     match (out.get(n.wrapping_sub(2)).copied(), out.last().copied()) {
-        (Some(a), Some(b)) if b.0 < 1.0 && b.0 >= 1.0 - HOLD_END_SLACK => {
+        (Some(a), Some(b)) if b.position < 1.0 && b.position >= 1.0 - HOLD_END_SLACK => {
             if let Some(last) = out.last_mut() {
-                *last = (1.0, along(a, b, 1.0));
+                *last = along(a, b, 1.0);
             }
         }
-        (Some(_), Some(b)) if b.0 < 1.0 => {
+        (Some(_), Some(b)) if b.position < 1.0 => {
             return Err("the hold line stops short of the end of the chain")
         }
         _ => {}
     }
-    if out.iter().any(|&(_, r)| !(r.is_finite() && r > 0.0)) {
+    if out
+        .iter()
+        .any(|p| !(p.radius.is_finite() && p.radius > 0.0))
+    {
         return Err("the hold line gives a radius that is not positive");
     }
     Ok(out)
@@ -420,17 +551,19 @@ fn ends(mut samples: Vec<(f64, f64)>) -> std::result::Result<Vec<(f64, f64)>, Ho
 mod tests {
     use super::*;
 
-    /// A straight polyline is resampled evenly, its ends kept exactly.
+    /// A polyline is read evenly by length and at its own points, its ends kept exactly.
     #[test]
-    fn a_hold_line_is_sampled_evenly_by_length() {
+    fn a_hold_line_is_read_evenly_and_at_its_own_points() {
         let pts = [
             Vec3::new(0.0, 0.0, 0.0),
             Vec3::new(1.0, 0.0, 0.0),
             Vec3::new(4.0, 0.0, 0.0),
         ];
-        let s = resample(&pts, 5);
-        let xs: Vec<f64> = s.iter().map(|p| p.x).collect();
+        let xs: Vec<f64> = stations(&pts, 5).iter().map(|p| p.x).collect();
         assert_eq!(xs, vec![0.0, 1.0, 2.0, 3.0, 4.0]);
+        let s = stations(&pts, 3);
+        let xs: Vec<f64> = s.iter().map(|p| p.x).collect();
+        assert_eq!(xs, vec![0.0, 1.0, 2.0, 4.0]);
     }
 
     /// The root of `r -> w - r` (a hold line `w` from the edge between two planes square to each
@@ -456,13 +589,25 @@ mod tests {
     /// one further short, or a line turning back, is refused.
     #[test]
     fn the_law_runs_from_end_to_end() {
-        let law = ends(vec![(-0.5, 1.0), (0.5, 2.0), (1.5, 3.0)]).unwrap();
+        let law_of = |pts: &[(f64, f64)]| {
+            let points = pts.iter().map(|&(position, radius)| HoldPoint {
+                position,
+                radius,
+                reach: radius,
+            });
+            ends(points.collect()).map(|law| {
+                law.iter()
+                    .map(|p| (p.position, p.radius))
+                    .collect::<Vec<_>>()
+            })
+        };
+        let law = law_of(&[(-0.5, 1.0), (0.5, 2.0), (1.5, 3.0)]).unwrap();
         assert_eq!(law, vec![(0.0, 1.5), (0.5, 2.0), (1.0, 2.5)]);
-        let law = ends(vec![(1.0, 3.0), (0.5, 2.0), (0.01, 1.02)]).unwrap();
+        let law = law_of(&[(1.0, 3.0), (0.5, 2.0), (0.01, 1.02)]).unwrap();
         assert_eq!(law.first().map(|p| p.0), Some(0.0));
         assert!((law.first().unwrap().1 - 1.0).abs() < 1e-12);
-        assert!(ends(vec![(0.1, 1.0), (1.0, 2.0)]).is_err());
-        assert!(ends(vec![(0.0, 1.0), (0.9, 2.0)]).is_err());
-        assert!(ends(vec![(0.0, 1.0), (0.6, 2.0), (0.4, 2.0), (1.0, 1.0)]).is_err());
+        assert!(law_of(&[(0.1, 1.0), (1.0, 2.0)]).is_err());
+        assert!(law_of(&[(0.0, 1.0), (0.9, 2.0)]).is_err());
+        assert!(law_of(&[(0.0, 1.0), (0.6, 2.0), (0.4, 2.0), (1.0, 1.0)]).is_err());
     }
 }
