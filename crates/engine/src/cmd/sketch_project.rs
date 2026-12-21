@@ -1244,11 +1244,23 @@ pub(super) fn add_link(
     src: LinkSource,
     placement: Option<LinkPlacement>,
 ) -> Result<String> {
-    add_link_unless_present(s, doc, id, sk, kind, src, placement, false).map(|l| l.unwrap_or_default())
+    add_link_unless_present(s, doc, id, sk, kind, src, placement, false).map(|added| match added {
+        Added::Link(link) => link,
+        Added::Present(_) => String::new(),
+    })
 }
 
-/// [`add_link`], or `None` (nothing added) when `skip_present` and everything `src` resolves to
-/// is linked into the sketch already.
+/// What [`add_link_unless_present`] did.
+enum Added {
+    /// A new link, by id.
+    Link(String),
+    /// Nothing: everything the reference resolves to is in the sketch already, shown by these
+    /// links (see [`Sketch::links_showing`]).
+    Present(Vec<String>),
+}
+
+/// [`add_link`], or [`Added::Present`] (nothing added) when `skip_present` and everything `src`
+/// resolves to is linked into the sketch already.
 fn add_link_unless_present(
     s: &Session,
     doc: &Document,
@@ -1258,7 +1270,7 @@ fn add_link_unless_present(
     src: LinkSource,
     placement: Option<LinkPlacement>,
     skip_present: bool,
-) -> Result<Option<String>> {
+) -> Result<Added> {
     if let Some(placement) = placement {
         let new = resolve_new_placed(s, doc, id, kind, &src, &placement)?;
         let r = new.resolved;
@@ -1267,7 +1279,7 @@ fn add_link_unless_present(
             _ => sk.link_geometry_present(&r.geom),
         };
         if skip_present && r.wires.is_empty() && present {
-            return Ok(None);
+            return Ok(Added::Present(sk.links_showing(&r.geom, kind)));
         }
         let link = sk.add_link_with_wires(kind, r.source, &r.geom, &r.wires)?;
         sk.set_link_curve_edges(&link, &r.geom, &r.edge_names);
@@ -1277,7 +1289,7 @@ fn add_link_unless_present(
             l.edge_name = new.edge_name;
             l.placement = Some(LinkPlacement { seen: Some(new.seen), ..placement });
         }
-        return Ok(Some(link));
+        return Ok(Added::Link(link));
     }
     let doc = placed_candidate(s, doc);
     let vals = if sketch_plane_needs_params(&doc, id) || link_source_needs_params(&src) {
@@ -1300,7 +1312,7 @@ fn add_link_unless_present(
         _ => sk.link_geometry_present(&r.geom),
     };
     if skip_present && r.wires.is_empty() && present {
-        return Ok(None);
+        return Ok(Added::Present(sk.links_showing(&r.geom, kind)));
     }
     // A mesh body is one face whose name says nothing of the flat patch picked: the link keeps
     // the point instead (#13464), as an edge of a mesh body keeps no name.
@@ -1335,7 +1347,7 @@ fn add_link_unless_present(
         l.vertex_name = vertex_name;
         l.sketch_placements = sketch_placements;
     }
-    Ok(Some(link))
+    Ok(Added::Link(link))
 }
 
 /// Make the curves of `link` construction geometry: references to draw against, left out of
@@ -1401,10 +1413,12 @@ fn run_links(s: &mut Session, p: &Value, cmd: &str, kind: LinkKind, projection_l
         // projected before), or intersecting what was intersected before, would lay a second copy
         // over the first: those references are skipped.
         let mut present = Vec::new();
+        // The same, each with the references that already show it, for the refusal (#34593).
+        let mut shown = Vec::new();
         for (src, placement) in picks {
             let what = src.describe();
             match add_link_unless_present(s, doc, id, sk, kind, src, placement, matches!(kind, LinkKind::Project | LinkKind::Intersect)) {
-                Ok(Some(l)) => {
+                Ok(Added::Link(l)) => {
                     let (curves, points) = link_parts(sk, &l);
                     if construction {
                         mark_construction(sk, &l);
@@ -1416,18 +1430,44 @@ fn run_links(s: &mut Session, p: &Value, cmd: &str, kind: LinkKind, projection_l
                     }
                     out.push(result);
                 }
-                Ok(None) => present.push(what),
+                Ok(Added::Present(links)) => {
+                    shown.push(shown_as(sk, &what, &links));
+                    present.push(what);
+                }
                 Err(e) => return Err(bad(cmd, format!("{what}: {e}"))),
             }
         }
         // Nothing new: the sketch is kept as it was.
         if out.is_empty() {
             let verb = if kind == LinkKind::Intersect { "intersected" } else { "projected" };
-            return Err(bad(cmd, format!("already {verb} into this sketch: {}", present.join(", "))));
+            return Err(bad(cmd, format!("already {verb} into this sketch: {}", shown.join(", "))));
         }
         Ok((out, present))
     })?;
     reply(cmd, ProjectResult { links: out, already_projected: present, created: None, param_warnings: Vec::new() })
+}
+
+/// `what`, a reference refused as already in `sk`, with the links that show it there, so the
+/// user finds the outline in the sketch and sees no fault (#34593): "face of Body1 (in this sketch
+/// as projected reference j1 from face of Body1)". `what` alone when no link's curves show it.
+fn shown_as(sk: &Sketch, what: &str, links: &[String]) -> String {
+    let named: Vec<String> = links
+        .iter()
+        .filter_map(|id| sk.link(id))
+        .map(|l| {
+            let kind = match l.kind {
+                LinkKind::Project => "projected",
+                LinkKind::Include => "included",
+                LinkKind::Intersect => "intersected",
+                LinkKind::Text => "text",
+            };
+            format!("{kind} reference {} from {}", l.id, l.source.describe())
+        })
+        .collect();
+    if named.is_empty() {
+        return what.to_string();
+    }
+    format!("{what} (in this sketch as {})", named.join(" and "))
 }
 
 fn project_cmd(s: &mut Session, p: &Value) -> Result<Value> {

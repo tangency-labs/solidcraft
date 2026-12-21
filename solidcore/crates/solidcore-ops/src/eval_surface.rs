@@ -200,6 +200,13 @@ impl ExactSurface {
         self.0.project(vec3(p), near, accept)
     }
 
+    /// Whether the point at `uv` is the foot of `p` ([`SurfaceEval::is_foot`]): `p` lies off the
+    /// surface along its normal there, sideways no more than `reach`. `None` where the point
+    /// cannot be evaluated or the surface has no tangent plane there.
+    pub fn is_foot(&self, uv: [f64; 2], p: Vec3, reach: f64) -> Option<bool> {
+        self.0.is_foot(uv, vec3(p), reach)
+    }
+
     /// [`Self::project`] with the search grid of a spline or revolution kept in `starts`, which
     /// must serve this surface only.
     pub fn project_with(
