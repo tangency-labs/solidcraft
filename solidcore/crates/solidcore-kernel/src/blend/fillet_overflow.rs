@@ -283,7 +283,7 @@ impl ContinuedWall {
         if !(here.is_finite() && here > 0.0) || dot.abs() <= EFF_ZERO {
             return Ok(None);
         }
-        let sector = cone_angular_sector(k, surface, &domain, origin, axis, radial)?;
+        let sector = cone_angular_sector(k, surface, &domain, origin, axis, radial);
         Ok(Some(Self::Cone {
             origin,
             axis,
@@ -444,8 +444,8 @@ impl ContinuedWall {
 }
 
 /// Measures the angular sector covered by a cone or cylinder face over its UV domain `domain`.
-/// Returns `None` if the face wraps a full `2π` revolution (within [`EFF_ZERO`] rad) or if its
-/// radial basis is degenerate.
+/// Returns `None` if the face wraps a full `2π` revolution (within [`EFF_ZERO`] rad), if its
+/// radial basis is degenerate, or if surface evaluation fails anywhere on the sweep.
 fn cone_angular_sector(
     k: &Kernel,
     surface: &Surface,
@@ -453,26 +453,26 @@ fn cone_angular_sector(
     origin: Point3,
     axis: Vec3,
     mid_radial: Vec3,
-) -> Result<Option<ConeSector>> {
-    let Ok(ref_dir) = mid_radial.unitize() else {
-        return Ok(None);
-    };
+) -> Option<ConeSector> {
+    let ref_dir = mid_radial.unitize().ok()?;
     let ref_y = axis.cross(ref_dir);
-    let angle_at = |u_frac: f64, v_frac: f64| -> Result<Option<f64>> {
-        let p = surface.evaluate_point(k, domain.evaluate(u_frac, v_frac))?;
+    let angle_at = |u_frac: f64, v_frac: f64| -> Option<f64> {
+        let p = surface
+            .evaluate_point(k, domain.evaluate(u_frac, v_frac))
+            .ok()?;
         let v = p - origin;
         let radial = v - axis * v.dot(axis);
         if radial.length() <= EFF_ZERO {
-            return Ok(None);
+            return None;
         }
-        Ok(Some(crate::math::det::atan2(
+        Some(crate::math::det::atan2(
             radial.dot(ref_y),
             radial.dot(ref_dir),
-        )))
+        ))
     };
-    let sweep_param = |vary_u: bool| -> Result<Option<(f64, f64)>> {
+    let sweep_param = |vary_u: bool| -> Option<(f64, f64)> {
         const HALF_STEPS: u32 = 8;
-        let unwrap_half = |sign: f64| -> Result<Option<(f64, f64)>> {
+        let unwrap_half = |sign: f64| -> Option<(f64, f64)> {
             let mut prev = 0.0_f64;
             let mut acc = 0.0_f64;
             let mut lo = 0.0_f64;
@@ -480,9 +480,7 @@ fn cone_angular_sector(
             for step in 1..=HALF_STEPS {
                 let frac = 0.5 + sign * 0.5 * (f64::from(step) / f64::from(HALF_STEPS));
                 let (uf, vf) = if vary_u { (frac, 0.5) } else { (0.5, frac) };
-                let Some(a) = angle_at(uf, vf)? else {
-                    return Ok(None);
-                };
+                let a = angle_at(uf, vf)?;
                 let mut da = a - prev;
                 while da > core::f64::consts::PI {
                     da -= core::f64::consts::TAU;
@@ -495,41 +493,35 @@ fn cone_angular_sector(
                 lo = smos_min(lo, acc);
                 hi = smos_max(hi, acc);
             }
-            Ok(Some((lo, hi)))
+            Some((lo, hi))
         };
-        let (Some((lo_pos, hi_pos)), Some((lo_neg, hi_neg))) =
-            (unwrap_half(1.0)?, unwrap_half(-1.0)?)
-        else {
-            return Ok(None);
-        };
-        Ok(Some((smos_min(lo_pos, lo_neg), smos_max(hi_pos, hi_neg))))
+        let (lo_pos, hi_pos) = unwrap_half(1.0)?;
+        let (lo_neg, hi_neg) = unwrap_half(-1.0)?;
+        Some((smos_min(lo_pos, lo_neg), smos_max(hi_pos, hi_neg)))
     };
-    let u_span = sweep_param(true)?;
-    let v_span = sweep_param(false)?;
-    let best = match (u_span, v_span) {
+    let u_span = sweep_param(true);
+    let v_span = sweep_param(false);
+    let (min_angle, max_angle) = match (u_span, v_span) {
         (Some(u), Some(v)) => {
             if (u.1 - u.0) >= (v.1 - v.0) {
-                Some(u)
+                u
             } else {
-                Some(v)
+                v
             }
         }
-        (Some(u), None) => Some(u),
-        (None, Some(v)) => Some(v),
-        (None, None) => None,
-    };
-    let Some((min_angle, max_angle)) = best else {
-        return Ok(None);
+        (Some(u), None) => u,
+        (None, Some(v)) => v,
+        (None, None) => return None,
     };
     let span = max_angle - min_angle;
     if !(span.is_finite() && span > EFF_ZERO) || span >= core::f64::consts::TAU - EFF_ZERO {
-        return Ok(None);
+        return None;
     }
-    Ok(Some(ConeSector {
+    Some(ConeSector {
         ref_dir,
         min_angle,
         max_angle,
-    }))
+    })
 }
 
 /// Whether edge `e` of `eb` lies on the infinite continued wall `wall` within `tol`, checked
@@ -2938,7 +2930,7 @@ mod tests {
             Point3::ZERO,
             Vec3::Z,
             mid_radial,
-        )?
+        )
         .expect("near-full sector at R=1000 with 5e-5 rad gap must stay bounded");
         let near_full_wall = ContinuedWall::Cone {
             origin: Point3::ZERO,

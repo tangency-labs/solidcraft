@@ -725,6 +725,15 @@ pub struct FilletExecutive<O> {
     /// when a blend's rails took the trim of [`Self::concave_overflow_trim`]
     /// (`FilletSession::took_concave_overflow_trim`).
     pub took_concave_overflow_trim: bool,
+    /// Not upstream (`true` from the constructor): whether concave overflow onto a partial
+    /// cylinder or cone wall uses the angular-sector trim checks and straddling straight-end
+    /// continuation (`FilletSession::set_partial_cone_overflow`). Turned off on fallback retry
+    /// so a failure never turns a blend `main` builds into a refusal.
+    pub partial_cone_overflow: bool,
+    /// Not upstream (`false` from the constructor): set by `choose_cliff_overflow` when a
+    /// blend's concave overflow trim hit a partial cylinder or cone wall while
+    /// [`Self::partial_cone_overflow`] is on (`FilletSession::took_partial_cone_overflow`).
+    pub took_partial_cone_overflow: bool,
     /// `m_vOverflowEdges` (the fork's, WR-634; cleared by `SetFilletParameters`): the
     /// edges of the blends that overflow, in solver order, when stopped so.
     pub overflow_edges: Vec<O>,
@@ -3502,6 +3511,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         // count: beside another concave blend that run stays refused
         let mut unbounded_overflow = false;
         self.end_runs.clear();
+        self.took_partial_cone_overflow = false;
         let mut rolls_over = false;
         let mut wraps = false;
         let mut overflowing = Vec::new();
@@ -3516,6 +3526,9 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             let continued = !judged.continued_cliffs.is_empty();
             if judged.concave_overflow_trim {
                 self.took_concave_overflow_trim = true;
+            }
+            if self.partial_cone_overflow && !self.roll_over_pass && judged.partial_cone_overflow {
+                self.took_partial_cone_overflow = true;
             }
             if continued {
                 self.continued_cliffs

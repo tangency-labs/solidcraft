@@ -74,7 +74,7 @@ use crate::blend::fillet_geom::p1::{
     FilletEdgeType, FilletErrorType, FilletGeomId, FilletSurfaceStorage,
 };
 use crate::blend::fillet_overflow::{
-    continued_cone_covering, creases, creases_with_surface, edge_curve,
+    continued_cone_covering, creases, creases_with_surface, edge_curve, edge_on_continued_wall,
     edge_on_continued_wall_in_sector, edge_on_surface, extend, in_material, make_extension_face,
     plane_of, ContinuedWall, ExtendOutcome, Extension, Rail,
 };
@@ -2975,7 +2975,13 @@ impl FilletSession<'_> {
                 let mut beyond_cliff = false;
                 for (&wall, geom) in &cliffs {
                     beyond_cliff = match *geom {
-                        Some(geom) => piece_beyond_continued_wall(k, &sheet, p, inner, &geom, tol)?,
+                        Some(geom) => {
+                            if self.executive.took_partial_cone_overflow {
+                                piece_beyond_continued_wall(k, &sheet, p, inner, &geom, tol)?
+                            } else {
+                                geom.signed_outward_distance(inner) > tol
+                            }
+                        }
                         None => {
                             outward_face_side(k, self.objects.target, wall, inner, tol)?
                                 == Some(crate::query::continuity::FaceSide::Front)
@@ -3083,7 +3089,13 @@ impl FilletSession<'_> {
             let mut on = Vec::new();
             for &f in &target_faces {
                 let on_wall = match continued_wall_geoms.get(&f) {
-                    Some(wall) => edge_on_continued_wall_in_sector(k, &sheet, e, wall, on_tol)?,
+                    Some(wall) => {
+                        if self.executive.took_partial_cone_overflow {
+                            edge_on_continued_wall_in_sector(k, &sheet, e, wall, on_tol)?
+                        } else {
+                            edge_on_continued_wall(k, &sheet, e, wall, on_tol)?
+                        }
+                    }
                     None => edge_on_surface(k, &sheet, e, self.objects.target, f, on_tol)?,
                 };
                 if on_wall {

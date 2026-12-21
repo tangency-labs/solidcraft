@@ -3856,12 +3856,33 @@ impl OffsetFacesExecutive {
             FollowedBlendMark::add(b, Some(EntityRef::Face(f)), MARK_BEFORE)?;
         }
         let (status, code, comment) = {
-            let mut session = FilletSession::new(k, b)?;
-            let status = session
-                .prepare_per_edge_solvers(k, &edges, &sizes, &sections, &solvers, 1, 1.0)
-                .and_then(|()| session.do_fillet(k));
-            let info = session.error_info();
-            (status, info.code, info.comment.clone())
+            let mut run_once = |target: &mut Brep,
+                                partial_cone: bool|
+             -> Result<(Result<()>, i32, String, bool)> {
+                let mut session = FilletSession::new(k, target)?;
+                session.set_partial_cone_overflow(partial_cone);
+                let status = session
+                    .prepare_per_edge_solvers(k, &edges, &sizes, &sections, &solvers, 1, 1.0)
+                    .and_then(|()| session.do_fillet(k));
+                let info = session.error_info();
+                Ok((
+                    status,
+                    info.code,
+                    info.comment.clone(),
+                    session.took_partial_cone_overflow(),
+                ))
+            };
+            let first = b.with_rollback(
+                |target| run_once(target, true),
+                |res| matches!(res, Ok((Ok(()), ..))),
+            )?;
+            match first {
+                (Err(ref e), _, _, true) if !e.is_unported_or_cancelled() => {
+                    let (status, code, comment, _) = run_once(b, false)?;
+                    (status, code, comment)
+                }
+                (status, code, comment, _) => (status, code, comment),
+            }
         };
         if let Err(e) = status {
             if e.is_unported_or_cancelled() {

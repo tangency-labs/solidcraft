@@ -101,6 +101,10 @@ pub struct RailsFit {
     /// walls a concave blend's run off its face is trimmed by (keep-surface overflow, only
     /// where [`RailClassificationContext::trims_concave_overflow`]).
     pub concave_overflow_trim: bool,
+    /// Whether any wall accepted by [`Self::concave_overflow_trim`] is a partial cylinder or
+    /// cone (`ContinuedWall::Cone { sector: Some(_), .. }`), which needs the angular-sector
+    /// trim checks and straddling straight-end continuation.
+    pub partial_cone_overflow: bool,
     /// Not the fork's (tangency-labs/solidcore#3466): whether a crossing in
     /// [`Self::continued_cliffs`] is a cliff join's rim (a corner's [`continued_cliff`]
     /// crossing), not a wall the concave overflow's trim found.
@@ -417,6 +421,11 @@ fn continued_cliff_crossing(
 /// is planar or an analytic cylinder or cone that continues as itself, and the run's point at
 /// `outside_param` lies past one of the walls' surfaces: each rim with its wall. `None`
 /// otherwise, and for every blend that takes material off (the cliff overflow's own case).
+struct ConcaveWallsPast {
+    walls: Vec<(EdgeId, FaceId)>,
+    partial_cone: bool,
+}
+
 fn concave_blend_walls_past(
     solver: &FilletSolver,
     k: &Kernel,
@@ -425,7 +434,7 @@ fn concave_blend_walls_past(
     rail: &Curve,
     ends: &[&PointClassification<FilletClassObject>],
     outside_param: f64,
-) -> Result<Option<Vec<(EdgeId, FaceId)>>> {
+) -> Result<Option<ConcaveWallsPast>> {
     let fil_edge = filleted_edge(solver, target)?;
     if !is_concave_edge(k, target, fil_edge)? {
         return Ok(None);
@@ -433,6 +442,7 @@ fn concave_blend_walls_past(
     let point = rail.evaluate_point(k, outside_param)?;
     let mut walls: Vec<(EdgeId, FaceId)> = Vec::new();
     let mut past = false;
+    let mut partial_cone = false;
     for at in ends {
         let rim = match (at.point_class(), at.object()) {
             (PointClassType::Edge, Some(object)) => match object.target_entity()? {
@@ -453,12 +463,24 @@ fn concave_blend_walls_past(
         let Some(cliff) = crate::blend::fillet_overflow::ContinuedWall::of(k, target, wall)? else {
             return Ok(None);
         };
+        if matches!(
+            cliff,
+            crate::blend::fillet_overflow::ContinuedWall::Cone {
+                sector: Some(_),
+                ..
+            }
+        ) {
+            partial_cone = true;
+        }
         past |= cliff.signed_outward_distance(point) > solver.approx_tol_3d;
         if !walls.contains(&(rim, wall)) {
             walls.push((rim, wall));
         }
     }
-    Ok(past.then_some(walls))
+    Ok(past.then_some(ConcaveWallsPast {
+        walls,
+        partial_cone,
+    }))
 }
 
 /// The walls a concave chamfer's rail that is nowhere on its face is trimmed by (not the
@@ -1064,6 +1086,7 @@ impl FilletSolver {
         let mut across_cliff_join = false;
         let mut wraps_past_both_ends = false;
         let mut concave_overflow_trim = false;
+        let mut partial_cone_overflow = false;
         let trims_concave_overflow = context.trims_concave_overflow();
         // the filleted edge (a rail that leaves its face across it is not leaving past a cliff)
         let filleted = match solver.solver().edgeuse(0)? {
@@ -1086,6 +1109,7 @@ impl FilletSolver {
                         continued_cliffs: Vec::new(),
                         wraps_past_both_ends: false,
                         concave_overflow_trim: false,
+                        partial_cone_overflow: false,
                         across_cliff_join: false,
                     },
                     passed_crossings,
@@ -1548,7 +1572,7 @@ impl FilletSolver {
                                 vec![&ivl.start, &last.end]
                             };
                         if !ends.is_empty() {
-                            if let Some(walls) = concave_blend_walls_past(
+                            if let Some(found) = concave_blend_walls_past(
                                 solver.solver(),
                                 k,
                                 target,
@@ -1558,7 +1582,8 @@ impl FilletSolver {
                                 ivl.interval.evaluate(0.5),
                             )? {
                                 concave_overflow_trim = true;
-                                for wall in walls {
+                                partial_cone_overflow |= found.partial_cone;
+                                for wall in found.walls {
                                     if !continued_cliffs.contains(&wall) {
                                         continued_cliffs.push(wall);
                                     }
@@ -1671,6 +1696,7 @@ impl FilletSolver {
                 continued_cliffs,
                 wraps_past_both_ends,
                 concave_overflow_trim,
+                partial_cone_overflow,
                 across_cliff_join,
             },
             passed_crossings,
