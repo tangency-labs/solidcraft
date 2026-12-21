@@ -65,7 +65,8 @@ pub fn swept_volume(body: &Body, motion: &Motion) -> Result<Body> {
     // a face cut along a traced characteristic that the rest cannot build is refused by the
     // reason it has no closed form, as before it was traced
     swept_from_cut(&cut, &motion).map_err(|e| match (e, traced) {
-        (Error::Cancelled, _) => Error::Cancelled,
+        // a cancel or a spent budget is the caller's to act on, never a geometric refusal
+        (e @ (Error::Cancelled | Error::OutOfFuel { .. }), _) => e,
         (Error::Unsupported(why), _) if why.starts_with("swept volume") => Error::Unsupported(why),
         (_, Some(r)) => refused(r),
         (e, None) => e,
@@ -337,7 +338,7 @@ fn cut_at_traced(body: Body, motion: &Motion) -> Result<(Body, Option<Refusal>)>
     let why = cuts.why;
     // a traced cut that fails keeps the reason the face has no closed form
     let failed = |e: Error| match e {
-        Error::Cancelled => e,
+        Error::Cancelled | Error::OutOfFuel { .. } => e,
         e => why.map_or(e, refused),
     };
     let mut sets = Vec::new();
@@ -1580,7 +1581,8 @@ pub fn screw_cut(stock: &Body, tool: &Body, motion: &Motion) -> Result<Body> {
     let shadow = screw_cut_by_shadow(stock, tool, motion);
     match shadow {
         Ok(Some(cut)) => return Ok(cut),
-        Err(Error::Cancelled) => return Err(Error::Cancelled),
+        // a cancel or a spent budget stops the cut, as it stopped the shadow route
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
         _ => {}
     }
     let swept = match swept_volume(tool, motion) {

@@ -2254,6 +2254,30 @@ fn a_rack_cut_tooth_space() {
     );
 }
 
+/// The ball turned while slid, its turn's axis given at length 2: the same canal as the unit
+/// axis's, to the bit.
+#[test]
+fn a_ball_turned_about_an_axis_of_any_length_sweeps_the_unit_axis_s_canal() {
+    let ball = make_sphere([5.0, 0.0, 0.0], 1.0).unwrap();
+    let rolling = |axis: [f64; 3]| Moves {
+        steps: vec![
+            Motion::Turn {
+                point: [0.0; 3],
+                axis,
+                angle: PI,
+            },
+            Motion::Slide {
+                by: [25.0, 0.0, 0.0],
+            },
+        ],
+    };
+    let long = swept_volume_moved(&ball, &rolling([0.0, 0.0, 2.0])).unwrap();
+    let unit = swept_volume_moved(&ball, &rolling([0.0, 0.0, 1.0])).unwrap();
+    let (vl, vu) = (long.volume(1e-10).unwrap(), unit.volume(1e-10).unwrap());
+    let (al, au) = (long.area(1e-10).unwrap(), unit.area(1e-10).unwrap());
+    assert!(vl == vu && al == au, "{vl} {vu} {al} {au}");
+}
+
 /// The bar brep-bench calls creased: corners `a u + b v + h n` for `h` in {-4, 0, 4}, `a` from
 /// `10 + |h| tan 2°` to `13 - |h| tan 2°`, `|b| <= 2 - |h| tan 2°`, with `u = x`,
 /// `v = (0, cos 20°, -sin 20°)`, `n = (0, sin 20°, cos 20°)`: a loft at degree 1 through its
