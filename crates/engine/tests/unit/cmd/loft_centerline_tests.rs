@@ -226,3 +226,30 @@ fn a_surface_loft_centerline_with_what_it_cannot_take_is_refused() {
     assert!(joined.contains("takes no connectors"), "{joined}");
     assert_eq!(s.doc.features.len(), before);
 }
+
+/// The quarter circle drawn instead as a 3D arc in a 3D sketch (`Space`), through the same three
+/// points: the surface loft follows the arc itself, as it follows the planar `quarter`, so its
+/// walls are the same quarter torus walls, `100 pi^2`, and agree with the planar centerline's to
+/// 1e-9 (a polyline through the arc's display points would be shorter, its walls off by more).
+/// A 3D spline is not yet a centerline (the kernel takes lines and arcs): refused, saying so,
+/// rather than followed as the polyline through its points.
+#[test]
+fn a_surface_loft_follows_a_3d_sketch_arc_as_the_arc_and_refuses_a_3d_spline() {
+    let mut s = setup();
+    let h = 20.0 * std::f64::consts::FRAC_1_SQRT_2;
+    run(&mut s, "sketch.create3d", json!({"name": "Space"}));
+    let arc =
+        run(&mut s, "sketch.arc3d", json!({"start": [20, 0, 0], "through": [h, h, 0], "end": [0, 20, 0]}))["curves"][0].as_str().unwrap().to_string();
+    let spline = run(&mut s, "sketch.spline3d", json!({"points": [[20, 0, 0], [h, h, 0.5], [0, 20, 0]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    surface_loft(&mut s, ["Start", "End"], "Planar", json!({"centerline": {"sketch": "Path", "curves": ["quarter"]}})).unwrap();
+    surface_loft(&mut s, ["Start", "End"], "Spatial", json!({"centerline": {"sketch": "Space", "curves": [arc]}})).unwrap();
+    let want = 100.0 * PI * PI;
+    let (planar, spatial) = (area(&s, "Planar"), area(&s, "Spatial"));
+    assert!((spatial - want).abs() < 1e-3 * want, "area {spatial} vs {want}");
+    assert!((spatial - planar).abs() < 1e-9 * want, "3D arc {spatial} vs planar arc {planar}");
+    let before = s.doc.features.len();
+    let refused = surface_loft(&mut s, ["Start", "End"], "Splined", json!({"centerline": {"sketch": "Space", "curves": [spline]}})).unwrap_err();
+    assert!(refused.contains("not supported yet") && refused.contains("spline"), "{refused}");
+    assert_eq!(s.doc.features.len(), before);
+}

@@ -2474,7 +2474,9 @@ fn surface_loft_along_centerline(
     }
     // The centerline runs from its end nearest the first section, as a solid loft's does.
     let start = outlines.first().map(|(p, lp)| p.to_world(lp.centroid())).unwrap_or_default();
-    let path = super::centerline_segments(doc, st, line, f.component, start)?;
+    // A 3D sketch's curves as they are, not the polyline through their points (a centerline is
+    // new to a surface loft, so no design main builds changes).
+    let path = super::centerline_segments(doc, st, line, f.component, start, true)?;
     let body = kernel::loft_sheet_along_centerline(&outlines, &path)?;
     let traced = crate::lineage::SectionRoles { sections: sketches.iter().zip(&outlines).map(|(s, (_, lp))| (s, vec![lp])).collect() }.tool(body);
     push_sheet(st, f, traced);

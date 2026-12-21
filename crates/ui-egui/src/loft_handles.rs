@@ -270,6 +270,12 @@ impl Bounds {
     }
 }
 
+/// Whether the canvas has handles to draw for `d` (tests).
+#[cfg(test)]
+pub(crate) fn handles_shown(d: &Dialog) -> bool {
+    d.loft_shape.shown.is_some()
+}
+
 /// Whether `d` is a dialog these handles belong to.
 pub(crate) fn applies(d: &Dialog) -> bool {
     matches!(d.kind, Kind::Loft { .. } | Kind::Surface(crate::dialogs_surface::Surf::Loft { .. }))
@@ -616,6 +622,14 @@ pub(crate) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
         d.loft_shape.drag = None;
         return;
     };
+    // A loft along a centerline has no handles: the ones drawn for the loft before the type was
+    // set to Centerline go, so none is left on the canvas that the loft would not take.
+    if asked.params.get("centerline").is_some_and(|c| !c.is_null()) {
+        d.loft_shape.drag = None;
+        d.loft_shape.shown = None;
+        d.loft_shape.asked = None;
+        return;
+    }
     // A drop the loft is refused at goes back before the handles are asked again, so the reason
     // shows with the values put back.
     let refused = settle_drop(app, d, &asked);

@@ -8,13 +8,13 @@ use serde_json::json;
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::{FeatureKind, SketchId, SweepRail};
 
-/// Circles of radius 5 `Start` about (20, 0, 0) and `End` about (0, 20, 0), each on a plane
+/// Circles `c` of radius 5 `Start` about (20, 0, 0) and `End` about (0, 20, 0), each on a plane
 /// square to the quarter circle `bend` of radius 20 between their middles, drawn in `Path` on
 /// XY; the sketches' ids.
 fn setup(h: &mut Harness) -> (u64, u64, u64) {
     for (name, origin, x_dir) in [("Start", [20, 0, 0], [1, 0, 0]), ("End", [0, 20, 0], [0, 1, 0])] {
         h.app.run("sketch.create", json!({"name": name, "plane": {"origin": origin, "x_dir": x_dir, "y_dir": [0, 0, 1]}})).unwrap();
-        h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 5})).unwrap();
+        h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 5, "id": "c"})).unwrap();
         h.app.run("sketch.finish", json!({})).unwrap();
     }
     let half = 20.0 * std::f64::consts::FRAC_1_SQRT_2;
@@ -124,4 +124,45 @@ fn a_centerline_picked_in_the_surface_loft_dialog_is_kept_through_an_edit() {
     assert!(matches!(d.kind, Kind::Surface(Surf::Loft { rail_type: 1, .. })), "{:?}", d.kind);
     ok(&mut h);
     assert_eq!(stored(&h), (centerline, Vec::new()));
+}
+
+/// A surface loft saved with a connector, edited to Rail Type Centerline: the dialog does not
+/// send the connector (a loft along a centerline takes none, and the canvas shows no handles to
+/// remove it with), so OK builds the walls along the centerline instead of being refused, and
+/// the feature keeps the centerline and no connector. The handles are not drawn for it either.
+#[test]
+fn a_surface_loft_with_a_connector_edited_to_a_centerline_builds() {
+    let mut h = Harness::new();
+    let (_, _, path) = setup(&mut h);
+    h.app
+        .run(
+            "surface.loft",
+            json!({"sections": [{"sketch": "Start"}, {"sketch": "End"}], "name": "Duct",
+                "connectors": [[{"curve": "c", "at": 0.25}, {"curve": "c", "at": 0.25}]]}),
+        )
+        .unwrap();
+    let stored = |h: &Harness| match &h.app.session.doc.find_feature("Duct").unwrap().kind {
+        FeatureKind::SurfaceLoft { centerline, connectors, .. } => (centerline.clone(), connectors.len()),
+        k => panic!("{k:?}"),
+    };
+    assert_eq!(stored(&h), (None, 1));
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":"Duct"}})).unwrap();
+    h.frames(8);
+    let d = h.app.dialog.as_mut().unwrap();
+    assert!(d.extra.contains_key("connectors"), "the edit holds the saved connector: {:?}", d.extra);
+    assert!(crate::loft_handles::handles_shown(d), "the saved connector's handles are drawn before the type changes");
+    d.inputs[1].items = vec![Sel::SketchCurve { id: "bend".into(), sketch: Some(path) }];
+    let Kind::Surface(Surf::Loft { rail_type, .. }) = &mut d.kind else { panic!("{:?}", d.kind) };
+    *rail_type = 1;
+    h.frames(3);
+    assert!(!crate::loft_handles::handles_shown(h.app.dialog.as_ref().unwrap()), "no handle is drawn for a centerline");
+    ok(&mut h);
+    assert_eq!(stored(&h), (Some(SweepRail { sketch: SketchId(path), curves: vec!["bend".into()] }), 0));
+    // The walls of the quarter torus (by Pappus `2 pi 5 * pi 20 / 2 = 100 pi^2`, to the loft's
+    // fitted circles), as the engine's centerline tests measure them.
+    let world = h.app.session.world_state().unwrap();
+    assert_eq!(world.bodies.len(), 1);
+    let area = solidcraft_engine::kernel::measure(&world.bodies[0].body).unwrap().area;
+    let want = 100.0 * std::f64::consts::PI * std::f64::consts::PI;
+    assert!((area - want).abs() < 1e-3 * want, "area {area} vs {want}");
 }
