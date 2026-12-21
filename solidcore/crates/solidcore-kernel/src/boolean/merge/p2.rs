@@ -921,10 +921,39 @@ pub fn make_faceuse_attempt_with(
                     | SolidError::InvalidInput { .. }
                     | SolidError::PortInvariant { .. }),
                 ) => return Err(e),
-                // the failed search is the cause
-                Err(e) => Err(Failure::new(OP_FACEUSE, BooleanFailure::NoRadialEdgeUse)
-                    .caused_by(e)
-                    .into_error()),
+                // A missing sector at a common screw-wall edge can reach face
+                // construction even after classification at another edge. Name
+                // that refusal here; contacts with a sector never take this path.
+                Err(e) => {
+                    if matches!(
+                        &e,
+                        SolidError::Failed(failure)
+                            if matches!(
+                                failure.reason,
+                                crate::error::Reason::Topology(
+                                    crate::error::topology::TopologyFailure::NoRadialSectorBetween
+                                )
+                            )
+                    ) && relations.edges.primary(other_edge).is_some()
+                        && !relations.copied_edges.contains(&brep_edge)
+                    {
+                        for partner_use in edge::edgeuses(brep, brep_edge, None, None)? {
+                            if let Some(partner_face) = eu::face(brep, partner_use)? {
+                                crate::boolean::screw_edge_run::refuse_coincident_screw_wall(
+                                    ctx.kernel(),
+                                    brep,
+                                    partner_face,
+                                    other,
+                                    face_to_make,
+                                    brep.tolerance().max(other.tolerance()),
+                                )?;
+                            }
+                        }
+                    }
+                    Err(Failure::new(OP_FACEUSE, BooleanFailure::NoRadialEdgeUse)
+                        .caused_by(e)
+                        .into_error())
+                }
             };
             // add the classified radial sector's Edgeuse to the sFaceEdgeuses list
             face_edgeuses.push(found?);
@@ -1061,6 +1090,61 @@ pub fn make_faceuse_attempt_with(
 /// be bounded as they stand.
 const CARRY_PIECES: usize = crate::query::curve_surface_gap::MAX_PIECES;
 
+/// Whether an end of edge `e` of `b` lies at a pole of a face of it (a pole point of the
+/// face's surface within the vertex's and the edge's tolerances), or a face's poles cannot be
+/// found (then it is taken to).
+fn ends_at_a_pole(k: &Kernel, b: &Brep, e: EdgeId) -> Result<bool> {
+    let reach = b.edge(e)?.tolerance;
+    let mut ends = Vec::new();
+    let (v0, v1) = edge::start_end_vertices(b, e)?;
+    for v in [v0, v1].into_iter().flatten() {
+        ends.push((
+            crate::topology::vertex::point(b, v)?,
+            crate::topology::vertex::tolerance(b, v)? + reach,
+        ));
+    }
+    for eu_id in edge::edgeuses(b, e, None, None)? {
+        let Some(f) = eu::face(b, eu_id)? else {
+            continue;
+        };
+        let Some(surface) = b.face(f)?.surface.as_ref() else {
+            continue;
+        };
+        let found = match surface.get_singularities(k, true, false) {
+            Ok(s) => s,
+            Err(err) if err.is_unported_or_cancelled() => return Err(err),
+            Err(_) => return Ok(true),
+        };
+        if found.singular == 0 {
+            continue;
+        }
+        let Some(poles) = found.pole_points else {
+            return Ok(true);
+        };
+        for (bit, pole) in [1_u32, 2, 4, 8].into_iter().zip(poles) {
+            if found.singular & bit != 0
+                && ends.iter().any(|&(p, within)| {
+                    let d = p.distance(pole);
+                    d <= within || d.is_nan()
+                })
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `surface` has a singular side (a pole: a side the surface maps to one point, as a
+/// sphere's or a cone's apex), or its singular sides cannot be found (then it is taken to).
+fn has_singular_side(k: &Kernel, surface: &Surface) -> Result<bool> {
+    match surface.get_singularities(k, false, false) {
+        Ok(s) => Ok(s.singular != 0),
+        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        Err(_) => Ok(true),
+    }
+}
+
 /// Not upstream (tangency-labs/solidcore#488, the fork's
 /// `sm_CopyUVTrimCurvesOfOtherFace`; WR-361): gives the
 /// edge uses of `new_face`, just made in `brep` from the other operand's face use
@@ -1069,7 +1153,9 @@ const CARRY_PIECES: usize = crate::query::curve_surface_gap::MAX_PIECES;
 /// the new edge is the primary mate of the other edge that `MergeEdge` copied from it
 /// (one of [`Relations::copied_edges`]: the other operand's own edge, not one the
 /// intersection made or related, unless the other's trim ends at a singularity of the
-/// surface, where no drop of the edge can find the parameter), runs on a copy of its curve
+/// surface, where no drop of the edge can find the parameter, or the surface is a
+/// pole-free curved analytic one (a cylinder, a torus) and the trim's gap from the edge at
+/// equal parameters is proved within the edge's tolerance), runs on a copy of its curve
 /// (the same definition, [`Curve::same_definition`](crate::curve::curve::Curve::same_definition):
 /// a closed curve run the other way round, or a re-fit, is not one) over the same
 /// interval, has at least the other edge's tolerance, and the
@@ -1149,33 +1235,49 @@ fn copy_uv_trim_curves_of_other_face(
                 )?;
             }
         }
-        // On an analytic surface, only the other operand's own edges, which MergeEdge
-        // copied: an edge the intersection made or related has the intersector's UV curve
-        // on the other face, an approximation that can lie farther from the exact curve
-        // than the trim MakeFace drops from the edge through the surface's analytic
-        // parameterisation (#17896: a torus cut by a box's planes, 9.6e-7 off the plane
-        // against 7.1e-8), so it keeps MakeFace's trim. On a free-form surface the
-        // intersector's UV curve is its own trace on that surface, the curve the edge was
-        // fitted from, and the drop is a second fit of it (an iterative inversion onto the
-        // surface, refitted), which comes out with near-cusps where the trace has none
-        // (solidcraft#2992: the blades lofted onto a disk, nine trims with radii of
-        // curvature under SMLib's check's bound), so the edge takes the trace. Also on an
-        // analytic surface where that UV curve ends at a singularity (a sphere's pole):
-        // there the surface maps a whole side of its domain to one point, so the edge's
-        // end gives no parameter to drop to, and the drop's trim comes out with coincident
-        // control points and a cusp, where the intersector's trace took the parameter the
-        // curve runs into the singularity at (#17896: a ball cut with its poles on a roll's
-        // face)
+        // The edge takes the other face's trim (the intersector's UV curve, or the imprint's
+        // drop of this very edge curve onto this surface) on a free-form surface and on an
+        // analytic one without a pole and other than a plane (a cylinder, a torus). Left
+        // without it, the first reader that evaluates the edge in UV (`is_topological` in the
+        // post process, a vertex's sectors) dropped the curve onto the surface again: a third
+        // of a cut of a weld bead by a tube. There the carried trim may lie a little farther
+        // from the exact curve than a fresh drop through the analytic parameterisation
+        // (#17896: 9.6e-7 against 7.1e-8 off a box's plane), well within the edge's
+        // tolerance, which the gates below require: the edge as tolerant as the other's, the
+        // same interval and curve, and the trim's gap from the edge at equal parameters
+        // proved within the edge's tolerance (`trim_same_parameter_deviation_bound`; a pair
+        // with no exact data to bound keeps the drop). A plane's drop is its exact projection,
+        // as cheap as the copy, and the mesher's crescents rely on it. On a surface with a
+        // pole (a sphere, a cone) the two trims differ in how the face's loops pass the pole,
+        // which decides the face's pole vertex: there the edge keeps the drop, unless the
+        // curve ends at the pole (#17896: a ball cut with its poles on a roll's face), where
+        // the drop has no parameter to end at and the trace's is the one to keep.
         let Some(surface) = brep.face(new_face)?.surface.as_ref() else {
             continue;
         };
-        if surface.is_analytic()? && !relations.copied_edges.contains(&new_edge) {
+        let made = !relations.copied_edges.contains(&new_edge);
+        // (an intersection edge on a pole-free curved analytic surface, whose trim is carried
+        // only on the proved gap below)
+        let newly_carried =
+            made && surface.is_analytic()? && !plane && !has_singular_side(k, surface)?;
+        // (an edge ending at a pole of a face of either operand passes where the faces' loops
+        // decide their pole vertices: it keeps the drop, as before; the near-tangent band of
+        // a cylinder through a ball's poles left a ball's face without its pole vertex)
+        if made
+            && surface.is_analytic()?
+            && !plane
+            && !has_singular_side(k, surface)?
+            && (ends_at_a_pole(k, brep, new_edge)? || ends_at_a_pole(k, other, other_edge)?)
+        {
+            continue;
+        }
+        if surface.is_analytic()? && made && (plane || has_singular_side(k, surface)?) {
             let interval = other.edge(other_edge)?.interval;
             let mut singular_end = false;
             for (t, from_left) in [(interval.min(), false), (interval.max(), true)] {
                 // An end the trim or the surface cannot evaluate (an error, or a failed
                 // status, which reads singular in no direction) is not a singular end: the
-                // edge keeps MakeFace's trim, as it did before this exception
+                // edge keeps MakeFace's trim
                 let Some(p) = trim
                     .evaluate(k, t, 0, from_left, false)
                     .ok()
@@ -1239,14 +1341,15 @@ fn copy_uv_trim_curves_of_other_face(
         // only where its same-parameter gap is proved within the new edge's tolerance
         // (`trim_same_parameter_deviation_bound`, enclosed over the whole interval: no sample
         // decides it); elsewhere the edge keeps MakeFace's trim. An edge MergeEdge did not
-        // copy (one the intersection made or related, carried above only on a free-form
-        // surface or at a singular end) is not gated, and its carry stays unproved: the
-        // intersector fitted the edge's curve from that trace at the trace's own parameters,
-        // so the trace is the curve's source rather than a stand-in for it (solidcraft#2992's
-        // traces lie up to 1.07e-5 from their edges at equal parameters, at the fit's
-        // tolerance 1e-5, and MakeFace's re-fit of them is the cusped trim the carry is there
-        // to avoid)
-        if relations.copied_edges.contains(&new_edge) {
+        // copy (one the intersection made or related) on a free-form surface, or at a
+        // singular end, is not gated, and its carry stays unproved: the intersector fitted
+        // the edge's curve from that trace at the trace's own parameters, so the trace is the
+        // curve's source rather than a stand-in for it (solidcraft#2992's traces lie up to
+        // 1.07e-5 from their edges at equal parameters, at the fit's tolerance 1e-5, and
+        // MakeFace's re-fit of them is the cusped trim the carry is there to avoid). One the
+        // intersection made on a cylinder or a torus (`newly_carried`) is gated here as a
+        // copied edge is, and with no exact data to bound it keeps the drop
+        if !made || newly_carried {
             let tol = new_record.tolerance;
             let gap = crate::topology::edgeuse::p3::trim_same_parameter_deviation_bound(
                 k,
@@ -1264,6 +1367,14 @@ fn copy_uv_trim_curves_of_other_face(
             // `Some(INFINITY)`, and a NaN bound proves nothing)
             if gap.is_some_and(|g| g.is_nan() || g > tol) {
                 continue;
+            }
+            // (an intersection edge's trim carried on a cylinder or a torus is carried only on
+            // a bound: a pair with no exact data keeps the drop, as before)
+            if newly_carried && gap.is_none() {
+                continue;
+            }
+            if newly_carried {
+                k.work_counters.add_intersection_trim_carried();
             }
         }
         let copy = trim.copy(k)?;

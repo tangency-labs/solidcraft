@@ -154,7 +154,9 @@ pub enum RadiusRecord {
     /// ([`ChamferKindRecord::Setbacks`]). The leader is the edge itself, extended past its
     /// ends and stored as written; the seeds are the feet's (u, v) on each support.
     Edge,
-    /// The rolling radius is set by the chamfer's equal setbacks at each pair of feet.
+    /// The ball's offsets are set by the chamfer's setbacks at each pair of feet: equal ones
+    /// (one rolling radius) or, since T-7073, two that differ (each support's own offset; a
+    /// reader from before refuses those).
     EqualSetback,
 }
 
@@ -532,11 +534,11 @@ impl ProceduralBlendRecord {
                 if d.order != 0
                     || !matches!(d.chamfer.as_ref().map(|c| (c.size, c.kind)),
                     Some((ChamferSizeRecord::Distances([a, b]), ChamferKindRecord::Offsets))
-                        if a == b && a > 0.0)
+                        if a > 0.0 && b > 0.0)
                 {
                     return Err(refuse(
                         "definition.radius",
-                        "a local wedge needs an equal-setback chamfer",
+                        "a local wedge needs a chamfer of two positive setbacks",
                     ));
                 }
             }
@@ -1013,6 +1015,7 @@ pub struct SetbackRoundRecord {
 /// their end sections, the rule's order and tolerance, the corner's convexity and its
 /// certified containment), the patch's index in the fill, and its net.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct SetbackCornerRecord {
     /// The faces' planes.
     pub faces: Vec<PlaneRecord>,
@@ -1030,6 +1033,9 @@ pub struct SetbackCornerRecord {
     /// records saved before the field: their fills were not certified.
     #[serde(default)]
     pub certified: bool,
+    /// The axial changes to the cylinder springs, one per face. Older records have none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) spring_lifts: Vec<f64>,
     /// The patch's index: setback patches first, then the interior parts.
     pub patch: u32,
     /// The net, the patch.
@@ -1245,6 +1251,21 @@ impl CornerRecord {
                     return Err(refuse(
                         "rounds",
                         "a setback's fill has a round per face, three or more",
+                    ));
+                }
+                if !r.spring_lifts.is_empty()
+                    && (r.spring_lifts.len() != n
+                        || r.spring_lifts.iter().zip(&r.faces).any(|(&lift, face)| {
+                            !lift.is_finite()
+                                || (lift != 0.0
+                                    && face
+                                        .quadric
+                                        .is_none_or(|q| q.kind != QuadricKindRecord::Cylinder))
+                        }))
+                {
+                    return Err(refuse(
+                        "spring_lifts",
+                        "a setback needs one finite spring lift per face, zero off cylinders",
                     ));
                 }
                 for round in &r.rounds {
