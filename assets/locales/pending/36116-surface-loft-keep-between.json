@@ -1,0 +1,8 @@
+{
+  "en": {
+    "ui.surface_loft_keep_between": "Keep part between sections",
+    "ui.surface_loft_keep_between_tip": "The loft still passes through every section, but only the part between the two sections below is kept.",
+    "ui.surface_loft_keep_from": "From section",
+    "ui.surface_loft_keep_to": "To section"
+  }
+}

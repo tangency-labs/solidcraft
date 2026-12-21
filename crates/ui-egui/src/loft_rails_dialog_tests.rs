@@ -831,3 +831,50 @@ fn a_surface_loft_that_samples_its_3d_sections_keeps_that_through_an_edit() {
         assert_eq!(says(&h), sampled, "{body}");
     }
 }
+
+/// Keep part between sections (#36116): the toggle shows the two section steppers, the command
+/// gets the 0-based pair, and an edit brings the pair back into the dialog and keeps it.
+#[test]
+fn a_surface_loft_kept_between_two_sections_keeps_them_through_an_edit() {
+    let mut h = Harness::new();
+    let mut circles = Vec::new();
+    for (name, z, r) in [("Base", 0, 10), ("Mid", 20, 14), ("Top", 40, 10)] {
+        h.app.run("sketch.create", json!({"name": name, "plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}})).unwrap();
+        h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": r})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        circles.push(h.app.session.doc.find_feature(name).unwrap().id);
+    }
+    h.step(&json!({"call":"ui.start","params":{"command":"surface.loft"}})).unwrap();
+    h.frames(3);
+    assert!(h.widget("From section").is_none());
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = circles.iter().map(|&sketch| Sel::Profile { sketch, index: 0 }).collect();
+    h.step(&json!({"widget":"Keep part between sections"})).unwrap();
+    h.frames(3);
+    assert!(h.widget("From section").is_some() && h.widget("To section").is_some());
+    let d = h.app.dialog.as_mut().unwrap();
+    let Kind::Surface(Surf::Loft { keep_between, .. }) = &mut d.kind else { panic!("{:?}", d.kind) };
+    assert_eq!(*keep_between, Some([0, 1]), "the toggle starts on the first two sections");
+    *keep_between = Some([1, 2]);
+    ok(&mut h);
+    let name = h.app.session.doc.features.last().unwrap().name.clone();
+    let kept = |h: &Harness| match &h.app.session.doc.find_feature(&name).unwrap().kind {
+        FeatureKind::SurfaceLoft { keep_between, .. } => *keep_between,
+        k => panic!("{k:?}"),
+    };
+    assert_eq!(kept(&h), Some([1, 2]));
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
+    h.frames(8);
+    assert!(h.widget("From section").is_some());
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(matches!(d.kind, Kind::Surface(Surf::Loft { keep_between: Some([1, 2]), .. })), "{:?}", d.kind);
+    ok(&mut h);
+    assert_eq!(kept(&h), Some([1, 2]));
+    // Turning it off in an edit gives the whole loft back.
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
+    h.frames(8);
+    h.step(&json!({"widget":"Keep part between sections"})).unwrap();
+    h.frames(3);
+    ok(&mut h);
+    assert_eq!(kept(&h), None);
+}
