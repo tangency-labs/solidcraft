@@ -456,6 +456,56 @@ pub fn circle(centre: [f64; 3], normal: [f64; 3], x_dir: [f64; 3], radius: f64) 
     on_unit(&made)
 }
 
+/// The most turns [`helix`] takes: the kernel's helix constructor's bound.
+pub const HELIX_MAX_TURNS: f64 = 124.0;
+
+/// The helix of `turns` turns rising `height` about `+z` from `(radius_start, 0, 0)`, its radius
+/// going linearly to `radius_end` (a conical helix where they differ), anticlockwise about `+z`
+/// when `right_handed` ([`solidcore::primitive::api_curves::create_helix`]: a cubic B-spline
+/// within a millionth of the helix's size of the exact helix, at least 1e-6), then carried by the
+/// row-vector map `matrix` ([`transform`]). Where it starts and ends, and the map, are the
+/// caller's (`cad_geom::helix::place_helix` places one on a round face).
+///
+/// # Errors
+/// [`Error::Argument`] for a number not finite or past the coordinate bound, a height or radius
+/// not above the kernel's least (1e-7), turns not above 1e-7 or past [`HELIX_MAX_TURNS`], and
+/// a map [`transform`] refuses; [`Error::Record`] for a curve the record cannot hold; the
+/// kernel's status otherwise.
+pub fn helix(
+    matrix: &[[f64; 4]; 4],
+    height: f64,
+    radius_start: f64,
+    radius_end: f64,
+    turns: f64,
+    right_handed: bool,
+) -> Result<Curve> {
+    if !coord_ok(&[height, radius_start, radius_end, turns]) || turns > HELIX_MAX_TURNS {
+        return Err(Error::Argument);
+    }
+    let tolerance = cad_geom::helix::helix_tolerance(height, radius_start, radius_end);
+    let params = solidcore::primitive::api_curves::HelixParams {
+        origin: Point3::new(0.0, 0.0, 0.0),
+        height,
+        radius_start,
+        radius_end,
+        num_turns: turns,
+        right_handed,
+        tolerance,
+    };
+    let made = run(
+        "curve::helix",
+        |_| match solidcore::primitive::api_curves::create_helix(&params) {
+            Ok(curve) => Ok(match curve.gw_nurb() {
+                Some(nurb) => record_of(nurb),
+                None => Err(Error::Argument),
+            }),
+            Err(SolidError::InvalidInput { .. }) => Ok(Err(Error::Argument)),
+            Err(e) => Err(e),
+        },
+    )??;
+    transform(&made, matrix)
+}
+
 /// The arc about `centre`, right-handed about `normal`, from `start` to the direction of `end`
 /// (the kernel's [`ArcDefinition::from_points`]: its radius `start`'s distance from the axis, its
 /// sweep the anticlockwise angle to `end`'s direction in `(0, 2 pi]`, a full turn where `end` is in
@@ -1515,6 +1565,49 @@ pub fn stretch_cvs(
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn iges_closed_direction_ignores_knot_spacing() {
+        let points = vec![
+            [1., 0., 0.],
+            [0., 1., 0.],
+            [-1., 0., 0.],
+            [0., -1., 0.],
+            [1., 0., 0.],
+        ];
+        let a = Curve::Spline {
+            knots: vec![0., 0., 0.7, 0.8, 0.9, 1., 1.],
+            points: points.clone(),
+        };
+        let b = Curve::Spline {
+            knots: vec![0., 0., 0.25, 0.5, 0.75, 1., 1.],
+            points: points.clone(),
+        };
+        assert!(closed_runs_forward(&a, [0., 1.], &b, [0., 1.]).unwrap());
+        let mut reversed = points;
+        reversed.reverse();
+        let c = Curve::Spline {
+            knots: vec![0., 0., 0.25, 0.5, 0.75, 1., 1.],
+            points: reversed,
+        };
+        assert!(!closed_runs_forward(&a, [0., 1.], &c, [0., 1.]).unwrap());
+    }
+
+    #[test]
+    fn iges_edge_samples_use_vertices_inside_longer_curves() {
+        let a = Curve::Line {
+            start: [-1., 0., 0.],
+            end: [11., 0., 0.],
+        };
+        let ends = [[0., 0., 0.], [10., 0., 0.]];
+        let samples = edge_vertex_samples(&a, [0., 1.], ends, 1e-6, &[0., 0.5, 1.]).unwrap();
+        // The bounded line is x=10t, hence its midpoint is x=5.
+        for (sample, want) in samples.iter().zip([ends[0], [5., 0., 0.], ends[1]]) {
+            for (got, expected) in sample.point.iter().zip(want) {
+                assert!((got - expected).abs() < 1e-6);
+            }
+        }
+    }
 
     /// An ellipse in the XY plane, found from its centre, the end of its major axis and the
     /// plane's normal, is as long as the record ellipse with that frame; equal radii make a
@@ -2606,6 +2699,96 @@ mod tests {
         assert!(dist(at(&c, 0.0), [8.0, 7.0, 0.5]) < 1e-12 * 20.0);
     }
 
+    /// A helix of radius 10 rising 20 mm in 2 turns, placed with its frame's x along world Y, its
+    /// y along world -X and its base at (1, 2, 5): it starts at (1, 12, 5), ends above it at
+    /// (1, 12, 25), keeps 10 from the axis through (1, 2) and turns first toward the frame's y
+    /// (world -X) when right-handed, toward its -y when left-handed.
+    #[test]
+    fn a_placed_helix_starts_on_its_frame_and_winds_on_its_cylinder() {
+        let matrix = [
+            [0.0, 1.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [1.0, 2.0, 5.0, 1.0],
+        ];
+        for right_handed in [true, false] {
+            let c = helix(&matrix, 20.0, 10.0, 10.0, 2.0, right_handed).unwrap();
+            let Curve::Spline { knots, .. } = &c else {
+                panic!("a spline: {c:?}")
+            };
+            let (t0, t1) = (knots[0], knots[knots.len() - 1]);
+            assert!(
+                dist(at(&c, t0), [1.0, 12.0, 5.0]) < 1e-6,
+                "{:?}",
+                at(&c, t0)
+            );
+            assert!(
+                dist(at(&c, t1), [1.0, 12.0, 25.0]) < 1e-6,
+                "{:?}",
+                at(&c, t1)
+            );
+            // Within the tolerance `helix` asks for: max(20, 10) * 1e-6.
+            let tol = 20.0 * 1e-6;
+            for i in 0..=200 {
+                let p = at(&c, t0 + (t1 - t0) * f64::from(i) / 200.0);
+                let r = ((p[0] - 1.0).powi(2) + (p[1] - 2.0).powi(2)).sqrt();
+                assert!((r - 10.0).abs() < tol, "{i}: radius {r}");
+                assert!(p[2] > 5.0 - tol && p[2] < 25.0 + tol, "{i}: {p:?}");
+            }
+            let early = at(&c, t0 + (t1 - t0) * 0.02);
+            assert_eq!(early[0] < 1.0, right_handed, "{early:?}");
+        }
+    }
+
+    /// A conical helix keeps its radius linear in its height.
+    #[test]
+    fn a_conical_helix_widens_with_its_height() {
+        let identity = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let c = helix(&identity, 10.0, 5.0, 15.0, 3.0, true).unwrap();
+        let Curve::Spline { knots, .. } = &c else {
+            panic!("a spline: {c:?}")
+        };
+        let (t0, t1) = (knots[0], knots[knots.len() - 1]);
+        for i in 0..=100 {
+            let p = at(&c, t0 + (t1 - t0) * f64::from(i) / 100.0);
+            let r = (p[0] * p[0] + p[1] * p[1]).sqrt();
+            assert!((r - (5.0 + p[2])).abs() < 1e-4, "{i}: radius {r} at {p:?}");
+        }
+    }
+
+    #[test]
+    fn a_helix_with_bad_numbers_is_refused() {
+        let identity = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        for (h, r0, r1, t) in [
+            (0.0, 1.0, 1.0, 1.0),
+            (1.0, 0.0, 1.0, 1.0),
+            (1.0, 1.0, -1.0, 1.0),
+            (1.0, 1.0, 1.0, 0.0),
+            (1.0, 1.0, 1.0, 500.0),
+            (f64::NAN, 1.0, 1.0, 1.0),
+            (1.0, 1.0, 1.0, f64::INFINITY),
+        ] {
+            assert_eq!(
+                helix(&identity, h, r0, r1, t, true),
+                Err(Error::Argument),
+                "{h} {r0} {r1} {t}"
+            );
+        }
+        let mut flat = identity;
+        flat[2] = [0.0; 4];
+        assert_eq!(helix(&flat, 1.0, 1.0, 1.0, 1.0, true), Err(Error::Argument));
+    }
+
     #[test]
     fn a_circle_with_a_bad_radius_or_frame_is_refused() {
         let (o, z, x) = ([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
@@ -3252,4 +3435,50 @@ pub fn offset_on_surface_over(
             Err(Invalid(why)) => Err(Error::Record(why.to_owned())),
         })
     })?
+}
+
+/// Whether two closed curve runs with the same start traverse in the same direction.
+/// Equal arc-length stations avoid dependence on knot spacing.
+///
+/// # Errors
+/// As [`samples_at_fractions`].
+pub fn closed_runs_forward(a: &Curve, ar: [f64; 2], b: &Curve, br: [f64; 2]) -> Result<bool> {
+    let (_, ap) = samples_at_fractions(a, Some(ar), &[0.25, 0.75])?;
+    let (_, bp) = samples_at_fractions(b, Some(br), &[0.25])?;
+    let (Some(first), Some(last), Some(candidate)) = (ap.first(), ap.last(), bp.first()) else {
+        return Err(Error::Argument);
+    };
+    let first_distance = crate::measure::point_distance(first.point, candidate.point)?;
+    let last_distance = crate::measure::point_distance(last.point, candidate.point)?;
+    Ok(first_distance.value < last_distance.value)
+}
+
+/// Samples only the portion between an edge's vertices, in vertex order.
+/// Closed edges retain their supplied interval.
+///
+/// # Errors
+/// As [`closest_point_over`]; also when a vertex is off the curve.
+pub fn edge_vertex_samples(
+    curve: &Curve,
+    range: [f64; 2],
+    ends: [[f64; 3]; 2],
+    tolerance: f64,
+    fractions: &[f64],
+) -> Result<Vec<CurveSample>> {
+    let a = closest_point_over(curve, range, ends[0], tolerance)?.ok_or(Error::Argument)?;
+    let b = closest_point_over(curve, range, ends[1], tolerance)?.ok_or(Error::Argument)?;
+    if a.distance > tolerance || b.distance > tolerance {
+        return Err(Error::Argument);
+    }
+    let closed = ends[0] == ends[1];
+    let interval = if closed {
+        range
+    } else {
+        [a.parameter.min(b.parameter), a.parameter.max(b.parameter)]
+    };
+    let (_, mut samples) = samples_at_fractions(curve, Some(interval), fractions)?;
+    if !closed && a.parameter > b.parameter {
+        samples.reverse();
+    }
+    Ok(samples)
 }
