@@ -52,16 +52,20 @@
 use crate::curve::curve::Curve;
 use crate::error::sweep::SweepFailure;
 use crate::error::{EntityRef, Failure, Result, SolidError};
+use crate::geom::extent2d::Extent2d;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::{BSplineSurface, SurfParamType};
 use crate::nurbs::b_spline_surface_n_lib::p2::SkinnedSurfaceOptions;
 use crate::nurbs::knots::MAX_DEGREE;
+use crate::nurbs::nurbs_srf::split_srf;
+use crate::nurbs::srf_basic::Direction;
 use crate::primitive::primitive_creation::model::PrimitiveModel;
 use crate::primitive::primitive_creation::p3::skin_sources::SkinTrace;
 pub use crate::primitive::primitive_creation::p3::skin_sources::{NotTraced, SkinSources};
 use crate::primitive::primitive_creation::p3::RepeatedSweepOptions;
+use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::Surface;
 use crate::sweep::skin_ends::{SkinEnd, SkinStarts};
 use crate::topology::{Brep, FaceId};
@@ -228,6 +232,127 @@ pub fn create_skin_primitive_with_ends(
         starts,
         None,
     )
+}
+
+/// Build a Loft skin and refuse straight walls whose endpoints reverse between sections.
+/// General skin constructors retain their geometry and acceptance rules.
+///
+/// # Errors
+/// Those of [`create_skin_primitive_with_ends`], or `InvalidInput` when walls cross.
+pub fn create_loft_primitive(
+    k: &mut Kernel,
+    curves_in_each_profile: &[usize],
+    curves_3d: &[Option<&Curve>],
+    degree: usize,
+    cap_ends: bool,
+    ends: [SkinEnd; 2],
+    starts: SkinStarts,
+) -> Result<SkinPrimitive> {
+    let skin = create_skin_primitive_with_ends(
+        k,
+        curves_in_each_profile,
+        curves_3d,
+        degree,
+        cap_ends,
+        ends,
+        starts,
+    )?;
+    for &face in &skin.side_faces {
+        if let Some(surface) = crate::topology::face::p2::surface(&skin.brep, face)? {
+            if let SurfaceKind::BSpline(net) = surface.kind() {
+                refuse_reversed_straight_wall(k, net)?;
+            }
+        }
+    }
+    Ok(skin)
+}
+
+/// A straight, axis-parallel profile span must not reverse between sections. All
+/// controls in each row must share the other two coordinates exactly: the whole
+/// span is then a line, even between rows. Opposite endpoint order at two stations
+/// proves by continuity that the endpoints meet between them. Merely turning a
+/// control polygon back is insufficient, so only evaluated station widths refuse.
+fn refuse_reversed_straight_wall(k: &Kernel, s: &BSplineSurface) -> Result<()> {
+    let domain = s.natural_uv_domain();
+    let (lo, hi) = (domain.min(), domain.max());
+    let (knots, _) = s.knots(SurfParamType::V, None)?;
+    for pair in knots.windows(2) {
+        let (Some(&v0), Some(&v1)) = (pair.first(), pair.get(1)) else {
+            continue;
+        };
+        if v0 >= v1 {
+            continue;
+        }
+        k.check_cancelled(OP_SKIN_PRIMITIVE)?;
+        // With weights constant along each profile row, blending rows cannot
+        // move a straight span sideways as its profile parameter changes.
+        let Some(net) = s.gw_nurb() else { continue };
+        let mut piece = net.clone();
+        if v0 > lo.y {
+            let Ok((_, right)) = split_srf(&piece, v0, Direction::V) else {
+                continue;
+            };
+            piece = right;
+        }
+        if v1 < hi.y {
+            let Ok((left, _)) = split_srf(&piece, v1, Direction::V) else {
+                continue;
+            };
+            piece = left;
+        }
+        if !piece.rows().all(|row| {
+            row.first()
+                .is_some_and(|first| row.iter().all(|p| p.w == first.w))
+        }) {
+            continue;
+        }
+        let box_uv = Extent2d::from_bounds(lo.x, v0, hi.x, v1);
+        let Some((rows, _)) = s.piece_points(&box_uv) else {
+            continue;
+        };
+        for axis in 0..3 {
+            let coordinates = |p: &Vec3| match axis {
+                0 => (p.x, p.y, p.z),
+                1 => (p.y, p.x, p.z),
+                _ => (p.z, p.x, p.y),
+            };
+            let straight = rows.iter().all(|row| {
+                row.first().is_some_and(|first| {
+                    let (_, b, c) = coordinates(first);
+                    row.iter().all(|p| {
+                        let (_, y, z) = coordinates(p);
+                        y == b && z == c
+                    })
+                })
+            });
+            if !straight {
+                continue;
+            }
+            let (mut positive, mut negative) = (false, false);
+            for station in 0..32 {
+                let u = lo.x + (hi.x - lo.x) * f64::from(station) / 32.0;
+                let next = lo.x + (hi.x - lo.x) * f64::from(station + 1) / 32.0;
+                let box_uv = Extent2d::from_bounds(u, v0, next, v1);
+                let Some((at, slack)) = s.piece_points(&box_uv) else {
+                    continue;
+                };
+                let Some(row) = at.first() else { continue };
+                let Some((first, last)) = row.first().zip(row.last()) else {
+                    continue;
+                };
+                let width = coordinates(last).0 - coordinates(first).0;
+                positive |= width > 4.0 * slack;
+                negative |= width < -4.0 * slack;
+            }
+            if positive && negative {
+                return Err(SolidError::invalid_input(
+                    OP_SKIN_PRIMITIVE,
+                    "loft walls cross between sections: widen the narrow section or add an intermediate section to keep the walls apart",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// [`create_skin_primitive`], also returning which of `curves_3d` each side face was

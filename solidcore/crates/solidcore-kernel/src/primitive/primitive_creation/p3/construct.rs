@@ -82,8 +82,6 @@ use crate::nurbs::b_spline_curve::p1::BSplineCurve;
 use crate::nurbs::b_spline_surface::p1::{BSplineSurface, SurfParamType};
 use crate::nurbs::b_spline_surface_n_lib::p2::SkinnedSurfaceOptions;
 use crate::nurbs::knots::Side;
-use crate::nurbs::nurbs_srf::split_srf;
-use crate::nurbs::srf_basic::Direction;
 use crate::offset::construction::sheets::{certify_regular, Regularity};
 use crate::primitive::primitive_creation::{p1::PrimitiveCreation, SweepOptions};
 use crate::surface::procedural_sweep::ProceduralSweep;
@@ -846,94 +844,6 @@ fn skin_strips(surface: &BSplineSurface) -> impl Iterator<Item = Extent2d> {
         })
 }
 
-/// A straight, axis-parallel profile span must not reverse between sections. All
-/// controls in each row must share the other two coordinates exactly: the whole
-/// span is then a line, even between rows. Opposite endpoint order at two stations
-/// proves by continuity that the endpoints meet between them. Merely turning a
-/// control polygon back is insufficient, so only evaluated station widths refuse.
-fn refuse_reversed_straight_wall(k: &crate::kernel::Kernel, s: &BSplineSurface) -> Result<()> {
-    let domain = s.natural_uv_domain();
-    let (lo, hi) = (domain.min(), domain.max());
-    let (knots, _) = s.knots(SurfParamType::V, None)?;
-    for pair in knots.windows(2) {
-        let (Some(&v0), Some(&v1)) = (pair.first(), pair.get(1)) else {
-            continue;
-        };
-        if v0 >= v1 {
-            continue;
-        }
-        k.check_cancelled(OP)?;
-        // With weights constant along each profile row, blending rows cannot
-        // move a straight span sideways as its profile parameter changes.
-        let Some(net) = s.gw_nurb() else { continue };
-        let mut piece = net.clone();
-        if v0 > lo.y {
-            let Ok((_, right)) = split_srf(&piece, v0, Direction::V) else {
-                continue;
-            };
-            piece = right;
-        }
-        if v1 < hi.y {
-            let Ok((left, _)) = split_srf(&piece, v1, Direction::V) else {
-                continue;
-            };
-            piece = left;
-        }
-        if !piece.rows().all(|row| {
-            row.first()
-                .is_some_and(|first| row.iter().all(|p| p.w == first.w))
-        }) {
-            continue;
-        }
-        let box_uv = Extent2d::from_bounds(lo.x, v0, hi.x, v1);
-        let Some((rows, _)) = s.piece_points(&box_uv) else {
-            continue;
-        };
-        for axis in 0..3 {
-            let coordinates = |p: &Vec3| match axis {
-                0 => (p.x, p.y, p.z),
-                1 => (p.y, p.x, p.z),
-                _ => (p.z, p.x, p.y),
-            };
-            let straight = rows.iter().all(|row| {
-                row.first().is_some_and(|first| {
-                    let (_, b, c) = coordinates(first);
-                    row.iter().all(|p| {
-                        let (_, y, z) = coordinates(p);
-                        y == b && z == c
-                    })
-                })
-            });
-            if !straight {
-                continue;
-            }
-            let (mut positive, mut negative) = (false, false);
-            for station in 0..32 {
-                let u = lo.x + (hi.x - lo.x) * f64::from(station) / 32.0;
-                let next = lo.x + (hi.x - lo.x) * f64::from(station + 1) / 32.0;
-                let box_uv = Extent2d::from_bounds(u, v0, next, v1);
-                let Some((at, slack)) = s.piece_points(&box_uv) else {
-                    continue;
-                };
-                let Some(row) = at.first() else { continue };
-                let Some((first, last)) = row.first().zip(row.last()) else {
-                    continue;
-                };
-                let width = coordinates(last).0 - coordinates(first).0;
-                positive |= width > 4.0 * slack;
-                negative |= width < -4.0 * slack;
-            }
-            if positive && negative {
-                return Err(SolidError::invalid_input(
-                    OP,
-                    "loft walls cross between sections: widen the narrow section or add an intermediate section to keep the walls apart",
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Parameters for `CreateBlendPrimitive`.
 #[derive(Debug, Clone, Copy)]
 pub struct BlendPrimitiveOptions {
@@ -1488,9 +1398,6 @@ impl PrimitiveCreation {
                 // Not upstream: a conditioned wall that folds is refused in every mode.
                 leave_regular(a.kernel(brep)?, surface, leaves)?;
             }
-        }
-        for (surface, _) in &surfaces {
-            refuse_reversed_straight_wall(a.kernel(brep)?, surface)?;
         }
         // Not upstream: a skin whose net turns back across the sections is refined there
         // (#11759).

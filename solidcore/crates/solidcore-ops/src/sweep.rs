@@ -54,8 +54,8 @@ use solidcore::sweep::api_brep::{
     CornerRefusal as KRefusal, OffsetCornerType, TaperExtrude,
 };
 use solidcore::sweep::api_surfaces::{
-    create_skin_primitive, create_skin_primitive_with_ends, create_skin_primitive_with_sources,
-    create_skin_primitive_with_sources_and_ends, SkinSources,
+    create_loft_primitive, create_skin_primitive, create_skin_primitive_with_ends,
+    create_skin_primitive_with_sources, create_skin_primitive_with_sources_and_ends, SkinSources,
 };
 use solidcore::sweep::directed;
 use solidcore::sweep::extrude::{self as kextrude, Draft, ExtrudeTolerances};
@@ -2529,15 +2529,7 @@ fn skinned_loft(
             }
         }
         let curves = made.refs();
-        let skin = create_skin_primitive_with_ends(
-            k,
-            &counts,
-            &curves,
-            degree as usize,
-            cap,
-            ends,
-            starts,
-        );
+        let skin = create_loft_primitive(k, &counts, &curves, degree as usize, cap, ends, starts);
         match skin {
             Ok(r) => finish_closed(k, r.brep, if cap { Expect::SOLID } else { Expect::FACES }),
             // Only the crossing-walls refusal is the user's to fix; every other skin error
@@ -4733,6 +4725,22 @@ mod tests {
             section(120.0, 182.6, 67.0),
             section(200.0, 357.6, 67.0),
         ];
+        // The crossing refusal belongs to Loft, not to the shared skin constructor
+        // used by blends and corner patches. The same inputs still build a general skin.
+        let mut kernel = Kernel::default();
+        let all: Vec<Curve> = sections.iter().flatten().cloned().collect();
+        let made = parse(&kernel, &all).expect("section curves");
+        let counts: Vec<usize> = sections.iter().map(Vec::len).collect();
+        create_skin_primitive_with_ends(
+            &mut kernel,
+            &counts,
+            &made.refs(),
+            2,
+            true,
+            [SkinEnd::Free; 2],
+            SkinStarts::default(),
+        )
+        .expect("general skin retains its acceptance rules");
         let error = loft(&sections, 2, true).expect_err("the top wall reverses");
         let message = error.to_string();
         assert!(message.contains("walls cross"), "{message}");
