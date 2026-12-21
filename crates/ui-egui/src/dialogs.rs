@@ -3468,6 +3468,13 @@ impl Dialog {
     /// single picks and ordinary multi selections are left for the next Esc, as everywhere else.
     /// True when it emptied something, which is how the two callers above let the press stop here.
     pub(crate) fn cancel_pending_places(&mut self) -> bool {
+        // the Weld panel's picked length or Instances to skip: back to the whole row (6d)
+        if let Kind::Weld(state) = &mut self.kind
+            && (state.panel.section_picked.is_some() || state.panel.skipping)
+        {
+            (state.panel.section_picked, state.panel.skipping) = (None, false);
+            return true;
+        }
         let mut cleared = false;
         for input in &mut self.inputs {
             if input.multi && input.places && !input.items.is_empty() {
@@ -3934,6 +3941,8 @@ impl Dialog {
     /// adds nothing, and holds nothing gone while the earlier pick stays. Such a pick is walked
     /// only once the earlier pick goes, so a marquee over a smooth loop of N edges walks once.
     pub fn sync_input_chains(&mut self, s: &Session) {
+        // a weld's chain is the sketch's it floats on: the edges of parts its builder follows
+        let weld = matches!(self.kind, Kind::Weld(_));
         for inp in &mut self.inputs {
             if inp.chain != Some(true) || inp.items == inp.chain_written {
                 continue;
@@ -3960,6 +3969,7 @@ impl Dialog {
                         inp.chain_seeds.push((x, None));
                         continue;
                     }
+                    None if weld => crate::dialogs_weld::tangent_curves(s, &x),
                     None => curve_edges(s, &x),
                 };
                 if old && chain.iter().any(|y| gone.contains(y)) {
@@ -4132,7 +4142,7 @@ fn fillet_edges(s: &Session, sel: &Sel, chain: bool) -> Vec<Sel> {
 /// What a pick into an input with Tangent Chain on stands for: an edge with every edge that
 /// continues it smoothly as a curve, from the model's exact edges
 /// ([`solidcraft_engine::doc::ModelBody::curve_chain`]), the pick first; anything else alone.
-fn curve_edges(s: &Session, sel: &Sel) -> Vec<Sel> {
+pub(crate) fn curve_edges(s: &Session, sel: &Sel) -> Vec<Sel> {
     let mut out = vec![sel.clone()];
     if let Sel::Edge { body, index, .. } = sel
         && let Some(b) = crate::open_meshing::session_world(s).body(body)
@@ -6287,6 +6297,7 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
                 lit,
                 turn: Some(&turn_at),
             }),
+            colour: None,
         };
         let id = format!("pick_{i}");
         let field = crate::tool_form::Field::accessory(&id, crate::tool_form::Accessory::GeometryPick(&pick, &mut outcome));
@@ -6343,6 +6354,7 @@ impl PickSlot {
                 lit: None,
                 turn: Some(&*self.list_turn),
             }),
+            colour: None,
         }
     }
 
@@ -8112,8 +8124,13 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             } else {
                 host.show(ui, manager.then_some(&mut collapsed), |ui| body(ui, &mut d))
             };
+            // the pinned symbol's Reset position button (W17); a click on the drawing itself opens
+            // the symbol editor through the panel
             if symbol_clicked {
-                crate::dialogs_weld::event(app, &mut d, crate::weld_panel::WeldPanelEvent::DefineSymbol);
+                crate::dialogs_weld::event(app, &mut d, crate::weld_panel::WeldPanelEvent::SymbolPlaceReset);
+            }
+            if weld {
+                crate::dialogs_weld::symbol_window(app, &mut d, &ui.ctx().clone());
             }
             if let Some(size) = &sized
                 && !collapsed
@@ -11433,6 +11450,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             need(0, "objects")?;
             let axis = match sels(d, 1).first() {
                 None if d.extra.contains_key("axis") => d.extra.get("axis").cloned().unwrap_or(Value::Null),
+                // A sketch line by reference, so the pattern follows the line when its sketch or
+                // parameters change (#33822).
+                Some(line @ Sel::SketchCurve { .. }) if round_axis(&app.session, line).is_none() => construct_ref(app, line)?,
                 Some(x) => kept_straight_edge_axis(app, d, x).map_or_else(|| axis_param(app, x), Ok)?,
                 None => return Err("select an axis".into()),
             };
@@ -12530,7 +12550,8 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         Kind::Frame(k) => return crate::dialogs_frame::commands(app, k, &d.inputs, &d.extra),
         Kind::EndCap(k) => return crate::dialogs_end_cap::commands(app, k, &d.inputs, &d.extra),
         Kind::EndPlate(k) => return crate::dialogs_end_plate::commands(app, k, &d.inputs, &d.extra),
-        Kind::Weld(k) => return crate::dialogs_weld::params(k).map(|p| vec![("weld.create".into(), p)]),
+        // with the picks in the view and the weld it replaces: OK places what the preview shows
+        Kind::Weld(_) => return crate::dialogs_weld::request(d).map(|p| vec![("weld.create".into(), p)]),
         Kind::Dogbone(k) => return crate::dialogs_dogbone::commands(app, k, &d.inputs, &d.extra),
         Kind::TabSlot(k) => return crate::dialogs_tab_slot::commands(app, k, &d.inputs, &d.extra),
         Kind::CellGrid(k) => return crate::dialogs_cell_grid::commands(app, k, &d.inputs, &d.extra),
@@ -13205,7 +13226,9 @@ fn kept_straight_edge_axis(app: &SolveApp, d: &Dialog, sel: &Sel) -> Option<Valu
     let FeatureKind::Pattern { pattern: PatternKind::Circular { axis_ref: Some(saved), .. }, .. } = &f.kind else {
         return None;
     };
-    (is_straight_edge(&app.session, sel) && model_axis_sel(&app.session, saved).as_ref() == Some(sel)).then(|| construct_ref(app, sel).ok()).flatten()
+    (is_straight_edge(&app.session, sel) && model_axis_sel(&app.session, saved).as_ref() == Some(sel))
+        .then(|| serde_json::to_value(saved).ok())
+        .flatten()
 }
 
 const AXIS_PICK: &str =
@@ -13610,15 +13633,19 @@ pub(crate) fn construct_ref(app: &SolveApp, sel: &Sel) -> Result<Value, String> 
         Sel::SketchCurve { id, sketch: Some(sketch) } => json!({"sketch": sketch, "curve": id}),
         Sel::SketchCurve { id, .. } => {
             let st = crate::open_meshing::session_world(&app.session);
-            let sketches: Vec<u64> = st
-                .sketches
-                .iter()
-                .filter(|ss| ss.sketch.curve_index(id).is_some() || ss.sketch.wire_index(id).is_some())
-                .map(|ss| ss.feature)
-                .collect();
-            match sketches.as_slice() {
-                [sketch] => json!({"sketch": sketch, "curve": id}),
-                _ => return Err("pick a model edge, or a sketch curve in only one sketch".into()),
+            if let Some(sketch) = app.session.active_sketch.filter(|&sid| sketch_holds_curve(&st, sid, id)) {
+                json!({"sketch": sketch, "curve": id})
+            } else {
+                let sketches: Vec<u64> = st
+                    .sketches
+                    .iter()
+                    .filter(|ss| ss.sketch.curve_index(id).is_some() || ss.sketch.wire_index(id).is_some())
+                    .map(|ss| ss.feature)
+                    .collect();
+                match sketches.as_slice() {
+                    [sketch] => json!({"sketch": sketch, "curve": id}),
+                    _ => return Err("pick a model edge, or a sketch curve in only one sketch".into()),
+                }
             }
         }
         _ => return Err("this pick can't be used here".into()),
@@ -13876,6 +13903,8 @@ pub(crate) fn angle_axis(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
             match &reference {
                 GeoRef::Axis { feature } => construction_pick(&app.session, feature.0, gone_axis),
                 GeoRef::World { axis } => Some(Sel::Axis { name: axis.clone(), feature: None }),
+                GeoRef::Datum { datum } => Some(Sel::Axis { name: datum.key(), feature: None }),
+                GeoRef::SketchCurve { sketch, curve } => Some(crate::selection::curve_pick(curve, *sketch, app.session.active_sketch)),
                 _ => model_axis_sel(&app.session, &reference),
             }
         }
@@ -13919,20 +13948,13 @@ fn gone_point(name: String, feature: Option<u64>) -> Sel {
 }
 
 /// A feature's axis on an edge or round face of the model back into a dialog pick: the edge or
-/// face where it is now.
+/// face where it is now, resolved the same way evaluation resolves it (`GeoRef::model_axis_pick`).
 pub(crate) fn model_axis_sel(s: &Session, g: &solidcraft_engine::doc::construct::GeoRef) -> Option<Sel> {
-    use solidcraft_engine::doc::construct::GeoRef;
-    // The point is found in the world as it is shown (a name finds the edge or face where its
-    // body stands), so it is not a stored point to place a second time.
-    let at = g.picked_point(&crate::open_meshing::session_world(s))?;
-    POINT_SHOWN.with(|c| c.set(true));
-    let found = match g {
-        GeoRef::Edge { .. } => edge_sel(s, at),
-        GeoRef::Face { .. } => face_sel(s, at),
-        _ => None,
-    };
-    POINT_SHOWN.with(|c| c.set(false));
-    found
+    use solidcraft_engine::doc::construct::ModelAxisPick;
+    match g.model_axis_pick(&crate::open_meshing::session_world(s))? {
+        ModelAxisPick::Edge { body, index, point } => Some(Sel::Edge { body, index, point }),
+        ModelAxisPick::Face { body, index, point } => Some(Sel::Face { body, index, point }),
+    }
 }
 
 /// Refill the same axis selection for Revolve and Coil when editing a feature.
@@ -15458,7 +15480,13 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     let at_zero = origin.iter().all(|e| e.trim().parse::<f64>().is_ok_and(|v| v.abs() < 1e-9));
                     let origin: Vec<Value> =
                         origin.iter().map(|e| e.trim().parse::<f64>().map_or_else(|_| json!(e.to_string()), |v| json!(v))).collect();
+                    use solidcraft_engine::doc::construct::GeoRef;
                     let pick = match (axis_ref, axis_feature) {
+                        (Some(GeoRef::SketchCurve { sketch, curve }), _) => {
+                            sketch_holds_curve(&crate::open_meshing::session_world(s), *sketch, curve)
+                                .then(|| crate::selection::curve_pick(curve, *sketch, s.active_sketch))
+                        }
+                        (Some(GeoRef::Datum { datum }), _) => Some(Sel::Axis { name: datum.key(), feature: None }),
                         (Some(g), _) => model_axis_sel(s, g),
                         (None, Some(feature)) => construction_pick(s, feature.0, gone_axis),
                         (None, None) => world_axis(axis.0).filter(|_| at_zero).map(|name| Sel::Axis { name, feature: None }),

@@ -357,6 +357,15 @@ pub(super) fn numeric(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
 }
 pub(super) fn output(app: &mut SolveApp, ui: &mut egui::Ui) {
+    // Edit Face in Form mode makes an Edit Face, not a Form: no fit tolerance or boolean.
+    // Its preview's refusal (a neighbour that can't follow, a lock) shows here before Finish.
+    if app.session.forms_prototype.as_ref().is_some_and(|f| f.edit_face.is_some()) {
+        if let Some(Err(error)) = combine_preview::result(app) {
+            let detail = tr!("forms.prototype.combination_error", error = error);
+            crate::ui_kit::text(ui, &detail, crate::ui_kit::Text::Note("form_combination_error"));
+        }
+        return;
+    }
     let previous = (app.forms_prototype.controls.tolerance.clone(), app.forms_prototype.controls.operation);
     let profile = app.session.forms_prototype.as_ref().is_some_and(|f| f.profile.is_some());
     let tolerance = tr!(app, "forms.prototype.tolerance").to_owned();
@@ -846,6 +855,8 @@ mod tests {
         app.forms_prototype.elements.insert(Element::Edge(edge));
         selection::sync(&mut app);
         assert!(tool_panel::topology_unavailable(&app, "fill_hole").is_none());
+        // Topology is under the card's More.
+        app.forms_prototype.more_open_by_default = true;
 
         let ctx = egui::Context::default();
         crate::fonts::setup_bundled_fonts(&ctx);
@@ -861,8 +872,13 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    panel::show(app, ui);
-                    viewport = ui.available_rect_before_wrap();
+                    // The Form card's column at the right, as the shell places it; the view is
+                    // what is left of it.
+                    let column = egui::Rect::from_min_max(egui::pos2(1600.0 - 340.0, 0.0), egui::pos2(1600.0, 1150.0));
+                    let mut card = ui.new_child(egui::UiBuilder::new().max_rect(column));
+                    card.set_clip_rect(column);
+                    panel::show(app, &mut card);
+                    viewport = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(column.left(), 1150.0));
                 },
             );
             viewport
@@ -873,7 +889,7 @@ mod tests {
         draw(&mut app, crate::test_support::pointer(header, true));
         draw(&mut app, crate::test_support::pointer(header, false));
         let opened = draw(&mut app, Vec::new());
-        assert!((opened.right() - closed.right()).abs() < 1.0, "opening Topology must keep the allocated panel width");
+        assert!((opened.right() - closed.right()).abs() < 1.0, "opening Topology must keep the card's width");
         let actions: std::collections::BTreeMap<_, _> = crate::scenario::rects("forms_topology_").into_iter().collect();
         assert_eq!(actions.len(), 17);
         assert!(actions.values().all(|rect| rect.left() >= opened.right() - 1.0 && rect.right() <= 1600.0));
