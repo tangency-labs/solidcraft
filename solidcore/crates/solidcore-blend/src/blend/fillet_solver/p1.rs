@@ -2550,6 +2550,13 @@ pub trait FilletSolverOps: AsFilletSolverOps {
         Ok(true)
     }
 
+    /// Whether this solver evaluates a variable-radius law (`VariableRadiusFs` only).
+    /// Constant-distance and other solvers inherit `false` so variable-radius extension pinch
+    /// guards never alter their path.
+    fn has_variable_radius_law(&self) -> bool {
+        false
+    }
+
     /// Pure read-only evaluation of a variable-radius law at `tsect`, without mutating the
     /// solver's offset surfaces. Implemented only by `VariableRadiusFs`; returns `Ok(None)`
     /// for all other solvers.

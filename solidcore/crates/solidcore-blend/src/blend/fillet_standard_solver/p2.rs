@@ -2859,6 +2859,10 @@ impl FilletSolverOps for VariableRadiusFs {
         VariableRadiusFs::offset_radii_can_change(self)
     }
 
+    fn has_variable_radius_law(&self) -> bool {
+        true
+    }
+
     fn law_radius_at(&mut self, tsect: &TsectPnt) -> Result<Option<f64>> {
         VariableRadiusFs::law_radius_at(self, tsect)
     }

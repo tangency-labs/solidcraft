@@ -552,6 +552,13 @@ pub trait FilletSolverOps {
     /// The solver's failure.
     fn offset_radii_can_change(&self) -> Result<bool>;
 
+    /// Whether this solver evaluates a variable-radius law (`VariableRadiusFs`).
+    /// Returns `false` for constant-radius, constant-distance, and surface-surface solvers so
+    /// variable-radius extension pinch guards provably skip non-variable solvers.
+    fn has_variable_radius_law(&self) -> bool {
+        false
+    }
+
     /// The solver's offset radius at `point`, when its offsets vary along the trace.
     ///
     /// # Errors
@@ -1873,9 +1880,10 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
         // the intersection edge, blowing up skinning. Two planar faces form a straight
         // double cone through `r = 0` and keep their existing continuation.
         let check_curved_pinch = si.on_extension()
+            && solver.has_variable_radius_law()
+            && solver.offset_radii_can_change()?
             && !(is_planar_support(k, si.surface(SrfIndex::First), si.this_approx_tol_3d)
-                && is_planar_support(k, si.surface(SrfIndex::Second), si.this_approx_tol_3d))
-            && solver.offset_radii_can_change()?;
+                && is_planar_support(k, si.surface(SrfIndex::Second), si.this_approx_tol_3d));
         let tsect_radius = if check_curved_pinch {
             solver.offset_radius_at(tsect)?
         } else {

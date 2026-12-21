@@ -5411,8 +5411,12 @@ impl crate::blend::fillet_intersector::FilletSolverOps for IntersectorSolver<'_>
         self.ops.offset_radii_can_change()
     }
 
+    fn has_variable_radius_law(&self) -> bool {
+        self.ops.has_variable_radius_law()
+    }
+
     fn offset_radius_at(&mut self, point: &TsectPnt) -> Result<Option<f64>> {
-        if !self.ops.offset_radii_can_change()? {
+        if !self.ops.has_variable_radius_law() || !self.ops.offset_radii_can_change()? {
             return Ok(None);
         }
         self.ops.law_radius_at(point)
