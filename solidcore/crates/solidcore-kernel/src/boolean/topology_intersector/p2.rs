@@ -2008,6 +2008,7 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
             .ok_or(invalid(OP_INTERSECT_TOPOLOGY, "no proto topology manager"))?
             .set_declared_contacts(contacts);
 
+        let mut found_intervals = false;
         for (f1, f2, are_coincident, mut fi, int_pts) in intersections {
             k.check_cancelled(OP_INTERSECT_TOPOLOGY)?;
             let mut coinc_pes = Vec::new();
@@ -2029,6 +2030,7 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                 };
                 let num_ivls = cc1.size();
 
+                found_intervals |= num_ivls > 0;
                 for ll in 0..num_ivls {
                     let mut ci1 = *cc1.at(ll)?;
                     let mut ci2 = *cc2.at(ll)?;
@@ -2112,6 +2114,17 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
             .as_mut()
             .ok_or(invalid(OP_INTERSECT_TOPOLOGY, "no proto topology manager"))?;
 
+        // Not upstream (#33616): the face pairs met in curves, but every interval of them ended
+        // on two vertices, one of each B-rep, farther apart than their tolerance, so none was
+        // imprinted. Nothing would be classified and the merge would give an operand back
+        // unchanged, which the curves the operands meet in refute: refused by name.
+        if found_intervals && mgr.proto_edges().is_empty() && mgr.apart_vertex_crossings > 0 {
+            return Err(Failure::new(
+                OP_INTERSECT_TOPOLOGY,
+                BooleanFailure::IntersectionNotImprinted,
+            )
+            .into_error());
+        }
         // Not upstream: proto vertices that a point's uncertainty region does not tell
         // apart are one (docs/booleans.md, "One point or two")
         mgr.combine_proto_vertices_with_incidence(k, &*brep)?;

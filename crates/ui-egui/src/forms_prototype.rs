@@ -326,7 +326,15 @@ pub(crate) fn enter(app: &mut SolveApp, id: u64) {
         app.forms_prototype.repair_offer = Some((id, error.clone()));
     }
 }
-pub(crate) fn start_source(app: &mut SolveApp, pipe: bool) {
+/// Starts a tool that makes a Form from what the design has: `form.pipe`, `form.extrude` or
+/// `form.surface`.
+pub(crate) fn start_source(app: &mut SolveApp, command: &str) {
+    let mode = match command {
+        "form.pipe" => tool_panel::Mode::Pipe,
+        "form.extrude" => tool_panel::Mode::Extrude,
+        _ => tool_panel::Mode::Surface,
+    };
+    let pipe = mode != tool_panel::Mode::Surface;
     if app.session.forms_prototype.is_none() {
         let state = app.session.model.state();
         let available = if pipe {
@@ -346,7 +354,7 @@ pub(crate) fn start_source(app: &mut SolveApp, pipe: bool) {
         }
         opened(app);
     }
-    tool_panel::start(app, if pipe { tool_panel::Mode::Pipe } else { tool_panel::Mode::Surface });
+    tool_panel::start(app, mode);
 }
 /// Whether `body` holds a face feature `id` made: the trace from a face to its feature that a
 /// face's double-click follows, so it holds through a join, a cut, a split or a fillet.
@@ -460,6 +468,7 @@ pub(crate) fn command_completed(app: &mut SolveApp, id: &str) {
             | "form.prototype.detach_surface"
             | "form.surface"
             | "form.pipe"
+            | "form.extrude"
             | "form.blend.import"
     ) {
         app.forms_prototype.elements.clear();
@@ -2893,6 +2902,9 @@ mod tests {
         assert!(h.app.forms_prototype.repair_offer.is_none());
         let retained = h.app.session.forms_prototype.as_ref().unwrap().definition();
         assert!(h.app.session.forms_prototype.as_ref().unwrap().repair.is_some());
+        // The retained Form's workers (its preview and context) start as it opens: wait for them
+        // before clicking the card, as a fixed frame count misses on a loaded machine.
+        settle(&mut h);
         crate::test_support::click(&mut h, "forms_finish");
         assert!(h.app.session.forms_prototype.as_ref().unwrap().repair.is_some());
         assert_eq!(serde_json::to_value(h.app.session.doc.as_ref()).unwrap(), document);
@@ -3135,7 +3147,11 @@ mod tests {
         h.frames(3);
         let source = h.app.session.forms_prototype.as_ref().unwrap().inspect();
         settle(&mut h);
-        crate::test_support::click(&mut h, "forms_insert_points");
+        // Insert Point from the FORM tab: in this 1000 px window the panel's own switch lies
+        // below the part of the panel that is scrolled into view, where a click finds nothing.
+        h.step(&json!({"start":"form.prototype.insert_points"})).unwrap();
+        h.frames(3);
+        assert!(tools::active(&h.app));
         let rect = h.app.viewport.rect.unwrap();
         let projection = crate::viewport::projection(&h.app, rect);
         let (point, position) = h
@@ -3208,7 +3224,9 @@ mod tests {
         }
         assert!(placed_marker, "the placed marker must remain in the paint list while the pointer is over the panel");
         assert!(outside_point && crossing_mesh && panel_text);
-        crate::test_support::click(&mut h, "forms_insert_points");
+        h.step(&json!({"start":"form.prototype.insert_points"})).unwrap();
+        h.frames(3);
+        assert!(!tools::active(&h.app));
         crate::test_support::click(&mut h, "forms_pick_vertex");
         assert!(matches!(h.app.forms_prototype.pick, Pick::Vertex));
         let (index, _, visible) = h.app.forms_prototype.projected.iter().copied().find(|(_, _, p)| rect.shrink(30.0).contains(*p)).unwrap();

@@ -3882,30 +3882,42 @@ fn a_ball_side_is_met_only_within_the_bisections_stop() {
         &across(goal * (1.0 + 1e-13), 5e-9),
         1e-9,
         goal,
+        0.0,
         false
     ));
     assert!(!solved_length_met(
         &across(goal * (1.0 - 1e-6), 5e-9),
         1e-9,
         goal,
+        0.0,
         false
     ));
     assert!(
-        !solved_length_met(&across(goal, 1e-3), 1e-9, goal, false),
+        !solved_length_met(&across(goal, 1e-3), 1e-9, goal, 0.0, false),
         "measure too coarse"
     );
     assert!(solved_length_met(
         &across(goal * 1.01, 5e-9),
         1e-9,
         goal,
+        0.0,
         true
     ));
     assert!(!solved_length_met(
         &across(goal * 0.99, 5e-9),
         1e-9,
         goal,
+        0.0,
         true
     ));
+    // solidcraft#32235: far from the origin (a centre near (100000, -200000, 50000), its
+    // distance and the radius about 2.29e5) a middle 6.5e-12 short of a goal of 3 pi / 4, as
+    // measured on a 60 mm part's corner ball, is within one rounding of the points' coordinates
+    // (5.1e-11) and met; with the points at the origin it is past `MEET` of the goal (2.4e-12)
+    let far_goal = 3.0 * std::f64::consts::FRAC_PI_4;
+    let far = across(far_goal - 6.483702463810914e-12, 6.2e-9);
+    assert!(solved_length_met(&far, 3.36e-10, far_goal, 2.29e5, false));
+    assert!(!solved_length_met(&far, 3.36e-10, far_goal, 0.0, false));
 }
 
 /// The bilinear sheet of the goldens case `extend_bilinear_huge_scale`, its corners 1e9

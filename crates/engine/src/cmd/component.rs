@@ -768,6 +768,7 @@ fn activate(s: &mut Session, p: &Value) -> Result<Value> {
     };
     s.active_component = id;
     s.active_occurrence_path = path;
+    s.settle_active_placement();
     s.revision += 1;
     reply(ActivateResult { active: id, param_warnings: Vec::new() })
 }
@@ -919,7 +920,18 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.delete";
     let id = component(s, p, "component", cmd)?;
-    reply(delete_components(s, &[id], cmd)?)
+    // What built before and fails now is named in the reply, as `timeline.delete` names it: a plane
+    // made on the component's origin, and what was built on that plane, are left failing.
+    let worked = super::working_features(s);
+    let rolled_back = s.doc.marker.is_some().then(|| (s.doc.clone(), s.model.clone()));
+    let mut deleted = delete_components(s, &[id], cmd)?;
+    s.refresh();
+    let failing = match &rolled_back {
+        Some((before_doc, before)) => super::newly_failing_in_history(s, before_doc, before),
+        None => super::newly_failing_features(s, &worked),
+    };
+    deleted.failing = (!failing.is_empty()).then_some(failing);
+    reply(deleted)
 }
 
 /// Removes the components `ids` in turn, each with its subcomponents, occurrences and features,
@@ -1052,7 +1064,7 @@ pub(super) fn delete_components(s: &mut Session, ids: &[u64], cmd: &str) -> Resu
     if gone.contains(&s.active_component) {
         s.active_component = 0;
     }
-    Ok(DeleteResult { deleted: gone, features: removed.features, param_warnings: Vec::new() })
+    Ok(DeleteResult { deleted: gone, features: removed.features, failing: None, param_warnings: Vec::new() })
 }
 
 /// Removes the timeline folders a deletion emptied (#24529): each of `held` (the folders that held
@@ -1397,10 +1409,17 @@ pub(super) fn occurrence_path(s: &Session, p: &Value, id: u64, cmd: &str) -> Res
         path
     };
     if path.last() != Some(&id) {
-        return Err(bad(cmd, "path and occurrence disagree"));
+        return Err(path_disagrees(cmd, &path));
     }
     s.occurrence_placement(&path).map_err(|e| bad(cmd, e.to_string()))?;
     Ok(path)
+}
+
+/// The refusal of a `path` that does not end at the `occurrence` given with it: it says which
+/// occurrence the path ends at, the one `occurrence` must name.
+pub(crate) fn path_disagrees(cmd: &str, path: &[u64]) -> EngineError {
+    let last = path.last().map(|id| format!(" (here {id})")).unwrap_or_default();
+    bad(cmd, format!("path and occurrence disagree: `occurrence` is the last entry of `path`{last}"))
 }
 
 fn raw_point_exprs(p: &Value, key: &str, fallback: Vec3) -> [Expr; 3] {
@@ -1778,7 +1797,7 @@ fn place_occurrence(
         let doc_transform = s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.transform).unwrap_or(solidcraft_doc::IDENTITY);
         let prior_uncaptured = s.uncaptured_moves().get(&id).copied();
         let base_opt = p.get("base_transform").map(base_transform).transpose().map_err(|message| bad(cmd, message))?;
-        s.pending_moves.insert(id, next);
+        s.set_pending_move(id, next);
         if let Some(step) = pending_step {
             s.record_pending_move(id, doc_transform, prior_uncaptured, base_opt, next, step);
         }
@@ -1972,7 +1991,7 @@ fn capture(s: &mut Session, p: &Value) -> Result<Value> {
             }
             if let Some(ref path) = m.path {
                 if path.0.last() != Some(&m.occurrence) {
-                    return Err(bad(cmd, "path and occurrence disagree"));
+                    return Err(path_disagrees(cmd, &path.0));
                 }
                 s.occurrence_placement(&path.0).map_err(|e| bad(cmd, e.to_string()))?;
             }
@@ -2199,8 +2218,7 @@ fn capture(s: &mut Session, p: &Value) -> Result<Value> {
     }
 
     let n = uncaptured.len();
-    s.pending_moves.retain(|id, _| !uncaptured.contains_key(id));
-    s.pending_move_records.retain(|r| !uncaptured.contains_key(&r.occurrence));
+    s.clear_pending_moves_of(|id| uncaptured.contains_key(&id));
     for (&id, &m) in &uncaptured {
         if let Some(o) = s.doc_mut().occurrences.iter_mut().find(|o| o.id == id) {
             o.base_transform.get_or_insert(o.transform);
