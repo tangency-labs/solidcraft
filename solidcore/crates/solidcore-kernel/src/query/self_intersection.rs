@@ -27,8 +27,10 @@ use crate::math::Point3;
 use crate::nurbs::knots::Side;
 use crate::query::api_queries::{face_bounding_box, face_classify_uv};
 use crate::query::edge as query_edge;
+use crate::surface::surface::p11::LocalSurfaceIntersectOptions;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
+use crate::surface::surface::p6::COINCIDENT_TANGENT_SINE;
 use crate::surface::surface::Surface;
 use crate::topology::face;
 use crate::topology::face::p3::{
@@ -46,16 +48,12 @@ pub const DEFAULT_MAX_PAIR_TESTS: usize = 512;
 /// phase, so pathological inputs cannot grow memory without bound.
 const MAX_CANDIDATE_PAIRS: usize = 65_536;
 
-/// Minimum `|n1 x n2| / (|n1| |n2|)` for a crossing to count as transverse (matches
-/// `COINCIDENT_TANGENT_SINE`, ~1 deg).
-const MIN_CROSSING_SINE: f64 = 0.017;
-
 /// Minimum multiple of the local boundary tolerance that a crossing point must stand clear of
 /// every boundary edge of both faces, so shared vertices and boundary touches never read as
 /// interior self-intersections.
 const BOUNDARY_CLEARANCE_FACTOR: f64 = 4.0;
 
-/// Curve parameter fractions sampled first along each SSI curve before any trimmed fallback.
+/// Curve parameters used to seed a local root solve on both surfaces.
 const SAMPLE_FRACTIONS: [f64; 7] = [0.5, 0.25, 0.75, 0.125, 0.375, 0.625, 0.875];
 
 /// Default curve angular tolerance (degrees) passed to [`face_intersect`] on the fallback path.
@@ -374,8 +372,8 @@ fn pair_transverse_crossing(
     else {
         return Ok(None);
     };
-    let s1 = s1_ref.clone_for_evaluation()?;
-    let s2 = s2_ref.clone_for_evaluation()?;
+    let s1 = s1_ref.clone_for_evaluation_keeping_definition()?;
+    let s2 = s2_ref.clone_for_evaluation_keeping_definition()?;
     let dom1 = face::uv_domain(brep, ea.face)?;
     let dom2 = face::uv_domain(brep, eb.face)?;
     if !is_finite_extent2(&dom1) || !is_finite_extent2(&dom2) {
@@ -384,7 +382,10 @@ fn pair_transverse_crossing(
 
     let tol1 = face::tolerance(brep, ea.face)?.max(body_tol);
     let tol2 = face::tolerance(brep, eb.face)?.max(body_tol);
-    let approx_tol = tol1.max(tol2).max(1e-7);
+    let approx_tol = tol1.max(tol2);
+    if !(approx_tol.is_finite() && approx_tol > 0.0) {
+        return Ok(None);
+    }
 
     let opts = FaceIntersectOptions {
         want_this_uv_curves: true,
@@ -439,8 +440,8 @@ fn pair_transverse_crossing(
     Ok(None)
 }
 
-/// Checks sample parameters along an intersection curve for a proved transverse interior
-/// crossing of both trimmed faces, strictly clear of every boundary edge of both faces.
+/// Refines an intersection curve's seeds to roots on both definitions, and checks for a
+/// transverse crossing in the interior of both trims.
 #[allow(clippy::too_many_arguments)]
 fn verify_curve_crossing(
     k: &Kernel,
@@ -465,30 +466,37 @@ fn verify_curve_crossing(
 
     for &frac in fractions {
         k.check_cancelled(OP)?;
-        let t = t0 + (t1 - t0) * frac;
+        let t = (1.0 - frac) * t0 + frac * t1;
         let Ok(p) = curve.evaluate_point(k, t) else {
             continue;
         };
         if !is_finite_point(p) {
             continue;
         }
-        let Some(uv1) = surface_uv_at(k, s1, dom1, uv1_curve, t, p, approx_tol)? else {
+        let Some(seed1) = surface_uv_at(k, s1, dom1, uv1_curve, t, p, approx_tol)? else {
             continue;
         };
-        let Some(uv2) = surface_uv_at(k, s2, dom2, uv2_curve, t, p, approx_tol)? else {
+        let Some(seed2) = surface_uv_at(k, s2, dom2, uv2_curve, t, p, approx_tol)? else {
             continue;
         };
-        if !dom1.contains_point(uv1, 0.0) || !dom2.contains_point(uv2, 0.0) {
-            continue;
-        }
-        let (Ok(p1), Ok(p2)) = (s1.evaluate_point(k, uv1), s2.evaluate_point(k, uv2)) else {
-            continue;
+        let root = match s1.local_surface_intersect(
+            k,
+            dom1,
+            s2,
+            dom2,
+            approx_tol,
+            seed1,
+            seed2,
+            &LocalSurfaceIntersectOptions::default(),
+        ) {
+            Ok(Some(root)) => root,
+            Err(error) if error.is_cancelled() => return Err(error),
+            Ok(None) | Err(_) => continue,
         };
-        let tol_2 = 2.0 * approx_tol;
-        if !tol_2.is_finite()
-            || !is_finite_point(p1)
-            || !is_finite_point(p2)
-            || p1.distance(p2) > tol_2
+        let (uv1, uv2) = (root.uv, root.other_uv);
+        if !((0.0..=approx_tol).contains(&root.deviation)
+            && dom1.contains_point(uv1, 0.0)
+            && dom2.contains_point(uv2, 0.0))
         {
             continue;
         }
@@ -505,18 +513,14 @@ fn verify_curve_crossing(
             Err(e) if e.is_cancelled() => return Err(e),
             Ok(_) | Err(_) => continue,
         }
-        let mid = Point3::new(
-            p1.x + 0.5 * (p2.x - p1.x),
-            p1.y + 0.5 * (p2.y - p1.y),
-            p1.z + 0.5 * (p2.z - p1.z),
-        );
-        if !is_finite_point(mid) {
+        let Ok(at) = s1.evaluate_point(k, uv1) else {
             continue;
-        }
-        if clear_of_boundary_edges(k, brep, &ea.edges, mid, approx_tol)?
-            && clear_of_boundary_edges(k, brep, &eb.edges, mid, approx_tol)?
+        };
+        if is_finite_point(at)
+            && clear_of_boundary_edges(k, brep, &ea.edges, at, approx_tol)?
+            && clear_of_boundary_edges(k, brep, &eb.edges, at, approx_tol)?
         {
-            return Ok(Some(mid));
+            return Ok(Some(at));
         }
     }
 
@@ -573,7 +577,7 @@ fn surface_uv_at(
 }
 
 /// True when `s1` at `uv1` and `s2` at `uv2` have finite unit normals meeting at least
-/// [`MIN_CROSSING_SINE`] apart (non-coplanar, non-tangent crossing).
+/// [`COINCIDENT_TANGENT_SINE`] apart, using the intersection code's existing tangency band.
 fn normals_cross_transversely(
     k: &Kernel,
     s1: &Surface,
@@ -597,7 +601,7 @@ fn normals_cross_transversely(
         return Ok(false);
     }
     let sin_angle = (n1 * (1.0 / l1)).cross(n2 * (1.0 / l2)).length();
-    Ok(sin_angle.is_finite() && sin_angle >= MIN_CROSSING_SINE)
+    Ok(sin_angle.is_finite() && sin_angle >= COINCIDENT_TANGENT_SINE)
 }
 
 /// True when `point` stands strictly farther than [`BOUNDARY_CLEARANCE_FACTOR`] times the local
