@@ -4052,7 +4052,21 @@ fn extend_dialog_builds_a_law_extension_at_an_angle_and_reopens_it() {
     assert_eq!(tangent["mode"], "tangent");
     assert!(tangent.get("angle").is_none(), "only a law extension takes an angle: {tangent}");
 
-    choose_in(&mut h, "Type", "ui.extend_law");
+    // Perpendicular: a law strip at a right angle, Flip turning it to the other side; no Angle
+    // or Continuity row.
+    choose_in(&mut h, "Type", "ui.extend_perpendicular");
+    assert_eq!(extend_values(&h).2, crate::dialogs_surface::EXTEND_PERPENDICULAR);
+    assert!(crate::scenario::rect_of("dialog:row:Angle").is_none() && crate::scenario::rect_of("dialog:row:Continuity").is_none());
+    let (_, square) = sent(&h);
+    assert_eq!((&square["mode"], &square["angle"]), (&json!("law"), &json!("90 deg")), "{square}");
+    if let Some(Dialog { kind: Kind::Surface(crate::dialogs_surface::Surf::Extend { flip, .. }), .. }) = &mut h.app.dialog {
+        *flip = true;
+    }
+    h.frames(2);
+    let (_, flipped) = sent(&h);
+    assert_eq!(flipped["angle"], "-90 deg", "{flipped}");
+
+    choose_in(&mut h, "Type", "ui.angle");
     assert_eq!(extend_values(&h).2, crate::dialogs_surface::EXTEND_LAW);
     assert!(crate::scenario::rect_of("dialog:row:Angle").is_some(), "Law shows its Angle");
     assert!(crate::scenario::rect_of("dialog:row:Continuity").is_none(), "and no Continuity row");
@@ -4180,7 +4194,7 @@ fn extend_dialog_takes_a_law_extension_up_to_a_face() {
     h.app.run("solid.box", json!({"corner":[30,-5,2],"length":5,"width":20,"height":10,"body_name":"Block"})).unwrap();
     h.frames(2);
     open_extend_on(&mut h, Vec3::new(10.0, 5.0, 0.0));
-    choose_in(&mut h, "Type", "ui.extend_law");
+    choose_in(&mut h, "Type", "ui.angle");
     type_extend(&mut h, "10 mm", "30 deg");
     choose_in(&mut h, "Extent Type", "ui.to_object");
     let pick = crate::dialogs::face_sel_on(&h.app.session, Some("Block"), Vec3::new(32.5, 5.0, 2.0)).expect("the box's bottom face");
@@ -4205,7 +4219,7 @@ fn extend_dialog_takes_a_law_extension_up_to_a_face() {
 }
 
 /// What a law extension can't build is refused with the command's reason, shown in the window,
-/// and the design stays as it was: an angle of 90° (the strip would stand square to the surface).
+/// and the design stays as it was: an angle of 100°, past the right angle.
 /// 30° then builds, and the reason goes.
 #[test]
 fn extend_dialog_shows_why_a_law_extension_is_refused_and_leaves_the_design() {
@@ -4229,8 +4243,8 @@ fn extend_dialog_shows_why_a_law_extension_is_refused_and_leaves_the_design() {
     let before = h.app.session.doc.to_json();
     let count = h.app.session.doc.features.len();
     open_extend_on(&mut h, Vec3::new(10.0, 5.0, 0.0));
-    choose_in(&mut h, "Type", "ui.extend_law");
-    type_extend(&mut h, "5 mm", "90 deg");
+    choose_in(&mut h, "Type", "ui.angle");
+    type_extend(&mut h, "5 mm", "100 deg");
     h.step(&json!({"widget":"OK"})).unwrap();
     let error = reason(&mut h);
     assert!(error.as_deref().is_some_and(|e| e.contains("90")), "the reason shows: {error:?}");
@@ -8917,6 +8931,106 @@ fn feature_body_selection_guards_and_align_feature_picks() {
         crate::dialogs_align::world_motion(&app.session, &preview, &cmds).is_some(),
         "Align preview world_motion must work for body_features-only picks"
     );
+}
+
+/// Living Hinge and Split Body dialogs accept `Sel::Feature` picks in their dynamic body inputs,
+/// emit `target_features` / `tool_body_features`, and restore them losslessly on Edit Feature.
+#[test]
+fn feature_body_selection_living_hinge_and_split_dialogs() {
+    use crate::dialogs::{Kind, SPLIT_TOOL_BODIES};
+
+    let mut app = app_with(json!([
+        {"command": "solid.box", "params": {"length": 30, "width": 30, "height": 3, "corner": [0, 0, 0], "body_name": "Plate", "name": "PlateBox"}},
+        {"command": "solid.pattern.rectangular", "params": {"bodies": ["Plate"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 40, "name": "PlatePat"}},
+        {"command": "sketch.create", "params": {"plane": "XY", "name": "HingeSk"}},
+        {"command": "sketch.rectangle.two_point", "params": {"p0": [45, 5], "p1": [65, 25]}},
+        {"command": "sketch.finish", "params": {}},
+        {"command": "solid.box", "params": {"length": 100, "width": 20, "height": 20, "corner": [0, 50, 0], "body_name": "Block"}},
+        {"command": "sketch.create", "params": {"plane": "XY", "name": "SheetSk"}},
+        {"command": "sketch.line", "params": {"points": [[25, 45], [25, 75]]}},
+        {"command": "sketch.finish", "params": {}}
+    ]));
+    let plate_pat = app.session.doc.find_feature("PlatePat").unwrap().id;
+    let hinge_sk = app.session.doc.find_feature("HingeSk").unwrap().id;
+    let sheet_sk = app.session.doc.find_feature("SheetSk").unwrap().id;
+    let line_id = app.session.model.state().sketch(sheet_sk).unwrap().sketch.curves[0].id.clone();
+    app.run("surface.extrude", json!({"sketch": sheet_sk, "curves": [line_id], "distance": 30, "start_offset": -5, "body_name": "Sheet"})).unwrap();
+    let sheet_pat = app
+        .run("solid.pattern.rectangular", json!({"bodies": ["Sheet"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 25, "name": "SheetPat"}))
+        .unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+
+    // 1. Living Hinge dialog accepts BODY_OR_FEATURE on Plate, emits target_features, and restores on Edit.
+    app.session.selection.clear();
+    app.start("solid.living_hinge");
+    {
+        let d = app.dialog.as_mut().unwrap();
+        assert_eq!(d.inputs[1].accept, crate::selection::BODY_OR_FEATURE);
+        d.inputs[0].items = vec![Sel::Profile { sketch: hinge_sk, index: 0 }];
+        d.inputs[1].items = vec![Sel::Feature { id: plate_pat }];
+        if let Kind::LivingHinge(h) = &mut d.kind {
+            h.slot_length = "10 mm".into();
+            h.bridge = "3 mm".into();
+            h.row_spacing = "4 mm".into();
+            h.slot_width = "0.5 mm".into();
+            h.axis = 1;
+            h.axis_set = true;
+            h.plate_filled = true;
+        }
+    }
+    let hinge_cmds = apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(hinge_cmds[0].0, "solid.living_hinge");
+    assert!(hinge_cmds[0].1.get("targets").is_none());
+    assert_eq!(hinge_cmds[0].1["target_features"], json!([plate_pat]));
+    let hinge_id = app.run(&hinge_cmds[0].0, hinge_cmds[0].1.clone()).unwrap()["feature"].as_u64().unwrap();
+    app.dialog = None;
+
+    let reopened_hinge = crate::dialogs::for_feature(&app, hinge_id, None).unwrap();
+    assert_eq!(reopened_hinge.inputs[1].items, vec![Sel::Feature { id: plate_pat }]);
+
+    // 2. Split Body dialog: mixed primary Sheet + feature in SPLIT_TOOL_BODIES emits tool_body_features and restores.
+    app.session.selection.clear();
+    app.start("solid.split_body");
+    {
+        let d = app.dialog.as_mut().unwrap();
+        assert_ne!(d.inputs[1].accept & crate::selection::FEATURES, 0);
+        d.inputs[0].items = vec![Sel::Body { name: "Block".into() }];
+        d.inputs[1].items = vec![Sel::Body { name: "Sheet".into() }];
+        let mut more = crate::selection::SelInput::new(SPLIT_TOOL_BODIES, crate::selection::BODY_OR_FEATURE, true);
+        more.items = vec![Sel::Feature { id: sheet_pat }];
+        d.inputs.push(more);
+    }
+    let split_cmds = apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(split_cmds[0].0, "solid.split_body");
+    assert_eq!(split_cmds[0].1["tool_sheet"], json!("body"));
+    assert_eq!(split_cmds[0].1["tool_body_features"], json!([sheet_pat]));
+    let split_id = app.run(&split_cmds[0].0, split_cmds[0].1.clone()).unwrap()["feature"].as_u64().unwrap();
+    app.dialog = None;
+
+    let reopened_split = crate::dialogs::for_feature(&app, split_id, None).unwrap();
+    let restored_more = reopened_split.inputs.iter().find(|inp| inp.label == SPLIT_TOOL_BODIES).unwrap();
+    assert_eq!(restored_more.accept, crate::selection::BODY_OR_FEATURE);
+    assert_eq!(restored_more.items, vec![Sel::Feature { id: sheet_pat }]);
+
+    // 3. Split Body dialog: standalone feature in Splitting tool emits feature-only tool_body_features and restores.
+    app.run("timeline.delete", json!({"feature": split_id})).unwrap();
+    app.start("solid.split_body");
+    {
+        let d = app.dialog.as_mut().unwrap();
+        d.inputs[0].items = vec![Sel::Body { name: "Block".into() }];
+        d.inputs[1].items = vec![Sel::Feature { id: sheet_pat }];
+    }
+    let feat_split_cmds = apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(feat_split_cmds[0].0, "solid.split_body");
+    assert!(feat_split_cmds[0].1.get("tool").is_none());
+    assert_eq!(feat_split_cmds[0].1["tool_sheet"], json!("body"));
+    assert_eq!(feat_split_cmds[0].1["tool_body_features"], json!([sheet_pat]));
+    let feat_split_id = app.run(&feat_split_cmds[0].0, feat_split_cmds[0].1.clone()).unwrap()["feature"].as_u64().unwrap();
+    app.dialog = None;
+
+    let reopened_feat_split = crate::dialogs::for_feature(&app, feat_split_id, None).unwrap();
+    assert_eq!(reopened_feat_split.inputs[1].items, vec![Sel::Feature { id: sheet_pat }]);
 }
 
 /// #25827: Vertex Chamfer opens its panel with the selected corners and cuts nothing until OK,

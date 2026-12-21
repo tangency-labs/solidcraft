@@ -1,0 +1,1 @@
+make: a picked point takes the face it lies on by exact face distance before the mesh guess (Copy Faces, surfacing welds), and a clockwise arc span gives its tangents the way it runs (Pipe and cable paths starting on one) (#35311)

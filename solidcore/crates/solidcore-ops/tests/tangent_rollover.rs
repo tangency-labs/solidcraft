@@ -475,6 +475,236 @@ fn full_length_convex_rollover_builds() {
         - LENGTH * removed_area(w - r1, r1, r);
     assert!((v - e).abs() < 1e-6, "control: {v}, expected {e}");
 }
+
+/// The tab of SolidCraft #34471, its section in the xy plane and swept `LENGTH` along z: a
+/// slot-ended tab (the circle of radius 10 about O = (60, 10) from (70, 10) round over its top to
+/// B at 150 degrees, the line on from B to C = (36.904746, -10.00142), which runs into the circle
+/// tangentially at B, the bottom y = -10 and the side x = 70) split by the mitre plane through
+/// P0 = (51.657752, 15.514244) of normal (0.76903, 0.63922), the side below the plane kept. The
+/// mitre leaves a 3.46 degree strip of the circle between P0 and B.
+struct MitreStrip {
+    /// The mitre's unit normal (out of the kept side) and its height `n . p` on the mitre.
+    n: (f64, f64),
+    k: f64,
+    /// P0's angle about O.
+    a0: f64,
+    /// B, C, the bottom corner D and the mitre's foot E on the side x = 70.
+    b: (f64, f64),
+    c: (f64, f64),
+    d: (f64, f64),
+    e: (f64, f64),
+}
+
+const STRIP_O: (f64, f64) = (60.0, 10.0);
+const STRIP_R: f64 = 10.0;
+
+fn mitre_strip() -> MitreStrip {
+    let l = (0.76903f64 * 0.76903 + 0.63922 * 0.63922).sqrt();
+    let n = (0.76903 / l, 0.63922 / l);
+    let p0 = (51.657752, 15.514244);
+    let k = n.0 * p0.0 + n.1 * p0.1;
+    let a0 = det::atan2(p0.1 - STRIP_O.1, p0.0 - STRIP_O.0);
+    let b = (
+        STRIP_O.0 + STRIP_R * det::cos(PI * 5.0 / 6.0),
+        STRIP_O.1 + STRIP_R * det::sin(PI * 5.0 / 6.0),
+    );
+    MitreStrip {
+        n,
+        k,
+        a0,
+        b,
+        c: (36.904746, -10.00142),
+        d: (70.0, -10.0),
+        e: (70.0, (k - n.0 * 70.0) / n.1),
+    }
+}
+
+/// The tab's kept piece, swept from its section.
+fn mitre_strip_body(s: &MitreStrip) -> Body {
+    use solidcore::curve::curve::Curve as KCurve;
+    use solidcore::math::Point3;
+    use solidcore::primitive::api_curves::{create_arc, create_line_segment};
+    use solidcore::sweep::api_brep::create_linear_sweep;
+    common::built(|k| {
+        let p = |q: (f64, f64)| Point3::new(q.0, q.1, 0.0);
+        let on = |a: f64| {
+            (
+                STRIP_O.0 + STRIP_R * det::cos(a),
+                STRIP_O.1 + STRIP_R * det::sin(a),
+            )
+        };
+        let curves = [
+            KCurve::from(create_line_segment(p(s.e), p(on(s.a0)))?),
+            KCurve::from(create_arc(p(STRIP_O), STRIP_R, s.a0.to_degrees(), 150.0)?),
+            KCurve::from(create_line_segment(p(s.b), p(s.c))?),
+            KCurve::from(create_line_segment(p(s.c), p(s.d))?),
+            KCurve::from(create_line_segment(p(s.d), p(s.e))?),
+        ];
+        let refs: Vec<Option<&KCurve>> = curves.iter().map(Some).collect();
+        create_linear_sweep(k, &refs, solidcore::Vec3::new(0.0, 0.0, 1.0), LENGTH, true)
+    })
+}
+
+/// `1/2 ∮ x dy - y dx` along the segment from `p` to `q`.
+fn segment_area(p: (f64, f64), q: (f64, f64)) -> f64 {
+    0.5 * (p.0 * q.1 - q.0 * p.1)
+}
+
+/// `1/2 ∮ x dy - y dx` along the strip's circle from angle `from` to `to`.
+fn strip_arc_area(from: f64, to: f64) -> f64 {
+    let (cx, cy, r) = (STRIP_O.0, STRIP_O.1, STRIP_R);
+    0.5 * (r * r * (to - from) + cx * r * (det::sin(to) - det::sin(from))
+        - cy * r * (det::cos(to) - det::cos(from)))
+}
+
+/// The kept piece's section area, by Green's theorem round E, P0, the strip, B, C, D.
+fn mitre_strip_area(s: &MitreStrip) -> f64 {
+    let p0 = (
+        STRIP_O.0 + STRIP_R * det::cos(s.a0),
+        STRIP_O.1 + STRIP_R * det::sin(s.a0),
+    );
+    (segment_area(s.e, p0)
+        + strip_arc_area(s.a0, PI * 5.0 / 6.0)
+        + segment_area(s.b, s.c)
+        + segment_area(s.c, s.d)
+        + segment_area(s.d, s.e))
+    .abs()
+}
+
+/// The section area the convex round `r` on the edge between the mitre and the strip removes:
+/// its ball touches the mitre and the plane through B and C (the strip is too narrow for it to
+/// touch the strip: its contact on that plane lies past B), its centre `c` where the two planes'
+/// offsets by `r` into the material meet, and its contacts T1 = c + r n on the mitre and
+/// T2 = c - r m on the plane (m that plane's normal into the material). The region from the
+/// centre to T2, back along the plane to B, round the strip to P0, along the mitre to T1 and back
+/// to the centre, by Green's theorem, less the ball's sector between T1 and T2. Also T2's
+/// distance past B along the plane.
+fn mitre_strip_removed_area(s: &MitreStrip, r: f64) -> (f64, f64) {
+    let along = (s.c.0 - s.b.0, s.c.1 - s.b.1);
+    let l = (along.0 * along.0 + along.1 * along.1).sqrt();
+    let along = (along.0 / l, along.1 / l);
+    // the plane's normal into the material: towards the axis O
+    let mut m = (-along.1, along.0);
+    if m.0 * (STRIP_O.0 - s.b.0) + m.1 * (STRIP_O.1 - s.b.1) < 0.0 {
+        m = (-m.0, -m.1);
+    }
+    // n . c = k - r, m . (c - B) = r
+    let (a11, a12, b1) = (s.n.0, s.n.1, s.k - r);
+    let (a21, a22, b2) = (m.0, m.1, r + m.0 * s.b.0 + m.1 * s.b.1);
+    let det = a11 * a22 - a12 * a21;
+    let c = ((b1 * a22 - a12 * b2) / det, (a11 * b2 - b1 * a21) / det);
+    let t1 = (c.0 + r * s.n.0, c.1 + r * s.n.1);
+    let t2 = (c.0 - r * m.0, c.1 - r * m.1);
+    let past = (t2.0 - s.b.0) * along.0 + (t2.1 - s.b.1) * along.1;
+    let p0 = (
+        STRIP_O.0 + STRIP_R * det::cos(s.a0),
+        STRIP_O.1 + STRIP_R * det::sin(s.a0),
+    );
+    let region = (segment_area(c, t2)
+        + segment_area(t2, s.b)
+        + strip_arc_area(PI * 5.0 / 6.0, s.a0)
+        + segment_area(p0, t1)
+        + segment_area(t1, c))
+    .abs();
+    let u = (t1.0 - c.0, t1.1 - c.1);
+    let v = (t2.0 - c.0, t2.1 - c.1);
+    let angle = det::atan2((u.0 * v.1 - u.1 * v.0).abs(), u.0 * v.0 + u.1 * v.1);
+    (region - 0.5 * r * r * angle, past)
+}
+
+/// The radii of the mitre strip's round: those to 3.5 built before #34471's fix; from about
+/// 3.554 the strip's offset no longer meets the mitre's (the axis lies 2.891 from the mitre on
+/// the cut-away side, so they meet only while 2.891 + r <= 10 - r), and 4 and 5 failed.
+const MITRE_STRIP_RADII: &[f64] = &[0.5, 1.0, 2.0, 3.0, 3.5, 4.0, 5.0];
+
+#[test]
+fn the_mitre_strip_oracle_agrees_with_a_polygon() {
+    let s = mitre_strip();
+    let n = 20000;
+    let arc = |from: f64, to: f64| -> Vec<(f64, f64)> {
+        (0..=n)
+            .map(|i| {
+                let a = from + (to - from) * f64::from(i) / f64::from(n);
+                (
+                    STRIP_O.0 + STRIP_R * det::cos(a),
+                    STRIP_O.1 + STRIP_R * det::sin(a),
+                )
+            })
+            .collect()
+    };
+    let polygon = |pts: &[(f64, f64)]| {
+        let mut twice = 0.0;
+        for (i, p) in pts.iter().enumerate() {
+            let q = pts[(i + 1) % pts.len()];
+            twice += p.0 * q.1 - q.0 * p.1;
+        }
+        twice.abs() / 2.0
+    };
+    let mut kept = arc(s.a0, PI * 5.0 / 6.0);
+    kept.extend([s.c, s.d, s.e]);
+    let a0 = mitre_strip_area(&s);
+    assert!(
+        (polygon(&kept) - a0).abs() < 1e-6,
+        "{} vs {a0}",
+        polygon(&kept)
+    );
+    // the issue's derivation (its comment): the kept piece before the round, and after R4 and R5
+    assert!((a0 * LENGTH - 4540.929).abs() < 1e-3, "{}", a0 * LENGTH);
+    for &(r, volume) in &[(4.0, 4465.291), (5.0, 4422.723)] {
+        let (removed, past) = mitre_strip_removed_area(&s, r);
+        assert!(past > 0.0, "r {r}: the contact lies past B");
+        let got = (a0 - removed) * LENGTH;
+        assert!(
+            (got - volume).abs() < 1e-3,
+            "r {r}: {got}, expected {volume}"
+        );
+    }
+}
+
+/// SolidCraft #34471: an R4 or R5 round on the edge between the mitre and the strip. Its ball
+/// touches the mitre and the plane beyond the strip's far edge B at every radius, and the strip
+/// is consumed. From about r 3.554 the strip's offset (the circle of radius 10 - r) no longer
+/// meets the mitre's, so `cylinder_rollover_supports` proposed no roll-over, the round between
+/// the mitre and the strip has no solution, and the blend failed (status 1001). Built and valid
+/// at the full check at every radius, the strip gone (the round in its place, as many faces as
+/// before), the volume the closed form graded as `full_length_convex_rollover_builds` grades it.
+#[test]
+fn a_convex_round_past_a_strip_too_narrow_for_its_ball_rolls_onto_the_plane_beyond() {
+    fixes();
+    let s = mitre_strip();
+    let a0 = mitre_strip_area(&s);
+    let p0 = (
+        STRIP_O.0 + STRIP_R * det::cos(s.a0),
+        STRIP_O.1 + STRIP_R * det::sin(s.a0),
+    );
+    for &r in MITRE_STRIP_RADII {
+        let b = mitre_strip_body(&s);
+        let faces = b.to_record().unwrap().1.faces.len();
+        let e = edge_at(&b, [p0.0, p0.1, LENGTH / 2.0]);
+        blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+            .unwrap_or_else(|err| panic!("r {r}: {err:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "r {r}: {report}");
+        assert_eq!(
+            b.to_record().unwrap().1.faces.len(),
+            faces,
+            "r {r}: the round in the strip's place"
+        );
+        let (removed, past) = mitre_strip_removed_area(&s, r);
+        assert!(past > 0.0, "r {r}: the contact lies past B");
+        let v = b.volume(1e-9).unwrap();
+        let expected = (a0 - removed) * LENGTH;
+        // the body's tolerance times the length and the end face's perimeter, under 100 at every
+        // radius (the side 3.4, the bottom 33.1, the slope 28.9, the mitre 28.7, the strip 0.6;
+        // the round is shorter than the corner it replaces)
+        let tol = 1e-5 * LENGTH * 100.0;
+        assert!(
+            (v - expected).abs() < tol,
+            "r {r}: {v}, expected {expected}"
+        );
+    }
+}
+
 /// A convex round larger than the convex round beyond the top's flat cannot roll onto it: its
 /// ball, inside the material, would have to fit inside that round, and it does not (that round's
 /// offset by the ball folds). The rollover declines it, and it is refused as without the

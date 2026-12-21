@@ -28,7 +28,7 @@ use solidcraft_kernel_api::refusals::NoCroppedSlab;
 use crate::body::Body;
 use crate::history::{Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, History};
 use crate::loft_shape::{self, LoftPoint, LoftShape, LoftShown, Pins};
-use crate::{KernelError, Result, record};
+use crate::{KernelError, OffsetKeptApart, Result, record};
 
 impl Body {
     /// A surface body: some shell does not close (an edge bounds a face on one side only),
@@ -641,9 +641,14 @@ pub(crate) fn picked_face(body: &Body, p: Vec3) -> Result<usize> {
     }
 }
 
-/// Index of the face with a display triangle's corner or middle nearest a point: how
-/// [`copy_faces`] reads its picks, and [`picked_face`] a body solidcore can't measure.
+/// Index of the face nearest a point: by the exact distance to the trimmed faces, else (a mesh
+/// body) the face with a display triangle's corner or middle nearest it: how [`copy_faces`]
+/// reads its picks, and [`picked_face`] a body solidcore can't measure. A triangle's corners and
+/// centroid alone pick a small end face for a point far inside a big flat face of two triangles.
 pub(crate) fn nearest_face(body: &Body, p: Vec3) -> Result<usize> {
+    if let Some((_, f)) = body.nearest_face(p) {
+        return Ok(f);
+    }
     let m = body.mesh(&crate::MeshTolerance::chord(body.size() * 2e-3))?;
     let mut best: Option<(f64, u32)> = None;
     for (t, f) in m.triangles.iter().zip(&m.tri_face) {
@@ -1344,6 +1349,15 @@ pub(crate) fn nearest_parameter_in(c: &ExactCurve, [a, b]: [f64; 2], p: Vec3, sa
 /// neighbours agree (outward on a solid). The result's history is over `bodies`: each face the one
 /// it was sewn from, each edge the edges sewn into it.
 pub fn stitch(bodies: &[&Body], tol: f64) -> Result<Body> {
+    stitch_using(bodies, tol, false)
+}
+
+/// Sew for the explicit Sew command, using its requested gap limit in both sewing passes.
+pub fn stitch_at_requested_tolerance(bodies: &[&Body], tol: f64) -> Result<Body> {
+    stitch_using(bodies, tol, true)
+}
+
+fn stitch_using(bodies: &[&Body], tol: f64, requested: bool) -> Result<Body> {
     crate::checks::stitch(bodies.len())?;
     for b in bodies {
         b.require_brep("stitch")?;
@@ -1353,7 +1367,17 @@ pub fn stitch(bodies: &[&Body], tol: f64) -> Result<Body> {
     let records: Vec<&Brep> = bodies.iter().map(|b| b.kernel_record().as_ref()).collect();
     let (parts, offsets) = Parts::joined(&records)?;
     let c = without_t_junctions(parts.canonical()?, &offsets, tol)?;
-    let (body, h) = imp::stitched(&c.brep, tol)?;
+    // Under an evaluation that checks each kept body at its feature's end, the stitch leaves its
+    // check there, with its operands: the carried-fault verdict (`check_kept`) needs them, as a
+    // sweep's or a boolean's does. The other modes check here.
+    let (body, h) = if crate::validation::step() == crate::validation::Step::Defer {
+        // A result the stitch's check passes as made is kept checked; only one it refuses is left
+        // to the feature's end, where the carried-fault verdict judges it with its operands.
+        let (body, h, valid) = imp::stitched_deferred(&c.brep, tol, requested)?;
+        (if valid { body } else { body.left_unchecked("SMLib stitch", bodies) }, h)
+    } else {
+        imp::stitched(&c.brep, tol, requested)?
+    };
     let h = h.and_then(|h| carried(&h, &c, &offsets, bodies.len(), |operand, face| FaceOrigin::Face { operand, face }));
     Ok(body.with_checked_history(h, &record::counts(bodies)))
 }
@@ -1477,6 +1501,106 @@ pub fn offset_faces(body: &Body, picked: &[usize], distance: f64, tolerance: f64
     let rec = result.record();
     let h = faces.map(|faces| record_history(rec, 1, faces, |_, between, faces| record::meeting(between, faces)));
     Ok(result.with_checked_history(h, &record::counts(&[body])))
+}
+
+/// The faces `picked` of `body` (indices in its face order) offset by `distance` along their
+/// normals with their sharp edges joined (tangency-labs/solidcraft#32027): see
+/// [`crate::offset_surface_with`]. The picked faces are taken in components joined by the edges
+/// they share. A component with an edge its faces turn sharply across moves as one sheet
+/// (`imp::offset_sheet_joined`: across the edge its faces are extended until their offsets meet,
+/// or trimmed where they cross, each face on its source's offset); the faces of all the others
+/// (one face, or faces meeting smoothly) are offset face by face in one [`offset_faces`], sewn
+/// within `tolerance`, so with no sharp edge the result is [`offset_faces`]' own.
+/// Components stay separate, as they are apart in `body`. A distance of zero copies the faces.
+/// Each face is the offset of the one it came from. A component the joined offset cannot be made
+/// of (the construction cannot close it, would leave a face out, the faces face different ways
+/// or three share an edge, or any other error of its own) is moved apart with the smooth ones,
+/// and said: one [`OffsetKeptApart`] each, with the body. So nothing the face-by-face offset
+/// (`corners: "apart"`, 0.66.0) builds is refused (#32959); only a stop or cancel, or the
+/// face-by-face offset's own refusal, is an error.
+pub fn offset_faces_joined(body: &Body, picked: &[usize], distance: f64, tolerance: f64) -> Result<(Body, Vec<OffsetKeptApart>)> {
+    let r = body.record();
+    if distance == 0.0 {
+        return Ok((offset_faces(body, picked, distance, tolerance)?, Vec::new()));
+    }
+    // the picked faces in components joined by the edges they share; where they cannot be
+    // grouped, all of them moved apart, said
+    let components = Parts::of(r, &picked.iter().map(|f| (*f, false)).collect::<Vec<_>>()).and_then(|parts| parts.shells()).map(|shells| {
+        shells.into_iter().map(|shell| shell.into_iter().filter_map(|i| picked.get(i).copied()).collect::<Vec<usize>>()).collect::<Vec<_>>()
+    });
+    let components = match components {
+        Ok(components) => components,
+        Err(e) => return apart_after(e, body, picked, distance, tolerance),
+    };
+    let mut made: Vec<Body> = Vec::with_capacity(components.len());
+    let mut smooth: Vec<usize> = Vec::new();
+    let mut kept_apart: Vec<OffsetKeptApart> = Vec::new();
+    for faces in &components {
+        let joined = if faces.len() > 1 { imp::offset_sheet_joined(r, faces, distance) } else { Ok(imp::Joined::Smooth) };
+        // the joined sheet as a body with its history over `body`
+        let joined = joined.and_then(|joined| match joined {
+            imp::Joined::Made(record, provenance) => {
+                let joined = Body::from_smlib_record(record)?;
+                let h = provenance.map(|faces| record_history(joined.record(), 1, faces, |_, between, faces| record::meeting(between, faces)));
+                Ok(Ok(joined.with_checked_history(h, &record::counts(&[body]))))
+            }
+            imp::Joined::Smooth => Ok(Err(None)),
+            imp::Joined::Apart(note) => Ok(Err(Some(note))),
+        });
+        let note = match joined {
+            Ok(Ok(sheet)) => {
+                made.push(sheet);
+                continue;
+            }
+            Ok(Err(note)) => note,
+            // any error of the joined offset but a stop moves the faces apart, its words said
+            Err(e) => Some(unless_stopped(e)?),
+        };
+        // the faces move apart, as `corners: "apart"` moves them, and the caller is told
+        if let Some(mut note) = note {
+            note.faces.clone_from(faces);
+            kept_apart.push(note);
+        }
+        smooth.extend_from_slice(faces);
+    }
+    // With no sharp edge joined anywhere, the face-by-face offset of every picked face, exactly
+    // as `corners: "apart"` gives it; otherwise the other components' faces in one such offset.
+    if made.is_empty() {
+        return Ok((offset_faces(body, picked, distance, tolerance)?, kept_apart));
+    }
+    if !smooth.is_empty() {
+        smooth.sort_unstable();
+        made.push(offset_faces(body, &smooth, distance, tolerance)?);
+    }
+    if made.len() == 1 {
+        return Ok((made.pop().ok_or_else(|| failed("offset: no faces were offset"))?, kept_apart));
+    }
+    // Each component's faces with their histories over `body`, put side by side unsewn: the
+    // components share no edge in `body`, so their offsets share none either. Where they cannot
+    // be, every face moved apart, said.
+    let pieces = made.iter().map(|m| (m.record().clone(), m.history().map(|h| h.faces.clone()).unwrap_or_default())).collect();
+    match sheet_of(pieces, false, &[body]) {
+        Ok(sheet) => Ok((sheet, kept_apart)),
+        Err(e) => apart_after(e, body, picked, distance, tolerance),
+    }
+}
+
+/// The faces `picked` of `body` moved apart by `distance` ([`offset_faces`]) after the joined
+/// offset of them stopped on `e` outside any one component: one note for all of them with `e`'s
+/// words. A stop or cancel passes through.
+fn apart_after(e: KernelError, body: &Body, picked: &[usize], distance: f64, tolerance: f64) -> Result<(Body, Vec<OffsetKeptApart>)> {
+    let mut note = unless_stopped(e)?;
+    note.faces = picked.to_vec();
+    Ok((offset_faces(body, picked, distance, tolerance)?, vec![note]))
+}
+
+/// The joined offset's error `e` as the note for faces moved apart ([`OffsetKeptApart::JOIN_FAILED`],
+/// its words kept); a stop or cancel ([`KernelError::Stopped`]) is no answer and is passed on.
+fn unless_stopped(e: KernelError) -> Result<OffsetKeptApart> {
+    match e {
+        KernelError::Stopped(_) => Err(e),
+        e => Ok(imp::join_failed(&e)),
+    }
 }
 
 /// A planar surface extended: the chosen straight edges (picked by points on them) move outward in
@@ -1662,7 +1786,7 @@ pub(crate) fn sheet_of(pieces: Vec<(Brep, Vec<FaceProv>)>, stitch: bool, operand
 /// The joined record `r` sewn where its faces share edges, each sewn face with the history of
 /// the face of `r` it was (from `faces`; `None` where that can't be told).
 fn stitch_joined(r: &Brep, faces: Option<Vec<FaceProv>>) -> Result<(Body, Option<Vec<FaceProv>>)> {
-    let (body, h) = imp::stitched(r, r.tolerance * 10.0)?;
+    let (body, h) = imp::stitched(r, r.tolerance * 10.0, false)?;
     // A stitched face keeps the tag of the joined record's face it was.
     let sewn = h.zip(faces).and_then(|(h, faces)| {
         h.faces
@@ -3185,26 +3309,89 @@ mod imp {
     }
 
     /// [`checked`] for a body a stitch produced: its gaps are held to the sums of the zones they
-    /// span, each proven to reach no topology it does not bound (`Brep::check_stitched`).
-    fn checked_stitched(r: &SmBrep, what: &'static str) -> Result<Brep> {
-        let check = r.check_stitched(CheckLevel::All).map_err(sm(what))?;
+    /// span, each proven to reach no topology it does not bound (`Brep::check_stitched`). A result
+    /// whose check refuses only curve faults `input` (the body sewn, the operands joined) already
+    /// fails is taken ([`crate::validation::carried_curve_faults_of_stitch`], per curve over `h`,
+    /// the record-level history `stitched_with` proves before this runs): the sewn curves are the
+    /// operands' own, so the stitch carried those faults over rather than making them. Anything
+    /// else the check refuses is the stitch's own.
+    fn checked_stitched(input: &SmBrep, sewn: &SmBrep, what: &'static str, h: Option<&crate::history::History>) -> Result<Brep> {
+        let check = sewn.check_stitched(CheckLevel::All).map_err(sm(what))?;
         if !check.is_valid() {
-            return Err(failed(format!("SMLib {what}: SMLib's check refuses the result: {check}")));
+            let carried = match (input.to_native(), h) {
+                (Ok(input), Some(h)) => crate::validation::carried_curve_faults_of_stitch(
+                    &sewn.to_native().map_err(|e| failed(format!("SMLib {what}: {e}")))?,
+                    Some(h),
+                    &[&input],
+                    &check.to_string(),
+                ),
+                // the input's record or the stitch's history could not be proven: nothing says
+                // the faults were carried in
+                _ => Ok(false),
+            };
+            match carried {
+                Ok(true) => {}
+                Ok(false) => return Err(failed(format!("SMLib {what}: SMLib's check refuses the result: {check}"))),
+                // a cancelled local check is a cancellation, not a refusal
+                Err(cancelled) => return Err(sm(what)(cancelled)),
+            }
         }
-        r.to_native().map_err(|e| failed(format!("SMLib {what}: {e}")))
+        sewn.to_native().map_err(|e| failed(format!("SMLib {what}: {e}")))
+    }
+
+    /// The record `r` sewn by SMLib at `tol`, its check (`Brep::check_stitched`, on the result as
+    /// the stitch made it) run here: a result it passes is kept as checked
+    /// ([`kept_as_checked`]); one it refuses is left to the evaluation's check of the body the
+    /// stitch keeps at the feature's end, with the stitch's operands
+    /// ([`crate::validation::check_kept`], the carried-fault verdict): the second value says it
+    /// passed.
+    pub(super) fn stitched_deferred(r: &Brep, tol: f64, requested: bool) -> Result<(Body, Option<History>, bool)> {
+        let mut passed = None;
+        let (body, h) = stitched_with(r, tol, true, requested, |_, made, _| {
+            let check = made.check_stitched(CheckLevel::All).map_err(sm("stitch"))?;
+            passed = check.is_valid().then_some(check);
+            Ok(())
+        })?;
+        let valid = passed.is_some();
+        Ok((kept_as_checked(body, passed), h, valid))
     }
 
     /// The record `r` sewn by SMLib at `tol` (`smlib_stitch`), with its history over `[r]` (faces
     /// and edges by their index in `r`); none where SMLib's import of `r` does not number it as
-    /// `r` does.
-    pub(super) fn stitched(r: &Brep, tol: f64) -> Result<(Body, Option<History>)> {
-        stitched_with(r, tol, true, |_, sewn| checked_stitched(sewn, "stitch").map(|_| ()))
+    /// `r` does. A result its check passes as the stitch made it is kept as checked
+    /// ([`kept_as_checked`]).
+    pub(super) fn stitched(r: &Brep, tol: f64, requested: bool) -> Result<(Body, Option<History>)> {
+        let mut passed = None;
+        let (body, h) = stitched_with(r, tol, true, requested, |input, sewn, h| {
+            let check = sewn.check_stitched(CheckLevel::All).map_err(sm("stitch"))?;
+            if check.is_valid() {
+                passed = Some(check);
+                return Ok(());
+            }
+            checked_stitched(input, sewn, "stitch", h).map(|_| ())
+        })?;
+        Ok((kept_as_checked(body, passed), h))
+    }
+
+    /// `body`, a stitch's result, marked as passed by the stitch's own check of it (`check`, at
+    /// the stitch's scope, on the body as the stitch made it: [`crate::validation::Known::stitch_passed`]),
+    /// so the check of the body kept at a feature's end ([`crate::validation::check_kept`]) takes
+    /// the stitch's verdict rather than checking the exported record again: that record's gaps
+    /// are held to the body's own tolerance, not to the zones the stitch sewed within, and the
+    /// export rewrites what it exports (a sheet kinked a hair, #32959, then fails `Bad Gap` there
+    /// though the stitch passed it). The mark is not the record's own check: a later operation that
+    /// asks it (a blend taking its input as checked) still checks the record.
+    fn kept_as_checked(body: Body, check: Option<solidcraft_smlib::CheckReport>) -> Body {
+        if check.is_some() {
+            crate::validation::know(&body, |k| k.stitch_passed = true);
+        }
+        body
     }
 
     /// [`stitched`] for Surface Offset's faces, not checked when the evaluation's validation mode
     /// is off (`crate::validation`). Under the other modes the stitch is checked here, as before.
     pub(super) fn stitched_offsets(r: &Brep, tol: f64) -> Result<(Body, Option<History>)> {
-        if crate::validation::skipped() { stitched_with(r, tol, true, |_, _| Ok(())) } else { stitched(r, tol) }
+        if crate::validation::skipped() { stitched_with(r, tol, true, false, |_, _, _| Ok(())) } else { stitched(r, tol, false) }
     }
 
     /// [`stitched`], taking a result whose check fails no more tests outside `exempt` than the
@@ -3218,7 +3405,7 @@ mod imp {
         exempt: &[u32],
     ) -> Result<(Body, Option<History>, Option<crate::GapRepair>)> {
         let mut checks = None;
-        let (body, h) = stitched_with(r, tol, false, |before, after| {
+        let (body, h) = stitched_with(r, tol, false, false, |before, after, _| {
             let before_check = before.check(CheckLevel::All).map_err(sm("stitch"))?;
             let before_failure = crate::validation::check_failure_of(&before_check);
             let was = crate::tolerance_heal::non_exempt_failures(before_failure.as_ref(), exempt);
@@ -3290,17 +3477,37 @@ mod imp {
     }
 
     /// The record `r` sewn at `tol`, the result taken when `accept` (given SMLib's input and
-    /// result) does; sewn with the body's tolerance raised over its widest item when `cover`.
-    fn stitched_with(r: &Brep, tol: f64, cover: bool, mut accept: impl FnMut(&SmBrep, &SmBrep) -> Result<()>) -> Result<(Body, Option<History>)> {
+    /// result, and the record-level history over `r`) does; sewn with the body's tolerance raised
+    /// over its widest item when `cover`.
+    fn stitched_with(
+        r: &Brep,
+        tol: f64,
+        cover: bool,
+        requested: bool,
+        mut accept: impl FnMut(&SmBrep, &SmBrep, Option<&crate::history::History>) -> Result<()>,
+    ) -> Result<(Body, Option<History>)> {
         // Import can rotate a loop's start, reverse a support's orientation, or
         // choose a different canonical traversal without changing its topology.
         // Use the same verified record/native correspondence as booleans.
         let (brep, order) = crate::native::smlib_record_ordered(r)?;
         let tagged = brep.tagged(0).map_err(sm("stitch"))?;
-        let (sewn, _closed) = if cover { tagged.stitch(tol) } else { tagged.stitch_uncovered(tol) }.map_err(sm("stitch"))?;
-        accept(&brep, &sewn)?;
+        let (sewn, _closed) = if requested {
+            tagged.stitch_at_requested_tolerance(tol)
+        } else if cover {
+            tagged.stitch(tol)
+        } else {
+            tagged.stitch_uncovered(tol)
+        }
+        .map_err(sm("stitch"))?;
+        // The record-level history the carried-fault verdict judges per curve is proven before the
+        // result is accepted, so the check of the result sees the same history the body keeps. The
+        // export that proves it rewrites what it exports (a sheet kinked a hair, #32959: its
+        // edge's ends then fall outside the face's domain by more than the check allows), so the
+        // check takes the stitch's result as the stitch made it, a copy taken before the export.
+        let made = sewn.try_clone().map_err(sm("stitch"))?;
         let (record, kept) = sewn.to_native_ordered().map_err(|e| failed(format!("SMLib stitch: {e}")))?;
         let h = order.and_then(|order| sewn.history().ok().and_then(|raw| raw.history(&[order], &kept).ok()));
+        accept(&brep, &made, h.as_ref())?;
         Ok((Body::from_smlib_record(record)?, h))
     }
 
@@ -3333,6 +3540,13 @@ mod imp {
                  keep the distance below {} mm in magnitude on that side",
                 mm(*radius)
             )),
+            // A face that collapses whole (a cylinder offset to its axis or past it, a sphere to
+            // its centre) leaves no face to build; the kernel says only that the body is empty.
+            Sm::Empty => Some(format!(
+                "offset: the distance {} mm leaves no surface: it reaches or passes the radius of curvature of the picked face on that side, \
+                 where the offset collapses; use a smaller distance",
+                mm(d.abs())
+            )),
             _ => None,
         };
         match words {
@@ -3348,6 +3562,215 @@ mod imp {
         let sheet = SmBrep::from_record(&one.brep, true).map_err(sm("offset"))?;
         let moved = sheet.offset_sheet(d).map_err(|e| offset_refused(d, e))?;
         if crate::validation::skipped() { moved.to_native().map_err(|e| failed(format!("SMLib offset: {e}"))) } else { checked(&moved, "offset") }
+    }
+
+    /// What [`offset_sheet_joined`] made of a component of the picked faces.
+    pub(super) enum Joined {
+        /// The joined sheet's record, with each face's history (`None` where SMLib's history
+        /// cannot be read).
+        Made(Brep, Option<Vec<FaceProv>>),
+        /// Faces that meet only smoothly, which the caller offsets face by face.
+        Smooth,
+        /// Faces the joined offset cannot be made of (the construction could not close it,
+        /// would leave a face out, or cannot take the faces as they are: [`not_joined`] and the
+        /// faces facing different ways): the caller moves them apart, saying so with this note
+        /// (its `faces` the caller's to fill).
+        Apart(OffsetKeptApart),
+    }
+
+    /// The faces `picked` of `r` offset by `d` as one sheet (`SmBrep::offset_sheet_joined`), when
+    /// their faces turn sharply across an edge they share: the result's record, with each face's
+    /// history (the offset of the picked face it came from). [`Joined::Smooth`] for faces that
+    /// meet only smoothly, [`Joined::Apart`] for faces the construction cannot take as they are
+    /// (facing different ways across a shared edge, an edge three of them share, a closed set
+    /// beside an open sheet), could not join, would leave a face out of or leave nothing of
+    /// ([`not_joined`]): the face-by-face offset builds those (tangency-labs/solidcraft#32959).
+    /// A stop or cancel passes through; any other error is the caller's to keep apart too.
+    /// Checked unless the evaluation's validation mode is off (`crate::validation`).
+    pub(super) fn offset_sheet_joined(r: &Brep, picked: &[usize], d: f64) -> Result<Joined> {
+        let one = Parts::of(r, &picked.iter().map(|f| (*f, false)).collect::<Vec<_>>())?.canonical()?;
+        let (sheet, order) = crate::native::smlib_record_ordered(&one.brep)?;
+        let turns = match sheet.turns_sharply(d) {
+            Ok(turns) => turns,
+            Err(e) => return not_joined(e, order.as_ref(), &one, picked),
+        };
+        if !turns {
+            return Ok(Joined::Smooth);
+        }
+        let picked_face = |canonical: usize| one.faces.get(canonical).and_then(|part| picked.get(*part).copied());
+        // neighbours facing different ways: a thicken refuses them; moved apart, each face's
+        // offset is on its own side, as the face-by-face offset makes it
+        // (the note names their edge, not a face: which of the two is turned is the user's to say)
+        if let Some([a, b]) = solidcore_ops::record_check::faces_facing_apart(&one.brep) {
+            let shared = one.brep.edges.iter().position(|e| match e.uses.as_slice() {
+                [x, y] => (x.face.min(y.face), x.face.max(y.face)) == (a, b),
+                _ => false,
+            });
+            return Ok(Joined::Apart(OffsetKeptApart {
+                faces: Vec::new(),
+                defect: OffsetKeptApart::FACING_APART.to_owned(),
+                stage: None,
+                cause: None,
+                unextended: None,
+                face: None,
+                edge: shared.and_then(|c| one.edges.get(c).copied()),
+            }));
+        }
+        let tagged = sheet.tagged(0).map_err(sm("offset"))?;
+        let moved = match tagged.offset_sheet_joined(d) {
+            Ok(moved) => moved,
+            Err(e) => return not_joined(e, order.as_ref(), &one, picked),
+        };
+        if !crate::validation::skipped() {
+            let check = moved.check(CheckLevel::All).map_err(sm("offset"))?;
+            if !check.is_valid() {
+                return Err(failed(format!("SMLib offset: SMLib's check refuses the result: {check}")));
+            }
+        }
+        let (record, kept) = moved.to_native_ordered().map_err(|e| failed(format!("SMLib offset: {e}")))?;
+        let faces = order.and_then(|order| moved.history().ok().and_then(|raw| raw.history(&[order], &kept).ok())).and_then(|h| {
+            h.faces
+                .iter()
+                .map(|f| match f.origins.as_slice() {
+                    [FaceOrigin::Face { face, .. }] => {
+                        Some(FaceProv { origins: vec![FaceOrigin::Offset { operand: 0, face: picked_face(*face)? }], change: Change::Generated })
+                    }
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()
+        });
+        Ok(Joined::Made(record, faces))
+    }
+
+    /// An index into SMLib's numbering `list` as the canonical record's: the same where SMLib
+    /// keeps no order.
+    fn canonical_index(list: Option<&Vec<usize>>, i: usize) -> Option<usize> {
+        match list {
+            Some(list) if !list.is_empty() => list.get(i).copied(),
+            _ => Some(i),
+        }
+    }
+
+    /// The body's face of SMLib's face `i` of the record `one` of the faces `picked` (numbered
+    /// `order`).
+    fn body_face(order: Option<&solidcraft_smlib::history::Order>, one: &Canonical, picked: &[usize], i: usize) -> Option<usize> {
+        canonical_index(order.map(|o| &o.faces), i).and_then(|c| one.faces.get(c)).and_then(|part| picked.get(*part)).copied()
+    }
+
+    /// The body's edge of SMLib's edge `i` of the record `one` (numbered `order`).
+    fn body_edge(order: Option<&solidcraft_smlib::history::Order>, one: &Canonical, i: usize) -> Option<usize> {
+        canonical_index(order.map(|o| &o.edges), i).and_then(|c| one.edges.get(c)).copied()
+    }
+
+    /// SMLib's refusal `e` of a joined sheet offset when it is the construction's own finding:
+    /// `SheetNotJoined` (it could not close the joined offset), `SheetFaceVanishes` (a face it
+    /// leaves nothing of, which moved on its own is all there), or the faces as they are not
+    /// joinable (`SheetNonManifold`, `SheetClosedBesideOpen`, `SheetOffsetEmpty`): what it found
+    /// and where, in the body's numbering, as the note the caller gives with the faces moved
+    /// apart.
+    fn kept_apart(
+        e: &solidcraft_smlib::Error,
+        order: Option<&solidcraft_smlib::history::Order>,
+        one: &Canonical,
+        picked: &[usize],
+    ) -> Option<OffsetKeptApart> {
+        use solidcore_ops::{Error as Ops, OffsetRefusal as Why};
+        use solidcraft_smlib::Error as Sm;
+        let (Sm::Refused(refusal) | Sm::RefusedWithDiagnostic { refusal, .. }) = e else {
+            return None;
+        };
+        match refusal {
+            Ops::OffsetRefused { face, why: Why::SheetNotJoined { defect, stage, cause, edge, unextended, unextended_operation } } => {
+                Some(OffsetKeptApart {
+                    faces: Vec::new(),
+                    defect: (*defect).to_owned(),
+                    stage: Some((*stage).to_owned()),
+                    cause: cause.map(|kind| kind.name().to_owned()),
+                    // the failed extension's kind, and the operation it came from where named
+                    unextended: unextended.map(|kind| match unextended_operation {
+                        Some(operation) => format!("{} in {operation}", kind.name()),
+                        None => kind.name().to_owned(),
+                    }),
+                    face: face.and_then(|f| body_face(order, one, picked, f)),
+                    edge: edge.and_then(|x| body_edge(order, one, x)),
+                })
+            }
+            // a face the joined offset leaves nothing of (trimmed away by its neighbours', or
+            // turned inside out): moved on its own it is all there, as 0.65.0 builds it, so the
+            // faces move apart and the note names it
+            Ops::OffsetRefused { face, why: Why::SheetFaceVanishes { .. } } => Some(OffsetKeptApart {
+                faces: Vec::new(),
+                defect: OffsetKeptApart::FACE_VANISHES.to_owned(),
+                stage: None,
+                cause: None,
+                unextended: None,
+                face: face.and_then(|f| body_face(order, one, picked, f)),
+                edge: None,
+            }),
+            // the joined offset's own refusals of the faces as they are: moved on its own each
+            // face is offset as the face-by-face offset (0.66.0) offsets it (#32959)
+            Ops::OffsetRefused { why: Why::SheetNonManifold { edge }, .. } => Some(OffsetKeptApart {
+                faces: Vec::new(),
+                defect: OffsetKeptApart::EDGE_OF_THREE.to_owned(),
+                stage: None,
+                cause: None,
+                unextended: None,
+                face: None,
+                edge: edge.and_then(|x| body_edge(order, one, x)),
+            }),
+            Ops::OffsetRefused { face, why: Why::SheetClosedBesideOpen } => Some(OffsetKeptApart {
+                faces: Vec::new(),
+                defect: OffsetKeptApart::CLOSED_BESIDE_OPEN.to_owned(),
+                stage: None,
+                cause: None,
+                unextended: None,
+                face: face.and_then(|f| body_face(order, one, picked, f)),
+                edge: None,
+            }),
+            Ops::OffsetRefused { why: Why::SheetOffsetEmpty { .. }, .. } => Some(OffsetKeptApart {
+                faces: Vec::new(),
+                defect: OffsetKeptApart::NOTHING_LEFT.to_owned(),
+                stage: None,
+                cause: None,
+                unextended: None,
+                face: None,
+                edge: None,
+            }),
+            _ => None,
+        }
+    }
+
+    /// What becomes of the faces `picked` (as the record `one` holds them, in SMLib's numbering
+    /// `order`) when SMLib's joined sheet offset stops on `e`: a stop or cancel passes through
+    /// ([`crate::smlib_stopped`]); the construction's own findings move the faces apart with
+    /// their note ([`kept_apart`]); anything else moves them apart too, its words in the note
+    /// ([`OffsetKeptApart::JOIN_FAILED`]). A face whose own offset cannot be made (one that
+    /// folds) is then refused by the face-by-face offset, in its words, as 0.66.0 refuses it.
+    /// So the joined offset never refuses what the face-by-face offset builds (#32959).
+    pub(super) fn not_joined(
+        e: solidcraft_smlib::Error,
+        order: Option<&solidcraft_smlib::history::Order>,
+        one: &Canonical,
+        picked: &[usize],
+    ) -> Result<Joined> {
+        if crate::smlib_stopped(&e) {
+            return Err(sm("offset")(e));
+        }
+        Ok(Joined::Apart(kept_apart(&e, order, one, picked).unwrap_or_else(|| join_failed(&sm("offset")(e)))))
+    }
+
+    /// The note for faces moved apart because their joined offset stopped on the error `e`, its
+    /// words kept ([`OffsetKeptApart::JOIN_FAILED`]).
+    pub(super) fn join_failed(e: &KernelError) -> OffsetKeptApart {
+        OffsetKeptApart {
+            faces: Vec::new(),
+            defect: OffsetKeptApart::JOIN_FAILED.to_owned(),
+            stage: None,
+            cause: Some(e.to_string()),
+            unextended: None,
+            face: None,
+            edge: None,
+        }
     }
 
     pub(super) fn curves(plane: &Plane, chain: &[Numbered]) -> Result<Vec<Curve>> {
@@ -3824,6 +4247,27 @@ mod tests {
         (a - b).abs() / b.abs().max(1e-9)
     }
 
+    /// A stop or cancel in the joined offset (#32959) is passed on as a stop, never turned into
+    /// faces moved apart with a note: SMLib's cancel of the joined construction, and a stop met
+    /// grouping the faces or putting the components together. Any other error is a note with its
+    /// words.
+    #[test]
+    fn a_stop_in_the_joined_offset_is_passed_on_not_kept_apart() {
+        use solidcore_record::{Plane, Seg2, Vec2};
+        let words = "SMLib offset: cancelled".to_owned();
+        assert_eq!(unless_stopped(KernelError::Stopped(words.clone())).unwrap_err(), KernelError::Stopped(words));
+        let note = unless_stopped(KernelError::Failed("x".into())).unwrap();
+        assert_eq!((note.defect.as_str(), note.cause.as_deref()), (OffsetKeptApart::JOIN_FAILED, Some("the operation failed: x")));
+        let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Y };
+        let l = vec![Seg2::Line { a: Vec2::new(0.0, 50.0), b: Vec2::new(0.0, 0.0) }, Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(80.0, 0.0) }];
+        let l = extrude_sheet(&plane, &[l], 0.0, 40.0).unwrap();
+        let one = Parts::of(l.record(), &[(0, false), (1, false)]).unwrap().canonical().unwrap();
+        let stopped = imp::not_joined(solidcraft_smlib::Error::Cancelled("offset"), None, &one, &[0, 1]);
+        assert!(matches!(stopped, Err(KernelError::Stopped(_))));
+        let body = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        assert!(matches!(apart_after(KernelError::Stopped("stopped".into()), &body, &[0], 1.0, 0.01), Err(KernelError::Stopped(_))));
+    }
+
     /// kernel-api's morph options are a copy of solidcore's: the default the app builds (every
     /// field, a 1e-2 mm tolerance, scale 1, no flips, normal projection, normal-to-normal map, the
     /// whole body) is the one solidcore-ops defaults to, so a Morph saved without options runs the
@@ -3865,6 +4309,61 @@ mod tests {
         assert!(crate::Body::from_record(closed).unwrap().volume_at(1e-8).unwrap() > 199.0);
     }
 
+    /// The carried-fault stitch of #28680: a patch whose boundary spline ends in a cusp of
+    /// radius ~1e-10 (SMLib's `Bad CurveCusp`) sews to a neighbour, though
+    /// the result's own check refuses for the fault the operands carried in.
+    #[test]
+    fn stitch_takes_its_operands_curve_faults() {
+        use crate::validation::{Validation, check_kept, validating};
+        use solidcraft_smlib::{Brep as SmBrep, CheckLevel};
+
+        let bad_side = |plane: &Plane, up: bool| {
+            // A cubic whose last two control points are 1e-7 apart: its end's radius of curvature
+            // is ~1e-10, SMLib's `Test #14` (3D) and `Test #13` (its pcurve, the same shape in
+            // the plane) refuse it, and the fault survives the import as the curve itself does.
+            let (start, cusp) = if up { (10.0, 10.0 + 1e-7) } else { (0.0, 1e-7) };
+            let cubic = Seg2::Cubic { p0: Vec2::new(10.0, start), p1: Vec2::new(5.0, start), p2: Vec2::new(0.0, start), p3: Vec2::new(0.0, cusp) };
+            let rest = if up {
+                vec![
+                    Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(10.0, 0.0) },
+                    Seg2::Line { a: Vec2::new(10.0, 0.0), b: Vec2::new(10.0, 10.0) },
+                    cubic,
+                    Seg2::Line { a: Vec2::new(0.0, cusp), b: Vec2::new(0.0, 0.0) },
+                ]
+            } else {
+                vec![
+                    cubic,
+                    Seg2::Line { a: Vec2::new(0.0, cusp), b: Vec2::new(0.0, -10.0) },
+                    Seg2::Line { a: Vec2::new(0.0, -10.0), b: Vec2::new(10.0, -10.0) },
+                    Seg2::Line { a: Vec2::new(10.0, -10.0), b: Vec2::new(10.0, 0.0) },
+                ]
+            };
+            patch_region(plane, &Region2 { outer: Loop2 { segs: rest }, holes: vec![] }).unwrap()
+        };
+        let bad = bad_side(&Plane::XY, true);
+        let side = bad_side(&Plane { origin: Vec3::new(0.0, 10.0, 0.0), ..Plane::XZ }, false);
+        // The operands carry the fault in: both patches hold the bad curve, each check refusing
+        // its near-kink warnings.
+        let bad_check = SmBrep::from_record(bad.record(), false).unwrap().check(CheckLevel::All).unwrap();
+        assert!(bad_check.text.contains("Bad CurveCusp"), "{bad_check}");
+        let side_check = SmBrep::from_record(side.record(), false).unwrap().check(CheckLevel::All).unwrap();
+        assert!(side_check.text.contains("Bad CurveCusp"), "{side_check}");
+        // Under each mode the stitch takes the result the fault was carried into.
+        for mode in [Validation::Off, Validation::EachFeature, Validation::EachStep] {
+            let sewn = validating(mode, || stitch(&[&bad, &side], 1e-6)).0.unwrap();
+            assert_eq!(sewn.face_count(), 2, "{mode:?}");
+            // The fault is still there, carried: the sewn body's own check refuses it, so a
+            // later feature that changes the curve must heal or refuse it as its own.
+            let check = SmBrep::from_record(sewn.record(), true).unwrap().check(CheckLevel::All).unwrap();
+            assert!(check.text.contains("Bad CurveCusp"), "{check}");
+            // Under the mode that leaves a kept body's check to the feature's end, that check
+            // takes it too: the verdict sees the operands the stitch carried the fault in on.
+            if mode == Validation::EachFeature {
+                validating(mode, || check_kept(&sewn)).0.unwrap();
+            }
+        }
+    }
+
     #[test]
     fn stitch_retains_exact_history_when_import_changes_loop_starts() {
         let source = box_solid(Vec3::new(-1.0, -1.0, -2.0), Vec3::new(1.0, 1.0, 0.0)).unwrap();
@@ -3880,7 +4379,7 @@ mod tests {
         // Renumber the complete record before passing it to the native import.
         let record = record.canonical().unwrap().brep;
         Body::from_record(record.clone()).expect("rotated loops form a valid canonical source");
-        let (sewn, history) = imp::stitched(&record, 1e-6).unwrap();
+        let (sewn, history) = imp::stitched(&record, 1e-6, false).unwrap();
         let history = history.expect("cyclic loop starts preserve verified topology correspondence");
         history.check_counts((sewn.face_count(), sewn.edge_count()), &[(record.faces.len(), record.edges.len())]).unwrap();
         assert_eq!(sewn.face_count(), record.faces.len());
