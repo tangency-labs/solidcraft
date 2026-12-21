@@ -68,7 +68,7 @@ pub static COMMANDS: &[CommandSpec] = &[
              picked (it ends at the edge's `point`, kept as a part of the edge's length) → what drawing.balloon.inspect \
              answers for it. Saved by the edge's name, never the point picked; one on a part its view doesn't draw (its hide or source leaves it out) is refused. One undo step; no model is evaluated.",
         ),
-    CommandSpec::new(AUTO, "Balloon Each Part", crate::checked!("drawing.balloon.auto", auto)).begins_edit()
+    CommandSpec::new(AUTO, "Auto Balloon", crate::checked!("drawing.balloon.auto", auto)).begins_edit()
         .at("DRAWING PARTS", "ASSEMBLY")
         .icon("drawing_auto_balloon")
         .in_drawing()
