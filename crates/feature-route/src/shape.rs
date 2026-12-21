@@ -1117,11 +1117,25 @@ impl Problem {
                     }
                 }
             }
+            // The iterates hold the closures only to the projection's tolerance, and a span
+            // nearly pulled straight is under a tension (its multiplier) so great that a step
+            // closing it by that much costs more energy than the rounding allows: near the shape,
+            // the energy alone refused every step, and the solve stalled a few microradians from
+            // it (a cable cut a hundredth of a millimetre over its tied anchors' distance). There
+            // the step is also taken when the Lagrangian, the energy with the closures' misses
+            // priced at the new multipliers, does not rise. Far from the shape the
+            // multipliers are still guesses, and the energy alone decides.
+            // The largest turn of the full step, radians.
+            let full_turn =
+                self.tangent_col.iter().flat_map(|cols| cols.iter().flatten()).fold(0.0_f64, |acc, &ci| acc.max(dx[ci].det_hypot(dx[ci + 1])));
+            let lagrangian = |s: &State| self.energy(s) + self.residual(s).iter().zip(lambda).map(|(c, l)| c * l).sum::<f64>();
+            let at = (full_turn < 1e-3).then(|| lagrangian(st));
             let mut accepted = None;
             let mut step = alpha;
             for _ in 0..30 {
                 if let Some(trial) = self.moved(st, dx, step).and_then(|t| self.project(t))
-                    && self.energy(&trial) <= energy + 1e-13 * (energy.abs() + 1.0)
+                    && (self.energy(&trial) <= energy + 1e-13 * (energy.abs() + 1.0)
+                        || at.is_some_and(|at| lagrangian(&trial) <= at + 1e-13 * (at.abs() + 1.0)))
                 {
                     accepted = Some(trial);
                     break;
@@ -1150,10 +1164,8 @@ impl Problem {
             if damping < 1e-14 * stiffness {
                 damping = 0.0;
             }
-            let largest_turn =
-                self.tangent_col.iter().flat_map(|cols| cols.iter().flatten()).fold(0.0_f64, |acc, &ci| acc.max(dx[ci].det_hypot(dx[ci + 1])));
             let miss = self.residual(st).iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
-            if step == 1.0 && largest_turn < 1e-10 && miss < 1e-9 * self.scale {
+            if step == 1.0 && full_turn < 1e-10 && miss < 1e-9 * self.scale {
                 if escapes < 6
                     && let Some(away) = self.downhill(st, stiffness)
                 {
@@ -1778,6 +1790,34 @@ mod tests {
         assert_eq!(sh.energy, 0.0);
         for p in sh.points() {
             assert!((p.x * 4.0 - p.y * 3.0).abs() < 1e-9, "off the line: {p:?}");
+        }
+    }
+
+    #[test]
+    fn a_cable_cut_just_over_its_ties_distances_settles() {
+        // Four ties along a bent run 390 mm from the origin, the cable cut to each span's
+        // straight length rounded up to the next hundredth and a hundredth more (10.45, 12.38
+        // and 10.83 mm), and others from a hundred-thousandth of a millimetre to a tenth over.
+        // The spans are nearly straight, so each turns its corners close to its ties, under a
+        // tension far above its bending: the energy alone refused every step that closed the
+        // spans' last 1e-11 mm, and the solve stalled microradians from the shape.
+        let points = [v(46.45, -12.05, 388.1467026603861), v(48.0, -22.2, 390.0), v(51.0, -22.2, 378.0), v(60.0, -22.2, 372.0)];
+        let anchors: Vec<ShapeAnchor> = points.iter().map(|&p| tied(p)).collect();
+        let chords: Vec<f64> = points.windows(2).map(|p| (p[1] - p[0]).len()).collect();
+        let mut cuts: Vec<Vec<f64>> = vec![vec![10.45, 12.38, 10.83]];
+        for spare in [1e-5, 1e-4, 1e-3, 1e-2, 0.1] {
+            cuts.push(chords.iter().map(|c| c + spare).collect());
+        }
+        for lengths in cuts {
+            let solved = shape(&anchors, &lengths, None, ShapeOptions::default()).unwrap_or_else(|e| panic!("{lengths:?}: {e:?}"));
+            // Each span holds its length and ends on its tie.
+            for ((span, &length), pair) in solved.spans.iter().zip(&lengths).zip(points.windows(2)) {
+                assert!((span.length_mm - length).abs() < 1e-12 * length, "{lengths:?}: {} against {length}", span.length_mm);
+                let (first, last) = (span.points.first().unwrap(), span.points.last().unwrap());
+                assert!((*first - pair[0]).len() < 1e-9 && (*last - pair[1]).len() < 1e-9, "{lengths:?}: {first:?} {last:?}");
+                let walked: f64 = span.points.windows(2).map(|p| (p[1] - p[0]).len()).sum();
+                assert!((walked - length).abs() < 1e-9, "{lengths:?}: walked {walked} against {length}");
+            }
         }
     }
 

@@ -216,7 +216,10 @@ fn spatial_move_axis_arrows_lock_the_other_coordinates_and_obey_snap() {
             h.frames(4);
             let name = ["x", "y", "z"][axis];
             let from = crate::gizmo::handle_point(name, Vec3::ZERO, 0.0).unwrap();
-            let step = solidcraft_engine::view::grid_step(h.app.cam.half_height()).0 / 10.0;
+            let rect_h = h.app.viewport.rect.map(|r| r.height()).unwrap_or(600.0);
+            let viewport_px = f64::from(rect_h.max(1.0)) * f64::from(h.app.viewport.pixels_per_point());
+            let ctx = crate::prefs::grid_draw_context(&h.app.preferences, &h.app.session.doc.units, viewport_px);
+            let step = crate::canvas::snap_step(h.app.cam.half_height(), ctx);
             let end = from + direction * (step * 12.4);
             // Project the known displacement in the orthographic sketch view, then apply
             // it at the published arrow grip. The visible shaft starts away from the pivot.

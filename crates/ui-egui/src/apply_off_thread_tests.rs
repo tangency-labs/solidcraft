@@ -1401,14 +1401,15 @@ fn a_timed_batch_of_readings_is_answered_beside_the_window() {
 /// window too, as there.
 #[test]
 fn a_timed_batch_of_readings_sent_to_a_tab_behind_is_answered_beside_the_window() {
+    let (mut h, tx, document) = mechanism_behind(true);
+    let base = h.app.docs.slot(0).unwrap().session.doc.clone();
+    let arm = base.assembly.joints[0].id;
     let request = |document: &str| {
-        let slide = json!({"occurrence": "Arm:1", "direction": [0, 1, 0], "from": 0, "to": 20, "step": 10});
-        let mut request = timed_readings(slide, "timings");
+        let sweep = json!({"occurrence": "Arm:1", "joint": arm, "from": 0, "to": 90, "step": 30});
+        let mut request = timed_readings(sweep, "timings");
         request["document"] = json!(document);
         request
     };
-    let (mut h, tx, document) = mechanism_behind(true);
-    let base = h.app.docs.slot(0).unwrap().session.doc.clone();
     let (req, reply) = crate::control::ControlRequest::new("engine.batch", request(&document));
     tx.send(req).unwrap();
     h.app.drain_control(&h.ctx);
@@ -1691,4 +1692,25 @@ fn a_kernel_switch_builds_the_designs_again_off_the_window_thread() {
     until_computed(&mut h);
     assert!(!std::sync::Arc::ptr_eq(&hidden, &h.app.session.model.state()), "the design shown again was not built anew");
     h.step(&json!({"expect":{"bodies":1,"volume":1000}})).unwrap();
+}
+
+/// An Undo offered by an earlier notice is dropped when OK adopts a computed result: left up, its
+/// button would undo what the dialog just made.
+#[test]
+fn ok_that_adopts_a_computed_result_drops_an_earlier_notices_undo() {
+    for wait in [None, Some(Duration::ZERO)] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.apply_off_thread = wait;
+        h.app.start("gear.insert");
+        h.frames(2);
+        h.app.set_status("an earlier move", false);
+        h.app.status_undo = true;
+        h.step(&json!({"key": "Enter"})).unwrap();
+        until_applied(&mut h);
+        assert!(h.app.dialog.is_none(), "{wait:?}: OK did not apply: {:?}", h.app.dialog);
+        h.step(&json!({"expect": {"bodies": 1}})).unwrap();
+        assert!(!h.app.status_undo, "{wait:?}: the earlier Undo is still offered: {:?}", h.app.status);
+        assert!(!h.app.status.as_ref().is_some_and(|(text, ..)| text.contains("an earlier move")), "{wait:?}: {:?}", h.app.status);
+    }
 }
