@@ -281,6 +281,7 @@ pub fn gpu_images(app: &SolveApp) -> Vec<GpuImage> {
                 corners,
                 opacity: c.opacity.clamp(0.0, 1.0) as f32,
                 region: region.clone(),
+                moved_by: Vec::new(),
                 tiled: false,
             };
             // Keep the mask next to its reference image so later images retain their draw order;
@@ -470,6 +471,7 @@ mod codec_tests {
             corners: [[0.0; 3]; 4],
             opacity: 1.0,
             region: None,
+            moved_by: Vec::new(),
             tiled: false,
         };
         let first = super::trace_texture(&h.ctx, &image);

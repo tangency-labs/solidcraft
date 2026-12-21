@@ -24,6 +24,8 @@ pub struct BeadTile {
     pub rgba: Arc<Vec<u8>>,
     /// How far along the bead one copy of the picture reaches, in millimetres.
     pub length_mm: f32,
+    /// The picture repeats along the bead; a tack's lies on it once.
+    pub repeats: bool,
 }
 
 impl BeadTile {
@@ -32,7 +34,14 @@ impl BeadTile {
     /// goes from 0 at one side to 1 at the other.
     #[must_use]
     pub fn uv(&self, [along, across]: [f32; 2]) -> [f32; 2] {
-        [along / self.length_mm, 0.5 * (across.clamp(-1.0, 1.0) + 1.0)]
+        let mut s = along / self.length_mm;
+        if !self.repeats {
+            // from its first column's middle to its last's: the sampler, which repeats, would
+            // blend one end into the other past them
+            let w = self.size[0] as f32;
+            s = (0.5 + s.clamp(0.0, 1.0) * (w - 1.0)) / w;
+        }
+        [s, 0.5 * (across.clamp(-1.0, 1.0) + 1.0)]
     }
 }
 
@@ -458,7 +467,7 @@ pub fn bake(numbers: &[f32; 12], face: [u8; 3]) -> BeadTile {
             rgba.push((a.clamp(0.0, 1.0) * 255.0).round() as u8);
         }
     }
-    BeadTile { size: [w, h], rgba: Arc::new(rgba), length_mm: length }
+    BeadTile { size: [w, h], rgba: Arc::new(rgba), length_mm: length, repeats: wraps }
 }
 
 /// A key for the picture [`bake`] makes of `numbers` on `face`: an image id for it
@@ -573,6 +582,9 @@ mod tests {
     fn a_tack_covers_its_length() {
         let t = bake(&[10.0, 0.4, 0.05, 0.3, 9.0, 0.3, 0.6, 3.0, 0.0, 0.0, 0.3, 3.0], [150, 150, 150]);
         assert_eq!(t.length_mm, 9.0);
+        // its ends lie in its first and last columns, not between the two
+        let half = 0.5 / t.size[0] as f32;
+        assert!((t.uv([0.0, 0.0])[0] - half).abs() < 1e-6 && (t.uv([9.0, 0.0])[0] - (1.0 - half)).abs() < 1e-6);
         assert!(t.size[0] <= MOST_ALONG && t.size[1] <= MOST_ACROSS);
     }
 
