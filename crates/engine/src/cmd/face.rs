@@ -22,7 +22,15 @@ pub(super) fn no_face_at(s: &Session, p: Vec3, body: Option<&str>) -> bool {
     match face_at_in(s, p, body) {
         Ok(Some(hit)) => !hit.near(),
         Ok(None) => true,
-        Err(_) => false,
+        // Faces of several bodies equally near: a point that no tied body has a face at is on
+        // none. Bodies touching flush hold the point on a face each, so that tie stays a face.
+        Err(names) => {
+            let st = s.model.state();
+            names.iter().all(|n| match face_at_state(&st, p, Some(n.as_str())) {
+                Ok(hit) => hit.is_none_or(|h| !h.near()),
+                Err(_) => false,
+            })
+        }
     }
 }
 
