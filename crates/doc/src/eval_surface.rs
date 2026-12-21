@@ -1048,7 +1048,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 let start = ss.plane.to_world(pts.iter().fold(Vec2::default(), |a, p| a + *p) * (1.0 / pts.len().max(1) as f64));
                 let segs = crate::eval::edge_path_segments(doc, st, f.component, body, path_edges, start, Some(&ss.plane))?;
                 let path_start = segs.first().map(kernel::PathSeg::start).unwrap_or(start);
-                let rails = crate::eval::rail_polylines(doc, st, rails, f.component, path_start)?;
+                let rails = crate::eval::rail_polylines_on_planes(doc, st, rails, f.component, path_start, &[(ss.plane.origin, ss.plane.normal())])?;
                 let ctl = crate::eval::sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
                 let body = sheet_swept(ss, &chains, &segs, &ctl, *whole_curves)?;
                 let traced = crate::lineage::ChainRoles { sketch: ss, chains: &chains }.tool(body);
@@ -1073,7 +1073,14 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let body = match path_points(&curves_in(ps, path), start)? {
                 Some(path) => {
                     let pts = kernel::point_path_points(&path);
-                    let rails = crate::eval::rail_polylines(doc, st, rails, f.component, pts.first().copied().unwrap_or(start))?;
+                    let rails = crate::eval::rail_polylines_on_planes(
+                        doc,
+                        st,
+                        rails,
+                        f.component,
+                        pts.first().copied().unwrap_or(start),
+                        &[(ss.plane.origin, ss.plane.normal())],
+                    )?;
                     let ctl = crate::eval::sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
                     if *spline_as_samples {
                         kernel::sweep_sheet_points_with(&ss.plane, &chains, &pts, &ctl)?
@@ -1087,7 +1094,8 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 None => {
                     let segs = path_segments_at(&curves_in(ps, path), start, Some(&ss.plane))?;
                     let path_start = segs.first().map_or(start, kernel::PathSeg::start);
-                    let rails = crate::eval::rail_polylines(doc, st, rails, f.component, path_start)?;
+                    let rails =
+                        crate::eval::rail_polylines_on_planes(doc, st, rails, f.component, path_start, &[(ss.plane.origin, ss.plane.normal())])?;
                     let ctl = crate::eval::sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
                     sheet_swept(ss, &chains, &segs, &ctl, *whole_curves)?
                 }
@@ -1196,7 +1204,14 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 }
                 // The loft through the sections' own curves.
                 let made = (|| -> Result<_> {
-                    let rails = crate::eval::rail_polylines(doc, st, rails, f.component, start)?;
+                    let section_planes: Vec<(Vec3, Vec3)> = secs
+                        .iter()
+                        .filter_map(|s| match s {
+                            kernel::SpaceLoftSection::Planar { plane, .. } => Some((plane.origin, plane.normal())),
+                            kernel::SpaceLoftSection::Space(_) => None,
+                        })
+                        .collect();
+                    let rails = crate::eval::rail_polylines_on_planes(doc, st, rails, f.component, start, &section_planes)?;
                     let fit = crate::eval::kernel_rail_fit(*rail_fit);
                     // The pieces of one drawn curve are one curve for the loft (#17014).
                     Ok(if *faced {
@@ -1261,7 +1276,8 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 } else {
                     // The rails run from the end at the first section.
                     let start = secs.first().and_then(|(p, c)| c.first().map(|seg| p.to_world(seg.start()))).unwrap_or_default();
-                    crate::eval::rail_polylines(doc, st, rails, f.component, start)?
+                    let section_planes: Vec<(Vec3, Vec3)> = secs.iter().map(|(p, _)| (p.origin, p.normal())).collect();
+                    crate::eval::rail_polylines_on_planes(doc, st, rails, f.component, start, &section_planes)?
                 };
                 let fit = crate::eval::kernel_rail_fit(*rail_fit);
                 let shaped: Vec<super::loft_shape::ShapeSection> =

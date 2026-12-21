@@ -722,6 +722,14 @@ pub fn path_polyline(_path: &[PathSeg]) -> Result<Vec<Vec3>> {
     refused("path polyline")
 }
 
+/// [`path_polyline`] with exact interior crossings on `planes`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn path_polyline_at_planes(_path: &[PathSeg], _planes: &[(Vec3, Vec3)]) -> Result<Vec<Vec3>> {
+    refused("path polyline")
+}
+
 /// The least and the most of `to`'s level above `sketch` less `from`'s over the profiles' outer
 /// loops (`solidcore_ops::prism::plane_gap`).
 ///
@@ -1880,6 +1888,14 @@ pub fn piece_spans(_piece: &PointPiece) -> Result<Option<Vec<PathSeg>>> {
 #[must_use]
 pub fn point_path_points(_path: &PointPath) -> Vec<Vec3> {
     unanswered("point_path_points", Vec::new())
+}
+
+/// [`point_path_points`] with exact interior crossings on `planes`.
+///
+/// Unanswered in the stub build ([`super::unanswered`]).
+#[must_use]
+pub fn point_path_points_at_planes(_path: &PointPath, _planes: &[(Vec3, Vec3)]) -> Vec<Vec3> {
+    unanswered("point_path_points_at_planes", Vec::new())
 }
 
 /// The path as segments, each spline span exactly.

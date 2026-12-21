@@ -12,7 +12,8 @@ use cad_values::{MAX_BEZIER_CTRL, Plane, Seg2, Vec2, Vec3};
 use crate::bezier::{HPoint, SpaceBezier};
 use crate::sketch::{
     cross3, len3, plane_dir_to_world, plane_new, plane_normal, plane_to_world, seg_end,
-    seg_end_tangent, seg_polyline, seg_reversed, seg_start, seg_start_tangent, unit3,
+    seg_end_tangent, seg_point_at, seg_polyline, seg_polyline_steps, seg_reversed, seg_start,
+    seg_start_tangent, unit3,
 };
 use crate::vec_geom::Vec2Geom as _;
 
@@ -426,6 +427,124 @@ impl PathSpan {
             .collect()
     }
 
+    /// Point at native parameter `t` in `[0, 1]`.
+    #[must_use]
+    pub fn point_at(&self, t: f64) -> Option<Vec3> {
+        let t = t.clamp(0.0, 1.0);
+        match *self {
+            PathSpan::Line { a, b } => Some(a + (b - a) * t),
+            PathSpan::Arc {
+                a,
+                center,
+                axis,
+                angle,
+            } => Some(rotate_about(a, center, unit3(axis)?, angle * t)),
+            PathSpan::Curve { plane, seg } => Some(plane_to_world(&plane, seg_point_at(&seg, t))),
+            PathSpan::Bezier(b) => b.point(t),
+        }
+    }
+
+    /// Exact interior parameter values `t` in `(0, 1)` where this span meets the plane through
+    /// `origin` with normal `normal`.
+    ///
+    /// Returns an empty vector when the plane normal is degenerate, the span lies in or parallel
+    /// to the plane, or no interior meeting point exists.
+    #[must_use]
+    pub fn plane_crossings(&self, origin: Vec3, normal: Vec3) -> Vec<f64> {
+        let Some(n) = unit3(normal) else {
+            return Vec::new();
+        };
+        if !origin.is_finite() {
+            return Vec::new();
+        }
+        let dot = |v: Vec3| crate::vector::dot(v.into(), n.into());
+        match *self {
+            PathSpan::Line { a, b } => {
+                let d = b - a;
+                let denom = dot(d);
+                if denom.abs() <= 1e-12 * len3(d).max(1.0) {
+                    return Vec::new();
+                }
+                let t = dot(origin - a) / denom;
+                if t > 1e-12 && t < 1.0 - 1e-12 {
+                    vec![t]
+                } else {
+                    Vec::new()
+                }
+            }
+            PathSpan::Arc {
+                a,
+                center,
+                axis,
+                angle,
+            } => {
+                let Some(k) = unit3(axis) else {
+                    return Vec::new();
+                };
+                if !(angle.is_finite() && angle.abs() > 1e-12) {
+                    return Vec::new();
+                }
+                let v = a - center;
+                let v_par = k * crate::vector::dot(k.into(), v.into());
+                let u = v - v_par;
+                let w = cross3(k, u);
+                let radius = len3(u);
+                if !(radius > 1e-12 && radius.is_finite()) {
+                    return Vec::new();
+                }
+                let c0 = dot(center + v_par - origin);
+                let ca = dot(u);
+                let cb = dot(w);
+                let amp = crate::det::hypot(ca, cb);
+                if amp <= 1e-12 * radius {
+                    return Vec::new();
+                }
+                let ratio = -c0 / amp;
+                if ratio.abs() > 1.0 + 1e-12 {
+                    return Vec::new();
+                }
+                let phi = crate::det::atan2(cb, ca);
+                let delta = crate::det::acos(ratio.clamp(-1.0, 1.0));
+                let lo = angle.min(0.0);
+                let hi = angle.max(0.0);
+                let tau = std::f64::consts::TAU;
+                let mut roots = Vec::new();
+                for base in [phi + delta, phi - delta] {
+                    let m_lo = ((lo - base) / tau).floor() as i64 - 1;
+                    let m_hi = ((hi - base) / tau).ceil() as i64 + 1;
+                    // Guard against absurdly huge turn counts.
+                    if m_hi.saturating_sub(m_lo) > 2048 {
+                        continue;
+                    }
+                    for m in m_lo..=m_hi {
+                        let theta = base + (m as f64) * tau;
+                        let t = theta / angle;
+                        if t > 1e-12 && t < 1.0 - 1e-12 {
+                            roots.push(t);
+                        }
+                    }
+                }
+                dedup_params(&mut roots, 1e-11);
+                roots
+            }
+            PathSpan::Curve {
+                plane,
+                seg: seg @ (Seg2::Line { .. } | Seg2::Arc { .. }),
+            } => PathSpan::of_sketch(&plane, &seg).plane_crossings(origin, normal),
+            PathSpan::Curve { .. } | PathSpan::Bezier(_) => {
+                let Some(b) = self.space_bezier() else {
+                    return Vec::new();
+                };
+                let coeffs: Vec<f64> = b
+                    .ctrl()
+                    .iter()
+                    .map(|h| dot(h.xyz() - origin * h.w))
+                    .collect();
+                bernstein_interior_roots(&coeffs)
+            }
+        }
+    }
+
     /// Points along the segment (an arc within `tol` of its chords), without its start.
     #[must_use]
     pub fn points_after_start(&self, tol: f64) -> Vec<Vec3> {
@@ -457,6 +576,231 @@ impl PathSpan {
             }
         }
     }
+
+    /// As [`PathSpan::points_after_start`], also including exact interior crossing points with
+    /// each plane `(origin, normal)` in `planes` in parameter order.
+    ///
+    /// When no curved span crosses any given plane strictly in its interior, returns the exact
+    /// same points as [`PathSpan::points_after_start`].
+    #[must_use]
+    pub fn points_after_start_at_planes(&self, tol: f64, planes: &[(Vec3, Vec3)]) -> Vec<Vec3> {
+        if planes.is_empty()
+            || matches!(
+                *self,
+                PathSpan::Line { .. }
+                    | PathSpan::Curve {
+                        seg: Seg2::Line { .. },
+                        ..
+                    }
+            )
+        {
+            return self.points_after_start(tol);
+        }
+        let steps = match *self {
+            PathSpan::Line { .. } => 1,
+            PathSpan::Curve { seg, .. } => seg_polyline_steps(&seg, tol),
+            PathSpan::Bezier(b) => b.polyline_steps(tol),
+            PathSpan::Arc {
+                a,
+                center,
+                axis,
+                angle,
+            } => {
+                if unit3(axis).is_none() {
+                    return vec![a];
+                }
+                let r = len3(a - center);
+                let step = if r > tol {
+                    2.0 * crate::det::acos(1.0 - tol / r)
+                } else {
+                    angle.abs()
+                };
+                ((angle.abs() / step.max(1e-6)).ceil() as usize).clamp(1, 512)
+            }
+        };
+        self.points_after_start_with_steps_at_planes(steps, tol, planes)
+    }
+
+    /// Uniform `steps` samples along the span (without its start), augmented with exact interior
+    /// plane crossings from `planes` in parameter order.
+    #[must_use]
+    pub fn points_after_start_with_steps_at_planes(
+        &self,
+        steps: usize,
+        tol: f64,
+        planes: &[(Vec3, Vec3)],
+    ) -> Vec<Vec3> {
+        let mut crossings = Vec::new();
+        for &(origin, normal) in planes {
+            crossings.extend(self.plane_crossings(origin, normal));
+        }
+        dedup_params(&mut crossings, 1e-9);
+        if crossings.is_empty() {
+            return if steps == 0 {
+                self.points_after_start(tol)
+            } else {
+                (1..=steps)
+                    .filter_map(|i| self.point_at(i as f64 / steps as f64))
+                    .collect()
+            };
+        }
+        let steps = steps.max(1);
+        let mut params = Vec::with_capacity(steps + crossings.len());
+        for i in 1..steps {
+            let t = i as f64 / steps as f64;
+            if crossings.iter().all(|&c| (t - c).abs() > 1e-6) {
+                params.push(t);
+            }
+        }
+        params.extend(crossings);
+        params.sort_by(f64::total_cmp);
+        params.push(1.0);
+        params
+            .into_iter()
+            .filter_map(|t| {
+                if t >= 1.0 {
+                    Some(self.end())
+                } else {
+                    self.point_at(t)
+                }
+            })
+            .collect()
+    }
+}
+
+fn dedup_params(params: &mut Vec<f64>, tol: f64) {
+    params.sort_by(f64::total_cmp);
+    let mut kept: Vec<f64> = Vec::with_capacity(params.len());
+    for &t in params.iter() {
+        if kept.last().is_none_or(|&prev| t - prev > tol) {
+            kept.push(t);
+        }
+    }
+    *params = kept;
+}
+
+/// Evaluate a 1D Bernstein polynomial at `t` in `[0, 1]` by de Casteljau's algorithm.
+fn eval_bernstein(coeffs: &[f64], t: f64) -> f64 {
+    let mut work = coeffs.to_vec();
+    let u = 1.0 - t;
+    while work.len() > 1 {
+        let mut next = Vec::with_capacity(work.len() - 1);
+        for pair in work.windows(2) {
+            if let [a, b] = *pair {
+                next.push(a * u + b * t);
+            }
+        }
+        work = next;
+    }
+    work.first().copied().unwrap_or(0.0)
+}
+
+/// Split a 1D Bernstein polynomial at its midpoint `0.5` into its left and right halves.
+fn split_bernstein_mid(coeffs: &[f64]) -> (Vec<f64>, Vec<f64>) {
+    let mut left = Vec::with_capacity(coeffs.len());
+    let mut right = Vec::with_capacity(coeffs.len());
+    let mut work = coeffs.to_vec();
+    while let (Some(&f), Some(&l)) = (work.first(), work.last()) {
+        left.push(f);
+        right.push(l);
+        let mut next = Vec::with_capacity(work.len().saturating_sub(1));
+        for pair in work.windows(2) {
+            if let [a, b] = *pair {
+                next.push(0.5 * (a + b));
+            }
+        }
+        work = next;
+    }
+    right.reverse();
+    (left, right)
+}
+
+/// Count sign changes among nonzero Bernstein coefficients.
+fn bernstein_sign_changes(coeffs: &[f64]) -> usize {
+    let mut changes = 0usize;
+    let mut prev: Option<f64> = None;
+    for &c in coeffs {
+        if c == 0.0 {
+            continue;
+        }
+        if let Some(p) = prev
+            && (p < 0.0) != (c < 0.0)
+        {
+            changes += 1;
+        }
+        prev = Some(c);
+    }
+    changes
+}
+
+/// Isolate all interior roots in `(0, 1)` of a 1D Bernstein polynomial `coeffs`.
+fn bernstein_interior_roots(coeffs: &[f64]) -> Vec<f64> {
+    const MAX_DEPTH: usize = 52;
+    const MAX_SUBDIVISIONS: usize = 4096;
+    if coeffs.len() < 2 || !coeffs.iter().all(|c| c.is_finite()) {
+        return Vec::new();
+    }
+    let scale = coeffs.iter().fold(0.0_f64, |m, &c| m.max(c.abs()));
+    if scale <= 1e-12 || !scale.is_finite() {
+        return Vec::new();
+    }
+    let mut roots = Vec::new();
+    let mut stack: Vec<(Vec<f64>, f64, f64, usize)> = vec![(coeffs.to_vec(), 0.0, 1.0, 0)];
+    let mut subdivisions = 0usize;
+    while let Some((c, lo, hi, depth)) = stack.pop() {
+        if c.iter().all(|&v| v > 0.0) || c.iter().all(|&v| v < 0.0) {
+            continue;
+        }
+        let changes = bernstein_sign_changes(&c);
+        let (Some(&first), Some(&last)) = (c.first(), c.last()) else {
+            continue;
+        };
+        // Variation diminishing: a single sign change with opposite nonzero endpoints guarantees
+        // one unique simple root in (lo, hi); bisect directly on the original polynomial.
+        if changes == 1 && first != 0.0 && last != 0.0 && ((first < 0.0) != (last < 0.0)) {
+            let mut a = lo;
+            let mut b = hi;
+            let mut fa = eval_bernstein(coeffs, a);
+            for _ in 0..64 {
+                let mid = 0.5 * (a + b);
+                if b - a <= 1e-14 {
+                    break;
+                }
+                let fm = eval_bernstein(coeffs, mid);
+                if fm == 0.0 {
+                    a = mid;
+                    b = mid;
+                    break;
+                }
+                if (fa < 0.0) == (fm < 0.0) {
+                    a = mid;
+                    fa = fm;
+                } else {
+                    b = mid;
+                }
+            }
+            let r = 0.5 * (a + b);
+            if r > 1e-12 && r < 1.0 - 1e-12 {
+                roots.push(r);
+            }
+            continue;
+        }
+        if hi - lo <= 1e-13 || depth >= MAX_DEPTH || subdivisions >= MAX_SUBDIVISIONS {
+            let mid = 0.5 * (lo + hi);
+            if mid > 1e-12 && mid < 1.0 - 1e-12 && eval_bernstein(coeffs, mid).abs() <= 1e-9 * scale
+            {
+                roots.push(mid);
+            }
+            continue;
+        }
+        subdivisions += 1;
+        let mid = 0.5 * (lo + hi);
+        let (left, right) = split_bernstein_mid(&c);
+        stack.push((right, mid, hi, depth + 1));
+        stack.push((left, lo, mid, depth + 1));
+    }
+    dedup_params(&mut roots, 1e-11);
+    roots
 }
 
 /// Whether `path` runs square to `normal` all the way: at `samples + 1` evenly spaced stations of
@@ -967,5 +1311,64 @@ mod tests {
             .flat(),
             None
         );
+    }
+
+    /// Exact plane crossings on a cubic, a circular arc, a conic and an S-curve land on the plane
+    /// to rounding and are preserved in `points_after_start_at_planes`; when no plane crosses the
+    /// span's interior, the polyline is bit-identical to `points_after_start`.
+    #[test]
+    fn plane_crossings_and_polyline_insertion_are_exact() {
+        let xy = plane_new(Vec3::new(0.0, 0.0, 0.0), Vec3::X, Vec3::Y).unwrap();
+        let cubic = PathSpan::Curve {
+            plane: xy,
+            seg: Seg2::Cubic {
+                p0: Vec2::new(4.0, 3.0),
+                p1: Vec2::new(6.0, 3.0),
+                p2: Vec2::new(8.0, 1.0),
+                p3: Vec2::new(10.0, 0.0),
+            },
+        };
+        let plane_x6 = (Vec3::new(6.0, 0.0, 0.0), Vec3::X);
+        let ts = cubic.plane_crossings(plane_x6.0, plane_x6.1);
+        assert_eq!(ts.len(), 1, "{ts:?}");
+        let exact = cubic.point_at(ts[0]).unwrap();
+        assert!((exact.x - 6.0).abs() < 1e-12, "{exact:?}");
+        let pts = cubic.points_after_start_at_planes(1e-2, &[plane_x6]);
+        let min_d = pts
+            .iter()
+            .map(|&p| len3(p - exact))
+            .fold(f64::INFINITY, f64::min);
+        assert!(min_d < 1e-12, "exact crossing missing: min_d={min_d:e}");
+        // No interior crossing -> bit-identical to points_after_start.
+        assert_eq!(
+            cubic.points_after_start_at_planes(1e-2, &[(Vec3::new(10.0, 0.0, 0.0), Vec3::X)]),
+            cubic.points_after_start(1e-2)
+        );
+        // Circular arc of radius 10 in XY crossing x = 5 at (5, sqrt(75), 0).
+        let arc = PathSpan::Arc {
+            a: Vec3::new(10.0, 0.0, 0.0),
+            center: Vec3::new(0.0, 0.0, 0.0),
+            axis: Vec3::Z,
+            angle: std::f64::consts::FRAC_PI_2,
+        };
+        let arc_ts = arc.plane_crossings(Vec3::new(5.0, 0.0, 0.0), Vec3::X);
+        assert_eq!(arc_ts.len(), 1, "{arc_ts:?}");
+        let arc_p = arc.point_at(arc_ts[0]).unwrap();
+        assert!((arc_p.x - 5.0).abs() < 1e-12 && (arc_p.y - 75.0_f64.sqrt()).abs() < 1e-12);
+        // S-curve crossing y = 0 twice in its interior.
+        let s_curve = PathSpan::Curve {
+            plane: xy,
+            seg: Seg2::Cubic {
+                p0: Vec2::new(0.0, 1.0),
+                p1: Vec2::new(3.0, -4.0),
+                p2: Vec2::new(7.0, 4.0),
+                p3: Vec2::new(10.0, -1.0),
+            },
+        };
+        let s_ts = s_curve.plane_crossings(Vec3::new(0.0, 0.0, 0.0), Vec3::Y);
+        assert_eq!(s_ts.len(), 3, "{s_ts:?}");
+        for t in s_ts {
+            assert!(s_curve.point_at(t).unwrap().y.abs() < 1e-12);
+        }
     }
 }

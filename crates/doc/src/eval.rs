@@ -23450,11 +23450,12 @@ fn feature_tools_with_constructor(
             } else {
                 // The rails run from the end at the section.
                 let start = r.outer.segs.first().map(|seg| ss.plane.to_world(seg.start())).unwrap_or_default();
+                let rail_planes = [(ss.plane.origin, ss.plane.normal()), (apex, ss.plane.normal())];
                 kernel::loft_to_point_with_rails(
                     &ss.plane,
                     &r.outer,
                     apex,
-                    &rail_polylines(doc, st, rails, f.component, start)?,
+                    &rail_polylines_on_planes(doc, st, rails, f.component, start, &rail_planes)?,
                     kernel_rail_fit(*rail_fit),
                 )?
             };
@@ -23731,7 +23732,8 @@ fn feature_tools_with_constructor(
                 {
                     let outlines: Vec<_> = secs.iter().map(|(p, r)| (*p, r.outer.clone())).collect();
                     let start = outlines.first().map(|(p, lp)| p.to_world(lp.centroid())).unwrap_or_default();
-                    let polylines = rail_polylines(doc, st, std::slice::from_ref(only), f.component, start)?;
+                    let section_planes: Vec<(Vec3, Vec3)> = outlines.iter().map(|(p, _)| (p.origin, p.normal())).collect();
+                    let polylines = rail_polylines_on_planes(doc, st, std::slice::from_ref(only), f.component, start, &section_planes)?;
                     polylines.first().is_some_and(|rail| kernel::loft_rail_runs_through_middles(&outlines, rail)).then_some(only)
                 }
                 _ => None,
@@ -23781,7 +23783,8 @@ fn feature_tools_with_constructor(
                     // The rails run from the end at the first section; they also turn the pairing of
                     // smooth sections.
                     let start = outlines.first().and_then(|(p, lp)| lp.segs.first().map(|seg| p.to_world(seg.start()))).unwrap_or_default();
-                    let rails = rail_polylines(doc, st, rails, f.component, start)?;
+                    let section_planes: Vec<(Vec3, Vec3)> = outlines.iter().map(|(p, _)| (p.origin, p.normal())).collect();
+                    let rails = rail_polylines_on_planes(doc, st, rails, f.component, start, &section_planes)?;
                     kernel::loft_with_rails_shaped(&outlines, &joins, &rails, kernel_rail_fit(*rail_fit), &shape)?
                 }
             };
@@ -23817,7 +23820,7 @@ fn feature_tools_with_constructor(
                 let tool = |r: &Region2, body: Body| crate::lineage::ProfileRoles::swept(Some(ss), Some(r)).tool(body, None);
                 let segs = edge_path_segments(doc, st, f.component, body, path_edges, start, Some(&ss.plane))?;
                 let path_start = segs.first().map(kernel::PathSeg::start).unwrap_or(start);
-                let rails = rail_polylines(doc, st, rails, f.component, path_start)?;
+                let rails = rail_polylines_on_planes(doc, st, rails, f.component, path_start, &[(ss.plane.origin, ss.plane.normal())])?;
                 let ctl = sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
                 return regions.iter().map(|r| Ok(tool(r, swept_region(ss, r, &segs, &ctl, *whole_curves)?))).collect();
             }
@@ -23848,7 +23851,7 @@ fn feature_tools_with_constructor(
                 .and_then(|p| kernel::point_path_points(p).first().copied())
                 .or_else(|| segs.first().map(kernel::PathSeg::start))
                 .unwrap_or(start);
-            let rails = rail_polylines(doc, st, rails, f.component, path_start)?;
+            let rails = rail_polylines_on_planes(doc, st, rails, f.component, path_start, &[(ss.plane.origin, ss.plane.normal())])?;
             let ctl = sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
             // A path through 3D sketch curves: its drawn splines exactly, the rest as points.
             if let Some(path) = points {
@@ -23986,8 +23989,17 @@ pub(crate) fn kernel_rail_fit(fit: crate::RailFit) -> kernel::RailFit {
 
 /// A sweep's or a loft's guide rails as polylines in the feature's frame, each a chain of curves
 /// (planar or 3D, each in the rail's sketch or in a sketch of its own, #15267) from the end
-/// nearest `start` (the start of the path, the loft's first section).
-pub(crate) fn rail_polylines(doc: &Document, st: &ModelState, rails: &[crate::SweepRail], consumer: u64, start: Vec3) -> Result<Vec<Vec<Vec3>>> {
+/// nearest `start` (the start of the path, the loft's first section), inserting exact interior
+/// crossing points where curved rail segments meet any plane `(origin, normal)` in `planes`
+/// (#35852).
+pub(crate) fn rail_polylines_on_planes(
+    doc: &Document,
+    st: &ModelState,
+    rails: &[crate::SweepRail],
+    consumer: u64,
+    start: Vec3,
+    planes: &[(Vec3, Vec3)],
+) -> Result<Vec<Vec<Vec3>>> {
     if rails.len() > kernel::MAX_LOFT_RAILS {
         return Err(DocError::Invalid(format!("a loft takes 1…{} guide rails (a sweep one or two)", kernel::MAX_LOFT_RAILS)));
     }
@@ -24009,8 +24021,8 @@ pub(crate) fn rail_polylines(doc: &Document, st: &ModelState, rails: &[crate::Sw
                 curves.push(PathCurve { ss: ss.clone(), id: id.to_string() });
             }
             match path_points(&curves, start)? {
-                Some(path) => Ok(kernel::point_path_points(&path)),
-                None => Ok(kernel::path_polyline(&path_segments_at(&curves, start, None)?)?),
+                Some(path) => Ok(kernel::point_path_points_at_planes(&path, planes)),
+                None => Ok(kernel::path_polyline_at_planes(&path_segments_at(&curves, start, None)?, planes)?),
             }
         })
         .collect()

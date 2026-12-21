@@ -734,3 +734,117 @@ fn a_half_nose_lofted_along_rails_joins_its_mirror_image_on_x_0() {
         assert!((whole.bbox.min.x + whole.bbox.max.x).abs() <= 1e-6, "rails {rails}: {:?}", whole.bbox);
     }
 }
+
+/// Issue #35852: a spline guide rail whose second section meets it between fit points (via a
+/// `sketch.intersect` link onto the rail) must build instead of being refused for chord sagitta
+/// of the rail's coarse polyline; and when a rail truly misses a section while the other end of
+/// the rail sits closer to section 1, the refusal must name the section that actually failed.
+#[test]
+fn a_spline_guide_rail_builds_when_a_section_meets_it_between_fit_points() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rail"}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [4, 3], [10, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Start"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [2, 1], [2, -1]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "offset": 6, "name": "Middle"}));
+    run(&mut s, "sketch.intersect", json!({"refs": [{"sketch": "Rail", "curve": "s1"}]}));
+    run(&mut s, "sketch.line", json!({"points": ["p1", [8, 2], [8, -2]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+
+    run(
+        &mut s,
+        "solid.loft",
+        json!({"sections": [{"sketch": "Start"}, {"sketch": "Middle"}], "rails": [{"sketch": "Rail", "curves": ["s1"]}], "body_name": "Leaf"}),
+    );
+    let world = s.world_state().unwrap();
+    let body = &world.body("Leaf").unwrap().body;
+    assert_eq!(solidcraft_kernel::failing_check(body).unwrap(), solidcraft_kernel::Checked::Passed);
+    let m = measure(&s, "Leaf");
+    assert!(m.volume > 0.0, "volume {}", m.volume);
+    assert!(m.bbox.min.x.abs() < 1e-6 && (m.bbox.max.x - 6.0).abs() < 1e-6, "{:?}", m.bbox);
+
+    // Surface loft along the same spline rail meeting section 2 between fit points also builds.
+    {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rail"}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [4, 3], [10, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+
+        run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Start"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [2, 1]], "ids": ["l"]}));
+        run(&mut s, "sketch.finish", json!({}));
+
+        run(&mut s, "sketch.create", json!({"plane": "YZ", "offset": 6, "name": "Middle"}));
+        run(&mut s, "sketch.intersect", json!({"refs": [{"sketch": "Rail", "curve": "s1"}]}));
+        run(&mut s, "sketch.line", json!({"points": ["p1", [8, 2]], "ids": ["l"]}));
+        run(&mut s, "sketch.finish", json!({}));
+
+        run(
+            &mut s,
+            "surface.loft",
+            json!({
+                "sections": [{"sketch": "Start", "curves": ["l"]}, {"sketch": "Middle", "curves": ["l"]}],
+                "rails": [{"sketch": "Rail", "curves": ["s1"]}],
+                "body_name": "LeafSheet",
+            }),
+        );
+        let sheet = measure(&s, "LeafSheet");
+        assert!(sheet.area > 0.0, "area {}", sheet.area);
+    }
+
+    // Arc guide rail meeting section 2 mid-arc via sketch.intersect also builds.
+    {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "ArcRail"}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": [0, 0], "through": [5, 4], "end": [10, 0], "id": "a"}));
+        run(&mut s, "sketch.finish", json!({}));
+
+        run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Start"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [2, 1], [2, -1]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+
+        run(&mut s, "sketch.create", json!({"plane": "YZ", "offset": 6, "name": "Middle"}));
+        run(&mut s, "sketch.intersect", json!({"refs": [{"sketch": "ArcRail", "curve": "a"}]}));
+        run(&mut s, "sketch.line", json!({"points": ["p1", [8, 2], [8, -2]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+
+        run(
+            &mut s,
+            "solid.loft",
+            json!({"sections": [{"sketch": "Start"}, {"sketch": "Middle"}], "rails": [{"sketch": "ArcRail", "curves": ["a"]}], "body_name": "ArcLeaf"}),
+        );
+        let m = measure(&s, "ArcLeaf");
+        assert!(m.volume > 0.0, "volume {}", m.volume);
+    }
+
+    // When a rail passes through section 1 and misses section 2, the refusal names section 2 even
+    // when the rail's opposite end sits closer to section 1 than its start end.
+    {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rail"}));
+        // Rail runs from x = -10 through (0, 0) (section 1) to (6, 4) (missing section 2 at y = 0).
+        // Its end (6, 4) is ~7.2 mm from section 1, closer than its start (-10, 0) at 10 mm,
+        // so the reversed direction is tried first and fails on section 1 unless the error picks
+        // the orientation that matched more sections.
+        run(&mut s, "sketch.line", json!({"points": [[-10, 0], [0, 0], [6, 4]], "ids": ["l1", "l2"]}));
+        run(&mut s, "sketch.finish", json!({}));
+
+        run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "S1"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [2, 1], [2, -1]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+
+        run(&mut s, "sketch.create", json!({"plane": "YZ", "offset": 6, "name": "S2"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [2, 1], [2, -1]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+
+        let err = s
+            .execute("solid.loft", &json!({"sections": [{"sketch": "S1"}, {"sketch": "S2"}], "rails": [{"sketch": "Rail", "curves": ["l1", "l2"]}]}))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("section 2"), "expected section 2 refusal, got: {err}");
+    }
+}
