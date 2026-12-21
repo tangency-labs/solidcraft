@@ -102,6 +102,9 @@ pub enum Refusal {
     /// revolution screwed about an axis not parallel to its own: its characteristic is no line
     /// or circle.
     ScrewOffAxis,
+    /// The boundary of the region a section sweeps in its plane that does not close into
+    /// loops (pieces of it meeting tangentially, shorter than the joining tolerance).
+    Region,
 }
 
 impl Refusal {
@@ -122,6 +125,9 @@ impl Refusal {
             }
             Refusal::OnAxis => "swept volume: a vertex on the turn's axis is not swept yet",
             Refusal::CurveKind => "swept volume: an edge without a NURBS form",
+            Refusal::Region => {
+                "swept volume: the boundary of the region the section sweeps does not close into loops yet"
+            }
             Refusal::ScrewOffAxis => {
                 "swept volume: a cylinder, cone or torus screwed about an axis other than its own has no exact characteristic yet"
             }

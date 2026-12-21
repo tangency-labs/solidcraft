@@ -258,7 +258,7 @@ fn sign_changes(g: &impl Fn(f64) -> f64, grid: &[f64]) -> Vec<f64> {
 /// `tolerance`, and the largest distance measured between a fitted curve and the exact path.
 ///
 /// # Errors
-/// As [`region`]; [`Refusal::Motion`] where the pieces kept do not chain into loops.
+/// As [`region`]; [`Refusal::Region`] where the pieces kept do not chain into loops.
 pub fn region_loops(
     moves: &Moves,
     plane: Plane,
@@ -430,7 +430,7 @@ pub fn region_loops(
         100.0 * tolerance,
         20.0 * tolerance,
     )
-    .ok_or(Refusal::Motion)?;
+    .ok_or(Refusal::Region)?;
     Ok((loops, error))
 }
 
