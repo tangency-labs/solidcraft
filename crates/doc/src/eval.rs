@@ -4736,6 +4736,9 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // once: a bolted plate drilled the plate alone and left its members whole, and its inputs
         // read the same, so a design that comes out differently says so.
         "joint-plate-member-holes-21885".hash(&mut h);
+        // And again for stage 6's weld runs: a plate saved before them has none in its results,
+        // which the weld schedule and the viewport's weld lines read.
+        "joint-plate-weld-runs-21885".hash(&mut h);
         // And again for the final stage's layout (#21885): hole clearance from the members' faces,
         // the corner scan past the joint and centred branch runs move the holes and outline of a
         // plate saved before it.

@@ -11630,6 +11630,24 @@ fn a_bolted_joint_plate_saved_before_its_member_holes_says_its_members_came_out_
     opens_a_bolted_joint_plate_saved_with_whole_members("joint-plate-bolted-before-member-holes.sc");
 }
 
+/// `joint-plate-bolted-stage-5.sc`, written by the CLI of a build of stage 5 (before the weld
+/// runs), which numbers its kernel results as this version does: its saved results have no weld
+/// runs. Opened, it is shown as saved, then the check that rebuilds an opened design brings the
+/// runs back, the plate coming out the same, so nothing is said (#21885). Stage 6's salt in the
+/// plate's fingerprint also keeps anything else from reusing those saved results.
+#[test]
+fn a_joint_plate_saved_before_its_weld_runs_gets_them_on_open() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/joint-plate-bolted-stage-5.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({ "path": path }));
+    assert!(opened.model.state().joint_welds.is_empty(), "shown as saved at first, no weld runs");
+    let said = opened.settle_recheck(true).join(" ");
+    // The plate itself comes out the same: nothing to say.
+    assert!(!said.contains("came out differently"), "{said}");
+    let st = opened.model.state();
+    assert!(st.joint_welds.iter().any(|w| w.plate == "Joint plate"), "{:?}", st.joint_welds);
+}
+
 /// A bolt hole must find the member's far wall: a brace trimmed on a slant ends 250 mm from the
 /// joint at its bottom wall and 350 mm at its top, so a hole between them has a near wall to cut
 /// (its faces grow) but no far wall. The plate is refused, naming the brace; a rivet, fastened
