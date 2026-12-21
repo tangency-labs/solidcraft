@@ -2305,6 +2305,14 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
             }
             r?;
         }
+        self.combine_far_end_images(
+            k,
+            brep,
+            &related,
+            &edge_pairs,
+            &mut deleted_edges,
+            &mut replaced_vertices,
+        )?;
         for (t1, t2) in edge_pairs {
             let (Some(e1), Some(e2)) = (t1, t2) else {
                 // WARN: Brep Topology not set.
@@ -2335,6 +2343,106 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                 continue;
             }
             self.relate(k, brep, t1, t2)?;
+        }
+        Ok(())
+    }
+
+    /// Not upstream (#3514): for each pair of edges defined as one, with one end of each
+    /// related to the other's, whether the other ends are two images of one vertex on one
+    /// operand, and if so makes them one. Where an edge of one operand lies along a face of
+    /// the other and ends on that face's boundary edge, the edge's own end vertex and the
+    /// crossing of that boundary edge with the first operand's face are imprinted as two
+    /// vertices of the first operand (a revolved shank's rim circle runs through a filleted
+    /// head's vertex, and the crossing came out 3e-4 mm along the circle from it), while the
+    /// second operand has one vertex for both. One end `b` is then left without a mate while
+    /// the other `d` is related to another vertex `w` beside `b`, and `make_faceuse` finds
+    /// that the edge's mate does not end at the vertex `d` is related to. The pair `b`, `d`
+    /// is handed to [`TopologyIntersector::combine_images_of_one_vertex`] as a further
+    /// definition of the proto vertex that related `d` (or `b`), so the same tests decide:
+    /// each relation must hold on its own, and an edge between the two images is squeezed
+    /// only within the gap. Otherwise nothing changes and the edge pair is left as before.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`TopologyIntersector::combine_images_of_one_vertex`] and of the edge-end
+    /// walks.
+    fn combine_far_end_images(
+        &mut self,
+        k: &mut Kernel,
+        brep: &mut impl IntersectorBrepP2<O>,
+        related: &[(O, O, ProtoVertexId)],
+        edge_pairs: &[(Option<O>, Option<O>)],
+        deleted_edges: &mut Vec<O>,
+        replaced_vertices: &mut Vec<(O, O)>,
+    ) -> Result<()> {
+        for &(t1, t2) in edge_pairs {
+            let (Some(e1), Some(e2)) = (t1, t2) else {
+                continue;
+            };
+            if e1.class_kind() != ClassObjectKind::Edge
+                || e2.class_kind() != ClassObjectKind::Edge
+                || deleted_edges.contains(&e1)
+                || deleted_edges.contains(&e2)
+            {
+                continue;
+            }
+            let ends = |e: O| -> Result<Option<(O, O)>> {
+                let Some(a) = brep.edge_start_vertex(e)? else {
+                    return Ok(None);
+                };
+                let Some(b) = brep.edge_other_vertex(e, Some(a))? else {
+                    return Ok(None);
+                };
+                Ok((a != b).then_some((a, b)))
+            };
+            let (Some((a, b)), Some((c, d))) = (ends(e1)?, ends(e2)?) else {
+                continue;
+            };
+            // the far ends `b` (this B-rep) and `d` (the other) of the related near ends
+            let far = if self.other_mate(Some(a)) == Some(c) {
+                (b, d)
+            } else if self.other_mate(Some(a)) == Some(d) {
+                (b, c)
+            } else if self.other_mate(Some(b)) == Some(c) {
+                (a, d)
+            } else if self.other_mate(Some(b)) == Some(d) {
+                (a, c)
+            } else {
+                continue;
+            };
+            let (b, d) = far;
+            let mate_b = self.other_mate(Some(b));
+            let mate_d = self.brep_mate(Some(d));
+            if mate_b == Some(d) {
+                continue;
+            }
+            // the proto vertex that related the one far end with a mate
+            let pv = match (mate_b, mate_d) {
+                (None, Some(w)) if w != b => related
+                    .iter()
+                    .find(|&&(x, y, _)| x == w && y == d)
+                    .map(|&(_, _, pv)| pv),
+                (Some(z), None) if z != d => related
+                    .iter()
+                    .find(|&&(x, y, _)| x == b && y == z)
+                    .map(|&(_, _, pv)| pv),
+                _ => None,
+            };
+            let Some(pv) = pv else {
+                continue;
+            };
+            self.combine_images_of_one_vertex(
+                k,
+                brep,
+                pv,
+                b,
+                d,
+                related,
+                false,
+                edge_pairs,
+                deleted_edges,
+                replaced_vertices,
+            )?;
         }
         Ok(())
     }
@@ -2507,8 +2615,9 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
     /// two points across a face's seam (`on_seam`, the seam-straddle notes) and the whole of
     /// the edge lies within the largest of the three tolerances of `v1`'s point: near a
     /// tangent touch, an edge's crossing and a seam's definition of one proto vertex imprint
-    /// two vertices that far apart on that edge. Otherwise nothing changes and `Relate`
-    /// refuses the pair as before.
+    /// two vertices that far apart on that edge. Elsewhere (#3514) the edge is squeezed only
+    /// when it lies within the gap the proto vertex already took in (the code below says
+    /// how). Otherwise nothing changes and `Relate` refuses the pair as before.
     ///
     /// # Errors
     ///
@@ -2589,8 +2698,12 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
             return Ok(false);
         }
         let mut grew_for_absorbed = false;
+        // the farther of the two images from `shared`: the gap the proto vertex already took
+        // in as one point
+        let mut gap = 0.0_f64;
         for v in [survivor, deleted] {
             let apart = at.distance(brep.vertex_point(v)?);
+            gap = max2(gap, apart);
             let local_tol = max2(shared_tol, tol_of(brep, v)?);
             let tol = max2(local_tol, absorbed_bound);
             // (a NaN distance is no evidence of one point)
@@ -2641,20 +2754,34 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
             }
         }
 
-        // A common edge is squeezed away, with any relation it has, only when the proto vertex
-        // straddles a seam, has a bounded absorbed ball, or two proto vertices already collapsed
-        // onto `shared` on the other operand, and only when the whole of the edge (and any paired
-        // closed-loop edge on `shared`) lies within that distance of `shared` (a bounding box of
-        // its curve over its interval). A longer edge between the two, or any common edge
-        // elsewhere, keeps them two vertices.
+        // A common edge is squeezed away, with any relation it has, only when the whole of the
+        // edge (and any paired closed-loop edge on `shared`) lies within reach of `shared` (a
+        // bounding box of its curve over its interval). When the proto vertex straddles a seam,
+        // has a bounded absorbed ball, or two proto vertices already collapsed onto `shared` on
+        // the other operand, the reach is the largest of the tolerances (and the absorbed
+        // ball). Otherwise (#3514) it is only the gap the proto vertex already took in as one
+        // point: the farther image's distance from `shared`, times √3 (rounded up) for the corner of a box
+        // around a curve within that distance (and its rounding). There one operand's edge
+        // ends within its vertex tolerance short of the other's boundary edge (a revolved
+        // shank's rim 6.5e-5 mm inside a filleted head's edge), and the crossing and the end
+        // imprint two vertices with that sliver of an edge between them. A longer edge
+        // between the two, or any common edge elsewhere, keeps them two vertices.
         let common = brep.vertex_common_edges(survivor, deleted)?;
-        if !common.is_empty() && !on_seam && absorbed_bound <= 0.0 && !cross_pv {
+        let only_the_gap = !common.is_empty() && !on_seam && absorbed_bound <= 0.0 && !cross_pv;
+        let gap_reach = gap * 1.733 * (1.0 + gamma(8));
+        // (a NaN or zero gap is no evidence of a sliver)
+        if only_the_gap && !(gap_reach.is_finite() && gap_reach > 0.0) {
             return Ok(false);
         }
         let reach = max2(
             max3(shared_tol, tol_of(brep, survivor)?, tol_of(brep, deleted)?),
             absorbed_bound,
         );
+        let reach = if only_the_gap {
+            min2(reach, gap_reach)
+        } else {
+            reach
+        };
         let is_other_body = body == self.other.ok_or(invalid(OP_SET_RELS, "no other B-rep"))?;
         let mut shared_closed_loops: Vec<(O, O)> = Vec::new();
         for &e in &common {
