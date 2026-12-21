@@ -12247,6 +12247,87 @@ fn copies_of_a_closed_surface_loft_stay_surface_bodies() {
     }
 }
 
+/// #3612: a line contact separates the hub but must keep every patterned spoke.
+#[test]
+fn circular_pattern_of_spoke_tangent_to_hub() {
+    let mut s = Session::default();
+    let recipe: Value =
+        serde_json::from_str(include_str!("../../../../tests/kernel-cases/booleans/3612-circular-pattern-of-spoke-tangent-to-hub/recipe.json"))
+            .unwrap();
+    for command in recipe["commands"].as_array().unwrap() {
+        run(&mut s, command["command"].as_str().unwrap(), command["params"].clone());
+    }
+    // The rig derives 6279.4538 mm³ from the annulus, hub, and five disjoint spokes.
+    assert!(rel(volume(&mut s), 6279.4538) < 1e-3, "{}", volume(&mut s));
+}
+
+#[test]
+fn circular_pattern_join_follows_split_target_and_leaves_neighbour() {
+    for neighbour in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius":66,"height":3,"axis":"Y","body_name":"Wheel"}));
+        run(&mut s, "solid.cylinder", json!({"radius":63,"height":3,"axis":"Y","operation":"cut","targets":["Wheel"]}));
+        run(&mut s, "solid.box", json!({"corner":[-12,0,-12],"length":24,"width":3,"height":24,"operation":"join","targets":["Wheel"]}));
+        run(&mut s, "solid.box", json!({"corner":[12,0.5,12],"length":52,"width":2,"height":2.5,"operation":"join","targets":["Wheel"]}));
+        if neighbour {
+            // Inside a future spoke: joining this unrelated body would consume it.
+            run(&mut s, "solid.box", json!({"corner":[-40,0.75,-14],"length":2,"width":1,"height":1,"body_name":"Neighbour"}));
+        }
+        run(&mut s, "solid.pattern.circular", json!({"features":["Box2"],"axis":"Y","count":4,"angle":"360 deg"}));
+        let m = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(m["body_count"], if neighbour { 3 } else { 2 }, "{m}");
+        assert!(m["bodies"].as_array().unwrap().iter().all(|b| b["closed"] == true), "{m}");
+        for body in &s.model.state().bodies {
+            assert!(solidcraft_kernel::validity(&body.body).ok());
+        }
+        // Annulus = pi*(66²-63²)*3 = 1161*pi; hub = 24*24*3 = 1728.
+        // Four spokes = 4*52*2*2.5. Each overlaps the rim by
+        // 2*integral[12,14.5](64-sqrt(63²-z²)) dz = 12.067680313447454.
+        // The square hub and spokes share only a line, hence no volume subtraction.
+        let expected = 6367.11834956396 + if neighbour { 2.0 } else { 0.0 };
+        assert!((volume(&mut s) - expected).abs() < 0.01, "{m}");
+        if neighbour {
+            assert!(s.model.state().body("Neighbour").is_some());
+        }
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!((volume(&mut reopened) - expected).abs() < 0.01);
+    }
+}
+
+#[test]
+fn pattern_join_does_not_target_an_earlier_cut_piece() {
+    pattern_join_leaves_earlier_piece(false);
+}
+
+#[test]
+fn pattern_join_does_not_target_an_earlier_touching_piece() {
+    pattern_join_leaves_earlier_piece(true);
+}
+
+fn pattern_join_leaves_earlier_piece(touching: bool) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":if touching {4} else {10},"width":4,"height":4,"body_name":"A"}));
+    if touching {
+        run(&mut s, "solid.box", json!({"corner":[4,4,0],"length":4,"width":4,"height":4,"operation":"join","targets":["A"]}));
+    } else {
+        run(&mut s, "solid.box", json!({"corner":[4,-1,-1],"length":2,"width":6,"height":6,"operation":"cut","targets":["A"]}));
+    }
+    run(&mut s, "solid.box", json!({"corner":[1,4,1],"length":2,"width":2,"height":2,"operation":"join","targets":["A"],"name":"Boss"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features":["Boss"],"dir1":[1,0,0],"count1":2,"spacing1":if touching {4} else {6}}));
+    // Each original piece is a 4³ = 64 mm³ cube. The boss and its copy
+    // are 2³ = 8 mm³ each. The copy must not join the earlier separated cube,
+    // even where it shares a face (cut) or overlaps its interior (touching).
+    let piece = run(&mut s, "inspect.measure", json!({"bodies":["A (1)"]}));
+    assert!((piece["total"]["volume_mm3"].as_f64().unwrap() - 64.0).abs() < 1e-6, "{piece}");
+    let m = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(m["body_count"], 3, "{m}");
+    assert!((volume(&mut s) - 144.0).abs() < 1e-6, "{m}");
+    assert!(m["bodies"].as_array().unwrap().iter().all(|b| b["closed"] == true));
+    for body in &s.model.state().bodies {
+        assert!(solidcraft_kernel::validity(&body.body).ok());
+    }
+}
+
 /// Scale changes the measured width from 10 to 20: pitch changes from 24.87 to
 /// 19.87, so the far face remains at 59.74 from the seed's near face.
 #[test]

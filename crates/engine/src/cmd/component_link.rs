@@ -4781,20 +4781,20 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
         let existing = match &source {
             Source::File(file) => {
                 let target = link_target(file);
-                s.doc
-                    .links
-                    .iter()
-                    .find(|(_, link)| {
-                        selected_configuration(link) == configuration
-                            && same_link_target(&link_target(&resolve(s.path.as_deref(), &link.path)), &target)
-                            && link.importer.as_ref().map(|i| (&i.format, linked_options(&i.options)))
-                                == importer.as_ref().map(|i| (&i.id, linked_options(&options)))
-                    })
-                    .map(|(id, _)| *id)
+                s.doc.links.iter().find_map(|(&id, link)| {
+                    if selected_configuration(link) != configuration {
+                        return None;
+                    }
+                    let stored = link_target(&resolve(s.path.as_deref(), &link.path));
+                    (same_link_target(&stored, &target)
+                        && link.importer.as_ref().map(|i| (&i.format, linked_options(&i.options)))
+                            == importer.as_ref().map(|i| (&i.id, linked_options(&options))))
+                    .then_some((id, stored))
+                })
             }
             Source::Session { .. } => None,
         };
-        if let Some(component) = existing {
+        if let Some((component, stored)) = existing {
             let parent = if p.get("parent").is_some() { component_key(s, p, "parent", cmd)? } else { s.active_component };
             // Reuse the definition, not another placement's captured or pending move.
             // Insert Design places from the parent origin whether the link is new or reused.
@@ -4839,14 +4839,20 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
                 joints = (kept.joints > 0 && flexible_occurrences(s, component).contains(&occurrence)).then_some(kept.joints);
                 super::joints::resolve(s);
             }
-            return reply(
+            let result = reply(
                 cmd,
                 InsertDesignResult {
                     inserted: DesignInserted::Reused { occurrence, component, joints, warnings },
                     angle_note: radians_note(p),
                     param_warnings: Vec::new(),
                 },
-            );
+            )?;
+            if importer.is_some() {
+                // Update Links checks the stored spelling, which may differ from
+                // the one the caller selected on a case-insensitive file system.
+                s.plugin_state.linked_files.insert(stored);
+            }
+            return Ok(result);
         }
     }
     if let Some(given) = cad_file {
@@ -10000,6 +10006,85 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #32313: a slot cut across a linked plate's top splits the face a planar joint stands on into
+    /// two pieces that keep its name; after Update Links the joint stays on that face's plane
+    /// instead of failing with "the face … no longer exists", and the block on it stays put.
+    #[test]
+    fn a_joint_on_a_linked_face_that_a_cut_splits_stays_on_its_plane() {
+        use solidcraft_doc::joints::occurrence_world;
+
+        let dir = std::env::temp_dir().join(format!("solidcraft-link-split-joint-face-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (plate_path, block_path) = (dir.join("plate.sc"), dir.join("block.sc"));
+        let mut plate = Session::default();
+        run(&mut plate, "solid.box", json!({"length": 100, "width": 100, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+        run(&mut plate, "file.save", json!({"path": plate_path}));
+        let mut block = Session::default();
+        run(&mut block, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0], "body_name": "Block"}));
+        run(&mut block, "file.save", json!({"path": block_path}));
+
+        let mut s = Session::default();
+        run(&mut s, "component.insert_design", json!({"path": plate_path, "name": "Plate"}));
+        run(&mut s, "component.insert_design", json!({"path": block_path, "name": "Block"}));
+        run(
+            &mut s,
+            "joint.create",
+            json!({
+                "type": "planar",
+                "name": "OnTop",
+                "a": {"occurrence": "Plate:1", "face": [50, 50, 10]},
+                "b": {"occurrence": "Block:1", "face": [10, 10, 0]},
+                "flip": true,
+            }),
+        );
+        // A second block on the near half of the top, which the slot leaves whole.
+        run(&mut s, "component.insert_design", json!({"path": block_path, "name": "Block"}));
+        run(
+            &mut s,
+            "joint.create",
+            json!({
+                "type": "planar",
+                "name": "OnNearHalf",
+                "a": {"occurrence": "Plate:1", "face": [50, 20, 10]},
+                "b": {"occurrence": "Block:2", "face": [10, 10, 0]},
+                "flip": true,
+            }),
+        );
+        let before = run(&mut s, "joint.list", json!({}));
+        assert_eq!(before["errors"], json!([]), "before the cut: {before}");
+        let block_occ = s.doc.occurrences.iter().find(|o| o.name == "Block:1").unwrap().id;
+        let world_before = occurrence_world(&s.doc, block_occ);
+
+        // The slot runs across the whole top (y 45..55), under the joint's origin: two pieces.
+        run(&mut plate, "solid.box", json!({"length": 100, "width": 10, "height": 5, "corner": [0, 45, 5], "operation": "cut", "name": "Slot"}));
+        run(&mut plate, "file.save", json!({}));
+        let update = run(&mut s, "component.update_links", json!({}));
+        assert_eq!(update["updated"], json!(["Plate"]), "the cut plate was not read in: {update}");
+
+        let after = run(&mut s, "joint.list", json!({}));
+        assert_eq!(after["errors"], json!([]), "after the cut: {after}");
+        let joint = after["joints"].as_array().unwrap().iter().find(|j| j["name"] == "OnTop").unwrap();
+        let z = joint["frame_a"]["origin"][2].as_f64().unwrap();
+        assert!((z - 10.0).abs() < 1e-6, "OnTop left the plate's top plane: {joint}");
+        let world_after = occurrence_world(&s.doc, block_occ);
+        for (a, b) in world_before.iter().flatten().zip(world_after.iter().flatten()) {
+            assert!((a - b).abs() < 1e-6, "Block moved: before={world_before:?}, after={world_after:?}");
+        }
+
+        // A later change raises the far piece 5 mm: the joint on the near piece stays on the near
+        // piece's plane, its centre not pulled up between the two pieces' heights.
+        run(&mut plate, "solid.offset_face", json!({"faces": [[50, 80, 10]], "distance": 5, "name": "Raise"}));
+        run(&mut plate, "file.save", json!({}));
+        let update = run(&mut s, "component.update_links", json!({}));
+        assert_eq!(update["updated"], json!(["Plate"]), "the raised plate was not read in: {update}");
+        let raised = run(&mut s, "joint.list", json!({}));
+        let joint = raised["joints"].as_array().unwrap().iter().find(|j| j["name"] == "OnNearHalf").unwrap();
+        let z = joint["frame_a"]["origin"][2].as_f64().unwrap();
+        assert!((z - 10.0).abs() < 1e-6, "OnNearHalf left its piece's plane: {joint}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The plate linked in, with a sketch on its top face (away from the hole) extruded 3 mm.
     /// Returns the sketch's and the extrude's feature ids.
     fn sketched_on_plate(s: &mut Session, path: &Path) -> (u64, u64) {
@@ -11207,7 +11292,13 @@ mod tests {
 
             let mut edited = Session::default();
             run(&mut edited, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Block"}));
-            edited.doc_mut().user_materials.push(UserMaterial { name: "CustomMat".into(), density: 3.4, appearance: None, physical_card: None });
+            edited.doc_mut().user_materials.push(UserMaterial {
+                name: "CustomMat".into(),
+                origin: None,
+                density: 3.4,
+                appearance: None,
+                physical_card: None,
+            });
             run(&mut edited, "material.assign", json!({"bodies": ["Block"], "material": "CustomMat"}));
             run(&mut edited, "file.save", json!({"path": part}));
 
@@ -11251,7 +11342,13 @@ mod tests {
         // Rewrite the child with a custom material and a new appearance.
         let mut updated = Session::default();
         run(&mut updated, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Block"}));
-        updated.doc_mut().user_materials.push(UserMaterial { name: "CustomMat".into(), density: 3.4, appearance: None, physical_card: None });
+        updated.doc_mut().user_materials.push(UserMaterial {
+            name: "CustomMat".into(),
+            origin: None,
+            density: 3.4,
+            appearance: None,
+            physical_card: None,
+        });
         run(&mut updated, "material.assign", json!({"bodies": ["Block"], "material": "CustomMat"}));
         updated.doc_mut().appearances.bodies.insert("Block".into(), solidcraft_doc::appearance::Look::custom([20, 40, 60], 1.0));
         run(&mut updated, "file.save", json!({"path": part}));
