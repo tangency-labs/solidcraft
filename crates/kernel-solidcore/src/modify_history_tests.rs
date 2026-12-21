@@ -751,7 +751,7 @@ mod smlib {
         assert_eq!(
             e,
             crate::KernelError::Invalid(
-                "shell: a wall of 1.5875 mm does not fit, and no thinner wall builds either, so the wall is not the obstacle: \
+                "shell: the kernel refused a wall of 1.5875 mm, and no thinner wall builds either, so the wall is not the obstacle: \
                  a face of the body curves too tightly to offset inwards, or the body has faces too small or too many to offset into a solid \
                  (a curve cut as many tiny flat pieces, for example); round the tight bend or rebuild the body with smoother faces"
                     .into()
@@ -829,10 +829,17 @@ mod smlib {
         use solidcraft_smlib::Error as SmError;
         let typed = |why| SmError::RefusedWithDiagnostic { refusal: Ops::OffsetRefused { face: None, why }, diagnostic: "offset::…".into() };
         let cases = [
+            (
+                typed(Why::NotCertified { distance: -0.5 }),
+                "the kernel refuses the offset: its offset by -0.5 is neither proved regular nor proved to fold; no largest wall is certified",
+            ),
             (typed(Why::EdgeVanishes), "an edge of the wall closes to nothing"),
             (SmError::Refused(Ops::OffsetRefused { face: Some(3), why: Why::EdgeVanishes }), "an edge of the wall closes to nothing"),
             (typed(Why::Unsound { what: Unsoundness::NotManifoldSolid }), "the walls offset from this body do not close into a solid"),
-            (typed(Why::LoopGapUncertified), "a gap in the outline of a face's offset cannot be bridged within tolerance"),
+            (
+                typed(Why::LoopGapUncertified),
+                "a bridge across a gap in the outline of a face's offset is not certified within tolerance; no largest wall is certified",
+            ),
             (typed(Why::TangentGapUncertified), "where an open face is tangent to a round, an end of the step between them falls off its edge"),
             (
                 typed(Why::Collapses { distance: -2.0, radius: 1.5 }),
@@ -850,7 +857,7 @@ mod smlib {
         for (failure, why) in cases {
             let first = crate::KernelError::Failed(format!("SMLib shell: operation: {failure}"));
             let e = thinner_shell_hint(2.4, &failure, first.clone(), |w| w <= 0.6).to_string();
-            assert!(e.contains(&format!("shell: a wall of 2.4 mm does not fit: {why}")) && e.contains("a wall of 0.6 mm builds"), "{e}");
+            assert!(e.contains(&format!("shell: the kernel refused a wall of 2.4 mm: {why}")) && e.contains("a wall of 0.6 mm builds"), "{e}");
             assert!(!e.contains("curves tighter") && !e.contains("curves too tightly") && !e.contains("offset::"), "{e}");
             // where no thinner wall builds, the kernel's own refusal, naming its cause
             assert_eq!(thinner_shell_hint(2.4, &failure, first.clone(), |_| false), first, "{failure:?}");
@@ -871,7 +878,7 @@ mod smlib {
         };
         let first = crate::KernelError::Failed(format!("SMLib shell: operation: {failure}"));
         let e = thinner_shell_hint(2.0, &failure, first, |w| w <= 1.0).to_string();
-        assert!(e.contains("shell: a wall of 2 mm does not fit: the wall reaches half the width between two opposite faces"), "{e}");
+        assert!(e.contains("shell: the kernel refused a wall of 2 mm: the wall reaches half the width between two opposite faces"), "{e}");
         assert!(e.contains("a wall there must be thinner than 2 mm") && e.contains("a wall of 1 mm builds"), "{e}");
         assert!(!e.contains("largest wall that fits"), "{e}");
     }
@@ -913,7 +920,7 @@ mod smlib {
             let wall = crate::blend::trimmed_mm(t);
             assert!(
                 e.contains(&format!(
-                    "shell: a wall of {wall} mm does not fit: the wall parts the insets of two bosses whose sides cross, so the walls do not \
+                    "shell: the kernel refused a wall of {wall} mm: the wall parts the insets of two bosses whose sides cross, so the walls do not \
                      meet where the sides do; a wall there must be thinner than 1 mm; a wall of 0.5 mm builds"
                 )),
                 "{t}: {e}"
@@ -955,7 +962,7 @@ mod smlib {
             "{refusal:?}"
         );
         let e = offset_backend::shell(&b, &[], 3.0).unwrap_err().to_string();
-        assert!(e.contains("shell: a wall of 3 mm does not fit: an edge of the wall closes to nothing"), "{e}");
+        assert!(e.contains("shell: the kernel refused a wall of 3 mm: an edge of the wall closes to nothing"), "{e}");
         assert!(!e.contains("curves") && !e.contains("do not close into a solid"), "{e}");
         assert!(e.contains("a wall of 1.5 mm builds"), "{e}");
     }
@@ -997,7 +1004,7 @@ mod smlib {
             let e = with_rigor(rigor, || offset_backend::shell(&b, &[], 3.0)).unwrap_err().to_string();
             assert_eq!(retry.worded_by_rigor(), rigor == Rigor::Fast, "{e}");
             drop(retry);
-            assert!(e.contains("shell: a wall of 3 mm does not fit: an edge of the wall closes to nothing"), "{e}");
+            assert!(e.contains("shell: the kernel refused a wall of 3 mm: an edge of the wall closes to nothing"), "{e}");
             assert!(e.contains("a wall of 1.5 mm builds"), "{e}");
         }
     }

@@ -848,60 +848,68 @@ fn pocket_with_round_corners_at(scale: f64, corner: f64) -> Body {
 #[test]
 fn a_pocket_floor_round_meets_corner_rounds_a_hair_wider_than_it() {
     all_fixes();
-    let pi = std::f64::consts::PI;
-    let k = 1.0 - pi / 4.0;
     let rows: [(f64, &[f64]); 3] = [
         (1.0, &[4.0, 4.00002, 4.00005, 4.0001]),
         (0.1, &[0.4, 0.40002, 0.4001]),
         (0.01, &[0.04, 0.04002, 0.04003, 0.04005, 0.0401]),
     ];
     for (s, corners) in rows {
-        let r = 4.0 * s;
         for &corner in corners {
-            let b = pocket_with_round_corners_at(s, corner);
-            let d = r * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
-            let floor: Vec<usize> = [
-                [40.0 * s, 15.0 * s],
-                [40.0 * s, 45.0 * s],
-                [15.0 * s, 30.0 * s],
-                [65.0 * s, 30.0 * s],
-                [15.0 * s + d, 15.0 * s + d],
-                [15.0 * s + d, 45.0 * s - d],
-                [65.0 * s - d, 15.0 * s + d],
-                [65.0 * s - d, 45.0 * s - d],
-            ]
-            .iter()
-            .map(|&[x, y]| {
-                // the corner arcs' middles lie at corner (1 - 1/sqrt 2) in from both walls
-                let (x, y) = if (x - 40.0 * s).abs() < s || (y - 30.0 * s).abs() < s {
-                    (x, y)
-                } else {
-                    let e = corner * (1.0 - std::f64::consts::FRAC_1_SQRT_2) - d;
-                    (
-                        x + if x < 40.0 * s { e } else { -e },
-                        y + if y < 30.0 * s { e } else { -e },
-                    )
-                };
-                edge_at(&b, [x, y, 12.0 * s])
-            })
-            .collect();
-            blend(&b, Blend::Round, &floor, &[r], &[], Corners::Filled)
-                .unwrap_or_else(|e| panic!("scale {s} corner {corner}: {e}"));
-            let want = (80.0 * 60.0 * 30.0 - 50.0 * 30.0 * 18.0) * s * s * s
-                + 4.0 * k * corner * corner * 18.0 * s
-                + k * r * r * (2.0 * (50.0 * s - 2.0 * corner) + 2.0 * (30.0 * s - 2.0 * corner))
-                + 4.0 * (pi / 2.0) * r * r * (k * corner - r * (5.0 / 6.0 - pi / 4.0));
-            let v = volume(&b);
-            assert!(
-                (v - want).abs() < 1e-6 * s * s * s,
-                "scale {s} corner {corner}: {v} vs {want}"
-            );
-            assert!(
-                b.check(CheckLevel::All).unwrap().is_valid(),
-                "scale {s} corner {corner}: the rounded body is valid"
-            );
+            assert_floor_round_builds(s, corner, 0.0);
         }
     }
+}
+
+/// The floor round of `4 scale` on the pocket with its corners rounded to `corner` builds, is
+/// valid and has the volume by hand of
+/// [`a_pocket_floor_round_meets_corner_rounds_a_hair_wider_than_it`], to 1e-6 scale^3 and
+/// `closed`.
+fn assert_floor_round_builds(s: f64, corner: f64, closed: f64) {
+    let pi = std::f64::consts::PI;
+    let k = 1.0 - pi / 4.0;
+    let r = 4.0 * s;
+    let b = pocket_with_round_corners_at(s, corner);
+    let d = r * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+    let floor: Vec<usize> = [
+        [40.0 * s, 15.0 * s],
+        [40.0 * s, 45.0 * s],
+        [15.0 * s, 30.0 * s],
+        [65.0 * s, 30.0 * s],
+        [15.0 * s + d, 15.0 * s + d],
+        [15.0 * s + d, 45.0 * s - d],
+        [65.0 * s - d, 15.0 * s + d],
+        [65.0 * s - d, 45.0 * s - d],
+    ]
+    .iter()
+    .map(|&[x, y]| {
+        // the corner arcs' middles lie at corner (1 - 1/sqrt 2) in from both walls
+        let (x, y) = if (x - 40.0 * s).abs() < s || (y - 30.0 * s).abs() < s {
+            (x, y)
+        } else {
+            let e = corner * (1.0 - std::f64::consts::FRAC_1_SQRT_2) - d;
+            (
+                x + if x < 40.0 * s { e } else { -e },
+                y + if y < 30.0 * s { e } else { -e },
+            )
+        };
+        edge_at(&b, [x, y, 12.0 * s])
+    })
+    .collect();
+    blend(&b, Blend::Round, &floor, &[r], &[], Corners::Filled)
+        .unwrap_or_else(|e| panic!("scale {s} corner {corner}: {e}"));
+    let want = (80.0 * 60.0 * 30.0 - 50.0 * 30.0 * 18.0) * s * s * s
+        + 4.0 * k * corner * corner * 18.0 * s
+        + k * r * r * (2.0 * (50.0 * s - 2.0 * corner) + 2.0 * (30.0 * s - 2.0 * corner))
+        + 4.0 * (pi / 2.0) * r * r * (k * corner - r * (5.0 / 6.0 - pi / 4.0));
+    let v = volume(&b);
+    assert!(
+        (v - want).abs() < 1e-6 * s * s * s + closed,
+        "scale {s} corner {corner}: {v} vs {want}"
+    );
+    assert!(
+        b.check(CheckLevel::All).unwrap().is_valid(),
+        "scale {s} corner {corner}: the rounded body is valid"
+    );
 }
 
 /// The floor edges of [`pocket_with_round_corners`]: its four sides and four corner arcs.
@@ -976,29 +984,21 @@ fn a_pocket_floor_round_cancelled_while_its_refusal_is_held_is_cancelled() {
     );
 }
 
-/// #29989: closer still, the floor round's rail round a corner of radius c has its ends
+/// #31946: closer still, the floor round's rail round a corner of radius c has its ends
 /// sqrt(2) (c - r) apart, within the part's resolution of two tolerances (2e-5) once c - r is
-/// under 1.4e-5: its two end vertices would be one. The round is refused as too large, as
-/// before #29989, and the body is left as it was.
+/// under 1.4e-5: its two end vertices are one, the rail the point on the corner's axis, and
+/// the round builds there as it does at c = r. It was refused as too large. Rows on both sides
+/// of that limit, at seven sizes of the part. Wanted: the volume of
+/// [`a_pocket_floor_round_meets_corner_rounds_a_hair_wider_than_it`], within its bound and what
+/// closing the rail moves: the arc's centre by e^2 / 2r, e = c - r, over the corners' four
+/// quarter-ball patches of 2 pi r^2 in all.
 #[test]
-fn a_pocket_floor_round_whose_corner_rail_the_part_cannot_resolve_is_refused() {
+fn a_pocket_floor_round_whose_corner_rail_is_a_point_to_the_part_builds() {
     all_fixes();
-    for corner in [4.000005, 4.000001] {
-        let b = pocket_with_round_corners(corner);
-        let before = volume(&b);
-        let floor = floor_edges(&b, corner);
-        let made = blend(&b, Blend::Round, &floor, &[4.0], &[], Corners::Filled);
-        assert!(
-            matches!(
-                made,
-                Err(Error::TooLarge {
-                    kind: FitKind::Radius,
-                    ..
-                })
-            ),
-            "corner {corner}: not the sized refusal: {made:?}"
-        );
-        assert_eq!(volume(&b).to_bits(), before.to_bits(), "corner {corner}");
+    for s in [0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 10.0] {
+        for e in [1e-7, 3e-7, 1e-6, 5e-6, 1e-5, 1.4e-5, 1.5e-5, 1.8e-5, 2e-5] {
+            assert_floor_round_builds(s, 4.0 * s + e, std::f64::consts::PI * e * e * 4.0 * s);
+        }
     }
 }
 
@@ -1653,10 +1653,18 @@ fn issue_32352_equal_radius_corner_rounds_far_from_origin() {
         }
     }
 
-    // 4. Negative controls far from origin: a second-stage round genuinely below resolution
-    //    (r_top = 0.04999 on r_upright = 0.05) or past the axis (r_top = 0.051) is still refused.
-    for (tag, r_top) in [("below-resolution", 0.04999), ("past-axis", 0.051)] {
-        let ([x, y, z], a, b, c, r) = ([100_000.0, -200_000.0, 50_000.0], 0.6, 0.4, 0.25, 0.05);
+    // 4. A second-stage round a hair under the uprights' radius (r_top = 0.04999 on
+    //    r_upright = 0.05): each upright's rail is a circle of radius 0.00001, inside the
+    //    part's resolution, and the round builds, far from the origin and at it. A top round
+    //    wider than the 0.4 side allows with the uprights (r_top = 0.2) is refused at both.
+    //    Top rounds just past the uprights' radius are
+    //    `issue_33211_over_radius_crown_rounds_far_from_origin`.
+    let pi4 = 1.0 - 0.25 * pi;
+    let far = [100_000.0, -200_000.0, 50_000.0];
+    let origin = [0.0, 0.0, 0.0];
+    for ([x, y, z], r_top) in [(far, 0.04999), (far, 0.2), (origin, 0.04999), (origin, 0.2)] {
+        let (a, b, c, r) = (0.6, 0.4, 0.25, 0.05);
+        let label = format!("top rounds r_top={r_top} on r={r} at ({x}, {y}, {z})");
         let body = make_box([x, y, z], [a, b, c]).unwrap();
         let uprights = [
             [x, y, z + 0.5 * c],
@@ -1679,18 +1687,41 @@ fn issue_32352_equal_radius_corner_rounds_far_from_origin() {
             [x + a - k, y + b - k, z + c],
         ];
         let t_edges = pick::edges(&body, &tops, 1e-3 * r).unwrap().unwrap();
-        match blend(
+        let made = blend(
             &body,
             Blend::Round,
             &t_edges,
             &[r_top; 8],
             &[],
             Corners::Filled,
-        ) {
-            Err(Error::TooLarge { .. }) => {}
-            other => failures.push(format!(
-                "negative control {tag} (r_top={r_top}): expected TooLarge, got {other:?}"
-            )),
+        );
+        if r_top > r {
+            if !matches!(made, Err(Error::TooLarge { .. })) {
+                failures.push(format!("{label}: expected TooLarge, got {made:?}"));
+            }
+            continue;
+        }
+        if let Err(e) = made {
+            failures.push(format!("{label}: expected a body, got {e:?}"));
+            continue;
+        }
+        let body = rt(&body);
+        let report = body.check(CheckLevel::All).unwrap();
+        if !report.is_valid() {
+            failures.push(format!("{label}: invalid: {}", report.text));
+            continue;
+        }
+        // By hand: the block, less the uprights' rounds, less the top round along the
+        // eight edges: its straight runs (2(a + b) - 8r long) and the four quarter turns
+        // round the uprights, a whole turn of the same section about an axis r - r_top
+        // from its corner (Pappus: its area times the turn of its centroid).
+        let t = r_top;
+        let straight = pi4 * t * t * (2.0 * (a + b) - 8.0 * r);
+        let turned = 2.0 * pi * ((r - t) * pi4 * t * t + t * t * t / 6.0);
+        let want = a * b * c - c * (4.0 - pi) * r * r - straight - turned;
+        let got = body.volume(1e-7).unwrap();
+        if !got.is_finite() || (got - want).abs() > 1e-6 * (straight + turned) {
+            failures.push(format!("{label}: vol={got:.12} vs want={want:.12}"));
         }
     }
 
@@ -1700,4 +1731,329 @@ fn issue_32352_equal_radius_corner_rounds_far_from_origin() {
         failures.len(),
         failures.join("\n")
     );
+}
+
+/// Issue #33211: rounding the eight top edges of a 0.6 x 0.4 x 0.25 block to a radius larger
+/// than its 0.05 upright corner rounds (`r_top = 0.0505, 0.051, 0.06, 0.1`) builds a valid
+/// tight-corner solid at every translation from the origin out to `(100000, -200000, 50000)`,
+/// matching the origin volume (and 1e-6 times the 100x scaled part's volume), while genuinely
+/// oversize rounds (`r_top = 0.2`) stay refused at every position.
+#[test]
+fn issue_33211_over_radius_crown_rounds_far_from_origin() {
+    all_fixes();
+
+    let rt = |b: &Body| -> Body {
+        let (rec, _) = b.to_record().unwrap();
+        Body::from_record(&rec, true).unwrap().0
+    };
+
+    let build_crown = |o: f64, scale: f64, r_up: f64, r_top: f64| -> Result<Body> {
+        let [x, y, z] = [o, -2.0 * o, 0.5 * o];
+        let [a, b, c] = [0.6 * scale, 0.4 * scale, 0.25 * scale];
+        let body = make_box([x, y, z], [a, b, c]).unwrap();
+        let uprights = [
+            [x, y, z + 0.5 * c],
+            [x + a, y, z + 0.5 * c],
+            [x, y + b, z + 0.5 * c],
+            [x + a, y + b, z + 0.5 * c],
+        ];
+        let u_edges = pick::edges(&body, &uprights, 1e-3 * r_up).unwrap().unwrap();
+        blend(
+            &body,
+            Blend::Round,
+            &u_edges,
+            &[r_up; 4],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let body = rt(&body);
+        let k = r_up * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+        let tops = [
+            [x + 0.5 * a, y, z + c],
+            [x + 0.5 * a, y + b, z + c],
+            [x, y + 0.5 * b, z + c],
+            [x + a, y + 0.5 * b, z + c],
+            [x + k, y + k, z + c],
+            [x + a - k, y + k, z + c],
+            [x + k, y + b - k, z + c],
+            [x + a - k, y + b - k, z + c],
+        ];
+        let t_edges = pick::edges(&body, &tops, 1e-3 * r_up).unwrap().unwrap();
+        blend(
+            &body,
+            Blend::Round,
+            &t_edges,
+            &[r_top; 8],
+            &[],
+            Corners::Filled,
+        )?;
+        Ok(rt(&body))
+    };
+
+    let mut failures = Vec::new();
+    for &r_top in &[0.0505, 0.051, 0.06, 0.1] {
+        let origin_body = build_crown(0.0, 1.0, 0.05, r_top)
+            .unwrap_or_else(|e| panic!("origin r_top={r_top} failed: {e:?}"));
+        assert!(origin_body.check(CheckLevel::All).unwrap().is_valid());
+        let origin_vol = volume(&origin_body);
+
+        for &o in &[1000.0, 2000.0, 3000.0, 5000.0, 7000.0, 10_000.0, 100_000.0] {
+            match build_crown(o, 1.0, 0.05, r_top) {
+                Ok(body) => {
+                    let report = body.check(CheckLevel::All).unwrap();
+                    if report.is_valid() {
+                        let got = volume(&body);
+                        if !got.is_finite() || rel(got, origin_vol) > 1e-6 {
+                            failures.push(format!(
+                                "o={o} r_top={r_top}: vol={got:.12} vs origin={origin_vol:.12}"
+                            ));
+                        }
+                    } else {
+                        failures.push(format!("o={o} r_top={r_top}: invalid: {}", report.text));
+                    }
+                }
+                Err(e) => failures.push(format!("o={o} r_top={r_top}: refused: {e:?}")),
+            }
+        }
+    }
+
+    // 100x scaled part at the origin and far from it agrees with 10^6 * small origin volume.
+    let small_origin_vol = volume(&build_crown(0.0, 1.0, 0.05, 0.051).unwrap());
+    for &o in &[0.0, 100_000.0] {
+        let big =
+            build_crown(o, 100.0, 5.0, 5.1).unwrap_or_else(|e| panic!("100x o={o} failed: {e:?}"));
+        assert!(big.check(CheckLevel::All).unwrap().is_valid());
+        let got = volume(&big);
+        assert!(
+            rel(got, small_origin_vol * 1e6) < 1e-6,
+            "100x o={o}: vol={got} vs {}",
+            small_origin_vol * 1e6
+        );
+    }
+
+    // Genuinely oversize round (r_top = 0.2, wider than the 0.4 block) stays refused everywhere.
+    for &o in &[0.0, 100_000.0] {
+        assert!(
+            matches!(build_crown(o, 1.0, 0.05, 0.2), Err(Error::TooLarge { .. })),
+            "o={o} r_top=0.2 should be refused as TooLarge"
+        );
+    }
+
+    assert!(
+        failures.is_empty(),
+        "#33211 failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// The volume a mitred chain of rounds (or with `chamfer`, chamfers) of size `r` takes off the
+/// top of an `l` cube (z 0..l) whose front-right upright edge is cut by a vertical face `c` back
+/// along both sides, the chain the top's front, cut and right edges. Each blended edge has a
+/// vertical face square to the top, so the part at height `l - r + u` is the top's outline
+/// moved in by `d(u)` square to each picked side (`r - sqrt(r^2 - u^2)` for the round, `u` for
+/// the chamfer): `l - d` by `l - d` less the corner the cut takes, a right isosceles triangle
+/// with legs `c - k d` (`k = 2 - sqrt 2`) while that is positive. The cut's side swallows when
+/// `d` reaches `c / k`, past which the front and right sides meet. What is taken is the
+/// integral over `u` of the top's area less that area: `(2 l - c k) d + (k^2 / 2 - 1) d^2`
+/// below the swallow and `2 l d - d^2 - c^2 / 2` past it, each term integrated in closed form.
+/// A definite integral over `[a, b]`, as [`mitred_chain_taken`]'s pieces.
+type Integral<'a> = Box<dyn Fn(f64, f64) -> f64 + 'a>;
+
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn mitred_chain_taken(l: f64, c: f64, r: f64, chamfer: bool) -> f64 {
+    let k = 2.0 - 2.0_f64.sqrt();
+    let swallow = c / k;
+    // the antiderivative of sqrt(r^2 - u^2)
+    let s = |u: f64| 0.5 * (u * (r * r - u * u).max(0.0).sqrt() + r * r * (u / r).min(1.0).asin());
+    let (u_star, i1, i2): (f64, Integral<'_>, Integral<'_>) = if chamfer {
+        (
+            swallow.min(r),
+            Box::new(|a: f64, b: f64| 0.5 * (b * b - a * a)),
+            Box::new(|a: f64, b: f64| (b * b * b - a * a * a) / 3.0),
+        )
+    } else {
+        (
+            if swallow >= r {
+                r
+            } else {
+                (r * r - (r - swallow) * (r - swallow)).sqrt()
+            },
+            Box::new(move |a: f64, b: f64| r * (b - a) - (s(b) - s(a))),
+            Box::new(move |a: f64, b: f64| {
+                2.0 * r * r * (b - a) - 2.0 * r * (s(b) - s(a)) - (b * b * b - a * a * a) / 3.0
+            }),
+        )
+    };
+    (2.0 * l - c * k) * i1(0.0, u_star)
+        + (k * k / 2.0 - 1.0) * i2(0.0, u_star)
+        + 2.0 * l * i1(u_star, r)
+        - i2(u_star, r)
+        - 0.5 * c * c * (r - u_star)
+}
+
+/// A 20 cube's top front, cut and right edges blended `r`, its front-right upright edge cut `c`
+/// back along both sides by a vertical face. The vertical faces under every picked edge make the
+/// mitred result the top's outline moved in ([`mitred_chain_taken`]). Where the blend is wider
+/// than the cut allows (`c < (2 - sqrt 2) r`: on the top, the cut's band crossed whole by the
+/// front's and right's), the cut's band is swallowed: the front and right blends meet each other
+/// in a crease above the cut's, which ends in a three-sided face under the point where all three
+/// meet. Each was refused before (`BandsOverlap` for the round, `NoRoom` for the chamfer); a cut
+/// wide enough to keep its band (`c = 2`) is the executives' mitre, the same closed form.
+///
+/// Both have 10 faces (the 7 of the cut cube and a face per blend), 22 edges and 14 vertices: of
+/// the 15 edges the 3 picked go, and each end round adds its two rails and its end on the side
+/// face (6), the cut's round its rail on the cut (1), and the creases 3 (swallowed: front with
+/// right from the top to the meeting point, each with the cut's down to the cut's uprights) or
+/// the cut's top rail and 2 creases (kept); of the 10 vertices the 4 on the chain go, and the
+/// rails' ends at the side faces (4), the cut's uprights' new tops (2) and 2 more (the top's
+/// meeting point and the three blends' when swallowed, the cut's top rail's ends when kept) come.
+#[test]
+fn a_short_edge_between_two_mitred_blends_is_swallowed_by_their_bands() {
+    all_fixes();
+    let l = 20.0;
+    for (c, r, chamfer) in [
+        (0.2, 1.0, false),
+        (0.2, 1.0, true),
+        (0.5, 2.0, false),
+        (0.5, 2.0, true),
+        (2.0, 1.0, false),
+        (2.0, 1.0, true),
+    ] {
+        let b = prism(&[(0.0, 0.0), (l - c, 0.0), (l, c), (l, l), (0.0, l)], l);
+        let edges = [
+            edge_at(&b, [0.5 * l, 0.0, l]),
+            edge_at(&b, [l - 0.5 * c, 0.5 * c, l]),
+            edge_at(&b, [l, 0.5 * l, l]),
+        ];
+        let kind = if chamfer {
+            Blend::Chamfer
+        } else {
+            Blend::Round
+        };
+        let label = format!("{kind:?} {r} on a cut of {c}");
+        blend(&b, kind, &edges, &[r; 3], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{label}: {report}");
+        assert_eq!(b.counts().unwrap(), [10, 22, 14], "{label}");
+        let want = l * l * l - 0.5 * c * c * l - mitred_chain_taken(l, c, r, chamfer);
+        let got = b.volume(1e-12).unwrap();
+        assert!(
+            (got - want).abs() < 1e-9 * want,
+            "{label}: volume {got} vs {want}"
+        );
+    }
+}
+
+/// The swallowed chain of [`a_short_edge_between_two_mitred_blends_is_swallowed_by_their_bands`]
+/// asked with swept turns is not the mitre: the prisms cut together are what a mitre takes off,
+/// so rounds asked to sweep through their turns are the executives' to build or refuse, as on
+/// main. Whatever they give, it is not the mitre's volume.
+#[test]
+fn a_swallowed_chain_asked_with_swept_turns_is_not_built_as_the_mitre() {
+    all_fixes();
+    let l = 20.0;
+    let (c, r) = (0.2, 1.0);
+    let b = prism(&[(0.0, 0.0), (l - c, 0.0), (l, c), (l, l), (0.0, l)], l);
+    let edges = [
+        edge_at(&b, [0.5 * l, 0.0, l]),
+        edge_at(&b, [l - 0.5 * c, 0.5 * c, l]),
+        edge_at(&b, [l, 0.5 * l, l]),
+    ];
+    let options = BlendOptions {
+        turn: Turn::Swept,
+        ..BlendOptions::default()
+    };
+    let mitre = l * l * l - 0.5 * c * c * l - mitred_chain_taken(l, c, r, false);
+    if blend_with(
+        &b,
+        Blend::Round,
+        &edges,
+        &[r; 3],
+        &[],
+        Corners::Filled,
+        options,
+    )
+    .is_ok()
+    {
+        let got = b.volume(1e-12).unwrap();
+        assert!(
+            (got - mitre).abs() > 1e-6 * mitre,
+            "swept turns built the mitre: {got}"
+        );
+    }
+}
+
+/// The cross-section a round of radius `r` takes off the top edge of a step `h` high (`h < r`)
+/// standing on a floor, the step's top and side square to each other and the floor parallel to
+/// the top. With `s = sqrt(r^2 - (r - h)^2)`, `S(u) = (u sqrt(r^2 - u^2) + r^2 asin(u / r)) / 2`
+/// the area under a circle of radius r, and `u` along the top from where the round leaves it:
+///
+/// - keeping the step's foot, the round's centre `r` under the top and `r` from the foot, so it
+///   leaves the top `s` back from the edge and meets the side at the foot: it takes the top's
+///   corner over the arc, `int_0^s (r - sqrt(r^2 - u^2)) du = r s - S(s)`;
+/// - rolled past the foot, the round tangent to the top and the side carried on, its centre `r`
+///   from each, trimmed at the floor's plane `s` along from where it leaves the top (where the
+///   arc has dropped `h`): the same `r s - S(s)` above the arc up to there, and the strip
+///   `(r - s) h` from there to the side, between the floor's plane and the top.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn step_round_taken(r: f64, h: f64, keep: bool) -> f64 {
+    let s = (r * r - (r - h) * (r - h)).sqrt();
+    let area = |u: f64| 0.5 * (u * (r * r - u * u).sqrt() + r * r * (u / r).asin());
+    let corner = r * s - area(s);
+    if keep {
+        corner
+    } else {
+        corner + (r - s) * h
+    }
+}
+
+/// A round of a low step's top edge wider than the step is high: refused before as running off
+/// the step's side into the material. It is built as a round asked wider than its wall is: by
+/// default it keeps the step's foot, the ball touching the foot and tangent to the top; rolled
+/// past (`EdgeOverflow::RollPast`) it is tangent to the side carried on and trimmed by the floor
+/// carried on under the step. Either way the side face is swallowed: the round replaces it (8
+/// faces, as before), its rail on the top replaces the edge, and it meets the floor along the
+/// foot (kept) or along its crease with the floor, the floor running on to it (18 edges, 12
+/// vertices, as before). The volume taken is [`step_round_taken`] along the step's 20.
+#[test]
+fn a_round_wider_than_a_low_step_keeps_its_foot_or_rolls_past_it_onto_the_floor() {
+    all_fixes();
+    for (h, r) in [(0.2, 1.0), (0.5, 2.0), (1.0, 1.5)] {
+        for overflow in [EdgeOverflow::KeepEdges, EdgeOverflow::RollPast] {
+            // the section in xy (x across the step, y up), extruded 20 along z
+            let b = prism(
+                &[
+                    (0.0, 0.0),
+                    (20.0, 0.0),
+                    (20.0, 10.0),
+                    (10.0, 10.0),
+                    (10.0, 10.0 + h),
+                    (0.0, 10.0 + h),
+                ],
+                20.0,
+            );
+            let before = b.volume(1e-12).unwrap();
+            let e = edge_at(&b, [10.0, 10.0 + h, 10.0]);
+            let label = format!("h {h} r {r} {overflow:?}");
+            let options = BlendOptions {
+                edge_overflow: overflow,
+                ..BlendOptions::default()
+            };
+            blend_with(&b, Blend::Round, &[e], &[r], &[], Corners::Filled, options)
+                .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{label}: {report}");
+            assert_eq!(b.counts().unwrap(), [8, 18, 12], "{label}");
+            let keep = overflow == EdgeOverflow::KeepEdges;
+            let want = before - 20.0 * step_round_taken(r, h, keep);
+            let got = b.volume(1e-12).unwrap();
+            assert!(
+                (got - want).abs() < 1e-9 * want,
+                "{label}: volume {got} vs {want}"
+            );
+        }
+    }
 }

@@ -32,6 +32,7 @@ mod boundary;
 mod boundary_network;
 mod bridge;
 pub mod build;
+pub mod carried_section;
 pub mod checks;
 /// solidcore's fillets and chamfers, made by solidcore: the router's (`crates/kernel`) ask a
 /// registered kernel first.
@@ -52,6 +53,7 @@ pub use build::{
     loft, loft_end_frames, loft_regions, loft_regions_joined, loft_regions_shaped, loft_with_rails, loft_with_rails_joined, loft_with_rails_shaped,
     sweep, sweep_whole_sides, sweep_with,
 };
+pub use carried_section::{PathEnd, sweep_smooth};
 pub use helix::{loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, sweep_helix, sweep_helix_radial};
 /// solidcore's shells, thickened sheets and face moves, made by solidcore: the router's
 /// (`crates/kernel`) ask a registered kernel first.
@@ -435,6 +437,7 @@ pub use distance::edges_closest;
 pub use distance::faces_closest;
 pub use distance::interiors_disjoint;
 pub use distance::overlap_witness;
+pub use distance::penetration_at;
 pub use distance::point_closest;
 pub use distance::segment_closest;
 pub use dome::dome;
@@ -486,7 +489,9 @@ pub use fill::patch_edges_with;
 pub use held::RecordReadSite;
 pub use held::RecordReads;
 pub use held::record_reads;
+pub use helix::HELIX_CURVE_MAX_TURNS;
 pub use helix::MAX_HELIX_TURNS;
+pub use helix::helix_curve;
 pub use helix::require_unfolded_screw_section;
 pub use helix::sweep_helix_mesh;
 pub use iges_in::MAX_IGES_BYTES;
@@ -540,6 +545,7 @@ pub use native::encode_native_body;
 pub use native::native_preview_mesh;
 pub use native::shared_brep_record;
 pub use native::smlib_body;
+pub use native::{EncodedIdentity, encoded_identity};
 pub use native::{RestoreHeld, decode_native_body, decode_native_body_with};
 pub use offset::with_same_surface;
 pub use offset_curve::FaceOffset;
@@ -572,6 +578,7 @@ pub use point_path::curve_path;
 pub use point_path::edge_line;
 pub use point_path::edge_path;
 pub use point_path::face_section_along;
+pub use point_path::path_segs;
 pub use point_path::piece_points;
 pub use point_path::piece_spans;
 pub use point_path::point_path_points;
@@ -656,6 +663,8 @@ pub use solidcraft_smlib::write_kernel_profiles;
 
 pub use kernel_case::traced_case;
 pub use rigor::with_rigor;
+pub use solidcraft_kernel_api::OffsetCorners;
+pub use solidcraft_kernel_api::OffsetKeptApart;
 /// [`solidcraft_smlib::profiled`]: each solidcore-ops call's kernel profile, scoped per call
 /// (feature `solidcore-profile`).
 #[cfg(feature = "solidcore-profile")]
@@ -758,6 +767,7 @@ pub use surface_extend::ExtendLimit;
 pub use surface_extend::ExtendMode;
 pub use surface_extend::ExtendOptions;
 pub use surface_extend::LAW_ANGLE_LIMIT;
+pub use surface_extend::TANGENT_FOLLOWS_THE_SURFACE;
 pub use surface_extend::extend_surface;
 pub use surface_extend::extend_surface_growing_target;
 pub use surface_extend::extend_surface_noted;
@@ -796,7 +806,7 @@ pub use surface_kind::sweep_face_count;
 pub use surface_kind::turns_about;
 pub use surface_kind::walls_draft_to;
 pub use surface_kind::weld_section_ends;
-pub use surface_offset::offset_surface;
+pub use surface_offset::{offset_surface, offset_surface_with};
 pub use surface_replace::replace_matched_face;
 pub use surface_ruled::Ruled;
 pub use surface_ruled::RuledCorners;
