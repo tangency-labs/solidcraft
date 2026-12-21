@@ -938,8 +938,8 @@ per pattern with the commands it covers listed under it, and the approval record
 expanded names, so a plugin gets exactly what the person saw. A command added to the namespace by a
 later app version is not covered until the plugin is reinstalled or updated and the review shows
 it. Patterns don't widen anything else: command-group permissions (files, designs, settings, other
-plugins) are still asked for separately, and a read entry still reaches only reads. A bare `*`,
-a pattern deeper than one segment's prefix, or one that matches nothing is refused. The cap of 128
+plugins) are still asked for separately, and a read entry still reaches only reads. A bare `*`, a `*` anywhere but after the last dot,
+or a pattern that matches nothing is refused. The cap of 128
 counts items as written, not expanded names.
 
 ### Open work this leans on
