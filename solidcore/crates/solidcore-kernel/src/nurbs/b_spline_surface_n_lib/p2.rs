@@ -1710,7 +1710,7 @@ impl BSplineSurface {
         let orig_pnt = out[0][0];
         let orig_du = out[1][0];
         let orig_dv = out[0][1];
-        let deriv_lim = Self::deriv_limit(orig_pnt);
+        let deriv_lim = surface_derivative_limit(orig_pnt);
         if orig_du.length() >= deriv_lim && orig_dv.length() >= deriv_lim {
             return Ok(());
         }
@@ -1904,13 +1904,6 @@ impl BSplineSurface {
             Err(_) if !written.is_empty() => Ok(Some(written)),
             Err(e) => Err(e),
         }
-    }
-
-    /// Thin wrapper around the existing `derivative_limit` helper so the layer-4 file keeps
-    /// a single reference to layer-5 `surface::surface::p2`.
-    #[inline]
-    fn deriv_limit(p: Point3) -> f64 {
-        crate::surface::surface::p2::derivative_limit(p)
     }
 
     /// `Evaluate` with its internal `bDoZeroSampling` argument.
