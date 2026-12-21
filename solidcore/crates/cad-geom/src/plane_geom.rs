@@ -240,7 +240,8 @@ pub fn flush_gap(
 /// them reaches both sides of the plane or has a corner on it, else the height of the nearest
 /// corner. Pieces on opposite sides that never meet the plane are not a crossing. Returns the
 /// distance, the point on the plane and the point on the shape (the two are one where a triangle
-/// crosses). `None` for no triangles or a corner that isn't finite.
+/// crosses). `None` for no triangles, a corner that isn't finite, or a point on the plane that
+/// isn't (corners near the largest double).
 pub fn gap_to_plane(
     point: Vec3,
     normal: Vec3,
@@ -267,9 +268,10 @@ pub fn gap_to_plane(
     }
     let (h, v) = nearest?;
     if let Some(x) = crossing {
-        return Some((0.0, x, x));
+        return x.is_finite().then_some((0.0, x, x));
     }
-    Some((h.abs(), v - normal * h, v))
+    let on_plane = v - normal * h;
+    on_plane.is_finite().then_some((h.abs(), on_plane, v))
 }
 
 /// Whether two cutting planes, each a point on it and its unit normal, are one cut as stored: the
@@ -284,8 +286,9 @@ pub fn same_cut(a: (Vec3, Vec3), b: (Vec3, Vec3)) -> bool {
 
 /// The point of a shape given as points (its corners, or samples along it) farthest from a plane
 /// that runs on for ever (through `point`, facing the unit `normal`), on either side. Returns the
-/// distance, the point on the plane and the point on the shape. `None` for no points or one that
-/// isn't finite.
+/// distance, the point on the plane and the point on the shape. `None` for no points, one that
+/// isn't finite, or a point on the plane that isn't (a finite distance from a point near the
+/// largest double can still put it past that double).
 pub fn farthest_from_plane(
     point: Vec3,
     normal: Vec3,
@@ -301,7 +304,9 @@ pub fn farthest_from_plane(
             farthest = Some((h, v));
         }
     }
-    farthest.map(|(h, v)| (h.abs(), v - normal * h, v))
+    let (h, v) = farthest?;
+    let on_plane = v - normal * h;
+    on_plane.is_finite().then_some((h.abs(), on_plane, v))
 }
 
 /// [`farthest_from_plane`] of a surface inside the box `min`..`max` that reaches from level `low`
@@ -737,6 +742,14 @@ mod gap_to_plane_tests {
         assert!(
             farthest_from_plane(Vec3::ZERO, Vec3::Z, [Vec3::new(0.0, 0.0, f64::NAN)]).is_none()
         );
+        // A finite height from a point near the largest double whose point on the plane is past
+        // it (#35917): y is M + 0.447 M * 0.447.
+        let m = f64::MAX;
+        let tilted = Vec3::new(1.0, -0.5, 0.0).normalized().expect("unit");
+        let far = Vec3::new(m, m, 0.0);
+        assert!((far - Vec3::ZERO).dot(tilted).is_finite());
+        assert!(farthest_from_plane(Vec3::ZERO, tilted, [far]).is_none());
+        assert!(gap_to_plane(Vec3::ZERO, tilted, [[far, far, far]]).is_none());
         // A ball of radius 5 about (0, 0, -20), and one farther off than the search's step.
         for (centre, want) in [
             (Vec3::new(0.0, 0.0, -20.0), 25.0),
