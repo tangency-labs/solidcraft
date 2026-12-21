@@ -1,0 +1,75 @@
+{
+ "case": "box-one-vertical-edge-r5",
+ "family": "fillets",
+ "what": "one 20 long vertical edge of a 40 x 30 x 20 box rounded, radius 5",
+ "derivation": [
+  "V = 24000 - (1 - pi/4) r^2 L = 23892.699082",
+  "A = 5200 - 2 r L + (pi/2) r L - 2 (1 - pi/4) r^2 = 5146.349541",
+  "F = 7, E = 15, V = 10"
+ ],
+ "cross_check": "Euler-Poincare: V - E + F - R = 10 - 15 + 7 - 0 = 2 = 2 (S - G) = 2 (1 - 0)",
+ "calls": [
+  {
+   "op": "make_box",
+   "inputs": [],
+   "params": {
+    "origin": [
+     0,
+     0,
+     0
+    ],
+    "size": [
+     40,
+     30,
+     20
+    ]
+   },
+   "outputs": [
+    "a"
+   ]
+  },
+  {
+   "op": "blend_dropping",
+   "inputs": [
+    "a"
+   ],
+   "params": {
+    "kind": "round",
+    "sizes": [
+     5.0
+    ],
+    "turn": "mitre",
+    "edges": {
+     "through": [
+      [
+       0.0,
+       0.0,
+       10.0
+      ]
+     ]
+    }
+   },
+   "outputs": [
+    "b"
+   ]
+  }
+ ],
+ "result": [
+  {
+   "made": "b"
+  }
+ ],
+ "expected": {
+  "body_count": 1,
+  "volume_mm3": 23892.699082,
+  "area_mm2": 5146.349541,
+  "faces": 7,
+  "edges": 15,
+  "vertices": 10,
+  "genus": 0,
+  "source": "analytic",
+  "tolerance": {
+   "rel": 0.0001
+  }
+ }
+}

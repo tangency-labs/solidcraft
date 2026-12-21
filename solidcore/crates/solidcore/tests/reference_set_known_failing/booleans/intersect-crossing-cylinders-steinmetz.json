@@ -1,0 +1,14 @@
+{
+ "why": "faces 5, edges 7, vertices 4 where the minimal layout of the Steinmetz solid has 4, 4 and 2: one cylinder's piece is split in two (volume, area, validity and Euler-Poincare are met)",
+ "distance": {
+  "area": 0.0,
+  "body_count": 0.0,
+  "built": 0.0,
+  "edges": 3.0,
+  "euler": 0.0,
+  "faces": 1.0,
+  "valid": 0.0,
+  "vertices": 2.0,
+  "volume": 0.0
+ }
+}

@@ -1,0 +1,10 @@
+{
+ "why": "area off by 1.07e-8 relative against the case's 1e-8: the case's tolerance is the area integrator's own accuracy floor (Body::area clamps its relative accuracy to 1e-8); volume, counts and validity are met",
+ "distance": {
+  "area": 1.0681481456656154e-08,
+  "body_count": 0.0,
+  "built": 0.0,
+  "valid": 0.0,
+  "volume": 0.0
+ }
+}

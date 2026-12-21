@@ -1,0 +1,97 @@
+{
+ "case": "triangle-on-axis-full-turn",
+ "family": "revolves",
+ "what": "a right triangle on the axis revolved a full turn: a cone",
+ "derivation": [
+  "Pappus: V = 2 pi (r / 3)(r h / 2) = pi r^2 h / 3 = 1570.796327",
+  "A = pi r^2 + pi r s, s = sqrt(325): 880.517935",
+  "F = 1 disc + 1 cone; E = 1 circle + 1 seam; V = the circle's + the apex",
+  "Topology as the B-rep writes it (solidcore docs/validity-and-tolerances.md section 6): a closed curve is one edge with one vertex, a face across its closed surface's seam carries one seam edge, a pole is a vertex; a plane has no seam."
+ ],
+ "cross_check": "Euler-Poincare: V - E + F - R = 2 - 2 + 2 - 0 = 2 = 2 (S - G) = 2 (1 - 0)",
+ "calls": [
+  {
+   "op": "revolve",
+   "inputs": [],
+   "params": {
+    "profile": [
+     {
+      "line": {
+       "start": [
+        0,
+        0.0,
+        0
+       ],
+       "end": [
+        10.0,
+        0.0,
+        0
+       ]
+      }
+     },
+     {
+      "line": {
+       "start": [
+        10.0,
+        0.0,
+        0
+       ],
+       "end": [
+        0,
+        0.0,
+        15.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "start": [
+        0,
+        0.0,
+        15.0
+       ],
+       "end": [
+        0,
+        0.0,
+        0
+       ]
+      }
+     }
+    ],
+    "origin": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "direction": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "angle": 6.283185307179586,
+    "cap": true
+   },
+   "outputs": [
+    "b1"
+   ]
+  }
+ ],
+ "result": [
+  {
+   "made": "b1"
+  }
+ ],
+ "expected": {
+  "body_count": 1,
+  "volume_mm3": 1570.796327,
+  "area_mm2": 880.517935,
+  "faces": 2,
+  "edges": 2,
+  "vertices": 2,
+  "genus": 0,
+  "source": "analytic",
+  "tolerance": {
+   "rel": 1e-06
+  }
+ }
+}

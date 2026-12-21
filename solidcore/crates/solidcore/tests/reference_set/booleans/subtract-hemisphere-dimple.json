@@ -1,0 +1,79 @@
+{
+ "case": "subtract-hemisphere-dimple",
+ "family": "booleans",
+ "what": "a sphere of radius 6 centred on the top face of a 40 x 30 x 20 box, subtracted: a hemispherical dimple",
+ "derivation": [
+  "V = 24000 - 2/3 pi 216 = 23547.610658",
+  "A = 5200 - pi 36 + 2 pi 36 = 5313.097336",
+  "F = 6 + the hemisphere; E = 12 + its rim circle + its seam (pole to rim); V = 8 + the rim's + the pole",
+  "Topology as the B-rep writes it (solidcore docs/validity-and-tolerances.md section 6): a closed curve is one edge with one vertex, a face across its closed surface's seam carries one seam edge, a pole is a vertex; a plane has no seam."
+ ],
+ "cross_check": "Euler-Poincare: V - E + F - R = 10 - 14 + 7 - 1 = 2 = 2 (S - G) = 2 (1 - 0)",
+ "calls": [
+  {
+   "op": "make_box",
+   "inputs": [],
+   "params": {
+    "origin": [
+     0,
+     0,
+     0
+    ],
+    "size": [
+     40,
+     30,
+     20
+    ]
+   },
+   "outputs": [
+    "a"
+   ]
+  },
+  {
+   "op": "make_sphere",
+   "inputs": [],
+   "params": {
+    "center": [
+     20.0,
+     15.0,
+     20.0
+    ],
+    "radius": 6.0
+   },
+   "outputs": [
+    "b"
+   ]
+  },
+  {
+   "op": "boolean",
+   "inputs": [
+    "a",
+    "b"
+   ],
+   "params": {
+    "op": "subtract"
+   },
+   "outputs": [
+    "c"
+   ]
+  }
+ ],
+ "result": [
+  {
+   "made": "c"
+  }
+ ],
+ "expected": {
+  "body_count": 1,
+  "volume_mm3": 23547.610658,
+  "area_mm2": 5313.097336,
+  "faces": 7,
+  "edges": 14,
+  "vertices": 10,
+  "genus": 0,
+  "source": "analytic",
+  "tolerance": {
+   "rel": 1e-06
+  }
+ }
+}
