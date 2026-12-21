@@ -15,6 +15,9 @@ use web_sys::{DedicatedWorkerGlobalScope, MessageEvent};
 /// Run as the compute worker when this wasm was started in a dedicated worker; false in a page.
 pub(crate) fn start() -> bool {
     let Ok(scope) = js_sys::global().dyn_into::<DedicatedWorkerGlobalScope>() else { return false };
+    // History commands evaluated ahead of the page keep one session here from request to request
+    // (`ahead_worker.rs` gives them a worker of their own).
+    let mut mirror = solidcraft_engine::browser_ahead::Mirror::default();
     let reply = scope.clone();
     let receive = Closure::<dyn FnMut(MessageEvent)>::new(move |event: MessageEvent| {
         let handled = (|| -> Result<Vec<u8>, String> {
@@ -25,6 +28,7 @@ pub(crate) fn start() -> bool {
                 Kind::Check => (Kind::Checked, BrowserCheck::run(input).map_err(|error| error.to_string())?),
                 Kind::Preview => (Kind::Previewed, BrowserPreview::run(input)?),
                 Kind::Transform => (Kind::Transformed, BrowserTransform::run(input).map_err(|error| error.to_string())?),
+                Kind::Ahead => (Kind::Aheaded, mirror.answer(input).map_err(|error| error.to_string())?),
                 _ => return Err("unexpected Form CAD worker request".into()),
             };
             frame(kind, id, &response).map_err(str::to_owned)
