@@ -30517,7 +30517,10 @@ fn replay_planned(
                             // The model before the hole is where the hole was drawn: carry the spot back
                             // there past the Moves since, and the start found there forward again.
                             let (spot, dir) = match &moved_since {
-                                Some((_, back)) => (crate::apply_point(back, moved_spot), crate::apply_vector(back, d).normalized().unwrap_or(d)),
+                                Some((_, back)) => (
+                                    crate::apply_point(back, moved_spot),
+                                    kernel::affine::directed_unit(crate::apply_vector(back, d).into()).map_or(d, Vec3::from),
+                                ),
                                 None => (moved_spot, d),
                             };
                             inputs
