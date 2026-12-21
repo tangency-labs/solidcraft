@@ -178,13 +178,13 @@ fn a_corner_whose_other_edge_is_gone_asks_again() {
 /// found as the same edge of the part as on the first copy (#31387).
 #[test]
 fn an_edge_on_the_second_copy_of_an_assembly_is_found() {
-    // Frame (grounded, and its copy too, so the joint moves the Plate, not the picked Post) holds
-    // Post and is copied 300 along y; Plate is a part of the root. The Post's edge is picked on
-    // the copy at `dy`.
+    // Frame holds Post and is copied 300 along y; Plate is a part of the root. Frame, its copy and
+    // Post are grounded, so the joint moves the Plate, not the picked Post. The Post's edge is
+    // picked on the copy at `dy`.
     let joined = |dy: f64| {
         let mut s = Session::default();
         let frame = run(&mut s, "component.create", json!({"name": "Frame", "grounded": true}))["component"].as_u64().unwrap();
-        let post = run(&mut s, "component.create", json!({"name": "Post", "grounded": false}))["component"].as_u64().unwrap();
+        let post = run(&mut s, "component.create", json!({"name": "Post", "grounded": true}))["component"].as_u64().unwrap();
         run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 50, "corner": [100, 0, 0]}));
         let post_occ = s.doc.occurrence_of(post).unwrap().id;
         run(&mut s, "component.activate", json!({"component": "root"}));
