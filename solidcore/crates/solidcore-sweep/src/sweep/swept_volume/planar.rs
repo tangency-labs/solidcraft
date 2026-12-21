@@ -141,11 +141,16 @@ impl Flat<'_> {
 /// The curve `f` over `[t0, t1]` as cubic Hermite pieces through its exact points, their
 /// tangents by central differences, each halved until it lies within `tolerance` of `f` at its
 /// middle and quarters (at the same parameter). The pieces and the largest distance measured.
+///
+/// The differences' step is a fixed fraction of the whole interval, not of each piece: a
+/// tangent's rounding (an envelope's point is a ratio of two Jacobians, good to some 1e-13)
+/// over a step that shrank with the piece would stay as large in the piece's length, so
+/// halving would never bring it within `tolerance`.
 fn fitted(f: &impl Fn(f64) -> P2, t0: f64, t1: f64, tolerance: f64) -> Option<(Vec<Seg>, f64)> {
     // central differences inside the curve's interval; one-sided (second order) at its ends,
     // where the curve may not run on
-    let derivative = |t: f64, span: f64| -> P2 {
-        let h = 1e-6 * span;
+    let h = 1e-6 * (t1 - t0);
+    let derivative = |t: f64| -> P2 {
         let d = |p: P2, q: P2, r: P2, k: f64| {
             [
                 (p[0] - q[0] * 4.0 + r[0] * 3.0) * k,
@@ -178,7 +183,7 @@ fn fitted(f: &impl Fn(f64) -> P2, t0: f64, t1: f64, tolerance: f64) -> Option<(V
     while let Some((a, b, depth)) = todo.pop() {
         let span = b - a;
         let (p0, p3) = (f(a), f(b));
-        let (d0, d3) = (derivative(a, span), derivative(b, span));
+        let (d0, d3) = (derivative(a), derivative(b));
         let bez = [
             p0,
             [p0[0] + d0[0] * span / 3.0, p0[1] + d0[1] * span / 3.0],
