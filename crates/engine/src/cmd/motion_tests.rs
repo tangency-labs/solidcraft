@@ -6427,6 +6427,29 @@ fn a_cable_body_builds_at_a_pose_between_poses_that_build() {
     }
 }
 
+/// A design is put back in place only when it is the one the last position of a drive was placed
+/// in and nothing else holds it. A design made right after that one was let go, which an
+/// allocator would put where the one let go was, is not taken for it.
+#[test]
+fn a_design_at_the_address_of_one_let_go_is_not_put_back_in_place() {
+    use solidcraft_doc::Document;
+    use std::sync::Arc;
+    let placed_in = super::PlacedIn::default();
+    let mut last = Arc::new(Document::new("last"));
+    placed_in.placed(&last);
+    assert!(placed_in.again(&mut last), "the design the last position was placed in");
+    assert!(!placed_in.again(&mut last), "asked once for each position placed");
+    placed_in.placed(&last);
+    let mut shared = last.clone();
+    assert!(!placed_in.again(&mut shared), "another holds it too");
+    drop(shared);
+    placed_in.placed(&last);
+    let next = Document::new("next");
+    drop(last);
+    let mut next = Arc::new(next);
+    assert!(!placed_in.again(&mut next), "a design made after the one let go");
+}
+
 /// #30145 review: `model_threads` exports a scratch copy of the design, and a scratch copy drops
 /// the frame a previewed study shows for an ordinary joint (`Session::drag_preview`); the copy is
 /// given that frame's moves, so the file with `model_threads` is the plain export's, with the lid
