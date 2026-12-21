@@ -221,6 +221,7 @@ pub(super) fn load(key: &LinkReadKey, bytes: u64, step: u64, faces: u64, meshes:
         metadata: payload.metadata,
         meshes: payload.meshes,
         body_names: payload.body_names,
+        images: None,
     })
 }
 
