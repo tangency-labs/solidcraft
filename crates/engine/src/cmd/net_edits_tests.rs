@@ -159,15 +159,20 @@ fn a_dense_loft_with_an_edit_face_saved_by_0_69_0_opens_as_saved_and_a_new_loft_
     fn loft(f: &&mut Value) -> bool {
         f["type"] == json!("surface_loft")
     }
+    // The face's net as [across, along]: the edited face may number its directions either way.
+    let net = |s: &mut Session, at: [f64; 3]| {
+        let (u, v) = count(s, "Wave", at);
+        [u.min(v), u.max(v)]
+    };
     let y = 3.0 * cad_geom::det::sin(2.0 * std::f64::consts::PI * 50.0 / 19.0);
     let mid = [50.0, y, 10.0];
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/dense-wave-loft-edit-face-0.69.0.sc");
     let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut opened, "doc.open", json!({"path": path}));
-    assert_eq!(count(&mut opened, "Wave", mid), (2, 129), "shown as 0.69.0 saved it");
+    assert_eq!(net(&mut opened, mid), [2, 129], "shown as 0.69.0 saved it");
     let said = opened.settle_recheck(true).join(" ");
     assert!(!said.contains("came out differently"), "{said}");
-    assert_eq!(count(&mut opened, "Wave", mid), (2, 129), "built here as 0.69.0 built it");
+    assert_eq!(net(&mut opened, mid), [2, 129], "built here as 0.69.0 built it");
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "every feature builds, the Edit Face included");
     let mut saved: Value = serde_json::from_str(&opened.doc.to_json()).unwrap();
     let features = saved["features"].as_array_mut().unwrap();
@@ -181,7 +186,7 @@ fn a_dense_loft_with_an_edit_face_saved_by_0_69_0_opens_as_saved_and_a_new_loft_
 
     let mut fresh = Session::default();
     dense_loft(&mut fresh);
-    assert_eq!(count(&mut fresh, "Wave", mid), (2, 112), "a new loft");
+    assert_eq!(net(&mut fresh, mid), [2, 112], "a new loft");
     assert!(!fresh.doc.to_json().contains("union_knots"), "a new loft saves no mark");
 }
 
