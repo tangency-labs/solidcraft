@@ -64,7 +64,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         println!("i18n: catalog coverage only; command labels are checked where solidcraft-cli is built (--cli)");
         return run_with_registry(root, args, || Ok(Vec::new()));
     }
-    run_with_registry(root, args, || registry(cli.as_deref()))
+    run_with_registry(root, args, || crate::features::registry(cli.as_deref()))
 }
 
 /// Resolve the command registry before reporting success or writing any catalog.
@@ -202,26 +202,6 @@ fn labels_needing_translation(known: &[&str], commands: Vec<Value>) -> BTreeMap<
         }
     }
     out
-}
-
-fn registry(cli: Option<&str>) -> Result<Vec<Value>, String> {
-    let mut command = match cli {
-        Some(path) => {
-            let mut c = std::process::Command::new(path);
-            c.arg("commands");
-            c
-        }
-        None => {
-            let mut c = crate::cargo();
-            c.args(["run", "-q", "--profile", "ci", "-p", "solidcraft-cli", "--", "commands"]);
-            c
-        }
-    };
-    let out = command.output().map_err(|e| format!("solidcraft-cli: {e}"))?;
-    if !out.status.success() {
-        return Err(format!("solidcraft-cli commands failed:\n{}", String::from_utf8_lossy(&out.stderr)));
-    }
-    serde_json::from_slice(&out.stdout).map_err(|e| format!("commands JSON: {e}"))
 }
 
 /// Write one `cmd.<command id>` entry per still-untranslated label into the English catalog and

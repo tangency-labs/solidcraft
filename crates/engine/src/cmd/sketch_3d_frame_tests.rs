@@ -70,6 +70,85 @@ fn wire_frame_second_occurrence_world_inputs_move_and_reopen() {
 }
 
 #[test]
+fn spatial_move_copy_uses_world_axes_in_a_rotated_occurrence_and_preserves_legacy_world_wires() {
+    let (mut s, _, _, second) = second_frame();
+    let sketch = s.active_sketch.unwrap();
+    let line = run(&mut s, "sketch.line3d", json!({"points":[[17,32,45],[17,32,55]]}))["curves"][0].as_str().unwrap().to_owned();
+    run(&mut s, "occurrence.move", json!({"occurrence":second,"translate":[5,0,0],"capture":false}));
+    run(
+        &mut s,
+        "sketch.move",
+        json!({
+            "entities":[line],"spatial":{"rotation":[90,0,0],"center":[22,32,45],"translate":[2,3,4]}
+        }),
+    );
+    let local = &s.doc.sketch(sketch).unwrap().wires[0];
+    assert_eq!(local.space, WireSpace::Component);
+    near(local.fit[0], Vec3::new(5.0, 1.0, 9.0));
+    near(local.fit[1], Vec3::new(-5.0, 1.0, 9.0));
+    let state = s.world_state().unwrap();
+    let world = &state.sketch(sketch).unwrap().sketch.wires[0];
+    near(world.fit[0], Vec3::new(24.0, 35.0, 49.0));
+    near(world.fit[1], Vec3::new(24.0, 25.0, 49.0));
+    let legacy = s.doc_mut().sketch_mut(sketch).unwrap().add_drawn_wire(&[Vec3::new(1.0, 2.0, 3.0)]).unwrap();
+    run(&mut s, "sketch.move", json!({"entities":[legacy],"spatial":{"rotation":[0,0,90],"translate":[1,2,3]}}));
+    let wire = s.doc.sketch(sketch).unwrap().wires.iter().find(|wire| wire.id == legacy).unwrap();
+    assert_eq!(wire.space, WireSpace::World);
+    near(wire.fit[0], Vec3::new(-1.0, 3.0, 6.0));
+    let originals = s.doc.sketch(sketch).unwrap().wires.clone();
+    let copied = run(&mut s, "sketch.move", json!({"entities":[line,legacy],"copy":true,"spatial":{"translate":[1,0,0]}}));
+    let copies = copied["curves"].as_array().unwrap();
+    assert_eq!(copies.len(), 2);
+    let sk = s.doc.sketch(sketch).unwrap();
+    for original in &originals {
+        assert_eq!(&sk.wires[sk.wire_index(&original.id).unwrap()], original);
+    }
+    let local_copy = &sk.wires[sk.wire_index(copies[0].as_str().unwrap()).unwrap()];
+    assert_eq!(local_copy.space, WireSpace::Component);
+    near(local_copy.fit[0], Vec3::new(5.0, 0.0, 9.0));
+    let world_copy = &sk.wires[sk.wire_index(copies[1].as_str().unwrap()).unwrap()];
+    assert_eq!(world_copy.space, WireSpace::World);
+    near(world_copy.fit[0], Vec3::new(0.0, 3.0, 6.0));
+    let state = s.world_state().unwrap();
+    near(state.sketch(sketch).unwrap().sketch.wires.iter().find(|wire| wire.id == local_copy.id).unwrap().fit[0], Vec3::new(25.0, 35.0, 49.0));
+}
+
+#[test]
+fn spatial_drawn_point_moves_joined_ends_once_in_world_rotation_order() {
+    let (mut s, sketch) = plane_3d_sketch();
+    let created = run(&mut s, "sketch.line3d", json!({"points":[[0,0,5],[2,3,4],[5,5,6]]}));
+    let (a, b) = (created["curves"][0].as_str().unwrap(), created["curves"][1].as_str().unwrap());
+    let p = json!({"entities":[format!("{a}@1")],"spatial":{"center":[1,1,1],"rotation":[90,90,90],"translate":[10,20,30]}});
+    let before = s.doc.to_json();
+    let undo = s.undo.len();
+    let reply = run(&mut s, "sketch.move", p.clone());
+    assert_eq!(reply["curves"], json!([a]));
+    assert_eq!(reply["promoted"], json!([]));
+    assert_eq!(s.undo.len(), undo + 1);
+    let sk = s.doc.sketch(sketch).unwrap();
+    let fit = |id: &str| &sk.wires[sk.wire_index(id).unwrap()].fit;
+    near(fit(a)[0], Vec3::new(0.0, 0.0, 5.0));
+    // Relative [1,2,3] becomes [1,-3,2], then [2,-3,-1], then [3,2,-1].
+    near(fit(a)[1], Vec3::new(14.0, 23.0, 30.0));
+    near(fit(b)[0], Vec3::new(14.0, 23.0, 30.0));
+    near(fit(b)[1], Vec3::new(5.0, 5.0, 6.0));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), before);
+
+    let mut copy = p.clone();
+    copy["copy"] = json!(true);
+    let e = s.execute("sketch.move", &copy).unwrap_err().to_string();
+    assert!(e.contains("copying drawn 3D points"), "{e}");
+    assert_eq!(s.doc.to_json(), before);
+
+    run(&mut s, "sketch.constraint.fix", json!({"entity":format!("{b}.start")}));
+    let fixed = s.doc.to_json();
+    let e = s.execute("sketch.move", &p).unwrap_err().to_string();
+    assert!(e.contains("fixed"), "{e}");
+    assert_eq!(s.doc.to_json(), fixed);
+}
+
+#[test]
 fn wire_frame_pending_moves_other_owner_and_legacy_world_do_not_join() {
     let (mut s, _, _, second) = second_frame();
     let sketch = s.active_sketch.unwrap();
@@ -955,6 +1034,12 @@ fn a_motion_trace_curve_takes_no_constraints_and_counts_no_freedoms() {
     s.set_doc(doc);
     let e = s.execute("sketch.constraint.fix", &json!({"entity": format!("{t}.start")})).unwrap_err().to_string();
     assert!(e.contains("motion trace"), "{e}");
+    let before = s.doc.to_json();
+    for pick in [t.clone(), format!("{t}@0")] {
+        let e = s.execute("sketch.move", &json!({"entities": [pick], "spatial": {"translate": [0,0,2]}})).unwrap_err().to_string();
+        assert!(e.contains("motion trace"), "{e}");
+        assert_eq!(s.doc.to_json(), before);
+    }
     // Its fit points are no freedoms to take away: a line drawn beside it adds its own 6 only.
     let r = run(&mut s, "sketch.line3d", json!({"points":[[0,20,0],[10,20,5]]}));
     assert_eq!(r["sketch"]["dof"], 6, "{r}");
@@ -3171,4 +3256,120 @@ fn arc_end_tangent(s: &Session, id: &str, at_end: bool) -> Vec3 {
     let arc = w.arc.as_ref().unwrap();
     let pt = if at_end { arc.end } else { arc.start };
     arc.normal.cross(pt - arc.center).normalized().unwrap()
+}
+
+/// Regression for #29799: in a 3D sketch on another plane, constraints must work with both
+/// wires previously included from another sketch via `sketch.include_3d` and direct
+/// `{sketch, curve}` references (auto-including at 3D height and reusing existing includes),
+/// and continue following source edits after reopen.
+#[test]
+fn cross_sketch_3d_constraints_use_included_and_external_curves() {
+    let mut s = Session::default();
+    let s1 = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+    let l1 = run(&mut s, "sketch.line", json!({"points": [[0, 10], [20, 10]]}))["curves"][0].as_str().unwrap().to_string();
+    let l_del = run(&mut s, "sketch.line", json!({"points": [[0, 20], [10, 20]]}))["curves"][0].as_str().unwrap().to_string();
+    let c1 = run(&mut s, "sketch.circle.center", json!({"center": [30, 10], "radius": 6}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    let w_s1 = run(&mut s, "sketch.line3d", json!({"points": [[0, 10, 5], [0, 30, 5]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+
+    let s2 = run(&mut s, "sketch.create", json!({"plane": "XZ"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+
+    // 1. Explicitly included line from Sketch 1 (off the XZ plane at y = 10, z = 0).
+    let inc_link = run(&mut s, "sketch.include_3d", json!({"refs": [{"sketch": s1, "curve": l1}]}))["links"][0]["link"].as_str().unwrap().to_string();
+    let inc_l1 = s.doc.sketch(s2).unwrap().wires.iter().find(|w| w.link.as_deref() == Some(inc_link.as_str())).unwrap().id.clone();
+
+    let w_perp = run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 2], [10, 8, 6]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.perpendicular", json!({"a": w_perp, "b": inc_l1}));
+    let d_perp = fit(&s, &w_perp, 1) - fit(&s, &w_perp, 0);
+    assert!(d_perp.x.abs() < 1e-6, "perpendicular to included Sketch 1 line: {d_perp:?}");
+
+    // 2. Direct `{sketch, curve}` reference to `l1` reuses the existing `Include` link/wire.
+    let wires_before = s.doc.sketch(s2).unwrap().wires.len();
+    let links_before = s.doc.sketch(s2).unwrap().links.len();
+    let w_par = run(&mut s, "sketch.line3d", json!({"points": [[0, 5, 10], [5, 15, 18]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.parallel", json!({"a": w_par, "b": {"sketch": s1, "curve": l1}}));
+    let sk2 = s.doc.sketch(s2).unwrap();
+    assert_eq!(sk2.links.len(), links_before, "existing Include link should be reused");
+    assert_eq!(sk2.wires.len(), wires_before + 1, "only w_par was added, no duplicate included wire");
+    let d_par = fit(&s, &w_par, 1) - fit(&s, &w_par, 0);
+    assert!(d_par.y.abs() < 1e-6 && d_par.z.abs() < 1e-6, "parallel to Sketch 1 line: {d_par:?}");
+
+    // 3. Perpendicular & Collinear directly against Sketch 1's 3D line `w_s1` (along +Y at x = 0, z = 5).
+    let w_ext3d = run(&mut s, "sketch.line3d", json!({"points": [[2, 0, 2], [6, 12, 8]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.perpendicular", json!({"a": w_ext3d, "b": {"sketch": s1, "curve": w_s1}}));
+    let d_ext3d = fit(&s, &w_ext3d, 1) - fit(&s, &w_ext3d, 0);
+    assert!(d_ext3d.y.abs() < 1e-6, "perpendicular to Sketch 1 3D line: {d_ext3d:?}");
+
+    let w_col = run(&mut s, "sketch.line3d", json!({"points": [[4, 15, 9], [9, 25, 12]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.collinear", json!({"a": w_col, "b": {"sketch": s1, "curve": w_s1}}));
+    for idx in [0, 1] {
+        let p = fit(&s, &w_col, idx);
+        assert!(p.x.abs() < 1e-6 && (p.z - 5.0).abs() < 1e-6, "collinear with Sketch 1 3D line: {p:?}");
+    }
+
+    // 4. Coincident point on `l1` stays at `l1`'s true 3D height (y = 10, z = 0), not projected to XZ.
+    let w_coinc = run(&mut s, "sketch.line3d", json!({"points": [[5, 3, 4], [15, 4, 8]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{w_coinc}.start"), "b": {"sketch": s1, "curve": l1}}));
+    let p_coinc = fit(&s, &w_coinc, 0);
+    assert!((p_coinc.y - 10.0).abs() < 1e-6 && p_coinc.z.abs() < 1e-6, "coincident on true 3D l1: {p_coinc:?}");
+
+    // 5. Tangent to Sketch 1's 2D circle `c1` (center [30, 10, 0], radius 6).
+    let w_tan = run(&mut s, "sketch.line3d", json!({"points": [[24, 18, 3], [38, 17, 5]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.tangent", json!({"a": w_tan, "b": {"sketch": s1, "curve": c1}}));
+    let (ts, te) = (fit(&s, &w_tan, 0), fit(&s, &w_tan, 1));
+    assert!(ts.z.abs() < 1e-6 && te.z.abs() < 1e-6, "tangent line lies in circle's Z=0 plane: {ts:?} {te:?}");
+    let dist = cad_geom::vec_geom::line_point_distance(ts, te - ts, Vec3::new(30.0, 10.0, 0.0));
+    assert!((dist - 6.0).abs() < 1e-5, "{ts:?} {te:?} dist={dist}");
+
+    // Include `l_del` while healthy; deleting `l_del` in Sketch 1 marks it lost and blocks reuse.
+    run(&mut s, "sketch.include_3d", json!({"refs": [{"sketch": s1, "curve": l_del}]}));
+
+    // 6. Edit Sketch 1 so `l1` rotates to `(20, 20, 0)` and `l_del` is deleted, then reopen.
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.edit", json!({"sketch": s1}));
+    run(&mut s, "sketch.move_point", json!({"point": format!("{l1}.end"), "to": [20, 30]}));
+    run(&mut s, "sketch.delete", json!({"entities": [l_del]}));
+    run(&mut s, "sketch.finish", json!({}));
+
+    let mut reopened = Session::new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+    let d_perp_after = solved_fit(&reopened, s2, &w_perp, 1) - solved_fit(&reopened, s2, &w_perp, 0);
+    assert!(
+        (d_perp_after.x + d_perp_after.y).abs() < 1e-6 && d_perp_after.x.abs() + d_perp_after.y.abs() + d_perp_after.z.abs() > 1.0,
+        "perpendicular updated: {d_perp_after:?}"
+    );
+    let d_par_after = solved_fit(&reopened, s2, &w_par, 1) - solved_fit(&reopened, s2, &w_par, 0);
+    assert!(
+        (d_par_after.x - d_par_after.y).abs() < 1e-6 && d_par_after.z.abs() < 1e-6 && d_par_after.x.abs() > 1.0,
+        "parallel updated: {d_par_after:?}"
+    );
+
+    run(&mut reopened, "sketch.edit", json!({"sketch": s2}));
+    let w_lost = run(&mut reopened, "sketch.line3d", json!({"points": [[0, 25, 2], [10, 25, 4]]}))["curves"][0].as_str().unwrap().to_string();
+    assert!(
+        reopened.execute("sketch.constraint.parallel", &json!({"a": w_lost, "b": {"sketch": s1, "curve": l_del}})).is_err(),
+        "lost Include link should not be reused"
+    );
+}
+
+/// Measure gives a 3D spline's length along the curve, not along the polyline drawn for it,
+/// which runs inside it: the parabola's own length, 10 (2√5 + asinh 2).
+#[test]
+fn measure_gives_a_3d_splines_length_along_the_curve() {
+    let (mut s, sketch) = sketch_3d();
+    let wire = run(&mut s, CONTROL, json!({"points": PARABOLA}))["curves"][0].as_str().unwrap().to_string();
+    let drawn: f64 = stored_wire(&s, sketch, &wire).pts.windows(2).map(|w| w[0].dist(w[1])).sum();
+    let r = run(&mut s, "inspect.measure", json!({"items": [{"type": "sketch_curve", "id": wire, "sketch": sketch}]}));
+    let length = r["items"][0]["length_mm"].as_f64().unwrap();
+    assert!((length - parabola_length()).abs() < 1e-6, "{length} against {}: {r}", parabola_length());
+    assert!(drawn < length - 1e-9, "the drawn polyline {drawn} should run inside the curve");
+    // A spline through fit points the same: longer than its drawn polyline, and no longer than
+    // the control polygon of its Bézier spans lets it be (the spans' control points bound it).
+    let fit =
+        run(&mut s, "sketch.spline3d", json!({"points": [[0, 0, 0], [5, 2, 1], [10, 0, 3], [15, 4, 2]]}))["curves"][0].as_str().unwrap().to_string();
+    let drawn: f64 = stored_wire(&s, sketch, &fit).pts.windows(2).map(|w| w[0].dist(w[1])).sum();
+    let r = run(&mut s, "inspect.measure", json!({"items": [{"type": "sketch_curve", "id": fit, "sketch": sketch}]}));
+    let length = r["items"][0]["length_mm"].as_f64().unwrap();
+    assert!(length > drawn + 1e-9 && length < drawn * 1.01, "{length} against the drawn {drawn}: {r}");
 }
