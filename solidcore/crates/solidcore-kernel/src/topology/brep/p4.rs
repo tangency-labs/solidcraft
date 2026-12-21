@@ -2074,7 +2074,8 @@ pub(crate) fn stitch_faces_exact_sweep(
 }
 
 /// Sew at an explicitly requested gap limit. Unlike construction stitching, entity
-/// tolerances do not widen the distance at which vertices and edges can be paired.
+/// tolerances do not widen the distance at which vertices and edges can be paired. Each edge
+/// it joined covers its UV trims when it ends, as in [`stitch_faces`].
 ///
 /// # Errors
 /// Those of [`stitch_faces`].
@@ -2084,8 +2085,9 @@ pub fn stitch_faces_at_requested_tolerance(
     tolerance: f64,
     allow_spine_edges: bool,
 ) -> Result<StitchOutcome> {
+    let raises = super::p5::StitchRaises::before(b);
     let mut callback = DefaultStitchCallback::new();
-    stitch_faces_configured(
+    let outcome = stitch_faces_configured(
         k,
         b,
         tolerance,
@@ -2097,7 +2099,9 @@ pub fn stitch_faces_at_requested_tolerance(
         None,
         false,
         true,
-    )
+    )?;
+    eu3::cover_joined_trims(k, b, &raises.joined(b))?;
+    Ok(outcome)
 }
 
 /// [`stitch_faces_with_identity`] of every face of a B-rep that holds one solid's faces
