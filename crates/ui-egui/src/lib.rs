@@ -1976,40 +1976,6 @@ impl SolveApp {
         WgpuBuilt { built, blur: scene.depth.is_some() && window.depth.is_none() && window.samples == 1, msaa_fallback }
     }
 
-    /// The long faces' textures (weld beads' process looks) for a view whose pipelines started
-    /// without them (D3D12 with FXC, `solidcraft_viewport_gpu::view::strip_textures_at_start`): the
-    /// same pipelines for the target in use (`scene`, the anti-aliasing check's fallback included),
-    /// with them. Built beside the window, never before the view first appears; put in use with
-    /// [`Self::upgrade_wgpu`].
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn build_wgpu_textured(rs: &egui_wgpu::RenderState, scene: crate::gpu::GpuTarget) -> solidcraft_viewport_gpu::view::Renderer {
-        let window = crate::gpu::GpuTarget { format: rs.target_format, depth: None, samples: 1, tess: false, oit: false, edges: false };
-        solidcraft_viewport_egui::build_textured(rs, crate::gpu::GpuTarget { tess: false, oit: false, edges: false, ..scene }, window)
-    }
-
-    /// Whether the view draws with pipelines that lack the long faces' textures, which a host then
-    /// builds beside the window ([`Self::build_wgpu_textured`]).
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn view_lacks_strip_textures(rs: &egui_wgpu::RenderState) -> bool {
-        rs.renderer.read().callback_resources.get::<solidcraft_viewport_gpu::view::Renderer>().is_some_and(|r| !r.strip_textures())
-    }
-
-    /// Put the textured pipelines ([`Self::build_wgpu_textured`]) in use in place of the view's
-    /// first ones. Its scenes are uploaded again to the new pipelines, as after a new device.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn upgrade_wgpu(&mut self, rs: &egui_wgpu::RenderState, renderer: solidcraft_viewport_gpu::view::Renderer) {
-        let target = renderer.target();
-        documents::forget_view_uploads(self);
-        self.view_windows.forget_uploads();
-        let stats = solidcraft_viewport_egui::upgrade(rs, renderer);
-        if let Some(gpu) = self.viewport.gpu.as_mut() {
-            gpu.oit = target.oit;
-            gpu.edges = target.edges;
-        }
-        self.viewport.draw_stats = Some(stats);
-        render_workspace::invalidate_scene(self);
-    }
-
     /// The view's pipelines could not be built (the thread compiling them failed, #1210): the view
     /// says so where the model would be, and the status line says it too.
     pub fn gpu_unavailable(&mut self) {

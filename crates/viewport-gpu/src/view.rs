@@ -130,9 +130,8 @@ pub struct Material {
     pub turn: Option<[[f32; 3]; 2]>,
     /// The face is a sphere about `turn`'s point: its grooves are rings of latitude about the axis.
     pub sphere: bool,
-    /// A texture that follows a long face: its pattern in numbers (`strip_look` in
-    /// `viewport.wgsl`), drawn where the triangles carry their places on the face
-    /// ([`strip_value`]). It takes the rows of a PBR finish, so an entry has one or the other.
+    /// A texture that follows a long face: its pattern in numbers. The view does not draw it yet, so
+    /// the face is plain.
     pub strip: Option<[f32; 12]>,
 }
 
@@ -140,8 +139,8 @@ pub struct Material {
 const STRIP_STEPS: f32 = 64.0;
 
 /// A corner's place on a long face as the word its vertex carries ([`TRI_VALUE_AT`]): `along` it
-/// in millimetres (21 bits, to 32 m) and `across` it, -1 to 1 (11 bits). `viewport.wgsl` reads it
-/// back (`strip_at`) where the corner's palette entry has a [`Material::strip`].
+/// in millimetres (21 bits, to 32 m) and `across` it, -1 to 1 (11 bits). A shader reads it
+/// back where the corner's palette entry has a [`Material::strip`]; it does not yet.
 pub fn strip_value([along, across]: [f32; 2]) -> u32 {
     let s = (along * STRIP_STEPS).round().clamp(0.0, 2_097_151.0) as u32;
     // at most 2046, so the word is never all ones ([`NO_VALUE`])
@@ -170,12 +169,9 @@ impl Material {
     }
 
     /// Its texels in the material texture: base and flag, the optical parameters, then the turn
-    /// axis's point (w 1 when there is one) and direction. With a strip's pattern: flag -1, then
-    /// the pattern's twelve numbers.
+    /// axis's point (w 1 when there is one) and direction. A strip's pattern is not drawn: its face
+    /// is plain.
     fn texels(&self) -> [[f32; 4]; MATERIAL_TEXEL_ROWS as usize] {
-        if let Some([a, b, c, d, e, f, g, h, i, j, k, l]) = self.strip {
-            return [[0.0, 0.0, 0.0, -1.0], [a, b, c, d], [e, f, g, h], [i, j, k, l]];
-        }
         let [at, along] = self.turn.unwrap_or_default();
         [
             [self.base[0], self.base[1], self.base[2], if self.pbr { 1.0 } else { 0.0 }],
@@ -1373,9 +1369,10 @@ impl BlockBuilder {
         self.triangle_words(p, n, values.map(f32::to_bits), c, class);
     }
 
-    /// [`BlockBuilder::triangle`] with its corners' places on a long face ([`strip_value`]).
-    pub fn triangle_strip(&mut self, p: [[f32; 3]; 3], n: [[f32; 3]; 3], places: [u32; 3], c: PaletteIndex, class: TriClass) {
-        self.triangle_words(p, n, places, c, class);
+    /// [`BlockBuilder::triangle`] of a long face. Its corners' places ([`strip_value`]) are not
+    /// drawn, so they are left out: the shader would read them as values.
+    pub fn triangle_strip(&mut self, p: [[f32; 3]; 3], n: [[f32; 3]; 3], _places: [u32; 3], c: PaletteIndex, class: TriClass) {
+        self.triangle_words(p, n, [NO_VALUE; 3], c, class);
     }
 
     fn triangle_words(&mut self, p: [[f32; 3]; 3], n: [[f32; 3]; 3], values: [u32; 3], c: PaletteIndex, class: TriClass) {
@@ -1486,9 +1483,10 @@ impl GpuScene {
     pub fn tri_value(&mut self, p: [f32; 3], n: [f32; 3], c: PaletteIndex, value: f32) {
         push_tri(&mut self.tris, p, n, c, value.to_bits());
     }
-    /// [`GpuScene::tri`] with its place on a long face ([`strip_value`]).
-    pub fn tri_strip(&mut self, p: [f32; 3], n: [f32; 3], c: PaletteIndex, place: u32) {
-        push_tri(&mut self.tris, p, n, c, place);
+    /// [`GpuScene::tri`] on a long face: its place ([`strip_value`]) is left out, as in
+    /// [`BlockBuilder::triangle_strip`].
+    pub fn tri_strip(&mut self, p: [f32; 3], n: [f32; 3], c: PaletteIndex, _place: u32) {
+        push_tri(&mut self.tris, p, n, c, NO_VALUE);
     }
     /// [`GpuScene::open_tri`] with a value.
     pub fn open_tri_value(&mut self, p: [f32; 3], n: [f32; 3], c: PaletteIndex, value: f32) {
@@ -3762,8 +3760,6 @@ pub struct Renderer {
     /// `tess` once it is ready.
     #[cfg(not(target_arch = "wasm32"))]
     tess_later: Option<TessLater>,
-    /// Whether the pipelines draw long faces' textures ([`strip_textures_at_start`]).
-    strip_textures: bool,
     /// While a section is shown (when the depth buffer has a stencil), in place of `tri`: the
     /// faces behind the plane counted where the cap shows, the cap in its colour and at the
     /// section plane's depth, so it hides the inside, then the other faces ([`Cut`]).
@@ -4111,36 +4107,6 @@ fn access_texture(device: &wgpu::Device, queue: Option<&wgpu::Queue>, bgl: &wgpu
 
 pub const SHADER: &str = include_str!("../shaders/viewport.wgsl");
 
-/// The start of `textured` in [`SHADER`], the long faces' textures (weld beads' process looks);
-/// the OpenGL rewrite renames its types, so only the name is matched.
-const TEXTURED_HEAD: &str = "\nfn textured(";
-
-/// [`SHADER`] (or its OpenGL rewrite) with long faces drawn plain: `textured` only sets a plain
-/// face's gloss, so none of the texture code is compiled. D3D12's FXC inlines and unrolls that code
-/// into every fragment entry point that shades a face, which made the 3D view take seconds on a fast
-/// desktop, and minutes or more on a laptop, before it first appeared (0.69.0). `None` when
-/// `source` has no `textured` to replace.
-fn without_strip_textures(source: &str) -> Option<String> {
-    let head = source.find(TEXTURED_HEAD)? + TEXTURED_HEAD.len();
-    let start = head + source[head..].find("{\n")? + 2;
-    let end = start + source[start..].find("\n}\n")?;
-    // 0.35: a plain face's gloss (`lit_color`).
-    Some(format!("{}    var o = i;\n    o.strip.z = 0.35;\n    return o;{}", &source[..start], &source[end..]))
-}
-
-/// Whether a renderer on `backend` draws long faces' textures from its start. Not on D3D12 with the
-/// FXC compiler (no `dxcompiler.dll` beside the program, as the Windows app ships): there
-/// the renderer starts without them, so the view appears at once, and a host builds a renderer
-/// with them beside the window afterwards ([`Renderer::with_strip_textures`]).
-pub fn strip_textures_at_start(backend: wgpu::Backend) -> bool {
-    #[cfg(not(target_arch = "wasm32"))]
-    if backend == wgpu::Backend::Dx12 && matches!(crate::dx12_compiler(), wgpu::Dx12Compiler::Fxc) {
-        return false;
-    }
-    let _ = backend;
-    true
-}
-
 /// The layout of group 0 (the uniform, a palette and its materials, the studio, the motions)
 /// with the studio and the motion table every group-0 bind group carries.
 pub(crate) struct Group0 {
@@ -4361,18 +4327,7 @@ impl Renderer {
     /// kind. When the two differ (a 1× window pass with no depth, say, and a multisampled scene
     /// target), the scene is always drawn offscreen and blitted into the window's pass.
     pub fn with_window_target(device: &wgpu::Device, t: GpuTarget, window: GpuTarget, tess: Option<crate::TessGpu>) -> Self {
-        let textures = strip_textures_at_start(device.adapter_info().backend);
-        Self::with_strip_textures(device, t, window, tess, textures)
-    }
-
-    /// [`Renderer::with_window_target`], drawing long faces' textures or not (`textures`) whatever
-    /// the backend: a host builds the textured renderer beside the window where the first one
-    /// starts without them ([`strip_textures_at_start`]).
-    pub fn with_strip_textures(device: &wgpu::Device, t: GpuTarget, window: GpuTarget, tess: Option<crate::TessGpu>, textures: bool) -> Self {
         let viewport = gl_shader::viewport_shader(device.adapter_info().backend);
-        let plain = if textures { None } else { without_strip_textures(&viewport) };
-        let strip_textures = plain.is_none();
-        let viewport = plain.map_or(viewport, std::borrow::Cow::Owned);
         let source = format!("{viewport}\n{}", pbr::SOURCE);
         let module =
             device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("sc_viewport"), source: wgpu::ShaderSource::Wgsl(source.into()) });
@@ -4397,11 +4352,10 @@ impl Renderer {
                     },
                     count: None,
                 },
-                // The palette's PBR materials (read with `textureLoad`, never filtered); a strip's
-                // pattern is read per fragment.
+                // The palette's PBR materials (read with `textureLoad`, never filtered).
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: false },
                         view_dimension: wgpu::TextureViewDimension::D2,
@@ -5072,7 +5026,6 @@ impl Renderer {
                 resolve_clears: 0,
                 target: GpuTarget { oit: oit.is_some(), edges: edge_pipes.is_some(), ..t },
                 window,
-                strip_textures,
                 max_texture: device.limits().max_texture_dimension_2d,
                 ss_blit,
                 ss_filter,
@@ -6126,24 +6079,6 @@ impl Renderer {
     /// The target the pipelines draw into.
     pub fn target(&self) -> GpuTarget {
         self.target
-    }
-
-    /// Whether the pipelines draw long faces' textures ([`strip_textures_at_start`]).
-    pub fn strip_textures(&self) -> bool {
-        self.strip_textures
-    }
-
-    /// Take `old`'s GPU plan evaluation, compiled or still compiling: a renderer that replaces
-    /// another on the same device (the textured one, [`Renderer::with_strip_textures`]) needs no
-    /// second compile of it.
-    pub fn take_tessellation_from(&mut self, old: &mut Renderer) {
-        if let Some(tess) = old.tess.take() {
-            self.tess = Some(tess);
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(later) = old.tess_later.take() {
-            self.tess_later = Some(later);
-        }
     }
 
     /// Evaluate planned bodies with `later`'s pipeline once it has compiled (#4860).
@@ -7961,34 +7896,6 @@ mod tests {
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty()).validate(&module).unwrap();
     }
 
-    /// The viewport shader without long faces' textures (the first renderer on D3D12 with FXC,
-    /// 0.69.1) parses and validates, here and in its OpenGL rewrite, and its `textured` calls
-    /// nothing, so FXC compiles none of the texture code into the fragment shaders; the full
-    /// shader's does.
-    #[test]
-    fn the_shader_without_strip_textures_is_valid_and_skips_their_code() {
-        fn textured_calls(source: &str) -> usize {
-            let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
-            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty()).validate(&module).unwrap();
-            let (_, textured) = module.functions.iter().find(|(_, f)| f.name.as_deref() == Some("textured")).expect("`textured` is there");
-            textured.body.iter().filter(|s| matches!(s, naga::Statement::Call { .. })).count()
-        }
-        assert!(textured_calls(super::SHADER) > 0, "the full shader's `textured` draws the textures");
-        let plain = super::without_strip_textures(super::SHADER).expect("SHADER has `textured`");
-        assert_eq!(textured_calls(&plain), 0);
-        assert!(plain.len() + 1000 < super::SHADER.len(), "the texture body is gone");
-        assert!(plain.contains("fn strip_relief"), "only `textured`'s body changes");
-        let with_pbr = format!("{plain}\n{}", crate::pbr::SOURCE);
-        naga::front::wgsl::parse_str(&with_pbr).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&with_pbr)));
-        let gl = super::gl_shader::viewport_shader(wgpu::Backend::Gl);
-        let gl_plain = super::without_strip_textures(&gl).expect("the OpenGL rewrite keeps `textured`");
-        assert_eq!(textured_calls(&gl_plain), 0);
-        // Only D3D12 with FXC starts without them.
-        for backend in [wgpu::Backend::Vulkan, wgpu::Backend::Metal, wgpu::Backend::Gl, wgpu::Backend::BrowserWebGpu] {
-            assert!(super::strip_textures_at_start(backend), "{backend:?}");
-        }
-    }
-
     /// Every render shader sent to OpenGL compiles to desktop GLSL without `invariant gl_FragCoord`
     /// in its fragment shaders (rejected by GLSL < 4.20 and TeraScale OpenGL drivers, #11357),
     /// while vertex outputs keep `invariant gl_Position`.
@@ -9132,76 +9039,47 @@ mod glass_tests {
         }
     }
 
-    /// W73: a face with a strip's pattern draws it: darker on a ripple's stop line, in its bands'
-    /// colour with bands; a triangle without places is drawn plain. Skipped without a GPU.
+    /// A face with a strip's pattern is drawn plain, with its places or without: they must not reach
+    /// the shader, which would paint them as values. Skipped without a GPU.
     #[test]
-    fn a_strip_s_pattern_is_drawn_where_the_triangles_carry_their_places() {
-        let scene = |strip: Option<[f32; 12]>, places: bool| {
-            let p = [[-20.0, -20.0, 0.0], [20.0, -20.0, 0.0], [0.0, 20.0, 0.0]];
+    fn a_strip_s_face_is_drawn_plain() {
+        let ripple = [1.0, 20.0, 0.0, 0.0, 0.0, 3.0, 1.0, 0.0, 0.0, 0.0, 0.35, 10.0];
+        let p = [[-20.0, -20.0, 0.0], [20.0, -20.0, 0.0], [0.0, 20.0, 0.0]];
+        let places = [78.4, 118.4, 98.4].map(|s| strip_value([s, 0.0]));
+        let built = |strip: Option<[f32; 12]>| {
             let mut b = BlockBuilder::default();
-            if places {
-                // the middle of the picture at 98.4 mm, 0.92 of the way through a 20 mm ripple
-                let at = [78.4, 118.4, 98.4].map(|s| strip_value([s, 0.0]));
-                b.triangle_strip(p, [[0.0, 0.0, 1.0]; 3], at, PaletteIndex(0), TriClass::Opaque);
+            if strip.is_some() {
+                b.triangle_strip(p, [[0.0, 0.0, 1.0]; 3], places, PaletteIndex(0), TriClass::Opaque);
             } else {
                 b.triangle(p, [[0.0, 0.0, 1.0]; 3], PaletteIndex(0), TriClass::Opaque);
             }
-            let material = Material { strip, ..Default::default() };
             GpuScene {
-                palette: Arc::new(Palette::with_stable(vec![[47, 111, 191, 255]]).with_materials(vec![material])),
+                palette: Arc::new(Palette::with_stable(vec![[47, 111, 191, 255]]).with_materials(vec![Material { strip, ..Default::default() }])),
                 blocks: vec![SceneBlock { key: 3, bytes: b.freeze() }],
                 ..GpuScene::default()
             }
         };
-        let Some(plain) = middle_pixel(scene(None, false), false) else {
+        let Some(plain) = middle_pixel(built(None), false) else {
             eprintln!("skipping: no GPU adapter");
             return;
         };
-        let pixel = |strip: [f32; 12], places: bool| middle_pixel(scene(Some(strip), places), false).unwrap_or_default();
-        let ripple = [1.0, 20.0, 0.0, 0.0, 0.0, 3.0, 1.0, 0.0, 0.0, 0.0, 0.35, 10.0];
-        let line = pixel(ripple, true);
-        assert!(line[2] + 20 < plain[2], "the stop line is darker: {line:?}, plain {plain:?}");
-        let red = 0xE0_20_20 as f32;
-        let bands = [7.0, red, red, red, red, red, red, red, 0.0, 0.0, 0.35, 10.0];
-        let banded = pixel(bands, true);
-        assert!(banded[0] > banded[2], "the middle takes the bands' colour: {banded:?}");
-        assert_eq!(pixel(bands, false), plain, "no places, no pattern");
-        // see-through and highlighted faces (a ghost preview, a lit bead) show it too
-        let lit = |places: bool| {
+        assert_eq!(middle_pixel(built(Some(ripple)), false), Some(plain));
+        // see-through and highlighted faces (a ghost preview, a lit bead) too
+        let lit = |strip: Option<[f32; 12]>| {
             let mut sc = GpuScene::default();
             let palette = Arc::make_mut(&mut sc.palette);
             let slot = palette.own_entry([255, 214, 10, 150]).unwrap();
-            palette.set_material(slot, Material { strip: Some(ripple), ..Default::default() });
-            for (p, s) in [([-20.0, -20.0, 0.0], 78.4), ([20.0, -20.0, 0.0], 118.4), ([0.0, 20.0, 0.0], 98.4)] {
-                let place = if places { strip_value([s, 0.0]) } else { NO_VALUE };
-                sc.tri_strip(p, [0.0, 0.0, 1.0], slot, place);
+            palette.set_material(slot, Material { strip, ..Default::default() });
+            for (p, place) in p.into_iter().zip(places) {
+                if strip.is_some() {
+                    sc.tri_strip(p, [0.0, 0.0, 1.0], slot, place);
+                } else {
+                    sc.tri(p, [0.0, 0.0, 1.0], slot);
+                }
             }
-            middle_pixel(sc, false).unwrap_or_default()
+            middle_pixel(sc, false)
         };
-        let (with, without) = (lit(true), lit(false));
-        assert!(with[0] + 20 < without[0], "the stop line shows through: {with:?}, without {without:?}");
-    }
-
-    /// A renderer asked to start without long faces' textures (D3D12 with FXC) builds without
-    /// them on any device, says so, and so does its 1x replacement after a failed
-    /// anti-aliasing check; asked for them, it has them. Skipped without a GPU.
-    #[test]
-    fn a_renderer_without_strip_textures_says_so_and_keeps_that() {
-        let Ok((_, device, _)) = crate::open_headless(crate::test_env::policy()) else {
-            eprintln!("skipping: no GPU adapter");
-            return;
-        };
-        let depth = crate::depth_format(&device, true);
-        let target = GpuTarget { format: wgpu::TextureFormat::Rgba8Unorm, depth: Some(depth), samples: 1, tess: false, oit: false, edges: false };
-        let plain = Renderer::with_strip_textures(&device, target, target, None, false);
-        assert!(!plain.strip_textures());
-        let replacement = Renderer::with_strip_textures(&device, plain.target, plain.window, None, plain.strip_textures);
-        assert!(!replacement.strip_textures());
-        let mut textured = Renderer::with_strip_textures(&device, target, target, None, true);
-        assert!(textured.strip_textures());
-        let mut plain = plain;
-        textured.take_tessellation_from(&mut plain);
-        assert!(plain.tess.is_none());
+        assert_eq!(lit(Some(ripple)), lit(None));
     }
 
     /// A product scene whose PBR material changes (the same blocks, another material table)
@@ -9361,9 +9239,7 @@ mod glass_tests {
         const SIZE: u32 = 64;
         let (_, device, queue) = crate::open_headless(crate::test_env::policy()).ok()?;
         let depth = depth_override.unwrap_or_else(|| crate::depth_format(&device, true));
-        // With the long faces' textures on every backend (FXC too), which the strip tests draw.
-        let target = GpuTarget { format, depth: Some(depth), samples, tess: false, oit: false, edges: false };
-        let mut r = Renderer::with_strip_textures(&device, target, target, None, true);
+        let mut r = Renderer::new(&device, GpuTarget { format, depth: Some(depth), samples, tess: false, oit: false, edges: false }, None);
         assert!(r.oit.is_some(), "this device does order-independent transparency");
         if !oit {
             r.oit = None;

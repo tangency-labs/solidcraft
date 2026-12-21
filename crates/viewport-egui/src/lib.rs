@@ -166,29 +166,6 @@ pub fn adopt(rs: &egui_wgpu::RenderState, built: Built) -> (GpuTarget, DrawStats
     (built.target, built.stats, built.ready)
 }
 
-/// The pipelines of `scene`, shown in a pass like `window`, with long faces' textures, for a
-/// renderer [`build`] started without them (D3D12 with FXC,
-/// `solidcraft_viewport_gpu::view::strip_textures_at_start`). Built beside the window and put in
-/// use with [`upgrade`]; the GPU plan evaluation is the running renderer's, so none is compiled here.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn build_textured(rs: &egui_wgpu::RenderState, scene: GpuTarget, window: GpuTarget) -> Renderer {
-    Renderer::with_strip_textures(&rs.device, scene, window, None, true)
-}
-
-/// Put `renderer` ([`build_textured`]) in use in place of the one in `rs`, keeping that one's GPU
-/// plan evaluation. Returns the handle to what each frame draws now. The views' scenes must be
-/// uploaded again: what the old renderer held goes with it.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn upgrade(rs: &egui_wgpu::RenderState, mut renderer: Renderer) -> DrawStatsHandle {
-    let mut egui_renderer = rs.renderer.write();
-    if let Some(old) = egui_renderer.callback_resources.get_mut::<Renderer>() {
-        renderer.take_tessellation_from(old);
-    }
-    let stats = renderer.stats();
-    egui_renderer.callback_resources.insert(renderer);
-    stats
-}
-
 /// For a host about to end the process: wait up to `within` for the GPU plan evaluation still
 /// compiling, if any; whether it has ended. A driver's compile cut off can crash it.
 #[cfg(not(target_arch = "wasm32"))]
