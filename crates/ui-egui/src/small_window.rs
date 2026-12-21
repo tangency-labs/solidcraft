@@ -21,7 +21,6 @@
 
 use crate::SolveApp;
 use crate::panel_runtime::{SizedPanel, sized_panels};
-use crate::ui_kit::BackingTooltipExt as _;
 use crate::ui_kit::{Container, SHELL_GAP, Surface};
 use egui::{Rect, Sense, Vec2, vec2};
 use solidcraft_theme::Tokens;
@@ -265,22 +264,13 @@ pub(crate) fn show_buttons(app: &mut SolveApp, ctx: &egui::Context) {
             let (column, row) = (index / rows, index % rows);
             let at = Rect::from_min_size(outer.min + vec2(t.space_4 + column as f32 * pitch, t.space_4 + row as f32 * pitch), vec2(TARGET, TARGET));
             let key = format!("small_window:{}", panel.id);
-            let response = ui.interact(at, ui.scope_id().with(&key), Sense::click());
-            if app.shell.small_window.revealed.contains(panel.id) {
-                ui.painter().rect_filled(at, t.radius_sm, t.selected_bg);
-            } else if response.hovered() {
-                ui.painter().rect_filled(at, t.radius_sm, t.hover);
-            }
-            if response.hovered() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            crate::icons::paint_icon(ui.painter(), at.shrink(t.space_6), panel.icon, 1.0);
             let label = solidcraft_ui_text::tr(panel.title_key);
-            response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, app.shell.small_window.revealed.contains(panel.id), label));
+            let on = app.shell.small_window.revealed.contains(panel.id);
+            let response = crate::ui_kit::icon_toggle_at(ui, at, panel.icon, label, on);
             if painted {
                 crate::scenario::publish_target(&key, at);
             }
-            if response.backing_on_hover_text(label).clicked() {
+            if response.clicked() {
                 clicked = Some(panel.id);
             }
         }
