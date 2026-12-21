@@ -1000,3 +1000,33 @@ fn bodies_picks_among_the_named_bodies_only() {
     let v = h.call("ui.pick", json!({"frame": "model", "rays": down, "bodies": [3]}));
     assert_eq!(v["ok"], false, "{v}");
 }
+
+/// A weld's bead is drawn but is no body (#29046): a ray through it is not a pick of the bead,
+/// it goes on to the part behind it, as the mouse picker does.
+#[test]
+fn a_ray_through_a_weld_bead_picks_the_part_behind_it() {
+    let mut h = Harness::new();
+    let run = |h: &mut Harness, command: &str, params: serde_json::Value| {
+        let v = h.call("engine.execute", json!({"command": command, "params": params}));
+        assert_eq!(v["ok"], true, "{v}");
+        v["result"].clone()
+    };
+    run(&mut h, "solid.box", json!({"length":100,"width":100,"height":10,"corner":[0,0,0],"body_name":"Base"}));
+    run(&mut h, "solid.box", json!({"length":100,"width":10,"height":60,"corner":[0,45,10],"operation":"new","body_name":"Stem"}));
+    let picks = json!({"line":[{"face":[50,30,10],"body":"Base","index":0},{"face":[50,45,40],"body":"Stem","index":3}]});
+    run(&mut h, "weld.create", json!({"weld_type":"fillet","size":{"a":"4 mm"},"face":"flat","picks":picks}));
+    // the bead (legs 4√2 in the corner, y 39.3 to 45 at the base's top) is drawn across the ray
+    let drawn = crate::open_meshing::drawn_world(&h.app.session);
+    let bead = drawn.body("W1 fillet 1").expect("the bead is drawn");
+    assert!(crate::viewport::weld_bead(&h.app, bead));
+    assert!(!crate::viewport::weld_bead(&h.app, drawn.body("Stem").unwrap()));
+    // 1 mm over the base, along +y: through the bead, onto the stem's face at y = 45
+    let r = pick(&mut h, json!({"rays": [{"origin": [50.0, 0.0, 11.0], "dir": [0.0, 1.0, 0.0]}]}));
+    let hit = &r["hits"][0];
+    assert_eq!(hit["body"], "Stem", "{hit}");
+    assert!((hit["point"][1].as_f64().unwrap() - 45.0).abs() < 1e-6, "{hit}");
+    // a hand-edited design whose weld shares the stem's feature id: the stem stays pickable
+    let stem = drawn.body("Stem").unwrap().clone();
+    std::sync::Arc::make_mut(&mut h.app.session.doc).welds[0].id = stem.feature;
+    assert!(!crate::viewport::weld_bead(&h.app, &stem));
+}

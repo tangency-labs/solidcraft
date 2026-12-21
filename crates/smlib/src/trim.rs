@@ -18,6 +18,9 @@ pub enum Continuation {
     Tangent,
     /// A run-off that also keeps the surface's curvature across the side (G2).
     Curvature,
+    /// A flat run-off tangent to the surface across the side (G1): straight along the surface's
+    /// tangent there, not bending.
+    Ruled,
 }
 
 /// The inner loops [`Brep::untrim_face`] takes away.
@@ -81,6 +84,9 @@ impl Brep {
     /// `distance` past the side its edge nearest `point` (within `tolerance`) runs along, as
     /// `how` says: SMLib's extended surface over the grown box, the face and its sides carrying
     /// the tags of those they continue. A sheet of another shape is [`crate::Error::Unsupported`].
+    /// A distance too far for the surface (a pole, an apex or a full turn reached; a trimmed
+    /// face's offset folding or leaving its surface) is [`crate::Error::ExtendTooFar`], with the
+    /// kernel's reason and the longest distance that works when it names one.
     pub fn extend_sheet(&self, point: [f64; 3], tolerance: f64, distance: f64, how: Continuation) -> Result<Brep> {
         self.extend_sheet_measured(point, tolerance, distance, how, Measure::AllAlong).map(|(b, _)| b)
     }
@@ -107,6 +113,7 @@ impl Brep {
                 Continuation::Natural => "natural",
                 Continuation::Tangent => "tangent",
                 Continuation::Curvature => "curvature",
+                Continuation::Ruled => "ruled",
             };
             let edge = trace::picks(self, trace::PickKind::NearestEdge, &[point], tolerance);
             match measure {
@@ -125,7 +132,8 @@ impl Brep {
     /// solve does not take (unsupported geometry, faces that part) is [`crate::Error::Unported`]
     /// with the reason; one it takes but does not settle within the kernel's tolerance (the
     /// secant rule not converging, an offset not met to the kernel's stop) is
-    /// [`crate::Error::NotExact`]; bad picks are [`crate::Error::NoMatch`] or
+    /// [`crate::Error::NotExact`]; a distance too far for a face's surface is
+    /// [`crate::Error::ExtendTooFar`]; bad picks are [`crate::Error::NoMatch`] or
     /// [`crate::Error::Argument`].
     pub fn extend_distances_at_corners(&self, points: &[[f64; 3]], tolerance: f64, distance: f64, how: Continuation) -> Result<Vec<f64>> {
         core::trim::extend_distances_at_corners(self.core(), points, tolerance, distance, how)

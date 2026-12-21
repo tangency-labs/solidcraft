@@ -306,6 +306,11 @@ pub struct EditJointResult {
     pub dof: Option<Vec<OccurrenceDof>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fixed: Option<Vec<u64>>,
+    /// Both sides moved to other faces with `flip` left out while the joint has `flip: true`: that
+    /// flip was set for the old faces and may turn b over on the new ones. Left out when there is
+    /// none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -2081,7 +2086,7 @@ pub struct LoopStop {
 /// Where a contact check's budget stopped a drive (`stop_at_budget`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct BudgetStop {
-    /// Which budget ran out: `samples`, `work` or `intersections`.
+    /// Which budget ran out: `samples`, `work` or `intersections`; or `frame`, a reach's `frame_checks`.
     pub budget: String,
     /// How far from the start to the asked-for values the drive got (0 to 1).
     pub fraction: f64,
@@ -3114,6 +3119,14 @@ pub struct ReachParams {
     /// Default: false.
     #[serde(default)]
     pub continuous: Option<bool>,
+    /// With contact sets on, a frame of a drag: the most positions the step's contact drives sample
+    /// along the way, all of them together; the check where each drive starts and closing in on a
+    /// contact found come on top. Where they would sample more, it stops at the last position checked
+    /// clear, once a drive has one past where it started (`stopped_by_budget` {budget: `frame`}), and
+    /// the next frame goes on from there. Default: no limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1))]
+    pub frame_checks: Option<u64>,
 }
 
 fn reach_required(schema: &mut Schema) {
@@ -3144,7 +3157,26 @@ impl<'de> Deserialize<'de> for ReachParams {
             Some(v) => Some(ReachScopeName::deserialize(v).map_err(|_| D::Error::custom(whole("`scope` must be chain, subassembly or joint")))?),
         };
         let from = given(&m, "from", ReachStarts::read)?;
-        Ok(ReachParams { occurrence, path, point, at, z, axis, joints, scope, from, quiet: flag(&m, "quiet")?, continuous: flag(&m, "continuous")? })
+        let frame_checks = match m.get("frame_checks").filter(|v| !v.is_null()) {
+            None => None,
+            Some(v) => {
+                Some(v.as_u64().filter(|n| *n >= 1).ok_or_else(|| D::Error::custom(whole("`frame_checks` must be a whole number, at least 1")))?)
+            }
+        };
+        Ok(ReachParams {
+            occurrence,
+            path,
+            point,
+            at,
+            z,
+            axis,
+            joints,
+            scope,
+            from,
+            quiet: flag(&m, "quiet")?,
+            continuous: flag(&m, "continuous")?,
+            frame_checks,
+        })
     }
 }
 
@@ -3223,6 +3255,11 @@ pub struct ReachResult {
     /// With contact sets on: the pair of a set that stopped it where they touch, as `joint.drive`
     /// says (joints that leave both where they are went on from there); `null` when none.
     pub stopped_by_contact: Option<ContactStop>,
+    /// With contact sets on: the contact check's budget that stopped this step short (a far point
+    /// in one step needs more checks than one drive may make); it goes as far as the checks allow
+    /// and the next reach goes on from there. Left out when none did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_by_budget: Option<BudgetStop>,
     /// Why nothing can move. Left out when the reach worked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
