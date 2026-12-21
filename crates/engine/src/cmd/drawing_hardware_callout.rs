@@ -35,7 +35,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(ADD, "Add Hardware Call
     .contract(&ADD_CONTRACT)
     .output(output_schema_for::<NoteResult>)
     .params(
-        "view: id or unambiguous label (drawing.inspect) of a view of the part, or its flat pattern view; feature: the feature whose hole carries press-in hardware (the Hole feature, or the \
+        "view: id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority) of a view of the part, or its flat pattern view; feature: the feature whose hole carries press-in hardware (the Hole feature, or the \
          pattern or mirror that copied it: sheet.flat_pattern lists each hardware hole's feature); copy?: which of its holes, from 0 (default 0); \
          at: [x, y] on paper in mm from the view's centre; corner?: {centre: {body, index}, path?} the centre of the hole's circular edge \
          as drawing.dimension.add picks a centre (on a view of the model the leader ends there, found from the hardware record when omitted; \

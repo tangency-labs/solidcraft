@@ -453,17 +453,34 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Resolve a view reference once, with ids taking priority over display labels.
 pub(crate) fn resolve_view_label(s: &Session, cmd: &str, given: &str) -> Result<u64> {
+    let given = given.trim();
     let d = s.drawing(cmd)?;
     if let Some(view) = ids::decode(given).and_then(|id| d.view(id)) {
         return Ok(view.id);
     }
-    let matches: Vec<_> = d.views.iter().filter(|view| view_label(d, view) == given).collect();
+    // Check every text form together: a name must not hide another view's label.
+    let matches: Vec<_> = d
+        .views
+        .iter()
+        .filter(|view| {
+            view.saved_name().is_some_and(|name| name.trim() == given)
+                || view.called().is_some_and(|label| label.trim() == given)
+                || view_label(d, view).trim() == given
+        })
+        .collect();
     if let [view] = matches.as_slice() {
         return Ok(view.id);
     }
+    let reason = if matches.is_empty() { "unknown view id or label" } else { "ambiguous view label" };
     let candidates: Vec<_> = if matches.is_empty() { d.views.iter().collect() } else { matches };
-    let labels: Vec<_> = candidates.iter().take(8).map(|view| format!("{} ({})", view_label(d, view), ids::encode(view.id))).collect();
-    let reason = if candidates.iter().any(|view| view_label(d, view) == given) { "ambiguous view label" } else { "unknown view id or label" };
+    let labels: Vec<_> = candidates
+        .iter()
+        .take(8)
+        .map(|view| {
+            let label = view.saved_name().map(str::to_string).or_else(|| view.called()).unwrap_or_else(|| view_label(d, view));
+            format!("{label} ({})", ids::encode(view.id))
+        })
+        .collect();
     Err(bad(cmd, format!("{reason} `{given}`; candidate labels (up to 8): {}", labels.join(", "))))
 }
 

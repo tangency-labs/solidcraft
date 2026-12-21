@@ -47,7 +47,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&ADD_CONTRACT)
         .output(output_schema_for::<BalloonResult>)
         .params(
-            "view: a saved view's id or unambiguous label (drawing.inspect); edge: the edge its arrow points at, a point on it [x, y, z] in the design's frame, {point} or \
+            "view: a saved view's id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority); edge: the edge its arrow points at, a point on it [x, y, z] in the design's frame, {point} or \
              {body, index}, and `path` INSIDE it (not a top-level field), the occurrences its body is placed through, from the top (the part the \
              balloon numbers; at least one; a design of one part has none, so place it as a component first), e.g. \
              edge: {point: [40, 0, 0], path: [3]}; at: [x, y], the balloon's centre on paper in mm from the view's centre; parts_list?: the table it reads \

@@ -33,7 +33,7 @@ impl JsonSchema for CircleId {
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct AddParams {
-    /// An existing view id or an unambiguous label in the open drawing; ids take priority.
+    /// An existing view id (priority), saved Browser name, printed label text, or structural label in the open drawing; text is trimmed, case-sensitive, and must identify exactly one view across all forms.
     pub view: ViewIdParam,
     /// Each hole's circular rim edge: three or more for a pitch circle, one or more for the
     /// centre marks the holes make.
