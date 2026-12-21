@@ -8447,11 +8447,16 @@ fn bound_trim_pair(
             && structured.is_none()
             && trim_on_higher_degree_end_row(k, surface, wn, &net.net)?;
         if far || cover_end_row {
-            if let Some(bound) =
-                structured_pair_bound(k, cn, c_slack, wn, net, range, true, || {
-                    Ok(Some(to_surface))
-                })?
-            {
+            if cover_end_row {
+                k.check_cancelled(OP)?;
+            }
+            let bound = structured_pair_bound(k, cn, c_slack, wn, net, range, true, || {
+                Ok(Some(to_surface))
+            })?;
+            if cover_end_row {
+                k.check_cancelled(OP)?;
+            }
+            if let Some(bound) = bound {
                 if meets(bound) {
                     return finish(memo_key, TrimBoundOutcome::Proved(bound));
                 }
