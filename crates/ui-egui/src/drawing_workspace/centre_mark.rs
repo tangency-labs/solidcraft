@@ -73,7 +73,7 @@ fn shaded(app: &SolveApp, view: u64) -> bool {
 /// Whether `edge` has a centre to mark: a circle or an arc in the model, not a line, an outline,
 /// an ellipse or a curve round only as the view sees it ([`Picked::has_centre`]).
 fn round(app: &SolveApp, edge: &Picked) -> bool {
-    !edge.is_outline() && matches!(edge.shape, Shape::Round(_)) && edge.has_centre(app)
+    !edge.is_outline() && matches!(edge.shape, Shape::Round(_)) && edge.has_centre(app, None)
 }
 
 /// Marks the centre of `edge` in view `view`, one undo step. A refusal (a part the view leaves

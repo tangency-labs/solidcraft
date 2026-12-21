@@ -196,7 +196,7 @@ fn smaller_angle(a: [Vec2; 2], b: [Vec2; 2]) -> Option<(Vec2, Vec2, f64)> {
 ///
 /// `at` is on the sheet, as the picks are drawn. Which way it measures is worked out on the view's own
 /// axes ([`Picked::on_view`]), as the command reads it, so horizontal and vertical turn with the view.
-pub(crate) fn kind_for(app: &SolveApp, picks: &[Picked], at: Vec2) -> Option<Value> {
+pub(crate) fn kind_for(app: &SolveApp, view: u64, picks: &[Picked], at: Vec2) -> Option<Value> {
     // The picks are all of one view, so of one turn.
     let at = picks.first()?.turn.back(at);
     if picks.iter().any(Picked::is_outline) {
@@ -220,16 +220,16 @@ pub(crate) fn kind_for(app: &SolveApp, picks: &[Picked], at: Vec2) -> Option<Val
                 }
                 None => {
                     let dir = (a[1] - a[0]).normalized()?;
-                    json!({"linear": {"a": first.end(app)?, "b": second.end(app)?, "direction": across(dir)}})
+                    json!({"linear": {"a": first.end(app, view)?, "b": second.end(app, view)?, "direction": across(dir)}})
                 }
             },
-            (Shape::Straight([p, q]), Shape::Round(_)) if second.has_centre(app) => {
-                json!({"linear": {"a": second.centre(), "b": first.end(app)?, "direction": across((q - p).normalized()?)}})
+            (Shape::Straight([p, q]), Shape::Round(_)) if second.has_centre(app, Some(view)) => {
+                json!({"linear": {"a": second.centre(), "b": first.end(app, view)?, "direction": across((q - p).normalized()?)}})
             }
-            (Shape::Round(_), Shape::Straight([p, q])) if first.has_centre(app) => {
-                json!({"linear": {"a": first.centre(), "b": second.end(app)?, "direction": across((q - p).normalized()?)}})
+            (Shape::Round(_), Shape::Straight([p, q])) if first.has_centre(app, Some(view)) => {
+                json!({"linear": {"a": first.centre(), "b": second.end(app, view)?, "direction": across((q - p).normalized()?)}})
             }
-            (Shape::Round(c), Shape::Round(d)) if first.has_centre(app) && second.has_centre(app) => {
+            (Shape::Round(c), Shape::Round(d)) if first.has_centre(app, Some(view)) && second.has_centre(app, Some(view)) => {
                 json!({"linear": {"a": first.centre(), "b": second.centre(), "direction": axis_name(linear_axis(c, d, at))}})
             }
             _ => return None,
@@ -398,7 +398,7 @@ pub(crate) fn overall_direction(a: Vec2, b: Vec2) -> Option<&'static str> {
 /// What `drawing.dimension.add` takes for the picks with the text at `at`, or `None` when they make
 /// no dimension.
 fn params_for(app: &SolveApp, draft: &Draft, at: Vec2) -> Option<Value> {
-    let kind = overall_kind(draft).or_else(|| kind_for(app, &draft.picks, at))?;
+    let kind = overall_kind(draft).or_else(|| kind_for(app, draft.view, &draft.picks, at))?;
     // A radius's or a sphere's text goes where the pointer is, its leader turned to it; the others'
     // line or arc passes through the pointer, their text on it, as a sketch dimension's line does.
     let drag = if kind.get("radial").is_some() || kind.get("flat_radial").is_some() || kind.get("sphere").is_some() {
@@ -508,7 +508,7 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
                 // rather than taken and then a place on the sheet asked for in vain (#20181).
                 let mut picks = d.picks.clone();
                 picks.push(picked);
-                if kind_for(app, &picks, point).is_some() {
+                if kind_for(app, d.view, &picks, point).is_some() {
                     d.picks = picks;
                     d.preview = None;
                 } else {
@@ -584,6 +584,11 @@ mod tests {
         mesh.edges.iter().position(|line| line.iter().all(|p| on(*p))).unwrap()
     }
 
+    /// The id of the view `drawing.view.base` replied with, as a pick's draft keeps it.
+    fn view_id(view: &Value) -> u64 {
+        solidcraft_engine::doc::ids::decode(view.as_str().expect("a view id")).expect("an encoded view id")
+    }
+
     fn add(app: &mut SolveApp, view: &Value, kind: Value) -> Result<Value, String> {
         app.session.execute("drawing.dimension.add", &json!({"view": view, "kind": kind})).map_err(|e| e.to_string())
     }
@@ -628,7 +633,7 @@ mod tests {
         };
         let line = |z: f64| Shape::Straight([Vec2::new(0.0, z), Vec2::new(20.0, z)]);
         for picks in [[pick(bottom, line(0.0)), pick(top, line(10.0))], [pick(rim, Shape::Round(Vec2::new(10.0, 10.0))), pick(bottom, line(0.0))]] {
-            let kind = kind_for(&app, &picks, Vec2::new(30.0, 5.0)).unwrap();
+            let kind = kind_for(&app, view_id(&view), &picks, Vec2::new(30.0, 5.0)).unwrap();
             add(&mut app, &view, kind.clone()).unwrap_or_else(|e| panic!("{kind}: {e}"));
         }
     }
@@ -682,7 +687,7 @@ mod tests {
             ([pick("Lower", lower_bot, line(0.0)), pick("Lower", lower_seam, line(10.0))], 10.0),
             ([pick("Lower", hole_rim, Shape::Round(Vec2::new(10.0, 5.0))), pick("Lower", lower_seam, line(10.0))], 5.0),
         ] {
-            let kind = kind_for(&app, &picks, Vec2::new(30.0, 12.0)).unwrap();
+            let kind = kind_for(&app, view_id(&view), &picks, Vec2::new(30.0, 12.0)).unwrap();
             let added = add(&mut app, &view, kind.clone()).unwrap_or_else(|e| panic!("{kind}: {e}"));
             let value = added["value"].as_f64().unwrap_or_else(|| panic!("no value in {added}"));
             assert!((value - want_value).abs() < 1e-6, "got {value}, expected {want_value}: {added}");
@@ -734,7 +739,7 @@ mod tests {
             },
         ];
         let _ = occ1;
-        let kind = kind_for(&app, &picks, Vec2::new(30.0, 15.0)).unwrap();
+        let kind = kind_for(&app, view_id(&view), &picks, Vec2::new(30.0, 15.0)).unwrap();
         let added = add(&mut app, &view, kind.clone()).unwrap_or_else(|e| panic!("{kind}: {e}"));
         let value = added["value"].as_f64().unwrap_or_else(|| panic!("no value in {added}"));
         assert!((value - 10.0).abs() < 1e-6, "got {value}, expected 10.0: {added}");
@@ -791,7 +796,7 @@ mod tests {
             ([picked(plate_left, vert(0.0, 0.0, 6.0)), picked(boss_top, horiz(28.0, 52.0, 18.0))], Vec2::new(15.0, 12.0), 90.0),
             ([picked(front_hole, Shape::Round(Vec2::new(15.0, 3.0))), picked(boss_top, horiz(28.0, 52.0, 18.0))], Vec2::new(90.0, 10.0), 15.0),
         ] {
-            let kind = kind_for(&app, &picks, at).unwrap_or_else(|| panic!("no kind for {picks:?}"));
+            let kind = kind_for(&app, view_id(&view), &picks, at).unwrap_or_else(|| panic!("no kind for {picks:?}"));
             let added = add(&mut app, &view, kind.clone()).unwrap_or_else(|e| panic!("{kind}: {e}"));
             let value = added["value"].as_f64().unwrap_or_else(|| panic!("no value in {added}"));
             assert!((value - want_value).abs() < 1e-6, "got {value}, expected {want_value}: {added}");
@@ -805,7 +810,7 @@ mod tests {
         let (_, picked_rim) = pick(&mut app, sheet, Vec2::new(200.0, 159.0), 2.0, true).unwrap().expect("boss top rim hit on sheet");
         let (_, picked_bottom) = pick(&mut app, sheet, Vec2::new(200.0, 141.0), 2.0, true).unwrap().expect("plate bottom hit on sheet");
         assert!(matches!(picked_rim.shape, Shape::Straight(_)), "edge-on rim draws straight: {:?}", picked_rim.shape);
-        let kind = kind_for(&app, &[picked_bottom, picked_rim], Vec2::new(260.0, 150.0)).expect("sheet picks make a linear dimension");
+        let kind = kind_for(&app, view_id(&view), &[picked_bottom, picked_rim], Vec2::new(260.0, 150.0)).expect("sheet picks make a linear dimension");
         let added = add(&mut app, &view, kind.clone()).unwrap_or_else(|e| panic!("{kind}: {e}"));
         let value = added["value"].as_f64().unwrap();
         assert!((value - 18.0).abs() < 1e-6, "got {value}, expected 18.0: {added}");
@@ -846,7 +851,7 @@ mod tests {
             ends: None,
         };
         let picks = [picked(foot, Shape::Straight([Vec2::new(-10.0, 0.0), Vec2::new(10.0, 0.0)])), picked(rim, Shape::Round(Vec2::new(0.0, 15.0)))];
-        let kind = kind_for(&app, &picks, Vec2::new(20.0, 8.0)).unwrap_or_else(|| panic!("no dimension for the rim and the foot: {picks:?}"));
+        let kind = kind_for(&app, view_id(&view), &picks, Vec2::new(20.0, 8.0)).unwrap_or_else(|| panic!("no dimension for the rim and the foot: {picks:?}"));
         let mut app = app;
         let added = add(&mut app, &view, kind.clone()).unwrap_or_else(|e| panic!("{kind}: {e}"));
         let value = added["value"].as_f64().unwrap_or_else(|| panic!("no value in {added}"));
@@ -947,7 +952,7 @@ mod tests {
         let (left, right, boss) = (picked(Vec2::new(160.0, 143.0)), picked(Vec2::new(240.0, 143.0)), picked(Vec2::new(188.0, 155.0)));
         for corner in [&left, &right] {
             assert!(corner.is_part_of_cylinder(), "a corner is part of a cylinder: {corner:?}");
-            assert_eq!(kind_for(&app, std::slice::from_ref(corner), Vec2::new(200.0, 120.0)), None, "one corner alone measures nothing");
+            assert_eq!(kind_for(&app, view_id(&view), std::slice::from_ref(corner), Vec2::new(200.0, 120.0)), None, "one corner alone measures nothing");
         }
         assert!(!boss.is_part_of_cylinder(), "the boss is a whole cylinder: {boss:?}");
         let draft = Draft { sheet, revision: 0, view: 0, picks: vec![left.clone()], overall: false, preview: None };
@@ -957,7 +962,7 @@ mod tests {
         for (picks, want) in
             [(vec![left.clone(), right.clone()], 80.0), (vec![right, left.clone()], 80.0), (vec![left, boss.clone()], 28.0), (vec![boss], 24.0)]
         {
-            let kind = kind_for(&app, &picks, Vec2::new(200.0, 120.0)).unwrap_or_else(|| panic!("no kind for {picks:?}"));
+            let kind = kind_for(&app, view_id(&view), &picks, Vec2::new(200.0, 120.0)).unwrap_or_else(|| panic!("no kind for {picks:?}"));
             let added = add(&mut app, &view, kind.clone()).unwrap_or_else(|e| panic!("{kind}: {e}"));
             let value = added["value"].as_f64().unwrap_or_else(|| panic!("no value in {added}"));
             assert!((value - want).abs() < 1e-6, "got {value}, expected {want}: {kind}");
@@ -986,14 +991,14 @@ mod tests {
         };
         let (corner, boss) = (picked(Vec2::new(160.0, 143.0)), picked(Vec2::new(188.0, 155.0)));
         for (one, beside, want) in [(&corner, Vec2::new(150.0, 143.0), 8.0), (&boss, Vec2::new(178.0, 154.0), 14.0)] {
-            let kind = kind_for(&app, std::slice::from_ref(one), beside).unwrap_or_else(|| panic!("no kind beside {one:?}"));
+            let kind = kind_for(&app, view_id(&view), std::slice::from_ref(one), beside).unwrap_or_else(|| panic!("no kind beside {one:?}"));
             assert!(kind.get("linear").is_some(), "a length: {kind}");
             let added = add(&mut app, &view, kind.clone()).unwrap_or_else(|e| panic!("{kind}: {e}"));
             let value = added["value"].as_f64().unwrap_or_else(|| panic!("no value in {added}"));
             assert!((value - want).abs() < 1e-6, "got {value}, expected {want}: {kind}");
         }
-        assert_eq!(kind_for(&app, std::slice::from_ref(&corner), Vec2::new(150.0, 120.0)), None, "past its end, a corner alone measures nothing");
-        let past = kind_for(&app, std::slice::from_ref(&boss), Vec2::new(178.0, 175.0)).unwrap_or_else(|| panic!("no kind past the boss's end"));
+        assert_eq!(kind_for(&app, view_id(&view), std::slice::from_ref(&corner), Vec2::new(150.0, 120.0)), None, "past its end, a corner alone measures nothing");
+        let past = kind_for(&app, view_id(&view), std::slice::from_ref(&boss), Vec2::new(178.0, 175.0)).unwrap_or_else(|| panic!("no kind past the boss's end"));
         assert!(past.get("cylinder").is_some(), "past its end, the boss's Ø: {past}");
         // A lone corner's line waits for a second line only where it shows no length.
         let draft = Draft { sheet, revision: 0, view: 0, picks: vec![corner], overall: false, preview: None };
@@ -1028,7 +1033,7 @@ mod tests {
             };
             let (left, right, boss) = (picked(0.0, 4.0), picked(80.0, 4.0), picked(28.0, 16.0));
             for (picks, want) in [([left.clone(), right], 80.0), ([left, boss], 28.0)] {
-                let kind = kind_for(&app, &picks, Vec2::new(200.0, 120.0)).unwrap_or_else(|| panic!("{turn}: no kind for {picks:?}"));
+                let kind = kind_for(&app, view_id(&view), &picks, Vec2::new(200.0, 120.0)).unwrap_or_else(|| panic!("{turn}: no kind for {picks:?}"));
                 let added = add(&mut app, &view, kind.clone()).unwrap_or_else(|e| panic!("{turn}: {kind}: {e}"));
                 let value = added["value"].as_f64().unwrap_or_else(|| panic!("{turn}: no value in {added}"));
                 assert!((value - want).abs() < 1e-6, "{turn}: got {value}, expected {want}: {kind}");

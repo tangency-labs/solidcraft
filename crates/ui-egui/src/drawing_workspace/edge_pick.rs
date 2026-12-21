@@ -151,12 +151,15 @@ impl Picked {
         json!({"centre": {"body": self.body, "index": edge}, "path": self.path})
     }
 
-    /// Whether the engine finds this edge's centre: it is a circle or an arc in the model. A curve
-    /// round only as the view sees it, such as where two fillets meet (#25975), has a radius the
-    /// engine measures but no centre to measure from.
-    pub(super) fn has_centre(&self, app: &SolveApp) -> bool {
+    /// Whether the engine finds this edge's centre: it is a circle or an arc in the model, or, on
+    /// `view`, the view draws it as a whole circle, by the same `whole_arc` test with the view's
+    /// basis that `drawing.dimension.add` falls back to for a `{centre}` pick (#35510), such as a
+    /// cross hole's rim seen along the hole. With no view (the Center Mark and Center Line tools,
+    /// whose commands want a centre in the model), only the model's circles and arcs.
+    pub(super) fn has_centre(&self, app: &SolveApp, view: Option<u64>) -> bool {
         let pick = EdgePick::Index { body: self.body.clone(), index: self.index() };
-        app.session.doc.edge_is_round(&app.session.model, &pick, &self.path)
+        let resolved = view.and_then(|view| app.session.drawing("drawing.inspect").ok()?.resolve_view(view).ok());
+        app.session.doc.edge_has_centre(&app.session.model, &pick, &self.path, resolved.as_ref().map(|r| &r.basis))
     }
 
     /// The edge as a drawing's record names it, found on the model now: `None` when it isn't found
@@ -202,8 +205,8 @@ impl Picked {
     /// One end of a straight edge as a corner: named by the edges of this body that meet there
     /// so a corner shared with another touching body is unambiguous (#25108), falling back to the
     /// start point if no unique edge set names an end, or to the circle's centre when the edge is
-    /// a round edge seen edge-on (#25581).
-    pub(super) fn end(&self, app: &SolveApp) -> Option<Value> {
+    /// a round edge seen edge-on (#25581), or one `view` draws round ([`Picked::has_centre`]).
+    pub(super) fn end(&self, app: &SolveApp, view: u64) -> Option<Value> {
         let pick = EdgePick::Index { body: self.body.clone(), index: self.index() };
         if let Ok(edges) = app.session.doc.edge_corner_edges(&app.session.model, &pick, &self.path) {
             let edges: Vec<Value> = edges.into_iter().map(|index| json!({"body": self.body, "index": index})).collect();
@@ -212,7 +215,7 @@ impl Picked {
         if let Ok([start, _]) = app.session.doc.edge_line(&app.session.model, &pick, &self.path) {
             return Some(json!({"point": [start.x, start.y, start.z], "path": self.path}));
         }
-        app.session.doc.edge_is_round(&app.session.model, &pick, &self.path).then(|| self.centre())
+        self.has_centre(app, Some(view)).then(|| self.centre())
     }
 }
 

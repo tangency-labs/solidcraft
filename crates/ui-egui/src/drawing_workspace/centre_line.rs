@@ -113,7 +113,7 @@ pub(crate) fn on_sheet(
 /// Mark tool asks. A curved face's round outline (a sphere's) is no edge, and a curve round only as
 /// the view sees it has no centre ([`Picked::has_centre`]).
 fn is_hole(app: &SolveApp, pick: &Picked) -> bool {
-    matches!(pick.shape, Shape::Round(_)) && !pick.is_outline() && pick.has_centre(app)
+    matches!(pick.shape, Shape::Round(_)) && !pick.is_outline() && pick.has_centre(app, None)
 }
 
 /// A click on a hole of view `view` on sheet `sheet`: a hole of the set leaves it, any other joins

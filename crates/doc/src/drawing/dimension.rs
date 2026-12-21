@@ -989,6 +989,27 @@ impl Document {
         picker.edge(pick).and_then(|(body, edge)| picker.round(body, edge)).is_ok()
     }
 
+    /// Whether the edge `pick` names has a centre a `{centre}` pick can name on a view drawn on
+    /// `basis`: it is a circle or an arc in the model ([`Document::edge_is_round`]), or the view
+    /// draws it as one, as [`Document::corner_reference_on`] accepts it (#35510). With no basis,
+    /// only the model's circles and arcs.
+    pub fn edge_has_centre(&self, model: &Model, pick: &EdgePick, path: &[u64], basis: Option<&Plane>) -> bool {
+        let mut picker = Picker::new(self, model, path);
+        let Ok((body, edge)) = picker.edge(pick) else { return false };
+        picker.round(body, edge).is_ok() || basis.is_some_and(|basis| self.round_in_view(model, &picker, body, edge, path, basis))
+    }
+
+    /// Whether edge `edge` of body `body`, found by `picker`, is a whole circle as a view on `basis`
+    /// draws it: the test `radial` reads it by ([`Lookup::whole_arc`]), one for the engine and the
+    /// drawing UI alike.
+    fn round_in_view(&self, model: &Model, picker: &Picker<'_>, body: usize, edge: usize, path: &[u64], basis: &Plane) -> bool {
+        let Ok((name, feature, names)) = picker.names(body, &[edge]) else { return false };
+        names.into_iter().next().is_some_and(|name_of_edge| {
+            let edge = ModelEdge { body: name, origin_feature: feature, name: name_of_edge, path: path.to_vec() };
+            Lookup::new(self, model).whole_arc(&edge, basis).is_ok()
+        })
+    }
+
     /// The two round edges (circles or arcs, as [`Document::edge_is_round`] reads them) that bound
     /// the face `pick` names, by their index among its body's edges: a whole cylinder's two rims, or
     /// a rounded corner's two end arcs. The length that face's outline shows runs between their
@@ -1536,13 +1557,7 @@ impl Document {
                 if let Err(refused) = picker.round(body, edge) {
                     // Not a circle in the model, but the view may draw it as one, as `radial` reads
                     // it: where a cross hole meets a cylinder, seen along the hole (#35510).
-                    let Some(view) = view else { return Err(refused) };
-                    let (name, feature, names) = picker.names(body, &[edge]).map_err(|_| refused.clone())?;
-                    let seen = names.into_iter().next().is_some_and(|name_of_edge| {
-                        let edge = ModelEdge { body: name, origin_feature: feature, name: name_of_edge, path: path.to_vec() };
-                        Lookup::new(self, model).whole_arc(&edge, &view.basis).is_ok()
-                    });
-                    if !seen {
+                    if !view.is_some_and(|view| self.round_in_view(model, &picker, body, edge, path, &view.basis)) {
                         return Err(refused);
                     }
                 }
