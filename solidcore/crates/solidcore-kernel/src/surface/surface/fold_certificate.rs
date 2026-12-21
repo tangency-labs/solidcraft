@@ -1653,10 +1653,10 @@ impl NetNormals {
     /// cost nothing, where a cone would reach past a quarter turn by its half angle. A piece
     /// neither within the angle nor past it everywhere is split (as in
     /// [`NetNormals::interval`]), at most [`PAST_SPLITS`] times and [`PAST_PIECES`] pieces in
-    /// all. A piece past it everywhere is
-    /// a witness only where `on_face` takes its centre (the domain may be larger than the
-    /// face); else its quarters are offered, breadth first, at most [`PAST_TRIES`] centres in
-    /// all.
+    /// all. A piece past it everywhere gives a witness only at a point `on_face` takes (the
+    /// domain may be larger than the face): its centre and its quarters' centres, breadth first
+    /// ([`witness_in_box`]), at most [`PIECE_TRIES`] points for a piece and [`PAST_TRIES`] in
+    /// all. `d` need not be unit: it is scaled exactly ([`scaled_direction`]).
     ///
     /// # Errors
     ///
@@ -1670,11 +1670,11 @@ impl NetNormals {
         angle: f64,
         on_face: &mut dyn FnMut(Point2) -> Result<bool>,
     ) -> Result<NetPast> {
+        let Some(d) = scaled_direction(d) else {
+            return Ok(NetPast::Unknown);
+        };
         let len = d.length();
-        if !(d.x.is_finite()
-            && d.y.is_finite()
-            && d.z.is_finite()
-            && len.is_finite()
+        if !(len.is_finite()
             && above(len, 0.0)
             && angle.is_finite()
             && (0.0..=core::f64::consts::PI).contains(&angle))
@@ -1684,12 +1684,9 @@ impl NetNormals {
         let form = &self.form;
         let b = Binomials::new();
         let spans = Spans::of(form);
-        // (rect, splits so far, proved past everywhere)
-        let mut stack: Vec<(Rect, usize, bool)> = spans
-            .rects(domain)
-            .into_iter()
-            .map(|r| (r, 0, false))
-            .collect();
+        // (rect, splits so far)
+        let mut stack: Vec<(Rect, usize)> =
+            spans.rects(domain).into_iter().map(|r| (r, 0)).collect();
         if stack.is_empty() {
             return Ok(NetPast::Unknown);
         }
@@ -1700,62 +1697,36 @@ impl NetNormals {
         let mut work = 0_usize;
         let mut tries = 0_usize;
         let mut open = false;
-        // pieces proved past everywhere whose centres weren't the face's: their quarters are
-        // offered breadth first, before the undecided pieces are split further, so the tries
-        // spread over the piece rather than down one corner of it
-        let mut witnesses: std::collections::VecDeque<(Rect, usize)> =
-            std::collections::VecDeque::new();
-        loop {
-            let (r, depth, past) = match witnesses.pop_front() {
-                Some((r, depth)) => (r, depth, true),
-                None => match stack.pop() {
-                    Some((r, depth, past)) => (r, depth, past),
-                    None => break,
-                },
-            };
+        while let Some((r, depth)) = stack.pop() {
             k.check_cancelled(OP_PAST)?;
             work = work.saturating_add(1);
             if work > form.max_pieces.min(PAST_PIECES) {
                 return Ok(NetPast::Unknown);
             }
-            let last = depth >= PAST_SPLITS;
-            let side = if past {
-                Some(Side::Past)
-            } else {
-                spans.side(form, &r, &b, d, cos, len)?
-            };
-            match side {
+            match spans.side(form, &r, &b, d, cos, len)? {
                 Some(Side::Within) => {}
                 Some(Side::Past) => {
-                    if tries < PAST_TRIES {
-                        tries += 1;
-                        let uv = r.centre();
-                        if on_face(uv)? {
-                            return Ok(NetPast::Somewhere(uv));
-                        }
+                    // its own share of the tries, so a piece mostly off the face (the box can
+                    // hold more of the surface than the face) leaves some for the others
+                    let share = PIECE_TRIES.min(PAST_TRIES.saturating_sub(tries));
+                    let (found, used) = witness_in(k, r, share, on_face)?;
+                    tries = tries.saturating_add(used);
+                    if let Some(uv) = found {
+                        return Ok(NetPast::Somewhere(uv));
                     }
-                    if last || tries >= PAST_TRIES {
-                        open = true;
-                    } else {
-                        witnesses
-                            .extend(r.splits(form.split_v).into_iter().map(|q| (q, depth + 1)));
+                    open = true;
+                    // no more points to offer: neither answer can be proved now
+                    if tries >= PAST_TRIES {
+                        return Ok(NetPast::Unknown);
                     }
                 }
                 Some(Side::Open) | None => {
-                    if last {
+                    if depth >= PAST_SPLITS {
                         open = true;
                     } else {
-                        stack.extend(
-                            r.splits(form.split_v)
-                                .into_iter()
-                                .map(|q| (q, depth + 1, false)),
-                        );
+                        stack.extend(r.splits(form.split_v).into_iter().map(|q| (q, depth + 1)));
                     }
                 }
-            }
-            // undecided, and no more centres to offer: neither answer can be proved now
-            if open && tries >= PAST_TRIES {
-                return Ok(NetPast::Unknown);
             }
         }
         Ok(if open {
@@ -1766,6 +1737,82 @@ impl NetNormals {
     }
 }
 
+/// `d` scaled by an exact power of two to its largest component in `[1, 2)`: the same direction
+/// and sense, with a length that rounds as a unit vector's does (a direction stored far below or
+/// above 1, whose squared components would underflow or overflow, included). `None` for a
+/// direction with a component not finite, or of no length.
+pub(crate) fn scaled_direction(d: Vec3) -> Option<Vec3> {
+    let largest = |v: Vec3| v.x.abs().max(v.y.abs()).max(v.z.abs());
+    let m = largest(d);
+    if !(m.is_finite() && m > 0.0) {
+        return None;
+    }
+    // a subnormal largest component first moved up by `2^600`, exactly
+    let (d, m) = if m < f64::MIN_POSITIVE {
+        let up = d * f64::from_bits((1023 + 600) << 52);
+        (up, largest(up))
+    } else {
+        (d, m)
+    };
+    // `2^-e` for `m` in `[2^e, 2^(e + 1))`, from the biased exponent
+    let biased = (m.to_bits() >> 52) & 0x7ff;
+    if !(1..=2045).contains(&biased) {
+        return None;
+    }
+    Some(d * f64::from_bits((2046 - biased) << 52))
+}
+
+/// A point of `domain` that `on_face` takes, offered breadth first: its centre, then its
+/// quarters' centres, then theirs, at most `budget` points in all (a trim depends on both
+/// parameters, so the pieces are always quartered, whatever the normal depends on). The point
+/// found, if any, and how many points were offered.
+///
+/// # Errors
+///
+/// Cancellation, and those of `on_face`.
+pub(crate) fn witness_in_box(
+    k: &Kernel,
+    domain: &Extent2d,
+    budget: usize,
+    on_face: &mut dyn FnMut(Point2) -> Result<bool>,
+) -> Result<(Option<Point2>, usize)> {
+    let (lo, hi) = (domain.min(), domain.max());
+    if !(lo.x.is_finite() && lo.y.is_finite() && hi.x.is_finite() && hi.y.is_finite()) {
+        return Ok((None, 0));
+    }
+    witness_in(
+        k,
+        Rect {
+            x: [lo.x, hi.x],
+            y: [lo.y, hi.y],
+        },
+        budget,
+        on_face,
+    )
+}
+
+/// [`witness_in_box`] over the piece `r`.
+fn witness_in(
+    k: &Kernel,
+    r: Rect,
+    budget: usize,
+    on_face: &mut dyn FnMut(Point2) -> Result<bool>,
+) -> Result<(Option<Point2>, usize)> {
+    let mut queue = std::collections::VecDeque::from([r]);
+    let mut used = 0_usize;
+    while used < budget {
+        let Some(r) = queue.pop_front() else { break };
+        k.check_cancelled(OP_PAST)?;
+        used += 1;
+        let uv = r.centre();
+        if on_face(uv)? {
+            return Ok((Some(uv), used));
+        }
+        queue.extend(r.splits(true));
+    }
+    Ok((None, used))
+}
+
 /// What [`NetNormals::past`] finds over a domain.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum NetPast {
@@ -1774,13 +1821,14 @@ pub(crate) enum NetPast {
     /// Every normal of a piece about this point (one `on_face` took) does.
     Somewhere(Point2),
     /// Neither is proved: a piece of the last split undecided or without a normal's frame,
-    /// past the work bound, or a piece past the angle whose centres `on_face` never took.
+    /// past the work bound, or a piece past the angle none of whose points offered `on_face`
+    /// took.
     Unknown,
 }
 
 /// The most times a piece of [`NetNormals::past`] is split. Only pieces neither within the
-/// angle nor past it are split, so the work grows with how close the normals come to the
-/// angle, not with the face.
+/// angle nor past it are split (a piece past it is searched for a point of the face instead), so
+/// the work grows with how close the normals come to the angle, not with the face.
 const PAST_SPLITS: usize = 16;
 
 /// The most pieces [`NetNormals::past`] judges (below the net's own work bound where that is
@@ -1789,9 +1837,13 @@ const PAST_SPLITS: usize = 16;
 /// bound, about a million pieces for a flat net: past this, nothing is proved.
 const PAST_PIECES: usize = 1 << 13;
 
-/// The most piece centres [`NetNormals::past`] offers `on_face` (each a classification
+/// The most points [`NetNormals::past`] offers `on_face` in all (each a classification
 /// against the face's trim).
 pub(crate) const PAST_TRIES: usize = 64;
+
+/// The most points [`NetNormals::past`] offers `on_face` for one piece past the angle: its share
+/// of [`PAST_TRIES`], so that one piece mostly off the face leaves tries for the others.
+pub(crate) const PIECE_TRIES: usize = 16;
 
 /// The operation path of [`NetNormals::past`]'s cancel polls.
 const OP_PAST: &str = "surface::fold_certificate::NetNormals::past";

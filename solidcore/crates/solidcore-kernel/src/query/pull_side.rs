@@ -320,12 +320,10 @@ pub fn normals_past(
     direction: Vec3,
     angle: f64,
 ) -> Result<Vec<Option<NormalPast>>> {
-    let len = direction.length();
-    if !(len.is_finite()
-        && len > 0.0
-        && angle.is_finite()
-        && (0.0..=core::f64::consts::PI).contains(&angle))
-    {
+    // any length, however small: only its sense counts ([`normal_angle_past`] scales it)
+    let finite = direction.x.is_finite() && direction.y.is_finite() && direction.z.is_finite();
+    let some = direction.x != 0.0 || direction.y != 0.0 || direction.z != 0.0;
+    if !(finite && some && angle.is_finite() && (0.0..=core::f64::consts::PI).contains(&angle)) {
         return Err(SolidError::invalid_input(
             OP,
             "a direction with no length, an angle outside a half turn, or a number not finite",

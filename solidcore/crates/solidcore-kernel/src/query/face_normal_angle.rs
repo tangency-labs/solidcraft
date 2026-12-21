@@ -8,7 +8,8 @@
 //! |---------------------------|--------------------------------------------------------|
 //! | [`normal_angle_interval`] | plane, cylinder, cone, sphere, ring torus, ball patch  |
 //! |                           | B-spline net, extrusion of a B-spline generator        |
-//! | [`normal_angle_past`]     | B-spline net, extrusion of a B-spline generator        |
+//! | [`normal_angle_past`]     | B-spline net, extrusion of a B-spline generator; any   |
+//! |                           | other surface by its interval                          |
 //!
 //! **Closed forms** (plane, cylinder, cone, sphere, ring torus; a ball patch by its sphere,
 //! where its net is certified on it). The ball that holds the face's proved box (for a ball
@@ -100,7 +101,9 @@ use crate::surface::cone::Cone;
 use crate::surface::implicit::Implicit;
 use crate::surface::recognise::{analytic_of, Recognised};
 use crate::surface::surf_of_extrusion::SurfOfExtrusion;
-use crate::surface::surface::fold_certificate::{NetNormals, NetPast};
+use crate::surface::surface::fold_certificate::{
+    scaled_direction, witness_in_box, NetNormals, NetPast, PAST_TRIES,
+};
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::Surface;
 use crate::topology::edgeuse::p1 as eu1;
@@ -958,18 +961,21 @@ pub enum NormalPast {
 /// trim by the face's own UV classification (`face_classify_uv`, decisively inside, not on
 /// an edge); the classification is the kernel's, within its tolerances.
 ///
-/// Any other surface (an analytic one, a ball patch) is read from its proved interval, whose
-/// closed forms are tight: `Nowhere` where it ends within the angle, `Somewhere` (a point of the
-/// face) where it starts past it. `None` where that interval straddles the angle or there is
-/// none, any net [`normal_angle_interval`] proves nothing for, a direction of no length,
-/// an angle outside `0..=pi`, a piece left undecided at the last split (the face's normals
-/// reaching the angle exactly, or a pole), past the work bound, or a construction the kernel
-/// refuses on the way. Thresholds and words are the caller's.
+/// Any other surface (an analytic one, a ball patch) is read from its proved interval
+/// ([`normal_angle_interval_on_arc`]), whose closed forms are tight: `Nowhere` where it ends
+/// within the angle, `Somewhere` (a point of the face) where it starts past it. `None` where that
+/// interval straddles the angle or there is none, any net [`normal_angle_interval`] proves
+/// nothing for, a direction with a component not finite or of no length (it may be of any
+/// length: it is scaled exactly), an angle outside `0..=pi`, a piece left undecided at the last
+/// split (the face's normals reaching the angle exactly, or a pole), normals past the angle where
+/// no point offered classified inside the face, past the work bound, or a construction the
+/// kernel refuses on the way. Thresholds and words are the caller's.
 ///
 /// # Errors
 ///
-/// Cancellation and the errors [`native_failure`] passes on (an unported call, the port's
-/// invariants, a dangling id); a refused construction is `None`.
+/// Cancellation and the errors [`native_failure`] passes on (a spent budget, a call not ported or
+/// not prepared, the port's invariants, trims not available, a dangling id, a result not
+/// certified); a refused construction is `None`.
 pub fn normal_angle_past(
     k: &Kernel,
     b: &mut Brep,
@@ -990,7 +996,10 @@ fn past(
     direction: Vec3,
     angle: f64,
 ) -> Result<Option<NormalPast>> {
-    // (`direction` as given: `NetNormals::past` bounds its length itself)
+    // scaled exactly, so its length rounds as a unit vector's whatever it is stored as
+    let Some(direction) = scaled_direction(direction) else {
+        return Ok(None);
+    };
     let use_ = b.faceuse(fu)?;
     if use_.face != Some(f) || use_.orientation == OrientType::Unknown {
         return Ok(None);
@@ -1030,16 +1039,19 @@ fn past(
 
 /// Whether `uv` classifies decisively inside face `f` ([`face_classify_uv`]): not on an edge,
 /// outside or undecided. A classification the kernel can't make (a refused construction) is
-/// not taken; the errors [`native_failure`] passes on (a cancel, an unported call, the port's
-/// invariants, trims not available, a dangling id) stop the caller.
+/// not taken; the errors [`native_failure`] passes on (a cancel or a spent budget, a call not
+/// ported or not prepared, the port's invariants, trims not available, a dangling id, a result
+/// not certified) stop the caller.
 fn inside_face(k: &Kernel, b: &mut Brep, f: FaceId, uv: Point2) -> Result<bool> {
     Ok(native_failure(face_classify_uv(k, b, f, uv))? == Some(PointClassType::Face))
 }
 
 /// [`normal_angle_past`] of a face on a surface other than a net, read from its proved interval
-/// ([`normal_angle_interval`]: closed forms, tight but for rounding): `Nowhere` where its upper
-/// end is within `angle`, `Somewhere` (the first of its UV box's centre and its trim curves'
-/// middles that classifies inside it) where its lower end is past `angle`, else `None`.
+/// ([`normal_angle_interval_on_arc`], the narrowed range the pull-side facts read: closed forms,
+/// tight but for rounding): `Nowhere` where its upper end is within `angle`; `Somewhere` where its
+/// lower end is past `angle`, at a point of the face's proved UV box that classifies inside it
+/// (every point of the face is one; the box's centre, then its quarters', breadth first, at most
+/// [`PAST_TRIES`]: the centre of a washer's face is in its hole); else `None`.
 fn past_by_interval(
     k: &Kernel,
     b: &mut Brep,
@@ -1051,7 +1063,7 @@ fn past_by_interval(
     if !(angle.is_finite() && (0.0..=PI).contains(&angle)) {
         return Ok(None);
     }
-    let Some([lo, hi]) = interval(k, b, f, fu, direction)? else {
+    let Some([lo, hi]) = normal_angle_interval_on_arc(k, b, f, fu, direction)? else {
         return Ok(None);
     };
     if hi <= angle {
@@ -1063,18 +1075,17 @@ fn past_by_interval(
     let Some(domain) = proved_uv_box(k, b, f, &mut None)? else {
         return Ok(None);
     };
-    for uv in candidate_uvs(k, b, f, domain.evaluate(0.5, 0.5))? {
-        if inside_face(k, b, f, uv)? {
-            let Some(surface) = fp2::surface(b, f)? else {
-                return Ok(None);
-            };
-            return Ok(Some(NormalPast::Somewhere {
-                uv,
-                point: surface.evaluate_point(k, uv)?,
-            }));
-        }
-    }
-    Ok(None)
+    let (found, _) = witness_in_box(k, &domain, PAST_TRIES, &mut |uv| inside_face(k, b, f, uv))?;
+    let Some(uv) = found else {
+        return Ok(None);
+    };
+    let Some(surface) = fp2::surface(b, f)? else {
+        return Ok(None);
+    };
+    Ok(Some(NormalPast::Somewhere {
+        uv,
+        point: surface.evaluate_point(k, uv)?,
+    }))
 }
 
 /// The normals of the extrusion `e`'s own net, in the face's UV parameters (swapped or not),
@@ -1922,10 +1933,10 @@ mod tests {
     /// centre (a face's box can hold more of the surface than the face): on the flat net leaning
     /// back 0.02°, offered only the corner `u, v < 0.2`, the search finds a point there within a
     /// few tries, the pieces' quarters tried breadth first; offered nothing, it proves nothing
-    /// after its tries; a classification's error stops it.
+    /// after the piece's share of the tries; a classification's error stops it.
     #[test]
     fn a_piece_past_the_angle_is_a_witness_only_where_the_face_takes_its_centre() {
-        use crate::surface::surface::fold_certificate::PAST_TRIES;
+        use crate::surface::surface::fold_certificate::PIECE_TRIES;
         let mut k = Kernel::default();
         let (surface, d) = flat_and_leaning(0.02 * PI / 180.0);
         let (b, f) = sheet_on(&mut k, surface, 1e-6).unwrap();
@@ -1952,7 +1963,7 @@ mod tests {
                 Ok(false)
             })
             .unwrap();
-        assert_eq!((none, offered), (NetPast::Unknown, PAST_TRIES));
+        assert_eq!((none, offered), (NetPast::Unknown, PIECE_TRIES));
         let e = normals
             .past(&k, &domain, reversed, d, angle, &mut |_| {
                 Err(SolidError::invalid_input(
