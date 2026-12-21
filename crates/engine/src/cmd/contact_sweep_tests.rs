@@ -429,6 +429,32 @@ fn over_budget_sweep_errors_and_restores_document() {
     assert!((rail_value(&s) - 10.0).abs() < 1e-6);
 }
 
+/// A body meshed past the contact mesh limit is named with where it is placed, its triangle and
+/// vertex counts against the limits, the chord, and its faces with the most triangles; Joint Sweep,
+/// Find Limits and Interference give that reason without the advice to list fewer parts, which
+/// does not raise the limit.
+#[test]
+fn a_body_meshed_past_the_limit_is_named_with_its_counts() {
+    let mut s = slider();
+    run(&mut s, "motion.study", json!({"name": "Slide", "steps": 4, "keys": [{"joint": "Rail", "points": [[0, 10], [4, 0]]}]}));
+    for (command, p) in [
+        ("joint.sweep", json!({"joint": "Rail", "from": 10, "to": 0})),
+        ("joint.find_limits", json!({"joint": "Rail"})),
+        ("motion.interference", json!({"study": "Slide"})),
+    ] {
+        let error = super::with_triangle_limit(4, || s.execute(command, &p)).unwrap_err().to_string();
+        let named = ["A:1", "B:1"].iter().any(|place| {
+            s.model.state().bodies.iter().any(|b| error.contains(&format!("body `{}` in `{place}` is too finely meshed for a contact sweep", b.name)))
+        });
+        assert!(named, "{command}: {error}");
+        assert!(error.contains("12 triangles (at most 4) and 24 vertices"), "{command}: {error}");
+        assert!(error.contains("chord of 0.0173 mm"), "{command}: {error}");
+        assert!(error.contains("most triangles on face "), "{command}: {error}");
+        assert!(error.contains("sliver or very small feature"), "{command}: {error}");
+        assert!(!error.contains("list the `occurrences`"), "{command}: {error}");
+    }
+}
+
 #[test]
 fn thin_tilted_plates_cannot_cross_between_axis_bound_samples() {
     let mut s = Session::default();
