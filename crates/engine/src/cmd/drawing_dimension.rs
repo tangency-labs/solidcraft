@@ -243,8 +243,14 @@ fn add_record(s: &mut Session, request: AddParams) -> Result<(u64, Option<Resolv
     // Which bodies this view draws, before the picks borrow `s`. A corner two bodies share is the
     // one the view draws (#25952). A view that can't be resolved keeps today's errors.
     let drawn = crate::drawing_view::drawn_view(s, &record, view).ok();
+    // Resolve picks on the view's evaluated configuration session when the view rebuilds a
+    // different configuration/model state (`choice.evaluates()`). Exploded and posed views only
+    // move the design's existing parts, and callers pass design-space coordinates against `s`.
     let mut sessions = crate::drawing_view::ViewSessions::new(s);
-    let from = sessions.of_view(&record, view);
+    let from: &Session = match record.resolve_view(view).ok().map(|v| sessions.choice(&v)) {
+        Some(choice) if choice.evaluates() => sessions.drawing(&choice).map_or(&*s, |(from, _)| from),
+        _ => &*s,
+    };
     let names = Names { s: from, drawn: drawn.as_ref(), cmd: ADD };
     let (doc, model) = (&from.doc, &from.model);
     let edge = |e: &EdgeParam| names.edge(e);
