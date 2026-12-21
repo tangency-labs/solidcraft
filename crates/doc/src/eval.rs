@@ -4727,6 +4727,9 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // once: a bolted plate drilled the plate alone and left its members whole, and its inputs
         // read the same, so a design that comes out differently says so.
         "joint-plate-member-holes-21885".hash(&mut h);
+        // And again for stage 6's weld runs: a plate saved before them has none in its results,
+        // which the weld schedule and the viewport's weld lines read.
+        "joint-plate-weld-runs-21885".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::SheetHem { .. }) {
         // Saved hems predating one beside a contour flange's bend stopping where the bend starts
