@@ -1197,8 +1197,7 @@ fn riser_rounds_on_concentric_treads_meet_without_a_connecting_face() {
     assert!((mid.x - d).abs() < 1e-10 && (mid.y - t).abs() < 1e-10 && (mid.z - 5.0).abs() < 1e-10, "{mid:?}");
 }
 
-/// The convex round abandons tangency to the consumed riser; the
-/// concave round keeps its ordinary tread contact; the rounds share one edge.
+/// Both rounds stay tangent to their treads and share one edge after consuming the riser.
 fn assert_consumed_riser(s: &mut Session, body_name: &str, radius: f64, seam: [f64; 3], riser_x: f64, expected: f64, face_count: usize) {
     let actual = valid_volume(s, body_name);
     assert!((actual - expected).abs() <= 1e-9 * expected, "{actual} vs {expected}");
@@ -1265,16 +1264,14 @@ fn riser_rounds_on_radial_concentric_treads_consume_the_riser() {
         // Reverse pick order as well: placement must not depend on edge order.
         let edges = if radius == 1.0 { json!([[0, 12.5, 5], [0, 11, 5]]) } else { json!([[0, 11, 5], [0, 12.5, 5]]) };
         run(&mut s, "solid.fillet", json!({"edges":edges,"radius":radius,"tangent_chain":false}));
-        // Anchor the ordinary concave centre C1=(r,sqrt((11+r)^2-r^2)).
-        // C2 is the intersection of |C2|=12.5-r and |C2-C1|=2r,
-        // choosing the original convex side. This closed form is independent
-        // of the kernel's output; T=(C1+C2)/2 need not lie on the riser.
+        // Keep the release's convex centre C2=(-r,sqrt((12.5-r)^2-r^2)).
+        // C1 is on its tread offset |C1|=11+r and |C1-C2|=2r.
         let a = 11.0 + radius;
         let b = 12.5 - radius;
-        let c1 = [radius, (a * a - radius * radius).sqrt()];
-        let along = (a * a + b * b - 4.0 * radius * radius) / (2.0 * a);
-        let across = ((b - along) * (b + along)).sqrt();
-        let c2 = [(along * c1[0] - across * c1[1]) / a, (along * c1[1] + across * c1[0]) / a];
+        let c2 = [-radius, (b * b - radius * radius).sqrt()];
+        let along = (a * a + b * b - 4.0 * radius * radius) / (2.0 * b);
+        let across = ((a - along) * (a + along)).sqrt();
+        let c1 = [(along * c2[0] + across * c2[1]) / b, (along * c2[1] - across * c2[0]) / b];
         let t = [(c1[0] + c2[0]) / 2.0, (c1[1] + c2[1]) / 2.0];
         let alpha = c1[1].det_atan2(c1[0]);
         let beta = c2[1].det_atan2(c2[0]);
@@ -1284,14 +1281,14 @@ fn riser_rounds_on_radial_concentric_treads_consume_the_riser() {
         let hole_volume = if hole { 40.0 * std::f64::consts::PI } else { 0.0 };
         assert_consumed_riser(&mut s, "RadialStep", radius, [t[0], t[1], 5.0], 0.0, area * 10.0 - hole_volume, if hole { 8 } else { 7 });
         if radius == 1.0 {
-            assert_fixed_concave_contact_angles(&mut s);
+            assert_fixed_convex_contact_angles(&mut s);
         }
     }
 }
 
 /// Angles are read from the actual shared tread/blend edges and blend/blend
 /// edge, not inferred solely from their cylindrical surface centres.
-fn assert_fixed_concave_contact_angles(s: &mut Session) {
+fn assert_fixed_convex_contact_angles(s: &mut Session) {
     let listed = run(s, "model.faces", json!({"body":"RadialStep"}));
     let faces = listed["faces"].as_array().unwrap();
     let cylinders = |radius: f64| -> Vec<usize> {
@@ -1324,18 +1321,18 @@ fn assert_fixed_concave_contact_angles(s: &mut Session) {
         -p.x.det_atan2(p.y) * 180.0 / std::f64::consts::PI
     };
     for (actual, expected) in [
-        (angle_between(&lower, &rounds), -4.780191847),
-        (angle_between(&upper, &rounds), 4.675464520),
-        (angle_between(&rounds[..1], &rounds[1..]), -0.153184580),
+        (angle_between(&lower, &rounds), -4.467114391),
+        (angle_between(&upper, &rounds), 4.988541976),
+        (angle_between(&rounds[..1], &rounds[1..]), 0.159892876),
     ] {
         assert!((actual - expected).abs() <= 1e-9, "contact angle {actual} vs {expected} degrees");
     }
 }
 
-/// The concave flat-tread round stays centred at (13,4). Its partner is
-/// (13-sqrt(15)/2,3.5), with midpoint (13-sqrt(15)/4,3.75).
-/// Relative to the symmetric S this shifts a height-1.5 boundary by
-/// delta=1-sqrt(15)/4, adding 1.5*delta to the profile area.
+/// Release placement: the convex centre stays at (11,3.5), the concave
+/// centre is (11+sqrt(15)/2,4), and their midpoint is (11+sqrt(15)/4,3.75).
+/// Relative to the symmetric S the boundary shifts left by delta=1-sqrt(15)/4,
+/// subtracting 1.5*delta from its area. This pins 0.69.0's 779.523687548 mm³.
 #[test]
 fn riser_rounds_on_planar_treads_consume_the_riser() {
     for radius in [0.75_f64, 1.0] {
@@ -1349,9 +1346,27 @@ fn riser_rounds_on_planar_treads_consume_the_riser() {
         let offset = radius - h / 2.0;
         let w = (radius * radius - offset * offset).sqrt();
         let delta = radius - w;
-        let expected = (78.0 + h * delta) * 10.0;
-        assert_consumed_riser(&mut s, "Step", radius, [12.0 + delta, 3.75, 5.0], 12.0, expected, 9);
+        let expected = (78.0 - h * delta) * 10.0;
+        assert_consumed_riser(&mut s, "Step", radius, [12.0 - delta, 3.75, 5.0], 12.0, expected, 9);
     }
+}
+
+/// The ordinary convex tread contact is x=11, outside the tread [11.03,12].
+/// The coupled pair's contact is 13-sqrt(15)/2 > 11.03, within that tread.
+#[test]
+fn riser_rounds_on_a_narrow_tread_build_after_the_ordinary_path_refuses() {
+    let left = 11.03;
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY", "name":"Step"}));
+    run(&mut s, "sketch.line", json!({"points":[[left,0],[20,0],[20,3],[12,3],[12,4.5],[left,4.5]],"closed":true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance":"10 mm", "body_name":"Step"}));
+    run(&mut s, "solid.fillet", json!({"edges":[[12,3,5],[12,4.5,5]],"radius":1.0,"tangent_chain":false}));
+    let delta = 1.0 - 15.0_f64.sqrt() / 4.0;
+    // Remove a 4.5*left strip from the original section, then add the
+    // concave-fixed S's height-1.5 area shift. Extrusion depth remains 10.
+    let expected = (78.0 - 4.5 * left + 1.5 * delta) * 10.0;
+    assert_consumed_riser(&mut s, "Step", 1.0, [12.0 + delta, 3.75, 5.0], 12.0, expected, 9);
 }
 
 #[test]

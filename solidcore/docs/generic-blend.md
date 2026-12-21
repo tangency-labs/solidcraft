@@ -575,13 +575,17 @@ root of a scalar or a small system along the trace, solved where it is well cond
 
 **A consumed straight riser.** For opposite concavity rounds on a straight step, overlapping bands do not imply
 intersecting blend surfaces: keeping both original rounds can leave disjoint cylinders.
-For two equal circular rounds of a certified straight prism, a consumed riser between
-parallel square treads or concentric circular treads is constructed jointly: each round
+Successful ordinary blends, including rounds built in turns, keep their exact placement.
+Only after that workflow refuses, two equal circular rounds of a certified straight prism
+can consume a riser between
+parallel square treads or concentric circular treads jointly: each round
 stays tangent to its tread and the rounds touch each other. The concave round keeps
 its ordinary contact with the tread and original riser; the convex centre is placed by
 intersecting its tread offset with the circle of radius 2r about the concave centre.
 Their meeting line may lie off the original riser. Their tread contacts must remain within the original tread extents;
-otherwise the existing band refusal applies. Unequal radii, curved runs, nonuniform
+otherwise the ordinary refusal stands. `FilletSession::consume_riser` owns the section
+trace and installation; ops calls it on a fresh session after the ordinary workflow refuses.
+Unequal radii, curved runs, nonuniform
 extrusions and solutions that meet a hole retain the existing refusal. With curved treads the
 rails can instead coincide: concentric radii 11 and 12.5, joined by the line x = 47/16,
 admit opposite unit rounds whose centres are (63/16, sqrt(32895)/16) and

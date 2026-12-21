@@ -943,7 +943,7 @@ mod tests {
             .prepare_constant_radius_edges(&mut k, &edges, 0.1, 1, 1, 0.5)
             .unwrap();
         let start = std::time::Instant::now();
-        let result = session.do_fillet(&mut k);
+        let result = session.consume_riser(&mut k);
         println!(
             "large non-prism fillet wall time: {:?} ({result:?})",
             start.elapsed()
@@ -1004,6 +1004,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn paired_riser_failed_install_cannot_report_an_ordinary_success_as_a_pair() {
+        use crate::blend::fillet_executive::session::FilletSession;
+        let (mut k, mut body, edges) = fixture();
+        let mut broken = trace(&k, &mut body, &edges, &[1.0, 1.0]).unwrap().unwrap();
+        broken.section.hi = broken.section.lo;
+        let mut session = FilletSession::new(&mut k, &mut body).unwrap();
+        // These small, disjoint ordinary rounds fit. Their successful fallback
+        // must not masquerade as an installed paired-riser construction.
+        session
+            .prepare_constant_radius_edges(&mut k, &edges, 0.1, 1, 1, 0.5)
+            .unwrap();
+        session.test_riser_event(Some(broken));
+        let error = session.consume_riser(&mut k).unwrap_err();
+        assert!(matches!(
+            error.blend_failure(),
+            Some(crate::error::blend::BlendFailure::Defect { .. })
+        ));
+        assert!(session.test_ordinary_corners_entered());
+    }
+
     /// The 1.5 mm riser is consumed by two unit rounds (2r > h).
     /// Exactly two definitions and two ledger faces follow from the two arcs,
     /// while the two caps and retained treads are ordinary prism faces.
@@ -1031,9 +1052,7 @@ mod tests {
             session
                 .prepare_constant_radius_edges(&mut k, &edges, 1.0, 1, 1, 0.5)
                 .unwrap();
-            // Exercise the generic trace and finish directly, without an API shortcut.
-            session.create_corners(&k, None).unwrap();
-            session.do_filleting(&mut k, None).unwrap();
+            assert!(session.consume_riser(&mut k).unwrap());
         }
         assert!(p2::is_closed_manifold(&body).unwrap());
         let log = k.blend_face_log.as_ref().unwrap();

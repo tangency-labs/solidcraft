@@ -2109,6 +2109,7 @@ pub struct FilletSession<'target> {
     #[cfg(test)]
     pub(crate) riser_trace_times: Vec<std::time::Duration>,
     consumed_riser: Option<crate::blend::paired_riser::ConsumedRiser>,
+    consumed_riser_installed: bool,
     executive: FilletExecutive<FilletObject>,
     objects: SessionObjects<'target>,
     /// The fork's `SmFilletExecutive::m_sGnScope` (b8ec238, smlib#109): the blend
@@ -2246,6 +2247,7 @@ impl<'target> FilletSession<'target> {
             #[cfg(test)]
             riser_trace_times: Vec::new(),
             consumed_riser: None,
+            consumed_riser_installed: false,
             executive,
             objects: SessionObjects {
                 target,
@@ -2519,6 +2521,29 @@ impl<'target> FilletSession<'target> {
     #[cfg(test)]
     pub(crate) fn test_ordinary_corners_entered(&self) -> bool {
         self.ordinary_corners_entered
+    }
+
+    /// Construct a consumed-riser pair after the ordinary blend workflow refuses.
+    /// Returns false when the selected solvers do not describe this section event.
+    /// Call on a fresh session: the ordinary attempt must leave the input unchanged.
+    ///
+    /// # Errors
+    /// Cancellation, construction and topology errors propagate.
+    pub fn consume_riser(&mut self, k: &mut Kernel) -> Result<bool> {
+        self.ensure_riser_traced(k)?;
+        if self.consumed_riser.is_none() {
+            return Ok(false);
+        }
+        self.do_filleting(k, None)?;
+        if !self.consumed_riser_installed {
+            return Err(SolidError::blend(
+                OP,
+                crate::error::blend::BlendFailure::Defect {
+                    why: "the paired-riser construction was not installed",
+                },
+            ));
+        }
+        Ok(true)
     }
 
     fn ensure_riser_traced(&mut self, k: &Kernel) -> Result<()> {
@@ -2917,7 +2942,6 @@ impl<'target> FilletSession<'target> {
         error_info: Option<&mut ErrorInfo<FilletObject>>,
     ) -> Result<()> {
         crate::profile::profile_scope!(k, "blend::session::create_corners");
-        self.ensure_riser_traced(k)?;
         if self.consumed_riser.is_some() {
             return Ok(());
         }

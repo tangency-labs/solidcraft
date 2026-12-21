@@ -976,8 +976,7 @@ impl FilletSession<'_> {
     /// [`Self::create_corners`] as solidcore-ops does, opens the same scope.
     pub fn do_fillet(&mut self, k: &mut Kernel) -> Result<()> {
         crate::profile::profile_scope!(k, "blend::session::do_fillet");
-        self.ensure_riser_traced(k)?;
-        if self.consumed_riser.is_none() && self.finish_separate_ends(k)? {
+        if self.finish_separate_ends(k)? {
             return Ok(());
         }
         let tolerance = self.net_tolerance(k);
@@ -1347,6 +1346,7 @@ impl FilletSession<'_> {
                     crate::blend::definition_check::BlendFaceKind::ExactRound,
                 )?;
             }
+            self.consumed_riser_installed = true;
             return Ok(());
         }
         self.sync_self_intersection_handler();

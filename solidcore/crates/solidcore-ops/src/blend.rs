@@ -3369,6 +3369,39 @@ fn blend_impl_tried(
             )
         }),
     };
+    // Preserve every successful ordinary workflow, including its turns and band checks.
+    // The coupled section is available only once that whole workflow has refused.
+    let made = match made {
+        Err(refused)
+            if one_radius(kind, sizes)
+                && corners == Corners::Filled
+                && setbacks.is_empty()
+                && edge_turns.is_empty()
+                && !any_swept(options.turn, edge_turns)
+                && (refused.is_generic_kernel_failure()
+                    || matches!(
+                        refused,
+                        Error::NoRoom
+                            | Error::TooLarge { .. }
+                            | Error::BlendFailed { .. }
+                            | Error::CornerUnsupported { .. }
+                            | Error::BandFeatureLost { .. }
+                    )) =>
+        {
+            let note = crate::session::note();
+            match consumed_riser_after_refusal(body, order, edges, sizes, options) {
+                Ok(made) => Ok(made),
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                    Err(e)
+                }
+                Err(_) => {
+                    crate::session::note_back(note);
+                    Err(refused)
+                }
+            }
+        }
+        other => other,
+    };
     let made = match made {
         // a round of one radius whose corner could not be built: refused as too large, naming
         // no size, so a caller that fits the size (a fillet's `fit: reduce`) looks for one that
@@ -4273,6 +4306,48 @@ fn blend_impl_in(
         }
         other => other,
     }
+}
+
+/// The paired section is used only after every ordinary route has refused.
+fn consumed_riser_after_refusal(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    radii: &[f64],
+    options: BlendOptions,
+) -> Result<Blended> {
+    with_body("consumed_riser", body, |k, b| {
+        with_made_faces(k, b, |k, b| {
+            let Some(picked) = asked_edges_on(b, order, edges) else {
+                return Ok(Err(Error::Argument));
+            };
+            let expect = blend_expect(k, b, options.contract)?.judged_by(options.judge);
+            {
+                let mut session = FilletSession::new(k, b)?;
+                session.prepare_per_edge_constant_radius(
+                    k,
+                    &picked,
+                    radii,
+                    &[FilletSurfaceGeneratorType::Circular],
+                    1,
+                    0.5,
+                )?;
+                if !session.consume_riser(k)? {
+                    return Ok(Err(Error::NoRoom));
+                }
+            }
+            Ok(
+                finish_under(k, std::mem::take(b), expect, options.contract)?.map(|(made, _)| {
+                    *b = made;
+                    Blended {
+                        dropped: vec![false; edges.len()],
+                        holes: Vec::new(),
+                        made: Vec::new(),
+                    }
+                }),
+            )
+        })
+    })?
 }
 
 /// The asked blends of [`crossing_in_turns`]: the edges at `edges` (through `order`, or the
