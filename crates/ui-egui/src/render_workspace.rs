@@ -2582,7 +2582,7 @@ fn raw_render_image(rgba: &[u8], width: u32, height: u32, budget: RenderLimits, 
 
 fn reduced_display(app: &SolveApp) -> bool {
     displayed_image(app)
-        .is_some_and(|display| display.image.as_ref().is_ok_and(|texture| texture.size() != display.sensor_size.map(|size| size as usize)))
+        .is_some_and(|display| display.image.as_ref().is_ok_and(|texture| texture.resolution() != display.sensor_size.map(|size| size as usize)))
 }
 
 /// The image has its own per-document orthographic camera. Shared navigation can temporarily

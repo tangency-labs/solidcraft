@@ -623,13 +623,13 @@ mod tests {
         let (face, sample) = face_samples(&r, &shape.mesh)[0];
         let at = (sample / r.side / SS) * (r.side / SS) + sample % r.side / SS;
         let modeled = look(NavigatorTexture::Modeled);
-        let (plain, lit) = (compose(&r, &shape, &modeled).pixels[at], compose(&r, &shape, &Look { hovered: Some(face), ..modeled }).pixels[at]);
+        let (plain, lit) = (compose(&r, &shape, &modeled).pixels()[at], compose(&r, &shape, &Look { hovered: Some(face), ..modeled }).pixels()[at]);
         assert!(
             lit.r() > plain.r() && lit.g() > plain.g() && lit.b() > plain.b(),
             "the hovered face is lifted as the view lifts it: {plain:?} → {lit:?}"
         );
         assert_ne!(lit, t.sel_face, "not the selection colour");
-        let middle = |img: &egui::ColorImage| img.pixels[img.size[1] / 2 * img.size[0] + img.size[0] / 2];
+        let middle = |img: &egui::ColorImage| img.pixels()[img.resolution()[1] / 2 * img.resolution()[0] + img.resolution()[0] / 2];
         let red = middle(&compose(&r, &shape, &look(NavigatorTexture::Modeled)));
         assert!(red.r() > red.g() * 3 && red.r() > red.b() * 3, "the body's red: {red:?}");
         let themed = middle(&compose(&r, &shape, &look(NavigatorTexture::Themed)));

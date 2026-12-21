@@ -6671,7 +6671,7 @@ fn a_dragged_objects_lines_are_tessellated_once_and_moved() {
     let (origin, size) = marks.dragged.lock().unwrap().as_ref().and_then(|ink| ink.picture.as_ref().map(|p| (p.origin, p.size))).unwrap();
     let uploaded = out.textures_delta.set.values().flatten().find_map(|delta| {
         let egui::ImageData::Color(image) = &delta.image;
-        (image.size == size).then(|| image.pixels.clone())
+        (image.resolution() == size).then(|| image.pixels().to_vec())
     });
     // Read, then let go, as `frame_on` does: an upload left in the output trips egui's debug check when it drops.
     out.textures_delta.clear();

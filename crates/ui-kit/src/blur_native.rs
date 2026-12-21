@@ -1129,6 +1129,7 @@ fn job_extent(job: &egui::ClippedPrimitive, scale: f32, size: [u32; 2]) -> Optio
             mesh.vertices.iter().fold(Rect::NOTHING, |bounds, vertex| bounds.union(Rect::from_min_max(vertex.pos, vertex.pos)))
         }
         egui::epaint::Primitive::Callback(callback) => callback.rect,
+        egui::epaint::Primitive::Clear(rect) => *rect,
     };
     blur_plan::px_extent(bounds, job.clip_rect, scale, size)
 }
