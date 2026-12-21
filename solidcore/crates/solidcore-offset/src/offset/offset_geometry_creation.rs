@@ -2020,6 +2020,109 @@ pub fn is_first_point_again(
     is_closed_base(k, curve, &span, tol)
 }
 
+/// (not upstream, #29694) The closed B-spline `curve` started again at `start` inside its
+/// natural interval `[a, b]`: its piece over `[start, b]` joined by its piece over
+/// `[a, start]`, so that it runs over `[start, start + b - a]` and a parameter `t` of the
+/// curve below `start` is `t + b - a` of it, at the same point. `None` when `start` is not
+/// inside `[a, b]`, the pieces are not end to end (an open curve, or a UV curve closed only
+/// round a periodic surface), or the joined interval is not that one.
+///
+/// # Errors
+///
+/// Those of the trims.
+fn restarted_b_spline(k: &Kernel, curve: BSplineCurve, start: f64) -> Result<Option<BSplineCurve>> {
+    let ivl = curve.natural_interval();
+    if !(ivl.min() < start && start < ivl.max()) {
+        return Ok(None);
+    }
+    let (mut after, mut before) = (curve.clone(), curve);
+    after.trim(
+        k,
+        &mut Extent1d::from_raw(start, ivl.max()),
+        TrimMode::Silent,
+    )?;
+    before.trim(
+        k,
+        &mut Extent1d::from_raw(ivl.min(), start),
+        TrimMode::Silent,
+    )?;
+    let Ok(joined) = BSplineCurve::create_by_joining(&mut [after, before], None) else {
+        return Ok(None);
+    };
+    let joined_ivl = joined.natural_interval();
+    let same_tol = EFF_ZERO * (1.0 + ivl.max_dimension());
+    if (joined_ivl.min() - start).abs() > same_tol
+        || (joined_ivl.max() - (start + ivl.length())).abs() > same_tol
+    {
+        return Ok(None);
+    }
+    Ok(Some(joined))
+}
+
+/// Not upstream (SCX catalogue 229, #34027): the closed curves `curves` (an offset edge's 3D
+/// curve and its UV curves, closed B-splines on one parametrisation) each started at the
+/// parameter `at` instead of its old seam ([`restarted_b_spline`]), in their order. `None`
+/// where `at` is at the old seam, a curve is no plain B-spline, a UV curve's interval is not
+/// the 3D curve's, or any curve cannot be started again there (an open curve, a UV curve
+/// closed only round a periodic surface, a trim that fails): all of them or none, so the 3D
+/// curve never moves off its UV curves' parametrisation.
+fn reseated_b_splines(k: &Kernel, curves: &[&Curve], at: f64) -> Option<Vec<BSplineCurve>> {
+    let first = curves.first()?;
+    let ivl = first.natural_interval();
+    let tiny = EFF_ZERO_PARAM * (1.0 + ivl.max_dimension());
+    if at - ivl.min() <= tiny || ivl.max() - at <= tiny {
+        return None;
+    }
+    let mut restarted = Vec::new();
+    for curve in curves {
+        let CurveKind::BSpline(curve) = curve.kind() else {
+            return None;
+        };
+        let own = curve.natural_interval();
+        if (own.min() - ivl.min()).abs() > tiny || (own.max() - ivl.max()).abs() > tiny {
+            return None;
+        }
+        // (a failed trim leaves the edge to the old path, not the mate in error)
+        let Ok(Some(joined)) = restarted_b_spline(k, curve.clone(), at) else {
+            return None;
+        };
+        restarted.push(joined);
+    }
+    Some(restarted)
+}
+
+/// [`reseated_b_splines`] of the curves behind the handles `curves` (the 3D curve first),
+/// stored back together; their new natural interval. `None`, every curve as it was, where
+/// they are not all started again: the edge's ends are then found as before.
+///
+/// # Errors
+///
+/// Those of the curve reads.
+fn reseat_closed_curves<O: ClassObject>(
+    k: &Kernel,
+    brep: &mut impl OffsetBrep<O>,
+    curves: &[O],
+    at: f64,
+) -> Result<Option<Extent1d>> {
+    let read = curves
+        .iter()
+        .map(|&h| curve_of(brep, h))
+        .collect::<Result<Vec<_>>>()?;
+    let Some(restarted) = reseated_b_splines(k, &read, at) else {
+        return Ok(None);
+    };
+    let Some(new_ivl) = restarted.first().map(BSplineCurve::natural_interval) else {
+        return Ok(None);
+    };
+    for (&h, curve) in curves.iter().zip(restarted) {
+        let stored = brep
+            .curve_mut(h)
+            .ok_or(dangling("curve handle cannot be resolved"))?;
+        *stored = Curve::from(curve);
+    }
+    Ok(Some(new_ivl))
+}
+
 /// Not upstream (WR-673): whether an open edge's two vertices lie more than `tol` apart
 /// (see [`is_first_point_again`]).
 ///
@@ -5974,31 +6077,9 @@ impl OffsetGeometryCreation {
             let Some(curve) = b_spline_of(brep, h)? else {
                 return Ok(None);
             };
-            let ivl = curve.natural_interval();
-            if !(ivl.min() < start && start < ivl.max()) {
-                return Ok(None);
-            }
-            let (mut after, mut before) = (curve.clone(), curve);
-            after.trim(
-                k,
-                &mut Extent1d::from_raw(start, ivl.max()),
-                TrimMode::Silent,
-            )?;
-            before.trim(
-                k,
-                &mut Extent1d::from_raw(ivl.min(), start),
-                TrimMode::Silent,
-            )?;
-            let Ok(joined) = BSplineCurve::create_by_joining(&mut [after, before], None) else {
+            let Some(joined) = restarted_b_spline(k, curve, start)? else {
                 return Ok(None);
             };
-            let joined_ivl = joined.natural_interval();
-            let same_tol = EFF_ZERO * (1.0 + ivl.max_dimension());
-            if (joined_ivl.min() - start).abs() > same_tol
-                || (joined_ivl.max() - (start + ivl.length())).abs() > same_tol
-            {
-                return Ok(None);
-            }
             restarted.push(joined);
         }
         let mut handles = [curves[0]; 3];
@@ -6006,6 +6087,155 @@ impl OffsetGeometryCreation {
             *slot = store_curve(brep, Curve::from(curve))?;
         }
         Ok(Some(handles))
+    }
+
+    /// Not upstream (SCX catalogue 229, #34027): where the original vertex `vertex` of
+    /// `base_edge` has one other edge whose two faces both keep their surfaces and meet
+    /// tangentially along it, the parameter on `curve` (the base edge's offset curve) of its
+    /// crossing with that edge's curve, run on by the distance from the vertex to the farther
+    /// end of `curve` past both ends: the crossing nearest the vertex, within that run.
+    /// `None` without exactly one such edge, without a crossing, or where the crossing is off
+    /// the edge's faces' surfaces (the moved face steps off the edge, as a sphere's cap moved
+    /// out over the sphere it was cut from, whose seam run on leaves the sphere: a step wall
+    /// closes that).
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology reads, the curve copies, the extension and the intersection.
+    fn end_on_kept_tangent_edge<O: ClassObject + SolutionObject>(
+        &self,
+        k: &Kernel,
+        brep: &mut impl OffsetBrep<O>,
+        executive: &impl OffsetExecutive<O>,
+        vertex: O,
+        base_edge: O,
+        curve: O,
+    ) -> Result<Option<f64>> {
+        let tan_tol_deg = self.tangency_tol_degrees();
+        let mut kept: Option<O> = None;
+        for g in brep.vertex_edges(vertex)? {
+            if g == base_edge {
+                continue;
+            }
+            let faces = brep.edge_faces(g)?;
+            if faces.is_empty() || faces.iter().any(|&f| executive.moves_face_surface(f)) {
+                continue;
+            }
+            let Some(&eu) = brep.edge_edgeuses(g)?.first() else {
+                continue;
+            };
+            if !brep.edgeuse_is_tangent_sector(k, eu, tan_tol_deg)? {
+                continue;
+            }
+            if kept.replace(g).is_some() {
+                return Ok(None);
+            }
+        }
+        let Some(g) = kept else {
+            return Ok(None);
+        };
+        let Some(gh) = brep.edge_create_trimmed_nurbs_curve(k, g)? else {
+            return Ok(None);
+        };
+        let CurveKind::BSpline(g_curve) = curve_of(brep, gh)?.kind() else {
+            return Ok(None);
+        };
+        let g_curve = g_curve.clone();
+        let at = brep.vertex_point(vertex)?;
+        let own = curve_of(brep, curve)?;
+        let own_ivl = own.natural_interval();
+        let reach = distance(own.evaluate_point(k, own_ivl.min())?, at)
+            .max(distance(own.evaluate_point(k, own_ivl.max())?, at));
+        if !(reach.is_finite() && reach > 0.0) {
+            return Ok(None);
+        }
+        let mut run_on = g_curve;
+        for end in [
+            crate::nurbs::crv_adv::p1::CurveEnd::Start,
+            crate::nurbs::crv_adv::p1::CurveEnd::End,
+        ] {
+            let Some(longer) =
+                run_on.create_extended_curve_by_distance(reach, end, ContinuityType::G1)?
+            else {
+                return Ok(None);
+            };
+            run_on = longer;
+        }
+        let tol = max2(brep.edge_tolerance(base_edge)?, self.this_approx_tol_3d);
+        let run_h = store_curve(brep, Curve::from(run_on))?;
+        let run = curve_of(brep, run_h)?;
+        let own = curve_of(brep, curve)?;
+        let roots: SolutionArray<O> = own.global_curve_intersect(
+            k,
+            &own_ivl,
+            run,
+            &run.natural_interval(),
+            tol,
+            &CurveIntersectOptions {
+                skip_global_coincidence_check: false,
+                handles: [Some(curve), Some(run_h)],
+                analytic_handles: [None, None],
+            },
+        )?;
+        let mut best: Option<(f64, f64)> = None;
+        for root in roots.as_slice() {
+            if root.solution_type != SolutionType::SingleValue {
+                continue;
+            }
+            let t = root.start.param(0)?;
+            let gap = distance(own.evaluate_point(k, t)?, at);
+            if best.is_none_or(|(_, g)| gap < g) {
+                best = Some((t, gap));
+            }
+        }
+        let Some((t, _)) = best else {
+            return Ok(None);
+        };
+        // the faces stay, so the vertex is on both: a run past an end that leaves them (an
+        // arc's tangent run on) is no place for it
+        let point = curve_of(brep, curve)?.evaluate_point(k, t)?;
+        for f in brep.edge_faces(g)? {
+            if !Self::lies_on_face_surface(k, brep, f, point, tol)? {
+                return Ok(None);
+            }
+        }
+        Ok(Some(t))
+    }
+
+    /// Not upstream (#34027): whether `point` lies within `tol` of the surface of face `f`
+    /// over the surface's whole natural domain. `false` for a face without a surface.
+    ///
+    /// # Errors
+    ///
+    /// Those of the point solve.
+    fn lies_on_face_surface<O: ClassObject + SolutionObject>(
+        k: &Kernel,
+        brep: &impl OffsetBrep<O>,
+        f: O,
+        point: Vec3,
+        tol: f64,
+    ) -> Result<bool> {
+        let Some(handle) = brep.face_surface(f)? else {
+            return Ok(false);
+        };
+        let surface = surface_of(brep, handle)?;
+        // (point testing off: the surface's whole domain, not its face's trims)
+        let feet: SolutionArray<O> = surface.global_point_solve_point_test_off(
+            k,
+            Some(handle),
+            &surface.natural_uv_domain_with_nurb(k)?,
+            SolverOperation::Minimize,
+            point,
+            tol,
+            None,
+            SolutionRequested::Single,
+        )?;
+        let Some(foot) = feet.get(0) else {
+            return Ok(false);
+        };
+        let uv = Point2::new(foot.start.param(0)?, foot.start.param(1)?);
+        let gap = surface.evaluate_point(k, uv)?.distance(point);
+        Ok(gap.is_finite() && gap <= tol)
     }
 
     /// [`Self::trim_extended_edge`] with the order of its trim points: the trim interval,
@@ -6378,6 +6608,53 @@ impl OffsetGeometryCreation {
                             *cut = true;
                         }
                         periodic_ends.extend(events);
+                        continue;
+                    }
+                }
+            }
+
+            // Not upstream (SCX catalogue 229, #34027): in a local operation, a vertex on an
+            // edge whose two faces stay and are tangent along it (a boss standing tangent to a
+            // wall) stays on that edge: the edge keeps its curve, run on or cut back. Its
+            // other two faces' meeting there is tangential, so the crossing of the curve with
+            // a neighbour's offset is found only to the square root of the residual (0.076
+            // off on a top turned 5 degrees over such a boss). The end is the curve's
+            // crossing of that edge's curve, run on past its ends, which is transversal.
+            if executive.is_local_operation() {
+                if let Some(param) = self.end_on_kept_tangent_edge(
+                    k,
+                    brep,
+                    &*executive,
+                    base_vertex,
+                    base_edge,
+                    curve_3d,
+                )? {
+                    if brep.edge_is_closed(base_edge)? {
+                        // a closed edge's one vertex is both its ends: its curves are
+                        // started there and kept whole (where they cannot all be, its ends
+                        // are found as before)
+                        if i == 0 {
+                            let reseated: Vec<O> =
+                                [Some(curve_3d), uv_curve_base, uv_curve_other_base]
+                                    .into_iter()
+                                    .flatten()
+                                    .collect();
+                            if let Some(whole) = reseat_closed_curves(k, brep, &reseated, param)? {
+                                trim_ivl.add_value(whole.min());
+                                trim_ivl.add_value(whole.max());
+                                ends = [whole.min(), whole.max()];
+                                cuts = [true, true];
+                                break;
+                            }
+                        }
+                    } else {
+                        trim_ivl.add_value(param);
+                        if let Some(end) = ends.get_mut(i) {
+                            *end = param;
+                        }
+                        if let Some(cut) = cuts.get_mut(i) {
+                            *cut = true;
+                        }
                         continue;
                     }
                 }
@@ -12270,6 +12547,115 @@ mod tests {
         assert_eq!(smallest_tolerance(&[f64::NAN, 1e-5]), None);
         assert_eq!(smallest_tolerance(&[1e-5, f64::NAN]), None);
         assert_eq!(smallest_tolerance(&[]), None);
+    }
+
+    /// A circle of radius 5 about `(10, 15)` from `start_deg` to `end_deg`, in the plane
+    /// z = 10 (`dim` 3) or as the UV curve of that plane read as `(u, v) = (x, y)` (`dim`
+    /// 2): one parametrisation, so the 3D curve is the UV curve lifted for every `t`.
+    fn rim(dim: u64, start_deg: f64, end_deg: f64) -> Curve {
+        let frame = Axis2Placement::new(Point3::new(10.0, 15.0, 10.0), Vec3::X, Vec3::Y);
+        Curve::from(
+            BSplineCurve::create_circle_segment(
+                dim,
+                &frame,
+                5.0,
+                start_deg,
+                end_deg,
+                NurbCircleParam::Quadratic,
+            )
+            .unwrap(),
+        )
+    }
+
+    /// #34385 review (CodeRabbit): a closed edge's offset curve started at its crossing
+    /// with a kept tangent edge, as `ExtendTrimEdges` then trims it. Its 3D curve and its
+    /// UV curve are started there together, so both run over `[at, at + 2 pi r-length]`
+    /// and the extension's common trim to that interval takes both, with the 3D curve
+    /// still the lifted UV curve (the plane `(u, v, 10)`) all round and its old point at
+    /// `at` its new start. Started alone, the 3D curve's interval runs past the UV
+    /// curve's end and that trim fails: the 3D curve must not move without its UV curves.
+    #[test]
+    fn a_closed_edges_curves_are_started_again_together() {
+        let k = Kernel::default();
+        let (c3, uv) = (rim(3, 0.0, 360.0), rim(2, 0.0, 360.0));
+        let ivl = c3.natural_interval();
+        let at = ivl.min() + 0.3 * ivl.length();
+        let old_at = c3.evaluate_point(&k, at).unwrap();
+        let restarted = reseated_b_splines(&k, &[&c3, &uv], at).expect("both closed");
+        let [c3_new, uv_new] = <[BSplineCurve; 2]>::try_from(restarted)
+            .unwrap()
+            .map(Curve::from);
+        let new_ivl = c3_new.natural_interval();
+        assert!((new_ivl.min() - at).abs() < 1e-12, "{new_ivl:?}");
+        assert!(
+            (new_ivl.length() - ivl.length()).abs() < 1e-12,
+            "{new_ivl:?}"
+        );
+        assert!(c3_new.evaluate_point(&k, at).unwrap().distance(old_at) < 1e-9);
+        // the extension's trim of the 3D curve and its UV curve to the edge's interval
+        let ti = crate::surface::surface::exact_pieces::common_trim_interval(
+            &k,
+            &[&c3_new, &uv_new],
+            new_ivl,
+            OP_EXTEND,
+        )
+        .expect("one interval for both");
+        let mut trimmed = [c3_new, uv_new];
+        for c in &mut trimmed {
+            crate::surface::surface::exact_pieces::trim_unsnapped(&k, c, ti, OP_EXTEND)
+                .expect("each trims");
+        }
+        let [c3_new, uv_new] = trimmed;
+        for i in 0..=16 {
+            let t = ti.min() + ti.length() * f64::from(i) / 16.0;
+            let p = c3_new.evaluate_point(&k, t).unwrap();
+            let q = uv_new.evaluate_point(&k, t).unwrap();
+            assert!(
+                p.distance(Point3::new(q.x, q.y, 10.0)) < 1e-9,
+                "{t}: {p:?} against {q:?}"
+            );
+        }
+        // the 3D curve started alone: its UV curve cannot follow it to the new end
+        let mut stale_uv = uv.copy(&k).unwrap();
+        assert!(crate::surface::surface::exact_pieces::trim_unsnapped(
+            &k,
+            &mut stale_uv,
+            new_ivl,
+            OP_EXTEND
+        )
+        .is_err());
+    }
+
+    /// #34385 review (CodeRabbit): an open candidate (half the rim, the piece of a closed
+    /// section cut at a surface's seam) is not started again, and that is no error: the
+    /// mate goes on to its other candidates. Nor is a closed 3D curve whose UV curve is
+    /// closed only round a periodic surface (the rim on a cylinder, `u` from 0 to 2 pi at
+    /// one `v`: its pieces are not end to end in UV); nor one whose UV curve has another
+    /// interval; nor at the old seam.
+    #[test]
+    fn curves_that_cannot_all_start_again_stay_as_they_were() {
+        let k = Kernel::default();
+        let half = rim(3, 0.0, 180.0);
+        let ivl = half.natural_interval();
+        let mid = ivl.min() + 0.5 * ivl.length();
+        assert!(reseated_b_splines(&k, &[&half, &rim(2, 0.0, 180.0)], mid).is_none());
+        assert!(reseated_b_splines(&k, &[&half], mid).is_none());
+
+        let whole = rim(3, 0.0, 360.0);
+        let ivl = whole.natural_interval();
+        let at = ivl.min() + 0.3 * ivl.length();
+        let line = |a: f64, b: f64| {
+            let pw = [
+                CPoint::new(0.0, 4.0, NOZ, NOW),
+                CPoint::new(std::f64::consts::TAU, 4.0, NOZ, NOW),
+            ];
+            Curve::from(BSplineCurve::from_data(2, 1, 3, 1, &pw, &[a, a, b, b]).unwrap())
+        };
+        let round_cylinder = line(ivl.min(), ivl.max());
+        assert!(reseated_b_splines(&k, &[&whole, &round_cylinder], at).is_none());
+        let other_interval = line(ivl.min(), ivl.max() + 1.0);
+        assert!(reseated_b_splines(&k, &[&whole, &other_interval], at).is_none());
+        assert!(reseated_b_splines(&k, &[&whole, &rim(2, 0.0, 360.0)], ivl.min()).is_none());
     }
 
     /// A quarter circle of radius 18 continued ten of its lengths each way, as
