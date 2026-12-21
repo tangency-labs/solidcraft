@@ -143,6 +143,9 @@ impl Notices {
         if let Some(tool) = app.tool.as_ref().filter(|tool| matches!(tool.cmd, "canvas.insert" | "canvas.decal")) {
             add(&format!("placement:{}:{}", app.session.uid, tool.cmd), Text::User(crate::tools::hint(tool.cmd)), Persistent, &Notice::dismiss);
         }
+        if !crate::viewport::drag_limit(app).is_empty() {
+            add("drag_limit", message("ui.sketch_drag_limit"), Persistent, &|n| n.severity = Severity::Warning);
+        }
         if let Some((text, at, error)) = &app.status
             && (*error || !app.status_is_tool_hint || crate::workspace::tool_receives_input(app))
         {

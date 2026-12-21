@@ -73,7 +73,9 @@ pub fn stack<'a>(
     let NodeKind::Feed { entries } = &module.root.kind else { return (Vec::new(), false) };
     let mut shown = Vec::new();
     let mut activated = false;
-    for name in ["safe_graphics", "stand_up", "usage_stats", "space_mouse_offer", "pen_offer", "wheel_hint", "placement", "status", "computing"] {
+    for name in
+        ["safe_graphics", "stand_up", "usage_stats", "space_mouse_offer", "pen_offer", "wheel_hint", "placement", "status", "drag_limit", "computing"]
+    {
         if only.is_some_and(|one| one != name) {
             continue;
         }
@@ -105,7 +107,13 @@ pub fn stack<'a>(
             Lifetime::Timed { ms } => remaining(name).map(|left| (left, *ms as f64 / 1000.0)),
             Lifetime::Persistent => None,
         };
-        let lead = if name == "computing" { toast::Lead::Spinner } else { toast::Lead::Dot(*severity == Severity::Error) };
+        let lead = if name == "computing" {
+            toast::Lead::Spinner
+        } else if *severity == Severity::Warning {
+            toast::Lead::Warning
+        } else {
+            toast::Lead::Dot(*severity == Severity::Error)
+        };
         let extras = toast::Extras { close: close_handle.as_deref(), card_hint: card_hint.as_deref(), countdown, tips: &tips };
         let painted = toast::show(ui, free, place, resolve(text), lead, &labels, extras);
         match name {
