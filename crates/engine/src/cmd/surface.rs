@@ -9366,6 +9366,34 @@ mod tests {
         assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
     }
 
+    /// #28775: `offset-revolved-spline-0.65.0.sc`, written by the 0.65.0 release CLI: a spline
+    /// (control points `(-10, 2) (-10, 4) (-5, 6) (5, 6) (10, 4) (10, 2)` on XY) surface-revolved
+    /// 60° about x, and its face offset by 0.5 mm. 0.65.0 offset the face as a fitted general net; it
+    /// now offsets as the profile's offset turned. Both are within tolerance of `S + d n`, so the
+    /// design opens showing what it saved, the rebuild beside the window refuses nothing, and the
+    /// offset it keeps (and the one Undo shows, where it came out differently) lies where the
+    /// saved one does.
+    #[test]
+    fn an_offset_of_a_revolved_spline_saved_by_0_65_0_opens_the_same() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-revolved-spline-0.65.0.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        let saved = bbox(&s, "Offset");
+        let near = |a: &solidcraft_geom::Aabb3, b: &solidcraft_geom::Aabb3| (a.min - b.min).length().max((a.max - b.max).length());
+        // the profile is symmetric about x = 0, so at its widest point (on the y axis, where the
+        // turn starts) the face's normal is radial: the offset's widest point is 0.5 farther from
+        // the axis or nearer to it
+        let turned = bbox(&s, "Turned");
+        assert!(((saved.max.y - turned.max.y).abs() - 0.5).abs() < 1e-3, "shown as saved: {saved:?} over {turned:?}");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(!said.contains("failed") && !said.contains("refused"), "{said}");
+        assert!(near(&bbox(&s, "Offset"), &saved) < 1e-4, "kept as saved: {:?} vs {saved:?}", bbox(&s, "Offset"));
+        if said.contains("came out differently") {
+            run(&mut s, "edit.undo", json!({}));
+            assert!(near(&bbox(&s, "Offset"), &saved) < 1e-4, "rebuilt: {:?} vs {saved:?}", bbox(&s, "Offset"));
+        }
+    }
+
     /// `thicken-cut-moved-part-0.62.0.sc`: the cut of
     /// `thicken_cuts_and_joins_a_solid_in_a_placed_component_where_it_is_shown`, made before the
     /// block's part was moved 7 mm along x and saved by SolidCraft 0.62.0, which cut the block at

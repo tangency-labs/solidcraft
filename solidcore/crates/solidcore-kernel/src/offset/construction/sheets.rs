@@ -8216,7 +8216,8 @@ mod tests {
     /// every surface: a tolerance of 1e-30 mm is below what any net of these numbers can be proved
     /// within, and one round of sampling and one of proofs spend the budget on the path the full
     /// one takes (the full budget, 14 rounds of each, takes half an hour in a debug build). A base
-    /// over the budget stays refused (`a_base_past_the_budget_is_refused_before_its_patches_are_decomposed`).
+    /// over the budget is left to the general net too
+    /// (`a_base_past_the_budget_is_refused_before_its_patches_are_decomposed`).
     #[test]
     fn a_turn_not_certified_in_the_budget_leaves_the_base_to_the_general_net() {
         use core::f64::consts::PI;
@@ -8635,8 +8636,9 @@ mod tests {
     /// #28777 (review): the base's own spans and patches are counted from its knots before any
     /// patch is decomposed. A four-arc cylinder whose straight meridian is split into 6,000
     /// degree-one spans has 24,000 patches, past [`MAX_SPANS`] spans along the meridian and past
-    /// [`MAX_REGULARITY_PATCHES`] in all: it is refused with `iterations: 0`, as the check on the
-    /// net refuses it, and the same cylinder in 4 spans is certified.
+    /// [`MAX_REGULARITY_PATCHES`] in all: the turned construction refuses it with `iterations: 0`,
+    /// as the check on the net refuses it, and the offset is left to the general net; the same
+    /// cylinder in 4 spans is certified.
     #[test]
     fn a_base_past_the_budget_is_refused_before_its_patches_are_decomposed() {
         use core::f64::consts::PI;
@@ -8650,11 +8652,21 @@ mod tests {
             vk.extend([1.0; 2]);
             turned_on(&profile, &vk, 2.0 * PI, 4)
         };
-        let refused = revolution::revolution_offset(&k, &cylinder(6000), 0.5, 1e-6);
+        let refused =
+            revolution::revolution_offset_within(&k, &cylinder(6000), 0.5, 1e-6, revolution::Budget::FULL);
         assert!(
             matches!(refused, Err(SolidError::NotConverged { iterations: 0, .. })),
             "{:?}",
             refused.map(|m| m.map(|m| m.bound))
+        );
+        // (#28777 review) the turned construction's refusal is no refusal of the offset: the
+        // general net, main's path, is built in its place ([`MAX_SPANS`] does not count the
+        // spans the base brings there)
+        let general = revolution::revolution_offset(&k, &cylinder(6000), 0.5, 1e-6);
+        assert!(
+            matches!(general, Ok(None)),
+            "{:?}",
+            general.map(|m| m.map(|m| m.bound))
         );
         // the same cylinder in 4 spans is far under every count: certified
         let made = revolution::revolution_offset(&k, &cylinder(4), 0.5, 1e-6);
@@ -8667,8 +8679,8 @@ mod tests {
 
     /// #28777 (review): a base with a pole is counted as early. The cone `r = x / 2` over a
     /// meridian of 6,000 spans is offset here (its meridian is regular at the apex), which the
-    /// strip beside the apex shows, so it is refused as the cylinder above is; a cancel stops it
-    /// there.
+    /// strip beside the apex shows, so the turned construction refuses it as the cylinder above,
+    /// and it is left to the general net; a cancel stops it there.
     #[test]
     fn a_base_past_the_budget_with_a_pole_is_refused_from_the_strip_beside_it() {
         use core::f64::consts::PI;
@@ -8683,11 +8695,21 @@ mod tests {
             vk.extend([1.0; 2]);
             turned_on(&profile, &vk, 2.0 * PI, 4)
         };
-        let refused = revolution::revolution_offset(&k, &cone(6000), 0.5, 1e-6);
+        let refused =
+            revolution::revolution_offset_within(&k, &cone(6000), 0.5, 1e-6, revolution::Budget::FULL);
         assert!(
             matches!(refused, Err(SolidError::NotConverged { iterations: 0, .. })),
             "{:?}",
             refused.map(|m| m.map(|m| m.bound))
+        );
+        // (#28777 review) the turned construction's refusal is no refusal of the offset: the
+        // general net, main's path, is built in its place ([`MAX_SPANS`] does not count the
+        // spans the base brings there)
+        let general = revolution::revolution_offset(&k, &cone(6000), 0.5, 1e-6);
+        assert!(
+            matches!(general, Ok(None)),
+            "{:?}",
+            general.map(|m| m.map(|m| m.bound))
         );
         let made = revolution::revolution_offset(&k, &cone(4), 0.5, 1e-6);
         assert!(

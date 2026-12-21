@@ -271,14 +271,14 @@ fn unit_circle_chain(dirs: &[Vec3], weights: &[f64], axis: Vec3, tol: f64) -> bo
 /// `tol` at every parameter, in `s`'s parametrisation; `None` where the general net is built in
 /// its place: where `s` is not one, where a pole of it has no offset (neither a common tangent
 /// plane nor a regular meridian), and (#28777 review) where the turned construction fails for
-/// any other reason than its budget or a cancel ([`Refusal::Failed`]), as main built the general
-/// net for every surface.
+/// any other reason than a cancel, as main built the general net for every surface: a failure
+/// ([`Refusal::Failed`]), and a base, or the spans its joints hold, over [`MAX_SPANS`] spans or
+/// [`MAX_REGULARITY_PATCHES`] patches ([`Refusal::OverBudget`]: [`MAX_SPANS`] does not count
+/// the spans the base brings to the general net, which may still build it).
 ///
 /// # Errors
 ///
-/// [`SolidError::NotConverged`] where the base, or the spans its joints hold, is over
-/// [`MAX_SPANS`] spans or [`MAX_REGULARITY_PATCHES`] patches ([`Refusal::OverBudget`]: the net
-/// would be at least as large); a cancel or an empty fuel tank.
+/// A cancel or an empty fuel tank.
 pub(super) fn revolution_offset(
     k: &Kernel,
     s: &Nurb,
@@ -302,8 +302,8 @@ pub(super) fn revolution_offset_or_general(
 ) -> Result<Option<CertifiedOffset>> {
     match turned(k, s, d, tol, budget) {
         Ok(made) => Ok(made),
-        Err(Refusal::Failed(_)) => Ok(None),
-        Err(Refusal::OverBudget(e) | Refusal::Stopped(e)) => Err(e),
+        Err(Refusal::Failed(_) | Refusal::OverBudget(_)) => Ok(None),
+        Err(Refusal::Stopped(e)) => Err(e),
     }
 }
 
@@ -311,8 +311,9 @@ pub(super) fn revolution_offset_or_general(
 #[derive(Debug)]
 enum Refusal {
     /// (#28777 review) The base, or the spans its joints hold, is over the budget before a net is
-    /// built: every net of this construction would be at least as large, and the base is refused.
-    OverBudget(SolidError),
+    /// built: every net of this construction would be at least as large, so the general net is
+    /// tried in its place (main's path, which does not count the base's own spans).
+    OverBudget(#[cfg_attr(not(test), allow(dead_code))] SolidError),
     /// A cancel or an empty fuel tank.
     Stopped(SolidError),
     /// The construction failed otherwise (no certificate within the budget's rounds or spans, a
@@ -423,6 +424,8 @@ fn turned(
         .iter()
         .zip(1..)
         .map(|(&m, at)| {
+            // (#28777 review) a cancel polled at each of the profile's joints
+            k.check_cancelled(OP)?;
             if m == profile_deg {
                 joint_meets(&ps, rev.swapped, at, d, tol, &b)
             } else {
@@ -497,6 +500,7 @@ fn turned(
         .skip(1)
         .zip(pb_mults.iter().zip(&smooth))
         .map(|(&t, (&m, &tangent))| {
+            k.check_cancelled(OP)?;
             let order = match profile_deg.checked_sub(m) {
                 Some(c) if c > 0 => c.min(target),
                 Some(0) if tangent => 1,
@@ -549,6 +553,9 @@ fn turned(
         // the profile's offset at the Greville abscissae, as (along the axis, from it, 0)
         let mut values = Vec::with_capacity(gp.len());
         for (j, &t) in gp.iter().enumerate() {
+            // (#28777 review) a cancel polled at each Greville point: a profile of thousands
+            // of spans evaluates as many exact offsets a round
+            k.check_cancelled(OP)?;
             let clamp = match j {
                 0 => pole_points[0],
                 _ if j == last => pole_points[1],
