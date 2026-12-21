@@ -2987,6 +2987,10 @@ fn get_pointer_move_kind(
 /// already scaled gets scaled again.
 ///
 /// A maximized or fullscreen window (`allow_resize` false) keeps its existing path.
+fn takes_suggested_rect(win10_build: Option<u32>, allow_resize: bool) -> bool {
+    allow_resize && win10_build.map_or(true, |build| build >= 22000)
+}
+
 /// SolidCraft: returns `Some(live)` when `live` is a usable, positive scale factor that
 /// differs from `cached`; `None` when unchanged or invalid.
 fn reconciled_scale_factor(cached: f64, live: f64) -> Option<f64> {
@@ -3049,10 +3053,6 @@ fn sync_scale_factor(window: HWND, userdata: &WindowData) {
         let window_flags = userdata.window_state_lock().window_flags;
         window_flags.set_size(window, requested);
     }
-}
-
-fn takes_suggested_rect(win10_build: Option<u32>, allow_resize: bool) -> bool {
-    allow_resize && win10_build.map_or(true, |build| build >= 22000)
 }
 
 #[cfg(test)]
