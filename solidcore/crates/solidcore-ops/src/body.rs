@@ -1449,13 +1449,17 @@ pub(crate) fn finish_proved(
     finish_proved_or_keep(k, b, expect).map(|r| r.map_err(|(e, _)| e))
 }
 
+/// Result of finishing a body while keeping the refused `Brep` beside its error so a caller on
+/// the refusal path can inspect it without copying on the success path.
+pub(crate) type FinishOutcome = std::result::Result<(Brep, Option<Outward>), (Error, Brep)>;
+
 /// As [`finish_proved`], handing the refused `Brep` back beside its error so a caller on the
 /// refusal path can run diagnostics on it without copying on the success path.
 fn finish_proved_or_keep(
     k: &mut Kernel,
     mut b: Brep,
     expect: Expect,
-) -> solidcore::Result<std::result::Result<(Brep, Option<Outward>), (Error, Brep)>> {
+) -> solidcore::Result<FinishOutcome> {
     if b.face_list().is_empty() {
         return Ok(Err((Error::Empty, b)));
     }
@@ -1652,7 +1656,7 @@ pub(crate) fn finish_under_or_keep(
     mut b: Brep,
     expect: Expect,
     contract: Contract,
-) -> solidcore::Result<std::result::Result<(Brep, Option<Outward>), (Error, Brep)>> {
+) -> solidcore::Result<FinishOutcome> {
     if contract == Contract::Proved {
         return finish_proved_or_keep(k, b, expect);
     }
