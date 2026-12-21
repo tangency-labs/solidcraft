@@ -70,8 +70,11 @@ impl FaceLoopsHealed {
     }
 }
 
+/// A face's loops with the orientation of each, in order.
+type LoopOrients = Vec<(LoopId, OrientType)>;
+
 /// The orientation of each of `f`'s loops, in order; `None` when one cannot be computed.
-fn orientations(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Option<Vec<(LoopId, OrientType)>>> {
+fn orientations(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Option<LoopOrients>> {
     let loops = fp2::loops(b, f, false, None)?;
     let mut out = Vec::with_capacity(loops.len());
     for l in loops {
@@ -254,7 +257,7 @@ pub fn heal_face_loops(k: &mut Kernel, b: &mut Brep) -> Result<FaceLoopsHealed> 
     }
 
     // 3. The one outer loop of each failing face, first; then one edit sets every order.
-    let mut reorders: Vec<(FaceId, LoopId, Vec<(LoopId, OrientType)>)> = Vec::new();
+    let mut reorders: Vec<(FaceId, LoopId, LoopOrients)> = Vec::new();
     for (f, _) in failing {
         k.check_cancelled(OP)?;
         if b.face(f).is_err() {
