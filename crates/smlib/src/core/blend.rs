@@ -752,6 +752,17 @@ fn fillet_variable_chain_with(body: &Body, edges: Edges<'_>, start: [f64; 3], de
 mod tests {
     use super::*;
 
+    #[test]
+    fn variable_fillet_surface_refusal_keeps_its_reason() {
+        let error = crate::core::call::error(
+            "smlib_fillet_variable_chain",
+            solidcore_ops::Error::NotSolidBecause(solidcore_ops::SolidTest::SurfaceDoublesBack),
+            None,
+        );
+        assert!(error.to_string().contains("surface doubles back"));
+        assert!(!matches!(error, Error::NotSolid));
+    }
+
     /// A B-spline method's failure passes on as the status it stands for, as the `Upstream` it
     /// replaced did; a cancellation or unported call a B-spline method passes through is not one.
     #[test]
