@@ -320,9 +320,22 @@ Scripts and agents use `file.apps` (the apps you added, and whether each program
 milliseconds). The optional `name` sets the file name without extension, with the same validation
 as Send to Slicer. Design copies still add a fresh `-v<N>`; `copy_to` uses the design name instead.
 They can start only an app you added: there is no command that adds a program, and a
-program path is refused as `target`. The reply carries the `command` that was started with its
-real values, and with `wait` the app's `exit_code`. An agent's request asks first and shows the
-command the app would start.
+program path is refused as `target`. An agent's request asks first and shows the command the app
+would start. The reply can include the full `command` even if the program failed to start.
+
+For example, if you added an STL checker called **Plate check**, select the bodies and call
+`file.send_to_app` with `{"target":"Plate check","format":"stl","wait":3000}`. SolidCraft waits up
+to three seconds. The default is `0` (return immediately) and the most you can ask for is `10000` ms.
+
+Check `app_error` first. It reports a failure to start, a non-zero exit code or a program stopped
+without an exit code. If the wait runs out, SolidCraft leaves the program running and omits
+`exited` and `exit_code`.
+
+These fields describe the process SolidCraft started. If you selected the checker executable
+itself and it returns zero on success, proceed only with `exited: true` and `exit_code: 0`.
+On macOS, selecting an `.app` bundle starts `open -a`. Its exit code tells you whether the
+launcher succeeded. The checker may still be running. Read the result for this export from
+the checker or select its executable directly.
 
 Closed meshes can be rebuilt as solids with the `mesh.convert` command (command palette,
 scripts and the control channel): a mesh with a constant cross-section as analytic planar and
