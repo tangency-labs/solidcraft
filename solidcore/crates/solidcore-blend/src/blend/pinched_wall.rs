@@ -47,8 +47,13 @@ use crate::blend::fillet_overflow::{outward_plane, plane_of};
 use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::error::Result;
 use crate::kernel::Kernel;
+use crate::math::det;
 use crate::math::{Point3, Vec3};
+use crate::query::api_queries::edge_inward;
+use crate::query::continuity::principal_curvatures;
 use crate::query::edge_turn::leaving;
+use crate::surface::surface::SurfaceKind;
+use crate::topology::brep::trim_extend::is_straight;
 use crate::topology::face::p2 as face2;
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
 
@@ -76,7 +81,7 @@ pub struct PinchedWall {
 
 /// The angle between unit vectors, radians.
 fn angle(a: Vec3, b: Vec3) -> f64 {
-    crate::math::det::atan2(a.cross(b).length(), a.dot(b))
+    det::atan2(a.cross(b).length(), a.dot(b))
 }
 
 /// The two faces of a manifold open edge; `None` for any other edge.
@@ -212,6 +217,346 @@ pub fn plan(
     picked: &[EdgeId],
     tangent: f64,
 ) -> Result<Option<PinchedWall>> {
+    plan_with(k, b, picked, tangent, |k, b, v, first, second| {
+        let Some(on_wall) = pinched_at(k, b, v, first, second, tangent)? else {
+            return Ok(false);
+        };
+        // the picked edges convex, and the ridge standing on the wall (its faces' edges with
+        // the wall concave); convexity may give the edges their UV trims: on a copy
+        b.with_rollback_untouched(
+            |copy| {
+                for e in [first, second] {
+                    if is_concave_edge(k, copy, e)? {
+                        return Ok(false);
+                    }
+                }
+                for &e in &on_wall {
+                    if !is_concave_edge(k, copy, e)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            },
+            |_| false,
+        )
+    })
+}
+
+/// (tangency-labs/solidcore#3314) The vertices of the edges `picked` where two of them run on
+/// into each other and their rounds would meet in a step ([`run_on_at`]), and the turn each
+/// picked edge is built in: the same two turns as [`plan`]'s, split at those vertices. Each
+/// side alone ends there as the End of one edge does, on the face across the vertex.
+///
+/// The order is decided here, from the geometry, and turn 0 is the one built first: at each
+/// planned vertex, the side whose round reaches farther onto the shared face F
+/// ([`rail_reach`], the round of radius `each[i]` of picked edge `i`). That round's end on the
+/// end face then holds the other side's narrower round, which ends against it. Each set of
+/// picked edges joined through their vertices is ordered on its own: [`plan`]'s two turns are
+/// labels coloured per such set, so two separate step corners each run their farther side
+/// first whichever edges were picked first. `None` where a reach cannot be worked out
+/// exactly, or the vertices of one set do not agree on which turn reaches farther: the order
+/// is then not known, and nothing is planned.
+///
+/// # Errors
+/// Cancellation, and failures reading the B-rep, classifying an edge's convexity or reading a
+/// face's curvature.
+pub fn plan_run_on(
+    k: &Kernel,
+    b: &mut Brep,
+    picked: &[EdgeId],
+    each: &[f64],
+    tangent: f64,
+) -> Result<Option<PinchedWall>> {
+    let Some(mut planned) = plan_run_on_turns(k, b, picked, tangent)? else {
+        return Ok(None);
+    };
+    let set_of = joined_sets(b, picked)?;
+    // per set (by its label in `set_of`), the turn of its farther side
+    let mut first: Vec<Option<usize>> = vec![None; picked.len()];
+    for pinch in &planned.pinches {
+        let [i, j] = pinch.edges;
+        let (Some(&ei), Some(&ej), Some(&ri), Some(&rj)) =
+            (picked.get(i), picked.get(j), each.get(i), each.get(j))
+        else {
+            return Ok(None);
+        };
+        let (Some(a), Some(z)) = (
+            rail_reach(k, b, pinch.vertex, ei, ej, ri)?,
+            rail_reach(k, b, pinch.vertex, ej, ei, rj)?,
+        ) else {
+            return Ok(None);
+        };
+        let farther = match a.partial_cmp(&z) {
+            Some(std::cmp::Ordering::Greater) => i,
+            Some(std::cmp::Ordering::Less) => j,
+            _ => return Ok(None),
+        };
+        let (Some(&turn), Some(slot)) = (
+            planned.turn_of.get(farther),
+            set_of.get(i).and_then(|&set| first.get_mut(set)),
+        ) else {
+            return Ok(None);
+        };
+        match *slot {
+            Some(t) if t != turn => return Ok(None),
+            _ => *slot = Some(turn),
+        }
+    }
+    for (i, t) in planned.turn_of.iter_mut().enumerate() {
+        if set_of.get(i).and_then(|&set| first.get(set)) == Some(&Some(1)) {
+            *t = 1 - *t;
+        }
+    }
+    Ok(Some(planned))
+}
+
+/// Per picked edge, a label of the set of picked edges joined to it through shared vertices
+/// (the lowest index in the set).
+///
+/// # Errors
+/// Failures reading the edges' vertices.
+fn joined_sets(b: &Brep, picked: &[EdgeId]) -> Result<Vec<usize>> {
+    let mut ends = Vec::new();
+    for &e in picked {
+        let (start, end) = edge::start_end_vertices(b, e)?;
+        ends.push([start, end]);
+    }
+    let mut set_of: Vec<usize> = (0..picked.len()).collect();
+    // relabel to the lower label until no shared vertex joins two labels
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (i, a) in ends.iter().enumerate() {
+            for (j, z) in ends.iter().enumerate().skip(i + 1) {
+                let shares = a
+                    .iter()
+                    .flatten()
+                    .any(|v| z.iter().flatten().any(|w| w == v));
+                let (Some(&li), Some(&lj)) = (set_of.get(i), set_of.get(j)) else {
+                    continue;
+                };
+                if shares && li != lj {
+                    let (lo, hi) = if li < lj { (li, lj) } else { (lj, li) };
+                    for l in &mut set_of {
+                        if *l == hi {
+                            *l = lo;
+                        }
+                    }
+                    changed = true;
+                }
+            }
+        }
+    }
+    Ok(set_of)
+}
+
+/// The vertices and turns of [`plan_run_on`], before its order.
+fn plan_run_on_turns(
+    k: &Kernel,
+    b: &mut Brep,
+    picked: &[EdgeId],
+    tangent: f64,
+) -> Result<Option<PinchedWall>> {
+    plan_with(k, b, picked, tangent, |k, b, v, first, second| {
+        if !run_on_at(k, b, v, first, second, tangent)? {
+            return Ok(false);
+        }
+        b.with_rollback_untouched(
+            |copy| {
+                for e in [first, second] {
+                    if is_concave_edge(k, copy, e)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            },
+            |_| false,
+        )
+    })
+}
+
+/// How far from edge `e` the rail of its round of radius `r` lies on the face F that `e` shares
+/// with `other` (the two picked edges that run on into each other at `v`): the distance along F,
+/// square to `e`, from `e` to where a ball of radius `r` in the material touches F while it
+/// touches `e`'s other face W. Worked out in the section square to `e` at `v`: F a line, W the
+/// circle of its normal curvature across `e` there (Euler's formula over its principal
+/// curvatures; a line where it is flat). A plane W at material angle `a` gives `r cot(a / 2)`.
+/// The reach is worked out only where that section is the faces' exact one, the same at every
+/// point of `e` ([`exact_section`]): `e` straight, F a plane, W a plane or a cylinder whose
+/// axis runs along `e`. Elsewhere the circle would be an estimate, and an estimate may not
+/// pick the order. `None` there, where the section has no such ball (a W that bends back
+/// within the ball), or where a direction or curvature cannot be read.
+///
+/// # Errors
+/// Those of reading the faces' directions and W's curvature.
+fn rail_reach(
+    k: &Kernel,
+    b: &mut Brep,
+    v: VertexId,
+    e: EdgeId,
+    other: EdgeId,
+    r: f64,
+) -> Result<Option<f64>> {
+    let (Some(fe), Some(fo)) = (two_faces(b, e)?, two_faces(b, other)?) else {
+        return Ok(None);
+    };
+    let Some(&shared) = fe.iter().find(|f| fo.contains(f)) else {
+        return Ok(None);
+    };
+    let wall = if fe[0] == shared { fe[1] } else { fe[0] };
+    if !exact_section(b, e, shared, wall)? {
+        return Ok(None);
+    }
+    let along_f = edge_inward(k, b, e, shared)?;
+    let along_w = edge_inward(k, b, e, wall)?;
+    let (Ok(x), Ok(w)) = (along_f.unitize(), along_w.unitize()) else {
+        return Ok(None);
+    };
+    // the section's frame: x along F into it, y the rest of W's direction (into the material)
+    let (cos_a, y) = (x.dot(w), w - x * x.dot(w));
+    let Ok(y) = y.unitize() else {
+        return Ok(None);
+    };
+    let sin_a = w.dot(y);
+    let Some(principal) = principal_curvatures(k, b, wall, vertex::point(b, v)?)? else {
+        return Ok(None);
+    };
+    let (c1, c2) = (w.dot(principal.d1), w.dot(principal.d2));
+    let bend = principal.k1 * c1 * c1 + principal.k2 * c2 * c2;
+    let half = det::atan2(sin_a, cos_a) / 2.0;
+    let flat = r * det::cos(half) / det::sin(half);
+    if !(bend.is_finite() && flat.is_finite() && r > 0.0) {
+        return Ok(None);
+    }
+    if bend.abs() * r < 1e-9 {
+        return Ok(Some(flat));
+    }
+    // W's circle: radius `rho` (convex positive), its centre `rho` along W's inner normal
+    // (sin a, -cos a); the ball's centre (s, r) lies `|rho - r|` from it
+    let rho = 1.0 / bend;
+    let (ox, oy) = (rho * sin_a, -rho * cos_a);
+    let room = (rho - r) * (rho - r) - (r - oy) * (r - oy);
+    if room.is_nan() || room < 0.0 {
+        return Ok(None);
+    }
+    let root = room.sqrt();
+    let (lo, hi) = (ox - root, ox + root);
+    // the root that runs on into the plane's as W flattens
+    let s = if (lo - flat).abs() <= (hi - flat).abs() {
+        lo
+    } else {
+        hi
+    };
+    Ok((s.is_finite() && s > 0.0).then_some(s))
+}
+
+/// Whether the section square to edge `e` across its faces `f` and `w` is a line and a line
+/// or circle, the same at every point of `e`: `e` straight (a line, or a spline within the
+/// body's tolerance of its chord), `f` a plane, and `w` a plane or a cylinder whose axis runs
+/// along `e` (within [`crate::math::EFF_ZERO_DEG`]). Then each face's direction square to `e`
+/// and `w`'s curvature across it do not vary along `e`, and [`rail_reach`]'s section is exact.
+///
+/// # Errors
+/// Failures reading the edge's curve and the faces' surfaces.
+fn exact_section(b: &Brep, e: EdgeId, f: FaceId, w: FaceId) -> Result<bool> {
+    let Some(curve) = edge::curve(b, e)? else {
+        return Ok(false);
+    };
+    if !is_straight(curve, b.tolerance())? {
+        return Ok(false);
+    }
+    if !matches!(
+        face2::surface(b, f)?.map(crate::surface::surface::Surface::kind),
+        Some(SurfaceKind::Plane(_))
+    ) {
+        return Ok(false);
+    }
+    match face2::surface(b, w)?.map(crate::surface::surface::Surface::kind) {
+        Some(SurfaceKind::Plane(_)) => Ok(true),
+        Some(SurfaceKind::Cone(cone)) if cone.is_cylinder() => {
+            let (Some(s), Some(t)) = edge::start_end_vertices(b, e)? else {
+                return Ok(false);
+            };
+            let along = vertex::point(b, t)? - vertex::point(b, s)?;
+            let axis = cone.rev().position().z_axis();
+            Ok(along.is_parallel_to(axis, crate::math::EFF_ZERO_DEG))
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Whether `v` is a vertex of four edges where the picked edges `first` and `second` run on
+/// into each other (#3314): they share one face `F`, their other faces differ (a plane and an
+/// earlier round tangent to it), and the two edges not picked lie off `F`, one on each of those
+/// faces, and share a face across the vertex (the end face `E`). Rounded together the two
+/// rounds would meet in a step on `F`; each alone ends at `v` on `E`.
+fn run_on_at(
+    k: &Kernel,
+    b: &Brep,
+    v: VertexId,
+    first: EdgeId,
+    second: EdgeId,
+    tangent: f64,
+) -> Result<bool> {
+    let edges = vertex::edges(b, v, None)?;
+    if edges.len() != 4 {
+        return Ok(false);
+    }
+    let (Some(fa), Some(fb)) = (two_faces(b, first)?, two_faces(b, second)?) else {
+        return Ok(false);
+    };
+    let Some(&shared) = fa.iter().find(|f| fb.contains(f)) else {
+        return Ok(false);
+    };
+    let other = |faces: [FaceId; 2]| {
+        if faces[0] == shared {
+            faces[1]
+        } else {
+            faces[0]
+        }
+    };
+    let (w1, w2) = (other(fa), other(fb));
+    if w1 == w2 || fb.contains(&w1) {
+        return Ok(false);
+    }
+    let mut rest = Vec::new();
+    for &e in &edges {
+        if e == first || e == second {
+            continue;
+        }
+        let Some(faces) = two_faces(b, e)? else {
+            return Ok(false);
+        };
+        if faces.contains(&shared) {
+            return Ok(false);
+        }
+        rest.push(faces);
+    }
+    let [r1, r2] = rest[..] else {
+        return Ok(false);
+    };
+    let ends = |r: [FaceId; 2], w: FaceId| r.contains(&w);
+    let across = (ends(r1, w1) && ends(r2, w2)) || (ends(r1, w2) && ends(r2, w1));
+    let end_face = r1.iter().any(|f| r2.contains(f) && *f != w1 && *f != w2);
+    if !(across && end_face) {
+        return Ok(false);
+    }
+    let (Some(d1), Some(d2)) = (leaving(k, b, first, v)?, leaving(k, b, second, v)?) else {
+        return Ok(false);
+    };
+    Ok(angle(d1, -d2) < tangent)
+}
+
+/// The vertices of the edges `picked` that `at` plans (it is given the vertex and the two
+/// picked edges that end there), and the turn each picked edge is built in: the chains
+/// coloured over the planned vertices (module docs, "The turns").
+fn plan_with(
+    k: &Kernel,
+    b: &mut Brep,
+    picked: &[EdgeId],
+    tangent: f64,
+    mut at: impl FnMut(&Kernel, &mut Brep, VertexId, EdgeId, EdgeId) -> Result<bool>,
+) -> Result<Option<PinchedWall>> {
     k.check_cancelled(OP)?;
     if picked.len() < 2 || !(tangent > 0.0 && tangent < std::f64::consts::FRAC_PI_2) {
         return Ok(None);
@@ -240,28 +585,7 @@ pub fn plan(
         let (Some(&first), Some(&second)) = (picked.get(i), picked.get(j)) else {
             continue;
         };
-        let Some(on_wall) = pinched_at(k, b, *v, first, second, tangent)? else {
-            continue;
-        };
-        // the picked edges convex, and the ridge standing on the wall (its faces' edges with
-        // the wall concave); convexity may give the edges their UV trims: on a copy
-        let ridge = b.with_rollback_untouched(
-            |copy| {
-                for e in [first, second] {
-                    if is_concave_edge(k, copy, e)? {
-                        return Ok(false);
-                    }
-                }
-                for &e in &on_wall {
-                    if !is_concave_edge(k, copy, e)? {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
-            },
-            |_| false,
-        )?;
-        if ridge {
+        if at(k, b, *v, first, second)? {
             pinches.push(Pinch {
                 vertex: *v,
                 at: vertex::point(b, *v)?,
