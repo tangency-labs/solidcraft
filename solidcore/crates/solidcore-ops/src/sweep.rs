@@ -2532,13 +2532,6 @@ fn skinned_loft(
         let skin = create_loft_primitive(k, &counts, &curves, degree as usize, cap, ends, starts);
         match skin {
             Ok(r) => finish_closed(k, r.brep, if cap { Expect::SOLID } else { Expect::FACES }),
-            // Only the crossing-walls refusal is the user's to fix; every other skin error
-            // goes through `status` as before.
-            Err(SolidError::InvalidInput { operation, reason })
-                if reason.starts_with("loft walls cross") =>
-            {
-                Ok(Err(Error::Refused { operation, reason }))
-            }
             Err(e) => Ok(Err(leave_refused(&e).unwrap_or_else(|| status(e)))),
         }
     })
