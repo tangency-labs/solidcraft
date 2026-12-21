@@ -34,7 +34,7 @@ use crate::topology::brep::p5::combine_coincident_vertices;
 use crate::topology::brep::validation::spatial::SpatialIndex;
 use crate::topology::brep::validation::{check_brep, update_tolerances_after_boolean, CheckLevel};
 use crate::topology::face::p3::set_tolerance as face_set_tolerance;
-use crate::topology::{edge, vertex, Brep, EdgeId};
+use crate::topology::{edge, vertex, Brep, EdgeId, VertexId};
 
 /// Two different drops of a corner on the two straight edges of a planar corner are
 /// two places. If both lie in the intersection search bands but past the edges' own
@@ -258,12 +258,66 @@ struct PlanarFaceBox {
     bbox: Extent3d,
 }
 
+/// True when `vid` of `other` bounds a non-parallel planar face that actually crosses `pf`'s
+/// plane (has another vertex strictly on the opposite side of `pf` past rounding) along a line
+/// whose distance from `vid` (`separation / sin(theta)`) lies strictly past `reach`.
+fn has_shallow_crossing_face(
+    k: &Kernel,
+    other: &Brep,
+    vid: VertexId,
+    pf: &PlanarFaceBox,
+    signed_dist: f64,
+    separation: f64,
+    reach: f64,
+) -> Result<bool> {
+    for vf in vertex::faces(other, vid)? {
+        k.check_cancelled(OP_DISTINCT_VERTEX_PLANES)?;
+        let Some(SurfaceKind::Plane(vplane)) = other.face(vf)?.surface.as_ref().map(Surface::kind)
+        else {
+            continue;
+        };
+        let raw_vn = vplane.position().z_axis();
+        let vlen = raw_vn.length();
+        if !(vlen.is_finite() && vlen > 0.0) {
+            continue;
+        }
+        let vnormal = raw_vn * (1.0 / vlen);
+        let sin_theta = vnormal.cross(pf.normal).length();
+        let sin_hi = sin_theta + gamma(12);
+        if !(sin_theta.is_finite() && sin_theta > 0.0 && separation > reach * sin_hi) {
+            continue;
+        }
+        for other_vid in crate::topology::face::p4::vertices(other, vf, None, false, None)? {
+            k.check_cancelled(OP_DISTINCT_VERTEX_PLANES)?;
+            if other_vid == vid {
+                continue;
+            }
+            let q = other.vertex(other_vid)?.point;
+            if !(q.x.is_finite() && q.y.is_finite() && q.z.is_finite()) {
+                continue;
+            }
+            let q_delta = q - pf.origin;
+            let q_signed = q_delta.dot(pf.normal);
+            let q_round = gamma(16) * q_delta.length() + UNDERFLOW_ROOT;
+            if (signed_dist > 0.0 && q_signed < -q_round)
+                || (signed_dist < 0.0 && q_signed > q_round)
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Vertices of `other` sitting near a planar face of `body` with a plane separation strictly past
 /// coincidence reach (`coincidence_reach_3d`) and within the intersection search band
-/// (`zone_reach_3d(v.tol + f.tol)`). In that sum-tolerance band, the intersector can graze or
-/// imprint the vertex onto the face's boundary while topological sector classification treats it
-/// as strictly outside the plane (#35092). Resolve the smallest such separation before any face
-/// pair is classified; coincidences (`<= coincidence_reach_3d`) are left untouched.
+/// (`zone_reach_3d(v.tol + f.tol)`), where an incident planar face crosses the plane at a shallow
+/// enough angle that the face-face intersection line passes strictly outside `reach`
+/// (`separation / sin(theta) > reach`). In that band, the intersector can capture the vertex onto
+/// the face while its crossing line sits well outside the vertex ball, leaving an open loop or a
+/// missing radial sector in `make_faceuse` (#35092). Resolve the smallest such separation before
+/// any face pair is classified; coincidences (`<= coincidence_reach_3d`), non-crossing contacts
+/// (such as a pad corner grazing a perpendicular wall), and steep crossings are left untouched.
 fn distinct_vertex_planes(k: &Kernel, body: &Brep, other: &Brep) -> Result<f64> {
     let mut smallest = f64::INFINITY;
     let mut faces: Vec<PlanarFaceBox> = Vec::new();
@@ -347,11 +401,15 @@ fn distinct_vertex_planes(k: &Kernel, body: &Brep, other: &Brep) -> Result<f64> 
                 continue;
             }
             let delta = p - pf.origin;
-            let raw = delta.dot(pf.normal).abs();
+            let signed_dist = delta.dot(pf.normal);
+            let raw = signed_dist.abs();
             let round = gamma(16) * delta.length() + UNDERFLOW_ROOT;
             let separation = raw - round;
             let contact = coincidence_reach_3d(k, v_tol, pf.tol, size);
-            if separation > contact && separation <= reach {
+            if separation > contact
+                && separation <= reach
+                && has_shallow_crossing_face(k, other, vid, pf, signed_dist, separation, reach)?
+            {
                 smallest = smallest.min(separation);
             }
         }
@@ -1011,15 +1069,30 @@ mod tests {
 
     #[test]
     fn distinct_vertex_planes_resolves_sum_band_only_past_coincidence_reach() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::math::Vec3;
         use crate::primitive::api_primitives::create_box;
+        use crate::topology::brep::p5::transform;
 
         let mut k = Kernel::default();
         let base = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 1.0).unwrap();
 
-        // A vertex sitting strictly past coincidence reach (1e-5) and inside the sum-tolerance
-        // band (<= 2e-5) reports that plane separation and tightens both operands.
-        let in_band =
-            create_box(&mut k, Point3::new(2.0, 2.0, 1.0 + 1.1e-5), 4.0, 4.0, 1.0).unwrap();
+        let make_tilted = |k: &mut Kernel, gap: f64| {
+            let mut b = create_box(k, Point3::ZERO, 4.0, 4.0, 1.0).unwrap();
+            let theta = 3.0_f64.to_radians();
+            let frame = Axis2Placement::new(
+                Point3::new(2.0, 2.0, 1.0 + gap),
+                Vec3::new(theta.cos(), 0.0, -theta.sin()),
+                Vec3::new(0.0, 1.0, 0.0),
+            );
+            transform(k, &mut b, &frame, None, false).unwrap();
+            b
+        };
+
+        // A vertex of a shallowly crossing planar face sitting strictly past coincidence reach
+        // (1e-5) and inside the sum-tolerance band (<= 2e-5) reports that separation and tightens
+        // both operands.
+        let in_band = make_tilted(&mut k, 1.1e-5);
         let sep = distinct_vertex_planes(&k, &base, &in_band).unwrap();
         assert!((sep - 1.1e-5).abs() < 1e-10, "sep={sep}");
 
@@ -1032,8 +1105,7 @@ mod tests {
         assert!(b.tolerance() <= expected + 1e-12 && b.tolerance() < before);
 
         // Coincidence (<= 1e-5) is left untouched.
-        let at_contact =
-            create_box(&mut k, Point3::new(2.0, 2.0, 1.0 + 1.0e-5), 4.0, 4.0, 1.0).unwrap();
+        let at_contact = make_tilted(&mut k, 1.0e-5);
         assert!(distinct_vertex_planes(&k, &base, &at_contact)
             .unwrap()
             .is_infinite());
@@ -1044,9 +1116,15 @@ mod tests {
         assert_eq!(b_c.tolerance(), before);
 
         // Beyond the sum-tolerance band (> 2e-5) is left untouched.
-        let past_band =
-            create_box(&mut k, Point3::new(2.0, 2.0, 1.0 + 3.0e-5), 4.0, 4.0, 1.0).unwrap();
+        let past_band = make_tilted(&mut k, 3.0e-5);
         assert!(distinct_vertex_planes(&k, &base, &past_band)
+            .unwrap()
+            .is_infinite());
+
+        // Non-crossing faces (wholly on one side of the plane) are left untouched.
+        let non_crossing =
+            create_box(&mut k, Point3::new(2.0, 2.0, 1.0 + 1.5e-5), 4.0, 4.0, 1.0).unwrap();
+        assert!(distinct_vertex_planes(&k, &base, &non_crossing)
             .unwrap()
             .is_infinite());
     }
