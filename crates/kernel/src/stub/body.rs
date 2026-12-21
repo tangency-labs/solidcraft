@@ -385,6 +385,13 @@ impl Body {
         unanswered("Body::nearest_face", None)
     }
 
+    /// [`Body::nearest_face`]'s distance for each of `points`: infinite (counted) in the stub
+    /// build, as the solidcore build's where none is answered.
+    #[must_use]
+    pub fn nearest_distances(&self, points: &[Vec3]) -> Vec<f64> {
+        unanswered("Body::nearest_distances", vec![f64::INFINITY; points.len()])
+    }
+
     /// The face's plane, when it is planar; none (counted) in the stub build.
     #[must_use]
     pub fn face_plane(&self, _index: usize) -> Option<Plane> {
@@ -1329,6 +1336,14 @@ impl Body {
     /// Always, in the stub build: it measures no face.
     pub fn face_within(&self, _p: Vec3, _reach: f64) -> Result<Option<usize>> {
         refused("the face within reach of a point")
+    }
+
+    /// Whether each of `points` has a face within `reach`.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it measures no face.
+    pub fn points_within_faces(&self, _points: &[Vec3], _reach: f64) -> Result<Vec<bool>> {
+        refused("the faces within reach of points")
     }
 
     /// The direction from edge `edge` into face `face`.

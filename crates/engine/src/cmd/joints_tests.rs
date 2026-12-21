@@ -4885,6 +4885,48 @@ fn board_twice(s: &mut Session) -> (u64, u64, u64) {
     (occ(s, "Board"), second, occ(s, "Header"))
 }
 
+/// A weld between the same part in two copies of a sub-assembly (Pin in Header, Board placed
+/// twice) ties the two copies: the two placements share Header's occurrence, so keyed by it alone
+/// they were one, and no joint was made. The joint's second side is on the second Board, inside
+/// it Header, as a joint origin picked there is (#11426).
+#[test]
+fn a_weld_between_two_copies_of_a_sub_assembly_ties_them() {
+    let mut s = Session::default();
+    let (first, second, header) = board_twice(&mut s);
+    let world = s.world_state().unwrap();
+    let pins: Vec<String> = world.bodies.iter().filter(|b| b.definition_name() == "Pin").map(|b| b.name.clone()).collect();
+    assert_eq!(pins.len(), 2, "{pins:?}");
+    let pick = |body: &str| solidcraft_doc::weld::WeldPick {
+        point: None,
+        edge: None,
+        face: Some([0.0, 0.0, 0.0]),
+        body: Some(body.into()),
+        index: Some(0),
+        name: None,
+        from_edges: None,
+        source: None,
+    };
+    let mut settings = solidcraft_doc::weld::WeldSettings::default();
+    settings.picks.insert("line".into(), pins.iter().map(|p| pick(p)).collect());
+    s.doc_mut().welds.push(solidcraft_doc::weld::WeldRecord {
+        id: 900,
+        number: 1,
+        label: None,
+        settings,
+        symbol: None,
+        symbol_place: None,
+        suppressed: false,
+        symbol_deleted: false,
+    });
+    let joints = s.doc.weld_joints(&s.model.state(), &[]);
+    let [joint] = joints.as_slice() else { panic!("one joint: {joints:?}") };
+    let mut sides = [(joint.a.occurrence, joint.a.inside.clone()), (joint.b.occurrence, joint.b.inside.clone())];
+    sides.sort();
+    let mut want = [(header, Vec::new()), (second, vec![header])];
+    want.sort();
+    assert_eq!(sides, want, "first copy {first}: {joint:?}");
+}
+
 #[test]
 fn center_rule_names_both_faces_on_the_second_placement() {
     let mut s = Session::default();
@@ -5714,6 +5756,133 @@ fn a_joint_between_two_grounded_parts_says_it_moves_neither() {
         json!({"type": "rigid", "name": "Base", "a": {"occurrence": "root", "face": [5, 45, 10]}, "b": {"occurrence": "A", "face": [5, 5, 10]}}),
     );
     assert_eq!(r["conflicts"][0]["why"], "both its parts are held in place (the root, A:1), so it can move neither", "{r}");
+}
+
+/// Welded parts act as one fixed joint (#24180). Plate (100 x 60 x 8) and Stem (100 x 8 x 40,
+/// standing on it) are parts of their own, neither grounded, welded by a fillet along the stem's
+/// front foot (W1): a drag of the stem takes the plate; with the plate grounded the stem cannot
+/// be dragged, and a joint that would lay the stem flat on the plate is refused, naming the weld.
+#[test]
+fn welded_parts_drag_as_one_and_a_joint_pulling_them_apart_is_refused() {
+    let mut s = Session::default();
+    for (name, corner, size) in [("Plate", [-50, -30, -8], [100, 60, 8]), ("Stem", [-50, -4, 0], [100, 8, 40])] {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": name, "grounded": false}));
+        let [length, width, height] = size;
+        run(&mut s, "solid.box", json!({"length": length, "width": width, "height": height, "corner": corner, "body_name": name}));
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let world = s.world_state().unwrap();
+    let face = |name: &str, n: [f64; 3], p: [f64; 3]| {
+        let body = &world.body(name).unwrap_or_else(|| panic!("no {name}")).body;
+        let index =
+            (0..body.face_count()).find(|&f| body.face_square_level(f, n.into(), p.into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9)).unwrap();
+        json!({"face": p, "body": name, "index": index})
+    };
+    let line = [face("Plate", [0.0, 0.0, 1.0], [0.0, -20.0, 0.0]), face("Stem", [0.0, -1.0, 0.0], [0.0, -4.0, 20.0])];
+    run(&mut s, "weld.create", json!({"weld_type": "fillet", "size": {"a": 4}, "picks": {"line": line}}));
+    let (plate, stem) = (occ(&s, "Plate"), occ(&s, "Stem"));
+
+    let group = s.drag_group(&[stem]).unwrap();
+    assert!(group.iter().any(|p| p.last() == Some(&plate)), "the plate goes with the stem: {group:?}");
+
+    run(&mut s, "occurrence.ground", json!({"occurrence": plate, "grounded": true}));
+    let why = s.drag_group(&[stem]).unwrap_err().to_string();
+    assert!(why.contains("W1 weld"), "{why}");
+
+    let before = s.doc.clone();
+    let flat =
+        json!({"type": "rigid", "name": "Flat", "a": {"occurrence": "Plate", "face": [0, -20, 0]}, "b": {"occurrence": "Stem", "face": [0, -4, 20]}});
+    let err = s.execute("joint.create", &flat).unwrap_err().to_string();
+    assert!(err.contains("Flat would pull apart the parts W1 welds"), "{err}");
+    assert_eq!(s.doc, before, "the design is as it was");
+
+    // WW3 (18 Dec): a slider from the plate's top to the stem's foot, driven 25 up, never lifts
+    // the stem off the plate it is welded to, and says why (the weld's joint), at the slider's
+    // creation or at its drive
+    let probe = Vec3::new(0.0, 0.0, 20.0);
+    let stood = place(&s, "Stem", probe);
+    let slider =
+        json!({"type": "slider", "name": "Lift", "a": {"occurrence": "Plate", "face": [0, -20, 0]}, "b": {"occurrence": "Stem", "face": [0, 0, 0]}});
+    let told = match s.execute("joint.create", &slider) {
+        Err(e) => e.to_string(),
+        Ok(created) => match s.execute("joint.drive", &json!({"joint": "Lift", "value": 25})) {
+            Err(e) => e.to_string(),
+            Ok(driven) => format!("{created} {driven}"),
+        },
+    };
+    assert!(near(place(&s, "Stem", probe), stood), "the stem stays on the plate: {told}");
+    assert!(told.contains("W1 weld"), "the weld is named: {told}");
+
+    // suppressed, the weld holds nothing: the stem drags alone and the Flat joint is made, as the
+    // refusal above told the user to do
+    let id = s.doc.welds[0].id;
+    s.doc_mut().assembly.joints.retain(|j| j.name != "Lift");
+    run(&mut s, "weld.suppress", json!({"ids": [id], "suppressed": true}));
+    let group = s.drag_group(&[stem]).unwrap();
+    assert!(!group.iter().any(|p| p.last() == Some(&plate)), "the stem goes alone: {group:?}");
+    s.execute("joint.create", &flat).unwrap();
+}
+
+/// A spot weld holds its sheets together although it is picked on the top sheet only (18 Dec):
+/// Bottom (60 x 40 x 1.5) and Top (60 x 40 x 1) lie flat on each other, parts of their own,
+/// neither grounded; a 5 mm spot picked on Top's upper face ties the sheet its bead reaches
+/// under it, also with no view to build the bead (the CLI): a drag of Bottom takes Top, and with
+/// Bottom grounded Top cannot be dragged.
+#[test]
+fn a_spot_picked_on_its_top_sheet_only_ties_the_sheet_under_it() {
+    let mut s = Session::default();
+    for (name, corner, size) in [("Bottom", [-30.0, -20.0, -1.5], [60.0, 40.0, 1.5]), ("Top", [-30.0, -20.0, 0.0], [60.0, 40.0, 1.0])] {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": name, "grounded": false}));
+        let [length, width, height] = size;
+        run(&mut s, "solid.box", json!({"length": length, "width": width, "height": height, "corner": corner, "body_name": name}));
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let world = s.world_state().unwrap();
+    let top = &world.body("Top").unwrap().body;
+    let p = [0.0, 0.0, 1.0];
+    let index = (0..top.face_count())
+        .find(|&f| top.face_square_level(f, [0.0, 0.0, 1.0].into(), p.into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9))
+        .unwrap();
+    run(&mut s, "weld.create", json!({"weld_type": "spot", "size": {"d": 5}, "picks": {"point": [{"face": p, "body": "Top", "index": index}]}}));
+    // no view builds the beads here (as in the CLI): a command that solves parts builds them first
+    run(&mut s, "joint.solve", json!({}));
+    let (bottom, top) = (occ(&s, "Bottom"), occ(&s, "Top"));
+
+    let group = s.drag_group(&[bottom]).unwrap();
+    assert!(group.iter().any(|p| p.last() == Some(&top)), "the top sheet goes with the bottom one: {group:?}");
+
+    run(&mut s, "occurrence.ground", json!({"occurrence": bottom, "grounded": true}));
+    let why = s.drag_group(&[top]).unwrap_err().to_string();
+    assert!(why.contains("W1 weld"), "{why}");
+}
+
+/// The sheet under a spot is tied before any edit that solves the assembly, not only before the
+/// moves and joint commands (the CLI has no view to build the bead): a parameter added right after
+/// the spot, then a drag of the bottom sheet takes the top one.
+#[test]
+fn a_spot_ties_the_sheet_under_it_before_an_edit_solves_the_assembly() {
+    let mut s = Session::default();
+    for (name, corner, size) in [("Bottom", [-30.0, -20.0, -1.5], [60.0, 40.0, 1.5]), ("Top", [-30.0, -20.0, 0.0], [60.0, 40.0, 1.0])] {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": name, "grounded": false}));
+        let [length, width, height] = size;
+        run(&mut s, "solid.box", json!({"length": length, "width": width, "height": height, "corner": corner, "body_name": name}));
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let world = s.world_state().unwrap();
+    let top = &world.body("Top").unwrap().body;
+    let p = [0.0, 0.0, 1.0];
+    let index = (0..top.face_count())
+        .find(|&f| top.face_square_level(f, [0.0, 0.0, 1.0].into(), p.into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9))
+        .unwrap();
+    run(&mut s, "weld.create", json!({"weld_type": "spot", "size": {"d": 5}, "picks": {"point": [{"face": p, "body": "Top", "index": index}]}}));
+    run(&mut s, "parameters.add", json!({"name": "gap", "expression": "1 mm"}));
+    assert!(s.doc.weld_touches.lock().unwrap().values().any(|t| t.contains("Bottom")), "the spot's bead reaches the bottom sheet");
+    let (bottom, top) = (occ(&s, "Bottom"), occ(&s, "Top"));
+    let group = s.drag_group(&[bottom]).unwrap();
+    assert!(group.iter().any(|p| p.last() == Some(&top)), "the top sheet goes with the bottom one: {group:?}");
 }
 
 /// A rigid joint whose origin face is gone (its sketch circle replaced) still holds its part at

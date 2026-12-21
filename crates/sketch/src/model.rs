@@ -1730,6 +1730,43 @@ impl Sketch {
         None
     }
 
+    /// Curve `start` with every drawn curve that carries it on smoothly, in both directions: each
+    /// ends where the one before does, turning no more than `tolerance` radians there.
+    /// Construction curves are left out, and the chain stops where two curves both carry it on.
+    /// `start` comes first; a closed or unknown curve is a chain of its own.
+    pub fn tangent_chain(&self, start: usize, tolerance: f64) -> Vec<usize> {
+        // the way out of curve `c` past its end point `p`
+        let way_out = |c: usize, p: usize| -> Option<Vec2> {
+            let segs = self.exact_segs(c).unwrap_or_else(|| self.segs(c));
+            let (head, tail, at) = (segs.first()?, segs.last()?, self.point(p)?);
+            let way = if tail.end().dist(at) < head.start().dist(at) { tail.end_tangent() } else { -head.start_tangent() };
+            way.normalized()
+        };
+        let mut chain = vec![start];
+        let Some((a, b)) = self.curves.get(start).and_then(|c| c.kind.ends()) else { return chain };
+        for first in [a, b] {
+            let (mut on, mut end) = (start, first);
+            while let Some(out) = way_out(on, end) {
+                // each curve that leaves this end the same way: itself, and its far end
+                let carries_on = |(c, curve): (usize, &Curve)| -> Option<(usize, usize)> {
+                    let (p, q) = curve.kind.ends().filter(|_| !curve.construction && !chain.contains(&c))?;
+                    let [joint, far] = if self.same_place(p, end) { [p, q] } else { [q, p] };
+                    (self.same_place(joint, end) && out.dot(-way_out(c, joint)?) >= tolerance.det_cos()).then_some((c, far))
+                };
+                let next: Vec<(usize, usize)> = self.curves.iter().enumerate().filter_map(carries_on).collect();
+                let [(c, far)] = next[..] else { break };
+                chain.push(c);
+                (on, end) = (c, far);
+            }
+        }
+        chain
+    }
+
+    /// Whether points `p` and `q` lie on each other.
+    fn same_place(&self, p: usize, q: usize) -> bool {
+        p == q || self.point(p).zip(self.point(q)).is_some_and(|(a, b)| a.dist(b) < 1e-6)
+    }
+
     /// Check indices and entity kinds of a constraint.
     pub fn validate(&self, k: &ConstraintKind) -> Result<()> {
         use ConstraintKind::*;

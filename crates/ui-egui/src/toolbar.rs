@@ -3959,9 +3959,11 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     app.last_escape = None;
                 } else if crate::viewport_status::enabled(app) && crate::viewport_status::escape(app, repeat) {
                     app.last_escape = None;
-                } else if app.session.has_selection() || app.session.active_sketch.is_none() {
+                } else if app.session.has_selection() || app.tree.selected_weld.is_some() || app.session.active_sketch.is_none() {
                     crate::edit_clipboard::drop_cut(app);
                     app.tree.picked_joints.clear();
+                    // A weld selected by its bead or its row in the Welds folder lets go too.
+                    app.tree.selected_weld = None;
                     app.viewport.edit_dimensions = None;
                     app.viewport.edit_feature = None;
                     let _ = app.run("select.clear", json!({}));

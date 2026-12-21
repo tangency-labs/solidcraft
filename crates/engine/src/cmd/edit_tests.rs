@@ -5349,7 +5349,16 @@ fn package_without_history_clears_the_weld_sequence_with_the_welds() {
     let mut s = flatten_assembly();
     let settings = WeldSettings::default();
     settings.validate().unwrap();
-    s.doc_mut().welds.push(WeldRecord { id: 7, number: 1, label: None, settings, symbol: None, symbol_place: None });
+    s.doc_mut().welds.push(WeldRecord {
+        id: 7,
+        number: 1,
+        label: None,
+        settings,
+        symbol: None,
+        symbol_place: None,
+        suppressed: false,
+        symbol_deleted: false,
+    });
     s.doc_mut().weld_sequence = vec![7];
     let out = flattened(&s, &FlattenOptions::default()).unwrap();
     assert!(out.left_out.iter().any(|l| l.contains("weld")), "{:?}", out.left_out);
