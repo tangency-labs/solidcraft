@@ -78,7 +78,7 @@ pub struct VersionCompare {
 const MAX_INPUT: usize = 2_000_000;
 /// Above this many input triangles on a side, its triangles are classified whole.
 const MAX_SUBDIVIDE_INPUT: usize = 1_000_000;
-/// Output triangles per side, at most: subdivision stops when they run out.
+/// Output triangles per side, at most: splitting stops when they run out.
 const MAX_OUTPUT: usize = 2_000_000;
 /// Times a triangle is split into four, at most.
 const MAX_DEPTH: u8 = 8;
@@ -305,7 +305,8 @@ fn key(p: Vec3) -> [u64; 3] {
 /// they are found by asking for midpoints, halving as long as there is one.
 fn edge_points(p: Vec3, q: Vec3, at: &HashSet<[u64; 3]>, depth: u8, out: &mut Vec<Vec3>) {
     let m = (p + q) * 0.5;
-    if depth > MAX_DEPTH || !at.contains(&key(m)) {
+    // A midpoint that is an end (an edge of no length) splits nothing.
+    if depth > MAX_DEPTH || key(m) == key(p) || key(m) == key(q) || !at.contains(&key(m)) {
         return;
     }
     edge_points(p, m, at, depth + 1, out);
@@ -315,11 +316,13 @@ fn edge_points(p: Vec3, q: Vec3, at: &HashSet<[u64; 3]>, depth: u8, out: &mut Ve
 
 /// `tris` without T-junctions: a triangle with another one's corner on its edge becomes a fan
 /// around its centre through those corners. The viewport groups flat triangles into faces, and a
-/// T-junction there shows as triangles of the wrong piece across the face.
-fn conform(tris: &[Tri], limited: &mut bool) -> Vec<Tri> {
+/// T-junction there shows as triangles of the wrong piece across the face. The triangles it adds
+/// come out of `budget`; when they don't fit, `tris` as they are, and `limited`.
+fn conform(tris: &[Tri], budget: &mut usize, limited: &mut bool) -> Vec<Tri> {
     let at: HashSet<[u64; 3]> = tris.iter().flatten().map(|p| key(*p)).collect();
     let mut out = Vec::with_capacity(tris.len());
     let mut ring = Vec::new();
+    let mut left = *budget;
     for t in tris {
         ring.clear();
         for i in 0..3 {
@@ -331,13 +334,15 @@ fn conform(tris: &[Tri], limited: &mut bool) -> Vec<Tri> {
             out.push(*t);
             continue;
         }
-        let centre = (t[0] + t[1] + t[2]) / 3.0;
-        out.extend((0..ring.len()).map(|i| [centre, ring[i], ring[(i + 1) % ring.len()]]));
-        if out.len() > MAX_OUTPUT {
+        let Some(rest) = left.checked_sub(ring.len().saturating_sub(1)) else {
             *limited = true;
             return tris.to_vec();
-        }
+        };
+        left = rest;
+        let centre = (t[0] + t[1] + t[2]) / 3.0;
+        out.extend((0..ring.len()).map(|i| [centre, ring[i], ring[(i + 1) % ring.len()]]));
     }
+    *budget = left;
     out
 }
 
@@ -431,6 +436,9 @@ pub fn compare_versions(a: &[ModelBody], b: &[ModelBody], tolerance: Option<f64>
     let mut pieces = Vec::new();
     let mut rows = Vec::new();
     for (x, y) in &pairs {
+        if crate::cmd::caller_cancelled() {
+            return Err(STOPPED.into());
+        }
         let (surface_a, surface_b) = (Surface::of(x, tol), Surface::of(y, tol));
         let (mut same_a, mut changed_a, mut same_b, mut changed_b) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for (tris, other, subdivide, budget, same, changed) in [
@@ -450,7 +458,11 @@ pub fn compare_versions(a: &[ModelBody], b: &[ModelBody], tolerance: Option<f64>
             (Side::B, &y.name, Change::Changed, &changed_b),
         ] {
             if !tris.is_empty() {
-                pieces.push(piece(side, name, change, &conform(tris, &mut limited)));
+                let budget = match side {
+                    Side::A => &mut budget_a,
+                    Side::B => &mut budget_b,
+                };
+                pieces.push(piece(side, name, change, &conform(tris, budget, &mut limited)));
             }
         }
         let change = if changed_a.is_empty() && changed_b.is_empty() { Change::Unchanged } else { Change::Changed };
@@ -472,6 +484,9 @@ pub fn compare_versions(a: &[ModelBody], b: &[ModelBody], tolerance: Option<f64>
         Change::Unchanged => 3,
     };
     rows.sort_by(|p, q| rank(p.change).cmp(&rank(q.change)).then_with(|| p.body.cmp(&q.body)));
+    if crate::cmd::caller_cancelled() {
+        return Err(STOPPED.into());
+    }
     Ok(VersionCompare { pieces, bodies: rows, tolerance: tol, limited, warnings: Vec::new() })
 }
 
@@ -480,7 +495,8 @@ pub fn compare_versions(a: &[ModelBody], b: &[ModelBody], tolerance: Option<f64>
 /// evaluated here, with the model its file keeps when that is this design's. Nothing is opened for
 /// editing, saved or locked, so a design in an older format, or one open somewhere else, compares
 /// as it is. Features that fail to rebuild are named in `warnings`: their bodies are missing from
-/// that side.
+/// that side. In a browser (wasm32) there is no thread to time the work with, so `time_limit` does
+/// nothing there and the comparison runs to its end.
 pub fn compare_design_bytes(a: &[u8], b: &[u8], tolerance: Option<f64>, time_limit: Duration) -> Result<VersionCompare, String> {
     let (result, late) = crate::cmd::within_time(time_limit, || {
         let (state_a, mut warnings) = design_state(a, "A")?;

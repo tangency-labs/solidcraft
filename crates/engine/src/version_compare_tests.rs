@@ -239,3 +239,28 @@ fn version_compare_stops_at_its_time_limit() {
     let err = compare_design_bytes(&low, &low, None, Duration::ZERO).unwrap_err();
     assert!(err.contains("time limit"), "{err}");
 }
+
+#[test]
+fn version_compare_charges_every_split_to_the_side() {
+    let p = |x: f64, y: f64| Vec3::new(x, y, 0.0);
+    // The second triangle has a corner in the middle of the first one's edge, so the first becomes
+    // a fan of four: three triangles more. The last one has no length anywhere and adds none.
+    let tris = [[p(0.0, 0.0), p(4.0, 0.0), p(0.0, 4.0)], [p(2.0, 0.0), p(4.0, -1.0), p(4.0, 0.0)], [p(9.0, 9.0); 3]];
+    let (mut budget, mut limited) = (4, false);
+    assert_eq!(conform(&tris, &mut budget, &mut limited).len(), 6);
+    assert_eq!((budget, limited), (1, false));
+    // The next piece of the same side finds one left: it stays as it is, and says so.
+    assert_eq!(conform(&tris, &mut budget, &mut limited).len(), 3);
+    assert_eq!((budget, limited), (1, true));
+}
+
+#[test]
+fn version_compare_a_cancel_gives_no_answer() {
+    let a = cube("Body 1");
+    let state = a.world_state().unwrap();
+    let stop = solidcraft_kernel::Stop::new();
+    stop.stop();
+    assert_eq!(stop.within(|| compare_versions(&state.bodies, &state.bodies, None)).unwrap_err(), STOPPED);
+    // Two empty designs have no body to check between, only the end.
+    assert_eq!(stop.within(|| compare_versions(&[], &[], None)).unwrap_err(), STOPPED);
+}
