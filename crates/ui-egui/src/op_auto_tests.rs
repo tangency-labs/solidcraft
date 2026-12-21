@@ -923,3 +923,55 @@ fn a_cut_cuts_the_bodies_of_any_component_in_its_target_bodies() {
         assert!((cut_volume(&h, "B") - b).abs() < 0.5, "B lost the 3x3x4 the box reaches only when picked: {}", cut_volume(&h, "B"));
     }
 }
+
+/// A shown sketch is drawn on top of everything, x-rayed through the bodies, as the open sketch
+/// is (owner, 0.67): finished, while an Extrude grows from it (drawn depth-tested its curves
+/// fought with the preview's faces on its plane and went under the preview), after Cancel, and
+/// after the extrude is made, when it lies inside the joined body and its eye is turned on.
+#[test]
+fn a_shown_sketch_is_drawn_through_the_model_before_during_and_after_an_extrude() {
+    let mut h = cube();
+    h.app.run("sketch.create", json!({"plane": {"face": [5, 5, 10]}})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [2, 2], "p1": [6, 6]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    assert!(!h.app.preferences.reference_geometry_through_bodies, "the default preference");
+    // The sketch scene's lines: depth-tested, and drawn on top.
+    let lines = |h: &Harness| {
+        let proj = crate::viewport::projection(&h.app, egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0)));
+        let scene = crate::viewport::build_sketch_scene(&h.app, &proj);
+        (scene.lines.len() / crate::gpu::LINE_SIZE, scene.overlay.len() / crate::gpu::LINE_SIZE)
+    };
+    h.frames(2);
+    let (tested, on_top) = lines(&h);
+    assert!(tested == 0 && on_top > 0, "a finished sketch is drawn on top: {tested} tested, {on_top} on top");
+    let started = h.call("ui.start", json!({"command": "solid.extrude", "params": {"sketch": "Sketch1"}}));
+    assert_eq!(started["ok"], true, "{started}");
+    let began = Instant::now();
+    loop {
+        h.frames(1);
+        assert_eq!(lines(&h), (0, on_top), "every frame of the window draws the whole sketch on top");
+        if !h.app.preview.busy && !h.app.op_check.busy() && h.app.preview.active || began.elapsed() > Duration::from_secs(60) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(h.app.preview.active && h.app.preview.error.is_none(), "the extrude is previewed: {:?}", h.app.preview.error);
+    assert!(
+        crate::viewport::visible_sketches(&h.app).contains(&h.app.session.feature_edit_sketch.expect("the window's sketch")),
+        "the sketch is shown"
+    );
+    // The window's preview of the profile x-rayed and the preview drawn over it: the sketch drawn
+    // on top stays over both (`a_sketch_drawn_on_top_stays_over_the_preview_of_its_x_rayed_profile`).
+    assert!(!crate::viewport::build_highlight(&h.app).xray.is_empty(), "the picked profile is x-rayed");
+    crate::dialogs::cancel(&mut h.app);
+    h.frames(2);
+    assert_eq!(lines(&h), (0, on_top), "closed, the window leaves the sketch on top");
+    // Made: the sketch now lies inside the joined body. Its eye on, it is drawn through it.
+    h.app.run("solid.extrude", json!({"sketch": "Sketch1", "distance": 3, "operation": "join"})).unwrap();
+    h.app.run("browser.visibility", json!({"items": ["Sketch1"], "visible": true})).unwrap();
+    h.frames(2);
+    assert!(crate::viewport::visible_sketches(&h.app).len() == 1, "the sketch is shown");
+    let (tested, on_top) = lines(&h);
+    assert!(tested == 0 && on_top > 0, "the shown sketch inside the body is drawn through it: {tested} tested, {on_top} on top");
+}

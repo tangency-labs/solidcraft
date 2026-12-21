@@ -1,1 +1,0 @@
-make: lofts with three or four guide rails accept sections with different line and arc spline bases and rational weights
