@@ -2953,6 +2953,53 @@ impl Sketch {
         }
     }
 
+    /// The tangent handles a move of the points `moved` carries along, each with its offset from
+    /// its fit point: the handle at every moved fit point of a fit spline that is not in
+    /// `natural` (whose handles [`Sketch::renew_natural_handles`] places). A handle that moves
+    /// itself or is held in place is not carried. Carried, both arms of a fit point's tangent
+    /// guide keep their direction and length, so the curve keeps its shape round that point.
+    pub fn carried_spline_handles(&self, moved: impl IntoIterator<Item = usize>, natural: &[usize]) -> Vec<(usize, usize, Vec2)> {
+        let mut is_moved = vec![false; self.points.len()];
+        for q in moved {
+            if let Some(m) = is_moved.get_mut(q) {
+                *m = true;
+            }
+        }
+        let moving = |q: usize| is_moved.get(q).copied().unwrap_or(false);
+        let locked = self.locked_points();
+        let mut carried = Vec::new();
+        for (index, curve) in self.curves.iter().enumerate() {
+            let CurveKind::Spline { pts, control: false, periodic, handles, .. } = &curve.kind else { continue };
+            if handles.is_empty() || natural.contains(&index) {
+                continue;
+            }
+            for (k, &handle) in handles.iter().enumerate() {
+                // A closed spline's last fit point closes it at its first and shares its handle.
+                let closing = if *periodic && k == 0 { pts.last().copied() } else { None };
+                let Some(fit) = pts.get(k).copied().into_iter().chain(closing).find(|&q| moving(q)) else { continue };
+                if moving(handle) || locked.get(handle).copied().unwrap_or(true) {
+                    continue;
+                }
+                if let (Some(at), Some(from)) = (self.point(handle), self.point(fit)) {
+                    carried.push((handle, fit, at - from));
+                }
+            }
+        }
+        carried
+    }
+
+    /// Put each handle of `carried` (see [`Sketch::carried_spline_handles`]) at its offset from
+    /// where its fit point is now.
+    pub fn carry_spline_handles(&mut self, carried: &[(usize, usize, Vec2)]) {
+        for &(handle, fit, offset) in carried {
+            if let Some(at) = self.point(fit)
+                && let Some(point) = self.points.get_mut(handle)
+            {
+                point.pos = at + offset;
+            }
+        }
+    }
+
     /// A fit spline's handle points, and where its fit points would put them.
     fn natural_handles(&self, curve: usize) -> Option<(Vec<usize>, Vec<Vec2>)> {
         let CurveKind::Spline { pts, control: false, periodic, handles, .. } = &self.curves.get(curve)?.kind else {
