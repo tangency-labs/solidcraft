@@ -257,6 +257,47 @@ fn units_materials_and_rules_come_back() {
     assert_eq!(a, b, "mass comes from the replayed material");
 }
 
+/// A design material's look keeps its surface response (`pbr`), a look with a label no library of
+/// the app has (one `library.apply` leaves) replays as its colour and response, and the engineering
+/// card comes back. The script used to carry the colour and opacity alone, and its replay stopped
+/// at a look with an unknown label.
+#[test]
+fn a_materials_surface_response_look_name_and_card_come_back() {
+    use solidcraft_doc::pbr_appearance::PbrParameters;
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cube"}));
+    run(
+        &mut s,
+        "material.create",
+        json!({"name": "Glossy", "density_g_cm3": 2.0, "color": "#805030", "pbr": {"metallic": 0.5, "roughness": 0.4, "dielectric_ior": 1.5}}),
+    );
+    run(&mut s, "material.create", json!({"name": "Timber", "density_g_cm3": 0.8, "color": "#b47846"}));
+    // As `library.apply` leaves a material: its look keeps the label the library entry gave it.
+    if let Some(look) = s.doc_mut().user_materials.get_mut(1).and_then(|m| m.appearance.as_mut()) {
+        look.name = "Timber tint".into();
+        look.pbr = PbrParameters::new(0.0, 0.65, 1.4).ok();
+    }
+    let card = json!({"schema_version": 1, "designation": "Original synthetic candidate", "family": "other",
+        "sources": [{"id": "fixture", "title": "Original invented density", "kind": "illustrative", "license": "MIT"}],
+        "properties": [{"source_id": "fixture", "conditions": {"temperature_k": 293.15, "state": "synthetic"}, "data": {"kind": "density", "kg_m3": 700.0}}]});
+    run(&mut s, "material.create", json!({"name": "Carded", "density_g_cm3": 0.7, "physical_card": card}));
+    run(&mut s, "material.assign", json!({"bodies": ["Cube"], "material": "Timber"}));
+    let exported = run(&mut s, "timeline.export_script", json!({}));
+    let t = replay(&serde_json::from_str(&exported["script"].to_string()).unwrap());
+    assert_eq!(t.doc.user_materials.len(), 3);
+    for (a, b) in s.doc.user_materials.iter().zip(&t.doc.user_materials) {
+        assert_eq!(a.name, b.name);
+        assert_eq!(a.density, b.density, "{}", a.name);
+        assert_eq!(a.physical_card, b.physical_card, "{}", a.name);
+        let values = |m: &solidcraft_doc::UserMaterial| m.appearance.as_ref().map(|l| (l.color, l.opacity, l.pbr));
+        assert_eq!(values(a), values(b), "{}", a.name);
+    }
+    assert_eq!(t.doc.materials, s.doc.materials);
+    // The one thing a replay cannot give back is a look's label, and the reply says so.
+    let omitted: Vec<&str> = exported["omitted"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    assert_eq!(omitted, ["look name `Timber tint` of material `Timber`"]);
+}
+
 #[test]
 fn design_properties_come_back_and_odd_keys_are_listed() {
     let mut s = Session::default();
@@ -421,7 +462,9 @@ fn what_no_step_makes_is_listed_as_left_out() {
     run(&mut s, "drawing.create", json!({}));
     run(&mut s, "drawing.close", json!({}));
     run(&mut s, "note.add", json!({"text": "deburr", "anchor": [0, 0, 10]}));
-    run(&mut s, "weld.create", json!({"weld_type": "fillet"}));
+    // a weld must be placed: on a T joint of its own, clear of the box
+    let weld = crate::tests::tee_weld(&mut s, 1, json!({}));
+    run(&mut s, "weld.create", weld);
     run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}));
     run(&mut s, "body.collision", json!({"body": "Body1", "shape": "box"}));
     run(&mut s, "body.edge_lines", json!({"body": "Body1", "show": false}));
@@ -433,6 +476,25 @@ fn what_no_step_makes_is_listed_as_left_out() {
     s.doc_mut().named_selections.push(solidcraft_doc::NamedSelection { name: "Top".into(), items: Vec::new(), generated: false });
     s.doc_mut().plane_extents.insert(1, [0.0, 0.0, 10.0, 10.0]);
     s.doc_mut().plugin_data.insert("acme.tool/state.json".into(), Vec::from(*b"{}").into());
+    s.doc_mut().bend_notes.push(solidcraft_doc::bend_notes::BendNote {
+        id: solidcraft_doc::ids::ObjectId::numbered(90),
+        component: 0,
+        face: solidcraft_doc::model_ref::ModelFace { body: "Body1".into(), origin_feature: 1, name: "F1:+z".into(), path: Vec::new() },
+        plane: None,
+        at: None,
+        hidden: false,
+    });
+    s.doc_mut().plugin_screens.insert(
+        "acme.screen".into(),
+        solidcraft_doc::config::ConfigFaceTarget {
+            body: "Body1".into(),
+            origin_feature: 1,
+            name: "F1:+z".into(),
+            point: cad_values::Vec3::new(0.0, 0.0, 10.0),
+            certificate: None,
+        },
+    );
+    s.doc_mut().file_materials.insert("Body1".into(), "Steel".into());
     let r = run(&mut s, "timeline.export_script", json!({}));
     let omitted = r["omitted"].as_array().unwrap().iter().filter_map(Value::as_str).collect::<Vec<_>>();
     for what in [
@@ -447,6 +509,9 @@ fn what_no_step_makes_is_listed_as_left_out() {
         "construction plane sizes",
         "the design's Front and Top",
         "plugin data",
+        "bend notes (sheet.bend_notes.add)",
+        "live-canvas plugin screens (plugin.screen)",
+        "materials the imported files gave their bodies",
     ] {
         assert!(omitted.contains(&what), "`{what}` is not listed: {r}");
     }
