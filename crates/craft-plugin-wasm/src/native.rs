@@ -47,6 +47,18 @@ mod folder_access;
 mod host_bindings {
     wasmtime::component::bindgen!({ path: "../craft-plugin/wit-host", world: "host-query" });
 }
+mod guidance_bindings {
+    wasmtime::component::bindgen!({ path: "../craft-plugin/wit-host", world: "guided-panel" });
+}
+impl<H: PluginHost> guidance_bindings::craft::host::guidance::Host for State<H> {
+    fn point_at(&mut self, panel: String, target: Option<String>) -> std::result::Result<(), String> {
+        self.check().map_err(|error| format!("{error:?}"))?;
+        if self.panels.as_ref().and_then(|panels| panels.panel(&panel)).is_none() {
+            return Err("unknown panel or declarations are not loaded".into());
+        }
+        self.host.ui_point_at(&panel, target.as_deref()).map_err(|error| error.to_string())
+    }
+}
 use host_bindings::craft::host::capabilities;
 
 /// The effective sandbox budgets, independent of the plugin API version.
@@ -63,6 +75,9 @@ struct ExecutionLimits {
 }
 
 fn link_host_query<H: PluginHost + 'static>(linker: &mut Linker<State<H>>, granted: &[String]) -> wasmtime::Result<()> {
+    if granted.iter().any(|capability| capability == "point-at@0.1") {
+        guidance_bindings::GuidedPanel::add_to_linker::<_, wasmtime::component::HasSelf<_>>(linker, |s| s)?;
+    }
     if granted.iter().any(|capability| capability.starts_with("host@")) {
         host_bindings::HostQuery::add_to_linker::<_, wasmtime::component::HasSelf<_>>(linker, |s| s)?;
         linker.instance("craft:host/limits@0.1.0")?.func_wrap("get", |mut context: wasmtime::StoreContextMut<'_, State<H>>, (): ()| {

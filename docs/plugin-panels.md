@@ -217,3 +217,24 @@ restarts. Nothing is drawn halfway.
 
 `shaders@0.2` is a superset of `shaders@0.1`: backgrounds work the same under it, and 0.1
 plugins keep working unchanged. While it is 0.x, a later minor version may change it, and SolidCraft then asks you to update the plugin rather than drawing it wrongly.
+
+## Pointing at host controls
+
+A guided panel can request the optional `point-at@0.1` capability. The host lists
+this capability on the install confirmation, and an older host refuses a required
+capability with its usual unsupported-capability error. Existing UI capabilities
+and panel layouts are unchanged.
+
+Import `craft:host/guidance@0.1.0` and call `point-at(panel, some(target))`.
+The panel must belong to the calling plugin. A target is a registered host command
+ID (for its ribbon button or menu item), `browser`, or `timeline-marker`.
+An unknown target returns an error without drawing a marker. The host draws its
+own theme accent outline when the control is visible; it never opens a menu or
+switches a ribbon tab to reveal the target.
+
+Each plugin has at most one marker. Another successful request replaces it;
+`point-at(panel, none)` clears it. Acting on the control or closing the owning
+panel also clears it. The plugin receives no screen coordinates and cannot click
+the control. For example, an open tutorial panel named `lesson` can point at the
+Browser with `point-at("lesson", some("browser"))`, then clear the marker with
+`point-at("lesson", none)`.

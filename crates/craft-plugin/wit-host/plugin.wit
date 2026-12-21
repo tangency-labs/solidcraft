@@ -25,3 +25,11 @@ interface limits {
     }
     get: func() -> execution-limits;
 }
+
+// Optional point-at@0.1. The host owns the marker and exposes no screen coordinates.
+interface guidance {
+    point-at: func(panel: string, target: option<string>) -> result<_, string>;
+}
+world guided-panel {
+    import guidance;
+}

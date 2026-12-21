@@ -3,6 +3,8 @@ use super::*;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PanelPackage {
+    pub point_at_granted: bool,
+    pub point_at: Option<(String, String)>,
     pub name: String,
     pub approval: String,
     pub declarations: ui::Declarations,
@@ -36,6 +38,8 @@ pub(super) fn register_package(session: &mut Session, package: &Package) -> Resu
     session.plugin_state.panels.insert(
         id.clone(),
         PanelPackage {
+            point_at_granted: package.manifest.granted_capabilities().iter().any(|capability| capability == "point-at@0.1"),
+            point_at: None,
             name: package.manifest.name.clone(),
             approval: package.approval.clone(),
             declarations: declarations.clone(),
@@ -68,6 +72,20 @@ pub fn sync_panels(session: &mut Session) {
 }
 
 impl Session {
+    /// Host-only marker state; no coordinates are shared with a guest.
+    pub fn plugin_point_at_targets(&self) -> Vec<(String, String, String)> {
+        self.plugin_state
+            .panels
+            .iter()
+            .filter(|(id, _)| !self.disabled_plugins.contains(*id))
+            .filter_map(|(id, package)| package.point_at.as_ref().map(|(panel, target)| (id.clone(), panel.clone(), target.clone())))
+            .collect()
+    }
+    pub fn clear_plugin_point_at(&mut self, plugin: &str) {
+        if let Some(package) = self.plugin_state.panels.get_mut(plugin) {
+            package.point_at = None;
+        }
+    }
     /// Adopt successful command updates once at the start of a UI frame.
     pub fn merge_plugin_panel_data(&mut self) {
         for package in self.plugin_state.panels.values_mut() {
@@ -164,6 +182,21 @@ pub(super) fn clear_data(session: Option<&mut Session>, panel: &str) -> craft_pl
     }
     Ok(())
 }
+pub(super) fn point_at(session: Option<&mut Session>, panel: &str, target: Option<&str>) -> craft_plugin::Result<()> {
+    if let Some(target) = target
+        && target != "browser"
+        && target != "timeline-marker"
+        && catalog_command(target).is_none()
+    {
+        return Err(HostError::InvalidInput { field: "ui.point_at.target".into(), reason: "unknown host control".into() });
+    }
+    let package = caller(session, panel)?;
+    if !package.point_at_granted {
+        return Err(HostError::PermissionDenied { permission: "point-at@0.1 is not granted".into() });
+    }
+    package.point_at = target.map(|target| (panel.into(), target.into()));
+    Ok(())
+}
 pub(super) fn show_panel(session: Option<&mut Session>, panel: &str, visible: bool) -> craft_plugin::Result<()> {
     let package = caller(session, panel)?;
     let revision = package
@@ -173,6 +206,9 @@ pub(super) fn show_panel(session: Option<&mut Session>, panel: &str, visible: bo
         .unwrap_or(0)
         .checked_add(1)
         .ok_or_else(|| HostError::LimitExceeded { limit: "ui visibility requests".into() })?;
+    if !visible && package.point_at.as_ref().is_some_and(|(owner, _)| owner == panel) {
+        package.point_at = None;
+    }
     package.visible.insert(panel.into(), visible);
     package.visibility_revision.insert(panel.into(), revision);
     Ok(())

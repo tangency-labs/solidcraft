@@ -1994,6 +1994,8 @@ impl Actions {
 
 /// Existing Browser content without placement, title or collapse chrome.
 pub(crate) fn panel_contents(app: &mut SolveApp, ui: &mut egui::Ui) {
+    let browser_rect = ui.max_rect();
+    let acted = ui.input(|i| i.pointer.any_released() && i.pointer.interact_pos().is_some_and(|at| browser_rect.contains(at)));
     sync_reveals(app);
     fold_other_components(app);
     // The rows above a hovered or selected body are marked from its placement's path: a large
@@ -2022,6 +2024,7 @@ pub(crate) fn panel_contents(app: &mut SolveApp, ui: &mut egui::Ui) {
     if render {
         ui.ctx().data_mut(|data| data.remove::<bool>(egui::Id::unique("sc_compact_tree")));
     }
+    crate::plugin_point_at::region(app, ui, "browser", browser_rect, acted);
 }
 
 /// "Fold other components on activate": when the active component changes, every placement row

@@ -228,6 +228,7 @@ pub const CAPABILITIES: &[(&str, (u32, u32))] = &[
     ("formats", (0, 2)),
     ("forms", (0, 1)),
     ("host", (0, 1)),
+    ("point-at", (0, 1)),
     ("screen", (0, 1)),
     ("shaders", (0, 2)),
     ("storage", (0, 1)),
@@ -543,6 +544,10 @@ pub trait PluginHost {
     /// Clear a declared panel's data, under the same transaction as the entry.
     fn ui_clear_data(&mut self, _panel: &str) -> Result<()> {
         Err(HostError::Unsupported { reason: "plugin panels are unavailable".into() })
+    }
+    /// Ask the host to mark a control, or clear this plugin's marker.
+    fn ui_point_at(&mut self, _panel: &str, _target: Option<&str>) -> Result<()> {
+        Err(HostError::Unsupported { reason: "plugin guidance is unavailable".into() })
     }
     /// Change visibility only for a panel the calling plugin declared.
     fn ui_show_panel(&mut self, _panel: &str, _visible: bool) -> Result<()> {

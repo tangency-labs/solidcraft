@@ -15250,6 +15250,8 @@ fn plugin_panel_harness() -> crate::scenario::Harness {
 fn install_plugin_panel(app: &mut crate::SolveApp, panel: solidcraft_engine::plugin::PanelSnapshot) {
     use solidcraft_engine::plugin::{PanelPackage, ui::Declarations};
     let package = app.session.plugin_state.panels.entry(panel.plugin).or_insert_with(|| PanelPackage {
+        point_at: None,
+        point_at_granted: true,
         name: panel.plugin_name,
         approval: panel.approval,
         declarations: Declarations { ui_version: panel.ui_version, panels: Vec::new(), workspaces: Vec::new() },
@@ -17795,4 +17797,24 @@ fn design_tab_switch_after_tick_keeps_popped_out_assistant_window_without_suspen
         "switching design tabs must not suspend or recreate the popped-out Assistant window"
     );
     assert_eq!(h.app.panel_runtime().unwrap().layout().availability(&id("assistant")), Availability::Available);
+}
+
+#[test]
+fn plugin_point_at_closes_with_panel_and_clears_on_host_action() {
+    let mut h = plugin_panel_harness();
+    let panel = plugin_table_snapshot();
+    let instance = super::plugin::instance_for(&panel.plugin, &panel.panel).unwrap();
+    install_plugin_panel(&mut h.app, panel);
+    h.frames(2);
+    h.app.session.plugin_state.panels.get_mut("machining").unwrap().point_at = Some(("tools".into(), "browser".into()));
+    let ctx = h.ctx.clone();
+    crate::test_support::frame(&ctx, Default::default(), |ui| {
+        let rect = ui.available_rect_before_wrap();
+        crate::plugin_point_at::region(&mut h.app, ui, "browser", rect, true);
+    });
+    assert!(h.app.session.plugin_point_at_targets().is_empty());
+    h.app.session.plugin_state.panels.get_mut("machining").unwrap().point_at = Some(("tools".into(), "browser".into()));
+    h.app.dispatch_panel_layout(transaction(vec![Mutation::Close { instance }])).unwrap();
+    h.frames(2);
+    assert!(h.app.session.plugin_point_at_targets().is_empty());
 }
