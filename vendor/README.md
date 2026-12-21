@@ -331,6 +331,13 @@ SolidCraft changes:
   `with_active(false)` takes no focus when it is first shown, as on Windows. winit focused it, and
   the main window's focus loss cancelled the drag that takes a panel out of it.
 
+- `src/platform_impl/windows/event_loop.rs` (`WM_NCCALCSIZE`, `maximized_nccalcsize_monitor`): when
+  a maximized undecorated window's `MonitorFromRect(&params.rgrc[0], MONITOR_DEFAULTTONULL)`
+  returns null (for example during transient monitor disconnects or off-screen restores), fall back
+  to `MonitorFromRect(&params.rgrc[0], MONITOR_DEFAULTTONEAREST)` instead of skipping the work-area
+  clamp and leaving the `WS_THICKFRAME` overhang in the client area. Test:
+  `maximized_nccalcsize_monitor_falls_back_when_rect_misses_all_monitors`.
+
 ## occt-capi (MIT OR Apache-2.0; Open CASCADE itself LGPL-2.1-only WITH OCCT-exception-1.0)
 
 `vendor/occt-capi` is the Open CASCADE (OCCT) C ABI module behind `solidcraft-kernel`'s opt-in
