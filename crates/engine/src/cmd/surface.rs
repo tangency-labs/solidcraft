@@ -6053,6 +6053,8 @@ mod tests {
     /// 470). Both in one change agree (3: [3, 6], 490) or are refused. A `timeline.edit` of the
     /// list alone takes `distance` with it ([5, 6]: 510); one naming both must agree. A parameter
     /// import naming both takes one value (4: [4, 6], 500) and refuses two in either row order.
+    /// A feature reading the first face distance is driven by `Distance` too. In a design in
+    /// centimetres a redefine keeping the one distance keeps [2, 4] millimetres.
     #[test]
     fn offset_surface_distances_per_face_follow_their_parameters() {
         let mut s = Session::default();
@@ -6110,6 +6112,32 @@ mod tests {
             let err = s.execute("parameters.import", &json!({"text": text})).unwrap_err().to_string();
             assert!(err.contains("are one distance of `Off`"), "{text}: {err}");
             at(&s, 4.0, 6.0);
+        }
+
+        // a feature reading only the first face distance is driven by `Distance` as well: the
+        // two are one value
+        run(&mut s, "solid.box", json!({"length": format!("{first} + 1"), "width": 5, "height": 5, "corner": [0, 50, 0]}));
+        for name in [&distance, &first] {
+            let users = run(&mut s, "parameters.users", json!({"name": name}));
+            let drives: Vec<&str> = users["drives"].as_array().unwrap().iter().filter_map(|d| d["name"].as_str()).collect();
+            assert!(drives.len() == 2 && drives.contains(&"Off"), "{name}: the offset and the box: {users}");
+        }
+
+        // a design in centimetres: the stored bare distances are millimetres, and a redefine
+        // that keeps the window's one distance (as stored, or as a length) keeps them so ([2, 4],
+        // 460), never 2 cm and 4 cm
+        let mut c = Session::default();
+        run(&mut c, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut c, "sketch.line", json!({"points": [[0, 0], [20, 0], [20, 20]]}));
+        run(&mut c, "sketch.finish", json!({}));
+        run(&mut c, "surface.extrude", json!({"sketch": "S", "curves": ["l1", "l2"], "distance": 10, "body_name": "L"}));
+        run(&mut c, "surface.offset", json!({"body": "L", "faces": faces, "distance": [2, 4], "body_name": "O", "name": "Off"}));
+        run(&mut c, "document.units", json!({"units": "cm"}));
+        at(&c, 2.0, 4.0);
+        for kept in [json!("2"), json!("2 mm")] {
+            let params = json!({"body": "L", "faces": faces, "distance": kept, "body_name": "O"});
+            run(&mut c, "timeline.redefine", json!({"feature": "Off", "command": "surface.offset", "params": params}));
+            at(&c, 2.0, 4.0);
         }
     }
 

@@ -5236,16 +5236,20 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         parameters.entry("corners").or_insert_with(|| json!(kept));
     }
     // The Surface Offset window has one distance box, which shows the first pick's (#34044): an
-    // edit that leaves it at that and keeps the picks' count keeps each pick's own distance; one
-    // that changes it moves every face by the new one.
+    // edit that leaves it at that (as stored, or as a stored length) and keeps the picks' count
+    // keeps each pick's own distance, each as a stored length so that a bare number stays
+    // millimetres in a design of other units; one that changes it moves every face by the new one.
     if let FeatureKind::SurfaceOffset { distance, face_distances, faces, .. } = &old.kind
         && !face_distances.is_empty()
         && cid == "surface.offset"
         && let Some(parameters) = params.as_object_mut()
-        && parameters.get("distance").and_then(|given| crate::params::expr(&json!({ "d": given }), "d")).is_some_and(|given| given == *distance)
+        && parameters
+            .get("distance")
+            .and_then(|given| crate::params::expr(&json!({ "d": given }), "d"))
+            .is_some_and(|given| given == *distance || stored_length(distance).as_str() == Some(given.as_str()))
         && parameters.get("faces").and_then(Value::as_array).is_none_or(|picks| picks.len() == faces.len())
     {
-        parameters.insert("distance".into(), json!(face_distances));
+        parameters.insert("distance".into(), Value::Array(face_distances.iter().map(stored_length).collect()));
     }
     // The Surface Offset window has no box for the tolerance: an edit that names none keeps it.
     if let FeatureKind::SurfaceOffset { tolerance: Some(tolerance), .. } = &old.kind

@@ -3040,7 +3040,19 @@ impl Document {
                 }
             }
         };
-        propagate(&mut affected, vec![name.to_string()]);
+        // Two names for one value ([`FeatureKind::paired_input`]): a change to either is a change
+        // to both, so the other's readers are reached too (#34044).
+        let partner = self.features.iter().find_map(|f| {
+            let k = f.param_names.iter().position(|n| n == name)?;
+            f.kind.paired_input(k).and_then(|pair| f.param_names.get(pair)).filter(|n| !n.is_empty()).cloned()
+        });
+        let mut start = vec![name.to_string()];
+        if let Some(partner) = partner
+            && affected.insert(partner.clone())
+        {
+            start.push(partner);
+        }
+        propagate(&mut affected, start);
         let mut out = Vec::new();
         for f in &self.features {
             // A rule that uses it changes every sheet metal (or plastic) feature: the evaluation

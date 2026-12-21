@@ -125,6 +125,61 @@ impl Parts {
         Ok(parts)
     }
 
+    /// The faces `picked` of `r` as [`Parts::of`] gives them (`sides` being [`face_sides`] of
+    /// `r`), with only the edges and vertices they use, in first use: the record
+    /// [`Parts::canonical`] makes of them is the same, without copying the rest of `r` (for a few
+    /// faces of a large body, many times over).
+    pub(crate) fn of_used(r: &Brep, sides: &[bool], picked: &[(usize, bool)]) -> Result<Parts> {
+        let mut parts = Parts { tolerance: r.tolerance, ..Parts::default() };
+        let (mut edge_at, mut vertex_at) = (BTreeMap::new(), BTreeMap::new());
+        for &(f, turn) in picked {
+            let face = r.faces.get(f).ok_or_else(|| invalid(format!("no face {f}")))?;
+            let forward = sides.get(f).copied().unwrap_or(true) != turn;
+            let loops = face
+                .loops
+                .iter()
+                .map(|l| {
+                    Ok(match l {
+                        b::Loop::Edges { edges } => b::Loop::Edges {
+                            edges: edges
+                                .iter()
+                                .map(|u| Ok(b::OrientedEdge { edge: parts.keep_edge(r, &mut edge_at, &mut vertex_at, u.edge)?, ..u.clone() }))
+                                .collect::<Result<_>>()?,
+                        },
+                        b::Loop::Vertex { vertex } => b::Loop::Vertex { vertex: parts.keep_vertex(r, &mut vertex_at, *vertex)? },
+                    })
+                })
+                .collect::<Result<_>>()?;
+            parts.faces.push((b::Face { loops, ..face.clone() }, forward));
+        }
+        Ok(parts)
+    }
+
+    /// The part of `r`'s edge `e` ([`Parts::of_used`]), added with its vertices at its first use.
+    fn keep_edge(&mut self, r: &Brep, edge_at: &mut BTreeMap<u32, u32>, vertex_at: &mut BTreeMap<u32, u32>, e: u32) -> Result<u32> {
+        if let Some(&kept) = edge_at.get(&e) {
+            return Ok(kept);
+        }
+        let edge = r.edges.get(e as usize).ok_or_else(|| invalid("an edge reference"))?;
+        let vertices = [self.keep_vertex(r, vertex_at, edge.vertices[0])?, self.keep_vertex(r, vertex_at, edge.vertices[1])?];
+        let kept = index(self.edges.len())?;
+        self.edges.push(b::Edge { vertices, uses: Vec::new(), ..edge.clone() });
+        edge_at.insert(e, kept);
+        Ok(kept)
+    }
+
+    /// The part of `r`'s vertex `v` ([`Parts::of_used`]), added at its first use.
+    fn keep_vertex(&mut self, r: &Brep, vertex_at: &mut BTreeMap<u32, u32>, v: u32) -> Result<u32> {
+        if let Some(&kept) = vertex_at.get(&v) {
+            return Ok(kept);
+        }
+        let vertex = r.vertices.get(v as usize).ok_or_else(|| invalid("a vertex reference"))?;
+        let kept = index(self.vertices.len())?;
+        self.vertices.push(vertex.clone());
+        vertex_at.insert(v, kept);
+        Ok(kept)
+    }
+
     /// Adds the faces `picked` of `r` with all of `r`'s edges and vertices, after the ones here.
     fn add(&mut self, r: &Brep, picked: &[(usize, bool)]) -> Result<()> {
         let (e0, v0) = (self.edges.len(), self.vertices.len());
@@ -3733,6 +3788,7 @@ mod imp {
     /// on the two faces alone); pairs at one distance are not looked at.
     pub(super) fn smooth_at_different_distances(r: &Brep, at: &BTreeMap<usize, f64>) -> Result<()> {
         let mut seen: BTreeSet<(usize, usize)> = BTreeSet::new();
+        let sides = face_sides(r);
         for e in &r.edges {
             let [x, y] = e.uses.as_slice() else { continue };
             let (a, b) = (x.face.min(y.face) as usize, x.face.max(y.face) as usize);
@@ -3740,7 +3796,8 @@ mod imp {
             if a == b || da == db || !seen.insert((a, b)) {
                 continue;
             }
-            let pair = Parts::of(r, &[(a, false), (b, false)])?.canonical()?;
+            // the two faces alone, copying only their own edges and vertices (#35565 review)
+            let pair = Parts::of_used(r, &sides, &[(a, false), (b, false)])?.canonical()?;
             let (sheet, _) = crate::native::smlib_record_ordered(&pair.brep)?;
             // the larger distance's offsets: the tangency proof needs a side, either one
             let probe = if da.abs() >= db.abs() { da } else { db };
@@ -4387,6 +4444,27 @@ mod tests {
         assert!(matches!(stopped, Err(KernelError::Stopped(_))));
         let body = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
         assert!(matches!(apart_after(KernelError::Stopped("stopped".into()), &body, &[0], &[1.0], 0.01), Err(KernelError::Stopped(_))));
+    }
+
+    /// Faces copied with only the edges and vertices they use make the record the copy of the
+    /// whole body makes (#35565 review): every ordered pair of a box's faces, as they are and with
+    /// the first turned over, adjacent (7 edges of 12) or opposite (8).
+    #[test]
+    fn faces_with_their_own_parts_make_the_record_of_the_whole_copy() {
+        let body = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let r = body.record();
+        let sides = face_sides(r);
+        for a in 0..r.faces.len() {
+            for b in (0..r.faces.len()).filter(|b| *b != a) {
+                for picked in [[(a, false), (b, false)], [(a, true), (b, false)]] {
+                    let whole = Parts::of(r, &picked).unwrap().canonical().unwrap();
+                    let used = Parts::of_used(r, &sides, &picked).unwrap();
+                    assert!(used.edges.len() <= 8 && used.edges.len() < r.edges.len(), "{picked:?}: {} edges", used.edges.len());
+                    let used = used.canonical().unwrap();
+                    assert_eq!((&used.brep, &used.faces), (&whole.brep, &whole.faces), "{picked:?}");
+                }
+            }
+        }
     }
 
     /// kernel-api's morph options are a copy of solidcore's: the default the app builds (every
