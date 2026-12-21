@@ -812,7 +812,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              The counts describe the tab, which can differ from the file on disk even when clean. \
              A file of another kind opens with an installed importer plugin that claims its extension (the `<plugin>.<entry>` tools \
              titled \"Open .ext files with …\" list them). \
-             A KiCad board takes the options `thickness`, `components`, `copper`, `silkscreen`, `color`, `representation` and `component_bodies`, the same as \
+             A KiCad board takes the options `thickness`, `components`, `copper`, `solder_mask`, `silkscreen`, `holes`, `color`, `representation` and `component_bodies`, the same as \
              `execute` with `doc.open` takes; a component model that could not be read is named in the reply's warnings, with why. A model is \
              read from the board's folder or from KiCad's own 3D model library on this machine; a model in another folder outside the agent's \
              folders is refused with the folder named, and the user allows it with `--allow-path`.",
@@ -2277,7 +2277,7 @@ fn assistant(b: &mut dyn Backend, tool: &str, a: &Map<String, Value>) -> Result<
 /// The command catalog filtered by a case-insensitive substring of id, label, panel or tab
 /// (`list_commands`; not the parameter docs, which name other commands, #269).
 /// The keys of a `list_commands` entry, which `fields` may keep.
-const COMMAND_FIELDS: &[&str] = &["id", "label", "tab", "panel", "icon", "shortcut", "params", "enabled", "disabled_reason", "planned"];
+const COMMAND_FIELDS: &[&str] = &["id", "label", "tab", "panel", "ribbon", "icon", "shortcut", "params", "enabled", "disabled_reason", "planned"];
 
 /// How `list_commands` narrows the catalog (#11726): which commands, which keys of each, and
 /// which page. An unfiltered call with neither `compact` nor `fields` defaults to id-only entries;
