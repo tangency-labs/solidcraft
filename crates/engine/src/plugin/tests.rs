@@ -1928,6 +1928,30 @@ mod native {
         assert!(s.execute("plugin.preview", &json!({"x": 1})).is_err(), "it takes no parameters");
     }
 
+    #[test]
+    fn own_grants_command_uses_the_running_plugins_identity() {
+        let f = Fixture::new("call $box");
+        let mut manifest = manifest();
+        manifest["runtime"]["commands"] = json!(["plugin.own_grants"]);
+        manifest["runtime"]["permissions"] = json!({"clock":true});
+        std::fs::write(f.0.join("sample/plugin.json"), manifest.to_string()).unwrap();
+        let source = component_template()
+            .replace("      call $box\n      call $box\n", "      call $box\n")
+            .replace("i32.const 9\n      i32.const 1024\n      i32.const 33", "i32.const 17\n      i32.const 1024\n      i32.const 2")
+            .replace("\"solid.box\"", "\"plugin.own_grants\"")
+            .replace(r#""{\22length\22:2,\22width\22:3,\22height\22:4}""#, r#""{}""#);
+        std::fs::write(f.0.join("sample/plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+        let mut session = Session::default();
+        let reply = f.run(&mut session).unwrap();
+        assert_eq!(
+            reply["result"]["grants"],
+            json!({
+                "clock":true,"command_groups":[],"folders":[],"capabilities":["commands@0.1"]
+            })
+        );
+        assert_eq!(session.execute("plugin.own_grants", &json!({})).unwrap()["grants"], Value::Null);
+    }
+
     /// A run the host stops (here: the plugin needs more memory than its limit) is kept as the
     /// plugin's last failure (#30451). Its next run reads it with `plugin.last_failure`, which needs
     /// no command group, and a successful run forgets it.
@@ -9123,4 +9147,31 @@ fn a_plugin_screen_follows_its_body_through_a_rename() {
     let world = s.world_state().unwrap();
     let on = s.doc.plugin_screen(&world, "arcade").unwrap().unwrap();
     assert_eq!(on.body.name, "Case");
+}
+
+#[test]
+fn own_grants_reports_only_approved_names_and_refreshes_for_each_run() {
+    let mut value = manifest();
+    value["runtime"]["permissions"] = json!({"clock":true,"command_groups":["file","doc"]});
+    value["optional_capabilities"] = json!(["host@0.1", "future-grants@0.1"]);
+    let manifest = parse_manifest(&serde_json::to_vec(&value).unwrap(), "sample").unwrap();
+    let mut grants = Grants { command_groups: BTreeSet::from(["file".into(), "app".into()]), ..Grants::default() };
+    grants.folders.push(FileGrant { name: "reports".into(), folder: "/private/location".into(), read: true, write: false });
+    let result = own_grants(&manifest, &grants);
+    assert_eq!(result["clock"], true);
+    assert_eq!(result["command_groups"], json!(["file"]));
+    assert_eq!(result["folders"], json!([{"name":"reports","read":true,"write":false}]));
+    assert_eq!(result["capabilities"], json!(["commands@0.1", "host@0.1"]));
+    assert!(!result.to_string().contains("/private"));
+    grants.folders.push(FileGrant { name: "later".into(), folder: "/another/location".into(), read: false, write: true });
+    assert_eq!(own_grants(&manifest, &grants)["folders"][1], json!({"name":"later","read":false,"write":true}));
+    let mut session = crate::Session::default();
+    assert_eq!(session.execute("plugin.own_grants", &json!({})).unwrap()["grants"], Value::Null);
+    assert!(session.execute("plugin.own_grants", &json!({"plugin":"someone-else"})).is_err());
+    session.plugin_state.grants.insert("someone-else".into(), Grants { command_groups: BTreeSet::from(["app".into()]), ..Grants::default() });
+    session.plugin_state.ui_caller = Some("sample".into());
+    session.plugin_state.user.own_grants = Some(result.clone());
+    assert_eq!(session.execute("plugin.own_grants", &json!({})).unwrap()["grants"], result);
+    session.plugin_state.ui_caller = None;
+    assert_eq!(session.execute("plugin.own_grants", &json!({})).unwrap()["grants"], Value::Null);
 }
