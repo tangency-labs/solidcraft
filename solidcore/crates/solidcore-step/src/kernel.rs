@@ -925,3 +925,40 @@ pub(crate) fn recognise_revolved_bspline(mapped: &Surface) -> Result<Option<(Sur
     };
     Ok(Some((rec, flip)))
 }
+
+/// Runs `f` on a kernel under the caller's active cancel token, as [`recognise_revolved_bspline`]
+/// does: cancellation, a fuel stop and an unported path are passed on, any other refusal is `None`.
+fn on_kernel<T>(what: &'static str, f: impl FnOnce(&solidcore::kernel::Kernel) -> solidcore::Result<Option<T>>) -> Result<Option<T>, String> {
+    let mut kernel = solidcore::kernel::Kernel::default();
+    if let Some(token) = solidcore_ops::cancel::current() {
+        token.check(what).map_err(|e| e.to_string())?;
+        kernel.set_cancel_token(token);
+    }
+    match f(&kernel) {
+        Ok(found) => Ok(found),
+        Err(e @ (solidcore::SolidError::Cancelled { .. } | solidcore::SolidError::OutOfFuel { .. } | solidcore::SolidError::Unported { .. })) => {
+            Err(e.to_string())
+        }
+        Err(_) => Ok(None),
+    }
+}
+
+/// Where a spline record over `domain` is below tangent continuity
+/// ([`solidcore::surface::face_surface::spline_creases`]); `None` for any other surface and where
+/// the kernel cannot read it. Errors as [`on_kernel`].
+pub(crate) fn spline_creases(surface: &Surface, domain: [[f64; 2]; 2]) -> Result<Option<solidcore::surface::face_surface::Creases>, String> {
+    let Ok(label) = c::surface(surface) else {
+        return Ok(None);
+    };
+    on_kernel("STEP spline creases", |k| solidcore::surface::face_surface::spline_creases(k, &label, domain))
+}
+
+/// A spline record over `domain` kept to `piece` ([`solidcore::surface::face_surface::spline_piece`]):
+/// the same points and parameters. `None` where the kernel cannot make it. Errors as [`on_kernel`].
+pub(crate) fn spline_piece(surface: &Surface, domain: [[f64; 2]; 2], piece: [[f64; 2]; 2]) -> Result<Option<Surface>, String> {
+    let Ok(label) = c::surface(surface) else {
+        return Ok(None);
+    };
+    let made = on_kernel("STEP spline piece", |k| solidcore::surface::face_surface::spline_piece(k, &label, domain, piece).map(Some))?;
+    Ok(made.and_then(|piece| c::record_surface(piece).ok()))
+}

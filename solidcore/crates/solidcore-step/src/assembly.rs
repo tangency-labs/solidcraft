@@ -1884,6 +1884,12 @@ impl<'t> Assembly<'t> {
             brep = completed;
             edge_origin = Vec::new();
         }
+        // Only now, each face divided at its surface's seam, are the loops of every face within
+        // its surface's range.
+        let smooth_pieces = keep_smooth_pieces(&mut brep, self.stated)?;
+        if smooth_pieces > 0 {
+            notes.push(format!("{smooth_pieces} spline faces kept to the piece of their surface between creases beyond them"));
+        }
         solidcore_ops::record_check::validate_file(&brep, self.source_bytes)
             .map_err(|e| if e.contains("the file is valid but too large") { e } else { format!("the record is invalid: {e}") })?;
         cover_use_ends(&mut brep, self.stated);
@@ -4230,6 +4236,270 @@ fn control_points(c: &Curve2) -> Vec<[f64; 2]> {
         Curve2::Spline { points, .. } => points.clone(),
         Curve2::RationalSpline { homogeneous, .. } => homogeneous.iter().map(|h| [h[0] / h[2], h[1] / h[2]]).collect(),
     }
+}
+
+/// Keeps each spline face of `brep` on the piece of its surface between the creases on either
+/// side of it, its box cut to the piece, and returns how many it kept so. A face on one span of a
+/// spline that turns where the face ends (a corner written with the sides it continues into)
+/// otherwise holds the turn, which is no part of it: the kernel's check refuses a surface creased
+/// in its own domain, and an offset of the face takes its normal at that edge from the span past
+/// it.
+///
+/// Where the face's loops reach past a crease, by the rounding of the file's coordinates, the
+/// crease is at the face's edge when every use whose pcurve reaches past it lies within its
+/// edge's tolerance (or the file's, `stated`, if larger) in 3D, bounded by [`piece_at_edges`].
+/// Those pcurves are then put into the piece, and each edge's tolerance is raised by the bound on
+/// its pcurve's move (judged on every face first, raised after). A face with a NURBS form, a
+/// vertex loop or no pcurve keeps its surface. Cancellation, a fuel stop and an unported kernel
+/// path are passed on.
+pub(crate) fn keep_smooth_pieces(brep: &mut Brep, stated: f64) -> R<usize> {
+    let tolerances: Vec<f64> = brep.edges.iter().map(|e| e.tolerance).collect();
+    let mut raise = vec![0.0f64; brep.edges.len()];
+    let mut kept = 0;
+    for face in &mut brep.faces {
+        if face.nurbs.is_some() || !matches!(face.surface, BSurface::Spline { .. } | BSurface::RationalSpline { .. }) {
+            continue;
+        }
+        // a vertex loop's point need not lie in the hull of the edges' pcurves
+        let Some(pcurves) = face
+            .loops
+            .iter()
+            .map(|l| match l {
+                Loop::Edges { edges } => Some(edges.iter().map(|u| u.pcurve.clone()).collect::<Vec<_>>()),
+                Loop::Vertex { .. } => None,
+            })
+            .collect::<Option<Vec<_>>>()
+        else {
+            continue;
+        };
+        let Some(hull) = pcurve_hull(&pcurves) else { continue };
+        let Some(creases) = crate::kernel::spline_creases(&face.surface, face.domain)? else { continue };
+        let speeds = Speeds::of(&face.surface);
+        let uses: Vec<(f64, &Curve2)> = face
+            .loops
+            .iter()
+            .flat_map(|l| match l {
+                Loop::Edges { edges } => edges.as_slice(),
+                Loop::Vertex { .. } => &[],
+            })
+            .map(|u| (tolerances.get(u.edge as usize).copied().unwrap_or(0.0).max(stated), &u.pcurve))
+            .collect();
+        let Some(piece) = piece_at_edges(&creases, hull, speeds.as_ref(), &uses) else { continue };
+        if creases.iter().zip(piece).all(|((range, _), p)| *range == p) {
+            continue;
+        }
+        let Some(surface) = crate::kernel::spline_piece(&face.surface, face.domain, piece)? else { continue };
+        for l in &mut face.loops {
+            let Loop::Edges { edges } = l else { continue };
+            for u in edges {
+                let before = points_box(&u.pcurve);
+                let [du, dv] = into_box(&mut u.pcurve, piece);
+                // the move's path along each parameter lies in the box of the points before and after
+                let (Some([[a0, a1], [b0, b1]]), Some([[c0, c1], [d0, d1]])) = (before, points_box(&u.pcurve)) else { continue };
+                let bound = |d: usize, range: [f64; 2]| speeds.as_ref().and_then(|s| s.over(d, range));
+                if let (Some(su), Some(sv), Some(r)) =
+                    (bound(0, [a0.min(c0), a1.max(c1)]), bound(1, [b0.min(d0), b1.max(d1)]), raise.get_mut(u.edge as usize))
+                {
+                    *r = r.max(du * su + dv * sv);
+                }
+            }
+        }
+        let [[u0, u1], [v0, v1]] = piece;
+        let [[a0, a1], [b0, b1]] = face.domain;
+        face.domain = [[a0.max(u0), a1.min(u1)], [b0.max(v0), b1.min(v1)]];
+        face.surface = surface;
+        kept += 1;
+    }
+    for (e, r) in brep.edges.iter_mut().zip(raise) {
+        e.tolerance += r;
+    }
+    Ok(kept)
+}
+
+/// The piece `[[u0, u1], [v0, v1]]` of a spline between the creases nearest a face (`creases`,
+/// the knot ranges and creased knots in u and v), whose loops' control points lie in `hull`;
+/// `None` where a crease is inside the face, or where the loops leave the surface's range.
+///
+/// A crease at knot `t` is at the face's edge when the loops reach past `t` by no more than
+/// `100 SM_EFF_ZERO (1 + |t|)` in that parameter (the distance within which
+/// `BSplineSurface::split_at` takes a parameter for the knot), or else, on the side of `t` they
+/// reach least past, when each use's pcurve that reaches past it does so within its tolerance in
+/// 3D: its farthest control point past `t` by `r`, `r` times the bound `speeds` gives on the
+/// surface's derivative along that parameter over the pcurve's points and `t` is no more than
+/// the use's tolerance (each of `uses` is its tolerance and its pcurve). A pcurve is a convex
+/// combination of its control points (weights positive), so putting those points on `t` moves
+/// each of its points by no more than `r` in the parameter, along a path within that range, and
+/// its point on the surface by no more than that bound times `r`. A surface without such a bound
+/// (a rational one, `speeds` `None`) takes only the first rule.
+pub(crate) fn piece_at_edges(
+    creases: &solidcore::surface::face_surface::Creases,
+    hull: [[f64; 2]; 2],
+    speeds: Option<&Speeds>,
+    uses: &[(f64, &Curve2)],
+) -> Option<[[f64; 2]; 2]> {
+    let mut piece = [[0.0; 2]; 2];
+    for (d, (([first, last], at), [lo, hi])) in creases.iter().zip(hull).enumerate() {
+        let snap = |t: f64| 100.0 * solidcore::math::EFF_ZERO * (1.0 + t.abs());
+        if lo < first - snap(*first) || hi > last + snap(*last) {
+            return None;
+        }
+        let (mut from, mut to) = (*first, *last);
+        for &t in at {
+            if t <= lo + snap(t) {
+                from = from.max(t);
+                continue;
+            }
+            if t >= hi - snap(t) {
+                to = to.min(t);
+                continue;
+            }
+            let low = t - lo <= hi - t;
+            let speeds = speeds?;
+            for (tolerance, c) in uses {
+                let xs: Vec<f64> = control_points(c).iter().filter_map(|p| p.get(d).copied()).collect();
+                let reach = xs.iter().map(|x| if low { t - x } else { x - t }).fold(0.0f64, f64::max);
+                if reach == 0.0 {
+                    continue;
+                }
+                let range = xs.iter().fold([t, t], |[a, b], &x| [a.min(x), b.max(x)]);
+                let s = speeds.over(d, range)?;
+                if !(reach * s <= *tolerance) {
+                    // a crease inside the face is the face's own
+                    return None;
+                }
+            }
+            if low {
+                from = from.max(t);
+            } else {
+                to = to.min(t);
+            }
+        }
+        *piece.get_mut(d)? = [from, to];
+    }
+    Some(piece)
+}
+
+/// The derivatives' control nets of a polynomial spline record: along u, the points
+/// `p (P[i+1][j] - P[i][j]) / (u[i+p+1] - u[i+1])` of `S_u`, a spline of degree `p - 1` on the
+/// knots `u[1..]` (and the same along v), each kept as its length, the longest over the other
+/// parameter. On an open span of the knots only the points whose basis functions are not zero
+/// there count, so the longest of those bounds the derivative there.
+pub(crate) struct Speeds {
+    /// Per parameter: the knots, the degree and each derivative point's length.
+    nets: [(Vec<f64>, usize, Vec<f64>); 2],
+}
+
+impl Speeds {
+    /// The nets of `surface`; `None` for a rational spline, any other surface, or a net whose
+    /// lengths are not finite.
+    pub(crate) fn of(surface: &BSurface) -> Option<Self> {
+        let BSurface::Spline { u_knots, v_knots, points } = surface else { return None };
+        let (nu, nv) = (points.len(), points.first()?.len());
+        if points.iter().any(|row| row.len() != nv) {
+            return None;
+        }
+        let along = |a: [f64; 3], b: [f64; 3], p: usize, du: f64| -> Option<f64> {
+            let (x, y, z) = (b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+            let len = (x * x + y * y + z * z).sqrt();
+            if len == 0.0 {
+                return Some(0.0);
+            }
+            // a few roundings in the length and the quotient, covered as `anchoring_bound` covers its own
+            (du > 0.0).then(|| p as f64 * len / du * (1.0 + 16.0 * f64::EPSILON)).filter(|s| s.is_finite())
+        };
+        let net = |knots: &Vec<f64>, n: usize, m: usize, at: &dyn Fn(usize, usize) -> Option<[f64; 3]>| -> Option<(Vec<f64>, usize, Vec<f64>)> {
+            let p = knots.len().checked_sub(n + 1)?;
+            let mut lens = Vec::new();
+            for i in 0..n.saturating_sub(1) {
+                let du = knots.get(i + p + 1)? - knots.get(i + 1)?;
+                let mut most = 0.0f64;
+                for j in 0..m {
+                    most = most.max(along(at(i, j)?, at(i + 1, j)?, p, du)?);
+                }
+                lens.push(most);
+            }
+            Some((knots.clone(), p, lens))
+        };
+        let u = net(u_knots, nu, nv, &|i, j| points.get(i)?.get(j).copied())?;
+        let v = net(v_knots, nv, nu, &|j, i| points.get(i)?.get(j).copied())?;
+        Some(Self { nets: [u, v] })
+    }
+
+    /// A bound on the length of the derivative along parameter `d` (0 for u, 1 for v) over the
+    /// open interval `(a, b)` of `range`: the longest derivative point whose basis function is not
+    /// zero there, the longest of all where the interval leaves the knot range.
+    pub(crate) fn over(&self, d: usize, range: [f64; 2]) -> Option<f64> {
+        let (knots, p, lens) = self.nets.get(d)?;
+        let [a, b] = range;
+        let (first, last) = (*knots.first()?, *knots.last()?);
+        let outside = a < first || b > last;
+        let mut most = 0.0f64;
+        for (i, len) in lens.iter().enumerate() {
+            // `N[i+1, p-1]` is not zero only on `[u[i+1], u[i+p+1])`
+            if outside || (*knots.get(i + 1)? < b && *knots.get(i + p + 1)? > a) {
+                most = most.max(*len);
+            }
+        }
+        Some(most)
+    }
+}
+
+/// The box `[[u0, u1], [v0, v1]]` of pcurve `c`'s control points; `None` without one.
+fn points_box(c: &Curve2) -> Option<[[f64; 2]; 2]> {
+    let pts = control_points(c);
+    let [u, v] = *pts.first()?;
+    Some(pts.iter().fold([[u, u], [v, v]], |[[a0, a1], [b0, b1]], &[u, v]| [[a0.min(u), a1.max(u)], [b0.min(v), b1.max(v)]]))
+}
+
+/// Puts pcurve `c`'s control points into `piece` (a rational one's points, its weights kept) and
+/// returns the largest move along u and along v.
+fn into_box(c: &mut Curve2, piece: [[f64; 2]; 2]) -> [f64; 2] {
+    let [[u0, u1], [v0, v1]] = piece;
+    let mut moved = [0.0f64; 2];
+    let fit = |x: &mut f64, lo: f64, hi: f64, m: &mut f64| {
+        // `max` then `min`: no panic where a degenerate piece has `lo > hi`
+        let y = x.max(lo).min(hi);
+        *m = m.max((y - *x).abs());
+        *x = y;
+    };
+    let [mu, mv] = &mut moved;
+    match c {
+        Curve2::Spline { points, .. } => {
+            for p in points {
+                fit(&mut p[0], u0, u1, mu);
+                fit(&mut p[1], v0, v1, mv);
+            }
+        }
+        Curve2::RationalSpline { homogeneous, .. } => {
+            for h in homogeneous {
+                let w = h[2];
+                let (mut x, mut y) = (h[0] / w, h[1] / w);
+                fit(&mut x, u0, u1, mu);
+                fit(&mut y, v0, v1, mv);
+                (h[0], h[1]) = (x * w, y * w);
+            }
+        }
+    }
+    moved
+}
+
+/// The box `[[u0, u1], [v0, v1]]` of every pcurve's control points, which holds the face's loops;
+/// `None` without a pcurve, and where a rational pcurve has a weight that is not positive and
+/// finite (its curve then need not lie in its points' hull).
+pub(crate) fn pcurve_hull(pcs: &[Vec<Curve2>]) -> Option<[[f64; 2]; 2]> {
+    let mut hull: Option<[[f64; 2]; 2]> = None;
+    for c in pcs.iter().flatten() {
+        if let Curve2::RationalSpline { homogeneous, .. } = c
+            && !homogeneous.iter().all(|h| h[2] > 0.0 && h[2].is_finite())
+        {
+            return None;
+        }
+        for [u, v] in control_points(c) {
+            let h = hull.get_or_insert([[u, u], [v, v]]);
+            *h = [[h[0][0].min(u), h[0][1].max(u)], [h[1][0].min(v), h[1][1].max(v)]];
+        }
+    }
+    hull.filter(|h| h.iter().flatten().all(|x| x.is_finite()))
 }
 
 /// The parameter box around every pcurve's control points, padded a little, within the
