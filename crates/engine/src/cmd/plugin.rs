@@ -48,7 +48,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&TypedContract::<crate::schema::plugin::PrecompileParams>::new()).output(output_schema_for::<crate::schema::plugin::PrecompileResult>)
         .params("plugin: name or id of an installed plugin; synchronously compile into the plugin cache without executing guest code"),
     CommandSpec::new("plugin.preview", "Plugin Preview", checked!("plugin.preview", preview)).icon("inspect").noundo().read_only()
-        .contract(&TypedContract::<PreviewParams>::new()).output(output_schema_for::<crate::schema::plugin::UndoOwnResult>)
+        .contract(&TypedContract::<PreviewParams>::new()).output(output_schema_for::<PreviewResult>)
         .params("No parameters. For a plugin's own code: preview is true while a plugin dialog's live preview runs the entry on a scratch design that is thrown away, so the entry can leave out detail the preview does not need (small holes, fastener models); false in a run whose result is kept. Needs no command group"),
     CommandSpec::new("plugin.remove", "Remove Plugin", checked!("plugin.remove", remove)).icon("delete").noundo().doc_only()
         .contract(&TypedContract::<RemoveParams>::new()).output(output_schema_for::<RemoveResult>)

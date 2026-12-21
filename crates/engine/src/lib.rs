@@ -5817,6 +5817,7 @@ impl Session {
         }
         let open_drawing = self.open_drawing;
         let redo_watch_before = self.redo_watch.clone();
+        let history_before = matches!(spec.id, "plugin.run" | "edit.undo" | "edit.redo").then(|| (self.undo.clone(), self.redo.clone()));
         let mut before = Snapshot {
             part: open_drawing.filter(|_| match spec.part {
                 cmd::Part::Drawing => true,
@@ -6186,6 +6187,10 @@ impl Session {
                 Ok(v)
             }
             Err(e) => {
+                if let Some((undo, redo)) = history_before {
+                    self.undo = undo;
+                    self.redo = redo;
+                }
                 if let Some(form) = form_before {
                     self.forms_prototype = form;
                     self.active_component = active_before.0;
@@ -7080,6 +7085,8 @@ impl Session {
         let editor_original = original.as_ref().map(|session| session.doc.clone());
         let mut computed = self.scratch();
         computed.plugin_state.defer_user_settings();
+        computed.plugin_state.defer_own_undo = true;
+        computed.plugin_state.pending_own_undo = None;
         // UI consent travels to the worker invocation, never to the source identity that is
         // compared with the live session when accepting its result.
         self.plugin_state.user.dialog_folders = None;
@@ -7165,6 +7172,13 @@ impl Session {
                 }
             }
             return Err(EngineError::Other("the design changed while the feature was computing".into()));
+        }
+        if let Some(plugin) = prepared.computed.plugin_state.pending_own_undo.take() {
+            if prepared.steps.len() != 1 || prepared.steps.iter().any(|step| step.changed) {
+                return Err(params::bad("plugin.run", "Undo own step must run without other edits."));
+            }
+            plugin::undo_own(self, &plugin)?;
+            return Ok(prepared.steps.into_iter().map(|step| (step.id, step.reply)).collect());
         }
         if !self.plugin_state.user.defer_user_settings {
             prepared.computed.plugin_state.publish_user_settings()?;

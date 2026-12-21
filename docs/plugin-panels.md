@@ -237,3 +237,7 @@ state, so loading a design grants no ownership over earlier work.
 The capability appears alongside the plugin's other requested capabilities on
 installation. Older hosts refuse it through the existing unsupported-capability
 message; existing manifests do not need to change. No new WIT interface is needed.
+
+Own-step undo requests from background plugin runs are checked against the live
+session when the window accepts the result. A newer user step causes refusal; a
+successful request preserves redo and does not append another edit.

@@ -2676,7 +2676,11 @@ mod native {
         assert_eq!(s.undo.last().unwrap().plugin_owner.as_deref(), Some("sample"));
         assert!(undo_own(&mut s, "other").is_err());
         assert_eq!(s.doc.to_json(), made);
+        s.open_drawing = Some(999);
+        s.model_focus = true;
         undo_own(&mut s, "sample").unwrap();
+        s.open_drawing = None;
+        s.model_focus = false;
         assert!(s.doc.features.is_empty());
         s.execute("edit.redo", &json!({})).unwrap();
         assert_eq!(s.doc.to_json(), made);
