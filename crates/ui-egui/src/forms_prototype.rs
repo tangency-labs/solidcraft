@@ -167,9 +167,13 @@ pub struct State {
     pending: Option<finish::Pending>,
     /// Finish pressed in the header: started on the next frame, which has the window context.
     finish_requested: bool,
-    /// The timeline strip as last measured (before this frame's shell is drawn): the Form panel
-    /// ends above it.
-    history: Option<egui::Rect>,
+    /// Check Form CAD pressed in the header: started on the next frame, which has the window context.
+    check_requested: bool,
+    /// Whether the card's More section starts open (tests that reach into it).
+    pub(crate) more_open_by_default: bool,
+    /// The options card as last laid out (before this frame's shell is drawn): the view ends at
+    /// its left edge, so cage points, tools and the gizmo never paint over it.
+    card: Option<egui::Rect>,
     #[cfg(all(test, not(target_arch = "wasm32")))]
     finish_worker_gate: std::sync::Arc<std::sync::atomic::AtomicBool>,
     interchange: Option<interchange::Pending>,
@@ -225,7 +229,9 @@ impl Default for State {
             controls: Default::default(),
             pending: None,
             finish_requested: false,
-            history: None,
+            check_requested: false,
+            more_open_by_default: false,
+            card: None,
             #[cfg(all(test, not(target_arch = "wasm32")))]
             finish_worker_gate: Default::default(),
             interchange: None,
@@ -282,6 +288,7 @@ pub(crate) fn start_from_header(app: &mut SolveApp, id: &str) -> bool {
         "form.prototype.weld" => tool_panel::start(app, tool_panel::Mode::Weld),
         "form.prototype.unweld" => tool_panel::start(app, tool_panel::Mode::Unweld),
         "form.prototype.make_symmetric" => tool_panel::start(app, tool_panel::Mode::MakeSymmetric),
+        "form.prototype.validate" => app.forms_prototype.check_requested = true,
         _ => return false,
     }
     true
@@ -319,7 +326,15 @@ pub(crate) fn enter(app: &mut SolveApp, id: u64) {
         app.forms_prototype.repair_offer = Some((id, error.clone()));
     }
 }
-pub(crate) fn start_source(app: &mut SolveApp, pipe: bool) {
+/// Starts a tool that makes a Form from what the design has: `form.pipe`, `form.extrude` or
+/// `form.surface`.
+pub(crate) fn start_source(app: &mut SolveApp, command: &str) {
+    let mode = match command {
+        "form.pipe" => tool_panel::Mode::Pipe,
+        "form.extrude" => tool_panel::Mode::Extrude,
+        _ => tool_panel::Mode::Surface,
+    };
+    let pipe = mode != tool_panel::Mode::Surface;
     if app.session.forms_prototype.is_none() {
         let state = app.session.model.state();
         let available = if pipe {
@@ -339,7 +354,7 @@ pub(crate) fn start_source(app: &mut SolveApp, pipe: bool) {
         }
         opened(app);
     }
-    tool_panel::start(app, if pipe { tool_panel::Mode::Pipe } else { tool_panel::Mode::Surface });
+    tool_panel::start(app, mode);
 }
 /// Whether `body` holds a face feature `id` made: the trace from a face to its feature that a
 /// face's double-click follows, so it holds through a join, a cut, a split or a fillet.
@@ -361,6 +376,11 @@ pub(crate) fn opened(app: &mut SolveApp) {
         controls::load(app);
         app.home.open = false;
         home(app);
+        // The Form being edited is picked out in the browser and the timeline, as an open
+        // sketch is: its feature is the selection while Form mode is open.
+        if let Some(id) = app.session.forms_prototype.as_ref().and_then(|f| f.editing_feature) {
+            app.session.selection = vec![solidcraft_engine::Sel::Feature { id }];
+        }
     }
 }
 pub fn inspect(app: &SolveApp) -> serde_json::Value {
@@ -421,6 +441,7 @@ pub(crate) fn command_completed(app: &mut SolveApp, id: &str) {
         controls::load_operation(app);
     }
     if matches!(id, "form.prototype.close" | "form.prototype.commit") {
+        app.session.selection.retain(|s| !matches!(s, solidcraft_engine::Sel::Feature { .. }));
         *app.forms_prototype = State::default();
         app.viewport.invalidate_view_uploads();
     }
@@ -447,6 +468,7 @@ pub(crate) fn command_completed(app: &mut SolveApp, id: &str) {
             | "form.prototype.detach_surface"
             | "form.surface"
             | "form.pipe"
+            | "form.extrude"
             | "form.blend.import"
     ) {
         app.forms_prototype.elements.clear();
@@ -554,7 +576,7 @@ pub(crate) fn settle(h: &mut crate::scenario::Harness) {
     assert_eq!(quiet, 3, "the Form workers kept starting for 600 frames");
 }
 pub(crate) fn background_tick(app: &mut SolveApp, ctx: &egui::Context) {
-    app.forms_prototype.history = app.shell.history;
+    app.forms_prototype.card = app.viewport.palette_rect;
     selection::drain_region(app);
     repair_entry_tick(app);
     interchange::tick(app, ctx);
@@ -670,6 +692,9 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     if std::mem::take(&mut app.forms_prototype.finish_requested) && app.session.forms_prototype.is_some() && !finish_waits(app) {
         finish::start(app, ui.ctx());
     }
+    if std::mem::take(&mut app.forms_prototype.check_requested) && app.session.forms_prototype.is_some() {
+        diagnostics::start(app, ui.ctx());
+    }
     finish::tick(app);
     if app.session.forms_prototype.is_none() {
         app.forms_prototype.tool_panel = None;
@@ -684,14 +709,9 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         curves::tick(app, ui.ctx());
         combine_preview::tick(app, ui.ctx());
     }
-    // The Form panel at the right, below the ribbon and above the timeline, as a sketch's panel;
-    // the view is the rest of the main view, the browser and timeline drawn over it as usual.
+    // The Form's rows are in the shared options card (`card_body`), placed by the shell as a
+    // sketch's are; the view is the whole main view.
     let domain = ui.available_rect_before_wrap();
-    let column = panel_column(app, domain);
-    let mut panel_ui = ui.new_child(egui::UiBuilder::new().id_salt("forms_panel_column").max_rect(column));
-    panel::show(app, &mut panel_ui);
-    let beside = panel_ui.available_rect_before_wrap();
-    crate::shell::register_panel(app, "forms:panel", Some(egui::Rect::from_min_max(egui::pos2(beside.right(), column.top()), column.max)));
     live_cad::restore_fixed_profile_handles(app);
     if app.session.forms_prototype.is_none() {
         ui.ctx().request_repaint();
@@ -704,7 +724,11 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         || transform_job::released(app)
         || app.session.forms_prototype.as_ref().is_some_and(|f| f.repair.is_some());
     let token = Tokens::get();
-    let rect = egui::Rect::from_min_max(domain.min, egui::pos2(beside.right().clamp(domain.left(), domain.right()), domain.bottom()));
+    // The options card at the right takes its width from the view, as the old Form panel did.
+    let mut rect = domain;
+    if let Some(card) = app.viewport.palette_rect.or(app.forms_prototype.card).filter(|card| card.left() > domain.center().x) {
+        rect.max.x = card.left().clamp(domain.left(), domain.right());
+    }
     // Keep all viewport painting, including tool previews and the CPU renderer,
     // inside the space left by the panel without changing the panel's own clip.
     let mut viewport_ui = ui.new_child(egui::UiBuilder::new().id_salt("forms_viewport").max_rect(rect));
@@ -868,14 +892,31 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     // The navigator and the view's controls are the main view's own (`viewport::show_host_controls`).
 }
-/// Where the Form panel goes in the main view: below the ribbon and above a timeline along the
-/// bottom, at the right.
-fn panel_column(app: &SolveApp, domain: egui::Rect) -> egui::Rect {
-    let mut column = crate::shell::panel_bounds(app, domain);
-    if let Some(history) = app.shell.history.or(app.forms_prototype.history).filter(|h| h.top() > column.center().y) {
-        column.max.y = history.top().clamp(column.top(), column.bottom());
+/// The Form feature open in Form mode, if an existing one is.
+pub(crate) fn editing(app: &SolveApp) -> Option<u64> {
+    app.session.forms_prototype.as_ref().and_then(|f| f.editing_feature)
+}
+/// Whether Form mode's rows are in the shared options card: a Form is open and no sketch is.
+pub(crate) fn card_shown(app: &SolveApp) -> bool {
+    app.session.forms_prototype.is_some() && app.session.active_sketch.is_none()
+}
+/// Form mode's card title: the Form's name, as a sketch's card is titled with the sketch.
+pub(crate) fn card_title(app: &SolveApp) -> String {
+    panel::title(app)
+}
+/// Form mode's card rows (`environment::show_card`).
+pub(crate) fn card_rows(app: &mut SolveApp, ui: &mut egui::Ui) {
+    panel::show(app, ui);
+}
+/// Cancel Form from the card's foot.
+pub(crate) fn cancel_from_card(app: &mut SolveApp) {
+    cancel_form(app);
+}
+/// Finish Form from the card's foot: once what the Form waits on is done.
+pub(crate) fn finish_from_card(app: &mut SolveApp, ctx: &egui::Context) {
+    if app.session.forms_prototype.is_some() && !finish_waits(app) {
+        finish::start(app, ctx);
     }
-    column
 }
 fn cancel_transform_gesture(app: &mut SolveApp, ctx: &egui::Context, id: egui::Id) {
     transform_feedback::clear(app);
@@ -1698,7 +1739,7 @@ mod tests {
         h.frames(3);
         // Form mode draws the ribbon (its FORM tab), which places the search box in its own row:
         // the stale place is gone and the box is above the Form panel and view, never over them.
-        let panel = h.app.shell.workspace_panels.get("forms:panel").copied().unwrap();
+        let panel = crate::scenario::rect_of("sketch_palette:outer").expect("the options card");
         let search = h.ctx.data(|d| d.get_temp::<egui::Rect>(slot));
         assert!(search.is_none_or(|search| search != egui::Rect::from_min_size(egui::pos2(900.0, 4.0), egui::vec2(200.0, 24.0))), "stale slot");
         assert!(search.is_none_or(|search| search.bottom() <= panel.top()), "the search box {search:?} is above the Form panel {panel:?}");
@@ -2720,6 +2761,42 @@ mod tests {
         form.symmetry.as_ref().unwrap().validate_reflection(&form.cage).unwrap();
     }
     #[test]
+    fn soft_circular_targets_have_one_driver_per_group_and_engine_preserves_the_repeat() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.session
+            .execute("form.prototype.create", &json!({"primitive":"tube","dimensions":[40,40,30],"radii":[20,12],"segments":[2,2,1],"levels":1}))
+            .unwrap();
+        app.session.execute("form.prototype.make_circular", &json!({"axis":2,"sectors":8})).unwrap();
+        let form = app.session.forms_prototype.as_ref().unwrap();
+        let id = form.surface.vertices.iter().position(|p| p.x > 15.0 && p.y.abs() < 1e-6 && p.z > 1.0).unwrap();
+        app.forms_prototype.selected.insert(id);
+        app.forms_prototype.soft.enabled = true;
+        app.forms_prototype.soft.radius = "100 mm".into();
+        let targets = soft_selection::targets(&app, false).unwrap();
+        let form = app.session.forms_prototype.as_ref().unwrap();
+        let symmetry = form.symmetry.as_ref().unwrap();
+        let ids: BTreeSet<_> = targets.indices.iter().copied().collect();
+        for &i in &ids {
+            let orbit = symmetry.orbit(i).unwrap();
+            // One driver per group of eight turned copies, all with the same influence.
+            assert_eq!(orbit.iter().filter(|v| ids.contains(v)).count(), 1);
+            assert!(orbit.iter().all(|v| targets.influence.get(v) == targets.influence.get(&i)));
+        }
+        assert!(ids.contains(&id));
+        let positions: Vec<_> = targets
+            .points
+            .iter()
+            .zip(&targets.weights)
+            .map(|(&p, &w)| {
+                let q = solidcraft_kernel::form_maths::translate(p, Vec3::Z * 0.1, w);
+                [q.x, q.y, q.z]
+            })
+            .collect();
+        app.session.execute("form.prototype.set_surface_vertices", &json!({"vertices":targets.indices,"positions":positions})).unwrap();
+        let form = app.session.forms_prototype.as_ref().unwrap();
+        form.symmetry.as_ref().unwrap().validate_reflection(&form.cage).unwrap();
+    }
+    #[test]
     fn sharp_selection_default_and_soft_extrusion_targets_are_unchanged() {
         let mut app = SolveApp::new(Default::default(), Default::default());
         app.session.execute("form.prototype.create", &json!({})).unwrap();
@@ -2825,6 +2902,9 @@ mod tests {
         assert!(h.app.forms_prototype.repair_offer.is_none());
         let retained = h.app.session.forms_prototype.as_ref().unwrap().definition();
         assert!(h.app.session.forms_prototype.as_ref().unwrap().repair.is_some());
+        // The retained Form's workers (its preview and context) start as it opens: wait for them
+        // before clicking the card, as a fixed frame count misses on a loaded machine.
+        settle(&mut h);
         crate::test_support::click(&mut h, "forms_finish");
         assert!(h.app.session.forms_prototype.as_ref().unwrap().repair.is_some());
         assert_eq!(serde_json::to_value(h.app.session.doc.as_ref()).unwrap(), document);
@@ -2981,10 +3061,35 @@ mod tests {
         }
     }
     #[test]
-    fn compact_editor_keeps_insertion_controls_focused_and_legacy_layout_available() {
+    fn create_primitive_replaces_only_a_form_without_edits() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.run("form.prototype.create", json!({"primitive":"box","segments":[2,2,2]})).unwrap();
+        assert!(panel::primitive_replaceable(&app), "a new Form can still start from another primitive");
+        app.run("form.prototype.set_vertices", json!({"vertices":[0],"positions":[[-25,-25,25]]})).unwrap();
+        assert!(!panel::primitive_replaceable(&app), "a sculpted Form is not replaced by one click");
+        app.run("form.prototype.undo", json!({})).unwrap();
+        assert!(panel::primitive_replaceable(&app), "undoing every edit offers it again");
+        let id = app.run("form.prototype.commit", json!({"tolerance":0.05})).unwrap()["feature"].as_u64().unwrap();
+        app.run("form.edit", json!({"feature":id})).unwrap();
+        assert!(!panel::primitive_replaceable(&app), "a saved Form reopened for editing keeps its shape");
+    }
+    #[test]
+    fn insert_edge_from_the_ribbon_shows_its_options_in_a_small_window() {
         let mut h = crate::scenario::Harness::new();
-        h.app.preferences.forms_compact_editor = true;
+        h.call("ui.resize", json!({"width":1280,"height":720}));
+        h.app.run("form.prototype.create", json!({"primitive":"box","segments":[2,2,2]})).unwrap();
+        h.frames(3);
+        assert!(start_from_header(&mut h.app, "form.prototype.insert_edge"));
+        h.frames(3);
+        let whole_loop = crate::scenario::handle_at("forms_insert_whole_loop").expect("Whole edge loop is drawn");
+        assert!(whole_loop.y < 720.0, "Whole edge loop at {whole_loop:?} is below the window");
+    }
+    #[test]
+    fn form_card_keeps_insertion_controls_focused() {
+        let mut h = crate::scenario::Harness::new();
         h.app.run("form.prototype.create", json!({"primitive":"face","segments":[1,1,1],"levels":0})).unwrap();
+        // Refining faces is under the card's More.
+        h.app.forms_prototype.more_open_by_default = true;
         h.frames(3);
         let before = h.app.session.forms_prototype.as_ref().unwrap().inspect();
         let handle = crate::scenario::handle_at;
@@ -3021,21 +3126,10 @@ mod tests {
         assert!(handle("forms_refine_selected").is_some());
         assert_eq!(h.app.session.forms_prototype.as_ref().unwrap().inspect(), before);
 
-        h.app.preferences.forms_compact_editor = false;
-        h.frames(3);
-        assert!(handle("forms_create_primitive").expect("legacy primitive controls default open").y < handle("forms_insert_points").unwrap().y);
-        assert!(handle("forms_check_cad").is_some());
-        h.app.preferences.forms_compact_editor = true;
-        h.frames(3);
-        assert!(handle("forms_create_primitive").is_none(), "the compact layout retains its folded primitive settings");
-        h.app.preferences.forms_compact_editor = false;
-        h.frames(3);
-        assert!(handle("forms_create_primitive").is_some(), "the legacy layout retains its open primitive settings");
-        settle(&mut h);
-        crate::test_support::click(&mut h, "forms_insert_points");
-        h.frames(2);
-        assert!(handle("forms_refine_selected").is_some());
-        assert!(handle("forms_cancel_insertion").is_none());
+        // Making the Form and checking its CAD are under the card's folded More, and on the
+        // FORM tab; there is one layout, with no preference for another.
+        assert!(handle("forms_create_primitive").is_none());
+        assert!(handle("forms_check_cad").is_none());
     }
     #[test]
     fn zoomed_viewport_points_tools_and_gizmo_stay_clipped_while_panel_and_visible_picks_work() {
@@ -3053,7 +3147,11 @@ mod tests {
         h.frames(3);
         let source = h.app.session.forms_prototype.as_ref().unwrap().inspect();
         settle(&mut h);
-        crate::test_support::click(&mut h, "forms_insert_points");
+        // Insert Point from the FORM tab: in this 1000 px window the panel's own switch lies
+        // below the part of the panel that is scrolled into view, where a click finds nothing.
+        h.step(&json!({"start":"form.prototype.insert_points"})).unwrap();
+        h.frames(3);
+        assert!(tools::active(&h.app));
         let rect = h.app.viewport.rect.unwrap();
         let projection = crate::viewport::projection(&h.app, rect);
         let (point, position) = h
@@ -3126,7 +3224,9 @@ mod tests {
         }
         assert!(placed_marker, "the placed marker must remain in the paint list while the pointer is over the panel");
         assert!(outside_point && crossing_mesh && panel_text);
-        crate::test_support::click(&mut h, "forms_insert_points");
+        h.step(&json!({"start":"form.prototype.insert_points"})).unwrap();
+        h.frames(3);
+        assert!(!tools::active(&h.app));
         crate::test_support::click(&mut h, "forms_pick_vertex");
         assert!(matches!(h.app.forms_prototype.pick, Pick::Vertex));
         let (index, _, visible) = h.app.forms_prototype.projected.iter().copied().find(|(_, _, p)| rect.shrink(30.0).contains(*p)).unwrap();
@@ -3796,6 +3896,10 @@ mod tests {
         let face = h.app.session.forms_prototype.as_ref().unwrap().logical.faces[0].clone();
         h.app.forms_prototype.elements = BTreeSet::from([Element::Vertex(face[0]), Element::Vertex(face[1])]);
         selection::sync(&mut h.app);
+        // Freeze and Unfreeze are under the card's More, below the fold of the card's scroll
+        // area at the default window height: a tall window shows the whole open card.
+        h.app.forms_prototype.more_open_by_default = true;
+        h.call("ui.resize", json!({"width":1600,"height":2400}));
         h.frames(3);
         settle(&mut h);
         crate::test_support::click(&mut h, "forms_freeze");

@@ -525,47 +525,63 @@ impl Session {
         self.refresh_display();
     }
 
-    /// Hidden names and the bodies the selection names follow the same body and exact
-    /// occurrence path through a rename (#9737: a selected body stays selected under its new
-    /// name, so Delete hits the body the user actually selected, never one that later takes
-    /// the old name). Undo history restores visibility separately. Never parse display labels:
-    /// ambiguous labels and names containing slashes use the document's canonical naming.
-    pub(crate) fn remap_hidden_bodies(
+    /// Simultaneous batch variant for `rename_import_bodies_batch`: updates hidden/isolated bodies,
+    /// opacity, selection, locked bodies, and control-net faces by placed world name in a single
+    /// pass so chains and cycles never clobber or swap entries.
+    pub(crate) fn follow_body_renames_batch(
         &mut self,
         previous: &solidcraft_doc::Document,
         state: &solidcraft_doc::ModelState,
-        rename: Option<(&str, &str)>,
+        renames: &std::collections::BTreeMap<String, String>,
     ) {
-        let selected: std::collections::BTreeSet<&str> = self.selection.iter().filter_map(|s| s.body_name()).collect();
-        // The bodies Unisolate will hide again follow renames too (#8120).
-        let before_isolate = self.visibility.before_isolate.as_ref().map_or(&[][..], |before| before.hidden_bodies.as_slice());
-        let shown_before = self.visibility.before_isolate.as_ref().map(|before| &before.shown_bodies);
-        if self.visibility.hidden_bodies.is_empty()
-            && before_isolate.is_empty()
-            && shown_before.is_none_or(|s| s.is_empty())
-            && selected.is_empty()
-            && self.visibility.opacity.bodies().is_empty()
-            && self.opacity_base.bodies().is_empty()
-        {
+        if renames.is_empty() {
             return;
         }
-        if rename.is_none() {
+        self.remap_hidden_bodies_map(previous, state, renames);
+    }
+
+    pub(crate) fn remap_control_nets(
+        &mut self,
+        previous: &solidcraft_doc::Document,
+        state: &solidcraft_doc::ModelState,
+        renames: &std::collections::BTreeMap<String, String>,
+    ) {
+        if self.control_nets.is_empty() {
+            return;
+        }
+        let wanted: std::collections::BTreeSet<&str> = self.control_nets.iter().map(|k| k.body.as_str()).collect();
+        let (names, _) = self.placed_body_renames(previous, state, renames, &wanted);
+        for k in &mut self.control_nets {
+            if let Some(new) = names.get(k.body.as_str()) {
+                k.body.clone_from(new);
+            }
+        }
+    }
+
+    fn placed_body_renames(
+        &self,
+        previous: &solidcraft_doc::Document,
+        state: &solidcraft_doc::ModelState,
+        renames: &std::collections::BTreeMap<String, String>,
+        wanted: &std::collections::BTreeSet<&str>,
+    ) -> (std::collections::BTreeMap<String, String>, std::collections::BTreeSet<String>) {
+        if renames.is_empty() {
             if previous.occurrences == self.doc.occurrences {
-                return;
+                return (std::collections::BTreeMap::new(), std::collections::BTreeSet::new());
             }
             let old_names: std::collections::BTreeMap<_, _> = previous.occurrences.iter().map(|o| (o.id, &o.name)).collect();
             if !self.doc.occurrences.iter().any(|o| old_names.get(&o.id).is_some_and(|name| **name != o.name)) {
-                return;
+                return (std::collections::BTreeMap::new(), std::collections::BTreeSet::new());
             }
         }
         let mut renamed = state.clone();
-        if let Some((old, new)) = rename {
-            for body in renamed.bodies.iter_mut().filter(|body| body.name == old) {
-                body.name = new.to_string();
+        if !renames.is_empty() {
+            for body in &mut renamed.bodies {
+                if let Some(new) = renames.get(body.name.as_str()) {
+                    body.name.clone_from(new);
+                }
             }
         }
-        let hidden: std::collections::BTreeSet<_> =
-            self.visibility.hidden_bodies.iter().chain(before_isolate).chain(shown_before.into_iter().flatten()).map(String::as_str).collect();
         let mut names = std::collections::BTreeMap::new();
         let mut destinations = std::collections::BTreeSet::new();
         let (before, after) = (solidcraft_doc::WorldNames::new(previous, state), solidcraft_doc::WorldNames::new(&self.doc, &renamed));
@@ -577,19 +593,53 @@ impl Session {
         for (component, path, _) in previous.placements() {
             for body in by_component.get(&component).into_iter().flatten().copied() {
                 let old = before.name(&body.name, component, &path);
-                let source = rename.filter(|(old, _)| *old == body.name).map_or(body.name.as_str(), |(_, new)| new);
+                let source = renames.get(body.name.as_str()).map_or(body.name.as_str(), String::as_str);
                 let new = after.name(source, component, &path);
                 if old != new {
                     destinations.insert(new.clone());
                 }
-                if hidden.contains(old.as_str())
-                    || selected.contains(old.as_str())
-                    || self.visibility.opacity.bodies().contains_key(&old)
-                    || self.opacity_base.bodies().contains_key(&old)
-                {
+                if wanted.contains(old.as_str()) {
                     names.insert(old, new);
                 }
             }
+        }
+        (names, destinations)
+    }
+
+    /// Hidden names and the bodies the selection names follow the same body and exact
+    /// occurrence path through a rename (#9737: a selected body stays selected under its new
+    /// name, so Delete hits the body the user actually selected, never one that later takes
+    /// the old name). Undo history restores visibility separately. Never parse display labels:
+    /// ambiguous labels and names containing slashes use the document's canonical naming.
+    pub(crate) fn remap_hidden_bodies_map(
+        &mut self,
+        previous: &solidcraft_doc::Document,
+        state: &solidcraft_doc::ModelState,
+        renames: &std::collections::BTreeMap<String, String>,
+    ) {
+        let selected: std::collections::BTreeSet<&str> = self.selection.iter().filter_map(|s| s.body_name()).collect();
+        // The bodies Unisolate will hide again follow renames too (#8120).
+        let before_isolate = self.visibility.before_isolate.as_ref().map_or(&[][..], |before| before.hidden_bodies.as_slice());
+        let shown_before = self.visibility.before_isolate.as_ref().map(|before| &before.shown_bodies);
+        let mut wanted: std::collections::BTreeSet<&str> = self
+            .visibility
+            .hidden_bodies
+            .iter()
+            .chain(before_isolate)
+            .chain(shown_before.into_iter().flatten())
+            .chain(self.visibility.opacity.bodies().keys())
+            .chain(self.opacity_base.bodies().keys())
+            .chain(self.visibility.locked_bodies.iter())
+            .chain(self.control_nets.iter().map(|k| &k.body))
+            .map(String::as_str)
+            .collect();
+        wanted.extend(selected);
+        if wanted.is_empty() {
+            return;
+        }
+        let (names, destinations) = self.placed_body_renames(previous, state, renames, &wanted);
+        if names.is_empty() && destinations.is_empty() {
+            return;
         }
         let remap = |hidden: &mut String| {
             if let Some(new) = names.get(hidden) {
@@ -602,6 +652,7 @@ impl Session {
             }
         };
         self.visibility.hidden_bodies.retain_mut(remap);
+        self.visibility.locked_bodies.retain_mut(remap);
         if let Some(before) = self.visibility.before_isolate.as_mut() {
             before.hidden_bodies.retain_mut(remap);
             let mut shown: Vec<String> = std::mem::take(&mut before.shown_bodies).into_iter().collect();
@@ -623,6 +674,11 @@ impl Session {
             };
             if let Some(new) = names.get(name.as_str()) {
                 name.clone_from(new);
+            }
+        }
+        for k in &mut self.control_nets {
+            if let Some(new) = names.get(k.body.as_str()) {
+                k.body.clone_from(new);
             }
         }
     }
@@ -715,14 +771,18 @@ impl Session {
     /// Where component `component`'s first placement is shown: the design's own
     /// ([`solidcraft_doc::Document::component_transform`]) with a joint drag's shown frame over it
     /// ([`Session::drag_moves`]), so what is drawn in the component's frame (its construction
-    /// geometry) follows the part while it is dragged.
+    /// geometry) follows the part while it is dragged. While the active configuration suppresses
+    /// that placement, the first one placed now
+    /// ([`solidcraft_doc::Document::first_placed_path`]): the world has the component's
+    /// construction geometry there, and a feature that reads it finds it there.
     pub fn shown_component_transform(&self, component: u64) -> Mat {
         let moves = self.drag_moves();
-        if moves.is_empty() {
+        let path = self.doc.first_placed_path(component);
+        if moves.is_empty() && path == self.doc.first_path(component) {
             return self.doc.component_transform(component);
         }
         let mut world = IDENTITY;
-        for id in self.doc.first_path(component) {
+        for id in path {
             let Some(o) = self.doc.occurrences.iter().find(|o| o.id == id) else { return self.doc.component_transform(component) };
             world = mat_mul(&world, moves.get(&id).unwrap_or(&o.transform));
         }
@@ -1127,7 +1187,10 @@ impl Session {
         out
     }
 
-    /// Selected authoring placement, or the compatible first-placement frame.
+    /// Selected authoring placement, or the compatible first-placement frame: that of the
+    /// component's first placement that is placed now
+    /// ([`solidcraft_doc::Document::first_placed_path`]), which is where its sketches are drawn
+    /// while the active configuration suppresses its first placement.
     pub fn active_component_frame(&self) -> Mat {
         if let Some(path) = &self.active_occurrence_path
             && let Ok(p) = self.occurrence_placement(path)
@@ -1135,16 +1198,48 @@ impl Session {
         {
             return p.world;
         }
-        let path = self.doc.first_path(self.active_component);
-        self.occurrence_placement(&path).map(|p| p.world).unwrap_or(IDENTITY)
+        let path = self.doc.first_placed_path(self.active_component);
+        match self.occurrence_placement(&path) {
+            Ok(p) => p.world,
+            Err(_) => self.suppressed_placement_frame(&path),
+        }
+    }
+
+    /// The frame of the active component while the active configuration suppresses every
+    /// placement of it: that of its first placement `path` as the design has it, so what is made
+    /// meanwhile from world coordinates stands where it was asked once a row places the component
+    /// again. The identity for a path that places nothing for any other reason.
+    fn suppressed_placement_frame(&self, path: &[u64]) -> Mat {
+        let inactive = self.doc.inactive_pattern_occurrences();
+        if !path.iter().any(|id| inactive.contains(id)) {
+            return IDENTITY;
+        }
+        let stored = self.placed_document().stored_path_placement(path);
+        stored.filter(|(component, m)| *component == self.active_component && m.iter().flatten().all(|x| x.is_finite())).map_or(IDENTITY, |(_, m)| m)
+    }
+
+    /// Names the placement the active component is edited at while none is chosen and its first
+    /// placement is not placed (the active configuration suppresses it): its first placement that
+    /// is placed now, as [`Self::active_path`] gives it. A row that suppresses the placement being
+    /// edited so leaves the edit in the component, as a deleted placement does, and every reader
+    /// that takes "none chosen" as the design's first placement reads the one that is shown.
+    /// Nothing changes while the first placement is placed, or while none is.
+    pub(crate) fn settle_active_placement(&mut self) {
+        if self.active_component == 0 || self.active_occurrence_path.is_some() {
+            return;
+        }
+        let placed = self.doc.first_placed_path(self.active_component);
+        if placed != self.doc.first_path(self.active_component) {
+            self.active_occurrence_path = Some(placed);
+        }
     }
 
     /// The active component's placement as occurrence ids from the top: the one it was activated
-    /// at while that still leads to it, else its first. Empty for the design.
+    /// at while that still leads to it, else its first that is placed now. Empty for the design.
     pub fn active_path(&self) -> Vec<u64> {
         match &self.active_occurrence_path {
             Some(path) if self.doc.path_placement(path).is_some_and(|(component, _)| component == self.active_component) => path.clone(),
-            _ => self.doc.first_path(self.active_component),
+            _ => self.doc.first_placed_path(self.active_component),
         }
     }
 
@@ -1351,12 +1446,13 @@ impl Session {
     }
 
     /// The placement a sketch or construction feature is drawn at: the active one while its
-    /// component is being edited, else the component's first (empty for the design's own).
+    /// component is being edited, else the component's first that is placed now, where the world
+    /// state has it (empty for the design's own).
     pub fn feature_path(&self, component: u64) -> Vec<u64> {
         match &self.active_occurrence_path {
             _ if component == 0 => Vec::new(),
             Some(p) if self.active_component == component => p.clone(),
-            _ => self.doc.first_path(component),
+            _ => self.doc.first_placed_path(component),
         }
     }
 
@@ -1795,6 +1891,7 @@ impl Session {
         if self.active_occurrence_path.as_ref().is_some_and(|p| self.occurrence_placement(p).map_or(true, |p| p.component != self.active_component)) {
             self.active_occurrence_path = None;
         }
+        self.settle_active_placement();
         let selection = std::mem::take(&mut self.selection);
         self.selection = selection.into_iter().filter(|s| !matches!(s, Sel::Occurrence {path} if self.occurrence_placement(path).is_err())).collect();
         // A selected body that is gone cannot be deleted, measured or shown: drop it, so a
