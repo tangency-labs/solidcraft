@@ -164,6 +164,31 @@ fn what_cant_be_measured_is_refused() {
     refused(chain(&skewed, &[a, p, q], Horizontal), "basis");
 }
 
+/// A linear dimension that would read 0 is still refused, and the refusal names the direction it
+/// measured along and what to use instead (#34609): the 40 x 30 x 20 box's corners (0,0,0) and
+/// (0,0,20) are one above the other in the front view (paper x along X, y along Z), so a horizontal
+/// dimension between them reads 0 while a vertical or aligned one reads 20; (0,0,0) and (40,0,0) are
+/// side by side, so a vertical one reads 0. Corners one behind the other (along Y, the view's
+/// normal) read 0 whichever way they are measured, so their refusal says so and not a direction.
+#[test]
+fn a_linear_dimension_that_reads_0_names_its_direction() {
+    let (corner, above, beside, behind) = (Vec3::ZERO, Vec3::new(0.0, 0.0, 20.0), Vec3::new(40.0, 0.0, 0.0), Vec3::new(0.0, 30.0, 0.0));
+    let says = |result: Result<Measured>, message: &str| match result {
+        Err(Invalid(why)) => assert_eq!(why, message),
+        other => panic!("expected the refusal {message:?}, got {other:?}"),
+    };
+    says(linear(&front(), corner, above, Horizontal, Projected), READS_ZERO_HORIZONTAL);
+    assert!(READS_ZERO_HORIZONTAL.contains("horizontal") && READS_ZERO_HORIZONTAL.contains("vertical or aligned"));
+    assert!(close(reads(linear(&front(), corner, above, Vertical, Projected)).0, 20.0));
+    assert!(close(reads(linear(&front(), corner, above, Aligned, Projected)).0, 20.0));
+    says(linear(&front(), corner, beside, Vertical, Projected), READS_ZERO_VERTICAL);
+    assert!(READS_ZERO_VERTICAL.contains("vertical") && READS_ZERO_VERTICAL.contains("horizontal or aligned"));
+    says(linear(&front(), corner, above, Along(Vec2::new(2.0, 0.0)), Projected), READS_ZERO_ALONG);
+    for direction in [Horizontal, Vertical, Aligned, Along(Vec2::X)] {
+        says(linear(&front(), corner, behind, direction, Projected), READS_ZERO_END_ON);
+    }
+}
+
 /// A corner at 0 and hole centres at 10, 30 and 60 along the front view's horizontal read 10, 20
 /// and 30, adding up to the overall 60; given the other way round, the members come last to first,
 /// and a direction given against the chain's way reads the same. Aligned up a slope, each member is

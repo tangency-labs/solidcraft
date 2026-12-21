@@ -200,6 +200,13 @@ impl ExactSurface {
         self.0.project(vec3(p), near, accept)
     }
 
+    /// Whether the point at `uv` is the foot of `p` ([`SurfaceEval::is_foot`]): `p` lies off the
+    /// surface along its normal there, sideways no more than `reach`. `None` where the point
+    /// cannot be evaluated or the surface has no tangent plane there.
+    pub fn is_foot(&self, uv: [f64; 2], p: Vec3, reach: f64) -> Option<bool> {
+        self.0.is_foot(uv, vec3(p), reach)
+    }
+
     /// [`Self::project`] with the search grid of a spline or revolution kept in `starts`, which
     /// must serve this surface only.
     pub fn project_with(
@@ -210,6 +217,15 @@ impl ExactSurface {
         accept: f64,
     ) -> Option<[f64; 2]> {
         self.0.project_with(starts, vec3(p), near, accept)
+    }
+
+    /// Whether the line through the point nearest `p` (within `accept`) square to `along` in the
+    /// tangent plane is a straight line of the surface by its form: any line of a plane, a ruling
+    /// of a cylinder, a cone or a spline straight one way where `along` is square to it within
+    /// `tilt` ([`SurfaceEval::straight_square_to`]). False where `p` is not on the surface.
+    pub fn straight_square_to(&self, p: Vec3, along: Vec3, accept: f64, tilt: f64) -> bool {
+        self.project(p, None, accept)
+            .is_some_and(|[u, v]| self.0.straight_square_to(u, v, vec3(along), tilt))
     }
 
     /// Whether moving along each direction at `uv` leaves the point where it is (a pole).
@@ -250,6 +266,27 @@ pub fn extent(
     loops: &[Vec<(&Curve, [f64; 2], bool)>],
     reach: f64,
 ) -> Result<Option<[[f64; 2]; 2]>, EvalError> {
+    extent_of(label, loops, reach, false)
+}
+
+/// [`extent`] of a face whose loops are known to run the right way round, so a loop through two
+/// poles has the face on its left however wide that is: solidcore's
+/// [`solidcore::eval::form::extent_by_side`] over records.
+pub fn extent_by_side(
+    label: &Surface,
+    loops: &[Vec<(&Curve, [f64; 2], bool)>],
+    reach: f64,
+) -> Result<Option<[[f64; 2]; 2]>, EvalError> {
+    extent_of(label, loops, reach, true)
+}
+
+/// [`extent`], or with `sided` [`extent_by_side`].
+fn extent_of(
+    label: &Surface,
+    loops: &[Vec<(&Curve, [f64; 2], bool)>],
+    reach: f64,
+    sided: bool,
+) -> Result<Option<[[f64; 2]; 2]>, EvalError> {
     let invalid = |e: solidcore_record::brep::Invalid| EvalError::Invalid(e.0.to_string());
     let label = solidcore_convert::surface(label).map_err(invalid)?;
     let curves = loops
@@ -264,5 +301,9 @@ pub fn extent(
         .iter()
         .map(|l| l.iter().map(|(c, i, f)| (c, *i, *f)).collect())
         .collect();
-    solidcore::eval::form::extent(&label, &borrowed, reach)
+    if sided {
+        solidcore::eval::form::extent_by_side(&label, &borrowed, reach)
+    } else {
+        solidcore::eval::form::extent(&label, &borrowed, reach)
+    }
 }
