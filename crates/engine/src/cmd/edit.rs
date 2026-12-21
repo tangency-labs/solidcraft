@@ -4450,6 +4450,14 @@ fn input_keys(kind: &FeatureKind, edge_names: &[String]) -> Vec<(String, solidcr
                 if s.height.is_some() {
                     segment_keys.push(format!("{stretch}.height"));
                 }
+                if let Some(relief) = &s.relief {
+                    if relief.width.is_some() {
+                        segment_keys.push(format!("{stretch}.relief_width"));
+                    }
+                    if relief.depth.is_some() {
+                        segment_keys.push(format!("{stretch}.relief_depth"));
+                    }
+                }
             }
         }
         let mut next = edge_keys.into_iter();
@@ -4462,7 +4470,7 @@ fn input_keys(kind: &FeatureKind, edge_names: &[String]) -> Vec<(String, solidcr
         }
         let mut next = segment_keys.into_iter();
         for (key, _) in keys.iter_mut() {
-            if (key == "Segment angle" || key == "Segment height")
+            if matches!(key.as_str(), "Segment angle" | "Segment height" | "Segment relief width" | "Segment relief depth")
                 && let Some(unique) = next.next()
             {
                 *key = unique;

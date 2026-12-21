@@ -2257,6 +2257,7 @@ fn join_of_a_lobed_disc_pattern_is_not_refused() {
     assert!(rel(got, want) < 1e-3, "{got} vs {want}");
 }
 
+mod ball_corner_delete_saved;
 mod barrel_join;
 mod blend_fit;
 mod chamfer_open_rim_saved;
@@ -2268,11 +2269,13 @@ mod drafted_off_xy_saved;
 mod flush_join_loft;
 mod gltf_import;
 mod import_component;
+mod join_copies_saved;
 mod kernel_pool;
 mod kicad_import;
 mod large_step_import;
 mod loft_ring;
 mod loft_spacing;
+mod midsurface_blend_pairs_saved;
 mod mirror_placed;
 mod mirror_planes;
 #[cfg(not(target_arch = "wasm32"))]
@@ -6072,6 +6075,37 @@ fn a_pipe_wall_that_is_not_a_thickness_says_what_a_wall_is() {
     let e = s.execute("solid.pipe", &json!({"path_sketch": "Path", "path": ["l1"], "diameter": 8, "wall": "hollow"})).unwrap_err().to_string();
     assert!(e.contains("must be a thickness"), "{e}");
     assert!(!e.contains("unknown parameter"), "{e}");
+}
+
+/// A pipe wall of zero or less was refused with "thinner than the radius", a cause it does not have.
+/// It is now refused as not a positive thickness, and a wall as thick as the radius keeps the old words.
+#[test]
+fn a_pipe_wall_of_zero_or_less_is_refused_as_not_positive() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 0]], "ids": ["l1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let mut wrong = Vec::new();
+    // The diameter 8 makes the radius 4.
+    for (wall, says, not) in [
+        (json!(0), "positive thickness", "thinner than the radius"),
+        (json!(-1), "positive thickness", "thinner than the radius"),
+        (json!("-0.5 mm"), "positive thickness", "thinner than the radius"),
+        (json!(4), "thinner than the radius", "positive thickness"),
+        (json!(5), "thinner than the radius", "positive thickness"),
+    ] {
+        match s.execute("solid.pipe", &json!({"path_sketch": "Path", "path": ["l1"], "diameter": 8, "wall": wall})) {
+            Ok(_) => wrong.push(format!("wall {wall}: was accepted")),
+            Err(e) => {
+                let e = e.to_string();
+                if !e.contains(says) || e.contains(not) {
+                    wrong.push(format!("wall {wall}: {e}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert!(s.model.state().bodies.is_empty(), "a refused pipe leaves no body");
 }
 
 /// A Bounding Solid of listed bodies (no `contents`), as every saved design has it, keeps the box
