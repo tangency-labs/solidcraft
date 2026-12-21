@@ -97,6 +97,7 @@ fn schemas_and_the_key_check_agree() {
             "component_bodies",
             "components",
             "copper",
+            "entry",
             "folder",
             "format",
             "geometry",
