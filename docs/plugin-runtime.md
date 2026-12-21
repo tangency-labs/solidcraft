@@ -52,7 +52,9 @@ supplies an owned scratch session and adopts its edits only after a successful c
    either: the command's reply carries the feature and its `error`, and the run goes on. The plugin
    can delete the feature or change it until it computes.
    The additive `folder-errors@0.1` capability makes an absent declared folder grant
-   catchable for direct `files` calls, using the existing `permission-denied` result;
+   catchable for direct `files` calls, using the existing `permission-denied` result.
+   A missing folder declared `optional: true` still fails the transaction, even with
+   `folder-errors@0.1`, so the interactive host can request approval and retry;
    other refusals retain the transaction policy above.
 6. The result must be valid JSON, every feature the run added or changed must evaluate (unless it
    is suppressed), no feature may fail that did not fail the same way before the run, and the call

@@ -2879,6 +2879,13 @@ fn optional_file_permissions_are_boolean_and_require_the_capability() {
     assert!(parse(&value).is_err());
     value["capabilities"] = json!(["commands@0.1", "deferred-folders@0.1"]);
     assert!(parse(&value).unwrap().runtime.unwrap().permissions.files[0].optional);
+    value["capabilities"] = json!(["commands@0.1", "deferred-folders@0.1.0"]);
+    assert!(parse(&value).unwrap().runtime.unwrap().permissions.files[0].optional);
+    value["capabilities"] = json!(["commands@0.1"]);
+    value["optional_capabilities"] = json!(["deferred-folders@0.1.0"]);
+    assert!(parse(&value).is_err(), "optional capability declarations cannot authorise optional folders");
+    value["optional_capabilities"] = json!([]);
+    value["capabilities"] = json!(["commands@0.1", "deferred-folders@0.1.0"]);
     for invalid in [json!(null), json!("true"), json!(1), json!([])] {
         value["runtime"]["permissions"]["files"][0]["optional"] = invalid;
         assert!(parse(&value).is_err());

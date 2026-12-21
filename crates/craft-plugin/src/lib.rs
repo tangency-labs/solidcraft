@@ -1777,7 +1777,12 @@ pub fn parse_manifest_with_layouts(
         return Err(invalid("updates.github", "must be a GitHub repository, owner/repo"));
     }
     if let Some(runtime) = &manifest.runtime {
-        if runtime.permissions.files.iter().any(|file| file.optional) && !manifest.capabilities.iter().any(|cap| cap == "deferred-folders@0.1") {
+        if runtime.permissions.files.iter().any(|file| file.optional)
+            && !manifest
+                .capabilities
+                .iter()
+                .any(|cap| parse_capability(cap, "capabilities").is_ok_and(|(name, version)| name == "deferred-folders" && version == (0, 1)))
+        {
             return Err(invalid("capabilities", "optional folders require deferred-folders@0.1"));
         }
         if runtime.entries.iter().any(|entry| file_dialog_fields(&entry.input_schema).is_ok_and(|fields| !fields.is_empty()))

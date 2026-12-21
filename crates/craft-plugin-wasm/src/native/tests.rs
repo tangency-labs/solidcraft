@@ -3895,8 +3895,21 @@ fn a_run_file_grant_reads_or_stages_only_its_selected_file_and_rolls_back() {
 #[test]
 fn optional_missing_folder_remains_a_typed_error_without_an_interactive_host() {
     use files::Host;
-    let mut state = state(App::default());
-    state.requested_file_permissions.push(FilePermission { name: "project".into(), read: true, write: false, optional: true });
-    assert!(matches!(state.read_file("project".into(), "part.txt".into()), Err(PluginError::PermissionDenied(_))));
-    assert!(matches!(state.failed, Some(HostError::PermissionDenied { permission }) if permission == "files.read:project"));
+    for catchable in [false, true] {
+        for write in [false, true] {
+            let mut state = state(App::default());
+            if catchable {
+                state.granted_capabilities.push("folder-errors@0.1".into());
+            }
+            state.requested_file_permissions.push(FilePermission { name: "project".into(), read: true, write: true, optional: true });
+            let result = if write {
+                state.write_file("project".into(), "part.txt".into(), vec![])
+            } else {
+                state.read_file("project".into(), "part.txt".into()).map(|_| ())
+            };
+            assert!(matches!(result, Err(PluginError::PermissionDenied(_))));
+            let expected = if write { "files.write:project" } else { "files.read:project" };
+            assert!(matches!(state.failed, Some(HostError::PermissionDenied { permission }) if permission == expected));
+        }
+    }
 }

@@ -79,6 +79,8 @@ pub(crate) struct State {
     panel_pick: Option<PanelPick>,
     panel_runs: Vec<PanelRun>,
     deferred: Vec<DeferredFolder>,
+    deferred_dialogs: std::collections::BTreeSet<u64>,
+    panel_generations: std::collections::BTreeMap<String, u64>,
     /// The dialog the viewport previews this pass, found before the dialogs are taken out of
     /// `dialogs` to be drawn (`preview_commands` cannot find a dialog that is out of the list).
     previewed: Option<u64>,
@@ -87,6 +89,7 @@ pub(crate) struct State {
 /// A docked panel's action in the control queue (#22032): the design it was queued on, and that
 /// design's revision when it ran, which a form the action asks for with `forms.open` opens against.
 struct DeferredFolder {
+    generation: u64,
     reply: std::sync::mpsc::Receiver<Value>,
     session: u64,
     dialog: Option<u64>,
@@ -95,6 +98,7 @@ struct DeferredFolder {
 }
 
 struct PanelRun {
+    generation: u64,
     request: Value,
     retried: bool,
     consent: Option<solidcraft_engine::plugin::folders::DialogFolders>,
@@ -3070,7 +3074,7 @@ pub(crate) fn run(app: &mut SolveApp) -> Result<(), String> {
 /// as the control channel's are, so it computes on its worker and lands as one undo step.
 pub(crate) fn run_dialog(app: &mut SolveApp, id: u64) -> Result<(), String> {
     let Some(dialog) = app.plugin_menu.dialogs.iter().find(|d| d.id == id) else { return Ok(()) };
-    if dialog.running.is_some() {
+    if dialog.running.is_some() || app.plugin_menu.deferred_dialogs.contains(&id) {
         return Ok(());
     }
     let params = dialog.ready(app)?;
@@ -3189,6 +3193,9 @@ fn replace_waiting_change(app: &mut SolveApp, command: &str, params: &Value) -> 
         && field(&waiting.params["params"]) == field(params);
     if same {
         waiting.params["params"] = params.clone();
+        if let Some(run) = plugin_menu.panel_runs.iter_mut().find(|run| run.serial == waiting.serial) {
+            run.generation = plugin_menu.panel_generations.get(command).copied().unwrap_or_default();
+        }
     }
     same
 }
@@ -3200,7 +3207,19 @@ pub(crate) fn run_panel(
     params: Value,
     consent: Option<solidcraft_engine::plugin::folders::DialogFolders>,
 ) -> Result<(), String> {
-    if replace_waiting_change(app, &command, &params) {
+    let generation = app.plugin_menu.panel_generations.entry(command.clone()).or_default();
+    *generation = generation.wrapping_add(1);
+    run_panel_request(app, command, params, consent, false)
+}
+
+fn run_panel_request(
+    app: &mut SolveApp,
+    command: String,
+    params: Value,
+    consent: Option<solidcraft_engine::plugin::folders::DialogFolders>,
+    retried: bool,
+) -> Result<(), String> {
+    if !retried && replace_waiting_change(app, &command, &params) {
         return Ok(());
     }
     if app.plugin_menu.panel_runs.len() >= 16 {
@@ -3212,9 +3231,11 @@ pub(crate) fn run_panel(
     if let Some(consent) = consent.clone() {
         app.plugin_menu.folder_consents.insert(request.serial, consent);
     }
+    let generation = app.plugin_menu.panel_generations.get(&command).copied().unwrap_or_default();
     app.plugin_menu.panel_runs.push(PanelRun {
+        generation,
         request: saved,
-        retried: false,
+        retried,
         consent,
         serial: request.serial,
         session: app.session.uid,
@@ -3258,6 +3279,7 @@ pub(crate) fn take_folder_consent(app: &mut SolveApp, serial: u64) -> Option<sol
 
 fn defer_folder(
     app: &mut SolveApp,
+    generation: Option<u64>,
     reply: &Value,
     dialog: Option<u64>,
     request: Value,
@@ -3284,27 +3306,42 @@ fn defer_folder(
         return false;
     }
     let session = app.session.uid;
+    let generation = generation.unwrap_or_default();
+    if let Some(id) = dialog {
+        app.plugin_menu.deferred_dialogs.insert(id);
+    }
     let cancelled = reply.clone();
     app.pick_folder("", move |app, path| {
         if session != app.session.uid {
+            if let Some(id) = dialog {
+                app.plugin_menu.deferred_dialogs.remove(&id);
+            }
             return;
         }
         let Some(path) = path else {
-            if let Some(id) = dialog {
-                if let Some(dialog) = app.plugin_menu.dialogs.iter_mut().find(|dialog| dialog.id == id) {
-                    dialog.error = cancelled["error"].as_str().map(str::to_owned);
-                }
-            } else {
-                app.set_status(cancelled["error"].as_str().unwrap_or_default().to_owned(), true);
-            }
+            deferred_failure(app, dialog, &cancelled);
             return;
         };
         let params = crate::plugins::folder_grant_params(app, &plugin, &folder, Some(path));
         let (approval, reply) = solidcraft_control::ControlRequest::new("engine.execute", json!({"command":"plugin.approve","params":params}));
         app.control_held.push_back(approval);
-        app.plugin_menu.deferred.push(DeferredFolder { reply, session, dialog, request, consent });
+        app.plugin_menu.deferred.push(DeferredFolder { generation, reply, session, dialog, request, consent });
     });
     true
+}
+
+fn deferred_failure(app: &mut SolveApp, id: Option<u64>, reply: &Value) {
+    if let Some(id) = id {
+        app.plugin_menu.deferred_dialogs.remove(&id);
+        if let Some(at) = app.plugin_menu.dialogs.iter().position(|dialog| dialog.id == id) {
+            if !app.plugin_menu.dialogs[at].quiet {
+                app.plugin_menu.dialogs[at].error = reply["error"].as_str().map(str::to_owned);
+                return;
+            }
+            app.plugin_menu.dialogs.remove(at);
+        }
+    }
+    app.set_status(reply["error"].as_str().unwrap_or_default().to_owned(), true);
 }
 
 fn poll_deferred_folders(app: &mut SolveApp) {
@@ -3315,25 +3352,32 @@ fn poll_deferred_folders(app: &mut SolveApp) {
                 app.plugin_menu.deferred.push(pending);
                 continue;
             }
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => continue,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => json!({"ok":false,"error":tr!("ui.plugin_no_result")}),
         };
-        if reply["ok"] != true {
-            app.set_status(reply["error"].as_str().unwrap_or_default().to_owned(), true);
-            continue;
+        if let Some(id) = pending.dialog {
+            app.plugin_menu.deferred_dialogs.remove(&id);
         }
         if pending.session != app.session.uid {
             continue;
         }
+        if reply["ok"] != true {
+            deferred_failure(app, pending.dialog, &reply);
+            continue;
+        }
         if let Some(id) = pending.dialog {
+            if app.plugin_menu.dialogs.iter().any(|dialog| dialog.id == id && dialog.running.is_some()) {
+                continue;
+            }
             queue(app, id, pending.request, pending.consent);
             if let Some(running) = app.plugin_menu.dialogs.iter_mut().find(|dialog| dialog.id == id).and_then(|dialog| dialog.running.as_mut()) {
                 running.retried = true;
             }
         } else if let Some(command) = pending.request["command"].as_str() {
-            if let Err(error) = run_panel(app, command.to_owned(), pending.request["params"].clone(), pending.consent) {
+            if app.plugin_menu.panel_generations.get(command).copied().unwrap_or_default() != pending.generation {
+                continue;
+            }
+            if let Err(error) = run_panel_request(app, command.to_owned(), pending.request["params"].clone(), pending.consent, true) {
                 app.set_status(error, true);
-            } else if let Some(run) = app.plugin_menu.panel_runs.last_mut() {
-                run.retried = true;
             }
         }
     }
@@ -3359,7 +3403,7 @@ pub(crate) fn poll(app: &mut SolveApp) {
             },
         };
         if value.get("ok") != Some(&Value::Bool(true)) {
-            if !run.retried && run.session == app.session.uid && defer_folder(app, &value, None, run.request, run.consent) {
+            if !run.retried && run.session == app.session.uid && defer_folder(app, Some(run.generation), &value, None, run.request, run.consent) {
                 continue;
             }
             if let Some(reason) = panel_refusal_reason(&value) {
@@ -3453,7 +3497,7 @@ fn poll_dialog(app: &mut SolveApp, id: u64) {
         let retry = (!running.retried && session == app.session.uid).then(|| (running.request.clone(), running.consent.clone()));
         dialog.running = None;
         if let Some((request, consent)) = retry
-            && defer_folder(app, &reply, Some(id), request, consent)
+            && defer_folder(app, None, &reply, Some(id), request, consent)
         {
             return;
         }

@@ -6608,7 +6608,7 @@ fn optional_folder_window_recovery_uses_picker_and_retries_once() {
     }));
     let failure =
         json!({"ok":false,"error":"missing folder","plugin_error":{"kind":"permission_denied","plugin":"sample","permission":"files.read:project"}});
-    assert!(defer_folder(&mut h.app, &failure, None, json!({"command":"sample.make","params":{}}), None));
+    assert!(defer_folder(&mut h.app, None, &failure, None, json!({"command":"sample.make","params":{}}), None));
     crate::file_picker::tick(&mut h.app, &h.ctx);
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     let approval = h.app.control_held.pop_front().unwrap();
@@ -6632,9 +6632,104 @@ fn optional_folder_cancellation_keeps_missing_grant_error() {
     h.app.services.pick_folder = Some(Box::new(|_| Box::pin(std::future::ready(None))));
     let failure =
         json!({"ok":false,"error":"missing folder","plugin_error":{"kind":"permission_denied","plugin":"sample","permission":"files.read:project"}});
-    assert!(defer_folder(&mut h.app, &failure, None, json!({}), None));
+    assert!(defer_folder(&mut h.app, None, &failure, None, json!({}), None));
     crate::file_picker::tick(&mut h.app, &h.ctx);
     assert!(h.app.plugin_menu.deferred.is_empty());
     assert!(h.app.control_held.is_empty());
     assert!(h.app.status.as_ref().is_some_and(|status| status.2));
+}
+
+#[test]
+fn deferred_folder_failure_removes_quiet_dialogs_and_preserves_visible_errors() {
+    for quiet in [false, true] {
+        for cancel in [false, true] {
+            let mut h = Harness::new();
+            let mut plugin = listed("sample", vec![entry("make", "read", json!([]))]);
+            plugin.folder_requests.push(craft_plugin::FilePermission { name: "project".into(), read: true, write: false, optional: true });
+            h.app.plugin_menu.listed.push(plugin);
+            open_entry(&mut h.app, 0, 0);
+            let dialog = h.app.plugin_menu.dialogs.last_mut().unwrap();
+            dialog.quiet = quiet;
+            let id = dialog.id;
+            let path = h.dir.to_string_lossy().into_owned();
+            h.app.services.pick_folder = Some(Box::new(move |_| Box::pin(std::future::ready((!cancel).then(|| path.clone())))));
+            let failure = json!({"ok":false,"error":"missing folder","plugin_error":{
+                "kind":"permission_denied","plugin":"sample","permission":"files.read:project"
+            }});
+            assert!(defer_folder(&mut h.app, None, &failure, Some(id), json!({}), None));
+            crate::file_picker::tick(&mut h.app, &h.ctx);
+            if !cancel {
+                let approval = h.app.control_held.pop_front().unwrap();
+                approval.reply.send(json!({"ok":false,"error":"missing folder"})).unwrap();
+                poll_deferred_folders(&mut h.app);
+            }
+            assert!(!h.app.plugin_menu.deferred_dialogs.contains(&id));
+            if quiet {
+                assert!(h.app.plugin_menu.dialogs.is_empty());
+                assert!(h.app.status.as_ref().is_some_and(|status| status.2));
+            } else {
+                assert_eq!(h.app.plugin_menu.dialogs[0].error.as_deref(), Some("missing folder"));
+            }
+        }
+    }
+}
+
+#[test]
+fn deferred_folder_approval_blocks_manual_dialog_runs() {
+    let mut h = Harness::new();
+    h.app.plugin_menu.listed.push(listed("sample", vec![entry("make", "read", json!([]))]));
+    open_entry(&mut h.app, 0, 0);
+    let id = h.app.plugin_menu.dialogs[0].id;
+    h.app.plugin_menu.deferred_dialogs.insert(id);
+    run_dialog(&mut h.app, id).unwrap();
+    assert!(h.app.plugin_menu.dialogs[0].running.is_none());
+    assert!(h.app.control_held.is_empty());
+}
+
+#[test]
+fn deferred_panel_retry_does_not_replace_newer_intent() {
+    let mut h = Harness::new();
+    let (send, reply) = std::sync::mpsc::channel();
+    h.app.plugin_menu.deferred.push(DeferredFolder {
+        generation: 0,
+        reply,
+        session: h.app.session.uid,
+        dialog: None,
+        request: json!({"command":"sample.set","params":{"value":1}}),
+        consent: None,
+    });
+    run_panel(&mut h.app, "sample.set".into(), json!({"value":2}), None).unwrap();
+    send.send(json!({"ok":true})).unwrap();
+    poll_deferred_folders(&mut h.app);
+    assert_eq!(h.app.plugin_menu.panel_runs.len(), 1);
+    assert!(!h.app.plugin_menu.panel_runs[0].retried);
+    assert_eq!(h.app.control_held.back().unwrap().params["params"]["value"], 2);
+}
+
+#[test]
+fn deferred_panel_retry_keeps_generation_of_failed_invocation() {
+    let mut h = Harness::new();
+    let mut plugin = listed("sample", vec![]);
+    plugin.folder_requests.push(craft_plugin::FilePermission { name: "project".into(), read: true, write: false, optional: true });
+    h.app.plugin_menu.listed.push(plugin);
+    let path = h.dir.to_string_lossy().into_owned();
+    h.app.services.pick_folder = Some(Box::new(move |_| Box::pin(std::future::ready(Some(path.clone())))));
+    run_panel(&mut h.app, "sample.set".into(), json!({"value":1}), None).unwrap();
+    let old = h.app.control_held.pop_front().unwrap();
+    run_panel(&mut h.app, "sample.set".into(), json!({"value":2}), None).unwrap();
+    let newer = h.app.control_held.pop_front().unwrap();
+    old.reply
+        .send(json!({"ok":false,"error":"missing folder","plugin_error":{
+            "kind":"permission_denied","plugin":"sample","permission":"files.read:project"
+        }}))
+        .unwrap();
+    poll(&mut h.app);
+    crate::file_picker::tick(&mut h.app, &h.ctx);
+    let approval = h.app.control_held.pop_front().unwrap();
+    approval.reply.send(json!({"ok":true})).unwrap();
+    poll_deferred_folders(&mut h.app);
+    assert!(h.app.control_held.is_empty());
+    assert_eq!(h.app.plugin_menu.panel_runs.len(), 1);
+    assert_eq!(h.app.plugin_menu.panel_runs[0].serial, newer.serial);
+    assert!(!h.app.plugin_menu.panel_runs[0].retried);
 }

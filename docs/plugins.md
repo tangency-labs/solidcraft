@@ -2362,6 +2362,10 @@ can catch it and complete successfully, for example by showing an explanation.
 This works with both frozen 0.1 and current 0.2 command interfaces; no WIT
 signature changes are needed. It does not grant access or open a dialog.
 
+A folder declared `optional: true` is an exception: its missing grant still fails
+the transaction, even with `folder-errors@0.1` and a guest that catches the error.
+This lets the interactive host request approval and retry the entry.
+
 Without this additive capability, a missing folder grant still fails the
 transaction even if the guest catches the error. Undeclared names, hostile paths,
 and access beyond an existing grant remain fatal with either policy. An older
