@@ -8393,6 +8393,41 @@ mod tests {
         assert!(s.doc.browser_group(hw).unwrap().has_item(&q.to_string()));
     }
 
+    /// #28059: a component group inside a sub-assembly placed twice hides only under the placement
+    /// whose row was hidden. C holds placements x and y and is placed as c1 and c2; x is grouped in C.
+    #[test]
+    fn a_component_group_in_a_sub_assembly_placed_twice_hides_per_placement() {
+        let mut s = Session::default();
+        let made = run(&mut s, "component.create", json!({"name": "C"}));
+        let (c, c1) = (made["component"].as_u64().unwrap(), made["occurrence"].as_u64().unwrap());
+        let x = run(&mut s, "component.create", json!({"name": "X", "parent": c}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "XB"}));
+        let y = run(&mut s, "component.create", json!({"name": "Y", "parent": c}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "body_name": "YB"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let c2 = run(&mut s, "occurrence.copy", json!({"occurrence": c1, "translate": [0, 50, 0]}))["occurrence"].as_u64().unwrap();
+        let g =
+            ObjectId::from_json(&run(&mut s, "browser.group", json!({"folder": "components", "component": c, "items": [x.to_string()]}))["group"])
+                .unwrap();
+        let key = format!("o:{c1}/g{g}");
+        let shown = |s: &Session| [[c1, x], [c2, x], [c1, y], [c2, y]].map(|p| s.occurrence_visible(&p));
+
+        // The group's eye under c1 hides x there only; no placement's own eye changes.
+        run(&mut s, "browser.visibility", json!({"tree_folders": [key.clone()], "visible": false}));
+        assert_eq!(shown(&s), [false, true, true, true]);
+        assert!(s.visibility.hidden_occurrences.is_empty(), "{:?}", s.visibility.hidden_occurrences);
+        run(&mut s, "browser.visibility", json!({"tree_folders": [key.clone()], "visible": true}));
+        assert_eq!(shown(&s), [true; 4]);
+
+        // Alt-click contents (`contents: true`) hides [c1, x] itself, and nothing else.
+        run(&mut s, "browser.visibility", json!({"tree_folders": [key.clone()], "contents": true, "visible": false}));
+        assert_eq!(shown(&s), [false, true, true, true]);
+        assert_eq!(s.visibility.hidden_occurrences, [vec![c1, x]]);
+        run(&mut s, "browser.visibility", json!({"tree_folders": [key], "contents": true, "visible": true}));
+        assert_eq!(shown(&s), [true; 4]);
+        assert!(s.visibility.hidden_occurrences.is_empty(), "{:?}", s.visibility.hidden_occurrences);
+    }
+
     /// The round of a straight spline-sided extrusion's open top edge is built in closed form on
     /// the profile, with its proof (the offset fit's certificate), in every rigor: built with
     /// Certify geometry off, nothing is marked unchecked, and a check on request has nothing left
