@@ -719,8 +719,9 @@ a design under its own key can find it again:
 
 - **Save As** keeps them all.
 - **Inserting a design as a linked component** gives the component the design's properties, and
-  **Update Links** refreshes them when the design changes. Values typed for the component in the
-  assembly stay as they were.
+  **Update Links** refreshes them when the design changes. A value typed for the component in the
+  assembly stays while it differs from the design's. Once the design has the same value, the
+  component follows the design again.
 - **Package** keeps the assembly's properties and each component's, with history and without it.
 
 Files a plugin keeps in the design (`storage@0.1`, see the plugins guide) work differently: Save
