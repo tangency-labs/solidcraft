@@ -192,6 +192,8 @@ pub struct Table<'a> {
     empty: String,
     empty_shown: bool,
     reveal: Option<egui::Rect>,
+    /// Room left above a revealed row, for whatever covers the top of the scroller.
+    reveal_inset: f32,
     /// How far the table is scrolled sideways: frozen columns move right by this much.
     scroll_x: f32,
     /// How wide the table's visible part is.
@@ -264,6 +266,7 @@ fn table_sized<'a, R>(
                         empty: empty.to_owned(),
                         empty_shown: false,
                         reveal: None,
+                        reveal_inset: 0.0,
                         scroll_x: viewport.left().max(0.0),
                         view_width: viewport.width(),
                         selection: None,
@@ -615,8 +618,14 @@ impl<'a> Table<'a> {
         }
     }
 
+    /// Keep every revealed row at least `inset` below the top of the scroller.
+    pub fn reveal_below(&mut self, inset: f32) {
+        self.reveal_inset = inset;
+    }
+
     /// Reveal a newly inserted row through the enclosing card's vertical scroller.
-    pub fn reveal_row(&mut self, rect: egui::Rect) {
+    pub fn reveal_row(&mut self, mut rect: egui::Rect) {
+        rect.min.y -= self.reveal_inset;
         self.reveal = Some(rect);
     }
 
