@@ -114,6 +114,10 @@ pub const SKIPPED_FUNCTIONS: &[(&str, &str)] = &[
     ),
     ("crates/engine/src/cmd/plugin.rs:mesh", "a plugin's model.mesh export: a bounded copy of a body's display tessellation"),
     (
+        "crates/engine/src/cmd/sketch_inspect.rs:mesh_body_minimum_radii",
+        "mesh bodies: normal-turn radius estimates for imported meshes; B-rep faces use exact surfaces",
+    ),
+    (
         "crates/engine/src/version_compare.rs:display_triangles",
         "the triangles a version compare colours; whether each piece changed is measured on the other version's exact faces",
     ),
