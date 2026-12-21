@@ -10415,6 +10415,50 @@ mod drafts {
         }
     }
 
+    /// solidcraft#33729 (found by SCX's truth catalogue, brett19): the block 20 x 20 x 10 with a
+    /// boss r 4 standing on its side x = 20, along x out to x = 23 about (y, z) = (10, 5), the
+    /// side drafted by a about z = 0. Drafted, the side is the plane x = 20 - z tan a (positive a
+    /// leans it in), so the block is 4000 - 1000 tan a, and the boss runs from its end to the
+    /// side's new plane: over its disc, 23 - (20 - z tan a), 16 pi (3 + 5 tan a) (the disc's
+    /// centroid at z = 5). Every angle keeps the side's plane inside the block across the disc
+    /// (z from 1 to 9). The boss lay wholly beyond the side's new plane, so it was taken for a
+    /// feature the draft passes (a notch it cuts away) and dropped: the block alone came out.
+    /// Leaning out by 10 degrees the side stays short of the boss's end everywhere on the disc:
+    /// 4000 + 1000 tan a + 16 pi (3 - 5 tan a).
+    #[test]
+    #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+    fn a_boss_on_a_drafted_side_stays_and_runs_on_to_the_side() {
+        all_fixes();
+        for degrees in [10.0f64, 20.0, 30.0, -10.0] {
+            let block = make_box([0.0; 3], [20.0, 20.0, 10.0]).unwrap();
+            let boss = make_cylinder([0.0; 3], 4.0, 3.0).unwrap();
+            boss.transform(&crate::affine::rotation([0.0; 3], [0.0, 1.0, 0.0], PI / 2.0).unwrap())
+                .unwrap();
+            boss.transform(&crate::affine::translation([20.0, 10.0, 5.0]).unwrap())
+                .unwrap();
+            let b = crate::boolean::boolean(block, boss, crate::BooleanOp::Union)
+                .unwrap()
+                .unwrap();
+            let o = order(&b);
+            let side = face(&b, &o, |bx| {
+                (bx.min().x - 20.0).abs() < 1e-9 && (bx.max().x - 20.0).abs() < 1e-9
+            });
+            let angle = degrees.to_radians();
+            draft(&b, &o, &[side], [0.0; 3], Z, Z, angle)
+                .unwrap_or_else(|e| panic!("{degrees}: {e:?}"));
+            let t = angle.tan();
+            let want = 4000.0 - 1000.0 * t + 16.0 * PI * (3.0 + 5.0 * t);
+            let got = volume(&b);
+            assert!(rel(got, want) < 1e-9, "{degrees}: {got} vs {want}");
+            assert_eq!(b.counts().unwrap()[0], 8, "{degrees}: the boss is kept");
+            let report = b.check(crate::CheckLevel::All).unwrap();
+            assert_eq!(report.failures, 0, "{degrees}: {}", report.text);
+        }
+        // the issue's figure at 10 degrees
+        let t = 10f64.to_radians().tan();
+        assert!((4000.0 - 1000.0 * t + 16.0 * PI * (3.0 + 5.0 * t) - 4_018.785_27).abs() < 1e-6);
+    }
+
     /// The block 60 x 40 x 25 (x -30 to 30, y -20 to 20), its four sides drafted 3 degrees
     /// about its bottom, leaning in, and its top edges rounded r 2 after (#24990). With
     /// t = tan 3 degrees: the drafted block is 60 40 25 - 100 t 25^2 + 4 t^2 25^3 / 3. Each

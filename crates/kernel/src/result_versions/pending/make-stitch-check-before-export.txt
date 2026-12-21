@@ -1,1 +1,0 @@
-make: a stitch's check reads the sewn body as the stitch made it, before its export rewrites it, so a surface stitched, filled, bridged or patched from a network that main refused since #28985 (a seam kinked a hair) builds again (#32959)
