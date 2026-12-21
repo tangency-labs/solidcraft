@@ -514,10 +514,18 @@ pub(crate) fn resume_document(app: &mut SolveApp) {
         *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(GpuScene::default());
     }
 }
-/// Whether the Form's source curves are being prepared on their worker. Until they are, the
-/// panel's header shows "Updating preview…", and the rows below it move up when that line goes.
-pub(crate) fn source_curves_busy(app: &SolveApp) -> bool {
-    curves::busy(app)
+/// A Form worker running or about to start (the context, CAD preview, source curves, tool and loop
+/// previews, combined preview, a command or a repair). Its answer moves the card's rows and the
+/// view, so the scenario harness waits for it before the next input, as for a file loading.
+pub(crate) fn workers_busy(app: &SolveApp) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        workers_in_flight(app)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        curves::busy(app)
+    }
 }
 #[cfg(all(test, not(target_arch = "wasm32")))]
 /// Tests: block until the Form worker behind `done` has answered (two minutes at most) and keep the
@@ -548,7 +556,7 @@ pub(crate) fn wait_for_workers(app: &mut SolveApp) {
         wait_for_answer(&mut entry.done);
     }
 }
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(not(target_arch = "wasm32"))]
 fn workers_in_flight(app: &SolveApp) -> bool {
     context::in_flight(app)
         || live_cad::busy(app)
