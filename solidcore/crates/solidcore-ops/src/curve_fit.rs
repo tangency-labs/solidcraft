@@ -30,6 +30,13 @@ use crate::session::{read_body, run, Answer};
 use crate::sweep::{coord_ok, CURVE_MAX_POINTS};
 use crate::{Error, Result};
 
+/// Test a centre-relative point against a circle's radius and plane within `tol`.
+/// `axes` is an orthonormal frame with the circle's normal last.
+#[must_use]
+pub fn point_on_circle(q: [f64; 3], axes: [[f64; 3]; 3], radius: f64, tol: f64) -> bool {
+    solidcore::eval::sphere::point_on_circle(q, axes, radius, tol)
+}
+
 /// Refine a circle fitted on one knot span with a wider fit certified over the trimmed arc.
 #[must_use]
 pub fn refine_circle(
