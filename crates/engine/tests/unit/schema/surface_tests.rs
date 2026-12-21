@@ -903,3 +903,29 @@ fn surface_patch_names_a_missed_edge_point_as_parameters_write_it() {
     assert!(error.contains("no edge at [100.5, -100, 0]"), "{error}");
     assert!(!error.contains("Vec3"), "{error}");
 }
+
+/// `surface-extend-curved-split-far-rim-0.69.0.sc` was saved by the SolidCraft 0.69.0 release
+/// CLI: a curved half-cylinder (`R = 10, z = 0..10`) sewn along its top rim `z = 10` to two
+/// quarter-cylinders (splitting its far rim into two edges), then extended `5 mm` along its free
+/// bottom rim (`z = 0`), saved at `785.3981633974483 mm²` with 3 faces and 10 edges (#34349).
+/// Opened now with `offset-extend-preserve-side-splits.txt` active, the recheck keeps the exact
+/// same area, face count, and 10 split edges without reporting that the body came out differently.
+#[test]
+fn a_curved_surface_extend_with_split_far_rim_saved_by_0_69_0_open_and_rechecks_as_saved() {
+    let saved_area = 785.3981633974483;
+    let measure = |s: &mut Session| {
+        let m = s.execute("inspect.measure", &json!({"bodies": ["Shell"]})).unwrap();
+        let b = &m["bodies"][0];
+        (b["area_mm2"].as_f64().unwrap(), b["kernel"]["faces"].as_u64().unwrap(), b["kernel"]["edges"].as_u64().unwrap())
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/surface-extend-curved-split-far-rim-0.69.0.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    opened.execute("doc.open", &json!({"path": path})).unwrap();
+    let (a0, f0, e0) = measure(&mut opened);
+    assert!((a0 - saved_area).abs() < 1e-6 && f0 == 3 && e0 == 10, "shown as saved: area={a0} faces={f0} edges={e0}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.is_empty(), "unchanged split-far-rim extend should not warn: {said:?}");
+    let (a1, f1, e1) = measure(&mut opened);
+    assert!((a1 - saved_area).abs() < 1e-6 && f1 == 3 && e1 == 10, "recheck unchanged: area={a1} faces={f1} edges={e1}");
+}
