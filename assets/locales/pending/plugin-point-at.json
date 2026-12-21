@@ -1,0 +1,8 @@
+{
+  "en": { "cmd.ui.point_at": "Point at Host Control" },
+  "ar": { "cmd.ui.point_at": "الإشارة إلى عنصر تحكم في التطبيق" },
+  "he": { "cmd.ui.point_at": "הצבעה על פקד של היישום" },
+  "ja": { "cmd.ui.point_at": "アプリのコントロールを指し示す" },
+  "vi": { "cmd.ui.point_at": "Chỉ vào điều khiển của ứng dụng" },
+  "zh": { "cmd.ui.point_at": "指向应用控件" }
+}
