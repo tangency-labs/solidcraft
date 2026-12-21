@@ -1603,7 +1603,7 @@ fn render(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj) {
     // the next Design frame re-uploads its scenes even if the document is unchanged.
     app.viewport.invalidate_view_uploads();
     let frame = viewport_frame(app, proj, ui.ctx().pixels_per_point(), key);
-    ui.painter().add(egui_wgpu::Callback::new_paint_callback(proj.rect, ViewportCallback(frame)));
+    ui.painter().add(solidcraft_viewport_egui::paint_callback(proj.rect, ViewportCallback(frame)));
     if !combined {
         extrusion::scene_submitted(app, proj);
     }
