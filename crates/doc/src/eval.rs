@@ -28164,6 +28164,17 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
         // Only a thread may find a numbered piece of a round side again as its whole face (#16602).
         let hit = if let FeatureKind::TransformFace { body, .. } = &f.kind {
             crate::name_lookup::locate_owned_face(input, body, n, from)
+        } else if matches!(f.kind, FeatureKind::SurfaceOffset { .. }) {
+            crate::name_lookup::locate_offset_face_on_body(doc, input, body, n, from).map(|(hit, whole_wall)| {
+                if whole_wall && let Some((stem, _)) = n.rsplit_once('#') {
+                    // The old new-body Cylinder named its wall as exactly two halves.
+                    // Only a selection containing both halves already covered the whole wall.
+                    if !(1..=2).all(|piece| f.face_names.iter().any(|saved| saved == &format!("{stem}#{piece}"))) {
+                        notes.push(format!("saved face `{n}` was a numbered piece; the offset now covers the whole side wall"));
+                    }
+                }
+                hit
+            })
         } else if matches!(f.kind, FeatureKind::Thread { .. }) {
             crate::name_lookup::locate_thread_face_on_body(input, body, n, from)
         } else if matches!(
