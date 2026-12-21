@@ -130,7 +130,7 @@ impl FilletLaw {
         };
         // the chain's edges with their part of the law, in the chain's order
         let total: f64 = shares.iter().sum();
-        let mut parts = Vec::with_capacity(path.len());
+        let mut parts = Vec::new();
         let mut run = 0.0;
         for (n, (&(i, reversed), &share)) in path.iter().zip(&shares).enumerate() {
             let from = run / total;
@@ -147,7 +147,7 @@ impl FilletLaw {
         }
         let other_points = face_points(b, other_face)?;
         let scale = chain_scale(k, b, edges)?;
-        let mut samples: Vec<(f64, f64)> = Vec::with_capacity(HOLD_SAMPLES);
+        let mut samples: Vec<(f64, f64)> = Vec::new();
         for p in resample(hold, HOLD_SAMPLES) {
             let (h, n) = on.foot(k, p)?;
             // the side of the hold line's face the other face stands on
@@ -252,7 +252,7 @@ fn resample(pts: &[Vec3], n: usize) -> Vec<Vec3> {
     if total.is_nan() || total <= 0.0 || n < 2 {
         return vec![first, last];
     }
-    let mut out = Vec::with_capacity(n);
+    let mut out = Vec::new();
     let (mut seg, mut before) = (0usize, 0.0);
     for j in 0..n {
         let at = total * j as f64 / (n - 1) as f64;
@@ -343,7 +343,7 @@ fn position(
         if hi.is_nan() || lo.is_nan() || hi <= lo {
             return Ok(None);
         }
-        let t = curve_closest_point(k, curve, c)?.parameter.clamp(lo, hi);
+        let t = curve_closest_point(k, curve, c)?.parameter.max(lo).min(hi);
         let d = curve.evaluate_point(k, t)?.distance(c);
         let along = (t - lo) / (hi - lo);
         let along = if reversed { 1.0 - along } else { along };
@@ -369,7 +369,7 @@ fn ends(mut samples: Vec<(f64, f64)>) -> std::result::Result<Vec<(f64, f64)>, Ho
     }
     // the radius at `s`, straight between (or on from) the samples `a` and `b`
     let along = |a: (f64, f64), b: (f64, f64), s: f64| a.1 + (b.1 - a.1) * (s - a.0) / (b.0 - a.0);
-    let mut out: Vec<(f64, f64)> = Vec::with_capacity(samples.len() + 2);
+    let mut out: Vec<(f64, f64)> = Vec::new();
     for (i, &p) in samples.iter().enumerate() {
         let next = samples.get(i + 1).copied();
         if p.0 < 0.0 {
