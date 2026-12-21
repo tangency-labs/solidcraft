@@ -1006,7 +1006,13 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         && let Some(point) = response.interact_pointer_pos().filter(|point| !crate::shell::covered(app, *point))
     {
         if placing {
-            crate::drawing_workspace::close_panel(app);
+            // A set being placed goes where its preview is first, as Enter places it (#33833); refused, the
+            // tool stays with its picks and the status bar says why.
+            let refused =
+                placing_set.is_some() && crate::drawing_workspace::dimension_set::place_preview(app) && app.drawing_workspace.dimension_set.is_some();
+            if !refused {
+                crate::drawing_workspace::close_panel(app);
+            }
         } else {
             let held = crate::tool_modifiers::Held::from_modifiers(ui.input(|input| input.modifiers));
             crate::context_menu::open(app, point, held);

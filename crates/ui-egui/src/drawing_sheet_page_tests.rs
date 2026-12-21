@@ -1908,8 +1908,8 @@ fn baseline_tool_needs_two_targets_and_enter_places_it() {
     assert!(read["record"]["kind"]["baseline"].is_object(), "{read}");
 }
 
-/// Backspace drops the last pick, and a point already in the set is refused; Esc drops every pick,
-/// adds nothing and keeps the tool (#33833).
+/// Backspace drops the last pick, and the origin once no target is left; a point already in the set is
+/// refused; Esc drops every pick, adds nothing and keeps the tool (#33833).
 #[test]
 fn set_tool_backspace_drops_the_last_pick_and_esc_adds_nothing() {
     use crate::drawing_workspace::dimension_set::counts;
@@ -1924,6 +1924,13 @@ fn set_tool_backspace_drops_the_last_pick_and_esc_adds_nothing() {
     // The first hole again, clicked on the other side of its rim.
     click_paper(&mut h, 123.0, 180.0);
     assert_eq!(counts(&h.app).0, 2, "a point already in the set is refused");
+    for left in [1, 0] {
+        h.step(&json!({"key": "Backspace"})).unwrap();
+        h.frames(2);
+        assert_eq!(counts(&h.app).0, left, "Backspace drops the hole, then the origin");
+    }
+    click_paper(&mut h, 118.0, 175.0);
+    assert_eq!(counts(&h.app).0, 1, "a new origin");
     h.step(&json!({"key": "Escape"})).unwrap();
     h.frames(2);
     assert_eq!(counts(&h.app).0, 0);
@@ -1949,6 +1956,27 @@ fn placing_a_set_lays_its_preview_out_only_past_the_relayout_distance() {
     assert_eq!(counts(&h.app).1, laid + 1, "a move past the distance lays it out once");
 }
 
+/// A right-click finishes the set tool as it finishes the others, placing the set where its preview
+/// is first, as Enter does (#33833): one dimension, one undo step, and the tool is put down.
+#[test]
+fn a_right_click_places_the_set_and_puts_the_tool_down() {
+    use crate::drawing_workspace::dimension_set::counts;
+    let mut h = holes_in_a_row("drawing.dimension.ordinate");
+    let (before, steps) = (dimension_ids(&h), h.app.session.undo.len());
+    click_paper(&mut h, 118.0, 175.0);
+    click_paper(&mut h, 127.0, 180.0);
+    click_paper(&mut h, 142.0, 180.0);
+    move_on_paper(&mut h, 140.0, 160.0);
+    let paper = crate::scenario::rect_of("sheet:paper").unwrap();
+    let at = [paper.left() + paper.width() * 140.0 / 420.0, paper.bottom() - paper.height() * 160.0 / 297.0];
+    h.step(&json!({"click": at, "button": "right"})).unwrap();
+    h.frames(2);
+    let read = added_dimension(&mut h, &before);
+    assert_eq!((read["status"].as_str(), member_texts(&read)), (Some("ok"), vec!["20.00".to_owned(), "50.00".into()]), "{read}");
+    assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step");
+    assert_eq!(counts(&h.app).0, 0, "the picks went with it");
+    assert!(crate::drawing_workspace::placing_dimension_set(&h.app).is_none(), "the tool is put down");
+}
 /// Placing a set does its work only when it is placed (#33833): while the pointer moves, no command
 /// runs, nothing is added and the sheet isn't made again, and only moves past the relayout distance
 /// lay the preview out. The click that places it is one command, one undo step and one new sheet.
