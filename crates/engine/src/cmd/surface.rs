@@ -1540,8 +1540,13 @@ fn keep_points(v: Option<&Value>, cmd: &str, key: &str) -> Result<Vec<cad_values
 fn trim(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.trim";
     let body = str_(p, "body").ok_or_else(|| bad(cmd, "`body` is required"))?.to_string();
-    if s.model.state().body(&body).is_none() {
-        return Err(bad(cmd, format!("no body `{body}`")));
+    match s.model.state().body(&body) {
+        None => return Err(bad(cmd, format!("no body `{body}`"))),
+        // A solid is not trimmed to an open shell: Split Body cuts it.
+        Some(b) if !b.body.is_surface() && !b.body.is_mesh() => {
+            return Err(bad(cmd, format!("`{body}` is a solid: Trim takes a surface body (Split Body cuts a solid)")));
+        }
+        Some(_) => {}
     }
     let picks = keep_points(p.get("keep"), cmd, "keep")?;
     let Some((&keep, more)) = picks.split_first() else {
@@ -10427,6 +10432,50 @@ mod tests {
         let st = s.world_state().unwrap();
         assert_eq!(st.bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["SheetA"]);
         assert!((area(&s, "SheetA") - 200.0).abs() < 1e-9);
+    }
+
+    /// Trim takes a surface body: a solid picked for it is refused, whichever way the cut is given.
+    /// Before, a plane through a solid made it an open shell of its remaining faces (a 10 mm cube
+    /// cut at 4 mm lost its volume and kept 340 mm² of faces), and only a cutting sheet and a
+    /// mutual trim said a solid was not wanted.
+    #[test]
+    fn trim_refuses_a_solid_body_instead_of_opening_it() {
+        let mut wrong = Vec::new();
+        for inch in [false, true] {
+            let mut s = Session::default();
+            if inch {
+                run(&mut s, "document.units", json!({"units": "in"}));
+            }
+            run(&mut s, "solid.box", json!({"length": "10 mm", "width": "10 mm", "height": "10 mm", "body_name": "Box"}));
+            sheet(&mut s, "YZ", "Wall", [-5.0, -5.0], [15.0, 15.0]);
+            run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": "4 mm", "name": "T4"}));
+            let before = s.doc.to_json();
+            let features = s.doc.features.len();
+            let keep = json!([8, 5, 5]);
+            let cases = [
+                ("plane", json!({"body": "Box", "plane": "T4", "keep": keep})),
+                ("sheet", json!({"body": "Box", "tool": {"body": "Wall"}, "keep": keep})),
+                ("face", json!({"body": "Box", "tool": {"body": "Wall", "point": [0, 5, 5]}, "keep": keep})),
+                ("mutual", json!({"body": "Box", "with": "Wall", "keep": keep, "keep_with": [0, 2, 2]})),
+            ];
+            for (form, p) in &cases {
+                match s.execute("surface.trim", p) {
+                    Ok(_) => wrong.push(format!("{form} (inch: {inch}): accepted")),
+                    Err(e) if !e.to_string().contains("`Box` is a solid") => wrong.push(format!("{form} (inch: {inch}): {e}")),
+                    Err(_) => {}
+                }
+                // A refusal leaves no feature behind: counted before the cleanup below undoes any.
+                if s.doc.features.len() != features {
+                    wrong.push(format!("{form} (inch: {inch}): left {} feature(s) in the design", s.doc.features.len().abs_diff(features)));
+                }
+                while s.doc.features.len() > features {
+                    run(&mut s, "edit.undo", json!({}));
+                }
+            }
+            assert_eq!(s.doc.to_json(), before, "the design is as it was");
+            assert!((volume(&s, "Box") - 1000.0).abs() < 1e-6, "the box is still a solid of 1000 mm³");
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// A surface listed twice is refused by Stitch and Thicken, naming it, and the design is left
