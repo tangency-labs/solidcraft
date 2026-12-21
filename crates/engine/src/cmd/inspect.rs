@@ -518,9 +518,9 @@ fn measure(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let total = MeasureTotal {
         open_bodies_skipped: bodies.iter().filter(|b| figures(b).is_some_and(|f| !f.closed)).count(),
-        volume_mm3: bodies.iter().filter_map(|b| b.measurement.volume()).sum(),
-        area_mm2: bodies.iter().filter_map(|b| figures(b)).map(|f| f.area_mm2).filter(|a| a.is_finite()).sum(),
-        mass_g: bodies.iter().filter_map(|b| b.mass_g).filter(|m| m.is_finite()).sum(),
+        volume_mm3: sum_from_zero(bodies.iter().filter_map(|b| b.measurement.volume())),
+        area_mm2: sum_from_zero(bodies.iter().filter_map(|b| figures(b)).map(|f| f.area_mm2).filter(|a| a.is_finite())),
+        mass_g: sum_from_zero(bodies.iter().filter_map(|b| b.mass_g).filter(|m| m.is_finite())),
         faces: bodies.iter().filter_map(|b| faces(b).0).sum(),
         edges: bodies.iter().filter_map(|b| faces(b).1).sum(),
         vertices: bodies.iter().filter_map(|b| faces(b).2).sum(),
@@ -544,6 +544,12 @@ fn measure(s: &mut Session, p: &Value) -> Result<Value> {
             param_warnings: Vec::new(),
         },
     )
+}
+
+/// The sum of `values`, which is 0 (not -0) when there are none: `Iterator::sum` starts an `f64`
+/// sum at -0.0, which a reply would print as `-0.0` for a design with nothing to add up.
+fn sum_from_zero(values: impl Iterator<Item = f64>) -> f64 {
+    values.fold(0.0, |total, v| total + v)
 }
 
 /// What `inspect.measure` says of a design whose placement walk stops before every placement
@@ -2259,6 +2265,19 @@ mod body_pattern_measure_tests {
 
     fn run(s: &mut Session, cmd: &str, p: Value) -> Value {
         s.execute(cmd, &p).unwrap()
+    }
+
+    /// A design with no bodies totals 0 for volume, area and mass, not -0: the reply shows `0.0`.
+    #[test]
+    fn inspect_measure_on_an_empty_design_totals_zero_not_negative_zero() {
+        let mut s = Session::default();
+        let reply = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(reply["body_count"], json!(0));
+        for key in ["volume_mm3", "area_mm2", "mass_g"] {
+            let total = reply["total"][key].as_f64().unwrap();
+            assert!(total == 0.0 && total.is_sign_positive(), "total.{key} is {total:?}: {reply}");
+        }
+        assert!(!reply.to_string().contains("-0.0"), "{reply}");
     }
 
     #[test]
