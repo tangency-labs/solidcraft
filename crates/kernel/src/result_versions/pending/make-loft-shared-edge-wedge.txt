@@ -1,1 +1,0 @@
-make: a loft between two sections sharing an edge on their planes' common line builds a wedge (no side on the shared edge, triangles where a corner is shared) instead of failing with status 1001 (T-156)

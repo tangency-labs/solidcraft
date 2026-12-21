@@ -1,1 +1,0 @@
-offset: B-spline basis functions and their derivatives are read in one pass on their knot span (NURBS Book A2.3) instead of once per function from its own knots: the same polynomials, values moved in the last bits (within 1e-12 of each derivative order's size) (#33420)
