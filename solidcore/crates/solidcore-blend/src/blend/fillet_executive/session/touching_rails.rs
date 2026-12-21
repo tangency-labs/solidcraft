@@ -40,11 +40,7 @@ use crate::topology::{EdgeId, FaceId};
 /// split into at the touches `at` (parameters in order, with their points): a touch within
 /// `one_point` of the last split, of the rail's start or of its end is not split at, so no
 /// piece is shorter than the stitch keeps (#35676), and one touch found twice splits once.
-fn pieces_between(
-    ends: [(f64, Point3); 2],
-    at: &[(f64, Point3)],
-    one_point: f64,
-) -> Vec<Extent1d> {
+fn pieces_between(ends: [(f64, Point3); 2], at: &[(f64, Point3)], one_point: f64) -> Vec<Extent1d> {
     let [(mut from, mut last), (end, end_point)] = ends;
     let mut pieces = Vec::new();
     for &(t, p) in at {
@@ -310,7 +306,11 @@ mod tests {
             vec![(0.0, 4.0), (4.0, 10.0)]
         );
         assert_eq!(
-            spans(&pieces_between(ends, &[at(0.1), at(4.0), at(4.15), at(7.0)], one_point)),
+            spans(&pieces_between(
+                ends,
+                &[at(0.1), at(4.0), at(4.15), at(7.0)],
+                one_point
+            )),
             vec![(0.0, 4.0), (4.0, 7.0), (7.0, 10.0)]
         );
         // a touch past the stitch's reach of the end still splits
