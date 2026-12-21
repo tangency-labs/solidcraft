@@ -1954,3 +1954,21 @@ fn a_groove_parted_through_its_middle_is_refused_as_an_inside_round() {
     let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1})).expect_err("refused").to_string();
     assert!(e.contains("is a hole or inside round") && e.contains("Groove"), "{e}");
 }
+
+/// #35612 (QA, 12-21): a slot (centres ±10, width 20) extruded 15 mm with a 3° taper, parted on
+/// YZ across its length: its round ends are half-cones with the axis across the pull, which
+/// never lean back (0° at their tangent edges with the flat walls, more away from them). The
+/// cones' bound reached past a quarter turn, so they were refused as undercuts. Now a cone's
+/// range is read from the arc of its own normals, as a cylinder's is: they aren't undercuts.
+/// (They have less than the angle at the tangent edges, so they are rounds that can't follow
+/// the drafted walls yet.)
+#[test]
+fn a_tapered_slot_s_rounded_ends_are_not_undercuts() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Slot"}));
+    run(&mut s, "sketch.slot.center_to_center", json!({"p0": [-10, 0], "p1": [10, 0], "width": 20}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Slot", "distance": 15, "taper": "-3 deg", "body_name": "B", "name": "Drafted"}));
+    let e = s.execute("solid.parting_draft", &json!({"plane": "YZ", "angle": 1})).expect_err("refused").to_string();
+    assert!(!e.contains("undercut") && e.contains("Drafted"), "{e}");
+}
