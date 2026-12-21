@@ -65,6 +65,7 @@ pub fn swept_volume(body: &Body, motion: &Motion) -> Result<Body> {
     // a face cut along a traced characteristic that the rest cannot build is refused by the
     // reason it has no closed form, as before it was traced
     swept_from_cut(&cut, &motion).map_err(|e| match (e, traced) {
+        (Error::Cancelled, _) => Error::Cancelled,
         (Error::Unsupported(why), _) if why.starts_with("swept volume") => Error::Unsupported(why),
         (_, Some(r)) => refused(r),
         (e, None) => e,
@@ -335,7 +336,10 @@ fn cut_at_traced(body: Body, motion: &Motion) -> Result<(Body, Option<Refusal>)>
     let cuts = tools(&record, motion, true)?;
     let why = cuts.why;
     // a traced cut that fails keeps the reason the face has no closed form
-    let failed = |e: Error| why.map_or(e, refused);
+    let failed = |e: Error| match e {
+        Error::Cancelled => e,
+        e => why.map_or(e, refused),
+    };
     let mut sets = Vec::new();
     for (face, curves) in &cuts.traced {
         let surface = &record.faces.get(*face).ok_or(Error::Exception)?.surface;
@@ -1519,8 +1523,10 @@ pub fn screw_cut(stock: &Body, tool: &Body, motion: &Motion) -> Result<Body> {
     // the shadow's failure is not the cut's: the whole swept volume is tried next, as it is
     // where the shadow route does not apply
     let shadow = screw_cut_by_shadow(stock, tool, motion);
-    if let Ok(Some(cut)) = shadow {
-        return Ok(cut);
+    match shadow {
+        Ok(Some(cut)) => return Ok(cut),
+        Err(Error::Cancelled) => return Err(Error::Cancelled),
+        _ => {}
     }
     let swept = match swept_volume(tool, motion) {
         Ok(swept) => swept,

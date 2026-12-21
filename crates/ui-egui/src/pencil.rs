@@ -212,10 +212,13 @@ pub(crate) fn filter(app: &mut SolveApp, ctx: &egui::Context, raw: &mut RawInput
     app.viewport.fingers.ignore_now.clear();
     app.viewport.fingers.promote_now.clear();
     if taps.lost {
-        // Their lifts won't come: no old pen touch or palm may keep its id.
+        // Their lifts won't come: no old pen touch, palm or finger may keep its id, and no finger
+        // left down may hold the mouse's presses back.
         app.viewport.fingers.pens.clear();
         app.viewport.fingers.palms.clear();
         app.viewport.fingers.promoted.clear();
+        app.viewport.fingers.contacts.clear();
+        app.viewport.fingers.holding = false;
     }
     if pencil
         && let Some(p) = finger_down
