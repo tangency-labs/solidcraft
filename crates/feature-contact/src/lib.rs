@@ -368,7 +368,16 @@ fn outline_along(body: &Body, surfaces: &[Option<FaceSurface>], n: Vec3) -> Opti
     }
     let traces = traces(body, surfaces, &plane)?;
     let bands = if across.is_empty() { Vec::new() } else { hole_bands(body, surfaces, &across, &plane)? };
-    let mut layers = Vec::new();
+    // Which side of each hole's wall the material is on is asked first where there are fewer holes than
+    // layers to read, as it was before: a boss among them then leaves the part unread at once. Where there
+    // are more it is asked after the layers.
+    let sides_first = bands.len() < levels.len();
+    if sides_first && !bands.iter().all(|b| b.material_outside(body)) {
+        return None;
+    }
+    // Each layer, the holes that pass it and the levels it is cut at for them, and no more layers than
+    // are read.
+    let (mut read, mut count) = (Vec::new(), 0);
     for pair in levels.windows(2) {
         let [lo, hi] = *pair else { continue };
         let passing: Vec<&Band> = bands.iter().filter(|b| b.lo < hi - near && b.hi > lo + near).collect();
@@ -386,16 +395,30 @@ fn outline_along(body: &Body, surfaces: &[Option<FaceSurface>], n: Vec3) -> Opti
         if layer.segs.is_empty() {
             continue;
         }
+        let cuts = if passing.is_empty() { Vec::new() } else { cut_levels(&layer, &passing, same)? };
+        count += cuts.len().saturating_sub(1).max(1);
+        if count > MAX_LEVELS {
+            return None;
+        }
+        read.push((layer, passing, cuts));
+    }
+    // Then what takes longer for a part with many holes: each hole's wall has the material outside it
+    // (where that is not yet asked), then the pieces the holes cut the layers into.
+    if read.is_empty() || !(sides_first || bands.iter().all(|b| b.material_outside(body))) {
+        return None;
+    }
+    let mut layers = Vec::new();
+    for (layer, passing, cuts) in read {
         if passing.is_empty() {
             layers.push(layer);
         } else {
-            layers.extend(holed(&layer, &passing, same)?);
+            layers.extend(holed(&layer, &passing, &cuts, same)?);
         }
     }
     let far = |x: f64, y: f64| x.abs().max(y.abs());
     let across = layers.iter().flat_map(|l| &l.segs).map(|(_, b)| far(b.min.x, b.max.x).det_hypot(far(b.min.y, b.max.y)));
     let reach = across.fold(0.0, f64::max) + levels.iter().fold(0.0, |most: f64, h| most.max(h.abs()));
-    (!layers.is_empty() && layers.len() <= MAX_LEVELS).then_some(Outline { plane, layers, reach, narrowed: Mutex::default() })
+    (!layers.is_empty()).then_some(Outline { plane, layers, reach, narrowed: Mutex::default() })
 }
 
 /// The band of a hole across a part: the levels it is between, and its strip in the plane, as wide as
@@ -406,6 +429,36 @@ struct Band {
     strip: Region2,
     /// The hole's cut, where it is known.
     exact: Option<Across>,
+    /// Its wall, asked last which side its material is on ([`Band::material_outside`]).
+    wall: Wall,
+}
+
+/// The wall of a hole across: face `face` about the axis through `on_axis` along `axis`, `point` on it.
+struct Wall {
+    face: usize,
+    point: Vec3,
+    on_axis: Vec3,
+    axis: Vec3,
+}
+
+impl Band {
+    /// Whether the material is outside the hole's wall: its normal out of the material points to the
+    /// axis. A boss or the outside of a pipe is no hole. Asked of a part only once the rest of its
+    /// outline that is quick to read is read, its layers no more than are read ([`outline_along`]):
+    /// each answer takes the kernel a time that grows with the size of the whole part, so asked of every
+    /// hole of a part with many holes it took a time that grew with the square of their count.
+    fn material_outside(&self, body: &Body) -> bool {
+        let Wall { face, point, on_axis, axis } = self.wall;
+        #[cfg(test)]
+        SIDES_ASKED.with(|c| c.set(c.get() + 1));
+        body.face_normal_at(face, point).ok().flatten().is_some_and(|out| points_to_axis(out, point, on_axis, axis, 1e-6))
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread has asked which side of a hole's wall its material is on.
+    static SIDES_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The bands of the holes whose walls are faces `across`, square to the normal of `plane`. `None`
@@ -445,17 +498,18 @@ fn hole_bands(body: &Body, surfaces: &[Option<FaceSurface>], across: &[usize], p
             (FaceSurface::Cylinder { radius, .. }, Some((from, to))) => Some(Across { level, centre, run, radius: *radius, from, to }),
             _ => None,
         };
-        out.push(Band { lo: level - reach, hi: level + reach, strip: Region2 { outer: strip, holes: Vec::new() }, exact });
+        let wall = Wall { face: *f, point: wall, on_axis, axis };
+        out.push(Band { lo: level - reach, hi: level + reach, strip: Region2 { outer: strip, holes: Vec::new() }, exact, wall });
     }
     Some(out)
 }
 
 /// Whether face `f`, on a cylinder or a cone about the axis through `on_axis` along `axis`, square to
 /// `n`, is the whole wall of a hole: its boundary two rims that each go once round the axis (a seam of
-/// its surface between them is no boundary), the material outside it. Such a face takes away what is
-/// inside it and nothing else. A slotted hole, half a hole, a rounded edge, a boss or the outside of a
-/// pipe is not one. A point of the wall, when it is, and where each rim is square to the axis, how far
-/// along it from `on_axis` the wall runs between them.
+/// its surface between them is no boundary), the material outside it ([`Band::material_outside`], asked
+/// apart). Such a face takes away what is inside it and nothing else. A slotted hole, half a hole or a
+/// rounded edge is not one. A point of the wall, when it is, and where each rim is square to the axis,
+/// how far along it from `on_axis` the wall runs between them.
 fn whole_hole(body: &Body, f: usize, on_axis: Vec3, axis: Vec3, n: Vec3) -> Option<(Vec3, Option<(f64, f64)>)> {
     const STEPS: u32 = 16;
     let loops = body.topology().face_edge_loops(f)?;
@@ -496,11 +550,9 @@ fn whole_hole(body: &Body, f: usize, on_axis: Vec3, axis: Vec3, n: Vec3) -> Opti
         return None;
     }
     let wall = *first.first()?;
-    // The normal out of the material points to the axis: the material is outside the wall.
-    let out = body.face_normal_at(f, wall).ok().flatten()?;
     let ([lo0, hi0], [lo1, hi1]) = (span_along_axis(first, on_axis, axis)?, span_along_axis(second, on_axis, axis)?);
     let along = (hi0 - lo0 <= READ && hi1 - lo1 <= READ).then(|| (lo0.min(lo1), hi0.max(hi1)));
-    points_to_axis(out, wall, on_axis, axis, 1e-6).then_some((wall, along))
+    Some((wall, along))
 }
 
 /// The middle of the widest stretch from `lo` to `hi` that none of `bands` passes, where the section
@@ -521,20 +573,23 @@ fn clear_level(lo: f64, hi: f64, bands: &[&Band]) -> Option<f64> {
     (widest.0 > READ).then_some(widest.1)
 }
 
-/// `layer`, which `bands` pass, cut at each hole's lowest and highest level. Each piece keeps the
-/// layer's section, the most there can be, and where holes pass it the least there is: that section
-/// less each hole's whole band, from side to side. As for a part's caps, `None` where two of those
-/// levels are more than `READ` apart and too near to tell apart (`same`): the end of a hole lost
-/// between them could be deeper than a touch.
-fn holed(layer: &Layer, bands: &[&Band], same: f64) -> Option<Vec<Layer>> {
+/// The levels `layer`, which `bands` pass, is cut at: its own and each hole's lowest and highest level,
+/// from the bottom up. As for a part's caps, `None` where two of them are more than `READ` apart and too
+/// near to tell apart (`same`): the end of a hole lost between them could be deeper than a touch.
+fn cut_levels(layer: &Layer, bands: &[&Band], same: f64) -> Option<Vec<f64>> {
     let near = same.min(READ);
     let inside = bands.iter().flat_map(|b| [b.lo, b.hi]).filter(|l| *l > layer.lo + near && *l < layer.hi - near);
     let mut levels: Vec<f64> = [layer.lo, layer.hi].into_iter().chain(inside).collect();
     levels.sort_by(f64::total_cmp);
     levels.dedup_by(|x, y| (*x - *y).abs() <= near);
-    if levels.windows(2).any(|w| matches!(w, [lo, hi] if hi - lo <= same)) {
-        return None;
-    }
+    (!levels.windows(2).any(|w| matches!(w, [lo, hi] if hi - lo <= same))).then_some(levels)
+}
+
+/// `layer`, which `bands` pass, cut at `levels` ([`cut_levels`]). Each piece keeps the layer's section,
+/// the most there can be, and where holes pass it the least there is: that section less each hole's
+/// whole band, from side to side.
+fn holed(layer: &Layer, bands: &[&Band], levels: &[f64], same: f64) -> Option<Vec<Layer>> {
+    let near = same.min(READ);
     let mut out = Vec::new();
     for pair in levels.windows(2) {
         let [lo, hi] = *pair else { continue };
