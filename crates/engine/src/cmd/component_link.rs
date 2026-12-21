@@ -5820,6 +5820,8 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
         let old = (old_step.clone(), old_records.clone());
         let file = resolve(own.as_deref(), &link.path);
         let before = bodies_to_rebind(s, link.feature);
+        // Before any read: a design found unchanged keeps the meshes it holds and rewrites nothing.
+        name_link_meshes(s, comp, &link, &file);
         if link.importer.is_some() {
             if let Some(error) = importer_file_refusal(s, &file) {
                 if !go_on {
@@ -6599,6 +6601,20 @@ fn add_link_meshes(s: &mut Session, comp: u64, name: &str, file: &str, meshes: V
         f.component = comp;
     }
     Ok(Some(id))
+}
+
+/// Give `link`'s Mesh Import feature in the linked component `comp` the name of the design
+/// `file` alone ([`mesh_file_name`]) when it keeps another, such as the whole path a design saved
+/// before kept. The document is touched only when the name changes (#35923).
+fn name_link_meshes(s: &mut Session, comp: u64, link: &DesignLink, file: &Path) {
+    let name = mesh_file_name(file);
+    let Some((id, _)) = link_mesh_feature(s, comp, link) else {
+        return;
+    };
+    let kept_other = s.doc.feature(id).is_some_and(|f| matches!(&f.kind, FeatureKind::MeshImport { file, .. } if *file != name));
+    if kept_other && let Some(FeatureKind::MeshImport { file: kept, .. }) = s.doc_mut().feature_mut(id).map(|f| &mut f.kind) {
+        *kept = name;
+    }
 }
 
 /// Give the linked component `comp` its design's mesh bodies `meshes`: its Mesh Import feature
@@ -10780,6 +10796,14 @@ mod tests {
         }
         save_design(&a2_sc, 14.0);
         run(&mut assembly, "component.update_links", json!({}));
+        assert_eq!(mesh_file(&assembly, comp), "a2.sc");
+
+        // The design unchanged: Update Links keeps the bodies and meshes it holds, and still the name.
+        if let Some(FeatureKind::MeshImport { file, .. }) = assembly.doc_mut().feature_mut(id).map(|f| &mut f.kind) {
+            *file = a2_sc.display().to_string();
+        }
+        let r = run(&mut assembly, "component.update_links", json!({}));
+        assert_eq!(r["updated"], json!([]), "{r}");
         assert_eq!(mesh_file(&assembly, comp), "a2.sc");
 
         // Saved and opened again, it still names the file alone, and the link still finds it.
