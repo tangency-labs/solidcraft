@@ -842,7 +842,7 @@ pub fn section_frames(
         .ok_or_else(|| frames_invalid("the support face has no surface"))?;
     let mut out = Vec::new();
     for s in walk.stations(k, opts.stations)? {
-        out.push(frame_at(k, surf, s.p, leave)?);
+        out.push(frame_at(k, surf, s.p, leave, SpanSide::Outgoing)?);
     }
     Ok(out)
 }
@@ -905,7 +905,7 @@ pub fn section_frames_outward(
         .ok_or_else(|| frames_invalid("the support face has no surface"))?;
     at.iter()
         .zip(leaves)
-        .map(|(s, w)| frame_at(k, surf, s.p, w))
+        .map(|(s, w)| frame_at(k, surf, s.p, w, SpanSide::Material))
         .collect()
 }
 
@@ -1260,6 +1260,16 @@ impl Walk {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpanSide {
+    /// Evaluate derivatives on the span `leave` enters (`section_frames`).
+    Outgoing,
+    /// Evaluate derivatives on the support face's material span opposite `leave`
+    /// (`section_frames_outward`), so an interior knot on a trimmed boundary does not
+    /// read the trimmed-away portion of the underlying surface.
+    Material,
+}
+
 /// The frame at `p` on `surf` leaving along `leave`'s part in the tangent plane
 /// ([`section_frames`]).
 fn frame_at(
@@ -1267,6 +1277,7 @@ fn frame_at(
     surf: &Surface,
     p: Point3,
     leave: Vec3,
+    span_side: SpanSide,
 ) -> Result<SectionFrame> {
     use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
     use crate::nurbs::knots::Side;
@@ -1323,9 +1334,13 @@ fn frame_at(
                 current
             }
         };
-        let outgoing = (side(du, sides.0), side(dv, sides.1));
-        if outgoing != sides {
-            sides = outgoing;
+        let probe = match span_side {
+            SpanSide::Outgoing => 1.0,
+            SpanSide::Material => -1.0,
+        };
+        let target = (side(probe * du, sides.0), side(probe * dv, sides.1));
+        if target != sides {
+            sides = target;
             continue;
         }
         let c1 = at(1, 0)? * du + at(0, 1)? * dv;
@@ -1345,9 +1360,11 @@ fn frame_at(
             bend_change,
         });
     }
-    Err(frames_invalid(
-        "no consistent outgoing span for the support frame",
-    ))
+    let msg = match span_side {
+        SpanSide::Outgoing => "no consistent outgoing span for the support frame",
+        SpanSide::Material => "no consistent material span for the support frame",
+    };
+    Err(frames_invalid(msg))
 }
 
 /// The curvature vector of a curve with derivatives `c1`, `c2`, `c3`, and its arc-length

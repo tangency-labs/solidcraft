@@ -702,3 +702,82 @@ fn closed_or_malformed_sections_are_not_turned() {
         vec![false, false]
     );
 }
+
+#[test]
+fn outward_frames_read_material_span_at_interior_knot_on_trimmed_face() {
+    use solidcore::nurbs::math::{CPoint, NOW};
+    use solidcore::nurbs::srf_basic::Surface as Net;
+
+    // C1 join at u = 0 between a flat trimmed-away span u in [-1, 0] (z = 0)
+    // and the material span u in [0, 1] (z = x^2 + x^3).
+    let rows = [
+        (-1.0, 0.0),
+        (-2.0 / 3.0, 0.0),
+        (-1.0 / 3.0, 0.0),
+        (0.0, 0.0),
+        (1.0 / 3.0, 0.0),
+        (2.0 / 3.0, 1.0 / 3.0),
+        (1.0, 2.0),
+    ]
+    .into_iter()
+    .map(|(x, z)| [-1.0, 1.0].map(|y| CPoint::new(x, y, z, NOW)).to_vec())
+    .collect();
+    let net = Net::new(
+        rows,
+        3,
+        1,
+        vec![-1.0, -1.0, -1.0, -1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        vec![-1.0, -1.0, 1.0, 1.0],
+    )
+    .unwrap();
+    let mut k = Kernel::default();
+    let (mut sheet, edge) = positive_u_sheet(&mut k, net);
+    let frames =
+        section_frames_outward(&k, &mut sheet, &[edge], Vec3::new(-1.0, 0.0, 0.0), 3).unwrap();
+    for f in &frames {
+        assert!(
+            near(f.leave, Vec3::new(-1.0, 0.0, 0.0), 1e-12),
+            "{:?}",
+            f.leave
+        );
+        assert!((f.bend.z - 2.0).abs() < 1e-9, "{:?}", f.bend);
+        assert!(
+            (f.bend_change.z - (-6.0)).abs() < 1e-9,
+            "{:?}",
+            f.bend_change
+        );
+    }
+
+    // C0 fold z = |x| trimmed to u in [0, 1].
+    let fold_rows = [-1.0_f64, 0.0, 1.0]
+        .into_iter()
+        .map(|x| {
+            [-1.0, 1.0]
+                .map(|y| CPoint::new(x, y, x.abs(), NOW))
+                .to_vec()
+        })
+        .collect();
+    let fold_net = Net::new(
+        fold_rows,
+        1,
+        1,
+        vec![-1.0, -1.0, 0.0, 1.0, 1.0],
+        vec![-1.0, -1.0, 1.0, 1.0],
+    )
+    .unwrap();
+    let (mut fold_sheet, fold_edge) = positive_u_sheet(&mut k, fold_net);
+    let fold_frames = section_frames_outward(
+        &k,
+        &mut fold_sheet,
+        &[fold_edge],
+        Vec3::new(-1.0, 0.0, 0.0),
+        3,
+    )
+    .unwrap();
+    let expected_leave = Vec3::new(-1.0, 0.0, -1.0).unitize().unwrap();
+    for f in &fold_frames {
+        assert!(near(f.leave, expected_leave, 1e-12), "{:?}", f.leave);
+        assert!(f.bend.length() < 1e-9, "{:?}", f.bend);
+        assert!(f.bend_change.length() < 1e-9, "{:?}", f.bend_change);
+    }
+}
