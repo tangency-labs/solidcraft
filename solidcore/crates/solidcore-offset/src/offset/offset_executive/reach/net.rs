@@ -2255,7 +2255,11 @@ fn row_jet_over_piece(n: &Net, p: Vec3, reach: f64) -> Result<Option<Jet>> {
     let Some((on_net, _, _)) = n.at(u, v)? else {
         return Ok(None);
     };
-    if !(length_bound(sub(at_foot.p, point(p))) <= (on_net - p).length() + n.tolerance) {
+    let (row_off, foot_off) = (
+        length_bound(sub(at_foot.p, point(p))),
+        (on_net - p).length() + n.tolerance,
+    );
+    if row_off.is_nan() || foot_off.is_nan() || row_off > foot_off {
         return Ok(None);
     }
     let m0 = speed(&at_foot);
