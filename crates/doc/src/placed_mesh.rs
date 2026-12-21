@@ -310,18 +310,23 @@ impl DisplayUnit {
     }
 
     /// Calls `f` with the units of the opposite hands made so far for the body or definition
-    /// whose cells these are ([`OppositeHand`]): they live as long as these cells' holders do. A
-    /// hand is made when a copy is first mirrored from the body, which may be after a holder took
-    /// this unit, so a holder takes them when the unit is looked at again.
-    pub(super) fn hand_units(&self, mut f: impl FnMut(DisplayUnit)) {
+    /// whose cells these are ([`OppositeHand`]), each with the cell it lives in: they live as
+    /// long as that cell does. A hand is made when a copy is first mirrored from the body, which
+    /// may be after a holder took this unit, so a holder takes them when the unit is looked at
+    /// again.
+    pub(super) fn hand_units(&self, mut f: impl FnMut(DisplayUnit, &HandCell)) {
         let cell = match self {
             DisplayUnit::Own { hand, .. } => hand,
             DisplayUnit::Placed(placed) => &placed.opposite_hand,
             DisplayUnit::Lines(_) => return,
         };
-        each_hand_unit(cell, &mut |unit| f(unit.held()));
+        each_hand_unit(cell, &mut |unit| f(unit.held(), cell));
     }
 }
+
+/// The cell a body's opposite hand is made in, shared by the body's clones and by the placements
+/// of a definition. Its address tells it apart while it lives ([`ModelBody::display_held_ids`]).
+pub(super) type HandCell = Arc<OnceLock<OppositeHand>>;
 
 /// Calls `f` with the units of the opposite hand in `cell` and of those made from it in turn: a
 /// definition's own opposite hand is that of the copies mirrored from its copies.
@@ -389,13 +394,19 @@ impl ModelBody {
     fn each_display_unit<'a>(&'a self, f: &mut impl FnMut(UnitOf<'a>)) {
         f(UnitOf::Own(self));
         f(UnitOf::Lines(&self.edge_lines));
-        let placed = [&self.mesh_placement, &self.mirrored_mesh].into_iter().flatten();
-        for p in placed.clone() {
+        for p in [&self.mesh_placement, &self.mirrored_mesh].into_iter().flatten() {
             f(UnitOf::Placed(p));
         }
-        for cell in std::iter::once(&self.opposite_hand).chain(placed.map(|p| &p.opposite_hand)) {
+        for cell in self.hand_cells() {
             each_hand_unit(cell, f);
         }
+    }
+
+    /// The cells this body's opposite hands are made in: its own, and its definition's when it is
+    /// a placed or mirrored copy.
+    fn hand_cells(&self) -> impl Iterator<Item = &HandCell> {
+        let placed = [&self.mesh_placement, &self.mirrored_mesh].into_iter().flatten();
+        std::iter::once(&self.opposite_hand).chain(placed.map(|p| &p.opposite_hand))
     }
 
     /// This body's display units ([`DisplayUnit`], [`ModelBody::each_display_unit`]).
@@ -406,6 +417,16 @@ impl ModelBody {
     /// The [`DisplayUnit::id`] of each of this body's display units, without holding them.
     pub(super) fn display_unit_ids(&self, mut out: impl FnMut(usize)) {
         self.each_display_unit(&mut |unit| out(unit.id()));
+    }
+
+    /// What a state holding this body holds for display: its units ([`ModelBody::display_unit_ids`])
+    /// and the address of each cell its opposite hands are made in ([`HandCell`]), made or not.
+    /// A hand made after the state was counted is held through its cell.
+    pub(super) fn display_held_ids(&self, mut out: impl FnMut(usize)) {
+        self.display_unit_ids(&mut out);
+        for cell in self.hand_cells() {
+            out(Arc::as_ptr(cell) as usize);
+        }
     }
 }
 

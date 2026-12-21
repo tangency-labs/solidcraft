@@ -273,7 +273,7 @@ impl HeldDisplay {
             for b in &state.bodies {
                 #[cfg(test)]
                 super::cost_tests::count(|c| c.release_display_bodies_read += 1);
-                b.display_unit_ids(|id| ids.push(id));
+                b.display_held_ids(|id| ids.push(id));
             }
             for &id in &ids {
                 let n = self.counts.entry(id).or_default();

@@ -3587,6 +3587,9 @@ struct Store<V> {
     /// The units to charge again: put, left or taken back by the design, or let go by the value
     /// that paid for them.
     dirty: std::collections::HashSet<usize>,
+    /// The units of opposite hands by the cell they are made in ([`HeldUnit::cells`]): charged
+    /// again when the cell joins or leaves the design.
+    in_cell: std::collections::HashMap<usize, Vec<usize>>,
 }
 
 #[derive(Debug)]
@@ -3610,6 +3613,21 @@ struct HeldUnit {
     holders: Vec<u64>,
     payer: Option<u64>,
     bytes: usize,
+    /// For a unit of an opposite hand, the cells it is made in ([`placed_mesh::HandCell`]): a
+    /// state that holds one of them holds the unit. Held weakly, which keeps a cell's address its
+    /// own while the unit is held without keeping the cell's hand alive.
+    cells: Vec<std::sync::Weak<OnceLock<placed_mesh::OppositeHand>>>,
+}
+
+impl HeldUnit {
+    fn new(unit: &placed_mesh::DisplayUnit) -> Self {
+        HeldUnit { unit: unit.clone(), holders: Vec::new(), payer: None, bytes: 0, cells: Vec::new() }
+    }
+
+    /// Whether the design holds the unit: `live` gives whether it holds a unit or a cell by id.
+    fn held_by(&self, id: usize, live: &impl Fn(usize) -> bool) -> bool {
+        live(id) || self.cells.iter().any(|cell| live(cell.as_ptr() as usize))
+    }
 }
 
 /// What a value is worth per byte it holds, on top of the floor: the milliseconds it took to
@@ -3629,6 +3647,7 @@ impl<V: Clone> Store<V> {
             budget,
             units: Default::default(),
             dirty: Default::default(),
+            in_cell: Default::default(),
         }
     }
 
@@ -3684,7 +3703,7 @@ impl<V: Clone> Store<V> {
             .filter(|unit| seen.insert(unit.id()))
             .map(|unit| {
                 let id = unit.id();
-                let held = self.units.entry(id).or_insert_with(|| HeldUnit { unit: unit.clone(), holders: Vec::new(), payer: None, bytes: 0 });
+                let held = self.units.entry(id).or_insert_with(|| HeldUnit::new(unit));
                 held.holders.push(key);
                 self.dirty.insert(id);
                 id
@@ -3709,7 +3728,15 @@ impl<V: Clone> Store<V> {
                 (h.payer, h.bytes) = (None, 0);
             }
             if h.holders.is_empty() {
-                held.remove();
+                for cell in held.remove().cells {
+                    let cell = cell.as_ptr() as usize;
+                    if let std::collections::hash_map::Entry::Occupied(mut units) = self.in_cell.entry(cell) {
+                        units.get_mut().retain(|u| u != id);
+                        if units.get().is_empty() {
+                            units.remove();
+                        }
+                    }
+                }
                 self.dirty.remove(id);
             } else {
                 self.dirty.insert(*id);
@@ -3719,23 +3746,32 @@ impl<V: Clone> Store<V> {
 
     /// The values holding display unit `id` hold the opposite hands made for its body since
     /// ([`placed_mesh::DisplayUnit::hand_units`]): a hand made after a value was put stays alive
-    /// with that value's bodies, and is charged to it once no other value holds it.
+    /// with that value's bodies, and is charged to it once no other value holds it and the design
+    /// holds neither it nor the cell it is made in.
     fn hold_hands(&mut self, id: usize) {
         let Some(held) = self.units.get(&id) else { return };
         let mut hands = Vec::new();
-        held.unit.hand_units(|unit| hands.push(unit));
+        held.unit.hand_units(|unit, cell| hands.push((unit, Arc::downgrade(cell))));
         if hands.is_empty() {
             return;
         }
         for key in held.holders.clone() {
-            for unit in &hands {
+            for (unit, _) in &hands {
                 let Some(e) = self.map.get_mut(&key) else { break };
-                let hand = self.units.entry(unit.id()).or_insert_with(|| HeldUnit { unit: unit.clone(), holders: Vec::new(), payer: None, bytes: 0 });
+                let hand = self.units.entry(unit.id()).or_insert_with(|| HeldUnit::new(unit));
                 if !hand.holders.contains(&key) {
                     hand.holders.push(key);
                     e.units.push(unit.id());
                     self.dirty.insert(unit.id());
                 }
+            }
+        }
+        for (unit, cell) in hands {
+            let Some(hand) = self.units.get_mut(&unit.id()) else { continue };
+            if !hand.cells.iter().any(|c| c.ptr_eq(&cell)) {
+                self.in_cell.entry(cell.as_ptr() as usize).or_default().push(unit.id());
+                hand.cells.push(cell);
+                self.dirty.insert(unit.id());
             }
         }
     }
@@ -3759,6 +3795,9 @@ impl<V: Clone> Store<V> {
             if self.units.contains_key(&id) {
                 self.dirty.insert(id);
             }
+            if let Some(units) = self.in_cell.get(&id) {
+                self.dirty.extend(units.iter().copied());
+            }
         }
         while !self.dirty.is_empty() {
             let dirty = std::mem::take(&mut self.dirty);
@@ -3770,7 +3809,7 @@ impl<V: Clone> Store<V> {
             let mut owed: std::collections::HashMap<u64, (usize, usize)> = std::collections::HashMap::new();
             for id in dirty {
                 let Some(h) = self.units.get_mut(&id) else { continue };
-                let bytes = if live(id) { 0 } else { h.unit.filled_bytes() };
+                let bytes = if h.held_by(id, &live) { 0 } else { h.unit.filled_bytes() };
                 let payer = (bytes > 0).then(|| h.payer.filter(|k| h.holders.contains(k)).or_else(|| h.holders.first().copied())).flatten();
                 if (payer, bytes) == (h.payer, h.bytes) {
                     continue;
@@ -40598,12 +40637,8 @@ mod cache_retention_tests {
         out
     }
 
-    /// A body's opposite hand is made when a copy is first mirrored from it, after the result
-    /// holding the body may already be kept. That result keeps the hand's mesh alive with the
-    /// body, so once the results holding the copy go and the body leaves the design, it pays for
-    /// that mesh too.
-    #[test]
-    fn a_result_kept_before_its_bodys_opposite_hand_pays_for_it_once_the_copies_go() {
+    /// A block in a placed part: (design, the block's feature, the part's placement).
+    fn placed_block() -> (Document, u64, u64) {
         let mut doc = Document::new("hands");
         let block = doc
             .add_feature(
@@ -40623,20 +40658,24 @@ mod cache_retention_tests {
         let part = doc.add_component(Some("Source"), 0).unwrap();
         doc.feature_mut(block).unwrap().component = part;
         let occurrence = doc.occurrences.iter().find(|o| o.component == part).unwrap().id;
-        let mut model = Model::new();
-        // What the window does: evaluate, draw the design and its placed parts, then charge.
-        let shown = |model: &mut Model, doc: &Document| {
-            model.evaluate(doc);
-            assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
-            let state = model.state();
-            let world = world_state(doc, &state).unwrap();
-            for b in state.bodies.iter().chain(world.bodies.iter()) {
-                let _ = b.mesh();
-            }
-            model.release_left();
-        };
-        // The block's result is kept, and charged, before any copy is mirrored from it.
-        shown(&mut model, &doc);
+        (doc, block, occurrence)
+    }
+
+    /// What the window does: evaluate, draw the design and its placed parts, then charge.
+    fn shown(model: &mut Model, doc: &Document) {
+        model.evaluate(doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+        let state = model.state();
+        let world = world_state(doc, &state).unwrap();
+        for b in state.bodies.iter().chain(world.bodies.iter()) {
+            let _ = b.mesh();
+        }
+        model.release_left();
+    }
+
+    /// Mirrors the block where `occurrence` shows it, so the copy is drawn from the block's
+    /// opposite hand; gives the mirror's feature.
+    fn mirror_at(doc: &mut Document, occurrence: u64) -> u64 {
         doc.add_feature(
             FeatureKind::Mirror {
                 features: Vec::new(),
@@ -40647,17 +40686,41 @@ mod cache_retention_tests {
             },
             None,
         )
-        .unwrap();
-        shown(&mut model, &doc);
-        let hand = {
-            let state = model.state();
-            let copy = state.bodies.iter().find_map(|b| b.mirrored_mesh.clone()).expect("the copy is drawn from the block's opposite hand");
-            copy.definition_id()
-        };
+        .unwrap()
+    }
+
+    /// The display unit of the block's opposite hand, once the design shows a copy mirrored from
+    /// it, checked to be meshed.
+    fn meshed_hand(model: &Model) -> usize {
+        let state = model.state();
+        let copy = state.bodies.iter().find_map(|b| b.mirrored_mesh.clone()).expect("the copy is drawn from the block's opposite hand");
+        let hand = copy.definition_id();
         assert!(
-            units_of(&model.state().bodies[0]).iter().any(|u| u.id() == hand && u.filled_bytes() > 0),
+            units_of(&state.bodies[0]).iter().any(|u| u.id() == hand && u.filled_bytes() > 0),
             "drawing the copy meshed the block's opposite hand"
         );
+        hand
+    }
+
+    /// The bytes each store (whole results, changes) charges for display unit `id`.
+    fn charged_for(model: &Model, id: usize) -> [usize; 2] {
+        let c = model.cache.lock().unwrap();
+        [c.states.units.get(&id), c.changes.units.get(&id)].map(|u| u.map_or(0, |u| u.bytes))
+    }
+
+    /// A body's opposite hand is made when a copy is first mirrored from it, after the result
+    /// holding the body may already be kept. That result keeps the hand's mesh alive with the
+    /// body, so once the results holding the copy go and the body leaves the design, it pays for
+    /// that mesh too.
+    #[test]
+    fn a_result_kept_before_its_bodys_opposite_hand_pays_for_it_once_the_copies_go() {
+        let (mut doc, block, occurrence) = placed_block();
+        let mut model = Model::new();
+        // The block's result is kept, and charged, before any copy is mirrored from it.
+        shown(&mut model, &doc);
+        mirror_at(&mut doc, occurrence);
+        shown(&mut model, &doc);
+        let hand = meshed_hand(&model);
         // A new size moves the design off the block and its hand.
         let FeatureKind::Box { length, .. } = &mut doc.feature_mut(block).unwrap().kind else { panic!("box") };
         *length = "35".into();
@@ -40698,6 +40761,35 @@ mod cache_retention_tests {
         let c = model.cache.lock().unwrap();
         assert_eq!(c.states.map.values().map(|e| e.bytes).sum::<usize>(), c.states.bytes);
         assert_eq!(c.changes.map.values().map(|e| e.bytes).sum::<usize>(), c.changes.bytes);
+    }
+
+    /// The design holds a body's opposite hand while it holds the body, even through a state it
+    /// counted before the hand was made: once the mirrored copy leaves the design, the block's
+    /// state still holds the hand's mesh, so the cache is not charged for it (dropping its
+    /// results would not free it). Once the block leaves the design too, the mesh is charged.
+    #[test]
+    fn the_design_holds_the_opposite_hand_of_a_body_it_counted_before_the_hand_was_made() {
+        let (mut doc, block, occurrence) = placed_block();
+        let mut model = Model::new();
+        shown(&mut model, &doc);
+        let mirror = mirror_at(&mut doc, occurrence);
+        shown(&mut model, &doc);
+        let hand = meshed_hand(&model);
+        // Taking the mirror away leaves the design on the block's state, counted before the hand.
+        doc.delete_feature(mirror).unwrap();
+        shown(&mut model, &doc);
+        assert!(
+            model.results.iter().any(|r| r.state.display_units().iter().any(|u| u.id() == hand && u.filled_bytes() > 0)),
+            "the design holds the hand's mesh through the block"
+        );
+        assert_eq!(charged_for(&model, hand), [0, 0], "the design holds the hand: the cache is not charged for it");
+        // A new size moves the design off the block: the hand's mesh is the cache's now.
+        let FeatureKind::Box { length, .. } = &mut doc.feature_mut(block).unwrap().kind else { panic!("box") };
+        *length = "35".into();
+        shown(&mut model, &doc);
+        assert!(charged_for(&model, hand)[0] > 0, "the whole results holding the block pay for its hand");
+        let uncharged = uncharged_units(&model);
+        assert!(uncharged.is_empty(), "meshes kept alive by the cache alone and charged to none: {uncharged:?}");
     }
 }
 
