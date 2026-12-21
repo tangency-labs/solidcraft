@@ -87,7 +87,7 @@ fn declared_plugin_panel_uses_the_shared_host_and_renders_in_both_themes() {
             let declarations = Declarations { ui_version: UI_VERSION, panels: vec![declaration], workspaces: Vec::new() };
             let entries: Vec<_> =
                 ["post", "select", "edit"].into_iter().map(|name| json!({"name":name,"effect":"read","input_schema":{"type":"object"}})).collect();
-            let manifest = json!({"id":"machining","name":"Machining","version":"1","capabilities":["commands@0.2","ui@0.1"],"runtime":{
+            let manifest = json!({"id":"machining","name":"Machining","version":"1","capabilities":["commands@0.2","ui@0.4"],"runtime":{
                 "module":"plugin.wasm","commands":["inspect.measure"],"entries":entries,
                 "limits":{"fuel":1000000,"memory_mib":2,"deadline_ms":5000},"ui":declarations
             }});

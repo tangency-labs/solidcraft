@@ -463,10 +463,10 @@ fn panel_artwork_reloads_clear_stale_images_and_readiness_repaints() {
 
 #[test]
 fn package_panel_picture_above_layout_limit_loads_and_missing_picture_shows_alt() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.lane/panel-picture-regression");
+    let dir = std::env::temp_dir().join(format!("solidcraft-panel-picture-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let manifest = json!({"id":"sample", "name":"Sample", "version":"1", "capabilities":["commands@0.2","ui@0.4"],
-        "runtime":{"module":"plugin.wasm", "entries":["make"], "commands":["app.make"], "ui":{
+        "runtime":{"module":"plugin.wasm", "entries":["make"], "commands":["inspect.measure"], "ui":{
             "ui_version":4, "panels":[{"id":"main", "title":"Guide", "zones":["right"], "layout":{"root":0,"nodes":[
                 {"widget":{"controls":{"root":{"control":"image","id":"picture","file":"step.png","alt":"The next step"}}}}
             ]}}], "workspaces":[]}}});
@@ -509,4 +509,5 @@ fn package_panel_picture_above_layout_limit_loads_and_missing_picture_shows_alt(
         }
     }
     assert!(output.shapes.iter().any(|shape| has_alt(&shape.shape)));
+    let _ = std::fs::remove_dir_all(dir);
 }
