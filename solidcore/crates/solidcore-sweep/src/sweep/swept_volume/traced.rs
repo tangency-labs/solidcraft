@@ -23,11 +23,11 @@
 //! bounded by the corners' gradients' spread, doubled), a concave bound whose least over the cell
 //! is at a corner, and the largest of the four leasts must be above zero. A cell that cannot be shown so is
 //! quartered, as is a spline's cell holding more than one of its knots, to [`DEPTH`] times. A
-//! cell still not shown whose border `g` changes sign on between its corners holds part of a
-//! characteristic that comes in from outside (a traced curve bowing in across one side between
-//! two grid nodes, which the fit follows, as it is refined against the characteristic itself);
-//! one whose border it does not change sign on (a closed loop smaller than a grid cell) refuses
-//! the trace. The bound is estimated from the corners, not certified by intervals.
+//! cell still not shown is let be only where a traced curve bows into it: `g` changes sign on its
+//! border between its corners, and only on sides shared with a cell a curve is traced through
+//! (the fit follows the bow, as it is refined against the characteristic itself). Any other (a
+//! closed loop smaller than a grid cell, inside one or lying across the side between two that
+//! no curve is traced through) refuses the trace. The bound is estimated from the corners, not certified by intervals.
 //!
 //! What is not traced: a surface whose normal vanishes over a cell (a pole), and a second
 //! characteristic inside a cell the grid already finds one in.
@@ -77,6 +77,14 @@ struct Traceable<'a> {
     domain: [[f64; 2]; 2],
     /// A spline's distinct knots along u and along v (none for another surface).
     knots: [Vec<f64>; 2],
+}
+
+/// Where the characteristic meets a cell's border ([`Traceable::crossed_on_border`]): its sides
+/// and its corners, both round it from its low corner, along u first.
+#[derive(Default)]
+struct Border {
+    sides: [bool; 4],
+    corners: [bool; 4],
 }
 
 /// `g`'s value and its gradient in the parameters, at a corner of a cell.
@@ -168,39 +176,44 @@ impl Traceable<'_> {
         Some((g0, [du, dv]))
     }
 
-    /// Whether `g` changes sign along the border of the cell `lo` to `hi` between its corners
-    /// (looked at [`BORDER_SAMPLES`] even steps along each side): a characteristic that comes
-    /// into the cell from outside, a traced curve bowing in across one side, not a closed loop
-    /// inside it, or `g` within rounding of zero on the border (the characteristic passing
-    /// through a grid node). A point with no `g` on the border counts as no change.
-    fn crossed_on_border(&self, lo: [f64; 2], hi: [f64; 2]) -> bool {
+    /// Where `g` changes sign along the border of the cell `lo` to `hi`, looked at
+    /// [`BORDER_SAMPLES`] even steps along each side: the sides (from `lo` along u, then round)
+    /// it changes sign on between their ends, and the corners (the same way round) it is within
+    /// rounding of zero at, where its sign says nothing. `None` where the border has a point
+    /// with no `g`.
+    fn crossed_on_border(&self, lo: [f64; 2], hi: [f64; 2]) -> Option<Border> {
         let [lu, lv] = lo;
         let [hu, hv] = hi;
         let ring = [lo, [hu, lv], hi, [lu, hv], lo];
-        let mut last: Option<bool> = None;
-        for w in ring.windows(2) {
+        let mut out = Border::default();
+        let marks = out.sides.iter_mut().zip(out.corners.iter_mut());
+        for (w, (side, corner)) in ring.windows(2).zip(marks) {
             let (Some(&[au, av]), Some(&[bu, bv])) = (w.first(), w.get(1)) else {
                 continue;
             };
-            for k in 0..BORDER_SAMPLES {
+            // the sign at the last point of the side that has one
+            let mut last: Option<bool> = None;
+            for k in 0..=BORDER_SAMPLES {
                 #[allow(clippy::cast_precision_loss)] // a small fixed count
                 let f = k as f64 / BORDER_SAMPLES as f64;
-                let Some(g) = self.g([au + (bu - au) * f, av + (bv - av) * f]) else {
-                    return false;
-                };
-                // the characteristic through a point of the border (a grid node it passes
-                // through, its sign there rounding)
+                let g = self.g([au + (bu - au) * f, av + (bv - av) * f])?;
                 if g.abs() <= ON_BORDER {
-                    return true;
+                    // the next side marks its own first corner
+                    if k == 0 {
+                        *corner = true;
+                    } else if k < BORDER_SAMPLES {
+                        *side = true;
+                    }
+                    continue;
                 }
                 let now = g > 0.0;
                 if last.is_some_and(|was| was != now) {
-                    return true;
+                    *side = true;
                 }
                 last = Some(now);
             }
         }
-        false
+        Some(out)
     }
 
     /// Whether `g` keeps one sign over the cell `lo` to `hi`, from its value and gradient at the
@@ -367,6 +380,47 @@ fn chains(t: &Traceable<'_>) -> Option<Vec<Vec<[f64; 2]>>> {
         }
         Some(key)
     };
+    // whether a curve is traced through a cell: its corners differ in sign (no cell at -1)
+    let traced = |i: Option<usize>, j: Option<usize>| -> bool {
+        let (Some(i), Some(j)) = (i, j) else {
+            return false;
+        };
+        let signs =
+            [at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)].map(|g| g.map(|g| g > 0.0));
+        let [Some(a), Some(b), Some(c), Some(d)] = signs else {
+            return false;
+        };
+        a != b || a != c || a != d
+    };
+    // whether every crossing of the border of a cell with no corner sign change is a traced
+    // curve's: it changes sign only on sides shared with a cell one is traced through (where
+    // that curve bows in), and is zero only at corners such a cell has. A closed loop lying
+    // across the side between two untraced cells is neither's to bow in from.
+    let bowed_in = |i: usize, j: usize, border: &Border| -> bool {
+        let (before_i, before_j) = (i.checked_sub(1), j.checked_sub(1));
+        let beside = [
+            (Some(i), before_j),
+            (Some(i + 1), Some(j)),
+            (Some(i), Some(j + 1)),
+            (before_i, Some(j)),
+        ];
+        let sides = border
+            .sides
+            .iter()
+            .zip(beside)
+            .all(|(crossed, (a, b))| !crossed || traced(a, b));
+        // the four cells round the grid node at each corner
+        let nodes = [(i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1)];
+        let corners = border.corners.iter().zip(nodes).all(|(zero, (a, b))| {
+            let round = [a.checked_sub(1), Some(a)];
+            !zero
+                || round
+                    .iter()
+                    .any(|&a| traced(a, b.checked_sub(1)) || traced(a, Some(b)))
+        });
+        let any = border.sides.iter().chain(&border.corners).any(|x| *x);
+        any && sides && corners
+    };
     // each cell's segments, as pairs of crossing keys
     let mut links: std::collections::BTreeMap<Key, Vec<Key>> = std::collections::BTreeMap::new();
     for i in 0..n {
@@ -419,7 +473,7 @@ fn chains(t: &Traceable<'_>) -> Option<Vec<Vec<[f64; 2]>>> {
                         }
                         _ => false,
                     };
-                    if !shown && !t.crossed_on_border(lo, hi) {
+                    if !shown && !bowed_in(i, j, &t.crossed_on_border(lo, hi)?) {
                         return None;
                     }
                     vec![]
@@ -1143,49 +1197,55 @@ mod tests {
         );
         assert!(res <= 4.0 * tol, "residual {res}");
     }
-    /// A flat unit square z = 0 as a cubic spline, its knots crowded about `c` (spans of `w`),
+    /// A flat unit square z = 0 as a cubic spline, its knots crowded about `c` along u and v (spans of `w`),
     /// with the control point there (in u and in v) raised by `height`: a bump four spans wide.
-    fn bumped(c: f64, w: f64, height: f64) -> Surface {
-        let knots = vec![
-            0.0,
-            0.0,
-            0.0,
-            0.0,
-            c - 3.0 * w,
-            c - 2.0 * w,
-            c - w,
-            c,
-            c + w,
-            c + 2.0 * w,
-            c + 3.0 * w,
-            1.0,
-            1.0,
-            1.0,
-            1.0,
-        ];
-        let greville: Vec<f64> = (0..11)
-            .map(|k| (knots[k + 1] + knots[k + 2] + knots[k + 3]) / 3.0)
-            .collect();
+    fn bumped(c: [f64; 2], w: f64, height: f64) -> Surface {
+        let knots = c.map(|c| {
+            vec![
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                c - 3.0 * w,
+                c - 2.0 * w,
+                c - w,
+                c,
+                c + w,
+                c + 2.0 * w,
+                c + 3.0 * w,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+            ]
+        });
+        let greville = [0, 1].map(|d| -> Vec<f64> {
+            let knots = &knots[d];
+            (0..11)
+                .map(|k| (knots[k + 1] + knots[k + 2] + knots[k + 3]) / 3.0)
+                .collect()
+        });
         let points = (0..11)
             .map(|i| {
                 (0..11)
                     .map(|j| {
                         let z = if i == 5 && j == 5 { height } else { 0.0 };
-                        [greville[i], greville[j], z]
+                        [greville[0][i], greville[1][j], z]
                     })
                     .collect()
             })
             .collect();
         Surface::Spline {
-            u_knots: knots.clone(),
-            v_knots: knots,
+            u_knots: knots[0].clone(),
+            v_knots: knots[1].clone(),
             points,
         }
     }
 
     /// A bump narrower than one grid cell (its four spans 0.008 wide inside the cell from 48/96
     /// to 49/96) on a flat square slid aslant: on its flanks the slide runs along the surface, a
-    /// closed characteristic no grid node sees. The trace refuses (it would otherwise leave the
+    /// closed characteristic no grid node sees, also where it lies across the line between two
+    /// cells. The trace refuses (it would otherwise leave the
     /// face whole, as one side); the flat square alone, with the same crowded knots, traces to
     /// nothing and is not refused.
     #[test]
@@ -1201,14 +1261,22 @@ mod tests {
             bulge: 1.0,
         };
         let tol = tolerance(reach);
-        let c = 48.5 / 96.0;
-        let flat = traced(&bumped(c, 0.002, 0.0), &slide, reach, tol, None).unwrap();
-        assert!(flat.curves.is_empty(), "{}", flat.curves.len());
-        let bump = traced(&bumped(c, 0.002, 0.002), &slide, reach, tol, None);
-        assert!(
-            matches!(bump, Err(Refusal::SurfaceKind)),
-            "{:?}",
-            bump.map(|t| t.curves.len())
-        );
+        // inside the cell, across the grid line between two cells along u, and along v; the
+        // slopes the bump reaches run past the slide's from just over it to well over
+        let (mid, line) = (48.5 / 96.0, 48.0 / 96.0);
+        for c in [[mid, mid], [line, mid], [mid, line]] {
+            for w in [0.0008, 0.0015, 0.002] {
+                let flat = traced(&bumped(c, w, 0.0), &slide, reach, tol, None).unwrap();
+                assert!(flat.curves.is_empty(), "{}", flat.curves.len());
+                for rise in [0.5, 1.0, 2.0] {
+                    let bump = traced(&bumped(c, w, rise * w), &slide, reach, tol, None);
+                    assert!(
+                        matches!(bump, Err(Refusal::SurfaceKind)),
+                        "{c:?} {w} {rise}: {:?}",
+                        bump.map(|t| t.curves.len())
+                    );
+                }
+            }
+        }
     }
 }
