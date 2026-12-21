@@ -170,10 +170,13 @@ drawing.close                     a drawing: its tests in crates/engine/src/cmd/
 drawing.create                    a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.delete                    a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.dimension.add             a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
+drawing.dimension.attach          a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.dimension.edit            a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.dimension.from_model      a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.dimension.inspect         a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.dimension.repair          a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
+drawing.dimension.snaps           a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
+drawing.dimension_spacing.set     a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.export                    a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.fill.delete               a drawing fill: crates/engine/src/cmd/drawing_tests.rs
 drawing.fill.edit                 a drawing fill: crates/engine/src/cmd/drawing_tests.rs
@@ -305,6 +308,7 @@ form.blend.export                  Forms interchange: blender_surface_export_eva
 form.blend.import                  Forms interchange: blender_import_stages_independent_forms_and_export_retains_saved_source_and_world_frame in crates/engine/src/cmd/forms_prototype.rs
 form.edit                          Forms editing: hierarchical_face_drag_keeps_one_undo_step_and_reopens_from_design in crates/engine/src/cmd/forms_prototype.rs
 form.edit_face                     Forms Edit Face: form_mode_keeps_the_edit_face_through_a_whole_cage_scale_and_its_undo in crates/engine/src/cmd/edit_face_tests.rs
+form.extrude                       Forms construction: form_extrude_of_a_sketch_rectangle_finishes_to_its_prism_follows_the_sketch_and_reopens in crates/engine/src/cmd/forms_prototype/extrude.rs
 form.pipe                          Forms construction: pipe_path_preview_saved_recompute_sculpt_freeze_and_regeneration_are_undoable in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.close              Forms editing and history in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.commit             Forms finishing: matched_open_tools_cap_for_join_and_cut_and_reopen_without_changing_the_source_cage in crates/engine/src/cmd/forms_prototype.rs

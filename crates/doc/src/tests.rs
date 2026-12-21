@@ -336,7 +336,7 @@ mod weld_tests {
             assert!(butt.validate().is_err());
         }
         let mut fillet = settings.clone();
-        fillet.picks.insert("backing".into(), vec![face]);
+        fillet.picks.insert("backing".into(), vec![face.clone()]);
         fillet.root = "backing_permanent".into();
         assert!(fillet.validate().is_err());
         for typ in crate::weld::TYPES {
@@ -344,6 +344,13 @@ mod weld_tests {
             settings.weld_type = (*typ).into();
             for key in crate::weld::SIZE_KEYS {
                 settings.size = [((*key).into(), 1.)].into_iter().collect();
+                settings.picks.remove("line");
+                // a spot's count and inset are for a row along an edge (W48), with its other size
+                if *typ == "spot" && matches!(*key, "n" | "o") {
+                    let edge = crate::weld::WeldPick { edge: Some([0., -8., 60.]), face: None, ..face.clone() };
+                    settings.picks.insert("line".into(), vec![edge]);
+                    settings.size.insert(if *key == "n" { "o" } else { "e" }.into(), 2.);
+                }
                 if *typ == "butt" {
                     settings.penetration = if *key == "s" { "partial" } else { "full" }.into();
                     // t is a floating groove's thickness: on a butt weld with a path only
