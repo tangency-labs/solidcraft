@@ -11,8 +11,10 @@ use solidcraft_viewport::{Camera, Rgb, Scene, SceneLine, StandardView};
 use solidcraft_viewport_gpu::GpuError;
 use solidcraft_viewport_gpu::capture::Capturer;
 
-/// Pictures drawn with one sample per pixel: with 4× multisampling a thin line covers some
-/// samples wherever it falls, which hides the fault.
+const POSITIONS: usize = 40;
+
+/// Disable multisampling so it cannot hide gaps in thin lines. Each scene sets its own
+/// supersampling factor because the capture default depends on the adapter.
 fn capturer() -> Option<&'static Capturer> {
     static SINGLE: std::sync::OnceLock<solidcraft_viewport_gpu::Result<Capturer>> = std::sync::OnceLock::new();
     match SINGLE.get_or_init(|| Capturer::headless_single_sample(solidcraft_gpu::env::policy().unwrap_or_else(|e| panic!("{e}")))).as_ref() {
@@ -28,14 +30,16 @@ fn capturer() -> Option<&'static Capturer> {
     }
 }
 
-/// Lines `width` px wide across a front view, each drawn alone at its own height so it falls at
-/// its own fraction of a pixel (0.23 mm apart, about 1.15 px at 5 px per mm); returns the ones
-/// that left no pixel.
-fn missing(c: &Capturer, width: f64) -> Vec<usize> {
-    const N: usize = 40;
+/// Draw each horizontal line alone, 0.23 mm apart to vary its subpixel position.
+/// Return the positions where the line left no visible red stroke.
+fn missing(c: &Capturer, width: f64, supersample: u32) -> Vec<usize> {
+    // At 2× the filter can split a stroke across two rows. White keeps the background
+    // gradient's blue tint out of the single-pixel red contrast check.
+    const WHITE: Rgb = Rgb(255, 255, 255);
+    let background = (supersample == 2).then_some((WHITE, WHITE));
     let mut cam = Camera { distance: 62.5, fov: 0.0, ..Default::default() };
     cam.set_view(StandardView::Front);
-    (0..N)
+    (0..POSITIONS)
         .filter(|&i| {
             let z = -4.0 + i as f64 * 0.23;
             let line = SceneLine {
@@ -46,18 +50,28 @@ fn missing(c: &Capturer, width: f64) -> Vec<usize> {
                 on_top: true,
                 motion_slot: 0,
             };
-            let scene = Scene { lines: vec![line], radius: 30.0, ..Default::default() };
-            let img = c.rgba(&scene, &cam, 200, 200).unwrap();
+            let scene = Scene { lines: vec![line], radius: 30.0, background, supersample: Some(supersample), ..Default::default() };
+            let (img, stats) = c.rgba_with_stats(&scene, &cam, 200, 200).unwrap();
+            assert_eq!(stats.supersampled, supersample == 2, "requested {supersample}× supersampling");
             !img.as_chunks::<4>().0.iter().any(|p| p[0] > 60 && p[0] > p[1].saturating_add(40) && p[0] > p[2].saturating_add(40))
         })
         .collect()
 }
 
-#[test]
-fn lines_thinner_than_a_pixel_are_drawn_wherever_they_fall() {
+fn check_lines(supersample: u32) {
     let Some(c) = capturer() else { return };
     for width in [0.4, 0.7, 1.0, 1.5] {
-        let gone = missing(c, width);
-        assert!(gone.is_empty(), "{width} px lines: {} of 40 left no pixel ({gone:?})", gone.len());
+        let gone = missing(c, width, supersample);
+        assert!(gone.is_empty(), "{width} px lines at {supersample}×: {} of {POSITIONS} missing ({gone:?})", gone.len());
     }
+}
+
+#[test]
+fn lines_thinner_than_a_pixel_are_drawn_wherever_they_fall() {
+    check_lines(1);
+}
+
+#[test]
+fn lines_thinner_than_a_pixel_survive_supersampling() {
+    check_lines(2);
 }
