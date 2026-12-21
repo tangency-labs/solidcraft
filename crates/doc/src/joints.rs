@@ -2503,6 +2503,11 @@ pub struct Solution {
     /// the loop may close all the way, so a drive reports the budget rather than a stop.
     #[serde(skip)]
     pub loop_work_ran_out: bool,
+    /// Component-pattern copies placed by an explicit joint (reached via the joint spanning tree
+    /// rather than inherited from their seed). Post-solve pattern reconciliation preserves these
+    /// transforms so explicit joints keep precedence over pattern placement.
+    #[serde(skip)]
+    pub jointed_copies: BTreeSet<u64>,
 }
 
 impl Solution {
@@ -4292,13 +4297,14 @@ pub fn solve_holding_with_analysis(doc: &Document, st: &ModelState, held: &Held,
 fn solve_as_given(doc: &Document, asm: &Assembly, st: &ModelState, held: &Held, analysis: Analysis, start: Start) -> Solution {
     let mut sol = Solution::default();
     // The rigid groups' joints, after the design's own.
-    let held_contents = doc.rigid_group_joints();
+    let held_contents = doc.held_joints(st);
     // Two occurrences that several joints lock together solve as one rigid joint ([`rigid_pairs`]).
     let collapsed = rigid_pairs::collapse(doc, asm, st, held, &held_contents);
     let asm = collapsed.as_ref().map_or(asm, |c| &c.assembly);
     let mut vals = joint_values(asm);
-    let Built { mut tree, placed, closing, dof, afloat, driven_placed } = build(doc, asm, st, &held_contents, &vals, &mut sol, start);
-    let laid = Laid { held_contents: &held_contents, closing: &closing, afloat: &afloat, driven_placed: &driven_placed };
+    let Built { mut tree, placed, closing, dof, afloat, driven_placed, jointed_copies } = build(doc, asm, st, &held_contents, &vals, &mut sol, start);
+    let laid =
+        Laid { held_contents: &held_contents, closing: &closing, afloat: &afloat, driven_placed: &driven_placed, jointed_copies: &jointed_copies };
     let mut sol = solve_built(doc, asm, &laid, held, analysis, &mut tree, placed, dof, &mut vals, sol);
     if let Some(collapsed) = &collapsed {
         collapsed.fold(&mut sol, analysis);
@@ -4314,6 +4320,8 @@ struct Laid<'l> {
     closing: &'l [u64],
     afloat: &'l BTreeSet<u64>,
     driven_placed: &'l [(u64, u64)],
+    /// The component-pattern copies an explicit joint places.
+    jointed_copies: &'l BTreeSet<u64>,
 }
 
 /// The solve once the joint graph is laid out ([`build`]): the loops closed from `vals`, the
@@ -4332,7 +4340,8 @@ fn solve_built(
     vals: &mut Values,
     mut sol: Solution,
 ) -> Solution {
-    let Laid { held_contents, closing, afloat, driven_placed } = *laid;
+    let Laid { held_contents, closing, afloat, driven_placed, jointed_copies } = *laid;
+    let mut jointed_copies = jointed_copies.clone();
     let mut stuck = BTreeSet::new();
     if !closing.is_empty() {
         (sol.values, stuck, sol.loop_work_ran_out) = close_loops(tree, closing, asm, held, vals);
@@ -4463,6 +4472,7 @@ fn solve_built(
         placed.iter().filter(|(_, m)| !crate::is_placement(m) && !crate::is_composed_placement(m, deepest())).map(|(occ, _)| *occ).collect();
     for occ in bad {
         placed.remove(&occ);
+        jointed_copies.remove(&occ);
         for j in asm.joints.iter().chain(held_contents).filter(|j| !j.suppressed && (j.a.occurrence == occ || j.b.occurrence == occ)) {
             sol.errors.push((j.id, j.name.clone(), format!("{}{occ} outside a rigid placement within 1e9 mm", placed::WOULD_PLACE)));
         }
@@ -4470,6 +4480,7 @@ fn solve_built(
     sol.world = placed;
     sol.dof = dof;
     sol.ungrounded = afloat.clone();
+    sol.jointed_copies = jointed_copies;
     sol
 }
 
@@ -4488,6 +4499,8 @@ pub struct Prepared<'a> {
     tree: Tree<'a>,
     closing: Vec<u64>,
     afloat: BTreeSet<u64>,
+    /// The component-pattern copies an explicit joint places.
+    jointed_copies: BTreeSet<u64>,
     /// What laying out found: the joints left out and why, and what is fixed.
     found: Solution,
     /// How many occurrences the layout placed.
@@ -4523,8 +4536,9 @@ impl<'a> Prepared<'a> {
             return None;
         }
         let mut found = Solution::default();
-        let Built { tree, placed, closing, afloat, driven_placed, .. } = build(doc, asm, st, held_contents, &vals, &mut found, Start::default());
-        driven_placed.is_empty().then_some(Prepared { doc, held_contents, places: placed.len(), tree, closing, afloat, found })
+        let Built { tree, placed, closing, afloat, driven_placed, jointed_copies, .. } =
+            build(doc, asm, st, held_contents, &vals, &mut found, Start::default());
+        driven_placed.is_empty().then_some(Prepared { doc, held_contents, places: placed.len(), tree, closing, afloat, jointed_copies, found })
     }
 
     /// The placement solve of the design with `stored` as the values those joints store (any
@@ -4544,7 +4558,13 @@ impl<'a> Prepared<'a> {
             return None;
         }
         let sol = Solution { errors: self.found.errors.clone(), fixed: self.found.fixed.clone(), ..Solution::default() };
-        let laid = Laid { held_contents: self.held_contents, closing: &self.closing, afloat: &self.afloat, driven_placed: &[] };
+        let laid = Laid {
+            held_contents: self.held_contents,
+            closing: &self.closing,
+            afloat: &self.afloat,
+            driven_placed: &[],
+            jointed_copies: &self.jointed_copies,
+        };
         Some(solve_built(doc, asm, &laid, held, Analysis::Placement, &mut self.tree, placed, BTreeMap::new(), &mut vals, sol))
     }
 }
@@ -4560,6 +4580,7 @@ struct Built<'a> {
     dof: BTreeMap<u64, usize>,
     afloat: BTreeSet<u64>,
     driven_placed: Vec<(u64, u64)>,
+    jointed_copies: BTreeSet<u64>,
 }
 
 /// Reusable index of `Document::occurrences` by occurrence id and first occurrence per component,
@@ -5029,7 +5050,8 @@ fn build<'a>(
             sol.errors.push((j.id, j.name.clone(), "nothing fixed or held reaches its parts, so the joint places neither".into()));
         }
     }
-    Built { tree, placed, closing, dof, afloat, driven_placed }
+    let jointed_copies: BTreeSet<u64> = doc.pattern_occurrence_seeds().keys().copied().filter(|copy| tree.parent.contains_key(copy)).collect();
+    Built { tree, placed, closing, dof, afloat, driven_placed, jointed_copies }
 }
 
 /// Where a solution is written: the design itself, or a copy of a design that is shared, made
@@ -5191,6 +5213,9 @@ mod rigid_groups;
 pub use rigid_groups::RigidGroup;
 #[path = "joints_rigid_pairs.rs"]
 mod rigid_pairs;
+#[path = "joints_welded.rs"]
+mod welded;
+pub use welded::{WeldTouches, weld_joint_name};
 
 #[cfg(test)]
 #[path = "joints_params_tests.rs"]
