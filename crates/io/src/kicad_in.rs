@@ -70,7 +70,7 @@ const CURVE_TOLERANCE: f64 = 0.02;
 const MAX_CURVE_SEGMENTS: usize = 4_096;
 /// Copper foil thickness (1 oz) in millimetres.
 const COPPER_THICKNESS: f64 = 0.035;
-/// The copper plated on the wall of a via's hole (mm), for its barrel. KiCad's board file states
+/// The copper plated on the wall of a via's or a pad's hole (mm), for its barrel. KiCad's board file states
 /// no plating thickness (its stackup has none), so this is the usual 25 µm of a finished board.
 const PLATING_THICKNESS: f64 = 0.025;
 /// How far (mm) the flat copper overlay floats above (or below) the board's own surface: far
@@ -4173,6 +4173,9 @@ fn copper_meshes(board: &KicadBoard, thickness: f64, mode: KicadCopper, warnings
     // The barrels of the vias through the board, apart from the faces' copper: a barrel meets its
     // rings only along a circle, which one body cannot do and stay manifold.
     let mut barrels = Plate::default();
+    // The barrels of the plated pad holes, a body of their own for the same reason, and because
+    // no mask covers them: they take the pads' finish, where the vias' keep the foil's colour.
+    let mut pad_barrels = Plate::default();
     let inner_skipped = std::cell::Cell::new(false);
     let heights = |layer: CopperLayer| -> (f64, f64) {
         match layer {
@@ -4270,6 +4273,22 @@ fn copper_meshes(board: &KicadBoard, thickness: f64, mode: KicadCopper, warnings
         if on_back {
             let (plate, z0) = if via.tented[1] { (&mut back, under) } else { (&mut back_pads, under - PAD_PROUD) };
             add(plate, &|p| p.add_ring(center, radius, hole, z0, under_top));
+        }
+    }
+    // Modelled copper also lines every plated pad hole that is drilled, as it does a via's: a hole
+    // the import leaves out has no drill by now (see `keep_holes`), and an unplated one has no
+    // copper on its wall. A hole that reaches the board's edge or a cutout (a castellated pad) is
+    // open on one side, where a whole tube would hang out of the board: it has no barrel.
+    if mode == KicadCopper::Mesh {
+        for footprint in &board.footprints {
+            let transform = footprint_world(footprint);
+            for drill in footprint.pads.iter().filter_map(|pad| pad_drill(&transform, pad)).filter(|drill| drill.plated) {
+                if reaches_an_outline(&board.outlines, &drill) {
+                    continue;
+                }
+                let Some(region) = barrel_region(&drill) else { continue };
+                add(&mut pad_barrels, &|p| p.add_region(&region, 0.0, thickness));
+            }
         }
     }
     for zone in &board.zones {
@@ -4399,6 +4418,9 @@ fn copper_meshes(board: &KicadBoard, thickness: f64, mode: KicadCopper, warnings
     // Inner copper and the barrels have no solder mask over them: they keep the foil's own colour.
     if !barrels.is_empty() {
         out.push((barrels, "Copper vias".to_string(), COPPER_COLOR));
+    }
+    if !pad_barrels.is_empty() {
+        out.push((pad_barrels, "Copper pad barrels".to_string(), finish_color(board.copper_finish.as_deref())));
     }
     for (n, plate) in inner {
         if !plate.is_empty() {
@@ -4625,6 +4647,28 @@ fn via_region(center: [f64; 2], radius: f64, hole: f64) -> Option<Region2> {
     let outer = Loop2::circle(center, radius);
     let holes = if hole.is_finite() && hole > 1e-9 && hole < radius { vec![Loop2::circle(center, hole).reversed()] } else { Vec::new() };
     Some(Region2 { outer, holes })
+}
+
+/// The barrel of a plated hole in the board frame: the drill's own outline (a circle, or a stadium
+/// for a slot) around the opening the plating leaves, the same shape one wall in on every side.
+/// None for a drill that cannot be read, or one no wider than twice the wall, which the plating
+/// would fill.
+fn barrel_region(drill: &KicadDrill) -> Option<Region2> {
+    let size = [drill.size[0].abs(), drill.size[1].abs()];
+    let walls = 2.0 * PLATING_THICKNESS;
+    let readable = drill.center.iter().chain(&size).all(|value| value.is_finite()) && drill.angle.is_finite();
+    if !readable || size[0].min(size[1]) <= walls + 1e-6 || size[0].max(size[1]) > MAX_NUMBER {
+        return None;
+    }
+    let center = Vec2::new(drill.center[0], drill.center[1]);
+    let outline = |size: [f64; 2]| {
+        if (size[0] - size[1]).abs() <= 1e-6 {
+            Loop2::circle_from(center, size[0] * 0.5, 0.0)
+        } else {
+            slot_loop(center, size[0], size[1], drill.angle)
+        }
+    };
+    Some(Region2 { outer: outline(size), holes: vec![outline([size[0] - walls, size[1] - walls]).reversed()] })
 }
 
 /// The outline of a pad's drill in the footprint frame (a circle, or a slot for an oblong drill).

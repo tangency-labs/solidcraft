@@ -1859,6 +1859,139 @@ fn a_through_via_has_its_plated_barrel() {
     assert!((volume - want).abs() < want * 0.01, "{volume} vs {want}");
 }
 
+/// Every point of the pad barrels' body (all its pieces), empty when there is none.
+fn pad_barrel_points(imported: &KicadImport) -> Vec<[f64; 3]> {
+    let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = &imported.feature.kind else { panic!("expected a mesh import") };
+    meshes
+        .iter()
+        .filter(|mesh| mesh.name == "Copper pad barrels" || mesh.name.starts_with("Copper pad barrels ("))
+        .flat_map(|mesh| mesh.positions.as_chunks::<3>().0.iter().copied())
+        .collect()
+}
+
+/// The least and greatest of one coordinate of `points`.
+fn span(points: &[[f64; 3]], axis: usize) -> (f64, f64) {
+    points.iter().fold((f64::MAX, f64::MIN), |(low, high), point| (low.min(point[axis]), high.max(point[axis])))
+}
+
+fn import_copper(source: &str, holes: KicadHoles, copper: KicadCopper) -> KicadImport {
+    let options = KicadOptions { holes, copper, components: false, silkscreen: false, ..Default::default() };
+    let mut load = |_: &str| Err("not used".to_string());
+    read_kicad(source.as_bytes(), "barrels.kicad_pcb", &options, &mut load).unwrap()
+}
+
+#[test]
+fn a_plated_pad_hole_has_its_barrel() {
+    let source = r#"(kicad_pcb (general (thickness 1.6))
+      (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+      (footprint "Connector:Pin" (layer "F.Cu") (at 10 5)
+        (pad "1" thru_hole circle (at 0 0) (size 2 2) (drill 1) (layers "*.Cu" "*.Mask"))))"#;
+    let imported = import_copper(source, KicadHoles::Pads, KicadCopper::Mesh);
+    let points = pad_barrel_points(&imported);
+    assert!(!points.is_empty(), "the pad's hole has a barrel");
+    // From the back face of the substrate to the front one.
+    let (z0, z1) = span(&points, 2);
+    assert!(z0.abs() < 1e-9 && (z1 - 1.6).abs() < 1e-9, "Z {z0} to {z1}");
+    // A tube about the hole's centre (KiCad's Y is down): outside the 1 mm drill's radius, 0.5,
+    // inside one 0.025 mm wall less, 0.475.
+    let (near, far) = points.iter().fold((f64::MAX, f64::MIN), |(near, far), p| {
+        let d = (p[0] - 10.0).det_hypot(p[1] + 5.0);
+        (near.min(d), far.max(d))
+    });
+    assert!((far - 0.5).abs() < 1e-6 && (near - 0.475).abs() < 1e-6, "radii {near} to {far}");
+    // π(0.5² − 0.475²)·1.6 = 0.039π mm³.
+    let volume = layer_area(&imported, "Copper pad barrels", 1.0);
+    let want = std::f64::consts::PI * (0.5 * 0.5 - 0.475 * 0.475) * 1.6;
+    assert!((volume - want).abs() < want * 0.01, "{volume} vs {want}");
+    // The via barrels' body is the vias' own: a board with no via has none.
+    assert!(layer_area(&imported, "Copper vias", 1.0) == 0.0);
+}
+
+/// A slot's barrel is a stadium tube. The pad of `a_slot_on_a_turned_footprint_lies_along_its_pad`:
+/// its 2 × 0.8 mm slot stands up the board.
+#[test]
+fn a_plated_slot_has_a_stadium_barrel() {
+    let source = r#"(kicad_pcb (general (thickness 1.6)) (gr_rect (start -20 -20) (end 20 20) (layer "Edge.Cuts"))
+      (footprint "S" (layer "F.Cu") (at 0 0 90)
+        (pad "1" thru_hole oval (at 0 0 90) (size 3 1.5) (drill oval 2 0.8) (layers "*.Cu" "*.Mask"))))"#;
+    let imported = import_copper(source, KicadHoles::Pads, KicadCopper::Mesh);
+    let points = pad_barrel_points(&imported);
+    assert!(!points.is_empty(), "the slot has a barrel");
+    let ((x0, x1), (y0, y1), (z0, z1)) = (span(&points, 0), span(&points, 1), span(&points, 2));
+    // The barrel's outside is the slot itself, 0.8 wide and 2 tall about the origin.
+    assert!((x0 + 0.4).abs() < 1e-3 && (x1 - 0.4).abs() < 1e-3 && (y0 + 1.0).abs() < 1e-3 && (y1 - 1.0).abs() < 1e-3, "{x0}..{x1} × {y0}..{y1}");
+    assert!(z0.abs() < 1e-9 && (z1 - 1.6).abs() < 1e-9, "Z {z0} to {z1}");
+    // Its opening is the slot one wall in: no copper nearer the slot's axis (x = 0, between the
+    // end centres at y = ±0.6) than 0.4 − 0.025 = 0.375. The round ends are drawn as chords, whose
+    // corners are on the arc.
+    let near = points.iter().map(|p| p[0].det_hypot((p[1].abs() - 0.6).max(0.0))).fold(f64::MAX, f64::min);
+    assert!((near - 0.375).abs() < 1e-6, "the opening's half width: {near}");
+    // The stadium ring's area: the two round ends make one ring, π(0.4² − 0.375²), and the two
+    // straight walls are 1.2 long and 0.025 thick. Over the board's 1.6 mm.
+    let want = (std::f64::consts::PI * (0.4 * 0.4 - 0.375 * 0.375) + 2.0 * 1.2 * 0.025) * 1.6;
+    let volume = layer_area(&imported, "Copper pad barrels", 1.0);
+    assert!((volume - want).abs() < want * 0.01, "{volume} vs {want}");
+}
+
+/// Of `HOLES`, only the pin and the mounting hole's pad have a barrel: the via's is the vias' own
+/// body, the peg's hole is unplated, and the castellated pin's is open at the board's edge.
+#[test]
+fn only_drilled_plated_pad_holes_have_a_barrel() {
+    let all = import_copper(HOLES, KicadHoles::All, KicadCopper::Mesh);
+    let points = pad_barrel_points(&all);
+    // The pin at x = 10 (drill 1) and the mounting hole at x = 22 (drill 3.2), both on y = −5.
+    let ((x0, x1), (y0, y1)) = (span(&points, 0), span(&points, 1));
+    assert!((x0 - 9.5).abs() < 5e-3 && (x1 - 23.6).abs() < 1e-6, "X {x0} to {x1}");
+    // A circle is drawn as chords from its point on +X, so its other sides may fall just short.
+    assert!((y0 + 6.6).abs() < 5e-3 && (y1 + 3.4).abs() < 5e-3, "Y {y0} to {y1}");
+    // Nothing about the unplated peg at x = 15, drill 1.5.
+    assert!(!points.iter().any(|p| (p[0] - 15.0).abs() < 1.0), "the unplated hole has no barrel");
+    let ring = |r: f64| std::f64::consts::PI * (r * r - (r - 0.025) * (r - 0.025)) * 1.6;
+    let (volume, want) = (layer_area(&all, "Copper pad barrels", 1.0), ring(0.5) + ring(1.6));
+    assert!((volume - want).abs() < want * 0.01, "{volume} vs {want}");
+    // Only the holes that are drilled: with the mounting holes alone the pin is whole copper, and
+    // with no holes there is nothing to line (the castellated one, always cut, has no barrel).
+    let mounting = import_copper(HOLES, KicadHoles::Mounting, KicadCopper::Mesh);
+    let (x0, x1) = span(&pad_barrel_points(&mounting), 0);
+    assert!((x0 - 20.4).abs() < 5e-3 && (x1 - 23.6).abs() < 1e-6, "X {x0} to {x1}");
+    assert!(pad_barrel_points(&import_copper(HOLES, KicadHoles::None, KicadCopper::Mesh)).is_empty());
+}
+
+#[test]
+fn overlay_copper_has_no_pad_barrels() {
+    assert!(!pad_barrel_points(&import_copper(HOLES, KicadHoles::All, KicadCopper::Mesh)).is_empty(), "modelled copper has them");
+    let overlay = import_copper(HOLES, KicadHoles::All, KicadCopper::Overlay);
+    assert!(pad_barrel_points(&overlay).is_empty(), "an overlay has no barrel");
+}
+
+/// A drill no wider than two walls (0.05 mm) would be solid copper: it has no barrel, and neither
+/// has one whose numbers cannot be read. Nothing panics.
+#[test]
+fn a_drill_too_small_for_its_plating_has_no_barrel() {
+    let source = r#"(kicad_pcb (general (thickness 1.6))
+      (gr_rect (start 0 0) (end 30 10) (layer "Edge.Cuts"))
+      (footprint "Connector:Pin" (layer "F.Cu") (at 5 5)
+        (pad "1" thru_hole circle (at 0 0) (size 2 2) (drill 1) (layers "*.Cu" "*.Mask")))
+      (footprint "Connector:Hair" (layer "F.Cu") (at 15 5)
+        (pad "1" thru_hole circle (at 0 0) (size 1 1) (drill 0.05) (layers "*.Cu" "*.Mask")))
+      (footprint "Connector:Sliver" (layer "F.Cu") (at 25 5)
+        (pad "1" thru_hole oval (at 0 0) (size 3 1) (drill oval 2 0.04) (layers "*.Cu" "*.Mask"))))"#;
+    let imported = import_copper(source, KicadHoles::All, KicadCopper::Mesh);
+    // Only the 1 mm pin at x = 5.
+    let (x0, x1) = span(&pad_barrel_points(&imported), 0);
+    assert!((x0 - 4.5).abs() < 5e-3 && (x1 - 5.5).abs() < 1e-6, "X {x0} to {x1}");
+    let drill = |size: [f64; 2]| KicadDrill { center: [0.0, 0.0], size, angle: 0.0, plated: true };
+    assert!(barrel_region(&drill([1.0, 1.0])).is_some_and(|region| region.holes.len() == 1));
+    assert!(barrel_region(&drill([2.0, 0.8])).is_some_and(|region| region.holes.len() == 1));
+    for size in [[0.05, 0.05], [0.04, 2.0], [2.0, 0.05], [0.0, 0.0], [0.0, 1.0], [f64::NAN, 1.0], [1.0, f64::INFINITY], [1e300, 1e300]] {
+        assert!(barrel_region(&drill(size)).is_none(), "{size:?}");
+    }
+    // Negative sizes read as their magnitude, as the hole cut through the board does.
+    assert!(barrel_region(&drill([-1.0, -1.0])).is_some());
+    assert!(barrel_region(&KicadDrill { center: [f64::NAN, 0.0], ..drill([1.0, 1.0]) }).is_none());
+    assert!(barrel_region(&KicadDrill { angle: f64::NAN, ..drill([2.0, 0.8]) }).is_none());
+}
+
 /// The copper of one layer as area, over every piece of it: copper that touches itself at a single
 /// point has to be more than one body to stay manifold.
 fn layer_area(imported: &KicadImport, layer: &str, thickness: f64) -> f64 {
