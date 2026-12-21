@@ -1157,7 +1157,7 @@ impl RuntimeManifest {
             if !names.insert(&entry.name) {
                 return Err(invalid("runtime.entries", format!("entry {shown} is declared more than once")));
             }
-            if entry.title.as_ref().is_some_and(|text| !plain(text, 80)) {
+            if entry.title.as_ref().is_some_and(|text| !plain(text, 80) || !text.chars().any(visible)) {
                 return Err(invalid(format!("runtime.entries.{}.title", entry.name), "requires 1..80 printable characters"));
             }
             if entry.description.as_ref().is_some_and(|text| text.chars().count() > 240 || text.chars().any(char::is_control)) {
@@ -1564,6 +1564,18 @@ fn valid_command_name(id: &str) -> bool {
 }
 fn plain(value: &str, max: usize) -> bool {
     !value.trim().is_empty() && value.chars().count() <= max && !value.chars().any(char::is_control)
+}
+/// A character that draws something: not white space and not an invisible format character (zero
+/// widths, joiners, direction marks, the soft hyphen, the byte-order mark), so a title made only of
+/// those still counts as empty and the review falls back to the entry's id.
+fn visible(c: char) -> bool {
+    !c.is_whitespace()
+        && !matches!(
+            c,
+            '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}' | '\u{180B}'..='\u{180F}'
+                | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{3164}' | '\u{FE00}'..='\u{FE0F}'
+                | '\u{FEFF}' | '\u{FFA0}' | '\u{FFF0}'..='\u{FFF8}'
+        )
 }
 
 /// A plugin that keeps data in designs asks for `storage@0.1` and says its data's format number;

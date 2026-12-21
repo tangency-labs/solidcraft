@@ -2849,6 +2849,13 @@ fn entry_review_metadata_is_optional_bounded_and_round_trips() {
     assert_eq!(entry.description.as_deref(), Some("Summary"));
     value["runtime"]["entries"][0]["title"] = json!("   ");
     assert!(parse(&value).is_err());
+    // Only invisible characters: the review would show a blank label instead of the id.
+    for invisible in ["\u{200B}", "\u{200D}\u{FEFF}", "\u{00AD}\u{2060}", "\u{3164}"] {
+        value["runtime"]["entries"][0]["title"] = json!(invisible);
+        assert!(parse(&value).is_err(), "{invisible:?} has no visible text");
+    }
+    value["runtime"]["entries"][0]["title"] = json!("\u{200B}Make");
+    assert!(parse(&value).is_ok(), "an invisible character beside visible text is kept");
     let schema = schemars::schema_for!(Manifest).to_value();
     let declared = &schema["$defs"]["DeclaredEntry"]["properties"];
     assert!(declared.get("title").is_some());
