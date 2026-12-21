@@ -65,6 +65,11 @@ struct ExecutionLimits {
 fn link_host_query<H: PluginHost + 'static>(linker: &mut Linker<State<H>>, granted: &[String]) -> wasmtime::Result<()> {
     if granted.iter().any(|capability| capability.starts_with("host@")) {
         host_bindings::HostQuery::add_to_linker::<_, wasmtime::component::HasSelf<_>>(linker, |s| s)?;
+        linker.instance("craft:host/grants@0.1.0")?.func_wrap("get", |mut context: wasmtime::StoreContextMut<'_, State<H>>, (): ()| {
+            context.data_mut().check().map_err(|_| wasmtime::Error::msg("plugin grants query refused"))?;
+            let value = context.data_mut().host.own_grants().map_err(|e| wasmtime::Error::msg(e.to_string()))?;
+            Ok((serde_json::to_string(&value)?,))
+        })?;
         linker.instance("craft:host/limits@0.1.0")?.func_wrap("get", |mut context: wasmtime::StoreContextMut<'_, State<H>>, (): ()| {
             context.data_mut().check().map_err(|_| wasmtime::Error::msg("plugin limits query refused"))?;
             let limits = &context.data().execution_limits;

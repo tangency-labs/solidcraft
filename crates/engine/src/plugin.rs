@@ -79,6 +79,8 @@ pub struct Grants {
 /// The consent and per-user settings half of [`AppState`], behind a box.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct UserState {
+    /// Sanitised grants for the authenticated running plugin, never persisted.
+    pub own_grants: Option<Value>,
     /// One UI request's consent, never serialised or persisted. Consumed before entering a guest.
     pub dialog_folders: Option<folders::DialogFolders>,
     /// Trusted interactive open only; never populated from command parameters.
@@ -580,7 +582,7 @@ fn resolve_grant_paths(params: &Value, grants: &[(&str, &Path)]) -> std::io::Res
 pub fn command_group(id: &str) -> Option<&'static str> {
     // Whether the run is a preview, and the plugin's own last failure: they read nothing past
     // the plugin itself.
-    if id == "plugin.preview" || id == "plugin.last_failure" {
+    if id == "plugin.preview" || id == "plugin.last_failure" || id == "plugin.own_grants" {
         return None;
     }
     // Closing a design blanks the host session and drops its path, like `doc.new`.
@@ -705,6 +707,23 @@ pub fn revoke(s: &mut Session, id: &str) -> Result<bool> {
     Ok(revoked)
 }
 
+/// Path-free view of the permissions approved for this package.
+fn own_grants(manifest: &Manifest, grants: &Grants) -> Value {
+    let permissions = manifest.runtime.as_ref().map(|runtime| &runtime.permissions);
+    let command_groups: Vec<_> = permissions.map(|p| p.command_groups.intersection(&grants.command_groups).cloned().collect()).unwrap_or_default();
+    let folders: Vec<_> = grants.folders.iter().map(|folder| json!({"name": folder.name, "read": folder.read, "write": folder.write})).collect();
+    json!({"clock": permissions.is_some_and(|p| p.clock), "command_groups": command_groups,
+        "folders": folders, "capabilities": manifest.granted_capabilities()})
+}
+
+/// Bind observations to the callee, independently of the host's execution authority.
+#[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn initialise_grant_view(scratch: &mut Session, session: &Session, manifest: &Manifest) {
+    let grants = session.plugin_state.grants.get(&manifest.id).cloned().unwrap_or_default();
+    scratch.plugin_state.ui_caller = Some(manifest.id.clone());
+    scratch.plugin_state.user.own_grants = Some(own_grants(manifest, &grants));
+}
+
 /// The most files and folders one plugin folder holds; install and removal both stop there.
 pub(super) const MAX_FILES: usize = 1024;
 
@@ -793,6 +812,7 @@ fn update_dialog_with_schema(
         // The hook reads the plugin's own data the way its entry does: `storage.get {}` is its own
         // (#22038). It runs as a read entry, so a write is still refused.
         let mut scratch = session.scratch();
+        initialise_grant_view(&mut scratch, session, &package.manifest);
         scratch.plugin_state.user.user_storage_caller =
             package.manifest.granted_capabilities().iter().any(|c| c.starts_with("user-storage@")).then(|| package.manifest.id.clone());
         scratch.plugin_state.storage_caller = storage_caller(&package.manifest, rt);
@@ -890,6 +910,8 @@ pub fn run_workspace_hook(
     let requested_limits = package.requested_limits.clone();
     let result = (|| {
         let mut scratch = session.scratch();
+        #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
+        initialise_grant_view(&mut scratch, session, &package.manifest);
         scratch.plugin_state.refresh_stored();
         if scratch.disabled_plugins.contains(&package.manifest.id) {
             return Err(error("plugin is disabled"));
@@ -1032,17 +1054,22 @@ fn run_package(
         // What this call may reach: the groups both the manifest asks for and the user granted,
         // and for `file` commands the granted folders the manifest may both read and write.
         let mut grants = session.plugin_state.grants.get(&package.manifest.id).cloned().unwrap_or_default();
+
         if read_only {
             // After the last grant-store refresh, so nothing can restore write access.
             for folder in &mut grants.folders {
                 folder.write = false;
             }
         }
-        let groups: BTreeSet<String> = rt.permissions.command_groups.intersection(&grants.command_groups).cloned().collect();
+        let groups: BTreeSet<String> = if session.plugin_state.listener_design.is_some() {
+            BTreeSet::new()
+        } else {
+            rt.permissions.command_groups.intersection(&grants.command_groups).cloned().collect()
+        };
         let mut scratch = session.scratch();
+        initialise_grant_view(&mut scratch, session, &package.manifest);
         panels::register_package(&mut scratch, &package)?;
         scratch.plugin_state.workspace_hook = read_only;
-        scratch.plugin_state.ui_caller = Some(package.manifest.id.clone());
         scratch.plugin_state.file_grants = grants.folders;
         scratch.plugin_state.user.user_storage_caller =
             package.manifest.granted_capabilities().iter().any(|c| c.starts_with("user-storage@")).then(|| package.manifest.id.clone());
@@ -1238,6 +1265,15 @@ fn command_error(command: &str, error: EngineError, refused_path: bool) -> HostE
 /// `timeline.roll_to` moves only that private session's marker.
 pub const EVALUATE_COMMANDS: &[&str] = &["document.inspect", "inspect.measure", "model.edges", "model.faces", "timeline.roll_to"];
 impl PluginHost for SolidCraftHost {
+    fn own_grants(&mut self) -> craft_plugin::Result<Value> {
+        self.session
+            .plugin_state
+            .ui_caller
+            .as_ref()
+            .and(self.session.plugin_state.user.own_grants.clone())
+            .ok_or_else(|| HostError::PermissionDenied { permission: "grant query requires a running plugin".into() })
+    }
+
     fn importer_stage(&mut self, plugin: &str, preparing: bool) {
         solidcraft_doc::progress::importer_stage(Some((plugin, preparing)));
     }
@@ -1388,6 +1424,7 @@ impl PluginHost for SolidCraftHost {
         let before = s.doc.clone();
         // Even implicit font and linked-design reads have no authority from a command grant.
         let ui_caller = s.plugin_state.ui_caller.clone();
+        let own_grants = s.plugin_state.user.own_grants.clone();
         let link_scope = scope.clone();
         let refused_paths = solidcraft_io::vfs::refused_paths();
         let reply = solidcraft_io::vfs::scoped(Some(scope), || {
@@ -1397,6 +1434,7 @@ impl PluginHost for SolidCraftHost {
         // Replacing the design clears ambient callers. This component still owns its
         // active transaction and may populate its panels for the newly opened design.
         s.plugin_state.ui_caller = ui_caller;
+        s.plugin_state.user.own_grants = own_grants;
         let refused_path = solidcraft_io::vfs::refused_paths() != refused_paths;
         if reply.is_err() {
             // A failed command restores the session as it was once its edit started. A sketch

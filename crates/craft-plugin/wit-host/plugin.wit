@@ -25,3 +25,9 @@ interface limits {
     }
     get: func() -> execution-limits;
 }
+
+// Read-only, scoped to the calling plugin. No folder paths or other plugins' grants.
+interface grants {
+    // JSON: clock, command_groups, folders [{name, read, write}], capabilities.
+    get: func() -> string;
+}

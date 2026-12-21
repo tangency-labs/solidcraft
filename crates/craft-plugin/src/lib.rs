@@ -407,6 +407,11 @@ impl FileGrant {
 /// An importer with user storage leaves its transaction pending after conversion; the app
 /// commits only when it accepts the validated design, or discards it on failure.
 pub trait PluginHost {
+    /// Path-free permissions of the authenticated caller. Existing hosts may refuse.
+    fn own_grants(&mut self) -> Result<Value> {
+        Err(HostError::PermissionDenied { permission: "grant query is unavailable".into() })
+    }
+
     /// Host-side notification of importer preparation and conversion. Not a guest capability.
     fn importer_stage(&mut self, _plugin: &str, _preparing: bool) {}
 
