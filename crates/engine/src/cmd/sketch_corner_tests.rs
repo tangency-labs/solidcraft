@@ -1957,7 +1957,7 @@ fn fillet_and_chamfer_at_a_circular_pattern_corner_keep_the_pattern() {
     let fillet = run(&mut s, "sketch.fillet", json!({"points":[copy_corner],"radius":"4"}));
     // The original's corner, chamfered.
     let original_corner = at(&s, 26.5, 173.5);
-    run(&mut s, "sketch.chamfer.equal_distance", json!({"points":[original_corner],"distance":"3"}));
+    run(&mut s, "sketch.chamfer.equal_distance", json!({"points":[original_corner],"distance":3}));
     let check = |sketch: &solidcraft_sketch::Sketch, copies: usize| {
         assert_eq!(sketch.patterns.len(), 1, "the pattern is kept");
         assert_eq!(sketch.patterns[0].instances.len(), copies - 1);
@@ -1979,4 +1979,55 @@ fn fillet_and_chamfer_at_a_circular_pattern_corner_keep_the_pattern() {
     assert!(sk(&s).curve_index(fillet["curves"][0].as_str().unwrap()).is_some());
     let reopened = solidcraft_doc::format::read(&s.doc.to_json()).unwrap();
     check(reopened.sketch(s.active_sketch.unwrap()).unwrap(), 5);
+}
+
+/// A fillet at a pattern copy's line-arc corner trims the copied arc to the fillet's tangent
+/// point. The pattern keeps the copy (#34813), and its upkeep before each solve must not move
+/// the copied arc's end back to the virtual sharp corner the seed's arc end maps to.
+#[test]
+fn fillet_at_a_pattern_copy_line_arc_corner_keeps_the_trimmed_arc() {
+    let mut s = new_sketch();
+    let l = curves(&run(&mut s, "sketch.line", json!({"points": [[0, 20], [0, 10]]})))[0].clone();
+    let a = curves(&run(&mut s, "sketch.arc.three_point", json!({"start": format!("{l}.end"), "end": [10, 0], "through": [7.0710678, 7.0710678]})))
+        [0]
+    .clone();
+    run(&mut s, "sketch.pattern.circular", json!({"entities": [l, a], "center": [100, 100], "count": 4}));
+    // The copy turned half a turn about (100, 100) has its corner at (200, 190).
+    let corner: Vec<_> = sk(&s).points.iter().filter(|p| p.pos.dist(Vec2::new(200.0, 190.0)) < 1e-6).map(|p| p.id.clone()).collect();
+    assert_eq!(corner.len(), 1, "{corner:?}");
+    let fillet = run(&mut s, "sketch.fillet", json!({"points": [corner[0]], "radius": 2}));
+    let fillet = sk(&s).curve_index(fillet["curves"][0].as_str().unwrap()).unwrap();
+    assert!(solved(&s));
+    let sketch = sk(&s);
+    assert_eq!(sketch.patterns.len(), 1, "the pattern is kept");
+    let Some(CurveKind::Arc { a: fa, b: fb, .. }) = sketch.curves.get(fillet).map(|c| c.kind.clone()) else { panic!("fillet arc") };
+    // Each fillet end is shared with exactly one other curve: the trimmed line and the trimmed arc.
+    for end in [fa, fb] {
+        let users = sketch.curves.iter().enumerate().filter(|(i, c)| *i != fillet && c.kind.point_ids().contains(&end)).count();
+        assert_eq!(users, 1, "fillet end {end} is joined to one curve");
+    }
+    assert!((sketch.radius(fillet).unwrap() - 2.0).abs() < 1e-6);
+}
+
+/// A pattern copy whose corner was filleted, retired by a smaller Quantity, takes its fillet arc
+/// with it: the arc's ends are its own, not the copy's recorded points, and must not be left
+/// behind as loose geometry (#34813).
+#[test]
+fn a_retired_pattern_copy_takes_its_fillet_with_it() {
+    let mut s = new_sketch();
+    run(&mut s, "parameters.add", json!({"name":"N","expression":"4","unit":""}));
+    run(&mut s, "sketch.line", json!({"points":[[0,173.5],[26.5,173.5],[26.5,200]],"ids":["la","lb"]}));
+    run(&mut s, "sketch.pattern.circular", json!({"entities":["la","lb"],"center":[100,100],"count":"N"}));
+    let corner: Vec<_> = sk(&s).points.iter().filter(|p| p.pos.dist(Vec2::new(173.5, 26.5)) < 1e-6).map(|p| p.id.clone()).collect();
+    assert_eq!(corner.len(), 1, "{corner:?}");
+    let fillet = run(&mut s, "sketch.fillet", json!({"points":[corner[0]],"radius":"4"}));
+    let fillet = fillet["curves"][0].as_str().unwrap().to_string();
+    // With two copies the half-turn slot is the first copy's; the filleted third slot retires.
+    run(&mut s, "parameters.change", json!({"name":"N","expression":"2"}));
+    let sketch = sk(&s);
+    assert_eq!(sketch.patterns.len(), 1, "the pattern is kept");
+    assert_eq!(sketch.patterns[0].instances.len(), 1);
+    assert!(sketch.curve_index(&fillet).is_none(), "the retired copy's fillet is removed");
+    assert_eq!(sketch.curves.len(), 4, "the original and one copy, two lines each");
+    assert!(solved(&s));
 }

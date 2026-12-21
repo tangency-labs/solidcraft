@@ -348,9 +348,29 @@ impl Sketch {
         // Remove retired instances first: all following indices are resolved by stable id.
         for instance in existing.iter().filter(|instance| !slots.iter().any(|(index, _, _)| *index == instance.index)) {
             let curves: Vec<_> = instance.curves.iter().filter_map(|id| self.curve_index(id)).collect();
+            // A fillet or chamfer at the copy's corner gave its curves ends of their own, not in
+            // the recorded points (#34813). Those ends go with the copy, and so does the round
+            // or bevel joined to them. Ends the originals or other copies use stay.
+            let kept: std::collections::HashSet<usize> = old
+                .entities
+                .iter()
+                .chain(old.instances.iter().filter(|other| other.index != instance.index).flat_map(|other| &other.curves))
+                .chain(self.patterns.iter().flat_map(|p| p.entities.iter().chain(p.instances.iter().flat_map(|i| &i.curves))))
+                .filter_map(|id| self.curve_index(id))
+                .filter_map(|i| self.curves.get(i))
+                .flat_map(|c| c.kind.point_ids())
+                .collect();
+            let local: Vec<String> = curves
+                .iter()
+                .filter_map(|i| self.curves.get(*i))
+                .flat_map(|c| c.kind.point_ids())
+                .filter(|p| !kept.contains(p))
+                .filter_map(|p| self.points.get(p).map(|p| p.id.clone()))
+                .collect();
             self.constraints.retain(|c| !instance.constraints.contains(&c.id));
             self.remove_curves(&curves);
-            let points: Vec<_> = instance.points.iter().filter_map(|(_, id)| self.resolve_point(id)).collect();
+            let mut points: Vec<_> = local.iter().filter_map(|id| self.resolve_point(id)).collect();
+            points.extend(instance.points.iter().filter_map(|(_, id)| self.resolve_point(id)));
             self.remove_points(&points);
         }
         if let SketchPatternKind::Rectangular { direction, direction2, .. } = &kind {
@@ -606,7 +626,16 @@ impl Sketch {
                                 .and_then(|p| instance.points.iter().find(|(id, _)| *id == p.id))
                                 .and_then(|(_, id)| points.get(id.as_str()).copied())
                         };
-                        if let (Some(c), Some(a), Some(b), Some(copy)) = (mapped(c), mapped(a), mapped(b), *copy)
+                        // A fillet or chamfer at the copy's corner trimmed its arc to an end of
+                        // its own (#34813): that end is the copy's, not the seed's to restore.
+                        let own_end = copy.and_then(|i| self.curves.get(i)).is_some_and(|curve| match curve.kind {
+                            CurveKind::Arc { a, b, .. } => {
+                                [a, b].into_iter().any(|p| self.points.get(p).is_none_or(|p| !instance.points.iter().any(|(_, id)| *id == p.id)))
+                            }
+                            _ => false,
+                        });
+                        if !own_end
+                            && let (Some(c), Some(a), Some(b), Some(copy)) = (mapped(c), mapped(a), mapped(b), *copy)
                             && let Some(curve) = self.curves.get_mut(copy)
                         {
                             curve.kind = CurveKind::Arc { c, a, b };
