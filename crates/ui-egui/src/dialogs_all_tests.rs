@@ -640,7 +640,7 @@ fn move_and_hole_recall_rebuild_the_inputs_of_the_remembered_mode() {
     remember(&mut h.app, &rotate);
     let recalled = Dialog::for_command(&h.app, "solid.move").unwrap();
     let labels: Vec<&str> = recalled.inputs.iter().map(|i| i.label).collect();
-    assert!(labels.contains(&"Axis") && !labels.contains(&"Pivot"), "{labels:?}");
+    assert_eq!(labels, ["Selection", "Axis", "Pivot"], "Rotate's own inputs: its Pivot is the optional one");
 
     let mut hole = Dialog::for_command(&h.app, "solid.hole").unwrap();
     if let Kind::Hole { opts, .. } = &mut hole.kind {
@@ -3452,6 +3452,23 @@ fn transform_face_accepts_a_curved_display_pick_and_disables_ok_for_invalid_fiel
     }
 }
 
+/// #33734: a face of a mesh body in the Transform Face dialog gets a message that names the body
+/// and Convert Mesh, not one that asks for another point.
+#[test]
+fn transform_face_on_a_mesh_body_names_convert_mesh() {
+    let mut h = crate::preselect_tests::mesh_conversion_harness();
+    h.app.start("solid.transform_face");
+    h.frames(3);
+    let point = Vec3::new(5.0, 10.0, 30.0);
+    let d = h.app.dialog.as_mut().unwrap();
+    d.pick(&h.app.session, Sel::Face { body: "Mesh".into(), index: 0, point });
+    h.frames(3);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs[0].items.len(), 1, "the dialog takes the mesh face that was clicked");
+    assert_eq!(apply_commands(&h.app, d).unwrap_err(), "Mesh is a mesh body. Use Convert Mesh to make it a solid first.");
+    assert_eq!(scenario::count_of("dialog:ok:enabled"), Some(0.0));
+}
+
 #[test]
 fn draft_rejects_faces_from_different_bodies() {
     let h = Harness::new();
@@ -3691,6 +3708,7 @@ fn picked_geometry_list_resolves_only_visible_labels() {
                 expanded: Some(expanded),
                 chain: None,
                 listed: expanded.then_some(PickList { count, label: &label, detail: None, tone: None, missing: 0, lit: None, turn: None }),
+                colour: None,
             };
             crate::tool_form::render(ui, [Field::accessory("test_pick", Accessory::GeometryPick(&pick, &mut outcome))]);
         });
