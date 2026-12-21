@@ -16532,6 +16532,9 @@ fn a_ring_that_fails_once_built_leaves_the_wall_to_the_general_move() {
 /// #32348: both sets of rounds are thinner than the wall of an open shell.
 #[test]
 fn shell_with_both_upright_and_top_rounds_thinner_than_the_wall() {
+    use solidcore::surface::procedural_blend::{exact::ExactClass, BlendRef};
+    use solidcore::surface::surface::{Surface, SurfaceKind};
+
     all_fixes();
     let b = make_box([0.0; 3], [60.0, 40.0, 25.0]).unwrap();
     let uprights = [
@@ -16568,6 +16571,31 @@ fn shell_with_both_upright_and_top_rounds_thinner_than_the_wall() {
         // rectangular cavity adds 8 vertices and 12 edges to the same shell.
         assert_eq!(shelled.counts().unwrap(), [23, 52, 32], "wall {wall}");
         assert_eq!(shelled.to_record().unwrap().0.shells.len(), 1);
+        {
+            let brep = shelled.lock();
+            let surfaces = || brep.faces().iter().filter_map(|(_, f)| f.surface.as_ref());
+            let corner_rounds = surfaces()
+                .filter(|s| matches!(s.procedural_blend(), Some(BlendRef::Exact { round, .. })
+                    if round.class() == ExactClass::Circle && round.radius().to_bits() == 2.0_f64.to_bits()))
+                .count();
+            assert_eq!(corner_rounds, 4, "outer toric rounds at wall {wall}");
+            for (direction, level) in [
+                (Point3::X, wall),
+                (Point3::X, 60.0 - wall),
+                (Point3::Y, wall),
+                (Point3::Y, 40.0 - wall),
+                (Point3::Z, 25.0 - wall),
+            ] {
+                assert!(
+                    surfaces().map(Surface::kind).any(|s| {
+                        matches!(s, SurfaceKind::Plane(p)
+                        if p.evaluate_normal().dot(direction).abs() > 1.0 - 1e-10
+                            && (p.position().origin().dot(direction) - level).abs() < 1e-8)
+                    }),
+                    "missing cavity plane at {direction:?}, {level}"
+                );
+            }
+        }
 
         // Integrate the rounded-rectangle sections. Over the top two millimetres,
         // the outline shrinks by the sag of the radius-2 quarter circle.
