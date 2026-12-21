@@ -83,7 +83,7 @@ impl Form {
             Arc::make_mut(attached).finish_operation = Some(self.finish_options.operation.clone());
         }
         // A boolean staged before switching to Surface must not cut the support.
-        self.update_finish_options(crate::schema::forms_prototype::FinishOptions { operation: Some("new".into()), tolerance: None });
+        self.update_finish_options(crate::schema::forms_prototype::FinishOptions { operation: Some("new".into()), tolerance: None, result: None });
         Ok(())
     }
     pub fn consumed_features(&self) -> impl Iterator<Item = u64> + '_ {
