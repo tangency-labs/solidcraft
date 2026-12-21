@@ -31135,7 +31135,7 @@ fn a_cancel_during_the_chamfer_through_a_bore_stands() {
 /// cylinders meet cross at (0, 18, 0), where both cylinders' tops are tangent, so each crease
 /// fades to nothing there. Gives the body and its four crease pieces, those of the diagonal
 /// x = z first, then those of x = -z.
-fn crossed_cylinders() -> (Body, [EdgeId; 4]) {
+fn crossed_cylinders() -> (Body, [usize; 4]) {
     use solidcore_ops::{boolean::boolean, BooleanOp};
 
     let side = 28.0 / 3.0;
