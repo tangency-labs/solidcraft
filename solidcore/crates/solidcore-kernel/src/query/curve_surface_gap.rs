@@ -4632,10 +4632,10 @@ fn iso_row_gap_bound(
     worst.is_finite().then_some(worst)
 }
 
-/// A degree-one trim on an end row of a higher-degree net with its original knots.
+/// A degree-one trim on an end row of a net with its original knots.
 /// `Nurbs::of` can group nearby knots. A row proof uses the stored basis, so that grouped
 /// net cannot stand in for the surface even if their probe points nearly agree.
-fn trim_on_higher_degree_end_row(
+fn trim_on_exact_end_row(
     k: &Kernel,
     surface: &Surface,
     wn: &NurbsCurve,
@@ -4647,10 +4647,8 @@ fn trim_on_higher_degree_end_row(
     let at_end = |a: &f64, b: &f64, knots: &[f64]| {
         a == b && (knots.first() == Some(a) || knots.last() == Some(a))
     };
-    let on_end = wn.p == 1
-        && *w0 == 1.0
-        && *w1 == 1.0
-        && ((net.q > 1 && at_end(v0, v1, &net.v)) || (net.p > 1 && at_end(u0, u1, &net.u)));
+    let on_end =
+        wn.p == 1 && *w0 == 1.0 && *w1 == 1.0 && (at_end(v0, v1, &net.v) || at_end(u0, u1, &net.u));
     if !on_end {
         return Ok(false);
     }
@@ -8445,7 +8443,7 @@ fn bound_trim_pair(
             && !far
             && (leap || verdict || enough == over)
             && structured.is_none()
-            && trim_on_higher_degree_end_row(k, surface, wn, &net.net)?;
+            && trim_on_exact_end_row(k, surface, wn, &net.net)?;
         if far || cover_end_row {
             if cover_end_row {
                 k.check_cancelled(OP)?;
@@ -14212,6 +14210,11 @@ mod tests {
 
     #[test]
     fn a_sweep_end_row_proves_the_trim_image_gap_without_bisection() {
+        assert_sweep_end_row_proof(5);
+        assert_sweep_end_row_proof(1);
+    }
+
+    fn assert_sweep_end_row_proof(transverse_degree: usize) {
         use crate::nurbs::b_spline_surface::BSplineSurface;
         use crate::nurbs::srf_basic::Surface as NurbSurface;
 
@@ -14230,20 +14233,18 @@ mod tests {
         let net = row
             .iter()
             .map(|&(x, z)| {
-                [0.0, 0.125, 0.25, 0.5, 0.75, 1.0]
-                    .map(|y| CPoint::new(x, y, z + y * y, 1.0))
-                    .to_vec()
+                (0..=transverse_degree)
+                    .map(|i| {
+                        let y = i as f64 / transverse_degree as f64;
+                        CPoint::new(x, y, z + y * y, 1.0)
+                    })
+                    .collect()
             })
             .collect();
+        let order = transverse_degree + 1;
+        let transverse_knots = [vec![0.0; order], vec![1.0; order]].concat();
         let surface = Surface::from(BSplineSurface::from_nurb(
-            NurbSurface::new(
-                net,
-                3,
-                5,
-                knots.clone(),
-                vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
-            )
-            .unwrap(),
+            NurbSurface::new(net, 3, transverse_degree, knots.clone(), transverse_knots).unwrap(),
             false,
         ));
         // At v = 0 the row has the edge's own basis. The edge is its translation by
