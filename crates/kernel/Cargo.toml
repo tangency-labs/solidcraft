@@ -53,3 +53,7 @@ backend-occt = ["solidcore", "solidcraft-kernel-solidcore/backend-occt"]
 # §12): with SOLIDCRAFT_KERNEL=loopback every solid body solidcore makes is held behind the
 # held-body handle. Off by default; no build we ship turns it on.
 backend-loopback = ["solidcore", "solidcraft-kernel-solidcore/backend-loopback"]
+
+# Tests may hold solidcore bodies without pulling the adapter into a kernel-free build.
+# Unlike backend-loopback, this only enables loopback when solidcore is already present.
+test-support-loopback = ["solidcraft-kernel-solidcore?/backend-loopback"]
