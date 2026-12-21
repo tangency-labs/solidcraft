@@ -115,6 +115,7 @@ impl Protocol for SolidCraft {
             "param_check": solidcraft_engine::schema::ParamCheck::ALL.map(|l| l.name()),
             "plugin_tools": true,
             "screenshot_labels": ["bodies"],
+            "screenshot_shown": solidcraft_engine::view::PICTURE_SHOWN_KEYS,
             "joint_drive": true,
             "joint_pose": true,
             "assistant_bridge": true,
@@ -356,6 +357,7 @@ mod tests {
         let r = watcher(json!({"id": 0, "method": "control.capabilities", "token": token}));
         assert_eq!((&r["ok"], &r["result"]["param_check"]), (&json!(true), &json!(["off", "warn", "strict"])), "{r}");
         assert_eq!(r["result"]["screenshot_labels"], json!(["bodies"]), "{r}");
+        assert_eq!(r["result"]["screenshot_shown"], json!(["isolate", "hide", "opacity"]), "{r}");
         // The Assistant bridge's methods (#23624) are advertised, so a client need not probe them.
         assert_eq!(r["result"]["assistant_bridge"], true, "{r}");
         // The app's version (#25220), so a client can check it before it changes anything.
