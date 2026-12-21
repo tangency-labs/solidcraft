@@ -7427,7 +7427,10 @@ fn thread_on_cylinder_face_with_capped_rim_still_builds() {
     // As in the kernel extent cap test, 4000 asymmetric arches require more
     // halvings than MAX_PIECES. Rational circle arcs keep the rim on r=10.
     let spans = 4000usize;
-    let mut knots = vec![0.0; 3];
+    // Preserve the edge parameter shared by every face use. The original
+    // circle is stored on its NURBS interval, not necessarily [0, 2*pi].
+    let [start, finish] = top.interval;
+    let mut knots = vec![start; 3];
     let mut homogeneous = vec![[10.0, 0.0, 10.0, 1.0]];
     let step = 2.0 * PI / spans as f64;
     let w = (step / 2.0).det_cos();
@@ -7438,14 +7441,14 @@ fn thread_on_cylinder_face_with_capped_rim_still_builds() {
         let (se, ce) = end.det_sin_cos();
         homogeneous.push([10.0 * cm, 10.0 * sm, 12.0 * w, w]);
         homogeneous.push([10.0 * ce, 10.0 * se, if i % 2 == 0 { 10.5 } else { 10.0 }, 1.0]);
-        knots.extend([end, end]);
+        let parameter = start + (finish - start) * (i + 1) as f64 / spans as f64;
+        knots.extend([parameter, parameter]);
     }
-    knots.push(2.0 * PI);
+    knots.push(finish);
     // The stored NURBS takes precedence over `curve` in exact queries. Clear
     // the original flat circle so the query reads the corrugated rim below.
     top.nurbs = None;
     top.curve = Curve::RationalSpline { knots, homogeneous };
-    top.interval = [0.0, 2.0 * PI];
     let cylinder = record.faces.iter().position(|f| matches!(f.surface, Surface::Cylinder { .. })).unwrap();
     let extent = solidcraft_kernel::query::Query::new(&record).cylinder_axial_extent(cylinder, record.tolerance).unwrap();
     assert!(!extent.within_tolerance, "the rim must exhaust the subdivision budget: {extent:?}");
@@ -7459,9 +7462,12 @@ fn thread_on_cylinder_face_with_capped_rim_still_builds() {
     // range 0.01 mm, while excluding either endpoint or the control hull.
     assert!(a.min(b).abs() < 1e-8, "{face:?}");
     assert!((a.max(b) - 78.0 / 7.0).abs() < 0.01, "{face:?}");
+    // Keep the cylinder's coarse display mesh for the named pick. The exact
+    // extent must still come from the replacement B-rep, above that mesh's rim.
+    let _display = s.model.state().body("Rod").unwrap().mesh();
     let state = std::sync::Arc::make_mut(&mut s.model.results.last_mut().unwrap().state);
     state.bodies[0].body = body;
-    let reply = run(&mut s, "solid.thread", json!({"face":[10,0,5],"designation":"M20","length":5}));
+    let reply = run(&mut s, "solid.thread", json!({"face":[10,0,5],"from":[10,0,0],"designation":"M20","length":5}));
     assert_eq!(reply["thread"]["designation"], "M20");
     assert_eq!(s.model.state().threads.len(), 1);
 }
