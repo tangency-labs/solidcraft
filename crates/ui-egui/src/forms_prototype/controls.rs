@@ -357,6 +357,15 @@ pub(super) fn numeric(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
 }
 pub(super) fn output(app: &mut SolveApp, ui: &mut egui::Ui) {
+    // Edit Face in Form mode makes an Edit Face, not a Form: no fit tolerance or boolean.
+    // Its preview's refusal (a neighbour that can't follow, a lock) shows here before Finish.
+    if app.session.forms_prototype.as_ref().is_some_and(|f| f.edit_face.is_some()) {
+        if let Some(Err(error)) = combine_preview::result(app) {
+            let detail = tr!("forms.prototype.combination_error", error = error);
+            crate::ui_kit::text(ui, &detail, crate::ui_kit::Text::Note("form_combination_error"));
+        }
+        return;
+    }
     let previous = (app.forms_prototype.controls.tolerance.clone(), app.forms_prototype.controls.operation);
     let profile = app.session.forms_prototype.as_ref().is_some_and(|f| f.profile.is_some());
     let tolerance = tr!(app, "forms.prototype.tolerance").to_owned();
@@ -392,11 +401,36 @@ pub(super) fn output(app: &mut SolveApp, ui: &mut egui::Ui) {
     let update = FinishOptions {
         tolerance: (fields.tolerance != previous.0 && self::tolerance(app).is_some()).then(|| fields.tolerance.clone()),
         operation: if !profile && fields.operation != previous.1 { OPERATIONS.get(fields.operation).map(|name| (*name).to_owned()) } else { None },
+        result: None,
     };
     if (update.tolerance.is_some() || update.operation.is_some())
         && let Err(error) = app.session.execute("form.prototype.finish_options", &json!(update))
     {
         app.set_status(error.to_string(), true);
+    }
+}
+/// What Finish makes, Solid or Surface: the Model tab's Create Form starts on Solid, the Surface
+/// tab's on Surface. A Form saved before the choice shows what its cage makes. Shown at the top of
+/// the card, under the selection modes and the insertion switches, so the entry's choice is in view.
+pub(super) fn result(app: &mut SolveApp, ui: &mut egui::Ui) {
+    use solidcraft_engine::doc::forms::FormResult;
+    let closed = source_closed(app);
+    let Some(form) = app.session.forms_prototype.as_ref() else { return };
+    let now = form.result.unwrap_or(if closed == Some(false) { FormResult::Surface } else { FormResult::Solid });
+    let label = tr!(app, "forms.prototype.result").to_owned();
+    let options = [tr!(app, "forms.prototype.result_solid").to_owned(), tr!(app, "forms.prototype.result_surface").to_owned()];
+    let mut choice = usize::from(now == FormResult::Surface);
+    let response = crate::ui_kit::choice_row(ui, &label, "forms_result", &mut choice, &options.iter().map(String::as_str).collect::<Vec<_>>());
+    crate::scenario::publish_handle("forms_result", response.rect.center());
+    let picked = if choice == 1 { FormResult::Surface } else { FormResult::Solid };
+    if picked != now
+        && let Err(error) = app.session.execute("form.prototype.finish_options", &json!({"result": picked.name()}))
+    {
+        app.set_status(error.to_string(), true);
+    }
+    if picked == FormResult::Solid && closed == Some(false) {
+        let note = tr!(app, "forms.prototype.result_needs_closed").to_owned();
+        crate::ui_kit::text(ui, &note, crate::ui_kit::Text::Note("form_result_needs_closed"));
     }
 }
 /// A cap removal rebuilds and validates CAD on the same worker as Finish.

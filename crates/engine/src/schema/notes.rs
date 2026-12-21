@@ -2,6 +2,7 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use solidcraft_doc::ids::ObjectId;
 
 use super::types::{Point3, present};
 
@@ -62,19 +63,22 @@ pub struct NoteListParams {}
 /// The result of `note.add` and `note.update`: the note's id.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct NoteId {
-    pub note: u64,
+    #[schemars(with = "u64")]
+    pub note: ObjectId,
 }
 
 /// The result of `note.delete`: the id that was removed.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct NoteDeleted {
-    pub deleted: u64,
+    #[schemars(with = "u64")]
+    pub deleted: ObjectId,
 }
 
 /// One note as `note.list` returns it.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct NoteItem {
-    pub id: u64,
+    #[schemars(with = "u64")]
+    pub id: ObjectId,
     /// The anchor point `[x, y, z]` (mm).
     pub anchor: [f64; 3],
     pub text: String,
