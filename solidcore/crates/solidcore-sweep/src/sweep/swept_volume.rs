@@ -1611,6 +1611,8 @@ pub struct ScrewFrame {
 pub const REACH_SAMPLES: usize = 64;
 /// Bisections of a crossing of the reach on a curved outline edge.
 const REACH_BISECTIONS: usize = 60;
+/// Golden-section steps on a sampled least distance from the axis on a curved outline edge.
+const REACH_GOLDEN: usize = 80;
 
 /// One outline piece's shadow in the half-plane: its first and last points `(ρ, ζ)`, and
 /// whether it comes into the reach at its start and leaves it at its end.
@@ -1786,8 +1788,11 @@ impl ScrewFrame {
     /// The parts of a curved outline edge within `reach` of the axis, as fractions along the
     /// outline: `point(f)` is the edge's point at fraction `f` along the edge itself, which runs
     /// backwards along the outline when `reversed`. Its distance from the axis is looked at
-    /// [`REACH_SAMPLES`] even steps along it, each change bisected on the edge. `None` for a
-    /// point `point` does not give.
+    /// [`REACH_SAMPLES`] even steps along it, each change bisected on the edge. Each sampled
+    /// least distance outside the reach (a sample no farther than both its neighbours) is
+    /// refined by golden section between its neighbours: where the edge dips inside the reach
+    /// between two samples (a tool that grazes the stock), that dip is a part too, its ends
+    /// bisected either side of the least point. `None` for a point `point` does not give.
     pub fn curve_within_reach(
         &self,
         point: impl Fn(f64) -> Option<V>,
@@ -1829,6 +1834,65 @@ impl ScrewFrame {
         }
         if let Some(f) = from {
             out.push([f, 1.0]);
+        }
+        // dips inside the reach between two samples
+        let radius = |s: f64| -> Option<f64> {
+            let f = if reversed { 1.0 - s } else { s };
+            Some(self.radius(point(f)?))
+        };
+        let rs: Vec<f64> = (0..=REACH_SAMPLES)
+            .map(|i| radius(at(i)))
+            .collect::<Option<_>>()?;
+        let mut dips = Vec::new();
+        for i in 0..=REACH_SAMPLES {
+            let r = *rs.get(i)?;
+            let before = if i == 0 { None } else { rs.get(i - 1).copied() };
+            let after = rs.get(i + 1).copied();
+            if r <= reach || before.is_some_and(|b| b < r) || after.is_some_and(|a| a < r) {
+                continue;
+            }
+            let (mut a, mut b) = (at(i.saturating_sub(1)), at((i + 1).min(REACH_SAMPLES)));
+            let phi = 0.5 * (det::sqrt(5.0) - 1.0);
+            let (mut c, mut d) = (b - phi * (b - a), a + phi * (b - a));
+            let (mut rc, mut rd) = (radius(c)?, radius(d)?);
+            for _ in 0..REACH_GOLDEN {
+                if rc <= rd {
+                    b = d;
+                    (d, rd) = (c, rc);
+                    c = b - phi * (b - a);
+                    rc = radius(c)?;
+                } else {
+                    a = c;
+                    (c, rc) = (d, rd);
+                    d = a + phi * (b - a);
+                    rd = radius(d)?;
+                }
+            }
+            let least = if rc <= rd { c } else { d };
+            if radius(least)? > reach {
+                continue;
+            }
+            let lo = at(i.saturating_sub(1));
+            let hi = at((i + 1).min(REACH_SAMPLES));
+            let into = if inside(lo)? {
+                lo
+            } else {
+                bisect(lo, least, false)?
+            };
+            let out_of = if inside(hi)? {
+                hi
+            } else {
+                bisect(least, hi, true)?
+            };
+            // a flat least distance sampled twice finds the same dip twice
+            if dips.last().is_some_and(|d: &[f64; 2]| d[1] >= into) {
+                continue;
+            }
+            dips.push([into, out_of]);
+        }
+        if !dips.is_empty() {
+            out.extend(dips);
+            out.sort_by(|x, y| x[0].total_cmp(&y[0]));
         }
         Some(out)
     }
@@ -2772,6 +2836,41 @@ mod tests {
     }
 
     use super::*;
+
+    /// A straight edge passing 9.999 from a screw's axis, its nearest point midway between two
+    /// of the [`REACH_SAMPLES`] samples (the edge 60 long, the samples 0.94 apart): within a reach
+    /// of 10 only the 0.283 about that point, which no sample sees. It is found, to the
+    /// bisection's rounding, at `f* ± √(10² − 9.999²)/60`.
+    #[test]
+    fn an_edge_grazing_the_reach_between_two_samples_is_found() {
+        let frame = ScrewFrame::of(&Motion::Screw {
+            point: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            angle: 1.0,
+            rise: 1.0,
+        })
+        .unwrap();
+        #[allow(clippy::cast_precision_loss)]
+        let star = 32.5 / REACH_SAMPLES as f64;
+        let edge = |f: f64| Some([60.0 * (f - star), 9.999, 0.0]);
+        let parts = frame.curve_within_reach(edge, false, 10.0).unwrap();
+        let half = det::sqrt(100.0 - 9.999 * 9.999) / 60.0;
+        assert_eq!(parts.len(), 1, "{parts:?}");
+        let [a, b] = parts[0];
+        assert!((a - (star - half)).abs() <= 1e-12, "{a}");
+        assert!((b - (star + half)).abs() <= 1e-12, "{b}");
+        // reversed, the same part from the other end
+        let parts = frame.curve_within_reach(edge, true, 10.0).unwrap();
+        let [a, b] = parts[0];
+        assert!((a - (1.0 - star - half)).abs() <= 1e-12, "{a}");
+        assert!((b - (1.0 - star + half)).abs() <= 1e-12, "{b}");
+        // passing outside the reach, nothing
+        let wide = |f: f64| Some([60.0 * (f - star), 10.001, 0.0]);
+        assert!(frame
+            .curve_within_reach(wide, false, 10.0)
+            .unwrap()
+            .is_empty());
+    }
 
     /// A degree-1 spline from (0, 0, 0) to (0, 0, 4) between two planes turns between them as the
     /// line does (a lofted bar's edges are such splines); a spline whose middle point stands off
