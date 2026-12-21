@@ -1048,8 +1048,8 @@ impl OpenLoop {
     /// kernel's `BooleanFailure::IntersectionEdgeLeftOut` in the refusal's causes): where
     /// the loop was left open.
     pub const EDGE_LEFT_OUT: &'static str = "it was left open where an edge of the \
-        intersection could not be placed on the faces it lies in (no vertex at its end, or \
-        none that takes it), so that edge was left out of the cut";
+        intersection could not be placed on the faces it lies in, so that edge was left out \
+        of the cut";
 
     /// Whether the Boolean had left out an edge of the intersection it could not place on
     /// its faces when it refused: the gap the loop is left open at is that edge.
