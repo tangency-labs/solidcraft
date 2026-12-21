@@ -24,16 +24,18 @@ use solidcore::error::boolean::BooleanFailure;
 use solidcore::error::topology::TopologyFailure;
 use solidcore::error::Reason;
 use solidcore::geom::a_object::BooleanOperation;
+use solidcore::geom::extent3d::Extent3d;
 use solidcore::geom::tol::{brep_zone_tol_3d, zone_tol3d, SmallTopoType};
 use solidcore::kernel::Kernel;
 use solidcore::primitive::primitive_creation::p1::Boolean2d;
+use solidcore::query::api_queries::brep_ray_box;
 use solidcore::topology::api_files::rebuild_native;
 use solidcore::topology::brep::p3::{brep_copy, collapse_proved_coincident_two_edge_faces};
 use solidcore::topology::brep::p4::shrink_folded_faces;
 use solidcore::topology::brep::validation::update_tolerances_after_boolean;
 use solidcore::topology::brep::validity_failure;
 use solidcore::Result as KernelResult;
-use solidcore::{Brep, SolidError};
+use solidcore::{Brep, SolidError, Vec3};
 
 use crate::body::{finish_under, Body, Contract, Expect, Outward, Proof};
 use crate::measure::{locate_points_with_tolerances, Located};
@@ -456,6 +458,9 @@ fn finish_or_refute_empty(
         Err(e) => return Err(e),
     };
     after_boolean(k, &mut r)?;
+    if let Some(refused) = witnesses.extent_refuted(k, &r) {
+        return Ok(Done::Refused(refused));
+    }
     Ok(match finished(k, r, expect, contract)? {
         Done::Empty => witnesses.refute(k),
         d => d,
@@ -471,14 +476,43 @@ struct WitnessCheck {
     material: bool,
 }
 
-/// The witness checks held across a boolean so an empty answer can be verified.
-struct Witnesses(Vec<WitnessCheck>);
+/// What the extent of a boolean's result is held to, whatever its faces came to.
+enum ExtentCheck {
+    /// Nothing: a difference, or operands that are not both solids.
+    None,
+    /// A union holds each operand: the operands' vertices (point and 3D zone tolerance), which
+    /// a box that holds the result reaches.
+    Holds(Vec<([f64; 3], f64)>),
+    /// An intersection lies in each operand: the operands' boxes that hold every point of them
+    /// ([`brep_ray_box`]), which reach each of the result's vertices.
+    Within(Vec<Extent3d>),
+}
+
+/// The witness checks held across a boolean so an empty answer can be verified, and the
+/// check of the extent of an answer that is not empty.
+struct Witnesses(Vec<WitnessCheck>, ExtentCheck);
 
 impl Witnesses {
     fn of(k: &mut Kernel, a: &Brep, b: &Brep, op: BooleanOp, expect: Expect) -> KernelResult<Self> {
         if !expect.solid() {
-            return Ok(Self(Vec::new()));
+            return Ok(Self(Vec::new(), ExtentCheck::None));
         }
+        // a box or a vertex list that cannot be had checks nothing: the check refuses a wrong
+        // result, never a boolean for its own sake
+        let extent = match op {
+            BooleanOp::Union => match (vertices(k, a), vertices(k, b)) {
+                (Ok(mut points), Ok(more)) => {
+                    points.extend(more);
+                    ExtentCheck::Holds(points)
+                }
+                _ => ExtentCheck::None,
+            },
+            BooleanOp::Subtract => ExtentCheck::None,
+            BooleanOp::Intersect => match (brep_ray_box(k, a), brep_ray_box(k, b)) {
+                (Ok(a), Ok(b)) => ExtentCheck::Within(vec![a, b]),
+                _ => ExtentCheck::None,
+            },
+        };
         let pairs: &[(&Brep, &Brep, bool)] = match op {
             BooleanOp::Union => &[],
             BooleanOp::Subtract => &[(a, b, false)],
@@ -492,7 +526,42 @@ impl Witnesses {
                 material,
             });
         }
-        Ok(Self(held))
+        Ok(Self(held, extent))
+    }
+
+    /// The refusal of a result `r` with faces whose extent no right result has
+    /// ([`Error::ExtentRefuted`]): a union whose box ([`brep_ray_box`], which holds every point
+    /// of it) does not reach a vertex of an operand, so the result left that operand's material
+    /// out; an intersection with a vertex that the box of an operand does not reach, so the
+    /// result holds material outside that operand. "Reach" is [`Extent3d::may_reach_point`]
+    /// within the vertex's zone tolerance, which is `false` only past that function's margin
+    /// for rounding. Boxes and vertices alone, no intersection: a result inside those extents
+    /// passes, right or wrong.
+    fn extent_refuted(&self, k: &Kernel, r: &Brep) -> Option<Error> {
+        if r.face_list().is_empty() {
+            return None;
+        }
+        let outside = |held: &Extent3d, &(p, tol): &([f64; 3], f64)| {
+            !held.may_reach_point(Vec3::from_array(p), tol)
+        };
+        match &self.1 {
+            ExtentCheck::None => None,
+            ExtentCheck::Holds(points) => {
+                let held = brep_ray_box(k, r).ok()?;
+                let &(at, _) = points.iter().find(|p| outside(&held, p))?;
+                Some(Error::ExtentRefuted { at, left_out: true })
+            }
+            ExtentCheck::Within(boxes) => {
+                let points = vertices(k, r).ok()?;
+                let &(at, _) = points
+                    .iter()
+                    .find(|p| boxes.iter().any(|held| outside(held, p)))?;
+                Some(Error::ExtentRefuted {
+                    at,
+                    left_out: false,
+                })
+            }
+        }
     }
 
     fn refute(self, k: &Kernel) -> Done {

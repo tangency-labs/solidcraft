@@ -1223,6 +1223,101 @@ fn two_small_crossing_cylinders_with_close_seams_close_their_loop() {
     }
 }
 
+/// A cylinder as SolidCraft builds one: a circle extruded along `axis`, its seam at the app's
+/// angle from the frame's x, which is z × the axis.
+#[allow(clippy::disallowed_methods)] // a test's operand, not ops computing geometry
+fn app_cylinder(base: [f64; 3], axis: [f64; 3], radius: f64, height: f64) -> Body {
+    let len = det::sqrt(axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]);
+    let n = [axis[0] / len, axis[1] / len, axis[2] / len];
+    let h = det::sqrt(n[0] * n[0] + n[1] * n[1]);
+    let circle = [Curve::Arc {
+        center: base,
+        axis: n,
+        reference: [-n[1] / h, n[0] / h, 0.0],
+        radius,
+        start: 0.6131,
+        end: 0.6131 + TAU,
+    }];
+    extrude(&circle, n, height, 0.0, DraftCorner::Curvature, true).unwrap()
+}
+
+/// tangency-labs/solidcraft#35758: a rod of radius 0.711, 690.207 long from the origin along
+/// (690.105, -11.473, 3.132), and a stub of the same radius, 0.63 long from (-0.38, 0, 0)
+/// along (0.63, 0, 0.001), the two axes 0.967° apart. The join of the rod with the stub came
+/// back as the stub alone (1.0005 mm³ of 1096.146, closed, no error) and their intersection as
+/// the whole rod. Neither is built yet, and both now say so: a union holds each operand, so
+/// one whose box does not reach the rod's far end is refused, and an intersection lies in each
+/// operand, so one that reaches past the stub is refused. The join the other way round is
+/// built and holds the rod, and the difference is refused as before.
+#[test]
+fn a_rod_joined_with_a_stub_a_degree_off_its_axis_is_refused_not_cut_down_to_the_stub() {
+    all_fixes();
+    let r = 0.711;
+    let rod = || app_cylinder([0.0, 0.0, 0.0], [690.105, -11.473, 3.132], r, 690.207);
+    let stub = || app_cylinder([-0.38, 0.0, 0.0], [0.63, 0.0, 0.001], r, 0.63);
+    let (v_rod, v_stub) = (PI * r * r * 690.207, PI * r * r * 0.63);
+    // farther from the origin than any point of the stub
+    let past_stub = |at: [f64; 3]| at[0] * at[0] + at[1] * at[1] + at[2] * at[2] > 4.0;
+    match boolean(rod(), stub(), BooleanOp::Union) {
+        Err(Error::ExtentRefuted { at, left_out: true }) => {
+            assert!(past_stub(at), "the vertex left out {at:?}");
+        }
+        Err(e) => panic!("union: {e}"),
+        Ok(out) => panic!("union {:?}, rod {v_rod}", out.as_ref().map(volume)),
+    }
+    match boolean(rod(), stub(), BooleanOp::Intersect) {
+        Err(Error::ExtentRefuted {
+            at,
+            left_out: false,
+        }) => assert!(past_stub(at), "the vertex past the stub {at:?}"),
+        Err(e) => panic!("intersection: {e}"),
+        Ok(out) => panic!("intersection {:?}, stub {v_stub}", out.as_ref().map(volume)),
+    }
+    assert!(matches!(
+        boolean(rod(), stub(), BooleanOp::Subtract),
+        Err(Error::EmptyRefuted { .. })
+    ));
+    let swapped = boolean(stub(), rod(), BooleanOp::Union).unwrap().unwrap();
+    let report = swapped.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let swapped = volume(&swapped);
+    assert!(
+        swapped > v_rod && swapped < v_rod + v_stub,
+        "stub with rod {swapped}, rod {v_rod}, stub {v_stub}"
+    );
+}
+
+/// The extent check of #35758 passes what is right: a stub wholly inside a thicker rod along
+/// the same line joins to the rod and meets it in the stub, either way round, the volumes
+/// those of the two cylinders.
+#[test]
+fn a_stub_inside_a_thicker_rod_joins_to_the_rod_and_meets_it_in_the_stub() {
+    all_fixes();
+    let axis = [690.105, -11.473, 3.132];
+    let len = det::sqrt(axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]);
+    let along = |t: f64| [axis[0] / len * t, axis[1] / len * t, axis[2] / len * t];
+    let rod = || app_cylinder(along(0.0), axis, 2.0, 20.0);
+    let stub = || app_cylinder(along(5.0), axis, 0.711, 0.63);
+    let (v_rod, v_stub) = (PI * 4.0 * 20.0, PI * 0.711 * 0.711 * 0.63);
+    for (op, want) in [(BooleanOp::Union, v_rod), (BooleanOp::Intersect, v_stub)] {
+        for swap in [false, true] {
+            let (a, b) = if swap {
+                (stub(), rod())
+            } else {
+                (rod(), stub())
+            };
+            let out = boolean(a, b, op)
+                .unwrap_or_else(|e| panic!("{op:?} swapped {swap}: {e}"))
+                .unwrap();
+            let got = volume(&out);
+            assert!(
+                (got - want).abs() <= 1e-9 * want,
+                "{op:?} swapped {swap}: {got} against {want}"
+            );
+        }
+    }
+}
+
 /// tangency-labs/solidcraft#30000: two equal cylinders 12 r long crossing at their middles,
 /// one along x and one along `axis` in the xy plane, their seams where SolidCraft puts a
 /// cylinder's (0.6131 rad from the frame's x axis, the frame's x being z × the axis). Where
