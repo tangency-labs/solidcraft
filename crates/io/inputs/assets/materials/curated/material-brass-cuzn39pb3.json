@@ -1,0 +1,92 @@
+{
+  "id": "material-brass-cuzn39pb3",
+  "look": "appearance-brass-polished",
+  "card": {
+    "schema_version": 2,
+    "designation": "Brass CuZn39Pb3",
+    "family": "metal",
+    "description": "CW614N. \"Chemical Composition (%) DIN EN 12167\". \"Generally supplied as extruded / as manufactured\". Filto Profiles is the one source. There are no strength numbers: the page gives temper names only.",
+    "designations": [
+      "CW614N",
+      "CuZn39Pb3",
+      "C38500",
+      "CZ121"
+    ],
+    "similar_to": [
+      "Brass"
+    ],
+    "sources": [
+      {
+        "id": "NEW-18",
+        "title": "Filto Profiles, \"CW614N\" product page",
+        "kind": "public_reference",
+        "license": "Facts cited from Filto Profiles's public page; the page is not copied or redistributed.",
+        "reference": "https://www.filtoprofiles.com/brass-products/cw614n/"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 8460
+        },
+        "source_id": "NEW-18",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; \"At room temperature\""
+        }
+      },
+      {
+        "data": {
+          "kind": "thermal_conductivity",
+          "w_m_k": [
+            113,
+            113,
+            113
+          ],
+          "axes": "material123"
+        },
+        "source_id": "NEW-18",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; \"Heat conductivity\"; \"At room temperature\""
+        }
+      },
+      {
+        "data": {
+          "kind": "thermal_expansion",
+          "per_k": [
+            0.0000214,
+            0.0000214,
+            0.0000214
+          ],
+          "axes": "material123"
+        },
+        "source_id": "NEW-18",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; \"At room temperature\""
+        }
+      },
+      {
+        "data": {
+          "kind": "tensile_modulus",
+          "pa": 97000000000
+        },
+        "source_id": "NEW-18",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; \"Modulus of elasticity\"; \"At room temperature\""
+        }
+      }
+    ]
+  }
+}

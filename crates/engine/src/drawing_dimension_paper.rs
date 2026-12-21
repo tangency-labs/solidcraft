@@ -9,13 +9,14 @@
 //! what its view draws ([`ViewShape`]).
 
 use cad_geom::det::DetMath;
+use cad_geom::sketch;
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::f64::consts::{FRAC_1_SQRT_2, PI, TAU};
 
 use cad_values::{Seg2, Vec2, Vec3};
 use solidcraft_doc::drawing::Drawing;
-use solidcraft_doc::drawing::dimension::{Dimension, DimensionKind, LabelKind, ModelPoint, Resolved, ResolvedTolerance, TextPlace};
+use solidcraft_doc::drawing::dimension::{Dimension, DimensionKind, DimensionRole, LabelKind, ModelPoint, Resolved, ResolvedTolerance, TextPlace};
 use solidcraft_doc::drawing::flat_ref::FlatRef;
 use solidcraft_doc::drawing::line_maths::{LineCoords, covers, side_of, spread_along};
 use solidcraft_doc::drawing::measure::LinearDirection;
@@ -28,7 +29,7 @@ use solidcraft_geom::paper::text::{Font, TextRun};
 use solidcraft_geom::paper::{Group, Item, ObjectKind};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb2, EPS};
-use solidcraft_sketch::{DimFrame, DimSizes, DimText, Outcome, PaperFonts, TextStyle, dim_layout_sized, encode_text, turned_back};
+use solidcraft_sketch::{DimFrame, DimLayout, DimSizes, DimText, Outcome, PaperFonts, TextStyle, dim_layout_sized, encode_text, turned_back};
 
 /// A dimension's sizes on paper, defaulting to text above an unbroken line (ISO 129-1).
 const SIZES: DimSizes = DimSizes { arrow: 3.0, gap: 1.0, overshoot: 2.0, offset: 10.0, above: true };
@@ -107,6 +108,9 @@ pub(crate) fn stack_mm_for(text_height_mm: f64) -> f64 {
 }
 /// How far short of the common line an ordinate leader whose number was moved turns towards it.
 const JOG_MM: f64 = 2.0;
+/// The room each way between an exact (basic) dimension's text and the box drawn round it, at
+/// [`TEXT_MM`]; it grows with the text.
+const BOX_PAD_MM: f64 = 1.0;
 /// The nearest an ordinate set's line ever stands to its view's outline, whatever its offset: a gap
 /// off the outline where its leaders start, room for a moved number's [`JOG_MM`], and a gap's length
 /// of leader before it, so no leader ends where it starts or runs back towards its point.
@@ -235,7 +239,7 @@ pub enum LineRole {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Layout {
     pub lines: Vec<(LineRole, Vec<Vec2>)>,
-    /// Painted dimension lines after trimming for arrows and angular text, in the same local coordinates.
+    /// Painted dimension lines after trimming for arrows and text, in the same local coordinates.
     pub painted_dimension_lines: Vec<Vec<Vec2>>,
     /// Each arrowhead's tip and the unit direction it points in.
     pub arrows: Vec<(Vec2, Vec2)>,
@@ -263,6 +267,10 @@ struct Drawn {
     why: Option<String>,
     pending: bool,
     laid: Layout,
+    /// Whether each text it sets has a box drawn round it, an exact dimension's.
+    framed: bool,
+    /// The boxes drawn round its texts, each by its corners.
+    frames: Vec<[Vec2; 4]>,
 }
 
 impl Drawn {
@@ -284,12 +292,29 @@ impl Drawn {
     fn text(&mut self, text: Text, centre: Vec2, dir: Vec2) {
         let (centre, dir) = (self.turn.on(centre), self.turn.reading(dir));
         if !text.runs.is_empty() {
-            self.laid.text_boxes.push(text_box(centre, dir, text.half));
+            let text_box = text_box(centre, dir, text.half);
+            self.laid.text_boxes.push(text_box);
+            if self.framed {
+                self.frames.push(text_box);
+            }
         }
         self.texts.extend(placed(text.runs, text.half, self.text_mm, centre, dir));
         self.fonts.extend(text.fonts);
         self.why = self.why.take().or(text.why);
         self.pending |= text.pending;
+    }
+
+    /// A cap can enter the label box in the white space between glyphs.
+    /// Only consult the placed outlines when the box cannot rule out contact.
+    fn clears_text(&self, p: Vec2, radius: f64) -> bool {
+        let centre = self.turn.on(p);
+        !self.texts.is_empty()
+            && self.texts.iter().all(|item| {
+                let Item::Text(run) = item else { return true };
+                let Some(font) = solidcraft_geom::paper::text::font_in(&self.fonts, &run.font) else { return false };
+                run.outlines(font)
+                    .all(|ring| ring.segs.iter().all(|seg| seg.bounds().distance_to(centre) > radius || seg.distance_to(centre) > radius))
+            })
     }
 
     /// `arrows`, each its tip and the unit direction it points in, the first at the dimension line's
@@ -338,6 +363,15 @@ pub fn paper_group(
     let line_mm = LineKind::Thin.width_mm(group);
     let turn = Turn::of(rotation);
     let on = anchor_points(resolved, frame, turn, breaks)?;
+    // A break that turns one of an angle's lines, crossing it at a slant, leaves no place to show
+    // the angle it reads (#34337); adding either is refused, but the model can move under them.
+    if let (DimensionKind::Angle { .. }, Some(map)) = (&dimension.kind, breaks) {
+        for &[a, b] in resolved.points.as_chunks::<2>().0 {
+            if !solidcraft_feature_drawing::view_break::keeps_direction(frame, map, frame.to_paper(a), frame.to_paper(b)).ok()? {
+                return None;
+            }
+        }
+    }
     let reach = match &dimension.kind {
         DimensionKind::FlatDistance { a, b, direction, .. } => flat_reach(&on, [a, b], *direction, shape, turn),
         _ => reach_segments(resolved, frame, turn, breaks),
@@ -347,7 +381,13 @@ pub fn paper_group(
     // Unidirectional text stays horizontal on the sheet even on a rotated view, so non-ordinate
     // pieces are rotated onto paper axes before laying out the line break around the horizontal box.
     let in_paper = !sizes.above && !matches!(dimension.kind, DimensionKind::Ordinate { .. });
-    let mut drawn = Drawn { turn: if in_paper { Turn::default() } else { turn }, text_mm: text_height_mm, ..Drawn::default() };
+    let mut round_stroke = None;
+    let mut drawn = Drawn {
+        turn: if in_paper { Turn::default() } else { turn },
+        text_mm: text_height_mm,
+        framed: dimension.role == DimensionRole::Exact,
+        ..Drawn::default()
+    };
     if let DimensionKind::Ordinate { direction, .. } = &dimension.kind {
         let outline = Outline::of(shape, turn);
         ordinate(&on, *direction, dimension.offset_mm, resolved, &outline, &set, stack_mm_for(text_height_mm), &mut drawn)?;
@@ -360,21 +400,33 @@ pub fn paper_group(
         for piece in pieces(dimension, resolved, &on, &reach, &centre_strokes, &set, lettering, text_height_mm)? {
             let piece = if in_paper { turn_piece(turn, rotation, piece) } else { piece };
             let swapped = piece.swapped;
-            let layout = dim_layout_sized(&piece.frame, piece.at, &sizes, piece.text.half, piece.reach);
+            let half = piece.text.half;
+            let mut layout = dim_layout_sized(&piece.frame, piece.at, &sizes, half, piece.reach);
             drawn.text(piece.text, layout.text, layout.text_dir);
+            if matches!(dimension.kind, DimensionKind::Torus { .. }) && layout.extensions != 0 {
+                round_stroke = point_at_round(piece.frame, &mut layout, half, line_mm, &drawn);
+            }
             for (i, line) in layout.lines.into_iter().enumerate() {
                 drawn.line(if i < layout.extensions { LineRole::Extension } else { LineRole::Dimension }, line);
             }
             drawn.arrows(layout.arrows, swapped);
         }
     }
-    let Drawn { mut lines, arrows, texts, fonts, why, pending, mut laid, .. } = drawn;
+    let Drawn { turn, mut lines, arrows, texts, fonts, why, pending, mut laid, frames, .. } = drawn;
     laid.arrows.clone_from(&arrows);
     let mut marks = Vec::new();
     for ((tip, dir), end) in arrows.iter().zip(&laid.arrow_ends) {
         let (mark, stop) = terminator(end.of(ends), line_mm).place(*tip, *tip - *dir, line_mm).ok()?;
         let back = tip.dist(stop);
-        lines.iter_mut().for_each(|line| stop_at_base(line, *tip, *dir, back));
+        if let (Some(stroke), [line]) = (round_stroke.take(), lines.as_mut_slice()) {
+            *line = stroke.into_iter().map(|p| turn.on(p)).collect();
+            // The round's stroke stops at a filled arrow's base. Continue to a shorter mark.
+            if back < ARROW_LEN_MM - SAME_POINT_MM {
+                line.push(stop);
+            }
+        } else {
+            lines.iter_mut().for_each(|line| stop_at_base(line, *tip, *dir, back));
+        }
         marks.extend(mark);
     }
     // Keep an angle's complete arc for inspection and dragging. Break only the printed
@@ -400,6 +452,10 @@ pub fn paper_group(
         }
     }
     items.extend(marks);
+    for corners in &frames {
+        let path = corners.iter().zip(corners.iter().cycle().skip(1)).map(|(a, b)| Seg2::Line { a: *a, b: *b }).collect();
+        items.push(Item::Stroke { path, closed: true, width_mm: line_mm, pattern: None });
+    }
     items.extend(texts.into_iter().map(|mut item| {
         if let Item::Text(run) = &mut item {
             run.compact_clusters();
@@ -471,8 +527,23 @@ pub(crate) fn placed(runs: Vec<TextRun>, half: Vec2, cap_mm: f64, centre: Vec2, 
 }
 
 /// Sets a dimension's text at `cap_mm` (the drawing's or the dimension's text height), laying out
-/// stacked ISO 129-1 deviations or limits when present.
-fn set_dimension_text(resolved: &Resolved, lettering: &PaperFonts, cap_mm: f64) -> Text {
+/// stacked ISO 129-1 deviations or limits when present; an exact one's with room each way for the
+/// box round it, so its arrows, its text box and a drag fit round the box as they fit round a text.
+fn set_dimension_text(resolved: &Resolved, role: DimensionRole, lettering: &PaperFonts, cap_mm: f64) -> Text {
+    let mut text = set_toleranced_text(resolved, lettering, cap_mm);
+    if role == DimensionRole::Exact && !text.runs.is_empty() {
+        let pad = BOX_PAD_MM * cap_mm / TEXT_MM;
+        for run in &mut text.runs {
+            run.origin.x += pad;
+            run.origin.y -= pad;
+        }
+        text.half += Vec2::new(pad, pad);
+    }
+    text
+}
+
+/// [`set_dimension_text`] before an exact dimension's room for its box.
+fn set_toleranced_text(resolved: &Resolved, lettering: &PaperFonts, cap_mm: f64) -> Text {
     if resolved.text.is_none() {
         return Text::set(None, cap_mm, lettering, &TextStyle::default());
     }
@@ -606,7 +677,7 @@ fn pieces(
     cap_mm: f64,
 ) -> Option<Vec<Piece>> {
     let (offset, place) = (dimension.offset_mm, &dimension.text);
-    let text = || set_dimension_text(resolved, lettering, cap_mm);
+    let text = || set_dimension_text(resolved, dimension.role, lettering, cap_mm);
     match (&dimension.kind, on) {
         (DimensionKind::Linear { a: a_ref, b: b_ref, direction, .. }, &[a, b]) => {
             let coords = LineCoords::forward(*direction, b - a)?;
@@ -721,7 +792,7 @@ pub(crate) fn dragged(
     let (offset, place) = (dimension.offset_mm, dimension.text);
     // The text's half size, which a linear one's lift above its line depends on.
     let half = || {
-        let text = set_dimension_text(resolved, lettering, text_height_mm);
+        let text = set_dimension_text(resolved, dimension.role, lettering, text_height_mm);
         if text.pending { Err(NotDragged::TextWaits) } else { Ok(text.half) }
     };
     match (&dimension.kind, on.as_slice(), drag) {
@@ -1242,6 +1313,263 @@ fn radial(centre: Vec2, arc: [Vec2; 3], diameter: bool, offset: f64, place: &Tex
         swapped: false,
         text,
     })
+}
+
+/// Point at the round itself, never at an extension of its circle (#33836). Keep a hit at an
+/// end even if rounding gave it an extension. Otherwise try straight through the centre, then
+/// the middle of the round. Return the printed stroke when it needs its own trimming.
+fn point_at_round(frame: DimFrame, layout: &mut DimLayout, half: Vec2, line_mm: f64, drawn: &Drawn) -> Option<Vec<Vec2>> {
+    let DimFrame::Radial { center, radius, arc: Some((start, sweep)), .. } = frame else { return None };
+    let [(tip, dir)] = layout.arrows.as_mut_slice() else { return None };
+    let arc = Seg2::Arc { center, radius, start, sweep };
+    let hit = |p| {
+        let nearest = arc.point_at(arc.closest_param(p));
+        (nearest.dist(p) <= SAME_POINT_MM).then_some(nearest)
+    };
+    layout.lines.drain(..layout.extensions);
+    layout.extensions = 0;
+    if hit(*tip).is_some() {
+        return None;
+    }
+    let opposite = sketch::line_meets_circle(center, *dir, center, radius).and_then(|[back, _]| hit(back));
+    let target = opposite.unwrap_or_else(|| arc.mid());
+    let rect = text_box(layout.text, layout.text_dir, half);
+    let text = rect.into_iter().collect::<Aabb2>();
+    let mut head = RoundHead::place(target, center, line_mm)?;
+    let base = head.base;
+    let mut end = layout.lines.first().and_then(|line| line.last()).copied().filter(|p| p.dist(center) > radius + SAME_POINT_MM);
+    let mut bend = if radius < ARROW_LEN_MM { base } else { center };
+    let clip = |path: &[Vec2], gap| cad_geom::vec_geom::polyline_outside_rect(path, rect, gap);
+    let needs_break = |a, b| text.contains(a) || clip(&[a, b], 0.0).len() == 2;
+    let gap = text.inflated(GAP_MM);
+    // Count a base on the gap boundary only when clipping would leave no visible stroke.
+    let at_gap = gap.distance_to(base) <= SAME_POINT_MM;
+    // Move the tip if the head covers the text or the straight leader would double back.
+    let move_tip = head.covers(&text)
+        || match end {
+            Some(p) => opposite.is_some() && p.dist(target) <= ARROW_LEN_MM,
+            None => gap.contains(base) || (at_gap && bend.dist(base) <= SAME_POINT_MM),
+        };
+    // A small round turns at the base. Discard the old text end only if the new
+    // segment crosses the label.
+    let cut_off = if radius < ARROW_LEN_MM && end.is_some_and(|p| needs_break(p, base)) {
+        end = None;
+        at_gap
+    } else {
+        at_gap && needs_break(bend, base)
+    };
+    // If clipping would cut off the arrow, keep its tip and approach from outside.
+    if move_tip || cut_off {
+        let first = if move_tip { arc.point_at(arc.closest_param(layout.text)) } else { target };
+        for at in [first, arc.mid()] {
+            if let Some(([_, knee], _)) = cad_geom::circle_points::radial_through(center, at, ARROW_LEN_MM + GAP_MM)
+                && let Some(outside) = RoundHead::place(at, knee, line_mm)
+                && !outside.covers(&text)
+            {
+                head = outside;
+                bend = knee;
+                end = None;
+                break;
+            }
+        }
+    }
+    let mut line = match end {
+        Some(p) => vec![p, bend],
+        None => clip(&[layout.text, bend], GAP_MM).pop().unwrap_or_else(|| vec![bend]),
+    };
+    // With text at the centre the radial leg can already cover the whole incoming stroke.
+    if covers(&line, &[bend, head.tip], SAME_POINT_MM) {
+        line = vec![bend];
+    }
+    let at_base = bend.dist(head.base) <= SAME_POINT_MM;
+    let cut = !at_base && needs_break(bend, head.base);
+    // A lone bend can still print a radial leg, unless it is the base itself.
+    let missing = at_base && line.len() == 1;
+    let blocked = matches!(line.as_slice(), &[from, _] if head.obstructs(from, bend, line_mm));
+    // Even a straight leader with a visible shaft can touch a digit with an open arm.
+    let visible = !move_tip && end.is_some_and(|p| p.dist(base) > line_mm * 0.5);
+    if !cut && (missing || blocked || (visible && !head.caps_clear(None, &text, line_mm, drawn))) {
+        let points = std::iter::once(arc.mid()).chain(opposite).chain([arc.start(), arc.end()]);
+        // Prefer a short stroke to a turn through the label only when
+        // replacing an obstructed line. A bare head needs a visible shaft.
+        let clearance = 2.0 * line_mm;
+        let keep_short = blocked && (head.covers(&text) || text.distance_to(head.base) <= GAP_MM + clearance);
+        if let Some((next, approach)) = RoundHead::choose(center, points, rect, layout.text, &text, line_mm, keep_short, drawn) {
+            head = next;
+            bend = head.base;
+            line = approach;
+        } else if blocked
+            && let Some(corner) = round_corner(rect, head.base, head.tip, clearance)
+            && let Some(approach) = head.turn(rect, layout.text, corner, line_mm)
+        {
+            line = approach;
+        }
+    }
+    // Keep a direct hit or its continuation through the centre. If a fallback
+    // landed at a tangent point, try the middle, then bisect towards either end.
+    // Only switch when the printed head clears the label without adding a turn.
+    if !cut && head.tip != target && [arc.start(), arc.end()].contains(&head.tip) {
+        let clear = text.inflated(line_mm);
+        let inside = [0.5, 0.25, 0.75, 0.125, 0.875, 0.0625, 0.9375].into_iter().map(|t| arc.point_at(t));
+        if let Some((next, approach)) = RoundHead::choose(center, inside, rect, layout.text, &clear, line_mm, false, drawn)
+            && approach.len() <= line.len()
+        {
+            head = next;
+            bend = head.base;
+            line = approach;
+        }
+    }
+    *tip = head.tip;
+    *dir = Seg2::Line { a: bend, b: *tip }.start_tangent();
+    // Inspection and attached marks need the full path to the tip. When the
+    // radial leg crosses the text, print only the run that reaches the base.
+    let stroke = if line.last().is_some_and(|p| p.dist(head.base) <= SAME_POINT_MM) {
+        Some(line.clone())
+    } else if cut {
+        Some(clip(&[bend, head.base], GAP_MM).pop().unwrap_or_default())
+    } else {
+        None
+    };
+    line.push(*tip);
+    layout.lines = vec![line];
+    stroke
+}
+
+/// The same reference head sets the leader for every end style.
+struct RoundHead {
+    tip: Vec2,
+    base: Vec2,
+    back: [Vec2; 2],
+}
+
+impl RoundHead {
+    fn place(tip: Vec2, from: Vec2, line_mm: f64) -> Option<Self> {
+        let (items, base) = ARROW.place(tip, from, line_mm).ok()?;
+        let [Item::Fill { region }] = items.as_slice() else { return None };
+        let [_, back, _] = region.outer.segs.as_slice() else { return None };
+        Some(Self { tip, base, back: [back.start(), back.end()] })
+    }
+
+    fn covers(&self, text: &Aabb2) -> bool {
+        [self.tip, self.back[0], self.back[1]].into_iter().collect::<Aabb2>().meets(text)
+    }
+
+    fn axis(&self) -> Vec2 {
+        Seg2::Line { a: self.base, b: self.tip }.start_tangent()
+    }
+
+    /// A stroke can enter the triangle from the front or touch either free end
+    /// from behind. Two round caps of equal width need one width between their centres.
+    fn obstructs(&self, from: Vec2, bend: Vec2, line_mm: f64) -> bool {
+        let [left, right] = self.back;
+        let crosses = sketch::runs_along(self.base, from, bend, self.tip, EPS)
+            && sketch::width_across(bend, from, left) > EPS
+            && sketch::width_across(bend, from, right) < -EPS;
+        let line = Seg2::Line { a: from, b: bend };
+        crosses || (sketch::width_across(bend, self.tip, from).abs() > EPS && self.back.iter().any(|&p| line.distance_to(p) <= line_mm + EPS))
+    }
+
+    /// Check the free ends of the open head and, when replacing the leader,
+    /// its new start. All three print with round caps.
+    fn caps_clear(&self, start: Option<Vec2>, text: &Aabb2, line_mm: f64, drawn: &Drawn) -> bool {
+        let radius = line_mm * 0.5 + EPS;
+        // Rounded glyphs can extend past the baseline. Within a pen width
+        // use their outlines, falling back to the box for unset text.
+        let near = if drawn.texts.is_empty() { radius } else { line_mm };
+        start.into_iter().chain(self.back).all(|p| text.distance_to(p) > near || drawn.clears_text(p, radius))
+    }
+
+    /// At each point try both sides for a straight radius before accepting a turn.
+    fn choose(
+        center: Vec2,
+        points: impl Iterator<Item = Vec2>,
+        rect: [Vec2; 4],
+        label: Vec2,
+        text: &Aabb2,
+        line_mm: f64,
+        keep_short: bool,
+        drawn: &Drawn,
+    ) -> Option<(Self, Vec<Vec2>)> {
+        let mut short = None;
+        for at in points {
+            let mut join = None;
+            let ([_, outside], _) = cad_geom::circle_points::radial_through(center, at, ARROW_LEN_MM)?;
+            for side in [center, outside] {
+                let Some(head) = Self::place(at, side, line_mm) else { continue };
+                if head.covers(text) {
+                    continue;
+                }
+                let Some((start, straight)) = round_leader_start(rect, label, head.base, head.axis()) else { continue };
+                let approach = if straight { Some(vec![start]) } else { head.turn(rect, label, vec![start, head.base], line_mm) };
+                let Some(line) = approach else { continue };
+                let Some(&from) = line.first() else { continue };
+                // Keep a pen width of shaft behind the filled head on a replacement.
+                if from.dist(head.base) + EPS < line_mm || !head.caps_clear(Some(from), text, line_mm, drawn) {
+                    short.get_or_insert((head, line));
+                } else if straight {
+                    return Some((head, line));
+                } else {
+                    join.get_or_insert((head, line));
+                }
+            }
+            if join.is_some() {
+                return join;
+            }
+        }
+        short.filter(|_| keep_short)
+    }
+
+    /// Move the turn back only if it closes an arm. Allow one width for
+    /// the two pen radii and one for clearance, then clip at the new turn.
+    fn turn(&self, rect: [Vec2; 4], label: Vec2, line: Vec<Vec2>, line_mm: f64) -> Option<Vec<Vec2>> {
+        let [.., start, _] = line.as_slice() else { return None };
+        if !self.obstructs(*start, self.base, line_mm) {
+            return Some(line);
+        }
+        let clearance = 2.0 * line_mm;
+        let ([_, knee], _) = cad_geom::circle_points::radial_through(self.tip, self.base, clearance)?;
+        match round_leader_start(rect, label, knee, self.axis()) {
+            Some((start, _)) => Some(vec![start, knee]),
+            None => round_corner(rect, knee, self.tip, clearance),
+        }
+    }
+}
+
+/// Start on the radius if it reaches the label behind the head. Otherwise
+/// allow one bend at the base, but never approach it through the head.
+fn round_leader_start(rect: [Vec2; 4], label: Vec2, base: Vec2, axis: Vec2) -> Option<(Vec2, bool)> {
+    let [a, b, c, d] = rect;
+    let [past, _] = cad_geom::vec_geom::span_through(&[[a, b], [b, c], [c, d], [d, a]], base, axis)?;
+    let straight = past.dist(base) > EPS;
+    let in_front = |p| sketch::runs_along(base, p, Vec2::ZERO, axis, EPS);
+    let anchor = if straight {
+        past
+    } else if in_front(label) {
+        sketch::extent_along(&rect, axis)?.0
+    } else {
+        label
+    };
+    if in_front(anchor) {
+        return None;
+    }
+    // Split a tight gap between white space and a visible length of line.
+    let text = rect.into_iter().collect::<Aabb2>();
+    let gap = GAP_MM.min(text.distance_to(base) * 0.5);
+    let run = cad_geom::vec_geom::polyline_outside_rect(&[anchor, base], rect, gap).pop()?;
+    Some((*run.first()?, straight))
+}
+
+/// When the entire label is in front of the turn, leave from its widest
+/// side and turn halfway across to avoid doubling back at the head.
+fn round_corner(rect: [Vec2; 4], turn: Vec2, tip: Vec2, clearance: f64) -> Option<Vec<Vec2>> {
+    let across = |p| sketch::width_across(turn, tip, p);
+    let anchor = rect.into_iter().max_by(|&a, &b| across(a).abs().total_cmp(&across(b).abs()))?;
+    let side = across(anchor);
+    let ([_, behind], _) = cad_geom::circle_points::radial_through(tip, turn, GAP_MM)?;
+    let offset = (side.abs() * 0.5).max(GAP_MM).max(clearance);
+    let (corner, _) = sketch::line_copy(behind, tip, side_of(side) * offset)?;
+    let gap = GAP_MM.min(rect.into_iter().collect::<Aabb2>().distance_to(turn) * 0.5);
+    cad_geom::vec_geom::polyline_outside_rect(&[anchor, corner, turn], rect, gap).pop()
 }
 
 /// A text's place on paper, when it has its own.

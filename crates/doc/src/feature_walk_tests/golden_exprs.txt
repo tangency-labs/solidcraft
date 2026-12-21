@@ -74,6 +74,7 @@ form
   inputs:
     Fit tolerance = form.tolerance (Length)
   expressions: form.tolerance
+surface_tspline
 dogbone
   inputs:
     Bit Diameter = dogbone.diameter (Length)
@@ -707,6 +708,7 @@ surface_rebuild
   inputs:
     Tolerance = srebuild.tolerance (Length)
   expressions: srebuild.tolerance
+edit_face
 surface_morph
   inputs:
     Scale factor = smorph.scale (Unitless)
