@@ -5,8 +5,8 @@
 
 use std::collections::BTreeSet;
 
+use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
-use solidcraft_kernel::api::record::Vec3;
 
 use super::{Joint, JointKind, JointOrigin, Snap};
 use crate::{Document, apply_point, apply_vector};
@@ -73,35 +73,21 @@ impl Document {
                 while taken.contains(&next) {
                     next = next.saturating_sub(1);
                 }
-                let m = &o.transform;
-                out.push(Joint {
-                    id: next,
-                    // One name per occurrence; URDF export suffixes any that still coincide, one step each.
-                    name: format!("{}: {}", group.name, o.name),
-                    kind: JointKind::Rigid,
-                    a: JointOrigin::new(
-                        a,
-                        Snap::Frame { origin: apply_point(m, Vec3::ZERO), z: apply_vector(m, Vec3::Z), x: Some(apply_vector(m, Vec3::X)) },
-                    ),
-                    b: JointOrigin::new(o.id, Snap::Frame { origin: Vec3::ZERO, z: Vec3::Z, x: Some(Vec3::X) }),
-                    values: Vec::new(),
-                    limits: Vec::new(),
-                    dynamics: Vec::new(),
-                    flip: true,
-                    offset: 0.0,
-                    angle: 0.0,
-                    suppressed: false,
-                    exprs: Default::default(),
-                    offset_xy: [0.0; 2],
-                    captured: None,
-                    base_values: None,
-                    base_exprs: Vec::new(),
-                    constraint: None,
-                });
+                // One name per occurrence; URDF export suffixes any that still coincide, one step each.
+                out.push(rigid_joint(next, format!("{}: {}", group.name, o.name), a, &o.transform, o.id));
                 next = next.saturating_sub(1);
             }
         }
         out
+    }
+
+    /// The rigid joints the solver takes besides the design's own: its rigid groups' and its
+    /// welds' ([`Document::weld_joints`]), ids counting down from `u64::MAX` past the design's.
+    pub fn held_joints(&self, st: &crate::ModelState) -> Vec<Joint> {
+        let mut held = self.rigid_group_joints();
+        let welded = self.weld_joints(st, &held);
+        held.extend(welded);
+        held
     }
 
     /// The design's joints and, after them, the rigid joints its rigid groups stand for: what
@@ -114,5 +100,31 @@ impl Document {
         let mut all = self.assembly.joints.clone();
         all.extend(held);
         std::borrow::Cow::Owned(all)
+    }
+}
+
+/// A rigid joint `id` holding occurrence `b` at `m` in occurrence `a`'s frame (B's origin seen
+/// from A), as built: a rigid group's or a weld's.
+pub(super) fn rigid_joint(id: u64, name: String, a: u64, m: &crate::Mat, b: u64) -> Joint {
+    Joint {
+        id,
+        name,
+        kind: JointKind::Rigid,
+        a: JointOrigin::new(a, Snap::Frame { origin: apply_point(m, Vec3::ZERO), z: apply_vector(m, Vec3::Z), x: Some(apply_vector(m, Vec3::X)) }),
+        b: JointOrigin::new(b, Snap::Frame { origin: Vec3::ZERO, z: Vec3::Z, x: Some(Vec3::X) }),
+        values: Vec::new(),
+        limits: Vec::new(),
+        dynamics: Vec::new(),
+        flip: true,
+        offset: 0.0,
+        angle: 0.0,
+        suppressed: false,
+        exprs: Default::default(),
+        offset_xy: [0.0; 2],
+        captured: None,
+        base_values: None,
+        base_exprs: Vec::new(),
+        starts_at: None,
+        constraint: None,
     }
 }

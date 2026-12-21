@@ -2328,7 +2328,7 @@ mod tests {
     /// RAND_MAX)` of a row (none for one point), each to its rounding, so every point lies
     /// strictly inside the face's UV domain. The case's recorded row must be this sample's
     /// projection, its 3D points and normals the surface's there. The certified cases must
-    /// be exactly the [`POINTS_RECTANGULAR`] such cases, each with a committed golden row,
+    /// be exactly the [`POINTS_RECTANGULAR`] such cases, none of them known failing,
     /// and include every row of [`POINTS_MOVED`].
     #[test]
     fn rectangular_face_points_are_the_domain_grid() {
@@ -2338,15 +2338,8 @@ mod tests {
             seeds: 16,
         };
         let cases = Runner.cases(&ctx).unwrap();
-        let golden = std::fs::read_to_string(
-            crate::case::repo_root().join("crates/goldens/expected/topology.face_p2.jsonl"),
-        )
-        .unwrap();
-        let golden: std::collections::BTreeSet<String> = golden
-            .lines()
-            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-            .filter_map(|v| v.get("case")?.as_str().map(str::to_string))
-            .collect();
+        let known = crate::golden::known_failing(&crate::golden::default_dir(), "topology.face_p2")
+            .unwrap();
         // the dither's largest size in rows, and its rounding (the draw's floor is exact;
         // the subtraction, the product and the quotient round)
         let half = (RAND_MAX / 2.0).floor();
@@ -2437,7 +2430,10 @@ mod tests {
                     .unwrap_or_else(|e| panic!("{name}: normal {p}: {e:?}"));
                 assert_eq!(r.pv[2 * p + 1], nrm, "{name}: normal {p}");
             }
-            assert!(golden.contains(name), "{name}: no committed golden row");
+            assert!(
+                !known.contains_key(name),
+                "{name}: certified but listed known failing"
+            );
             covered.insert(name.clone());
         }
         println!("POINTS_GRID covered {}: {covered:?}", covered.len());

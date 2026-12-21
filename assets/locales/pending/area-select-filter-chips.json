@@ -1,0 +1,50 @@
+{
+  "en": {
+    "ui.area_filter_all": "All",
+    "ui.area_filter_bodies": "Bodies",
+    "ui.area_filter_faces": "Faces",
+    "ui.area_filter_edges": "Edges"
+  },
+  "ar": {
+    "ui.area_filter_all": "الكل",
+    "ui.area_filter_bodies": "الأجسام",
+    "ui.area_filter_faces": "الأوجه",
+    "ui.area_filter_edges": "الحواف"
+  },
+  "de": {
+    "ui.area_filter_all": "Alle",
+    "ui.area_filter_bodies": "Körper",
+    "ui.area_filter_faces": "Flächen",
+    "ui.area_filter_edges": "Kanten"
+  },
+  "he": {
+    "ui.area_filter_all": "הכול",
+    "ui.area_filter_bodies": "גופים",
+    "ui.area_filter_faces": "פאות",
+    "ui.area_filter_edges": "קצוות"
+  },
+  "ja": {
+    "ui.area_filter_all": "すべて",
+    "ui.area_filter_bodies": "ボディ",
+    "ui.area_filter_faces": "面",
+    "ui.area_filter_edges": "エッジ"
+  },
+  "ko": {
+    "ui.area_filter_all": "전체",
+    "ui.area_filter_bodies": "바디",
+    "ui.area_filter_faces": "면",
+    "ui.area_filter_edges": "모서리"
+  },
+  "vi": {
+    "ui.area_filter_all": "Tất cả",
+    "ui.area_filter_bodies": "Khối",
+    "ui.area_filter_faces": "Mặt",
+    "ui.area_filter_edges": "Cạnh"
+  },
+  "zh": {
+    "ui.area_filter_all": "全部",
+    "ui.area_filter_bodies": "实体",
+    "ui.area_filter_faces": "面",
+    "ui.area_filter_edges": "边"
+  }
+}

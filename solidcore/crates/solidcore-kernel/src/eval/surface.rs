@@ -371,6 +371,50 @@ impl SurfaceEval {
         })
     }
 
+    /// The first three derivatives of the parameter line `uv + t * direction` on an open spline
+    /// ([`EvalSurface::spline_line_derivatives`]): at the boundary, the continuation of the end
+    /// span. `None` on every other surface, at an interior knot and outside the knots.
+    pub fn spline_line_derivatives(&self, uv: [f64; 2], direction: [f64; 2]) -> Option<[Vec3; 3]> {
+        match self {
+            SurfaceEval::Eval(e, _) => e.spline_line_derivatives(uv, direction),
+            _ => None,
+        }
+    }
+
+    /// Whether the line through (u, v) square to `along` in the tangent plane is a straight line
+    /// of the surface by its form, not by a reading of its bending: every line of a plane; a
+    /// ruling of a cylinder or a cone (`S_v`), or the parameter line of a spline that is one
+    /// straight span (degree 1, two controls) in that direction, where `along` is square to that
+    /// ruling within `tilt` (the sine of the angle between them). Such a line stays straight as
+    /// the surface is continued naturally past its box, so a run along it is flat however far it
+    /// goes. False on a sphere, a torus, a revolution, a spline curved both ways, at a point that
+    /// cannot be evaluated, or for an `along` that vanishes or is not finite.
+    #[must_use]
+    pub fn straight_square_to(&self, u: f64, v: f64, along: Vec3, tilt: f64) -> bool {
+        let Some(along) = along.normalized() else {
+            return false;
+        };
+        let Some((_, su, sv)) = self.derivs(u, v) else {
+            return false;
+        };
+        let ruling = match self {
+            SurfaceEval::Eval(EvalSurface::Plane { .. }, _) => return true,
+            SurfaceEval::Cylinder { .. } | SurfaceEval::Cone { .. } => sv,
+            SurfaceEval::Eval(EvalSurface::Nurbs(n), _) => match (n.degree(), n.count()) {
+                ([_, 1], [_, 2]) => sv,
+                ([1, _], [2, _]) => su,
+                _ => return false,
+            },
+            _ => return false,
+        };
+        let Some(ruling) = ruling.normalized() else {
+            return false;
+        };
+        // `along` square to the ruling: then the line square to `along` in the tangent plane
+        // (spanned by both) is the ruling itself.
+        along.dot(ruling).abs() <= tilt
+    }
+
     /// The partial derivatives at (u, v) up to the fourth order ([`Partials`]), exactly: in closed
     /// form on the analytic surfaces (angles differentiate as `cos(t + kπ/2)`), on the display
     /// evaluator otherwise ([`EvalSurface::partials`]).
@@ -443,6 +487,23 @@ impl SurfaceEval {
     /// (not unwrapped to it).
     pub fn project(&self, p: Vec3, near: Option<[f64; 2]>, accept: f64) -> Option<[f64; 2]> {
         self.project_with(&uv::Starts::default(), p, near, accept)
+    }
+
+    /// Whether the point at `uv` is the foot of `p` on the surface: `p` lies off it along the
+    /// normal there, the part of `p − S(uv)` in the tangent plane no longer than `reach`. A
+    /// projection onto a bounded surface ([`Self::project`]) of a point beyond its parameter box
+    /// lands on the box's boundary with `p` off to the side, which is no foot. `None` where the
+    /// point cannot be evaluated or the partials are parallel (no tangent plane).
+    pub fn is_foot(&self, uv: [f64; 2], p: Vec3, reach: f64) -> Option<bool> {
+        let (q, su, sv) = self.derivs(uv[0], uv[1])?;
+        let n = su.cross(sv);
+        let nn = n.dot(n);
+        if !(nn > 0.0) || !nn.is_finite() {
+            return None;
+        }
+        let d = p - q;
+        let sideways = d - n * (d.dot(n) / nn);
+        Some(sideways.length() <= reach)
     }
 
     /// [`SurfaceEval::project`] with the search grid of a spline or revolution kept in `starts`
@@ -718,7 +779,12 @@ fn nurbs(
             "a spline surface of {nu} × {nv} points"
         )));
     }
-    let mut ctrl = Vec::with_capacity(nu * nv);
+    let mut ctrl = Vec::new();
+    ctrl.try_reserve_exact(nu * nv).map_err(|_| {
+        EvalError::TooLarge(format!(
+            "a spline surface of {nu} × {nv} points: no memory for its net"
+        ))
+    })?;
     for j in 0..nv {
         for row in rows {
             ctrl.push(
@@ -793,31 +859,70 @@ pub fn face_flux(
     loops: &[Vec<(&Curve2, bool)>],
     field: &dyn Fn(Vec3) -> Vec3,
 ) -> Option<f64> {
+    let loops: Vec<Vec<(&Curve2, bool, usize)>> = loops
+        .iter()
+        .map(|lp| {
+            lp.iter()
+                .map(|&(c, forward)| (c, forward, FLUX_PIECES))
+                .collect()
+        })
+        .collect();
+    face_flux_resolved(s, v0, &loops, field, &[])
+}
+
+/// [`face_flux`] resolved to the surface's and the pcurves' own pieces: `G`'s range in v is cut
+/// at each of `v_breaks` (the surface's v knots, sorted) and each part takes its own Gauss panels,
+/// and each use `(c, forward, pieces)` cuts its pcurve into `pieces` (at least one). With the breaks and enough pieces
+/// to put several in every knot span a pcurve crosses, no feature of a spline face lies between
+/// samples. Still a quadrature, with no bound.
+pub fn face_flux_resolved(
+    s: &SurfaceEval,
+    v0: f64,
+    loops: &[Vec<(&Curve2, bool, usize)>],
+    field: &dyn Fn(Vec3) -> Vec3,
+    v_breaks: &[f64],
+) -> Option<f64> {
     let g = |u: f64, v: f64| -> Option<f64> {
-        let (mut sum, h) = (0.0, (v - v0) / FLUX_PANELS as f64);
-        for panel in 0..FLUX_PANELS {
-            let a = v0 + h * panel as f64;
-            for (x, w) in GAUSS4 {
-                let t = a + 0.5 * h * (x + 1.0);
-                let (p, su, sv) = s.derivs(u, t)?;
-                sum += 0.5 * h * w * field(p).dot(su.cross(sv));
+        let (lo, hi, sign) = if v >= v0 { (v0, v, 1.0) } else { (v, v0, -1.0) };
+        let span = hi - lo;
+        let mut sum = 0.0;
+        let mut a = lo;
+        let inner = v_breaks.iter().copied().filter(|x| *x > lo && *x < hi);
+        for z in inner.chain(core::iter::once(hi)) {
+            // at least one panel in each part, and FLUX_PANELS over the whole range
+            let n = if span > 0.0 {
+                (FLUX_PANELS as f64 * (z - a) / span).ceil().max(1.0) as usize
+            } else {
+                1
+            };
+            let h = (z - a) / n as f64;
+            for panel in 0..n {
+                let start = a + h * panel as f64;
+                for (x, w) in GAUSS4 {
+                    let t = start + 0.5 * h * (x + 1.0);
+                    let (p, su, sv) = s.derivs(u, t)?;
+                    sum += 0.5 * h * w * field(p).dot(su.cross(sv));
+                }
             }
+            a = z;
         }
+        let sum = sign * sum;
         sum.is_finite().then_some(sum)
     };
     let mut total = 0.0;
-    for (c, forward) in loops.iter().flatten() {
+    for &(c, forward, pieces) in loops.iter().flatten() {
         let [t0, t1] = c.interval()?;
+        let count = pieces.max(1);
         let at = |k: f64| {
-            let f = k / FLUX_PIECES as f64;
+            let f = k / count as f64;
             // Exactly the ends at f = 0 and 1, whatever the interval's rounding.
-            c.eval(if *forward {
+            c.eval(if forward {
                 t0 * (1.0 - f) + t1 * f
             } else {
                 t1 * (1.0 - f) + t0 * f
             })
         };
-        for k in 0..FLUX_PIECES {
+        for k in 0..count {
             let (a, m, z) = (at(k as f64)?, at(k as f64 + 0.5)?, at(k as f64 + 1.0)?);
             total -= g(m[0], m[1])? * (z[0] - a[0]);
         }

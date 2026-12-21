@@ -1,7 +1,8 @@
 //! Copy and Paste from the keyboard and the context menu (#1480).
 
+use cad_values::Vec2;
 use serde_json::{Value, json};
-use solidcore_record::Vec2;
+use solidcraft_engine::doc::ids::ObjectId;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::{
     Sel,
@@ -58,6 +59,38 @@ fn clipboard_frame(h: &mut Harness, ctx: &egui::Context, events: Vec<egui::Event
     })
     .textures_delta
     .clear();
+}
+
+/// Text highlighted in a menu or panel label is copied as text; the model is not copied (#32953).
+#[test]
+fn ctrl_c_with_label_text_highlighted_copies_the_text_not_the_sketch_selection() {
+    let (mut h, _) = rectangle();
+    let ctx = egui::Context::default();
+    let at = |x: f32| egui::pos2(x, 5.0);
+    let button = |x: f32, pressed: bool| egui::Event::PointerButton {
+        pos: at(x),
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let frame = |ctx: &egui::Context, h: &mut Harness, events: Vec<egui::Event>| {
+        let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+            ui.add(egui::Label::new("Highlighted text").selectable(true));
+            let _ = super::handle(&mut h.app, ui.ctx());
+        });
+        output.textures_delta.clear();
+        output.platform_output.commands
+    };
+    frame(&ctx, &mut h, vec![]);
+    frame(&ctx, &mut h, vec![egui::Event::PointerMoved(at(1.0)), button(1.0, true)]);
+    frame(&ctx, &mut h, vec![egui::Event::PointerMoved(at(80.0))]);
+    frame(&ctx, &mut h, vec![button(80.0, false)]);
+    assert!(ctx.plugin::<egui::text_selection::LabelSelectionState>().lock().has_selection(), "the label text is highlighted");
+    let commands = frame(&ctx, &mut h, vec![egui::Event::Copy]);
+    assert!(h.app.session.sketch_clipboard.is_none(), "copying highlighted text must not copy the sketch selection");
+    let copied: Vec<&str> =
+        commands.iter().filter_map(|c| if let egui::OutputCommand::CopyText(text) = c { Some(text.as_str()) } else { None }).collect();
+    assert!(copied.iter().any(|text| !text.is_empty()), "egui copies the highlighted text: {commands:?}");
 }
 
 fn middle_button(pressed: bool) -> egui::Event {
@@ -138,6 +171,74 @@ fn keyboard_paste_still_works_with_and_without_middle_button() {
         clipboard_frame(&mut h, &ctx, vec![egui::Event::ModifiersChanged(modifiers), egui::Event::Paste("keyboard clipboard".into())]);
         assert_eq!(curves(&h).len(), before + 8, "keyboard paste events work after navigation ends");
     }
+}
+
+/// The macOS menu bar's Edit menu greys what would do nothing: the sketch's selection cuts and
+/// copies, Paste waits for a copy, nothing selected cuts nothing; a text field with the keyboard
+/// takes them for its own selection, and pastes clipboard text.
+#[test]
+fn the_edit_menu_offers_what_would_act() {
+    let (mut h, _) = rectangle();
+    let menu = super::edit_menu(&h.app, &h.ctx);
+    assert!(menu.cut && menu.copy && !menu.paste && !menu.paste_text && menu.select_all, "{menu:?}");
+    assert!(super::copy(&mut h.app));
+    assert!(super::edit_menu(&h.app, &h.ctx).paste, "a copy pastes");
+    h.app.run("select.clear", json!({})).unwrap();
+    let menu = super::edit_menu(&h.app, &h.ctx);
+    assert!(!menu.cut && !menu.copy && menu.paste, "{menu:?}");
+
+    let field = egui::Id::unique("edit menu field");
+    egui::text_edit::TextEditState::default().store(&h.ctx, field);
+    h.ctx.memory_mut(|m| m.request_focus(field));
+    let menu = super::edit_menu(&h.app, &h.ctx);
+    assert_eq!(menu, super::EditMenu { cut: false, copy: false, paste: false, paste_text: true, select_all: true }, "no text selected");
+    let mut state = egui::text_edit::TextEditState::default();
+    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(3))));
+    state.store(&h.ctx, field);
+    let menu = super::edit_menu(&h.app, &h.ctx);
+    assert!(menu.cut && menu.copy && menu.paste_text && !menu.paste, "{menu:?}");
+
+    // A button with the keyboard (reached with Tab) takes none of them.
+    h.ctx.memory_mut(|m| m.request_focus(egui::Id::unique("edit menu button")));
+    assert_eq!(super::edit_menu(&h.app, &h.ctx), super::EditMenu::default());
+}
+
+/// An Edit menu item chosen with the mouse does what its key does, with no key press made up where
+/// there is another way: Cut, Copy and Paste are egui's requests for them, Undo and Select All run
+/// the design's own actions, and only a text field with the keyboard gets its Undo shortcut.
+#[test]
+fn an_edit_menu_item_does_what_its_key_does() {
+    use super::MenuEdit;
+    let (mut h, _) = rectangle();
+    let ctx = egui::Context::default();
+    let mut raw = egui::RawInput::default();
+    for edit in [MenuEdit::Cut, MenuEdit::Copy, MenuEdit::Paste] {
+        super::menu_edit(&mut h.app, &ctx, &mut raw, edit);
+    }
+    let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
+    out.textures_delta.clear();
+    use egui::ViewportCommand::{RequestCopy, RequestCut, RequestPaste};
+    let mut requests = out.viewport_output.get(&egui::ViewportId::ROOT).map(|v| v.commands.clone()).unwrap_or_default();
+    requests.retain(|c| matches!(c, RequestCut | RequestCopy | RequestPaste));
+    assert_eq!(requests, vec![RequestCut, RequestCopy, RequestPaste]);
+
+    let done = h.app.session.undo.len();
+    super::menu_edit(&mut h.app, &ctx, &mut raw, MenuEdit::Undo);
+    assert_eq!(h.app.session.undo.len(), done - 1, "the design's undo runs");
+    super::menu_edit(&mut h.app, &ctx, &mut raw, MenuEdit::Redo);
+    assert_eq!(h.app.session.undo.len(), done, "and its redo");
+    h.app.run("select.clear", json!({})).unwrap();
+    super::menu_edit(&mut h.app, &ctx, &mut raw, MenuEdit::SelectAll);
+    assert!(!h.app.session.selection.is_empty(), "Select All selects");
+    assert!(raw.events.is_empty(), "no key press is made up: {:?}", raw.events);
+
+    let field = egui::Id::unique("menu edit field");
+    egui::text_edit::TextEditState::default().store(&ctx, field);
+    ctx.memory_mut(|m| m.request_focus(field));
+    super::menu_edit(&mut h.app, &ctx, &mut raw, MenuEdit::Undo);
+    assert_eq!(h.app.session.undo.len(), done, "the design is not undone");
+    let undo_key = |e: &egui::Event| matches!(e, egui::Event::Key { key: egui::Key::Z, modifiers, .. } if modifiers.command && !modifiers.shift);
+    assert!(raw.events.len() == 2 && raw.events.iter().all(undo_key), "the text field's own Undo: {:?}", raw.events);
 }
 
 #[test]
@@ -302,7 +403,7 @@ fn copied_sketch_survives_source_close_and_pastes_from_a_sketch_group_menu() {
     crate::documents::close(&mut h.app, 0, true);
     assert!(super::can_paste(&h.app) && super::pasting_features(&h.app));
     assert!(!super::pasting_bodies(&h.app) && !super::pasting_components(&h.app));
-    let group = h.app.run("browser.group", json!({"folder":"sketches","name":"Copied"})).unwrap()["group"].as_u64().unwrap();
+    let group = ObjectId::from_json(&h.app.run("browser.group", json!({"folder":"sketches","name":"Copied"})).unwrap()["group"]).unwrap();
     let item = items(&h.app, &Target::Group { id: group, scope: "c0".into() }).into_iter().find(|i| i.id == "ui.paste").unwrap();
     assert!(item.enabled);
     run_item(&mut h.app, &item, egui::Pos2::ZERO);
@@ -423,7 +524,7 @@ fn contribution_linked_design_clipboard_crosses_tabs_reuses_links_and_undoes_onc
     let file = ContributionPart::new();
     let mut app = contribution_saved_part(&file);
     assert!(super::copy(&mut app));
-    crate::documents::open_tab(&mut app, solidcraft_engine::Session::default()).unwrap();
+    crate::documents::open_tab(&mut app, solidcraft_engine_app::session()).unwrap();
     assert!(super::can_paste(&app));
     for n in 1..=2 {
         assert!(super::paste(&mut app, None), "{:?}", app.status);
@@ -452,7 +553,7 @@ fn contribution_move_copy_of_a_pasted_component_stays_with_its_document() {
     let file = ContributionPart::new();
     let mut app = contribution_saved_part(&file);
     assert!(super::copy(&mut app));
-    crate::documents::open_tab(&mut app, solidcraft_engine::Session::default()).unwrap();
+    crate::documents::open_tab(&mut app, solidcraft_engine_app::session()).unwrap();
     assert!(super::paste(&mut app, None));
     let path = crate::dialogs_move::moving(&app).expect("Move/Copy opens on the pasted component");
     crate::documents::switch(&mut app, 0);
@@ -468,12 +569,12 @@ fn contribution_move_copy_of_a_pasted_component_stays_with_its_document() {
 
 #[test]
 fn contribution_linked_paste_uses_the_pointer_and_a_numeric_move() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     let file = ContributionPart::new();
     let mut h = crate::scenario::Harness::new();
     *h.app = contribution_saved_part(&file);
     assert!(super::copy(&mut h.app));
-    crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
+    crate::documents::open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
     h.app.run("solid.box", json!({"length":80,"width":50,"height":8,"body_name":"Destination"})).unwrap();
     h.app.fit_view();
     h.frames(3);
@@ -513,7 +614,7 @@ fn contribution_linked_paste_uses_the_pointer_and_a_numeric_move() {
 
 #[test]
 fn contribution_paste_pointer_uses_parent_coordinates_and_safe_fallbacks() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::doc;
     let mut h = crate::scenario::Harness::new();
     let parent = h.app.run("component.create", json!({"name":"Parent","grounded":false})).unwrap();
@@ -551,7 +652,7 @@ fn contribution_linked_clipboard_refuses_unsaved_dirty_self_and_missing_sources(
     assert_eq!(app.session.doc, doc);
     app.run("solid.box", json!({"length":2,"width":2,"height":2,"corner":[30,0,0]})).unwrap();
     assert!(!super::copy_design(&mut app));
-    crate::documents::open_tab(&mut app, solidcraft_engine::Session::default()).unwrap();
+    crate::documents::open_tab(&mut app, solidcraft_engine_app::session()).unwrap();
     std::fs::remove_file(&file.0).unwrap();
     assert!(!super::paste(&mut app, None));
     assert!(app.session.doc.features.is_empty());
@@ -578,7 +679,7 @@ fn contribution_native_copy_paste_events_insert_the_saved_design_in_another_tab(
     h.frames(3);
     clipboard_event(&mut h, egui::Event::Copy, None);
     assert!(h.app.linked_design_clipboard.is_some());
-    crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
+    crate::documents::open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
     clipboard_event(&mut h, egui::Event::Paste("SolidCraft linked design".into()), None);
     assert_eq!(h.app.session.doc.links.len(), 1, "{:?}", h.app.status);
     assert_eq!(h.app.session.undo.len(), 1);
@@ -781,7 +882,7 @@ fn select(app: &mut crate::SolveApp, item: Value) {
 
 /// A session named `name` with a 2 mm cube "Cube", raised 10 mm.
 fn design_with_cube(name: &str) -> solidcraft_engine::Session {
-    let mut s = solidcraft_engine::Session::default();
+    let mut s = solidcraft_engine_app::session();
     s.doc_mut().name = name.into();
     s.execute("solid.box", &json!({"length":2,"width":2,"height":2,"body_name":"Cube","translate":[0,0,10]})).unwrap();
     s
@@ -816,7 +917,7 @@ fn the_last_copy_in_any_design_is_what_pastes() {
     let mut app = crate::SolveApp::new(design_with_cube("Bracket"), crate::Services::default());
     select(&mut app, json!({"type": "body", "name": "Cube"}));
     assert!(super::copy(&mut app));
-    let mut frame = solidcraft_engine::Session::default();
+    let mut frame = solidcraft_engine_app::session();
     frame.doc_mut().name = "Frame".into();
     frame.execute("solid.box", &json!({"length":1,"width":1,"height":1,"body_name":"Pin"})).unwrap();
     crate::documents::open_tab(&mut app, frame).unwrap();
@@ -841,7 +942,7 @@ fn bodies_cut_in_another_design_paste_as_copies() {
     let mut app = crate::SolveApp::new(design_with_cube("Bracket"), crate::Services::default());
     select(&mut app, json!({"type": "body", "name": "Cube"}));
     assert!(super::cut(&mut app));
-    crate::documents::open_tab(&mut app, solidcraft_engine::Session::default()).unwrap();
+    crate::documents::open_tab(&mut app, solidcraft_engine_app::session()).unwrap();
     assert!(super::paste(&mut app, None));
     assert!(app.session.model.state().body("Cube").is_some());
     crate::documents::switch(&mut app, 0);
@@ -861,7 +962,7 @@ fn a_cut_with_a_feature_leaves_another_design_nothing_to_paste() {
     app.run("select.set", json!({"items": [Sel::Feature { id: first }, Sel::Body { name: "Pin".into() }]})).unwrap();
     assert!(super::cut(&mut app));
     assert_eq!((app.cut.features.clone(), app.cut.bodies.clone()), (vec![first], vec!["Pin".to_string()]));
-    crate::documents::open_tab(&mut app, solidcraft_engine::Session::default()).unwrap();
+    crate::documents::open_tab(&mut app, solidcraft_engine_app::session()).unwrap();
     assert!(!super::can_paste(&app), "a feature stays in its design");
     crate::documents::switch(&mut app, 0);
     assert!(super::can_paste(&app), "its own design still pastes the cut");
@@ -878,7 +979,7 @@ fn components_copied_in_another_design_paste_as_independent_copies() {
     app.run("component.activate", json!({"component": 0})).unwrap();
     select(&mut app, json!({"type": "occurrence", "path": [at]}));
     assert!(super::copy(&mut app));
-    crate::documents::open_tab(&mut app, solidcraft_engine::Session::default()).unwrap();
+    crate::documents::open_tab(&mut app, solidcraft_engine_app::session()).unwrap();
     assert!(super::can_paste(&app) && super::pasting_components(&app));
     let features = app.session.doc.features.len();
     assert!(super::paste_as(&mut app, None, true));
@@ -953,14 +1054,14 @@ fn pasting_on_a_group_puts_the_copy_in_it() {
     app.run("sketch.create", json!({"plane": "XY", "name": "S"})).unwrap();
     app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]})).unwrap();
     app.run("sketch.finish", json!({})).unwrap();
-    let bodies = app.run("browser.group", json!({"folder": "bodies", "name": "Kept"})).unwrap()["group"].as_u64().unwrap();
-    let sketches = app.run("browser.group", json!({"folder": "sketches", "name": "Drawn"})).unwrap()["group"].as_u64().unwrap();
-    let paste_on = |app: &mut crate::SolveApp, group: u64| {
+    let bodies = ObjectId::from_json(&app.run("browser.group", json!({"folder": "bodies", "name": "Kept"})).unwrap()["group"]).unwrap();
+    let sketches = ObjectId::from_json(&app.run("browser.group", json!({"folder": "sketches", "name": "Drawn"})).unwrap()["group"]).unwrap();
+    let paste_on = |app: &mut crate::SolveApp, group: ObjectId| {
         let item = items(app, &Target::Group { id: group, scope: "c0".into() }).into_iter().find(|i| i.id == "ui.paste").unwrap();
         assert!(item.enabled);
         run_item(app, &item, egui::Pos2::ZERO);
     };
-    let holds = |app: &crate::SolveApp, group: u64, key: &str| app.session.doc.browser_groups.iter().any(|g| g.id == group && g.has_item(key));
+    let holds = |app: &crate::SolveApp, group: ObjectId, key: &str| app.session.doc.browser_groups.iter().any(|g| g.id == group && g.has_item(key));
     select(&mut app, json!({"type": "body", "name": "Cube"}));
     assert!(super::copy(&mut app));
     paste_on(&mut app, bodies);
@@ -1015,7 +1116,7 @@ fn paste_new_into_selected_parent_keeps_child_face_attachment() {
         .faces(0.01)
         .unwrap()
         .into_iter()
-        .find(|face| body.body.face_plane(face.index).is_some_and(|plane| plane.normal().dot(solidcore_record::Vec3::Z) > 0.999))
+        .find(|face| body.body.face_plane(face.index).is_some_and(|plane| plane.normal().dot(cad_values::Vec3::Z) > 0.999))
         .unwrap();
     let uncut_volume = app.run("inspect.measure", json!({"bodies":[body_name]})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
     app.run("sketch.create", json!({"plane":{"body":body_name,"face":face.centroid,"index":face.index,"path":source_path},"name":"Sketch2"}))
@@ -1268,16 +1369,27 @@ fn logic_passes_do_not_replay_shortcuts_or_dropped_files_between_painted_frames(
         }
     }
     let dropped = std::sync::Arc::new(Dropped(dropped_path.clone()));
+    let docs_before_drop = h.app.docs.count();
     h.ctx
         .run_ui(egui::RawInput { dropped_files: vec![dropped], ..Default::default() }, |ui| {
             h.app.logic(ui.ctx());
         })
         .drop_without_applying_deltas();
     assert!(h.ctx.input(|i| i.raw.dropped_files.is_empty()), "dropped_files must be cleared once logic reads them");
+    // The drop starts a load on the file-load thread; let it land (by logic passes, no sleeps on a
+    // fixed budget) so the count below does not race the worker. The drop opened exactly one tab.
+    let began = std::time::Instant::now();
+    while !h.app.file_load.idle() {
+        assert!(began.elapsed() < std::time::Duration::from_secs(120), "the dropped file's load went on");
+        let _ = h.ctx.run_logic(&egui::RawInput::default(), |ctx| h.app.logic(ctx));
+        std::thread::yield_now();
+    }
     let docs_after_drop = h.app.docs.count();
+    assert_eq!(docs_after_drop, docs_before_drop + 1, "the drop opens the file exactly once");
     for _ in 0..10 {
         let _ = h.ctx.run_logic(&egui::RawInput::default(), |ctx| h.app.logic(ctx));
     }
+    assert!(h.app.file_load.idle(), "logic-only passes must not queue the dropped file again");
     assert_eq!(h.app.docs.count(), docs_after_drop, "logic-only passes must not reopen dropped files");
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -1286,6 +1398,8 @@ fn logic_passes_do_not_replay_shortcuts_or_dropped_files_between_painted_frames(
 #[test]
 fn clipboard_shortcut_between_two_escapes_does_not_finish_sketch() {
     let (mut h, _) = rectangle();
+    // Only with the double-Esc preference on (off by default) could two Escapes finish it.
+    h.app.preferences.escape_twice_finishes_sketch = true;
     crate::install_logic_input_guard(&h.ctx);
     assert!(super::copy(&mut h.app));
     h.app.run("select.clear", json!({})).unwrap();

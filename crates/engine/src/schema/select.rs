@@ -12,11 +12,11 @@
 
 use std::borrow::Cow;
 
+use cad_values::Vec3;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
-use solidcore_record::Vec3;
 
 use super::check::whole;
 use crate::Sel;
@@ -42,7 +42,8 @@ pub enum SelectItem {
 /// both `index` and `point` (even `null`) is read as a [`Sel`], so is any other type; a face or
 /// edge with at most one of them is read as a [`PartialPick`], which reads only `body`, `index`
 /// and `point`.
-pub(crate) fn read_item(value: Value) -> Result<SelectItem, String> {
+#[doc(hidden)]
+pub fn read_item(value: Value) -> Result<SelectItem, String> {
     let kind = value.get("type").and_then(Value::as_str);
     if !matches!(kind, Some("face" | "edge")) || (value.get("index").is_some() && value.get("point").is_some()) {
         return serde_json::from_value(value).map(SelectItem::Exact).map_err(|e| e.to_string());
@@ -86,6 +87,7 @@ impl JsonSchema for SelectItem {
             "description": "What to select, by `type`. Keys a type doesn't read are ignored. A face or edge needs `body` and an `index` or a `point` (both are accepted); the engine finds the other.",
             "anyOf": [
                 variant("body", "A body, by name.", serde_json::json!({"name": text()}), &["name"]),
+                variant("joint_origin", "A named joint origin, by its exact name.", serde_json::json!({"name": text()}), &["name"]),
                 pick("face", "A face of a body, by index or by a point on it (world mm, within Measure's pick tolerance)."),
                 pick("edge", "An edge of a body, by index or by a point on it (world mm, within Measure's pick tolerance)."),
                 variant("vertex", "A vertex of a body, at a point.", serde_json::json!({"body": text(), "point": point()}), &["body", "point"]),
@@ -232,7 +234,8 @@ pub struct EdgeLoopResult {
 /// `select.all`: in an open sketch it selects every curve of that sketch, construction curves
 /// too, and every point of it that is on no curve; projected geometry and the sketch's origin are
 /// left out. With a drawing open and the model not focused it selects the views, dimensions,
-/// balloons and notes on one of its sheets. Otherwise it selects every shown body. It replaces the selection; refused when that
+/// balloons, notes and tables on one of its sheets; placed images require explicit selection.
+/// Otherwise it selects every shown body. It replaces the selection; refused when that
 /// would be more than 10,000 items. Not an undo step. Ctrl+A (Cmd+A).
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -365,7 +368,3 @@ pub struct BoundaryResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "select_tests.rs"]
-mod tests;

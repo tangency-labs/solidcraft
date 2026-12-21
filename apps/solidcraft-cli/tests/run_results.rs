@@ -236,6 +236,41 @@ fn a_profile_names_the_feature_and_step_part_of_each_span() {
     }
 }
 
+/// Both export paths should attribute the work before the format writer in a CLI trace.
+#[cfg(feature = "profile")]
+#[test]
+fn a_profile_shows_the_preparation_and_writer_of_each_export() {
+    let dir = Scratch::new();
+    let script = dir.script();
+    for (ext, writer) in [("step", "step_export_bodies"), ("stl", "export_mesh")] {
+        let path = dir.0.join(format!("box.{ext}"));
+        let trace_path = dir.0.join(format!("{ext}.json"));
+        let output = cli().arg("run").arg(&script).arg("--out").arg(&path).arg("--profile-out").arg(&trace_path).output().unwrap();
+        assert!(output.status.success(), "{ext}: {}", String::from_utf8_lossy(&output.stderr));
+        assert!(std::fs::metadata(path).unwrap().len() > 0);
+        let trace: Value = serde_json::from_slice(&std::fs::read(trace_path).unwrap()).unwrap();
+        let events = trace["traceEvents"].as_array().unwrap();
+        let span = |category: &str, name: &str| {
+            events
+                .iter()
+                .find(|e| e["ph"] == "X" && e["cat"] == category && e["name"] == name)
+                .unwrap_or_else(|| panic!("{ext}: missing {category} {name} in {trace}"))
+        };
+        let contains = |outer: &Value, inner: &Value| {
+            let start = |s: &Value| s["ts"].as_f64().unwrap();
+            let end = |s: &Value| start(s) + s["dur"].as_f64().unwrap();
+            assert_eq!(outer["tid"], inner["tid"], "{ext}: {outer} and {inner}");
+            assert!(start(outer) <= start(inner) && end(inner) <= end(outer), "{ext}: expected {inner} inside {outer}");
+        };
+        let command = span("command", "file.export");
+        let write = span("export", "write");
+        for stage in [span("export", "world_state"), span("export", "painted"), write] {
+            contains(command, stage);
+        }
+        contains(write, span("kernel", writer));
+    }
+}
+
 #[test]
 fn run_rejects_invalid_options_before_script_execution_or_output_writes() {
     let dir = Scratch::new();
@@ -357,7 +392,7 @@ fn cli_loads_both_design_encodings_by_contents() {
 /// dropped on open/resave, in either encoding: it opens with a warning, and saving keeps it.
 #[test]
 fn unknown_pending_concepts_preserve_the_open_design_and_output_files() {
-    use solidcraft_engine::{Session, doc, io};
+    use solidcraft_engine::{doc, io};
 
     let dir = Scratch::new();
     for version in [33, doc::format::FORMAT] {
@@ -369,7 +404,7 @@ fn unknown_pending_concepts_preserve_the_open_design_and_output_files() {
         {
             let source = dir.0.join(format!("experimental-{version}.{extension}"));
             std::fs::write(&source, &bytes).unwrap();
-            let mut session = Session::default();
+            let mut session = solidcraft_engine_app::session();
             // It opens, and the reply says what it is.
             let reply = session.execute("doc.open", &json!({"path": source})).unwrap();
             let notice = reply["newer_file"]["notice"].as_str().unwrap().to_string();
@@ -404,10 +439,10 @@ fn unknown_pending_concepts_preserve_the_open_design_and_output_files() {
 /// the rest builds, the reply names it, and the saved file still holds it, under the file's number.
 #[test]
 fn the_cli_opens_a_newer_design_and_saving_keeps_what_it_cant_read() {
-    use solidcraft_engine::{Session, doc, io};
+    use solidcraft_engine::{doc, io};
 
     let dir = Scratch::new();
-    let mut session = Session::default();
+    let mut session = solidcraft_engine_app::session();
     session.execute("solid.box", &json!({"length": 2, "width": 3, "height": 4})).unwrap();
     let mut file: Value = serde_json::from_slice(&io::write_design(&session.doc).unwrap()).unwrap();
     let newer = doc::format::format_string(doc::format::FORMAT + 1);
@@ -671,8 +706,10 @@ fn eval_rejects_unknown_options_and_missing_input_values_before_writing_a_report
 #[test]
 fn results_propagate_output_errors() {
     let dir = Scratch::new();
+    let blocked = dir.0.join("blocked");
+    std::fs::write(&blocked, b"not a folder").unwrap();
     for flag in ["--save", "--out"] {
-        let path = dir.0.join("missing").join(if flag == "--save" { "box.solidcraft" } else { "box.stl" });
+        let path = blocked.join(if flag == "--save" { "box.solidcraft" } else { "box.stl" });
         let output = cli().arg("run").arg(dir.script()).arg("--results").arg(flag).arg(&path).output().unwrap();
         assert_eq!(output.status.code(), Some(1));
         assert!(!output.stderr.is_empty());
@@ -1441,4 +1478,70 @@ fn run_param_refuses_malformed_arguments_before_anything_is_written() {
         assert!(!String::from_utf8_lossy(&output.stderr).trim().is_empty(), "{extra:?}");
         assert!(!out.exists(), "{extra:?} wrote a file");
     }
+}
+
+#[test]
+fn pulled_form_acceptance_reopens_as_the_same_editable_solid() {
+    let dir = Scratch::new();
+    let recipe = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/acceptance/forms_pulled_box.json");
+    let saved = dir.0.join("pulled-box.solidcraft");
+    let made = json_output(cli().arg("run").arg(recipe).arg("--save").arg(&saved).arg("--results").output().unwrap());
+    assert!(solidcraft_engine::io::is_design_container(&std::fs::read(&saved).unwrap()));
+
+    // The box starts on its top face, with point 0 at the negative X/Y corner.
+    let original = made[0]["points"].as_array().unwrap();
+    let pulled = made[1]["points"].as_array().unwrap();
+    assert_eq!(original.len(), 8);
+    assert_eq!(pulled.len(), 8);
+    assert_eq!(original[0], json!([-4.0, -4.0, 4.0]));
+    assert_eq!(pulled[0], json!([-4.0, -4.0, 5.0]));
+    assert_eq!(&pulled[1..], &original[1..]);
+    let faces = made[1]["faces"].as_array().unwrap();
+    assert_eq!(faces, made[0]["faces"].as_array().unwrap());
+    assert_eq!(faces.len(), 6);
+    assert!(faces.iter().all(|face| face.as_array().unwrap().len() == 4));
+    let feature = made[2]["feature"].as_u64().unwrap();
+
+    // Start a second CLI process from the saved design. Read its body before
+    // opening the Form for editing, since edit mode can roll the timeline back.
+    let inspect = dir.0.join("inspect.json");
+    std::fs::write(
+        &inspect,
+        json!({"commands": [
+            {"command":"inspect.measure","params":{}},
+            {"command":"model.body_features","params":{}},
+            {"command":"form.edit","params":{"feature":feature}},
+            {"command":"form.prototype.inspect","params":{}}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let opened = json_output(cli().arg("run").arg(inspect).arg("--in").arg(saved).arg("--results").output().unwrap());
+    let saved_bodies = made[3]["bodies"].as_array().unwrap();
+    let rebuilt_bodies = opened[0]["bodies"].as_array().unwrap();
+    assert_eq!(saved_bodies.len(), 1);
+    assert_eq!(rebuilt_bodies.len(), 1);
+    let (a, b) = (&saved_bodies[0], &rebuilt_bodies[0]);
+    for body in [a, b] {
+        assert_eq!(body["closed"], true);
+        let volume = body["volume_mm3"].as_f64().unwrap();
+        assert!(volume.is_finite() && volume > 0.0);
+    }
+    for field in ["name", "faces", "edges", "vertices", "face_types"] {
+        assert_eq!(a.get(field).unwrap(), b.get(field).unwrap(), "{field} on reopen");
+    }
+    for field in ["volume_mm3", "area_mm2"] {
+        let expected = a[field].as_f64().unwrap();
+        let actual = b[field].as_f64().unwrap();
+        assert!((actual - expected).abs() <= expected.abs() * 1e-9, "{field} changed from {expected} to {actual}");
+    }
+    let history = opened[1]["bodies"].as_array().unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0]["body"], a["name"]);
+    assert_eq!(history[0]["features"], json!([{"id":feature,"name":"Pulled box"}]));
+    let edit = &opened[3];
+    assert_eq!(edit["active"], true);
+    assert_eq!(edit["editing_feature"], feature);
+    assert_eq!(edit["points"].as_array().unwrap(), pulled);
+    assert_eq!(edit["faces"].as_array().unwrap(), faces);
 }

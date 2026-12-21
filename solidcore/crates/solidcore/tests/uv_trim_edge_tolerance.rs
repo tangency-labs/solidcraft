@@ -14,11 +14,15 @@ use solidcore::blend::feature_executive::{FeatureExecutive, RebuildBrepType};
 use solidcore::boolean::api_brep::boolean_difference;
 use solidcore::curve::curve::Curve;
 use solidcore::geom::attribute::AttributeStore;
+use solidcore::geom::axis2_placement::Axis2Placement;
 use solidcore::geom::extent1d::Extent1d;
 use solidcore::math::Point3;
 use solidcore::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
+use solidcore::nurbs::b_spline_surface::BSplineSurface;
+use solidcore::nurbs::math::CPoint;
 use solidcore::primitive::api_primitives::{create_box, create_cylinder};
 use solidcore::query::curve_surface_gap::trim_image_gap_bound;
+use solidcore::surface::surface::Surface;
 use solidcore::topology::brep::create_missing_uv_trim_curves;
 use solidcore::topology::brep::p1 as bp1;
 use solidcore::topology::brep::p10::TopologyEnv;
@@ -26,9 +30,10 @@ use solidcore::topology::brep::p2::edgeuses;
 use solidcore::topology::brep::p5::create_wire_edge_from_curve;
 use solidcore::topology::brep::p7::read_from_file;
 use solidcore::topology::database_io::FileType;
+use solidcore::topology::face::{p1 as fp1, p2 as face};
 use solidcore::topology::topology::NotifyRecords;
 use solidcore::topology::{edge, edgeuse, EdgeuseId};
-use solidcore::{Brep, EdgeId, Kernel, Vec3};
+use solidcore::{Brep, EdgeId, EntityRef, Kernel, Point2, Vec3};
 
 fn fillet1019(k: &mut Kernel) -> Brep {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -261,4 +266,198 @@ fn every_edge_use_on_a_face_gets_its_missing_uv_trim_curve() {
     let once = format!("{b:?}");
     create_missing_uv_trim_curves(&k, &mut b).unwrap();
     assert!(format!("{b:?}") == once, "a second call changed the body");
+}
+
+/// A 10 cube whose top is a flat bicubic B-spline patch, its control points at 0, 1, 7 and 10
+/// tenths of the way across each side, so an edge's trim on it is a curve, fitted, not a UV line.
+fn patch_topped_cube(k: &mut Kernel) -> Brep {
+    let mut b = create_box(k, Point3::new(0.0, 0.0, 0.0), 10.0, 10.0, 10.0).unwrap();
+    let top = bp1::faces(&b, None)
+        .unwrap()
+        .into_iter()
+        .find(|&f| {
+            let s = face::surface(&b, f).unwrap().unwrap();
+            let d = s.natural_uv_domain_with_nurb(k).unwrap();
+            let p = s.evaluate_point(k, d.mid()).unwrap();
+            (p.z - 10.0).abs() <= 1e-9
+        })
+        .unwrap();
+    let plane = face::surface(&b, top).unwrap().unwrap().copy(k).unwrap();
+    let d = plane.natural_uv_domain_with_nurb(k).unwrap();
+    let corner = |a: f64, c: f64| {
+        let u = d.u_interval().min() + a * (d.u_interval().max() - d.u_interval().min());
+        let v = d.v_interval().min() + c * (d.v_interval().max() - d.v_interval().min());
+        plane.evaluate_point(k, Point2::new(u, v)).unwrap()
+    };
+    let at = [0.0, 0.1, 0.7, 1.0];
+    let rows: Vec<Vec<CPoint>> = at
+        .iter()
+        .map(|&a| {
+            at.iter()
+                .map(|&c| {
+                    let p = corner(a, c);
+                    CPoint::new(p.x, p.y, p.z, 1.0)
+                })
+                .collect()
+        })
+        .collect();
+    let cubic = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    let nurb = solidcore::nurbs::srf_basic::Surface::new(rows, 3, 3, cubic.clone(), cubic).unwrap();
+    let owner = b.owner_identity(EntityRef::Face(top));
+    let patch = Surface::from(BSplineSurface::from_nurb(nurb, true));
+    fp1::set_surface(k, &mut b, top, owner, patch, true).unwrap();
+    b
+}
+
+/// A 10 cube whose top is a flat bicubic B-spline patch, its control points at 0, 1, 7 and 10
+/// tenths of the way across each side (so an edge's trim on it is a curve, fitted, not a UV
+/// line), the edge along x at y = 0, z = 10 moved 3e-3 up, off the patch (and still in the
+/// side y = 0), and its tolerance raised to the gap: both its trims rebuilt four times, as a
+/// boolean refits the trims of an edge it splits. Fitted at the edge's own tolerance, the
+/// patch's trim lay up to that tolerance from the edge, and `SetUVTrimCurve` raised the edge
+/// to twice its distance, so each rebuild raised it again: an imported part's edge along a
+/// 5.6e-3 wide rounding went from 2.1e-3 to 1.14e-2 in one union, and the rounding's long
+/// edges then lay within tolerance of each other; this edge went from 7.6e-3 to 2.8e-2. In a
+/// boolean (`Kernel::with_loose_trim_refit`, as here) a trim that would raise an edge that
+/// loose is now fitted again, tighter (tangency-labs/solidcore#3399, until now only in a
+/// cover test): the edge covers its gap, and later rebuilds raise it no further.
+#[test]
+fn rebuilding_a_trim_does_not_raise_its_edge_again() {
+    let mut k = Kernel::default();
+    let mut b = patch_topped_cube(&mut k);
+    let e = edge_between(&b, [[0.0, 0.0, 10.0], [10.0, 0.0, 10.0]]);
+    let gap = 3e-3;
+    let up = Axis2Placement::new(
+        Point3::new(0.0, 0.0, gap),
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+    );
+    b.edge_mut(e)
+        .unwrap()
+        .curve
+        .as_mut()
+        .unwrap()
+        .transform(&k, &up, None)
+        .unwrap();
+    edge::set_tolerance(&mut b, e, gap, true, true).unwrap();
+    let all: Vec<EdgeuseId> = edgeuses(&b, None).unwrap();
+    for &eu in &all {
+        edgeuse::p1::set_uv_trim_curve(
+            &mut b,
+            eu,
+            edgeuse::p1::UvTrimCurveArg::Null,
+            0.0,
+            true,
+            None,
+        )
+        .unwrap();
+    }
+    for &eu in &all {
+        let built = k
+            .with_loose_trim_refit(|k| {
+                edgeuse::p3::get_or_create_uv_trim_curve(k, &mut b, eu, false, false, true)
+            })
+            .unwrap();
+        built.status.unwrap();
+    }
+    let uses = b.edge(e).unwrap().edgeuses.clone();
+    let mut rounds = vec![edge::tolerance(&b, e).unwrap()];
+    for _ in 0..3 {
+        for &eu in &uses {
+            edgeuse::p1::set_uv_trim_curve(
+                &mut b,
+                eu,
+                edgeuse::p1::UvTrimCurveArg::Null,
+                0.0,
+                true,
+                None,
+            )
+            .unwrap();
+        }
+        for &eu in &uses {
+            let built = k
+                .with_loose_trim_refit(|k| {
+                    edgeuse::p3::get_or_create_uv_trim_curve(k, &mut b, eu, false, false, true)
+                })
+                .unwrap();
+            built.status.unwrap();
+        }
+        rounds.push(edge::tolerance(&b, e).unwrap());
+    }
+    assert!(rounds.iter().all(|&t| t >= gap), "{rounds:?}");
+    // (each rebuild doubled it before: 7.6e-3, 1.5e-2, 2.8e-2; now about 6.0e-3 throughout,
+    // a rebuild moving it by its fit's rounding only)
+    let first = rounds[0];
+    assert!(first <= 2.05 * gap, "{rounds:?}");
+    assert!(
+        rounds.iter().all(|&t| t <= first * (1.0 + 1e-5)),
+        "each rebuild raised the edge again: {rounds:?}"
+    );
+}
+
+/// The patch-topped cube with its edge along x at y = 0, z = 10 moved 0.05 back along x, so it
+/// starts past the patch's side, and its tolerance 0.08, covering the move, its trims built as a
+/// boolean builds them (`Kernel::with_loose_trim_refit`). Fitted at the edge's tolerance the
+/// patch's trim takes the whole edge; fitted again tighter (the edge is loose),
+/// its drop does not take the edge's start and trims the edge, and with it the trim already
+/// on the side y = 0. That refit is refused and the edge put back whole: so is the side's
+/// trim, which shares the edge's interval. Built in both orders, so whichever is the patch's,
+/// the other trim is there when it is refitted.
+#[test]
+fn a_refused_refit_leaves_the_edges_other_trim_whole() {
+    for reversed in [false, true] {
+        let mut k = Kernel::default();
+        let mut b = patch_topped_cube(&mut k);
+        let e = edge_between(&b, [[0.0, 0.0, 10.0], [10.0, 0.0, 10.0]]);
+        let back = Axis2Placement::new(
+            Point3::new(-0.05, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        );
+        b.edge_mut(e)
+            .unwrap()
+            .curve
+            .as_mut()
+            .unwrap()
+            .transform(&k, &back, None)
+            .unwrap();
+        edge::set_tolerance(&mut b, e, 0.08, true, true).unwrap();
+        let mut uses = b.edge(e).unwrap().edgeuses.clone();
+        if reversed {
+            uses.reverse();
+        }
+        for &eu in &uses {
+            edgeuse::p1::set_uv_trim_curve(
+                &mut b,
+                eu,
+                edgeuse::p1::UvTrimCurveArg::Null,
+                0.0,
+                true,
+                None,
+            )
+            .unwrap();
+        }
+        let whole = edge::interval(&b, e).unwrap();
+        for &eu in &uses {
+            let built = k
+                .with_loose_trim_refit(|k| {
+                    edgeuse::p3::get_or_create_uv_trim_curve(k, &mut b, eu, false, false, true)
+                })
+                .unwrap();
+            built.status.unwrap();
+        }
+        assert_eq!(edge::interval(&b, e).unwrap(), whole, "reversed {reversed}");
+        for &eu in &uses {
+            let Some(trim) = b.edgeuse(eu).unwrap().uv_trim_curve.as_ref() else {
+                continue;
+            };
+            let ivl = trim.natural_interval();
+            assert!(
+                (ivl.min() - whole.min()).abs() <= 1e-9 && (ivl.max() - whole.max()).abs() <= 1e-9,
+                "reversed {reversed}: a trim on {:?} for the edge's {:?}",
+                (ivl.min(), ivl.max()),
+                (whole.min(), whole.max())
+            );
+        }
+    }
 }

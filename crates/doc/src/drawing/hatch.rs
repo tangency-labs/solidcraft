@@ -10,10 +10,10 @@
 
 use std::f64::consts::FRAC_PI_4;
 
+use cad_values::{Region2, Vec2};
 use serde::{Deserialize, Serialize};
-use solidcore_record::profile::line_family::LineFamily;
-use solidcore_record::{Region2, Vec2};
-use solidcraft_kernel::hatch::{MAX_FAMILIES, Mark, clip_line_family};
+use solidcraft_kernel::api::record::profile::line_family::LineFamily;
+use solidcraft_kernel::hatch::{Mark, clip_line_family, max_families};
 
 /// The longest pattern name, in ASCII bytes.
 pub const MAX_NAME_BYTES: usize = 31;
@@ -46,7 +46,7 @@ fn continuous(angle: f64) -> LineFamily {
 impl Pattern {
     /// Check metadata and every family. A solid fill is a separate paint, not an empty pattern.
     pub fn validate(&self) -> Result<()> {
-        require(!self.families.is_empty() && self.families.len() <= MAX_FAMILIES, "a pattern needs 1 to 64 families")?;
+        require(!self.families.is_empty() && self.families.len() <= max_families(), "a pattern needs 1 to 64 families")?;
         require(!self.name.is_empty() && self.name.len() <= MAX_NAME_BYTES, "name must have 1 to 31 ASCII characters")?;
         let valid_name = self.name.as_bytes().split_first().is_some_and(|(first, rest)| {
             first.is_ascii_alphanumeric() && rest.iter().all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'-' | b'$'))

@@ -231,3 +231,25 @@ fn a_file_control_without_a_file_dialog_or_grant_has_no_browse_and_no_note() {
     assert!(solidcraft_ui_registry::rect_of("plugin-panel:plain:main:mesh:browse").is_none());
     assert!(solidcraft_ui_registry::rect_of("plugin-panel:plain:main:mesh:read-once").is_none());
 }
+
+#[test]
+fn toolbar_flags_resolve_with_disabled_missing_data() {
+    let data = |path: &str| match path {
+        "/yes" => Some(serde_json::json!(true)),
+        "/no" => Some(serde_json::json!(false)),
+        "/text" => Some(serde_json::json!("true")),
+        _ => None,
+    };
+    for (value, expected) in [
+        (serde_json::json!({"bind": "/yes"}), true),
+        (serde_json::json!({"bind": "/no"}), false),
+        (serde_json::json!({"bind": "/missing"}), false),
+        (serde_json::json!({"bind": "/text"}), false),
+        (serde_json::json!({"bind": "bad"}), false),
+        (serde_json::json!(false), false),
+        (serde_json::json!(true), true),
+    ] {
+        assert_eq!(super::resolve_flag(Some(&value), &data, true, false), expected, "{value}");
+    }
+    assert!(super::resolve_flag(None, &data, true, false));
+}

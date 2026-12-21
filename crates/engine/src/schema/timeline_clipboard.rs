@@ -12,11 +12,11 @@
 
 use std::borrow::Cow;
 
+use cad_values::Vec3;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
-use solidcore_record::Vec3;
 
 use super::check::whole;
 use super::component_link::ComponentRef;
@@ -363,7 +363,17 @@ fn script_path<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Err
 
 /// Write the design's history as a command script that rebuilds it (`solidcraft-cli eval` and
 /// `run` replay it): one step per setting and feature, and a list of what the script leaves out.
-/// A design with components or joints is refused for now. The design is not changed.
+/// Components, their placements and joints are exported. A design the script cannot rebuild is
+/// refused with a "not supported yet" error that names the case: nested components or a nested
+/// occurrence path, bodies moved between components, a model parameter outside a sketch
+/// dimension, a timeline reordered relative to creation order in a design with components or
+/// placements, an occurrence the replay would name differently, a component whose first
+/// placement is missing or another's, a joint made as an assembly constraint, a joint whose snap
+/// the export cannot express, a motion link on a joint the design does not keep, a gear,
+/// rack-and-pinion, screw or cam coupling, a standard part whose builder output was changed or
+/// cannot be rebuilt from its library entry, or whose rebuilt features would not keep their ids,
+/// a linked design whose import feature is suppressed, missing or changed or would not keep its
+/// id, or a reference to an item the design does not have. The design is not changed.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ExportScriptParams {
@@ -429,7 +439,3 @@ pub struct ExportScriptResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "timeline_clipboard_tests.rs"]
-mod tests;

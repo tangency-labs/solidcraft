@@ -6,7 +6,7 @@
 //! On Linux and FreeBSD they are the JSON file [`SYSTEM_FILE`]. A value there is mandatory: it
 //! replaces the person's own preference and the control shows as set by the organization. The
 //! same value names under `Recommended` are defaults the person may change; they are read here
-//! and not applied yet.
+//! and applied only until the person chooses a value.
 //!
 //! The machine's value wins over the user's (`HKEY_LOCAL_MACHINE` over `HKEY_CURRENT_USER`, the
 //! computer's managed preferences over the user's), value by value. A value of the wrong type or
@@ -143,13 +143,63 @@ pub const LOCKS: &[Lock] = &[
     Lock { policy: THEME_FILE, pref: "theme_follow", kind: Kind::ThemeFile },
 ];
 
+/// Security and sender controls are mandatory only.
+fn recommendable(pref: &str) -> bool {
+    !matches!(
+        pref,
+        "agent_control" | "agent_chat_turn_limit" | "ai_features" | "ai_permissions" | "ai_toolbar_button" | "connect_ai_apps" | "check_updates"
+    )
+}
+
+/// Remember explicit keys on load. Missing keys remain defaults, including after a restart.
+pub fn load_choices(app: &mut SolveApp, saved: &serde_json::Value) {
+    app.policy.untouched.clear();
+    app.policy.chosen.clear();
+    for lock in LOCKS.iter().filter(|lock| recommendable(lock.pref)) {
+        if saved.get("preferences").and_then(|p| p.get(lock.pref)).is_some() {
+            app.policy.chosen.insert(lock.pref);
+        }
+    }
+}
+
+fn apply_recommended(app: &mut SolveApp) {
+    let defaults = crate::prefs::Prefs::default();
+    for lock in LOCKS.iter().filter(|lock| recommendable(lock.pref)) {
+        let pref = lock.pref;
+        if !app.policy.recommended.settings.contains_key(pref) && !app.policy.untouched.contains_key(pref) {
+            continue;
+        }
+        if app.policy.chosen.contains(pref) || app.policy.own.contains_key(pref) {
+            continue;
+        }
+        let Some(current) = get(&app.preferences, pref) else { continue };
+        let baseline = app.policy.untouched.get(pref).cloned().or_else(|| get(&defaults, pref));
+        // A changed live value is the person's choice, even if it equals the built-in default.
+        if baseline.as_ref() != Some(&current) {
+            app.policy.chosen.insert(pref);
+            app.policy.untouched.remove(pref);
+            continue;
+        }
+        let value = app.policy.recommended.settings.get(pref).cloned().or(baseline);
+        if let Some(value) = value {
+            if !app.policy.locks(pref) {
+                set(&mut app.preferences, pref, &value);
+            }
+            app.policy.untouched.insert(pref, value);
+        }
+    }
+}
+
 /// The theme file everyone on this computer follows: its colours replace the chosen theme, and a
 /// change to the file shows within a second. Locks `theme_follow` and the theme picker.
 pub const THEME_FILE: &str = "ThemeFile";
 
-/// Features that send data outside the organization and that its policy can turn off: the
-/// policy's value name (`REG_DWORD`, 0 turns the feature off, 1 leaves it on) and the feature.
-pub const ALLOWS: &[(&str, &str)] = &[("AllowEasyPrint", "easyprint"), ("AllowProblemReports", "problem_reports")];
+/// Features that send data outside the organization, or keep a copy of a design on the
+/// computer, and that its policy can turn off: the policy's value name (`REG_DWORD`, 0 turns the
+/// feature off, 1 leaves it on) and the feature. The host reads `crash_reports` before it installs
+/// crash capture (`solidcraft_engine::crash`).
+pub const ALLOWS: &[(&str, &str)] =
+    &[("AllowCrashReports", "crash_reports"), ("AllowEasyPrint", "easyprint"), ("AllowProblemReports", "problem_reports")];
 
 /// A preference's value, as a policy sets it.
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
@@ -173,6 +223,15 @@ pub const MAX_FEED_URL: usize = 2048;
 
 /// The longest organization name shown, in characters; a longer one is cut.
 pub const MAX_NAME: usize = 64;
+
+/// The folder SolidCraft writes its log in (`crate::log_file`), in place of
+/// `<data folder>/logs`: a `REG_SZ` or `REG_EXPAND_SZ` full path, in which each `%NAME%` is
+/// the environment variable `NAME` of the person running SolidCraft (`%LOCALAPPDATA%`,
+/// `%USERNAME%`). Mandatory only; it locks nothing.
+pub const LOG_FOLDER: &str = "LogFolder";
+
+/// The longest [`LOG_FOLDER`] read, in bytes; a longer one is not set.
+pub const MAX_LOG_FOLDER: usize = 4096;
 
 /// The macOS preference domain of the managed values: the app's bundle identifier.
 pub const MACOS_DOMAIN: &str = "io.tangencylabs.solidcraft";
@@ -215,6 +274,9 @@ pub struct Layer {
     /// [`ORGANIZATION_NAME`], cleaned: one line, no control or direction characters, at most
     /// [`MAX_NAME`] characters, never empty.
     pub organization: Option<String>,
+    /// [`LOG_FOLDER`] with its variables filled in: a full path on one line, at most
+    /// [`MAX_LOG_FOLDER`] bytes.
+    pub log_folder: Option<std::path::PathBuf>,
     /// [`SETTINGS_PROFILE`] paths, highest priority first (a lower layer's follows the higher
     /// one's, so [`apply_settings_profile`] can fall back when a file is unusable): each one
     /// line, no control characters, at most [`crate::theme_files::MAX_FOLLOW_PATH`] characters,
@@ -271,6 +333,13 @@ impl Layer {
                 on
             }
         };
+        let log_folder = get(LOG_FOLDER).and_then(|value| {
+            let folder = log_folder(&value);
+            if folder.is_none() {
+                log::warn!("policy: {LOG_FOLDER} is {value:?}, not a full path on one line with only variables that are set; ignored");
+            }
+            folder
+        });
         let update_check_hours = match get(UPDATE_CHECK_INTERVAL) {
             None => None,
             Some(Value::Number(hours)) if (MIN_CHECK_HOURS..=MAX_CHECK_HOURS).contains(&hours) => Some(hours),
@@ -304,7 +373,16 @@ impl Layer {
             }
             None => None,
         };
-        Layer { settings, allowed, usage_statistics, update_check_hours, organization: text(ORGANIZATION_NAME), update_feed_url, settings_profiles }
+        Layer {
+            settings,
+            allowed,
+            usage_statistics,
+            update_check_hours,
+            organization: text(ORGANIZATION_NAME),
+            log_folder,
+            update_feed_url,
+            settings_profiles,
+        }
     }
 
     /// [`CHECK_FOR_UPDATES`]: whether update checks run.
@@ -329,6 +407,7 @@ impl Layer {
             || self.organization.is_some()
             || !self.settings_profiles.is_empty()
             || self.update_feed_url.is_some()
+            || self.log_folder.is_some()
     }
 
     /// `self`, with `under` for the values `self` leaves unset.
@@ -351,6 +430,7 @@ impl Layer {
             usage_statistics: self.usage_statistics.or(under.usage_statistics),
             update_check_hours: self.update_check_hours.or(under.update_check_hours),
             organization: self.organization.or(under.organization),
+            log_folder: self.log_folder.or(under.log_folder),
             settings_profiles,
             update_feed_url: self.update_feed_url.or(under.update_feed_url),
         }
@@ -418,6 +498,38 @@ fn parse(kind: Kind, value: &Value) -> Option<Setting> {
         (Kind::ThemeFile, Value::Text(text)) => crate::theme_files::follow_path(text).ok().filter(|path| !path.is_empty()).map(Setting::Text),
         _ => None,
     }
+}
+
+/// `value` as a [`LOG_FOLDER`], its variables taken from this process's environment.
+fn log_folder(value: &Value) -> Option<std::path::PathBuf> {
+    log_folder_in(value, &|name| std::env::var(name).ok())
+}
+
+/// `value` as a [`LOG_FOLDER`]: trimmed, each `%NAME%` replaced by `var(NAME)`, then a full
+/// path (a relative one would depend on where SolidCraft was started) without control
+/// characters, at most [`MAX_LOG_FOLDER`] bytes; None for anything else. A variable that is
+/// not set or is empty, a lone `%`, or a name with a separator in it is None, not a folder
+/// with `%` in its name: two people would share it.
+fn log_folder_in(value: &Value, var: &dyn Fn(&str) -> Option<String>) -> Option<std::path::PathBuf> {
+    let Value::Text(text) = value else { return None };
+    let text = text.trim();
+    if text.len() > MAX_LOG_FOLDER {
+        return None;
+    }
+    let mut parts = text.split('%');
+    let mut folder = parts.next().map(str::to_owned)?;
+    while let Some(name) = parts.next() {
+        // A name needs its closing `%`: the part after it is the text that follows.
+        let after = parts.next()?;
+        if name.is_empty() || name.contains(['/', '\\']) || name.chars().any(char::is_control) {
+            return None;
+        }
+        let set = var(name).filter(|value| !value.trim().is_empty())?;
+        folder.push_str(&set);
+        folder.push_str(after);
+    }
+    let path = std::path::Path::new(&folder);
+    (folder.len() <= MAX_LOG_FOLDER && !folder.chars().any(char::is_control) && path.is_absolute()).then(|| path.to_path_buf())
 }
 
 /// The preference `pref` of `p` (None: not one of [`LOCKS`]).
@@ -505,9 +617,13 @@ fn layout_id(layout: crate::ui_kit::LayoutMode) -> &'static str {
 /// What the administrator set. The default is an unmanaged computer.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Policy {
+    /// Last default shown for each preference the person has not changed.
+    pub untouched: BTreeMap<&'static str, Setting>,
+    /// Preferences explicitly present in a saved file or set through the control channel.
+    pub chosen: std::collections::BTreeSet<&'static str>,
     /// Enforced: the person cannot change these.
     pub mandatory: Layer,
-    /// Defaults the person may change (not applied yet).
+    /// Defaults the person may change.
     pub recommended: Layer,
     /// The person's own value of each preference a mandatory value replaces, kept for when the
     /// policy goes: it is what is saved.
@@ -538,6 +654,11 @@ impl Policy {
     /// The administrator set a mandatory value: SolidCraft says it is managed.
     pub fn managed(&self) -> bool {
         self.mandatory.any()
+    }
+
+    /// The folder the administrator gave for SolidCraft's log, if any.
+    pub fn log_folder(&self) -> Option<&std::path::Path> {
+        self.mandatory.log_folder.as_deref()
     }
 
     /// The organization's name, when the administrator gave one.
@@ -577,12 +698,23 @@ impl Policy {
                 _ => None,
             })
         };
-        Policy { mandatory: layer(Some(&json)), recommended: layer(json.get(RECOMMENDED)), own: BTreeMap::new() }
+        Policy {
+            mandatory: layer(Some(&json)),
+            recommended: layer(json.get(RECOMMENDED).or_else(|| json.get("recommended"))),
+            own: BTreeMap::new(),
+            ..Policy::default()
+        }
     }
 
     /// `self`, with `under` for the values `self` leaves unset.
     fn or(self, under: Policy) -> Policy {
-        Policy { mandatory: self.mandatory.or(under.mandatory), recommended: self.recommended.or(under.recommended), own: self.own }
+        Policy {
+            mandatory: self.mandatory.or(under.mandatory),
+            recommended: self.recommended.or(under.recommended),
+            own: self.own,
+            untouched: self.untouched,
+            chosen: self.chosen,
+        }
     }
 }
 
@@ -675,14 +807,13 @@ pub fn enforce_after_reset(app: &mut SolveApp) {
 }
 
 fn enforce_keeping(app: &mut SolveApp, keep_own: bool) {
-    if app.policy.mandatory.settings.is_empty() {
-        return;
-    }
+    let previous_units = app.preferences.default_units.clone();
+    apply_recommended(app);
     // The organization's theme file wins over the `--theme-file` launch flag too.
     if app.policy.locks("theme_follow") {
         app.prefs_window.follow.launch = None;
     }
-    let (mut units, mut theme) = (false, keep_own);
+    let (mut units, mut theme) = (app.preferences.default_units != previous_units, keep_own);
     for (pref, setting) in app.policy.mandatory.settings.clone() {
         let Some(current) = get(&app.preferences, pref) else { continue };
         if current == setting {
@@ -699,12 +830,12 @@ fn enforce_keeping(app: &mut SolveApp, keep_own: bool) {
         crate::prefs::default_units_changed(app);
     }
     // Dark or light follows the theme in force (a theme file's palette follows it in the frame).
-    if theme && app.policy.locks("theme") {
+    if (theme && app.policy.locks("theme")) || app.policy.untouched.contains_key("theme") {
         let id = app.preferences.theme.clone();
         app.ui.dark = crate::theme_files::find(&id, &app.preferences.custom_themes).map_or(id == "dark", |f| f.base.is_dark());
     }
     // The workspace shows the layout in force (an embedded window still docks its panels).
-    if app.policy.locks("layout") {
+    if app.policy.locks("layout") || app.policy.untouched.contains_key("layout") {
         app.ui.layout = app.preferences.layout;
     }
 }
@@ -737,8 +868,30 @@ pub fn apply_settings_profile(app: &mut SolveApp) {
 /// The saved preferences hold the person's own values, not the policy's (`saved` is the object
 /// [`SolveApp::prefs`] writes): removing the policy brings the person's choices back.
 pub fn keep_own(app: &SolveApp, saved: &mut serde_json::Value) {
+    let snapshot = app.prefs_window.shell.snapshot();
+    let chosen = snapshot.map_or(&app.policy.chosen, |s| &s.policy_chosen);
+    let untouched = snapshot.map_or(&app.policy.untouched, |s| &s.policy_untouched);
+    let preferences = snapshot.map_or(&app.preferences, |s| &s.prefs);
+    let mut omitted_theme = false;
     if let Some(prefs) = saved.get_mut("preferences").and_then(serde_json::Value::as_object_mut) {
         own_values(app, prefs);
+        // Omit untouched defaults: their presence on reload would claim a user choice.
+        let defaults = crate::prefs::Prefs::default();
+        for lock in LOCKS.iter().filter(|lock| recommendable(lock.pref)) {
+            if chosen.contains(lock.pref) || app.policy.own.contains_key(lock.pref) || !app.policy.recommended.settings.contains_key(lock.pref) {
+                continue;
+            }
+            let baseline = untouched.get(lock.pref).cloned().or_else(|| get(&defaults, lock.pref));
+            let current = app.policy.own.get(lock.pref).cloned().or_else(|| get(preferences, lock.pref));
+            if current == baseline {
+                prefs.remove(lock.pref);
+                omitted_theme |= lock.pref == "theme";
+            }
+        }
+    }
+    if omitted_theme {
+        // Distinguish a recommended default from pre-theme legacy Dark/Light saves.
+        saved["theme_default"] = serde_json::Value::Bool(true);
     }
 }
 
@@ -861,7 +1014,7 @@ fn system() -> Policy {
             })
             .fold(Layer::default(), Layer::or)
     };
-    Policy { mandatory: layer(KEY), recommended: layer(&format!(r"{KEY}\{RECOMMENDED}")), own: BTreeMap::new() }
+    Policy { mandatory: layer(KEY), recommended: layer(&format!(r"{KEY}\{RECOMMENDED}")), own: BTreeMap::new(), ..Policy::default() }
 }
 
 /// The managed preferences of [`MACOS_DOMAIN`]: the computer's, then the user's for the values
@@ -941,6 +1094,118 @@ mod tests {
     fn one(policy: &str, value: Value) -> Option<Setting> {
         let pref = LOCKS.iter().find(|lock| lock.policy == policy).map(|lock| lock.pref)?;
         layer(&[(policy, value)]).settings.get(pref).cloned()
+    }
+
+    #[test]
+    fn recommendations_leave_unrelated_runtime_state_and_saved_preferences_alone() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.policy = Policy::from_json(r#"{"Recommended":{"DefaultUnits":"in"}}"#);
+        h.app.ui.layout = crate::ui_kit::LayoutMode::Docked;
+        h.app.ui.dark = !h.app.ui.dark;
+        let dark = h.app.ui.dark;
+        let original = serde_json::to_value(&h.app.preferences).unwrap();
+        enforce(&mut h.app);
+        assert_eq!(h.app.preferences.default_units, "in");
+        assert_eq!(h.app.ui.layout, crate::ui_kit::LayoutMode::Docked);
+        assert_eq!(h.app.ui.dark, dark);
+        let mut expected = original;
+        expected.as_object_mut().unwrap().remove("default_units");
+        assert_eq!(saved(&h.app), expected);
+    }
+
+    #[test]
+    fn mandatory_policy_keeps_the_persons_default_valued_choice_when_saving() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.default_units = "mm".into();
+        h.app.policy = Policy::from_json(r#"{"DefaultUnits":"ft","Recommended":{"DefaultUnits":"in"}}"#);
+        enforce(&mut h.app);
+        assert_eq!(h.app.preferences.default_units, "ft");
+        assert_eq!(saved(&h.app)["default_units"], "mm");
+    }
+
+    #[test]
+    fn recommended_defaults_respect_choices_mandatory_types_and_restart() {
+        crate::i18n::install();
+        let mut h = crate::scenario::Harness::new();
+        h.app.policy = Policy::from_json(r#"{"recommended":{"DefaultUnits":"in","Language":17,"AiFeatures":0,"CheckForUpdates":0}}"#);
+        let ai = h.app.preferences.ai_features;
+        let updates = h.app.preferences.check_updates;
+        enforce(&mut h.app);
+        assert_eq!(h.app.preferences.default_units, "in");
+        assert_eq!(h.app.preferences.language, crate::prefs::Prefs::default().language);
+        assert_eq!(h.app.preferences.ai_features, ai);
+        assert_eq!(h.app.preferences.check_updates, updates);
+        assert!(!h.app.policy.locks("default_units"));
+        let file = h.app.prefs();
+        assert!(saved(&h.app).get("default_units").is_none());
+        let mut other = crate::scenario::Harness::new();
+        other.app.policy = Policy::from_json(r#"{"Recommended":{"DefaultUnits":"cm"}}"#);
+        other.app.load_prefs(&file);
+        assert_eq!(other.app.preferences.default_units, "cm");
+        // An explicit choice equal to the built-in default still wins on restart.
+        crate::prefs::set(&mut other.app, &serde_json::json!({"default_units":"mm"})).unwrap();
+        let file = other.app.prefs();
+        h.app.load_prefs(&file);
+        assert_eq!(h.app.preferences.default_units, "mm");
+        h.app.policy.mandatory = layer(&[("DefaultUnits", Value::Text("ft".into()))]);
+        enforce(&mut h.app);
+        assert_eq!(h.app.preferences.default_units, "ft");
+        assert_eq!(saved(&h.app)["default_units"], "mm");
+    }
+
+    #[test]
+    fn recommended_choices_follow_cancel_apply_and_held_saves() {
+        crate::i18n::install();
+        let mut h = crate::scenario::Harness::new();
+        h.app.policy = Policy::from_json(r#"{"Recommended":{"DefaultUnits":"in"}}"#);
+        enforce(&mut h.app);
+        h.call("ui.prefs", serde_json::json!({"open":"Layout"}));
+        h.call("ui.prefs", serde_json::json!({"default_units":"cm"}));
+        enforce(&mut h.app);
+        assert!(saved(&h.app).get("default_units").is_none());
+        h.call("ui.prefs", serde_json::json!({"button":"cancel"}));
+        assert_eq!(h.app.preferences.default_units, "in");
+        assert!(!h.app.policy.chosen.contains("default_units"));
+        assert!(saved(&h.app).get("default_units").is_none());
+        h.app.policy.recommended = layer(&[("DefaultUnits", Value::Text("ft".into()))]);
+        enforce(&mut h.app);
+        assert_eq!(h.app.preferences.default_units, "ft");
+        h.call("ui.prefs", serde_json::json!({"open":"Layout"}));
+        h.call("ui.prefs", serde_json::json!({"default_units":"ft"}));
+        h.call("ui.prefs", serde_json::json!({"button":"apply"}));
+        h.call("ui.prefs", serde_json::json!({"default_units":"cm"}));
+        h.call("ui.prefs", serde_json::json!({"button":"cancel"}));
+        assert_eq!(saved(&h.app)["default_units"], "ft");
+    }
+
+    #[test]
+    fn recommended_control_records_only_successful_explicit_choices() {
+        crate::i18n::install();
+        let mut h = crate::scenario::Harness::new();
+        h.app.policy = Policy::from_json(r#"{"Recommended":{"DefaultUnits":"in"}}"#);
+        enforce(&mut h.app);
+        crate::prefs::control(&mut h.app, &serde_json::json!({})).unwrap();
+        assert!(!h.app.policy.chosen.contains("default_units"));
+        assert!(crate::prefs::control(&mut h.app, &serde_json::json!({"default_units":"invalid"})).is_err());
+        assert!(!h.app.policy.chosen.contains("default_units"));
+        crate::prefs::control(&mut h.app, &serde_json::json!({"default_units":"in"})).unwrap();
+        assert_eq!(saved(&h.app)["default_units"], "in");
+    }
+
+    #[test]
+    fn recommended_theme_omission_is_distinct_from_legacy_light() {
+        crate::i18n::install();
+        let mut h = crate::scenario::Harness::new();
+        h.app.policy = Policy::from_json(r#"{"Recommended":{"Theme":"light"}}"#);
+        enforce(&mut h.app);
+        let file = h.app.prefs();
+        assert!(saved(&h.app).get("theme").is_none());
+        let mut other = crate::scenario::Harness::new();
+        other.app.policy = Policy::from_json(r#"{"Recommended":{"Theme":"dark"}}"#);
+        other.app.load_prefs(&file);
+        assert_eq!(other.app.preferences.theme, "dark");
+        other.app.load_prefs(r#"{"dark":false,"preferences":{}}"#);
+        assert_eq!(other.app.preferences.theme, "light");
     }
 
     #[test]
@@ -1123,6 +1388,69 @@ mod tests {
         for nothing in [Value::Text(String::new()), Value::Text(" \n\u{200B} ".into()), Value::Number(1)] {
             assert_eq!(name(nothing), None);
         }
+    }
+
+    #[test]
+    fn the_log_folder_is_a_full_path_on_one_line_and_anything_else_is_not_set() {
+        let folder = |v: Value| layer(&[(LOG_FOLDER, v)]).log_folder;
+        let full = if cfg!(windows) { r"C:\ProgramData\ACME\SolidCraft logs" } else { "/var/log/acme/solidcraft" };
+        assert_eq!(folder(Value::Text(format!("  {full} "))).as_deref(), Some(std::path::Path::new(full)));
+        for hostile in [
+            Value::Text(String::new()),
+            Value::Text("  ".into()),
+            Value::Text("logs".into()),
+            Value::Text("../logs".into()),
+            Value::Text(format!("{full}\nother")),
+            Value::Text(format!("{full}\u{0}")),
+            Value::Text(format!("{full}{}", "x".repeat(MAX_LOG_FOLDER))),
+            Value::Number(1),
+        ] {
+            assert_eq!(folder(hostile.clone()), None, "{hostile:?}");
+        }
+        let json = serde_json::json!({ LOG_FOLDER: full }).to_string();
+        let set = Policy::from_json(&json);
+        assert_eq!(set.log_folder(), Some(std::path::Path::new(full)));
+        assert!(set.managed(), "a log folder alone makes the computer managed");
+        assert_eq!(set.locked(), Vec::<&str>::new(), "it locks no preference");
+        let recommended = serde_json::json!({ RECOMMENDED: { LOG_FOLDER: full } }).to_string();
+        assert_eq!(Policy::from_json(&recommended).log_folder(), None, "only a mandatory value moves the log");
+        let under = Policy::from_json(&json);
+        assert_eq!(Policy::default().or(under).log_folder(), Some(std::path::Path::new(full)), "the user's value when the machine sets none");
+    }
+
+    #[test]
+    fn a_log_folder_fills_in_each_variable_and_one_not_set_leaves_it_unset() {
+        let (local, data) =
+            if cfg!(windows) { (r"C:\Users\alice\AppData\Local", r"C:\ProgramData") } else { ("/home/alice/.local/share", "/var/lib") };
+        let var = |name: &str| match name {
+            "LOCALAPPDATA" => Some(local.to_owned()),
+            "PROGRAMDATA" => Some(data.to_owned()),
+            "USERNAME" => Some("alice".to_owned()),
+            "BLANK" => Some("  ".to_owned()),
+            _ => None,
+        };
+        let folder = |text: &str| log_folder_in(&Value::Text(text.into()), &var);
+        let sep = std::path::MAIN_SEPARATOR;
+        assert_eq!(folder(&format!("%LOCALAPPDATA%{sep}ACME{sep}logs")), Some(std::path::PathBuf::from(format!("{local}{sep}ACME{sep}logs"))));
+        assert_eq!(folder(&format!(" %PROGRAMDATA%{sep}logs{sep}%USERNAME% ")), Some(std::path::PathBuf::from(format!("{data}{sep}logs{sep}alice"))));
+        for refused in [
+            "%NOT_SET%/logs".to_owned(),
+            format!("{data}{sep}%BLANK%"),
+            format!("{data}{sep}100%"),
+            format!("{data}{sep}%%"),
+            format!("{data}{sep}%USERNAME%{sep}%"),
+            format!("{data}{sep}a%b{sep}c%"),
+            "%USERNAME%/logs".to_owned(),
+            format!("%PROGRAMDATA%{sep}{}", "x".repeat(MAX_LOG_FOLDER)),
+            "%".repeat(MAX_LOG_FOLDER),
+        ] {
+            assert_eq!(folder(&refused), None, "{refused}");
+        }
+        let long = format!("{data}{sep}%USERNAME%");
+        let huge = |_: &str| Some("x".repeat(MAX_LOG_FOLDER));
+        assert_eq!(log_folder_in(&Value::Text(long), &huge), None, "the filled-in path is held to the same length");
+        let newline = |_: &str| Some("a\nb".to_owned());
+        assert_eq!(log_folder_in(&Value::Text(format!("{data}{sep}%USERNAME%")), &newline), None, "a variable can't add a second line");
     }
 
     #[test]
@@ -1666,7 +1994,7 @@ mod tests {
         crate::i18n::install();
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
-        h.app.services.pick_program = Some(Box::new(|| Box::pin(async { None })));
+        h.app.services.pick_program = Some(Box::new(|_| Box::pin(async { None })));
         h.app.preferences.send_slicer = "prusa".into();
         h.app.policy = Policy::from_json(r#"{"Slicer": " Orca "}"#);
         h.frame();
@@ -1861,6 +2189,7 @@ mod tests {
         let admx = include_str!(concat!(env!("OUT_DIR"), "/package-inputs/packaging/windows/policies/solidcraft.admx"));
         let adml = include_str!(concat!(env!("OUT_DIR"), "/package-inputs/packaging/windows/policies/en-US/solidcraft.adml"));
         for name in LOCKS.iter().map(|lock| lock.policy).chain(ALLOWS.iter().map(|(policy, _)| *policy)).chain([
+            LOG_FOLDER,
             ORGANIZATION_NAME,
             USAGE_STATISTICS,
             UPDATE_CHECK_INTERVAL,

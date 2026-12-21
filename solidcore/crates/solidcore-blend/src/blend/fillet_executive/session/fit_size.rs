@@ -24,7 +24,8 @@
 //! the executive its candidates in the fork's order; it notes them as the fork does. The
 //! fork's map of faces is keyed by face pointer; the port visits faces in id order (the
 //! least size is noted either way; ties keep the first face's solver). Every loop is bounded by fixed counts (32 steps, 60 bisections,
-//! 60 or 40 golden-section steps, halvings down to a millionth of the radius); there is no
+//! 60 or 40 golden-section steps, a root search of at most 65 steps, halvings down to a
+//! millionth of the radius); there is no
 //! recursion. The knife chamfer's limit is a closed form over the body's vertices, line ends
 //! and circle points, one pass over its faces and edges.
 
@@ -32,6 +33,7 @@
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 use crate::blend::blend_corner::end::{ball_touching_with, end_face_runs_on_past_a_side_edge};
 use crate::blend::blend_corner::swept::SweptSolvers;
+use crate::blend::edge_support::FanParameter;
 use crate::blend::fillet_corner::p3::FilletCorner;
 use crate::blend::fillet_executive::p3::FaceFit;
 use crate::blend::fillet_executive::session::ball_regular::{
@@ -41,10 +43,12 @@ use crate::blend::fillet_executive::session::SolverObject;
 use crate::blend::fillet_executive::FitKind;
 use crate::blend::fillet_geom::p1::FilletBrep;
 use crate::blend::fillet_solver::p1::{
-    test_manifold_tangent_rollover, FilletSolverType, FilletSurfaceGeneratorType, SeamDomain,
+    test_manifold_tangent_rollover, FilletSolverType, FilletSurfaceGeneratorType, RolledEdge,
+    SeamDomain,
 };
 use crate::error::blend::{BlendFailure, SolverFailure};
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
+use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::SolverOperation;
 use crate::geom::tol::zone_tol3d;
@@ -52,7 +56,7 @@ use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::intersect::surface_intersector::p1::{SrfIndex, TsectPnt};
 use crate::kernel::Kernel;
 use crate::math::det;
-use crate::math::{Point2, Point3, Vec3, BIG_DOUBLE, EFF_ZERO};
+use crate::math::{Point2, Point3, Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQRT, PI};
 use crate::query::api_queries::edge_bounding_box;
 use crate::query::face::p1::{point_3d_classify, Point3dClassifyOptions};
 use crate::surface::surface::p4::NoObject;
@@ -274,18 +278,335 @@ fn smos_min(a: f64, b: f64) -> f64 {
     }
 }
 
-/// The state of `sm_BallThrough`'s `h`: the solver's base surfaces, their domains, the
-/// guess for the other face's foot and that foot.
-struct Through {
+/// Radians to degrees factor.
+const RAD_TO_DEG: f64 = 180.0 / PI;
+
+/// Degrees to radians factor.
+const DEG_TO_RAD: f64 = PI / 180.0;
+
+/// The analytic spine and normal fan of an edge support (`OffsetSurface(-sigma r, pipe)` where
+/// the offset collapses `pipe` onto its 1D spine curve, so every point drop onto the collapsed
+/// surface is singular across the fan). Evaluating the spine and clamping the direction into
+/// the normal fan gives a continuous signed distance `(c - f) . n_fan` in closed form instead
+/// of degenerate 2D global point solves on the collapsed offset surface.
+#[derive(Debug, Clone, Copy)]
+enum EdgeSpine {
+    /// Circular spine of a torus pipe (`FanParameter::V`).
+    Circle {
+        origin: Point3,
+        x: Vec3,
+        y: Vec3,
+        z: Vec3,
+        major: f64,
+        fan_mid: f64,
+        fan_half: f64,
+        /// `(cos, sin)` of the lower and upper fan boundary angles in the `(rho, z)` tube plane.
+        lo_cs: (f64, f64),
+        hi_cs: (f64, f64),
+    },
+    /// Straight spine segment of a cylindrical pipe (`FanParameter::U`).
+    Line {
+        origin: Point3,
+        x: Vec3,
+        y: Vec3,
+        z: Vec3,
+        z_min: f64,
+        z_max: f64,
+        fan_mid: f64,
+        fan_half: f64,
+        /// Unit normals at the lower and upper fan boundaries in the `(x, y)` plane.
+        n_lo: Vec3,
+        n_hi: Vec3,
+    },
+}
+
+impl EdgeSpine {
+    /// Extracts the collapsed pipe's spine and fan when `base` is an edge support for `fan`.
+    fn from_surface(
+        base: &Surface,
+        fan: FanParameter,
+        nat: &Extent2d,
+        domain: &Extent2d,
+    ) -> Option<Self> {
+        let SurfaceKind::OffsetSurface(off) = base.kind() else {
+            return None;
+        };
+        let d = off.offset_distance().abs();
+        match (fan, off.base_surface().kind()) {
+            (FanParameter::V, SurfaceKind::Torus(torus))
+                if !torus.base().swap_uv()
+                    && !torus.inside_out()
+                    && torus.major_radius() > 0.0
+                    && (torus.minor_radius() - d).abs()
+                        <= EFF_ZERO_SQRT * (1.0 + torus.minor_radius()) =>
+            {
+                let pos = torus.base().position();
+                let step = torus.base().step_uv_domain();
+                let fan_lo = step.min().y;
+                let fan_hi = step.max().y;
+                let fan_span = fan_hi - fan_lo;
+                let major = torus.major_radius();
+                if !(major.is_finite()
+                    && major > 0.0
+                    && fan_span.is_finite()
+                    && fan_span > 0.0
+                    && fan_span < 360.0)
+                {
+                    return None;
+                }
+                let lo_rad = fan_lo * DEG_TO_RAD;
+                let hi_rad = fan_hi * DEG_TO_RAD;
+                Some(Self::Circle {
+                    origin: pos.origin(),
+                    x: pos.x_axis(),
+                    y: pos.y_axis(),
+                    z: pos.z_axis(),
+                    major,
+                    fan_mid: fan_lo + 0.5 * fan_span,
+                    fan_half: 0.5 * fan_span,
+                    lo_cs: (det::cos(lo_rad), det::sin(lo_rad)),
+                    hi_cs: (det::cos(hi_rad), det::sin(hi_rad)),
+                })
+            }
+            (FanParameter::U, SurfaceKind::Cone(cone))
+                if cone.is_cylinder()
+                    && !cone.rev().swap_uv()
+                    && (cone.base_radius() - d).abs()
+                        <= EFF_ZERO_SQRT * (1.0 + cone.base_radius()) =>
+            {
+                let pos = cone.rev().position();
+                let step = cone.rev().step_uv_domain();
+                let fan_lo = step.min().x;
+                let fan_hi = step.max().x;
+                let fan_span = fan_hi - fan_lo;
+                if !(fan_span.is_finite() && fan_span > 0.0 && fan_span < 360.0) {
+                    return None;
+                }
+                let v_len = nat.max().y - nat.min().y;
+                let (z0, z1) = if v_len > EFF_ZERO {
+                    let h = cone.top_height() - cone.bot_height();
+                    let map = |v: f64| cone.bot_height() + (v - nat.min().y) / v_len * h;
+                    (map(domain.min().y), map(domain.max().y))
+                } else {
+                    (cone.bot_height(), cone.top_height())
+                };
+                if !(z0.is_finite() && z1.is_finite()) {
+                    return None;
+                }
+                let (x, y) = (pos.x_axis(), pos.y_axis());
+                let lo_rad = fan_lo * DEG_TO_RAD;
+                let hi_rad = fan_hi * DEG_TO_RAD;
+                Some(Self::Line {
+                    origin: pos.origin(),
+                    x,
+                    y,
+                    z: pos.z_axis(),
+                    z_min: smos_min(z0, z1),
+                    z_max: smos_max(z0, z1),
+                    fan_mid: fan_lo + 0.5 * fan_span,
+                    fan_half: 0.5 * fan_span,
+                    n_lo: x * det::cos(lo_rad) + y * det::sin(lo_rad),
+                    n_hi: x * det::cos(hi_rad) + y * det::sin(hi_rad),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Distance `||c - f||` to the spine and signed distance `(c - f) . nj` along the unit fan
+    /// normal `nj` closest in angle to `c - f`: exact Euclidean distance inside the fan and
+    /// exact signed distance to the adjacent face's tangent plane outside it. Well-defined even
+    /// on a circle's axis (where every spine point is equidistant with `dr = -major`).
+    fn distance_and_signed(&self, c: Point3) -> (f64, f64) {
+        match *self {
+            Self::Circle {
+                origin,
+                x,
+                y,
+                z,
+                major,
+                fan_mid,
+                fan_half,
+                lo_cs,
+                hi_cs,
+            } => {
+                let w = c - origin;
+                let (wx, wy, wz) = (w.dot(x), w.dot(y), w.dot(z));
+                let r_c = det::hypot(wx, wy);
+                let dr = r_c - major;
+                let dist = det::hypot(dr, wz);
+                if !(dist > EFF_ZERO) {
+                    return (0.0, 0.0);
+                }
+                let phi = det::atan2(wz, dr) * RAD_TO_DEG;
+                let diff = (phi - fan_mid + 180.0).rem_euclid(360.0) - 180.0;
+                let signed = if diff.abs() <= fan_half {
+                    dist
+                } else if diff < 0.0 {
+                    dr * lo_cs.0 + wz * lo_cs.1
+                } else {
+                    dr * hi_cs.0 + wz * hi_cs.1
+                };
+                (dist, signed)
+            }
+            Self::Line {
+                origin,
+                x,
+                y,
+                z,
+                z_min,
+                z_max,
+                fan_mid,
+                fan_half,
+                n_lo,
+                n_hi,
+            } => {
+                let w = c - origin;
+                let (wx, wy, wz) = (w.dot(x), w.dot(y), w.dot(z));
+                let z_clamped = smos_max(z_min, smos_min(z_max, wz));
+                let foot = origin + z * z_clamped;
+                let d = c - foot;
+                let dist = c.distance(foot);
+                let r_xy = det::hypot(wx, wy);
+                if !(r_xy > EFF_ZERO) {
+                    return (dist, 0.0);
+                }
+                let phi = det::atan2(wy, wx) * RAD_TO_DEG;
+                let diff = (phi - fan_mid + 180.0).rem_euclid(360.0) - 180.0;
+                let signed = if diff.abs() <= fan_half {
+                    r_xy
+                } else if diff < 0.0 {
+                    d.dot(n_lo)
+                } else {
+                    d.dot(n_hi)
+                };
+                (dist, signed)
+            }
+        }
+    }
+
+    /// Unique closest point on the spine to `c`, or `None` on a circle's axis.
+    fn foot(&self, c: Point3) -> Option<Point3> {
+        match *self {
+            Self::Circle {
+                origin,
+                x,
+                y,
+                major,
+                ..
+            } => {
+                let w = c - origin;
+                let (wx, wy) = (w.dot(x), w.dot(y));
+                let r_c = det::hypot(wx, wy);
+                if !(r_c > EFF_ZERO) {
+                    return None;
+                }
+                let rho_hat = (x * wx + y * wy) * (1.0 / r_c);
+                Some(origin + rho_hat * major)
+            }
+            Self::Line {
+                origin,
+                z,
+                z_min,
+                z_max,
+                ..
+            } => {
+                let wz = (c - origin).dot(z);
+                Some(origin + z * smos_max(z_min, smos_min(z_max, wz)))
+            }
+        }
+    }
+}
+
+/// Prepared per-solver data reused across repeated [`ball_touching`] / [`ball_through_at`]
+/// queries along boundary edges: avoids re-cloning both base surfaces, recomputing their
+/// extended domains, and re-fetching the filleted edge's curve on every sample.
+pub(super) struct BallSearch {
     bases: [Surface; 2],
     domains: [Extent2d; 2],
     radii: [f64; 2],
-    guess: Option<Point2>,
-    foot_at: Point3,
+    rolled_edges: [Option<RolledEdge>; 2],
+    spines: [Option<EdgeSpine>; 2],
+    approx_tol_3d: f64,
+    edge: Option<(crate::curve::curve::Curve, Extent1d, bool)>,
 }
 
-impl Through {
-    /// `Toward`: the point of face `k`'s surface at `uv` (past the base's domain, on its
+impl BallSearch {
+    /// Prepares the solver's base surfaces, extended domains, and analytic edge spines once.
+    ///
+    /// # Errors
+    /// `SM_ERR_NULL_POINTER` without both offset surfaces; those of the domain setup.
+    pub(super) fn prepare(k: &Kernel, solver: &mut SolverObject) -> Result<Self> {
+        let (bases, radii, rolled_edges, approx_tol_3d) = {
+            let base = solver.base();
+            let s0 = base.surface(0)?.ok_or_else(offset_surface_missing)?;
+            let s1 = base.surface(1)?.ok_or_else(offset_surface_missing)?;
+            (
+                [
+                    s0.surface.base_surface().clone(),
+                    s1.surface.base_surface().clone(),
+                ],
+                [
+                    s0.surface.offset_distance().abs(),
+                    s1.surface.offset_distance().abs(),
+                ],
+                base.rolled_edges,
+                base.approx_tol_3d,
+            )
+        };
+        let nats = [
+            bases[0].natural_uv_domain_with_nurb(k)?,
+            bases[1].natural_uv_domain_with_nurb(k)?,
+        ];
+        let mut domains = nats;
+        {
+            let ops = ops_of(solver);
+            for (base, domain) in bases.iter().zip(domains.iter_mut()) {
+                ops.setup_offset_extension(k, base, domain)?;
+            }
+        }
+        let spines = [
+            rolled_edges[0]
+                .and_then(|r| EdgeSpine::from_surface(&bases[0], r.fan, &nats[0], &domains[0])),
+            rolled_edges[1]
+                .and_then(|r| EdgeSpine::from_surface(&bases[1], r.fan, &nats[1], &domains[1])),
+        ];
+        Ok(Self {
+            bases,
+            domains,
+            radii,
+            rolled_edges,
+            spines,
+            approx_tol_3d,
+            edge: None,
+        })
+    }
+
+    /// Prepares [`Self::prepare`] together with the filleted edge's evaluation curve and
+    /// interval for [`Self::ball_through_at`].
+    ///
+    /// # Errors
+    /// Those of [`Self::prepare`] and the filleted edge lookups.
+    pub(super) fn prepare_with_edge(
+        k: &Kernel,
+        target: &Brep,
+        solver: &mut SolverObject,
+    ) -> Result<Self> {
+        let mut search = Self::prepare(k, solver)?;
+        let edgeuse = solver.base().edgeuse(0)?.ok_or_else(|| {
+            SolidError::blend_solver(OP, SolverFailure::SolverEdgeUseMissing { index: 0 })
+        })?;
+        let e = eu::edge(target, edgeuse)?.ok_or_else(|| edgeuse_without_edge(edgeuse))?;
+        let curve = edge::evaluation_curve(target, e)?
+            .ok_or_else(|| edge_without_curve(e))?
+            .clone();
+        let ivl = edge::interval(target, e)?;
+        let closed = edge::is_closed(target, e)?;
+        search.edge = Some((curve, ivl, closed));
+        Ok(search)
+    }
+
+    /// `Toward`: the point of face `rail`'s surface at `uv` (past the base's domain, on its
     /// extension) and the normal toward the ball there, `(offset - base) / r`.
     fn toward(
         &self,
@@ -315,6 +636,231 @@ impl Through {
         }
         let r = self.radii.get(rail).copied().unwrap_or(0.0);
         Ok((on, (off - on) / r))
+    }
+
+    /// [`ball_touching`] reusing this prepared solver state.
+    pub(super) fn ball_touching(
+        &self,
+        k: &Kernel,
+        solver: &mut SolverObject,
+        lk: usize,
+        q: Point3,
+        max: f64,
+        ratio: Option<[f64; 2]>,
+    ) -> Result<Option<(f64, f64, Point3)>> {
+        if lk > 1 {
+            return Err(SolidError::blend(
+                OP,
+                BlendFailure::SolverFaceIndexInvalid { index: lk },
+            ));
+        }
+        let ratio = ratio.unwrap_or([1.0, 1.0]);
+        let lj = 1 - lk;
+        if !(self.radii[0] > EFF_ZERO) || !(self.radii[1] > EFF_ZERO) {
+            return Ok(None);
+        }
+        // A side rolled onto a sharp edge has a fan of normals rather than a single face normal
+        // ray from `q`.
+        if self.rolled_edges.get(lk).copied().flatten().is_some() {
+            return Ok(None);
+        }
+        let (ratio_k, ratio_j) = (
+            ratio.get(lk).copied().unwrap_or(1.0),
+            ratio.get(lj).copied().unwrap_or(1.0),
+        );
+        // A negative ratio is a conic's offset past its face (an acute wedge with unequal
+        // setbacks, #31223): the centre lies on the far side of that face from the other one,
+        // so the side of it that `h` must start on is the other, and `h` is turned over. Each
+        // offset's length is its ratio's size; with both positive nothing changes, bit for bit.
+        let side_j = if ratio_j < 0.0 { -1.0 } else { 1.0 };
+        let (ratio_k, ratio_j) = (ratio_k.abs(), ratio_j.abs());
+        let reach = max * (ratio_k + ratio_j);
+        let (Some(base_k), Some(domain_k)) = (self.bases.get(lk), self.domains.get(lk)) else {
+            return Err(null_defect(RAIL_IS_A_FACE));
+        };
+
+        // When the other side rolled onto a sharp edge, evaluate its collapsed pipe's spine and
+        // normal fan in closed form instead of running degenerate 2D global drops.
+        if let Some(spine) = self.spines.get(lj).copied().flatten() {
+            k.check_cancelled(OP)?;
+            let (dist0, signed0) = spine.distance_and_signed(q);
+            let h_0 = side_j * signed0;
+            if dist0 > 2.0 * reach + self.approx_tol_3d {
+                return Ok(None);
+            }
+            if !(h_0 > 0.0) {
+                return Ok(None);
+            }
+            k.check_cancelled(OP)?;
+            let drop =
+                base_k.drop_point::<NoObject>(k, q, domain_k, &DropPointOptions::default())?;
+            if !drop.success {
+                return Ok(None);
+            }
+            let (_, n) = self.toward(k, solver, lk, drop.result_uv)?;
+            if !(n.x.is_finite() && n.y.is_finite() && n.z.is_finite()) {
+                return Ok(None);
+            }
+            let mut h_edge = |rho: f64| -> Result<Option<f64>> {
+                let c = q + n * (rho * ratio_k);
+                let (_, signed) = spine.distance_and_signed(c);
+                Ok(Some(side_j * (signed - rho * ratio_j)))
+            };
+            let mut lo = 0.0;
+            let mut h_lo = h_0;
+            for i in 1..=STEPS {
+                let hi = max * i as f64 / STEPS as f64;
+                let Some(h_hi) = h_edge(hi)? else {
+                    break;
+                };
+                if h_hi > 0.0 {
+                    lo = hi;
+                    h_lo = h_hi;
+                    continue;
+                }
+                let Some(rho) = root_between(&mut h_edge, (lo, h_lo), (hi, h_hi))? else {
+                    break;
+                };
+                let centre = q + n * (rho * ratio_k);
+                let Some(foot) = spine.foot(centre) else {
+                    break;
+                };
+                return Ok(Some((rho, q.distance(foot), centre)));
+            }
+            return Ok(None);
+        }
+
+        let (Some(base_j), Some(domain_j)) = (self.bases.get(lj), self.domains.get(lj)) else {
+            return Err(null_defect(RAIL_IS_A_FACE));
+        };
+        k.check_cancelled(OP)?;
+        let foot0 = base_j.drop_point::<NoObject>(k, q, domain_j, &DropPointOptions::default())?;
+        if !foot0.success {
+            return Ok(None); // as `h` at rho = 0 finds it
+        }
+        let (f0, nj0) = self.toward(k, solver, lj, foot0.result_uv)?;
+        if q.distance(f0) > 2.0 * reach + self.approx_tol_3d {
+            return Ok(None);
+        }
+        // Reuse the rho = 0 drop on `base_j` directly instead of dropping `q` a second time.
+        let h_0 = side_j * (q - f0).dot(nj0);
+        if !(h_0 > 0.0) {
+            return Ok(None); // q not on the ball's side of the other face
+        }
+        k.check_cancelled(OP)?;
+        let drop = base_k.drop_point::<NoObject>(k, q, domain_k, &DropPointOptions::default())?;
+        if !drop.success {
+            return Ok(None);
+        }
+        let (_, n) = self.toward(k, solver, lk, drop.result_uv)?;
+        if !(n.x.is_finite() && n.y.is_finite() && n.z.is_finite()) {
+            return Ok(None);
+        }
+        let mut guess = Some(foot0.result_uv);
+        let mut foot_at = f0;
+        // h(rho) = <c - f, n'> - rho: `None` where c drops on no point of the other face
+        let mut h = |solver: &mut SolverObject, rho: f64| -> Result<Option<f64>> {
+            let c = q + n * (rho * ratio_k);
+            k.check_cancelled(OP)?;
+            let foot = base_j.drop_point::<NoObject>(
+                k,
+                c,
+                domain_j,
+                &DropPointOptions {
+                    guess_uv: guess,
+                    ..DropPointOptions::default()
+                },
+            )?;
+            if !foot.success {
+                return Ok(None);
+            }
+            guess = Some(foot.result_uv);
+            let (f, nj) = self.toward(k, solver, lj, foot.result_uv)?;
+            let value = side_j * ((c - f).dot(nj) - rho * ratio_j);
+            foot_at = f;
+            Ok(Some(value))
+        };
+        let mut lo = 0.0;
+        let mut h_lo = h_0;
+        for i in 1..=STEPS {
+            let hi = max * i as f64 / STEPS as f64;
+            let Some(h_hi) = h(solver, hi)? else {
+                break;
+            };
+            if h_hi > 0.0 {
+                lo = hi;
+                h_lo = h_hi;
+                continue;
+            }
+            let Some(rho) = root_between(&mut |rho| h(solver, rho), (lo, h_lo), (hi, h_hi))? else {
+                break;
+            };
+            // the fork's pdChord: h at rho again for its foot
+            let _ = h(solver, rho)?;
+            let chord = q.distance(foot_at);
+            return Ok(Some((rho, chord, q + n * (rho * ratio_k))));
+        }
+        Ok(None)
+    }
+
+    /// [`ball_through_at`] reusing this prepared solver and filleted-edge state.
+    pub(super) fn ball_through_at(
+        &self,
+        k: &Kernel,
+        target: &Brep,
+        solver: &mut SolverObject,
+        lk: usize,
+        q: Point3,
+        max: f64,
+        ratio: Option<[f64; 2]>,
+    ) -> Result<Option<(f64, f64, f64)>> {
+        let Some((rho, chord, centre)) = self.ball_touching(k, solver, lk, q, max, ratio)? else {
+            return Ok(None);
+        };
+        let on_edge = |curve: &crate::curve::curve::Curve, ivl: Extent1d, closed: bool| {
+            let dropped = curve.drop_point(
+                k,
+                &ivl,
+                centre,
+                None,
+                EFF_ZERO,
+                None,
+                SolverOperation::Minimize,
+            )?;
+            let ends = 1.0e-9 * (1.0 + ivl.length());
+            let found = dropped.success
+                && (closed
+                    || (dropped.parameter > ivl.min() + ends
+                        && dropped.parameter < ivl.max() - ends));
+            Ok(found.then_some((rho, chord, dropped.parameter)))
+        };
+        if let Some((curve, ivl, closed)) = &self.edge {
+            return on_edge(curve, *ivl, *closed);
+        }
+        let edgeuse = solver.base().edgeuse(0)?.ok_or_else(|| {
+            SolidError::blend_solver(OP, SolverFailure::SolverEdgeUseMissing { index: 0 })
+        })?;
+        let e = eu::edge(target, edgeuse)?.ok_or_else(|| edgeuse_without_edge(edgeuse))?;
+        let curve = edge::evaluation_curve(target, e)?.ok_or_else(|| edge_without_curve(e))?;
+        let ivl = edge::interval(target, e)?;
+        let closed = edge::is_closed(target, e)?;
+        on_edge(&curve, ivl, closed)
+    }
+
+    /// [`ball_through`] reusing this prepared solver and filleted-edge state.
+    pub(super) fn ball_through(
+        &self,
+        k: &Kernel,
+        target: &Brep,
+        solver: &mut SolverObject,
+        lk: usize,
+        q: Point3,
+        max: f64,
+        ratio: Option<[f64; 2]>,
+    ) -> Result<Option<(f64, f64)>> {
+        Ok(self
+            .ball_through_at(k, target, solver, lk, q, max, ratio)?
+            .map(|(rho, chord, _)| (rho, chord)))
     }
 }
 
@@ -356,30 +902,14 @@ fn ball_through_at(
     max: f64,
     ratio: Option<[f64; 2]>,
 ) -> Result<Option<(f64, f64, f64)>> {
-    let Some((rho, chord, centre)) = ball_touching(k, solver, lk, q, max, ratio)? else {
-        return Ok(None);
-    };
-    // the ball's centre square to the filleted edge within it, not past an end
-    let edgeuse = solver.base().edgeuse(0)?.ok_or_else(|| {
-        SolidError::blend_solver(OP, SolverFailure::SolverEdgeUseMissing { index: 0 })
-    })?;
-    let e = eu::edge(target, edgeuse)?.ok_or_else(|| edgeuse_without_edge(edgeuse))?;
-    let curve = edge::evaluation_curve(target, e)?.ok_or_else(|| edge_without_curve(e))?;
-    let ivl = edge::interval(target, e)?;
-    let dropped = curve.drop_point(
-        k,
-        &ivl,
-        centre,
-        None,
-        EFF_ZERO,
-        None,
-        SolverOperation::Minimize,
-    )?;
-    let ends = 1.0e-9 * (1.0 + ivl.length());
-    let found = dropped.success
-        && (edge::is_closed(target, e)?
-            || (dropped.parameter > ivl.min() + ends && dropped.parameter < ivl.max() - ends));
-    Ok(found.then_some((rho, chord, dropped.parameter)))
+    if lk > 1 {
+        return Err(SolidError::blend(
+            OP,
+            BlendFailure::SolverFaceIndexInvalid { index: lk },
+        ));
+    }
+    let search = BallSearch::prepare(k, solver)?;
+    search.ball_through_at(k, target, solver, lk, q, max, ratio)
 }
 
 /// [`ball_through`]'s ball without its test against the filleted edge's ends: its radius, the
@@ -398,113 +928,148 @@ fn ball_touching(
             BlendFailure::SolverFaceIndexInvalid { index: lk },
         ));
     }
-    let ratio = ratio.unwrap_or([1.0, 1.0]);
-    let (bases, radii) = {
-        let base = solver.base();
-        let s0 = base.surface(0)?.ok_or_else(offset_surface_missing)?;
-        let s1 = base.surface(1)?.ok_or_else(offset_surface_missing)?;
-        (
-            [
-                s0.surface.base_surface().clone(),
-                s1.surface.base_surface().clone(),
-            ],
-            [
-                s0.surface.offset_distance().abs(),
-                s1.surface.offset_distance().abs(),
-            ],
-        )
-    };
-    let mut domains = [
-        bases[0].natural_uv_domain_with_nurb(k)?,
-        bases[1].natural_uv_domain_with_nurb(k)?,
-    ];
-    {
-        let ops = ops_of(solver);
-        for (base, domain) in bases.iter().zip(domains.iter_mut()) {
-            ops.setup_offset_extension(k, base, domain)?;
-        }
-    }
-    let lj = 1 - lk;
-    if !(radii[0] > EFF_ZERO) || !(radii[1] > EFF_ZERO) {
+    let search = BallSearch::prepare(k, solver)?;
+    search.ball_touching(k, solver, lk, q, max, ratio)
+}
+
+/// Not the fork's: the fork's root of `h` between `a` and `b` (`h(a) > 0 >= h(b)`, their values
+/// given), found in fewer evaluations. The fork bisected 60 times, one evaluation each (on a
+/// pair of planes, a drop and two evaluations), to the resolution of the doubles: halving
+/// stalls at adjacent doubles after some 47 of them, and the answer is the middle of the last
+/// bracket. Here a bracket `[ra, rb]` of the same sign change is first narrowed to `2 eps`
+/// (`eps = 2 EPSILON b`) by regula falsi with the Illinois rule (the value kept at an end the
+/// last two steps did not move is halved), each point moved no further from the bracket's
+/// middle than leaves it as narrow as halving would after as many steps, plus one (the
+/// projection of the ITP search: Oliveira and Takahashi, ACM TOMS 47, 2020), and at least
+/// `eps` inside it; that takes a few evaluations where `h` is smooth, never more than halving
+/// to `2 eps` plus one. Then the fork's 60 halvings are replayed: a middle at or below `ra`
+/// takes `h > 0`, one at or above `rb` takes `h <= 0` (as `h` has them where its sign changes
+/// once in `[a, b]`), and only a middle inside `(ra, rb)` is evaluated, narrowing it; inside
+/// a bracket of `2 eps`, a handful of doubles, that is a few more. So the answer is the
+/// fork's own wherever `h` changes sign once between `a` and `b`, bit for bit, and its
+/// refusals name the same sizes. `None` where `h` has no value at a point it is asked at, as
+/// for the bisection.
+///
+/// # Errors
+/// Those of `h`.
+fn root_between(
+    h: &mut dyn FnMut(f64) -> Result<Option<f64>>,
+    (a, fa): (f64, f64),
+    (b, fb): (f64, f64),
+) -> Result<Option<f64>> {
+    root_of_halvings(h, (a, fa), (b, fb), 60)
+}
+
+/// [`root_between`] for a bisection of `halvings` halvings of `[a, b]` (the fork's 60 there):
+/// the bracket is narrowed only as far as those halvings resolve, `2 eps` with `eps` the larger
+/// of `2 EPSILON b` and the last halving's half width, then the halvings are replayed, so the
+/// answer is that bisection's own, bit for bit, wherever `h` changes sign once in `[a, b]`.
+///
+/// # Errors
+/// Those of `h`.
+fn root_of_halvings(
+    h: &mut dyn FnMut(f64) -> Result<Option<f64>>,
+    (a, fa): (f64, f64),
+    (b, fb): (f64, f64),
+    halvings: u32,
+) -> Result<Option<f64>> {
+    let last = (b - a) * det::powi(0.5_f64, i32::try_from(halvings).unwrap_or(i32::MAX)) * 0.5;
+    let eps = smos_max(2.0 * f64::EPSILON * b.abs(), last);
+    let Some((mut ra, mut rb)) = narrowed(h, (a, fa), (b, fb), eps)? else {
         return Ok(None);
-    }
-    let mut st = Through {
-        bases,
-        domains,
-        radii,
-        guess: None,
-        foot_at: Point3::UNDEF,
     };
-    let (Some(base_k), Some(domain_k)) = (st.bases.get(lk), st.domains.get(lk)) else {
-        return Err(null_defect(RAIL_IS_A_FACE));
-    };
-    let drop = base_k.drop_point::<NoObject>(k, q, domain_k, &DropPointOptions::default())?;
-    if !drop.success {
-        return Ok(None);
-    }
-    let (_, n) = st.toward(k, solver, lk, drop.result_uv)?;
-    let (ratio_k, ratio_j) = (
-        ratio.get(lk).copied().unwrap_or(1.0),
-        ratio.get(lj).copied().unwrap_or(1.0),
-    );
-    // h(rho) = <c - f, n'> - rho: `None` where c drops on no point of the other face
-    let h = |st: &mut Through, solver: &mut SolverObject, rho: f64| -> Result<Option<f64>> {
-        let c = q + n * (rho * ratio_k);
-        let (Some(base_j), Some(domain_j)) = (st.bases.get(lj), st.domains.get(lj)) else {
-            return Err(null_defect(RAIL_IS_A_FACE));
-        };
-        let foot = base_j.drop_point::<NoObject>(
-            k,
-            c,
-            domain_j,
-            &DropPointOptions {
-                guess_uv: st.guess,
-                ..DropPointOptions::default()
-            },
-        )?;
-        if !foot.success {
-            return Ok(None);
-        }
-        st.guess = Some(foot.result_uv);
-        let (f, nj) = st.toward(k, solver, lj, foot.result_uv)?;
-        let value = (c - f).dot(nj) - rho * ratio_j;
-        st.foot_at = f;
-        Ok(Some(value))
-    };
-    let mut lo = 0.0;
-    match h(&mut st, solver, 0.0)? {
-        Some(h_lo) if h_lo > 0.0 => {}
-        _ => return Ok(None), // q not on the ball's side of the other face
-    }
-    for i in 1..=STEPS {
-        let hi = max * i as f64 / STEPS as f64;
-        let Some(h_hi) = h(&mut st, solver, hi)? else {
-            return Ok(None);
-        };
-        if h_hi > 0.0 {
-            lo = hi;
-            continue;
-        }
-        let (mut a, mut b) = (lo, hi);
-        for _ in 0..60 {
-            let mid = 0.5 * (a + b);
-            let Some(h_mid) = h(&mut st, solver, mid)? else {
+    // the halvings of [a, b], evaluating only inside (ra, rb)
+    let (mut lo, mut hi) = (a, b);
+    for _ in 0..halvings {
+        let mid = 0.5 * (lo + hi);
+        let above = if mid <= ra {
+            true
+        } else if mid >= rb {
+            false
+        } else {
+            let Some(h_mid) = h(mid)? else {
                 return Ok(None);
             };
             if h_mid > 0.0 {
-                a = mid;
+                ra = mid;
+                true
             } else {
-                b = mid;
+                rb = mid;
+                false
             }
+        };
+        if above {
+            lo = mid;
+        } else {
+            hi = mid;
         }
-        let rho = 0.5 * (a + b);
-        // the fork's pdChord: h at rho again for its foot
-        let _ = h(&mut st, solver, rho)?;
-        let chord = q.distance(st.foot_at);
-        return Ok(Some((rho, chord, q + n * (rho * ratio_k))));
     }
-    Ok(None)
+    Ok(Some(0.5 * (lo + hi)))
 }
+
+/// [`root_between`]'s first stage: a bracket `[a, b]` of the root of `h` (`h(a) > 0 >= h(b)`)
+/// no wider than `2 eps` (`eps = 2 EPSILON b` for [`root_between`]), by Illinois regula falsi
+/// with the ITP projection, in at most as many evaluations as halving to that width takes,
+/// plus one. `None` where `h` has no value at a point it is asked at.
+///
+/// # Errors
+/// Those of `h`.
+fn narrowed(
+    h: &mut dyn FnMut(f64) -> Result<Option<f64>>,
+    (mut a, mut fa): (f64, f64),
+    (mut b, mut fb): (f64, f64),
+    eps: f64,
+) -> Result<Option<(f64, f64)>> {
+    let w0 = b - a;
+    // halving's count to a bracket of 2 eps, plus one; `scale` is eps 2^(that count): the
+    // projection's radius about the middle is `scale - width / 2`, `scale` halved each step
+    let (mut most, mut halved, mut scale) = (1_usize, w0, 2.0 * eps);
+    while halved > 2.0 * eps && most <= ITP_MOST {
+        halved *= 0.5;
+        scale *= 2.0;
+        most += 1;
+    }
+    let mut last = 0_i8;
+    for _ in 0..most {
+        let width = b - a;
+        if !(width > 2.0 * eps) {
+            break;
+        }
+        let middle = 0.5 * (a + b);
+        let reach = (scale - 0.5 * width).max(0.0);
+        scale *= 0.5;
+        let mut x = (fa * b - fb * a) / (fa - fb);
+        if !x.is_finite() {
+            x = middle;
+        }
+        // into [middle - reach, middle + reach], then at least eps inside the bracket
+        x = x.min(middle + reach).max(middle - reach);
+        x = x.min(b - eps).max(a + eps);
+        let Some(fx) = h(x)? else {
+            return Ok(None);
+        };
+        if fx > 0.0 {
+            a = x;
+            fa = fx;
+            if last > 0 {
+                fb *= 0.5;
+            }
+            last = 1;
+        } else {
+            b = x;
+            fb = fx;
+            if last < 0 {
+                fa *= 0.5;
+            }
+            last = -1;
+        }
+    }
+    Ok(Some((a, b)))
+}
+
+/// The most halvings [`root_between`] allows for: a bracket as wide as `b` to `4 EPSILON b`
+/// takes 51.
+const ITP_MOST: usize = 64;
 
 /// Not the fork's (#20314): the radius at which the corner of two constant balls `a` and `b`
 /// that roll on one face, meeting at `corner`, leaves that face: the ball of that radius
@@ -562,6 +1127,8 @@ pub fn corner_leaves_face(
     // the bound is looked for up to twice the blend's own size, as for a rail alone
     let max = 2.0 * radius;
     let blended = [blended_of(a)?, blended_of(b)?];
+    let search_a = BallSearch::prepare_with_edge(k, target, a)?;
+    let search_b = BallSearch::prepare_with_edge(k, target, b)?;
     let mut found: Option<f64> = None;
     for e in crate::topology::face::p4::edges(target, face, None, false, None)? {
         if blended.contains(&Some(e)) {
@@ -581,8 +1148,8 @@ pub fn corner_leaves_face(
         let gap =
             |a: &mut SolverObject, b: &mut SolverObject, t: f64| -> Result<Option<(f64, f64)>> {
                 let q = curve.evaluate_point(k, ivl.evaluate(smos_max(0.0, smos_min(1.0, t))))?;
-                let x = ball_through(k, target, a, ra, q, max, None)?;
-                let y = ball_through(k, target, b, rb, q, max, None)?;
+                let x = search_a.ball_through(k, target, a, ra, q, max, None)?;
+                let y = search_b.ball_through(k, target, b, rb, q, max, None)?;
                 Ok(match (x, y) {
                     (Some((x, _)), Some((y, _))) => Some((x - y, 0.5 * (x + y))),
                     _ => None,
@@ -626,6 +1193,204 @@ pub fn corner_leaves_face(
     Ok(found)
 }
 
+/// How [`largest_size_on_its_faces`] sizes a solver's blend: what the size measures, the
+/// ratio of its two offsets to it, the largest size looked for, and its two edge uses (each
+/// on the face its rail of that index rolls on).
+struct Sizing {
+    kind: FitKind,
+    ratio: [f64; 2],
+    max: f64,
+    edgeuses: [EdgeuseId; 2],
+    /// Not upstream (T-7073): a chamfer whose equal setback is held at every station, that
+    /// setback. Its ball through a boundary point is sized by the setback it holds there
+    /// ([`held_setback`]) over this one: a [`FitKind::Scale`] factor.
+    station: Option<f64>,
+}
+
+/// Not upstream (T-7073): the setback a chamfer held at every station takes where its ball
+/// of radius `rho` touches both faces with its feet `chord` apart. The feet's normals turn
+/// by the wedge's supplement, so `chord = 2 rho cos(w / 2)` and the setback in both tangent
+/// planes is `rho / tan(w / 2)` (`ChamferDefinition::station_offsets` inverted). `None` where
+/// the chord is not shorter than the ball's diameter (no wedge).
+fn held_setback(rho: f64, chord: f64) -> Option<f64> {
+    let c = chord / (2.0 * rho);
+    let s2 = 1.0 - c * c;
+    (rho > 0.0 && c > 0.0 && s2 > 0.0).then(|| rho * c / s2.sqrt())
+}
+
+/// The [`Sizing`] of `solver`'s blend (the head of `SmFilletSolver::LargestSizeOnItsFaces`):
+/// a ball by its radius, a chord blend by its chord, two offsets by one factor on both.
+/// `None` for a radius law (no single size), a solver of another kind, or one without its
+/// edge uses or offset surfaces.
+///
+/// # Errors
+///
+/// Those of the solver's lookups.
+fn sizing_of(solver: &SolverObject) -> Result<Option<Sizing>> {
+    let mut kind = FitKind::Radius;
+    let base = solver.base();
+    let (Some(eu0), Some(eu1)) = (base.edgeuse(0)?, base.edgeuse(1)?) else {
+        return Ok(None);
+    };
+    let off = match (base.surface(0)?, base.surface(1)?) {
+        (Some(a), Some(b)) => [
+            a.surface.offset_distance().abs(),
+            b.surface.offset_distance().abs(),
+        ],
+        _ => return Ok(None),
+    };
+    let mut ratio = [1.0, 1.0];
+    // the bound is looked for up to twice the blend's own size (5e8c9c1)
+    let mut max = 2.0 * off[0];
+    let mut station = None;
+    let solver_type = solver.solver_type()?;
+    let (rolls, on_edge) = rolls_a_ball(solver);
+    if rolls {
+        if on_edge {
+            return Ok(None); // a radius law: no single size
+        }
+    } else if solver_type == FilletSolverType::ConstDist && base.station_setbacks().is_none() {
+        kind = FitKind::Chord; // a ball of any radius, sized by its chord
+        max = 20.0 * smos_max(off[0], off[1]);
+    } else if let (FilletSolverType::ConstDist, Some([a, b])) =
+        (solver_type, base.station_setbacks())
+    {
+        // (T-7073) an equal setback held at every station: sized by the setback its ball
+        // holds where it touches the boundary, as a factor of its own. Two setbacks that
+        // differ are not sized here yet (their ratio of offsets follows the wedge).
+        if a != b || !(a > 0.0) {
+            return Ok(None);
+        }
+        kind = FitKind::Scale;
+        station = Some(a);
+        max = 20.0 * smos_max(off[0], off[1]);
+    } else if solver_type == FilletSolverType::ConstRadius && off[0] > 0.0 && off[1] > 0.0 {
+        kind = FitKind::Scale; // both offsets scaled together
+                               // a conic's offsets signed in its wedge: one past its face is negative (#31223)
+        ratio = match &base.chamfer {
+            Some(chamfer) => match chamfer.offsets() {
+                Ok([a, b]) => [off[0].copysign(a), off[1].copysign(b)],
+                Err(_) => off,
+            },
+            None => off,
+        };
+        max = 2.0; // the factor, twice the blend's own (1), as for a ball
+    } else {
+        return Ok(None);
+    }
+    Ok(Some(Sizing {
+        kind,
+        ratio,
+        max,
+        edgeuses: [eu0, eu1],
+        station,
+    }))
+}
+
+/// Not the fork's (SolidCraft #27668): the size at which `solver`'s rail on its face `face`
+/// passes through `q`, a point of that face's surface that may lie past an end of the
+/// filleted edge (a rail runs on past the edge's ends to the faces that end the blend):
+/// sized as [`largest_size_on_its_faces`] sizes a point of the face's boundary, without
+/// its test of the ball's centre against the edge's ends. `None` where no ball up to twice
+/// the blend's own size touches `q` and the other face, for a blend it does not size, a
+/// rail rolled onto another face, or a face the solver does not roll on.
+///
+/// # Errors
+///
+/// Those of [`ball_through`]'s search and the topology lookups.
+pub fn size_reaching(
+    k: &Kernel,
+    target: &Brep,
+    solver: &mut SolverObject,
+    face: FaceId,
+    q: Point3,
+) -> Result<Option<(f64, FitKind)>> {
+    let Some(Sizing {
+        kind,
+        ratio,
+        max,
+        edgeuses,
+        station,
+    }) = sizing_of(solver)?
+    else {
+        return Ok(None);
+    };
+    if solver.base().rolled_faces.iter().any(Option::is_some) {
+        return Ok(None);
+    }
+    let mut rail = None;
+    for (lk, edgeuse) in edgeuses.into_iter().enumerate() {
+        if eu::face(target, edgeuse)? == Some(face) {
+            rail = Some(lk);
+        }
+    }
+    let Some(lk) = rail else {
+        return Ok(None);
+    };
+    Ok(
+        ball_touching(k, solver, lk, q, max, Some(ratio))?.and_then(|(rho, chord, _)| {
+            if let Some(own) = station {
+                held_setback(rho, chord).map(|d| (d / own, kind))
+            } else if kind == FitKind::Chord {
+                Some((chord, kind))
+            } else {
+                Some((rho, kind))
+            }
+        }),
+    )
+}
+
+/// Whether edge `e` of face `face` lies between `face` and the face `other` or another face on
+/// `other`'s surface (the same sphere, plane, cylinder or cone, within `tolerance`): a place
+/// where `face` meets that surface again.
+///
+/// # Errors
+/// Those of the topology lookups.
+fn meets_surface_of(
+    target: &Brep,
+    e: EdgeId,
+    face: FaceId,
+    other: FaceId,
+    tolerance: f64,
+) -> Result<bool> {
+    use crate::surface::implicit::{AnalyticSupport, Implicit};
+    let implicit = |f: FaceId| -> Result<Option<Implicit>> {
+        Ok(crate::topology::face::p2::surface(target, f)?
+            .and_then(AnalyticSupport::of)
+            .map(|a| a.implicit()))
+    };
+    let theirs = implicit(other)?;
+    for g in edge::faces(target, e, None)? {
+        if g == face {
+            continue;
+        }
+        if g == other {
+            return Ok(true);
+        }
+        let same = match (implicit(g)?, theirs) {
+            (
+                Some(Implicit::Sphere { centre, radius }),
+                Some(Implicit::Sphere {
+                    centre: c,
+                    radius: r,
+                }),
+            ) => (centre - c).length() <= tolerance && (radius - r).abs() <= tolerance,
+            (
+                Some(Implicit::Plane { origin, normal }),
+                Some(Implicit::Plane {
+                    origin: o,
+                    normal: n,
+                }),
+            ) => normal.cross(n).length() <= tolerance && (origin - o).dot(n).abs() <= tolerance,
+            _ => false,
+        };
+        if same {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// `SmFilletSolver::LargestSizeOnItsFaces(pOnly, ...)`: the largest size at which this
 /// blend's rails stay on the faces it rolls on (`only`: on that face only): the least size
 /// of a ball, or of the solver's two offsets, that touches one face at a point of that
@@ -653,42 +1418,22 @@ pub fn largest_size_on_its_faces(
     solver: &mut SolverObject,
     only: Option<FaceId>,
 ) -> Result<Option<FaceFit<FaceId>>> {
-    let mut found: Option<(f64, FaceId, Option<Point3>)> = None;
-    let mut kind = FitKind::Radius;
-    let base = solver.base();
-    let (Some(eu0), Some(eu1)) = (base.edgeuse(0)?, base.edgeuse(1)?) else {
+    let mut found: Option<(f64, FaceId, Option<Point3>, EdgeId)> = None;
+    let Some(Sizing {
+        kind,
+        ratio,
+        max,
+        edgeuses: [eu0, eu1],
+        station,
+    }) = sizing_of(solver)?
+    else {
         return Ok(None);
     };
-    let off = match (base.surface(0)?, base.surface(1)?) {
-        (Some(a), Some(b)) => [
-            a.surface.offset_distance().abs(),
-            b.surface.offset_distance().abs(),
-        ],
-        _ => return Ok(None),
-    };
-    let mut ratio = [1.0, 1.0];
-    // the bound is looked for up to twice the blend's own size (5e8c9c1)
-    let mut max = 2.0 * off[0];
-    let solver_type = solver.solver_type()?;
-    let (rolls, on_edge) = rolls_a_ball(solver);
-    if rolls {
-        if on_edge {
-            return Ok(None); // a radius law: no single size
-        }
-    } else if solver_type == FilletSolverType::ConstDist && base.station_setback().is_none() {
-        kind = FitKind::Chord; // a ball of any radius, sized by its chord
-        max = 20.0 * smos_max(off[0], off[1]);
-    } else if solver_type == FilletSolverType::ConstRadius && off[0] > 0.0 && off[1] > 0.0 {
-        kind = FitKind::Scale; // both offsets scaled together
-        ratio = off;
-        max = 2.0; // the factor, twice the blend's own (1), as for a ball
-    } else {
-        return Ok(None);
-    }
     let blended = eu::edge(target, eu0)?.ok_or_else(|| edgeuse_without_edge(eu0))?;
     let v0 = edge::vertex(target, blended)?;
     let ends = [v0, edge::other_vertex(target, blended, v0)?];
     let rolled = solver.base().rolled_faces;
+    let rolled_edges = solver.base().rolled_edges;
     let tangency = solver.base().tangency_tolerance;
     let confirm = rolled.iter().any(Option::is_some);
     if confirm && kind != FitKind::Radius {
@@ -696,7 +1441,18 @@ pub fn largest_size_on_its_faces(
         // sized (the rollover rolls only constant balls)
         return Ok(None);
     }
+    let search = BallSearch::prepare_with_edge(k, &*target, solver)?;
+    // the blend's own two faces: an edge where a face meets the other face's surface again (a
+    // bored ball's far rim, where its ball and its bore meet again, or a ball-capped rod's far
+    // rim on the other cap of the same ball) holds a ball of size 0 through each of its points,
+    // touching both surfaces at that point at once, which bounds nothing the rails reach
+    let pair = [eu::face(target, eu0)?, eu::face(target, eu1)?];
+    let tolerance = target.tolerance();
     for (rail, edgeuse) in [eu0, eu1].into_iter().enumerate() {
+        // A rail rolled onto a sharp edge stays on that edge rather than sweeping a face.
+        if rolled_edges.get(rail).copied().flatten().is_some() {
+            continue;
+        }
         let Some(own) = eu::face(target, edgeuse)? else {
             continue;
         };
@@ -725,6 +1481,12 @@ pub fn largest_size_on_its_faces(
             if e == blended || over.contains(&e) {
                 continue;
             }
+            let other = pair.get(1 - rail).copied().flatten();
+            if let Some(other) = other {
+                if meets_surface_of(target, e, face, other, tolerance)? {
+                    continue;
+                }
+            }
             let Some(curve) = edge::evaluation_curve(target, e)? else {
                 continue;
             };
@@ -740,7 +1502,8 @@ pub fn largest_size_on_its_faces(
                 if confirm {
                     // a ball of a solver with a rolled rail (a constant ball): no bound where
                     // the solver does not roll it, kept where its section is not found
-                    let through = ball_through_at(k, &*target, solver, rail, q, max, Some(ratio))?;
+                    let through =
+                        search.ball_through_at(k, &*target, solver, rail, q, max, Some(ratio))?;
                     let Some((rho, _, at)) = through else {
                         return Ok(BIG_DOUBLE);
                     };
@@ -750,14 +1513,13 @@ pub fn largest_size_on_its_faces(
                     });
                 }
                 Ok(
-                    match ball_through(k, &*target, solver, rail, q, max, Some(ratio))? {
-                        Some((rho, chord)) => {
-                            if kind == FitKind::Chord {
-                                chord
-                            } else {
-                                rho
-                            }
-                        }
+                    match search.ball_through(k, &*target, solver, rail, q, max, Some(ratio))? {
+                        Some((rho, chord)) => match station {
+                            // (T-7073) the factor of its own setback it holds there
+                            Some(own) => held_setback(rho, chord).map_or(BIG_DOUBLE, |d| d / own),
+                            None if kind == FitKind::Chord => chord,
+                            None => rho,
+                        },
                         None => BIG_DOUBLE,
                     },
                 )
@@ -806,17 +1568,26 @@ pub fn largest_size_on_its_faces(
                 least = f2;
                 least_at = x2;
             }
-            if found.is_none_or(|(r, _, _)| least < r) {
+            if found.is_none_or(|(r, _, _, _)| least < r) {
                 let t = ivl.evaluate(smos_max(0.0, smos_min(1.0, least_at)));
-                found = Some((least, face, Some(curve.evaluate_point(k, t)?)));
+                found = Some((least, face, Some(curve.evaluate_point(k, t)?), e));
             }
         }
     }
-    Ok(found.map(|(size, face, at)| FaceFit {
+    let Some((size, face, at, bound)) = found else {
+        return Ok(None);
+    };
+    // not the fork's (#26589): whether the rail would roll over that edge (a smooth edge of
+    // the face) rather than run off a cliff; an edge it cannot answer for (no radial mate, a
+    // sheet's free edge) counts as not smooth, so the fit still returns its size as before
+    let smooth_bound =
+        test_manifold_tangent_rollover(k, target, bound, tangency).is_ok_and(|(rolls, _)| rolls);
+    Ok(Some(FaceFit {
         size,
         kind,
         face: Some(face),
         at,
+        smooth_bound,
     }))
 }
 
@@ -981,7 +1752,9 @@ pub fn bands_meet_at(
         }
         Ok(through.map_or(BIG_DOUBLE, |(through, _)| through - rho))
     };
-    // the least of g over the rail at rho
+    // the least of g over the rail at rho; T-5606: the callers ask only whether it is above
+    // zero, so a station at or below zero answers (the least is at most its value) without the
+    // stations after it or the refinement, which only lower it further
     let least_at = |target: &mut Brep,
                     this: &mut SolverObject,
                     other: &mut SolverObject,
@@ -993,6 +1766,9 @@ pub fn bands_meet_at(
         for j in 0..STEPS {
             let t = ivl.evaluate((j as f64 + 0.5) / STEPS as f64);
             let value = g(target, this, other, t, rho, &mut near)?;
+            if value <= 0.0 {
+                return Ok(value);
+            }
             if value < least {
                 least = value;
                 at = t;
@@ -1034,27 +1810,29 @@ pub fn bands_meet_at(
         if !(least <= 0.0) {
             break 'stations None; // the bands do not overlap at the blends' radius
         }
+        let (mut f_hi, mut f_lo) = (least, 0.0);
         let mut tr = 0.5 * own;
         while tr > 1.0e-6 * own {
-            if least_at(target, this, other, tr)? > 0.0 {
-                lo = tr;
+            let f = least_at(target, this, other, tr)?;
+            if f > 0.0 {
+                (lo, f_lo) = (tr, f);
                 break;
             }
-            hi = tr;
+            (hi, f_hi) = (tr, f);
             tr *= 0.5;
         }
         if !(lo > 0.0) {
             break 'stations None;
         }
-        for _ in 0..40 {
-            let mid = 0.5 * (lo + hi);
-            if least_at(target, this, other, mid)? > 0.0 {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        Some(0.5 * (lo + hi))
+        // the 40 halvings of [lo, hi], their answer bit for bit (T-5606: a few evaluations
+        // where the least changes smoothly with the radius, each of the 32 stations and the
+        // refinement where the bands are apart, instead of 40 of them)
+        root_of_halvings(
+            &mut |rho| least_at(target, this, other, rho).map(Some),
+            (lo, f_lo),
+            (hi, f_hi),
+            40,
+        )?
     };
     // the stations lie along the edge: rails that run on past its ends meet beyond them
     let past = bands_meet_past_an_end(k, &*target, this, other, [mine, theirs], own, blended)?;
@@ -1109,6 +1887,8 @@ fn bands_meet_past_an_end(
     let (a0, a1) = edge::start_end_vertices(target, ea)?;
     let (b0, b1) = edge::start_end_vertices(target, eb)?;
     let ends = [a0, a1, b0, b1];
+    let search_this = BallSearch::prepare(k, this)?;
+    let search_other = BallSearch::prepare(k, other)?;
     let mut found: Option<f64> = None;
     for e in crate::topology::face::p4::edges(target, face, None, false, None)? {
         if e == ea || e == eb || blended.contains(&e) {
@@ -1128,8 +1908,8 @@ fn bands_meet_past_an_end(
                      t: f64|
          -> Result<Option<(f64, f64, [Point3; 2])>> {
             let q = curve.evaluate_point(k, ivl.evaluate(smos_max(0.0, smos_min(1.0, t))))?;
-            let x = ball_touching(k, this, mine, q, max, None)?;
-            let y = ball_touching(k, other, theirs, q, max, None)?;
+            let x = search_this.ball_touching(k, this, mine, q, max, None)?;
+            let y = search_other.ball_touching(k, other, theirs, q, max, None)?;
             Ok(match (x, y) {
                 (Some((x, _, cx)), Some((y, _, cy))) => Some((x - y, 0.5 * (x + y), [cx, cy])),
                 _ => None,
@@ -1822,14 +2602,14 @@ pub fn knife_chamfer_distance_through(r: f64, x: f64, y: f64) -> f64 {
 /// A face's surface, as [`knife_chamfer_keeps_nothing`] needs it: a plane (a point and its
 /// normal) or a circular cylinder (a point of its axis, the axis and the radius).
 #[derive(Clone, Copy)]
-enum Support {
+pub(crate) enum Support {
     Plane(Point3, Vec3),
     Cylinder(Point3, Vec3, f64),
 }
 
 /// A circle's centre, unit normal and radius when `curve` is one (an `SmCircle`, or an
 /// ellipse whose radii agree); `None` for any other kind.
-fn circle_of(curve: &crate::curve::curve::Curve) -> Option<(Point3, Vec3, f64)> {
+pub(crate) fn circle_of(curve: &crate::curve::curve::Curve) -> Option<(Point3, Vec3, f64)> {
     match curve.kind() {
         crate::curve::curve::CurveKind::Ellipse(c) if c.is_circle() => {
             let at = c.position();
@@ -1839,9 +2619,200 @@ fn circle_of(curve: &crate::curve::curve::Curve) -> Option<(Point3, Vec3, f64)> 
     }
 }
 
+/// A convex circular arc on the cap of a perpendicular extrusion has its wall
+/// rail one radius axially below the arc and its cap rail one radius radially
+/// inward. Certify the wall's height from its two circular rims. The cap's
+/// other edges must stay outside the bound swept by its rail, or be straight
+/// supporting lines through the arc's endpoints.
+pub(super) fn unseeded_wall_fit(
+    k: &Kernel,
+    target: &mut Brep,
+    solver: &SolverObject,
+    margin: f64,
+) -> Result<Option<FaceFit<FaceId>>> {
+    use crate::curve::curve::CurveKind;
+    use crate::geom::certified::{next_down, next_up};
+    use crate::nurbs::math::gamma;
+
+    let base = solver.base();
+    if rolls_a_ball(solver) != (true, false) || base.rolled_faces.iter().any(Option::is_some) {
+        return Ok(None);
+    }
+    let (Some(first), Some(second)) = (base.edgeuse(0)?, base.edgeuse(1)?) else {
+        return Ok(None);
+    };
+    let (Some(edge), Some(a), Some(b)) = (
+        eu::edge(target, first)?,
+        eu::face(target, first)?,
+        eu::face(target, second)?,
+    ) else {
+        return Ok(None);
+    };
+    let Some(arc) = edge::evaluation_curve(target, edge)? else {
+        return Ok(None);
+    };
+    let Some((centre, axis, radius)) = circle_of(&arc) else {
+        return Ok(None);
+    };
+    let (wall, wall_origin, wall_axis, wall_radius, cap, cap_origin, cap_normal) =
+        match (support_of(target, a)?, support_of(target, b)?) {
+            (Some(Support::Cylinder(o, d, r)), Some(Support::Plane(p, n))) => (a, o, d, r, b, p, n),
+            (Some(Support::Plane(p, n)), Some(Support::Cylinder(o, d, r))) => (b, o, d, r, a, p, n),
+            _ => return Ok(None),
+        };
+    let roundoff =
+        gamma(8) * (1.0 + centre.length() + wall_origin.length() + cap_origin.length() + radius);
+    let clearance = 4.0 * roundoff;
+    let same_axis = |other: Vec3| axis.cross(other).length() <= gamma(8);
+    if !roundoff.is_finite()
+        || !same_axis(wall_axis)
+        || !same_axis(cap_normal)
+        || (centre - wall_origin).cross(axis).length() > roundoff
+        || (centre - cap_origin).dot(axis).abs() > roundoff
+        || (radius - wall_radius).abs() > roundoff
+    {
+        return Ok(None);
+    }
+
+    let (Some(start), Some(end)) = edge::start_end_vertices(target, edge)? else {
+        return Ok(None);
+    };
+    if start == end {
+        return Ok(None);
+    }
+    let wall_edges = crate::topology::face::p4::edges(target, wall, None, false, None)?;
+    if wall_edges.len() != 4 {
+        return Ok(None);
+    }
+    let mut rim = None;
+    let mut axial = Vec::new();
+    for other in wall_edges.into_iter().filter(|&other| other != edge) {
+        let (Some(a), Some(b)) = edge::start_end_vertices(target, other)? else {
+            return Ok(None);
+        };
+        match ([start, end].contains(&a), [start, end].contains(&b)) {
+            (false, false) if rim.is_none() => rim = Some((other, [a, b])),
+            (true, false) => axial.push((other, a, b)),
+            (false, true) => axial.push((other, b, a)),
+            _ => return Ok(None),
+        }
+    }
+    let Some((rim, rim_vertices)) = rim else {
+        return Ok(None);
+    };
+    let [(first, top_a, foot_a), (second, top_b, foot_b)] = axial.as_slice() else {
+        return Ok(None);
+    };
+    if top_a == top_b
+        || foot_a == foot_b
+        || ![foot_a, foot_b]
+            .into_iter()
+            .all(|v| rim_vertices.contains(v))
+    {
+        return Ok(None);
+    }
+    let straight = |curve: &crate::curve::curve::Curve| -> Result<bool> {
+        Ok(match curve.kind() {
+            CurveKind::Line(_) => true,
+            CurveKind::BSpline(spline) => {
+                spline.degree()? == 1 && spline.number_control_points()? == 2
+            }
+            _ => false,
+        })
+    };
+    for seam in [*first, *second] {
+        let Some(line) = edge::evaluation_curve(target, seam)? else {
+            return Ok(None);
+        };
+        let ends = line.ends(k)?;
+        if !straight(&line)? || !(ends.end - ends.start).unitize().is_ok_and(same_axis) {
+            return Ok(None);
+        }
+    }
+    let Some(rim_arc) = edge::evaluation_curve(target, rim)? else {
+        return Ok(None);
+    };
+    let Some((rim_centre, rim_axis, rim_radius)) = circle_of(&rim_arc) else {
+        return Ok(None);
+    };
+    let delta = rim_centre - centre;
+    let height = delta.dot(axis).abs();
+    if !same_axis(rim_axis)
+        || delta.cross(axis).length() > roundoff
+        || (radius - rim_radius).abs() > roundoff
+        || !(height - margin > 2.0 * clearance && height < 0.5 * radius)
+    {
+        return Ok(None);
+    }
+    let midpoint = arc.evaluate_point(k, edge::interval(target, edge)?.evaluate(0.5))?;
+    let rim_midpoint = rim_arc.evaluate_point(k, edge::interval(target, rim)?.evaluate(0.5))?;
+    if (midpoint + delta - rim_midpoint).length() > roundoff {
+        return Ok(None);
+    }
+    // Certify the orientation: the cap rail of a hole would move outwards
+    // instead of inwards. The wall's opposite rim must also be inside the cap.
+    let (Ok(radial), Ok(up)) = ((midpoint - centre).unitize(), (-delta).unitize()) else {
+        return Ok(None);
+    };
+    for (face, direction) in [(wall, radial), (cap, up)] {
+        let Some(outside) = crate::topology::face::p2::outer_faceuse(target, face)? else {
+            return Ok(None);
+        };
+        let Some(shell) = target.faceuse(outside)?.shell else {
+            return Ok(None);
+        };
+        if target.shell(shell)?.region != target.infinite_region() {
+            return Ok(None);
+        }
+        match crate::query::api_queries::face_normal_at_edge(k, target, edge, face, outside) {
+            Ok(frame) if frame.normal.value.dot(direction) > 0.5 + frame.normal.bound => {}
+            Err(error) if error.is_unported_or_cancelled() => return Err(error),
+            _ => return Ok(None),
+        }
+    }
+
+    // The cap rail moves at most the wall height from the chosen arc. A
+    // straight incident boundary is also safe if it supports the whole circle.
+    let mut rail_bound = edge_bounding_box(k, target, edge, false)?;
+    rail_bound.expand_absolute(next_up(height + clearance));
+    for other in crate::topology::face::p4::edges(target, cap, None, false, None)? {
+        if other == edge
+            || rail_bound.are_disjoint(&edge_bounding_box(k, target, other, false)?, 0.0)
+        {
+            continue;
+        }
+        let ends = edge::start_end_vertices(target, other)?;
+        if ![ends.0, ends.1]
+            .into_iter()
+            .flatten()
+            .any(|v| [start, end].contains(&v))
+        {
+            return Ok(None);
+        }
+        let Some(curve) = edge::evaluation_curve(target, other)? else {
+            return Ok(None);
+        };
+        let ends = curve.ends(k)?;
+        let Ok(direction) = (ends.end - ends.start).unitize() else {
+            return Ok(None);
+        };
+        let distance = (centre - ends.start).cross(direction).length();
+        if !straight(&curve)? || !distance.is_finite() || distance < radius - roundoff {
+            return Ok(None);
+        }
+    }
+    Ok(Some(FaceFit {
+        size: next_down(height - clearance),
+        kind: FitKind::Radius,
+        face: Some(wall),
+        at: Some(rim_midpoint),
+        smooth_bound: false,
+    }))
+}
+
 /// The face's surface when it is a plane or a circular cylinder (a cone that is a cylinder,
 /// or a circle extruded along its normal); `None` for any other kind or no surface.
-fn support_of(target: &Brep, f: FaceId) -> Result<Option<Support>> {
+pub(crate) fn support_of(target: &Brep, f: FaceId) -> Result<Option<Support>> {
     let Some(surface) = crate::topology::face::p2::surface(target, f)? else {
         return Ok(None);
     };
@@ -2187,7 +3158,165 @@ pub fn knife_chamfer_keeps_nothing(k: &Kernel, target: &Brep, e: EdgeId) -> Resu
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
-    use super::knife_chamfer_distance_through;
+    use super::{knife_chamfer_distance_through, root_between, root_of_halvings};
+
+    /// The most points the replay of the halvings evaluates in these cases, inside a bracket
+    /// of `4 EPSILON b`: one per halving that still splits its doubles, about `log2` of them.
+    const REPLAY_MOST: usize = 8;
+
+    /// The fork's search: 60 halvings of `[a, b]` (`h(a) > 0 >= h(b)`).
+    fn bisected(h: impl Fn(f64) -> f64, (mut a, mut b): (f64, f64)) -> f64 {
+        for _ in 0..60 {
+            let mid = 0.5 * (a + b);
+            if h(mid) > 0.0 {
+                a = mid;
+            } else {
+                b = mid;
+            }
+        }
+        0.5 * (a + b)
+    }
+
+    /// T-5606: the root of 40 halvings (`bands_meet_at`'s bisection) is that bisection's own,
+    /// bit for bit, and takes fewer evaluations than its 40 where `h` is smooth: the bands of
+    /// two rims of a 1 mm wall meet at 0.5, the least gap between them `1 - 2 rho`.
+    #[test]
+    fn forty_halvings_are_replayed_bit_for_bit_in_fewer_evaluations() {
+        type Case = (&'static str, fn(f64) -> f64, (f64, f64));
+        let cases: [Case; 5] = [
+            ("thin wall", |x| 1.0 - 2.0 * x, (0.25, 0.5)),
+            ("thin wall, asked 0.501", |x| 1.0 - 2.0 * x, (0.25, 0.501)),
+            ("curved", |x| crate::math::det::cos(x) - x, (0.0, 1.0)),
+            (
+                "kinked",
+                |x| if x < 0.3 { 0.3 - x } else { 1e-6 * (0.3 - x) },
+                (0.0, 0.5),
+            ),
+            (
+                "root at the top",
+                |x| if x < 5.0 { 5.0 - x } else { 0.0 },
+                (4.6875, 5.0),
+            ),
+        ];
+        for (what, h, (a, b)) in cases {
+            let calls = std::cell::Cell::new(0);
+            let mut counted = |x: f64| {
+                calls.set(calls.get() + 1);
+                Ok(Some(h(x)))
+            };
+            let found = root_of_halvings(&mut counted, (a, h(a)), (b, h(b)), 40)
+                .unwrap()
+                .unwrap();
+            let (mut lo, mut hi) = (a, b);
+            for _ in 0..40 {
+                let mid = 0.5 * (lo + hi);
+                if h(mid) > 0.0 {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            let halved = 0.5 * (lo + hi);
+            assert_eq!(
+                found.to_bits(),
+                halved.to_bits(),
+                "{what}: {found} vs {halved}"
+            );
+            assert!(
+                calls.get() <= 40 + 1 + REPLAY_MOST,
+                "{what}: {} evaluations",
+                calls.get()
+            );
+            if what.starts_with("thin wall") {
+                assert!(
+                    calls.get() <= 1 + REPLAY_MOST,
+                    "{what}: {} evaluations",
+                    calls.get()
+                );
+            }
+        }
+    }
+
+    /// The root search finds the root the 60 halvings find, bit for bit, in a few evaluations
+    /// where `h` is smooth (straight, as between two planes, or curved), and never in more
+    /// than the halvings to `4 EPSILON b` take, plus one, plus the few the replay of the
+    /// halvings evaluates inside that bracket: steep at one end of the bracket, kinked at the
+    /// root, or with its root at the top. Where `h` has no value at a point it asks, none.
+    #[test]
+    fn the_root_search_finds_the_halvings_root_in_a_few_steps() {
+        type Case = (&'static str, fn(f64) -> f64, (f64, f64), Option<usize>);
+        let cases: [Case; 6] = [
+            ("straight", |x| 7.5 - x, (7.265625, 7.5), Some(3)),
+            ("straight, inside", |x| 0.09 - x, (0.0, 0.3125), Some(3)),
+            (
+                "curved",
+                |x| crate::math::det::cos(x) - x,
+                (0.0, 1.0),
+                Some(10),
+            ),
+            (
+                "steep at one end",
+                |x| crate::math::det::cbrt(1e-3 - x),
+                (0.0, 0.03125),
+                None,
+            ),
+            (
+                "kinked",
+                |x| if x < 0.3 { 0.3 - x } else { 1e-6 * (0.3 - x) },
+                (0.0, 0.5),
+                None,
+            ),
+            (
+                "root at the top",
+                |x| if x < 5.0 { 5.0 - x } else { 0.0 },
+                (4.6875, 5.0),
+                None,
+            ),
+        ];
+        for (what, h, (a, b), smooth) in cases {
+            let calls = std::cell::Cell::new(0);
+            let mut counted = |x: f64| {
+                calls.set(calls.get() + 1);
+                Ok(Some(h(x)))
+            };
+            let found = root_between(&mut counted, (a, h(a)), (b, h(b)))
+                .unwrap()
+                .unwrap();
+            let halved = bisected(h, (a, b));
+            eprintln!(
+                "{what}: {} evaluations, {found:e} vs {halved:e}",
+                calls.get()
+            );
+            assert_eq!(
+                found.to_bits(),
+                halved.to_bits(),
+                "{what}: {found} vs {halved}"
+            );
+            // the halvings from b - a to 4 EPSILON b, plus one, plus the replay's few
+            let (mut halvings, mut w) = (0, b - a);
+            while w > 4.0 * f64::EPSILON * b {
+                w *= 0.5;
+                halvings += 1;
+            }
+            assert!(
+                calls.get() <= halvings + 1 + REPLAY_MOST,
+                "{what}: {} evaluations, halving takes {halvings}",
+                calls.get()
+            );
+            // (the narrowing's few where `h` is smooth, plus the replay's)
+            if let Some(most) = smooth {
+                assert!(
+                    calls.get() <= most + REPLAY_MOST,
+                    "{what}: {} evaluations",
+                    calls.get()
+                );
+            }
+        }
+        let mut none = |_: f64| Ok(None);
+        assert!(root_between(&mut none, (0.0, 1.0), (1.0, -1.0))
+            .unwrap()
+            .is_none());
+    }
 
     /// The contacts of the ball of radius `d` touching the plane `y = 0` from below and the
     /// circle of radius `r` about `(0, -r)` from outside: its centre `(-b, -d)` with
@@ -2286,5 +3415,131 @@ mod tests {
                 "lk {lk}: {e:?}"
             );
         }
+    }
+
+    /// The closed-form spine extracted from a circular edge support (`OffsetSurface(-r, Torus)`)
+    /// gives the exact Euclidean distance inside the normal fan, the exact signed distance to
+    /// each bounding face's tangent plane outside it, and negative distance on the back side.
+    #[test]
+    fn edge_spine_circle_signed_distance_matches_wedge_geometry() {
+        use crate::blend::edge_support::{edge_support, FanParameter};
+        use crate::curve::curve::Curve;
+        use crate::curve::ellipse::Ellipse;
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::geom::extent1d::Extent1d;
+        use crate::math::{Point3, Vec3};
+
+        let k = crate::Kernel::default();
+        let frame = Axis2Placement::new(Point3::new(0.0, 0.0, 60.0), Vec3::X, Vec3::Y);
+        let circle: Curve = Ellipse::create_canonical_circle(&k, &frame, 10.0, None, None)
+            .unwrap()
+            .into();
+        let ivl = Extent1d::from_min_max(0.0, 360.0);
+        // Fan from +radial (cylinder wall) to +Z (top cap): [0 deg, 90 deg].
+        let sup = edge_support(&k, &circle, ivl, [Vec3::X, Vec3::Z], 0.0, 50.0, 1e-9)
+            .unwrap()
+            .unwrap();
+        assert_eq!(sup.fan, FanParameter::V);
+        let nat = sup.surface.natural_uv_domain_with_nurb(&k).unwrap();
+        let spine = super::EdgeSpine::from_surface(&sup.surface, sup.fan, &nat, &nat)
+            .expect("circular edge support spine");
+
+        // Inside the fan (dr = 3, dz = 4): exact Euclidean distance = 5.
+        let p_in = Point3::new(13.0, 0.0, 64.0);
+        let foot = spine.foot(p_in).unwrap();
+        let (_, d) = spine.distance_and_signed(p_in);
+        assert!(foot.distance(Point3::new(10.0, 0.0, 60.0)) < 1e-12);
+        assert!((d - 5.0).abs() < 1e-12, "inside fan: {d}");
+
+        // Below the rim (wall side, z = 20, r = 33): clamped to +radial -> r - 10 = 23.
+        let (_, d_wall) = spine.distance_and_signed(Point3::new(33.0, 0.0, 20.0));
+        assert!((d_wall - 23.0).abs() < 1e-12, "wall side: {d_wall}");
+
+        // Above the cap (r = 4, z = 72): clamped to +Z -> z - 60 = 12.
+        let (_, d_cap) = spine.distance_and_signed(Point3::new(4.0, 0.0, 72.0));
+        assert!((d_cap - 12.0).abs() < 1e-12, "cap side: {d_cap}");
+
+        // On the circle's axis (r = 0, z = 72): foot is non-unique, signed distance stays 12
+        // so an axis-crossing scan sample does not abort the search.
+        let p_axis = Point3::new(0.0, 0.0, 72.0);
+        assert!(spine.foot(p_axis).is_none());
+        let (dist_axis, d_axis) = spine.distance_and_signed(p_axis);
+        assert!((dist_axis - crate::math::det::hypot(10.0, 12.0)).abs() < 1e-12);
+        assert!((d_axis - 12.0).abs() < 1e-12, "on axis: {d_axis}");
+
+        // Ray crossing the axis at rho = 1 (`q = (1, 0, 72)`, `n = -X`): exact touching radius
+        // satisfies `(r_c - 10)^2 + 12^2 = rho^2` with `r_c = rho - 1`, giving `rho = 265 / 22`,
+        // regardless of whether a coarse sample (`max = 32`, `hi = 1`) lands on the axis.
+        let q = Point3::new(1.0, 0.0, 72.0);
+        let n = Vec3::new(-1.0, 0.0, 0.0);
+        let want = 265.0 / 22.0;
+        for max in [32.0_f64, 64.0] {
+            let mut h_edge = |rho: f64| -> crate::error::Result<Option<f64>> {
+                let (_, signed) = spine.distance_and_signed(q + n * rho);
+                Ok(Some(signed - rho))
+            };
+            let (_, mut h_lo) = spine.distance_and_signed(q);
+            let mut lo = 0.0;
+            let mut found = None;
+            for i in 1..=super::STEPS {
+                let hi = max * i as f64 / super::STEPS as f64;
+                let h_hi = h_edge(hi).unwrap().unwrap();
+                if h_hi > 0.0 {
+                    lo = hi;
+                    h_lo = h_hi;
+                    continue;
+                }
+                let rho = root_between(&mut h_edge, (lo, h_lo), (hi, h_hi))
+                    .unwrap()
+                    .unwrap();
+                assert!(spine.foot(q + n * rho).is_some());
+                found = Some(rho);
+                break;
+            }
+            let got = found.expect("axis-crossing ray finds off-axis root");
+            assert!((got - want).abs() < 1e-12, "max {max}: {got} vs {want}");
+        }
+
+        // Inside the solid (r = 5, z = 50): negative signed distance.
+        let (_, d_in) = spine.distance_and_signed(Point3::new(5.0, 0.0, 50.0));
+        assert!(d_in < 0.0, "inside solid must be negative: {d_in}");
+    }
+
+    /// The closed-form spine extracted from a straight edge support (`OffsetSurface(-r, Cone)`)
+    /// gives the exact Euclidean distance inside the normal fan and exact signed plane distances
+    /// outside it.
+    #[test]
+    fn edge_spine_line_signed_distance_matches_wedge_geometry() {
+        use crate::blend::edge_support::{edge_support, FanParameter};
+        use crate::curve::curve::Curve;
+        use crate::curve::line::Line;
+        use crate::math::{Point3, Vec3};
+
+        let k = crate::Kernel::default();
+        let line: Curve =
+            Line::from_points(Point3::new(0.0, 0.0, 0.0), Point3::new(0.0, 0.0, 20.0), 3).into();
+        let ivl = line.natural_interval();
+        let sup = edge_support(&k, &line, ivl, [Vec3::X, Vec3::Y], ivl.min(), 10.0, 1e-9)
+            .unwrap()
+            .unwrap();
+        assert_eq!(sup.fan, FanParameter::U);
+        let nat = sup.surface.natural_uv_domain_with_nurb(&k).unwrap();
+        let spine = super::EdgeSpine::from_surface(&sup.surface, sup.fan, &nat, &nat)
+            .expect("straight edge support spine");
+
+        // Inside the [0, 90] deg fan: (3, 4, 10) -> distance 5 to (0, 0, 10).
+        let p_in = Point3::new(3.0, 4.0, 10.0);
+        let foot = spine.foot(p_in).unwrap();
+        let (_, d) = spine.distance_and_signed(p_in);
+        assert!(foot.distance(Point3::new(0.0, 0.0, 10.0)) < 1e-12);
+        assert!((d - 5.0).abs() < 1e-12, "inside fan: {d}");
+
+        // Past the +X face (x = 7, y = -5, z = 10): clamped to +X -> signed distance 7.
+        let (_, d_x) = spine.distance_and_signed(Point3::new(7.0, -5.0, 10.0));
+        assert!((d_x - 7.0).abs() < 1e-12, "+X side: {d_x}");
+
+        // Inside the solid (x = -4, y = -3, z = 10): negative signed distance.
+        let (_, d_in) = spine.distance_and_signed(Point3::new(-4.0, -3.0, 10.0));
+        assert!(d_in < 0.0, "inside solid must be negative: {d_in}");
     }
 }

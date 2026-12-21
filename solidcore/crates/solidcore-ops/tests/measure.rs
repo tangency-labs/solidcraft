@@ -79,6 +79,65 @@ fn a_notched_rim_chamfered_body_measures_the_same_moved_far_from_the_origin() {
     }
 }
 
+/// #33013: a ring 30000 across cut out of a cone base, 0.001 and 0.00002 wide, has the same
+/// volume and centroid turned off its axis as on it. Measured along z, a turned ring's face
+/// volumes are its extent times its area and cancel to its volume: 5% of it was lost, and a
+/// thinner ring could not be measured (a negative volume).
+#[test]
+fn a_thin_ring_measures_the_same_turned_off_its_axis() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{make_cone, BooleanOp};
+    all_fixes();
+    let turns: [[[f64; 3]; 3]; 3] = [
+        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        [[1.0, 0.0, 0.0], [0.0, 0.6, -0.8], [0.0, 0.8, 0.6]],
+        [
+            [0.6, -0.224, 0.768],
+            [0.8, 0.168, -0.576],
+            [0.0, 0.96, 0.28],
+        ],
+    ];
+    for d in [0.001, 0.00002] {
+        // pi times the integral of (30000 - 3z/4)^2 - r^2 for z up to 4d/3, r = 30000 - d: with
+        // s = d - 3z/4 the integrand is s (2r + s), whose integral is 4 r d^2 / 3 + 4 d^3 / 9
+        let r = 30000.0 - d;
+        let exact = PI * (4.0 * r * d * d / 3.0 + 4.0 * d * d * d / 9.0);
+        let mut on_axis = None;
+        for rows in turns {
+            let cone = make_cone([0.0, 0.0, 0.0], 30000.0, 0.0, 40000.0).unwrap();
+            let cut = make_cylinder([0.0, 0.0, -10000.0], r, 60000.0).unwrap();
+            let ring = boolean(cone, cut, BooleanOp::Subtract).unwrap().unwrap();
+            let [a, b, c] = rows;
+            ring.transform(&[
+                [a[0], a[1], a[2], 0.0],
+                [b[0], b[1], b[2], 0.0],
+                [c[0], c[1], c[2], 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ])
+            .unwrap();
+            let m = ring
+                .mass_properties(1e-8)
+                .unwrap_or_else(|e| panic!("d {d} turned {rows:?}: {e:?}"));
+            // (relative to the volume itself: `near` floors its scale at 1, which for the
+            // smaller ring, 5e-5, would let a percent through)
+            assert!(
+                (m.volume - exact).abs() <= 1e-6 * exact,
+                "d {d} turned {rows:?}: volume {} where it is {exact}",
+                m.volume
+            );
+            // the centroid's height along the axis, z's image `c` (across the ring its place
+            // is the small difference of points 30000 apart, as far off on the axis)
+            let height = m.centroid[0] * c[0] + m.centroid[1] * c[1] + m.centroid[2] * c[2];
+            let &mut on = on_axis.get_or_insert(height);
+            assert!(
+                (height - on).abs() <= 1e-3 * on,
+                "d {d} turned {rows:?}: centroid {:?}, {height} up the axis where it is {on}",
+                m.centroid
+            );
+        }
+    }
+}
+
 #[test]
 fn a_box_mass_properties_are_its_closed_form() {
     all_fixes();
@@ -1567,9 +1626,11 @@ fn a_body_of_unknown_naming_is_refused_by_the_check() {
 /// - a cap of a radius-5 sphere (`|y|, |z| <= 1`): from `+x` its normals turn up to
 ///   `acos(sqrt(23) / 5)` at its corners, the end within 0.06 of it (whole, or split in two
 ///   at the sphere's seam, each half bounded over its own wider ball);
-/// - a whole tube and a whole sphere prove nothing; a bad index or direction is refused.
+/// - a whole tube and a whole sphere prove nothing across the axis; along it, a whole
+///   cylinder, frustum or pointed tip's side proves its one angle; a bad index or direction is refused.
 #[test]
 fn a_face_normal_angle_interval_holds_every_normal_s_angle() {
+    use solidcore_ops::sweep::{revolve, Curve};
     all_fixes();
     let b = make_box([0.0, 0.0, 0.0], [1.0, 2.0, 3.0]).unwrap();
     let (_, order) = b.to_record().unwrap();
@@ -1679,6 +1740,60 @@ fn a_face_normal_angle_interval_holds_every_normal_s_angle() {
             }
         }
     }
+    // Along the axis a whole turn's normals all make one angle with it: a quarter turn on a
+    // cylinder; on a frustum of radius 10 at z = 0 to 5 at z = 10, atan(1 / 2) from square
+    // to the axis, up, so a quarter turn less that from up and a quarter turn more from down.
+    let tilt = 0.463_647_609_000_806_1;
+    for (whole, want) in [
+        (make_cylinder([0.0; 3], 5.0, 20.0).unwrap(), PI / 2.0),
+        (
+            solidcore_ops::make_cone([0.0; 3], 10.0, 5.0, 10.0).unwrap(),
+            PI / 2.0 - tilt,
+        ),
+    ] {
+        let (_, order) = whole.to_record().unwrap();
+        let side = (0..order.faces.len())
+            .find(|&f| whole.face_plane_normal(&order, f).unwrap().is_none())
+            .unwrap();
+        for (d, want) in [([0.0, 0.0, 1.0], want), ([0.0, 0.0, -1.0], PI - want)] {
+            let [lo, hi] = whole
+                .face_normal_angle_interval(&order, side, d)
+                .unwrap()
+                .unwrap();
+            assert!(
+                lo <= want && want <= hi && hi - lo < 1e-9,
+                "{lo} {hi} {want}"
+            );
+        }
+    }
+    // A pointed tip, (r, z) from (10, 10) to the apex (0, 20): from down its normals are
+    // all three eighths of a turn.
+    let pts = [
+        [0.0, 0.0, 0.0],
+        [10.0, 0.0, 0.0],
+        [10.0, 0.0, 10.0],
+        [0.0, 0.0, 20.0],
+    ];
+    let lines: Vec<Curve> = (0..pts.len())
+        .map(|i| Curve::Line {
+            start: pts[i],
+            end: pts[(i + 1) % pts.len()],
+        })
+        .collect();
+    let tip = revolve(&lines, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, true).unwrap();
+    let (_, order) = tip.to_record().unwrap();
+    let got: Vec<_> = (0..order.faces.len())
+        .filter_map(|f| {
+            tip.face_normal_angle_interval(&order, f, [0.0, 0.0, -1.0])
+                .unwrap()
+        })
+        .collect();
+    let want = 0.75 * PI;
+    assert!(
+        got.iter()
+            .any(|&[lo, hi]| lo <= want && want <= hi && hi - lo < 1e-9),
+        "{got:?}"
+    );
 }
 
 /// `Body::curve_face_gap_bound` bounds a spline and a conic on a face near 0, bounds a lifted
@@ -1808,6 +1923,231 @@ fn curve_face_gap_bound_bounds_splines_and_conics_and_honours_cancel() {
         Err(Error::Cancelled)
     );
     assert_eq!(b.counts().unwrap(), [6, 12, 8]);
+}
+
+/// `GapFace::same_parameter_gap` bounds a record pcurve's gap from its edge at equal parameters
+/// on a plane whose u axis is 2 mm long, so the record's (u, v) are not the kernel's: the line
+/// from (0, 0, 0) to (4, 2, 0) is the pcurve (2t, 2t), here a quadratic spline. Its middle point
+/// moved 0.1 along u puts the pcurve at u = 2t + 0.2 t (1 - t), whose image is 0.4 t (1 - t) mm
+/// from the line's point at t along x: 0.1 at t = 1/2. An analytic label (a cylinder, whose
+/// trims the kernel builds itself) has no `GapFace`; bad numbers are refused.
+#[test]
+fn same_parameter_gap_bounds_a_record_pcurve_on_its_face() {
+    use solidcore_ops::curve_gap::GapFace;
+    use solidcore_record::brep::{Curve2, Frame};
+
+    let plane = Surface::Plane {
+        origin: [0.0; 3],
+        u_axis: [2.0, 0.0, 0.0],
+        v_axis: [0.0, 1.0, 0.0],
+    };
+    let face = GapFace::new(&plane, [[-1.0, 3.0], [-1.0, 3.0]])
+        .unwrap()
+        .unwrap();
+    let line = Curve::Line {
+        start: [0.0; 3],
+        end: [4.0, 2.0, 0.0],
+    };
+    let pcurve = |middle: [f64; 2]| Curve2::Spline {
+        knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        points: vec![[0.0, 0.0], middle, [2.0, 2.0]],
+    };
+    let gap =
+        |pc: &Curve2, over: f64| face.same_parameter_gap(&line, [0.0, 1.0], pc, 1e-9, [0.0, over]);
+    let exact = gap(&pcurve([1.0, 1.0]), f64::INFINITY).unwrap().unwrap();
+    // (no gap: what the bound carries is the enclosure's slack, the rounding it counts, far below
+    // the micrometre a file's tolerance starts at)
+    assert!(exact < 1e-6, "the exact pcurve: {exact}");
+    let moved = gap(&pcurve([1.1, 1.0]), f64::INFINITY).unwrap().unwrap();
+    // (pieces close at a thousandth of their end values, as in the test above)
+    assert!(
+        (0.1..=0.1 * (1.0 + 2e-3)).contains(&moved),
+        "the moved pcurve: {moved}"
+    );
+    assert_eq!(
+        gap(&pcurve([1.1, 1.0]), 0.05).unwrap(),
+        Some(f64::INFINITY),
+        "past over"
+    );
+
+    let cylinder = Surface::Cylinder {
+        frame: Frame {
+            origin: [0.0; 3],
+            x_axis: [1.0, 0.0, 0.0],
+            y_axis: [0.0, 1.0, 0.0],
+        },
+        radius: 1.0,
+    };
+    assert!(GapFace::new(&cylinder, [[0.0, 1.0], [0.0, 1.0]])
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        GapFace::new(&plane, [[f64::NAN, 1.0], [0.0, 1.0]]).err(),
+        Some(Error::Argument)
+    );
+    assert_eq!(
+        gap(&pcurve([1.0, 1.0]), f64::NAN).err(),
+        Some(Error::Argument)
+    );
+    assert_eq!(
+        face.same_parameter_gap(&line, [1.0, 0.0], &pcurve([1.0, 1.0]), 1e-9, [0.0, 1.0])
+            .err(),
+        Some(Error::Argument)
+    );
+    assert_eq!(
+        face.same_parameter_gap(&line, [0.0, 1.0], &pcurve([1.0, 1.0]), -1.0, [0.0, 1.0])
+            .err(),
+        Some(Error::Argument)
+    );
+    assert_eq!(
+        face.same_parameter_gap(
+            &line,
+            [0.0, 1.0],
+            &pcurve([1.0, 1.0]),
+            1e-9,
+            [f64::NAN, 1.0]
+        )
+        .err(),
+        Some(Error::Argument)
+    );
+    let no_curve = Curve::Spline {
+        knots: vec![0.0, 1.0],
+        points: vec![[0.0; 3], [1.0, 0.0, 0.0]],
+    };
+    assert_eq!(
+        face.same_parameter_gap(&no_curve, [0.0, 1.0], &pcurve([1.0, 1.0]), 1e-9, [0.0, 1.0])
+            .err(),
+        Some(Error::Argument)
+    );
+    // A plane's box of no area is the kernel's refusal: no face to bound on.
+    assert!(GapFace::new(&plane, [[0.0, 0.0], [0.0, 1.0]])
+        .unwrap()
+        .is_none());
+    // A cancelled call stops: the face is not made, and no bound is proved.
+    let token = solidcore_ops::cancel::CancelToken::new();
+    token.cancel();
+    assert_eq!(
+        solidcore_ops::cancel::within(&token, || GapFace::new(&plane, [[-1.0, 3.0], [-1.0, 3.0]]))
+            .err(),
+        Some(Error::Cancelled)
+    );
+    assert_eq!(
+        solidcore_ops::cancel::within(&token, || gap(&pcurve([1.1, 1.0]), f64::INFINITY)),
+        Err(Error::Cancelled)
+    );
+
+    // The same plane, line and pcurves 1e4 mm from the origin: the bound of the exact pcurve
+    // stays far below a tolerance, and the moved one's is its gap.
+    let far = Surface::Plane {
+        origin: [1e4, 1e4, 0.0],
+        u_axis: [2.0, 0.0, 0.0],
+        v_axis: [0.0, 1.0, 0.0],
+    };
+    let far_face = GapFace::new(&far, [[-1.0, 3.0], [-1.0, 3.0]])
+        .unwrap()
+        .unwrap();
+    let far_line = Curve::Line {
+        start: [1e4, 1e4, 0.0],
+        end: [1e4 + 4.0, 1e4 + 2.0, 0.0],
+    };
+    let far_gap = |pc: &Curve2| {
+        far_face
+            .same_parameter_gap(&far_line, [0.0, 1.0], pc, 1e-9, [0.0, f64::INFINITY])
+            .unwrap()
+            .unwrap()
+    };
+    let far_exact = far_gap(&pcurve([1.0, 1.0]));
+    assert!(far_exact < 1e-6, "the exact pcurve far out: {far_exact}");
+    let far_moved = far_gap(&pcurve([1.1, 1.0]));
+    assert!(
+        (0.1..=0.1 * (1.0 + 2e-3) + 1e-6).contains(&far_moved),
+        "the moved pcurve far out: {far_moved}"
+    );
+}
+
+/// #17740: a STEP cylinder written as its rational spline, the radius-5 circle about z at z = 0
+/// and z = 10 ruled along v (the rows of [`tube`]'s rings), and its rim circle at z = 0 with the
+/// pcurve from (0, 0) to (1, 0) along that row: the circle is the row, so the gap at equal
+/// parameters is rounding only. The kernel takes such a surface for its cylinder, whose evaluation
+/// snaps an angle just short of the seam onto it (up to about 1.05e-7 mm off the spline at the
+/// default zone tolerance), but the record's face is the spline the file wrote, and the bound is
+/// the spline's: within the 5e-8 mm it is asked for, half a 1e-7 mm tolerance, so an exact rim
+/// keeps the file's tolerance. So does its seam, also on a radius-10 cylinder 30 mm tall (below).
+#[test]
+fn same_parameter_gap_of_a_rim_on_a_rational_cylinder_is_the_splines() {
+    use solidcore_ops::curve_gap::GapFace;
+    use solidcore_record::brep::Curve2;
+
+    for (r, h) in [(5.0, 10.0), (10.0, 30.0)] {
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let knots = vec![
+            0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+        ];
+        let square = [
+            (r, 0.0, 1.0),
+            (r, r, w),
+            (0.0, r, 1.0),
+            (-r, r, w),
+            (-r, 0.0, 1.0),
+            (-r, -r, w),
+            (0.0, -r, 1.0),
+            (r, -r, w),
+            (r, 0.0, 1.0),
+        ];
+        let at = |z: f64| square.map(|(x, y, w)| [x * w, y * w, z * w, w]);
+        let (bottom, top) = (at(0.0), at(h));
+        let cylinder = Surface::RationalSpline {
+            u_knots: knots.clone(),
+            v_knots: vec![0.0, 0.0, 1.0, 1.0],
+            homogeneous: bottom.iter().zip(top).map(|(b, t)| vec![*b, t]).collect(),
+        };
+        let rim = Curve::RationalSpline {
+            knots,
+            homogeneous: bottom.to_vec(),
+        };
+        let row = Curve2::Spline {
+            knots: vec![0.0, 0.0, 1.0, 1.0],
+            points: vec![[0.0, 0.0], [1.0, 0.0]],
+        };
+        let face = GapFace::new(&cylinder, [[0.0, 1.0], [0.0, 1.0]])
+            .unwrap()
+            .unwrap();
+        let bound = face
+            .same_parameter_gap(&rim, [0.0, 1.0], &row, 1e-9, [5e-8, f64::INFINITY])
+            .unwrap()
+            .unwrap();
+        assert!(bound <= 5e-8, "the rim on its row (r = {r}): {bound}");
+
+        // The seam, a line on the column at u = 0: the bound is the segment's, with its ends'
+        // rounding, not the kernel's line data, whose slack (about 4.3e-8 mm on the 30 mm seam, as
+        // the conformance parts' NURBS cylinder's) kept it at about 1.02e-7 mm (#17740).
+        let seam = Curve::Line {
+            start: [r, 0.0, 0.0],
+            end: [r, 0.0, h],
+        };
+        let column = Curve2::Spline {
+            knots: vec![0.0, 0.0, 1.0, 1.0],
+            points: vec![[0.0, 0.0], [0.0, 1.0]],
+        };
+        let bound = face
+            .same_parameter_gap(&seam, [0.0, 1.0], &column, 1e-9, [5e-8, f64::INFINITY])
+            .unwrap()
+            .unwrap();
+        assert!(bound <= 5e-8, "the seam on its column (r = {r}): {bound}");
+        // A seam 1 mm off the column is bounded past its gap, as before.
+        let off = Curve::Line {
+            start: [r + 1.0, 0.0, 0.0],
+            end: [r + 1.0, 0.0, h],
+        };
+        let bound = face
+            .same_parameter_gap(&off, [0.0, 1.0], &column, 1e-9, [5e-8, f64::INFINITY])
+            .unwrap()
+            .unwrap();
+        assert!(
+            (1.0..1.01).contains(&bound),
+            "a seam 1 mm off (r = {r}): {bound}"
+        );
+    }
 }
 
 /// `Body::face_internal_point` and `Body::face_internal_points` return a point strictly inside
@@ -1972,4 +2312,533 @@ fn face_internal_points_lie_inside_each_face_and_honour_cancel() {
         assert!(plate_faces.insert(tag), "duplicate plate face {tag}: {p:?}");
     }
     assert_eq!(plate_faces.len(), 7);
+}
+
+/// Each record face of `b` as the pull-side facts take it: planes and cylinders as their
+/// analytic surfaces, anything else as none.
+fn analytic_surfaces(
+    b: &Body,
+    record: &Brep,
+    order: &Order,
+) -> Vec<Option<solidcore_ops::face_surface::Analytic>> {
+    use solidcore_ops::face_surface::Analytic as A;
+    (0..order.faces.len())
+        .map(|i| match record.faces.get(i).map(|f| &f.surface) {
+            Some(Surface::Plane { origin, .. } | Surface::PlaneThrough { origin, .. }) => {
+                b.face_plane_normal(order, i).unwrap().map(|n| A::Plane {
+                    point: *origin,
+                    normal: n.value,
+                })
+            }
+            Some(Surface::Cylinder { frame, radius }) => {
+                let [x, y] = [frame.x_axis, frame.y_axis];
+                let axis = [
+                    x[1] * y[2] - x[2] * y[1],
+                    x[2] * y[0] - x[0] * y[2],
+                    x[0] * y[1] - x[1] * y[0],
+                ];
+                Some(A::Cylinder {
+                    origin: frame.origin,
+                    axis,
+                    radius: *radius,
+                })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The pull-side facts of a 40 × 30 × 20 block about the origin, pulled along x from YZ: the
+/// four sides lie along the pull with every normal square to it, the two ends across it, and
+/// nothing catches. A Ø6 hole along z at x = 5 lies across the pull, off the plane, and is a
+/// hole; through the plane (x = 0) the same hole is cut through its axis. A slot through the
+/// block between x = 3 and 7 leaves its far face (x = 7, facing back at the plane) over
+/// material: an overhang. A groove across the top splits its plane in two pieces that share the
+/// plane's id. A pull with no direction is refused.
+#[test]
+fn pull_side_finds_each_face_s_facts_on_a_block() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_ops::pull_side::{Catch, Lie, Pull, Shape};
+    all_fixes();
+    let pull = Pull {
+        origin: [0.0; 3],
+        direction: [1.0, 0.0, 0.0],
+        on_plane: 1e-9,
+        size: 54.0,
+    };
+    let block = || make_box([-20.0, -15.0, -10.0], [40.0, 30.0, 20.0]).unwrap();
+    let facts = |b: &Body| {
+        let (record, order) = b.to_record().unwrap();
+        let surfaces = analytic_surfaces(b, &record, &order);
+        b.pull_side(&order, &surfaces, &pull).unwrap().faces
+    };
+    let count = |faces: &[solidcore_ops::pull_side::FaceFacts], lie: Lie| {
+        faces.iter().filter(|f| f.lie == lie).count()
+    };
+
+    let faces = facts(&block());
+    assert_eq!(
+        (count(&faces, Lie::Along), count(&faces, Lie::Across)),
+        (4, 2),
+        "{faces:?}"
+    );
+    assert!(
+        faces
+            .iter()
+            .all(|f| f.catch == Catch::Free && f.shape == Shape::Plane),
+        "{faces:?}"
+    );
+    for f in faces.iter().filter(|f| f.lie == Lie::Along) {
+        let [lo, hi] = f.normals.unwrap();
+        assert!(
+            (lo - PI / 2.0).abs() < 1e-9 && (hi - PI / 2.0).abs() < 1e-9,
+            "{f:?}"
+        );
+    }
+    // the four sides are four planes, and the two ends two more
+    let mut planes: Vec<usize> = faces.iter().filter_map(|f| f.plane).collect();
+    planes.dedup();
+    assert_eq!(planes.len(), 6, "{faces:?}");
+
+    let hole_at = |x: f64| {
+        let hole = make_cylinder([x, 0.0, -15.0], 3.0, 30.0).unwrap();
+        boolean(block(), hole, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let faces = facts(&hole_at(5.0));
+    let holes: Vec<_> = faces
+        .iter()
+        .filter(|f| f.shape == Shape::Cylinder)
+        .collect();
+    assert!(
+        !holes.is_empty()
+            && holes
+                .iter()
+                .all(|f| f.lie == Lie::RoundAcross && f.catch == Catch::Hole),
+        "{holes:?}"
+    );
+    let faces = facts(&hole_at(0.0));
+    assert!(
+        faces
+            .iter()
+            .any(|f| f.shape == Shape::Cylinder && f.lie == Lie::CutThroughAxis),
+        "{faces:?}"
+    );
+
+    let slot = make_box([3.0, -20.0, -5.0], [4.0, 40.0, 10.0]).unwrap();
+    let b = boolean(block(), slot, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let (record, order) = b.to_record().unwrap();
+    let surfaces = analytic_surfaces(&b, &record, &order);
+    let faces = facts(&b);
+    let far = surfaces.iter().position(|s| {
+        matches!(s, Some(solidcore_ops::face_surface::Analytic::Plane { normal, point }) if normal[0] < -0.99 && (point[0] - 7.0).abs() < 1e-9)
+    });
+    assert!(
+        far.is_some_and(|f| faces.get(f).is_some_and(|x| x.catch == Catch::Overhang)),
+        "{far:?} {faces:?}"
+    );
+
+    // A groove across the top (x = 3 to 7, 5 deep) splits the top plane in two: both pieces
+    // are one plane, so they share its id.
+    let groove = make_box([3.0, -20.0, 5.0], [4.0, 40.0, 10.0]).unwrap();
+    let b = boolean(block(), groove, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let (record, order) = b.to_record().unwrap();
+    let surfaces = analytic_surfaces(&b, &record, &order);
+    let faces = facts(&b);
+    let tops: Vec<usize> = (0..surfaces.len())
+        .filter(|&i| {
+            matches!(surfaces.get(i), Some(Some(solidcore_ops::face_surface::Analytic::Plane { normal, point })) if normal[2] > 0.99 && (point[2] - 10.0).abs() < 1e-9)
+        })
+        .collect();
+    let ids: Vec<Option<usize>> = tops
+        .iter()
+        .map(|&i| faces.get(i).and_then(|f| f.plane))
+        .collect();
+    assert!(
+        tops.len() == 2 && ids.iter().all(|id| id.is_some() && *id == ids[0]),
+        "{tops:?} {ids:?}"
+    );
+
+    // A window 0.02 mm high through a block 10 m across: the ray from the ceiling (x = 7) meets
+    // the floor (x = 6.98) 0.02 mm on, which counts.
+    let big = || make_box([-20.0, -5000.0, -5000.0], [40.0, 10000.0, 10000.0]).unwrap();
+    let narrow = make_box([6.98, -6000.0, -5.0], [0.02, 12000.0, 10.0]).unwrap();
+    let b = boolean(big(), narrow, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let (record, order) = b.to_record().unwrap();
+    let surfaces = analytic_surfaces(&b, &record, &order);
+    let wide = Pull {
+        size: 14200.0,
+        ..pull
+    };
+    let faces = b.pull_side(&order, &surfaces, &wide).unwrap().faces;
+    let ceiling = surfaces.iter().position(|s| {
+        matches!(s, Some(solidcore_ops::face_surface::Analytic::Plane { normal, point }) if normal[0] < -0.99 && (point[0] - 7.0).abs() < 1e-9)
+    });
+    assert!(
+        ceiling.is_some_and(|f| faces.get(f).is_some_and(|x| x.catch == Catch::Overhang)),
+        "{ceiling:?} {faces:?}"
+    );
+    // A window from behind the plane (x = -3) to x = 7: the ray from its ceiling meets nothing
+    // before the plane, as the window opens onto it.
+    let across = make_box([-3.0, -20.0, -5.0], [10.0, 40.0, 10.0]).unwrap();
+    let b = boolean(block(), across, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let faces = facts(&b);
+    assert!(
+        faces.iter().all(|f| f.catch != Catch::Overhang),
+        "{faces:?}"
+    );
+    // A window 0.01 mm high, narrower than the 0.014 mm a ray offset under the ceiling would
+    // have skipped: its floor still holds the ceiling up as an overhang.
+    let slit = make_box([6.99, -6000.0, -5.0], [0.01, 12000.0, 10.0]).unwrap();
+    let b = boolean(big(), slit, BooleanOp::Subtract).unwrap().unwrap();
+    let (record, order) = b.to_record().unwrap();
+    let surfaces = analytic_surfaces(&b, &record, &order);
+    let faces = b.pull_side(&order, &surfaces, &wide).unwrap().faces;
+    let ceiling = surfaces.iter().position(|s| {
+        matches!(s, Some(solidcore_ops::face_surface::Analytic::Plane { normal, point }) if normal[0] < -0.99 && (point[0] - 7.0).abs() < 1e-9)
+    });
+    assert!(
+        ceiling.is_some_and(|f| faces.get(f).is_some_and(|x| x.catch == Catch::Overhang)),
+        "{ceiling:?} {faces:?}"
+    );
+    // A window whose floor lies just behind the plane (x = -0.005): the ray meets the floor, but
+    // behind the plane, so the window still opens onto it.
+    let behind = make_box([-0.005, -6000.0, -5.0], [7.005, 12000.0, 10.0]).unwrap();
+    let b = boolean(big(), behind, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let (record, order) = b.to_record().unwrap();
+    let surfaces = analytic_surfaces(&b, &record, &order);
+    let faces = b.pull_side(&order, &surfaces, &wide).unwrap().faces;
+    assert!(
+        faces.iter().all(|f| f.catch != Catch::Overhang),
+        "{faces:?}"
+    );
+
+    // The grooved block a million millimetres from the origin, beside the plane: the two
+    // pieces of its top are still one plane, and no two other faces share one.
+    let off = 1e6;
+    let far_block = make_box([-20.0, off - 15.0, off - 10.0], [40.0, 30.0, 20.0]).unwrap();
+    let far_groove = make_box([3.0, off - 20.0, off + 5.0], [4.0, 40.0, 10.0]).unwrap();
+    let b = boolean(far_block, far_groove, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let (record, order) = b.to_record().unwrap();
+    let surfaces = analytic_surfaces(&b, &record, &order);
+    let faces = facts(&b);
+    let tops: Vec<usize> = (0..surfaces.len())
+        .filter(|&i| {
+            matches!(surfaces.get(i), Some(Some(solidcore_ops::face_surface::Analytic::Plane { normal, point })) if normal[2] > 0.99 && (point[2] - (off + 10.0)).abs() < 1e-6)
+        })
+        .collect();
+    let ids: Vec<Option<usize>> = tops
+        .iter()
+        .map(|&i| faces.get(i).and_then(|f| f.plane))
+        .collect();
+    assert!(
+        tops.len() == 2 && ids.iter().all(|id| id.is_some() && *id == ids[0]),
+        "{tops:?} {ids:?}"
+    );
+    let mut planes: Vec<Option<usize>> = faces.iter().map(|f| f.plane).collect();
+    planes.sort_unstable();
+    planes.dedup();
+    // bottom, top, the groove's floor and two walls, two ends and two sides
+    assert!(
+        planes.len() == 9 && planes.iter().all(Option::is_some),
+        "{planes:?} {faces:?}"
+    );
+
+    let b = block();
+    let (record, order) = b.to_record().unwrap();
+    let surfaces = analytic_surfaces(&b, &record, &order);
+    let none = Pull {
+        direction: [0.0; 3],
+        ..pull
+    };
+    assert!(b.pull_side(&order, &surfaces, &none).is_err());
+    {
+        // A wedge whose underside (y = 1) faces back at the plane y = 0 over nothing, with sides
+        // leaning in toward its top: given by a point beyond its +X edge, the underside's ray
+        // starts on that edge, where the leaning side (looking a little up) is met at once. That
+        // side is no floor under it: the underside is free.
+        let wedge =
+            solidcore_ops::make_wedge([-2.0, 1.0, -2.0], [4.0, 4.0, 4.0], [1.0, 3.0], [0.0, 4.0])
+                .unwrap();
+        let (record, order) = wedge.to_record().unwrap();
+        let mut surfaces = analytic_surfaces(&wedge, &record, &order);
+        let under = surfaces.iter().position(|s| {
+            matches!(s, Some(solidcore_ops::face_surface::Analytic::Plane { normal, point }) if normal[1] < -0.99 && (point[1] - 1.0).abs() < 1e-9)
+        });
+        if let Some(Some(solidcore_ops::face_surface::Analytic::Plane { point, .. })) =
+            under.and_then(|u| surfaces.get_mut(u))
+        {
+            *point = [100.0, 1.0, 0.0];
+        }
+        let up = Pull {
+            origin: [0.0; 3],
+            direction: [0.0, 1.0, 0.0],
+            on_plane: 1e-9,
+            size: 8.0,
+        };
+        let faces = wedge.pull_side(&order, &surfaces, &up).unwrap().faces;
+        assert!(
+            under.is_some_and(|u| faces.get(u).is_some_and(|f| f.catch == Catch::Free)),
+            "{under:?} {faces:?}"
+        );
+
+        // The same at a curved edge: a cylinder about Z cut flat at x = 1, its flat side facing back
+        // at x = 0 over nothing. Given by a point past its rim, the ray starts on the rim, where the
+        // cylinder (looking out and up the pull) is met at once: no floor, the flat side is free.
+        let cut = boolean(
+            make_cylinder([0.0, 0.0, 0.0], 2.0, 4.0).unwrap(),
+            make_box([-3.0, -3.0, -1.0], [4.0, 6.0, 6.0]).unwrap(),
+            BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+        let (record, order) = cut.to_record().unwrap();
+        let mut surfaces = analytic_surfaces(&cut, &record, &order);
+        let flat = surfaces.iter().position(|s| {
+            matches!(s, Some(solidcore_ops::face_surface::Analytic::Plane { normal, point }) if normal[0] < -0.99 && (point[0] - 1.0).abs() < 1e-9)
+        });
+        if let Some(Some(solidcore_ops::face_surface::Analytic::Plane { point, .. })) =
+            flat.and_then(|u| surfaces.get_mut(u))
+        {
+            *point = [1.0, 100.0, 2.0];
+        }
+        let faces = cut.pull_side(&order, &surfaces, &pull).unwrap().faces;
+        assert!(
+            flat.is_some_and(|u| faces
+                .get(u)
+                .is_some_and(|f| f.lie == Lie::Across && f.catch == Catch::Free)),
+            "{flat:?} {faces:?}"
+        );
+    }
+
+    // a surface for each face, no fewer and no more
+    let short = surfaces.get(..5).unwrap();
+    assert!(b.pull_side(&order, short, &pull).is_err());
+    assert!(b.faces_on_plane(&order, short, &pull).is_err());
+
+    // The faces in the plane the pull starts from, over the body: the block's end at x = 0 when
+    // it starts there, none when it is moved off
+    let at_zero = make_box([0.0, -15.0, -10.0], [20.0, 30.0, 20.0]).unwrap();
+    let (record, order) = at_zero.to_record().unwrap();
+    let surfaces = analytic_surfaces(&at_zero, &record, &order);
+    // its end at x = 0 faces back against the pull (its outward normal is -X)
+    let on = at_zero.faces_on_plane(&order, &surfaces, &pull).unwrap();
+    assert_eq!(
+        on.faces,
+        Some(solidcore_ops::pull_side::InPlane {
+            along: 0,
+            against: 1,
+            unread: 0
+        })
+    );
+    // the block on the other side of the plane: its end at x = 0 faces along the pull
+    let behind = make_box([-20.0, -15.0, -10.0], [20.0, 30.0, 20.0]).unwrap();
+    let (record, order) = behind.to_record().unwrap();
+    let surfaces = analytic_surfaces(&behind, &record, &order);
+    let on = behind.faces_on_plane(&order, &surfaces, &pull).unwrap();
+    assert_eq!(on.faces.map(|f| (f.along, f.against)), Some((1, 0)));
+    let off = make_box([0.001, -15.0, -10.0], [20.0, 30.0, 20.0]).unwrap();
+    let (record, order) = off.to_record().unwrap();
+    let surfaces = analytic_surfaces(&off, &record, &order);
+    assert_eq!(
+        off.faces_on_plane(&order, &surfaces, &pull)
+            .unwrap()
+            .faces
+            .map(|f| f.count()),
+        Some(0)
+    );
+    assert_eq!(
+        off.faces_on_plane(&order, &surfaces, &none).unwrap().faces,
+        None
+    );
+}
+
+/// #30901: the closest points of a circle of radius `r` about the z axis (a cylinder's rim)
+/// and a square planar sheet in the plane x = -r - 1, centred on (-r - 1, 0, 0), with sides of
+/// `2 * half`. The circle's point (-r, 0, 0) is 1 mm in front of the sheet's middle and every
+/// other point of the circle is farther from the plane, so the distance is 1 for every `r` and
+/// `half`, from (-r, 0, 0) to (-r - 1, 0, 0). A 10 m circle and a 40 m sheet together gave a
+/// point of the sheet's far edge, 12.37 m away.
+#[test]
+fn closest_points_of_a_large_circle_and_a_large_sheet_are_the_closest() {
+    all_fixes();
+    for (r, half) in [
+        (10_000.0, 100.0),
+        (10_000.0, 16_010.0),
+        (10_000.0, 17_000.0),
+        (10_000.0, 18_000.0),
+        (10_000.0, 20_010.0),
+        (8_000.0, 20_010.0),
+        (100_000.0, 200_010.0),
+    ] {
+        let cylinder = make_cylinder([0.0, 0.0, 0.0], r, 1_000.0).unwrap();
+        let (record, order) = cylinder.to_record().unwrap();
+        let rim = record
+            .edges
+            .iter()
+            .position(|e| matches!(e.curve, Curve::Circle { .. }))
+            .unwrap();
+        let rim_curve = cylinder.edge_curve(&order, rim).unwrap();
+        let x = -r - 1.0;
+        let corners = [
+            [x, -half, -half],
+            [x, half, -half],
+            [x, half, half],
+            [x, -half, half],
+        ];
+        let sides: Vec<SweepCurve> = (0..4)
+            .map(|i| SweepCurve::Line {
+                start: corners[i],
+                end: corners[(i + 1) % 4],
+            })
+            .collect();
+        let sheet = planar_faces(&sides).unwrap();
+        let closest = sheet
+            .closest_to_curve(&sheet.own_order(), &[0], &[], &rim_curve)
+            .unwrap()
+            .unwrap();
+        let at = format!("r {r}, half side {half}: {closest:?}");
+        assert!(near(closest.distance, 1.0, 1e-9), "{at}");
+        for (got, want) in closest.from.iter().zip([-r, 0.0, 0.0]) {
+            assert!((got - want).abs() < 1e-6, "{at}");
+        }
+        for (got, want) in closest.to.iter().zip([x, 0.0, 0.0]) {
+            assert!((got - want).abs() < 1e-6, "{at}");
+        }
+    }
+}
+
+/// `Body::face_point_clear_of_edges` on a slab 40 by 30 by 0.5: the face's point nearest the
+/// pick when that is clear of its edges; a pick past the top face's edge comes back square
+/// across from it, `reach` in from that edge; one past a corner comes back at the clear region's
+/// corner, also when the pick is already partly in from one of its edges; on the narrow end face
+/// (0.5 across) the margin is half the room its middle has, a quarter of the thickness. Each
+/// answer to a double's precision, as the straight edges allow (the clearance runs straight
+/// along each stretch). Bad input is refused.
+#[test]
+fn a_face_point_clear_of_edges_keeps_the_margin_from_the_exact_edges() {
+    all_fixes();
+    let b = make_box([0.0, 0.0, 0.0], [40.0, 30.0, 0.5]).unwrap();
+    assert_eq!(b.counts().unwrap(), [6, 12, 8]);
+    let order = b.own_order();
+    let face_at = |p: [f64; 3]| {
+        (0..6)
+            .find(|&f| b.point_on_face(&order, f, p, 1e-9).unwrap().is_some())
+            .unwrap()
+    };
+    let top = face_at([20.0, 15.0, 0.5]);
+    let end = face_at([40.0, 15.0, 0.25]);
+    let reach = 1.0;
+    let clear = |f: usize, near: [f64; 3]| {
+        b.face_point_clear_of_edges(&order, f, near, reach)
+            .unwrap()
+            .unwrap()
+    };
+
+    // Clear already: the point itself.
+    let q = clear(top, [20.0, 15.0, 0.5]);
+    assert!(
+        q.iter()
+            .zip([20.0, 15.0, 0.5])
+            .all(|(a, b)| (a - b).abs() < 1e-9),
+        "{q:?}"
+    );
+    // Above the face, clear of its edges: dropped straight onto it.
+    let q = clear(top, [12.0, 7.0, 9.0]);
+    assert!(
+        q.iter()
+            .zip([12.0, 7.0, 0.5])
+            .all(|(a, b)| (a - b).abs() < 1e-9),
+        "{q:?}"
+    );
+
+    let at = |q: [f64; 3], want: [f64; 3]| {
+        assert!(
+            q.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-9),
+            "{q:?}, want {want:?}"
+        );
+    };
+
+    // 5 past the edge x = 40: back to x = 40 - reach, square across from the pick.
+    at(clear(top, [45.0, 15.0, 0.5]), [40.0 - reach, 15.0, 0.5]);
+    // Past the corner (40, 30): the corner of the clear region (39, 29).
+    at(clear(top, [45.0, 35.0, 0.5]), [39.0, 29.0, 0.5]);
+    // Past the edge x = 40 but already half of `reach` in from the edge y = 30: the nearest clear
+    // point is still (39, 29), a full `reach` in from the first edge and only half of it further
+    // from the second, not a full `reach` further along that one too.
+    at(clear(top, [45.0, 29.5, 0.5]), [39.0, 29.0, 0.5]);
+
+    // The end face x = 40 is 0.5 across: its margin is a quarter of that, 0.125, from z = 0.5.
+    at(clear(end, [40.0, 15.0, 3.0]), [40.0, 15.0, 0.375]);
+
+    for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        assert_eq!(
+            b.face_point_clear_of_edges(&order, top, [0.0; 3], bad),
+            Err(Error::Argument)
+        );
+    }
+    assert_eq!(
+        b.face_point_clear_of_edges(&order, 6, [0.0; 3], reach),
+        Err(Error::Argument)
+    );
+    assert_eq!(
+        b.face_point_clear_of_edges(&order, top, [f64::NAN, 0.0, 0.0], reach),
+        Err(Error::Argument)
+    );
+    assert_eq!(b.counts().unwrap(), [6, 12, 8]);
+}
+
+/// `Body::face_point_clear_of_edges` on the wall of a cylinder (radius 5, height 10, its seam
+/// at +x): the seam runs between two sides of the wall itself, so a pick on it is clear and
+/// stays, and a pick near the top rim on the seam comes back `reach` below the rim, still on the
+/// seam line. Picks every 1/64 turn round the wall's middle stay where they are.
+#[test]
+#[allow(clippy::disallowed_methods)] // the picks' closed form, not ops geometry
+fn a_face_point_clear_of_edges_keeps_no_margin_from_a_seam() {
+    all_fixes();
+    let c = make_cylinder([0.0; 3], 5.0, 10.0).unwrap();
+    assert_eq!(c.counts().unwrap(), [3, 3, 2]);
+    let order = c.own_order();
+    let wall = (0..3)
+        .find(|&f| {
+            c.point_on_face(&order, f, [0.0, 5.0, 5.0], 1e-9)
+                .unwrap()
+                .is_some()
+        })
+        .unwrap();
+    let reach = 1.0;
+    let clear = |near: [f64; 3]| {
+        c.face_point_clear_of_edges(&order, wall, near, reach)
+            .unwrap()
+            .unwrap()
+    };
+    for k in 0..64 {
+        let (s, co) = (f64::from(k) * std::f64::consts::TAU / 64.0).sin_cos();
+        let near = [5.0 * co, 5.0 * s, 5.0];
+        let q = clear(near);
+        assert!(
+            q.iter().zip(near).all(|(a, b)| (a - b).abs() < 1e-9),
+            "{k}: {q:?}"
+        );
+    }
+    let q = clear([5.0, 0.0, 9.5]);
+    assert!(
+        (10.0 - reach - reach / 8.0..=10.0 - reach).contains(&q[2]),
+        "{q:?}"
+    );
+    assert!((q[0] - 5.0).abs() < 1e-6 && q[1].abs() < 1e-6, "{q:?}");
+    assert_eq!(c.counts().unwrap(), [3, 3, 2]);
 }

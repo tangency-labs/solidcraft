@@ -2,19 +2,21 @@
 //! gives way to it. Native only, as the shared control client is: the browser build drives the
 //! app through the page instead.
 
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use solidcraft_control::client::{CallError, Connection, Request, WaitProgress, outcome};
+use solidcraft_control::client::{CallError, Connection, MAX_REPLY, Request, WaitProgress, outcome};
 use solidcraft_engine::control_pending;
 use solidcraft_engine::panels::ActionSink;
 use solidcraft_engine::panels::commands::LayoutCatalogue;
 use solidcraft_engine::schema::ParamCheck;
 use solidcraft_mcp_server::ProgressReporter;
 
-use super::{Backend, DesignState, Headless, step_command};
+use super::{Backend, BatchCallError, ChangeEvent, DesignState, Headless, SubscribeOutcome, step_command};
 
 /// How long the app may take to answer `mcp.options`: the window answers it within a frame, so a
 /// longer wait means the app is busy and the server asks again on a later call.
@@ -22,6 +24,9 @@ const OPTIONS_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How long the app may take to answer `document.revision` when observing design changes.
 const REVISION_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long connecting a `control.subscribe` stream may take (matches `solidcraft_control::client`).
+const SUBSCRIBE_CONNECT_TIMEOUT: Duration = Duration::from_millis(800);
 
 /// Default `assistant.wait` duration when `timeout_ms` is omitted.
 const DEFAULT_ASSISTANT_WAIT_MS: u64 = 30_000;
@@ -54,15 +59,24 @@ pub struct Remote {
     /// Whether the connected app checks a request's `param_check` itself (#9184), asked once per
     /// connection (the connection's serial number beside it); `None` until asked.
     app_checks: Option<(u64, bool)>,
-    /// Whether this connection advertises `plugin.tools`; never probe the command itself.
-    plugin_tools: Option<(u64, bool)>,
+    /// Optional features this bridge checks before sending a request that needs them.
+    optional_capabilities: Option<(u64, OptionalCapabilities)>,
     /// The level the app said it checked the last reply at (`param_check` beside `ok`).
     echoed: Option<ParamCheck>,
 }
 
-/// Whether `method` with `params` is a pure read-only inspection query that should never wait
-/// behind an earlier pending/wedged request on the connection.
-fn is_read_only_query(method: &str, params: &Value) -> bool {
+#[derive(Clone, Copy, Default)]
+struct OptionalCapabilities {
+    plugin_tools: bool,
+    body_labels: bool,
+}
+
+/// Whether `method` with `params` is a lightweight metadata/status read-only query that may run on
+/// the same connection without waiting behind an earlier pending request. Matches
+/// `SolidCraft::is_read_only` on the control server; design-content inspections (`document.inspect`,
+/// `inspect.measure`, etc.) still wait for an earlier request on the same connection and only run
+/// concurrently when dispatched over a separate `server::side_call` connection.
+pub(crate) fn is_read_only_query(method: &str, params: &Value) -> bool {
     match method {
         "document.revision" | "document.selection" | "mcp.options" => true,
         "engine.execute" | "command" => params
@@ -99,15 +113,20 @@ impl Remote {
         self.conn.port()
     }
 
+    /// The control address (`host:port`) this bridge calls.
+    pub(crate) fn addr(&self) -> &str {
+        self.conn.addr()
+    }
+
     /// A bridge to the app at `addr` that connects when a call needs it: an MCP server started
     /// before the app keeps its tools, and they reach the app once it runs.
     pub fn new(addr: &str, token: Option<&str>) -> Self {
         Self {
-            conn: Connection::new(solidcraft_engine::control_auth::APP, addr, token).with_progress(note),
+            conn: Connection::new(solidcraft_engine::control_auth::APP, addr, token).with_client_name("solidcraft-mcp").with_progress(note),
             cancel_target_owner: None,
             param_check: ParamCheck::Off,
             app_checks: None,
-            plugin_tools: None,
+            optional_capabilities: None,
             echoed: None,
         }
     }
@@ -170,7 +189,15 @@ impl Remote {
     /// for messages, `engine.batch` never sent twice (#743), and the level the app checked the
     /// reply at kept.
     fn call_once(&mut self, method: &str, params: Value, retry_busy: bool) -> Result<Value, String> {
+        self.call_once_raw(method, params, retry_busy).map_err(Into::into)
+    }
+
+    fn call_once_raw(&mut self, method: &str, params: Value, retry_busy: bool) -> Result<Value, CallError> {
         self.echoed = None;
+        let body_labels = method == "ui.render" && params.get("labels").and_then(Value::as_str) == Some("bodies");
+        if body_labels && !self.optional_capabilities()?.body_labels {
+            return Err(CallError::Refused(super::BODY_LABELS_NOT_ADVERTISED.into()));
+        }
         let read_timeout = (method == "assistant.wait").then(|| {
             let wait_ms = params.get("timeout_ms").and_then(Value::as_u64).unwrap_or(DEFAULT_ASSISTANT_WAIT_MS).min(MAX_ASSISTANT_WAIT_MS);
             Duration::from_millis(wait_ms.saturating_add(ASSISTANT_WAIT_MARGIN_MS))
@@ -193,19 +220,18 @@ impl Remote {
             read_only,
             params: Self::scoped(params),
         };
-        let reply = self.conn.exchange_with_timeout(request, retry_busy, read_timeout)?;
+        let reply = if body_labels {
+            self.conn.exchange_on_current(request, retry_busy)?
+        } else {
+            self.conn.exchange_with_timeout(request, retry_busy, read_timeout)?
+        };
         // Every connection the app serves is taken (#10967): it ran nothing and closed this one.
         if reply.get("error").and_then(Value::as_str) == Some(solidcraft_control::auth::TOO_MANY_CONNECTIONS) {
             self.conn.disconnect();
-            return Err(format!(
-                "the SolidCraft app at {} {}: it is serving as many connections as it takes (each \
-                 MCP server, CLI run or script connected to it holds one). Close one of them, or send the call again once one has ended",
-                self.conn.addr(),
-                super::REFUSED_UNRUN
-            ));
+            return Err(CallError::Refused(format_too_many_connections(self.conn.addr(), &reply)));
         }
         self.echoed = echoed(&reply);
-        Ok(self.conn.outcome(&reply)?)
+        self.conn.outcome(&reply)
     }
 }
 
@@ -251,17 +277,17 @@ impl Remote {
     /// The reply to a call sent with this bridge's level: at `strict`, one that doesn't say the
     /// app checked it at that level is an error, since the call may have run unchecked; and the
     /// next calls are checked here.
-    fn confirmed(&mut self, reply: Result<Value, String>) -> Result<Value, String> {
+    fn confirmed(&mut self, reply: Result<Value, CallError>) -> Result<Value, CallError> {
         let unconfirmed = reply.is_ok() && self.echoed != Some(self.param_check);
         if unconfirmed {
             self.app_checks = Some((self.conn.serial(), false));
         }
         match reply {
-            Ok(_) if unconfirmed && self.param_check == ParamCheck::Strict => {
-                Err("the app did not say it checked this call at --param-check strict, so it may have run unchecked: inspect the design \
-                 before sending it again (the next calls are checked here before they are sent)"
-                    .into())
-            }
+            Ok(_) if unconfirmed && self.param_check == ParamCheck::Strict => Err(CallError::Lost(
+                "the app did not say it checked this call at --param-check strict, so it may have run unchecked: inspect the design \
+                     before sending it again (the next calls are checked here before they are sent)"
+                    .into(),
+            )),
             other => other,
         }
     }
@@ -287,8 +313,8 @@ impl Remote {
         }
         if self.app_checks() {
             let params = self.at_level(params);
-            let reply = self.call_once("engine.execute", params, true);
-            return self.confirmed(reply);
+            let reply = self.call_once_raw("engine.execute", params, true);
+            return self.confirmed(reply).map_err(Into::into);
         }
         let id = params.get("command").and_then(Value::as_str).unwrap_or_default();
         let issues = contract_issues(id, params.get("params").unwrap_or(&Value::Null));
@@ -307,9 +333,13 @@ impl Remote {
     /// that breaks its command's contract before anything is sent, as the app would refuse it
     /// unrun, and `warn` adds each step's issues to its result.
     fn batch_checked(&mut self, params: Value) -> Result<Value, String> {
+        self.batch_checked_raw(params).map_err(Into::into)
+    }
+
+    fn batch_checked_raw(&mut self, params: Value) -> Result<Value, CallError> {
         if self.app_checks() {
             let params = self.at_level(params);
-            let reply = self.call_once("engine.batch", params, true);
+            let reply = self.call_once_raw("engine.batch", params, true);
             return self.confirmed(reply);
         }
         let steps = params.get("commands").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
@@ -317,7 +347,7 @@ impl Remote {
             if let Some(refusal) = solidcraft_engine::batch_preflight::contracts(steps) {
                 return Ok(refusal.reply(steps.len(), params.get("rollback").and_then(Value::as_bool).unwrap_or(true)));
             }
-            return self.call_once("engine.batch", params, true);
+            return self.call_once_raw("engine.batch", params, true);
         }
         let issues: Vec<Vec<String>> = steps
             .iter()
@@ -326,7 +356,7 @@ impl Remote {
                 contract_issues(id, step.get("params").unwrap_or(&Value::Null))
             })
             .collect();
-        let mut reply = self.call_once("engine.batch", params, true)?;
+        let mut reply = self.call_once_raw("engine.batch", params, true)?;
         if let Some(results) = reply.get_mut("results").and_then(Value::as_array_mut) {
             for (result, issues) in results.iter_mut().zip(issues) {
                 add_param_warnings(result, issues);
@@ -334,24 +364,47 @@ impl Remote {
         }
         Ok(reply)
     }
+    fn optional_capabilities(&mut self) -> Result<OptionalCapabilities, CallError> {
+        if let Some((serial, capabilities)) = self.optional_capabilities
+            && self.conn.is_connected()
+            && serial == self.conn.serial()
+        {
+            return Ok(capabilities);
+        }
+        self.read_optional_capabilities()
+    }
+
+    fn read_optional_capabilities(&mut self) -> Result<OptionalCapabilities, CallError> {
+        let reply = self.conn.ask("control.capabilities", Self::scoped(json!({})))?;
+        let capabilities = match self.conn.outcome(&reply) {
+            Ok(c) => OptionalCapabilities {
+                plugin_tools: c["plugin_tools"] == true,
+                body_labels: c["screenshot_labels"].as_array().is_some_and(|labels| labels.iter().any(|label| label == "bodies")),
+            },
+            Err(CallError::Refused(e)) if e.starts_with("unknown method") => OptionalCapabilities::default(),
+            Err(e) => return Err(e),
+        };
+        self.optional_capabilities = self.conn.is_connected().then(|| (self.conn.serial(), capabilities));
+        Ok(capabilities)
+    }
+
+    fn check_body_labels(&mut self) -> Result<bool, CallError> {
+        // Refresh even a cached answer. The app might have quit since the last shot, and
+        // this status read is safe to repeat after an idle connection closed.
+        let capabilities = match self.read_optional_capabilities() {
+            Err(CallError::Lost(_)) if !self.conn.is_connected() => self.read_optional_capabilities()?,
+            reply => reply?,
+        };
+        Ok(capabilities.body_labels)
+    }
 }
 
 impl Backend for Remote {
     fn supports_plugin_tools(&mut self) -> bool {
-        if let Some((serial, supported)) = self.plugin_tools
-            && self.conn.is_connected()
-            && serial == self.conn.serial()
-        {
-            return supported;
-        }
-        let reply = self.conn.ask("control.capabilities", Self::scoped(json!({}))).ok();
-        let supported = match reply.as_ref().map(outcome) {
-            Some(Ok(c)) => Some(c["plugin_tools"] == true),
-            Some(Err(e)) if e.starts_with("unknown method") => Some(false),
-            _ => None,
-        };
-        self.plugin_tools = if self.conn.is_connected() { supported.map(|s| (self.conn.serial(), s)) } else { None };
-        supported.unwrap_or(false)
+        self.optional_capabilities().is_ok_and(|c| c.plugin_tools)
+    }
+    fn supports_body_labels(&mut self) -> Result<bool, String> {
+        self.check_body_labels().map_err(Into::into)
     }
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
         match method {
@@ -363,6 +416,13 @@ impl Backend for Remote {
             "control.cancel" => Ok(self.conn.cancel(Self::scoped(params))?),
             _ => self.call_once(method, params, true),
         }
+    }
+    fn call_batch(&mut self, params: Value) -> Result<Value, BatchCallError> {
+        let out = if self.param_check != ParamCheck::Off { self.batch_checked_raw(params) } else { self.call_once_raw("engine.batch", params, true) };
+        out.map_err(|e| match e {
+            CallError::Refused(m) | CallError::NotRunning(m) | CallError::StillRunning(m) => BatchCallError::AppRefused(m),
+            CallError::Lost(m) | CallError::BadReply(m) => BatchCallError::Transport(m),
+        })
     }
     fn param_check(&self) -> ParamCheck {
         self.param_check
@@ -391,6 +451,12 @@ impl Backend for Remote {
         let reply = self.conn.quick("document.revision", Self::scoped(json!({})), REVISION_TIMEOUT).ok()?;
         DesignState::from_revision_reply(&reply)
     }
+    fn subscribe_changes(&mut self, on_event: Box<dyn FnMut(ChangeEvent) + Send>) -> SubscribeOutcome {
+        subscribe_control_stream(&self.conn, on_event)
+    }
+    fn disconnect(&mut self) {
+        self.conn.disconnect();
+    }
     fn app_options(&mut self) -> Result<Option<Value>, String> {
         // This runs on the serve loop before a tool call, so it never waits: not behind a request
         // still running (ask again on a later call), and one try with no retry, because a retry
@@ -418,6 +484,174 @@ impl Backend for Remote {
     }
 }
 
+/// Keeps a `control.subscribe` socket and reader thread alive until dropped, then shuts the
+/// socket down so the blocking reader exits promptly.
+struct SubscriptionGuard {
+    stop: Arc<AtomicBool>,
+    socket: TcpStream,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for SubscriptionGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = self.socket.shutdown(Shutdown::Both);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn connect_control_stream(addr: &str) -> std::io::Result<TcpStream> {
+    let not_connected = |e: std::io::Error| std::io::Error::new(std::io::ErrorKind::NotConnected, e);
+    let mut last = std::io::Error::new(std::io::ErrorKind::NotFound, format!("cannot resolve {addr}"));
+    for sa in addr.to_socket_addrs().map_err(not_connected)? {
+        match TcpStream::connect_timeout(&sa, SUBSCRIBE_CONNECT_TIMEOUT) {
+            Ok(stream) => {
+                let _ = stream.set_nodelay(true);
+                return Ok(stream);
+            }
+            Err(e) => last = e,
+        }
+    }
+    Err(not_connected(last))
+}
+
+fn parse_subscription_event(msg: &Value) -> Option<ChangeEvent> {
+    let event = msg.get("event").and_then(Value::as_str)?;
+    match event {
+        "design.changed" => DesignState::from_revision_reply(msg.get("params")?).map(ChangeEvent::Changed),
+        "events.dropped" => Some(ChangeEvent::Resync),
+        _ => None,
+    }
+}
+
+/// Human-readable refusal when the app has no free control connection slot, naming the clients
+/// holding the current seats when the app reports them (#32652).
+fn format_too_many_connections(addr: &str, reply: &Value) -> String {
+    let base = format!(
+        "the SolidCraft app at {addr} {}: it is serving as many connections as it takes (each \
+         MCP server, CLI run or script connected to it holds one)",
+        super::REFUSED_UNRUN
+    );
+    let Some(clients) = reply.get("clients").and_then(Value::as_array).filter(|list| !list.is_empty()) else {
+        return format!("{base}. Close one of them, or send the call again once one has ended");
+    };
+    let listed: Vec<String> = clients
+        .iter()
+        .take(16)
+        .map(|entry| {
+            let name = entry.get("client").and_then(Value::as_str).unwrap_or("client");
+            let mut details = Vec::new();
+            if let Some(pid) = entry.get("pid").and_then(Value::as_u64) {
+                details.push(format!("PID {pid}"));
+            }
+            if entry.get("subscribed").and_then(Value::as_bool) == Some(true) {
+                details.push("subscribed".into());
+            }
+            if let Some(idle_s) = entry.get("idle_s").and_then(Value::as_u64) {
+                details.push(format!("idle {}", format_idle_seconds(idle_s)));
+            }
+            if details.is_empty() { name.to_owned() } else { format!("{name} ({})", details.join(", ")) }
+        })
+        .collect();
+    let extra = clients.len().saturating_sub(listed.len());
+    let mut summary = listed.join("; ");
+    if extra > 0 {
+        summary.push_str(&format!("; and {extra} more"));
+    }
+    format!("{base}. Holding connections ({}): {summary}. Close one of them, or send the call again once one has ended", clients.len())
+}
+
+fn format_idle_seconds(secs: u64) -> String {
+    if secs >= 3600 {
+        format!("{}h {}m", secs / 3600, (secs % 3600) / 60)
+    } else if secs >= 60 {
+        format!("{}m {}s", secs / 60, secs % 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
+/// Open a dedicated `control.subscribe` push connection alongside `conn` so idle MCP servers wait
+/// on kernel socket I/O instead of waking the app every 500 ms with `document.revision` polls.
+fn subscribe_control_stream(conn: &Connection, mut on_event: Box<dyn FnMut(ChangeEvent) + Send>) -> SubscribeOutcome {
+    let Ok(mut stream) = connect_control_stream(conn.addr()) else {
+        return SubscribeOutcome::Unavailable;
+    };
+    let _ = stream.set_read_timeout(Some(REVISION_TIMEOUT));
+    let mut msg = json!({
+        "id": 1,
+        "method": "control.subscribe",
+        "params": Remote::scoped(json!({})),
+        "client": {"pid": std::process::id(), "name": "solidcraft-mcp"},
+    });
+    if let Some(t) = solidcraft_engine::control_auth::APP.client_token(conn.port(), conn.explicit_token()) {
+        msg["token"] = json!(t.token);
+    }
+    if writeln!(stream, "{msg}").and_then(|()| stream.flush()).is_err() {
+        return SubscribeOutcome::Unavailable;
+    }
+    let Ok(read_stream) = stream.try_clone() else {
+        return SubscribeOutcome::Unavailable;
+    };
+    let mut reader = BufReader::new(read_stream);
+    let mut line = String::new();
+    let Ok(n) = reader.by_ref().take(MAX_REPLY).read_line(&mut line) else {
+        return SubscribeOutcome::Unavailable;
+    };
+    if n == 0 || !line.ends_with('\n') {
+        return SubscribeOutcome::Unavailable;
+    }
+    let Ok(reply) = serde_json::from_str::<Value>(&line) else {
+        return SubscribeOutcome::Unavailable;
+    };
+    if reply.get("error").and_then(Value::as_str) == Some(solidcraft_control::auth::TOO_MANY_CONNECTIONS) {
+        return SubscribeOutcome::Unavailable;
+    }
+    let initial = match conn.outcome(&reply) {
+        Ok(result) => match DesignState::from_revision_reply(&result) {
+            Some(state) => state,
+            None => return SubscribeOutcome::Unsupported,
+        },
+        Err(CallError::Refused(e)) if e.starts_with("unknown method") || e.contains("is not available in the agent chat") => {
+            return SubscribeOutcome::Unsupported;
+        }
+        Err(_) => return SubscribeOutcome::Unavailable,
+    };
+    // Idle push streams block until the next design edit or EOF; remove the handshake read timeout.
+    let _ = stream.set_read_timeout(None);
+    let _ = reader.get_ref().set_read_timeout(None);
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_stop = Arc::clone(&stop);
+    let Ok(thread) = std::thread::Builder::new().name("mcp-control-subscribe".into()).spawn(move || {
+        let mut event_line = String::new();
+        while !thread_stop.load(Ordering::SeqCst) {
+            event_line.clear();
+            match reader.by_ref().take(MAX_REPLY).read_line(&mut event_line) {
+                Ok(n) if n > 0 && event_line.ends_with('\n') => {
+                    let trimmed = event_line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Ok(msg) = serde_json::from_str::<Value>(trimmed)
+                        && let Some(ev) = parse_subscription_event(&msg)
+                    {
+                        on_event(ev);
+                    }
+                }
+                _ => break,
+            }
+        }
+        if !thread_stop.load(Ordering::SeqCst) {
+            on_event(ChangeEvent::Closed);
+        }
+    }) else {
+        return SubscribeOutcome::Unavailable;
+    };
+    SubscribeOutcome::Subscribed { initial: Some(initial), guard: Box::new(SubscriptionGuard { stop, socket: stream, thread: Some(thread) }) }
+}
+
 /// `solidcraft-cli mcp` with no `--connect`: a headless session while no app runs, which gives
 /// way to the app the moment one is found, as long as the session has no work of its own yet.
 /// Once it has, it stays headless (the work is not carried over) and every tool result says so.
@@ -436,6 +670,17 @@ pub struct Auto {
 }
 
 impl Auto {
+    fn headless_notice(&self) -> &'static str {
+        // A batch can edit Headless directly before look_for_app updates had_work.
+        if self.had_work || self.headless.as_ref().is_some_and(Self::headless_has_work) {
+            "This session stays headless to keep the work started here. The user cannot see it in the app"
+        } else {
+            "The user cannot see this headless session in the app. No SolidCraft control channel was found. \
+             To connect, ask the user to open SolidCraft if needed and enable Preferences > Assistant > Agents through MCP > Let AI agents connect. \
+             The next call can connect while no work has started here"
+        }
+    }
+
     pub fn new(headless: Headless, discover: Box<dyn FnMut() -> Option<u16>>, token: Option<&str>) -> Self {
         let had_work = Self::headless_has_work(&headless);
         Auto {
@@ -530,6 +775,22 @@ impl Backend for Auto {
             (None, None) => false,
         }
     }
+    fn supports_body_labels(&mut self) -> Result<bool, String> {
+        if self.remote.is_none() {
+            self.look_for_app();
+        }
+        match (&mut self.remote, &mut self.headless) {
+            (Some(r), _) => match r.check_body_labels() {
+                Err(CallError::NotRunning(e)) if self.follow_app() => match &mut self.remote {
+                    Some(r) => r.supports_body_labels(),
+                    None => Err(e),
+                },
+                result => result.map_err(Into::into),
+            },
+            (None, Some(h)) => h.supports_body_labels(),
+            (None, None) => Err("no session".into()),
+        }
+    }
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
         if self.remote.is_none() {
             self.look_for_app();
@@ -557,17 +818,42 @@ impl Backend for Auto {
             (None, None) => Err("no session".into()),
         }
     }
+    fn call_batch(&mut self, params: Value) -> Result<Value, BatchCallError> {
+        if self.remote.is_none() {
+            self.look_for_app();
+        }
+        match (&mut self.remote, &mut self.headless) {
+            (Some(r), _) => {
+                let out = r.call_batch(params.clone());
+                match out {
+                    Err(BatchCallError::AppRefused(ref e)) if e.starts_with(super::NOT_RUNNING) && self.follow_app() => {
+                        let e = e.clone();
+                        match &mut self.remote {
+                            Some(r) => r.call_batch(params),
+                            None => Err(BatchCallError::AppRefused(e)),
+                        }
+                    }
+                    other => other,
+                }
+            }
+            (None, Some(h)) => {
+                let before_token = h.session.design_token();
+                let out = h.call_batch(params);
+                if Self::headless_has_work(h) || h.session.design_token() != before_token {
+                    self.had_work = true;
+                }
+                out
+            }
+            (None, None) => Err(BatchCallError::AppRefused("no session".into())),
+        }
+    }
     fn has_ui(&self) -> bool {
         self.remote.is_some()
     }
     fn describe(&self) -> String {
         match (&self.remote, &self.headless) {
             (Some(r), _) => r.describe(),
-            (None, Some(h)) => format!(
-                "{}, because the SolidCraft app was not running when this server started; if it starts before any design work \
-                 is done here, the next call is bridged to it",
-                h.describe()
-            ),
+            (None, Some(h)) => format!("{}. {}", h.describe(), self.headless_notice()),
             (None, None) => String::new(),
         }
     }
@@ -576,6 +862,12 @@ impl Backend for Auto {
     }
     fn in_process(&self) -> bool {
         self.remote.is_none()
+    }
+    fn step_state(&mut self) -> Option<std::sync::Arc<solidcraft_engine::step_delta::StepState>> {
+        match (&self.remote, &mut self.headless) {
+            (None, Some(h)) => h.step_state(),
+            _ => None,
+        }
     }
     fn param_check(&self) -> ParamCheck {
         match (&self.remote, &self.headless) {
@@ -617,12 +909,18 @@ impl Backend for Auto {
             (None, None) => None,
         }
     }
+    fn subscribe_changes(&mut self, on_event: Box<dyn FnMut(ChangeEvent) + Send>) -> SubscribeOutcome {
+        match &mut self.remote {
+            Some(r) => r.subscribe_changes(on_event),
+            None => SubscribeOutcome::Unsupported,
+        }
+    }
+    fn disconnect(&mut self) {
+        if let Some(r) = &mut self.remote {
+            r.disconnect();
+        }
+    }
     fn notice(&self) -> Option<String> {
-        self.headless.as_ref().map(|_| {
-            "Note: this is a headless session because the SolidCraft app was not found; the user cannot see this work. \
-             Ask them to start SolidCraft. While this session has no features, the next call connects to the app; once it \
-             has work, it stays here."
-                .to_owned()
-        })
+        self.headless.as_ref().map(|_| format!("{}.", self.headless_notice()))
     }
 }

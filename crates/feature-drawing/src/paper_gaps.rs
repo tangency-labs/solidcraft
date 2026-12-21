@@ -5,6 +5,7 @@
 //! Coordinates are finite within ±100000; margins are finite within 0..=5000 paper units.
 
 use crate::{Refused, Result};
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use cad_values::Vec3;
 use solidcraft_math::prelude::*;
@@ -50,15 +51,29 @@ pub fn projected_endpoints_are_distinct(origin: [f64; 3], axes: [[f64; 3]; 2], e
 /// Two orthogonal strokes through a circle's centre, each reaching beyond its radius by
 /// `overshoot`. The strokes must fit within the permitted paper coordinates.
 pub fn centre_cross(centre: [f64; 2], radius: f64, overshoot: f64) -> Option<[[[f64; 2]; 2]; 2]> {
-    if !valid(centre) || !radius.is_finite() || radius <= 0.0 || !(0.0..=MAX_MARGIN).contains(&overshoot) {
+    centre_cross_ends(centre, radius, [overshoot; 4])
+}
+
+/// [`centre_cross`] with each arm its own `overshoot` past the circle, by +x, +y, -x and -y. The
+/// first stroke runs from the -x end to the +x end, the second from the -y end to the +y end. With
+/// every overshoot the same, the strokes are [`centre_cross`]'s to the bit.
+pub fn centre_cross_ends(centre: [f64; 2], radius: f64, overshoot: [f64; 4]) -> Option<[[[f64; 2]; 2]; 2]> {
+    if !valid(centre) || !radius.is_finite() || radius <= 0.0 || !overshoot.iter().all(|o| (0.0..=MAX_MARGIN).contains(o)) {
         return None;
     }
-    let half = radius + overshoot;
-    if half <= EPS || centre.iter().any(|coordinate| coordinate.abs() + half > LIMIT) {
+    let [px, py, nx, ny] = overshoot.map(|o| radius + o);
+    if [px, py, nx, ny].iter().any(|half| *half <= EPS) {
         return None;
     }
     let centre = Vec2::from(centre);
-    Some([Vec2::new(half, 0.0), Vec2::new(0.0, half)].map(|delta| [(centre - delta).into(), (centre + delta).into()]))
+    let ends: [[f64; 2]; 4] =
+        [centre - Vec2::new(nx, 0.0), centre + Vec2::new(px, 0.0), centre - Vec2::new(0.0, ny), centre + Vec2::new(0.0, py)].map(Into::into);
+    // Each end must lie on the permitted paper, whichever way the longer arm points.
+    if !ends.into_iter().all(valid) {
+        return None;
+    }
+    let [nx, px, ny, py] = ends;
+    Some([[nx, px], [ny, py]])
 }
 
 pub(super) fn line_edge(p: [f64; 2], q: [f64; 2]) -> Result<(Vec2, Vec2, Vec2)> {
@@ -171,6 +186,129 @@ pub fn cut(a: [f64; 2], b: [f64; 2], lines: &[([f64; 2], [f64; 2])], boxes: &[[[
     Ok(result)
 }
 
+/// One remaining piece of a cut arc: where it starts and how far it turns, in radians as the arc
+/// was given, and its distance along the uncut arc from that arc's start.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ArcPiece {
+    pub start: f64,
+    pub sweep: f64,
+    pub distance: f64,
+}
+
+/// Cut an arc around line crossings and convex quadrilaterals, expanding each by `margin` as
+/// [`cut`] does for a straight stroke. The arc runs `sweep` radians (negative clockwise, at most
+/// one turn) from the angle `start` on the circle of `radius` about `centre`. Crossings are the
+/// circle's exact intersections with each obstacle line; a box's gap is where the circle lies
+/// inside every one of its edges' offset half-planes, between the roots of those edges. Output
+/// distances are measured along the original arc.
+///
+/// # Errors
+/// Rejects out-of-range, non-finite, degenerate, non-convex or excessive inputs.
+pub fn cut_arc(
+    centre: [f64; 2],
+    radius: f64,
+    start: f64,
+    sweep: f64,
+    lines: &[([f64; 2], [f64; 2])],
+    boxes: &[[[f64; 2]; 4]],
+    margin: f64,
+) -> Result<Vec<ArcPiece>> {
+    use std::f64::consts::TAU;
+    if !valid(centre)
+        || !radius.is_finite()
+        || radius <= EPS
+        || centre.iter().any(|x| x.abs() + radius > LIMIT)
+        || !start.is_finite()
+        || !sweep.is_finite()
+        || sweep.abs() <= EPS
+        || sweep.abs() > TAU
+        || !margin.is_finite()
+        || !(0.0..=MAX_MARGIN).contains(&margin)
+        || lines.len().saturating_add(boxes.len()) > MAX_OBSTACLES
+    {
+        return Err(bad());
+    }
+    let c = Vec2::from(centre);
+    let length = radius * sweep.abs();
+    // Where on the arc, as a fraction of it, the angle `angle` lies: the fraction ahead of the
+    // start, and the same place a turn behind it, so a gap just before the start still trims it.
+    let fractions = |angle: f64| {
+        let ahead = (sweep.signum() * (angle - start)).rem_euclid(TAU) / sweep.abs();
+        [ahead, ahead - TAU / sweep.abs()]
+    };
+    let at = |t: f64| start + sweep * t;
+    let mut cuts = Vec::<(f64, f64)>::new();
+    let half = margin / length;
+    for &(p, q) in lines {
+        let (p, _, e) = line_edge(p, q)?;
+        // |p + u e - c|^2 = r^2 for u in 0..=1.
+        let w = p - c;
+        let (qa, qb, qc) = (e.len2(), 2.0 * w.dot(e), w.len2() - radius * radius);
+        let disc = qb * qb - 4.0 * qa * qc;
+        if disc < 0.0 {
+            continue;
+        }
+        let root = disc.sqrt();
+        for u in [(-qb - root) / (2.0 * qa), (-qb + root) / (2.0 * qa)] {
+            if !(0.0..=1.0).contains(&u) {
+                continue;
+            }
+            let point = w + e * u;
+            for t in fractions(point.y.det_atan2(point.x)) {
+                let (lo, hi) = ((t - half).max(0.0), (t + half).min(1.0));
+                if lo < hi {
+                    cuts.push((lo, hi));
+                }
+            }
+        }
+    }
+    for corners in boxes {
+        let (points, edges, sign) = box_edges(*corners)?;
+        // Inside edge k's offset half-plane where A cos θ + B sin θ + D >= 0.
+        let terms: Vec<(f64, f64, f64)> = points
+            .iter()
+            .zip(edges.iter())
+            .map(|(&p, &edge)| (-sign * radius * edge.y, sign * radius * edge.x, sign * edge.cross(c - p) + margin * edge.length()))
+            .collect();
+        let mut breaks = vec![0.0, 1.0];
+        for &(a, b, d) in &terms {
+            let r = a.det_hypot(b);
+            if r <= EPS || d.abs() > r {
+                continue;
+            }
+            let phase = b.det_atan2(a);
+            let spread = (-d / r).clamp(-1.0, 1.0).det_acos();
+            for angle in [phase - spread, phase + spread] {
+                breaks.extend(fractions(angle).into_iter().filter(|t| (0.0..=1.0).contains(t)));
+            }
+        }
+        breaks.sort_by(f64::total_cmp);
+        for pair in breaks.windows(2) {
+            let [lo, hi] = [pair[0], pair[1]];
+            if hi - lo <= 0.0 {
+                continue;
+            }
+            let (cos, sin) = (at((lo + hi) / 2.0).det_cos(), at((lo + hi) / 2.0).det_sin());
+            if terms.iter().all(|&(a, b, d)| a * cos + b * sin + d >= 0.0) {
+                cuts.push((lo, hi));
+            }
+        }
+    }
+    cuts.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let mut result = Vec::new();
+    let mut from: f64 = 0.0;
+    for (lo, hi) in cuts {
+        if lo > from && (lo - from) * length > EPS {
+            result.push(ArcPiece { start: at(from), sweep: sweep * (lo - from), distance: from * length });
+        }
+        from = from.max(hi);
+    }
+    if (1.0 - from) * length > EPS {
+        result.push(ArcPiece { start: at(from), sweep: sweep * (1.0 - from), distance: from * length });
+    }
+    Ok(result)
+}
+
 /// The stroke from `a` to `b` lengthened by `overshoot` past each end along its own direction, as
 /// a centre line reaches past the points it joins; with no `overshoot`, whether its ends are apart.
 /// The ends may lie anywhere finite (a caller bounds them to its paper); `overshoot` is within
@@ -179,9 +317,18 @@ pub fn cut(a: [f64; 2], b: [f64; 2], lines: &[([f64; 2], [f64; 2])], boxes: &[[[
 /// # Errors
 /// Rejects non-finite input or output, an out-of-range `overshoot`, and ends that coincide.
 pub fn extend(a: [f64; 2], b: [f64; 2], overshoot: f64) -> Result<([f64; 2], [f64; 2])> {
+    extend_ends(a, b, [overshoot; 2])
+}
+
+/// [`extend`] with its own `overshoot` past each end: past `a`, then past `b`. With both the same,
+/// the ends are [`extend`]'s to the bit.
+///
+/// # Errors
+/// As [`extend`], for either overshoot.
+pub fn extend_ends(a: [f64; 2], b: [f64; 2], overshoot: [f64; 2]) -> Result<([f64; 2], [f64; 2])> {
     let bad = || Refused { operation: "geom::paper_gaps::extend", reason: "non-finite or coincident paper stroke ends" };
     let finite = |p: [f64; 2]| p.into_iter().all(f64::is_finite);
-    if !finite(a) || !finite(b) || !overshoot.is_finite() || !(0.0..=MAX_MARGIN).contains(&overshoot) {
+    if !finite(a) || !finite(b) || !overshoot.iter().all(|o| o.is_finite() && (0.0..=MAX_MARGIN).contains(o)) {
         return Err(bad());
     }
     let (a, b) = (Vec2::from(a), Vec2::from(b));
@@ -190,8 +337,8 @@ pub fn extend(a: [f64; 2], b: [f64; 2], overshoot: f64) -> Result<([f64; 2], [f6
     if !length.is_finite() || length <= EPS {
         return Err(bad());
     }
-    let along = d * (overshoot / length);
-    let (start, end) = ((a - along).into(), (b + along).into());
+    let [before, after] = overshoot.map(|o| d * (o / length));
+    let (start, end) = ((a - before).into(), (b + after).into());
     if !finite(start) || !finite(end) {
         return Err(bad());
     }
@@ -217,6 +364,18 @@ mod tests {
         let [a, b] = cross[0];
         assert!((straight_length(a, b) - 10.0).abs() < EPS);
         assert!(centre_cross([LIMIT, 0.0], 3.0, 2.0).is_none());
+    }
+
+    /// Each arm's end is checked where it lies (#32423): near the paper's edge, a long arm that
+    /// points inward fits, and the same arm pointing outward doesn't.
+    #[test]
+    fn centre_cross_ends_fit_by_where_each_end_lies() {
+        let inward = centre_cross_ends([99_000.0, 0.0], 500.0, [0.0, 0.0, 2_000.0, 0.0]).unwrap();
+        assert_eq!(inward, [[[96_500.0, 0.0], [99_500.0, 0.0]], [[99_000.0, -500.0], [99_000.0, 500.0]]]);
+        assert!(centre_cross_ends([99_000.0, 0.0], 500.0, [2_000.0, 0.0, 0.0, 0.0]).is_none());
+        assert!(centre_cross_ends([0.0, -99_000.0], 500.0, [0.0, 2_000.0, 0.0, 0.0]).is_some());
+        assert!(centre_cross_ends([0.0, -99_000.0], 500.0, [0.0, 0.0, 0.0, 2_000.0]).is_none());
+        assert!(centre_cross_ends([0.0, 0.0], f64::MAX, [0.0; 4]).is_none());
     }
 
     #[test]

@@ -1,4 +1,5 @@
-//! Contracts for the surface edit commands in `cmd/surface.rs` (#12627): Patch, Stitch, Unstitch, Reverse
+//! Contracts for Solid Loft in `cmd/features.rs` and the surface commands in `cmd/surface.rs`
+//! (#12627): Patch, Stitch, Unstitch, Reverse
 //! Normal, Thicken, Offset Surface, Untrim, Fair Surface, Extend, Trim and Surface Loft. Each adds a feature and returns
 //! `add_feature`'s reply, a [`super::features::FeatureResult`] (Patch adds its crown and continuity,
 //! a [`PatchResult`]).
@@ -99,7 +100,7 @@ fn bodies_schema(_: &mut SchemaGenerator) -> Schema {
 }
 
 fn bodies_required(schema: &mut Schema) {
-    require(schema, "bodies");
+    schema.insert("anyOf".into(), json!([{"required": ["bodies"]}, {"required": ["body_features"]}]));
 }
 
 /// Sew surface bodies into the first one along the edges they share; a solid when they close.
@@ -112,9 +113,15 @@ pub struct StitchParams {
     #[serde(default, deserialize_with = "surface_bodies")]
     #[schemars(schema_with = "bodies_schema")]
     pub bodies: Option<NameList>,
+    /// Upstream features whose live created surface bodies are stitched.
+    #[serde(default)]
+    pub body_features: Option<super::types::FeatureRefList<true>>,
     /// How far apart two edges may be and still be sewn together. Default: 0, edges that meet.
     #[serde(default)]
     pub tolerance: Option<LengthExpr>,
+    /// Suppress the open-boundary warning when an open sheet is intended. Default: false.
+    #[serde(default)]
+    pub allow_open: bool,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -157,6 +164,9 @@ pub struct ThickenParams {
     #[serde(default, deserialize_with = "surface_bodies")]
     #[schemars(schema_with = "bodies_schema")]
     pub bodies: Option<NameList>,
+    /// Upstream features whose live created surface bodies are thickened.
+    #[serde(default)]
+    pub body_features: Option<super::types::FeatureRefList<true>>,
     /// How thick, along each surface's normal; negative: against it.
     pub thickness: LengthExpr,
     /// True: half the thickness each side of the surface. Default: false.
@@ -165,10 +175,24 @@ pub struct ThickenParams {
     /// How the thickened bodies combine with existing ones. Default: new.
     #[serde(default)]
     pub operation: Option<OperationParam>,
+    /// A cut only: each body the cut takes material from also gives a new body of that
+    /// material, the first named `body_name` where the command takes one. Default: false.
+    #[serde(default)]
+    pub keep_removed: Option<bool>,
+    /// True: as `operation: new_component`. False, in `timeline.redefine`: take the feature out
+    /// of the component it started.
+    #[serde(default)]
+    pub new_component: Option<bool>,
+    /// With `new_component`: the component's name. Default: `Component1`, `Component2`…
+    #[serde(default)]
+    pub component_name: Option<String>,
     /// The bodies a join, cut or intersect works on, by name. Default: every body in the active
     /// component.
     #[serde(default)]
     pub targets: Option<NameList>,
+    /// Upstream features whose live created bodies take part in a join, cut or intersect.
+    #[serde(default)]
+    pub target_features: Option<super::types::FeatureRefList>,
     /// True with no `targets`: a Join, Cut or Intersect takes every body it touches each time
     /// the model rebuilds, hidden or not, without a default of its own: the window's All.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
@@ -224,7 +248,8 @@ fn faces_required(schema: &mut Schema) {
 }
 
 /// Copy faces at a distance along their normals, as a new surface body (a solid where its faces
-/// close). Planes and cylinders move exactly; other faces are fitted. One undo step.
+/// close). Every face moves to its exact offset, none is fitted; an offset that would fold a face
+/// over is refused. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = faces_required)]
 pub struct OffsetParams {
@@ -242,15 +267,33 @@ pub struct OffsetParams {
     /// True: each point picks its face's whole chain of smoothly joined faces. Default: false.
     #[serde(default)]
     pub chain: Option<bool>,
-    /// How far a fitted face may stray from the true offset. Default: 0.01 mm.
+    /// How far apart the offsets of two neighbouring faces may lie along their shared edge and
+    /// still be joined into one edge. It does not change any face's shape. Default: 0.01 mm.
     #[serde(default)]
     pub tolerance: Option<LengthExpr>,
     /// A result whose shells close stays a surface body, which Stitch makes a solid. Default:
     /// true. False makes a solid of it, as features saved before it keep.
     #[serde(default)]
     pub stays_surface: Option<bool>,
+    /// How picked faces that turn sharply across an edge they share move. "extended" (the
+    /// default): as one sheet, each extended until the offsets meet or trimmed where they cross,
+    /// joined exactly (the tolerance plays no part there); faces it cannot join move apart, with
+    /// a warning naming them. "apart": each face on its own, so they
+    /// come apart there, as features saved before it build.
+    #[serde(default)]
+    pub corners: Option<OffsetCornersParam>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
+}
+
+/// Surface Offset's `corners`.
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OffsetCornersParam {
+    /// Faces across a sharp edge move as one sheet, extended or trimmed to meet.
+    Extended,
+    /// Each face moves on its own; across a sharp edge they come apart.
+    Apart,
 }
 
 /// Untrim's `face`: `{body, point}`, a point on a face of a body, read as the handler reads it,
@@ -460,7 +503,7 @@ fn extend_mode<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Err
 
 fn extend_mode_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({
-        "description": "How the surface continues: natural, the surface itself continued; tangent, tangent to it across the edge (G1); curvature, keeping its curvature across the edge too (G2); law, a ruled strip built from the picked edges themselves (one chain; trimmed edges too) leaving them at `angle` to the surface. Default: natural.",
+        "description": "How the surface continues: natural, the surface itself continued; tangent, tangent to it across the edge (G1); curvature, keeping its curvature across the edge too (G2) (natural, tangent and curvature extend a trimmed edge of a curved face too, growing its trim across the surface); law, a ruled strip built from the picked edges themselves (one chain; trimmed edges too) leaving them at `angle` to the surface. Default: natural.",
         "type": "string",
         "enum": ["natural", "tangent", "curvature", "law"]
     })
@@ -489,8 +532,8 @@ fn up_to_schema(generator: &mut SchemaGenerator) -> Schema {
     });
     let plane = generator.subschema_for::<PlaneParam>();
     json_schema!({
-        "description": "Extend up to this instead of by `distance`: `bounds`, back to the surface's own bounds (natural mode only); a face, its surface extended; a whole body, where the surface first runs into any of its faces (natural or law mode: a law strip stops there); or a plane.",
-        "anyOf": [{"const": "bounds"}, face, whole, plane]
+        "description": "Extend up to this instead of by `distance`: `bounds`, back to the surface's own bounds (natural mode only); `each_other`, two faces extended at each other (`edges` picks exactly two edges, the end edge of each of two faces at a corner they share, such as two law strips off a base's two edges at its corner: each face is continued in its own surface past its edge until it reaches the other's surface, both are cut where they meet and sewn, the joint running from the corner up to the shorter face's top and the taller keeping its part above it; natural, tangent or curvature mode, not law; refused with the reason when they don't meet past their end edges); a face, its surface extended; a whole body, where the surface first runs into any of its faces (natural or law mode: a law strip stops there; where the body is smaller than the extension, the surfaces of the faces it meets first are extended for the cut); or a plane.",
+        "anyOf": [{"const": "bounds"}, {"const": "each_other"}, face, whole, plane]
     })
 }
 
@@ -534,6 +577,11 @@ pub struct SurfaceExtendParams {
     /// true. False makes a solid of it, as features saved before it keep.
     #[serde(default)]
     pub stays_surface: Option<bool>,
+    /// With `up_to` a whole body: the faces of that body the extension stops on grow too, their
+    /// surfaces continued, so the two meet all along the extension's far end (a surface body's
+    /// faces only). Default: false, the body left as it is.
+    #[serde(default)]
+    pub extend_target: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -562,7 +610,7 @@ fn trim_keep_with<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::E
 fn keep_points_schema(generator: &mut SchemaGenerator) -> Schema {
     let point = point_schema(generator);
     json_schema!({
-        "description": "A point on the side to keep, or points on the regions to keep: the pieces that hang together once cut.",
+        "description": "A point on the side to keep, or points on the regions to keep: the pieces that hang together once cut. Where the cut is by a sheet whose faces lie on several surfaces (a mutual trim or a whole-sheet tool), each point keeps the connected piece nearest it, and a point on the cut is refused.",
         "anyOf": [point, {"type": "array", "items": point, "minItems": 1, "maxItems": MAX_PICKS}]
     })
 }
@@ -578,7 +626,7 @@ fn trim_with<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error
 
 fn trim_with_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({
-        "description": "Mutual trim: another surface body, one face each; each is cut where the other's surface (extended) meets it. Leave out `plane`, `tool` and `curves`.",
+        "description": "Mutual trim: another surface body; either or both may have several faces. Each is cut where the other meets it: by the other's surface (extended) when the other is one face or all its faces lie on one surface (coplanar stitched patches), else by the other's whole bounded sheet as it is, which must cut it through (a sheet that meets it only inside is refused). A surface whose edge or corner lies on the other ends on it and is kept whole; one that touches it only at a corner has no edge to sew, so `stitch` refuses it. `keep_with` says what to keep of it. Leave out `plane`, `tool` and `curves`.",
         "type": "string"
     })
 }
@@ -638,10 +686,15 @@ pub struct SurfaceTrimParams {
     #[serde(default, deserialize_with = "trim_keep_with", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "keep_points_schema")]
     pub keep_with: Option<Value>,
-    /// Mutual trim: a surface that stops short of the other is extended to meet it.
+    /// Mutual trim only (with `with`), default false: the side of a surface that stops short of
+    /// the other, nearest the other, is continued naturally up to the other's surface, or up to
+    /// its sheet as it is where its faces lie on several surfaces (refused where part of the
+    /// extension would pass beside that sheet). Without it, a surface short of the other is
+    /// refused.
     #[serde(default)]
     pub extend: Option<bool>,
-    /// Mutual trim: the kept pieces are sewn into `body`, and `with` is then gone.
+    /// Mutual trim only (with `with`), default false: the kept pieces are sewn into `body`, and
+    /// `with` is then gone; refused where they share no edge.
     #[serde(default)]
     pub stitch: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
@@ -759,7 +812,7 @@ fn loft_continuity<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::
         return Err(D::Error::custom(whole("`continuity` must be two words, one per end")));
     };
     for word in words {
-        params::continuity(LOFT, Some(word), "a `continuity` entry", Construction::Bridge).map_err(|e| D::Error::custom(whole(message(e))))?;
+        params::continuity(LOFT, Some(word), "a `continuity` entry", Construction::LoftEnds).map_err(|e| D::Error::custom(whole(message(e))))?;
     }
     Ok(Some(v))
 }
@@ -825,7 +878,7 @@ impl JsonSchema for LoftRails {
         let sketch = generator.subschema_for::<SketchRef>();
         let curves = super::types::rail_curves_schema();
         json_schema!({
-            "description": "Guide rails (the command checks how many a loft takes), each {\"sketch\": the sketch its curves are in, \"curves\": its curve ids in order, 1 to 1000 (one id may be given as text)}. A piece of the rail drawn in another sketch is given as {\"sketch\": <sketch>, \"curve\": <id>}; the pieces must meet end to end. Sketch sections only, both ends g0.",
+            "description": "Guide rails (the command checks how many a loft takes), each {\"sketch\": the sketch its curves are in, \"curves\": its curve ids in order, 1 to 1000 (one id may be given as text)}. A piece of the rail drawn in another sketch is given as {\"sketch\": <sketch>, \"curve\": <id>}; the pieces must meet end to end. Both ends g0.",
             "type": "array",
             "minItems": 1,
             "items": {
@@ -891,8 +944,8 @@ fn loft_leave_schema(_: &mut SchemaGenerator) -> Schema {
             {
                 "type": "object",
                 "properties": {
-                    "angle": {"description": "Degrees the direction the loft leaves the section in turns, positive outwards. Default 0.", "type": "number", "minimum": -85, "maximum": 85},
-                    "strength": {"description": "How strongly the loft holds that direction against the loft without it, above 0 and below 3. Default 1.", "type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 3}
+                    "angle": {"description": "Degrees the direction the loft leaves the section in turns, positive outwards. Default 0.", "type": ["number", "null"], "minimum": -85, "maximum": 85},
+                    "strength": {"description": "How strongly the loft holds that direction against the loft without it, above 0 and below 3. Default 1.", "type": ["number", "null"], "exclusiveMinimum": 0, "exclusiveMaximum": 3}
                 },
                 "additionalProperties": false
             }
@@ -923,9 +976,25 @@ pub struct SurfaceLoftParams {
     #[serde(default, deserialize_with = "loft_crown", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "loft_crown_schema")]
     pub crown: Option<Value>,
+    /// Rails apply to sketch sections only, with g0 at both ends.
     #[serde(default)]
     pub rails: Option<LoftRails>,
-    /// How the rails reshape the sections. Default: scale. Used only with `rails`.
+    /// How the rails reshape the sections. Default: scale. Used only with `rails`. A side whose
+    /// edge lies in one plane in every section (within 1e-9 of the loft's size) stays in that
+    /// plane when one of one or two rails lies in it: the sections are sized along and across the
+    /// plane instead of turned. With one rail `rail_fit` still decides both ways (scale: the
+    /// rail's size both ways; stretch: each way its share of the stretch toward the rail); with
+    /// two rails each way is sized by the rails and `rail_fit` only decides a way they do not set.
+    /// Where that sizing cannot keep every such plane and follow the rails, the sections turn
+    /// as without the plane: a rail crossing a kept plane, two rails almost level (under 1/1000
+    /// of their distance) along a way they move apart, two kept planes almost parallel
+    /// (within 1e-6 rad) or crossing at under about 1e-3 rad (for a section the rails grow k
+    /// times, under about 1e-3 times the square root of k) that the rails size differently
+    /// across and along them, or a section whose sizing would round past 1e-9 of the loft's
+    /// size (the loft within about 1e-6 rad of square to a kept plane; one rail running ahead
+    /// of the other, along the line the kept planes run along, by more than about a million
+    /// times the distance between the section's two guided points across that line; rails
+    /// that grow the section about a million times or more).
     #[serde(default)]
     pub rail_fit: Option<RailFitParam>,
     /// Through planar sketch sections, the walls face out of the region closed sections bound,
@@ -934,6 +1003,20 @@ pub struct SurfaceLoftParams {
     /// surface's normal, as surface lofts saved before it build.
     #[serde(default)]
     pub faced: Option<bool>,
+    /// Ends above g0 through planar sketch sections leave towards the next section's centre,
+    /// sampled, as surface lofts saved before #20545 build them. Default: false, each such end
+    /// square to its section's plane, meeting the straight extrusion of the section with the
+    /// continuity asked, exactly, as `solid.loft`'s.
+    #[serde(default)]
+    pub sampled_ends: Option<bool>,
+    /// Open sections drawn in a 3D sketch, with both ends g0 and no guide rails, are blended
+    /// through points sampled along each section, which rounds their corners, as surface lofts
+    /// saved before #32055 build them. Default: false, the loft runs through the sections' own
+    /// curves, exactly, as it does with guide rails; where it cannot (a section of more than 4096
+    /// pieces, or a strip with no area) it is blended, with a warning saying why. Closed sections
+    /// are always lofted exactly, whatever this says (the blend never built them).
+    #[serde(default)]
+    pub sampled_sections: Option<bool>,
     /// A result whose shells close stays a surface body, which Stitch makes a solid. Default:
     /// true. False makes a solid of it, as features saved before it keep.
     #[serde(default)]
@@ -948,6 +1031,221 @@ pub struct SurfaceLoftParams {
     pub common: FeatureCommon,
 }
 
+/// The handler drops non-text ids from a raw list and only reads the outer loop.
+/// Check every listed curve id, including a curve pick in a mixed selection.
+fn loft_profile_ids_valid(pick: &Value) -> bool {
+    let ids = |v: &Value| v.is_string() || v.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(Value::is_string));
+    if pick.is_array() {
+        return ids(pick);
+    }
+    if let Some(curves) = pick.get("curves") {
+        return ids(curves);
+    }
+    pick.get("loops").and_then(Value::as_array).is_none_or(|loops| loops.iter().all(|l| l.get("curves").is_some_and(ids)))
+}
+
+/// The three ways to give a solid section. The handler still looks up the sketch, profiles,
+/// point or body, and checks whether those sections can make a loft together.
+fn solid_loft_section(section: &Value, index: usize) -> Result<(), String> {
+    let face = crate::cmd::loft_face_form(section).map_err(|e| whole(message(e)))?.is_some();
+    let tip = section.get("tip").filter(|v| !v.is_null());
+    let keys: &[&str] = if face {
+        if tip.is_some() {
+            return Err(whole("`tip` goes with a section's `point`"));
+        }
+        &["face", "body", "sketch", "tip"]
+    } else {
+        if crate::cmd::sketch_key(section.get("sketch")).is_none() {
+            return Err(whole("`sections[].sketch` must be a sketch id or name"));
+        }
+        if let Some(point) = section.get("point").filter(|v| !v.is_null()) {
+            if !point.is_string() {
+                return Err(whole("`sections[].point` must be a sketch point id"));
+            }
+            if let Some(tip) = tip {
+                crate::cmd::loft_tip_form(tip).map_err(whole)?;
+            }
+            &["sketch", "point", "tip", "face"]
+        } else {
+            if tip.is_some() {
+                return Err(whole("`tip` goes with a section's `point`"));
+            }
+            if let Some(profiles) = section.get("profiles") {
+                ProfilesParam::deserialize(profiles.clone()).map_err(|e| e.to_string())?;
+                if let Some(i) = profiles.as_array().and_then(|picks| picks.iter().position(|pick| !loft_profile_ids_valid(pick))) {
+                    return Err(whole(format!("`sections[{index}].profiles[{i}]` must list curve ids as text")));
+                }
+            }
+            &["sketch", "profiles", "face", "point", "tip"]
+        }
+    };
+    if let Some(key) = section.as_object().and_then(|o| o.keys().find(|k| !keys.contains(&k.as_str()))) {
+        let key = truncate(key, 64);
+        return Err(whole(format!("unknown key `{key}` in `sections[{index}]`")));
+    }
+    Ok(())
+}
+
+fn solid_loft_sections<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    let v = Value::deserialize(d)?;
+    let sections = crate::cmd::loft_sections_form(Some(&v)).map_err(|e| D::Error::custom(whole(message(e))))?;
+    for (i, section) in sections.iter().enumerate() {
+        solid_loft_section(section, i).map_err(D::Error::custom)?;
+    }
+    Ok(Some(v))
+}
+
+fn solid_loft_sections_schema(generator: &mut SchemaGenerator) -> Schema {
+    let sketch = generator.subschema_for::<SketchRef>();
+    let profiles = generator.subschema_for::<ProfilesParam>();
+    let face = point_schema(generator);
+    let absent = json!({"type": "null"});
+    json_schema!({
+        "description": "Two to fifty sections in order. Match their hole counts. A sketch point closes an end to a tip and requires sections without holes.",
+        "type": "array",
+        "minItems": 2,
+        "maxItems": 50,
+        "items": {
+            "anyOf": [
+                {
+                    "description": "Profiles of a sketch. By default a loop inside another loop makes a hole.",
+                    "type": "object",
+                    "properties": {"sketch": sketch, "profiles": profiles, "face": absent, "point": absent, "tip": absent},
+                    "required": ["sketch"],
+                    "additionalProperties": false
+                },
+                {
+                    "description": "A point of a sketch. The default pointed tip makes an apex. A tangent tip makes a dome and takes no rails.",
+                    "type": "object",
+                    "properties": {
+                        "sketch": sketch, "point": {"type": "string"}, "face": absent,
+                        "tip": {"type": ["string", "null"], "pattern": "^([pP][oO][iI][nN][tT][eE][dD]|[tT][aA][nN][gG][eE][nN][tT])$"}
+                    },
+                    "required": ["sketch", "point"],
+                    "additionalProperties": false
+                },
+                {
+                    "description": "A point in mm on a planar face. The section follows the face. Name the body if several meet there.",
+                    "type": "object",
+                    "properties": {"face": face, "body": {"type": ["string", "null"]}, "sketch": absent, "tip": absent},
+                    "required": ["face"],
+                    "additionalProperties": false
+                }
+            ]
+        }
+    })
+}
+
+/// A centerline has only one sketch. Unlike guide rails, it cannot name a second sketch
+/// on an individual curve.
+fn loft_centerline<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    let v = Value::deserialize(d)?;
+    if v.is_null() {
+        return Ok(None);
+    }
+    let Some(line) = v.as_object() else {
+        return Err(D::Error::custom(whole("`centerline` must be one chain of curves: {sketch, curves: [ids]}")));
+    };
+    if line.get("sketch").is_none_or(Value::is_null) {
+        return Err(D::Error::custom(whole("the centerline needs the `sketch` its curves are in")));
+    }
+    if crate::cmd::sketch_key(line.get("sketch")).is_none() {
+        return Err(D::Error::custom(whole("`centerline.sketch` must be a sketch id or name")));
+    }
+    crate::cmd::loft_centerline_curves("solid.loft", &v).map_err(|e| D::Error::custom(whole(message(e))))?;
+    if let Some(key) = line.keys().find(|k| !matches!(k.as_str(), "sketch" | "curves")) {
+        let key = truncate(key, 64);
+        return Err(D::Error::custom(whole(format!("unknown key `{key}` in `centerline`"))));
+    }
+    Ok(Some(v))
+}
+
+fn loft_centerline_schema(generator: &mut SchemaGenerator) -> Schema {
+    let sketch = generator.subschema_for::<SketchRef>();
+    json_schema!({
+        "description": "One chain of lines and tangent arcs meeting the section planes in order. The sections stay square to the chain. Omit for rails, an apex or sections with holes.",
+        "type": ["object", "null"],
+        "properties": {
+            "sketch": sketch,
+            "curves": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 1000}]}
+        },
+        "required": ["sketch", "curves"],
+        "additionalProperties": false
+    })
+}
+
+/// Build a solid through sketch profiles or planar faces in order. A sketch point can close
+/// an end. The solid can be a new body or can join, cut or intersect existing bodies.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = sections_required)]
+pub struct SolidLoftParams {
+    // As in Surface Loft, a missing list goes to the handler for its own message.
+    #[serde(default, deserialize_with = "solid_loft_sections", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "solid_loft_sections_schema")]
+    pub sections: Option<Value>,
+    /// Use the exact picked regions, as the dialog does. By default an index or point can
+    /// take the whole drawn profile when reference geometry splits it into regions.
+    #[serde(default)]
+    pub exact_regions: Option<bool>,
+    /// For placed bodies, the body whose placement a face point uses when its section names
+    /// none. By default the frame mapping uses the body at the point.
+    #[serde(default)]
+    pub body: Option<String>,
+    /// Another spelling for the placement hint `body`. Ignored when `body` is present.
+    #[serde(default)]
+    pub face_body: Option<String>,
+    /// One to sixteen guide rails meeting each outline in order. Omit for a centerline.
+    #[serde(default)]
+    pub rails: Option<LoftRails>,
+    /// How one or two rails reshape a section. Defaults to scale. With three or more rails
+    /// each section fits the rails independently of this setting.
+    #[serde(default)]
+    pub rail_fit: Option<RailFitParam>,
+    #[serde(default, deserialize_with = "loft_centerline", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "loft_centerline_schema")]
+    pub centerline: Option<Value>,
+    /// Pair points along the walls. Omit for sections with holes, an apex or a centerline.
+    #[serde(default, deserialize_with = "loft_connectors", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "loft_connectors_schema")]
+    pub connectors: Option<Value>,
+    /// Set how the loft leaves each end. Omit for rails, an apex or a centerline.
+    #[serde(default, deserialize_with = "loft_leave", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "loft_leave_schema")]
+    pub leave: Option<Value>,
+    /// How the loft meets the straight extrusion of each end section. The default g0 meets it,
+    /// g1 matches the tangent plane, g2 also the curvature and g3 also its rate of change.
+    /// Use g0 with rails, an apex, a centerline, connectors or a change to an end's angle or strength.
+    #[serde(default, deserialize_with = "loft_continuity", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "loft_continuity_schema")]
+    pub continuity: Option<Value>,
+    /// How the loft combines with bodies. Defaults to a new body.
+    #[serde(default)]
+    pub operation: Option<OperationParam>,
+    /// True puts the loft in a new component, as `operation: new_component` does.
+    /// False in `timeline.redefine` takes the loft out of the component it started.
+    #[serde(default)]
+    pub new_component: Option<bool>,
+    /// The new component's name. By default the next available Component1, Component2, …
+    #[serde(default)]
+    pub component_name: Option<String>,
+    /// Bodies to join, cut or intersect. These override `participants`. Without either, a join
+    /// uses the first body a section lies on or the visible bodies in the active component.
+    #[serde(default)]
+    pub targets: Option<NameList>,
+    /// With no targets, use every body the loft touches at each rebuild, hidden or visible.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub all_bodies_touched: Option<bool>,
+    /// Whether a join keeps pieces that share no face separate (the default) or in one body.
+    #[serde(default)]
+    pub touching: Option<TouchingParam>,
+    /// For a cut, keep the material removed from each body as a new body. Defaults to false.
+    #[serde(default)]
+    pub keep_removed: Option<bool>,
+    #[serde(flatten, deserialize_with = "feature_common")]
+    pub common: FeatureCommon,
+}
+
 /// What `surface_patch` says about itself, for the readers the contract shares with it.
 const PATCH: &str = "surface.patch";
 
@@ -958,8 +1256,8 @@ fn patch_word() -> Value {
 
 /// The words a patch's `continuity` may be, as the handler spells them out when it is neither.
 fn patch_continuity_words() -> String {
-    let (lowest, highest) = Construction::Patch.orders();
-    solidcraft_kernel::Continuity::words(lowest, highest)
+    let levels = solidcraft_kernel::continuity_levels(Construction::Patch);
+    solidcraft_kernel::Continuity::words(levels.lowest, levels.highest)
 }
 
 /// One `{edge, g}` list of a patch's `continuity`, read as `patch_continuity` reads it, with its
@@ -1179,7 +1477,3 @@ fn patch_continuity_reply_schema(generator: &mut SchemaGenerator) -> Schema {
         "properties": {"all": patch_word(), "edges": {"type": "array", "items": entry}}
     })
 }
-
-#[cfg(test)]
-#[path = "surface_tests.rs"]
-mod tests;

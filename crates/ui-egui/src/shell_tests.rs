@@ -17,7 +17,7 @@ fn assert_panel_host_preserves_design(h: &mut Harness, exercise: impl FnOnce(&mu
     let recomputed = h.app.session.model.recomputed;
     let camera = h.app.cam;
     let render_domain = h.app.viewport.rect;
-    let sample_points = [solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(1.0, 2.0, 3.0)];
+    let sample_points = [cad_values::Vec3::ZERO, cad_values::Vec3::new(1.0, 2.0, 3.0)];
     let screen_points = render_domain.map(|domain| sample_points.map(|point| crate::viewport::projection(&h.app, domain).to_screen(point)));
     let preferences = serde_json::to_value(&h.app.preferences).unwrap();
     exercise(h);
@@ -189,10 +189,15 @@ fn host_keeps_legacy_canvas_cloud_and_attachment_drafts_with_only_visible_footpr
     png.extend(200u32.to_be_bytes());
     png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
     let data = crate::scenario::image_file(&png);
-    let canvas = h.app.run("canvas.insert", json!({"path":data,"plane":"XY","width":80})).unwrap()["canvas"].as_u64().unwrap();
+    let canvas = solidcraft_engine::doc::ids::ObjectId::from_json(
+        &h.app.run("canvas.insert", json!({"path":data,"plane":"XY","width":80})).unwrap()["canvas"],
+    )
+    .unwrap();
     let path = h.dir.join("legacy-editor.xyz");
     std::fs::write(&path, "0 0 0 255 0 0\n1 0 0 0 255 0\n").unwrap();
-    let cloud = h.app.run("pointcloud.insert", json!({"path":path.to_string_lossy()})).unwrap()["cloud"].as_u64().unwrap();
+    let cloud =
+        solidcraft_engine::doc::ids::ObjectId::from_json(&h.app.run("pointcloud.insert", json!({"path":path.to_string_lossy()})).unwrap()["cloud"])
+            .unwrap();
     h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
     let sketch = h.app.session.active_sketch.unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
@@ -799,7 +804,7 @@ fn host_full_canvas_and_same_pass_controls_follow_actual_sizing_footprints_witho
                     assert_eq!(frame.layout.render_domain, logical_rect(domain));
                     assert_eq!(frame.layout.viewport, Some(logical_rect(domain)));
                     assert_eq!(h.app.cam, camera);
-                    let model_points = [solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(40.0, 30.0, 20.0)]
+                    let model_points = [cad_values::Vec3::ZERO, cad_values::Vec3::new(40.0, 30.0, 20.0)]
                         .map(|point| crate::viewport::projection(&h.app, domain).to_screen(point));
                     if let Some(first) = first_projection {
                         assert_eq!(model_points, first, "the newly visible panel cannot shift model pixels or framing");
@@ -898,7 +903,7 @@ fn first_invisible_host_sizing_pass_allows_real_wheel_navigation_and_the_visible
 #[test]
 fn actual_host_fit_and_centring_respect_the_shared_sketch_options_at_both_scales() {
     use crate::panel_runtime::logical_rect;
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
 
     for scale in [1.0, 2.0] {
         let mut h = Harness::new();
@@ -1245,7 +1250,7 @@ fn both_modes_keep_their_geometry_and_fit_clear_of_covered_rects() {
             assert!(!layout.drawable.intersect(covered).is_positive(), "{layout:?} {covered:?}");
         }
         let projection = crate::viewport::projection(&h.app, viewport);
-        for point in [solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(40.0, 30.0, 20.0)] {
+        for point in [cad_values::Vec3::ZERO, cad_values::Vec3::new(40.0, 30.0, 20.0)] {
             assert!(layout.drawable.contains(projection.to_screen(point).unwrap()));
         }
         h.app.start("solid.extrude");
@@ -1299,7 +1304,7 @@ fn sketch_options_and_compass_share_measured_clearance() {
             assert!(palette.contains(crate::scenario::handle_at("sketch_palette:look_at").unwrap()));
             let proj = crate::viewport::projection(&h.app, layout.viewport);
             let usable = layout.usable.as_ref().expect("shared usable region");
-            for point in [solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(20.0, 0.0, 0.0)] {
+            for point in [cad_values::Vec3::ZERO, cad_values::Vec3::new(20.0, 0.0, 0.0)] {
                 let projected = proj.to_screen(point).unwrap();
                 assert!(
                     usable.free.iter().any(|piece| crate::panel_runtime::egui_rect(*piece).contains(projected)),
@@ -1707,6 +1712,68 @@ fn sketched(h: &mut Harness) {
     h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
     h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[40,30]})).unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
+}
+
+#[test]
+fn document_import_builds_with_the_active_validation_mode() {
+    use solidcraft_engine::{doc::Model, kernel::Validation};
+
+    let mut h = Harness::new();
+    h.app.embed_editor = true;
+    h.app.run("solid.box", json!({"length":30,"width":20,"height":10})).unwrap();
+    let kept = h.call("document.export", json!({}));
+    assert_eq!(kept["ok"], true, "{kept}");
+
+    // Switching tabs sets the session's mode after opening. Only a model built
+    // with the same validation mode can reuse the imported feature's result.
+    let restored = |h: &Harness, mode| {
+        let mut probe = Model::new();
+        probe.set_validation(mode);
+        probe.prime(&h.app.session.model);
+        probe.evaluate(&h.app.session.doc);
+        probe.last_restored
+    };
+    let reuse = |h: &Harness| (restored(h, Validation::Off), restored(h, Validation::EachFeature));
+    let check = |h: &mut Harness, expected| {
+        let back = h.call("document.import", json!({"text":kept["result"]["text"]}));
+        assert_eq!(back["ok"], true, "{back}");
+        assert_eq!(back["result"]["errors"], 0);
+        let imported = reuse(h);
+        let rebuilt = h.app.run("timeline.compute_all", json!({})).unwrap();
+        assert_eq!(rebuilt["errors"], 0);
+        let recomputed = reuse(h);
+        assert_eq!(recomputed, expected, "the rebuild must use the active mode");
+        assert_eq!(imported, recomputed, "the initial import must use the same validation as the rebuild");
+    };
+    check(&mut h, (0, 1)); // EachFeature by default.
+    h.app.run("diagnostics.validation", json!({"mode":"off"})).unwrap();
+    check(&mut h, (1, 0));
+}
+
+#[test]
+fn document_import_keeps_the_last_fillet_with_validation_off() {
+    let mut h = Harness::new();
+    h.app.embed_editor = true;
+    h.app.run("diagnostics.validation", json!({"mode": "off"})).unwrap();
+    // The bar's top edge runs into the boss's round. The per-feature check can
+    // refuse this last fillet even though it builds with validation off (#32858).
+    h.app.run("solid.box", json!({"length": 100, "width": 30, "height": 10, "corner": [0, -15, 0], "body_name": "Arm"})).unwrap();
+    h.app.run("solid.cylinder", json!({"diameter": 40, "height": 20, "base": [0, 0, 0], "operation": "join", "targets": ["Arm"]})).unwrap();
+    h.app.run("solid.fillet", json!({"edges": [[16, 12, 10]], "radius": 2})).unwrap();
+    let fillet = h.app.run("solid.fillet", json!({"edges": [[60, -15, 10]], "radius": 0.5})).unwrap()["feature"].as_u64().unwrap();
+    let volume = |h: &mut Harness| h.app.run("inspect.measure", json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+    let direct = volume(&mut h);
+
+    let kept = h.call("document.export", json!({}));
+    assert_eq!(kept["ok"], true, "{kept}");
+    let back = h.call("document.import", json!({"text":kept["result"]["text"]}));
+    assert_eq!(back["ok"], true, "{back}");
+    assert_eq!(back["result"]["errors"], 0, "{back}");
+    let last = h.app.session.model.results.last().unwrap();
+    assert_eq!(last.id, fillet);
+    assert!(!last.skipped && last.error.is_none(), "last fillet skipped or failed: {:?}", last.error);
+    let imported = volume(&mut h);
+    assert!((imported - direct).abs() <= 1e-9 * direct, "imported volume {imported} vs direct {direct}");
 }
 
 #[test]

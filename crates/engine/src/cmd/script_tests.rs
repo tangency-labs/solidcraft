@@ -32,7 +32,7 @@ fn secondary_alignment_script_replays_persistent_axis_and_planar_references() {
     assert_eq!(t.doc.assembly.joints[0].a.snap, s.doc.assembly.joints[0].a.snap);
     let st = s.model.state();
     let a = s.doc.find_component("A").unwrap();
-    let face = solidcraft_doc::joints::face_name_at(&s.doc, &st, a, solidcore_record::Vec3::new(20.0, 10.0, 5.0), false).unwrap();
+    let face = solidcraft_doc::joints::face_name_at(&s.doc, &st, a, cad_values::Vec3::new(20.0, 10.0, 5.0), false).unwrap();
     run(&mut s, "joint.edit", json!({"joint":"Aligned","a_alignment":{"face":face,"reverse":true}}));
     let t = replay(&script(&mut s));
     assert_eq!(t.doc.assembly.joints[0].a.snap, s.doc.assembly.joints[0].a.snap);
@@ -107,6 +107,81 @@ fn plate(s: &mut Session) {
     run(s, "sketch.dimension", json!({"entities": ["l2"], "value": "w * 0.75"}));
     run(s, "sketch.finish", json!({}));
     run(s, "solid.extrude", json!({"sketch": "Base", "distance": "10 mm"}));
+}
+
+#[test]
+fn parameter_group_namespaces_precede_the_parameters_that_drive_a_sketch() {
+    let mut s = Session::default();
+    let root = run(&mut s, "parameters.group.create", json!({"name":"servo","namespace":true}));
+    run(&mut s, "parameters.group.create", json!({"name":"mounting","parent":root["group"]["id"]}));
+    plate(&mut s);
+    run(&mut s, "parameters.rename", json!({"name":"w","new_name":"servo.mounting.width"}));
+    let sc = script(&mut s);
+    assert_eq!(commands(&sc).first(), Some(&"parameters.group.create"));
+    let mut t = replay(&sc);
+    same(&mut s, &mut t);
+    assert_eq!(s.doc.user_parameter_groups, t.doc.user_parameter_groups);
+}
+
+#[test]
+fn namespaces_added_after_features_and_empty_namespaces_export_cleanly() {
+    // 1. Box created first (id 1), then empty namespace added afterward: export omits unused
+    //    empty namespace instead of failing on sim_next == 1.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 15, "height": 10}));
+    run(&mut s, "parameters.group.create", json!({"name": "unused", "namespace": true}));
+    let exported = run(&mut s, "timeline.export_script", json!({}));
+    let omitted: Vec<&str> = exported["omitted"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    assert!(omitted.contains(&"user parameter groups"), "{omitted:?}");
+    let mut t = replay(&serde_json::from_str(&exported["script"].to_string()).unwrap());
+    same(&mut s, &mut t);
+
+    // 2. Box created first (id 1), then namespace + nested subgroup + parameter added afterward
+    //    and used by a second box: recorded feature IDs are preserved and replay matches.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 15, "height": 10}));
+    let root = run(&mut s, "parameters.group.create", json!({"name": "servo", "namespace": true}));
+    run(&mut s, "parameters.group.create", json!({"name": "mount", "parent": root["group"]["id"]}));
+    run(&mut s, "parameters.add", json!({"name": "servo.mount.span", "expression": "12 mm"}));
+    run(&mut s, "solid.box", json!({"length": "servo.mount.span", "width": 8, "height": 6, "corner": [30, 0, 0]}));
+    let sc = script(&mut s);
+    let mut t = replay(&sc);
+    same(&mut s, &mut t);
+    assert_eq!(s.doc.user_parameter_groups, t.doc.user_parameter_groups);
+
+    // 3. Dimensioned part created first (ids 1, 2), then namespace created afterward (id 3) and
+    //    the earlier sketch's parameter renamed into the namespace: namespace precedes the
+    //    parameter with a non-colliding replay id and feature ids 1, 2 are preserved.
+    let mut s = Session::default();
+    plate(&mut s);
+    let root = run(&mut s, "parameters.group.create", json!({"name": "servo", "namespace": true}));
+    run(&mut s, "parameters.group.create", json!({"name": "mount", "parent": root["group"]["id"]}));
+    run(&mut s, "parameters.rename", json!({"name": "w", "new_name": "servo.mount.width"}));
+    let sc = script(&mut s);
+    let mut t = replay(&sc);
+    same(&mut s, &mut t);
+    assert_eq!(s.doc.user_parameter_groups, t.doc.user_parameter_groups);
+}
+
+#[test]
+fn late_namespace_replay_preserves_component_and_standard_part_allocations() {
+    for part in [false, true] {
+        let mut s = Session::default();
+        plate(&mut s);
+        if part {
+            run(&mut s, "parts.insert", json!({"family":"socket_head_cap_screw","size":"M6","length":20,"point":[60,10,5]}));
+        } else {
+            run(&mut s, "component.create", json!({"name":"Bracket","activate":false,"grounded":false}));
+        }
+        run(&mut s, "parameters.group.create", json!({"name":"servo","namespace":true}));
+        run(&mut s, "parameters.rename", json!({"name":"w","new_name":"servo.width"}));
+        run(&mut s, "parameters.group.create", json!({"name":"mount","namespace":true}));
+        run(&mut s, "parameters.rename", json!({"name":"count","new_name":"mount.count"}));
+        let sc = script(&mut s);
+        let mut t = replay(&sc);
+        same(&mut s, &mut t);
+        assert_eq!(s.doc.user_parameter_groups, t.doc.user_parameter_groups);
+    }
 }
 
 #[test]
@@ -226,6 +301,41 @@ fn nested_components_are_still_refused() {
     assert!(e.contains("nested components"), "{e}");
 }
 
+/// A surface change made from the root on a sheet of a moved part keeps the points it stored in the
+/// sheet's frame through an export and a replay: the replay does not map them again.
+#[test]
+fn a_surface_change_on_a_moved_sheet_replays_with_its_stored_points() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.patch", json!({"sketch": "S", "body_name": "Sheet"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [100, 0, 0]}));
+    run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[120, 5, 0]], "distance": 5}));
+    let mut t = replay(&script(&mut s));
+    same(&mut s, &mut t);
+    assert!(errors(&t).iter().all(|(_, e)| e.is_none()), "{:?}", errors(&t));
+    let area = |s: &mut Session| run(s, "inspect.measure", json!({"body": "Sheet"}))["total"]["area_mm2"].as_f64();
+    assert_eq!(area(&mut s), area(&mut t));
+}
+
+/// A Surface Offset made with corners extended (the new default, #32027) keeps them through a
+/// command script: the step says `"corners": "extended"`, and the replay joins the block's top
+/// and side by +5 into one sheet of (105 + 25) · 60 = 7800 mm², not apart's 7200.
+#[test]
+fn a_surface_offset_keeps_its_extended_corners_through_a_script() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 20, "body_name": "Block"}));
+    run(&mut s, "surface.offset", json!({"faces": [[50, 30, 20], [100, 30, 10]], "distance": 5, "body": "Block", "body_name": "Joined"}));
+    let script = script(&mut s);
+    assert!(script.to_string().contains(r#""corners":"extended""#), "{script:#}");
+    let mut t = replay(&script);
+    let area = |s: &mut Session| run(s, "inspect.measure", json!({"bodies": ["Joined"]}))["total"]["area_mm2"].as_f64().unwrap();
+    assert!((area(&mut t) - 7800.0).abs() < 1e-9, "{}", area(&mut t));
+}
+
 #[test]
 fn omitted_print_faces_are_reported_without_changing_the_design() {
     let mut s = Session::default();
@@ -303,6 +413,69 @@ fn a_design_that_moved_off_its_active_row_keeps_the_table_and_reports_the_row() 
     same(&mut s, &mut t);
 }
 
+/// What no script step makes is named in `omitted`, not dropped without a word.
+#[test]
+fn what_no_step_makes_is_listed_as_left_out() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10}));
+    run(&mut s, "drawing.create", json!({}));
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "note.add", json!({"text": "deburr", "anchor": [0, 0, 10]}));
+    // a weld must be placed: on a T joint of its own, clear of the box
+    let weld = crate::tests::tee_weld(&mut s, 1, json!({}));
+    run(&mut s, "weld.create", weld);
+    run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}));
+    run(&mut s, "body.collision", json!({"body": "Body1", "shape": "box"}));
+    run(&mut s, "body.edge_lines", json!({"body": "Body1", "show": false}));
+    let mut camera = solidcraft_viewport::Camera::default();
+    camera.set_view(solidcraft_viewport::StandardView::Right);
+    run(&mut s, "view.frame", json!({"set": "front", "camera": camera}));
+    run(&mut s, "gear.insert", json!({"module": 2, "teeth": 20}));
+    // Stored data that no command here makes.
+    s.doc_mut().named_selections.push(solidcraft_doc::NamedSelection { name: "Top".into(), items: Vec::new(), generated: false });
+    s.doc_mut().plane_extents.insert(1, [0.0, 0.0, 10.0, 10.0]);
+    s.doc_mut().plugin_data.insert("acme.tool/state.json".into(), Vec::from(*b"{}").into());
+    s.doc_mut().bend_notes.push(solidcraft_doc::bend_notes::BendNote {
+        id: solidcraft_doc::ids::ObjectId::numbered(90),
+        component: 0,
+        face: solidcraft_doc::model_ref::ModelFace { body: "Body1".into(), origin_feature: 1, name: "F1:+z".into(), path: Vec::new() },
+        plane: None,
+        at: None,
+        hidden: false,
+    });
+    s.doc_mut().plugin_screens.insert(
+        "acme.screen".into(),
+        solidcraft_doc::config::ConfigFaceTarget {
+            body: "Body1".into(),
+            origin_feature: 1,
+            name: "F1:+z".into(),
+            point: cad_values::Vec3::new(0.0, 0.0, 10.0),
+            certificate: None,
+        },
+    );
+    s.doc_mut().file_materials.insert("Body1".into(), "Steel".into());
+    let r = run(&mut s, "timeline.export_script", json!({}));
+    let omitted = r["omitted"].as_array().unwrap().iter().filter_map(Value::as_str).collect::<Vec<_>>();
+    for what in [
+        "drawings",
+        "notes (note.add)",
+        "model annotations",
+        "welds",
+        "named selections",
+        "spur gear settings (gear.edit)",
+        "collision shapes",
+        "edge display of bodies (body.edge_lines, body.triangle_edges)",
+        "construction plane sizes",
+        "the design's Front and Top",
+        "plugin data",
+        "bend notes (sheet.bend_notes.add)",
+        "live-canvas plugin screens (plugin.screen)",
+        "materials the imported files gave their bodies",
+    ] {
+        assert!(omitted.contains(&what), "`{what}` is not listed: {r}");
+    }
+}
+
 /// The export leaves the whole table out and says why, and the rest of the script replays
 /// without it (#15441).
 fn left_out(s: &mut Session, reason: &str) {
@@ -318,7 +491,12 @@ fn a_column_for_a_text_parameter_leaves_the_table_out() {
     let mut s = Session::default();
     plate(&mut s);
     // The script does not create text parameters, so a replay would have no `Label` to configure.
-    s.doc_mut().text_params.push(solidcraft_doc::text_params::TextParam { name: "Label".into(), text: "Plate".into(), comment: String::new() });
+    s.doc_mut().text_params.push(solidcraft_doc::text_params::TextParam {
+        name: "Label".into(),
+        text: "Plate".into(),
+        comment: String::new(),
+        built: false,
+    });
     run(&mut s, "config.configure", json!({"params": ["Label"]}));
     left_out(&mut s, "parameter `Label`");
 }
@@ -429,6 +607,36 @@ fn timeline_add_accepts_inspect_result_and_type_names() {
     let added_by_type_name =
         run(&mut s, "timeline.add", json!({"feature": {"type": "BoxFeature", "length": "5", "width": "5", "height": "5", "corner": [50, 0, 0]}}));
     assert!(added_by_type_name["error"].is_null(), "{added_by_type_name}");
+}
+
+/// `timeline.inspect` gives a hole's face names and a fillet's edge names in `pick_names`
+/// (#32268). A hole has a field of its own named `references`, so the new key has another name,
+/// and `timeline.add` still builds both from their inspect results.
+#[test]
+fn timeline_add_builds_a_hole_and_a_fillet_from_inspect_results_with_pick_names() {
+    let block = |s: &mut Session| {
+        run(s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"distance": 10, "name": "Block"}));
+    };
+    let mut s = Session::default();
+    block(&mut s);
+    run(&mut s, "solid.hole", json!({"position": [20, 15, 10], "diameter": 4, "name": "Bore"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[40, 15, 10]], "radius": 2, "name": "Round"}));
+    let bore = run(&mut s, "timeline.inspect", json!({"feature": "Bore"}));
+    let round = run(&mut s, "timeline.inspect", json!({"feature": "Round"}));
+    assert!(bore["pick_names"]["face_names"].is_array() && round["pick_names"]["edge_names"].is_array(), "{bore}\n{round}");
+
+    let mut t = Session::default();
+    block(&mut t);
+    for inspected in [bore, round] {
+        let added = run(&mut t, "timeline.add", json!({"feature": inspected}));
+        assert!(added["error"].is_null(), "{added}");
+    }
+    assert_eq!(t.doc.features.len(), s.doc.features.len());
+    let (a, b) = (volume(&mut s), volume(&mut t));
+    assert!((a - b).abs() < 1e-9 * a, "{a} vs {b}");
 }
 
 /// #24962: a Form keeps its cage in its own field `definition`, the key `timeline.inspect` nests
@@ -560,6 +768,44 @@ fn add_resolves_legacy_seed_and_plane_names() {
     let kind = serde_json::to_value(&s.doc.find_feature("Lost").unwrap().kind).unwrap();
     assert_eq!(kind["features"], json!([0]), "{kind}");
     assert_eq!(kind["plane"], json!({"type": "construction", "feature": 0}), "{kind}");
+}
+
+/// A script recorded before the point stored with a To construction point stopped naming a face
+/// (#8527) holds a name for that point before the From face's. Replay takes the point's name out,
+/// as opening a saved design does, so the From face keeps its own name; a step this build records
+/// replays unchanged.
+#[test]
+fn add_takes_out_the_names_an_older_script_gave_reference_points() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let plate =
+        run(&mut s, "solid.box", json!({"corner": [60, 60, 0], "length": 10, "width": 10, "height": 5, "body_name": "Plate"}))["feature"].clone();
+    run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": 50, "name": "PX"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XZ", "offset": 50, "name": "PY"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 25, "name": "PZ"}));
+    run(&mut s, "construct.point.three_planes", json!({"a": "PX", "b": "PY", "c": "PZ", "name": "End"}));
+    let p = json!({"sketch": "Base", "from": [65, 65, 5], "to": {"construct_point": "End"}, "body_name": "Post", "name": "Post"});
+    run(&mut s, "solid.extrude", p);
+    let names = s.doc.find_feature("Post").unwrap().face_names.clone();
+    assert_eq!(names.len(), 1, "{names:?}");
+    assert!(names[0].starts_with(&format!("F{plate}:")), "{names:?}");
+    let recorded = script(&mut s);
+    for (old, kept) in [(json!(["F2:x0", names[0]]), &names), (json!(names), &names)] {
+        let mut script = recorded.clone();
+        let step = script["commands"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|c| c["command"] == "timeline.add" && c["params"]["feature"]["name"] == "Post")
+            .unwrap();
+        step["params"]["feature"]["face_names"] = old;
+        let t = replay(&script);
+        let post = t.doc.find_feature("Post").unwrap();
+        assert_eq!(&post.face_names, kept);
+        assert!(t.model.result(post.id).is_some_and(|r| r.error.is_none()));
+    }
 }
 
 #[test]
@@ -866,6 +1112,18 @@ fn a_linked_design_replays_and_copies() {
     let mut t = replay(&r["script"]);
     same(&mut s, &mut t);
 
+    // A parameter that acquired its namespace after the link must not shift
+    // either the implicit import feature or the subsequent copy.
+    let mut assembly = Session::default();
+    plate(&mut assembly);
+    run(&mut assembly, "component.insert_design", json!({"path": source.to_string_lossy(), "name": "Cube"}));
+    run(&mut assembly, "occurrence.copy", json!({"occurrence": "Cube:1", "translate": [60, 0, 0]}));
+    run(&mut assembly, "parameters.group.create", json!({"name":"servo","namespace":true}));
+    run(&mut assembly, "parameters.rename", json!({"name":"w","new_name":"servo.width"}));
+    let mut rebuilt = replay(&script(&mut assembly));
+    same(&mut assembly, &mut rebuilt);
+    assert_eq!(assembly.doc.user_parameter_groups, rebuilt.doc.user_parameter_groups);
+
     // A suppressed Import feature is refused: the constructor would bring back
     // the linked geometry the design keeps out.
     run(&mut s, "timeline.suppress", json!({"feature": "Cube", "suppressed": true}));
@@ -885,6 +1143,22 @@ fn a_reordered_features_only_timeline_still_exports() {
     let script = script(&mut s);
     let mut t = replay(&script);
     same(&mut s, &mut t);
+}
+
+/// A design with a component walks its features in id order between the
+/// component steps, so a timeline reordered against creation order is
+/// refused, and the design is not changed.
+#[test]
+fn a_reordered_timeline_with_a_component_is_refused() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Sub"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "name": "First", "body_name": "Box"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [20, 0, 0], "name": "Second", "body_name": "Cube"}));
+    run(&mut s, "timeline.reorder", json!({"feature": "Second", "position": 0}));
+    let before = (*s.doc).clone();
+    let e = s.execute("timeline.export_script", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("not supported yet") && e.contains("a timeline reordered relative to creation order"), "{e}");
+    assert_eq!(*s.doc, before);
 }
 
 /// A linked file is named as the replay resolves it: a design saved beside its
@@ -915,6 +1189,62 @@ fn a_linked_design_names_its_file_by_its_place() {
     let t = replay(&r["script"]);
     assert_eq!(t.doc.links.values().next().unwrap().path, named);
     assert_eq!(std::fs::read(&named).unwrap(), std::fs::read(&source).unwrap(), "the replay reads the file the design named");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #30666: a design linked twice, each in another configuration row, replays with both rows,
+/// though its two components share a name.
+#[test]
+fn a_design_linked_twice_replays_each_links_configuration() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-script-link-rows-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("wheel.sc");
+    let mut u = Session::default();
+    run(&mut u, "parameters.add", json!({"name": "diameter", "expression": "40 mm"}));
+    run(&mut u, "solid.cylinder", json!({"diameter": "diameter", "height": 10, "operation": "new", "body_name": "Wheel"}));
+    run(&mut u, "config.configure", json!({"params": ["diameter"]}));
+    run(&mut u, "config.row", json!({"name": "Default", "rename": "Small"}));
+    run(&mut u, "config.row", json!({"name": "Large", "values": {"param:diameter": "60 mm"}}));
+    run(&mut u, "file.save", json!({"path": source.to_string_lossy()}));
+
+    let mut s = Session::default();
+    let path = source.to_string_lossy();
+    run(&mut s, "component.insert_design", json!({"path": path, "configuration": "Large"}));
+    run(&mut s, "component.insert_design", json!({"path": path, "configuration": "Small", "translate": [100, 0, 0]}));
+    let rows = |s: &Session| s.doc.links.values().map(|l| l.configuration).collect::<Vec<_>>();
+
+    let r = run(&mut s, "timeline.export_script", json!({}));
+    let t = replay(&r["script"]);
+    assert_eq!(rows(&t), rows(&s));
+    let steps = r["script"].to_string();
+    assert!(steps.contains("configuration_identity"), "{steps}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A link left with more parameters than one command takes still replays with all of them.
+#[test]
+fn a_link_with_more_than_64_parameters_replays_them_all() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-script-link-params-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("block.sc");
+    let mut u = Session::default();
+    for i in 0..70 {
+        run(&mut u, "parameters.add", json!({"name": format!("p{i}"), "expression": "10 mm"}));
+    }
+    run(&mut u, "solid.box", json!({"length": "p0", "width": "p69", "height": 10}));
+    run(&mut u, "file.save", json!({"path": source.to_string_lossy()}));
+
+    let mut s = Session::default();
+    let comp = run(&mut s, "component.insert_design", json!({"path": source.to_string_lossy()}))["component"].as_u64().unwrap();
+    for range in [0..64, 64..70] {
+        let values: serde_json::Map<String, Value> = range.map(|i| (format!("p{i}"), Value::from("20 mm"))).collect();
+        run(&mut s, "component.set_link_parameters", json!({"component": comp, "parameters": values, "merge": true}));
+    }
+    let t = replay(&script(&mut s));
+    let values = |s: &Session| s.doc.links.values().map(|l| l.parameters.clone()).collect::<Vec<_>>();
+    assert_eq!(values(&t), values(&s));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1094,4 +1424,151 @@ fn explicit_body_requests_and_unnamed_pins_survive_script_replay() {
     let mut t = replay(&exported["script"]);
     assert_eq!(s.doc.features, t.doc.features);
     same(&mut s, &mut t);
+}
+
+/// The bounding box of every body, rounded to 1e-6 mm: what a replay must give back.
+fn boxes(s: &mut Session) -> Vec<Value> {
+    let m = run(s, "inspect.measure", json!({}));
+    let round = |v: &Value| -> Vec<f64> { (0..3).map(|i| (v[i].as_f64().unwrap_or(f64::NAN) * 1e6).round() / 1e6).collect() };
+    m["bodies"].as_array().unwrap().iter().map(|b| json!([round(&b["bbox"]["min"]), round(&b["bbox"]["max"])])).collect()
+}
+
+/// An inch design built with bare numbers in the three families that read them differently
+/// (#23215: feature lengths in the design's unit, sketch numbers in mm and sketch text in the
+/// design's unit, primitive points in mm) exports a script that builds the same bodies, replayed
+/// on its own or after a mm design's `document.units`. The script records each feature as stored
+/// (`timeline.add`): lengths with their unit (`"1 in"`), points as plain numbers in mm (the box's
+/// `corner`). A units rule that read bare points in the design's unit would move those points on
+/// replay, and this test would show it.
+#[test]
+fn an_inch_design_built_from_bare_numbers_replays_from_its_script() {
+    let mut s = Session::default();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    // A 1 in cube: bare feature lengths (in), a bare primitive corner (mm).
+    run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 1, "corner": [5, 0, 0], "body_name": "Cube"}));
+    // Sketch numbers are mm: a 3 mm circle at x = 40 mm, extruded a bare 1 (in).
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [40, 0], "radius": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 1, "body_name": "Pin"}));
+    // Sketch text is in inches: a 1/4 in circle at x = 3 in, extruded a bare "0.5" (in).
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": ["3", "0"], "radius": "0.25"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "0.5", "body_name": "Disc"}));
+    let built = boxes(&mut s);
+    assert_eq!(
+        built,
+        vec![
+            json!([[5.0, 0.0, 0.0], [30.4, 25.4, 25.4]]),
+            json!([[37.0, -3.0, 0.0], [43.0, 3.0, 25.4]]),
+            json!([[69.85, -6.35, 0.0], [82.55, 6.35, 12.7]]),
+        ],
+        "what the bare numbers built"
+    );
+    let script = script(&mut s);
+    let mut t = replay(&script);
+    assert_eq!(boxes(&mut t), built, "replayed on its own:\n{script:#}");
+    assert_eq!(t.doc.units, s.doc.units, "the script sets the design's unit");
+    let mut u = Session::default();
+    run(&mut u, "document.units", json!({"units": "mm"}));
+    if let Err(e) = u.run_script(&script) {
+        panic!("replay into a mm design: {e}\n{script:#}");
+    }
+    assert_eq!(boxes(&mut u), built, "replayed after a mm design's units:\n{script:#}");
+}
+
+/// #28744: a shell or fillet added with `timeline.add` from a recorded or `timeline.inspect`
+/// definition (which omits `face_names`/`edge_names`/`edge_refs`) captures the picked faces'
+/// and edges' persistent names from the model at the marker, so parameter changes that move
+/// those faces or edges rebuild cleanly, matching `solid.shell` and `solid.fillet`. Explicit
+/// `face_names` in a recorded step are preserved verbatim.
+#[test]
+fn timeline_add_captures_persistent_face_and_edge_picks_when_omitted() {
+    // 1. Exact #28744 repro: hand-written shell added via timeline.add survives height change.
+    let mut added = Session::default();
+    run(&mut added, "parameters.add", json!({"name": "h", "expression": "30"}));
+    run(&mut added, "solid.box", json!({"length": 80, "width": 50, "height": "h", "body_name": "B"}));
+    let r = run(
+        &mut added,
+        "timeline.add",
+        json!({"feature": {"type": "shell", "name": "Shell", "body": "B", "faces": [[12.375, 1.333, 30]], "thickness": "2"}}),
+    );
+    assert!(r["error"].is_null(), "{r}");
+    run(&mut added, "parameters.change", json!({"name": "h", "expression": "33"}));
+    let info = run(&mut added, "timeline.inspect", json!({"feature": "Shell"}));
+    assert!(info["error"].is_null(), "shell should follow moved top face: {info}");
+    assert!((volume(&mut added) - 23624.0).abs() < 1e-3, "expected 23624 mm³, got {}", volume(&mut added));
+
+    // 2. Round-trip via `timeline.inspect` -> `timeline.add` for both Shell (face) and Fillet (edge).
+    let mut orig = Session::default();
+    run(&mut orig, "parameters.add", json!({"name": "h", "expression": "30"}));
+    run(&mut orig, "solid.box", json!({"length": 80, "width": 50, "height": "h", "body_name": "B"}));
+    run(&mut orig, "solid.shell", json!({"faces": [[12.375, 1.333, 30]], "thickness": 2, "body": "B", "name": "Shell"}));
+    run(&mut orig, "solid.fillet", json!({"edges": [[40, 0, 30]], "radius": 1, "body": "B", "name": "Round"}));
+    let shell_def = run(&mut orig, "timeline.inspect", json!({"feature": "Shell"}));
+    let round_def = run(&mut orig, "timeline.inspect", json!({"feature": "Round"}));
+
+    let mut copy = Session::default();
+    run(&mut copy, "parameters.add", json!({"name": "h", "expression": "30"}));
+    run(&mut copy, "solid.box", json!({"length": 80, "width": 50, "height": "h", "body_name": "B"}));
+    let r1 = run(&mut copy, "timeline.add", json!({"feature": shell_def}));
+    assert!(r1["error"].is_null(), "{r1}");
+    let r2 = run(&mut copy, "timeline.add", json!({"feature": round_def}));
+    assert!(r2["error"].is_null(), "{r2}");
+
+    run(&mut orig, "parameters.change", json!({"name": "h", "expression": "33"}));
+    run(&mut copy, "parameters.change", json!({"name": "h", "expression": "33"}));
+    assert!(run(&mut copy, "timeline.inspect", json!({"feature": "Shell"}))["error"].is_null());
+    assert!(run(&mut copy, "timeline.inspect", json!({"feature": "Round"}))["error"].is_null());
+    same(&mut orig, &mut copy);
+
+    // 3. Explicit `face_names` in a recorded step (e.g., `[""]` from a legacy script) are kept verbatim.
+    let mut legacy = Session::default();
+    run(&mut legacy, "solid.box", json!({"length": 80, "width": 50, "height": 30, "body_name": "B"}));
+    let r3 = run(
+        &mut legacy,
+        "timeline.add",
+        json!({"feature": {"type": "shell", "name": "Shell", "body": "B", "faces": [[12.375, 1.333, 30]], "face_names": [""], "thickness": "2"}}),
+    );
+    assert!(r3["error"].is_null(), "{r3}");
+    let id = r3["feature"].as_u64().unwrap();
+    assert_eq!(legacy.doc.feature(id).unwrap().face_names, vec![String::new()]);
+
+    // 4. Explicit `edge_names` with omitted `edge_refs` must not recapture current body bounds,
+    //    so a named edge whose recorded pick point sits outside the resized box still resolves.
+    let mut named_edge = Session::default();
+    run(&mut named_edge, "solid.box", json!({"length": 80, "width": 50, "height": 30, "body_name": "B"}));
+    run(&mut named_edge, "solid.fillet", json!({"edges": [[40, 0, 30]], "radius": 1, "body": "B", "name": "Round"}));
+    let edge_name = named_edge.doc.find_feature("Round").unwrap().edge_names[0].clone();
+
+    let mut shorter = Session::default();
+    run(&mut shorter, "solid.box", json!({"length": 80, "width": 50, "height": 10, "body_name": "B"}));
+    let r4 = run(
+        &mut shorter,
+        "timeline.add",
+        json!({"feature": {"type": "fillet", "name": "Round", "body": "B", "edges": [[40, 0, 30]], "edge_names": [edge_name], "radius": "1"}}),
+    );
+    assert!(r4["error"].is_null(), "explicit edge_names with omitted edge_refs must resolve on resized box: {r4}");
+    let round_id = r4["feature"].as_u64().unwrap();
+    assert!(shorter.doc.feature(round_id).unwrap().edge_refs.is_empty());
+}
+
+/// A rule saved in a millimetre design holds bare millimetres. After a switch to inches, the script
+/// must still replay them as millimetres: the rule commands read a bare length in the design's unit.
+#[test]
+fn rule_lengths_keep_their_size_through_a_script_export_after_a_units_switch() {
+    let mut s = Session::default();
+    run(&mut s, "plastic.manage_rules", json!({"name": "Housing", "thickness": "0.1", "draft": 2}));
+    run(&mut s, "sheet.manage_rules", json!({"name": "Thin", "thickness": "0.05", "bend_radius": "0.05", "active": true}));
+    run(&mut s, "document.units", json!({"units": "in"}));
+    assert_eq!(s.doc.plastic.rules[0].thickness, "0.1", "the rule text is still bare millimetres");
+    let t = replay(&script(&mut s));
+    let mm = |t: &Session, text: &str| t.doc.eval(text, solidcraft_doc::expr::Kind::Length).unwrap_or(f64::NAN);
+    let (plastic, sheet) = (&t.doc.plastic.rules[0], &t.doc.sheet.rules[0]);
+    assert!((mm(&t, &plastic.thickness) - 0.1).abs() < 1e-9, "plastic thickness {:?}", plastic.thickness);
+    assert!((mm(&t, &sheet.thickness) - 0.05).abs() < 1e-9, "sheet thickness {:?}", sheet.thickness);
+    assert!((mm(&t, &sheet.bend_radius) - 0.05).abs() < 1e-9, "sheet bend radius {:?}", sheet.bend_radius);
+    assert_eq!(t.doc.plastic.rules[0].draft, s.doc.plastic.rules[0].draft, "an angle is left as stored");
+    assert_eq!(sheet.k_factor, s.doc.sheet.rules[0].k_factor, "a unitless field is left as stored");
 }

@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::Vec3Geom;
@@ -281,6 +282,7 @@ fn mesh_box_session() -> Session {
                 triangles: mesh.triangles.iter().flatten().copied().collect::<Vec<u32>>().into(),
                 color: None,
                 corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
             }],
         },
         Some("Imported mesh"),
@@ -327,7 +329,7 @@ fn model_faces_report_rounds_corner_patches_and_spline_faces() {
 /// about the middle of that edge, so `model.edges` lists the bump's arc twice (bottom and top).
 fn plate_with_arc_bump(r: f64, theta: f64) -> Session {
     let half = 0.5 * theta;
-    let (reach, sagitta) = (r * half.sin(), r * (1.0 - half.cos()));
+    let (reach, sagitta) = (r * half.det_sin(), r * (1.0 - half.det_cos()));
     let top = 10.0;
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Bump"}));
@@ -354,14 +356,14 @@ fn plate_with_arc_bump(r: f64, theta: f64) -> Session {
 #[test]
 fn model_edges_report_a_short_arc_by_its_radius_and_sweep() {
     const R: f64 = 0.1;
-    for theta in [2.0 * (0.0312_f64 / R).asin(), std::f64::consts::FRAC_PI_2, 10.0_f64.to_radians()] {
+    for theta in [2.0 * (0.0312_f64 / R).det_asin(), std::f64::consts::FRAC_PI_2, 10.0_f64.to_radians()] {
         let degrees = theta.to_degrees();
         let mut s = plate_with_arc_bump(R, theta);
         let edges = run(&mut s, "model.edges", json!({"body": "Bump"}));
         let edges = edges["edges"].as_array().cloned().unwrap_or_default();
         let arcs: Vec<&Value> = edges.iter().filter(|e| num(&e["length"]) < 1.0).collect();
         assert_eq!(arcs.len(), 2, "{degrees}°: the bump's arc on each face: {edges:?}");
-        let sagitta = R * (1.0 - (0.5 * theta).cos());
+        let sagitta = R * (1.0 - (0.5 * theta).det_cos());
         for e in arcs {
             let (start, end, mid) = (triple(&e["start"]), triple(&e["end"]), triple(&e["mid"]));
             let off = [0, 1, 2].map(|i| mid[i] - 0.5 * (start[i] + end[i]));
@@ -378,6 +380,7 @@ fn describe_returns_both_schemas() {
     let mut s = Session::default();
     let d = s.execute("engine.describe", &json!({"command": "solid.box"})).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(d["id"], "solid.box");
+    assert_eq!(d["state"], json!({"checked": null, "pressed": false}));
     assert!(d["input"]["properties"].get("length").is_some());
     assert!(d["output"]["properties"].get("created_bodies").is_some());
     // Its own output schema lists the warnings warn mode can add.
@@ -394,8 +397,8 @@ fn describe_returns_both_schemas() {
 
 #[test]
 fn inspect_schemas_and_the_key_check_agree() {
-    assert_keys(input_schema_for::<DocumentInspectParams>(), &["bodies", "measure", "sketch_counts", "timeline"]);
-    assert_keys(input_schema_for::<MeasureParams>(), &["bodies", "items", "mode", "names_only", "within"]);
+    assert_keys(input_schema_for::<DocumentInspectParams>(), &["bodies", "limit", "measure", "offset", "sketch_counts", "timeline"]);
+    assert_keys(input_schema_for::<MeasureParams>(), &["bodies", "count_only", "items", "limit", "mode", "names_only", "offset", "within"]);
     assert_keys(input_schema_for::<CommandsParams>(), &[]);
     assert_keys(input_schema_for::<MaterialListParams>(), &[]);
     assert_keys(input_schema_for::<MaterialAssignParams>(), &["bodies", "material"]);
@@ -829,7 +832,10 @@ fn doc_info_answers_for_the_open_designs_file() {
     matches::<DocInfoResult>("doc.info", &untitled, false);
     matches::<DocInfoResult>("doc.info", &run(&mut s, "doc.info", json!({"pth": "a.sc"})), true);
     let id = s.document_id.clone();
-    assert_eq!(untitled, json!({"path": null, "read_only": false, "unsaved": false, "disk": null, "document_id": id}));
+    assert_eq!(
+        untitled,
+        json!({"path": null, "read_only": false, "unsaved": false, "disk": null, "document_id": id, "version": env!("CARGO_PKG_VERSION")})
+    );
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
     assert_eq!(run(&mut s, "doc.info", json!({}))["unsaved"], true);
     let dir = std::env::temp_dir().join(format!("solidcraft-doc-info-{}", std::process::id()));
@@ -1005,11 +1011,11 @@ fn sketch_inspect_world_plane_follows_occurrence_context() {
         matches::<SketchInspected>("sketch.inspect", &inspected, false);
         assert_eq!(inspected["plane"], local, "the evaluated plane keeps its component-local frame");
         assert_eq!(inspected["world_plane"], json!({"origin": origin, "x_dir": x_dir, "y_dir": [0.0, 1.0, 0.0]}));
-        let plane: solidcore_record::Plane = serde_json::from_value(inspected["world_plane"].clone()).unwrap();
+        let plane: cad_values::Plane = serde_json::from_value(inspected["world_plane"].clone()).unwrap();
         assert_eq!(<[f64; 3]>::from(plane.normal()), normal);
         let point = inspected["points"].as_array().unwrap().iter().find(|p| p["id"] == "mount.center").unwrap();
         assert_eq!(point["world"], json!(center));
-        assert_eq!(<[f64; 3]>::from(plane.to_world(solidcore_record::Vec2::new(10.0, 20.0))), center);
+        assert_eq!(<[f64; 3]>::from(plane.to_world(cad_values::Vec2::new(10.0, 20.0))), center);
         let schema = output_schema_for::<SketchInspected>();
         let mut missing = inspected.clone();
         missing.as_object_mut().unwrap().remove("world_plane");
@@ -1053,10 +1059,14 @@ fn material_replies_match_their_schemas() {
 #[test]
 fn the_command_list_matches_its_schema() {
     let mut strict = Session { param_check: ParamCheck::Strict, ..Session::default() };
+    run(&mut strict, "inspect.colored_components", json!({"enabled": true}));
     let list = run(&mut strict, "engine.commands", json!({}));
     let schema = output_schema_for::<Vec<CommandEntry>>();
     assert!(conforms(schema.as_value(), schema.as_value(), &list), "{list}");
     assert_eq!(list.as_array().map(Vec::len), Some(crate::command_specs().len()));
+    let colors = list.as_array().unwrap().iter().find(|c| c["id"] == "inspect.colored_components").unwrap();
+    assert_eq!(colors["state"], json!({"checked": true, "pressed": true}));
+    assert_eq!(run(&mut strict, "engine.describe", json!({"command": "INSPECT.COLORED_COMPONENTS"}))["state"], colors["state"]);
     assert!(list.as_array().is_some_and(|l| l.iter().any(|c| c["id"] == "engine.commands" && c["enabled"] == true && c["shortcut"].is_null())));
     assert!(list.as_array().is_some_and(|l| l.iter().any(|c| c["id"] == "inspect.measure" && c["shortcut"] == "I")));
     let error = strict.execute("engine.commands", &json!({"lst": 1})).err().map(|e| e.to_string()).unwrap_or_default();
@@ -1182,7 +1192,7 @@ fn classify_points_reads_material_and_outward_normals_without_editing() {
     for (i, expected) in [(4, [0., -1., 0.]), (5, [0., 1., 0.])] {
         let row = &r["results"][i];
         let n = crate::params::vec3(&row["normal"]).unwrap();
-        let want = solidcore_record::Vec3::from(expected);
+        let want = cad_values::Vec3::from(expected);
         assert!((n - want).len() < 1e-9, "{row}");
         assert!((n.len() - 1.0).abs() < 1e-12, "{row}");
         assert!(faces["faces"].as_array().unwrap().iter().any(|f| f["name"] == row["face"]), "{row}");
@@ -1198,6 +1208,28 @@ fn classify_points_reads_material_and_outward_normals_without_editing() {
     assert_eq!(s.design_token(), revision);
 }
 
+/// A flat face's outward normal has plain zeros in its other two slots: the reply never
+/// reads `-0.0`, which prints as a signed zero a client has to special-case.
+#[test]
+fn classify_points_normals_of_flat_faces_have_no_negative_zero() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":10, "width":10, "height":10, "body_name":"Block"}));
+    let id = "inspect.classify_points";
+    let points = [[0, 5, 5], [10, 5, 5], [5, 0, 5], [5, 10, 5], [5, 5, 0], [5, 5, 10]];
+    let r = run(&mut s, id, json!({"body":"Block", "points":points}));
+    let mut seen = 0;
+    for (i, row) in r["results"].as_array().unwrap().iter().enumerate() {
+        assert_eq!(row["class"], "on", "{r}");
+        for c in row["normal"].as_array().unwrap() {
+            let x = c.as_f64().unwrap();
+            assert!(!(x == 0.0 && x.is_sign_negative()), "point {i} has a -0.0 in its normal: {row}");
+            seen += 1;
+        }
+    }
+    assert_eq!(seen, 18);
+}
+
+#[cfg(feature = "solidcore")]
 /// The body's tolerance defines `on`; a face's trim excludes its hole, and an edge's
 /// two normals can be requested by selecting either adjacent face.
 #[test]
@@ -1220,13 +1252,14 @@ fn classify_points_honours_tolerance_trim_and_face_selection() {
         let edge = run(&mut s, id, json!({"body":"Block", "points":[[0,0,5]], "face":face}));
         matches::<ClassifyPointsResult>(id, &edge, false);
         let normal = crate::params::vec3(&edge["results"][0]["normal"]).unwrap();
-        assert!((normal - solidcore_record::Vec3::from(expected)).len() < 1e-12, "{edge}");
+        assert!((normal - cad_values::Vec3::from(expected)).len() < 1e-12, "{edge}");
     }
     // The top plane extends over the hole; its trimmed face does not.
     assert!(s.execute(id, &json!({"body":"Block", "points":[[6,5,5]], "face":[2,2,10]})).is_err());
     assert!(s.execute(id, &json!({"body":"Block", "points":[[2,2,10]], "face":[5,5,10]})).is_err());
 }
 
+#[cfg(feature = "solidcore")]
 /// A hollow rectangular tube (60x25x238 mm, 2.5 mm walls) with a batch containing points
 /// squarely on outer/inner planar faces, edges, vertices and within the `(tol, 2*tol)`
 /// B-rep classification band must classify every point cleanly when `face` is omitted,
@@ -1295,7 +1328,7 @@ fn classify_points_handles_hollow_tube_boundary_grid_and_tolerance_band() {
     ] {
         let row = &r["results"][i];
         let n = crate::params::vec3(&row["normal"]).unwrap();
-        let want = solidcore_record::Vec3::from(expected);
+        let want = cad_values::Vec3::from(expected);
         assert!((n - want).len() < 1e-12, "point {i}: {row}");
     }
     // Selecting the matching inner face works for a point on it, including a vertex hit within
@@ -1454,6 +1487,8 @@ fn measure_reply_names_an_unmeasured_body_and_is_unchanged_otherwise() {
     let reported = MeasuredBodies {
         body_count: 1,
         bodies: vec![body],
+        offset: None,
+        truncated: None,
         total: total(),
         unmeasured_bodies: vec![UnmeasuredBody { body: "Housing".into(), reason: "boom".into() }],
         warnings: vec!["1 of 1 bodies could not be measured".into()],
@@ -1461,11 +1496,74 @@ fn measure_reply_names_an_unmeasured_body_and_is_unchanged_otherwise() {
     let reply = serde_json::to_value(MeasureResult { measured: Measured::Bodies(reported), param_warnings: Vec::new() }).unwrap_or_default();
     assert_eq!(reply["unmeasured_bodies"], json!([{"body": "Housing", "reason": "boom"}]), "{reply}");
     assert_eq!(reply["total"]["open_bodies_skipped"], 0, "{reply}");
+    assert!(reply.get("offset").is_none() && reply.get("truncated").is_none(), "{reply}");
     let schema = output_schema_for::<MeasureResult>();
     assert!(conforms(schema.as_value(), schema.as_value(), &reply), "{reply}");
 
-    let plain = MeasuredBodies { body_count: 0, bodies: Vec::new(), total: total(), unmeasured_bodies: Vec::new(), warnings: Vec::new() };
+    let plain = MeasuredBodies {
+        body_count: 0,
+        bodies: Vec::new(),
+        offset: None,
+        truncated: None,
+        total: total(),
+        unmeasured_bodies: Vec::new(),
+        warnings: Vec::new(),
+    };
     let reply = serde_json::to_value(MeasureResult { measured: Measured::Bodies(plain), param_warnings: Vec::new() }).unwrap_or_default();
     assert!(reply.get("unmeasured_bodies").is_none() && reply.get("warnings").is_none(), "{reply}");
+    assert!(reply.get("offset").is_none() && reply.get("truncated").is_none(), "{reply}");
     assert!(conforms(schema.as_value(), schema.as_value(), &reply), "{reply}");
+}
+
+/// #31762: `inspect.measure` counts (`count_only`) and pages (`limit`/`offset`) bodies, and
+/// `document.inspect` pages bodies and timeline; without them the replies are as before.
+#[test]
+fn measure_and_document_inspect_count_and_page() {
+    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    for i in 0..12 {
+        let corner = json!([(i % 4) * 10, (i / 4) * 10, 0]);
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": 4, "width": 4, "height": 4, "corner": corner, "operation": "new", "body_name": format!("Part{i}")}),
+        );
+    }
+    let plain = run(&mut s, "inspect.measure", json!({}));
+    assert!(plain["body_count"] == 12 && plain.get("offset").is_none() && plain.get("truncated").is_none(), "{plain}");
+    assert_eq!(run(&mut s, "inspect.measure", json!({"count_only": true})), json!({"body_count": 12}));
+    let within = json!({"count_only": true, "within": {"min": [0, 0, 0], "max": [24, 14, 5]}});
+    assert_eq!(run(&mut s, "inspect.measure", within), json!({"body_count": 6}));
+
+    for names_only in [false, true] {
+        let m = run(&mut s, "inspect.measure", json!({"names_only": names_only, "limit": 5, "offset": 10}));
+        matches::<MeasureResult>("inspect.measure", &m, false);
+        let names: Vec<_> = m["bodies"].as_array().into_iter().flatten().map(|b| b["name"].clone()).collect();
+        assert_eq!(names, [json!("Part10"), json!("Part11")], "{m}");
+        assert!(m["body_count"] == 12 && m["offset"] == 10 && m["truncated"] == false, "{m}");
+    }
+
+    // A page of the timeline keeps each feature's rolled-back mark.
+    run(&mut s, "timeline.rollback", json!({"position": 8}));
+    let page = run(&mut s, "document.inspect", json!({"timeline": "summary", "bodies": "names", "limit": 3, "offset": 6}));
+    matches::<DocumentInspectResult>("document.inspect", &page, false);
+    assert_eq!(page["bodies"], json!(["Part6", "Part7"]), "{page}");
+    let rolled: Vec<_> = page["timeline"].as_array().into_iter().flatten().map(|f| f.get("rolled_back").is_some()).collect();
+    assert_eq!(rolled, [false, false, true], "{page}");
+    for (key, want) in [("bodies_total", json!(8)), ("bodies_truncated", json!(false)), ("timeline_total", json!(12))] {
+        assert_eq!(page[key], want, "{key}: {page}");
+    }
+    assert!(page["timeline_truncated"] == true && page["truncated"] == true && page["offset"] == 6, "{page}");
+    let plain = run(&mut s, "document.inspect", json!({"measure": false}));
+    for key in ["bodies_total", "bodies_truncated", "timeline_total", "timeline_truncated", "offset", "truncated"] {
+        assert!(plain.get(key).is_none(), "{key}: {plain}");
+    }
+
+    let item = json!([{"type": "face", "body": "Part0", "index": 0}]);
+    assert_strict_keeps_todays_errors(&[
+        ("inspect.measure", json!({"limit": 0})),
+        ("inspect.measure", json!({"offset": -1})),
+        ("inspect.measure", json!({"items": item, "count_only": true})),
+        ("document.inspect", json!({"limit": 0})),
+        ("document.inspect", json!({"offset": 1.5})),
+    ]);
 }

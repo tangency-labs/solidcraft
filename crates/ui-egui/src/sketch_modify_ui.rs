@@ -26,9 +26,9 @@
 //! The Chamfer Type choice is a row of icon buttons rather than a drop-down: the modes differ
 //! in shape, and a picture of each shape names it better than a line of text.
 
+use cad_values::{Vec2, Vec3};
 use egui::Pos2;
 use serde_json::{Map, Value, json};
-use solidcore_record::{Vec2, Vec3};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::Document;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
@@ -400,6 +400,43 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     Some((Kind::SketchModify(k), i))
 }
 
+/// Move/Copy Sketch Entities opened in a 3D sketch takes the drawn 3D points selected before it
+/// in Entities, as a click in it picks them (`<wire>@<index>`), so its triad sits on them
+/// (#29821). A drawn point clicked with no tool is the 3D sketch's own selection, not the app's,
+/// and one selected as `<sketch>:<wire>:<index>` (Select 3D Curve Points) is left out of the
+/// other windows. Like that click, only while Create Copy is off.
+pub(crate) fn take_drawn_points(app: &SolveApp, d: &mut Dialog, preselection: &[Sel]) {
+    if !matches!(d.kind, Kind::SketchModify(Mod::Move { three_d: true, copy: false, .. })) {
+        return;
+    }
+    let Some(sid) = app.session.active_sketch else { return };
+    let st = crate::open_meshing::session_world(&app.session);
+    let Some(ss) = st.sketch(sid) else { return };
+    let drawn = |wire: &str, index: usize| {
+        ss.sketch
+            .wires
+            .iter()
+            .any(|w| w.id == wire && w.ink_diameter.is_none() && index < w.fit.len())
+            .then(|| Sel::SketchPoint { id: format!("{wire}@{index}") })
+    };
+    let mut picks: Vec<Sel> = preselection
+        .iter()
+        .filter_map(|sel| {
+            let Sel::SketchPoint { id } = sel else { return None };
+            let (sketch, point) = id.split_once(':')?;
+            let (wire, index) = point.rsplit_once(':')?;
+            (sketch.parse::<u64>().ok()? == sid).then(|| drawn(wire, index.parse().ok()?)).flatten()
+        })
+        .collect();
+    picks.extend(crate::sketch3d::selected(app).and_then(|(wire, index, _)| drawn(&wire, index)));
+    let Some(input) = d.inputs.first_mut() else { return };
+    for pick in picks {
+        if !input.items.contains(&pick) {
+            input.items.push(pick);
+        }
+    }
+}
+
 /// Reopen the equation curve window on curve `id` of the sketch being edited, with its formulas.
 /// OK runs `sketch.equation_curve.edit` on it.
 pub fn edit_equation(app: &mut SolveApp, id: &str) -> bool {
@@ -439,8 +476,13 @@ pub(crate) fn sketch_is_3d(app: &SolveApp) -> bool {
 /// Merge Lines (#20317): the selected lines become one. It has no picks of its own: with fewer
 /// than two lines selected, the status bar says what to select.
 pub fn merge_selected_lines(app: &mut SolveApp) {
-    let curves: Vec<String> =
-        app.session.selection.iter().filter_map(|s| if let Sel::SketchCurve { id, .. } = s { Some(id.clone()) } else { None }).collect();
+    let curves: Vec<String> = app
+        .session
+        .selection
+        .iter()
+        .filter(|s| !from_other_sketch(&app.session, s))
+        .filter_map(|s| if let Sel::SketchCurve { id, .. } = s { Some(id.clone()) } else { None })
+        .collect();
     if curves.len() < 2 {
         let hint = tr!(app, "ui.merge_lines_pick").to_owned();
         app.set_status(hint, false);
@@ -453,7 +495,10 @@ pub fn merge_selected_lines(app: &mut SolveApp) {
 
 /// The equation curve the selection is, when it is one curve that has formulas.
 pub(crate) fn selected_equation(app: &SolveApp) -> Option<String> {
-    let [Sel::SketchCurve { id, .. }] = app.session.selection.as_slice() else { return None };
+    let [sel @ Sel::SketchCurve { id, .. }] = app.session.selection.as_slice() else { return None };
+    if from_other_sketch(&app.session, sel) {
+        return None;
+    }
     let sid = app.session.active_sketch?;
     let state = crate::open_meshing::session_world(&app.session);
     state.sketch(sid)?.sketch.equation_of(id).map(|e| e.curve.clone())
@@ -523,7 +568,7 @@ pub fn candidate(d: &Dialog, session: &solidcraft_engine::Session, hit: &Hit) ->
         Hit::SketchCurve { id, .. } if matches!(d.kind, Kind::SketchModify(Mod::Offset { .. })) => {
             let follow = matches!(d.kind, Kind::SketchModify(Mod::Offset { chain: true, .. }));
             let state = crate::open_meshing::session_world(session);
-            if solidcraft_engine::cmd::offset_leaves_out(&state.sketch(active)?.sketch, &curve_ids(&d.inputs, 0), id, follow) {
+            if solidcraft_engine::cmd::offset_leaves_out(&state.sketch(active)?.sketch, &curve_ids(session, &d.inputs, 0), id, follow) {
                 return None;
             }
             d.active_input()?.accepts(hit, Some(active), |_, _| false)
@@ -541,6 +586,21 @@ pub fn edit_pattern(app: &mut SolveApp, id: &str) -> bool {
     let Some(sk) = state.sketch(sid).map(|s| &s.sketch) else { return false };
     let Some(pattern) = sk.patterns.iter().find(|p| p.id == id) else { return false };
     let input = |key: &str, fallback: String| pattern.expressions.get(key).cloned().unwrap_or(fallback);
+    let spacing_text = |second: bool, key: &str, value: f64| {
+        sk.constraints
+            .iter()
+            .find_map(|c| match &c.kind {
+                solidcraft_engine::sketch::ConstraintKind::PatternSpacing { pattern: p, second: s, .. } if *p == pattern.id && *s == second => Some(
+                    c.param
+                        .as_deref()
+                        .and_then(|p| app.session.doc.param(p))
+                        .map(|p| p.expr.clone())
+                        .unwrap_or_else(|| app.session.doc.design_length(value).1),
+                ),
+                _ => None,
+            })
+            .unwrap_or_else(|| input(key, format!("{value} mm")))
+    };
     let kind = match &pattern.kind {
         SketchPatternKind::Circular { count, angle, alignment, reversed, .. } => Mod::PatternCirc {
             count: pattern.count_expression.clone().unwrap_or_else(|| input("count", count.to_string())),
@@ -559,9 +619,9 @@ pub fn edit_pattern(app: &mut SolveApp, id: &str) -> bool {
                 copy_at_end: row.copy_at_end,
                 copy_at_end2: row2.copy_at_end,
                 count: input("count", count.to_string()),
-                spacing: input("spacing", format!("{spacing} mm")),
+                spacing: spacing_text(false, "spacing", *spacing),
                 count2: input("count2", count2.to_string()),
-                spacing2: input("spacing2", format!("{spacing2} mm")),
+                spacing2: spacing_text(true, "spacing2", *spacing2),
                 alignment: if *alignment == PatternAlignment::Left { PatternAlignment::Right } else { *alignment },
                 alignment2: if *alignment2 == PatternAlignment::Left { PatternAlignment::Right } else { *alignment2 },
                 reversed: *reversed ^ (*alignment == PatternAlignment::Left),
@@ -876,7 +936,7 @@ fn pattern_hint<'a>() -> Field<'a> {
 /// Whether the window's picks are exactly two parallel lines of the sketch being edited: only then
 /// does a Fillet join them with a half circle and its "Other end" option mean anything (#16238).
 pub(crate) fn picks_two_parallel_lines(app: &SolveApp, inputs: &[SelInput]) -> bool {
-    let ids = line_ids(inputs, 0);
+    let ids = line_ids(&app.session, inputs, 0);
     let [a, b] = ids.as_slice() else { return false };
     let Some(sid) = app.session.active_sketch else { return false };
     let state = crate::open_meshing::session_world(&app.session);
@@ -890,7 +950,14 @@ pub(crate) fn picks_two_parallel_lines(app: &SolveApp, inputs: &[SelInput]) -> b
     lu > 1e-12 && lv > 1e-12 && ((u.x * v.y - u.y * v.x) / (lu * lv)).abs() < 1e-9
 }
 
-pub fn rows(host: &mut impl ToolBody, k: &mut Mod, doc: &Document, two_parallel_lines: bool) -> bool {
+pub fn rows(
+    host: &mut impl ToolBody,
+    k: &mut Mod,
+    doc: &Document,
+    two_parallel_lines: bool,
+    allow_spatial: bool,
+    extra: &mut Map<String, Value>,
+) -> bool {
     let evaluate = |text: &str| doc.eval(text.trim(), ValueKind::Unitless).ok();
     match k {
         Mod::Scale { factor } => render(host, [Field::expr("factor", "Factor", factor, "")]),
@@ -904,7 +971,7 @@ pub fn rows(host: &mut impl ToolBody, k: &mut Mod, doc: &Document, two_parallel_
             let mut fields = vec![
                 Field::control(
                     "direction",
-                    Control::Icons { leading: None, label: "Direction", labels: &OFFSET_MODES, icons: &OFFSET_MODE_ICONS, selected: mode },
+                    Control::Icons { leading: None, label: "Direction", labels: &OFFSET_MODES, icons: &OFFSET_MODE_ICONS, selected: mode, off: None },
                 ),
                 Field::expr("distance", "Distance", distance, ""),
             ];
@@ -917,13 +984,18 @@ pub fn rows(host: &mut impl ToolBody, k: &mut Mod, doc: &Document, two_parallel_
         }
         Mod::Mirror => false,
         Mod::Move { x, y, z, angle, copy, three_d } => {
-            let mut fields = vec![position(x, y)];
-            if *three_d {
-                fields.push(Field::expr("translation_z", "Z Distance", z, ""));
+            let (spatial, mut entered) = if allow_spatial { crate::sketch_move_ui::rows(host, extra, doc) } else { (false, false) };
+            let mut fields = Vec::new();
+            if !spatial {
+                fields.push(position(x, y));
+                if *three_d {
+                    fields.push(Field::expr("translation_z", "Z Distance", z, ""));
+                }
+                fields.push(Field::expr("rotation", "Angle", angle, ""));
             }
-            fields.push(Field::expr("rotation", "Angle", angle, ""));
             fields.push(Field::section("move_options", "Options", true, vec![Field::toggle("copy", "Create Copy", copy)]));
-            render(host, fields)
+            entered |= render(host, fields);
+            entered
         }
         Mod::Transform { x, y, factor, angle, frame } => {
             let mut entered = render(host, [position(x, y)]);
@@ -1017,11 +1089,20 @@ pub fn rows(host: &mut impl ToolBody, k: &mut Mod, doc: &Document, two_parallel_
         Mod::PatternCirc { count, angle, alignment: a, reversed } => {
             let mut centered = *a == PatternAlignment::Center;
             let previous_center = centered;
+            // The command takes more than 0 and at most 360 degrees either way: no arrow leaves that
+            // range, and a typed value outside it can still be stepped back.
+            let accepted = |text: &str| {
+                doc.eval(text.trim(), ValueKind::Angle).is_ok_and(|v| {
+                    let degrees = v.to_degrees().abs();
+                    degrees > 1e-9 && degrees <= 360.0 + 1e-9
+                })
+            };
+            let step = |text: &str, delta| crate::dialogs::angle_step(text, delta, 10.0, None).filter(|next| accepted(next) || !accepted(text));
             let entered = render(
                 host,
                 [
                     quantity("quantity", "Quantity", count, 2, MAX_COPIES as i64, &evaluate),
-                    Field::expr("total_angle", "Total angle", angle, ""),
+                    Field::step("total_angle", "Total angle", angle, "", "10 deg", &step),
                     alignment("Alignment", &mut centered, reversed),
                     pattern_hint(),
                 ],
@@ -1100,7 +1181,14 @@ pub fn rows(host: &mut impl ToolBody, k: &mut Mod, doc: &Document, two_parallel_
             if *chamfer {
                 fields.push(Field::control(
                     "chamfer_type",
-                    Control::Icons { leading: None, label: "Chamfer Type", selected: ctype, labels: &CHAMFER_TYPES, icons: &CHAMFER_TYPE_ICONS },
+                    Control::Icons {
+                        leading: None,
+                        label: "Chamfer Type",
+                        selected: ctype,
+                        labels: &CHAMFER_TYPES,
+                        icons: &CHAMFER_TYPE_ICONS,
+                        off: None,
+                    },
                 ));
             }
             fields.push(Field::expr(if *chamfer { "first_distance" } else { "radius" }, size_label(*chamfer, mode), size, ""));
@@ -1125,7 +1213,7 @@ pub fn rows(host: &mut impl ToolBody, k: &mut Mod, doc: &Document, two_parallel_
 /// sketch, or when the axis stands perpendicular to the sketch plane and so has no direction
 /// in it.
 fn sketch_dir(app: &SolveApp, sel: &Sel) -> Option<Vec2> {
-    let dir = crate::dialogs::axis_of(app, sel)?.1;
+    let dir = crate::dialogs::picked_axis(app, sel)?.1;
     let plane = crate::open_meshing::session_world(&app.session).sketch(app.session.active_sketch?)?.plane;
     Vec2::new(dir.dot(plane.x), dir.dot(plane.y)).normalized()
 }
@@ -1216,6 +1304,9 @@ pub(crate) fn point_to_point(app: &SolveApp, inputs: &[SelInput]) -> Option<Vec2
 /// box and the preview show the step OK will make.
 pub fn refresh_move(app: &mut SolveApp) {
     let Some(d) = app.dialog.as_ref().filter(|d| matches!(d.kind, Kind::SketchModify(Mod::Move { .. }))) else { return };
+    if app.applying.is_some() || crate::sketch_move_ui::enabled(&d.extra) {
+        return;
+    }
     let Some(step) = point_to_point(app, &d.inputs) else { return };
     // Whole nanometres: a step of 40 reads "40 mm", not "40.00000000000001 mm".
     let mm = |v: f64| format!("{} mm", (v * 1e6).round() / 1e6 + 0.0);
@@ -1245,6 +1336,19 @@ pub(crate) fn point_id<'a>(session: &solidcraft_engine::Session, sel: &'a Sel) -
     }
 }
 
+/// Whether `sel` belongs to another sketch than the one being edited, so no sketch-modify
+/// command takes it into an input (preselection, marquee or direct picks; #33394).
+pub(crate) fn from_other_sketch(session: &solidcraft_engine::Session, sel: &Sel) -> bool {
+    let active = session.active_sketch;
+    match sel {
+        Sel::ExternalSketchCurve { sketch, .. } | Sel::ExternalSketchPoint { sketch, .. } | Sel::Profile { sketch, .. } => active != Some(*sketch),
+        Sel::SketchCurve { sketch: Some(sketch), .. } => active != Some(*sketch),
+        Sel::SketchPoint { .. } => point_id(session, sel).is_none(),
+        Sel::PlacedSketchPoint { .. } => true,
+        _ => false,
+    }
+}
+
 /// The curves and lone points picked in input `i`, as the engine's `entities` list. A profile
 /// pick expands to the curves of its outline (#8390): a shape drawn inside it is a region of its
 /// own, picked by a click inside that shape, so a click between two nested rectangles takes the
@@ -1255,6 +1359,9 @@ pub(crate) fn entity_ids(app: &SolveApp, inputs: &[SelInput], i: usize) -> Vec<S
     let holes = app.preferences.region_pick_takes_holes;
     let mut out = Vec::new();
     for x in items(inputs, i) {
+        if from_other_sketch(session, x) {
+            continue;
+        }
         match x {
             Sel::SketchCurve { id, .. } => out.push(id.clone()),
             Sel::Profile { sketch, index } => {
@@ -1276,9 +1383,13 @@ pub(crate) fn entity_ids(app: &SolveApp, inputs: &[SelInput], i: usize) -> Vec<S
     out
 }
 
-/// Sketch curve ids picked in input `i`.
-fn curve_ids(inputs: &[SelInput], i: usize) -> Vec<String> {
-    items(inputs, i).iter().filter_map(|x| if let Sel::SketchCurve { id, .. } = x { Some(id.clone()) } else { None }).collect()
+/// Sketch curve ids of the active sketch picked in input `i`.
+fn curve_ids(session: &solidcraft_engine::Session, inputs: &[SelInput], i: usize) -> Vec<String> {
+    items(inputs, i)
+        .iter()
+        .filter(|x| !from_other_sketch(session, x))
+        .filter_map(|x| if let Sel::SketchCurve { id, .. } = x { Some(id.clone()) } else { None })
+        .collect()
 }
 
 /// A typed scale factor as the command wants it: the field evaluated against the document's
@@ -1351,10 +1462,11 @@ fn length(app: &SolveApp, label: &str, text: &str) -> Result<f64, String> {
     }
     Ok(v)
 }
-/// The curve ids picked in input `i` (a corner's two lines, #1824).
-fn line_ids(inputs: &[SelInput], i: usize) -> Vec<String> {
+/// The curve ids of the active sketch picked in input `i` (a corner's two lines, #1824).
+fn line_ids(session: &solidcraft_engine::Session, inputs: &[SelInput], i: usize) -> Vec<String> {
     items(inputs, i)
         .iter()
+        .filter(|x| !from_other_sketch(session, x))
         .filter_map(|x| match x {
             Sel::SketchCurve { id, .. } => Some(id.clone()),
             _ => None,
@@ -1397,6 +1509,61 @@ fn corner_ref(app: &SolveApp, point: &str, flip: bool) -> Result<Value, String> 
     let (a, b) = crate::sketch_tools::corner_curves(sk, index, false).ok_or("a chamfer needs a corner of exactly two lines")?;
     let id = |c: usize| sk.curves.get(c).map(|x| x.id.clone()).ok_or_else(gone);
     Ok(json!({"a": id(b)?, "b": id(a)?}))
+}
+
+/// A corner that picked curves make, as the corner commands take it.
+#[derive(Debug, PartialEq)]
+enum PickedCorner {
+    /// The corner's point, when it names this corner alone: the same as picking the point.
+    Point(String),
+    /// The two curves in curve order, where other curves of the sketch end at the point too
+    /// and the point names no single corner (#1824).
+    Lines(String, String),
+}
+
+/// The corners three or more picked curves make (#27497): one at each point where two of them
+/// end, as if that point had been picked. A picked curve that ends at no other picked curve's
+/// end makes no corner and is left as it is; a pick that makes no corner at all is refused.
+/// Where more than two picked curves end at one point, construction curves (a centre
+/// rectangle's diagonals) are set aside, as `corner_curves` does for a picked point; if more
+/// than two are still left the point names no single corner and the pick is refused rather
+/// than guessed. Corners come in point order.
+fn picked_corners(app: &SolveApp, lines: &[String], curves_ok: bool) -> Result<Vec<PickedCorner>, String> {
+    let gone = || "the picked lines are no longer in the sketch".to_string();
+    let sketch = app.session.active_sketch.ok_or("open a sketch first")?;
+    let state = crate::open_meshing::session_world(&app.session);
+    let sk = &state.sketch(sketch).ok_or_else(gone)?.sketch;
+    let mut ending: std::collections::BTreeMap<usize, Vec<usize>> = std::collections::BTreeMap::new();
+    for id in lines {
+        let Some(ci) = sk.curve_index(id) else { continue };
+        let Some((a, b)) = sk.curves.get(ci).and_then(|c| c.kind.ends()) else { continue };
+        ending.entry(a).or_default().push(ci);
+        if b != a {
+            ending.entry(b).or_default().push(ci);
+        }
+    }
+    let mut corners = Vec::new();
+    for (point, mut curves) in ending {
+        curves.sort_unstable();
+        curves.dedup();
+        if curves.len() > 2 {
+            curves.retain(|c| sk.curves.get(*c).is_some_and(|c| !c.construction));
+        }
+        let (a, b) = match curves[..] {
+            [a, b] => (a, b),
+            [] | [_] => continue,
+            _ => return Err(format!("select only the two lines of each corner: {} picked lines end at one point", curves.len())),
+        };
+        let id = |c: usize| sk.curves.get(c).map(|x| x.id.clone()).ok_or_else(gone);
+        corners.push(match crate::sketch_tools::corner_curves(sk, point, curves_ok) {
+            Some(pair) if pair == (a, b) => PickedCorner::Point(sk.points.get(point).map(|p| p.id.clone()).ok_or_else(gone)?),
+            _ => PickedCorner::Lines(id(a)?, id(b)?),
+        });
+    }
+    if corners.is_empty() {
+        return Err("select lines that meet at their ends: the picked lines make no corner".into());
+    }
+    Ok(corners)
 }
 
 /// A typed total angle as the command wants it, in degrees. A bare number means degrees, as a
@@ -1471,6 +1638,9 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
     if inputs.iter().flat_map(|input| &input.items).any(|sel| matches!(sel, Sel::SketchPoint { .. }) && point_id(&app.session, sel).is_none()) {
         return Err("Select points of the sketch being edited".into());
     }
+    if inputs.iter().flat_map(|input| &input.items).any(|sel| from_other_sketch(&app.session, sel)) {
+        return Err("Select curves of the sketch being edited".into());
+    }
     let (cmd, mut params) = match k {
         Mod::Scale { factor: text } => {
             let entities = entity_ids(app, inputs, 0);
@@ -1497,7 +1667,7 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
             ("sketch.transform", json!({"entities": entities, "factor": f, "angle": turn, "center": center, "translate": [dx, dy]}))
         }
         Mod::Offset { distance, distance2, instances, mode, chain, flip } => {
-            let curves = curve_ids(inputs, 0);
+            let curves = curve_ids(&app.session, inputs, 0);
             if curves.is_empty() {
                 return Err("Select the curves to offset first".into());
             }
@@ -1531,7 +1701,7 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
             }
             let line = match items(inputs, 1).first() {
                 Some(Sel::SketchCurve { id, .. }) => json!(id),
-                Some(sel @ Sel::Axis { name }) if matches!(name.as_str(), "X" | "Y" | "Z") => {
+                Some(sel @ Sel::Axis { name, feature: None }) if matches!(name.as_str(), "X" | "Y" | "Z") => {
                     if let Some(axis) = crate::tools::sketch_axis_of(app, name) {
                         json!(axis)
                     } else if sketch_dir(app, sel).is_some() {
@@ -1541,6 +1711,16 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
                         return Err("The origin axis is perpendicular to the sketch plane, so it has no line in the plane".into());
                     }
                 }
+                // A component's origin axis by its Browser key, or a construction axis (#29270):
+                // the command brings its line into the sketch, or says it has none there.
+                // A construction axis goes by its id, so another of the same name is never taken
+                // for it.
+                Some(sel @ Sel::Axis { name, feature }) => {
+                    if crate::dialogs::picked_axis(app, sel).is_some() && sketch_dir(app, sel).is_none() {
+                        return Err("The origin axis is perpendicular to the sketch plane, so it has no line in the plane".into());
+                    }
+                    json!({"axis": Sel::pick_key(name, *feature)})
+                }
                 Some(_) => return Err("The mirror line must be a straight curve of this sketch or an origin axis in its plane".into()),
                 None => return Err("Select the mirror line".into()),
             };
@@ -1549,27 +1729,31 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
             ("sketch.mirror", json!({"entities": entities, "line": line}))
         }
         Mod::Move { x, y, z, angle, copy, three_d } => {
-            let entities = entity_ids(app, inputs, 0);
-            if entities.is_empty() {
-                return Err("Select the sketch curves or points to move first".into());
+            if crate::sketch_move_ui::enabled(extra) {
+                ("sketch.move", crate::sketch_move_ui::parameters(app, inputs, extra, *copy)?)
+            } else {
+                let entities = entity_ids(app, inputs, 0);
+                if entities.is_empty() {
+                    return Err("Select the sketch curves or points to move first".into());
+                }
+                let (dx, dy) = match point_to_point(app, inputs) {
+                    Some(d) => (d.x, d.y),
+                    None => (value(app, x, ValueKind::Length, "X Distance")?, value(app, y, ValueKind::Length, "Y Distance")?),
+                };
+                let deg = value(app, angle, ValueKind::Angle, "Angle")?.to_degrees();
+                let dz = if *three_d { value(app, z, ValueKind::Length, "Z Distance")? } else { 0.0 };
+                if dx.abs() < 1e-9 && dy.abs() < 1e-9 && dz.abs() < 1e-9 && deg.abs() < 1e-9 {
+                    return Err("Type a distance or an angle to move by".into());
+                }
+                let mut p = json!({"entities": entities, "translate": [dx, dy], "angle": deg, "copy": copy});
+                if dz.abs() >= 1e-9 {
+                    p["z"] = json!(dz);
+                }
+                if let Some(center) = items(inputs, 1).first().and_then(|sel| point_id(&app.session, sel)) {
+                    p["center"] = json!(center);
+                }
+                ("sketch.move", p)
             }
-            let (dx, dy) = match point_to_point(app, inputs) {
-                Some(d) => (d.x, d.y),
-                None => (value(app, x, ValueKind::Length, "X Distance")?, value(app, y, ValueKind::Length, "Y Distance")?),
-            };
-            let deg = value(app, angle, ValueKind::Angle, "Angle")?.to_degrees();
-            let dz = if *three_d { value(app, z, ValueKind::Length, "Z Distance")? } else { 0.0 };
-            if dx.abs() < 1e-9 && dy.abs() < 1e-9 && dz.abs() < 1e-9 && deg.abs() < 1e-9 {
-                return Err("Type a distance or an angle to move by".into());
-            }
-            let mut p = json!({"entities": entities, "translate": [dx, dy], "angle": deg, "copy": copy});
-            if dz.abs() >= 1e-9 {
-                p["z"] = json!(dz);
-            }
-            if let Some(center) = items(inputs, 1).first().and_then(|sel| point_id(&app.session, sel)) {
-                p["center"] = json!(center);
-            }
-            ("sketch.move", p)
         }
         Mod::PatternRect {
             count,
@@ -1660,7 +1844,7 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
             ("sketch.pattern.rectangular", p)
         }
         Mod::Group { name, free, show, editing } => {
-            let curves = curve_ids(inputs, 0);
+            let curves = curve_ids(&app.session, inputs, 0);
             if curves.is_empty() {
                 return Err("Select the sketch curves of the group first".into());
             }
@@ -1693,7 +1877,7 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
             }
         }
         Mod::Divide { count } => {
-            let curves = curve_ids(inputs, 0);
+            let curves = curve_ids(&app.session, inputs, 0);
             if curves.is_empty() {
                 return Err("Select the curves to divide first".into());
             }
@@ -1731,7 +1915,7 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
         }
         Mod::Corner { chamfer: false, size, flip, .. } => {
             let corners = corner_ids(app, inputs, 0);
-            let lines = line_ids(inputs, 0);
+            let lines = line_ids(&app.session, inputs, 0);
             // The engine keeps its millimetre API; bare UI values use the design unit.
             // Keep expressions intact so the radius remains a driving dimension.
             let radius = crate::length_input::expression(&app.session.doc, size, ValueKind::Length);
@@ -1742,12 +1926,23 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
                 // `end` only matters for two parallel lines, which a half circle joins at the
                 // start of the first line, or at its end with "Other end" (#16238).
                 (true, [a, b]) => ("sketch.fillet", json!({"a": a, "b": b, "radius": radius, "end": if *flip { "end" } else { "start" }})),
-                _ => return Err("select corner points, or the two lines of one corner".into()),
+                // More lines round every corner where two of them end (#27497).
+                (true, [_, _, _, ..]) => {
+                    let points: Vec<Value> = picked_corners(app, &lines, true)?
+                        .into_iter()
+                        .map(|corner| match corner {
+                            PickedCorner::Point(point) => json!(point),
+                            PickedCorner::Lines(a, b) => json!({"a": a, "b": b}),
+                        })
+                        .collect();
+                    ("sketch.fillet", json!({"points": points, "radius": radius}))
+                }
+                _ => return Err("select corner points, or the lines that meet at the corners".into()),
             }
         }
         Mod::Corner { ctype, size, distance2, angle, flip, .. } => {
             let flipped = *flip && *ctype > 0;
-            let mut p = match (corner_ids(app, inputs, 0).as_slice(), line_ids(inputs, 0).as_slice()) {
+            let mut p = match (corner_ids(app, inputs, 0).as_slice(), line_ids(&app.session, inputs, 0).as_slice()) {
                 ([point], []) => corner_ref(app, point, flipped)?,
                 // Several corners are cut alike, each flipped as one alone would be.
                 (points, []) if !points.is_empty() => {
@@ -1757,7 +1952,17 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
                 ([], [a, b]) if flipped => json!({"a": b, "b": a}),
                 ([], [a, b]) => json!({"a": a, "b": b}),
                 ([], []) => return Err("select the corner to cut first".into()),
-                _ => return Err("select corner points, or the two lines of one corner".into()),
+                // More lines cut every corner where two of them end (#27497), each flipped as
+                // its point would be.
+                ([], lines @ [_, _, _, ..]) => json!({"points": picked_corners(app, lines, false)?
+                    .into_iter()
+                    .map(|corner| match corner {
+                        PickedCorner::Point(point) => corner_ref(app, &point, flipped),
+                        PickedCorner::Lines(a, b) if flipped => Ok(json!({"a": b, "b": a})),
+                        PickedCorner::Lines(a, b) => Ok(json!({"a": a, "b": b})),
+                    })
+                    .collect::<Result<Vec<_>, _>>()?}),
+                _ => return Err("select corner points, or the lines that meet at the corners".into()),
             };
             p["distance"] = json!(corner_size(app, size_label(true, *ctype), size, ValueKind::Length)?);
             match ctype {
@@ -1804,7 +2009,9 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
     };
     if let Value::Object(m) = &mut params {
         for (key, value) in extra {
-            m.entry(key.clone()).or_insert_with(|| value.clone());
+            if !key.starts_with("spatial_") {
+                m.entry(key.clone()).or_insert_with(|| value.clone());
+            }
         }
     }
     Ok(vec![(cmd.to_string(), params)])

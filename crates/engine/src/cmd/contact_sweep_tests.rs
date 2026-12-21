@@ -1,8 +1,17 @@
-use crate::Session;
+use std::cell::Cell;
+use std::collections::BTreeMap;
+
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
-use solidcraft_geom::MeshGeom;
+use solidcraft_doc::{Mat, apply_point};
+use solidcraft_geom::{Aabb3, Bvh, Mesh, MeshGeom};
 use solidcraft_kernel::api::record::Vec3;
+
+use super::{
+    CachedBody, ContactDepth, ContactGeometry, ContactHits, Gap, MEASURED, Member, MemberKey, Outlines, PLACED, Placed, member_pair, reach_box,
+};
+use crate::{Result, Session};
 
 fn run(s: &mut Session, command: &str, p: Value) -> Value {
     s.execute(command, &p).unwrap()
@@ -24,6 +33,282 @@ fn slider() -> Session {
     run(&mut s, "contact.create", json!({"occurrences": ["A", "B"]}));
     s
 }
+#[test]
+fn contact_depth_reads_the_solids_instead_of_their_meshes() {
+    let s = slider();
+    let mut geometry = ContactGeometry::new(&s).unwrap();
+    let moving = occurrence(&s, "B");
+    assert_eq!(geometry.bodies.len(), 2);
+    // The depth search refines to one eighth of the contact tolerance.
+    let precision = geometry.bodies.iter().map(|body| body.size).fold(1.0, f64::max) * 1e-4 / 8.0;
+    for cached in &mut geometry.bodies {
+        assert_eq!(cached.body.face_count(), 6);
+        assert_eq!(cached.body.edge_count(), 12);
+        assert_eq!(cached.body.vertex_count(), 8);
+        assert_eq!(cached.body.shell_count(), 1);
+        cached.mesh = std::sync::Arc::new(Mesh::default());
+    }
+
+    // Two 10 mm cubes. The 2 mm offsets across the slide leave room for a point on the
+    // advancing face to lie 2 mm inside the other cube when the planes are 2 mm apart.
+    // The rotation takes the same pair out of alignment with the world axes.
+    for (origin, (sin, cos)) in [(0.0, (0.0, 1.0)), (0.0, 0.6_f64.det_sin_cos()), (1e12, (0.0, 1.0))] {
+        let a = [[cos, sin, 0.0, 0.0], [-sin, cos, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [origin, origin, origin, 1.0]];
+        for (x, expected) in [(11.0, None), (10.0, None), (8.0, Some(2.0))] {
+            let mut b = a;
+            let shift = apply_point(&a, Vec3::new(x - 20.0, 2.0, 2.0));
+            b[3] = [shift.x, shift.y, shift.z, 1.0];
+            let frames = geometry.bodies.iter().map(|body| if body.path == [moving] { b } else { a }).collect();
+            let placed = Placed::new(&geometry.bodies, frames);
+            let depth = geometry.depth(0, &placed, &mut 0, usize::MAX, None).unwrap_or_else(|error| panic!("{origin}, {sin}, {x}: {error}"));
+            if let Some(expected) = expected {
+                assert!(depth.lower >= expected - precision && depth.lower <= expected + 1e-8, "{origin}, {sin}, {x}: {depth:?}");
+                assert!(expected <= depth.upper && depth.upper <= expected + precision, "{origin}, {sin}, {x}: {depth:?}");
+            } else {
+                assert!(depth.upper <= depth.tolerance, "{x}: {depth:?}");
+                if origin == 0.0 && sin == 0.0 && x > 10.0 {
+                    assert_eq!(depth.upper, 0.0, "the cube boxes are separated: {depth:?}");
+                }
+            }
+        }
+    }
+}
+
+/// The closed outline through these points, extruded 10 mm from z = 0 and shelled 1 mm: its
+/// offset faces carry a procedural definition, which has no depth enclosure.
+fn spline_shell(s: &mut Session) {
+    part(
+        s,
+        "Shell",
+        &[
+            ("sketch.create", json!({"plane": "XY", "name": "Outline"})),
+            (
+                "sketch.spline.fit_point",
+                json!({"periodic": true, "points": [[125, 20], [112.9, 27.57], [75, 29], [37.1, 27.57], [25, 20], [42.1, 13.43], [75, 9], [107.9, 13.43]]}),
+            ),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"sketch": "Outline", "distance": 10, "operation": "new", "body_name": "Wall"})),
+            ("solid.shell", json!({"faces": [], "thickness": 1, "body": "Wall"})),
+        ],
+    );
+}
+
+fn post_and_spline_shell_on_a_plate() -> Session {
+    let mut s = Session::default();
+    part(&mut s, "Base", &[block([0.0, 0.0, 0.0], [100.0, 40.0, 10.0], "new")]);
+    part(&mut s, "Post", &[block([10.0, 10.0, 5.0], [20.0, 20.0, 25.0], "new")]);
+    spline_shell(&mut s);
+    s
+}
+
+/// The 150 x 40 plate (its top at z = 0) `extra` bodies of the part `Plate`, [`spline_shell`]
+/// resting on it, and a slider named `Rail` moving the shell along `axis`.
+fn spline_shell_on_a_plate(axis: [f64; 3], extra: &[(&'static str, Value)]) -> Session {
+    let mut s = Session::default();
+    let plate = [block([0.0, 0.0, -10.0], [150.0, 40.0, 0.0], "new")];
+    part(&mut s, "Plate", &plate.iter().chain(extra).cloned().collect::<Vec<_>>());
+    spline_shell(&mut s);
+    let at = json!({"occurrence": 0, "point": [0, 0, 0], "z": axis});
+    run(&mut s, "joint.as_built", json!({"type": "slider", "a": 0, "b": "Shell", "at": at, "name": "Rail"}));
+    s
+}
+
+/// [`spline_shell_on_a_plate`] along x, with a 4 x 2.5 x 6 peg in the shell's box beyond each tip:
+/// the left one a body of the plate the shell rests on, so that pair touches at the start with
+/// their boxes overlapping, the right one a part `Right`. The outline runs through its tips
+/// (25, 20) and (125, 20) and along its lower side through (42.1, 13.43), (75, 9) and
+/// (107.9, 13.43), so the pegs (y 9.5 to 12, x 26 to 30 and 120 to 124, z 2 to 8) stand below it
+/// and 2 mm above the plate. Between (42.1, 13.43) and (75, 9) the outline passes y = 11, inside
+/// the pegs' height, so driven 45 mm down the left peg (its face at x = 30) has been met; likewise
+/// the right one (at x = 120) driven 45 mm up.
+fn spline_shell_between_pegs() -> Session {
+    let mut s = spline_shell_on_a_plate([1.0, 0.0, 0.0], &[block([26.0, 9.5, 2.0], [30.0, 12.0, 8.0], "new")]);
+    part(&mut s, "Right", &[block([120.0, 9.5, 2.0], [124.0, 12.0, 8.0], "new")]);
+    s
+}
+
+/// Whether a stop is between the parts named `a` and `b` (`Name:1`).
+fn stopped_by(by: &Value, a: &str, b: &str) -> bool {
+    let names = [by["a"].as_str(), by["b"].as_str()];
+    let named = |n: &str| names.iter().any(|x| x.is_some_and(|x| x.split(':').next() == Some(n)));
+    named(a) && named(b)
+}
+
+/// Clear of the pegs in its box, the shell makes pairs the depth bracket cannot decide (its offset
+/// faces); their exact shared volume says clear.
+#[test]
+fn a_spline_shell_clear_of_parts_in_its_box_checks_clear() {
+    let mut s = spline_shell_between_pegs();
+    run(&mut s, "motion.study", json!({"name": "Nudge", "steps": 2, "keys": [{"joint": "Rail", "points": [[0, 0], [2, 1]]}]}));
+    let r = run(&mut s, "motion.interference", json!({"study": "Nudge", "occurrences": ["Shell"], "against": ["Plate", "Right"]}));
+    assert_eq!(r["collisions"], json!([]), "{r}");
+    assert_eq!((&r["clear"], &r["truncated"]), (&json!(true), &json!(false)), "{r}");
+}
+
+/// The shell slides on the plate it rests on, whose peg in the shell's box leaves their depth
+/// undecided at every sample: 1 mm up (as far as the interference study above) stays clear, and
+/// on up it stops at the right peg, never at the plate.
+#[test]
+fn a_spline_shell_resting_on_a_plate_sweeps_to_a_peg() {
+    let mut s = spline_shell_between_pegs();
+    let clear = run(&mut s, "joint.sweep", json!({"joint": "Rail", "from": 0, "to": 1, "step": 0.5}));
+    assert_eq!(clear["touching_at_start"].as_array().map(Vec::len), Some(1), "{clear}");
+    assert!(clear["stopped_by"].is_null(), "{clear}");
+    let met = run(&mut s, "joint.sweep", json!({"joint": "Rail", "from": 0, "to": 50, "step": 1}));
+    assert!(stopped_by(&met["stopped_by"], "Shell", "Right"), "{met}");
+    let at = met["stopped_at"].as_f64().unwrap_or(f64::NAN);
+    assert!(at > 0.0 && at < 45.0, "{met}");
+}
+
+/// Pushed down into the plate it rests on, the shell stops where it stands: it shares volume with
+/// the plate as soon as it goes down.
+#[test]
+fn a_spline_shell_pushed_into_the_plate_it_rests_on_stops_at_once() {
+    let mut s = spline_shell_on_a_plate([0.0, 0.0, 1.0], &[]);
+    let r = run(&mut s, "joint.sweep", json!({"joint": "Rail", "from": 0, "to": -1, "step": 0.25, "refine": 0.001}));
+    assert!(stopped_by(&r["stopped_by"], "Shell", "Plate"), "{r}");
+    let at = r["stopped_at"].as_f64().unwrap_or(f64::NAN);
+    assert!((-0.0011..=0.0).contains(&at), "{r}");
+}
+
+/// Both ways along the plate it rests on, the shell's limits are the pegs: the plate's own on the
+/// left, the part `Right` on the right.
+#[test]
+fn find_limits_of_a_spline_shell_resting_on_a_plate_are_its_pegs() {
+    let mut s = spline_shell_between_pegs();
+    let r = run(&mut s, "joint.find_limits", json!({"joint": "Rail", "step": 1}));
+    let v = &r["values"][0];
+    let (min, max) = (v["min"].as_f64().unwrap_or(f64::NAN), v["max"].as_f64().unwrap_or(f64::NAN));
+    assert!(stopped_by(&v["min_by"], "Shell", "Plate") && min > -45.0 && min < 0.0, "{r}");
+    assert!(stopped_by(&v["max_by"], "Shell", "Right") && max > 0.0 && max < 45.0, "{r}");
+}
+
+#[test]
+fn an_unenclosed_spline_shell_is_decided_by_its_shared_volume() {
+    use solidcraft_kernel::api::record::brep::{Surface, blend::BlendDefinition};
+
+    let s = post_and_spline_shell_on_a_plate();
+    let base = occurrence(&s, "Base");
+    let post = occurrence(&s, "Post");
+    let shell = occurrence(&s, "Shell");
+    let mut geometry = ContactGeometry::of_sets(&s, &[vec![base, post], vec![base, shell]]).unwrap();
+    geometry.pairs.sort_by_key(|(_, _, a, b)| a.0 == MemberKey::Occurrence(shell) || b.0 == MemberKey::Occurrence(shell));
+    assert_eq!(geometry.pairs.len(), 2);
+    let shell_body = &geometry.bodies.iter().find(|body| body.path == [shell]).unwrap().body;
+    assert_eq!(shell_body.shell_count(), 2);
+    assert!(
+        solidcraft_kernel::query::Query::of(shell_body)
+            .record()
+            .faces
+            .iter()
+            .any(|face| { matches!(&face.surface, Surface::Blend { definition } if matches!(definition.as_ref(), BlendDefinition::Offset(_))) })
+    );
+
+    let (hits, complete) = geometry.hits(&s, &mut 0, usize::MAX, true).unwrap();
+    assert!(complete, "{hits:?}");
+    let depth = |other: u64| {
+        let pair = member_pair(&MemberKey::Occurrence(base), &MemberKey::Occurrence(other));
+        hits.iter().find(|(a, b, _)| member_pair(&a.0, &b.0) == pair).map(|h| h.2)
+    };
+    assert_eq!(hits.len(), 2, "{hits:?}");
+    // The bottom of the post lies halfway through the 10 mm plate. A point at
+    // its centre attains 5 mm of clearance, the most any point in the plate can reach.
+    assert!(depth(post).is_some_and(|d| (4.998..=5.0).contains(&d)), "{hits:?}");
+    // The shell's wall stands in the plate (z 0 to 10, x 25 to 100 of the outline): no depth is
+    // certified for its offset faces, and its shared volume finds it.
+    assert_eq!(depth(shell), Some(0.0), "{hits:?}");
+}
+
+#[test]
+fn a_truncated_study_counts_the_sample_its_shared_volume_decided() {
+    use super::super::analysis::{checked_pairs, interference_within};
+
+    let mut s = post_and_spline_shell_on_a_plate();
+    let at = json!({"occurrence": 0, "point": [0, 0, 0], "z": [1, 0, 0]});
+    run(&mut s, "joint.as_built", json!({"type": "slider", "a": 0, "b": "Shell", "at": at, "name": "Rail"}));
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 2, "keys": [{"joint": "Rail", "points": [[0, 0], [2, 1]]}]}));
+    let p = json!({"study": "Push", "occurrences": ["Post", "Shell"], "against": ["Base"]});
+    let geometry = checked_pairs(&s, &p, "motion.interference").unwrap();
+    let mut work = geometry.placement_work();
+    let (hits, complete) = geometry.hits(&s, &mut work, usize::MAX, true).unwrap();
+    assert_eq!(hits.len(), 2);
+    assert!(complete);
+
+    // Exactly enough work for the first sample, so the next one is never checked.
+    let result = interference_within(&mut s, &p, work, None).unwrap();
+    assert_eq!(result["truncated"], true, "{result}");
+    assert_eq!(result["samples"], 1, "{result}");
+    assert_eq!(result["collisions"].as_array().unwrap().len(), 2, "{result}");
+    assert_eq!(result["checked_to"], json!(0.0), "{result}");
+}
+
+#[test]
+fn contact_depth_of_contained_spheres_uses_their_radii() {
+    let s = slider();
+    let mut geometry = ContactGeometry::new(&s).unwrap();
+    for (cached, radius) in geometry.bodies.iter_mut().zip([10.0, 9.0]) {
+        cached.body = solidcraft_kernel::sphere(Vec3::ZERO, radius).unwrap();
+        cached.exact_box = cached.body.exact_bounds().unwrap();
+        cached.size = cached.body.size();
+        cached.mesh = std::sync::Arc::new(Mesh::default());
+        assert_eq!(cached.body.face_count(), 1);
+        assert_eq!(cached.body.edge_count(), 1);
+        assert_eq!(cached.body.vertex_count(), 2);
+        assert_eq!(cached.body.shell_count(), 1);
+    }
+    // Along the line of centres the inner sphere is 8.5 mm from the outer
+    // centre at its nearest point, hence 1.5 mm inside. Concentric spheres
+    // reach 1 mm everywhere on the inner sphere.
+    for (offset, expected) in [(0.0, Some(1.0)), (0.5, Some(1.5)), (19.0, None)] {
+        let a = solidcraft_doc::IDENTITY;
+        let mut b = a;
+        b[3][0] = offset;
+        let placed = Placed::new(&geometry.bodies, vec![a, b]);
+        let depth = geometry.depth(0, &placed, &mut 0, usize::MAX, None).unwrap();
+        if let Some(expected) = expected {
+            assert!((depth.lower - expected).abs() < 1e-8 && depth.upper >= expected, "{offset}: {depth:?}");
+            assert!(depth.upper <= depth.lower + depth.tolerance / 8.0, "{offset}: {depth:?}");
+        } else {
+            assert!(depth.upper <= depth.tolerance, "{offset}: {depth:?}");
+        }
+    }
+}
+
+#[test]
+fn contact_depth_refuses_an_overflowing_placement() {
+    let s = slider();
+    let geometry = ContactGeometry::new(&s).unwrap();
+    let a = solidcraft_doc::IDENTITY;
+    let mut b = a;
+    b[0][0] = f64::MAX;
+    let placed = Placed::new(&geometry.bodies, vec![a, b]);
+    let error = geometry.depth(0, &placed, &mut 0, usize::MAX, None).unwrap_err();
+    assert_eq!(error.to_string(), "the operation failed: measure: invalid argument");
+}
+
+#[test]
+fn contact_depth_at_the_threshold_falls_back_to_the_shared_volume() {
+    let s = slider();
+    let mut geometry = ContactGeometry::new(&s).unwrap();
+    let frames = geometry.frames(&s).unwrap();
+    assert_eq!(frames.len(), 2);
+    // The overlap is exactly 0.125 mm. Choose the cached size that gives the
+    // motion check this same threshold so the analytic bracket can straddle it.
+    for ((cached, frame), x) in geometry.bodies.iter_mut().zip(frames).zip([0.0, 1.875]) {
+        let local = solidcraft_doc::mat_inverse(&frame).unwrap();
+        let centre = apply_point(&local, Vec3::new(x, 0.0, 0.0));
+        cached.body = solidcraft_kernel::sphere(centre, 1.0).unwrap();
+        cached.exact_box = cached.body.exact_bounds().unwrap();
+        cached.size = 1250.0;
+    }
+    // The spheres share a lens 0.125 mm deep: the bracket at that tolerance does not decide,
+    // and their exact shared volume finds them passing into each other.
+    let (hits, complete) = geometry.hits(&s, &mut 0, usize::MAX, true).unwrap();
+    assert!(complete, "{hits:?}");
+    let [(_, _, depth)] = hits.as_slice() else { panic!("expected one hit: {hits:?}") };
+    assert!((0.0..=0.125 + 1e-9).contains(depth), "{hits:?}");
+}
+
 fn rail_value(s: &Session) -> f64 {
     s.doc.assembly.joints.iter().find(|j| j.name == "Rail").unwrap().values[0]
 }
@@ -144,6 +429,32 @@ fn over_budget_sweep_errors_and_restores_document() {
     assert!((rail_value(&s) - 10.0).abs() < 1e-6);
 }
 
+/// A body meshed past the contact mesh limit is named with where it is placed, its triangle and
+/// vertex counts against the limits, the chord, and its faces with the most triangles; Joint Sweep,
+/// Find Limits and Interference give that reason without the advice to list fewer parts, which
+/// does not raise the limit.
+#[test]
+fn a_body_meshed_past_the_limit_is_named_with_its_counts() {
+    let mut s = slider();
+    run(&mut s, "motion.study", json!({"name": "Slide", "steps": 4, "keys": [{"joint": "Rail", "points": [[0, 10], [4, 0]]}]}));
+    for (command, p) in [
+        ("joint.sweep", json!({"joint": "Rail", "from": 10, "to": 0})),
+        ("joint.find_limits", json!({"joint": "Rail"})),
+        ("motion.interference", json!({"study": "Slide"})),
+    ] {
+        let error = super::with_triangle_limit(4, || s.execute(command, &p)).unwrap_err().to_string();
+        let named = ["A:1", "B:1"].iter().any(|place| {
+            s.model.state().bodies.iter().any(|b| error.contains(&format!("body `{}` in `{place}` is too finely meshed for a contact sweep", b.name)))
+        });
+        assert!(named, "{command}: {error}");
+        assert!(error.contains("12 triangles (at most 4) and 24 vertices"), "{command}: {error}");
+        assert!(error.contains("chord of 0.0173 mm"), "{command}: {error}");
+        assert!(error.contains("most triangles on face "), "{command}: {error}");
+        assert!(error.contains("sliver or very small feature"), "{command}: {error}");
+        assert!(!error.contains("list the `occurrences`"), "{command}: {error}");
+    }
+}
+
 #[test]
 fn thin_tilted_plates_cannot_cross_between_axis_bound_samples() {
     let mut s = Session::default();
@@ -210,4 +521,875 @@ fn initially_overlapping_assembly_can_move_out_for_recovery() {
     assert!(result["stopped_by_contact"].is_null(), "recovery must not stick: {result}");
     assert!((rail_value(&s) - 10.0).abs() < 1e-6);
     assert!(run(&mut s, "contact.check", json!({}))["collisions"].as_array().unwrap().is_empty());
+}
+
+/// A component of its own called `name`, with the bodies `parts` make in it.
+fn part(s: &mut Session, name: &str, parts: &[(&str, Value)]) {
+    run(s, "component.activate", json!({"component": 0}));
+    run(s, "component.create", json!({"name": name}));
+    for (command, p) in parts {
+        run(s, command, p.clone());
+    }
+}
+
+/// `b` joined to the world by a `kind` joint along or about `z` through the origin, in a contact set
+/// with `a`.
+fn jointed(s: &mut Session, kind: &str, z: [f64; 3], a: &str, b: &str) {
+    let at = json!({"occurrence": 0, "point": [0, 0, 0], "z": z});
+    run(s, "joint.as_built", json!({"type": kind, "a": 0, "b": b, "at": at, "name": "Joint"}));
+    run(s, "contact.create", json!({"occurrences": [a, b]}));
+}
+
+/// Drives the joint of [`jointed`]: where it ends, and whether contact stopped it.
+fn drive(s: &mut Session, value: Value) -> (f64, bool) {
+    let result = run(s, "joint.drive", json!({"joint": "Joint", "value": value}));
+    let value = s.doc.assembly.joints.iter().find(|j| j.name == "Joint").unwrap().values[0];
+    (value, result["stopped_by_contact"].is_object())
+}
+
+/// How many pairs of the design's contact sets are decided on outlines where they stand.
+fn flat_pairs(s: &Session) -> usize {
+    let g = super::ContactGeometry::new(s).unwrap();
+    let frames = g.frames(s).unwrap();
+    g.pairs.iter().filter(|(a, b, ..)| g.flat_pair((*a, *b), &frames).is_some()).count()
+}
+
+/// An arm 24 wide with a round end, from the origin along x, its underside at `z`.
+fn arm(s: &mut Session, z: f64) {
+    let end = json!({"radius": 12, "height": 10, "base": [120, 0, z], "operation": "join"});
+    part(s, "Arm", &[("solid.box", json!({"length": 120, "width": 24, "height": 10, "corner": [0, -12, z]})), ("solid.cylinder", end)]);
+}
+
+/// Where the arm's side meets a post of radius 10 at (70, 70), turning about z from x: 22 from the
+/// post's centre to the arm's middle line; and how far along the arm.
+fn arm_meets_post() -> (f64, f64) {
+    let out = 70_f64.det_hypot(70.0);
+    (std::f64::consts::FRAC_PI_4 - (22.0 / out).det_asin(), (out * out - 22.0 * 22.0).sqrt())
+}
+
+/// An arm turned into a round post, both flat parts, comes to rest within a thousandth of a millimetre
+/// of it and not past it, from wherever it starts.
+#[test]
+fn a_flat_arm_stops_on_a_round_post() {
+    let mut s = Session::default();
+    part(&mut s, "Post", &[("solid.cylinder", json!({"radius": 10, "height": 10, "base": [70, 70, 0]}))]);
+    arm(&mut s, 0.0);
+    jointed(&mut s, "revolute", [0.0, 0.0, 1.0], "Post", "Arm");
+    assert_eq!(flat_pairs(&s), 1);
+    let (want, lever) = arm_meets_post();
+    assert!((want.to_degrees() - 32.159_745).abs() < 1e-6);
+    for from in ["0 deg", "-70 deg", "31.7 deg"] {
+        assert!(!drive(&mut s, json!(from)).1);
+        for _ in 0..2 {
+            let (angle, stopped) = drive(&mut s, json!("80 deg"));
+            let gap = (want - angle) * lever;
+            assert!(stopped && gap > 0.0 && gap < 1e-3, "from {from}: {} deg, {gap} mm short", angle.to_degrees());
+        }
+    }
+}
+
+/// The same arm lying on a plate the post stands on, their faces together or a rounding error off it
+/// either way: it turns freely on the plate, and stops on the post.
+#[test]
+fn an_arm_turns_on_the_plate_it_rests_on_and_stops_on_its_post() {
+    for off in [0.0, 1e-9, -1e-9] {
+        let mut s = Session::default();
+        let post = json!({"radius": 10, "height": 20, "base": [70, 70, 0], "operation": "join"});
+        part(
+            &mut s,
+            "Plate",
+            &[("solid.box", json!({"length": 300, "width": 300, "height": 10, "corner": [-150, -150, -10]})), ("solid.cylinder", post)],
+        );
+        arm(&mut s, off);
+        jointed(&mut s, "revolute", [0.0, 0.0, 1.0], "Plate", "Arm");
+        let (angle, stopped) = drive(&mut s, json!("-90 deg"));
+        assert!(!stopped && (angle + std::f64::consts::FRAC_PI_2).abs() < 1e-9, "{off}: {angle}");
+        let (want, lever) = arm_meets_post();
+        for _ in 0..2 {
+            let (angle, stopped) = drive(&mut s, json!("80 deg"));
+            let gap = (want - angle) * lever;
+            assert!(stopped && gap > 0.0 && gap < 1e-3, "{off}: {} deg, {gap} mm short", angle.to_degrees());
+        }
+    }
+}
+
+/// A block resting on a plate, its cap on the plate's or a rounding error off it either way: pressed
+/// into the plate it stays where it is, and it can be lifted off and put back.
+#[test]
+fn a_block_resting_on_a_plate_cannot_be_pressed_into_it() {
+    for off in [0.0, 1e-9, -1e-9, 1e-7, -1e-7] {
+        let mut s = Session::default();
+        part(&mut s, "Plate", &[("solid.box", json!({"length": 100, "width": 100, "height": 10, "corner": [0, 0, 0]}))]);
+        part(&mut s, "Block", &[("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [40, 40, 10.0 + off]}))]);
+        jointed(&mut s, "slider", [0.0, 0.0, 1.0], "Plate", "Block");
+        for _ in 0..2 {
+            let (value, stopped) = drive(&mut s, json!(-5));
+            assert!(stopped && value.abs() <= 1e-6, "{off}: {value}");
+        }
+        let (value, stopped) = drive(&mut s, json!(5));
+        assert!(!stopped && (value - 5.0).abs() < 1e-9, "{off}: {value}");
+        let (value, stopped) = drive(&mut s, json!(-5));
+        assert!(stopped && value > -1e-6 && value < 1e-3, "{off}: {value}");
+    }
+}
+
+/// A stepped plug slides down into a pocket: its foot goes in with 0.5 mm of room all round, and its
+/// flange meets the top of the block after 31 - 20 = 11, before the foot, at 25, would meet the
+/// pocket's floor at 12.
+#[test]
+fn a_stepped_plug_stops_on_its_flange() {
+    let mut s = Session::default();
+    let pocket = json!({"length": 20, "width": 20, "height": 8, "corner": [10, 10, 12], "operation": "cut"});
+    part(&mut s, "Block", &[("solid.box", json!({"length": 40, "width": 40, "height": 20, "corner": [0, 0, 0]})), ("solid.box", pocket)]);
+    let flange = json!({"length": 30, "width": 30, "height": 5, "corner": [5, 5, 31], "operation": "join"});
+    part(&mut s, "Plug", &[("solid.box", json!({"length": 19, "width": 19, "height": 6, "corner": [10.5, 10.5, 25]})), ("solid.box", flange)]);
+    jointed(&mut s, "slider", [0.0, 0.0, 1.0], "Block", "Plug");
+    assert_eq!(flat_pairs(&s), 1);
+    for _ in 0..2 {
+        let (value, stopped) = drive(&mut s, json!(-30));
+        assert!(stopped && value > -11.0 && value < -11.0 + 1e-3, "{value}");
+    }
+}
+
+/// Parts that are not flat along one direction are decided on their solids: a chamfered block, its near
+/// side at x = 15, and a box turned about (1, 1, 1), slid at a wall at x = 10.
+#[test]
+fn parts_not_flat_along_one_direction_stop_on_their_solids() {
+    let turn = 30_f64.to_radians();
+    // How far the box, 5 from its middle to each side, reaches along x: 5 times its axes' x put together.
+    let (c, d) = (turn.det_cos(), (1.0 - turn.det_cos()) / 3.0);
+    let reach = 5.0 * ((c + d).abs() + (d - turn.det_sin() / 3_f64.sqrt()).abs() + (d + turn.det_sin() / 3_f64.sqrt()).abs());
+    let shape = |name: &str| match name {
+        "chamfered" => ("solid.chamfer", json!({"edges": [[15, -5, 0], [15, 0, 5]], "distance": 2})),
+        _ => ("solid.move", json!({"bodies": ["Body"], "axis": [1, 1, 1], "origin": [20, 0, 0], "angle": "30 deg"})),
+    };
+    for (name, want) in [("chamfered", -5.0), ("turned", -(20.0 - reach - 10.0))] {
+        let mut s = Session::default();
+        part(&mut s, "Wall", &[("solid.box", json!({"length": 10, "width": 50, "height": 50, "corner": [0, -25, -25]}))]);
+        let block = json!({"length": 10, "width": 10, "height": 10, "corner": [15, -5, -5], "body_name": "Body"});
+        part(&mut s, "Block", &[("solid.box", block), shape(name)]);
+        jointed(&mut s, "slider", [1.0, 0.0, 0.0], "Wall", "Block");
+        assert_eq!(flat_pairs(&s), 0, "{name}");
+        let (value, stopped) = drive(&mut s, json!(-30));
+        assert!(stopped && value > want - 1e-6 && value < want + 1e-6, "{name}: {value} {want}");
+    }
+}
+
+/// A carriage of a box and a ball slides at a wall, its face at x = 10: the box is decided on outlines
+/// and the ball on the solids in the same drive, and whichever is in front stops it. The ball's near
+/// side is at 20 - 5 = 15, so it meets the wall after 5; the box's after how far its near face is from
+/// the wall.
+#[test]
+fn a_flat_and_a_round_part_stop_one_drive_whichever_is_first() {
+    for (front, want, tol) in [(17.0, -5.0, 0.1), (13.0, -3.0, 1e-3), (15.5, -5.0, 0.1), (14.5, -4.5, 1e-3)] {
+        let mut s = Session::default();
+        part(&mut s, "Wall", &[("solid.box", json!({"length": 10, "width": 50, "height": 20, "corner": [0, -10, -10]}))]);
+        let ball = json!({"radius": 5, "center": [20, 25, 0], "operation": "new"});
+        part(
+            &mut s,
+            "Carriage",
+            &[("solid.box", json!({"length": 6, "width": 10, "height": 10, "corner": [front, -5, -5]})), ("solid.sphere", ball)],
+        );
+        jointed(&mut s, "slider", [1.0, 0.0, 0.0], "Wall", "Carriage");
+        assert_eq!(flat_pairs(&s), 1, "one pair on outlines, one on solids");
+        let (value, stopped) = drive(&mut s, json!(-30));
+        // Short of contact, never past it.
+        assert!(stopped && value > want - 2e-5 && value < want + tol, "{front}: {value}");
+        // Where both are in the wall, the box is found on its outlines and the ball on the solids.
+        let g = super::ContactGeometry::new(&s).unwrap();
+        run(&mut s, "contact.enable_sets", json!({"enabled": false}));
+        drive(&mut s, json!(-10));
+        let mut flat: Vec<bool> = g.overlaps(&s, &mut super::Spent::default(), true).unwrap().iter().map(super::Overlap::is_flat).collect();
+        flat.sort_unstable();
+        assert_eq!(flat, [false, true], "{front}");
+    }
+}
+
+/// A bar slides along x with a lug on top, under a roof with a rib hanging from it. The bar's end meets
+/// the wall after 1.7, and before that the lug, as thick as the rib, meets the rib after `gap` and would
+/// be past it after `gap` and twice that thickness: between two samples, 2.5 apart (a quarter of the
+/// parts' width of 10), where the first finds the bar alone in the wall. It stops at the rib. (An upright hole in each part
+/// leaves them one way to be read, with the lug and the bar in layers of their own.)
+#[test]
+fn a_lug_stops_at_a_rib_passed_between_two_samples() {
+    for (gap, thick) in [(0.4, 0.5), (0.2, 0.2), (1.0, 0.05), (0.02, 0.03)] {
+        let mut s = Session::default();
+        let block = |from: [f64; 2], z: [f64; 2], operation: &str| {
+            let size = [from[1] - from[0], z[1] - z[0]];
+            ("solid.box", json!({"length": size[0], "width": 10, "height": size[1], "corner": [from[0], 0, z[0]], "operation": operation}))
+        };
+        let hole = |x: f64| ("solid.cylinder", json!({"radius": 1, "height": 30, "base": [x, 5, 0], "operation": "cut"}));
+        let rib = -10.0 + gap;
+        part(
+            &mut s,
+            "Frame",
+            &[
+                block([1.7, 20.0], [0.0, 20.0], "new"),
+                block([-20.0, 20.0], [20.0, 30.0], "join"),
+                block([rib, rib + thick], [11.0, 20.0], "join"),
+                hole(15.0),
+            ],
+        );
+        part(&mut s, "Bar", &[block([-20.0, 0.0], [0.0, 10.0], "new"), block([-10.0 - thick, -10.0], [10.0, 19.0], "join"), hole(-15.0)]);
+        jointed(&mut s, "slider", [1.0, 0.0, 0.0], "Frame", "Bar");
+        let g = super::ContactGeometry::new(&s).unwrap();
+        assert_eq!((flat_pairs(&s), g.step), (1, 2.5));
+        assert!(g.bodies.iter().all(|b| b.outlines().len() == 1), "read along z alone");
+        let (value, stopped) = drive(&mut s, json!(10));
+        // The frame's box is 40 x 10 x 30, and a touch a millionth of its diagonal.
+        let bands = (gap - value) / (2600_f64.sqrt() * 1e-6);
+        assert!(stopped && bands > 1.4 && bands < 2.1, "rib after {gap}: {value}, {bands} bands short");
+    }
+}
+
+/// A rod slides down a bore along its own axis, a collar on it above a lip in the bore. The rod's end
+/// meets the floor after 1.7, and before that the collar, 0.5 thick as the lip is, meets the lip after 0.4
+/// and would be through it after 1.4. The samples are over 3 apart, and the first finds the rod alone in
+/// the floor: the collar is over the lip at one end of the way there and under it at the other. It stops
+/// on the lip.
+#[test]
+fn a_collar_stops_on_a_lip_passed_between_two_samples() {
+    let mut s = Session::default();
+    let round = |r: f64, from: f64, to: f64, operation: &str| {
+        ("solid.cylinder", json!({"radius": r, "height": to - from, "base": [0, 0, from], "operation": operation}))
+    };
+    let housing = ("solid.box", json!({"length": 30, "width": 30, "height": 40, "corner": [-15, -15, 0]}));
+    part(&mut s, "Housing", &[housing, round(10.0, 5.0, 20.0, "cut"), round(6.0, 20.0, 20.5, "cut"), round(10.0, 20.5, 40.0, "cut")]);
+    part(&mut s, "Rod", &[round(4.0, 6.7, 50.0, "new"), round(7.0, 20.9, 21.4, "join")]);
+    jointed(&mut s, "slider", [0.0, 0.0, 1.0], "Housing", "Rod");
+    let g = super::ContactGeometry::new(&s).unwrap();
+    assert!(flat_pairs(&s) == 1 && g.step > 3.0, "{}", g.step);
+    for _ in 0..2 {
+        let (value, stopped) = drive(&mut s, json!(-30));
+        // The housing's box is 30 x 30 x 40, and a touch a millionth of its diagonal.
+        let bands = (0.4 + value) / (3400_f64.sqrt() * 1e-6);
+        assert!(stopped && bands > 1.4 && bands < 2.1, "{value}, {bands} bands short");
+    }
+}
+
+/// One body 20 m long does not keep the others apart: a touch is a thousandth of a millimetre at most.
+/// The block is 5.3 from the wall, which no sample of the drive lands on.
+#[test]
+fn a_large_body_does_not_keep_small_ones_apart() {
+    let mut s = Session::default();
+    part(&mut s, "Wall", &[("solid.box", json!({"length": 10, "width": 20000, "height": 20, "corner": [0, -10000, 0]}))]);
+    part(&mut s, "Block", &[("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [15.3, 0, 0]}))]);
+    jointed(&mut s, "slider", [1.0, 0.0, 0.0], "Wall", "Block");
+    let (value, stopped) = drive(&mut s, json!(-30));
+    assert!(stopped && value + 5.3 > 1.4e-3 && value + 5.3 < 2.1e-3, "{value}");
+}
+
+/// The post in a component of a component that is turned and moved to where the arm meets it.
+#[test]
+fn a_part_in_a_moved_component_stops_the_arm_where_it_stands() {
+    let mut s = Session::default();
+    part(
+        &mut s,
+        "Holder",
+        &[("component.create", json!({"name": "Post"})), ("solid.cylinder", json!({"radius": 10, "height": 10, "base": [30, 0, 0]}))],
+    );
+    let holder = occurrence(&s, "Holder");
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.ground", json!({"occurrence": holder, "grounded": false}));
+    // A quarter turn about z takes the post's (30, 0) to (0, 30), and the move to (70, 70).
+    run(&mut s, "occurrence.move", json!({"occurrence": holder, "axis": [0, 0, 1], "angle": "90 deg", "translate": [70, 40, 0]}));
+    arm(&mut s, 0.0);
+    jointed(&mut s, "revolute", [0.0, 0.0, 1.0], "Holder", "Arm");
+    assert_eq!(flat_pairs(&s), 1);
+    let (want, lever) = arm_meets_post();
+    let (angle, stopped) = drive(&mut s, json!("80 deg"));
+    let gap = (want - angle) * lever;
+    assert!(stopped && gap > 0.0 && gap < 1e-3, "{} deg, {gap} mm short", angle.to_degrees());
+}
+
+/// Flat parts past the outlines' budget are intersected, and stop the same motion at the same place.
+#[test]
+fn flat_parts_past_the_outlines_budget_stop_on_their_solids() {
+    let mut s = slider();
+    let g = super::ContactGeometry::new(&s).unwrap();
+    run(&mut s, "contact.enable_sets", json!({"enabled": false}));
+    // From 10, the gap between the two boxes, to -5, half way into each other.
+    let mut place = |s: &mut Session, t: f64| {
+        run(s, "joint.drive", json!({"joint": "Rail", "value": 10.0 - 15.0 * t}));
+    };
+    for compared in [0, super::MAX_COMPARED] {
+        let mut spent = super::Spent { compared, ..Default::default() };
+        place(&mut s, 0.0);
+        assert!(g.overlaps(&s, &mut spent, true).unwrap().is_empty());
+        place(&mut s, 1.0);
+        let hits = g.overlaps(&s, &mut spent, true).unwrap();
+        assert_eq!(hits.iter().map(super::Overlap::is_flat).collect::<Vec<_>>(), [compared == 0]);
+        let (t, hits) = g.first_contact(&mut s, &mut place, super::Bracket { lo: 0.0, hi: 1.0, hits }, &mut spent).unwrap();
+        let gap = 10.0 - 15.0 * t;
+        assert!(hits.len() == 1 && gap > -1e-9 && gap < 1e-4, "{compared}: {gap}");
+    }
+}
+
+/// A box `from` to `to` along x and `z`, 10 wide from y = 0, made by `operation`.
+fn slab(from: f64, to: f64, z: [f64; 2], operation: &str) -> (&'static str, Value) {
+    ("solid.box", json!({"length": to - from, "width": 10, "height": z[1] - z[0], "corner": [from, 0, z[0]], "operation": operation}))
+}
+
+/// The rib of [`a_lug_stops_at_a_rib_passed_between_two_samples`] (0.4 from the lug, both 0.5 thick)
+/// as a body of its own: the drive samples a quarter of its thickness apart, finds the lug in it, and
+/// stops there, 0.4 along, not at the wall after 1.7.
+#[test]
+fn a_lug_stops_at_a_rib_of_its_own() {
+    let mut s = Session::default();
+    let hole = |x: f64| ("solid.cylinder", json!({"radius": 1, "height": 30, "base": [x, 5, 0], "operation": "cut"}));
+    let rib = -9.6;
+    part(
+        &mut s,
+        "Frame",
+        &[slab(1.7, 20.0, [0.0, 20.0], "new"), slab(-20.0, 20.0, [20.0, 30.0], "join"), hole(15.0), slab(rib, rib + 0.5, [11.0, 20.0], "new")],
+    );
+    part(&mut s, "Bar", &[slab(-20.0, 0.0, [0.0, 10.0], "new"), slab(-10.5, -10.0, [10.0, 19.0], "join"), hole(-15.0)]);
+    jointed(&mut s, "slider", [1.0, 0.0, 0.0], "Frame", "Bar");
+    let g = super::ContactGeometry::new(&s).unwrap();
+    assert_eq!((g.bodies.len(), g.step), (3, 0.125));
+    let (value, stopped) = drive(&mut s, json!(10));
+    let bands = (0.4 - value) / (2600_f64.sqrt() * 1e-6);
+    assert!(stopped && bands > 1.4 && bands < 2.1, "{value}, {bands} bands short");
+}
+
+/// The stepped plug of [`a_stepped_plug_stops_on_its_flange`] closed in on with the outlines' budget
+/// spent at the sample and the intersections' too: the search of the way there runs out of work,
+/// which the drive is told, instead of a contact where it started.
+#[test]
+fn running_out_of_work_on_the_way_to_a_contact_is_no_contact() {
+    let mut s = Session::default();
+    let pocket = json!({"length": 20, "width": 20, "height": 8, "corner": [10, 10, 12], "operation": "cut"});
+    part(&mut s, "Block", &[("solid.box", json!({"length": 40, "width": 40, "height": 20, "corner": [0, 0, 0]})), ("solid.box", pocket)]);
+    let flange = json!({"length": 30, "width": 30, "height": 5, "corner": [5, 5, 31], "operation": "join"});
+    part(&mut s, "Plug", &[("solid.box", json!({"length": 19, "width": 19, "height": 6, "corner": [10.5, 10.5, 25]})), ("solid.box", flange)]);
+    jointed(&mut s, "slider", [0.0, 0.0, 1.0], "Block", "Plug");
+    let g = super::ContactGeometry::new(&s).unwrap();
+    run(&mut s, "contact.enable_sets", json!({"enabled": false}));
+    // From where it stands to 15 down, 4 past the flange's contact.
+    let mut place = |s: &mut Session, t: f64| {
+        run(s, "joint.drive", json!({"joint": "Joint", "value": -30.0 * t}));
+    };
+    place(&mut s, 0.5);
+    let frames = g.frames(&s).unwrap();
+    let compared: usize = g.pairs.iter().filter_map(|(a, b, ..)| g.flat_pair((*a, *b), &frames)).map(|p| p.compared()).sum();
+    let mut spent = super::Spent { compared: super::MAX_COMPARED - compared, intersections: super::MAX_INTERSECTIONS };
+    let hits = g.overlaps(&s, &mut spent, true).unwrap();
+    assert_eq!(hits.iter().map(super::Overlap::is_flat).collect::<Vec<_>>(), [true]);
+    let found = g.first_contact(&mut s, &mut place, super::Bracket { lo: 0.0, hi: 0.5, hits }, &mut spent);
+    match found {
+        Err(e) => assert_eq!(super::ran_out(&e), Some("intersections"), "{e}"),
+        Ok((t, hits)) => panic!("a contact at {t} with {}", hits.len()),
+    }
+}
+
+/// A box from `lo` to `hi`, made by `operation`.
+fn block(lo: [f64; 3], hi: [f64; 3], operation: &str) -> (&'static str, Value) {
+    let size = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+    ("solid.box", json!({"length": size[0], "width": size[1], "height": size[2], "corner": lo, "operation": operation}))
+}
+
+/// A parallelogram linkage: two cranks 100 long, hanging from (0, 0, 100) and (0, 40, 100) on a base and
+/// turning about x, carry a coupler 20 x 60 x 20 level round a circle. Driven from -0.0015 to 0.0025 rad
+/// (in one sample), the coupler starts resting on the base's plate, dips 100 (1 - cos 0.0015) = 0.0001125
+/// into it at the bottom of the circle, and comes up again before the end, where it is in the base's
+/// wall. With the wall met past the dip (at 0.002 rad, 0.0000875 above the plate) the drive stops at the
+/// wall, clear of the plate, having passed through the dip between two placements it checks; with the
+/// wall met in the dip (at 0.0005 rad, 0.0001 into the plate) it finds the coupler in the plate there and
+/// stays where it started. Unchanged main stays where it started in both: the coupler's gap to the base,
+/// on which it rests, is none.
+#[test]
+fn a_level_part_carried_round_a_circle_into_its_base_between_two_samples() {
+    let (r, from, to) = (100.0_f64, -0.0015_f64, 0.0025_f64);
+    let (y0, z0) = (r * from.det_sin(), 100.0 - r * from.det_cos());
+    let top = z0 - 20.0;
+    for (wall_at, stop_at) in [(0.002_f64, Some(0.002_f64)), (0.0005, None)] {
+        let mut s = Session::default();
+        let wall = 50.0 + r * wall_at.det_sin();
+        part(&mut s, "Base", &[block([-20.0, -30.0, -30.0], [20.0, 80.0, top], "new"), block([-20.0, wall, -30.0], [20.0, 80.0, 20.0], "join")]);
+        part(&mut s, "Coupler", &[block([-10.0, y0 - 10.0, top], [10.0, y0 + 50.0, z0], "new")]);
+        part(&mut s, "Crank", &[block([-1.0, y0 - 1.0, z0 + 20.0], [1.0, y0 + 1.0, z0 + 22.0], "new")]);
+        part(&mut s, "Rocker", &[block([-1.0, y0 + 39.0, z0 + 20.0], [1.0, y0 + 41.0, z0 + 22.0], "new")]);
+        let base = occurrence(&s, "Base");
+        run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+        for (name, a, b, p) in [
+            ("Joint", "Base", "Crank", [0.0, 0.0, 100.0]),
+            ("Crank pin", "Crank", "Coupler", [0.0, y0, z0]),
+            ("Rocker pin", "Coupler", "Rocker", [0.0, y0 + 40.0, z0]),
+            ("Rocker", "Base", "Rocker", [0.0, 40.0, 100.0]),
+        ] {
+            let at = |o: &str| json!({"occurrence": o, "point": p, "z": [1, 0, 0]});
+            let made = run(&mut s, "joint.create", json!({"type": "revolute", "a": at(a), "b": at(b), "flip": true, "name": name}));
+            assert_eq!(made["conflicts"].as_array().map(Vec::len), Some(0), "{made}");
+        }
+        run(&mut s, "contact.create", json!({"occurrences": ["Base", "Coupler"]}));
+        let g = super::ContactGeometry::new(&s).unwrap();
+        let (value, stopped) = drive(&mut s, json!(format!("{} deg", (to - from).to_degrees())));
+        let angle = from + value;
+        let frames = g.frames(&s).unwrap();
+        assert!(g.overlaps(&s, &mut super::Spent::default(), true).unwrap().is_empty(), "{wall_at}: in the base at {angle}");
+        assert!(g.pairs.iter().all(|(a, b, ..)| g.flat_pair((*a, *b), &frames).is_some()), "{wall_at}: decided on outlines");
+        match stop_at {
+            // The base's box is 40 x 110 x 50, and a touch a millionth of its diagonal.
+            Some(at) => {
+                let bands = r * (at.det_sin() - angle.det_sin()) / (16_200_f64.sqrt() * 1e-6);
+                assert!(stopped && bands > 1.4 && bands < 2.1, "{wall_at}: {angle}, {bands} bands short");
+            }
+            None => assert!(stopped && value.abs() < 1e-12, "{wall_at}: {angle}"),
+        }
+    }
+}
+
+// ---- Pairs of bodies held still between two checks (#28207) ----
+// A cached answer must match a fresh measurement, including the work budget.
+
+thread_local! {
+    /// Pairs the reference measured with an empty cache.
+    static REF_MEASURED: Cell<usize> = const { Cell::new(0) };
+}
+
+fn old_placed(g: &ContactGeometry, s: &Session) -> Result<Vec<Mesh>> {
+    g.bodies
+        .iter()
+        .map(|body| {
+            let frame = ContactGeometry::frame(body, s)?;
+            let positions = body.mesh.positions.iter().map(|p| apply_point(&frame, *p)).collect();
+            Ok(Mesh { positions, triangles: body.mesh.triangles.clone(), ..Mesh::default() })
+        })
+        .collect()
+}
+
+fn uncached<T>(g: &ContactGeometry, check: impl FnOnce(&ContactGeometry) -> T) -> T {
+    let before = measured();
+    let fresh = ContactGeometry { bodies: g.bodies.clone(), pairs: g.pairs.clone(), step: g.step, measured: Default::default() };
+    let answer = check(&fresh);
+    REF_MEASURED.with(|c| c.set(c.get() + measured() - before));
+    MEASURED.with(|c| c.set(before));
+    answer
+}
+
+// ---- Helpers ----
+
+/// A plate with a post and a stop standing 5 deep in it, all three held still, and a block on a
+/// slider along x 2 above the plate, beside neither: driven to between -35 and -15 it passes
+/// through the post, to between 25 and 45 through the stop. All four are in one contact set, and
+/// contact sets are off, so a drive goes where it is told. The geometry is made before that.
+fn rig() -> (Session, ContactGeometry) {
+    let mut s = Session::default();
+    part(&mut s, "Base", &[block([0.0, 0.0, 0.0], [100.0, 40.0, 10.0], "new")]);
+    part(&mut s, "Post", &[block([10.0, 10.0, 5.0], [20.0, 20.0, 25.0], "new")]);
+    part(&mut s, "Stop", &[block([70.0, 10.0, 5.0], [80.0, 20.0, 25.0], "new")]);
+    for name in ["Base", "Post", "Stop"] {
+        let o = occurrence(&s, name);
+        run(&mut s, "occurrence.ground", json!({"occurrence": o, "grounded": true}));
+    }
+    part(&mut s, "Slider", &[block([35.0, 12.0, 12.0], [45.0, 22.0, 22.0], "new")]);
+    let at = json!({"occurrence": 0, "point": [0, 0, 0], "z": [1, 0, 0]});
+    run(&mut s, "joint.as_built", json!({"type": "slider", "a": 0, "b": "Slider", "at": at, "name": "Joint"}));
+    run(&mut s, "contact.create", json!({"occurrences": ["Base", "Post", "Stop", "Slider"]}));
+    let g = ContactGeometry::new(&s).unwrap();
+    run(&mut s, "contact.enable_sets", json!({"enabled": false}));
+    (s, g)
+}
+
+fn measured() -> usize {
+    MEASURED.with(Cell::get)
+}
+
+fn ref_measured() -> usize {
+    REF_MEASURED.with(Cell::get)
+}
+
+/// The same answer to the bit, or the same error.
+fn same<T: PartialEq + std::fmt::Debug>(new: &Result<T>, old: &Result<T>, what: &str) {
+    match (new, old) {
+        (Ok(x), Ok(y)) => assert_eq!(x, y, "{what}"),
+        (Err(x), Err(y)) => assert_eq!(x.to_string(), y.to_string(), "{what}"),
+        _ => panic!("{what}: {:?} against {:?}", new.as_ref().err().map(ToString::to_string), old.as_ref().err().map(ToString::to_string)),
+    }
+}
+
+/// A hit with its depth as bits, so that the comparison is to the bit.
+type Hit = (Member, Member, u64);
+
+fn hit_bits(r: Result<ContactHits>) -> Result<(Vec<Hit>, bool)> {
+    r.map(|(hits, complete)| (hits.into_iter().map(|(a, b, d)| (a, b, d.to_bits())).collect(), complete))
+}
+
+fn bracket_bits(d: ContactDepth) -> [u64; 2] {
+    [d.lower.to_bits(), d.upper.to_bits()]
+}
+
+fn depth_bits(r: Result<Vec<ContactDepth>>) -> Result<Vec<[u64; 2]>> {
+    r.map(|v| v.into_iter().map(bracket_bits).collect())
+}
+
+/// A fixed-seed generator.
+struct Lcg(u64);
+
+impl Lcg {
+    fn draw(&mut self) -> u64 {
+        self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        self.0 >> 33
+    }
+}
+
+// ---- Parity ----
+
+/// Random drives (a third of them leaving the slider where it was), random budgets that run out
+/// part way through a check, and both ways of stopping: every check answers, fails and counts its
+/// work as a fresh query does, while the pairs held still are measured once.
+#[test]
+fn checks_on_random_drives_match_fresh_measurements() {
+    let (mut s, g) = rig();
+    let mut rng = Lcg(28_207);
+    let mut value = 0.0;
+    let (mut errors, mut hits_found) = (0, 0);
+    for step in 0..80 {
+        if !rng.draw().is_multiple_of(3) {
+            value = (rng.draw() % 851) as f64 / 10.0 - 40.0;
+        }
+        drive(&mut s, json!(value));
+        // Placing: the same frames and meshes.
+        let placed = g.place(&s).unwrap();
+        assert_eq!(placed.frames, g.frames(&s).unwrap());
+        let old = old_placed(&g, &s).unwrap();
+        assert_eq!(placed.frames.len(), old.len());
+        for (i, y) in old.iter().enumerate() {
+            let (x, _) = placed.mesh(i).unwrap();
+            let bits = |m: &Mesh| m.positions.iter().flat_map(|p| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]).collect::<Vec<_>>();
+            assert_eq!(bits(x), bits(y), "step {step}");
+            assert_eq!(x.triangles, y.triangles, "step {step}");
+        }
+        let budget = match rng.draw() % 3 {
+            0 => usize::MAX,
+            1 => super::MAX_WORK,
+            _ => (rng.draw() % 12_000) as usize,
+        };
+        let start = (rng.draw() % 3_000) as usize;
+        let all = rng.draw().is_multiple_of(2);
+        let (mut new_work, mut old_work) = (start, start);
+        let new = hit_bits(g.hits(&s, &mut new_work, budget, all));
+        let old = hit_bits(uncached(&g, |fresh| fresh.hits(&s, &mut old_work, budget, all)));
+        same(&new, &old, &format!("hits at step {step}, {value}, budget {budget}"));
+        assert_eq!(new_work, old_work, "hits work at step {step}");
+        errors += usize::from(new.is_err());
+        hits_found += new.as_ref().map_or(0, |(hits, _)| hits.len());
+        let (mut new_work, mut old_work) = (start, start);
+        let new = depth_bits(g.depths(&s, &mut new_work, budget, None));
+        let old = depth_bits(uncached(&g, |fresh| fresh.depths(&s, &mut old_work, budget, None)));
+        same(&new, &old, &format!("depths at step {step}, {value}, budget {budget}"));
+        assert_eq!(new_work, old_work, "depths work at step {step}");
+    }
+    // The draw ran budgets out and found pairs passing into each other.
+    assert!(errors > 0 && hits_found > 0, "{errors} errors, {hits_found} hits");
+    assert!(measured() < ref_measured(), "{} against {}", measured(), ref_measured());
+}
+
+/// Frames the same to the bit are answered from the last measure. Changed frames give the
+/// same answer or refusal as a fresh query, including on malformed transforms.
+#[test]
+fn only_frames_the_same_to_the_bit_reuse_a_measure() {
+    let (s, g) = rig();
+    let clean = g.frames(&s).unwrap();
+    let post = g.bodies.iter().position(|b| b.path.last() == Some(&occurrence(&s, "Post"))).unwrap();
+    let with = |i: usize, f: &dyn Fn(&mut Mat)| {
+        let mut frames = clean.clone();
+        if let Some(m) = frames.get_mut(i) {
+            f(m);
+        }
+        frames
+    };
+    // A non-finite homogeneous coordinate is refused by the exact transform.
+    let bad_frame = clean
+        .iter()
+        .map(|m| {
+            let mut m = *m;
+            m[3][3] = f64::NAN;
+            m
+        })
+        .collect::<Vec<_>>();
+    // (frames, whether every pair is answered from the measure before)
+    let cases: Vec<(&str, Vec<Mat>, bool)> = vec![
+        ("clean", clean.clone(), false),
+        ("clean again", clean.clone(), true),
+        ("bad frame", bad_frame.clone(), false),
+        ("bad frame again", bad_frame, false),
+        ("clean once more", clean.clone(), true),
+        ("-0", with(post, &|m: &mut Mat| m[0][1] = if m[0][1].to_bits() == 0 { -0.0 } else { m[0][1] }), false),
+        ("1e300", with(post, &|m: &mut Mat| m[3][0] += 1e300), false),
+        ("+inf", with(post, &|m: &mut Mat| m[3][2] = f64::INFINITY), false),
+        ("-inf", with(post, &|m: &mut Mat| m[3][1] = f64::NEG_INFINITY), false),
+        ("NaN", with(post, &|m: &mut Mat| m[3][0] = f64::NAN), false),
+        ("NaN again", with(post, &|m: &mut Mat| m[3][0] = f64::NAN), false),
+    ];
+    for (what, frames, reused) in cases {
+        let placed = Placed::new(&g.bodies, frames);
+        let (before, ref_before) = (measured(), ref_measured());
+        for i in 0..g.pairs.len() {
+            let (mut new_work, mut old_work) = (0, 0);
+            let new = g.depth(i, &placed, &mut new_work, usize::MAX, None).map(bracket_bits);
+            let old = uncached(&g, |fresh| fresh.depth(i, &placed, &mut old_work, usize::MAX, None)).map(bracket_bits);
+            same(&new, &old, &format!("{what}: pair {i}"));
+            assert_eq!(new_work, old_work, "{what}: pair {i}");
+        }
+        let (new, old) = (measured() - before, ref_measured() - ref_before);
+        if reused {
+            assert_eq!(new, 0, "{what}: measured again");
+        } else if what.starts_with("clean") || what.starts_with("bad frame") {
+            assert_eq!(new, old, "{what}");
+        } else {
+            assert!(new <= old, "{what}: {new} against {old}");
+        }
+        if what == "clean" {
+            // The plate with the post and with the stop.
+            assert_eq!(old, 2, "{what}");
+        }
+    }
+}
+
+/// A budget that runs out at a pair held still runs out there as before, though the pair is not
+/// measured again: its work is counted all the same.
+#[test]
+fn a_still_pair_counts_its_work_against_the_budget() {
+    let (s, g) = rig();
+    let (mut work, mut old_work) = (0, 0);
+    g.hits(&s, &mut work, usize::MAX, true).unwrap();
+    uncached(&g, |fresh| fresh.hits(&s, &mut old_work, usize::MAX, true)).unwrap();
+    assert!(work > 0 && work == old_work);
+    let before = measured();
+    for budget in [work - 1, work, work / 2] {
+        let (mut new_work, mut old_work) = (0, 0);
+        let new = hit_bits(g.hits(&s, &mut new_work, budget, true));
+        let old = hit_bits(uncached(&g, |fresh| fresh.hits(&s, &mut old_work, budget, true)));
+        same(&new, &old, &format!("budget {budget}"));
+        assert_eq!(new_work, old_work);
+        assert_eq!(new.is_err(), budget < work, "budget {budget}");
+    }
+    assert_eq!(measured(), before, "nothing measured again");
+}
+
+/// What a check of a geometry measures is its own: one made apart from it measures anew.
+#[test]
+fn another_geometry_measures_anew() {
+    let (s, g) = rig();
+    g.hits(&s, &mut 0, usize::MAX, true).unwrap();
+    let before = measured();
+    let taken = g.only(0);
+    let other = ContactGeometry::new(&s).unwrap();
+    g.hits(&s, &mut 0, usize::MAX, true).unwrap();
+    assert_eq!(measured(), before);
+    other.hits(&s, &mut 0, usize::MAX, true).unwrap();
+    assert_eq!(measured(), before + 2);
+    let (mut new_work, mut old_work) = (0, 0);
+    same(
+        &depth_bits(taken.depths(&s, &mut new_work, usize::MAX, None)),
+        &depth_bits(uncached(&taken, |fresh| fresh.depths(&s, &mut old_work, usize::MAX, None))),
+        "one pair",
+    );
+    assert_eq!(new_work, old_work);
+}
+
+/// The count the change exists for: a slider driven 40 times beside a plate with a post and a stop
+/// in it measures the two pairs held still once, not 40 times.
+#[test]
+fn still_pairs_are_measured_once_over_a_drive() {
+    let (mut s, g) = rig();
+    let steps: u32 = 40;
+    for k in 0..steps {
+        drive(&mut s, json!(f64::from(k) * 0.25));
+        let (mut new_work, mut old_work) = (0, 0);
+        let new = hit_bits(g.hits(&s, &mut new_work, usize::MAX, true));
+        let old = hit_bits(uncached(&g, |fresh| fresh.hits(&s, &mut old_work, usize::MAX, true)));
+        same(&new, &old, &format!("step {k}"));
+        assert_eq!(new_work, old_work);
+        assert_eq!(new.map(|(hits, _)| hits.len()).ok(), Some(2), "step {k}: the post and the stop in the plate");
+    }
+    assert_eq!(ref_measured(), 2 * steps as usize);
+    assert_eq!(measured(), 2);
+    assert!(measured() * 10 <= ref_measured());
+}
+
+// ---- Meshes placed only where a pair needs them ----
+
+/// The gaps as they were measured with every mesh placed at each check.
+fn old_gaps(g: &ContactGeometry, s: &Session, cutoff: f64, work: &mut usize, budget: usize) -> Result<Vec<Gap>> {
+    let meshes = old_placed(g, s)?;
+    let tris: Vec<Vec<[Vec3; 3]>> = meshes.iter().map(|m| m.triangles.iter().filter_map(|t| m.tri(t)).collect()).collect();
+    let boxes: Vec<Aabb3> = meshes.iter().map(Mesh::bounds).collect();
+    let mut trees: Vec<Option<Bvh>> = vec![None; meshes.len()];
+    let mut nearest: BTreeMap<(MemberKey, MemberKey), Gap> = BTreeMap::new();
+    for (a, b, oa, ob) in &g.pairs {
+        let key = member_pair(&oa.0, &ob.0);
+        let limit = nearest.get(&key).map_or(cutoff, |g| g.mm.min(cutoff));
+        if super::box_distance(&boxes[*a], &boxes[*b]) > limit {
+            continue;
+        }
+        if trees[*b].is_none() {
+            *work = work.saturating_add(tris[*b].len());
+            trees[*b] = Some(Bvh::new(&tris[*b].iter().map(super::tri_box).collect::<Vec<_>>()));
+        }
+        let tree = trees[*b].as_ref().unwrap();
+        let Some((mm, pa, pb)) = super::mesh_gap(&tris[*a], &tris[*b], tree, &boxes[*a], &boxes[*b], limit, work, budget)? else { continue };
+        nearest.insert(key, Gap { a: oa.clone(), b: ob.clone(), mm, at: (pa, pb), bodies: (*a, *b) });
+    }
+    let mut out: Vec<Gap> = nearest.into_values().collect();
+    out.sort_by(|x, y| x.mm.total_cmp(&y.mm));
+    Ok(out)
+}
+
+/// A gap with its numbers as bits: the members, the distance and the points, and the bodies.
+type GapBits = (Member, Member, [u64; 7], (usize, usize));
+
+fn gap_bits(r: Result<Vec<Gap>>) -> Result<Vec<GapBits>> {
+    let bits = |g: &Gap| [g.mm, g.at.0.x, g.at.0.y, g.at.0.z, g.at.1.x, g.at.1.y, g.at.1.z].map(f64::to_bits);
+    r.map(|v| v.into_iter().map(|g| (g.a.clone(), g.b.clone(), bits(&g), g.bodies)).collect())
+}
+
+fn meshes_placed() -> usize {
+    PLACED.with(Cell::get)
+}
+
+/// Random drives, cutoffs and budgets: the gaps, their errors and their work are those of placing
+/// every mesh at each check.
+#[test]
+fn gaps_on_random_drives_answer_as_placing_every_mesh_did() {
+    let (mut s, g) = rig();
+    let mut rng = Lcg(19_600);
+    let (mut errors, mut found) = (0, 0);
+    for step in 0..80 {
+        let value = (rng.draw() % 851) as f64 / 10.0 - 40.0;
+        drive(&mut s, json!(value));
+        let cutoff = match rng.draw() % 4 {
+            0 => f64::INFINITY,
+            1 => 1e-4,
+            // The slider stands 2 above the plate.
+            2 => 2.0,
+            _ => (rng.draw() % 300) as f64 / 10.0,
+        };
+        let budget = if rng.draw().is_multiple_of(2) { usize::MAX } else { (rng.draw() % 400) as usize };
+        let (mut new_work, mut old_work) = (0, 0);
+        let new = gap_bits(g.gaps(&s, cutoff, &mut new_work, budget));
+        let old = gap_bits(old_gaps(&g, &s, cutoff, &mut old_work, budget));
+        same(&new, &old, &format!("gaps at step {step}, cutoff {cutoff}, budget {budget}"));
+        assert_eq!(new_work, old_work, "gaps work at step {step}");
+        errors += usize::from(new.is_err());
+        found += new.as_ref().map_or(0, Vec::len);
+    }
+    assert!(errors > 0 && found > 0, "{errors} errors, {found} gaps");
+}
+
+/// Parts apart from each other have no mesh placed, and parts held still in each other none after
+/// their first measure.
+#[test]
+fn only_pairs_near_each_other_have_their_meshes_placed() {
+    let s = slider();
+    let g = ContactGeometry::new(&s).unwrap();
+    let before = meshes_placed();
+    assert!(g.gaps(&s, 1e-3, &mut 0, usize::MAX).unwrap().is_empty());
+    let (hits, complete) = g.hits(&s, &mut 0, usize::MAX, true).unwrap();
+    assert!(hits.is_empty() && complete);
+    let depths = g.depths(&s, &mut 0, usize::MAX, None).unwrap();
+    assert_eq!(depths.len(), 1);
+    assert!(depths.iter().all(|d| d.upper <= d.tolerance));
+    assert_eq!(meshes_placed(), before, "apart: nothing placed");
+    assert_eq!(g.gaps(&s, f64::INFINITY, &mut 0, usize::MAX).unwrap().len(), 1);
+    assert_eq!(meshes_placed(), before + 2, "asked how far: both placed, once");
+
+    let (mut s, g) = rig();
+    let before_hits = meshes_placed();
+    g.hits(&s, &mut 0, usize::MAX, true).unwrap();
+    assert_eq!(meshes_placed(), before_hits, "overlap depth reads the solids");
+    // The plate, the post and the stop in it; the slider's box is clear of them.
+    let first = meshes_placed();
+    for k in 0..10_u32 {
+        drive(&mut s, json!(f64::from(k)));
+        let (hits, complete) = g.hits(&s, &mut 0, usize::MAX, true).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert!(complete);
+    }
+    assert_eq!(meshes_placed(), first, "still pairs: answered without placing a mesh");
+}
+
+/// The box a placed mesh is looked for in, made from the body's exact box, holds every point of the
+/// mesh, however the body is turned and however far; where that cannot be told it is the whole space.
+#[test]
+fn a_reach_box_holds_every_placed_point() {
+    let shapes = [
+        solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::new(0.3, -0.4, 1.0), 3.0, 8.0).unwrap(),
+        solidcraft_kernel::sphere(Vec3::new(-12.0, 4.0, 2.0), 3.5).unwrap(),
+        solidcraft_kernel::torus(Vec3::new(5.0, -15.0, 1.0), 400.0, 100.0).unwrap(),
+        solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 0.5)).unwrap(),
+    ];
+    let mut rng = Lcg(7);
+    let mut unit = move || (rng.draw() % 2_000_001) as f64 / 1e6 - 1.0;
+    for body in shapes {
+        let chord = (body.size() * 1e-3).max(1e-3);
+        let mesh = std::sync::Arc::new(body.mesh(&solidcraft_kernel::MeshTolerance::chord(chord)).unwrap());
+        let mut kept = CachedBody {
+            name: String::new(),
+            path: Vec::new(),
+            offset: solidcraft_doc::IDENTITY,
+            exact_box: body.exact_bounds().unwrap(),
+            mesh,
+            size: body.size(),
+            // A flat body's: the least the box is grown by.
+            chord: 0.0,
+            outlines: Outlines::default(),
+            axis: std::sync::Arc::default(),
+            body,
+        };
+        for k in 0..60 {
+            let ((sa, ca), (sb, cb)) = ((3.0 * unit()).det_sin_cos(), (3.0 * unit()).det_sin_cos());
+            let far = [0.0, 100.0, 1e5][k % 3];
+            let frame: Mat =
+                [[ca, sa, 0.0, 0.0], [-sa * cb, ca * cb, sb, 0.0], [sa * sb, -ca * sb, cb, 0.0], [far * unit(), far * unit(), far * unit(), 1.0]];
+            let reach = reach_box(&kept, &frame);
+            let (placed, _) = ContactGeometry::placed(&kept, &frame);
+            assert!(!placed.positions.is_empty());
+            let out = placed.positions.iter().filter(|p| !reach.contains(**p)).count();
+            assert_eq!(out, 0, "{k}: {out} of {} points out of {reach:?}", placed.positions.len());
+        }
+        let whole = |b: &Aabb3| b.min.x == f64::NEG_INFINITY && b.max.z == f64::INFINITY;
+        for value in [f64::NAN, f64::INFINITY] {
+            let mut frame = solidcraft_doc::IDENTITY;
+            (frame[0][0], frame[1][1], frame[2][0]) = (value, value, value);
+            let reach = reach_box(&kept, &frame);
+            assert!(whole(&reach), "{value}: {reach:?}");
+        }
+        kept.exact_box = Aabb3::EMPTY;
+        assert!(whole(&reach_box(&kept, &solidcraft_doc::IDENTITY)));
+    }
+}
+
+// ---- Bench ----
+
+/// `cargo test -p solidcraft-engine --lib cmd::motion::contact_sweep::tests::bench_still_pairs -- --ignored --nocapture`
+#[test]
+#[ignore = "bench: prints the measures before and after"]
+fn bench_still_pairs() {
+    println!("| Scenario | Before | After | Speedup |");
+    println!("|---|---|---|---|");
+    let scenarios: [(&str, Vec<f64>); 2] = [
+        ("slider held clear, 200 steps", (0..200_u32).map(|k| f64::from(k) * 0.05).collect()),
+        ("slider through post and stop, 200 steps", (0..200_u32).map(|k| -40.0 + f64::from(k) * 0.425).collect()),
+    ];
+    for (name, values) in scenarios {
+        let (mut s, g) = rig();
+        let (mut old_time, mut new_time) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
+        for v in values {
+            drive(&mut s, json!(v));
+            let t = std::time::Instant::now();
+            let old = hit_bits(uncached(&g, |fresh| fresh.hits(&s, &mut 0, usize::MAX, true)));
+            old_time += t.elapsed();
+            let t = std::time::Instant::now();
+            let new = hit_bits(g.hits(&s, &mut 0, usize::MAX, true));
+            new_time += t.elapsed();
+            same(&new, &old, name);
+        }
+        let (before, after) = (ref_measured(), measured());
+        REF_MEASURED.with(|c| c.set(0));
+        MEASURED.with(|c| c.set(0));
+        println!("| {name}: pairs measured | {before} | {after} | {:.1}x |", before as f64 / after.max(1) as f64);
+        println!("| {name}: time (indicative) | {old_time:?} | {new_time:?} | {:.1}x |", old_time.as_secs_f64() / new_time.as_secs_f64().max(1e-9));
+    }
 }

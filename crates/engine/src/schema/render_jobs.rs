@@ -305,8 +305,10 @@ pub struct JobState {
     pub request: Map<String, Value>,
     /// The backend and executor the request resolved to, and their limits.
     pub resolved: Map<String, Value>,
-    /// Its options, as the render crate gives them.
-    pub options: Map<String, Value>,
+    /// Its options, as the render crate gives them. Left out for a job that takes none: a CPU
+    /// ray-traced or raster job, whose settings are in `request`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<Map<String, Value>>,
     /// The textures it uploaded, or `null`.
     pub textures: Option<Map<String, Value>>,
     /// Preview passes left out because both preview images were still in use. The final image
@@ -419,7 +421,3 @@ pub struct ImageExported {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "render_jobs_tests.rs"]
-mod tests;

@@ -657,12 +657,16 @@ pub enum EqualMade {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct SymmetryResult {
     /// The constraints added: one Symmetric for two points, two for two lines in endpoints mode,
-    /// one SymmetricLines in lines mode, or a Symmetric and an Equal for two circles or arcs.
+    /// one SymmetricLines in lines mode (and when the mode was left out and the ends could not
+    /// mirror), or a Symmetric and an Equal for two circles or arcs.
     /// About a point, one Midpoint constraint for each pair, on
     /// a new construction line (reported in `created`).
     pub constraints: Vec<String>,
     /// The sketch's solve: `{solved, dof}`.
     pub sketch: Value,
+    /// Says so when the mode was left out and the lines were mirrored because their ends could not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -747,11 +751,14 @@ macro_rules! two_operands {
 
 two_operands! {
     /// Make two curves, a curve and a sketch axis, or a curve's end point and another curve,
-    /// tangent. Two different curves are needed.
+    /// tangent. Two different curves are needed. In a 3D sketch, also a drawn 3D curve and a
+    /// 2D curve, a model edge, or a plane.
     TangentParams,
-    a: "A curve's id, or `x` / `y` for the sketch's own axis (a curve with that id wins; an axis becomes a linked construction line, reported in `created`), or a model edge, or the end point of a line or an arc (such as `l1.end`): that end then lies on the other curve, and its curve is tangent there (`constraints` lists both).",
-    b: "The other curve or end point, as `a`.",
-    what: "a curve id, or x / y for a sketch axis"
+    a: "A curve's id, or `x` / `y` for the sketch's own axis (a curve with that id wins; an axis becomes a linked construction line, reported in `created`), or a model edge, or the end point of a line or an arc (such as `l1.end`): that end then lies on the other curve, and its curve is tangent there (`constraints` lists both). In a 3D sketch also a plane: `xy`, `yz` or `xz`, a construction plane's name, or a planar model face `{face: [x, y, z], body?}`.",
+    b: "The other curve, end point or plane, as `a`.",
+    what: "a curve id, or x / y for a sketch axis",
+    operand: "ParallelOperand",
+    read: parallel_operand_of
 }
 
 two_operands! {
@@ -767,11 +774,13 @@ two_operands! {
 
 two_operands! {
     /// Make two lines, or a line and a sketch axis, perpendicular. Two different lines are
-    /// needed.
+    /// needed. In a 3D sketch, also a drawn 3D line and a plane.
     PerpendicularParams,
-    a: "A line's id, or `x` / `y` for the sketch's own axis (a curve with that id wins; an axis becomes a linked construction line, reported in `created`), or a model edge.",
-    b: "The other line, as `a`.",
-    what: "a curve id, or x / y for a sketch axis"
+    a: "A line's id, or `x` / `y` for the sketch's own axis (a curve with that id wins; an axis becomes a linked construction line, reported in `created`), or a model edge. In a 3D sketch also a plane: `xy`, `yz` or `xz`, a construction plane's name, or a planar model face `{face: [x, y, z], body?}`.",
+    b: "The other line or plane, as `a`.",
+    what: "a curve id, or x / y for a sketch axis",
+    operand: "ParallelOperand",
+    read: parallel_operand_of
 }
 
 two_operands! {
@@ -1090,7 +1099,9 @@ pub struct SymmetryParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Operand")]
     pub point: Option<Operand>,
-    /// Defaults to `endpoints`. Use `lines` with two lines and a symmetry line or sketch axis.
+    /// Use `lines` with two lines and a symmetry line or sketch axis. Left out: `endpoints`,
+    /// except that two lines whose ends cannot mirror (such as lines that keep different
+    /// lengths) are tried as `lines` before the call is refused.
     #[serde(default)]
     pub mode: SymmetryMode,
     /// The sketch (default: the one being edited).
@@ -1166,7 +1177,3 @@ impl<'de> Deserialize<'de> for FixParams {
         read().map_err(D::Error::custom)
     }
 }
-
-#[cfg(test)]
-#[path = "sketch_tests.rs"]
-mod tests;

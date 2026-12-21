@@ -1,0 +1,26 @@
+{
+  "en": {
+    "cmd.weld.symbol.place": "Move Weld Symbol"
+  },
+  "ar": {
+    "cmd.weld.symbol.place": "نقل رمز اللحام"
+  },
+  "de": {
+    "cmd.weld.symbol.place": "Schweißsymbol verschieben"
+  },
+  "he": {
+    "cmd.weld.symbol.place": "הזזת סמל ריתוך"
+  },
+  "ja": {
+    "cmd.weld.symbol.place": "溶接記号を移動"
+  },
+  "ko": {
+    "cmd.weld.symbol.place": "용접 기호 이동"
+  },
+  "vi": {
+    "cmd.weld.symbol.place": "Di chuyển ký hiệu hàn"
+  },
+  "zh": {
+    "cmd.weld.symbol.place": "移动焊接符号"
+  }
+}

@@ -277,6 +277,17 @@ pub fn extensions(text: &str) -> Option<Vec<String>> {
     (list.len() <= MAX_EXTENSIONS && list.iter().all(name)).then_some(list)
 }
 
+/// Resolve a literal or bound flag. An absent prop uses the default; an unresolved
+/// binding uses the caller's fallback for missing data.
+pub fn resolve_flag(value: Option<&Value>, data: &dyn Fn(&str) -> Option<Value>, default: bool, missing: bool) -> bool {
+    let Some(value) = value else { return default };
+    let resolved = match bind_path(value) {
+        Some(path) => data(path),
+        None => Some(value.clone()),
+    };
+    resolved.and_then(|value| value.as_bool()).unwrap_or(missing)
+}
+
 /// Text a prop may show: at most [`MAX_TEXT`] characters, none of them control characters.
 pub fn printable(text: &str) -> bool {
     text.chars().count() <= MAX_TEXT && !text.chars().any(char::is_control)
@@ -382,10 +393,8 @@ impl<'a> Node<'a> {
     }
 
     pub fn flag(&self, name: &str, out: &Out<'_>) -> bool {
-        match self.value(name, out) {
-            Some(Value::Bool(flag)) => flag,
-            _ => matches!(self.fallback(name), Some(Fallback::Flag(true))),
-        }
+        let fallback = matches!(self.fallback(name), Some(Fallback::Flag(true)));
+        resolve_flag(self.object.get(name), out.host.data, fallback, fallback)
     }
 
     pub fn number(&self, name: &str, out: &Out<'_>) -> f64 {

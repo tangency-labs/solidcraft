@@ -67,7 +67,17 @@ fn install_kinds_are_told_apart() {
     );
     // An empty variable doesn't count.
     assert_eq!(probe("linux", true, &[("APPIMAGE", "")], "/opt/sc/bin/solidcraft", &[]), InstallKind::LinuxTarball);
-    assert_eq!(probe("linux", true, &[], "/usr/bin/solidcraft", &["/var/lib/dpkg/info/solidcraft.list", "/var/lib/rpm"]), InstallKind::Deb);
+    assert_eq!(
+        probe("linux", true, &[], "/usr/bin/solidcraft", &["/var/lib/dpkg/info/solidcraft.list", "/var/lib/rpm"]),
+        InstallKind::Deb { repo: false }
+    );
+    // The apt repository's source, in either format: apt updates it.
+    for source in ["/etc/apt/sources.list.d/solidcraft.list", "/etc/apt/sources.list.d/solidcraft.sources"] {
+        assert_eq!(
+            probe("linux", true, &[], "/usr/bin/solidcraft", &["/var/lib/dpkg/info/solidcraft.list", source]),
+            InstallKind::Deb { repo: true }
+        );
+    }
     assert_eq!(probe("linux", true, &[], "/usr/bin/solidcraft", &["/var/lib/rpm"]), InstallKind::Rpm);
     assert_eq!(probe("linux", true, &[], "/usr/bin/solidcraft", &["/usr/lib/sysimage/rpm"]), InstallKind::Rpm);
     assert_eq!(probe("linux", true, &[], "/usr/bin/solidcraft", &[]), InstallKind::Other);
@@ -190,7 +200,9 @@ fn release() -> Release {
         "solidcraft-linux-x86_64.flatpak",
         "solidcraft-linux-x86_64.rpm",
         "solidcraft-linux-x86_64.snap",
+        "solidcraft-macos-aarch64.dmg",
         "solidcraft-macos-universal.dmg",
+        "solidcraft-macos-x86_64.dmg",
         "solidcraft-windows-arm64-portable.zip",
         "solidcraft-windows-arm64.msi",
         "solidcraft-windows-x64-portable.zip",
@@ -225,7 +237,7 @@ fn each_installation_gets_its_own_file() {
     let name = |k: InstallKind, arch: &str| r.asset_for(&k, arch).map(|a| a.name.clone());
     assert_eq!(name(InstallKind::AppImage("/a".into()), "x86_64").as_deref(), Some("solidcraft-linux-x86_64.AppImage"));
     assert_eq!(name(InstallKind::AppImage("/a".into()), "aarch64").as_deref(), Some("solidcraft-linux-aarch64.AppImage"));
-    assert_eq!(name(InstallKind::Deb, "x86_64").as_deref(), Some("solidcraft-linux-x86_64.deb"));
+    assert_eq!(name(InstallKind::Deb { repo: false }, "x86_64").as_deref(), Some("solidcraft-linux-x86_64.deb"));
     assert_eq!(name(InstallKind::Rpm, "x86_64").as_deref(), Some("solidcraft-linux-x86_64.rpm"));
     assert_eq!(name(InstallKind::LinuxTarball, "aarch64").as_deref(), Some("solidcraft-0.10.0-linux-aarch64.tar.gz"));
     assert_eq!(name(InstallKind::WindowsMsi, "x86_64").as_deref(), Some("solidcraft-windows-x64.msi"));
@@ -235,9 +247,10 @@ fn each_installation_gets_its_own_file() {
     // The lone .exe updates from the portable zip (the same app, compressed).
     assert_eq!(name(InstallKind::WindowsExe, "x86_64").as_deref(), Some("solidcraft-windows-x64-portable.zip"));
     assert_eq!(name(InstallKind::WindowsExe, "aarch64").as_deref(), Some("solidcraft-windows-arm64-portable.zip"));
-    assert_eq!(name(InstallKind::MacApp("/A.app".into()), "aarch64").as_deref(), Some("solidcraft-macos-universal.dmg"));
+    assert_eq!(name(InstallKind::MacApp("/A.app".into()), "aarch64").as_deref(), Some("solidcraft-macos-aarch64.dmg"));
+    assert_eq!(name(InstallKind::MacApp("/A.app".into()), "x86_64").as_deref(), Some("solidcraft-macos-x86_64.dmg"));
     assert_eq!(name(InstallKind::Other, "x86_64"), None);
-    assert_eq!(name(InstallKind::Deb, "riscv64"), None);
+    assert_eq!(name(InstallKind::Deb { repo: false }, "riscv64"), None);
     // Download: the file, or the page when there is none or a package manager updates it.
     assert_eq!(
         r.download_url(&InstallKind::WindowsMsi, "x86_64"),
@@ -256,16 +269,20 @@ fn each_installation_gets_its_own_file() {
     );
     assert_eq!(InstallKind::Flatpak(APP_ID.into()).update_command(None).as_deref(), Some("flatpak update io.tangencylabs.solidcraft"));
     assert_eq!(
-        InstallKind::Deb.update_command(Some("solidcraft-linux-x86_64.deb")).as_deref(),
+        InstallKind::Deb { repo: false }.update_command(Some("solidcraft-linux-x86_64.deb")).as_deref(),
         Some("sudo apt install ./solidcraft-linux-x86_64.deb")
     );
+    // From the apt repository: apt updates it, and Download opens the release page.
+    let repo = InstallKind::Deb { repo: true };
+    assert_eq!(repo.update_command(Some("solidcraft-linux-x86_64.deb")).as_deref(), Some("sudo apt update && sudo apt upgrade"));
+    assert_eq!(r.download_url(&repo, "x86_64"), r.page);
     assert_eq!(InstallKind::WindowsMsi.update_command(None), None);
 }
 
 #[test]
 fn release_answers_are_checked() {
     let r = release();
-    assert_eq!((r.tag.as_str(), r.version(), r.assets.len()), ("v0.10.0", "0.10.0", 20));
+    assert_eq!((r.tag.as_str(), r.version(), r.assets.len()), ("v0.10.0", "0.10.0", 22));
     let bad = |v: Value| Release::parse(v.to_string().as_bytes()).is_err();
     assert!(bad(json!({"tag_name": "v0.11.0-rc.1", "prerelease": true})));
     assert!(bad(json!({"tag_name": "v0.11.0", "draft": true})));
@@ -718,6 +735,70 @@ fn closing_a_manual_check_does_not_reopen_it_when_an_update_arrives() {
     h.frames(2);
     assert!(!h.app.updater.open);
     assert!(offered(&h.app).is_some(), "the update remains available from the title bar");
+}
+
+/// #30323: the window rests in every state of the updater. A download's progress draws it once a
+/// second, not ten times: one frame of the software renderer can take every core of an old
+/// processor for most of a second.
+#[test]
+fn the_updater_lets_the_window_rest() {
+    let dir = scratch();
+    let dmg = dir.0.join("SolidCraft.dmg");
+    std::fs::write(&dmg, b"dmg").unwrap();
+    let mut h = windows_update_offer("- Faster rebuilds.\n");
+    let progress = Arc::new(install::Progress::default());
+    progress.total.store(141_000_704, std::sync::atomic::Ordering::Relaxed);
+    let (_job, rx) = std::sync::mpsc::channel();
+    let (_check, checked) = std::sync::mpsc::channel();
+    let mut report = Vec::new();
+    for page in ["home", "design"] {
+        h.app.home.open = page == "home";
+        if page == "design" {
+            h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        }
+        let restart = install::Outcome::Restart("solidcraft".into());
+        let installer = install::Outcome::Installer("msiexec".into(), Vec::new());
+        for (state, open, installed, status) in [
+            ("offered", false, None, Status::Idle),
+            ("offer", true, None, Status::Idle),
+            ("failed", true, Some(Err("offline".to_string())), Status::Idle),
+            ("restart", true, Some(Ok(restart)), Status::Idle),
+            ("installer", true, Some(Ok(installer)), Status::Idle),
+            ("disk image", true, Some(Ok(install::Outcome::DmgReady(dmg.clone()))), Status::Idle),
+            ("checking", true, None, Status::Checking),
+            ("check failed", true, None, Status::Failed("offline".into())),
+        ] {
+            h.app.updater.open = open;
+            h.app.updater.installed = installed;
+            h.app.updater.status = status;
+            h.frames_at_rest(30.0, 0.0);
+            report.push((page, state, h.frames_at_rest(10.0, 0.0)));
+        }
+        h.app.updater.status = Status::Idle;
+    }
+    h.app.updater.installed = None;
+    h.app.updater.rx = Some((checked, false));
+    h.app.updater.status = Status::Checking;
+    h.frames_at_rest(30.0, 0.0);
+    report.push(("design", "check running", h.frames_at_rest(10.0, 0.0)));
+    h.app.updater.rx = None;
+    h.app.updater.status = Status::Idle;
+    h.app.updater.job = Some((rx, progress.clone()));
+    h.app.updater.open = false;
+    h.frames_at_rest(30.0, 0.0);
+    report.push(("design", "downloading, window closed", h.frames_at_rest(10.0, 0.0)));
+    h.app.updater.open = true;
+    h.frames_at_rest(30.0, 0.0);
+    let downloading = h.frames_at_rest(10.0, 0.0);
+    println!("frames in 10 s at rest: {report:?}, downloading {downloading}");
+    for (page, state, drawn) in report {
+        assert!(drawn <= 4, "{page}, {state}: {drawn} frames in 10 s at rest");
+    }
+    assert!((8..=12).contains(&downloading), "downloading: {downloading} frames in 10 s");
+    // The progress still comes in by itself.
+    progress.done.store(74 << 20, std::sync::atomic::Ordering::Relaxed);
+    h.frames_at_rest(1.5, 0.0);
+    assert!(h.widget("Downloading and verifying… 74.0 of 134.5 MB").is_some());
 }
 
 #[test]
@@ -1765,4 +1846,293 @@ fn every_other_build_keeps_the_updater() {
     let ctx = h.ctx.clone();
     check_now(&mut h.app, &ctx);
     assert!(h.app.updater.open, "Check now shows the update window");
+}
+
+// ---- other SolidCraft programs at the hand-off (#33082, #30745, #22835) -----------------------
+
+fn process(pid: u32, parent: Option<u32>, exe: &str, args: &[&str], name: &str) -> solidcraft_io::processes::Process {
+    solidcraft_io::processes::Process {
+        pid,
+        parent,
+        exe: Some(PathBuf::from(exe)),
+        args: args.iter().map(std::ffi::OsString::from).collect(),
+        name: name.into(),
+    }
+}
+
+/// What a Windows machine with the reports' setup lists: this window (watched by its crash
+/// supervisor), two MCP servers that Claude started (launcher + app each), one from Codex, another
+/// window, and programs that are not ours or not from this installation.
+fn windows_machine() -> Vec<solidcraft_io::processes::Process> {
+    let app = r"C:\Program Files\SolidCraft\solidcraft.exe";
+    let cli = r"C:\Program Files\SolidCraft\solidcraft-cli.exe";
+    vec![
+        process(1, None, r"C:\Windows\explorer.exe", &["explorer.exe"], "explorer.exe"),
+        // This window and the supervisor that started it.
+        process(10, Some(1), app, &[app], "solidcraft.exe"),
+        process(11, Some(10), app, &[app], "solidcraft.exe"),
+        process(12, Some(11), app, &[app, "--gpu-probe", "dx12"], "solidcraft.exe"),
+        // Claude's two servers and Codex's one.
+        process(20, Some(1), r"C:\Users\u\AppData\Local\AnthropicClaude\claude.exe", &["claude.exe"], "claude.exe"),
+        process(21, Some(20), cli, &[cli, "mcp"], "solidcraft-cli.exe"),
+        process(22, Some(21), app, &[app, "--cli", "mcp"], "solidcraft.exe"),
+        process(23, Some(20), cli, &[cli, "mcp"], "solidcraft-cli.exe"),
+        process(24, Some(23), app, &[app, "--cli", "mcp"], "solidcraft.exe"),
+        process(30, Some(1), r"C:\Users\u\AppData\Local\codex\codex.exe", &["codex.exe"], "codex.exe"),
+        process(31, Some(30), cli, &[cli, "mcp"], "solidcraft-cli.exe"),
+        process(32, Some(31), app, &[app, "--cli", "mcp"], "solidcraft.exe"),
+        // Another window, with its supervisor.
+        process(40, Some(1), app, &[app, "--new-instance"], "solidcraft.exe"),
+        process(41, Some(40), app, &[app, "--new-instance"], "solidcraft.exe"),
+        // Not ours: another program with a similar name, and a SolidCraft from another folder.
+        process(50, Some(1), r"C:\Program Files\SolidCraftTools\solidcraft.exe", &["x", "--cli"], "solidcraft.exe"),
+        process(51, Some(1), r"D:\Portable\SolidCraft\solidcraft.exe", &["x", "--cli", "mcp"], "solidcraft.exe"),
+        process(52, Some(1), r"C:\Program Files\SolidCraft\uninstall-helper.exe", &["x"], "uninstall-helper.exe"),
+    ]
+}
+
+#[test]
+fn the_update_finds_the_mcp_servers_ai_apps_left_running_and_other_windows_but_not_itself() {
+    crate::i18n::install();
+    use others::Role::*;
+    let found = others::find(&windows_machine(), 11, Path::new(r"C:\Program Files\SolidCraft"));
+    let mut summary: Vec<_> = found.iter().map(|o| (o.pid, o.role, o.counted, o.launcher, o.started_by.as_deref())).collect();
+    summary.sort_by_key(|s| s.0);
+    assert_eq!(
+        summary,
+        vec![
+            (21, Background, true, true, Some("claude")),
+            (22, Background, false, false, None),
+            (23, Background, true, true, Some("claude")),
+            (24, Background, false, false, None),
+            (31, Background, true, true, Some("codex")),
+            (32, Background, false, false, None),
+            (40, Window, false, false, None),
+            (41, Window, true, false, None),
+        ],
+        "this window (11), its supervisor (10) and its graphics test (12) are never counted"
+    );
+    assert_eq!(others::describe(&found), "3 MCP servers (started by claude, codex), 1 SolidCraft window");
+}
+
+#[test]
+fn a_macos_bundle_counts_the_cli_the_app_runs_as_an_mcp_server() {
+    crate::i18n::install();
+    // On macOS the launcher replaces itself with the app (`SolidCraft --cli mcp`), so Activity
+    // Monitor shows it as SolidCraft (#22835).
+    let app = "/Applications/SolidCraft.app/Contents/MacOS/SolidCraft";
+    let list = vec![
+        process(5, Some(1), app, &[app], "SolidCraft"),
+        process(6, Some(5), app, &[app, "--crash-watch"], "SolidCraft"),
+        process(7, Some(1), "/usr/local/bin/claude", &["claude"], "claude"),
+        process(8, Some(7), app, &["/usr/local/bin/solidcraft-cli", "--cli", "mcp"], "SolidCraft"),
+        process(9, Some(1), "/Applications/SolidCraft Old.app/Contents/MacOS/SolidCraft", &["x", "--cli", "mcp"], "SolidCraft"),
+    ];
+    let found = others::find(&list, 5, Path::new("/Applications/SolidCraft.app"));
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!((found[0].pid, found[0].role, found[0].counted), (8, others::Role::Background, true));
+    assert_eq!(others::describe(&found), "1 MCP server (started by claude)");
+    assert_eq!(others::installation(&install::Method::Dmg, Path::new(app)), Some(PathBuf::from("/Applications/SolidCraft.app")));
+    assert_eq!(others::installation(&install::Method::AppImage("/x.AppImage".into()), Path::new("/tmp/.mount_x/usr/bin/solidcraft")), None);
+}
+
+/// A fake system for [`others::close`]: who was asked, who was ended, who still runs.
+struct FakeSystem {
+    running: std::cell::RefCell<Vec<u32>>,
+    log: std::cell::RefCell<Vec<String>>,
+    /// Programs that end when asked; the others ignore it (an old CLI, a window that keeps a prompt).
+    answers: Vec<u32>,
+    /// Programs that can't be asked at all.
+    unaskable: Vec<u32>,
+}
+
+impl FakeSystem {
+    fn close(&self, others: &[others::Other], windows: bool) -> Vec<u32> {
+        self.close_asking(others, windows, true)
+    }
+
+    fn close_asking(&self, others: &[others::Other], windows: bool, ask_windows: bool) -> Vec<u32> {
+        let ask = |pid: u32| {
+            self.log.borrow_mut().push(format!("ask {pid}"));
+            if self.unaskable.contains(&pid) {
+                return false;
+            }
+            if self.answers.contains(&pid) {
+                self.running.borrow_mut().retain(|p| *p != pid);
+            }
+            true
+        };
+        let end = |pid: u32| {
+            self.log.borrow_mut().push(format!("end {pid}"));
+            self.running.borrow_mut().retain(|p| *p != pid);
+            true
+        };
+        let running = |pid: u32| self.running.borrow().contains(&pid);
+        // Waiting takes no time: the fake clock jumps past every grace period.
+        let sleep = |_: std::time::Duration| {};
+        let how = others::Ending { ask: &ask, end: &end, running: &running, sleep: &sleep };
+        let left = others::close_asking(others, windows, ask_windows, &how);
+        left.iter().map(|o| o.pid).collect()
+    }
+}
+
+#[test]
+fn mcp_servers_are_asked_to_close_then_ended_but_a_window_is_never_ended() {
+    let found = others::find(&windows_machine(), 11, Path::new(r"C:\Program Files\SolidCraft"));
+    let all: Vec<u32> = found.iter().map(|o| o.pid).collect();
+    // Claude's servers answer the request; Codex's (an older CLI) can't be asked. The other
+    // window keeps a save prompt open.
+    let fake = FakeSystem { running: std::cell::RefCell::new(all.clone()), log: Default::default(), answers: vec![22, 24], unaskable: vec![32] };
+    // The launchers end with their apps; here they don't, so they are ended after the grace.
+    let left = fake.close(&found, false);
+    assert_eq!(left, vec![40, 41], "only the window stays: the user decides about it");
+    let log = fake.log.borrow().clone();
+    assert!(log.contains(&"ask 22".into()) && log.contains(&"ask 24".into()) && log.contains(&"ask 32".into()));
+    assert!(log.contains(&"end 32".into()), "a server that can't be asked is ended: {log:?}");
+    if cfg!(windows) {
+        assert!(!log.iter().any(|l| l == "ask 21" || l == "ask 23" || l == "ask 31"), "launchers have nothing to ask: {log:?}");
+    }
+    assert!(!log.iter().any(|l| l.ends_with(" 40") || l.ends_with(" 41")), "windows are not touched before the user says so: {log:?}");
+
+    // Close them and update, where windows are asked (Windows: the close button's request): the
+    // window is asked, never ended; it keeps its prompt open.
+    fake.log.borrow_mut().clear();
+    let left = fake.close(&found, true);
+    assert_eq!(left, vec![40, 41]);
+    let log = fake.log.borrow().clone();
+    assert!(log.contains(&"ask 41".into()), "{log:?}");
+    assert!(!log.contains(&"ask 40".into()), "the window is asked, not the copy that watches it: {log:?}");
+    assert!(!log.iter().any(|l| l.starts_with("end 4")), "a window is never ended: {log:?}");
+}
+
+/// On macOS and Linux a window answers SIGTERM by quitting without asking about unsaved designs
+/// (system_quit.rs), so the update never signals one: with the windows included it ends the MCP
+/// servers as always, sends nothing to the window, and waits for the user to close it. A window
+/// closed within the wait lets the update go on; one still open is what is left.
+#[test]
+fn on_unix_a_window_is_never_signalled_and_the_update_waits_for_the_user_to_close_it() {
+    assert_eq!(others::ASKS_WINDOWS, !cfg!(unix));
+    let found = others::find(&windows_machine(), 11, Path::new(r"C:\Program Files\SolidCraft"));
+    let all: Vec<u32> = found.iter().map(|o| o.pid).collect();
+    let fake = FakeSystem { running: std::cell::RefCell::new(all.clone()), log: Default::default(), answers: vec![22, 24], unaskable: vec![32] };
+    let left = fake.close_asking(&found, true, false);
+    assert_eq!(left, vec![40, 41], "the window stays until the user closes it");
+    let log = fake.log.borrow().clone();
+    assert!(!log.iter().any(|l| l.ends_with(" 40") || l.ends_with(" 41")), "a window is never signalled: {log:?}");
+    assert!(log.contains(&"ask 22".into()) && log.contains(&"end 32".into()), "the MCP servers are still closed: {log:?}");
+
+    // The user closes the window while the update waits: nothing is left, and still nothing was
+    // sent to it.
+    let user = FakeSystem { running: std::cell::RefCell::new(all), log: Default::default(), answers: vec![22, 24], unaskable: vec![32] };
+    let waited = std::cell::Cell::new(0u32);
+    let ask = |pid: u32| {
+        user.log.borrow_mut().push(format!("ask {pid}"));
+        if user.answers.contains(&pid) {
+            user.running.borrow_mut().retain(|p| *p != pid);
+        }
+        !user.unaskable.contains(&pid)
+    };
+    let end = |pid: u32| {
+        user.log.borrow_mut().push(format!("end {pid}"));
+        user.running.borrow_mut().retain(|p| *p != pid);
+        true
+    };
+    let running = |pid: u32| user.running.borrow().contains(&pid);
+    // Ten seconds into the wait, the user closes the window (and the copy that watches it).
+    let sleep = |step: std::time::Duration| {
+        waited.set(waited.get() + u32::try_from(step.as_millis()).unwrap_or(u32::MAX));
+        if waited.get() >= 10_000 {
+            user.running.borrow_mut().retain(|p| *p != 40 && *p != 41);
+        }
+    };
+    let how = others::Ending { ask: &ask, end: &end, running: &running, sleep: &sleep };
+    assert!(others::close_asking(&found, true, false, &how).is_empty());
+    let log = user.log.borrow().clone();
+    assert!(!log.iter().any(|l| l.ends_with(" 40") || l.ends_with(" 41")), "{log:?}");
+}
+
+/// Real programs that look like SolidCraft's: copies of `sleep` named `solidcraft-cli` (a CLI,
+/// as an MCP client starts it) and `solidcraft` (a window), in a folder that stands for the
+/// installation. The update finds both, closes the CLI and leaves the window running.
+#[cfg(unix)]
+#[test]
+fn a_running_mcp_server_holding_the_installation_is_closed_and_a_window_is_left_alone() {
+    let install = scratch();
+    let sleep = ["/bin/sleep", "/usr/bin/sleep"].into_iter().find(|p| Path::new(p).exists()).unwrap();
+    for name in ["solidcraft-cli", "solidcraft"] {
+        std::fs::copy(sleep, install.0.join(name)).unwrap();
+    }
+    struct Kill(std::process::Child);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut server = Kill(std::process::Command::new(install.0.join("solidcraft-cli")).arg("600").spawn().unwrap());
+    let window = Kill(std::process::Command::new(install.0.join("solidcraft")).arg("601").spawn().unwrap());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let found = loop {
+        let found = others::find(&solidcraft_io::processes::list(), std::process::id(), &install.0);
+        if found.len() >= 2 || std::time::Instant::now() > deadline {
+            break found;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let role = |pid: u32| found.iter().find(|o| o.pid == pid).map(|o| o.role);
+    assert_eq!(role(server.0.id()), Some(others::Role::Background), "{found:?}");
+    assert_eq!(role(window.0.id()), Some(others::Role::Window), "{found:?}");
+    let left = others::close(&found, false, &others::system());
+    assert_eq!(left.iter().map(|o| o.pid).collect::<Vec<_>>(), vec![window.0.id()]);
+    let status = server.0.wait().unwrap();
+    use std::os::unix::process::ExitStatusExt as _;
+    assert_eq!(status.signal(), Some(15), "asked with SIGTERM, not killed: {status:?}");
+}
+
+/// The Update window names what still runs, and Close them and update goes on with the update.
+#[test]
+fn a_blocked_update_names_what_runs_and_close_them_and_update_goes_on() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.preferences.check_updates = false;
+    h.app.updater.started = true;
+    h.app.updater.managed = Some(None);
+    h.app.updater.release = Some(release());
+    h.app.updater.open = true;
+    let installer = (PathBuf::from("msiexec"), vec!["/i".to_string()]);
+    h.app.updater.installed = Some(Ok(install::Outcome::Installer(installer.0.clone(), installer.1.clone())));
+    h.app.updater.pending = Some(installer.clone());
+    h.app.updater.blocked = others::find(&windows_machine(), 11, Path::new(r"C:\Program Files\SolidCraft"))
+        .into_iter()
+        .filter(|o| o.role == others::Role::Window)
+        .collect();
+    h.frames(3);
+    assert!(h.app.updater.launch.is_none() && !h.app.quit_requested, "a blocked update does not quit");
+    // Where windows are asked (Windows), the button asks them; on macOS and Linux the user
+    // closes them, and the button waits for that.
+    let (message, label) = if others::ASKS_WINDOWS {
+        (
+            "Still running from this installation: 1 SolidCraft window. The update can't replace SolidCraft while they run. Close them and update asks them to close; a SolidCraft window asks about unsaved designs first.",
+            "Close them and update",
+        )
+    } else {
+        (
+            "Still running from this installation: 1 SolidCraft window. The update can't replace SolidCraft while they run. Close those SolidCraft windows yourself, so each can ask about its unsaved designs; Update when they're closed ends the MCP servers and waits up to a minute for the windows.",
+            "Update when they're closed",
+        )
+    };
+    assert!(h.widget(message).is_some(), "{message}");
+    let button = h.widget(label).unwrap();
+    h.call("ui.click", json!({"x":button[0],"y":button[1]}));
+    // The test program is no installer-replaced installation (see others::installation), so the
+    // hand-off goes on without waiting; a frame or two at most.
+    for _ in 0..50 {
+        if h.app.updater.launch.is_some() {
+            break;
+        }
+        h.frames(1);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(h.app.updater.blocked.is_empty());
+    assert_eq!(take_launch(&mut h.app), Some(installer));
+    assert!(h.app.quit_requested);
 }

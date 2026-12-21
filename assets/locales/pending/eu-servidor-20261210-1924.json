@@ -1,0 +1,27 @@
+{
+  "eu": {
+    "FINISH ASSEMBLE": "AMAITU MUNTAKETA",
+    "dialog.custom_axis_help": "Ardatz pertsonalizatua\nEgin klik ordezko ardatz bat hautatzeko",
+    "dialog.custom_axis_help_at": "Ardatz pertsonalizatua\n{point} puntuko ertza edo aurpegia\nEgin klik ordezko ardatz bat hautatzeko",
+    "dialog.custom_axis_help_line": "Ardatz pertsonalizatua\nJatorria: {origin}\nNorabidea: {direction}\nEgin klik ordezko ardatz bat hautatzeko",
+    "drawing_export.batch_cancelled": "Esportazioa bertan behera utzi da. Idatzitako fitxategiak: {done}/{total}.",
+    "drawing_export.batch_changed": "Marrazkia edo hautatutako orriak aldatu dira. Ireki berriro Esportatu marrazkia.",
+    "drawing_export.batch_exists": "Helburua badago lehendik. Aukeratu beste karpeta bat edo mugitu lehendik dagoen fitxategia.",
+    "drawing_export.batch_failed": "Idatzitako fitxategiak: {done}/{total}. Ezin izan da {path} idatzi. {reason}",
+    "drawing_export.batch_outside": "{status} Orritik kanpoko objektuak: {count}.",
+    "drawing_export.batch_preparing": "Orrien esportazioa prestatzen",
+    "drawing_export.batch_progress": "Orria esportatzen: {sheet}/{total}",
+    "drawing_export.batch_requires_folder": "Hautatutako orriak esportatzeko helburu-karpeta bat behar da.",
+    "help.solid.wedge": "Ziri bat sortzen du kutxa baten neurritik eta Y norabideko aurpegiaren X eta Z hedaduretatik, izkinako puntu batetik abiatuta. Erabili arrapaletarako, bloke zorroztuetarako eta prisma triangeluarretarako, aurretik bozetorik marraztu gabe.",
+    "thread.series.camera_filter": "Kamera-iragazkia (ISO 1948)",
+    "ui.drawing_balloon.reset_arrow_tip": "Berrezarri geziaren punta",
+    "ui.drawing_export.selected_note": "Hautatutako orri bakoitza fitxategi bereizi gisa idazten da helburu-karpetan.",
+    "ui.drawing_export.selected_sheets": "Hautatutako orriak",
+    "ui.wedge_title": "ZIRIA",
+    "ui.wedge_top_face": "Goiko aurpegia",
+    "ui.wedge_top_x_max": "Goiko X max.",
+    "ui.wedge_top_x_min": "Goiko X min.",
+    "ui.wedge_top_z_max": "Goiko Z max.",
+    "ui.wedge_top_z_min": "Goiko Z min."
+  }
+}

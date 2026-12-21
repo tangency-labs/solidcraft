@@ -1,6 +1,7 @@
 //! Explicit assembly Move: only the selected part's allowed joint axes are shown. Distances
 //! and angles are relative to the current drag, and each drag is one cancellable undo step.
-use solidcore_record::Vec3;
+use cad_geom::det::DetMath;
+use cad_values::Vec3;
 use solidcraft_engine::geom::prelude::*;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -58,7 +59,10 @@ enum Frames {
     /// release applies the last value as one `joint.drive`.
     Shown(Box<Shown>),
     /// Each frame runs `joint.drive` directly on the live design (e.g. with contact sets on).
-    Applied { step: Option<Arc<Document>>, checkpoint: Option<u64> },
+    /// `step`: the drag's undo step once a frame put it on top of the history, as the history's
+    /// length then and the design the step goes back to. The length tells it from an earlier step
+    /// that goes back to the same design: hiding or showing something leaves the design as it was.
+    Applied { step: Option<(usize, Arc<Document>)>, checkpoint: Option<u64> },
 }
 
 #[derive(Clone, Debug)]
@@ -375,7 +379,7 @@ fn arc(proj: &Proj, a: &joints::MotionAxis, radius: f64, start: f64, sweep: f64)
     (0..=72)
         .filter_map(|i| {
             let th = (start + f64::from(i) * sweep / 72.0).to_radians();
-            proj.to_screen(a.origin + (u * th.cos() + v * th.sin()) * radius)
+            proj.to_screen(a.origin + (u * th.det_cos() + v * th.det_sin()) * radius)
         })
         .collect()
 }
@@ -492,7 +496,7 @@ fn polar(proj: &Proj, p: Pos2, a: &joints::MotionAxis) -> Option<(f64, f64)> {
     if q.len() < mm_per_px(proj, a.origin)? * 6.0 {
         return None;
     }
-    Some((q.dot(v).atan2(q.dot(u)), q.len()))
+    Some((q.dot(v).det_atan2(q.dot(u)), q.len()))
 }
 
 /// Starts a drag when `p` is on a handle: keeps the joint's value, where the part stands and
@@ -577,7 +581,9 @@ pub(crate) fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
             app.viewport.joint_handles = Some(mode);
             return;
         }
-        Frames::Applied { step, .. } if step.as_ref().is_some_and(|doc| !app.session.undo.last().is_some_and(|s| Arc::ptr_eq(&s.doc, doc))) => {
+        Frames::Applied { step: Some((len, doc)), .. }
+            if !(app.session.undo.len() == *len && app.session.undo.last().is_some_and(|s| Arc::ptr_eq(&s.doc, doc))) =>
+        {
             mode.drag = Some(d);
             app.viewport.joint_handles = Some(mode);
             end_drag(app);
@@ -641,7 +647,8 @@ pub(crate) fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
                             }
                             app.session.undo.push(own_step);
                         } else if pushed {
-                            *step = app.session.undo.last().map(|s| s.doc.clone());
+                            let undo = &app.session.undo;
+                            *step = undo.last().map(|s| (undo.len(), s.doc.clone()));
                         }
                         if let Ok(reply) = reply
                             && let Some(why) = crate::dialogs_assembly::drive_stop(&reply)
@@ -662,7 +669,7 @@ pub(crate) fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
                 let delta = mat_mul(&now, &inv);
                 let (u, v) = basis(d.axis.axis).unwrap_or((Vec3::X, Vec3::Y));
                 let turn = solidcraft_engine::doc::apply_vector(&delta, u);
-                d.actual += turn.dot(v).atan2(turn.dot(u));
+                d.actual += turn.dot(v).det_atan2(turn.dot(u));
             }
         } else {
             d.actual = (apply_point(&now, Vec3::ZERO) - apply_point(&d.world, Vec3::ZERO)).dot(d.axis.axis);
@@ -825,6 +832,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painte
 mod tests {
     use super::*;
     use crate::{scenario::Harness, test_support::play};
+    use cad_geom::det::DetMath;
 
     fn assembly(kind: &str, axis: Vec3, reverse: bool) -> (Harness, u64) {
         let mut h = Harness::new();
@@ -863,7 +871,7 @@ mod tests {
     }
     fn angle_point(h: &Harness, axis: &joints::MotionAxis, rad: f64, deg: f64) -> Pos2 {
         let (u, v) = basis(axis.axis).unwrap();
-        projection(h).to_screen(axis.origin + (u * deg.to_radians().cos() + v * deg.to_radians().sin()) * rad).unwrap()
+        projection(h).to_screen(axis.origin + (u * deg.to_radians().det_cos() + v * deg.to_radians().det_sin()) * rad).unwrap()
     }
     fn drag_data(h: &Harness) -> &Drag {
         h.app.viewport.joint_handles.as_ref().unwrap().drag.as_ref().unwrap()
@@ -893,7 +901,7 @@ mod tests {
         let (mut h, _) = assembly("revolute", Vec3::Z, false);
         assert!(!visible(&h.app));
         assert!(
-            crate::workspace::layout("ASSEMBLE", "POSITION", &solidcraft_engine::command_specs())
+            crate::workspace::layout("ASSEMBLE", "POSITION", &solidcraft_engine_app::command_specs())
                 .unwrap()
                 .0
                 .iter()
@@ -1367,6 +1375,54 @@ mod tests {
         assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step for the whole handle drag");
     }
 
+    /// Undo during a handle drag whose frames run on the design (contact sets on) takes the drag
+    /// back and ends it, and the edit before the drag keeps its own undo step. That edit is a new
+    /// parameter, or hiding the joint, which leaves the design as it was: its undo step goes back
+    /// to the same design as the drag's, and used to pass for the drag's own, so the drag went on
+    /// inside it and one more undo took back both.
+    #[test]
+    fn undo_during_a_handle_drag_on_the_design_leaves_the_edit_before_it_alone() {
+        for hide in [false, true] {
+            let (mut h, joint) = assembly("slider", Vec3::X, false);
+            h.app.run("contact.enable_sets", json!({"enabled":true})).unwrap();
+            let (design, shown_before) = (h.app.session.doc.clone(), h.app.session.visibility.clone());
+            if hide {
+                h.app.run("browser.visibility", json!({"items":["Guide"],"visible":false})).unwrap();
+                assert!(Arc::ptr_eq(&design, &h.app.session.doc), "hiding leaves the design as it was");
+                assert_ne!(h.app.session.visibility, shown_before, "the joint is hidden");
+            } else {
+                h.app.run("parameters.add", json!({"name":"width","expression":"10 mm"})).unwrap();
+            }
+            h.app.start("occurrence.move");
+            h.frames(3);
+            let a = h.app.viewport.joint_handles.as_ref().unwrap().axes[0].clone();
+            let proj = projection(&h);
+            let r = radius(&proj, &a).unwrap();
+            let start = a.origin + a.axis * r * 0.7;
+            let (from, to, halfway) =
+                (proj.to_screen(start).unwrap(), proj.to_screen(start + a.axis * 10.).unwrap(), proj.to_screen(start + a.axis * 5.).unwrap());
+            let value = |h: &Harness| joints::joint_values(&h.app.session.doc.assembly).get(&joint).and_then(|q| q.first()).copied();
+            let (before, undo, at_rest) = (h.app.session.doc.clone(), h.app.session.undo.len(), value(&h));
+            pointer(&mut h, from, true);
+            move_to(&mut h, to);
+            assert!(active(&h.app) && began_on(&h.app).is_none(), "the drag's frames run on the design ({hide})");
+            assert!(!Arc::ptr_eq(&h.app.session.doc, &before), "a frame moved the part ({hide})");
+            assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step for the drag ({hide})");
+            h.app.run("edit.undo", json!({})).unwrap();
+            assert!(Arc::ptr_eq(&h.app.session.doc, &before), "the undo took the drag back ({hide})");
+            move_to(&mut h, halfway);
+            pointer(&mut h, halfway, false);
+            assert_eq!(h.app.session.undo.len(), undo, "no undo step was added after the undo ({hide})");
+            assert_eq!(value(&h), at_rest, "nothing moved the part after the undo ({hide})");
+            assert!(Arc::ptr_eq(&h.app.session.doc, &before), "nor changed the design ({hide})");
+            assert!(!active(&h.app), "the undo ended the drag ({hide})");
+            h.app.run("edit.undo", json!({})).unwrap();
+            assert!(!h.app.session.doc.params.iter().any(|p| p.name == "width"), "the next undo takes back that edit ({hide})");
+            assert_eq!(h.app.session.visibility, shown_before, "the next undo takes back that edit ({hide})");
+            assert_eq!(value(&h), at_rest, "and only that edit ({hide})");
+        }
+    }
+
     /// Two flexible occurrences of one hinge design, both held still: `hinge:1` where its design
     /// has it and `hinge:2` 100 mm along Y. In the design an arm, the box (0, 8, 5)..(30, 12, 9),
     /// turns on a base about Z through (0, 10). Returns the two occurrences, the arm's own
@@ -1377,11 +1433,11 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         let (base_file, arm_file, hinge_file) = (folder.join("base.sc"), folder.join("arm.sc"), folder.join("hinge.sc"));
         for (file, size, body) in [(&base_file, [40, 20, 5], "Base"), (&arm_file, [30, 4, 4], "Arm")] {
-            let mut part = solidcraft_engine::Session::default();
+            let mut part = solidcraft_engine_app::session();
             part.execute("solid.box", &json!({"length": size[0], "width": size[1], "height": size[2], "body_name": body})).unwrap();
             part.execute("file.save", &json!({"path": file})).unwrap();
         }
-        let mut design = solidcraft_engine::Session::default();
+        let mut design = solidcraft_engine_app::session();
         design.execute("component.insert_design", &json!({"path": base_file})).unwrap();
         design.execute("component.insert_design", &json!({"path": arm_file, "translate": [0, 8, 5]})).unwrap();
         let origin = |part: &str| json!({"occurrence": part, "point": [0, 10, 7], "z": [0, 0, 1]});

@@ -1,6 +1,7 @@
 //! Facets, adjacency and curvature of a triangle soup (js/meshCore.js, js/bodies.js pairEdges, js/curvature.js).
 
 use super::geom::*;
+use cad_geom::det::DetMath;
 use std::collections::HashMap;
 
 /// One edge to a neighbouring facet and the dihedral angle across it, in degrees.
@@ -216,7 +217,7 @@ fn build_adjacency(mesh: &Mesh) -> Vec<Vec<Edge>> {
             }
             let b = b as usize;
             let d = dot(mesh.normals[a], mesh.normals[b]).clamp(-1.0, 1.0);
-            let angle = d.acos().to_degrees();
+            let angle = d.det_acos().to_degrees();
             adjacency[a].push(Edge { neighbor: b, angle });
             adjacency[b].push(Edge { neighbor: a, angle });
         }
@@ -271,7 +272,7 @@ pub fn pair_edges(idx: &[u32], v: &[V3]) -> Vec<i64> {
                 let u = idx[t * 3 + k] as usize;
                 let w = idx[t * 3 + (k + 2) % 3] as usize;
                 let r = sub(v[w], v[ea]);
-                let angle = dot(r, b2).atan2(dot(r, b1));
+                let angle = dot(r, b2).det_atan2(dot(r, b1));
                 let forward = if u == ea { 1 } else { -1 };
                 (angle, forward, t, corner)
             })
