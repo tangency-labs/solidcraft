@@ -3162,16 +3162,27 @@ fn a_project_finds_its_board_through_a_link() {
 // Inline stackups reproduce the CC0 export measurements, in mm, without board files.
 fn exact_stack_board(rows: &[(&str, f64)], general: f64) -> String {
     let layers = rows.iter().map(|(name, t)| format!("(layer \"{name}\" (thickness {t}))")).collect::<String>();
-    let tracks = rows.iter().filter(|(name, _)| name.ends_with(".Cu")).map(|(name, _)| {
-        format!("(segment (start 2 2) (end 8 2) (width 0.3) (layer \"{name}\"))")
-    }).collect::<String>();
-    format!("(kicad_pcb (version 20240108) (general (thickness {general})) (setup (stackup {layers}))
-        (gr_rect (start 0 0) (end 10 10) (layer \"Edge.Cuts\") (width 0.05)) {tracks})")
+    let tracks = rows
+        .iter()
+        .filter(|(name, _)| name.ends_with(".Cu"))
+        .map(|(name, _)| format!("(segment (start 2 2) (end 8 2) (width 0.3) (layer \"{name}\"))"))
+        .collect::<String>();
+    format!(
+        "(kicad_pcb (version 20240108) (general (thickness {general})) (setup (stackup {layers}))
+        (gr_rect (start 0 0) (end 10 10) (layer \"Edge.Cuts\") (width 0.05)) {tracks})"
+    )
 }
 
 fn exact_stack_meshes(source: &str, exact: bool, thickness: Option<f64>) -> (Vec<solidcraft_doc::MeshData>, Vec<String>) {
-    let options = KicadOptions { stackup_exact: exact, thickness, copper: KicadCopper::Mesh,
-        representation: KicadRepresentation::Mesh, components: false, silkscreen: false, ..Default::default() };
+    let options = KicadOptions {
+        stackup_exact: exact,
+        thickness,
+        copper: KicadCopper::Mesh,
+        representation: KicadRepresentation::Mesh,
+        components: false,
+        silkscreen: false,
+        ..Default::default()
+    };
     let imported = read_kicad(source.as_bytes(), "stack.kicad_pcb", &options, &mut |_| Err("unused".into())).unwrap();
     let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = imported.feature.kind else { panic!("mesh import") };
     (meshes, imported.feature.warnings)
@@ -3182,8 +3193,8 @@ fn assert_stack_band(meshes: &[solidcraft_doc::MeshData], name: &str, expected: 
     assert!((got.0 - expected.0).abs() <= 0.001 && (got.1 - expected.1).abs() <= 0.001, "{name}: {got:?}, expected {expected:?}");
 }
 
-const EXACT_FOUR: &[(&str, f64)] = &[("F.Cu", 0.035), ("dielectric 1", 0.15), ("In1.Cu", 0.035),
-    ("dielectric 2", 1.0), ("In2.Cu", 0.0175), ("dielectric 3", 0.25), ("B.Cu", 0.035)];
+const EXACT_FOUR: &[(&str, f64)] =
+    &[("F.Cu", 0.035), ("dielectric 1", 0.15), ("In1.Cu", 0.035), ("dielectric 2", 1.0), ("In2.Cu", 0.0175), ("dielectric 3", 0.25), ("B.Cu", 0.035)];
 
 #[test]
 fn exact_stackup_substrate_and_outer_foil_follow_measured_dimensions() {
@@ -3206,9 +3217,19 @@ fn exact_stackup_substrate_and_outer_foil_follow_measured_dimensions() {
 
 #[test]
 fn exact_stackup_inner_bottoms_are_absolute_measured_bands() {
-    let six = &[("F.Cu", 0.035), ("dielectric 1", 0.1), ("In1.Cu", 0.0175),
-        ("dielectric 2", 0.3), ("In2.Cu", 0.035), ("dielectric 3", 0.15), ("In3.Cu", 0.035),
-        ("dielectric 4", 0.5), ("In4.Cu", 0.0175), ("dielectric 5", 0.12), ("B.Cu", 0.035)];
+    let six = &[
+        ("F.Cu", 0.035),
+        ("dielectric 1", 0.1),
+        ("In1.Cu", 0.0175),
+        ("dielectric 2", 0.3),
+        ("In2.Cu", 0.035),
+        ("dielectric 3", 0.15),
+        ("In3.Cu", 0.035),
+        ("dielectric 4", 0.5),
+        ("In4.Cu", 0.0175),
+        ("dielectric 5", 0.12),
+        ("B.Cu", 0.035),
+    ];
     for (rows, general, d, bands) in [
         (EXACT_FOUR, 1.5425, 1.4525, vec![(1, 1.2675, 1.3025), (2, 0.25, 0.2675)]),
         (&six[..], 1.365, 1.275, vec![(1, 1.1575, 1.175), (2, 0.8225, 0.8575), (3, 0.6375, 0.6725), (4, 0.12, 0.1375)]),
@@ -3219,7 +3240,9 @@ fn exact_stackup_inner_bottoms_are_absolute_measured_bands() {
         assert!((z_range(&meshes[0]).1 - d).abs() < 0.001);
         assert_stack_band(&meshes, "Copper F.Cu", (d, d + 0.035));
         assert_stack_band(&meshes, "Copper B.Cu", (-0.035, 0.0));
-        for (n, lo, hi) in bands { assert_stack_band(&meshes, &format!("Copper In{n}.Cu"), (lo, hi)); }
+        for (n, lo, hi) in bands {
+            assert_stack_band(&meshes, &format!("Copper In{n}.Cu"), (lo, hi));
+        }
     }
 }
 
@@ -3245,9 +3268,11 @@ fn exact_stackup_invalid_input_falls_back_once_with_a_reason() {
 
 #[test]
 fn exact_stackup_caps_individual_values_and_the_total() {
-    for rows in [vec![("F.Cu", 0.035), ("dielectric 1", 2000.0), ("B.Cu", 0.035)],
+    for rows in [
+        vec![("F.Cu", 0.035), ("dielectric 1", 2000.0), ("B.Cu", 0.035)],
         vec![("F.Cu", 0.035), ("dielectric 1", 600.0), ("dielectric 2", 600.0), ("B.Cu", 0.035)],
-        vec![("F.Cu", 0.035), ("dielectric 1", f64::INFINITY), ("B.Cu", 0.035)]] {
+        vec![("F.Cu", 0.035), ("dielectric 1", f64::INFINITY), ("B.Cu", 0.035)],
+    ] {
         let source = exact_stack_board(&rows, 1.6);
         let board = parse_kicad_board_with(source.as_bytes(), "b.kicad_pcb", KicadOptions { stackup_exact: true, ..Default::default() }).unwrap();
         assert_eq!(board.thickness, 1.6);

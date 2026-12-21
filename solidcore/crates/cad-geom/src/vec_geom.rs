@@ -775,7 +775,10 @@ pub fn stacked_bands(thicknesses: &[f64], limit: f64) -> Option<Vec<(f64, f64)>>
 mod stacked_band_tests {
     #[test]
     fn bands_accumulate_and_refuse_invalid_dimensions() {
-        assert_eq!(super::stacked_bands(&[0.25, 0.0175, 1.0], 2.0), Some(vec![(0.0, 0.25), (0.25, 0.2675), (0.2675, 1.2675)]));
+        assert_eq!(
+            super::stacked_bands(&[0.25, 0.0175, 1.0], 2.0),
+            Some(vec![(0.0, 0.25), (0.25, 0.2675), (0.2675, 1.2675)])
+        );
         for values in [&[1.0, 2.0][..], &[-1.0], &[f64::NAN], &[f64::INFINITY]] {
             assert!(super::stacked_bands(values, 2.0).is_none());
         }

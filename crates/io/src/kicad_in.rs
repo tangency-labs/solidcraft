@@ -866,14 +866,18 @@ fn exact_stackup(root: &Expr<'_>, board: &KicadBoard) -> std::result::Result<(f6
         let name = name(row).ok_or("unnamed layer")?;
         let t = field(row, "thickness").ok_or("layer missing thickness")?;
         let values = numbers_but(t, 1, "locked").map_err(|_| "unreadable layer thickness")?;
-        let [t] = values.as_slice() else { return Err("unreadable layer thickness"); };
+        let [t] = values.as_slice() else {
+            return Err("unreadable layer thickness");
+        };
         let t = *t;
         let copper = copper_layer(&name);
         if !t.is_finite() || t < 0.0 || t > BOARD_THICKNESS_MAX_MM || (copper.is_some() && !COPPER_THICKNESS_RANGE.contains(&t)) {
             return Err("layer thickness out of range");
         }
         if let Some(CopperLayer::Inner(n)) = copper {
-            if ids.contains(&Some(n)) { return Err("duplicate inner copper"); }
+            if ids.contains(&Some(n)) {
+                return Err("duplicate inner copper");
+            }
             ids.push(Some(n));
         } else if copper.is_some() || !name.starts_with("dielectric") {
             return Err("unsupported layer between outer copper");
@@ -885,9 +889,15 @@ fn exact_stackup(root: &Expr<'_>, board: &KicadBoard) -> std::result::Result<(f6
     let bands = cad_geom::vec_geom::stacked_bands(&dimensions, BOARD_THICKNESS_MAX_MM).ok_or("stackup sum out of range")?;
     let span = bands.last().map_or(0.0, |band| band.1);
     let bottoms: Vec<_> = ids.into_iter().zip(bands).filter_map(|(id, band)| id.map(|id| (id, band))).collect();
-    if span <= 0.0 { return Err("stackup sum is zero"); }
-    if span < BOARD_THICKNESS_MIN_MM { return Err("stackup sum out of range"); }
-    if board.inner_layers.iter().any(|(n, _)| !bottoms.iter().any(|(id, _)| id == n)) { return Err("missing inner copper"); }
+    if span <= 0.0 {
+        return Err("stackup sum is zero");
+    }
+    if span < BOARD_THICKNESS_MIN_MM {
+        return Err("stackup sum out of range");
+    }
+    if board.inner_layers.iter().any(|(n, _)| !bottoms.iter().any(|(id, _)| id == n)) {
+        return Err("missing inner copper");
+    }
     Ok((span, bottoms))
 }
 

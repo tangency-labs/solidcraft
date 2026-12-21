@@ -579,10 +579,14 @@ fn back_and_rotated_footprint_edge_arcs_keep_exact_wall_positions() {
 #[test]
 fn exact_stackup_option_survives_link_updates_and_old_records_default_off() {
     let path = board_file("stackup-link", 2.0);
-    let board = |d: f64| format!(r#"(kicad_pcb (general (thickness 2))
+    let board = |d: f64| {
+        format!(
+            r#"(kicad_pcb (general (thickness 2))
         (setup (stackup (layer F.Cu (thickness 0.035))
           (layer "dielectric 1" (thickness {d})) (layer B.Cu (thickness 0.035))))
-        (gr_rect (start 0 0) (end 10 10) (layer "Edge.Cuts")))"#);
+        (gr_rect (start 0 0) (end 10 10) (layer "Edge.Cuts")))"#
+        )
+    };
     std::fs::write(&path, board(1.11)).unwrap();
     let mut s = Session::default();
     run(&mut s, "doc.open", json!({"path": path.to_string_lossy(), "stackup": "exact", "components": false, "copper": "none", "silkscreen": false}));
