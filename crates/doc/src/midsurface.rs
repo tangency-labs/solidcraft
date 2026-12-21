@@ -1294,7 +1294,9 @@ fn free_pair(look: &Look, w: &OffsetWall) -> Result<FreeRead> {
     // The sheet is one face offset by half the wall, fitted within a quarter of the tolerance;
     // an analytic face's offset is analytic, exact, with no fit.
     // (`face_surface` gives a face's analytic surface, and nothing for any other)
-    let analytic = faces.iter().all(|f| face_surface(body, *f).is_some());
+    // A lemon (a turned barrel's side, #34092) is held as a spline and is fitted, as before it was
+    // read as a torus.
+    let analytic = faces.iter().all(|f| face_surface(body, *f).is_some_and(|s| !s.is_lemon()));
     let fit = if exact && analytic { 0.0 } else { free_fit(w.tolerance) };
     // Built only when the sheet, fit included, is proved within the tolerance itself.
     let deviation = relation.map(|(_, bound)| 0.5 * bound + fit).filter(|d| *d <= w.tolerance);
@@ -2381,11 +2383,11 @@ impl<'a> Airs<'a> {
     }
 }
 
-/// The kernel's exact ray from `o` along `d` to `reach` ([`Query::ray_known`]): the meetings
+/// The kernel's exact ray from `o` along `d` to `reach` ([`Query::ray_known_in_segment`]): the meetings
 /// with every face it meets exactly, nearest first, and the first face it could not test, if any.
 /// A face met is certain, whatever face was left untested (a torus whose box holds the start).
 fn ray_answered(q: &Query, o: Vec3, d: Vec3, accept: f64, reach: f64) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
-    q.ray_known(o, d, accept, reach)
+    q.ray_known_in_segment(o, d, accept, reach)
 }
 
 /// The pair of `a` (face `faces[0]`) and `b`, or `None` when they share no area. The sheet covers
