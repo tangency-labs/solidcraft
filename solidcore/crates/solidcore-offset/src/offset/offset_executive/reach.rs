@@ -2848,6 +2848,50 @@ fn quadric_net_piece(
     })
 }
 
+/// The reach across the edge `e` between two offset nets `a` and `b` moved by one distance
+/// `d` and tangent along it (#35649): `|d| / cos θ`, `θ` the tangency tolerance (`sine` its
+/// sine), or `None` where they are not so. Tangent faces (a loft's walls across a tangent seam
+/// of its profile) offset by one distance meet on the edge's offset, a double root of the
+/// section's equations at which no Krawczyk box is proved ([`net::section_nets_meet`]); the
+/// executive mates such an edge's offsets there and does not intersect them (a tangent
+/// sector), so the meeting is `|d|` from the edge point, and `|d| / cos θ` within the
+/// tolerance (the tangent planes' meeting, module docs). Tangency is taken at the ends of each
+/// of the edge's Bézier pieces ([`net::nets_tangent_at`]). Where the executive does intersect
+/// the edge after all, the extension is short of the meeting and the operation is refused:
+/// it builds nothing wrong.
+///
+/// # Errors
+///
+/// A cancel; those of the Bézier extraction.
+fn tangent_offsets(
+    b: &Brep,
+    e: crate::topology::EdgeId,
+    a: &net::Net,
+    c: &net::Net,
+    sine: f64,
+) -> Result<Option<f64>> {
+    let (Some(da), Some(dc)) = (a.offset_distance(), c.offset_distance()) else {
+        return Ok(None);
+    };
+    if da != dc || !da.is_finite() || !sine.is_finite() || sine >= 1.0 {
+        return Ok(None);
+    }
+    let Some(pieces) = edge_pieces(b, e)?.filter(|w| !w.is_empty()) else {
+        return Ok(None);
+    };
+    for piece in &pieces {
+        let Some(points) = euclidean(piece) else {
+            return Ok(None);
+        };
+        for (p, _) in [points.first(), points.last()].into_iter().flatten() {
+            if !net::nets_tangent_at(a, c, *p, sine)? {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(round_up(da.abs() / sqrt(1.0 - sine * sine))))
+}
+
 /// Two nets met in every normal section of an edge piece ([`net::section_nets_meet`]).
 fn nets_piece(
     over: (Dv, Dv),
@@ -4647,21 +4691,30 @@ pub fn local_extension_reach_across(
                     } else {
                         (nb, na)
                     };
-                    let guess = std::cell::Cell::new(None);
-                    let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
-                        nets_piece(over, mid, dt, first, second, &guess)
-                    };
-                    let pair =
-                        EdgeQuantity::Meeting(own_face.min(other_face), own_face.max(other_face));
-                    let mut surfaces = first.bits();
-                    surfaces.extend(second.bits());
-                    // a moved net's reach to within the move ([`Slack::Attained`])
-                    let slack = if net_moved {
-                        Slack::Attained
+                    // two offsets of nets tangent along the edge meet on its offset, where the
+                    // executive mates them (a tangent sector is not intersected): a double
+                    // root, which no box proves, at the offset distance (#35649)
+                    if let Some(d) = tangent_offsets(b, e, first, second, tangent_sine)? {
+                        (d, false, false)
                     } else {
-                        Slack::Tolerance
-                    };
-                    pieces_to(&piece, slack, bounds, pair, Some(surfaces.as_slice()))?
+                        let guess = std::cell::Cell::new(None);
+                        let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
+                            nets_piece(over, mid, dt, first, second, &guess)
+                        };
+                        let pair = EdgeQuantity::Meeting(
+                            own_face.min(other_face),
+                            own_face.max(other_face),
+                        );
+                        let mut surfaces = first.bits();
+                        surfaces.extend(second.bits());
+                        // a moved net's reach to within the move ([`Slack::Attained`])
+                        let slack = if net_moved {
+                            Slack::Attained
+                        } else {
+                            Slack::Tolerance
+                        };
+                        pieces_to(&piece, slack, bounds, pair, Some(surfaces.as_slice()))?
+                    }
                 }
                 (&Exact::Plane(plane), Exact::Net(n)) | (Exact::Net(n), &Exact::Plane(plane)) => {
                     let guess = std::cell::Cell::new(None);
@@ -5556,9 +5609,25 @@ fn corner(
                             .ok_or_else(refuse)?,
                     })
                 }
+                // a plane and two nets: where the three meet, proved by Krawczyk's test. Two
+                // nets tangent at the vertex (within the angle the kernel takes an edge as
+                // tangent at: a loft's walls between the pieces of one profile, #21312) have
+                // no regular meeting there, and the test cannot prove one: their offsets run
+                // on into each other along their seam's offset, and the edges' meetings stand,
+                // as for one quadric in two faces below; a moved net's move there is then the
+                // edges' too
                 (&[x], [], [m, n]) => {
-                    let meeting = net::plane_and_nets_meet(m, n, x.point, x.raw, p)?;
-                    Some(meeting.ok_or_else(refuse)?)
+                    if net::nets_tangent_at(m, n, p, at.tangent_sine)? {
+                        for (on, which) in on_nets.iter_mut().zip(&moved_nets) {
+                            if which.is_none_or(|w| w == *fc || w == *fd) {
+                                *on = Some(on.unwrap_or(0.0));
+                            }
+                        }
+                        None
+                    } else {
+                        let meeting = net::plane_and_nets_meet(m, n, x.point, x.raw, p)?;
+                        Some(meeting.ok_or_else(refuse)?)
+                    }
                 }
                 // two quadrics and a net: where the net crosses the quadrics' meeting; one
                 // quadric surface (a cylinder in pieces, each its own copy) or two parallel

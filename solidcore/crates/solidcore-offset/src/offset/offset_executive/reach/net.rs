@@ -68,8 +68,8 @@ use crate::curve::curve::{Curve, CurveKind};
 use crate::error::{Result, SolidError};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::krawczyk::{
-    inverse_of_columns2, inverse_of_columns3, inverse_of_columns4, krawczyk, newton, Linearised,
-    NEWTON_STEPS,
+    inverse_of_columns2, inverse_of_columns3, inverse_of_columns4, krawczyk as krawczyk_plain,
+    krawczyk_steady, newton, Linearised, NEWTON_STEPS,
 };
 use crate::geom::vector3d::{sqrt, Vec3};
 use crate::kernel::Kernel;
@@ -233,6 +233,25 @@ enum Form {
     Product,
 }
 
+/// Krawczyk's test ([`krawczyk_plain`]), then, where it fails, the same test widening only the
+/// components that left the box ([`krawczyk_steady`], #35649): a net's partials across a knot
+/// line where its speed jumps are enclosed as their hull, which does not shrink with the box.
+/// Whatever the plain test proves is unchanged.
+///
+/// # Errors
+///
+/// Those of `value` and `jacobian` (a cancel).
+fn krawczyk<const N: usize>(
+    mid: [f64; N],
+    c: [[f64; N]; N],
+    value: &dyn Fn([Ivl; N]) -> Result<Option<[Ivl; N]>>,
+    jacobian: &dyn Fn([Ivl; N]) -> Result<Option<[[Ivl; N]; N]>>,
+) -> Result<Option<[Ivl; N]>> {
+    match krawczyk_plain(mid, c, value, jacobian)? {
+        Some(root) => Ok(Some(root)),
+        None => krawczyk_steady(mid, c, value, jacobian),
+    }
+}
 impl Net {
     /// `surface` as a bare net: a B-spline surface, an extrusion (its net is made from its
     /// generator's exact form) or a surface of revolution (its net is its generator turned
@@ -1099,6 +1118,12 @@ impl Net {
 
     /// Whether the net closes in at least one parameter direction (e.g. a periodic spline
     /// wall or closed fillet loop).
+    /// The distance the surface lies off the net, for an offset surface of the net
+    /// ([`Net::offset`]'s field); `None` for the net itself.
+    pub(super) fn offset_distance(&self) -> Option<f64> {
+        self.offset
+    }
+
     pub(super) fn is_closed(&self) -> bool {
         let [u, v] = self.closed;
         u || v
@@ -2007,6 +2032,34 @@ pub(super) fn line_meets_piece(
     };
 
     Ok(Some((tau_piece, tau_mid)))
+}
+
+/// Whether the nets `a` and `b` are tangent at the point `p` of both (a vertex of their faces):
+/// the sine of the angle between their normals at the feet of `p` is at most `sine`, either
+/// way round (a face's net may run either way). `false` where a foot or a normal is not
+/// found.
+///
+/// # Errors
+///
+/// A cancel.
+pub(super) fn nets_tangent_at(a: &Net, b: &Net, p: Vec3, sine: f64) -> Result<bool> {
+    let normal = |n: &Net| -> Result<Option<Vec3>> {
+        let Some(grid) = n.nearest_on_grid(p)? else {
+            return Ok(None);
+        };
+        let Some([u, v]) = n.foot(p, Some([grid.0, grid.1]))? else {
+            return Ok(None);
+        };
+        Ok(n.at(u, v)?.map(|(_, su, sv)| su.cross(sv)))
+    };
+    let (Some(na), Some(nb)) = (normal(a)?, normal(b)?) else {
+        return Ok(false);
+    };
+    let scale = na.length() * nb.length();
+    if !(scale.is_finite() && scale > 0.0) {
+        return Ok(false);
+    }
+    Ok(na.cross(nb).length() <= sine * scale)
 }
 
 /// Where the plane `(origin, normal)` and the nets `a` and `b` meet, near the vertex `p`:

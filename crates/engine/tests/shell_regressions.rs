@@ -819,6 +819,49 @@ fn shells_of_a_loft_with_nearly_tangent_sides_build_at_every_wall() {
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
 }
 
+/// #21312: a loft from a 70 × 50 rectangle with 12 mm rounded corners on XY up to a 20 mm
+/// circle 17.5 mm above, shelled outward, was refused ("how far its neighbours extend to meet
+/// it has no certified bound"): its walls are B-spline nets tangent across the seams of the
+/// rounded corners, and the bottom plane meets them on a knot line where their speed jumps.
+/// Closed (its void sealed inside) and with the bottom open, at 1 and 3 mm it shells into one
+/// valid body. The shell
+/// holds at least the slab of normals over the faces that grow, their area times the wall (the
+/// walls curve outward); and every point of the outward offset lies within `t / cos(φ / 2)` of
+/// the loft, `φ` the largest turn of the normal across an edge (at the bottom rim, under 136°:
+/// less than 3 t), so it lies inside the loft's box grown by 3 t on every side.
+#[test]
+fn an_outward_shell_of_a_loft_from_a_rounded_rectangle_to_a_circle_builds() {
+    for (open, t) in [(false, 1.0), (false, 3.0), (true, 1.0), (true, 3.0)] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Bottom"}));
+        run(&mut s, "sketch.rectangle.rounded", json!({"p0": [-35, -25], "p1": [35, 25], "radius": 12}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 17.5, "name": "Top"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 20}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Bottom"}, {"sketch": "Top"}], "body_name": "Body1"}));
+        let (solid, area) = volume_and_area(&s);
+        let faces = if open { json!([[0, 0, 0]]) } else { json!([]) };
+        run(&mut s, "solid.shell", json!({"body": "Body1", "faces": faces, "thickness": format!("{t} mm"), "direction": "outside"}));
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty(), "open {open}, {t} mm: {errors:?}");
+        {
+            let st = s.model.state();
+            assert_eq!(st.bodies.len(), 1, "one body");
+            let body = &st.bodies[0].body;
+            // closed, the loft's void is sealed inside: an outer and an inner shell
+            assert_eq!(body.shell_count(), if open { 1 } else { 2 }, "open {open}, {t} mm");
+            assert!(body.validity().is_empty(), "{:?}", body.validity());
+        }
+        let (got, _) = volume_and_area(&s);
+        // with the bottom open, the bottom (the rectangle less its corners' (4 - pi) 12²) grows no wall
+        let grown = if open { area - (70.0 * 50.0 - (4.0 - std::f64::consts::PI) * 144.0) } else { area };
+        let r = 3.0 * t;
+        let most = (70.0 + 2.0 * r) * (50.0 + 2.0 * r) * (17.5 + 2.0 * r) - solid;
+        assert!(got > grown * t && got < most, "open {open}, {t} mm: shell volume {got}, at least {} and less than {most}", grown * t);
+    }
+}
+
 /// The volume and outside area of the one body.
 fn volume_and_area(s: &Session) -> (f64, f64) {
     let st = s.model.state();
