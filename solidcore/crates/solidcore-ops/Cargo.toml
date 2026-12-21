@@ -68,6 +68,9 @@ solidcore-failure = { path = "../solidcore-failure" }
 serde = { version = "1", features = ["derive"] }
 
 [features]
+# A process that names no fixes (`session::set_fixes`) runs with every one, from its first call on.
+# Off by default: ops' own tests name the fixes they run with, or run with none.
+all-fixes = []
 # Each ops call's kernel profile (`session::profiled`): the kernel's profiler (solidcore's
 # `profile` feature), scoped per call. Off by default: without it ops has no profiling code.
 profile = ["solidcore/profile"]
