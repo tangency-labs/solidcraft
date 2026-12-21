@@ -2144,6 +2144,141 @@ mod tests {
         assert_eq!(lines, 4);
     }
 
+    /// The trims of a face made on `surface` over `domain` are the rectangle's four sides,
+    /// each once and none projected: a degree-one spline between two corners of `domain`, bit
+    /// for bit (a pcurve stays inside its surface's domain), proved within its edge's
+    /// tolerance of the edge's curve over the whole interval.
+    fn keeps_its_four_sides_proved(name: &str, surface: &Surface, domain: &Extent2d) {
+        let (made, b) = with_brep(|k, b, fenv| {
+            create_face_in_region_from_surface(k, b, None, Some(surface.clone()), domain, fenv)
+        });
+        let face = made.unwrap().face;
+        let k = Kernel::default();
+        let (lo, hi) = (domain.min(), domain.max());
+        let mut sides = Vec::new();
+        for e in crate::topology::topology_traverser::face_edges(&b, face).unwrap() {
+            let tolerance = b.edge(e).unwrap().tolerance;
+            for eu in crate::topology::edge::edgeuses(&b, e, None, None).unwrap() {
+                let Some(trim) = b.edgeuse(eu).unwrap().uv_trim_curve.as_ref() else {
+                    continue;
+                };
+                let crate::curve::curve::CurveKind::BSpline(spline) = trim.kind() else {
+                    panic!("{name}: {:?}", trim.kind());
+                };
+                let cpts = spline.gw_nurb().unwrap().cpts();
+                assert_eq!(cpts.len(), 2, "{name}");
+                // (each end as its corner: on the high side in u, in v)
+                let mut ends: Vec<(bool, bool)> = cpts
+                    .iter()
+                    .map(|p| {
+                        assert!(p.x == lo.x || p.x == hi.x, "{name}: u {:e}", p.x);
+                        assert!(p.y == lo.y || p.y == hi.y, "{name}: v {:e}", p.y);
+                        (p.x == hi.x, p.y == hi.y)
+                    })
+                    .collect();
+                ends.sort_unstable();
+                sides.push(ends);
+                let bound = crate::topology::edgeuse::p3::raised_trim_bound(
+                    &k, &b, eu, trim, tolerance, true,
+                )
+                .unwrap();
+                assert!(
+                    bound.is_some_and(|bound| bound <= tolerance),
+                    "{name}: {bound:?} against {tolerance:e}"
+                );
+            }
+        }
+        sides.sort_unstable();
+        let (l, h) = (false, true);
+        assert_eq!(
+            sides,
+            [
+                [(l, l), (l, h)],
+                [(l, l), (h, l)],
+                [(l, h), (h, h)],
+                [(h, l), (h, h)]
+            ],
+            "{name}"
+        );
+    }
+
+    /// Every kind of face off a plane keeps its natural sides with a proof over the whole
+    /// interval, its seam once on each side of the period and a pole's side included.
+    #[test]
+    fn natural_sides_are_kept_and_proved_over_their_whole_edges() {
+        use crate::surface::cone::Cone;
+        use crate::surface::sphere::{Sphere, SphereOptions};
+        use crate::surface::torus::{Torus, TorusOptions};
+
+        let k = Kernel::default();
+        let origin = Point3::new(3.0, -2.0, 1.0);
+        let x = Vec3::new(1.0 / 3.0, 2.0 / 3.0, -2.0 / 3.0);
+        let y = Vec3::new(2.0 / 3.0, 1.0 / 3.0, 2.0 / 3.0);
+        let degrees = |v0, v1| Extent2d::from_points(Point2::new(0.0, v0), Point2::new(360.0, v1));
+        let mut surfaces: Vec<(String, Surface)> = Vec::new();
+        for swap in [false, true] {
+            for (name, top) in [("cylinder", 2.0), ("cone", 0.5)] {
+                let mut cone =
+                    Cone::new_bounded(origin, x, y, 2.0, top, 0.0, 360.0, 3.0, swap, false, false);
+                cone.make_nurb(&k).unwrap();
+                surfaces.push((format!("{name}, swapped {swap}"), Surface::from(cone)));
+            }
+            let sphere = Sphere::new(
+                &k,
+                origin,
+                x,
+                y,
+                degrees(-90.0, 90.0),
+                2.0,
+                SphereOptions {
+                    swap_uv: swap,
+                    ..SphereOptions::default()
+                },
+            )
+            .unwrap();
+            surfaces.push((format!("sphere, swapped {swap}"), Surface::from(sphere)));
+            let torus = Torus::new(
+                &k,
+                origin,
+                x,
+                y,
+                degrees(0.0, 360.0),
+                5.0,
+                1.0,
+                TorusOptions {
+                    swap_uv: swap,
+                    ..TorusOptions::default()
+                },
+            )
+            .unwrap();
+            surfaces.push((format!("torus, swapped {swap}"), Surface::from(torus)));
+        }
+        for (name, surface) in &surfaces {
+            let domain = surface.natural_uv_domain_with_nurb(&k).unwrap();
+            keeps_its_four_sides_proved(name, surface, &domain);
+        }
+    }
+
+    /// A side's end is the domain's own corner. The UV line stores a point and a vector, and
+    /// `-1 + (0.1 - -1)` rounds to 0.10000000000000009, past the surface.
+    #[test]
+    fn a_natural_side_ends_on_the_domain_corner() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::nurbs::srf_basic::Surface as Net;
+
+        let knots = || vec![-1.0, -1.0, 0.1, 0.1];
+        let at = |x, y, z| CPoint::new(x, y, z, NOW);
+        let twisted = vec![
+            vec![at(0.0, 0.0, 0.0), at(0.0, 1.0, 0.0)],
+            vec![at(1.0, 0.0, 0.0), at(1.0, 1.0, 0.5)],
+        ];
+        let net = Net::new(twisted, 1, 1, knots(), knots()).unwrap();
+        let surface = Surface::from(BSplineSurface::from_nurb(net, false));
+        let domain = Extent2d::from_points(Point2::new(-1.0, -1.0), Point2::new(0.1, 0.1));
+        keeps_its_four_sides_proved("a net to 0.1", &surface, &domain);
+    }
+
     #[test]
     fn null_surfaces_and_curves_are_null_pointer_statuses() {
         let (r, _) = with_brep(|k, b, fenv| {
