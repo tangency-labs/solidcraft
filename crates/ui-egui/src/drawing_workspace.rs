@@ -24,6 +24,7 @@ pub(crate) mod export;
 mod first_sheet;
 pub(crate) mod gdt;
 pub(crate) mod insert_image;
+mod margins;
 pub(crate) mod note;
 mod panels;
 pub(crate) mod parts_list;
@@ -44,6 +45,7 @@ pub struct State {
     sheets_override: Option<((u64, u64), bool)>,
     pub settings_open: bool,
     sheet_notice: Option<panels::SheetNotice>,
+    margins: Option<margins::Editor>,
     options: Option<Tool>,
     placement: Option<placement::Placement>,
     note: Option<note::Draft>,
@@ -59,6 +61,9 @@ pub struct State {
     detail_edit: Option<detail::DetailEdit>,
     breaks: Option<breaks::Draft>,
     export: Option<export::ExportForm>,
+    /// The choices of the last export in this session: the panel opens with them. Kept when the
+    /// drawing workspace closes, unlike `export`.
+    export_last: Option<export::ExportForm>,
     dimension: Option<dimension::Draft>,
     edge_hover: Option<edge_pick::Hover>,
     dimension_edit: Option<panels::DimensionEdit>,
@@ -84,8 +89,9 @@ pub struct State {
     delete: Option<(u64, u64, MenuRow)>,
     first_sheet: Option<first_sheet::BlankSheet>,
     /// The drawing that was open when New drawing… was chosen: its setup page's Back opens it
-    /// again, and so does entering Drawing again with no drawing made.
-    return_to: Option<u64>,
+    /// again, and so does entering Drawing again with no drawing made. `pub(crate)` so the
+    /// `drawing.close` view effect can tell this flow apart from a plain close (#31548).
+    pub(crate) return_to: Option<u64>,
     strip: Option<Rect>,
     strip_sizes: [Option<egui::Vec2>; 2],
     settings: Option<Rect>,
@@ -135,6 +141,7 @@ pub fn enter(app: &mut SolveApp, drawing: bool) -> Result<(), String> {
         swap_selection(app);
         sync_history(app);
         app.drawing_workspace.options = None;
+        app.drawing_workspace.margins = None;
         app.drawing_workspace.placement = None;
         app.drawing_workspace.note = None;
         app.drawing_workspace.revision_tag = None;
@@ -226,12 +233,17 @@ pub(crate) fn show_drawing_file(app: &mut SolveApp, id: u64) {
 pub(crate) fn new_drawing(app: &mut SolveApp) {
     let Some(open) = app.session.open_drawing else { return };
     close_panel(app);
+    // `return_to` is set before the close, so the close's window effect (#31548) knows this is
+    // New drawing… and keeps the drawing's Sheet views for the setup page to show in.
+    app.drawing_workspace.return_to = Some(open);
     match app.run("drawing.close", serde_json::json!({})) {
         Ok(_) => {
-            app.drawing_workspace.return_to = Some(open);
             app.session.selection.retain(|item| !matches!(item, solidcraft_engine::Sel::Drawing { .. }));
         }
-        Err(error) => app.set_status(error, true),
+        Err(error) => {
+            app.drawing_workspace.return_to = None;
+            app.set_status(error, true);
+        }
     }
 }
 
@@ -548,6 +560,7 @@ pub fn close_panel(app: &mut SolveApp) -> bool {
         || app.drawing_workspace.first_sheet.is_some()
         || app.drawing_workspace.table_window.is_some();
     app.drawing_workspace.settings_open = false;
+    app.drawing_workspace.margins = None;
     app.drawing_workspace.sheet_menu = None;
     app.drawing_workspace.rename_sheet = None;
     app.drawing_workspace.rename_view = None;
@@ -689,6 +702,17 @@ pub fn start_from(app: &mut SolveApp, id: &str, opener: Option<Rect>) -> bool {
         print::start(app);
         return true;
     }
+    // Renumber goes by the sheet shown: its only parts list, else the drawing's only one (#3874).
+    if id == "drawing.parts_list.renumber" && active(app) && app.session.open_drawing.is_some() {
+        let params = match active_sheet(app) {
+            Some(sheet) => serde_json::json!({"sheet": solidcraft_engine::doc::ids::encode(sheet)}),
+            None => serde_json::json!({}),
+        };
+        if let Err(error) = app.run(id, params) {
+            app.set_status(error, true);
+        }
+        return true;
+    }
     // The File menu's current-view DXF entry exports the sheet when a drawing is open.
     let sheet_dxf = id == "file.export_view_dxf" && app.session.open_drawing.is_some();
     let id = if sheet_dxf { "drawing.export" } else { id };
@@ -760,7 +784,8 @@ pub fn start_from(app: &mut SolveApp, id: &str, opener: Option<Rect>) -> bool {
         _ => app.drawing_workspace.options = Tool::for_command(id),
     }
     if sheet_dxf {
-        app.drawing_workspace.export.get_or_insert_default().format = export::DXF_FORMAT;
+        let form = export::opening_form(app);
+        app.drawing_workspace.export.get_or_insert(form).format = export::DXF_FORMAT;
     }
     true
 }
@@ -1797,7 +1822,16 @@ pub(crate) fn inspector_title(app: &SolveApp) -> &str {
 pub(crate) fn inspector_contents(app: &mut SolveApp, ui: &mut egui::Ui) {
     let top = ui.next_widget_position().y;
     let body = egui::ScrollArea::vertical().id_salt("drawing_inspector").min_scrolled_height(0.0).show(ui, |ui| panel_fields(app, ui));
+    publish_body(&body);
     crate::panel_runtime::report_content_extent(ui, top, body.content_size.y, false);
+}
+
+/// The panel's scrolling body, for scenarios: a click on a Sheet Settings handle scrolled out of it
+/// scrolls it into view first (`scenario::Harness::step`).
+fn publish_body<R>(body: &egui::scroll_area::ScrollAreaOutput<R>) {
+    crate::scenario::publish_rect("drawing:panel:body", body.inner_rect);
+    crate::scenario::publish_count("drawing:panel:body:scroll_y", f64::from(body.state.clamped_offset().y));
+    crate::scenario::publish_count("drawing:panel:body:content_height", f64::from(body.content_size.y));
 }
 
 fn panel_body(app: &mut SolveApp, ui: &mut egui::Ui) {
@@ -1818,7 +1852,8 @@ fn panel_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         });
     }
     ui.separator();
-    egui::ScrollArea::vertical().show(ui, |ui| panel_fields(app, ui));
+    let body = egui::ScrollArea::vertical().show(ui, |ui| panel_fields(app, ui));
+    publish_body(&body);
 }
 
 /// `add` inset by the panel's standard margin, without a frame of its own (the panel draws it).
@@ -2031,6 +2066,38 @@ mod tests {
         h.app.run("drawing.create", serde_json::json!({})).unwrap();
         h.app.run("drawing.view.base", serde_json::json!({"sheet":"Sheet 1","scale":"1:1","position_mm":[150,150]})).unwrap();
         h.app.session.open_drawing
+    }
+
+    /// The ribbon's Renumber numbers the sheet's parts list again in the order it shows, closing
+    /// its gaps, as one step of the drawing (#3874).
+    #[test]
+    fn the_ribbons_renumber_renumbers_the_sheets_only_parts_list() {
+        use serde_json::json;
+        let mut h = Harness::new();
+        h.app.preferences.workspace_follows_view = false;
+        h.app.home.open = false;
+        for (name, x) in [("Alpha", 0), ("Beta", 20), ("Gamma", 40)] {
+            h.app.run("component.create", json!({"name": name})).unwrap();
+            h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "body_name": name})).unwrap();
+            h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        }
+        crate::workspace::enter(&mut h.app, "drawing").unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        h.app.run("drawing.table.add", json!({"sheet": "Sheet 1", "kind": "parts_list"})).unwrap();
+        h.app.session.model_focus = true;
+        h.app.run("assembly.bom.item.set", json!({"levels": "flat", "row": "2", "item": 7})).unwrap();
+        h.app.session.model_focus = false;
+        let items = |h: &mut Harness| -> Vec<serde_json::Value> {
+            let bom = h.app.run("assembly.bom", json!({"levels": "flat"})).unwrap();
+            bom["rows"].as_array().unwrap().iter().map(|row| row["item"].clone()).collect()
+        };
+        assert_eq!(items(&mut h), [json!(1), json!(3), json!(7)], "a gap to close");
+        let steps = h.app.session.undo.len();
+
+        assert!(start(&mut h.app, "drawing.parts_list.renumber"));
+        assert_eq!(items(&mut h), [json!(1), json!(2), json!(3)], "closed in the order shown");
+        assert_eq!(h.app.session.undo.len(), steps + 1);
+        assert_eq!(h.app.session.undo.last().map(|step| step.part), Some(h.app.session.open_drawing), "a step of the drawing");
     }
 
     /// A revision table is no parts list: its menu's Edit opens no parts-list page, and a parts
