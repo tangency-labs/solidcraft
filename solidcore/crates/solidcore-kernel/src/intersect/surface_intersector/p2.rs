@@ -573,19 +573,34 @@ impl SurfaceIntersector<'_> {
             };
 
             // load Surface eval matrix into the point
-            let m = match self.surface(s).evaluate(k, uv, 2, 2, flags) {
-                Ok(m) => m,
-                Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                Err(e) => {
-                    // upstream evaluates into the point's matrix before the zero
-                    // tangent replacement fails: those exact derivatives stay
-                    if let Ok(raw) = self.surface(s).evaluate(k, uv, 2, 2, exact) {
-                        copy_upper_half(point.srf_eval_matrix_mut(s), &raw, 2);
+            let mut fast = [[Vec3::ZERO; 3]; 3];
+            if let Ok(true) = self
+                .surface(s)
+                .second_partials_fast_into(k, uv, u_side, v_side, true, &mut fast)
+            {
+                let dst = point.srf_eval_matrix_mut(s);
+                for (i, (drow, frow)) in dst.iter_mut().zip(&fast).enumerate() {
+                    for (j, (d, f)) in drow.iter_mut().zip(frow).enumerate() {
+                        if i + j <= 2 {
+                            *d = *f;
+                        }
                     }
-                    return Err(e);
                 }
-            };
-            copy_upper_half(point.srf_eval_matrix_mut(s), &m, 2);
+            } else {
+                let m = match self.surface(s).evaluate(k, uv, 2, 2, flags) {
+                    Ok(m) => m,
+                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                    Err(e) => {
+                        // upstream evaluates into the point's matrix before the zero
+                        // tangent replacement fails: those exact derivatives stay
+                        if let Ok(raw) = self.surface(s).evaluate(k, uv, 2, 2, exact) {
+                            copy_upper_half(point.srf_eval_matrix_mut(s), &raw, 2);
+                        }
+                        return Err(e);
+                    }
+                };
+                copy_upper_half(point.srf_eval_matrix_mut(s), &m, 2);
+            }
 
             // store a unitized surface normal
             let mut norm = point.srf_du(s).cross(point.srf_dv(s));

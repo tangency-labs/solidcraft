@@ -370,3 +370,64 @@ fn a_kernel_holding_the_body_raises_its_band_itself() {
     let refused = api::asked::with(kernel, || raise_band(&held, at, 1.0, 1.5, false)).expect_err("an open band is refused");
     assert!(refused.to_string().contains("raising a band: shell 0 is open"), "{refused}");
 }
+
+/// The circular rim extends beyond the display mesh's straight boundary chords.
+#[test]
+fn raise_band_on_exact_rim_beyond_display_chord() {
+    let ring = Region2 { outer: Loop2::circle(Vec2::ZERO, 20.0), holes: vec![Loop2::circle(Vec2::ZERO, 18.0)] };
+    let body = extrude(&Plane::XY, &[ring], 0.0, 10.0).unwrap().pop().unwrap();
+    // Use the old picker's chord tolerance to locate a gap between its polygon and the circle.
+    let mesh = body.mesh(&MeshTolerance::chord((body.size() * 1e-3).max(1e-3))).unwrap();
+    let midpoint = mesh
+        .triangles
+        .iter()
+        .filter_map(|t| mesh.tri(t))
+        .flat_map(|[a, b, c]| [(a, b), (b, c), (c, a)])
+        .filter(|(a, b)| [a, b].iter().all(|p| (p.z - 10.0).abs() < 1e-8 && (p.x * p.x + p.y * p.y - 400.0).abs() < 1e-6))
+        .map(|(a, b)| (a + b) * 0.5)
+        .min_by(|a, b| (a.x * a.x + a.y * a.y).total_cmp(&(b.x * b.x + b.y * b.y)))
+        .unwrap();
+    let radius = (midpoint.x * midpoint.x + midpoint.y * midpoint.y).sqrt();
+    assert!(radius < 19.999, "the display chord must leave a gap");
+    let pick_radius = (20.0 + radius) * 0.5;
+    let at = Vec3::new(midpoint.x * pick_radius / radius, midpoint.y * pick_radius / radius, 10.0);
+    let lip = raise_band(&body, at, 0.5, 2.0, true).unwrap();
+    assert!(lip.validity().is_empty(), "{:?}", lip.validity());
+    // Base: pi*(20²-18²)*10 = 760*pi. Outside band:
+    // pi*(20²-19.5²)*2 = 39.5*pi. Total = 799.5*pi.
+    let want = 799.5 * PI;
+    let volume = measure(&lip).unwrap().volume;
+    assert!(rel(volume, want) < 1e-5, "{volume} vs {want}");
+}
+
+/// Rounded picks and picks in an inner display chord gap retain the old reach.
+#[test]
+fn raise_band_within_legacy_rim_reach() {
+    let ring = Region2 { outer: Loop2::circle(Vec2::ZERO, 20.0), holes: vec![Loop2::circle(Vec2::ZERO, 18.0)] };
+    let body = extrude(&Plane::XY, &[ring], 0.0, 10.0).unwrap().pop().unwrap();
+    let reach = (body.size() * 1e-3).max(1e-3);
+    let mesh = body.mesh(&MeshTolerance::chord(reach)).unwrap();
+    let midpoint = mesh
+        .triangles
+        .iter()
+        .filter_map(|t| mesh.tri(t))
+        .flat_map(|[a, b, c]| [(a, b), (b, c), (c, a)])
+        .filter(|(a, b)| [a, b].iter().all(|p| (p.z - 10.0).abs() < 1e-8 && (p.x * p.x + p.y * p.y - 324.0).abs() < 1e-6))
+        .map(|(a, b)| (a + b) * 0.5)
+        .min_by(|a, b| (a.x * a.x + a.y * a.y).total_cmp(&(b.x * b.x + b.y * b.y)))
+        .unwrap();
+    let radius = (midpoint.x * midpoint.x + midpoint.y * midpoint.y).sqrt();
+    assert!(radius < 17.999, "the inner display chord must leave a gap");
+    let pick_radius = (18.0 + radius) * 0.5;
+    assert!(18.0 - pick_radius < reach, "the chord gap must be within the old reach");
+    let hole_gap = Vec3::new(midpoint.x * pick_radius / radius, midpoint.y * pick_radius / radius, 10.0);
+    for at in [Vec3::new(19.0, 0.0, 10.0 + 0.5 * reach), hole_gap] {
+        let lip = raise_band(&body, at, 0.5, 2.0, true).unwrap();
+        assert!(lip.validity().is_empty(), "{:?}", lip.validity());
+        // Base: pi*(20²-18²)*10 = 760*pi. Outside band:
+        // pi*(20²-19.5²)*2 = 39.5*pi. Total = 799.5*pi.
+        let want = 799.5 * PI;
+        let volume = measure(&lip).unwrap().volume;
+        assert!(rel(volume, want) < 1e-5, "pick {at:?}: {volume} vs {want}");
+    }
+}

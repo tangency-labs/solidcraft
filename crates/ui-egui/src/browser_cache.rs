@@ -109,6 +109,8 @@ pub(super) struct Cache {
     doc: Weak<Document>,
     model: Weak<ModelState>,
     sketch: Option<u64>,
+    /// The Form feature open in Form mode, whose bodies read "(editing)".
+    form: Option<u64>,
     colors: [Color32; 2],
     /// The interface language the defect tips are worded in.
     language: &'static str,
@@ -134,7 +136,9 @@ impl Cache {
         let t = Tokens::get();
         let colors = [t.error, t.sketch_accent];
         let language = solidcraft_ui_text::locale().catalog().id;
+        let form = crate::forms_prototype::editing(app);
         if self.sketch == app.session.active_sketch
+            && self.form == form
             && self.colors == colors
             && self.language == language
             && ((std::ptr::eq(self.doc.as_ptr(), Arc::as_ptr(&app.session.doc)) && std::ptr::eq(self.model.as_ptr(), Arc::as_ptr(&state)))
@@ -177,6 +181,7 @@ impl Cache {
         self.doc = Arc::downgrade(&app.session.doc);
         self.model = Arc::downgrade(&state);
         self.sketch = app.session.active_sketch;
+        self.form = form;
         self.colors = colors;
         self.language = language;
     }
@@ -227,6 +232,11 @@ impl Cache {
                 child
             })
             .collect()
+    }
+
+    /// Index of `component` in `app.session.doc.components`, cached once per document snapshot.
+    pub fn component_index(&self, component: u64) -> Option<usize> {
+        self.components.get(&component).and_then(|c| c.definition)
     }
 
     /// The row of the placement at `path`, taken out of the cache for the caller to put back, and

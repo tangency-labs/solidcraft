@@ -9,7 +9,7 @@
 
 #![allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing tests
 
-use super::plan::basis::{basis_derivatives, binomial, Side};
+use super::plan::basis::{basis_derivatives_array, binomial, Side};
 use super::vec::{v3, VecExt};
 use super::{Curve, Curve2, CurveEval, Surface, SurfaceEval};
 use crate::math::det;
@@ -35,12 +35,13 @@ fn curve_derivs(knots: &[f64], points: &[[f64; 4]], t: f64, side: Side) -> Optio
         Side::Left => knots.partition_point(|k| *k < t).min(points.len()),
         Side::Right => points.len(),
     };
-    let (first, ders) = basis_derivatives(knots.get(..count + degree + 1)?, degree, count, t, 3)?;
+    let (first, ders) =
+        basis_derivatives_array::<4>(knots.get(..count + degree + 1)?, degree, count, t, 3)?;
     let (mut a, mut w) = ([Vec3::ZERO; 4], [0.0f64; 4]);
-    for (i, d) in ders.iter().enumerate() {
+    for i in 0..=degree {
         let &[x, y, z, h] = points.get(first + i)?;
         for (k, (ak, wk)) in a.iter_mut().zip(&mut w).enumerate() {
-            let n = d.get(k).copied().unwrap_or(0.0);
+            let n = ders.get(k).and_then(|r| r.get(i)).copied().unwrap_or(0.0);
             *ak += Vec3::new(x, y, z) * n;
             *wk += h * n;
         }
