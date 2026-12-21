@@ -1631,19 +1631,19 @@ fn gaps_in_period(spans: &[[f64; 2]], a: f64, b: f64) -> Vec<(f64, f64)> {
             continue;
         }
         let width = (hi - lo).max(0.0);
-        if width >= period {
+        if !width.is_finite() || width >= period {
             return Vec::new();
         }
-        let s = a + (lo.min(hi) - a).rem_euclid(period);
-        let e = s + width;
-        if !(s.is_finite() && e.is_finite()) {
-            continue;
+        let off = (lo.min(hi) - a).rem_euclid(period);
+        if !off.is_finite() {
+            return Vec::new();
         }
-        if e <= b {
-            on.push([s, e]);
+        let s = a + off;
+        if off <= period - width {
+            on.push([s, a + (off + width)]);
         } else {
             on.push([s, b]);
-            on.push([a, e - period]);
+            on.push([a, a + (width - (period - off))]);
         }
     }
     if on.is_empty() {
@@ -1663,16 +1663,22 @@ fn gaps_in_period(spans: &[[f64; 2]], a: f64, b: f64) -> Vec<(f64, f64)> {
     };
 
     let mut gaps = Vec::new();
-    let wrap_w = first[0] + period - last[1];
+    let tail = b - last[1];
+    let wrap_w = (first[0] - a) + tail;
     if wrap_w > 1e-9 * period {
-        let mid = a + (last[1] + 0.5 * wrap_w - a).rem_euclid(period);
+        let half = 0.5 * wrap_w;
+        let mid = if half <= tail {
+            last[1] + half
+        } else {
+            a + (half - tail)
+        };
         gaps.push((wrap_w, mid));
     }
     for w in merged.windows(2) {
         if let [x, y] = w {
             let width = y[0] - x[1];
             if width > 1e-9 * period {
-                let mid = a + (x[1] + 0.5 * width - a).rem_euclid(period);
+                let mid = x[1] + 0.5 * width;
                 gaps.push((width, mid));
             }
         }
@@ -2568,16 +2574,23 @@ mod tests {
     }
 
     #[test]
-    fn gaps_in_period_ignores_overflowing_spans_without_panicking() {
-        let a = 1.0e308;
-        let b = a + 1.0e300;
-        let spans = [
-            [-1.0e308, -1.0e308],
-            [f64::NAN, 1.0],
-            [a + 1.0e299, a + 2.0e299],
-            [a + 5.0e299, a + 6.0e299],
-        ];
-        let gaps = gaps_in_period(&spans, a, b);
+    fn gaps_in_period_handles_large_wrapped_spans_and_overflow_safely() {
+        let a = 1.3e308;
+        let b = 1.65e308;
+        let wrapped = [[1.25e308, 1.5e308], [1.3e308, 1.31e308]];
+        let gaps = gaps_in_period(&wrapped, a, b);
+        assert_eq!(gaps.len(), 1);
+        let (w, m) = gaps[0];
+        assert!(w.is_finite() && m.is_finite());
+        assert!(m > 1.5e308 && m < 1.6e308, "unexpected gap midpoint: {m:e}");
+
+        let oa = 1.0e308;
+        let ob = oa + 1.0e300;
+        let unrepresentable = [[-1.0e308, -1.0e308], [oa + 1.0e299, oa + 2.0e299]];
+        assert!(gaps_in_period(&unrepresentable, oa, ob).is_empty());
+
+        let with_nan = [[f64::NAN, 1.0], [1.0, 2.0], [5.0, 6.0]];
+        let gaps = gaps_in_period(&with_nan, 0.0, 10.0);
         assert!(!gaps.is_empty());
         assert!(gaps.iter().all(|(w, m)| w.is_finite() && m.is_finite()));
         assert!(gaps.windows(2).all(|w| w[0].0 >= w[1].0));

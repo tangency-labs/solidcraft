@@ -183,6 +183,7 @@ mod tests {
         );
         let nan_vol = nan_box.size().x * nan_box.size().y * nan_box.size().z;
         assert!(nan_vol.is_nan(), "expected NaN volume, got {nan_vol}");
+        let before = containment_tests();
         let res = put_enclosing_shells_first_with_bbox(&mut k, &mut b, |_, _, s| {
             let idx = rotated.iter().position(|&x| x == s).unwrap_or(0);
             if s == outer_shell {
@@ -202,5 +203,6 @@ mod tests {
         });
         assert_eq!(res, Ok(()));
         assert_eq!(b.region(r).unwrap().shells[0], outer_shell);
+        assert_eq!(containment_tests() - before, shells.len() - 1);
     }
 }
