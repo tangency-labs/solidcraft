@@ -416,7 +416,11 @@ mod tests {
             assert!(v.fields.iter().all(|f| f.param != "structure"), "{path}: structure is STEP split only");
         }
         let board = Values::for_path("b.kicad_pcb", &["components", "copper", "silkscreen", "stackup", "holes", "color"], &none).unwrap();
-        assert_eq!(board.fields.iter().map(|f| f.param).collect::<Vec<_>>(), ["thickness", "representation"], "`skip` leaves options out");
+        assert_eq!(
+            board.fields.iter().map(|f| f.param).collect::<Vec<_>>(),
+            ["thickness", "component_bodies", "representation"],
+            "`skip` leaves options out"
+        );
     }
 
     /// Every label and choice the dialog shows is in the catalogs, so it is translated.
@@ -829,8 +833,10 @@ mod tests {
                 ("copper", Choice::Choice(1)),
                 ("silkscreen", Choice::Bool(true)),
                 ("holes", Choice::Choice(1)),
+                ("stackup", Choice::Choice(0)),
                 ("color", Choice::Color([13, 84, 46])),
                 ("thickness", Choice::Number(2.2)),
+                ("component_bodies", Choice::Choice(0)),
                 ("representation", Choice::Choice(0)),
             ],
             "every option the old window had, the holes, and the board as a solid or a mesh"
@@ -852,6 +858,7 @@ mod tests {
             Choice::Choice(3),
             Choice::Color([1, 2, 3]),
             Choice::Number(2.4),
+            Choice::Choice(0),
             Choice::Choice(1),
         ];
         for (field, value) in v.fields.iter_mut().zip(changes) {
@@ -946,10 +953,10 @@ mod tests {
             })
             .expect("the copper row drew its label");
         assert!(drawn.contains("pads)") && !drawn.contains('…'), "the copper label is cut short: {drawn:?}");
-        for handle in ["components", "copper", "silkscreen", "holes", "color", "thickness", "representation"] {
+        for handle in ["components", "copper", "silkscreen", "holes", "stackup", "color", "thickness", "representation"] {
             assert!(crate::scenario::handle_at(&format!("import_options:{handle}")).is_some(), "no `{handle}` row");
         }
-        assert_eq!(h.app.import_options.as_ref().unwrap().values.fields[5].value, Choice::Number(2.2), "the board's thickness");
+        assert_eq!(h.app.import_options.as_ref().unwrap().values.fields[6].value, Choice::Number(2.2), "the board's thickness");
         h.step(&json!({"click": {"handle": "import_options:cancel"}})).unwrap();
         h.frames(2);
         assert!(h.app.import_options.is_none() && h.app.file_load.idle() && h.app.session.doc.features.is_empty(), "Cancel read the board");

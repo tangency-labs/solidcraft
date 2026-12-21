@@ -94,6 +94,7 @@ fn schemas_and_the_key_check_agree() {
         &[
             "body_index",
             "color",
+            "component_bodies",
             "components",
             "copper",
             "folder",
@@ -116,6 +117,7 @@ fn schemas_and_the_key_check_agree() {
             "silkscreen",
             "split_folder",
             "split_to_files",
+            "stackup",
             "structure",
             "svg_placement",
             "tab",
