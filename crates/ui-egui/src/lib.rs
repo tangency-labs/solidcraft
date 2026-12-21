@@ -6917,6 +6917,12 @@ impl SolveApp {
     }
 
     fn show_workspace(&mut self, ui: &mut egui::Ui) {
+        // Form mode's jobs run first, whichever views draw the cage: a Finish or preview started
+        // from the card in a tiled window lands there too. The view then draws the cage with the
+        // design, as it draws an open sketch (`viewport::show_view`).
+        if forms_prototype::open(self) {
+            forms_prototype::tick(self, ui.ctx());
+        }
         if view_tiles::shown(self) && (self.preferences.workspace_follows_view || !drawing_workspace::active(self)) {
             view_tiles::show(self, ui);
         } else if self.docs.views.active().kind == solidcraft_views::ViewKind::Sheet && !dialogs_sheet::flat_active(self) {
@@ -6939,11 +6945,6 @@ impl SolveApp {
             dim_view::set_model_drawn(Vec::new());
             render_workspace::show(self, ui);
         } else {
-            // Form mode's jobs run first; the main view then draws the cage with the design, as
-            // it draws an open sketch (`viewport::show_view`).
-            if forms_prototype::open(self) {
-                forms_prototype::tick(self, ui.ctx());
-            }
             viewport::show(self, ui);
         }
         view_window_drag::paint_hover_outline(self, ui);
