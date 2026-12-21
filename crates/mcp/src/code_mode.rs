@@ -149,6 +149,8 @@ struct Steps {
     /// One row per command that can change geometry: `{step, line, command, delta?, expectation?}`.
     rows: Vec<Value>,
     reads: usize,
+    /// Whether a non-read command reached execution, even if it failed after mutating session state.
+    attempted_write: bool,
     /// The step that stopped the run, with why.
     failed: Option<Value>,
 }
@@ -211,6 +213,9 @@ fn command(
         // A step that changes geometry without a delta leaves the last read stale.
         *last = None;
     }
+    // Mark before executing because commands such as `sketch.edit` can mutate session state
+    // (closing an active sketch) before returning an error, and a JS catch clears `steps.failed`.
+    steps.attempted_write |= !is_pure_read(id);
     let reply = match exec(b, id, params.clone()) {
         Ok(r) => r,
         Err(e) => {
@@ -421,7 +426,7 @@ pub(crate) fn run_script(b: &mut dyn Backend, a: &Map<String, Value>, opts: Opti
     let result = on_worker(b, ctx, &mode, source, &mut steps);
     let commands = steps.ran.len().saturating_sub(steps.reads);
     let rollback_steps = steps.ran.iter().filter(|id| !is_pure_read(id)).count();
-    let needs_rollback = rollback_steps > 0;
+    let needs_rollback = rollback_steps > 0 || steps.attempted_write;
     let mut reply = json!({"ok": result.is_ok(), "steps": steps.rows, "commands": commands, "reads": steps.reads});
     match &result {
         Ok(outcome) => {
@@ -444,7 +449,7 @@ pub(crate) fn run_script(b: &mut dyn Backend, a: &Map<String, Value>, opts: Opti
     }
     let go_back = dry_run || (result.is_err() && rollback);
     if go_back && needs_rollback {
-        let (went_back, undone) = start.rollback(b, rollback_steps);
+        let (went_back, undone) = if rollback_steps == 0 && matches!(start, Undo::None) { (false, 0) } else { start.rollback(b, rollback_steps) };
         reply["rolled_back"] = json!(went_back);
         reply["undone"] = json!(undone);
     } else {
