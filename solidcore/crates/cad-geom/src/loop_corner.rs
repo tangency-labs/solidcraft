@@ -179,9 +179,7 @@ pub fn arc_between(arc: &Seg2, a: Vec2, b: Vec2) -> Option<Seg2> {
     } else {
         return None;
     };
-    let p1 = if u1 <= orig {
-        u1
-    } else if u1 - orig < half {
+    let p1 = if u1 <= orig || u1 - orig < half {
         u1
     } else {
         return None;
