@@ -56,3 +56,18 @@ fn a_ledge_narrower_than_the_wall_is_refused_as_narrower_not_by_a_radius() {
     assert!(said.contains("narrower than the wall"), "{said}");
     assert!(!said.contains("radius"), "{said}");
 }
+
+/// Work in progress (solidcore#3772): the same 2 mm shell builds. The 0.79 mm deep teeth on the
+/// sides of the part's underside recess (x = 80.61 to 81.41 and 7.49 to 8.29, between the
+/// recess floor z = 0 and its ceiling z = 5.08), where narrower than twice the wall across,
+/// hold no cavity: the shell is the shell of the part without them, joined back on solid.
+#[test]
+fn the_two_mm_shell_takes_the_narrow_teeth_off_and_builds() {
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let (body, order) = Body::from_record(&operand(), true).unwrap();
+    let before = body.volume(1e-6).unwrap();
+    solidcore_ops::offset::shell_with(&body, &order, &[], -2.0, Contract::Closed).unwrap();
+    assert!(body.is_manifold_solid().unwrap());
+    let after = body.volume(1e-6).unwrap();
+    assert!(after < before, "{after} against {before}");
+}
