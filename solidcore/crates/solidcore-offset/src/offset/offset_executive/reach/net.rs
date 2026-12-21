@@ -2079,7 +2079,12 @@ pub(super) fn nets_tangent_at(a: &Net, b: &Net, p: Vec3, sine: f64) -> Result<bo
 /// its halvings: each costs two jets, so a row that is not tangent ends in bounded work.
 const TANGENT_ROW_PIECES: usize = 8192;
 
-pub(super) fn nets_tangent_along_shared_row(a: &Net, b: &Net, sine: f64) -> Result<bool> {
+pub(super) fn nets_tangent_along_shared_row(
+    kernel: &Kernel,
+    a: &Net,
+    b: &Net,
+    sine: f64,
+) -> Result<bool> {
     if !(sine.is_finite() && sine > 0.0 && sine < 1.0) {
         return Ok(false);
     }
@@ -2108,6 +2113,9 @@ pub(super) fn nets_tangent_along_shared_row(a: &Net, b: &Net, sine: f64) -> Resu
                 continue 'pairs;
             }
             budget -= 1;
+            // each piece costs two enclosures, and a pair of rows up to the budget's pieces: a
+            // cancel is seen between them (#35649 review)
+            kernel.check_cancelled(super::LOCAL_OP)?;
             // the piece on `b`'s row: the same parameters, or `1 - t` where the rows run
             // against each other (on [0, 1], as `same_row` requires)
             let (j0, j1) = if reversed {
@@ -2151,6 +2159,117 @@ pub(super) fn nets_tangent_along_shared_row(a: &Net, b: &Net, sine: f64) -> Resu
         return Ok(true);
     }
     Ok(false)
+}
+
+/// Whether the nets `a` and `b` are tangent over one piece of the edge they meet at
+/// (`over`, `mid` and `h` as [`section_nets_meet`] takes them): the normals of both, each
+/// enclosed over the span of its own boundary row the piece runs over ([`Net::jet`]), are
+/// within the angle whose sine is `sine`.
+///
+/// The edge lies on a boundary row of each net (the row the middle's foot is on). The piece
+/// is found on that row by its length: every point of it lies within `L = |c'| |h|` of the
+/// middle's point along the edge (`c'` enclosed over the piece), and the edge within the
+/// nets' tolerance of the row, so a window of the row's parameter around the foot whose
+/// least speed `m` gives `m w >= L + 2 tol` on each side, or that ends where the row does,
+/// holds the whole piece. The two rows need not be one curve.
+///
+/// Where two walls turn tangent at one end of their edge (a loft from a polygon to a
+/// circle, #35649), the crossing of their offsets runs into a double root at that end, which
+/// no box proves: the pieces next to it, halved until their normals agree within the
+/// tangency tolerance, are tangent instead.
+///
+/// # Errors
+///
+/// A cancel.
+pub(super) fn nets_tangent_over_piece(
+    a: &Net,
+    b: &Net,
+    over: &Moving,
+    mid: &Moving,
+    h: Ivl,
+    sine: f64,
+) -> Result<bool> {
+    if !(sine.is_finite() && sine > 0.0 && sine < 1.0) {
+        return Ok(false);
+    }
+    let reach = round_up(length_bound(over.p_rate) * h.mag() + 2.0 * a.tolerance.max(b.tolerance));
+    if !reach.is_finite() {
+        return Ok(false);
+    }
+    let p = middle(mid.p);
+    let (Some(ja), Some(jb)) = (
+        row_jet_over_piece(a, p, reach)?,
+        row_jet_over_piece(b, p, reach)?,
+    ) else {
+        return Ok(false);
+    };
+    let (na, nb) = (cross(ja.su, ja.sv), cross(jb.su, jb.sv));
+    let least = |n: I3| n.iter().map(|x| x.mig() * x.mig()).sum::<f64>();
+    let apart = length_bound(cross(na, nb));
+    // `|na × nb| <= sine |na| |nb|`, squared, with a margin for the rounding of the products
+    let room = sine * sine * least(na) * least(nb) * (1.0 - 1e-12);
+    Ok(apart.is_finite() && apart * apart <= room)
+}
+
+/// The jet of `n` over the span of the boundary row through the foot of `p` that holds every
+/// point of the row within arc length `reach` of the foot ([`nets_tangent_over_piece`]), or
+/// `None` where the foot is on no boundary row, or no such span is enclosed.
+///
+/// # Errors
+///
+/// A cancel.
+fn row_jet_over_piece(n: &Net, p: Vec3, reach: f64) -> Result<Option<Jet>> {
+    let Some([u, v]) = n.foot(p, None)? else {
+        return Ok(None);
+    };
+    let [(u0, u1), (v0, v1)] = n.range;
+    // the side the foot stands on: sides 0 and 1 stand at u0 and u1 and run along v
+    let near = |x: f64, end: f64, lo: f64, hi: f64| (x - end).abs() <= 1e-9 * (hi - lo).abs();
+    let side = if near(u, u0, u0, u1) {
+        0
+    } else if near(u, u1, u0, u1) {
+        1
+    } else if near(v, v0, v0, v1) {
+        2
+    } else if near(v, v1, v0, v1) {
+        3
+    } else {
+        return Ok(None);
+    };
+    let Some(fixed) = n.side_parameter(side) else {
+        return Ok(None);
+    };
+    let (s, lo, hi) = if side < 2 { (v, v0, v1) } else { (u, u0, u1) };
+    // the least speed along the row over a span of it
+    let speed = |j: &Jet| -> f64 {
+        let r = if side < 2 { j.sv } else { j.su };
+        sqrt(r.iter().map(|x| x.mig() * x.mig()).sum::<f64>())
+    };
+    let Some(at_foot) = n.jet_on_side(side, fixed, Ivl::from(s))? else {
+        return Ok(None);
+    };
+    let m0 = speed(&at_foot);
+    if !(m0.is_finite() && m0 > 0.0) {
+        return Ok(None);
+    }
+    let mut w = 2.0 * reach / m0;
+    for _ in 0..4 {
+        let (k0, k1) = ((s - w).max(lo), (s + w).min(hi));
+        if !(k0 <= s && s <= k1) {
+            return Ok(None);
+        }
+        let Some(j) = n.jet_on_side(side, fixed, Ivl::new(k0, k1))? else {
+            return Ok(None);
+        };
+        // each side reaches past the piece, or ends where the row does (a margin for the
+        // rounding of the products)
+        let m = speed(&j) * (1.0 - 1e-12);
+        if (k0 <= lo || m * (s - k0) >= reach) && (k1 >= hi || m * (k1 - s) >= reach) {
+            return Ok(Some(j));
+        }
+        w *= 2.0;
+    }
+    Ok(None)
 }
 
 /// Where the plane `(origin, normal)` and the nets `a` and `b` meet, near the vertex `p`:
@@ -3539,8 +3658,8 @@ mod tests {
             let end = Vec3::new(0.0, y, 0.0);
             assert!(nets_tangent_at(&a, &bent, end, sine).unwrap(), "{y}");
         }
-        assert!(!nets_tangent_along_shared_row(&a, &bent, sine).unwrap());
-        assert!(nets_tangent_along_shared_row(&a, &flat, sine).unwrap());
+        assert!(!nets_tangent_along_shared_row(&Kernel::default(), &a, &bent, sine).unwrap());
+        assert!(nets_tangent_along_shared_row(&Kernel::default(), &a, &flat, sine).unwrap());
     }
 
     /// The plane x = `x` as a bilinear net over y in [−5, 5], z in [−5, 5].

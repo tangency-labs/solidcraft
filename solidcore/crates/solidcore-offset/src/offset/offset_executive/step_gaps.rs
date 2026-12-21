@@ -835,9 +835,11 @@ impl OffsetExecutive {
                             continue;
                         }
                         let sv = b.vertex(v)?.point;
-                        // both ends within the vertex's tolerance: the joint is covered, as a gap
-                        // of a few tolerances is closed in `close_loop_gap` (#34749)
-                        let vt = b.vertex(v)?.tolerance.min(tolerance_gap(b));
+                        // both ends within half the vertex's tolerance, as the tolerance pass
+                        // asks of a vertex's edges (validity-and-tolerances.md): the joint is
+                        // covered, as a gap of a few tolerances is closed in `close_loop_gap`
+                        // (#34749, #35649 review)
+                        let vt = (0.5 * b.vertex(v)?.tolerance).min(tolerance_gap(b));
                         if end.distance(sv) <= vt && start.distance(sv) <= vt {
                             continue;
                         }

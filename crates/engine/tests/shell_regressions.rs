@@ -862,6 +862,114 @@ fn an_outward_shell_of_a_loft_from_a_rounded_rectangle_to_a_circle_builds() {
     }
 }
 
+/// #35649: every outward and two-sided shell of the hard lofts the case generator makes that
+/// this PR builds and main refused ("how far its neighbours extend to meet it has no certified
+/// bound"), and every outward or two-sided shell of the same bodies main already built, each
+/// checked for one sound body (shelled closed, an outer and an inner shell; opened, one shell)
+/// with the volume the PR's build gives (relative 1e-4). The
+/// bodies: the issue's rounded rectangle to a circle, a waisted loft of three sections, and a
+/// leaning ellipse to a circle; each shelled closed, with its bottom open and with its top open,
+/// at 0.5 to 3 mm (the four that take over 15 s in a release build stay in the local case runs).
+/// A change to the reach of B-spline walls that refuses one of them again, or
+/// builds it into another shape, fails here and names the case. The cases run on threads, as
+/// each is its own session.
+#[test]
+fn every_hard_loft_shell_this_pr_builds_keeps_building_with_its_volume() {
+    let bodies: &[(&str, &str)] = &[
+        (
+            "issue",
+            "[{\"command\": \"sketch.create\", \"params\": {\"plane\": {\"origin\": [0, 0, 0], \"x_dir\": [1, 0, 0], \"y_dir\": [0, 1, 0]}}}, {\"command\": \"sketch.rectangle.rounded\", \"params\": {\"p0\": [-35, -25], \"p1\": [35, 25], \"radius\": \"12\"}}, {\"command\": \"sketch.finish\", \"params\": {}}, {\"command\": \"sketch.create\", \"params\": {\"plane\": {\"origin\": [0, 0, 17.5], \"x_dir\": [1, 0, 0], \"y_dir\": [0, 1, 0]}}}, {\"command\": \"sketch.circle.center\", \"params\": {\"center\": [0, 0], \"radius\": \"20\"}}, {\"command\": \"sketch.finish\", \"params\": {}}, {\"command\": \"solid.loft\", \"params\": {\"sections\": [{\"sketch\": 1}, {\"sketch\": 2}]}}]",
+        ),
+        (
+            "waist",
+            "[{\"command\": \"sketch.create\", \"params\": {\"plane\": {\"origin\": [0, 0, 0], \"x_dir\": [1, 0, 0], \"y_dir\": [0, 1, 0]}}}, {\"command\": \"sketch.rectangle.rounded\", \"params\": {\"p0\": [-30, -20], \"p1\": [30, 20], \"radius\": \"8\"}}, {\"command\": \"sketch.finish\", \"params\": {}}, {\"command\": \"sketch.create\", \"params\": {\"plane\": {\"origin\": [0, 0, 20], \"x_dir\": [1, 0, 0], \"y_dir\": [0, 1, 0]}}}, {\"command\": \"sketch.circle.center\", \"params\": {\"center\": [0, 0], \"radius\": \"14\"}}, {\"command\": \"sketch.finish\", \"params\": {}}, {\"command\": \"sketch.create\", \"params\": {\"plane\": {\"origin\": [0, 0, 40], \"x_dir\": [1, 0, 0], \"y_dir\": [0, 1, 0]}}}, {\"command\": \"sketch.rectangle.rounded\", \"params\": {\"p0\": [-22, -22], \"p1\": [22, 22], \"radius\": \"6\"}}, {\"command\": \"sketch.finish\", \"params\": {}}, {\"command\": \"solid.loft\", \"params\": {\"sections\": [{\"sketch\": 1}, {\"sketch\": 2}, {\"sketch\": 3}]}}]",
+        ),
+        (
+            "lean",
+            "[{\"command\": \"sketch.create\", \"params\": {\"plane\": {\"origin\": [0, 0, 0], \"x_dir\": [1, 0, 0], \"y_dir\": [0, 1, 0]}}}, {\"command\": \"sketch.ellipse\", \"params\": {\"center\": [0, 0], \"major\": [30, 0], \"minor_radius\": 18}}, {\"command\": \"sketch.finish\", \"params\": {}}, {\"command\": \"sketch.create\", \"params\": {\"plane\": {\"origin\": [0, 0, 35], \"x_dir\": [1, 0, 0], \"y_dir\": [0, 1, 0]}}}, {\"command\": \"sketch.circle.center\", \"params\": {\"center\": [12, 6], \"radius\": \"10\"}}, {\"command\": \"sketch.finish\", \"params\": {}}, {\"command\": \"solid.loft\", \"params\": {\"sections\": [{\"sketch\": 1}, {\"sketch\": 2}]}}]",
+        ),
+    ];
+    // (case, body, faces left open, direction, wall in mm, volume in mm³, refused on main)
+    let cases: &[(&str, &str, &str, &str, &str, f64, bool)] = &[
+        ("issue_bottom_outside_0.5", "issue", "[[0, 0, 0]]", "outside", "0.5", 2542.9, true),
+        ("issue_bottom_outside_1", "issue", "[[0, 0, 0]]", "outside", "1", 5191.2, true),
+        ("issue_bottom_outside_2", "issue", "[[0, 0, 0]]", "outside", "2", 10812.0, true),
+        ("issue_bottom_outside_3", "issue", "[[0, 0, 0]]", "outside", "3", 16879.5, true),
+        ("issue_closed_both_0.5", "issue", "[]", "both", "0.5", 4179.6, true),
+        ("issue_closed_both_1", "issue", "[]", "both", "1", 8361.6, true),
+        ("issue_closed_both_2", "issue", "[]", "both", "2", 16741.9, true),
+        ("issue_closed_both_3", "issue", "[]", "both", "3", 25159.8, true),
+        ("issue_closed_outside_0.5", "issue", "[]", "outside", "0.5", 4319.4, true),
+        ("issue_closed_outside_1", "issue", "[]", "outside", "1", 8925.3, true),
+        ("issue_closed_outside_2", "issue", "[]", "outside", "2", 19034.6, true),
+        ("issue_closed_outside_3", "issue", "[]", "outside", "3", 30403.8, true),
+        ("issue_top_outside_2", "issue", "[[0, 0, 17.5]]", "outside", "2", 16051.1, true),
+        ("issue_top_outside_3", "issue", "[[0, 0, 17.5]]", "outside", "3", 25551.6, true),
+        ("waist_bottom_outside_0.5", "waist", "[[0, 0, 0]]", "outside", "0.5", 3970.4, true),
+        ("waist_closed_both_0.5", "waist", "[]", "both", "0.5", 5000.4, true),
+        ("waist_closed_both_1", "waist", "[]", "both", "1", 10009.6, true),
+        ("waist_closed_outside_0.5", "waist", "[]", "outside", "0.5", 5250.5, true),
+        ("lean_bottom_both_0.5", "lean", "[[0, 0, 0]]", "both", "0.5", 2221.4, false),
+        ("lean_bottom_both_1", "lean", "[[0, 0, 0]]", "both", "1", 4443.3, false),
+        ("lean_bottom_both_2", "lean", "[[0, 0, 0]]", "both", "2", 8890.5, false),
+        ("lean_bottom_both_3", "lean", "[[0, 0, 0]]", "both", "3", 13345.6, false),
+        ("lean_bottom_outside_0.5", "lean", "[[0, 0, 0]]", "outside", "0.5", 2269.8, false),
+        ("lean_bottom_outside_1", "lean", "[[0, 0, 0]]", "outside", "1", 4637.8, false),
+        ("lean_bottom_outside_2", "lean", "[[0, 0, 0]]", "outside", "2", 9676.4, false),
+        ("lean_bottom_outside_3", "lean", "[[0, 0, 0]]", "outside", "3", 15131.8, false),
+        ("lean_closed_both_0.5", "lean", "[]", "both", "0.5", 3069.8, false),
+        ("lean_closed_both_1", "lean", "[]", "both", "1", 6141.1, false),
+        ("lean_closed_both_2", "lean", "[]", "both", "2", 12294.2, false),
+        ("lean_closed_both_3", "lean", "[]", "both", "3", 18471.5, false),
+        ("lean_closed_outside_0.5", "lean", "[]", "outside", "0.5", 3167.1, false),
+        ("lean_closed_outside_1", "lean", "[]", "outside", "1", 6533.2, false),
+        ("lean_closed_outside_2", "lean", "[]", "outside", "2", 13886.8, false),
+        ("lean_closed_outside_3", "lean", "[]", "outside", "3", 22109.2, false),
+        ("lean_top_both_0.5", "lean", "[[12, 6, 35]]", "both", "0.5", 2912.6, false),
+        ("lean_top_both_1", "lean", "[[12, 6, 35]]", "both", "1", 5826.3, false),
+        ("lean_top_both_2", "lean", "[[12, 6, 35]]", "both", "2", 11660.6, false),
+        ("lean_top_both_3", "lean", "[[12, 6, 35]]", "both", "3", 17511.3, false),
+        ("lean_top_outside_0.5", "lean", "[[12, 6, 35]]", "outside", "0.5", 2995.3, false),
+        ("lean_top_outside_1", "lean", "[[12, 6, 35]]", "outside", "1", 6159.2, false),
+        ("lean_top_outside_2", "lean", "[[12, 6, 35]]", "outside", "2", 13008.6, false),
+        ("lean_top_outside_3", "lean", "[[12, 6, 35]]", "outside", "3", 20580.7, false),
+    ];
+    let failures: Vec<String> = std::thread::scope(|scope| {
+        let runs: Vec<_> = cases
+            .iter()
+            .map(|&(name, body, faces, direction, t, volume, _)| {
+                scope.spawn(move || -> Result<(), String> {
+                    let (_, commands) = bodies.iter().find(|(b, _)| *b == body).ok_or("no body")?;
+                    let commands: Vec<serde_json::Value> = serde_json::from_str(commands).map_err(|e| e.to_string())?;
+                    let mut s = crate::session();
+                    for c in &commands {
+                        s.execute(c["command"].as_str().unwrap_or(""), &c["params"]).map_err(|e| format!("{name}: {c}: {e}"))?;
+                    }
+                    let faces: serde_json::Value = serde_json::from_str(faces).map_err(|e| e.to_string())?;
+                    let shell = json!({"body": "Body1", "faces": faces, "thickness": format!("{t} mm"), "direction": direction});
+                    s.execute("solid.shell", &shell).map_err(|e| format!("{name}: refused: {e}"))?;
+                    let st = s.model.state();
+                    let [b] = st.bodies.as_slice() else {
+                        return Err(format!("{name}: {} bodies", st.bodies.len()));
+                    };
+                    // shelled closed, the body keeps its inside as a void: an outer and an inner shell
+                    let shells = if faces.as_array().is_some_and(Vec::is_empty) { 2 } else { 1 };
+                    if b.body.shell_count() != shells || !b.body.validity().is_empty() {
+                        return Err(format!("{name}: {} shells, {:?}", b.body.shell_count(), b.body.validity()));
+                    }
+                    let got = solidcraft_kernel::measure(&b.body).map_err(|e| e.to_string())?.volume;
+                    if (got - volume).abs() > 1e-4 * volume {
+                        return Err(format!("{name}: volume {got}, the PR's build gives {volume}"));
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        runs.into_iter().filter_map(|r| r.join().unwrap_or_else(|_| Err("panicked".into())).err()).collect()
+    });
+    assert!(failures.is_empty(), "{} of {} shells: {failures:#?}", failures.len(), cases.len());
+}
+
 /// The volume and outside area of the one body.
 fn volume_and_area(s: &Session) -> (f64, f64) {
     let st = s.model.state();

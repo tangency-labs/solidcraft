@@ -2864,6 +2864,7 @@ fn quadric_net_piece(
 ///
 /// A cancel; those of the Bézier extraction.
 fn tangent_offsets(
+    k: &Kernel,
     b: &Brep,
     e: crate::topology::EdgeId,
     a: &net::Net,
@@ -2878,7 +2879,7 @@ fn tangent_offsets(
     }
     // tangent along the whole row the two share, enclosed span by span: equal normals at the
     // pieces' ends below do not hold between them (#35649 review)
-    if !net::nets_tangent_along_shared_row(a, c, sine)? {
+    if !net::nets_tangent_along_shared_row(k, a, c, sine)? {
         return Ok(None);
     }
     let Some(pieces) = edge_pieces(b, e)?.filter(|w| !w.is_empty()) else {
@@ -4723,12 +4724,42 @@ pub fn local_extension_reach_across(
                     // two offsets of nets tangent along the edge meet on its offset, where the
                     // executive mates them (a tangent sector is not intersected): a double
                     // root, which no box proves, at the offset distance (#35649)
-                    if let Some(d) = tangent_offsets(b, e, first, second, tangent_sine)? {
+                    if let Some(d) = tangent_offsets(k, b, e, first, second, tangent_sine)? {
                         (d, false, false)
                     } else {
                         let guess = std::cell::Cell::new(None);
+                        // offsets of one distance whose walls turn tangent at one end of the
+                        // edge: the pieces next to it, where no crossing is proved, are
+                        // bounded as a tangent edge is wherever the walls are tangent over
+                        // them (#35649: a loft from a hexagon to a circle)
+                        let one_distance = match (first.offset_distance(), second.offset_distance())
+                        {
+                            (Some(x), Some(y)) if x == y && x.is_finite() => Some(x),
+                            _ => None,
+                        };
                         let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
-                            net_pair_piece(over, mid, dt, first, second, &guess)
+                            let found = net_pair_piece(over, mid, dt, first, second, &guess)?;
+                            if let (PieceBound::Unknown, Some(d)) = (&found, one_distance) {
+                                if tangent_sine < 1.0
+                                    && net::nets_tangent_over_piece(
+                                        first,
+                                        second,
+                                        &moving_of(over),
+                                        &moving_of(mid),
+                                        dt,
+                                        tangent_sine,
+                                    )?
+                                {
+                                    return Ok(PieceBound::Value {
+                                        upper: round_up(
+                                            d.abs() / sqrt(1.0 - tangent_sine * tangent_sine),
+                                        ),
+                                        lower: 0.0,
+                                        crosses: false,
+                                    });
+                                }
+                            }
+                            Ok(found)
                         };
                         let pair = EdgeQuantity::Meeting(
                             own_face.min(other_face),
