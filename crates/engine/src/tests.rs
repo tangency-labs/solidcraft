@@ -13594,7 +13594,8 @@ fn params_docs_list_working_parameters() {
 }
 
 /// Every body-creating feature documents the keys `add_feature` reads for all of them (`name`,
-/// `body_name`), and those that take `targets` say so (#271).
+/// `body_name`), and those that take `targets` say so (#271). Every feature command whose contract
+/// takes `body_names` or `all_bodies_touched` names it in its note (`feature_common_doc!`).
 #[test]
 fn feature_params_docs_list_shared_keys() {
     let mut s = Session::default();
@@ -13610,6 +13611,49 @@ fn feature_params_docs_list_shared_keys() {
     for id in with_targets {
         assert!(params(id).contains("targets?"), "{id}: {}", params(id));
     }
+
+    // The options the shared contract types give many feature commands. `participants` is left
+    // out on purpose: the engine writes it itself when a feature is redefined, and a description
+    // would invite programs to set it.
+    const SHARED: [&str; 2] = ["body_names", "all_bodies_touched"];
+    // Only these six families for now; commands of other families that take the same options
+    // (body, mesh, parts…) are not checked yet.
+    const FAMILIES: [&str; 6] = ["solid.", "surface.", "sheet.", "construct.", "frame.", "plastic."];
+    // `key?:` or `key:`, not part of a longer word.
+    let names = |doc: &str, key: &str| {
+        doc.match_indices(key).any(|(i, _)| {
+            let before = doc[..i].chars().next_back();
+            let after = doc[i + key.len()..].chars().next();
+            !before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') && matches!(after, Some('?' | ':'))
+        })
+    };
+    let (mut missing, mut extra) = (Vec::new(), Vec::new());
+    for c in crate::cmd::command_specs() {
+        if !FAMILIES.iter().any(|f| c.id.starts_with(f)) {
+            continue;
+        }
+        let Some(contract) = c.contract else { continue };
+        let keys = contract.allowed_keys();
+        for key in SHARED {
+            if keys.contains(key) && !names(c.params, key) {
+                missing.push(format!("{} ({key})", c.id));
+            }
+        }
+        // The shared text describes `name` and `body_name` too: a note names none of these four
+        // unless the contract takes it.
+        for key in SHARED.iter().chain(&["name", "body_name"]) {
+            if !keys.contains(*key) && names(c.params, key) {
+                extra.push(format!("{} ({key})", c.id));
+            }
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "{} note(s) do not name an option the contract takes (add `feature_common_doc!()`): {}",
+        missing.len(),
+        missing.join(", ")
+    );
+    assert!(extra.is_empty(), "{} note(s) name an option the contract does not take: {}", extra.len(), extra.join(", "));
 }
 
 #[test]
