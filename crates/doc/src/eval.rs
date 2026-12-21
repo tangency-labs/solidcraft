@@ -194,6 +194,8 @@ pub struct ModelBody {
     /// For a piece a cut or intersect split off a body (past its first, which keeps the body's
     /// name): that body's name, so the piece can take its material and look.
     pub split_from: Option<String>,
+    /// Parent body and join that separated this piece through separate touching.
+    pub(crate) separated_from: Option<(String, u64)>,
     /// Material a cut that keeps what it removes took from a body (`Feature::keep_removed`,
     /// #29393): its name is stored in its feature's `kept_names`, not in its `body_names`.
     pub kept_removed: bool,
@@ -546,6 +548,7 @@ impl ModelBody {
             component: 0,
             transferred: false,
             split_from: None,
+            separated_from: None,
             kept_removed: false,
             imported: None,
             envelope: false,
@@ -2484,16 +2487,24 @@ impl ModelState {
         };
         // The bodies before the feature by name, in their order (names repeat only in damaged
         // states): every lookup below is the first match of a linear search, without walking
-        // every earlier body for every body, after every feature.
-        let mut by_name: std::collections::HashMap<&str, Vec<&ModelBody>> = std::collections::HashMap::with_capacity(before.bodies.len());
-        for old in &before.bodies {
-            by_name.entry(old.name.as_str()).or_default().push(old);
+        // every earlier body for every body, after every feature. Chained, so a feature costs
+        // two allocations rather than one per body: the first place of each name, and from each
+        // place the next one with that name.
+        let mut first: std::collections::HashMap<&str, usize> = std::collections::HashMap::with_capacity(before.bodies.len());
+        let mut next = vec![usize::MAX; before.bodies.len()];
+        for (i, old) in before.bodies.iter().enumerate().rev() {
+            if let Some(later) = first.insert(old.name.as_str(), i)
+                && let Some(slot) = next.get_mut(i)
+            {
+                *slot = later;
+            }
         }
         let mut touched: Vec<String> = Vec::new();
         for b in &mut self.bodies {
-            let olds: &[&ModelBody] = by_name.get(b.name.as_str()).map(Vec::as_slice).unwrap_or_default();
+            let start = first.get(b.name.as_str()).copied();
+            let olds = || std::iter::successors(start, |&i| next.get(i).copied().filter(|&j| j != usize::MAX)).filter_map(|i| before.bodies.get(i));
             if !matches!(f.kind, FeatureKind::BodyTransfer { .. })
-                && let Some(old) = olds.iter().find(|old| old.transferred)
+                && let Some(old) = olds().find(|old| old.transferred)
             {
                 b.transferred = true;
                 b.component = old.component;
@@ -2506,11 +2517,11 @@ impl ModelState {
             }
             // An in-place operation can replace the solid while keeping its producer.
             if b.frame_member_line.is_none()
-                && let Some(old) = olds.iter().find(|old| old.feature == b.feature)
+                && let Some(old) = olds().find(|old| old.feature == b.feature)
             {
                 b.frame_member_line = old.frame_member_line.clone();
             }
-            let kept = olds.iter().find(|x| x.body.same(&b.body));
+            let kept = olds().find(|x| x.body.same(&b.body));
             match kept {
                 Some(x) => {
                     b.key = x.key;
@@ -2536,14 +2547,14 @@ impl ModelState {
                     }
                     if !saved && !matches!(f.kind, FeatureKind::BodyTransfer { .. }) {
                         let mut cell = crate::naming::NameCell::traced(Some(origin.clone()), b.lineage());
-                        if f.id == b.feature && crate::naming::makes_body_alone(&f.kind) && olds.is_empty() {
+                        if f.id == b.feature && crate::naming::makes_body_alone(&f.kind) && start.is_none() {
                             cell.cached_construction = Some(f.id);
                         }
                         b.names = cell;
                     }
                     // Faces split on purpose stay split through later features (for export).
                     if b.body.split_lines().is_none()
-                        && let Some(lines) = olds.first().and_then(|x| x.body.split_lines())
+                        && let Some(lines) = olds().next().and_then(|x| x.body.split_lines())
                     {
                         b.body = b.body.clone().with_split_lines(Some(lines.clone()));
                         b.mirrored_mesh = None;
@@ -2552,7 +2563,7 @@ impl ModelState {
                     // An imported look outlives the operations on the body.
                     if b.body.paint().is_none()
                         && b.body.color().is_none()
-                        && let Some(old) = olds.first()
+                        && let Some(old) = olds().next()
                     {
                         b.imported = crate::appearance::ImportedLook::of(old);
                     }
@@ -4509,6 +4520,15 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     rolled_back.hash(&mut h);
     vals.get(DESIGN_LEN).map(|v| v.v.to_bits()).hash(&mut h);
     let cached = hash_feature_json(f, steps, &mut h);
+    if f.touching == crate::Touching::Separate && feature_operation(f).unwrap_or_else(|| feature_op(f).0) == Operation::Join {
+        // The evaluator now finds unrecorded contacts on exact faces, including a spoke's
+        // line tangency to a hub. Rebuild saved joins that used the mesh candidate search;
+        // the kernel operations themselves have not changed.
+        "separate-touching-exact-faces-and-origin-disjoint-pieces".hash(&mut h);
+    }
+    if matches!(&f.kind, FeatureKind::Pattern { features, .. } | FeatureKind::Mirror { features, .. } if !features.is_empty()) {
+        "join-copies-follow-split-targets-excluding-earlier-pieces".hash(&mut h);
+    }
     // An import read, and a Repair evaluated, with the tolerance heal off are other results.
     if steps.heal_off && matches!(f.kind, FeatureKind::Import { .. } | FeatureKind::Repair { .. }) {
         ("tolerance heal", "off").hash(&mut h);
@@ -6429,6 +6449,11 @@ impl ComponentDigests {
     fn reads_digest(&self, doc: &Document, f: &Feature, st: &ModelState, read: &Reads) -> u64 {
         let mut ids = std::collections::BTreeSet::new();
         ids.insert(f.component);
+        // A transfer checks that both components exist and puts its bodies in `to`.
+        if let FeatureKind::BodyTransfer { from, to, .. } = &f.kind {
+            ids.insert(*from);
+            ids.insert(*to);
+        }
         for &i in &read.bodies {
             if let Some(b) = st.bodies.get(i) {
                 ids.insert(b.component);
@@ -7699,7 +7724,7 @@ impl Feature {
                     }
                     match &src.kind {
                         k if numeric_tool(k) && hole_references(src).is_empty() && by_name(src) => {
-                            let (op, targets, scope) = copy_targets(st, self, src);
+                            let (op, targets, scope) = copy_targets(doc, st, self, src);
                             // An earlier copy can remove the pattern component's last body. Replay then
                             // chooses another component for this source, using the state after that copy.
                             if features.len() > 1 && copies_may_use_source_component(self, src, op, &targets) {
@@ -7718,7 +7743,7 @@ impl Feature {
                                 && !extent.to_next
                                 && doc.feature(s.0).is_some_and(|x| x.component == self.component) =>
                         {
-                            let (op, targets, scope) = copy_targets(st, self, src);
+                            let (op, targets, scope) = copy_targets(doc, st, self, src);
                             read.bodies.extend(operated(&scope, (op, targets))?);
                             if extent.through_all || extent.through_all2 {
                                 read.bodies.extend(through_all_bodies(src_targets)?);
@@ -7729,7 +7754,7 @@ impl Feature {
                             if src.component == self.component && by_name(src) && doc.feature(s.0).is_some_and(|x| x.component == self.component) =>
                         {
                             revolve_axis_reads(axis, &mut read)?;
-                            let (op, targets, scope) = copy_targets(st, self, src);
+                            let (op, targets, scope) = copy_targets(doc, st, self, src);
                             read.bodies.extend(operated(&scope, (op, targets))?);
                             read.sketches.push(s.0);
                         }
@@ -7765,6 +7790,31 @@ impl Feature {
             // A turn about an edge or round face of the model reads that geometry too (#17974).
             FeatureKind::Move { rotate_about: Some(_), .. } => None,
             FeatureKind::Move { bodies: moved, .. } => bodies(named(&crate::plain::<String, _>(moved))?),
+            // A body transfer reads the bodies it moves, found by name as
+            // [`crate::body_transfer::evaluate`] finds them (the first of that name: a name held
+            // twice may read either, so it reads anything), and the components it moves them
+            // between ([`Components::reads_digest`]). Without this every transfer after a change
+            // was built again, though it reads nothing the change touched (#33250). Its metadata step
+            // ([`crate::body_transfer_sheet::remap_sheet_metadata`]) also reads the whole state's
+            // count of surface sheets and threads against a budget, and moves the moved bodies'
+            // own sheets and threads: a transfer near that budget, or moving a body that has any,
+            // is built again as before.
+            FeatureKind::BodyTransfer { bodies: moved, .. } => {
+                if moved.len() > 1000 || st.surface_sheets.len().saturating_add(st.threads.len()) > 100_000 {
+                    return None;
+                }
+                let names = crate::plain::<String, _>(moved);
+                if st.surface_sheets.iter().any(|s| names.contains(&s.body)) || st.threads.iter().any(|t| names.contains(&t.body)) {
+                    return None;
+                }
+                let mut read = Vec::with_capacity(moved.len());
+                for name in moved {
+                    let mut at = st.bodies.iter().enumerate().filter(|(_, b)| b.name == name.as_ref()).map(|(i, _)| i);
+                    let (Some(i), None) = (at.next(), at.next()) else { return None };
+                    read.push(i);
+                }
+                bodies(read)
+            }
             FeatureKind::Scale { bodies: scaled, about: None | Some(crate::ScaleAbout::Centre), .. } => {
                 bodies(named(&crate::plain::<String, _>(scaled))?)
             }
@@ -8177,14 +8227,23 @@ fn import_names_stored(f: &Feature, made: &[ModelBody]) -> Vec<bool> {
 /// Copies a body produced by feature `f` for an [`EvalCache`] change entry without retaining the
 /// superseded `before` naming chain or auxiliary cut/section caches. Replaying a change always
 /// re-stamps non-saved, non-transfer bodies in [`ModelState::stamp`].
-fn strip_change_body(b: &ModelBody, f: &Feature) -> ModelBody {
+///
+/// A transferred body keeps its names, which are worked out from the body it was moved from (and
+/// that body's earlier model state): they are detached from it here, as a cached whole state's
+/// are, so the change holds no superseded body outside the cache's budget. `None` when they cannot
+/// be detached without meshing: such a change is not cached.
+fn strip_change_body(b: &ModelBody, f: &Feature) -> Option<ModelBody> {
     let mut copy = b.clone();
     copy.cuts = Arc::default();
     copy.sections = Arc::default();
-    if !copy.names.is_saved() && !matches!(f.kind, FeatureKind::BodyTransfer { .. }) {
+    if matches!(f.kind, FeatureKind::BodyTransfer { .. }) {
+        if copy.names.retains_ancestors() {
+            copy.names = crate::naming::try_detach_for_cache(b)?;
+        }
+    } else if !copy.names.is_saved() {
         copy.names = crate::naming::NameCell::default();
     }
-    copy
+    Some(copy)
 }
 
 impl Relative {
@@ -8214,13 +8273,13 @@ impl Relative {
             }
             let fate = match next.next_if(|b| b.name == x.name) {
                 Some(b) if same(b) => Fate::Kept,
-                Some(b) => Fate::Changed(Box::new(strip_change_body(b, f))),
+                Some(b) => Fate::Changed(Box::new(strip_change_body(b, f)?)),
                 None => Fate::Removed,
             };
             changed |= !matches!(fate, Fate::Kept);
             fates.push((x.name.clone(), fate));
         }
-        let made: Vec<ModelBody> = next.map(|b| strip_change_body(b, f)).collect();
+        let made: Vec<ModelBody> = next.map(|b| strip_change_body(b, f)).collect::<Option<_>>()?;
         // Each in its own slot: a body numbered from the counter can come out with a name stored
         // in another.
         let stored = |(k, b): (usize, &ModelBody)| f.body_names.get(k) == Some(&b.name) && !names.contains(b.name.as_str());
@@ -8520,7 +8579,7 @@ impl ModelState {
                     }
                     from = j + 1;
                 }
-                None => bodies.push(Changed::Made(Box::new(strip_change_body(b, f)))),
+                None => bodies.push(Changed::Made(Box::new(strip_change_body(b, f)?))),
             }
         }
         let only_read = untouched.iter().enumerate().all(|(j, u)| *u || read.bodies.contains(&j));
@@ -10007,7 +10066,7 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
                 let mut each = PlacementReads::default();
                 match (st, crate::mat_inverse(&frame)) {
                     (Some(st), Some(inverse)) => {
-                        let (_, targets, scope) = copy_targets(st, f, src);
+                        let (_, targets, scope) = copy_targets(doc, st, f, src);
                         each.targets(st, &scope, &targets);
                         hash_placed_bodies(doc, Some(st), &each.bodies, &inverse, components, &mut h);
                         copied |= !each.bodies.is_empty();
@@ -15767,8 +15826,18 @@ fn apply_traced_with(
     let tools = if op == Operation::Intersect { intersection_tool_union(tools)? } else { tools };
     match op {
         Operation::Join => {
+            // A join restricted to one piece of an already split body must not hide
+            // disconnected material in that piece. The excluded siblings remain independent,
+            // and a tool that misses the selected piece becomes an independent body too.
+            let separate_disjoint = state.bodies.iter().enumerate().any(|(i, body)| {
+                !target_idx.contains(&i)
+                    && body
+                        .split_from
+                        .as_ref()
+                        .is_some_and(|parent| target_idx.iter().any(|i| state.bodies.get(*i).is_some_and(|target| &target.name == parent)))
+            });
             let joined = join(state, tools, &target_idx)?;
-            if f.touching == crate::Touching::Separate && !joined.all_apart {
+            if f.touching == crate::Touching::Separate && (!joined.all_apart || separate_disjoint) {
                 let mut kept = None;
                 // The pieces split off take the names stored for them in this feature's
                 // `split_names` (#30840), in the order of the bodies they came from.
@@ -15776,7 +15845,7 @@ fn apply_traced_with(
                 names.sort_by_key(|n| state.bodies.iter().position(|b| b.name == *n));
                 let (mut extra, mut split) = (0usize, Vec::new());
                 for name in names {
-                    kept = kept.max(separate_touching(state, &name, &f.split_names, &mut extra, &mut split)?);
+                    kept = kept.max(separate_touching(state, f.id, &name, &f.split_names, &mut extra, &mut split, separate_disjoint)?);
                 }
                 if !split.is_empty() {
                     state.split_off.insert(f.id, split);
@@ -16276,13 +16345,17 @@ fn join(state: &mut ModelState, tools: Vec<Traced>, target_idx: &[usize]) -> Res
 ///
 /// The pieces split off take the names in `stored` from the place `extra` keeps, where one is
 /// set and free, and their names are added to `split`; they stay the pieces of the body's own
-/// feature, so one with no stored name follows a rename of the body.
+/// feature, so one with no stored name follows a rename of the body. With excluded split
+/// siblings, `separate_disjoint` also detaches tool groups that have no contact with the target.
+#[allow(clippy::too_many_arguments)]
 fn separate_touching(
     state: &mut ModelState,
+    joining_feature: u64,
     name: &str,
     stored: &[String],
     extra: &mut usize,
     split: &mut Vec<String>,
+    separate_disjoint: bool,
 ) -> Result<Option<KeptSeparate>> {
     let Some(i) = state.bodies.iter().position(|b| b.name == name) else { return Ok(None) };
     let Some(mb) = state.bodies.get(i).filter(|b| !b.body.is_mesh() && !state.surface_sheets.iter().any(|s| s.body == name)) else { return Ok(None) };
@@ -16346,14 +16419,17 @@ fn separate_touching(
             most = most.max(Some(KeptSeparate::Touching));
         }
     }
-    let Some(most) = most else { return Ok(None) };
-    // What stays in the joined body: the groups that touch nothing, and those of the body before
-    // the feature, each unless it touches one already kept.
+    if most.is_none() && !separate_disjoint {
+        return Ok(None);
+    }
+    // Keep the original body's groups unless they touch one already kept. Ordinarily
+    // disconnected groups stay too; with excluded split siblings, detached tools stay apart.
     let mut anchor = groups_from_body(mb, &groups).filter(|a| a.contains(&true)).unwrap_or_default();
     if anchor.is_empty() {
         anchor = (0..groups.len()).map(|g| g == 0).collect();
     }
-    let mut stays: Vec<bool> = touches.iter().map(Vec::is_empty).collect();
+    let mut stays: Vec<bool> =
+        touches.iter().enumerate().map(|(g, t)| t.is_empty() && (!separate_disjoint || anchor.get(g) == Some(&true))).collect();
     for g in 0..groups.len() {
         let free = touches.get(g).is_some_and(|t| !t.iter().any(|h| stays.get(*h) == Some(&true)));
         if free
@@ -16365,13 +16441,19 @@ fn separate_touching(
     }
     let mut kept: Vec<usize> = groups.iter().zip(&stays).filter(|(_, s)| **s).flat_map(|(g, _)| g.iter().copied()).collect();
     kept.sort_unstable();
+    let touching_pieces: Vec<bool> = touches.iter().zip(&stays).filter(|(_, stays)| !**stays).map(|(contacts, _)| !contacts.is_empty()).collect();
     let parts: Vec<Vec<usize>> = std::iter::once(kept).chain(groups.into_iter().zip(&stays).filter(|(_, s)| !**s).map(|(g, _)| g)).collect();
     let pieces = mb.body.parts(&parts)?;
     let mut taken: std::collections::BTreeSet<String> = state.bodies.iter().map(|b| b.name.clone()).collect();
-    let named = named_pieces_of(mb, pieces, &mut taken, mb.feature, stored, extra);
+    let mut named = named_pieces_of(mb, pieces, &mut taken, mb.feature, stored, extra);
+    for (piece, touching) in named.iter_mut().skip(1).zip(touching_pieces) {
+        if touching {
+            piece.separated_from = Some((mb.name.clone(), joining_feature));
+        }
+    }
     split.extend(named.iter().skip(1).map(|b| b.name.clone()));
     state.bodies.splice(i..=i, named);
-    Ok(Some(most))
+    Ok(most)
 }
 
 /// The pairs of `pieces` (positions) that touch though `touches` (the pieces each touches, as
@@ -16379,48 +16461,22 @@ fn separate_touching(
 /// within the larger of their record tolerances. A distance only the meshes give is not trusted
 /// to say they touch.
 fn unrecorded_touches(pieces: &[Body], touches: &[Vec<usize>]) -> Result<Vec<[usize; 2]>> {
-    // Prefilter candidate pairs in the kernel using tolerance-grown exact bounding boxes before
-    // building any fine meshes: pieces whose boxes do not meet cannot have exact distance within
-    // `max(tol_a, tol_b)`.
-    let candidates: Vec<[usize; 2]> =
-        kernel::overlapping_piece_pairs(pieces).into_iter().filter(|&[a, b]| !touches.get(a).is_some_and(|t| t.contains(&b))).collect();
-    if candidates.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    // Only mesh the pieces that actually participate in a candidate overlapping pair.
-    let mut needed = vec![false; pieces.len()];
-    for &[a, b] in &candidates {
-        if let Some(slot) = needed.get_mut(a) {
-            *slot = true;
-        }
-        if let Some(slot) = needed.get_mut(b) {
-            *slot = true;
-        }
-    }
-    let meshes: Vec<Option<(solidcraft_geom::Mesh, f64)>> = pieces
-        .iter()
-        .zip(&needed)
-        .map(|(p, &need)| {
-            if !need {
-                return Ok(None);
-            }
-            let chord = (p.size() * 1e-4).max(1e-6);
-            Ok(Some((p.mesh(&kernel::MeshTolerance::chord(chord))?, chord)))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let shapes: Vec<Option<kernel::DistanceShape>> =
-        pieces.iter().zip(&meshes).map(|(p, m)| m.as_ref().map(|(mesh, chord)| kernel::DistanceShape::new(p, mesh, *chord))).collect();
     let mut out = Vec::new();
-    for [a, b] in candidates {
-        let (Some(Some(sa)), Some(Some(sb)), Some(pa), Some(pb)) = (shapes.get(a), shapes.get(b), pieces.get(a), pieces.get(b)) else {
-            continue;
-        };
-        if !sa.bounds().meets(&sb.bounds()) {
+    for [a, b] in kernel::overlapping_piece_pairs(pieces) {
+        if touches.get(a).is_some_and(|t| t.contains(&b)) {
             continue;
         }
+        let (Some(pa), Some(pb)) = (pieces.get(a), pieces.get(b)) else { continue };
         let tol = pa.tolerance().max(pb.tolerance());
-        if kernel::body_distance(sa, sb, tol)?.is_some_and(|d| d.exact && d.distance <= tol) {
+        let touching = match pa.touches_within(pb, tol)? {
+            Some(touching) => touching,
+            None => {
+                let faces_a: Vec<_> = (0..pa.face_count()).collect();
+                let faces_b: Vec<_> = (0..pb.face_count()).collect();
+                kernel::faces_closest(pa, &faces_a, pb, &faces_b)?.is_some_and(|d| d.exact && d.distance <= tol)
+            }
+        };
+        if touching {
             out.push([a, b]);
         }
     }
@@ -16576,6 +16632,9 @@ fn named_pieces_of(
         // piece's body a later piece's name and mark, so the first carries the frame too.
         piece.source_transform = mb.source_transform.clone();
         piece.support_frame = mb.support_frame.clone();
+        if k == 0 {
+            piece.separated_from = mb.separated_from.clone();
+        }
         if k > 0 {
             piece.split_from = Some(mb.name.clone());
             // A piece stays with the body, in its component and its frame, as Split Body's pieces
@@ -29889,7 +29948,7 @@ fn copied_scope(doc: &Document, st: &ModelState, src: &Feature, depth: usize) ->
     for g in ids.iter().filter_map(|id| doc.feature(id.0)).filter(|g| !g.suppressed) {
         let inner = if depth < 8 { copied_scope(doc, st, g, depth + 1) } else { Vec::new() };
         let names = if inner.is_empty() {
-            let (op, targets, scope) = copy_targets(st, src, g);
+            let (op, targets, scope) = copy_targets(doc, st, src, g);
             if op == Operation::NewBody {
                 continue;
             }
@@ -29921,7 +29980,7 @@ fn copy_part_scope(doc: &Document, st: &ModelState, copier: &Feature, g: &Featur
     if !inner.is_empty() {
         return inner;
     }
-    let (op, targets, scope) = copy_targets(st, copier, g);
+    let (op, targets, scope) = copy_targets(doc, st, copier, g);
     if op == Operation::NewBody {
         return st.bodies.iter().filter(|b| !b.envelope && b.feature == copier.id).map(|b| b.name.clone()).collect();
     }
@@ -30425,7 +30484,7 @@ fn replay_planned(
         f: &'a Feature,
         src: &Feature,
     ) -> (Operation, Vec<String>, std::borrow::Cow<'a, Feature>) {
-        let (op, targets, scoped) = copy_targets(st, f, src);
+        let (op, targets, scoped) = copy_targets(doc, st, f, src);
         // A mirrored hole carried into another component by a body transfer cuts that body.
         if let Some(body) = transferred_mirror_hole(doc, st, f, src) {
             return (op, vec![body.name.clone()], scoped);
@@ -30668,7 +30727,7 @@ fn replay_planned(
     // new body is kept as built while a cut follows it; at the cut, the part of the cut inside the
     // new bodies it was made in is cut from the pattern's other new bodies, as for a join above.
     let last_cut = if matches!(f.kind, FeatureKind::Pattern { join: true, .. }) {
-        plan.iter().rposition(|(src, _, _)| copy_targets(st, f, src).0 == Operation::Cut)
+        plan.iter().rposition(|(src, _, _)| copy_targets(doc, st, f, src).0 == Operation::Cut)
     } else {
         None
     };
@@ -30679,7 +30738,7 @@ fn replay_planned(
         Some(last) => plan
             .iter()
             .take(last + 1)
-            .map(|(src, _, _)| if copy_targets(st, f, src).0 == Operation::Cut { bodies_cut_by(st, src) } else { Vec::new() })
+            .map(|(src, _, _)| if copy_targets(doc, st, f, src).0 == Operation::Cut { bodies_cut_by(st, src) } else { Vec::new() })
             .collect(),
         None => Vec::new(),
     };
@@ -31448,7 +31507,7 @@ fn replay_planned(
             new_bodies.extend(own_tools.into_iter().map(|tool| NewBodyTool { feature: src.id, instance: None, tool }));
             // The copies are read only by a later cut that names its bodies (below).
             let named_cut_follows = plan.get(index + 1..).into_iter().flatten().any(|(later, _, _)| {
-                let (op, targets, _) = copy_targets(st, f, later);
+                let (op, targets, _) = copy_targets(doc, st, f, later);
                 op == Operation::Cut && !targets.is_empty()
             });
             if named_cut_follows {
@@ -31655,7 +31714,7 @@ fn transferred_mirror_hole<'a>(doc: &Document, st: &'a ModelState, f: &Feature, 
 /// none. That is `f`, or `f` in `src`'s component for an untargeted join, cut or intersect where
 /// `f`'s component has no body for it (#12996), those `f`'s earlier copies made aside: a join's
 /// copies join that component's bodies, as the join did, not new bodies of `f` (#19451).
-fn copy_targets<'a>(st: &ModelState, f: &'a Feature, src: &Feature) -> (Operation, Vec<String>, std::borrow::Cow<'a, Feature>) {
+fn copy_targets<'a>(doc: &Document, st: &ModelState, f: &'a Feature, src: &Feature) -> (Operation, Vec<String>, std::borrow::Cow<'a, Feature>) {
     let (op, mut targets) = match &src.kind {
         // A Combine's copies change its target as the Combine did; a new body joins, as there.
         FeatureKind::Combine { target, operation, .. } => {
@@ -31675,6 +31734,35 @@ fn copy_targets<'a>(st: &ModelState, f: &'a Feature, src: &Feature) -> (Operatio
     }
     // A part-scoped source's copies take part in the part's bodies, as the source does.
     let targets = if targets.is_empty() && tf.is_empty() { effective_participants(st, src).into_owned() } else { targets };
+    // Only separate-touching splits by this join or subsequent joins extend its targets.
+    // Deliberate splits and pieces already separate before the source remain independent.
+    let targets = if op == Operation::Join && !targets.is_empty() {
+        let mut descendants = targets.clone();
+        loop {
+            let before = descendants.len();
+            for body in &st.bodies {
+                if body.separated_from.as_ref().is_some_and(|(parent, join)| {
+                    descendants.contains(parent) && (*join == src.id || feature_precedes(doc, src.id, *join)) && feature_precedes(doc, *join, f.id)
+                }) && !descendants.contains(&body.name)
+                {
+                    descendants.push(body.name.clone());
+                }
+            }
+            if descendants.len() == before {
+                break;
+            }
+        }
+        let mut ordered: Vec<String> = st.bodies.iter().filter(|b| descendants.contains(&b.name)).map(|b| b.name.clone()).collect();
+        // Preserve missing explicit targets so normal target validation still reports them.
+        for name in targets {
+            if !ordered.contains(&name) {
+                ordered.push(name);
+            }
+        }
+        ordered
+    } else {
+        targets
+    };
     let own = copies_may_use_source_component(f, src, op, &targets) && !st.bodies.iter().any(|b| b.in_default_scope(f) && b.feature != f.id);
     let scope = if own { std::borrow::Cow::Owned(Feature { component: src.component, ..f.clone() }) } else { std::borrow::Cow::Borrowed(f) };
     (op, targets, scope)
@@ -35520,7 +35608,17 @@ fn eval_feature_kind(
                             // The face extended is the face where it is shown too (#33019).
                             crate::SplitSheet::Extended => {
                                 let shown = sheet_in_body_frame(tb)?;
-                                traced(kernel::split_body(&mb.body, &kernel::SplitTool::Face { body: &shown, face })?)?
+                                let parts = kernel::split_body(&mb.body, &kernel::SplitTool::Face { body: &shown, face })?;
+                                // Left whole where the face ends inside and can't be continued:
+                                // say why, not only that it does not split (#32917).
+                                if parts.len() < 2
+                                    && let Some(why) = kernel::split_body_not_continued(&mb.body, &shown, face)?
+                                {
+                                    return Err(DocError::Invalid(format!(
+                                        "the tool face ends inside the body, and its surface can't be continued past that edge: {why}"
+                                    )));
+                                }
+                                traced(parts)?
                             }
                             // The picked faces as they are, never extended (#9305).
                             crate::SplitSheet::Faces => {
@@ -40444,6 +40542,42 @@ mod named_face_lookup_tests {
 mod kept_refused_tests {
     use super::*;
 
+    #[test]
+    fn unrecorded_touches_uses_exact_curved_faces() {
+        // Centres differ by (6, 8, 0), length 10 by the 3-4-5 triangle.
+        // Radius-5 spheres therefore touch at exactly (3, 4, 0); the pair list is
+        // exactly [[0, 1]]. Inscribed reference meshes lacking that vertex have
+        // a positive gap, which changes as their tessellation changes.
+        let a = kernel::sphere(Vec3::ZERO, 5.0).unwrap();
+        let b = kernel::sphere(Vec3::new(6.0, 8.0, 0.0), 5.0).unwrap();
+        let pieces = [a, b];
+        assert_eq!(unrecorded_touches(&pieces, &[vec![], vec![]]).unwrap(), vec![[0, 1]]);
+        assert_eq!(unrecorded_touches(&pieces, &[vec![1], vec![0]]).unwrap(), Vec::<[usize; 2]>::new());
+    }
+
+    #[test]
+    fn unrecorded_touches_rejects_separated_faces_with_overlapping_boxes() {
+        let a = kernel::sphere(Vec3::ZERO, 5.0).unwrap();
+        let apart = kernel::sphere(Vec3::new(8.0, 8.0, 0.0), 5.0).unwrap();
+        let touching = kernel::sphere(Vec3::new(-6.0, -8.0, 0.0), 5.0).unwrap();
+        // The first two boxes overlap by 2 mm in x and y, but their surfaces
+        // are sqrt(128) - 10 > 1 mm apart. The third sphere is exactly 10 mm
+        // from the first centre, so their radius-5 surfaces touch.
+        assert!(a.exact_bounds().unwrap().meets(&apart.exact_bounds().unwrap()));
+        assert_eq!(unrecorded_touches(&[a, apart, touching], &[vec![], vec![], vec![]]).unwrap(), vec![[0, 2]]);
+    }
+
+    #[test]
+    fn unrecorded_touches_respects_the_hole_around_a_hub() {
+        let outer = kernel::cylinder(Vec3::ZERO, Vec3::Y, 66.0, 3.0).unwrap();
+        let inner = kernel::cylinder(Vec3::ZERO, Vec3::Y, 63.0, 3.0).unwrap();
+        let rim = kernel::boolean(&outer, &inner, BoolOp::Cut).unwrap().unwrap();
+        let hub = kernel::cylinder(Vec3::ZERO, Vec3::Y, 12.0, 3.0).unwrap();
+        // The annulus starts at radius 63, leaving 51 mm to the radius-12 hub.
+        // Coincident supporting planes of their caps do not make trimmed faces touch.
+        assert!(unrecorded_touches(&[rim, hub], &[vec![], vec![]]).unwrap().is_empty());
+    }
+
     /// #17689: a refused result names the inputs that already failed SMLib's check: its own
     /// former self and the bodies the feature used up, never another body the same feature
     /// changed beside it.
@@ -40485,6 +40619,43 @@ mod kept_refused_tests {
 #[cfg(test)]
 mod fingerprint_tests {
     use super::*;
+
+    #[test]
+    fn unrecorded_touches_versions_separate_joins() {
+        let mut doc = Document::new("exact contacts");
+        let id = doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: crate::point_expr(Vec3::ZERO),
+                    length: "52".into(),
+                    width: "2".into(),
+                    height: "2.5".into(),
+                    operation: Operation::Join,
+                    centred: false,
+                    turn: None,
+                },
+                None,
+            )
+            .unwrap();
+        let mut f = doc.feature(id).unwrap().clone();
+        let steps = ImportDigests::default();
+        for touching in [crate::Touching::Separate, crate::Touching::OneBody] {
+            f.touching = touching;
+            // Historical fingerprint for a constant box: no parameter values or other
+            // feature-specific revisions. Only a separate join needs the new revision.
+            let mut old = std::collections::hash_map::DefaultHasher::new();
+            0u64.hash(&mut old);
+            false.hash(&mut old);
+            None::<u64>.hash(&mut old);
+            feature_json(&f, &steps).hash(&mut old);
+            let current = fingerprint(&doc, 0, &f, &BTreeMap::new(), false, &steps);
+            if touching == crate::Touching::Separate {
+                assert_ne!(current, old.finish());
+            } else {
+                assert_eq!(current, old.finish());
+            }
+        }
+    }
 
     /// A parameter's mass power is part of the fingerprint of a feature that uses it (#4811), and
     /// a value without one is fingerprinted exactly as before masses existed, so the fingerprints
