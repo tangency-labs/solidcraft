@@ -108,9 +108,13 @@ impl Swatch {
 
 pub(crate) fn read_swatches(dir: &Path, entries: &[solidcraft_engine::plugin::Entry]) -> Artwork {
     let report = solidcraft_engine::plugin::swatches::check(entries, |rel| solidcraft_engine::plugin::swatches::read_artwork(dir, rel));
-    for warning in report.warnings {
+    for warning in &report.warnings {
         log::warn!("plugin {}: {warning}", dir.display());
     }
+    artwork(report)
+}
+
+fn artwork(report: solidcraft_engine::plugin::swatches::Report) -> Artwork {
     let texture = |(path, image): (String, solidcraft_engine::plugin::swatches::Swatch)| {
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         image.size.hash(&mut hash);
@@ -121,7 +125,11 @@ pub(crate) fn read_swatches(dir: &Path, entries: &[solidcraft_engine::plugin::En
     Artwork { swatches: report.images.into_iter().map(texture).collect(), pictures: report.pictures.into_iter().map(texture).collect() }
 }
 
-pub(crate) fn load_swatches(dir: &Path, entries: &[solidcraft_engine::plugin::Entry]) -> Swatches {
+pub(crate) fn load_panel_artwork(
+    dir: &Path,
+    entries: &[solidcraft_engine::plugin::Entry],
+    declarations: &solidcraft_engine::plugin::ui::Declarations,
+) -> Swatches {
     let swatches = Swatches::default();
     let referenced = entries.iter().any(|entry| {
         entry.input_schema.get("properties").and_then(Value::as_object).into_iter().flat_map(|p| p.values()).any(|property| {
@@ -130,13 +138,24 @@ pub(crate) fn load_swatches(dir: &Path, entries: &[solidcraft_engine::plugin::En
             })
         })
     });
-    if !referenced {
+    if !referenced && declarations.panel_images().is_empty() {
         let _ = swatches.set(Artwork::default());
         return swatches;
     }
     let (dir, entries, result) = (dir.to_path_buf(), entries.to_vec(), swatches.clone());
+    let declarations = declarations.clone();
     if let Err(error) = std::thread::Builder::new().name("plugin-swatches".into()).spawn(move || {
-        let _ = result.set(read_swatches(&dir, &entries));
+        let mut loaded = read_swatches(&dir, &entries);
+        match solidcraft_engine::plugin::swatches::check_panel_images(&declarations, |rel| {
+            solidcraft_engine::plugin::swatches::read_artwork(&dir, rel)
+        }) {
+            Ok(pictures) => {
+                let report = solidcraft_engine::plugin::swatches::Report { pictures, ..Default::default() };
+                loaded.pictures.extend(artwork(report).pictures);
+            }
+            Err(why) => log::warn!("plugin panel image: {why}"),
+        }
+        let _ = result.set(loaded);
     }) {
         log::warn!("could not load plugin swatches: {error}");
         let _ = swatches.set(Artwork::default());

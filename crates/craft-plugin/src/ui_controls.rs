@@ -92,6 +92,15 @@ fn printable(text: &str) -> bool {
 
 fn validate_node(node: &Value, depth: usize, ids: &mut BTreeSet<String>, nodes: &mut usize, runtime: &RuntimeManifest) -> Result<()> {
     const FIELD: &str = "runtime.ui.controls";
+    if matches!(node.get("control").and_then(Value::as_str), Some("paragraph" | "heading" | "image"))
+        && runtime.ui.as_ref().is_none_or(|ui| ui.ui_version < 4)
+    {
+        return Err(invalid(FIELD, "paragraph, heading, and image need UI version 4"));
+    }
+    if node.get("control").and_then(Value::as_str) == Some("image") && node.get("file").and_then(Value::as_str).is_none() {
+        return Err(invalid(FIELD, "an image needs a literal package file path"));
+    }
+
     if depth >= MAX_DEPTH {
         return Err(limit("ui.controls: at most 16 levels deep"));
     }

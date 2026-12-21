@@ -232,12 +232,13 @@ pub const CAPABILITIES: &[(&str, (u32, u32))] = &[
     ("shaders", (0, 2)),
     ("storage", (0, 1)),
     ("themes", (0, 1)),
-    ("ui", (0, 1)),
+    ("ui", (0, 4)),
     ("user-storage", (0, 1)),
 ];
 /// Older versions of [`CAPABILITIES`] the host still serves: plugins built against
 /// `craft:plugin@0.1.0` ([`WIT_0_1`]) run unchanged.
-pub const OLDER_CAPABILITIES: &[(&str, (u32, u32))] = &[("commands", (0, 1)), ("evaluate", (0, 1)), ("formats", (0, 1)), ("shaders", (0, 1))];
+pub const OLDER_CAPABILITIES: &[(&str, (u32, u32))] =
+    &[("ui", (0, 1)), ("ui", (0, 2)), ("ui", (0, 3)), ("commands", (0, 1)), ("evaluate", (0, 1)), ("formats", (0, 1)), ("shaders", (0, 1))];
 /// The WIT versions a host runs, newest first: [`API`]'s and the frozen 0.1 one.
 pub const WIT_VERSIONS: &[&str] = &["0.2.0", "0.1.0"];
 /// `craft:plugin@0.1.0`, unchanged, for plugins built before 0.2.
@@ -1712,6 +1713,13 @@ pub fn parse_manifest_with_layouts(
             }
         }
         runtime.validate()?;
+        if let Some(ui) = &runtime.ui {
+            if ui.ui_version >= 4 && !granted.iter().any(|capability| capability.strip_prefix("ui@").and_then(capability_version) == Some((0, 4))) {
+                return Err(invalid("capabilities", "UI version 4 requires capability ui@0.4"));
+            }
+            swatches::check_panel_images(ui, |path| read(path).map_err(|error| error.to_string()))
+                .map_err(|why| invalid("runtime.ui.images", why))?;
+        }
     }
     if manifest.runtime.as_ref().is_some_and(|runtime| !runtime.listeners.is_empty())
         && !granted.iter().any(|capability| capability.starts_with("design@"))

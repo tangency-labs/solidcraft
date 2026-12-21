@@ -13,7 +13,8 @@ pub use controls::{CONTROLS_SINCE, ControlsSpec, MAX_DEPTH as CONTROLS_MAX_DEPTH
 
 /// 2 adds the `controls` widget: a tree of the app's own UI kit controls.
 /// 3 adds the `file` control.
-pub const UI_VERSION: u32 = 3;
+/// 4 adds paragraphs, headings, and package pictures.
+pub const UI_VERSION: u32 = 4;
 pub const MAX_PANELS: usize = 8;
 pub const MAX_WIDGETS: usize = 512;
 pub const MAX_PANEL_BYTES: usize = 1024 * 1024;
@@ -913,4 +914,32 @@ pub(crate) fn resolve_layout_files(manifest: &mut Value, read: &mut impl FnMut(&
         resolved.push((index, file));
     }
     Ok(resolved)
+}
+
+impl Declarations {
+    /// Package pictures named by panel control trees, in a stable, distinct order.
+    pub fn panel_images(&self) -> Vec<String> {
+        fn visit(node: &Value, paths: &mut BTreeSet<String>, depth: usize) {
+            if depth >= 16 {
+                return;
+            }
+            if node.get("control").and_then(Value::as_str) == Some("image")
+                && let Some(path) = node.get("file").and_then(Value::as_str)
+            {
+                paths.insert(path.to_owned());
+            }
+            for child in node.get("children").and_then(Value::as_array).into_iter().flatten() {
+                visit(child, paths, depth + 1);
+            }
+        }
+        let mut paths = BTreeSet::new();
+        for panel in &self.panels {
+            for node in &panel.layout.nodes {
+                if let Widget::Controls(tree) = &node.widget {
+                    visit(&tree.root, &mut paths, 0);
+                }
+            }
+        }
+        paths.into_iter().collect()
+    }
 }

@@ -184,3 +184,41 @@ fn read_file_up_to(dir: &Path, relative: &str, max: usize) -> Result<Vec<u8>, St
     }
     Ok(bytes)
 }
+
+/// Strict package pictures for panel controls. Decoding uses the same bounded static PNG/JPEG
+/// path as option pictures, and keeps at most 64 MiB of pixels across a panel declaration.
+pub fn check_panel_images(
+    ui: &crate::ui::Declarations,
+    mut read: impl FnMut(&str) -> Result<Vec<u8>, String>,
+) -> Result<BTreeMap<String, Swatch>, String> {
+    let paths = ui.panel_images();
+    if paths.len() > 64 {
+        return Err("panel images: at most 64 distinct pictures".into());
+    }
+    let mut pictures = BTreeMap::new();
+    let mut spent = 0usize;
+    for path in paths {
+        let image = format_for(&path)
+            .and_then(|_| read(&path))
+            .and_then(|bytes| {
+                // APNG is animated even though a PNG decoder can return its first frame.
+                let mut rest = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") { bytes.get(8..).unwrap_or_default() } else { &[] };
+                while rest.len() >= 12 {
+                    let length = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
+                    if rest.get(4..8) == Some(b"acTL") {
+                        return Err("animated pictures are not allowed".into());
+                    }
+                    let Some(next) = length.checked_add(12).and_then(|length| rest.get(length..)) else { break };
+                    rest = next;
+                }
+                decode_image(&path, &bytes)
+            })
+            .map_err(|why| format!("panel image {path}: {why}"))?;
+        spent = spent.saturating_add(image.rgba.len());
+        if spent > 64 * 1024 * 1024 {
+            return Err("panel images: decoded pictures exceed 64 MiB".into());
+        }
+        pictures.insert(path, image);
+    }
+    Ok(pictures)
+}

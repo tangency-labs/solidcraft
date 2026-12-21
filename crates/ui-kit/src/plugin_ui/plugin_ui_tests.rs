@@ -253,3 +253,28 @@ fn toolbar_flags_resolve_with_disabled_missing_data() {
     }
     assert!(super::resolve_flag(None, &data, true, false));
 }
+
+#[test]
+fn rich_controls_draw_through_the_kit_and_stay_within_the_panel() {
+    let ctx = context();
+    let texture = ctx.load_texture("package-picture", egui::ColorImage::filled([400, 20], egui::Color32::WHITE), Default::default());
+    let prefix = "plugin-panel:guide:main";
+    set_image(&ctx, prefix, "step.png", Some(egui::load::SizedTexture::from_handle(&texture)));
+    let tree = json!({"control":"column", "id":"guide", "children":[
+        {"control":"heading", "id":"title", "text":"A guided operation"},
+        {"control":"paragraph", "id":"words", "text":"https://example.invalid is plain text. These words wrap within the panel. ".repeat(8)},
+        {"control":"image", "id":"picture", "file":"step.png", "alt":"A step"}
+    ]});
+    let host = Host { prefix, data: &data, browse: None, read_once: "Read once." };
+    frame(&ctx, Vec::new(), |ui| {
+        ui.set_max_width(180.0);
+        assert!(draw(ui, &tree, &host, &declared).unwrap().fired.is_empty());
+    });
+    for id in ["title", "words", "picture"] {
+        let rect = solidcraft_ui_registry::rect_of(&format!("{prefix}:{id}")).unwrap();
+        assert!(rect.width() <= 180.0, "{id}: {rect:?}");
+    }
+    let words = solidcraft_ui_registry::rect_of(&format!("{prefix}:words")).unwrap();
+    assert!(words.height() > 40.0);
+    set_image(&ctx, prefix, "step.png", None);
+}

@@ -2836,3 +2836,46 @@ fn panel_icons_collect_svg_paths_and_allow_up_to_package_path_limit() {
         ]
     );
 }
+
+#[test]
+fn panel_pictures_refuse_missing_bad_oversized_and_animated_files() {
+    let mut value = panel_manifest();
+    value["capabilities"] = json!(["commands@0.2", "ui@0.4"]);
+    value["runtime"]["ui"]["ui_version"] = json!(4);
+    value["runtime"]["ui"]["panels"][0]["layout"]["nodes"][0]["widget"] = json!({"controls":{"root":
+        {"control":"image", "id":"picture", "file":"step.png", "alt":"The next step"}
+    }});
+    let declarations: ui::Declarations = serde_json::from_value(value["runtime"]["ui"].clone()).unwrap();
+    assert_eq!(declarations.panel_images(), vec!["step.png"]);
+    assert!(swatches::check_panel_images(&declarations, |_| Err("not found in the package".into())).unwrap_err().contains("not found"));
+    assert!(swatches::check_panel_images(&declarations, |_| Ok(b"bad".to_vec())).is_err());
+    let encoded = |width, height| {
+        let pixels = image::RgbImage::from_pixel(width, height, image::Rgb([20, 40, 60]));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        pixels.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        bytes.into_inner()
+    };
+    let png = encoded(100, 50);
+    assert_eq!(swatches::check_panel_images(&declarations, |_| Ok(png.clone())).unwrap()["step.png"].size, [100, 50]);
+    assert!(swatches::check_panel_images(&declarations, |_| Ok(encoded(1025, 1))).is_err());
+    assert!(swatches::check_panel_images(&declarations, |_| Ok(vec![0; swatches::IMAGE_MAX_BYTES + 1])).is_err());
+    let mut animated = png;
+    animated.extend_from_slice(&[0, 0, 0, 8]);
+    animated.extend_from_slice(b"acTL");
+    animated.extend_from_slice(&[0; 12]);
+    assert!(swatches::check_panel_images(&declarations, |_| Ok(animated.clone())).unwrap_err().contains("animated"));
+    let mut hostile = declarations.clone();
+    let ui::Widget::Controls(tree) = &mut hostile.panels[0].layout.nodes[0].widget else { panic!("controls") };
+    tree.root["file"] = json!("../step.png");
+    assert!(swatches::check_panel_images(&hostile, |_| panic!("unsafe path reached reader")).is_err());
+    let ui::Widget::Controls(tree) = &mut hostile.panels[0].layout.nodes[0].widget else { panic!("controls") };
+    tree.root = json!({"control":"column", "id":"all", "children": (0..65).map(|index|
+        json!({"control":"image", "id":format!("picture-{index}"), "file":format!("picture-{index}.png")})
+    ).collect::<Vec<_>>()});
+    assert!(swatches::check_panel_images(&hostile, |_| panic!("over cap reached reader")).unwrap_err().contains("64 distinct"));
+    for control in ["paragraph", "heading", "image"] {
+        value["runtime"]["ui"]["ui_version"] = json!(3);
+        value["runtime"]["ui"]["panels"][0]["layout"]["nodes"][0]["widget"]["controls"]["root"]["control"] = json!(control);
+        assert!(parse(&value).is_err());
+    }
+}

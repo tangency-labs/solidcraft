@@ -2,7 +2,7 @@
 
 # Plugin UI controls
 
-The controls a plugin's `controls` panel may use, plugin UI version 3. Each is drawn by the app's own UI kit, so it looks and works like the app's panels. The design is in [docs/design/plugin-ui.md](../../../docs/design/plugin-ui.md). Every node has `control` and `id`; a prop marked *bindable* may also be `{"bind": "/path"}`, read from the panel's data.
+The controls a plugin's `controls` panel may use, plugin UI version 4. Each is drawn by the app's own UI kit, so it looks and works like the app's panels. The design is in [docs/design/plugin-ui.md](../../../docs/design/plugin-ui.md). Every node has `control` and `id`; a prop marked *bindable* may also be `{"bind": "/path"}`, read from the panel's data.
 
 ## `column`
 
@@ -24,6 +24,31 @@ A line of text. Since version 2.
 |---|---|---|---|
 | `text` | text, bindable | required | The text. |
 | `role` | `note`, `hint`, `heading` | `"note"` | `hint` for dim help text, `heading` above a group. |
+
+## `paragraph`
+
+Plain text wrapped to the panel width. Never a link. Since version 4.
+
+| Prop | Kind | Default | |
+|---|---|---|---|
+| `text` | text, bindable | required | The plugin's own words. |
+
+## `heading`
+
+A panel heading above a label's heading role. Since version 4.
+
+| Prop | Kind | Default | |
+|---|---|---|---|
+| `text` | text, bindable | required | The heading's words. |
+
+## `image`
+
+A still picture from the plugin package, bounded to the panel width. Since version 4.
+
+| Prop | Kind | Default | |
+|---|---|---|---|
+| `file` | text | required | The package-relative picture path. |
+| `alt` | text, bindable | `""` | A description of the picture. |
 
 ## `button`
 

@@ -127,3 +127,20 @@ pub fn paint_anchored(
 pub(crate) fn centred_in(painter: &egui::Painter, galley: &egui::Galley, centre: egui::Pos2) -> egui::Pos2 {
     centre - galley.size() / 2.0 - egui::vec2(0.0, egui::galley_cap_ink_rise(painter, galley))
 }
+
+/// Plain plugin or application prose, wrapped to the available panel width.
+pub fn paragraph(ui: &mut Ui, text: &str) -> egui::Response {
+    let t = Tokens::get();
+    ui.add(egui::Label::new(egui::RichText::new(text).size(t.font_body).color(t.form_primary)).wrap())
+}
+
+/// A panel heading above the compact group-heading role.
+pub fn heading(ui: &mut Ui, text: &str) -> egui::Response {
+    let t = Tokens::get();
+    ui.add(egui::Label::new(egui::RichText::new(text).size(t.font_heading).color(t.form_primary).strong()).wrap())
+}
+
+/// A host-decoded still picture, preserving its aspect ratio within the panel.
+pub fn picture(ui: &mut Ui, texture: egui::load::SizedTexture, alt: &str) -> egui::Response {
+    ui.add(egui::Image::new(texture).max_width(ui.available_width().max(0.0)).maintain_aspect_ratio(true).alt_text(alt))
+}

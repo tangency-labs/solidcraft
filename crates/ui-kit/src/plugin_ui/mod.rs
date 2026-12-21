@@ -20,7 +20,7 @@ mod tests;
 pub use controls::CONTROLS;
 
 /// The vocabulary's version: the plugin UI version the newest control or prop arrived in.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 /// The most extensions a `file` control's `extensions` lists, and the longest one.
 pub const MAX_EXTENSIONS: usize = 32;
 pub const MAX_EXTENSION_LEN: usize = 16;
@@ -521,4 +521,17 @@ pub fn draw(ui: &mut egui::Ui, root: &Value, host: &Host<'_>, entry: &dyn Fn(&st
     let mut out = Out { host, fired: Vec::new(), browse: None };
     draw_node(ui, root, 0, &mut out);
     Ok(Drawn { fired: out.fired, browse: out.browse })
+}
+
+/// Register or remove a package picture decoded and bounded by the host.
+/// The prefix is the same plugin-and-panel prefix supplied to [`Host`].
+pub fn set_image(ctx: &egui::Context, prefix: &str, file: &str, texture: Option<egui::load::SizedTexture>) {
+    let id = egui::Id::unique(("plugin-ui-image", prefix, file));
+    ctx.data_mut(|data| {
+        if let Some(texture) = texture {
+            data.insert_temp(id, texture);
+        } else {
+            data.remove::<egui::load::SizedTexture>(id);
+        }
+    });
 }

@@ -21,6 +21,7 @@ pub(super) const MAX_DEFAULT_HEIGHT: f32 = 1200.0;
 struct Snapshot {
     panels: BTreeMap<String, PanelSnapshot>,
     images: BTreeMap<String, BTreeMap<String, String>>,
+    artwork: BTreeMap<String, crate::plugin_images::Swatches>,
     actions: VecDeque<QueuedAction>,
     visibility: BTreeMap<(u64, String, String), u64>,
     document: String,
@@ -198,7 +199,9 @@ pub(super) fn sync(app: &mut crate::SolveApp) -> PanelResult<()> {
         snapshot.run_failures.clone_from(&app.session.plugin_state.run_failures);
         snapshot.panels = panels.into_iter().map(|panel| Ok((instance(&panel)?.0, panel))).collect::<PanelResult<_>>()?;
         snapshot.images.clear();
+        snapshot.artwork.clear();
         for plugin in app.plugin_menu.listed.iter().chain(crate::plugin_slots::discovered_plugins(app)) {
+            snapshot.artwork.insert(plugin.id.clone(), plugin.swatches.clone());
             if !plugin.images.is_empty() && snapshot.panels.values().any(|panel| panel.plugin == plugin.id) {
                 snapshot.images.insert(plugin.id.clone(), plugin.images.clone());
             }
@@ -509,6 +512,14 @@ impl PanelController for PluginController {
             // Hidden at once in every panel of the plugin; the window's record follows at the next sync.
             snapshot.run_failures.dismiss(&panel.plugin, failure.seq);
             snapshot.dismissed.insert((panel.plugin.clone(), failure.seq));
+        }
+        if let Some(artwork) = self.state.0.try_borrow().ok().and_then(|snapshot| snapshot.artwork.get(&panel.plugin).cloned())
+            && let Some(artwork) = artwork.get()
+        {
+            let prefix = format!("plugin-panel:{}:{}", panel.plugin, panel.panel.id);
+            for (path, picture) in &artwork.pictures {
+                crate::ui_kit::plugin_ui::set_image(ui.ctx(), &prefix, path, Some(picture.texture(ui.ctx())));
+            }
         }
         let units = panel.units.as_str();
         let images = self.state.0.try_borrow().ok().and_then(|snapshot| snapshot.images.get(&panel.plugin).cloned());

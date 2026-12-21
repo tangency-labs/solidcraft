@@ -55,6 +55,53 @@ pub static CONTROLS: &[Control] = &[
         },
     },
     Control {
+        name: "paragraph",
+        since: 4,
+        summary: "Plain text wrapped to the panel width. Never a link.",
+        children: false,
+        props: &[Prop::text("text", "The plugin's own words.").required()],
+        events: &[],
+        draw: |ui, node, out| {
+            let response = crate::paragraph(ui, &node.text("text", out));
+            out.publish(node, &response);
+        },
+    },
+    Control {
+        name: "heading",
+        since: 4,
+        summary: "A panel heading above a label's heading role.",
+        children: false,
+        props: &[Prop::text("text", "The heading's words.").required()],
+        events: &[],
+        draw: |ui, node, out| {
+            let response = crate::heading(ui, &node.text("text", out));
+            out.publish(node, &response);
+        },
+    },
+    Control {
+        name: "image",
+        since: 4,
+        summary: "A still picture from the plugin package, bounded to the panel width.",
+        children: false,
+        props: &[
+            Prop::text("file", "The package-relative picture path.").required().fixed(),
+            Prop::text("alt", "A description of the picture."),
+        ],
+        events: &[],
+        draw: |ui, node, out| {
+            let file = node.text("file", out);
+            let id = egui::Id::unique(("plugin-ui-image", out.host.prefix, file.as_str()));
+            let texture = ui.ctx().data_mut(|data| data.get_temp::<egui::load::SizedTexture>(id));
+            let alt = node.text("alt", out);
+            let response = if let Some(texture) = texture {
+                crate::picture(ui, texture, &alt)
+            } else {
+                crate::paragraph(ui, &alt)
+            };
+            out.publish(node, &response);
+        },
+    },
+    Control {
         name: "button",
         since: 2,
         summary: "A push button. Runs its entry when pressed.",

@@ -354,3 +354,11 @@ merged.
 
 - **TypeScript types** for the tree, generated from the same table, for tools and agents that
   build panels. Not yet.
+
+## Vocabulary version 4
+
+Version 4 (`ui@0.4`) adds `paragraph`, `heading`, and `image`, building on the
+version 3 file control (#25116). Paragraphs wrap plain plugin text; headings sit
+above the compact label heading role. Images name still package PNG/JPEG files;
+the host validates and decodes them with bounded memory before the kit draws
+them within the available panel width. See [plugin panels](../plugin-panels.md).

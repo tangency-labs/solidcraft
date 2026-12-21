@@ -301,6 +301,7 @@ pub use test_support::textures_update as update_test_textures;
 pub use text::ellipsize_middle;
 pub use text::paint_anchored;
 pub use text::paint_text;
+pub use text::{heading, paragraph, picture};
 pub use text_menu::menu_open as text_menu_open;
 pub use theme_picker::*;
 pub use toast::measure_inline_notice;

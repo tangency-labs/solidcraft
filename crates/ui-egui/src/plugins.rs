@@ -311,7 +311,7 @@ fn read_plugin(dir: &Path, folder: &str) -> Result<(Plugin, bool), String> {
         plugin.groups = runtime.permissions.command_groups;
     }
     plugin.images = crate::plugin_images::load_all(dir, &plugin.id, &plugin.entries, &plugin.ribbon_groups, Some(&plugin.declarations));
-    plugin.swatches = crate::plugin_images::load_swatches(dir, &plugin.entries);
+    plugin.swatches = crate::plugin_images::load_panel_artwork(dir, &plugin.entries, &plugin.declarations);
     Ok((plugin, executable))
 }
 
