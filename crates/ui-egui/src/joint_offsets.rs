@@ -100,6 +100,10 @@ struct Drag {
     press: f64,
     step: f64,
     live: f64,
+    /// The view the drag started in (`ViewportState::tile`; None: the one viewport). Only that
+    /// view moves it and ends it: another view drawn first in the release frame would map the
+    /// release point through its own projection.
+    view: Option<u64>,
 }
 
 /// The box a click opened to type a value in.
@@ -288,13 +292,31 @@ pub(crate) fn drag_start(app: &SolveApp, proj: &Proj, press: Pos2) -> bool {
     let step = if h.axis == Axis::Angle { app.preferences.dimension_step_deg.to_radians() } else { app.preferences.dimension_step_mm };
     EDIT.with(|e| *e.borrow_mut() = None);
     DRAG.with(|d| {
-        *d.borrow_mut() = Some(Drag { joint, axis: h.axis, base: h.base, u: h.u, w: h.w, n: h.n, start: h.value, press: t, step, live: h.value })
+        *d.borrow_mut() = Some(Drag {
+            joint,
+            axis: h.axis,
+            base: h.base,
+            u: h.u,
+            w: h.w,
+            n: h.n,
+            start: h.value,
+            press: t,
+            step,
+            live: h.value,
+            view: app.viewport.tile,
+        })
     });
     true
 }
 
 pub(crate) fn dragging() -> bool {
     DRAG.with(|d| d.borrow().is_some())
+}
+
+/// A drag under way that started in the view `view` (`ViewportState::tile`): only that view moves
+/// and ends it.
+pub(crate) fn dragging_in(view: Option<u64>) -> bool {
+    DRAG.with(|d| d.borrow().as_ref().is_some_and(|d| d.view == view))
 }
 
 /// `value` on the dimension step, or as it is when `free` or the step is not a step.
@@ -561,6 +583,37 @@ mod tests {
         h.frame_with(vec![egui::Event::PointerMoved(pos(1.0))]);
         h.frame_with(vec![button(1.0, false)]);
         h.frames(2);
+    }
+
+    /// With two Model views side by side, a drag ends only in the view it started in: the other
+    /// view, drawn first in the release frame, used to map the release point through its own
+    /// projection and commit that (the drag showed 16, the joint took -122). The joint takes the
+    /// value the drag showed.
+    #[test]
+    fn a_drag_in_one_of_two_views_commits_the_value_it_showed() {
+        let (mut h, joint) = picked_hinge();
+        h.app.run("joint.edit", json!({"joint": joint, "offset_x": "10 mm"})).unwrap();
+        assert_eq!(crate::documents::view_layout(&mut h.app, solidcraft_views::Preset::SideBySide), 2);
+        h.frames(3);
+        let at = h.at(&json!({"handle": "joint_offset_offset_x"})).unwrap_or_else(|e| panic!("Offset X handle: {e}"));
+        let pos = |f: f64| egui::pos2((at[0] + 40.0 * f) as f32, (at[1] + 10.0 * f) as f32);
+        let button = |f: f64, pressed: bool| egui::Event::PointerButton {
+            pos: pos(f),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        h.frame_with(vec![egui::Event::PointerMoved(pos(0.0))]);
+        h.frame_with(vec![button(0.0, true)]);
+        h.frame_with(vec![egui::Event::PointerMoved(pos(0.3))]);
+        h.frame_with(vec![egui::Event::PointerMoved(pos(1.0))]);
+        let shown = DRAG.with(|d| d.borrow().as_ref().map(|d| d.live)).expect("the drag is under way");
+        assert!((shown - 10.0).abs() > 0.5, "the drag moved the value: {shown}");
+        h.frame_with(vec![button(1.0, false)]);
+        h.frames(2);
+        assert!(!dragging());
+        let taken = joint_of(&h, joint).offset_xy[0];
+        assert!((taken - shown).abs() < 1e-9, "the joint takes what the drag showed: shown {shown}, took {taken}");
     }
 
     /// Dragging the Offset Z handle changes the joint's offset by about as far as it went, in

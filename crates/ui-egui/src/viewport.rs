@@ -13769,7 +13769,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         {
             crate::plane_resize::drag_to(&proj, p, mods.shift);
         }
-        if crate::joint_offsets::dragging()
+        if crate::joint_offsets::dragging_in(app.viewport.tile)
             && resp.dragged_by(egui::PointerButton::Primary)
             && let Some(p) = drag_at
         {
@@ -13861,7 +13861,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         crate::feature_dims::drag_end(app);
     }
-    if crate::joint_offsets::dragging() && (resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down())) {
+    if crate::joint_offsets::dragging_in(app.viewport.tile) && (resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down())) {
         // As for a plane's handle: a release in the frame of the last move lands where it was let go.
         let released = ui.input(|i| {
             i.events.iter().rev().find_map(|e| match e {
