@@ -10,7 +10,9 @@
     "dialog.intended_reason": "Why it is meant",
     "dialog.intended_reason_hint": "soldered to its pad",
     "dialog.intended_session": "Declared intended for this session only (inspect.interference exclude_pairs); not saved in the design",
-    "dialog.intended_unmark": "Unmark"
+    "dialog.intended_session_too": "Also declared intended for this session (inspect.interference exclude_pairs): after Unmark it stays intended until the session ends",
+    "dialog.intended_unmark": "Unmark",
+    "dialog.intended_unmark_scope": "Unmark removes the saved contact {contact}, with every pair of bodies under its occurrence"
   },
   "ar": {
     "cmd.assembly_intended_contact_add": "تحديد التلامس كمقصود",
@@ -23,7 +25,9 @@
     "dialog.intended_reason": "سبب القصد",
     "dialog.intended_reason_hint": "ملحوم بلوحته",
     "dialog.intended_session": "مُعلَن كمقصود لهذه الجلسة فقط (inspect.interference exclude_pairs)؛ غير محفوظ في التصميم",
-    "dialog.intended_unmark": "إلغاء التحديد"
+    "dialog.intended_session_too": "مُعلَن كمقصود لهذه الجلسة أيضًا (inspect.interference exclude_pairs): بعد إلغاء التحديد يبقى مقصودًا حتى تنتهي الجلسة",
+    "dialog.intended_unmark": "إلغاء التحديد",
+    "dialog.intended_unmark_scope": "يزيل إلغاء التحديد التلامس المحفوظ {contact}، مع كل زوج من الأجسام تحت تواجده"
   },
   "de": {
     "cmd.assembly_intended_contact_add": "Kontakt als beabsichtigt markieren",
@@ -36,7 +40,9 @@
     "dialog.intended_reason": "Warum es so gewollt ist",
     "dialog.intended_reason_hint": "an sein Pad gelötet",
     "dialog.intended_session": "Nur für diese Sitzung als beabsichtigt erklärt (inspect.interference exclude_pairs); nicht im Entwurf gespeichert",
-    "dialog.intended_unmark": "Markierung aufheben"
+    "dialog.intended_session_too": "Auch für diese Sitzung als beabsichtigt erklärt (inspect.interference exclude_pairs): nach dem Aufheben der Markierung bleibt es bis zum Ende der Sitzung beabsichtigt",
+    "dialog.intended_unmark": "Markierung aufheben",
+    "dialog.intended_unmark_scope": "Markierung aufheben entfernt den gespeicherten Kontakt {contact} mit jedem Körperpaar unter seinem Vorkommen"
   },
   "fr": {
     "cmd.assembly_intended_contact_add": "Marquer le contact comme voulu",
@@ -49,7 +55,9 @@
     "dialog.intended_reason": "Pourquoi c’est voulu",
     "dialog.intended_reason_hint": "soudé à sa pastille",
     "dialog.intended_session": "Déclaré voulu pour cette session seulement (inspect.interference exclude_pairs) ; non enregistré dans la conception",
-    "dialog.intended_unmark": "Retirer la marque"
+    "dialog.intended_session_too": "Aussi déclaré voulu pour cette session (inspect.interference exclude_pairs) : après Retirer la marque, il reste voulu jusqu’à la fin de la session",
+    "dialog.intended_unmark": "Retirer la marque",
+    "dialog.intended_unmark_scope": "Retirer la marque supprime le contact enregistré {contact}, avec chaque paire de corps sous son occurrence"
   },
   "he": {
     "cmd.assembly_intended_contact_add": "סימון מגע כמכוון",
@@ -62,7 +70,9 @@
     "dialog.intended_reason": "מדוע זה מכוון",
     "dialog.intended_reason_hint": "מולחם לפד שלו",
     "dialog.intended_session": "הוכרז כמכוון לסשן זה בלבד (inspect.interference exclude_pairs); לא נשמר בתכנון",
-    "dialog.intended_unmark": "ביטול סימון"
+    "dialog.intended_session_too": "הוכרז כמכוון גם לסשן זה (inspect.interference exclude_pairs): לאחר ביטול הסימון הוא נשאר מכוון עד סוף הסשן",
+    "dialog.intended_unmark": "ביטול סימון",
+    "dialog.intended_unmark_scope": "ביטול הסימון מסיר את המגע השמור {contact}, עם כל זוג גופים תחת המופע שלו"
   },
   "ja": {
     "cmd.assembly_intended_contact_add": "接触を意図的としてマーク",
@@ -75,7 +85,9 @@
     "dialog.intended_reason": "意図的である理由",
     "dialog.intended_reason_hint": "パッドにはんだ付け",
     "dialog.intended_session": "このセッションのみ意図的と宣言 (inspect.interference exclude_pairs)。設計には保存されません",
-    "dialog.intended_unmark": "マークを解除"
+    "dialog.intended_session_too": "このセッションでも意図的と宣言されています (inspect.interference exclude_pairs)。マークを解除しても、セッションが終わるまで意図的のままです",
+    "dialog.intended_unmark": "マークを解除",
+    "dialog.intended_unmark_scope": "マークを解除すると、保存された接触 {contact} が、そのオカレンス配下のすべてのボディの組とともに削除されます"
   },
   "ko": {
     "cmd.assembly_intended_contact_add": "접촉을 의도된 것으로 표시",
@@ -88,7 +100,9 @@
     "dialog.intended_reason": "의도된 이유",
     "dialog.intended_reason_hint": "패드에 납땜됨",
     "dialog.intended_session": "이 세션에서만 의도됨으로 선언됨 (inspect.interference exclude_pairs). 설계에 저장되지 않음",
-    "dialog.intended_unmark": "표시 해제"
+    "dialog.intended_session_too": "이 세션에서도 의도됨으로 선언됨 (inspect.interference exclude_pairs). 표시를 해제해도 세션이 끝날 때까지 의도됨으로 남음",
+    "dialog.intended_unmark": "표시 해제",
+    "dialog.intended_unmark_scope": "표시를 해제하면 저장된 접촉 {contact}이(가) 그 어커런스 아래의 모든 바디 쌍과 함께 제거됨"
   },
   "vi": {
     "cmd.assembly_intended_contact_add": "Đánh dấu tiếp xúc là có chủ ý",
@@ -101,7 +115,9 @@
     "dialog.intended_reason": "Lý do có chủ ý",
     "dialog.intended_reason_hint": "hàn vào pad của nó",
     "dialog.intended_session": "Chỉ khai báo có chủ ý cho phiên này (inspect.interference exclude_pairs); không lưu trong thiết kế",
-    "dialog.intended_unmark": "Bỏ đánh dấu"
+    "dialog.intended_session_too": "Cũng được khai báo có chủ ý cho phiên này (inspect.interference exclude_pairs): sau khi bỏ đánh dấu, nó vẫn có chủ ý cho đến khi phiên kết thúc",
+    "dialog.intended_unmark": "Bỏ đánh dấu",
+    "dialog.intended_unmark_scope": "Bỏ đánh dấu sẽ xóa tiếp xúc đã lưu {contact}, cùng mọi cặp thân dưới phiên bản của nó"
   },
   "zh": {
     "cmd.assembly_intended_contact_add": "将接触标记为预期",
@@ -114,6 +130,8 @@
     "dialog.intended_reason": "为何如此设计",
     "dialog.intended_reason_hint": "焊接到其焊盘",
     "dialog.intended_session": "仅在本会话中声明为预期 (inspect.interference exclude_pairs)；未保存在设计中",
-    "dialog.intended_unmark": "取消标记"
+    "dialog.intended_session_too": "也在本会话中声明为预期 (inspect.interference exclude_pairs)：取消标记后，在会话结束前仍为预期",
+    "dialog.intended_unmark": "取消标记",
+    "dialog.intended_unmark_scope": "取消标记会删除已保存的接触 {contact}，以及其实例下的每一对实体"
   }
 }
