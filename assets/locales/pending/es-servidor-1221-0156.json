@@ -28,7 +28,7 @@
     "ui.weld.add_symbol": "Añadir símbolo",
     "ui.weld.beads_rebuilding": "Reconstruyendo soldaduras…",
     "ui.weld.builds_as.fusion": "Se construye como soldadura por fusión (cordón y zona de fusión)",
-    "ui.weld.builds_as.fusion_seam": "Se construye como costura de fusión; sobre un alma se construye como soldadura de tapón",
+    "ui.weld.builds_as.fusion_seam": "Se construye como costura de fusión; sobre un alma se construye como soldadura por recalcado",
     "ui.weld.builds_as.none": "Este proceso aún no construye cordón",
     "ui.weld.builds_as.projection": "Se construye como soldadura por proyección (hoyuelo en la chapa seleccionada)",
     "ui.weld.builds_as.resistance": "Se construye como soldadura por resistencia",
