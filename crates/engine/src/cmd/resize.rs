@@ -207,8 +207,16 @@ fn copying_pattern(s: &Session, f: &Feature, copied_by: Option<u64>) -> Option<F
 
 /// The sizes Resize can set from the face at `point` (on `body`, when given), each a `what` with
 /// its expression as it is now: the face's own feature's size first, then its pattern's counts.
-/// Empty for a face with none.
+/// Empty for a face with none. `point` and `body` are where the model shows them, as the viewport
+/// picks them: a body of a moved component is read in its own frame, as `solid.resize` reads its
+/// pick.
 pub fn resize_sizes(s: &Session, point: Vec3, body: Option<&str>) -> Vec<(String, String)> {
+    let frame = body.and_then(|b| s.body_frames().iter().find(|(world, ..)| world == b).map(|(_, own, _)| own.clone()));
+    let (point, own) = match (body, frame) {
+        (Some(b), Some(own)) => (crate::frames::in_body_frame(s, b, point).unwrap_or(point), Some(own)),
+        _ => (point, body.map(str::to_string)),
+    };
+    let body = own.as_deref();
     let Ok(r) = resized_feature(s, point, body) else { return Vec::new() };
     let mut out = Vec::new();
     if let Ok(own) = own_size(s, &r, point, body) {
@@ -266,11 +274,13 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, format!("the {field} must be more than zero")));
     }
     let new = stored_length(s, &value);
-    // The size the face has already, both read as the feature reads them (`new` as stored, a
-    // bare number in mm): nothing to edit, and no undo step.
+    // The size the face has already: nothing to edit, and no undo step. The same text, or two
+    // plain numbers of one value read as the feature reads them (`new` as stored, a bare number in
+    // mm); a formula is set even where its value is the same, since it names other parameters.
     let values = s.doc.evaluation_values();
     let read = |e: &Expr| solidcraft_doc::Document::eval_as_features(&values, e, Kind::Length).ok();
-    if read(&own.old).is_some_and(|old| Some(old) == read(&Expr::new(new.clone()))) {
+    let new_expr = Expr::new(new.clone());
+    if same_value(&own.old, &new_expr, || read(&own.old).is_some_and(|old| Some(old) == read(&new_expr))) {
         return Ok(unchanged(f, field, own.old.as_ref(), &new));
     }
     let mut set = json!({});
@@ -298,7 +308,16 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
         "new": new,
         "recomputed": out.get("recomputed"),
         "restored": out.get("restored"),
+        "failing": out.get("failing").cloned().unwrap_or_else(|| json!([])),
     }))
+}
+
+/// Is `new` the value `old` is, so that setting it changes nothing: the same text, or two plain
+/// numbers (with units) that `equal` reads alike. A formula is never the same as another text,
+/// whatever its value: it names other parameters, so setting it changes what follows them.
+fn same_value(old: &Expr, new: &Expr, equal: impl FnOnce() -> bool) -> bool {
+    old.as_str().trim() == new.as_str().trim()
+        || (solidcraft_doc::expr::is_literal(old.as_str()) && solidcraft_doc::expr::is_literal(new.as_str()) && equal())
 }
 
 /// The reply to a Resize to the size `feature` has already: the design is not edited, so
@@ -335,7 +354,7 @@ fn set_count(s: &mut Session, cmd: &str, pattern: &Feature, what: &str, value: &
         return Err(bad(cmd, format!("the count must be a whole number of at least 1, not {n}")));
     }
     // The count the pattern has already: nothing to edit, and no undo step.
-    if solidcraft_doc::Document::eval_as_features(&s.doc.evaluation_values(), old, Kind::Unitless).is_ok_and(|old| old == n) {
+    if same_value(old, value, || solidcraft_doc::Document::eval_as_features(&s.doc.evaluation_values(), old, Kind::Unitless).is_ok_and(|old| old == n)) {
         return Ok(unchanged(pattern, field, old.as_ref(), value.as_ref()));
     }
     let old = old.to_string();
@@ -349,5 +368,6 @@ fn set_count(s: &mut Session, cmd: &str, pattern: &Feature, what: &str, value: &
         "new": value.to_string(),
         "recomputed": out.get("recomputed"),
         "restored": out.get("restored"),
+        "failing": out.get("failing").cloned().unwrap_or_else(|| json!([])),
     }))
 }

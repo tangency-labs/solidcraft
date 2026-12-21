@@ -3757,3 +3757,18 @@ fn every_body_key_of_the_frames_table_is_looked_up_without_its_spaces() {
         }
     }
 }
+
+/// The sizes Resize offers for a face of a moved component are read where the face is shown, as
+/// `solid.resize` reads its pick: the part's top edge rounded 1, picked on the round 50 mm along X
+/// from where it was made, offers its radius, and Resize there sets it.
+#[test]
+fn resize_offers_and_sets_the_size_of_a_moved_components_round() {
+    let mut s = moved_part();
+    run(&mut s, "solid.fillet", json!({"edges": [[65, 0, 10]], "radius": 1}));
+    let world = s.body_frames().iter().find(|(_, own, _)| own == "Body1").map(|(w, ..)| w.clone()).unwrap();
+    // On the round, 45 degrees round from both faces, in the world.
+    let on_round = Vec3::new(65.0, 1.0 - std::f64::consts::FRAC_1_SQRT_2, 9.0 + std::f64::consts::FRAC_1_SQRT_2);
+    assert_eq!(crate::resize_sizes(&s, on_round, Some(&world)), [("radius".to_string(), "1".to_string())]);
+    let out = run(&mut s, "solid.resize", json!({"face": [on_round.x, on_round.y, on_round.z], "body": world, "value": "2"}));
+    assert_eq!((out["field"].as_str(), out["old"].as_str(), out["new"].as_str()), (Some("radius"), Some("1"), Some("2")), "{out}");
+}

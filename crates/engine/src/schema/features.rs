@@ -1599,6 +1599,10 @@ pub struct ResizeResult {
     pub recomputed: Option<usize>,
     /// How many features were restored from earlier results.
     pub restored: Option<usize>,
+    /// Features that worked before the change and now fail, as Edit Feature names them. Empty
+    /// when there are none.
+    #[serde(default)]
+    pub failing: Vec<super::edit::FailingFeature>,
 }
 
 /// A fillet corner set back.

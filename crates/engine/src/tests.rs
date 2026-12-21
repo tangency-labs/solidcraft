@@ -5155,6 +5155,45 @@ fn resize_to_the_size_it_has_records_no_edit() {
     assert_ne!(s.doc.to_json(), with_row, "the undo took back an empty edit, not the row");
 }
 
+/// A value whose number is the one the feature has, but that names a parameter or stops naming
+/// one, is still set: the round's `1` becomes `r` (1 mm) and then `1 mm` again, and the row's `3`
+/// becomes `n` (3), each one edit that the next undo takes back.
+#[test]
+fn resize_to_the_same_number_by_another_formula_sets_it() {
+    let radius = |s: &Session| {
+        let Some(solidcraft_doc::FeatureKind::Fillet { radius, .. }) = s.doc.find_feature("Round").map(|f| &f.kind) else { panic!("a fillet") };
+        radius.to_string()
+    };
+    let mut s = rounded_box();
+    run(&mut s, "parameters.add", json!({"name": "r", "expression": "1 mm"}));
+    let before = s.doc.to_json();
+    run(&mut s, "solid.resize", json!({"face": on_front_round(1.0), "value": "r"}));
+    assert_eq!(radius(&s), "r");
+    let with_r = s.doc.to_json();
+    run(&mut s, "solid.resize", json!({"face": on_front_round(1.0), "value": "1 mm"}));
+    assert_eq!(radius(&s), "1 mm");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc.to_json(), with_r);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc.to_json(), before);
+    let mut s = row_of_holes();
+    run(&mut s, "parameters.add", json!({"name": "n", "expression": "3", "unit": ""}));
+    run(&mut s, "solid.resize", json!({"face": [32, 15, 10], "what": "count1", "value": "n"}));
+    assert_eq!(count1(&s), "n");
+}
+
+/// A Resize that leaves a later feature failing says which, as Edit Feature does: a round on the
+/// rim of the row's third hole loses its edge when the row's count goes from 3 to 2.
+#[test]
+fn resize_names_the_features_it_leaves_failing() {
+    let mut s = row_of_holes();
+    run(&mut s, "solid.fillet", json!({"edges": [[32, 15, 20]], "radius": 0.5, "name": "Rim"}));
+    let out = run(&mut s, "solid.resize", json!({"face": [32, 15, 10], "what": "count1", "value": "2"}));
+    let rim = s.doc.find_feature("Rim").map(|f| f.id).unwrap();
+    let error = s.model.result(rim).and_then(|r| r.error.clone()).unwrap_or_else(|| panic!("Rim still builds: {out}"));
+    assert_eq!(out["failing"], json!([{"feature": "Rim", "error": error}]), "{out}");
+}
+
 /// A count is a whole number of at least 1: 2.5 and 0 are refused, and the design stays as it was.
 #[test]
 fn resize_refuses_a_count_that_is_not_a_whole_number_of_at_least_1() {
