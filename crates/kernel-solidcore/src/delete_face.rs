@@ -713,7 +713,7 @@ pub fn delete_faces_grown(body: &Body, faces: &[usize]) -> Result<Grown> {
             }
             let with: Vec<usize> = del.iter().chain(&added).copied().collect();
             if let Ok(healed) = heal_selection_with(body, &with, false) {
-                return Ok(Grown { body: healed, added, growth: Some(growth) });
+                return Ok(Grown { body: healed.inherit_split_lines(&[body]), added, growth: Some(growth) });
             }
         }
     }
@@ -5541,6 +5541,32 @@ mod tests {
             assert_eq!(grown.body.face_count(), 6, "{name}");
             sound(&grown.body);
         }
+    }
+
+    /// A grown Delete Face keeps the lines the body was split along on purpose, as the plain
+    /// pick does (`split_lines_stay_through_delete_offset_and_draft`): the 60 x 40 x 1 plate with
+    /// the r5 h40 pin, its four sides split at half height, the pin's wall picked (Enclosed). The
+    /// grown result is the plate, 2400 mm³, still carrying the four lines.
+    #[test]
+    fn a_grown_delete_face_keeps_the_split_lines() {
+        use super::delete_faces_grown;
+
+        let plate = box_solid(Vec3::ZERO, Vec3::new(60.0, 40.0, 1.0)).unwrap();
+        let pinned = boolean(&plate, &cylinder(Vec3::new(30.0, 20.0, 1.0), Vec3::Z, 5.0, 40.0).unwrap(), BoolOp::Union).unwrap().unwrap();
+        let mut sides = Vec::new();
+        for on in [|p: Vec3| p.x.abs() < 1e-6, |p: Vec3| (p.x - 60.0).abs() < 1e-6, |p: Vec3| p.y.abs() < 1e-6, |p: Vec3| (p.y - 40.0).abs() < 1e-6] {
+            sides.extend(faces_where(&pinned, on));
+        }
+        let half = solidcore_record::Plane { origin: Vec3::new(0.0, 0.0, 0.5), ..solidcore_record::Plane::XY };
+        let split = crate::split_faces(&pinned, &sides, &crate::SplitTool::Plane(half)).unwrap();
+        assert_eq!(split.split_lines().map(|l| l.len()), Some(4), "a line round each side");
+        let wall = split.nearest_face(Vec3::new(35.0, 20.0, 20.0)).unwrap().1;
+        assert!(delete_faces(&split, &[wall]).is_err());
+        let grown = delete_faces_grown(&split, &[wall]).unwrap();
+        assert_eq!(grown.growth, Some(super::Growth::Enclosed));
+        assert!((grown.body.volume_at(1e-8).unwrap() - 2400.0).abs() < 1e-6);
+        assert_eq!(grown.body.split_lines(), split.split_lines(), "the grown result keeps the authored lines");
+        sound(&grown.body);
     }
 
     /// A lump that still closes round, or is not a lump on a base, keeps the plain refusal word

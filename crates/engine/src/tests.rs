@@ -1368,6 +1368,7 @@ mod curvature_radius;
 mod curved_seam_round;
 mod flush_join_loft;
 mod gltf_import;
+mod grown_dome_flat_cap_saved;
 mod import_component;
 mod kernel_pool;
 mod kicad_import;
