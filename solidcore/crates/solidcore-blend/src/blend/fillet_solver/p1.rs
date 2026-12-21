@@ -2550,6 +2550,17 @@ pub trait FilletSolverOps: AsFilletSolverOps {
         Ok(true)
     }
 
+    /// Pure read-only evaluation of a variable-radius law at `tsect`, without mutating the
+    /// solver's offset surfaces. Implemented only by `VariableRadiusFs`; returns `Ok(None)`
+    /// for all other solvers.
+    ///
+    /// # Errors
+    ///
+    /// Cancellation or unported errors from law evaluation.
+    fn law_radius_at(&mut self, _tsect: &TsectPnt) -> Result<Option<f64>> {
+        Ok(None)
+    }
+
     /// Minimum radius allowed on a curved-support extension at `tsect`, if capped above
     /// tolerance.
     ///

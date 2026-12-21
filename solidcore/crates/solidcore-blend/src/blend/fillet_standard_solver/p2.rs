@@ -1645,11 +1645,55 @@ const TURN_SPANS: usize = 64;
 const LAW_RUN_ON_SHARE: f64 = 0.9;
 
 impl VariableRadiusFs {
+    /// Pure read-only evaluation of `self.law` at `tsect`'s edge parameter (`user_doubles[0]`),
+    /// without mutating the solver's offset surfaces. Applies only to edge-based variable
+    /// fillets (`from_edgeuse`); corner solvers constructed `from_surfaces` (no edgeuses)
+    /// return `Ok(None)` so corner transitions keep their full extension.
+    ///
+    /// # Errors
+    ///
+    /// Cancellation or evaluation errors from `self.law`.
+    pub fn law_radius_at(&mut self, tsect: &TsectPnt) -> Result<Option<f64>> {
+        if self
+            .curve_based
+            .solver
+            .edgeuses
+            .first()
+            .copied()
+            .flatten()
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let Some(&t) = tsect.user_doubles.first() else {
+            return Ok(None);
+        };
+        let [radius, _, _] = self
+            .law
+            .evaluate(t, &self.law_interval, self.law_orientation)?;
+        Ok(Some(radius))
+    }
+
     /// Minimum positive radius allowed on a curved-support extension at `tsect`: when `tsect`
     /// lies past an end of `law_interval` where the law falls outward, holds that end to a
     /// tenth of its end radius (`(1 - LAW_RUN_ON_SHARE) * r_end`) without shrinking the
-    /// opposite end's run-on.
+    /// opposite end's run-on. Applies only to edge-based variable fillets (`from_edgeuse`).
+    ///
+    /// # Errors
+    ///
+    /// Cancellation or unported errors from `self.law`.
     pub fn extension_radius_floor(&mut self, tsect: &TsectPnt) -> Result<Option<f64>> {
+        if self
+            .curve_based
+            .solver
+            .edgeuses
+            .first()
+            .copied()
+            .flatten()
+            .is_none()
+        {
+            return Ok(None);
+        }
         let Some(&t) = tsect.user_doubles.first() else {
             return Ok(None);
         };
@@ -2813,6 +2857,10 @@ impl FilletSolverOps for VariableRadiusFs {
     /// `SmVariableRadiusFS::OffsetRadiiCanChange`.
     fn offset_radii_can_change(&self) -> Result<bool> {
         VariableRadiusFs::offset_radii_can_change(self)
+    }
+
+    fn law_radius_at(&mut self, tsect: &TsectPnt) -> Result<Option<f64>> {
+        VariableRadiusFs::law_radius_at(self, tsect)
     }
 
     fn extension_radius_floor(&mut self, tsect: &TsectPnt) -> Result<Option<f64>> {

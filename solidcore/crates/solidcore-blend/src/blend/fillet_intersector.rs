@@ -1135,12 +1135,13 @@ fn demote_singularity(p: &mut TsectPnt) {
     }
 }
 
-/// Whether `surface` (peeling any offset wrapper) is an analytic plane.
-fn is_planar_support(mut surface: &Surface) -> bool {
+/// Whether `surface` (peeling any offset wrapper) is planar (analytic plane or flat B-spline).
+fn is_planar_support(k: &Kernel, mut surface: &Surface, tol_3d: f64) -> bool {
     while let SurfaceKind::OffsetSurface(offset) = surface.kind() {
         surface = offset.base_surface();
     }
     matches!(surface.kind(), SurfaceKind::Plane(_))
+        || surface.is_planar(k, tol_3d).is_ok_and(|p| p.is_planar)
 }
 
 /// `sm_FlushCrv`: the piecewise cubic, C0 B-spline of `cntrl_poly` over the unique
@@ -1872,8 +1873,8 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
         // the intersection edge, blowing up skinning. Two planar faces form a straight
         // double cone through `r = 0` and keep their existing continuation.
         let check_curved_pinch = si.on_extension()
-            && !(is_planar_support(si.surface(SrfIndex::First))
-                && is_planar_support(si.surface(SrfIndex::Second)))
+            && !(is_planar_support(k, si.surface(SrfIndex::First), si.this_approx_tol_3d)
+                && is_planar_support(k, si.surface(SrfIndex::Second), si.this_approx_tol_3d))
             && solver.offset_radii_can_change()?;
         let tsect_radius = if check_curved_pinch {
             solver.offset_radius_at(tsect)?

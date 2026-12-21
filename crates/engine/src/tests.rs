@@ -14384,8 +14384,8 @@ fn issue_32976_variable_fillet_on_crossing_cylinders_knife_edge() {
     }
 
     // When both edges of the tangent chain are explicitly picked and the varying chain cannot be
-    // built (and the continuation edge also fails on its own), return the chain's own typed
-    // surface error rather than a misleading single-edge "not blended with it" error.
+    // built (and the continuation edge also fails on its own), return the chain's own refusal
+    // rather than a misleading single-edge "not blended with it" error.
     {
         let mut s = make_wedge();
         run(&mut s, "solid.fillet", json!({"edges": [[6.0, 14.9666, 10.0]], "radius": 0.5}));
@@ -14393,16 +14393,14 @@ fn issue_32976_variable_fillet_on_crossing_cylinders_knife_edge() {
             "solid.fillet",
             &json!({"edges": [[5.6911, 17.0766, 5.6911], [9.1290, 15.5132, 9.8457]], "type": "variable", "radius": 0.2, "radius2": 0.05, "start": [10, 15, 10]}),
         );
-        let Err(crate::EngineError::Feature(failure)) = res else {
-            panic!("expected typed feature failure for 0.2 -> 0.05 chain into earlier 0.5 mm round, got: {res:?}");
+        let Err(crate::EngineError::Other(msg)) = res else {
+            panic!("expected chain refusal for 0.2 -> 0.05 chain into earlier 0.5 mm round, got: {res:?}");
         };
-        assert_eq!(failure.code.as_ref().map(|c| c.call.as_str()), Some("fillet_variable"), "{failure:?}");
         assert!(
-            failure.error.contains("Fillet Surface Computation Failure"),
-            "expected chain surface error rather than fallback error, got: {}",
-            failure.error
+            msg.contains("the variable fillet is larger than the faces beside its edges allow"),
+            "expected chain size refusal rather than fallback error, got: {msg}"
         );
-        assert!(!failure.error.contains("not blended with it"), "picked chain must not report single-edge 'not blended' error: {}", failure.error);
+        assert!(!msg.contains("not blended with it"), "picked chain must not report single-edge 'not blended' error: {msg}");
     }
 }
 

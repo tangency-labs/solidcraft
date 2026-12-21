@@ -5392,11 +5392,7 @@ impl crate::blend::fillet_intersector::FilletSolverOps for IntersectorSolver<'_>
         if !self.ops.offset_radii_can_change()? {
             return Ok(None);
         }
-        self.pre()?;
-        let mut radius = 0.0;
-        let r = self.ops.setup_offset_values(point, Some(&mut radius));
-        self.synced(r)?;
-        Ok(Some(radius))
+        self.ops.law_radius_at(point)
     }
 
     fn extension_radius_floor(&mut self, point: &TsectPnt) -> Result<Option<f64>> {
