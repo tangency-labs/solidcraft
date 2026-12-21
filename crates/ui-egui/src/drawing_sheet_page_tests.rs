@@ -4419,6 +4419,9 @@ fn a_placed_drag_moves_nothing_until_release_then_moves_once() {
         assert_eq!(h.app.session.undo.len(), undo, "{what}: no command has run");
         // The drag's own way on paper: the pointer's, or where a table's snap holds it (#32741).
         let (_, _, way) = crate::dim_view::preview().unwrap();
+        let at = OnScreen::of(&h.app.drawing_workspace.page.cam, h.app.viewport.rect.unwrap());
+        let pointer = at.paper(from + by) - at.paper(from);
+        assert!(what == "table" || way.dist(pointer) < 1e-9, "{what}: it follows the pointer: {way:?} against {pointer:?}");
         release(&mut h, from + by);
         assert!(crate::dim_view::dragged().is_none(), "{what}: the drag ended");
         assert_eq!(h.app.session.undo.len(), undo + 1, "{what}: one command, one undo step");
