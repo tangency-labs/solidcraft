@@ -222,7 +222,10 @@ pub struct RailLoftOptions {
     /// Whether the loft is capped at its ends.
     pub cap: bool,
     /// The most a guided edge may stray from its rail: the certificate's tolerance, the
-    /// caller's (finite and positive).
+    /// caller's (finite and positive). Near a section that a rail was admitted a hair off
+    /// (within the body's zone tolerance), the edge may stand off the rail by that nudge as
+    /// well: a span is accepted within the tolerance plus the larger nudge at its two wires
+    /// (#35707). [`RailedLoft::bounds`] gives the bound actually proved.
     pub tolerance: Tolerance,
     /// The most wires, sections and stations together, the loft is skinned through: a
     /// resource bound ([`DEFAULT_MAX_WIRES`]).
@@ -230,7 +233,8 @@ pub struct RailLoftOptions {
 }
 
 impl RailLoftOptions {
-    /// A loft certified to `tolerance`, scaled by its rails, open, uncapped, skinned cubic,
+    /// A loft certified to `tolerance` (plus a rail's nudge onto a section near it, as
+    /// [`RailLoftOptions::tolerance`] says), scaled by its rails, open, uncapped, skinned cubic,
     /// through at most [`DEFAULT_MAX_WIRES`] wires.
     #[must_use]
     pub const fn new(tolerance: f64) -> Self {
@@ -255,7 +259,8 @@ impl RailLoftOptions {
 }
 
 /// A railed loft: its skin, the wires it was skinned through, and per rail the bound proved
-/// on its guided edge (each at most the tolerance).
+/// on its guided edge (each at most the tolerance, plus the rail's nudge onto a section where
+/// it was admitted a hair off one: [`RailLoftOptions::tolerance`]).
 #[derive(Debug)]
 pub struct RailedLoft {
     /// The skin.
