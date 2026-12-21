@@ -90,7 +90,7 @@ pub fn point_path_points(path: &PointPath) -> Vec<Vec3> {
 /// The path as segments: each spline span exactly ([`PathSeg::Bezier`]), each polyline as the
 /// lines between its points, starting where the piece before it ended (as
 /// [`point_path_points`] chains them).
-pub(crate) fn path_segs(path: &PointPath) -> Result<Vec<PathSeg>> {
+pub fn path_segs(path: &PointPath) -> Result<Vec<PathSeg>> {
     Ok(path_segs_by_piece(path)?.into_iter().map(|(s, _)| s).collect())
 }
 
@@ -152,6 +152,13 @@ pub fn along_path(path: &[PathSeg], t: f64) -> Result<(Vec3, Vec3)> {
 
 /// Most segments one edge's curve may give a path.
 const MAX_EDGE_SEGS: usize = 1000;
+
+/// Most spans one B-spline may give a path. The kernel refines a helix past 1000 spans to hold
+/// its tolerance: 10,451 spans for 1e-6 at radius 5 over 124.25 turns (`HELIX_SPAN_LIMIT` in
+/// solidcore's `b_spline_curve_n_lib.rs`). [`crate::helix_curve`] asks for a millionth of the
+/// size, 5 times looser there, and the count goes with the tolerance's fourth root: about 7,000
+/// at its most turns. This is twice that.
+const MAX_SPLINE_SPANS: usize = 1 << 14;
 
 /// Edge `edge` of `body` (its index in the body's edge order) as the path segments that are its
 /// curve exactly, from its start vertex to its end: a line, an arc, rational quadratic spans of
@@ -336,8 +343,8 @@ fn spline_spans(knots: &[f64], ctrl: &[HPoint], t0: f64, t1: f64) -> Result<Vec<
     cuts.extend(knots.iter().copied().filter(|k| *k > t0 && *k < t1));
     cuts.push(t1);
     cuts.dedup();
-    if cuts.len() > MAX_EDGE_SEGS {
-        return Err(KernelError::Failed("not supported yet: a path along an edge of more than 1000 spans".into()));
+    if cuts.len() > MAX_SPLINE_SPANS + 1 {
+        return Err(KernelError::Failed(format!("not supported yet: a path along an edge of more than {MAX_SPLINE_SPANS} spans")));
     }
     cuts.windows(2)
         .map(|w| {

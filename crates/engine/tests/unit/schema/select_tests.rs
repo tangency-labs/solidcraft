@@ -292,6 +292,7 @@ fn same_look_selects_the_objects_with_that_appearance() {
 fn every_selection_kind_is_taken() {
     let items = [
         json!({"type": "occurrence", "path": [1, 2]}),
+        json!({"type": "joint_origin", "name": "Seat"}),
         json!({"type": "body", "name": "A"}),
         json!({"type": "edge", "body": "A", "index": 1, "point": [1, 2, 3]}),
         json!({"type": "face", "body": "A", "index": 1, "point": [1, 2, 3]}),
