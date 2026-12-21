@@ -622,7 +622,11 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     }
     components.dedup();
     if !components.is_empty() {
+        // The joints on a component go with it, as with an instance deleted alone: the reply names them.
+        let joints_before: Vec<u64> = s.doc.assembly.joints.iter().map(|j| j.id).collect();
         delete_components(s, &components)?;
+        let left: BTreeSet<u64> = s.doc.assembly.joints.iter().map(|j| j.id).collect();
+        joints.extend(joints_before.into_iter().filter(|id| !left.contains(id)));
         done = true;
     }
     for (k, id) in images {
@@ -1804,6 +1808,26 @@ mod tests {
         assert_eq!(serde_json::to_value(&s.doc.features).unwrap(), features);
         run(&mut s, "edit.redo", json!({}));
         assert!(s.doc.assembly.joints.is_empty() && s.doc.assembly.links.is_empty());
+    }
+
+    /// The last instance of a component takes the component, and the joints on it, with it: the
+    /// reply names them, as it does for an instance deleted alone, and a dry run says the same.
+    #[test]
+    fn deleting_a_components_last_instance_names_the_joints_that_went_with_it() {
+        for by_component in [false, true] {
+            let mut s = joint_assembly();
+            let ids: Vec<u64> = s.doc.assembly.joints.iter().map(|j| j.id).collect();
+            let params = if by_component { json!({"components": ["B"]}) } else { json!({"occurrences": ["B:1"]}) };
+            let mut dry_params = params.clone();
+            dry_params["dry_run"] = json!(true);
+            let dry = run(&mut s, "selection.delete", dry_params);
+            assert_eq!(s.doc.assembly.joints.len(), 2, "a dry run changes nothing");
+            let deleted = run(&mut s, "selection.delete", params);
+            assert_eq!(deleted, dry);
+            let left: Vec<&str> = s.doc.assembly.joints.iter().map(|j| j.name.as_str()).collect();
+            assert_eq!(left, ["Glue"], "the joint on the deleted component goes with it");
+            assert_eq!(deleted["deleted_joints"], json!([ids[0]]), "the reply names it: {deleted}");
+        }
     }
 
     #[test]
