@@ -648,7 +648,7 @@ mod links {
         assert_eq!(p(r#"  "C:\a b\s.exe""#), Some(PathBuf::from(r"C:\a b\s.exe")));
         assert_eq!(p(r#"C:\Tools\solidcraft.exe --open-url "%1""#), Some(PathBuf::from(r"C:\Tools\solidcraft.exe")));
         assert_eq!(register::open_command(Path::new(r"\\?\UNC\srv\share\s.exe")), r#""\\srv\share\s.exe" --open-url "%1""#);
-        for junk in ["", "   ", r#""unterminated"#, r#""" --open-url"#] {
+        for junk in ["", "   ", r#""unterminated"#, r#""" --open-url"#, r#"C:\x.exe" --open-url"#] {
             assert_eq!(p(junk), None, "{junk:?}");
         }
     }

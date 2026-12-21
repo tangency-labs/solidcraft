@@ -61,7 +61,7 @@ fn plain(path: &str) -> String {
 }
 
 /// The program a handler command starts: the quoted path, else the first word. None for an
-/// empty or unterminated command.
+/// empty or unterminated command, or a first word with a stray quote.
 pub fn program(command: &str) -> Option<PathBuf> {
     let command = command.trim();
     let exe = match command.strip_prefix('"') {
