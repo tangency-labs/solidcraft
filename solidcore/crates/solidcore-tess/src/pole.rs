@@ -390,3 +390,39 @@ pub(crate) fn apply(
     }
     Ok((kept_p, kept_n, triangles))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use solidcore::eval::EvalCurve;
+
+    #[test]
+    fn turning_groups_signed_zero_pole_nodes() {
+        let cone = EvalSurface::Revolved {
+            profile: EvalCurve::new(
+                1,
+                vec![0.0, 0.0, 1.0, 1.0],
+                vec![[0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 1.0, 1.0]],
+            ),
+            origin: Vec3::ZERO.into(),
+            axis: Vec3::Z.into(),
+            transform: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ],
+            swap: false,
+        };
+        let face = FacePlan {
+            face: 0,
+            surface: Some(0),
+            uv: vec![[0.0, 0.0], [0.0, 1.5], [1.0, 0.0], [1.0, 1.5]],
+            fixed: vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(-0.0, 0.0, 0.0)],
+            triangles: vec![[0, 2, 3], [0, 3, 1]],
+            ..Default::default()
+        };
+        let mut found = turning(&cone, &face, 1e-6);
+        found.sort_unstable();
+        assert_eq!(found, vec![0, 1]);
+    }
+}
