@@ -164,11 +164,8 @@ impl Sampled {
             if samples.iter().any(|sample| !sample.is_finite()) {
                 return None;
             }
-            // A span whose derivative vanishes at an end takes its chord's direction there. An
-            // arc that turns by a negative angle runs against the directions it is given.
-            let back = matches!(*span, PathSpan::Arc { angle, .. } if angle < 0.0);
-            let along = |(a, b): (Vec3, Vec3)| if back { [-a, -b] } else { [a, b] };
-            let tangents = span.tangents().map_or([Vec3::ZERO; 2], along);
+            // A span whose derivative vanishes at an end takes its chord's direction there.
+            let tangents = span.tangents().map_or([Vec3::ZERO; 2], |(a, b)| [a, b]);
             out.push(samples, tangents);
             if bent {
                 out.tolerance = out.tolerance.max(tolerance);
