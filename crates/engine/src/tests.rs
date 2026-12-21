@@ -4924,6 +4924,32 @@ fn section_analysis() {
     assert!(Arc::ptr_eq(&doc, &s.doc) && !s.is_dirty());
 }
 
+/// A true-or-false parameter of a Section Analysis that is not true or false is refused with its
+/// name, not read as left out: `"flip": "yes"` hid the wrong side and `"clear": 1` made a plane
+/// instead of clearing, each without a word. Left out and null still mean "not given".
+#[test]
+fn section_analysis_refuses_a_flag_it_cannot_read() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
+    let refused = |s: &mut Session, p: Value| s.execute("inspect.section", &p).unwrap_err().to_string();
+    for key in ["flip", "hatch", "add", "clear"] {
+        for v in [json!("yes"), json!(1), json!([true])] {
+            let why = refused(&mut s, json!({"plane": "XY", key: v}));
+            assert!(why.contains(&format!("`{key}` must be true or false")), "{key} {v}: {why}");
+        }
+    }
+    assert!(s.section.is_empty(), "a refused section leaves none on show: {:?}", s.section);
+    // Not given: left out or null.
+    let made = run(&mut s, "inspect.section", json!({"plane": "XY", "flip": null, "hatch": null}));
+    assert_eq!((made["section"]["normal"].clone(), made["section"]["hatch"].clone()), (json!([0.0, 0.0, 1.0]), json!(true)), "{made}");
+    // A flag given as a boolean is applied.
+    let made = run(&mut s, "inspect.section", json!({"plane": "XY", "flip": true, "hatch": false}));
+    assert_eq!((made["section"]["normal"].clone(), made["section"]["hatch"].clone()), (json!([0.0, 0.0, -1.0]), json!(false)), "{made}");
+    run(&mut s, "inspect.section.save", json!({"name": "kept"}));
+    let why = s.execute("inspect.section.show", &json!({"section": "kept", "add": "yes"})).unwrap_err().to_string();
+    assert!(why.contains("`add` must be true or false"), "{why}");
+}
+
 /// A section's distance is positive into the part: from a face's outward plane a positive
 /// offset cuts more of the part away, a negative one moves the cut out of it, and Flip keeps the
 /// plane where it is, hiding the other side.
