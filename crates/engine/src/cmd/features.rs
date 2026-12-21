@@ -90,7 +90,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "faces?: [[x,y,z],…] (coplanar faces of one body); ",
             "face_body?: name (whose face, where faces of several bodies meet at the point); ",
             "fixed?: true (with face or faces: start on the face's plane as a fixed plane, which won't follow later changes to the face; for a face whose history can't keep an attachment, such as a converted mesh's); ",
-            "direction?: positive|negative|symmetric (distance is total thickness, split evenly around the start plane); ",
+            "direction?: positive|negative|symmetric (distance is total thickness, split evenly around the start plane; symmetric with `to`: each side is as long as the way to the object, which must be level with the sketch: a point, or a face or plane parallel to it); ",
             "convention?: total_distance|legacy_per_side (how a symmetric distance is read; default total_distance, split evenly around the start plane; legacy_per_side: the distance on each side, as older symmetric extrudes keep); ",
             "distance2?: expr (Two Sides: a second distance on the side direction leaves free, the first side may be through_all or to; with direction: negative the first side goes against the normal and distance2 along it; a negative distance only turns its own side over); ",
             "through_all2?: bool (Two Sides: the second side runs through all, instead of distance2); ",
