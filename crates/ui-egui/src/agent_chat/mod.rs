@@ -33,6 +33,8 @@ mod entity_links;
 #[cfg(not(target_arch = "wasm32"))]
 mod export;
 pub mod gate;
+#[cfg(not(target_arch = "wasm32"))]
+mod history;
 mod hole_review;
 mod markdown;
 mod markdown_view;
