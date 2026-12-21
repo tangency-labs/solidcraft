@@ -213,6 +213,17 @@ fn world_axis_index(d: &solidcraft_engine::doc::DirExpr) -> usize {
         _ => 2,
     }
 }
+
+/// An edited Solid Sweep's saved direction or axis and its point: the window shows the nearest
+/// world axis, and while Axis stays on it, OK sends these as saved, so a slide along -X or a turn
+/// about an axis off the origin is not changed by editing its other rows.
+const SOLID_SWEEP_SAVED_AXIS: &str = "solid_sweep_saved_axis";
+
+/// Three expressions as a command takes them: numbers where they are plain numbers.
+fn expr_triple_json(e: &[solidcraft_engine::doc::Expr; 3]) -> Value {
+    let c = |x: &solidcraft_engine::doc::Expr| x.as_str().trim().parse::<f64>().map_or_else(|_| json!(x.as_str()), |v| json!(v));
+    json!([c(&e[0]), c(&e[1]), c(&e[2])])
+}
 const DIRS: [&str; 5] = ["positive", "negative", "symmetric", "positive", "negative"];
 /// The "Two sides" direction (a second distance the other way).
 pub const TWO_SIDES: usize = 3;
@@ -11985,6 +11996,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 1 => json!([0, 1, 0]),
                 _ => json!([0, 0, 1]),
             };
+            // Axis left where an edited feature had it: its own direction and point, as saved.
+            let saved = d.extra.get(SOLID_SWEEP_SAVED_AXIS).filter(|v| v.get("index").and_then(Value::as_u64) == Some(*axis as u64));
+            let dir = saved.and_then(|v| v.get("axis")).cloned().unwrap_or(dir);
             let mut p = json!({"tool": tool, "motion": named});
             match named {
                 "path" => {
@@ -11996,6 +12010,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                     put(&mut p, &[("distance", distance)]);
                 }
                 _ => {
+                    if let Some(origin) = saved.and_then(|v| v.get("origin")) {
+                        p["origin"] = origin.clone();
+                    }
                     p["axis"] = dir;
                     put(&mut p, &[("angle", angle)]);
                     if named == "screw" {
@@ -12736,7 +12753,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 continue;
             }
             // Edit state of a Revolve's face To Object, sent as `to` above.
-            if k == REVOLVE_TO_FACE {
+            if k == REVOLVE_TO_FACE || k == SOLID_SWEEP_SAVED_AXIS {
                 continue;
             }
             // The Component name goes with New Component only (`dialogs_new_component::apply`).
@@ -16239,9 +16256,12 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             d
         }
-        FeatureKind::SolidSweep { tool, path_sketch, path, .. } => {
+        FeatureKind::SolidSweep { tool, path_sketch, path, axis, origin, .. } => {
             let mut d = start("solid.solid_sweep")?;
             d.kind = Kind::simple_restore(&f.kind)?;
+            let index = world_axis_index(axis);
+            d.extra
+                .insert(SOLID_SWEEP_SAVED_AXIS.into(), json!({"index": index, "axis": expr_triple_json(axis), "origin": expr_triple_json(origin)}));
             if let Some(inp) = d.inputs.first_mut() {
                 inp.items = vec![Sel::Body { name: tool.0.clone() }];
             }

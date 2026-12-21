@@ -2176,6 +2176,28 @@ fn solid_sweep_sends_the_motion_its_rows_hold() {
     assert_eq!((p["motion"].as_str(), p["axis"].clone(), p["pitch"].as_str()), (Some("screw"), json!([1, 0, 0]), Some("2 mm")), "{p}");
     assert!(p.get("angle").is_some() && p.get("direction").is_none(), "{p}");
 }
+/// Edit Feature on a Solid Sweep slid along -X shows Axis at X, and OK with Axis left there sends
+/// the saved direction, never the window's +X: editing another row does not reverse the slide.
+/// A new axis picked is sent as the world's.
+#[test]
+fn edited_solid_sweep_keeps_its_saved_direction() {
+    let mut h = Harness::new();
+    h.app.run("solid.cylinder", json!({"base": [50, 30, 0], "radius": 3, "height": 6, "body_name": "Mill"})).unwrap();
+    h.app.run("solid.solid_sweep", json!({"tool": "Mill", "motion": "slide", "direction": [-1, 0, 0], "distance": 30})).unwrap();
+    let id = h.app.session.doc.features.last().unwrap().id;
+    let mut d = crate::dialogs::for_feature(&h.app, id, None).expect("the solid sweep opens for editing");
+    assert!(matches!(d.inputs[0].items.as_slice(), [Sel::Body { name }] if name == "Mill"), "{:?}", d.inputs[0].items);
+    let Kind::SolidSweep { motion, axis, distance, .. } = &mut d.kind else { panic!("no solid sweep") };
+    assert_eq!((*motion, *axis), (1, 0));
+    *distance = "20 mm".into();
+    // An edit sends `timeline.redefine` with the command's parameters.
+    let p = &apply_commands(&h.app, &d).unwrap()[0].1["params"];
+    assert_eq!((p["direction"].clone(), p["distance"].as_str()), (json!([-1.0, 0.0, 0.0]), Some("20 mm")), "{p}");
+    let Kind::SolidSweep { axis, .. } = &mut d.kind else { panic!("no solid sweep") };
+    *axis = 1;
+    let p = &apply_commands(&h.app, &d).unwrap()[0].1["params"];
+    assert_eq!(p["direction"], json!([0, 1, 0]), "{p}");
+}
 form_case!(stock, "solid.bounding_solid", ["Margin"]);
 form_case!(frame_plate, "frame.plate", ["Shape", "Width", "Height", "Thickness", "Offset", "Bolt Pattern"]);
 form_case!(frame_member, "frame.member", ["All Lines", "Anchor", "Angle", "Mirror", "Name"]);
