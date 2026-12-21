@@ -1,6 +1,6 @@
 //! A point cloud's trim box (#8809), dragged in the view: while the Edit Point Cloud card of a
-//! cloud with a trim box is open, the box is drawn with a handle in the middle of each face.
-//! Dragging a handle moves that face along its axis (Shift moves the opposite face the other
+//! cloud with a trim box is open, the box is drawn with an arrow out of the middle of each face.
+//! Dragging an arrow moves that face along its axis (Shift moves the opposite face the other
 //! way, keeping the middle); the cloud is drawn trimmed as it moves, and letting go keeps the box
 //! (`pointcloud.edit` with `trim`, joined to the card's one undo step).
 
@@ -19,8 +19,10 @@ use solidcraft_theme::Tokens;
 use crate::SolveApp;
 use crate::viewport::Proj;
 
-/// How near the pointer must be to a handle to take it (screen points).
+/// How near the pointer must be to an arrow to take it (screen points).
 const GRAB_PX: f32 = 8.0;
+/// How long a face's arrow is drawn (screen points).
+const ARROW_PX: f32 = 40.0;
 /// The thinnest a face is dragged to from the opposite one, mm.
 const MIN_SIDE: f64 = 0.1;
 
@@ -78,15 +80,30 @@ fn face_middle(t: &TrimBox, (k, side): Face) -> Vec3 {
     Vec3::new(p[0], p[1], p[2])
 }
 
-fn handles(app: &SolveApp, proj: &Proj) -> Option<(ObjectId, Mat, TrimBox, Vec<(Face, Pos2)>)> {
+/// Each face's arrow on screen, (tail, tip): out of the middle of the face along its axis,
+/// [`ARROW_PX`] long. A face whose arrow can't be placed on screen has none.
+fn handles(app: &SolveApp, proj: &Proj) -> Option<(ObjectId, Mat, TrimBox, Vec<(Face, Pos2, Pos2)>)> {
     let (id, m, t) = target(app)?;
-    let at = FACES.iter().filter_map(|f| proj.to_screen(apply_point(&m, face_middle(&t, *f))).map(|p| (*f, p))).collect();
-    Some((id, m, t, at))
+    let arrow = |f: Face| {
+        let middle = apply_point(&m, face_middle(&t, f));
+        let tail = proj.to_screen(middle)?;
+        let v = proj.to_screen(middle + axis_of(&m, f.0) * f64::from(f.1))? - tail;
+        let out = cad_geom::dimension::screen_unit([f64::from(v.x), f64::from(v.y)])?;
+        let base = [f64::from(tail.x), f64::from(tail.y)];
+        let [x, y] = cad_geom::dimension::handle_end(base, base, out, f64::from(ARROW_PX));
+        Some((f, tail, Pos2::new(x as f32, y as f32)))
+    };
+    Some((id, m, t, FACES.iter().filter_map(|f| arrow(*f)).collect()))
 }
 
+/// The arrow under `pos`: the nearest whose shaft or head lies within [`GRAB_PX`].
 fn hit(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<Face> {
     let (_, _, _, at) = handles(app, proj)?;
-    crate::selection::nearest_glyph(at, pos, GRAB_PX).map(|(f, _)| f)
+    at.iter()
+        .map(|(f, tail, tip)| (*f, crate::canvas::to_segment(pos, *tail, *tip)))
+        .filter(|(_, d)| *d <= GRAB_PX)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(f, _)| f)
 }
 
 /// Is a handle under the pointer? (A click there does not change the selection.)
@@ -191,18 +208,21 @@ pub(crate) fn show(app: &SolveApp, ui: &egui::Ui, painter: &Painter, proj: &Proj
     }
     let drag = DRAG.with(|d| d.borrow().as_ref().map(|d| d.face));
     let under = hover.and_then(|p| hit(app, proj, p));
-    for (face, p) in &at {
+    for (face, tail, tip) in &at {
+        // As a window's drag arrows: the manipulator colour, the accent with a ring at the tip
+        // while hovered or dragged.
         let lit = drag == Some(*face) || (drag.is_none() && under == Some(*face));
-        crate::plane_resize::paint_handle(painter, *p, lit);
-        crate::scenario::publish_handle(&format!("cloud_trim_{}_{}", face.0, face.1), *p);
+        let col = if lit { tk.accent } else { tk.manipulator };
+        crate::canvas::arrow_wide(painter, *tail, *tip, col, 2.0);
+        if lit {
+            painter.circle_stroke(*tip, 8.0, Stroke::new(1.5, col));
+        }
+        crate::scenario::publish_handle(&format!("cloud_trim_{}_{}", face.0, face.1), *tail + (*tip - *tail) * 0.5);
     }
-    // The cursor shows the way the face moves on screen.
-    if let Some(face) = drag.or(under)
-        && let Some(from) = at.iter().find(|(f, _)| *f == face).map(|(_, p)| *p)
-        && let Some(to) = proj.to_screen(apply_point(&m, face_middle(&t, face)) + axis_of(&m, face.0))
-    {
-        let v = to - from;
-        ui.ctx().set_cursor_icon(if v.x.abs() >= v.y.abs() { CursorIcon::ResizeHorizontal } else { CursorIcon::ResizeVertical });
+    if drag.is_some() {
+        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+    } else if under.is_some() {
+        ui.ctx().set_cursor_icon(CursorIcon::Grab);
     }
 }
 
