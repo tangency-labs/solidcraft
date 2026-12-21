@@ -8372,3 +8372,105 @@ fn s3_arrangement_of_many_merges_far_from_the_origin_is_the_one_at_the_origin_mo
     }
     assert_same_arrangement(&summaries[0], &summaries[1], "24-sided prism shell");
 }
+
+/// #33598 through the joined sheet offset (#32027: `offset_sheet_joined` is
+/// `construct_offset_sheet`, whose S3 is `build_arrangement` with no source body, so the frame
+/// is Σ's box alone). The L at 90° and at 45° (a sharp edge between its legs) offset by ±5 at
+/// the origin and moved by t = (5000, -3000, 2000), past the boolean's 1000 from the origin, join
+/// alike: the same two faces and 7 edges, each face from the same source leg with its box moved
+/// by t, the whole sheet's box moved by t, and the same area, h (a + b + 2 d cot(θ/2)) =
+/// 40 (130 ± 10 cot(θ/2)): 5600 / 4800 at 90°, 40 (130 ± 24.1421) = 6165.6854 / 4234.3146 at 45°
+/// (as `s6_sheet_l_sheets_extend_or_trim_to_their_mitre`). The coordinates at t are near 6000,
+/// where a double's step is 9.1e-13, so the moved boxes agree to far below 1e-6; the area is a
+/// sum of plane-face integrals that a translation leaves alike up to rounding (1e-7 relative,
+/// the s6 test's bound, for both, and 1e-9 relative between them).
+#[test]
+fn s6_sheet_l_far_from_the_origin_joins_as_at_the_origin() {
+    use solidcore::math::Vec3;
+    use solidcore::query::api_queries::{brep_bounding_box, face_bounding_box};
+    use std::collections::BTreeMap;
+
+    let t = Vec3::new(5000.0, -3000.0, 2000.0);
+    let cot = |deg: f64| 1.0 / det::tan(deg.to_radians() / 2.0);
+    let corners = |b: &solidcore::geom::extent3d::Extent3d, at: Vec3| -> [f64; 6] {
+        let s = [at.x, at.y, at.z];
+        [
+            b.min_at(0) - s[0],
+            b.min_at(1) - s[1],
+            b.min_at(2) - s[2],
+            b.max_at(0) - s[0],
+            b.max_at(1) - s[1],
+            b.max_at(2) - s[2],
+        ]
+    };
+    for theta in [90.0, 45.0] {
+        for d in [5.0, -5.0] {
+            let want = 40.0 * (130.0 + 2.0 * d * cot(theta));
+            let mut seen = Vec::new();
+            for at in [Vec3::ZERO, t] {
+                let what = format!("L {theta}° by {d} at {at:?}");
+                let mut k = Kernel::default();
+                let mut l = s6_l(&mut k, theta);
+                if at != Vec3::ZERO {
+                    let mut xfm = solidcore::geom::axis2_placement::Axis2Placement::IDENTITY;
+                    xfm.translate(at);
+                    solidcore::topology::brep::p5::transform(&mut k, &mut l, &xfm, None, false)
+                        .unwrap();
+                    // (the frame's condition: the sheet's box, inside Σ's, is centred past
+                    // 1000 from the origin, so S3 merges in one frame there)
+                    let c = brep_bounding_box(&k, &l, true)
+                        .unwrap()
+                        .evaluate(0.5, 0.5, 0.5);
+                    assert!(c.length_squared() > 1.0e6, "{what}: centre {c:?}");
+                }
+                let mut made =
+                    s6_offset(&mut k, &mut l, d).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                s6_check(&mut k, &l, &mut made, 2, 7, false, &what);
+                let area = s6_area(&k, &mut made);
+                assert!(
+                    (area - want).abs() <= 1e-7 * want,
+                    "{what}: {area} vs {want}"
+                );
+                let faces: BTreeMap<i64, [f64; 6]> = made
+                    .face_list()
+                    .to_vec()
+                    .into_iter()
+                    .map(|f| {
+                        let b = face_bounding_box(&k, &made, f, true).unwrap();
+                        (s6_tags(&made, f)[0], corners(&b, at))
+                    })
+                    .collect();
+                let whole = corners(&brep_bounding_box(&k, &made, true).unwrap(), at);
+                seen.push((area, faces, whole));
+            }
+            let what = format!("L {theta}° by {d}");
+            let (near, far) = (&seen[0], &seen[1]);
+            assert!(
+                (near.0 - far.0).abs() <= 1e-9 * want,
+                "{what}: area {} at the origin vs {} moved",
+                near.0,
+                far.0
+            );
+            let close =
+                |a: &[f64; 6], b: &[f64; 6]| a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 1e-6);
+            assert!(
+                close(&near.2, &far.2),
+                "{what}: box {:?} vs {:?}",
+                near.2,
+                far.2
+            );
+            assert_eq!(
+                near.1.keys().collect::<Vec<_>>(),
+                far.1.keys().collect::<Vec<_>>(),
+                "{what}: source legs"
+            );
+            for (leg, b) in &near.1 {
+                assert!(
+                    close(b, &far.1[leg]),
+                    "{what}: leg {leg} box {b:?} vs {:?}",
+                    far.1[leg]
+                );
+            }
+        }
+    }
+}
