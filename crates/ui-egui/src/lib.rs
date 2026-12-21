@@ -6740,12 +6740,13 @@ impl SolveApp {
         self.poll_feature_edit(ui.ctx());
         self.poll_deferred(ui.ctx());
         self.poll_delete_check(ui.ctx());
-        dialogs::poll_apply(self, ui.ctx());
         timeline::tick_playback(self, ui.ctx());
         if !self.home.open && view_windows::is_clean(self) {
             view_windows::show_clean(self, ui);
             if matches!(self.dialog.as_ref().map(|dialog| &dialog.kind), Some(dialogs::Kind::InsertDesign(_))) {
                 dialogs::show(self, ui.ctx());
+            } else {
+                dialogs::poll_apply(self, ui.ctx());
             }
             insert_design_options::show(self, ui.ctx());
             return;
@@ -6783,6 +6784,7 @@ impl SolveApp {
             app_bar_custom::home_escape(self, ui.ctx());
             home::show(self, ui);
             if self.home.open {
+                dialogs::poll_apply(self, ui.ctx());
                 // Agent detection runs in the background and is only received by `agent_chat::poll`
                 // Polling here is required for the detection to complete on Home
                 agent_chat::poll(self, ui.ctx());

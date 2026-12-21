@@ -8398,7 +8398,9 @@ struct Completion {
     then_start: Option<&'static str>,
 }
 
-/// Receive feature transactions even when Home or a clean view hides the dialog.
+/// Receive feature transactions while Home or a clean view hides the dialog. Only for a frame
+/// that doesn't call [`show`]: polled twice in one frame, a ready result would skip the frame it
+/// waits before it is adopted.
 pub(crate) fn poll_apply(app: &mut SolveApp, ctx: &egui::Context) {
     if app.applying.is_none() {
         return;
