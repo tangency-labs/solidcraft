@@ -31,8 +31,21 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-use interprocess::local_socket::{ListenerOptions, Stream, prelude::*};
 use serde_json::{Value, json};
+
+#[cfg(not(unix))]
+mod windows_pipe;
+
+/// One end of a connection: a Unix domain socket, or a named pipe on Windows.
+#[cfg(unix)]
+type Stream = std::os::unix::net::UnixStream;
+#[cfg(not(unix))]
+type Stream = windows_pipe::Stream;
+/// The running instance's listener.
+#[cfg(unix)]
+type Listener = std::os::unix::net::UnixListener;
+#[cfg(not(unix))]
+type Listener = windows_pipe::Listener;
 
 /// How long a launch waits for the running instance before it starts normally.
 pub const ANSWER_WITHIN: Duration = Duration::from_millis(1500);
@@ -97,20 +110,25 @@ impl Endpoint {
         Some(Self { socket, token: settings.join("open.token") })
     }
 
-    fn name(&self) -> std::io::Result<interprocess::local_socket::Name<'static>> {
+    /// The pipe's name (Windows): flat, one per settings folder. The same name the channel has
+    /// always had, so this version and an older one still find each other.
+    #[cfg(not(unix))]
+    fn pipe_name(&self) -> String {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.socket.hash(&mut hasher);
+        format!("solidcraft-open-{:016x}", hasher.finish())
+    }
+
+    /// Connect to the instance listening here.
+    fn connect(&self) -> std::io::Result<Stream> {
         #[cfg(unix)]
         {
-            use interprocess::local_socket::{GenericFilePath, ToFsName};
-            self.socket.clone().to_fs_name::<GenericFilePath>()
+            Stream::connect(&self.socket)
         }
         #[cfg(not(unix))]
         {
-            use interprocess::local_socket::{GenericNamespaced, ToNsName};
-            use std::hash::{Hash, Hasher};
-            // The pipe's name is flat: one per settings folder.
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            self.socket.hash(&mut hasher);
-            format!("solidcraft-open-{:016x}", hasher.finish()).to_ns_name::<GenericNamespaced>()
+            windows_pipe::connect(&self.pipe_name())
         }
     }
 }
@@ -258,8 +276,7 @@ fn accepted(reply: &str, expected: &str) -> bool {
 }
 
 fn ask(endpoint: &Endpoint, request: &str, expected: &str) -> bool {
-    let Ok(name) = endpoint.name() else { return false };
-    let Ok(stream) = Stream::connect(name) else { return false };
+    let Ok(stream) = endpoint.connect() else { return false };
     let mut stream = BufReader::new(stream);
     if writeln!(stream.get_mut(), "{request}").is_err() || stream.get_mut().flush().is_err() {
         return false;
@@ -314,27 +331,35 @@ fn listen_while(endpoint: &Endpoint, sink: Sink, open: Arc<AtomicBool>) -> bool 
 }
 
 /// The listener at `endpoint`, replacing a socket file left by a crash (a live one was ruled out
-/// before). On Unix only its owner may connect: the socket is made with mode 0600 where the system
-/// lets a socket's mode be set before it is bound (Linux, the BSDs), and otherwise (macOS)
-/// is given that mode just after. A request still needs the token, which only the owner can
-/// read, so the moment between the two lets nobody in.
-fn create_listener(endpoint: &Endpoint) -> std::io::Result<interprocess::local_socket::Listener> {
-    let options = || -> std::io::Result<ListenerOptions<'static>> { Ok(ListenerOptions::new().name(endpoint.name()?).try_overwrite(true)) };
-    #[cfg(unix)]
-    {
-        use interprocess::os::unix::local_socket::ListenerOptionsExt;
-        use std::os::unix::fs::PermissionsExt;
-        match options()?.mode(0o600).create_sync() {
-            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
-                let listener = options()?.create_sync()?;
-                std::fs::set_permissions(&endpoint.socket, std::fs::Permissions::from_mode(0o600))?;
-                Ok(listener)
-            }
-            made => made,
-        }
-    }
-    #[cfg(not(unix))]
-    options()?.create_sync()
+/// before). On Unix only its owner may connect: the socket is bound in a new folder that only the
+/// user can enter, given mode 0600 there, and only then moved into place, so it never appears
+/// with a wider mode. A request still needs the token, which only the owner can read.
+#[cfg(unix)]
+fn create_listener(endpoint: &Endpoint) -> std::io::Result<Listener> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let folder = endpoint.socket.parent().ok_or(std::io::ErrorKind::NotFound)?;
+    // Short, so the socket's path here stays within sockaddr_un when `open.sock`'s does
+    // (`Endpoint::in_settings`).
+    let private = folder.join(format!(".o{}", std::process::id()));
+    // One left by a crashed run that had the same process id.
+    let _ = std::fs::remove_file(private.join("s"));
+    let _ = std::fs::remove_dir(&private);
+    std::fs::DirBuilder::new().mode(0o700).create(&private)?;
+    let staged = private.join("s");
+    let made = Listener::bind(&staged).and_then(|listener| {
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600))?;
+        std::fs::rename(&staged, &endpoint.socket)?;
+        Ok(listener)
+    });
+    let _ = std::fs::remove_file(&staged);
+    let _ = std::fs::remove_dir(&private);
+    made
+}
+
+/// The listener at `endpoint` (Windows): a new named pipe, which fails when the name exists.
+#[cfg(not(unix))]
+fn create_listener(endpoint: &Endpoint) -> std::io::Result<Listener> {
+    Listener::bind(&endpoint.pipe_name())
 }
 
 /// One connection: read the request, answer, and pass the files on.
@@ -523,11 +548,12 @@ mod tests {
         let endpoint = Endpoint::in_settings(&dir).unwrap();
         let (sink, got) = collecting();
         assert!(listen(&endpoint, sink));
-        // Only its owner may connect, on macOS too, where the mode is set after binding.
+        // Only its owner may connect: the socket gets its mode before it is moved into place.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(std::fs::metadata(&endpoint.socket).unwrap().permissions().mode() & 0o777, 0o600);
+            assert!(!dir.join(format!(".o{}", std::process::id())).exists(), "the folder it was made in is gone");
         }
         let file = dir.join("part.sc");
         std::fs::write(&file, b"x").unwrap();
@@ -646,12 +672,11 @@ mod tests {
 
     #[test]
     fn a_plain_ok_to_a_read_only_request_starts_a_window_of_its_own() {
-        use interprocess::local_socket::{ListenerOptions, prelude::*};
         // A stand-in that answers `ok` to whatever it reads: even that does not take read-only files.
         let dir = temp("old");
         let endpoint = Endpoint::in_settings(&dir).unwrap();
         std::fs::write(&endpoint.token, "t").unwrap();
-        let listener = ListenerOptions::new().name(endpoint.name().unwrap()).try_overwrite(true).create_sync().unwrap();
+        let listener = create_listener(&endpoint).unwrap();
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let mut reader = BufReader::new(stream);
@@ -671,13 +696,12 @@ mod tests {
 
     #[test]
     fn an_instance_from_before_the_option_opens_no_read_only_file() {
-        use interprocess::local_socket::{ListenerOptions, prelude::*};
         // `serve` as it was before `--read-only`: it reads only `files`, and a request without them
         // is refused before anything is opened.
         let dir = temp("before");
         let endpoint = Endpoint::in_settings(&dir).unwrap();
         std::fs::write(&endpoint.token, "t").unwrap();
-        let listener = ListenerOptions::new().name(endpoint.name().unwrap()).try_overwrite(true).create_sync().unwrap();
+        let listener = create_listener(&endpoint).unwrap();
         let (sink, got) = collecting();
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
@@ -812,7 +836,6 @@ mod tests {
 
     #[test]
     fn a_bare_launch_with_no_instance_starts_normally() {
-        use interprocess::local_socket::{ListenerOptions, prelude::*};
         let dir = temp("raise-nobody");
         let endpoint = Endpoint::in_settings(&dir).unwrap();
         let started = std::time::Instant::now();
@@ -821,7 +844,7 @@ mod tests {
         // `serve` as it was before the raise request asks for files, so it refuses and this launch
         // starts a window of its own.
         std::fs::write(&endpoint.token, "t").unwrap();
-        let listener = ListenerOptions::new().name(endpoint.name().unwrap()).try_overwrite(true).create_sync().unwrap();
+        let listener = create_listener(&endpoint).unwrap();
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let mut reader = BufReader::new(stream);
@@ -836,12 +859,11 @@ mod tests {
 
     #[test]
     fn an_instance_from_before_links_leaves_the_link_to_this_launch() {
-        use interprocess::local_socket::{ListenerOptions, prelude::*};
         // `serve` as it was before links: no `files`, so it refuses and opens nothing.
         let dir = temp("before-links");
         let endpoint = Endpoint::in_settings(&dir).unwrap();
         std::fs::write(&endpoint.token, "t").unwrap();
-        let listener = ListenerOptions::new().name(endpoint.name().unwrap()).try_overwrite(true).create_sync().unwrap();
+        let listener = create_listener(&endpoint).unwrap();
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let mut reader = BufReader::new(stream);

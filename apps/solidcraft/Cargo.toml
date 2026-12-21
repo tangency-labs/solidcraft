@@ -99,10 +99,6 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 # Keychain on macOS, Credential Manager on Windows, the Secret Service (pure-Rust D-Bus) elsewhere.
 keyring = { version = "3.6", default-features = false, features = ["apple-native", "windows-native", "async-secret-service", "async-io", "crypto-rust"] }
 
-# Opening a design while SolidCraft runs hands it to that window (src/single_instance.rs): a Unix
-# domain socket on Linux and macOS, a named pipe on Windows, both local to the user.
-interprocess = "2.4"
-
 [target.'cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))'.dependencies]
 quick-xml = { workspace = true }
 # The window events eframe asks the app about before painting (`App::repaint_on_window_event`);
@@ -118,6 +114,7 @@ raw-window-handle = "0.6"
 # procedure, hit test, DPI, the exe's icon, the shadow.
 # Finding 3D mice through Plug and Play without asking other devices anything (src/space_mouse/windows_hid.rs).
 # The local time zone's offset for a new drawing revision's date (src/local_zone.rs).
+# The named pipe that hands a design to the running window (src/single_instance/windows_pipe.rs).
 windows-sys = { version = "0.61", features = [
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_HumanInterfaceDevice",
@@ -133,6 +130,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Kernel",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
+    "Win32_System_Pipes",
     "Win32_System_Threading",
     "Win32_System_Time",
     "Win32_UI_Controls",
