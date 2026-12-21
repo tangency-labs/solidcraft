@@ -1576,7 +1576,8 @@ it. See [plugin panels](plugin-panels.md).
 
 Panel presses wait for a feature that is finishing to commit before the entry takes its design
 snapshot, including while Home or a clean view hides the feature dialog. The entry runs once
-against that finished design. A later change while the entry runs
+against that finished design. Finishing the feature or the panel action preserves Home or the
+clean view if it is shown. A later change while the entry runs
 still refuses its result rather than applying it against a stale snapshot.
 
 Add `"ui@0.1"` alongside `"commands@0.2"`, declare `runtime.ui`, and target `panel-plugin` in

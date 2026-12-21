@@ -3403,7 +3403,6 @@ fn open_requested_forms(app: &mut SolveApp, reply: &Value, source_guard: Option<
 
 /// Draw every open entry dialog, each in its own window.
 pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
-    poll(app);
     sync_picks(app);
     poll_hooks(app, ctx);
     app.plugin_menu.previewed = preview_commands(app).map(|(id, _, _)| id);

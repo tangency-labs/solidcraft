@@ -4761,6 +4761,12 @@ mod native {
         assert_eq!(h.app.control_held.len(), 1);
         assert!(h.app.plugin_menu.panel_runs[0].source_guard.is_none());
         finish.send(Ok(prepared)).unwrap();
+        h.frames(1);
+        assert!(h.app.applying.is_none(), "the hidden apply is adopted before the next control drain");
+        assert_eq!(h.app.session.doc.features.len(), 1, "only the committed feature exists before the panel starts");
+        assert!(h.app.plugin_menu.panel_runs[0].source_guard.is_none());
+        assert_eq!(h.app.home.open, home, "adopting the feature preserves Home");
+        assert_eq!(crate::view_windows::is_clean(&h.app), clean, "adopting the feature preserves the clean view");
         settle(&mut h);
         h.frames(3);
         assert!(h.app.applying.is_none() && h.app.dialog.is_none());
