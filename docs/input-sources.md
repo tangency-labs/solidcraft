@@ -18,12 +18,14 @@ The input is hostile. An event whose position is not finite is dropped. Every ot
 |---|---|---|
 | Mouse | yes, with buttons | yes, with buttons |
 | Touch | yes, with pressure and contact size | yes, with force |
-| Pen | tip, eraser, pressure, tangential pressure, tilt, altitude/azimuth, twist, hover | not from winit 0.30 (see below) |
-| Coalesced / predicted samples | yes, where the browser has them | no |
+| Pen | tip, eraser, pressure, tangential pressure, tilt, altitude/azimuth, twist, hover | X11: tip, eraser device, pressure, tilt and buttons through XInput2; elsewhere not from winit 0.30 (see below) |
+| Coalesced / predicted samples | yes, where the browser has them | coalesced: a frame's moves of one pointer are joined into one move, as a browser does; predicted: no |
 
 The web app reads the canvas's PointerEvents (`pointerdown`, `pointermove`, `pointerup`, `pointercancel`, `pointerover`, `pointerleave`, `getCoalescedEvents`, `getPredictedEvents`) in the window's capture phase, before eframe's listeners run a frame. It also reads Safari's `touchType` to tell which egui touches are an Apple Pencil's. The canvas has `touch-action: none`, so the browser doesn't take pen or finger gestures for scrolling or zooming the page. Button tracking for eframe (`mouse_buttons.rs`) is a separate problem and stays there.
 
-The desktop app gets every main-window event from eframe (`App::repaint_on_window_event`). winit 0.30 has no pen events. On Windows a pen's `WM_POINTER` messages arrive as touches, with the pen's pressure as their force. On macOS and X11 a tablet pen moves the mouse, and Wayland's tablet protocol isn't read. So on the desktop the pen's tilt, twist, barrel buttons, eraser and hover are missing, and on Windows a pen shows up as a touch. Fixing that needs native pen input, without patching winit or egui.
+The desktop app gets every main-window event from eframe (`App::repaint_on_window_event`). winit 0.30 has no pen events. On Windows a pen's `WM_POINTER` messages arrive as touches, with the pen's pressure as their force. On macOS a tablet pen moves the mouse, and Wayland's tablet protocol isn't read. So there the pen's tilt, twist, barrel buttons, eraser and hover are missing, and on Windows a pen shows up as a touch. Fixing that needs native pen input, without patching winit or egui.
+
+On X11 (and XWayland, the default on KDE and GNOME) the mouse and pen come from `apps/solidcraft/src/x11_pointers.rs`. It opens its own X connection and selects motion and button events on the main window for every slave pointer device, because winit only sees the master pointer, where a pen and a mouse are one device. Each event keeps its device: a pen or eraser when XInput's device type says `TABLET`, `STYLUS` or `ERASER`, or the device has an absolute `Abs Pressure` axis and X doesn't call it a touchpad (`TOUCHPAD`, or `TOUCH` for a tablet's finger surface), and the mouse otherwise. Pressure is the pressure axis over its range, tilt is the tilt axes in degrees. Touchscreens stay with winit's touch events, and egui still gets its pointer from winit, so egui sees the pen as the mouse, like the web app's egui does. If the X server refuses any of it, the stream takes winit's mouse events as before.
 
 ## Behaviour that reads the source
 
@@ -38,7 +40,7 @@ The desktop app gets every main-window event from eframe (`App::repaint_on_windo
 2. Set `source` from the platform's own device type. Never infer it from position or timing. Use `Unknown` when the platform doesn't say.
 3. Leave readings the platform doesn't have as `None`. Don't pass a platform's default value off as a reading.
 4. Push each event into a `PointerFrame` (it sanitizes and caps). If the platform also turns contacts into egui touches, name their sources with `note_touch_source`. Set `lost` when contacts end without being heard.
-5. Hand the frame over before each frame: `SolveApp::raw_input_hook_with_input` (with Pencil mode's filtering) or `raw_input_hook_with_pointers` (without it).
+5. Hand the frame over before each frame: `SolveApp::raw_input_hook_with_input`. The web and desktop apps both use it, so Pencil mode, pen button jobs and the pen tip's click distance behave the same everywhere.
 6. Add conversion tests with synthetic platform events next to the platform's reader, as `pointer_stream.rs` and `winit_pointers.rs` do.
 
 ## Discovering pen buttons

@@ -19,7 +19,8 @@ pub mod content;
 pub mod context;
 pub mod curve_sweep;
 pub mod datum;
-pub mod endpoint_incidence;
+/// Planar endpoint incidence through a tolerance grid: cad-geom's, on its plain points.
+pub use cad_geom::endpoint_incidence;
 pub mod expansion;
 pub mod extended_levels;
 pub mod extent1d;
@@ -52,6 +53,7 @@ pub mod polyline;
 pub mod polynomial;
 pub mod pseudo_box;
 pub mod regularized_fit;
+pub mod revolve_plane;
 /// Outward-rounded gap bounds between rational rims: `solidcore-nurbs`, shared with the applications.
 pub use solidcore_nurbs::rim_coincidence;
 pub mod segment_band;

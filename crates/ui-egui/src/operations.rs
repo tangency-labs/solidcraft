@@ -209,7 +209,10 @@ fn command_name(id: &str) -> String {
 pub fn current(app: &SolveApp) -> Vec<Row> {
     let mut rows = Vec::new();
     // The bodies of a design just opened, meshed for the view.
-    if let Some((done, total)) = crate::open_meshing::progress(app) {
+    // The live staged preview already has a cancellable file row.
+    if !crate::file_load::browser_preview(app)
+        && let Some((done, total)) = crate::open_meshing::progress(app)
+    {
         rows.push(Row { steps: Some((done, total)), ..Row::new("meshing".into(), tr!("operations.meshing").to_string()) });
     }
     // A drawing being read for the Insert SVG/DXF window before its placement window opens.
@@ -778,10 +781,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, view: Rect) {
     let height = 2.0 * pad + n * ROW + (n - 1.0).max(0.0) * gap;
     let bottom = app.frame_rate.top.filter(|top| top.is_finite() && *top > view.top()).map_or(view.bottom() - MARGIN, |top| top - 6.0);
     let at = Rect::from_min_max(pos2(view.right() - MARGIN - WIDTH, bottom - height), pos2(view.right() - MARGIN, bottom));
-    let mut column = crate::frame_rate::beside_panes(at, view, &crate::shell::covered_rects(app));
-    if let Some(nav) = app.viewport.layout.as_ref().map(|l| l.navigation).filter(|n| n.is_positive() && n.intersects(column.expand(4.0))) {
-        column = column.translate(vec2(0.0, nav.top() - 6.0 - column.bottom()));
-    }
+    let column = crate::frame_rate::clear_corner_controls(app, &ctx, at, view);
     let bottom = column.bottom();
     // Each row slides to its place: the rows above one that went move down into its place.
     let mut target = bottom - pad;
@@ -1256,7 +1256,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("solidcraft-import-check-operation-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("block.step");
-        std::fs::write(&path, solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE).unwrap();
+        std::fs::copy(solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE_PATH, &path).unwrap();
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
         app.insert_path_with(&path.to_string_lossy(), &Default::default(), false).unwrap();
         let id =

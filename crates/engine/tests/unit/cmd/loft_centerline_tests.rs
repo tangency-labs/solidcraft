@@ -145,3 +145,21 @@ fn a_single_rail_through_the_sections_middles_is_followed_as_the_centerline() {
     let guided_volume = volume(&s, "Guided");
     assert!((guided_volume - want).abs() > 1e-2 * want, "the guide rail was followed as a centerline: {guided_volume}");
 }
+
+/// Breaking the centerline's curve keeps the loft along the whole of it.
+#[test]
+fn a_broken_centerline_curve_is_still_followed_whole() {
+    let mut s = setup();
+    loft(&mut s, ["Start", "End"], "Elbow", json!({"centerline": {"sketch": "Path", "curves": ["quarter"]}, "name": "Bent"})).unwrap();
+    let want = 250.0 * PI * PI;
+    let h = 20.0 * std::f64::consts::FRAC_1_SQRT_2;
+    run(&mut s, "sketch.edit", json!({"sketch": "Path"}));
+    run(&mut s, "sketch.break", json!({"curve": "quarter", "points": [[h, h]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    match &s.doc.find_feature("Bent").unwrap().kind {
+        FeatureKind::Loft { centerline: Some(line), .. } => assert_eq!(line.curves.len(), 2),
+        k => panic!("{k:?}"),
+    }
+    let built = volume(&s, "Elbow");
+    assert!((built - want).abs() < 1e-3 * want, "volume {built} vs {want}");
+}
