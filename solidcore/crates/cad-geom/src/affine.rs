@@ -3,6 +3,7 @@
 //! translation.
 
 use crate::Refused;
+use crate::interval::{Interval, norm3_upper, round_up};
 use crate::vector;
 use cad_values::Vec2;
 
@@ -108,6 +109,40 @@ pub fn then(first: &Matrix, second: &Matrix) -> Result<Matrix, Refused> {
         return Err(Refused);
     }
     Ok(both)
+}
+
+/// Place both frames relative to the first translation and bound the distance
+/// lost to rounding the second translation.
+///
+/// # Errors
+/// [`Refused`] when either frame is non-affine or the result has no finite bound.
+pub fn recenter_pair(a: &Matrix, b: &Matrix) -> Result<([Matrix; 2], f64), Refused> {
+    let affine_column = |m: &Matrix| [m[0][3], m[1][3], m[2][3], m[3][3]] == [0.0, 0.0, 0.0, 1.0];
+    if !affine_column(a) || !affine_column(b) {
+        return Err(Refused);
+    }
+    let [x, y, z, _] = a[3];
+    let local = translation_between([x, y, z], [0.0; 3])?;
+    let a_local = then(a, &local)?;
+    let b_local = then(b, &local)?;
+    let coordinate_error = |first: f64, second: f64, rounded: f64| {
+        if first == second || first == 0.0 || second == 0.0 {
+            return 0.0;
+        }
+        let exact = Interval::point(second).sub(Interval::point(first));
+        round_up((rounded - exact.lo).max(exact.hi - rounded))
+    };
+    let [bx, by, bz, _] = b[3];
+    let [lx, ly, lz, _] = b_local[3];
+    let error = norm3_upper([
+        coordinate_error(x, bx, lx),
+        coordinate_error(y, by, ly),
+        coordinate_error(z, bz, lz),
+    ]);
+    if !error.is_finite() {
+        return Err(Refused);
+    }
+    Ok(([a_local, b_local], error))
 }
 
 /// `p` under `m`: `t + x a + y b + z c` per coordinate, summed in that order (`a`, `b`, `c` the
@@ -473,6 +508,18 @@ pub fn similarity_preimage(c: f64, s: f64, shift: Vec2, p: Vec2) -> Vec2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recentring_encloses_a_displacement_smaller_than_one_ulp() {
+        let far = 9e11;
+        let small = 2.5e-5;
+        let a = translation_of([far, 0.0, 0.0]);
+        let b = translation_of([-small, 0.0, 0.0]);
+        let ([a_local, b_local], error) = recenter_pair(&a, &b).unwrap();
+        assert_eq!(a_local, IDENTITY);
+        assert_eq!(b_local[3], [-far, 0.0, 0.0, 1.0]);
+        assert!(error >= small && error < 2e-4, "{error}");
+    }
 
     /// The preimage undoes the similarity at every scale and turn, far points included.
     #[test]
