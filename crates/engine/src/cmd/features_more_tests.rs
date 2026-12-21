@@ -9390,6 +9390,29 @@ fn a_hole_saved_while_its_run_on_read_every_body_says_it_came_out_differently() 
     opens_a_hole_saved_while_its_run_on_read_every_body("hole-run-on-every-body-before-31891.sc");
 }
 
+/// `elliptical-arc-profile-0.69.0.sc`, written with its model by the 0.69.0 release CLI.
+/// The rational quadratic has ends (15, 0), (0, 10), apex (15, 10), and weight
+/// 1/sqrt(2) (rho = sqrt(2) - 1): exactly a quarter ellipse with half-axes 15 and 10.
+/// Promoting it to an analytic ellipse changes its representation, but not its shape within
+/// the open comparison's tolerance, so the rebuild gives no note and keeps the same body.
+#[test]
+fn an_elliptic_quarter_saved_by_0_69_0_opens_without_a_shape_change() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src/tests/fixtures/elliptical-arc-profile-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert!(opened.rechecking(), "the saved model is shown before the background rebuild");
+    let saved = opened.model.state().body("Quarter").expect("saved body").clone();
+    // Quarter ellipse area times the 5 mm extrusion height.
+    let expected = std::f64::consts::PI * 15.0 * 10.0 / 4.0 * 5.0;
+    assert!((body_volume(&opened, "Quarter") - expected).abs() < 1e-3, "shown as saved at first");
+    let said = opened.settle_recheck(true);
+    assert!(said.is_empty(), "{said:?}");
+    let rebuilt = opened.model.state().body("Quarter").expect("rebuilt body").clone();
+    assert_eq!(super::open_saved_model::difference(&saved, Some(&rebuilt)), None);
+    assert!((body_volume(&opened, "Quarter") - expected).abs() < 1e-3, "same quarter ellipse after recheck");
+}
+
 /// Opens `fixture`, saved with its model by a build of main from just before #32517, where a face
 /// standing in a closed cavity of `Base` was read as facing into the material: the design is shown
 /// as saved at first (`Base` of volume `saved`), the rebuild beside the window says `Base` came out
