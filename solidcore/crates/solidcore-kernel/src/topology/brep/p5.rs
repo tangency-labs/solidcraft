@@ -5165,6 +5165,43 @@ mod tests {
         );
     }
 
+    /// [`stitch_and_orient`] told to only unify the normals ([`StitchAndOrientOptions`]'s
+    /// `just_unify`) of a closed box with one face turned over (`SwapUV`), each face in turn:
+    /// the five others outnumber it, so all six upward face uses look into the infinite
+    /// region again, the first face's too.
+    #[test]
+    fn stitch_and_orient_unifying_a_closed_box_turns_its_one_reversed_face_back() {
+        for turned in 0..6 {
+            let mut k = Kernel::default();
+            let mut b = status_box(&mut k);
+            b.set_editing_enabled(true);
+            let faces = b.face_list().to_vec();
+            assert_eq!(faces.len(), 6);
+            let out = |b: &Brep| {
+                faces
+                    .iter()
+                    .filter(|&&f| {
+                        let up = crate::topology::face::p2::upward_faceuse(b, f)
+                            .unwrap()
+                            .unwrap();
+                        let region = crate::topology::edgeuse::p1::faceuse_region(b, up).unwrap();
+                        region.is_some() && region == b.infinite_region()
+                    })
+                    .count()
+            };
+            assert_eq!(out(&b), 6);
+            crate::topology::face::p1::swap_uv(&k, &mut b, faces[turned]).unwrap();
+            assert_eq!(out(&b), 5, "face {turned} turned over");
+            let options = StitchAndOrientOptions {
+                just_unify: Some(true),
+                ..StitchAndOrientOptions::default()
+            };
+            stitch_and_orient(&mut k, &mut b, &options).unwrap();
+            assert_eq!(b.face_list(), faces.as_slice());
+            assert_eq!(out(&b), 6, "face {turned} turned over");
+        }
+    }
+
     /// fork 60a8a51 (`SmBrep::FindInfiniteRegion`, `SER(CalculateBoundingBox(sBBox))`,
     /// reached from the stitch pass of `SmBrep::StitchAndOrient`): a face without
     /// surface fails the B-rep's box, and the box's error reaches the caller (upstream's

@@ -71,6 +71,10 @@
 //!   stopped at its limit, the other perhaps unreported:
 //!   [`crate::geom::solution_array::Solution::limit_root`]) gives no vote, and the next test
 //!   point is tried, as `topology_traverser::is_inner_shell` abandons such a ray.
+//! - **An open sheet keeps its seed's side (not upstream).** `OrientTrimmedSurfaces` with
+//!   `bJustUnifyNormals` reverses the faces that disagree with the first face of a set that
+//!   has a lamina edge, where upstream reversed the smaller part. A set without one is
+//!   oriented as upstream ([`orient_trimmed_surfaces`]).
 //! - **Shell walk.** `DeleteFace` marks everything its shell joins to the first vertex
 //!   of the deleted face, then reads the marks of that face's vertices. The port's walk
 //!   ends when the last of those vertices is marked, with a table of marks
@@ -6692,11 +6696,25 @@ pub struct OrientResult {
 }
 
 /// `OrientTrimmedSurfaces`: orients the faces so that their normals point out of
-/// (`normals_outward`) or into the solid. Unless `just_unify_normals`, each face's
-/// orientation is voted by firing rays from points inside it; then the faces reached
-/// from it across manifold edges are collected and the smaller set of differently
-/// oriented faces is reversed (`SmFace::SwapUV`). `faces_to_swap_uv`
-/// (`pOptFacesToSwapUV`) are swapped first and count reversed in the vote.
+/// (`normals_outward`) or into the solid. The faces are taken in list order
+/// ([`p1::faces`]); each one not yet reached is a seed. A seed listed in `faces_to_swap_uv`
+/// (`pOptFacesToSwapUV`) is swapped first; a listed face reached from a seed is not
+/// swapped first, but counts reversed in the vote. Unless `just_unify_normals`, a seed that
+/// is a boundary between two different regions is oriented by them, with no ray (its
+/// upward face use is made to look into the infinite region or a void one), and is done.
+/// Any other seed's orientation is voted by firing rays from points inside it, and it
+/// collects a set, the faces reached from it across manifold edges (collected again within
+/// an angle when the first collection reaches more faces than are left); the smaller of the
+/// set's two differently oriented parts, the seed's vote counted with them, is reversed
+/// (`SmFace::SwapUV`).
+///
+/// With `just_unify_normals` no ray votes and no region test: the faces of each set are
+/// only made to agree across their shared edges. In a set without a lamina edge (a closed
+/// shell) the smaller part is reversed there too, as upstream. In a set with one (an open
+/// sheet) the seed keeps its side (the swapped one, when `faces_to_swap_uv` lists it) and
+/// the faces that disagree with it are reversed. (Not upstream: upstream reversed the
+/// smaller part of an open sheet as well, so which way the sheet faced depended on how many
+/// of its faces had come in each way.)
 ///
 /// # Errors
 ///
@@ -6902,8 +6920,11 @@ fn orient_body(
             }
         }
 
-        // If more sReverse votes than sSame votes, we flip the sSameFaces
-        if n_reverse > n_same {
+        // If more sReverse votes than sSame votes, we flip the sSameFaces. Not upstream:
+        // when only unifying, the seed of an open sheet keeps its side whatever the count.
+        // The set is judged once it is collected, so a closed shell beside a sheet in the
+        // same B-rep is still oriented by the count.
+        if n_reverse > n_same && !(just_unify_normals && has_lamina_edge(b, up, &faceuses)?) {
             swap_faces.extend(same_faces);
         } else {
             swap_faces.extend(reverse_faces);
@@ -6923,6 +6944,20 @@ fn orient_body(
     Ok(OrientResult {
         maybe_not_closed_solid: maybe_not_closed,
     })
+}
+
+/// Whether a set of faces [`orient_trimmed_surfaces`] collected is an open sheet: whether an
+/// edge of its `seed` or of one of the `reached` face uses is a lamina edge.
+fn has_lamina_edge(b: &Brep, seed: FaceuseId, reached: &[FaceuseId]) -> Result<bool> {
+    for &fu in core::iter::once(&seed).chain(reached) {
+        for eu in eu1::faceuse_edgeuses(b, fu, false, None)? {
+            let e = eu1::edge(b, eu)?.ok_or(null_deref("edge use without edge"))?;
+            if eu1::edge_is_lamina(b, e)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// The ray vote of one face in [`orient_trimmed_surfaces`].
@@ -8591,6 +8626,84 @@ mod tests {
         assert_eq!(faces.len(), 6);
         assert_eq!(k.work_counters.orient_boxes(), 1);
         assert_eq!(ups(&b), before);
+    }
+
+    /// Unifying the normals (`just_unify_normals`) of a box whose first 1, 2 or 3 faces were
+    /// turned over (`SwapUV`), read off the upward face uses.
+    ///
+    /// - The closed box is oriented by the count, as upstream: turned by the larger part, it
+    ///   faces out again with one or two faces turned. Three against three is a tie, which
+    ///   keeps the first face's side.
+    /// - With its last face deleted the box is an open sheet of five faces: every face takes
+    ///   the first one's side, however few faces are on it.
+    #[test]
+    fn unifying_a_closed_box_goes_by_the_count_and_an_open_one_by_its_first_face() {
+        for open in [false, true] {
+            for turned in [1, 2, 3] {
+                let what = format!("open {open}, {turned} faces turned");
+                let mut k = Kernel::default();
+                let mut b = crate::primitive::api_primitives::create_box(
+                    &mut k,
+                    Point3::ZERO,
+                    1.0,
+                    2.0,
+                    3.0,
+                )
+                .unwrap();
+                b.set_editing_enabled(true);
+                if open {
+                    let last = *b.face_list().last().unwrap();
+                    with_env(|env| {
+                        delete_face(
+                            &mut k,
+                            &mut b,
+                            env,
+                            &mut Marks::default(),
+                            last,
+                            DeleteFaceOptions::default(),
+                        )
+                    })
+                    .unwrap();
+                }
+                let faces = b.face_list().to_vec();
+                assert_eq!(faces.len(), if open { 5 } else { 6 }, "{what}");
+                let ups = |b: &Brep| {
+                    faces
+                        .iter()
+                        .map(|&f| face2::upward_faceuse(b, f).unwrap().unwrap())
+                        .collect::<Vec<_>>()
+                };
+                let made = ups(&b);
+                let turned_over: Vec<FaceuseId> = made
+                    .iter()
+                    .map(|&fu| eu1::faceuse_mate(&b, fu).unwrap().unwrap())
+                    .collect();
+                if !open {
+                    for &fu in &made {
+                        let region = eu1::faceuse_region(&b, fu).unwrap();
+                        assert_eq!(region, b.infinite_region(), "{what}: made facing out");
+                    }
+                }
+                for &f in faces.iter().take(turned) {
+                    face1::swap_uv(&k, &mut b, f).unwrap();
+                }
+                let r = with_env(|env| {
+                    orient_trimmed_surfaces(
+                        &mut k,
+                        &mut b,
+                        env,
+                        &mut Marks::default(),
+                        true,
+                        true,
+                        None,
+                    )
+                });
+                assert!(r.is_ok(), "{what}: {r:?}");
+                let first_side = open || turned == 3;
+                let want = if first_side { &turned_over } else { &made };
+                assert_eq!(&ups(&b), want, "{what}");
+            }
+        }
     }
 
     /// `reseed_records` leaves the store exactly as a fresh seeding of the B-rep leaves an
