@@ -537,6 +537,19 @@ pub struct ExportMjcfParams {
     /// applied). Default: current.
     #[serde(default)]
     pub pose: Option<RobotPose>,
+    /// The cable routes written as spatial tendons through a site at each anchor: true for every
+    /// route, or a list of route names. Default: none.
+    #[serde(default)]
+    #[schemars(schema_with = "tendons_schema")]
+    pub tendons: Option<Value>,
+}
+
+fn tendons_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"anyOf": [
+        {"type": "null"},
+        {"type": "boolean"},
+        {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1, "pattern": not_blank_pattern()}}
+    ]})
 }
 
 /// Export bodies, or the whole design, to a file. `format` names the format; without it the
@@ -688,6 +701,11 @@ pub struct ExportParams {
     /// (every joint at its zero, moved into its limits). Default: current.
     #[serde(default)]
     pub pose: Option<RobotPose>,
+    /// MJCF only: the cable routes written as spatial tendons through a site at each anchor: true
+    /// for every route, or a list of route names. Default: none.
+    #[serde(default)]
+    #[schemars(schema_with = "tendons_schema")]
+    pub tendons: Option<Value>,
     /// STEP (SolidCraft's own writer) only: add the design's provenance stamp to the header's
     /// FILE_DESCRIPTION, for `file.verify_export`. Default: false, the header as before; refused
     /// for the other formats.
@@ -908,6 +926,7 @@ impl<'de> Deserialize<'de> for ExportParams {
             kinematics: None,
             expand_linked: None,
             pose: None,
+            tendons: None,
             stamp: None,
             model_threads: None,
         };
@@ -998,8 +1017,9 @@ impl<'de> Deserialize<'de> for ExportParams {
             Some(v) => return Err(refuse(format!("`curved_faces` must be shaped or chord, not {v}"))),
         };
         if format == Format::Mjcf {
-            // MJCF reads the robot keys alone; `quality` and `objects` are not read.
+            // MJCF reads the robot keys and `tendons` alone; `quality` and `objects` are not read.
             (out.expand_linked, out.pose) = robot_keys::<D::Error>(&m)?;
+            out.tendons = m.get("tendons").filter(|v| !v.is_null()).cloned();
             return Ok(out);
         }
         if format == Format::Urdf {
@@ -1414,7 +1434,7 @@ fn linked_bodies_schema(_: &mut SchemaGenerator) -> Schema {
 
 /// The names of the KiCad board options `doc.open` takes (for a `.kicad_pcb` or `.kicad_pro`
 /// file), in the order [`kicad_open_properties`] lists them.
-pub const KICAD_OPEN_OPTIONS: &[&str] = &["thickness", "components", "copper", "silkscreen", "holes", "color", "representation"];
+pub const KICAD_OPEN_OPTIONS: &[&str] = &["thickness", "components", "copper", "silkscreen", "holes", "color", "representation", "component_bodies"];
 
 /// The KiCad board options of `doc.open` as JSON Schema properties. `OpenParams` publishes these
 /// and the MCP `open` tool lists the same ones, so the two cannot name or describe them apart.
@@ -1427,6 +1447,7 @@ pub fn kicad_open_properties() -> Map<String, Value> {
             "description": "KiCad board only: overlay (default: flat copper just above the board), none (leave the traces out) or mesh (modelled with thickness; true also means mesh, false none). Pads are included whenever copper is enabled",
         },
         "silkscreen": {"type": "boolean", "description": "KiCad board only: the silkscreen shapes and text (default true)"},
+        "component_bodies": {"type": "string", "enum": ["mesh", "solid"], "description": "KiCad STEP component models: mesh (default) or exact solid bodies; VRML stays mesh"},
         "holes": {
             "type": "string",
             "enum": ["none", "mounting", "pads", "all"],
@@ -1461,6 +1482,9 @@ fn kicad_copper_schema(_: &mut SchemaGenerator) -> Schema {
 }
 fn kicad_silkscreen_schema(_: &mut SchemaGenerator) -> Schema {
     kicad_option_schema("silkscreen")
+}
+fn kicad_component_bodies_schema(_: &mut SchemaGenerator) -> Schema {
+    kicad_option_schema("component_bodies")
 }
 fn kicad_holes_schema(_: &mut SchemaGenerator) -> Schema {
     kicad_option_schema("holes")
@@ -1611,6 +1635,10 @@ pub struct OpenParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "kicad_holes_schema")]
     pub holes: Option<String>,
+    /// For a KiCad board only: mesh (default) or solid STEP component models.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "kicad_component_bodies_schema")]
+    pub component_bodies: Option<String>,
     /// For a KiCad board only (ignored for other files): the substrate colour.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "kicad_color_schema")]

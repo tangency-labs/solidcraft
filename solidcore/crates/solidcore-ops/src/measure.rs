@@ -270,7 +270,8 @@ pub enum ClassifiedPoint {
     Inside,
     /// Outside material, including holes and cavities.
     Outside,
-    /// On a trimmed face within the body's modelling tolerance.
+    /// A face, edge or vertex hit. A vertex hit can be farther from the reported face
+    /// than the combined body and face tolerances because it is tested per axis.
     On {
         /// Face index in the supplied record order.
         face: usize,
@@ -320,8 +321,10 @@ pub enum LocateFailure {
 }
 
 /// Where each of `points` lies against `b`, in order: `SmBrep::Point3DClassify` at the body's
-/// own zone tolerance (`SmTol::GetZoneTol3d`), with boundary intersections, so a point within
-/// that tolerance of a vertex, an edge or a face is on the boundary and never decided by a ray.
+/// own zone tolerance (`SmTol::GetZoneTol3d`), with boundary intersections. The point carries
+/// the body's zone tolerance. The intersection test adds the vertex, edge or face's own zone
+/// tolerance to it. For a vertex the sum applies separately to each coordinate, so
+/// the distance to the vertex can exceed the sum. A boundary hit needs no ray.
 /// The tolerance and one `BrepClassifier` (its private copy of `b`, which a solve may give UV
 /// trim curves, and its search structures) are made once for all the points. The kernel's own
 /// answer, before any rule for a region it is unsure of: [`Body::classify_points`] refuses such
@@ -864,6 +867,45 @@ pub fn box_max_distance_to_point(lo: [f64; 3], hi: [f64; 3], p: [f64; 3]) -> Res
     q::box_max_distance_to_point(point(lo)?, point(hi)?, point(p)?).map_err(status)
 }
 
+/// What an extension's least length is measured to ([`reach_to`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Toward {
+    /// The plane through `origin` square to `normal` (any length).
+    Plane {
+        /// A point of the plane.
+        origin: [f64; 3],
+        /// Its normal.
+        normal: [f64; 3],
+    },
+    /// What lies within the box `[lo, hi]` (a target's bounds).
+    Box {
+        /// The box's least corner.
+        lo: [f64; 3],
+        /// Its greatest corner.
+        hi: [f64; 3],
+    },
+}
+
+/// The least length an extension from the points `from` (on the edges it grows past) runs to
+/// reach `toward` from each: the farthest of them from it, a path on a surface being never
+/// shorter than the straight distance (`query::api_queries::farthest_from_plane`,
+/// `farthest_from_box`). 0 for no points, or a point already within the box.
+///
+/// # Errors
+/// [`Error::Argument`] for a coordinate that is not finite; the kernel's refusal of a normal of
+/// no length ([`Error::Refused`]).
+pub fn reach_to(from: &[[f64; 3]], toward: Toward) -> Result<f64> {
+    let from = from.iter().map(|p| point(*p)).collect::<Result<Vec<_>>>()?;
+    match toward {
+        Toward::Plane { origin, normal } => {
+            q::farthest_from_plane(&from, point(origin)?, point(normal)?).map_err(status)
+        }
+        Toward::Box { lo, hi } => {
+            q::farthest_from_box(&from, point(lo)?, point(hi)?).map_err(status)
+        }
+    }
+}
+
 /// Whether two points meet: their distance is within `tol` (the rounded distance of
 /// [`point_distance`], not more than `tol`).
 ///
@@ -1271,10 +1313,11 @@ impl Body {
     }
 
     /// Where `p` lies against this body (`SmBrep::Point3DClassify` at the body's own zone
-    /// tolerance, with boundary intersections): on the boundary when within that tolerance of a
-    /// face, an edge or a vertex (sheet faces too), else inside a material region or outside. A
-    /// body with no material has no inside. The kernel's classification may add UV trim curves
-    /// to the body.
+    /// tolerance, with boundary intersections). The boundary test combines the body's zone
+    /// tolerance with the face, edge or vertex tolerance (sheet faces too). At a vertex
+    /// the combined tolerance applies per axis, as in [`locate_points`].
+    /// Other points lie inside a material region or outside. A body with no material has no
+    /// inside. The kernel's classification may add UV trim curves to the body.
     ///
     /// # Errors
     /// [`Error::Argument`] for a coordinate that is not finite; [`Error::UnsureRegion`] for a
@@ -2608,6 +2651,52 @@ impl Body {
         };
         let crossing = q::normals_cross(Vec3::from_array(n), Vec3::from_array(m), max_cos);
         Ok(crossing.then_some(on_a))
+    }
+
+    /// Where sheet face `a` crosses face `b`, read on `a`'s own surface with no imprint and no
+    /// split (for where those refuse): `surface` is `a`'s record surface, sampled over the
+    /// parameter box `domain` on a `grid` x `grid` grid ([`cad_geom::sheet_crossing`]). A sample
+    /// is inside `a` within `tolerance` ([`Body::point_on_face`]); it is measured against `b`'s
+    /// nearest point where that point is clear of `b`'s body's record edges `b_edges` by `clear`
+    /// (a nearest point on an edge has no side). It is a crossing where the normals are apart by
+    /// more than the angle whose cosine is `max_cos`. The point of `b` at each crossing.
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for a `grid` under 2 or over 257, a box or tolerances that are not
+    /// finite, a tolerance that is not positive or a cosine outside 0 to 1; those of the
+    /// queries it makes, a stop among them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn crossings_on_grid(
+        a: FaceIn<'_>,
+        surface: &solidcore_record::brep::Surface,
+        domain: [[f64; 2]; 2],
+        b: FaceIn<'_>,
+        b_edges: &[usize],
+        clear: f64,
+        tolerance: f64,
+        max_cos: f64,
+        grid: usize,
+    ) -> Result<Vec<[f64; 3]>> {
+        let [[u0, u1], [v0, v1]] = domain;
+        let finite = [u0, u1, v0, v1, clear, tolerance]
+            .iter()
+            .all(|x| x.is_finite());
+        let cosine = max_cos.is_finite() && (0.0..=1.0).contains(&max_cos);
+        if !((2..=257).contains(&grid) && finite && tolerance > 0.0 && cosine) {
+            return Err(Error::Argument);
+        }
+        let Ok(surf) = crate::eval_surface::ExactSurface::new(surface) else {
+            return Ok(Vec::new());
+        };
+        let mut read = GridRead {
+            surf,
+            a,
+            b,
+            b_edges,
+            clear,
+            tolerance,
+        };
+        cad_geom::sheet_crossing::crossings_on_grid(&mut read, domain, grid, tolerance, max_cos)
     }
 
     /// [`Body::faces_cross_at`] at the middle of record edge `edge` of `a`'s body, an edge that
@@ -4293,6 +4382,54 @@ fn first_places<T: Copy + Eq + std::hash::Hash>(list: &[T]) -> std::collections:
 
 /// The unit normal of face `f` at `p` ([`Body::face_normal_at_point`]), `None` off the face and
 /// where the face has none there (a pole, an apex, no side that faces out).
+/// The queries [`Body::crossings_on_grid`] answers for [`cad_geom::sheet_crossing`].
+struct GridRead<'a> {
+    surf: crate::eval_surface::ExactSurface,
+    a: FaceIn<'a>,
+    b: FaceIn<'a>,
+    b_edges: &'a [usize],
+    clear: f64,
+    tolerance: f64,
+}
+
+impl cad_geom::sheet_crossing::SheetQueries for GridRead<'_> {
+    type Error = Error;
+
+    fn point(&self, uv: [f64; 2]) -> Option<[f64; 3]> {
+        self.surf.point(uv).map(|p| [p.x, p.y, p.z])
+    }
+
+    fn partials(&self, [u, v]: [f64; 2]) -> Option<([f64; 3], [f64; 3])> {
+        self.surf
+            .derivs(u, v)
+            .map(|(_, du, dv)| ([du.x, du.y, du.z], [dv.x, dv.y, dv.z]))
+    }
+
+    fn inside(&mut self, p: [f64; 3]) -> Result<bool> {
+        Ok(self
+            .a
+            .body
+            .point_on_face(self.a.order, self.a.face, p, self.tolerance)?
+            .is_some())
+    }
+
+    fn nearest(&mut self, p: [f64; 3]) -> Result<cad_geom::sheet_crossing::Nearest> {
+        let b = self.b;
+        let Some(near) = b.body.closest_to_point(b.order, &[b.face], &[], p)? else {
+            return Ok(None);
+        };
+        let c = near.to;
+        let clear = self.clear;
+        if b.body
+            .closest_to_point(b.order, &[], self.b_edges, c)?
+            .is_none_or(|e| e.distance <= clear)
+        {
+            return Ok(None);
+        }
+        Ok(normal_or_none(b, c)?.map(|n| (c, n)))
+    }
+}
+
 fn normal_or_none(f: FaceIn<'_>, p: [f64; 3]) -> Result<Option<[f64; 3]>> {
     match f.body.face_normal_at_point(f.order, f.face, p) {
         Ok(n) => Ok(n.map(|n| n.value)),
@@ -4306,6 +4443,35 @@ pub(crate) mod tests {
     use super::*;
     use crate::{make_box, session};
     use solidcore::surface::surface::SurfaceKind;
+
+    /// The points' farthest reach to the plane x = 2 (normal 3 long) and to the box [0, 1]³
+    /// reaches the kernel: 5 each; a normal of no length or a coordinate not finite is refused.
+    #[test]
+    fn reach_to_a_plane_or_a_box_is_the_farthest_point() {
+        let pts = [[0.0, 0.0, 0.0], [7.0, 1.0, 1.0], [3.0, 9.0, -9.0]];
+        let plane = Toward::Plane {
+            origin: [2.0, 4.0, 4.0],
+            normal: [3.0, 0.0, 0.0],
+        };
+        assert_eq!(reach_to(&pts, plane), Ok(5.0));
+        let cube = Toward::Box {
+            lo: [0.0; 3],
+            hi: [1.0; 3],
+        };
+        assert_eq!(reach_to(&[[0.5; 3], [4.0, 5.0, 1.0]], cube), Ok(5.0));
+        assert!(reach_to(
+            &pts,
+            Toward::Plane {
+                origin: [0.0; 3],
+                normal: [0.0; 3]
+            }
+        )
+        .is_err());
+        assert_eq!(
+            reach_to(&[[f64::NAN, 0.0, 0.0]], cube),
+            Err(Error::Argument)
+        );
+    }
 
     fn all_fixes() {
         session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
