@@ -10058,15 +10058,16 @@ impl OffsetGeometryCreation {
         // as "no curve" would go on to extend and trim the half-replaced edges: a failure of
         // either replacement is refused with its own reason ([`half_replaced`]), which every
         // caller passes on whatever its class ([`mating_result`]); a stop is passed on as it
-        // is. The replacement's error is chained as its cause, with its status, so its reason
-        // and class are kept (#34749 review). An unported call is passed on as it is too: it
+        // is. The replacement's error is chained as its cause, so its reason, class and
+        // status stay readable there; the offset routines read no status number themselves
+        // (#34749 review). An unported call is passed on as it is too: it
         // names the missing port, not the mate.
         let whole = |why: &'static str| {
             move |e: SolidError| match e {
                 SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. } => e,
                 e if e.is_defect() || e.is_unported_or_cancelled() => e,
                 e => Failure::new(OP_MATE, OffsetFailure::Defect { why })
-                    .with_status(e.sm_status().unwrap_or(SM_ERR))
+                    .with_status(SM_ERR)
                     .caused_by(e)
                     .into_error(),
             }
