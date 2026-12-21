@@ -3532,9 +3532,91 @@ enum InTurn {
     Yes,
 }
 
-/// [`blend_impl`], `in_turn` saying whether it builds a turn of [`crossing_in_turns`].
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+/// Where the split pass ([`pass_split_at_contact_crossings`]) may run, per thread: only once
+/// every route [`blend_impl_in`] has for a refusal has refused, so a blend that any of them
+/// builds keeps that result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SeamSplit {
+    /// Outside [`blend_impl_in`]: no split.
+    Off,
+    /// The routes run as they would without the split; `true` once a session found a round
+    /// whose ball's contact may cross a seam ([`may_cross_seams`]).
+    Watching(bool),
+    /// Every route refused and a session saw such a round: the blend runs again, a refused
+    /// first pass taking the split.
+    Armed,
+}
+
+thread_local! {
+    static SEAM_SPLIT: std::cell::Cell<SeamSplit> = const { std::cell::Cell::new(SeamSplit::Off) };
+}
+
+fn seam_split() -> SeamSplit {
+    SEAM_SPLIT
+        .try_with(std::cell::Cell::get)
+        .unwrap_or(SeamSplit::Off)
+}
+
+/// `run` with the split state `state`, put back as it was afterwards; the state `run` left.
+fn with_seam_split<T>(state: SeamSplit, run: impl FnOnce() -> T) -> (T, SeamSplit) {
+    let was = SEAM_SPLIT
+        .try_with(|c| c.replace(state))
+        .unwrap_or(SeamSplit::Off);
+    let made = run();
+    let left = SEAM_SPLIT
+        .try_with(|c| c.replace(was))
+        .unwrap_or(SeamSplit::Off);
+    (made, left)
+}
+
+/// [`blend_impl`], `in_turn` saying whether it builds a turn of [`crossing_in_turns`]. Every
+/// route of [`blend_routes`] runs first as it does without the split; only where they all
+/// refuse and a session saw a round whose contact may cross a seam does the blend run again
+/// with the split as the last thing tried. Where that does not build either, the first
+/// refusal stands.
+#[allow(clippy::too_many_arguments)]
 fn blend_impl_in(
+    body: &Body,
+    order: Option<&crate::Order>,
+    kind: Blend,
+    edges: &[usize],
+    sizes: &[f64],
+    edge_turns: &[EdgeTurn],
+    setbacks: &[SetBack],
+    corners: Corners,
+    options: BlendOptions,
+    in_turn: InTurn,
+) -> Result<Blended> {
+    let run = || {
+        blend_routes(
+            body, order, kind, edges, sizes, edge_turns, setbacks, corners, options, in_turn,
+        )
+    };
+    if seam_split() != SeamSplit::Off {
+        return run();
+    }
+    match with_seam_split(SeamSplit::Watching(false), run) {
+        (Err(refused), SeamSplit::Watching(true))
+            if !matches!(
+                refused,
+                Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
+            ) =>
+        {
+            match with_seam_split(SeamSplit::Armed, run).0 {
+                Ok(made) => Ok(made),
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                    Err(e)
+                }
+                Err(_) => Err(refused),
+            }
+        }
+        (made, _) => made,
+    }
+}
+
+/// The routes of [`blend_impl_in`], without the split's last try.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn blend_routes(
     body: &Body,
     order: Option<&crate::Order>,
     kind: Blend,
@@ -5956,13 +6038,22 @@ fn blend_on_body_inner(
     // along an edge: the body as it is before the pass, for the pass again with each such edge
     // split there ([`pass_split_at_contact_crossings`]); a failed pass keeps the session's
     // edits of the body
-    let before = if kind == Blend::Round
+    // Taken only while [`blend_impl_in`] runs its last try ([`SeamSplit::Armed`]); while its
+    // routes first run, such a round is only noted, so the blend runs as without the split
+    let split_state = seam_split();
+    let before = if split_state != SeamSplit::Off
+        && kind == Blend::Round
         && !has_swept
         && back.is_empty()
         && corners == Corners::Filled
         && may_cross_seams(k, b, &picked, each)?
     {
-        b.snapshot().ok()
+        if split_state == SeamSplit::Armed {
+            b.snapshot().ok()
+        } else {
+            let _ = SEAM_SPLIT.try_with(|c| c.set(SeamSplit::Watching(true)));
+            None
+        }
     } else {
         None
     };
@@ -6156,8 +6247,11 @@ fn blend_on_body_inner(
         if let (Err(_), true, Some((saved, log))) =
             (&first, stopped.roll_overs.is_empty(), split_from)
         {
-            if split_from_before(k, b, &p, saved, log)?.is_some() {
-                return Ok(done(k, b, expect, contract)?.map(|()| Blended {
+            // a split that builds but fails the result's check: their error stands
+            if split_from_before(k, b, &p, saved, log)?.is_some()
+                && done(k, b, expect, contract)?.is_ok()
+            {
+                return Ok(Ok(Blended {
                     dropped: dropped_before,
                     holes: Vec::new(),
                     made: Vec::new(),
