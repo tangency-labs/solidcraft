@@ -693,7 +693,7 @@ fn floating_chains(s: &Session, sol: &joints::Solution) -> Vec<(BTreeSet<u64>, F
     let errors: BTreeSet<u64> = sol.errors.iter().map(|e| e.0).collect();
     // A rigid group's parts join the chains through them, as its joints do in the solve; only
     // the design's own joints and the parts at their ends are listed.
-    let held = s.doc.rigid_group_joints();
+    let held = s.doc.held_joints(&s.model.state());
     let held_ids: BTreeSet<u64> = held.iter().map(|h| h.id).collect();
     let own = |j: &Joint| !held_ids.contains(&j.id);
     let mut next: BTreeMap<u64, Vec<(u64, &Joint)>> = BTreeMap::new();
@@ -2310,6 +2310,13 @@ fn add_joint(s: &mut Session, mut j: Joint, p: &Value, cmd: &str) -> Result<Valu
     if sol.conflicts.iter().any(|(c, ..)| *c == id) && close_by_half_turn(s, id, &sol) {
         sol = resolve(s);
     }
+    // Welded parts are fixed to each other: a joint whose loop through a weld can't close would
+    // pull them apart, and is refused (the design goes back as after any failed command).
+    if let Some(weld) = pulled_apart_weld(s, &sol, id) {
+        return Err(EngineError::Other(format!(
+            "{name} would pull apart the parts {weld} welds, which are fixed to each other: suppress or delete {weld} first"
+        )));
+    }
     // Between two grounded parts it can't hold unless they already meet: say so, and how to let
     // it place one of them (#12867). Parts that already meet where it puts them list nothing.
     if sol.conflicts.iter().any(|(c, ..)| *c == id)
@@ -2331,6 +2338,32 @@ fn add_joint(s: &mut Session, mut j: Joint, p: &Value, cmd: &str) -> Result<Valu
     let marker =
         if !moved.is_empty() && bool_(p, "capture").unwrap_or(false) { super::component::capture_now(s, &moved, &[id], &[id])? } else { None };
     reply(cmd, JointAddedResult { solved: solve_report(&sol, p), joint: id, name, marker, warnings, param_warnings: Vec::new() })
+}
+
+/// The weld (`W1`, from its joint's name `W1 weld`) on a loop through joint `id` that does not close, if
+/// any. Either may close the loop, whichever the solve reaches last: the weld's joint conflicting
+/// with `id` on its loop, or `id` conflicting on a loop that steps across a weld (the loop's
+/// details list the design's own joints only, so the weld is found by the two parts it joins
+/// standing side by side on the loop).
+fn pulled_apart_weld(s: &Session, sol: &joints::Solution, id: u64) -> Option<String> {
+    if s.doc.welds.is_empty() || sol.conflicts.is_empty() {
+        return None;
+    }
+    let welds = s.doc.weld_joints(&s.model.state(), &s.doc.rigid_group_joints());
+    let weld = |w: &joints::Joint| w.name.strip_suffix(" weld").unwrap_or(&w.name).to_owned();
+    for d in sol.conflict_details.iter().filter(|d| d.joint == id || d.joints.iter().any(|(j, _)| *j == id)) {
+        if let Some(w) = welds.iter().find(|w| w.id == d.joint) {
+            return Some(weld(w));
+        }
+        let ring = d.occurrences.iter().map(|(o, _)| *o);
+        let steps: Vec<(u64, u64)> = ring.clone().zip(ring.cycle().skip(1)).collect();
+        let crosses =
+            |w: &&joints::Joint| steps.iter().any(|&(x, y)| (x, y) == (w.a.occurrence, w.b.occurrence) || (y, x) == (w.a.occurrence, w.b.occurrence));
+        if let Some(w) = welds.iter().find(crosses) {
+            return Some(weld(w));
+        }
+    }
+    None
 }
 
 /// Sets of angle values a new loop-closing joint tries a half turn round, at most.
