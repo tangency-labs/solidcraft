@@ -248,7 +248,8 @@ impl RailLoftOptions {
         }
     }
 
-    /// As [`RailLoftOptions::new`], certified to `fraction` of the loft's size.
+    /// As [`RailLoftOptions::new`], certified to `fraction` of the loft's size (plus a rail's
+    /// nudge, as [`RailLoftOptions::tolerance`] says).
     #[must_use]
     pub const fn relative(fraction: f64) -> Self {
         Self {

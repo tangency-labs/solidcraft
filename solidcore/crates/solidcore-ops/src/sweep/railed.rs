@@ -73,8 +73,9 @@ pub struct RailLoft {
 }
 
 impl RailLoft {
-    /// A capped loft scaled by its rails, certified within `tolerance`, through at most the
-    /// kernel's default wires.
+    /// A capped loft scaled by its rails, certified within `tolerance` (plus a rail's nudge
+    /// onto a section it was admitted a hair off: [`RailLoft::tolerance`]), through at most
+    /// the kernel's default wires.
     #[must_use]
     pub const fn new(tolerance: f64) -> Self {
         Self {
@@ -85,7 +86,8 @@ impl RailLoft {
         }
     }
 
-    /// A capped loft scaled by its rails, certified within `fraction` of the loft's size.
+    /// A capped loft scaled by its rails, certified within `fraction` of the loft's size (plus
+    /// a rail's nudge onto a section it was admitted a hair off: [`RailLoft::tolerance`]).
     #[must_use]
     pub const fn relative(fraction: f64) -> Self {
         Self {
