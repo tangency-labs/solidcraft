@@ -72,6 +72,30 @@ pub(crate) struct RepairContext {
     pub moves: std::collections::BTreeMap<u64, crate::doc::Mat>,
 }
 
+/// The face a Form-mode Edit Face edits, and its net as the cage started: Finish turns each cage
+/// point's move into the moves of the net points it stands for.
+#[derive(Clone, Debug)]
+pub struct EditFaceSource {
+    /// The body, by its model name.
+    pub body: String,
+    /// The face's pick: a point on it in the body's frame.
+    pub face: [f64; 3],
+    /// The net's point counts along u and v.
+    pub count: [usize; 2],
+    /// For each net point, row by row (u index major), the cage point that stands for it: a
+    /// closed face's seam twins share one.
+    pub point_of: Vec<usize>,
+    /// The cage's points as the session started, in the body's frame.
+    pub start: Vec<Vec3>,
+    /// What each side of the face keeps (`surface.edit_face`'s locks), as given.
+    pub locks: Value,
+    /// Convert to freeform was picked: an analytic face is edited on its exact NURBS form.
+    pub freeform: bool,
+    /// Where the body is shown (its occurrence's placement) as the session opened: the cage,
+    /// in the body's frame, is placed there, and Finish reads its points back through it.
+    pub frame: crate::doc::forms::Placement,
+}
+
 #[derive(Clone)]
 pub struct Form {
     /// Transient viewport choice. Never part of the design or of sculpt history.
@@ -100,6 +124,9 @@ pub struct Form {
     pub symmetry: Option<solidcraft_feature_forms::symmetry::Symmetry>,
     /// Logical point IDs that edits leave where they are, closed under the symmetry partners.
     pub frozen: BTreeSet<usize>,
+    /// Edit Face in Form mode: the cage is a face's control net, and Finish adds an Edit Face
+    /// feature (`surface.edit_face`) instead of a Form. Not saved with any Form.
+    pub edit_face: Option<Box<EditFaceSource>>,
     pub editing_feature: Option<u64>,
     pub surface: Arc<SurfacePreview>,
     pub levels: usize,
@@ -384,7 +411,7 @@ impl Form {
         }
         parameters.validate().map_err(error)?;
         if let Some(s) = &symmetry {
-            s.validate(&cage).map_err(error)?;
+            s.validate_record(&cage).map_err(error)?;
         }
         if let Some(h) = &hierarchy
             && h.evaluate().map_err(error)? != cage
@@ -418,6 +445,7 @@ impl Form {
             parameters,
             symmetry,
             frozen,
+            edit_face: None,
             editing_feature,
             surface: Arc::new(surface),
             levels,
@@ -1183,6 +1211,29 @@ impl Form {
             .collect::<Result<Vec<_>>>()?;
         self.set_local(indices, &points, checkpoint)
     }
+    /// The evaluated points of the last surface edit, and how much of each one's own move their
+    /// controls take (a row a control); `None` where the points cannot move one by one.
+    pub(crate) fn surface_inverse(&self) -> Option<(&[usize], Vec<Vec<f64>>)> {
+        let response = self.response.as_deref().filter(|r| r.space == ResponseSpace::BaseSurface && r.levels == self.levels)?;
+        let n = response.vertices.len();
+        let mut inverse = vec![Vec::with_capacity(n + 2); n];
+        // Three points at a time, one along each axis.
+        for first in (0..n).step_by(3) {
+            let one = |i: usize, axis: usize| f64::from(u8::from(i == first + axis));
+            let alone = (0..n).map(|i| Vec3::new(one(i, 0), one(i, 1), one(i, 2))).collect();
+            for (row, taken) in inverse.iter_mut().zip(solve_response(&response.matrix, alone).ok()?) {
+                row.extend([taken.x, taken.y, taken.z]);
+            }
+        }
+        Some((&response.vertices, inverse))
+    }
+    /// Takes over the response of another state of the same Form, so that placing the same points
+    /// again need not make it again. An edit of other points makes its own.
+    pub(crate) fn share_surface_response(&mut self, other: &Self) {
+        if self.levels == other.levels && self.cage.faces == other.cage.faces {
+            self.response.clone_from(&other.response);
+        }
+    }
     fn set_hierarchical(&mut self, indices: &[usize], positions: &[[f64; 3]], checkpoint: bool, surface: bool) -> Result<()> {
         if indices.len() != positions.len() || indices.is_empty() || indices.len() > 256 {
             return Err(error("select at most256 matching hierarchical targets"));
@@ -1328,6 +1379,7 @@ impl Form {
             "edge_creases":self.cage.edge_creases,"vertex_creases":self.cage.vertex_creases,
             "symmetry":self.symmetry.as_ref().and_then(|s|s.own_plane()),"frozen":self.frozen,
             "symmetry_plane":self.symmetry_plane().map(|(origin,normal)|json!({"origin":[origin.x,origin.y,origin.z],"normal":[normal.x,normal.y,normal.z]})),
+            "symmetry_axis":self.symmetry_axis().map(|(origin,dir,sectors)|json!({"origin":[origin.x,origin.y,origin.z],"dir":[dir.x,dir.y,dir.z],"sectors":sectors})),
             "levels":self.levels,"triangles":self.surface.mesh.triangles.len(),"undo":self.undo.len(),"redo":self.redo.len(),"revision":self.revision})
     }
     pub fn set_symmetry(&mut self, axis: Option<usize>) -> Result<()> {
