@@ -160,7 +160,16 @@ pub const SECTIONS: &[Section] = &[
         tab: "SURFACE",
         panel: "FORMS",
         promoted: 3,
-        ids: &["form.prototype.create", "form.pipe", "form.surface", "form.edit_face", "form.refined_weld", "form.blend.import", "form.blend.export"],
+        ids: &[
+            "form.prototype.create",
+            "form.pipe",
+            "form.surface",
+            "form.extrude",
+            "form.edit_face",
+            "form.refined_weld",
+            "form.blend.import",
+            "form.blend.export",
+        ],
     },
     Section {
         tab: "SURFACE",
@@ -243,7 +252,7 @@ pub const SECTIONS: &[Section] = &[
     // and Cancel pinned at the right as on SKETCH. The buttons start the Form panel's own tools
     // (`forms_prototype::start_from_header`).
     // The ways to start a Form's shape from the design, as Form tools.
-    Section { tab: FORM_TAB, panel: "CREATE", promoted: 2, ids: &["form.surface", "form.pipe"] },
+    Section { tab: FORM_TAB, panel: "CREATE", promoted: 3, ids: &["form.surface", "form.pipe", "form.extrude"] },
     Section {
         tab: FORM_TAB,
         panel: "EDIT",

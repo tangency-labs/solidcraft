@@ -680,7 +680,6 @@ crates/engine/src/cmd/sketch_import.rs:drawing_bounds components=2
 crates/engine/src/cmd/sketch_import.rs:drawing_box components=2
 crates/engine/src/cmd/sketch_import.rs:insert components=4
 crates/engine/src/cmd/sketch_import.rs:placement components=6
-crates/engine/src/cmd/sketch_inspect.rs:face_min_radius dot=2,triangles=1
 crates/engine/src/cmd/sketch_inspect.rs:seg_curvature cross=1
 crates/engine/src/cmd/sketch_modify.rs:Walked::nearest dot=1
 crates/engine/src/cmd/sketch_modify.rs:chain_side components=4,sqrt=1
@@ -1728,7 +1727,6 @@ crates/kernel-solidcore/src/sweep_path.rs:rail_frame components=2,cross=2,dot=3
 crates/kernel-solidcore/src/sweep_path.rs:railed_stations dot=1,normalized=2
 crates/kernel-solidcore/src/topo.rs:cylinder_between_rims dot=2
 crates/kernel-solidcore/src/topo.rs:cylinder_extent dot=2,triangles=1
-crates/kernel-solidcore/src/topo.rs:cylinder_face_at closest_on_triangle=1,triangles=1
 crates/kernel-solidcore/src/topo.rs:cylinder_of components=2
 crates/kernel-solidcore/src/topo.rs:held_cylinder components=2
 crates/kernel-solidcore/src/topo.rs:polygon_area cross=1
@@ -1930,7 +1928,6 @@ crates/sketch/src/decompose.rs:Motion::apply components=6
 crates/sketch/src/decompose.rs:Motion::onto cross=1,dot=1,normalized=1
 crates/sketch/src/decompose.rs:best_turn cross=1,dot=1,normalized=1
 crates/sketch/src/dims.rs:box_exit components=2
-crates/sketch/src/dims.rs:clear_start dot=5,normalized=1
 crates/sketch/src/dims.rs:default_text dot=1
 crates/sketch/src/dims.rs:dim_frame components=1,cross=3,dot=6,normalized=1
 crates/sketch/src/dims.rs:dim_layout_sized dot=4,normalized=2
