@@ -1253,6 +1253,32 @@ pub struct FlangeSegment {
     /// direction and `Some(true)` the other one, whatever the feature's `flip` is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flip: Option<bool>,
+    /// The relief this segment asks for where it ends, at the junction with the next stretch of
+    /// the edge (`sheet`'s `JunctionRelief`). Left out: no relief, and the junction builds as
+    /// designs had it before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relief: Option<FlangeRelief>,
+}
+
+/// The bend relief a segment asks for at the junction after it: a notch `width` across the
+/// junction, cut `depth` into the base past the deeper of the two bend lines, out to the nearer
+/// far edge (`sheet.flange`'s `segments[].relief`). The build refuses the feature when the notch
+/// cannot be cut where the segment stands; it never clamps one.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[serde(deny_unknown_fields)]
+pub struct FlangeRelief {
+    /// `straight`, `rectangular`, `obround`, `tear` or `notch` (`sheet::JunctionShape`); a `round` is
+    /// refused at a junction.
+    pub shape: String,
+    /// How far across the junction the notch is (mm); the rule's `relief_width` where left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[walk(length = "Segment relief width")]
+    pub width: Option<Expr>,
+    /// How far past the deeper bend line the notch reaches into the base (mm); the rule's
+    /// `relief_depth` where left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[walk(length = "Segment relief depth")]
+    pub depth: Option<Expr>,
 }
 
 impl Serialize for FlangeEdge {
@@ -3911,8 +3937,9 @@ pub enum FeatureKind {
     },
     /// The face at `face` restored towards its surface: the inner loops at the `holes` points
     /// taken away (every one when `None`; none when empty), and with `outer` its outer boundary
-    /// back at the surface's natural bounds (an analytic surface's: the face's own span). A new
-    /// surface body; with `in_place`, a surface body's face is untrimmed where it is.
+    /// back at the surface's natural bounds (an analytic surface's: the face's own span; with
+    /// `full` too, a surface of revolution grown to its full turn and poles where it closes). A
+    /// new surface body; with `in_place`, a surface body's face is untrimmed where it is.
     SurfaceUntrim {
         // The face is picked (and named); the holes are picked by points on their edges.
         #[walk(picks_faces)]
@@ -3921,6 +3948,10 @@ pub enum FeatureKind {
         holes: Option<Vec<Position>>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         outer: bool,
+        /// With `outer`: the outer boundary full (`outer: "full"`, #34053). Absent in features
+        /// saved before, which restore the span.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        full: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         in_place: bool,
         /// The picks are where the source sheet, in another, moved component, is shown

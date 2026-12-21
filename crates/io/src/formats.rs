@@ -228,6 +228,11 @@ const KICAD_IMPORT: &[OptionSpec] = &[
         kind: OptionKind::Choice { choices: &[("mesh", "Mesh"), ("solid", "Solid")], default: 0 },
     },
     OptionSpec { param: "representation", label: "Board", kind: OptionKind::Choice { choices: &[("brep", "Solid"), ("mesh", "Mesh")], default: 0 } },
+    OptionSpec {
+        param: "solder_mask",
+        label: "Solder mask",
+        kind: OptionKind::Choice { choices: &[("none", "None"), ("mesh", "Modeled")], default: 0 },
+    },
 ];
 
 /// Binary is the `stl` format value, ASCII is `stla` (see `file.export`).
