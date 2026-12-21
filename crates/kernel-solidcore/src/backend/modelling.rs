@@ -135,15 +135,15 @@ impl Modelling for Solidcore {
     }
 
     fn sweep(&self, plane: &Plane, region: &Region2, path: &[PathSpan], options: &SweepOptions, sides: ExtrudeSides<'_>) -> Result<Body> {
-        let (path, ctl) = (crate::sweep_api::segs(path)?, crate::sweep_api::control(options));
+        let path = crate::sweep_api::segs(path)?;
         match sides {
-            ExtrudeSides::AsDrawn => crate::build::sweep_with(plane, region, &path, &ctl),
-            ExtrudeSides::Whole(one_curve) => crate::build::sweep_whole_sides(plane, region, &path, &ctl, one_curve),
+            ExtrudeSides::AsDrawn => crate::build::sweep_with(plane, region, &path, options),
+            ExtrudeSides::Whole(one_curve) => crate::build::sweep_whole_sides(plane, region, &path, options, one_curve),
         }
     }
 
     fn sweep_points(&self, plane: &Plane, region: &Region2, path: &PointPath, options: &SweepOptions) -> Result<Body> {
-        crate::point_path::sweep_point_path_with(plane, region, &crate::sweep_api::path_of_points(path)?, &crate::sweep_api::control(options))
+        crate::point_path::sweep_point_path_with(plane, region, &crate::sweep_api::path_of_points(path)?, options)
     }
 
     fn sweep_helix(&self, plane: &Plane, region: &Region2, h: &Helix<'_>) -> Result<Body> {

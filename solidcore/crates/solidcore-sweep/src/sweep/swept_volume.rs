@@ -476,11 +476,91 @@ fn slide_characteristic(s: &Surface, d: V, reach: Reach<'_>) -> Result<Character
                     ),
                 ])
             } else {
-                return Err(Refusal::TorusSlidAslant);
+                Characteristic::Cut(vec![torus_slid_aslant(s, dn)?])
             }
         }
         _ => return Err(Refusal::SurfaceKind),
     })
+}
+
+/// The tool that cuts a torus slid aslant along its characteristic, exactly.
+///
+/// With the torus `x = Q(θ) + r n`, `Q = o + R ρ̂(θ)` its core circle and `n = cos w ρ̂ + sin w z`
+/// in the meridian plane at `θ`, `n · d = 0` holds where `n` is square to `d` in that plane:
+/// `n = ±m / |m|`, `m(θ) = (ρ̂ · d) z − (z · d) ρ̂`. So each meridian plane holds two points of the
+/// characteristic, on the line through `Q(θ)` along `m(θ)`, at `±r / |m|`. Those lines make the
+/// ruled surface `S(θ, λ) = Q(θ) + λ m(θ)`, which meets the torus exactly there and nowhere else
+/// (each line lies in its own meridian half-plane and meets the tube's circle there twice). It is
+/// rational: with the core circle's rational quadratic arcs `ρ̂ = P / W`,
+/// `S = (W o + R P + λ ((P · d) z − (z · d) P)) / W`, linear in the arcs' homogeneous points, so its
+/// net is theirs, quadratic in `θ` and linear in `λ`. The characteristic is the curve of degree
+/// eight; the tool that cuts it is exact, and the kernel's intersection traces the cut as it
+/// does every other.
+///
+/// `λ` runs over `±L`, `L = (r + R) / (2 |z · d|)`: past the characteristic (`|m| ≥ |z · d|`, so
+/// `r / |m| ≤ r / |z · d| < L`), and short of the torus's axis (the line's distance from it is
+/// `R − λ (z · d)`, above 0 while `|λ (z · d)| < R`), which `r < R` allows.
+///
+/// # Errors
+/// [`Refusal::TorusSlidAslant`] for a torus with `r ≥ R` (its tube reaches its axis) or `d`
+/// along or square to its axis (those have their own tools).
+fn torus_slid_aslant(s: &Surface, d: V) -> Result<(Surface, [[f64; 2]; 2]), Refusal> {
+    let Surface::Torus {
+        frame,
+        major_radius: big,
+        minor_radius: small,
+        ..
+    } = s
+    else {
+        return Err(Refusal::SurfaceKind);
+    };
+    let (big, small) = (*big, *small);
+    let z = z_of(frame);
+    let dz = dot(d, z);
+    if !(small > 0.0 && small < big) || dz.abs() <= SMALL || norm(sub(d, mul(z, dz))) <= SMALL {
+        return Err(Refusal::TorusSlidAslant);
+    }
+    let reach = 0.5 * (small + big) / dz.abs();
+    // the core circle's unit radius, four quarter arcs: Euclidean points and weights
+    let w = core::f64::consts::FRAC_1_SQRT_2;
+    let (x, y) = (frame.x_axis, frame.y_axis);
+    let circle: [(f64, f64, f64); 9] = [
+        (1.0, 0.0, 1.0),
+        (1.0, 1.0, w),
+        (0.0, 1.0, 1.0),
+        (-1.0, 1.0, w),
+        (-1.0, 0.0, 1.0),
+        (-1.0, -1.0, w),
+        (0.0, -1.0, 1.0),
+        (1.0, -1.0, w),
+        (1.0, 0.0, 1.0),
+    ];
+    let o = frame.origin;
+    let homogeneous = circle
+        .iter()
+        .map(|&(cx, cy, weight)| {
+            // P_i: the homogeneous point of the unit radius, weight × its Euclidean point
+            let p = mul(add(mul(x, cx), mul(y, cy)), weight);
+            let base = add(mul(o, weight), mul(p, big));
+            let along = sub(mul(z, dot(p, d)), mul(p, dz));
+            [-reach, reach]
+                .iter()
+                .map(|&l| {
+                    let q = add(base, mul(along, l));
+                    [q[0], q[1], q[2], weight]
+                })
+                .collect()
+        })
+        .collect();
+    let u_knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0];
+    Ok((
+        Surface::RationalSpline {
+            u_knots,
+            v_knots: vec![0.0, 0.0, 1.0, 1.0],
+            homogeneous,
+        },
+        [[0.0, 4.0], [0.0, 1.0]],
+    ))
 }
 
 /// The characteristic under a screw about the line through `c` along the unit `a`, rising
@@ -942,6 +1022,203 @@ pub fn wall(
             })
         }
     }
+}
+
+/// The angle, in degrees, under which a wall's corner counts as running along the motion
+/// ([`runs_along_at_an_end`]): twice the kernel check's own flat-corner angle (0.5°), so a wall
+/// whose corner is near it is never built on that corner.
+const ALONG_DEGREES: f64 = 1.0;
+
+/// Whether `curve` (over `interval`) runs within [`ALONG_DEGREES`] of the motion's direction at
+/// either end: there the wall [`wall`] builds has its partial derivatives in `u` (along the
+/// curve) and in `v` (along the motion) almost parallel at its corners. The wall itself is
+/// regular there (a screwed circle's ramp turns upright and meets the neighbouring wall
+/// tangentially, at the angle `atan(lead / ρ)` to the curve); only its parameters are close to
+/// folding at the corner. Such a wall is built on its curve continued past both ends
+/// ([`continued`]), its face trimmed to the edge as before.
+#[must_use]
+pub fn runs_along_at_an_end(motion: &Motion, curve: &Curve, interval: [f64; 2]) -> bool {
+    let Ok(eval) = crate::eval::curve::CurveEval::new(curve) else {
+        return false;
+    };
+    let sine = det::sin(ALONG_DEGREES * core::f64::consts::PI / 180.0);
+    interval.iter().any(|&t| {
+        let Some((p, d)) = eval.derivs(t) else {
+            return false;
+        };
+        let (p, d) = ([p.x, p.y, p.z], [d.x, d.y, d.z]);
+        let v = motion.velocity(p);
+        let (nd, nv) = (norm(d), norm(v));
+        nd > 0.0 && nv > 0.0 && norm(cross(d, v)) <= sine * nd * nv
+    })
+}
+
+/// How far past each end [`continued`] carries a curve: this share of its end piece's span.
+const CONTINUED_BY: f64 = 0.05;
+
+/// `f` on the matching coordinates of two homogeneous points.
+fn mix4(a: [f64; 4], b: [f64; 4], f: impl Fn(f64, f64) -> f64) -> [f64; 4] {
+    let ([a0, a1, a2, a3], [b0, b1, b2, b3]) = (a, b);
+    [f(a0, b0), f(a1, b1), f(a2, b2), f(a3, b3)]
+}
+
+/// Bézier pieces with their knot spans: each span and its homogeneous control points.
+type Pieces = Vec<([f64; 2], Vec<[f64; 4]>)>;
+
+/// De Casteljau's split of the homogeneous Bézier `net` at `s` (any real `s`): the nets over
+/// `[0, s]` and `[s, 1]`, so `s` past `[0, 1]` continues the curve's own polynomial.
+fn bezier_split(net: &[[f64; 4]], s: f64) -> (Vec<[f64; 4]>, Vec<[f64; 4]>) {
+    let mut level = net.to_vec();
+    let mut left: Vec<[f64; 4]> = level.first().copied().into_iter().collect();
+    let mut right: Vec<[f64; 4]> = level.last().copied().into_iter().collect();
+    while level.len() > 1 {
+        level = level
+            .windows(2)
+            .filter_map(|w| match w {
+                [a, b] => Some(mix4(*a, *b, |p, q| p + (q - p) * s)),
+                _ => None,
+            })
+            .collect();
+        left.extend(level.first().copied());
+        right.extend(level.last().copied());
+    }
+    right.reverse();
+    (left, right)
+}
+
+/// The Bézier pieces of a clamped NURBS of degree `p` (homogeneous points) with their knot
+/// spans, by knot insertion [The NURBS Book, A5.6]. `None` for a knot vector that is not
+/// clamped or does not match the points.
+fn bezier_pieces(p: usize, knots: &[f64], pts: &[[f64; 4]]) -> Option<Pieces> {
+    let kn = |i: usize| knots.get(i).copied();
+    let m = knots.len().checked_sub(1)?;
+    if p == 0 || knots.len() != pts.len() + p + 1 || pts.len() <= p {
+        return None;
+    }
+    let (first, last) = (kn(0)?, kn(m)?);
+    if (0..=p).any(|i| kn(i) != Some(first) || kn(m - i) != Some(last)) || first >= last {
+        return None;
+    }
+    let mix = |alpha: f64, x: [f64; 4], y: [f64; 4]| -> [f64; 4] {
+        mix4(x, y, |p, q| alpha * p + (1.0 - alpha) * q)
+    };
+    let mut pieces = Vec::new();
+    let mut q: Vec<[f64; 4]> = pts.get(..=p)?.to_vec();
+    let (mut a, mut b) = (p, p + 1);
+    while b < m {
+        let i = b;
+        while b < m && kn(b + 1) == kn(b) {
+            b += 1;
+        }
+        let mult = b - i + 1;
+        let mut next = vec![[0.0; 4]; p + 1];
+        if mult < p {
+            let numer = kn(b)? - kn(a)?;
+            let mut alphas = vec![0.0; p + 1];
+            for j in (mult + 1..=p).rev() {
+                *alphas.get_mut(j - mult - 1)? = numer / (kn(a + j)? - kn(a)?);
+            }
+            let r = p - mult;
+            for j in 1..=r {
+                let (save, s) = (r - j, mult + j);
+                for k in (s..=p).rev() {
+                    let alpha = *alphas.get(k - s)?;
+                    *q.get_mut(k)? = mix(alpha, *q.get(k)?, *q.get(k - 1)?);
+                }
+                *next.get_mut(save)? = *q.get(p)?;
+            }
+        }
+        pieces.push(([kn(a)?, kn(b)?], std::mem::take(&mut q)));
+        if b < m {
+            for k in p - mult.min(p)..=p {
+                *next.get_mut(k)? = *pts.get(b - p + k)?;
+            }
+            q = next;
+            a = b;
+            b += 1;
+        }
+    }
+    Some(pieces)
+}
+
+/// `curve` over `interval` continued past both ends by [`CONTINUED_BY`] of its end pieces'
+/// spans, in the same parameter: its NURBS ([`nurbs_of`]) cut into Bézier pieces, the first and
+/// last carried on by their own polynomials (a circle's arc stays on the circle, a line on the
+/// line), every weight kept positive. The curve over `interval` is unchanged; only its carrier
+/// reaches further.
+///
+/// # Errors
+/// [`Refusal::CurveKind`] for a curve with no NURBS here, or one whose continuation would take a
+/// weight to zero.
+pub fn continued(curve: &Curve, interval: [f64; 2]) -> Result<Curve, Refusal> {
+    let (knots, net) = nurbs_of(curve, interval)?;
+    let p = knots
+        .len()
+        .checked_sub(net.len() + 1)
+        .ok_or(Refusal::CurveKind)?;
+    let mut pieces = bezier_pieces(p, &knots, &net).ok_or(Refusal::CurveKind)?;
+    let count = pieces.len();
+    if let Some(([a, b], first)) = pieces.first_mut() {
+        let s = -CONTINUED_BY;
+        let (_, ahead) = bezier_split(first, s);
+        *first = ahead;
+        *a -= CONTINUED_BY * (*b - *a);
+    }
+    if let Some(([a, b], last)) = pieces.last_mut() {
+        // a single piece was moved back already: its span now starts earlier, so its own end
+        // is at the share of its original span past 1
+        let span = if count == 1 {
+            (*b - *a) / (1.0 + CONTINUED_BY)
+        } else {
+            *b - *a
+        };
+        let s = 1.0 + CONTINUED_BY * span / (*b - *a);
+        let (behind, _) = bezier_split(last, s);
+        *last = behind;
+        *b += CONTINUED_BY * span;
+    }
+    let mut out_knots = Vec::new();
+    let mut out_net: Vec<[f64; 4]> = Vec::new();
+    for (i, ([a, b], piece)) in pieces.iter().enumerate() {
+        if i == 0 {
+            out_knots.extend(std::iter::repeat_n(*a, p + 1));
+            out_net.extend(piece.iter().copied());
+        } else {
+            out_net.extend(piece.iter().skip(1).copied());
+        }
+        let times = if i + 1 == count { p + 1 } else { p };
+        out_knots.extend(std::iter::repeat_n(*b, times));
+    }
+    if out_net.iter().any(|h| h[3].is_nan() || h[3] <= 0.0) {
+        return Err(Refusal::CurveKind);
+    }
+    let rational = out_net.iter().any(|h| h[3] != 1.0);
+    Ok(if rational {
+        Curve::RationalSpline {
+            knots: out_knots,
+            homogeneous: out_net,
+        }
+    } else {
+        Curve::Spline {
+            knots: out_knots,
+            points: out_net.iter().map(|h| [h[0], h[1], h[2]]).collect(),
+        }
+    })
+}
+
+/// The curve a wall on `curve` (over `interval`) is built on: the curve [`continued`] past its
+/// ends where it runs along the motion at one ([`runs_along_at_an_end`]), so that the wall's
+/// parameter corner is not there; otherwise, or where it cannot be continued (a spline not
+/// clamped, a weight that would not stay positive), the curve itself, as before. Never a
+/// refusal of its own.
+#[must_use]
+pub fn wall_carrier(motion: &Motion, curve: &Curve, interval: [f64; 2]) -> Curve {
+    if runs_along_at_an_end(motion, curve, interval) {
+        if let Ok(longer) = continued(curve, interval) {
+            return longer;
+        }
+    }
+    curve.clone()
 }
 
 /// The procedural sweep definition data for a screw wall produced by [`wall`].
@@ -1960,11 +2237,133 @@ pub fn bulges_out(surface: &Surface, p: V, n: V) -> bool {
     }
 }
 
+/// The rounding allowed on a meridian angle read off a point ([`face_bulges_out`]).
+const ANGLE_SLACK: f64 = 1e-9;
+
+/// [`bulges_out`] for a whole face over the parameter box `domain`: a torus's face bulges out
+/// where it lies on the tube's outer half (`cos w ≥ 0` over the face's meridian angles `w`, where
+/// both curvatures, `1/r` round the tube and `cos w / (R + r cos w)` round the axis, bend the
+/// same way) with the solid inside the tube; any other surface as [`bulges_out`].
+///
+/// `carrier` is the NURBS the face is parameterised on when it has one (the record's
+/// `nurbs`; then `domain` is in its parameters, not the torus's angles). The meridian angle runs
+/// monotonically with `v` across one period, so the angles at the box's two `v` ends and its
+/// middle, read off the points there, bound the face's: all three on the outer half, the middle
+/// between the ends, means the whole span is.
+#[must_use]
+pub fn face_bulges_out(
+    surface: &Surface,
+    carrier: Option<&Surface>,
+    domain: [[f64; 2]; 2],
+    p: V,
+    n: V,
+) -> bool {
+    let Surface::Torus {
+        frame,
+        major_radius,
+        minor_radius,
+        tube_start,
+    } = surface
+    else {
+        return bulges_out(surface, p, n);
+    };
+    let (big, small) = (*major_radius, *minor_radius);
+    if !(small > 0.0 && small < big) {
+        return false;
+    }
+    let z = z_of(frame);
+    // the meridian angle of a point of the torus: atan2(height, distance from the axis - R)
+    let angle_of = |q: V| -> Option<f64> {
+        let r = sub(q, frame.origin);
+        let h = dot(r, z);
+        let rho = norm(sub(r, mul(z, h)));
+        (rho > 0.0).then(|| det::atan2(h, rho - big))
+    };
+    let [[u0, u1], [v0, v1]] = domain;
+    let (um, vm) = (0.5 * (u0 + u1), 0.5 * (v0 + v1));
+    // the angles along each parameter through the box's middle, ends and middle: the meridian
+    // angle runs with one parameter only (round the axis it stays), monotonically over a period
+    let triples: Option<[[f64; 3]; 2]> = if let Some(nurbs) = carrier {
+        let Ok(eval) = crate::eval::SurfaceEval::new(nurbs) else {
+            return false;
+        };
+        let at = |u: f64, v: f64| {
+            eval.derivs(u, v)
+                .and_then(|(q, _, _)| angle_of([q.x, q.y, q.z]))
+        };
+        let along_u = [at(u0, vm), at(um, vm), at(u1, vm)];
+        let along_v = [at(um, v0), at(um, vm), at(um, v1)];
+        if let ([Some(a), Some(b), Some(c)], [Some(d), Some(e), Some(f)]) = (along_u, along_v) {
+            Some([[a, b, c], [d, e, f]])
+        } else {
+            None
+        }
+    } else {
+        // the torus's own parameters: w = v + tube start, brought into (-π, π]
+        if (v1 - v0).is_nan() || v1 - v0 > core::f64::consts::PI {
+            return false;
+        }
+        let wrap = |w: f64| det::atan2(det::sin(w), det::cos(w));
+        let w = [v0, vm, v1].map(|v| wrap(v + tube_start));
+        Some([w, w])
+    };
+    let Some(triples) = triples else {
+        return false;
+    };
+    // angles read off points carry their rounding: a face that ends on the flat end's circle
+    // (w = -π/2, where the bend round the axis is nought) reads a hair past it
+    let half = core::f64::consts::FRAC_PI_2 + ANGLE_SLACK;
+    for [a, b, c] in triples {
+        let (lo, hi) = (a.min(c), a.max(c));
+        if lo < -half || hi > half || b < lo - ANGLE_SLACK || b > hi + ANGLE_SLACK {
+            return false;
+        }
+    }
+    // the solid inside the tube: the normal points away from the tube's centre near p
+    let r = sub(p, frame.origin);
+    let Some(radial) = unit(sub(r, mul(z, dot(r, z)))) else {
+        return false;
+    };
+    let centre = add(frame.origin, mul(radial, big));
+    dot(n, sub(p, centre)) > 0.0
+}
+
+/// A polynomial spline whose control points all lie on the line through its first and last
+/// (within 1e-12 of their distance, rounding) as a [`Curve::Line`] between those two: the spline
+/// lies in the hull of its control points, so on that line, between its ends where the points run
+/// one way along it. `None` for any other curve.
+fn straight_spline(curve: &Curve) -> Option<Curve> {
+    let Curve::Spline { points, .. } = curve else {
+        return None;
+    };
+    let (&start, &end) = (points.first()?, points.last()?);
+    let span = sub(end, start);
+    let length = norm(span);
+    let d = unit(span)?;
+    let mut along = 0.0_f64;
+    for &p in points {
+        let r = sub(p, start);
+        let t = dot(r, d);
+        // on the line, and never back along it
+        if norm(cross(r, d)) > 1e-12 * length || t < along - 1e-12 * length {
+            return None;
+        }
+        along = along.max(t);
+    }
+    Some(Curve::Line { start, end })
+}
+
 /// Whether the angle between two faces along an edge on `curve` stays the same all along it:
 /// a line on planes, on cylinders it runs along and cones whose apex it passes through; a circle
 /// on planes square to its axis, and on cylinders, cones, spheres and tori about that axis.
 #[must_use]
 pub fn edge_turn_constant(curve: &Curve, faces: [&Surface; 2]) -> bool {
+    // a polynomial spline whose control points lie on one line is that line's segment (not
+    // upstream: a loft's edges are degree-1 splines, and a creased bar lofted at degree 1 was
+    // refused its envelope, found by SCX's truth catalogue)
+    if let Some(line) = straight_spline(curve) {
+        return edge_turn_constant(&line, faces);
+    }
     match curve {
         Curve::Line { start, end } => {
             let Some(d) = unit(sub(*end, *start)) else {
@@ -2178,6 +2577,32 @@ mod tests {
 
     use super::*;
 
+    /// A degree-1 spline from (0, 0, 0) to (0, 0, 4) between two planes turns between them as the
+    /// line does (a lofted bar's edges are such splines); a spline whose middle point stands off
+    /// that line, or one that runs back along it, is no line.
+    #[test]
+    fn a_straight_spline_turns_its_faces_as_its_line_does() {
+        let plane = |u: V, v: V| Surface::Plane {
+            origin: [0.0; 3],
+            u_axis: u,
+            v_axis: v,
+        };
+        let (a, b) = (
+            plane([0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+            plane([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+        );
+        let spline = |points: Vec<V>| Curve::Spline {
+            knots: vec![0.0, 0.0, 0.5, 1.0, 1.0],
+            points,
+        };
+        let straight = spline(vec![[0.0; 3], [0.0, 0.0, 2.0], [0.0, 0.0, 4.0]]);
+        assert!(edge_turn_constant(&straight, [&a, &b]));
+        let bent = spline(vec![[0.0; 3], [0.1, 0.0, 2.0], [0.0, 0.0, 4.0]]);
+        assert!(!edge_turn_constant(&bent, [&a, &b]));
+        let back = spline(vec![[0.0; 3], [0.0, 0.0, 5.0], [0.0, 0.0, 4.0]]);
+        assert!(!edge_turn_constant(&back, [&a, &b]));
+    }
+
     fn close(a: V, b: V) -> bool {
         norm(sub(a, b)) <= 1e-12 * (1.0 + norm(a))
     }
@@ -2288,6 +2713,95 @@ mod tests {
         let last = homogeneous.last().unwrap();
         assert!(close([last[0], last[1], last[2]], m.at(p, 1.0)));
         assert!(homogeneous.len() > 13, "{} points", homogeneous.len());
+    }
+
+    /// A quarter circle continued past its ends stays on the circle and keeps its own
+    /// parameter inside; a screwed circle's edge at the seam runs along the turn and a radial
+    /// line does not.
+    #[test]
+    fn a_continued_arc_stays_on_its_circle() {
+        let w = core::f64::consts::FRAC_1_SQRT_2;
+        let arc = Curve::RationalSpline {
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            homogeneous: vec![
+                [2.0, 0.0, 0.0, 1.0],
+                [2.0 * w, 2.0 * w, 0.0, w],
+                [0.0, 2.0, 0.0, 1.0],
+            ],
+        };
+        let long = continued(&arc, [0.0, 1.0]).unwrap();
+        let (short, longer) = (
+            crate::eval::CurveEval::new(&arc).unwrap(),
+            crate::eval::CurveEval::new(&long).unwrap(),
+        );
+        for t in [-0.05, -0.02, 0.0, 0.3, 0.5, 1.0, 1.03, 1.05] {
+            let p = longer.point(t).unwrap();
+            assert!(
+                ((p.x * p.x + p.y * p.y).sqrt() - 2.0).abs() < 1e-12,
+                "{t}: {p:?}"
+            );
+            if (0.0..=1.0).contains(&t) {
+                let q = short.point(t).unwrap();
+                assert!((p - q).length() < 1e-12, "{t}");
+            }
+        }
+        let screw = Motion::Screw {
+            point: [2.0, 0.0, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            angle: 1.0,
+            rise: 0.01,
+        };
+        // about (2, 0, 0) the arc's ends move square to the radius from there, not along the
+        // arc; about the arc's own centre they move along it
+        assert!(!runs_along_at_an_end(&screw, &arc, [0.0, 1.0]));
+        let about_centre = Motion::Screw {
+            point: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            angle: 1.0,
+            rise: 0.01,
+        };
+        assert!(runs_along_at_an_end(&about_centre, &arc, [0.0, 1.0]));
+    }
+
+    /// A curve that runs along the motion but cannot be continued (its continuation would take
+    /// a weight below zero) keeps its own curve for the wall: the continuation never adds a
+    /// refusal.
+    #[test]
+    fn a_curve_that_cannot_be_continued_is_kept_as_it_is() {
+        // a rational quadratic from (0, 2, 0) along +x with a heavy middle weight: its weight
+        // function 1 - 2u(1 - u)(w - 1) goes below zero just before u = 0
+        let heavy = Curve::RationalSpline {
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            homogeneous: vec![
+                [0.0, 2.0, 0.0, 1.0],
+                [20.0, 40.0, 0.0, 20.0],
+                [2.0, 3.0, 0.0, 1.0],
+            ],
+        };
+        assert_eq!(continued(&heavy, [0.0, 1.0]), Err(Refusal::CurveKind));
+        // a turn about z moves (0, 2, 0) along -x: the curve runs along the motion there
+        let turn = Motion::Screw {
+            point: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            angle: 1.0,
+            rise: 0.01,
+        };
+        assert!(runs_along_at_an_end(&turn, &heavy, [0.0, 1.0]));
+        assert_eq!(wall_carrier(&turn, &heavy, [0.0, 1.0]), heavy);
+        // a clamped arc about the turn's own centre is continued
+        let w = core::f64::consts::FRAC_1_SQRT_2;
+        let arc = Curve::RationalSpline {
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            homogeneous: vec![
+                [2.0, 0.0, 0.0, 1.0],
+                [2.0 * w, 2.0 * w, 0.0, w],
+                [0.0, 2.0, 0.0, 1.0],
+            ],
+        };
+        assert_eq!(
+            wall_carrier(&turn, &arc, [0.0, 1.0]),
+            continued(&arc, [0.0, 1.0]).unwrap()
+        );
     }
 
     /// A plane along the axis screwed: its characteristic plane is the turn's, moved off the

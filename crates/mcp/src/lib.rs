@@ -12,6 +12,7 @@
 
 mod backend;
 mod batch_report;
+mod code_mode;
 mod find;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod http;

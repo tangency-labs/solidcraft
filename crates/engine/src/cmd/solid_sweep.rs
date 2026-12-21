@@ -11,7 +11,9 @@ use solidcraft_doc::expr::Kind;
 use solidcraft_doc::{BodyName, FeatureKind, SketchId, SolidSweepMotion};
 
 use super::CommandSpec;
-use super::features::{add_feature, axis_expr_param, check_expr, hole_direction_param, one_sketch_path, operation, optional_expr, point_param};
+use super::features::{
+    add_feature, axis_expr_param, check_expr, feature_body_refs, hole_direction_param, one_sketch_path, operation, optional_expr, point_param,
+};
 use crate::params::{bad, str_, string_list};
 use crate::schema::features::FeatureResult;
 use crate::schema::solid_sweep::SolidSweepParams;
@@ -26,7 +28,8 @@ or a solid of revolution upright along a path in a plane square to its axis; a p
 within its size of itself is refused); slide: direction: [x,y,z]; distance: expr; turn: origin?: [x,y,z] (a point on the axis, \
 default the origin); axis?: [x,y,z] (default Z); angle: expr (right-handed about the axis, less than a whole turn); screw: as turn, \
 angle any number of turns, and pitch: expr (the rise along the axis per whole turn); operation?: new|join|cut|intersect (default new); \
-targets?: [body] (the bodies a join, cut or intersect works on); name?; body_name?. The kernel builds the swept volume exactly or \
+targets?: [body] (the bodies a join, cut or intersect works on); target_features?: [feature] (upstream features whose live bodies \
+take part in a join, cut or intersect); name?; body_name?. The kernel builds the swept volume exactly or \
 refuses what it cannot sweep yet by name";
 
 pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("solid.solid_sweep", "Solid Sweep", crate::checked!("solid.solid_sweep", solid_sweep))
@@ -93,6 +96,7 @@ fn solid_sweep(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
+    let target_features = feature_body_refs(s, p, "target_features", cmd)?;
     add_feature(
         s,
         p,
@@ -108,6 +112,7 @@ fn solid_sweep(s: &mut Session, p: &Value) -> Result<Value> {
             pitch,
             operation: operation(p, cmd)?,
             targets: string_list(cmd, p, "targets")?.into_iter().map(BodyName).collect(),
+            target_features,
         },
     )
 }

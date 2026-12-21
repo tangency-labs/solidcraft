@@ -305,6 +305,22 @@ fn a_rip_curve_not_finite_inside_is_refused() {
     assert_eq!(develop(&sheet, &[(0, Rigid2::IDENTITY)]), Err(Refusal::Joint { joint: 0, why: JointRefusal::RipNotFinite }));
 }
 
+/// A rip whose edge on a panel runs the opposite way to the panel's outline there (its material
+/// on the wrong side) is refused as running against the outline (#33844): the rip of
+/// `a_rip_lays_its_panels_out_apart_and_bad_joints_are_refused` with its base's points reversed.
+#[test]
+fn a_rip_against_its_panels_outline_is_refused() {
+    let mut sheet = bracket(bend(FRAC_PI_2, Datum::Sharp, (0.0, 100.0)));
+    if let Some(j) = sheet.joints.get_mut(0) {
+        let mut kind = rip_along(j, 100.0, FRAC_PI_2, Lap::Cut(0.5, 0.25));
+        if let JointKind::Rip(rip) = &mut kind {
+            rip.edges.0.reverse();
+        }
+        j.kind = kind;
+    }
+    assert_eq!(develop(&sheet, &[(0, Rigid2::IDENTITY)]), Err(Refusal::Joint { joint: 0, why: JointRefusal::RipAgainstOutline }));
+}
+
 /// A cut that took part of a rip's edge out to the rip's line leaves the panel's outline along the
 /// line in stretches, and each is cut back on its own; the cut keeps its shape. The base of the
 /// rip of `a_rip_lays_its_panels_out_apart_and_bad_joints_are_refused` (cut back 0.5 along y = 0)
