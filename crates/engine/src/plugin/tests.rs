@@ -9316,16 +9316,17 @@ fn entry_file_answers_need_bound_consent_or_existing_caller_permission() {
     std::fs::write(root.join("source.txt"), b"source").unwrap();
     let root = std::fs::canonicalize(root).unwrap();
     let manifest = parse_manifest(json!({"id":"sample","name":"Sample","version":"1","capabilities":["commands@0.2","file-dialogs@0.1"],
-        "runtime":{"module":"plugin.wasm","commands":[],"entries":[{"name":"make","input_schema":{"type":"object","properties":{"source":{"type":"object","x-solidcraft-file-dialog":"open"},"target":{"type":"object","x-solidcraft-file-dialog":"save"}}}}]}}).to_string().as_bytes(), "sample").unwrap();
+        "runtime":{"module":"plugin.wasm","commands":[],"entries":[{"name":"make","input_schema":{"type":"object","properties":{"source":{"type":"object","x-solidcraft-file-dialog":"open"},"destination":{"type":"object","x-solidcraft-file-dialog":"save"}}}}]}}).to_string().as_bytes(), "sample").unwrap();
     let package = Package { requested_limits: None, manifest, approval: "reviewed".into(), component: Vec::new() };
     let session = Session::default();
     let source = root.join("source.txt");
     let target = root.join("new.txt");
-    let params = json!({"source":{"status":"selected","path":source},"target":{"status":"selected","path":target}});
+    let params = json!({"source":{"status":"selected","path":source},"destination":{"status":"selected","path":target}});
     assert!(folders::for_run_files(&session, &package, "make", &params, None).is_err());
+    // Grants come back in field-name order.
     let grants = vec![
+        FileGrant { name: "destination".into(), folder: target.clone(), read: false, write: true },
         FileGrant { name: "source".into(), folder: source.clone(), read: true, write: false },
-        FileGrant { name: "target".into(), folder: target.clone(), read: false, write: true },
     ];
     let consent =
         folders::DialogFolders { plugin: "sample".into(), approval: "reviewed".into(), entry: "make".into(), folders: vec![], files: grants.clone() };
@@ -9334,7 +9335,7 @@ fn entry_file_answers_need_bound_consent_or_existing_caller_permission() {
     let wrong = folders::DialogFolders { approval: "stale".into(), ..consent.clone() };
     assert!(folders::for_run_files(&session, &package, "make", &params, Some(&wrong)).is_err());
     assert!(
-        folders::for_run_files(&session, &package, "make", &json!({"source":{"status":"cancelled"},"target":{"status":"cancelled"}}), None)
+        folders::for_run_files(&session, &package, "make", &json!({"source":{"status":"cancelled"},"destination":{"status":"cancelled"}}), None)
             .unwrap()
             .is_empty()
     );
