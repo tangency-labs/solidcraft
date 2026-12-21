@@ -5565,7 +5565,7 @@ mod tests {
         // circle samples lie strictly inside it, so changing tessellation changes
         // the old distance. The exact curve distance is zero at either quality.
         let pick = Vec3::new(6.0, 8.0, 0.0);
-        let (i, distance) = edge::nearest_edge(&b, pick).unwrap();
+        let (i, distance) = edge::nearest_edge(&b, pick).unwrap().unwrap();
         assert!(distance.abs() < 1e-10, "{distance}");
         let mut st = ModelState::default();
         st.bodies.push(b);

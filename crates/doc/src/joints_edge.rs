@@ -38,6 +38,15 @@ fn available<T>(answer: kernel::Result<T>) -> Result<Option<T>> {
     }
 }
 
+/// An exact answer about an edge, else `older`'s from the points main read. Interrupted work is
+/// an error, never a reason to read the points.
+fn exact_or<T>(answer: kernel::Result<Option<T>>, older: impl FnOnce() -> Option<T>) -> Result<Option<T>> {
+    Ok(match available(answer)?.flatten() {
+        Some(value) => Some(value),
+        None => older(),
+    })
+}
+
 /// Ask the owning kernel before using the existing display-edge allowance.
 fn points(b: &ModelBody, i: usize) -> Option<Vec<Vec3>> {
     kernel::query::Query::of(&b.body)
@@ -48,10 +57,7 @@ fn points(b: &ModelBody, i: usize) -> Option<Vec<Vec3>> {
 }
 
 fn half_length(b: &ModelBody, i: usize) -> Result<Option<(Vec3, Vec3)>> {
-    if let Some(value) = available(kernel::edge_half_length(&b.body, i))?.flatten() {
-        return Ok(Some(value));
-    }
-    Ok(points(b, i).and_then(|ps| cad_geom::polyline::polyline_middle_frame(&ps)))
+    exact_or(kernel::edge_half_length(&b.body, i), || points(b, i).and_then(|ps| cad_geom::polyline::polyline_middle_frame(&ps)))
 }
 
 /// The centroid of planar face `f`: from its exact surface and trim, else as measured for display.
@@ -62,35 +68,36 @@ fn centroid(b: &ModelBody, f: usize) -> Result<Option<Vec3>> {
     Ok(b.joint_faces()?.iter().find(|info| info.index == f).map(|info| info.centroid))
 }
 
-fn ends(b: &ModelBody) -> Result<Vec<[Vec3; 2]>> {
+/// Each edge's two ends; `None` for one without points, which fails only a joint on that edge.
+fn ends(b: &ModelBody) -> Result<Vec<Option<[Vec3; 2]>>> {
     if let Some(ends) = available(b.body.edge_ends(0.0))? {
-        return Ok(ends);
+        return Ok(ends.into_iter().map(Some).collect());
     }
-    (0..b.body.edge_count())
-        .map(|i| {
-            let ps = points(b, i).ok_or_else(|| DocError::Invalid("joint origin: edge has no points".into()))?;
-            Ok([
-                *ps.first().ok_or_else(|| DocError::Invalid("empty edge".into()))?,
-                *ps.last().ok_or_else(|| DocError::Invalid("empty edge".into()))?,
-            ])
-        })
-        .collect()
+    Ok((0..b.body.edge_count()).map(|i| points(b, i).and_then(|ps| Some([*ps.first()?, *ps.last()?]))).collect())
 }
 
 /// The edge of `b` nearest `p`, and how far it is.
-pub(super) fn nearest_edge(b: &ModelBody, p: Vec3) -> Option<(usize, f64)> {
-    (0..b.body.edge_count())
-        .filter_map(|i| kernel::edge_closest_point(&b.body, i, p).ok().flatten().map(|q| (i, p.dist(q))))
-        .filter(|(_, d)| d.is_finite())
-        .min_by(|a, b| a.1.total_cmp(&b.1))
+pub(super) fn nearest_edge(b: &ModelBody, p: Vec3) -> Result<Option<(usize, f64)>> {
+    let mut nearest: Option<(usize, f64)> = None;
+    for i in 0..b.body.edge_count() {
+        let exact = kernel::edge_closest_point(&b.body, i, p).map(|q| q.map(|q| p.dist(q)));
+        let older = || points(b, i)?.windows(2).filter_map(|w| Some(p.dist_to_segment(*w.first()?, *w.last()?))).min_by(f64::total_cmp);
+        if let Some(d) = exact_or(exact, older)?
+            && d.is_finite()
+            && nearest.is_none_or(|(_, least)| d < least)
+        {
+            nearest = Some((i, d));
+        }
+    }
+    Ok(nearest)
 }
 
 /// Edge `i` of `b`: by its name (`None` when the body has no such edge), else the edge at `pick`.
-fn edge_index(b: &ModelBody, name: Option<&str>, pick: Vec3) -> Option<usize> {
-    match name {
+fn edge_index(b: &ModelBody, name: Option<&str>, pick: Vec3) -> Result<Option<usize>> {
+    Ok(match name {
         Some(n) => crate::name_lookup::locate_edge(b, n, pick).ok().map(|h| h.edge),
-        None => nearest_edge(b, pick).filter(|(_, d)| *d <= tol(b)).map(|(i, _)| i),
-    }
+        None => nearest_edge(b, pick)?.filter(|(_, d)| *d <= tol(b)).map(|(i, _)| i),
+    })
 }
 
 /// The planar face beside edge `i` the origin sits on: the named one, else the larger planar face
@@ -160,17 +167,21 @@ pub(super) fn edge_frame(doc: &Document, st: &ModelState, comp: u64, snap: &Snap
     let Snap::Edge { pick, edge, face, corner, axis } = snap else { return Err(DocError::Invalid("not an edge origin".into())) };
     let bad = || DocError::Invalid("joint origin: degenerate frame".into());
     let gone = |what: &str| DocError::Invalid(format!("joint origin: {what} no longer exists (edit the joint to pick again)"));
-    let found = component_bodies(doc, st, comp).into_iter().find_map(|b| {
+    let mut found = None;
+    for b in component_bodies(doc, st, comp) {
         let (m, inv) = placement(doc, b);
         let local = apply_point(&inv, *pick);
-        edge_index(b, edge.as_deref(), local).map(|i| (b, i, local, m))
-    });
+        if let Some(i) = edge_index(b, edge.as_deref(), local)? {
+            found = Some((b, i, local, m));
+            break;
+        }
+    }
     let (b, i, pick, placed) = found.ok_or_else(|| match edge {
         Some(n) => gone(&format!("the edge `{n}`")),
         None => DocError::Invalid("joint origin: no edge there".into()),
     })?;
     let ends = ends(b)?;
-    let e = ends.get(i).ok_or_else(bad)?;
+    let e = ends.get(i).and_then(Option::as_ref).ok_or_else(bad)?;
     let (face_index, z) = face_of(b, i, face.as_deref(), pick)?;
     let local = match corner {
         None => {
@@ -188,7 +199,7 @@ pub(super) fn edge_frame(doc: &Document, st: &ModelState, comp: u64, snap: &Snap
                 .map(|hit| hit.edge)
                 .filter(|j| *j != i)
                 .ok_or_else(|| gone(&format!("the edge `{other}`")))?;
-            let f = ends.get(j).ok_or_else(bad)?;
+            let f = ends.get(j).and_then(Option::as_ref).ok_or_else(bad)?;
             let t = tol(b);
             let at = cad_geom::frame::meeting_ends(e, f, t)
                 .ok_or_else(|| DocError::Invalid(format!("joint origin: its edges no longer meet at a corner (`{other}`)")))?;
@@ -227,14 +238,15 @@ pub(super) fn edge_frame(doc: &Document, st: &ModelState, comp: u64, snap: &Snap
 /// middle or, with `corner`, at the end nearest it. The edge, the face and the corner's other
 /// edge are kept by name.
 pub fn edge_snap(doc: &Document, st: &ModelState, comp: u64, pick: Vec3, on: Option<Vec3>, corner: Option<Vec3>) -> Result<Snap> {
-    let (b, i, inv) = component_bodies(doc, st, comp)
-        .into_iter()
-        .filter_map(|b| {
-            let (_, inv) = placement(doc, b);
-            nearest_edge(b, apply_point(&inv, pick)).filter(|(_, d)| *d <= tol(b)).map(|(i, _)| (b, i, inv))
-        })
-        .next()
-        .ok_or_else(|| DocError::Invalid("joint origin: no edge there".into()))?;
+    let mut found = None;
+    for b in component_bodies(doc, st, comp) {
+        let (_, inv) = placement(doc, b);
+        if let Some(i) = edge_index(b, None, apply_point(&inv, pick))? {
+            found = Some((b, i, inv));
+            break;
+        }
+    }
+    let (b, i, inv) = found.ok_or_else(|| DocError::Invalid("joint origin: no edge there".into()))?;
     // The picks in the body's own coordinates; the snap keeps the pick as given.
     let (local, on, corner) = (apply_point(&inv, pick), on.map(|p| apply_point(&inv, p)), corner.map(|c| apply_point(&inv, c)));
     let edges = crate::naming::edge_name_index(b);
@@ -257,7 +269,7 @@ pub fn edge_snap(doc: &Document, st: &ModelState, comp: u64, pick: Vec3, on: Opt
         None => None,
         Some(c) => {
             let ends = ends(b)?;
-            let e = ends.get(i).ok_or_else(|| DocError::Invalid("joint origin: that edge has no ends".into()))?;
+            let e = ends.get(i).and_then(Option::as_ref).ok_or_else(|| DocError::Invalid("joint origin: that edge has no ends".into()))?;
             let t = tol(b);
             let end = [e.first().copied(), e.last().copied()]
                 .into_iter()
@@ -269,7 +281,7 @@ pub fn edge_snap(doc: &Document, st: &ModelState, comp: u64, pick: Vec3, on: Opt
                 .iter()
                 .enumerate()
                 .filter(|(j, _)| *j != i && topology.edge_uses(*j).is_some_and(|mut uses| uses.any(|u| u.face as usize == face_index)))
-                .find(|(_, f)| cad_geom::frame::meeting_ends(&[end], f.as_slice(), t).is_some())
+                .find(|(_, f)| f.as_ref().is_some_and(|f| cad_geom::frame::meeting_ends(&[end], f, t).is_some()))
                 .map(|(j, _)| j)
                 .ok_or_else(|| DocError::Invalid("joint origin: no other edge of the face meets that end (a round edge has no corner)".into()))?;
             Some(
@@ -306,5 +318,17 @@ mod tests {
         }
         assert!(available::<()>(Err(kernel::KernelError::Failed("unavailable".into()))).unwrap().is_none());
         assert!(available(Ok(None::<()>)).unwrap().is_some());
+    }
+
+    /// Finding the nearest edge, and an edge's middle: no exact answer reads the older points, an
+    /// exact one never does, and a stop is an error even where the points would have answered.
+    #[test]
+    fn an_edge_without_an_exact_answer_is_read_from_its_points() {
+        assert_eq!(exact_or(Ok(None), || Some(2.0)).unwrap(), Some(2.0));
+        assert_eq!(exact_or(Err(kernel::KernelError::Failed("unavailable".into())), || Some(2.0)).unwrap(), Some(2.0));
+        assert_eq!(exact_or(Ok(Some(1.0)), || panic!("the exact answer stands")).unwrap(), Some(1.0));
+        for reason in ["cancelled", "out of fuel"] {
+            assert!(exact_or(Err(kernel::KernelError::Stopped(reason.into())), || Some(2.0)).is_err());
+        }
     }
 }

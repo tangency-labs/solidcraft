@@ -2102,19 +2102,18 @@ fn edge_frame_of_a_loopback_held_body_stays_on_its_edge() {
     assert!(points.windows(2).any(|w| origin.dist_to_segment(w[0], w[1]) < 1e-9));
 }
 
-/// `fixture`, saved by the 0.69.0 release CLI: a grounded panel and a peg fixed at the middle of
-/// one of its edges, `at`. The peg's frame has z = -Z (it faces the panel's top), and `x` and `y`
-/// are where its own x and y point. It must stay there on opening and through a solve.
-fn a_part_on_an_edge_stays_where_0_69_0_saved_it(fixture: &str, x: [f64; 3], y: [f64; 3], at: [f64; 3]) {
+/// `fixture`, saved by the 0.69.0 release CLI: a grounded panel and `part` fixed at the middle of
+/// one of its edges. `want` is the part's placement: where its own x, y and z point, and its
+/// origin. It must stay there on opening and through a solve.
+fn a_part_on_an_edge_stays_where_0_69_0_saved_it(fixture: &str, part: &str, want: [[f64; 3]; 4]) {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(fixture);
     let mut s = Session::default();
     s.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
-    let want = [x, y, [0.0, 0.0, -1.0], at];
     let check = |s: &Session, when: &str| {
-        let peg = s.doc.occurrences.iter().find(|o| o.name == "Peg:1").expect("the peg");
-        for (got, want) in peg.transform.iter().zip(&want) {
+        let placed = s.doc.occurrences.iter().find(|o| o.name == part).expect("the joined part");
+        for (got, want) in placed.transform.iter().zip(&want) {
             for (got, want) in got.iter().zip(want) {
-                assert!((got - want).abs() < 1e-9, "{fixture} {when}: {:?}", peg.transform);
+                assert!((got - want).abs() < 1e-9, "{fixture} {when}: {:?}", placed.transform);
             }
         }
     };
@@ -2130,7 +2129,11 @@ fn a_part_on_an_edge_stays_where_0_69_0_saved_it(fixture: &str, x: [f64; 3], y: 
 /// peg faces it, so its own x is -X and its y is +Y.
 #[test]
 fn a_joint_on_a_cutout_edge_saved_by_0_69_0_keeps_its_part_in_place() {
-    a_part_on_an_edge_stays_where_0_69_0_saved_it("joint-cutout-edge-0.69.0.sc", [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [360.0, 150.0, 2.0]);
+    a_part_on_an_edge_stays_where_0_69_0_saved_it(
+        "joint-cutout-edge-0.69.0.sc",
+        "Peg:1",
+        [[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0], [360.0, 150.0, 2.0]],
+    );
 }
 
 /// The inner edge (y = 50, x 50 to 400) of an L: 400 x 50 along X and 50 x 250 above it. The top's
@@ -2138,5 +2141,23 @@ fn a_joint_on_a_cutout_edge_saved_by_0_69_0_keeps_its_part_in_place() {
 /// edge. The edge frame's y is +Y, so its x is +X; the peg's own x is +Y and its y is +X.
 #[test]
 fn a_joint_on_an_inner_corner_edge_saved_by_0_69_0_keeps_its_part_in_place() {
-    a_part_on_an_edge_stays_where_0_69_0_saved_it("joint-inner-corner-edge-0.69.0.sc", [0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [225.0, 50.0, 2.0]);
+    a_part_on_an_edge_stays_where_0_69_0_saved_it(
+        "joint-inner-corner-edge-0.69.0.sc",
+        "Peg:1",
+        [[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [225.0, 50.0, 2.0]],
+    );
+}
+
+/// The inner edge (y = 10, x 20 to 80) of a U: a 100 x 100 x 10 plate with 60 x 90 cut from its
+/// middle. The top's centroid is at y = (50 * 10000 - 55 * 5400) / 4600 = 44.1, across the opening
+/// from the material beside that edge. A 20 x 10 x 6 bracket, made with its corner at y = 500,
+/// stands on that edge by the middle (10, 505, 0) of its bottom: turned a quarter, its x runs along
+/// +Y and its y along -X, so its origin is at (50 + 505, 10 - 10, 10).
+#[test]
+fn a_joint_on_the_inner_edge_of_a_u_saved_by_0_69_0_keeps_its_part_in_place() {
+    a_part_on_an_edge_stays_where_0_69_0_saved_it(
+        "joint-u-inner-edge-0.69.0.sc",
+        "Bracket:1",
+        [[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [555.0, 0.0, 10.0]],
+    );
 }
