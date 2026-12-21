@@ -126,8 +126,10 @@ pub fn repair_mesh(
 /// triangles than [`repair::MOST_TRIANGLES`], with the size conversion takes after it; under that
 /// size, more work than the repair allows in one of the stages that share its work limit
 /// (splitting edges where corners meet them part way, pairing the triangles of edges that more
-/// than two share, filling holes). The repair does not say which stage stopped, so the words
-/// name all three. The repair's own words say none of this.
+/// than two share, filling holes), or, at any size, memory it could not reserve (each failed
+/// reservation also ends in `Limit`). The repair does not say which stopped it, so under that
+/// size the words name the work's three stages and the memory. The repair's own words say none
+/// of this.
 fn limit_refusal(triangles: usize) -> String {
     if triangles > repair::MOST_TRIANGLES {
         format!(
@@ -136,7 +138,7 @@ fn limit_refusal(triangles: usize) -> String {
         )
     } else {
         format!(
-            "the mesh, of {triangles} triangles, needs more repair work than the repair's limit allows: to split edges where corners meet them part way, to sort out edges that more than two triangles share, or to fill holes; fix those in the program that made the mesh before converting"
+            "the mesh, of {triangles} triangles, needs more repair work than the repair's limit allows, or more memory than the repair could get: the work is to split edges where corners meet them part way, to sort out edges that more than two triangles share, or to fill holes; fix those in the program that made the mesh, or free some memory, before converting again"
         )
     }
 }
