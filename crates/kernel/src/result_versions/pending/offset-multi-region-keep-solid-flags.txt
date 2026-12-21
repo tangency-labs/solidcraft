@@ -1,1 +1,1 @@
-offset: put_outer_shells_first reorders each bounded region's outer shell to list head without overwriting step 7's region void flags, so booleans with multi-region solid operands keep inner solid regions instead of flipping them to voids (#33520)
+offset: shell, thicken, and offset booleans preserve step 7 region void flags in put_outer_shells_first (#33520)
