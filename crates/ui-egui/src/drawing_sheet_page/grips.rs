@@ -1,6 +1,7 @@
 //! Grips on a drawing sheet (#32740): the handles of what is selected alone, written once for every
 //! kind that has them: a section's cutting line ([`cut_line`]), a detail's region ([`detail_region`])
-//! and a placed symbol's turn and scale ([`symbol_grips`]). A
+//! a placed symbol's turn and scale ([`symbol_grips`]), and a
+//! centre mark's or centre line's ends ([`centre_ends`]). A
 //! kind says where its handles are on paper, how a drag of each reshapes it, and what its release
 //! sends or why the drawing would refuse it ([`GripSet`]). This module takes the press, follows the
 //! pointer with nothing sent, previews the shape (in the error colour, with the rule's words, while
@@ -14,11 +15,11 @@ use serde_json::Value;
 use solidcraft_engine::{
     Sel,
     doc::drawing::Drawing,
-    drawing_scene::{CutState, SheetObject},
+    drawing_scene::{CentreState, CutState, SheetObject},
 };
 use solidcraft_theme::Tokens;
 
-use super::{OnScreen, cut_line, detail_region, symbol_grips};
+use super::{OnScreen, centre_ends, cut_line, detail_region, symbol_grips};
 use crate::{SolveApp, drawing_workspace::kinds};
 
 /// How near the pointer must be to a handle to take it (screen points).
@@ -47,7 +48,7 @@ pub(super) struct Handle<G> {
 pub(super) trait GripSet: Clone + PartialEq {
     type Grip: Copy + PartialEq + std::fmt::Debug;
     /// The command a release runs, and whose name a refusal's words carry.
-    const COMMAND: &'static str;
+    fn command(&self) -> &'static str;
     /// The record it is: what must stay selected alone while it is dragged.
     fn object(&self) -> u64;
     fn handles(&self, at: OnScreen) -> Vec<Handle<Self::Grip>>;
@@ -85,6 +86,7 @@ pub(super) enum Live {
     Cut(Drag<cut_line::Cut>),
     Region(Drag<detail_region::Region>),
     Symbol(Drag<symbol_grips::Placed>),
+    Centre(Drag<centre_ends::Ends>),
 }
 
 impl Live {
@@ -94,6 +96,7 @@ impl Live {
             Self::Cut(drag) => drag.revision = revision,
             Self::Region(drag) => drag.revision = revision,
             Self::Symbol(drag) => drag.revision = revision,
+            Self::Centre(drag) => drag.revision = revision,
         }
     }
 }
@@ -104,15 +107,17 @@ enum Shown {
     Cut(cut_line::Cut),
     Region(detail_region::Region),
     Symbol(symbol_grips::Placed),
+    Centre(centre_ends::Ends),
 }
 
 /// What of the sheet the grips read: the drawing, what the sheet draws (its objects, its sections'
-/// cutting lines) and the views drawn out of date.
+/// cutting lines, its centre marks' and lines' ends) and the views drawn out of date.
 #[derive(Clone, Copy)]
 pub(super) struct Sheet<'a> {
     pub drawing: &'a Drawing,
     pub objects: &'a [SheetObject],
     pub cuts: &'a [CutState],
+    pub centres: &'a [CentreState],
     pub stale: &'a [u64],
 }
 
@@ -126,6 +131,7 @@ fn shown(app: &SolveApp, sheet: Sheet) -> Option<Shown> {
         kinds::Grips::CuttingLine => cut_line::Cut::of(sheet, *object).map(Shown::Cut),
         kinds::Grips::DetailRegion => detail_region::Region::of(sheet, *object).map(Shown::Region),
         kinds::Grips::PlacedSymbol => symbol_grips::Placed::of(sheet, *object).map(Shown::Symbol),
+        kinds::Grips::CentreEnds => centre_ends::Ends::of(sheet, *object).map(Shown::Centre),
     }
 }
 
@@ -160,6 +166,7 @@ fn taken(app: &SolveApp, response: &egui::Response, at: OnScreen, sheet: Sheet, 
         Some(Shown::Cut(set)) => take(app, set, at, screen, press, placed_under).map(Live::Cut),
         Some(Shown::Region(set)) => take(app, set, at, screen, press, placed_under).map(Live::Region),
         Some(Shown::Symbol(set)) => take(app, set, at, screen, press, placed_under).map(Live::Symbol),
+        Some(Shown::Centre(set)) => take(app, set, at, screen, press, placed_under).map(Live::Centre),
         None => None,
     };
     if let Some(live) = selected {
@@ -198,6 +205,7 @@ pub(super) fn follow(app: &mut SolveApp, ui: &egui::Ui, response: &egui::Respons
         Live::Cut(drag) => follow_set(app, ui, response, at, drag).map(Live::Cut),
         Live::Region(drag) => follow_set(app, ui, response, at, drag).map(Live::Region),
         Live::Symbol(drag) => follow_set(app, ui, response, at, drag).map(Live::Symbol),
+        Live::Centre(drag) => follow_set(app, ui, response, at, drag).map(Live::Centre),
     }
 }
 
@@ -217,11 +225,11 @@ fn follow_set<S: GripSet>(app: &mut SolveApp, ui: &egui::Ui, response: &egui::Re
     if drag.live != drag.from {
         match drag.live.release() {
             Ok(params) => {
-                if let Err(error) = app.run(S::COMMAND, params) {
+                if let Err(error) = app.run(drag.live.command(), params) {
                     app.set_status(error, true);
                 }
             }
-            Err(why) => app.set_status(crate::friendly_error(S::COMMAND, &why), true),
+            Err(why) => app.set_status(crate::friendly_error(drag.live.command(), &why), true),
         }
     }
     None
@@ -235,9 +243,11 @@ pub(super) fn paint(app: &SolveApp, ui: &egui::Ui, painter: &egui::Painter, at: 
         (Shown::Cut(set), Some(Live::Cut(drag))) => paint_set(ui, painter, at, &set, Some(drag), hover),
         (Shown::Region(set), Some(Live::Region(drag))) => paint_set(ui, painter, at, &set, Some(drag), hover),
         (Shown::Symbol(set), Some(Live::Symbol(drag))) => paint_set(ui, painter, at, &set, Some(drag), hover),
+        (Shown::Centre(set), Some(Live::Centre(drag))) => paint_set(ui, painter, at, &set, Some(drag), hover),
         (Shown::Cut(set), _) => paint_set(ui, painter, at, &set, None, hover),
         (Shown::Region(set), _) => paint_set(ui, painter, at, &set, None, hover),
         (Shown::Symbol(set), _) => paint_set(ui, painter, at, &set, None, hover),
+        (Shown::Centre(set), _) => paint_set(ui, painter, at, &set, None, hover),
     }
 }
 

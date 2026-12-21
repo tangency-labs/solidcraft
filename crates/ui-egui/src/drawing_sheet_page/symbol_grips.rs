@@ -75,7 +75,10 @@ impl Placed {
 
 impl GripSet for Placed {
     type Grip = Grip;
-    const COMMAND: &'static str = "drawing.symbol.placed.edit";
+
+    fn command(&self) -> &'static str {
+        "drawing.symbol.placed.edit"
+    }
 
     fn object(&self) -> u64 {
         self.id

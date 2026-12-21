@@ -108,7 +108,10 @@ impl Cut {
 
 impl GripSet for Cut {
     type Grip = Grip;
-    const COMMAND: &'static str = "drawing.view.edit";
+
+    fn command(&self) -> &'static str {
+        "drawing.view.edit"
+    }
 
     fn object(&self) -> u64 {
         self.drawn.view

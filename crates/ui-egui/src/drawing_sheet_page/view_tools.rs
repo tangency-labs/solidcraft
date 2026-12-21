@@ -22,10 +22,8 @@ use crate::{SolveApp, drawing_workspace};
 pub(super) struct State {
     drag: Option<Drag>,
     /// A grip of the record selected alone being dragged ([`grips`]): a section's cutting line, a
-    /// detail's region, a balloon's arrow tip.
+    /// detail's region, a placed symbol, a centre mark's or line's end.
     grip: Option<grips::Live>,
-    /// An end of the selected centre mark or centre line being dragged along its line.
-    centre: Option<super::centre_ends::Drag>,
     /// The box round a dimension's text on paper, as of a revision: looked up once while the
     /// pointer stays over that dimension with the Dimension tool in hand ([`over_text`]).
     text_box: Option<(u64, u64, Vec<Aabb2>)>,
@@ -135,9 +133,7 @@ pub(super) fn owns_drag(
         && !drawing_workspace::placing_parts_list(app)
         && ((!tool && app.drawing_workspace.page.view_tools.drag.is_some())
             || (!tool && app.drawing_workspace.page.view_tools.grip.is_some())
-            || (!tool && grips::owns(app, response, at, Sheet { drawing, objects, cuts, stale }))
-            || (!tool && app.drawing_workspace.page.view_tools.centre.is_some())
-            || (!tool && super::centre_ends::owns(app, response, at, drawing, centres, stale))
+            || (!tool && grips::owns(app, response, at, Sheet { drawing, objects, cuts, centres, stale }))
             || dragging_dimension()
             || (response.dragged_by(PointerButton::Primary)
                 && ((!tool
@@ -412,7 +408,7 @@ pub(super) struct Canvas<'a> {
 
 impl Canvas<'_> {
     fn sheet(&self) -> Sheet<'_> {
-        Sheet { drawing: self.drawing, objects: self.objects, cuts: self.cuts, stale: self.stale }
+        Sheet { drawing: self.drawing, objects: self.objects, cuts: self.cuts, centres: self.centres, stale: self.stale }
     }
 
     /// When `object` is a table, snap the drag just begun from it onto the drawing border's inside,
@@ -435,7 +431,6 @@ impl Canvas<'_> {
         if !self.interactive {
             app.drawing_workspace.page.view_tools.drag = None;
             app.drawing_workspace.page.view_tools.grip = None;
-            app.drawing_workspace.page.view_tools.centre = None;
             return;
         }
         let mut state = std::mem::take(&mut app.drawing_workspace.page.view_tools);
@@ -448,7 +443,6 @@ impl Canvas<'_> {
         if navigating {
             state.drag = None;
             state.grip = None;
-            state.centre = None;
             if dragging_dimension() {
                 crate::dim_view::drag_end();
             }
@@ -458,21 +452,14 @@ impl Canvas<'_> {
         if placing && !tool {
             state.drag = None;
             state.grip = None;
-            state.centre = None;
-        } else if !navigating
-            && !tool
-            && self.response.drag_started_by(PointerButton::Primary)
-            && let Some(end) = super::centre_ends::start(app, self.response, self.at, self.drawing, self.centres, self.stale)
-        {
-            // A drag on a grip of the selected centre mark or line sets how far that end runs.
-            state.centre = Some(end);
         } else if !navigating
             && !tool
             && self.response.drag_started_by(PointerButton::Primary)
             && let Some(live) = grips::start(app, self.response, self.at, self.sheet(), placed_under)
         {
             // A grip of what is selected alone (a section's cutting line, a detail's region, a
-            // placed symbol), or a section's cutting line, before what lies under it.
+            // placed symbol, a centre mark's or line's end), or a section's cutting line, before what
+            // lies under it.
             state.grip = Some(live);
         } else if !navigating
             && !tool
@@ -546,13 +533,9 @@ impl Canvas<'_> {
         if let Some(live) = state.grip.take() {
             state.grip = grips::follow(app, ui, self.response, self.at, live);
         }
-        if let Some(end) = state.centre.take() {
-            state.centre = super::centre_ends::drag(app, ui, self.response, self.at, end);
-        }
         if !tool {
             let hover = self.response.hover_pos().filter(|point| !crate::shell::covered(app, *point));
             grips::paint(app, ui, self.painter, self.at, self.sheet(), state.grip.as_ref(), hover);
-            super::centre_ends::paint(app, ui, self.painter, self.at, self.drawing, self.centres, self.stale, state.centre.as_ref(), hover);
         }
         if dragging_dimension() {
             if crate::dim_view::preview().is_some() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
