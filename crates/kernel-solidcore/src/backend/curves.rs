@@ -272,6 +272,10 @@ impl Curves for Solidcore {
         fit_projection::fit_point_spline_beziers_with_parameters(points, handle_tips, degree, continuity, parameters).map_err(refused)
     }
 
+    fn fit_point_spline_endpoint_derivatives(&self, point: Vec2, handle_tips: &[Vec2], at_final_point: bool) -> Result<Vec<Vec2>, CurveRefused> {
+        fit_projection::fit_point_spline_endpoint_derivatives(point, handle_tips, at_final_point).map_err(refused)
+    }
+
     fn fit_spline_span_hits(&self, query: FitSplineSpanQuery<'_>) -> Result<Option<Box<dyn FitSplineSpanHits>>, CurveRefused> {
         fit_projection::fit_spline_span_hits(
             query.points,
@@ -367,6 +371,10 @@ impl Curves for Solidcore {
 
     fn osculating_circle_from_derivatives(&self, point: Vec2, tangent: Vec2, acceleration: Vec2) -> Option<(Vec2, f64)> {
         fit_projection::osculating_circle_from_derivatives(point, tangent, acceleration)
+    }
+
+    fn curvature_from_derivatives(&self, tangent: Vec2, acceleration: Vec2) -> Option<Vec2> {
+        fit_projection::curvature_from_derivatives(tangent, acceleration)
     }
 
     fn osculating_circle_acceleration(&self, fit: Vec2, pointer: Vec2, tangent: Vec2, current_acceleration: Vec2) -> Option<Vec2> {

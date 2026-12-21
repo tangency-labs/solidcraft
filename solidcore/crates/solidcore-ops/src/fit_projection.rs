@@ -109,6 +109,21 @@ pub fn fit_point_spline_beziers_with_parameters(
     .map_err(status)
 }
 
+/// Derivatives encoded by one fit-point spline endpoint's derivative-handle tips.
+pub fn fit_point_spline_endpoint_derivatives(
+    point: Vec2,
+    handle_tips: &[Vec2],
+    at_final_point: bool,
+) -> Result<Vec<Vec2>> {
+    fit_kernel::endpoint_derivatives_from_handle_tips(
+        vec2(point),
+        &handle_tips.iter().copied().map(vec2).collect::<Vec<_>>(),
+        at_final_point,
+    )
+    .map(|derivatives| derivatives.into_iter().map(record_vec2).collect())
+    .map_err(status)
+}
+
 /// Natural derivative-handle tips for an odd-degree unit-interval fit.
 pub fn default_fit_point_spline_handle_tips(
     fit_points: &[Vec2],
@@ -281,6 +296,11 @@ pub fn osculating_circle_from_derivatives(
 ) -> Option<(Vec2, f64)> {
     fit_kernel::osculating_circle_from_derivatives(vec2(point), vec2(tangent), vec2(acceleration))
         .map(|(center, radius)| (record_vec2(center), radius))
+}
+
+/// The curvature vector towards the centre of curvature from first and second derivatives.
+pub fn curvature_from_derivatives(tangent: Vec2, acceleration: Vec2) -> Option<Vec2> {
+    fit_kernel::curvature_from_derivatives(vec2(tangent), vec2(acceleration)).map(record_vec2)
 }
 
 /// Acceleration at `fit` for the osculating circle through `pointer`.

@@ -295,6 +295,8 @@ pub trait Curves: Backend {
         continuity: usize,
         parameters: &[f64],
     ) -> Result<(Vec<Vec<Vec2>>, Vec<Vec<Vec2>>), CurveRefused>;
+    /// Derivatives encoded by one fit-point spline endpoint's derivative-handle tips.
+    fn fit_point_spline_endpoint_derivatives(&self, point: Vec2, handle_tips: &[Vec2], at_final_point: bool) -> Result<Vec<Vec2>, CurveRefused>;
     /// Prepare an incremental interval search. A singular or non-isolated case may be unresolved.
     fn fit_spline_span_hits(&self, query: FitSplineSpanQuery<'_>) -> Result<Option<Box<dyn FitSplineSpanHits>>, CurveRefused>;
     /// Natural derivative-handle tips for an odd-degree fit-point spline.
@@ -344,6 +346,8 @@ pub trait Curves: Backend {
     fn fit_point_drag_delta(&self, handle: Vec2, pointer_start: Vec2, pointer_now: Vec2, scale: Vec2) -> Option<Vec2>;
     /// The centre and radius of the osculating circle from a point and its first two derivatives.
     fn osculating_circle_from_derivatives(&self, point: Vec2, tangent: Vec2, acceleration: Vec2) -> Option<(Vec2, f64)>;
+    /// The curvature vector towards the centre of curvature from first and second derivatives.
+    fn curvature_from_derivatives(&self, tangent: Vec2, acceleration: Vec2) -> Option<Vec2>;
     /// Acceleration at `fit` for the osculating circle through `pointer`, keeping its tangential
     /// component from `current_acceleration`.
     fn osculating_circle_acceleration(&self, fit: Vec2, pointer: Vec2, tangent: Vec2, current_acceleration: Vec2) -> Option<Vec2>;

@@ -784,6 +784,19 @@ impl State<'_> {
         let (cb, rb) = self.round(b);
         ca.dist(cb) + ra + rb
     }
+    fn fit_point_spline_endpoint_derivatives(&self, c: usize, p: usize) -> Option<Vec<Vec2>> {
+        let CurveKind::Spline { pts, control: false, handles, .. } = &self.sk.curves.get(c)?.kind else { return None };
+        let index = pts.iter().position(|point| *point == p)?;
+        let row = handles.get(index)?;
+        let tips: Vec<Vec2> = row.iter().map(|tip| self.p(*tip)).collect();
+        let at_final_point = index + 1 == pts.len() && index > 0;
+        solidcraft_kernel::curves::fit_point_spline_endpoint_derivatives(self.p(p), &tips, at_final_point).ok()
+    }
+    fn exact_spline_endpoint_derivatives(&self, c: usize, at_end: bool, order: usize) -> Option<Vec<Vec2>> {
+        let pieces = self.segs(c);
+        let piece = if at_end { pieces.last()? } else { pieces.first()? };
+        piece.derivatives(if at_end { 1.0 } else { 0.0 }, order)
+    }
     /// Curvature vector of a curve at its point `p` (towards the centre of curvature).
     fn curvature_at(&self, c: usize, p: usize) -> Vec2 {
         let Some(kind) = self.sk.curves.get(c).map(|c| &c.kind) else { return Vec2::ZERO };
@@ -793,20 +806,18 @@ impl State<'_> {
                 let (cc, r) = self.round(c);
                 (cc - self.p(p)) / (r * r).max(1e-24)
             }
-            CurveKind::Spline { pts, control, degree, periodic, nurbs, handles, .. } => {
-                let q = self.spline_points(pts, *periodic && !*control);
+            CurveKind::Spline { pts, control, degree, periodic, nurbs, .. } => {
                 let at_end = pts.last() == Some(&p) && pts.first() != Some(&p);
-                let differentiability = self.sk.curves.get(c).map_or(0, |curve| curve.spline_differentiability());
-                if !*control && (*degree > 3 || differentiability > 1 || self.sk.curves.get(c).is_some_and(|curve| curve.fit_parameters.is_some())) {
-                    let pieces = self.segs(c);
-                    let seg = if at_end { pieces.last() } else { pieces.first() };
-                    seg.map_or(Vec2::ZERO, |seg| crate::curves::end_curvature(&|t| seg.point_at(t), at_end))
-                } else if *control {
-                    crate::curves::end_curvature(&|t| crate::curves::spline_point_mode(&q, *control, *degree, *periodic, nurbs.as_ref(), t), at_end)
-                } else {
-                    let handles: Vec<Vec2> = handles.iter().filter_map(|row| row.first()).map(|point| self.p(*point)).collect();
-                    crate::curves::end_curvature(&|t| crate::curves::spline_point_with_handles(&q, &handles, *periodic, t), at_end)
+                if !*control {
+                    let handles = self.fit_point_spline_endpoint_derivatives(c, p).unwrap_or_default();
+                    let exact = (handles.get(1).is_none()).then(|| self.exact_spline_endpoint_derivatives(c, at_end, 2)).flatten();
+                    let tangent = handles.first().copied().or_else(|| exact.as_ref()?.first().copied());
+                    let acceleration = handles.get(1).copied().or_else(|| exact.as_ref()?.get(1).copied());
+                    let (Some(tangent), Some(acceleration)) = (tangent, acceleration) else { return Vec2::ZERO };
+                    return solidcraft_kernel::curves::curvature_from_derivatives(tangent, acceleration).unwrap_or(Vec2::ZERO);
                 }
+                let q = self.spline_points(pts, false);
+                crate::curves::end_curvature(&|t| crate::curves::spline_point_mode(&q, *control, *degree, *periodic, nurbs.as_ref(), t), at_end)
             }
             CurveKind::Conic { a, b, apex, rho } => {
                 let (pa, pb, px) = (self.p(*a), self.p(*b), self.p(*apex));
@@ -853,19 +864,18 @@ impl State<'_> {
                 self.direction_nearest(c, self.p(p))?.normalized()
             }
             CurveKind::Ellipse { .. } => self.direction_nearest(c, self.p(p))?.normalized(),
-            CurveKind::Spline { pts, control, degree, periodic, handles, .. } => {
-                let q = self.spline_points(pts, *periodic && !*control);
-                let differentiability = self.sk.curves.get(c).map_or(0, |curve| curve.spline_differentiability());
-                if !*control && (*degree > 3 || differentiability > 1 || self.sk.curves.get(c).is_some_and(|curve| curve.fit_parameters.is_some())) {
-                    let pieces = self.segs(c);
-                    let at_end = pts.last() == Some(&p) && pts.first() != Some(&p);
-                    let seg = if at_end { pieces.last()? } else { pieces.first()? };
+            CurveKind::Spline { pts, control, periodic, .. } => {
+                let at_end = pts.last() == Some(&p) && pts.first() != Some(&p);
+                if !*control {
+                    if let Some(tangent) = self.fit_point_spline_endpoint_derivatives(c, p).and_then(|derivatives| derivatives.first().copied()) {
+                        return kernel_unit_direction(tangent);
+                    }
+                    let segs = self.segs(c);
+                    let seg = if at_end { segs.last()? } else { segs.first()? };
                     kernel_unit_direction(if at_end { seg.end_tangent() } else { seg.start_tangent() })
-                } else if *control {
-                    crate::curves::spline_end_tangent_mode(&q, *control, *periodic, pts.last() == Some(&p) && pts.first() != Some(&p))
                 } else {
-                    let handles: Vec<Vec2> = handles.iter().filter_map(|row| row.first()).map(|point| self.p(*point)).collect();
-                    crate::curves::spline_end_tangent_with_handles(&q, &handles, *periodic, pts.last() == Some(&p) && pts.first() != Some(&p))
+                    let q = self.spline_points(pts, false);
+                    crate::curves::spline_end_tangent_mode(&q, *control, *periodic, pts.last() == Some(&p) && pts.first() != Some(&p))
                 }
             }
             CurveKind::Conic { a, b, apex, .. } => {
@@ -6953,5 +6963,44 @@ mod lm_buffer_tests {
         let (saved, whole) = lm_trial_copies::take();
         assert!(saved >= 300 * 6, "every corner went to LM: saved {saved}");
         assert!(saved * 100 <= whole, "saved {saved}, whole sketch {whole}");
+    }
+}
+
+#[cfg(test)]
+mod spline_endpoint_derivative_tests {
+    use super::*;
+
+    #[test]
+    fn endpoint_direction_and_curvature_follow_derivative_handles() {
+        let mut sketch = Sketch::new();
+        let start = sketch.add_point(Vec2::new(1e8, 1e8), None).unwrap();
+        let end = sketch.add_point(Vec2::new(1e8 + 1.0, 1e8), None).unwrap();
+        let curve = sketch
+            .add_curve(
+                CurveKind::Spline { pts: vec![start, end], control: false, degree: 5, periodic: false, nurbs: None, handles: Vec::new() },
+                None,
+            )
+            .unwrap();
+        sketch.add_spline_handles(curve).unwrap();
+        sketch.curves[curve].fit_parameters = Some(vec![0.0, 1e-4]);
+        let (tangent_tip, acceleration_tip) = match &sketch.curves[curve].kind {
+            CurveKind::Spline { handles, .. } => (handles[0][0], handles[0][1]),
+            _ => unreachable!(),
+        };
+        sketch.points[tangent_tip].pos = sketch.points[start].pos + Vec2::X;
+        sketch.points[acceleration_tip].pos = sketch.points[start].pos + Vec2::Y;
+
+        let layout = layout(&sketch, &Hold::default());
+        let x = initial_x(&sketch, &layout);
+        let state = State { sk: &sketch, lay: &layout, x: &x };
+        let tangent = state.tangent_at(curve, start).unwrap();
+        let curvature = state.curvature_at(curve, start);
+
+        assert!((tangent - Vec2::X).length() < 1e-14);
+        assert!((curvature - Vec2::Y).length() < 1e-14);
+
+        let rendered = sketch.exact_segs(curve).unwrap()[0].derivatives(0.0, 2).unwrap();
+        let rendered_curvature = solidcraft_kernel::curves::curvature_from_derivatives(rendered[0], rendered[1]).unwrap();
+        assert!(rendered_curvature.length() < 1e-10, "fixture should lose the tiny normal control offset: {rendered_curvature:?}");
     }
 }

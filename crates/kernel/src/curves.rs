@@ -404,6 +404,16 @@ pub fn fit_point_spline_beziers_with_parameters(
     }
 }
 
+/// Derivatives encoded by one fit-point spline endpoint's derivative-handle tips.
+pub fn fit_point_spline_endpoint_derivatives(point: Vec2, handle_tips: &[Vec2], at_final_point: bool) -> Result<Vec<Vec2>, CurveRefused> {
+    match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.fit_point_spline_endpoint_derivatives(point, handle_tips, at_final_point),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
+    }
+}
+
 pub fn default_fit_point_spline_handle_tips(points: &[Vec2], degree: usize) -> Result<Vec<Vec<Vec2>>, CurveRefused> {
     match which(OpKind::Curves) {
         #[cfg(feature = "solidcore")]
@@ -584,6 +594,16 @@ pub fn osculating_circle_from_derivatives(point: Vec2, tangent: Vec2, accelerati
     match which(OpKind::Curves) {
         #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.osculating_circle_from_derivatives(point, tangent, acceleration),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
+    }
+}
+
+/// The curvature vector towards the centre of curvature from first and second derivatives.
+pub fn curvature_from_derivatives(tangent: Vec2, acceleration: Vec2) -> Option<Vec2> {
+    match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.curvature_from_derivatives(tangent, acceleration),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => None,
     }

@@ -10,6 +10,8 @@ use crate::{Result, SolidError};
 #[path = "fit_spline_hits.rs"]
 mod hits;
 pub use hits::{SpanHitProgress, SpanHitSearch};
+mod endpoint;
+pub use endpoint::{curvature_from_derivatives, endpoint_derivatives_from_handle_tips};
 
 const OP: &str = "curve::fit_point_spline";
 const MAX_FIT_POINTS: usize = 16_384;
