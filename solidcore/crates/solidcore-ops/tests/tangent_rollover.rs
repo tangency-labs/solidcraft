@@ -5597,8 +5597,8 @@ fn the_dip_fill_oracle_is_the_square_corner_s_closed_form() {
 /// sections, the rail on the wall in two (each end face to T1 or T2), the rail on the floor in
 /// three, the arch's edge in three (split at T1 and T2) and the two sections: 18 - 28 + 12 = 2.
 ///
-/// The two pieces on the wall carry their definition, a procedural blend; the piece on the
-/// edge's pipe is kept as its net, as a round rolled on an edge all along is.
+/// The two pieces on the wall carry their procedural definitions. The middle piece contains
+/// the arc midpoints of the balls touching the floor and the arch's edge at three stations.
 ///
 /// Valid at every level, one solid, the volume the L's plus [`dip_fill`] within the fit's bound
 /// (the solver's 1e-5 over the round's face of about 20 x 14). At R9 and at R8.5 (rail 10.5
@@ -5613,6 +5613,13 @@ fn a_round_past_a_dipping_arch_partway_rolls_on_its_edge_there() {
 
 /// [`a_round_past_a_dipping_arch_partway_rolls_on_its_edge_there`] at radius `r`.
 fn dipping_arch_round(r: f64) {
+    use solidcore::intersect::point_class::PointClassType;
+    use solidcore::query::api_queries::{
+        edge_closest_point, face_bounding_box, face_classify_uv, surface_closest_point,
+    };
+    use solidcore::Vec3;
+
+    const FIT: f64 = 1e-5;
     let (z0, bump) = (12.0, -2.0);
     let b = arched_l(z0, bump);
     let before = b.volume(1e-10).unwrap();
@@ -5625,36 +5632,19 @@ fn dipping_arch_round(r: f64) {
     assert!(report.is_valid(), "{report}");
     assert_eq!(b.solid_count().unwrap(), 1);
     assert_eq!(b.counts().unwrap(), [12, 28, 18], "R{r}");
-    let (k, brep) = common::kernel_copy(&b);
-    let defined = brep
-        .face_list()
-        .iter()
-        .filter(|&&f| {
-            brep.face(f)
-                .unwrap()
-                .surface
-                .as_ref()
-                .unwrap()
-                .procedural_blend()
-                .is_some()
-        })
-        .count();
-    assert_eq!(
-        defined, 2,
-        "R{r}: the two pieces on the wall carry their definition"
-    );
+    let (k, mut brep) = common::kernel_copy(&b);
     // the arch's edge stays an edge at its middle, between the arch and the round: neither of
     // its faces is a plane. The edge there is the rail the round's piece on the edge's pipe was
     // traced to, so it lies on the arch's edge within the solver's fit (1e-5) and twice the
     // edge's own tolerance, the bound a rail rolled onto an edge is accepted on (the roll-over's
     // `rail_on_edge`), not exactly
     let (y_mid, z_mid, _, _) = arch(z0, bump, 0.5);
-    let q = solidcore::Vec3::new(2.0, y_mid, z_mid);
+    let q = Vec3::new(2.0, y_mid, z_mid);
     let (middle, gap) = brep
         .edge_list()
         .iter()
         .map(|&e| {
-            let d = solidcore::query::api_queries::edge_closest_point(&k, &brep, e, q)
+            let d = edge_closest_point(&k, &brep, e, q)
                 .unwrap()
                 .closest
                 .distance;
@@ -5664,7 +5654,7 @@ fn dipping_arch_round(r: f64) {
         .unwrap();
     let zone = solidcore::topology::edge::tolerance(&brep, middle).unwrap();
     assert!(
-        gap < 1e-5 + 2.0 * zone,
+        gap < FIT + 2.0 * zone,
         "the arch's middle is {gap} from the nearest edge (its tolerance {zone})"
     );
     let faces = solidcore::topology::edge::faces(&brep, middle, None).unwrap();
@@ -5676,10 +5666,53 @@ fn dipping_arch_round(r: f64) {
         )),
         "the arch's edge lies between the arch and the round"
     );
+    // The arch extends back to x = 0. The ridden face is on the x >= 2 side of the edge.
+    let ridden = faces
+        .into_iter()
+        .find(|&f| face_bounding_box(&k, &brep, f, true).unwrap().min().x > 1.0)
+        .expect("the round lies on the floor side of the arch's edge");
+    let defined = brep
+        .face_list()
+        .iter()
+        .filter(|&&f| {
+            f != ridden
+                && brep
+                    .face(f)
+                    .unwrap()
+                    .surface
+                    .as_ref()
+                    .unwrap()
+                    .procedural_blend()
+                    .is_some()
+        })
+        .count();
+    assert_eq!(
+        defined, 2,
+        "R{r}: the two pieces on the wall carry their definition"
+    );
+
+    let [start, end] = arch_crossings(z0, bump, 2.0 + r);
+    for fraction in [0.25, 0.5, 0.75] {
+        let s = start + fraction * (end - start);
+        let (y, z, _, _) = arch(z0, bump, s);
+        let center = Vec3::from_array(arch_ball(z0, bump, r, s));
+        // The sum of the radii to the edge and floor contacts bisects the section's arc.
+        let bisector = Vec3::new(2.0, y, z) - center - Vec3::Z * r;
+        let expected = center + bisector * (r / bisector.length());
+        let surface = brep.face(ridden).unwrap().surface.as_ref().unwrap();
+        let hit = surface_closest_point(&k, surface, expected).unwrap();
+        let gap = hit.closest.distance;
+        assert!(gap < FIT, "R{r}, s={s}: arc midpoint misses by {gap}");
+        assert_eq!(
+            face_classify_uv(&k, &mut brep, ridden, hit.uvs[0]).unwrap(),
+            PointClassType::Face,
+            "R{r}, s={s}: arc midpoint lies inside the ridden face's trims"
+        );
+    }
     let fill = dip_fill(z0, bump, r);
     let v = b.volume(1e-10).unwrap();
     assert!(
-        (v - before - fill).abs() < 20.0 * 14.0 * 1e-5,
+        (v - before - fill).abs() < 20.0 * 14.0 * FIT,
         "volume {v}, the L's {before} and the fill {fill}"
     );
 }
