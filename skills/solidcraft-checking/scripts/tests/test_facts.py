@@ -140,8 +140,8 @@ def test_a_centred_row_measured_from_the_origin_survives_reaching_zero():
     assert body["center_of_mass"][0] == pytest.approx(0, abs=1e-3)
 
 
-def test_pattern_counts_run_from_1_to_1000_and_a_range_rule_does_not_stop_0():
-    with pytest.raises(SolidCraftError, match="pattern count must be 1…1000"):
+def test_pattern_counts_run_from_1_to_10000_and_a_range_rule_does_not_stop_0():
+    with pytest.raises(SolidCraftError, match="pattern count must be 1…10000"):
         execute([
             *holes("2"),
             cmd("config.configure", params=["n"]),
