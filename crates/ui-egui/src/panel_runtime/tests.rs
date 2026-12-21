@@ -17828,14 +17828,14 @@ fn plugin_point_at_paints_with_the_control_viewport_clip() {
     let clip = egui::Rect::from_min_max(egui::pos2(100.0, 100.0), egui::pos2(200.0, 150.0));
     let output = h.ctx.clone().run_ui(Default::default(), |ui| {
         let rect = egui::Rect::from_min_max(egui::pos2(90.0, 110.0), egui::pos2(120.0, 140.0));
-        let response = ui.interact(rect, egui::Id::new("clipped_marker"), egui::Sense::hover());
+        let response = ui.interact(rect, egui::Id::unique("clipped_marker"), egui::Sense::hover());
         let painter = ui.painter().with_clip_rect(clip);
         crate::plugin_point_at::painted_response(&mut h.app, &painter, "timeline-marker", &response);
     });
     assert!(output.shapes.iter().any(|shape| shape.clip_rect == clip));
     let hidden = h.ctx.clone().run_ui(Default::default(), |ui| {
         let rect = egui::Rect::from_min_max(egui::pos2(10.0, 110.0), egui::pos2(40.0, 140.0));
-        let response = ui.interact(rect, egui::Id::new("hidden_marker"), egui::Sense::hover());
+        let response = ui.interact(rect, egui::Id::unique("hidden_marker"), egui::Sense::hover());
         let painter = ui.painter().with_clip_rect(clip);
         crate::plugin_point_at::painted_response(&mut h.app, &painter, "timeline-marker", &response);
     });

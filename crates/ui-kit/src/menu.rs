@@ -996,7 +996,7 @@ mod tests {
             let _ = ctx.run_ui(Default::default(), |ui| {
                 let out = Menu::popup(
                     ui.ctx(),
-                    egui::Id::new("guidance_clip"),
+                    egui::Id::unique("guidance_clip"),
                     crate::MenuAnchor::Point(pos2(40.0, 80.0)),
                     &[Item::action("command", "Command", "")],
                     frame == 0,

@@ -1500,7 +1500,7 @@ pub(crate) fn present(
 }
 
 fn browser_guidance_id() -> egui::Id {
-    egui::Id::new("browser_guidance_used")
+    egui::Id::unique("browser_guidance_used")
 }
 
 /// Only semantic actions consume guidance; scrolling and pointer releases do not.
