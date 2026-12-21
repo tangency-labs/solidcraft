@@ -11,11 +11,9 @@ pub fn decode<const N: usize>(text: &str) -> Result<[u8; N], String> {
         return Err(format!("expected {} lowercase hexadecimal characters", N * 2));
     }
     let mut out = [0; N];
-    for (dst, pair) in out.iter_mut().zip(text.as_bytes().chunks_exact(2)) {
-        let digit = |b: u8| if b <= b'9' { b - b'0' } else { b - b'a' + 10 };
-        if let [a, b] = pair {
-            *dst = digit(*a) * 16 + digit(*b);
-        }
+    let digit = |b: u8| if b <= b'9' { b - b'0' } else { b - b'a' + 10 };
+    for (dst, [a, b]) in out.iter_mut().zip(text.as_bytes().as_chunks::<2>().0) {
+        *dst = digit(*a) * 16 + digit(*b);
     }
     Ok(out)
 }
