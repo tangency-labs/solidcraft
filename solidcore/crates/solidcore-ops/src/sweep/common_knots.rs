@@ -4,7 +4,8 @@
 //! union of the sections' knots finds nothing left to add. Ops gathers the columns, converts and
 //! falls back; the maths and the bound are the kernel's. Whatever is built on the rows so put
 //! ([`with_common_knots`]) is built again on the rows as given when it fails for any reason but
-//! a stop, so nothing that built before is refused.
+//! the job's own stop ([`job_stopped`]), so nothing that built before is refused: the rows as
+//! given are main's, and what is built on them is main's result.
 //!
 //! The bound is the kernel's approximation tolerance ([`context_approx_tol_3d`]), half its zone
 //! tolerance: every row lies within it of the face, since the skin interpolates the rows'
@@ -13,7 +14,7 @@
 //! within the zone tolerance of each other, which every kernel comparison takes as one.
 
 use solidcore::geom::tol::{context_approx_tol_3d, SmallTopoType};
-use solidcore::kernel::Kernel;
+use solidcore::kernel::{CancelToken, Kernel};
 use solidcore::nurbs::crv_basic::Curve as NurbCurve;
 use solidcore::nurbs::crv_common_knots::common_knots_within;
 use solidcore::nurbs::math::{CPoint, NOW};
@@ -26,11 +27,12 @@ const OP: &str = "solidcore_ops::sweep::common_knots";
 
 /// `attempt` on the curves of `rows` (section by section, flattened) with each column put on
 /// common knots ([`on_common_knots`]); where that changed a column and the attempt fails for
-/// any reason but a stop (cancellation, fuel), `attempt` again on `rows` as given: the loft as it
-/// was built before. Without a column changed, the one attempt on `rows` as given.
+/// any reason but the job's own stop ([`job_stopped`]), `attempt` again on `rows` as given: the
+/// loft as it was built before, with main's answer, a refusal included. Without a column
+/// changed, the one attempt on `rows` as given.
 ///
 /// # Errors
-/// The attempt's, and the kernel's stops.
+/// The attempt's on the rows as given, and the job's stops.
 pub(super) fn with_common_knots<T>(
     k: &mut Kernel,
     rows: &[Vec<Curve>],
@@ -41,31 +43,45 @@ pub(super) fn with_common_knots<T>(
     if on_common_knots(k, &mut common)? {
         match attempt(k, &flat(&common)) {
             Ok(Ok(made)) => return Ok(Ok(made)),
-            Ok(Err(e @ (Error::Cancelled | Error::OutOfFuel { .. }))) => return Ok(Err(e)),
-            // (the kernel's other stops come back as kernel errors: [`refused`])
-            Err(e) if e.is_unported_or_cancelled() => return Err(e),
-            // (any other failure: the rows as given, below)
+            Ok(Err(e))
+                if job_stopped(
+                    k,
+                    matches!(e, Error::Cancelled),
+                    matches!(e, Error::OutOfFuel { .. }),
+                ) =>
+            {
+                return Ok(Err(e))
+            }
+            Err(e)
+                if job_stopped(
+                    k,
+                    matches!(e, SolidError::Cancelled { .. }),
+                    e.is_out_of_fuel(),
+                ) =>
+            {
+                return Err(e)
+            }
+            // (any other failure, unported work, trims unavailable, a certificate or a work
+            // limit given up included: the rows as given, below)
             Ok(Err(_)) | Err(_) => {}
         }
     }
     attempt(k, &flat(rows))
 }
 
-/// A kernel failure of an attempt ([`with_common_knots`]): the kernel's stops
-/// ([`SolidError::is_unported_or_cancelled`]: cancellation, fuel, unported work, a certificate
-/// or a work limit given up) as they are, so that they are passed on rather than tried again on
-/// the rows as given, and any other failure as `typed` types it.
-///
-/// # Errors
-/// The stop.
-pub(super) fn refused<T>(
-    e: SolidError,
-    typed: impl FnOnce(SolidError) -> Error,
-) -> solidcore::Result<Out<T>> {
-    if e.is_unported_or_cancelled() {
-        return Err(e);
-    }
-    Ok(Err(typed(e)))
+/// Whether an error, `cancelled` or `out_of_fuel`, is the job's own stop, which no retry may
+/// answer: a cancellation, or fuel run out when the fuel spent is the call's own budget, the
+/// tank on the kernel's token ([`Kernel::cancel`]: the session's for this call, joined with the
+/// application's), shared by the reduction and both attempts. Fuel a routine gives itself (an
+/// optional proof's allowance) running out leaves that tank with fuel, so the rows as given
+/// are tried.
+fn job_stopped(k: &Kernel, cancelled: bool, out_of_fuel: bool) -> bool {
+    cancelled
+        || (out_of_fuel
+            && k.cancel
+                .as_ref()
+                .and_then(CancelToken::out_of_fuel)
+                .is_some())
 }
 
 /// Whether the parse ([`super::parse`]) takes as many curves as `rows` hold, and their reals:
@@ -80,12 +96,15 @@ fn within_parse_budget(rows: &[Vec<Curve>], curves: usize, reals: usize) -> bool
 /// the column lets go of within the approximation tolerance. A column with an arc or a rational
 /// curve, a column where nothing goes or nothing is proved, and a column the kernel fails on
 /// keep their curves as given: the exact union the skin makes of them, as before, and so does a
-/// column whose result has more points than a curve may (its union did). Rows the parse would
-/// refuse for their size, and a curve it would refuse, are left to it. Cancellation (polled
-/// before each column) and the other stops are passed on. Whether a column changed.
+/// column whose result has more points than a curve may (its union did). The reduction takes no
+/// kernel, so every error of it is the column's own (unported work, a certificate or a work
+/// limit given up included), and the column keeps its curves. Rows the parse would refuse for
+/// their size, and a curve it would refuse, are left to it. The job's own stop (cancellation
+/// or its fuel, polled before each column on the kernel's token) is passed on. Whether a
+/// column changed.
 ///
 /// # Errors
-/// The kernel's stops ([`solidcore::SolidError::is_unported_or_cancelled`]).
+/// The job's stops ([`Kernel::check_cancelled`]).
 fn on_common_knots(k: &Kernel, rows: &mut [Vec<Curve>]) -> solidcore::Result<bool> {
     // (a list the parse refuses is left to it, before any work on it)
     if !within_parse_budget(rows, MAX_CURVES, FLAT_MAX_LEN) {
@@ -112,7 +131,7 @@ fn on_common_knots(k: &Kernel, rows: &mut [Vec<Curve>]) -> solidcore::Result<boo
             {
                 made
             }
-            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            // (any error of the column's reduction: the column as given)
             Ok(Some(_) | None) | Err(_) => continue,
         };
         for (row, c) in rows.iter_mut().zip(&made.curves) {
@@ -153,7 +172,6 @@ fn nurb_of(c: &Curve) -> Option<NurbCurve> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcore::{CancelToken, Kernel};
 
     /// One cubic over `[0, 1]` (the Bézier of `bezier`) with each of `cuts` inserted once: the
     /// same polynomial, one point more for each cut.
@@ -205,39 +223,73 @@ mod tests {
         }
     }
 
-    /// A kernel stop that is not a cancellation or fuel (`CodeRabbit` on #35144: unported work, a
-    /// certificate given up, a work limit) comes back from an attempt as the kernel's error
-    /// ([`refused`]), and [`with_common_knots`] passes it on with no second attempt on the rows
-    /// as given; any other failure is typed and tried again on them once.
+    /// Only the job's own stop is passed on (bherbruck's review of #35144, rev-93): a
+    /// cancellation, typed or the kernel's, and fuel out when the tank spent is the kernel's
+    /// token's (one with 1 unit: the poll before the one column spends it, the attempt's poll
+    /// finds it empty), each after one attempt. Every other failure of the attempt on the
+    /// common-knot rows is tried again once on the rows as given, whose answer is the answer:
+    /// a typed refusal, and the kernel's errors that its status-ignoring fallbacks may not
+    /// swallow (unported work, a curve drop's work limit given up) but that here only lead back
+    /// to main's rows, and fuel out with the kernel's token holding none (an allowance of the
+    /// routine's own).
     #[test]
-    fn a_kernel_stop_is_passed_on_and_not_tried_again() {
-        let mut k = Kernel::default();
-        assert!(matches!(
-            refused::<()>(unported(), |_| Error::Argument),
-            Err(SolidError::Unported { .. })
-        ));
-        assert!(matches!(
-            refused::<()>(SolidError::invalid_input("t", "t"), |_| Error::Argument),
-            Ok(Err(Error::Argument))
-        ));
+    fn only_the_jobs_own_stop_is_passed_on_and_any_other_failure_tried_again() {
         let rows = cut_apart();
-        let mut calls = 0;
-        let r = with_common_knots(&mut k, &rows, |_, _| -> solidcore::Result<Out<()>> {
-            calls += 1;
-            refused(unported(), |_| Error::Argument)
-        });
-        assert!(matches!(r, Err(SolidError::Unported { .. })));
-        assert_eq!(calls, 1);
+        let drop_limit = SolidError::NotConverged {
+            operation: solidcore::error::OP_DROP_SHORT_SPANS,
+            iterations: 0,
+        };
+        let own_fuel = SolidError::OutOfFuel {
+            operation: "t",
+            spent: 2,
+            limit: 1,
+        };
+        assert!(unported().is_unported_or_cancelled() && drop_limit.is_unported_or_cancelled());
+        for e in [unported(), drop_limit, own_fuel] {
+            let mut k = Kernel::default();
+            let mut given = Vec::new();
+            let r = with_common_knots(&mut k, &rows, |_, all| -> solidcore::Result<Out<usize>> {
+                given.push(all.to_vec());
+                if given.len() == 1 {
+                    return Err(e.clone());
+                }
+                Ok(Ok(given.len()))
+            });
+            assert!(matches!(r, Ok(Ok(2))), "{e:?}: {r:?}");
+            // the common-knot rows first, then the rows as given
+            assert_ne!(given[0], given[1], "{e:?}");
+            assert_eq!(given[1], rows.concat(), "{e:?}");
+        }
+        let mut k = Kernel::default();
         let mut given = Vec::new();
         let r = with_common_knots(&mut k, &rows, |_, all| -> solidcore::Result<Out<()>> {
             given.push(all.to_vec());
-            refused(SolidError::invalid_input("t", "t"), |_| Error::Argument)
+            Ok(Err(Error::Argument))
         });
         assert!(matches!(r, Ok(Err(Error::Argument))));
-        // the common-knot rows first, then the rows as given
-        assert_eq!(given.len(), 2);
-        assert_ne!(given[0], given[1]);
-        assert_eq!(given[1], rows.concat());
+        assert_eq!((given.len(), &given[1]), (2, &rows.concat()));
+
+        let mut calls = 0;
+        let r = with_common_knots(&mut k, &rows, |_, _| -> solidcore::Result<Out<()>> {
+            calls += 1;
+            Err(SolidError::cancelled("t"))
+        });
+        assert!(matches!(r, Err(SolidError::Cancelled { .. })), "{r:?}");
+        let r = with_common_knots(&mut k, &rows, |_, _| -> solidcore::Result<Out<()>> {
+            calls += 1;
+            Ok(Err(Error::Cancelled))
+        });
+        assert!(matches!(r, Ok(Err(Error::Cancelled))), "{r:?}");
+        assert_eq!(calls, 2, "one attempt each");
+
+        k.cancel = Some(CancelToken::with_fuel(1));
+        let r = with_common_knots(&mut k, &rows, |k, _| -> solidcore::Result<Out<()>> {
+            calls += 1;
+            k.check_cancelled("t")?;
+            Ok(Ok(()))
+        });
+        assert!(matches!(r, Err(SolidError::OutOfFuel { .. })), "{r:?}");
+        assert_eq!(calls, 3, "one attempt");
     }
 
     /// A cancelled kernel stops before the first column (`CodeRabbit` on #35144): no column is

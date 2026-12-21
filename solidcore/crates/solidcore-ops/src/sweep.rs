@@ -2928,11 +2928,7 @@ fn skinned_sheet(
                     starts,
                 ) {
                     Ok(r) => r,
-                    Err(e) => {
-                        return common_knots::refused(e, |e| {
-                            leave_refused(&e).unwrap_or_else(|| status(e))
-                        })
-                    }
+                    Err(e) => return Ok(Err(leave_refused(&e).unwrap_or_else(|| status(e)))),
                 };
                 let traced = match sources {
                     SkinSources::Traced(faces) => Some(faces),
@@ -3093,7 +3089,7 @@ fn end_frames(
         });
         match frames(k, &counts, &made.refs(), degree as usize, cap, at) {
             Ok(f) => Ok(Ok(f.map(LoftEndFrame::of))),
-            Err(e) => common_knots::refused(e, argument_or_status),
+            Err(e) => Ok(Err(argument_or_status(e))),
         }
     };
     run(name, |k| {
