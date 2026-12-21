@@ -27161,27 +27161,42 @@ fn cut_left_bodies_unchanged(before: &[Body], st: &ModelState) -> bool {
 /// through hole, and is built as one. Decided on the exact body as it is before the cut, from the
 /// spots drilled in the model's own frame, by the farthest face the axis meets ([`hole_axis_end`]);
 /// the cut itself is not changed. A depth equal to the thickness is a through
-/// hole typed as one, and says nothing. Silent where it cannot be told (a mesh, a body of another
+/// hole typed as one, and says nothing. The bodies are the ones the cut takes material from
+/// ([`hole_cut_names`]), and a depth measured from the hole's position is counted from the face it
+/// enters, as the cut counts it. Silent where it cannot be told (a mesh, a body of another
 /// component, a hole To an object, from its position, mirrored or with a far seat).
-fn hole_past_body_note(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature, spots: &[HoleSpot<'_>], dir: Vec3) -> Option<String> {
+fn hole_past_body_note(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    f: &Feature,
+    spots: &[HoleSpot<'_>],
+    dir: Vec3,
+) -> Option<String> {
     let FeatureKind::Hole { depth: Some(depth), to: None, far: None, mirror_outward: false, from_position: false, .. } = &f.kind else {
         return None;
     };
-    let targets = hole_targets(st, f);
+    let cut = hole_cut_names(doc, st, f, &[]);
+    let targets: Vec<&ModelBody> = st.bodies.iter().filter(|b| cut.contains(&b.name)).collect();
     if targets.is_empty() || spots.is_empty() || targets.iter().any(|b| b.component != f.component || b.body.is_mesh()) {
         return None;
     }
     let d = val(vals, depth, Kind::Length).ok().filter(|d| d.is_finite() && *d > 0.0)?;
     let named = if let [only] = targets.as_slice() { format!("`{}`", only.name) } else { "the body".to_string() };
-    let mut past: Vec<f64> = Vec::new();
-    for spot in spots.iter().take(HOLE_OPENING_SPOTS) {
-        if let Some(end) = hole_axis_end(st, &targets, &spot.at, dir)
-            && d - end > 1e-6 * (1.0 + end)
+    let shifts = hole_measure_shifts(doc, vals, st, f, spots, dir).ok()?;
+    // Each spot that runs past its body: how deep it is cut from the face it enters, and where the body ends.
+    let mut past: Vec<(f64, f64)> = Vec::new();
+    for (i, spot) in spots.iter().enumerate().take(HOLE_OPENING_SPOTS) {
+        let cut_depth = d - shifts.get(i).copied().unwrap_or(0.0);
+        if let Some(end) = hole_axis_end(&targets, &spot.at, dir)
+            && cut_depth - end > 1e-6 * (1.0 + end)
         {
-            past.push(end);
+            past.push((cut_depth, end));
         }
     }
-    let end = *past.first()?;
+    let (d, end) = *past.first()?;
+    // Spots beyond the ones looked at are not counted: the count is then a lower bound.
+    let at_least = if spots.len() > HOLE_OPENING_SPOTS { "at least " } else { "" };
     Some(if spots.len() <= 1 {
         format!(
             "the hole is {} mm deep but {named} ends {} mm from where it starts: it goes right through, as a through hole does",
@@ -27190,7 +27205,7 @@ fn hole_past_body_note(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feat
         )
     } else {
         format!(
-            "{} of {} holes are {} mm deep but {named} ends {} mm from where the first starts: they go right through, as through holes do",
+            "{at_least}{} of {} holes are {} mm deep but {named} ends {} mm from where the first starts: they go right through, as through holes do",
             past.len(),
             spots.len(),
             show_mm(d),
@@ -27202,10 +27217,11 @@ fn hole_past_body_note(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feat
 /// How far along `dir` from `at` the farthest face of `bodies` the axis meets lies, `None` when it
 /// meets none (or a body's faces cannot be read). The faces' own surfaces are met by the ray, so
 /// no mesh and no point is classified; a face the axis only grazes can only make it farther.
-fn hole_axis_end(st: &ModelState, bodies: &[&ModelBody], at: &Vec3, dir: Vec3) -> Option<f64> {
-    let eps = hole_axis_size(st, at, dir) * 1e-6;
+fn hole_axis_end(bodies: &[&ModelBody], at: &Vec3, dir: Vec3) -> Option<f64> {
     let mut end: Option<f64> = None;
     for b in bodies {
+        // Each body's own size sets how near the start a face is no exit: another body of the model, however large, does not.
+        let eps = b.body.size() * 1e-6;
         if !b.body.ray_meets_exact_bounds(*at, dir) {
             continue;
         }
@@ -34384,7 +34400,8 @@ fn eval_feature_kind(
                 let targets: Vec<String> = hole_targets(st, f).iter().map(|b| b.name.clone()).collect();
                 let before: Vec<Body> = st.bodies.iter().map(|b| b.body.clone()).collect();
                 // Whether the depth runs past the body, read before the cut, from the exact body as it is.
-                let past_body = if missed == 0 && spotted && !*position_in_component { hole_past_body_note(vals, st, f, &spots, dir) } else { None };
+                let past_body =
+                    if missed == 0 && spotted && !*position_in_component { hole_past_body_note(doc, vals, st, f, &spots, dir) } else { None };
                 apply_traced_slotted(doc, st, f, tools, Operation::Cut, &[], &[], cut_slots)?;
                 removed_nothing = cut_left_bodies_unchanged(&before, st);
                 match (missed, total) {
