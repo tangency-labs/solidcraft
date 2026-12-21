@@ -640,13 +640,13 @@ impl Calls<'_> {
                         && matches!(piece.visibility, Visibility::Hidden | Visibility::Uncertain)
                         && exact.covered_edges.len() < MAX_COVERED_EDGES
                         && matches!(source, Source::Edge { .. })
-                        && matches!(piece.accuracy, CurveAccuracy::Analytic)
-                        && let [seg @ (Seg2::Line { .. } | Seg2::Arc { .. })] = piece.geometry.as_slice()
-                        && seg.length() > EPS
                     {
-                        let paper = self.frame.seg_to_paper(&seg.similar(&self.shift));
-                        if paper_arc_fits(&paper) {
-                            exact.covered_edges.push((i, source, paper));
+                        let remaining = MAX_COVERED_EDGES - exact.covered_edges.len();
+                        for seg in covered_segments(piece).take(remaining) {
+                            let paper = self.frame.seg_to_paper(&seg.similar(&self.shift));
+                            if paper_arc_fits(&paper) {
+                                exact.covered_edges.push((i, source, paper));
+                            }
                         }
                     }
                     continue;
@@ -669,6 +669,24 @@ impl Calls<'_> {
         }
         Ok(())
     }
+}
+
+/// HLR can split one circular edge into several rational quadratics. Keep each
+/// exact span with its edge, without flattening other conics or accepting chords.
+fn covered_segments(piece: &hlr::Piece) -> impl Iterator<Item = Seg2> {
+    let geometry = match piece.accuracy {
+        CurveAccuracy::Analytic => piece.geometry.as_slice(),
+        _ => &[],
+    };
+    geometry.iter().filter_map(move |&seg| {
+        let seg = match seg {
+            Seg2::Line { .. } if geometry.len() == 1 => seg,
+            Seg2::Arc { .. } => seg,
+            Seg2::Conic { a, apex, b, w } => circular(a, apex, b, w)?,
+            _ => return None,
+        };
+        (seg.length() > EPS).then_some(seg)
+    })
 }
 
 /// The parts of `path` (on the view's plane) inside `area`, each run end to end, and whether it was
@@ -1372,6 +1390,31 @@ mod tests {
         let c = Vec2::new(1.0, 2.0);
         let (a, b) = (c + Vec2::new(5.0, 0.0), c + Vec2::new(0.0, 5.0));
         if clockwise { (b, c + Vec2::new(5.0, 5.0), a) } else { (a, c + Vec2::new(5.0, 5.0), b) }
+    }
+
+    #[test]
+    fn covered_picks_keep_both_quarters_of_a_circle_but_no_ellipse_or_sampled_path() {
+        let (a, apex, b) = quarter(false);
+        let w = FRAC_1_SQRT_2;
+        let mut piece = hlr::Piece {
+            t: [0.0, 1.0],
+            visibility: Visibility::Hidden,
+            covered: true,
+            geometry: vec![Seg2::Conic { a, apex, b, w }, Seg2::Conic { a: b, apex: Vec2::new(-4.0, 7.0), b: Vec2::new(-4.0, 2.0), w }],
+            accuracy: CurveAccuracy::Analytic,
+        };
+        let arcs: Vec<_> = covered_segments(&piece).collect();
+        assert_eq!(arcs.len(), 2);
+        assert!(arcs[0].start().dist(a) < EPS && arcs[1].end().dist(Vec2::new(-4.0, 2.0)) < EPS);
+        for arc in arcs {
+            let Seg2::Arc { center, radius, sweep, .. } = arc else { panic!("expected an analytic arc") };
+            assert!(center.dist(Vec2::new(1.0, 2.0)) < EPS && (radius - 5.0).abs() < EPS && (sweep - FRAC_PI_2).abs() < EPS);
+        }
+        piece.geometry = vec![Seg2::Conic { a, apex, b: Vec2::new(1.0, 5.0), w }];
+        assert!(covered_segments(&piece).next().is_none());
+        piece.geometry = vec![Seg2::Line { a, b }];
+        piece.accuracy = CurveAccuracy::Sampled { max_sample_deviation_mm: 0.01 };
+        assert!(covered_segments(&piece).next().is_none());
     }
 
     /// An uncertain piece is drawn as a visible stroke and counted; a covered piece is left out and

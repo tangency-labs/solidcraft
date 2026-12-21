@@ -4531,6 +4531,29 @@ fn a_press_names_the_line_under_it() {
     assert!(s.execute("drawing.scene.line", &json!({"sheet": "no such", "point_mm": [0.0, 0.0]})).is_err());
 }
 
+/// Two separate cylinders have the same rim in front projection. Even well away
+/// from a seam, picking the omitted circle should name the back cylinder's edge.
+#[test]
+fn hidden_dimension_priority_picks_the_covered_circle_in_each_quadrant() {
+    let mut s = Session::default();
+    for (body, y) in [("FrontPin", 0), ("BackPin", 20)] {
+        run(&mut s, "solid.cylinder", json!({"radius":10,"height":5,"base":[0,y,0],"axis":"Y","body_name":body,"operation":"new"}));
+    }
+    run(&mut s, "drawing.create", json!({}));
+    let front = json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [100, 160], "visual_style": "visible_hidden"});
+    run(&mut s, "drawing.view.base", front);
+    let sheet = s.doc.drawings[0].sheets[0].id;
+    for point in [[106.0, 168.0], [94.0, 168.0], [94.0, 152.0], [106.0, 152.0]] {
+        let ordinary = line_under(&mut s, sheet, point, 0.1);
+        assert_eq!(ordinary["body"], "FrontPin", "{point:?}: {ordinary}");
+        let p = json!({"sheet": "Sheet 1", "point_mm": point, "band_mm": 0.1, "prefer_hidden": true});
+        let hit = run(&mut s, "drawing.scene.line", p);
+        assert_eq!(hit["line"]["body"], "BackPin", "{point:?}: {hit}");
+        assert_eq!(hit["line"]["source"]["kind"], "edge");
+        assert_eq!(line_under(&mut s, sheet, point, 0.1), ordinary);
+    }
+}
+
 /// A 45 mm cover hides the plate's top edge. A 6 mm notch at x=30 leaves
 /// 100 - (30 + 6) = 64 mm of that edge to the right, including the covered part.
 #[test]
