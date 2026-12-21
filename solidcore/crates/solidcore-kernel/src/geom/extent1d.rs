@@ -1204,6 +1204,37 @@ mod tests {
     }
 
     #[test]
+    fn periodic_containment_preserves_trim_endpoints_and_boundary_distances() {
+        let full = Extent1d::from_min_max(0.0, 360.0);
+        assert_eq!(
+            full.contains_periodic_value(-5e-13, 360.0, -1.0)
+                .periodic_value,
+            -5e-13
+        );
+        for endpoint in [0.0, 360.0] {
+            assert_eq!(
+                full.contains_periodic_value(endpoint, 360.0, -1.0)
+                    .periodic_value,
+                endpoint
+            );
+        }
+        // A trim from 90 - epsilon to 91 spans 1 + epsilon degrees,
+        // not its 359 - epsilon degree complement.
+        let shifted = Extent1d::from_min_max(90.0, 450.0);
+        let start = 90.0 - 1e-9;
+        assert_eq!(
+            shifted
+                .contains_periodic_value(start, 360.0, -1.0)
+                .periodic_value,
+            start
+        );
+        let long = Extent1d::from_min_max(0.0, 400.0);
+        let (on, distance) = long.is_value_on_periodic_boundary(-1e-6, 360.0, 1e-4);
+        assert!(on);
+        assert!((distance - 1e-6).abs() < 1e-12);
+    }
+
+    #[test]
     fn clamp_vector() {
         let mut nd = ExtentNd::new(3);
         if let Some(e) = nd.get_mut(0) {
