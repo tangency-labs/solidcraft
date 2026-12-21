@@ -397,6 +397,11 @@ fn primitive(app: &mut SolveApp, ui: &mut egui::Ui) {
     if r.clicked() {
         tool_panel::start(app, tool_panel::Mode::Loft);
     }
+    let r = crate::ui_kit::button(ui, tr!(app, "forms.sweep.create"), crate::ui_kit::Button::Normal);
+    crate::scenario::publish_handle("forms_create_sweep", r.rect.center());
+    if r.clicked() {
+        tool_panel::start(app, tool_panel::Mode::Sweep);
+    }
 }
 /// The tool that made the open Form of its source when that is no pipe along it: Form Extrude,
 /// Form Revolve, Form Loft or Form Sweep.
