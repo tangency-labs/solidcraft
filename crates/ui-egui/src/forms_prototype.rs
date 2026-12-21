@@ -322,7 +322,15 @@ pub(crate) fn enter(app: &mut SolveApp, id: u64) {
         app.forms_prototype.repair_offer = Some((id, error.clone()));
     }
 }
-pub(crate) fn start_source(app: &mut SolveApp, pipe: bool) {
+/// Starts a tool that makes a Form from what the design has: `form.pipe`, `form.extrude` or
+/// `form.surface`.
+pub(crate) fn start_source(app: &mut SolveApp, command: &str) {
+    let mode = match command {
+        "form.pipe" => tool_panel::Mode::Pipe,
+        "form.extrude" => tool_panel::Mode::Extrude,
+        _ => tool_panel::Mode::Surface,
+    };
+    let pipe = mode != tool_panel::Mode::Surface;
     if app.session.forms_prototype.is_none() {
         let state = app.session.model.state();
         let available = if pipe {
@@ -342,7 +350,7 @@ pub(crate) fn start_source(app: &mut SolveApp, pipe: bool) {
         }
         opened(app);
     }
-    tool_panel::start(app, if pipe { tool_panel::Mode::Pipe } else { tool_panel::Mode::Surface });
+    tool_panel::start(app, mode);
 }
 /// Whether `body` holds a face feature `id` made: the trace from a face to its feature that a
 /// face's double-click follows, so it holds through a join, a cut, a split or a fillet.
@@ -458,6 +466,7 @@ pub(crate) fn command_completed(app: &mut SolveApp, id: &str) {
             | "form.prototype.detach_surface"
             | "form.surface"
             | "form.pipe"
+            | "form.extrude"
             | "form.blend.import"
     ) {
         app.forms_prototype.elements.clear();
@@ -2759,6 +2768,42 @@ mod tests {
         form.symmetry.as_ref().unwrap().validate_reflection(&form.cage).unwrap();
     }
     #[test]
+    fn soft_circular_targets_have_one_driver_per_group_and_engine_preserves_the_repeat() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.session
+            .execute("form.prototype.create", &json!({"primitive":"tube","dimensions":[40,40,30],"radii":[20,12],"segments":[2,2,1],"levels":1}))
+            .unwrap();
+        app.session.execute("form.prototype.make_circular", &json!({"axis":2,"sectors":8})).unwrap();
+        let form = app.session.forms_prototype.as_ref().unwrap();
+        let id = form.surface.vertices.iter().position(|p| p.x > 15.0 && p.y.abs() < 1e-6 && p.z > 1.0).unwrap();
+        app.forms_prototype.selected.insert(id);
+        app.forms_prototype.soft.enabled = true;
+        app.forms_prototype.soft.radius = "100 mm".into();
+        let targets = soft_selection::targets(&app, false).unwrap();
+        let form = app.session.forms_prototype.as_ref().unwrap();
+        let symmetry = form.symmetry.as_ref().unwrap();
+        let ids: BTreeSet<_> = targets.indices.iter().copied().collect();
+        for &i in &ids {
+            let orbit = symmetry.orbit(i).unwrap();
+            // One driver per group of eight turned copies, all with the same influence.
+            assert_eq!(orbit.iter().filter(|v| ids.contains(v)).count(), 1);
+            assert!(orbit.iter().all(|v| targets.influence.get(v) == targets.influence.get(&i)));
+        }
+        assert!(ids.contains(&id));
+        let positions: Vec<_> = targets
+            .points
+            .iter()
+            .zip(&targets.weights)
+            .map(|(&p, &w)| {
+                let q = solidcraft_kernel::form_maths::translate(p, Vec3::Z * 0.1, w);
+                [q.x, q.y, q.z]
+            })
+            .collect();
+        app.session.execute("form.prototype.set_surface_vertices", &json!({"vertices":targets.indices,"positions":positions})).unwrap();
+        let form = app.session.forms_prototype.as_ref().unwrap();
+        form.symmetry.as_ref().unwrap().validate_reflection(&form.cage).unwrap();
+    }
+    #[test]
     fn sharp_selection_default_and_soft_extrusion_targets_are_unchanged() {
         let mut app = SolveApp::new(Default::default(), Default::default());
         app.session.execute("form.prototype.create", &json!({})).unwrap();
@@ -2864,6 +2909,9 @@ mod tests {
         assert!(h.app.forms_prototype.repair_offer.is_none());
         let retained = h.app.session.forms_prototype.as_ref().unwrap().definition();
         assert!(h.app.session.forms_prototype.as_ref().unwrap().repair.is_some());
+        // The retained Form's workers (its preview and context) start as it opens: wait for them
+        // before clicking the card, as a fixed frame count misses on a loaded machine.
+        settle(&mut h);
         crate::test_support::click(&mut h, "forms_finish");
         assert!(h.app.session.forms_prototype.as_ref().unwrap().repair.is_some());
         assert_eq!(serde_json::to_value(h.app.session.doc.as_ref()).unwrap(), document);
@@ -2983,6 +3031,30 @@ mod tests {
             assert_eq!(app.forms_prototype.pivot, Some(Vec3::new(2.0, 3.0, 4.0)));
             assert!(app.forms_prototype.scale);
         }
+    }
+    #[test]
+    fn create_primitive_replaces_only_a_form_without_edits() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.run("form.prototype.create", json!({"primitive":"box","segments":[2,2,2]})).unwrap();
+        assert!(panel::primitive_replaceable(&app), "a new Form can still start from another primitive");
+        app.run("form.prototype.set_vertices", json!({"vertices":[0],"positions":[[-25,-25,25]]})).unwrap();
+        assert!(!panel::primitive_replaceable(&app), "a sculpted Form is not replaced by one click");
+        app.run("form.prototype.undo", json!({})).unwrap();
+        assert!(panel::primitive_replaceable(&app), "undoing every edit offers it again");
+        let id = app.run("form.prototype.commit", json!({"tolerance":0.05})).unwrap()["feature"].as_u64().unwrap();
+        app.run("form.edit", json!({"feature":id})).unwrap();
+        assert!(!panel::primitive_replaceable(&app), "a saved Form reopened for editing keeps its shape");
+    }
+    #[test]
+    fn insert_edge_from_the_ribbon_shows_its_options_in_a_small_window() {
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.resize", json!({"width":1280,"height":720}));
+        h.app.run("form.prototype.create", json!({"primitive":"box","segments":[2,2,2]})).unwrap();
+        h.frames(3);
+        assert!(start_from_header(&mut h.app, "form.prototype.insert_edge"));
+        h.frames(3);
+        let whole_loop = crate::scenario::handle_at("forms_insert_whole_loop").expect("Whole edge loop is drawn");
+        assert!(whole_loop.y < 720.0, "Whole edge loop at {whole_loop:?} is below the window");
     }
     #[test]
     fn form_card_keeps_insertion_controls_focused() {

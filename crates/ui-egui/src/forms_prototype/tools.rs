@@ -24,6 +24,9 @@ pub(super) struct State {
     counts: [usize; 2],
     chain: Vec<([usize; 2], f64, Vec3)>,
     preview: Option<(u64, usize, usize, bool, Vec<Vec<Vec3>>)>,
+    /// Set when the ribbon starts a tool: its options (Whole edge loop, Position) are scrolled
+    /// into view the next time the card draws them.
+    reveal_options: bool,
 }
 impl Default for State {
     fn default() -> Self {
@@ -37,6 +40,7 @@ impl Default for State {
             counts: [1, 1],
             chain: Vec::new(),
             preview: None,
+            reveal_options: false,
         }
     }
 }
@@ -88,6 +92,7 @@ fn toggle(app: &mut SolveApp, mode: Mode) {
 /// The FORM tab's Insert Form Edge (`points` false) or Insert Form Points button.
 pub(super) fn toggle_insert(app: &mut SolveApp, points: bool) {
     toggle(app, if points { Mode::Points } else { Mode::Edge });
+    app.forms_prototype.tools.reveal_options = active(app);
 }
 pub(super) fn show_switches(app: &mut SolveApp, ui: &mut egui::Ui, compact: bool) {
     ui.horizontal_wrapped(|ui| {
@@ -115,6 +120,15 @@ pub(super) fn show_switches(app: &mut SolveApp, ui: &mut egui::Ui, compact: bool
 }
 
 pub(super) fn show_options(app: &mut SolveApp, ui: &mut egui::Ui, compact: bool) {
+    let start = ui.cursor().min;
+    show_option_rows(app, ui, compact);
+    let shown = egui::Rect::from_min_max(start, egui::pos2(ui.max_rect().right(), ui.cursor().min.y));
+    if std::mem::take(&mut app.forms_prototype.tools.reveal_options) {
+        // Started from the ribbon: the options may be below the card's fold.
+        ui.scroll_to_rect(shown, None);
+    }
+}
+fn show_option_rows(app: &mut SolveApp, ui: &mut egui::Ui, compact: bool) {
     loop_preview::poll(app);
     let at_cursor = loop_position::at_cursor(app);
     if app.forms_prototype.tools.mode == Mode::Edge
@@ -295,10 +309,12 @@ pub(super) fn pointer(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, input: &cr
             let ends = h.seam_endpoints(face, key.2).ok()?;
             let (_, curve) = candidate.surface.boundaries.iter().find(|(edge, _)| edge.contains(&ends[0]) && edge.contains(&ends[1]))?;
             let mut curves = vec![curve.clone()];
-            if let Some(symmetry) = &form.symmetry {
-                let reflected: Vec<_> = curve.iter().map(|p| form.world_point(symmetry.reflect(form.placement.local_point(*p)))).collect();
-                if curve.iter().zip(&reflected).any(|(a, b)| a.dist(*b) > 1e-9) {
-                    curves.push(reflected);
+            if let Some(map) = form.symmetry.as_ref().and_then(|symmetry| symmetry.map().ok()) {
+                for steps in 1..map.order() {
+                    let reflected: Vec<_> = curve.iter().map(|p| form.world_point(map.point(form.placement.local_point(*p), steps))).collect();
+                    if curve.iter().zip(&reflected).any(|(a, b)| a.dist(*b) > 1e-9) {
+                        curves.push(reflected);
+                    }
                 }
             }
             Some(curves)
