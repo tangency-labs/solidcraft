@@ -292,20 +292,20 @@ fn target_edge_crossing_plate_moves_aligned_side_and_refuses_ambiguous_midpoint(
     let arch_xz: Vec<Vec3> = (0..=n)
         .map(|i| {
             let a = std::f64::consts::PI * (i as f64) / (n as f64);
-            Vec3::new(10.0 - 10.0 * a.cos(), 0.0, 10.0 * a.sin())
+            Vec3::new(10.0 - 10.0 * cad_geom::det::cos(a), 0.0, 10.0 * cad_geom::det::sin(a))
         })
         .collect();
     let arc_xy: Vec<Vec3> = (0..=n)
         .map(|i| {
             let a = std::f64::consts::PI * (i as f64) / (n as f64);
-            Vec3::new(10.0 - 10.0 * a.cos(), 10.0 * a.sin(), 0.0)
+            Vec3::new(10.0 - 10.0 * cad_geom::det::cos(a), 10.0 * cad_geom::det::sin(a), 0.0)
         })
         .collect();
     let arc_z5: Vec<Vec3> = arc_xy.iter().map(|&p| Vec3::new(p.x, p.y, 5.0)).collect();
     let s_wave: Vec<Vec3> = (0..=n)
         .map(|i| {
             let t = (i as f64) / (n as f64);
-            Vec3::new(20.0 * t, 6.0 * (2.0 * std::f64::consts::PI * t).sin(), 0.0)
+            Vec3::new(20.0 * t, 6.0 * cad_geom::det::sin(2.0 * std::f64::consts::PI * t), 0.0)
         })
         .collect();
 

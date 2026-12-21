@@ -392,12 +392,19 @@ mod tests {
 
         // Curved targets standing on / running along side y = 0 (V0) must keep V0, never
         // twisting to U0/U1 or refusing as NoAlignedSide/Ambiguous:
-        let n = 32;
+        let n = 32_i32;
+        // Exact rational semicircle (r = 10, centre x = 10): s in [-1, 1] maps
+        // (1 - s^2)/(1 + s^2) and 2s/(1 + s^2) around the full 180-degree arc without trig.
+        let semi = |i: i32| -> (f64, f64) {
+            let s = 2.0 * f64::from(i) / f64::from(n) - 1.0;
+            let d = 1.0 + s * s;
+            (10.0 + 10.0 * (2.0 * s / d), 10.0 * ((1.0 - s * s) / d))
+        };
         // 1. Semicircle arch (r = 10) standing in XZ on side y = 0.
         let arch_xz: Vec<Vec3> = (0..=n)
             .map(|i| {
-                let a = std::f64::consts::PI * (i as f64) / (n as f64);
-                Vec3::new(10.0 - 10.0 * a.cos(), 0.0, 10.0 * a.sin())
+                let (x, h) = semi(i);
+                Vec3::new(x, 0.0, h)
             })
             .collect();
         assert_eq!(surf.match_side(ranges, &arch_xz), Ok(MatchSide::V0));
@@ -405,8 +412,8 @@ mod tests {
         // 2. Semicircle arc (r = 10) lying in the plate's XY plane (bulging into the plate).
         let arc_xy: Vec<Vec3> = (0..=n)
             .map(|i| {
-                let a = std::f64::consts::PI * (i as f64) / (n as f64);
-                Vec3::new(10.0 - 10.0 * a.cos(), 10.0 * a.sin(), 0.0)
+                let (x, h) = semi(i);
+                Vec3::new(x, h, 0.0)
             })
             .collect();
         assert_eq!(surf.match_side(ranges, &arc_xy), Ok(MatchSide::V0));
@@ -420,11 +427,12 @@ mod tests {
         assert_eq!(surf.match_side(ranges, &arc_z5_xy), Ok(MatchSide::V0));
         assert_eq!(surf.match_side(ranges, &arc_z5_xz), Ok(MatchSide::V0));
 
-        // 4. S-wave (amplitude 6) along side y = 0.
+        // 4. S-wave (amplitude ~6) along side y = 0.
         let s_wave: Vec<Vec3> = (0..=n)
             .map(|i| {
-                let t = (i as f64) / (n as f64);
-                Vec3::new(20.0 * t, 6.0 * (2.0 * std::f64::consts::PI * t).sin(), 0.0)
+                let t = f64::from(i) / f64::from(n);
+                let y = 62.353_829 * t * (1.0 - t) * (1.0 - 2.0 * t);
+                Vec3::new(20.0 * t, y, 0.0)
             })
             .collect();
         assert_eq!(surf.match_side(ranges, &s_wave), Ok(MatchSide::V0));
