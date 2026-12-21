@@ -1511,3 +1511,25 @@ fn a_bad_cone_reference_is_refused() {
     }
     assert!(panicked.is_empty(), "solid.cone panicked:\n{}", panicked.join("\n"));
 }
+
+/// #34880 review: `timeline.edit` can't merge a base of formulas into a cylinder placed by
+/// references, as `solid.cylinder` refuses that pair when it is made. Before the check the edit
+/// was accepted and stored `["bx", 15, 10]` beside the origin reference; now it is refused with
+/// the creation's message and the cylinder keeps its numeric base.
+#[test]
+fn a_formula_base_merged_into_a_referenced_cylinder_is_refused() {
+    let mut s = plate();
+    run(&mut s, "parameters.add", json!({"name": "bx", "expression": "15 mm"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"name": "C", "base": [10, 8, 10], "axis": [0, 0, 1], "radius": 2, "height": 5, "operation": "new", "references": [{"origin": true, "offset": [30, 20]}]}),
+    );
+    let before = serde_json::to_value(&s.doc.features.iter().find(|f| f.name == "C").unwrap().kind).unwrap();
+    let err = s
+        .execute("timeline.edit", &json!({"feature": "C", "set": {"base": ["bx", 15, 10]}}))
+        .expect_err("a base of formulas beside references is refused");
+    assert!(err.to_string().contains("given as numbers, not length expressions"), "{err}");
+    let after = serde_json::to_value(&s.doc.features.iter().find(|f| f.name == "C").unwrap().kind).unwrap();
+    assert_eq!(after, before, "the refused edit leaves the cylinder as it was");
+}
