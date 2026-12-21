@@ -10,7 +10,7 @@ use solidcraft_derive::json;
 #[cfg(feature = "solidcore")]
 use solidcraft_kernel::api::DisplayPlan as _;
 
-use super::{run, volume};
+use super::{rel, run, volume};
 use crate::Session;
 
 fn open_fixture() -> Session {
@@ -1223,32 +1223,39 @@ fn a_box_end_past_its_full_round_reduces_to_the_full_round() {
     assert!((got - want).abs() < 1e-6 * want, "{got} vs {want}");
 }
 
-/// SolidCraft 0.69.0 saved the slotted plate from solidcore#3750 with a 0.1 mm fillet on the
-/// top face's rim, using `timeline.add` and `solidcraft-cli run --allow-errors --save`. The fillet
-/// was refused where the rim meets the rounded wall foot. The file keeps the plate before that
-/// fillet. Opening it reports the difference and keeps the saved plate. Undo shows the new fillet.
+/// `ski-holder-slot-rounds-refused-0.69.0.sc`, saved by SolidCraft 0.69.0 (`solidcraft-cli run
+/// --save --allow-errors`): the slotted plate of tangency-labs/solidcore#3750 with a fillet of
+/// 0.1 mm along every edge of `F4:side:l14`. The release refused it at the slot mouth where a
+/// convex and a concave round meet as their common face narrows to zero width. The file keeps
+/// the plate as it was before the rounds, at 279974.2430 mm³.
+///
+/// Opening shows the plate as saved with the refusal. The rebuild now builds the rounds and
+/// reports the difference while keeping the saved plate. Undo shows the rebuilt plate at
+/// 279971.766 mm³. That change is consistent with the rounds: (1 - π/4) r² ≈ 0.0021 mm³ per mm
+/// removed at a square convex edge and added at a concave one. Rolling to `Fillet6` shows the
+/// same plate 0.69.0 saved.
 #[test]
-fn a_slot_mouth_round_saved_by_0_69_0_says_it_came_out_differently() {
-    let saved_volume = 279974.2429869067;
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/slot-mouth-round-0.69.0.sc");
-    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
-    run(&mut opened, "doc.open", json!({"path": path.to_string_lossy(), "reuse_import": false}));
-    assert!((volume(&mut opened) - saved_volume).abs() < 1e-6, "shown as 0.69.0 saved it");
-    let said = opened.settle_recheck(true).join(" ");
+fn slot_mouth_rounds_0_69_0_refused_build_when_opened_and_keep_the_saved_plate() {
+    let saved = 279974.2429869067;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/ski-holder-slot-rounds-refused-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path, "reuse_import": false}));
+    assert_eq!(s.model.recomputed, 0, "shown as saved at once");
+    assert!(s.rechecking());
+    let refused = feature_error(&s, "Slot rounds");
+    assert!(refused.as_deref().is_some_and(|e| e.contains("narrows to zero width")), "0.69.0 refused it: {refused:?}");
+    assert!(rel(volume(&mut s), saved) < 1e-9, "shown as 0.69.0 saved it: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
     assert!(said.contains("ski_holder came out differently"), "{said}");
-    assert!((volume(&mut opened) - saved_volume).abs() < 1e-6, "kept as saved");
-
-    run(&mut opened, "edit.undo", json!({}));
-    let round = opened.model.results.iter().find(|r| r.name == "Slot mouth round").expect("the saved fillet");
-    assert!(!round.skipped && round.error.is_none() && round.warning.is_none(), "{:?} {:?}", round.error, round.warning);
-    let before = opened.model.results.iter().find(|r| r.name == "Fillet6").expect("the preceding fillet");
-    let plate = &before.state.body("ski_holder").expect("the plate before the slot-mouth round").body;
-    let state = opened.model.state();
-    assert_eq!(state.bodies.len(), 1);
-    let rounded = &state.body("ski_holder").expect("the plate after the slot-mouth round").body;
-    assert_eq!(rounded.shell_count(), 1);
-    assert!(rounded.is_manifold_solid().unwrap());
-    assert!(rounded.face_count() > plate.face_count(), "the round adds faces");
+    assert!(s.doc.find_feature("ski_holder Saved Model").is_some(), "{said}");
+    assert_eq!(feature_error(&s, "Slot rounds"), None, "the rounds build now");
+    assert!(rel(volume(&mut s), saved) < 1e-9, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(feature_error(&s, "Slot rounds"), None);
+    let rounded = volume(&mut s);
+    assert!((rounded - 279971.766).abs() < 5e-3, "the rebuild's rounds: {rounded} against 279971.766 ({saved} saved)");
+    run(&mut s, "timeline.roll_to", json!({"feature": "Fillet6"}));
+    assert!(rel(volume(&mut s), saved) < 1e-9, "the plate before the rounds is as saved: {}", volume(&mut s));
 }
 
 /// The design of `cut-corner-top-round-reduce-0.67.1.sc`: a 20 cube whose front-right upright
