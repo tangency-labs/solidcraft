@@ -16105,6 +16105,100 @@ fn delete_fillet_chain_takes_separate_rounds_off_together() {
     assert!(rel(v, want) < 1e-9, "{v} {want}");
 }
 
+/// Three rounds of one radius meeting at a cube's corner, their corner a ball's patch, taken
+/// off together: each round's sharp edge runs on to the third face, where the three meet, and
+/// the corner's three vertices close to that point. The cube comes back, 8000, with its 6 faces
+/// and 12 edges. Every corner of the cube is tried, so the rounds meet in every orientation.
+#[test]
+fn delete_fillet_chain_takes_rounds_off_where_three_meet_at_a_ball_corner() {
+    use solidcore_record::brep::Surface as S;
+    all_fixes();
+    for corner in 0..8 {
+        let at = |i: usize| if corner & (1 << i) != 0 { 20.0 } else { 0.0 };
+        let c = [at(0), at(1), at(2)];
+        let cube = make_box([0.0; 3], [20.0; 3]).unwrap();
+        let edges: Vec<usize> = (0..3)
+            .map(|axis| {
+                let mut p = c;
+                p[axis] = 10.0;
+                nearest_edge(&cube, p)
+            })
+            .collect();
+        blend(&cube, Blend::Round, &edges, &[2.0; 3], &[], Corners::Filled).unwrap();
+        let (record, order) = cube.to_record().unwrap();
+        let rounds: Vec<usize> = (0..record.faces.len())
+            .filter(|&i| {
+                !matches!(
+                    record.faces[i].surface,
+                    S::Plane { .. } | S::PlaneThrough { .. }
+                )
+            })
+            .collect();
+        assert_eq!(rounds.len(), 4, "corner {corner}: {rounds:?}");
+        let removed = blend::delete_fillet_chain(&cube, &order, &rounds)
+            .unwrap_or_else(|e| panic!("corner {corner}: {e}"))
+            .unwrap_or_else(|| panic!("corner {corner}: no removable rounds"));
+        assert_eq!(
+            [removed.record.faces.len(), removed.record.edges.len()],
+            [6, 12],
+            "corner {corner}"
+        );
+        let (back, _) = Body::from_record(&removed.record, true).unwrap();
+        let report = back.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "corner {corner}: {}", report.text);
+        assert!(back.is_manifold_solid().unwrap(), "corner {corner}");
+        let v = back.volume(1e-10).unwrap();
+        assert!(rel(v, 8000.0) < 1e-9, "corner {corner}: {v}");
+    }
+}
+
+/// The inside of a pocket with every edge rounded 1: its four upright edges and its floor's
+/// four, meeting at the floor's corners in four ball patches (concave corners), one chain of
+/// twelve faces. Taken off together it gives the sharp pocket back:
+/// `40 * 40 * 10 - 20 * 20 * 5`, with the plate's 11 faces.
+#[test]
+fn delete_fillet_chain_takes_a_pockets_rounds_off_with_their_ball_corners() {
+    use solidcore_record::brep::Surface as S;
+    all_fixes();
+    let plate = make_box([0.0; 3], [40.0, 40.0, 10.0]).unwrap();
+    let cut = make_box([10.0, 10.0, 5.0], [20.0, 20.0, 10.0]).unwrap();
+    let b = solidcore_ops::boolean::boolean(plate, cut, solidcore_ops::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let corners = [[10.0, 10.0], [30.0, 10.0], [30.0, 30.0], [10.0, 30.0]];
+    let mut edges: Vec<usize> = corners
+        .iter()
+        .map(|&[x, y]| nearest_edge(&b, [x, y, 7.5]))
+        .collect();
+    edges.extend(
+        [[20.0, 10.0], [30.0, 20.0], [20.0, 30.0], [10.0, 20.0]]
+            .iter()
+            .map(|&[x, y]| nearest_edge(&b, [x, y, 5.0])),
+    );
+    blend(&b, Blend::Round, &edges, &[1.0; 8], &[], Corners::Filled).unwrap();
+    let (record, order) = b.to_record().unwrap();
+    let rounds: Vec<usize> = (0..record.faces.len())
+        .filter(|&i| {
+            !matches!(
+                record.faces[i].surface,
+                S::Plane { .. } | S::PlaneThrough { .. }
+            )
+        })
+        .collect();
+    assert_eq!(rounds.len(), 12, "{rounds:?}");
+    let removed = blend::delete_fillet_chain(&b, &order, &rounds)
+        .unwrap_or_else(|e| panic!("{e}"))
+        .expect("removable rounds");
+    assert_eq!(removed.record.faces.len(), 11);
+    let (back, _) = Body::from_record(&removed.record, true).unwrap();
+    let report = back.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert!(back.is_manifold_solid().unwrap());
+    let v = back.volume(1e-10).unwrap();
+    let want = 40.0 * 40.0 * 10.0 - 20.0 * 20.0 * 5.0;
+    assert!(rel(v, want) < 1e-9, "{v} {want}");
+}
+
 /// A round taken off a cube whose planes are only as large as their faces, as a STEP file's
 /// planes come in: each plane face's domain shrunk to the box of its loops. The new sharp edge
 /// is where the two tangent planes meet, past both faces' edges (where the round stood); the
@@ -16283,12 +16377,13 @@ fn resize_blend_takes_a_pockets_floor_chain() {
     }
 }
 
-/// Three rounds of one radius meeting at a cube's corner, their corner a ball: one picked
-/// grows to the three and the ball, which the kernel's removal does not take yet (a three-sided
-/// corner face in the chain). It is refused, typed, with the kernel's reason, and the body given
-/// is left as it was.
+/// Three rounds of one radius meeting at a cube's corner, their corner a ball's patch: one picked
+/// grows to the three and the patch (a ball's patch is a round of its radius). Taken off, the
+/// sharp cube (8000); resized to 3 and back to 2, the rounded cube's closed form: near the
+/// corner it keeps an eighth of the ball, along each edge past it the spandrel,
+/// `L^3 - 3 (1 - pi/4) r^2 (L - r) - r^3 (1 - pi/6)`.
 #[test]
-fn resize_blend_refuses_rounds_meeting_at_a_ball_corner_typed() {
+fn resize_blend_takes_rounds_meeting_at_a_ball_corner() {
     all_fixes();
     let l = 20.0;
     let cube = make_box([0.0; 3], [l; 3]).unwrap();
@@ -16299,16 +16394,18 @@ fn resize_blend_refuses_rounds_meeting_at_a_ball_corner_typed() {
     let made = blend(&cube, Blend::Round, &edges, &[2.0; 3], &[], Corners::Filled)
         .unwrap()
         .made;
-    let before = cube.volume(1e-10).unwrap();
     let order = cube.own_order();
-    match blend::resize_blend(&cube, &order, &made[..1], 3.0) {
-        Err(blend::ResizeRefusal::NotABlend {
-            why: blend::NotABlendWhy::NotRemovable { reason },
-            ..
-        }) => assert!(reason.contains("AdjacentEdgesTangent"), "{reason}"),
-        other => panic!("{other:?}"),
+    let removed = blend::remove_blends(&cube, &order, &made[..1]).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(removed.chain.len(), 4);
+    assert_eq!(removed.sharp.len(), 3);
+    let v = removed.body.volume(1e-10).unwrap();
+    assert!(rel(v, 8000.0) < 1e-9, "{v}");
+    for r in [3.0, 2.0] {
+        let want = l * l * l - 3.0 * spandrel(r).0 * (l - r) - r * r * r * (1.0 - PI / 6.0);
+        let (v, taken, _) = resized(&cube, &made, r);
+        assert_eq!(taken, 4, "r {r}");
+        assert!(rel(v, want) < 1e-9, "r {r}: {v} {want}");
     }
-    assert_eq!(cube.volume(1e-10).unwrap().to_bits(), before.to_bits());
 }
 
 /// Delete on imported rounds gives the sharp body back: a 20 mm cube with its four upright
@@ -20476,6 +20573,181 @@ fn a_round_ends_on_a_taller_wall_held_as_two_faces() {
     );
 }
 
+/// #29160 (point 2 of #24512): a round ends on a taller cylinder that its edge's arc misses
+/// tangency with by an angle the tangent chain still takes as tangent.
+///
+/// The body: a cylinder of radius 42 about the z axis, 5 tall, with an arm 2 tall along +x (to
+/// x = 60) whose side walls join the cylinder on concave arcs of radius 10. Each arc passes
+/// through the point T where an arc tangent to the cylinder would touch it, turned about T by
+/// theta away from the cylinder, so the arc's wall crosses the cylinder's along the upright
+/// line through T at the angle theta: 3e-5 to 1e-3 rad here, all within the chain's and the
+/// corner's angle tolerance, so the round of radius 0.6 on the arm's upper top edge (the arc
+/// and the straight wall) ends at T as at a tangent end, its end rib built from the rail's
+/// point P under T outward.
+///
+/// The rib is no longer the tangent end's: the round's surface and the cylinder cross at P at
+/// the angle theta, and their curve is the branch of a hyperbola through P that leaves along
+/// the round's section and turns onto its asymptote within a knee theta * sqrt(r / dk) wide,
+/// dk = 1/10 + 1/42 the walls' relative curvature, on a radius of the order of r * theta: 6e-5
+/// at 1e-4 rad. One count of uniform stations along the rib does not reach the knee (the rib
+/// was refused there, reported as a face narrowing to a point), and against the whole rib,
+/// 3.2 long, the turn reads as a kink to the check's tests 13 and 14, which take a radius
+/// against a ten-thousandth of the curve's size, 3.2e-4 (the result was refused as invalid at
+/// 1e-3 rad, where the stations did reach). The rib's stations are refined at the knee, and
+/// its edge is cut where the knee ends, so at 1e-4 rad the body has one more edge and one
+/// more vertex than the same round at a tangent end.
+///
+/// The volume is [`a_round_ends_on_a_taller_wall_held_as_two_faces`]'s: the round takes
+/// h(d) = r - sqrt(2 r d - d^2) off at the distance d in from the edge (0 to r), outside the
+/// cylinder only. Over the arc, about its centre A with rho = 10 + d, the band outside the
+/// cylinder ends at d*(phi) = min(r, -A.e - sqrt((A.e)^2 - |A|^2 + 42^2) - 10) along e =
+/// (cos phi, sin phi), and the volume there is the integral over phi of H(d*), H(d) the
+/// integral of h(x) (10 + x) from 0 to d in closed form; along the straight wall it is
+/// (1 - pi/4) r^2 per unit length.
+#[test]
+fn a_round_ends_on_a_taller_wall_its_arc_misses_tangency_with_by_a_small_angle() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+
+    all_fixes();
+    let (r_big, rc, half, len, top, tall, r) =
+        (42.0_f64, 10.0_f64, 30.0_f64, 60.0, 2.0, 5.0, 0.6_f64);
+    let at = |c: [f64; 2], p: [f64; 2]| (p[1] - c[1]).atan2(p[0] - c[0]);
+    // the arm under the cylinder with its arcs turned by theta about their touch points:
+    // the body, the upper arc's centre and its touch point
+    let arm = |theta: f64| {
+        let ax = ((r_big + rc).powi(2) - (half + rc).powi(2)).sqrt();
+        let touch = [
+            ax * r_big / (r_big + rc),
+            (half + rc) * r_big / (r_big + rc),
+        ];
+        let out = [(ax - touch[0]) / rc, (half + rc - touch[1]) / rc];
+        let centre = [
+            touch[0] + rc * (out[0] * theta.cos() - out[1] * theta.sin()),
+            touch[1] + rc * (out[0] * theta.sin() + out[1] * theta.cos()),
+        ];
+        let wall_y = centre[1] - rc;
+        let line = |a: [f64; 2], b: [f64; 2]| Curve::Line {
+            start: [a[0], a[1], 0.0],
+            end: [b[0], b[1], 0.0],
+        };
+        // clockwise about `c` from angle `from` down to `to`
+        let clockwise = |c: [f64; 2], from: f64, to: f64| Curve::Arc {
+            center: [c[0], c[1], 0.0],
+            axis: [0.0, 0.0, -1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: rc,
+            start: -from,
+            end: -to,
+        };
+        let (low_touch, low_centre) = ([touch[0], -touch[1]], [centre[0], -centre[1]]);
+        let profile = vec![
+            clockwise(low_centre, at(low_centre, low_touch), PI / 2.0),
+            line([centre[0], -wall_y], [len, -wall_y]),
+            line([len, -wall_y], [len, wall_y]),
+            line([len, wall_y], [centre[0], wall_y]),
+            clockwise(centre, -PI / 2.0, at(centre, touch)),
+            Curve::Arc {
+                center: [0.0; 3],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: r_big,
+                start: at([0.0; 2], touch),
+                end: at([0.0; 2], low_touch) + 2.0 * PI,
+            },
+        ];
+        let arm = extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            top,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let cylinder = make_cylinder([0.0; 3], r_big, tall).unwrap();
+        let body = boolean(arm, cylinder, BooleanOp::Union).unwrap().unwrap();
+        // bottom, arm's top, cylinder's top, its wall, two arcs, two side walls, the arm's end
+        assert_eq!(body.counts().unwrap()[0], 9);
+        (body, centre, touch)
+    };
+    // int of (r - sqrt(r^2 - y^2)) (rc + r - y) dy: H(d) = f(r) - f(r - d), with y = r - x
+    let f = |y: f64| {
+        let q = (r * r - y * y).max(0.0).sqrt();
+        let i_sqrt = 0.5 * (y * q + r * r * (y / r).clamp(-1.0, 1.0).asin());
+        r * ((rc + r) * y - y * y / 2.0) - ((rc + r) * i_sqrt + q * q * q / 3.0)
+    };
+    let taken_off = |centre: [f64; 2], touch: [f64; 2]| {
+        let depth = |phi: f64| {
+            let along = centre[0] * phi.cos() + centre[1] * phi.sin();
+            let disc =
+                along * along - (centre[0] * centre[0] + centre[1] * centre[1] - r_big * r_big);
+            if disc <= 0.0 {
+                r
+            } else {
+                (-along - disc.sqrt() - rc).clamp(0.0, r)
+            }
+        };
+        // Simpson over the arc's angle, from the straight wall to the touch point
+        let (from, to, steps) = (-PI / 2.0, at(centre, touch), 4000_u32);
+        let mut sum = 0.0;
+        for i in 0..=steps {
+            let phi = from + (to - from) * f64::from(i) / f64::from(steps);
+            let weight = if i == 0 || i == steps {
+                1.0
+            } else if i % 2 == 1 {
+                4.0
+            } else {
+                2.0
+            };
+            sum += weight * (f(r) - f(r - depth(phi)));
+        }
+        (to - from).abs() / f64::from(steps) / 3.0 * sum
+            + (1.0 - PI / 4.0) * r * r * (len - centre[0])
+    };
+    // the round on the upper top edge chain: the body's counts after it
+    let rounded = |theta: f64| {
+        let (body, centre, touch) = arm(theta);
+        let before = volume(&body);
+        let on_arc = 0.5 * (-PI / 2.0 + at(centre, touch));
+        let arc = edge_at(
+            &body,
+            [
+                centre[0] + rc * on_arc.cos(),
+                centre[1] + rc * on_arc.sin(),
+                top,
+            ],
+        );
+        let chain = tangent_chain(&body, None, &[arc], &[], PI / 360.0).unwrap();
+        assert_eq!(chain.members.len(), 2, "{theta:e}: {:?}", chain.members);
+        let made = blend(
+            &body,
+            Blend::Round,
+            &chain.members,
+            &[r],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|e| panic!("{theta:e} rad: {e}"));
+        assert_eq!(made.dropped, [false, false], "{theta:e}");
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{theta:e} rad: {}", report.text);
+        let removed = before - volume(&body);
+        let want = taken_off(centre, touch);
+        assert!(
+            (removed - want).abs() < 1e-6,
+            "{theta:e} rad: {removed} against {want}"
+        );
+        body.counts().unwrap()
+    };
+    let tangent = rounded(0.0);
+    for theta in [3e-5, 3e-4, 1e-3] {
+        // the same faces as at the tangent end
+        assert_eq!(rounded(theta)[0], tangent[0], "{theta:e}");
+    }
+    // the rib's knee is its own edge
+    assert_eq!(rounded(1e-4), [tangent[0], tangent[1] + 1, tangent[2] + 1]);
+}
+
 /// #29160 (point 1 of #24512): a round whose contact line stays under the taller wall past the
 /// chain's last edge ends on that wall as the single-edge round does, trimmed along its crease
 /// with the wall carried down.
@@ -21668,32 +21940,104 @@ fn smooth_end_across_sloped_step_builds_without_crossed_faces() {
     }
 }
 
+/// The two rounds meeting side by side at the step corner (16, 0, 0) are built in turns
+/// (solidcore#3314): each ends at the vertex, and the body is one valid solid that lost
+/// material, for every radius. (Before solidcore#3314 the step was refused as unsupported.)
 #[test]
-fn adjacent_rounds_at_four_edge_step_corner_refuse_as_corner_unsupported() {
+fn adjacent_rounds_at_four_edge_step_corner_build_in_turns() {
     all_fixes();
     let part = make_sloped_step_part(false);
     let e1 = edge_at(&part, [8.0, 0.0, 0.0]);
     let e2 = edge_at(&part, [18.0, 0.0, 0.0]);
+    let before = volume(&part);
     for r in [3.0, 5.0, 15.0] {
         let b = part.copy().unwrap();
-        let err = blend(&b, Blend::Round, &[e1, e2], &[r, r], &[], Corners::Filled).unwrap_err();
-        match err {
-            Error::CornerUnsupported {
-                why: Some(why),
-                at: Some(at),
-            } => {
-                assert!(
-                    why.contains("two rounds side by side round a vertex of four edges would meet in a step there"),
-                    "r={r}: unexpected reason: {why}"
-                );
-                assert!(
-                    (at[0] - 16.0).abs() < 1e-6 && at[1].abs() < 1e-6 && at[2].abs() < 1e-6,
-                    "r={r}: unexpected location: {at:?}"
-                );
-            }
-            other => panic!("r={r}: expected CornerUnsupported, got {other:?}"),
-        }
+        let made = blend(&b, Blend::Round, &[e1, e2], &[r, r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("r={r}: the step corner's rounds are refused: {e:?}"));
+        assert_eq!(made.dropped, [false, false], "r={r}");
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r={r}");
+        assert_eq!(b.solid_count().unwrap(), 1, "r={r}");
+        assert!(volume(&b) < before, "r={r}");
+        assert_no_crossed_planar_face_loops(&b);
     }
+}
+
+/// The step corner's rounds (solidcore#3314) are built in the order the geometry decides, not
+/// the order the edges are picked in: the vertical wall's round, whose rail reaches r onto the
+/// top against the slope's 0.33 r, first. Picked either way round they build, and give the same
+/// body to the volume's last digits.
+#[test]
+fn a_step_corners_rounds_build_the_same_whichever_edge_is_picked_first() {
+    all_fixes();
+    let part = make_sloped_step_part(false);
+    let e1 = edge_at(&part, [8.0, 0.0, 0.0]);
+    let e2 = edge_at(&part, [18.0, 0.0, 0.0]);
+    for r in [3.0, 15.0] {
+        let volumes = [[e1, e2], [e2, e1]].map(|edges| {
+            let b = part.copy().unwrap();
+            blend(&b, Blend::Round, &edges, &[r, r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("r={r} {edges:?}: refused: {e:?}"));
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r={r}");
+            volume(&b)
+        });
+        assert!(rel(volumes[0], volumes[1]) < 1e-12, "r={r}: {volumes:?}");
+    }
+}
+
+/// Two step corners in one body (solidcore#3314), at the web's two ends (y = 0 and y = 60),
+/// whose picked edges share no vertex: each is ordered on its own, its vertical wall's round
+/// first. Picked as narrow A, wide A, wide B, narrow B, the two ends' colourings start on
+/// opposite sides; ordering the whole pick by one end would refuse the other. Picked that way
+/// and with every edge's sides the same way round, the body builds the same to the volume's
+/// last digits.
+#[test]
+fn two_separate_step_corners_are_each_ordered_on_their_own() {
+    all_fixes();
+    let part = make_sloped_step_part(false);
+    let far: Vec<Curve> = {
+        let pts = [
+            [0.0, 60.0, 0.0],
+            [0.0, 60.0, -100.0],
+            [0.0, 140.0, -100.0],
+            [0.0, 140.0, -60.0],
+        ];
+        (0..pts.len())
+            .map(|i| Curve::Line {
+                start: pts[i],
+                end: pts[(i + 1) % pts.len()],
+            })
+            .collect()
+    };
+    let cheek = extrude(
+        &far,
+        [1.0, 0.0, 0.0],
+        16.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let part = solidcore_ops::boolean::boolean(part, cheek, solidcore_ops::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let narrow_a = edge_at(&part, [8.0, 0.0, 0.0]);
+    let wide_a = edge_at(&part, [18.0, 0.0, 0.0]);
+    let narrow_b = edge_at(&part, [8.0, 60.0, 0.0]);
+    let wide_b = edge_at(&part, [18.0, 60.0, 0.0]);
+    let r = 5.0;
+    let volumes = [
+        [narrow_a, wide_a, wide_b, narrow_b],
+        [narrow_a, wide_a, narrow_b, wide_b],
+    ]
+    .map(|edges| {
+        let b = part.copy().unwrap();
+        blend(&b, Blend::Round, &edges, &[r; 4], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{edges:?}: refused: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{edges:?}");
+        assert_eq!(b.solid_count().unwrap(), 1, "{edges:?}");
+        volume(&b)
+    });
+    assert!(rel(volumes[0], volumes[1]) < 1e-12, "{volumes:?}");
 }
 
 /// SolidCraft #24772: a slot cut into a ring using an intersection with a wide planar slab
@@ -22478,10 +22822,13 @@ fn a_crease_that_leaves_a_round_before_the_face_between_is_refused_in_words() {
 /// degrees; above it the material between the sloped face and the wall turns
 /// acos(1.5 / 20.056) = 85.7 degrees. Both pieces lie on the one upright line, so on the
 /// sloped face their rounds' rails are upright lines too, r cot(175.7 / 2) = 0.04 r and
-/// r cot(85.7 / 2) = 1.08 r from it: side by side, never crossing. There is no mitre; the
-/// step between the two rounds is not built, and the refusal says so in words.
+/// r cot(85.7 / 2) = 1.08 r from it: side by side, never crossing. There is no mitre; the two
+/// rounds are built in turns (solidcore#3314), each ending on the pocket floor's plane z = 2.5.
+/// Both pieces are upright and end on level planes (the bottom, the floor, the top), so each
+/// takes off a prism of section `r^2 (cot(a/2) - (pi - a)/2)` for its material angle `a`.
+/// (Before solidcore#3314 the step was refused in words.)
 #[test]
-fn rounds_running_on_into_each_other_past_a_pocket_floor_are_refused_in_words() {
+fn rounds_running_on_into_each_other_past_a_pocket_floor_build_in_turns() {
     use solidcore_ops::{boolean::boolean, BooleanOp};
     rig_fixes();
     let outline = [
@@ -22516,16 +22863,28 @@ fn rounds_running_on_into_each_other_past_a_pocket_floor_are_refused_in_words() 
         edge_at(&body, [30.0, 15.0, 1.0]),
         edge_at(&body, [30.0, 15.0, 3.0]),
     ];
-    match blend(&body, Blend::Round, &edges, &[0.15], &[], Corners::Filled) {
-        Err(Error::CornerUnsupported {
-            why: Some(why),
-            at: Some(at),
-        }) if why.contains(
-            "two rounds side by side round a vertex of four edges would meet in a step there",
-        ) && at == [30.0, 15.0, 2.5] => {}
-        other => panic!("refused as {other:?}"),
-    }
-    assert_eq!(volume(&body), before);
+    let made = blend(&body, Blend::Round, &edges, &[0.15], &[], Corners::Filled)
+        .unwrap_or_else(|e| panic!("the run-on rounds are refused: {e:?}"));
+    assert_eq!(made.dropped, [false, false]);
+    assert!(body.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(body.solid_count().unwrap(), 1);
+    // the material angles in plan: below the floor between (-20, -1.5) and (20, 0), above it
+    // between (-20, -1.5) and the wall's (0, -1)
+    let angle = |u: [f64; 2], v: [f64; 2]| {
+        let (n, m) = (det::hypot(u[0], u[1]), det::hypot(v[0], v[1]));
+        det::acos((u[0] * v[0] + u[1] * v[1]) / (n * m))
+    };
+    let r = 0.15_f64;
+    let section = |a: f64| r * r * (1.0 / det::tan(a / 2.0) - (PI - a) / 2.0);
+    let below = angle([-20.0, -1.5], [20.0, 0.0]);
+    let above = angle([-20.0, -1.5], [0.0, -1.0]);
+    let removed = 2.5 * section(below) + 1.5 * section(above);
+    let after = volume(&body);
+    assert!(
+        rel(after, before - removed) < 1e-9,
+        "removed {} for {removed}",
+        before - after
+    );
 }
 
 /// The blend of radius `r` on `edges` of `body` is refused as a corner not supported, at `at`,
@@ -29338,6 +29697,225 @@ fn issue_31695_boss_foot_runs_out_over_round_disc_rim() {
     );
 }
 
+/// tangency-labs/solidcore#3314 (T-391): a block 100 x 100 x 50 with a slot cut from its top
+/// (x 40..60, 20 deep), whose front edge of the slot's floor has a 30 mm round down to the
+/// block's bottom, then a 5 mm round along the block's bottom front edge. That edge runs on
+/// tangentially into the bottom edge of the 30 mm round at x = 40 and x = 60: four edges meet
+/// there, the two picked running on into each other, and rounded together their rounds would
+/// meet in a step on the bottom face, which no corner builds (`EndFaceMitreRailsRunOn`, the
+/// refusal on main). Built in two turns (the middle and the outer sides), each ending at the
+/// vertex, it is one valid solid whose volume is the closed form's: the plane/plane round
+/// `(1 - pi/4) r^2` per mm on the 80 mm outside the slot, and on the 20 mm under it the
+/// section between the bottom, the 30 mm circle and a 5 mm circle tangent to both, worked
+/// out exactly (the ball's arc there turns back past its foot, so its inside is taken off).
+#[test]
+fn a_round_running_on_into_an_earlier_round_builds_in_turns() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+
+    all_fixes();
+    let block = make_box([0.0, 0.0, 0.0], [100.0, 100.0, 50.0]).unwrap();
+    let slot = make_box([40.0, -10.0, 30.0], [20.0, 60.0, 20.0]).unwrap();
+    let body = boolean(block, slot, BooleanOp::Subtract).unwrap().unwrap();
+    blend(
+        &body,
+        Blend::Round,
+        &[edge_at(&body, [50.0, 0.0, 30.0])],
+        &[30.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let before = body.volume(1e-12).unwrap();
+    let edges = [[20.0, 0.0, 0.0], [50.0, 0.0, 0.0], [80.0, 0.0, 0.0]].map(|p| edge_at(&body, p));
+    let made = blend(&body, Blend::Round, &edges, &[5.0; 3], &[], Corners::Filled)
+        .unwrap_or_else(|e| panic!("the run-on round is refused: {e:?}"));
+    assert_eq!(made.dropped, [false; 3]);
+    assert!(body.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(body.solid_count().unwrap(), 1);
+    // the closed form: under the slot, the 30 mm circle centred (y 30, z 0), a 5 mm ball on
+    // the bottom tangent to it inside, its centre at y = 30 - sqrt(25^2 - 5^2)
+    let (big, r) = (30.0_f64, 5.0_f64);
+    let yc = big - ((big - r).powi(2) - r * r).sqrt();
+    let yt = big + (yc - big) * big / (big - r);
+    let area = |u: f64, a: f64| (u * (a * a - u * u).sqrt() + a * a * (u / a).asin()) / 2.0;
+    let under_circle = area(yt - big, big) - area(-big, big);
+    let under_ball = r * (yc - yt) - (area(0.0, r) - area(yt - yc, r));
+    let ball_inside = 2.0 * (area(yt - yc, r) - area(-r, r));
+    let section = under_circle + under_ball - ball_inside;
+    let removed = 20.0 * section + 80.0 * (1.0 - PI / 4.0) * r * r;
+    let after = body.volume(1e-12).unwrap();
+    assert!(
+        rel(after, before - removed) < 1e-9,
+        "removed {} for {removed}",
+        before - after
+    );
+}
+
+/// Rounds `edge` of `b` at `r` and requires the refusal of a round that would lose the hole or
+/// boss inside its band ([`Error::BandFeatureLost`], solidcraft#33635-#33637): the kind, its
+/// rim's middle within 1e-6 of `at`, and `b` left as it was.
+fn refused_for_losing(b: &Body, edge: usize, r: f64, kind: blend::BandFeatureKind, at: [f64; 3]) {
+    let before = b.volume(1e-10).unwrap();
+    match blend(b, Blend::Round, &[edge], &[r], &[], Corners::Filled) {
+        Err(Error::BandFeatureLost { kind: k, at: p }) => {
+            assert_eq!(k, kind);
+            let d = (0..3).map(|i| (p[i] - at[i]).powi(2)).sum::<f64>().sqrt();
+            assert!(d < 1e-6, "{p:?} {at:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(b.volume(1e-10).unwrap().to_bits(), before.to_bits());
+}
+
+/// The block of SCX's concave-band cases: 40 x 30 x 20 with a 40 x 10 x 10 step on it.
+fn stepped_block() -> Body {
+    solidcore_ops::boolean::boolean(
+        make_box([0.0; 3], [40.0, 30.0, 20.0]).unwrap(),
+        make_box([0.0, 0.0, 20.0], [40.0, 10.0, 10.0]).unwrap(),
+        solidcore_ops::BooleanOp::Union,
+    )
+    .unwrap()
+    .unwrap()
+}
+
+/// A hole kept inside a rim's round band (SCX `kept-hole-in-rim-band-loses-void`,
+/// solidcraft#33635): a cylinder of radius 20 and height 10 with a hole of radius 0.5 at radius
+/// 18.5 down to z 8, its top rim rounded 3. The round's band on the top runs in to radius 17,
+/// so the hole's rim lies in it. The round made lost the hole's void below the round
+/// (12331.79, the rounded cylinder alone): refused, naming the hole at its rim's middle.
+#[test]
+fn a_round_that_would_lose_a_hole_in_its_band_is_refused() {
+    all_fixes();
+    let b = solidcore_ops::boolean::boolean(
+        make_cylinder([0.0; 3], 20.0, 10.0).unwrap(),
+        make_cylinder([18.5, 0.0, 8.0], 0.5, 5.0).unwrap(),
+        solidcore_ops::BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let rim = edge_at(&b, [-20.0, 0.0, 10.0]);
+    refused_for_losing(
+        &b,
+        rim,
+        3.0,
+        blend::BandFeatureKind::Hole,
+        [18.5, 0.0, 10.0],
+    );
+}
+
+/// A boss inside a concave round's band (SCX `concave-band-boss-lost`, solidcraft#33636): a boss
+/// of radius 0.5, height 2 at (20, 12) on the low top of [`stepped_block`], the step's foot
+/// rounded 3 (its band on the low top runs out to y 13). The round made dropped the boss:
+/// refused, naming the boss.
+#[test]
+fn a_concave_round_that_would_lose_a_boss_in_its_band_is_refused() {
+    all_fixes();
+    let b = solidcore_ops::boolean::boolean(
+        stepped_block(),
+        make_cylinder([20.0, 12.0, 20.0], 0.5, 2.0).unwrap(),
+        solidcore_ops::BooleanOp::Union,
+    )
+    .unwrap()
+    .unwrap();
+    let foot = edge_at(&b, [5.0, 10.0, 20.0]);
+    refused_for_losing(
+        &b,
+        foot,
+        3.0,
+        blend::BandFeatureKind::Boss,
+        [20.0, 12.0, 20.0],
+    );
+}
+
+/// A hole whose mouth a concave round covers (SCX `concave-fill-hole-filled`,
+/// solidcraft#33637): a hole of radius 0.5 at (20, 12) down to z 18 in the low top of
+/// [`stepped_block`], the step's foot rounded 3. The round made filled the hole, its 2 mm
+/// below the old top too: refused, naming the hole. (Whether to build the sealed void is the
+/// owner's call.)
+#[test]
+fn a_concave_round_that_would_fill_a_hole_in_its_band_is_refused() {
+    all_fixes();
+    let b = solidcore_ops::boolean::boolean(
+        stepped_block(),
+        make_cylinder([20.0, 12.0, 18.0], 0.5, 5.0).unwrap(),
+        solidcore_ops::BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let foot = edge_at(&b, [5.0, 10.0, 20.0]);
+    refused_for_losing(
+        &b,
+        foot,
+        3.0,
+        blend::BandFeatureKind::Hole,
+        [20.0, 12.0, 20.0],
+    );
+}
+
+/// A radial hole drilled into a cylinder's side inside its top rim's round band (#33618's
+/// body before its draft): a cylinder of radius 20 and height 60 with a hole of radius 0.5
+/// along x from (10, 0, 59) out through the side, the top rim rounded 2 (its band on the side
+/// runs down to z 58). The round made dropped the hole: refused, naming the hole where its rim
+/// is on the side (the middle of its rim's sampled points: the rim crosses the side's seam, so
+/// it is two edges, and their samples are not spread evenly round it, within 0.1 of z 59).
+#[test]
+fn a_round_that_would_lose_a_radial_hole_in_its_band_is_refused() {
+    all_fixes();
+    let drill = make_cylinder([0.0; 3], 0.5, 20.0).unwrap();
+    // z onto x, then to the hole's start
+    drill
+        .transform(&[
+            [0.0, 0.0, -1.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [10.0, 0.0, 59.0, 1.0],
+        ])
+        .unwrap();
+    let b = solidcore_ops::boolean::boolean(
+        make_cylinder([0.0; 3], 20.0, 60.0).unwrap(),
+        drill,
+        solidcore_ops::BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let rim = edge_at(&b, [0.0, -20.0, 60.0]);
+    let before = b.volume(1e-10).unwrap();
+    match blend(&b, Blend::Round, &[rim], &[2.0], &[], Corners::Filled) {
+        Err(Error::BandFeatureLost {
+            kind: blend::BandFeatureKind::Hole,
+            at,
+        }) => assert!(
+            at[0] > 19.9 && at[1].abs() < 1e-6 && (at[2] - 59.0).abs() < 0.1,
+            "{at:?}"
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(b.volume(1e-10).unwrap().to_bits(), before.to_bits());
+}
+
+/// A hole away from a round's band is left to the round as before: a cylinder of radius 20 and
+/// height 10 with a hole of radius 0.5 at radius 10 down to z 8, its top rim rounded 3, the
+/// hole's whole void kept: `4000 pi`, less the spandrel `(1 - pi/4) 9` turned at `20 - c`
+/// (Pappus, `c = (10 - 3 pi) / (3 (4 - pi)) 3`), less `pi 0.25 2`.
+#[test]
+fn a_round_beside_a_hole_out_of_its_band_keeps_the_hole_whole() {
+    all_fixes();
+    let b = solidcore_ops::boolean::boolean(
+        make_cylinder([0.0; 3], 20.0, 10.0).unwrap(),
+        make_cylinder([10.0, 0.0, 8.0], 0.5, 5.0).unwrap(),
+        solidcore_ops::BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let rim = edge_at(&b, [-20.0, 0.0, 10.0]);
+    blend(&b, Blend::Round, &[rim], &[3.0], &[], Corners::Filled).unwrap();
+    let (a, c) = spandrel(3.0);
+    let want = 4000.0 * PI - 2.0 * PI * (20.0 - c) * a - PI * 0.25 * 2.0;
+    let v = b.volume(1e-10).unwrap();
+    assert!(rel(v, want) < 1e-9, "{v} {want}");
+}
+
 /// #33398: equal-radius flange-foot fillet across prior hub-to-bar corner blends
 /// (NIST MBE PMI CTC-05 geometry: R = 11 in flange, R = 6 in hub, 5.5 in cross-bar,
 /// all rounds R = 0.25 in = 6.35 mm).
@@ -30513,6 +31091,318 @@ fn a_cavity_walls_foot_rounded_past_a_pocket_touching_it_runs_on_across_the_pock
         let (got, want) = (volume(&b) - before, added(r));
         assert!(rel(got, want) < 1e-9, "r {r}: {got} vs {want}");
     }
+}
+
+/// A round that runs out onto a cone it is tangent to leaves the cone a cone (SolidCraft ticket
+/// 7253, tangency-labs/scx#79).
+///
+/// Two frusta about +Z through (0, 0) and (30, 0), radius 10 at z = 0, 20 high, narrowing at
+/// 5 degrees, and a slab between them, z = 0 to 10, whose side planes y = +/-(10 - z tan 5) are
+/// tangent to both frusta along a ruling. The slab's top edge on the -Y side is rounded; the
+/// round runs out onto both frusta, and its End there is capped by a patch on the frustum's
+/// cone. Where the frustum is one face, the patch's surface is that cone. Where it is two (the
+/// part as SolidCraft builds it from a sketch: the stadium round the circles joined on splits
+/// each frustum at its tangent rulings and its rim at z = 10), the patch's face is a half-turn
+/// cone, extended for the End as a spline net, and the patch was that spline: two 3-edged
+/// spline faces lying on the cones. It is the face's own cone now, so the patch joins the cone
+/// face beside it.
+mod round_runs_out_onto_cone {
+    use super::common::{all_fixes, edge_at, kernel_copy, rel, volume};
+    use solidcore::math::det;
+    use solidcore::surface::surface::SurfaceKind;
+    use solidcore_ops::blend::{blend, Blend, Corners};
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+    use solidcore_ops::{make_cone, Body, CheckLevel};
+
+    const TAPER_DEG: f64 = 5.0;
+
+    /// The part built here: each frustum one cone face.
+    fn body() -> Body {
+        let t = det::tan(TAPER_DEG.to_radians());
+        let top = 20.0;
+        let cone = |x: f64| make_cone([x, 0.0, 0.0], 10.0, 10.0 - top * t, top).unwrap();
+        let h = 10.0;
+        let w = 10.0 - h * t;
+        let p = [[-10.0, 0.0], [10.0, 0.0], [w, h], [-w, h]];
+        let profile: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: [0.0, p[i][0], p[i][1]],
+                end: [0.0, p[(i + 1) % 4][0], p[(i + 1) % 4][1]],
+            })
+            .collect();
+        let slab = extrude(
+            &profile,
+            [1.0, 0.0, 0.0],
+            30.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let joined = boolean(cone(0.0), slab, BooleanOp::Union).unwrap().unwrap();
+        boolean(joined, cone(30.0), BooleanOp::Union)
+            .unwrap()
+            .unwrap()
+    }
+
+    /// The part as SolidCraft 0.67.1 built it from the reporter's sketch (ticket 7253, a public
+    /// test case): each frustum two cone faces, and the sketch's tangent lines off tangent by
+    /// 3e-10 mm.
+    fn app_body() -> Body {
+        let record: solidcore_record::brep::Brep = serde_json::from_str(include_str!(
+            "data/ticket_7253_frusta_and_stadium.record.json"
+        ))
+        .unwrap();
+        Body::from_record(&record, true).unwrap().0
+    }
+
+    /// The kinds of the body's faces that are neither planes nor cones (a cylinder is a cone
+    /// here), and its face count.
+    fn others(b: &Body) -> (Vec<String>, usize) {
+        let (_, made) = kernel_copy(b);
+        let mut other = Vec::new();
+        for &f in made.face_list() {
+            let s = made.face(f).unwrap().surface.as_ref().unwrap();
+            if !matches!(s.kind(), SurfaceKind::Plane(_) | SurfaceKind::Cone(_)) {
+                other.push(format!("{f:?}: {}", super::surface_kind_name(s)));
+            }
+        }
+        (other, made.face_list().len())
+    }
+
+    #[test]
+    fn a_round_running_out_onto_tangent_frusta_leaves_them_cones() {
+        all_fixes();
+        let w = 10.0 - 10.0 * det::tan(TAPER_DEG.to_radians());
+        for r in [1.0, 3.0] {
+            let mut volumes = Vec::new();
+            // the faces before the round, and after: the round added, no other face
+            for (build, faces) in [(body as fn() -> Body, 8), (app_body, 10)] {
+                let b = build();
+                assert_eq!(others(&b), (vec![], faces), "r {r}: before");
+                let e = edge_at(&b, [15.0, -w, 10.0]);
+                blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled).unwrap();
+                b.check_solid().unwrap();
+                assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
+                assert_eq!(others(&b), (vec![], faces + 1), "r {r}: after");
+                volumes.push(volume(&b));
+            }
+            // one part either way: its frusta held as one face or two, and its sketch's lines
+            // tangent within 3e-10 mm (a volume change of about 3e-10 times the 30 mm by 10 mm
+            // sides, 1e-7 mm^3, far within this)
+            let [one, two] = volumes[..] else {
+                unreachable!()
+            };
+            assert!((one - two).abs() <= 1e-9 * one, "r {r}: {one} vs {two}");
+        }
+    }
+
+    /// A blend of the reporter's part cancelled at any point either stops with
+    /// [`solidcore_ops::Error::Cancelled`], the part left as it was, or (a cancel in the last
+    /// stretch of the work, which the blend finishes as main does) gives the result it gives
+    /// uncancelled: never another one. rev-51: the trial of an End's patch on its face's cone
+    /// runs on a kernel of its own sharing the blend's cancel token, and a cancelled trial is
+    /// never taken as a failed one, which would build the patch on the spline copy (13 faces,
+    /// 2 of them splines). The round's polls are counted once; the blend is then cancelled at
+    /// about 150 points spread over them and at each of the last 10.
+    #[test]
+    fn a_cancel_anywhere_in_the_round_onto_the_frusta_never_builds_another_result() {
+        use solidcore_ops::cancel::{self, CancelToken};
+        all_fixes();
+        let w = 10.0 - 10.0 * det::tan(TAPER_DEG.to_radians());
+        let round = |token: &CancelToken| {
+            let b = app_body();
+            let before = volume(&b);
+            let e = edge_at(&b, [15.0, -w, 10.0]);
+            let made = cancel::within(token, || {
+                blend(&b, Blend::Round, &[e], &[3.0], &[], Corners::Filled)
+            });
+            (made.map(|_| ()), before, b)
+        };
+        let counted = CancelToken::after_polls(u64::MAX);
+        let (built, _, whole) = round(&counted);
+        built.unwrap();
+        let polls = counted.polls().unwrap();
+        let (want_volume, want_faces) = (volume(&whole), others(&whole));
+        assert_eq!(want_faces, (vec![], 11), "uncancelled");
+        let step = (polls / 150).max(1);
+        let ats: Vec<u64> = (1..=polls)
+            .step_by(usize::try_from(step).unwrap())
+            .chain(polls.saturating_sub(9)..=polls)
+            .collect();
+        let mut stopped = 0;
+        for at in ats {
+            let (made, before, b) = round(&CancelToken::after_polls(at));
+            match made {
+                Err(solidcore_ops::Error::Cancelled) => {
+                    stopped += 1;
+                    assert!(
+                        volume(&b).to_bits() == before.to_bits(),
+                        "cancelled at poll {at} of {polls}: the part changed"
+                    );
+                }
+                Ok(()) => {
+                    assert_eq!(others(&b), want_faces, "cancelled at poll {at} of {polls}");
+                    assert!(
+                        rel(volume(&b), want_volume) < 1e-12,
+                        "cancelled at poll {at} of {polls}: {} vs {want_volume}",
+                        volume(&b)
+                    );
+                }
+                Err(e) => panic!("cancelled at poll {at} of {polls}: {e:?}"),
+            }
+        }
+        assert!(stopped > 0, "some cancel stops the blend");
+    }
+}
+
+/// SCX 187 (tangency-labs/solidcraft#34108): a low block 15 x 7 x 4 leaning back (its front face
+/// y = -1 + z / 4, the block less the half space in front of it), joined to a tall block x 10..20,
+/// y -2..6, z 0..8 whose face x = 10 meets a cylinder R sqrt(18) about (c, 3) (c = 7: a groove
+/// cut into it; c = 13: the cylinder's piece added, a bulge). The low block's front top edge,
+/// from x = 0 to the tall block, ends at (10, 0, 4) on two faces: the plane x = 10 (on the
+/// front face's side, y < 0) and the cylinder (on the top's, y > 0). Rounded at r it was refused
+/// (`PointersInvalid`): the End took one of the two faces as its end face. The round takes off
+/// its section between the top and the front face, at each point of it across x from 0 to
+/// x = 10 where y < 0, and to the cylinder, c +- sqrt(18 - (y - 3)^2), where y > 0: integrated
+/// over the section's arc, z = 4 - r + r sin t.
+#[test]
+fn a_round_ending_on_two_faces_meeting_at_its_end_runs_to_each() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    use std::f64::consts::FRAC_PI_2;
+    all_fixes();
+    let k = 0.25_f64;
+    // a rotation about `axis` by `angle`, as `Body::transform` takes it (row j the image of axis j)
+    let turn = |axis: [f64; 3], angle: f64| {
+        let n = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+        let (x, y, z) = (axis[0] / n, axis[1] / n, axis[2] / n);
+        let (s, c) = angle.sin_cos();
+        let t = 1.0 - c;
+        let r = [
+            [t * x * x + c, t * x * y - s * z, t * x * z + s * y],
+            [t * x * y + s * z, t * y * y + c, t * y * z - s * x],
+            [t * x * z - s * y, t * y * z + s * x, t * z * z + c],
+        ];
+        let mut m = [[0.0; 4]; 4];
+        for (i, row) in r.iter().enumerate() {
+            for (j, v) in row.iter().enumerate() {
+                m[j][i] = *v;
+            }
+        }
+        m[3][3] = 1.0;
+        m
+    };
+    let body = |c: f64| {
+        let low = make_box([0.0, -1.0, 0.0], [15.0, 7.0, 4.0]).unwrap();
+        let front = make_box([0.0, -500.0, -500.0], [1000.0, 1000.0, 1000.0]).unwrap();
+        front.transform(&turn([0.0, 0.0, 1.0], -FRAC_PI_2)).unwrap();
+        front.transform(&turn([1.0, 0.0, 0.0], -k.atan())).unwrap();
+        let mut shift = [[0.0; 4]; 4];
+        for (i, row) in shift.iter_mut().enumerate() {
+            row[i] = 1.0;
+        }
+        shift[3][1] = -1.0;
+        front.transform(&shift).unwrap();
+        let low = boolean(low, front, BooleanOp::Subtract).unwrap().unwrap();
+        let block = make_box([10.0, -2.0, 0.0], [10.0, 8.0, 8.0]).unwrap();
+        let cylinder = make_cylinder([c, 3.0, -1.0], 18f64.sqrt(), 10.0).unwrap();
+        let tall = if c < 10.0 {
+            boolean(block, cylinder, BooleanOp::Subtract)
+                .unwrap()
+                .unwrap()
+        } else {
+            let piece = make_box([0.0, -1.0, 0.0], [10.0, 8.0, 8.0]).unwrap();
+            let piece = boolean(cylinder, piece, BooleanOp::Intersect)
+                .unwrap()
+                .unwrap();
+            boolean(block, piece, BooleanOp::Union).unwrap().unwrap()
+        };
+        boolean(low, tall, BooleanOp::Union).unwrap().unwrap()
+    };
+    let taken = |c: f64, r: f64| {
+        let disc = |u: f64| {
+            0.5 * (u * (18.0 - u * u).max(0.0).sqrt()
+                + 18.0 * (u / 18f64.sqrt()).clamp(-1.0, 1.0).asin())
+        };
+        let across = |y0: f64, y1: f64| {
+            let mut sum = 0.0;
+            let mut y0 = y0;
+            if y0 < 0.0 {
+                sum += 10.0 * (y1.min(0.0) - y0);
+                y0 = 0.0;
+            }
+            if y1 > y0 {
+                let bulge = if c < 10.0 { 1.0 } else { -1.0 };
+                sum += c * (y1 - y0) + bulge * (disc(y1 - 3.0) - disc(y0 - 3.0));
+            }
+            sum
+        };
+        let q1 = (1.0 + k * k).sqrt();
+        let (zc, yc) = (4.0 - r, r * (q1 - k));
+        let t0 = (k / q1).asin();
+        let n = 20_000;
+        let step = (FRAC_PI_2 - t0) / f64::from(n);
+        let mut sum = 0.0;
+        for i in 0..=n {
+            let t = t0 + f64::from(i) * step;
+            let weight = if i == 0 || i == n {
+                1.0
+            } else if i % 2 == 1 {
+                4.0
+            } else {
+                2.0
+            };
+            let z = zc + r * t.sin();
+            sum += weight * across(-k * (4.0 - z), yc - r * t.cos()) * r * t.cos();
+        }
+        sum * step / 3.0
+    };
+    for c in [7.0, 13.0] {
+        for r in [0.5, 1.0, 2.0] {
+            let b = body(c);
+            let before = volume(&b);
+            let e = nearest_edge(&b, [5.0, 0.0, 4.0]);
+            let made = blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("c {c} r {r}: {e:?}"));
+            assert_eq!(made.dropped, [false], "c {c} r {r}");
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "c {c} r {r}");
+            let (got, want) = (before - volume(&b), taken(c, r));
+            assert!(rel(got, want) < 1e-9, "c {c} r {r}: {got} vs {want}");
+        }
+    }
+}
+
+/// A hole inside a rim round's band that the round keeps: a cylinder of radius 20 and height 10
+/// with a hole of radius 0.5 at radius 17.2 down to z 8, its top rim rounded 3 (the band runs in
+/// to radius 17, so the hole's rim reaches into it). The round leaves the hole's void below its
+/// face, so the island's probe stays in the void and the round is built: the hole is still there
+/// (a point in it is outside the part), and the part is smaller than the rounded cylinder by
+/// most of the hole: at least the part of it under z 9.5 (`pi 0.25 1.5`), at most all of it
+/// (`pi 0.25 2`).
+#[test]
+fn a_round_that_keeps_a_hole_in_its_band_is_built() {
+    all_fixes();
+    let b = solidcore_ops::boolean::boolean(
+        make_cylinder([0.0; 3], 20.0, 10.0).unwrap(),
+        make_cylinder([17.2, 0.0, 8.0], 0.5, 5.0).unwrap(),
+        solidcore_ops::BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let rim = edge_at(&b, [-20.0, 0.0, 10.0]);
+    blend(&b, Blend::Round, &[rim], &[3.0], &[], Corners::Filled).unwrap();
+    assert_eq!(
+        b.classify_point([17.2, 0.0, 8.5]).unwrap(),
+        solidcore_ops::PointClass::Outside
+    );
+    let (a, c) = spandrel(3.0);
+    let rounded = 4000.0 * PI - 2.0 * PI * (20.0 - c) * a;
+    let lost = rounded - b.volume(1e-10).unwrap();
+    assert!(
+        lost > PI * 0.25 * 1.5 && lost < PI * 0.25 * 2.0 + 1e-9,
+        "{lost}"
+    );
 }
 
 /// A ball of radius `r` about the origin with everything above z = `top` cut away: a hemisphere

@@ -619,6 +619,23 @@ the two vertices the model has; q ≥ k keeps a ∝ s^(k/2) at P. Every point of
 is certified as that rib is, against E moved by λ(t) n at the section t; a standoff past what the
 model allows is refused as before (`blend::fillet_geom::tangent_end_rib::Standoff`).
 
+**A tangent end crossed at a small angle.** T is taken as tangent within the corner's angle
+tolerance, so E may cross F along T at a small angle θ where it would touch it. Where E turns away
+from the blend there, E stands off F by θ a + ½ Δκ a², and the round's end curve is the branch
+through P of the hyperbola θ a + ½ Δκ a² = c s²: a = A (√(1 + (s/s₀)²) − 1), with A = θ/Δκ and
+s₀ = θ/√(2 c Δκ). It leaves P along the section, not along the node's branch, and turns onto that
+branch (its asymptote, which passes A behind P) within the knee s₀, on the radius r θ at P; as
+θ → 0 it is the tangent end's straight branch. The end is still built from P outward, in the round's
+own t = s, with its stations refined where the fit is off the curve: the knee is shorter than any
+uniform spacing as θ → 0. This holds on analytic walls as on free-form ones. Against the whole end
+curve the knee is a sharp turn, and the model check reads it as a kink where r θ falls below its
+scale for the edge, a ten-thousandth of the curve's size. There the end rib's edge is cut where the
+knee ends, at s₀: two edges on the one curve, each read at its own size, the geometry and every
+tolerance as they were; a rib that passes as one edge stays one edge
+(`blend::fillet_executive::session::end_rib_knees`). Where E turns into the blend instead, the
+branch through P runs outside the round, and the end curve starts where the rail crosses E a second
+time, 2A before P: that end is not built from P, and is refused.
+
 **A tangent end on a wall held as two faces.** The face across the seam T may reach the rail's
 other side edge only through a second face of the same wall: a cylinder cut at the level of the
 face it stands on, or built in layers as two cylinders that agree within the model's tolerance.
@@ -690,7 +707,27 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   own faces, and no vertex or face has all its edges blended, the swallow is decided from those
   lines before anything is built, and each edge's prism, carried along its line, is cut from the
   part as it was (`blend::run_out::plan_past_swallowed_edges`). Tests: `blend_room.rs`
-  `a_short_edge_between_two_mitred_blends_is_swallowed_by_their_bands`.
+  `a_short_edge_between_two_mitred_blends_is_swallowed_by_their_bands`, `blend_crossing.rs`
+  `rounds_converging_onto_a_rounded_cap_build_past_the_cap_s_swallow`.
+  Two parallel edges of a flat strip blended so wide that their bands into the strip together
+  reach past its width swallow it, where the faces beyond the strip make a convex corner past it
+  (`swallowed_strips`; between parallel faces, a box end's sides, the full round and the refusal past
+  it stay the executives'). Two rounds of one radius and nothing
+  else roll off the strip onto the faces beyond it: one round of the corner those faces' planes
+  make, as if the strip were not there, where its contact lines lie on them past the strip and
+  its ball stays clear of the strip (`onto_faces_beyond`). Otherwise (chamfers, rounds in a
+  chain) the blends meet each other in a crease along it, what their prisms take off together,
+  neither band ending on the strip. Test: `blend_room.rs`
+  `both_edges_of_a_strip_blended_wider_than_it_swallow_it`.
+  A convex blend refused where its bands swallow a small face bounded by picked edges (every
+  vertex of the face ends a picked edge of it, two or more of its edges are picked, and its other
+  edges are short, at most four sizes: a corner cut whose top and both uprights are rounded with
+  the cube's top edges) is built as the blend of the part with that face taken out and its
+  neighbours extended to meet (Delete Face's heal): the picked edges kept and the new edges
+  between faces across picked edges of it are blended, and the result is taken only where it lies
+  within the part as it was, so the heal's fill is all taken off again. Every face is the kernel's
+  own. (`blend::consume`, ops `blend::consume::blend_consuming_faces`.) Test: `blend_room.rs`
+  `a_corner_of_rounds_swallows_a_small_cut_of_its_upright_edge`.
   Where the rounded edges meet G1 at a vertex of three edges and the side edge leaves the
   vertex along one of them (a chamfer's top edge running tangent into a cone's rim, the cone
   cutting into the chamfer), the face between that edge and the side edge closes to a point
@@ -1199,7 +1236,7 @@ certificate), `fillet_solver` (the trace and the §3.3 checks), `fillet_overflow
 |---|---|
 | [#2400](https://github.com/tangency-labs/solidcore/issues/2400) | delete the old corner hierarchy |
 | [#2361](https://github.com/tangency-labs/solidcore/issues/2361) | several concave rounds at one vertex; mixed corners with every edge blended |
-| [#2343](https://github.com/tangency-labs/solidcore/issues/2343) | the Setback beside curved faces. The curved Setback is carried in steps (`blend_setback/curved.rs` is the fill; the ledge corner's Roll-over is a separate build); step 3 (the cylinder's free coefficient) and step 5 (four or more rounds, and the cone grown or placed) are queued |
+| Curved Setback | the Setback beside curved faces (`blend_setback/curved.rs`). A certified unshifted fill keeps its original setbacks. For unequal rounds on a cylinder that need a lift, the free axial coefficient follows the chord between its neighbouring control points. If that curve reaches the trim, the construction looks for a proved fit in the coefficient range bounded by the face. The ledge corner is a Roll-over. |
 | [#2344](https://github.com/tangency-labs/solidcore/issues/2344) | the least certifying setback scale; streamed QP rows |
 | [#2346](https://github.com/tangency-labs/solidcore/issues/2346) | a G2 setback fill beside circular rounds |
 | [#2347](https://github.com/tangency-labs/solidcore/issues/2347) | the G2 setback fill held convex |
