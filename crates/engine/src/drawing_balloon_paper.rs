@@ -117,16 +117,7 @@ pub(crate) fn frame(tips: &[Vec2], around: Aabb2, radius_mm: f64, gap_mm: f64) -
         return Err("a balloon's radius and gap aren't sizes on paper");
     }
     let pitch = 2.0 * radius_mm + gap_mm;
-    let nearest = |t: &Vec2| {
-        let away = [
-            (Side::Top, around.max.y - t.y),
-            (Side::Bottom, t.y - around.min.y),
-            (Side::Left, t.x - around.min.x),
-            (Side::Right, around.max.x - t.x),
-        ];
-        // `min_by` keeps the first of equals.
-        away.into_iter().min_by(|a, b| a.1.total_cmp(&b.1)).map_or(Side::Top, |(side, _)| side)
-    };
+    let nearest = |t: &Vec2| perimeter(*t, around).first().map_or(Side::Top, |(side, _)| *side);
     let mut sides: Vec<Side> = tips.iter().map(nearest).collect();
     let row = |side: Side| matches!(side, Side::Top | Side::Bottom);
     let along = |side: Side, i: usize| tips.get(i).map_or(0.0, |t| if row(side) { t.x } else { t.y });
@@ -137,7 +128,7 @@ pub(crate) fn frame(tips: &[Vec2], around: Aabb2, radius_mm: f64, gap_mm: f64) -
         on
     };
     // A column holds as many balloons as fit beside the boundary, a pitch apart.
-    let height = around.max.y - around.min.y;
+    let height = around.size().y;
     let fits = if height < 2.0 * radius_mm { 0 } else { ((height + gap_mm) / pitch).floor() as usize };
     let middle = around.center().y;
     for column in [Side::Left, Side::Right] {
@@ -200,12 +191,21 @@ pub struct Placement {
     radius: f64,
 }
 
-/// Other points on the same four rows, ordered by distance to the arrowhead.
-pub(crate) fn sides(tip: Vec2, boundary: Aabb2, radius: f64, gap: f64) -> [Vec2; 4] {
-    let outer = boundary.inflated(radius + gap);
-    let mut places = [Vec2::new(tip.x, outer.max.y), Vec2::new(tip.x, outer.min.y), Vec2::new(outer.min.x, tip.y), Vec2::new(outer.max.x, tip.y)];
-    places.sort_by(|a, b| a.dist(tip).total_cmp(&b.dist(tip)));
+/// Perpendicular choices on the four boundary lines. Equal distances keep the same
+/// top, bottom, left, right ordering for both initial placement and replanning.
+fn perimeter(tip: Vec2, bounds: Aabb2) -> [(Side, Vec2); 4] {
+    let mut places = [
+        (Side::Top, Vec2::new(tip.x, bounds.max.y)),
+        (Side::Bottom, Vec2::new(tip.x, bounds.min.y)),
+        (Side::Left, Vec2::new(bounds.min.x, tip.y)),
+        (Side::Right, Vec2::new(bounds.max.x, tip.y)),
+    ];
+    places.sort_by(|(_, a), (_, b)| a.dist(tip).total_cmp(&b.dist(tip)));
     places
+}
+
+pub(crate) fn sides(tip: Vec2, boundary: Aabb2, radius: f64, gap: f64) -> [Vec2; 4] {
+    perimeter(tip, boundary.inflated(radius + gap)).map(|(_, p)| p)
 }
 
 impl Placement {
