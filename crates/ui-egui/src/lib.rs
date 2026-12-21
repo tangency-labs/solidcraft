@@ -4171,6 +4171,12 @@ impl SolveApp {
             self.start_sketch_edit(opener);
             return;
         }
+        // Edit Feature from a key or command search: the selected feature opens for editing, as
+        // the History bar's own Edit Feature does, rather than running with no feature (#35580).
+        if matches!(id, "timeline.edit" | "timeline.redefine") {
+            self.start_feature_edit();
+            return;
+        }
         if id == "sketch.finish" {
             self.finish_sketch();
             return;
@@ -4608,6 +4614,15 @@ impl SolveApp {
             dialogs::cancel(self);
             self.tool = None;
             self.open_choice_menu(opener, context_menu::Target::EditSketch);
+        }
+    }
+
+    /// Edit Feature started without a feature (a key, command search): the one selected feature,
+    /// else a status line asking for one.
+    fn start_feature_edit(&mut self) {
+        match timeline::selected_feature_ids(self).as_slice() {
+            [id] => self.edit_feature(*id),
+            _ => self.set_status(tr!(self, "timeline.select_one_feature").to_owned(), true),
         }
     }
 
@@ -7664,6 +7679,8 @@ const STARTED_WITH_VALUES: &[&str] = &[
     "sketch.toggle_diameter",
     "sketch.toggle_driven",
     "tab.view.move_to_window",
+    "timeline.edit",
+    "timeline.redefine",
     "view.ambient_occlusion",
     "view.angle_readout",
     "view.layout",
