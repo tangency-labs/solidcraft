@@ -10955,7 +10955,7 @@ mod drafts {
     /// solidcraft#27457 (review Ask 3): a cylinder r 10 x 20 with a blind radial hole r 2 at
     /// mid height whose mouth passes 1e-5 from the +x seam, drafted 3 degrees about z = 0.
     /// Its first, as-given attempt in the local operation is refused: the build cannot trim
-    /// the drafted wall (`FaceTrimsUnavailable`, query::brep::ray, the wall) with its seam
+    /// the drafted wall (`FaceTrimsUnavailable`, `query::brep::ray`, the wall) with its seam
     /// hair-close to the hole's mouth. Turning the wall's seam clear of the hole, the retry,
     /// builds it. The test checks that as-given attempt itself
     /// (`local_operation_simple_as_given`) before the retry builds the body. The drafted wall
@@ -10970,6 +10970,7 @@ mod drafts {
     /// F(R, y+) - F(R, y-) - 6 (y+ - y-), F(R, y) = (y sqrt(R^2 - y^2) + R^2 asin(y / R)) / 2:
     /// 40.281918432358, so 5607.337466873829; 5 faces, 6 edges and 4 vertices.
     #[test]
+    #[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
     fn a_hole_hair_off_the_seam_drafts_on_the_turned_seam_retry() {
         use solidcore::kernel::Kernel;
         use solidcore::math::det;
