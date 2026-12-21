@@ -67,6 +67,50 @@ fn need<T>(value: Option<T>, reason: &'static str) -> Result<T> {
     value.ok_or_else(|| invalid(reason))
 }
 
+/// A cylindrical wall keeps its circular sections when an end cap extends it.
+/// Recognise rational cylinders too, but certify the entire net before choosing
+/// natural continuation. Keep the original parametrisation for the cap's trims.
+fn cylindrical_end_wall(k: &Kernel, surface: &Surface) -> Result<bool> {
+    optional_cylinder_proof(cylindrical_end_wall_proof(k, surface))
+}
+
+fn optional_cylinder_proof(proof: Result<bool>) -> Result<bool> {
+    match proof {
+        Err(error) if error.is_cancelled() => Err(error),
+        // Recognition is optional evidence for Natural, not a new refusal.
+        Err(_) => Ok(false),
+        answer => answer,
+    }
+}
+
+fn cylindrical_end_wall_proof(k: &Kernel, surface: &Surface) -> Result<bool> {
+    match surface.kind() {
+        SurfaceKind::Cone(cone) => Ok(cone.is_cylinder()),
+        SurfaceKind::BSpline(net) => {
+            let Some(analytic) = net.recognised_analytic(k)? else {
+                return Ok(false);
+            };
+            let SurfaceKind::Cone(cone) = analytic.kind() else {
+                return Ok(false);
+            };
+            if !cone.is_cylinder() {
+                return Ok(false);
+            }
+            let frame = cone.rev().position();
+            lies_on(
+                net,
+                &Implicit::Cone {
+                    origin: frame.origin(),
+                    axis: frame.z_axis(),
+                    radius: cone.radius(0.0),
+                    tan_angle: 0.0,
+                },
+            )
+        }
+        _ => Ok(false),
+    }
+}
+
 /// A tangent end's rail can cross a natural boundary beyond the seam's trim.
 /// Continue parallel to that boundary, on which the rib starts.
 fn tangent_end_extension_sides(
@@ -1747,7 +1791,14 @@ impl FilletCorner {
             // there depends on how its curvature differs from the rail's face across the
             // seam, which a linear (G1) extension would not keep (tangency-labs/smlib@856b54e).
             let tangent_end = mixed && (tangent_side[0] || tangent_side[1]);
-            let extension = if tangent_end {
+            // A cylindrical end wall is trimmed, not reshaped. This includes an
+            // unlabelled rational cylinder: mirroring its circular boundary span
+            // would move the neighbouring wall off its original cylinder.
+            let end_surface = need(
+                target.face(face)?.surface.as_ref(),
+                "end face without surface",
+            )?;
+            let extension = if tangent_end || cylindrical_end_wall(k, end_surface)? {
                 crate::surface::extend::Continuity::Natural
             } else {
                 crate::surface::extend::Continuity::Tangent
@@ -2074,6 +2125,58 @@ mod tests {
     use crate::primitive::api_curves::create_line_segment;
     use crate::sweep::api_brep::create_linear_sweep;
     use crate::topology::{edge, Brep, EdgeId, VertexId};
+
+    #[test]
+    fn recognition_error_falls_back_to_tangent_and_round_builds() {
+        use crate::blend::fillet_executive::api::fillet_edges;
+        use crate::error::SolidError;
+        use crate::surface::extend::Continuity;
+
+        let recognised = super::optional_cylinder_proof(Err(SolidError::invalid_input(
+            "recognition test",
+            "injected recognition failure",
+        )))
+        .unwrap();
+        assert!(!recognised);
+        let extension = if recognised {
+            Continuity::Natural
+        } else {
+            Continuity::Tangent
+        };
+        assert_eq!(extension, Continuity::Tangent);
+        let mut k = Kernel {
+            fixes: crate::kernel::UpstreamFixes::all(),
+            ..Kernel::default()
+        };
+        let mut body =
+            crate::primitive::api_primitives::create_box(&mut k, Vec3::ZERO, 10.0, 20.0, 30.0)
+                .unwrap();
+        // Keep the original supports and their curve associations intact. The
+        // executive owns temporary end-face extensions; replacing the body's
+        // surfaces here would leave its intersection curves on orphan supports.
+        // A plane is not a cylinder, so this box's end walls take exactly the
+        // Tangent continuation selected above after the injected proof error.
+        for face in body.face_list() {
+            let surface = body.face(*face).unwrap().surface.as_ref().unwrap();
+            assert!(!super::cylindrical_end_wall(&k, surface).unwrap());
+        }
+        let edge = body.edge_list()[0];
+        fillet_edges(&mut k, &mut body, &[edge], 1.0, 1, 1, 1.0).unwrap();
+        crate::topology::integrity::check(&body).unwrap();
+        assert!(crate::topology::brep::p2::is_manifold_solid(&body).unwrap());
+        for error in [
+            SolidError::cancelled("recognition test"),
+            SolidError::OutOfFuel {
+                operation: "recognition test",
+                spent: 1,
+                limit: 1,
+            },
+        ] {
+            assert!(super::optional_cylinder_proof(Err(error))
+                .unwrap_err()
+                .is_cancelled());
+        }
+    }
 
     #[test]
     fn a_sloped_trim_does_not_become_constant_when_its_endpoints_round() {
