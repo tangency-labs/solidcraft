@@ -2550,6 +2550,16 @@ pub trait FilletSolverOps: AsFilletSolverOps {
         Ok(true)
     }
 
+    /// Minimum radius allowed on a curved-support extension at `tsect`, if capped above
+    /// tolerance.
+    ///
+    /// # Errors
+    ///
+    /// Cancellation or unported errors from law evaluation.
+    fn extension_radius_floor(&mut self, _tsect: &TsectPnt) -> Result<Option<f64>> {
+        Ok(None)
+    }
+
     /// `SetupOffsetExtension(pSurf, rDomain)` (virtual): the base is
     /// [`FilletSolver::setup_offset_extension`]. `SmSurfaceSurfaceFS` overrides it (unit
     /// `blend.fillet_standard_solver_p1`); a solver of that class implements this hook.

@@ -561,6 +561,16 @@ pub trait FilletSolverOps {
         Ok(None)
     }
 
+    /// Minimum radius allowed on a curved-support extension at `point`, if capped above
+    /// tolerance.
+    ///
+    /// # Errors
+    ///
+    /// The solver's failure.
+    fn extension_radius_floor(&mut self, _point: &TsectPnt) -> Result<Option<f64>> {
+        Ok(None)
+    }
+
     /// `GetRadiusCornerParameters(rParams)` (virtual, the fork's 6eecf04): the parameters
     /// on the filleted edge where the radius has a corner, ascending. None by default.
     ///
@@ -1870,15 +1880,23 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
         } else {
             None
         };
+        let tsect_floor = if check_curved_pinch {
+            solver
+                .extension_radius_floor(tsect)?
+                .unwrap_or(si.this_approx_tol_3d)
+                .max(si.this_approx_tol_3d)
+        } else {
+            si.this_approx_tol_3d
+        };
         if let Some(r) = tsect_radius {
             if !r.is_finite() || r <= 0.0 {
                 out.terminal_contact = true;
                 return Ok(out);
             }
-            if r < si.this_approx_tol_3d {
+            if r < tsect_floor {
                 if let Some(&before) = si.curve_points().iter().rev().nth(1) {
                     if let Some(prev_r) = solver.offset_radius_at(si.point(before)?)? {
-                        if prev_r >= si.this_approx_tol_3d {
+                        if prev_r >= tsect_floor {
                             out.terminal_contact = true;
                             return Ok(out);
                         }
@@ -1934,17 +1952,39 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
         }
 
         // On an extension of a variable-radius trace with a curved support face, never
-        // step across `r = 0`: treat a non-positive or pinched next radius like a
-        // boundary hit so the step-shrinking loop approaches the pinch cleanly and stops
-        // before flipping the rails across each other.
+        // step past the pinch floor or allow a varying law to double back onto an earlier
+        // part of the edge curve: stop cleanly with `terminal_contact` rather than
+        // `boundary_hit` so the trace does not pile up microscopic steps against the floor.
         if check_curved_pinch {
             if let Some(next_r) = solver.offset_radius_at(next_tsp)? {
-                let pinched = !next_r.is_finite()
+                let reversed = if let (Some(cur_r), Some(&next_t), Some(&cur_t), Some(&before)) = (
+                    tsect_radius,
+                    next_tsp.user_doubles.first(),
+                    tsect.user_doubles.first(),
+                    si.curve_points().iter().rev().nth(1),
+                ) {
+                    let prev_pt = si.point(before)?.clone();
+                    let t_rev = prev_pt
+                        .user_doubles
+                        .first()
+                        .is_some_and(|&prev_t| (next_t - cur_t) * (cur_t - prev_t) < 0.0);
+                    t_rev
+                        && solver
+                            .offset_radius_at(&prev_pt)?
+                            .is_some_and(|prev_r| (next_r - cur_r) * (cur_r - prev_r) < 0.0)
+                } else {
+                    false
+                };
+                let next_floor = solver
+                    .extension_radius_floor(next_tsp)?
+                    .unwrap_or(tsect_floor)
+                    .max(si.this_approx_tol_3d);
+                let pinched = reversed
+                    || !next_r.is_finite()
                     || next_r <= 0.0
-                    || (next_r < si.this_approx_tol_3d
-                        && tsect_radius.is_some_and(|r| r >= si.this_approx_tol_3d));
+                    || (next_r < next_floor && tsect_radius.is_some_and(|r| r >= next_floor));
                 if pinched {
-                    out.boundary_hit = true;
+                    out.terminal_contact = true;
                     return Ok(out);
                 }
             }

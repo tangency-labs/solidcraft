@@ -1640,14 +1640,40 @@ const LAW_RUN_ON: f64 = 0.5;
 /// The number of spans [`VariableRadiusFs::cap_run_on`] measures the edge's turn over.
 const TURN_SPANS: usize = 64;
 
-/// The turn (radians) above which [`VariableRadiusFs::cap_run_on`] takes an edge as curved.
-const TURN_TOL: f64 = 1.0e-9;
-
 /// How much of the way to a radius of 0 a falling law runs on past a curved edge's end
-/// ([`VariableRadiusFs::cap_run_on`]).
+/// before the trace stops that extension.
 const LAW_RUN_ON_SHARE: f64 = 0.9;
 
 impl VariableRadiusFs {
+    /// Minimum positive radius allowed on a curved-support extension at `tsect`: when `tsect`
+    /// lies past an end of `law_interval` where the law falls outward, holds that end to a
+    /// tenth of its end radius (`(1 - LAW_RUN_ON_SHARE) * r_end`) without shrinking the
+    /// opposite end's run-on.
+    pub fn extension_radius_floor(&mut self, tsect: &TsectPnt) -> Result<Option<f64>> {
+        let Some(&t) = tsect.user_doubles.first() else {
+            return Ok(None);
+        };
+        let ivl = self.law_interval;
+        let (t_end, outward) = if t < ivl.min() {
+            (ivl.min(), -1.0)
+        } else if t > ivl.max() {
+            (ivl.max(), 1.0)
+        } else {
+            return Ok(None);
+        };
+        let [r_end, slope, _] = match self.law.evaluate(t_end, &ivl, self.law_orientation) {
+            Ok(values) => values,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => return Ok(None),
+        };
+        let tol = self.curve_based.solver.approx_tol_3d;
+        if slope * outward < 0.0 && r_end > tol {
+            Ok(Some(((1.0 - LAW_RUN_ON_SHARE) * r_end).max(tol)))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Not upstream: caps how far the trace's base surface domains run on past their own
     /// (the solver's extension factor, upstream's 0.5 of each domain's size) where a variable
     /// round would run on past what it can use.
@@ -1742,24 +1768,6 @@ impl VariableRadiusFs {
                 let room = left / (4.0 * turn);
                 if room < factor {
                     factor = room;
-                }
-            }
-            // a turning edge's law: from each end where it falls outward, as far as a tenth
-            // of the end's radius
-            if turn > TURN_TOL {
-                for (t, outward) in [(ivl.min(), -1.0), (ivl.max(), 1.0)] {
-                    let [r, slope, _] = match self.law.evaluate(t, &ivl, self.law_orientation) {
-                        Ok(values) => values,
-                        Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                        // a law with no value there caps nothing
-                        Err(_) => continue,
-                    };
-                    if slope * outward < 0.0 && r.abs() > tol {
-                        let room = LAW_RUN_ON_SHARE * r.abs() / slope.abs() / length;
-                        if room < factor {
-                            factor = room;
-                        }
-                    }
                 }
             }
         }
@@ -2805,6 +2813,10 @@ impl FilletSolverOps for VariableRadiusFs {
     /// `SmVariableRadiusFS::OffsetRadiiCanChange`.
     fn offset_radii_can_change(&self) -> Result<bool> {
         VariableRadiusFs::offset_radii_can_change(self)
+    }
+
+    fn extension_radius_floor(&mut self, tsect: &TsectPnt) -> Result<Option<f64>> {
+        VariableRadiusFs::extension_radius_floor(self, tsect)
     }
 
     /// `SmVariableRadiusFS::LoadJacobian` ([`VariableRadiusFs::load_jacobian`], which

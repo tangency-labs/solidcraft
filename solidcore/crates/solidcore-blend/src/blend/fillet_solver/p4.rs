@@ -5399,6 +5399,10 @@ impl crate::blend::fillet_intersector::FilletSolverOps for IntersectorSolver<'_>
         Ok(Some(radius))
     }
 
+    fn extension_radius_floor(&mut self, point: &TsectPnt) -> Result<Option<f64>> {
+        self.ops.extension_radius_floor(point)
+    }
+
     /// The solver's virtual `GetRadiusCornerParameters` (the fork's 6eecf04).
     fn radius_corner_parameters(&mut self) -> Result<Vec<f64>> {
         self.ops.radius_corner_parameters()
