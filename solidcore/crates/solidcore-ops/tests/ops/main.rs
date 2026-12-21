@@ -29,10 +29,14 @@ mod blend_crossing;
 mod blend_hollow;
 #[path = "../blend_overflow_first.rs"]
 mod blend_overflow_first;
+#[path = "../blend_pinched_chamfer_rail.rs"]
+mod blend_pinched_chamfer_rail;
 #[path = "../blend_room.rs"]
 mod blend_room;
 #[path = "../blend_seam_band.rs"]
 mod blend_seam_band;
+#[path = "../blend_sphere_seam_corner.rs"]
+mod blend_sphere_seam_corner;
 #[path = "../blend_surface.rs"]
 mod blend_surface;
 #[path = "../centerline.rs"]
@@ -153,6 +157,8 @@ mod railed;
 mod rebuild_within;
 #[path = "../rib_tip_rounds.rs"]
 mod rib_tip_rounds;
+#[path = "../round_end_across_a_smooth_run.rs"]
+mod round_end_across_a_smooth_run;
 #[path = "../round_ending_at_a_slight_bend.rs"]
 mod round_ending_at_a_slight_bend;
 #[path = "../round_on_noisy_cylinders.rs"]
@@ -161,6 +167,8 @@ mod round_on_noisy_cylinders;
 mod round_runs_out_past_its_side_edge;
 #[path = "../sheet_reverse.rs"]
 mod sheet_reverse;
+#[path = "../shell_narrow_faces.rs"]
+mod shell_narrow_faces;
 #[path = "../shell_rib_at_width.rs"]
 mod shell_rib_at_width;
 #[path = "../step_assembly_real.rs"]
