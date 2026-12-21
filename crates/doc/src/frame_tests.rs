@@ -1457,10 +1457,11 @@ fn t_is_the_thinner_of_plate_and_wall() {
 /// The rest of the Eurocode checks on the K joint (M20, d₀ 22, plate 10 on walls 5, Warn only):
 /// - two staggered lines at gauge 36 and pitch 54: the gauge meets 1.2 d₀ = 26.4, but the holes of
 ///   the two lines are √(36² + 27²) = 45 apart, under 2.4 d₀ = 52.8 (note 5);
-/// - punched holes with 8.8 bolts and P3 edges: 10 ≤ 1.4 d₀ = 30.8 passes, with the 8.8 note
-///   (EXC2) and the P3 note;
-/// - M12 (d₀ 13) punched through braces of 20 mm wall: the thickest part, 20, breaks 1.4 × 13 =
-///   18.2, though the plate (10) and t (5) are under it; with 4.6 bolts and P1 edges, no notes.
+/// - punched holes with 8.8 bolts and P3 edges: 10 ≤ d₀ = 22 passes, with the 8.8 note (EXC2) and
+///   the P3 note;
+/// - M12 (d₀ 13) punched through braces of 20 mm wall: the thickest part, 20, breaks d₀ = 13,
+///   though the plate (10) and t (5) are under it; with 4.6 bolts and P1 edges, no notes;
+/// - under EXC3, punched holes get an unconfirmed note on what the class asks of them.
 #[test]
 fn rule_checks_cover_staggered_lines_punching_and_notes() {
     use crate::joint_plate::Level;
@@ -1480,7 +1481,7 @@ fn rule_checks_cover_staggered_lines_punching_and_notes() {
                 .to_string(),
             note5,
         ),
-        (Level::Ok, "punched holes: thickness 10 mm ≤ 1.4 d₀ = 30.8 mm".to_string(), punch.clone()),
+        (Level::Ok, "punched holes: thickness 10 mm ≤ 1 d₀ = 22 mm".to_string(), punch.clone()),
         (
             Level::Info,
             "Punched holes not reamed don't suit fatigue loading, slip-resistant joints or lap joints with 8.8 bolts (EXC2)".to_string(),
@@ -1513,12 +1514,20 @@ fn rule_checks_cover_staggered_lines_punching_and_notes() {
         .filter(|c| !weld_rule(c))
         .filter_map(|c| Some((c.level, c.text, c.clause?)))
         .collect();
-    let broken = (Level::Warn, "punched holes: thickness 20 mm is over 1.4 d₀ = 18.2 mm (EN 1090-2 6.6.3); drill the holes".to_string(), punch);
+    let broken = (Level::Warn, "punched holes: thickness 20 mm is over 1 d₀ = 13 mm (EN 1090-2 6.6.3); drill the holes".to_string(), punch.clone());
     assert!(checks.contains(&broken), "{checks:?}");
     let (warns, infos): (Vec<_>, Vec<_>) = checks.iter().filter(|c| c.0 != Level::Ok).partition(|c| c.0 == Level::Warn);
     assert_eq!(warns, [&broken], "{checks:?}");
     assert!(infos.is_empty(), "no 4.6 punching note, no P1 note: {checks:?}");
     assert_eq!(warning_of(&model, id), "2 rule breaks (Eurocode, draft): see the plate's checks"); // and the fillet's toe on the corner radius (set-back 0)
+
+    // Punched under EXC3.
+    let mut extra = eurocode_k_joint("warn", "65");
+    extra["rules"]["holes"] = "punched".into();
+    extra["rules"]["exc"] = "exc3".into();
+    let checks = k_joint_rule_checks(extra);
+    let exc3 = "EXC3: what EN 1090-2 6.6.3 asks of punched holes in this class (reaming) isn't confirmed here; check it by hand";
+    assert!(checks.contains(&(Level::Info, exc3.to_string(), punch)), "{checks:?}");
 }
 
 /// Note 5 holds every pair of staggered holes, two of one line too: at pitch 50 and gauge 48 the
