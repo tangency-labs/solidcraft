@@ -329,8 +329,13 @@ to three seconds. The default is `0` (return immediately) and the most you can a
 
 Check `app_error` first. It reports a failure to start, a non-zero exit code or a program stopped
 without an exit code. If the wait runs out, SolidCraft leaves the program running and omits
-`exited` and `exit_code`. For a checker that returns zero on success, only proceed when the reply
-has `exited: true` and `exit_code: 0`.
+`exited` and `exit_code`.
+
+These fields describe the process SolidCraft started. If you selected the checker executable
+itself and it returns zero on success, proceed only with `exited: true` and `exit_code: 0`.
+On macOS, selecting an `.app` bundle starts `open -a`. Its exit code tells you whether the
+launcher succeeded. The checker may still be running. Read the result for this export from
+the checker or select its executable directly.
 
 Closed meshes can be rebuilt as solids with the `mesh.convert` command (command palette,
 scripts and the control channel): a mesh with a constant cross-section as analytic planar and
