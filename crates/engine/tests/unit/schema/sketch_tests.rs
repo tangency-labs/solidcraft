@@ -211,12 +211,17 @@ fn the_types_read_each_key_as_the_handlers_do() {
     assert!(matches!(p.a, Some(Operand::Model(_))));
     let p: ParallelParams = parse(json!({})).unwrap();
     assert_eq!((p.a, p.b), (None, None), "left out: the handler's to refuse");
-    // Parallel, and only Parallel, also takes a planar model face: in a 3D sketch the plane a
-    // drawn 3D line is held parallel to (#10616). The handler checks the point.
+    // Parallel, Perpendicular and Tangent also take a planar model face: in a 3D sketch the plane
+    // a drawn 3D curve is held parallel, perpendicular or tangent to (#10616, #25294). The handler
+    // checks the point.
     let face = json!({"face": [0, 0, 10], "body": "Body1"});
     let p: ParallelParams = parse(json!({"a": "w1", "b": face})).unwrap();
     assert_eq!(p.b, Some(Operand::Face(face.clone())));
-    let e = parse::<PerpendicularParams>(json!({"a": "w1", "b": face})).map(|_| ()).unwrap_err();
+    let p: PerpendicularParams = parse(json!({"a": "w1", "b": face})).unwrap();
+    assert_eq!(p.b, Some(Operand::Face(face.clone())));
+    let p: TangentParams = parse(json!({"a": "w1", "b": face})).unwrap();
+    assert_eq!(p.b, Some(Operand::Face(face.clone())));
+    let e = parse::<CollinearParams>(json!({"a": "w1", "b": face})).map(|_| ()).unwrap_err();
     assert_eq!(whole_message(e), "`b` must be a curve id, or x / y for a sketch axis");
     let e = parse::<ParallelParams>(json!({"a": 5, "b": "y"})).map(|_| ()).unwrap_err();
     assert_eq!(whole_message(e), "`a` must be a curve id, or x / y for a sketch axis");

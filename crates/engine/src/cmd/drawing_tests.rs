@@ -16,6 +16,121 @@ fn refused(s: &mut Session, id: &str, p: Value) -> String {
     s.execute(id, &p).err().map(|e| e.to_string()).unwrap_or_else(|| panic!("{id} accepted {p}"))
 }
 
+#[test]
+fn a_drawing_profile_is_set_and_inspected_as_an_independent_copy() {
+    let mut s = design();
+    let first = run(&mut s, "drawing.create", json!({"name":"First"}));
+    let first_id = first["id"].clone();
+    run(&mut s, "drawing.close", json!({}));
+    let second = run(&mut s, "drawing.create", json!({"name":"Second"}));
+    let second_id = second["id"].clone();
+    run(&mut s, "drawing.open", json!({"drawing":first_id}));
+    let (steps, evaluations) = (s.undo.len(), s.evaluations);
+    let before = open_one(&s);
+    let changed = run(&mut s, "drawing.set", json!({"profile":"asme_y14_5"}));
+    assert_eq!(changed["profile"]["id"], "asme_y14_5");
+    assert_eq!(changed["profile_differs_from_library"], Value::Null);
+    assert_eq!(s.undo.len(), steps + 1);
+    let after = open_one(&s);
+    run(&mut s, "drawing.set", json!({"profile":"asme_y14_5"}));
+    assert_eq!(s.undo.len(), steps + 1, "identical copy is a no-op");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(Arc::ptr_eq(&open_one(&s), &before));
+    run(&mut s, "edit.redo", json!({}));
+    assert!(Arc::ptr_eq(&open_one(&s), &after));
+    let mut own = changed["profile"].clone();
+    own["version"] = json!(7);
+    own["length_decimals"] = json!(4);
+    let own_reply = run(&mut s, "drawing.set", json!({"profile":own}));
+    assert_eq!(own_reply["profile"], own);
+    assert_eq!(own_reply["profile_differs_from_library"], json!({"saved_version":7,"library_version":1}));
+    run(&mut s, "drawing.open", json!({"drawing":second_id}));
+    assert_eq!(run(&mut s, "drawing.inspect", json!({}))["profile"], second["profile"]);
+    assert_eq!(s.evaluations, evaluations);
+}
+
+#[test]
+fn invalid_profile_settings_leave_drawing_selection_and_history_unchanged() {
+    let mut s = design();
+    run(&mut s, "drawing.create", json!({}));
+    let default = run(&mut s, "drawing.inspect", json!({}))["profile"].clone();
+    for p in [
+        Value::Null,
+        json!(["iso_decimal_point", 1, "ISO, decimal point", "ISO 129-1:2018", {}, 2, 2, 2, "times"]),
+        json!("missing_builtin"),
+        json!({}),
+        {
+            let mut v = default.clone();
+            v["version"] = json!(0);
+            v
+        },
+        {
+            let mut v = default.clone();
+            v["length_decimals"] = json!(255);
+            v
+        },
+        {
+            let mut v = default.clone();
+            v["count_position"] = json!("after");
+            v
+        },
+    ] {
+        let (before, steps, selected, revision) = (s.doc.clone(), s.undo.len(), s.selection.clone(), s.revision);
+        refused(&mut s, "drawing.set", json!({"name":"Must not be applied","profile":p}));
+        assert!(Arc::ptr_eq(&s.doc, &before));
+        assert_eq!((s.undo.len(), s.selection.clone(), s.revision), (steps, selected, revision));
+    }
+}
+
+#[test]
+fn a_saved_profile_copy_reopens_without_a_library_upgrade() {
+    let folder = Folder::new("drawing-profile-copy");
+    let mut s = design();
+    let made = run(&mut s, "drawing.create", json!({}));
+    let mut profile = made["profile"].clone();
+    profile["version"] = json!(17);
+    profile["length_decimals"] = json!(4);
+    run(&mut s, "drawing.set", json!({"profile":profile}));
+    run(&mut s, "file.save", json!({"path":folder.path("profiles.solidcraft")}));
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path":folder.path("profiles.solidcraft")}));
+    run(&mut opened, "drawing.open", json!({"drawing":made["id"]}));
+    let read = run(&mut opened, "drawing.inspect", json!({}));
+    assert_eq!(read["profile"], profile);
+    assert_eq!(read["profile_differs_from_library"], json!({"saved_version":17,"library_version":1}));
+}
+
+#[test]
+fn an_unread_future_profile_is_reported_and_cannot_be_replaced() {
+    let mut s = design();
+    run(&mut s, "drawing.create", json!({}));
+    let mut value: Value = serde_json::from_str(&open_one(&s).to_json().unwrap()).unwrap();
+    let family = &solidcraft_doc::format::DRAWING;
+    value["format"] = json!(family.format_string(family.current() + 1));
+    value["drafting_profile"] = run(&mut s, "drawing.inspect", json!({}))["profile"].clone();
+    value["drafting_profile"]["future_count_position"] = json!("after");
+    let future = solidcraft_doc::drawing::Drawing::from_json(&value.to_string()).unwrap();
+    s.doc_mut().put_drawing(Arc::new(future));
+    let read = run(&mut s, "drawing.inspect", json!({}));
+    assert_eq!(read["profile"], Value::Null);
+    assert!(read["profile_note"].as_str().unwrap().contains("newer SolidCraft"));
+    let (before, steps) = (s.doc.clone(), s.undo.len());
+    assert!(refused(&mut s, "drawing.set", json!({"profile":"iso_decimal_point"})).contains("newer SolidCraft"));
+    assert!(Arc::ptr_eq(&s.doc, &before));
+    assert_eq!(s.undo.len(), steps);
+    run(&mut s, "drawing.set", json!({"name":"An unrelated edit"}));
+    let folder = Folder::new("opaque-profile-copy");
+    run(&mut s, "file.save", json!({"path":folder.path("opaque.solidcraft")}));
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path":folder.path("opaque.solidcraft")}));
+    run(&mut opened, "drawing.open", json!({"drawing":read["id"]}));
+    let reopened = run(&mut opened, "drawing.inspect", json!({}));
+    assert_eq!(reopened["profile"], Value::Null);
+    assert_eq!(reopened["name"], "An unrelated edit");
+    let saved: Value = serde_json::from_str(&open_one(&opened).to_json().unwrap()).unwrap();
+    assert_eq!(saved["drafting_profile"], value["drafting_profile"]);
+}
+
 /// A design with a box.
 fn design() -> Session {
     let mut s = Session::default();
@@ -4650,14 +4765,16 @@ fn sheet_batch_blend_tangent_arc_centerlines_and_infinite_are_local() {
     assert!(tangent["curves"].as_array().is_some_and(|v| !v.is_empty()), "{tangent}");
     let before_centerline = s.doc.clone();
     let history = (s.undo.len(), s.redo.len(), s.evaluations);
-    refused(&mut s, "sketch.centerline", json!({"curves":[a],"value":true}));
+    refused(&mut s, "sketch.centerline", json!({"curves":[a,tangent["curves"][0]],"value":true}));
     assert!(Arc::ptr_eq(&s.doc, &before_centerline));
     assert_eq!((s.undo.len(), s.redo.len(), s.evaluations), history);
+    let centerline = run(&mut s, "sketch.centerline", json!({"curves":[a],"value":true}));
+    assert_eq!(centerline["changed"], 1);
     let infinite = run(&mut s, "sketch.infinite", json!({"curves":[a],"value":true}));
     assert_eq!(infinite["changed"], 1);
     let stored = s.doc.drawing(drawing).unwrap().sheet_sketch(sketch).unwrap().sketch.clone();
     let ci = stored.curve_index(&a).unwrap();
-    assert!(stored.curves[ci].infinite && stored.curves[ci].construction);
+    assert!(stored.curves[ci].infinite && stored.curves[ci].construction && !stored.curves[ci].centerline);
     assert_eq!((&s.doc.features, &s.doc.params), (&source.features, &source.params));
     assert!(Arc::ptr_eq(&s.model.state(), &model));
     assert_eq!(s.evaluations, evaluations);
@@ -5590,6 +5707,24 @@ fn a_drawing_file_opens_on_the_design_it_draws_and_saves_back_to_its_file() {
     assert_eq!((opened.doc.drawings.len(), &again["drawing"]), (1, &made["id"]));
 }
 
+/// The web app renames a stored drawing file: the design that keeps its drawing there saves to
+/// the new file from then on, not to the old name again.
+#[test]
+fn a_renamed_drawing_file_is_the_one_saved() {
+    let folder = Folder::new("drawing-file-renamed");
+    let (part, file, renamed) = (folder.path("bracket.scprt"), folder.path("bracket.scdwg"), folder.path("sheet.scdwg"));
+    let mut s = design();
+    run(&mut s, "file.save_as", json!({"path": part}));
+    run(&mut s, "drawing.create", json!({"name": "Bracket drawing"}));
+    run(&mut s, "drawing.save_file", json!({"path": file}));
+    std::fs::rename(&file, &renamed).unwrap();
+    s.follow_file_rename(&file, &renamed);
+    run(&mut s, "drawing.set", json!({"name": "After the rename"}));
+    run(&mut s, "file.save", json!({}));
+    assert_eq!(solidcraft_io::read_drawing_file(&renamed).unwrap().name, "After the rename");
+    assert!(!std::path::Path::new(&file).exists(), "the old name does not come back");
+}
+
 /// A design recovered after a crash still keeps its drawing in the drawing file: saving writes it
 /// there and leaves it out of the design's file.
 #[test]
@@ -5646,4 +5781,33 @@ fn a_drawing_file_opens_only_on_the_design_it_draws() {
     run(&mut other, "file.save_as", json!({"path": folder.path("other.scasm")}));
     let why = refused(&mut other, "drawing.open_file", json!({"path": file}));
     assert!(why.contains("not this design") && other.doc.drawings.is_empty(), "{why}");
+}
+
+/// The design a drawing file names is judged like a linked design's path before it is opened: a
+/// network location not allowed, or a device, is refused, and nothing opens. The same drawing
+/// naming a design beside it still opens it.
+#[test]
+fn a_drawing_file_never_opens_a_design_on_a_refused_path() {
+    let folder = Folder::new("drawing-file-refused");
+    let (part, file) = (folder.path("plate.scprt"), folder.path("plate.scdwg"));
+    let mut s = design();
+    run(&mut s, "file.save_as", json!({"path": part}));
+    run(&mut s, "drawing.create", json!({}));
+    run(&mut s, "drawing.save_file", json!({"path": file}));
+    let saved = solidcraft_io::read_drawing_file(&file).unwrap();
+    for (named, why) in
+        [(r"\\server\share\plate.scprt", "network location"), ("//server/share/plate.scprt", "network location"), (r"\\.\pipe\plate.scprt", "device")]
+    {
+        let mut drawing = saved.clone();
+        drawing.sources[0].path = Some(named.into());
+        let crafted = folder.path("crafted.scdwg");
+        std::fs::write(&crafted, drawing.to_json().unwrap()).unwrap();
+        let mut opened = Session::default();
+        let error = refused(&mut opened, "doc.open", json!({"path": crafted}));
+        assert!(error.contains(why), "{named}: {error}");
+        assert!(opened.path.is_none() && opened.doc.drawings.is_empty(), "{named}: nothing opens");
+    }
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": file}));
+    assert_eq!(opened.path.as_deref(), Some(part.as_str()), "a design beside the drawing still opens");
 }

@@ -241,6 +241,23 @@ pub enum SolidError {
         reason: &'static str,
     },
 
+    /// Mesh reduction could not certify a triangle as either zero-area or orientable.
+    #[error("mesh.reduce: invalid input: numerically uncertain triangle at input index {triangle} (zero-based), vertices {vertices:?}")]
+    MeshReductionTriangleUncertain {
+        /// Zero-based index in the source's original triangle list.
+        triangle: usize,
+        /// The triangle's three source vertex indices in input order.
+        vertices: [u32; 3],
+    },
+    /// A zero-area triangle is needed to avoid creating a boundary edge.
+    #[error("mesh.reduce: invalid input: removing zero-area triangles would expose a boundary edge at input index {triangle} (zero-based), vertices {vertices:?}")]
+    MeshReductionBoundarySeal {
+        /// Zero-based index in the source's original triangle list.
+        triangle: usize,
+        /// The triangle's three source vertex indices in input order.
+        vertices: [u32; 3],
+    },
+
     /// A source triangle mesh has invalid edge uses after welding and orientation.
     #[error(
         "mesh must be closed and consistently oriented, with two triangles per edge; found {open} open edges, {nonmanifold} non-manifold edges and {inconsistent} inconsistently oriented edges; first invalid edge joins {start:?} and {end:?}"
@@ -1473,6 +1490,8 @@ impl SolidError {
             Self::Failed(f) => Some(f.status),
             Self::InvalidInput { .. }
             | Self::MeshTopology { .. }
+            | Self::MeshReductionTriangleUncertain { .. }
+            | Self::MeshReductionBoundarySeal { .. }
             | Self::NotFound { .. }
             | Self::Degenerate { .. }
             | Self::NotConverged { .. }
@@ -1508,6 +1527,8 @@ impl SolidError {
             | Self::Failed(_) => true,
             Self::InvalidInput { .. }
             | Self::MeshTopology { .. }
+            | Self::MeshReductionTriangleUncertain { .. }
+            | Self::MeshReductionBoundarySeal { .. }
             | Self::NotFound { .. }
             | Self::Degenerate { .. }
             | Self::NotConverged { .. }
@@ -1569,6 +1590,8 @@ impl SolidError {
             | Self::RoundRefused { .. }
             | Self::InvalidInput { .. }
             | Self::MeshTopology { .. }
+            | Self::MeshReductionTriangleUncertain { .. }
+            | Self::MeshReductionBoundarySeal { .. }
             | Self::NotFound { .. }
             | Self::Degenerate { .. }
             | Self::NotConverged { .. }
@@ -1699,6 +1722,8 @@ impl SolidError {
         match self {
             Self::InvalidInput { .. }
             | Self::MeshTopology { .. }
+            | Self::MeshReductionTriangleUncertain { .. }
+            | Self::MeshReductionBoundarySeal { .. }
             | Self::DefinitionNotCertified { .. } => ErrorKind::InvalidInput,
             Self::NotFound { .. } => ErrorKind::NotFound,
             Self::Degenerate { .. } => ErrorKind::Degenerate,
@@ -1962,6 +1987,8 @@ impl SolidError {
             | Self::OutOfFuel { operation, .. } => operation,
             Self::Failed(f) => f.operation,
             Self::MeshTopology { .. } => "reconstruct mesh",
+            Self::MeshReductionTriangleUncertain { .. }
+            | Self::MeshReductionBoundarySeal { .. } => "mesh.reduce",
             Self::Unported { upstream, .. } => upstream,
         }
     }
@@ -1981,6 +2008,8 @@ impl SolidError {
             Self::Failed(f) => f.entity,
             Self::InvalidInput { .. }
             | Self::MeshTopology { .. }
+            | Self::MeshReductionTriangleUncertain { .. }
+            | Self::MeshReductionBoundarySeal { .. }
             | Self::NotConverged { .. }
             | Self::Unsupported { .. }
             | Self::PortInvariant { .. }
