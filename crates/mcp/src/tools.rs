@@ -365,8 +365,9 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              to edit an existing feature's field in the timeline, use execute/call_command with `timeline.edit` `{\"feature\": ..., \"set\": {...}}` after `timeline.inspect`) and re-evaluate the timeline. `value` is a number (mm) or an expression \
              (\"40 mm\", \"width * 2\", \"30 deg\"); `expression` is the same thing under the name the parameters.change command \
              uses. Give one of the two (both only when they agree). Returns the new value, the features recomputed (`recomputed`), the \
-             features whose earlier result for the same inputs was reused instead (`restored`, e.g. after setting a value back) and any \
-             features that now fail.",
+             features whose earlier result for the same inputs was reused instead (`restored`, e.g. after setting a value back), any \
+             features that now fail, and the features whose warning the change gave, changed or ended (`warnings`: [{feature, \
+             warning}], the warning now, null when it ended).",
             object(
                 json!({
                     "name": string("Parameter name"),
@@ -425,6 +426,9 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              `camera` to any camera (as view.apply). \
              `grid: false` and `axes: false` leave the ground grid (on Z 0) and the origin's axes out of a model render. \
              `labels: \"bodies\"` adds names or numbered callouts to a model render and reports the labelled, unlabelled and hidden bodies. \
+             A model render shows the bodies the design shows, as browser.visibility and browser.opacity set them; \
+             `isolate`, `hide` and `opacity` change that for this one picture only (the design, what it shows and its undo history stay as they are): \
+             to look at parts inside others, hide the outer bodies or fade them with `opacity`. \
              A body whose appearance is see-through (appearance.assign with an `opacity` below 1) is drawn see-through, \
              so what is inside it shows: that is how to look at the body a cut would remove inside the material it meets.",
             object(
@@ -441,6 +445,9 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "grid": {"type": "boolean", "description": "false: leave the ground grid out of the render. It lies on Z 0 and cuts through a part that straddles it. Model renders only: default true, or as the app shows it when connected; with `grid` or `axes` a connected screenshot is a model render, and source \"window\" is an error"},
                     "axes": {"type": "boolean", "description": "false: leave the origin's three axes out of the render (see `grid`). Axes hidden with browser.visibility stay hidden"},
                     "labels": {"type": "string", "enum": ["bodies"], "description": "Label visible bodies or placed parts. Implies source \"model\"; source \"window\" is an error"},
+                    "isolate": {"type": "array", "description": "This picture only: show just these, as browser.visibility with isolate: true: body names, or occurrence paths ([ids]), not both. Implies source \"model\"", "items": {}},
+                    "hide": {"type": "array", "description": "This picture only: leave these out, as browser.visibility with visible: false: body (or other Browser item) names and occurrence paths ([ids]). Applied after `isolate`. Implies source \"model\"", "items": {}},
+                    "opacity": {"type": "array", "description": "This picture only: draw these see-through, each entry as browser.opacity's parameters, e.g. [{percent: 25, bodies: [\"Shell\"]}] (paths: [[ids]] for placements; 0 leaves them out). Implies source \"model\"", "items": {"type": "object"}},
                 }),
                 &[],
             ),
@@ -515,6 +522,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "render_setup": string("usd: the saved render setup whose image textures a .usdz package holds (default: none)"),
                     "purpose": {"type": "string", "enum": ["interchange", "distribution"], "description": "usd: what the file is for: interchange (exact shapes beside meshes, for CAD) or distribution (meshes only with the pictures shown on the model, for viewers and game engines); exact_brep and images override it (default interchange)"},
                     "exact_brep": {"type": "boolean", "description": "usd: write each body's exact shape beside its mesh (default: true for interchange, false for distribution)"},
+                    "tendons": {"anyOf": [{"type": "boolean"}, {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}}], "description": "mjcf: the cable routes written as spatial tendons through a site at each anchor: true for every route, or a list of route names (default: none)"},
                     "mimic": {"type": "boolean", "description": "urdf: write <mimic> for motion links (default false)"},
                     "name": string("sdf: the model's name (default: the folder's name)"),
                     "static": {"type": "boolean", "description": "sdf: scenery Gazebo never moves (default true; false with kinematics); false gives it the bodies' mass"},
@@ -2076,6 +2084,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
                     "expand_linked",
                     "pose",
                     "kinematics",
+                    "tendons",
                 ],
             ),
         ),
@@ -2470,6 +2479,7 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
                     "expand_linked",
                     "pose",
                     "kinematics",
+                    "tendons",
                 ],
             ),
         ),
@@ -3796,9 +3806,10 @@ fn batch_reply(r: &Value, len: usize, rollback: bool, verbose: bool, narrow: &dy
 
 /// `measure {summary: true}`: an `inspect.measure` reply cut down to what checks a stage against
 /// computed numbers: per body `name`, `volume_mm3`, `bbox`, `faces` and `closed` (a body that
-/// could not be measured keeps its `error`), `body_count` and the total volume. An `items`
+/// could not be measured keeps its `error`), `body_count` and the total volume, with the reply's
+/// `warnings` (bodies left out of the totals, #34440). An `items`
 /// reply is small already and goes through as it is.
-fn measure_summary(v: Value) -> Value {
+pub(crate) fn measure_summary(v: Value) -> Value {
     let Some(o) = v.as_object() else { return v };
     if !o.contains_key("bodies") {
         return v;
@@ -3822,7 +3833,7 @@ fn measure_summary(v: Value) -> Value {
         "bodies": bodies,
         "total": {"volume_mm3": o.get("total").and_then(|t| t.get("volume_mm3")).cloned().unwrap_or(Value::Null)},
     });
-    for key in ["offset", "truncated"] {
+    for key in ["offset", "truncated", "warnings"] {
         if let Some(val) = o.get(key) {
             out[key] = val.clone();
         }
@@ -4363,14 +4374,20 @@ fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Valu
         None => false,
     };
     let targeted_document = a.get("document").is_some_and(|v| !v.is_null());
+    // Bodies hidden, isolated or faded in this picture only: a model render of a copy.
+    let shown: Vec<(&str, Value)> =
+        solidcraft_engine::view::PICTURE_SHOWN_KEYS.into_iter().filter_map(|k| a.get(k).filter(|v| !v.is_null()).map(|v| (k, v.clone()))).collect();
     let window = match str_arg(a, "source") {
         Some("model") => false,
         Some("window") if labels => return Err("screenshot: `labels` applies to model renders; use source \"model\"".into()),
+        Some("window") if !shown.is_empty() => {
+            return Err("screenshot: `hide`, `isolate` and `opacity` apply to model renders; use source \"model\"".into());
+        }
         Some("window") if !guides.is_empty() => {
             return Err("screenshot: `grid` and `axes` apply to model renders; use source \"model\" (the window shows what it shows)".into());
         }
         Some("window") => true,
-        _ => b.has_ui() && guides.is_empty() && !targeted_document && !labels,
+        _ => b.has_ui() && guides.is_empty() && !targeted_document && !labels && shown.is_empty(),
     };
     if labels && !b.supports_body_labels()? {
         return Err(crate::backend::BODY_LABELS_NOT_ADVERTISED.into());
@@ -4413,6 +4430,9 @@ fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Valu
         }
         if labels {
             params["labels"] = json!("bodies");
+        }
+        for (k, v) in &shown {
+            params[*k] = v.clone();
         }
         b.call("ui.render", params)
     };

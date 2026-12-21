@@ -179,6 +179,24 @@ point must lie on the selected face when one is supplied. Mesh bodies, invalid
 references and points where a normal is undefined return an error. This command
 leaves the design and undo history unchanged.
 
+## Measuring distance to a body
+
+The read-only command `inspect.distance_to_body` accepts the same `body` and
+`points` parameters as `inspect.classify_points`. For example, for a 10 mm cube
+named Block with its minimum corner at the origin, call it with
+
+```json
+{"body":"Block","points":[[2,5,5],[13,5,5]]}
+```
+
+The reply contains `body` and a `results` array in input order. Each result gives
+`distance_mm`, the `closest` world-space point on the trimmed surface and the
+persistent `face` name from `model.faces`. Here the first distance is −2 mm at
+`[0,5,5]` and the second is 3 mm at `[10,5,5]`. Distances are negative in
+material, positive outside it (including holes) and zero on the boundary at the
+body's modelling tolerance. At a shared edge or vertex the result identifies
+one incident face. Mesh bodies and open surfaces return an error.
+
 ## Installing
 
 **Install plugin…** in **Preferences > Plugins** (desktop only) picks a plugin `.zip`.
@@ -1686,6 +1704,11 @@ in its group or vertical split and scrolls in the height that is left, so a butt
 table stays in the panel. It keeps at least four rows, so a panel too short for four rows and the
 controls after it can still hide them.
 
+Events run one at a time, in the order they happen. While a `change` waits and nothing else is
+queued after it, a newer `change` of the same field replaces it, so quick changes can skip the
+values in between and the plugin runs for the latest one. A run that has started is not stopped,
+and `press`, `select` and `edit` events are never replaced.
+
 When a run of the plugin fails, or the host stops it (a fuel, memory or time limit, a refused
 permission, a trap), each of the plugin's panels shows the reason in a banner at the top, with
 **Copy** and a close (×). The banner goes when the user closes it or when a run of the plugin
@@ -1823,7 +1846,11 @@ past the open design are grouped (`file`, `doc`, `app`, `plugin`) and refused un
 manifest asks for the group in `permissions.command_groups` and the user grants it.
 File access requires approved folder grants. The reserved `net` permission is
 refused with a typed error. Traps, missing permissions, failed commands, limits
-and invalid manifest fields return structured errors (see Errors below). Phase 2 adds importers
+and invalid manifest fields return structured errors (see Errors below). A command's own error
+(`command-failed`: a body that is not there, a shell too thick for its part) comes back from
+`commands.run` and the run goes on, so a plugin can try something and do something else when it
+is refused. A missing permission, a limit, a cancel, or a command that fails because a path
+outside the granted folders was refused ends the run, even when the plugin handles the error. Phase 2 adds importers
 and exporters (below) and the author tools (`plugin check` and `plugin test`, below); browser
 execution follows.
 
