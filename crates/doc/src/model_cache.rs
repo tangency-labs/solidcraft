@@ -2598,9 +2598,12 @@ pub(super) fn required_family(kind: &FeatureKind) -> Option<kernel::result_versi
         // Surface Extend moves a face's edges out along its surface (`kernel::extend_surface`).
         // Frame Trim with a gap copes a member to a surface body's faces offset by it
         // (`kernel::offset_surface`, marked only since #33587): a save from before names no
-        // offset, so it is made again once rather than keep a cope an offset change moved.
+        // offset, so it is made again once rather than keep a cope an offset change moved. One
+        // with no gap offsets nothing and needs no offset number: its saves from before stand.
+        // With a gap (whatever its value or target) the evaluation adds offset to its tag, so
+        // what this build saves of it is taken as it is.
         FeatureKind::SurfaceOffset { .. }
-        | FeatureKind::FrameTrim { .. }
+        | FeatureKind::FrameTrim { gap: Some(_), .. }
         | FeatureKind::SurfaceMatch { .. }
         | FeatureKind::SurfaceFair { .. }
         | FeatureKind::SurfaceRebuild { .. }

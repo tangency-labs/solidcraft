@@ -8395,6 +8395,35 @@ fn a_member_coped_to_a_surface_body_names_the_offset_family() {
     assert_eq!(solidcraft_doc::Model::adopt(&doc, &kept).expect("taken").last_recomputed, 1, "only the trim is made again");
 }
 
+/// A Frame Trim offsets its target only with a gap, so only then does its saved result need the
+/// offset family. Coped with no gap to a solid plate (x 200…210 across the bar's way), the bar
+/// ends on the plate's near face, x = 200 (45 × 45, area 2025, from x = 0): its tag names no
+/// offset, and the save is taken whole by this build, nothing made again. Coped with a 2 mm gap
+/// to the same solid (grown, no offset sheet), the bar ends at x = 198 and its tag names offset
+/// all the same, so that save is taken whole too.
+#[test]
+fn a_member_coped_to_a_solid_is_taken_from_its_save_with_or_without_a_gap() {
+    use solidcraft_kernel::result_versions::{Family, version};
+    let mut s = Session::default();
+    let (m, _, _) = bar_along_x(&mut s);
+    run(&mut s, "solid.box", json!({"length": 10, "width": 200, "height": 100, "corner": [200, -100, -50], "body_name": "Plate"}));
+    let f = run(&mut s, "frame.trim", json!({"members": m, "to": {"body": "Plate"}}))["feature"].clone();
+    for (gap, end) in [(None, 200.0), (Some(2.0), 198.0)] {
+        if let Some(gap) = gap {
+            run(&mut s, "timeline.redefine", json!({"feature": f, "command": "frame.trim", "params": {"members": m, "to": {"body": "Plate"}, "gap": gap}}));
+        }
+        let (volume, _, hi) = bar_volume_and_box(&mut s, &m[0]);
+        assert!((hi[0] - end).abs() < 1e-6, "gap {gap:?}: {hi:?}");
+        assert!(rel(volume, 2025.0 * end) < MEASURED, "gap {gap:?}: {volume}");
+        let saved = s.model.saved(&s.doc).expect("the model saves");
+        let records = saved.records["features"].as_array().expect("records");
+        let offset = records[records.len() - 1]["results"].get("offset").and_then(Value::as_u64);
+        assert_eq!(offset, gap.map(|_| u64::from(version(Family::Offset))), "gap {gap:?}");
+        let doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).expect("the design reads back");
+        assert_eq!(solidcraft_doc::Model::adopt(&doc, &saved).expect("taken").last_recomputed, 0, "gap {gap:?}: nothing made again");
+    }
+}
+
 #[test]
 fn a_member_coped_to_a_channel_with_a_weld_gap_stands_off_every_face_it_meets() {
     // A channel rail with root rounds across the bar's way (given as a body: coped to, not butted against;
