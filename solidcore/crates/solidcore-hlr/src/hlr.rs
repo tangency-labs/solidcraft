@@ -1402,7 +1402,8 @@ fn lines_of_within(
     // it stands: placements that share both (repeated parts turned alike) share one tracing.
     let key = |p: &Placement| {
         let dl = p.local_dir(view.d);
-        (p.body, dl.x.to_bits(), dl.y.to_bits(), dl.z.to_bits())
+        let bits = |x: f64| if x == 0.0 { 0 } else { x.to_bits() };
+        (p.body, bits(dl.x), bits(dl.y), bits(dl.z))
     };
     // Per tracing, how many placements share it and the faces whose silhouettes are needed: all
     // of them (`None`) when one of its placements' lines are wanted, else those whose screen box
