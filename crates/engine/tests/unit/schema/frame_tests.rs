@@ -974,4 +974,7 @@ fn a_feature_key_of_the_wrong_kind_is_refused_by_its_name_not_as_a_bracketed_pai
         }
     }
     assert!(wrong.is_empty(), "refusals that do not name the key in words:\n{}", wrong.join("\n"));
+    // A route key that is not an id or a name already says so by its key: the key is not put in front twice.
+    let message = Session::default().execute("route.body", &json!({"route": null})).unwrap_err().to_string();
+    assert_eq!(message, "invalid parameters for `route.body`: `route` must be an id or a name");
 }

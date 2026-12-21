@@ -372,6 +372,9 @@ pub(crate) fn parse_issue(e: &serde_path_to_error::Error<serde_json::Error>) -> 
         return Issue { path: at.clone(), message: truncate(&format!("`{at}` is required"), MAX_MESSAGE_LEN), suggestion: None };
     } else if path.is_empty() {
         inner
+    } else if inner.starts_with(&format!("`{path}` ")) {
+        // A message that already names the key (a handler's `` `route` must be an id or a name ``).
+        inner
     } else if inner.starts_with("must ") {
         format!("`{path}` {inner}")
     } else if let Some((_, expected)) = inner.strip_prefix("invalid type: ").and_then(|r| r.rsplit_once(", expected ")) {
