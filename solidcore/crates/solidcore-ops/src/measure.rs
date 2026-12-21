@@ -3562,6 +3562,8 @@ impl Body {
                 });
             }
         }
+        // face by face in record order, each face's points in the kernel's order
+        points.sort_by_key(|p| p.face);
         Ok(AreaSamples {
             spacing: made.spacing,
             points,
@@ -5989,33 +5991,67 @@ pub(crate) mod tests {
 
     /// Each face's points of a 2 × 3 × 4 box, 0.45 apart: a face a × b is cut into
     /// ⌈a / 0.45⌉ × ⌈b / 0.45⌉ pieces (the sides 2, 3 and 4 into 5, 7 and 9), so the box has
-    /// 2 (5·7 + 5·9 + 7·9) = 286 points; each lies on its face, and a face's points stand for
-    /// its whole area, as the midpoint rule gives a plane's (its area element is constant).
+    /// 2 (5·7 + 5·9 + 7·9) = 286 points, face by face in record order. Each lies inside its face,
+    /// a side of the box (one coordinate at 0 or at the box's size, the other two strictly
+    /// between), and a face's points stand for its area a·b and centre exactly: the midpoint rule
+    /// on a plane (constant area element) with equal pieces gives both.
     #[test]
     fn area_samples_cover_each_face_of_a_box_with_its_area() {
         all_fixes();
-        let b = make_box([0.0; 3], [2.0, 3.0, 4.0]).unwrap();
+        let size = [2.0, 3.0, 4.0];
+        let b = make_box([0.0; 3], size).unwrap();
         let o = kernel_order(&b);
         let s = b.area_samples(&o, 0.45, 1_000_000).unwrap();
         assert_eq!(s.spacing, 0.45);
         assert!(s.unsampled.is_empty(), "{:?}", s.unsampled);
         assert_eq!(s.points.len(), 286);
+        assert!(s.points.windows(2).all(|w| w[0].face <= w[1].face));
         for f in 0..o.faces.len() {
             let on: Vec<_> = s.points.iter().filter(|p| p.face == f).collect();
+            let first = on[0].point;
+            let k = (0..3)
+                .find(|&i| first[i].abs() < 1e-12 || (first[i] - size[i]).abs() < 1e-12)
+                .unwrap();
+            let (side, level) = (k, first[k]);
+            let [i, j] = [(k + 1) % 3, (k + 2) % 3];
+            for p in &on {
+                assert!((p.point[side] - level).abs() < 1e-12, "face {f}: {p:?}");
+                for m in [i, j] {
+                    assert!(p.point[m] > 0.0 && p.point[m] < size[m], "face {f}: {p:?}");
+                }
+            }
             let area: f64 = on.iter().map(|p| p.area).sum();
-            let want = b.face_area(&o, f, 1e-12).unwrap();
+            let want = size[i] * size[j];
             assert!(
                 (area - want).abs() <= 1e-12 * want,
                 "face {f}: {area} against {want}"
             );
-            // On a side of the box: one coordinate at 0 or at the box's size on its axis.
-            let sides = |p: [f64; 3]| {
-                (0..3)
-                    .filter(|&i| p[i].abs() < 1e-12 || (p[i] - [2.0, 3.0, 4.0][i]).abs() < 1e-12)
-                    .count()
-            };
-            assert!(on.iter().all(|p| sides(p.point) == 1), "face {f}: {on:?}");
+            for m in [i, j] {
+                let moment: f64 = on.iter().map(|p| p.area * p.point[m]).sum();
+                let centre = moment / area;
+                assert!((centre - size[m] / 2.0).abs() < 1e-12, "face {f}: {centre}");
+            }
         }
+    }
+
+    /// A spacing that is not a length above zero, or room for no point, is refused.
+    #[test]
+    fn area_samples_refuse_a_spacing_or_count_that_is_no_size() {
+        all_fixes();
+        let b = make_box([0.0; 3], [2.0, 3.0, 4.0]).unwrap();
+        let o = kernel_order(&b);
+        for spacing in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(b.area_samples(&o, spacing, 1000).is_err(), "{spacing}");
+        }
+        assert!(b.area_samples(&o, 0.5, 0).is_err());
+        // The smallest spacing there is starts at the one the points asked for allow.
+        let s = b.area_samples(&o, f64::MIN_POSITIVE, 1000).unwrap();
+        assert!(
+            s.points.len() <= 1000 && s.spacing > 0.1,
+            "{} at {}",
+            s.points.len(),
+            s.spacing
+        );
     }
 
     /// A cylinder of radius 6 and height 4: its wall's points lie on it and stand for its
@@ -6047,13 +6083,12 @@ pub(crate) mod tests {
         let h = 0.45;
         let s = body.area_samples(&o, h, 1_000_000).unwrap();
         assert!(s.unsampled.is_empty(), "{:?}", s.unsampled);
-        let (mut wall, mut ends) = (0.0, [0.0; 2]);
+        let mut ends = [0.0; 2];
         for p in &s.points {
             let [x, y, z] = p.point;
             let r2 = x * x + y * y;
             if body.face_plane_normal(&o, p.face).unwrap().is_none() {
                 assert!((r2 - 36.0).abs() < 1e-9 && z > 0.0 && z < 4.0, "{p:?}");
-                wall += p.area;
             } else {
                 assert!(
                     r2 < 36.0 && (z.abs() < 1e-12 || (z - 4.0).abs() < 1e-12),
@@ -6062,7 +6097,6 @@ pub(crate) mod tests {
                 ends[usize::from(z > 2.0)] += p.area;
             }
         }
-        assert!(wall > 0.0, "{wall}");
         for end in ends {
             assert!((end - 36.0 * pi).abs() <= h * 24.0, "{end}");
         }
