@@ -587,7 +587,7 @@ fn named_brep(g: &mut GeomWriter<'_>, b: &Brep, name: &str, use_form: fn(&BSurfa
             w.g.w.add_distinct("BREP_WITH_VOIDS", &[item_name.clone(), r(shell), list(voids)])
         });
     }
-    let mut sheets = Vec::with_capacity(layout.sheets.len() + layout.closed_sheets.len());
+    let mut sheets = Vec::with_capacity(layout.sheets.len());
     for &si in &layout.sheets {
         sheets.push(r(w.shell(si, false)?));
     }
