@@ -8634,37 +8634,10 @@ pub(crate) fn analytic_affine_trim_gap_bound(
     }
 }
 
-/// [`analytic_affine_trim_gap_bound`] specialised for a UV [`Line`] trim (`line_trim_bound` /
-/// `raised_trim_bound`), avoiding `Line::base_with_nurb`, `plane_uv_lipschitz` and
-/// `TrimPair::of`.
-pub(crate) fn analytic_affine_line_trim_gap_bound(
-    surface: &Surface,
-    curve: &Curve,
-    uv: &Line,
-    range: [f64; 2],
-    target: f64,
-) -> Option<f64> {
-    use crate::surface::surface::SurfaceKind;
-    match surface.kind() {
-        SurfaceKind::Plane(_) => {
-            let c = affine_curve_endpoints(curve, range, false)?;
-            let w = affine_line_endpoints(uv, range, true)?;
-            plane_affine_gap_from_endpoints(surface, c, w, target)
-        }
-        SurfaceKind::Cone(_) => {
-            let c = affine_curve_endpoints(curve, range, false)?;
-            let w = affine_line_endpoints(uv, range, true)?;
-            cone_residual::cone_ruling_affine_gap_from_endpoints(surface, c, w)
-        }
-        _ => None,
-    }
-}
-
 /// Certified gap bound `sup_{t in range} |C(t) - S(W(t))|` for a planar `surface` with affine
 /// 3D `curve` and affine 2D `uv` trim, without building a [`NetSurface`] or [`TrimPair`].
 /// `None` whenever the surface is not a plane, either curve is not affine over `range`, or a
 /// clamping plane's analytic domain does not enclose the trim's UV box.
-#[cfg(test)]
 pub(crate) fn plane_affine_trim_gap_bound(
     surface: &Surface,
     curve: &Curve,
@@ -8686,7 +8659,6 @@ pub(crate) fn plane_affine_trim_gap_bound(
 /// [`plane_affine_trim_gap_bound`] specialised for a UV [`Line`] trim (`line_trim_bound` /
 /// `raised_trim_bound`), avoiding `Line::base_with_nurb`, `plane_uv_lipschitz` and
 /// `TrimPair::of`.
-#[cfg(test)]
 pub(crate) fn plane_affine_line_trim_gap_bound(
     surface: &Surface,
     curve: &Curve,
@@ -8728,7 +8700,7 @@ pub(crate) fn trim_image_gap_bound_for_move(
         && matches!(uv.kind(), crate::curve::curve::CurveKind::BSpline(_))
     {
         if let Some(bound) =
-            analytic_affine_trim_gap_bound(surface, curve, uv, range, enough.min(over))
+            plane_affine_trim_gap_bound(surface, curve, uv, range, enough.min(over))
         {
             if bound <= enough && bound <= over {
                 k.check_cancelled(OP)?;
@@ -8784,18 +8756,27 @@ fn trim_gap_bound_with(
     if !(floor.is_finite() && floor >= 0.0) {
         return Ok(None);
     }
-    if (any_within_enough
-        || matches!(
-            surface.kind(),
-            crate::surface::surface::SurfaceKind::Cone(_)
-        ))
-        && enough.is_finite()
+    // Use the cone-ruling affine shortcut only for `SameParameter` checks (boolean carry,
+    // cusp healing, seam shift verification), not for `Fitted` checks (`keep_trim_covered`,
+    // `cover_moved_edge`). On a tiny-radius cylinder far from the origin (e.g. r = 1e-4 at
+    // scale 1000), `cone_net_residual_within` is much looser than the end-snap ruling bound;
+    // proving an unedited ruling via the ruling shortcut while a slightly nudged edited trim
+    // falls back to `cone_net_residual_within` would cause `keep_trim_covered` to raise the
+    // edge tolerance past the cylinder's width. Planes have zero net-to-surface residual
+    // everywhere, so `plane_affine_trim_gap_bound` has no such cliff.
+    if enough.is_finite()
         && enough >= 0.0
         && matches!(uv.kind(), crate::curve::curve::CurveKind::BSpline(_))
     {
-        if let Some(bound) =
-            analytic_affine_trim_gap_bound(surface, curve, uv, range, enough.min(over))
-        {
+        let target = enough.min(over);
+        let fast = if !fitted {
+            analytic_affine_trim_gap_bound(surface, curve, uv, range, target)
+        } else if any_within_enough {
+            plane_affine_trim_gap_bound(surface, curve, uv, range, target)
+        } else {
+            None
+        };
+        if let Some(bound) = fast {
             if bound <= enough && bound <= over {
                 k.check_cancelled(OP)?;
                 return Ok(Some(bound));

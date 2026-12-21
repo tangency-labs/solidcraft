@@ -5249,7 +5249,7 @@ pub(crate) fn trim_same_parameter_deviation_bound(
     budget: Option<usize>,
 ) -> Result<Option<f64>> {
     if !k.uncertified() && fit.is_finite() && fit >= 0.0 && enough.is_finite() && enough >= 0.0 {
-        if let Some(bound) = plane_affine_trim_bound_ref(b, eu, trim, enough.min(over))? {
+        if let Some(bound) = analytic_affine_trim_bound_ref(b, eu, trim, enough.min(over))? {
             if bound <= enough && bound <= over {
                 k.check_cancelled(OP)?;
                 k.work_counters.add_trim_deviation_bound();
@@ -5336,8 +5336,40 @@ fn trim_pair_surface_ref(b: &Brep, eu: EdgeuseId) -> Result<Option<(EdgeId, &Sur
     Ok(Some((e, surface)))
 }
 
-/// Zero-clone certified plane-affine bound for a [`CurveKind::BSpline`] UV trim on `eu`.
+/// Zero-clone certified plane-affine bound for a [`CurveKind::BSpline`] UV trim on `eu`
+/// (planes only, avoiding `cone_net_residual_within` vs end-snap ruling asymmetry in
+/// before/after tolerance-raise checks such as `keep_trim_covered`).
 fn plane_affine_trim_bound_ref(
+    b: &Brep,
+    eu: EdgeuseId,
+    trim: &Curve,
+    target: f64,
+) -> Result<Option<f64>> {
+    if !matches!(trim.kind(), CurveKind::BSpline(_)) {
+        return Ok(None);
+    }
+    let Some((e, surface)) = trim_pair_surface_ref(b, eu)? else {
+        return Ok(None);
+    };
+    let edge_rec = b.edge(e)?;
+    let Some(curve) = edge_rec.curve.as_ref() else {
+        return Ok(None);
+    };
+    let ivl = edge_rec.interval;
+    Ok(
+        crate::query::curve_surface_gap::plane_affine_trim_gap_bound(
+            surface,
+            curve,
+            trim,
+            [ivl.min(), ivl.max()],
+            target,
+        ),
+    )
+}
+
+/// Zero-clone certified analytic-affine bound (planes and constant-sweep cone rulings) for a
+/// [`CurveKind::BSpline`] UV trim on `eu` in same-parameter checks.
+fn analytic_affine_trim_bound_ref(
     b: &Brep,
     eu: EdgeuseId,
     trim: &Curve,
@@ -5381,7 +5413,7 @@ fn plane_affine_line_bound_ref(
     };
     let ivl = edge_rec.interval;
     Ok(
-        crate::query::curve_surface_gap::analytic_affine_line_trim_gap_bound(
+        crate::query::curve_surface_gap::plane_affine_line_trim_gap_bound(
             surface,
             curve,
             line,

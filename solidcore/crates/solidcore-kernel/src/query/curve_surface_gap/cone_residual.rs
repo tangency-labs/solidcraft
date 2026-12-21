@@ -3279,4 +3279,136 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn cone_fitted_within_and_bound_stay_consistent_on_scale_1000_tiny_radius_cylinder() {
+        use super::super::{
+            trim_image_gap_bound_within_any, trim_image_gap_within,
+            trim_same_parameter_gap_bound_within,
+        };
+        use crate::curve::curve::Curve;
+        use crate::curve::line::Line;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::{CPoint, NOW, NOZ};
+
+        let k = Kernel::default();
+        // Scale-1000 r=1e-4 quarter cylinder (as on crown at scale 1000, d=1e-4):
+        // `cone_net_residual_within` (~1.57e-4) exceeds tol=4e-5 and the cylinder's width
+        // (~1.41e-4), so `keep_trim_covered`'s fitted before/after checks must evaluate both
+        // the exact ruling and a slightly nudged trim under the same `TrimPair` prover while
+        // `trim_same_parameter_gap_bound_within` still certifies the ruling with zero residual
+        // sweeps.
+        let mut c = Cone::new_bounded(
+            Point3::new(57_000.0, 37_000.0, 22_000.0),
+            Vec3::X,
+            Vec3::Z,
+            1.0e-4,
+            1.0e-4,
+            0.0,
+            90.0,
+            44_000.0,
+            false,
+            false,
+            true,
+        );
+        c.make_nurb(&k).unwrap();
+        let s = Surface::from(c.clone());
+        let dom = c.rev.base.natural_uv_domain();
+        let uv0 = Point2::new(dom.min().x, dom.min().y);
+        let uv1 = Point2::new(dom.min().x, dom.max().y);
+        let p0 = s.evaluate_point(&k, uv0).unwrap();
+        let p1 = s.evaluate_point(&k, uv1).unwrap();
+        let mut l = Line::from_points(p0, p1, 3);
+        l.make_nurb().unwrap();
+        let c3 = Curve::from(l);
+        let uv = Curve::from(BSplineCurve::from_nurb(
+            NurbCurve::new(
+                vec![
+                    CPoint::new(uv0.x, uv0.y, NOZ, NOW),
+                    CPoint::new(uv1.x, uv1.y, NOZ, NOW),
+                ],
+                1,
+                vec![0.0, 0.0, 1.0, 1.0],
+            )
+            .unwrap(),
+            2,
+            false,
+        ));
+        let uv_nudged = Curve::from(BSplineCurve::from_nurb(
+            NurbCurve::new(
+                vec![
+                    CPoint::new(uv0.x + 1.0e-6, uv0.y, NOZ, NOW),
+                    CPoint::new(uv1.x, uv1.y, NOZ, NOW),
+                ],
+                1,
+                vec![0.0, 0.0, 1.0, 1.0],
+            )
+            .unwrap(),
+            2,
+            false,
+        ));
+        let tol = 4.0e-5;
+        let floor = 4.0e-8;
+
+        // 1. Same-parameter path keeps the zero-sweep cone-ruling fast path.
+        let before_sweeps = k.work_counters.cone_net_residuals();
+        let same_param = trim_same_parameter_gap_bound_within(
+            &k,
+            &s,
+            &c3,
+            &uv,
+            [0.0, 1.0],
+            floor,
+            [tol, tol],
+            Some(64),
+        )
+        .unwrap();
+        assert!(
+            same_param.is_some_and(|g| g <= tol),
+            "same_param={same_param:?}"
+        );
+        assert_eq!(k.work_counters.cone_net_residuals(), before_sweeps);
+
+        // 2. Fitted `within` and `bound_within_any` agree on the exact ruling and stay
+        // consistent with the nudged trim (no false `keep_trim_covered` tolerance inflation).
+        let within = trim_image_gap_within(&k, &s, &c3, &uv, [0.0, 1.0], floor, tol).unwrap();
+        let bound_exact = trim_image_gap_bound_within_any(
+            &k,
+            &s,
+            &c3,
+            &uv,
+            [0.0, 1.0],
+            floor,
+            [tol, f64::INFINITY],
+            Some(64),
+            false,
+        )
+        .unwrap();
+        let bound_nudged = trim_image_gap_bound_within_any(
+            &k,
+            &s,
+            &c3,
+            &uv_nudged,
+            [0.0, 1.0],
+            floor,
+            [tol, f64::INFINITY],
+            Some(64),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            within,
+            bound_exact.is_some_and(|b| b <= tol),
+            "within={within} bound_exact={bound_exact:?}"
+        );
+        assert!(
+            !within,
+            "before-trim must match TrimPair residual on r=1e-4 cylinder"
+        );
+        assert!(
+            bound_nudged.is_some_and(|b| b > tol),
+            "nudged trim bound={bound_nudged:?}"
+        );
+    }
 }
