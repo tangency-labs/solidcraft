@@ -357,6 +357,7 @@ pub use eval::{feature_operation, keeps_removed_material};
 pub use eval::{installation_now, solved_shape};
 pub use expr::Expr;
 pub use feature_geometry::restored_thread_pick;
+pub use name_lookup::numbered_face_counts;
 pub use name_lookup::pick_reach;
 pub use names::BodyName;
 pub use names::FeatureId;

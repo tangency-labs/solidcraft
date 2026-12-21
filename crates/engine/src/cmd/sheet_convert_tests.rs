@@ -522,6 +522,7 @@ fn designs_from_before_bend_edges_open_as_recognize_of_the_plate() {
     same.features.iter_mut().for_each(|f| {
         (f.kernel_piece_order, f.least_face_piece_order) = (true, true);
         f.plain_face_names = !f.face_names.is_empty();
+        f.face_name_face_counts.clear();
     });
     // Its rules' hem gaps were inner radii: doubled, they are the same hems (format pending
     // sheet-hem-gap).

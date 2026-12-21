@@ -4834,6 +4834,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         edge_refs,
         edge_names,
         face_names,
+        face_name_face_counts,
         plain_face_names,
         participants,
         shell_piece_order,
@@ -4870,6 +4871,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *edge_refs == b.edge_refs
         && *edge_names == b.edge_names
         && *face_names == b.face_names
+        && *face_name_face_counts == b.face_name_face_counts
         && *plain_face_names == b.plain_face_names
         && *participants == b.participants
         && *shell_piece_order == b.shell_piece_order
@@ -25925,6 +25927,7 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
     // The feature's stored face names resolve with its own plain marker: the incremental
     // evaluator and the replay both come through here outside `eval_feature`.
     let _plain = crate::name_lookup::plain_face_names(f.plain_face_names);
+    let _baselines = crate::name_lookup::face_name_baselines(&f.face_names, &f.face_name_face_counts);
     thread_target_bodies(doc, state, &f.kind)?;
     // Cylindrical emboss resolves its named face in the selected body's frame
     // and certifies an analytic anchor; mesh projection here would undo that.
@@ -28553,6 +28556,7 @@ fn replay_planned(
                     let mut copy = (*src).clone();
                     copy.id = f.id;
                     copy.face_names.clear();
+                    copy.face_name_face_counts.clear();
                     if let FeatureKind::Thread { face, additional_faces, from, up_to, target_bodies: copy_targets, .. } = &mut copy.kind {
                         face.0 = first.point;
                         *additional_faces = rest.iter().map(|item| crate::FacePick(item.point)).collect();
@@ -31089,6 +31093,7 @@ fn eval_feature(
         std::borrow::Cow::Borrowed(_) => f,
     };
     let _plain = crate::name_lookup::plain_face_names(f.plain_face_names);
+    let _baselines = crate::name_lookup::face_name_baselines(&f.face_names, &f.face_name_face_counts);
     // What a Fillet's rounds do at the far edge of a face they are bigger than (#30466): keep it
     // or roll past it, as the feature says, for a constant round of the radius asked (a radius
     // reduced or tapered to fit rolls past, as before); every other feature's blends roll past.

@@ -1824,6 +1824,38 @@ fn numbered_face_name(name: &str) -> Option<&str> {
     (stem.strip_prefix('F').is_some_and(digits) && digits(k)).then_some(stem)
 }
 
+/// How many faces of the feature each numbered face name in `names` names (`F2:face:41` → the
+/// faces named `F2:…`) in `st`: 0 for any other name, or a name that finds no face there. A
+/// design saves these beside a feature's `face_names`, so a later lookup can tell whether the
+/// feature's faces were renumbered since the name was saved (see [`numbered_face_renumbered`]).
+pub fn numbered_face_counts(st: &ModelState, names: &[String]) -> Vec<u32> {
+    naming::warm_names(st.bodies.iter().filter(|b| !b.body.is_mesh()));
+    let mut counts: Vec<u32> = names.iter().map(|name| count_faces_under_stem(st, name)).collect();
+    while counts.last() == Some(&0) {
+        counts.pop();
+    }
+    counts
+}
+
+/// The number of faces named under the feature stem of `name` (`F2:face:41` → the faces named
+/// `F2:…`) on the body of `st` where `name` finds its face; 0 when `name` is not numbered or
+/// finds no face.
+fn count_faces_under_stem(st: &ModelState, name: &str) -> u32 {
+    let Some(stem) = numbered_face_name(name) else { return 0 };
+    let Some(body) = st.bodies.iter().find(|b| {
+        if b.body.is_mesh() {
+            return false;
+        }
+        let names = naming::names(b);
+        (0..names.faces.len()).any(|face| crate::history_names::matches(&names, face, name).is_some_and(exactly))
+    }) else {
+        return 0;
+    };
+    let names = naming::names(body);
+    let count = names.faces.iter().filter(|own| own.split_once(':').is_some_and(|(s, _)| s == stem)).count();
+    u32::try_from(count).unwrap_or(u32::MAX)
+}
+
 /// A face of a sheet saved by its number among the faces its feature made (`F2:face:1`), as builds
 /// before the sheet was made from surfaces (#6748) named every face of a sheet feature. A sheet
 /// feature names its faces after what made each now (`F2:top`, `F2:side:l1`,
@@ -1914,6 +1946,16 @@ fn face_from_file(b: &ModelBody, face: usize) -> bool {
         .face_sources()
         .and_then(|sources| sources.get(face))
         .is_some_and(|source| matches!(source, Some(solidcraft_kernel::FaceSource::Imported { .. })))
+}
+
+/// Whether feature `stem`'s faces were renumbered since `name` (`F2:face:41`) was saved: the
+/// count of faces named `stem:…` on `b` differs from the count saved with the name. `true` when
+/// no count was saved (a design before it had only the saved pick to go by).
+fn numbered_face_renumbered(b: &ModelBody, name: &str, stem: &str) -> bool {
+    let Some(saved) = saved_face_count(name) else { return true };
+    let names = naming::names(b);
+    let now = names.faces.iter().filter(|own| own.split_once(':').is_some_and(|(s, _)| s == stem)).count();
+    u32::try_from(now) != Ok(saved)
 }
 
 /// The one face of feature `stem` (`F2`) that a saved pick lies on, when a face named only by
@@ -2692,6 +2734,39 @@ impl Drop for PlainFaceNames {
     }
 }
 
+thread_local! {
+    /// The face count saved with each numbered face name (`F2:face:41`) of the feature whose
+    /// names are being resolved, set around its evaluation by [`face_name_baselines`].
+    static FACE_NAME_BASELINES: std::cell::RefCell<Vec<(String, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Remember the face counts that `names`' numbered names were saved against while the returned
+/// guard lives: a rebuild that renumbers the faces of the feature they number changes that count,
+/// and only then may the saved pick stand for the numbered face (see [`numbered_face_renumbered`]).
+pub(crate) fn face_name_baselines(names: &[String], counts: &[u32]) -> FaceNameBaselines {
+    let pairs: Vec<(String, u32)> =
+        names.iter().zip(counts).filter(|(name, count)| **count != 0 && !name.is_empty()).map(|(name, count)| (name.clone(), *count)).collect();
+    FaceNameBaselines(FACE_NAME_BASELINES.with(|b| b.replace(pairs)))
+}
+
+/// Restores what [`face_name_baselines`] replaced when it is dropped.
+pub(crate) struct FaceNameBaselines(Vec<(String, u32)>);
+
+impl Drop for FaceNameBaselines {
+    fn drop(&mut self) {
+        let old = std::mem::take(&mut self.0);
+        FACE_NAME_BASELINES.with(|b| {
+            let _ = b.replace(old);
+        });
+    }
+}
+
+/// The face count `name` (`F2:face:41`) was saved against, when its feature's names are being
+/// resolved with a baseline; `None` when no baseline was saved (a design before it).
+fn saved_face_count(name: &str) -> Option<u32> {
+    FACE_NAME_BASELINES.with(|b| b.borrow().iter().find(|(saved, _)| saved == name).map(|(_, count)| *count))
+}
+
 /// [`locate_face`] among `bodies` (with their indices): the one face the name finds there.
 fn locate_in<'a>(bodies: impl Iterator<Item = (usize, &'a ModelBody)> + Clone, name: &str, pick: Option<Vec3>) -> Result<FaceHit, Miss> {
     if legacy_name(name).is_some() {
@@ -2725,14 +2800,18 @@ fn locate_in<'a>(bodies: impl Iterator<Item = (usize, &'a ModelBody)> + Clone, n
     if let [one] = faces.as_slice() {
         let hit = found(*one).ok_or(Miss::Gone)?;
         // A face named only by its place among feature `F2`'s faces (`F2:face:41`) says
-        // nothing more than that place. A rebuild may renumber the feature's faces (an exact
-        // circle can split one face in two), and the saved pick is then the only thing left
-        // that says which face the design meant. A file's own faces keep their numbers (see
-        // [`face_from_file`]).
+        // nothing more than that place. A rebuild that renumbers the feature's faces (an exact
+        // circle can split one face in two) changes the count of faces named after it, and the
+        // saved pick is then the only thing left that says which face the design meant. While
+        // the count is as it was where the name was saved, the feature was not renumbered and
+        // the number keeps its face even when an edit moved a pick onto another face of it. A
+        // file's own faces keep their numbers (see [`face_from_file`]), and a design saved
+        // without the count keeps the saved pick as it always had.
         if !hit.on_point
             && !face_from_file(one.1, one.2)
             && let Some(stem) = numbered_face_name(name)
             && let Some(p) = pick.filter(|p| p.is_finite())
+            && numbered_face_renumbered(one.1, name, stem)
             && let Some(hit) = numbered_face_at(bodies.clone(), stem, p)
         {
             return Ok(hit);
@@ -3616,6 +3695,50 @@ mod tests {
         other.names = NameCell::saved(Arc::new(other_names), None);
         let hit = locate_in(std::iter::once((0, &other)), "F2:face:41", Some(Vec3::new(10., 3., 2.))).unwrap();
         assert_eq!(hit.face, minus_x);
+    }
+
+    #[test]
+    fn a_numbered_face_keeps_its_number_while_the_features_face_count_is_unchanged() {
+        use crate::history_names::FaceInfo;
+        let solid = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 6., 4.)).unwrap();
+        let mut body = ModelBody::new("Block".into(), solid, 1);
+        let faces = body.body.faces(0.01).unwrap();
+        let mut names = Names::default();
+        names.info.resize(faces.len(), FaceInfo::default());
+        let names_of_faces = Arc::make_mut(&mut names.faces);
+        names_of_faces.resize(faces.len(), String::new());
+        let at = |want: Vec3| faces.iter().find(|f| f.plane_normal.is_some_and(|n| n.dot(want) > 0.9)).unwrap().index;
+        let (minus_x, plus_x, plus_y) = (at(-Vec3::X), at(Vec3::X), at(Vec3::Y));
+        names_of_faces[minus_x] = "F2:face:41".into();
+        names_of_faces[plus_x] = "F2:face:50".into();
+        names_of_faces[plus_y] = "F2:face:51".into();
+        body.names = NameCell::saved(Arc::new(names), None);
+        let locate = |name: &str, p: Vec3| locate_in(std::iter::once((0, &body)), name, Some(p)).ok();
+        // The feature still has its three `F2:...` faces, so it was not renumbered: the number
+        // keeps its face even though the saved pick lies on another face of the feature, and the
+        // face is reported unverified rather than moved to the pick.
+        {
+            let _guard = face_name_baselines(&["F2:face:41".to_string()], &[3]);
+            let hit = locate("F2:face:41", Vec3::new(10., 3., 2.)).expect("the numbered face keeps its number");
+            assert_eq!(hit.face, minus_x);
+            assert!(!hit.on_point);
+            assert!(!hit.verified);
+            assert!(hit.note("F2:face:41").is_some(), "a face found off the pick without exact history is reported");
+        }
+        // A different count of `F2:...` faces means the feature was renumbered: the saved pick
+        // chooses among its faces again.
+        {
+            let _guard = face_name_baselines(&["F2:face:41".to_string()], &[2]);
+            let hit = locate("F2:face:41", Vec3::new(10., 3., 2.)).expect("the face under the saved pick");
+            assert_eq!(hit.face, plus_x);
+            assert!(hit.on_point);
+        }
+        // The counts saved beside a feature's names are those of the numbered names' stems.
+        let st = ModelState::default().with_bodies(vec![body.clone()]);
+        let all = vec!["F2:face:41".to_string(), "F2:face:50".to_string(), "F2:face:51".to_string()];
+        assert_eq!(numbered_face_counts(&st, &all), vec![3, 3, 3]);
+        let mixed = vec!["F2:face:41".to_string(), "F2:top".to_string(), "F3:face:1".to_string()];
+        assert_eq!(numbered_face_counts(&st, &mixed), vec![3], "a name not numbered and one finding no face trim to nothing");
     }
 
     #[test]

@@ -1,0 +1,1 @@
+exchange: a STEP circle edge whose trim starts a hair off zero and runs a full turn keeps its exact circle (#22887)

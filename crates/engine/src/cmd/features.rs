@@ -1432,6 +1432,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
             solidcraft_doc::face_point_names(&s.doc, &s.model.state(), &kind, s.active_component)?
         }
     };
+    let face_name_face_counts = solidcraft_doc::numbered_face_counts(&s.model.state(), &face_names);
     // Primitives have no `targets` of their own: their `targets` are the bodies taking part (#259).
     let primitive = matches!(
         kind,
@@ -1505,6 +1506,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         f.edge_refs = refs;
         f.edge_names = names;
         f.face_names = face_names;
+        f.face_name_face_counts = face_name_face_counts;
         f.plain_face_names = false;
         f.profile_frame = profile_frame;
     }

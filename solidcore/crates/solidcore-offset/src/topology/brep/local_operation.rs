@@ -1534,6 +1534,38 @@ pub(crate) fn local_operation_for_thread(
     Err(refused)
 }
 
+/// The first, as-given attempt of [`local_operation_for_thread`] alone: no seam-clearing or
+/// trims-off-the-seam retry. For a caller checking that attempt's own refusal.
+pub(crate) fn local_operation_as_given(
+    k: &mut Kernel,
+    b: &mut Brep,
+    faces: &[FaceId],
+    surfaces: Vec<Surface>,
+    notifications: &mut OffsetNotifications<'_>,
+) -> Result<()> {
+    if surfaces.len() < faces.len() {
+        return Err(SolidError::topology(
+            OP,
+            TopologyFailure::TooFewSurfaces {
+                faces: faces.len(),
+                surfaces: surfaces.len(),
+            },
+        ));
+    }
+    match attempted(
+        k,
+        b,
+        faces,
+        surfaces,
+        notifications,
+        Attempt::AsGiven,
+        false,
+    )? {
+        Some(()) => Ok(()),
+        None => Err(broken("as-given local_operation returned None")),
+    }
+}
+
 /// How [`local_operation`] tries to build.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Attempt {

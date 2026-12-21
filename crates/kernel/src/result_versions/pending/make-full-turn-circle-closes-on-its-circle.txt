@@ -1,0 +1,1 @@
+make: a full-turn sweep starting a hair off zero closes into equal arcs of the whole turn, exactly on its circle, so revolved and primitive surfaces keep it (#22887)
