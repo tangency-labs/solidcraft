@@ -6697,8 +6697,10 @@ pub fn model_bounds(app: &SolveApp) -> solidcraft_engine::geom::Aabb3 {
     // A joint drag drawn by moving its bodies: its moving parts where the frame draws them.
     let bodies = joint_motions::bodies_bounds(app).unwrap_or_else(|| body_tree(app, &body_bounds(app, &st)).union);
     let mut b = bodies.union(&sketch_bounds(app, &st));
+    // Where each cloud is drawn, so the view's depth and pick rays reach a cloud the Align Scan
+    // preview moved.
     for c in solidcraft_engine::view::shown_point_clouds(&app.session) {
-        for p in c.world_corners().into_iter().flatten() {
+        for p in crate::point_clouds::placed(app, c).world_corners().into_iter().flatten() {
             b.add(p);
         }
     }
@@ -6908,7 +6910,8 @@ fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option
         c.id.hash(&mut h);
         (std::sync::Arc::as_ptr(c.points.values()).cast::<f32>() as usize).hash(&mut h);
         [c.origin.x, c.origin.y, c.origin.z].map(f64::to_bits).hash(&mut h);
-        for col in &c.transform {
+        // Where it is drawn, as it is picked: the Align Scan preview moves it (#35692).
+        for col in &crate::point_clouds::drawn_transform(app, c) {
             for v in col {
                 v.to_bits().hash(&mut h);
             }
@@ -7890,8 +7893,8 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
             return None;
         }
-        let playing = |k: usize| app.tree.cloud_panel.as_ref().and_then(|p| p.playing(raw_cloud.id, k));
-        let cloud = crate::point_clouds::as_drawn(raw_cloud, playing);
+        // Picked where it is drawn: the Align Scan preview moves it before it is aligned (#35692).
+        let cloud = crate::point_clouds::drawn(app, raw_cloud);
         let px = ((cloud.point_size as f32) * 0.5 + 2.0).max(6.0);
         let (a, b) = crate::pick_index::reach(proj, pos, px);
         if let Some((hit, dd)) =
@@ -7899,7 +7902,10 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
                 proj.to_screen(w).map(|sp| sp.distance(pos)).filter(|d| *d <= px)
             })
         {
-            best_cloud.offer(dd, Hit::PointCloudPoint { cloud: hit.cloud, cloud_name: hit.cloud_name, index: hit.index, point: hit.point });
+            // The sample where the design has it, as every pick of it says, so the same sample
+            // picked before and after the preview moved is one pick.
+            let point = raw_cloud.world_point(hit.index).unwrap_or(hit.point);
+            best_cloud.offer(dd, Hit::PointCloudPoint { cloud: hit.cloud, cloud_name: hit.cloud_name, index: hit.index, point });
         }
     }
     hits.extend(best_cloud.hits());
@@ -15526,18 +15532,25 @@ fn points_2d(app: &SolveApp, painter: &egui::Painter, proj: &Proj, navigating: b
     // No dot on a vertex of a body at 0%, which is not drawn.
     if let Some(items) = highlighted.as_deref() {
         for x in items {
-            if let Sel::Vertex { point, .. } | Sel::PointCloudPoint { point, .. } = x
-                && !matches!(x, Sel::Vertex { body, .. } if app.display_opacity(body) <= 0.0)
-                && let Some(p) = proj.to_screen(*point)
-            {
+            // A cloud's sample is marked where the cloud is drawn: the Align Scan preview moves it.
+            let at = match x {
+                Sel::Vertex { body, .. } if app.display_opacity(body) <= 0.0 => None,
+                Sel::Vertex { point, .. } => Some(*point),
+                Sel::PointCloudPoint { cloud, index, point } => Some(crate::point_clouds::drawn_point(app, *cloud, *index).unwrap_or(*point)),
+                _ => None,
+            };
+            if let Some(p) = at.and_then(|at| proj.to_screen(at)) {
                 painter.circle(p, 4.0, t.sel_vertex, Stroke::new(1.5, t.sel_edge));
             }
         }
     }
-    if let Some(hit @ (Hit::Vertex { point, .. } | Hit::PointCloudPoint { point, .. })) = &app.viewport.hover
-        && !matches!(hit, Hit::Vertex { body, .. } if app.display_opacity(body) <= 0.0)
-        && let Some(p) = proj.to_screen(*point)
-    {
+    let hovered = match &app.viewport.hover {
+        Some(Hit::Vertex { body, .. }) if app.display_opacity(body) <= 0.0 => None,
+        Some(Hit::Vertex { point, .. }) => Some(*point),
+        Some(Hit::PointCloudPoint { cloud, index, point, .. }) => Some(crate::point_clouds::drawn_point(app, *cloud, *index).unwrap_or(*point)),
+        _ => None,
+    };
+    if let Some(p) = hovered.and_then(|at| proj.to_screen(at)) {
         painter.circle(p, 4.5, t.hover_edge_halo, Stroke::new(1.5, t.hover_edge));
     }
 }

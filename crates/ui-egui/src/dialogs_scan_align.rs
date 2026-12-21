@@ -660,6 +660,80 @@ end_header
         let _ = std::fs::remove_dir_all(tmp_dir);
     }
 
+    /// #35692: while the preview shows the cloud moved, its points are picked where they are
+    /// drawn, not where the cloud was; and a point picked there reaches the command where the
+    /// design has it, since the alignment is worked out from the cloud's placement now.
+    #[test]
+    fn the_previewed_cloud_is_picked_where_it_is_drawn() {
+        let mut h = Harness::new();
+        let (cloud_id, tmp_dir) = insert_tilted_cloud(&mut h);
+        // A plate far under both places, so a fit shows them both.
+        h.app.run("solid.box", json!({"length":120,"width":120,"height":1,"corner":[-60,-60,-80]})).unwrap();
+        h.app.run("view.fit", json!({})).unwrap();
+        h.settle();
+        h.app.start("scan.align");
+        h.frames(2);
+        let cloud = h.app.session.doc.point_clouds[0].clone();
+        let picks: Vec<Sel> =
+            (0..5).map(|idx| Sel::PointCloudPoint { cloud: cloud_id, index: idx, point: cloud.world_point(idx).unwrap() }).collect();
+        {
+            let d = h.app.dialog.as_mut().unwrap();
+            d.inputs[0].items = vec![picks[0].clone(), picks[1].clone(), picks[2].clone(), picks[3].clone()];
+            d.inputs[1].items = vec![picks[0].clone(), picks[1].clone()];
+        }
+        h.frames(2);
+        // Point 3 was at (10, 50, 5). With no origin yet there is no preview: hovered there, it is
+        // found, and the hover is kept for that pixel.
+        let was = cloud.world_point(3).unwrap();
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        let cloud_index = |hits: Vec<crate::viewport::Hit>| {
+            hits.into_iter().find_map(|hit| match hit {
+                crate::viewport::Hit::PointCloudPoint { index, .. } => Some(index),
+                _ => None,
+            })
+        };
+        let was_pixel = proj.to_screen(was).expect("in front of the camera");
+        assert_eq!(cloud_index(crate::viewport::pick_cached(&mut h.app, &proj, was_pixel)), Some(3));
+        h.app.dialog.as_mut().unwrap().inputs[2].items = vec![picks[4].clone()];
+        h.frames(2);
+        let mut moved = cloud.clone();
+        moved.transform = preview_cloud_transform(&h.app, cloud_id).expect("live preview transform ready");
+        // Point 3, 30 mm from the new origin along the plane, is drawn away from where it was.
+        let drawn = moved.world_point(3).unwrap();
+        assert!((drawn.dist(Vec3::ZERO) - 30.0).abs() < 1e-3 && drawn.dist(was) > 20.0, "drawn at {drawn:?}, was at {was:?}");
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        assert_eq!(proj.to_screen(was), Some(was_pixel), "the camera stayed");
+        assert_eq!(
+            cloud_index(crate::viewport::pick_cached(&mut h.app, &proj, was_pixel)),
+            None,
+            "the kept hover is not used once the preview moves it"
+        );
+        let cloud_hit = |at: Vec3| {
+            let pixel = proj.to_screen(at).expect("in front of the camera");
+            crate::viewport::pick(&h.app, &proj, pixel).into_iter().find_map(|hit| match hit {
+                crate::viewport::Hit::PointCloudPoint { index, point, .. } => Some((index, point)),
+                _ => None,
+            })
+        };
+        let (index, point) = cloud_hit(drawn).expect("the point is picked where the preview draws it");
+        assert_eq!(index, 3);
+        assert_eq!(cloud_hit(was), None, "nothing is drawn where the cloud was, so nothing is picked there");
+        // The pick says where the design has the sample, as its pick before the preview did: the
+        // same sample picked again is the same pick, and the command works from that place.
+        assert!(point.dist(was) < 1e-6, "the pick is the design's sample: {point:?}");
+        let again = Sel::PointCloudPoint { cloud: cloud_id, index, point };
+        assert!(solidcraft_engine::selection_context::same_item(&again, &picks[3]), "{again:?} is {:?}", picks[3]);
+        // Its marker is drawn on the moved cloud.
+        let marked = crate::point_clouds::drawn_point(&h.app, cloud_id, index).unwrap();
+        assert!(marked.dist(drawn) < 1e-6, "marked at {marked:?}");
+
+        h.app.dialog.as_mut().unwrap().inputs[2].items = vec![again];
+        let d = h.app.dialog.as_ref().unwrap();
+        let Kind::ScanAlign(form) = &d.kind else { panic!("expected ScanAlign") };
+        assert_eq!(build_params(&h.app, d, form, true).unwrap()["origin"], json!([was.x, was.y, was.z]));
+        let _ = std::fs::remove_dir_all(tmp_dir);
+    }
+
     #[test]
     fn changing_alignment_target_preserves_mesh_occurrence_picks() {
         let mut dialog = build_dialog(None);

@@ -203,6 +203,45 @@ pub(crate) fn as_drawn(c: &PointCloud, playing: impl Fn(usize) -> Option<[f64; 2
     c
 }
 
+/// A shown cloud where and as the window draws it: moved by the Align Scan preview while that
+/// dialog is open on it, with any filter playing in the Edit Point Cloud card at its range now.
+/// Drawing and picking both read it, so a point is picked where it is seen (#35692).
+pub(crate) fn drawn<'a>(app: &SolveApp, c: &'a PointCloud) -> std::borrow::Cow<'a, PointCloud> {
+    let playing = |k: usize| app.tree.cloud_panel.as_ref().and_then(|p| p.playing(c.id, k));
+    let mut drawn = as_drawn(c, playing);
+    if let Some(next) = crate::dialogs_scan_align::preview_cloud_transform(app, c.id) {
+        drawn.to_mut().transform = next;
+    }
+    drawn
+}
+
+/// A shown cloud where the window draws it: moved by the Align Scan preview while that dialog is
+/// open on it, otherwise where the design has it.
+pub(crate) fn placed<'a>(app: &SolveApp, c: &'a PointCloud) -> std::borrow::Cow<'a, PointCloud> {
+    match crate::dialogs_scan_align::preview_cloud_transform(app, c.id) {
+        Some(next) => {
+            let mut moved = c.clone();
+            moved.transform = next;
+            std::borrow::Cow::Owned(moved)
+        }
+        None => std::borrow::Cow::Borrowed(c),
+    }
+}
+
+/// The placement [`drawn`] gives the cloud, without copying it.
+pub(crate) fn drawn_transform(app: &SolveApp, c: &PointCloud) -> solidcraft_engine::doc::Mat {
+    crate::dialogs_scan_align::preview_cloud_transform(app, c.id).unwrap_or(c.transform)
+}
+
+/// Where sample `index` of cloud `cloud` is drawn now ([`drawn`]), for a marker on it. A pick
+/// keeps the sample where the design has it; `None` for a cloud or sample the design lacks.
+pub(crate) fn drawn_point(app: &SolveApp, cloud: ObjectId, index: usize) -> Option<cad_values::Vec3> {
+    let c = app.session.doc.point_clouds.iter().find(|c| c.id == cloud)?;
+    let [x, y, z] = c.points.get(index)?;
+    let local = c.origin + cad_values::Vec3::new(f64::from(x), f64::from(y), f64::from(z));
+    Some(solidcraft_engine::doc::apply_point(&drawn_transform(app, c), local))
+}
+
 /// How a cloud is coloured and which of its elements are shown, as the shaders read it; a filter
 /// playing in the Edit Point Cloud card shows its range now.
 fn style(ctx: &egui::Context, c: &PointCloud, playing: impl Fn(usize) -> Option<[f64; 2]>) -> CloudStyle {
@@ -248,12 +287,8 @@ pub fn gpu_clouds(app: &SolveApp, ctx: &egui::Context) -> Vec<GpuCloud> {
         m.retain(|id, _| doc.point_clouds.iter().any(|c| c.id == *id));
         solidcraft_engine::view::shown_point_clouds(&app.session)
             .map(|raw_c| {
-                let previewed = crate::dialogs_scan_align::preview_cloud_transform(app, raw_c.id).map(|next| {
-                    let mut c = raw_c.clone();
-                    c.transform = next;
-                    c
-                });
-                let c = previewed.as_ref().unwrap_or(raw_c);
+                let shown = placed(app, raw_c);
+                let c = shown.as_ref();
                 let key = Key::of(c);
                 let (version, [dots, segments, triangles]) = match m.get(&c.id) {
                     Some((k, version, records)) if *k == key => (*version, records.clone()),
@@ -287,12 +322,8 @@ pub fn show(app: &SolveApp, painter: &Painter, proj: &Proj) {
     let stride = total.div_ceil(MAX_CPU_POINTS).max(1);
     let mut shapes = Vec::new();
     for raw_c in clouds {
-        let previewed = crate::dialogs_scan_align::preview_cloud_transform(app, raw_c.id).map(|next| {
-            let mut c = raw_c.clone();
-            c.transform = next;
-            c
-        });
-        let c = previewed.as_ref().unwrap_or(raw_c);
+        let shown = placed(app, raw_c);
+        let c = shown.as_ref();
         let r = (c.point_size as f32 / painter.ctx().pixels_per_point() * 0.5).max(0.5);
         let shade = c.shade(color_range(painter.ctx(), c));
         for i in (0..c.len()).step_by(stride) {

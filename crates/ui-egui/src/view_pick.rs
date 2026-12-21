@@ -807,8 +807,7 @@ fn cloud_candidates(
         if raw_cloud.is_empty() {
             continue;
         }
-        let playing = |k: usize| app.tree.cloud_panel.as_ref().and_then(|p| p.playing(raw_cloud.id, k));
-        let cloud = crate::point_clouds::as_drawn(raw_cloud, playing);
+        let cloud = crate::point_clouds::drawn(app, raw_cloud);
         let index = app.viewport.cloud_pick_index.of(raw_cloud.points.values());
         let hit = match input.pixel {
             Some(pos) => {
@@ -824,8 +823,10 @@ fn cloud_candidates(
                     .map(|h| (h, None))
             }
         };
-        if let Some(h) = hit {
-            out.push(h);
+        if let Some((mut h, px)) = hit {
+            // Found where it is drawn, given where the design has it, as a click picks it.
+            h.point = raw_cloud.world_point(h.index).unwrap_or(h.point);
+            out.push((h, px));
         }
     }
     out.sort_by(|a, b| a.0.depth.total_cmp(&b.0.depth));
