@@ -2407,8 +2407,14 @@ fn a_member_that_stops_being_timber_fails_the_plate() {
             "properties": [{"data": {"kind": "density", "kg_m3": 500.0}, "source_id": "test"}]});
         Some(crate::physical_material::ValidatedCard::from_value(&card).unwrap())
     };
-    doc.user_materials.push(crate::UserMaterial { name: "Pine".into(), density: 0.5, appearance: None, physical_card: card("wood") });
-    doc.user_materials.push(crate::UserMaterial { name: "Resin".into(), density: 1.2, appearance: None, physical_card: card("polymer") });
+    doc.user_materials.push(crate::UserMaterial { name: "Pine".into(), density: 0.5, appearance: None, physical_card: card("wood"), origin: None });
+    doc.user_materials.push(crate::UserMaterial {
+        name: "Resin".into(),
+        density: 1.2,
+        appearance: None,
+        physical_card: card("polymer"),
+        origin: None,
+    });
     let rebuilt = |doc: &crate::Document| {
         let mut m = crate::Model::new();
         m.evaluate(doc);
