@@ -311,6 +311,45 @@ pub(crate) fn restore(extra: &mut Map<String, Value>, connectors: &[LoftConnecto
     }
 }
 
+/// The dialog's sections put in the order `order` names (new section k is old section
+/// `order[k]`, #34781): each stored connector's points go with their sections, and an end's
+/// leave stays with its section while that section is still an end (the other end's when the
+/// order is reversed), else that end has none.
+pub(crate) fn reordered(extra: &mut Map<String, Value>, order: &[usize]) {
+    let n = order.len();
+    if let Some(Value::Array(list)) = extra.get_mut(CONNECTORS) {
+        for connector in list.iter_mut() {
+            if let Value::Array(points) = connector
+                && points.len() == n
+            {
+                let moved: Vec<Value> = order.iter().filter_map(|&k| points.get(k).cloned()).collect();
+                if moved.len() == n {
+                    *points = moved;
+                }
+            }
+        }
+    }
+    if let Some(Value::Array(list)) = extra.get(LEAVE)
+        && n >= 2
+    {
+        let end_of = |old: usize| match old {
+            0 => list.first().cloned(),
+            k if k + 1 == n => list.get(1).cloned(),
+            _ => None,
+        };
+        let first = order.first().and_then(|&k| end_of(k)).unwrap_or(Value::Null);
+        let last = order.last().and_then(|&k| end_of(k)).unwrap_or(Value::Null);
+        extra.insert(LEAVE.into(), json!([first, last]));
+    }
+}
+
+/// Drop the dialog's stored connectors and end leaves: its sections changed so that they no
+/// longer have a section each.
+pub(crate) fn forget(extra: &mut Map<String, Value>) {
+    extra.remove(CONNECTORS);
+    extra.remove(LEAVE);
+}
+
 /// A right-click on a section's outline (within [`OUTLINE_REACH`] of it in the last frame): the
 /// viewport's menu offers Add Connector there. False when the click is not on one, or when a
 /// right-click confirms the dialog's input instead (Preferences), as on a Frame Member's tubes.

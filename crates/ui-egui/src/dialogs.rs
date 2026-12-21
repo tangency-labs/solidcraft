@@ -11526,29 +11526,32 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         }
         Kind::Loft { operation, rail_fit, rail_type, tip, continuity } => {
             need(0, "profiles of two or more sketches, or flat faces of bodies")?;
-            // Sections follow the picks. Profiles picked one after another in one sketch are one
-            // section, such as both halves of a split outline (#11720); a later return to that
-            // sketch is a section of its own, so a loft can go there and back (#8221). A sketch
-            // point is a section of its own, an apex the loft closes to (#4830).
+            // Sections follow the picks, as the dialog lists them (#34781). Profiles picked one
+            // after another in one sketch are one section, such as both halves of a split outline
+            // (#11720); a later return to that sketch is a section of its own, so a loft can go
+            // there and back (#8221). A sketch point is a section of its own, an apex the loft
+            // closes to (#4830).
+            let picks = sels(d, 0);
             let mut sections: Vec<Value> = Vec::new();
             let (mut profile_sketches, mut apexes, mut faces) = (Vec::new(), 0, 0);
-            for x in sels(d, 0) {
-                match x {
-                    Sel::Profile { sketch, index } => {
-                        let last = sections.last_mut().filter(|sec| sec.get("sketch").and_then(Value::as_u64) == Some(*sketch));
-                        match last.and_then(|sec| sec.get_mut("profiles")).and_then(Value::as_array_mut) {
-                            Some(profiles) => {
+            for held in crate::loft_sections::solid(picks) {
+                let mut held = held.iter().filter_map(|&i| picks.get(i));
+                match held.next() {
+                    Some(Sel::Profile { sketch, index }) => {
+                        let mut profiles = vec![json!(index)];
+                        for x in held {
+                            if let Sel::Profile { index, .. } = x {
                                 let index = json!(index);
                                 if !profiles.contains(&index) {
                                     profiles.push(index);
                                 }
                             }
-                            None => sections.push(json!({"sketch": sketch, "profiles": [index]})),
                         }
+                        sections.push(json!({"sketch": sketch, "profiles": profiles}));
                         profile_sketches.push(*sketch);
                     }
-                    Sel::SketchPoint { id } => {
-                        if let Some((sk, point)) = id.split_once(':').and_then(|(sk, point)| Some((sk.parse::<u64>().ok()?, point))) {
+                    Some(Sel::SketchPoint { id }) => {
+                        if let Some((sk, point)) = crate::loft_sections::point_section(id) {
                             let mut section = json!({"sketch": sk, "point": point});
                             // Pointed is the command's default, and stays out of the parameters.
                             if *tip == 1 {
@@ -11559,7 +11562,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                         }
                     }
                     // A planar body face is a section of its own, as in Extrude (#21216).
-                    Sel::Face { body, point, .. } => {
+                    Some(Sel::Face { body, point, .. }) => {
                         sections.push(json!({"face": pt(*point), "body": body}));
                         faces += 1;
                     }

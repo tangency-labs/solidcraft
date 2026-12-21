@@ -1,7 +1,8 @@
 //! The Loft and Surface Loft dialogs' guide rails (#201): rails picked in the dialog reach the
 //! commands with their sketches and the fit, and editing the loft brings them back and keeps them.
 //! Their sections follow the picks, two of them from one sketch included (#8221), and profiles
-//! picked one after another in one sketch are one section (#11720).
+//! picked one after another in one sketch are one section (#11720). The dialog lists the sections,
+//! to move up or reverse without picking again (#34781).
 use crate::dialogs::Kind;
 use crate::dialogs_surface::Surf;
 use crate::scenario::Harness;
@@ -830,4 +831,130 @@ fn a_surface_loft_that_samples_its_3d_sections_keeps_that_through_an_edit() {
         ok(&mut h);
         assert_eq!(says(&h), sampled, "{body}");
     }
+}
+
+/// Click a widget the dialog publishes by its handle, then let the dialog draw again.
+fn click(h: &mut Harness, handle: &str) {
+    h.frames(2);
+    h.step(&json!({"click": {"handle": handle}})).unwrap_or_else(|e| panic!("{handle}: {e}"));
+    h.frames(2);
+}
+
+/// The Loft dialog lists the sections its picks make (#34781). Picked ring, ring, disk, disk
+/// (a 60 mm square around an r 15 circle in `A`, the same 2 mm along X in `B` 50 mm up), the
+/// picks make four sections, there and back twice, which the loft refuses. Moving the third (A's
+/// disk) up puts it beside A's ring, which makes one section of them, and B's two follow as one:
+/// one body, the square sheared 2 mm over 50 mm, 60 × 60 × 50 = 180000 mm³ (Cavalieri: every
+/// level is the whole square).
+#[test]
+fn moving_a_loft_section_up_joins_the_profiles_of_its_sketch_without_picking_again() {
+    let mut h = Harness::new();
+    let shapes = |x: i32| {
+        [
+            ("sketch.rectangle.two_point", json!({"p0": [x - 30, -30], "p1": [x + 30, 30]})),
+            ("sketch.circle.center", json!({"center": [x, 0], "radius": 15})),
+        ]
+    };
+    let a = sketch_at(&mut h, "A", 0, &shapes(0));
+    let b = sketch_at(&mut h, "B", 50, &shapes(2));
+    h.step(&json!({"call":"ui.start","params":{"command":"solid.loft"}})).unwrap();
+    h.frames(3);
+    let pick = |sketch, index| Sel::Profile { sketch, index };
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![pick(a, 0), pick(b, 0), pick(a, 1), pick(b, 1)];
+    h.frames(2);
+    assert!(h.widget("Sections").is_some(), "the sections are listed");
+    let listed = |h: &Harness| {
+        let d = h.app.dialog.as_ref().unwrap();
+        crate::loft_sections::listed(&h.app.session, &d.kind, &d.inputs[0].items).into_iter().map(|l| l.what).collect::<Vec<_>>()
+    };
+    assert_eq!(listed(&h), ["A, 1 profile", "B, 1 profile", "A, 1 profile", "B, 1 profile"]);
+    click(&mut h, "dialog:loft:section:3:up");
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, vec![pick(a, 0), pick(a, 1), pick(b, 0), pick(b, 1)]);
+    assert_eq!(listed(&h), ["A, 2 profiles", "B, 2 profiles"]);
+    let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(commands[0].1["sections"], json!([{"sketch": a, "profiles": [0, 1]}, {"sketch": b, "profiles": [0, 1]}]));
+    ok(&mut h);
+    let ws = h.app.session.world_state().unwrap();
+    assert_eq!(ws.bodies.len(), 1, "{:?}", h.app.session.log);
+    let volume = solidcraft_engine::doc::kernel::measure(&ws.bodies[0].body).unwrap().volume;
+    assert!((volume - 180_000.0).abs() < 1.0, "{volume}");
+}
+
+/// Reverse Order and Move Up reorder a loft's sections (#34781): the connectors set on the canvas
+/// keep their points on the same sections, and an end's leave stays with its section while that
+/// section is an end, and is dropped when it no longer is.
+#[test]
+fn reversing_and_moving_loft_sections_carries_their_connectors_and_leaves() {
+    let mut h = Harness::new();
+    let circle = |r: i32| [("sketch.circle.center", json!({"center": [0, 0], "radius": r}))];
+    let low = sketch_at(&mut h, "Low", 0, &circle(10));
+    let mid = sketch_at(&mut h, "Mid", 20, &circle(15));
+    let high = sketch_at(&mut h, "High", 40, &circle(5));
+    h.step(&json!({"call":"ui.start","params":{"command":"solid.loft"}})).unwrap();
+    h.frames(3);
+    let pick = |sketch| Sel::Profile { sketch, index: 0 };
+    let point = |at: f64| json!({"curve": 0, "at": at});
+    let leave = |angle: f64| json!({"angle": angle, "strength": 1.5});
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = vec![pick(low), pick(mid), pick(high)];
+    d.extra.insert("connectors".into(), json!([[point(0.1), point(0.2), point(0.3)]]));
+    d.extra.insert("leave".into(), json!([leave(10.0), leave(20.0)]));
+    click(&mut h, "dialog:loft:sections:reverse");
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs[0].items, vec![pick(high), pick(mid), pick(low)]);
+    assert_eq!(d.extra["connectors"], json!([[point(0.3), point(0.2), point(0.1)]]));
+    assert_eq!(d.extra["leave"], json!([leave(20.0), leave(10.0)]));
+    let commands = crate::dialogs::apply_commands(&h.app, d).unwrap();
+    assert_eq!(
+        commands[0].1["sections"],
+        json!([{"sketch": high, "profiles": [0]}, {"sketch": mid, "profiles": [0]}, {"sketch": low, "profiles": [0]}])
+    );
+    click(&mut h, "dialog:loft:section:3:up");
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs[0].items, vec![pick(high), pick(low), pick(mid)]);
+    assert_eq!(d.extra["connectors"], json!([[point(0.3), point(0.1), point(0.2)]]));
+    assert_eq!(d.extra["leave"], json!([leave(20.0), null]), "Mid is no end of the loft before the move");
+}
+
+/// A Surface Loft section of curves that meet moves as one (#34781): moving it up takes every
+/// curve of it, in the order picked, and the list names it by its sketch and curves.
+#[test]
+fn moving_a_surface_loft_section_up_takes_all_its_curves() {
+    let mut h = Harness::new();
+    let a = sketch_at(&mut h, "A", 0, &[("sketch.line", json!({"points": [[-10, 0], [0, 0], [10, 5]], "ids": ["left", "right"]}))]);
+    let b = sketch_at(&mut h, "B", 30, &[("sketch.line", json!({"points": [[-10, 0], [10, 0]], "ids": ["top"]}))]);
+    h.step(&json!({"call":"ui.start","params":{"command":"surface.loft"}})).unwrap();
+    h.frames(3);
+    let curve = |id: &str, sketch| Sel::SketchCurve { id: id.into(), sketch: Some(sketch) };
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![curve("right", a), curve("top", b), curve("left", a)];
+    h.frames(2);
+    let d = h.app.dialog.as_ref().unwrap();
+    let what: Vec<_> = crate::loft_sections::listed(&h.app.session, &d.kind, &d.inputs[0].items).into_iter().map(|l| l.what).collect();
+    assert_eq!(what, ["A, 2 curves", "B, 1 curve"]);
+    click(&mut h, "dialog:loft:section:2:up");
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs[0].items, vec![curve("top", b), curve("right", a), curve("left", a)]);
+    let commands = crate::dialogs::apply_commands(&h.app, d).unwrap();
+    assert_eq!(commands[0].1["sections"], json!([{"sketch": b, "curves": ["top"]}, {"sketch": a, "curves": ["right", "left"]}]));
+}
+
+/// The sections list shows only once the picks make two sections, and the first has no Move Up.
+#[test]
+fn the_loft_sections_list_waits_for_two_sections() {
+    let mut h = Harness::new();
+    let circle = |r: i32| [("sketch.circle.center", json!({"center": [0, 0], "radius": r}))];
+    let low = sketch_at(&mut h, "Low", 0, &circle(10));
+    let high = sketch_at(&mut h, "High", 40, &circle(5));
+    h.step(&json!({"call":"ui.start","params":{"command":"solid.loft"}})).unwrap();
+    h.frames(3);
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Profile { sketch: low, index: 0 }];
+    h.frames(2);
+    assert!(h.widget("Sections").is_none(), "one section: no list");
+    h.app.dialog.as_mut().unwrap().inputs[0].items.push(Sel::Profile { sketch: high, index: 0 });
+    h.frames(2);
+    assert!(h.widget("Sections").is_some());
+    let before = h.app.dialog.as_ref().unwrap().inputs[0].items.clone();
+    let _ = h.step(&json!({"click": {"handle": "dialog:loft:section:1:up"}}));
+    h.frames(2);
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, before, "the first section has nowhere to go");
 }
