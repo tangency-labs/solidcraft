@@ -1665,6 +1665,24 @@ fn open_names_an_unsupported_file_instead_of_the_design_readers_complaint() {
         assert!(error.contains(&format!("can't open .{ext} files")), "{error}");
         assert!(error.contains("export STEP") && error.contains("importer plugin") && error.contains("Preferences › Plugins"), "{error}");
     }
+    // #33751: of a file that is no design at all, the message ends at the advice, without what the
+    // design reader's first check (of embedded HDR images) made of it.
+    let html = &b"<!DOCTYPE html><html><body>x</body></html>"[..];
+    for (name, bytes) in [
+        ("page.html", html),
+        ("bom.html", b"\xef\xbb\xbf<html></html>"),
+        ("note.rtf", b"{\\rtf1 x}"),
+        ("empty.dat", b""),
+        ("binary.dat", b"\xff\xfe\x00\x01"),
+    ] {
+        let error = s.execute("doc.open", &json!({"path": write(name, bytes)})).unwrap_err().to_string();
+        assert!(error.contains("can't open .") && error.ends_with("(Preferences › Plugins)"), "{name}: {error}");
+    }
+    // A damaged design under another name still says what is wrong with it, and a DWG what to do.
+    let cut = s.execute("doc.open", &json!({"path": write("cut.bak", b"{\"format\": \"solidcraft/1\", ")})).unwrap_err().to_string();
+    assert!(cut.contains("can't open .bak files") && cut.contains("EOF while parsing"), "{cut}");
+    let dwg = s.execute("doc.open", &json!({"path": write("plan.bak2", b"AC1032\0\0\0\0")})).unwrap_err().to_string();
+    assert!(dwg.contains("this is a DWG file"), "{dwg}");
     let broken = s.execute("doc.open", &json!({"path": write("broken.sc", b"PK\x03\x04not a design")})).unwrap_err().to_string();
     assert!(!broken.contains("can't open"), "{broken}");
     for missing_native in ["missing.scprt", "missing.scasm", "missing.scdwg"] {
