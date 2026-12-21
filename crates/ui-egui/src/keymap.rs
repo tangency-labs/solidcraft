@@ -1088,11 +1088,16 @@ pub fn page(app: &mut SolveApp, ui: &mut egui::Ui) {
                         + if !keys.is_empty() && keys.len() < MAX_KEYS { (t.control_height + t.space_8) * 2.0 } else { 0.0 }
                 })
                 .fold(0.0, f32::max);
+            // Wide enough for each row's name and the note under it, after the command icon, so a
+            // long name like "Draw Dimensioned Sketch Geometry" shows whole (#9083).
             let name_width = groups
                 .iter()
                 .flat_map(|(_, rows)| rows)
-                .filter_map(|(command, _, _)| key_source(app, command.id))
-                .map(|source| ui_kit::ContentWidth::label(ui, &source) + t.space_16 + t.space_8)
+                .flat_map(|(command, _, label)| {
+                    std::iter::once(ui_kit::ContentWidth::label(ui, label))
+                        .chain(key_source(app, command.id).map(|source| ui_kit::ContentWidth::label(ui, &source)))
+                })
+                .map(|width| width + t.space_16 + t.space_8)
                 .fold(t.form_label_width, f32::max);
             let columns = [
                 ui_kit::Column::new("Command", 1.0).flex().min_content_width(name_width).frozen(),
@@ -2497,6 +2502,34 @@ mod tests {
         bind(&mut a, "sketch.mirror", &key_name(egui::Key::M, both), false).unwrap();
         assert_eq!(commands_for(&a, &key_name(egui::Key::M, both)), vec!["sketch.mirror"]);
         assert!(commands_for(&a, &key_name(egui::Key::M, extra)).is_empty());
+    }
+
+    /// #9083: the Command column is as wide as its longest name, so "Draw Dimensioned Sketch
+    /// Geometry" shows whole at 1280 x 720 instead of as "Draw Dimensioned Sketch …".
+    #[test]
+    fn the_shortcuts_page_shows_a_long_command_name_whole() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width": 1280, "height": 720}));
+        h.app.keymap.filter = "sketch.draw.dimensioned".into();
+        h.call("ui.prefs", json!({"open": "Keyboard Shortcuts"}));
+        h.frames(3);
+        let name = "Draw Dimensioned Sketch Geometry";
+        let text = h
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(text) if text.galley.job.text == name => Some((text.clone(), s.clip_rect)),
+                _ => None,
+            })
+            .map(|(text, clip)| {
+                (text.galley.rows.iter().map(|row| row.text()).collect::<Vec<_>>(), egui::Rect::from_min_size(text.pos, text.galley.size()), clip)
+            });
+        let (rows, painted, clip) = text.expect("the name is painted");
+        assert_eq!(rows, [name], "one line, no ellipsis");
+        let cell = crate::scenario::rect_of("dialog:table:shortcuts:sketch.draw.dimensioned:cell:Command").expect("the Command cell");
+        assert!(painted.right() <= cell.right() + 0.5, "the name {painted:?} ends inside its cell {cell:?}");
+        assert!(painted.right() <= clip.right() + 0.5, "and is not clipped: {painted:?} in {clip:?}");
     }
 
     #[test]

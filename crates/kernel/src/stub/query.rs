@@ -8,7 +8,7 @@
 use solidcraft_kernel_api::record::Vec3;
 use solidcraft_kernel_api::record::brep::Brep;
 
-pub use solidcraft_kernel_api::query::{OutlineStretch, QueryRefused, SurfacePoint};
+pub use solidcraft_kernel_api::query::{AxialExtent, OutlineStretch, QueryRefused, SurfacePoint};
 
 use super::{NO_KERNEL, Never, unanswered};
 
@@ -48,6 +48,25 @@ impl<'a> Query<'a> {
     #[must_use]
     pub fn record(&self) -> &'a Brep {
         self.record
+    }
+
+    /// The body's tolerance (mm): its record's.
+    #[must_use]
+    pub fn tolerance(&self) -> f64 {
+        self.record.tolerance
+    }
+
+    /// How many faces the body has: its record's.
+    #[must_use]
+    pub fn face_count(&self) -> usize {
+        self.record.faces.len()
+    }
+
+    /// Face `f`'s loops in stored order, a loop of one vertex included, from the record's
+    /// topology. `None` past the faces.
+    #[must_use]
+    pub fn face_loops(&self, f: usize) -> Option<Vec<solidcraft_kernel_api::topology::TopoLoop>> {
+        solidcraft_kernel_api::topology::BodyTopology::Record(self.record).face_loops(f)
     }
 
     /// The point and tangent of edge `e` at `t`: none, in the stub build.
@@ -106,6 +125,44 @@ impl<'a> Query<'a> {
         None
     }
 
+    /// The exact point on face `f`'s surface at `uv`: none, in the stub build.
+    #[must_use]
+    pub fn face_point(&self, _f: usize, _uv: [f64; 2]) -> Option<Vec3> {
+        None
+    }
+
+    /// The nearest point on the analytic faces inside the ball about `center`, and the faces left
+    /// untested: counted, since the stub reads no face.
+    #[must_use]
+    pub fn closest_in_ball_known(&self, _center: Vec3, _radius: f64, _accept: f64) -> (Option<(f64, usize, Vec3)>, Vec<usize>) {
+        unanswered("query::closest_in_ball_known", (None, Vec::new()))
+    }
+
+    /// The spans of edges whose faces meet convexly by more than `min_angle_rad`: counted, since
+    /// the stub reads no face.
+    #[must_use]
+    pub fn sharp_convex_edges(&self, _min_angle_rad: f64, _accept: f64) -> Vec<(usize, [f64; 2])> {
+        unanswered("query::sharp_convex_edges", Vec::new())
+    }
+
+    /// Whether `p` lies within `margin` of any of the edge spans `edges`: counted, since the stub
+    /// reads no edge.
+    #[must_use]
+    pub fn point_near_edges(&self, _edges: &[(usize, [f64; 2])], _p: Vec3, _margin: f64) -> bool {
+        unanswered("query::point_near_edges", false)
+    }
+
+    /// `source` with its coarse flat triangles subdivided for sampling: none, in the stub build.
+    #[must_use]
+    pub fn subdivide_flat_edges(
+        &self,
+        _source: &solidcraft_kernel_api::Mesh,
+        _max_edge: f64,
+        _max_verts: usize,
+    ) -> Option<solidcraft_kernel_api::Mesh> {
+        None
+    }
+
     /// Whether face `f` holds `p`: counted, since the stub reads no face.
     #[must_use]
     pub fn face_contains(&self, _f: usize, _p: Vec3, _accept: f64) -> bool {
@@ -137,6 +194,18 @@ impl<'a> Query<'a> {
     pub fn ray_known(&self, _o: Vec3, _d: Vec3, _accept: f64, _reach: f64) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
         unanswered("query::ray_known", (Vec::new(), None))
     }
+
+    /// Whether cylinder face `f` puts the angle in `v`: none, in the stub build.
+    #[must_use]
+    pub fn cylinder_angle_in_v(&self, _f: usize) -> Option<bool> {
+        None
+    }
+
+    /// Cylinder face `f`'s axial extent from its boundary: none, in the stub build.
+    #[must_use]
+    pub fn cylinder_axial_extent(&self, _f: usize, _tolerance: f64) -> Option<AxialExtent> {
+        None
+    }
 }
 
 /// One face's surface ready for evaluation. The stub evaluates none ([`FaceSurface::of`]
@@ -155,6 +224,14 @@ impl FaceSurface {
         Err(QueryRefused(NO_KERNEL.into()))
     }
 
+    /// Face `face` of `body`'s surface.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn of_body(_body: &crate::Body, _face: usize) -> Result<FaceSurface, QueryRefused> {
+        Err(QueryRefused(NO_KERNEL.into()))
+    }
+
     /// The surface's parameter domain.
     #[must_use]
     pub fn domain(&self) -> [[f64; 2]; 2] {
@@ -168,6 +245,15 @@ impl FaceSurface {
     pub fn closest_point(&self, _p: [f64; 3], _guess: [f64; 2]) -> Result<SurfacePoint, QueryRefused> {
         match self.form {}
     }
+}
+
+/// The points of face `face` of `body`'s surface nearest each of `points`, as the kernel holding
+/// the body answers ([`crate::Body::face_surface_points`]).
+///
+/// # Errors
+/// Where that kernel gives no answer: the stub reads no record.
+pub fn face_surface_points(body: &crate::Body, face: usize, points: &[[f64; 3]]) -> Result<Vec<Option<[f64; 3]>>, QueryRefused> {
+    body.face_surface_points(face, points).map_err(|e| QueryRefused(e.to_string()))
 }
 
 /// Whether face `face`'s form turns: none, in the stub build.

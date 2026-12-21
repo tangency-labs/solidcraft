@@ -36,29 +36,9 @@ const SIDE_VOTES: usize = 32;
 /// Bisection steps that find where the offset crosses the face's boundary.
 const EDGE_STEPS: usize = 48;
 
-/// What the offset is taken from.
-#[derive(Clone, Copy, Debug)]
-pub enum OffsetFrom<'a> {
-    /// The face's edge nearest the point.
-    Edge(Vec3),
-    /// Curves lying on the face, each its exact record curve on its interval.
-    Curves(&'a [(brep::Curve, [f64; 2])]),
-}
+pub use solidcraft_kernel_api::op_values::OffsetFrom;
 
-/// An offset of a curve along a face ([`offset_on_face`]).
-#[derive(Clone, Debug, PartialEq)]
-pub struct FaceOffset {
-    /// The offset curve's pieces, each its record curve on its interval, in the source's order.
-    pub curves: Vec<(brep::Curve, [f64; 2])>,
-    /// The largest distance (mm) found between the curves and the ends of geodesics shot between
-    /// the ones they were made through: measured, not proved.
-    pub deviation: f64,
-    /// The offset was cut where it left the face's boundary.
-    pub clipped: bool,
-    /// From an edge: the edge's point nearest the point asked, where the link finds the edge
-    /// again next time (so it follows the edge as the model changes).
-    pub edge_at: Option<Vec3>,
-}
+pub use solidcraft_kernel_api::op_values::FaceOffset;
 
 /// One source curve on its range, and the side to offset to.
 struct Source {
@@ -72,6 +52,26 @@ struct Source {
 /// the face it goes to the side `toward` (a point on the face) lies on. See the module notes for
 /// what is cut and what is refused.
 pub fn offset_on_face(body: &Body, face: usize, from: OffsetFrom<'_>, distance: f64, toward: Vec3, tolerance: f64) -> Result<FaceOffset> {
+    offset_on_face_to(body, face, from, distance, toward, tolerance, false)
+}
+
+/// [`offset_on_face`], to the other side of curves lying on the face than `toward` when `flip`
+/// (the side point stays where it was picked; the offset goes the other way). From a face's edge
+/// the offset always goes into the face, so `flip` is refused there.
+pub fn offset_on_face_to(
+    body: &Body,
+    face: usize,
+    from: OffsetFrom<'_>,
+    distance: f64,
+    toward: Vec3,
+    tolerance: f64,
+    flip: bool,
+) -> Result<FaceOffset> {
+    if flip && matches!(from, OffsetFrom::Edge(_)) {
+        return Err(KernelError::Invalid(
+            "offset curve: from an edge of the face the curve always goes into the face; Flip is for a curve lying on the face".into(),
+        ));
+    }
     if !(distance.is_finite() && distance > 0.0) {
         return Err(KernelError::Invalid("offset curve: the distance must be a positive number".into()));
     }
@@ -98,6 +98,11 @@ pub fn offset_on_face(body: &Body, face: usize, from: OffsetFrom<'_>, distance: 
             for (curve, range) in curves {
                 on.check_on_face(curve, *range)?;
                 let side = curve_side(curve, *range, sheet.record(), toward, distance, size, on.accept)?;
+                let side = match (flip, side) {
+                    (false, side) => side,
+                    (true, OffsetSide::Left) => OffsetSide::Right,
+                    (true, OffsetSide::Right) => OffsetSide::Left,
+                };
                 out.push(Source { curve: curve.clone(), range: *range, side });
             }
             out

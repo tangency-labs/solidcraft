@@ -16,7 +16,7 @@
 
 use cad_geom::det::DetMath;
 use solidcore_ops::eval_curve::ExactCurve;
-use solidcore_ops::eval_surface::ExactSurface;
+use solidcore_ops::eval_surface::{ExactSurface, Starts};
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self as b, Curve2};
 use solidcraft_geom::bspline::{HPoint, SplineError};
@@ -26,10 +26,12 @@ use solidcraft_geom::fill_matched::{MatchedFill, MatchedSpec};
 use solidcraft_geom::prelude::*;
 
 use crate::body::Body;
+
 use crate::bridge::Continuity;
 use crate::history::{Change, EdgeOrigin, EdgeProv, FaceProv, History};
 use crate::sew::{PartEdge, PartFace, PartUse, Parts, assemble};
 use crate::{KernelError, Result};
+pub use solidcraft_kernel_api::op_values::{PatchReport, PatchSpec};
 
 mod rechart;
 
@@ -135,59 +137,6 @@ fn spline_error(e: SplineError) -> KernelError {
         SplineError::Unsupported(m) => KernelError::Invalid(format!("not supported yet: {m}")),
         other => KernelError::Invalid(format!("cannot fill the loop: {other}")),
     }
-}
-
-/// What a patch on a loop of edges must do besides filling it.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PatchSpec {
-    /// How every edge's neighbour is met (G0 … G4).
-    pub continuity: Continuity,
-    /// Edges met otherwise: a point on the edge and its continuity.
-    pub edges: Vec<(Vec3, Continuity)>,
-    /// Points the patch passes through.
-    pub points: Vec<Vec3>,
-    /// How full the patch's middle is, `crown` times the loop's size (−0.9…3): the bump of
-    /// [`patch_edges_crowned`], laid along the general fill's own normal there (to the side its
-    /// G1/G2 neighbours' normals face) on control points clear of the loop, so the loop and the
-    /// conditions across it do not move. A general fill needs a G1 or G2 edge to crown.
-    pub crown: f64,
-}
-
-impl Default for PatchSpec {
-    fn default() -> PatchSpec {
-        PatchSpec { continuity: Continuity::G0, edges: Vec::new(), points: Vec::new(), crown: 0.0 }
-    }
-}
-
-impl PatchSpec {
-    /// Whether this is the plain patch of [`patch_edges_crowned`]: G0 everywhere, no points.
-    pub fn is_plain(&self) -> bool {
-        self.continuity == Continuity::G0 && self.edges.iter().all(|(_, g)| *g == Continuity::G0) && self.points.is_empty()
-    }
-}
-
-/// What a general fill achieved (all zero for a planar or height-field patch, which meet their
-/// edges within [`face_tolerance`] and ask nothing else).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct PatchReport {
-    /// Whether the general fill made the face.
-    pub general: bool,
-    /// The farthest loop station from the surface.
-    pub gap: f64,
-    /// The largest angle (degrees) between the patch's normal and a G1/G2 neighbour's, away from
-    /// corners where the neighbours themselves disagree, and anywhere.
-    pub normal_deviation_deg: f64,
-    pub normal_deviation_all_deg: f64,
-    /// The largest angle (degrees) by which the patch's normal misses a neighbour's beyond the
-    /// loop edge's own lean out of that neighbour's tangent plane (what the tolerance holds).
-    pub normal_excess_deg: f64,
-    /// `jumps[k]`, k = 2 … 4: the largest jump across the edges asked for order k or more, clear
-    /// of the loop's corners, of the k-th derivative of the linkage curves' height above the
-    /// neighbour (1/mmᵏ⁻¹): the normal curvature (k = 2), its rate of change
-    /// (3) and that rate's (4) (`solidcraft_geom::fill_iso::Achieved::jumps`).
-    pub jumps: [f64; solidcraft_geom::linkage::MAX_CONTINUITY + 1],
-    /// The farthest point from the surface.
-    pub point_gap: f64,
 }
 
 /// [`crate::patch_edges`] meeting the faces beside the loop with the continuity `spec` asks for
@@ -563,9 +512,12 @@ fn iso_edge(record: &b::Brep, piece: &Piece) -> Result<IsoEdge> {
 
 /// The face beside a G1 … G4 edge, read at points of the edge: its record surface, which side of
 /// it is outward, whether its boundary runs the edge the loop's way, and how much of it is read
-/// (`order`: its tangent plane for G1, and its jet to that order above).
+/// (`order`: its tangent plane for G1, and its jet to that order above). `starts` keeps the
+/// surface's projection search grid, a function of the surface alone, so the stations read along
+/// the edge project from one grid instead of building it at each.
 struct Beside {
     surface: ExactSurface,
+    starts: Starts,
     side: f64,
     along: bool,
     edge: usize,
@@ -601,6 +553,7 @@ impl Beside {
         let runs_forward = used_forward == outward;
         Ok(Beside {
             surface,
+            starts: Starts::default(),
             side: if outward { 1.0 } else { -1.0 },
             along: runs_forward == forward,
             edge: e,
@@ -623,8 +576,10 @@ impl Beside {
         let curve = ExactCurve::read(edge.parameters()).map_err(|e| KernelError::Invalid(e.to_string()))?;
         let Some((p, d)) = curve.derivs(tau) else { return Ok(None) };
         let Some(tangent) = (d * if self.forward { 1.0 } else { -1.0 }).normalized() else { return Ok(None) };
-        let uv =
-            self.surface.project(p, None, self.reach).ok_or_else(|| KernelError::Invalid("a picked edge is not on the face beside it".into()))?;
+        let uv = self
+            .surface
+            .project_with(&self.starts, p, None, self.reach)
+            .ok_or_else(|| KernelError::Invalid("a picked edge is not on the face beside it".into()))?;
         let (_, su, sv) =
             self.surface.derivs(uv[0], uv[1]).ok_or_else(|| KernelError::Failed("patch: the face beside an edge has no derivatives".into()))?;
         let normal =
@@ -1771,6 +1726,45 @@ mod tests {
             eprintln!("rim cut at {tilt:?}: {edges} intersection curves, planar face, volume {got} against {want}");
             assert!((got - want).abs() < want * 1e-6, "{got} vs {want}");
         }
+    }
+
+    /// The face beside an edge projects every station from one kept search grid: the conditions
+    /// it reads are those of a grid built afresh for each station, bit for bit (the grid is the
+    /// surface's alone). The faces are splines (two cups' rims patched, each lid kept as a sheet
+    /// on its own), so their projections do search the grid; the two lids are read in turn, so a
+    /// grid shared between faces would project one lid's stations from the other's.
+    #[test]
+    fn stations_read_from_a_kept_grid_are_those_of_a_fresh_one() {
+        let size_of = |b: &Body| b.size().max(solidcraft_geom::LINEAR_TOL);
+        let mut lids = Vec::new();
+        for (corners, inside) in [(regular(5, 0.3), Vec2::ZERO), (regular(7, 1.1), Vec2::new(1.0, -2.0))] {
+            let (_, open, rim) = cup(&corners, inside);
+            let lid = patch_edges(&open, &rim).unwrap();
+            assert!(matches!(first_surface(&lid), b::Surface::Spline { .. } | b::Surface::RationalSpline { .. }), "{:?}", first_surface(&lid));
+            let r = record(&lid);
+            let mut kept = Vec::new();
+            for e in 0..r.edges.len() {
+                assert_eq!(r.edges[e].uses.len(), 1, "the lid on its own: one face beside each edge");
+                for forward in [true, false] {
+                    kept.push((e, forward, super::Beside::new(&r, e, forward, super::Continuity::G2, size_of(&lid)).unwrap()));
+                }
+            }
+            lids.push((r, size_of(&lid), kept));
+        }
+        let mut read = 0;
+        for k in 0..=16 {
+            for (r, size, kept) in &lids {
+                for (e, forward, beside) in kept {
+                    let [a, z] = r.edges[*e].interval;
+                    let t = a + (z - a) * k as f64 / 16.0;
+                    let fresh = super::Beside::new(r, *e, *forward, super::Continuity::G2, *size).unwrap();
+                    let (got, want) = (beside.across(r, t).unwrap(), fresh.across(r, t).unwrap());
+                    assert_eq!(format!("{got:?}"), format!("{want:?}"), "edge {e} forward {forward} at {t}");
+                    read += usize::from(got.is_some_and(|x| x.jet.is_some()));
+                }
+            }
+        }
+        assert!(read >= (5 + 7) * 2 * 15, "only {read} stations read a jet");
     }
 
     #[test]

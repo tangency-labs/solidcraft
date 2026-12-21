@@ -368,7 +368,7 @@ pub enum Surface {
         position: Placement,
         /// `r` (not negative).
         radius: f64,
-        /// `a`, in radians, its size in (0, π/2).
+        /// `a`, in radians, its size below π/2 (0 is the cylinder the same formula gives).
         semi_angle: f64,
     },
     /// `SPHERICAL_SURFACE`: `origin + r·cos v·(cos u·X + sin u·Y) + r·sin v·Z`.

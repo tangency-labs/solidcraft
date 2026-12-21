@@ -29,7 +29,9 @@ use p21::{Entity, Exchange, Param};
 pub use pmi::{ReadPmi, step_read_pmi};
 /// What an import brought in and its warnings, as values: kernel-api's, so a build without
 /// solidcore names them too.
-pub use solidcraft_kernel_api::import::{ImportCheckProgress, ImportCheckStage, ImportIssue, IssueKind, LeftOut, StepMetadata, StepNode};
+pub use solidcraft_kernel_api::import::{
+    ImportCheckProgress, ImportCheckStage, ImportCheckWait, ImportIssue, IssueKind, LeftOut, StepMetadata, StepNode,
+};
 pub use store::{ImportStore, finish_kept_imports, set_import_store, wait_for_kept_imports, with_import_store};
 
 /// The representation the file's unlisted topology is read as, under an id the reader keeps for
@@ -59,13 +61,10 @@ fn declared_open(ex: &Exchange, item: u64) -> bool {
     }
 }
 
-/// Deepest assembly nesting followed.
-pub const MAX_ASSEMBLY_DEPTH: usize = 32;
-/// Most body instances in one import.
-pub const MAX_BODIES: usize = 10_000;
-/// Most product occurrences and mapped representations visited (a shared sub-assembly used
-/// twice at every level would otherwise grow exponentially).
-pub const MAX_VISITS: usize = 100_000;
+/// An import's limits: the deepest assembly nesting followed, the most body instances, and the
+/// most product occurrences and mapped representations visited (kernel-api's, which every reader
+/// of an assembly applies alike, the stub build's too).
+pub use solidcraft_kernel_api::import_records::{MAX_ASSEMBLY_DEPTH, MAX_BODIES, MAX_VISITS};
 /// Most planned solids converted in one go (bounds the geometry held at once).
 const MAX_WINDOW: usize = 64;
 /// Work limit for the extra representation walks used to find template products and
@@ -160,21 +159,52 @@ fn context_units(ex: &Exchange, ctx: Option<u64>, cache: &mut HashMap<u64, Units
 
 /// Items and context of a representation entity.
 fn representation(e: &Entity) -> Option<(Vec<u64>, Option<u64>)> {
-    let p = if e.is_complex() {
-        e.record("REPRESENTATION")
-            .or_else(|| e.records.iter().find(|r| r.name.ends_with("REPRESENTATION") && r.params.len() >= 3).map(|r| r.params.as_slice()))?
-    } else if e.name().ends_with("REPRESENTATION") {
-        e.params()
-    } else {
-        return None;
-    };
+    let p = representation_params(e)?;
     let items = p.get(1)?.as_list()?.iter().filter_map(Param::as_ref_id).collect();
     Some((items, p.get(2).and_then(Param::as_ref_id)))
+}
+
+/// The attributes (name, items, context) of a representation entity: its own, or in a complex
+/// instance those of its `REPRESENTATION` record, which holds them whatever its subtypes are;
+/// `None` for anything else.
+fn representation_params(e: &Entity) -> Option<&[Param]> {
+    if e.is_complex() {
+        e.record("REPRESENTATION")
+            .or_else(|| e.records.iter().find(|r| r.name.ends_with("REPRESENTATION") && r.params.len() >= 3).map(|r| r.params.as_slice()))
+    } else if e.name().ends_with("REPRESENTATION") {
+        Some(e.params())
+    } else {
+        None
+    }
 }
 
 /// A placement: a column-major 4×4 matrix (columns 0–2 the images of x, y and z, column 3 the
 /// translation), millimetres.
 type M4 = [[f64; 4]; 4];
+
+/// The diagonal (mm) of the exact box past which a body may be too large to measure: the kernel's
+/// mass integration refuses a volume above 1e18 mm³ (a hundredth of its `BIG_DOUBLE`), and a box
+/// of diagonal `d` holds at most `(d / sqrt 3)³`, which is 1e18 at 1.7321e6.
+const MEASURE_REACH_MM: f64 = 1.7321e6;
+
+/// Why `body` cannot be measured for its size, `None` when it can (or is plainly small enough).
+/// Only a body with a long enough box diagonal is measured here, so the usual import pays
+/// nothing. A part this large is nearly always a file whose length unit is larger than its part
+/// (miles or kilometres for a part drawn in millimetres): the measure, the check on its volume
+/// and every operation that reads it would fail with an error that names no cause.
+fn too_large_to_measure(body: &Body) -> Option<String> {
+    let bounds = body.exact_bounds().ok()?;
+    if bounds.diagonal().is_nan() || bounds.diagonal() <= MEASURE_REACH_MM {
+        return None;
+    }
+    let refusal = crate::measure_mass(body).err()?;
+    let size = bounds.size();
+    Some(format!(
+        "its box is {:.3e} x {:.3e} x {:.3e} mm, too large to measure ({refusal}), so its volume, mass and checks that need them will fail; \
+         the file's length unit may be larger than the part (kilometres or miles for a part drawn in millimetres)",
+        size.x, size.y, size.z
+    ))
+}
 
 const IDENTITY: M4 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
 
@@ -845,6 +875,14 @@ impl Reader {
 
     fn units_of(&mut self, rep: u64) -> Units {
         let ctx = self.reps.get(&rep).and_then(|r| r.1);
+        // A context's length unit that the file leaves out or cannot be read is said once, when
+        // the context is first read; its lengths still read as they always have.
+        if let Some(id) = ctx
+            && !self.units.contains_key(&id)
+            && let Some(why) = solidcore_step::units::length_unit_note(&self.ex, id)
+        {
+            self.note(IssueKind::File, None, 0, format!("representation context #{id}: {why}"));
+        }
         context_units(&self.ex, ctx, &mut self.units)
     }
 
@@ -1358,6 +1396,9 @@ impl Reader {
                         } else {
                             format!("solid '{name}'")
                         };
+                        if let Some(why) = too_large_to_measure(&body) {
+                            self.note(IssueKind::File, Some(item), 0, format!("{what}: {why}"));
+                        }
                         if let Some(refused) = body.smlib_refusal() {
                             let at = refused.face.map(|f| format!(" (face {})", f + 1)).unwrap_or_default();
                             let msg = format!("{what}: needs repair before it can be modelled: {}{at}", refused.why);
@@ -1481,13 +1522,33 @@ impl Reader {
     }
 
     /// The name (else the id) the file gives the product of definition `pd`; `None` when it
-    /// gives neither.
+    /// gives neither. A bare number (the `'0'` Onshape gives every product) gives way to the
+    /// name of the product's shape representation, where the file names it: Onshape writes each
+    /// part's and sub-assembly's own name there. Any other name, a placeholder such as
+    /// `(unnamed)` included, is the product's as the file gives it.
     fn given_product_name(&self, pd: u64) -> Option<String> {
         let pdf = self.ex.get(self.ex.get(pd)?.params().get(2)?.as_ref_id()?)?;
         let prod = self.ex.get(pdf.params().get(2)?.as_ref_id()?)?;
         let p = prod.params();
-        let n = p.get(1).and_then(Param::as_str).filter(|s| !s.trim().is_empty()).or_else(|| p.first().and_then(Param::as_str))?;
-        Some(n.trim().to_string()).filter(|n| !n.is_empty())
+        let given = p
+            .get(1)
+            .and_then(Param::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| p.first().and_then(Param::as_str))
+            .map(str::trim)
+            .filter(|n| !n.is_empty());
+        match given {
+            Some(n) if bare_number(n) => self.shape_name(pd).or_else(|| Some(n.to_string())),
+            given => given.map(str::to_string),
+        }
+    }
+
+    /// The name of the first of `pd`'s shape representations that has a usable one.
+    fn shape_name(&self, pd: u64) -> Option<String> {
+        self.pd_reps.get(&pd)?.iter().find_map(|rep| {
+            let name = representation_params(self.ex.get(*rep)?)?.first()?.as_str()?.trim();
+            usable_identifier(name).then(|| name.to_string())
+        })
     }
 
     /// The text of the first descriptive item in representation `rep` (`None`: no text item).
@@ -1534,7 +1595,6 @@ impl Reader {
         let mut fields = ProductFields::default();
         let Some(pd_e) = self.ex.get(pd) else { return fields };
         let p = pd_e.params();
-        fields.pd_id = text_param(p.first());
         fields.pd_description = text_param(p.get(1));
         let Some(pdf) = p.get(2).and_then(Param::as_ref_id).and_then(|id| self.ex.get(id)) else { return fields };
         let pp = pdf.params();
@@ -1567,14 +1627,13 @@ impl Reader {
             props.insert(key, value);
         }
         let part_number = [
-            fields.pd_id.as_str(),
-            fields.product_id.as_str(),
-            props.get("part_number").map(String::as_str).unwrap_or(""),
-            props.get("drawing_number").map(String::as_str).unwrap_or(""),
+            (fields.product_id.as_str(), false),
+            (props.get("part_number").map(String::as_str).unwrap_or(""), true),
+            (props.get("drawing_number").map(String::as_str).unwrap_or(""), true),
         ]
         .into_iter()
-        .find(|v| usable_identifier(v) && metadata_text_ok(v))
-        .map(str::to_string);
+        .find(|(v, explicit)| !placeholder_identifier(v) && (*explicit || !generic_name(v)) && metadata_text_ok(v))
+        .map(|(v, _)| v.to_string());
         let description = [
             fields.pd_description.as_str(),
             fields.product_description.as_str(),
@@ -1586,7 +1645,7 @@ impl Reader {
         .map(str::to_string);
         let revision = props.get("revision").filter(|v| usable_identifier(v) && metadata_text_ok(v)).cloned().or_else(|| {
             let id = fields.formation_id.trim();
-            (usable_identifier(id) && metadata_text_ok(id) && Some(id) != part_number.as_deref()).then(|| id.to_string())
+            (usable_identifier(id) && metadata_text_ok(id)).then(|| id.to_string())
         });
         let material = props.get("material").filter(|v| !v.trim().is_empty()).cloned();
         let finish = props.get("finish").filter(|v| !v.trim().is_empty()).cloned();
@@ -1734,11 +1793,13 @@ impl Reader {
                 // item_1 normally goes with rep_1 and item_2 with rep_2, but some writers
                 // cross them (rep_1 the component, item_1 the assembly's placement). Where an
                 // item is listed says whose it is: swap only when the lists say so plainly
-                // (both items listed in the assembly is the usual order).
+                // (both items listed in the assembly is the usual order). An item listed on
+                // both sides says nothing: HOOPS Exchange (Onshape's exports) lists one
+                // identity placement in every representation, the component's origin and the
+                // assembly's own, so only the other item tells the order.
                 let (side1, side2) = (self.rep_closure(&[r1]), self.rep_closure(&[r2]));
                 let lists = |side: &[u64], item: u64| side.iter().any(|r| self.reps.get(r).is_some_and(|rep| rep.0.contains(&item)));
-                let (i1_in_1, i1_in_2, i2_in_1, i2_in_2) = (lists(&side1, i1), lists(&side2, i1), lists(&side1, i2), lists(&side2, i2));
-                if (i1_in_2 && !i1_in_1 && !i2_in_2) || (i2_in_1 && !i2_in_2 && !i1_in_1) {
+                if items_crossed([lists(&side1, i1), lists(&side2, i1)], [lists(&side1, i2), lists(&side2, i2)]) {
                     std::mem::swap(&mut i1, &mut i2);
                 }
                 let m1 = self.placement_matrix(i1, u1)?;
@@ -1820,7 +1881,6 @@ impl Reader {
 /// The product definition's own fields, as the file gives them.
 #[derive(Default)]
 struct ProductFields {
-    pd_id: String,
     pd_description: String,
     formation_id: String,
     formation_description: String,
@@ -1846,6 +1906,28 @@ fn normalize_property_name(name: &str) -> String {
         "drawing_number" | "drawing no" | "drawing number" | "numer rysunku" => "drawing_number".into(),
         _ => n.to_string(),
     }
+}
+
+/// Whether an `ITEM_DEFINED_TRANSFORMATION` lists its items the other way round from its
+/// relationship's representations. Each item says whether `rep_1`'s side and `rep_2`'s side list
+/// it. Only an item listed on one side alone says whose it is: it is crossed when `item_1` is
+/// listed in `rep_2` alone, or `item_2` in `rep_1` alone, and the other item does not say the
+/// opposite.
+fn items_crossed(item_1: [bool; 2], item_2: [bool; 2]) -> bool {
+    let only = |[in_1, in_2]: [bool; 2]| match (in_1, in_2) {
+        (true, false) => Some(1),
+        (false, true) => Some(2),
+        _ => None,
+    };
+    let (side_1, side_2) = (only(item_1), only(item_2));
+    (side_1 == Some(2) && side_2 != Some(2)) || (side_2 == Some(1) && side_1 != Some(1))
+}
+
+/// A number and nothing else: digits, with only `.`, `-`, `_` and spaces between them (`0`,
+/// `12-34`).
+fn bare_number(n: &str) -> bool {
+    let n = n.trim();
+    n.chars().any(|c| c.is_ascii_digit()) && n.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '_' | ' '))
 }
 
 /// A name that says nothing about its product: empty, a placeholder an exporter gives, or a bare
@@ -1877,7 +1959,7 @@ fn generic_name(n: &str) -> bool {
 /// writer makes from the place of the occurrence in its own document (`=>[0:1:1:9]`, which board
 /// tools' exports give inner occurrences).
 fn placeholder_occurrence(n: &str) -> bool {
-    placeholder_name(n) || writer_label(n)
+    placeholder_name(n) || writer_label(n) || n.trim().eq_ignore_ascii_case("next assembly relationship")
 }
 
 /// Some STEP writers number their usage IDs `NAUO1`, `NAUO2`, and so on.
@@ -1903,11 +1985,14 @@ fn usable(text: &str) -> bool {
 fn placeholder_identifier(n: &str) -> bool {
     let n = n.trim();
     let lower = n.to_ascii_lowercase();
-    generic_name(n) || lower.contains("step translator") || lower.contains("step processor") || n.eq_ignore_ascii_case("none")
+    n.is_empty()
+        || lower.contains("step translator")
+        || lower.contains("step processor")
+        || ["none", "unknown", "any"].iter().any(|v| n.eq_ignore_ascii_case(v))
 }
 
 fn usable_identifier(text: &str) -> bool {
-    !placeholder_identifier(text)
+    !generic_name(text) && !placeholder_identifier(text)
 }
 
 /// A metadata text: at most [`METADATA_MAX_TEXT_BYTES`], with line breaks and tabs but no other
@@ -2099,6 +2184,8 @@ fn step_import_selection_with_workers(text: &str, workers: usize, body_index: Op
     // The same bytes read under the same settings by this build before, checked: taken as kept
     // ([`store`]), not read again.
     let stored = store::find(pinned.as_ref(), body_index, heal);
+    // The pinned copy is for the keys alone: let go of it before the file is read.
+    drop(pinned);
     if let Some((store, stored_key)) = &stored
         && let Some(imp) = store::load(store.as_ref(), stored_key)
     {
@@ -2106,7 +2193,7 @@ fn step_import_selection_with_workers(text: &str, workers: usize, body_index: Op
         remember(key, heal, &imp, text.len() <= KEEP_SMALL_BYTES);
         return Ok(imp);
     }
-    LiveReading::with_selection_mode(text, workers.max(1), cfg!(target_arch = "wasm32"), body_index, stored)?.finish_shared()
+    LiveReading::with_selection_mode(text, workers.max(1), cfg!(target_arch = "wasm32"), body_index, Some(key), stored)?.finish_shared()
 }
 
 /// The import the recent imports still hold for `key`, read healing its parts or not (`heal`).
@@ -2224,7 +2311,7 @@ fn step_import_with_workers(text: &str, workers: usize) -> Result<StepImport> {
     {
         return settled(imp);
     }
-    LiveReading::with_selection_mode(text, workers, workers <= 1, None, stored)?.finish()
+    LiveReading::with_selection_mode(text, workers, workers <= 1, None, None, stored)?.finish()
 }
 
 /// [`step_import`] without SMLib's check of the parts, so without the heal of those it fails:
@@ -2233,7 +2320,7 @@ fn step_import_with_workers(text: &str, workers: usize) -> Result<StepImport> {
 pub fn step_import_unchecked(text: &str) -> Result<StepImport> {
     let _span = solidcraft_profile::span("import", "step.import");
     let workers = parallel::workers();
-    let mut reading = LiveReading::with_selection_mode(text, workers, workers <= 1, None, None)?;
+    let mut reading = LiveReading::with_selection_mode(text, workers, workers <= 1, None, None, None)?;
     reading.rd.check_parts = false;
     reading.finish()
 }
@@ -2261,7 +2348,9 @@ struct LiveReading {
     source_single_root: bool,
     /// The one body occurrence this reading converts, when a selection was asked for.
     body_index: Option<usize>,
-    key: ImportKey,
+    /// The key [`Self::finish_shared`] remembers the import under; none for a read that is not
+    /// cached ([`step_import`]).
+    key: Option<ImportKey>,
     small: bool,
     /// One solid per step (no worker threads to share a batch between).
     single: bool,
@@ -2279,7 +2368,7 @@ impl StepReading {
 
     #[cfg(test)]
     fn with_workers(text: &str, workers: usize) -> Result<LiveReading> {
-        LiveReading::with_selection_mode(text, workers, workers <= 1, None, None)
+        LiveReading::with_selection_mode(text, workers, workers <= 1, None, Some(text_key(pinned_text(text).as_ref(), None)), None)
     }
 
     /// As [`Self::new`], converting only the body occurrence `body_index` names when one is given
@@ -2294,6 +2383,8 @@ impl StepReading {
             return Ok(StepReading { state: ReadingState::Cached(with_file_time_stamp(imp, text)) });
         }
         let stored = store::find(pinned.as_ref(), body_index, heal);
+        // The pinned copy is for the keys alone: let go of it before the file is read.
+        drop(pinned);
         if let Some((store, stored_key)) = &stored
             && let Some(imp) = store::load(store.as_ref(), stored_key)
         {
@@ -2302,7 +2393,9 @@ impl StepReading {
             return Ok(StepReading { state: ReadingState::Cached(imp) });
         }
         let workers = parallel::workers();
-        Ok(StepReading { state: ReadingState::Live(Box::new(LiveReading::with_selection_mode(text, workers, workers <= 1, body_index, stored)?)) })
+        Ok(StepReading {
+            state: ReadingState::Live(Box::new(LiveReading::with_selection_mode(text, workers, workers <= 1, body_index, Some(key), stored)?)),
+        })
     }
 
     /// Convert the next solid (or batch of solids); false once all are converted (or the
@@ -2353,10 +2446,10 @@ impl LiveReading {
         workers: usize,
         single: bool,
         body_index: Option<usize>,
+        key: Option<ImportKey>,
         stored: Option<(Arc<dyn ImportStore>, String)>,
     ) -> Result<LiveReading> {
         let _span = solidcraft_profile::span("import", "step.read_structure");
-        let key = text_key(pinned_text(text).as_ref(), body_index);
         let watch = crate::watch::current();
         let cancelled = || watch.as_ref().is_some_and(|w| w.cancelled());
         let parsed = solidcraft_profile::scope("import", "step.parse", || p21::parse(text));
@@ -2623,7 +2716,9 @@ impl LiveReading {
     fn finish_shared(mut self) -> Result<Arc<StepImport>> {
         let (key, small, heal, stored) = (self.key, self.small, self.heal, self.stored.take());
         let imp = Arc::new(self.finish_checking(None)?);
-        remember(key, heal, &imp, small);
+        if let Some(key) = key {
+            remember(key, heal, &imp, small);
+        }
         if let Some((store, stored_key)) = stored {
             store::keep_when_checked(store, stored_key, &imp);
         }
@@ -2648,3 +2743,15 @@ fn retain_step_body(node: &mut StepNode, index: usize) -> bool {
 mod conic_tests;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod creo_occurrence_name_tests {
+    use super::placeholder_occurrence;
+
+    #[test]
+    fn creo_boilerplate_occurrence_name_is_a_placeholder() {
+        assert!(placeholder_occurrence("Next assembly relationship"));
+        assert!(placeholder_occurrence("next assembly relationship"));
+        assert!(!placeholder_occurrence("SPACER"));
+    }
+}
