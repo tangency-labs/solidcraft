@@ -215,8 +215,9 @@ fn stitch_with_keys(
 /// - the solid is convex, so every point of it off a face's plane is on that face's inner
 ///   side, and the side of the face away from such a point is outside.
 ///
-/// The stitch's end searches as ever. Without `outside` the solid is stitched as every
-/// stitch is, and so is every cone.
+/// The stitch's end reads the infinite region off `outside` too, where the shell closed
+/// (no ray either). Without `outside` the solid is stitched as every stitch is, and so is
+/// every cone.
 fn stitch_solid(k: &mut Kernel, b: &mut Brep, outside: Option<FaceuseId>) -> Result<()> {
     stitch_faces_of(k, b, &crate::topology::loopuse::notify_ref, outside)
 }

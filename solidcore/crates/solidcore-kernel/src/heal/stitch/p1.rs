@@ -1028,8 +1028,9 @@ pub struct Stitch<'c> {
     /// A face use the caller knows to lie outside the one solid whose faces are stitched,
     /// which are alone in the B-rep. The glue that closes the solid's shell splits the
     /// infinite region and makes the half this face use is in the infinite one, with no
-    /// ray fired ([`InfiniteHalf::Of`]); the stitch's end searches as ever
-    /// (`do_region_nesting`). Not upstream, whose closing glue searches for the half.
+    /// ray fired ([`InfiniteHalf::Of`]); the stitch's end (`do_region_nesting`) reads the
+    /// infinite region off it too where the B-rep is then that one closed solid, and
+    /// searches as ever otherwise. Not upstream, whose closing glue and end search.
     pub(crate) outside: Option<FaceuseId>,
     /// Validate pointers after stitching in validating builds (`m_bValidateResult`).
     pub validate_result: bool,
