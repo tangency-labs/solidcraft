@@ -213,6 +213,8 @@ fn materials_carry_density_and_card_properties() {
     let pat_id = pat_doc
         .add_feature(
             FeatureKind::Pattern {
+                faces: Vec::new(),
+                faces_body: None,
                 features: Vec::new(),
                 pattern: solidcraft_doc::PatternKind::Rectangular {
                     dir1: solidcraft_doc::Dir(Vec3::X),

@@ -1406,6 +1406,24 @@ fn clear_start(p: Vec2, u: Vec2, across: f64, lines: &[Seg2]) -> Vec2 {
     solidcraft_sketch::clear_start(p, u, across, lines, SIZES.gap)
 }
 
+/// Extra clearance over the stored midpoint offset, for the negative and positive sides.
+pub(crate) fn face_end_clearance(
+    dimension: &Dimension,
+    resolved: &Resolved,
+    frame: &ViewFrame,
+    rotation: f64,
+    breaks: Option<&BreakMap>,
+) -> Option<[f64; 2]> {
+    let DimensionKind::Faces { direction, .. } = &dimension.kind else { return None };
+    let points = anchor_points(resolved, frame, Turn::of(rotation), breaks)?;
+    let &[a0, a1, b0, b1] = points.as_slice() else { return None };
+    let extra = |side| {
+        let (p, q, coords) = across_ends([a0, a1], [b0, b1], *direction, side)?;
+        Some((coords.across(p) - coords.across(q)).abs() * 0.5)
+    };
+    Some([extra(-1.0)?, extra(1.0)?])
+}
+
 /// A line between two silhouettes or faces, each from one end to the other, at the ends on the side `offset`
 /// is on, so a positive one clears what it measures. `Aligned` runs straight across them.
 fn across(a: [Vec2; 2], b: [Vec2; 2], direction: LinearDirection, offset: f64, place: &TextPlace, text: Text) -> Option<Vec<Piece>> {
