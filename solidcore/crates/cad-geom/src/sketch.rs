@@ -956,6 +956,35 @@ pub fn runs_along(start: Vec2, end: Vec2, a: Vec2, b: Vec2, tol: f64) -> bool {
     })
 }
 
+/// A rounded corner given another radius: where its arc's `centre` and the arc's ends go when both
+/// lines stay where they are. Each side is (where its line meets the arc, the line's far end).
+/// The whole corner scales about the point where the two lines meet, so the arc stays tangent
+/// to both on the same sides. `None` where the lines run parallel (or as good as: they meet
+/// more than a million radii away) or the arc has no radius.
+pub fn corner_at_radius(
+    centre: Vec2,
+    sides: [(Vec2, Vec2); 2],
+    radius: f64,
+) -> Option<(Vec2, [Vec2; 2])> {
+    let [(a, far_a), (b, far_b)] = sides;
+    let now = crate::vec_geom::Vec2Geom::dist(centre, a);
+    let corner = crate::plate_layout::lines_meet(
+        a,
+        line_direction(a, far_a)?,
+        b,
+        line_direction(b, far_b)?,
+    )?;
+    let scale = radius / now;
+    if !scale.is_finite()
+        || scale <= 0.0
+        || crate::vec_geom::Vec2Geom::dist(corner, centre) > 1e6 * now
+    {
+        return None;
+    }
+    let scaled = |p: Vec2| corner + (p - corner) * scale;
+    Some((scaled(centre), [scaled(a), scaled(b)]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1432,5 +1461,27 @@ mod tests {
             v(4.0, 0.0),
             1e-7
         ));
+    }
+
+    /// The corner at (100, 60) of a rectangle rounded with radius 10, given radius 6 and back:
+    /// the arc's ends slide along the lines. Two parallel lines have no corner.
+    #[test]
+    fn a_rounded_corner_takes_another_radius_between_the_same_lines() {
+        let v = Vec2::new;
+        let (far_a, far_b) = (v(100.0, 0.0), v(0.0, 60.0));
+        let near = |p: Vec2, q: Vec2| (p - q).x.abs() < 1e-12 && (p - q).y.abs() < 1e-12;
+        let (c, [a, b]) = corner_at_radius(
+            v(90.0, 50.0),
+            [(v(100.0, 50.0), far_a), (v(90.0, 60.0), far_b)],
+            6.0,
+        )
+        .unwrap();
+        assert!(near(c, v(94.0, 54.0)) && near(a, v(100.0, 54.0)) && near(b, v(94.0, 60.0)));
+        let (c, [a, b]) = corner_at_radius(c, [(a, far_a), (b, far_b)], 10.0).unwrap();
+        assert!(near(c, v(90.0, 50.0)) && near(a, v(100.0, 50.0)) && near(b, v(90.0, 60.0)));
+        let slot = [(v(0.0, 0.0), v(9.0, 0.0)), (v(0.0, 4.0), v(9.0, 4.0))];
+        assert_eq!(corner_at_radius(v(0.0, 2.0), slot, 1.0), None);
+        let sides = [(v(100.0, 50.0), far_a), (v(90.0, 60.0), far_b)];
+        assert_eq!(corner_at_radius(v(90.0, 50.0), sides, 0.0), None);
     }
 }
