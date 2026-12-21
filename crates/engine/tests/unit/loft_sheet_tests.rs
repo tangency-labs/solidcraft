@@ -116,16 +116,25 @@ fn a_loft_whose_walls_cross_saved_by_0_67_1_says_so_on_open() {
     opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
     run(&mut opened, "doc.open", json!({"path": path}));
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("Loft"), "the user is told about the loft on open: {said}");
+    assert!(said.contains("came out differently") && said.contains("The body as it was saved is kept"), "{said}");
     let refused = |s: &Session| s.model.results.iter().filter_map(|r| r.error.as_deref()).any(|e| e.contains("loft walls cross"));
-    let errors = |s: &Session| s.model.results.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>();
-    // Opening forgives: the Loft is no longer built, so the last saved result is shown and kept
-    // as it was saved, 0.67.1's 4,631,961.9 mm³.
-    let names: Vec<String> = opened.model.state().bodies.iter().map(|b| b.name.clone()).collect();
-    assert_eq!(names.len(), 1, "{names:?}");
-    let got = run(&mut opened, "inspect.measure", json!({"bodies": names}))["bodies"][0]["volume_mm3"].as_f64().unwrap();
-    assert!((got - 4_631_961.9).abs() < 0.1, "the saved body is shown: {got}");
-    // Undo shows the rebuild, which is refused because its walls cross.
+    let volumes = |s: &mut Session| -> Vec<f64> {
+        let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+        names.iter().map(|name| run(s, "inspect.measure", json!({"bodies": [name]}))["bodies"][0]["volume_mm3"].as_f64().unwrap()).collect()
+    };
+    let as_saved = |volumes: &[f64]| matches!(volumes, [only] if (only - 4_631_961.9).abs() < 0.1);
+    // Opening forgives: the saved body is shown and kept, as a base feature. The Loft itself says
+    // why it is no longer built.
+    let shown = volumes(&mut opened);
+    assert!(as_saved(&shown), "the saved body is shown: {shown:?}");
+    assert!(refused(&opened), "the loft says its walls cross");
+    // Undo shows the rebuild instead, where the refused loft leaves no body.
     run(&mut opened, "edit.undo", json!({}));
-    assert!(refused(&opened), "{:?}", errors(&opened));
+    assert!(refused(&opened), "the rebuilt loft is refused");
+    let rebuilt = volumes(&mut opened);
+    assert!(rebuilt.is_empty(), "the refused loft leaves no body: {rebuilt:?}");
+    // Redo keeps the saved body again.
+    run(&mut opened, "edit.redo", json!({}));
+    let kept = volumes(&mut opened);
+    assert!(as_saved(&kept), "the saved body is kept after redo: {kept:?}");
 }
