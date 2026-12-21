@@ -540,7 +540,7 @@ fn every_point_kind_reports_its_command_and_reference_parameters() {
             PointDef::TwoEdges { a, b } => (vec!["a", "b"], vec![a, b]),
             PointDef::ThreePlanes { a, b, c } => (vec!["a", "b", "c"], vec![a, b, c]),
             PointDef::Center { of } => (vec!["of"], vec![of]),
-            PointDef::EdgeAndPlane { edge, plane } => (vec!["edge", "plane"], vec![edge, plane]),
+            PointDef::EdgeAndPlane { edge, plane, .. } => (vec!["edge", "plane"], vec![edge, plane]),
             PointDef::Average { points } => (vec!["points"; 3], points.iter().collect()),
             PointDef::AlongPath { .. } => panic!("{command}: a point along a path"),
         };
@@ -815,6 +815,89 @@ fn point_at_the_centre_of_a_circle_sphere_or_torus() {
     assert!(near(point(&s, "T"), Vec3::new(0.0, 60.0, 0.0)), "{:?}", point(&s, "T"));
 }
 
+/// The two points are `a` and `b`, in either order.
+fn assert_two_sides(points: [Vec3; 2], a: Vec3, b: Vec3) {
+    let [p, q] = points;
+    assert!(near(p, a) && near(q, b) || near(p, b) && near(q, a), "{p:?} and {q:?}, not {a:?} and {b:?}");
+}
+
+/// #33741: a circular edge whose axis is parallel to the plane crosses it itself, at two points.
+/// `other_side` takes the other one, and the choice holds when the model changes or is reopened.
+#[test]
+fn point_where_a_round_edge_crosses_a_plane() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "r", "expression": "23 mm"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": "r", "height": 20, "body_name": "Cyl"}));
+    let top = json!({"edge": [23, 0, 20]});
+    run(&mut s, "construct.point.edge_plane", json!({"edge": top, "plane": "YZ", "name": "P"}));
+    run(&mut s, "construct.point.edge_plane", json!({"edge": top, "plane": "YZ", "other_side": true, "name": "Q"}));
+    assert_two_sides([point(&s, "P"), point(&s, "Q")], Vec3::new(0.0, 23.0, 20.0), Vec3::new(0.0, -23.0, 20.0));
+    run(&mut s, "construct.point.edge_plane", json!({"edge": top, "plane": "XZ", "name": "R"}));
+    run(&mut s, "construct.point.edge_plane", json!({"edge": top, "plane": "XZ", "other_side": true, "name": "S"}));
+    assert_two_sides([point(&s, "R"), point(&s, "S")], Vec3::new(23.0, 0.0, 20.0), Vec3::new(-23.0, 0.0, 20.0));
+
+    // A bigger cylinder keeps each point on its side, and so does the saved design.
+    let sides = |s: &Session| ["P", "Q", "R", "S"].map(|name| point(s, name));
+    let before = sides(&s);
+    run(&mut s, "parameters.change", json!({"name": "r", "expression": "30 mm"}));
+    for (now, then) in sides(&s).into_iter().zip(before) {
+        assert!(near(now, Vec3::new(then.x * 30.0 / 23.0, then.y * 30.0 / 23.0, 20.0)), "{then:?} went to {now:?}");
+    }
+    let json = s.doc.to_json();
+    assert_eq!(json.matches("\"other_side\"").count(), 2, "saved only where it is chosen");
+    let saved = solidcraft_doc::Document::from_json(&json).unwrap();
+    assert_eq!(saved.to_json(), json);
+
+    // Touching the plane is one point, with or without `other_side`; missing it says so.
+    let x = |at: f64| json!({"plane": {"origin": [at, 0, 0], "normal": [1, 0, 0]}});
+    let top = json!({"edge": [30, 0, 20]});
+    for (name, other) in [("T", false), ("U", true)] {
+        run(&mut s, "construct.point.edge_plane", json!({"edge": top, "plane": x(30.0), "other_side": other, "name": name}));
+        assert!(near(point(&s, name), Vec3::new(30.0, 0.0, 20.0)), "{:?}", point(&s, name));
+    }
+    let missed = s.execute("construct.point.edge_plane", &json!({"edge": top, "plane": x(40.0)})).unwrap_err().to_string();
+    assert!(missed.contains("does not cross the plane"), "{missed}");
+    // A plane the axis does meet still takes the axis's point, and a straight edge stays refused.
+    run(&mut s, "construct.point.edge_plane", json!({"edge": top, "plane": "XY", "name": "A"}));
+    assert!(near(point(&s, "A"), Vec3::ZERO), "{:?}", point(&s, "A"));
+    let mut s = part();
+    let straight = s.execute("construct.point.edge_plane", &json!({"edge": {"edge": [20, 0, 0]}, "plane": "XZ"})).unwrap_err().to_string();
+    assert!(straight.contains("parallel") || straight.contains("in the plane"), "{straight}");
+}
+
+/// In a moved component YZ is the component's own plane: the check for a second point reads the
+/// picks where the point is made, so it agrees with the points, whichever component is active.
+#[test]
+fn point_where_a_round_edge_crosses_a_plane_in_a_moved_component() {
+    let mut s = crate::session();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [100, 0, 0]}));
+    run(&mut s, "solid.cylinder", json!({"base": [100, 0, 0], "radius": 23, "height": 20}));
+    let part = s.active_component;
+    let picks = json!({"edge": {"edge": [123, 0, 20]}, "plane": "YZ"});
+    run(&mut s, "construct.point.edge_plane", json!({"edge": picks["edge"], "plane": "YZ", "name": "P"}));
+    run(&mut s, "construct.point.edge_plane", json!({"edge": picks["edge"], "plane": "YZ", "other_side": true, "name": "Q"}));
+    assert_two_sides([point(&s, "P"), point(&s, "Q")], Vec3::new(100.0, 23.0, 20.0), Vec3::new(100.0, -23.0, 20.0));
+    let twice = |s: &Session, component: u64| crate::cmd::point_has_other_side(s, &picks, component);
+    assert!(twice(&s, part), "made in the component");
+    run(&mut s, "component.activate", json!({"component": 0}));
+    assert!(twice(&s, part), "edited from the root");
+    assert!(!twice(&s, 0), "the root's YZ is 100 mm away");
+}
+
+/// An arc edge that crosses the plane once gives that point (#33741).
+#[test]
+fn point_where_an_arc_edge_crosses_a_plane_once() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 10]], "radius": 5}));
+    let middle = 5.0 - 5.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let x = json!({"plane": {"origin": [2, 0, 0], "normal": [1, 0, 0]}});
+    run(&mut s, "construct.point.edge_plane", json!({"edge": {"edge": [middle, middle, 20]}, "plane": x, "name": "P"}));
+    // On the round about (5, 5): 3 mm left of its centre, so 4 mm in front of it.
+    assert!(near(point(&s, "P"), Vec3::new(2.0, 1.0, 20.0)), "{:?}", point(&s, "P"));
+}
+
 #[test]
 fn point_at_edge_and_plane() {
     let mut s = part();
@@ -845,8 +928,10 @@ fn point_where_a_sketch_curve_crosses_a_plane() {
     let refused = |s: &mut Session, edge: Value, plane: Value| {
         s.execute("construct.point.edge_plane", &json!({"edge": edge, "plane": plane})).map_or_else(|e| e.to_string(), |v| v.to_string())
     };
-    let twice = refused(&mut s, curve("c1"), x(50.0));
-    assert!(twice.contains("more than once"), "{twice}");
+    // A circle crosses the plane at two points: one, or with `other_side` the other (#33741).
+    run(&mut s, "construct.point.edge_plane", json!({"edge": curve("c1"), "plane": x(50.0), "name": "C"}));
+    run(&mut s, "construct.point.edge_plane", json!({"edge": curve("c1"), "plane": x(50.0), "other_side": true, "name": "D"}));
+    assert_two_sides([point(&s, "C"), point(&s, "D")], Vec3::new(50.0, 5.0, 0.0), Vec3::new(50.0, -5.0, 0.0));
     let none = refused(&mut s, curve("s1"), x(100.0));
     assert!(none.contains("does not cross"), "{none}");
     // Two of three crossings close together are still counted.
@@ -855,7 +940,7 @@ fn point_where_a_sketch_curve_crosses_a_plane() {
     run(&mut s, "sketch.finish", json!({}));
     let second = s.doc.features.last().unwrap().id;
     let thrice = refused(&mut s, json!({"sketch": second, "curve": "s1"}), json!({"plane": {"origin": [0, 0, 0], "normal": [0, 1, 0]}}));
-    assert!(thrice.contains("more than once"), "{thrice}");
+    assert!(thrice.contains("more than twice"), "{thrice}");
     // A circle touching the plane meets it at one point.
     run(&mut s, "construct.point.edge_plane", json!({"edge": curve("c1"), "plane": x(55.0), "name": "T"}));
     assert!(near(point(&s, "T"), Vec3::new(55.0, 0.0, 0.0)), "{:?}", point(&s, "T"));
