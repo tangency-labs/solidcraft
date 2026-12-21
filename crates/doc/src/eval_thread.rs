@@ -850,16 +850,6 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
 /// are not bridged (#29561). Each piece's extent is read from its exact outline and mapped onto
 /// `cyl`'s axis by the kernel.
 fn pieces_span(body: &kernel::Body, cyl: &kernel::CylinderFace) -> Option<(f64, f64)> {
-    wall_cut_through_with_extent(body, cyl, root, along, |q, f| q.cylinder_axial_extent(f, body.tolerance()))
-}
-
-fn wall_cut_through_with_extent(
-    body: &kernel::Body,
-    cyl: &kernel::CylinderFace,
-    root: f64,
-    along: (f64, f64),
-    mut extent: impl FnMut(&kernel::query::Query<'_>, usize) -> Option<kernel::query::AxialExtent>,
-) -> Result<Option<f64>> {
     use kernel::midsurface::{CylinderFace, axial_range_in};
     if body.is_mesh() {
         return None;
