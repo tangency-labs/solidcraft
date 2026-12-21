@@ -2666,6 +2666,27 @@ mod native {
         let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
         assert_eq!(reopened.execute("inspect.measure", &json!({})).unwrap()["total"]["volume_mm3"], 72.);
     }
+    #[test]
+    fn plugin_own_undo_checks_top_owner_and_keeps_redo() {
+        let f = Fixture::new("call $box");
+        let mut s = Session::default();
+        assert!(s.execute("plugin.undo_own", &json!({})).is_err());
+        f.run(&mut s).unwrap();
+        let made = s.doc.to_json();
+        assert_eq!(s.undo.last().unwrap().plugin_owner.as_deref(), Some("sample"));
+        assert!(undo_own(&mut s, "other").is_err());
+        assert_eq!(s.doc.to_json(), made);
+        undo_own(&mut s, "sample").unwrap();
+        assert!(s.doc.features.is_empty());
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.doc.to_json(), made);
+        assert_eq!(s.undo.last().unwrap().plugin_owner.as_deref(), Some("sample"));
+        s.execute("solid.box", &json!({"length": 2, "width": 3, "height": 4})).unwrap();
+        let edited = s.doc.to_json();
+        assert!(undo_own(&mut s, "sample").is_err());
+        assert_eq!(s.doc.to_json(), edited);
+    }
+
     /// A finished run says what it used of its budgets, so an author sees the headroom before a
     /// heavier input fails (#26189). Until then only a run that trapped reported its fuel.
     #[test]
