@@ -1548,9 +1548,8 @@ fn dimension_value_or_definition(
     let name = typed.trim();
     let definition = format!("{name} = 1");
     if solidcraft_engine::doc::expr::definition(&definition).is_none_or(|(n, _)| n != name)
-        || solidcraft_engine::doc::Document::param_name_problem(name).is_some()
-        || doc.all_param_exprs().iter().any(|(n, _, _)| n == name)
-        || doc.text_param(name).is_some()
+        || doc.user_parameter_namespace(name).is_err()
+        || doc.free_param_name(name) != name
         || source.param(name).is_some()
     {
         return typed.to_string();
@@ -2422,6 +2421,7 @@ fn insert_reference(ctx: &egui::Context, edit: &mut Edit, name: &str, selection:
     state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(start + name.chars().count()))));
     edit.selection = state.cursor.char_range();
     state.store(ctx, id);
+    crate::ui_kit::keep_caret(ctx, id);
     ctx.memory_mut(|m| m.request_focus(id));
     edit.fresh = FRESH - 1;
     edit.owned = true;
@@ -2806,6 +2806,11 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
                         // caret before it); from then on the caret is the person's.
                         let focused = ui.memory(|m| m.has_focus(id));
                         e.owned = focused && ui.input(|i| i.events.iter().any(|ev| matches!(ev, egui::Event::Key { pressed: true, .. })));
+                    }
+                    if e.owned {
+                        // The caret is the person's: the keyboard coming back (after a name
+                        // prompt, say) leaves it where it was.
+                        crate::ui_kit::keep_caret(ui.ctx(), id);
                     }
                     let prefix = radial_prefix(app, &e);
                     let r = if let Some(prefix) = prefix {
@@ -3307,6 +3312,17 @@ pub fn drawn() -> Vec<(String, Pos2)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn namespace_quick_create_checks_the_destination_in_both_editors() {
+        let mut doc = solidcraft_engine::doc::Document::new("test");
+        doc.create_parameter_group("servo", None, true).unwrap();
+        for (name, valid) in [("servo.depth", true), ("missing.depth", false), ("servo", false)] {
+            let error = format!("unknown parameter `{name}`");
+            assert_eq!(crate::tool_form::unknown_variable(&doc, Some(&error)).is_some(), valid);
+            assert_eq!(dimension_value_or_definition(&doc, &doc, "d1", name, Some("5 mm")), if valid { "servo.depth = 5 mm" } else { name });
+        }
+    }
 
     #[test]
     fn variable_creation_only_uses_free_parameter_names() {
