@@ -174,9 +174,36 @@ impl KicadHoles {
     }
 }
 
+/// Representation of referenced STEP component models. VRML always stays a mesh.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KicadComponentBodies {
+    #[default]
+    Mesh,
+    Solid,
+}
+
+impl KicadComponentBodies {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "mesh" => Some(Self::Mesh),
+            "solid" => Some(Self::Solid),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Mesh => "mesh",
+            Self::Solid => "solid",
+        }
+    }
+}
+
 /// What the importer brings in besides the board substrate.
 #[derive(Clone, Debug, PartialEq)]
 pub struct KicadOptions {
+    /// How STEP component models come in (mesh by default).
+    pub component_bodies: KicadComponentBodies,
     /// Board thickness override in millimetres (`None`: the board's own).
     pub thickness: Option<f64>,
     /// Load the referenced 3D models (STEP and VRML).
@@ -196,6 +223,7 @@ pub struct KicadOptions {
 impl Default for KicadOptions {
     fn default() -> Self {
         KicadOptions {
+            component_bodies: KicadComponentBodies::default(),
             thickness: None,
             components: true,
             copper: KicadCopper::Overlay,
@@ -417,6 +445,8 @@ pub struct KicadDrill {
 pub struct KicadImport {
     pub feature: crate::MeshFeature,
     pub plan: crate::MeshPlan,
+    /// Exact STEP payload by model slot; placements use the same plan as mesh models.
+    pub component_steps: BTreeMap<usize, String>,
     /// The board substrate as a solid (STEP), when it could be built: the engine adds it as an
     /// Import feature in the board's component. `None`: the mesh feature holds the board.
     pub board_step: Option<String>,
@@ -2067,6 +2097,9 @@ pub fn read_kicad(bytes: &[u8], file: &str, options: &KicadOptions, load: KicadL
     let mut meshes = Vec::new();
     let mut plan = crate::MeshPlan::default();
     let mut board_step = None;
+    let mut component_steps = BTreeMap::new();
+    let mut solid_files = HashMap::new();
+    let mut fallback_warned = HashSet::new();
     if options.representation == KicadRepresentation::Brep {
         match board_solid(&board, thickness, options.copper != KicadCopper::None) {
             Ok((step, holes_lost, notes)) => {
@@ -2118,7 +2151,9 @@ pub fn read_kicad(bytes: &[u8], file: &str, options: &KicadOptions, load: KicadL
                 }
                 let key = (model.path.clone(), model_transform_key(model, back));
                 if let Some(slot) = slots.get(&key).copied() {
-                    place_model(&mut plan, &mut placed_here, slot, footprint, back, thickness);
+                    let local =
+                        component_steps.contains_key(&slot).then(|| model_local_matrix(&KicadModel { scale: [1.0; 3], ..model.clone() }, back));
+                    place_model(&mut plan, &mut placed_here, slot, footprint, back, thickness, local);
                     continue;
                 }
                 let loaded = match model.path.strip_prefix(EMBED_SCHEME) {
@@ -2139,9 +2174,19 @@ pub fn read_kicad(bytes: &[u8], file: &str, options: &KicadOptions, load: KicadL
                 let file_key = (file_id(&model_path), key.1);
                 if let Some(slot) = files.get(&file_key).copied() {
                     slots.insert(key, slot);
-                    place_model(&mut plan, &mut placed_here, slot, footprint, back, thickness);
+                    let local =
+                        component_steps.contains_key(&slot).then(|| model_local_matrix(&KicadModel { scale: [1.0; 3], ..model.clone() }, back));
+                    place_model(&mut plan, &mut placed_here, slot, footprint, back, thickness, local);
                     continue;
                 }
+                let solid_key = (file_id(&model_path), model.scale.map(f64::to_bits));
+                if let Some(&slot) = solid_files.get(&solid_key) {
+                    slots.insert(key, slot);
+                    let local = Some(model_local_matrix(&KicadModel { scale: [1.0; 3], ..model.clone() }, back));
+                    place_model(&mut plan, &mut placed_here, slot, footprint, back, thickness, local);
+                    continue;
+                }
+                let mut exact_step = None;
                 let format = Path::new(&model_path).extension().and_then(|e| e.to_str()).unwrap_or("");
                 let (imported_meshes, reason, notes) = if format.eq_ignore_ascii_case("wrl") {
                     if model_bytes.len() > crate::MAX_VRML_BYTES {
@@ -2179,7 +2224,19 @@ pub fn read_kicad(bytes: &[u8], file: &str, options: &KicadOptions, load: KicadL
                     };
                     let text = String::from_utf8_lossy(&model_bytes);
                     match step_model_meshes(&text, model_label(&model_path), &mut totals) {
-                        Ok((meshes, notes)) => (meshes, None, notes),
+                        Ok((meshes, notes)) => {
+                            if options.component_bodies == KicadComponentBodies::Solid && !meshes.is_empty() {
+                                match component_solid_step(&text, model.scale) {
+                                    Ok(step) => exact_step = Some(step),
+                                    Err(reason) => {
+                                        if fallback_warned.insert(file_id(&model_path)) {
+                                            warnings.push(format!("{}: using mesh ({reason})", model_label(&model_path)));
+                                        }
+                                    }
+                                }
+                            }
+                            (meshes, None, notes)
+                        }
                         Err(reason) => (Vec::new(), Some(reason), Vec::new()),
                     }
                 };
@@ -2194,6 +2251,15 @@ pub fn read_kicad(bytes: &[u8], file: &str, options: &KicadOptions, load: KicadL
                 }
                 let slot = plan.slots.len();
                 plan.slots.push(component_name(&model.path));
+                if let Some(step) = exact_step {
+                    component_steps.insert(slot, step);
+                    solid_files.insert(solid_key, slot);
+                    slots.insert(key, slot);
+                    files.insert(file_key, slot);
+                    let local = Some(model_local_matrix(&KicadModel { scale: [1.0; 3], ..model.clone() }, back));
+                    place_model(&mut plan, &mut placed_here, slot, footprint, back, thickness, local);
+                    continue;
+                }
                 let transform = model_local_matrix(model, back);
                 let mut failed = None;
                 let mut placed = Vec::with_capacity(imported_meshes.len());
@@ -2222,7 +2288,7 @@ pub fn read_kicad(bytes: &[u8], file: &str, options: &KicadOptions, load: KicadL
                 }
                 slots.insert(key, slot);
                 files.insert(file_key, slot);
-                place_model(&mut plan, &mut placed_here, slot, footprint, back, thickness);
+                place_model(&mut plan, &mut placed_here, slot, footprint, back, thickness, None);
             }
         }
     }
@@ -2258,7 +2324,7 @@ pub fn read_kicad(bytes: &[u8], file: &str, options: &KicadOptions, load: KicadL
         body_names,
         warnings,
     };
-    Ok(KicadImport { feature, plan, board_step, corner })
+    Ok(KicadImport { feature, plan, component_steps, board_step, corner })
 }
 
 /// The lower-left corner of the board's outline: the smallest X and Y over the closed Edge.Cuts
@@ -2537,6 +2603,43 @@ fn short_reason(reason: &str) -> String {
     if out.is_empty() { "unsupported".to_string() } else { out }
 }
 
+/// The model as exact solids, whole bodies with their face paint; only scale is baked into the
+/// definition. `Err` says why the model has to stay a mesh: one body that is not an exact closed
+/// solid is enough, so that no body is lost.
+fn component_solid_step(text: &str, scale: [f64; 3]) -> std::result::Result<String, String> {
+    let [x, y, z] = scale;
+    if x != y || x != z {
+        return Err("non-uniform scale cannot be applied exactly".into());
+    }
+    let imported = solidcraft_kernel::step_import_shared(text).map_err(|e| short_reason(&e.to_string()))?;
+    let exact: Vec<_> = imported.bodies.iter().filter(|b| b.closed && !b.body.is_mesh()).collect();
+    let missing = imported.bodies.len().saturating_sub(exact.len());
+    if exact.is_empty() {
+        return Err("no exact solids".into());
+    }
+    if missing > 0 {
+        return Err(format!("{missing} of {} bodies are not exact closed solids", imported.bodies.len()));
+    }
+    if x == 1.0 {
+        return Ok(text.to_string());
+    }
+    let matrix = solidcraft_kernel::affine::scaling([0.0; 3], x).map_err(|e| e.to_string())?;
+    let bodies = exact
+        .iter()
+        .map(|b| solidcraft_kernel::transform_matrix(&b.body, matrix).map_err(|e| short_reason(&e.to_string())))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let exports: Vec<_> = exact
+        .iter()
+        .zip(&bodies)
+        .map(|(source, body)| solidcraft_kernel::ExportBody { name: source.name.clone(), body, color: source.color })
+        .collect();
+    let step = solidcraft_kernel::step_export_bodies(&exports, &Default::default()).map_err(|e| short_reason(&e.to_string()))?;
+    if step.len() > crate::MAX_STEP_BYTES {
+        return Err("scaled STEP exceeds the size limit".into());
+    }
+    Ok(step)
+}
+
 /// A STEP model as meshes: the solids that built, and a warning saying how many solids stayed
 /// out and why (the others still come in — one unusable face costs that solid, not the model).
 /// `Err` says why the model gave nothing at all, in a few words.
@@ -2598,16 +2701,22 @@ fn file_id(path: &str) -> std::path::PathBuf {
 /// footprint's reference (none when it has none).
 fn place_model(
     plan: &mut crate::MeshPlan,
-    placed_here: &mut std::collections::HashSet<usize>,
+    placed_here: &mut std::collections::HashSet<(usize, Vec<u64>)>,
     slot: usize,
     footprint: &KicadFootprint,
     back: bool,
     thickness: f64,
+    local: Option<Mat>,
 ) {
-    if placed_here.insert(slot) {
+    // Mesh slots already distinguish local transforms. Exact slots share the definition,
+    // so two different uses in one footprint must distinguish their local placements here.
+    let local_key = local.as_ref().map(|m| m.iter().flatten().map(|v| v.to_bits()).collect()).unwrap_or_default();
+    if placed_here.insert((slot, local_key)) {
         let reference = footprint.reference.trim();
         let name = (!reference.is_empty()).then(|| reference.to_string());
-        plan.places.push(crate::PlanPlace { slot, parent: None, transform: footprint_place(footprint, back, thickness), name });
+        let frame = footprint_place(footprint, back, thickness);
+        let transform = local.map_or(frame, |local| solidcraft_doc::mat_mul(&frame, &local));
+        plan.places.push(crate::PlanPlace { slot, parent: None, transform, name });
     }
 }
 
