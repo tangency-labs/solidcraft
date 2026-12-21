@@ -1,1 +1,0 @@
-boolean: a blind coaxial cut keeps the thin tube attached to its base (#29913)

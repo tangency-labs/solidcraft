@@ -180,6 +180,7 @@ fn place_one(s: &mut Session, staged: &mut Drawing, view: u64, measure: Measure)
         first_end: None,
         second_end: None,
         tolerance: None,
+        role: None,
         choose_diameter: false,
         fit_sheet,
     };
