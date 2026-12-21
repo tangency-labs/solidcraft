@@ -449,7 +449,7 @@ fn unavailable_optional_commands_are_inert_manifest_declarations() {
     m["runtime"]["commands"] = json!(["storage.get", "storage.future"]);
     let parsed = parse_manifest(&serde_json::to_vec(&m).unwrap(), "sample").unwrap();
     assert_eq!(parsed.granted_capabilities(), ["commands@0.1"]);
-    assert_eq!(parsed.runtime.unwrap().commands, ["storage.get", "storage.future"]);
+    assert_eq!(parsed.runtime.unwrap().commands.into_iter().collect::<Vec<_>>(), ["storage.future", "storage.get"]);
 
     // An unrelated optional capability never excuses a missing storage grant.
     m["optional_capabilities"] = json!(["future@0.1"]);
