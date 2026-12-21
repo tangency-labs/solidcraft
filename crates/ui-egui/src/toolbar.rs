@@ -347,7 +347,7 @@ pub fn app_bar(app: &mut SolveApp, ui: &mut egui::Ui) {
             };
             let measure = |text: &str| app_bar::chip_width(ui.ctx(), Some(text));
             let offers = app_bar::Offers {
-                update: crate::update::offered(app).map(|release| measure(&tr!("update.button_version", version = release.version()))),
+                update: crate::update::pill_text(app).map(|text| measure(&text)),
                 managed: app.policy.managed_by().map(|label| measure(&label)),
             };
             let card_shapes = customizing.then(|| [ui.painter().add(egui::Shape::Noop), ui.painter().add(egui::Shape::Noop)]);
@@ -487,13 +487,12 @@ pub fn app_bar(app: &mut SolveApp, ui: &mut egui::Ui) {
 
 /// Reserved slots keep the tab minimum in the layout, so their labels need no second tab allowance.
 fn draw_bar_offers(app: &mut SolveApp, ui: &mut egui::Ui, out: &app_bar::BarOut) -> (Option<Rect>, Option<Rect>) {
-    let update = crate::update::offered(app).map(|r| r.version().to_string()).and_then(|version| {
-        let full = tr!("update.button_version", version = &version);
+    let update = crate::update::pill_text(app).and_then(|full| {
         let labels = [full.as_str(), tr!("update.button")];
         let (rect, response) = app_bar::paint_motion(ui, "offered", out.offer, |ui| {
             offer_pill(ui, out.offer, out.offer_labeled, &labels, 0.0, "update", "titlebar:update", false)
         })?;
-        if response.backing_on_hover_text(tr!("update.available", version = &version)).clicked() {
+        if response.backing_on_hover_text(&full).clicked() {
             run_overflow_control(app, "offered");
         }
         Some(rect)
