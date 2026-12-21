@@ -14,6 +14,9 @@ use crate::{
 use serde_json::Value;
 
 pub static COMMANDS: &[CommandSpec] = &[
+    CommandSpec::new("plugin.undo_own", "Undo Own Plugin Step", checked!("plugin.undo_own", undo_own)).icon("undo").noundo().doc_only()
+        .contract(&TypedContract::<PreviewParams>::new()).output(output_schema_for::<crate::schema::plugin::UndoOwnResult>)
+        .params("No parameters; requests undo of the calling plugin's newest step, with undo-own@0.1; run without other edits"),
     CommandSpec::new("file.import", "Import with Plugin", checked!("file.import", import)).icon("import").noundo()
         .contract(&TypedContract::<ImportParams>::new()).output(output_schema_for::<ImportedDesign>)
         .params("path, format?: installed importer plugin_id.entry (default: the one claiming the file's extension; see plugin.list importers), options?: the importer's declared options, named?: bool (refusals name the missing grant and how to approve it); opens the file as a new, unsaved design made by the importer plugin and returns its loss_report; never opens a dialog"),
@@ -624,4 +627,13 @@ fn precompile(s: &mut Session, p: &Value) -> Result<Value> {
         let _ = (s, p);
         Err(bad("plugin.precompile", "plugin precompilation requires the plugins feature and a native x86-64 or AArch64 build"))
     }
+}
+
+fn undo_own(s: &mut Session, p: &Value) -> Result<Value> {
+    let _: PreviewParams = serde_json::from_value(p.clone()).map_err(|e| bad("plugin.undo_own", e.to_string()))?;
+    if s.plugin_state.undo_caller.is_none() || s.plugin_state.undo_requested {
+        return Err(bad("plugin.undo_own", "Only a plugin entry with undo-own@0.1 may request one undo."));
+    }
+    s.plugin_state.undo_requested = true;
+    Ok(serde_json::json!({"requested": true}))
 }

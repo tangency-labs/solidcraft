@@ -1,0 +1,26 @@
+{
+  "en": {
+    "cmd.plugin.undo_own": "Undo Own Plugin Step"
+  },
+  "ar": {
+    "cmd.plugin.undo_own": "تراجع عن خطوة الإضافة نفسها"
+  },
+  "de": {
+    "cmd.plugin.undo_own": "Eigenen Plug-in-Schritt rückgängig machen"
+  },
+  "he": {
+    "cmd.plugin.undo_own": "ביטול הצעד של התוסף עצמו"
+  },
+  "ja": {
+    "cmd.plugin.undo_own": "プラグイン自身の手順を元に戻す"
+  },
+  "ko": {
+    "cmd.plugin.undo_own": "플러그인 자체 단계 실행 취소"
+  },
+  "vi": {
+    "cmd.plugin.undo_own": "Hoàn tác bước của chính plugin"
+  },
+  "zh": {
+    "cmd.plugin.undo_own": "撤销插件自身的步骤"
+  }
+}

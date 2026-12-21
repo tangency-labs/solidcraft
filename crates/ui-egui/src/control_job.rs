@@ -3264,6 +3264,68 @@ fn offload_background_chat_control(
 mod tests {
     use super::*;
 
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn plugin_own_undo_uses_live_worker_history_and_refuses_a_user_step() {
+        let mut h = crate::scenario::Harness::new();
+        let dir = h.dir.join("own-undo");
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |command: &str| {
+            let (package, version) = solidcraft_engine::plugin::API.rsplit_once('@').unwrap();
+            let source = include_str!("plugin_menu_fixture.wat")
+                .replace("PLUGIN_PACKAGE", package)
+                .replace("PLUGIN_VERSION", version)
+                .replace("i32.const 9", &format!("i32.const {}", command.len()))
+                .replace("solid.box", command);
+            std::fs::write(dir.join("plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+            std::fs::write(
+                dir.join("plugin.json"),
+                json!({
+                    "id":"own-undo", "name":"Own Undo", "version":"1",
+                    "capabilities":["commands@0.1", "undo-own@0.1"],
+                    "runtime":{"module":"plugin.wasm", "commands":["solid.box", "plugin.undo_own"],
+                        "entries":[{"name":"run", "effect":"edit", "input_schema":{"type":"object"}}]}
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+        let invoke = |h: &mut crate::scenario::Harness, params: Value| {
+            let inspected = h.app.session.execute("plugin.inspect", &json!({"path":dir})).unwrap();
+            let (req, reply) = ControlRequest::new(
+                "engine.execute",
+                json!({"command":"plugin.run", "params":{
+                    "path":dir, "approval":inspected["approval"], "entry":"run", "params":params
+                }}),
+            );
+            assert!(req.ticket.take());
+            assert!(h.app.offload_control_into(&h.ctx, req, JobTarget::App).is_none());
+            worker_done(&mut h.app);
+            h.app.poll_control_jobs(&h.ctx);
+            reply.try_recv().unwrap()
+        };
+        let dims = json!({"length":10,"width":10,"height":10});
+        h.app.run("solid.box", dims.clone()).unwrap();
+        let user_doc = h.app.session.doc.clone();
+        write("solid.box");
+        assert_eq!(invoke(&mut h, dims.clone())["ok"], true);
+        let plugin_doc = h.app.session.doc.clone();
+        write("plugin.undo_own");
+        let reply = invoke(&mut h, json!({}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(h.app.session.doc, user_doc);
+        assert_eq!(h.app.session.undo.len(), 1);
+        assert_eq!(h.app.session.redo.len(), 1);
+        h.app.run("edit.redo", json!({})).unwrap();
+        assert_eq!(h.app.session.doc, plugin_doc);
+        h.app.run("solid.box", dims).unwrap();
+        let before = h.app.session.doc.clone();
+        let reply = invoke(&mut h, json!({}));
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert_eq!(h.app.session.doc, before);
+        assert_eq!(h.app.session.undo.len(), 3);
+    }
+
     /// A computing batch is one row of the operations panel; its tooltip and `next` list the
     /// steps still to come (at most [`MAX_NEXT_SHOWN`]) and move up as the batch advances.
     #[test]

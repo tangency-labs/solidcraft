@@ -757,3 +757,8 @@ pub struct ScreenRunResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct UndoOwnResult {
+    pub requested: bool,
+}
