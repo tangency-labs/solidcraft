@@ -1744,12 +1744,13 @@ impl<I: Copy + PartialEq, L: FlagLink> PairProbArray<I, L> {
             let link = link.ok_or_else(|| SolidError::invalid_input(OP_PAIR, "no member flag"))?;
             Ok(link.get(store.props(x)?))
         };
-        // One pass over the list (#35833): `read` walks it, the members kept are moved down
-        // to `write`, and the members removed are dropped at the end, where upstream
-        // shifted the rest of the list down at each removal.
+        // One pass over the list (#35833): `read` walks it and the members kept are
+        // copied to `kept`, which then replaces it, where upstream shifted the rest of the
+        // list down at each removal.
         let list = &mut self.base.prob_array;
+        let mut kept = Vec::with_capacity(list.len());
         let mut rtn = false;
-        let (mut read, mut write) = (0usize, 0usize);
+        let mut read = 0usize;
 
         // manage coin pairs: the leading pairs whose two members are both flagged TRUE
         loop {
@@ -1763,17 +1764,18 @@ impl<I: Copy + PartialEq, L: FlagLink> PairProbArray<I, L> {
                 Ok(false) => break,
                 Err(err) => {
                     // as upstream leaves it: the pairs removed so far are gone
-                    list.drain(write..read);
+                    kept.extend(list.iter().skip(read).copied());
+                    *list = kept;
                     return Err(err);
                 }
             }
             // when this coincident pair contains the TgtElement
-            if list.get(read) == Some(&e) || list.get(read + 1) == Some(&e) {
+            let (first, second) = (list.get(read).copied(), list.get(read + 1).copied());
+            if first == Some(e) || second == Some(e) {
                 rtn = true;
             } else {
-                list.swap(write, read);
-                list.swap(write + 1, read + 1);
-                write += 2;
+                kept.extend(first);
+                kept.extend(second);
             }
             read += 2;
         }
@@ -1781,18 +1783,16 @@ impl<I: Copy + PartialEq, L: FlagLink> PairProbArray<I, L> {
         // manage fixed single entries; the member after each one removed is kept unread,
         // as upstream's index stepped over it
         let mut skip = false;
-        while let Some(&x) = list.get(read) {
+        for &x in list.iter().skip(read) {
             let keep = skip || x != e;
             skip = !keep;
             if keep {
-                list.swap(write, read);
-                write += 1;
+                kept.push(x);
             } else {
                 rtn = true;
             }
-            read += 1;
         }
-        list.truncate(write);
+        *list = kept;
         Ok(rtn)
     }
 }
