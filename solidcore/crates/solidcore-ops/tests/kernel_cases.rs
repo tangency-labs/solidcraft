@@ -6,7 +6,8 @@
 //! - **pass**: every operation refused or ran as the rig's trace says, and the final bodies'
 //!   count is the rig's, their face, edge and vertex counts are the records' (`outcome.raw_counts`:
 //!   the rig's own merge faces across analytic surfaces), and their volume is within the case's
-//!   tolerance (`expected.tolerance`, else the rig's relative 1e-3);
+//!   tolerance (`expected.tolerance`, else the rig's relative 1e-3) and, where
+//!   `expected.volume_mm3` is an interval `[lo, hi]`, inside it, ends included and unwidened;
 //! - **fail**: otherwise, with what differs;
 //! - **unsupported**: the kernel alone does not account for the result (`operation_expressible`
 //!   false), the rig itself rated it unsupported, or the conversion does not carry a record yet;
@@ -80,7 +81,7 @@ use solidcore_ops::blend::{
     BlendOptions, ChamferSecond, Corners, SetBack, Turn,
 };
 use solidcore_ops::boolean::{boolean, union_all, BooleanOp};
-use solidcore_ops::extend::{extend_sheet, Continuation};
+use solidcore_ops::extend::{extend_sheet_measured, Continuation, Measure};
 use solidcore_ops::split::{split_faces, Tool};
 use solidcore_ops::stitch::{merge_faces, stitch};
 use solidcore_ops::sweep::{
@@ -104,6 +105,8 @@ const PORTED: &[&str] = &[
     "make_sphere",
     "shell",
     "offset_faces",
+    "offset_sheet",
+    "offset_sheet_joined",
     "transform_face",
     "split_faces",
     "extend_sheet",
@@ -660,7 +663,19 @@ fn call_with_copy(
                     )));
                 }
             };
-            made(extend_sheet(&s.body, order, edge, distance, how))
+            // a face of a sheet grown one by one and sewn is measured at the side's middle
+            let measure = match p["measure"].as_str() {
+                None => Measure::AllAlong,
+                Some("middle") => Measure::AtMiddle,
+                Some(m) => {
+                    return Err(Stop::Unsupported(format!(
+                        "extend_sheet: measure {m} not ported"
+                    )));
+                }
+            };
+            made(
+                extend_sheet_measured(&s.body, order, edge, distance, how, measure).map(|(b, _)| b),
+            )
         }
         "split_faces" => {
             if ins.len() != 1 {
@@ -698,6 +713,20 @@ fn call_with_copy(
             let (picked, order) = faces(&mut s, &p["faces"])?;
             let d = p["distance"].as_f64().ok_or_else(|| bad("distance"))?;
             let r = offset::offset_faces(&s.body, &order, &picked, d);
+            in_place(Slot { order: None, ..s }, r)
+        }
+        // A sheet's faces moved together, under the contract SolidCraft's adapter gives them
+        // (`crates/smlib/src/core/offset.rs`): each face on its own, or (#32027) joined across
+        // the sharp edges they share.
+        "offset_sheet" | "offset_sheet_joined" => {
+            let s = copy_for_edit(&first()?)?;
+            let d = p["distance"].as_f64().ok_or_else(|| bad("distance"))?;
+            let closed = solidcore_ops::Contract::Closed;
+            let r = if op == "offset_sheet" {
+                offset::offset_sheet_with(&s.body, d, closed)
+            } else {
+                offset::offset_sheet_joined(&s.body, d, closed)
+            };
             in_place(Slot { order: None, ..s }, r)
         }
         "transform_face" => {
@@ -1267,6 +1296,38 @@ fn within(got: f64, want: f64, tol: &Value) -> bool {
     d <= tol["rel"].as_f64().unwrap_or(DEFAULT_REL) * want.abs()
 }
 
+/// The case's volume interval, `expected.volume_mm3` given as `[lo, hi]`: `None` for a value
+/// (graded by [`within`]) or no volume, an error for anything else, an interval included.
+fn volume_interval(want: &Value) -> Result<Option<(f64, f64)>, String> {
+    let bounds = match want {
+        Value::Null | Value::Number(_) => return Ok(None),
+        Value::Array(bounds) => bounds,
+        _ => return Err(format!("volume_mm3 {want} is no value or volume interval")),
+    };
+    match bounds.as_slice() {
+        [lo, hi] => match (lo.as_f64(), hi.as_f64()) {
+            (Some(lo), Some(hi)) if lo.is_finite() && hi.is_finite() && lo <= hi => {
+                Ok(Some((lo, hi)))
+            }
+            _ => Err(format!(
+                "volume interval {want} needs two finite bounds, the lower first"
+            )),
+        },
+        _ => Err(format!("volume interval {want} needs two bounds")),
+    }
+}
+
+/// `got` against the volume interval `[lo, hi]`: inclusive at both ends and not widened by
+/// the case's tolerance (the corpus README, "Analytic volume expectations"); a volume not
+/// measured is not in it. The difference, if any.
+fn outside_volume_interval(got: Option<f64>, (lo, hi): (f64, f64)) -> Option<String> {
+    match got {
+        Some(g) if lo <= g && g <= hi => None,
+        Some(g) => Some(format!("volume {g} outside [{lo}, {hi}]")),
+        None => Some(format!("volume not measured (interval [{lo}, {hi}])")),
+    }
+}
+
 /// One geometric seam expectation, independent of result entity numbering.
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1676,7 +1737,11 @@ fn run_case_with_records(
             None => diffs.push(format!("volume not measured (rig {v})")),
         }
     }
+    // a closed-form interval holds the volume too, with or without the rig's (#33796)
     let expected = &e["expected"];
+    if let Some(interval) = volume_interval(&expected["volume_mm3"]).map_err(Stop::Fail)? {
+        diffs.extend(outside_volume_interval(got.volume, interval));
+    }
     match (
         expected.get("volume_increase_over"),
         expected.get("volume_increase_upper_mm3"),
@@ -2296,6 +2361,79 @@ fn a_handled_refusal_does_not_hide_a_later_unexpected_refusal() {
     assert!(
         matches!(run_case(Path::new("unused.json"), &e), Err(Stop::Fail(why)) if why.contains("call 1 (make_sphere) refused"))
     );
+}
+
+/// A hand-written case's volume given as an interval `[lo, hi]` (the corpus README, "Analytic
+/// volume expectations") is graded: inclusive at both ends, never widened by the tolerance, and
+/// anything but two ordered finite bounds is malformed (#33796).
+#[test]
+fn a_volume_interval_is_graded_inclusively_and_unwidened() {
+    session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
+    // the unit ball, 4π/3 = 4.18879 mm³
+    let case = |interval: Value| {
+        serde_json::json!({
+            "bodies": {},
+            "calls": [{"op": "make_sphere", "inputs": [],
+                       "params": {"center": [0, 0, 0], "radius": 1}, "outputs": ["b1"]}],
+            "result": [{"made": "b1"}],
+            "expected": {"body_count": 1, "volume_mm3": interval, "tolerance": {"rel": 0.5}}
+        })
+    };
+    let grade = |interval: Value| run_case(Path::new("unused.json"), &case(interval));
+    let ball = Slot {
+        body: Arc::new(make_sphere([0.0; 3], 1.0).unwrap()),
+        order: None,
+    };
+    let v = measure(&[ball], false, None).unwrap().volume.unwrap();
+    assert!((v - 4.0 * std::f64::consts::PI / 3.0).abs() < 1e-6, "{v}");
+
+    // inside, and at either end
+    for (lo, hi) in [(4.18, 4.2), (v, 4.2), (4.18, v), (v, v)] {
+        assert!(
+            grade(serde_json::json!([lo, hi])).is_ok(),
+            "[{lo}, {hi}] holds {v}"
+        );
+    }
+    // outside on either side, however near, although the relative tolerance 0.5 would take it
+    for (lo, hi) in [(4.0, 4.1), (4.3, 4.4), (v + 1e-9, 4.2), (4.18, v - 1e-9)] {
+        assert!(
+            matches!(grade(serde_json::json!([lo, hi])), Err(Stop::Fail(why)) if why.contains("outside")),
+            "[{lo}, {hi}] must not hold {v}"
+        );
+    }
+    // malformed intervals fail the case rather than skip its volume
+    for bad in [
+        serde_json::json!([]),
+        serde_json::json!([4.18]),
+        serde_json::json!([4.18, 4.19, 4.2]),
+        serde_json::json!([4.2, 4.18]),
+        serde_json::json!([4.18, "4.2"]),
+    ] {
+        assert!(
+            matches!(grade(bad.clone()), Err(Stop::Fail(why)) if why.contains("volume interval")),
+            "{bad}"
+        );
+    }
+}
+
+/// A body whose volume could not be measured, or measured as no number, is in no interval.
+#[test]
+fn an_unmeasured_volume_is_outside_every_interval() {
+    let interval = volume_interval(&serde_json::json!([1.0, 2.0]))
+        .unwrap()
+        .unwrap();
+    assert_eq!(outside_volume_interval(Some(1.0), interval), None);
+    assert_eq!(outside_volume_interval(Some(2.0), interval), None);
+    assert!(outside_volume_interval(None, interval).is_some_and(|d| d.contains("not measured")));
+    assert!(
+        outside_volume_interval(Some(f64::NAN), interval).is_some_and(|d| d.contains("outside"))
+    );
+    // a value, or no volume, is no interval: the rig's or the case's value grades it
+    assert_eq!(volume_interval(&serde_json::json!(1.5)), Ok(None));
+    assert_eq!(volume_interval(&Value::Null), Ok(None));
+    assert!(volume_interval(&serde_json::json!("1.5")).is_err());
+    // JSON has no infinity: serde_json writes it as null, no bound
+    assert!(volume_interval(&serde_json::json!([1.0, f64::INFINITY])).is_err());
 }
 
 #[test]
@@ -5591,14 +5729,7 @@ fn report(graded: &[Graded], listed: &BTreeMap<String, Listed>, not_run: usize) 
     s
 }
 
-/// solidcraft#2992 (#17896): the disk joined with its 36 twisted lofted blades passes
-/// solidcore's own check. Where a blade's lofted (free-form) face meets the disk, the edge
-/// keeps the intersector's UV curve on that face, the curve its 3D curve was fitted from.
-/// `MakeFace`'s drop of the edge onto the loft, a second fit, gave nine trims whose radii
-/// of curvature were under the check's bound (Test #13, offsets 2.9e-5 to 9.6e-5 against
-/// tolerances 1.0e-4 to 1.2e-4), and the join was refused.
-#[test]
-fn the_disk_joined_with_its_lofted_blades_passes_the_check() {
+fn join_disk_and_36_lofted_blades() -> Body {
     session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
     let entry = corpus().join("crashes/2992-join-disk-and-36-twisted-loft-blades.json");
     let e: Value = serde_json::from_str(&std::fs::read_to_string(&entry).unwrap()).unwrap();
@@ -5635,9 +5766,156 @@ fn the_disk_joined_with_its_lofted_blades_passes_the_check() {
         })
         .collect();
     assert_eq!(bodies.len(), 37);
-    let joined = union_all(bodies).unwrap();
+    union_all(bodies).unwrap()
+}
+
+/// solidcraft#2992 (#17896): the disk joined with its 36 twisted lofted blades passes
+/// solidcore's own check. Where a blade's lofted (free-form) face meets the disk, the edge
+/// keeps the intersector's UV curve on that face, the curve its 3D curve was fitted from.
+/// `MakeFace`'s drop of the edge onto the loft, a second fit, gave nine trims whose radii
+/// of curvature were under the check's bound (Test #13, offsets 2.9e-5 to 9.6e-5 against
+/// tolerances 1.0e-4 to 1.2e-4), and the join was refused.
+#[test]
+fn the_disk_joined_with_its_lofted_blades_passes_the_check() {
+    let joined = join_disk_and_36_lofted_blades();
     let report = joined.check(solidcore_ops::CheckLevel::All).unwrap();
     assert!(report.is_valid(), "{}", report.text);
+}
+
+/// #32914: the intersector's UV trims on the blades' lofted faces of the #2992 disk-and-blades
+/// join must turn a corner on the loft's `C0` knot lines instead of bending through them within
+/// a single smooth span. Under a length-based radius tolerance (`mapped_size / 10_000`,
+/// independent of parameter range), every UV trim on every lofted face must clear that bound.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's check of its trims, not ops computing geometry
+fn the_disk_joined_with_its_lofted_blades_uv_trims_clear_length_radius_tolerance() {
+    use solidcore::curve::curve::p2::CurvePropertyType;
+    use solidcore::curve::curve::p7::PropertyAnalysisOptions;
+    use solidcore::curve::curve::{Curve as KernelCurve, CurveKind};
+    use solidcore::geom::solution_array::{ObjectKind, SolutionObject};
+    use solidcore::geom::vector2d::Point2;
+    use solidcore::kernel::Kernel;
+    use solidcore::nurbs::b_spline_curve::p2::BoundingBoxRequest;
+    use solidcore::surface::surface::p2::SurfaceKind;
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    struct SelfObj;
+    impl SolutionObject for SelfObj {
+        fn kind(&self) -> ObjectKind {
+            ObjectKind::Curve
+        }
+    }
+
+    let joined = join_disk_and_36_lofted_blades();
+    let k = Kernel::default();
+    let guard = joined.kernel();
+    let mut bad = Vec::new();
+    let mut checked_trims = 0usize;
+
+    for (face_id, face) in guard.faces().iter() {
+        let Some(surface) = face.surface.as_ref() else {
+            continue;
+        };
+        if !matches!(surface.kind(), SurfaceKind::BSpline(_)) {
+            continue;
+        }
+        for lid in solidcore::topology::face::p2::loops(&guard, face_id, false, None).unwrap() {
+            let eus = solidcore::topology::loopuse::loop_edgeuses(&guard, lid).unwrap();
+            for eu in eus {
+                let (Some(trim_curve), _) =
+                    solidcore::topology::edgeuse::p1::uv_trim_curve(&guard, eu).unwrap()
+                else {
+                    continue;
+                };
+                let CurveKind::BSpline(bs) = trim_curve.kind() else {
+                    continue;
+                };
+                if bs.dim != 2 {
+                    continue;
+                }
+                let domain = bs.natural_interval();
+                let mid = bs.evaluate_point(domain.evaluate(0.5)).unwrap();
+                let Ok((_, su, sv)) =
+                    surface.evaluate_1st_derivatives(&k, Point2::new(mid.x, mid.y), true, true)
+                else {
+                    continue;
+                };
+                let (e, f, g) = (su.dot(su), su.dot(sv), sv.dot(sv));
+                let disc = e * g - f * f;
+                if !(e > 0.0 && disc > 0.0) {
+                    continue;
+                }
+                let a = e.sqrt();
+                let b = f / a;
+                let c = disc.sqrt() / a;
+                let mut mapped = bs.clone();
+                let Some(nurb) = mapped.nurb.as_mut() else {
+                    continue;
+                };
+                for pw in nurb.cpts_mut() {
+                    let (x, y) = (pw.x, pw.y);
+                    pw.x = a * x + b * y;
+                    pw.y = c * y;
+                }
+                let Some(mapped_box) = mapped
+                    .calculate_bounding_box(
+                        &domain,
+                        BoundingBoxRequest {
+                            normal: true,
+                            pseudo: false,
+                            polar: false,
+                        },
+                    )
+                    .unwrap()
+                    .normal
+                else {
+                    continue;
+                };
+                let mapped_size = mapped_box.size().length();
+                let size_t = domain.length();
+                if !(mapped_size > 0.0 && size_t > 0.0) {
+                    continue;
+                }
+                checked_trims += 1;
+                let radius_tol = mapped_size / 10_000.0;
+                let radius_sep = mapped_size / size_t.max(20.0);
+                let curve = KernelCurve::from(mapped);
+                let opts = PropertyAnalysisOptions::<SelfObj>::default();
+                let analysis = curve
+                    .global_property_analysis(
+                        &k,
+                        &domain,
+                        CurvePropertyType::MinimizeRadiusOfCurvature,
+                        radius_sep,
+                        &opts,
+                    )
+                    .unwrap();
+                for sol in analysis.solutions.as_slice() {
+                    let r = sol.start.solution_value;
+                    if r < radius_tol {
+                        let t = sol.start.param(0).unwrap();
+                        let uv = bs.evaluate_point(t).unwrap();
+                        bad.push(format!(
+                            "{face_id:?} {eu:?} t={t:.4}/[{:.2},{:.2}] uv=({:.6},{:.6}) r={r:e} < tol={radius_tol:e} ({:.1}%)",
+                            domain.min(),
+                            domain.max(),
+                            uv.x,
+                            uv.y,
+                            100.0 * r / radius_tol
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    assert!(checked_trims > 0, "expected lofted blade UV trims");
+    assert!(
+        bad.is_empty(),
+        "{} of {checked_trims} lofted blade UV trims fell below length radius tolerance:\n{}",
+        bad.len(),
+        bad.join("\n")
+    );
 }
 
 /// A bounded cliff and a separate material-adding blend on the same plate build together
@@ -5685,6 +5963,57 @@ fn tangent_cliff_and_a_separate_concave_blend_build_together() {
     assert!(
         (both - alone).abs() <= 1e-9 * before,
         "together {both}, alone {alone}"
+    );
+}
+
+/// A bounded cliff on the same plate still refuses a separate concave chamfer that has no room
+/// on its own (here d = 7.0 on the inset R = 1 cylinder at x = -6 runs past x = -9, y = +/-6,
+/// and across the R = 3 cylinder wall).
+#[test]
+fn tangent_cliff_still_refuses_a_separate_concave_chamfer_without_room() {
+    use solidcore_ops::blend::blend_with;
+    use solidcore_ops::{make_box, make_cylinder, pick, Error};
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let plate = make_box([-9.0, -6.0, -9.0], [12.0, 12.0, 9.0]).unwrap();
+    let tangent = make_cylinder([0.0, 0.0, -1.0], 3.0, 18.0).unwrap();
+    let inset = make_cylinder([-6.0, 0.0, -1.0], 1.0, 18.0).unwrap();
+    let plate = boolean(plate, tangent, BooleanOp::Union).unwrap().unwrap();
+    let body = boolean(plate, inset, BooleanOp::Union).unwrap().unwrap();
+    let inset_point = [-6.0, 1.0, 0.0];
+    let points = [[0.0, 3.0, 0.0], inset_point];
+    let inset_only = body.copy().unwrap();
+    let inset_pick = pick::edges(&inset_only, &[inset_point], 1e-4)
+        .unwrap()
+        .unwrap();
+    let inset_d = 7.0;
+    let err_alone = blend_with(
+        &inset_only,
+        Blend::Chamfer,
+        &inset_pick,
+        &[inset_d],
+        &[],
+        Corners::Filled,
+        BlendOptions::default(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err_alone, Error::NoRoom | Error::TooLarge { .. }),
+        "inset chamfer at d={inset_d} should refuse alone as too large / no room, got {err_alone:?}"
+    );
+    let picks = pick::edges(&body, &points, 1e-4).unwrap().unwrap();
+    let err_both = blend_with(
+        &body,
+        Blend::Chamfer,
+        &picks,
+        &[0.75, inset_d],
+        &[],
+        Corners::Filled,
+        BlendOptions::default(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err_both, Error::NoRoom | Error::TooLarge { .. }),
+        "tangent cliff + oversized inset chamfer should refuse as too large / no room, got {err_both:?}"
     );
 }
 
