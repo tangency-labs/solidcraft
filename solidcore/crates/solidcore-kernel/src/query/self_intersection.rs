@@ -818,7 +818,7 @@ mod tests {
         // Cancellation propagates immediately as Cancelled rather than Ok(None).
         let token = crate::kernel::CancelToken::new();
         token.cancel();
-        k.set_cancel_token(Some(token));
+        k.set_cancel_token(token);
         let err =
             find_non_adjacent_crossing(&k, &mut brep, &SelfIntersectionProbeOptions::default())
                 .unwrap_err();
