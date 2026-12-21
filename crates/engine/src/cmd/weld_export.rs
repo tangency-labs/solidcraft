@@ -28,7 +28,7 @@ const VERSION: u32 = 1;
 const SIZE_COLUMNS: [&str; 13] = ["a", "z", "z1", "z2", "h", "s", "d", "w", "t", "l", "e", "c", "n"];
 /// The sizes given a column after version 1's: the columns of version 1 never move, so each goes
 /// after the last column of the row, in this order.
-const LATER_SIZE_COLUMNS: [&str; 1] = ["h2"];
+const LATER_SIZE_COLUMNS: [&str; 2] = ["h2", "o"];
 
 /// The NDT methods with a CSV column, in column order. The list is the export's own, not
 /// `solidcraft_doc::weld::NDT_METHODS`: the columns of version 1 never move, so a method added to
