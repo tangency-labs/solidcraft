@@ -249,7 +249,7 @@ impl SessionObjects<'_> {
                 (ivl.min(), r.curve.evaluate_point(k, ivl.min())?),
                 (ivl.max(), r.curve.evaluate_point(k, ivl.max())?),
             ];
-            let mut touches = Vec::with_capacity(at.len());
+            let mut touches = Vec::new();
             for t in at {
                 touches.push((t, r.curve.evaluate_point(k, t)?));
             }
