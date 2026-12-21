@@ -3776,8 +3776,17 @@ impl CircularCrossSectionFsg {
                 v2 = p2 - cent;
             }
 
-            // when railCurve samplePoints are close together - make a degenerate cross section curve
-            if p1.distance(p2) < approx_tol_3d {
+            // when railCurve samplePoints are close together - make a degenerate cross section curve.
+            // Not upstream (T-7758): exact arcs are skinned with the rails, which must meet each
+            // section's ends to `MODEL_TOL`; a point section at the first rail's point misses the
+            // second rail by the rails' gap. Where that gap is more than `MODEL_TOL` (a round
+            // fading out at a tangent end, its first steps a few hundredths of a micron to a few
+            // microns wide) the section is the arc, however short; only approximated arcs, which
+            // the skinning does not hold to the rails so, take a point there.
+            let gap = p1.distance(p2);
+            if gap < approx_tol_3d
+                && (gap <= crate::nurbs::math::MODEL_TOL || self.approximate_arcs)
+            {
                 if kkk == 0 {
                     // Create Degenerate Point curve for each dT value on Rail1
                     let arc = BSplineCurve::create_point_curve(p1)?; /* parameterized from 0 to 1 */
