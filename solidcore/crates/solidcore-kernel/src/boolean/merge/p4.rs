@@ -1551,6 +1551,11 @@ fn classify_edge_faces(
              uses lie outside a face",
         )?;
         let source_marked = source_marks.is_marked(source_k, Entity::Face(source_face), mark);
+        if source_marked
+            && (operation != BooleanOperation::Difference || state.intersection_loop_closed)
+        {
+            continue;
+        }
         // Not upstream (#18235): a strip of a wall crossing a parallel wall of the other
         // operand by a hair past the contact tolerance meets it at this edge at an angle
         // of about the strip's width over the radius, and the radial sector, stepped off the
@@ -1640,6 +1645,11 @@ fn classify_edge_faces(
             ))?
         };
         let Some(sector) = sector else {
+            // A missing sector alone does not prove that a union or a closed cut
+            // is invalid. Only an open difference needs this early cut refusal.
+            if operation != BooleanOperation::Difference || state.intersection_loop_closed {
+                continue;
+            }
             // No radial sector can classify this contact. Keep the named screw-wall
             // refusal here, after the strip classification, rather than refusing
             // contacts whose non-coincident sectors build a valid cut.
