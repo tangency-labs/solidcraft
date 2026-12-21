@@ -671,5 +671,6 @@ fn a_failed_spline_fit_keeps_its_cause() {
     let mut s = Session::default();
     s.run_script(&script).unwrap();
     let errors: Vec<String> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(!errors.is_empty(), "the fixture is refused");
     assert!(errors.iter().all(|e| e.starts_with("boundary surface: the fit of") && !e.contains("status")), "{errors:?}");
 }

@@ -1,0 +1,1 @@
+make: intersect_two_planes compares absolute plane separation so separated antiparallel planes are not treated as coincident (#33607)
