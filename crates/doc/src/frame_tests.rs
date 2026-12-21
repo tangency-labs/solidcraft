@@ -2637,8 +2637,10 @@ fn a_member_running_through_takes_the_across_grain_spacings() {
     assert!(has(&m16, Ok, "member b1 (bolt rules): side distance 50 mm ≥ 3 d = 48 mm"), "{m16:?}");
 }
 
-/// A bolt's hole through timber, d + 1 (10.4.3, ?), is an Info whatever it is: never passed or
-/// failed. Reach 400 leaves the braces room for a hole past the 112 mm end clearance.
+/// A bolt's hole through timber, d + 1 (10.4.3, ?), is an Info when wider than the bolt: never
+/// passed or failed. One no wider than the bolt makes a bore it can't pass: a rule break, which
+/// Enforce refuses (Paul, 2026-12-21). Reach 400 leaves the braces room for a hole past the 112 mm
+/// end clearance.
 #[test]
 fn timber_bolt_hole_is_info_only() {
     use crate::joint_plate::Level;
@@ -2657,6 +2659,14 @@ fn timber_bolt_hole_is_info_only() {
         let [c] = holes.as_slice() else { panic!("one hole line: {checks:?}") };
         assert_eq!((c.level, c.text.as_str(), c.confidence), (Level::Info, text, Some(crate::joint_rules::Confidence::Unconfirmed)));
         assert!(!checks.iter().any(|c| c.text.starts_with("pilot")), "{checks:?}");
+    }
+    for hole in ["16", "10"] {
+        let extra = timber_set("M16", "steel", [50.0, 80.0, 64.0, 112.0], serde_json::json!({"hole_diameter": hole, "reach": "400"}));
+        let (doc, model, id) = timber_k_joint(None, &TIMBER, extra);
+        assert!(!error_of(&model, id).is_empty(), "{hole}: refused under Enforce");
+        let text = format!("hole {hole} mm is no wider than M16 (d 16 mm): the bolt can't pass; make it 17 mm");
+        let checks = plate_checks(&doc, &model, id);
+        assert!(checks.iter().any(|c| c.level == crate::joint_plate::Level::Error && c.text == text), "{hole}: {checks:?}");
     }
 }
 

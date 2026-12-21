@@ -1018,7 +1018,10 @@ impl Snapshot {
                 if steel.iter().chain(&other).any(|l| l.is_some()) || self.edge_min_cut.is_some() || self.pitch_max_weathering.is_some() {
                     return Err("the Timber rule set stores no steel limits".into());
                 }
-                let spacing = |s: &TimberSpacing| [s.a1.value, s.a2.value, s.end_loaded.value, s.end_unloaded.value, s.side.value];
+                let spacing = |s: &TimberSpacing| {
+                    let [small, large] = &s.side_through;
+                    [s.a1.value, s.a2.value, s.end_loaded.value, s.end_unloaded.value, s.side.value, s.a2_through.value, small.value, large.value]
+                };
                 let factors = [
                     t.nail_max_d.value,
                     t.bolt_end_floor.value,
@@ -1037,6 +1040,10 @@ impl Snapshot {
                 }
                 if t.screws.iter().any(|s| self.bolts.iter().any(|b| b.name == s.name)) {
                     return Err("the Timber rule set's stored screws and bolts must be named apart".into());
+                }
+                // A fastener passes its hole: each stored hole is wider than its d.
+                if let Some(b) = t.screws.iter().chain(&self.bolts).find(|b| b.hole.value <= b.d) {
+                    return Err(format!("the Timber rule set's stored hole for {} must be wider than its {} mm", b.name, b.d));
                 }
                 Ok(())
             }
@@ -2011,14 +2018,21 @@ mod tests {
     }
 
     /// A stored snapshot is held to its set: a steel set missing a limit or carrying Timber's
-    /// block, Timber carrying a steel limit, missing its block, or with a factor that isn't
-    /// positive or a pilot of 1 d or more, is refused naming the set.
+    /// block, Timber carrying a steel limit, missing its block, with a factor that isn't positive,
+    /// a pilot of 1 d or more, or a screw's or bolt's hole no wider than its d, is refused naming
+    /// the set.
     #[test]
     fn stored_snapshots_fit_their_set() {
         let t = timber();
         let block = t.timber.clone();
         let e = eurocode();
-        let bad: [(Snapshot, &str); 7] = [
+        // A screw or bolt row whose hole is no wider than its d (CodeRabbit 4917972012).
+        let narrow =
+            |rows: &[BoltRow]| rows.iter().map(|b| BoltRow { hole: Limit { value: b.d, ..b.hole.clone() }, ..b.clone() }).collect::<Vec<_>>();
+        let narrow_screws = block.clone().map(|b| Timber { screws: narrow(&b.screws), ..b });
+        let bad: [(Snapshot, &str); 9] = [
+            (Snapshot { timber: narrow_screws, ..t.clone() }, "the Timber rule set's stored hole for 4 mm must be wider than its 4 mm"),
+            (Snapshot { bolts: narrow(&t.bolts), ..t.clone() }, "the Timber rule set's stored hole for M12 must be wider than its 12 mm"),
             (Snapshot { pitch_min: None, ..eurocode() }, "the Eurocode rule set's stored limits are incomplete"),
             (Snapshot { timber: block.clone(), ..aisc() }, "the AISC rule set stores no timber limits"),
             (Snapshot { timber: None, ..t.clone() }, "the Timber rule set's stored limits are missing"),

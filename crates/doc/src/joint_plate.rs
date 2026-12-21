@@ -1533,6 +1533,11 @@ fn rule_checks(kind: &FeatureKind, laid: &[Laid], settings: &recipe::Settings, w
                 let pilot = t.pilot.value * b.d;
                 out.push(Check::rule(Level::Ok, format!("pilot {} mm = {} d for {bolt}", mm(pilot), mm(t.pilot.value)), &t.pilot));
             }
+            // A hole no wider than the bolt makes a bore it can't pass (Paul, 2026-12-21).
+            Some(_) if h.d0 <= b.d + 1e-9 => {
+                let text = format!("hole {} mm is no wider than {bolt} (d {} mm): the bolt can't pass; make it {} mm", mm(h.d0), mm(b.d), mm(hole));
+                out.push(Check::rule(broken, text, l));
+            }
             // Ruling 8: d + 1 (10.4.3) has no public source, so it is never passed or failed.
             Some(_) => {
                 let text = format!("hole {} mm, {bolt}: d + 1 mm = {} mm ({}, unconfirmed: check by hand)", mm(h.d0), mm(hole), l.clause);
