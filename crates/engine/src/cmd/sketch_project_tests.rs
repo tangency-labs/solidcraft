@@ -3183,6 +3183,17 @@ fn project_to_surface_along_the_face_normal_and_from_a_3d_curve() {
     for p in wire_points(&s, &link) {
         assert!((p.len() - 10.0).abs() < tol && p.z > 5.0, "{p:?}");
     }
+
+    // Along "the curve's own sketch": a 3D curve is drawn in no plane, so that is refused, not
+    // taken as the 3D sketch's resting XY.
+    let error = s
+        .execute(
+            "sketch.project_to_surface",
+            &json!({"curves": [{"sketch": rail, "curve": spline}], "face": [0, 0, 10], "body": "Sp", "direction": "curve"}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("no sketch plane to project along"), "{error}");
 }
 
 /// Project to Surface along the face's normal keeps to the face itself, not its whole surface:

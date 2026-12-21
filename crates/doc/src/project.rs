@@ -1233,6 +1233,12 @@ fn resolve_uncached(
             // none, square to the face.
             let along = match direction {
                 SurfaceDirection::Sketch => Some(plane.normal()),
+                // A 3D curve is drawn in no plane: there is no normal of its own to go along.
+                SurfaceDirection::Curve if in_space => {
+                    return Err(DocError::Invalid(format!(
+                        "3D curve {curve} has no sketch plane to project along; use direction sketch or face_normal"
+                    )));
+                }
                 SurfaceDirection::Curve => Some(ss.plane.normal()),
                 SurfaceDirection::FaceNormal => None,
             };
@@ -1674,7 +1680,11 @@ fn dropped_wires(
 /// (in a hole, past the face's edge) is left out. A piece with some parts on the face and some off
 /// it, or an end off it, crosses the face's edge, which the drop does not cut at: it is refused
 /// rather than kept running off the face or across a hole. An edge whose crossings the kernel
-/// does not give (an intersection curve it cannot meet with this one) cuts nothing.
+/// does not give (an intersection curve it cannot meet with this one) leaves the piece
+/// unchecked there, so the piece is refused as one running off the face: a crossing the kernel
+/// cannot find is never taken for none. (A pole is a vertex loop, not an edge, and a seam is a
+/// circle or spline the kernel always crosses, so a sphere's or cylinder's own edges cut as any
+/// other.)
 fn on_face(
     target: &crate::ModelBody,
     face: u32,
@@ -1698,9 +1708,13 @@ fn on_face(
         let (lo, hi) = (interval[0].min(interval[1]), interval[0].max(interval[1]));
         let mut cuts = vec![lo, hi];
         for edge in &boundary {
-            if let Ok(hits) = solidcraft_kernel::curves::crossings(&curve, edge, None, tolerance) {
-                cuts.extend(hits.iter().map(|hit| hit.a).filter(|t| *t > lo && *t < hi));
-            }
+            let hits = solidcraft_kernel::curves::crossings(&curve, edge, None, tolerance).map_err(|e| {
+                DocError::Invalid(format!(
+                    "the curve dropped along the face's normal can't be checked against an edge of the face ({}), so it may run off the face's edge; project it along a direction, or pick a face it lies over",
+                    e.0
+                ))
+            })?;
+            cuts.extend(hits.iter().map(|hit| hit.a).filter(|t| *t > lo && *t < hi));
         }
         cuts.sort_by(f64::total_cmp);
         let apart = 1e-12 * (hi - lo).max(1.0);

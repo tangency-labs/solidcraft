@@ -434,8 +434,9 @@ pub struct ProjectToSurfaceParams {
     #[serde(default)]
     pub body: Option<String>,
     /// Which normal the curves are projected along: `sketch` (default), the active sketch's;
-    /// `curve`, that of the sketch each curve is drawn in; `face_normal`, the face's own, each
-    /// point going to its nearest point on the face's surface.
+    /// `curve`, that of the sketch each curve is drawn in (refused for a 3D curve, which is drawn
+    /// in no plane); `face_normal`, the face's own, each point going to its nearest point on the
+    /// face's surface.
     #[serde(default, deserialize_with = "some", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "SurfaceDirectionParam")]
     pub direction: Option<SurfaceDirectionParam>,
