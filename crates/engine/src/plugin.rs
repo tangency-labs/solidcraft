@@ -1446,7 +1446,9 @@ impl PluginHost for SolidCraftHost {
             "drawing.sheet.add" => self.drawing_steps.push(step(s.open_drawing.map(crate::doc::ids::encode), text(reply.get("sheet")))),
             "drawing.close" => self.drawing_steps.push(step(text(reply.get("closed")), None)),
             "plugin.run" => {
-                if let Some(inner) = reply.get("drawing_steps").cloned().and_then(|v| serde_json::from_value::<Vec<_>>(v).ok()) {
+                if let Some(inner) =
+                    reply.get("drawing_steps").cloned().and_then(|v| serde_json::from_value::<Vec<crate::schema::plugin::PluginDrawingStep>>(v).ok())
+                {
                     self.drawing_steps.extend(inner);
                 }
             }

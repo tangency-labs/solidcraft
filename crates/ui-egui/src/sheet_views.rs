@@ -250,24 +250,28 @@ fn show_sheet(app: &mut SolveApp, drawing: u64, sheet: u64) {
 pub(crate) fn plugin_steps(app: &mut SolveApp, reply: &serde_json::Value) {
     let Some(steps) = reply.get("drawing_steps").and_then(serde_json::Value::as_array) else { return };
     let id = |step: &serde_json::Value, key: &str| step.get(key).and_then(serde_json::Value::as_str).and_then(ids::decode);
-    let command = |step: &serde_json::Value| step.get("command").and_then(serde_json::Value::as_str).unwrap_or_default().to_owned();
     for (k, step) in steps.iter().enumerate() {
-        let command = command(step);
+        let command = command_of(step);
         let Some(drawing) = id(step, "drawing") else { continue };
         if command == "drawing.close" {
             close_views(app, drawing);
             continue;
         }
-        if matches!(command.as_str(), "drawing.open" | "drawing.create") {
+        if matches!(command, "drawing.open" | "drawing.create") {
             app.drawing_workspace.return_to = None;
         }
-        let closed_later = steps[k + 1..].iter().any(|later| command(later) == "drawing.close" && id(later, "drawing") == Some(drawing));
+        let closed_later = steps[k + 1..].iter().any(|later| command_of(later) == "drawing.close" && id(later, "drawing") == Some(drawing));
         let Some(sheet) = id(step, "sheet") else { continue };
         let kept = app.session.doc.drawing(drawing).is_some_and(|d| d.sheets.iter().any(|s| s.id == sheet));
         if kept && !closed_later {
             show_sheet(app, drawing, sheet);
         }
     }
+}
+
+/// The command of a step of [`plugin_steps`]; empty when it names none.
+fn command_of(step: &serde_json::Value) -> &str {
+    step.get("command").and_then(serde_json::Value::as_str).unwrap_or_default()
 }
 
 pub(crate) fn menu_entries(app: &SolveApp) -> Vec<(String, String)> {
