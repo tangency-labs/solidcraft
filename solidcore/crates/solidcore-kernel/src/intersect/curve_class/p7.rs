@@ -1402,7 +1402,11 @@ impl<O: ClassObject> CurveClassification<O> {
                 // where a tool's end face cut a face that the tool's corner grazed within the
                 // tolerance, the run along one corner edge was labelled as on the other corner
                 // edge beyond their common vertex, its edge definition found no vertex on that
-                // edge at its start, and the cut was left open there.
+                // edge at its start, and the cut was left open there. As for a seam (#3339)
+                // the run must also lie inside the other face (its mate's middle on a face):
+                // a run along an edge of each operand is two edges a hair less than tangent,
+                // which touch at one point (docs/booleans.md §6), and the heuristic still
+                // shortens it towards that point.
                 if !rtn
                     && tgt_end.point_class() == PointClassType::Vertex
                     && near_vertex
@@ -1411,6 +1415,7 @@ impl<O: ClassObject> CurveClassification<O> {
                         || cm_len < total_cc_len / 10.0
                         || cm_len < EFF_ZERO_SQRT)
                     && (on_surface
+                        || mate_mid.point_class() != PointClassType::Face
                         || !SeamProofs::proved_near(
                             proofs.as_deref_mut(),
                             k,
