@@ -18,8 +18,8 @@
 //! band, which the blend executives settle and the prisms do not. Two edges on one line between
 //! faces in the same two planes, at one size, carry one prism and are planned
 //! (tangency-labs/solidcraft#12316). One connected piece can cover several picked spans.
-//! A bore or a rib can also connect the piece to an unpicked span. Keep the extension
-//! on a side only if that span remains sharp ([`RunOut::preserves_stops`]).
+//! A bore or a rib can also connect the piece to unpicked spans. Keep the extension
+//! on a side only if all of them remain sharp ([`RunLimits::preserves_stops`]).
 //!
 //! [`plan_past_swallowed_edges`] plans a convex chain whose mitred bands swallow a short edge of
 //! it, the prisms cut together from the part as it was ([`RunOut::cut_together`]): the mitre of
@@ -140,8 +140,10 @@ pub struct RunOut {
     pub from: f64,
     /// End of the full prism along x × y from the origin, past the part.
     pub to: f64,
-    /// Each end of the picked group and the first span to keep sharp beyond it.
+    /// Each end of the picked group and the range to keep sharp beyond it.
     stops: [Option<Stop>; 2],
+    /// For a round past a strip, the lines of the two edges it replaces.
+    strip_stops: Option<[LineStops; 2]>,
     /// Whether a preceding pick can carry the same section through to this edge.
     pub shared: bool,
     /// A point within the section at the edge's middle, halfway from the edge to the blend's
@@ -342,15 +344,20 @@ pub fn plan_past_narrow_ends(
 /// neighbours' bands meet each other across it, which the corners of a chain do not build. As
 /// with any mitre, the blend is still what the prisms take off together: the part less the pieces
 /// of every edge's prism, found in the part as it was. That is decided here from the lines alone,
-/// before anything is built, in the frame of the shared face's plane.
+/// before anything is built, in the frame of the shared face's plane. Likewise two parallel
+/// edges of a flat strip whose bands into it together reach past its width
+/// ([`swallowed_strips`]): the strip is swallowed and the two blends meet each other in a crease
+/// along it, what their prisms take off together; neither band need end on the strip. Two rounds
+/// of one radius on such a strip and nothing else roll off it onto the faces beyond instead, one
+/// round of their corner ([`onto_faces_beyond`]).
 ///
 /// A plan is made only where that construction is the Mitre's: every edge is straight between
 /// flat faces and convex, with only convex edges at its ends ([`straight_wedge`]); its band lies on
-/// its own two faces ([`band_on_its_faces`]); no vertex has all its edges picked (a corner the
+/// its own two faces but a swallowed strip ([`band_on_its_faces`]); no vertex has all its edges picked (a corner the
 /// blend closes with a ball or a setback, not a mitre), and no face either (a polygon the bands
 /// can take whole, which the executives size); and two edges whose lines come within
 /// their sections' reaches of each other are joined through picked edges meeting at vertices
-/// (one chain), unless they carry one prism ([`one_prism`]).
+/// (one chain) or share a swallowed strip, unless they carry one prism ([`one_prism`]).
 ///
 /// # Errors
 /// The kernel's errors from the wedges, the topology walks and the bounding box.
@@ -361,7 +368,7 @@ pub fn plan_past_swallowed_edges(
     kind: RunOutKind,
     each: &[f64],
 ) -> Result<Option<Vec<RunOut>>> {
-    if edges.len() < 3 || edges.len() != each.len() {
+    if edges.len() < 2 || edges.len() != each.len() {
         return Ok(None);
     }
     let size = calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?
@@ -385,11 +392,19 @@ pub fn plan_past_swallowed_edges(
         };
         plans.push(p);
     }
-    if !swallows(&wedges, &plans, tolerance) {
+    let strips = swallowed_strips(&wedges, &plans, tolerance);
+    if !swallows(&wedges, &plans, tolerance) && strips.is_empty() {
         return Ok(None);
     }
-    for (w, p) in wedges.iter().zip(&plans) {
-        if !band_on_its_faces(k, b, w, p.reach, tolerance)? {
+    for (i, (w, p)) in wedges.iter().zip(&plans).enumerate() {
+        // a strip the band shares with a parallel neighbour's is the neighbour's too: the band
+        // need not end on it
+        let skip: Vec<FaceId> = strips
+            .iter()
+            .filter(|&&(a, c, _)| a == i || c == i)
+            .map(|&(_, _, f)| f)
+            .collect();
+        if !band_on_its_faces(k, b, w, p.reach, tolerance, &skip)? {
             return Ok(None);
         }
         for v in w.vertices {
@@ -418,6 +433,7 @@ pub fn plan_past_swallowed_edges(
             if apart <= pa.reach + pc.reach + tolerance
                 && !one_prism([a, c], [da, dc], apart, tolerance)
                 && chain.get(i) != chain.get(j)
+                && !strips.iter().any(|&(x, y, _)| (x, y) == (i, j))
             {
                 return Ok(None);
             }
@@ -437,7 +453,174 @@ pub fn plan_past_swallowed_edges(
         bound_run(k, b, &group, w, p)?;
         p.cut_together = true;
     }
+    // Two rounds of one radius and nothing else roll off the strip onto
+    // the faces beyond it. Their one prism must respect both picked runs.
+    if kind == RunOutKind::Round {
+        if let ([(0, 1, strip)], [a, c], [ra, rc], [pa, pc]) =
+            (strips.as_slice(), wedges.as_slice(), each, plans.as_slice())
+        {
+            if (ra - rc).abs() <= tolerance {
+                if let Some(mut p) = onto_faces_beyond(k, b, [a, c], *strip, *ra, size, tolerance)?
+                {
+                    if !p.limit_to_strip([a, c], [pa, pc]) {
+                        return Ok(None);
+                    }
+                    return Ok(Some(vec![p]));
+                }
+            }
+        }
+    }
     Ok(Some(plans))
+}
+
+/// The corner the faces beyond a strip make ([`beyond_corner`]).
+struct BeyondCorner {
+    /// A point of the line where the two faces' planes meet, square to `a`'s start.
+    corner: Point3,
+    /// How far back from `a` along its face the corner lies.
+    back: f64,
+    /// How far back from `c` along its face the corner lies.
+    ahead: f64,
+    /// Each edge's other face.
+    faces: [FaceId; 2],
+    /// The direction into each of those faces from its edge.
+    into: [Vec3; 2],
+    /// Their outward normals.
+    normals: [Vec3; 2],
+    /// The strip's outward normal.
+    strip_normal: Vec3,
+}
+
+/// The convex corner the faces beyond `strip` (each of `a`'s and `c`'s other face) make past it:
+/// their planes meet behind both edges, each face against the other's outward normal. `None`
+/// where they make none (faces parallel, as a box end's sides, or turning away), where the
+/// blends of the strip's edges are the executives' (a full round, or refused past it).
+fn beyond_corner(
+    [a, c]: [&StraightWedge; 2],
+    strip: FaceId,
+    tolerance: f64,
+) -> Option<BeyondCorner> {
+    // each edge's other face, the direction into it from the edge and its outward normal, and
+    // the strip's outward normal
+    let beyond = |w: &StraightWedge| -> Option<(FaceId, Vec3, Vec3, Vec3)> {
+        let s = w.faces.iter().position(|&f| f == strip)?;
+        let o = 1 - s;
+        Some((
+            *w.faces.get(o)?,
+            *w.into.get(o)?,
+            *w.normals.get(o)?,
+            *w.normals.get(s)?,
+        ))
+    };
+    let ((fa, ia, na, ns), (fc, ic, nc, _)) = (beyond(a)?, beyond(c)?);
+    // the corner: back from `a` along its face, on the other face's plane
+    let den = ia.dot(nc);
+    if !(den.abs() > 1e-9 && den.is_finite()) {
+        return None;
+    }
+    let back = (a.start - c.start).dot(nc) / den;
+    let corner = a.start - ia * back;
+    let ahead = (c.start - corner).dot(ic);
+    if ia.dot(nc) >= 0.0 || ic.dot(na) >= 0.0 || back <= tolerance || ahead <= tolerance {
+        return None;
+    }
+    Some(BeyondCorner {
+        corner,
+        back,
+        ahead,
+        faces: [fa, fc],
+        into: [ia, ic],
+        normals: [na, nc],
+        strip_normal: ns,
+    })
+}
+
+/// The round of radius `r` a ball rolling off the flat `strip` between the parallel convex edges
+/// `a` and `c` makes on the faces beyond it (each edge's other face): the round of the line
+/// where those faces' planes meet, as if the strip were not there. `None` where those faces do
+/// not meet in a convex corner past the strip, the round's contact lines do not lie on them
+/// past the strip's edges ([`holds_contact_line`]), or its ball would reach the strip (the strip
+/// is not wholly within what the round takes off).
+#[allow(clippy::too_many_arguments)]
+fn onto_faces_beyond(
+    k: &Kernel,
+    b: &mut Brep,
+    [a, c]: [&StraightWedge; 2],
+    strip: FaceId,
+    r: f64,
+    size: f64,
+    tolerance: f64,
+) -> Result<Option<RunOut>> {
+    let Some(BeyondCorner {
+        corner,
+        back,
+        ahead,
+        faces: [fa, fc],
+        into: [ia, ic],
+        normals: [na, nc],
+        strip_normal: ns,
+    }) = beyond_corner([a, c], strip, tolerance)
+    else {
+        return Ok(None);
+    };
+    let length = (a.end - a.start).length();
+    let virtual_wedge = StraightWedge {
+        edge: a.edge,
+        start: corner,
+        end: corner + a.along * length,
+        along: a.along,
+        into: [ia, ic],
+        normals: [na, nc],
+        faces: [fa, fc],
+        vertices: a.vertices,
+        concave: false,
+    };
+    let Some(mut p) = one(&virtual_wedge, RunOutKind::Round, r, size, tolerance) else {
+        return Ok(None);
+    };
+    let t = p.reach;
+    if t < back + tolerance || t < ahead + tolerance {
+        return Ok(None);
+    }
+    let inset = t.min(length * 0.5);
+    for (face, into) in [(fa, ia), (fc, ic)] {
+        if !holds_contact_line(
+            k,
+            b,
+            &virtual_wedge,
+            face,
+            into,
+            [inset, length - inset],
+            t,
+            tolerance,
+        )? {
+            return Ok(None);
+        }
+    }
+    // the ball clear of the strip: its centre at least r behind the strip's plane
+    let RunOutSection::Round { centre, .. } = p.section else {
+        return Ok(None);
+    };
+    let centre3 = p.origin + p.x * centre[0] + p.y * centre[1];
+    if (centre3 - a.start).dot(ns) > -(r - tolerance) {
+        return Ok(None);
+    }
+    // a point within what the round takes off: on the bisector at the edge's middle, halfway
+    // from the strip to the round's face
+    let mid = corner + a.along * (length * 0.5);
+    let Some((_, bisector)) = (ia + ic).length_and_unit() else {
+        return Ok(None);
+    };
+    let towards = bisector.dot(ns);
+    if !(towards.abs() > 1e-9 && towards.is_finite()) {
+        return Ok(None);
+    }
+    let to_strip = (a.start - mid).dot(ns) / towards;
+    let to_face = (p.face_point - mid).dot(bisector);
+    p.inside = mid + bisector * (0.5 * (to_strip + to_face));
+    // The corner itself can continue as a straight edge beyond the strip.
+    bound_run(k, b, &[virtual_wedge], &virtual_wedge, &mut p)?;
+    Ok(Some(p))
 }
 
 /// Whether the band of one of `wedges` (planned as `plans`) is swallowed by its neighbours'
@@ -470,6 +653,40 @@ fn swallows(wedges: &[StraightWedge], plans: &[RunOut], tolerance: f64) -> bool 
         }
     }
     false
+}
+
+/// The flat faces two of `wedges` (planned as `plans`) share whose bands on it overlap
+/// ([`plan_past_swallowed_edges`]): the two edges parallel, the face a strip between them as wide
+/// as their lines lie apart, and the bands' reaches into it together more than that by more than
+/// `tolerance`. Each such strip, with the two wedges' indices (the lower first).
+fn swallowed_strips(
+    wedges: &[StraightWedge],
+    plans: &[RunOut],
+    tolerance: f64,
+) -> Vec<(usize, usize, FaceId)> {
+    let mut strips = Vec::new();
+    for (i, (a, pa)) in wedges.iter().zip(plans).enumerate() {
+        for (j, (c, pc)) in wedges.iter().zip(plans).enumerate().skip(i + 1) {
+            if a.along.cross(c.along).length() > ONE_PRISM_ANGLE {
+                continue;
+            }
+            for &face in &a.faces {
+                if !c.faces.contains(&face) {
+                    continue;
+                }
+                let apart = line_distance(a.start, a.along, c.start, c.along);
+                // only where the faces beyond make a corner past the strip: past a full round
+                // between parallel faces the blends are the executives' to refuse
+                if apart > tolerance
+                    && pa.reach + pc.reach > apart + tolerance
+                    && beyond_corner([a, c], face, tolerance).is_some()
+                {
+                    strips.push((i, j, face));
+                }
+            }
+        }
+    }
+    strips
 }
 
 /// Where along the line through `p` along unit `u` it crosses the line through `q` along `v`,
@@ -983,9 +1200,41 @@ fn plan_ending(
     Ok(Some(plans))
 }
 
-/// Where to end the prism if its connected piece removes the next straight edge.
+/// Where to end the prism if its connected piece reaches any edge in the range.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Stop {
+    end: f64,
+    range: [f64; 2],
+}
+
+/// Keep the obstacle's own line for the check after cutting. Only the
+/// limits of the prism (`Stop::end`) are measured along the run-out's axis.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct LineStops {
+    origin: Point3,
+    along: Vec3,
+    stops: [Option<Stop>; 2],
+}
+
+/// The spans from the original part which this cut must leave intact.
+/// Build them for one cut at a time with [`RunOut::limits`].
+#[derive(Debug)]
+pub struct RunLimits {
+    from: f64,
+    to: f64,
+    tolerance: f64,
+    lines: Vec<ProtectedLine>,
+}
+
+#[derive(Debug)]
+struct ProtectedLine {
+    origin: Point3,
+    along: Vec3,
+    stops: [Vec<Obstacle>; 2],
+}
+
+#[derive(Debug)]
+struct Obstacle {
     probe: Point3,
     end: f64,
     keep: [f64; 2],
@@ -1043,30 +1292,26 @@ fn bound_run(
     let length = (w.end - w.start).length();
     let mut before = p.from;
     let mut after = p.to;
-    for e in b.edge_list().to_vec() {
+    let along = p.x.cross(p.y);
+    for &e in b.edge_list() {
         if wedges.iter().any(|q| q.edge == e) {
             continue;
         }
-        let Some([a, z]) = line_span(Span::Obstacle, k, b, e, w.start, w.along, p.tolerance)?
-        else {
+        let Some([a, z]) = line_span(Span::Obstacle, k, b, e, w.start, along, p.tolerance)? else {
             continue;
-        };
-        let Some(probe) = edge_midpoint(k, b, e)? else {
-            continue;
-        };
-        let stop = |end| {
-            Some(Stop {
-                probe,
-                end,
-                keep: [a, z],
-            })
         };
         if z <= p.tolerance && z > before {
             before = z;
-            p.stops[0] = stop(0.);
+            p.stops[0] = Some(Stop {
+                end: 0.,
+                range: [p.from, z],
+            });
         } else if a >= length - p.tolerance && a < after {
             after = a;
-            p.stops[1] = stop(length);
+            p.stops[1] = Some(Stop {
+                end: length,
+                range: [a, p.to],
+            });
         }
     }
     let mut earlier = true;
@@ -1075,7 +1320,7 @@ fn bound_run(
             earlier = false;
             continue;
         }
-        let Some([a, z]) = line_span(Span::Certified, k, b, q.edge, w.start, w.along, p.tolerance)?
+        let Some([a, z]) = line_span(Span::Certified, k, b, q.edge, w.start, along, p.tolerance)?
         else {
             continue;
         };
@@ -1094,10 +1339,51 @@ fn bound_run(
 }
 
 impl RunOut {
+    fn line_stops(&self) -> LineStops {
+        LineStops {
+            origin: self.origin,
+            along: self.x.cross(self.y),
+            stops: self.stops,
+        }
+    }
+
+    fn protected_lines(&self) -> impl Iterator<Item = LineStops> + '_ {
+        std::iter::once(self.line_stops())
+            .chain(self.strip_stops.iter().flatten().copied())
+            .filter(|line| line.stops.iter().any(Option::is_some))
+    }
+
+    /// The two picks on a strip need not run in the same direction. Put
+    /// their limits in the frame of the corner's prism. Where stopping
+    /// at one pick would leave part of the other sharp, one prism cannot
+    /// carry both.
+    fn limit_to_strip(&mut self, edges: [&StraightWedge; 2], runs: [&Self; 2]) -> bool {
+        let along = self.x.cross(self.y);
+        let at = |p: Point3| (p - self.origin).dot(along);
+        self.strip_stops = Some(runs.map(|run| {
+            let mut line = run.line_stops();
+            for stop in line.stops.iter_mut().flatten() {
+                stop.end = at(line.origin) + line.along.dot(along) * stop.end;
+            }
+            if line.along.dot(along) < 0. {
+                line.stops.reverse();
+            }
+            line
+        }));
+        self.protected_lines().all(|line| {
+            let [before, after] = line.stops;
+            edges.iter().all(|w| {
+                let (a, z) = (at(w.start), at(w.end));
+                before.is_none_or(|stop| stop.end <= a.min(z) + self.tolerance)
+                    && after.is_none_or(|stop| stop.end >= a.max(z) - self.tolerance)
+            })
+        })
+    }
+
     /// Whether a straight edge could be lost to this run.
     #[must_use]
     pub fn has_stops(&self) -> bool {
-        self.stops.iter().any(Option::is_some)
+        self.protected_lines().next().is_some()
     }
 
     /// The section's interior point carried to the plane at `end` along the
@@ -1109,7 +1395,72 @@ impl RunOut {
         self.inside + along * (end - mid)
     }
 
-    /// Limit a side only when the picked component reaches the span
+    /// The nearest unpicked edges bound the group of picks sharing the cut.
+    /// They may belong to loose pieces. Find *every* span beyond the group
+    /// on the same part `b` that was used to plan it. A pick past an unpicked
+    /// edge has a cut of its own.
+    ///
+    /// # Errors
+    /// Errors reading the edges or a missing span on the supplied part.
+    pub fn limits(&self, k: &Kernel, b: &Brep) -> Result<RunLimits> {
+        let mut lines = Vec::new();
+        for line in self.protected_lines() {
+            let mut stops = [Vec::new(), Vec::new()];
+            for &e in b.edge_list() {
+                let Some([a, z]) = line_span(
+                    Span::Obstacle,
+                    k,
+                    b,
+                    e,
+                    line.origin,
+                    line.along,
+                    self.tolerance,
+                )?
+                else {
+                    continue;
+                };
+                for (spans, stop) in stops.iter_mut().zip(line.stops) {
+                    let Some(Stop { end, range: [u, v] }) = stop else {
+                        continue;
+                    };
+                    if a >= u && z <= v {
+                        if let Some(probe) = edge_midpoint(k, b, e)? {
+                            spans.push(Obstacle {
+                                probe,
+                                end,
+                                keep: [a, z],
+                            });
+                        }
+                    }
+                }
+            }
+            if stops
+                .iter()
+                .zip(line.stops)
+                .any(|(s, stop)| stop.is_some() && s.is_empty())
+            {
+                return Err(SolidError::invalid_input(
+                    "run_out",
+                    "missing protected span",
+                ));
+            }
+            lines.push(ProtectedLine {
+                origin: line.origin,
+                along: line.along,
+                stops,
+            });
+        }
+        Ok(RunLimits {
+            from: self.from,
+            to: self.to,
+            tolerance: self.tolerance,
+            lines,
+        })
+    }
+}
+
+impl RunLimits {
+    /// Limit a side only when the picked component reaches a span
     /// beyond it. An opening may have split the material in two.
     ///
     /// # Errors
@@ -1118,15 +1469,23 @@ impl RunOut {
         &self,
         mut reaches: impl FnMut(Point3) -> std::result::Result<bool, E>,
     ) -> std::result::Result<[f64; 2], E> {
-        let mut ends = [self.from, self.to];
-        for (limit, stop) in ends.iter_mut().zip(self.stops) {
-            if let Some(stop) = stop {
+        let (mut from, mut to) = (self.from, self.to);
+        for line in &self.lines {
+            let [before, after] = &line.stops;
+            for stop in before {
                 if reaches(stop.probe)? {
-                    *limit = stop.end;
+                    from = from.max(stop.end);
+                    break;
+                }
+            }
+            for stop in after {
+                if reaches(stop.probe)? {
+                    to = to.min(stop.end);
+                    break;
                 }
             }
         }
-        Ok(ends)
+        Ok([from, to])
     }
 
     /// Keep each protected span as it was immediately before this cut.
@@ -1136,9 +1495,19 @@ impl RunOut {
     /// # Errors
     /// The kernel's errors reading the two bodies.
     pub fn preserves_stops(&self, k: &Kernel, original: &Brep, b: &Brep) -> Result<bool> {
-        let along = self.x.cross(self.y);
+        for line in &self.lines {
+            if !line.preserved(k, original, b, self.tolerance)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+impl ProtectedLine {
+    fn preserved(&self, k: &Kernel, original: &Brep, b: &Brep, tolerance: f64) -> Result<bool> {
         let span =
-            |need, body: &Brep, e| line_span(need, k, body, e, self.origin, along, self.tolerance);
+            |need, body: &Brep, e| line_span(need, k, body, e, self.origin, self.along, tolerance);
         let mut spans = Vec::new();
         for &e in b.edge_list() {
             if let Some(extent) = span(Span::Certified, b, e)? {
@@ -1173,9 +1542,9 @@ impl RunOut {
                 let Some(curve) = edge::curve(original, e)? else {
                     return Ok(false);
                 };
-                if straight_along(curve, self.origin, along, self.tolerance)? {
+                if straight_along(curve, self.origin, self.along, tolerance)? {
                     // Keep even a piece lying wholly in an end's tolerance zone.
-                    let (lo, hi) = (a.max(u + self.tolerance), z.min(v - self.tolerance));
+                    let (lo, hi) = (a.max(u + tolerance), z.min(v - tolerance));
                     let kept = if lo < hi {
                         covered(lo, hi)
                     } else {
@@ -1304,6 +1673,7 @@ fn one(w: &StraightWedge, kind: RunOutKind, d: f64, size: f64, tolerance: f64) -
         from: -past,
         to: length + past,
         stops: [None, None],
+        strip_stops: None,
         shared: false,
         inside: mid + bisector * (face_at / 2.0),
         face_point: mid + bisector * face_at,
@@ -1335,7 +1705,7 @@ fn fits(
     narrow_counts: bool,
 ) -> Result<bool> {
     Ok(ends_curved(k, b, w, reach, tolerance, narrow_counts)?
-        && band_on_its_faces(k, b, w, reach, tolerance)?)
+        && band_on_its_faces(k, b, w, reach, tolerance, &[])?)
 }
 
 /// [`fits`]' first test: a face at one of `w`'s ends that is not one of its two faces is curved,
@@ -1378,6 +1748,7 @@ fn band_on_its_faces(
     w: &StraightWedge,
     reach: f64,
     tolerance: f64,
+    skip: &[FaceId],
 ) -> Result<bool> {
     // an edge another edge goes on from tangentially (the section of an earlier round running
     // out along a face of it) is not one a narrow round or cove cuts across: the prism would
@@ -1397,6 +1768,9 @@ fn band_on_its_faces(
     let length = (w.end - w.start).length();
     let inset = reach.min(length * 0.5);
     for (&face, &into) in w.faces.iter().zip(&w.into) {
+        if skip.contains(&face) {
+            continue;
+        }
         if !holds_contact_line(
             k,
             b,

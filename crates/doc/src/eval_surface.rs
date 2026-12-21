@@ -658,13 +658,11 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let ss = sketch_in_feature_frame(doc, super::require_sketch(doc, st, sketch.0, "sketch")?, f.component)?;
             // Two curves are the two sides of a bridge. Three or four run round a loop: the Coons
             // patch of the loop, which lies in the sketch's plane with them, so every order holds.
+            // A crown raises its middle as Patch's crown raises a fitted patch's, on the same edges
+            // and flat along them, so every order still holds (#34060).
             let body = if curves.len() >= 3 {
-                if *crown != 0.0 {
-                    return Err(DocError::Invalid(
-                        "not supported yet: crown on a patch through three or four curves (it is the flat patch of its sides)".into(),
-                    ));
-                }
-                loop_patch(&ss, curves)?
+                let flat = loop_patch(&ss, curves)?;
+                if *crown == 0.0 { flat } else { kernel::crown_loop_sheet(&flat, *crown)? }
             } else {
                 let boundaries = boundary_frames(&ss, curves, orders, *samples)?;
                 kernel::boundary_patch(&boundaries, *crown, *samples)?
@@ -2638,12 +2636,14 @@ fn middle_only(n: &kernel::ExtendNote, d: f64) -> Option<String> {
 
 /// What Surface Extend says about an extension that could not be checked for running back
 /// through the face it extends ([`kernel::ExtendNote::SelfCrossingUnchecked`], #34464): it is
-/// built as asked, and the user is told it was not checked. Nothing for another note.
+/// built as asked, and the user is told it was not checked, in their terms: the kernel's reason
+/// (an SMLib check's text) is for the log, not the warning. Nothing for another note.
 fn self_crossing_unchecked(n: &kernel::ExtendNote) -> Option<String> {
     match n {
-        kernel::ExtendNote::SelfCrossingUnchecked { why } => Some(format!(
-            "the extension could not be checked for running back through the face it extends ({why}), so it is built unchecked: look it over"
-        )),
+        kernel::ExtendNote::SelfCrossingUnchecked { why } => {
+            log::debug!("Surface Extend: self-crossing check not made: {why}");
+            Some("the extension could not be checked for running back through the face it extends, so it is built unchecked: look it over".into())
+        }
         _ => None,
     }
 }
@@ -2653,15 +2653,13 @@ mod tests {
     use super::*;
 
     /// #34464: an extension the self-crossing check could not be made on is built and said,
-    /// with the kernel's reason, after a warning already said; the other note is not taken for it.
+    /// without the kernel's reason, after a warning already said; the other note is not taken for it.
     #[test]
     fn an_extension_not_checked_against_its_own_face_says_so() {
         let n = kernel::ExtendNote::SelfCrossingUnchecked { why: "a classification found 0 nearest points".into() };
         assert_eq!(
             self_crossing_unchecked(&n).as_deref(),
-            Some(
-                "the extension could not be checked for running back through the face it extends (a classification found 0 nearest points), so it is built unchecked: look it over"
-            )
+            Some("the extension could not be checked for running back through the face it extends, so it is built unchecked: look it over")
         );
         assert_eq!(middle_only(&n, 20.0), None);
         let other = kernel::ExtendNote::MiddleOnly { at: Vec3::new(0.0, 0.0, 0.0), uniform_up_to: None, why: String::new() };

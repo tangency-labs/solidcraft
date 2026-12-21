@@ -2058,6 +2058,156 @@ fn a_round_wider_than_a_low_step_keeps_its_foot_or_rolls_past_it_onto_the_floor(
     }
 }
 
+/// The section a round (or with `chamfer`, a chamfer) of size `r` on both edges of a 45 degree
+/// strip takes off, the strip cut `c` back along both sides of the corner of a top (y = 20) and
+/// a front (x = 0), the bands into the strip together wider than it.
+///
+/// - The round's ball rolls off the strip onto the top and the front: it is the round of their
+///   corner, as if the strip were not there, `(1 - pi/4) r^2` off the square corner, less the
+///   strip's triangle `c^2 / 2` already gone. Its ball, centre `(r, 20 - r)`, stays clear of the
+///   strip (`(2 r - c) / sqrt 2 >= r` for `r >= c / (2 - sqrt 2)`, which is where the bands meet).
+/// - The chamfers meet each other in a crease, what their two prisms take off together: the
+///   polygon of the part's outline from the first chamfer's contact on the top `(c + r, 20)` to
+///   the strip's edges and on down the front to the second's `(0, 20 - c - r)`, and back along
+///   the second chamfer to where the chamfers' lines cross and along the first, its area by the
+///   shoelace formula. Each chamfer's other contact lies `r` along the strip from its edge.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn strip_blends_taken(c: f64, r: f64, chamfer: bool) -> f64 {
+    if !chamfer {
+        return (1.0 - std::f64::consts::FRAC_PI_4) * r * r - 0.5 * c * c;
+    }
+    let line = |p: (f64, f64), q: (f64, f64)| p.0 * q.1 - q.0 * p.1;
+    let (e1, e2) = ((c, 20.0), (0.0, 20.0 - c));
+    let s = std::f64::consts::FRAC_1_SQRT_2 * r;
+    let (t1, u1) = ((c + r, 20.0), (c - s, 20.0 - s));
+    let (t2, u2) = ((0.0, 20.0 - c - r), (s, 20.0 - c + s));
+    // the chamfers' lines t1-u1 and t2-u2 crossing
+    let (dx1, dy1, dx2, dy2) = (u1.0 - t1.0, u1.1 - t1.1, u2.0 - t2.0, u2.1 - t2.1);
+    let den = dx1 * dy2 - dy1 * dx2;
+    let t = ((t2.0 - t1.0) * dy2 - (t2.1 - t1.1) * dx2) / den;
+    let x = (t1.0 + dx1 * t, t1.1 + dy1 * t);
+    let ring = [t1, e1, e2, t2, x];
+    let twice: f64 = (0..5).map(|i| line(ring[i], ring[(i + 1) % 5])).sum();
+    0.5 * twice.abs()
+}
+
+/// Both edges of a narrow strip blended wider than it is (a 20 cube's corner cut `c` at 45
+/// degrees, both the strip's edges rounded or chamfered `r`): the two bands together cover the
+/// strip, and it is swallowed. Refused before: the chamfers as their bands overlap (naming
+/// `c / sqrt 2`), the rounds failing to sew. The rounds' ball rolls off the strip onto the top
+/// and the front, one round of their corner: the strip and its two edges go and the round and
+/// its two rails come, the strip's ends on the end faces becoming the round's (7 faces, 15
+/// edges, 10 vertices, as before). The chamfers meet each other in a crease: the strip goes and
+/// the two chamfers come (8 faces); the strip's two edges go and each chamfer's edge on its other
+/// face and the crease come, and each end face gets the two chamfers' ends for the strip's one
+/// (18 edges); the strip's 4 vertices go and the 6 ends of those three edges come (12
+/// vertices). The volume taken is [`strip_blends_taken`] along the 20.
+#[test]
+fn both_edges_of_a_strip_blended_wider_than_it_swallow_it() {
+    all_fixes();
+    for (c, r) in [(0.2, 1.0), (0.5, 2.0)] {
+        for (kind, counts) in [(Blend::Round, [7, 15, 10]), (Blend::Chamfer, [8, 18, 12])] {
+            let b = prism(
+                &[
+                    (0.0, 0.0),
+                    (20.0, 0.0),
+                    (20.0, 20.0),
+                    (c, 20.0),
+                    (0.0, 20.0 - c),
+                ],
+                20.0,
+            );
+            let before = b.volume(1e-12).unwrap();
+            let edges = [
+                edge_at(&b, [c, 20.0, 10.0]),
+                edge_at(&b, [0.0, 20.0 - c, 10.0]),
+            ];
+            let label = format!("{kind:?} {r} on a strip cut {c}");
+            blend(&b, kind, &edges, &[r, r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{label}: {report}");
+            assert_eq!(b.counts().unwrap(), counts, "{label}");
+            let want = before - 20.0 * strip_blends_taken(c, r, kind == Blend::Chamfer);
+            let got = b.volume(1e-12).unwrap();
+            assert!(
+                (got - want).abs() < 1e-9 * want,
+                "{label}: volume {got} vs {want}"
+            );
+        }
+    }
+}
+
+/// Both vertical edges of a box's 15 wide end rounded 10 (SolidCraft #4782, the rig's
+/// `4782-fillet-two-end-verticals-past-a-full-round`): their bands into the end overlap (twice
+/// 10 is more than 15), but the faces beyond it, the box's sides, are parallel, so no corner lies past the end
+/// for a ball to roll onto and nothing is swallowed. Past the full round (7.5, half the width)
+/// the rounds are the executives' to refuse, as on main, naming the full round's radius, which
+/// builds.
+#[test]
+fn both_edges_of_a_box_end_past_its_full_round_are_still_refused() {
+    all_fixes();
+    let b = make_box([0.0, 0.0, 0.0], [80.0, 15.0, 20.0]).unwrap();
+    let edges = [
+        edge_at(&b, [80.0, 0.0, 10.0]),
+        edge_at(&b, [80.0, 15.0, 10.0]),
+    ];
+    let refused = blend(
+        &b,
+        Blend::Round,
+        &edges,
+        &[10.0, 10.0],
+        &[],
+        Corners::Filled,
+    );
+    let Err(Error::TooLarge { size, .. }) = refused else {
+        panic!("{refused:?}");
+    };
+    assert!(size > 7.4 && size <= 7.5, "{size}");
+    blend(
+        &b,
+        Blend::Round,
+        &edges,
+        &[size, size],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+}
+
+/// brep-bench `fillet/round-swallowing-a-tiny-face`: a 10 x 10 x 5 block whose x = 10, y = 10
+/// upright edge is broken by a 45 degree flat 0.0001 back along each side, the flat's two edges
+/// rounded 1 together. The flat is swallowed and the ball rolls onto the block's sides: one
+/// quarter cylinder about (9, 9), as on the block whose edge is not broken. Volume
+/// `5 (100 - (1 - pi/4))` = 498.9269908169872 (the flat's triangle, 5e-9 x 5, is within what the
+/// round takes off); the block's 7 faces less the flat plus the round (7), 15 edges, 10 vertices.
+#[test]
+fn a_round_of_a_tiny_flat_s_edges_swallows_it() {
+    all_fixes();
+    let b = prism(
+        &[
+            (0.0, 0.0),
+            (10.0, 0.0),
+            (10.0, 9.9999),
+            (9.9999, 10.0),
+            (0.0, 10.0),
+        ],
+        5.0,
+    );
+    let edges = [
+        edge_at(&b, [10.0, 9.9999, 2.5]),
+        edge_at(&b, [9.9999, 10.0, 2.5]),
+    ];
+    blend(&b, Blend::Round, &edges, &[1.0, 1.0], &[], Corners::Filled).unwrap();
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report}");
+    assert_eq!(b.counts().unwrap(), [7, 15, 10]);
+    let want = 5.0 * (100.0 - (1.0 - std::f64::consts::FRAC_PI_4));
+    let got = b.volume(1e-12).unwrap();
+    assert!((got - want).abs() < 1e-9 * want, "volume {got} vs {want}");
+}
+
 /// A short diagonal is swallowed by its two neighbours. The first band's
 /// prism passes under the bore. The far span stays sharp or gets its own
 /// smaller radius, including when a neighbouring cut has trimmed its end.
@@ -2143,7 +2293,7 @@ fn a_low_step_split_by_a_notch_keeps_the_unselected_span() {
     };
     all_fixes();
     for overflow in [EdgeOverflow::KeepEdges, EdgeOverflow::RollPast] {
-        for pick in [5., 15.] {
+        for (pick, island) in [(5., false), (15., false), (5., true), (15., true)] {
             let step = prism(
                 &[
                     (0., 0.),
@@ -2157,8 +2307,17 @@ fn a_low_step_split_by_a_notch_keeps_the_unselected_span() {
             );
             let notch = make_box([9.75, 10.25, 8.], [1., 1., 4.]).unwrap();
             let b = boolean(step, notch, Subtract).unwrap().unwrap();
+            // A loose piece in the notch has the nearest unpicked edge,
+            // but only the farther one belongs to the picked component.
+            let b = if island {
+                let piece = make_box([9.9, 10.4, 9.], [0.1, 0.1, 2.]).unwrap();
+                boolean::union_all_with(vec![b, piece], Contract::Proved).unwrap()
+            } else {
+                b
+            };
             let edge = edge_at(&b, [10., 10.5, pick]);
             let at = |z| b.classify_point([9.95, 10.45, z]).unwrap();
+            let before = b.volume(1e-12).unwrap();
             assert_eq!([at(5.), at(15.)], [Inside; 2]);
             let options = BlendOptions {
                 edge_overflow: overflow,
@@ -2178,8 +2337,89 @@ fn a_low_step_split_by_a_notch_keeps_the_unselected_span() {
             assert_eq!(
                 [at(pick), at(20. - pick)],
                 [Outside, Inside],
-                "pick {pick} {overflow:?}"
+                "pick {pick} {overflow:?} island {island}"
+            );
+            assert_eq!(at(10.), if island { Inside } else { Outside });
+            let want = 8. * step_round_taken(2., 0.5, overflow == EdgeOverflow::KeepEdges);
+            let got = before - b.volume(1e-12).unwrap();
+            assert!(
+                (got - want).abs() < 1e-9 * want,
+                "pick {pick} {overflow:?} island {island} removed {got} vs {want}"
             );
         }
+    }
+}
+
+/// The same strip as `both_edges_of_a_strip_blended_wider_than_it_swallow_it`,
+/// with shallow notches across both edges. The strip stays connected by
+/// the material between the notches.
+fn split_strip() -> Body {
+    use solidcore_ops::{boolean::boolean, BooleanOp::Subtract};
+    let block = prism(
+        &[(0., 0.), (20., 0.), (20., 20.), (0.2, 20.), (0., 19.8)],
+        20.,
+    );
+    let top = make_box([0.16, 19.91, 8.], [0.3, 0.2, 4.]).unwrap();
+    let side = make_box([-0.08, 19.70, 8.], [0.16, 0.2, 4.]).unwrap();
+    let b = boolean(block, top, Subtract).unwrap().unwrap();
+    boolean(b, side, Subtract).unwrap().unwrap()
+}
+
+/// The ball rolls on the two outer faces. The one cut it makes must still
+/// stop at the notches, whichever end or edge is picked first. The removed
+/// volume is exactly eight times the section of the round beyond the strip.
+#[test]
+fn a_round_swallowing_a_split_strip_stops_at_the_picked_spans() {
+    use solidcore_ops::PointClass::{Inside, Outside};
+    all_fixes();
+    for (pick, islands) in [(5., false), (15., false), (5., true), (15., true)] {
+        for reverse in [false, true] {
+            let b = split_strip();
+            // Both nearest edges can be on loose pieces, even when the
+            // two limits must be measured along opposite directions.
+            let b = if islands {
+                let top = make_box([0.2, 19.98, 9.], [0.02, 0.02, 2.]).unwrap();
+                let side = make_box([0., 19.78, 9.], [0.02, 0.02, 2.]).unwrap();
+                boolean::union_all_with(vec![b, top, side], Contract::Proved).unwrap()
+            } else {
+                b
+            };
+            let before = b.volume(1e-12).unwrap();
+            let mut edges = [edge_at(&b, [0.2, 20., pick]), edge_at(&b, [0., 19.8, pick])];
+            if reverse {
+                edges.reverse();
+            }
+            let at = |z| b.classify_point([0.2, 19.8, z]).unwrap();
+            assert_eq!([at(5.), at(15.)], [Inside; 2]);
+            blend(&b, Blend::Round, &edges, &[1., 1.], &[], Corners::Filled).unwrap();
+            assert!(b.check(CheckLevel::All).unwrap().is_valid());
+            let label = format!("pick {pick} islands {islands} reversed {reverse}");
+            assert_eq!([at(pick), at(20. - pick)], [Outside, Inside], "{label}");
+            let want = 8. * strip_blends_taken(0.2, 1., false);
+            let got = before - b.volume(1e-12).unwrap();
+            assert!(
+                (got - want).abs() < 1e-9 * want,
+                "{label} removed {got} vs {want}"
+            );
+        }
+    }
+}
+
+/// A single cut spanning opposite picks would also take both unpicked
+/// spans. The strip planner must leave those edges to the executives.
+#[test]
+fn a_strip_with_opposite_spans_picked_has_no_single_prism() {
+    use solidcore::blend::run_out::{plan_past_swallowed_edges, RunOutKind};
+    all_fixes();
+    let b = split_strip();
+    let (k, mut shape) = kernel_copy(&b);
+    let mut edges = [[0.2, 20., 5.], [0., 19.8, 15.]].map(|at| shape.edge_list()[edge_at(&b, at)]);
+    for _ in 0..2 {
+        assert!(
+            plan_past_swallowed_edges(&k, &mut shape, &edges, RunOutKind::Round, &[1., 1.])
+                .unwrap()
+                .is_none()
+        );
+        edges.reverse();
     }
 }

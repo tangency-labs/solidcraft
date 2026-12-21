@@ -943,6 +943,28 @@ fn a_library_material_flattens_by_its_closed_form_bend_allowance() {
     }
 }
 
+/// A library pick whose radius is under the material's published minimum says so in the design's length unit: 6061-T6 at
+/// 16 ga is 0.0508 in (1.29032 mm) thick with a minimum of twice that, which an inch design says in inches and a
+/// millimetre design in millimetres.
+#[test]
+fn the_note_about_a_radius_under_the_minimum_names_its_lengths_in_the_designs_unit() {
+    let note = |units: &str| {
+        let mut s = Session::default();
+        s.doc_mut().units = units.into();
+        let made =
+            run(&mut s, "sheet.manage_rules", json!({"name": "AL", "material": "Aluminium 6061-T6", "gauge": "16", "bend_radius": "Thickness"}));
+        made["notes"].to_string()
+    };
+    let mm = note("mm");
+    assert!(mm.contains("the bend radius 1.290 mm is under Aluminium 6061-T6's published minimum of 2.581 mm at 1.290 mm thick"), "{mm}");
+    let inch = note("in");
+    assert!(
+        inch.contains("the bend radius 0.0508 in is under Aluminium 6061-T6's published minimum of 0.1016 in at 0.0508 in thick")
+            && !inch.contains(" mm"),
+        "{inch}"
+    );
+}
+
 #[test]
 fn library_rules_keep_the_values_given_beside_them_and_refuse_what_the_library_lacks() {
     let mut s = Session::default();
@@ -1099,6 +1121,44 @@ fn a_bend_value_that_is_no_number_is_refused_naming_it() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     // Blank, as a dialog's empty field: the default 90° and the rule's radius.
     run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 1.2]], "height": 20, "angle": "", "radius": " "}));
+}
+
+/// A rule value given as no number or expression (a number past 1e9, `true`, a list) is refused
+/// naming it, never left out. Before, `thickness: 1e12` made a rule of the default thickness and
+/// `bend_radius: true` kept the rule's old radius, both reported as done. Each refusal leaves the
+/// design as it was; left out or blank, the value is still kept.
+#[test]
+fn a_rule_value_that_is_no_number_is_refused_naming_it() {
+    let mut s = Session::default();
+    let rule = json!({"name": "R", "thickness": 3, "k_factor": 0.3, "bend_radius": 2, "active": true});
+    let before = s.doc.to_json();
+    let mut wrong = Vec::new();
+    for key in ["thickness", "k_factor", "bend_radius", "gap", "relief_width", "relief_depth", "corner_relief", "hem_gap"] {
+        for (given, want) in [
+            (json!(1e12), format!("`{key}` must be a number between -1e9 and 1e9")),
+            (json!(true), format!("`{key}` must be a number or an expression")),
+            (json!([]), format!("`{key}` must be a number or an expression")),
+        ] {
+            let mut q = rule.clone();
+            q[key] = given.clone();
+            match s.execute("sheet.manage_rules", &q) {
+                Ok(_) => wrong.push(format!("new rule {key}={given}: accepted")),
+                Err(e) if !e.to_string().contains(&want) => wrong.push(format!("new rule {key}={given}: {e}")),
+                Err(_) => {}
+            }
+            assert_eq!(s.doc.to_json(), before, "{key}={given}");
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // On a rule that exists, the same: the old value is no answer.
+    run(&mut s, "sheet.manage_rules", rule);
+    let kept = s.doc.to_json();
+    let e = s.execute("sheet.manage_rules", &json!({"name": "R", "bend_radius": true})).unwrap_err().to_string();
+    assert!(e.contains("`bend_radius` must be a number or an expression"), "{e}");
+    assert_eq!(s.doc.to_json(), kept);
+    // Blank, as a dialog's empty field, keeps the value.
+    run(&mut s, "sheet.manage_rules", json!({"name": "R", "bend_radius": " ", "k_factor": ""}));
+    assert_eq!(s.doc.to_json(), kept);
 }
 
 /// #9623: `Thickness` in a rule's expressions is the rule's thickness, also when the design has a
@@ -2590,6 +2650,9 @@ fn an_older_designs_fold_gets_its_side_once_as_it_opens_and_keeps_it() {
     }
 }
 
+/// The last design format before folds kept their side (`fold-side-as-before`, format 97).
+const BEFORE_FOLD_SIDE: u32 = 96;
+
 /// A fold saved before folds kept their side, with no fixed point, folds the side it folded then
 /// as the design opens (#10606): the larger side of the base itself (x < 60 here), though a tall
 /// flange on the other side holds more of the sheet, which a fold made now keeps.
@@ -2607,10 +2670,12 @@ fn an_older_designs_fold_keeps_the_side_the_build_that_saved_it_kept() {
     assert_eq!(fold_stays(&s), Some(Right));
     let made = bbox(&mut s);
     let volume_made = volume(&mut s);
-    // The file such a build saved: no side on the fold, and a format before this change's.
+    // The file such a build saved: no side on the fold, and a format before this change's (the
+    // last without `fold-side-as-before`, which 0.69.0 folded into format 97).
     let mut file: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
     strip_stays(&mut file);
-    file["format_pending"].as_array_mut().unwrap().retain(|n| n != "fold-side-as-before");
+    file["format"] = json!(solidcraft_doc::format::format_string(BEFORE_FOLD_SIDE));
+    file.as_object_mut().unwrap().remove("format_pending");
     let older = solidcraft_doc::Document::from_json(&file.to_string()).unwrap();
     assert!(as_before(&older));
     let mut s = Session::new(older);
@@ -4528,7 +4593,7 @@ fn bend_notes_are_added_once_per_bend_and_read_their_text_from_the_bend() {
     // 1 mm (the bend radius) from the axis, which runs along x.
     let mut s = shop_bend(90.0, None);
     let added = run(&mut s, "sheet.bend_notes.add", json!({}));
-    let id = added["notes"][0].as_u64().expect("a note");
+    let id = solidcraft_doc::ids::ObjectId::from_json(&added["notes"][0]).expect("a note");
     assert_eq!(added["notes"].as_array().map(Vec::len), Some(1), "{added}");
     assert_eq!(run(&mut s, "sheet.bend_notes.add", json!({}))["notes"], json!([]));
     let list = run(&mut s, "bend_note.list", json!({}));
