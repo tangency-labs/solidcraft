@@ -62,12 +62,21 @@ fn no_new_failure(before: &[u32], after: &[u32]) -> bool {
 /// refusal that is not of the size, which the blend's session passes on the same way: a
 /// surface not certified in the work its certificate is allowed
 /// ([`Error::BlendNotCertified`]: the budget decides it, not the geometry, and a smaller
-/// radius is not its remedy), or something the kernel does not build yet.
+/// radius is not its remedy), or something the kernel does not build yet. So is a turn's
+/// failure the kernel states ([`Error::BlendFailed`]) with a class of its own that a smaller
+/// size is not the way out of: it keeps its class, status and statement, as the session
+/// keeps them. A failure the kernel gives no reason for (class `Failed`) and one a size that
+/// builds is the way out of are the corner's.
 fn stands(e: &Error) -> bool {
     stops(e)
         || matches!(
             e,
             Error::BlendNotCertified { .. } | Error::Unsupported(_) | Error::Unported(_)
+        )
+        || matches!(
+            e,
+            Error::BlendFailed { class, .. }
+                if *class != solidcore::error::ErrorKind::Failed && !class.sized()
         )
 }
 
@@ -541,6 +550,41 @@ mod tests {
             Error::ChangedMeanwhile,
         ] {
             assert_eq!(refusal(&corner(), Some(e.clone())), e);
+        }
+    }
+
+    /// A turn's failure the kernel states keeps its class, status and statement where a
+    /// smaller size is not the way out of it; one the kernel gives no reason for, and one a
+    /// size that builds is the way out of, are the corner's: too large, its corner not built.
+    #[test]
+    fn a_turn_s_stated_failure_keeps_its_class_unless_a_size_is_its_way_out() {
+        use solidcore::error::ErrorKind;
+        let failed = |class: ErrorKind| Error::BlendFailed {
+            class,
+            status: 1001,
+            phrase: "a turn's round did not build".to_owned(),
+        };
+        for class in [
+            ErrorKind::Unsupported,
+            ErrorKind::NotConverged,
+            ErrorKind::RailLeavesFace,
+        ] {
+            assert!(!class.sized(), "{class:?}");
+            let e = failed(class);
+            assert_eq!(refusal(&corner(), Some(e.clone())), e);
+        }
+        let want = Error::TooLarge {
+            size: 1.249,
+            kind: FitKind::Radius,
+            at: Some([15.0, 20.0, 31.0]),
+            face: None,
+            why: Some(RoomReason::CornerNotBuilt),
+            builds: false,
+            below: None,
+        };
+        assert!(ErrorKind::BallDoesNotFit.sized());
+        for class in [ErrorKind::Failed, ErrorKind::BallDoesNotFit] {
+            assert_eq!(refusal(&corner(), Some(failed(class))), want);
         }
     }
 
