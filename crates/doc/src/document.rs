@@ -4521,19 +4521,23 @@ pub enum FeatureKind {
         /// the mesh as it is.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         repair: bool,
+        /// Keep the mesh body beside the solid instead of the solid taking its place
+        /// (`format/pending/mesh-replace-source.rs`). Off in designs from before it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        keep_mesh: bool,
     },
-    /// A reduced mesh. The source's own feature is never changed; the reduced body takes the
-    /// source body's place unless `keep_original`.
+    /// A reduced mesh. The source's own feature is never changed.
     MeshReduce {
         body: BodyName,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         triangle_count: Option<usize>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         percentage: Option<f64>,
-        /// Keep the source body beside the reduced copy. Designs from before
-        /// `format/pending/mesh-reduce-replaces-source.rs` have no field and keep it, as they did.
-        #[serde(default = "yes")]
-        keep_original: bool,
+        /// The reduced mesh takes the source body's place and name, the source left in the timeline
+        /// only; otherwise it is a copy beside the source (`format/pending/mesh-replace-source.rs`).
+        /// Off in designs from before it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        replace_source: bool,
     },
     /// Mesh bodies imported from a 3MF or STL file, embedded in the design.
     MeshImport {

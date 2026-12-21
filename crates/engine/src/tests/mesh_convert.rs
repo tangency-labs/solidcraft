@@ -11,7 +11,7 @@ fn reduction_persists_a_separate_mesh_for_conversion_and_undo() {
     let mut s = subdivided_box();
     s.selection = vec![crate::Sel::Body { name: "Mesh".into() }];
     let recomputed_before = s.model.recomputed;
-    let reply = run(&mut s, "mesh.reduce", json!({"percentage": 40, "name": "Reduce", "keep_original": true}));
+    let reply = run(&mut s, "mesh.reduce", json!({"percentage": 40, "name": "Reduce"}));
     assert_eq!(s.model.recomputed - recomputed_before, 1, "only the new reduction should recompute geometry");
     let name = reply["created_bodies"][0].as_str().unwrap().to_owned();
     let original = reply["original_triangles"].as_u64().unwrap();
@@ -40,39 +40,52 @@ fn reduction_persists_a_separate_mesh_for_conversion_and_undo() {
     assert!(!cold.model.state().body(&name).unwrap().body.is_mesh());
 }
 
-/// The reduced mesh takes the source body's place, so the browser lists it alone and Convert Mesh
-/// is never offered the full mesh beside it; the source stays in the timeline. Undo brings the
-/// source body back, and a design saved before `keep_original` keeps both bodies.
+/// Replace source mesh: the reduced mesh takes the source body's place and name, as Repair does,
+/// so the browser lists one body and no name is freed for a later body to pick up the source's
+/// placement. The source stays in the timeline, and undo brings the full mesh back. Without the
+/// option the source stays beside the copy.
 #[test]
-fn reduction_replaces_the_source_body_unless_kept() {
+fn reduction_replaces_the_source_body_when_asked() {
     let mut s = subdivided_box();
     let original = s.model.state().body("Mesh").unwrap().body.triangle_mesh().unwrap().1.len();
-    let reply = run(&mut s, "mesh.reduce", json!({"body": "Mesh", "percentage": 40, "name": "Reduce"}));
-    let name = reply["created_bodies"][0].as_str().unwrap().to_owned();
+    run(&mut s, "mesh.reduce", json!({"body": "Mesh", "percentage": 40, "replace_source": true}));
     let check = |s: &Session| {
         let state = s.model.state();
-        assert!(state.body("Mesh").is_none(), "the source body is left in the timeline only");
-        assert_eq!(state.bodies.len(), 1);
-        assert!(state.body(&name).unwrap().body.triangle_mesh().unwrap().1.len() < original);
+        assert_eq!(state.bodies.len(), 1, "the full mesh is left in the timeline only");
+        assert!(state.body("Mesh").unwrap().body.triangle_mesh().unwrap().1.len() < original);
     };
     check(&s);
-    let saved = s.doc.to_json();
-    check(&Session::new(Document::from_json(&saved).unwrap()));
+    check(&Session::new(Document::from_json(&s.doc.to_json()).unwrap()));
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(s.model.state().body("Mesh").unwrap().body.triangle_mesh().unwrap().1.len(), original);
-    // A design from before the option has no `keep_original`: it keeps the source as it did.
-    let mut old: serde_json::Value = serde_json::from_str(&saved).unwrap();
-    let reduce = old["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Reduce").unwrap();
-    fn strip(v: &mut serde_json::Value) -> bool {
-        match v {
-            serde_json::Value::Object(map) => map.remove("keep_original").is_some() | map.values_mut().fold(false, |found, v| strip(v) | found),
-            _ => false,
-        }
-    }
-    assert!(strip(reduce), "the feature saves keep_original");
-    let legacy = Session::new(Document::from_json(&old.to_string()).unwrap());
-    assert!(legacy.model.state().body("Mesh").is_some());
-    assert!(legacy.model.state().body(&name).is_some());
+    // The default, as before: a copy beside the source, and the feature saves no field.
+    let reply = run(&mut s, "mesh.reduce", json!({"body": "Mesh", "percentage": 40}));
+    let state = s.model.state();
+    assert!(state.body("Mesh").is_some());
+    assert!(state.body(reply["created_bodies"][0].as_str().unwrap()).is_some());
+    assert!(!s.doc.to_json().contains("replace_source"));
+}
+
+/// Convert Mesh replaces the mesh with the solid by default, as before. Unticking Replace source
+/// mesh keeps the mesh and adds the solid beside it as `<mesh> Solid`, also after reopening.
+#[test]
+fn conversion_keeps_the_mesh_when_not_replacing() {
+    let mut s = subdivided_box();
+    run(&mut s, "mesh.convert", json!({"body": "Mesh", "replace_source": false}));
+    let check = |s: &Session| {
+        let state = s.model.state();
+        assert!(state.body("Mesh").unwrap().body.is_mesh());
+        assert!(!state.body("Mesh Solid").unwrap().body.is_mesh());
+        assert_eq!(state.bodies.len(), 2);
+    };
+    check(&s);
+    check(&Session::new(Document::from_json(&s.doc.to_json()).unwrap()));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "mesh.convert", json!({"body": "Mesh"}));
+    let state = s.model.state();
+    assert!(!state.body("Mesh").unwrap().body.is_mesh());
+    assert_eq!(state.bodies.len(), 1);
+    assert!(!s.doc.to_json().contains("keep_mesh"));
 }
 
 #[test]
@@ -109,7 +122,7 @@ fn reduction_reports_actual_count_for_a_noisy_mesh() {
     meshes[0].positions = positions.into();
     s.refresh();
     let before = s.model.state().body("Mesh").unwrap().body.triangle_mesh().unwrap().1.len();
-    let reply = run(&mut s, "mesh.reduce", json!({"body":"Mesh","percentage":50,"keep_original":true}));
+    let reply = run(&mut s, "mesh.reduce", json!({"body":"Mesh","percentage":50}));
     let name = reply["created_bodies"][0].as_str().unwrap();
     let state = s.model.state();
     assert_eq!(state.body("Mesh").unwrap().body.triangle_mesh().unwrap().1.len(), before);
@@ -131,7 +144,7 @@ fn reduction_reports_zero_area_cleanup_without_editing_the_source() {
     triangles.extend([extra, extra + 1, extra + 2]);
     m.triangles = triangles.into();
     s.refresh();
-    let reply = run(&mut s, "mesh.reduce", json!({"body":"Mesh","percentage":40,"keep_original":true}));
+    let reply = run(&mut s, "mesh.reduce", json!({"body":"Mesh","percentage":40}));
     assert!(reply["warning"].as_str().unwrap().contains("removed 1 zero-area triangle"));
     let state = s.model.state();
     let original = state.body("Mesh").unwrap().body.triangle_mesh().unwrap().1.len();
@@ -188,7 +201,7 @@ fn reduction_uses_source_component_and_its_placements() {
     s.refresh();
     let second = s.world_state().unwrap().bodies.iter().find(|b| b.name != definition).unwrap().name.clone();
     let context = (s.active_component, s.active_occurrence_path.clone());
-    let reply = run(&mut s, "mesh.reduce", json!({"body": second, "triangle_count": 1, "keep_original": true}));
+    let reply = run(&mut s, "mesh.reduce", json!({"body": second, "triangle_count": 1}));
     assert_eq!((s.active_component, s.active_occurrence_path.clone()), context);
     let name = reply["created_bodies"][0].as_str().unwrap();
     assert_eq!(s.doc.model_body_component(s.model.state().body(name).unwrap()), owner);
