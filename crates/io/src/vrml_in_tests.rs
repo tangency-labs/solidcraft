@@ -156,4 +156,7 @@ fn a_switch_draws_the_choice_that_which_choice_names() {
     assert_eq!(triangles("whichChoice 0").unwrap(), 12);
     assert_eq!(triangles("whichChoice 1").unwrap(), 1, "the second choice");
     assert!(triangles("whichChoice 2").is_err(), "a choice the switch does not have draws nothing, so no geometry");
+    for huge in ["whichChoice 600000", "whichChoice 1e300"] {
+        assert!(triangles(huge).is_err(), "{huge}: a choice far past the last draws nothing, not the first");
+    }
 }

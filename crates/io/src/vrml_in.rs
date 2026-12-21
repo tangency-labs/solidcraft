@@ -494,7 +494,7 @@ impl Reader {
                 // `whichChoice` names the one child that is drawn, counting from 0 (VRML 97, 6.46). Without
                 // it, or with a negative one, the first is taken, as it was before the field was read.
                 let choice = match node.numbers("whichChoice").and_then(|n| n.first().copied()) {
-                    Some(n) if n >= 0.0 && n.fract() == 0.0 && n < MAX_NODES as f64 => n as usize,
+                    Some(n) if n >= 0.0 && n.fract() == 0.0 => n as usize,
                     _ => 0,
                 };
                 if let Some(child) = node.nodes("choice").into_iter().nth(choice) {
