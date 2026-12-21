@@ -238,7 +238,8 @@ pub struct ExtrudeParams {
     pub to_body_apart: Option<bool>,
     /// True with no `targets`: a Join or Cut takes every body it touches each time the model
     /// rebuilds, hidden or not, without the default a Join from a body's face stores or the
-    /// shown bodies kept as its participants.
+    /// shown bodies kept as its participants. A Cut or Intersect from a profile on the face of a
+    /// body in a component inside the active one still changes only the bodies of that component.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub all_bodies_touched: Option<bool>,
@@ -412,7 +413,9 @@ pub struct RevolveParams {
     #[serde(default)]
     pub target_features: Option<super::types::FeatureRefList>,
     /// True with no `targets`: a Join, Cut or Intersect takes every body it touches each time
-    /// the model rebuilds, hidden or not, without a default of its own: the window's All.
+    /// the model rebuilds, hidden or not, without a default of its own: the window's All. A Cut
+    /// or Intersect from a profile on the face of a body in a component inside the active one
+    /// still changes only the bodies of that component.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub all_bodies_touched: Option<bool>,
@@ -433,8 +436,8 @@ pub struct RevolveParams {
 pub struct FeatureNotice {
     /// The text to show.
     pub message: String,
-    /// How the bodies split off touched the others: `along_edge`, `at_point` or `touching` (along
-    /// a line or at a point their boundaries don't hold).
+    /// How the bodies split off touched the others: `along_edge`, `along_line`, `at_point` or
+    /// `touching` (along a line or at a point their boundaries don't hold).
     pub contact: String,
     /// The command that changes the feature as the notice offers.
     pub action: NoticeAction,
