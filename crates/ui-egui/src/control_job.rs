@@ -216,6 +216,8 @@ const READ_ON_A_COPY: &[&str] = &[
     "inspect.compare",
     // Exact point classification against a body, called again and again for many points.
     "inspect.classify_points",
+    // The same classification, then the closest point on every face, for each point asked.
+    "inspect.distance_to_body",
     // Every hole of every body, and the screws fitted in them.
     "inspect.hole_stacks",
     "inspect.fastener_rationalize",
