@@ -7599,6 +7599,32 @@ fn vertices_shared_by_raised_boundary_edges_hold_the_larger_tolerance() {
     assert!((volume - 525.0).abs() < 0.05, "{volume}");
 }
 
+/// #19756: the note on edges off their faces gives the gap itself, not the tolerance that covers
+/// it with a margin, and where the widest is. An edge's zone, half its tolerance, has to cover its
+/// gap, and the kernel's check takes no edge tolerance of 1000 times the body's or more, so in a
+/// file that states 1e-5 mm no tolerance holds a gap of 0.5 x 1000 x 1e-5 = 0.005 mm. There the
+/// note says what to change in the file. The block's corner at (10, 10, 6) stands the whole gap
+/// off its patch, and the two top edges that meet there run off it by up to that.
+#[test]
+fn the_note_on_edges_off_their_faces_gives_the_gap_and_says_what_to_change() {
+    let relative = "Edge tolerance relative to brep tolerance";
+    let advice = "rebuild the faces there so that they meet, then export it again";
+    for (off, held) in [(7.5e-5, true), (0.02, false)] {
+        let s = one_solid(&block_under_a_patch([0.0, 0.0, off, 0.0], [false; 4], false));
+        let note = s.notes.iter().find(|n| n.contains("edges lie off their faces' surfaces")).unwrap_or_else(|| panic!("{off}: {:?}", s.notes));
+        assert!(note.starts_with("2 edges "), "{note}");
+        let gap: f64 = note.split("(up to ").nth(1).and_then(|t| t.split(" mm").next()).unwrap().parse().unwrap();
+        assert!(gap >= off * 0.999 && gap <= off * 1.01, "the gap of {off} mm, not its tolerance: {note}");
+        assert!(note.contains("(10.000, 10.000, 6.000)"), "the edge at the corner off the patch: {note}");
+        assert_eq!(note.contains(advice), !held, "{note}");
+        assert_eq!(note.contains("; 2 of them by 5e-3 mm or more, too far for a part accurate to 0.00001 mm"), !held, "{note}");
+        // The advice is given where the kernel's check refuses the edges, and only there.
+        let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, false).unwrap();
+        let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap().to_string();
+        assert_eq!(report.contains(relative), !held, "{off}: {report}");
+    }
+}
+
 /// One edge of a [`patch_sheet`]'s loop: the line between two points on the patch, or the curved
 /// edge from (0, 10, 5) to (0, 0, 5) that bulges 2 mm in x: the patch's own curve u = 0.8 t (1 - t),
 /// v = 1 - t, exactly (a cubic).

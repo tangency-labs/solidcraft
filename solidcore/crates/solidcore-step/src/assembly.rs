@@ -425,8 +425,9 @@ pub struct Assembly<'t> {
     /// Sides of spline surfaces that collapsed to within the tolerance of a point, made exact
     /// poles ([`crate::topology::poles_within`]).
     pub(crate) poles_made_exact: usize,
-    /// Edges whose tolerance was raised to the gap their curve has to a face's surface.
-    pub(crate) raised_edges: HashSet<u32>,
+    /// Edges whose tolerance was raised to cover the gap their curve has to a face's surface,
+    /// each with its largest gap (mm).
+    pub(crate) raised_edges: BTreeMap<u32, f64>,
     /// Line edges whose LINE is held by points so far from the edge that a move would round the
     /// line into the edge's tolerance, held from the edge's own start instead ([`anchored_line`]).
     pub(crate) anchored_edges: HashSet<u32>,
@@ -464,7 +465,7 @@ impl<'t> Assembly<'t> {
             splines_closed: 0,
             points_unfolded: 0,
             poles_made_exact: 0,
-            raised_edges: HashSet::new(),
+            raised_edges: BTreeMap::new(),
             anchored_edges: HashSet::new(),
             anchor_lines: false,
         }
@@ -1013,6 +1014,9 @@ impl<'t> Assembly<'t> {
         let Some(x) = self.edges.get_mut(e as usize) else { return Err("edge reference".into()) };
         // A real gap must be covered even when it is smaller than the file's uncertainty.
         x.pcurve_tolerance = x.pcurve_tolerance.max(margin * gap);
+        if let Some(largest) = self.raised_edges.get_mut(&e) {
+            *largest = largest.max(gap);
+        }
         if margin * gap <= x.tolerance {
             return Ok(());
         }
@@ -1021,7 +1025,7 @@ impl<'t> Assembly<'t> {
         }
         x.tolerance = margin * gap;
         let (tolerance, ends) = (x.tolerance, x.vertices);
-        self.raised_edges.insert(e);
+        self.raised_edges.entry(e).or_insert(gap);
         // A vertex's tolerance covers every edge that meets it, as in any tolerant record.
         for v in ends {
             if let Some(vx) = self.vertices.get_mut(v as usize) {
@@ -1029,6 +1033,37 @@ impl<'t> Assembly<'t> {
             }
         }
         Ok(())
+    }
+
+    /// What the body's notes say of the edges off their faces' surfaces: how many, the largest gap
+    /// and where that edge runs. An edge's zone, half its record tolerance, has to cover its gap,
+    /// and the check takes no edge whose tolerance is
+    /// [`LARGE_SMALL_SIZE_RATIO`](solidcore::geom::tol::LARGE_SMALL_SIZE_RATIO) times the body's or
+    /// more (`SmBrep` Test #59). So no tolerance holds a gap of half that ratio times the body's
+    /// tolerance: the faces themselves have to be put right, and the note says so.
+    fn raised_edges_note(&self) -> Option<String> {
+        // The first edge of the largest gap.
+        let (&worst, &most) = self.raised_edges.iter().reduce(|a, b| if b.1 > a.1 { b } else { a })?;
+        let at = |v: u32| self.vertices.get(v as usize).map(|v| v.point.map(|x| format!("{x:.3}")).join(", "));
+        let place = self.edges.get(worst as usize).and_then(|e| {
+            let [a, b] = e.vertices;
+            Some(format!(", the edge from ({}) to ({})", at(a)?, at(b)?))
+        });
+        let mut note = format!(
+            "{} edges lie off their faces' surfaces by more than {} mm (up to {most:.3e} mm{}): their tolerances cover the gaps",
+            self.raised_edges.len(),
+            self.tol,
+            place.unwrap_or_default()
+        );
+        let limit = 0.5 * solidcore::geom::tol::LARGE_SMALL_SIZE_RATIO * self.tol;
+        let past = self.raised_edges.values().filter(|&&gap| gap >= limit).count();
+        if past > 0 {
+            note += &format!(
+                "; {past} of them by {limit:.0e} mm or more, too far for a part accurate to {} mm: in the program that made the file, rebuild the faces there so that they meet, then export it again",
+                self.tol
+            );
+        }
+        Some(note)
     }
 
     /// The edges and vertices of `bound` hold `deviation` (mm): how far, as their producer states
@@ -1100,7 +1135,7 @@ impl<'t> Assembly<'t> {
                 };
                 // The note names edges whose gap is past their tolerance, not ones raised only
                 // so the zone holds a gap the tolerance already covers.
-                let noted = self.raised_edges.contains(&e) || EDGE_GAP_MARGIN * gap > tolerance;
+                let noted = self.raised_edges.contains_key(&e) || EDGE_GAP_MARGIN * gap > tolerance;
                 self.cover_edge(e, gap, margin)?;
                 if !noted {
                     self.raised_edges.remove(&e);
@@ -1378,14 +1413,7 @@ impl<'t> Assembly<'t> {
                 self.sides_in_vertices
             ));
         }
-        if !self.raised_edges.is_empty() {
-            let most = self.raised_edges.iter().filter_map(|&e| self.edges.get(e as usize)).map(|e| e.tolerance).fold(0.0, f64::max);
-            notes.push(format!(
-                "{} edges lie off their faces' surfaces by more than {} mm: their tolerances are the gaps they have (up to {most:.3e} mm)",
-                self.raised_edges.len(),
-                self.tol
-            ));
-        }
+        notes.extend(self.raised_edges_note());
         if self.loops_joined > 0 {
             notes.push(format!(
                 "{} loops that touch another loop of their face at one vertex (a hole that touches its face's edge) made one loop with it",
