@@ -231,43 +231,26 @@ fn a_design_saved_with_a_hole_to_a_point_near_a_face_keeps_its_saved_hole_and_sa
     crate::wait_for_kept_designs();
 }
 
-/// #6307: a design saved before the double mirror kept each hole's depth holds two 12 mm holes
-/// (a hole and its earlier mirror, mirrored across the same plane, drilled each other's bore
-/// again) in its saved model. This build makes them 6 mm. The Mirrors replay a Hole, so their
-/// fingerprints carry `copy_hole_salt` and the old ones no longer match: the design is rebuilt
-/// here, shows the 6 mm holes (72000 - 48 pi), and Undo shows the same.
+/// #6307: `double-mirror-hole-before-6307.sc`, written by the 0.67.1 release CLI (a 60 x 60 x 20
+/// Block, a Ø4 x 6 Hole at (10, 10), the Hole mirrored across YZ, then the Hole and that Mirror
+/// mirrored across YZ again). That release drilled each copy's hole from the floor of the other's
+/// bore: two 12 mm holes, 72000 - 96 pi. This build makes them 6 mm (72000 - 48 pi). Only the salt
+/// in the Mirrors' fingerprints has them evaluated again: the design is shown as saved at first,
+/// the rebuild beside the window says Block came out differently and keeps it as saved, and Undo
+/// shows the rebuilt one.
 #[test]
-fn a_design_saved_with_the_double_mirror_of_a_hole_shows_the_corrected_depth() {
-    let dir = tempfile::tempdir().unwrap();
-    let block = 72000.0;
-    let mut this_build = Session::default();
-    this_build.execute("solid.box", &json!({"corner": [-30, -30, 0], "length": 60, "width": 60, "height": 20})).unwrap();
-    this_build.execute("solid.hole", &json!({"position": [10, 10, 20], "diameter": 4, "depth": 6})).unwrap();
-    this_build.execute("solid.mirror", &json!({"features": ["Hole1"], "plane": "YZ"})).unwrap();
-    this_build.execute("solid.mirror", &json!({"features": ["Hole1", "Mirror1"], "plane": "YZ"})).unwrap();
-    // The older build drilled the two holes 12 mm deep.
-    let mut older = Session::default();
-    older.execute("solid.box", &json!({"corner": [-30, -30, 0], "length": 60, "width": 60, "height": 20})).unwrap();
-    older.execute("solid.hole", &json!({"position": [10, 10, 20], "diameter": 4, "depth": 12})).unwrap();
-    older.execute("solid.hole", &json!({"position": [-10, 10, 20], "diameter": 4, "depth": 12})).unwrap();
-    let (kept, made) = (volumes(&older)[0].1, volumes(&this_build)[0].1);
-    assert!((block - kept - 2.0 * std::f64::consts::PI * 4.0 * 12.0).abs() < 1e-6, "the saved holes are 12 mm: {kept}");
-    assert!((block - made - 2.0 * std::f64::consts::PI * 4.0 * 6.0).abs() < 1e-6, "this build's holes are 6 mm: {made}");
-
-    let mut saved = this_build.model.saved(&this_build.doc).unwrap();
-    saved.bodies = older.model.saved(&older.doc).unwrap().bodies;
-    // The fingerprints the Mirrors had before the salt.
-    let salt = format!("{:016x}", solidcraft_doc::copy_hole_salt());
-    let salt = u64::from_str_radix(&salt, 16).unwrap();
-    for feature in saved.records["features"].as_array_mut().unwrap().iter_mut().rev().take(2) {
-        let now = u64::from_str_radix(feature["fingerprint"].as_str().unwrap(), 16).unwrap();
-        feature["fingerprint"] = json!(format!("{:016x}", now ^ salt));
-    }
-    let path = with_stale_model(dir.path(), "double-mirror.sc", &this_build.doc, &saved);
-
-    let mut opened = Session::default();
+fn a_design_saved_with_the_double_mirror_of_a_hole_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/double-mirror-hole-before-6307.sc");
+    let pi = std::f64::consts::PI;
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     opened.execute("doc.open", &json!({"path": path})).unwrap();
-    assert!(opened.model.recomputed > 0, "the Mirrors are evaluated here");
-    assert!((volumes(&opened)[0].1 - made).abs() < 1e-6, "open shows the 6 mm holes: {:?}", volumes(&opened));
+    let saved = volumes(&opened)[0].1;
+    assert!((saved - (72000.0 - 96.0 * pi)).abs() < 1e-6, "shown as saved at first: {saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Block came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert!((volumes(&opened)[0].1 - saved).abs() < 1e-6, "kept as saved");
+    opened.execute("edit.undo", &json!({})).unwrap();
+    let rebuilt = volumes(&opened)[0].1;
+    assert!((rebuilt - (72000.0 - 48.0 * pi)).abs() < 1e-6, "Undo shows the 6 mm holes: {rebuilt}");
     crate::wait_for_kept_designs();
 }
