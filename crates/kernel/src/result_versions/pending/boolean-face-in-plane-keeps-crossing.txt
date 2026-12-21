@@ -1,1 +1,0 @@
-boolean: a cut whose plane lies within the tolerance of a face over its whole extent keeps their crossing, so a hair-steep wedge is built or empty where it was refused
