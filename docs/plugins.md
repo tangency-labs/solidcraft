@@ -2325,3 +2325,9 @@ since installation.
 Wasm plugins declaring `host@0.1` may import `craft:host/grants@0.1.0` and call
 `get` for the same JSON object. Hosts without that interface refuse the import;
 existing plugins need no changes. The install review already lists `host@0.1`.
+
+Panel entries and static panel descriptions can use the same capability-gated
+Wasm grants import. Describing panels still grants no command, file, or clock
+access. Design listeners report their approved command groups even though their
+execution cannot use those groups. Dialog hooks, importers, and exporters read
+their own package's approvals, including when another plugin starts the call.

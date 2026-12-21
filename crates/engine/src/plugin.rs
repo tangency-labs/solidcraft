@@ -684,6 +684,14 @@ fn own_grants(manifest: &Manifest, grants: &Grants) -> Value {
         "folders": folders, "capabilities": manifest.granted_capabilities()})
 }
 
+/// Bind observations to the callee, independently of the host's execution authority.
+#[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn initialise_grant_view(scratch: &mut Session, session: &Session, manifest: &Manifest) {
+    let grants = session.plugin_state.grants.get(&manifest.id).cloned().unwrap_or_default();
+    scratch.plugin_state.ui_caller = Some(manifest.id.clone());
+    scratch.plugin_state.user.own_grants = Some(own_grants(manifest, &grants));
+}
+
 /// The most files and folders one plugin folder holds; install and removal both stop there.
 pub(super) const MAX_FILES: usize = 1024;
 
@@ -772,6 +780,7 @@ fn update_dialog_with_schema(
         // The hook reads the plugin's own data the way its entry does: `storage.get {}` is its own
         // (#22038). It runs as a read entry, so a write is still refused.
         let mut scratch = session.scratch();
+        initialise_grant_view(&mut scratch, session, &package.manifest);
         scratch.plugin_state.user.user_storage_caller =
             package.manifest.granted_capabilities().iter().any(|c| c.starts_with("user-storage@")).then(|| package.manifest.id.clone());
         scratch.plugin_state.storage_caller = storage_caller(&package.manifest, rt);
@@ -869,6 +878,7 @@ pub fn run_workspace_hook(
     let requested_limits = package.requested_limits.clone();
     let result = (|| {
         let mut scratch = session.scratch();
+        initialise_grant_view(&mut scratch, session, &package.manifest);
         scratch.plugin_state.refresh_stored();
         if scratch.disabled_plugins.contains(&package.manifest.id) {
             return Err(error("plugin is disabled"));
@@ -1011,19 +1021,22 @@ fn run_package(
         // What this call may reach: the groups both the manifest asks for and the user granted,
         // and for `file` commands the granted folders the manifest may both read and write.
         let mut grants = session.plugin_state.grants.get(&package.manifest.id).cloned().unwrap_or_default();
-        let approved_grants = own_grants(&package.manifest, &grants);
+
         if read_only {
             // After the last grant-store refresh, so nothing can restore write access.
             for folder in &mut grants.folders {
                 folder.write = false;
             }
         }
-        let groups: BTreeSet<String> = rt.permissions.command_groups.intersection(&grants.command_groups).cloned().collect();
+        let groups: BTreeSet<String> = if session.plugin_state.listener_design.is_some() {
+            BTreeSet::new()
+        } else {
+            rt.permissions.command_groups.intersection(&grants.command_groups).cloned().collect()
+        };
         let mut scratch = session.scratch();
+        initialise_grant_view(&mut scratch, session, &package.manifest);
         panels::register_package(&mut scratch, &package)?;
         scratch.plugin_state.workspace_hook = read_only;
-        scratch.plugin_state.ui_caller = Some(package.manifest.id.clone());
-        scratch.plugin_state.user.own_grants = Some(approved_grants);
         scratch.plugin_state.file_grants = grants.folders;
         scratch.plugin_state.user.user_storage_caller =
             package.manifest.granted_capabilities().iter().any(|c| c.starts_with("user-storage@")).then(|| package.manifest.id.clone());

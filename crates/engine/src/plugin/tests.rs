@@ -1952,6 +1952,35 @@ mod native {
         assert_eq!(session.execute("plugin.own_grants", &json!({})).unwrap()["grants"], Value::Null);
     }
 
+    #[test]
+    fn listener_own_grants_retains_approved_groups() {
+        let f = Fixture::new("call $box");
+        let mut manifest = manifest();
+        manifest["runtime"]["commands"] = json!(["plugin.own_grants"]);
+        manifest["runtime"]["permissions"] = json!({"clock":true,"command_groups":["doc"]});
+        manifest["capabilities"] = json!(["commands@0.2", "design@0.1"]);
+        manifest["runtime"]["entries"] = json!([{"name":"make","effect":"read","input_schema":{"type":"object"}}]);
+        manifest["runtime"]["listeners"] = json!([{"entry":"make","on":["design.changed"]}]);
+        std::fs::write(f.0.join("sample/plugin.json"), manifest.to_string()).unwrap();
+        let source = component_template()
+            .replace("      call $box\n      call $box\n", "      call $box\n")
+            .replace("i32.const 9\n      i32.const 1024\n      i32.const 33", "i32.const 17\n      i32.const 1024\n      i32.const 2")
+            .replace("\"solid.box\"", "\"plugin.own_grants\"")
+            .replace(r#""{\22length\22:2,\22width\22:3,\22height\22:4}""#, r#""{}""#);
+        std::fs::write(f.0.join("sample/plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+        let mut session = Session::default();
+        f.install(&mut session, json!({"command_groups":["doc"]}));
+        design_changed(&mut session, None);
+        assert!(session.plugin_state.listener_failures.is_empty(), "{:?}", session.plugin_state.listener_failures);
+        assert_eq!(
+            session.plugin_state.listener_data["sample.make"]["grants"],
+            json!({
+                "clock":true,"command_groups":["doc"],"folders":[],"capabilities":["commands@0.2","design@0.1"]
+            })
+        );
+        assert_eq!(session.execute("plugin.own_grants", &json!({})).unwrap()["grants"], Value::Null);
+    }
+
     /// A run the host stops (here: the plugin needs more memory than its limit) is kept as the
     /// plugin's last failure (#30451). Its next run reads it with `plugin.last_failure`, which needs
     /// no command group, and a successful run forgets it.
@@ -3238,6 +3267,37 @@ mod native {
             }
         }
         code + format!("i32.const 2200 i32.const {} i32.const 2400 i32.const {} i32.const 2600 call $run\n", command.len(), args.len()).as_str()
+    }
+
+    #[test]
+    fn nested_dialog_hook_reads_callee_grants() {
+        let expected = json!({"grants":{
+            "clock":true,"command_groups":[],"folders":[],
+            "capabilities":["commands@0.1","dialog@0.1"]
+        }})
+        .to_string();
+        let mut code = hook_runs("plugin.own_grants", "{}");
+        code.push_str("i32.const 2600 i32.load if unreachable end\n");
+        code.push_str(&format!("i32.const 2608 i32.load i32.const {} i32.ne if unreachable end\n", expected.len()));
+        for (offset, byte) in expected.bytes().enumerate() {
+            code.push_str(&format!("i32.const 2604 i32.load i32.const {offset} i32.add i32.load8_u i32.const {byte} i32.ne if unreachable end\n"));
+        }
+        let f = dialog_fixture(&code);
+        let path = f.0.join("sample/plugin.json");
+        let mut m: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        m["runtime"]["commands"] = json!(["plugin.own_grants"]);
+        m["runtime"]["permissions"] = json!({"clock":true});
+        std::fs::write(path, m.to_string()).unwrap();
+        let mut caller = Session::default();
+        caller.plugin_state.ui_caller = Some("caller-a".into());
+        caller.plugin_state.user.own_grants = Some(json!({"command_groups":["file"],"folders":[{"name":"private-a"}]}));
+        let previous = caller.plugin_state.user.own_grants.clone();
+        let reply = f.run(&mut caller).unwrap();
+        assert_eq!(reply["result"]["width"], 24);
+        assert_eq!(caller.plugin_state.ui_caller.as_deref(), Some("caller-a"));
+        assert_eq!(caller.plugin_state.user.own_grants, previous);
+        let package = read_package(&f.path()).unwrap();
+        update_dialog(&Session::default(), &package, "make", &json!({}), &BTreeSet::new(), true).unwrap();
     }
 
     #[test]

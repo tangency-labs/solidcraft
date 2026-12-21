@@ -6,6 +6,8 @@ use std::collections::BTreeSet;
 
 #[derive(Default)]
 struct App {
+    grant_queries: usize,
+    own_grants: Option<Value>,
     user_data: BTreeMap<String, Value>,
     saved_user_data: Option<BTreeMap<String, Value>>,
     cancel_after_set: bool,
@@ -47,6 +49,10 @@ struct App {
     reply_bytes: usize,
 }
 impl PluginHost for App {
+    fn own_grants(&mut self) -> Result<Value> {
+        self.grant_queries += 1;
+        self.own_grants.clone().ok_or_else(|| HostError::PermissionDenied { permission: "grants unavailable".into() })
+    }
     fn time_limit_clock_stopped(&self) -> bool {
         !self.real_clock
     }
@@ -3684,7 +3690,46 @@ fn own_grants_import_is_linked_only_with_host_capability() {
     assert!(crate::check_component(&manifest, &bytes).is_err());
     manifest.capabilities.push("host@0.1".into());
     crate::check_component(&manifest, &bytes).unwrap();
-    // Existing hosts can refuse this additive query without exposing any ambient authority.
     let (_, result) = crate::run(App::default(), &manifest, &bytes, "make", &json!({}));
     assert!(result.is_err());
+}
+
+#[test]
+fn panel_grants_import_describes_and_runs_with_host_capability() {
+    let mut manifest = panel_manifest();
+    manifest.capabilities.push("host@0.1".into());
+    let query = r#"
+  (import "craft:host/grants@0.1.0" (instance $grants-query
+    (export "get" (func (result string)))))
+  (alias export $grants-query "get" (func $get-grants))
+  (core func $get-grants-lowered (canon lower (func $get-grants)
+    (memory $memory) (realloc __REALLOC__) string-encoding=utf8))
+  (core module $grant-probe
+    (import "query" "get" (func $get (param i32)))
+    (func $check i32.const 128 call $get)
+    (start $check))
+  (core instance $grant-imports (export "get" (func $get-grants-lowered)))
+  (core instance $grant-probe (instantiate $grant-probe
+    (with "query" (instance $grant-imports))))
+"#;
+    let (package, version) = API.split_once('@').unwrap();
+    let source = include_str!("../ui_fixture.wat")
+        .replace("__PACKAGE__", package)
+        .replace("__VERSION__", version)
+        .replace("__COMMAND__", "app.write")
+        .replace("__COMMAND_LEN__", "9")
+        .replace("__ARGS__", "{}")
+        .replace("__ARGS_LEN__", "2");
+    let end = source.rfind(')').unwrap();
+    let bytes = wat::parse_str(format!("{}{}\n)", &source[..end], query.replace("__REALLOC__", "$realloc"))).unwrap();
+    let host = App { own_grants: Some(json!({"command_groups":[],"folders":[]})), ..App::default() };
+    let (app, result) = crate::describe_ui(host, &manifest, &bytes);
+    result.unwrap();
+    assert_eq!(app.grant_queries, 1);
+    assert_eq!(app.begins, 0);
+    let (app, result) = crate::run(app, &manifest, &bytes, "make", &json!({}));
+    result.unwrap();
+    assert_eq!(app.grant_queries, 2);
+    manifest.capabilities.retain(|c| c != "host@0.1");
+    assert!(crate::check_component(&manifest, &bytes).is_err());
 }
