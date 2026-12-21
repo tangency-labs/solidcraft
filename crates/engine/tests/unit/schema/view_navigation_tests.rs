@@ -1042,3 +1042,12 @@ fn the_render_stage_takes_one_of_the_four_stages() {
     let e = e.err().unwrap_or_else(|| panic!("{hostile} runs in strict"));
     assert_eq!(e.to_string(), "invalid parameters for `view.render_stage`: unknown key `off`", "{hostile}");
 }
+
+#[test]
+fn every_navigation_action_the_handler_takes_passes_the_strict_check() {
+    let mut s = crate::schema::tests::session_at(ParamCheck::Strict);
+    for action in ["left", "right", "up", "down", "clockwise", "counterclockwise", "turn_around", "level", "home", "fit"] {
+        let p = json!({"camera": camera(json!({"roll": 0.4})), "action": action});
+        s.execute("view.navigate", &p).unwrap_or_else(|e| panic!("{action}: {e}"));
+    }
+}

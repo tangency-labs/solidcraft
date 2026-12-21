@@ -252,6 +252,53 @@ fn body_by_a_tool_ending_inside_is_refused() {
     assert!(rel(volume(&b), 1000.0) < 1e-12);
 }
 
+/// A closed B-spline tube, radius 3 about the vertical through (5, 5) (its circle nine
+/// rational points, weights 1 and √½), from z = −2 to 12, as a face tool against the cube: its
+/// ends are outside the cube, and the only sides of its box that meet the cube's inside are
+/// u = 0 and u = 1, its seam, the line through (8, 5), where the surface closes on itself.
+/// Nothing is there to continue, so the tool is as it is, not continued past no side (which
+/// the adapter would refuse for a round as not continued past its own edges).
+#[test]
+fn a_tube_meeting_the_body_only_along_its_seam_is_as_it_is() {
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    let ring = [
+        (3.0, 0.0, 1.0),
+        (3.0, 3.0, h),
+        (0.0, 3.0, 1.0),
+        (-3.0, 3.0, h),
+        (-3.0, 0.0, 1.0),
+        (-3.0, -3.0, h),
+        (0.0, -3.0, 1.0),
+        (3.0, -3.0, h),
+        (3.0, 0.0, 1.0),
+    ];
+    // column i of the net is the ring's point i, at z = -2 and 12, weighted
+    let homogeneous = ring
+        .iter()
+        .map(|&(x, y, w)| {
+            [-2.0, 12.0]
+                .iter()
+                .map(|&z| [(5.0 + x) * w, (5.0 + y) * w, z * w, w])
+                .collect()
+        })
+        .collect();
+    let tube = Tool {
+        surface: RecordSurface::RationalSpline {
+            u_knots: vec![
+                0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+            ],
+            v_knots: vec![0.0, 0.0, 1.0, 1.0],
+            homogeneous,
+        },
+        domain: [[0.0, 1.0], [0.0, 1.0]],
+    };
+    let (b, o) = cube();
+    assert_eq!(
+        face_tool(&tube, &b, &o, &[], true).unwrap(),
+        Reached::AsItIs
+    );
+}
+
 /// A tool that ends in a face of the body cuts it through all the same: the plane x = 3 with
 /// one edge in the cube's bottom, its top, its side y = 0 or its side y = 10 and reaching over
 /// the cube elsewhere, then with all four edges in those faces (the cube's own section). An

@@ -1184,6 +1184,99 @@ fn rectangular_pattern_distance_types_place_the_copies() {
     assert_offsets(&got, &[[0.0, 25.0], [0.0, 50.0], [30.0, 0.0], [30.0, 25.0], [30.0, 50.0]]);
 }
 
+/// Extent measures translation, not the occupied length (#24645). For three 10 mm
+/// cubes occupying 59.74 mm, the last translation is 49.74 mm and the step is
+/// 24.87 mm. This documents the existing expression workaround; automatic seed
+/// width measurement is not provided by count-and-extent.
+#[test]
+fn rectangular_pattern_extent_excludes_the_seed_width() {
+    let (got, _) = rectangular_offsets(json!({
+        "dir1": [1, 0, 0], "distance1": "count_extent", "count1": 3,
+        "extent1": "59.74 mm - 10 mm"
+    }));
+    assert_offsets(&got, &[[24.87, 0.0], [49.74, 0.0]]);
+    // The seed occupies [0, 10]; its last translated copy ends at 59.74.
+    assert!((got.last().unwrap()[0] + 10.0 - 59.74).abs() < 1e-9);
+}
+
+/// Three 10 mm cubes fill 59.74 mm: centres are 5, 29.87 and 54.74 mm.
+/// The original count-and-spacing mode continues to interpret its length as a pitch.
+#[test]
+fn rectangular_pattern_total_length_includes_seed_and_keeps_default_spacing() {
+    let (offsets, mut total) = rectangular_offsets(json!({
+        "dir1": [1, 0, 0], "distance1": "count_total", "count1": 3, "extent1": "59.74 mm"
+    }));
+    assert_offsets(&offsets, &[[24.87, 0.0], [49.74, 0.0]]);
+    let check = |s: &mut Session, centres: &[f64]| {
+        let boxes = body_boxes(s);
+        assert_eq!(boxes.len(), centres.len());
+        for (bb, centre) in boxes.iter().zip(centres) {
+            assert!(((bb[0][0] + bb[1][0]) / 2.0 - centre).abs() < 1e-6, "{boxes:?}");
+        }
+    };
+    check(&mut total, &[5.0, 29.87, 54.74]);
+    let saved = total.doc.to_json();
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    check(&mut reopened, &[5.0, 29.87, 54.74]);
+    let (_, mut default) = rectangular_offsets(json!({"dir1": [1, 0, 0], "count1": 3, "spacing1": 59.74}));
+    check(&mut default, &[5.0, 64.74, 124.48]);
+    // An incomplete second direction remains omitted when the first uses total length.
+    let (_, mut incomplete) = rectangular_offsets(json!({
+        "dir1": [1, 0, 0], "distance1": "count_total", "count1": 3, "extent1": "59.74 mm",
+        "dir2": [0, 1, 0], "count2": 2
+    }));
+    check(&mut incomplete, &[5.0, 29.87, 54.74]);
+}
+
+/// A sphere is 10 mm wide in every direction. Its world AABB projected onto
+/// (3/5, 4/5, 0) would incorrectly give 14 mm; measure the rotated geometry instead.
+#[test]
+fn rectangular_pattern_total_length_uses_directional_geometry_bounds() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"radius": 5, "body_name": "Ball"}));
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({
+            "bodies": ["Ball"], "dir1": [3, 4, 0], "distance1": "count_total", "count1": 3, "extent1": "59.74 mm"
+        }),
+    );
+    let solidcraft_doc::FeatureKind::Pattern { pattern, .. } = &s.doc.features.last().unwrap().kind else { panic!("no pattern") };
+    let matrices = solidcraft_doc::pattern_matrices(&s.doc, &s.model.state(), pattern).unwrap();
+    assert_eq!(matrices.len(), 2);
+    for (matrix, xy) in matrices.iter().zip([[14.922, 19.896], [29.844, 39.792]]) {
+        assert!((matrix[3][0] - xy[0]).abs() < 1e-6 && (matrix[3][1] - xy[1]).abs() < 1e-6, "{matrix:?}");
+    }
+}
+
+/// The saved total remains an expression, not a snapshot of the measured spacing.
+#[test]
+fn rectangular_pattern_total_length_follows_parameters_and_both_directions() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "width", "expression": "10 mm"}));
+    run(&mut s, "solid.box", json!({"length": "width", "width": 10, "height": 10, "body_name": "Cube"}));
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({
+            "bodies": ["Cube"], "dir1": [1, 0, 0], "distance1": "count_total", "count1": 3, "extent1": "59.74 mm",
+            "dir2": [0, 1, 0], "distance2": "count_total", "count2": 2, "extent2": "40 mm"
+        }),
+    );
+    let reach = |s: &mut Session| {
+        let boxes = body_boxes(s);
+        assert_eq!(boxes.len(), 6);
+        assert!((boxes.iter().map(|b| b[1][0]).fold(f64::NEG_INFINITY, f64::max) - 59.74).abs() < 1e-6);
+        assert!((boxes.iter().map(|b| b[1][1]).fold(f64::NEG_INFINITY, f64::max) - 40.0).abs() < 1e-6);
+    };
+    reach(&mut s);
+    run(&mut s, "parameters.change", json!({"name": "width", "expression": "14 mm"}));
+    reach(&mut s);
+    let saved = s.doc.to_json();
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    reach(&mut reopened);
+}
+
 /// The command works a row out with the values the pattern is built with, so an expression's
 /// bare number is read in the design's unit there too (#8523): in an inch design `2 + 0` is a
 /// 2 in extent, not 2 mm that a 1 in spacing would not fit in. The spacings are checked the same
@@ -1369,7 +1462,10 @@ fn rectangular_pattern_refuses_unusable_extents_atomically() {
     let before = s.doc.to_json();
     let undo = s.undo.len();
     let cases = [
-        (json!({"distance1": "pitch", "count1": 3, "spacing1": 10}), "`distance1` must be count_spacing, count_extent, spacing_extent or count_list"),
+        (
+            json!({"distance1": "pitch", "count1": 3, "spacing1": 10}),
+            "`distance1` must be count_spacing, count_extent, spacing_extent, count_list or count_total",
+        ),
         (json!({"distance1": 2, "count1": 3, "spacing1": 10}), "`distance1` must be"),
         (json!({"distance1": "spacing_extent", "spacing1": 10, "extent1": 80, "copy_at_end1": "yes"}), "`copy_at_end1` must be true or false"),
         (json!({"distance1": "count_extent", "count1": 3}), "`extent1`"),
@@ -2956,6 +3052,23 @@ fn patterns_of_a_sketch_point_hole_below_the_box_drill_every_copy() {
     );
     let six = v0 - volume(&mut s);
     assert!((six - 6.0 * one).abs() < 1e-3 * one, "{six} vs 6 × {one}");
+}
+
+/// #33764: a Mirror of a fillet alone, whose edge was made by a feature not mirrored with it, is
+/// refused naming the fillet, saying the point is its edge's mirrored position, and what to
+/// select; mirrored with the box that makes the edge, it builds.
+#[test]
+fn a_mirrored_fillet_with_no_edge_there_names_the_fillet_and_what_to_add() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": "40", "width": "20", "height": "10", "corner": [0, 10, 0]}));
+    run(&mut s, "solid.fillet", json!({"edges": [[20, 30, 10]], "radius": "3"}));
+    let why = s.execute("solid.mirror", &json!({"features": ["Fillet1"], "plane": "XZ"})).unwrap_err().to_string();
+    for part in
+        ["Fillet1 has no edge at (20.000, -30.000, 10.000) to round", "the mirrored position of its edge", "select the feature that makes that edge"]
+    {
+        assert!(why.contains(part), "{part}: {why}");
+    }
+    run(&mut s, "solid.mirror", json!({"features": ["Box1", "Fillet1"], "plane": "XZ"}));
 }
 
 /// Feature patterns and mirrors reference features by id (#1134): a rename leaves the
@@ -6701,13 +6814,386 @@ fn pattern_markers_of_a_surface_loft_or_a_boundary_surface_mark_each_sheet() {
     }
 }
 
-/// #31010: the issue's other surface features are still refused by a mirror and a pattern, each
-/// saying which feature cannot be copied yet: Split Face and Remove.
+/// The three copies the Remove tests make: a mirror across YZ, a circular pattern of 4 about Z and
+/// a rectangular pattern of 3, 20 apart along y, each of `features`.
+fn three_copies(features: Value) -> [(&'static str, Value); 3] {
+    [
+        ("solid.mirror", json!({"features": features, "plane": "YZ"})),
+        ("solid.pattern.circular", json!({"features": features, "axis": {"origin": [0, 0, 0], "dir": [0, 0, 1]}, "count": 4})),
+        ("solid.pattern.rectangular", json!({"features": features, "dir1": [0, 1, 0], "count1": 3, "spacing1": 20})),
+    ]
+}
+
+/// Runs `copy` on `s` and checks that it is accepted with no error or warning and leaves the bodies
+/// named `want`, through undo and redo and in the design reopened.
+fn copy_leaves(s: &mut Session, copy: &str, params: &Value, want: &[&str]) {
+    let before = body_names(s);
+    let r = run(s, copy, params.clone());
+    assert!(r["error"].is_null() && r["warning"].is_null(), "{copy} {params}: {r}");
+    assert_eq!(body_names(s), want, "{copy} {params}");
+    run(s, "edit.undo", json!({}));
+    assert_eq!(body_names(s), before, "{copy} {params}: undone");
+    run(s, "edit.redo", json!({}));
+    assert_eq!(body_names(s), want, "{copy} {params}: redone");
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(body_names(&reopened), want, "{copy} {params}: reopened");
+}
+
+/// #31010: a mirror or pattern of a Surface Loft or a Boundary Surface and of the Remove that
+/// removed its sheet removes each copy of the sheet again: only `Block` is left, unchanged at
+/// 16000, as before. Before, they failed with "Remove1 cannot be patterned or mirrored yet".
+#[test]
+fn mirror_and_pattern_of_a_sheet_and_its_remove_leave_no_copy() {
+    for boundary in [false, true] {
+        for (copy, params) in three_copies(json!(["F", "Remove1"])) {
+            let mut s = block_and_a_sheet(boundary);
+            run(&mut s, "solid.remove", json!({"bodies": ["Sheet"], "name": "Remove1"}));
+            copy_leaves(&mut s, copy, &params, &["Block"]);
+            let (v, closed) = closed_body(&s, "Block");
+            assert!(closed && rel(v, 16000.0) < 1e-9, "{copy} (boundary: {boundary}): Block {v} (closed: {closed})");
+        }
+    }
+}
+
+/// #31010: the same for a solid: a mirror or pattern of a box and of the Remove that removed it
+/// leaves no copy of the box.
+#[test]
+fn mirror_and_pattern_of_a_box_and_its_remove_leave_no_copy() {
+    for (copy, params) in three_copies(json!(["SpareBox", "Remove1"])) {
+        let mut s = block_and_a_sheet(false);
+        run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [24, 10, 0], "body_name": "Spare", "name": "SpareBox"}));
+        run(&mut s, "solid.remove", json!({"bodies": ["Spare"], "name": "Remove1"}));
+        copy_leaves(&mut s, copy, &params, &["Block", "Sheet"]);
+        assert!(rel(volume(&mut s), 16000.0) < 1e-9, "{copy}: {}", volume(&mut s));
+    }
+}
+
+/// #31010: a mirror or pattern of a Remove alone has nothing to remove: the body it removed is
+/// gone, and the pattern copies nothing it could remove a copy of. It is accepted and changes
+/// nothing, as the copies of a Combine whose tools are all left out change nothing.
+#[test]
+fn mirror_and_pattern_of_a_remove_alone_change_nothing() {
+    for (copy, params) in three_copies(json!(["Remove1"])) {
+        let mut s = block_and_a_sheet(false);
+        run(&mut s, "solid.remove", json!({"bodies": ["Sheet"], "name": "Remove1"}));
+        copy_leaves(&mut s, copy, &params, &["Block"]);
+    }
+}
+
+/// #31010: the copies a Remove's copies leave keep the names they have without the removed body
+/// and its Remove in the pattern, also where the pattern skips a copy: a second sheet `Other`,
+/// made and removed after `Sheet`, takes no name from the copies of `Sheet`.
+#[test]
+fn copies_left_by_a_remove_keep_their_names() {
+    let mut names = Vec::new();
+    for features in [json!(["F"]), json!(["F", "G", "Remove1"])] {
+        let mut s = block_and_a_sheet(false);
+        run(&mut s, "sketch.create3d", json!({"name": "L4"}));
+        run(&mut s, "sketch.line3d", json!({"points": [[30, -5, 8], [30, 5, 8]]}));
+        run(&mut s, "sketch.line3d", json!({"points": [[35, -5, 8], [35, 5, 8]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let sections = json!([{"sketch": "L4", "curves": ["w1"]}, {"sketch": "L4", "curves": ["w2"]}]);
+        run(&mut s, "surface.loft", json!({"sections": sections, "name": "G", "body_name": "Other"}));
+        run(&mut s, "solid.remove", json!({"bodies": ["Other"], "name": "Remove1"}));
+        let params = json!({"features": features, "dir1": [0, 1, 0], "count1": 4, "spacing1": 20, "skip": [2]});
+        let r = run(&mut s, "solid.pattern.rectangular", params.clone());
+        assert!(r["error"].is_null() && r["warning"].is_null(), "{params}: {r}");
+        let want = [[25.0, -5.0, 2.0, 30.0, 5.0, 8.0], [25.0, 35.0, 2.0, 30.0, 45.0, 8.0], [25.0, 55.0, 2.0, 30.0, 65.0, 8.0]];
+        assert!(sheets_match(&sheets(&s), strip(), &want), "{params}: {:?}", sheets(&s));
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert_eq!(body_names(&reopened), body_names(&s), "{params}: reopened");
+        names.push(body_names(&s));
+    }
+    assert_eq!(names[0], names[1]);
+}
+
+/// #31010: a mirror of a sheet's Surface Loft without the Remove that removed the sheet still
+/// makes the sheet's copy, as before.
+#[test]
+fn a_copy_of_a_removed_sheet_without_its_remove_stays() {
+    let mut s = block_and_a_sheet(false);
+    run(&mut s, "solid.remove", json!({"bodies": ["Sheet"], "name": "Remove1"}));
+    let r = run(&mut s, "solid.mirror", json!({"features": ["F"], "plane": "YZ"}));
+    assert!(r["error"].is_null() && r["warning"].is_null(), "{r}");
+    assert!(sheets_match(&sheets(&s), strip(), &[[-30.0, -5.0, 2.0, -25.0, 5.0, 8.0]]), "{:?}", sheets(&s));
+}
+
+/// #31010: a Remove's copies remove each copy as it is when the Remove comes in the timeline: a
+/// Stitch between them has sewn a strip onto each copy of the sheet first, into this instance's
+/// copy, and the Remove then removes that copy, strip and all. Without the Remove, the mirror
+/// keeps the sewn copy. The Stitch's result, the sheet, is gone when the copies are made: before,
+/// its copy failed with "unknown the body Stitch1 sewed `Sheet` into".
+#[test]
+fn a_remove_after_a_stitch_onto_a_copied_sheet_removes_the_sewn_copy() {
+    for boundary in [false, true] {
+        let mut s = block_and_a_sheet(boundary);
+        run(&mut s, "sketch.create3d", json!({"name": "L4"}));
+        run(&mut s, "sketch.line3d", json!({"points": [[30, -5, 8], [30, 5, 8]]}));
+        run(&mut s, "sketch.line3d", json!({"points": [[35, -5, 8], [35, 5, 8]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let sections = json!([{"sketch": "L4", "curves": ["w1"]}, {"sketch": "L4", "curves": ["w2"]}]);
+        run(&mut s, "surface.loft", json!({"sections": sections, "body_name": "Flat"}));
+        run(&mut s, "surface.stitch", json!({"bodies": ["Sheet", "Flat"], "allow_open": true, "name": "Stitch1"}));
+        run(&mut s, "solid.remove", json!({"bodies": ["Sheet"], "name": "Remove1"}));
+        let mut kept = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        let r = run(&mut kept, "solid.mirror", json!({"features": ["F", "Stitch1"], "plane": "YZ"}));
+        assert!(r["error"].is_null() && r["warning"].is_null(), "boundary: {boundary}: {r}");
+        let mirrored = [[-35.0, -5.0, 2.0, -25.0, 5.0, 8.0]];
+        assert!(sheets_match(&sheets(&kept), strip() + 50.0, &mirrored), "boundary: {boundary}: {:?}", sheets(&kept));
+        copy_leaves(&mut s, "solid.mirror", &json!({"features": ["F", "Stitch1", "Remove1"], "plane": "YZ"}), &["Block"]);
+    }
+}
+
+/// #31010: a Stitch that names its result (`Joined`) makes a body of its own, which the pattern
+/// does not copy: each copy sews the strip into this instance's copy of the sheet, as an unnamed
+/// result's copies do, and that copy is the copy of `Joined` too. So a Remove of `Joined` removes
+/// each sewn copy, and only `Block` is left. Before, the Remove's copies found no copy of `Joined`
+/// and left the mirror's sewn copy, with no error or warning; and without the Remove the copies
+/// sewed their strips into `Joined` itself, leaving the copies of the sheet bare.
+#[test]
+fn a_remove_of_a_named_stitch_result_removes_each_sewn_copy() {
+    for boundary in [false, true] {
+        let mut s = block_and_a_sheet(boundary);
+        run(&mut s, "sketch.create3d", json!({"name": "L4"}));
+        run(&mut s, "sketch.line3d", json!({"points": [[30, -5, 8], [30, 5, 8]]}));
+        run(&mut s, "sketch.line3d", json!({"points": [[35, -5, 8], [35, 5, 8]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let sections = json!([{"sketch": "L4", "curves": ["w1"]}, {"sketch": "L4", "curves": ["w2"]}]);
+        run(&mut s, "surface.loft", json!({"sections": sections, "body_name": "Flat"}));
+        let r = run(&mut s, "surface.stitch", json!({"bodies": ["Sheet", "Flat"], "allow_open": true, "name": "Stitch1", "body_name": "Joined"}));
+        assert!(r["error"].is_null(), "boundary: {boundary}: {r}");
+        assert_eq!(body_names(&s), ["Block", "Joined"], "boundary: {boundary}");
+        let mut kept = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        let r = run(&mut kept, "solid.mirror", json!({"features": ["F", "Stitch1"], "plane": "YZ"}));
+        assert!(r["error"].is_null() && r["warning"].is_null(), "boundary: {boundary}: {r}");
+        let both = [[25.0, -5.0, 2.0, 35.0, 5.0, 8.0], [-35.0, -5.0, 2.0, -25.0, 5.0, 8.0]];
+        assert!(sheets_match(&sheets(&kept), strip() + 50.0, &both), "boundary: {boundary}: {:?}", sheets(&kept));
+        run(&mut s, "solid.remove", json!({"bodies": ["Joined"], "name": "Remove1"}));
+        for (copy, params) in three_copies(json!(["F", "Stitch1", "Remove1"])) {
+            let mut each = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            copy_leaves(&mut each, copy, &params, &["Block"]);
+        }
+    }
+}
+
+/// `mirror-named-stitch-0.64.0.sc` was saved by SolidCraft 0.64.0, built from its tag, from
+/// [`block_with_a_cap`] with a cap 4 deep and the Stitch's result named `Joined`, and a mirror of
+/// `BlockBox`, `DeleteFace1` and `Stitch1` across x = 50. The copy sewed the mirrored cap into
+/// `Joined` itself, which it left open ("Stitch result `Joined` remains open"), and left the
+/// mirror's copy of the box, `Body1`, open where its face was deleted. Opened now, the rebuild
+/// says they came out differently, keeps them as saved, and Undo shows each cap sewn into the box
+/// on its own side: two closed solids of 16000 + 2656 / 3.
+#[test]
+fn a_mirror_of_a_named_stitch_saved_by_0_64_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/mirror-named-stitch-0.64.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert_eq!(body_names(&opened), ["Joined", "Body1"]);
+    let open = |s: &Session| ["Joined", "Body1"].map(|n| !closed_body(s, n).1);
+    assert_eq!(open(&opened), [true, true], "shown as 0.64.0 saved it at first");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Joined came out differently") && said.contains("Body1 came out differently"), "{said}");
+    assert_eq!(open(&opened), [true, true], "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    assert_eq!(body_names(&opened), ["Joined", "Body1"]);
+    let want = 16000.0 + cap(4.0);
+    for name in ["Joined", "Body1"] {
+        let (v, closed) = closed_body(&opened, name);
+        assert!(closed && rel(v, want) < 1e-6, "{name}: {v} vs {want} (closed: {closed})");
+    }
+    assert!(opened.model.results.iter().all(|r| r.warning.is_none()), "{:?}", opened.model.results.iter().map(|r| &r.warning).collect::<Vec<_>>());
+}
+
+/// `mirror-named-stitch-0.65.0-dev-de3ccc839f.sc` was saved by a 0.65.0 development build of
+/// main at `de3ccc839f`, not a release, whose kernel families had the numbers of the build this
+/// test was written against, so that only the pattern's fingerprint made it rebuild. Its design is the one above without the Remove
+/// (the strip `Flat` by `F2`, Stitch1 naming its result `Joined`) and a mirror of `F` and
+/// `Stitch1` across YZ, when the copy sewed the mirrored strip into `Joined` itself: `Joined`
+/// reached across both sides, the strip + 100 mm^2, and the mirror's copy of the sheet, `Body1`,
+/// was left bare. Opened now, the mirror rebuilds once: the rebuild says they came out
+/// differently, keeps them as saved, and Undo shows each strip sewn into the sheet on its own
+/// side, both the strip + 50. Without the rebuild the saved result was shown as it was, with
+/// nothing said.
+#[test]
+fn a_mirror_of_a_named_stitch_saved_before_its_copies_changed_rebuilds_once() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/mirror-named-stitch-0.65.0-dev-de3ccc839f.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert_eq!(body_names(&opened), ["Block", "Joined", "Body1"]);
+    let saved = [(strip() + 100.0, [-35.0, -5.0, 2.0, 35.0, 5.0, 8.0]), (strip(), [-30.0, -5.0, 2.0, -25.0, 5.0, 8.0])];
+    let as_saved = |s: &Session| {
+        let got = sheets(s);
+        got.len() == saved.len()
+            && got.iter().zip(&saved).all(|((a, bb), (area, w))| rel(*a, *area) < 1e-6 && bb.iter().zip(w).all(|(p, q)| (p - q).abs() < 1e-6))
+    };
+    assert!(as_saved(&opened), "shown as saved at first: {:?}", sheets(&opened));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Joined came out differently") && said.contains("Body1 came out differently"), "{said}");
+    assert!(as_saved(&opened), "kept as saved: {:?}", sheets(&opened));
+    run(&mut opened, "edit.undo", json!({}));
+    assert_eq!(body_names(&opened), ["Block", "Joined", "Body1"]);
+    let both = [[25.0, -5.0, 2.0, 35.0, 5.0, 8.0], [-35.0, -5.0, 2.0, -25.0, 5.0, 8.0]];
+    assert!(sheets_match(&sheets(&opened), strip() + 50.0, &both), "{:?}", sheets(&opened));
+}
+
+/// A 20 x 20 x 10 box `A` (`BoxA`) at x = 10..30, y = 0..20, a 10 x 10 x 10 box `B` (`BoxB`) at
+/// x = 25..35, y = 5..15 that overlaps it by 5 x 10 x 10 = 500, `Combine1` of `A` with `B` by
+/// `operation`, keeping `B`, and `Remove1` of `B`.
+fn a_combined_with_a_kept_b_then_b_removed(operation: &str) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [10, 0, 0], "body_name": "A", "name": "BoxA"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [25, 5, 0], "body_name": "B", "name": "BoxB"}));
+    run(&mut s, "solid.combine", json!({"target": "A", "tools": ["B"], "operation": operation, "keep_tools": true, "name": "Combine1"}));
+    run(&mut s, "solid.remove", json!({"bodies": ["B"], "name": "Remove1"}));
+    s
+}
+
+/// #31010: the copies of a Remove take away the copies of the body it removed, not a body a copy
+/// of it was combined with. A Combine of `A` with `B` keeping `B`, and a Remove of `B`, copied
+/// with the boxes: each instance keeps its copy of `A` as the Combine left it, 4000 less the
+/// overlap of 500 (a cut), 4000 and 500 more (a join) or the overlap alone (an intersect), and no
+/// copy of `B` is left. The copy of `A` holds the copy of `B` it was combined with among its
+/// operands, but descends from the copy of `A`.
+#[test]
+fn a_remove_of_a_kept_combine_tool_leaves_each_copy_of_the_body_combined_with_it() {
+    for (operation, want) in [("cut", 3500.0), ("join", 4500.0), ("intersect", 500.0)] {
+        let features = json!(["BoxA", "BoxB", "Combine1", "Remove1"]);
+        for (copy, params, names) in [
+            ("solid.mirror", json!({"features": features, "plane": "YZ"}), vec!["A", "Body1"]),
+            (
+                "solid.pattern.circular",
+                json!({"features": features, "axis": {"origin": [0, 0, 0], "dir": [0, 0, 1]}, "count": 4}),
+                vec!["A", "A (2)", "A (3)", "A (4)"],
+            ),
+            ("solid.pattern.rectangular", json!({"features": features, "dir1": [0, 1, 0], "count1": 3, "spacing1": 30}), vec!["A", "A (2)", "A (3)"]),
+        ] {
+            let mut s = a_combined_with_a_kept_b_then_b_removed(operation);
+            copy_leaves(&mut s, copy, &params, &names);
+            for name in names {
+                let (v, closed) = closed_body(&s, name);
+                assert!(closed && rel(v, want) < 1e-9, "{operation}, {copy}: {name} is {v} vs {want} (closed: {closed})");
+            }
+        }
+    }
+}
+
+/// #31010: the same Combine and Remove copied without the box `A`, which they change in place:
+/// each copy of the Combine changes `A` itself with its copy of `B`, and `A` is kept, with every
+/// copy's cut or join. Mirrored across x = 20, the copy of `B` at x = 5..15 overlaps `A` by
+/// another 500; 5 along -y twice, the copies at y = 0..10 overlap the first's 5 x 10 x 10 by half,
+/// so together they take 5 x 15 x 10 = 750.
+#[test]
+fn a_remove_of_a_kept_combine_tool_copied_without_its_target_keeps_the_target() {
+    for (operation, mirrored, along) in [("cut", 3000.0, 3250.0), ("join", 5000.0, 4750.0)] {
+        for (copy, params, want) in [
+            ("solid.mirror", json!({"features": ["BoxB", "Combine1", "Remove1"], "plane": {"origin": [20, 0, 0], "normal": [1, 0, 0]}}), mirrored),
+            (
+                "solid.pattern.rectangular",
+                json!({"features": ["BoxB", "Combine1", "Remove1"], "dir1": [0, -1, 0], "count1": 2, "spacing1": 5}),
+                along,
+            ),
+        ] {
+            let mut s = a_combined_with_a_kept_b_then_b_removed(operation);
+            copy_leaves(&mut s, copy, &params, &["A"]);
+            let (v, closed) = closed_body(&s, "A");
+            assert!(closed && rel(v, want) < 1e-9, "{operation}, {copy}: A is {v} vs {want} (closed: {closed})");
+        }
+    }
+}
+
+/// #31010: a body is not taken for a copy of a body by its name alone among what it was made
+/// of. A Stitch sews the strip `Flat` into `Sheet`; a box made later takes the name `Flat` and a
+/// Remove removes it. Each copy of the Stitch keeps its sewn sheet, the strip + 50, and only the
+/// copies of the box go. Before, the copies of the Remove took the sewn sheets too, which hold a
+/// copy of the first `Flat`, by that name, sewn in.
+#[test]
+fn a_remove_of_a_later_body_under_a_sewn_name_leaves_the_sewn_copies() {
+    let mut s = block_and_a_sheet(false);
+    run(&mut s, "sketch.create3d", json!({"name": "L4"}));
+    run(&mut s, "sketch.line3d", json!({"points": [[30, -5, 8], [30, 5, 8]]}));
+    run(&mut s, "sketch.line3d", json!({"points": [[35, -5, 8], [35, 5, 8]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let sections = json!([{"sketch": "L4", "curves": ["w1"]}, {"sketch": "L4", "curves": ["w2"]}]);
+    run(&mut s, "surface.loft", json!({"sections": sections, "body_name": "Flat"}));
+    run(&mut s, "surface.stitch", json!({"bodies": ["Sheet", "Flat"], "allow_open": true, "name": "Stitch1"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [0, 30, 0], "body_name": "Flat", "name": "FlatBox"}));
+    run(&mut s, "solid.remove", json!({"bodies": ["Flat"], "name": "Remove1"}));
+    for ((copy, params), names) in three_copies(json!(["F", "Stitch1", "FlatBox", "Remove1"])).into_iter().zip([
+        vec!["Block", "Sheet", "Body1"],
+        vec!["Block", "Sheet", "Sheet (2)", "Sheet (3)", "Sheet (4)"],
+        vec!["Block", "Sheet", "Sheet (2)", "Sheet (3)"],
+    ]) {
+        let mut each = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        copy_leaves(&mut each, copy, &params, &names);
+        let got = sheets(&each);
+        assert!(got.len() == names.len() - 1 && got.iter().all(|(a, _)| rel(*a, strip() + 50.0) < 1e-6), "{copy}: {got:?}");
+    }
+}
+
+/// #31010: a copy of a Remove of a piece a cut split off a body is refused, saying so. A 2 mm
+/// slab `B` through `A` at x = 15..17 cuts it in two, `A` (2600) and `A (1)` (1000), and `A (1)`
+/// is removed. The copies of the cut split each copy of `A` too, but put its pieces in the
+/// source's order only when the pattern ends, so which piece is `A (1)`'s copy is not known when
+/// its Remove is copied: before, every piece of each copy went. A Split Body is not copied at all.
+#[test]
+fn a_copy_of_a_remove_of_a_split_piece_is_refused() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [10, 0, 0], "body_name": "A", "name": "BoxA"}));
+    run(&mut s, "solid.box", json!({"length": 2, "width": 30, "height": 30, "corner": [15, -5, -5], "body_name": "B", "name": "BoxB"}));
+    run(&mut s, "solid.combine", json!({"target": "A", "tools": ["B"], "operation": "cut", "keep_tools": true, "name": "Combine1"}));
+    assert_eq!(body_names(&s), ["A", "A (1)", "B"]);
+    run(&mut s, "solid.remove", json!({"bodies": ["A (1)"], "name": "Remove1"}));
+    let features = s.doc.features.len();
+    for (copy, params) in three_copies(json!(["BoxA", "BoxB", "Combine1", "Remove1"])) {
+        let e = s.execute(copy, &params).unwrap_err().to_string();
+        assert!(e.contains("Remove1 removes `A (1)`, a piece of a split body, so it cannot be patterned or mirrored yet"), "{copy}: {e}");
+        assert_eq!(s.doc.features.len(), features, "{copy}: nothing is added");
+    }
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [10, 0, 0], "body_name": "A", "name": "BoxA"}));
+    run(
+        &mut s,
+        "solid.split_body",
+        json!({"body": "A", "plane": {"origin": [20, 0, 0], "normal": [1, 0, 0]}, "keep_name_at": [12, 5, 5], "name": "Split1"}),
+    );
+    let e = s.execute("solid.mirror", &json!({"features": ["BoxA", "Split1"], "plane": "YZ"})).unwrap_err().to_string();
+    assert!(e.contains("Split1 cannot be patterned or mirrored yet"), "{e}");
+}
+
+/// #31010: a mirror of the issue's Surface Loft and the Remove of its `Fence` leaves the block
+/// closed at 15820 and no other body.
+#[test]
+fn mirror_of_the_issues_fence_and_its_remove_leaves_the_block_alone() {
+    let mut s = block_with_a_flat_corner();
+    copy_leaves(&mut s, "solid.mirror", &json!({"features": ["SurfaceLoft1", "Remove1"], "plane": "YZ"}), &["Block"]);
+    let (v, closed) = closed_block(&mut s);
+    assert!(closed && rel(v, 15820.0) < 1e-6, "{v} (closed: {closed})");
+}
+
+/// #31010: a Remove has no markers of its own (what it removes is gone); a pattern of a sheet and
+/// its Remove marks the sheet's copies, as the sheet's own pattern does.
+#[test]
+fn pattern_markers_of_a_remove_are_none() {
+    let mut s = block_and_a_sheet(false);
+    run(&mut s, "solid.remove", json!({"bodies": ["Sheet"], "name": "Remove1"}));
+    let at = |features: Value| {
+        let params = json!({"features": features, "dir1": [0, 1, 0], "count1": 3, "spacing1": 20});
+        let markers = s.pattern_markers("solid.pattern.rectangular", &params).unwrap();
+        let mut at: Vec<[i64; 3]> = markers.iter().map(|m| m.positions[0]).map(|p| [p.x, p.y, p.z].map(|c| (c * 1000.0).round() as i64)).collect();
+        at.sort_unstable();
+        at
+    };
+    assert_eq!(at(json!(["Remove1"])), Vec::<[i64; 3]>::new());
+    assert_eq!(at(json!(["F", "Remove1"])), [[27500, 20000, 5000], [27500, 40000, 5000]]);
+}
+
+/// #31010: the issue's other surface feature is still refused by a mirror and a pattern, saying
+/// which feature cannot be copied yet: Split Face.
 #[test]
 fn mirror_and_pattern_still_refuse_the_other_surface_features() {
     let mut s = block_with_a_flat_corner();
     let features = s.doc.features.len();
-    for name in ["SplitFace1", "Remove1"] {
+    for name in ["SplitFace1"] {
         for (copy, params) in [
             ("solid.mirror", json!({"features": [name], "plane": "YZ"})),
             ("solid.pattern.circular", json!({"features": [name], "axis": {"origin": [0, 0, 0], "dir": [0, 0, 1]}, "count": 2})),
@@ -10861,7 +11347,7 @@ mod combine_placement_reads {
             let text = format!(
                 "`{from}` was one of several placements of a part. Combining it made it independent: a copy at its placement, `{to}`, unlinked from the part. The other placements keep their link and places."
             );
-            let id = s.doc_mut().allocate_id()?;
+            let id = s.doc_mut().new_object_id()?;
             s.doc_mut().notes.push(solidcraft_doc::notes::Note { id, anchor: *anchor, text, hidden: false, component: 0, plane: None });
         }
         Ok((target, tools, done))
@@ -11759,4 +12245,131 @@ fn copies_of_a_closed_surface_loft_stay_surface_bodies() {
         let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
         check(&mut reopened, "reopened");
     }
+}
+
+/// Scale changes the measured width from 10 to 20: pitch changes from 24.87 to
+/// 19.87, so the far face remains at 59.74 from the seed's near face.
+#[test]
+fn rectangular_pattern_total_length_follows_intervening_scale() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "factor", "expression": "1", "unit": ""}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Seed"}));
+    run(&mut s, "solid.scale", json!({"bodies": ["Seed"], "factor": "factor", "origin": [0, 0, 0]}));
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Seed"], "dir1": [1,0,0], "distance1": "count_total", "count1": 3, "extent1": 59.74}));
+    for factor in [1, 2] {
+        run(&mut s, "parameters.change", json!({"name": "factor", "expression": factor.to_string()}));
+        let boxes = body_boxes(&mut s);
+        assert_eq!(boxes.len(), 3);
+        let near = boxes.iter().map(|b| b[0][0]).fold(f64::INFINITY, f64::min);
+        let far = boxes.iter().map(|b| b[1][0]).fold(f64::NEG_INFINITY, f64::max);
+        assert!((far - near - 59.74).abs() < 1e-6, "{boxes:?}");
+    }
+}
+
+/// A joined 10 mm boss is the replayed tool; the 100 mm panel is not its width.
+#[test]
+fn rectangular_pattern_total_length_measures_joined_boss_tool() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 20, "height": 2, "body_name": "Panel"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0,0,2], "operation": "join", "name": "Boss"}));
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"features": ["Boss"], "dir1": [1,0,0], "distance1": "count_total", "count1": 3, "extent1": 59.74}),
+    );
+    let f = s.doc.features.last().unwrap();
+    let matrices = solidcraft_doc::feature_pattern_matrices(&s.doc, &s.model.state(), f).unwrap();
+    for (m, x) in matrices.iter().zip([24.87, 49.74]) {
+        assert!((m[3][0] - x).abs() < 1e-6, "{m:?}");
+    }
+    assert_eq!(matrices.len(), 2);
+}
+
+/// Missing second-direction values leave one row; suppressing a second seed
+/// leaves the surviving 10 mm seed at pitch (59.74 - 10) / 2 = 24.87.
+#[test]
+fn rectangular_pattern_total_length_omits_missing_seeds_and_incomplete_rows() {
+    for second in [json!({"distance2":"count_total", "count2":2, "dir2":[0,1,0]}), json!({"distance2":"count_total", "count2":2, "extent2":40})] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"body_name":"A","name":"SeedA"}));
+        run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"corner":[0,20,0],"operation":"new_body","body_name":"B","name":"SeedB"}));
+        let mut p = json!({"bodies":["A","B"],"dir1":[1,0,0],"distance1":"count_total","count1":3,"extent1":59.74});
+        p.as_object_mut().unwrap().extend(second.as_object().unwrap().clone());
+        run(&mut s, "solid.pattern.rectangular", p);
+        run(&mut s, "timeline.suppress", json!({"feature":"SeedB","suppressed":true}));
+        let boxes = body_boxes(&mut s);
+        assert_eq!(boxes.len(), 3, "{boxes:?}");
+        for (bb, x) in boxes.iter().zip([0.0, 24.87, 49.74]) {
+            assert!((bb[0][0] - x).abs() < 1e-6, "{boxes:?}");
+        }
+        assert!(s.model.result(s.doc.features.last().unwrap().id).unwrap().warning.is_some());
+    }
+}
+
+#[test]
+fn rectangular_pattern_total_length_refuses_component_selectors() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name":"Part","grounded":false}));
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10}));
+    run(&mut s, "component.activate", json!({"component":"Root"}));
+    let before = body_boxes(&mut s);
+    let err = s
+        .execute(
+            "solid.pattern.rectangular",
+            &json!({
+                "components":["Part"],"dir1":[1,0,0],"distance1":"count_total","count1":3,"extent1":59.74
+            }),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("Total Length"), "{err}");
+    assert_eq!(body_boxes(&mut s), before);
+}
+
+/// An invalid legacy component pattern must not prevent a later pattern placing
+/// its copies: a 10 mm part at offsets 30 and 60 has its far face at 70.
+#[test]
+fn rectangular_pattern_total_length_invalid_component_does_not_block_others() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name":"Part","grounded":false}));
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10}));
+    run(&mut s, "component.activate", json!({"component":"Root"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"components":["Part"],"dir1":[1,0,0],"count1":2,"spacing1":20}));
+    let bad_id = s.doc.features.last().unwrap().id;
+    run(&mut s, "solid.pattern.rectangular", json!({"components":["Part"],"dir1":[1,0,0],"count1":3,"spacing1":30}));
+    if let solidcraft_doc::FeatureKind::Pattern { pattern: solidcraft_doc::PatternKind::Rectangular { distance1, extent1, .. }, .. } =
+        &mut Arc::make_mut(&mut s.doc).features.iter_mut().find(|f| f.id == bad_id).unwrap().kind
+    {
+        *distance1 = solidcraft_doc::PatternDistance::CountTotal;
+        *extent1 = Some("59.74 mm".into());
+    }
+    let error = solidcraft_doc::reconcile_component_patterns(Arc::make_mut(&mut s.doc), &s.model.state()).unwrap_err();
+    assert!(error.to_string().contains("total length requires body or feature seeds"), "{error}");
+    let boxes = body_boxes(&mut s);
+    assert!((boxes.iter().map(|b| b[1][0]).fold(f64::NEG_INFINITY, f64::max) - 70.0).abs() < 1e-6, "{boxes:?}");
+}
+
+/// Failed transforms must reach the command reply, including for the pre-existing
+/// Quantity and Extent mode. The zero extent is invalid independently of seed size.
+#[test]
+fn invalid_component_pattern_reports_transform_reason() {
+    let mut s = Session::default();
+    placed_box_component(&mut s, "Part");
+    let pattern = run(&mut s, "solid.pattern.rectangular", json!({"components":["Part"],"dir1":[1,0,0],"count1":2,"spacing1":20}));
+    let id = pattern["feature"].as_u64().unwrap();
+    let feature = Arc::make_mut(&mut s.doc).features.iter_mut().find(|f| f.id == id).unwrap();
+    if let solidcraft_doc::FeatureKind::Pattern { pattern: solidcraft_doc::PatternKind::Rectangular { distance1, extent1, .. }, .. } =
+        &mut feature.kind
+    {
+        *distance1 = solidcraft_doc::PatternDistance::CountExtent;
+        *extent1 = Some("0 mm".into());
+    } else {
+        panic!("expected rectangular pattern");
+    }
+    // A one-instance pattern places no copies, so the command asks reconciliation
+    // for the reason and includes the failed pattern's diagnostic in its reply.
+    let reply = run(&mut s, "solid.pattern.rectangular", json!({"components":["Part"],"dir1":[0,1,0],"count1":1,"spacing1":30}));
+    let warning = reply["warning"].as_str().expect("placement warning");
+    assert!(warning.contains("no copy was placed:"), "{reply}");
+    assert!(warning.contains(&format!("component pattern {id}:")), "{reply}");
+    assert!(warning.contains("the pattern's extent must be greater than zero"), "{reply}");
 }
