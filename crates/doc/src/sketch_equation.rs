@@ -2,8 +2,10 @@
 //! design's parameters. The formulas are evaluated at evenly spaced values of the curve's
 //! variable; the sketch draws a cubic fit spline through those points. How many points: as many
 //! as it takes for the spline to stay within the curve's tolerance of the formulas, checked
-//! between the points, up to the most a spline takes. When the parameters change, the same
-//! number of points is placed again (`Document::apply_equation_values`), before every solve.
+//! between the points, up to the most a spline takes. When the parameters change, a plane
+//! curve's same number of points is placed again (`Document::apply_equation_values`), before
+//! every solve; so are a 3D curve's, unless they no longer keep it within its tolerance: then
+//! it is fitted again as a new curve is, unless a 3D constraint names it.
 //!
 //! A `z` formula (#12662) gives a 3D curve: the sketch keeps it as a drawn 3D curve (a wire),
 //! whose smooth spline is the centripetal Catmull–Rom curve through the points, so the same
@@ -433,7 +435,8 @@ pub fn fit3(vals: &BTreeMap<String, Value>, eq: &EquationCurve) -> Result<Equati
 
 impl crate::Document {
     /// Place the points of the sketch's equation curves where their formulas put them now (in
-    /// place), with the number of points each has. Their points are fixed, so the solve keeps
+    /// place), with the number of points each has; a 3D curve those points no longer keep within
+    /// its tolerance is fitted again. Their points are fixed, so the solve keeps
     /// them there; a 3D curve's fit points are the drawn 3D curve's, which the solve does not
     /// touch. A curve that is gone or is no longer of the kind it was made as is left as it is.
     pub fn apply_equation_values(&self, vals: &BTreeMap<String, Value>, sk: &mut Sketch) -> Result<()> {
@@ -442,10 +445,23 @@ impl crate::Document {
             if eq.is_3d() {
                 let Some(wi) = sk.wire_index(&eq.curve) else { continue };
                 let Some(w) = sk.wires.get(wi).filter(|w| w.link.is_none()) else { continue };
-                // The same number of points, but whether the curve closes comes from the points
-                // the formulas give now, not from the ones it had (#12662).
+                // The same number of points while they keep the curve within its tolerance, so
+                // a fit point named by its index stays the same point. When they no longer do (a
+                // bigger radius, a longer range), the curve is fitted again as a new one is, and
+                // a rebuilt design has the curve a fresh one has (#29376). A curve a 3D
+                // constraint names keeps its points: the constraint names a fit point by its
+                // index. Whether the curve closes comes from the points the formulas give now,
+                // not from the ones it had (#12662).
                 let count = w.fit.len();
                 let fit = sample3(vals, &eq, count, None).map_err(|e| DocError::Expr(format!("equation curve {}: {e}", eq.curve)))?;
+                let held = || sk.wire_constraints.iter().any(|c| c.kind.wires().contains(&eq.curve.as_str()));
+                if fit.deviation > eq.tolerance
+                    && !held()
+                    && let Ok(refit) = fit3(vals, &eq)
+                {
+                    sk.refit_equation_wire(wi, &refit.points)?;
+                    continue;
+                }
                 sk.place_equation_wire_points(wi, &fit.points)?;
                 continue;
             }

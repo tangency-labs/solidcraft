@@ -480,6 +480,69 @@ fn a_3d_curve_from_a_formula_is_a_wire_that_follows_its_parameter() {
     assert!(reopened.iter().all(|p| (p.z - (15.0 + p.x * p.x / 10.0)).abs() < 1e-9), "{reopened:?}");
 }
 
+/// A helix of radius `r`, two turns, in a 3D sketch `S`.
+fn helix(s: &mut Session, r: &str) -> String {
+    run(s, "parameters.add", json!({"name": "r", "expression": r}));
+    run(s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(s, "sketch.options", json!({"sketch_3d": true}));
+    let made = run(s, "sketch.equation_curve", json!({"x": "r * cos(360 * t)", "y": "r * sin(360 * t)", "z": "4 * t", "start": 0, "end": 2}));
+    run(s, "sketch.finish", json!({}));
+    made["curve"].as_str().unwrap().to_string()
+}
+
+/// A radius changed by its parameter so far that the curve's points no longer keep it within
+/// its tolerance: the curve is fitted again, to the curve a new design of that radius has
+/// (#29376).
+#[test]
+fn a_3d_curve_its_parameter_takes_out_of_tolerance_is_the_curve_a_new_design_has() {
+    let mut changed = Session::default();
+    let id = helix(&mut changed, "10 mm");
+    let small = wire_points(&changed, &id).len();
+    run(&mut changed, "parameters.change", json!({"name": "r", "expression": "200 mm"}));
+    no_trouble(&changed);
+    let mut fresh = Session::default();
+    let new_id = helix(&mut fresh, "200 mm");
+    let (got, want) = (wire_points(&changed, &id), wire_points(&fresh, &new_id));
+    assert!(want.len() > small, "{} {small}", want.len());
+    assert_eq!(got.len(), want.len());
+    assert!(got.iter().zip(&want).all(|(a, b)| a.dist(*b) < 1e-9), "{got:?}");
+}
+
+/// A change its points still follow within the tolerance keeps them, so a fit point named by
+/// its index stays the same point.
+#[test]
+fn a_3d_curve_its_points_still_follow_keeps_them() {
+    let mut s = Session::default();
+    let id = helix(&mut s, "10 mm");
+    let before = wire_points(&s, &id);
+    run(&mut s, "parameters.change", json!({"name": "r", "expression": "5 mm"}));
+    no_trouble(&s);
+    let after = wire_points(&s, &id);
+    assert_eq!(before.len(), after.len());
+    // Each point keeps its turn and height, at half the radius.
+    assert!(
+        before.iter().zip(&after).all(|(a, b)| (b.x - a.x / 2.0).abs() < 1e-9 && (b.y - a.y / 2.0).abs() < 1e-9 && (b.z - a.z).abs() < 1e-9),
+        "{after:?}"
+    );
+}
+
+/// A 3D constraint names a fit point by its index, so a curve one names keeps its points even
+/// out of its tolerance.
+#[test]
+fn a_3d_curve_a_constraint_names_keeps_its_points() {
+    let mut s = Session::default();
+    let id = helix(&mut s, "10 mm");
+    let before = wire_points(&s, &id).len();
+    run(&mut s, "sketch.edit", json!({"sketch": "S"}));
+    // A line from the curve's end (two turns up: (10, 0, 8)), held to it by a 3D constraint.
+    let line = run(&mut s, "sketch.line3d", json!({"points": [[10, 0, 8], [0, 0, 20]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{id}.end"), "b": format!("{line}.start")}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert!(solved(&s).wire_constraints.iter().any(|c| c.kind.wires().contains(&id.as_str())), "the line is held to the curve's end");
+    run(&mut s, "parameters.change", json!({"name": "r", "expression": "200 mm"}));
+    assert_eq!(wire_points(&s, &id).len(), before);
+}
+
 /// A circle swept up a 3D curve from a formula: the path is a line straight up, so the sweep is a
 /// tube 30 long.
 #[test]
