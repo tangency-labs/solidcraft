@@ -474,6 +474,16 @@ impl Body {
 }
 
 impl BodyGuard<'_> {
+    /// The body's current order, for a caller already holding its lock.
+    pub(crate) fn own_order(&self) -> Order {
+        Order {
+            split_edges: 0,
+            faces: self.face_list().to_vec(),
+            edges: self.edge_list().to_vec(),
+            vertices: self.vertex_list().to_vec(),
+        }
+    }
+
     /// How many times the B-rep has been open to change ([`Held::edits`]).
     pub(crate) fn edits(&self) -> u64 {
         self.0.edits
@@ -873,13 +883,7 @@ impl Body {
     /// ([`crate::pick::edges`], [`crate::pick::vertices`]) give indices into these lists.
     #[must_use]
     pub fn own_order(&self) -> Order {
-        let g = self.lock();
-        Order {
-            split_edges: 0,
-            faces: g.face_list().to_vec(),
-            edges: g.edge_list().to_vec(),
-            vertices: g.vertex_list().to_vec(),
-        }
+        self.lock().own_order()
     }
 
     /// A deep copy with `order` mapped to the copy's own entity IDs. The ordering of each
@@ -2080,6 +2084,49 @@ mod tests {
         assert_eq!(body.content(), before);
         assert_eq!(body.edits_now(), seen);
         assert!(body.take_from_same(&built, &before).is_ok());
+    }
+
+    /// The refusal read under rollback also belongs to the session report.
+    /// Calling user code again after commit could unwind with the edit kept.
+    #[test]
+    fn a_body_edit_asks_its_answer_once_before_committing() {
+        struct Once {
+            asked: std::cell::Cell<bool>,
+            refuses: bool,
+        }
+        impl crate::session::Answer for Once {
+            fn refusal(&self) -> Option<Error> {
+                assert!(!self.asked.replace(true), "asked again after the edit");
+                self.refuses.then_some(Error::NoRoom)
+            }
+        }
+        for refuses in [false, true] {
+            let mut k = Kernel::default();
+            let body = Body::from_kernel(
+                primitives::create_box(&mut k, Vec3::ZERO, 1.0, 1.0, 1.0).unwrap(),
+            );
+            let before = body.content();
+            let vertices = body.lock().vertices().len();
+            let _ = crate::session::take_failure_code();
+            let answer = with_body("one answer", &body, |_, b| {
+                b.add_vertex(Vec3::new(4.0, 5.0, 6.0))?;
+                Ok(Once {
+                    asked: std::cell::Cell::new(false),
+                    refuses,
+                })
+            })
+            .unwrap();
+            assert!(answer.asked.get());
+            assert_eq!(
+                body.lock().vertices().len(),
+                vertices + usize::from(!refuses)
+            );
+            assert_eq!(body.content() == before, refuses);
+            assert_eq!(
+                crate::session::take_failure_code(),
+                refuses.then(|| Error::NoRoom.failure_code("one answer"))
+            );
+        }
     }
 
     #[test]

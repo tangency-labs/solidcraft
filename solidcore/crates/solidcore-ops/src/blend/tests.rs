@@ -1142,6 +1142,91 @@ fn the_fit_belongs_to_the_plate_that_refused_the_round() {
     }
 }
 
+/// A diagnostic on the private copy can find a continuation, find none,
+/// or fail. None of those answers describes a body that has moved.
+#[test]
+fn a_chain_diagnosis_is_current_only_while_the_picks_are() {
+    for ordered in [false, true] {
+        for answer in [
+            Ok(Some((0usize, 1usize))),
+            Ok(None),
+            Err(SolidError::sm_err("chain_runs_on")),
+        ] {
+            let plate = crate::make_box([0.; 3], [40., 30., 6.]).unwrap();
+            let selected = plate.content();
+            let order = ordered.then(|| plate.own_order());
+            let got = measure_picks(
+                "chain_runs_on",
+                &plate,
+                &selected,
+                order.as_ref(),
+                |_, _, _| {
+                    std::thread::scope(|s| s.spawn(|| moved(&plate)).join().unwrap());
+                    answer
+                },
+            );
+            assert_eq!(got, Err(Error::ChangedMeanwhile), "ordered {ordered}");
+            assert_ne!(plate.content(), selected);
+        }
+    }
+}
+
+/// A concurrent move must not mask cancellation or exhausted fuel.
+#[test]
+fn a_chain_diagnosis_keeps_a_stop_during_the_measure() {
+    let plate = crate::make_box([0.; 3], [40., 30., 6.]).unwrap();
+    let token = crate::cancel::CancelToken::new();
+    let shift = || std::thread::scope(|s| s.spawn(|| moved(&plate)).join().unwrap());
+    let selected = plate.content();
+    let cancelled = crate::cancel::within(&token, || {
+        measure_picks("chain_runs_on", &plate, &selected, None, |_, _, _| {
+            shift();
+            token.cancel();
+            Ok(())
+        })
+    });
+    assert_eq!(cancelled, Err(Error::Cancelled));
+    assert_ne!(plate.content(), selected);
+    let selected = plate.content();
+    let out = crate::fuel::within(crate::fuel::Fuel::Limit(10_000), || {
+        measure_picks("chain_runs_on", &plate, &selected, None, |k, _, _| {
+            shift();
+            for _ in 0..=10_000 {
+                k.check_cancelled("chain_runs_on")?;
+            }
+            Ok(())
+        })
+    });
+    assert_ne!(plate.content(), selected);
+    assert!(
+        matches!(
+            out,
+            Err(Error::OutOfFuel {
+                op: "chain_runs_on",
+                ..
+            })
+        ),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn a_cancelled_band_search_stops_before_reading_a_plain_face() {
+    let plate = crate::make_box([0.; 3], [40., 30., 6.]).unwrap();
+    let selected = plate.content();
+    let order = plate.own_order();
+    let token = crate::cancel::CancelToken::new();
+    token.cancel();
+    crate::cancel::within(&token, || {
+        for picks in [None, Some(&order)] {
+            let got = band_features::round_over(&plate, &selected, picks, &[0], &[1.], |_, _| {
+                panic!("a plain face has no islands")
+            });
+            assert_eq!(got, Err(Error::Cancelled));
+        }
+    });
+}
+
 #[test]
 fn the_rim_plan_requires_the_selected_plate() {
     let plate = crate::make_box([0.; 3], [40., 30., 6.]).unwrap();
@@ -1154,6 +1239,7 @@ fn the_rim_plan_requires_the_selected_plate() {
             edges: &[0],
             each: &[1.],
             edge_turns: &[],
+            split: SplitEnds::No,
         };
         assert_eq!(
             chain_runs_on(&plate, &selected, order, &[0]),
@@ -1263,5 +1349,9 @@ fn a_poisoned_selection_refuses_both_copy_orders() {
             copy_for_picks(&plate, &selected, picks),
             Err(Error::ChangedMeanwhile)
         ));
+        let got = band_features::round_over(&plate, &selected, picks, &[0], &[1.], |_, _| {
+            panic!("a poisoned selection cannot be used")
+        });
+        assert_eq!(got, Err(Error::ChangedMeanwhile));
     }
 }

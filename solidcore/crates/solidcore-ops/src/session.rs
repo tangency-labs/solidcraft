@@ -1262,6 +1262,27 @@ pub fn with_body<T: Answer>(
     with_body_content(call, body, None, f).map(|(r, _)| r)
 }
 
+/// Ask the answer once while the edit can still be rolled back. The
+/// session reports that same decision after releasing the body, without
+/// invoking the caller's `Answer::refusal` again after commit.
+struct EditAnswer<T> {
+    value: T,
+    refusal: Option<Error>,
+}
+
+impl<T: Answer> EditAnswer<T> {
+    fn new(value: T) -> Self {
+        let refusal = value.refusal();
+        Self { value, refusal }
+    }
+}
+
+impl<T> Answer for EditAnswer<T> {
+    fn refusal(&self) -> Option<Error> {
+        self.refusal.clone()
+    }
+}
+
 /// Keep the call's refusal visible to the session alongside the content
 /// it left. The body can become unfinished while we wait for its lock.
 struct Guarded<T, C = crate::body::Content>(Result<(T, C)>);
@@ -1338,7 +1359,10 @@ pub(crate) fn with_body_content<T: Answer>(
     run_on(call, &[("brep", body)], |k| {
         let mut b = body.lock();
         if let Some(answer) = Guarded::refused(call, body, &b, selection) {
-            return Ok(answer);
+            drop(b);
+            return Ok(Guarded(
+                answer.0.map(|(v, left)| (EditAnswer::new(v), left)),
+            ));
         }
         let edits = b.edits();
         if crate::body::changed_since_expected(body, edits) {
@@ -1352,7 +1376,7 @@ pub(crate) fn with_body_content<T: Answer>(
         let r = catch_unwind(AssertUnwindSafe(|| {
             b.editing(|brep| {
                 brep.with_rollback(
-                    |br| f(k, br),
+                    |br| f(k, br).map(EditAnswer::new),
                     |result| {
                         committed = kept(result);
                         committed
@@ -1373,6 +1397,7 @@ pub(crate) fn with_body_content<T: Answer>(
             .map(|value| Guarded(Ok((value, left))))
     })?
     .0
+    .map(|(answer, left)| (answer.value, left))
 }
 
 /// [`with_body`] for an edit that proves its input and its result (a [`crate::Contract::Proved`]
@@ -1413,7 +1438,7 @@ pub(crate) fn with_body_proof<T: Answer>(
         let r = b.for_proof(|brep, proof| {
             catch_unwind(AssertUnwindSafe(|| {
                 brep.with_rollback(
-                    |br| f(k, br, proof, &mut made),
+                    |br| f(k, br, proof, &mut made).map(EditAnswer::new),
                     |result| {
                         committed = kept(result);
                         committed
@@ -1435,6 +1460,7 @@ pub(crate) fn with_body_proof<T: Answer>(
         drop(b);
         r.unwrap_or_else(|p| resume_unwind(p))
     })
+    .map(|answer| answer.value)
 }
 
 /// [`with_body`] for a ray fire (#24499): `f` gets, beside the B-rep, the slot of the search
@@ -1470,7 +1496,7 @@ pub(crate) fn with_body_rays<T: Answer>(
         let r = b.for_rays(|brep, rays| {
             catch_unwind(AssertUnwindSafe(|| {
                 brep.with_rollback_on_write(
-                    |br| f(k, br, rays),
+                    |br| f(k, br, rays).map(EditAnswer::new),
                     |result| {
                         committed = kept(result);
                         committed
@@ -1486,18 +1512,19 @@ pub(crate) fn with_body_rays<T: Answer>(
         drop(b);
         r.unwrap_or_else(|p| resume_unwind(p))
     })
+    .map(|answer| answer.value)
 }
 
 /// Whether [`with_body`] keeps the edit that answered `r`: an answer that is no refusal, of a
 /// call not cancelled part way and not out of fuel (such a call returns no result
 /// ([`run_with`]): its edit goes too).
-fn kept<T: Answer>(r: &solidcore::Result<T>) -> bool {
+fn kept<T>(r: &solidcore::Result<EditAnswer<T>>) -> bool {
     let stopped = crate::cancel::is_cancelled();
     STOPPED.with(|d| d.set(Some(stopped)));
     // out of fuel part way: no result either, so the edit goes
     let empty = TANK.with(|t| t.borrow().as_ref().and_then(CancelToken::out_of_fuel));
     EMPTY.with(|d| d.set(Some(Empty(empty))));
-    r.as_ref().is_ok_and(|v| v.refusal().is_none()) && !stopped && empty.is_none()
+    r.as_ref().is_ok_and(|v| v.refusal.is_none()) && !stopped && empty.is_none()
 }
 
 /// Runs a measure with a read-only form on the kernel, under one lock of `body`: `read`
@@ -1520,10 +1547,10 @@ pub(crate) fn read_else_edit<T: Answer>(
         let found = b.content();
         let mut refused = false;
         let r = catch_unwind(AssertUnwindSafe(|| match read(k, &b)? {
-            Some(v) => Ok(v),
+            Some(v) => Ok(EditAnswer::new(v)),
             None => b.editing(|brep| {
                 brep.with_rollback(
-                    |br| edit(k, br),
+                    |br| edit(k, br).map(EditAnswer::new),
                     |result| {
                         refused = !kept(result);
                         !refused
@@ -1538,6 +1565,7 @@ pub(crate) fn read_else_edit<T: Answer>(
         drop(b);
         r.unwrap_or_else(|p| resume_unwind(p))
     })
+    .map(|answer| answer.value)
 }
 
 /// Runs `f`, which only reads `body`, on the kernel. The body is read under its guard, released
@@ -1583,7 +1611,10 @@ pub(crate) fn read_held<T: Answer>(
 
 /// Reads a body within a running kernel call. Release the unchanged body before sending
 /// a panic on to the session, so a failed read does not poison the input.
-pub(crate) fn read_locked<T>(body: &Body, f: impl FnOnce(&crate::body::BodyGuard<'_>) -> T) -> T {
+pub(crate) fn read_locked<'body, T>(
+    body: &'body Body,
+    f: impl FnOnce(&crate::body::BodyGuard<'body>) -> T,
+) -> T {
     let b = body.lock();
     let r = catch_unwind(AssertUnwindSafe(|| f(&b)));
     drop(b);
