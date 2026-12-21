@@ -2655,7 +2655,7 @@ pub(super) fn sharpen_inside_rounds(
 /// must ride on a collapsing support. A strip whose other support survives is
 /// already handled by mating its rails in the offset executive.
 fn collapsed_round_rim(
-    k: &Kernel,
+    k: &mut Kernel,
     b: &mut Brep,
     faces: &[FaceId],
     open: &[FaceId],
@@ -2685,15 +2685,19 @@ fn collapsed_round_rim(
     for &f in faces {
         k.check_cancelled(OP)?;
         if !open.contains(&f) {
-            if let Some(supports) = inside_round_supports(k, b, f, open, wall, true)? {
-                rounds.insert(f, supports);
+            match inside_round_supports(k, b, f, open, wall, true) {
+                Ok(Some(section)) => {
+                    rounds.insert(f, section);
+                }
+                Err(e) if e.is_defect() || e.is_unported_or_cancelled() => return Err(e),
+                _ => {}
             }
         }
     }
     let mut has_nested_round = false;
-    for support in rounds.values().flatten() {
+    for support in rounds.values().flat_map(|section| section.supports) {
         k.check_cancelled(OP)?;
-        if rounds.contains_key(support) {
+        if rounds.contains_key(&support) {
             has_nested_round = true;
             break;
         }
@@ -2719,7 +2723,10 @@ fn collapsed_round_rim(
             let Some(neighbour) = face_across(b, edge, cap)? else {
                 break;
             };
-            let Some(&[a, z]) = rounds.get(&neighbour) else {
+            let Some(InsideRound {
+                supports: [a, z], ..
+            }) = rounds.get(&neighbour).copied()
+            else {
                 break;
             };
             let other = if a == cap {
@@ -2734,11 +2741,112 @@ fn collapsed_round_rim(
             }
             has_collapsed_support |= rounds.contains_key(&other);
         }
-        if has_collapsed_support && members.len() == edges.len() {
+        if has_collapsed_support
+            && members.len() == edges.len()
+            && rim_contacts_proved(k, b, &members, &rounds)?
+        {
             rims.extend(members);
         }
     }
     Ok(rims)
+}
+
+#[derive(Clone, Copy)]
+struct InsideRound {
+    supports: [FaceId; 2],
+    rails: [EdgeId; 2],
+}
+
+/// Recognition only nominates the rails. Prove the contacts on the actual
+/// support faces before allowing the round to stop bounding the cavity.
+fn rim_contacts_proved(
+    k: &mut Kernel,
+    b: &mut Brep,
+    rim: &BTreeSet<FaceId>,
+    rounds: &BTreeMap<FaceId, InsideRound>,
+) -> Result<bool> {
+    use crate::query::tangent_edge::{tangent_all_along, Tangency};
+
+    let certify = std::mem::replace(&mut k.certify_geometry, true);
+    let answer = (|| {
+        let mut sections = rim.clone();
+        for f in rim {
+            k.check_cancelled(OP)?;
+            let Some(section) = rounds.get(f) else {
+                return Ok(false);
+            };
+            sections.extend(
+                section
+                    .supports
+                    .into_iter()
+                    .filter(|support| rounds.contains_key(support)),
+            );
+        }
+        for f in sections {
+            k.check_cancelled(OP)?;
+            let Some(section) = rounds.get(&f) else {
+                return Ok(false);
+            };
+            if !recorded_round_supports_match(k, b, f, section.supports)? {
+                return Ok(false);
+            }
+            for edge in section.rails {
+                let angle = TANGENCY_TOL_DEG * crate::math::PI / 180.0;
+                match tangent_all_along(k, b, edge, angle) {
+                    Ok(Some(Tangency::Tangent)) => {}
+                    Err(e) if e.is_defect() || e.is_unported_or_cancelled() => return Err(e),
+                    _ => return Ok(false),
+                }
+            }
+        }
+        Ok(true)
+    })();
+    k.certify_geometry = certify;
+    answer
+}
+
+/// An exact round's copied supports give its section and common axis.
+/// Compare them with the current neighbours over the section's reach.
+/// A cylindrical section without a definition has two planar supports,
+/// whose tangency is proved separately over its rails.
+fn recorded_round_supports_match(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    neighbours: [FaceId; 2],
+) -> Result<bool> {
+    use crate::query::same_surface::{same_surface, Analytic};
+    use crate::surface::procedural_blend::BlendRef;
+    use crate::topology::face::p2::surface;
+
+    let Some(source) = surface(b, f)? else {
+        return Ok(false);
+    };
+    let Some(BlendRef::Exact { round, .. }) = source.procedural_blend() else {
+        return Ok(true);
+    };
+    let [Some(a), Some(z)] = [surface(b, neighbours[0])?, surface(b, neighbours[1])?] else {
+        return Ok(false);
+    };
+    let [Some(first), Some(last)] = [round.support(0), round.support(1)] else {
+        return Ok(false);
+    };
+    let bounds = crate::query::api_queries::face_bounding_box(k, b, f, true)?;
+    let tolerance = b.tolerance();
+    let agrees = |one: &Surface, other: &Surface| -> Result<bool> {
+        let as_plane = |s: &Surface| match AnalyticSupport::of(s).map(|a| a.implicit()) {
+            Some(Implicit::Plane { origin, normal }) => Some(Analytic::Plane {
+                point: origin,
+                normal,
+            }),
+            _ => None,
+        };
+        match (as_plane(one), as_plane(other)) {
+            (Some(one), Some(other)) => same_surface(&one, &other, tolerance, &bounds),
+            _ => Ok(one.same_analytic_surface(other, tolerance, &bounds) == Some(true)),
+        }
+    };
+    Ok((agrees(first, a)? && agrees(last, z)?) || (agrees(first, z)? && agrees(last, a)?))
 }
 
 /// Read the radius from the cylinder or the exact rolling-ball definition. The
@@ -2750,7 +2858,7 @@ fn inside_round_supports(
     open: &[FaceId],
     wall: f64,
     collapsed: bool,
-) -> Result<Option<[FaceId; 2]>> {
+) -> Result<Option<InsideRound>> {
     use crate::blend::fillet_section::interval::Ivl;
     use crate::surface::procedural_blend::{exact::ExactClass, BlendRef};
 
@@ -2834,7 +2942,10 @@ fn inside_round_supports(
     if !round.size.is_finite() || (round.size - radius).abs() > tol {
         return Ok(None);
     }
-    Ok(Some([a, z]))
+    Ok(Some(InsideRound {
+        supports: [a, z],
+        rails: [*first, *last],
+    }))
 }
 
 /// Bound the section's turn from its analytic chart. For a turn a the
