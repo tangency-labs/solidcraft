@@ -134,7 +134,8 @@ pub use unrouted::{
     loft_regions_shaped, loft_sheet_planar_g1, loft_sheet_shaped, loft_sheet_space_with_rails_joined, loft_sheet_space_with_rails_legacy_sides,
     loft_sheet_square_ends, loft_with_rails_shaped, match_surface, mesh_body, offset_loop, offset_on_face, offset_tool, patch_region,
     planar_regions_boolean_with_history, reduce_mesh, repair, replace_matched_face, ruled_surface_with, sew_touching_traced,
-    split_sheet_where_it_cuts, stitch_split, stop_at_bodies, sweep_helix_mesh, thicken_opposite_sides, trim_sheet_keep, untrim,
+    split_body_not_continued, split_sheet_where_it_cuts, stitch_split, stop_at_bodies, sweep_helix_mesh, thicken_opposite_sides, trim_sheet_keep,
+    untrim,
 };
 
 pub mod affine;
@@ -231,7 +232,7 @@ pub use solidcraft_kernel_api::op_values::{
     MAX_CHAIN_POINTS, MAX_FAIR_ITERATIONS, MAX_LOFT_RAILS, MAX_NETWORK_CURVES, MAX_TRIANGLES, MeetingEdge, MorphMapMode, MorphOptions,
     MorphProjection, OffsetFrom, OpenStretch, PLANAR_FIT_TOL, PatchReport, PatchSpec, PrismSection, RadiusSpline, RebuiltFace, RefusedFace,
     RepairOptions, RepairReport, Ruled, RuledCorners, RuledMode, RunArc, SeamHeal, SectionNearest, SewnGap, SpaceLoftSection, Straight, StraightBy,
-    SurfSpec, SurfaceKind, Taper, ToleranceHeal, UntrimHoles,
+    SurfSpec, SurfaceKind, TANGENT_FOLLOWS_THE_SURFACE, Taper, ToleranceHeal, UntrimHoles,
 };
 /// The record's planar region boundaries and their history, as solidcore's adapter names them.
 pub use solidcraft_kernel_api::record::{BoundaryLoop, InputBoundary, RegionWithHistory};
@@ -240,8 +241,8 @@ pub use solidcraft_kernel_api::watch;
 /// kernel-api's value types the application names at the root, in every build: the same items the
 /// solidcore adapter re-exports, so the stub build has them too.
 pub use solidcraft_kernel_api::{
-    ChamferSide, Construction, Continuity, DraftCorner, EndChamfer, ErrorCode, FilletOverflow, FilletTurn, OffsetCause, RailFit, SweepOrientation,
-    TrimKeep,
+    ChamferSide, Construction, Continuity, DraftCorner, EndChamfer, ErrorCode, FilletOverflow, FilletTurn, OffsetCause, OffsetCorners,
+    OffsetKeptApart, RailFit, SweepOrientation, TrimKeep,
 };
 /// What a body's check found, kernel-api's, in every build.
 pub use solidcraft_kernel_api::{Checked, NotChecked};
@@ -397,14 +398,17 @@ pub mod stub;
 mod surface_ops;
 #[cfg(feature = "solidcore")]
 pub use surface_ops::{
-    blend_between, copy_faces, extend, extend_surface, extend_surface_noted, morph_surface, patch_edges, patch_edges_on_face, remove_faces,
-    reverse_faces, stitch, unstitch,
+    as_surface, blend_between, copy_faces, extend, extend_surface, extend_surface_noted, morph_surface, patch_edges, patch_edges_on_face,
+    remove_faces, reverse_faces, stitch, stitch_at_requested_tolerance, unstitch,
 };
 #[cfg(feature = "solidcore")]
 pub mod surfaces;
 pub mod tessellate;
 pub mod threads;
 pub mod topology;
+/// T-splines: cages built, read, split and merged, and their sheets, by the kernel that runs the
+/// call.
+pub mod tspline;
 pub mod validity;
 
 pub use axes::{
@@ -427,7 +431,7 @@ pub use rigor::with_rigor;
 pub use runtime::{Stop, for_each_on_threads, kernel_thread, map_on_threads, stop_token};
 /// The facts about a body's faces against a pull ([`pull_side_facts`]): kernel-api's types.
 pub use solidcraft_kernel_api::pull_side;
-pub use validity::{SmlibCheck, Validity, largest_gap, validity};
+pub use validity::{Crossing, SmlibCheck, Validity, crossing, largest_gap, validity};
 
 use solidcraft_kernel_api::OpKind;
 
@@ -481,14 +485,26 @@ mod tests {
 #[cfg(test)]
 mod bead_names {
     use crate::bead::{
-        self, AngleRange, BeadFace, BeadStop, BeadStretch, End, HoleUnder, JointRead, Meet, MeetRead, Placed, PlacedStop, Run, Size, StopCause,
+        self, AngleRange, BeadFace, BeadStop, BeadStretch, Chain, CornerRead, End, HoleUnder, JointRead, Meet, MeetRead, OutsideCorners, Placed,
+        PlacedStop, Run, Size, StopCause,
     };
     use crate::{Body, Result};
 
     #[test]
     fn bead_gives_what_welds_call_in_both_builds() {
-        let _: fn(&Body, &[Run], BeadFace, &[[f64; 2]], &[Option<Vec<[f64; 2]>>], [End; 2]) -> Result<Body> = bead::weld;
-        let _: fn(&[&Body], &[Placed], BeadFace, &[[f64; 2]], [End; 2], &[Option<f64>]) -> Result<(Body, Vec<PlacedStop>)> = bead::weld_among;
+        type Within<'a> = &'a [Option<Vec<[f64; 2]>>];
+        let _ = |b: &Body, r: &[Run], s: &[[f64; 2]], w: Within, e: [End; 2]| -> Result<(Body, Vec<CornerRead>)> {
+            bead::weld(b, r, BeadFace::Arc(0.0), s, w, e, &OutsideCorners::default())
+        };
+        let _ = |p: &[&Body], j: &[Placed], s: &[[f64; 2]], e: [End; 2], w: Within| -> Result<(Body, Vec<PlacedStop>, Vec<CornerRead>)> {
+            bead::weld_among(p, j, BeadFace::Arc(0.0), s, e, &[], w, &OutsideCorners::default())
+        };
+        let _: fn(&Body, &Run, BeadFace, f64) -> Result<Vec<BeadStretch>> = bead::run_stretches;
+        let _: fn(&Body, usize, Option<[usize; 2]>) -> Result<AngleRange> = bead::angle_range;
+        let _: fn(&[[[f64; 3]; 2]], &[f64], f64) -> Option<Chain> = bead::chain;
+        let _: fn(&Chain, &[f64], &[[f64; 2]]) -> Vec<Option<Vec<[f64; 2]>>> = bead::chain_stretches;
+        let _: fn(&Chain, &[Vec<[f64; 3]>], &[f64], f64) -> [f64; 3] = bead::chain_point;
+        let _: fn(&Chain, &[Vec<[f64; 3]>], &[f64], [f64; 3]) -> f64 = bead::chain_place;
         let _ = |p: &[&Body], j: &[Placed], s: &[[f64; 2]]| -> Result<Vec<HoleUnder>> { bead::holes_under(p, j, BeadFace::Arc(0.0), s) };
         let _ = |p: &[&Body], j: &[Placed], s: &[[f64; 2]]| -> Result<Vec<HoleUnder>> { bead::holes_under(p, j, 0.0, s) };
         let _: fn(&Body, &[[f64; 3]]) -> Result<Vec<usize>> = bead::edges_at;
