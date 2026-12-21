@@ -1,26 +1,34 @@
 {
   "en": {
-    "ui.surface_loft_guide_continuity": "Guide {n} continuity"
+    "ui.surface_loft_guide_continuity": "Guide {n} continuity",
+    "ui.surface_loft_guide_relimit": "Stop at guide {n}"
   },
   "ar": {
-    "ui.surface_loft_guide_continuity": "استمرارية الدليل {n}"
+    "ui.surface_loft_guide_continuity": "استمرارية الدليل {n}",
+    "ui.surface_loft_guide_relimit": "التوقف عند الدليل {n}"
   },
   "de": {
-    "ui.surface_loft_guide_continuity": "Stetigkeit der Führung {n}"
+    "ui.surface_loft_guide_continuity": "Stetigkeit der Führung {n}",
+    "ui.surface_loft_guide_relimit": "An Führung {n} begrenzen"
   },
   "he": {
-    "ui.surface_loft_guide_continuity": "רציפות מדריך {n}"
+    "ui.surface_loft_guide_continuity": "רציפות מדריך {n}",
+    "ui.surface_loft_guide_relimit": "עצירה במדריך {n}"
   },
   "ja": {
-    "ui.surface_loft_guide_continuity": "ガイド {n} の連続性"
+    "ui.surface_loft_guide_continuity": "ガイド {n} の連続性",
+    "ui.surface_loft_guide_relimit": "ガイド {n} で止める"
   },
   "ko": {
-    "ui.surface_loft_guide_continuity": "가이드 {n} 연속성"
+    "ui.surface_loft_guide_continuity": "가이드 {n} 연속성",
+    "ui.surface_loft_guide_relimit": "가이드 {n}에서 멈춤"
   },
   "vi": {
-    "ui.surface_loft_guide_continuity": "Độ liên tục của đường dẫn {n}"
+    "ui.surface_loft_guide_continuity": "Độ liên tục của đường dẫn {n}",
+    "ui.surface_loft_guide_relimit": "Dừng tại đường dẫn {n}"
   },
   "zh": {
-    "ui.surface_loft_guide_continuity": "引导线 {n} 连续性"
+    "ui.surface_loft_guide_continuity": "引导线 {n} 连续性",
+    "ui.surface_loft_guide_relimit": "在引导线 {n} 处截止"
   }
 }

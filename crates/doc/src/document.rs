@@ -5373,7 +5373,10 @@ pub struct LoftSection {
 /// G1 or G2 a tangent `strength`: a unit-less expression, a factor on the length of the loft's
 /// tangent across the guide (none: 1). Each section must reach the guide, and where a guide is
 /// G1 or G2 each section must already leave the face tangent to it there (and, at G2, with its
-/// curvature): the loft holds the condition at every section crossing.
+/// curvature): the loft holds the condition at every section crossing. With `relimit` the loft
+/// stops at the guide: sections that run on past it are cut where they cross it (the guide must
+/// then be the first or the last the sections cross). Without it (the default) the loft runs on
+/// to the sections' own ends.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 pub struct LoftEdgeGuide {
     pub body: BodyName,
@@ -5383,6 +5386,8 @@ pub struct LoftEdgeGuide {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[walk(unitless = "Tangent strength")]
     pub strength: Option<Expr>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub relimit: bool,
 }
 
 /// A section of a surface loft: one chain from a sketch (one profile's boundary, or curves

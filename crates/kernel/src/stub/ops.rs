@@ -2062,7 +2062,7 @@ pub fn boundary_surface(_u: &[BoundaryCurve], _v: &[BoundaryCurve]) -> Result<Bo
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn loft_through_guides(_u: &[BoundaryCurve], _v: Vec<BoundaryCurve>) -> Result<Body> {
+pub fn loft_through_guides(_u: &[BoundaryCurve], _v: Vec<BoundaryCurve>, _stops: &[bool]) -> Result<Body> {
     refused("loft through guides")
 }
 

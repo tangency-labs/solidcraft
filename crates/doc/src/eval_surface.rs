@@ -2580,6 +2580,8 @@ fn edge_guided_loft(
         paths.push(guide_path(&curves)?);
     }
     let mut across = Vec::with_capacity(guides.len());
+    // Sketch rails never stop the loft; each edge guide as it says.
+    let stops: Vec<bool> = std::iter::repeat_n(false, paths.len()).chain(guides.iter().map(|g| g.relimit)).collect();
     for (k, g) in guides.iter().enumerate() {
         let label = format!("Edge guide {}", k + 1);
         if g.edges.is_empty() {
@@ -2606,7 +2608,7 @@ fn edge_guided_loft(
         })
         .collect();
     v.extend(network_curves(&across));
-    Ok(kernel::loft_through_guides(&network_curves(&resolved), v)?)
+    Ok(kernel::loft_through_guides(&network_curves(&resolved), v, &stops)?)
 }
 
 /// The sections of a guided loft as network curves: the first and last with the end

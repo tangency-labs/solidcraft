@@ -122,9 +122,9 @@ pub fn boundary_surface(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<Body
 }
 
 /// [`solidcraft_kernel_solidcore::loft_through_guides`], marking the Loft operation's family used.
-pub fn loft_through_guides(u: &[BoundaryCurve], v: Vec<BoundaryCurve>) -> Result<Body> {
+pub fn loft_through_guides(u: &[BoundaryCurve], v: Vec<BoundaryCurve>, stops: &[bool]) -> Result<Body> {
     let _ = which(OpKind::Loft);
-    solidcraft_kernel_solidcore::loft_through_guides(u, v)
+    solidcraft_kernel_solidcore::loft_through_guides(u, v, stops)
 }
 
 /// [`solidcraft_kernel_solidcore::patch_region`], marking the Loft operation's family used.

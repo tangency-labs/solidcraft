@@ -332,6 +332,12 @@ pub fn boundary_surface(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<Body
                 CurveSource::Points(pts) => OpsCurve::Points(pts.iter().map(|p| [p.x, p.y, p.z]).collect()),
                 CurveSource::Path(path) => OpsCurve::Points(crate::point_path_points(path).iter().map(|p| [p.x, p.y, p.z]).collect()),
                 CurveSource::ExactPath(path) => OpsCurve::Sketch(path_pieces(path)?),
+                CurveSource::Pieces(pieces) => {
+                    if pieces.is_empty() {
+                        return Err(KernelError::Invalid(format!("{} has no length", c.label)));
+                    }
+                    OpsCurve::Sketch(pieces.clone())
+                }
                 CurveSource::Point(p) => {
                     if !p.is_finite() {
                         return Err(KernelError::Invalid(format!("{} is not a finite point", c.label)));
@@ -453,18 +459,291 @@ fn path_pieces(path: &PointPath) -> Result<Vec<(solidcore_record::brep::Curve, [
 /// given in any order: they are put in the order the first section crosses them, read from
 /// where each comes nearest to it; where that cannot be read they are taken as given (and a
 /// network out of order is refused by name, as Boundary Surface refuses it).
-pub fn loft_through_guides(u: &[BoundaryCurve], v: Vec<BoundaryCurve>) -> Result<Body> {
-    let Some(order) = u.first().and_then(|first| crossing_order(first, &v)) else {
+///
+/// `stops[k]` says whether the loft stops at guide `k` (relimited there) or runs past it to the
+/// sections' own ends. Where the sections run on past the first or last guide:
+/// - a guide that stops the loft cuts each section where it crosses it, and the part beyond is
+///   left out (with one guide, the longer part of each section is kept). A section that is a
+///   surface's edges is not cut: it is refused, naming it and the guide;
+/// - with two guides or more, a guide that does not stop it leaves the sections whole, and the
+///   loft's side there runs through the sections' ends (a curve through them, in section
+///   order). One guide that does not stop it is crossed inside the loft, as Boundary Surface
+///   takes one curve across.
+///
+/// A guide that stops the loft must be the first or the last the sections cross.
+pub fn loft_through_guides(u: &[BoundaryCurve], v: Vec<BoundaryCurve>, stops: &[bool]) -> Result<Body> {
+    if stops.len() != v.len() {
+        return Err(KernelError::Invalid("a loft needs one relimit setting per guide".into()));
+    }
+    let order = u.first().and_then(|first| crossing_order(first, &v)).unwrap_or_else(|| (0..v.len()).collect());
+    let stops: Vec<bool> = order.iter().map(|&k| stops[k]).collect();
+    let mut slots: Vec<Option<BoundaryCurve>> = v.into_iter().map(Some).collect();
+    let mut v: Vec<BoundaryCurve> = order.into_iter().filter_map(|k| slots.get_mut(k).and_then(Option::take)).collect();
+    let last = v.len().saturating_sub(1);
+    if let Some(k) = stops.iter().enumerate().position(|(k, stop)| *stop && k != 0 && k != last) {
+        return Err(KernelError::Invalid(format!("{} stops the loft, so it must be the first or the last guide the sections cross", v[k].label)));
+    }
+    let (Some(first), Some(end)) = (v.first(), v.last()) else {
         return boundary_surface(u, &v);
     };
-    let mut slots: Vec<Option<BoundaryCurve>> = v.into_iter().map(Some).collect();
-    let v: Vec<BoundaryCurve> = order.into_iter().filter_map(|k| slots.get_mut(k).and_then(Option::take)).collect();
-    boundary_surface(u, &v)
+    // Where each section crosses the first and the last guide, and its pieces; none where a
+    // section or a guide cannot be read (the network then says what is wrong).
+    let mut cut: Vec<Option<Relimit>> = Vec::with_capacity(u.len());
+    for section in u {
+        cut.push(relimit_of(section, first, end));
+    }
+    let past = |side: usize| cut.iter().map(|c| c.as_ref().is_some_and(|c| c.past[side])).collect::<Vec<bool>>();
+    let ends: [Vec<bool>; 2] = [past(0), past(1)];
+    let stop = [stops[0], stops[last]];
+    let mut sections: Vec<BoundaryCurve> = u.iter().map(copy_curve).collect();
+    if stop.iter().zip(&ends).any(|(stop, past)| *stop && past.contains(&true)) {
+        for (k, (section, c)) in sections.iter_mut().zip(&cut).enumerate() {
+            let Some(c) = c else { continue };
+            let keep = [stop[0] && ends[0][k], stop[1] && ends[1][k]];
+            if !keep.contains(&true) {
+                continue;
+            }
+            if !matches!(section.source, CurveSource::Sketch { .. } | CurveSource::Path(_) | CurveSource::ExactPath(_) | CurveSource::Pieces(_)) {
+                let guide = if keep[0] { &first.label } else { &end.label };
+                return Err(KernelError::Invalid(format!(
+                    "{} runs past {guide}, which stops the loft, but a surface's edges cannot be cut there: let the loft run past the guide, or end the section on it",
+                    section.label
+                )));
+            }
+            section.source = CurveSource::Pieces(c.trimmed(keep));
+        }
+    }
+    // Two guides or more that do not stop the loft, with every section running past one: the
+    // loft's side there runs through the sections' ends.
+    if v.len() >= 2 {
+        let mut through: [Option<Vec<Vec3>>; 2] = [None, None];
+        for side in 0..2 {
+            if !stop[side] && !ends[side].is_empty() && ends[side].iter().all(|p| *p) {
+                through[side] = cut.iter().map(|c| c.as_ref().map(|c| c.outer[side])).collect();
+            }
+        }
+        let [before, after] = through;
+        if let Some(points) = before {
+            v.insert(
+                0,
+                BoundaryCurve {
+                    label: "the sections' first ends".into(),
+                    source: CurveSource::Points(points),
+                    continuity: Continuity::G0,
+                    strength: 1.0,
+                },
+            );
+        }
+        if let Some(points) = after {
+            v.push(BoundaryCurve {
+                label: "the sections' last ends".into(),
+                source: CurveSource::Points(points),
+                continuity: Continuity::G0,
+                strength: 1.0,
+            });
+        }
+    }
+    boundary_surface(&sections, &v)
 }
+
+/// `c` again, its curves shared where it borrows them.
+fn copy_curve<'a>(c: &BoundaryCurve<'a>) -> BoundaryCurve<'a> {
+    let source = match &c.source {
+        CurveSource::Sketch { plane, segs } => CurveSource::Sketch { plane: *plane, segs: segs.clone() },
+        CurveSource::Points(pts) => CurveSource::Points(pts.clone()),
+        CurveSource::Path(path) => CurveSource::Path(path),
+        CurveSource::ExactPath(path) => CurveSource::ExactPath(path),
+        CurveSource::Pieces(pieces) => CurveSource::Pieces(pieces.clone()),
+        CurveSource::Edges { body, at } => CurveSource::Edges { body, at: at.clone() },
+        CurveSource::Point(p) => CurveSource::Point(*p),
+    };
+    BoundaryCurve { label: c.label.clone(), source, continuity: c.continuity, strength: c.strength }
+}
+
+/// Pieces of a curve, each a spline over its increasing interval.
+type Pieces = Vec<(solidcore_record::brep::Curve, [f64; 2])>;
+
+/// A place along pieces: the piece and its parameter there.
+#[derive(Clone, Copy, Debug)]
+struct Along {
+    piece: usize,
+    t: f64,
+}
+
+impl Along {
+    /// Its order along the pieces.
+    fn key(&self, pieces: &Pieces) -> f64 {
+        let [a, b] = pieces.get(self.piece).map_or([0.0, 1.0], |p| p.1);
+        self.piece as f64 + if b > a { (self.t - a) / (b - a) } else { 0.0 }
+    }
+}
+
+/// A section against the first and last guides of a loft: its pieces, where it crosses each
+/// of the two (the same place with one guide), whether it runs on past each by more than
+/// [`CROSS_TOLERANCE`] (`past[0]` beyond the first guide, `past[1]` beyond the last), and its
+/// end on each side.
+struct Relimit {
+    pieces: Pieces,
+    /// The crossings, in the order of `past`.
+    at: [Along; 2],
+    past: [bool; 2],
+    outer: [Vec3; 2],
+    /// Whether the section runs from the last guide's side to the first's.
+    reversed: bool,
+}
+
+impl Relimit {
+    /// The section's pieces with the part beyond each guide where `keep` says to cut it there
+    /// left out, in the section's direction.
+    fn trimmed(&self, cut: [bool; 2]) -> Pieces {
+        // In the section's own direction: `lo` where it starts, `hi` where it ends.
+        let (lo_side, hi_side) = if self.reversed { (1, 0) } else { (0, 1) };
+        let lo = cut[lo_side].then_some(self.at[lo_side]);
+        let hi = cut[hi_side].then_some(self.at[hi_side]);
+        let mut out = Vec::with_capacity(self.pieces.len());
+        for (k, (curve, [a, b])) in self.pieces.iter().enumerate() {
+            let mut from = *a;
+            let mut to = *b;
+            if let Some(lo) = lo {
+                if k < lo.piece {
+                    continue;
+                }
+                if k == lo.piece {
+                    from = lo.t;
+                }
+            }
+            if let Some(hi) = hi {
+                if k > hi.piece {
+                    continue;
+                }
+                if k == hi.piece {
+                    to = hi.t;
+                }
+            }
+            if to - from > 1e-12 * (1.0 + a.abs().max(b.abs())) {
+                out.push((curve.clone(), [from, to]));
+            }
+        }
+        out
+    }
+}
+
+/// `section` against the guides `first` and `last` (one guide: the same one). With one guide
+/// the side kept by a cut is the longer one, so `past` marks only the shorter side.
+fn relimit_of(section: &BoundaryCurve, first: &BoundaryCurve, last: &BoundaryCurve) -> Option<Relimit> {
+    let pieces = input_curves(section).ok()??;
+    let start = point_at(&pieces, Along { piece: 0, t: pieces.first()?.1[0] })?;
+    let finish = point_at(&pieces, Along { piece: pieces.len() - 1, t: pieces.last()?.1[1] })?;
+    let one = std::ptr::eq(first, last);
+    let a = crossing(&pieces, &input_curves(first).ok()??)?;
+    let b = if one { a } else { crossing(&pieces, &input_curves(last).ok()??)? };
+    let (ka, kb) = (a.key(&pieces), b.key(&pieces));
+    let pa = point_at(&pieces, a)?;
+    let pb = point_at(&pieces, b)?;
+    if one {
+        // Past on the shorter side only: a cut keeps the longer part.
+        let before = length_between(&pieces, None, Some(a));
+        let after = length_between(&pieces, Some(a), None);
+        let reversed = before > after;
+        let (near, far) = if reversed { (finish, start) } else { (start, finish) };
+        let past = near.dist(pa) > CROSS_TOLERANCE;
+        return Some(Relimit { pieces, at: [a, a], past: [past, false], outer: [near, far], reversed });
+    }
+    let reversed = ka > kb;
+    let (outer_first, outer_last) = if reversed { (finish, start) } else { (start, finish) };
+    Some(Relimit {
+        past: [outer_first.dist(pa) > CROSS_TOLERANCE, outer_last.dist(pb) > CROSS_TOLERANCE],
+        pieces,
+        at: [a, b],
+        outer: [outer_first, outer_last],
+        reversed,
+    })
+}
+
+/// The point of `pieces` at `at`.
+fn point_at(pieces: &Pieces, at: Along) -> Option<Vec3> {
+    let (curve, _) = pieces.get(at.piece)?;
+    ExactCurve::read(curve).ok()?.point(at.t)
+}
+
+/// The length of `pieces` from `from` to `to` (their ends where none), summed over chords of
+/// [`ORDER_SAMPLES`] a piece: only compared, to choose a side.
+fn length_between(pieces: &Pieces, from: Option<Along>, to: Option<Along>) -> f64 {
+    let mut total = 0.0;
+    for (k, (curve, [a, b])) in pieces.iter().enumerate() {
+        let lo = from.filter(|f| f.piece == k).map_or(*a, |f| f.t);
+        let hi = to.filter(|t| t.piece == k).map_or(*b, |t| t.t);
+        if from.is_some_and(|f| k < f.piece) || to.is_some_and(|t| k > t.piece) {
+            continue;
+        }
+        let Ok(eval) = ExactCurve::read(curve) else { continue };
+        let mut prev: Option<Vec3> = None;
+        for i in 0..=ORDER_SAMPLES {
+            let Some(p) = eval.point(lo + (hi - lo) * i as f64 / ORDER_SAMPLES as f64) else { continue };
+            if let Some(q) = prev {
+                total += q.dist(p);
+            }
+            prev = Some(p);
+        }
+    }
+    total
+}
+
+/// Where the curve of `pieces` crosses the curve of `other`: the nearest pair of their samples,
+/// then each projected on the other in turn until the place settles. `None` where nothing can be
+/// read, or where they miss each other by more than [`CROSS_TOLERANCE`].
+fn crossing(pieces: &Pieces, other: &Pieces) -> Option<Along> {
+    let samples = |ps: &Pieces| -> Option<Vec<(usize, f64, Vec3)>> {
+        let mut out = Vec::new();
+        for (k, (curve, [a, b])) in ps.iter().enumerate() {
+            let eval = ExactCurve::read(curve).ok()?;
+            for i in 0..=ORDER_SAMPLES {
+                let t = a + (b - a) * i as f64 / ORDER_SAMPLES as f64;
+                out.push((k, t, eval.point(t)?));
+            }
+        }
+        Some(out)
+    };
+    let (mine, theirs) = (samples(pieces)?, samples(other)?);
+    let mut best = (f64::INFINITY, 0, 0.0, Vec3::ZERO);
+    for &(k, t, p) in &mine {
+        for &(_, _, q) in &theirs {
+            let d = p.dist(q);
+            if d < best.0 {
+                best = (d, k, t, q);
+            }
+        }
+    }
+    let project = |ps: &Pieces, p: Vec3| -> Option<(usize, f64, Vec3, f64)> {
+        let mut near: Option<(usize, f64, Vec3, f64)> = None;
+        for (k, (curve, [a, b])) in ps.iter().enumerate() {
+            let hit = solidcore_ops::curve::closest_point_over(curve, [a.min(*b), a.max(*b)], p.into(), 1e-9).ok().flatten();
+            if let Some(hit) = hit.filter(|h| near.is_none_or(|n| h.distance < n.3)) {
+                near = Some((k, hit.parameter, Vec3::from(hit.point), hit.distance));
+            }
+        }
+        near
+    };
+    let (_, mut k, mut t, mut q) = best;
+    let mut gap = f64::INFINITY;
+    for _ in 0..16 {
+        let (mk, mt, mp, _) = project(pieces, q)?;
+        let (_, _, op, d) = project(other, mp)?;
+        (k, t, q) = (mk, mt, op);
+        if (gap - d).abs() <= 1e-12 {
+            gap = d;
+            break;
+        }
+        gap = d;
+    }
+    (gap <= CROSS_TOLERANCE).then_some(Along { piece: k, t })
+}
+
+/// Samples a piece where a loft's guides are ordered and its sections measured against them.
+const ORDER_SAMPLES: usize = 32;
 
 /// Points along `c`, [`ORDER_SAMPLES`] a piece; `None` where `c` has no exact curves to read.
 fn order_samples(c: &BoundaryCurve) -> Option<Vec<Vec3>> {
-    const ORDER_SAMPLES: usize = 32;
     let pieces = input_curves(c).ok()??;
     let mut out = Vec::with_capacity(pieces.len() * (ORDER_SAMPLES + 1));
     for (curve, [t0, t1]) in pieces {
@@ -745,6 +1024,14 @@ fn input_curves(c: &BoundaryCurve) -> Result<Option<Vec<(solidcore_record::brep:
                     };
                     out.push((curve, [0.0, 1.0]));
                 }
+            }
+        }
+        CurveSource::Pieces(pieces) => {
+            for (curve, interval) in pieces {
+                let Some(curve) = as_spline(curve.clone(), *interval) else {
+                    return Err(unproved(&c.label, "a curve has no spline form"));
+                };
+                out.push((curve, *interval));
             }
         }
         CurveSource::Path(path) | CurveSource::ExactPath(path) => {

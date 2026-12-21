@@ -900,27 +900,32 @@ fn an_edge_guide_picked_in_the_surface_loft_dialog_keeps_its_continuity_through_
     d.inputs[2].items = vec![edge.clone()];
     h.frames(3);
     assert!(h.widget("Guide 2 continuity").is_some());
+    assert!(h.widget("Stop at guide 2").is_some());
     let d = h.app.dialog.as_mut().unwrap();
     let Kind::Surface(Surf::Loft { guide_orders, .. }) = &mut d.kind else { panic!("{:?}", d.kind) };
     guide_orders[1].0 = solidcraft_engine::kernel::Continuity::G1;
+    // The sections end on the wall's edge, so stopping there cuts nothing.
+    guide_orders[1].2 = true;
     let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     assert_eq!(commands[0].1["rails"], json!([{"sketch": top, "curves": ["ring"]}]));
     assert_eq!(commands[0].1["edge_guides"][0]["body"], json!("Wall"));
     assert_eq!(commands[0].1["edge_guides"][0]["continuity"], json!("g1"));
+    assert_eq!(commands[0].1["edge_guides"][0]["relimit"], json!(true));
     ok(&mut h);
     let name = h.app.session.doc.features.last().unwrap().name.clone();
     let guides = |h: &Harness| match &h.app.session.doc.find_feature(&name).unwrap().kind {
-        FeatureKind::SurfaceLoft { edge_guides, .. } => edge_guides.iter().map(|g| (g.body.to_string(), g.continuity)).collect::<Vec<_>>(),
+        FeatureKind::SurfaceLoft { edge_guides, .. } => edge_guides.iter().map(|g| (g.body.to_string(), g.continuity, g.relimit)).collect::<Vec<_>>(),
         k => panic!("{k:?}"),
     };
     let stored = guides(&h);
-    assert_eq!(stored, vec![("Wall".to_string(), solidcraft_engine::kernel::Continuity::G1)]);
+    assert_eq!(stored, vec![("Wall".to_string(), solidcraft_engine::kernel::Continuity::G1, true)]);
     h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
     h.frames(8);
     let d = h.app.dialog.as_ref().unwrap();
     assert!(matches!(d.inputs[2].items.as_slice(), [Sel::Edge { .. }]), "{:?}", d.inputs[2].items);
     let Kind::Surface(Surf::Loft { guide_orders, .. }) = &d.kind else { panic!("{:?}", d.kind) };
     assert_eq!(guide_orders[1].0, solidcraft_engine::kernel::Continuity::G1);
+    assert!(guide_orders[1].2);
     ok(&mut h);
     assert_eq!(guides(&h), stored);
 }

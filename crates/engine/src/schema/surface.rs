@@ -865,6 +865,9 @@ pub struct LoftEdgeGuideParam {
     pub continuity: Option<Value>,
     #[serde(default)]
     pub strength: Option<Value>,
+    /// Stop the loft at this guide (default false: it runs on to the sections' ends).
+    #[serde(default)]
+    pub relimit: Option<bool>,
 }
 
 /// One sketch curve chain that defines the centerline of a loft.

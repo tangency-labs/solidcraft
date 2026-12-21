@@ -301,7 +301,7 @@ fn strength(s: &Session, o: &Value, name: &str, curve: &NetworkCurve) -> Result<
 
 /// A surface loft's `edge_guides` (#7830): each `{body, edges, continuity?, strength?}`, a chain
 /// of a body's edges picked by points on them, with g0 (the default), g1 or g2 with the face the
-/// chain bounds and, with g1 or g2, a tangent strength.
+/// chain bounds and, with g1 or g2, a tangent strength; `relimit` stops the loft at the guide.
 pub(super) fn loft_edge_guides(s: &Session, p: &Value, cmd: &str) -> Result<Vec<solidcraft_doc::LoftEdgeGuide>> {
     let list = match p.get("edge_guides") {
         None | Some(Value::Null) => return Ok(Vec::new()),
@@ -343,7 +343,11 @@ pub(super) fn loft_edge_guides(s: &Session, p: &Value, cmd: &str) -> Result<Vec<
         } else {
             None
         };
-        out.push(solidcraft_doc::LoftEdgeGuide { body: BodyName::from(body.to_string()), edges, continuity, strength });
+        let relimit = match o.get("relimit") {
+            None | Some(Value::Null) => false,
+            Some(v) => v.as_bool().ok_or_else(|| bad(cmd, format!("{name}.relimit must be true or false")))?,
+        };
+        out.push(solidcraft_doc::LoftEdgeGuide { body: BodyName::from(body.to_string()), edges, continuity, strength, relimit });
     }
     Ok(out)
 }

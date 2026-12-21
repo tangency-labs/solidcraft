@@ -663,6 +663,64 @@ fn an_edge_guide_holds_its_continuity_with_the_face_it_bounds_between_the_sectio
     assert!(plain > 5f64.to_radians(), "at G0 the loft should lean off the wall by about 10.6°, not {}°", plain.to_degrees());
 }
 
+/// Each edge guide says whether the loft stops at it. Two straight sections along X from x = 0
+/// to 20, at y = 0 and y = 10 in the plane z = 0, cross a shelf's open edge (the shelf is the
+/// sheet x from -10 to 5, y from 0 to 10, z = 0; its edge the line x = 5) and a sketch rail at
+/// x = 15. The loft is flat, so its area is its length along X times 10:
+/// - stopping at the edge guide cuts both sections at x = 5, and the rail, which never stops it,
+///   lets it run on through the sections' far ends: x from 5 to 20, area 150;
+/// - running past the edge guide keeps the sections whole: x from 0 to 20, area 200;
+/// - with the edge guide alone, stopping keeps the longer part of each section (15 of 20 mm),
+///   area 150, and running past crosses it inside the loft, area 200.
+///
+/// G1 with the shelf where the loft stops at its edge: the sections lie in the shelf's plane,
+/// so they leave it tangent, and the loft is the same 150 mm² rectangle.
+#[test]
+fn an_edge_guide_stops_the_loft_or_lets_it_run_past() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"name": "ShelfSide", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, -1]}}));
+    run(&mut s, "sketch.line", json!({"points": [[-10, 0], [5, 0]], "ids": ["side"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "ShelfSide", "curves": ["side"], "distance": 10, "body_name": "Shelf"}));
+    for (name, y) in [("Near", 0), ("Far", 10)] {
+        run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0, y, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]], "ids": ["section"]}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "sketch.create", json!({"name": "RailSketch", "plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[15, 0], [15, 10]], "ids": ["rail"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let sections = json!([{"sketch": "Near", "curves": ["section"]}, {"sketch": "Far", "curves": ["section"]}]);
+    let area = |s: &mut Session, name: &str, rail: bool, order: &str, relimit: bool| -> f64 {
+        let mut p = json!({
+            "sections": sections.clone(),
+            "edge_guides": [{"body": "Shelf", "edges": [[5, 5, 0]], "continuity": order, "relimit": relimit}],
+            "body_name": name
+        });
+        if rail {
+            p["rails"] = json!([{"sketch": "RailSketch", "curves": ["rail"]}]);
+        }
+        run(s, "surface.loft", p);
+        measure(s, name).area
+    };
+    for (name, rail, order, relimit, expected) in [
+        ("Stopped", true, "g0", true, 150.0),
+        ("RunOn", true, "g0", false, 200.0),
+        ("AloneStopped", false, "g0", true, 150.0),
+        ("AloneRunOn", false, "g0", false, 200.0),
+        ("TangentStopped", true, "g1", true, 150.0),
+    ] {
+        let got = area(&mut s, name, rail, order, relimit);
+        assert!((got - expected).abs() < 1e-3 * expected, "{name}: area {got}, expected {expected}");
+    }
+    let world = s.world_state().unwrap();
+    let tangent = &world.body("TangentStopped").unwrap().body;
+    for y in [1.0, 5.0, 9.0] {
+        let n = tangent.face_normal_at(0, cad_values::Vec3::new(5.0, y, 0.0)).unwrap().unwrap().normalized().unwrap();
+        assert!(n.z.abs() > 1.0 - 1e-9, "the loft leaves the shelf along it at y = {y}: normal {n:?}");
+    }
+}
+
 /// A rail's pieces from other sketches are refused when they do not join the rest end to end,
 /// name no sketch or curve, or a sketch that is not there; the design is left as it was.
 #[test]
