@@ -169,6 +169,7 @@ fn declarations(value: wit::Declarations) -> model::Declarations {
                 zones: panel.zones.into_iter().map(zone).collect(),
                 initially_visible: true,
                 default_height: None,
+                on_show: None,
                 layout: model::Layout {
                     root: panel.layout.root,
                     nodes: panel.layout.nodes.into_iter().map(|node| model::Node { widget: widget(node.widget) }).collect(),
@@ -226,6 +227,7 @@ fn validate(mut value: model::Declarations, runtime: &craft_plugin::RuntimeManif
             if let Some(declared) = approved.panel(&panel.id) {
                 panel.initially_visible = declared.initially_visible;
                 panel.default_height = declared.default_height;
+                panel.on_show.clone_from(&declared.on_show);
             }
         }
     }

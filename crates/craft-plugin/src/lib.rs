@@ -228,6 +228,7 @@ pub const CAPABILITIES: &[(&str, (u32, u32))] = &[
     ("formats", (0, 2)),
     ("forms", (0, 1)),
     ("host", (0, 1)),
+    ("panel-on-show", (0, 1)),
     ("screen", (0, 1)),
     ("shaders", (0, 2)),
     ("storage", (0, 1)),
@@ -1711,6 +1712,11 @@ pub fn parse_manifest_with_layouts(
         && !granted.iter().any(|capability| capability.starts_with("design@"))
     {
         return Err(invalid("runtime.listeners", "design listeners require capability design@0.1"));
+    }
+    if manifest.runtime.as_ref().and_then(|runtime| runtime.ui.as_ref()).is_some_and(|ui| ui.panels.iter().any(|panel| panel.on_show.is_some()))
+        && !granted.iter().any(|capability| capability == "panel-on-show@0.1")
+    {
+        return Err(invalid("runtime.ui.panels.on_show", "on_show requires capability panel-on-show@0.1"));
     }
     check_storage(&manifest)?;
     check_screens(&manifest)?;

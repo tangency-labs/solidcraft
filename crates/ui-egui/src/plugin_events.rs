@@ -22,10 +22,12 @@ struct Notification {
     token: Option<DesignToken>,
     design_changed: bool,
     links: BTreeMap<u64, LinkChange>,
+    panels: std::collections::BTreeSet<(String, String)>,
 }
 
 #[derive(Default)]
 pub(crate) struct State {
+    opened: std::collections::BTreeSet<(String, String)>,
     observed_uid: Option<u64>,
     observed: Option<DesignToken>,
     observed_links: Arc<BTreeMap<u64, LinkChange>>,
@@ -44,9 +46,9 @@ impl State {
 
     fn invalidate(&mut self, token: Option<DesignToken>, now: f64) {
         self.observed = token.clone();
-        let (pending, _) = self
-            .pending
-            .get_or_insert_with(|| (Notification { token: token.clone(), design_changed: false, links: BTreeMap::new() }, now + INTERVAL));
+        let (pending, _) = self.pending.get_or_insert_with(|| {
+            (Notification { token: token.clone(), design_changed: false, links: BTreeMap::new(), panels: Default::default() }, now + INTERVAL)
+        });
         pending.token = token;
         pending.design_changed = true;
     }
@@ -60,7 +62,10 @@ impl State {
         for (component, link) in links.iter() {
             if self.observed_links.get(component) != Some(link) {
                 let (pending, _) = self.pending.get_or_insert_with(|| {
-                    (Notification { token: self.observed.clone(), design_changed: false, links: BTreeMap::new() }, now + INTERVAL)
+                    (
+                        Notification { token: self.observed.clone(), design_changed: false, links: BTreeMap::new(), panels: Default::default() },
+                        now + INTERVAL,
+                    )
                 });
                 pending.links.insert(*component, link.clone());
             }
@@ -71,14 +76,30 @@ impl State {
         self.observed_links = links;
     }
 
+    fn observe_panels(&mut self, opened: std::collections::BTreeSet<(String, String)>, now: f64) {
+        let newly_opened: Vec<_> = opened.difference(&self.opened).cloned().collect();
+        if !newly_opened.is_empty() {
+            let token = self.observed.clone();
+            let (pending, _) = self.pending.get_or_insert_with(|| {
+                (Notification { token, design_changed: false, links: BTreeMap::new(), panels: Default::default() }, now + INTERVAL)
+            });
+            pending.panels.extend(newly_opened);
+        }
+        if let Some((pending, _)) = &mut self.pending {
+            pending.panels.retain(|panel| opened.contains(panel));
+        }
+        self.opened = opened;
+    }
+
     fn retry(&mut self, mut notification: Notification, now: f64) {
         notification.links.retain(|component, link| self.observed_links.get(component) == Some(link));
         if let Some((pending, _)) = &mut self.pending {
+            pending.panels.extend(notification.panels.clone());
             pending.design_changed |= notification.design_changed;
             for (component, link) in notification.links {
                 pending.links.entry(component).or_insert(link);
             }
-        } else if notification.design_changed || !notification.links.is_empty() {
+        } else if notification.design_changed || !notification.links.is_empty() || !notification.panels.is_empty() {
             self.pending = Some((notification, now + INTERVAL));
         }
     }
@@ -99,11 +120,28 @@ pub(crate) fn observe(app: &mut SolveApp) {
         app.session.plugin_state.listener_data = Default::default();
         app.plugins.events.observed_uid = Some(app.session.uid);
         app.plugins.events.pending = None;
+        app.plugins.events.opened.clear();
         app.plugins.events.observed_links = Default::default();
         app.plugins.events.invalidate(Some(token), app.now);
     } else {
         app.plugins.events.observe(Some(token), app.now);
     }
+    let opened: std::collections::BTreeSet<_> = app
+        .session
+        .plugin_panels()
+        .into_iter()
+        .filter(|panel| {
+            panel.panel.on_show.is_some()
+                && crate::plugin_workspaces::panel_allowed(app, &panel.plugin, &panel.panel.id)
+                && app.panel_runtime.as_ref().is_some_and(|integration| {
+                    crate::panel_runtime::plugin_instance(&panel.plugin, &panel.panel)
+                        .ok()
+                        .is_some_and(|id| integration.runtime().layout().layout().instance(&id).is_ok_and(|instance| instance.requested_open))
+                })
+        })
+        .map(|panel| (panel.plugin, panel.panel.id))
+        .collect();
+    app.plugins.events.observe_panels(opened, app.now);
     app.plugins.events.observe_links(app.session.plugin_state.link_changes.clone(), app.now);
 }
 
@@ -240,6 +278,9 @@ pub(crate) fn tick_on(app: &mut SolveApp, ctx: &egui::Context, threads: bool) {
         let run = move || {
             let links: Vec<_> = notification.links.into_values().collect();
             solidcraft_engine::plugin::design_notifications(&mut scratch, notification.token, notification.design_changed, &links);
+            for (plugin, panel) in &notification.panels {
+                solidcraft_engine::plugin::panel_shown(&mut scratch, plugin, panel);
+            }
             scratch.plugin_state
         };
         // Without worker threads (the web) the listeners run here, on the window's frame. A
@@ -321,5 +362,29 @@ fn tick_with_spawner(
     }
     if app.plugins.events.pending.is_some() || app.plugins.events.job.is_some() {
         ctx.request_repaint_after(std::time::Duration::from_millis(50));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn on_show_is_queued_once_per_opening() {
+        let mut state = State::default();
+        let opened = std::collections::BTreeSet::from([("sample".into(), "jobs".into())]);
+        state.observe_panels(opened.clone(), 0.0);
+        let first = state.take_notification(0.2).unwrap();
+        assert_eq!(first.panels, opened);
+        assert!(!first.design_changed);
+        state.observe_panels(opened.clone(), 1.0);
+        assert!(state.take_notification(1.2).is_none());
+        state.observe_panels(Default::default(), 2.0);
+        state.observe_panels(opened.clone(), 3.0);
+        assert_eq!(state.take_notification(3.2).unwrap().panels, opened);
+        state.observe_panels(Default::default(), 4.0);
+        state.observe_panels(opened, 5.0);
+        state.observe_panels(Default::default(), 5.01);
+        assert!(state.take_notification(5.2).unwrap().panels.is_empty());
     }
 }

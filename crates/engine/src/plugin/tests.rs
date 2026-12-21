@@ -2251,6 +2251,43 @@ mod native {
         fixture
     }
     #[test]
+    fn panel_on_show_populates_initial_data_and_failure_keeps_it_open() {
+        let fixture = panel_fixture();
+        let path = fixture.0.join("sample/plugin.json");
+        let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        manifest["capabilities"] = json!(["commands@0.2", "ui@0.1", "panel-on-show@0.1"]);
+        manifest["runtime"]["ui"]["panels"][0]["on_show"] = json!("make");
+        std::fs::write(&path, manifest.to_string()).unwrap();
+        let mut session = Session::default();
+        fixture.install(&mut session, json!({}));
+        sync_panels(&mut session);
+        let token = session.design_token();
+        panel_shown(&mut session, "sample", "jobs");
+        assert!(session.plugin_state.listener_failures.is_empty(), "{:?}", session.plugin_state.listener_failures);
+        session.merge_plugin_panel_data();
+        assert_eq!(session.plugin_panels()[0].data.get("/jobs/0/state"), Some(&ui::UiValue::Text("ready".into())));
+        assert!(session.plugin_panels()[0].visible);
+        assert_eq!(session.design_token(), token);
+        let wasm = fixture.0.join("sample/plugin.wasm");
+        let source = include_str!("../../../craft-plugin-wasm/src/ui_fixture.wat");
+        let (package, version) = API.split_once('@').unwrap();
+        let source = source
+            .replace("__PACKAGE__", package)
+            .replace("__VERSION__", version)
+            .replace("__COMMAND__", "inspect.measure")
+            .replace("__COMMAND_LEN__", "15")
+            .replace("__ARGS__", "{}")
+            .replace("__ARGS_LEN__", "2")
+            .replace("      call $box", "      unreachable");
+        std::fs::write(wasm, wat::parse_str(source).unwrap()).unwrap();
+        fixture.install(&mut session, json!({}));
+        sync_panels(&mut session);
+        panel_shown(&mut session, "sample", "jobs");
+        assert!(session.plugin_state.listener_failures.contains_key("sample"));
+        assert!(session.plugin_panels()[0].visible);
+    }
+
+    #[test]
     fn design_listener_updates_only_its_open_panel() {
         let fixture = panel_fixture();
         let path = fixture.0.join("sample/plugin.json");
@@ -8883,8 +8920,15 @@ fn precompile_refuses_unknown_plugin() {
 fn listener_panel_authority_refuses_other_panels_and_design_edits() {
     let mut host = panel_host();
     host.session.plugin_state.listener_design = Some(Some(host.session.design_token()));
+    host.session.plugin_state.on_show_panel = Some("jobs".into());
+    let package = host.session.plugin_state.panels.get_mut("sample").unwrap();
+    let mut other = package.declarations.panels[0].clone();
+    other.id = "other".into();
+    package.declarations.panels.push(other);
+    package.data.insert("other".into(), ui::PanelData::default());
     let before = host.session.doc.to_json();
     host.begin_transaction().unwrap();
+    assert!(host.ui_set_data("other", &[ui::Datum { path: "/value".into(), value: ui::UiValue::Flag(true) }]).is_err());
     assert!(host.ui_set_data("another-plugins-panel", &[ui::Datum { path: "/value".into(), value: ui::UiValue::Flag(true) }]).is_err());
     host.ui_set_data("jobs", &[ui::Datum { path: "/value".into(), value: ui::UiValue::Flag(true) }]).unwrap();
     assert!(host.run_command("solid.box", &json!({"length":1,"width":1,"height":1})).is_err());

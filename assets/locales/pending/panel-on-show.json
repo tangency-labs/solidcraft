@@ -1,0 +1,26 @@
+{
+  "en": {
+    "plugin_install.panel_on_show": "panel-on-show@0.1: runs a read-only entry when a panel opens."
+  },
+  "ar": {
+    "plugin_install.panel_on_show": "panel-on-show@0.1: يشغّل إدخالًا للقراءة فقط عند فتح لوحة."
+  },
+  "de": {
+    "plugin_install.panel_on_show": "panel-on-show@0.1: führt beim Öffnen eines Bereichs einen nur lesenden Eintrag aus."
+  },
+  "he": {
+    "plugin_install.panel_on_show": "panel-on-show@0.1: מריץ רשומה לקריאה בלבד כשלוח נפתח."
+  },
+  "ja": {
+    "plugin_install.panel_on_show": "panel-on-show@0.1: パネルを開いたときに読み取り専用のエントリを実行します。"
+  },
+  "ko": {
+    "plugin_install.panel_on_show": "panel-on-show@0.1: 패널이 열릴 때 읽기 전용 항목을 실행합니다."
+  },
+  "vi": {
+    "plugin_install.panel_on_show": "panel-on-show@0.1: chạy một mục chỉ đọc khi một bảng được mở."
+  },
+  "zh": {
+    "plugin_install.panel_on_show": "panel-on-show@0.1：面板打开时运行一个只读条目。"
+  }
+}
