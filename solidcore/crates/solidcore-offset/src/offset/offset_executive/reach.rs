@@ -64,9 +64,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod net;
 mod opening;
+mod opening_sides;
 mod quadric;
 
-pub use opening::opening_crossing;
+pub(in crate::offset) use opening::{opening_crossing, Held};
 
 const OP: &str = "offset::offset_executive::reach::extension_reach";
 const LOCAL_OP: &str = "offset::offset_executive::reach::local_extension_reach";
@@ -2847,6 +2848,43 @@ fn quadric_net_piece(
     })
 }
 
+/// A piece's point and tangent with their rates, as the net certificates take them.
+fn moving_of((p, t): (Dv, Dv)) -> net::Moving {
+    net::Moving {
+        p: [p.x.v, p.y.v, p.z.v],
+        p_rate: [p.x.d, p.y.d, p.z.d],
+        t: [t.x.v, t.y.v, t.z.v],
+        t_rate: [t.x.d, t.y.d, t.z.d],
+    }
+}
+
+/// The certified bound over a piece where two nets meet in the edge's normal sections: along
+/// the boundary row they share where they are tangent, or where they cross
+/// ([`net::section_nets_meet`]).
+///
+/// # Errors
+///
+/// A cancel.
+fn net_pair_piece(
+    over: (Dv, Dv),
+    mid: (Dv, Dv),
+    dt: Ivl,
+    first: &net::Net,
+    second: &net::Net,
+    guess: &std::cell::Cell<Option<[f64; 2]>>,
+) -> Result<PieceBound> {
+    let found =
+        net::section_nets_meet(first, second, &moving_of(over), &moving_of(mid), dt, guess)?;
+    Ok(match found {
+        Some((upper, lower, crosses)) => PieceBound::Value {
+            upper,
+            lower,
+            crosses,
+        },
+        None => PieceBound::Unknown,
+    })
+}
+
 /// Two quadrics met in every normal section of an edge piece, proved by the shared
 /// three-equation certificate. The midpoint's root only guides refinement; an unproved
 /// section stays unknown and is subdivided, never classified as apart.
@@ -3417,7 +3455,9 @@ fn spans(cn: &NurbsCurve, interval: crate::geom::extent1d::Extent1d) -> Vec<(f64
 /// for the same quantity `of` where everything it is a function of has the same bits
 /// ([`bound_inputs`]: the curve, interval, tolerance, and `surfaces`, the bits of the
 /// surfaces `f` is of). With no `surfaces` the edge is bounded and nothing recorded.
+#[allow(clippy::too_many_arguments)] // kernel, edge, certificate and cache
 fn edge_interval_maximum(
+    k: &Kernel,
     b: &Brep,
     e: crate::topology::EdgeId,
     f: &dyn Fn((Dv, Dv), (Dv, Dv), Ivl) -> Result<PieceBound>,
@@ -3426,7 +3466,17 @@ fn edge_interval_maximum(
     of: EdgeQuantity,
     surfaces: Option<&[u64]>,
 ) -> Result<Option<(f64, bool, bool)>> {
-    edge_interval_maximum_to(b, e, f, tolerance, Slack::Tolerance, bounds, of, surfaces)
+    edge_interval_maximum_to(
+        k,
+        b,
+        e,
+        f,
+        tolerance,
+        Slack::Tolerance,
+        bounds,
+        of,
+        surfaces,
+    )
 }
 
 /// How near the largest bound found must come to the largest value attained before the
@@ -3457,6 +3507,7 @@ enum Slack {
 /// [`edge_interval_maximum`] halving to `slack`.
 #[allow(clippy::too_many_arguments)] // the edge, the bound, its slack and its record
 fn edge_interval_maximum_to(
+    k: &Kernel,
     b: &Brep,
     e: crate::topology::EdgeId,
     f: &dyn Fn((Dv, Dv), (Dv, Dv), Ivl) -> Result<PieceBound>,
@@ -3471,7 +3522,7 @@ fn edge_interval_maximum_to(
     };
     let interval = edge::interval(b, e)?;
     let Some(surfaces) = surfaces else {
-        return interval_maximum(&cn, interval, f, tolerance, slack);
+        return interval_maximum(k, &cn, interval, f, tolerance, slack);
     };
     let mut on = bound_inputs(&cn, interval, tolerance, surfaces);
     on.push(match slack {
@@ -3484,13 +3535,14 @@ fn edge_interval_maximum_to(
             return Ok(found.bound);
         }
     }
-    let bound = interval_maximum(&cn, interval, f, tolerance, slack)?;
+    let bound = interval_maximum(k, &cn, interval, f, tolerance, slack)?;
     bounds.held.insert((e, of), EdgeBound { on, bound });
     Ok(bound)
 }
 
 /// [`edge_interval_maximum`]'s bound over `interval` of the curve `cn`.
 fn interval_maximum(
+    k: &Kernel,
     cn: &NurbsCurve,
     interval: crate::geom::extent1d::Extent1d,
     f: &dyn Fn((Dv, Dv), (Dv, Dv), Ivl) -> Result<PieceBound>,
@@ -3500,6 +3552,7 @@ fn interval_maximum(
     let mut undecided = spans(cn, interval);
     // the bound on a piece; a bound that is not finite bounds nothing
     let bound_of = |t0: f64, t1: f64| -> Result<PieceBound> {
+        k.check_cancelled(LOCAL_OP)?;
         let tm = 0.5 * (t0 + t1);
         let over = point_and_tangent(cn, Ivl::new(t0, t1))?;
         let mid = point_and_tangent(cn, Ivl::from(tm))?;
@@ -4163,11 +4216,10 @@ fn kept_straight_edge_corner(
 /// mean-value form ([`quadric_distance_piece`], [`torus_distance`]).
 ///
 /// Anything else beside an edge or at a vertex where something moves (two curved
-/// quadrics without a certified meeting, a net beside a net, any
+/// quadrics without a certified meeting, any
 /// three faces at the vertex but those above, even three that all stay, a net
 /// [`net::Net::of`] turns away, a torus beside a net or tangent to its neighbour, moved and
-/// not a ring, or one of three faces at a vertex that are not it with a plane and a quadric,
-/// two planes, or a plane and another torus, a blend or sweep, a plane not proved on its label,
+/// not a ring, or at a vertex with a net, a blend or sweep, a plane not proved on its label,
 /// an edge curve with no NURBS form), a meeting with a net that is not proved, and a piece
 /// left undecided past the caps, has no certified bound here:
 /// [`OffsetFailure::ReachUncertified`].
@@ -4354,7 +4406,7 @@ pub fn local_extension_reach_across(
                              surfaces: Option<&[u64]>|
              -> Result<(f64, bool, bool)> {
                 let found =
-                    edge_interval_maximum_to(b, e, f, tolerance, slack, bounds, of, surfaces)?;
+                    edge_interval_maximum_to(k, b, e, f, tolerance, slack, bounds, of, surfaces)?;
                 k.check_cancelled(LOCAL_OP)?;
                 found.ok_or_else(uncertified)
             };
@@ -4363,7 +4415,7 @@ pub fn local_extension_reach_across(
                           of: EdgeQuantity,
                           surfaces: Option<&[u64]>|
              -> Result<(f64, bool, bool)> {
-                let found = edge_interval_maximum(b, e, f, tolerance, bounds, of, surfaces)?;
+                let found = edge_interval_maximum(k, b, e, f, tolerance, bounds, of, surfaces)?;
                 k.check_cancelled(LOCAL_OP)?;
                 found.ok_or_else(uncertified)
             };
@@ -4610,8 +4662,33 @@ pub fn local_extension_reach_across(
                     // to within a part of the reach ([`Slack::Part`])
                     pieces_to(&piece, Slack::Part, bounds, pair, surfaces.as_deref())?
                 }
-                (Exact::Torus(_) | Exact::Net(_), Exact::Net(_))
-                | (Exact::Net(_), Exact::Torus(_)) => return Err(uncertified()),
+                (Exact::Net(a), Exact::Net(c)) => {
+                    // two nets (the drafted walls of an extruded outline, each moved to its
+                    // own certified net): the meeting is bounded in the normal sections,
+                    // along the row they share where they are tangent, in the pair's id order
+                    let guess = std::cell::Cell::new(None);
+                    let (first, second) = if own_face <= other_face {
+                        (a, c)
+                    } else {
+                        (c, a)
+                    };
+                    let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
+                        net_pair_piece(over, mid, dt, first, second, &guess)
+                    };
+                    let pair =
+                        EdgeQuantity::Meeting(own_face.min(other_face), own_face.max(other_face));
+                    let mut surfaces = first.bits();
+                    surfaces.extend(second.bits());
+                    let slack = if net_moved {
+                        Slack::Attained
+                    } else {
+                        Slack::Tolerance
+                    };
+                    pieces_to(&piece, slack, bounds, pair, Some(surfaces.as_slice()))?
+                }
+                (Exact::Torus(_), Exact::Net(_)) | (Exact::Net(_), Exact::Torus(_)) => {
+                    return Err(uncertified())
+                }
                 (&Exact::Plane(plane), Exact::Net(n)) | (Exact::Net(n), &Exact::Plane(plane)) => {
                     let guess = std::cell::Cell::new(None);
                     let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
@@ -5259,8 +5336,9 @@ struct Corner {
 /// of the two of a sphere and a cylinder whose axis holds its centre
 /// ([`quadric::Radical::planes`]), otherwise by [`quadric::meet`];
 /// three quadrics nowhere where two are parallel; a torus with a plane and a quadric, with
-/// two planes (nowhere for parallel planes) or with a plane and another torus by
-/// [`quadric::meet`], one torus in two faces and a third nowhere;
+/// two planes (nowhere for parallel planes), with a plane and another torus or with two more
+/// curved surfaces (nowhere for two parallel quadrics), and three quadrics no two of which
+/// are parallel, by [`quadric::meet`], one torus in two faces and a third nowhere;
 /// anything else, or a meeting with a net not proved, is `refuse`d), and each moved
 /// surface's distance from the vertex (a moved net's: the farthest meeting found on it
 /// there), are taken into `found`. Decisions about near-parallel pairs record their
@@ -5334,8 +5412,8 @@ fn corner(
                     _ => None,
                 })
                 .collect();
-            // a torus is bounded at a corner with a plane and a quadric, with two planes, or
-            // with a plane and another torus, below
+            // a torus is bounded at a corner with a plane and a quadric, with two planes, with
+            // a plane and another torus, or with two more curved surfaces, below
             let tori: Vec<Implicit> = three
                 .iter()
                 .filter_map(|x| match x {
@@ -5355,7 +5433,12 @@ fn corner(
             }
             let torus_corner = matches!(
                 (planes.len(), quadrics.len(), nets.len(), tori.len()),
-                (1, 1, 0, 1) | (2, 0, 0, 1) | (1, 0, 0, 2)
+                (1, 1, 0, 1)
+                    | (2, 0, 0, 1)
+                    | (1, 0, 0, 2)
+                    | (0, 2, 0, 1)
+                    | (0, 1, 0, 2)
+                    | (0, 0, 0, 3)
             );
             if !tori.is_empty() && !torus_corner {
                 return Err(refuse());
@@ -5415,6 +5498,26 @@ fn corner(
                     match quadric::meet(k, t, u, section, section, Ivl::from(0.0))? {
                         Some(meeting) => Some(meeting.distance.hi),
                         None => return Err(refuse()),
+                    }
+                }
+                // three curved surfaces, a torus among them (a ring where two bosses cross):
+                // where all three meet, proved the same way with the third's equation in the
+                // plane's place; two parallel quadrics meet the torus in no one point, and
+                // the edges' meetings stand
+                (&[], _, []) if !tori.is_empty() => {
+                    let curved: Vec<Implicit> = quadrics.iter().chain(&tori).copied().collect();
+                    let [a, c, e] = curved.as_slice() else {
+                        return Err(refuse());
+                    };
+                    if let Some(near) = two_parallel(&quadrics, at.tolerance, p) {
+                        horizons.extend(near);
+                        None
+                    } else {
+                        let section = quadric::Section::surfaces(p, *e);
+                        match quadric::meet(k, a, c, section, section, Ivl::from(0.0))? {
+                            Some(meeting) => Some(meeting.distance.hi),
+                            None => return Err(refuse()),
+                        }
                     }
                 }
                 (&[x, y], [q], []) => {
@@ -5481,6 +5584,19 @@ fn corner(
                 }
                 (&[x], [], [m, n]) => {
                     let meeting = net::plane_and_nets_meet(m, n, x.point, x.raw, p)?;
+                    // two nets tangent along the row they share: the row crosses the plane
+                    // at the corner
+                    let meeting = if let Some(reach) = meeting {
+                        Some(reach)
+                    } else {
+                        let mut nearest: Option<f64> = None;
+                        for side in m.shared_rows(n, at.tolerance) {
+                            if let Some(reach) = m.row_meets(side, x.point, x.raw, p)? {
+                                nearest = Some(nearest.map_or(reach, |d| d.min(reach)));
+                            }
+                        }
+                        nearest
+                    };
                     Some(meeting.ok_or_else(refuse)?)
                 }
                 // two quadrics and a net: where the net crosses the quadrics' meeting; one
@@ -5538,12 +5654,20 @@ fn corner(
                             // The edges' meetings stand, as for a net beside one quadric in
                             // pieces
                             (&[], [_, _, _], None) => {
-                                match two_parallel(&quadrics, at.tolerance, p) {
-                                    Some(near) => {
-                                        horizons.extend(near);
-                                        None
-                                    }
-                                    None => return Err(refuse()),
+                                if let Some(near) = two_parallel(&quadrics, at.tolerance, p) {
+                                    horizons.extend(near);
+                                    None
+                                } else {
+                                    // no two parallel: where the three meet, proved by the
+                                    // certificate with the third's equation in the plane's
+                                    // place ([`quadric::Section::surfaces`])
+                                    let [a, c, e] = quadrics.as_slice() else {
+                                        return Err(refuse());
+                                    };
+                                    let section = quadric::Section::surfaces(p, *e);
+                                    let meeting =
+                                        quadric::meet(k, a, c, section, section, Ivl::from(0.0))?;
+                                    Some(meeting.ok_or_else(refuse)?.distance.hi)
                                 }
                             }
                             (&[plane], [a, c], _) => {
@@ -6418,6 +6542,7 @@ mod tests {
             Ok(quadric_distance_piece(over.0, mid.0, dt, &q))
         };
         let (at_seam, apart, _) = edge_interval_maximum(
+            &Kernel::default(),
             &b,
             seam,
             &piece,
@@ -6457,7 +6582,17 @@ mod tests {
         };
         let search = |e: EdgeId, f: &dyn Fn((Dv, Dv), (Dv, Dv), Ivl) -> Result<PieceBound>| {
             let of = EdgeQuantity::Shift(None);
-            edge_interval_maximum(&b, e, f, tol, &mut EdgeBounds::default(), of, None).unwrap()
+            edge_interval_maximum(
+                &Kernel::default(),
+                &b,
+                e,
+                f,
+                tol,
+                &mut EdgeBounds::default(),
+                of,
+                None,
+            )
+            .unwrap()
         };
         for cap in caps {
             let e = edge_between(&b, side, cap);
@@ -6580,9 +6715,10 @@ mod tests {
         };
         let ask = |bounds: &mut EdgeBounds, tol: f64, of: EdgeQuantity, on: Option<&[u64]>| {
             let before = calls.get();
-            let found = edge_interval_maximum(&b, seam, &piece, tol, bounds, of, on)
-                .unwrap()
-                .unwrap();
+            let found =
+                edge_interval_maximum(&Kernel::default(), &b, seam, &piece, tol, bounds, of, on)
+                    .unwrap()
+                    .unwrap();
             (found.0.to_bits(), found.1, calls.get() - before)
         };
         let surfaces = exact_bits(&c).unwrap();
@@ -7017,6 +7153,7 @@ mod tests {
             Ok(plane_net_piece(over, mid, dt, into, &net, &guess))
         };
         let (reach, apart, _) = edge_interval_maximum(
+            &Kernel::default(),
             &b,
             tangent,
             &piece,
@@ -7103,6 +7240,7 @@ mod tests {
             Ok(plane_net_piece(over, mid, dt, tilted, &net, &guess))
         };
         let (reach, apart, _) = edge_interval_maximum(
+            &Kernel::default(),
             &b,
             arc,
             &piece,
@@ -7867,10 +8005,19 @@ mod tests {
         surfaces.extend(exact_bits(&Exact::Torus(torus)).unwrap());
         let ask = |slack: Slack, held: &mut EdgeBounds| {
             let before = calls.get();
-            let (reach, apart, _) =
-                edge_interval_maximum_to(&b, rim, &piece, tol, slack, held, pair, Some(&surfaces))
-                    .unwrap()
-                    .unwrap();
+            let (reach, apart, _) = edge_interval_maximum_to(
+                &Kernel::default(),
+                &b,
+                rim,
+                &piece,
+                tol,
+                slack,
+                held,
+                pair,
+                Some(&surfaces),
+            )
+            .unwrap()
+            .unwrap();
             assert!(!apart);
             (reach, calls.get() - before)
         };
@@ -7979,6 +8126,68 @@ mod tests {
         }
     }
 
+    /// Three balls that overlap, r 10 about the origin, r 9 about (12, 0, 0) and r 8 about
+    /// (6, 10, 0): each two meet in a circle about their centres' line, and all three at two
+    /// corners. The first ball given the radius `10 + d`: its circle with each neighbour moves
+    /// in every section through their centres' line from `(x, h)` to `(x', h')`,
+    /// `x = (c² + r² − s²) / 2c` along the line and `h = √(r² − x²)` off it, and the corners
+    /// move to where the three new spheres meet. Three quadrics no two of which are parallel
+    /// had no bound at a vertex: proved by the two quadrics' certificate with the third's
+    /// equation in the plane's place.
+    #[test]
+    fn a_corner_of_three_balls_is_reached_where_the_three_spheres_meet() {
+        use crate::boolean::api_brep::boolean_union;
+        use crate::primitive::api_primitives::create_sphere;
+        let mut k = Kernel::default();
+        let first = create_sphere(&mut k, Point3::ZERO, 10.0).unwrap();
+        let second = create_sphere(&mut k, Point3::new(12.0, 0.0, 0.0), 9.0).unwrap();
+        let third = create_sphere(&mut k, Point3::new(6.0, 10.0, 0.0), 8.0).unwrap();
+        let b = boolean_union(&mut k, first, second).unwrap();
+        let b = boolean_union(&mut k, b, third).unwrap();
+        let on_first = |f: FaceId| {
+            let s = b.face(f).unwrap().surface.as_ref().unwrap();
+            matches!(
+                exact_class(&k, s, b.tolerance()).unwrap(),
+                Some(Exact::Quadric(Implicit::Sphere { centre, .. })) if centre.length() < 1e-9
+            )
+        };
+        let faces = bp1::faces(&b, None).unwrap();
+        let balls: Vec<FaceId> = faces.iter().copied().filter(|&f| on_first(f)).collect();
+        assert!(!balls.is_empty());
+        // the circle of spheres r and s, their centres c apart: along the line and off it
+        let circle = |r: f64, s: f64, c: f64| {
+            let x = (c * c + r * r - s * s) / (2.0 * c);
+            (x, (r * r - x * x).sqrt())
+        };
+        // the corner above z = 0 of the three spheres, the first of radius r
+        let corner = |r: f64| {
+            let x = (r * r - 81.0 + 144.0) / 24.0;
+            let y = (r * r - 64.0 + 136.0 - 12.0 * x) / 20.0;
+            Vec3::new(x, y, (r * r - x * x - y * y).sqrt())
+        };
+        for d in [0.5_f64, -0.5] {
+            let ball = create_sphere(&mut k, Point3::ZERO, 10.0 + d).unwrap();
+            let whole = bp1::faces(&ball, None).unwrap()[0];
+            let grown = ball.face(whole).unwrap().surface.clone().unwrap();
+            let moved: Vec<(FaceId, &Surface)> = balls.iter().map(|&f| (f, &grown)).collect();
+            let along = |s: f64, c: f64| {
+                let ((x, h), (y, g)) = (circle(10.0, s, c), circle(10.0 + d, s, c));
+                ((x - y) * (x - y) + (h - g) * (h - g)).sqrt()
+            };
+            let want = along(9.0, 12.0)
+                .max(along(8.0, 136.0_f64.sqrt()))
+                .max((corner(10.0 + d) - corner(10.0)).length());
+            for &f in &balls {
+                let found = reach_of(&k, &b, f, &moved);
+                assert!(
+                    within(found.reach, want),
+                    "d {d}, {f:?}: {found:?} against {want}"
+                );
+                assert!(within(found.shift, d.abs()), "d {d}, {f:?}: {found:?}");
+            }
+        }
+    }
+
     #[test]
     fn cancelling_a_quadric_solve_does_not_cache_an_uncertified_edge() {
         use crate::kernel::CancelToken;
@@ -8014,9 +8223,17 @@ mod tests {
                 calls.set(calls.get() + 1);
                 quadric_pair_piece(&k, over, mid, dt, a, c)
             };
-            let err =
-                edge_interval_maximum(&b, e, &piece, b.tolerance(), &mut held, of, Some(&surfaces))
-                    .unwrap_err();
+            let err = edge_interval_maximum(
+                &Kernel::default(),
+                &b,
+                e,
+                &piece,
+                b.tolerance(),
+                &mut held,
+                of,
+                Some(&surfaces),
+            )
+            .unwrap_err();
             assert!(matches!(err, SolidError::Cancelled { .. }), "{err:?}");
         }
         assert_eq!(token.polls(), Some(2)); // Newton entered, then cancelled mid-solve.
@@ -8027,15 +8244,32 @@ mod tests {
             calls.set(calls.get() + 1);
             quadric_pair_piece(&k, over, mid, dt, a, c)
         };
-        let first =
-            edge_interval_maximum(&b, e, &piece, b.tolerance(), &mut held, of, Some(&surfaces))
-                .unwrap();
+        let first = edge_interval_maximum(
+            &Kernel::default(),
+            &b,
+            e,
+            &piece,
+            b.tolerance(),
+            &mut held,
+            of,
+            Some(&surfaces),
+        )
+        .unwrap();
         assert!(first.is_some());
         assert!(calls.get() > 1, "cleared cancellation must solve afresh");
         let solved = calls.get();
         assert_eq!(
-            edge_interval_maximum(&b, e, &piece, b.tolerance(), &mut held, of, Some(&surfaces))
-                .unwrap(),
+            edge_interval_maximum(
+                &Kernel::default(),
+                &b,
+                e,
+                &piece,
+                b.tolerance(),
+                &mut held,
+                of,
+                Some(&surfaces)
+            )
+            .unwrap(),
             first
         );
         assert_eq!(calls.get(), solved, "the successful solve is cached");
@@ -8980,10 +9214,18 @@ mod tests {
         };
         let pair = EdgeQuantity::Meeting(Some(cbottom.min(side)), Some(cbottom.max(side)));
         let mut cache = EdgeBounds::default();
-        let (reach, apart, _) =
-            edge_interval_maximum(&cb, arc, &piece, 1e-3, &mut cache, pair, Some(&surfaces))
-                .unwrap()
-                .unwrap();
+        let (reach, apart, _) = edge_interval_maximum(
+            &Kernel::default(),
+            &cb,
+            arc,
+            &piece,
+            1e-3,
+            &mut cache,
+            pair,
+            Some(&surfaces),
+        )
+        .unwrap()
+        .unwrap();
         let first_calls = calls.get();
         assert!(
             reach >= 2.0 - cb.tolerance() && reach <= 2.0 + 1e-3 && !apart,
@@ -8995,10 +9237,18 @@ mod tests {
             first_calls < 2048,
             "linear-predictor plane_net_piece should converge in < 2048 pieces on a full 360° edge at 1e-3 tol, took {first_calls}"
         );
-        let (cached_reach, _, _) =
-            edge_interval_maximum(&cb, arc, &piece, 1e-3, &mut cache, pair, Some(&surfaces))
-                .unwrap()
-                .unwrap();
+        let (cached_reach, _, _) = edge_interval_maximum(
+            &Kernel::default(),
+            &cb,
+            arc,
+            &piece,
+            1e-3,
+            &mut cache,
+            pair,
+            Some(&surfaces),
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(cached_reach.to_bits(), reach.to_bits());
         assert_eq!(
             calls.get(),
