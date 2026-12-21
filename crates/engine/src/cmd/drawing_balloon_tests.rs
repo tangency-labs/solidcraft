@@ -1308,7 +1308,7 @@ fn picked_balloon_follows_its_occurrence_through_reopen() {
     let added = run(&mut s, ADD, json!({"view": ids::encode(view), "edge": edge, "at": [60, 40], "at_edge": "picked"}));
     ends_at(&added, [20.0, 0.0, 0.0]);
     let id = added["balloon"].as_str().unwrap();
-    in_the_model(&mut s, "occurrence.move", json!({"occurrence": bracket, "space": "world", "translate": [30, 0, 0]}));
+    in_the_model(&mut s, "occurrence.move", json!({"occurrence": bracket, "space": "world", "move_grounded": true, "translate": [30, 0, 0]}));
     ends_at(&read(&mut s, id), [50.0, 0.0, 0.0]);
     let mut opened = crate::drawing_scene::tests::reopened(&mut s, drawing, "picked-balloon.solidcraft");
     let again = read(&mut opened, id);
