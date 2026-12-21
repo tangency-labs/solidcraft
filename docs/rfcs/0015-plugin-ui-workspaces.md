@@ -775,7 +775,7 @@ A guided panel walks someone through a task beside the model: a lesson for a new
 own setup steps, a checklist that waits for the user to do each step and then moves on. It is a
 docked panel plugin (section 1, amendment 2) that reads the design and the view, points at what to
 do next, and reacts when the user has done it. Most of that works today. This amendment lists only
-what such a plugin still can't do, as nine separate additive capabilities. Each follows amendment
+what such a plugin still can't do, as ten separate additive capabilities. Each follows amendment
 1's [rules for every new capability](#rules-for-every-new-capability): nothing that loads today
 changes, a host without the capability refuses it with the existing message, and each one is shown
 on the install confirmation.
@@ -866,6 +866,18 @@ offer "undo that". Proposed: a plugin may undo only the steps its own entries ma
 and only while nothing else has been done since. Related: [#34427](https://github.com/tangency-labs/solidcraft/issues/34427)
 (undo by name) and [#34630](https://github.com/tangency-labs/solidcraft/issues/34630) (reading the undo steps).
 
+### 4j. Optional capabilities
+
+A plugin that uses any of the above can't also install on a release without it: a manifest that
+names an unknown capability is refused at install, and a component that imports an unknown
+interface fails to instantiate. So authors would have to ship one package per release. Proposed: a
+manifest field `optional_capabilities`, listed beside `capabilities`. The host wires up the ones it
+has and links each missing one's imports to stubs that return `unsupported`, so the plugin can check
+at run time and fall back (plain labels instead of a paragraph, no marker, no timer). The install
+confirmation shows only the optional capabilities this host actually grants. Required capabilities
+keep today's refusal. This is how any plugin adopts a new host feature without dropping older
+releases, not just a guided panel.
+
 ### Open work this leans on
 
 The panel controls in [#35535](https://github.com/tangency-labs/solidcraft/pull/35535),
@@ -878,7 +890,7 @@ not changed here. A guided panel uses whatever of them lands.
 ### Open questions
 
 1. **Order.** We suggest 4a, 4b, 4c and 4e first (they are small and cover most lessons), then 4d,
-   4f and 4i, then 4h and 4g. Open.
+   4f and 4i, then 4h and 4g. 4j should land with the first of them, so plugins can adopt each one as it ships. Open.
 2. **4h.** Bundled, featured, or neither? Open.
 3. **4d.** Should the marker be allowed on any command, or only on commands the plugin lists in its
    manifest and shows on the approval screen? Open.
