@@ -579,7 +579,8 @@ impl Body {
                             let reach = ops.face_reach_tolerance(order, i).ok()?;
                             // Widen the surface and every boundary witness by the same margin
                             // as the reach box, including tolerant imported edges.
-                            let band = cad_geom::cylinder::trimmed_radius_band(body.record(), i, origin.into(), axis.vec().into(), radius, tol + reach)?;
+                            let band =
+                                cad_geom::cylinder::trimmed_radius_band(body.record(), i, origin.into(), axis.vec().into(), radius, tol + reach)?;
                             Some((origin, axis, band))
                         }
                         _ => None,
@@ -880,6 +881,33 @@ mod tests {
         assert_eq!(sheet.touches_within(&other, tol).unwrap(), Some(true));
         assert_eq!(sheet.touches_within(&other, tol).unwrap(), Some(exact.distance <= tol));
         assert_eq!(other.touches_within(&sheet, tol).unwrap(), Some(true));
+    }
+
+    #[test]
+    fn touches_within_band_alone_rules_out_a_pair_inside_the_cylinder_box() {
+        // A small box on the axis of a radius-2 wall: the face boxes overlap, so only the
+        // radius band can rule the pair out, and the bodies are far from touching.
+        let cylinder = crate::cylinder(Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 2.0, 4.0).unwrap();
+        let wall = cylinder.record().faces.iter().position(|f| matches!(f.surface, Surface::Cylinder { .. })).unwrap();
+        let record = crate::surfaces::Parts::of(cylinder.record(), &[(wall, false)]).unwrap().canonical().unwrap().brep;
+        let sheet = Body::from_record(record).unwrap();
+        let other = crate::box_solid(Vec3::new(-0.1, -0.1, 1.9), Vec3::new(0.1, 0.1, 2.1)).unwrap();
+        let tol = 1e-5;
+        let wall_box = sheet.face_boxes().unwrap().into_iter().next().unwrap();
+        let (wall_lo, wall_hi): ([f64; 3], [f64; 3]) = (wall_box.min.into(), wall_box.max.into());
+        let band = cad_geom::cylinder::trimmed_radius_band(sheet.record(), 0, [0.0; 3], [0.0, 0.0, 1.0], 2.0, tol).unwrap();
+        for bounds in other.face_boxes().unwrap() {
+            let (lo, hi): ([f64; 3], [f64; 3]) = (bounds.min.into(), bounds.max.into());
+            let overlap = lo.iter().zip(&wall_hi).all(|(a, b)| a <= b) && wall_lo.iter().zip(&hi).all(|(a, b)| a <= b);
+            assert!(overlap, "the box test alone keeps {bounds:?}");
+            let radial = cad_geom::cylinder::box_axis_distances([0.0; 3], [0.0, 0.0, 1.0], bounds.min.into(), bounds.max.into()).unwrap();
+            assert!(radial.hi < band.lo, "the band rules out {bounds:?}");
+        }
+        let faces: Vec<_> = (0..other.record().faces.len()).collect();
+        let exact = faces_closest(&sheet, &[0], &other, &faces).unwrap().unwrap();
+        assert!(exact.distance > 1.0, "{exact:?}");
+        assert_eq!(sheet.touches_within(&other, tol).unwrap(), Some(false));
+        assert_eq!(other.touches_within(&sheet, tol).unwrap(), Some(false));
     }
 
     #[test]
