@@ -2149,6 +2149,24 @@ fn fillet_keeps_expression_corner_when_parameter_changes() {
     }
 }
 
+/// Changing a fillet's radius on an undimensioned outline gives the profile drawn at that radius:
+/// the lines used to tilt and the far corners to move (#33363).
+#[test]
+fn a_fillet_radius_edit_keeps_an_undimensioned_outline() {
+    let rectangle = json!([[0, 0], [100, 0], [100, 60], [0, 60]]);
+    let step = json!([[0, 0], [30, 0], [30, 5], [20, 5], [20, 20], [0, 20]]);
+    for (points, corner, from, to, sharp) in [(rectangle, "l2.end", 10.0, 6.0, 6000.0), (step, "l1.end", 4.9, 3.0, 450.0)] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"closed": true, "points": points, "infer": false}));
+        run(&mut s, "sketch.fillet", json!({"point": corner, "radius": from}));
+        let radius = sketch(&s).constraints.iter().find(|c| matches!(c.kind, ConstraintKind::Radius { .. })).unwrap().param.clone().unwrap();
+        run(&mut s, "parameters.change", json!({"name": radius, "expression": format!("{to} mm")}));
+        let area = profiles(&s);
+        assert_eq!(area.len(), 1);
+        assert!(close(area[0], sharp - to * to * (1.0 - std::f64::consts::PI / 4.0)), "{from} to {to}: {area:?}");
+    }
+}
+
 /// #15240: a tilted profile with two corners rounded in one fillet call keeps its area when a
 /// parameter moves it. The rebuild used to add a full disc of the fillet radius (pi * 1.5^2
 /// here) to the profile, so an extruded body came out that disc times its depth larger.
