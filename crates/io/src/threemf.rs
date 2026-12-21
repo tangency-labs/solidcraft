@@ -2247,7 +2247,8 @@ pub(crate) mod tests {
             .to_string();
         assert!(error.contains(note), "{error}");
         // A build item that names an object the package does not have keeps its own cause in the error.
-        let error = read_3mf(&package(&model("", "<s:slicestack id=\"8\"/>").replace("objectid=\"1\"", "objectid=\"9\""), None)).unwrap_err().to_string();
+        let error =
+            read_3mf(&package(&model("", "<s:slicestack id=\"8\"/>").replace("objectid=\"1\"", "objectid=\"9\""), None)).unwrap_err().to_string();
         assert!(error.contains("missing object 9") && error.contains(note), "{error}");
         // A vertex that is no part of a stack is still one outside an object.
         let error = read_3mf(&package(&model("", r#"<vertex x="0" y="0" z="0"/>"#), None)).unwrap_err().to_string();
