@@ -1886,14 +1886,14 @@ fn rivet_holes_go_through_the_near_wall_only() {
     assert!(texts.contains(&(Level::Info, "rivet hole 11 mm: from the rivet maker's data, not checked")), "{texts:?}");
     assert!(texts.contains(&(Level::Ok, "edge distance 35 mm ≥ 1.2 d₀ = 13.2 mm")), "{texts:?}");
     assert!(!texts.iter().any(|t| t.1.starts_with("hole ")), "no bolt hole check: {texts:?}");
-    // Punched: the punching limit holds (10 ≤ 1.4 × 11 = 15.4), but the note of 8.8 bolts in lap
+    // Punched: the punching limit holds (10 ≤ d₀ = 11), but the note of 8.8 bolts in lap
     // joints is a bolt's.
     let mut extra = eurocode_k_joint("enforce", "65");
     extra["fixing"] = "rivet".into();
     extra["hole_diameter"] = "11".into();
     extra["rules"]["holes"] = "punched".into();
     let checks = k_joint_rule_checks(extra);
-    assert!(checks.iter().any(|c| c.0 == Level::Ok && c.1 == "punched holes: thickness 10 mm ≤ 1.4 d₀ = 15.4 mm"), "{checks:?}");
+    assert!(checks.iter().any(|c| c.0 == Level::Ok && c.1 == "punched holes: thickness 10 mm ≤ 1 d₀ = 11 mm"), "{checks:?}");
     assert!(!checks.iter().any(|c| c.1.contains("lap joints")), "{checks:?}");
 }
 
@@ -1918,14 +1918,14 @@ fn plug_weld_holes_stay_in_the_plate() {
     let texts: Vec<(Level, &str)> = checks.iter().map(|c| (c.level, c.text.as_str())).collect();
     assert!(texts.contains(&(Level::Info, "no rule-set limits for plug welds")), "{texts:?}");
     assert!(checks.iter().all(|c| c.level == Level::Info || weld_rule(c)), "{texts:?}");
-    // Punching holds for any hole in the plate: the limit (10 ≤ 1.4 × 22 = 30.8) and a company set
+    // Punching holds for any hole in the plate: the limit (10 ≤ d₀ = 22) and a company set
     // that forbids it.
     let company = acme(|c| c.punching = false);
     let mut extra = company_k_joint("warn", "40", &company);
     extra["fixing"] = "plug_weld".into();
     extra["rules"]["holes"] = "punched".into();
     let checks = k_joint_rule_checks(extra);
-    assert!(checks.iter().any(|c| c.0 == Level::Ok && c.1 == "punched holes: thickness 10 mm ≤ 1.4 d₀ = 30.8 mm"), "{checks:?}");
+    assert!(checks.iter().any(|c| c.0 == Level::Ok && c.1 == "punched holes: thickness 10 mm ≤ 1 d₀ = 22 mm"), "{checks:?}");
     assert!(checks.iter().any(|c| c.0 == Level::Warn && c.1 == "punched holes: Acme doesn't allow punching; drill the holes"), "{checks:?}");
     assert!(!checks.iter().any(|c| c.1.contains("lap joints") || c.1.starts_with("pitch")), "{checks:?}");
 }
@@ -1984,7 +1984,7 @@ fn a_setscrews_clearance_hole_is_at_least_its_thread() {
 }
 
 /// A plug weld punches the plate only: 20 mm brace walls don't count, so 10 mm plug holes in a
-/// 10 mm plate meet 1.4 d₀ = 14.
+/// 10 mm plate meet d₀ = 10.
 #[test]
 fn a_plug_welds_punching_holds_the_plate_only() {
     use crate::joint_plate::Level;
@@ -1998,7 +1998,7 @@ fn a_plug_welds_punching_holds_the_plate_only() {
     let f = doc.feature(id).unwrap();
     let checks = crate::joint_plate::checks(&doc, &doc.evaluation_values(), f, &model.state_before(id)).unwrap();
     let punch: Vec<_> = checks.iter().filter(|c| c.text.starts_with("punched holes: thickness")).collect();
-    assert!(punch.len() == 1 && punch[0].level == Level::Ok && punch[0].text == "punched holes: thickness 10 mm ≤ 1.4 d₀ = 14 mm", "{checks:?}");
+    assert!(punch.len() == 1 && punch[0].level == Level::Ok && punch[0].text == "punched holes: thickness 10 mm ≤ 1 d₀ = 10 mm", "{checks:?}");
 }
 
 /// Each thread's span in world z, low then high, and its axis's (x, y) there in µm: the wall it
