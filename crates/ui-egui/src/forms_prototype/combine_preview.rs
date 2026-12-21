@@ -27,6 +27,13 @@ mod browser {
             finished: std::sync::mpsc::Sender<BrowserPreviewOutcome>,
             ctx: &egui::Context,
         ) -> Result<(), String>;
+        fn submit_gear_preview(
+            &self,
+            request: Vec<u8>,
+            cancelled: std::rc::Rc<std::cell::Cell<bool>>,
+            finished: std::sync::mpsc::Sender<crate::preview::BrowserGearOutcome>,
+            ctx: &egui::Context,
+        ) -> Result<(), String>;
     }
 
     pub type BrowserPreviewOutcome = Result<BrowserPreview, String>;

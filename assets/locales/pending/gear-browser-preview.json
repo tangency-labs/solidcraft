@@ -1,0 +1,34 @@
+{
+  "en": {
+    "gear.preview_too_large": "This design or preview is too large for the browser. You can still apply the gear settings.",
+    "gear.preview_unavailable": "The browser cannot preview this gear. You can still apply the gear settings."
+  },
+  "ar": {
+    "gear.preview_too_large": "هذا التصميم أو هذه المعاينة أكبر مما يستطيع المتصفح عرضه. لا يزال بإمكانك تطبيق إعدادات الترس.",
+    "gear.preview_unavailable": "لا يستطيع المتصفح عرض معاينة لهذا الترس. لا يزال بإمكانك تطبيق إعدادات الترس."
+  },
+  "de": {
+    "gear.preview_too_large": "Dieser Entwurf oder diese Vorschau ist zu groß für den Browser. Sie können die Zahnradeinstellungen trotzdem anwenden.",
+    "gear.preview_unavailable": "Der Browser kann keine Vorschau dieses Zahnrads anzeigen. Sie können die Zahnradeinstellungen trotzdem anwenden."
+  },
+  "he": {
+    "gear.preview_too_large": "התכנון או התצוגה המקדימה גדולים מדי עבור הדפדפן. עדיין אפשר להחיל את הגדרות גלגל השיניים.",
+    "gear.preview_unavailable": "הדפדפן אינו יכול להציג תצוגה מקדימה של גלגל השיניים הזה. עדיין אפשר להחיל את הגדרות גלגל השיניים."
+  },
+  "ja": {
+    "gear.preview_too_large": "この設計またはプレビューは、ブラウザーで表示するには大きすぎます。歯車の設定は適用できます。",
+    "gear.preview_unavailable": "ブラウザーではこの歯車をプレビューできません。歯車の設定は適用できます。"
+  },
+  "ko": {
+    "gear.preview_too_large": "이 설계 또는 미리보기는 브라우저에서 표시하기에 너무 큽니다. 기어 설정은 적용할 수 있습니다.",
+    "gear.preview_unavailable": "브라우저에서 이 기어를 미리 볼 수 없습니다. 기어 설정은 적용할 수 있습니다."
+  },
+  "vi": {
+    "gear.preview_too_large": "Thiết kế hoặc bản xem trước này quá lớn đối với trình duyệt. Bạn vẫn có thể áp dụng các thiết lập bánh răng.",
+    "gear.preview_unavailable": "Trình duyệt không thể xem trước bánh răng này. Bạn vẫn có thể áp dụng các thiết lập bánh răng."
+  },
+  "zh": {
+    "gear.preview_too_large": "此设计或预览过大，浏览器无法显示。你仍然可以应用齿轮设置。",
+    "gear.preview_unavailable": "浏览器无法预览此齿轮。你仍然可以应用齿轮设置。"
+  }
+}
