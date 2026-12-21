@@ -4056,7 +4056,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
                 Some("start") => false,
                 _ => far_end,
             };
-            let (arc, mut c, k) = fillet_corner(sk, q, r, entry_far_end, cmd)?;
+            let (arc, mut c, k) = fillet_corner(doc, sk, q, r, entry_far_end, cmd)?;
             kept.push(k);
             // One radius for them all: the first carries the dimension, the rest are equal to it.
             match arcs.first().and_then(|first| sk.curve_index(first)) {
@@ -4198,6 +4198,15 @@ fn kept_json(kept: Vec<CornerKept>) -> (Vec<String>, Vec<String>) {
     (vcs, moved)
 }
 
+/// A length of `v` mm for a refusal, in the design's own length unit: `25.4` reads `1 in` in an inch design. A
+/// millimetre design keeps the text `as_mm` gives.
+pub(super) fn length_shown(doc: &solidcraft_doc::Document, v: f64, as_mm: impl FnOnce() -> String) -> String {
+    match doc.design_length(v) {
+        (unit, text) if unit != "mm" => text,
+        _ => as_mm(),
+    }
+}
+
 /// Whole millimetres print without a decimal (`40 mm`); any other value drops trailing zeros.
 pub(super) fn plain_millimetres(v: f64) -> String {
     let whole = v.round();
@@ -4300,7 +4309,14 @@ fn open_circle_corner(sk: &mut Sketch, p: &Value, far_end: bool, cmd: &str) -> R
 
 /// Round one corner (`point` or `a`, `b`) with an arc of radius `r` tangent to both curves:
 /// the arc, the tangent constraints and what became of the corner point.
-fn fillet_corner(sk: &mut Sketch, p: &Value, r: f64, far_end: bool, cmd: &str) -> Result<(usize, Vec<String>, CornerKept)> {
+fn fillet_corner(
+    doc: &solidcraft_doc::Document,
+    sk: &mut Sketch,
+    p: &Value,
+    r: f64,
+    far_end: bool,
+    cmd: &str,
+) -> Result<(usize, Vec<String>, CornerKept)> {
     // Nested so this direction test stays on `fillet_corner`'s existing geometry site.
     fn end_direction(sk: &Sketch, curve: usize, at: usize) -> Option<Vec2> {
         match sk.curves.get(curve)?.kind {
@@ -4406,8 +4422,9 @@ fn fillet_corner(sk: &mut Sketch, p: &Value, r: f64, far_end: bool, cmd: &str) -
         return Err(bad(
             cmd,
             format!(
-                "the radius is too large for that corner (it needs {d:.3} mm of each line; the largest radius is {} mm)",
-                plain_millimetres(largest)
+                "the radius is too large for that corner (it needs {} of each line; the largest radius is {})",
+                length_shown(doc, d, || format!("{d:.3} mm")),
+                length_shown(doc, largest, || format!("{} mm", plain_millimetres(largest)))
             ),
         ));
     }
