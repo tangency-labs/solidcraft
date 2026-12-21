@@ -1316,15 +1316,15 @@ pub fn as_shown(s: &mut Session, d: &Drawing, sheet: u64) -> Result<SheetScene> 
 
 /// Draws what is waiting on the sheet last extracted, as the sheet page would: each view once, then
 /// each view's dimensions once, so a script reads what the page shows.
-/// It measures no volume: a reader that needs the mass does it after ([`weigh_now`]).
+/// It measures no volume ([`step_within`] with no weighing): a reader that needs the mass does it
+/// after ([`weigh_now`]).
 pub(crate) fn settle(s: &mut Session, d: &Drawing) {
-    s.drawing_scenes.no_weighing = true;
     for _ in 0..=d.views.len().saturating_mul(2).saturating_add(d.sketches.len()).saturating_add(d.fills.len()) {
-        if !step(s) {
+        let started = web_time::Instant::now();
+        if !step_work(s, &mut || started.elapsed() >= PICTURE_STEP, false) {
             break;
         }
     }
-    s.drawing_scenes.no_weighing = false;
 }
 
 /// Lets the drawing open draw from the model as it is now, until that moves on: then a deferred
@@ -3726,9 +3726,6 @@ pub struct Cache {
     kept: KeptLines,
     /// The latest view asked of [`begin`]: the one result [`finish`] may take.
     requested: Option<u64>,
-    /// Set while [`settle`] draws for a reader that picks lines: no volume is measured then, as the
-    /// window's thread asks it ([`weigh_job`]).
-    no_weighing: bool,
     /// A drawing's view boxes as its page last drew them, by view id, in a preview's copy of the session
     /// ([`preview_cache`]), which keeps no views of its own: what [`last_box`] reads there.
     boxes: Option<(u64, BTreeMap<u64, Aabb2>)>,
@@ -4902,8 +4899,8 @@ const PICTURE_STEP: std::time::Duration = std::time::Duration::from_millis(8);
 
 /// Does the provider's next piece of work on the sheet last extracted (`Next`), and says whether more
 /// is waiting: a short piece of work for the UI's tick, one view's projection, one read of a view's
-/// dimensions, one fill or sketch, the volumes the sheet's mass waits for, or an image's or a picture's
-/// bands for about [`PICTURE_STEP`].
+/// dimensions, one fill or sketch, an image's or a picture's bands for about [`PICTURE_STEP`], or last
+/// the volumes the sheet's mass waits for.
 /// Text that waits for its font is no work for it: [`extract`] sets it, and its answer says so
 /// ([`SheetView::waiting_for_fonts`]).
 pub fn step(s: &mut Session) -> bool {
@@ -4913,14 +4910,22 @@ pub fn step(s: &mut Session) -> bool {
 
 /// [`step`], whose picture bands stop once `spent` says so: it is asked after each band.
 fn step_within(s: &mut Session, spent: &mut dyn FnMut() -> bool) -> bool {
+    step_work(s, spent, true)
+}
+
+/// [`step_within`], measuring no volume when `weigh` is false: the work [`settle`] does for the pickers.
+fn step_work(s: &mut Session, spent: &mut dyn FnMut() -> bool, weigh: bool) -> bool {
     let Some((d, on, state)) = drawable(s) else {
         // A drawing held draws nothing, but its mass is still measured.
+        if !weigh {
+            return false;
+        }
         if let Some(job) = held_weigh(s) {
             finish_weigh(s, job.run());
         }
         return held_weigh(s).is_some();
     };
-    let Some(work) = next(s, &d, &on, &state) else {
+    let Some(work) = next_with(s, &d, &on, &state, weigh) else {
         s.drawing_scenes.picturing = None;
         return false;
     };
@@ -4933,6 +4938,8 @@ fn step_within(s: &mut Session, spent: &mut dyn FnMut() -> bool) -> bool {
         Next::Dimensions(stale) => step_dimensions(s, &d, &on, &state, stale),
         // [`begin`]'s job beside the window, done here first with none in hand.
         Next::Weigh => {
+            // No picture is waiting (it comes first), so none is being drawn.
+            s.drawing_scenes.picturing = None;
             if let Some(job) = weigh_job(s, &d, &state) {
                 finish_weigh(s, job.run());
             }
@@ -4950,7 +4957,7 @@ fn step_within(s: &mut Session, spent: &mut dyn FnMut() -> bool) -> bool {
         }
         Next::Bands => draw_bands(s, spent),
     }
-    next(s, &d, &on, &state).is_some()
+    next_with(s, &d, &on, &state, weigh).is_some()
 }
 
 fn fills_waiting(s: &mut Session, d: &Arc<Drawing>) -> bool {
@@ -5030,9 +5037,6 @@ enum Next<'a> {
     View(u64, &'a DrawnView),
     /// The dimensions and notes out of date on views up to date, by view and id ([`step_dimensions`]).
     Dimensions(Vec<Annotation>),
-    /// The volumes the sheet's text was read without ([`Assembled::unweighed`]): their measure, so the
-    /// next [`extract`] sets the mass. After the views and their dimensions, so no view waits behind it.
-    Weigh,
     /// The first fill out of date on the sheet ([`step_fill`]).
     Fills,
     /// The first sketch out of date on the sheet ([`step_sketch`]).
@@ -5044,10 +5048,18 @@ enum Next<'a> {
     PictureSetup((u64, Picture, DrawnFrom)),
     /// More bands of the picture being drawn, the first out of date.
     Bands,
+    /// The volumes the sheet's text was read without ([`Assembled::unweighed`]): their measure, so the
+    /// next [`extract`] sets the mass. The last kind, so no view, picture or other work waits behind it.
+    Weigh,
 }
 
 /// What [`drawable`]'s `d`, `on` and `state` have the provider do next; None when nothing waits.
 fn next<'a>(s: &mut Session, d: &Arc<Drawing>, on: &'a [(u64, DrawnView, Vec2)], state: &Arc<ModelState>) -> Option<Next<'a>> {
+    next_with(s, d, on, state, true)
+}
+
+/// [`next`], with no [`Next::Weigh`] when `weigh` is false.
+fn next_with<'a>(s: &mut Session, d: &Arc<Drawing>, on: &'a [(u64, DrawnView, Vec2)], state: &Arc<ModelState>, weigh: bool) -> Option<Next<'a>> {
     if let Some((id, view, _)) = on.iter().find(|(id, view, _)| !s.drawing_scenes.fresh(*id, state, view)) {
         return Some(Next::View(*id, view));
     }
@@ -5062,9 +5074,6 @@ fn next<'a>(s: &mut Session, d: &Arc<Drawing>, on: &'a [(u64, DrawnView, Vec2)],
     if !stale.is_empty() {
         return Some(Next::Dimensions(stale));
     }
-    if weigh_job(s, d, state).is_some() {
-        return Some(Next::Weigh);
-    }
     if fills_waiting(s, d) {
         return Some(Next::Fills);
     }
@@ -5074,7 +5083,10 @@ fn next<'a>(s: &mut Session, d: &Arc<Drawing>, on: &'a [(u64, DrawnView, Vec2)],
     if images::waiting(s) {
         return Some(Next::Images);
     }
-    let (view, picture, from) = waiting_picture(s, on, state)?;
+    // The last kind of work: nothing else waits behind the volumes, which the page's one job at a time measures.
+    let Some((view, picture, from)) = waiting_picture(s, on, state) else {
+        return (weigh && weigh_job(s, d, state).is_some()).then_some(Next::Weigh);
+    };
     let drawing = |p: &Picturing| p.view == view && p.source == picture.source && p.from.same(&from);
     Some(if s.drawing_scenes.picturing.as_ref().is_some_and(drawing) { Next::Bands } else { Next::PictureSetup((view, picture, from)) })
 }
@@ -5293,12 +5305,12 @@ pub(crate) mod copy_panics {
 }
 
 /// Asks for the work [`step`] would do next that takes long, to do beside the window: the first view
-/// out of date on the sheet last extracted or, once its dimensions are read too, the measure of the
-/// volumes its mass waits for, then the decode of the first image waiting, then the setup of the first
-/// picture out of date. A drawing held is only asked for that measure. None when nothing such is
-/// waiting (an image decoded and a picture set up draw their bands in [`step`]), or while a deferred
-/// drawing holds. One request per drawing: asking for that drawing again replaces its earlier
-/// request, without cancelling another visible drawing's work.
+/// out of date on the sheet last extracted or, once its dimensions are read too, the decode of the
+/// first image waiting, then the setup of the first picture out of date, and last the measure of the
+/// volumes its mass waits for. A drawing held is only asked for that measure. None when nothing such
+/// is waiting (an image decoded and a picture set up draw their bands in [`step`]), or while a
+/// deferred drawing holds, for anything else. One request per drawing: asking for that drawing again
+/// replaces its earlier request, without cancelling another visible drawing's work.
 pub fn begin(s: &mut Session) -> Option<Job> {
     let Some((d, on, state)) = drawable(s) else { return held_weigh(s).map(|job| Job(Work::Weigh(job))) };
     match next(s, &d, &on, &state)? {
@@ -5390,9 +5402,6 @@ pub fn finish(s: &mut Session, done: Done) -> bool {
 /// missing. None when the sheet was read for another state of the design, or nothing is missing.
 fn weigh_job(s: &Session, d: &Arc<Drawing>, state: &Arc<ModelState>) -> Option<WeighJob> {
     let (sheet, drawing) = (s.drawing_scenes.sheet?, s.open_drawing?);
-    if s.drawing_scenes.no_weighing {
-        return None;
-    }
     let last = s.drawing_scenes.last.as_ref()?;
     (last.reads(sheet, d, &s.doc, state, &Lettering::of(s, d)) && last.weighing()).then(|| WeighJob { drawing, bodies: last.unweighed.clone() })
 }

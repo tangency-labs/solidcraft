@@ -81,6 +81,14 @@ pub(crate) fn plate() -> Session {
     s
 }
 
+/// Takes the default title block off the open drawing's first sheet, so a fixture that is not about
+/// its mass has no volume to wait for: the provider's last work would be their measure.
+fn without_title_block(s: &mut Session) {
+    let mut d = (**s.drawing("test").unwrap()).clone();
+    Arc::make_mut(&mut d.sheets[0]).set_title_block(None);
+    s.doc_mut().put_drawing(Arc::new(d));
+}
+
 /// [`front_and_top`]'s drawing of the design `s`.
 fn front_and_top_of(mut s: Session) -> (Session, u64, [u64; 2]) {
     run(&mut s, "drawing.create", json!({}));
@@ -323,6 +331,7 @@ fn stroke_editor() -> (Session, u64, u64) {
     run(&mut s, "document.units", json!({"units":"in"}));
     run(&mut s, "parameters.add", json!({"name":"Inset","expression":"1 in"}));
     let drawing = run(&mut s, "drawing.create", json!({"name":"Strokes","units":"in"}));
+    without_title_block(&mut s);
     let made = run(&mut s, "drawing.sketch.create", json!({"owner":drawing["sheets"][0]["id"]}));
     let owner = ids::decode(made["drawing"].as_str().unwrap()).unwrap();
     let sketch = ids::decode(made["sketch"].as_str().unwrap()).unwrap();
@@ -1692,8 +1701,8 @@ fn a_job_measures_the_volumes_beside_the_window() {
     assert_eq!(extract(&mut s, sheet).unwrap().generation, shown.generation, "the sheet isn't set again");
 }
 
-/// A view's lines never wait behind the measure of volumes: the work comes in the order views, their
-/// dimensions, then the volumes.
+/// Nothing waits behind the measure of volumes: the work comes in the order views, their dimensions,
+/// a picture's setup and bands, then the volumes.
 #[test]
 fn views_are_drawn_before_the_volumes_are_measured() {
     let (mut s, sheet, _) = front_and_top();
@@ -1703,6 +1712,18 @@ fn views_are_drawn_before_the_volumes_are_measured() {
     extract(&mut s, sheet).unwrap();
     let kinds = taken(&mut s);
     assert_eq!((kinds.first(), kinds.last()), (Some(&"view"), Some(&"weigh")), "{kinds:?}");
+    assert_eq!(unmeasured(&s), 0);
+}
+
+/// A shaded view's picture is set up and drawn before the volumes are measured.
+#[test]
+fn a_pictures_bands_come_before_the_volumes() {
+    let (mut s, sheet, _) = shaded_front([200.0, 150.0]);
+    let documents = json!({"source": ids::encode(s.drawing("test").unwrap().sources[0].id), "component": 0});
+    let block = solidcraft_geom::title_block::default_block();
+    run(&mut s, "drawing.sheet.set", json!({"sheet": ids::encode(sheet), "title_block": block, "documents": documents}));
+    extract(&mut s, sheet).unwrap();
+    assert_eq!(taken(&mut s), ["view", "picture setup", "bands", "weigh"]);
     assert_eq!(unmeasured(&s), 0);
 }
 
@@ -7915,6 +7936,7 @@ fn sheet_sketch_provider_extract_is_read_only_and_steps_one_sketch_at_a_time() {
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.box", json!({"length":5,"width":5,"height":5}));
     let drawing = run(&mut s, "drawing.create", json!({}));
+    without_title_block(&mut s);
     let first = run(&mut s, "drawing.sketch.create", json!({"owner":drawing["sheets"][0]["id"]}));
     let first = ids::decode(first["sketch"].as_str().unwrap()).unwrap();
     let sheet = s.drawing("test").unwrap().sheets[0].id;
@@ -9687,6 +9709,7 @@ fn shaded_front(at: [f64; 2]) -> (Session, u64, u64) {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 20, "body_name": "Block"}));
     run(&mut s, "drawing.create", json!({}));
+    without_title_block(&mut s);
     let p = json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": at, "visual_style": "shaded"});
     let id = ids::decode(run(&mut s, "drawing.view.base", p)["view"].as_str().unwrap()).unwrap();
     let sheet = s.drawing("test").unwrap().sheets[0].id;
