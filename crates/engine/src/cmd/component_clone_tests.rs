@@ -2861,3 +2861,52 @@ fn namespace_component_copy_avoids_existing_text_names() {
     let reopened = solidcraft_doc::Document::from_json(&target.doc.to_json()).unwrap();
     assert!(reopened.load_warnings.is_empty(), "{:?}", reopened.load_warnings);
 }
+
+#[test]
+fn a_copy_of_a_component_shows_its_sketches_and_planes_as_the_original_does() {
+    let mut s = Session::default();
+    let knob = component(&mut s, "Knob");
+    let sketch = run(&mut s, "sketch.create", json!({"plane":"XY","name":"Aux"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[3,3]}));
+    run(&mut s, "sketch.finish", json!({}));
+    box2(&mut s);
+    let plane = run(&mut s, "construct.plane.offset", json!({"base":{"face":[1,1,2]},"offset":2,"name":"Above"}))["feature"].as_u64().unwrap();
+    s.visibility.hidden_sketches.push(sketch);
+    s.visibility.shown_sketches.push(sketch);
+    s.visibility.hidden_profiles.push(sketch);
+    s.visibility.shown_dimensions.push(sketch);
+    s.doc_mut().plane_extents.insert(plane, [0.0, 0.0, 9.0, 9.0]);
+    let new = copy(&mut s, knob)["component"].as_u64().unwrap();
+    let in_copy = |s: &Session, name: &str| s.doc.features.iter().find(|f| f.component == new && f.name.starts_with(name)).unwrap().id;
+    let (copied_sketch, copied_plane) = (in_copy(&s, "Aux"), in_copy(&s, "Above"));
+    let v = &s.visibility;
+    assert_eq!(v.hidden_sketches, [sketch, copied_sketch], "a hidden sketch is hidden in the copy");
+    assert_eq!(v.shown_sketches, [sketch, copied_sketch]);
+    assert_eq!(v.hidden_profiles, [sketch, copied_sketch]);
+    assert_eq!(v.shown_dimensions, [sketch, copied_sketch]);
+    assert_eq!(s.doc.plane_extents.get(&copied_plane), Some(&[0.0, 0.0, 9.0, 9.0]), "a plane dragged to a size keeps it");
+}
+
+#[test]
+fn a_copy_of_an_assembly_follows_the_parameters_its_parts_were_moved_by() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "dy", "expression": "10 mm"}));
+    let knob = component(&mut s, "Knob");
+    let kid = run(&mut s, "component.create", json!({"name": "Kid", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length":1,"width":1,"height":1,"body_name":"KidBox"}));
+    run(&mut s, "component.activate", json!({"component": knob}));
+    run(&mut s, "occurrence.move", json!({"occurrence": kid["occurrence"], "translate": ["0 mm", "dy", 0]}));
+    let copied = copy(&mut s, knob);
+    let new = copied["component"].as_u64().unwrap();
+    let placement = |s: &Session, owner: u64| s.doc.occurrences.iter().find(|o| o.parent == owner).unwrap().clone();
+    let (source, made) = (placement(&s, knob), placement(&s, new));
+    assert_eq!(made.expressed_moves.len(), 1, "the copy's part keeps the move it was typed with");
+    assert_eq!(made.expressed_moves[0].translate, source.expressed_moves[0].translate);
+    run(&mut s, "parameters.change", json!({"name": "dy", "expression": "25 mm"}));
+    let (source_after, made_after) = (placement(&s, knob), placement(&s, new));
+    let shift =
+        |a: &solidcraft_doc::Mat, b: &solidcraft_doc::Mat| -> Vec<f64> { a.iter().flatten().zip(b.iter().flatten()).map(|(a, b)| b - a).collect() };
+    let moved = shift(&source.transform, &source_after.transform);
+    assert!(moved.iter().any(|d| d.abs() > 1e-9), "the source's part follows the parameter");
+    assert_eq!(shift(&made.transform, &made_after.transform), moved, "the copy's part follows it by as much");
+}

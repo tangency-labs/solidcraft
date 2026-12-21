@@ -2470,6 +2470,7 @@ pub fn fill_hole_to(
         tol,
         None,
         true,
+        &[],
         &mut FillStats::default(),
     )
 }
@@ -2488,6 +2489,34 @@ pub fn fill_hole_counted(
     certify_convexity: bool,
     stats: &mut FillStats,
 ) -> core::result::Result<Fill, Refusal> {
+    fill_hole_with_spring_lifts(
+        kernel,
+        faces,
+        rounds,
+        order,
+        tol,
+        certify_convexity,
+        &[],
+        stats,
+    )
+}
+
+/// Build the fill with the axial changes certified on its cylindrical faces, in input face
+/// order. An empty slice means the unshifted spring curves.
+///
+/// # Errors
+/// As [`fill_hole`]'s, or a non-finite lift or a lift assigned to a non-cylindrical face.
+#[allow(clippy::too_many_arguments)]
+pub fn fill_hole_with_spring_lifts(
+    kernel: &Kernel,
+    faces: &[Face],
+    rounds: &[Round<'_>],
+    order: usize,
+    tol: f64,
+    certify_convexity: bool,
+    spring_lifts: &[f64],
+    stats: &mut FillStats,
+) -> core::result::Result<Fill, Refusal> {
     let orders = FillOrders {
         rounds: order,
         faces: order,
@@ -2500,6 +2529,7 @@ pub fn fill_hole_counted(
         tol,
         None,
         certify_convexity,
+        spring_lifts,
         stats,
     )
 }
@@ -2610,11 +2640,37 @@ pub fn fill_hole_probe(
     probe: &mut Probe,
     stats: &mut FillStats,
 ) -> core::result::Result<Fill, Refusal> {
+    fill_hole_probe_with_spring_lifts(kernel, faces, rounds, tol, probe, &[], stats)
+}
+
+/// Probe the G1 fill using the selected cylindrical spring lifts in input face order.
+///
+/// # Errors
+/// As [`fill_hole_with_spring_lifts`]'s.
+pub fn fill_hole_probe_with_spring_lifts(
+    kernel: &Kernel,
+    faces: &[Face],
+    rounds: &[Round<'_>],
+    tol: f64,
+    probe: &mut Probe,
+    lifts: &[f64],
+    stats: &mut FillStats,
+) -> core::result::Result<Fill, Refusal> {
     let g1 = FillOrders {
         rounds: 1,
         faces: 1,
     };
-    fill_hole_probe_orders(kernel, faces, rounds, g1, tol, probe, stats)
+    fill_hole_with(
+        kernel,
+        faces,
+        rounds,
+        g1,
+        tol,
+        Some(probe),
+        true,
+        lifts,
+        stats,
+    )
 }
 
 /// [`fill_hole_probe`] to `orders` (a corner's growth tries its own fill's order, not only
@@ -2628,10 +2684,29 @@ pub fn fill_hole_probe_orders(
     probe: &mut Probe,
     stats: &mut FillStats,
 ) -> core::result::Result<Fill, Refusal> {
-    fill_hole_with(kernel, faces, rounds, orders, tol, Some(probe), true, stats)
+    fill_hole_with(
+        kernel,
+        faces,
+        rounds,
+        orders,
+        tol,
+        Some(probe),
+        true,
+        &[],
+        stats,
+    )
+}
+
+pub(crate) fn valid_spring_lifts(faces: &[Face], lifts: &[f64]) -> bool {
+    lifts.is_empty()
+        || (lifts.len() == faces.len()
+            && lifts.iter().zip(faces).all(|(&lift, face)| {
+                lift.is_finite() && (lift == 0.0 || face.kind == FaceKind::Cylinder)
+            }))
 }
 
 /// `sm_SbFillHole`: [`fill_hole`] with the probe and the statistics.
+#[allow(clippy::too_many_arguments)]
 fn fill_hole_with(
     kernel: &Kernel,
     faces: &[Face],
@@ -2640,6 +2715,7 @@ fn fill_hole_with(
     tol: f64,
     probe: Option<&mut Probe>,
     certify_convexity: bool,
+    spring_lifts: &[f64],
     stats: &mut FillStats,
 ) -> core::result::Result<Fill, Refusal> {
     *stats = FillStats::default();
@@ -2657,6 +2733,11 @@ fn fill_hole_with(
     if !(tol > 0.0) || rounds.len() < 3 || faces.len() != rounds.len() {
         return Err(Refusal::invalid(
             "SmBlendSetback: a setback fill needs three or more rounds, as many faces, and a positive tolerance",
+        ));
+    }
+    if !valid_spring_lifts(faces, spring_lifts) {
+        return Err(Refusal::invalid(
+            "a setback needs one finite spring lift per face, zero off cylinders",
         ));
     }
     let n = rounds.len();
@@ -2773,6 +2854,7 @@ fn fill_hole_with(
                 round: &cycle_round,
                 face: &cycle_face,
                 rev: &cycle_rev,
+                spring_lifts,
                 tol,
                 margin,
             },
