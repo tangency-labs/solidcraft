@@ -1688,6 +1688,14 @@ pub(crate) enum Dragged {
     /// dragged in the model view on its plane: `annotation.frame.edit` or `annotation.datum.edit`
     /// with its new place, `at`.
     Annotation { id: u64, frame: bool, plane: solidcraft_kernel::api::record::Plane },
+    /// A weld's symbol on the model (RFC 0025 §4.6), by the weld's id, dragged on the plane of two
+    /// of its joint's axes: `weld.symbol.place` with the elbow's new offset in the joint's frame.
+    /// `axes` are the frame's axes along the plane's x, its y and across it; `across` the offset
+    /// along the last, which the drag keeps.
+    Weld { id: u64, plane: solidcraft_kernel::api::record::Plane, axes: [usize; 3], across: f64 },
+    /// A weld symbol's arrowhead, slid along its joint on a plane holding the run (the plane's x):
+    /// `weld.symbol.place` with `along`, the arrow's place over the run's `length`.
+    WeldArrow { id: u64, plane: solidcraft_kernel::api::record::Plane, length: f64 },
 }
 
 /// A drag in progress: everything it moves, each from where it was (a sketch dimension's text; a
@@ -1824,6 +1832,18 @@ pub fn drag_to(app: &mut SolveApp, to: Vec2) {
                 let (command, key) = if *frame { ("annotation.frame.edit", "frame") } else { ("annotation.datum.edit", "datum") };
                 let _ = app.session.execute(command, &json!({key: id, "set": {"at": [at.x, at.y]}}));
             }
+            Dragged::Weld { id, axes, across, .. } => {
+                let at = *from + by;
+                let mut offset = [0.0; 3];
+                offset[axes[0]] = at.x;
+                offset[axes[1]] = at.y;
+                offset[axes[2]] = *across;
+                let _ = app.session.execute("weld.symbol.place", &json!({"id": id, "offset": offset}));
+            }
+            Dragged::WeldArrow { id, length, .. } => {
+                let along = ((*from + by).x / length).clamp(0.0, 1.0);
+                let _ = app.session.execute("weld.symbol.place", &json!({"id": id, "along": along}));
+            }
             Dragged::Drawing(id) => objects.push(encode(*id)),
             Dragged::Label(view) => labels.push(encode(*view)),
             Dragged::BalloonTip(id) => {
@@ -1860,6 +1880,19 @@ pub(crate) fn plane_drag_start(app: &SolveApp, proj: &Proj, press: Pos2) -> bool
         begin_drag(app, Dragged::Plane { sketch: d.sketch, id: d.id, plane }, text, at);
         return true;
     }
+    // A weld symbol's arrowhead before the symbol: it sits under the leader's end, off the ink.
+    if let Some((id, plane, from, length)) = crate::model_weld_symbols::arrow_drag(proj, press)
+        && let Some(at) = on_plane(proj, &plane, press)
+    {
+        begin_drag(app, Dragged::WeldArrow { id, plane, length }, from, at);
+        return true;
+    }
+    if let Some((id, plane, axes, from, across)) = crate::model_weld_symbols::symbol_drag(proj, press)
+        && let Some(at) = on_plane(proj, &plane, press)
+    {
+        begin_drag(app, Dragged::Weld { id, plane, axes, across }, from, at);
+        return true;
+    }
     let Some((id, kind)) = crate::model_annotations::hit(app, proj, press) else { return false };
     let Some((plane, [x, y])) = crate::model_annotations::place_of(app, id) else { return false };
     let Some(at) = on_plane(proj, &plane, press) else { return false };
@@ -1871,7 +1904,9 @@ pub(crate) fn plane_drag_start(app: &SolveApp, proj: &Proj, press: Pos2) -> bool
 /// The plane of the annotation plane dimension being dragged, if one is.
 pub(crate) fn dragged_plane() -> Option<solidcraft_kernel::api::record::Plane> {
     match dragged()? {
-        Dragged::Plane { plane, .. } | Dragged::Annotation { plane, .. } => Some(plane),
+        Dragged::Plane { plane, .. } | Dragged::Annotation { plane, .. } | Dragged::Weld { plane, .. } | Dragged::WeldArrow { plane, .. } => {
+            Some(plane)
+        }
         _ => None,
     }
 }
@@ -1946,7 +1981,7 @@ fn move_sheet_items(app: &mut SolveApp, drag: &mut Drag, to: Vec2, report: bool)
                 moved &= run(app, "drawing.balloon.edit", json!({"balloon": encode(*id), "set": {"tip": [at.x, at.y]}}));
             }
             // Never shown as a preview: they move as the pointer goes ([`drag_to`]).
-            Dragged::Sketch(_) | Dragged::Plane { .. } | Dragged::Annotation { .. } => {}
+            Dragged::Sketch(_) | Dragged::Plane { .. } | Dragged::Annotation { .. } | Dragged::Weld { .. } | Dragged::WeldArrow { .. } => {}
         }
     }
     let step = to - drag.applied;

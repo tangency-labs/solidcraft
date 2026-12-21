@@ -925,12 +925,14 @@ fn exact_cylinder(b: &Body, faces: &Faces<'_>, face: usize) -> Option<CylinderFa
     let (axis, origin, radius, internal, _) = cylinder_of(faces, face)?;
     let crate::FaceSurface::Cylinder { origin: native_origin, axis: native_axis, .. } = crate::face_surface(b, face)? else { return None };
     let tolerance = b.tolerance();
-    // A range whose subdivision budget ran out is the extent reached on the boundary, as close
-    // as main's mesh reading or closer, so the face is still used rather than dropped.
+    // A capped rim still supplies a geometry-derived range; the budget flag does not
+    // change the supporting surface from a cylinder into an unsupported face.
     let extent = if let Some(query) = b.held_query() {
-        query.cylinder_axial_extent(face, tolerance)?.range
+        let e = query.cylinder_axial_extent(face, tolerance)?;
+        e.range
     } else {
-        solidcore_ops::query::Query::new(b.record()).cylinder_axial_extent(face, tolerance)?.range
+        let e = solidcore_ops::query::Query::new(b.record()).cylinder_axial_extent(face, tolerance)?;
+        e.range
     };
     let arr = |v: Vec3| [v.x, v.y, v.z];
     let target = Frame { axis_point: arr(origin), axis: arr(*axis), radius, material_toward_axis: !internal };

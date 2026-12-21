@@ -52,9 +52,10 @@ fn a_profile_holds_input_and_interface_settings_but_not_the_machine() {
     // Navigation preferences; 121 -> 122 because sketch_state_marks ((-) and (+) before sketch
     // names) is one more portable Sketch preference; 122 -> 124 because browser_indent_guides and
     // browser_color_tabs (#27671) are two more portable Layout preferences.
+    // 124 -> 125 because navigator_position (#28233) is one more portable Navigation preference.
     assert_eq!(
         keys.len(),
-        124,
+        125,
         "include the repeated-shortcut preference, the browser scroll wheel preferences and the centred command search among the current portable settings"
     );
     for key in [
@@ -68,6 +69,7 @@ fn a_profile_holds_input_and_interface_settings_but_not_the_machine() {
         "theme_night",
         "ui_scale",
         "ui_font",
+        "navigator_position",
         "navigator_style",
         "navigator_turn_around",
         "nav_bridge_enabled",
@@ -872,6 +874,7 @@ fn profile_keys_cover_the_current_portable_preferences() {
         "nav_button_map",
         "navigation_bar",
         "navigator_fit",
+        "navigator_position",
         "navigator_style",
         "navigator_turn_around",
         "orbit_around",
@@ -963,7 +966,8 @@ fn profile_keys_cover_the_current_portable_preferences() {
     // Test change: two more portable keys, arcball_orbit and arcball_sensitivity (Rounded Arcball orbit).
     // Test change: one more portable key, sketch_state_marks ((-) and (+) before sketch names).
     // Test change: two more portable keys, browser_indent_guides and browser_color_tabs (#27671).
-    assert_eq!(expected.len(), 124);
+    // Test change: one more portable key, navigator_position (which corner of the viewport shows the view navigator, #28233).
+    assert_eq!(expected.len(), 125);
     assert_eq!(actual, expected);
 }
 
@@ -1209,6 +1213,35 @@ fn a_profile_carries_the_view_navigators_body_and_one_without_leaves_it_alone() 
     broken["view_navigator"] = json!({"texture": "glossy", "arrows": "yes", "home": true, "extra": 1});
     assert_eq!(sanitize(&broken).unwrap()["view_navigator"], json!({"home": true}), "only what this version reads");
     assert_eq!(checked["preferences"]["navigator_style"], "custom");
+}
+
+/// A profile file that holds only a few settings, such as a shared view navigator, changes only
+/// those: the keyboard shortcuts, the toolbar and the S box favourites it doesn't hold stay as
+/// they are. One that holds them, even empty, still sets them.
+#[test]
+fn a_profile_without_shortcuts_toolbar_or_favourites_leaves_them_alone() {
+    let mut h = Harness::new();
+    crate::keymap::bind(&mut h.app, "panel.sash.left", "Ctrl+Left", false).unwrap();
+    crate::toolbar_custom::quick_add(&mut h.app, "solid.fillet").unwrap();
+    h.app.sbox.pinned = vec!["solid.extrude".into()];
+    let partial = json!({"format": FORMAT, "name": "Navigator only", "preferences": {"navigator_fit": true}});
+    let checked = sanitize(&partial).unwrap();
+    for section in ["shortcuts", "toolbar", "favourites"] {
+        assert!(checked.get(section).is_none(), "`{section}` is not made up: {checked}");
+    }
+    run(&mut h, "settings.profile.import", json!({"profile": partial}));
+    run(&mut h, "settings.profile.apply", json!({"name": "Navigator only"}));
+    assert!(h.app.preferences.navigator_fit, "the setting the profile holds applies");
+    assert_eq!(crate::keymap::keys(&h.app, "panel.sash.left"), ["Ctrl+Left"]);
+    assert_eq!(h.app.toolbar_custom.quick_access, ["solid.fillet"]);
+    assert_eq!(h.app.sbox.pinned, ["solid.extrude"]);
+
+    let full = json!({"format": FORMAT, "name": "Clean", "shortcuts": {}, "toolbar": {"version": 3}, "favourites": []});
+    run(&mut h, "settings.profile.import", json!({"profile": full}));
+    run(&mut h, "settings.profile.apply", json!({"name": "Clean"}));
+    assert_ne!(crate::keymap::keys(&h.app, "panel.sash.left"), ["Ctrl+Left"], "an empty list of shortcuts still sets them");
+    assert!(h.app.toolbar_custom.quick_access.is_empty());
+    assert!(h.app.sbox.pinned.is_empty());
 }
 
 /// A profile that follows the system's light or dark setting wears its Day and Night themes, so

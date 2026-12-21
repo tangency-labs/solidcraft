@@ -5067,4 +5067,23 @@ mod tests {
         let behind = SplitTool::Plane(Plane::from_normal(Vec3::new(-5.0, 0.0, 0.0), Vec3::X).unwrap());
         assert!(extend_surface(&s, &at, &with(ExtendMode::Natural, ExtendLimit::UpTo(&behind), true)).is_err());
     }
+
+    /// Matrix 15 (#32917): a flat strip z = 0 (x 0…10, y −10…130) extended along +x up to a
+    /// flat B-spline wall on x = 25 that spans only y 0…120: the extension overruns the wall's
+    /// box, so the wall's surface is continued past y = 0 and y = 120 (straight, in its plane),
+    /// and the strip ends on it across its whole width: 140 × 25 = 3500.
+    #[test]
+    fn extend_up_to_a_short_spline_face_continues_it() {
+        let outer = Loop2::polygon(&[Vec2::new(0.0, -10.0), Vec2::new(10.0, -10.0), Vec2::new(10.0, 130.0), Vec2::new(0.0, 130.0)]);
+        let strip = patch_region(&Plane::XY, &Region2 { outer, holes: vec![] }).unwrap();
+        let corners = [[25.0, 0.0, -30.0], [25.0, 120.0, -30.0], [25.0, 0.0, 30.0], [25.0, 120.0, 30.0]];
+        let points: Vec<Vec3> = corners.iter().map(|p| Vec3::new(p[0], p[1], p[2])).collect();
+        let knots = [vec![0.0, 0.0, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]];
+        let wall = crate::nurbs_sheet(&solidcraft_geom::bspline::NurbsSurface::new([1, 1], knots, &points, &[1.0; 4]).unwrap()).unwrap();
+        let tool = SplitTool::Face { body: &wall, face: 0 };
+        let up = extend_surface(&strip, &[Vec3::new(10.0, 60.0, 0.0)], &with(ExtendMode::Natural, ExtendLimit::UpTo(&tool), true)).unwrap();
+        assert!(rel(area(&up), 3500.0) < 1e-9, "{}", area(&up));
+        let bb = measure(&up).unwrap().bbox;
+        assert!((bb.max.x - 25.0).abs() < 1e-9, "{bb:?}");
+    }
 }
