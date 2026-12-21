@@ -675,3 +675,27 @@ fn a_narrowing_half_cone_s_ruling_is_pulled_back_round_it() {
     // carried on to the top circle by one new edge; the bottom one crossed
     assert_eq!(out.added.len(), 1, "{:?}", out.added);
 }
+
+/// A stop during the search for the longest (the kernel's fuel run out after the first
+/// construction, the one that tells the refusal) is passed on as that stop, not taken as a
+/// distance that does not build.
+#[test]
+fn a_stop_in_the_search_is_passed_on() {
+    use crate::kernel::CancelToken;
+    let mut k = Kernel::default();
+    let (b, f) = square(&mut k);
+    let e = edge_at(&k, &b, [20.0, 10.0, 0.0]);
+    let count = CancelToken::after_polls(u64::MAX);
+    k.set_cancel_token(count.clone());
+    assert!(matches!(
+        all_edges(&mut k, &b, f, &[e], 25.0),
+        Ok(Err(ExtendRefusal::PastFarSide))
+    ));
+    let first = count.polls().unwrap();
+    assert!(first > 0, "the construction polls the kernel's token");
+    k.set_cancel_token(CancelToken::with_fuel(first + 1));
+    match shrink_trim(&mut k, &b, f, &[e], 25.0) {
+        Err(e) => assert!(e.is_out_of_fuel(), "{e:?}"),
+        Ok(_) => panic!("built past the far side"),
+    }
+}

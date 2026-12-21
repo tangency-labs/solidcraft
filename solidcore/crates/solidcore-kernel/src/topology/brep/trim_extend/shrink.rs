@@ -25,7 +25,8 @@
 //! rebuilt face is not valid (the moved edge crosses the face's other edges or holes) are
 //! [`ExtendRefusal::PastFarSide`]; a curved edge's geodesic offset that folds over itself or
 //! leaves the surface keeps its own kind. The longest is the distance found by bisection on the
-//! same construction, to the body's tolerance, that builds.
+//! same construction that builds, to the body's tolerance or to a millionth of the distance asked
+//! where that is coarser (the application names it to the micrometre).
 //!
 //! Several edges of the face are pulled back one after another, in the order given, each
 //! tracked through the previous step's edge map: a later edge's neighbour may be an earlier one's
@@ -38,7 +39,7 @@ use std::collections::BTreeMap;
 use crate::curve::curve::Curve;
 use crate::curve::geodesic_offset::{geodesic_end, Side};
 use crate::error::curve::CurveFailure;
-use crate::error::{Result, SolidError};
+use crate::error::{native_failure, Result, SolidError};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::global_solver::SolverOperation;
 use crate::geom::tol::USE_DEFAULT;
@@ -149,9 +150,10 @@ pub fn shrink_trim(
     while hi - lo > stop && steps < MAX_HALVINGS {
         steps += 1;
         let mid = 0.5 * (lo + hi);
-        // the longest that builds: a distance whose construction fails in any way does not (a
-        // face left narrower than the kernel's shortest edge fails its validity check)
-        if matches!(all_edges(k, b, f, edges, mid), Ok(Ok(_))) {
+        // the longest that builds: a distance whose construction fails does not (a face left
+        // narrower than the kernel's shortest edge fails its validity check); a stop (a
+        // cancellation, fuel run out) or a port defect is passed on ([`native_failure`])
+        if matches!(native_failure(all_edges(k, b, f, edges, mid))?, Some(Ok(_))) {
             lo = mid;
         } else {
             hi = mid;

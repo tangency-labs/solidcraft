@@ -5535,9 +5535,12 @@ mod tests {
     fn hostile_requests_are_refused() {
         let s = square();
         let at = [Vec3::new(10.0, 5.0, 0.0)];
-        for d in [0.0, -1.0, f64::NAN, f64::INFINITY, 1e9] {
+        for d in [0.0, f64::NAN, f64::INFINITY, 1e9, -1e9, -10.0] {
             assert!(extend_surface(&s, &at, &natural(d)).is_err(), "{d}");
         }
+        // -1 is valid: the edge x = 10 pulled back to x = 9, 9 by 10
+        let pulled = extend_surface(&s, &at, &natural(-1.0)).unwrap();
+        assert!((area(&pulled) - 90.0).abs() < 1e-9, "{}", area(&pulled));
         assert!(extend_surface(&s, &[], &natural(1.0)).is_err());
         assert!(extend_surface(&s, &[Vec3::new(f64::NAN, 0.0, 0.0)], &natural(1.0)).is_err());
         assert!(extend_surface(&s, &vec![Vec3::ZERO; MAX_PICKS + 1], &natural(1.0)).is_err());
