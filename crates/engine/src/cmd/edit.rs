@@ -5236,7 +5236,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         parameters.entry("corners").or_insert_with(|| json!(kept));
     }
     // The Surface Offset window has one distance box, which shows the first pick's (#34044): an
-    // edit that leaves it at that (as stored, or as a stored length) and keeps the picks' count
+    // edit that leaves it at that (as stored, or as a stored length) and keeps the same picks
     // keeps each pick's own distance, each as a stored length so that a bare number stays
     // millimetres in a design of other units; one that changes it moves every face by the new one.
     if let FeatureKind::SurfaceOffset { distance, face_distances, faces, .. } = &old.kind
@@ -5247,7 +5247,12 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             .get("distance")
             .and_then(|given| crate::params::expr(&json!({ "d": given }), "d"))
             .is_some_and(|given| given == *distance || stored_length(distance).as_str() == Some(given.as_str()))
-        && parameters.get("faces").and_then(Value::as_array).is_none_or(|picks| picks.len() == faces.len())
+        && parameters.get("faces").and_then(Value::as_array).is_none_or(|picks| {
+            // the same picks in the same order: each distance stays on its own face (picks moved,
+            // reordered or changed in number take the window's one distance)
+            picks.len() == faces.len()
+                && picks.iter().zip(faces).all(|(given, kept)| crate::params::vec3(given).is_some_and(|given| given.dist(kept.0) < 1e-9))
+        })
     {
         parameters.insert("distance".into(), Value::Array(face_distances.iter().map(stored_length).collect()));
     }

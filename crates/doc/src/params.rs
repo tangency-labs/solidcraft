@@ -1319,7 +1319,7 @@ impl Document {
 
 /// Two names for one value ([`FeatureKind::paired_input`]) given two values in one change: input
 /// `k` of feature `i` (named `name`) about to take `value`, `written` the inputs the change has
-/// written before it, by (feature index, input index).
+/// written before it, by (feature index, input index). Spaces around an expression change nothing.
 fn refuse_two_values(
     feature: &crate::Feature,
     (i, k): (usize, usize),
@@ -1329,7 +1329,7 @@ fn refuse_two_values(
 ) -> Result<()> {
     if let Some(pair) = feature.kind.paired_input(k)
         && let Some(other) = written.get(&(i, pair))
-        && other != value
+        && other.trim() != value.trim()
     {
         let partner = feature.param_names.get(pair).map_or("", String::as_str);
         return Err(DocError::Invalid(format!("`{name}` and `{partner}` are one distance of `{}`: give it one value", feature.name)));

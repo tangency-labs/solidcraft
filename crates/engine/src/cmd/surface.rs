@@ -6054,7 +6054,8 @@ mod tests {
     /// list alone takes `distance` with it ([5, 6]: 510); one naming both must agree. A parameter
     /// import naming both takes one value (4: [4, 6], 500) and refuses two in either row order.
     /// A feature reading the first face distance is driven by `Distance` too. In a design in
-    /// centimetres a redefine keeping the one distance keeps [2, 4] millimetres.
+    /// centimetres a redefine keeping the one distance keeps [2, 4] millimetres; one with the
+    /// picks reordered moves both faces by the one distance (440).
     #[test]
     fn offset_surface_distances_per_face_follow_their_parameters() {
         let mut s = Session::default();
@@ -6108,6 +6109,9 @@ mod tests {
         let rows = |a: (&str, &str), b: (&str, &str)| json!([{"name": a.0, "expression": a.1}, {"name": b.0, "expression": b.1}]).to_string();
         run(&mut s, "parameters.import", json!({"text": rows((distance.as_str(), "4 mm"), (first.as_str(), "4 mm"))}));
         at(&s, 4.0, 6.0);
+        // spaces round an expression change nothing
+        run(&mut s, "parameters.import", json!({"text": rows((distance.as_str(), "4 mm"), (first.as_str(), " 4 mm "))}));
+        at(&s, 4.0, 6.0);
         for text in [rows((distance.as_str(), "1 mm"), (first.as_str(), "7 mm")), rows((first.as_str(), "7 mm"), (distance.as_str(), "1 mm"))] {
             let err = s.execute("parameters.import", &json!({"text": text})).unwrap_err().to_string();
             assert!(err.contains("are one distance of `Off`"), "{text}: {err}");
@@ -6139,6 +6143,13 @@ mod tests {
             run(&mut c, "timeline.redefine", json!({"feature": "Off", "command": "surface.offset", "params": params}));
             at(&c, 2.0, 4.0);
         }
+        // the same two picks in the other order are other picks: every face by the window's one
+        // distance (2 mm: 10 · (40 + 2 + 2) = 440), never each face by the other's
+        let swapped = json!([[20, 10, 5], [10, 0, 5]]);
+        let params = json!({"body": "L", "faces": swapped, "distance": "2 mm", "body_name": "O"});
+        run(&mut c, "timeline.redefine", json!({"feature": "Off", "command": "surface.offset", "params": params}));
+        let b = bbox(&c);
+        assert!((area(&c, "O") - 440.0).abs() < 1e-9 && (b.min.y + 2.0).abs() < 1e-9 && (b.max.x - 22.0).abs() < 1e-9, "{b:?}");
     }
 
     /// A positive Offset Surface distance goes outward from the solid on a mirrored body too
