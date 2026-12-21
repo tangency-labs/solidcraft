@@ -14,6 +14,7 @@ use solidcraft_engine::view::{
 };
 use solidcraft_engine::{SectionPlane, Sel};
 use solidcraft_viewport::{Camera, Mat4, Rgb};
+use solidcraft_viewport_gpu::view::bead_texture;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -394,6 +395,8 @@ pub struct ViewportState {
     simplified_edges: SimplifiedEdges,
     /// Where each weld bead's mesh lies along and across its run ([`BeadStrips`]).
     bead_strips: BeadStrips,
+    /// The weld beads' textures, baked once per look ([`BeadTiles`]).
+    bead_tiles: BeadTiles,
     /// The weld beads' meshes as they are shown ([`BeadMeshes`]).
     bead_meshes: BeadMeshes,
     /// The model scene key of the last scene built (`scene_key`).
@@ -3217,9 +3220,6 @@ struct BodyDraw {
     /// A value at each of `mesh`'s positions that a surface analysis colours the faces by (a
     /// Thickness analysis's, [`thickness_of`]); NaN where it has none.
     values: Option<std::sync::Arc<Vec<f32>>>,
-    /// Where `mesh`'s triangles lie along and across their faces, for a weld bead's process
-    /// texture ([`BeadStrips`]).
-    strips: Option<std::sync::Arc<solidcraft_engine::weld_beads::Strips>>,
     /// The slot for a mesh body's triangle edges (`body.triangle_edges`): its triangles' sides
     /// drawn as faint, thin lines in every visual style, its edge lines shown or not
     /// ([`Mesh::triangle_sides`](solidcraft_engine::geom::Mesh::triangle_sides)), so its
@@ -3256,7 +3256,6 @@ impl BodyDraw {
         // The block holds the slot its box is tested under: another slot is another block.
         self.motion.hash(&mut h);
         self.values.as_ref().map(|v| std::sync::Arc::as_ptr(v) as usize).hash(&mut h);
-        self.strips.as_ref().map(|v| std::sync::Arc::as_ptr(v) as usize).hash(&mut h);
         h.finish()
     }
 
@@ -3292,11 +3291,6 @@ impl BodyDraw {
             };
             for (ti, t) in m.triangles.iter().enumerate() {
                 let [a, b, c] = t.map(corner);
-                if let Some(places) = self.strips.as_ref().and_then(|s| *s.corners.get(ti)?) {
-                    let places = places.map(crate::gpu::strip_value);
-                    out.triangle_strip([a.0, b.0, c.0], [a.1, b.1, c.1], places, color(ti), class(ti));
-                    continue;
-                }
                 match values(t) {
                     Some(v) => out.triangle_values([a.0, b.0, c.0], [a.1, b.1, c.1], v, color(ti), class(ti)),
                     None => out.triangle([a.0, b.0, c.0], [a.1, b.1, c.1], color(ti), class(ti)),
@@ -4601,6 +4595,7 @@ fn body_scene(
     sc.defer_block_edges = shaded && edges && !hidden_edges && !markers && instances.edges.is_none();
     let mut thread_budget = solidcraft_engine::cosmetic_threads::Budget::default();
     let bead_looks = if app.preferences.process_textures && shaded { s.weld_bead_looks() } else { Default::default() };
+    let mut bead_pictures: std::collections::BTreeMap<u64, crate::gpu::GpuImage> = std::collections::BTreeMap::new();
     for (b, (faded, identity, slots, copy, triangle_edge)) in shown.into_iter().zip(keyed) {
         // What an Isolate hid, shown as its edges: faint edges, no faces, never from a plan or an
         // instance (whose faces those draw).
@@ -4673,6 +4668,16 @@ fn body_scene(
                 let mesh = drawn_mesh(app, b);
                 (look, app.viewport.bead_strips.of(app, &b.name, &mesh, look.0.puddles.is_some()), mesh)
             });
+        // Its texture: a picture over each face that runs along the bead, as a decal lies on a
+        // face, one picture per look the scene's beads share ([`crate::gpu::GpuImage::tiled`]).
+        if let Some(((look, own), strips, mesh)) = &bead {
+            let face = |f: usize| face_looks.get(&f).map_or(base, |l| Color32::from_rgb(l.color[0], l.color[1], l.color[2]));
+            bead_images(&app.viewport.bead_tiles, &mut bead_pictures, mesh, strips, |f| {
+                let width = strips.widths.get(&f)?;
+                let c = face(f as usize);
+                Some((look.shader_numbers(*width, strips.length, *own), [c.r(), c.g(), c.b()]))
+            });
+        }
         let CopyLook { face_colors, face_classes, look_of, looks } = match copy_key.and_then(|k| copy_looks.get(&k)) {
             Some(made) => made.clone(),
             None => {
@@ -4706,11 +4711,6 @@ fn body_scene(
                             solidcraft_engine::kernel::face_surface(&b.body, f),
                             Some(solidcraft_engine::kernel::FaceSurface::Sphere { .. })
                         );
-                    }
-                    if let Some(((look, own), strips, _)) = &bead
-                        && let Some(width) = strips.widths.get(&(f as u32))
-                    {
-                        material = crate::gpu::Material { strip: Some(look.shader_numbers(*width, strips.length, *own)), ..Default::default() };
                     }
                     arena.set_material(slot, material);
                     face_colors.push(slot);
@@ -4835,7 +4835,6 @@ fn body_scene(
                 shaded_bead,
                 running_on: running_on.clone(),
                 values: None,
-                strips: None,
                 triangle_edge,
             },
             None => BodyDraw {
@@ -4862,7 +4861,6 @@ fn body_scene(
                 shaded_bead,
                 running_on,
                 values: thickness.map(|m| m.values.clone()),
-                strips: bead.map(|(_, strips, _)| strips),
                 triangle_edge,
             },
         };
@@ -4905,7 +4903,82 @@ fn body_scene(
         let palette = std::sync::Arc::make_mut(&mut sc.palette);
         *palette = std::mem::take(palette).with_materials(materials);
     }
+    sc.images = bead_pictures.into_values().collect();
     (sc, made, published)
+}
+
+/// The weld beads' baked textures by look ([`bead_texture::tile_key`]), each baked once.
+#[derive(Clone, Default)]
+struct BeadTiles(std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u64, std::sync::Arc<bead_texture::BeadTile>>>>);
+
+/// Most looks kept baked; past it the cache starts again (a picture costs up to a megabyte).
+const MOST_BEAD_TILES: usize = 256;
+
+impl BeadTiles {
+    fn of(&self, key: u64, numbers: &[f32; 12], face: [u8; 3]) -> std::sync::Arc<bead_texture::BeadTile> {
+        if let Some(t) = self.0.lock().ok().and_then(|m| m.get(&key).cloned()) {
+            return t;
+        }
+        let tile = std::sync::Arc::new(bead_texture::bake(numbers, face));
+        if let Ok(mut m) = self.0.lock() {
+            if m.len() >= MOST_BEAD_TILES {
+                m.clear();
+            }
+            m.insert(key, tile.clone());
+        }
+        tile
+    }
+}
+
+/// The triangles of the bead `mesh` laid on its faces' textures, added to `pictures` (one per
+/// look, by its key): each triangle on a face that runs along the bead ([`Strips`]) whose `look`
+/// gives its twelve numbers and colour, its corners at their places on the picture.
+///
+/// [`Strips`]: solidcraft_engine::weld_beads::Strips
+fn bead_images(
+    tiles: &BeadTiles,
+    pictures: &mut std::collections::BTreeMap<u64, crate::gpu::GpuImage>,
+    mesh: &solidcraft_engine::geom::Mesh,
+    strips: &solidcraft_engine::weld_beads::Strips,
+    look: impl Fn(u32) -> Option<([f32; 12], [u8; 3])>,
+) {
+    type Tile = Option<(u64, std::sync::Arc<bead_texture::BeadTile>)>;
+    let mut faces: std::collections::HashMap<u32, Tile> = std::collections::HashMap::new();
+    let mut tris: std::collections::BTreeMap<u64, Vec<[[f32; 5]; 3]>> = std::collections::BTreeMap::new();
+    for (ti, (t, f)) in mesh.triangles.iter().zip(&mesh.tri_face).enumerate() {
+        let Some(places) = strips.corners.get(ti).copied().flatten() else { continue };
+        let tile = faces.entry(*f).or_insert_with(|| {
+            let (numbers, face) = look(*f)?;
+            let key = bead_texture::tile_key(&numbers, face);
+            Some((key, tiles.of(key, &numbers, face)))
+        });
+        let Some((key, tile)) = tile.clone() else { continue };
+        let corner = |k: usize| {
+            let p = mesh.positions.get(*t.get(k)? as usize)?.to_f32();
+            let [s, t] = tile.uv(places[k]);
+            Some([p[0], p[1], p[2], s, t])
+        };
+        let (Some(a), Some(b), Some(c)) = (corner(0), corner(1), corner(2)) else { continue };
+        tris.entry(key).or_default().push([a, b, c]);
+        pictures.entry(key).or_insert_with(|| crate::gpu::GpuImage {
+            id: key,
+            version: 1,
+            size: tile.size,
+            rgba: tile.rgba.clone(),
+            corners: [[0.0; 3]; 4],
+            opacity: 1.0,
+            region: None,
+            tiled: true,
+        });
+    }
+    for (key, mut more) in tris {
+        if let Some(p) = pictures.get_mut(&key) {
+            match &mut p.region {
+                Some(r) => std::sync::Arc::make_mut(r).append(&mut more),
+                None => p.region = Some(std::sync::Arc::new(more)),
+            }
+        }
+    }
 }
 
 /// A palette slot's PBR finish in colour `color` (sRGB): the look's metallic, roughness and IOR,
@@ -4920,7 +4993,6 @@ fn finish(color: Color32, pbr: Option<solidcraft_engine::doc::pbr_appearance::Pb
         two_sided: false,
         turn: None,
         sphere: false,
-        strip: None,
     })
 }
 
@@ -9633,45 +9705,6 @@ fn mesh_tris(sc: &mut GpuScene, m: &solidcraft_engine::geom::Mesh, col: [u8; 4],
     mesh_faces(m, takes, |p, n| sc.tri(p, if lit { n } else { [0.0; 3] }, col));
 }
 
-/// [`mesh_tris`] of a weld bead with the relief of its process's texture `look`, in `col`.
-fn bead_tris(
-    sc: &mut GpuScene,
-    m: &solidcraft_engine::geom::Mesh,
-    strips: &solidcraft_engine::weld_beads::Strips,
-    col: [u8; 4],
-    look: &solidcraft_engine::doc::weld_process::Look,
-    takes: impl Fn(u32) -> bool,
-) {
-    let plain = sc.color(col);
-    // an entry per face: its width scales its texture
-    let mut slots = std::collections::HashMap::new();
-    for (ti, (t, f)) in m.triangles.iter().zip(&m.tri_face).enumerate().filter(|(_, (_, f))| takes(**f)) {
-        let places = strips.corners.get(ti).copied().flatten().zip(strips.widths.get(f));
-        let slot = places.and_then(|(_, width)| {
-            *slots.entry(*f).or_insert_with(|| {
-                let palette = std::sync::Arc::make_mut(&mut sc.palette);
-                let slot = palette.own_entry(col)?;
-                palette.set_material(
-                    slot,
-                    crate::gpu::Material {
-                        strip: Some(look.shader_numbers(*width, strips.length, Some([col[0], col[1], col[2]]))),
-                        ..Default::default()
-                    },
-                );
-                Some(slot)
-            })
-        });
-        for (k, v) in t.iter().enumerate() {
-            let i = *v as usize;
-            let (Some(p), Some(n)) = (m.positions.get(i), m.normals.get(i)) else { continue };
-            match (places.and_then(|(at, _)| at.get(k).copied()), slot) {
-                (Some(at), Some(slot)) => sc.tri_strip(p.to_f32(), n.to_f32(), slot, crate::gpu::strip_value(at)),
-                _ => sc.tri(p.to_f32(), n.to_f32(), plain),
-            }
-        }
-    }
-}
-
 /// Each vertex (position, normal) of the triangles of `m` whose face `takes` accepts.
 pub(crate) fn mesh_faces(m: &solidcraft_engine::geom::Mesh, takes: impl Fn(u32) -> bool, mut vertex: impl FnMut([f32; 3], [f32; 3])) {
     for (t, f) in m.triangles.iter().zip(&m.tri_face) {
@@ -11825,14 +11858,8 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                     let f = f as usize;
                     hovered_faces.contains(&f) && selected_faces.is_none_or(|s| !s.contains(&f))
                 };
-                match bead_look(app, &b.name).filter(|_| bead) {
-                    // a lit bead keeps its process's texture
-                    Some(look) => {
-                        let strips = app.viewport.bead_strips.of(app, &b.name, &lit, look.puddles.is_some());
-                        bead_tris(&mut feedback, &lit, &strips, hover_col, &look, keeps);
-                    }
-                    None => mesh_tris(&mut feedback, &lit, hover_col, true, keeps),
-                }
+                // (a lit bead's process texture is the model's picture over it: it shows on top)
+                mesh_tris(&mut feedback, &lit, hover_col, true, keeps);
             }
         }
         // A whole body's edges: the model's own lines, drawn again (see `highlight_edges`).
@@ -21169,7 +21196,6 @@ mod tests {
             shaded_bead: false,
             running_on: Default::default(),
             values: None,
-            strips: None,
             triangle_edge: None,
         };
         let lines = |d: &BodyDraw| {
@@ -21263,7 +21289,6 @@ mod tests {
             shaded_bead: false,
             running_on: Default::default(),
             values: None,
-            strips: None,
             triangle_edge: None,
         };
         let build = |d: &BodyDraw, out: &mut crate::gpu::BlockBuilder| d.build(out, true, false, false, false);
@@ -25286,7 +25311,11 @@ mod tests {
     }
 
     /// W73: a weld bead's faces along its run are drawn with its process's texture, its ends
-    /// too; not with the preference off.
+    /// too; not with the preference off. The texture is a picture over the bead's triangles
+    /// (`GpuScene::images`, laid the way a decal is), so "every face textured" is every triangle
+    /// of the beads' meshes in a picture's region: one region triangle per mesh triangle on a
+    /// face along the run, and with the ends too that is all of them. (It counted a palette
+    /// material per face when the face shaders drew the texture.)
     #[test]
     fn a_weld_bead_is_drawn_with_its_process_s_texture() {
         let mut h = crate::scenario::Harness::new();
@@ -25302,9 +25331,11 @@ mod tests {
         };
         let line = [face("Plate", [0.0, 0.0, 1.0], [0.0, -20.0, 0.0]), face("Stem", [0.0, -1.0, 0.0], [0.0, -4.0, 20.0])];
         h.app.run("weld.create", json!({"weld_type":"fillet","process":"135","size":{"a":4},"picks":{"line":line}})).unwrap();
-        let textured = |app: &SolveApp| build_scene(app).palette.materials().iter().filter(|m| m.strip.is_some()).count();
+        let textured =
+            |app: &SolveApp| build_scene(app).images.iter().filter(|i| i.tiled).map(|i| i.region.as_ref().map_or(0, |r| r.len())).sum::<usize>();
         let key = scene_key(&h.app);
-        let faces: usize = crate::open_meshing::shown_world(&h.app).bodies.iter().skip(2).map(|b| b.body.face_count()).sum();
+        let faces: usize = crate::open_meshing::shown_world(&h.app).bodies.iter().skip(2).map(|b| drawn_mesh(&h.app, b).triangles.len()).sum();
+        assert!(faces > 0);
         let drawn = textured(&h.app);
         assert!(drawn == faces, "{drawn} of {faces} faces: the ends too");
         h.app.preferences.process_textures = false;
@@ -25327,7 +25358,7 @@ mod tests {
         h.frames(6);
         let beads = crate::open_meshing::shown_world(&h.app).bodies.iter().skip(2).map(|b| b.name.clone()).collect::<Vec<_>>();
         assert!(!beads.is_empty() && beads.iter().all(|name| crate::dialogs_weld::is_preview(&h.app, name)), "{beads:?}");
-        let looks = |app: &SolveApp| build_scene(app).palette.materials().iter().filter_map(|m| m.strip).collect::<Vec<_>>();
+        let looks = |app: &SolveApp| build_scene(app).images.iter().map(|i| i.id).collect::<Vec<_>>();
         let before = looks(&h.app);
         let Some(crate::dialogs::Kind::Weld(state)) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("the Weld panel is open") };
         state.panel.process = "141".into();

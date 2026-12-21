@@ -679,6 +679,7 @@ fn overlay_image(app: &SolveApp, c: &Canvas, overlay: &TraceOverlay) -> Option<c
         corners,
         opacity: 1.0,
         region: None,
+        tiled: false,
     })
 }
 

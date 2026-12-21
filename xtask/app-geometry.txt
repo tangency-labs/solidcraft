@@ -2542,7 +2542,7 @@ crates/ui-egui/src/viewport.rs:ViewTurn::rotation_at components=1
 crates/ui-egui/src/viewport.rs:agent_chip components=2
 crates/ui-egui/src/viewport.rs:axis_point_nearest_ray components=1,dot=4
 crates/ui-egui/src/viewport.rs:axis_span dot=1
-crates/ui-egui/src/viewport.rs:bead_tris triangles=1
+crates/ui-egui/src/viewport.rs:bead_images triangles=1
 crates/ui-egui/src/viewport.rs:bounds_of triangles=1
 crates/ui-egui/src/viewport.rs:box_select dot=1,triangles=1
 crates/ui-egui/src/viewport.rs:build_block triangles=1
