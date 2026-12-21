@@ -345,11 +345,7 @@ mod plane_surely_new_tests {
             assert!(own.iter().any(Option::is_some));
             let want = (a_plane_surely_new(old, new, &[]), new_surface_faces(old, new, &[]), has_a_new_surface(old, new, &[]));
             for hints in [own, vec![Some(0); n], vec![Some(old.face_count() + 5); n], vec![None; n]] {
-                let got = (
-                    a_plane_surely_new(old, new, &hints),
-                    new_surface_faces(old, new, &hints),
-                    has_a_new_surface(old, new, &hints),
-                );
+                let got = (a_plane_surely_new(old, new, &hints), new_surface_faces(old, new, &hints), has_a_new_surface(old, new, &hints));
                 assert_eq!(got, want, "{hints:?}");
             }
         }
