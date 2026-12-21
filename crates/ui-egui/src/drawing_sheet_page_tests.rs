@@ -8037,7 +8037,8 @@ fn a_dragged_table_snaps_into_the_drawing_borders_corner() {
 
 /// The revision table the ribbon's Revision Table puts on the sheet in one click, anchored in a corner
 /// of the drawing border, still drags with the sheet's drag: halfway to the border's middle it follows
-/// the pointer and is no longer anchored, in one undo step, and one undo puts it back in its corner.
+/// the pointer in one undo step, still anchored to that corner by the way it moved (so it goes along
+/// when the paper changes), and one undo puts it back in its corner.
 #[test]
 fn the_ribbons_revision_table_drags_off_its_corner() {
     use solidcraft_engine::doc::drawing::table::Place;
@@ -8047,7 +8048,7 @@ fn the_ribbons_revision_table_drags_off_its_corner() {
     settle(&mut h);
     let place = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().tables[0].place;
     let anchored = place(&h);
-    assert!(matches!(anchored, Place::Anchor { .. }), "one click anchors it: {anchored:?}");
+    let Place::Anchor { corner, offset_mm: at_first } = anchored else { panic!("one click anchors it: {anchored:?}") };
     let table = solidcraft_engine::doc::ids::encode(h.app.session.drawing("drawing.inspect").unwrap().tables[0].id);
     let drawing = h.app.session.drawing("drawing.inspect").unwrap().clone();
     let sheet = drawing.sheets.iter().find(|sheet| Some(sheet.id) == active_sheet(&h.app)).unwrap().clone();
@@ -8063,7 +8064,10 @@ fn the_ribbons_revision_table_drags_off_its_corner() {
     assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step for the drag");
     let moved = outline_of(&mut h, &table);
     assert!((moved[0] - (before[0] + by.x)).abs() < per_point && (moved[3] - (before[3] + by.y)).abs() < per_point, "{moved:?}");
-    assert!(matches!(place(&h), Place::At(_)), "dragged off its corner: {:?}", place(&h));
+    let Place::Anchor { corner: still, offset_mm } = place(&h) else { panic!("it keeps its anchor: {:?}", place(&h)) };
+    assert_eq!(still, corner, "the same corner");
+    let way = [offset_mm[0] - at_first[0], offset_mm[1] - at_first[1]];
+    assert!((way[0] - by.x).abs() < per_point && (way[1] - by.y).abs() < per_point, "moved off its corner by {way:?}, dragged {by:?}");
     h.app.run("edit.undo", json!({})).unwrap();
     assert_eq!(place(&h), anchored, "one undo puts it back in its corner");
 }
