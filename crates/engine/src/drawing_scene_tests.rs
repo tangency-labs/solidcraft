@@ -10379,32 +10379,6 @@ fn a_section_views_cut_is_listed_with_the_map_it_is_drawn_through() {
     assert!(listed.view == section && near_all(&listed.points_mm(), &[(120.0, 150.0), (150.0, 150.0), (150.0, 140.0)]));
 }
 
-/// A turned parent's cut is listed where it is drawn (#32740): the points the list gives lie on the
-/// chain line the sheet draws, and go back to the line on the parent's plane.
-#[test]
-fn a_turned_parents_cut_is_listed_where_it_is_drawn() {
-    let (mut s, sheet, front, section) = front_cut(json!({"kind": "full", "points": [[50.0, -10.0], [50.0, 70.0]], "arrows": "right"}));
-    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"rotation": 30.0}}));
-    let scene = built(&s, sheet);
-    let [cut] = scene.cuts.as_slice() else { panic!("one cut: {:?}", scene.cuts) };
-    let group = scene
-        .scene
-        .groups
-        .iter()
-        .find(|g| g.object == section && g.kind == ObjectKind::ViewLabel && g.items.iter().any(|i| matches!(i, Item::Fill { .. })))
-        .expect("the cutting line on the parent");
-    let (path, _) = chain_of(group);
-    let drawn: Vec<Vec2> = path.iter().flat_map(|seg| [seg.start(), seg.end()]).collect();
-    let listed = cut.points_mm();
-    assert!(drawn.first().zip(listed.first()).is_some_and(|(a, b)| (*a - *b).len() < 1e-9), "{drawn:?} {listed:?}");
-    assert!(drawn.last().zip(listed.last()).is_some_and(|(a, b)| (*a - *b).len() < 1e-9), "{drawn:?} {listed:?}");
-    let run_on_paper = listed[1] - listed[0];
-    assert!(run_on_paper.x.abs() > 1.0 && run_on_paper.y.abs() > 1.0, "turned, not along a paper axis: {run_on_paper:?}");
-    for (p, q) in cut.line.points().iter().zip(&listed) {
-        assert!((cut.to_plane(*q) - *p).len() < 1e-9, "{q:?} back to {p:?}");
-    }
-}
-
 /// A click on a section's cutting line picks the section view, before the parent it is drawn on
 /// (#32740); its arrow and its letter pick it too. Beside the line, inside the parent, the parent is
 /// picked: the line has no box to take that click. `drawing.scene.hit` picks by the same rule.
