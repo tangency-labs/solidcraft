@@ -2842,3 +2842,70 @@ fn a_face_point_clear_of_edges_keeps_no_margin_from_a_seam() {
     assert!((q[0] - 5.0).abs() < 1e-6 && q[1].abs() < 1e-6, "{q:?}");
     assert_eq!(c.counts().unwrap(), [3, 3, 2]);
 }
+
+/// Whether each face's normals turn past an angle from a pull (`Body::normals_past`, #35612) on
+/// a 40 × 30 × 20 block with a Ø6 hole through its middle along z, pulled along +z, past a
+/// quarter turn and 0.01°: the bottom faces back against the pull everywhere, so a point of it is
+/// found, off the hole (its box's centre is in the hole); the top, the sides and the hole's wall
+/// are nowhere past it. A direction stored as small as 1e-160 is the same direction. A face the
+/// body doesn't have, a direction of no length or not finite, and an angle past a half turn are
+/// refused.
+#[test]
+fn normals_past_an_angle_on_a_holed_block() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_ops::face_surface::Analytic;
+    use solidcore_ops::pull_side::NormalPast;
+    all_fixes();
+    let block = make_box([-20.0, -15.0, -10.0], [40.0, 30.0, 20.0]).unwrap();
+    let hole = make_cylinder([0.0, 0.0, -15.0], 3.0, 30.0).unwrap();
+    let b = boolean(block, hole, BooleanOp::Subtract).unwrap().unwrap();
+    let (record, order) = b.to_record().unwrap();
+    let surfaces = analytic_surfaces(&b, &record, &order);
+    let faces: Vec<usize> = (0..surfaces.len()).collect();
+    let angle = PI / 2.0 + 0.01 * PI / 180.0;
+    let past = b
+        .normals_past(&order, &faces, [0.0, 0.0, 1.0], angle)
+        .unwrap()
+        .faces;
+    assert_eq!(past.len(), faces.len());
+    let mut bottoms = 0;
+    for (s, p) in surfaces.iter().zip(&past) {
+        match s {
+            Some(Analytic::Plane { normal, .. }) if normal[2] < -0.99 => {
+                bottoms += 1;
+                let Some(NormalPast::Somewhere { point }) = p else {
+                    panic!("the bottom: {p:?}")
+                };
+                let off_axis = point[0] * point[0] + point[1] * point[1];
+                assert!(
+                    (point[2] + 10.0).abs() < 1e-9 && off_axis > 9.0,
+                    "{point:?}"
+                );
+            }
+            Some(Analytic::Plane { .. } | Analytic::Cylinder { .. }) => {
+                assert_eq!(*p, Some(NormalPast::Nowhere), "{s:?}");
+            }
+            other => panic!("a face neither plane nor cylinder: {other:?}"),
+        }
+    }
+    assert_eq!(bottoms, 1, "{surfaces:?}");
+    let tiny = b
+        .normals_past(&order, &faces, [0.0, 0.0, 1e-160], angle)
+        .unwrap()
+        .faces;
+    let kind = |p: &Option<NormalPast>| p.map(|p| matches!(p, NormalPast::Somewhere { .. }));
+    assert_eq!(
+        tiny.iter().map(kind).collect::<Vec<_>>(),
+        past.iter().map(kind).collect::<Vec<_>>()
+    );
+    assert!(b
+        .normals_past(&order, &[faces.len()], [0.0, 0.0, 1.0], angle)
+        .is_err());
+    assert!(b.normals_past(&order, &faces, [0.0; 3], angle).is_err());
+    assert!(b
+        .normals_past(&order, &faces, [f64::NAN, 0.0, 1.0], angle)
+        .is_err());
+    assert!(b
+        .normals_past(&order, &faces, [0.0, 0.0, 1.0], 4.0)
+        .is_err());
+}
