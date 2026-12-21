@@ -354,7 +354,9 @@ fn set_count(s: &mut Session, cmd: &str, pattern: &Feature, what: &str, value: &
         return Err(bad(cmd, format!("the count must be a whole number of at least 1, not {n}")));
     }
     // The count the pattern has already: nothing to edit, and no undo step.
-    if same_value(old, value, || solidcraft_doc::Document::eval_as_features(&s.doc.evaluation_values(), old, Kind::Unitless).is_ok_and(|old| old == n)) {
+    if same_value(old, value, || {
+        solidcraft_doc::Document::eval_as_features(&s.doc.evaluation_values(), old, Kind::Unitless).is_ok_and(|old| old == n)
+    }) {
         return Ok(unchanged(pattern, field, old.as_ref(), value.as_ref()));
     }
     let old = old.to_string();
