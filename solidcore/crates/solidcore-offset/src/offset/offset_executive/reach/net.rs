@@ -2062,6 +2062,88 @@ pub(super) fn nets_tangent_at(a: &Net, b: &Net, p: Vec3, sine: f64) -> Result<bo
     Ok(na.cross(nb).length() <= sine * scale)
 }
 
+/// Whether the nets `a` and `b` are tangent all along a boundary row their bases share
+/// ([`Net::shared_row_pairs`]): along the row, the normals of both at the same parameter,
+/// enclosed over pieces of it ([`Net::jet`]), are within the angle whose sine is `sine`. An
+/// offset's normal is its base's, so offsets of the two by one distance are tangent there too.
+/// The whole row is enclosed, not sampled (#35649 review): walls whose normals agree at the
+/// row's ends may part between them. A piece whose enclosure is too wide to decide is halved,
+/// as both nets read the same parameter there; [`TANGENT_ROW_PIECES`] bounds the pieces of one
+/// call, so a row that is not tangent costs a bounded amount of work.
+///
+/// # Errors
+///
+/// A cancel.
+/// The most pieces [`nets_tangent_along_shared_row`] encloses for one pair of rows, over all
+/// its halvings: each costs two jets, so a row that is not tangent ends in bounded work.
+const TANGENT_ROW_PIECES: usize = 8192;
+
+pub(super) fn nets_tangent_along_shared_row(a: &Net, b: &Net, sine: f64) -> Result<bool> {
+    if !(sine.is_finite() && sine > 0.0 && sine < 1.0) {
+        return Ok(false);
+    }
+    'pairs: for (sa, sb, reversed) in a.shared_row_pairs(b) {
+        let (Some((_, knots, _)), Some(fixed_a), Some(fixed_b)) = (
+            a.row_polygon(sa),
+            a.side_parameter(sa),
+            b.side_parameter(sb),
+        ) else {
+            continue;
+        };
+        let mut pieces: Vec<(f64, f64)> = Vec::new();
+        for w in knots.windows(2) {
+            if let &[k0, k1] = w {
+                if k1 > k0 {
+                    pieces.push((k0, k1));
+                }
+            }
+        }
+        if pieces.is_empty() {
+            continue;
+        }
+        let mut budget = TANGENT_ROW_PIECES;
+        while let Some((k0, k1)) = pieces.pop() {
+            if budget == 0 {
+                continue 'pairs;
+            }
+            budget -= 1;
+            // the piece on `b`'s row: the same parameters, or `1 - t` where the rows run
+            // against each other (on [0, 1], as `same_row` requires)
+            let (j0, j1) = if reversed {
+                (1.0 - k1, 1.0 - k0)
+            } else {
+                (k0, k1)
+            };
+            let along_a = Ivl::from(k0).hull(Ivl::from(k1));
+            let along_b = Ivl::from(j0).hull(Ivl::from(j1));
+            let (Some(ja), Some(jb)) = (
+                a.jet_on_side(sa, fixed_a, along_a)?,
+                b.jet_on_side(sb, fixed_b, along_b)?,
+            ) else {
+                continue 'pairs;
+            };
+            let (na, nb) = (cross(ja.su, ja.sv), cross(jb.su, jb.sv));
+            let least = |n: I3| n.iter().map(|x| x.mig() * x.mig()).sum::<f64>();
+            let apart = length_bound(cross(na, nb));
+            // `|na × nb| <= sine |na| |nb|`, squared, with a margin for the rounding of the
+            // products on the right
+            let room = sine * sine * least(na) * least(nb) * (1.0 - 1e-12);
+            if apart.is_finite() && apart * apart <= room {
+                continue;
+            }
+            // too wide to decide: halve it, unless it no longer narrows
+            let mid = k0 + (k1 - k0) * 0.5;
+            if !(mid > k0 && mid < k1) {
+                continue 'pairs;
+            }
+            pieces.push((k0, mid));
+            pieces.push((mid, k1));
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 /// Where the plane `(origin, normal)` and the nets `a` and `b` meet, near the vertex `p`:
 /// an upper bound on the distance from `p` of a meeting proved by Krawczyk's test on
 /// `A(ua, va) − B(ub, vb) = 0`, `normal · (A − origin) = 0` (module docs), or `None`.
@@ -2735,24 +2817,62 @@ impl Net {
         {
             return Vec::new();
         }
-        (0..4)
-            .filter(|&a| {
-                let Some((da, ka, pa)) = self.row_polygon(a) else {
-                    return false;
+        let mut sides: Vec<usize> = Vec::new();
+        for (a, _, _) in self.shared_row_pairs(other) {
+            if !sides.contains(&a) {
+                sides.push(a);
+            }
+        }
+        sides
+    }
+
+    /// The pairs of boundary rows (this net's side, `other`'s side, whether they run against
+    /// each other) whose stored definitions are identical ([`same_row`]), offsets or not: the
+    /// one rule [`Net::shared_rows`] and [`nets_tangent_along_shared_row`] take.
+    fn shared_row_pairs(&self, other: &Self) -> Vec<(usize, usize, bool)> {
+        let mut out = Vec::new();
+        for a in 0..4 {
+            let Some((da, ka, pa)) = self.row_polygon(a) else {
+                continue;
+            };
+            for b in 0..4 {
+                let Some((db, kb, pb)) = other.row_polygon(b) else {
+                    continue;
                 };
-                (0..4).any(|b| {
-                    let Some((db, kb, pb)) = other.row_polygon(b) else {
-                        return false;
-                    };
-                    da == db
-                        && ka.len() == kb.len()
-                        && pa.len() == pb.len()
-                        && [false, true].into_iter().any(|reversed| {
-                            same_row((ka, pa.as_slice()), (kb, pb.as_slice()), reversed)
-                        })
-                })
-            })
-            .collect()
+                if da != db || ka.len() != kb.len() || pa.len() != pb.len() {
+                    continue;
+                }
+                for reversed in [false, true] {
+                    if same_row((ka, pa.as_slice()), (kb, pb.as_slice()), reversed) {
+                        out.push((a, b, reversed));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The parameter a boundary row of `side` (`BoxSide::ALL` order) stands at: u at the
+    /// first two, v at the last two.
+    fn side_parameter(&self, side: usize) -> Option<f64> {
+        let [(u0, u1), (v0, v1)] = self.range;
+        match side {
+            0 => Some(u0),
+            1 => Some(u1),
+            2 => Some(v0),
+            3 => Some(v1),
+            _ => None,
+        }
+    }
+
+    /// The jet over a boundary row of `side` standing at `fixed`, along the row's own
+    /// parameter `along` ([`Net::jet`]).
+    fn jet_on_side(&self, side: usize, fixed: f64, along: Ivl) -> Result<Option<Jet>> {
+        if side < 2 {
+            self.jet(Ivl::from(fixed), along)
+        } else {
+            self.jet(along, Ivl::from(fixed))
+        }
     }
 }
 
@@ -3372,6 +3492,46 @@ mod tests {
             tau.lo <= r && r <= tau.hi && tau.hi - tau.lo < 1e-9,
             "{tau:?}"
         );
+    }
+
+    /// Two walls sharing the row x = 0, z = 0 along y (A's side u = 1, B's side u = 0): A is
+    /// the plane z = 0; B leaves the row along +x, flat at the row's ends (y = ±5) but rising
+    /// by `rise` over its middle. With a rise, both walls are tangent at the row's ends, as
+    /// [`nets_tangent_at`] sees there, but not between them, where B's normal leans by about
+    /// `rise / 2`: [`nets_tangent_along_shared_row`] refuses it (#35649 review). Without a rise
+    /// B is the plane on, and the whole row is tangent.
+    #[test]
+    fn walls_tangent_only_at_their_rows_ends_are_not_tangent_along_it() {
+        let k = Kernel::default();
+        let wall = |x: f64, rise: f64| {
+            vec![
+                CPoint::new(x, -5.0, 0.0, NOW),
+                CPoint::new(x, 0.0, rise, NOW),
+                CPoint::new(x, 5.0, 0.0, NOW),
+            ]
+        };
+        let patch = |rows: Vec<Vec<CPoint>>| {
+            let patch = Patch::new(
+                rows,
+                1,
+                2,
+                vec![0.0, 0.0, 1.0, 1.0],
+                vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            )
+            .unwrap();
+            net(&k, &Surface::from(BSplineSurface::from_gw_nurb(&patch)))
+        };
+        let sine = 1e-3;
+        let a = patch(vec![wall(-1.0, 0.0), wall(0.0, 0.0)]);
+        let bent = patch(vec![wall(0.0, 0.0), wall(1.0, 0.5)]);
+        let flat = patch(vec![wall(0.0, 0.0), wall(1.0, 0.0)]);
+        assert_eq!(a.shared_row_pairs(&bent), vec![(1, 0, false)]);
+        for y in [-5.0, 5.0] {
+            let end = Vec3::new(0.0, y, 0.0);
+            assert!(nets_tangent_at(&a, &bent, end, sine).unwrap(), "{y}");
+        }
+        assert!(!nets_tangent_along_shared_row(&a, &bent, sine).unwrap());
+        assert!(nets_tangent_along_shared_row(&a, &flat, sine).unwrap());
     }
 
     /// The plane x = `x` as a bilinear net over y in [−5, 5], z in [−5, 5].

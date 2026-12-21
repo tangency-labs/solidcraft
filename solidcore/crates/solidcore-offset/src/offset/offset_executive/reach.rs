@@ -2876,6 +2876,11 @@ fn tangent_offsets(
     if da != dc || !da.is_finite() || !sine.is_finite() || sine >= 1.0 {
         return Ok(None);
     }
+    // tangent along the whole row the two share, enclosed span by span: equal normals at the
+    // pieces' ends below do not hold between them (#35649 review)
+    if !net::nets_tangent_along_shared_row(a, c, sine)? {
+        return Ok(None);
+    }
     let Some(pieces) = edge_pieces(b, e)?.filter(|w| !w.is_empty()) else {
         return Ok(None);
     };
@@ -5643,7 +5648,26 @@ fn corner(
                 // as for one quadric in two faces below; a moved net's move there is then the
                 // edges' too
                 (&[x], [], [m, n]) => {
-                    if net::nets_tangent_at(m, n, p, at.tangent_sine)? {
+                    // only where the two run on into each other: offsets of one distance, both
+                    // moved or both kept, along an edge they share through the vertex; else
+                    // they meet at a corner of their own, which is proved or refused below
+                    // (#35649 review)
+                    let net_faces: Vec<Option<FaceId>> = [at.own, Some(*fc), Some(*fd)]
+                        .into_iter()
+                        .zip(three)
+                        .filter(|(_, x)| matches!(x, Exact::Net(_)))
+                        .map(|(f, _)| f)
+                        .collect();
+                    let run_on = match net_faces.as_slice() {
+                        &[Some(f), Some(g)] => {
+                            m.offset_distance().is_some()
+                                && m.offset_distance() == n.offset_distance()
+                                && is_moved(Some(f)) == is_moved(Some(g))
+                                && share_edge_at(b, at.vertex, f, g)?
+                        }
+                        _ => false,
+                    };
+                    if run_on && net::nets_tangent_at(m, n, p, at.tangent_sine)? {
                         for (on, which) in on_nets.iter_mut().zip(&moved_nets) {
                             if which.is_none_or(|w| w == *fc || w == *fd) {
                                 *on = Some(on.unwrap_or(0.0));
@@ -5925,6 +5949,27 @@ pub struct LocalReach {
 /// # Errors
 ///
 /// [`SolidError::NotFound`] for a dangling id.
+/// Whether the faces `f` and `g` share an edge through `vertex`: the seam along which two
+/// tangent walls' offsets run on into each other at a corner (#35649 review).
+///
+/// # Errors
+///
+/// Those of the topology walk.
+fn share_edge_at(
+    b: &Brep,
+    vertex: crate::topology::VertexId,
+    f: FaceId,
+    g: FaceId,
+) -> Result<bool> {
+    for e in crate::topology::vertex::edges(b, vertex, None)? {
+        let faces = edge::faces(b, e, None)?;
+        if faces.contains(&f) && faces.contains(&g) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn faces_around(
     b: &Brep,
     vertex: crate::topology::VertexId,
