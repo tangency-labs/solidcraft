@@ -274,3 +274,44 @@ fn a_solid_offset_keeps_its_spline_faces_definitions() {
     let volume = measure(&moved).unwrap().volume;
     assert!((volume - 1405.0653).abs() <= 1e-6 * 1405.0653, "main's volume, {volume}");
 }
+
+/// The creased face of [`a_creased_spline_face_builds_as_before_reported_as_fitted`] with a plane
+/// sewn to its end at x = 60, turning sharply there (about 51 degrees), moved by 2 with its
+/// corners joined (#32959): the joined sheet is made (no face moved apart) and keeps the creased
+/// face's exact offset, its definition proved, so nothing is fitted; the face-by-face offset
+/// fits it and names it. Beside a separate L of two planes (a second component, put side by
+/// side with the first unsewn), the creased face alone still comes out fitted and named: a mark
+/// survives the joining of the components.
+#[test]
+fn a_joined_offset_keeps_its_exact_faces_and_its_pieces_fitted_marks() {
+    use crate::history::FaceOrigin;
+    use solidcore_record::brep::Surface;
+    use solidcore_record::{Plane, Seg2, Vec2};
+    let xy = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Y };
+    let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) };
+    let is_plane = |s: &Surface| matches!(s, Surface::Plane { .. } | Surface::PlaneThrough { .. });
+
+    let wall = crate::surfaces::extrude_sheet(&xy, &[vec![line((60.0, 0.0), (60.0, -20.0))]], 0.0, 30.0).unwrap();
+    let base = crate::surfaces::stitch(&[&ridge(12.00002), &wall], 0.01).unwrap();
+    assert_eq!(base.face_count(), 2);
+    let (out, apart) = crate::offset_surface_with(&base, &[0, 1], 2.0, 0.01, crate::OffsetCorners::Extended).unwrap();
+    assert!(apart.is_empty(), "joined, nothing moved apart: {apart:?}");
+    assert!(out.fitted_faces().is_empty(), "{:?}", out.fitted_faces());
+    let creased = (0..2).find(|&f| !is_plane(&out.record().faces[f].surface)).unwrap();
+    let info = face_debug(&out, creased).unwrap();
+    assert_eq!((info.offset.map(|of| of.distance.abs()), info.proved), (Some(2.0), Some(true)), "{info:?}");
+    assert_eq!(crate::offset_surface(&base, &[0, 1], 2.0, 0.01).unwrap().fitted_faces().len(), 1, "face by face it is fitted");
+
+    let l = crate::surfaces::extrude_sheet(&xy, &[vec![line((150.0, 50.0), (100.0, 0.0)), line((100.0, 0.0), (180.0, 0.0))]], 0.0, 30.0).unwrap();
+    let both = crate::surfaces::stitch(&[&ridge(12.00002), &l], 0.01).unwrap();
+    assert_eq!(both.face_count(), 3);
+    let alone = (0..3).find(|&f| !is_plane(&both.record().faces[f].surface)).unwrap();
+    let (out, apart) = crate::offset_surface_with(&both, &[0, 1, 2], 2.0, 0.01, crate::OffsetCorners::Extended).unwrap();
+    assert!(apart.is_empty(), "{apart:?}");
+    let fitted = out.fitted_faces();
+    let [(f, tol)] = fitted.as_slice() else { panic!("one fitted face: {fitted:?}") };
+    assert!(*tol > 0.0 && *tol <= out.tolerance(), "{tol}");
+    let h = out.history().expect("a history");
+    assert!(matches!(h.faces[*f].origins.as_slice(), [FaceOrigin::Offset { face, .. }] if *face == alone), "{:?}", h.faces[*f]);
+    assert!(!is_plane(&out.record().faces[*f].surface));
+}

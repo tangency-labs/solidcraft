@@ -585,6 +585,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         ui_kit::Panel::feature_frame(ctx, app.ui.layout, side),
     )
     .wide()
+    .pinned_top()
     // A reset asked for while drawing (a view switch, a parameter chosen in a Used by list) is
     // kept for the next frame's panel; this frame's is used up here.
     .reset_scroll(std::mem::take(&mut d.reset_scroll));
@@ -628,7 +629,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                     ui_kit::text(ui, notice, ui_kit::Text::Hint("parameters_notice"));
                 }
                 let filter = d.filter.to_ascii_lowercase();
-                let visible: Vec<_> = all.iter().filter(|r| r.matches(&filter)).collect();
+                let visible: Vec<_> = all.iter().filter(|r| d.lists(r, &filter)).collect();
                 // One Name-column floor for every table in this dialog so Favorites, User and
                 // Model sections stay lined up when only some lists hold a long name (#8551 review).
                 let name_floor = visible
@@ -1228,6 +1229,7 @@ fn table(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, sections: 
     let manual: Vec<Option<f32>> = ui.ctx().data_mut(|m| m.get_persisted(column_state)).unwrap_or_default();
     let layout: Vec<_> = columns.iter().enumerate().map(|(i, c)| c.layout(manual.get(i).copied().flatten())).collect();
     ui_kit::table_custom(ui, "parameters", &layout, tr!("manage.empty"), |ui, table| {
+        table.reveal_below(redesign::bar_cover(ui));
         redesign::bulk(app, ui, d, all);
         table.headers_resizable(ui, column_state, |ui, index| {
             if cols.get(index) != Some(&NAME) {
@@ -2626,6 +2628,60 @@ mod tests {
         assert!(h.app.params.as_ref().unwrap().error.is_none());
     }
 
+    /// #28574: the filter and export bar stays put while the rows scroll under it.
+    #[test]
+    fn params_filter_bar_stays_at_the_top_while_the_rows_scroll() {
+        let mut h = redesign_model();
+        h.ctx.data_mut(|d| d.insert_persisted(egui::Id::unique("sc_params_height"), 240.0_f32));
+        for index in 0..30 {
+            h.app.run("parameters.add", json!({"name":format!("size_{index}"),"expression":"5 mm"})).unwrap();
+        }
+        h.frames(6);
+        let bar = |name| crate::scenario::rect_of(name).unwrap();
+        let (filter, export) = (bar("dialog:Filter"), bar("params:export_csv"));
+        let viewport = bar("dialog:body:viewport");
+        h.call("ui.scroll", json!({"x":viewport.center().x,"y":viewport.center().y,"delta":-100_000}));
+        h.frames(40);
+        assert!(crate::scenario::count_of("dialog:body:scroll_y").unwrap() > f64::from(filter.height()) * 2.0);
+        let viewport = bar("dialog:body:viewport");
+        for (before, now) in [(filter, bar("dialog:Filter")), (export, bar("params:export_csv"))] {
+            assert!(viewport.contains_rect(now), "{viewport:?} {now:?}");
+            assert!(now.top() <= before.top(), "{before:?} {now:?}");
+        }
+        // It still takes the keyboard there.
+        h.step(&json!({"click":{"handle":"dialog:Filter"}})).unwrap();
+        h.call("ui.text", json!({"text":"size_29"}));
+        h.frames(6);
+        assert_eq!(h.app.params.as_ref().unwrap().filter, "size_29");
+    }
+
+    /// #28574: moving up with the keyboard leaves the focused row clear of the pinned bar.
+    #[test]
+    fn params_keyboard_moves_up_without_hiding_under_the_pinned_bar() {
+        let mut h = redesign_model();
+        h.ctx.data_mut(|d| d.insert_persisted(egui::Id::unique("sc_params_height"), 240.0_f32));
+        for index in 0..30 {
+            h.app.run("parameters.add", json!({"name":format!("size_{index:02}"),"expression":"5 mm"})).unwrap();
+        }
+        h.frames(6);
+        let viewport = crate::scenario::rect_of("dialog:body:viewport").unwrap();
+        h.call("ui.scroll", json!({"x":viewport.center().x,"y":viewport.center().y,"delta":-100_000}));
+        h.frames(40);
+        let cell = |index: usize| crate::scenario::rect_of(&format!("dialog:table:parameters:user:size_{index:02}:cell:Value"));
+        let last = cell(29).expect("the last row shows").center();
+        h.step(&json!({"click":[last.x, last.y]})).unwrap();
+        h.frames(3);
+        let start = crate::scenario::count_of("dialog:body:scroll_y").unwrap();
+        for index in (5..29).rev() {
+            h.call("ui.key", json!({"key":"ArrowUp"}));
+            h.frames(20);
+            let bar = crate::scenario::rect_of("dialog:Filter").unwrap();
+            let row = cell(index).expect("the focused row is drawn");
+            assert!(row.top() >= bar.bottom() - 0.5, "size_{index:02}: {row:?} under {bar:?}");
+        }
+        assert!(crate::scenario::count_of("dialog:body:scroll_y").unwrap() < start, "the list scrolled");
+    }
+
     #[test]
     fn params_redesign_promote_and_star_are_one_undo_step() {
         let mut h = redesign_model();
@@ -2737,6 +2793,36 @@ mod tests {
         assert_eq!(counts["width"], ["Feature:Box1", "height"]);
         assert_eq!(counts["wall"], ["d1"]);
         assert!(!counts.contains_key("height"));
+    }
+
+    /// #34311: "Only unused parameters" lists the user parameters nothing reads, and the step
+    /// beside it deletes them as one undo step; one another parameter reads stays.
+    #[test]
+    fn only_unused_lists_the_parameters_nothing_reads_and_deletes_them_in_one_undo() {
+        let mut h = redesign_model();
+        for (name, expression) in [("spare", "5 mm"), ("base", "8 mm"), ("twice", "base * 2")] {
+            h.app.run("parameters.add", json!({"name":name,"expression":expression})).unwrap();
+        }
+        h.frames(4);
+        h.step(&json!({"click":{"handle":"params:header:actions"}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click":{"handle":"params:only_unused"}})).unwrap();
+        h.frames(3);
+        let mut d = h.app.params.take().unwrap();
+        assert!(d.redesign.unused_only);
+        let all = redesign::listed(&mut h.app, &mut d);
+        let mut listed: Vec<_> = all.iter().filter(|r| d.lists(r, "")).map(|r| r.name.as_str()).collect();
+        listed.sort_unstable();
+        assert_eq!(listed, ["spare", "twice"], "base is read by twice");
+        h.app.params = Some(d);
+        let undo = h.app.session.undo.len();
+        h.step(&json!({"click":{"handle":"params:delete_unused"}})).unwrap();
+        h.frames(2);
+        assert!(h.app.session.doc.param("spare").is_none() && h.app.session.doc.param("twice").is_none());
+        assert!(h.app.session.doc.param("base").is_some());
+        assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step for both");
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert!(h.app.session.doc.param("spare").is_some() && h.app.session.doc.param("twice").is_some());
     }
 
     #[test]
