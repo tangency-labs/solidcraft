@@ -21,7 +21,7 @@
 //!
 //! Deviations: no upstream counterpart.
 
-use super::planar::{Flat, Seg, P2};
+use super::planar::{after, Flat, Seg, P2};
 
 /// Samples of the motion a point is carried back at, at the least.
 const LEAST_SAMPLES: usize = 1024;
@@ -307,7 +307,7 @@ fn signed_depth(polygon: &[P2], p: P2) -> f64 {
     let mut nearest = f64::INFINITY;
     let mut winding = 0i32;
     for i in 0..n {
-        let (Some(&a), Some(&b)) = (polygon.get(i), polygon.get((i + 1) % n)) else {
+        let (Some(&a), Some(&b)) = (polygon.get(i), polygon.get(after(i, n))) else {
             continue;
         };
         let e = sub2(b, a);
@@ -610,7 +610,7 @@ pub(super) fn loops(
                 Seg::Cubic(c) => c[3],
                 Seg::Line(_, b) => *b,
             };
-            if let Some(Seg::Cubic(c)) = lp.get_mut((k + 1) % count) {
+            if let Some(Seg::Cubic(c)) = lp.get_mut(after(k, count)) {
                 c[0] = end;
             }
         }
