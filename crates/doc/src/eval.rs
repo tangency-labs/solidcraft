@@ -6174,6 +6174,9 @@ struct DesignRest {
     body_components: BTreeMap<String, u64>,
     body_offsets: BTreeMap<String, crate::Mat>,
     text_params: Vec<crate::text_params::TextParam>,
+    /// What features read of the active configuration ([`suppressed_placements`]): a row that
+    /// suppresses another placement changes their fingerprints, not the features.
+    suppressed_placements: Vec<u64>,
 }
 
 impl DesignRest {
@@ -6194,6 +6197,7 @@ impl DesignRest {
             body_components: doc.body_components.clone(),
             body_offsets: doc.body_offsets.clone(),
             text_params: doc.text_params.clone(),
+            suppressed_placements: suppressed_placements(doc),
         }
     }
 
@@ -6213,6 +6217,7 @@ impl DesignRest {
             && self.body_components == doc.body_components
             && self.body_offsets == doc.body_offsets
             && self.text_params == doc.text_params
+            && self.suppressed_placements == suppressed_placements(doc)
     }
 }
 
@@ -9787,24 +9792,34 @@ fn hash_object_faces_pinned(
 /// feature reads where every placement stands.
 fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, components: &FeatureComponents) -> u64 {
     let digest = stored_placement_digest(doc, f, st, components);
-    let suppressed = &doc.configs.suppressed_occurrences;
-    if digest == 0 || suppressed.is_empty() {
+    if digest == 0 || doc.configs.suppressed_occurrences.is_empty() {
         return digest;
     }
-    // Only a placement the table still has a column for is suppressed
-    // (`Document::inactive_pattern_occurrences`).
-    let columns = doc.configs.columns.iter().filter_map(|column| match column {
-        crate::config::Column::SuppressOccurrence(id) if suppressed.contains(id) => Some(*id),
-        _ => None,
-    });
-    let mut ids: Vec<u64> = columns.collect();
+    let ids = suppressed_placements(doc);
     if ids.is_empty() {
         return digest;
     }
-    ids.sort_unstable();
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (digest, ids, placements_hash(doc, components)).hash(&mut h);
     h.finish() | 1
+}
+
+/// The placements the active configuration suppresses, sorted: only those the table still has a
+/// column for (`Document::inactive_pattern_occurrences`). [`placement_digest`] reads them, so a
+/// [`Tail`] is resumed after only while they are the same ([`DesignRest`]).
+fn suppressed_placements(doc: &Document) -> Vec<u64> {
+    let suppressed = &doc.configs.suppressed_occurrences;
+    let mut ids: Vec<u64> = doc
+        .configs
+        .columns
+        .iter()
+        .filter_map(|column| match column {
+            crate::config::Column::SuppressOccurrence(id) if suppressed.contains(id) => Some(*id),
+            _ => None,
+        })
+        .collect();
+    ids.sort_unstable();
+    ids
 }
 
 /// [`placement_digest`] of the placements as the design has them, whatever the active
