@@ -95,6 +95,8 @@ pub struct UserState {
 /// Trusted host state, never loaded from a design or supplied by guest code.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AppState {
+    /// Latest window camera snapshot, never saved in the design.
+    pub view_camera: Option<solidcraft_viewport::Camera>,
     /// Listener failures are application state, displayed in Preferences, never design data.
     pub listener_failures: BTreeMap<String, String>,
     /// Diagnostics by package and listener entry. A different entry's success cannot clear them.
@@ -1070,7 +1072,7 @@ fn run_package(
 pub mod check;
 mod events;
 mod export;
-pub use events::{LinkChange, design_changed, design_notifications};
+pub use events::{LinkChange, design_changed, design_notifications, view_notifications};
 pub(crate) use events::{record_changed_link_reads, record_link_change, record_link_reads};
 pub mod folders;
 mod form;

@@ -2822,3 +2822,17 @@ fn panel_icons_collect_svg_paths_and_allow_up_to_package_path_limit() {
         ]
     );
 }
+
+#[test]
+fn view_listeners_require_capability_and_read_effect() {
+    let mut value = manifest();
+    value["capabilities"] = json!(["commands@0.1", "view@0.1"]);
+    value["runtime"]["entries"] = json!([{"name":"refresh","effect":"read"}]);
+    value["runtime"]["listeners"] = json!([{"entry":"refresh","on":["view.changed"]}]);
+    assert!(parse(&value).is_ok());
+    value["capabilities"] = json!(["commands@0.1"]);
+    assert!(parse(&value).is_err());
+    value["capabilities"] = json!(["commands@0.1", "view@0.1"]);
+    value["runtime"]["entries"][0]["effect"] = json!("edit");
+    assert!(parse(&value).is_err());
+}

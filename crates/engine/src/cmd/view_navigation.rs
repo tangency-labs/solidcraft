@@ -1,5 +1,6 @@
 //! Stateless camera commands shared by the view navigators and programmatic callers.
 use cad_geom::det::DetMath;
+use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_geom::prelude::*;
 use solidcraft_viewport::{Camera, StandardView};
@@ -222,6 +223,10 @@ CommandSpec::new("view.normal_to", "Normal to Selection", crate::checked!("view.
         .contract(&NORMAL_TO_CONTRACT)
         .output(output_schema_for::<CameraReply>)
         .params("camera?: Camera (default: current session camera or home view) → camera; Look At the first selected planar face, plane or profile of a finished sketch, centered on the picked point (a profile: its centroid); repeat while aligned to flip the side; preserves scale and projection"),
+CommandSpec::new("view.camera", "View Camera", crate::checked!("view.camera", camera_query))
+    .icon("camera").noundo().doc_only().read_only().contract(&STATUS_ITEMS_CONTRACT)
+    .output(output_schema_for::<crate::schema::view_navigation::ViewCameraResult>)
+    .params("no parameters → camera, eye, target, up, projection; read-only current view"),
 CommandSpec::new("view.front", "Front View", crate::checked!("view.front", front)).icon("camera").noundo().key("Ctrl+1").contract(&STANDARD_VIEW_CONTRACT).output(output_schema_for::<CameraReply>).params(STANDARD_PARAMS),
 CommandSpec::new("view.back", "Back View", crate::checked!("view.back", back)).icon("camera").noundo().key("Ctrl+2").contract(&STANDARD_VIEW_CONTRACT).output(output_schema_for::<CameraReply>).params(STANDARD_PARAMS),
 CommandSpec::new("view.left", "Left View", crate::checked!("view.left", left)).icon("camera").noundo().key("Ctrl+3").contract(&STANDARD_VIEW_CONTRACT).output(output_schema_for::<CameraReply>).params(STANDARD_PARAMS),
@@ -2133,4 +2138,37 @@ fn render_inspector_visibility_is_validated_without_mutation() {
     assert_eq!(session.doc.to_json(), before);
     assert_eq!(session.revision, revision);
     assert!(session.undo.is_empty());
+}
+
+fn camera_query(s: &mut Session, p: &Value) -> Result<Value> {
+    let _: crate::schema::view_navigation::StatusItemsParams = serde_json::from_value(p.clone()).map_err(|e| bad("view.camera", e.to_string()))?;
+    let camera = s.camera.or(s.plugin_state.view_camera).map(Ok).unwrap_or_else(|| crate::view::home_camera(s))?;
+    let vector = |v: Vec3| [v.x, v.y, v.z];
+    Ok(json!(crate::schema::view_navigation::ViewCameraResult {
+        camera,
+        eye: vector(camera.eye()),
+        target: vector(camera.target),
+        up: vector(camera.basis().1),
+        projection: if camera.fov > 0.0 { "perspective" } else { "orthographic" }.into(),
+    }))
+}
+
+#[cfg(test)]
+mod camera_query_tests {
+    use super::*;
+
+    #[test]
+    fn query_follows_front_and_orbit_without_changing_view() {
+        let mut session = Session::default();
+        let front = session.execute("view.front", &json!({})).unwrap();
+        let query = session.execute("view.camera", &json!({})).unwrap();
+        assert_eq!(query["camera"], front["camera"]);
+        assert_eq!(query["projection"], "orthographic");
+        let orbit = session.execute("view.navigate", &json!({"camera":query["camera"], "motion":"orbit", "delta":[20,10]})).unwrap();
+        session.camera = Some(serde_json::from_value(orbit["camera"].clone()).unwrap());
+        let after = session.execute("view.camera", &json!({})).unwrap();
+        assert_eq!(after["camera"], orbit["camera"]);
+        assert_ne!(after["eye"], query["eye"]);
+        assert_eq!(after, session.execute("view.camera", &json!({})).unwrap());
+    }
 }
