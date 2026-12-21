@@ -322,15 +322,18 @@ fn candidates(from: &Session, shown: &ViewEdges) -> Result<Vec<Candidate>> {
     for e in &shown.edges {
         let pick = EdgePick::Index { body: e.body.body.clone(), index: e.edge };
         let edge = from.doc.edge_reference(&from.model, &pick, &e.body.path).map_err(|why| bad(AUTO, why.to_string()))?;
-        let mut stations = vec![0.5];
+        let mut stations = Vec::new();
+        for &interval in &e.intervals {
+            if let Some([start, end]) = from.doc.edge_span_fractions(&from.model, &pick, &e.body.path, interval) {
+                stations.extend([0.5, 0.25, 0.75].map(|f| start + (end - start) * f));
+            }
+        }
         let pieces: Vec<_> = e.visible.iter().flatten().collect();
         if let Ok([a, b]) = from.doc.edge_line(&from.model, &pick, &e.body.path) {
             let line = cad_values::Seg2::Line { a: shown.frame.to_paper(a), b: shown.frame.to_paper(b) };
             for piece in &pieces {
                 stations.extend([0.5, 0.25, 0.75].map(|f| line.closest_param(piece.point_at(f))));
             }
-        } else {
-            stations.extend((1..32).filter(|i| *i != 16).map(|i| f64::from(i) / 32.0));
         }
         let shows_mm = pieces.iter().map(|p| p.length()).sum::<f64>();
         work = work.checked_sub(stations.len().saturating_mul(pieces.len())).ok_or_else(|| bad(AUTO, "too many visible edge pieces"))?;
@@ -349,7 +352,7 @@ fn candidates(from: &Session, shown: &ViewEdges) -> Result<Vec<Candidate>> {
     let mut missing: HashSet<_> = shown.edges.iter().map(|e| &e.body.path).collect();
     for ((e, edge, along, shows_mm), tip) in asks.into_iter().zip(tips) {
         let Some(tip) = tip.point.map(|p| shown.frame.to_paper(p)) else { continue };
-        if e.visible.iter().flatten().any(|seg| seg.distance_to(tip) <= 1e-6) {
+        if e.visible.iter().flatten().any(|seg| seg.distance_to(tip) <= crate::drawing_view::CHORD_MM) {
             missing.remove(&e.body.path);
             out.push(Candidate { path: e.body.path.clone(), edge, tip, shows_mm, along });
         }

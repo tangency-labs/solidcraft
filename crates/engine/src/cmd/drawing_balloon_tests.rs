@@ -1543,11 +1543,12 @@ fn auto_balloon_saved_sheet_keeps_the_same_tips_and_export() {
     assert_eq!(added.len(), 2);
     let tips = |s: &mut Session| added.iter().map(|a| tip(s, a)).collect::<Vec<_>>();
     let before = tips(&mut s);
-    let export = |s: &mut Session| run(s, "drawing.export", json!({"sheet": sheet}));
+    let export = |s: &mut Session| run(s, "drawing.export", json!({"sheet": sheet, "format": "svg"}));
     let rendered = export(&mut s);
+    assert!(rendered["svg"].as_str().is_some_and(|svg| svg.contains("<svg")));
     let mut reopened = crate::drawing_scene::tests::reopened(&mut s, drawing, "placed.solidcraft");
     assert_eq!(before, tips(&mut reopened));
-    assert_eq!(rendered, export(&mut reopened));
+    assert_eq!(rendered["svg"], export(&mut reopened)["svg"]);
     assert_eq!(auto(&mut reopened, view)["added"], json!([]));
 }
 
