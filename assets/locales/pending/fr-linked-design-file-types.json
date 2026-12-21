@@ -1,0 +1,24 @@
+{
+  "fr": {
+    "cmd.drawing_open_file": "Ouvrir un fichier de plan",
+    "cmd.drawing_save_file": "Enregistrer le plan dans un fichier",
+    "drawing.file_saved": "Plan enregistré dans {name}",
+    "home.kind_assembly": "Assemblage",
+    "home.kind_drawing": "Plan",
+    "home.kind_part": "Pièce",
+    "home.new_assembly": "Nouvel assemblage",
+    "home.new_assembly_hint": "Conception liée · un fichier .scasm qui lie des pièces",
+    "home.new_drawing_file": "Nouveau plan",
+    "home.new_drawing_file_hint": "Conception liée · un .scdwg d’une pièce ou d’un assemblage",
+    "home.new_part": "Nouvelle pièce",
+    "home.new_part_hint": "Conception liée · un fichier .scprt",
+    "home.new_unified_hint": "Conception unifiée · millimètres",
+    "home.new_unified_inches_hint": "Conception unifiée · pouces",
+    "new_linked.existing_message": "{drawing} se trouve déjà à côté de {design}. L’ouvrir, ou créer un nouveau plan ?",
+    "new_linked.existing_title": "Son plan existe déjà",
+    "new_linked.open_drawing": "Ouvrir le plan",
+    "ui.new_assembly": "Nouvel assemblage",
+    "ui.new_drawing_file": "Nouveau fichier de plan",
+    "ui.new_part": "Nouvelle pièce"
+  }
+}
