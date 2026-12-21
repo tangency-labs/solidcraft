@@ -380,6 +380,10 @@ impl Sketch {
                 }
             }
         }
+        // A pristine copy (its curves end only at its recorded points) to copy a new instance
+        // from when the original's corner was filleted or chamfered (#34813): the original then
+        // ends at points of its own, and a copy of it would lack the corner the others keep.
+        let template = old.instances.iter().find(|t| slots.iter().any(|(index, _, _)| *index == t.index) && self.pristine_copy(t)).cloned();
         let mut instances = Vec::new();
         let center = center_id.as_ref().and_then(|id| self.resolve_point(id));
         if center_id.is_some() && center.is_none() {
@@ -409,6 +413,11 @@ impl Sketch {
                         *dirs = directions;
                     }
                 }
+                // Ends of its own (a fillet or chamfer at the copy's corner, #34813) move with the
+                // copy's recorded points, so its round or bevel keeps its shape and place.
+                let own = self.instance_own_points(&old, &instance);
+                let before: Vec<_> =
+                    instance.points.iter().filter_map(|(_, id)| self.resolve_point(id)).filter_map(|i| Some((i, self.point(i)?))).collect();
                 for (seed, copy) in &instance.points {
                     let pos =
                         self.resolve_point(seed).and_then(|i| self.point(i)).ok_or_else(|| SketchError::Invalid("missing seed point".into()))?;
@@ -420,7 +429,57 @@ impl Sketch {
                         point.pos = at;
                     }
                 }
+                let moved: Vec<_> = before.iter().filter_map(|(i, from)| Some((*from, self.point(*i)?))).collect();
+                if !own.is_empty()
+                    && let Some(motion) = rigid_motion(&moved)
+                {
+                    for i in own {
+                        if let Some(point) = self.points.get_mut(i) {
+                            point.pos = motion(point.pos);
+                        }
+                    }
+                }
                 instance
+            } else if let Some(t) = template.as_ref().filter(|t| self.seed_trimmed(&entity_ids, t)) {
+                // Copy the pristine copy, placed as the seed's recorded points map at this slot.
+                let back: Vec<_> = t
+                    .points
+                    .iter()
+                    .filter_map(|(seed, copy)| Some((self.point(self.resolve_point(copy)?)?, self.point(self.resolve_point(seed)?)?)))
+                    .collect();
+                let to_seed = rigid_motion(&back).ok_or_else(|| SketchError::Invalid("missing pattern copy".into()))?;
+                let cs: Vec<_> = t.curves.iter().filter_map(|id| self.curve_index(id)).collect();
+                let ps: Vec<_> = t.points.iter().filter_map(|(_, id)| self.resolve_point(id)).collect();
+                let (made, map) = copy_through(self, &cs, &ps, &|p| transform(to_seed(p)))?;
+                let seed_of = |q: usize| {
+                    let id = self.points.get(q).map(|p| p.id.as_str())?;
+                    t.points.iter().find(|(_, copy)| copy == id).and_then(|(seed, _)| self.resolve_point(seed))
+                };
+                let map: Vec<(usize, usize)> = map.iter().filter_map(|(q, n)| Some((seed_of(*q)?, *n))).collect();
+                let radii: Vec<(usize, usize)> = t
+                    .constraints
+                    .iter()
+                    .filter_map(|cid| self.constraints.iter().find(|c| c.id == *cid))
+                    .filter_map(|c| match c.kind {
+                        ConstraintKind::PatternRadius { a, b } => cs.iter().position(|x| *x == b).and_then(|k| made.get(k)).map(|m| (a, *m)),
+                        _ => None,
+                    })
+                    .collect();
+                let mut cons = Vec::new();
+                for (p, q) in &map {
+                    cons.push(
+                        self.add_constraint(ConstraintKind::PatternPoint { p: *p, q: *q, center, angle, offset: base_offset, directions }, None)?,
+                    );
+                }
+                for (a, b) in radii {
+                    cons.push(self.add_constraint(ConstraintKind::PatternRadius { a, b }, None)?);
+                }
+                PatternInstance {
+                    index,
+                    curves: made.iter().filter_map(|i| self.curves.get(*i).map(|c| c.id.clone())).collect(),
+                    points: map.iter().filter_map(|(p, q)| Some((self.points.get(*p)?.id.clone(), self.points.get(*q)?.id.clone()))).collect(),
+                    constraints: cons,
+                }
             } else {
                 let mut cs: Vec<_> = entity_ids.iter().filter_map(|id| self.curve_index(id)).collect();
                 let spline_ids: std::collections::BTreeSet<String> = cs
@@ -521,6 +580,74 @@ impl Sketch {
             self.prune_patterns();
         }
     }
+    /// Whether copy `t` ends only at its recorded points, as the pattern made it, with no spline
+    /// whose helpers it would have to remap.
+    fn pristine_copy(&self, t: &PatternInstance) -> bool {
+        let recorded: std::collections::HashSet<usize> = t.points.iter().filter_map(|(_, id)| self.resolve_point(id)).collect();
+        !t.curves.is_empty()
+            && t.curves.iter().all(|id| {
+                self.curve_index(id).and_then(|i| self.curves.get(i)).is_some_and(|c| {
+                    !matches!(c.kind, CurveKind::Spline { .. })
+                        && c.spline_guide_owner().is_none()
+                        && c.kind.point_ids().iter().all(|p| recorded.contains(p))
+                })
+            })
+    }
+
+    /// Whether a seed curve of `entities` ends at a point copy `t` does not record: a fillet or
+    /// chamfer at the original's corner trimmed it (#34813).
+    fn seed_trimmed(&self, entities: &[String], t: &PatternInstance) -> bool {
+        let recorded: std::collections::HashSet<usize> = t.points.iter().filter_map(|(seed, _)| self.resolve_point(seed)).collect();
+        entities
+            .iter()
+            .filter_map(|id| self.curve_index(id))
+            .filter_map(|i| self.curves.get(i))
+            .any(|c| c.kind.point_ids().iter().any(|p| !recorded.contains(p)))
+    }
+
+    /// The points copy `instance` of pattern `old` has of its own: its curves' ends that are not
+    /// recorded copies of seed points (a fillet or chamfer at its corner, #34813), and the other
+    /// points of the round or bevel joined to them. Points the seeds or other copies use are not.
+    fn instance_own_points(&self, old: &SketchPattern, instance: &PatternInstance) -> Vec<usize> {
+        let mine: std::collections::HashSet<usize> = instance.curves.iter().filter_map(|id| self.curve_index(id)).collect();
+        let patterned: std::collections::HashSet<usize> = old
+            .entities
+            .iter()
+            .chain(old.instances.iter().flat_map(|i| &i.curves))
+            .chain(self.patterns.iter().flat_map(|p| p.entities.iter().chain(p.instances.iter().flat_map(|i| &i.curves))))
+            .filter_map(|id| self.curve_index(id))
+            .collect();
+        let recorded: std::collections::HashSet<usize> = instance.points.iter().filter_map(|(_, id)| self.resolve_point(id)).collect();
+        let elsewhere: std::collections::HashSet<usize> = patterned
+            .iter()
+            .filter(|i| !mine.contains(i))
+            .filter_map(|i| self.curves.get(*i))
+            .flat_map(|c| c.kind.point_ids())
+            .chain(old.entities.iter().filter_map(|id| self.resolve_point(id)))
+            .collect();
+        let free = |p: &usize| !recorded.contains(p) && !elsewhere.contains(p);
+        let mut own: Vec<usize> = Vec::new();
+        for p in mine.iter().filter_map(|i| self.curves.get(*i)).flat_map(|c| c.kind.point_ids()).filter(free) {
+            if !own.contains(&p) {
+                own.push(p);
+            }
+        }
+        let joined: Vec<usize> = self
+            .curves
+            .iter()
+            .enumerate()
+            .filter(|(i, c)| !patterned.contains(i) && c.kind.point_ids().iter().any(|p| own.contains(p)))
+            .flat_map(|(_, c)| c.kind.point_ids())
+            .filter(free)
+            .collect();
+        for p in joined {
+            if !own.contains(&p) {
+                own.push(p);
+            }
+        }
+        own
+    }
+
     /// Point `old` of a pattern (an original's point, a copy's point or a circular centre) is
     /// now named `new`, as a fillet or chamfer renames the corner it keeps as a virtual sharp
     /// corner. The point and its pattern relations are unchanged, so the pattern keeps it under
@@ -885,6 +1012,23 @@ fn copy_through(sk: &mut Sketch, cs: &[usize], ps: &[usize], f: &dyn Fn(Vec2) ->
         made.push(sk.curves.len() - 1);
     }
     Ok((made, map))
+}
+
+/// The rigid motion (a turn and a shift) taking each pair's first point to its second, read
+/// from the first pair and the first pair whose start lies apart from it; a shift alone when
+/// every start coincides. None without a pair.
+fn rigid_motion(pairs: &[(Vec2, Vec2)]) -> Option<impl Fn(Vec2) -> Vec2> {
+    let (from, to) = *pairs.first()?;
+    let turn = pairs
+        .iter()
+        .find(|(f, _)| f.dist(from) > 1e-9)
+        .map(|(f, t)| {
+            let (df, dt) = (*f - from, *t - to);
+            dt.y.det_atan2(dt.x) - df.y.det_atan2(df.x)
+        })
+        .unwrap_or(0.0);
+    let spin = rotate(from, turn);
+    Some(move |p: Vec2| spin(p) + (to - from))
 }
 
 fn rotate(c: Vec2, ang: f64) -> impl Fn(Vec2) -> Vec2 {
