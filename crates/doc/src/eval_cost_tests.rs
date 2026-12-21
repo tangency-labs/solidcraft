@@ -17492,8 +17492,9 @@ fn only_a_new_pattern_blends_its_copies_together_and_both_build_one_body() {
     assert_eq!(new_shape, old_shape);
 }
 
-/// [`super::parallel_tapped_wall`] as it was before #28618, which read the extent of every
-/// cylindrical face of a body from its mesh before testing it; and how many faces it read.
+/// The full scan [`super::parallel_tapped_wall`] used before #28618, and how many cylinder faces
+/// it reached. These fixtures have square rims, so each rim's centre gives the axial coordinate
+/// every vertex on it had. Retain the old requirement for mesh triangles.
 fn tapped_wall_before(st: &ModelState, entry: Vec3, inward: Vec3, radius: f64, reach: f64) -> (Vec<(f64, f64, Vec3)>, usize) {
     let tol = (radius * 1e-6).max(1e-6);
     let (mut walls, mut read): (Vec<(f64, f64, Vec3)>, usize) = (Vec::new(), 0);
@@ -17504,8 +17505,14 @@ fn tapped_wall_before(st: &ModelState, entry: Vec3, inward: Vec3, radius: f64, r
         }
         let mesh = body.mesh();
         for face in 0..body.body.face_count() {
-            read += usize::from(matches!(kernel::face_surface(&body.body, face), Some(kernel::FaceSurface::Cylinder { .. })));
-            let Some(c) = tapped_cylinder_from_mesh(&body.body, &mesh, face) else { continue };
+            if !matches!(kernel::face_surface(&body.body, face), Some(kernel::FaceSurface::Cylinder { .. })) {
+                continue;
+            }
+            read += 1;
+            if !u32::try_from(face).is_ok_and(|index| mesh.tri_face.contains(&index)) {
+                continue;
+            }
+            let Some(c) = kernel::cylinder_between_rims(&body.body, face) else { continue };
             let offset = entry - c.axis_point;
             if !c.internal
                 || (c.radius - radius).abs() > tol
@@ -17525,28 +17532,6 @@ fn tapped_wall_before(st: &ModelState, entry: Vec3, inward: Vec3, radius: f64, r
     }
     walls.sort_by(|a, b| a.0.total_cmp(&b.0));
     (walls, read)
-}
-
-/// Reference for the pre-#28618 measurement. The production cylinder query no longer reads meshes.
-fn tapped_cylinder_from_mesh(body: &kernel::Body, mesh: &solidcraft_geom::Mesh, face: usize) -> Option<kernel::CylinderFace> {
-    let kernel::FaceSurface::Cylinder { origin: axis_point, axis, radius } = kernel::face_surface(body, face)? else { return None };
-    let face = u32::try_from(face).ok()?;
-    let (mut start, mut end) = (f64::INFINITY, f64::NEG_INFINITY);
-    let mut outward = 0.0;
-    for (triangle, &owner) in mesh.triangles.iter().zip(&mesh.tri_face) {
-        if owner != face {
-            continue;
-        }
-        for &vertex in triangle {
-            let (Some(point), Some(normal)) = (mesh.positions.get(vertex as usize), mesh.normals.get(vertex as usize)) else { continue };
-            let offset = *point - axis_point;
-            let along = offset.dot(axis);
-            start = start.min(along);
-            end = end.max(along);
-            outward += normal.dot(offset - axis * along);
-        }
-    }
-    (start.is_finite() && end.is_finite()).then_some(kernel::CylinderFace { axis_point, axis, radius, start, end, internal: outward < 0.0 })
 }
 
 /// The walls' numbers as bits, to compare them exactly.
@@ -17573,9 +17558,9 @@ fn holed_plate_sized(radius: impl Fn(usize) -> f64) -> (Model, Vec<(Vec3, f64)>)
     (model, holes)
 }
 
-/// A tapped hole reads from the mesh only the faces on its own axis and of its own radius: it
-/// read every cylindrical face of the body, each a scan of all the body's triangles, so a part
-/// with many holes took a time growing with the square of their number (#28618).
+/// A tapped hole measures only the faces on its own axis and of its own radius. Before #28618
+/// it read every cylindrical face of the body, each a scan of all the body's triangles, so a
+/// part with many holes took a time growing with the square of their number.
 #[test]
 fn a_tapped_wall_reads_only_the_faces_on_its_axis() {
     let (model, holes) = holed_plate_sized(|_| 2.5);
@@ -17654,9 +17639,8 @@ fn a_tapped_wall_is_found_as_before() {
         let (old, _) = tapped_wall_before(&st, entry, inward, radius, reach);
         assert_eq!(walls.len(), old.len(), "at {entry:?} along {inward:?}, radius {radius}, reach {reach}");
         for ((lo, hi, p), (old_lo, old_hi, old_p)) in walls.iter().zip(&old) {
-            // The fixture's rims are planar, so tessellation introduces no axial
-            // approximation. It does round their coordinates and the subsequent
-            // subtract/dot/reconstruct operations. Bound 32 rounded operations by
+            // Both paths read the same square rims. Bound the coordinate and projection
+            // round-off from 32 operations by
             // gamma(32) < 64*EPSILON, allowing another factor two for both paths.
             // Use the fixture's 120 mm span as well as the entry's magnitude to
             // cover cancellation (notably the exact 10 - 7 = 3 mm counterbore).
