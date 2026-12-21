@@ -708,20 +708,56 @@ fn a_blend_opposite_a_rounded_jog_meets_both_rims_straight_across_clear_of_it() 
         Vec3::new(40.88, 13.12, 14.0),
         Vec3::new(70.0, 14.0, 14.0),
     ];
-    let (made, _) = blend_between(&low, &[Vec3::new(50.0, 0.0, 10.0)], &step, &picks, [Continuity::G1; 2], [0.0; 2], None, None, 41, false).unwrap();
-    let (surf, [[u0, u1], [v0, v1]]) = the_face(&made).unwrap();
+    let (made, gap) =
+        blend_between(&low, &[Vec3::new(50.0, 0.0, 10.0)], &step, &picks, [Continuity::G1; 2], [0.0; 2], None, None, 41, false).unwrap();
+    let (worst, (clear, at)) = leans_along_x(&made, 40.0);
+    assert!(clear < 0.05, "clear of the jog a cross-section leans {clear} along x at x = {at}");
+    assert!(worst <= 6.5, "the cross-sections lean up to {worst} along x");
+    assert!(gap <= BLEND_FIT, "the boundary lies {gap} off its edges");
+}
+
+/// How far the blend's cross-sections (its face's lines across, from boundary to boundary) lean
+/// along x: the worst, and the worst of those 25 or more clear of `x` at both ends, with where it
+/// starts.
+fn leans_along_x(made: &Body, x: f64) -> (f64, (f64, f64)) {
+    let (surf, [[u0, u1], [v0, v1]]) = the_face(made).unwrap();
     let (mut worst, mut clear) = (0.0f64, (0.0f64, 0.0));
     for k in 0..=400 {
         let u = u0 + (u1 - u0) * f64::from(k) / 400.0;
         let (pa, pb) = (surf.point([u, v0]).unwrap(), surf.point([u, v1]).unwrap());
         let drift = (pb.x - pa.x).abs();
         worst = worst.max(drift);
-        if (pa.x - 40.0).abs() >= 25.0 && (pb.x - 40.0).abs() >= 25.0 && drift > clear.0 {
+        if (pa.x - x).abs() >= 25.0 && (pb.x - x).abs() >= 25.0 && drift > clear.0 {
             clear = (drift, pa.x);
         }
     }
-    assert!(clear.0 < 0.05, "clear of the jog a cross-section leans {} along x at x = {}", clear.0, clear.1);
+    (worst, clear)
+}
+
+#[test]
+fn a_blend_opposite_a_rounded_climb_meets_both_rims_straight_across_clear_of_it() {
+    // A box's top front rim, straight from (0, 0, 10) to (100, 0, 10), blended to the front rim of
+    // a block 6 out whose top climbs from z 14 to 24 at x = 40, both corners of the climb rounded
+    // (radius 4), leaving 2 of wall between them. 25 clear of the climb each cross-section meets
+    // both rims straight across, and the boundary lies on them.
+    let low = box_solid(Vec3::new(0.0, -20.0, 0.0), Vec3::new(100.0, 0.0, 10.0)).unwrap();
+    let block = box_solid(Vec3::new(0.0, 6.0, 0.0), Vec3::new(100.0, 26.0, 24.0)).unwrap();
+    let notch = box_solid(Vec3::new(-1.0, 5.0, 14.0), Vec3::new(40.0, 27.0, 25.0)).unwrap();
+    let block = crate::boolean(&block, &notch, crate::BoolOp::Cut).unwrap().unwrap();
+    let step = crate::fillet(&block, &[Vec3::new(40.0, 16.0, 14.0), Vec3::new(40.0, 16.0, 24.0)], 4.0).unwrap();
+    let picks = [
+        Vec3::new(20.0, 6.0, 14.0),
+        Vec3::new(37.17, 6.0, 15.17),
+        Vec3::new(40.0, 6.0, 19.0),
+        Vec3::new(42.83, 6.0, 22.83),
+        Vec3::new(70.0, 6.0, 24.0),
+    ];
+    let (made, gap) =
+        blend_between(&low, &[Vec3::new(50.0, 0.0, 10.0)], &step, &picks, [Continuity::G1; 2], [0.0; 2], None, None, 41, false).unwrap();
+    let (worst, (clear, at)) = leans_along_x(&made, 40.0);
+    assert!(clear < 0.05, "clear of the climb a cross-section leans {clear} along x at x = {at}");
     assert!(worst <= 6.5, "the cross-sections lean up to {worst} along x");
+    assert!(gap <= BLEND_FIT, "the boundary lies {gap} off its edges");
 }
 
 #[test]
