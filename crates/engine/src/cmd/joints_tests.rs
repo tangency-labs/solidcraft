@@ -2830,6 +2830,50 @@ fn a_tilt_and_a_links_offset_are_read_back_as_they_were_typed() {
     assert_eq!(r["joints"][0]["links"][0]["offset"], json!(30.0), "{r}");
 }
 
+/// `joint.list` gives a joint's fixed turn beside its value, so a part standing at 30 degrees with
+/// its value at 0 is explained (#32128). The arm, 40 x 10 in the hinge's plane, is centred on the
+/// hinge at z 2.5: turned by t, its lowest point is 20 sin t + 5 cos t below that.
+#[test]
+fn a_joints_fixed_angle_is_listed_beside_its_value() {
+    let hinge = |turn: Value| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"width": 40, "length": 80, "height": 5, "corner": [0, 0, 0], "name": "B", "body_name": "B"}));
+        run(&mut s, "solid.box", json!({"width": 40, "length": 10, "height": 10, "corner": [80, -10, 0], "name": "A", "body_name": "A"}));
+        run(&mut s, "component.create", json!({"name": "CB", "parent": "root", "grounded": true}));
+        run(&mut s, "component.create", json!({"name": "CA", "parent": "root", "grounded": false}));
+        run(&mut s, "component.move_bodies", json!({"bodies": ["B"], "component": "CB"}));
+        run(&mut s, "component.move_bodies", json!({"bodies": ["A"], "component": "CA"}));
+        let mut p = json!({"type": "revolute", "name": "Hinge",
+            "a": {"occurrence": "CB", "face": [80, 20, 2.5]}, "b": {"occurrence": "CA", "face": [80, 10, 5]}});
+        for (k, v) in turn.as_object().unwrap() {
+            p[k.as_str()] = v.clone();
+        }
+        run(&mut s, "joint.create", p);
+        s
+    };
+    // The fixed angle and the value the list gives, and how far the arm is turned.
+    let check = |s: &mut Session, angle: f64, value: f64| {
+        let list = run(s, "joint.list", json!({}));
+        assert_eq!(list["joints"][0]["angle"], json!(angle), "{list}");
+        assert_eq!(list["joints"][0]["values"][0]["value"], json!(value), "{list}");
+        let inspected = run(s, "joint.inspect", json!({"joint": "Hinge"}));
+        assert_eq!(inspected["joints"][0]["angle"], list["joints"][0]["angle"], "{inspected}");
+        let m = run(s, "inspect.measure", json!({}));
+        let arm = m["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "A").unwrap();
+        let low = arm["bbox"]["min"][2].as_f64().unwrap();
+        let (sn, c) = (angle + value).to_radians().det_sin_cos();
+        assert!((low - (2.5 - 20.0 * sn - 5.0 * c)).abs() < 1e-6, "angle {angle}, value {value}: lowest at {low}");
+    };
+    let mut s = hinge(json!({"angle": 30}));
+    check(&mut s, 30.0, 0.0);
+    // Driving to the value it has moves nothing; a value turns the arm on from the angle.
+    run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 0}));
+    check(&mut s, 30.0, 0.0);
+    run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 30}));
+    check(&mut s, 30.0, 30.0);
+    check(&mut hinge(json!({"values": [30], "angle": 0})), 0.0, 30.0);
+}
+
 /// A link that turns the rocker 100 times as far as its dial: a small turn of the dial is a full
 /// turn of the rocker, which it can't make.
 #[test]
