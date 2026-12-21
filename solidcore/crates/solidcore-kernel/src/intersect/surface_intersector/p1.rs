@@ -773,6 +773,8 @@ pub struct SurfaceIntersector<'s> {
     /// `ComputeSingularityPoint` that `ComputePointValues` calls is that class's
     /// override, not the basic `SM_ERR` one.
     pub(crate) advanced: bool,
+    /// Cached interior `C0` knot lines for both surfaces and the domains they were built for.
+    pub(crate) knot_lines: Option<([Extent2d; 2], [KnotLines; 2])>,
 }
 
 fn bad_id() -> SolidError {
@@ -992,6 +994,7 @@ impl<'s> SurfaceIntersector<'s> {
             through_points: Vec::new(),
             deferred_touching: Vec::new(),
             advanced: false,
+            knot_lines: None,
         })
     }
 
