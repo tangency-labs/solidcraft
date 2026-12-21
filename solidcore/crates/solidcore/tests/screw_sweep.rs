@@ -2066,3 +2066,54 @@ fn issue_30105_a_flank_on_a_tilted_rod_moves_as_on_a_z_rod() {
     // moved into the material by 0.05, the flank takes about 0.05 times its area
     assert!(after < before - 0.5 * 0.05 * area, "{before} -> {after}");
 }
+
+/// An oblique circle keeps main's seam and circular-wall exemption. Half-turn
+/// pieces provide the same cut with the original seam and never reach the long
+/// screw-wall refusal; joining those pieces must preserve the solid and volume.
+#[test]
+fn an_oblique_circle_screw_cut_keeps_the_circular_wall_exemption() {
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::primitive::api_primitives::create_cylinder;
+
+    let mut k = Kernel::default();
+    let frame = Axis2Placement::new(
+        Point3::new(10.0, 0.0, 0.0),
+        Vec3::X,
+        Vec3::new(0.0, 1.0, 1.0),
+    );
+    let circle = Curve::from(
+        BSplineCurve::create_circle_segment(
+            3,
+            &frame,
+            0.5,
+            0.0,
+            360.0,
+            NurbCircleParam::Quadratic,
+        )
+        .unwrap(),
+    );
+    let mut volumes = Vec::new();
+    for layout in [Walls::Pieces, Walls::Joined] {
+        let coil = screw_sweep_with(
+            &mut k,
+            std::slice::from_ref(&circle),
+            O,
+            Z,
+            4.0,
+            0.75,
+            None,
+            1e-4,
+            layout,
+        )
+        .unwrap();
+        let cutter =
+            create_cylinder(&mut k, Point3::new(0.0, 0.0, -3.0), 10.0, 10.0).unwrap();
+        let mut cut = boolean_difference(&mut k, coil, cutter).unwrap();
+        let checked = check_brep(&mut k, &mut cut, CheckLevel::Level0).unwrap();
+        assert!(checked.is_valid(), "{:?}", checked.lines());
+        assert!(p2::is_manifold_solid(&cut).unwrap());
+        volumes.push(union_volume(&k, &mut cut).abs());
+    }
+    assert!(volumes[0] > 0.0);
+    assert!((volumes[1] - volumes[0]).abs() <= 1e-3 * volumes[0]);
+}

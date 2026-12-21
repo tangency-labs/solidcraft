@@ -28,7 +28,7 @@
 //! **The rule.** Where the sector gives a coincidence that `faces_coincide` lets through, and
 //! one of the two faces is a screw-swept wall (a B-spline net keeping its screw definition) of a
 //! freeform section (read from its control points: a line, every control point on the chord,
-//! or an arc of one circle in a plane through the screw axis, a rational quadratic whose
+//! or an arc of one circle in a plane not square to the screw axis, a rational quadratic whose
 //! spans are circular, never reaches the
 //! rule: brep-bench's bars screwed through a rod; any other curve does, whatever its weights)
 //! while the other lies on a plane or a quadric (a cone, cylinder, sphere or torus), the angle the wall's definition spans (its
@@ -99,7 +99,7 @@ pub fn refuse_coincident_screw_wall(
         // freeform section stored with weights still reaches the rule
         let tol = b.tolerance().max(partner_b.tolerance());
         if section_is_straight_or_circular(sweep.profile(), tol)?
-            && section_is_meridional_or_straight(
+            && section_is_nontransverse_or_straight(
                 sweep.profile(),
                 motion.origin(),
                 motion.axis(),
@@ -169,13 +169,11 @@ pub fn refuse_coincident_screw_wall(
     Ok(())
 }
 
-/// Circular flanks tested by the radial-sector rule lie in a plane through the
-/// screw axis. A transverse disc is circular too, but its wall touches a groove
-/// along a helix at a radial extremum: circularity alone does not certify that
-/// sector. Straight profiles remain exempt in any plane.
-fn section_is_meridional_or_straight(
+/// Straight sections and circles in every plane except one exactly square to
+/// the screw axis retain the main circular-section exemption.
+fn section_is_nontransverse_or_straight(
     profile: &BSplineCurve,
-    origin: Point3,
+    _origin: Point3,
     axis: Vec3,
     tol: f64,
 ) -> Result<bool> {
@@ -194,23 +192,12 @@ fn section_is_meridional_or_straight(
             return Ok(true);
         }
     }
-    // Pick a radial direction from the control polygon, then prove that all
-    // its points lie in the plane spanned by it and the screw axis. Positive
-    // weights (checked by the caller) keep the curve in that plane's band.
-    let radial = points
-        .iter()
-        .map(|&p| {
-            let d = p - origin;
-            d - axis * d.dot(axis)
-        })
-        .max_by(|a, b| a.length().total_cmp(&b.length()));
-    let Some(radial) = radial.filter(|r| r.length() > tol) else {
-        return Ok(true);
-    };
-    let normal = axis.cross(radial) * (1.0 / radial.length());
-    Ok(points
-        .iter()
-        .all(|&p| (p - origin).dot(normal).abs() <= tol))
+    let normal = points
+        .get(1)
+        .zip(points.get(2))
+        .map(|(&b, &c)| (b - first).cross(c - first))
+        .unwrap_or_default();
+    Ok(!crate::surface::procedural_sweep::section_plane_is_square_to_axis(normal, axis))
 }
 
 /// Whether the screw section `profile` is a line or an arc of one circle, read from its control
@@ -367,7 +354,7 @@ fn lies_on(k: &Kernel, wall: &Surface, partner: &Surface, tolerance: f64) -> Res
 
 #[cfg(test)]
 mod tests {
-    use super::{section_is_meridional_or_straight, section_is_straight_or_circular};
+    use super::{section_is_nontransverse_or_straight, section_is_straight_or_circular};
     use crate::geom::axis2_placement::Axis2Placement;
     use crate::math::{Point3, Vec3};
     use crate::nurbs::b_spline_curve::{BSplineCurve, NurbCircleParam};
@@ -453,11 +440,21 @@ mod tests {
         .unwrap();
         assert!(section_is_straight_or_circular(&disc, 1e-6).unwrap());
         assert!(
-            !section_is_meridional_or_straight(&disc, Point3::default(), Vec3::Z, 1e-6).unwrap()
+            !section_is_nontransverse_or_straight(&disc, Point3::default(), Vec3::Z, 1e-6).unwrap()
         );
         assert!(
-            section_is_meridional_or_straight(&disc, Point3::default(), Vec3::X, 1e-6).unwrap()
+            section_is_nontransverse_or_straight(&disc, Point3::default(), Vec3::X, 1e-6).unwrap()
         );
+        // Oblique and offset axis-parallel planes keep main's exemption too.
+        for axis in [Vec3::new(0.0, 1.0, 1.0), Vec3::X] {
+            assert!(section_is_nontransverse_or_straight(
+                &disc,
+                Point3::new(0.0, 0.0, 3.0),
+                axis,
+                1e-6,
+            )
+            .unwrap());
+        }
     }
 
     /// Circles and arcs as the kernel makes them pass; an ellipse's quarter, a conic but no

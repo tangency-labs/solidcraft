@@ -2080,7 +2080,7 @@ fn section_seam(k: &Kernel, profile: &[Curve], m: &Screw) -> Result<Vec<Curve>> 
         return Ok(section);
     }
     // Exact parallelism only: no new angular tolerance or change of plane.
-    if normal.cross(m.k).length() > 0.0 {
+    if !crate::surface::procedural_sweep::section_plane_is_square_to_axis(n, m.k) {
         return Ok(section);
     }
     let offset = centre - m.o;
