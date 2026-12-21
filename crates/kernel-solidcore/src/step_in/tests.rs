@@ -7471,6 +7471,22 @@ fn a_parts_material_reaches_a_solid_it_maps() {
            #65=AXIS2_PLACEMENT_3D('',#66,$,$);\n#66=CARTESIAN_POINT('',(0.,0.,0.));\n"
         + &material_property(700, "#50", "Steel", "7850.");
     assert_eq!(cube_with(&mapped), vec![(101, file("Steel", 7.85))]);
+    // The link can be a later record of a complex entity. The index must still
+    // schedule the material reader even if no simple link exists.
+    let complex = mapped
+        .lines()
+        .map(|line| {
+            if line.contains("=PROPERTY_DEFINITION_REPRESENTATION(") {
+                line.replace("=PROPERTY_DEFINITION_REPRESENTATION(", "=(REPRESENTATION_ITEM('')PROPERTY_DEFINITION_REPRESENTATION(")
+                    .replace(");", "));")
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_ne!(mapped.trim(), complex);
+    assert_eq!(cube_with(&complex), vec![(101, file("Steel", 7.85))]);
 }
 
 /// Two parts whose shapes are the one representation of the cube, each with a material of its own
@@ -13138,37 +13154,4 @@ fn benchmark_structure_read() {
     }
     solidcraft_profile::set_enabled(false);
     println!("STEP_BENCH structure_read entities={entities} best_structure_less_parse_ms={best:.1}");
-}
-
-/// Run explicitly with a pinned worker alongside this test binary on a compatible CPU.
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-#[test]
-#[ignore = "requires a local CPU-specific worker and a matching build-time pin"]
-fn step_worker_restores_a_checked_assembly_and_its_cached_copy() {
-    let mut text = two_instance_assembly();
-    text.push_str(&" ".repeat(64 * 1024));
-    let storage = Arc::new(MemoryStore::default());
-    let comparison = step_import(&text).unwrap();
-    let (_, key) = with_import_store(storage.clone(), || store::find(&pinned_text(&text), None, true)).unwrap();
-    let from_worker = worker::read(&text, storage.as_ref(), &key).expect("the pinned helper must run");
-    let cached = store::load(storage.as_ref(), &key).unwrap();
-    assert_eq!(import_fingerprint(&comparison), import_fingerprint(&settled(from_worker).unwrap()));
-    assert_eq!(import_fingerprint(&comparison), import_fingerprint(&settled(cached).unwrap()));
-
-    // Also exercise the public entry point. A persisted hit must skip worker dispatch.
-    let storage = Arc::new(MemoryStore::default());
-    let open = || {
-        forget_recent_step_imports();
-        let mark = solidcraft_profile::mark();
-        let imp = with_import_store(storage.clone(), || step_import_shared(&text)).unwrap();
-        let worker_calls = mark.report().rows.iter().filter(|row| row.name == "step.worker").count();
-        assert_eq!(import_fingerprint(&comparison), import_fingerprint(&imp));
-        worker_calls
-    };
-    solidcraft_profile::set_enabled(true);
-    let first = open();
-    let next = open();
-    solidcraft_profile::set_enabled(false);
-    assert_eq!((first, next), (1, 0));
-    assert_eq!(storage.hits.load(std::sync::atomic::Ordering::SeqCst), 1);
 }

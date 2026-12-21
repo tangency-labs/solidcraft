@@ -14,8 +14,6 @@ mod pmi;
 pub mod records;
 mod store;
 mod tessellated;
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-mod worker;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -538,8 +536,11 @@ impl Reader {
     }
 
     /// Indexes what the read needs from the file's entities, in id order, and counts its solid
-    /// items for progress.
-    fn index(&mut self) {
+    /// items for progress. Return the product definitions in id order and whether any
+    /// record can link material or validation data to a representation.
+    fn index(&mut self) -> (Vec<u64>, bool) {
+        let mut products = Vec::new();
+        let mut has_property_link = false;
         let ex = self.ex.clone();
         let ex = &*ex;
         let mut pds: HashMap<u64, u64> = HashMap::new(); // PDS → definition
@@ -558,6 +559,10 @@ impl Reader {
         let mut solid_items = 0;
         // The entity map is ordered by id: one walk visits each entity once, in id order.
         for (&id, e) in &ex.entities {
+            // Both property readers look through all records of a complex instance.
+            if !has_property_link && e.is_complex() && e.has("PROPERTY_DEFINITION_REPRESENTATION") {
+                has_property_link = true;
+            }
             if solidcore_step::topology::is_solid_item(e.name()) || tessellated::is_item(e) {
                 solid_items += 1;
             }
@@ -571,6 +576,7 @@ impl Reader {
             let p = e.params();
             let rf = |i: usize| p.get(i).and_then(Param::as_ref_id);
             match e.name() {
+                "PRODUCT_DEFINITION" => products.push(id),
                 "PRODUCT_DEFINITION_SHAPE" | "SHAPE_ASPECT" | "PROPERTY_DEFINITION" => {
                     if let Some(d) = rf(2) {
                         pds.insert(id, d);
@@ -584,6 +590,7 @@ impl Reader {
                     }
                 }
                 "PROPERTY_DEFINITION_REPRESENTATION" => {
+                    has_property_link = true;
                     if let (Some(property), Some(representation)) = (rf(0), rf(1)) {
                         property_reps.insert(property, representation);
                     }
@@ -777,6 +784,7 @@ impl Reader {
                 self.once = once;
             }
         }
+        (products, has_property_link)
     }
 
     /// First colour reachable from a style list (bounded search).
@@ -2195,25 +2203,6 @@ fn step_import_selection_with_workers(text: &str, workers: usize, body_index: Op
         remember(key, heal, &imp, text.len() <= KEEP_SMALL_BYTES);
         return Ok(imp);
     }
-    // Only a cold, whole, default native read may use an optional helper. Keep nested
-    // worker budgets, selected bodies, the incremental API and other rigor settings local.
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-    if body_index.is_none()
-        && heal
-        && workers == parallel::workers()
-        && crate::rigor::rigor() == crate::rigor::Rigor::Certified
-        && let Some((store, stored_key)) = &stored
-    {
-        let imported = worker::read(text, store.as_ref(), stored_key);
-        if crate::watch::cancelled() {
-            return Err(crate::watch::cancelled_error("STEP import"));
-        }
-        if let Some(imp) = imported {
-            let imp = with_file_time_stamp(Arc::new(imp), text);
-            remember(key, heal, &imp, text.len() <= KEEP_SMALL_BYTES);
-            return Ok(imp);
-        }
-    }
     LiveReading::with_selection_mode(text, workers.max(1), cfg!(target_arch = "wasm32"), body_index, Some(key), stored)?.finish_shared()
 }
 
@@ -2481,19 +2470,18 @@ impl LiveReading {
         };
         let mut rd = Reader::new(ex.clone(), workers);
         rd.watch = watch.clone();
-        solidcraft_profile::scope("import", "step.index", || rd.index());
-        // The figures the file states for its parts are about whole parts: a read of one body
-        // occurrence does not check them.
-        if body_index.is_none() {
-            rd.stated = solidcore_step::validation::read(&ex);
+        let (mut roots, has_property_link) = solidcraft_profile::scope("import", "step.index", || rd.index());
+        if has_property_link {
+            // Stated figures refer to whole parts. A read of one occurrence does not check them.
+            if body_index.is_none() {
+                rd.stated = solidcore_step::validation::read(&ex);
+            }
+            rd.read_materials();
         }
-        rd.read_materials();
         // Roots: product definitions that are nobody's component.
         let child_pds: HashSet<u64> =
             rd.children.values().flatten().filter_map(|n| ex.get(*n).and_then(|e| e.params().get(4)).and_then(Param::as_ref_id)).collect();
-        let mut roots: Vec<u64> =
-            ex.entities.iter().filter(|(id, e)| e.name() == "PRODUCT_DEFINITION" && !child_pds.contains(id)).map(|(id, _)| *id).collect();
-        roots.sort();
+        roots.retain(|id| !child_pds.contains(id));
         let templates = rd.mapped_template_products(&roots);
         let identity = IDENTITY;
         let mut tree = Vec::new();

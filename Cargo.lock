@@ -7252,6 +7252,7 @@ dependencies = [
  "gethostname",
  "gltf",
  "log",
+ "memchr",
  "pdf-writer",
  "pgp",
  "png",
