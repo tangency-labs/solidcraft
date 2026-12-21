@@ -212,6 +212,11 @@ pub fn helix_phases(
     spacing: f64,
     turns: f64,
 ) -> Option<[f64; 3]> {
+    // These two can be infinite and still give finite phases, so the check on the phase below
+    // would miss them.
+    if !spacing.is_finite() || !radial.iter().all(|v| v.is_finite()) {
+        return None;
+    }
     let tangent = cross(axis, radial);
     let mut near = 0.0;
     let mut phases = [0.0; 3];
@@ -462,5 +467,11 @@ mod tests {
         assert!(helix_phases(nan, o, Z, x, 0.0, 1.0, 1.0).is_none());
         let flat = [at(0.0, 1.0), at(0.0, 1.0), at(0.1, 1.0)];
         assert!(helix_phases(flat, o, Z, x, 0.0, 0.0, 1.0).is_none());
+        // nor for an infinite spacing or direction, though the phases would come out finite
+        let inf = f64::INFINITY;
+        assert!(helix_phases(pts, o, Z, x, 0.0, inf, 1.0).is_none());
+        assert!(helix_phases(pts, o, Z, x, 0.0, -inf, 1.0).is_none());
+        let (tilted, off) = ([0.6, 0.48, 0.64], [[-2.0; 3]; 3]);
+        assert!(helix_phases(off, o, tilted, [inf, 0.0, 0.0], 0.0, 1.0, 1.0).is_none());
     }
 }
