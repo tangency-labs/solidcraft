@@ -19,6 +19,33 @@ struct Face {
     smoothing: u32,
 }
 
+/// Whether a line is a data line (a vertex, normal, texture coordinate or element) that ends in a
+/// backslash, which the format reads as continuing on the next line. A name line is not one:
+/// a name may end in a backslash.
+fn continues(line: &str) -> bool {
+    // A backslash inside a comment continues nothing: the comment ends the line.
+    let line = line.split('#').next().unwrap_or("").trim_end();
+    line.ends_with('\\') && matches!(line.split_whitespace().next(), Some("v" | "vn" | "vt" | "vp" | "f" | "l" | "p"))
+}
+
+/// `first`, a line for which [`continues`] is true, joined with the lines after it that its
+/// backslashes continue, one space where each backslash was.
+fn join_continued<'a>(first: &str, rest: &mut impl Iterator<Item = &'a str>) -> String {
+    let mut joined = first.split('#').next().unwrap_or("").trim_end().trim_end_matches('\\').to_string();
+    for next in rest.by_ref() {
+        joined.push(' ');
+        let next = next.split('#').next().unwrap_or("").trim_end();
+        match next.strip_suffix('\\') {
+            Some(more) => joined.push_str(more),
+            None => {
+                joined.push_str(next);
+                break;
+            }
+        }
+    }
+    joined
+}
+
 fn index(token: &str, len: usize) -> Option<u32> {
     let value: i64 = token.parse().ok()?;
     let len = i64::try_from(len).ok()?;
@@ -42,11 +69,23 @@ pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Ve
     let mut objects: Vec<(String, Vec<Face>, Vec<[u32; 2]>)> = vec![(default_name.to_string(), Vec::new(), Vec::new())];
     let mut warnings: Vec<String> = Vec::new();
     let mut bad_lines = 0usize;
+    // Elements that are not faces: polylines, points, and free-form curves and surfaces.
+    let (mut polylines, mut points, mut free_form) = (0usize, 0usize, 0usize);
     let mut triangles = 0usize;
+    // Face lines read, usable or not.
+    let mut face_lines = 0usize;
     let mut named_by_o = false;
     let mut normals = Vec::<Vec3>::new();
     let mut smoothing = 0u32;
-    for raw in text.lines() {
+    let mut lines = text.lines();
+    while let Some(first) = lines.next() {
+        let joined;
+        let raw = if continues(first) {
+            joined = join_continued(first, &mut lines);
+            joined.as_str()
+        } else {
+            first
+        };
         let line = raw.split('#').next().unwrap_or("").trim();
         let mut it = line.split_whitespace();
         match it.next() {
@@ -110,6 +149,7 @@ pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Ve
                 }
             }
             Some("f") => {
+                face_lines += 1;
                 let corners: Option<Vec<Corner>> = it
                     .map(|tok| {
                         let mut fields = tok.split('/');
@@ -159,11 +199,20 @@ pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Ve
                     return Err(IoError::Invalid(format!("OBJ with more than {MAX_TRIANGLES} triangles")));
                 }
             }
+            Some("l") => polylines += 1,
+            Some("p") => points += 1,
+            Some("curv" | "curv2" | "surf") => free_form += 1,
             _ => {}
         }
     }
     if bad_lines > 0 {
         warnings.push(format!("{bad_lines} vertex or face line(s) could not be read and were left out"));
+    }
+    // Only faces make a solid: say what else the file held that was left out.
+    for (count, what) in [(polylines, "line (l)"), (points, "point (p)"), (free_form, "free-form curve or surface (curv, curv2, surf)")] {
+        if count > 0 {
+            warnings.push(format!("{count} {what} element(s) are not faces and were left out"));
+        }
     }
     let mut out = Vec::new();
     for (name, tris, diags) in objects {
@@ -205,7 +254,14 @@ pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Ve
         out.push(MeshObject { name, positions: mesh.positions, triangles: mesh.triangles, corner_normals, fan_diagonals, ..Default::default() });
     }
     if out.is_empty() {
-        return Err(IoError::Invalid("OBJ has no faces".into()));
+        // Faces that were all left out are not a file without faces: say what was wrong with them.
+        return Err(IoError::Invalid(if face_lines > 0 && bad_lines > 0 {
+            format!(
+                "OBJ has no usable faces: {bad_lines} vertex, normal or face line(s) could not be read (a coordinate is not a finite number, a normal does not have three numbers, or a face has fewer than three corners or names a vertex the file does not have)"
+            )
+        } else {
+            "OBJ has no faces".into()
+        }));
     }
     Ok((out, warnings))
 }
@@ -214,6 +270,21 @@ pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Ve
 mod tests {
     use super::*;
     use cad_geom::det::DetMath;
+
+    #[test]
+    fn lines_points_and_free_form_elements_are_counted_as_left_out() {
+        let src = "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\nl 1 2\nl 2 3\np 1\ncurv 0 1 1 2 3\nsurf 0 1 0 1 1 2 3\n";
+        let (objs, warnings) = read_obj(src.as_bytes(), "x").unwrap();
+        assert_eq!(objs.len(), 1);
+        assert_eq!(
+            warnings,
+            [
+                "2 line (l) element(s) are not faces and were left out",
+                "1 point (p) element(s) are not faces and were left out",
+                "2 free-form curve or surface (curv, curv2, surf) element(s) are not faces and were left out"
+            ]
+        );
+    }
 
     #[test]
     fn authored_corner_normals_and_smoothing_groups_survive_import() {
@@ -343,6 +414,54 @@ mod tests {
         for &[a, b] in &object.fan_diagonals {
             assert!(object.triangles.iter().any(|t| t.contains(&a) && t.contains(&b)), "diagonal {a}-{b} lies on a triangle side");
         }
+    }
+
+    /// A file whose faces are all unreadable is not a file with no faces: the error says how many
+    /// lines could not be read and why they can fail. A file with no face lines keeps its message.
+    #[test]
+    fn a_file_whose_faces_are_all_unreadable_says_so() {
+        for src in [
+            "v nan 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n",
+            "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 4\n",
+            "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 0 1 2\n",
+            "v 0 0 0\nv 1 0 0\nf 1 2\n",
+        ] {
+            let error = read_obj(src.as_bytes(), "x").unwrap_err().to_string();
+            assert!(error.starts_with("OBJ has no usable faces: ") && error.contains("could not be read"), "{src:?}: {error}");
+        }
+        let error = read_obj(b"v nan 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n", "x").unwrap_err().to_string();
+        assert!(error.contains(": 2 vertex, normal or face line(s)"), "{error}");
+        // A normal with too few numbers is counted too, and named in the reasons.
+        let error = read_obj(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nvn 0 0\nf 1 2 4\n", "x").unwrap_err().to_string();
+        assert!(error.contains(": 2 vertex, normal or face line(s)") && error.contains("a normal does not have three numbers"), "{error}");
+        for src in ["", "v 0 0 0\nv 1 0 0\n", "v 0 0 0\nl 1 1\n", "v nan 0 0\n"] {
+            assert_eq!(read_obj(src.as_bytes(), "x").unwrap_err().to_string(), "OBJ has no faces", "{src:?}");
+        }
+    }
+
+    /// A data line that ends in a backslash goes on in the next line, as the format says, so a long
+    /// face may be written over several lines. A name that ends in a backslash is only a name.
+    #[test]
+    fn a_data_line_ending_in_a_backslash_goes_on_in_the_next() {
+        let (objs, warnings) = read_obj(b"v 0 0 0\nv 1 0 \\\n0\nv 0 1 0\nv 1 1 0\nf 1 2 \\\n  3 \\\n4\n", "x").unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(objs.len(), 1);
+        assert_eq!(objs[0].positions.len(), 4);
+        assert_eq!(objs[0].triangles.len(), 2, "the quad over three lines is two triangles");
+        assert_eq!(objs[0].positions[1], Vec3::new(1.0, 0.0, 0.0), "a vertex over two lines keeps its z");
+        let (objs, warnings) = read_obj(b"o C:\\parts\\\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n", "x").unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!((objs[0].name.as_str(), objs[0].triangles.len()), ("C:\\parts\\", 1));
+        // A continued last line is the whole file, with nothing after it to join.
+        let (objs, _) = read_obj(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3 \\", "x").unwrap();
+        assert_eq!(objs[0].triangles.len(), 1);
+        // A backslash inside a comment ends nothing: the next line is still its own record.
+        let (objs, warnings) = read_obj(b"v 0 0 0\nv 1 0 0\nv 0 1 0 # note \\\nf 1 2 3\n", "x").unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(objs[0].triangles.len(), 1, "a comment's backslash does not swallow the face");
+        // A comment after a real continuation is dropped, and the next line still joins.
+        let (objs, _) = read_obj(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 \\\n3 # done\n", "x").unwrap();
+        assert_eq!(objs[0].triangles.len(), 1);
     }
 
     #[test]
