@@ -1344,7 +1344,8 @@ fn surface_balloon_moves_reopens_and_draws_a_dot() {
     let disc = &fills[0]["region"]["outer"]["segs"][0];
     assert!(disc["radius"].as_f64().is_some_and(|r| r > 0.0), "{disc}");
     let sheet = ids::encode(opened.drawing("test").unwrap().sheets[0].id);
-    let exported = run(&mut opened, "drawing.export", json!({"sheet": sheet}));
+    let exported = run(&mut opened, "drawing.export", json!({"sheet": sheet, "format":"svg"}));
+    assert!(exported["svg"].as_str().is_some_and(|svg| svg.contains("<svg")));
     assert_eq!(exported["out_of_date"].as_array().map_or(0, Vec::len), 0);
 }
 
@@ -1356,4 +1357,23 @@ fn surface_balloon_refuses_back_face_shared_edge_and_insufficient_clearance() {
         refused(&mut s, ADD, json!({"view": ids::encode(view), "face": {"point": point, "path": [occurrence]}, "at": [60,40]}));
     }
     assert_eq!((saved(&s), s.undo.len()), before);
+}
+
+/// The root cube spans [200, 210] in X and [0, 10] in Y and Z. Moving the
+/// bracket 20 mm behind it hides its dot without deleting the named face.
+#[test]
+fn a_surface_balloon_loses_its_leader_when_occluded_and_undo_restores_it() {
+    let (mut s, view, [_, occurrence]) = placed();
+    let made = run(&mut s, ADD, json!({"view": ids::encode(view), "face":{"point":[5,0,5],"path":[occurrence]}, "at":[60,40]}));
+    let id = made["balloon"].as_str().unwrap();
+    in_the_model(&mut s, "occurrence.move", json!({"occurrence":occurrence,"move_grounded":true,"translate":[200,20,0]}));
+    let hidden = read(&mut s, id);
+    assert_eq!(hidden["status"], "unmeasurable");
+    assert!(hidden.get("point").is_none());
+    assert_eq!(hidden["record"], made["record"]);
+    let (group, _) = on_sheet(&mut s, id);
+    assert!(items_of(&group, "fill").is_empty());
+    in_the_model(&mut s, "edit.undo", json!({}));
+    ends_at(&read(&mut s, id), [5.0, 0.0, 5.0]);
+    assert_eq!(items_of(&on_sheet(&mut s, id).0, "fill").len(), 1);
 }

@@ -2435,14 +2435,31 @@ pub(crate) fn surface_visible(
 ) -> std::result::Result<(), &'static str> {
     use solidcraft_geom::paper::annotate::DOT_PER_LINE_WIDTH;
     let view = crate::drawing_view::drawn_view(s, d, id).map_err(|_| "the view is unavailable")?;
-    if view.cut.is_some() || view.breaks.is_some() || view.flat.is_some() || view.detail.is_some() {
-        return Err("a surface dot needs an uncut model view");
+    if view.flat.is_some() {
+        return Err("a flat pattern does not retain the placed model face");
     }
     let mut sessions = ViewSessions::new(s);
-    let bodies = crate::drawing_view::shown_by(&mut sessions, &view).map_err(|_| "the view has no model")?;
-    let visible = bodies.of_view(&view);
+    let bodies = crate::drawing_view::shown_by(&mut sessions, &view);
+    let (visible, extents) = crate::drawing_view::measured(&bodies, &view).map_err(|_| "the view has no model")?;
     let normal = view.basis.normal();
     let radius = DOT_PER_LINE_WIDTH * LineKind::Thin.width_mm(view.line_group.value) / (2.0 * view.scale.value.factor());
+    if let Some(detail) = view.detail {
+        let p = view.basis.to_local(point);
+        let fits = match detail.shape() {
+            Shape::Circle { centre, radius: r } => centre.dist(p) + radius < r,
+            Shape::Rectangle(bounds) => bounds.inflated(-radius).contains(p),
+        };
+        if !fits {
+            return Err("the dot would cross the detail boundary");
+        }
+    }
+    if let Some(breaks) = &view.breaks {
+        let frame = crate::drawing_view::view_frame(&view, &extents.model, Vec2::ZERO, CMD).map_err(|_| "missing view frame")?;
+        let map = breaks.map(view.scale.value).map_err(|_| "the view break is invalid")?;
+        if solidcraft_feature_drawing::view_break::paper_point(&frame, &map, frame.to_paper(point)).ok().flatten().is_none() {
+            return Err("the view break removes this point");
+        }
+    }
     let mut found = false;
     for shown in &visible.bodies {
         let b = &visible.body(shown).ok_or("a shown body is unavailable")?.body;
@@ -2532,7 +2549,12 @@ fn drawn_balloons(
             return DrawnDimension { row: Some(row), why: Some(NO_PLACE.to_string()), ..base };
         }
         let (Some(resolved), Some((frame, group))) = (resolved, frame(view)) else { return DrawnDimension { row: Some(row), ..base } };
-        let tip = balloon.tip.map(Vec2::from).or_else(|| resolved.point.map(|p| frame.to_paper(p)));
+        let tip = balloon.tip.map(Vec2::from).or_else(|| {
+            let paper = frame.to_paper(resolved.point?);
+            let Some(breaks) = d.view(view).and_then(|v| v.breaks.as_ref()) else { return Some(paper) };
+            let map = breaks.map(frame.scale()).ok()?;
+            solidcraft_feature_drawing::view_break::paper_point(&frame, &map, paper).ok().flatten()
+        });
         // Centred on the view, as its frame is: the scene moves it to the view's centre.
         let paper = crate::drawing_balloon_paper::balloon_group(
             balloon,
