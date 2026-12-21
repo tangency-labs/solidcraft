@@ -298,6 +298,17 @@ pub trait ProtoBrep<O>: ProtoGeometry<O> + ProtoTopology<O> {
         uv: Point2,
         source_tolerance: f64,
     ) -> Result<PointClassType>;
+    /// Optional read-only batch for ambiguous points on the two split faces.
+    /// Return None to use serial classification with mutable trim preparation.
+    fn prepared_split_points(
+        &self,
+        _k: &Kernel,
+        _faces: [O; 2],
+        _uvs: &[Point2],
+        _tolerance: f64,
+    ) -> Result<Option<Vec<i32>>> {
+        Ok(None)
+    }
     /// `SmFace::SetUVDomain`.
     fn set_face_uv_domain(&mut self, face: O, domain: Extent2d) -> Option<()>;
     /// `SmFace::GetSurface`: the handle of the face's surface (`Some(None)` for none).
@@ -4327,6 +4338,8 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         }
 
         // move EdgeDefinitions between split Child1 (pOldFace) and Child2 (pNewFace)
+        let mut ambiguous = Vec::new();
+        let batch = !crate::beside::declines(k);
         for ed in self.all_edge_definitions()? {
             if Some(ed) == calling_ed {
                 continue;
@@ -4359,8 +4372,15 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             }
             let Some(face_uv) = face_uv else { continue };
 
+            if batch
+                && old_domain.contains_point(face_uv, EFF_ZERO)
+                    == new_domain.contains_point(face_uv, EFF_ZERO)
+            {
+                ambiguous.push((ed, face_uv));
+                continue;
+            }
             let zone_tol = zone_tol_for_xsect_result(k, brep, old_face, new_face)?;
-            let mut which_face = classify_param_on_faces(
+            let which_face = classify_param_on_faces(
                 k,
                 brep,
                 face_uv,
@@ -4370,24 +4390,28 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 new_face,
                 &new_domain,
             )?;
-            // Not upstream (tangency-labs/solidcore#3700): on no child's interior, the child
-            // the imprinted vertices at its ends are on (`final_vertices_child`).
-            if which_face == 0 && self.ed_ref(ed)?.proto_edge().is_some() {
-                let ends = [
-                    self.edge_def_start_proto_vertex(ed)?,
-                    self.edge_def_end_proto_vertex(ed)?,
-                ];
-                if let [Some(start), Some(end)] =
-                    ends.map(|pv| pv.and_then(|pv| self.proto_vertex(pv)))
-                {
-                    let ends = [start.vertex_definitions(), end.vertex_definitions()];
-                    which_face =
-                        self.final_vertices_child(brep, which, &ends, old_face, new_face)?;
-                }
-            }
-            if which_face == 2 && in_face == Some(old_face) {
-                self.ed_mut(ed)?
-                    .set_src_topo(which, PointClassType::Face, new_face);
+            self.assign_split_edge(brep, which, ed, old_face, new_face, which_face)?;
+        }
+
+        if !ambiguous.is_empty() {
+            let tolerance = zone_tol_for_xsect_result(k, brep, old_face, new_face)?;
+            let uvs: Vec<_> = ambiguous.iter().map(|&(_, uv)| uv).collect();
+            let sides = brep.prepared_split_points(k, [old_face, new_face], &uvs, tolerance)?;
+            for (i, (ed, uv)) in ambiguous.into_iter().enumerate() {
+                let side = match sides.as_ref().and_then(|v| v.get(i)) {
+                    Some(&side) => side,
+                    None => classify_param_on_faces(
+                        k,
+                        brep,
+                        uv,
+                        tolerance,
+                        old_face,
+                        &old_domain,
+                        new_face,
+                        &new_domain,
+                    )?,
+                };
+                self.assign_split_edge(brep, which, ed, old_face, new_face, side)?;
             }
         }
 
@@ -4403,6 +4427,37 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         // there, 2,154,634 of them on no face's interior, and they grew about 65 times for
         // each doubling of the strips.
         let _ = (splitting_edge, other_edge);
+        Ok(())
+    }
+
+    /// A midpoint on a split boundary needs the same endpoint decision whether
+    /// classified by the prepared batch or by the serial fallback.
+    fn assign_split_edge(
+        &mut self,
+        brep: &impl ProtoBrep<O>,
+        which: i32,
+        ed: EdgeDefId,
+        old_face: O,
+        new_face: O,
+        mut which_face: i32,
+    ) -> Result<()> {
+        // Not upstream (tangency-labs/solidcore#3700): on no child's interior, the child
+        // the imprinted vertices at its ends are on (`final_vertices_child`).
+        if which_face == 0 && self.ed_ref(ed)?.proto_edge().is_some() {
+            let ends = [
+                self.edge_def_start_proto_vertex(ed)?,
+                self.edge_def_end_proto_vertex(ed)?,
+            ];
+            if let [Some(start), Some(end)] = ends.map(|pv| pv.and_then(|pv| self.proto_vertex(pv)))
+            {
+                let ends = [start.vertex_definitions(), end.vertex_definitions()];
+                which_face = self.final_vertices_child(brep, which, &ends, old_face, new_face)?;
+            }
+        }
+        if which_face == 2 {
+            self.ed_mut(ed)?
+                .set_src_topo(which, PointClassType::Face, new_face);
+        }
         Ok(())
     }
 

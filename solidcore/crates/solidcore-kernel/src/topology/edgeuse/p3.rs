@@ -649,11 +649,11 @@ impl CachedFitGap {
 pub struct FitGapMemo {
     gaps: std::collections::BTreeMap<ContentId, CachedFitGap>,
     order: std::collections::VecDeque<ContentId>,
-    /// The largest-gap samples (edge parameter, face parameters) of
+    /// The largest-gap samples (edge parameter, face parameters, 3D gap length) of
     /// [`crate::topology::edgeuse::p1::calc_max_edge_face_gap`]'s gap functions, keyed by
-    /// [`gap_sample_key`]: whichever of the fit and the model check samples an edge on a face
-    /// first, the other takes its sample.
-    samples: std::collections::BTreeMap<ContentId, (f64, Point2)>,
+    /// [`gap_sample_key`]: whichever of `edge_face_largest_gap`, the fit tolerance, and the
+    /// model check samples an edge on a face first, the others take its sample.
+    samples: std::collections::BTreeMap<ContentId, (f64, Point2, f64)>,
     sample_order: std::collections::VecDeque<ContentId>,
 }
 
@@ -691,12 +691,17 @@ impl FitGapMemo {
 
     /// The largest-gap sample remembered for `key`, if any.
     pub(crate) fn sample(&self, key: ContentId) -> Option<(f64, Point2)> {
-        self.samples.get(&key).copied()
+        self.samples.get(&key).map(|&(t, uv, _)| (t, uv))
     }
 
-    /// Remembers the largest-gap sample `at` for `key`, evicting the oldest entry past
-    /// [`FIT_GAP_MEMO_CAPACITY`].
-    pub(crate) fn insert_sample(&mut self, key: ContentId, at: (f64, Point2)) {
+    /// The largest-gap sample length remembered for `key`, if any.
+    pub(crate) fn sample_length(&self, key: ContentId) -> Option<f64> {
+        self.samples.get(&key).map(|&(_, _, len)| len)
+    }
+
+    /// Remembers the largest-gap sample `at` `(edge_t, face_uv, gap_3d)` for `key`, evicting
+    /// the oldest entry past [`FIT_GAP_MEMO_CAPACITY`].
+    pub(crate) fn insert_sample(&mut self, key: ContentId, at: (f64, Point2, f64)) {
         if let Some(existing) = self.samples.get_mut(&key) {
             *existing = at;
             return;
@@ -907,6 +912,12 @@ fn fit_gap_surface_key_of(mut d: Digest, surface: &Surface) -> Option<ContentId>
 /// [`SolidError::NotFound`] for a dangling id; the unported, cancelled and
 /// preparation errors of [`crate::topology::edgeuse::p1::calc_max_edge_face_gap`].
 pub fn fit_tolerance(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<f64> {
+    fit_tolerance_readonly(k, b, e)
+}
+
+/// Read-only form of [`fit_tolerance`] that does not require `&mut Brep`, shared by
+/// [`fit_tolerance`] and parallel UV-trim prewarming ([`prewarm_missing_uv_trim_curve`]).
+pub(crate) fn fit_tolerance_readonly(k: &Kernel, b: &Brep, e: EdgeId) -> Result<f64> {
     use crate::topology::edgeuse::p1 as eu1;
     let mut edge_tol = b.edge(e)?.tolerance;
     // (a tolerance a read raised to cover a kept trim's distance, held still, fits as the
@@ -979,7 +990,7 @@ pub fn fit_tolerance(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<f64> {
                 } else {
                     k.work_counters.add_fit_gap_calc();
                     let computed =
-                        ignored(eu1::calc_max_edge_face_gap(k, b, eu, false))?.map(|g| g.gap_3d);
+                        ignored(eu1::calc_max_edge_face_gap_readonly(k, b, eu))?.map(|g| g.gap_3d);
                     k.caches
                         .fit_gap_memo
                         .lock()
@@ -989,7 +1000,7 @@ pub fn fit_tolerance(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<f64> {
                 }
             } else {
                 k.work_counters.add_fit_gap_calc();
-                ignored(eu1::calc_max_edge_face_gap(k, b, eu, false))?.map(|g| g.gap_3d)
+                ignored(eu1::calc_max_edge_face_gap_readonly(k, b, eu))?.map(|g| g.gap_3d)
             };
             if measured.is_some() {
                 measured_faces.insert(face);
@@ -1010,6 +1021,112 @@ pub fn fit_tolerance(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<f64> {
         }
     }
     Ok(edge_tol)
+}
+
+/// Read-only prewarm of `FitGapMemo` and `UvDropMemo` for a missing-trim edgeuse `eu`, run on
+/// worker threads by [`crate::topology::brep::p2::create_missing_uv_trim_curves`] before the
+/// serial attachment pass. Computes the exact plain first-drop path (`ii == 0`,
+/// `want_deviation = false`) on evaluation clones so `create_uv_trim_curve` hits the memos
+/// without changing a single bit of output.
+pub(crate) fn prewarm_missing_uv_trim_curve(k: &Kernel, b: &Brep, eu: EdgeuseId) -> Result<()> {
+    if !k.memoize_curve_caches {
+        return Ok(());
+    }
+    if uv_trim_curve(b, eu)?.0.is_some() {
+        return Ok(());
+    }
+    let Some(e) = edge(b, eu)? else {
+        return Ok(());
+    };
+    let Some(fu) = faceuse(b, eu)? else {
+        return Ok(());
+    };
+    let Some(f) = faceuse_face(b, fu)? else {
+        return Ok(());
+    };
+    let fit_tol = fit_tolerance_readonly(k, b, e)?;
+    let face_rec = b.face(f)?;
+    let Some(face_surface) = face_rec.surface.as_ref() else {
+        return Ok(());
+    };
+    let mut surface = face_surface.clone_for_evaluation()?;
+    let _ = surface.set_owner(None::<ObjectRef>);
+    let face_domain = face_rec.uv_domain;
+    let edge_rec = b.edge(e)?;
+    let Some(edge_curve) = edge_rec.curve.as_ref() else {
+        return Ok(());
+    };
+    let mut curve = edge_curve.clone_for_evaluation()?;
+    if matches!(curve.kind(), CurveKind::CrvOnSurf(_)) {
+        return Ok(());
+    }
+    curve.set_owner_zone_tol_3d(Some(fit_tol));
+    let edge_domain = edge_rec.interval;
+    // the tolerance the serial pass proves a straightened pole trim against, and keys with
+    let accept = pole_trim_accept(b, e, &surface)?;
+    let Some(key) = uv_drop_key(
+        k,
+        &surface,
+        &face_domain,
+        &curve,
+        &edge_domain,
+        fit_tol,
+        accept,
+        false,
+    ) else {
+        return Ok(());
+    };
+    let already_cached = k
+        .caches
+        .uv_drop_memo
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(key)
+        .is_some();
+    if already_cached {
+        return Ok(());
+    }
+    let Some(mut out) = status(surface_drop_curve(
+        k,
+        &surface,
+        &face_domain,
+        &curve,
+        &edge_domain,
+        fit_tol,
+        false,
+        None,
+    ))?
+    else {
+        return Ok(());
+    };
+    if out.uv_curves.len() != 1 {
+        return Ok(());
+    }
+    let Some(first_uv) = out.uv_curves.first() else {
+        return Ok(());
+    };
+    let uv_ivl = first_uv.natural_interval();
+    if are_same(uv_ivl.min(), edge_domain.min()) && are_same(uv_ivl.max(), edge_domain.max()) {
+        let new_curve = out
+            .uv_curves
+            .pop()
+            .ok_or_else(|| null("prewarm: no UV curve"))?;
+        let new_curve = straighten_pole_ends(k, &surface, &curve, &edge_domain, new_curve, accept)?;
+        let max_dist_to_surf = crate::geom::vector3d::sqrt(
+            out.max_dist_to_surf * out.max_dist_to_surf + out.max_approx_dev * out.max_approx_dev,
+        );
+        let created = CreatedUvTrimCurve {
+            curve: new_curve,
+            max_dist_to_surf,
+            max_deviation: None,
+        };
+        k.caches
+            .uv_drop_memo
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key, created);
+    }
+    Ok(())
 }
 
 /// `CreateUVTrimCurve`: builds the UV trim curve of an edge use by dropping the edge's

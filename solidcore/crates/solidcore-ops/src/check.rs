@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 use solidcore::geom::assert_array::{obj_type_string, AssertArray, AssertReport, ObjectKey};
 use solidcore::geom::tol::ANG_TOL_DEG;
 use solidcore::topology::brep::validation::{
-    check_brep_local, check_brep_scoped, edge_of_report_key, BrepCheck,
+    check_brep_local, check_brep_scoped_discarding, edge_of_report_key, BrepCheck,
     CheckLevel as KernelCheckLevel,
 };
 
@@ -23,7 +23,7 @@ use solidcore::SolidError;
 
 use crate::body::Body;
 use crate::order::Order;
-use crate::session::{measure_body_mapped, measure_body_taken, read_body};
+use crate::session::{measure_body_in_place, measure_body_mapped, measure_body_taken, read_body};
 use crate::{Error, Result};
 
 /// How many of solidcore's tests to run.
@@ -148,18 +148,17 @@ impl Body {
         let trusted_record = guard.trusted_record();
         drop(guard);
         let mut owners = EdgeOwners::default();
-        let checked = measure_body_mapped("check", self, |k, b, map| {
+        let checked = measure_body_in_place("check", self, |k, b| {
             if trusted_record {
                 b.set_validate_only(true);
             }
             if !unknown && lv.code() > 0 {
                 take_blend_gaps_side_by_side(k, b, lv, scope);
             }
-            let checked = answer(unknown, || check_brep_scoped(k, b, lv, scope))?;
+            let checked = answer(unknown, || check_brep_scoped_discarding(k, b, lv, scope))?;
             if let Ok(c) = &checked {
                 if c.failures().next().is_some() {
-                    let originals = self.lock().edge_list().to_vec();
-                    owners = EdgeOwners::of(b, map, &originals, c);
+                    owners = EdgeOwners::of_in_place(b, c);
                 }
             }
             Ok(checked)
@@ -214,7 +213,7 @@ impl Body {
             if !unknown && lv.code() > 0 {
                 take_blend_gaps_side_by_side(k, b, lv, scope);
             }
-            let checked = answer(unknown, || check_brep_scoped(k, b, lv, scope))?;
+            let checked = answer(unknown, || check_brep_scoped_discarding(k, b, lv, scope))?;
             if let Ok(c) = &checked {
                 if c.failures().next().is_some() {
                     owners = EdgeOwners::own(b, c);
@@ -242,7 +241,12 @@ impl Body {
             if trusted {
                 copy.set_validate_only(true);
             }
-            let check = check_brep_scoped(k, copy, KernelCheckLevel::Level2, ValidityScope::Body)?;
+            let check = check_brep_scoped_discarding(
+                k,
+                copy,
+                KernelCheckLevel::Level2,
+                ValidityScope::Body,
+            )?;
             let Some(edge) = check.tight_uv_trim_edge(copy) else {
                 return Ok(None);
             };
@@ -475,6 +479,21 @@ fn answer(
 struct EdgeOwners(BTreeMap<ObjectKey, u32>);
 
 impl EdgeOwners {
+    /// The owners of the keys `check`'s failed reports name when the check ran directly on the
+    /// original B-rep `b` (so every `EdgeId` is already the original's).
+    fn of_in_place(b: &Brep, check: &BrepCheck) -> Self {
+        let mut owners = BTreeMap::new();
+        for r in check.failures() {
+            for key in [r.owner, r.other, r.reporter].into_iter().flatten() {
+                let Some(edge) = edge_of_report_key(b, key) else {
+                    continue;
+                };
+                owners.insert(key, edge.index());
+            }
+        }
+        Self(owners)
+    }
+
     /// The owners of the keys `check`'s failed reports name, by the identities the check ran on
     /// `b`, a copy of the body that `map` maps `originals`' edges to, gives them.
     fn of(b: &Brep, map: &CopyBrepMap<EntityRef>, originals: &[EdgeId], check: &BrepCheck) -> Self {
@@ -596,5 +615,83 @@ fn collect(list: &AssertArray, owners: &EdgeOwners, out: &mut String, failures: 
         *failures += 1;
         out.push_str(&report_line(r, owners));
         out.push('\n');
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+mod tests {
+    use super::*;
+    use solidcore::geom::axis2_placement::Axis2Placement;
+    use solidcore::primitive::api_primitives::create_box;
+    use solidcore::{Kernel, Point3, Vec3};
+
+    #[test]
+    fn check_scoped_in_place_matches_cloned_check_and_leaves_body_unchanged() {
+        for corrupt in [false, true] {
+            let mut k = Kernel::default();
+            let mut b = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).expect("box");
+            if corrupt {
+                let e0 = b.edge_list()[0];
+                let shift = Axis2Placement::new(
+                    Point3::new(2.0e-5, 2.0e-5, 2.0e-5),
+                    Vec3::new(1.0, 0.0, 0.0),
+                    Vec3::new(0.0, 1.0, 0.0),
+                );
+                b.edge_mut(e0)
+                    .expect("edge")
+                    .curve
+                    .as_mut()
+                    .expect("curve")
+                    .transform(&k, &shift, None)
+                    .expect("transform");
+                b.edge_mut(e0).expect("edge").tolerance = 1e-6;
+            }
+            let body = Body::new(b);
+            let before_validate_only = body.lock().validate_only();
+            let before_edges: Vec<(EdgeId, f64)> = {
+                let g = body.lock();
+                g.edge_list()
+                    .iter()
+                    .map(|&e| (e, g.edge(e).expect("edge").tolerance))
+                    .collect()
+            };
+
+            let in_place = body
+                .check_scoped(CheckLevel::All, ValidityScope::Body)
+                .expect("in-place check");
+
+            let mut cloned_owners = EdgeOwners::default();
+            let cloned = measure_body_mapped("check_ref", &body, |k, b, map| {
+                let checked = answer(false, || {
+                    check_brep_scoped_discarding(
+                        k,
+                        b,
+                        KernelCheckLevel::Level2,
+                        ValidityScope::Body,
+                    )
+                })?;
+                if let Ok(c) = &checked {
+                    if c.failures().next().is_some() {
+                        let originals = body.lock().edge_list().to_vec();
+                        cloned_owners = EdgeOwners::of(b, map, &originals, c);
+                    }
+                }
+                Ok(checked)
+            })
+            .expect("cloned check");
+            let cloned_report = report(cloned, &cloned_owners).expect("cloned report");
+
+            assert_eq!(in_place, cloned_report);
+            assert_eq!(body.lock().validate_only(), before_validate_only);
+            let after_edges: Vec<(EdgeId, f64)> = {
+                let g = body.lock();
+                g.edge_list()
+                    .iter()
+                    .map(|&e| (e, g.edge(e).expect("edge").tolerance))
+                    .collect()
+            };
+            assert_eq!(after_edges, before_edges);
+        }
     }
 }

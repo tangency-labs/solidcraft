@@ -3412,6 +3412,175 @@ pub fn curve_face_gap_bound(
     curve_face_gap_bound_capped(k, brep, face, curve, range, floor, None)
 }
 
+/// Maximum number of entries kept in each map of [`CurveFaceGapMemo`]; oldest evicted first.
+const CURVE_FACE_GAP_MEMO_CAPACITY: usize = 16_384;
+
+/// Cached outcome of [`curve_face_gap_bound_capped`] for a fixed `(surface, uv_domain, curve,
+/// range, floor)` under a kernel's evaluation inputs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum CachedCappedGap {
+    /// Exact full bound (from `cap = None`, or from a capped call whose result was `None` or
+    /// exceeded `cap`). Valid for any `cap`.
+    Exact(Option<f64>),
+    /// Bound proved `<= cap` by a capped call. Valid for any caller with `Some(c)` where `c >= cap`.
+    Capped { cap: f64, bound: f64 },
+}
+
+/// Content-keyed bounded memo for [`curve_face_gap_bound_capped`] and
+/// [`curve_face_gap_bound_within_counted`], kept in [`crate::kernel::Caches`]' typed memos and shared across kernels via
+/// [`crate::kernel::SharedMemos`].
+#[derive(Debug, Default)]
+pub(crate) struct CurveFaceGapMemo {
+    capped: BTreeMap<crate::geom::content::ContentId, CachedCappedGap>,
+    capped_order: std::collections::VecDeque<crate::geom::content::ContentId>,
+    within: BTreeMap<crate::geom::content::ContentId, (Option<f64>, usize)>,
+    within_order: std::collections::VecDeque<crate::geom::content::ContentId>,
+}
+
+enum CappedGapLookup {
+    Miss,
+    Hit(Option<f64>),
+}
+
+impl CurveFaceGapMemo {
+    fn get_capped(
+        &self,
+        key: crate::geom::content::ContentId,
+        cap: Option<f64>,
+    ) -> CappedGapLookup {
+        let Some(&entry) = self.capped.get(&key) else {
+            return CappedGapLookup::Miss;
+        };
+        match entry {
+            CachedCappedGap::Exact(v) => CappedGapLookup::Hit(v),
+            CachedCappedGap::Capped { cap: c0, bound } => match cap {
+                Some(c) if c.is_finite() && c >= c0 => CappedGapLookup::Hit(Some(bound)),
+                _ => CappedGapLookup::Miss,
+            },
+        }
+    }
+
+    fn insert_capped(&mut self, key: crate::geom::content::ContentId, entry: CachedCappedGap) {
+        if let Some(existing) = self.capped.get_mut(&key) {
+            match (*existing, entry) {
+                (CachedCappedGap::Exact(_), CachedCappedGap::Capped { .. }) => {}
+                (
+                    CachedCappedGap::Capped { cap: old_c, .. },
+                    CachedCappedGap::Capped { cap: new_c, .. },
+                ) if new_c >= old_c => {}
+                _ => *existing = entry,
+            }
+            return;
+        }
+        while self.capped_order.len() >= CURVE_FACE_GAP_MEMO_CAPACITY {
+            match self.capped_order.pop_front() {
+                Some(old) => {
+                    self.capped.remove(&old);
+                }
+                None => break,
+            }
+        }
+        self.capped_order.push_back(key);
+        self.capped.insert(key, entry);
+    }
+
+    fn get_within(&self, key: crate::geom::content::ContentId) -> Option<(Option<f64>, usize)> {
+        self.within.get(&key).copied()
+    }
+
+    fn insert_within(&mut self, key: crate::geom::content::ContentId, val: (Option<f64>, usize)) {
+        if let Some(existing) = self.within.get_mut(&key) {
+            *existing = val;
+            return;
+        }
+        while self.within_order.len() >= CURVE_FACE_GAP_MEMO_CAPACITY {
+            match self.within_order.pop_front() {
+                Some(old) => {
+                    self.within.remove(&old);
+                }
+                None => break,
+            }
+        }
+        self.within_order.push_back(key);
+        self.within.insert(key, val);
+    }
+}
+
+fn curve_face_gap_base_digest(
+    k: &Kernel,
+    surface: &Surface,
+    uv_domain: &crate::geom::extent2d::Extent2d,
+    curve: &BSplineCurve,
+    range: [f64; 2],
+    floor: f64,
+    tag: u64,
+) -> Option<crate::geom::content::Digest> {
+    use crate::geom::content::{Content, Digest};
+    #[cfg(test)]
+    if DEPTH_CAP.with(Cell::get).is_some() {
+        return None;
+    }
+    let kernel = crate::curve::curve::p5::CurveMemoKey::of_kernel(k)?;
+    let face_zone_tol = surface.face_zone_tol_3d().ok()?;
+    let mut d = Digest::new();
+    d.tag(tag);
+    kernel.write_debug(k, &mut d);
+    d.f64(k.blend_net_tolerance.get());
+    d.bool(k.certify_geometry);
+    surface.eval_content(&mut d)?;
+    write_out_of_bounds_flags(surface, &mut d)?;
+    match face_zone_tol {
+        Some(tol) => {
+            d.bool(true);
+            d.f64(tol);
+        }
+        None => d.bool(false),
+    }
+    uv_domain.content(&mut d)?;
+    curve.content(&mut d)?;
+    d.f64(range[0]);
+    d.f64(range[1]);
+    d.f64(floor);
+    Some(d)
+}
+
+/// Writes into `d` the out-of-bounds flag ([`crate::surface::surface::p3::out_of_bounds_enabled`])
+/// of every surface [`Surface::eval_content`] digests, in its order: the content leaves the
+/// flags out (they say how a solve uses the surface, not what it is), but the bounds read them
+/// (a plane's net bound past its box, [`plane_net_to_surface_bound`]), so two surfaces of one
+/// content with the flag set apart are two keys. `None` past the surfaces that digest has.
+fn write_out_of_bounds_flags(
+    surface: &Surface,
+    d: &mut crate::geom::content::Digest,
+) -> Option<()> {
+    use crate::surface::surface::SurfaceKind;
+    const MAX_EVAL_SURFACES: usize = 32;
+    let mut stack = vec![surface];
+    let mut visited = 0usize;
+    while let Some(surface) = stack.pop() {
+        visited += 1;
+        if visited > MAX_EVAL_SURFACES {
+            return None;
+        }
+        d.u64(
+            match crate::surface::surface::p3::out_of_bounds_enabled(surface) {
+                None => 0,
+                Some(false) => 1,
+                Some(true) => 2,
+            },
+        );
+        match surface.kind() {
+            SurfaceKind::ProceduralBlend(pb) => {
+                stack.push(&pb.def.supports[1]);
+                stack.push(&pb.def.supports[0]);
+            }
+            SurfaceKind::OffsetSurface(s) => stack.push(s.base_surface()),
+            _ => {}
+        }
+    }
+    Some(())
+}
+
 /// [`curve_face_gap_bound`] for a caller that takes the bound only through a maximum with `cap`
 /// (a width the caller needs for other reasons). `None` is the bound exactly. With a `cap`
 /// the answer is `None` where [`curve_face_gap_bound`]'s is and the same bound where that is
@@ -3454,18 +3623,75 @@ pub fn curve_face_gap_bound_capped(
     let Some(surface) = rec.surface.as_ref() else {
         return Ok(None);
     };
+    // (only the exact bound, `cap` `None`, and a finite `cap`'s answer are kept: an infinite or
+    // NaN `cap` may take the slid correspondence's bound alone, a bound but not the exact one,
+    // nor one proved at most a finite cap)
+    let memo_key = cap
+        .is_none_or(f64::is_finite)
+        .then(|| {
+            curve_face_gap_base_digest(k, surface, &rec.uv_domain, curve, range, floor, 0x4346_4701)
+        })
+        .flatten()
+        .map(|d| d.finish());
+    if let Some(key) = memo_key {
+        let hit = k
+            .caches
+            .typed_memos
+            .get::<CurveFaceGapMemo>()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_capped(key, cap);
+        if let CappedGapLookup::Hit(ans) = hit {
+            k.check_cancelled(OP)?;
+            return Ok(ans);
+        }
+    }
     let surface = surface.clone_for_evaluation()?;
-    let Some((params, uvs)) = correspondence_samples(k, &surface, &rec.uv_domain, curve, range)?
-    else {
+    let ans = curve_face_gap_bound_capped_uncached(
+        k,
+        &surface,
+        &rec.uv_domain,
+        curve,
+        range,
+        floor,
+        cap,
+    )?;
+    if let Some(key) = memo_key {
+        let entry = match (cap, ans) {
+            (Some(c), Some(g)) if c.is_finite() && g <= c => {
+                CachedCappedGap::Capped { cap: c, bound: g }
+            }
+            (_, v) => CachedCappedGap::Exact(v),
+        };
+        k.caches
+            .typed_memos
+            .get::<CurveFaceGapMemo>()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert_capped(key, entry);
+    }
+    Ok(ans)
+}
+
+fn curve_face_gap_bound_capped_uncached(
+    k: &Kernel,
+    surface: &Surface,
+    uv_domain: &crate::geom::extent2d::Extent2d,
+    curve: &BSplineCurve,
+    range: [f64; 2],
+    floor: f64,
+    cap: Option<f64>,
+) -> Result<Option<f64>> {
+    let Some((params, uvs)) = correspondence_samples(k, surface, uv_domain, curve, range)? else {
         return Ok(None);
     };
     let bound_over =
-        |uvs: &[Point2]| gap_over_samples(k, &surface, curve, &params, uvs, range, floor);
+        |uvs: &[Point2]| gap_over_samples(k, surface, curve, &params, uvs, range, floor);
     let Some(cap) = cap else {
         let gap = bound_over(&uvs)?;
         // an end on a collapsed side, slid back to its neighbour's parameter: either
         // correspondence is a witness, so the smaller bound holds ([`slid_ends`])
-        let Some(slid) = slid_ends(k, &surface, &uvs, floor)? else {
+        let Some(slid) = slid_ends(k, surface, &uvs, floor)? else {
             return Ok(gap);
         };
         let other = bound_over(&slid)?;
@@ -3474,14 +3700,14 @@ pub fn curve_face_gap_bound_capped(
             (a, b) => a.or(b),
         });
     };
-    let slid = slid_ends(k, &surface, &uvs, floor)?;
+    let slid = slid_ends(k, surface, &uvs, floor)?;
     let enough = 0.5 * cap;
     if enough.is_finite() && enough > 0.0 {
         for uvs in slid.iter().chain(std::iter::once(&uvs)) {
             let unbounded = Cell::new(false);
             let g = gap_over_samples_within(
                 k,
-                &surface,
+                surface,
                 curve,
                 &params,
                 uvs,
@@ -3842,21 +4068,76 @@ pub fn curve_face_gap_bound_within_counted(
 ) -> Result<(Option<f64>, usize)> {
     let [lo, hi] = range;
     // (only where the bisection would bound the gap: a valid range and floor, inside the
-    // curve's domain)
+    // curve's domain, as [`bisected_surface_gap_bound`] takes it; outside it the bisection
+    // answers `None` before it polls the kernel's stop, an answer no memo keeps)
     let valid = lo.is_finite() && hi.is_finite() && lo < hi && floor.is_finite() && floor >= 0.0;
-    if valid && enough.is_finite() {
-        // (a cancelled run stops here, as the bisection would: no bound under a cancel)
+    let cn = if valid {
+        NurbsCurve::of(curve).ok()
+    } else {
+        None
+    };
+    let inside = cn.as_ref().is_some_and(|cn| {
+        matches!(
+            (cn.u.get(cn.p), cn.u.get(cn.n)),
+            (Some(&d0), Some(&d1)) if d0 <= lo && hi <= d1
+        )
+    });
+    let finite = valid && enough.is_finite();
+    if finite {
+        // (a cancelled run stops here, as the bisection would: no bound under a cancel, and
+        // before the face is looked up, so a stopped call is stopped whatever the face)
         k.check_cancelled(OP)?;
+    }
+    let memo_key = if valid && inside {
         let rec = brep.face(face)?;
-        if let (Some(surface), Ok(cn)) = (rec.surface.as_ref(), NurbsCurve::of(curve)) {
-            let inside = matches!(
-                (cn.u.get(cn.p), cn.u.get(cn.n)),
-                (Some(&d0), Some(&d1)) if d0 <= lo && hi <= d1
-            );
+        rec.surface.as_ref().and_then(|surface| {
+            let mut d = curve_face_gap_base_digest(
+                k,
+                surface,
+                &rec.uv_domain,
+                curve,
+                range,
+                floor,
+                0x4346_4702,
+            )?;
+            d.f64(enough);
+            d.f64(over);
+            Some(d.finish())
+        })
+    } else {
+        None
+    };
+    if let Some(key) = memo_key {
+        let hit = k
+            .caches
+            .typed_memos
+            .get::<CurveFaceGapMemo>()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_within(key);
+        if let Some(ans) = hit {
+            // (a finite `enough` polled just before the lookup, nothing between)
+            if !finite {
+                k.check_cancelled(OP)?;
+            }
+            return Ok(ans);
+        }
+    }
+    if finite {
+        let rec = brep.face(face)?;
+        if let (Some(surface), Some(cn)) = (rec.surface.as_ref(), cn.as_ref()) {
             if inside {
                 let surface = surface.clone_for_evaluation()?;
-                if let Some(g) = plane_face_gap_bound(k, &surface, &cn, range)? {
+                if let Some(g) = plane_face_gap_bound(k, &surface, cn, range)? {
                     if g <= enough && g <= over {
+                        if let Some(key) = memo_key {
+                            k.caches
+                                .typed_memos
+                                .get::<CurveFaceGapMemo>()
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .insert_within(key, (Some(g), 0));
+                        }
                         return Ok((Some(g), 0));
                     }
                 }
@@ -3865,7 +4146,16 @@ pub fn curve_face_gap_bound_within_counted(
     }
     let pieces = Cell::new(0_usize);
     let gap = bisected_face_gap_bound(k, brep, face, curve, range, floor, [enough, over], &pieces)?;
-    Ok((gap, pieces.get()))
+    let ans = (gap, pieces.get());
+    if let Some(key) = memo_key {
+        k.caches
+            .typed_memos
+            .get::<CurveFaceGapMemo>()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert_within(key, ans);
+    }
+    Ok(ans)
 }
 
 /// Encloses a retained cubic screw rail's gap to the extended cylinder.
@@ -16216,5 +16506,245 @@ mod tests {
             )
         });
         assert_eq!(stopped.unwrap(), None);
+    }
+
+    #[test]
+    fn curve_face_gap_memo_matches_uncached_bit_for_bit() {
+        let k_uncached = Kernel {
+            memoize_curve_caches: false,
+            ..Default::default()
+        };
+        let mut k_cached = Kernel::default();
+        let b = crate::primitive::api_primitives::create_box(
+            &mut k_cached,
+            Point3::ZERO,
+            1.0,
+            2.0,
+            3.0,
+        )
+        .unwrap();
+        let lift = 6.8e-5;
+        let z = 3.0 + lift;
+        let line = NurbCurve::new(
+            vec![CPoint::new(0.1, 0.2, z, NOW), CPoint::new(0.9, 1.8, z, NOW)],
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let line = BSplineCurve::from_nurb(line, 3, false);
+        let top = *b
+            .face_list()
+            .iter()
+            .find(|&&f| {
+                let s = b.face(f).unwrap().surface.as_ref().unwrap();
+                let p = s.evaluate_point(&k_cached, Point2::new(0.5, 0.5)).unwrap();
+                (p.z - 3.0).abs() < 1e-9
+            })
+            .unwrap();
+
+        let ref_exact =
+            curve_face_gap_bound_capped(&k_uncached, &b, top, &line, [0.0, 1.0], 1e-7, None)
+                .unwrap();
+        let ref_within = curve_face_gap_bound_within_counted(
+            &k_uncached,
+            &b,
+            top,
+            &line,
+            [0.0, 1.0],
+            1e-7,
+            [1e-4, 1e-4],
+        )
+        .unwrap();
+
+        // Populate on k_cached, then hit again on k_cached and a second kernel sharing memos.
+        let got_exact_1 =
+            curve_face_gap_bound_capped(&k_cached, &b, top, &line, [0.0, 1.0], 1e-7, None).unwrap();
+        let got_exact_2 =
+            curve_face_gap_bound_capped(&k_cached, &b, top, &line, [0.0, 1.0], 1e-7, None).unwrap();
+        let got_capped_hi =
+            curve_face_gap_bound_capped(&k_cached, &b, top, &line, [0.0, 1.0], 1e-7, Some(1e-3))
+                .unwrap();
+        let mut k_shared = Kernel::default();
+        k_shared.share_memos(&k_cached.shared_memos());
+        let got_shared =
+            curve_face_gap_bound_capped(&k_shared, &b, top, &line, [0.0, 1.0], 1e-7, None).unwrap();
+        let got_within_1 = curve_face_gap_bound_within_counted(
+            &k_cached,
+            &b,
+            top,
+            &line,
+            [0.0, 1.0],
+            1e-7,
+            [1e-4, 1e-4],
+        )
+        .unwrap();
+        let got_within_2 = curve_face_gap_bound_within_counted(
+            &k_shared,
+            &b,
+            top,
+            &line,
+            [0.0, 1.0],
+            1e-7,
+            [1e-4, 1e-4],
+        )
+        .unwrap();
+
+        assert_eq!(got_exact_1.map(f64::to_bits), ref_exact.map(f64::to_bits));
+        assert_eq!(got_exact_2.map(f64::to_bits), ref_exact.map(f64::to_bits));
+        assert_eq!(got_shared.map(f64::to_bits), ref_exact.map(f64::to_bits));
+        assert!(got_capped_hi.is_some_and(|g| g <= 1e-3));
+        assert_eq!(
+            got_within_1.0.map(f64::to_bits),
+            ref_within.0.map(f64::to_bits)
+        );
+        assert_eq!(got_within_1.1, ref_within.1);
+        assert_eq!(
+            got_within_2.0.map(f64::to_bits),
+            ref_within.0.map(f64::to_bits)
+        );
+        assert_eq!(got_within_2.1, ref_within.1);
+    }
+
+    /// A unit box's top face and a diagonal line lifted `6.8e-5` above it (the memo test's).
+    fn lifted_diagonal_over_a_box_top(
+        k: &mut Kernel,
+    ) -> (crate::topology::Brep, crate::topology::FaceId, BSplineCurve) {
+        let b =
+            crate::primitive::api_primitives::create_box(k, Point3::ZERO, 1.0, 2.0, 3.0).unwrap();
+        let z = 3.0 + 6.8e-5;
+        let line = NurbCurve::new(
+            vec![CPoint::new(0.1, 0.2, z, NOW), CPoint::new(0.9, 1.8, z, NOW)],
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let line = BSplineCurve::from_nurb(line, 3, false);
+        let top = *b
+            .face_list()
+            .iter()
+            .find(|&&f| {
+                let s = b.face(f).unwrap().surface.as_ref().unwrap();
+                let p = s.evaluate_point(k, Point2::new(0.5, 0.5)).unwrap();
+                (p.z - 3.0).abs() < 1e-9
+            })
+            .unwrap();
+        (b, top, line)
+    }
+
+    /// An infinite (or NaN) `cap` may answer with the slid correspondence's bound alone, a
+    /// bound but not the exact one: that answer is not kept, so the exact bound asked after it
+    /// is the one a fresh kernel works out.
+    #[test]
+    fn an_infinite_cap_asked_first_leaves_the_exact_bound_as_a_fresh_kernel_has_it() {
+        let k_uncached = Kernel {
+            memoize_curve_caches: false,
+            ..Default::default()
+        };
+        let mut k = Kernel::default();
+        let (b, top, line) = lifted_diagonal_over_a_box_top(&mut k);
+        let floor = 0.01;
+        let fresh =
+            curve_face_gap_bound_capped(&k_uncached, &b, top, &line, [0.0, 1.0], floor, None)
+                .unwrap();
+        for cap in [f64::INFINITY, f64::NAN] {
+            curve_face_gap_bound_capped(&k, &b, top, &line, [0.0, 1.0], floor, Some(cap)).unwrap();
+        }
+        let after =
+            curve_face_gap_bound_capped(&k, &b, top, &line, [0.0, 1.0], floor, None).unwrap();
+        assert_eq!(after.map(f64::to_bits), fresh.map(f64::to_bits));
+    }
+
+    /// A plane's out-of-bounds flag is no part of its content but its net bound reads it: the
+    /// answers kept for the face with the flag on are not served once the flag is off.
+    #[test]
+    fn a_face_gap_kept_with_the_out_of_bounds_flag_on_is_not_served_with_it_off() {
+        use crate::surface::surface::p3::set_out_of_bounds_enabled;
+        let k_uncached = Kernel {
+            memoize_curve_caches: false,
+            ..Default::default()
+        };
+        let mut k = Kernel::default();
+        let (mut b, top, line) = lifted_diagonal_over_a_box_top(&mut k);
+        let within = [1e-4, 1e-4];
+        let set_flag = |b: &mut crate::topology::Brep, on: bool| {
+            set_out_of_bounds_enabled(b.face_mut(top).unwrap().surface.as_mut().unwrap(), on);
+        };
+        set_flag(&mut b, true);
+        curve_face_gap_bound_capped(&k, &b, top, &line, [0.0, 1.0], 1e-7, None).unwrap();
+        curve_face_gap_bound_within_counted(&k, &b, top, &line, [0.0, 1.0], 1e-7, within).unwrap();
+        set_flag(&mut b, false);
+        let fresh_exact =
+            curve_face_gap_bound_capped(&k_uncached, &b, top, &line, [0.0, 1.0], 1e-7, None)
+                .unwrap();
+        let fresh_within = curve_face_gap_bound_within_counted(
+            &k_uncached,
+            &b,
+            top,
+            &line,
+            [0.0, 1.0],
+            1e-7,
+            within,
+        )
+        .unwrap();
+        let exact =
+            curve_face_gap_bound_capped(&k, &b, top, &line, [0.0, 1.0], 1e-7, None).unwrap();
+        let (g, pieces) =
+            curve_face_gap_bound_within_counted(&k, &b, top, &line, [0.0, 1.0], 1e-7, within)
+                .unwrap();
+        assert_eq!(exact.map(f64::to_bits), fresh_exact.map(f64::to_bits));
+        assert_eq!(g.map(f64::to_bits), fresh_within.0.map(f64::to_bits));
+        assert_eq!(pieces, fresh_within.1);
+    }
+
+    /// A range past the curve's domain is refused by the bisection before it polls the
+    /// kernel's stop. That refusal is not kept: a cancelled kernel sharing the memos answers
+    /// it as a fresh cancelled kernel does, never with a cancellation the memo hit polled.
+    #[test]
+    fn a_range_past_the_curves_domain_is_not_kept_in_the_within_memo() {
+        let (k, b, caps) = cap_circles();
+        let (f, circle, _) = caps.first().unwrap();
+        let cn = NurbsCurve::of(circle).unwrap();
+        let end = *cn.u.get(cn.n).unwrap();
+        let past = [end + 1.0, end + 2.0];
+        let within = [f64::NEG_INFINITY, f64::INFINITY];
+        let first =
+            curve_face_gap_bound_within_counted(&k, &b, *f, circle, past, 1e-8, within).unwrap();
+        assert_eq!(first, (None, 0));
+        let token = crate::kernel::CancelToken::default();
+        token.cancel();
+        let fresh = Kernel {
+            cancel: Some(token.clone()),
+            ..Kernel::default()
+        };
+        let mut shared = Kernel {
+            cancel: Some(token),
+            ..Kernel::default()
+        };
+        shared.share_memos(&k.shared_memos());
+        let alone = curve_face_gap_bound_within_counted(&fresh, &b, *f, circle, past, 1e-8, within);
+        let after =
+            curve_face_gap_bound_within_counted(&shared, &b, *f, circle, past, 1e-8, within);
+        assert!(matches!(alone, Ok((None, 0))), "{alone:?}");
+        assert!(matches!(after, Ok((None, 0))), "{after:?}");
+    }
+
+    /// A cancelled kernel with a finite `enough` stops before it looks the face up: a face
+    /// gone from the body is a cancellation, as it was before the memo, not `NotFound`.
+    #[test]
+    fn a_cancelled_within_bound_stops_before_it_looks_up_the_face() {
+        let (_, b, caps) = cap_circles();
+        let (_, circle, range) = caps.first().unwrap();
+        let gone = crate::topology::FaceId::from_index(10_000);
+        assert!(b.face(gone).is_err());
+        let token = crate::kernel::CancelToken::default();
+        token.cancel();
+        let cancelled = Kernel {
+            cancel: Some(token),
+            ..Kernel::default()
+        };
+        let within = [1e-5, f64::INFINITY];
+        let got =
+            curve_face_gap_bound_within_counted(&cancelled, &b, gone, circle, *range, 1e-8, within);
+        assert!(matches!(&got, Err(e) if e.is_cancelled()), "{got:?}");
     }
 }

@@ -944,27 +944,35 @@ pub struct EdgeUvExtremes {
 /// [`SolidError::InvalidInput`] for a missing vertex use or mate; those of
 /// [`vu1::compute_uv_point`] and of the curve's ends.
 pub fn edge_uv_extremes(k: &Kernel, b: &mut Brep, eu: EdgeuseId) -> Result<EdgeUvExtremes> {
-    // get underlying edgeuse->UVTrimCurve
-    let ends = match eu1::uv_trim_curve(b, eu)?.0 {
-        Some(c) => Some(c.ends(k)?),
-        None => None,
-    };
-    let Some(ends) = ends else {
-        // Don't try to create a uv curve, the topology might not be
-        // in good shape (as during read-in).  [B513]
-        let vu1_id = eu1::vertexuse(b, eu)?.ok_or_else(|| null("edge use without vertex use"))?;
-        let uv1 = vu1::compute_uv_point(k, b, vu1_id, false)?;
-        let mate = eu1::mate(b, eu)?.ok_or_else(|| null("edge use without mate"))?;
-        let vu2_id = eu1::vertexuse(b, mate)?.ok_or_else(|| null("mate without vertex use"))?;
-        let uv2 = vu1::compute_uv_point(k, b, vu2_id, false)?;
-        return Ok(EdgeUvExtremes {
-            start: uv1,
-            start_weight: None,
-            end: uv2,
-            end_weight: None,
-        });
-    };
+    if let Some(ext) = edge_uv_extremes_from_trim(k, b, eu)? {
+        return Ok(ext);
+    }
+    // Don't try to create a uv curve, the topology might not be
+    // in good shape (as during read-in).  [B513]
+    let vu1_id = eu1::vertexuse(b, eu)?.ok_or_else(|| null("edge use without vertex use"))?;
+    let uv1 = vu1::compute_uv_point(k, b, vu1_id, false)?;
+    let mate = eu1::mate(b, eu)?.ok_or_else(|| null("edge use without mate"))?;
+    let vu2_id = eu1::vertexuse(b, mate)?.ok_or_else(|| null("mate without vertex use"))?;
+    let uv2 = vu1::compute_uv_point(k, b, vu2_id, false)?;
+    Ok(EdgeUvExtremes {
+        start: uv1,
+        start_weight: None,
+        end: uv2,
+        end_weight: None,
+    })
+}
 
+/// Read-only form of [`edge_uv_extremes`] on `&Brep` when `eu` already holds a UV trim curve.
+/// Returns `Ok(None)` if `eu` has no UV trim curve.
+pub(crate) fn edge_uv_extremes_from_trim(
+    k: &Kernel,
+    b: &Brep,
+    eu: EdgeuseId,
+) -> Result<Option<EdgeUvExtremes>> {
+    let Some(c) = eu1::uv_trim_curve(b, eu)?.0 else {
+        return Ok(None);
+    };
+    let ends = c.ends(k)?;
     // get UVTrimCurve natural start/end positions and weights
     let mut start = Point2::new(ends.start.x, ends.start.y);
     let mut end = Point2::new(ends.end.x, ends.end.y);
@@ -976,12 +984,12 @@ pub fn edge_uv_extremes(k: &Kernel, b: &mut Brep, eu: EdgeuseId) -> Result<EdgeU
         core::mem::swap(&mut start, &mut end);
         core::mem::swap(&mut start_weight, &mut end_weight);
     }
-    Ok(EdgeUvExtremes {
+    Ok(Some(EdgeUvExtremes {
         start,
         start_weight: Some(start_weight),
         end,
         end_weight: Some(end_weight),
-    })
+    }))
 }
 
 /// `GetEdgeUVExtremes(pEdgeuse, rStart, rEnd)`: [`edge_uv_extremes`] without weights.
