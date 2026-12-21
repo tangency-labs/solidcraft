@@ -762,3 +762,115 @@ only after the user starts it, and always gives them back on Escape.
 
 A docked panel showing a screen (the same frames in a plugin panel, with the pointer) builds on the
 same worker and contract, as its own small step.
+
+## Amendment 4: guided panels
+
+| | |
+|---|---|
+| Status | Draft, open for comment |
+| Started | 2026-12-20 |
+| Implements | one capability per section below, each its own PR |
+
+A guided panel walks someone through a task beside the model: a lesson for a new user, a shop's
+own setup steps, a checklist that waits for the user to do each step and then moves on. It is a
+docked panel plugin (section 1, amendment 2) that reads the design and the view, points at what to
+do next, and reacts when the user has done it. Most of that works today. This amendment lists only
+what such a plugin still can't do, as nine separate additive capabilities. Each follows amendment
+1's [rules for every new capability](#rules-for-every-new-capability): nothing that loads today
+changes, a host without the capability refuses it with the existing message, and each one is shown
+on the install confirmation.
+
+The rule from section 1 still holds for all nine: **data in, commands out.** The plugin describes,
+and the host draws and acts. None of these lets a plugin pass as host UI, edit from an event, or run
+when the user hasn't opened it.
+
+### 4a. Controls panels from a compiled plugin
+
+[Amendment 2](#amendment-2-the-widget-vocabulary-comes-from-the-ui-kit) and
+[#23968](https://github.com/tangency-labs/solidcraft/pull/23968) gave panels the UI kit's controls,
+with `set-controls` to replace a tree. A compiled component still can't declare a `controls` panel
+through the WIT, and the host compares each run's `describe` with the manifest, so a component can
+only use the older widget list. The fix is a `controls` case in the WIT panel kind and the same
+checks the JSON form already gets. Related: [#35181](https://github.com/tangency-labs/solidcraft/issues/35181)
+(controls built from data at run time) and [#27001](https://github.com/tangency-labs/solidcraft/issues/27001).
+
+### 4b. Text and pictures in a panel
+
+A step needs a few lines of explanation and, often, a small picture. Three kit controls are asked
+for: a `paragraph` that wraps to the panel's width (plain text, the plugin's own words, never a
+link), a `heading` level above the existing label role, and an `image` from the plugin's package,
+shown at most the panel's width and checked like amendment 1's textures (size cap, decoded by the
+host, nothing animated). [#33495](https://github.com/tangency-labs/solidcraft/issues/33495), pictures
+from granted folders, is a different case and stays separate.
+
+### 4c. Reading the view
+
+[#18387](https://github.com/tangency-labs/solidcraft/pull/18387) lets a plugin move the camera with a
+view command. A guided step also needs to know where the user is looking ("turn the part so the
+hole faces you"). Proposed: a read-only `view.camera` query (eye, target, up, projection) and a
+`view.changed` listener event under section 1's listener rules: open panels only, debounced, read
+commands only, one pending call at most.
+
+### 4d. Pointing at the app's own controls
+
+"Click Extrude" works better when Extrude is marked. Proposed: a `ui.point_at` call that names a
+host command id or a fixed place (the timeline's marker, the Browser), and the host draws its own
+marker around it until the user acts or the step changes. The plugin never learns where things are
+on screen, never draws over host UI itself, and can't click anything. It needs no command group,
+because it changes nothing.
+
+### 4e. Timers for an open panel
+
+RFC 0002 section 6d leaves timers out of the background role, and that stays. A guided panel needs
+two small things while it is open: a one-shot callback ("show a hint if nothing happened for 20
+seconds") and a slow tick for playing a short demonstration. Proposed: `timer.after(ms, entry)` and
+`timer.every(ms, entry)` for open panels only, at least 250 ms apart, a handful per plugin, cancelled
+when the panel closes, and run under the event budget. A plugin asking for timers in the background
+role is still refused.
+
+### 4f. A fresh design to practise in
+
+A lesson should start in its own new tab, so the user's work is never touched. Today that needs the
+`designs` command group. Proposed: a narrower `design.new_tab` that opens an empty design (or a
+design from the plugin's own package) in a new tab, with the plugin's name in the tab's title. It
+can't open, read or close any other tab.
+
+### 4g. Plugins in the web build
+
+Plugins run on desktop only today, so a guided panel can't help anyone trying SolidCraft in the
+browser. Proposed: a browser execution backend for the same `craft:plugin` world, so one package runs
+on both, with the same manifest, permissions, budgets and errors. It is the largest item here and amends
+[RFC 0002](0002-plugins.md) section 3's runtime table. We're building it to the current runtime's
+interfaces, so it lands as a second backend, not a second plugin API.
+
+### 4h. Bundled and featured plugins
+
+A first-run lesson only helps if it's there on first run. Two options, for the maintainers to
+choose between: a plugin bundled with the app that the user can turn off or remove like any other,
+or a short featured list in Preferences › Plugins and the Workshop ([RFC 0017](0017-workshop.md))
+that installs with one click and the usual confirmation. Builds that install from a file only
+([#26362](https://github.com/tangency-labs/solidcraft/pull/26362)) would show neither.
+
+### 4i. Undoing a plugin's own step
+
+A guided step that ran a command for the user ("let me make the sketch for you") should be able to
+offer "undo that". Proposed: a plugin may undo only the steps its own entries made, newest first,
+and only while nothing else has been done since. Related: [#34427](https://github.com/tangency-labs/solidcraft/issues/34427)
+(undo by name) and [#34630](https://github.com/tangency-labs/solidcraft/issues/34630) (reading the undo steps).
+
+### Open work this leans on
+
+The panel controls in [#35535](https://github.com/tangency-labs/solidcraft/pull/35535),
+[#35536](https://github.com/tangency-labs/solidcraft/pull/35536),
+[#34446](https://github.com/tangency-labs/solidcraft/pull/34446),
+[#25116](https://github.com/tangency-labs/solidcraft/pull/25116) and
+[#26169](https://github.com/tangency-labs/solidcraft/pull/26169) are their authors' work and are
+not changed here. A guided panel uses whatever of them lands.
+
+### Open questions
+
+1. **Order.** We suggest 4a, 4b, 4c and 4e first (they are small and cover most lessons), then 4d,
+   4f and 4i, then 4h and 4g. Open.
+2. **4h.** Bundled, featured, or neither? Open.
+3. **4d.** Should the marker be allowed on any command, or only on commands the plugin lists in its
+   manifest and shows on the approval screen? Open.
