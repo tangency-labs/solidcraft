@@ -3399,7 +3399,7 @@ fn standing_references(
         .get("base")
         .and_then(vec3)
         .ok_or_else(|| bad(cmd, format!("`references` place a {what} by its `base` given as numbers, not length expressions")))?;
-    Ok((point_expr(referenced_centre(s, cmd, &references, at, -axis)?), references))
+    Ok((point_expr(referenced_centre(s, cmd, &references, at, -axis, &[])?), references))
 }
 
 /// What [`edge_points`] found: a point on each edge, in its body's frame, and the body the
@@ -8044,7 +8044,13 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     };
     // Placed by its reference edges: drilled where their distances put it, which `position`
     // then keeps. The edges must be straight edges at the given points, and cross.
-    let position = if references.is_empty() { position } else { referenced_centre(s, cmd, &references, position, direction)? };
+    // The origin reference measures on one of the bodies the hole names (#34880 review), as
+    // evaluation takes it from the hole's participants.
+    let named = match string_list(cmd, p, "participants")? {
+        v if v.is_empty() => string_list(cmd, p, "targets")?,
+        v => v,
+    };
+    let position = if references.is_empty() { position } else { referenced_centre(s, cmd, &references, position, direction, &named)? };
     // The diameter: given, or the tapped thread's drill as the thread service gives it, or an ISO
     // 273 clearance hole for a bolt size (close, normal or loose fit).
     // A diameter number out of range says so, rather than that none was given (#9625).
@@ -8423,7 +8429,7 @@ fn runout_param(s: &Session, p: &Value, cmd: &str, key: &str) -> Result<Option<s
 /// Where reference edges (#37) put a hole's (or a cylinder's or a cone's) centre picked at `at` on a flat
 /// face, `dir` into it: at their distances from the edges, which must be straight edges at the
 /// given points, and cross.
-fn referenced_centre(s: &Session, cmd: &str, references: &[solidcraft_doc::HoleReference], at: Vec3, dir: Vec3) -> Result<Vec3> {
+fn referenced_centre(s: &Session, cmd: &str, references: &[solidcraft_doc::HoleReference], at: Vec3, dir: Vec3, scope: &[String]) -> Result<Vec3> {
     let st = s.model.state();
     // A reference circle (#18047): on its centre, moved by the offset.
     if let [r] = references
@@ -8431,20 +8437,30 @@ fn referenced_centre(s: &Session, cmd: &str, references: &[solidcraft_doc::HoleR
     {
         // The base itself must lie on the face the origin is measured on: the face is looked
         // up at the base, which may pick a face it is off, and the centre alone would pass
-        // (#34880 review), as an off-face hole position is refused.
-        // (A hole's position is checked, and snapped, before this.)
-        if r.datum == Some(solidcraft_doc::HoleDatum::Origin)
-            && cmd != "solid.hole"
-            && solidcraft_doc::hole_reference::on_origin_face(&st, at, dir, at).map_err(|e| bad(cmd, e.to_string()))? == Some(false)
-        {
-            return Err(bad(cmd, format!("`base` [{}, {}, {}] lies off the face the origin reference is measured on", at.x, at.y, at.z)));
+        // (#34880 review), as an off-face hole position is refused. No flat face there at all is
+        // refused too: the centre would replace the base, and evaluation would then find a face
+        // at the centre instead (#34880 review). (A hole's position is checked, and snapped,
+        // before this.)
+        if r.datum == Some(solidcraft_doc::HoleDatum::Origin) && cmd != "solid.hole" {
+            match solidcraft_doc::hole_reference::on_origin_face(&st, at, dir, at, scope).map_err(|e| bad(cmd, e.to_string()))? {
+                Some(true) => {}
+                Some(false) => {
+                    return Err(bad(cmd, format!("`base` [{}, {}, {}] lies off the face the origin reference is measured on", at.x, at.y, at.z)));
+                }
+                None => {
+                    return Err(bad(
+                        cmd,
+                        "the origin reference places a cylinder's or cone's base on a flat face, and there is no flat face at this point: a base in empty space is placed from the origin by its own point",
+                    ));
+                }
+            }
         }
         let mut offset = [0.0; 2];
         for (v, e) in offset.iter_mut().zip([&o.x, &o.y]) {
             *v = built_length(s, &s.doc.with_design_unit(e, Kind::Length)).map_err(|e| bad(cmd, format!("`references`: {e}")))?;
         }
         let frame = if r.datum == Some(solidcraft_doc::HoleDatum::Origin) {
-            solidcraft_doc::hole_reference::origin_frame(&st, at, dir, r.datum_frame.as_ref())
+            solidcraft_doc::hole_reference::origin_frame(&st, at, dir, r.datum_frame.as_ref(), scope)
         } else {
             solidcraft_doc::hole_reference::circle_frame(&st, at, dir, (r.edge.0, None), true)
         }
@@ -8454,7 +8470,7 @@ fn referenced_centre(s: &Session, cmd: &str, references: &[solidcraft_doc::HoleR
         // before the centre replaces the position: evaluation then finds the face at the centre,
         // which may be another body's face at the same height (#34880 review).
         if r.datum == Some(solidcraft_doc::HoleDatum::Origin)
-            && solidcraft_doc::hole_reference::on_origin_face(&st, at, dir, centre).map_err(|e| bad(cmd, e.to_string()))? == Some(false)
+            && solidcraft_doc::hole_reference::on_origin_face(&st, at, dir, centre, scope).map_err(|e| bad(cmd, e.to_string()))? == Some(false)
         {
             return Err(bad(cmd, format!("the origin reference's offset puts the {} off its face", placed_what(cmd))));
         }

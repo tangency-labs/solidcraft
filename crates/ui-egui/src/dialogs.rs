@@ -12333,8 +12333,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                     "solid.cylinder" | "solid.coil" | "solid.cone" => {
                         // A saved base of formulas that still gives this point (the face and the
                         // place not picked again) is sent as written, so it goes on following its
-                        // parameters (#34880 review).
-                        let written = d.extra.get("base").filter(|b| saved_base_is(s, b, point)).cloned();
+                        // parameters (#34880 review). Not with references: those place a base
+                        // given as numbers, so the point goes as numbers (#34880 review).
+                        let written = d.extra.get("base").filter(|b| crate::hole_refs::params(d).is_empty() && saved_base_is(s, b, point)).cloned();
                         p.insert("base".into(), written.unwrap_or_else(|| pt(point)));
                         if let Some(n) = normal.filter(|_| *cmd != "solid.coil" || !d.extra.contains_key("axis")) {
                             // An axis of expressions (#18822) that still points along the face's

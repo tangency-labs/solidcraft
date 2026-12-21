@@ -190,13 +190,13 @@ pub fn reference_frame_with(st: &ModelState, at: Vec3, dir: Vec3, refs: &[LineRe
 /// (a seed resolved as the body was carried, [`datum_origin`]) the origin and the world
 /// directions the offsets start from move and turn with it. It names the body the hole is
 /// drilled into and no edge.
-pub fn origin_frame(st: &ModelState, at: Vec3, dir: Vec3, carry: Option<&crate::Mat>) -> Result<CircleFrame> {
+pub fn origin_frame(st: &ModelState, at: Vec3, dir: Vec3, carry: Option<&crate::Mat>, scope: &[String]) -> Result<CircleFrame> {
     let origin = datum_origin(carry);
     let down: Vec3 = solidcraft_kernel::affine::directed_unit(dir.into()).ok_or_else(|| DocError::Invalid("hole direction".into()))?.into();
     if !at.is_finite() {
         return Err(DocError::Invalid("the origin reference needs a finite hole point".into()));
     }
-    let b = body_for(st, at, &[])?.ok_or_else(|| {
+    let b = body_in(st, at, scope)?.ok_or_else(|| {
         DocError::Invalid(
             "the origin reference places a hole, or a cylinder's or cone's base, on a flat face, and no body is there: a base in empty space is placed from the origin by its own point".into(),
         )
@@ -331,9 +331,9 @@ pub fn on_reference_face(st: &ModelState, frame: &ReferenceFrame, p: Vec3) -> bo
 /// nothing (#34880 review). `None` where no such face is found at `at`: a base in empty space,
 /// which a placement that must lie on a face refuses (#34880 review), while a hole replayed in
 /// its own opening does not ask.
-pub fn on_origin_face(st: &ModelState, at: Vec3, dir: Vec3, p: Vec3) -> Result<Option<bool>> {
+pub fn on_origin_face(st: &ModelState, at: Vec3, dir: Vec3, p: Vec3, scope: &[String]) -> Result<Option<bool>> {
     let down: Vec3 = solidcraft_kernel::affine::directed_unit(dir.into()).ok_or_else(|| DocError::Invalid("hole direction".into()))?.into();
-    let Some(b) = body_for(st, at, &[])? else { return Ok(None) };
+    let Some(b) = body_in(st, at, scope)? else { return Ok(None) };
     let Some((face, _, _)) = flat_face(b, at, down, &[])? else { return Ok(None) };
     Ok(Some(lies_on_face(b, face, p)))
 }
@@ -416,9 +416,22 @@ pub fn datum_origin(carry: Option<&crate::Mat>) -> Vec3 {
 /// The (non-mesh) body whose surface is nearest `p`; of the bodies equally near (parts that touch
 /// at `p`), the one the `edges` run along, so a reference edge picked on one part is not looked
 /// for on the part beside it.
+/// The body the origin reference of a feature at `p` measures on ([`body_for`]), among the bodies
+/// `scope` names when it names any: a hole that names the bodies it cuts takes its face there, so a
+/// body overlapping them at `p` that the hole leaves alone can't take it (#34880 review). Empty or
+/// `["*"]`: every body.
+fn body_in<'a>(st: &'a ModelState, p: Vec3, scope: &[String]) -> Result<Option<&'a ModelBody>> {
+    body_among(st, p, &[], |name| scope.is_empty() || scope.iter().any(|s| s == "*" || s == name))
+}
+
 fn body_for<'a>(st: &'a ModelState, p: Vec3, edges: &[Vec3]) -> Result<Option<&'a ModelBody>> {
+    body_among(st, p, edges, |_| true)
+}
+
+/// [`body_for`] over the bodies `keep` accepts by name.
+fn body_among<'a>(st: &'a ModelState, p: Vec3, edges: &[Vec3], keep: impl Fn(&str) -> bool) -> Result<Option<&'a ModelBody>> {
     let mut near = Vec::new();
-    for b in st.bodies.iter().filter(|b| !b.body.is_mesh()) {
+    for b in st.bodies.iter().filter(|b| !b.body.is_mesh() && keep(&b.name)) {
         if let Some((d, _)) = nearest_exact_face(b, p)? {
             near.push((d, b));
         }

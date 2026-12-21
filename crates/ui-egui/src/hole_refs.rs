@@ -745,7 +745,7 @@ fn datum_place(
             Some(o) => [length(&o.x)?, length(&o.y)?],
             None => [0.0, 0.0],
         };
-        return solidcraft_engine::doc::hole_reference::origin_frame(&st, at, dir, frame).ok()?.place(offset).ok();
+        return solidcraft_engine::doc::hole_reference::origin_frame(&st, at, dir, frame, &[]).ok()?.place(offset).ok();
     }
     let distances: Option<Vec<f64>> = refs.iter().map(|r| length(&r.distance)).collect();
     let lines = solidcraft_engine::doc::hole_reference::line_refs(refs, names, frame);
@@ -796,7 +796,7 @@ fn keep_up(s: &Session, d: &mut Dialog) {
     if let [r] = kept.as_mut_slice()
         && r.datum == Some(solidcraft_engine::doc::HoleDatum::Origin)
     {
-        let Ok(origin) = solidcraft_engine::doc::hole_reference::origin_frame(&st, p, dir, frame.as_ref()) else { return };
+        let Ok(origin) = solidcraft_engine::doc::hole_reference::origin_frame(&st, p, dir, frame.as_ref(), &[]) else { return };
         let [x, y] = origin.offset_of(p);
         // measured in mm: written with its unit, so a design in inches reads it as measured
         let (x, y) = (crate::length_input::model(&s.doc, x), crate::length_input::model(&s.doc, y));

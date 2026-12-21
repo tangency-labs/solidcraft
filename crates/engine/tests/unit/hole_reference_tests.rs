@@ -633,6 +633,44 @@ fn a_cylinder_on_an_axis_whose_base_is_off_its_face_is_refused() {
     assert!(solid_at(&s, Vec3::new(25.0, 20.0, 12.5)), "the cylinder stands 25 mm from the Y axis");
 }
 
+/// #34880 review: a cylinder whose `base` finds no flat face under the origin reference is
+/// refused, not placed at the offset. Plate A is the 50 × 40 × 10 box at the origin, plate B the
+/// same box 70 mm along X and 10 mm up. The base (10, 8, 20) is 10 mm over A, the nearest body,
+/// on no face; the offset (80, 5) puts the centre on B's top, where evaluation would then find a
+/// face and build it. A base on A's top with an offset on it builds.
+#[test]
+fn a_cylinder_whose_base_is_on_no_face_under_the_origin_reference_is_refused() {
+    let mut s = plate();
+    run(&mut s, "solid.box", json!({"length": 50, "width": 40, "height": 10, "corner": [70, 0, 10], "operation": "new", "body_name": "B"}));
+    let before = s.doc.features.len();
+    let cylinder = |base: Value, offset: Value| json!({"base": base, "axis": [0, 0, 1], "radius": 2, "height": 5, "operation": "new", "references": [{"origin": true, "offset": offset}]});
+    match s.execute("solid.cylinder", &cylinder(json!([10, 8, 20]), json!([80, 5]))) {
+        Err(e) => assert!(e.to_string().contains("no flat face at this point"), "{e}"),
+        Ok(_) => panic!("a base on no face is refused"),
+    }
+    assert_eq!(s.doc.features.len(), before, "nothing was added");
+    run(&mut s, "solid.cylinder", cylinder(json!([10, 8, 10]), json!([30, 20])));
+    assert!(solid_at(&s, Vec3::new(30.0, 20.0, 12.5)), "the cylinder stands on A at the offset");
+}
+
+/// #34880 review: a hole that names the body it cuts measures its origin reference on that body.
+/// A (20 × 40 × 10) and B (50 × 40 × 10) are separate bodies at the origin, their tops level. A
+/// hole picked at (10, 8) on the top, cutting B, with the origin offset (30, 20): the centre is
+/// on B's top and off A's. Taken on A, the body found first at the pick, it was refused as off
+/// its face; it is drilled in B at (30, 20).
+#[test]
+fn a_holes_origin_reference_measures_on_the_body_it_cuts() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "A"}));
+    run(&mut s, "solid.box", json!({"length": 50, "width": 40, "height": 10, "corner": [0, 0, 0], "operation": "new", "body_name": "B"}));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [10, 8, 10], "diameter": 5, "depth": 4, "targets": ["B"], "references": [{"origin": true, "offset": [30, 20]}]}),
+    );
+    bore_at(&s, 30.0, 20.0, 10.0);
+}
+
 /// #34880 review: an offset from the design's origin that takes the hole's centre off the face it
 /// was picked on is refused with that reason, as reference edges' distances are, and adds nothing.
 /// The plate's top is 50 x 40 from the origin: (80, 5) is off it, (45, 35) on it.
