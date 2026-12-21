@@ -4791,11 +4791,12 @@ mod tests {
     /// written with `run --save --allow-errors`, which saves no model ("feature Loft has an
     /// error"). This build squares the ends of flat open sections (the make family's pending
     /// result version, `make-open-planar-loft-square-ends.txt`), so on open the loft builds: one
-    /// sheet face with 4 edges and 4 vertices, to the bit the surface the same loft gives built
-    /// here. It leaves the arc along P's normal: sewn onto the arc's extrusion 10 up from P, the
-    /// seam along the arc is G1 at `inspect.continuity`'s default 1°, with a worst normal angle
-    /// under 1e-4° as [`a_surface_loft_meets_the_extrusion_of_its_section_with_the_continuity_asked`]
-    /// holds a G1 end; the same loft with g0 ends meets that extrusion at a crease.
+    /// sheet face with 4 edges and 4 vertices, as the same loft built here, with its area to the
+    /// bit. It leaves the arc along P's normal: sewn onto the arc's extrusion 10 up from P, the
+    /// seam along the arc is G1 at `inspect.continuity`'s default 1° at all 65 stations, with a
+    /// worst normal angle under 1e-4° as
+    /// [`a_surface_loft_meets_the_extrusion_of_its_section_with_the_continuity_asked`] holds a G1
+    /// end; the same loft with g0 ends meets that extrusion at a crease.
     #[test]
     fn a_g1_surface_loft_between_open_curved_sections_saved_refused_by_0_69_0_builds_on_open() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/surface-loft-g1-arc-to-spline-0.69.0.sc");
@@ -4805,17 +4806,17 @@ mod tests {
         assert!(matches!(opened.doc.find_feature("Loft").unwrap().kind, FeatureKind::SurfaceLoft { sampled_ends: false, .. }));
         let error = opened.model.results.iter().find(|r| r.id == id).and_then(|r| r.error.clone());
         assert_eq!(error, None, "the loft 0.69.0 refused builds on open");
-        let state = opened.world_state().unwrap();
-        let sheet = &state.body("Sheet").unwrap().body;
-        assert!(sheet.is_surface());
-        assert_eq!((sheet.face_count(), sheet.edge_count(), sheet.vertex_count(), sheet.shell_count()), (1, 4, 4, 1));
-
-        let loft = |g: &str| {
-            json!({"sections": [{"sketch": "B", "curves": ["a1"]}, {"sketch": "A", "curves": ["s1"]}], "continuity": [g, "g0"], "name": "Loft", "body_name": "Sheet"})
+        let loft = |g: &str| json!({"sections": [{"sketch": "B", "curves": ["a1"]}, {"sketch": "A", "curves": ["s1"]}], "continuity": [g, "g0"], "name": "Loft", "body_name": "Sheet"});
+        let topology = |s: &Session| {
+            let state = s.world_state().unwrap();
+            let sheet = &state.body("Sheet").unwrap().body;
+            (sheet.is_surface(), sheet.face_count(), sheet.edge_count(), sheet.vertex_count(), sheet.shell_count())
         };
         let mut fresh = Session::default();
         spline_and_arc_50_apart(&mut fresh);
         run(&mut fresh, "surface.loft", loft("g1"));
+        assert_eq!(topology(&opened), (true, 1, 4, 4, 1), "one sheet face");
+        assert_eq!(topology(&fresh), topology(&opened));
         assert_eq!(area(&opened, "Sheet").to_bits(), area(&fresh, "Sheet").to_bits(), "the loft built here");
 
         // The seam with the arc's extrusion, picked at the arc's through point.
@@ -4824,6 +4825,7 @@ mod tests {
             run(s, "surface.stitch", json!({"bodies": ["Wall", "Sheet"]}));
             let v = run(s, "inspect.continuity", json!({"body": "Wall", "edges": [[20.0, 11.0, 50.0]], "samples": 65}));
             let e = v["bodies"][0]["edges"].as_array().and_then(|a| a.first()).cloned().unwrap_or_default();
+            assert_eq!(e["samples"].as_u64(), Some(65), "every station measured: {e}");
             (e["order"].as_str().unwrap_or_default().to_string(), e["normal_angle_deg"]["value"].as_f64().unwrap_or(f64::NAN))
         };
         let (order, angle) = seam(&mut opened);
@@ -4831,6 +4833,7 @@ mod tests {
         let mut g0 = Session::default();
         spline_and_arc_50_apart(&mut g0);
         run(&mut g0, "surface.loft", loft("g0"));
+        assert_eq!(topology(&g0), (true, 1, 4, 4, 1));
         let (order, angle) = seam(&mut g0);
         assert!(order == "g0" && angle > 1.0, "a g0 end creases: {order}, {angle} deg");
     }
