@@ -26,7 +26,7 @@ libm = "0.2.16"
 
 [dev-dependencies]
 # The expected measures' written form (`expected_measure`), as the kernel cases write it.
-serde_json = { version = "1", features = ["float_roundtrip"] }
+serde_json = { workspace = true }
 
 [lints]
 workspace = true
