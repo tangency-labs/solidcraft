@@ -182,6 +182,13 @@ pub enum WeldNotice {
     /// spot, plug, stud or surfacing weld has no length to lay them along, and a tack weld is laid
     /// out by its own length and pitch or count.
     SpansNotShown,
+    /// A row of resistance spots along an edge (#24180 W48) lies closer than ISO 14373 recommends
+    /// ([`SpotRowRule`]): the distance `value`, where `passes` would pass. The row builds.
+    SpotRow {
+        rule: SpotRowRule,
+        value: f64,
+        passes: f64,
+    },
     /// The weld saves a From/To ([`crate::weld::WeldSettings::extent`]), which fillet, butt, edge
     /// and seam welds along one straight run or one edge build for now: it is built whole.
     ExtentNotShown,
@@ -665,6 +672,17 @@ impl std::fmt::Display for WeldNotice {
     }
 }
 
+/// Which distance of a row of spots ([`WeldNotice::SpotRow`]) is under ISO 14373's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpotRowRule {
+    /// An end spot to the end of its edge, against 1.25 d (clause 11).
+    EndGap,
+    /// The spots' centres in from the edge (the row's `o`), against 1.25 d (clause 7).
+    Inset,
+    /// Spot to spot, centre to centre, against 16 t of the thinnest sheet (clause 7).
+    Spacing,
+}
+
 /// A notice as the user is told it ([`WeldNotice::told`]): a stable code the panel words, and the
 /// numbers its words take, by name.
 #[derive(Debug, Clone, PartialEq)]
@@ -704,6 +722,15 @@ impl WeldNotice {
             WeldNotice::HoleUnderToe { joint, part } => {
                 Some(Told { code: "hole_under_toe", values: vec![("joint", *joint as f64)], words: vec![("part", part.clone())] })
             }
+            WeldNotice::SpotRow { rule, value, passes } => Some(Told {
+                code: match rule {
+                    SpotRowRule::EndGap => "row_end_gap",
+                    SpotRowRule::Inset => "row_inset",
+                    SpotRowRule::Spacing => "row_spacing",
+                },
+                values: vec![("value", *value), ("passes", *passes)],
+                words: vec![("source", ISO_14373.to_owned())],
+            }),
             WeldNotice::JointsLost { count, why } => {
                 Some(Told { code: "joints_lost", values: vec![("count", *count as f64)], words: vec![("why", why.clone())] })
             }
@@ -3761,7 +3788,7 @@ fn spot_stand_in(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Vec<Body>>
     if !matches!(heat(s), Ok(Heat::Resistance)) {
         return None;
     }
-    let (_, top, places) = spot_places(s, parts).ok()?;
+    let (_, top, places, _) = spot_places(s, parts).ok()?;
     let d = size(s, "d").ok()?;
     // the spots left out are not shown (pg2-4)
     let skipped = left_out(s);
@@ -8093,9 +8120,142 @@ fn fit_up(notice: SpotNotice, projection: Option<usize>, order: &[usize], parts:
     WeldNotice::FitUp { part, projection, notice }
 }
 
-/// A spot weld's picks in `point`, the top sheet (its index in `parts`), and its spots' places on
-/// it: each face and point (points picked, vertices or sketch points, replace the clicks).
-fn spot_places(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<(Vec<Picked>, usize, Vec<(usize, [f64; 3])>)> {
+/// How far a row's spots lie, for the checks against ISO 14373 ([`row_notices`]): from the
+/// edge's ends (none on a closed edge), from each other centre to centre (none for one spot),
+/// and in from the edge.
+#[derive(Debug, Clone, Copy)]
+struct RowLayout {
+    end_gap: Option<f64>,
+    spacing: Option<f64>,
+    inset: f64,
+}
+
+/// ISO 14373, clauses 7 and 11, as @AlexanderMech gave them on #32481: a spot's centre should lie
+/// at least 1.25 spot diameters from the end of the flange and from its edge, and spots at least
+/// 16 sheet thicknesses apart. "Should", not "shall": the row builds, with a notice.
+const ISO_14373_END_AND_EDGE_D: f64 = 1.25;
+const ISO_14373_SPACING_T: f64 = 16.0;
+const ISO_14373: &str = "ISO 14373, clauses 7 and 11";
+/// How far (mm) a row's line may stray from the exact offset of its edge.
+const OFFSET_TOLERANCE: f64 = 1e-4;
+
+/// The spots of a row (#24180 W48): along the edge of the top sheet `body` picked in `line`, on its
+/// row line `o` mm in from it on the face clicked beside it in `point` (the kernel's offset of the
+/// edge along the face). The row is measured on that line, where the spots are: with `n` it is
+/// shared out evenly, a spot in the middle of each share; with `e` one every `e` mm, the row
+/// centred on an open edge, from the line's start round a closed one (a hole's rim), so no place
+/// comes twice. Each place is on the face, by its exact surface.
+fn spot_row(s: &WeldSettings, line: &[Picked], points: &[Picked], top: usize, body: &Body) -> Result<(Vec<(usize, [f64; 3])>, RowLayout)> {
+    let [edge] = line else {
+        return Err(WeldBuildRefusal::Picks("a row of spots is laid along one edge in `line`"));
+    };
+    if !edge.edge || edge.part != top {
+        return Err(WeldBuildRefusal::Picks("a row of spots is laid along an edge of the top sheet in `line`"));
+    }
+    let face = points
+        .iter()
+        .find(|p| p.part == top && !p.edge)
+        .ok_or(WeldBuildRefusal::Picks("a row of spots needs a click in `point` on the top sheet's face beside its edge"))?;
+    let beside = at(face)?;
+    if body.edge_exact(edge.index).is_none() {
+        return Err(WeldBuildRefusal::Picks("the row's edge is not in the top sheet"));
+    }
+    let inset = size(s, "o")?;
+    // the row's line: the edge offset `o` into the clicked face along it, by the kernel (into the
+    // face on each side of the edge's own, a hole's rim included); cut short, it would bunch the
+    // spots, so it is refused
+    let (middle, _) = solidcraft_kernel::datum::point_along_edge(body, edge.index, 0.5)?;
+    let line =
+        solidcraft_kernel::offset_on_face(body, face.index, solidcraft_kernel::OffsetFrom::Edge(middle), inset, beside.into(), OFFSET_TOLERANCE)
+            .ok()
+            .filter(|o| !o.clipped && !o.curves.is_empty())
+            .ok_or(WeldBuildRefusal::Picks("the row's spots, `o` in from its edge, fall off the face beside it: give a smaller `o`"))?;
+    // measured where the spots lie: on the line, longer than the edge round a hole's rim, shorter
+    // in from a disc's rim
+    let mut length = 0.0;
+    for (curve, range) in &line.curves {
+        length += solidcraft_kernel::curves::arc_length(curve, Some(*range)).unwrap_or(f64::NAN);
+    }
+    if !(length.is_finite() && length > 0.0) {
+        return Err(WeldBuildRefusal::Picks("the row's line has no length"));
+    }
+    // closed (a hole's rim) where the edge ends where it starts
+    let mut ends = solidcraft_geom::Aabb3::EMPTY;
+    for fraction in [0.0, 1.0] {
+        ends.add(solidcraft_kernel::datum::point_along_edge(body, edge.index, fraction)?.0);
+    }
+    let closed = ends.diagonal() <= TOUCH;
+    let too_many = WeldBuildRefusal::Picks("a row of spots by pitch would lay more than 10000 spots: give a larger pitch");
+    let (fractions, end_gap, spacing): (Vec<f64>, Option<f64>, f64) = match (s.size.get("n"), s.size.get("e")) {
+        (Some(&n), _) => {
+            // validated a whole number from 1 to MAX_ROW_SPOTS
+            let n = n.clamp(1.0, crate::weld::MAX_ROW_SPOTS) as usize;
+            let share = length / n as f64;
+            ((0..n).map(|i| (i as f64 + 0.5) / n as f64).collect(), (!closed).then_some(share / 2.0), share)
+        }
+        (None, Some(&pitch)) if closed => {
+            // round a closed edge: one every pitch from its start, the last at least a pitch
+            // before the start again (a whole number of pitches: exactly one)
+            let n = (length / pitch * (1.0 + 1e-9)).floor().max(1.0);
+            if n > crate::weld::MAX_ROW_SPOTS {
+                return Err(too_many);
+            }
+            ((0..n as usize).map(|i| i as f64 * pitch / length).collect(), None, pitch)
+        }
+        (None, Some(&pitch)) => {
+            let n = (length / pitch).floor() + 1.0;
+            if n > crate::weld::MAX_ROW_SPOTS {
+                return Err(too_many);
+            }
+            let first = (length - (n - 1.0) * pitch) / 2.0;
+            ((0..n as usize).map(|i| (first + i as f64 * pitch) / length).collect(), Some(first), pitch)
+        }
+        (None, None) => return Err(WeldBuildRefusal::NoSize("e")),
+    };
+    let layout = RowLayout { end_gap, spacing: (fractions.len() > 1).then_some(spacing), inset };
+    let places = fractions
+        .into_iter()
+        .map(|fraction| {
+            let (p, _) = solidcraft_kernel::datum::point_along_curves(&line.curves, fraction)?;
+            let onto = body
+                .point_lies_on_face(face.index, p, TOUCH)
+                .ok()
+                .flatten()
+                .ok_or(WeldBuildRefusal::Picks("a spot of the row falls off the face beside its edge"))?;
+            Ok((face.index, [onto.x, onto.y, onto.z]))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok((places, layout))
+}
+
+/// A row's distances under ISO 14373's ([`ISO_14373`]) for spots of diameter `d` through sheets
+/// the thinnest of which is `t` thick (the draft does not say which sheet; the thinner, as AWS
+/// C1.1 takes it for spacing), each with the least that would pass.
+fn row_notices(layout: RowLayout, d: f64, t: Option<f64>) -> Vec<WeldNotice> {
+    let near = ISO_14373_END_AND_EDGE_D * d;
+    let mut notices = Vec::new();
+    if let Some(gap) = layout.end_gap.filter(|&g| g < near) {
+        notices.push(WeldNotice::SpotRow { rule: SpotRowRule::EndGap, value: gap, passes: near });
+    }
+    if layout.inset < near {
+        notices.push(WeldNotice::SpotRow { rule: SpotRowRule::Inset, value: layout.inset, passes: near });
+    }
+    if let (Some(spacing), Some(t)) = (layout.spacing, t) {
+        let apart = ISO_14373_SPACING_T * t;
+        if spacing < apart {
+            notices.push(WeldNotice::SpotRow { rule: SpotRowRule::Spacing, value: spacing, passes: apart });
+        }
+    }
+    notices
+}
+
+/// A spot weld's picks in `point`, the top sheet (its index in `parts`), its spots' places on it
+/// (each face and point) and, for a row along an edge (W48), how far its spots lie.
+type SpotPlaces = (Vec<Picked>, usize, Vec<(usize, [f64; 3])>, Option<RowLayout>);
+
+/// A spot weld's [`SpotPlaces`]: a row along an edge (W48), else points picked (vertices or
+/// sketch points) in place of the clicks, else the clicks.
+fn spot_places(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<SpotPlaces> {
     let points = picked(s, "point", parts)?;
     if points.iter().any(|p| p.edge) {
         return Err(WeldBuildRefusal::Picks("a spot is picked on a face or at a point, not on an edge"));
@@ -8110,8 +8270,16 @@ fn spot_places(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<(Vec<Picked>
         (None, None) => return Err(WeldBuildRefusal::Picks("a spot weld needs a place on the top sheet in `point`")),
     };
     let body = parts[top].1;
-    // the places: points picked (vertices, sketch points) replace the clicks on the top sheet
-    let places: Vec<(usize, [f64; 3])> = if fixed.is_empty() {
+    // the places: a row along an edge (W48), else points picked (vertices, sketch points) in place
+    // of the clicks on the top sheet, else the clicks
+    // a row is a spot weld with its inset o; one saved before rows with a `line` pick and no o
+    // builds its clicked spots, as it did
+    let mut layout = None;
+    let places: Vec<(usize, [f64; 3])> = if s.size.contains_key("o") {
+        let (places, row) = spot_row(s, &picked(s, "line", parts)?, &points, top, body)?;
+        layout = Some(row);
+        places
+    } else if fixed.is_empty() {
         points.iter().filter(|p| p.part == top).map(|p| Ok((p.index, at(p)?))).collect::<Result<_>>()?
     } else {
         fixed
@@ -8130,12 +8298,12 @@ fn spot_places(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<(Vec<Picked>
             })
             .collect::<Result<_>>()?
     };
-    Ok((points, top, places))
+    Ok((points, top, places, layout))
 }
 
 fn spot(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
     let _span = solidcraft_profile::span("weld", "spot");
-    let (points, top, places) = spot_places(s, parts)?;
+    let (points, top, places, layout) = spot_places(s, parts)?;
     let area = picked(s, "area", parts)?;
     let body = parts[top].1;
     // the spots numbered in the order placed; the ones left out are not built (pg2-4)
@@ -8164,6 +8332,8 @@ fn spot(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
     let mut alone = 0;
     match heat(s)? {
         Heat::Resistance => {
+            // the thinnest sheet of the first spot's stack, for a row's spacing
+            let mut thinnest: Option<f64> = None;
             for &(face, at) in &places {
                 // as found (W24) on flat sheets, else on curved ones; on sheets found (not picked),
                 // one apart past the second is not of the stack
@@ -8186,6 +8356,13 @@ fn spot(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
                     Err(e) => return Err(e),
                 };
                 let sheets: Vec<&Body> = order.iter().map(|&i| parts[i].1).collect();
+                let stack = match &on {
+                    SpotOn::Exact { site, .. } => &site.sheets,
+                    SpotOn::Found(found) => &found.site.sheets,
+                };
+                if thinnest.is_none() {
+                    thinnest = stack.iter().map(|x| x.thickness).reduce(f64::min);
+                }
                 match on {
                     SpotOn::Exact { site, notices } => {
                         let style = spot_look(s).style().within(d, site.room);
@@ -8204,6 +8381,9 @@ fn spot(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
                         built.notices.extend(found.notices.iter().map(|&n| fit_up(n, None, &order, parts)));
                     }
                 }
+            }
+            if let Some(row) = layout {
+                built.notices.extend(row_notices(row, d, thinnest));
             }
         }
         Heat::Fusion(shape) => {

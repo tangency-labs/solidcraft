@@ -2071,6 +2071,62 @@ fn join_touching_along_an_edge_keeps_a_separate_body() {
     assert_eq!(s.model.state().bodies.len(), 2);
 }
 
+/// #34911: two parallel cylinders overlapping by one tolerance (0.00001 mm) or tangent over a
+/// shorter span meet along a line, not at a point; both the join result and `document.inspect`
+/// (which `solidcraft-cli eval` reports) carry the line-contact notice, while a true point contact
+/// between two spheres still says `at_point`.
+#[test]
+fn join_touching_along_a_line_reports_along_line_and_inspect_shows_notice() {
+    let inv_sqrt2 = 1.0 / 2.0_f64.sqrt();
+    let tilted_tan = 10.0 * inv_sqrt2;
+    let tilted_ov = 9.99999 * inv_sqrt2;
+    let axial_shift = 0.5 * inv_sqrt2;
+    for (label, base1, height1, base2, height2, axis) in [
+        ("origin 0.00001 mm overlap", [0.0, 0.0, -30.0], 60.0, [9.99999, 0.0, -30.0], 60.0, [0.0, 0.0, 1.0]),
+        ("same height 0.00001 mm overlap", [26.0, 0.0, -30.0], 60.0, [35.99999, 0.0, -30.0], 60.0, [0.0, 0.0, 1.0]),
+        ("shorter height 0.00001 mm overlap", [26.0, 0.0, -30.0], 60.0, [35.99999, 0.0, -10.0], 20.0, [0.0, 0.0, 1.0]),
+        ("shorter height exact tangent", [26.0, 0.0, -30.0], 60.0, [36.0, 0.0, -10.0], 20.0, [0.0, 0.0, 1.0]),
+        ("tilted short discs 0.00001 mm overlap (height < radius)", [0.0, 0.0, 0.0], 2.0, [tilted_ov, 0.0, -tilted_ov], 2.0, [1.0, 0.0, 1.0]),
+        (
+            "tilted short discs staggered exact tangent (height < radius)",
+            [0.0, 0.0, 0.0],
+            3.0,
+            [tilted_tan + axial_shift, 0.0, -tilted_tan + axial_shift],
+            2.0,
+            [1.0, 0.0, 1.0],
+        ),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 5, "height": height1, "base": base1, "axis": axis, "operation": "new", "body_name": "Cyl"}));
+        let r = run(
+            &mut s,
+            "solid.cylinder",
+            json!({"radius": 5, "height": height2, "base": base2, "axis": axis, "operation": "join", "targets": ["Cyl"]}),
+        );
+        assert_eq!(r["notice"]["contact"], "along_line", "{label}: {r}");
+        assert_eq!(r["notice"]["message"], "These bodies only touch along a line, so they were kept as separate bodies.", "{label}: {r}");
+        assert_eq!(r["notice"]["action"]["params"]["set"], json!({"touching": "one_body"}), "{label}: {r}");
+        assert_eq!(s.model.state().bodies.len(), 2, "{label}");
+
+        for detail in [json!({}), json!({"timeline": "summary"})] {
+            let insp = run(&mut s, "document.inspect", detail);
+            let row = &insp["timeline"][1];
+            assert_eq!(row["notice"]["contact"], "along_line", "{label}: {row}");
+            assert_eq!(row["notice"]["message"], "These bodies only touch along a line, so they were kept as separate bodies.", "{label}: {row}");
+            assert_eq!(row["notice"]["action"]["params"]["set"], json!({"touching": "one_body"}), "{label}: {row}");
+            assert!(insp["timeline"][0].get("notice").is_none(), "{label}: first feature has no notice");
+        }
+    }
+
+    // Two spheres tangent at one point still report a point contact.
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"radius": 5, "center": [0, 0, 0], "operation": "new", "body_name": "S"}));
+    let r = run(&mut s, "solid.sphere", json!({"radius": 5, "center": [10, 0, 0], "operation": "join", "targets": ["S"]}));
+    assert_eq!(r["notice"]["contact"], "at_point", "{r}");
+    let insp = run(&mut s, "document.inspect", json!({}));
+    assert_eq!(insp["timeline"][1]["notice"]["contact"], "at_point", "{insp}");
+}
+
 /// A 1 mm floor extruded into a through hole, from the sketch the plate was extruded from: the
 /// disc's wall lies on the hole's and its foot in the plate's bottom face. A wedge extruded
 /// sideways on top keeps the plate from being a prism along Z (the 2D route would take it
@@ -2201,6 +2257,7 @@ fn join_of_a_lobed_disc_pattern_is_not_refused() {
     assert!(rel(got, want) < 1e-3, "{got} vs {want}");
 }
 
+mod ball_corner_delete_saved;
 mod barrel_join;
 mod blend_fit;
 mod chamfer_open_rim_saved;
@@ -2212,11 +2269,13 @@ mod drafted_off_xy_saved;
 mod flush_join_loft;
 mod gltf_import;
 mod import_component;
+mod join_copies_saved;
 mod kernel_pool;
 mod kicad_import;
 mod large_step_import;
 mod loft_ring;
 mod loft_spacing;
+mod midsurface_blend_pairs_saved;
 mod mirror_placed;
 mod mirror_planes;
 #[cfg(not(target_arch = "wasm32"))]
@@ -4485,6 +4544,44 @@ fn hole_direction_accepts_numeric_vectors_and_the_default() {
     }
 }
 
+/// #34092: a barrel turned from an arc of radius 50 through (20, 0) and (17.69696, ±15), its
+/// centre 30 past the axis: its side is the lemon of a torus of ring radius 30 and tube radius 50.
+/// Read as that torus or not, a hole placed on the side drills as it did before (by the facet
+/// there, within its chord of the outward normal (48, 0, 14) / 50 = (0.96, 0, 0.28) off the
+/// middle) and its entry is found on the side's exact surface as before: the same directions and
+/// the same volume as on main.
+#[test]
+fn a_hole_off_a_barrels_middle_drills_as_it_did_before_the_side_was_a_torus() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Profile"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, -15], [17.69696, -15]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [17.69696, -15], "through": [20, 0], "end": [17.69696, 15]}));
+    run(&mut s, "sketch.line", json!({"points": [[17.69696, 15], [0, 15], [0, -15]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Profile", "axis": "Z", "angle": "360 deg", "operation": "new", "body_name": "Barrel"}));
+    // What main (1fd6504826) drills and removes, where the side had no analytic surface.
+    let on_main_dirs = [
+        [-0.959999997699, 0.000000000000, -0.280000007888],
+        [-0.959999997699, -0.000000000000, 0.280000007888],
+        [-1.000000000000, -0.000000000000, 0.000000000000],
+    ];
+    let on_main_volume = 59.344694442;
+    let st = s.model.state();
+    let points = [([18.0, 0.0, 14.0], [-0.96, 0.0, -0.28]), ([18.0, 0.0, -14.0], [-0.96, 0.0, 0.28]), ([20.0, 0.0, 0.0], [-1.0, 0.0, 0.0])];
+    for ((at, want), main) in points.into_iter().zip(on_main_dirs) {
+        let got = solidcraft_doc::hole_direction_at(&st, cad_values::Vec3::new(at[0], at[1], at[2]), &[]).unwrap();
+        eprintln!("barrel hole at {at:?} drills ({:.12}, {:.12}, {:.12})", got.x, got.y, got.z);
+        let off = |w: [f64; 3]| (got.x - w[0]).abs().max((got.y - w[1]).abs()).max((got.z - w[2]).abs());
+        assert!(off(want) < 1e-2, "at {at:?}: drills {got:?}, want {want:?}");
+        assert!(off(main) < 1e-9, "at {at:?}: drills {got:?}, main {main:?}");
+    }
+    let before = volume(&mut s);
+    run(&mut s, "solid.hole", json!({"position": [18, 0, 14], "diameter": 4, "depth": 5, "name": "Side"}));
+    let removed = before - volume(&mut s);
+    eprintln!("barrel hole removes {removed:.9} mm³");
+    assert!(removed > 0.0 && (removed - on_main_volume).abs() <= 1e-6 * on_main_volume, "removed {removed}, main {on_main_volume}");
+}
+
 /// Sketch-point holes ignore `direction` unless they use the Single hole mode.
 #[test]
 fn hole_direction_is_checked_for_single_sketch_holes() {
@@ -4866,6 +4963,32 @@ fn section_analysis() {
     assert!(s.execute("inspect.section", &json!({"plane": {"normal": [0, 1, 0]}, "at": 1})).is_err());
     run(&mut s, "inspect.section", json!({"clear": true}));
     assert!(Arc::ptr_eq(&doc, &s.doc) && !s.is_dirty());
+}
+
+/// A true-or-false parameter of a Section Analysis that is not true or false is refused with its
+/// name, not read as left out: `"flip": "yes"` hid the wrong side and `"clear": 1` made a plane
+/// instead of clearing, each without a word. Left out and null still mean "not given".
+#[test]
+fn section_analysis_refuses_a_flag_it_cannot_read() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
+    let refused = |s: &mut Session, p: Value| s.execute("inspect.section", &p).unwrap_err().to_string();
+    for key in ["flip", "hatch", "add", "clear"] {
+        for v in [json!("yes"), json!(1), json!([true])] {
+            let why = refused(&mut s, json!({"plane": "XY", key: v}));
+            assert!(why.contains(&format!("`{key}` must be true or false")), "{key} {v}: {why}");
+        }
+    }
+    assert!(s.section.is_empty(), "a refused section leaves none on show: {:?}", s.section);
+    // Not given: left out or null.
+    let made = run(&mut s, "inspect.section", json!({"plane": "XY", "flip": null, "hatch": null}));
+    assert_eq!((made["section"]["normal"].clone(), made["section"]["hatch"].clone()), (json!([0.0, 0.0, 1.0]), json!(true)), "{made}");
+    // A flag given as a boolean is applied.
+    let made = run(&mut s, "inspect.section", json!({"plane": "XY", "flip": true, "hatch": false}));
+    assert_eq!((made["section"]["normal"].clone(), made["section"]["hatch"].clone()), (json!([0.0, 0.0, -1.0]), json!(false)), "{made}");
+    run(&mut s, "inspect.section.save", json!({"name": "kept"}));
+    let why = s.execute("inspect.section.show", &json!({"section": "kept", "add": "yes"})).unwrap_err().to_string();
+    assert!(why.contains("`add` must be true or false"), "{why}");
 }
 
 /// A section's distance is positive into the part: from a face's outward plane a positive
@@ -5990,6 +6113,37 @@ fn a_pipe_wall_that_is_not_a_thickness_says_what_a_wall_is() {
     let e = s.execute("solid.pipe", &json!({"path_sketch": "Path", "path": ["l1"], "diameter": 8, "wall": "hollow"})).unwrap_err().to_string();
     assert!(e.contains("must be a thickness"), "{e}");
     assert!(!e.contains("unknown parameter"), "{e}");
+}
+
+/// A pipe wall of zero or less was refused with "thinner than the radius", a cause it does not have.
+/// It is now refused as not a positive thickness, and a wall as thick as the radius keeps the old words.
+#[test]
+fn a_pipe_wall_of_zero_or_less_is_refused_as_not_positive() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 0]], "ids": ["l1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let mut wrong = Vec::new();
+    // The diameter 8 makes the radius 4.
+    for (wall, says, not) in [
+        (json!(0), "positive thickness", "thinner than the radius"),
+        (json!(-1), "positive thickness", "thinner than the radius"),
+        (json!("-0.5 mm"), "positive thickness", "thinner than the radius"),
+        (json!(4), "thinner than the radius", "positive thickness"),
+        (json!(5), "thinner than the radius", "positive thickness"),
+    ] {
+        match s.execute("solid.pipe", &json!({"path_sketch": "Path", "path": ["l1"], "diameter": 8, "wall": wall})) {
+            Ok(_) => wrong.push(format!("wall {wall}: was accepted")),
+            Err(e) => {
+                let e = e.to_string();
+                if !e.contains(says) || e.contains(not) {
+                    wrong.push(format!("wall {wall}: {e}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert!(s.model.state().bodies.is_empty(), "a refused pipe leaves no body");
 }
 
 /// A Bounding Solid of listed bodies (no `contents`), as every saved design has it, keeps the box

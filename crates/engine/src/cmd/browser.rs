@@ -4116,6 +4116,7 @@ fn redefine_after(s: &mut Session, id: u64, plane: u64, p: &Value, cmd: &str) ->
     let mut out = redefine_in_place(&mut moved, id, p, cmd)?;
     s.doc = moved.doc;
     s.pending_moves = moved.pending_moves;
+    s.exploded = moved.exploded;
     let note = format!("{sketch} moved after {plane_name} in the timeline, because {later}");
     out.note = Some(match out.note.take() {
         Some(frame) => format!("{note}; {frame}"),
@@ -4220,6 +4221,8 @@ fn redefine_in_place(s: &mut Session, id: u64, p: &Value, cmd: &str) -> Result<R
     trial.refresh();
     s.doc = trial.doc;
     s.pending_moves = trial.pending_moves;
+    // The trial's joint solve moves a shown view's placements with the parts (`joints.rs`).
+    s.exploded = trial.exploded;
     s.pending_move_records = trial.pending_move_records;
 
     let attachment = s.doc.feature(id).and_then(|feature| match &feature.kind {
@@ -4319,6 +4322,51 @@ mod tests {
             run(&mut s, "edit.redo", json!({}));
             assert!(!s.construction_visible("Mid") && !s.construction_visible("Deck"), "{kind}");
         }
+    }
+
+    /// A deleted construction's hide goes with it: the next one takes its default name and
+    /// starts shown. Undo brings the deleted one back hidden.
+    #[test]
+    fn a_new_construction_does_not_take_a_deleted_constructions_hide() {
+        for (kind, params) in
+            [("construct.plane.offset", json!({"base": "XY", "offset": 2})), ("construct.axis.two_planes", json!({"a": "XZ", "b": "YZ"}))]
+        {
+            for delete in ["timeline.delete", "component.delete"] {
+                let mut s = Session::default();
+                let component = run(&mut s, "component.create", json!({"name": "K"}))["component"].clone();
+                let old = run(&mut s, kind, params.clone())["feature"].as_u64().unwrap();
+                let name = s.doc.feature(old).unwrap().name.clone();
+                run(&mut s, "browser.visibility", json!({"items": [name], "visible": false}));
+                match delete {
+                    "component.delete" => run(&mut s, delete, json!({"component": component})),
+                    _ => run(&mut s, delete, json!({"feature": old})),
+                };
+                run(&mut s, "component.activate", json!({"component": 0}));
+                let new = run(&mut s, kind, params.clone())["feature"].as_u64().unwrap();
+                assert_eq!(s.doc.feature(new).unwrap().name, name, "{kind} {delete}: the new one takes the freed name");
+                assert!(s.construction_visible(&name), "{kind} {delete}: {:?}", s.visibility.hidden_origin);
+                while s.doc.feature(old).is_none() {
+                    run(&mut s, "edit.undo", json!({}));
+                }
+                assert!(!s.construction_visible(&name), "{kind} {delete}: undo gives the deleted one back hidden");
+            }
+        }
+    }
+
+    /// A component's origin item is hidden under its own key (`o:<placement>/origin/X`), which
+    /// no delete frees: deleting a construction that was given that name leaves the hide in place.
+    #[test]
+    fn deleting_a_construction_named_like_an_origin_key_keeps_that_keys_hide() {
+        let mut s = Session::default();
+        let placed = run(&mut s, "component.create", json!({"name": "P"}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let key = format!("o:{placed}/origin/X");
+        let axis = run(&mut s, "construct.axis.two_planes", json!({"a": "XZ", "b": "YZ"}))["feature"].as_u64().unwrap();
+        run(&mut s, "timeline.rename", json!({"feature": axis, "name": key}));
+        s.visibility.hidden_origin.push(key.clone());
+        run(&mut s, "timeline.delete", json!({"feature": axis}));
+        assert!(s.doc.feature(axis).is_none());
+        assert_eq!(s.visibility.hidden_origin, [key], "the placement's own X axis stays hidden");
     }
 
     fn names(s: &Session) -> Vec<String> {
