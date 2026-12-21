@@ -3591,6 +3591,9 @@ fn blend_impl_in(
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
                 return Err(e)
             }
+            // The single round is decided by the seam crossing. Once selected,
+            // its build or contract failure is the answer.
+            Err(e) if single_round => return Err(e),
             Ok(None) | Err(_) => {}
         }
     }
@@ -7296,7 +7299,8 @@ pub fn rolled_off_other_face(
 /// [`Contract::Closed`]: the topology test). `body` takes the result only if nothing has opened
 /// it to change since the copy ([`Body::take_from_unchanged`]), and the faces the blends made (those holding the middle of
 /// each blend's face at its edge's middle) are returned by index in its native face list.
-/// `None`, `body` untouched, where there is no plan or a step gives nothing.
+/// `None` where no plan was established. A selected plan that produces no body
+/// gives [`Error::Empty`]. Both leave `body` untouched.
 ///
 /// # Errors
 /// The kernel's errors from the queries, the prisms, the booleans and the classification;
@@ -7320,45 +7324,76 @@ fn blend_running_out(
         Blend::Round => RunOutKind::Round,
         _ => return Ok(None),
     };
-    // one copy, and how often `body` had been opened to change when it was taken: the plan and
-    // the build read only the copy, the picks through `order` mapped onto the copy's own edges
-    // (a copy numbers its entities afresh); unordered, the copy's lists are in the body's order
-    let (snapshot, copied_order, seen) = if let Some(o) = order {
-        let (copy, mapped, seen) = body.copy_counted_with_order(o)?;
-        (copy, Some(mapped), seen)
-    } else {
-        let (copy, seen) = body.copy_counted()?;
-        (copy, None, seen)
-    };
-    let planned = with_body("blend_running_out", &snapshot, |k, b| {
-        let edge_order = copied_order
-            .as_ref()
-            .map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
-        let mut picked = Vec::with_capacity(edges.len());
-        for &i in edges {
-            match edge_order.get(i) {
-                Some(&e) if b.edge_list().contains(&e) => picked.push(e),
-                _ => return Ok(Ok(None)),
+    let probe = || {
+        // one copy, and how often `body` had been opened to change when it was taken: the plan and
+        // the build read only the copy, the picks through `order` mapped onto the copy's own edges
+        // (a copy numbers its entities afresh); unordered, the copy's lists are in the body's order
+        let (snapshot, copied_order, seen) = if let Some(o) = order {
+            let (copy, mapped, seen) = body.copy_counted_with_order(o)?;
+            (copy, Some(mapped), seen)
+        } else {
+            let (copy, seen) = body.copy_counted()?;
+            (copy, None, seen)
+        };
+        let plans = with_body("blend_running_out", &snapshot, |k, b| {
+            let edge_order = copied_order
+                .as_ref()
+                .map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
+            let mut picked = Vec::with_capacity(edges.len());
+            for &i in edges {
+                match edge_order.get(i) {
+                    Some(&e) if b.edge_list().contains(&e) => picked.push(e),
+                    _ => return Ok(None),
+                }
             }
-        }
-        let planned = match which {
-            RunOutPlan::PastNarrowEnds => plan_past_narrow_ends(k, b, &picked, kind, each)?,
-            RunOutPlan::PastSwallowedEdges => plan_past_swallowed_edges(k, b, &picked, kind, each)?,
-            RunOutPlan::Refused => plan(k, b, &picked, kind, each)?,
-            RunOutPlan::PastNarrowSide { keep_edges } => match kind {
-                RunOutKind::Round => plan_past_narrow_side(k, b, &picked, each, keep_edges)?,
-                RunOutKind::Chamfer => None,
-            },
-        };
-        let Some(plans) = planned else {
-            return Ok(Ok(None));
-        };
-        let expect = blend_expect(k, b, contract)?.judged_by(judge);
-        Ok(Ok::<_, Error>(Some((plans, expect))))
-    })??;
-    let Some((plans, expect)) = planned else {
-        return Ok(None);
+            let planned = match which {
+                RunOutPlan::PastNarrowEnds => plan_past_narrow_ends(k, b, &picked, kind, each)?,
+                RunOutPlan::PastSwallowedEdges => {
+                    plan_past_swallowed_edges(k, b, &picked, kind, each)?
+                }
+                RunOutPlan::Refused => plan(k, b, &picked, kind, each)?,
+                RunOutPlan::PastNarrowSide { keep_edges } => match kind {
+                    RunOutKind::Round => plan_past_narrow_side(k, b, &picked, each, keep_edges)?,
+                    RunOutKind::Chamfer => None,
+                },
+            };
+            Ok(planned)
+        })?;
+        Ok(plans.map(|plans| (snapshot, seen, plans)))
     };
+    run_out_if_planned(probe(), |(snapshot, seen, plans)| {
+        build_run_out(body, snapshot, seen, &plans, contract, judge)
+    })
+}
+
+/// An inconclusive geometry query leaves the decision to the session. After
+/// selection a failed cut, fill or contract check is a build failure, even
+/// when a boolean completed successfully with no pieces.
+fn run_out_if_planned<P>(
+    planned: Result<Option<P>>,
+    build: impl FnOnce(P) -> Result<Option<Vec<usize>>>,
+) -> Result<Option<Vec<usize>>> {
+    match planned {
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
+        Ok(None) | Err(_) => Ok(None),
+        Ok(Some(plan)) => build(plan)?.ok_or(Error::Empty).map(Some),
+    }
+}
+
+/// Build only on the counted snapshot and commit it after all checks pass.
+fn build_run_out(
+    body: &Body,
+    snapshot: Body,
+    seen: u64,
+    plans: &[solidcore::blend::run_out::RunOut],
+    contract: Contract,
+    judge: Option<FinishJudge>,
+) -> Result<Option<Vec<usize>>> {
+    let expect = with_body("blend_running_out", &snapshot, |k, b| {
+        Ok(Ok::<_, Error>(
+            blend_expect(k, b, contract)?.judged_by(judge),
+        ))
+    })??;
     // a chain cut together finds its pieces in the part as it was, before any is cut
     let before = if plans.iter().any(|p| p.cut_together) {
         Some(snapshot.copy()?)
@@ -7366,7 +7401,7 @@ fn blend_running_out(
         None
     };
     let mut out = snapshot;
-    for p in &plans {
+    for p in plans {
         let prism = Prism::of(p);
         if let Some(before) = before.as_ref().filter(|_| p.cut_together) {
             let Some(cut) = cut_pieces_of(&out, before, &prism, p)? else {
@@ -7392,7 +7427,7 @@ fn blend_running_out(
             |k: &mut Kernel, b: &mut Brep| -> solidcore::Result<Vec<(usize, FaceId)>> {
                 let mut made = Vec::new();
                 for (i, &f) in b.face_list().to_vec().iter().enumerate() {
-                    for p in &plans {
+                    for p in plans {
                         if solidcore::query::face::p1::point_on_face(
                             k,
                             b,
