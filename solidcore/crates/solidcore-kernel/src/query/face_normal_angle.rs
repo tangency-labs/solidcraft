@@ -1876,6 +1876,44 @@ mod tests {
         );
     }
 
+    /// A direction stored in the top binade (`1e308`, up to `f64::MAX`) is scaled to the same
+    /// direction as a unit one and answers as it does (a review of #36095: its `2^-1023` has
+    /// no normal form, so it was turned away and answered nothing).
+    #[test]
+    fn a_direction_as_long_as_a_float_can_be_answers_as_its_unit_direction_does() {
+        let top = f64::from_bits(2046 << 52);
+        for d in [
+            Vec3::new(0.0, 0.0, f64::MAX),
+            Vec3::new(top, -top, 3.0),
+            Vec3::new(1e308, 0.0, -1e-300),
+        ] {
+            let s = scaled_direction(d).unwrap();
+            let m = s.x.abs().max(s.y.abs()).max(s.z.abs());
+            assert!((1.0..2.0).contains(&m), "{d:?} scaled to {s:?}");
+            assert!(
+                s.x * d.x >= 0.0 && s.y * d.y >= 0.0 && s.z * d.z >= 0.0,
+                "{d:?} to {s:?}"
+            );
+        }
+        let mut k = Kernel::default();
+        for (lean, angle) in [
+            (0.02, FRAC_PI_2 + HUNDREDTH),
+            (0.02, FRAC_PI_2 + 0.03 * PI / 180.0),
+        ] {
+            let (surface, d) = flat_and_leaning(lean * PI / 180.0);
+            let (mut b, f) = sheet_on(&mut k, surface, 1e-6).unwrap();
+            let fu = up_use(&k, &b, f);
+            let unit = normal_angle_past(&k, &mut b, f, fu, d, angle).unwrap();
+            let long = normal_angle_past(&k, &mut b, f, fu, d * 1e308, angle).unwrap();
+            assert!(unit.is_some(), "{lean}° at {angle}: {unit:?}");
+            assert_eq!(
+                std::mem::discriminant(&unit.unwrap()),
+                std::mem::discriminant(&long.unwrap()),
+                "{lean}° at {angle}"
+            );
+        }
+    }
+
     /// A surface other than a net is read from its proved interval: a whole sphere's normals
     /// straddle any angle (nothing proved), and a ball patch's (a cap about the pole, its
     /// interval from `+x` tight) are nowhere past its upper end and somewhere past less than its
