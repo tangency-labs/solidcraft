@@ -543,15 +543,20 @@ fn a_disc_pulled_back_is_a_smaller_disc() {
             ..
         })
     ));
-    // pulled back 10, its radius, the circle closes to its centre: folds too
-    assert!(matches!(
-        shrink_trim(&mut k, &b, f, &[e], 10.0),
+    // pulled back 10, its radius, the circle closes to its centre: folds too, naming the longest
+    // that builds: 10, less at most [`short_of`] (measured: 9.5e-6 short, the search's step)
+    match shrink_trim(&mut k, &b, f, &[e], 10.0) {
         Err(SolidError::ExtendRefused {
             refusal: ExtendRefusal::Folds,
             distance: Some(l),
             ..
-        }) if l < 10.0
-    ));
+        }) => assert!(
+            l < 10.0 && 10.0 - l <= short_of(b.tolerance(), 10.0),
+            "{l} (tol {})",
+            b.tolerance()
+        ),
+        other => panic!("{other:?}"),
+    }
 }
 
 /// The square with its corner (20, 20) chamfered 2 (the chamfer from (20, 18) to (18, 20)), its
