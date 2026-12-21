@@ -1741,8 +1741,7 @@ impl<I: Copy + PartialEq, L: FlagLink> PairProbArray<I, L> {
         let link = self.base.obj_prob_flag;
         let flag = |x: Option<I>| -> Result<u64> {
             let x = x.ok_or_else(|| SolidError::invalid_input(OP_PAIR, "read past the end"))?;
-            let link =
-                link.ok_or_else(|| SolidError::invalid_input(OP_PAIR, "no member flag"))?;
+            let link = link.ok_or_else(|| SolidError::invalid_input(OP_PAIR, "no member flag"))?;
             Ok(link.get(store.props(x)?))
         };
         // One pass over the list (#35833): `read` walks it, the members kept are moved down
@@ -4429,8 +4428,7 @@ mod tests {
             curr_cnt += 1;
 
             // when this coincident pair contains the TgtElement
-            if me.base.prob_array.get(ii) == Some(&e)
-                || me.base.prob_array.get(ii + 1) == Some(&e)
+            if me.base.prob_array.get(ii) == Some(&e) || me.base.prob_array.get(ii + 1) == Some(&e)
             {
                 me.base.prob_array.drain(ii..ii + 2);
                 curr_cnt -= 1;
@@ -4471,9 +4469,7 @@ mod tests {
         let mut checked = 0;
         for len in 0..=6u32 {
             for code in 0..4usize.pow(len) {
-                let list: Vec<_> = (0..len)
-                    .map(|k| ids[(code / 4usize.pow(k)) % 4])
-                    .collect();
+                let list: Vec<_> = (0..len).map(|k| ids[(code / 4usize.pow(k)) % 4]).collect();
                 for &e in &ids {
                     let mut new = seed.clone();
                     new.base.prob_array = list.clone();
@@ -4490,7 +4486,10 @@ mod tests {
                 }
             }
         }
-        assert_eq!(checked, 4 * (1..=6).map(|n| 4usize.pow(n)).sum::<usize>() + 4);
+        assert_eq!(
+            checked,
+            4 * (1..=6).map(|n| 4usize.pow(n)).sum::<usize>() + 4
+        );
     }
 
     #[test]
