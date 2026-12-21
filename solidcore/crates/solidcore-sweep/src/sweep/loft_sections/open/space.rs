@@ -171,7 +171,7 @@ impl OpenSeg for PathSpan {
         }
     }
     fn cut(&self, ts: &[f64]) -> Option<Vec<Self>> {
-        let mut out = Vec::with_capacity(ts.len() + 1);
+        let mut out = Vec::new();
         let (mut rest, mut done) = (*self, 0.0);
         for &t in ts {
             if !(t > done && t < 1.0) {
