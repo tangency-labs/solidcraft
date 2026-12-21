@@ -779,6 +779,15 @@ fn keep_up(s: &Session, d: &mut Dialog) {
     let frame = datum_world(s, component_of(s, d), &refs.kept);
     let kept = references_now(s, p, Some(dir), &refs.kept, &names, frame.as_ref());
     if unmoved {
+        // the marker taken onto the face where it is now, as opening the editor takes it
+        // (`hole_start`): a parameter that moved the face would leave it at the old height,
+        // inside or above the part (#34880 review)
+        let p = match d.editing.and_then(|(id, _)| s.doc.features.iter().find(|f| f.id == id)) {
+            Some(f) if matches!(f.kind, solidcraft_engine::doc::FeatureKind::Hole { .. }) => {
+                solidcraft_engine::doc::hole_start(&crate::open_meshing::session_world(s), f, p, dir)
+            }
+            _ => p,
+        };
         let now = datum_place(s, p, dir, &kept, &names, frame.as_ref());
         if let Some(q) = now {
             set_place(d, q);

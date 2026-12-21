@@ -119,6 +119,14 @@ pub fn reference_frame(st: &ModelState, at: Vec3, dir: Vec3, edges: &[(Vec3, Opt
 /// hole is on, as for an edge the face does not border. [`ReferenceFrame::edges`] lists the
 /// edges found, in order, without the axes.
 pub fn reference_frame_with(st: &ModelState, at: Vec3, dir: Vec3, refs: &[LineRef], exact: bool) -> Result<ReferenceFrame> {
+    reference_frame_in(st, at, dir, refs, exact, &[])
+}
+
+/// [`reference_frame_with`] on one of the bodies `scope` names, when it names any (as
+/// [`origin_frame`] takes its body): a feature that names the bodies it cuts measures its
+/// references on them, so a body overlapping them at `at` that it leaves alone can't take the
+/// face (#34880 review). Empty or `["*"]`: every body.
+pub fn reference_frame_in(st: &ModelState, at: Vec3, dir: Vec3, refs: &[LineRef], exact: bool, scope: &[String]) -> Result<ReferenceFrame> {
     if refs.len() > MAX_HOLE_REFERENCES {
         return Err(DocError::Invalid(format!("a hole takes at most {MAX_HOLE_REFERENCES} reference edges")));
     }
@@ -131,7 +139,8 @@ pub fn reference_frame_with(st: &ModelState, at: Vec3, dir: Vec3, refs: &[LineRe
         return Err(DocError::Invalid("reference edges need finite points".into()));
     }
     let points: Vec<Vec3> = refs.iter().filter_map(|r| if let LineRef::Edge(p, _) = r { Some(*p) } else { None }).collect();
-    let b = body_for(st, at, &points)?.ok_or_else(|| DocError::Invalid("no body at the hole for its reference edges".into()))?;
+    let b = body_among(st, at, &points, |name| in_scope(scope, name))?
+        .ok_or_else(|| DocError::Invalid("no body at the hole for its reference edges".into()))?;
     let size = b.body.size().max(1e-9);
     // Each reference's edge, `None` for an axis; the edges count from 1 in the messages, in the
     // order the references are given.
@@ -421,7 +430,12 @@ pub fn datum_origin(carry: Option<&crate::Mat>) -> Vec3 {
 /// body overlapping them at `p` that the hole leaves alone can't take it (#34880 review). Empty or
 /// `["*"]`: every body.
 fn body_in<'a>(st: &'a ModelState, p: Vec3, scope: &[String]) -> Result<Option<&'a ModelBody>> {
-    body_among(st, p, &[], |name| scope.is_empty() || scope.iter().any(|s| s == "*" || s == name))
+    body_among(st, p, &[], |name| in_scope(scope, name))
+}
+
+/// Whether the body `name` is among those `scope` names: every body for an empty scope or `*`.
+fn in_scope(scope: &[String], name: &str) -> bool {
+    scope.is_empty() || scope.iter().any(|s| s == "*" || s == name)
 }
 
 fn body_for<'a>(st: &'a ModelState, p: Vec3, edges: &[Vec3]) -> Result<Option<&'a ModelBody>> {

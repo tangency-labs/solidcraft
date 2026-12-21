@@ -671,6 +671,41 @@ fn a_holes_origin_reference_measures_on_the_body_it_cuts() {
     bore_at(&s, 30.0, 20.0, 10.0);
 }
 
+/// #34880 review: a hole that names the body it cuts measures its axis reference on that body
+/// too. A (20 × 40 × 10) and B (50 × 40 × 10) are separate bodies at the origin, their tops
+/// level. A hole picked at (10, 8) on the top, cutting B, 30 from the Y axis: the centre (30, 8)
+/// is on B's top and off A's. Taken on A, the body found first at the pick, it was refused as off
+/// its face; it is drilled in B at (30, 8).
+#[test]
+fn a_holes_axis_reference_measures_on_the_body_it_cuts() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "A"}));
+    run(&mut s, "solid.box", json!({"length": 50, "width": 40, "height": 10, "corner": [0, 0, 0], "operation": "new", "body_name": "B"}));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [10, 8, 10], "diameter": 5, "depth": 4, "targets": ["B"], "references": [{"axis": "y", "distance": 30}]}),
+    );
+    bore_at(&s, 30.0, 8.0, 10.0);
+}
+
+/// #34880 review: a Cylinder that names the body it joins takes its origin reference on that
+/// body, as a hole does: on the same two bodies, a cylinder joined to B from (10, 8) on the top
+/// with the origin offset (30, 20) stands on B at (30, 20). Taken on A it was refused as off its
+/// face, both when made and when evaluated.
+#[test]
+fn a_cylinders_origin_reference_measures_on_the_body_it_cuts() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "A"}));
+    run(&mut s, "solid.box", json!({"length": 50, "width": 40, "height": 10, "corner": [0, 0, 0], "operation": "new", "body_name": "B"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [10, 8, 10], "axis": [0, 0, 1], "radius": 2, "height": 4, "operation": "join", "targets": ["B"], "references": [{"origin": true, "offset": [30, 20]}]}),
+    );
+    assert!(solid_at(&s, Vec3::new(30.0, 20.0, 12.0)), "the cylinder stands on B at (30, 20)");
+}
+
 /// #34880 review: an offset from the design's origin that takes the hole's centre off the face it
 /// was picked on is refused with that reason, as reference edges' distances are, and adds nothing.
 /// The plate's top is 50 x 40 from the origin: (80, 5) is off it, (45, 35) on it.

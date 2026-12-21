@@ -3417,7 +3417,12 @@ fn standing_references(
         .get("base")
         .and_then(vec3)
         .ok_or_else(|| bad(cmd, format!("`references` place a {what} by its `base` given as numbers, not length expressions")))?;
-    Ok((point_expr(referenced_centre(s, cmd, &references, at, -axis, &[])?), references))
+    // the bodies it cuts, as evaluation takes them from its participants (#34880 review)
+    let named = match string_list(cmd, p, "participants")? {
+        v if v.is_empty() => string_list(cmd, p, "targets")?,
+        v => v,
+    };
+    Ok((point_expr(referenced_centre(s, cmd, &references, at, -axis, &named)?), references))
 }
 
 /// What [`edge_points`] found: a point on each edge, in its body's frame, and the body the
@@ -8545,7 +8550,7 @@ fn referenced_centre(s: &Session, cmd: &str, references: &[solidcraft_doc::HoleR
     // The frame a move into a placed component gave the datums, as evaluation takes it.
     let framed = references.iter().find_map(|r| r.datum_frame.as_ref());
     let lines = solidcraft_doc::hole_reference::line_refs(references, &[], framed);
-    let frame = solidcraft_doc::hole_reference::reference_frame_with(&st, at, dir, &lines, true).map_err(|e| bad(cmd, e.to_string()))?;
+    let frame = solidcraft_doc::hole_reference::reference_frame_in(&st, at, dir, &lines, true, scope).map_err(|e| bad(cmd, e.to_string()))?;
     // With an axis among them, the base itself must lie on the face the distances are measured
     // on, as with the origin: the face is looked up at the base, which may pick a coplanar face
     // it is off, and the centre alone would pass (#34880 review). Edges alone keep their check.

@@ -681,6 +681,34 @@ fn a_parameter_that_moves_a_kept_edge_moves_its_point() {
     assert!((kept(&h)[0].x - 60.0).abs() < 1e-6, "the kept point follows the edge: {:?}", kept(&h));
 }
 
+/// #34880 review: a parameter that moves the face under a hole placed from the origin, while the
+/// hole is being edited, takes the placement marker onto the face where it is now: a hole 5, 5
+/// from the origin on a plate `H` = 10 mm high, `H` set to 15 meanwhile, has its marker at
+/// z = 15 and its origin reference kept. Before the fix the marker stayed at z = 10, inside the
+/// plate, and the next drag started from there.
+#[test]
+fn a_parameter_that_moves_the_face_under_an_origin_hole_moves_its_marker_onto_it() {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("parameters.add", json!({"name": "H", "expression": "10", "unit": "mm"})).unwrap();
+    h.app.run("solid.box", json!({"length": 50, "width": 40, "height": "H", "corner": [0, 0, 0]})).unwrap();
+    h.step(&json!({"call": "ui.view", "params": {"view": "top"}})).unwrap();
+    h.app.run("solid.hole", json!({"position": [5, 5, 10], "diameter": 2, "depth": 4, "references": [{"origin": true, "offset": [5, 5]}]})).unwrap();
+    h.settle();
+    let f = h.app.session.doc.features.last().unwrap().clone();
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": f.id}})).unwrap();
+    h.frames(4);
+    let p = place(&h);
+    assert!((p.z - 10.0).abs() < 1e-6, "opened on the top at z = 10: {p:?}");
+    h.app.run("parameters.change", json!({"name": "H", "expression": "15"})).unwrap();
+    h.frames(4);
+    let p = place(&h);
+    assert!((p.x - 5.0).abs() < 1e-6 && (p.y - 5.0).abs() < 1e-6 && (p.z - 15.0).abs() < 1e-6, "the marker is on the top at z = 15: {p:?}");
+    let g = h.app.session.doc.features.iter().find(|g| g.id == f.id).unwrap();
+    let FeatureKind::Hole { references, .. } = &g.kind else { panic!("a hole") };
+    assert!(references.len() == 1 && references[0].datum.is_some(), "the origin reference is kept: {references:?}");
+}
+
 /// #34880 review: an edge selected before Edit Feature does not replace a hole's saved origin
 /// reference. Edit Feature fills the Reference inputs from the selection, and OK sends a picked
 /// edge in place of the saved references. A hole 5, 5 from the origin, opened with the plate's

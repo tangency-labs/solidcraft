@@ -20054,6 +20054,10 @@ fn with_references(
         (c, m) => c.or(m).copied(),
     };
     let carry = both.as_ref();
+    // A feature that names the bodies it cuts (a Hole's, a Cylinder's or Cone's targets) measures
+    // its references on one of them (#34880 review).
+    let scope: &[String] =
+        if matches!(f.kind, FeatureKind::Hole { .. } | FeatureKind::Cylinder { .. } | FeatureKind::Cone { .. }) { &f.participants } else { &[] };
     // A reference circle (#18047): the centre is its centre, moved by the offset.
     if let [r] = references
         && let Some(o) = &r.circle
@@ -20062,8 +20066,6 @@ fn with_references(
         // The design's origin (#33236) is placed from as a circle's centre is, and its offset
         // must leave the centre on the face, as reference edges' distances must (#34880 review).
         if r.datum == Some(crate::HoleDatum::Origin) {
-            // a hole that names the bodies it cuts measures on one of them (#34880 review)
-            let scope: &[String] = if matches!(f.kind, FeatureKind::Hole { .. }) { &f.participants } else { &[] };
             let centre = crate::hole_reference::origin_frame(st, at, dir, carry, scope)?.place(offset)?;
             if on_face {
                 match crate::hole_reference::on_origin_face(st, at, dir, centre, scope)? {
@@ -20089,7 +20091,7 @@ fn with_references(
         distances.push(val(vals, &r.distance, Kind::Length)?);
     }
     let lines = crate::hole_reference::line_refs(references, &f.edge_names, carry);
-    let frame = crate::hole_reference::reference_frame_with(st, at, dir, &lines, false)?;
+    let frame = crate::hole_reference::reference_frame_in(st, at, dir, &lines, false, scope)?;
     let centre = frame.place(at, &distances)?;
     if on_face && !crate::hole_reference::on_reference_face(st, &frame, centre) {
         return Err(DocError::Invalid("the reference distances put the hole's centre off its face".into()));
