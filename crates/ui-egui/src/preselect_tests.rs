@@ -3406,7 +3406,8 @@ fn unstitch_edges_survive_edit_feature() {
 
 /// The same in a part moved by (20, 30, 40) (#34051): the tube's edge at (0, 0) in the part is
 /// picked where it is shown, (20, 30, 50); Edit Feature sends it back there, and OK leaves the
-/// feature as it was.
+/// feature as it was. With the part dragged 5 further along x and the drag not captured yet, it
+/// is shown, and sent back, at (25, 30, 50), and OK still leaves the feature as it was.
 #[test]
 fn unstitch_edges_survive_edit_feature_in_a_moved_part() {
     let mut app = app_with(json!([
@@ -3427,6 +3428,19 @@ fn unstitch_edges_survive_edit_feature_in_a_moved_part() {
     let shown: Vec<f64> = p["edges"][0].as_array().unwrap_or_else(|| panic!("{params}")).iter().filter_map(serde_json::Value::as_f64).collect();
     assert!(shown.len() == 3 && shown.iter().zip([20.0, 30.0, 50.0]).all(|(a, b)| (a - b).abs() < 1e-9), "{params}");
     assert!(p.get("edges_body").is_none(), "{params}");
+    app.session.execute(&command, &params).unwrap();
+    assert_eq!(app.session.doc.feature(feature.id).unwrap().kind, feature.kind);
+
+    let part = app.session.doc.find_component("Part").unwrap();
+    let occurrence = app.session.doc.occurrence_of(part).unwrap();
+    let (id, mut dragged) = (occurrence.id, occurrence.transform);
+    dragged[3][0] += 5.0;
+    app.session.pending_moves.insert(id, dragged);
+    let d = crate::dialogs::for_feature(&app, feature.id, None).unwrap();
+    let (command, params) = apply_commands(&app, &d).unwrap().remove(0);
+    let shown: Vec<f64> =
+        params["params"]["edges"][0].as_array().unwrap_or_else(|| panic!("{params}")).iter().filter_map(serde_json::Value::as_f64).collect();
+    assert!(shown.len() == 3 && shown.iter().zip([25.0, 30.0, 50.0]).all(|(a, b)| (a - b).abs() < 1e-9), "{params}");
     app.session.execute(&command, &params).unwrap();
     assert_eq!(app.session.doc.feature(feature.id).unwrap().kind, feature.kind);
 }
