@@ -376,8 +376,9 @@ fn a_frame_on_an_axis_whose_hole_is_cut_open_keeps_its_box_without_a_leader() {
         json!({"view": view, "controls": edge(rim), "at": [20, 20], "characteristic": "position", "tolerance_mm": 0.1, "diameter": true, "datums": [{"letters": "A"}]}),
     )["frame"]
         .clone();
-    // What is drawn for the frame: its box (the items its own layout has, as many) and a leader
-    // (any more: its line and filled arrowhead).
+    // What is drawn for the frame: its box (the items its own layout has, drawn first) and after
+    // them its leader, if any: how many items that is, and whether they are its line and filled
+    // arrowhead.
     let id = solidcraft_doc::ids::decode(frame.as_str().unwrap()).unwrap();
     let drawn = |s: &Session| {
         let d = s.drawing("test").unwrap().clone();
@@ -385,13 +386,13 @@ fn a_frame_on_an_axis_whose_hole_is_cut_open_keeps_its_box_without_a_leader() {
         let group = built.scene.groups.iter().find(|g| g.kind == ObjectKind::FeatureFrame).expect("the frame is drawn");
         let f = d.feature_frame(id).unwrap();
         let layout = crate::drawing_scene::gdt::frame_items_in(&f.frame(d.gdt_standard_in_use()), s.doc.drawing_units(&d)).unwrap();
-        let leader = &group.items[layout.items.len().min(group.items.len())..];
-        (
-            group.items.len() >= layout.items.len(),
-            leader.iter().any(|i| matches!(i, Item::Fill { .. })) && leader.iter().any(|i| matches!(i, Item::Stroke { .. })),
-        )
+        assert!(group.items.len() >= layout.items.len(), "the frame's box is drawn whole");
+        let leader = &group.items[layout.items.len()..];
+        let arrow = leader.iter().any(|i| matches!(i, Item::Fill { .. })) && leader.iter().any(|i| matches!(i, Item::Stroke { .. }));
+        (leader.len(), arrow)
     };
-    assert_eq!(drawn(&s), (true, true), "a whole hole's axis has its box and its leader");
+    let (items, arrow) = drawn(&s);
+    assert!(items > 0 && arrow, "a whole hole's axis has its box and its leader");
     // A slot from the top down to the hole's axis, away from its front rim.
     let drawing = ids::encode(s.drawing("test").unwrap().id);
     run(&mut s, "drawing.close", json!({}));
@@ -401,7 +402,7 @@ fn a_frame_on_an_axis_whose_hole_is_cut_open_keeps_its_box_without_a_leader() {
     assert_eq!(controls_kind(&inspected), "axis", "never read as a surface again: {inspected}");
     assert_eq!(inspected["status"], "unmeasurable", "{inspected}");
     assert!(inspected["attention"].to_string().contains("whole round hole or boss"), "{inspected}");
-    assert_eq!(drawn(&s), (true, false), "its box stays, with no leader to a hole that is no longer whole");
+    assert_eq!(drawn(&s), (0, false), "its box stays, with no leader to a hole that is no longer whole");
 }
 
 #[test]
