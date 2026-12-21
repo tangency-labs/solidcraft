@@ -501,7 +501,11 @@ fn plan(chat: &AgentChat) -> Result<Plan, String> {
         State::Busy => Ok(Plan::Pending),
         State::Ready if !chat.pending.is_empty() => {
             if chat.pending.iter().all(|p| p.from_control) {
-                Err("queued messages are still waiting in this Assistant: clear them with assistant.stop or send them in the window".into())
+                if chat.pending_edit.is_some() {
+                    Err("a queued message is being edited in SolidCraft: finish or cancel the edit first".into())
+                } else {
+                    Err("queued messages are still waiting in this Assistant: clear them with assistant.stop or send them in the window".into())
+                }
             } else {
                 Err("the person using SolidCraft left messages waiting in this Assistant: they send or clear them first".into())
             }
@@ -2410,11 +2414,14 @@ mod tests {
 
     #[test]
     fn pending_edit_blocks_ready_stop_and_closed_tab_auto_delivery() {
-        // Ready-state `assistant.stop` leaves the queue and active edit untouched.
-        let (mut app, _probe, _ctx) = fixture();
+        // Ready-state `assistant.stop` leaves the queue and active edit untouched, and `assistant.send`
+        // reports the active edit instead of telling callers to run `assistant.stop`.
+        let (mut app, _probe, ctx) = fixture();
         app.agent_chat.pending.push(pending_msg("ctrl", true));
         app.agent_chat.pending_edit = Some((0, "edited draft".into()));
         app.agent_chat.stopped = true;
+        let error = send_to(&mut app, &ctx, None, "next").expect_err("active edit blocks send");
+        assert!(error.contains("being edited") && !error.contains("assistant.stop"), "{error}");
         let stopped = stop(&mut app, AssistantStop { document: None }).expect("stop succeeds");
         assert_eq!(stopped["dropped_queued"], false, "{stopped}");
         assert_eq!(app.agent_chat.pending.len(), 1);
@@ -2460,5 +2467,55 @@ mod tests {
         assert_eq!(app.agent_chat.pending_edit, Some((0, "edited draft".into())));
         assert!(app.agent_chat.stopped);
         assert!(probe.calls().iter().all(|c| !c.contains("ctrl")), "{:?}", probe.calls());
+    }
+
+    #[test]
+    fn scoped_starting_prompt_is_held_when_tab_changes_to_out_of_scope_before_ready() {
+        let root = scratch("starting-scope");
+        let (inside, outside) = (root.join("inside"), root.join("outside"));
+        std::fs::create_dir_all(&inside).expect("inside folder");
+        std::fs::create_dir_all(&outside).expect("outside folder");
+        let (tab_a, tab_b) = (inside.join("a.sc"), outside.join("b.sc"));
+        std::fs::write(&tab_a, b"{}").expect("tab A file");
+        std::fs::write(&tab_b, b"{}").expect("tab B file");
+
+        let (mut app, probe, ctx) = app_starting();
+        app.preferences.agent_shared_session = true;
+        app.session.doc_mut().name = "TabA".into();
+        app.session.path = Some(tab_a.to_string_lossy().into_owned());
+        let _b = tab_behind(&mut app, "TabB", Some(&tab_b.to_string_lossy()));
+
+        let (req, _) = ControlRequest::new("assistant.send", json!({"prompt": "when ready", "allow_paths": [inside.to_string_lossy()]}));
+        let crate::control::Outcome::Done(held) = crate::control::handle(&mut app, &ctx, &req) else {
+            panic!("expected synchronous assistant.send reply");
+        };
+        assert_eq!(held["ok"], true, "{held}");
+        assert_eq!(held["result"]["status"], "waiting_for_agent", "{held}");
+        assert!(app.agent_chat.queued.is_some());
+        assert!(app.agent_chat.queued_control_scope.is_some());
+
+        // Closing Tab A while still `Starting` skips `leave_document` and activates out-of-scope Tab B.
+        crate::documents::close(&mut app, 0, true);
+        assert_eq!(app.session.doc.name, "TabB");
+        assert!(app.agent_chat.queued.is_some());
+        assert!(app.agent_chat.queued_control_scope.is_some());
+
+        // When `Event::Ready` arrives, `poll()` must hold the prompt in `pending` with its scope intact
+        // rather than calling `start_turn` on out-of-scope Tab B.
+        probe.push_event(Event::Ready { agent: "probe".into(), images: false });
+        super::super::poll(&mut app, &ctx);
+
+        assert!(app.agent_chat.queued.is_none());
+        assert!(!app.agent_chat.queued_from_control);
+        assert!(app.agent_chat.queued_control_scope.is_none());
+        assert!(app.agent_chat.stopped);
+        assert!(matches!(
+            app.agent_chat.pending.as_slice(),
+            [Pending { text, from_control: true, control_scope: Some(_), .. }] if text == "when ready"
+        ));
+        assert!(app.agent_chat.items.iter().all(|item| !matches!(item, Item::User { text, .. } if text == "when ready")));
+        assert!(probe.calls().iter().all(|c| !c.contains("when ready")), "{:?}", probe.calls());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

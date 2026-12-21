@@ -469,11 +469,15 @@ pub struct Pending {
     pub control_scope: Option<solidcraft_engine::io::vfs::PathScope>,
 }
 
+fn scope_allows_path(scope: Option<&solidcraft_engine::io::vfs::PathScope>, path: Option<&str>) -> bool {
+    scope.is_none_or(|scope| path.is_none_or(|p| scope.check(p).is_ok()))
+}
+
 impl Pending {
     /// Whether this queued message's caller folder scope (if any) permits `path` (unsaved tabs
     /// with `None` are permitted).
     pub(crate) fn allows_active_path(&self, path: Option<&str>) -> bool {
-        self.control_scope.as_ref().is_none_or(|scope| path.is_none_or(|p| scope.check(p).is_ok()))
+        scope_allows_path(self.control_scope.as_ref(), path)
     }
 
     /// After its text was edited: the marks that still stand for a group are numbered 1, 2, 3 again,
@@ -930,6 +934,30 @@ impl AgentChat {
     /// from the control bridge).
     pub(crate) fn should_deliver_control_after_close(&self) -> bool {
         !self.stopped && self.pending_edit.is_none() && !self.pending.is_empty() && self.pending.iter().all(|p| p.from_control)
+    }
+
+    fn hold_queued_in_pending(&mut self) {
+        if let Some((text, image, at, files)) = self.queued.take() {
+            let from_control = std::mem::take(&mut self.queued_from_control);
+            let control_scope = self.queued_control_scope.take();
+            self.hold_in_pending(text, image, at, files, from_control, control_scope);
+        }
+    }
+
+    fn hold_in_pending(
+        &mut self,
+        text: String,
+        image: bool,
+        at: Option<usize>,
+        files: Vec<attach::Attachment>,
+        from_control: bool,
+        control_scope: Option<solidcraft_engine::io::vfs::PathScope>,
+    ) {
+        if let Some(at) = at.filter(|&at| matches!(self.items.get(at), Some(Item::User { .. }))) {
+            self.remove_item(at);
+        }
+        // The text already carries the selection and quotes, so there is no context to show again.
+        self.pending.insert(0, Pending { text, image, context: Context::default(), files, quotes: Vec::new(), from_control, control_scope });
     }
 
     /// Exchange document state, keeping window services and preferences UI in the window.
@@ -2560,15 +2588,7 @@ pub(crate) fn leave_document(app: &mut SolveApp) {
     chat.unfinished = None;
     // A prompt waiting for startup or sign-in has not reached the backend yet. Keep it
     // with the explicit queue so a late Ready event cannot send it on returning to the tab.
-    if let Some((text, image, at, files)) = chat.queued.take() {
-        let from_control = std::mem::take(&mut chat.queued_from_control);
-        let control_scope = chat.queued_control_scope.take();
-        if let Some(at) = at.filter(|&at| matches!(chat.items.get(at), Some(Item::User { .. }))) {
-            chat.remove_item(at);
-        }
-        // The text already carries the selection and quotes, so there is no context to show again.
-        chat.pending.insert(0, Pending { text, image, context: Context::default(), files, quotes: Vec::new(), from_control, control_scope });
-    }
+    chat.hold_queued_in_pending();
     if !chat.pending.is_empty() {
         chat.stopped = true;
     }
@@ -4962,9 +4982,14 @@ pub fn poll(app: &mut SolveApp, ctx: &egui::Context) {
             && !app.agent_chat.config_pending
             && let Some((text, image, at, files)) = app.agent_chat.queued.take()
         {
-            app.agent_chat.queued_from_control = false;
-            app.agent_chat.queued_control_scope = None;
-            start_turn(app, text, image, at, files);
+            let from_control = std::mem::take(&mut app.agent_chat.queued_from_control);
+            let control_scope = app.agent_chat.queued_control_scope.take();
+            if !scope_allows_path(control_scope.as_ref(), app.session.path.as_deref()) {
+                app.agent_chat.hold_in_pending(text, image, at, files, from_control, control_scope);
+                app.agent_chat.stopped = true;
+            } else {
+                start_turn(app, text, image, at, files);
+            }
         }
     }
     // Looking at the panel is seeing a turn's end, however long ago it came (or just now).
