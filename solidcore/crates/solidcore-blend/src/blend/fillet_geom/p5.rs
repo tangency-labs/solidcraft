@@ -174,9 +174,9 @@ use crate::topology::{
 };
 
 use super::p1::{
-    clean_up_noise, BoundaryTrimmingType, CornerLookup, CurveObjectHandle, FilStatus, FilletBrep,
-    FilletCornerId, FilletCornerType, FilletEdgeType, FilletErrorType, FilletGeom, FilletGeomId,
-    FilletGeomType, FilletSolverId, FilletVertex, FilletVertexType, FilletVertexuse,
+    clean_up_noise, BoundaryTrimmingType, CornerLookup, CurveObjectHandle, EndRibKnee, FilStatus,
+    FilletBrep, FilletCornerId, FilletCornerType, FilletEdgeType, FilletErrorType, FilletGeom,
+    FilletGeomId, FilletGeomType, FilletSolverId, FilletVertex, FilletVertexType, FilletVertexuse,
 };
 use super::p4::{srf_srf_intersection, srf_srf_intersection_with_context, SrfSrfCurves};
 use crate::query::brep::BrepFaceServices;
@@ -2207,6 +2207,8 @@ impl FilletBrep {
         // get tolerance
         let approx_tol = fs1.approx_tol_3d;
         let mut new_curves: Option<SrfSrfCurves> = None;
+        // (not upstream) the knee of the end rib built here, if it has one
+        let mut rib_knee: Option<EndRibKnee> = None;
 
         // when filletEdge does not yet have a 3DCurve
         if !has_curve {
@@ -2459,6 +2461,19 @@ impl FilletBrep {
                                 [approx_tol; 2],
                             )?;
                         }
+                        // Not upstream: a rib that leaves the tangent end through a knee
+                        // (`TangentEndRib::knee`) is noted with the point where the knee
+                        // ends, for its edge to be cut there once it is in the target
+                        // (a knee whose point cannot be evaluated is not noted: the rib
+                        // is kept uncut, as it was built before the cut)
+                        rib_knee = match rib.knee.map(|t| rib.curve_3d.evaluate_point(t)) {
+                            Some(Ok(at)) => Some(EndRibKnee {
+                                tangent_end: tangent_point,
+                                at,
+                            }),
+                            Some(Err(e)) if e.is_cancelled() => return Err(e),
+                            Some(Err(_)) | None => None,
+                        };
                         Ok(SrfSrfCurves {
                             curve_3d: Some(Curve::from(rib.curve_3d)),
                             uv_curve1: Some(Curve::from(rib.fillet_uv)),
@@ -2546,6 +2561,9 @@ impl FilletBrep {
             set_edge_curve(self.brep_mut(), e, c.curve_3d)?;
             self.set_uv(prim, c.uv_curve1)?;
             self.set_uv(mate, c.uv_curve2)?;
+            if let Some(knee) = rib_knee {
+                self.note_end_rib_knee(knee);
+            }
         }
 
         // connect the sideFilletEdge to the FilletSurfaceFace

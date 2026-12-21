@@ -8,7 +8,7 @@ use solidcraft_kernel_api::OpKind;
 #[cfg(feature = "solidcore")]
 use solidcraft_kernel_api::validation::BodyChecks;
 
-pub use solidcraft_kernel_api::validation::{SmlibCheck, Validity};
+pub use solidcraft_kernel_api::validation::{Crossing, SmlibCheck, Validity};
 
 #[cfg(not(feature = "solidcore"))]
 use crate::stub::{NO_KERNEL, unanswered};
@@ -40,5 +40,21 @@ pub fn largest_gap(body: &Body) -> Result<Option<f64>, String> {
         Which::Solidcore => Solidcore.largest_gap(body),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => Err(format!("largest_gap: {NO_KERNEL}")),
+    }
+}
+
+/// The first edge of `body` that runs through the inside of one of its faces: two of its faces
+/// cross ([`BodyChecks::crossing`]). Not part of [`validity`], the check a feature's result gets:
+/// asked for on its own, by a check on request and a certified export. The build without
+/// solidcore finds none.
+///
+/// # Errors
+/// The record cannot be made, or the test could not run.
+pub fn crossing(body: &Body) -> Result<Option<Crossing>, String> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.crossing(body),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("crossing", Ok(None)),
     }
 }
