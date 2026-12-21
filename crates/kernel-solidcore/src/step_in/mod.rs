@@ -1820,6 +1820,25 @@ impl Reader {
         }
     }
 
+    /// The product definitions that no product in `roots` reaches through the assembly usages, in id order.
+    /// Every definition is a root or a component, so one left over lies in a cycle of components.
+    fn products_no_root_reaches(&self, roots: &[u64]) -> Vec<u64> {
+        let mut reached: HashSet<u64> = roots.iter().copied().collect();
+        let mut todo: Vec<u64> = roots.to_vec();
+        while let Some(pd) = todo.pop() {
+            for nauo in self.children.get(&pd).into_iter().flatten() {
+                let Some(child) = self.ex.get(*nauo).and_then(|e| e.params().get(4)).and_then(Param::as_ref_id) else { continue };
+                if reached.insert(child) {
+                    todo.push(child);
+                }
+            }
+        }
+        let mut left: Vec<u64> =
+            self.ex.entities.iter().filter(|(id, e)| e.name() == "PRODUCT_DEFINITION" && !reached.contains(id)).map(|(id, _)| *id).collect();
+        left.sort();
+        left
+    }
+
     fn node(&mut self, pd: u64, local: M4, world: M4, path: &[String], instance: Option<&str>, depth: usize, stack: &mut Vec<u64>) -> StepNode {
         let name = self.product_name(pd);
         let mut node = StepNode {
@@ -2473,6 +2492,16 @@ impl LiveReading {
         let mut roots: Vec<u64> =
             ex.entities.iter().filter(|(id, e)| e.name() == "PRODUCT_DEFINITION" && !child_pds.contains(id)).map(|(id, _)| *id).collect();
         roots.sort();
+        // A product that is a component of another, which is a component of it in turn, has no top-level product
+        // above it: the walk below never reaches it, so say its structure is left out (its solids still come in).
+        let cut_off = rd.products_no_root_reaches(&roots);
+        if let Some(&first) = cut_off.first() {
+            let n = cut_off.len();
+            rd.warn(format!(
+                "{n} product definition(s) are components of one another with no top-level product above them (first #{first}, \"{}\"): their assembly structure is left out and their solids come in without it",
+                rd.product_name(first)
+            ));
+        }
         let templates = rd.mapped_template_products(&roots);
         let identity = IDENTITY;
         let mut tree = Vec::new();

@@ -4027,6 +4027,39 @@ fn assembly_cycles_are_bounded() {
     assert_eq!(imp.bodies.len(), 1);
 }
 
+/// Products that are components of one another, with nothing above them, have no structure to read: the
+/// solid comes in, and the warnings say the structure was left out. A cycle below a top-level product has
+/// its own warning, and says nothing more.
+#[test]
+fn an_assembly_cycle_with_no_top_level_product_is_said() {
+    let file = |usages: &str| {
+        let mut t = String::from(HEAD);
+        t += "#8=PRODUCT_DEFINITION_CONTEXT('part definition',#9,'design');\n#9=APPLICATION_CONTEXT('');\n";
+        t += &cube_entities();
+        t += &context(20, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+        t += &product(50, "A");
+        t += &product(70, "B");
+        t += &product(90, "Top");
+        t += "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101),#20);\n#61=SHAPE_DEFINITION_REPRESENTATION(#54,#60);\n";
+        t += usages;
+        t += TAIL;
+        step_import(&t).unwrap()
+    };
+    // A contains B contains A, and the third product stands alone.
+    let loose = file("#190=NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','','',#50,#70,$);\n#191=NEXT_ASSEMBLY_USAGE_OCCURRENCE('2','','',#70,#50,$);\n");
+    assert_eq!(loose.bodies.len(), 1);
+    assert!(
+        loose.warnings.iter().any(|w| w.starts_with("2 product definition(s) are components of one another") && w.contains("(first #50, \"A\")")),
+        "{:?}",
+        loose.warnings
+    );
+    // The same two under a top-level product: the walk reaches them and warns of the recursion.
+    let under = file(
+        "#190=NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','','',#50,#70,$);\n#191=NEXT_ASSEMBLY_USAGE_OCCURRENCE('2','','',#70,#50,$);\n#192=NEXT_ASSEMBLY_USAGE_OCCURRENCE('3','','',#90,#50,$);\n",
+    );
+    assert!(under.warnings.iter().all(|w| !w.contains("one another")), "{:?}", under.warnings);
+}
+
 #[test]
 fn exponential_assemblies_are_bounded() {
     // P0 uses P1 twice, P1 uses P2 twice, … 30 levels: 2^30 occurrences if followed blindly.
