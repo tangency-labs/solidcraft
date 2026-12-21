@@ -61,6 +61,10 @@ const STALL_RESIDUAL: f64 = 1e-4;
 pub(crate) const MEET: f64 = 1e-9;
 /// Chord-height tolerance (mm) of a re-sampled arc, as when it was drawn.
 const ARC_TOL: f64 = 1e-3;
+/// The least movement, in model units, that counts as a constrained move reaching towards its
+/// target ([`Sketch::move_drawn_points_towards`]): well above the solver's rounding, well below any
+/// move a person asks for.
+const PROGRESS: f64 = 1e-6;
 
 /// One fit point of a drawn 3D curve: `index` into its wire's `fit`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -1745,6 +1749,79 @@ impl Sketch {
         k.resolved() && self.operand_positions(ids, k).is_some_and(|at| k.residuals_at(&at).iter().all(|v| v.abs() <= ACCEPT))
     }
 
+    /// Whether `moves` (each point of the selection with its target) move the selection by one
+    /// translation: every target is its point moved by the same vector.
+    pub fn drawn_move_is_translation(&self, moves: &[(String, usize, Vec3)]) -> bool {
+        let pairs: Vec<([f64; 3], [f64; 3])> = moves
+            .iter()
+            .filter_map(|(wire, index, target)| {
+                let at = self.wire_point_at(&WirePoint { wire: wire.clone(), index: *index })?;
+                Some(([at.x, at.y, at.z], [target.x, target.y, target.z]))
+            })
+            .collect();
+        let size = moves.iter().map(|(_, _, t)| t.x.abs().max(t.y.abs()).max(t.z.abs())).fold(1.0, f64::max);
+        constraint::one_translation(&pairs, size * 1e-12)
+    }
+
+    /// Apply move targets, then solve the design equations with the selection held rigid, as for
+    /// planar move/copy. The targets are the starting pose, not constraints: the solve keeps
+    /// the selection's own shape (a translation keeps every point's offset from the first, a
+    /// turn every distance between them) and moves only its pose, as near the targets as the
+    /// other constraints allow. Commit only a pose that holds every constraint that held before
+    /// and moves the selection towards its targets; failures leave the sketch intact.
+    pub fn move_drawn_points_towards(&mut self, moves: &[(String, usize, Vec3)]) -> Result<usize> {
+        let held_before = self.wire_constraints_holding();
+        // Main moves directly when no driving constraint held before the edit. In that case
+        // a solve adds no protection and could refuse an otherwise valid move on its budget.
+        if held_before.is_empty() {
+            return self.move_drawn_points(moves);
+        }
+        let mut candidate = self.clone();
+        let moved = candidate.move_drawn_points(moves)?;
+        let rigid = rigid_selection(moves, self.drawn_move_is_translation(moves));
+        let rigid_ids: Vec<String> = rigid.iter().map(|c| c.id.clone()).collect();
+        candidate.wire_constraints.extend(rigid);
+        let mut report = candidate.solve_wires_with(None, false);
+        let held_rigid = candidate.wire_constraints_holding();
+        let kept_shape = rigid_ids.iter().all(|id| held_rigid.contains(id));
+        candidate.wire_constraints.retain(|c| !rigid_ids.contains(&c.id));
+        if !kept_shape {
+            return Err(SketchError::Invalid("the 3D constraints cannot hold the requested move without reshaping the selection".into()));
+        }
+        // An unresolved or conflicting constraint may predate this edit. Only failures
+        // of constraints that held before the move invalidate this candidate.
+        report.failing.retain(|id| held_before.contains(id));
+        let held_after = candidate.wire_constraints_holding();
+        for c in &self.wire_constraints {
+            if held_before.contains(&c.id) && !held_after.contains(&c.id) && !report.failing.contains(&c.id) {
+                report.failing.push(c.id.clone());
+            }
+        }
+        if report.oversized.is_some() || report.out_of_time || !report.failing.is_empty() {
+            return Err(SketchError::Invalid(report.failure(|ids| format!("the 3D constraints cannot hold the requested move: {ids}"))));
+        }
+        let requested = moves
+            .iter()
+            .any(|(wire, index, target)| self.wire_point_at(&WirePoint { wire: wire.clone(), index: *index }).is_some_and(|at| at != *target));
+        let progress = constraint::target_progress(
+            moves.iter().filter_map(|(wire, index, target)| {
+                let point = WirePoint { wire: wire.clone(), index: *index };
+                Some((dual::of(self.wire_point_at(&point)?), dual::of(candidate.wire_point_at(&point)?), dual::of(*target)))
+            }),
+            // A move that reduces target error counts, however small, but not the solver's
+            // own rounding: a selection its constraints hold still (a turn of a line held
+            // along an axis) only shifts by that much, and is refused.
+            PROGRESS,
+        );
+        if requested && !progress {
+            return Err(SketchError::Invalid(
+                "the selection is fixed in the requested direction; its constraints cannot hold a move towards that target".into(),
+            ));
+        }
+        *self = candidate;
+        Ok(moved)
+    }
+
     /// [`Sketch::solve_wires_with`], counting the freedoms left.
     pub fn solve_wires(&mut self, hold: Option<&WirePoint>) -> WireReport {
         self.solve_wires_with(hold, true)
@@ -2977,3 +3054,52 @@ mod tests;
 #[cfg(test)]
 #[path = "wire_point_fixed_tests.rs"]
 mod point_fixed_tests;
+
+/// Temporary constraints holding a moved selection's shape during its solve (each point with
+/// its target in `moves`). A translation pins every point's offset from the first along X, Y
+/// and Z, so only a translation is left; a turn holds every point's distance from up to four
+/// spread-out anchors (the first, the farthest from it, the farthest from their line and the
+/// farthest from their plane), which fixes the shape and leaves its position and turn free.
+fn rigid_selection(moves: &[(String, usize, Vec3)], translation: bool) -> Vec<WireConstraint> {
+    let points: Vec<(WirePoint, Vec3)> =
+        moves.iter().map(|(wire, index, target)| (WirePoint { wire: wire.clone(), index: *index }, *target)).collect();
+    let Some((first, origin)) = points.first().cloned() else { return Vec::new() };
+    let size = points.iter().map(|(_, t)| t.x.abs().max(t.y.abs()).max(t.z.abs())).fold(1.0, f64::max);
+    // Along X, Y and Z: `b` held at its offset from `a`.
+    fn offsets(a: &WirePoint, from: Vec3, b: &WirePoint, to: Vec3, add: &mut dyn FnMut(WireConstraintKind)) {
+        let d = to - from;
+        for (axis, value) in [(Axis::X, d.x), (Axis::Y, d.y), (Axis::Z, d.z)] {
+            add(WireConstraintKind::AxisDistance { a: a.clone(), b: b.clone(), axis, reversed: false, value });
+        }
+    }
+    let mut out = Vec::new();
+    let mut add = |kind: WireConstraintKind| {
+        let id = format!("\u{0}rigid{}", out.len());
+        out.push(WireConstraint { id, kind, param: None, driven: false, driven_param: None });
+    };
+    if translation {
+        for (p, at) in points.iter().skip(1) {
+            offsets(&first, origin, p, *at, &mut add);
+        }
+        return out;
+    }
+    let spread: Vec<[f64; 3]> = points.iter().map(|(_, t)| [t.x, t.y, t.z]).collect();
+    let anchors: Vec<usize> = constraint::rigid_anchors(&spread, size * 1e-9);
+    for (i, (p, at)) in points.iter().enumerate() {
+        // An anchor is held only to the anchors before it, so no pair is held twice.
+        let own = anchors.iter().position(|&k| k == i);
+        for (j, &k) in anchors.iter().enumerate() {
+            if own.is_some_and(|o| j >= o) {
+                continue;
+            }
+            let Some((a, a_at)) = points.get(k) else { continue };
+            let d = at.dist(*a_at);
+            if d > size * 1e-9 {
+                add(WireConstraintKind::Distance { a: a.clone(), b: p.clone(), value: d });
+            } else {
+                offsets(a, *a_at, p, *at, &mut add);
+            }
+        }
+    }
+    out
+}

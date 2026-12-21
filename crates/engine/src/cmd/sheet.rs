@@ -117,7 +117,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&CORNER_JOIN_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(concat!(
-            "covering, covered: central edge names <face>|<face>, e.g. F3:bend.inner:F2:side:l1|F3:bottom:F2:side:l1; kind?: butt (default), partial_overlap or full_overlap; \
+            "covering, covered: central edge names <face>|<face>, e.g. F3:bend.inner:F2:side:l1|F3:bottom:F2:side:l1; kind?: butt (default), miter, partial_overlap or full_overlap; \
              overlap: length expression for partial_overlap only; gap?: length expression (default: sheet rule); body?: sheet body",
             feature_common_doc!(),
         )),
@@ -1919,9 +1919,17 @@ fn library_k_and_radius(
     if let Some(min) = entry.min_bend_radius_mm(v.thickness)
         && v.bend_radius < min - 1e-9
     {
+        // In the design's own length unit; a millimetre design says it to a thousandth of one.
+        let show = |mm: f64| match s.doc.design_length(mm) {
+            (unit, shown) if unit != "mm" => shown,
+            _ => format!("{mm:.3} mm"),
+        };
         notes.push(format!(
-            "the bend radius {:.3} mm is under {}'s published minimum of {min:.3} mm at {:.3} mm thick",
-            v.bend_radius, entry.rule.material, v.thickness
+            "the bend radius {} is under {}'s published minimum of {} at {} thick",
+            show(v.bend_radius),
+            entry.rule.material,
+            show(min),
+            show(v.thickness)
         ));
     }
     Ok(())
