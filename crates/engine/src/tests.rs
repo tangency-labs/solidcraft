@@ -1366,6 +1366,7 @@ mod blend_fit;
 mod component_frames;
 mod curvature_radius;
 mod curved_seam_round;
+mod delete_face_cone_saved;
 mod flush_join_loft;
 mod gltf_import;
 mod import_component;
