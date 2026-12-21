@@ -3215,6 +3215,11 @@ fn evaluate_parsed_design(
     {
         super::file::write_import_cache(&cache, key, &part.doc, model, pending, &json!({}));
     }
+    // Opening keeps the poses saved with the design, which are for its own values: solve its
+    // joints and place its pattern copies for the values given, as a refresh after a change does.
+    if early.is_some() {
+        part.refresh();
+    }
     if !allow_failing
         && early.is_some()
         && let Some(failed) = part.model.results.iter().find_map(|r| r.error.clone())
