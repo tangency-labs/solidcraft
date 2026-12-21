@@ -75,7 +75,7 @@ fn parse_featured(text: &str) -> Result<Vec<Featured>, String> {
 }
 
 pub(crate) fn featured(app: &mut SolveApp, ui: &mut egui::Ui) {
-    featured_list(app, ui, include_str!("../../../assets/featured-plugins.json"));
+    featured_list(app, ui, include_str!(concat!(env!("OUT_DIR"), "/package-inputs/assets/featured-plugins.json")));
 }
 
 fn featured_list(app: &mut SolveApp, ui: &mut egui::Ui, text: &str) {
@@ -585,7 +585,7 @@ mod tests {
 
     #[test]
     fn featured_list_refuses_hostile_input() {
-        assert!(parse_featured(include_str!("../../../assets/featured-plugins.json")).is_ok());
+        assert!(parse_featured(include_str!(concat!(env!("OUT_DIR"), "/package-inputs/assets/featured-plugins.json"))).is_ok());
         assert!(parse_featured(r#"[{"name":"Gears","url":"maker/gears"}]"#).is_ok());
         for value in [
             json!({}),
