@@ -402,7 +402,7 @@ pub(crate) fn validate_or_rollback(
     delta: &Value,
     opts: Options,
 ) -> Option<Value> {
-    let valid = delta.get("valid").and_then(Value::as_bool).unwrap_or(true);
+    let valid = delta.get("valid").and_then(Value::as_bool).unwrap_or(false);
     if valid {
         if let Some(rp) = rollback {
             forget_internal_checkpoint(b, rp.checkpoint);
@@ -461,31 +461,6 @@ pub(crate) fn error_with_suggestion(b: &mut dyn Backend, command: &str, error: &
         "current_measurements": current_measurements_summary(b),
     });
     solidcraft_mcp_server::text_result(opts.json_text(&payload), true)
-}
-
-/// Inspect the current design's solids and return `Some(problems)` if any solid is open,
-/// unmeasurable, or has non-positive volume (used by `batch` rollback in Conjure mode).
-pub(crate) fn current_design_invalid_problems(b: &mut dyn Backend) -> Option<Vec<Value>> {
-    let m = b.call("engine.execute", json!({"command": "inspect.measure", "params": {}})).ok()?;
-    let mut problems = Vec::new();
-    for u in m["unmeasured_bodies"].as_array().into_iter().flatten() {
-        let name = u["name"].as_str().unwrap_or("body");
-        let err = u["error"].as_str().unwrap_or("unmeasurable");
-        problems.push(json!(format!("{name}: {err}")));
-    }
-    for body in m["bodies"].as_array().into_iter().flatten() {
-        let name = body["name"].as_str().unwrap_or("body");
-        if body["closed"].as_bool() != Some(true) {
-            problems.push(json!(format!("{name}: open (non-watertight) solid")));
-        }
-        if let Some(err) = body["error"].as_str() {
-            problems.push(json!(format!("{name}: {err}")));
-        }
-        if body["volume_mm3"].as_f64().is_some_and(|v| v <= 0.0) {
-            problems.push(json!(format!("{name}: non-positive volume")));
-        }
-    }
-    (!problems.is_empty()).then_some(problems)
 }
 
 /// Render a clean model PNG from `view` (`source: "model"`, never window chrome) without writing

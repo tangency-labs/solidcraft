@@ -10299,6 +10299,17 @@ fn conjure_bridged_internal_checkpoint_preserves_all_16_user_slots() {
     let broken_body: Value = serde_json::from_str(broken["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(broken_body["rolled_back"], true, "{broken_body}");
 
+    // Taking >16 internal checkpoints without forgetting them must bound internal snapshots
+    // (evicting the oldest internal one) while still keeping every one of the 16 user slots.
+    let mut leaked_internal = Vec::new();
+    for _ in 0..20 {
+        let cp = tool(&mut s, "execute", json!({"command": "edit.checkpoint", "params": {"internal": true}}));
+        leaked_internal.push(cp["checkpoint"].as_u64().unwrap());
+    }
+    let evicted =
+        raw_tool(&mut s, "execute", json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": leaked_internal[0], "keep": true}}));
+    assert_eq!(evicted["result"]["isError"], true, "oldest internal checkpoint should be evicted past 16: {evicted}");
+
     // Every single one of the 16 user checkpoints must still be intact and restorable.
     for id in &user_cps {
         let r = raw_tool(&mut s, "execute", json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": id, "keep": true}}));
@@ -10380,7 +10391,7 @@ fn conjure_bridged_camera_is_restored_via_ui_camera() {
         "pitch": 0.45,
         "roll": 0.0,
         "distance": 180.0,
-        "fov": 0.7853981633974483,
+        "fov": std::f64::consts::FRAC_PI_4,
         "up": "z",
         "frame": null,
     });
@@ -10440,6 +10451,42 @@ fn conjure_bridged_camera_is_restored_via_ui_camera() {
         !saw_view_apply.load(std::sync::atomic::Ordering::SeqCst),
         "restore_camera must use ui.camera directly instead of view.apply (which rejects `up`)"
     );
+}
+
+#[test]
+fn conjure_batch_keeps_valid_box_when_design_already_has_open_surface_body() {
+    let mut s = conjure_server(true);
+    let _ = call(&mut s, 1, "tools/list", json!({}));
+
+    // Seed the design with a legitimate open surface body before the batch runs.
+    let _ = tool(&mut s, "call_command", json!({"id": "sketch.create", "params": {"plane": "XY", "name": "S"}}));
+    let _ = tool(&mut s, "call_command", json!({"id": "sketch.line", "params": {"points": [[0, 0], [20, 0]], "ids": ["l1"]}}));
+    let _ = tool(&mut s, "call_command", json!({"id": "sketch.finish", "params": {}}));
+    let _ = tool(
+        &mut s,
+        "call_command",
+        json!({"id": "surface.extrude", "params": {"sketch": "S", "curves": ["l1"], "distance": 10, "body_name": "Sheet"}}),
+    );
+
+    let pre = tool(&mut s, "measure", json!({}));
+    let sheet = pre["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "Sheet").expect("Sheet present");
+    assert_eq!(sheet["closed"], false, "pre-existing surface body must be open: {pre}");
+
+    // A Conjure batch adding a closed box must succeed and keep the box (no rollback caused by `Sheet`).
+    let batch_reply = raw_tool(
+        &mut s,
+        "batch",
+        json!({"commands": [{"command": "solid.box", "params": {"length": 20, "width": 15, "height": 10, "corner": [40, 0, 0], "operation": "new", "body_name": "AddedBox"}}]}),
+    );
+    assert_ne!(batch_reply["result"]["isError"], true, "valid batch on design with open surface must not error: {batch_reply}");
+    let body: Value = serde_json::from_str(batch_reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(body.get("rolled_back").is_none(), "reply must not report rolled_back: {body}");
+
+    let post = tool(&mut s, "measure", json!({}));
+    let names: Vec<&str> = post["bodies"].as_array().into_iter().flatten().filter_map(|b| b["name"].as_str()).collect();
+    assert!(names.contains(&"Sheet") && names.contains(&"AddedBox"), "both Sheet and AddedBox must be kept: {post}");
+    let added = post["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "AddedBox").unwrap();
+    assert_eq!(added["closed"], true, "AddedBox must be a closed solid: {post}");
 }
 
 /// The calls the server makes of its session refuse text or list `params` too: each ran the

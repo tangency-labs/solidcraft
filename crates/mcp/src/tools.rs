@@ -3456,7 +3456,9 @@ fn batch(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options, ctx: &CallC
     // Discovery can change the backend while the headless session is still empty. Use one
     // session for preflight, every step, and the final expectation or checkpoint restore.
     let b = if let Some(active) = b.batch_backend() { active } else { b };
-    let safe_for_outer_cp = opts.conjure && !dry_run && want_rollback && batch_steps_safe_for_outer_checkpoint(a);
+    let need_batch_rollback = opts.conjure && !dry_run && want_rollback;
+    let batch_before = need_batch_rollback.then(|| crate::step_delta::Snapshot::take(b));
+    let safe_for_outer_cp = need_batch_rollback && batch_steps_safe_for_outer_checkpoint(a);
     let mut outer_cp = safe_for_outer_cp.then(|| crate::conjure::take_rollback_point(b)).flatten();
     let outcome = batch_run(b, a, dry_run, report, delta, expect.as_ref(), opts, ctx);
     if outcome.is_error {
@@ -3473,28 +3475,28 @@ fn batch(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options, ctx: &CallC
         rp.mark_after_command(b);
     }
     let failing = outcome.reply.get("failing").cloned();
-    let has_failing = failing.as_ref().and_then(Value::as_array).is_some_and(|list| !list.is_empty());
-    let body_problems = (opts.conjure && !dry_run && want_rollback).then(|| crate::conjure::current_design_invalid_problems(b)).flatten();
-    if opts.conjure && !dry_run && want_rollback && (has_failing || body_problems.is_some()) {
-        let mut problems: Vec<Value> = Vec::new();
-        if let Some(list) = failing.as_ref().and_then(Value::as_array) {
-            for f in list {
-                let name = f["name"].as_str().unwrap_or("feature");
-                let err = f["error"].as_str().unwrap_or("failed");
-                problems.push(json!(format!("{name}: {err}")));
+    if let Some(before) = &batch_before {
+        let mut batch_delta = crate::step_delta::delta(b, "batch", before, &outcome.reply);
+        if let Some(list) = failing.as_ref().and_then(Value::as_array).filter(|list| !list.is_empty()) {
+            if let Some(problems) = batch_delta.as_object_mut().and_then(|o| o.entry("problems").or_insert_with(|| json!([])).as_array_mut()) {
+                for f in list {
+                    let name = f["name"].as_str().unwrap_or("feature");
+                    let err = f["error"].as_str().unwrap_or("failed");
+                    let entry = format!("{name}: {err}");
+                    let prefix = format!("{name} fails:");
+                    let already = problems.iter().any(|p| p.as_str().is_some_and(|s| s == entry || s.starts_with(&prefix)));
+                    if !already {
+                        problems.push(json!(entry));
+                    }
+                }
             }
+            batch_delta["valid"] = json!(false);
         }
-        for item in body_problems.into_iter().flatten() {
-            if !problems.contains(&item) {
-                problems.push(item);
-            }
-        }
-        let synth_delta = json!({"valid": false, "problems": problems});
-        if let Some(mut rolled) = crate::conjure::validate_or_rollback(b, "batch", outer_cp, &synth_delta, opts) {
+        if let Some(mut rolled) = crate::conjure::validate_or_rollback(b, "batch", outer_cp.take(), &batch_delta, opts) {
             crate::conjure::attach_auto_screenshot(b, &mut rolled, want_shot);
             return rolled;
         }
-    } else if let Some(rp) = outer_cp {
+    } else if let Some(rp) = outer_cp.take() {
         crate::conjure::forget_internal_checkpoint(b, rp.checkpoint);
     }
     let result = if dry_run {

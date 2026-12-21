@@ -6439,9 +6439,8 @@ impl Session {
             section: self.section_state(),
             internal,
         });
-        if !internal
-            && self.checkpoints.iter().filter(|c| !c.internal).count() > MAX_CHECKPOINTS
-            && let Some(pos) = self.checkpoints.iter().position(|c| !c.internal)
+        if self.checkpoints.iter().filter(|c| c.internal == internal).count() > MAX_CHECKPOINTS
+            && let Some(pos) = self.checkpoints.iter().position(|c| c.internal == internal)
         {
             self.checkpoints.remove(pos);
         }
