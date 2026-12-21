@@ -12351,3 +12351,68 @@ fn preview_cache_reuses_view_lines_and_centre_strokes_without_redrawing() {
         .collect();
     assert!(hole_texts.iter().any(|t| t.contains("Ø10.00")), "hole preview must display diameter Ø10.00, got {hole_texts:?}");
 }
+
+/// Picking and dimensioning vertices on a view showing a non-active configuration (`Long` = 120 mm
+/// while `Default` = 100 mm stays active) resolves the vertex and persistent corner reference
+/// against the view's own configuration session and measures 120.00 mm.
+#[test]
+fn vertex_dimension_resolves_against_views_configuration_session() {
+    use solidcraft_doc::drawing::dimension::{CornerPick, EdgePick};
+
+    let (mut s, sheet, [front, _], _long) = configured_front_and_top();
+    let front_id = ids::encode(front);
+    run(&mut s, "drawing.view.edit", json!({"view": front_id, "set": {"configuration": "Long"}}));
+    settled(&mut s, sheet);
+
+    // Front view is 1:2 centred at (150, 150); Long is 120 x 20 so corners are at x = 120 and 180,
+    // z = 145 and 155 on paper.
+    let left = vertex_at(&mut s, sheet, Vec2::new(120.0, 155.0), 1.0).unwrap().expect("Long left top corner");
+    let right = vertex_at(&mut s, sheet, Vec2::new(180.0, 155.0), 1.0).unwrap().expect("Long right top corner");
+    assert!(left.point_3d.dist(Vec3::new(0.0, 0.0, 20.0)) < 1e-6, "{left:?}");
+    assert!(right.point_3d.dist(Vec3::new(120.0, 0.0, 20.0)) < 1e-6, "{right:?}");
+
+    let to_param = |hit: &VertexHit| {
+        let pick = crate::cmd::drawing_picked_vertex_corner(&s, front, &hit.body.body, &hit.body.path, hit.vertex, hit.point_3d)
+            .expect("vertex resolves against Long view session");
+        match pick {
+            CornerPick::Edges(edges) => {
+                let edges: Vec<Value> = edges
+                    .into_iter()
+                    .filter_map(|e| match e {
+                        EdgePick::Index { body, index } => Some(json!({"body": body, "index": index})),
+                        EdgePick::Point(_) => None,
+                    })
+                    .collect();
+                json!({"edges": edges, "path": hit.body.path})
+            }
+            CornerPick::Point(p) => json!({"point": [p.x, p.y, p.z], "path": hit.body.path}),
+            other => panic!("unexpected corner pick: {other:?}"),
+        }
+    };
+
+    let params = json!({
+        "view": front_id,
+        "kind": {
+            "linear": {
+                "a": to_param(&left),
+                "b": to_param(&right),
+                "direction": "horizontal"
+            }
+        },
+        "line_through_mm": [150, 170]
+    });
+    let preview = crate::cmd::drawing_dimension_preview(&s, &params).unwrap();
+    let preview_texts: Vec<&str> = preview
+        .groups
+        .iter()
+        .flat_map(|g| g.items.iter())
+        .filter_map(|item| match item {
+            Item::Text(run) => Some(run.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(preview_texts.iter().any(|t| t.contains("120.00")), "Long preview must read 120.00, got {preview_texts:?}");
+
+    let added = run(&mut s, "drawing.dimension.add", params);
+    assert_eq!(added["text"], "120.00", "{added}");
+}

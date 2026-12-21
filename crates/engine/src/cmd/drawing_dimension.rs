@@ -243,8 +243,10 @@ fn add_record(s: &mut Session, request: AddParams) -> Result<(u64, Option<Resolv
     // Which bodies this view draws, before the picks borrow `s`. A corner two bodies share is the
     // one the view draws (#25952). A view that can't be resolved keeps today's errors.
     let drawn = crate::drawing_view::drawn_view(s, &record, view).ok();
-    let names = Names { s, drawn: drawn.as_ref(), cmd: ADD };
-    let (doc, model) = (&s.doc, &s.model);
+    let mut sessions = crate::drawing_view::ViewSessions::new(s);
+    let from = sessions.of_view(&record, view);
+    let names = Names { s: from, drawn: drawn.as_ref(), cmd: ADD };
+    let (doc, model) = (&from.doc, &from.model);
     let edge = |e: &EdgeParam| names.edge(e);
     let corner = |c: &CornerParam| names.corner(c);
     let face = |f: &FaceParam| names.face(f);
@@ -2019,6 +2021,21 @@ pub fn picked_outline(s: &Session, view: u64, body: &str, face: usize, path: &[u
     let round = from.doc.face_round(&from.model, &face)?;
     let outline = (round == RoundFace::Cylinder).then(|| cylinder_outline(from, &face, &basis, &on, at_mm)).flatten();
     Some(PickedOutline { round, outline, ends })
+}
+
+/// Names the corner of `body` (placed through `path`) at topological vertex `vertex` or
+/// design-space point `at` on the session that draws `view`, so picking a vertex on a view of a
+/// non-active configuration resolves against that configuration rather than the active design.
+/// Falls back to `s` when no open drawing or matching view is present (for example in unit tests).
+pub fn picked_vertex_corner(s: &Session, view: u64, body: &str, path: &[u64], vertex: Option<usize>, at: Vec3) -> Option<CornerPick> {
+    if let Ok(d) = s.drawing(ADD)
+        && d.view(view).is_some()
+    {
+        let mut sessions = crate::drawing_view::ViewSessions::new(s);
+        let from = sessions.of_view(d, view);
+        return from.doc.vertex_corner_pick(&from.model, body, path, vertex, at).ok();
+    }
+    s.doc.vertex_corner_pick(&s.model, body, path, vertex, at).ok()
 }
 
 /// The outline of the cylinder `face` lies on, read on `from`, that the view through `basis`, placed

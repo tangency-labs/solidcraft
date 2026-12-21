@@ -54,8 +54,9 @@ struct ResolvedPick {
 }
 
 impl ResolvedPick {
-    fn of(app: &SolveApp, pick: &Picked) -> ResolvedPick {
-        let corner = if pick.is_vertex() { pick.corner(app) } else { None };
+    /// Resolves `pick`'s model descriptors once at click time against `view`'s session.
+    fn of(app: &SolveApp, view: u64, pick: &Picked) -> ResolvedPick {
+        let corner = if pick.is_vertex() { pick.corner(app, view) } else { None };
         let end = if matches!(pick.shape, Shape::Straight(_)) { pick.end(app) } else { None };
         let has_centre = matches!(pick.shape, Shape::Round(_)) && pick.has_centre(app);
         ResolvedPick { corner, end, has_centre }
@@ -577,7 +578,7 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
             _ if no_size => {}
             // A first pick, or another edge of the same view as the first.
             (None, Some((view, picked))) => {
-                let resolved = vec![ResolvedPick::of(app, &picked)];
+                let resolved = vec![ResolvedPick::of(app, view, &picked)];
                 draft = Some(Draft { sheet, revision, view, picks: vec![picked], resolved, overall: false, preview: None, snap: None });
             }
             (Some(d), Some((view, picked))) if view == d.view && !d.picks.iter().any(|p| p.same(&picked)) => {
@@ -585,7 +586,7 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
                 // rather than taken and then a place on the sheet asked for in vain (#20181).
                 let mut picks = d.picks.clone();
                 let mut resolved = d.resolved.clone();
-                resolved.push(ResolvedPick::of(app, &picked));
+                resolved.push(ResolvedPick::of(app, view, &picked));
                 picks.push(picked);
                 if kind_for(&picks, &resolved, point).is_some() {
                     d.picks = picks;
@@ -652,7 +653,7 @@ mod tests {
     use super::*;
 
     fn kind_for(app: &SolveApp, picks: &[Picked], at: Vec2) -> Option<Value> {
-        let resolved: Vec<ResolvedPick> = picks.iter().map(|pick| ResolvedPick::of(app, pick)).collect();
+        let resolved: Vec<ResolvedPick> = picks.iter().map(|pick| ResolvedPick::of(app, 0, pick)).collect();
         super::kind_for(picks, &resolved, at)
     }
 
@@ -957,7 +958,7 @@ mod tests {
                     .iter()
                     .map(|p| pick(&mut app, sheet, paper(*p), 1.0, true).unwrap().unwrap_or_else(|| panic!("{what}: nothing at {p:?}")).1)
                     .collect();
-                let resolved: Vec<ResolvedPick> = picks.iter().map(|p| ResolvedPick::of(&app, p)).collect();
+                let resolved: Vec<ResolvedPick> = picks.iter().map(|p| ResolvedPick::of(&app, id, p)).collect();
                 let mut draft = Draft { sheet, revision: app.session.revision, view: id, picks, resolved, overall: false, preview: None, snap: None };
                 draft.set_overall(overall);
                 assert_eq!(draft.overall, overall, "{what}: the overall size is offered");

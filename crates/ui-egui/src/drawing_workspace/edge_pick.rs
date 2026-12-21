@@ -158,12 +158,13 @@ impl Picked {
         json!({"centre": {"body": self.body, "index": edge}, "path": self.path})
     }
 
-    /// A picked vertex as a `drawing.dimension.add` corner parameter: prefers naming the vertex by
-    /// its body's incident edges so touching bodies stay unambiguous (#25108), falling back to its
+    /// A picked vertex as a `drawing.dimension.add` corner parameter: resolves on the session that
+    /// drew `view` (so configured views match their own model), prefers naming the vertex by its
+    /// body's incident edges so touching bodies stay unambiguous (#25108), and falls back to its
     /// exact 3D point when two edges share both ends so `which_end` disambiguates.
-    pub(super) fn corner(&self, app: &SolveApp) -> Option<Value> {
+    pub(super) fn corner(&self, app: &SolveApp, view: u64) -> Option<Value> {
         let Of::Vertex { vertex, point } = self.of else { return None };
-        match app.session.doc.vertex_corner_pick(&app.session.model, &self.body, &self.path, vertex, point).ok()? {
+        match solidcraft_engine::cmd::drawing_picked_vertex_corner(&app.session, view, &self.body, &self.path, vertex, point)? {
             CornerPick::Edges(edges) => {
                 let edges: Vec<Value> = edges
                     .into_iter()
@@ -175,7 +176,7 @@ impl Picked {
                 (!edges.is_empty()).then(|| json!({"edges": edges, "path": self.path}))
             }
             CornerPick::Point(p) => Some(json!({"point": [p.x, p.y, p.z], "path": self.path})),
-            CornerPick::Centre(_) | CornerPick::Intersection { .. } => None,
+            CornerPick::Centre(_) | CornerPick::Intersection { .. } | CornerPick::Midpoint(_) => None,
         }
     }
 
