@@ -5992,6 +5992,37 @@ fn a_pipe_wall_that_is_not_a_thickness_says_what_a_wall_is() {
     assert!(!e.contains("unknown parameter"), "{e}");
 }
 
+/// A pipe wall of zero or less was refused with "thinner than the radius", a cause it does not have.
+/// It is now refused as not a positive thickness, and a wall as thick as the radius keeps the old words.
+#[test]
+fn a_pipe_wall_of_zero_or_less_is_refused_as_not_positive() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 0]], "ids": ["l1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let mut wrong = Vec::new();
+    // The diameter 8 makes the radius 4.
+    for (wall, says, not) in [
+        (json!(0), "positive thickness", "thinner than the radius"),
+        (json!(-1), "positive thickness", "thinner than the radius"),
+        (json!("-0.5 mm"), "positive thickness", "thinner than the radius"),
+        (json!(4), "thinner than the radius", "positive thickness"),
+        (json!(5), "thinner than the radius", "positive thickness"),
+    ] {
+        match s.execute("solid.pipe", &json!({"path_sketch": "Path", "path": ["l1"], "diameter": 8, "wall": wall})) {
+            Ok(_) => wrong.push(format!("wall {wall}: was accepted")),
+            Err(e) => {
+                let e = e.to_string();
+                if !e.contains(says) || e.contains(not) {
+                    wrong.push(format!("wall {wall}: {e}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert!(s.model.state().bodies.is_empty(), "a refused pipe leaves no body");
+}
+
 /// A Bounding Solid of listed bodies (no `contents`), as every saved design has it, keeps the box
 /// it always built: around the bodies' display meshes, not their exact bounds, so a design saved
 /// before component envelopes rebuilds at the same size.
