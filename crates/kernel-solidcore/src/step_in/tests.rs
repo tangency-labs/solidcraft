@@ -4050,10 +4050,14 @@ fn unreached_warning(imp: &StepImport) -> String {
 /// comes in, and the warning says the structure was left out and that they contain one another.
 #[test]
 fn an_assembly_cycle_with_no_top_level_product_is_said() {
-    let imp = unreached_file("#190=NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','','',#50,#70,$);\n#191=NEXT_ASSEMBLY_USAGE_OCCURRENCE('2','','',#70,#50,$);\n");
+    let imp =
+        unreached_file("#190=NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','','',#50,#70,$);\n#191=NEXT_ASSEMBLY_USAGE_OCCURRENCE('2','','',#70,#50,$);\n");
     assert_eq!(imp.bodies.len(), 1);
     let w = unreached_warning(&imp);
-    assert!(w.starts_with("2 product definition(s) are not reachable from any top-level product, and some of them are components of one another"), "{w}");
+    assert!(
+        w.starts_with("2 product definition(s) are not reachable from any top-level product, and some of them are components of one another"),
+        "{w}"
+    );
     assert!(w.contains("(first #50, \"A\")"), "{w}");
 }
 
@@ -4064,13 +4068,17 @@ fn a_product_under_a_rootless_cycle_is_counted_and_the_cycle_named() {
         "#190=NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','','',#50,#70,$);\n#191=NEXT_ASSEMBLY_USAGE_OCCURRENCE('2','','',#70,#50,$);\n#192=NEXT_ASSEMBLY_USAGE_OCCURRENCE('3','','',#70,#90,$);\n",
     );
     let w = unreached_warning(&imp);
-    assert!(w.starts_with("3 product definition(s) are not reachable from any top-level product, and some of them are components of one another"), "{w}");
+    assert!(
+        w.starts_with("3 product definition(s) are not reachable from any top-level product, and some of them are components of one another"),
+        "{w}"
+    );
 }
 
 /// A chain under a product the file does not define is cut off without any loop: the warning must not say one.
 #[test]
 fn an_orphan_chain_is_not_called_a_cycle() {
-    let imp = unreached_file("#190=NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','','',#999,#50,$);\n#191=NEXT_ASSEMBLY_USAGE_OCCURRENCE('2','','',#50,#70,$);\n");
+    let imp =
+        unreached_file("#190=NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','','',#999,#50,$);\n#191=NEXT_ASSEMBLY_USAGE_OCCURRENCE('2','','',#50,#70,$);\n");
     assert_eq!(imp.bodies.len(), 1);
     let w = unreached_warning(&imp);
     assert!(w.starts_with("2 product definition(s) are not reachable from any top-level product (first #50, \"A\")"), "{w}");
