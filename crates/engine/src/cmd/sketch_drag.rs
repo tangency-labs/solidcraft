@@ -180,6 +180,9 @@ pub(super) fn drag_entity(
             .filter(|&c| !matches!(sk.curves.get(c).map(|x| &x.kind), Some(CurveKind::Spline { handles, .. }) if handles.iter().any(|h| moved.contains(h))))
             .collect()
     };
+    // A turned spline's fit point carries its own tangent handle: both arms of its guide keep
+    // their direction and length, so the curve keeps its shape round the point.
+    let carried = sk.carried_spline_handles(path.points(), &natural);
     // A point dragged alone that ends tangent lines: each step first tries with their other ends
     // held too, and only when that can't be solved lets them move. Unheld, the solver spread its
     // correction over every free point, so the line's far end moved (towards the dragged one)
@@ -206,6 +209,7 @@ pub(super) fn drag_entity(
     let held = |sk: &mut Sketch, last: &Geometry, t: f64, budget: &mut Budget| {
         path.apply(sk, t);
         sk.renew_natural_handles(&natural);
+        sk.carry_spline_handles(&carried);
         let kept = keep.as_ref().is_some_and(|keep| {
             let ok = counted_solve(sk, keep, Some(&last.pos), Analysis::StatusOnly, Some(&mut *budget)).ok()
                 && !last.sweep_wrapped(sk)
@@ -214,6 +218,7 @@ pub(super) fn drag_entity(
                 last.restore(sk);
                 path.apply(sk, t);
                 sk.renew_natural_handles(&natural);
+                sk.carry_spline_handles(&carried);
             }
             ok
         });
@@ -415,6 +420,18 @@ pub(super) fn drag_entity(
             solves.cut |= budget.exhausted();
         }
         if followed {
+            // The correction moved the point on without its carried handles: they follow it
+            // there when the sketch still solves with them (a handle may have constraints too).
+            if !carried.is_empty() {
+                let mut corrected = Geometry::default();
+                corrected.take(sk);
+                sk.carry_spline_handles(&carried);
+                let mut own = Budget::full();
+                let budget = frame.as_mut().unwrap_or(&mut own);
+                if !counted_solve(sk, &hold, Some(&corrected.pos), Analysis::StatusOnly, Some(budget)).ok() {
+                    corrected.restore(sk);
+                }
+            }
             #[cfg(test)]
             last_drag::set(solves);
             let at = line_grab.and_then(|g| g.point(sk)).or_else(|| if let Ent::Point(q) = e { sk.point(q) } else { None });
