@@ -14,6 +14,20 @@ mod external;
 
 const CMD: &str = "component.paste_new";
 const MAX_WORK: usize = 10_000;
+/// Triangle-probe budget of the copy's geometry check, for each copied body on its own. It was one
+/// 50 million sum over the whole component, so seven 8 mm spheres were refused and the number of
+/// ordinary bodies alone could cause the refusal (#32994). Per body, it only stops one body whose
+/// meshes are too fine to check.
+const MAX_PROOF_WORK: usize = 200_000_000;
+
+/// Worst-case probe work of checking one copied body against its source: 27 sample points, each
+/// with up to six replacements, against both meshes' triangles for distance and containment.
+fn proof_work(triangles_a: usize, triangles_b: usize) -> Result<()> {
+    if triangles_a.saturating_add(triangles_b).saturating_mul(27 * 7 * 4) > MAX_PROOF_WORK {
+        return Err(bad(CMD, "geometry verification exceeds copy work limit"));
+    }
+    Ok(())
+}
 
 fn mesh_distance(mesh: &solidcraft_geom::Mesh, point: cad_values::Vec3) -> f64 {
     mesh.triangles
@@ -1516,6 +1530,9 @@ fn build_to(
         if let Some(shape) = source.collision_shapes.get(old) {
             scratch.doc_mut().collision_shapes.insert(new.clone(), *shape);
         }
+        if !source.adds_mass(old) {
+            scratch.doc_mut().massless_bodies.insert(new.clone());
+        }
         if let Some(look) = source.appearances.bodies.get(old) {
             scratch.doc_mut().appearances.bodies.insert(new.clone(), look.clone());
         }
@@ -2037,7 +2054,6 @@ fn build_to(
     let style_validation = scratch.doc.configuration_style_status(&copied);
     scratch.doc_mut().configs.columns = all_columns;
     style_validation?;
-    let mut proof_work = 0usize;
     let expected_count = state.bodies.iter().filter(|b| selected.contains(&source.model_body_component(b))).count();
     let copied_components: BTreeSet<_> = components.values().copied().collect();
     // A component copied into may have features of its own: only what the copy built counts.
@@ -2076,10 +2092,7 @@ fn build_to(
         let mesh_b = b.mesh(&solidcraft_kernel::MeshTolerance::chord(tol_b))?;
         // Precharge all 27 candidates, six possible replacements, their triangle
         // distances and the three containment rays before any proof traversal.
-        proof_work = proof_work.saturating_add(mesh_a.triangles.len().saturating_add(mesh_b.triangles.len()).saturating_mul(27 * 7 * 4));
-        if proof_work > 50_000_000 {
-            return Err(bad(CMD, "geometry verification exceeds copy work limit"));
-        }
+        proof_work(mesh_a.triangles.len(), mesh_b.triangles.len())?;
         for x in [0.2, 0.5, 0.8] {
             for y in [0.2, 0.5, 0.8] {
                 for z in [0.2, 0.5, 0.8] {
@@ -2121,6 +2134,31 @@ fn build_to(
             |b| bodies.get(b).cloned(),
             |o| occurrences.get(&o).copied(),
         );
+    }
+    // A sketch the browser hides or shows in a particular way, and a plane dragged to a size of its own,
+    // are so in the copy too.
+    if !origin.other_design && into.is_none() {
+        let v = &mut scratch.visibility;
+        for list in [&mut v.hidden_sketches, &mut v.shown_sketches, &mut v.hidden_profiles, &mut v.shown_dimensions] {
+            let copied: Vec<u64> = list.iter().filter_map(|id| features.get(id).copied()).collect();
+            list.extend(copied);
+        }
+    }
+    for (old, new) in &features {
+        if let Some(extent) = source.plane_extents.get(old).copied() {
+            scratch.doc_mut().plane_extents.insert(*new, extent);
+        }
+    }
+    if !origin.other_design {
+        // The parts inside the copy follow the parameters their moves were typed with, as those inside
+        // the source do. A move typed in world axes keeps its source frame, so it is left out.
+        for old in source.occurrences.iter().filter(|o| selected.contains(&o.parent) && !o.expressed_moves.is_empty()) {
+            let Some(new) = occurrences.get(&old.id).and_then(|id| scratch.doc_mut().occurrences.iter_mut().find(|o| o.id == *id)) else { continue };
+            new.expressed_moves = old.expressed_moves.iter().filter(|m| !m.world).cloned().collect();
+            for e in new.expressed_moves.iter_mut().flat_map(|m| m.exprs_mut()) {
+                *e = solidcraft_doc::clone_expression(e, &parameters);
+            }
+        }
     }
     scratch.selection = vec![Sel::Occurrence { path: clone_path }];
     let out = super::component::reply(PasteNewResult {
