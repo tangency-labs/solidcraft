@@ -192,6 +192,26 @@ impl Lineage {
         Lineage { history: self.history.clone(), operands, cap_pieces: self.cap_pieces.clone(), pieces: None }
     }
 
+    /// What the body this is the lineage of is a copy or a change of: its first operand, through
+    /// each stage it went through (an operation that changes a body takes it first, and what it is
+    /// cut by, joined to or sewn with after it), and each operand that names no face of it but
+    /// says what it is a copy of too ([`Traced::also_copy_of`]), at every step.
+    pub(crate) fn own_sources(&self) -> Vec<&Operand> {
+        let mut own = Vec::new();
+        let mut at = Some(self);
+        while let Some(lineage) = at.take() {
+            for (k, operand) in lineage.operands.iter().enumerate() {
+                match operand.as_ref() {
+                    Operand::CopiedTool { roles, .. } if roles.is_empty() => own.push(operand.as_ref()),
+                    Operand::Stage(stage) if k == 0 => at = Some(&stage.lineage),
+                    first if k == 0 => own.push(first),
+                    _ => {}
+                }
+            }
+        }
+        own
+    }
+
     /// Whether each face of the body this is the lineage of came, in whole or in part, from a
     /// face or edge of `name`, a body of the model before the feature.
     pub(crate) fn faces_from_body(&self, name: &str) -> Vec<bool> {
@@ -445,6 +465,19 @@ impl Traced {
                     _ => op.clone(),
                 })
                 .collect();
+        }
+        self
+    }
+
+    /// This body, also a copy of what `feature` built, instance `instance` of a pattern or mirror
+    /// of it, though no face of it is named after that body: a copy of a feature that makes its
+    /// result of another body's copy (a Stitch's result of the copy of its first body) is found by
+    /// the copies of the features after it that name that result ([`Operand::CopiedTool`], with no
+    /// faces of its own: [`Lineage::own_sources`] takes one with no roles as such) (#31010).
+    pub fn also_copy_of(mut self, feature: u64, instance: usize) -> Traced {
+        if let Some(lineage) = &mut self.lineage {
+            lineage.history.operands += 1;
+            lineage.operands.push(Arc::new(Operand::CopiedTool { roles: Vec::new(), feature, instance, source: None }));
         }
         self
     }

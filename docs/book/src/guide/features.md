@@ -715,9 +715,9 @@ measured as `inspect.measure` measures a body. When the cut cannot be made, the 
 and centre are not measured (`measured_by: "not measured"`, null values, `not_measured` gives the
 cut's error), and never estimated; its deviation, area, faces and box are still given, and the
 side's total is null. `identical` is true when no region is found, and `verdict` says it in one
-line. `warnings` lists what makes the result less certain: a body whose surface does not enclose
-the volume it measures (open, or with faces that failed to import), and a cut that could not be
-made. With `color`, the faces that hold a region turn
+line. `warnings` lists what makes the result less certain: a body with faces that do not mesh
+(the comparison reads its surface without them), and a cut that could not be made. With
+`color`, the faces that hold a region turn
 red where only `a` has material and green where only `b` has, on both bodies: the faces mostly
 beyond the tolerance (a small change on a large face leaves the face alone), or, for a region
 with none, the face with the largest share.
@@ -816,6 +816,13 @@ A hole placed by length expressions keeps them in `at`, and one placed at a sing
 follows that point; its `position` stays the point it was given when it was made. For such a hole
 `timeline.inspect` also returns `position_now`: where the expressions or the point place it now,
 after a parameter or the sketch changed.
+
+`timeline.inspect {features}` reads several features in one call: a list of feature ids, or
+`"all"` for every feature in timeline order. It replies with `document_id` and `revision`, as
+`document.revision` gives them, and with `features`, one item per feature. Each item is what
+`timeline.inspect {feature}` gives, plus `component`: the feature's component, 0 for the root.
+`missing` lists the ids that name no feature. The list takes ids only, not names, because a name
+is looked up in the active component.
 
 Where a command takes a face as a point (`face.delete`, `solid.shell`, `solid.draft`,
 `solid.offset_face`, `solid.transform_face`, `solid.split_face`, the `faces` of `solid.replace_face`, and the `face` of

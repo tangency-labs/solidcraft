@@ -794,7 +794,30 @@ pub(crate) fn side_point(v: Option<&Value>, pk: &str, fk: &str) -> std::result::
         .ok_or_else(|| format!("give `{pk}`, `{fk}` or `{pk}_plane` ([x, y, z], \"origin\", or a plane)"))
 }
 
+/// `solid.align`. Welded parts move as one (#24180): the bodies welded to those aligned move
+/// with them, and a target on one of those is refused, since aligning onto it would pull it
+/// away from its weld.
 fn align(s: &mut Session, p: &Value) -> Result<Value> {
+    let Some((with, note)) = super::features::with_welded(s, p, "aligned") else { return align_as_given(s, p) };
+    let bodies: Vec<String> = p.get("bodies").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+    let target = p.get("to_face").and_then(vec3).or_else(|| p.get("to").and_then(|v| vec3(v).or_else(|| v.get("at").and_then(vec3))));
+    if let Some(at) = target {
+        let world = s.world_state()?;
+        let on = super::face::bodies_on_boundary(&world, at);
+        if let Some((b, id)) = s.doc.welded_to(&bodies).into_iter().find(|(b, _)| on.contains(b)) {
+            let weld = s.doc.welds.iter().find(|w| w.id == id).map(|w| w.name()).unwrap_or_default();
+            return Err(bad(
+                "solid.align",
+                format!("the target is on `{b}`, which {weld} welds to the bodies aligned: they move as one, so pick a target on another part"),
+            ));
+        }
+    }
+    let mut reply = align_as_given(s, &with)?;
+    super::features::add_note(&mut reply, &note);
+    Ok(reply)
+}
+
+fn align_as_given(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.align";
     let bodies = string_list(cmd, p, "bodies")?;
     let body_features = super::features::feature_body_refs(s, p, "body_features", cmd)?;
