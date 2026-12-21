@@ -82,7 +82,9 @@ pub struct BodyListParams {
 /// Maximum points in one exact classification or distance request.
 pub const MAX_CLASSIFY_POINTS: usize = 256;
 
-/// Classify world-space points against an exact body at its modelling tolerance.
+/// Classify world-space points against an exact body. In the interior of a face the gap may
+/// reach the sum of the body and face tolerances (0.00002 mm if each is 0.00001 mm).
+/// At a vertex the combined body and vertex tolerances apply separately along each axis.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ClassifyPointsParams {
@@ -166,7 +168,8 @@ pub enum ClassifiedPoint {
     Inside,
     /// Outside the body or in a hole or cavity.
     Outside,
-    /// On a trimmed boundary face within the body's modelling tolerance.
+    /// On a face, edge or vertex. At a vertex the per-axis test can accept a point farther
+    /// from the reported face than the combined body and face tolerances.
     On {
         /// Persistent face name, as model.faces lists it.
         face: String,
@@ -1721,7 +1724,7 @@ pub enum MeasureKind {
     Min,
 }
 
-/// List every command: its id, label, place on the toolbar, icon, shortcut, parameter prose and
+/// List every command: its id, label, category, ribbon placements, icon, shortcut, parameter prose and
 /// whether it can run now.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -1732,11 +1735,14 @@ pub struct CommandsParams {}
 pub struct CommandEntry {
     /// The command's id, such as `solid.extrude`.
     pub id: String,
+    /// The command’s own label, not its ribbon caption.
     pub label: String,
-    /// The toolbar tab it is on; empty when it is on none.
+    /// The command’s legacy tab category, not its ribbon placement.
     pub tab: String,
-    /// The panel of that tab.
+    /// The command’s own category, not its ribbon placement.
     pub panel: String,
+    /// Default built-in ribbon placements, in English; empty when absent.
+    pub ribbon: Vec<crate::ribbon::Placement>,
     pub icon: String,
     pub shortcut: Option<String>,
     /// The parameter documentation, as prose (`engine.describe` has the schemas).
@@ -1758,6 +1764,7 @@ impl From<crate::cmd::CommandInfo> for CommandEntry {
             label: c.label.into(),
             tab: c.tab.into(),
             panel: c.panel.into(),
+            ribbon: c.ribbon,
             icon: c.icon.into(),
             shortcut: c.shortcut.map(Into::into),
             params: c.params.into(),
