@@ -91,7 +91,8 @@
           "temperature_k": null,
           "moisture_dry_basis_kg_kg": 0.12,
           "strain_rate_per_s": null,
-          "state": "basis not stated on the page; Table 5-3a, \"Shear parallel to grain (kPa)\", 12 % line; printed 13,800; maximum shearing strength"
+          "state": "basis not stated on the page; Table 5-3a, \"Shear parallel to grain (kPa)\", 12 % line; printed 13,800; maximum shearing strength",
+          "direction": "longitudinal"
         }
       }
     ]

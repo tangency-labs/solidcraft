@@ -156,7 +156,8 @@ fn look_params(look: &Look) -> Value {
     json!({"name":look.name,"color":look.color,"opacity":look.opacity,"pbr":look.pbr})
 }
 pub(super) fn users(app: &SolveApp, look: &Look) -> usize {
-    assigned_looks(app).filter(|l| *l == look).count()
+    // The same rule `appearance.replace` matches by: a copy with a library receipt counts as its look.
+    assigned_looks(app).filter(|l| l.matches(look)).count()
 }
 fn assigned_looks(app: &SolveApp) -> impl Iterator<Item = &Look> {
     let appearances = &app.session.doc.appearances;

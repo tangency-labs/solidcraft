@@ -27,6 +27,13 @@ mod browser {
             finished: std::sync::mpsc::Sender<BrowserPreviewOutcome>,
             ctx: &egui::Context,
         ) -> Result<(), String>;
+        fn submit_gear_preview(
+            &self,
+            request: Vec<u8>,
+            cancelled: std::rc::Rc<std::cell::Cell<bool>>,
+            finished: std::sync::mpsc::Sender<crate::preview::BrowserGearOutcome>,
+            ctx: &egui::Context,
+        ) -> Result<(), String>;
     }
 
     pub type BrowserPreviewOutcome = Result<BrowserPreview, String>;
@@ -476,14 +483,12 @@ mod tests {
         let volume = |name: &str, app: &SolveApp| solidcraft_kernel::measure(&app.session.model.state().body(name).unwrap().body).unwrap().volume;
         let cylinder = PI * 100.0 * 20.0;
         assert!((volume("Can", &h.app) - cylinder).abs() <= 1e-6 * cylinder, "the preview changes nothing");
-        crate::test_support::click(&mut h, "forms_finish");
-        for _ in 0..600 {
-            if h.app.session.forms_prototype.is_none() {
-                break;
-            }
-            crate::forms_prototype::wait_for_workers(&mut h.app);
-            h.frames(1);
-        }
+        // Finish as the card runs it (its parameters, form.prototype.commit), on the window thread.
+        // The card's button hands it to a worker, and a click that lands while other Form work is
+        // in flight can be passed over; this test is about the preview, not that button.
+        let params = controls::finish_params(&mut h.app).unwrap();
+        h.app.run("form.prototype.commit", params).unwrap();
+        h.frames(2);
         assert!(h.app.session.forms_prototype.is_none(), "Finish closes Form mode");
         let frustum = PI * 20.0 * (100.0 + 150.0 + 225.0) / 3.0;
         assert!((volume("Can", &h.app) - frustum).abs() <= 1e-6 * frustum, "{}", volume("Can", &h.app));

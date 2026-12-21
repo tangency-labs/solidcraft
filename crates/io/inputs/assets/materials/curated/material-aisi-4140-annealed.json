@@ -3,11 +3,10 @@
   "look": "appearance-steel-satin",
   "card": {
     "schema_version": 2,
-    "designation": "AISI 4140, annealed",
+    "designation": "42CrMo4 +A (annealed)",
     "family": "metal",
-    "description": "The only grade value is the 42CrMo4 page's \"+A\" hardness. The density, elasticity and expansion are the same page's \"Other properties (typical values)\" block. They are reused because this is the same page and the same grade: the page names AISI 4140 as 42CrMo4's equivalent.\nOvako's page says its data are general guidance only, with no warranty.",
+    "description": "The only grade value is the 42CrMo4 page's \"+A\" hardness. The density, elasticity and expansion are the same page's \"Other properties (typical values)\" block. They are reused because this is the same page and the same grade. The page lists AISI 4140 among 42CrMo4's similar designations, not as the same grade, and prints the +A hardness only for its variant 42CrMo4 M (6082), MoC 410 M.\nOvako's page says its data are general guidance only, with no warranty.",
     "designations": [
-      "AISI 4140",
       "42CrMo4 +A"
     ],
     "sources": [
@@ -31,7 +30,7 @@
           "temperature_k": null,
           "moisture_dry_basis_kg_kg": null,
           "strain_rate_per_s": null,
-          "state": "\"241 HB typical\"; 42CrMo4 \"+A\", \"Round bar\", \"25 < 160\""
+          "state": "\"241 HB typical\"; 42CrMo4 \"+A\", \"Round bar\", \"25 < 160\"; row of variant \"42CrMo4 M (6082), MoC 410 M\""
         },
         "basis": "typical"
       },
@@ -86,6 +85,9 @@
         },
         "basis": "typical"
       }
+    ],
+    "similar_to": [
+      "AISI 4140"
     ]
   }
 }

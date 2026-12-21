@@ -3,7 +3,7 @@
   "look": "appearance-copper",
   "card": {
     "schema_version": 2,
-    "designation": "Cu-ETP, half hard (R290/H040)",
+    "designation": "Cu-ETP, R290",
     "family": "metal",
     "description": "Aurubis material datasheet. The physical table prints no basis word; its \"@ 20°C\" cell belongs to the specific heat column, so the density carries no temperature. The sheet notes that its conductivity is for the soft temper only. Rp0.2 and A50 cells print \"≥\"; Rm and HV are ranges, not on the card. The sheet says it is general information, not kept up to date, and no warranty of quality.\nStrip material.",
     "designations": [
@@ -78,7 +78,7 @@
           "temperature_k": null,
           "moisture_dry_basis_kg_kg": null,
           "strain_rate_per_s": null,
-          "state": "basis not stated on the page"
+          "state": "basis not stated on the page; the sheet notes its conductivity is for the soft condition only"
         }
       },
       {

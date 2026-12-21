@@ -5,7 +5,7 @@
     "schema_version": 2,
     "designation": "HDPE",
     "family": "polymer",
-    "description": "Ensinger's grade TECAFINE PE300 natural (colour \"white\").\nEnsinger GmbH stock-shape product page, live, no version or date. Tables \"Mechanical properties | Value | Unit | Parameter | Norm\", \"Thermal properties ...\", \"Other properties ...\". No basis word, no temperature line and no dry or conditioned statement on the page, so every value is typical with \"basis not stated on the page\". The density appears only in the \"FACTS\" block, with no method. Where the page prints the expansion over several ranges, the card keeps 23-60 °C.",
+    "description": "Ensinger's grade TECAFINE PE300 natural (colour \"white\").\nEnsinger GmbH stock-shape product page, live, no version or date. Tables \"Mechanical properties | Value | Unit | Parameter | Norm\", \"Thermal properties ...\", \"Other properties ...\". No basis word, no temperature line and no dry or conditioned statement on the page, so every value is typical with \"basis not stated on the page\". The density appears only in the \"FACTS\" block, with no method. The page prints the expansion with no temperature range.",
     "designations": [
       "PE 300"
     ],

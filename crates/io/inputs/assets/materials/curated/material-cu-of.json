@@ -77,7 +77,7 @@
           "temperature_k": null,
           "moisture_dry_basis_kg_kg": null,
           "strain_rate_per_s": null,
-          "state": "basis not stated on the page"
+          "state": "basis not stated on the page; the sheet notes its conductivity is for the soft condition only"
         }
       },
       {

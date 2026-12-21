@@ -71,9 +71,9 @@ fn properties_part(path: &Path, material: &str, density: Option<f64>, color: [u8
         s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
             name: material.into(),
             density,
-            origin: None,
             appearance: None,
             physical_card: None,
+            origin: None,
         });
     }
     run(&mut s, "material.assign", json!({"bodies": ["Cube"], "material": material}));
@@ -111,9 +111,9 @@ fn shared_material_assembly(sources: &[PathBuf], links: usize) -> (Session, Vec<
     s.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
         name: "Custom alloy".into(),
         density: 9.0,
-        origin: None,
         appearance: None,
         physical_card: None,
+        origin: None,
     });
     let comps: Vec<u64> = (0..links)
         .map(|i| {

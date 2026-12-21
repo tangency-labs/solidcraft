@@ -864,6 +864,39 @@ impl NavigatorStyle {
     }
 }
 
+/// Which corner of the 3D viewport displays the view navigator (#28233).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NavigatorPosition {
+    TopLeft,
+    /// The default corner, as before. Also what a value this version doesn't know reads as (`lenient`).
+    #[default]
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl NavigatorPosition {
+    pub const ALL: [Self; 4] = [Self::TopLeft, Self::TopRight, Self::BottomLeft, Self::BottomRight];
+
+    pub fn is_left(self) -> bool {
+        matches!(self, Self::TopLeft | Self::BottomLeft)
+    }
+
+    pub fn is_top(self) -> bool {
+        matches!(self, Self::TopLeft | Self::TopRight)
+    }
+
+    pub fn label_id(self) -> &'static str {
+        match self {
+            Self::TopLeft => "navbar.custom.anchor.top_left",
+            Self::TopRight => "navbar.custom.anchor.top_right",
+            Self::BottomLeft => "navbar.custom.anchor.bottom_left",
+            Self::BottomRight => "navbar.custom.anchor.bottom_right",
+        }
+    }
+}
+
 /// How the custom view gizmo colours its body.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -2138,6 +2171,8 @@ impl Snapshot {
         // Library places change through their commands, not the dialog: Cancel keeps them too.
         let library_places = std::mem::take(&mut app.preferences.library_places);
         let my_library_folder = std::mem::take(&mut app.preferences.my_library_folder);
+        // The Drawn name Add Drawing Revision remembers is written outside the dialog: Cancel keeps it.
+        let revision_drawn_last = std::mem::take(&mut app.preferences.revision_drawn_last);
         let library_favorites = std::mem::take(&mut app.preferences.library_favorites);
         let library_recent = std::mem::take(&mut app.preferences.library_recent);
         app.preferences = self.prefs;
@@ -2148,6 +2183,7 @@ impl Snapshot {
         app.preferences.view_window_setups = view_window_setups;
         app.preferences.library_places = library_places;
         app.preferences.my_library_folder = my_library_folder;
+        app.preferences.revision_drawn_last = revision_drawn_last;
         app.preferences.library_favorites = library_favorites;
         app.preferences.library_recent = library_recent;
         app.plugin_themes.signature = None;
@@ -2229,6 +2265,7 @@ impl Snapshot {
             held.view_window_setups.clone_from(&app.preferences.view_window_setups);
             held.library_places.clone_from(&app.preferences.library_places);
             held.my_library_folder.clone_from(&app.preferences.my_library_folder);
+            held.revision_drawn_last.clone_from(&app.preferences.revision_drawn_last);
             held.library_favorites.clone_from(&app.preferences.library_favorites);
             held.library_recent.clone_from(&app.preferences.library_recent);
             held == app.preferences
@@ -2274,6 +2311,7 @@ pub(crate) fn held_overlay(app: &SolveApp) -> Option<serde_json::Map<String, ser
     prefs.view_window_setups.clone_from(&app.preferences.view_window_setups);
     prefs.library_places.clone_from(&app.preferences.library_places);
     prefs.my_library_folder.clone_from(&app.preferences.my_library_folder);
+    prefs.revision_drawn_last.clone_from(&app.preferences.revision_drawn_last);
     prefs.library_favorites.clone_from(&app.preferences.library_favorites);
     prefs.library_recent.clone_from(&app.preferences.library_recent);
     let mut shortcut_box = app.sbox.prefs();
@@ -3525,8 +3563,11 @@ fn space_mouse_section(app: &mut SolveApp, ui: &mut egui::Ui) {
 /// A device's own app on this computer driving the view (the navigation bridge): on or off, its
 /// port, and whether an app is connected. Part of the 3D mouse Advanced section.
 fn nav_bridge(app: &mut SolveApp, ui: &mut egui::Ui) {
-    let (label, tip, port) =
-        (tr!(app, "ui.nav_bridge").to_owned(), tr!(app, "ui.nav_bridge_tip").to_owned(), tr!(app, "ui.nav_bridge_port").to_owned());
+    let (label, tip, port) = (
+        tr!(app, "ui.nav_bridge").to_owned(),
+        format!("{} {}", tr!(app, "ui.nav_bridge_tip"), tr!(app, "ui.nav_bridge_tip_state")),
+        tr!(app, "ui.nav_bridge_port").to_owned(),
+    );
     let status = match (&app.space_mouse.bridge, app.preferences.nav_bridge_enabled) {
         (_, false) => None,
         (Some(name), true) => Some((format!("{} · {name}", tr!(app, "ui.nav_bridge_connected")), false)),
@@ -6110,6 +6151,40 @@ mod tests {
     }
 
     #[test]
+    fn navigator_position_defaults_persists_validates_and_resets() {
+        assert_eq!(Prefs::default().navigator_position, NavigatorPosition::TopRight);
+        assert_eq!(serde_json::from_value::<Prefs>(json!({})).unwrap().navigator_position, NavigatorPosition::TopRight);
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        assert_eq!(app.preferences.navigator_position, NavigatorPosition::TopRight);
+        for (id, value) in [
+            ("top_left", NavigatorPosition::TopLeft),
+            ("bottom_left", NavigatorPosition::BottomLeft),
+            ("bottom_right", NavigatorPosition::BottomRight),
+            ("top_right", NavigatorPosition::TopRight),
+        ] {
+            let reply = control(&mut app, &json!({"navigator_position": id})).unwrap();
+            assert_eq!(reply["navigator_position"], id);
+            assert_eq!(app.preferences.navigator_position, value);
+            let saved = serde_json::to_value(&app.preferences).unwrap();
+            assert_eq!(saved["navigator_position"], id);
+            assert_eq!(lenient(&saved).navigator_position, value);
+            let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+            restored.load_prefs(&app.prefs());
+            assert_eq!(restored.preferences.navigator_position, value);
+        }
+        for invalid in [json!("center"), json!("upper_left"), json!(1), json!(true)] {
+            assert!(control(&mut app, &json!({"navigator_position": invalid})).is_err());
+            assert_eq!(app.preferences.navigator_position, NavigatorPosition::TopRight);
+            assert_eq!(lenient(&json!({"navigator_position": invalid})).navigator_position, NavigatorPosition::TopRight);
+        }
+        app.load_prefs(&json!({"preferences": {"navigator_position": "future_corner"}}).to_string());
+        assert_eq!(app.preferences.navigator_position, NavigatorPosition::TopRight);
+        app.preferences.navigator_position = NavigatorPosition::BottomLeft;
+        defaults(&mut app, PAGE_NAVIGATION);
+        assert_eq!(app.preferences.navigator_position, NavigatorPosition::TopRight);
+    }
+
+    #[test]
     fn navigator_turn_around_defaults_on_persists_and_resets() {
         assert!(Prefs::default().navigator_turn_around);
         assert!(serde_json::from_value::<Prefs>(json!({})).unwrap().navigator_turn_around);
@@ -6320,6 +6395,21 @@ mod tests {
             h.call("ui.prefs", json!({"button": button}));
             assert_eq!(h.app.preferences.library_open, button == "ok");
         }
+    }
+
+    /// The Drawn name Add Drawing Revision remembers is written outside Preferences: one written
+    /// while Preferences is open stays when it is cancelled, and a save while it is open writes it.
+    #[test]
+    fn cancel_keeps_the_drawn_name_remembered_while_preferences_is_open() {
+        use serde_json::json;
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.prefs", json!({"open": "Layout"}));
+        h.frames(2);
+        h.app.preferences.revision_drawn_last = "R. Brown".into();
+        let held = super::held_overlay(&h.app).expect("Preferences is open");
+        assert_eq!(held["preferences"]["revision_drawn_last"], json!("R. Brown"), "a save while it is open writes the name");
+        h.call("ui.prefs", json!({"button": "cancel"}));
+        assert_eq!(h.app.preferences.revision_drawn_last, "R. Brown");
     }
 
     #[test]

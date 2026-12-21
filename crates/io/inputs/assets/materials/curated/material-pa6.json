@@ -5,7 +5,7 @@
     "schema_version": 2,
     "designation": "PA6",
     "family": "polymer",
-    "description": "Ensinger's grade TECAMID 6 natural (colour line \"ivory\"). The page states no dry or conditioned state.\nEnsinger GmbH stock-shape product page, live, no version or date. Tables \"Mechanical properties | Value | Unit | Parameter | Norm\", \"Thermal properties ...\", \"Other properties ...\". No basis word, no temperature line and no dry or conditioned statement on the page, so every value is typical with \"basis not stated on the page\". The density appears only in the \"FACTS\" block, with no method. Where the page prints the expansion over several ranges, the card keeps 23-60 °C.",
+    "description": "Ensinger's grade TECAMID 6 natural (colour line \"ivory\"). The page states no dry or conditioned state.\nEnsinger GmbH stock-shape product page, live, no version or date. Tables \"Mechanical properties | Value | Unit | Parameter | Norm\", \"Thermal properties ...\", \"Other properties ...\". No basis word, no temperature line and no dry or conditioned statement on the page, so every value is typical with \"basis not stated on the page\". The density appears only in the \"FACTS\" block, with no method. Where the page prints the expansion over several ranges, the card keeps 23-60 °C.\nThe page prints the thermal expansion measured lengthwise only (\"long.\"); a card's expansion holds all three axes, so it is left off rather than written as the same in every direction.",
     "designations": [
       "PA 6"
     ],
@@ -134,24 +134,6 @@
           "strain_rate_per_s": null,
           "state": "basis not stated on the page; ISO 22007-4:2008",
           "method": "ISO 22007-4:2008"
-        }
-      },
-      {
-        "data": {
-          "kind": "thermal_expansion",
-          "per_k": [
-            0.00012,
-            0.00012,
-            0.00012
-          ],
-          "axes": "material123"
-        },
-        "source_id": "S19",
-        "conditions": {
-          "temperature_k": null,
-          "moisture_dry_basis_kg_kg": null,
-          "strain_rate_per_s": null,
-          "state": "basis not stated on the page; 23-60°C, long."
         }
       }
     ]

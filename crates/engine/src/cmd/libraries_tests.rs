@@ -791,6 +791,10 @@ fn a_library_material_is_copied_with_its_receipt_and_assigned_in_one_undo_step()
     s.execute("edit.redo", &json!({})).unwrap();
     let again = s.execute("material.assign", &json!({"bodies": ["Specimen"], "entry": id})).unwrap();
     assert_eq!((again["reused"].clone(), s.doc.user_materials.len()), (json!(true), 1));
+    // Renamed in the design but otherwise unchanged, the copy is still the entry's: reused, not copied again.
+    s.execute("material.edit", &json!({"material": "Shop steel", "name": "Renamed steel"})).unwrap();
+    let renamed = s.execute("material.assign", &json!({"bodies": ["Specimen"], "entry": id})).unwrap();
+    assert_eq!((renamed["material"].clone(), renamed["reused"].clone(), s.doc.user_materials.len()), (json!("Renamed steel"), json!(true), 1));
 
     // An old built-in material is named; a curated card is copied with the built-in library's receipt.
     let steel = s.execute("material.assign", &json!({"bodies": ["Specimen"], "entry": "solidcraft.builtin/material-steel"})).unwrap();
