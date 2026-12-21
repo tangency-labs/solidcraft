@@ -6967,6 +6967,106 @@ fn point_along_path_previews_its_position_and_edits_in_place() {
     assert_eq!(h.app.session.doc.feature(feature.id).unwrap().kind, feature.kind);
 }
 
+/// #33741: while a round edge crosses the plane at two points, Point At Edge And Plane shows Other
+/// side: the previewed point moves with it, OK saves it and Edit Feature brings it back. Picks with
+/// one crossing show no check box.
+#[test]
+fn point_at_edge_and_plane_chooses_between_two_crossings() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.cylinder", json!({"base": [0, 0, 0], "radius": 23, "height": 20})).unwrap();
+    h.app.run("solid.box", json!({"corner": [60, 0, 0], "length": 40, "width": 30, "height": 20})).unwrap();
+    h.app.set_origin_shown(false);
+    h.settle();
+    h.app.start("construct.point.edge_plane");
+    h.frames(2);
+    let shown = || crate::scenario::handle_at("dialog:Other side").is_some();
+    let ticked = |h: &crate::scenario::Harness| match &h.app.dialog.as_ref().unwrap().kind {
+        Kind::Construct { other_side, .. } => *other_side,
+        other => panic!("{other:?}"),
+    };
+    assert!(!shown(), "nothing picked yet");
+    let round = crate::dialogs::edge_sel(&h.app.session, Vec3::new(23.0, 0.0, 20.0)).unwrap();
+    let straight = crate::dialogs::edge_sel(&h.app.session, Vec3::new(80.0, 0.0, 20.0)).unwrap();
+    let pick = |h: &mut crate::scenario::Harness, edge: &Sel| {
+        let d = h.app.dialog.as_mut().unwrap();
+        d.inputs[0].items = vec![edge.clone()];
+        d.inputs[1].items = vec![Sel::Plane { name: "YZ".into(), feature: None }];
+    };
+    pick(&mut h, &round);
+    wait_feature_preview(&mut h);
+    assert!(shown(), "two crossings");
+    let previewed = |h: &crate::scenario::Harness| h.app.preview.points.clone();
+    let first = previewed(&h);
+    let tick = |h: &mut crate::scenario::Harness, on: bool| {
+        let Kind::Construct { other_side, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!() };
+        *other_side = Some(on);
+        wait_feature_preview(h);
+    };
+    tick(&mut h, true);
+    assert_ne!(format!("{:?}", previewed(&h)), format!("{first:?}"), "the preview moves to the other side");
+    // A straight edge crosses once: the box goes, and its tick with it.
+    pick(&mut h, &straight);
+    wait_feature_preview(&mut h);
+    assert!(!shown(), "one crossing");
+    assert_eq!(ticked(&h), Some(false));
+
+    pick(&mut h, &round);
+    tick(&mut h, true);
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog);
+    let id = h.app.session.doc.features.last().unwrap().id;
+    let at = |h: &crate::scenario::Harness| {
+        solidcraft_engine::view::construction_points(&h.app.session).into_iter().find(|p| p.0 == id).map(|p| p.2).unwrap()
+    };
+    let other = at(&h);
+    assert!(other.x.abs() < 1e-6 && (other.y.abs() - 23.0).abs() < 1e-6, "{other:?}");
+    let before = h.app.session.doc.to_json();
+    h.app.edit_feature(id);
+    h.frames(3);
+    assert!(shown(), "editing it shows the check box");
+    assert_eq!(ticked(&h), Some(true), "with the saved choice");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert_eq!(h.app.session.doc.to_json(), before, "OK unchanged keeps it");
+    h.app.edit_feature(id);
+    h.frames(3);
+    tick(&mut h, false);
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog);
+    let now = at(&h);
+    assert!(now.x.abs() < 1e-6 && (now.y + other.y).abs() < 1e-6, "unticked, the point is on the first side: {now:?}");
+}
+
+/// #33788 review: in a moved component, YZ is the component's own plane, so its round edge crosses
+/// it at two points and Other side shows, while the point is made and while it is edited from the
+/// root.
+#[test]
+fn point_at_edge_and_plane_in_a_moved_component_shows_other_side() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": "Part:1", "translate": [100, 0, 0]})).unwrap();
+    h.app.run("solid.cylinder", json!({"base": [100, 0, 0], "radius": 23, "height": 20})).unwrap();
+    h.settle();
+    h.app.start("construct.point.edge_plane");
+    let round = crate::dialogs::edge_sel(&h.app.session, Vec3::new(123.0, 0.0, 20.0)).unwrap();
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = vec![round];
+    d.inputs[1].items = vec![Sel::Plane { name: "YZ".into(), feature: None }];
+    wait_feature_preview(&mut h);
+    let shown = || crate::scenario::handle_at("dialog:Other side").is_some();
+    assert!(shown(), "two crossings");
+    let Kind::Construct { other_side, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!() };
+    *other_side = Some(true);
+    h.frames(2);
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog);
+    let id = h.app.session.doc.features.last().unwrap().id;
+    assert!(h.app.session.doc.to_json().contains("\"other_side\""), "the choice is saved");
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    h.app.edit_feature(id);
+    h.frames(3);
+    assert!(shown(), "editing it from the root shows the check box");
+}
+
 /// #17154 review: a point along a model edge reopens on its saved edge, and picking another edge
 /// while editing moves the point there: the saved edge gives way to the new pick.
 #[test]
