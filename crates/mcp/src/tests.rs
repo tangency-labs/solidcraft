@@ -1824,6 +1824,168 @@ fn check_parameters_falls_back_per_name_and_says_when_the_restore_failed() {
     assert_eq!(body["measure"]["total"]["volume_mm3"], 12.5, "{body}");
 }
 
+/// `render.status` never waits; `call_command {id: "render.status", wait_s}` has the server ask
+/// again until the job has ended (or, with no job, the queue is empty) or the time is up, and the
+/// reply is the last status as a plain call gives it. `wait_s` goes with `render.status` only.
+#[test]
+fn call_command_waits_for_a_render_with_wait_s() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    solidcraft_engine_app::install();
+    // Each `render.status` gives the next phase of `phases`, the last one from then on.
+    let app = |phases: &'static [&'static str]| {
+        let n = Rc::new(Cell::new(0usize));
+        let seen = n.clone();
+        let backend = Answers {
+            calls: Vec::new(),
+            answer: Box::new(move |method, p| match (method, p["command"].as_str().unwrap_or_default()) {
+                ("engine.execute", "render.status") if p["params"].get("job").is_none() => {
+                    let i = n.get();
+                    n.set(i + 1);
+                    let running = u64::from(phases.get(i).copied().unwrap_or(phases[phases.len() - 1]) != "completed");
+                    Ok(json!({"queue": {"running": running, "waiting": 0, "job": null, "shot": null, "error": null}}))
+                }
+                ("engine.execute", "render.status") if p["params"]["job"]["serial"] == 404 => Err("render.status: unknown job".into()),
+                ("engine.execute", "render.status") => {
+                    let i = n.get();
+                    n.set(i + 1);
+                    let phase = phases.get(i).copied().unwrap_or(phases[phases.len() - 1]);
+                    Ok(json!({"progress": {"phase": phase, "done": i, "total": 256}, "queue": {"running": 1, "waiting": 0}}))
+                }
+                (m, c) => Err(format!("unknown method `{m}` ({c})")),
+            }),
+        };
+        (backend, seen)
+    };
+    let job = json!({"session": 1, "serial": 2, "generation": 3});
+    let body = |r: &Value| -> Value { serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap() };
+    let statuses = |b: &Answers| b.calls.iter().filter(|(_, p)| p["command"] == "render.status").count();
+
+    // Waits through queued and running to the end: the reply is the completed status.
+    let (mut b, _) = app(&["queued", "running", "running", "encoding", "completed"]);
+    let r = crate::tools::call_tool(&mut b, "call_command", &json!({"id": "render.status", "params": {"job": job}, "wait_s": 60}));
+    assert_ne!(r["isError"], json!(true), "{r}");
+    assert_eq!(body(&r)["progress"]["phase"], "completed", "{r}");
+    assert_eq!(statuses(&b), 6, "five until it ended, then the reply itself");
+
+    // Failed and cancelled end the wait too.
+    for end in ["failed", "cancelled"] {
+        let (mut b, _) = app(if end == "failed" { &["running", "failed"] } else { &["running", "cancelled"] });
+        let r = crate::tools::call_tool(&mut b, "call_command", &json!({"id": "render.status", "params": {"job": job}, "wait_s": 60}));
+        assert_eq!(body(&r)["progress"]["phase"], end, "{r}");
+    }
+
+    // With no job it waits for the queue to empty.
+    let (mut b, _) = app(&["running", "running", "completed"]);
+    let r = crate::tools::call_tool(&mut b, "call_command", &json!({"id": "render.status", "wait_s": 60}));
+    assert_eq!(body(&r)["queue"]["running"], 0, "{r}");
+    assert_eq!(statuses(&b), 4, "{:?}", b.calls);
+
+    // The time runs out: the reply is the status then, not an error.
+    let (mut b, _) = app(&["running"]);
+    let r = crate::tools::call_tool(&mut b, "call_command", &json!({"id": "render.status", "params": {"job": job}, "wait_s": 0.02}));
+    assert_ne!(r["isError"], json!(true), "{r}");
+    assert_eq!(body(&r)["progress"]["phase"], "running", "{r}");
+    assert!(statuses(&b) >= 2, "{:?}", b.calls);
+
+    // Without wait_s nothing changes: one status.
+    let (mut b, _) = app(&["running"]);
+    let r = crate::tools::call_tool(&mut b, "call_command", &json!({"id": "render.status", "params": {"job": job}}));
+    assert_eq!(body(&r)["progress"]["phase"], "running", "{r}");
+    assert_eq!(statuses(&b), 1);
+
+    // A status that fails ends the wait; the reply is its error.
+    let (mut b, _) = app(&["running"]);
+    let gone = json!({"session": 1, "serial": 404, "generation": 3});
+    let r = crate::tools::call_tool(&mut b, "call_command", &json!({"id": "render.status", "params": {"job": gone}, "wait_s": 60}));
+    assert_eq!(r["isError"], json!(true), "{r}");
+    assert!(r["content"][0]["text"].as_str().unwrap().contains("unknown job"), "{r}");
+    assert_eq!(statuses(&b), 2, "{:?}", b.calls);
+
+    // Refused, before anything runs: wait_s with another command, or not a number.
+    for (args, why) in [
+        (json!({"id": "solid.box", "params": {"length": 1, "width": 1, "height": 1}, "wait_s": 5}), "goes with render.status"),
+        (json!({"id": "render.status", "wait_s": "soon"}), "number of seconds"),
+        (json!({"id": "render.status", "wait_s": -1}), "number of seconds"),
+    ] {
+        let (mut b, _) = app(&["running"]);
+        let r = crate::tools::call_tool(&mut b, "call_command", &args);
+        assert_eq!(r["isError"], json!(true), "{args}: {r}");
+        assert!(r["content"][0]["text"].as_str().unwrap().contains(why), "{args}: {r}");
+        assert!(b.calls.is_empty(), "{args}: {:?}", b.calls);
+    }
+    let def = tool_definitions().into_iter().find(|d| d["name"] == "call_command").unwrap();
+    assert_eq!(def["inputSchema"]["properties"]["wait_s"]["type"], "number", "{def}");
+
+    // With no job, a queue preparing its next shot (in neither count) is not empty yet.
+    let queues = [json!({"running": 0, "waiting": 0, "preparing": true}), json!({"running": 1, "waiting": 0}), json!({"running": 0, "waiting": 0})];
+    let n = Rc::new(Cell::new(0usize));
+    let seen = n.clone();
+    let mut b = Answers {
+        calls: Vec::new(),
+        answer: Box::new(move |_, _| {
+            let i = n.get();
+            n.set(i + 1);
+            Ok(json!({"queue": queues[i.min(2)].clone()}))
+        }),
+    };
+    let r = crate::tools::call_tool(&mut b, "call_command", &json!({"id": "render.status", "wait_s": 60}));
+    assert_eq!(body(&r)["queue"]["running"], 0, "{r}");
+    assert_eq!(body(&r)["queue"].get("preparing"), None, "{r}");
+    assert_eq!(seen.get(), 4, "preparing, running, empty, then the reply");
+}
+
+/// A client cancelling `call_command {id: "render.status", wait_s}` mid-wait gets the answer every
+/// cancelled tool call gets, and no further `render.status` runs.
+#[test]
+fn a_cancelled_render_wait_answers_as_cancelled() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    solidcraft_engine_app::install();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    let mut b = Answers {
+        calls: Vec::new(),
+        answer: Box::new(move |_, _| {
+            flag.store(true, Ordering::SeqCst);
+            Ok(json!({"progress": {"phase": "running", "done": 1, "total": 256}, "queue": {"running": 1, "waiting": 0}}))
+        }),
+    };
+    let ctx = crate::tools::CallContext { cancel: Some(cancel), ..Default::default() };
+    let job = json!({"session": 1, "serial": 2, "generation": 3});
+    let r = crate::tools::call_tool_with_context(
+        &mut b,
+        "call_command",
+        &json!({"id": "render.status", "params": {"job": job}, "wait_s": 60}),
+        crate::Options::default(),
+        &ctx,
+    );
+    assert_eq!(r["isError"], json!(true), "{r}");
+    assert_eq!(r["content"][0]["text"], "cancelled: `call_command` was cancelled by client", "{r}");
+    assert_eq!(b.calls.len(), 1, "the status that saw the cancel, no reply status after it: {:?}", b.calls);
+}
+
+/// A batch runs its steps back to back, so a `call_command` step's `wait_s` is refused before
+/// anything runs rather than dropped; the same step without it runs.
+#[test]
+fn a_batch_step_refuses_wait_s() {
+    solidcraft_engine_app::install();
+    let mut b = Answers { calls: Vec::new(), answer: Box::new(|_, _| Ok(json!({"queue": {"running": 0, "waiting": 0}}))) };
+    let step = |extra: Value| {
+        let mut p = json!({"id": "render.status"});
+        if !extra.is_null() {
+            p["wait_s"] = extra;
+        }
+        json!({"commands": [{"command": "call_command", "params": p}]})
+    };
+    let r = crate::tools::call_tool(&mut b, "batch", &step(json!(30)));
+    assert_eq!(r["isError"], json!(true), "{r}");
+    assert!(r["content"][0]["text"].as_str().unwrap().contains("`wait_s` is not read in a batch step"), "{r}");
+    assert!(b.calls.iter().all(|(_, p)| p["command"] != "render.status"), "{:?}", b.calls);
+    let r = crate::tools::call_tool(&mut b, "batch", &step(Value::Null));
+    assert_ne!(r["isError"], json!(true), "{r}");
+}
+
 /// A reply that shows a sketch's lost projection (the app's "… is lost; delete the projection or
 /// project it again", meant for a person at the sketch) gets one more text block naming the
 /// commands that mend it; a reply without one is as it was.
