@@ -1677,3 +1677,21 @@ fn a_drafted_chamfer_round_refused_by_0_69_0_rebuilds_on_open() {
     assert!(round["error"].is_null(), "{round}");
     assert_tray_body(&mut opened, [26, 64, 40], 69_230.848_899_17);
 }
+
+/// #14073: 0.69.0 chamfered one bottom edge of a 100 x 70 x 10 block by 3 mm, rounded
+/// the top of the chamfer by 1 mm and offset its wall out by 0.4 mm, putting the round
+/// back. That extends the chamfer to 3.4 mm. The round at the 45-degree turn removes
+/// tan(pi/8) - pi/8 mm² of section, along the 100 mm edge.
+#[test]
+fn an_offset_wall_beside_a_chamfer_round_saved_by_0_69_0_opens_unchanged() {
+    let mut opened = open_release_tray("offset-one-chamfer-round-0.69.0.sc");
+    let unrounded = 100.0 * (70.4 * 10.0 - 0.5 * 3.4 * 3.4);
+    let removed = 100.0 * (std::f64::consts::SQRT_2 - 1.0 - std::f64::consts::FRAC_PI_8);
+    assert_tray_body(&mut opened, [8, 18, 12], unrounded - removed);
+
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    let offset = run(&mut opened, "timeline.inspect", json!({"feature": "Offset wall"}));
+    assert!(offset["error"].is_null(), "{offset}");
+    assert_tray_body(&mut opened, [8, 18, 12], unrounded - removed);
+}
