@@ -211,28 +211,42 @@ fn bezier(b: &[P2; 4], u: f64) -> P2 {
     p
 }
 
-/// The times in `(t0, t1)` where `g` changes sign, bisected, in order.
-fn sign_changes(g: &impl Fn(f64) -> f64, t0: f64, t1: f64) -> Vec<f64> {
+/// The times where `g` changes sign over `grid`, each interval sampled [`SIGN_SAMPLES`] times,
+/// bisected, in order. A sample where `g` is zero (an edge's end where the motion stops turning,
+/// a frame at a curve's inflection) is passed over: the change is taken between the samples
+/// either side of it that are not zero, even across a grid point.
+fn sign_changes(g: &impl Fn(f64) -> f64, grid: &[f64]) -> Vec<f64> {
     let mut out = Vec::new();
-    #[allow(clippy::cast_precision_loss)]
-    let at = |k: usize| t0 + (t1 - t0) * k as f64 / SIGN_SAMPLES as f64;
-    let mut prev = g(t0);
-    for k in 1..=SIGN_SAMPLES {
-        let (a, b) = (at(k - 1), at(k));
-        let now = g(b);
-        if prev != 0.0 && now != 0.0 && (prev > 0.0) != (now > 0.0) {
-            let (mut lo, mut hi) = (a, b);
-            for _ in 0..BISECTIONS {
-                let m = 0.5 * (lo + hi);
-                if (g(m) > 0.0) == (prev > 0.0) {
-                    lo = m;
-                } else {
-                    hi = m;
+    // the last sample that was not zero
+    let mut last: Option<(f64, f64)> = None;
+    for w in grid.windows(2) {
+        let (Some(&t0), Some(&t1)) = (w.first(), w.get(1)) else {
+            continue;
+        };
+        let first = usize::from(last.is_some());
+        for k in first..=SIGN_SAMPLES {
+            #[allow(clippy::cast_precision_loss)]
+            let t = t0 + (t1 - t0) * k as f64 / SIGN_SAMPLES as f64;
+            let now = g(t);
+            if now == 0.0 || !now.is_finite() {
+                continue;
+            }
+            if let Some((tp, prev)) = last {
+                if (prev > 0.0) != (now > 0.0) {
+                    let (mut lo, mut hi) = (tp, t);
+                    for _ in 0..BISECTIONS {
+                        let m = 0.5 * (lo + hi);
+                        if (g(m) > 0.0) == (prev > 0.0) {
+                            lo = m;
+                        } else {
+                            hi = m;
+                        }
+                    }
+                    out.push(0.5 * (lo + hi));
                 }
             }
-            out.push(0.5 * (lo + hi));
+            last = Some((t, now));
         }
-        prev = now;
     }
     out
 }
@@ -287,15 +301,9 @@ pub fn region_loops(
             *polygon.get((i + 1) % corners).ok_or(Refusal::SurfaceKind)?,
         );
         let mut cuts = Vec::new();
-        for w in grid.windows(2) {
-            let (t0, t1) = (
-                *w.first().ok_or(Refusal::Motion)?,
-                *w.get(1).ok_or(Refusal::Motion)?,
-            );
-            for end in 0..2 {
-                let g = |t: f64| flat.jacobians(a, b, t).get(end).copied().unwrap_or(0.0);
-                cuts.extend(sign_changes(&g, t0, t1));
-            }
+        for end in 0..2 {
+            let g = |t: f64| flat.jacobians(a, b, t).get(end).copied().unwrap_or(0.0);
+            cuts.extend(sign_changes(&g, &grid));
         }
         cuts.sort_by(f64::total_cmp);
         edge_cuts.push(cuts);
