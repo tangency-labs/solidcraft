@@ -901,10 +901,14 @@ impl Shared {
             let (gpu, failure) = solidcraft_viewport_gpu::capture_errors(device, || {
                 Gpu::new(device, self.host.format, size, steps, offset, self.hook.is_some(), &mut inner.counts)
             });
-            if let Some(error) = failure {
-                log::warn!("blur resources refused: {error}");
-                return fail(windows, "GPU refused blur resources");
-            }
+            let gpu = match (gpu, failure) {
+                (Ok(gpu), None) => gpu,
+                (made, failure) => {
+                    let error = failure.map_or_else(|| made.err().map(|e| e.to_string()).unwrap_or_default(), |e| e.to_string());
+                    log::warn!("blur resources refused: {error}");
+                    return fail(windows, "GPU refused blur resources");
+                }
+            };
             inner.gpu = Some(gpu);
             inner.gpu_bytes = bytes;
             inner.counts.live_bytes += bytes;
@@ -913,13 +917,14 @@ impl Shared {
         let Inner { gpu, counts, .. } = &mut *inner;
         let Some(gpu) = gpu else { return false };
         gpu.ready_serial = serial;
-        let (_, failed) = solidcraft_viewport_gpu::capture_errors(device, || {
-            gpu.grow_markers(device, bindings, counts);
-            if let Some(hook) = &self.hook {
+        let (grown, failed) = solidcraft_viewport_gpu::capture_errors(device, || {
+            let grown = gpu.grow_markers(device, bindings, counts);
+            if let (Ok(()), Some(hook)) = (&grown, &self.hook) {
                 gpu.grow_hook_markers(device, hook, bindings);
             }
+            grown
         });
-        if let Some(error) = failed {
+        if let Some(error) = failed.map(|e| e.to_string()).or_else(|| grown.err().map(|e| e.to_string())) {
             log::warn!("blur marker resources refused: {error}");
             return fail(windows, "GPU refused blur marker resources");
         }
@@ -1257,7 +1262,15 @@ fn attachment_pass(
 }
 
 impl Gpu {
-    fn new(device: &wgpu::Device, format: wgpu::TextureFormat, size: [u32; 2], steps: usize, offset: f32, hook: bool, counts: &mut Counters) -> Self {
+    fn new(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        size: [u32; 2],
+        steps: usize,
+        offset: f32,
+        hook: bool,
+        counts: &mut Counters,
+    ) -> solidcraft_viewport_gpu::Result<Self> {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("blur bindings"),
             entries: &[
@@ -1329,7 +1342,7 @@ impl Gpu {
         counts.pipelines_created += 4;
         counts.live_pipelines += 4;
         let composition = Target::new(device, size, format, counts);
-        let presentation = Binding::new(device, &layout, &sampler, &composition.view, [0.0; 12], counts);
+        let presentation = Binding::new(device, &layout, &sampler, &composition.view, [0.0; 12], counts)?;
         let mut chain: Vec<Step> = Vec::new();
         let mut dimensions = Vec::with_capacity(steps + 1);
         dimensions.push(size);
@@ -1342,7 +1355,7 @@ impl Gpu {
             let mut p = [0.0; 12];
             p[0] = offset;
             p[1] = u8::from(index == 0 && !format.is_srgb()) as f32;
-            let binding = Binding::new(device, &layout, &sampler, input, p, counts);
+            let binding = Binding::new(device, &layout, &sampler, input, p, counts)?;
             let target = Target::new(device, *dims, wgpu::TextureFormat::Rgba16Float, counts);
             chain.push(Step { target, binding, down: true, level: index as u32 + 1, dims: *dims });
         }
@@ -1350,12 +1363,12 @@ impl Gpu {
             let input = chain.last().map_or(&composition.view, |s| &s.target.view);
             let mut p = [0.0; 12];
             p[0] = offset;
-            let binding = Binding::new(device, &layout, &sampler, input, p, counts);
+            let binding = Binding::new(device, &layout, &sampler, input, p, counts)?;
             let target = Target::new(device, *dims, wgpu::TextureFormat::Rgba16Float, counts);
             chain.push(Step { target, binding, down: false, level: level as u32, dims: *dims });
         }
         let snapshot = hook.then(|| Target::new(device, size, format, counts));
-        Self {
+        Ok(Self {
             size,
             steps,
             composition,
@@ -1371,7 +1384,7 @@ impl Gpu {
             layout,
             sampler,
             ready_serial: 0,
-        }
+        })
     }
     fn grow_hook_markers(&mut self, device: &wgpu::Device, hook: &HookPipeline, count: usize) {
         let (Some(snapshot), Some(last)) = (&self.snapshot, self.chain.last()) else { return };
@@ -1379,11 +1392,12 @@ impl Gpu {
             self.hook_markers.push(hook.binding(device, &snapshot.view, &last.target.view));
         }
     }
-    fn grow_markers(&mut self, device: &wgpu::Device, count: usize, counts: &mut Counters) {
-        let Some(last) = self.chain.last() else { return };
+    fn grow_markers(&mut self, device: &wgpu::Device, count: usize, counts: &mut Counters) -> solidcraft_viewport_gpu::Result<()> {
+        let Some(last) = self.chain.last() else { return Ok(()) };
         while self.markers.len() < count {
-            self.markers.push(Binding::new(device, &self.layout, &self.sampler, &last.target.view, [0.0; 12], counts));
+            self.markers.push(Binding::new(device, &self.layout, &self.sampler, &last.target.view, [0.0; 12], counts)?);
         }
+        Ok(())
     }
 }
 
@@ -1416,13 +1430,13 @@ impl Binding {
         view: &wgpu::TextureView,
         params: Params,
         counts: &mut Counters,
-    ) -> Self {
-        use wgpu::util::DeviceExt as _;
-        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("blur parameters"),
-            contents: &bytes_of(&params),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
+    ) -> solidcraft_viewport_gpu::Result<Self> {
+        let uniform = solidcraft_viewport_gpu::buffer_init(
+            device,
+            "blur parameters",
+            &bytes_of(&params),
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        )?;
         counts.buffers_created += 1;
         counts.live_buffers += 1;
         counts.live_bytes += 48;
@@ -1437,6 +1451,6 @@ impl Binding {
         });
         counts.bind_groups_created += 1;
         counts.live_bind_groups += 1;
-        Self { uniform, group }
+        Ok(Self { uniform, group })
     }
 }

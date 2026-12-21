@@ -4,7 +4,6 @@
 use cad_values::Vec3;
 use solidcraft_viewport::vec::Bounds;
 use solidcraft_viewport::{Camera, UpAxis};
-use wgpu::util::DeviceExt;
 
 use super::{
     Batch, Batches, IMG_SIZE, LevelDraw, Tally, TriClass, color_layout, instance_layout, planned_layout, scene_bind, shared_layout, tri_layout,
@@ -133,23 +132,25 @@ impl Resources {
                 count: None,
             }],
         });
+        // A buffer the device refuses (out of memory, lost device) leaves the view without a
+        // ground shadow rather than panicking.
         let uniform = |bytes: &[u8]| {
-            let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("sc_shadow_uniform"),
-                contents: bytes,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            });
+            let buffer = crate::buffer_init(device, "sc_shadow_uniform", bytes, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST).ok()?;
             let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("sc_shadow_uniform"),
                 layout: &uniform_layout,
                 entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }],
             });
-            (buffer, bind)
+            Some((buffer, bind))
         };
-        let (mask_uniform, mask_uniform_bind) = uniform(&[0; 112 + 16 * super::MAX_SECTION_PLANES]);
-        let (moving_uniform, moving_uniform_bind) = uniform(&[0; 112 + 16 * super::MAX_SECTION_PLANES]);
-        let directions = [[1.0f32 / SIZE as f32, 0.0, 0.0, 0.0], [0.0, 1.0 / SIZE as f32, 0.0, 0.0]]
-            .map(|direction| uniform(&direction.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>()).1);
+        let (mask_uniform, mask_uniform_bind) = uniform(&[0; 112 + 16 * super::MAX_SECTION_PLANES])?;
+        let (moving_uniform, moving_uniform_bind) = uniform(&[0; 112 + 16 * super::MAX_SECTION_PLANES])?;
+        let [Some(across), Some(down)] = [[1.0f32 / SIZE as f32, 0.0, 0.0, 0.0], [0.0, 1.0 / SIZE as f32, 0.0, 0.0]]
+            .map(|direction| uniform(&direction.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>()).map(|(_, bind)| bind))
+        else {
+            return None;
+        };
+        let directions = [across, down];
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("sc_shadow_linear"),
             mag_filter: wgpu::FilterMode::Linear,
