@@ -3108,6 +3108,13 @@ mod tests {
                 false,
             ),
             (
+                O::SheetDistancesUnfit { faces: 2, given: 3 },
+                ErrorKind::InvalidInput,
+                false,
+                false,
+                false,
+            ),
+            (
                 O::SheetFaceVanishes {
                     face,
                     distance: -21.0,
@@ -3143,13 +3150,6 @@ mod tests {
             (
                 O::SheetOffsetEmpty { distance: -10.0 },
                 ErrorKind::OffsetCollapses,
-                false,
-                false,
-                false,
-            ),
-            (
-                O::SheetDistancesUnfit { faces: 2, given: 3 },
-                ErrorKind::InvalidInput,
                 false,
                 false,
                 false,
@@ -3706,11 +3706,6 @@ mod tests {
                 None,
             ),
             (
-                OffsetFailure::SheetDistancesUnfit { faces: 2, given: 3 },
-                SM_ERR_INVALID_INPUT,
-                None,
-            ),
-            (
                 OffsetFailure::ExtendedFaceCollapses {
                     face,
                     distance: 0.5,
@@ -3797,6 +3792,16 @@ mod tests {
         assert_eq!(e.sm_status(), Some(SM_ERR), "{cause:?}");
         assert_eq!(e.entity(), Some(EntityRef::Edge(edge)), "{cause:?}");
         assert_eq!(e.kind(), ErrorKind::Unsupported, "{cause:?}");
+        // the joined sheet offset's distances that do not fit (#34044): solidcore-native, it
+        // replaced no status, and is the caller's invalid input, naming no entity
+        let cause = OffsetFailure::SheetDistancesUnfit { faces: 2, given: 3 };
+        assert!(!cause.replaces_upstream_status(), "{cause:?}");
+        assert!(!cause.is_phrase() && !cause.is_defect(), "{cause:?}");
+        let e = SolidError::offset("offset::op", cause);
+        assert_eq!(e.upstream_status(), None, "{cause:?}");
+        assert_eq!(e.sm_status(), Some(SM_ERR_INVALID_INPUT), "{cause:?}");
+        assert_eq!(e.entity(), None, "{cause:?}");
+        assert_eq!(e.kind(), ErrorKind::InvalidInput, "{cause:?}");
         // a site that kept another status keeps it through `with_status`
         let e = Failure::new("offset::op", OffsetFailure::FaceHasNoOuterFaceuse { face })
             .with_status(SM_ERR_INVALID_INPUT)
