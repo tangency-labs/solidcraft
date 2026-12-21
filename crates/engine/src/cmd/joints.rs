@@ -1480,6 +1480,21 @@ fn read_origin_param(s: &Session, v: Option<&Value>, cmd: &str, allow_opposite_c
     // A between-faces origin is placed by its first face's point.
     let world = world.or_else(|| faces.map(|[at, _]| at));
     let Some(PickedPlacement { path, source_body }) = picked_placement(s, v, world, cmd)? else {
+        // A part given by its occurrence alone, with a pick on a later copy of the sub-assembly
+        // it is in (#31387): the pick is read where the part's first placement has it, and the
+        // origin is kept with the copy's path.
+        if let (Some(named), Some(world)) = (v.get("occurrence"), world) {
+            let id = occurrence_id(s, Some(named), cmd)?;
+            let later = |path: &Vec<u64>| path.last() == Some(&id) && !joints::origin_anchor(&s.doc, path).1.is_empty();
+            if let Some(path) = placement_at(s, world).filter(later) {
+                let on_part = in_first_placement(s, v, &path, cmd)?;
+                let o = origin_on_part(s, &on_part, cmd, allow_opposite_circle_axis)?;
+                // Kept with the copy's path, as a pick that names its placement is, so it resolves
+                // on the copy picked, not on the part's first placement.
+                let (occurrence, inside) = joints::origin_anchor(&s.doc, &path);
+                return Ok(JointOrigin { occurrence, inside, snap: o.snap });
+            }
+        }
         return origin_on_part(s, v, cmd, allow_opposite_circle_axis).map_err(|e| nested_pick_hint(s, v, world, e, cmd, allow_opposite_circle_axis));
     };
     let (occurrence, inside) = joints::origin_anchor(&s.doc, &path);
@@ -2835,7 +2850,10 @@ fn solve_drive(s: &mut Session, p: &Value) -> Result<Value> {
     let id = joint_id(s, p.get("joint"), cmd)?;
     let joint = s.doc.assembly.joints.iter().find(|j| j.id == id).ok_or_else(|| bad(cmd, "joint"))?;
     if joint.uses_any_occurrence(&s.doc.inactive_pattern_occurrences()) {
-        return Err(bad(cmd, "the joint refers to an inactive pattern occurrence"));
+        return Err(bad(
+            cmd,
+            "the joint refers to an occurrence that is not placed now (a suppressed or rolled-back pattern's copy, or one the active configuration suppresses)",
+        ));
     }
     let active = s.doc.active_assembly();
     let kind = joint.kind;
