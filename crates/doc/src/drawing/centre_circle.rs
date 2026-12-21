@@ -103,22 +103,29 @@ impl Document {
             let mut flat = Vec::with_capacity(holes.len());
             let mut tol = 0.0_f64;
             for edge in holes {
-                let (_, centre, _) = lookup.mark_circle(edge, &basis).ok()?;
-                flat.push(basis.to_local(centre));
+                let mark = lookup.mark_circle(edge, &basis).ok()?;
+                flat.push(basis.to_local(mark.centre));
                 tol = tol.max(lookup.tolerance(edge).ok()?);
             }
             if spread_three(&flat, tol).is_some() {
                 return None;
             }
-            return line_ends(&flat).map(HoleFit::Line);
+            return line_picks(&flat);
         };
         let flat: Vec<Vec2> = found.holes.iter().map(|(centre, _)| basis.to_local(*centre)).collect();
         Some(match circle_through(&flat, found.tol) {
             Ok(_) => HoleFit::Circle,
-            Err(Off::Line) => line_ends(&flat).map_or(HoleFit::Neither, HoleFit::Line),
+            Err(Off::Line) => line_picks(&flat).unwrap_or(HoleFit::Neither),
             Err(Off::Circle(..)) => HoleFit::Neither,
         })
     }
+}
+
+/// The farthest points can both name the last pick when every centre coincides.
+/// Send two distinct picks in their original order so line resolution can report why.
+fn line_picks(flat: &[Vec2]) -> Option<HoleFit> {
+    let [a, b] = line_ends(flat)?;
+    Some(HoleFit::Line(if a == b && flat.len() >= 2 { [0, 1] } else { [a, b] }))
 }
 
 /// Holes found face-on in a view's plane.

@@ -124,10 +124,10 @@ pub(super) fn centre_groups(
         } else {
             match (frames.get(&mark.view), &resolved) {
                 (Some((frame, at)), Ok(found)) => match found.get(i) {
-                    Some(found) => match (found.centre, found.radius_mm) {
-                        (Some(centre), Some(radius)) => {
-                            group_ends(mark.id, frame.to_paper(centre) + *at, radius * frame.scale().factor(), mark.ends(), line_group, iso)
-                                .map_err(|e| e.to_string())
+                    Some(found) => match (found.centre, found.projected_radii_mm) {
+                        (Some(centre), Some(radii)) => {
+                            let paper = radii.map(|r| r * frame.scale().factor());
+                            group_ends(mark.id, frame.to_paper(centre) + *at, paper, mark.ends(), line_group, iso).map_err(|e| e.to_string())
                         }
                         _ => Err(missing(found.status.clone())),
                     },
@@ -439,14 +439,14 @@ fn scan(shown: &ShownSet, view: &ResolvedView) -> Result<(Vec<CircularEdge>, Vec
 
 /// The common paper construction for manual marks and later automatic marks.
 pub(super) fn group(id: u64, centre: Vec2, radius: f64, overshoot: f64, line_group: LineGroup, iso: bool) -> Result<Group> {
-    group_ends(id, centre, radius, [overshoot; 4], line_group, iso)
+    group_ends(id, centre, [radius; 2], [overshoot; 4], line_group, iso)
 }
 
 /// [`group`] with each arm its own overshoot, in [`ARMS`] order: a manual mark's [`CentreMark::ends`].
 ///
 /// [`CentreMark::ends`]: solidcraft_doc::drawing::centre_mark::CentreMark::ends
-fn group_ends(id: u64, centre: Vec2, radius: f64, overshoot: [f64; 4], line_group: LineGroup, iso: bool) -> Result<Group> {
-    let lines = drawing_centre_mark::strokes_ends(centre, radius, overshoot).map_err(|e| bad(CMD, e.to_string()))?;
+fn group_ends(id: u64, centre: Vec2, radii: [f64; 2], overshoot: [f64; 4], line_group: LineGroup, iso: bool) -> Result<Group> {
+    let lines = drawing_centre_mark::projected_strokes(centre, radii, overshoot).map_err(|e| bad(CMD, e.to_string()))?;
     let items = lines.into_iter().map(|line| stroke(line, line_group, iso)).collect();
     Ok(Group { object: id, kind: ObjectKind::CentreMark, items })
 }

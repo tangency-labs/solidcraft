@@ -85,6 +85,7 @@ use solidcraft_geom::paper::MAX_SIDE_MM;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::brep::{Curve, Frame};
 
+use super::centre_mark::MarkCircle;
 use super::coverage::{edge_makers, face_maker};
 use super::flat_ref::{self, FlatFeatures, FlatPlace, FlatRef};
 use super::length_format::{LengthFormat, fractional_inches, rounded_to_fraction};
@@ -1007,7 +1008,7 @@ impl Document {
             .filter(|b| b.name == body && !b.body.is_mesh())
             .filter_map(|b| self.body_frame_at(b, path).ok().map(|frame| (&b.body, frame)));
         let Some((body, frame)) = placed.next() else { return false };
-        placed.next().is_none() && edge_circle(body, index).is_some_and(|arc| open_arc_for_mark(&arc, &frame, basis))
+        placed.next().is_none() && edge_circle(body, index).is_some_and(|arc| open_arc_for_mark(&arc, &frame, basis).is_some())
     }
 
     /// The two round edges (circles or arcs, as [`Document::edge_is_round`] reads them) that bound
@@ -2385,17 +2386,43 @@ impl<'a> Lookup<'a> {
         self.face_on_arc(edge, basis, &found)
     }
 
-    /// A mark needs only the model centre. It projects to the centre of the ellipse even if a
-    /// split leaves a piece too short to determine a circle from its stroke. Radial dimensions
-    /// and pitch circles still need the face-on reading in [`Lookup::whole_arc`].
-    pub(super) fn mark_circle(&mut self, edge: &ModelEdge, basis: &Plane) -> std::result::Result<(f64, Vec3, bool), Status> {
+    /// The first piece's exact arc in the body's frame, only when every piece lies on
+    /// the same circle. Reversed pieces have opposite axes.
+    fn shared_circle(&self, found: &Edges) -> Option<EdgeCircle> {
+        self.state.bodies.get(found.body).and_then(|body| {
+            let (first, rest) = found.pieces.split_first()?;
+            let circle = edge_circle(&body.body, first.0)?;
+            let tol = surface_tolerance(body);
+            let axis = Vec3::from(circle.axis);
+            let same = rest.iter().all(|&(index, _)| {
+                edge_circle(&body.body, index).is_some_and(|p| {
+                    let p_axis = Vec3::from(p.axis);
+                    p.center.dist(circle.center) <= tol
+                        && (p.radius - circle.radius).abs() <= tol
+                        && (axis.dist(p_axis) <= 1e-5 || axis.dist(-p_axis) <= 1e-5)
+                })
+            });
+            same.then_some(circle)
+        })
+    }
+
+    /// Even a short split arc names its circle. A mark extends from its projected rim, while
+    /// radial dimensions and pitch circles still need the face-on reading in [`Lookup::whole_arc`].
+    pub(super) fn mark_circle(&mut self, edge: &ModelEdge, basis: &Plane) -> std::result::Result<MarkCircle, Status> {
         let found = self.edges(edge)?;
+        // Face-on, use exactly the radial dimension's reading. On a variable
+        // fillet the end tangents locate the terminal ball more accurately than a
+        // fitted circle through the edge. Only a missing reading needs projection.
+        let reason = match self.face_on_arc(edge, basis, &found) {
+            Ok((radius, points, exact)) => return Ok(MarkCircle { centre: points[0], radius, projected_radii: [radius; 2], exact }),
+            Err(reason) => reason,
+        };
         if let Some(arc) = self.shared_circle(&found)
-            && open_arc_for_mark(&arc, &found.frame, basis)
+            && let Some((centre, projected_radii)) = open_arc_for_mark(&arc, &found.frame, basis)
         {
-            return Ok((arc.radius, apply_point(&found.frame, arc.center), found.exact));
+            return Ok(MarkCircle { centre, radius: arc.radius, projected_radii, exact: found.exact });
         }
-        self.face_on_arc(edge, basis, &found).map(|(radius, points, exact)| (radius, points[0], exact))
+        Err(reason)
     }
 
     fn face_on_arc(&self, edge: &ModelEdge, basis: &Plane, found: &Edges) -> std::result::Result<(f64, [Vec3; 4], bool), Status> {
@@ -2769,26 +2796,6 @@ impl<'a> Lookup<'a> {
         }
     }
 
-    /// The first piece's exact arc in the body's frame, only when every piece lies on
-    /// the same circle. Reversed pieces have opposite axes.
-    fn shared_circle(&self, found: &Edges) -> Option<EdgeCircle> {
-        self.state.bodies.get(found.body).and_then(|body| {
-            let (first, rest) = found.pieces.split_first()?;
-            let circle = edge_circle(&body.body, first.0)?;
-            let tol = surface_tolerance(body);
-            let axis = Vec3::from(circle.axis);
-            let same = rest.iter().all(|&(index, _)| {
-                edge_circle(&body.body, index).is_some_and(|p| {
-                    let p_axis = Vec3::from(p.axis);
-                    p.center.dist(circle.center) <= tol
-                        && (p.radius - circle.radius).abs() <= tol
-                        && (axis.dist(p_axis) <= 1e-5 || axis.dist(-p_axis) <= 1e-5)
-                })
-            });
-            same.then_some(circle)
-        })
-    }
-
     /// The centre `point` names: of the circle or arc its one named edge is, or the one circle its
     /// pieces lie on, read from the exact curve ([`edge_circle`]) when it is one, else as
     /// construction geometry finds a round edge's ([`as_circle`]).
@@ -3142,10 +3149,10 @@ const EDGE_ON: f64 = 1e-6;
 
 /// An open arc may be foreshortened but must not collapse to a line. A full rim keeps
 /// the existing face-on rule, even if only part of it is visible.
-fn open_arc_for_mark(arc: &EdgeCircle, frame: &Mat, basis: &Plane) -> bool {
-    let axis = apply_vector(frame, Vec3::from(arc.axis));
-    (SAME_ANGLE..TAU - SAME_ANGLE).contains(&arc.angle)
-        && solidcraft_kernel::direction_cosine(axis.into(), basis.normal().into()).is_some_and(|cosine| cosine.abs() > EDGE_ON)
+fn open_arc_for_mark(arc: &EdgeCircle, frame: &Mat, basis: &Plane) -> Option<(Vec3, [f64; 2])> {
+    let (centre, axis) = solidcraft_kernel::affine::placed_axis(frame, &crate::IDENTITY, arc.center.into(), Vec3::from(arc.axis).into()).ok()?;
+    let radii = cad_geom::circle_points::projected_arc_radii(axis.into(), arc.angle, arc.radius, basis, SAME_ANGLE, EDGE_ON)?;
+    Some((centre.into(), radii))
 }
 
 /// The longest arc of `sphere`'s contour on the view `seen` (both in `b`'s own frame) that lies on
