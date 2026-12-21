@@ -26,7 +26,7 @@ impl Renderer {
             return Ok(MsaaCheck::FailedAtOne);
         }
         let scopes = [wgpu::ErrorFilter::OutOfMemory, wgpu::ErrorFilter::Internal, wgpu::ErrorFilter::Validation].map(|f| device.push_error_scope(f));
-        let mut replacement = Self::with_window_target(device, GpuTarget { samples: 1, ..self.target }, self.window, None);
+        let mut replacement = Self::with_strip_textures(device, GpuTarget { samples: 1, ..self.target }, self.window, None, self.strip_textures);
         let mut error = None;
         for scope in scopes.into_iter().rev() {
             if let Some(e) = crate::popped(scope.pop()) {
