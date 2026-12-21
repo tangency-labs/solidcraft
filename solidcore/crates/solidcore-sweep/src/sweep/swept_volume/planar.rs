@@ -287,13 +287,15 @@ pub fn region_loops(
     polygon: &[P2],
     tolerance: f64,
 ) -> Result<(Vec<Vec<Seg>>, f64), Refusal> {
-    region_loops_of(&moves.checked()?, plane, polygon, tolerance)
+    region_loops_of(&moves.rigid()?, plane, polygon, tolerance)
 }
 
-/// [`region_loops`] under any rigid motion that keeps the plane on itself ([`Rigid`]).
+/// [`region_loops`] under any rigid motion that keeps the plane on itself ([`Rigid`]): checked
+/// [`Moves`] ([`Moves::rigid`]) or a [`super::moves::Framed`] curve.
 ///
 /// # Errors
-/// As [`region_loops`].
+/// As [`region_loops`]; [`Refusal::Motion`] for a motion that turns faster than the intervals
+/// it is cut into can follow.
 pub fn region_loops_of(
     moves: &dyn Rigid,
     plane: Plane,
@@ -307,9 +309,16 @@ pub fn region_loops_of(
     }
     let flat = Flat { moves, plane };
     let turning = moves.turn_rate();
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // bounded below
-    let count =
-        ((turning / TURN_PER_INTERVAL).ceil() as usize).clamp(LEAST_INTERVALS, MOST_INTERVALS);
+    // past the most intervals, one would turn further than its edges' sweeps stay one-to-one:
+    // refused, not cut into too few
+    #[allow(clippy::cast_precision_loss)] // a small count
+    let most = MOST_INTERVALS as f64;
+    let needed = (turning / TURN_PER_INTERVAL).ceil();
+    if !needed.is_finite() || needed > most {
+        return Err(Refusal::Motion);
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // within 0..=most
+    let count = (needed.max(0.0) as usize).clamp(LEAST_INTERVALS, MOST_INTERVALS);
     #[allow(clippy::cast_precision_loss)]
     let grid: Vec<f64> = (0..=count).map(|k| k as f64 / count as f64).collect();
     let corners = polygon.len();
@@ -790,5 +799,24 @@ mod tests {
             Err(Refusal::Region)
         );
         assert_eq!(regions_of(&[away]), Err(Refusal::Region));
+    }
+
+    /// A motion that turns further than the most intervals can follow (each at most π/12) is
+    /// refused, not cut into too few for its edges' sweeps to stay one-to-one.
+    #[test]
+    fn a_motion_turning_past_the_most_intervals_is_refused() {
+        let (_, plane, square) = square_turned();
+        let spun = Moves {
+            steps: vec![Motion::Turn {
+                point: [0.0; 3],
+                axis: [0.0, 0.0, 1.0],
+                // 4097 intervals' worth
+                angle: 4097.0 * core::f64::consts::PI / 12.0,
+            }],
+        };
+        assert_eq!(
+            region_loops(&spun, plane, &square, 1e-7).err(),
+            Some(Refusal::Motion)
+        );
     }
 }

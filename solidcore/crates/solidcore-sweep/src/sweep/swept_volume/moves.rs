@@ -88,10 +88,43 @@ impl Moves {
         Ok(Moves { steps })
     }
 
-    /// `p` moved by the fraction `t` of the motion.
+    /// The motion checked ([`Moves::checked`]), as the [`Rigid`] motion the region a polygon
+    /// sweeps is built under: only checked moves are one, so its numbers are finite and its
+    /// axes unit.
+    ///
+    /// # Errors
+    /// As [`Moves::checked`].
+    pub fn rigid(&self) -> Result<CheckedMoves, Refusal> {
+        Ok(CheckedMoves(self.checked()?))
+    }
+
+    /// `p` moved by the fraction `t` of the motion. Each turn's and screw's axis is taken at
+    /// unit length (one of no length is no turn), as [`Moves::back`] and
+    /// [`Moves::at_with_velocity`] take it, so the three agree on unchecked moves too.
     #[must_use]
     pub fn at(&self, p: V, t: f64) -> V {
-        self.steps.iter().fold(p, |q, m| m.at(q, t))
+        self.steps.iter().fold(p, |q, m| match *m {
+            Motion::Slide { .. } => m.at(q, t),
+            Motion::Turn { point, axis, angle } => match unit(axis) {
+                Some(axis) => Motion::Turn { point, axis, angle }.at(q, t),
+                None => q,
+            },
+            Motion::Screw {
+                point,
+                axis,
+                angle,
+                rise,
+            } => match unit(axis) {
+                Some(axis) => Motion::Screw {
+                    point,
+                    axis,
+                    angle,
+                    rise,
+                }
+                .at(q, t),
+                None => q,
+            },
+        })
     }
 
     /// `p` carried back by the fraction `t` of the motion: the point it moves onto `p`, each
@@ -162,19 +195,33 @@ impl Moves {
     }
 }
 
-impl Rigid for Moves {
+/// [`Moves`] checked ([`Moves::rigid`]): its numbers finite, its axes unit. Only these are a
+/// [`Rigid`] motion, so unchecked moves never reach the region's build.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CheckedMoves(Moves);
+
+impl CheckedMoves {
+    /// The checked moves.
+    #[must_use]
+    pub fn moves(&self) -> &Moves {
+        &self.0
+    }
+}
+
+impl Rigid for CheckedMoves {
     fn at(&self, p: V, t: f64) -> V {
-        Moves::at(self, p, t)
+        self.0.at(p, t)
     }
     fn back(&self, p: V, t: f64) -> V {
-        Moves::back(self, p, t)
+        self.0.back(p, t)
     }
     fn at_with_velocity(&self, p: V, t: f64) -> (V, V) {
-        Moves::at_with_velocity(self, p, t)
+        self.0.at_with_velocity(p, t)
     }
     /// Each step turns at its own steady rate, so their sum bounds it.
     fn turn_rate(&self) -> f64 {
-        self.steps
+        self.0
+            .steps
             .iter()
             .map(|m| match *m {
                 Motion::Turn { angle, .. } | Motion::Screw { angle, .. } => angle.abs(),
@@ -184,7 +231,7 @@ impl Rigid for Moves {
     }
     fn keeps_plane(&self, n: V) -> bool {
         let along = |a: V| norm(cross(a, n)) <= 1e-12 * norm(a);
-        self.steps.iter().all(|m| match *m {
+        self.0.steps.iter().all(|m| match *m {
             Motion::Slide { by } => dot(by, n).abs() <= 1e-12 * norm(by),
             Motion::Turn { axis, .. } => along(axis),
             Motion::Screw { axis, rise, .. } => along(axis) && rise == 0.0,
@@ -213,9 +260,10 @@ impl Framed {
     /// its weight `w`), with z axis `up`.
     ///
     /// # Errors
-    /// [`Refusal::Motion`] for a curve that is malformed, has a weight not above zero, does not
-    /// lie in a plane square to `up`, or whose tangent vanishes at one of its samples; for an
-    /// `up` of no length.
+    /// [`Refusal::Motion`] for a curve that is malformed (its knots decreasing among them), has
+    /// a weight not above zero, does not lie in a plane square to `up`, or whose tangent
+    /// vanishes anywhere or cannot be shown not to ([`tangent_never_vanishes`]); for an `up` of
+    /// no length.
     pub fn new(
         degree: usize,
         knots: &[f64],
@@ -231,6 +279,9 @@ impl Framed {
                 .iter()
                 .any(|p| !p.iter().all(|x| x.is_finite()) || p[3] <= 0.0)
         {
+            return Err(Refusal::Motion);
+        }
+        if knots.windows(2).any(|w| matches!(w, [a, b] if b < a)) {
             return Err(Refusal::Motion);
         }
         let (Some(&r0), Some(&r1)) = (knots.get(degree), knots.get(points.len())) else {
@@ -257,6 +308,22 @@ impl Framed {
             .map(|p| [p[0] * p[3], p[1] * p[3], p[2] * p[3], p[3]])
             .collect();
         let curve = EvalCurve::new(degree, knots.to_vec(), ctrl);
+        // the tangent never vanishes anywhere, not only at the samples below
+        let homogeneous: Vec<[f64; 4]> = points
+            .iter()
+            .map(|p| {
+                let w = p[3];
+                [
+                    (p[0] - base[0]) * w,
+                    (p[1] - base[1]) * w,
+                    (p[2] - base[2]) * w,
+                    w,
+                ]
+            })
+            .collect();
+        if !tangent_never_vanishes(&curve, degree, knots, &homogeneous) {
+            return Err(Refusal::Motion);
+        }
         let mut f = Framed {
             curve,
             range: [r0, r1],
@@ -356,6 +423,121 @@ impl Rigid for Framed {
     fn keeps_plane(&self, n: V) -> bool {
         norm(cross(n, self.up)) <= 1e-12 * norm(n)
     }
+}
+
+/// The most samples of one knot span [`tangent_never_vanishes`] takes.
+const MOST_SPAN_SAMPLES: usize = 4096;
+
+/// Whether the tangent of `curve` (of `degree` on `knots`, its homogeneous control points
+/// `homogeneous`, each `[x w, y w, z w, w]` about a point near the curve) is nowhere zero: shown,
+/// not sampled. On a knot span, `c′ = g / w²` with `g = w A′ − w′ A` (`A` the curve's homogeneous
+/// point), and `g′ = w A″ − w″ A`, so `|g′| ≤ L = max w · max |A″| + max |w″| · max |A|`, each
+/// bounded by its control points on the span (a B-spline lies in its control points' hull, its
+/// derivatives' control points the scaled differences). Between samples `h` apart where `|g|` is
+/// at least `w_min² |c′|`, `|g|` stays above zero when the two sum to more than `h L`; samples are
+/// doubled up to [`MOST_SPAN_SAMPLES`] until every pair does. A tangent that vanishes anywhere
+/// fails at every count, so the curve is refused rather than carrying the tool unmoved there.
+fn tangent_never_vanishes(
+    curve: &EvalCurve,
+    degree: usize,
+    knots: &[f64],
+    homogeneous: &[[f64; 4]],
+) -> bool {
+    let p = degree;
+    #[allow(clippy::cast_precision_loss)] // small degrees
+    let pf = p as f64;
+    let diff = |a: [f64; 4], b: [f64; 4], k: f64| -> [f64; 4] {
+        [
+            (b[0] - a[0]) * k,
+            (b[1] - a[1]) * k,
+            (b[2] - a[2]) * k,
+            (b[3] - a[3]) * k,
+        ]
+    };
+    // the first derivative's control points, then the second's (zero where a knot interval
+    // closes up: no span uses those)
+    let derived = |pts: &[[f64; 4]], order: f64, shift: usize| -> Vec<[f64; 4]> {
+        pts.windows(2)
+            .enumerate()
+            .map(|(i, w)| {
+                let (Some(&a), Some(&b)) = (w.first(), w.get(1)) else {
+                    return [0.0; 4];
+                };
+                let lo = knots.get(i + shift).copied().unwrap_or(0.0);
+                let hi = knots.get(i + p + 1).copied().unwrap_or(0.0);
+                if hi > lo {
+                    diff(a, b, order / (hi - lo))
+                } else {
+                    [0.0; 4]
+                }
+            })
+            .collect()
+    };
+    let first = derived(homogeneous, pf, 1);
+    let second = if p >= 2 {
+        derived(&first, pf - 1.0, 2)
+    } else {
+        Vec::new()
+    };
+    let length = |v: &[f64; 4]| norm([v[0], v[1], v[2]]);
+    for j in p..homogeneous.len() {
+        let (Some(&a), Some(&b)) = (knots.get(j), knots.get(j + 1)) else {
+            return false;
+        };
+        if b <= a {
+            continue;
+        }
+        let Some(pts) = homogeneous.get(j - p..=j) else {
+            return false;
+        };
+        let w_min = pts.iter().map(|q| q[3]).fold(f64::INFINITY, f64::min);
+        let w_max = pts.iter().map(|q| q[3]).fold(0.0, f64::max);
+        let a_max = pts.iter().map(length).fold(0.0, f64::max);
+        let (a2_max, w2_max) = match second.get(j.saturating_sub(p)..j.saturating_sub(1)) {
+            Some(r) if p >= 2 => (
+                r.iter().map(length).fold(0.0, f64::max),
+                r.iter().map(|q| q[3].abs()).fold(0.0, f64::max),
+            ),
+            _ if p < 2 => (0.0, 0.0),
+            _ => return false,
+        };
+        let bound = w_max * a2_max + w2_max * a_max;
+        if !(bound.is_finite() && w_min > 0.0) {
+            return false;
+        }
+        // |g| from below at `u`: w_min² |c′(u)|, its right end taken just inside the span
+        let lower = |u: f64| -> Option<f64> {
+            let d = curve.derivatives(u, 1)?;
+            let v = d.get(1)?;
+            Some(w_min * w_min * norm([v.x, v.y, v.z]))
+        };
+        let inside = b - 1e-12 * (b - a);
+        let mut count = 16usize;
+        let shown = loop {
+            #[allow(clippy::cast_precision_loss)] // counts far below 2^52
+            let h = (b - a) / count as f64;
+            #[allow(clippy::cast_precision_loss)]
+            let at = |k: usize| if k == count { inside } else { a + h * k as f64 };
+            let values: Option<Vec<f64>> = (0..=count).map(|k| lower(at(k))).collect();
+            let Some(values) = values else {
+                break false;
+            };
+            let ok = values
+                .windows(2)
+                .all(|w| matches!(w, [x, y] if x + y > 1.000_001 * h * bound && x + y > 0.0));
+            if ok {
+                break true;
+            }
+            if count >= MOST_SPAN_SAMPLES {
+                break false;
+            }
+            count *= 2;
+        };
+        if !shown {
+            return false;
+        }
+    }
+    true
 }
 
 /// The tolerance a body's path under `moves` is fitted to: a ten-millionth of the larger of the
@@ -485,11 +667,116 @@ mod tests {
         let (a, _) = path(&rolling([0.0, 0.0, 2.0]), [5.0, 0.0, 0.0], 1e-7).unwrap();
         let (b, _) = path(&rolling([0.0, 0.0, 1.0]), [5.0, 0.0, 0.0], 1e-7).unwrap();
         assert_eq!(a, b);
-        // the tolerance is taken of the checked moves, as every caller checks them first
-        assert_eq!(
-            tolerance(&long, [5.0, 0.0, 0.0], 1.0),
-            tolerance(&unit_moves, [5.0, 0.0, 0.0], 1.0)
+        // the tolerance is taken of the checked moves: only they are a rigid motion
+        let (long_rigid, unit_rigid) = (
+            rolling([0.0, 0.0, 2.0]).rigid().unwrap(),
+            rolling([0.0, 0.0, 1.0]).rigid().unwrap(),
         );
+        assert_eq!(
+            tolerance(&long_rigid, [5.0, 0.0, 0.0], 1.0),
+            tolerance(&unit_rigid, [5.0, 0.0, 0.0], 1.0)
+        );
+    }
+
+    /// Unchecked moves with an axis of length 2: `at` takes the axis at unit length, as `back`
+    /// and `at_with_velocity` do, so `back` undoes `at` and they agree with the checked moves.
+    #[test]
+    fn at_and_back_are_inverses_on_unchecked_moves() {
+        let moves = Moves {
+            steps: vec![
+                Motion::Turn {
+                    point: [1.0, 2.0, 0.0],
+                    axis: [0.0, 0.0, 2.0],
+                    angle: 2.5,
+                },
+                Motion::Screw {
+                    point: [0.0, -1.0, 0.0],
+                    axis: [0.0, 0.0, -3.0],
+                    angle: 1.25,
+                    rise: 0.75,
+                },
+                Motion::Slide {
+                    by: [4.0, -1.0, 0.5],
+                },
+            ],
+        };
+        let checked = moves.checked().unwrap();
+        let p = [5.0, 0.5, -2.0];
+        for t in [0.0, 0.3, 0.5, 0.9, 1.0] {
+            let q = moves.at(p, t);
+            assert!(norm(sub(q, checked.at(p, t))) <= 1e-12, "{t}");
+            assert!(norm(sub(moves.back(q, t), p)) <= 1e-12, "{t}");
+            let (qv, _) = moves.at_with_velocity(p, t);
+            assert!(norm(sub(qv, q)) <= 1e-12, "{t}");
+        }
+    }
+
+    /// A quarter circle as a rational quadratic, its middle control point at the corner.
+    fn quarter(knots: &[f64]) -> Result<Framed, Refusal> {
+        let w = core::f64::consts::FRAC_1_SQRT_2;
+        Framed::new(
+            2,
+            knots,
+            &[
+                [10.0, 0.0, 0.0, 1.0],
+                [10.0, 10.0, 0.0, w],
+                [0.0, 10.0, 0.0, 1.0],
+            ],
+            [0.0, 0.0, 1.0],
+        )
+    }
+
+    /// Knots that decrease are refused, not evaluated.
+    #[test]
+    fn decreasing_knots_are_refused() {
+        assert!(quarter(&[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).is_ok());
+        assert_eq!(
+            quarter(&[0.0, 0.5, 0.0, 1.0, 1.0, 1.0]).err(),
+            Some(Refusal::Motion)
+        );
+        assert_eq!(
+            quarter(&[0.0, 0.0, 0.0, 1.0, 1.0, 0.5]).err(),
+            Some(Refusal::Motion)
+        );
+    }
+
+    /// A cubic whose tangent vanishes at a cusp between the samples (at `u = 0.5 + 1/3000`,
+    /// no multiple of 1/1024) is refused: the frame would turn half a turn there at once.
+    /// The same curve with its cusp smoothed away is carried.
+    #[test]
+    fn a_tangent_that_vanishes_between_samples_is_refused() {
+        // c(u) = (s³, s², 0), s = u − u₀, c′(u₀) = 0: a cusp at u₀
+        let u0 = 0.5 + 1.0 / 3000.0;
+        // the power form on [0, 1] as Bézier control points: c(u) = Σ B_k(u) P_k
+        let bezier = |c: [[f64; 4]; 2]| -> Vec<[f64; 4]> {
+            // each coordinate a cubic a + b u + c u² + d u³ in Bézier form
+            let cp = |[a, b, c2, d]: [f64; 4]| {
+                [a, a + b / 3.0, a + 2.0 * b / 3.0 + c2 / 3.0, a + b + c2 + d]
+            };
+            let (x, y) = (cp(c[0]), cp(c[1]));
+            (0..4).map(|k| [x[k], y[k], 0.0, 1.0]).collect()
+        };
+        // s³ = −u₀³ + 3u₀² u − 3u₀ u² + u³, s² = u₀² − 2u₀ u + u²
+        let cusp = bezier([
+            [-u0 * u0 * u0, 3.0 * u0 * u0, -3.0 * u0, 1.0],
+            [u0 * u0, -2.0 * u0, 1.0, 0.0],
+        ]);
+        let knots = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        assert_eq!(
+            Framed::new(3, &knots, &cusp, [0.0, 0.0, 1.0]).err(),
+            Some(Refusal::Motion)
+        );
+        // (s³ + s/10, s², 0): its tangent (3s² + 1/10, 2s, 0) never vanishes
+        let smooth = bezier([
+            [
+                -u0 * u0 * u0 - u0 / 10.0,
+                3.0 * u0 * u0 + 0.1,
+                -3.0 * u0,
+                1.0,
+            ],
+            [u0 * u0, -2.0 * u0, 1.0, 0.0],
+        ]);
+        assert!(Framed::new(3, &knots, &smooth, [0.0, 0.0, 1.0]).is_ok());
     }
 
     /// A screw's axis is made unit too, so its rise is along the unit axis.

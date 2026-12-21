@@ -1144,15 +1144,16 @@ pub fn swept_volume_along_curve(body: &Body, path: &[crate::sweep::Curve]) -> Re
 ///   move sweeps only itself, and is returned as itself);
 /// - those of [`Body::to_record`].
 pub fn swept_volume_moved(body: &Body, moves: &Moves) -> Result<Body> {
-    let moves = moves.checked().map_err(refused)?;
+    let rigid = moves.rigid().map_err(refused)?;
     let (record, _) = body.to_record()?;
     if let Some((centre, radius)) = ball_of(&record) {
-        let tolerance = kernel::moves::tolerance(&moves, centre, radius);
-        let (path, _error) = kernel::moves::path(&moves, centre, tolerance).map_err(refused)?;
+        let tolerance = kernel::moves::tolerance(&rigid, centre, radius);
+        let (path, _error) =
+            kernel::moves::path(rigid.moves(), centre, tolerance).map_err(refused)?;
         return swept_volume_along_curve(body, &[sweep_curve(&path)?]);
     }
     // a prism moved in the plane of its section: that section's swept region, extruded
-    swept_prism(&record, &moves, unsupported_moved)
+    swept_prism(&record, &rigid, unsupported_moved)
 }
 
 /// The swept volume of `body` carried rigidly by a frame along the plane curve `path` from its
