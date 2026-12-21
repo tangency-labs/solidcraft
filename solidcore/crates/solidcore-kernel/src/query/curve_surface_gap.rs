@@ -4657,7 +4657,13 @@ fn trim_on_exact_end_row(
     if !on_end {
         return Ok(false);
     }
-    let spline = crate::surface::surface::exact_pieces::exact_nurbs_surface(k, surface)?;
+    // (an error making the stored spline is no reason to fail the bound: the pair goes on to
+    // the existing bisection as on main, and only a cancellation passes up)
+    let spline = match crate::surface::surface::exact_pieces::exact_nurbs_surface(k, surface) {
+        Ok(spline) => spline,
+        Err(e) if e.is_cancelled() => return Err(e),
+        Err(_) => return Ok(false),
+    };
     Ok(spline
         .as_deref()
         .and_then(|surface| surface.gw_nurb())
@@ -8458,9 +8464,16 @@ fn bound_trim_pair(
             if cover_end_row {
                 k.check_cancelled(OP)?;
             }
-            let bound = structured_pair_bound(k, cn, c_slack, wn, net, range, true, || {
+            // (main takes this bound near the origin only for the end row, and an error there
+            // goes on to the row piece's bound and the bisection as on main; a cancellation,
+            // and every error of the far-from-origin bound main already took, passes up)
+            let bound = match structured_pair_bound(k, cn, c_slack, wn, net, range, true, || {
                 Ok(Some(to_surface))
-            })?;
+            }) {
+                Ok(bound) => bound,
+                Err(e) if cover_end_row && !e.is_cancelled() => None,
+                Err(e) => return Err(e),
+            };
             if cover_end_row {
                 k.check_cancelled(OP)?;
             }
