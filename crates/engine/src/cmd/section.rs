@@ -126,7 +126,7 @@ fn set_shown(s: &mut Session, ids: &[u64], shown: bool) {
 /// The change `p` asks for; the plane made, or null.
 fn change(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "inspect.section";
-    if bool_(p, "clear").unwrap_or(false) {
+    if flag(p, "clear", cmd)?.unwrap_or(false) {
         s.section.clear();
         s.section_hidden.clear();
         s.section_slices.clear();
@@ -221,7 +221,9 @@ fn change(s: &mut Session, p: &Value) -> Result<Value> {
         (offset, None, _) => offset.unwrap_or(0.0),
     };
     let origin = origin - normal * offset;
-    let normal = if bool_(p, "flip").unwrap_or(false) { -normal } else { normal };
+    let normal = if flag(p, "flip", cmd)?.unwrap_or(false) { -normal } else { normal };
+    // `+ 0.0` turns a negative zero (a flipped axis, a plane's own cross product) into a plain zero in the reply.
+    let normal = Vec3::new(normal.x + 0.0, normal.y + 0.0, normal.z + 0.0);
     let slice = length("slice")?;
     if slice.is_some_and(|t| !t.is_finite() || t < 0.0) {
         return Err(bad(cmd, "`slice` must be a thickness of 0 or more"));
@@ -229,7 +231,7 @@ fn change(s: &mut Session, p: &Value) -> Result<Value> {
     if !origin.is_finite() || !normal.is_finite() || (normal.len() - 1.0).abs() > 1e-6 {
         return Err(bad(cmd, "the plane must be finite"));
     }
-    let hatch = match bool_(p, "hatch") {
+    let hatch = match flag(p, "hatch", cmd)? {
         Some(h) => h,
         None if add || replace.is_some() => s.section_hatch,
         None => true,
@@ -317,6 +319,15 @@ fn change(s: &mut Session, p: &Value) -> Result<Value> {
         made["at"] = json!(axis_component(origin, i));
     }
     Ok(made)
+}
+
+/// A true-or-false parameter: left out or null is `None`; anything but a boolean is refused, not
+/// read as left out.
+fn flag(p: &Value, key: &str, cmd: &str) -> Result<Option<bool>> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_bool().map(Some).ok_or_else(|| bad(cmd, format!("`{key}` must be true or false"))),
+    }
 }
 
 /// Forget the slices of planes the section no longer has.
@@ -541,7 +552,7 @@ fn show(s: &mut Session, p: &Value) -> Result<Value> {
     let i = saved_index(s, p, cmd)?;
     let saved = s.doc.saved_sections.get(i).cloned().ok_or_else(|| bad(cmd, "no such saved section"))?;
     let state = state_of(&saved).map_err(|m| bad(cmd, m))?;
-    if bool_(p, "add").unwrap_or(false) {
+    if flag(p, "add", cmd)?.unwrap_or(false) {
         add_planes(s, &state, cmd)?;
         s.section_hatch = saved.hatch;
         s.refresh_display();

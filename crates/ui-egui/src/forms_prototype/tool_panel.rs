@@ -1,6 +1,7 @@
 //! Modal tool previews are computed on copies and accepted only for current inputs.
 use super::*;
 
+mod circular_panel;
 mod mirror_panel;
 mod pipe_panel;
 mod pull_panel;
@@ -16,8 +17,10 @@ pub(super) enum Mode {
     Bridge,
     Collapse,
     EraseFill,
+    Extrude,
     Fill,
     Flatten,
+    MakeCircular,
     MakeSymmetric,
     Match,
     Pipe,
@@ -35,8 +38,10 @@ impl Mode {
             Self::Bridge => "forms.prototype.bridge",
             Self::Collapse => "forms.prototype.collapse",
             Self::EraseFill => "forms.prototype.erase_and_fill",
+            Self::Extrude => "cmd.form.extrude",
             Self::Fill => "forms.prototype.fill_hole",
             Self::Flatten => "forms.prototype.flatten",
+            Self::MakeCircular => "forms.circular.make_circular",
             Self::MakeSymmetric => "forms.symmetry.make_symmetric",
             Self::Match => "forms.prototype.match",
             Self::Pipe => "cmd.form.pipe",
@@ -48,6 +53,10 @@ impl Mode {
             Self::Unweld => "forms.prototype.unweld",
             Self::Weld => "forms.prototype.weld",
         }
+    }
+    /// The tools whose source is sketch curves or picked CAD edges.
+    fn curve_source(self) -> bool {
+        matches!(self, Self::Pipe | Self::Extrude)
     }
 }
 struct Pending {
@@ -82,6 +91,7 @@ pub(super) struct State {
     surface_mapping: usize,
     pipe: Option<pipe_panel::Inputs>,
     mirror: Option<mirror_panel::Inputs>,
+    circular: Option<circular_panel::Inputs>,
     pull: Option<pull_panel::Inputs>,
     smooth: Option<smooth_panel::Inputs>,
     surface_partition: bool,
@@ -245,7 +255,7 @@ pub(super) fn unavailable(app: &SolveApp, mode: Mode) -> Option<&'static str> {
     if let Some(reason) = form_state_unavailable(form, Some(mode)) {
         return Some(reason);
     }
-    if mode == Mode::MakeSymmetric {
+    if matches!(mode, Mode::MakeSymmetric | Mode::MakeCircular) {
         if form.hierarchy.is_some() {
             return Some("forms.symmetry.unrefined_required");
         }
@@ -379,7 +389,7 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
     let mut support = 0;
     let mut support_face = 0;
     let mut support_world = None;
-    if matches!(mode, Mode::Match | Mode::Surface | Mode::Pipe | Mode::Pull) {
+    if matches!(mode, Mode::Match | Mode::Surface | Mode::Pull) || mode.curve_source() {
         let before = form.editing_feature.map_or_else(|| app.session.model.state(), |id| app.session.model.state_before(id));
         let world = match solidcraft_engine::doc::world_state(&app.session.doc, &before) {
             Ok(world) => world,
@@ -396,7 +406,7 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
             .take(512)
             .map(|b| (b.name.clone(), b.body.face_count()))
             .collect();
-        if (mode != Mode::Pipe && supports.is_empty()) || (mode == Mode::Match && first_openings.is_empty()) {
+        if (!mode.curve_source() && supports.is_empty()) || (mode == Mode::Match && first_openings.is_empty()) {
             let reason = match mode {
                 Mode::Surface => "forms.prototype.surface_required",
                 Mode::Pull => "forms.pull.target_required",
@@ -469,8 +479,9 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
     let mut state = State {
         repair: form.repair.is_some(),
         surface_mapping: 0,
-        pipe: (mode == Mode::Pipe).then(|| pipe_panel::Inputs::new(app)),
+        pipe: mode.curve_source().then(|| pipe_panel::Inputs::new(app, mode == Mode::Extrude)),
         mirror: (mode == Mode::MakeSymmetric).then(|| mirror_panel::Inputs::new(app)),
+        circular: (mode == Mode::MakeCircular).then(|| circular_panel::Inputs::new(app)),
         pull: (mode == Mode::Pull).then(pull_panel::Inputs::new),
         smooth,
         surface_partition: form.profile.as_ref().map_or(app.preferences.forms_surface_partition, |p| p.partition),
@@ -486,7 +497,7 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
         } else {
             form.matching.as_ref().map_or(0, |m| m.config.order)
         },
-        match_wire: mode == Mode::Pipe,
+        match_wire: mode.curve_source(),
         match_tolerances: ["0.001 mm".into(), "0.1".into(), "0.01".into()],
         other_forms,
         other: 0,
@@ -522,7 +533,7 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
         pending: None,
         error: None,
     };
-    if mode == Mode::Pipe {
+    if mode.curve_source() {
         pipe_panel::select_source(app, &mut state, support_world.as_ref());
         if !pipe_panel::has_sources(&state) {
             app.set_status(tr!(app, "forms.prototype.pipe_source_required").to_owned(), true);
@@ -535,7 +546,8 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
         // clicked there has another index. Pull needs that only on a Form Surface: any other
         // Form's context shows every body whole already, and is not built anew for it.
         let on_surface = app.session.forms_prototype.as_ref().is_some_and(|f| f.profile.is_some());
-        app.forms_prototype.matching_preview = matches!(mode, Mode::Match | Mode::Surface | Mode::Pipe) || (mode == Mode::Pull && on_surface);
+        app.forms_prototype.matching_preview =
+            matches!(mode, Mode::Match | Mode::Surface) || mode.curve_source() || (mode == Mode::Pull && on_surface);
         app.forms_prototype.mirror_face_pick = false;
         app.forms_prototype.tools = Default::default();
         app.forms_prototype.elements.clear();
@@ -545,11 +557,14 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
     }
 }
 fn params(app: &SolveApp, state: &State) -> Result<serde_json::Value, String> {
-    if state.mode == Mode::Pipe {
+    if state.mode.curve_source() {
         return pipe_panel::params(app, state);
     }
     if state.mode == Mode::MakeSymmetric {
         return mirror_panel::params(app, state);
+    }
+    if state.mode == Mode::MakeCircular {
+        return circular_panel::params(app, state);
     }
     if state.mode == Mode::Pull {
         return pull_panel::params(app, state);
@@ -689,10 +704,6 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             } else {
                 ui.label(tr!(app, "forms.prototype.external_preview"));
             }
-            if !app.preferences.forms_compact_editor {
-                diagnostics::show_status(app, ui);
-                diagnostics::show_legacy_details(app, ui);
-            }
         });
     crate::scenario::publish_rect("forms_tool_body", body.inner_rect);
     let ready = state.as_ref().is_none_or(|tool| can_apply(tool) && context::complete(app)) && live_cad::mesh(app).is_some();
@@ -729,12 +740,15 @@ fn show_body(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
     if state.mode == Mode::Collapse && app.session.forms_prototype.as_ref().is_some_and(|form| form.hierarchy.is_some()) {
         ui.add(egui::Label::new(tr!(app, "forms.collapse.help")).wrap());
     }
-    if state.mode == Mode::Pipe {
+    if state.mode.curve_source() {
         pipe_panel::show(app, ui, state);
     }
     if state.mode == Mode::MakeSymmetric {
         mirror_panel::show(app, ui, state);
         app.forms_prototype.mirror_face_pick = state.picking_support;
+    }
+    if state.mode == Mode::MakeCircular {
+        circular_panel::show(app, ui, state);
     }
     if state.mode == Mode::Smooth {
         smooth_panel::show(app, ui, state);
@@ -1034,14 +1048,14 @@ pub(super) fn pointer(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, input: &cr
         app.forms_prototype.tool_panel = Some(state);
         return;
     }
-    if state.mode == Mode::Pipe {
+    if state.mode.curve_source() {
         pipe_panel::overlay(app, ui, proj, &state);
         if !pipe_panel::cad(&state) {
             app.forms_prototype.tool_panel = Some(state);
             return;
         }
     }
-    if !matches!(state.mode, Mode::Match | Mode::Surface | Mode::Pipe) {
+    if !(matches!(state.mode, Mode::Match | Mode::Surface) || state.mode.curve_source()) {
         app.forms_prototype.tool_panel = Some(state);
         return;
     }
@@ -1090,9 +1104,9 @@ pub(super) fn pointer(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, input: &cr
         None
     };
     if input.primary_pressed
-        && let Some((_, source, face, edge)) = hit.filter(|(_, _, _, edge)| state.mode != Mode::Pipe || edge.is_some())
+        && let Some((_, source, face, edge)) = hit.filter(|(_, _, _, edge)| !state.mode.curve_source() || edge.is_some())
     {
-        if state.mode == Mode::Pipe {
+        if state.mode.curve_source() {
             pipe_panel::picked(&mut state);
         }
         if state.support != source {
@@ -1119,7 +1133,7 @@ pub(super) fn pointer(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, input: &cr
                 entry == i && if state.match_wire { e == Some(edge) } else { entry_faces(&app.forms_prototype.context.entries[i].mesh, edge, face) }
             });
             let highlight = selected
-                && if state.mode == Mode::Pipe {
+                && if state.mode.curve_source() {
                     pipe_panel::highlight(&state, edge)
                 } else if state.match_wire && !state.support_edges.is_empty() {
                     state.support_edges.contains(&edge)
@@ -1776,6 +1790,237 @@ mod tests {
         assert!(!matching(&app));
     }
     #[test]
+    fn extrude_ribbon_previews_a_sketch_profile_with_expression_fields_and_cancels_to_its_source() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.session.execute("sketch.create", &json!({"plane":"XY","name":"Plate"})).unwrap();
+        let sides = app.session.execute("sketch.rectangle.two_point", &json!({"p0":[0,0],"p1":[40,30]})).unwrap()["curves"].clone();
+        app.session.execute("sketch.finish", &json!({})).unwrap();
+        app.start("form.extrude");
+        assert!(app.dialog.is_none());
+        assert!(matching(&app));
+        let original = app.session.forms_prototype.as_ref().unwrap().definition();
+        let mut state = app.forms_prototype.tool_panel.take().unwrap();
+        assert!(state.mode == Mode::Extrude);
+        pipe_panel::set_extrude_distance_for_test(&mut state, "5 mm + 5 mm");
+        let given = params(&app, &state).unwrap();
+        // The sketch's one closed loop, the rectangle's four sides, is the profile.
+        let curves = &given["extrude"]["curves"];
+        assert_eq!(sorted_ids(curves), sorted_ids(&sides));
+        // The typed distance and the defaults of the other fields: an angle field's 30 is degrees.
+        let sketch = given["extrude"]["sketch"].as_u64().unwrap();
+        let expected = json!({"sketch":sketch,"curves":curves,"distance":10.0,"symmetric":false,"segments":16,"layers":2,"corner_angle":30.0,
+            "caps":true,"regenerate":false});
+        assert_eq!(given, json!({"extrude":expected}));
+        app.forms_prototype.tool_panel = Some(state);
+        let revision = app.session.forms_prototype.as_ref().unwrap().revision;
+        let prepared = app.session.scratch().compute_commands(&[("form.prototype.tool.preview".into(), given.clone())], None).unwrap();
+        inject(&mut app, revision, given, prepared);
+        tick(&mut app);
+        let form = app.session.forms_prototype.as_ref().unwrap();
+        assert!(form.pipe.as_ref().unwrap().generator.is_some());
+        // 40 x 30 in sixteen segments is 5, 3, 5 and 3: two layers of 16 side faces and two caps of 5 by 3.
+        assert_eq!(form.cage.faces.len(), 2 * 16 + 2 * 15);
+        assert!(form.pipe_segments.is_empty());
+        let mut state = app.forms_prototype.tool_panel.take().unwrap();
+        pipe_panel::set_extrude_distance_for_test(&mut state, "0");
+        assert_eq!(params(&app, &state).unwrap_err(), tr!(app, "forms.prototype.invalid_number"));
+        app.forms_prototype.tool_panel = Some(state);
+        cancel(&mut app);
+        assert_eq!(app.session.forms_prototype.as_ref().unwrap().definition(), original);
+        assert!(!matching(&app));
+    }
+    #[test]
+    fn extrude_settings_reopened_on_a_sculpted_form_keep_the_corner_angle_they_did_not_change() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        let sketch = app.session.execute("sketch.create", &json!({"plane":"XY","name":"Plate"})).unwrap()["sketch"].as_u64().unwrap();
+        app.session.execute("sketch.rectangle.two_point", &json!({"p0":[0,0],"p1":[40,30]})).unwrap();
+        app.session.execute("sketch.finish", &json!({})).unwrap();
+        // A script gives the corner angle more digits than the nine a typed angle is rounded to.
+        app.session.execute("form.extrude", &json!({"sketch":sketch,"corner_angle":30.123456789123})).unwrap();
+        let form = app.session.forms_prototype.as_ref().unwrap();
+        let moved = form.control_positions()[0] + Vec3::Z * -1.0;
+        app.session.execute("form.prototype.set_vertices", &json!({"vertices":[0],"positions":[[moved.x,moved.y,moved.z]]})).unwrap();
+        let sculpted = app.session.forms_prototype.as_ref().unwrap().definition();
+        assert!(!sculpted.pipe.as_ref().unwrap().follow_path);
+        start(&mut app, Mode::Extrude);
+        let mut state = app.forms_prototype.tool_panel.take().unwrap();
+        let given = params(&app, &state).unwrap();
+        assert_eq!(given["extrude"]["corner_angle"], 30.123456789123);
+        // The sculpted cage takes the settings it already has, and keeps its shape.
+        let mut scratch = app.session.scratch();
+        scratch.forms_prototype = app.session.forms_prototype.clone();
+        scratch.execute("form.prototype.tool.preview", &given).unwrap();
+        assert_eq!(scratch.forms_prototype.as_ref().unwrap().definition(), sculpted);
+        // A typed angle is degrees, rounded to nine places: 30 is 30, and 30.1234567894 is 30.123456789.
+        for (typed, degrees) in [("30", 30.0), ("30.1234567894", 30.123456789), ("30.123456789123 deg", 30.123456789)] {
+            pipe_panel::set_extrude_corner_angle_for_test(&mut state, typed);
+            assert_eq!(params(&app, &state).unwrap()["extrude"]["corner_angle"], degrees, "{typed}");
+        }
+        // Typed back as it was shown, it is the Form's own angle again.
+        pipe_panel::set_extrude_corner_angle_for_test(&mut state, "30.123456789123");
+        assert_eq!(params(&app, &state).unwrap()["extrude"]["corner_angle"], 30.123456789123);
+        app.forms_prototype.tool_panel = Some(state);
+        cancel(&mut app);
+        assert_eq!(app.session.forms_prototype.as_ref().unwrap().definition(), sculpted);
+    }
+    /// The curve ids of a JSON list, sorted.
+    fn sorted_ids(ids: &serde_json::Value) -> Vec<String> {
+        let mut ids: Vec<String> = serde_json::from_value(ids.clone()).unwrap();
+        ids.sort();
+        ids
+    }
+    /// Previews `given` in the open tool and returns the Form it makes.
+    fn preview(app: &mut SolveApp, given: serde_json::Value) -> Box<solidcraft_engine::forms_prototype::Form> {
+        let revision = app.session.forms_prototype.as_ref().unwrap().revision;
+        let prepared = app.session.scratch().compute_commands(&[("form.prototype.tool.preview".into(), given.clone())], None).unwrap();
+        inject(app, revision, given, prepared);
+        tick(app);
+        app.session.forms_prototype.clone().unwrap()
+    }
+    #[test]
+    fn extrude_takes_the_only_closed_loop_of_a_sketch_and_leaves_its_open_curves_out() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.session.execute("sketch.create", &json!({"plane":"XY","name":"Plate"})).unwrap();
+        let sides = app.session.execute("sketch.rectangle.two_point", &json!({"p0":[0,0],"p1":[40,30]})).unwrap()["curves"].clone();
+        // Two lines beside the rectangle that close nothing.
+        app.session.execute("sketch.line", &json!({"points":[[60,0],[80,0],[80,10]]})).unwrap();
+        app.session.execute("sketch.finish", &json!({})).unwrap();
+        app.start("form.extrude");
+        let state = app.forms_prototype.tool_panel.take().unwrap();
+        // One closed loop, taken without a choice: the loop row is not shown for it.
+        let (loops, chosen) = pipe_panel::extrude_loops_for_test(&state);
+        assert_eq!(loops.len(), 1);
+        assert_eq!(chosen, 0);
+        let given = params(&app, &state).unwrap();
+        assert_eq!(sorted_ids(&given["extrude"]["curves"]), sorted_ids(&sides));
+        app.forms_prototype.tool_panel = Some(state);
+        // The 40 x 30 rectangle alone, as from a sketch that holds nothing else: in sixteen
+        // segments 5, 3, 5 and 3, two layers of 16 side faces and two caps of 5 by 3.
+        let form = preview(&mut app, given);
+        assert_eq!(form.cage.faces.len(), 2 * 16 + 2 * 15);
+        let solidcraft_engine::doc::forms::PipeSource::Sketch { curves, .. } = &form.pipe.as_ref().unwrap().source else { panic!("a sketch source") };
+        assert_eq!(sorted_ids(&json!(curves)), sorted_ids(&sides));
+        cancel(&mut app);
+    }
+    #[test]
+    fn extrude_asks_for_one_loop_of_a_sketch_with_several_and_takes_only_that_loop() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.session.execute("sketch.create", &json!({"plane":"XY","name":"Shapes"})).unwrap();
+        let sides = app.session.execute("sketch.rectangle.two_point", &json!({"p0":[0,0],"p1":[40,30]})).unwrap()["curves"].clone();
+        // The circles clear the rectangle, which ends at x = 40: one through its corner would
+        // be cut there, and its outline would not be one of whole curves.
+        app.session.execute("sketch.circle.center", &json!({"center":[60,0],"radius":10,"id":"outer"})).unwrap();
+        app.session.execute("sketch.circle.center", &json!({"center":[60,0],"radius":4,"id":"inner"})).unwrap();
+        app.session.execute("sketch.finish", &json!({})).unwrap();
+        app.start("form.extrude");
+        assert!(matching(&app));
+        let mut state = app.forms_prototype.tool_panel.take().unwrap();
+        // Three closed loops: the rectangle, and each circle on its own. None is chosen, and
+        // the panel asks for one instead of previewing the whole sketch.
+        let (loops, chosen) = pipe_panel::extrude_loops_for_test(&state);
+        let mut found: Vec<Vec<String>> = loops.iter().map(|ids| sorted_ids(&json!(ids))).collect();
+        found.sort();
+        let mut expected = vec![sorted_ids(&sides), vec!["inner".to_owned()], vec!["outer".to_owned()]];
+        expected.sort();
+        assert_eq!(found, expected);
+        assert_eq!(chosen, usize::MAX);
+        assert_eq!(params(&app, &state).unwrap_err(), tr!(app, "forms.extrude.loop_required"));
+        // The outer circle, chosen, is the profile and nothing else.
+        let outer = loops.iter().position(|ids| ids == &["outer"]).unwrap();
+        pipe_panel::choose_extrude_loop_for_test(&mut state, outer);
+        let given = params(&app, &state).unwrap();
+        assert_eq!(given["extrude"]["curves"], json!(["outer"]));
+        app.forms_prototype.tool_panel = Some(state);
+        let form = preview(&mut app, given);
+        let solidcraft_engine::doc::forms::PipeSource::Sketch { curves, .. } = &form.pipe.as_ref().unwrap().source else { panic!("a sketch source") };
+        assert_eq!(curves, &["outer"]);
+        // Its cage rings the circle of radius 10 about (60, 0): a ring of 16 controls whose
+        // cubic spline passes through points of the circle lies at 10 / ((4 + 2 cos 22.5°) / 6),
+        // about 10.26, and the caps' controls lie inside it. Nothing reaches the rectangle or
+        // stays as close as the inner circle's 4. Compared squared: 10.5² is 110.25.
+        let squares: Vec<f64> = form.control_positions().iter().map(|p| (p.x - 60.0) * (p.x - 60.0) + p.y * p.y).collect();
+        assert!(squares.iter().all(|r| *r < 110.25), "{squares:?}");
+        assert!(squares.iter().any(|r| *r > 100.0), "{squares:?}");
+        cancel(&mut app);
+    }
+    /// What Form Extrude's panel makes of a sketch Plate with a 40 x 30 rectangle and `draw`
+    /// (command, parameters): the rectangle's sides, the loops offered as sorted curve ids, the
+    /// one chosen, whether it asks for one, and what it sends.
+    fn offered(draw: &[(&str, serde_json::Value)]) -> (Vec<String>, Vec<Vec<String>>, usize, bool, Result<serde_json::Value, String>) {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.session.execute("sketch.create", &json!({"plane":"XY","name":"Plate"})).unwrap();
+        let sides = app.session.execute("sketch.rectangle.two_point", &json!({"p0":[0,0],"p1":[40,30]})).unwrap()["curves"].clone();
+        for (command, params) in draw {
+            app.session.execute(command, params).unwrap();
+        }
+        app.session.execute("sketch.finish", &json!({})).unwrap();
+        app.start("form.extrude");
+        let state = app.forms_prototype.tool_panel.take().unwrap();
+        let (loops, chosen) = pipe_panel::extrude_loops_for_test(&state);
+        let asks = pipe_panel::extrude_asks_for_loop_for_test(&state);
+        let given = params(&app, &state);
+        (sorted_ids(&sides), loops.iter().map(|ids| sorted_ids(&json!(ids))).collect(), chosen, asks, given)
+    }
+    #[test]
+    fn extrude_offers_only_loops_of_whole_curves() {
+        // Two circles that overlap bound a lens and two crescents, each of pieces of both
+        // circles: no loop of whole curves. The rectangle beside them is the only loop, and it
+        // is taken without a question.
+        let (sides, loops, chosen, asks, given) = offered(&[
+            ("sketch.circle.center", json!({"center":[70,0],"radius":10,"id":"left"})),
+            ("sketch.circle.center", json!({"center":[80,0],"radius":10,"id":"right"})),
+        ]);
+        assert_eq!(loops, vec![sides.clone()]);
+        assert_eq!((chosen, asks), (0, false));
+        assert_eq!(sorted_ids(&given.unwrap()["extrude"]["curves"]), sides);
+        // The same circles inside the rectangle make its hole of pieces, and its outline stays
+        // whole: the rectangle is still the one loop.
+        let (sides, loops, chosen, asks, _) = offered(&[
+            ("sketch.circle.center", json!({"center":[15,15],"radius":5,"id":"left"})),
+            ("sketch.circle.center", json!({"center":[22,15],"radius":5,"id":"right"})),
+        ]);
+        assert_eq!(loops, vec![sides]);
+        assert_eq!((chosen, asks), (0, false));
+        // A spar line from side to side cuts the rectangle into two regions of pieces of its
+        // sides: no loop is offered, and the whole sketch goes to the command, which says why.
+        let (_, loops, _, asks, given) = offered(&[("sketch.line", json!({"points":[[20,0],[20,30]]}))]);
+        assert!(loops.is_empty() && !asks, "{loops:?}");
+        assert!(given.unwrap()["extrude"].get("curves").is_none());
+        // A line that only meets the outline from inside leaves no region of its own: the
+        // outline is still one loop of whole curves.
+        let (sides, loops, chosen, asks, _) = offered(&[("sketch.line", json!({"points":[[20,0],[20,10]]}))]);
+        assert_eq!(loops, vec![sides]);
+        assert_eq!((chosen, asks), (0, false));
+    }
+    #[test]
+    fn extrude_asks_again_for_the_loop_when_the_forms_curves_are_gone() {
+        use solidcraft_engine::doc::forms::{Generator, Pipe, PipeSource};
+        use solidcraft_feature_forms::pipe_network::PipeSettings;
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        let sketch = app.session.execute("sketch.create", &json!({"plane":"XY","name":"Plate"})).unwrap()["sketch"].as_u64().unwrap();
+        let sides = app.session.execute("sketch.rectangle.two_point", &json!({"p0":[0,0],"p1":[40,30]})).unwrap()["curves"].clone();
+        app.session.execute("sketch.finish", &json!({})).unwrap();
+        app.run("form.prototype.create", json!({"primitive":"face","segments":[1,1,1],"levels":0})).unwrap();
+        // The Form's profile names a curve the sketch no longer has.
+        let gone = PipeSource::Sketch { sketch: sketch.into(), curves: vec!["gone".into()] };
+        let generator = Some(Generator::Extrude(Default::default()));
+        app.session.forms_prototype.as_mut().unwrap().pipe =
+            Some(Box::new(Pipe { source: gone, settings: PipeSettings::default(), follow_path: true, generator }));
+        start(&mut app, Mode::Extrude);
+        let mut state = app.forms_prototype.tool_panel.take().unwrap();
+        // The sketch's one loop is not the Form's, so the loop row is shown to choose it again.
+        let (loops, chosen) = pipe_panel::extrude_loops_for_test(&state);
+        assert_eq!(loops.len(), 1);
+        assert_eq!(chosen, usize::MAX);
+        assert!(pipe_panel::extrude_asks_for_loop_for_test(&state));
+        assert_eq!(params(&app, &state).unwrap()["extrude"]["curves"], json!(["gone"]));
+        pipe_panel::choose_extrude_loop_for_test(&mut state, 0);
+        assert_eq!(sorted_ids(&params(&app, &state).unwrap()["extrude"]["curves"]), sorted_ids(&sides));
+        assert!(!pipe_panel::extrude_asks_for_loop_for_test(&state));
+        app.forms_prototype.tool_panel = Some(state);
+        cancel(&mut app);
+    }
+    #[test]
     fn pipe_panel_requires_reselection_for_missing_saved_sketches_and_edges() {
         use solidcraft_engine::doc::forms::{NamedEdge, Pipe, PipeSource};
         use solidcraft_feature_forms::pipe_network::PipeSettings;
@@ -1789,7 +2034,7 @@ mod tests {
 
         let missing_sketch = PipeSource::Sketch { sketch: u64::MAX.into(), curves: vec!["missing".into()] };
         app.session.forms_prototype.as_mut().unwrap().pipe =
-            Some(Box::new(Pipe { source: missing_sketch, settings: PipeSettings::default(), follow_path: true }));
+            Some(Box::new(Pipe { source: missing_sketch, settings: PipeSettings::default(), follow_path: true, generator: None }));
         start(&mut app, Mode::Pipe);
         let source_required = tr!(app, "forms.prototype.pipe_source_required").to_owned();
         let state = app.forms_prototype.tool_panel.take().unwrap();
@@ -1803,14 +2048,14 @@ mod tests {
         edges.push(NamedEdge { name: "missing edge".into(), pick: Vec3::new(1000.0, 1000.0, 1000.0) });
         let missing_edge = PipeSource::Edges { body, edges };
         app.session.forms_prototype.as_mut().unwrap().pipe =
-            Some(Box::new(Pipe { source: missing_edge.clone(), settings: PipeSettings::default(), follow_path: true }));
+            Some(Box::new(Pipe { source: missing_edge.clone(), settings: PipeSettings::default(), follow_path: true, generator: None }));
         start(&mut app, Mode::Pipe);
         let state = app.forms_prototype.tool_panel.take().unwrap();
         assert_eq!(params(&app, &state).unwrap_err(), source_required);
         cancel(&mut app);
 
         app.session.forms_prototype.as_mut().unwrap().pipe =
-            Some(Box::new(Pipe { source: missing_edge, settings: PipeSettings::default(), follow_path: false }));
+            Some(Box::new(Pipe { source: missing_edge, settings: PipeSettings::default(), follow_path: false, generator: None }));
         start(&mut app, Mode::Pipe);
         let mut state = app.forms_prototype.tool_panel.take().unwrap();
         let values = params(&app, &state).unwrap();
@@ -1922,6 +2167,80 @@ mod tests {
         refined.run("form.prototype.refine", json!({"faces":[0],"counts":[2,1]})).unwrap();
         assert_eq!(unavailable(&refined, Mode::MakeSymmetric), Some("forms.symmetry.unrefined_required"));
     }
+    #[test]
+    fn make_circular_panel_requests_the_axis_count_and_kept_sector_and_applies_one_edit() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.run("form.prototype.create", json!({"primitive":"tube","dimensions":[40,40,30],"radii":[20,12],"segments":[2,1,1],"levels":0})).unwrap();
+        let f = app.session.forms_prototype.as_ref().unwrap();
+        let point = f.cage.points.iter().position(|p| p.x > 15.0 && p.y.abs() < 1e-9).unwrap();
+        let pulled = f.cage.points.iter().position(|p| p.y > 15.0 && p.x.abs() < 1e-9).unwrap();
+        let (kept, p) = (f.cage.points[point], f.cage.points[pulled]);
+        app.run("form.prototype.set_vertices", json!({"vertices":[pulled],"positions":[[p.x,p.y + 5.0,p.z]]})).unwrap();
+        start(&mut app, Mode::MakeCircular);
+        let mut state = app.forms_prototype.tool_panel.take().unwrap();
+        assert_eq!(params(&app, &state).unwrap(), json!({"make_circular":{"axis":2,"sectors":4,"keep":"average"}}));
+        let inputs = state.circular.as_mut().unwrap();
+        inputs.keep = 1;
+        // Nothing was selected when the tool opened, so no sector can be kept.
+        assert!(params(&app, &state).is_err());
+        let inputs = state.circular.as_mut().unwrap();
+        inputs.point = Some(point);
+        inputs.sectors = "8".into();
+        assert_eq!(params(&app, &state).unwrap(), json!({"make_circular":{"axis":2,"sectors":8,"keep":"sector","sector_point":point}}));
+        for sectors in ["1", "65", "2.5"] {
+            state.circular.as_mut().unwrap().sectors = sectors.into();
+            assert!(params(&app, &state).is_err(), "{sectors}");
+        }
+        let inputs = state.circular.as_mut().unwrap();
+        inputs.sectors = "8".into();
+        inputs.axis = 3;
+        assert!(params(&app, &state).is_err());
+        state.circular.as_mut().unwrap().axis = 2;
+        let given = params(&app, &state).unwrap();
+        update_request(&mut state, Ok(given.clone()), 0.0);
+        compute_sync(&mut app, &mut state, given);
+        assert!(can_apply(&state));
+        assert!(app.run("form.prototype.tool.apply", json!({})).is_ok());
+        let f = app.session.forms_prototype.as_ref().unwrap();
+        assert_eq!(f.cage.points[point], kept);
+        assert!(f.cage.points[pulled].dist(p) < 1e-9);
+        assert_eq!(f.symmetry.as_ref().and_then(|s| s.circular).map(|c| c.sectors), Some(8));
+        assert_eq!(f.inspect()["undo"], 2);
+        let mut refined = SolveApp::new(Default::default(), Default::default());
+        refined.run("form.prototype.create", json!({"levels":1})).unwrap();
+        refined.run("form.prototype.refine", json!({"faces":[0],"counts":[2,1]})).unwrap();
+        assert_eq!(unavailable(&refined, Mode::MakeCircular), Some("forms.symmetry.unrefined_required"));
+    }
+    /// Keep Sector takes the one selected point. The cap face of a sphere names its pole with its
+    /// other corners, and the pole, the lowest of them, has no sector; two points name two sectors.
+    #[test]
+    fn the_circular_panel_keeps_the_sector_of_one_selected_point_only() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.run("form.prototype.create", json!({"primitive":"sphere","dimensions":[40,40,40],"segments":[1,1,1],"levels":0})).unwrap();
+        let form = app.session.forms_prototype.as_ref().unwrap();
+        let pole = form.cage.points.iter().position(|p| p.x == 0.0 && p.y == 0.0 && p.z > 0.0).unwrap();
+        let cap = form.logical.faces.iter().position(|face| face.contains(&pole)).unwrap();
+        let corners = form.logical.faces[cap].clone();
+        let at = corners.iter().position(|&v| v == pole).unwrap();
+        let (beside, next) = (corners[(at + 1) % corners.len()], corners[(at + corners.len() - 1) % corners.len()]);
+        assert!(pole < beside && pole < next && beside != next);
+        let mut opened = |elements: &[Element]| {
+            app.forms_prototype.elements = elements.iter().copied().collect();
+            selection::sync(&mut app);
+            (app.forms_prototype.selected.len(), circular_panel::Inputs::new(&app).point)
+        };
+        assert_eq!(opened(&[Element::Vertex(beside)]), (1, Some(beside)));
+        assert_eq!(opened(&[Element::Vertex(beside), Element::Face(cap)]), (corners.len(), Some(beside)));
+        assert_eq!(opened(&[Element::Vertex(beside), Element::Vertex(next)]), (2, None));
+        assert_eq!(opened(&[Element::Edge([pole, beside])]), (2, None));
+        assert_eq!(opened(&[]), (0, None));
+        assert_eq!(opened(&[Element::Face(cap)]), (corners.len(), None));
+        // So with the face alone the panel asks for a point, and does not send the pole.
+        start(&mut app, Mode::MakeCircular);
+        let mut state = app.forms_prototype.tool_panel.take().unwrap();
+        state.circular.as_mut().unwrap().keep = 1;
+        assert_eq!(params(&app, &state).unwrap_err(), tr!(app, "forms.circular.point_required"));
+    }
     /// x = 5 is parallel to the Form's YZ plane.
     #[test]
     fn the_reopened_mirror_panel_keeps_a_plane_that_is_not_the_forms_own() {
@@ -1936,6 +2255,36 @@ mod tests {
         assert_eq!((&reopened["plane"], reopened.get("axis")), (&plane, None));
         app.run("form.prototype.tool.cancel", json!({})).unwrap();
         app.run("form.prototype.make_symmetric", reopened).unwrap();
+        assert_eq!(app.session.forms_prototype.as_ref().unwrap().symmetry, symmetry);
+    }
+    /// The axis through (5, 0, 0) is parallel to the Form's Z axis.
+    #[test]
+    fn the_reopened_circular_panel_keeps_an_axis_that_is_not_the_forms_own() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.run("form.prototype.create", json!({"primitive":"box","segments":[2,1,1],"levels":0})).unwrap();
+        let line = json!({"origin":[5.0,0.0,0.0],"dir":[0.0,0.0,1.0]});
+        app.run("form.prototype.make_circular", json!({"line":line,"sectors":2})).unwrap();
+        let symmetry = app.session.forms_prototype.as_ref().unwrap().symmetry.clone();
+        start(&mut app, Mode::MakeCircular);
+        let state = app.forms_prototype.tool_panel.take().unwrap();
+        let reopened = params(&app, &state).unwrap()["make_circular"].clone();
+        assert_eq!((&reopened["line"], reopened.get("axis"), &reopened["sectors"]), (&line, None, &json!(2)));
+        app.run("form.prototype.tool.cancel", json!({})).unwrap();
+        app.run("form.prototype.make_circular", reopened).unwrap();
+        assert_eq!(app.session.forms_prototype.as_ref().unwrap().symmetry, symmetry);
+        // The Form's Z axis the other way round turns the other way: it is not the choice "Z".
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.run("form.prototype.create", json!({"primitive":"box","segments":[2,1,1],"levels":0})).unwrap();
+        let line = json!({"origin":[0.0,0.0,0.0],"dir":[0.0,0.0,-1.0]});
+        app.run("form.prototype.make_circular", json!({"line":line,"sectors":2})).unwrap();
+        let symmetry = app.session.forms_prototype.as_ref().unwrap().symmetry.clone();
+        assert_eq!(symmetry.as_ref().and_then(|s| s.circular).map(|c| (c.point, c.direction)), Some((Vec3::ZERO, -Vec3::Z)));
+        start(&mut app, Mode::MakeCircular);
+        let state = app.forms_prototype.tool_panel.take().unwrap();
+        let reopened = params(&app, &state).unwrap()["make_circular"].clone();
+        assert_eq!((&reopened["line"], reopened.get("axis")), (&line, None));
+        app.run("form.prototype.tool.cancel", json!({})).unwrap();
+        app.run("form.prototype.make_circular", reopened).unwrap();
         assert_eq!(app.session.forms_prototype.as_ref().unwrap().symmetry, symmetry);
     }
     #[test]
@@ -2126,11 +2475,41 @@ mod tests {
         assert_eq!(given, json!({"plane":plane.to_string(),"keep":"positive"}));
         assert_eq!(app.session.forms_prototype.as_ref().unwrap().symmetry.as_ref().and_then(|s| s.own_plane()), Some(0));
     }
+    /// Two construction axes of an older design share a name, the first on the design's X axis and
+    /// the second on its Z axis: a command given that name is refused, so the panel gives the
+    /// chosen axis's feature id.
+    #[test]
+    fn the_circular_panel_gives_a_construction_axis_by_its_feature_id() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.run("construct.axis.two_planes", json!({"a":"XY","b":"XZ","name":"Spindle"})).unwrap();
+        app.run("construct.axis.two_planes", json!({"a":"XZ","b":"YZ","name":"Upright"})).unwrap();
+        let upright = app.session.doc.find_feature("Upright").unwrap().id;
+        if let Some(feature) = std::sync::Arc::make_mut(&mut app.session.doc).features.iter_mut().find(|feature| feature.id == upright) {
+            feature.name = "Spindle".into();
+        }
+        app.session.refresh();
+        app.run("form.prototype.create", json!({"primitive":"box","segments":[2,1,1],"levels":0})).unwrap();
+        let by_name = app.run("form.prototype.make_circular", json!({"line":"Spindle","sectors":2})).unwrap_err().to_string();
+        assert!(by_name.contains("several construction features are called `Spindle`"), "{by_name}");
+        start(&mut app, Mode::MakeCircular);
+        let mut state = app.forms_prototype.tool_panel.take().unwrap();
+        let inputs = state.circular.as_mut().unwrap();
+        assert_eq!(inputs.names.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["Spindle", "Spindle"]);
+        // The construction axes come after the Form's own X, Y and Z; the second of the two.
+        (inputs.axis, inputs.name) = (3, 1);
+        inputs.sectors = "2".into();
+        let given = params(&app, &state).unwrap()["make_circular"].clone();
+        app.run("form.prototype.tool.cancel", json!({})).unwrap();
+        app.run("form.prototype.make_circular", given.clone()).unwrap();
+        assert_eq!(given, json!({"line":upright.to_string(),"sectors":2,"keep":"average"}));
+        // The design's Z axis, whichever way round that construction axis runs.
+        let circular = app.session.forms_prototype.as_ref().unwrap().symmetry.as_ref().and_then(|s| s.circular);
+        assert_eq!(circular.map(|c| (c.point, c.direction.z.abs())), Some((Vec3::ZERO, 1.0)));
+    }
     #[test]
     fn make_symmetric_shows_the_design_of_an_isolated_form_only_while_its_mirror_face_is_picked() {
         use crate::scenario::Harness;
         let mut h = Harness::new();
-        h.app.preferences.forms_compact_editor = true;
         h.app.home.open = false;
         h.app.run("solid.box", json!({"corner":[30,0,0],"length":10,"width":10,"height":10,"body_name":"Support","operation":"new"})).unwrap();
         h.app.run("form.prototype.create", json!({"primitive":"box","segments":[2,1,1],"levels":0})).unwrap();
