@@ -1619,6 +1619,9 @@ pub struct GpuImage {
     /// and up the left edge). A decal's face, without a hole cut after it (#25562). `None`: the
     /// whole quad.
     pub region: Option<Arc<Vec<[[f32; 5]; 3]>>>,
+    /// The motion slot of the body under each triangle of `region`, in their order: a picture on a
+    /// body the frame draws moved ([`Frame::motions`]) moves with it. Empty: none of it moves.
+    pub moved_by: Vec<u32>,
     /// The picture repeats along its width past `s` 0 to 1 (a weld bead's texture,
     /// [`bead_texture`]), drawn with mip levels so it fades, not shimmers, as it gets smaller.
     /// Off: a reference image, clamped to its edges.
@@ -1630,8 +1633,8 @@ fn canvas_image_bytes_fit([w, h]: [u32; 2], bytes: usize, limit: u32) -> bool {
     w != 0 && h != 0 && w <= limit && h <= limit && (w as usize).checked_mul(h as usize).and_then(|pixels| pixels.checked_mul(4)) == Some(bytes)
 }
 
-/// Image vertex: position (3 × f32), uv (2 × f32), opacity (f32).
-const IMG_SIZE: usize = 24;
+/// Image vertex: position (3 × f32), uv (2 × f32), opacity (f32), motion slot (u32).
+const IMG_SIZE: usize = 28;
 
 /// An image's triangles as vertices ([`IMG_SIZE`] bytes each): its whole quad on its four
 /// corners as given (a plugin screen's tile on a curved face need not be flat), or the triangles
@@ -1645,13 +1648,18 @@ fn image_vertices(img: &GpuImage) -> Vec<u8> {
             for v in c[k].iter().chain(&uv[k]).chain(std::iter::once(&img.opacity)) {
                 bytes.extend_from_slice(&v.to_le_bytes());
             }
+            bytes.extend_from_slice(&UNMOVED_SLOT.to_le_bytes());
         }
         return bytes;
     };
     let mut bytes = Vec::with_capacity(tris.len() * 3 * IMG_SIZE);
-    for [x, y, z, s, t] in tris.iter().flatten() {
-        for v in [*x, *y, *z, *s, 1.0 - t, img.opacity] {
-            bytes.extend_from_slice(&v.to_le_bytes());
+    for (i, tri) in tris.iter().enumerate() {
+        let motion = img.moved_by.get(i).copied().unwrap_or(UNMOVED_SLOT);
+        for [x, y, z, s, t] in tri {
+            for v in [*x, *y, *z, *s, 1.0 - t, img.opacity] {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            bytes.extend_from_slice(&motion.to_le_bytes());
         }
     }
     bytes
@@ -4620,7 +4628,7 @@ impl Renderer {
             bind_group_layouts: &[Some(&bgl), Some(&image_bgl)],
             immediate_size: 0,
         });
-        const IA: [wgpu::VertexAttribute; 3] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Float32];
+        const IA: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Float32, 3 => Uint32];
         let image = || {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("sc_image"),
@@ -6507,7 +6515,8 @@ impl Renderer {
         // layer's are placed with it. In a product picture too: they are the beads' look.
         let moved = res.pic.moving_on.then(|| (&res.pic.moving, scene_bind(&res.pic.moving, &res.moving_bind)));
         for (scene, bind) in [Some((m, scene_bind(m, &res.bind))), moved, Some((pv, scene_bind(pv, &res.bind)))].into_iter().flatten() {
-            if scene.images.is_empty() {
+            // (a surface analysis colours the faces itself: nothing lies over its colours)
+            if scene.images.is_empty() || cb.analysis[0] != 0.0 {
                 continue;
             }
             pass.set_pipeline(&res.image);
@@ -8341,6 +8350,7 @@ mod tests {
             corners: [[0.0; 3]; 4],
             opacity: 1.0,
             region: None,
+            moved_by: Vec::new(),
             tiled: false,
         }
     }
@@ -8352,6 +8362,7 @@ mod tests {
         let floats = |bytes: Vec<u8>| -> Vec<[f32; 6]> {
             let (vertices, rest) = bytes.as_chunks::<{ super::IMG_SIZE }>();
             assert!(rest.is_empty(), "whole vertices only");
+            assert!(vertices.iter().all(|v| v[24..] == [0; 4]), "a picture on no moving body names no motion");
             vertices.iter().map(|v| std::array::from_fn(|k| f32::from_le_bytes([v[4 * k], v[4 * k + 1], v[4 * k + 2], v[4 * k + 3]]))).collect()
         };
         let mut img = image(1);
@@ -9129,6 +9140,7 @@ mod glass_tests {
                 corners: [[0.0; 3]; 4],
                 opacity: 1.0,
                 region: Some(Arc::new(vec![tri])),
+                moved_by: Vec::new(),
                 tiled: true,
             }
         };

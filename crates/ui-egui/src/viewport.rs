@@ -4595,7 +4595,7 @@ fn body_scene(
     sc.defer_block_edges = shaded && edges && !hidden_edges && !markers && instances.edges.is_none();
     let mut thread_budget = solidcraft_engine::cosmetic_threads::Budget::default();
     let bead_looks = if app.preferences.process_textures && shaded { s.weld_bead_looks() } else { Default::default() };
-    let mut bead_pictures: std::collections::BTreeMap<u64, crate::gpu::GpuImage> = std::collections::BTreeMap::new();
+    let mut bead_pictures = BeadPictures::new();
     for (b, (faded, identity, slots, copy, triangle_edge)) in shown.into_iter().zip(keyed) {
         // What an Isolate hid, shown as its edges: faint edges, no faces, never from a plan or an
         // instance (whose faces those draw).
@@ -4671,11 +4671,16 @@ fn body_scene(
         // Its texture: a picture over each face that runs along the bead, as a decal lies on a
         // face, one picture per look the scene's beads share ([`crate::gpu::GpuImage::tiled`]).
         if let Some(((look, own), strips, mesh)) = &bead {
-            let face = |f: usize| face_looks.get(&f).map_or(base, |l| Color32::from_rgb(l.color[0], l.color[1], l.color[2]));
-            bead_images(&app.viewport.bead_tiles, &mut bead_pictures, mesh, strips, |f| {
-                let width = strips.widths.get(&f)?;
-                let c = face(f as usize);
-                Some((look.shader_numbers(*width, strips.length, *own), [c.r(), c.g(), c.b()]))
+            bead_images(&app.viewport.bead_tiles, &mut bead_pictures, mesh, strips, slots.motion, |f| {
+                // widths and lengths measured on the mesh, to 0.1 mm: beads alike share a picture
+                let measured = |mm: f64| (mm * 10.0).round().max(1.0) / 10.0;
+                let width = measured(*strips.widths.get(&f)?);
+                let own_look = face_looks.get(&(f as usize));
+                let c = own_look.map_or(base, |l| Color32::from_rgb(l.color[0], l.color[1], l.color[2]));
+                // as see-through as the face it lies on
+                let opacity = own_look.map_or(opacity, |l| l.opacity);
+                let alpha = if opacity * display < 0.999 { glass_alpha(opacity, display) } else { 255 };
+                Some((look.shader_numbers(width, strips.length.map(measured), *own), [c.r(), c.g(), c.b()], alpha))
             });
         }
         let CopyLook { face_colors, face_classes, look_of, looks } = match copy_key.and_then(|k| copy_looks.get(&k)) {
@@ -4930,27 +4935,32 @@ impl BeadTiles {
     }
 }
 
+/// The pictures of a scene's beads by look ([`bead_texture::tile_key`]) and alpha.
+type BeadPictures = std::collections::BTreeMap<(u64, u8), crate::gpu::GpuImage>;
+
 /// The triangles of the bead `mesh` laid on its faces' textures, added to `pictures` (one per
-/// look, by its key): each triangle on a face that runs along the bead ([`Strips`]) whose `look`
-/// gives its twelve numbers and colour, its corners at their places on the picture.
+/// look): each triangle on a face that runs along the bead ([`Strips`]) whose `look` gives its
+/// twelve numbers, colour and alpha, its corners at their places on the picture. `motion` is the
+/// bead's slot in the motion table, so its picture moves with it.
 ///
 /// [`Strips`]: solidcraft_engine::weld_beads::Strips
 fn bead_images(
     tiles: &BeadTiles,
-    pictures: &mut std::collections::BTreeMap<u64, crate::gpu::GpuImage>,
+    pictures: &mut BeadPictures,
     mesh: &solidcraft_engine::geom::Mesh,
     strips: &solidcraft_engine::weld_beads::Strips,
-    look: impl Fn(u32) -> Option<([f32; 12], [u8; 3])>,
+    motion: u32,
+    look: impl Fn(u32) -> Option<([f32; 12], [u8; 3], u8)>,
 ) {
-    type Tile = Option<(u64, std::sync::Arc<bead_texture::BeadTile>)>;
+    type Tile = Option<((u64, u8), std::sync::Arc<bead_texture::BeadTile>)>;
     let mut faces: std::collections::HashMap<u32, Tile> = std::collections::HashMap::new();
-    let mut tris: std::collections::BTreeMap<u64, Vec<[[f32; 5]; 3]>> = std::collections::BTreeMap::new();
+    let mut tris: std::collections::BTreeMap<(u64, u8), Vec<[[f32; 5]; 3]>> = std::collections::BTreeMap::new();
     for (ti, (t, f)) in mesh.triangles.iter().zip(&mesh.tri_face).enumerate() {
         let Some(places) = strips.corners.get(ti).copied().flatten() else { continue };
         let tile = faces.entry(*f).or_insert_with(|| {
-            let (numbers, face) = look(*f)?;
+            let (numbers, face, alpha) = look(*f)?;
             let key = bead_texture::tile_key(&numbers, face);
-            Some((key, tiles.of(key, &numbers, face)))
+            Some(((key, alpha), tiles.of(key, &numbers, face)))
         });
         let Some((key, tile)) = tile.clone() else { continue };
         let corner = |k: usize| {
@@ -4961,18 +4971,20 @@ fn bead_images(
         let (Some(a), Some(b), Some(c)) = (corner(0), corner(1), corner(2)) else { continue };
         tris.entry(key).or_default().push([a, b, c]);
         pictures.entry(key).or_insert_with(|| crate::gpu::GpuImage {
-            id: key,
+            id: key.0,
             version: 1,
             size: tile.size,
             rgba: tile.rgba.clone(),
             corners: [[0.0; 3]; 4],
-            opacity: 1.0,
+            opacity: f32::from(key.1) / 255.0,
             region: None,
+            moved_by: Vec::new(),
             tiled: true,
         });
     }
     for (key, mut more) in tris {
         if let Some(p) = pictures.get_mut(&key) {
+            p.moved_by.extend(std::iter::repeat_n(motion, more.len()));
             match &mut p.region {
                 Some(r) => std::sync::Arc::make_mut(r).append(&mut more),
                 None => p.region = Some(std::sync::Arc::new(more)),
