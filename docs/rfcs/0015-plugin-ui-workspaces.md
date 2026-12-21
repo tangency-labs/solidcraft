@@ -878,21 +878,17 @@ confirmation shows only the optional capabilities this host actually grants. Req
 keep today's refusal. This is how any plugin adopts a new host feature without dropping older
 releases, not just a guided panel.
 
-### 4k. Plugin app data
+### 4k. Plugin data that outlives a design
 
-A lesson has to remember where each learner got to, across days, whichever design is open. Today a
-plugin's memory is fresh on every call, and `storage@0.1` keeps data inside one design, so it
-survives only if that design is saved. Proposed: `app-data@0.1`, a small key-value store per
-plugin, outside any design, like a web page's local storage:
-- At most 1 MiB per plugin, with keys and values capped and checked.
-- No prompt beyond the install confirmation, which names it.
-- Removed with the plugin when it is uninstalled, and shown with a Clear action on the plugin's
-  card in Preferences › Plugins.
-- On desktop it lives in the app's profile folder, and in the web build in the browser's storage for
-  the app's own origin.
+A lesson has to remember where each learner got to, across days, whichever design is open. This
+mostly works already: `user-storage@0.1` keeps a small JSON map per plugin and per user, outside any
+design, and writing it is no design edit and adds no undo step. No new interface is needed. Two
+gaps:
+- Uninstalling a plugin must remove its user storage, so nothing of it stays behind.
+- The current caps are 128 keys and 64 KiB for the whole map. They are raised only if a real plugin
+  shows it needs more, with its measured sizes in that PR.
 
-It holds nothing the plugin couldn't already keep in a design, and it never leaves the machine. A
-plugin may offer export and import of its data through a folder the user grants (`files`).
+`storage@0.1` (data inside one design) remains the fallback for hosts without `user-storage`.
 
 ### Open work this leans on
 
