@@ -596,7 +596,7 @@ fn exact_stackup_option_survives_link_updates_and_old_records_default_off() {
     std::fs::write(&path, board(1.5)).unwrap();
     run(&mut s, "component.update_links", json!({}));
     assert!((volume(&mut s) - 150.0).abs() < 0.01);
-    s.doc.links.get_mut(&component).unwrap().importer.as_mut().unwrap().options.as_object_mut().unwrap().remove("stackup");
+    s.doc_mut().links.get_mut(&component).unwrap().importer.as_mut().unwrap().options.as_object_mut().unwrap().remove("stackup");
     std::fs::write(&path, board(1.6)).unwrap();
     run(&mut s, "component.update_links", json!({}));
     assert!((volume(&mut s) - 200.0).abs() < 0.01);
