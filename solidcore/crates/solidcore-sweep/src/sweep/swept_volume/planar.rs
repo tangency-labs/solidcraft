@@ -96,6 +96,15 @@ impl Plane {
     }
 }
 
+/// The index after `i` round a loop of `n`.
+pub(super) fn after(i: usize, n: usize) -> usize {
+    if i + 1 < n {
+        i + 1
+    } else {
+        0
+    }
+}
+
 fn cross2(a: P2, b: P2) -> f64 {
     a[0] * b[1] - a[1] * b[0]
 }
@@ -318,18 +327,18 @@ pub fn region_loops_of(
         return Err(Refusal::Motion);
     }
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // within 0..=most
-    let count = (needed.max(0.0) as usize).clamp(LEAST_INTERVALS, MOST_INTERVALS);
+    let count = (needed.max(0.0) as usize).max(LEAST_INTERVALS);
     #[allow(clippy::cast_precision_loss)]
     let grid: Vec<f64> = (0..=count).map(|k| k as f64 / count as f64).collect();
     let corners = polygon.len();
     let mut error = 0.0f64;
     let mut curves: Vec<Vec<Seg>> = Vec::new();
     // each edge's cuts: where its envelope reaches either end
-    let mut edge_cuts: Vec<Vec<f64>> = Vec::with_capacity(corners);
+    let mut edge_cuts: Vec<Vec<f64>> = Vec::new();
     for i in 0..corners {
         let (a, b) = (
             *polygon.get(i).ok_or(Refusal::SurfaceKind)?,
-            *polygon.get((i + 1) % corners).ok_or(Refusal::SurfaceKind)?,
+            *polygon.get(after(i, corners)).ok_or(Refusal::SurfaceKind)?,
         );
         let mut cuts = Vec::new();
         for end in 0..2 {
@@ -343,7 +352,7 @@ pub fn region_loops_of(
     for i in 0..corners {
         let (a, b) = (
             *polygon.get(i).ok_or(Refusal::SurfaceKind)?,
-            *polygon.get((i + 1) % corners).ok_or(Refusal::SurfaceKind)?,
+            *polygon.get(after(i, corners)).ok_or(Refusal::SurfaceKind)?,
         );
         // a motion that ends where it starts (a planet's whole turn) leaves the polygon where it
         // began: its end is its start, taken once
@@ -357,7 +366,7 @@ pub fn region_loops_of(
             // it back onto itself, its corners changed round) is that edge, taken once
             let on_start = |p: P2| {
                 (0..corners).any(|k| {
-                    let (Some(&c), Some(&d)) = (polygon.get(k), polygon.get((k + 1) % corners))
+                    let (Some(&c), Some(&d)) = (polygon.get(k), polygon.get(after(k, corners)))
                     else {
                         return false;
                     };
@@ -387,7 +396,7 @@ pub fn region_loops_of(
         breaks.extend(edge_cuts.get(v).into_iter().flatten().copied());
         breaks.extend(
             edge_cuts
-                .get((v + corners - 1) % corners)
+                .get(if v == 0 { corners - 1 } else { v - 1 })
                 .into_iter()
                 .flatten()
                 .copied(),
@@ -414,7 +423,7 @@ pub fn region_loops_of(
     for (i, cuts) in edge_cuts.iter().enumerate() {
         let (a, b) = (
             *polygon.get(i).ok_or(Refusal::SurfaceKind)?,
-            *polygon.get((i + 1) % corners).ok_or(Refusal::SurfaceKind)?,
+            *polygon.get(after(i, corners)).ok_or(Refusal::SurfaceKind)?,
         );
         let mut stops = vec![0.0];
         stops.extend(cuts.iter().copied());
@@ -526,7 +535,7 @@ pub fn regions_of(loops: &[Vec<Seg>]) -> Result<Vec<(usize, Vec<usize>)>, Refusa
     let area = |p: &[P2]| -> f64 {
         let mut a = 0.0;
         for (i, q) in p.iter().enumerate() {
-            if let Some(r) = p.get((i + 1) % p.len()) {
+            if let Some(r) = p.get(after(i, p.len())) {
                 a += cross2(*q, *r);
             }
         }
@@ -535,7 +544,7 @@ pub fn regions_of(loops: &[Vec<Seg>]) -> Result<Vec<(usize, Vec<usize>)>, Refusa
     let contains = |p: &[P2], q: P2| -> bool {
         let mut inside = false;
         for (i, a) in p.iter().enumerate() {
-            let Some(b) = p.get((i + 1) % p.len()) else {
+            let Some(b) = p.get(after(i, p.len())) else {
                 continue;
             };
             if (a[1] > q[1]) != (b[1] > q[1]) {
