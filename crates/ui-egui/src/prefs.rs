@@ -6629,6 +6629,7 @@ mod tests {
                 "browser_rows_start_closed",
                 "browser_eye_left",
                 "browser_body_features",
+                "browser_instances_list_contents",
                 "browser_indent_guides",
                 "browser_color_tabs",
             ],
