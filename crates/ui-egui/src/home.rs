@@ -1874,6 +1874,25 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
+    /// #35636: a recent STEP file is not imported at startup to draw its card, however much memory
+    /// the machine has; its card settles on the placeholder.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_recent_step_file_is_not_imported_for_its_picture() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("solidcraft-cold-import-{}-{nonce}.step", std::process::id()));
+        let key = path.to_string_lossy().into_owned();
+        let mut part = solidcraft_engine_app::session();
+        part.execute("solid.box", &serde_json::json!({"length":10,"width":20,"height":30})).unwrap();
+        part.execute("file.export", &serde_json::json!({"path":key})).unwrap();
+        let stop = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
+        let (made, picture, rebuilt) = make_watched(&key, &stop);
+        assert_eq!(made, key);
+        assert_eq!(stop.features().1, 0, "the file was imported for its picture");
+        assert!(picture.is_none() && rebuilt.is_none());
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn portable_pictures_are_sent_before_any_cold_recent_is_built() {
