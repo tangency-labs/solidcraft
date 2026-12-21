@@ -346,14 +346,65 @@ fn narrow_gaps_cover_boss_channels_and_ignore_rib_separated_grooves() {
     assert!((widths[0] - 3.0).abs() < 1e-6 && (widths[1] - 4.0).abs() < 1e-6, "{widths:?}");
     assert_eq!(r["tool_rationalization"]["required_tools_mm"], json!([6.0]), "{r}");
 
-    // An untested blend surface whose enclosing box cannot rule out a candidate gap segment is
-    // never treated as clear air: no unproven gap is reported and narrow_gaps_checked is false.
+    // An untested blend surface only leaves the gap segments its enclosing box could reach
+    // unknown (#24333). The R1 round on the cylinder's top edge lies in x 83..97, y 38..52,
+    // z 19..20, and the 4 mm groove's segment runs along y at x = 60, z = 9, so the box rules
+    // the round out and the groove is a proven narrow_gap. A box a segment can reach still
+    // leaves it unknown: solidcore-kernel's
+    // `an_unreadable_face_only_affects_rays_that_reach_its_parameter_net` covers that case.
     let mut s = crate::session();
     plate(&mut s, 120.0, 60.0, 12.0);
     run(&mut s, "solid.box", json!({"length": 122, "width": 4, "height": 7, "corner": [-1, 10, 6], "operation": "cut"}));
     run(&mut s, "solid.cylinder", json!({"diameter": 10, "height": 8, "base": [90, 45, 12], "operation": "join"}));
     run(&mut s, "solid.fillet", json!({"edges": [[93.535534, 48.535534, 20]], "radius": 1}));
     let r = run(&mut s, "inspect.machinability", json!({"body": "Plate", "tool_diameters_mm": [6, 12]}));
-    assert_eq!(found(&r, "narrow_gap"), 0, "{r}");
-    assert_eq!(r["narrow_gaps_checked"], false, "{r}");
+    assert_eq!(found(&r, "narrow_gap"), 1, "{r}");
+    let width = r["issues"].as_array().unwrap().iter().find(|i| i["kind"] == "narrow_gap").and_then(|i| i["measured_mm"].as_f64());
+    assert!(width.is_some_and(|w| (w - 4.0).abs() < 1e-6), "{r}");
+}
+
+/// The surface kinds of the faces the reply names as not judged, sorted.
+fn unjudged_kinds(r: &Value) -> Vec<String> {
+    let mut kinds: Vec<String> =
+        r["unjudged_faces"].as_array().map_or_else(Vec::new, |a| a.iter().filter_map(|f| f["surface"].as_str().map(str::to_string)).collect());
+    kinds.sort();
+    kinds
+}
+
+#[test]
+fn faces_on_a_cone_or_a_sphere_are_named_as_not_judged() {
+    // An apex-down cone: its side is not a plane or a cylinder, so it is never judged (not an
+    // undercut either, which this check does not change), and the reply must say so.
+    let mut s = crate::session();
+    run(&mut s, "solid.cone", json!({"radius": 10, "top_radius": 0, "height": 15, "base": [0, 0, 20], "axis": [0, 0, -1], "body_name": "Cone"}));
+    let r = run(&mut s, "inspect.machinability", json!({}));
+    assert_eq!(unjudged_kinds(&r), ["cone"], "{r}");
+    assert_eq!(r["summary"]["unjudged_faces"], 1, "{r}");
+    assert_eq!(r["summary"]["undercuts"], 0, "{r}");
+    assert_eq!(r["unjudged_faces"][0]["body"], "Cone", "{r}");
+    let warnings = r["warnings"].as_array().cloned().unwrap_or_default();
+    assert_eq!(warnings.len(), 1, "{r}");
+    let text = warnings[0].as_str().unwrap_or_default();
+    assert!(text.contains("1 face was not judged") && text.contains("1 cone"), "{text}");
+
+    // A sphere is one face on a surface that is not judged.
+    let mut s = crate::session();
+    run(&mut s, "solid.sphere", json!({"radius": 8, "center": [0, 0, 0], "body_name": "Ball"}));
+    let r = run(&mut s, "inspect.machinability", json!({"setups": [[0, 0, 1], [1, 0, 0]]}));
+    assert_eq!(unjudged_kinds(&r), ["sphere"], "{r}");
+    assert_eq!(r["summary"]["unjudged_faces"], 1, "{r}");
+    assert_eq!(r["warnings"].as_array().map(Vec::len), Some(1), "{r}");
+}
+
+#[test]
+fn a_prismatic_body_names_no_unjudged_faces() {
+    // Planes and cylinders are judged: a plate with a pocket, and a drilled hole, list none.
+    let mut s = crate::session();
+    plate(&mut s, 40.0, 30.0, 10.0);
+    pocket(&mut s, (10.0, 8.0), (20.0, 14.0), 4.0);
+    run(&mut s, "solid.cylinder", json!({"diameter": 4, "height": 20, "base": [5, 5, -5], "operation": "cut"}));
+    let r = run(&mut s, "inspect.machinability", json!({"setups": [[0, 0, 1], [1, 0, 0]]}));
+    assert_eq!(r["unjudged_faces"], json!([]), "{r}");
+    assert_eq!(r["warnings"], json!([]), "{r}");
+    assert_eq!(r["summary"]["unjudged_faces"], 0, "{r}");
 }
