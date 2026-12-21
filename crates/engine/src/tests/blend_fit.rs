@@ -1223,7 +1223,7 @@ fn strip_round(s: &mut Session) {
 fn a_reduced_strip_round_saved_by_0_69_0_says_it_came_out_differently() {
     let saved_volume = 7999.499696083204;
     let reduced = 0.3414_f64;
-    let saved_want = 8000.0 - 20.0 * (0.2 * 0.2 / 2.0 + 2.0 * reduced * reduced * ((PI / 8.0).tan() - PI / 8.0));
+    let saved_want = 8000.0 - 20.0 * (0.2 * 0.2 / 2.0 + 2.0 * reduced * reduced * ((PI / 8.0).det_tan() - PI / 8.0));
     assert!((saved_volume - saved_want).abs() < 1e-9, "0.69.0's body is the two reduced rounds: {saved_want}");
 
     let mut fresh = Session::default();
