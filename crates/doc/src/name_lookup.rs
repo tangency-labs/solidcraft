@@ -2368,7 +2368,7 @@ fn only_face_of_numbered_feature(st: &ModelState, name: &str, p: Vec3) -> Option
     if !name.ends_with(":face:0") || !p.is_finite() {
         return None;
     }
-    let mut made: Option<(usize, &str, Vec<usize>)> = None;
+    let mut made: Option<(usize, String, Vec<usize>)> = None;
     for (bi, b) in st.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh()) {
         let names = naming::names(b);
         for (face, own) in names.faces.iter().enumerate() {
@@ -2379,7 +2379,7 @@ fn only_face_of_numbered_feature(st: &ModelState, name: &str, p: Vec3) -> Option
                 continue;
             }
             match &mut made {
-                None => made = Some((bi, strip_piece(own), vec![face])),
+                None => made = Some((bi, strip_piece(own).to_owned(), vec![face])),
                 Some((on, wall, faces)) if *on == bi && *wall == strip_piece(own) => faces.push(face),
                 Some(_) => return None,
             }
@@ -2387,7 +2387,8 @@ fn only_face_of_numbered_feature(st: &ModelState, name: &str, p: Vec3) -> Option
     }
     let (bi, _, faces) = made?;
     let b = st.bodies.get(bi)?;
-    // A pick on the seam between two pieces lies on both: the first is the wall.
+    // A pick on the seam between two pieces lies on both: the first in face order is taken (any
+    // piece gives the same tangent plane there).
     let (face, point) = faces.into_iter().find_map(|face| on_face(b, face, p))?;
     Some(FaceHit { body: bi, face, point, verified: naming::names(b).verified(face), on_point: true })
 }
