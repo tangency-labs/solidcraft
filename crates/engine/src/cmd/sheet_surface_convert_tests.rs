@@ -1323,3 +1323,63 @@ fn a_drilled_square_bar_recognizes_the_drilled_face_and_keeps_its_holes() {
     let cutouts = fp["cutouts"].as_array().map_or(0, Vec::len);
     assert_eq!(cutouts, 6, "perforated plate: expected 6 cutouts, got {fp}");
 }
+
+/// `sheet-recognize-drilled-bar-before-35292.sc` is the drilled 160 x 20 x 20 square bar above,
+/// saved with its model by a build of `main` from just before #35292: `sheet.recognize` ranked
+/// start faces by net area, picked an un-drilled side face, and dropped both through-holes
+/// (64000 mm³, 0 cutouts). Now it ranks by outer outline area and hole count, picks the drilled
+/// face, and keeps both holes (`64000 - 2 * pi * 3.3^2 * 20 ≈ 62631.5 mm³`, 2 cutouts). A window
+/// shows the saved model at once and rebuilds it beside the window; even with every feature's
+/// kernel result numbers set to this build's, the `"recognize-start-face-outer-area-35292"` salt
+/// rebuilds `SheetRecognize` once, keeps the saved bar and says it came out differently, and Undo
+/// shows the rebuilt bar with both holes back.
+#[test]
+fn a_drilled_square_bar_saved_before_outer_area_ranking_says_it_came_out_differently() {
+    use std::f64::consts::PI;
+    use std::io::{Read as _, Write as _};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("drilled-bar.sc");
+    std::fs::write(&path, include_bytes!("../tests/fixtures/sheet-recognize-drilled-bar-before-35292.sc")).unwrap();
+    // The same file with each feature's result tag at this build's numbers, so only the
+    // `"recognize-start-face-outer-area-35292"` salt triggers the rebuild.
+    let retagged = dir.path().join("retagged.sc");
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+    let mut out = zip::ZipWriter::new(std::fs::File::create(&retagged).unwrap());
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).unwrap();
+        let name = entry.name().unwrap().to_string();
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).unwrap();
+        if name == "cache/model.json" {
+            let mut cache: Value = serde_json::from_slice(&data).unwrap();
+            for feature in cache["model"]["features"].as_array_mut().unwrap() {
+                for (family, number) in feature["results"].as_object_mut().unwrap() {
+                    let family = solidcraft_kernel::result_versions::Family::named(family).unwrap();
+                    *number = json!(solidcraft_kernel::result_versions::version(family));
+                }
+            }
+            data = serde_json::to_vec(&cache).unwrap();
+        }
+        out.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        out.write_all(&data).unwrap();
+    }
+    out.finish().unwrap();
+
+    let saved_vol = 160.0 * 20.0 * 20.0;
+    let rebuilt_vol = saved_vol - 2.0 * PI * 3.3 * 3.3 * 20.0;
+    let cutouts_of = |s: &mut Session| run(s, "sheet.flat_pattern", json!({"body": "Body1"}))["cutouts"].as_array().map_or(0, Vec::len);
+    for file in [path, retagged] {
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": file.to_string_lossy()}));
+        assert_eq!(s.model.recomputed, 0, "{file:?} shown as saved at once");
+        assert!((body_volume(&s, "Body1") - saved_vol).abs() < 0.1, "{file:?} shown as saved: {}", body_volume(&s, "Body1"));
+        assert_eq!(cutouts_of(&mut s), 0, "{file:?} saved bar has 0 cutouts");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("Body1 came out differently") && said.contains("Undo shows the rebuilt one"), "{file:?}: {said:?}");
+        assert!((body_volume(&s, "Body1") - saved_vol).abs() < 0.1, "{file:?} kept as saved: {}", body_volume(&s, "Body1"));
+        run(&mut s, "edit.undo", json!({}));
+        assert!((body_volume(&s, "Body1") - rebuilt_vol).abs() < 0.1, "{file:?} rebuilt bar volume: {}", body_volume(&s, "Body1"));
+        assert_eq!(cutouts_of(&mut s), 2, "{file:?} rebuilt bar recovers both through-holes");
+    }
+}
