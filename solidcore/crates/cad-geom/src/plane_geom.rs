@@ -290,7 +290,9 @@ pub fn same_cut(a: (Vec3, Vec3), b: (Vec3, Vec3)) -> bool {
 /// The point of a shape given as points (its corners, or samples along it) farthest from a plane
 /// that runs on for ever (through `point`, facing the unit `normal`), on either side. Returns the
 /// distance, the point on the plane and the point on the shape. `None` for no points or one that
-/// isn't finite.
+/// isn't finite, or a distance past the largest double. A point whose coordinates differ from
+/// the plane's point by more than the largest double still gives its distance where that is a
+/// double ([`height_above`]).
 pub fn farthest_from_plane(
     point: Vec3,
     normal: Vec3,
@@ -298,7 +300,7 @@ pub fn farthest_from_plane(
 ) -> Option<(f64, Vec3, Vec3)> {
     let mut farthest: Option<(f64, Vec3)> = None;
     for v in points {
-        let h = (v - point).dot(normal);
+        let h = height_above(point, normal, v);
         if !h.is_finite() {
             return None;
         }
@@ -307,6 +309,22 @@ pub fn farthest_from_plane(
         }
     }
     farthest.map(|(h, v)| (h.abs(), v - normal * h, v))
+}
+
+/// The height of `v` above the plane through `point` facing the unit `normal`, `(v - point) .
+/// normal`, worked on quarters: each `v / 4 - point / 4` is at most half the largest double `M`
+/// for any two finite points (where `v - point` can pass `M`), and with a unit normal
+/// (`|n_x| + |n_y| + |n_z| <= sqrt 3`) every partial sum of the products is at most
+/// `sqrt 3 / 2 M < M`, so nothing overflows before the last product by 4. Quartering and the
+/// product by 4 are exact, so the height is the plain one's bit for bit wherever that is finite
+/// and nothing in it is subnormal. Not finite only for a height past `M`, or a point that is not
+/// finite.
+fn height_above(point: Vec3, normal: Vec3, v: Vec3) -> f64 {
+    let quarter = |a: f64, b: f64| a * 0.25 - b * 0.25;
+    let h = quarter(v.x, point.x) * normal.x
+        + quarter(v.y, point.y) * normal.y
+        + quarter(v.z, point.z) * normal.z;
+    h * 4.0
 }
 
 /// [`farthest_from_plane`] of a surface inside the box `min`..`max` that reaches from level `low`
@@ -741,6 +759,30 @@ mod gap_to_plane_tests {
         assert!(farthest_from_plane(Vec3::ZERO, Vec3::Z, []).is_none());
         assert!(
             farthest_from_plane(Vec3::ZERO, Vec3::Z, [Vec3::new(0.0, 0.0, f64::NAN)]).is_none()
+        );
+        // coordinates the largest double apart along x, 1 apart along the normal y: 1 off
+        let wide = farthest_from_plane(
+            Vec3::new(-f64::MAX, 0.0, 0.0),
+            Vec3::Y,
+            [Vec3::new(f64::MAX, 1.0, 0.0)],
+        );
+        assert_eq!(wide.map(|(d, _, _)| d), Some(1.0));
+        // the largest double apart on every axis, the normal (1, 1, -1.2) made unit: the first
+        // two products alone pass the largest double, the third brings the height back under it
+        // (2 M (2 - 1.2) / sqrt(3.44) = 0.8627 M)
+        let m = f64::MAX;
+        let n = Vec3::new(1.0, 1.0, -1.2).normalized().expect("a direction");
+        let (d, _, _) = farthest_from_plane(Vec3::new(-m, -m, -m), n, [Vec3::new(m, m, m)])
+            .expect("a height under the largest double");
+        assert!((d / m - 1.6 / 3.44f64.sqrt()).abs() < 1e-12, "{}", d / m);
+        // a height past the largest double
+        assert!(
+            farthest_from_plane(
+                Vec3::new(-f64::MAX, 0.0, 0.0),
+                Vec3::X,
+                [Vec3::new(f64::MAX, 0.0, 0.0)]
+            )
+            .is_none()
         );
         // A ball of radius 5 about (0, 0, -20), and one farther off than the search's step.
         for (centre, want) in [
