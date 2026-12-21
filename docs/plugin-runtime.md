@@ -406,3 +406,5 @@ edit the design, write files, change panel visibility, or schedule further timer
 Each timer has at most one pending call. Repeats skip missed intervals rather than catching
 up, and one-shots are consumed when dispatched, even if their output becomes stale.
 No timer or callback is saved in the design or undo history.
+An entry used only as a timer target should set `"host_ui": false`, so it gets no menu or ribbon
+button of its own; it stays callable by its timers.
