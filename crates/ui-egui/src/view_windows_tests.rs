@@ -489,3 +489,25 @@ fn a_view_window_draws_its_own_search_box_and_leaves_the_main_windows_in_place()
     }
     assert!(BOX_SHAPES.with(|b| b.borrow().last().copied()).unwrap_or(0) > 0, "the revealed ribbon draws the view window's own box");
 }
+
+/// A view window hands its own rings over as the main window does (#31696 review): a face asked
+/// for while it was drawn (a refused-faces list's row in its dialog, Repair Part's face) is
+/// ringed in it after its next logic, the main window's rings untouched, and the ring goes once a
+/// drawing asks for nothing.
+#[test]
+fn a_view_window_rings_the_faces_its_own_drawing_asked_for() {
+    let (mut h, _children) = windows(1);
+    let ask = ("Body1".to_string(), 3, true);
+    {
+        let child = crate::view_windows::host_viewport_mut(&mut h.app, 0).expect("the view window");
+        child.refused_ring_next.push(ask.clone());
+        child.refused_ring_drawn = true;
+    }
+    frame(&mut h, Vec::new());
+    let child = crate::view_windows::host_viewport_mut(&mut h.app, 0).expect("the view window");
+    assert_eq!(child.refused_ring, vec![ask], "the view window rings what its drawing asked for");
+    assert!(h.app.viewport.refused_ring.is_empty(), "the main window's rings are its own");
+    frame(&mut h, Vec::new());
+    let child = crate::view_windows::host_viewport_mut(&mut h.app, 0).expect("the view window");
+    assert!(child.refused_ring.is_empty(), "its last drawing asked for nothing");
+}
