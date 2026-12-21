@@ -971,7 +971,7 @@ pub fn rows(
             let mut fields = vec![
                 Field::control(
                     "direction",
-                    Control::Icons { leading: None, label: "Direction", labels: &OFFSET_MODES, icons: &OFFSET_MODE_ICONS, selected: mode },
+                    Control::Icons { leading: None, label: "Direction", labels: &OFFSET_MODES, icons: &OFFSET_MODE_ICONS, selected: mode, off: None },
                 ),
                 Field::expr("distance", "Distance", distance, ""),
             ];
@@ -1181,7 +1181,14 @@ pub fn rows(
             if *chamfer {
                 fields.push(Field::control(
                     "chamfer_type",
-                    Control::Icons { leading: None, label: "Chamfer Type", selected: ctype, labels: &CHAMFER_TYPES, icons: &CHAMFER_TYPE_ICONS },
+                    Control::Icons {
+                        leading: None,
+                        label: "Chamfer Type",
+                        selected: ctype,
+                        labels: &CHAMFER_TYPES,
+                        icons: &CHAMFER_TYPE_ICONS,
+                        off: None,
+                    },
                 ));
             }
             fields.push(Field::expr(if *chamfer { "first_distance" } else { "radius" }, size_label(*chamfer, mode), size, ""));

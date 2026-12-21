@@ -6514,7 +6514,7 @@
   "settings.msaa_unsupported": "Von diesem Grafikgerät nicht unterstützt",
   "settings.names_from_file": "Tabs und oberste Browserzeile nach der Datei des Designs benennen",
   "settings.reference_geometry_through_bodies": "Referenzgeometrie durch Körper hindurch anzeigen",
-  "settings.reference_geometry_through_bodies_help": "Konturen inaktiver Skizzen und Bezugsebenen über schattierten Körpern zeichnen",
+  "settings.reference_geometry_through_bodies_help": "Bezugsebenen, -achsen und -punkte über schattierten Körpern zeichnen (eingeblendete Skizzen werden immer darüber gezeichnet)",
   "settings.reset_intro": "Diese Einstellungen funktionieren auf diesem Computer nicht und würden den Start von SolidCraft verhindern. Sie wurden daher geändert:",
   "settings.reset_title": "Einstellungen wurden geändert",
   "settings.snap_points": "Beim Auswählen eines Punkts an Mittel- und Endpunkten fangen",

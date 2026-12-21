@@ -612,7 +612,7 @@
   "settings.msaa_unsupported": "इस ग्राफ़िक्स डिवाइस द्वारा समर्थित नहीं",
   "settings.names_from_file": "टैब और ब्राउज़र की शीर्ष पंक्ति का नाम डिज़ाइन की फ़ाइल के नाम पर रखें",
   "settings.reference_geometry_through_bodies": "बॉडी के आर-पार संदर्भ ज्यामिति दिखाएँ",
-  "settings.reference_geometry_through_bodies_help": "छायित बॉडी के ऊपर निष्क्रिय स्केच रूपरेखा और डेटम प्लेन बनाएँ",
+  "settings.reference_geometry_through_bodies_help": "छायित बॉडी के ऊपर डेटम प्लेन, अक्ष और बिंदु बनाएँ (दिखाए गए स्केच हमेशा ऊपर बनते हैं)",
   "settings.reset_intro": "ये सेटिंग इस कंप्यूटर पर काम नहीं करतीं और SolidCraft को प्रारंभ होने से रोकतीं, इसलिए इन्हें बदला गया:",
   "settings.reset_title": "सेटिंग बदली गईं",
   "settings.snap_points": "बिंदु चुनते समय केंद्र, मध्य और अंत बिंदुओं पर स्नैप करें",
