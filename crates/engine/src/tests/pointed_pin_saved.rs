@@ -1,0 +1,44 @@
+use super::*;
+use solidcraft_derive::json;
+
+/// The feature `name`'s error, if it failed.
+fn error_of(s: &Session, name: &str) -> Option<String> {
+    let id = s.doc.find_feature(name)?.id;
+    s.model.results.iter().find(|r| r.id == id).and_then(|r| r.error.clone())
+}
+
+/// `delete-face-pin-top-under-overhang-0.69.0.sc`, saved by SolidCraft 0.69.0 (`solidcraft-cli
+/// run --save`): the bracket of `a_chamfered_pins_top_under_an_overhang_keeps_the_plain_refusal`
+/// made from sketches. A 40 x 30 x 5 plate, a pin of radius 5 from z = 5 to 15 at (20, 15), its top
+/// edge chamfered 1, a 5 x 30 wall at x 0..5 from z = 5 to 20 and a 2 thick roof over the whole
+/// plate from z = 18 to 20, then a Delete Face on the pin's top. Before it the bracket is the
+/// plate, the pin less its chamfer's ring (250π less the cylinder of radius 5 over 1 minus the
+/// frustum from 5 to 4 over 1, (25 - 61/3)π), the wall and the roof less their 5 x 30 x 2 overlap:
+/// 10350 + 736π/3. 0.69.0 ran the chamfer's 45° cone on to its apex 4 over the pin's top, into the
+/// roof at z = 18, and saved that body with the tip's whole cone π · 4² · 4 / 3 added:
+/// 10350 + 800π/3. Opened, that is shown at once. The rebuild beside the window refuses the tip
+/// that runs into the roof, says the bracket came out differently and keeps the saved one
+/// (`Bracket Saved Model`) with the refusal on `Delete`; Undo shows the rebuild, the bracket
+/// with its chamfered pin.
+#[test]
+fn a_pointed_pin_under_an_overhang_saved_by_0_69_0_is_kept_and_its_refusal_said_when_opened() {
+    use std::f64::consts::PI;
+    let saved = 10350.0 + 800.0 * PI / 3.0;
+    let rebuilt = 10350.0 + 736.0 * PI / 3.0;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/delete-face-pin-top-under-overhang-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert_eq!(s.model.recomputed, 0, "shown as saved at once");
+    assert!(s.rechecking());
+    assert_eq!(error_of(&s, "Delete"), None, "0.69.0 built it");
+    assert!(rel(volume(&mut s), saved) < 1e-6, "shown as 0.69.0 saved it: {}", volume(&mut s));
+    let overlap = |s: &Session| error_of(s, "Delete").is_some_and(|e| e.contains("the chamfer's cone would run on into other material of the part"));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Bracket came out differently"), "{said}");
+    assert!(s.doc.find_feature("Bracket Saved Model").is_some(), "{said}");
+    assert!(overlap(&s), "the rebuild's refusal is reported: {:?}", error_of(&s, "Delete"));
+    assert!(rel(volume(&mut s), saved) < 1e-6, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(overlap(&s), "{:?}", error_of(&s, "Delete"));
+    assert!(rel(volume(&mut s), rebuilt) < 1e-6, "the rebuild keeps the chamfered pin: {} vs {rebuilt}", volume(&mut s));
+}

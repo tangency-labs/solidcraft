@@ -1383,6 +1383,7 @@ mod nudge_slivers;
 mod openusd;
 mod path_scope;
 mod pleat_join;
+mod pointed_pin_saved;
 mod primitive_points;
 mod rim_cut;
 mod robustness;
