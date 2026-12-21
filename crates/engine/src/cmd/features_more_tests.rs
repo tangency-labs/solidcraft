@@ -9828,3 +9828,34 @@ fn a_rib_reads_its_chain_however_its_curves_were_drawn_and_listed() {
         assert!((v - 1760.).abs() < 1e-3, "{curves:?}: {v}");
     }
 }
+
+/// #33607: `shell-half-sphere-0.67.1.sc` was saved by pre-fix 0.67.1 from `shell/1972` (a 10 mm
+/// sphere split at z = 0, one half shelled 2 mm open on its flat face: total volume
+/// `2/3 * pi * (10^3 - 8^3) + 2/3 * pi * 10^3`). That shell goes through `intersect_two_planes`
+/// on antiparallel separated planes; the pending result versions force a rebuild on open, and the
+/// rebuilt bodies stay valid with the exact analytic volume and unchanged against the saved model.
+#[test]
+fn a_shelled_half_sphere_saved_by_0_67_1_rebuilds_cleanly() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-half-sphere-0.67.1.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let want_hollow = 2.0 / 3.0 * std::f64::consts::PI * (1000.0 - 512.0);
+    let want_solid = 2.0 / 3.0 * std::f64::consts::PI * 1000.0;
+    let want_total = want_hollow + want_solid;
+    assert!((volume(&mut opened) - want_total).abs() < 1e-6 * want_total, "saved volume: {}", volume(&mut opened));
+    let said = opened.settle_recheck(true);
+    assert!(said.is_empty(), "rebuilt half-sphere shell should match saved result unchanged, got: {said:?}");
+    let st = opened.model.state();
+    assert_eq!(st.bodies.len(), 2, "expected 2 hemispheres");
+    let mut vols: Vec<f64> = st
+        .bodies
+        .iter()
+        .map(|b| {
+            assert!(b.body.validity().is_empty(), "{}: {:?}", b.name, b.body.validity());
+            solidcraft_kernel::measure(&b.body).unwrap().volume
+        })
+        .collect();
+    vols.sort_by(f64::total_cmp);
+    assert!((vols[0] - want_hollow).abs() < 1e-6 * want_hollow, "hollow: {} vs {want_hollow}", vols[0]);
+    assert!((vols[1] - want_solid).abs() < 1e-6 * want_solid, "solid: {} vs {want_solid}", vols[1]);
+}

@@ -209,10 +209,13 @@ crate::dialog_descriptor::dialog_descriptors! {
                 face_normal: bool,
             },
             /// `holes`: an index into [`UNTRIM_HOLES`].
+            /// `full`: the feature's full outer boundary (`outer: "full"`), kept through an edit
+            /// while `outer` stays on; the dialog has no control for it.
             Untrim {
                 holes: usize,
                 outer: bool,
                 in_place: bool,
+                full: bool,
             },
             /// `direction`: the stored sweep direction of the sketch's curves, one no pick stands
             /// for (Edit Feature); `keep_direction`: it is used while no direction is picked
@@ -650,7 +653,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
             Surf::Ruled { distance: crate::dialogs::length_default(&app.session, "10"), mode: 0, angle: "5 deg".into(), flip: false, round: false }
         }
         "surface.trim" => Surf::Trim { extend: false, stitch: false, direction: None, face_normal: false },
-        "surface.untrim" => Surf::Untrim { holes: 0, outer: false, in_place: false },
+        "surface.untrim" => Surf::Untrim { holes: 0, outer: false, in_place: false, full: false },
         "solid.split_face" => Surf::SplitFace { direction: None, keep_direction: false },
         _ => Surf::simple_start(id)?.0,
     };
@@ -845,7 +848,7 @@ pub(crate) fn rows(
                 }
             }
         }
-        Surf::Untrim { holes, outer, in_place } => {
+        Surf::Untrim { holes, outer, in_place, .. } => {
             enter |= render(host, [Field::choice("ut_holes", "Holes", holes, &UNTRIM_HOLES)]);
             render(
                 host,
@@ -889,16 +892,18 @@ pub(crate) fn rows(
             render(host, [Field::choice("bo_op", "Operation", &mut op, &BOUNDARY_OPS)]);
             *join = op == 1;
         }
-        Surf::Trim { extend, stitch, .. } => {
-            render(
-                host,
-                [Field::section(
-                    "trim_options",
-                    "Options",
-                    true,
-                    vec![Field::toggle("extend", "Extend to meet", extend), Field::toggle("stitch", "Stitch the kept pieces", stitch)],
-                )],
-            );
+        Surf::Trim { extend, stitch, face_normal, .. } => {
+            let mut options = vec![Field::toggle("extend", "Extend to meet", extend), Field::toggle("stitch", "Stitch the kept pieces", stitch)];
+            // Only sketch curves are projected; the row shows while some are picked as the
+            // tool, or while a saved trim already projects along the normal (Edit Feature).
+            let curves_picked = inputs.get(1).is_some_and(|t| t.items.iter().any(|x| matches!(x, Sel::SketchCurve { .. })));
+            if curves_picked || *face_normal {
+                options.push(
+                    Field::toggle("face_normal", "ui.trim_face_normal", face_normal)
+                        .with_help(solidcraft_ui_text::tr_by_id("ui.trim_face_normal_tip")),
+                );
+            }
+            render(host, [Field::section("trim_options", "Options", true, options)]);
         }
         Surf::Sweep(opts) => enter |= crate::dialogs_sweep::rows(host, opts, "ss"),
         Surf::OffsetCurve(o) => enter |= crate::dialogs_offset_curve::rows(host, o),
@@ -1808,7 +1813,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             }
             ("surface.trim", Value::Object(p))
         }
-        Surf::Untrim { holes, outer, in_place } => {
+        Surf::Untrim { holes, outer, in_place, full } => {
             need(0, "the face to untrim")?;
             let (body, point) = items(inputs, 0)
                 .first()
@@ -1827,7 +1832,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                 _ => p["holes"] = json!([]),
             }
             if *outer {
-                p["outer"] = json!(true);
+                p["outer"] = if *full { json!("full") } else { json!(true) };
             }
             if *in_place {
                 p["in_place"] = json!(true);
@@ -2451,14 +2456,14 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                 ],
             )
         }
-        FeatureKind::SurfaceUntrim { face, holes, outer, in_place, .. } => {
+        FeatureKind::SurfaceUntrim { face, holes, outer, full, in_place, .. } => {
             let (index, picked) = match holes {
                 None => (0, Vec::new()),
                 Some(points) if points.is_empty() => (2, Vec::new()),
                 Some(points) => (1, points.iter().filter_map(edge).collect()),
             };
             (
-                Surf::Untrim { holes: index, outer: *outer, in_place: *in_place },
+                Surf::Untrim { holes: index, outer: *outer, in_place: *in_place, full: *full },
                 vec![crate::dialogs::saved_face_sel(s, Some(face.body.as_ref()), face.point.0).into_iter().collect(), picked],
             )
         }
