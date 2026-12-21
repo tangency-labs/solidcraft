@@ -2787,6 +2787,87 @@ fn a_face_worked_out_on_its_own_names_the_touch_its_loops_are_left_at() {
     }
 }
 
+/// Heavy faces (many edges / curved edges) carry higher scheduling weight than simple four-line
+/// faces, and `work_out_in_order` matches serial bit-for-bit across worker counts whether or not
+/// shared edges raise tolerances.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn work_out_in_order_prioritises_heavy_faces_and_matches_serial_across_worker_counts() {
+    const G: usize = 6;
+    let build = |raise_tol: bool| -> Assembly<'static> {
+        let mut asm = Assembly::new(1e-6, None);
+        let mut verts = [[0u32; G + 1]; G + 1];
+        for (i, row) in verts.iter_mut().enumerate() {
+            for (j, slot) in row.iter_mut().enumerate() {
+                *slot = asm.add_vertex([i as f64, j as f64, 0.0]).unwrap();
+            }
+        }
+        let mut h_edges = [[0u32; G]; G + 1];
+        for j in 0..=G {
+            for i in 0..G {
+                let line = BCurve::Line { start: [i as f64, j as f64, 0.0], end: [(i + 1) as f64, j as f64, 0.0] };
+                let (e, _) = asm.add_edge((j * 100 + i) as u64, line, [0.0, 1.0], [verts[i][j], verts[i + 1][j]]).unwrap();
+                h_edges[j][i] = e;
+            }
+        }
+        let mut v_edges = [[0u32; G + 1]; G];
+        for i in 0..=G {
+            for j in 0..G {
+                let line = BCurve::Line { start: [i as f64, j as f64, 0.0], end: [i as f64, (j + 1) as f64, 0.0] };
+                let (e, _) = asm.add_edge((1000 + i * 100 + j) as u64, line, [0.0, 1.0], [verts[i][j], verts[i][j + 1]]).unwrap();
+                v_edges[j][i] = e;
+            }
+        }
+        for j in 0..G {
+            for i in 0..G {
+                let dz = if raise_tol { 2e-5 * ((i + j) % 3) as f64 } else { 0.0 };
+                let plane = BSurface::Plane { origin: [0.0, 0.0, dz], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] };
+                let mut bounds =
+                    vec![Bound::Edges(vec![(h_edges[j][i], true), (v_edges[j][i + 1], true), (h_edges[j + 1][i], false), (v_edges[j][i], false)])];
+                // Make the last two faces carry many circular inner holes so their work weight
+                // dominates and they sit at the end of a dependency chain.
+                if j == G - 1 && i >= G - 2 {
+                    for h in 0..18 {
+                        let cx = i as f64 + 0.1 + 0.15 * (h % 6) as f64;
+                        let cy = j as f64 + 0.2 + 0.25 * (h / 6) as f64;
+                        let r = 0.03;
+                        let hv = asm.add_vertex([cx + r, cy, dz]).unwrap();
+                        let circle =
+                            BCurve::Circle { frame: Frame { origin: [cx, cy, dz], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: r };
+                        let (he, _) = asm.add_edge((5000 + i * 30 + h) as u64, circle, [0.0, std::f64::consts::TAU], [hv, hv]).unwrap();
+                        bounds.push(Bound::Edges(vec![(he, false)]));
+                    }
+                }
+                asm.add_face((j * G + i) as u64, plane, bounds, Some(0), true).unwrap();
+            }
+        }
+        asm
+    };
+    for raise_tol in [false, true] {
+        let base = build(raise_tol);
+        let light_w = base.face_work_weight(0);
+        let heavy_w = base.face_work_weight(G * G - 1);
+        assert!(heavy_w > light_w, "heavy face ({heavy_w}) should outweigh light face ({light_w})");
+        let mut serial = base.clone();
+        let serial_out: Vec<_> = (0..serial.faces.len()).map(|fi| serial.face_pcurves_with_patch_retry(fi)).collect();
+        let after = base.faces_after();
+        for workers in [1usize, 2, 4, 8] {
+            let mut par = base.clone();
+            let mut specs: Vec<WorkedOut> = (0..par.faces.len()).map(|_| None).collect();
+            par.work_out_in_order(&(0..par.faces.len()).collect::<Vec<_>>(), &after, &mut specs, workers);
+            let par_out = par.take_in_order(&after, specs, workers);
+            assert_eq!(par_out, serial_out, "raise_tol={raise_tol} workers={workers}");
+            assert_eq!(par.raised_edges, serial.raised_edges, "raise_tol={raise_tol} workers={workers}");
+            for (a, b) in par.edges.iter().zip(&serial.edges) {
+                assert_eq!((a.tolerance.to_bits(), a.pcurve_tolerance.to_bits()), (b.tolerance.to_bits(), b.pcurve_tolerance.to_bits()));
+            }
+            for (a, b) in par.vertices.iter().zip(&serial.vertices) {
+                assert_eq!(a.tolerance.to_bits(), b.tolerance.to_bits());
+            }
+        }
+    }
+}
+
 #[test]
 fn among_workers_keeps_step_workers_out_of_kernel_beside_pool() {
     let k = solidcore::Kernel::default();

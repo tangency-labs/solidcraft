@@ -3170,6 +3170,7 @@ impl<'t> Assembly<'t> {
                     Some(BCurve::Circle { .. } | BCurve::Ellipse { .. }) => 16,
                     Some(BCurve::Spline { knots, .. } | BCurve::RationalSpline { knots, .. }) => 24u64.saturating_add(knots.len() as u64),
                     Some(BCurve::Polyline { points }) => 4u64.saturating_add(points.len() as u64),
+                    Some(BCurve::SurfaceIntersection { .. }) => 32,
                     None => 1,
                 };
                 edge_weight = edge_weight.saturating_add(w);
@@ -3211,6 +3212,7 @@ impl<'t> Assembly<'t> {
 
         /// A waiting face currently being worked out ahead of time by an idle thread.
         struct AheadFlight {
+            plane: bool,
             edges: Vec<u32>,
             verts: Vec<u32>,
             invalidated: bool,
@@ -3238,14 +3240,15 @@ impl<'t> Assembly<'t> {
             after: &[Vec<usize>],
             weights: &[u64],
             cp: &[u64],
-            changed_edges: &[u32],
+            changed_edges: &[(u32, bool)],
             changed_verts: &[u32],
             allow_promote: bool,
         ) {
             if !changed_edges.is_empty() || !changed_verts.is_empty() {
                 for flight in q.in_flight_ahead.values_mut() {
                     if !flight.invalidated
-                        && (changed_edges.iter().any(|e| flight.edges.contains(e)) || changed_verts.iter().any(|v| flight.verts.contains(v)))
+                        && (changed_edges.iter().any(|&(e, hard)| (hard || !flight.plane) && flight.edges.contains(&e))
+                            || changed_verts.iter().any(|v| flight.verts.contains(v)))
                     {
                         flight.invalidated = true;
                     }
@@ -3282,23 +3285,14 @@ impl<'t> Assembly<'t> {
             cp: &'q [u64],
             queue: &'q Mutex<Queue>,
             changed: &'q Condvar,
-            changed_edges: Vec<u32>,
+            changed_edges: Vec<(u32, bool)>,
             changed_verts: Vec<u32>,
             finished: bool,
         }
         impl Drop for Working<'_> {
             fn drop(&mut self) {
                 let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-                finish_face(
-                    &mut q,
-                    self.fi,
-                    self.after,
-                    self.weights,
-                    self.cp,
-                    &self.changed_edges,
-                    &self.changed_verts,
-                    self.finished,
-                );
+                finish_face(&mut q, self.fi, self.after, self.weights, self.cp, &self.changed_edges, &self.changed_verts, self.finished);
                 drop(q);
                 self.changed.notify_all();
             }
@@ -3362,26 +3356,17 @@ impl<'t> Assembly<'t> {
                 *n += 1;
             }
         }
-        let ready = faces
-            .iter()
-            .filter(|fi| waits.get(fi) == Some(&0))
-            .map(|&fi| (cp.get(fi).copied().unwrap_or(0), Reverse(fi)))
-            .collect();
-        let ahead_of_time = faces
-            .iter()
-            .filter(|fi| waits.get(fi) != Some(&0))
-            .map(|&fi| (weights.get(fi).copied().unwrap_or(0), Reverse(fi)))
-            .collect();
+        let ready = faces.iter().filter(|fi| waits.get(fi) == Some(&0)).map(|&fi| (cp.get(fi).copied().unwrap_or(0), Reverse(fi))).collect();
+        let ahead_of_time =
+            faces.iter().filter(|fi| waits.get(fi) != Some(&0)).map(|&fi| (weights.get(fi).copied().unwrap_or(0), Reverse(fi))).collect();
         let known = faces.iter().filter_map(|&fi| Some((fi, specs.get_mut(fi)?.take()?))).collect();
         let mut ahead = self.clone();
         for spec in specs.iter().flatten().flatten() {
             ahead.take_updates(spec);
         }
         let ahead = RwLock::new(ahead);
-        let (queue, changed) = (
-            Mutex::new(Queue { known, ready, ahead_of_time, in_flight_ahead: HashMap::new(), waits, left: faces.len() }),
-            Condvar::new(),
-        );
+        let (queue, changed) =
+            (Mutex::new(Queue { known, ready, ahead_of_time, in_flight_ahead: HashMap::new(), waits, left: faces.len() }), Condvar::new());
         let token = solidcore_ops::cancel::current();
         let (weights_ref, cp_ref) = (&weights[..], &cp[..]);
         let run_worker = || -> Vec<(usize, Option<SpeculativeFacePcurves>)> {
@@ -3404,8 +3389,9 @@ impl<'t> Assembly<'t> {
                         if q.known.contains_key(&fi) || q.in_flight_ahead.contains_key(&fi) {
                             continue;
                         }
+                        let plane = self.faces.get(fi).is_some_and(|f| matches!(f.surface, BSurface::Plane { .. } | BSurface::PlaneThrough { .. }));
                         let (edges, verts) = self.face_edge_vertex_ids(fi);
-                        q.in_flight_ahead.insert(fi, AheadFlight { edges, verts, invalidated: false, promoted: false });
+                        q.in_flight_ahead.insert(fi, AheadFlight { plane, edges, verts, invalidated: false, promoted: false });
                         let mut guard = AheadGuard { fi, after, weights: weights_ref, cp: cp_ref, queue: &queue, changed: &changed, active: true };
                         drop(q);
                         let one = ahead.read().unwrap_or_else(PoisonError::into_inner).one_face(fi);
@@ -3416,7 +3402,9 @@ impl<'t> Assembly<'t> {
                         if flight.as_ref().is_some_and(|f| f.promoted) {
                             break (fi, Some(spec));
                         }
-                        if let Some(spec) = spec {
+                        if let Some(spec) = spec
+                            && q.waits.get(&fi).is_some_and(|&n| n > 0)
+                        {
                             q.known.entry(fi).or_insert(Some(spec));
                         }
                     };
@@ -3444,9 +3432,17 @@ impl<'t> Assembly<'t> {
                     if let Some(spec) = &spec
                         && !(spec.edge_updates.is_empty() && spec.vertex_updates.is_empty())
                     {
-                        working.changed_edges.extend(spec.edge_updates.iter().map(|&(e, _, _, _)| e));
-                        working.changed_verts.extend(spec.vertex_updates.iter().map(|&(v, _)| v));
-                        ahead.write().unwrap_or_else(PoisonError::into_inner).take_updates(spec);
+                        let mut body = ahead.write().unwrap_or_else(PoisonError::into_inner);
+                        for &(e, tol, _pc_tol, raised) in &spec.edge_updates {
+                            let hard = body.edges.get(e as usize).is_none_or(|ed| tol > ed.tolerance) || body.raised_edges.contains(&e) != raised;
+                            working.changed_edges.push((e, hard));
+                        }
+                        for &(v, tol) in &spec.vertex_updates {
+                            if body.vertices.get(v as usize).is_none_or(|vx| tol > vx.tolerance) {
+                                working.changed_verts.push(v);
+                            }
+                        }
+                        body.take_updates(spec);
                     }
                     working.finished = true;
                     made.push((fi, spec));
