@@ -3089,6 +3089,12 @@ enum TextureState {
 const TEXTURES_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
 const TEXTURES_AFTER_FRAMES: u64 = 10;
 
+/// Off: with FXC (D3D12) the textured pipelines are never compiled, and long faces (weld beads)
+/// are drawn plain for the whole session. Any compile beside the window still competes with its
+/// frames on slow processors; the beads' look moves to a shared appearance texture that needs no
+/// separate pipelines instead.
+const FXC_TEXTURES_BESIDE_THE_VIEW: bool = false;
+
 impl TextureJob {
     /// The compile is done or never started: nothing to wait for as the app closes.
     fn wait(self, limit: std::time::Duration) -> bool {
@@ -3107,6 +3113,10 @@ impl TextureJob {
 /// left the window presenting no frame for longer than 8 s (#35995's Windows startup check).
 fn start_textures(a: &mut App, ctx: &egui::Context, rs: &eframe::egui_wgpu::RenderState) {
     if !SolveApp::view_lacks_strip_textures(rs) {
+        return;
+    }
+    if !FXC_TEXTURES_BESIDE_THE_VIEW {
+        log::info!("viewport pipelines: the view is up; long faces stay plain with FXC");
         return;
     }
     if rs.adapter.get_info().device_type == eframe::wgpu::DeviceType::Cpu {
