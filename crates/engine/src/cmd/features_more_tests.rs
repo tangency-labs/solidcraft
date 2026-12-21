@@ -9397,8 +9397,7 @@ fn a_hole_saved_while_its_run_on_read_every_body_says_it_came_out_differently() 
 /// the open comparison's tolerance, so the rebuild gives no note and keeps the same body.
 #[test]
 fn an_elliptic_quarter_saved_by_0_69_0_opens_without_a_shape_change() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("src/tests/fixtures/elliptical-arc-profile-0.69.0.sc");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/elliptical-arc-profile-0.69.0.sc");
     let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut opened, "doc.open", json!({"path": path}));
     assert!(opened.rechecking(), "the saved model is shown before the background rebuild");
@@ -9409,8 +9408,29 @@ fn an_elliptic_quarter_saved_by_0_69_0_opens_without_a_shape_change() {
     let said = opened.settle_recheck(true);
     assert!(said.is_empty(), "{said:?}");
     let rebuilt = opened.model.state().body("Quarter").expect("rebuilt body").clone();
-    assert_eq!(super::open_saved_model::difference(&saved, Some(&rebuilt)), None);
+    assert_eq!(crate::cmd::open_saved_model::difference(&saved, Some(&rebuilt)), None);
     assert!((body_volume(&opened, "Quarter") - expected).abs() < 1e-3, "same quarter ellipse after recheck");
+}
+
+/// A quarter ellipse and a circular arc sharing (15, 0), saved with a model by the
+/// 0.69.0 release CLI. That CLI represents the ellipse arc as a rational conic:
+/// fixed ends (15, 0), (0, 10), apex (15, 10), rho = sqrt(2) - 1.
+/// Smooth requires 1/radius = major/minor² = 15/100, hence radius 100/15.
+/// The release already solves this conic to radius 6.666657, so promotion to an
+/// analytic elliptical arc may fall within the open comparison's tolerance.
+/// Either a matching rebuild is silent, or it keeps the saved body and offers Undo.
+#[test]
+fn an_ellipse_with_smooth_saved_by_0_69_0_opens_with_its_saved_body() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/ellipse-smooth-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert!(opened.rechecking(), "the saved model is shown before the background rebuild");
+    let saved = opened.model.state().body("Smooth").expect("saved body").clone();
+    assert!(body_volume(&opened, "Smooth") > 0.0, "shown as saved at first");
+    let said = opened.settle_recheck(true).join(" ");
+    let shown = opened.model.state().body("Smooth").expect("shown body").clone();
+    assert_eq!(crate::cmd::open_saved_model::difference(&saved, Some(&shown)), None, "kept as saved");
+    assert!(said.is_empty(), "the rebuild matches the saved body within the open tolerance: {said}");
 }
 
 /// Opens `fixture`, saved with its model by a build of main from just before #32517, where a face
