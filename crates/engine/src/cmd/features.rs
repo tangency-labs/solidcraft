@@ -1791,17 +1791,9 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
         .into_iter()
         .flatten()
         .reduce(|a, b| format!("{a}; {b}"));
-    // A join that split pieces touching along an edge or at a point into bodies of their own says
-    // so, with the edit that makes them one body instead.
-    let notice = r.as_ref().and_then(|r| r.state.kept_separate(id)).map(|kept| FeatureNotice {
-        message: kept.notice().to_string(),
-        contact: kept.id().to_string(),
-        action: NoticeAction {
-            label: "Make one body".into(),
-            command: "timeline.edit".into(),
-            params: json!({"feature": id, "set": {"touching": "one_body"}}),
-        },
-    });
+    // A join that split pieces touching along an edge, along a line or at a point into bodies of
+    // their own says so, with the edit that makes them one body instead.
+    let notice = r.as_ref().and_then(|r| r.state.kept_separate(id)).map(|kept| kept_separate_notice(id, kept));
     let owned = |names: Vec<&str>| names.into_iter().map(str::to_string).collect();
     // A new fillet or chamfer says which edge each pick took and how far off the pick was, and
     // warns of a pick that is not on its edge: a point written for an edge an earlier feature
@@ -1834,6 +1826,20 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
         picks,
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+}
+
+/// The notice for a join feature `id` that kept touching bodies separate, with the edit that
+/// makes them one body instead.
+pub(crate) fn kept_separate_notice(id: u64, kept: solidcraft_doc::KeptSeparate) -> FeatureNotice {
+    FeatureNotice {
+        message: kept.notice().to_string(),
+        contact: kept.id().to_string(),
+        action: NoticeAction {
+            label: "Make one body".into(),
+            command: "timeline.edit".into(),
+            params: json!({"feature": id, "set": {"touching": "one_body"}}),
+        },
+    }
 }
 
 /// The edge each edge pick of fillet or chamfer `id` took in the model before it, with the

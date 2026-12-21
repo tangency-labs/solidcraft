@@ -311,6 +311,21 @@ fn a_sub_resolution_extension_is_not_reported_as_a_changed_sheet() {
     }
 }
 
+/// The quarter cylinder continued round its axis past its full turn (the rest of the turn is
+/// 15 pi = 47.12 long, short of 50): too far, carried with the kernel's reason and the longest
+/// distance that works when it names one (never past the rest of the turn), not folded into
+/// `NotExact` (#32273: a search for a length shortens it).
+#[test]
+fn an_extension_past_a_full_turn_is_too_far_with_its_reason() {
+    use solidcore_ops::extend::ExtendRefusal;
+    match extend_sheet(&Sheet::QuarterCylinder.core(), [10.0, 0.0, 5.0], TOL, 50.0, Continuation::Natural) {
+        Err(Error::ExtendTooFar { why: ExtendRefusal::OverATurn, largest }) => {
+            assert!(largest.is_none_or(|l| l > 0.0 && l <= 15.0 * PI * (1.0 + 1e-9)), "{largest:?}");
+        }
+        other => panic!("{:?}", other.err()),
+    }
+}
+
 /// The capi's argument checks for an extend, before any kernel call, and a body of more than
 /// one face.
 #[test]

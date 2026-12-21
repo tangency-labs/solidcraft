@@ -225,6 +225,21 @@ impl FeatureKind {
         v
     }
 
+    /// Whether a pick inside the feature's definition (a construction's reference, a plane, an
+    /// axis on the model, a To object) stands on a point or curve of sketch `sketch`, which it
+    /// holds by that point's or curve's id, or on a face, edge or vertex whose persistent name
+    /// contains `face`. Neither is among [`FeatureKind::input_sketches`] or the feature's own
+    /// face and edge names. A pick nested too deep to read counts as one.
+    pub fn picks_named(&self, sketch: u64, face: &str) -> bool {
+        let mut found = false;
+        self.walk_geometry(&mut |g| match g {
+            Geo::Construct(g) => found |= g.picks_named(sketch, face, 0),
+            Geo::Plane(p) => found |= p.picks_named(sketch, face, 0),
+            _ => {}
+        });
+        found
+    }
+
     /// A primitive's placement point (length expressions). Its coordinates are not inputs:
     /// they get no parameter names and keep bare numbers in mm whatever the design's units, as
     /// every other position does; renames and users still find them.
