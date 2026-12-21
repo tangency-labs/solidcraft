@@ -14291,6 +14291,95 @@ mod tests {
         assert!((gap..=gap + 1e-12).contains(&bound), "{bound:e}");
     }
 
+    /// #35880 review: two surfaces with one control net whose stored `u` knots differ by
+    /// `2^-45` at a double interior knot. [`Nurbs::of`] groups knots within the scaled zero,
+    /// so both give the same net and the same memo key, but only the surface stored with the
+    /// grouped knots may use the end-row proof ([`trim_on_exact_end_row`]). Asked after its
+    /// twin, the other surface gets the bound it gets on a fresh kernel, bit for bit, and runs
+    /// the same bisections.
+    #[test]
+    fn a_grouped_net_does_not_read_back_its_twins_end_row_proof() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+
+        let range = [0.0, 1.0];
+        let gap = 1.0 / 1_048_576.0;
+        let row = [
+            (0.0, 0.0),
+            (0.125, 0.5),
+            (0.375, 0.75),
+            (0.625, 0.75),
+            (0.875, 0.5),
+            (1.0, 0.0),
+        ];
+        let knots = |second: f64| vec![0.0, 0.0, 0.0, 0.0, 0.5, second, 1.0, 1.0, 1.0, 1.0];
+        let surface = |second: f64| {
+            let net = row
+                .iter()
+                .map(|&(x, z)| {
+                    [0.0, 1.0]
+                        .iter()
+                        .map(|&y| CPoint::new(x, y, z + y * y, 1.0))
+                        .collect()
+                })
+                .collect();
+            BSplineSurface::from_nurb(
+                NurbSurface::new(net, 3, 1, knots(second), vec![0.0, 0.0, 1.0, 1.0]).unwrap(),
+                false,
+            )
+        };
+        let (exact, grouped) = (surface(0.5), surface(0.5 + 2.0_f64.powi(-45)));
+        assert_eq!(Nurbs::of(&exact).unwrap(), Nurbs::of(&grouped).unwrap());
+        let (exact, grouped) = (Surface::from(exact), Surface::from(grouped));
+        let edge = Curve::from(BSplineCurve::from_nurb(
+            NurbCurve::new(
+                row.map(|(x, z)| CPoint::new(x, gap, z, 1.0)).to_vec(),
+                3,
+                knots(0.5),
+            )
+            .unwrap(),
+            3,
+            false,
+        ));
+        let trim = Curve::from(BSplineCurve::from_nurb(
+            NurbCurve::new(
+                vec![
+                    CPoint::new(0.0, 0.0, 0.0, 1.0),
+                    CPoint::new(1.0, 0.0, 0.0, 1.0),
+                ],
+                1,
+                vec![0.0, 0.0, 1.0, 1.0],
+            )
+            .unwrap(),
+            2,
+            false,
+        ));
+        let bound = |k: &Kernel, surface: &Surface| {
+            let before = k.work_counters.fitted_trim_bisections();
+            let bound = trim_image_gap_bound_within_any(
+                k,
+                surface,
+                &edge,
+                &trim,
+                range,
+                1e-8,
+                [1e-5, f64::INFINITY],
+                None,
+                true,
+            )
+            .unwrap();
+            (
+                bound.map(f64::to_bits),
+                k.work_counters.fitted_trim_bisections() - before,
+            )
+        };
+        let alone = bound(&Kernel::default(), &grouped);
+        let k = Kernel::default();
+        let proved = bound(&k, &exact);
+        assert_eq!(proved.1, 0, "the end-row proof bisected");
+        assert_eq!(bound(&k, &grouped), alone, "the grouped net read back the twin's proof");
+    }
+
     #[test]
     fn affine_row_bound_uses_the_active_degree_one_span() {
         use crate::nurbs::b_spline_surface::BSplineSurface;
