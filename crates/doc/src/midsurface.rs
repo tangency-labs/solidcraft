@@ -3633,9 +3633,9 @@ pub struct Sheet {
     /// What the analyst should know: what was left out.
     pub notes: Vec<String>,
     /// Flat partner face-pairs whose sheets actually met this sheet along a sharp joint line
-    /// (with the joint line's endpoints, or `None` when one sheet was absorbed into the other):
-    /// populated by [`make_sheets`] when any built pair carries a reconstructed root fillet.
-    bridged_joints: Vec<([usize; 2], Option<[[f64; 3]; 2]>)>,
+    /// (with the joint line's endpoints): populated by [`make_sheets`] when any built pair carries
+    /// a reconstructed root fillet.
+    bridged_joints: Vec<([usize; 2], [[f64; 3]; 2])>,
 }
 
 /// Whether two points agree within `tol` in every coordinate (a comparison, no geometry).
@@ -4221,8 +4221,8 @@ fn make_sheets(body: &Body, pairs: &[Pair], build: &Build, run: Run) -> Result<(
         }
     }
     // When any pair carries a reconstructed root fillet, verify which flat sheets actually met on
-    // a joint line (or were absorbed into the partner sheet) so completeness and build reports
-    // count a fillet as bridged only when its walls' sheets truly meet.
+    // a joint line so completeness and build reports count a fillet as bridged only when its
+    // walls' sheets truly meet.
     if pairs.iter().any(|p| !p.bridged.is_empty()) && joining.failed.is_empty() {
         let mut on: Vec<SheetOnPlane> = Vec::new();
         let mut of_pair: Vec<usize> = Vec::new();
@@ -4244,9 +4244,8 @@ fn make_sheets(body: &Body, pairs: &[Pair], build: &Build, run: Run) -> Result<(
                 line: *line,
                 sheets: built.iter().zip(&index).filter(|((i, _), _)| i == a || i == b).filter_map(|(_, k)| *k).collect(),
             })
-            .filter(|m| m.sheets.len() >= 2)
             .collect();
-        if !meetings.is_empty() {
+        if !meetings.is_empty() && !on.is_empty() {
             match joint_lines(&on, &meetings) {
                 Ok(lines) => {
                     for l in lines {
@@ -4257,10 +4256,10 @@ fn make_sheets(body: &Body, pairs: &[Pair], build: &Build, run: Run) -> Result<(
                             for &ib in on_line.iter().skip(pos + 1) {
                                 let (Some(fa), Some(fb)) = (pairs.get(ia).map(|p| p.faces), pairs.get(ib).map(|p| p.faces)) else { continue };
                                 for (idx, s) in &mut built {
-                                    if *idx == ia && !s.bridged_joints.contains(&(fb, Some(l.ends))) {
-                                        s.bridged_joints.push((fb, Some(l.ends)));
-                                    } else if *idx == ib && !s.bridged_joints.contains(&(fa, Some(l.ends))) {
-                                        s.bridged_joints.push((fa, Some(l.ends)));
+                                    if *idx == ia && !s.bridged_joints.contains(&(fb, l.ends)) {
+                                        s.bridged_joints.push((fb, l.ends));
+                                    } else if *idx == ib && !s.bridged_joints.contains(&(fa, l.ends)) {
+                                        s.bridged_joints.push((fa, l.ends));
                                     }
                                 }
                             }
@@ -4269,23 +4268,6 @@ fn make_sheets(body: &Body, pairs: &[Pair], build: &Build, run: Run) -> Result<(
                 }
                 Err(e) if stops(&e) => return Err(ops_error("where the sheets meet", e)),
                 Err(_) => {}
-            }
-        }
-        // A short wall absorbed into the wall it joins (`collapsed`) met it by absorption.
-        for &(owner, other, joined) in &joining.meets {
-            if !joined {
-                continue;
-            }
-            let owner_collapsed = built.iter().any(|(i, s)| *i == owner && s.collapsed);
-            if owner_collapsed && standing(&built, other) {
-                let (Some(fa), Some(fb)) = (pairs.get(owner).map(|p| p.faces), pairs.get(other).map(|p| p.faces)) else { continue };
-                for (idx, s) in &mut built {
-                    if *idx == owner && !s.bridged_joints.contains(&(fb, None)) {
-                        s.bridged_joints.push((fb, None));
-                    } else if *idx == other && !s.bridged_joints.contains(&(fa, None)) {
-                        s.bridged_joints.push((fa, None));
-                    }
-                }
             }
         }
     }
@@ -4753,11 +4735,10 @@ impl Completeness {
 }
 
 /// Whether a reconstructed root fillet's `sharp_edge` overlaps a flat joint line's `joint_ends`
-/// along the joint line's direction by more than `tol`. `None` for `sharp_edge` or `joint_ends`
-/// (e.g. a wall absorbed into its partner) counts as meeting.
-fn sharp_edge_meets_joint(sharp_edge: Option<[[f64; 3]; 2]>, joint_ends: Option<[[f64; 3]; 2]>, tol: f64) -> Result<bool> {
-    let (Some(sharp), Some(joint)) = (sharp_edge, joint_ends) else { return Ok(true) };
-    match ms::sharp_edge_meets_joint(sharp, joint, tol) {
+/// along the joint line's direction by more than `tol`.
+fn sharp_edge_meets_joint(sharp_edge: Option<[[f64; 3]; 2]>, joint_ends: [[f64; 3]; 2], tol: f64) -> Result<bool> {
+    let Some(sharp) = sharp_edge else { return Ok(false) };
+    match ms::sharp_edge_meets_joint(sharp, joint_ends, tol) {
         Ok(met) => Ok(met),
         Err(e) if stops(&e) => Err(ops_error("root fillet joint check", e)),
         Err(_) => Ok(false),
@@ -4902,7 +4883,7 @@ pub fn completeness_with_joints(analysis: &Analysis, built: &[Pair], joints: &[F
             pairs_b.iter().filter(|ib| built_index(ib)).any(|ib| {
                 joints.iter().any(|j| match j.kind {
                     FlatJointKind::Made { ends, .. } => {
-                        j.pairs.contains(ia) && j.pairs.contains(ib) && sharp_edge_meets_joint(sharp, Some(ends), tol).unwrap_or(false)
+                        j.pairs.contains(ia) && j.pairs.contains(ib) && sharp_edge_meets_joint(sharp, ends, tol).unwrap_or(false)
                     }
                     _ => false,
                 })
@@ -9301,5 +9282,64 @@ mod tests {
         let notes = report(&a, &built);
         assert!(!notes.iter().any(|n| n.contains("were bridged to sharp wall joints")), "{notes:?}");
         assert!(notes.iter().any(|n| n.contains("did not meet at a sharp joint")), "{notes:?}");
+    }
+
+    #[test]
+    fn a_root_fillet_on_a_collapsed_web_is_not_counted_as_bridged() {
+        // A 6 mm floor (z = 0..6, x = 0..40, y = 4..44) with a semicircular notch on its far edge
+        // so its sheet stays curved (not extended to y = 2), joined to a wider, taller 4 mm
+        // vertical end-flange (x = -6..46, y = 0..4, z = -12..18) whose outer boundary stays a
+        // standing 4-corner rectangle. Two slots through the floor leave a short 3 mm web
+        // (x = 18.5..21.5, y = 4..24, z = 0..6) with one R1 vertical concave root fillet at
+        // (18.5, 4, 3); the unfilleted x = 21.5 side keeps its full y = 4..24 top and bottom edges
+        // so the 3 mm web collapses onto the floor's z = 3 midplane while the flange stays
+        // standing. Because the web collapses onto the floor rather than meeting the flange and
+        // the floor stays unextended, every completeness helper must agree the fillet is not
+        // bridged.
+        let p = |x: f64, y: f64| Vec2::new(x, y);
+        let floor_pts = [
+            p(0.0, 4.0),
+            p(6.0, 4.0),
+            p(6.0, 24.0),
+            p(18.5, 24.0),
+            p(18.5, 4.0),
+            p(21.5, 4.0),
+            p(21.5, 24.0),
+            p(34.0, 24.0),
+            p(34.0, 4.0),
+            p(40.0, 4.0),
+            p(40.0, 44.0),
+            p(0.0, 44.0),
+        ];
+        let floor = extrude(&Plane::XY, &[Region2 { outer: Loop2::polygon(&floor_pts), holes: vec![] }], 0.0, 6.0).unwrap().pop().unwrap();
+        let flange = cuboid([-6.0, 0.0, -12.0], [46.0, 4.0, 18.0]);
+        let notch = solidcraft_kernel::cylinder(Vec3::new(20.0, 44.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 8.0).unwrap();
+        let sharp = cut(&union(&floor, &flange), &notch);
+        let filleted = solidcraft_kernel::fillet(&sharp, &[Vec3::new(18.5, 4.0, 3.0)], 1.0).unwrap();
+
+        let a = analyze(&filleted, &opts(8.0)).unwrap();
+        assert_eq!(a.leftovers.iter().filter(|l| matches!(l.reason, Reason::RootFillet { .. })).count(), 1, "{a:?}");
+
+        let built = sheets(&filleted, &a.pairs).unwrap();
+        assert!(built.iter().any(|s| s.collapsed && (s.thickness - 3.0).abs() < 1e-6), "the 3 mm web must collapse onto the floor: {built:?}");
+        assert!(
+            built.iter().any(|s| !s.curved && !s.collapsed && (s.thickness - 4.0).abs() < 1e-6),
+            "the 4 mm flange must remain standing: {built:?}"
+        );
+        surface_body(&built).unwrap();
+        let fjoints = flat_joints(&filleted, &a).unwrap();
+        for (label, c) in [
+            ("completeness_of_sheets", completeness_of_sheets(&a, &built)),
+            ("completeness_with_joints", completeness_with_joints(&a, &a.pairs, &fjoints)),
+            ("completeness_for_body", completeness_for_body(&filleted, &a, &a.pairs).unwrap()),
+        ] {
+            assert!(c.accounts_for_every_face(), "{label}: {c:?}");
+            assert!(c.bridged.is_empty(), "{label}: collapsed-web fillet must not count as bridged: {c:?}");
+            assert_eq!(
+                c.reported.iter().filter(|(_, why)| why.contains("did not meet at a sharp joint")).count(),
+                1,
+                "{label}: collapsed-web fillet must be reported not bridged: {c:?}"
+            );
+        }
     }
 }
