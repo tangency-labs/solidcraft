@@ -13482,6 +13482,13 @@ pub(crate) fn face_sel(s: &Session, p0: Vec3) -> Option<Sel> {
     face_sel_on(s, None, p0)
 }
 
+/// [`face_sel`] of a point already where the model shows it (a saved point a feature's own frame
+/// has placed), so a refill does not place it again.
+pub(crate) fn face_sel_shown(s: &Session, p0: Vec3) -> Option<Sel> {
+    let _world = WorldRefill::start();
+    face_sel(s, p0)
+}
+
 /// [`face_sel`], searching only the body called `only` when given (a pick saved on that body).
 pub(crate) fn face_sel_on(s: &Session, only: Option<&str>, p0: Vec3) -> Option<Sel> {
     use solidcraft_engine::kernel::{self, FaceSurface};
