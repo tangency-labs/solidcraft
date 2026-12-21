@@ -277,6 +277,7 @@ pub fn loft_sections_to_point(sections: &[(Plane, Loop2)], joins: &[bool], apex:
     // an apex in the base's plane is refused here, with its reason; the side it lies on is
     // no matter, as solidcore orients the stitched solid
     apex_above(plane, apex)?;
+    apex_past_last(sections, apex)?;
     let joins = joins.contains(&true).then_some(joins);
     let runs = joins.is_some();
     let (mut pieces, first) = crate::build::loft_plan_joined(sections, joins)?;
@@ -289,6 +290,33 @@ pub fn loft_sections_to_point(sections: &[(Plane, Loop2)], joins: &[bool], apex:
     } else {
         crate::smlib_sweeps::loft_sections_to_point_with_rails(&pieces, apex, rails, fit, runs)
     }
+}
+
+/// (#34991 review) Refuses a loft's `apex` that is not past its last section: it must lie on
+/// the far side of the last section's plane from the section before it, or the walls run from
+/// the last section back through the others to reach it and fold through themselves. The side
+/// of the apex is solidcore's proof ([`apex_above`]); the section before stands on the side its
+/// points lie on, on average (sampled along each segment), so a tilted section that crosses
+/// the last plane counts by where most of it is. One section (the plain loft to a point) has
+/// nothing before its last.
+fn apex_past_last(sections: &[(Plane, Loop2)], apex: Vec3) -> Result<()> {
+    let [.., (before_plane, before), (last_plane, _)] = sections else {
+        return Ok(());
+    };
+    let refused =
+        || KernelError::Invalid("loft to a point: the point must lie past the last section, on the side away from the section before it".into());
+    let above = apex_above(last_plane, apex).map_err(|_| refused())?;
+    let heights: Vec<f64> = before
+        .segs
+        .iter()
+        .flat_map(|s| (0..8).map(move |i| s.point_at(i as f64 / 8.0)))
+        .map(|q| last_plane.height(before_plane.to_world(q)))
+        .collect();
+    let mean = heights.iter().sum::<f64>() / heights.len().max(1) as f64;
+    if !mean.is_finite() || mean == 0.0 || (mean > 0.0) == above {
+        return Err(refused());
+    }
+    Ok(())
 }
 
 /// [`loft_to_point`] following 1…[`crate::MAX_LOFT_RAILS`] guide `rails` (polylines from the loop

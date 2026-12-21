@@ -3102,8 +3102,9 @@ fn a_loft_to_a_point_takes_a_tangent_tip() {
 /// A 20 mm square at z = 0 and a 10 mm one at z = 10 on to the point at z = 20 are the pyramid
 /// 400 · 20 / 3. The point first gives the same solids. Sections not on one cone (a circle to a
 /// rounded rectangle to a point) build one closed valid solid, inside the box of its sections and
-/// point. A point in the middle, two points and guide rails are refused, and leave the design as
-/// it was.
+/// point. A point in the middle and two points are refused, and leave the design as it was.
+/// Guide rails through every section on to the point give the cone along its side line, and a
+/// larger hull bowed out past it.
 #[test]
 fn a_loft_of_three_or_more_sections_closes_at_a_point() {
     use std::f64::consts::PI;
@@ -3184,6 +3185,66 @@ fn a_loft_of_three_or_more_sections_closes_at_a_point() {
     let m = solidcraft_kernel::measure(hull).unwrap();
     assert!(m.volume > cone * 1.02 && m.volume < PI * 225.0 * 30.0, "a bowed rail: {} against the cone's {cone}", m.volume);
     assert_ne!(before, s.doc.to_json(), "the rail sketches were added");
+}
+
+/// #34991 review: a loft to a point whose point is not past its last section is refused, with
+/// its reason, and leaves the design as it was. Circles of radius 15 at z = 0 and 10 at z = 20
+/// on to a point at z = 10 (between them) or at z = -10 (behind the base) would run the walls
+/// from the last circle back through the first to reach the point, folding through themselves;
+/// both are refused, with the point first too. The same circles on to the point at z = 30 build
+/// one valid solid, so the refusal is the point's place, not the sections.
+#[test]
+fn a_loft_to_a_point_not_past_its_last_section_is_refused() {
+    let mut s = Session::default();
+    let plane = |z: f64| json!({"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+    for (name, z, r) in [("C0", 0.0, 15.0), ("C20", 20.0, 10.0)] {
+        run(&mut s, "sketch.create", json!({"plane": plane(z), "name": name}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": r}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    for (name, z) in [("Between", 10.0), ("Behind", -10.0), ("Past", 30.0)] {
+        run(&mut s, "sketch.create", json!({"plane": plane(z), "name": name}));
+        run(&mut s, "sketch.point", json!({"point": [0, 0], "id": "apex"}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let loft = |sections: Value| json!({"sections": sections, "operation": "new", "body_name": "Tip"});
+    let apex = |sketch: &str| json!({"sketch": sketch, "point": "apex"});
+    let sec = |sketch: &str| json!({"sketch": sketch});
+    let before = s.doc.to_json();
+    for point in ["Between", "Behind"] {
+        for bad in [loft(json!([sec("C0"), sec("C20"), apex(point)])), loft(json!([apex(point), sec("C20"), sec("C0")]))] {
+            let refusal = s.execute("solid.loft", &bad).unwrap_err().to_string();
+            assert!(refusal.contains("past the last section"), "{bad}: {refusal}");
+            assert_eq!(s.doc.to_json(), before, "{bad}");
+        }
+    }
+    run(&mut s, "solid.loft", loft(json!([sec("C0"), sec("C20"), apex("Past")])));
+    let st = s.model.state();
+    let tip = &st.body("Tip").unwrap().body;
+    assert!(tip.validity().is_empty(), "{:?}", tip.validity());
+}
+
+/// #34991 review: `loft-point-three-sections-0.69.0.sc`, saved by the 0.69.0 release, holds the
+/// issue's loft (#15860): a circle of radius 15 at z = 0, one of 10 at z = 20 and a point at
+/// z = 30, which 0.69.0 refused ("not supported yet: a point section in a loft of more than
+/// two"), so the file has no result for it. Opened, it builds one valid solid closing at the
+/// point. Its volume lies between the frustum and cone through the same circles and point,
+/// π · 20 / 3 · (15² + 10² + 15 · 10) + π · 10² · 10 / 3 (the walls bow out from the straight
+/// lines between the sections, never in), and the cylinder of radius 15 and height 30.
+#[test]
+fn a_loft_to_a_point_saved_by_0_69_0_builds_on_open() {
+    use std::f64::consts::PI;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-point-three-sections-0.69.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    s.settle_recheck(true);
+    let st = s.model.state();
+    let tip = &st.body("Tip").expect("the loft built on open").body;
+    assert!(tip.validity().is_empty(), "{:?}", tip.validity());
+    let m = solidcraft_kernel::measure(tip).unwrap();
+    let low = PI * 20.0 / 3.0 * (225.0 + 100.0 + 150.0) + PI * 100.0 * 10.0 / 3.0;
+    let high = PI * 225.0 * 30.0;
+    assert!(m.volume > low && m.volume < high, "{} not in ({low}, {high})", m.volume);
 }
 
 /// #34991 review: a loft of three or more sections to a point makes each drawn curve of its
