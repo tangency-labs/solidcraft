@@ -1684,11 +1684,16 @@ impl GnSectionFsg {
                 let cp = p.curve_parameter;
                 let w0 = uvs[0].evaluate_point(cp)?;
                 let w1 = uvs[1].evaluate_point(cp)?;
-                let t = p.user_doubles.first().copied().unwrap_or(f64::NAN);
+                let Some(&t) = p.user_doubles.first().filter(|t| t.is_finite()) else {
+                    return Err(SolidError::blend(
+                        OP,
+                        BlendFailure::SectionDegenerate(SectionDegeneracy::NoLength),
+                    ));
+                };
                 pts.push((t, [w0.x, w0.y, w1.x, w1.y, cp]));
             }
             // (std::sort by `<`)
-            pts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(core::cmp::Ordering::Equal));
+            pts.sort_by(|a, b| a.0.total_cmp(&b.0));
             let (Some(&(t_front, _)), Some(&(t_back, _))) = (pts.first(), pts.last()) else {
                 // "the round's stations have no length"
                 return Err(SolidError::blend(
@@ -1737,7 +1742,7 @@ impl GnSectionFsg {
                     }
                 }
             }
-            at.sort_by(|a, b| a.partial_cmp(b).unwrap_or(core::cmp::Ordering::Equal));
+            at.sort_by(f64::total_cmp);
             for &aj in &at {
                 if ss.last().is_some_and(|&b| aj - b <= 1.0e-9 * law_scale) {
                     continue;

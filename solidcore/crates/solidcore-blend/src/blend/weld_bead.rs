@@ -1726,9 +1726,9 @@ pub fn beads_among_within(
             .collect();
         // the corner's point: the least of its ends by x, then y, then z, whatever their order
         let Some(at) = members.iter().map(|e| e.2).min_by(|p, q| {
-            (p.x, p.y, p.z)
-                .partial_cmp(&(q.x, q.y, q.z))
-                .unwrap_or(core::cmp::Ordering::Equal)
+            p.x.total_cmp(&q.x)
+                .then_with(|| p.y.total_cmp(&q.y))
+                .then_with(|| p.z.total_cmp(&q.z))
         }) else {
             continue;
         };

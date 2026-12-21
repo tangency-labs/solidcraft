@@ -20,7 +20,6 @@
 //! seam checks, vertex-sector checks, edge-face gaps, trim jumps, and loop nesting/disjointness,
 //! and only then committed to the target B-rep.
 
-use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{PI, TAU};
 
@@ -1637,6 +1636,9 @@ fn gaps_in_period(spans: &[[f64; 2]], a: f64, b: f64) -> Vec<(f64, f64)> {
         }
         let s = a + (lo.min(hi) - a).rem_euclid(period);
         let e = s + width;
+        if !(s.is_finite() && e.is_finite()) {
+            continue;
+        }
         if e <= b {
             on.push([s, e]);
         } else {
@@ -1647,7 +1649,7 @@ fn gaps_in_period(spans: &[[f64; 2]], a: f64, b: f64) -> Vec<(f64, f64)> {
     if on.is_empty() {
         return Vec::new();
     }
-    on.sort_by(|x, y| x[0].partial_cmp(&y[0]).unwrap_or(Ordering::Equal));
+    on.sort_by(|x, y| x[0].total_cmp(&y[0]));
 
     let mut merged: Vec<[f64; 2]> = Vec::new();
     for x in on {
@@ -1675,7 +1677,7 @@ fn gaps_in_period(spans: &[[f64; 2]], a: f64, b: f64) -> Vec<(f64, f64)> {
             }
         }
     }
-    gaps.sort_by(|x, y| y.0.partial_cmp(&x.0).unwrap_or(Ordering::Equal));
+    gaps.sort_by(|x, y| y.0.total_cmp(&x.0));
     gaps
 }
 
@@ -2563,5 +2565,21 @@ mod tests {
             combined.face_list().len(),
             faces_before + healed.created_faces.len()
         );
+    }
+
+    #[test]
+    fn gaps_in_period_ignores_overflowing_spans_without_panicking() {
+        let a = 1.0e308;
+        let b = a + 1.0e300;
+        let spans = [
+            [-1.0e308, -1.0e308],
+            [f64::NAN, 1.0],
+            [a + 1.0e299, a + 2.0e299],
+            [a + 5.0e299, a + 6.0e299],
+        ];
+        let gaps = gaps_in_period(&spans, a, b);
+        assert!(!gaps.is_empty());
+        assert!(gaps.iter().all(|(w, m)| w.is_finite() && m.is_finite()));
+        assert!(gaps.windows(2).all(|w| w[0].0 >= w[1].0));
     }
 }
