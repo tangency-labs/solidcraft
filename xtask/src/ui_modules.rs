@@ -214,6 +214,34 @@ fn check_owners(root: &Path, entries: &BTreeSet<&str>) -> Result<(), String> {
     Ok(())
 }
 
+const LEGACY_COMMANDS: &str = "xtask/viewport-legacy.txt";
+
+// Only the introducing change lacks a committed inventory at its base. Pin
+// that one sorted registry snapshot, independent of checkout line endings.
+fn check_seed(source: &str) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::digest(source.replace("\r\n", "\n").as_bytes());
+    if format!("{hash:x}") != "00dfda6c21c2400ca6b1bb4c63670ec319ac22c81fb2d60b6849869e0c175189" {
+        return Err(format!("{LEGACY_COMMANDS}: base predates the list and the initial registry snapshot has changed"));
+    }
+    Ok(())
+}
+
+fn legacy_ids(source: &str) -> Result<BTreeSet<&str>, String> {
+    let ids: BTreeSet<_> = source.lines().collect();
+    if !ids.iter().copied().eq(source.lines()) || ids.iter().any(|id| id.is_empty() || id.trim() != *id) {
+        return Err(format!("{LEGACY_COMMANDS}: expected one exact command ID per line, sorted and unique"));
+    }
+    Ok(ids)
+}
+
+fn check_legacy_ids(current: &BTreeSet<&str>, previous: &str) -> Result<(), String> {
+    if let Some(id) = current.difference(&legacy_ids(previous)?).next() {
+        return Err(format!("{LEGACY_COMMANDS}: register {id} with a typed tool definition or an explicit non-interactive reason"));
+    }
+    Ok(())
+}
+
 const VIEWPORT_INVENTORY: &str = "docs/design/viewport-controls.json";
 
 /// This is the issue's case inventory, not a count of migrated commands. A single
@@ -289,8 +317,20 @@ fn viewport_inventory(root: &Path, against: Option<&str>) -> Result<Vec<Value>, 
     if rows.len() != 85 {
         return Err(format!("expected 85 viewport cases, found {}", rows.len()));
     }
-    let base = crate::kernel_coupling::find_base(root, false, against)?;
-    for rev in std::iter::once("HEAD").chain(base.as_ref().map(|b| b.rev.as_str())) {
+    let source = fs::read_to_string(root.join(LEGACY_COMMANDS)).map_err(|e| format!("{LEGACY_COMMANDS}: {e}"))?;
+    let ids = legacy_ids(&source)?;
+    let base = crate::kernel_coupling::find_base(root, false, against)?
+        .ok_or_else(|| format!("{LEGACY_COMMANDS}: fetch the base or at least two commits to check for new exemptions"))?;
+    if let Some(previous) = previous_inventory(root, "HEAD", LEGACY_COMMANDS)? {
+        check_legacy_ids(&ids, &previous)?;
+    }
+    if let Some(previous) = previous_inventory(root, &base.rev, LEGACY_COMMANDS)? {
+        check_legacy_ids(&ids, &previous)?;
+    } else {
+        check_seed(&source)?;
+        println!("{LEGACY_COMMANDS}: initial registry snapshot, no list at {}", base.rev);
+    }
+    for rev in ["HEAD", base.rev.as_str()] {
         if let Some(previous) = previous_inventory(root, rev, VIEWPORT_INVENTORY)? {
             let old: Vec<Value> = serde_json::from_str(&previous).map_err(|e| format!("{rev}:{VIEWPORT_INVENTORY}: {e}"))?;
             check_handlers(&rows, &old)?;
@@ -303,6 +343,16 @@ pub fn viewport_controls(root: &Path) -> Result<(), String> {
     let rows = viewport_inventory(root, None)?;
     let commands = crate::features::registry(None)?;
     let registered = commands.iter().filter_map(|c| c["id"].as_str()).collect();
+    let source = fs::read_to_string(root.join(LEGACY_COMMANDS)).map_err(|e| format!("{LEGACY_COMMANDS}: {e}"))?;
+    let legacy = legacy_ids(&source)?;
+    if let Some(id) = legacy.difference(&registered).next() {
+        return Err(format!("{LEGACY_COMMANDS}: removed command {id}"));
+    }
+    println!(
+        "{} legacy registrations. The tool registration test checks all other commands: {:?}",
+        legacy.len(),
+        registered.difference(&legacy).collect::<Vec<_>>()
+    );
     println!("{}", audit(&rows, Some(&registered))?);
     Ok(())
 }
@@ -327,6 +377,17 @@ pub fn run(root: &Path, base: Option<&str>) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn viewport_legacy_ids_reject_new_or_repeated_exceptions() {
+        let before = "sketch.line\nsolid.extrude\n";
+        let after = "solid.extrude\n";
+        assert!(check_legacy_ids(&legacy_ids(after).unwrap(), before).is_ok());
+        assert!(check_legacy_ids(&legacy_ids(before).unwrap(), after).is_err());
+        assert!(legacy_ids("sketch.line\nsketch.line\n").is_err());
+        assert!(legacy_ids("solid.extrude\nsketch.line\n").is_err());
+        assert!(check_seed(before).is_err());
+    }
 
     #[test]
     fn viewport_cases_distinguish_host_services_from_missing_drivers() {
