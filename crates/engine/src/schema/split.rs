@@ -17,7 +17,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use super::check::whole;
-use super::types::{Direction3, FaceRefs, FeatureCommon, PlaneParam, Point3, SketchRef, StringList, ToolFace, feature_common};
+use super::types::{Direction3, FaceRefs, FeatureCommon, FeatureRefList, PlaneParam, Point3, SketchRef, StringList, ToolFace, feature_common};
 
 /// Cut a body into pieces along a plane, a face of another body (its surface extended), or sketch
 /// curves (along the sketch's normal). Each piece becomes a body. A surface body split with
@@ -32,8 +32,10 @@ pub struct SplitBodyParams {
     /// Omit this point to use the usual piece order. Use it when keeping all pieces.
     #[serde(default)]
     pub keep_name_at: Option<Point3>,
-    /// A face of a body to split along, its surface extended. Read when none of `sketch`, `line`
-    /// and `curves` is given.
+    /// A face of a body to split along, its surface extended (a plane, a cylinder or a cone runs
+    /// on by itself; a bounded surface, such as a spline's, is continued straight past the edges
+    /// where its cut would end inside the body). Read when none of `sketch`, `line` and `curves`
+    /// is given.
     #[serde(default)]
     pub tool: Option<ToolFace>,
     /// With `tool`: use only the face's infinite plane, which follows the face. The face must
@@ -53,6 +55,10 @@ pub struct SplitBodyParams {
     /// each whole and exactly as it is. Each cuts the pieces it crosses through and must cut one.
     #[serde(default)]
     pub tool_bodies: Option<Vec<String>>,
+    /// With `tool_sheet` `body`: upstream features (by id or name) whose live surface bodies cut
+    /// alongside `tool` / `tool_bodies`, each whole and exactly as it is.
+    #[serde(default)]
+    pub tool_body_features: Option<FeatureRefList>,
     /// With `line` or `curves`: the sketch, by feature id (not its name), whose curves split the
     /// body.
     #[serde(default)]
@@ -108,7 +114,9 @@ pub struct SplitFaceParams {
     #[serde(default)]
     #[schemars(length(min = 1, max = 1000))]
     pub face_bodies: Option<Vec<String>>,
-    /// A face of a body to split along, its surface extended.
+    /// A face of a body to split along, its surface extended (a plane, a cylinder or a cone runs
+    /// on by itself; a bounded surface, such as a spline's, is continued straight past the edges
+    /// where its cut would end inside the faces).
     #[serde(default)]
     pub tool: Option<ToolFace>,
     /// A sketch, by id or name, whose curves split the faces along its normal. Read when no

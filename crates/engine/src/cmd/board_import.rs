@@ -229,7 +229,19 @@ fn insert_gerber(s: &mut Session, p: &Value) -> Result<Value> {
             outline_path = Some(found.name.as_str());
         }
         if drill_paths.is_empty() && drill_texts.is_empty() && p.get("drills").is_none_or(Value::is_null) {
-            drill_paths = set.files.iter().filter(|f| f.role == SetRole::Drill).take(MAX_DRILL_FILES).map(|f| f.name.clone()).collect();
+            let found: Vec<&str> = set.files.iter().filter(|f| f.role == SetRole::Drill).map(|f| f.name.as_str()).collect();
+            if found.len() > MAX_DRILL_FILES {
+                let shown: Vec<&str> = found[MAX_DRILL_FILES..].iter().take(3).copied().collect();
+                let more = found.len() - MAX_DRILL_FILES - shown.len();
+                let tail = if more > 0 { format!(" and {more} more") } else { String::new() };
+                warnings.push(format!(
+                    "{}: {} drill files were found; only the first {MAX_DRILL_FILES} were read, so the holes of {}{tail} are missing",
+                    set.source,
+                    found.len(),
+                    shown.join(", ")
+                ));
+            }
+            drill_paths = found.into_iter().take(MAX_DRILL_FILES).map(str::to_string).collect();
         }
         if layer_sources.is_empty() && p.get("layers").is_none_or(Value::is_null) && p.get("layers_text").is_none_or(Value::is_null) {
             layer_sources = board_layers::ROLES
@@ -607,6 +619,15 @@ pub(super) fn mm(v: f64) -> String {
     let t = format!("{v:.3}");
     let t = t.trim_end_matches('0').trim_end_matches('.');
     if t == "-0" { "0".to_string() } else { t.to_string() }
+}
+
+/// A length in millimetres for a message, with its unit, in the design's own length unit: `25.4`
+/// reads `1 in` in an inch design. A millimetre design reads as [`mm`] does, `25.4 mm`.
+pub(super) fn design_mm(doc: &solidcraft_doc::Document, v: f64) -> String {
+    match doc.design_length(v) {
+        (unit, text) if unit != "mm" => text,
+        _ => format!("{} mm", mm(v)),
+    }
 }
 
 fn at(p: Vec2) -> String {
