@@ -62,8 +62,10 @@ fn a_door_swings_until_it_meets_the_block() {
     assert!(names.contains(&Some("Door:1")) && names.contains(&Some("Block:1")), "{by}");
     let touch = Vec3::new(num(&by["at"][0]), num(&by["at"][1]), num(&by["at"][2]));
     assert!((touch.x - 80.0).abs() < 0.05 && (touch.y - 30.0).abs() < 0.05 && (0.0..=50.0).contains(&touch.z), "{touch:?}");
-    // Flat faces: the gaps are the boxes' own.
-    assert_eq!((r["gap_method"].as_str(), num(&r["gap_tolerance_mm"])), (Some("mesh"), 0.0));
+    assert_eq!(r["gap_method"], "brep");
+    // The part-size read is its box diagonal. The door is the larger part.
+    let scale = Vec3::new(100.0, 4.0, 50.0).len();
+    assert!((num(&r["gap_tolerance_mm"]) - scale * 1.25e-7).abs() < 1e-12, "{r}");
     let samples = r["samples"].as_array().cloned().unwrap_or_default();
     assert!(samples.len() > 2, "{r}");
     assert!((num(&samples[0]["min_gap_mm"]) - 26.0).abs() < 1e-9, "the door starts 26 mm below the block: {}", samples[0]);
@@ -868,7 +870,7 @@ fn find_limits_of_a_bolt_resting_on_a_block_stops_at_once_going_in() {
     let mut s = bolt_on_block(40.0);
     let r = run(&mut s, "joint.find_limits", json!({"joint": "J", "index": 1}));
     assert_eq!(r["touching_at_start"].as_array().map(Vec::len), Some(1), "{r}");
-    assert!(num(&r["gap_tolerance_mm"]) > 0.02, "curved faces: the meshes have an allowance: {r}");
+    assert_eq!(r["gap_method"], "brep");
     let v = &r["values"][0];
     let (down, up) = if v["min_by"].is_object() { ("min", "max") } else { ("max", "min") };
     let at = num(&v[down]);

@@ -160,13 +160,16 @@ fn body_box(k: &Kernel, b: &Brep) -> Result<(Point3, Point3)> {
 
 /// The common point two bodies' pieces are made about: the centre of their boxes.
 fn common_origin(k: &Kernel, a: &Brep, b: &Brep) -> Result<Point3> {
-    let ((al, ah), (bl, bh)) = (body_box(k, a)?, body_box(k, b)?);
+    Ok(box_pair_origin(body_box(k, a)?, body_box(k, b)?))
+}
+
+fn box_pair_origin((al, ah): (Point3, Point3), (bl, bh): (Point3, Point3)) -> Point3 {
     let mid = |x: f64, y: f64, z: f64, w: f64| 0.5 * (x.min(z) + y.max(w));
-    Ok(Point3::new(
+    Point3::new(
         mid(al.x, ah.x, bl.x, bh.x),
         mid(al.y, ah.y, bl.y, bh.y),
         mid(al.z, ah.z, bl.z, bh.z),
-    ))
+    )
 }
 
 /// The parts each Bézier segment of a trim curve is cut into for its boxes: a rectangle
@@ -465,17 +468,23 @@ impl Prepared {
     /// `InvalidInput` for a body without faces or a face without a surface; those of the
     /// pieces ([`crate::query::distance_bound`]) and the trim curves' boxes.
     pub fn new(k: &Kernel, b: &Brep, origin: Point3) -> Result<Self> {
-        Self::prepare(k, b, origin, false)
+        Self::prepare(k, b, origin, false, None)
     }
 
     fn for_depth(k: &Kernel, b: &Brep, origin: Point3) -> Result<Self> {
-        Self::prepare(k, b, origin, true)
+        Self::prepare(k, b, origin, true, Some("query::contact::penetration"))
     }
 
-    fn prepare(k: &Kernel, b: &Brep, origin: Point3, keep_patches: bool) -> Result<Self> {
+    fn prepare(
+        k: &Kernel,
+        b: &Brep,
+        origin: Point3,
+        keep_patches: bool,
+        poll_op: Option<&'static str>,
+    ) -> Result<Self> {
         let poll = || {
-            if keep_patches {
-                k.check_cancelled("query::contact::penetration")?;
+            if let Some(op) = poll_op {
+                k.check_cancelled(op)?;
             }
             Ok(())
         };
@@ -880,37 +889,38 @@ fn face_shell_key(b: &Brep, f: FaceId) -> Result<Option<(Option<u32>, Option<u32
     Ok(Some(if s0 <= s1 { (s0, s1) } else { (s1, s0) }))
 }
 
-/// Classifies every boundary shell of `inner` against `outer`: `Some(true)` if any shell has
-/// a point inside `outer`'s material, `Some(false)` only when every distinct shell of `inner`
+enum Containment {
+    Inside(Point3),
+    Outside,
+    Undecided,
+}
+
+/// Classifies every boundary shell of `inner` against `outer`: a witness if any shell has
+/// a point inside `outer`'s material, or outside only when every distinct shell of `inner`
 /// (every lump boundary and every cavity wall) has a point proved more than twice the
 /// classification's tolerance from `outer`'s boundary
 /// ([`crate::query::distance_bound::face_distance_lower_bound`] over `outer`'s faces) and
-/// classified outside `outer`, or `None` when any shell cannot be sampled or decided.
-fn point_in(
-    k: &Kernel,
-    inner: &mut Brep,
-    p_inner: &Prepared,
-    outer: &Brep,
-) -> Result<Option<bool>> {
+/// classified outside `outer`. An unclassified shell leaves containment undecided.
+fn point_in(k: &Kernel, inner: &mut Brep, p_inner: &Prepared, outer: &Brep) -> Result<Containment> {
     use crate::query::distance_bound::face_distance_lower_bound;
     let tol = brep_zone_tol_3d(k, outer, SmallTopoType::NormalSize);
     let clear = 2.0 * tol;
     let mut shells: BTreeMap<(Option<u32>, Option<u32>), Vec<usize>> = BTreeMap::new();
     for (idx, fp) in p_inner.faces.iter().enumerate() {
         let Some(key) = face_shell_key(inner, fp.face)? else {
-            return Ok(None);
+            return Ok(Containment::Undecided);
         };
         shells.entry(key).or_default().push(idx);
     }
     if shells.is_empty() {
-        return Ok(None);
+        return Ok(Containment::Undecided);
     }
     let mut classifier = BrepClassifier::of_brep(outer);
     for face_indices in shells.into_values() {
         let mut shell_outside = false;
         'shell: for idx in face_indices {
             let Some(fp) = p_inner.faces.get(idx) else {
-                return Ok(None);
+                return Ok(Containment::Undecided);
             };
             for piece in &fp.pieces {
                 k.check_cancelled(OP)?;
@@ -934,15 +944,16 @@ fn point_in(
                         shell_outside = true;
                         break 'shell;
                     }
-                    other => return Ok(other),
+                    Some(true) => return Ok(Containment::Inside(p)),
+                    None => return Ok(Containment::Undecided),
                 }
             }
         }
         if !shell_outside {
-            return Ok(None);
+            return Ok(Containment::Undecided);
         }
     }
-    Ok(Some(false))
+    Ok(Containment::Outside)
 }
 
 /// Whether a point of this classification is in the material of `b`; `None` on its boundary and
@@ -995,8 +1006,8 @@ pub fn meets_prepared(
     } else {
         // the boundaries are more than tol apart: they meet only if one encloses the other
         match (point_in(k, b, &pb, a)?, point_in(k, a, pa, b)?) {
-            (Some(true), _) | (_, Some(true)) => Verdict::Yes,
-            (Some(false), Some(false)) => Verdict::No,
+            (Containment::Inside(_), _) | (_, Containment::Inside(_)) => Verdict::Yes,
+            (Containment::Outside, Containment::Outside) => Verdict::No,
             _ => Verdict::Undecided,
         }
     };
@@ -1048,6 +1059,83 @@ pub fn boundary_distance(k: &Kernel, a: &mut Brep, b: &mut Brep, width: f64) -> 
         } else {
             Verdict::Undecided
         },
+        lower,
+        upper,
+        witness,
+    })
+}
+
+/// Bracket the minimum distance between the solids, including their interiors. A solid
+/// inside the other has zero gap, with the same material point returned for both.
+/// A decided gap has absolute width at most `width` in model units. `No` proves that
+/// the solids are farther apart than `cutoff`, up to the rounding of the distance.
+///
+/// # Errors
+/// Invalid width or cutoff, or failures preparing, classifying or measuring the faces.
+pub fn solid_gap(
+    k: &Kernel,
+    a: &mut Brep,
+    b: &mut Brep,
+    width: f64,
+    cutoff: f64,
+) -> Result<Contact> {
+    const CALL: &str = "query::contact::solid_gap";
+    if !(width.is_finite() && width > 0.0 && cutoff >= 0.0) {
+        return Err(SolidError::invalid_input(
+            CALL,
+            "a gap needs a positive width and a non-negative cutoff",
+        ));
+    }
+    let (a_box, b_box) = (body_box(k, a)?, body_box(k, b)?);
+    let scale = [a_box.0, a_box.1, b_box.0, b_box.1]
+        .into_iter()
+        .flat_map(Point3::to_array)
+        .map(f64::abs)
+        .fold(1.0, f64::max);
+    // At the inclusive cutoff include the error allowance of distance_up. The
+    // coordinate sum and the distance each contribute at most six times scale,
+    // multiplied by gamma(5). Gamma(64) covers those terms and their rounding.
+    let limit = cutoff + gamma(64) * scale;
+    let origin = box_pair_origin(a_box, b_box);
+    let pa = Prepared::prepare(k, a, origin, false, Some(CALL))?;
+    let pb = Prepared::prepare(k, b, origin, false, Some(CALL))?;
+    let stop = |lower: f64, upper: f64| lower > limit || (upper <= limit && upper <= lower + width);
+    let (lower, upper, witness, done) = bracket(k, a, &pa, b, &pb, limit, MAX_PAIRS, &stop)?;
+    if lower > 0.0
+        && boxes_apart(
+            (a_box.0.to_array(), a_box.1.to_array()),
+            (b_box.0.to_array(), b_box.1.to_array()),
+        ) == 0.0
+    {
+        match (point_in(k, a, &pa, b)?, point_in(k, b, &pb, a)?) {
+            (Containment::Inside(p), _) | (_, Containment::Inside(p)) => {
+                return Ok(Contact {
+                    verdict: Verdict::Yes,
+                    lower: 0.0,
+                    upper: 0.0,
+                    witness: Some([p, p]),
+                });
+            }
+            (Containment::Outside, Containment::Outside) => {}
+            _ => {
+                return Ok(Contact {
+                    verdict: Verdict::Undecided,
+                    lower: 0.0,
+                    upper,
+                    witness,
+                })
+            }
+        }
+    }
+    let verdict = if !done {
+        Verdict::Undecided
+    } else if lower > limit {
+        Verdict::No
+    } else {
+        Verdict::Yes
+    };
+    Ok(Contact {
+        verdict,
         lower,
         upper,
         witness,

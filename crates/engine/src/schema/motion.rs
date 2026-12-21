@@ -172,9 +172,9 @@ pub struct FindLimitsResult {
     pub name: String,
     pub values: Vec<FoundLimits>,
     pub refine_mm: f64,
-    /// `mesh`: distances between the parts' tessellations.
+    /// `brep`: distances between the parts' solids.
     pub gap_method: String,
-    /// How far those can be off: 0 when every face is flat.
+    /// Absolute accuracy of the measured gaps, in millimetres.
     pub gap_tolerance_mm: f64,
     /// How many pairs of parts are checked.
     pub pairs: usize,

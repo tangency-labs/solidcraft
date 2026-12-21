@@ -30,13 +30,13 @@ pub const SWEEP_DOC: &str = "joint: id|name; from, to: its value the sweep runs 
      against these), or contact_sets?: true (the pairs of the design's contact sets); exclude_pairs?: [[a, b]] (occurrences by id or name: \
      pairs of bodies under a and b are not checked, such as a pin in its hole); budget_s?: seconds (at most 86400; past them \
      the sweep stops with what it found; its work is then not capped. Without it the work caps, 4096 samples, 64 bisection \
-     steps and 500 million triangle tests, stop it the same way); report_gaps?: bool (the nearest gap at \
+     steps and 500 million geometry work checks, stop it the same way); report_gaps?: bool (the nearest gap at \
      every sample, default false); apply?: bool (leave the design where the sweep stopped; default false: the design is not \
      changed) → stopped_at (the last value clear of contact, or where a loop or limit stopped it; null: it reached `to`), \
      stopped_by: {a, b, at: [x,y,z] (where they touch, world), a_part, b_part: {component, path: [occurrence names], path_ids} \
      (where each touching body sits)} | \"loop\" | \"limit\" | \"budget\" (stopped_at: the last value checked clear) | null, \
      samples: [{value, min_gap_mm?, pair?, parts?}], min_gap? (report_gaps: {part: {mm, at_value, to}}, the nearest each part came to another), unit, gap_method \
-     (\"mesh\": distances between the tessellations), gap_tolerance_mm (how far those can be off: 0 when every face is flat), \
+     (\"brep\": distances between the solids), gap_tolerance_mm (how far those can be off), \
      pairs (checked), touching_at_start: [[a, b]] (pairs already touching at `from`, such as parts joined face to face or a door \
      on its frame: these stop it only once they pass into each other deeper than they start), touching_parts (where their \
      bodies sit), turning_in_place: [[a, b]] (pairs of touching_at_start with bodies that only turned about their own axis of \
@@ -76,9 +76,8 @@ const MAX_EXACT_BOOLEANS: usize = 48;
 type Onset = (Arc<Document>, f64, Option<&'static str>);
 /// Most gap work over a whole sweep (see `ContactGeometry::gaps`).
 const MAX_WORK: usize = 500_000_000;
-/// Most gap work each side of a limit search takes: a whole turn of curved pins passing into each
-/// other costs about 20 M a sample, some 500 samples a turn (a few seconds). A 32-bit build, the
-/// web, takes half what its `usize` holds, so the work it adds up can still pass it.
+/// Most gap work each side of a limit search takes. A 32-bit build, the web, takes half
+/// what its `usize` holds, so the work it adds up can still pass it.
 const FIND_WORK: usize = {
     let most = MAX_WORK.saturating_mul(40);
     if most > usize::MAX / 2 { usize::MAX / 2 } else { most }
@@ -126,7 +125,7 @@ struct Swept {
     /// Pairs of parts passing into each other at the start deeper than a touch: (a, b, mm).
     overlapping: Vec<(String, String, f64)>,
     pairs: usize,
-    chord: f64,
+    gap_precision: f64,
     /// The design where it stopped.
     doc: Arc<Document>,
 }
@@ -288,8 +287,8 @@ pub(super) fn sweep(s: &mut Session, p: &Value) -> Result<Value> {
         stopped_by,
         samples: r.samples,
         refine_mm: refine,
-        gap_method: "mesh",
-        gap_tolerance_mm: r.chord,
+        gap_method: "brep",
+        gap_tolerance_mm: r.gap_precision,
         pairs: r.pairs,
         touching_at_start: r.touching,
         touching_parts: r.touching_parts,
@@ -400,8 +399,8 @@ pub(super) fn find_limits(s: &mut Session, p: &Value) -> Result<Value> {
         name,
         values,
         refine_mm: refine,
-        gap_method: "mesh".into(),
-        gap_tolerance_mm: first.as_ref().map_or(0.0, |f| f.chord),
+        gap_method: "brep".into(),
+        gap_tolerance_mm: first.as_ref().map_or(0.0, |f| f.gap_precision),
         pairs: first.as_ref().map_or(0, |f| f.pairs),
         touching_at_start: first.as_ref().map(|f| f.touching.clone()).unwrap_or_default(),
         overlapping_at_start: first
@@ -645,8 +644,8 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
     // the earliest and the latest kept (`KEPT_STEPS`) were. The step the volume first grows in is
     // found among them, then halved, each try driven from its clear side as the bisection above (a
     // drive across many steps could put a closed loop on its other branch).
-    // `None`: nothing found, so the meshes' answer stands (the pair's faces are all flat, so the
-    // meshes were exact; no more volume at the end than at the start; an intersection failed
+    // `None`: nothing found, so the first stop stands (the pair's faces are all flat;
+    // no more volume at the end than at the start; an intersection failed
     // before the step was found; the step lies among the samples let go, where the last clear one
     // kept can be far short of it). Otherwise the stop, a placement found clear within that step,
     // with the budget that left it short of `refine`, if one did.
@@ -962,7 +961,7 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
         ran_out: ran,
         overlapping: overlapping.into_values().collect(),
         pairs,
-        chord: geometry.chord(),
+        gap_precision: geometry.gap_precision(),
         doc: t.doc,
     })
 }
@@ -993,7 +992,7 @@ fn unchecked(from: f64, ran: Option<&'static str>, geometry: &ContactGeometry, d
         ran_out: ran,
         overlapping: Vec::new(),
         pairs: geometry.pair_count(),
-        chord: geometry.chord(),
+        gap_precision: geometry.gap_precision(),
         doc,
     }
 }

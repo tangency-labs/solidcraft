@@ -3,17 +3,19 @@
 //! into each other at a sample ([`ContactGeometry::overlaps`]) and closes in on where they first
 //! touch through placements known to be clear ([`ContactGeometry::gap`]), flat parts such as plates
 //! and pins on their outlines ([`solidcraft_feature_contact`]). Interference depth reads the
-//! exact bodies. The gap report still measures the bodies' contact meshes.
+//! exact bodies, as does the gap report.
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::body_values::Penetration;
-use std::cell::{Cell, OnceCell, RefCell};
+use solidcraft_kernel::api::body_values::{BodyGap, Penetration};
+#[cfg(test)]
+use std::cell::Cell;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, OnceLock};
 
 use solidcraft_doc::joints;
 use solidcraft_doc::{Document, IDENTITY, Mat, apply_point, mat_inverse, mat_mul};
 use solidcraft_feature_contact::{FlatPair, MetLayers, Outline, outlines};
-use solidcraft_geom::{Aabb3, Bvh, Mesh};
+use solidcraft_geom::{Aabb3, Mesh};
 use solidcraft_kernel::api::record::Vec3;
 
 use crate::params::bad;
@@ -360,51 +362,8 @@ pub(super) struct ContactDepth {
 /// pair was decided (an exact intersection that failed leaves a pair undecided).
 pub(super) type ContactHits = (Vec<(Member, Member, f64)>, bool);
 
-/// The bodies of a geometry where one placement puts them. A body's mesh is placed the first time
-/// a pair asks for it: most pairs are apart by their boxes alone, and their meshes are not placed.
-struct Placed<'g> {
-    bodies: &'g [CachedBody],
-    frames: Vec<Mat>,
-    /// For each body a box that holds its placed mesh ([`reach_box`]).
-    reach: Vec<Aabb3>,
-    meshes: Vec<OnceCell<(Mesh, Aabb3)>>,
-}
-
-impl<'g> Placed<'g> {
-    fn new(bodies: &'g [CachedBody], frames: Vec<Mat>) -> Self {
-        let reach = bodies.iter().zip(&frames).map(|(body, frame)| reach_box(body, frame)).collect();
-        Placed { bodies, reach, meshes: frames.iter().map(|_| OnceCell::new()).collect(), frames }
-    }
-
-    /// Body `i`'s mesh placed, and its box.
-    fn mesh(&self, i: usize) -> Option<&(Mesh, Aabb3)> {
-        let (body, frame) = (self.bodies.get(i)?, self.frames.get(i)?);
-        Some(self.meshes.get(i)?.get_or_init(|| {
-            #[cfg(test)]
-            PLACED.with(|c| c.set(c.get() + 1));
-            ContactGeometry::placed(body, frame)
-        }))
-    }
-}
-
-/// A box that holds `body`'s contact mesh placed by `frame`: its exact box placed there, grown by how
-/// far the mesh may be off it: twice the record's tolerance, as [`solidcraft_kernel::apart`] grows
-/// it, the mesh's chord, and for rounding a quarter of the least tolerance a pair's boxes are tested
-/// to. Where two such boxes are apart, so are the meshes'.
-/// The whole space where that cannot be told (a box that is empty or not finite).
-fn reach_box(body: &CachedBody, frame: &Mat) -> Aabb3 {
-    let off = 2.0 * body.body.tolerance() + body.chord + 0.25 * 1e-4 * body.size.max(1.0);
-    let reach = placed_box(&body.exact_box, frame).inflated(off);
-    if !body.exact_box.is_empty() && reach.min.is_finite() && reach.max.is_finite() {
-        reach
-    } else {
-        let all = f64::INFINITY;
-        Aabb3 { min: Vec3::new(-all, -all, -all), max: Vec3::new(all, all, all) }
-    }
-}
-
 /// Whether two frames are the same to the bit: a NaN matches only the same NaN, and 0 does not
-/// match -0, so a mesh placed by one is the mesh placed by the other.
+/// match -0, so a depth cached at one placement is used only there.
 fn same_bits(x: &Mat, y: &Mat) -> bool {
     x.iter().flatten().zip(y.iter().flatten()).all(|(p, q)| p.to_bits() == q.to_bits())
 }
@@ -872,19 +831,6 @@ impl ContactGeometry {
         box_distance(&ba.exact_box, &placed_box(&bb.exact_box, &mat_mul(&into_a, fb)))
     }
 
-    /// The bodies where `s` places them.
-    fn place(&self, s: &Session) -> Result<Placed<'_>> {
-        Ok(Placed::new(&self.bodies, self.frames(s)?))
-    }
-
-    /// The mesh of `body` placed by `frame`, and its box.
-    fn placed(body: &CachedBody, frame: &Mat) -> (Mesh, Aabb3) {
-        let positions = body.mesh.positions.iter().map(|p| apply_point(frame, *p)).collect();
-        let mesh = Mesh { positions, triangles: body.mesh.triangles.clone(), ..Mesh::default() };
-        let bounds = mesh.bounds();
-        (mesh, bounds)
-    }
-
     /// The pairs of bodies of set members that pass into each other in `s` (every pair, or the
     /// first found when `all` is false), decided on the exact bodies: their intersection holds
     /// volume. Bodies that only touch, such as a cam and its follower, share none. Only bodies
@@ -1069,14 +1015,14 @@ impl ContactGeometry {
         let mut found: BTreeSet<(MemberKey, MemberKey)> = BTreeSet::new();
         let mut undecided = BTreeSet::new();
         let mut booleans = MAX_INTERSECTIONS;
-        let placed = self.place(s)?;
+        let frames = self.frames(s)?;
         for (i, (_, _, oa, ob)) in self.pairs.iter().enumerate() {
             // Members already found colliding need no more of their bodies tested.
             let key = member_pair(&oa.0, &ob.0);
             if found.contains(&key) {
                 continue;
             }
-            let depth = self.depth(i, &placed, work, budget, None)?;
+            let depth = self.depth(i, &frames, work, budget, None)?;
             // A bracket that does not decide (a face without a depth enclosure, or a depth at the
             // tolerance) leaves the pair to the exact test the drive uses: shared volume.
             let hit = if depth.lower > depth.tolerance {
@@ -1106,8 +1052,8 @@ impl ContactGeometry {
 
     /// Enclose each pair's starting depth, in pair order, at the sweep's resolution.
     pub(super) fn depths(&self, s: &Session, work: &mut usize, budget: usize, tolerance: Option<f64>) -> Result<Vec<ContactDepth>> {
-        let placed = self.place(s)?;
-        (0..self.pairs.len()).map(|i| self.depth(i, &placed, work, budget, tolerance)).collect()
+        let frames = self.frames(s)?;
+        (0..self.pairs.len()).map(|i| self.depth(i, &frames, work, budget, tolerance)).collect()
     }
 
     /// Enclose the depths of pairs the sweep still needs. Skipped pairs cost nothing.
@@ -1119,8 +1065,8 @@ impl ContactGeometry {
         tolerance: f64,
         skip: impl Fn(usize) -> bool,
     ) -> Result<Vec<Option<ContactDepth>>> {
-        let placed = self.place(s)?;
-        (0..self.pairs.len()).map(|i| if skip(i) { Ok(None) } else { self.depth(i, &placed, work, budget, Some(tolerance)).map(Some) }).collect()
+        let frames = self.frames(s)?;
+        (0..self.pairs.len()).map(|i| if skip(i) { Ok(None) } else { self.depth(i, &frames, work, budget, Some(tolerance)).map(Some) }).collect()
     }
 
     /// Whether the bodies of pair `i` stand in `to` as they stood in `from` but for a turn of one
@@ -1216,10 +1162,9 @@ impl ContactGeometry {
     /// Bracket the depth of the bodies of pair `i` in the given placement. A
     /// pair whose bodies stand where they stood when it was last measured, to the bit, is answered
     /// as it was then (a part held still while another moves): its work is counted all the same.
-    fn depth(&self, i: usize, placed: &Placed<'_>, work: &mut usize, budget: usize, tolerance: Option<f64>) -> Result<ContactDepth> {
+    fn depth(&self, i: usize, frames: &[Mat], work: &mut usize, budget: usize, tolerance: Option<f64>) -> Result<ContactDepth> {
         let Some((a, b, _, _)) = self.pairs.get(i) else { return Err(limit("invalid contact geometry pair")) };
-        let (Some(ba), Some(bb), Some(fa), Some(fb)) = (self.bodies.get(*a), self.bodies.get(*b), placed.frames.get(*a), placed.frames.get(*b))
-        else {
+        let (Some(ba), Some(bb), Some(fa), Some(fb)) = (self.bodies.get(*a), self.bodies.get(*b), frames.get(*a), frames.get(*b)) else {
             return Err(limit("invalid contact geometry pair"));
         };
         let tol = tolerance.unwrap_or(1e-4 * ba.size.max(bb.size).max(1.0));
@@ -1263,7 +1208,7 @@ impl ContactGeometry {
 pub(super) struct Gap {
     pub(super) a: Member,
     pub(super) b: Member,
-    /// 0 where they touch or pass into each other.
+    /// Zero where they overlap or the gap is within the measurement's precision of zero.
     pub(super) mm: f64,
     /// The nearest points (world), on a's body and on b's.
     pub(super) at: (Vec3, Vec3),
@@ -1272,55 +1217,39 @@ pub(super) struct Gap {
 }
 
 impl ContactGeometry {
-    /// The gap between each pair of set members whose bodies come within `cutoff` of each
-    /// other in `s` (all pairs with an infinite cutoff), nearest first. Mesh distances: exact
-    /// for flat faces, within [`ContactGeometry::chord`] for curved ones. `work` adds up the
-    /// cost, refused past `budget`.
+    /// The gap between the nearest bodies of each pair of set members in `s`, up to
+    /// `cutoff`, nearest first. The exact solid query charges its polls to `budget`.
     pub(super) fn gaps(&self, s: &Session, cutoff: f64, work: &mut usize, budget: usize) -> Result<Vec<Gap>> {
-        let placed = self.place(s)?;
-        // Each body's placed triangles, made the first time a pair near enough needs them.
-        let tris: Vec<OnceCell<Vec<[Vec3; 3]>>> = self.bodies.iter().map(|_| OnceCell::new()).collect();
-        let tris_of = |i: usize, mesh: &Mesh| Some(tris.get(i)?.get_or_init(|| mesh.triangles.iter().filter_map(|t| mesh.tri(t)).collect()));
-        let mut trees: Vec<Option<Bvh>> = vec![None; self.bodies.len()];
+        let frames = self.frames(s)?;
+        let precision = self.gap_precision();
         let mut nearest: BTreeMap<(MemberKey, MemberKey), Gap> = BTreeMap::new();
         for (a, b, oa, ob) in &self.pairs {
             let key = member_pair(&oa.0, &ob.0);
-            let limit = nearest.get(&key).map_or(cutoff, |g| g.mm.min(cutoff));
-            let (Some(ra), Some(rb)) = (placed.reach.get(*a), placed.reach.get(*b)) else {
-                return Err(limit_error("invalid contact geometry pair"));
+            let closest = nearest.get(&key);
+            let reach = closest.map_or(cutoff, |g| g.mm.max(precision).min(cutoff));
+            let (Some(ba), Some(bb), Some(fa), Some(fb)) = (self.bodies.get(*a), self.bodies.get(*b), frames.get(*a), frames.get(*b)) else {
+                return Err(limit("invalid contact geometry pair"));
             };
-            // Too far whatever the meshes' own boxes are: no mesh is placed for it.
-            if box_distance(ra, rb) > limit {
-                continue;
+            let allowed = budget.saturating_sub(*work);
+            let mut remaining = allowed;
+            let gap = solidcraft_kernel::solid_gap_at((&ba.body, fa), (&bb.body, fb), precision, reach, &mut remaining);
+            *work += allowed - remaining;
+            match gap? {
+                BodyGap::Within { distance, at: [pa, pb] } if closest.is_none_or(|g| distance <= g.mm) => {
+                    nearest.insert(key, Gap { a: oa.clone(), b: ob.clone(), mm: distance, at: (pa, pb), bodies: (*a, *b) });
+                }
+                BodyGap::Apart | BodyGap::Within { .. } => {}
+                _ => return Err(limit(OUT_OF_GAP_WORK)),
             }
-            let (Some((ma, ba)), Some((mb, bb))) = (placed.mesh(*a), placed.mesh(*b)) else {
-                return Err(limit_error("invalid contact geometry pair"));
-            };
-            if box_distance(ba, bb) > limit {
-                continue;
-            }
-            let (Some(ta), Some(tb)) = (tris_of(*a, ma), tris_of(*b, mb)) else {
-                return Err(limit_error("invalid contact geometry pair"));
-            };
-            if trees.get(*b).is_some_and(Option::is_none)
-                && let Some(slot) = trees.get_mut(*b)
-            {
-                *work = work.saturating_add(tb.len());
-                *slot = Some(Bvh::new(&tb.iter().map(tri_box).collect::<Vec<_>>()));
-            }
-            let Some(Some(tree)) = trees.get(*b) else { return Err(limit_error("invalid contact geometry pair")) };
-            let Some((mm, pa, pb)) = mesh_gap(ta, tb, tree, ba, bb, limit, work, budget)? else { continue };
-            nearest.insert(key, Gap { a: oa.clone(), b: ob.clone(), mm, at: (pa, pb), bodies: (*a, *b) });
         }
         let mut out: Vec<Gap> = nearest.into_values().collect();
         out.sort_by(|x, y| x.mm.total_cmp(&y.mm));
         Ok(out)
     }
 
-    /// The most the gaps can be off: the largest chord tolerance of a curved body (0 when every
-    /// body is flat-faced, and the mesh distances are exact).
-    pub(super) fn chord(&self) -> f64 {
-        self.bodies.iter().map(|b| b.chord).fold(0.0, f64::max)
+    /// Absolute gap accuracy, one eighth of the contact band used by the sweep.
+    pub(super) fn gap_precision(&self) -> f64 {
+        self.scale() * (1e-6 / 8.0)
     }
 
     /// The size of the largest body (at least 1 mm): what tolerances scale with.
@@ -1502,18 +1431,6 @@ fn placed_box(local: &Aabb3, frame: &Mat) -> Aabb3 {
     world
 }
 
-fn limit_error(message: &str) -> crate::EngineError {
-    limit(message)
-}
-
-fn tri_box(t: &[Vec3; 3]) -> Aabb3 {
-    let mut b = Aabb3::EMPTY;
-    for p in t {
-        b.add(*p);
-    }
-    b
-}
-
 /// The distance between two boxes (0 where they overlap).
 fn box_distance(a: &Aabb3, b: &Aabb3) -> f64 {
     let axis = |a0: f64, a1: f64, b0: f64, b1: f64| (b0 - a1).max(a0 - b1).max(0.0);
@@ -1521,177 +1438,10 @@ fn box_distance(a: &Aabb3, b: &Aabb3) -> f64 {
     (x * x + y * y + z * z).sqrt()
 }
 
-/// The gap between meshes `a` and `b` (their triangles; `tree` over b's) and their nearest
-/// points, when within `limit` (None: farther). 0 where their surfaces cross, and where one
-/// lies wholly inside the other.
-#[allow(clippy::too_many_arguments)]
-fn mesh_gap(
-    a: &[[Vec3; 3]],
-    b: &[[Vec3; 3]],
-    tree: &Bvh,
-    ba: &Aabb3,
-    bb: &Aabb3,
-    limit: f64,
-    work: &mut usize,
-    budget: usize,
-) -> Result<Option<(f64, Vec3, Vec3)>> {
-    let mut best: Option<(f64, Vec3, Vec3)> = None;
-    // An upper bound to prune with when there is no limit: a vertex of each near the other.
-    let mut bound = limit;
-    if !bound.is_finite() {
-        let centre = bb.center();
-        let near = |list: &[[Vec3; 3]], to: Vec3| list.iter().map(|t| t[0]).min_by(|p, q| p.dist(to).total_cmp(&q.dist(to)));
-        if let Some(pa) = near(a, centre)
-            && let Some(pb) = near(b, pa)
-        {
-            *work = work.saturating_add(a.len() + b.len());
-            bound = pa.dist(pb);
-            best = Some((bound, pa, pb));
-        }
-    }
-    for ta in a {
-        let box_a = tri_box(ta);
-        if box_distance(&box_a, bb) > bound {
-            continue;
-        }
-        // Both callbacks read the bound the other tightens.
-        let (visits, shared) = (Cell::new(0usize), Cell::new(bound));
-        tree.visit(
-            |node| {
-                visits.set(visits.get() + 1);
-                box_distance(node, &box_a) <= shared.get()
-            },
-            |j| {
-                let Some(tb) = b.get(j as usize) else { return };
-                visits.set(visits.get() + 8);
-                let (d, pa, pb) = tri_distance(ta, tb);
-                if d <= shared.get() && best.is_none_or(|(x, _, _)| d < x) {
-                    shared.set(d);
-                    best = Some((d, pa, pb));
-                }
-            },
-        );
-        bound = shared.get();
-        let visits = visits.get();
-        *work = work.saturating_add(visits);
-        if *work > budget {
-            return Err(limit_error(OUT_OF_GAP_WORK));
-        }
-        if bound <= 0.0 {
-            return Ok(best);
-        }
-    }
-    // Wholly inside, no surface crossing: a vertex of one inside the other.
-    let overlap =
-        ba.min.x <= bb.max.x && bb.min.x <= ba.max.x && ba.min.y <= bb.max.y && bb.min.y <= ba.max.y && ba.min.z <= bb.max.z && bb.min.z <= ba.max.z;
-    if overlap {
-        *work = work.saturating_add(a.len() + b.len());
-        for (p, other) in [(a.first().map(|t| t[0]), b), (b.first().map(|t| t[0]), a)] {
-            if let Some(p) = p
-                && super::inside(p, other)
-            {
-                return Ok(Some((0.0, p, p)));
-            }
-        }
-    }
-    Ok(best.filter(|(d, _, _)| *d <= limit))
-}
-
-/// The distance between triangles `a` and `b`, with their nearest points (0 where they cross).
-fn tri_distance(a: &[Vec3; 3], b: &[Vec3; 3]) -> (f64, Vec3, Vec3) {
-    for (x, y) in [(a, b), (b, a)] {
-        for i in 0..3 {
-            if let (Some(p), Some(q)) = (x.get(i), x.get((i + 1) % 3))
-                && let Some(hit) = segment_hits_triangle(*p, *q, y)
-            {
-                return (0.0, hit, hit);
-            }
-        }
-    }
-    let mut best = (f64::INFINITY, a[0], b[0]);
-    let mut keep = |pa: Vec3, pb: Vec3| {
-        let d = pa.dist(pb);
-        if d < best.0 {
-            best = (d, pa, pb);
-        }
-    };
-    for p in a {
-        keep(*p, super::closest(*p, b[0], b[1], b[2]));
-    }
-    for q in b {
-        keep(super::closest(*q, a[0], a[1], a[2]), *q);
-    }
-    for i in 0..3 {
-        for j in 0..3 {
-            let (pa, pb) = segment_closest(a[i], a[(i + 1) % 3], b[j], b[(j + 1) % 3]);
-            keep(pa, pb);
-        }
-    }
-    best
-}
-
-/// Where the segment `p`→`q` hits triangle `t` (endpoints count), if it crosses its plane.
-pub(super) fn segment_hits_triangle(p: Vec3, q: Vec3, t: &[Vec3; 3]) -> Option<Vec3> {
-    let d = q - p;
-    let (e1, e2) = (t[1] - t[0], t[2] - t[0]);
-    let h = d.cross(e2);
-    let det = e1.dot(h);
-    // Parallel (or degenerate): the vertex and edge distances answer it.
-    if det.abs() < 1e-12 * e1.len().max(1e-300) * e2.len().max(1e-300) * d.len().max(1e-300) {
-        return None;
-    }
-    let f = 1.0 / det;
-    let sv = p - t[0];
-    let u = f * sv.dot(h);
-    if !(0.0..=1.0).contains(&u) {
-        return None;
-    }
-    let qv = sv.cross(e1);
-    let v = f * d.dot(qv);
-    if v < 0.0 || u + v > 1.0 {
-        return None;
-    }
-    let along = f * e2.dot(qv);
-    (0.0..=1.0).contains(&along).then(|| p + d * along)
-}
-
-/// The nearest points of segments p1q1 and p2q2.
-fn segment_closest(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) -> (Vec3, Vec3) {
-    let (d1, d2, r) = (q1 - p1, q2 - p2, p1 - p2);
-    let (a, e, f) = (d1.dot(d1), d2.dot(d2), d2.dot(r));
-    let eps = 1e-24;
-    let (s, t) = if a <= eps && e <= eps {
-        (0.0, 0.0)
-    } else if a <= eps {
-        (0.0, (f / e).clamp(0.0, 1.0))
-    } else {
-        let c = d1.dot(r);
-        if e <= eps {
-            ((-c / a).clamp(0.0, 1.0), 0.0)
-        } else {
-            let b = d1.dot(d2);
-            let denom = a * e - b * b;
-            let mut s = if denom > eps * a * e { ((b * f - c * e) / denom).clamp(0.0, 1.0) } else { 0.0 };
-            let mut t = (b * s + f) / e;
-            if t < 0.0 {
-                t = 0.0;
-                s = (-c / a).clamp(0.0, 1.0);
-            } else if t > 1.0 {
-                t = 1.0;
-                s = ((b - c) / a).clamp(0.0, 1.0);
-            }
-            (s, t)
-        }
-    };
-    (p1 + d1 * s, p2 + d2 * t)
-}
-
 #[cfg(test)]
 thread_local! {
     /// Pairs [`ContactGeometry::depth`] measured on the exact bodies (tests).
     static MEASURED: Cell<usize> = const { Cell::new(0) };
-    /// Meshes [`Placed::mesh`] placed (tests).
-    static PLACED: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Counts for tests: positions drives checked and placed, and a smaller check budget a test sets.
