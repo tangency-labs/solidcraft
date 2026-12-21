@@ -346,6 +346,66 @@ impl KnotLines {
         [self.u.contains(&uv.x), self.v.contains(&uv.y)]
     }
 
+    /// Whether this surface has no interior `C0` knot lines in the domain.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.u.is_empty() && self.v.is_empty()
+    }
+
+    /// Parameter zero for `direction` (`EFF_ZERO_PARAM` times the surface's knot range).
+    #[must_use]
+    pub fn zero(&self, direction: SurfParamType) -> f64 {
+        if direction == SurfParamType::U {
+            self.zero[0]
+        } else {
+            self.zero[1]
+        }
+    }
+
+    /// Any `u = knot` and `v = knot` lines within parameter zero of `uv`.
+    #[must_use]
+    pub fn within_zero(&self, uv: Point2) -> [Option<KnotLine>; 2] {
+        let find = |direction: SurfParamType, x: f64, knots: &[f64], zero: f64| {
+            knots
+                .iter()
+                .copied()
+                .find(|&knot| (x - knot).abs() <= zero)
+                .map(|knot| KnotLine { direction, knot })
+        };
+        [
+            find(SurfParamType::U, uv.x, &self.u, self.zero[0]),
+            find(SurfParamType::V, uv.y, &self.v, self.zero[1]),
+        ]
+    }
+
+    /// All lines with `a` strictly outside parameter zero on one side and `b` strictly on the
+    /// other side, sorted by ascending fraction along the straight step from `a` to `b`.
+    ///
+    /// A point `a` already within parameter zero of a knot line is on that line, not approaching
+    /// it from the other side, so departing steps from a knot line are not clipped back onto it.
+    #[must_use]
+    pub fn crossed_sorted(&self, a: Point2, b: Point2) -> Vec<(f64, KnotLine)> {
+        let mut out = Vec::new();
+        for (direction, knots, from, to, zero) in [
+            (SurfParamType::U, &self.u, a.x, b.x, self.zero[0]),
+            (SurfParamType::V, &self.v, a.y, b.y, self.zero[1]),
+        ] {
+            for &knot in knots {
+                let separates =
+                    (from < knot - zero && knot < to) || (to < knot && knot < from - zero);
+                if !separates {
+                    continue;
+                }
+                let fraction = (knot - from) / (to - from);
+                if fraction.is_finite() {
+                    out.push((fraction, KnotLine { direction, knot }));
+                }
+            }
+        }
+        out.sort_by(|(fa, _), (fb, _)| fa.total_cmp(fb));
+        out
+    }
+
     /// The line with `a` and `b` strictly on its two sides that the straight step from
     /// `a` to `b` reaches first; `None` when no line separates them (a point on a line is
     /// on neither side of it).

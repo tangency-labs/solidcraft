@@ -1,1 +1,0 @@
-offset: a trim pair whose curve and pcurve chains have unequal Bézier domains that both cover the range now certifies by the composed trim-gap bound, which before applied only to chains with the same ends, so a proved gap, and the edge tolerance set from it, can differ (curve_surface_gap composed_trim_gap_bound)

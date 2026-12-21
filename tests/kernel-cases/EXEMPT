@@ -57,6 +57,7 @@ bend_note.list                    bend notes: no geometry, tested in crates/engi
 bend_note.place                   bend notes: no geometry, tested in crates/engine/src/cmd/sheet_tests.rs
 body.collision                    URDF collision shape: no geometry built (crates/engine/src/cmd/urdf_tests.rs)
 body.edge_lines                   display only: which bodies draw their edge lines (crates/engine/src/cmd/component_properties_tests.rs)
+body.mass                         which bodies add mass: no geometry built, tested in crates/engine/src/cmd/component_properties_tests.rs (a_body_left_out_of_the_mass_weighs_nothing)
 body.print_faces                  reports which bodies have a print face; crates/engine/src/cmd/print_face.rs tests
 body.remove_history               timeline bookkeeping: the body's B-rep kept as a base feature (crates/engine/src/cmd/edit_tests.rs)
 body.rename                       a body name
@@ -71,7 +72,9 @@ browser.move                      the browser tree: order, groups and folding
 browser.opacity                   display only: crates/engine/src/cmd/browser.rs tests
 browser.order                     the browser tree: order, groups and folding
 browser.rename_group              the browser tree: order, groups and folding
+browser.show_all                  visibility only: crates/engine/src/cmd/browser.rs tests
 browser.show_hidden_at            visibility only: crates/engine/src/cmd/browser.rs tests
+browser.swap_visibility           visibility only: crates/engine/src/cmd/browser.rs tests (swap_visibility_*)
 browser.toggle_planes             the browser: crates/engine/src/cmd/browser.rs tests
 browser.toggle_reference          the browser: crates/engine/src/cmd/browser.rs tests
 browser.ungroup                   the browser tree: order, groups and folding
@@ -198,6 +201,7 @@ drawing.note.inspect              a drawing: its tests in crates/engine/src/cmd/
 drawing.object.move               a drawing: its tests in crates/engine/tests/unit/cmd/drawing_object_tests.rs
 drawing.open                      a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.open_file                 a drawing file (.scdwg): tested in crates/engine/src/cmd/drawing_tests.rs (a_drawing_file_opens_*)
+drawing.parts_list.renumber       a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.pattern.delete            paper hatch patterns: crates/engine/src/cmd/drawing_tests.rs
 drawing.pattern.import            paper hatch patterns: crates/engine/src/cmd/drawing_tests.rs and crates/io/src/pat_tests.rs
 drawing.pattern.inspect           paper hatch patterns: crates/engine/src/cmd/drawing_tests.rs
@@ -300,6 +304,7 @@ file.verify_export                checks a drawing export's provenance stamp aga
 form.blend.export                  Forms interchange: blender_surface_export_evaluates_refinement_matching_profiles_and_staged_forms_without_finishing in crates/engine/src/cmd/forms_prototype.rs
 form.blend.import                  Forms interchange: blender_import_stages_independent_forms_and_export_retains_saved_source_and_world_frame in crates/engine/src/cmd/forms_prototype.rs
 form.edit                          Forms editing: hierarchical_face_drag_keeps_one_undo_step_and_reopens_from_design in crates/engine/src/cmd/forms_prototype.rs
+form.edit_face                     Forms Edit Face: form_mode_keeps_the_edit_face_through_a_whole_cage_scale_and_its_undo in crates/engine/src/cmd/edit_face_tests.rs
 form.pipe                          Forms construction: pipe_path_preview_saved_recompute_sculpt_freeze_and_regeneration_are_undoable in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.close              Forms editing and history in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.commit             Forms finishing: matched_open_tools_cap_for_join_and_cut_and_reopen_without_changing_the_source_cage in crates/engine/src/cmd/forms_prototype.rs
@@ -372,6 +377,7 @@ inspect.compare_picture           display analysis: a picture compared with the 
 inspect.control_net               display of a read query: crates/engine/tests/unit/cmd/control_net_tests.rs
 inspect.control_net_check         exact read query: crates/engine/tests/unit/cmd/control_net_tests.rs, crates/engine/tests/unit/schema/control_net_tests.rs, solidcore-kernel nurbs::net_check and solidcore-ops surface_cvs tests
 inspect.curvature_map             display analysis: shading
+inspect.distance_to_body          exact read query: crates/engine/src/schema/inspect_tests.rs signed distances, trimmed rims, placements, tolerance and invalid inputs
 inspect.environment_map           display analysis: shading
 inspect.face_kernel_info          read-only query: tested in crates/engine/src/tests.rs and crates/kernel-solidcore/src/face_debug_tests.rs
 inspect.fastener_rationalize      read-only query: tested in crates/engine/tests/unit/cmd/fastener_rationalize_tests.rs
@@ -403,8 +409,12 @@ library.create                    material libraries: tested in crates/engine/sr
 library.entry.add                 material libraries: tested in crates/engine/src/cmd/libraries_tests.rs
 library.entry.copy                material libraries: tested in crates/engine/src/cmd/libraries_tests.rs
 library.entry.edit                material libraries: tested in crates/engine/src/cmd/libraries_tests.rs
+library.entry.favorite            material libraries: tested in crates/engine/src/cmd/libraries_tests.rs
 library.entry.list                material libraries: tested in crates/engine/src/cmd/libraries_tests.rs
+library.entry.picks               material libraries: tested in crates/engine/src/cmd/libraries_tests.rs
 library.entry.remove              material libraries: tested in crates/engine/src/cmd/libraries_tests.rs
+library.entry.status              material libraries: tested in crates/engine/src/cmd/libraries_tests.rs
+library.entry.update              material libraries: tested in crates/engine/src/cmd/libraries_tests.rs
 library.export                    material and appearance libraries
 library.inspect                   material and appearance libraries
 library.places.add                material libraries: tested in crates/engine/src/cmd/libraries_tests.rs
@@ -903,8 +913,12 @@ weld.import_points                places a CSV file's spot-weld points and build
 weld.sequence                     the design's weld sequence, a list of weld ids, no geometry: crates/engine/src/schema/weld.rs::tests::weld_sequence_is_set_read_undone_and_left_by_a_deleted_weld
 weld.size_up_to                   a fillet's size up to a picked edge, face or vertex, measured on the parts: crates/feature-weld/src/weld_build_tests.rs and crates/engine/src/schema/weld.rs
 weld.status                       reads where each weld stands with its parts, nothing saved: crates/doc/src/weld_follow_tests.rs and crates/engine/src/schema/weld.rs
+weld.suppress                     marks weld records suppressed, no geometry: crates/engine/src/schema/weld.rs::tests::weld_suppress_and_symbol_delete
+weld.symbol.delete                marks weld symbols deleted, no geometry: crates/engine/src/schema/weld.rs::tests::weld_suppress_and_symbol_delete
+weld.symbol.look                  sets how weld symbols are drawn in the 3D view, a display record, no geometry: crates/engine/src/schema/weld.rs::tests::weld_symbol_look
 weld.symbol.place                 moves a weld symbol's 3D place, no geometry: crates/engine/src/schema/weld.rs::tests::weld_symbol_place
 weld.symbol.visibility            hides or shows one weld's symbol on its own, a display record, no geometry: crates/engine/src/schema/weld.rs::tests::weld_symbol_visibility
+weld.to_bodies                    copies built weld beads, graded with the weld builders in crates/feature-weld/src/weld_*_tests.rs, into bodies: crates/engine/src/tests.rs::tests::a_weld_converted_to_a_body_keeps_its_look_until_it_is_changed
 window.options.use_as_default     copies pop-out presentation settings to preferences; no geometry
 
 # Commands that make or change geometry and have no case yet. This section only shrinks: the

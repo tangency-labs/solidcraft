@@ -1545,3 +1545,25 @@ fn pulled_form_acceptance_reopens_as_the_same_editable_solid() {
     assert_eq!(edit["points"].as_array().unwrap(), pulled);
     assert_eq!(edit["faces"].as_array().unwrap(), faces);
 }
+
+#[test]
+fn eval_reports_line_contact_notice_for_cylinders_overlapping_by_one_tolerance() {
+    let dir = Scratch::new();
+    let script = dir.0.join("script.json");
+    std::fs::write(
+        &script,
+        json!({"commands": [
+            {"command": "solid.cylinder", "params": {"radius": 5, "height": 60, "base": [26, 0, -30], "operation": "new", "body_name": "Cyl"}},
+            {"command": "solid.cylinder", "params": {"radius": 5, "height": 60, "base": [35.99999, 0, -30], "operation": "join", "targets": ["Cyl"]}}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let evaluated = json_output(cli().arg("eval").arg(&script).output().unwrap());
+    assert_eq!(evaluated["body_count"], 2, "{evaluated}");
+    let row = &evaluated["timeline"][1];
+    assert_eq!(row["notice"]["contact"], "along_line", "{row}");
+    assert_eq!(row["notice"]["message"], "These bodies only touch along a line, so they were kept as separate bodies.", "{row}");
+    assert_eq!(row["notice"]["action"]["params"]["set"], json!({"touching": "one_body"}), "{row}");
+    assert!(evaluated["timeline"][0].get("notice").is_none(), "{evaluated}");
+}

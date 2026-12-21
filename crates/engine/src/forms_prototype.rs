@@ -72,6 +72,30 @@ pub(crate) struct RepairContext {
     pub moves: std::collections::BTreeMap<u64, crate::doc::Mat>,
 }
 
+/// The face a Form-mode Edit Face edits, and its net as the cage started: Finish turns each cage
+/// point's move into the moves of the net points it stands for.
+#[derive(Clone, Debug)]
+pub struct EditFaceSource {
+    /// The body, by its model name.
+    pub body: String,
+    /// The face's pick: a point on it in the body's frame.
+    pub face: [f64; 3],
+    /// The net's point counts along u and v.
+    pub count: [usize; 2],
+    /// For each net point, row by row (u index major), the cage point that stands for it: a
+    /// closed face's seam twins share one.
+    pub point_of: Vec<usize>,
+    /// The cage's points as the session started, in the body's frame.
+    pub start: Vec<Vec3>,
+    /// What each side of the face keeps (`surface.edit_face`'s locks), as given.
+    pub locks: Value,
+    /// Convert to freeform was picked: an analytic face is edited on its exact NURBS form.
+    pub freeform: bool,
+    /// Where the body is shown (its occurrence's placement) as the session opened: the cage,
+    /// in the body's frame, is placed there, and Finish reads its points back through it.
+    pub frame: crate::doc::forms::Placement,
+}
+
 #[derive(Clone)]
 pub struct Form {
     /// Transient viewport choice. Never part of the design or of sculpt history.
@@ -100,6 +124,12 @@ pub struct Form {
     pub symmetry: Option<solidcraft_feature_forms::symmetry::Symmetry>,
     /// Logical point IDs that edits leave where they are, closed under the symmetry partners.
     pub frozen: BTreeSet<usize>,
+    /// What Finish makes, as the entry or the card chose it; None for a Form saved before the
+    /// choice (closed makes a solid, open a surface). Not part of the sculpt history.
+    pub result: Option<crate::doc::forms::FormResult>,
+    /// Edit Face in Form mode: the cage is a face's control net, and Finish adds an Edit Face
+    /// feature (`surface.edit_face`) instead of a Form. Not saved with any Form.
+    pub edit_face: Option<Box<EditFaceSource>>,
     pub editing_feature: Option<u64>,
     pub surface: Arc<SurfacePreview>,
     pub levels: usize,
@@ -350,6 +380,7 @@ impl Form {
                 profile: None,
                 matching: None,
                 frozen: Default::default(),
+                result: None,
             },
             levels,
             None,
@@ -358,7 +389,7 @@ impl Form {
     pub fn from_definition(definition: crate::doc::forms::Definition, levels: usize, editing_feature: Option<u64>) -> Result<Self> {
         crate::doc::forms::validate_frozen(&definition)?;
         crate::doc::forms::validate_frozen_controls(&definition)?;
-        let crate::doc::forms::Definition { imported, pipe, profile, matching, placement, cage, parameters, symmetry, hierarchy, frozen } =
+        let crate::doc::forms::Definition { imported, pipe, profile, matching, placement, cage, parameters, symmetry, hierarchy, frozen, result } =
             definition;
         if symmetry.is_some() && hierarchy.as_ref().is_some_and(|h| h.has_trim_wall()) {
             return Err(error("trim walls require symmetry off"));
@@ -418,6 +449,8 @@ impl Form {
             parameters,
             symmetry,
             frozen,
+            result,
+            edit_face: None,
             editing_feature,
             surface: Arc::new(surface),
             levels,
@@ -476,6 +509,7 @@ impl Form {
             symmetry: self.symmetry.clone(),
             hierarchy: self.hierarchy.clone(),
             frozen: self.frozen.clone(),
+            result: self.result,
         }
     }
     pub fn apply_matching(&mut self, definition: crate::doc::forms::Definition, report: solidcraft_feature_forms::matching::Report) -> Result<()> {
@@ -1349,7 +1383,7 @@ impl Form {
             "consumed_features":self.consumed.keys().copied().collect::<Vec<_>>(),
             "imported":self.imported,"hierarchy":self.hierarchy,"pipe":self.pipe,"pipe_segments":self.pipe_segments,"profile":self.profile,"matching":self.matching,"match_report":self.match_report,
             "edge_creases":self.cage.edge_creases,"vertex_creases":self.cage.vertex_creases,
-            "symmetry":self.symmetry.as_ref().and_then(|s|s.own_plane()),"frozen":self.frozen,
+            "symmetry":self.symmetry.as_ref().and_then(|s|s.own_plane()),"frozen":self.frozen,"result":self.result.map(|r| r.name()),
             "symmetry_plane":self.symmetry_plane().map(|(origin,normal)|json!({"origin":[origin.x,origin.y,origin.z],"normal":[normal.x,normal.y,normal.z]})),
             "symmetry_axis":self.symmetry_axis().map(|(origin,dir,sectors)|json!({"origin":[origin.x,origin.y,origin.z],"dir":[dir.x,dir.y,dir.z],"sectors":sectors})),
             "levels":self.levels,"triangles":self.surface.mesh.triangles.len(),"undo":self.undo.len(),"redo":self.redo.len(),"revision":self.revision})
@@ -1397,6 +1431,7 @@ impl Form {
             && self.parameters == other.parameters
             && self.symmetry == other.symmetry
             && self.frozen == other.frozen
+            && self.result == other.result
             && self.hierarchy == other.hierarchy
             && self.matching == other.matching
             && self.profile == other.profile
@@ -1407,10 +1442,25 @@ impl Form {
         self.tool_original.is_some()
     }
 
+    /// Sets what Finish makes. The fitted CAD changes with it, so previews are made again.
+    pub fn set_result(&mut self, result: Option<crate::doc::forms::FormResult>) {
+        if result != self.result {
+            self.result = result;
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+    /// The staged Finish options with what Finish makes, as `form.prototype.finish_options` answers.
+    pub fn finish_options_reply(&self) -> crate::schema::forms_prototype::FinishOptions {
+        crate::schema::forms_prototype::FinishOptions { result: self.result.map(Into::into), ..self.finish_options.clone() }
+    }
     pub(crate) fn update_finish_options(&mut self, update: crate::schema::forms_prototype::FinishOptions) {
+        if let Some(result) = update.result {
+            self.set_result(Some(result.into()));
+        }
         let next = crate::schema::forms_prototype::FinishOptions {
             tolerance: update.tolerance.or_else(|| self.finish_options.tolerance.clone()),
             operation: update.operation.or_else(|| self.finish_options.operation.clone()),
+            result: None,
         };
         if next != self.finish_options {
             self.finish_options = next;
