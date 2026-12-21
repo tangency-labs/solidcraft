@@ -184,6 +184,46 @@ fn a_straight_rail_tapering_similar_sections_gives_the_frustum() {
     assert!(off <= 1e-9, "{off}");
 }
 
+/// The frustum's rail starting 8e-6 off the first section's corner, inside the body's zone
+/// tolerance (1e-5) that admits it but past the loft's tolerance (1e-6): the stations are nudged
+/// onto the section there, so the skin cannot come nearer the rail than the nudge. The span is
+/// held to the tolerance plus the nudge and the loft builds, where before it refined to the wire
+/// cap and was refused (#35707). Away from the first section the skin follows the rail.
+#[test]
+fn a_rail_admitted_off_a_section_by_more_than_the_tolerance_still_builds() {
+    let mut k = Kernel::default();
+    let at = |s: f64, z: f64| {
+        [
+            Point3::new(s, 0.0, z),
+            Point3::new(s, s, z),
+            Point3::new(0.0, s, z),
+        ]
+    };
+    let [a0, a1, a2] = at(1.0, 0.0);
+    let [b0, b1, b2] = at(2.0, 10.0);
+    let lower = [line(a0, a1), line(a1, a2)];
+    let upper = [line(b0, b1), line(b1, b2)];
+    let sections = [
+        RailSection {
+            origin: a0,
+            normal: Vec3::Z,
+            curves: lower.iter().collect(),
+        },
+        RailSection {
+            origin: b0,
+            normal: Vec3::Z,
+            curves: upper.iter().collect(),
+        },
+    ];
+    let off = 8e-6;
+    let rail = line(Point3::new(1.0 + off, 0.0, 0.0), b0);
+    let opts = RailLoftOptions::new(1e-6);
+    let made = loft_rails(&mut k, &sections, &[&rail], &opts).unwrap();
+    assert!(made.bounds[0] <= 1e-6 + off + 1e-12, "{:?}", made.bounds);
+    let worst = sampled_off(&k, &made, &rail, 50);
+    assert!(worst <= 1e-6 + off, "{worst}");
+}
+
 /// The rectangle and trapezoid lie on perpendicular planes. Their corresponding
 /// corners interpolate to nonplanar closed wires, which are valid skin sections.
 /// At x in [-2, 2], the YZ area is (20 * (22.5 + 1.25*x) - 10^2) / 2:

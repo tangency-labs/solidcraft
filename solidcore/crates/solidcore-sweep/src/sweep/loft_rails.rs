@@ -60,7 +60,11 @@
 //! neighbouring stations, the distance between the skin and the rail is bounded
 //! ([`certificate::span_bound`]): every point of the rail's arc there is proved within the
 //! bound of the skin, and a curve of the skin within it of the rail. A span whose bound is above
-//! the tolerance gets a station at its middle, and the loft is skinned and bounded again. This
+//! the tolerance gets a station at its middle, and the loft is skinned and bounded again. A rail
+//! admitted a hair off a section's curves (within the body's zone tolerance, which can be coarser
+//! than the loft's) is nudged onto them there, so near that section the skin stands off the rail
+//! by the nudge: a span is held to the tolerance plus the larger nudge at its two wires, the
+//! nudge taken `f` of the way between its sections as the stations take it (#35707). This
 //! terminates by construction: each round adds a station, and past the caller's
 //! [`RailLoftOptions::max_wires`] the loft is refused, naming the bound reached, the tolerance
 //! asked and the stations used ([`crate::error::sweep::SweepFailure::RailPastStationCap`]). No
@@ -1583,6 +1587,19 @@ impl<'a> Loft<'a> {
         Ok((centroid(&self.plain(v)?)?, d))
     }
 
+    /// How far rail `r`'s guided point is nudged off the rail at the wire `f` of the way across
+    /// span `i`: the nudges at the span's sections taken `f` of the way, as [`Self::station`]
+    /// takes them, its length rounded up. Zero for a rail or span it has no anchors for.
+    fn nudge_at(&self, r: usize, i: usize, f: f64) -> f64 {
+        let Some(anchors) = self.anchors.get(r) else {
+            return 0.0;
+        };
+        let (Some(a0), Some(a1)) = (anchors.get(i), anchors.get(i + 1)) else {
+            return 0.0;
+        };
+        (a0.nudge * (1.0 - f) + a1.nudge * f).length() * (1.0 + 4.0 * f64::EPSILON)
+    }
+
     /// The station `f` of the way across span `i`, at loft parameter `v`, and per rail the
     /// point it lands on (the rail's crossing, nudged) and that crossing's rail parameter.
     fn station(&self, k: &Kernel, i: usize, f: f64) -> Result<StationAt> {
@@ -1955,6 +1972,7 @@ pub fn loft_rails_space(
         rails,
         opts,
         loft.tolerance,
+        &|r: usize, i: usize, f: f64| loft.nudge_at(r, i, f),
         &mut |k: &Kernel, i: usize, f: f64| loft.station(k, i, f),
     )
 }
@@ -2086,6 +2104,8 @@ pub fn sweep_two_rails(
         &rail_list,
         opts,
         tolerance,
+        // a profile's ends start on the rails: nothing is nudged
+        &|_: usize, _: usize, _: f64| 0.0,
         &mut |k: &Kernel, _span: usize, f: f64| sweep.station(k, f),
     )?;
     if swapped {
@@ -2186,6 +2206,8 @@ impl Birail<'_> {
 /// wires skinned, each rail bounded against the skin on every span between neighbouring wires,
 /// and a span whose bound is above the tolerance given a station at its middle, until every
 /// span is certified; past [`RailLoftOptions::max_wires`] refused, naming the bound reached.
+/// `nudge(rail, span, f)` is how far that rail's guided point is nudged off the rail at the
+/// wire `(span, f)`: a span is held to the tolerance plus the larger nudge at its two wires.
 ///
 /// # Errors
 ///
@@ -2198,6 +2220,7 @@ fn skin_and_certify(
     rails: &[&Curve],
     opts: &RailLoftOptions,
     tolerance: f64,
+    nudge: &dyn Fn(usize, usize, f64) -> f64,
     station: &mut dyn FnMut(&Kernel, usize, f64) -> Result<StationAt>,
 ) -> Result<RailedLoft> {
     // one station at each span's middle
@@ -2227,7 +2250,7 @@ fn skin_and_certify(
         }
         wires.sort_by(|a, b| a.span.cmp(&b.span).then(a.f.total_cmp(&b.f)));
         let skin = skin_of(k, &wires, opts)?;
-        let (bounds, failing) = certify(k, &skin, &wires, rails, tolerance)?;
+        let (bounds, failing) = certify(k, &skin, &wires, rails, tolerance, nudge)?;
         reached = bounds.iter().copied().fold(0.0_f64, |worst, bound| {
             if bound.is_finite() {
                 worst.max(bound)
@@ -2284,13 +2307,15 @@ fn skin_through(
 }
 
 /// Per rail the largest bound between it and the skin over all spans between neighbouring
-/// wires, and the spans (by their first wire) whose bound is above `tol`.
+/// wires, and the spans (by their first wire) whose bound is above `tol` plus the larger
+/// `nudge` at their two wires ([`skin_and_certify`]).
 fn certify(
     k: &Kernel,
     skin: &SkinPrimitive,
     wires: &[Wire],
     rails: &[&Curve],
     tol: f64,
+    nudge: &dyn Fn(usize, usize, f64) -> f64,
 ) -> Result<(Vec<f64>, Vec<usize>)> {
     let mut bounds = Vec::new();
     let mut failing: Vec<usize> = Vec::new();
@@ -2327,11 +2352,19 @@ fn certify(
         }
         let mut worst = 0.0_f64;
         for j in 0..wires.len().saturating_sub(1) {
-            let (Some(&(ta, qa)), Some(&(tb, _)), Some(fa), Some(fb)) =
-                (hits.get(j), hits.get(j + 1), feet.get(j), feet.get(j + 1))
-            else {
+            let (Some(&(ta, qa)), Some(&(tb, _)), Some(fa), Some(fb), Some(wa), Some(wb)) = (
+                hits.get(j),
+                hits.get(j + 1),
+                feet.get(j),
+                feet.get(j + 1),
+                wires.get(j),
+                wires.get(j + 1),
+            ) else {
                 continue;
             };
+            // the span's tolerance, the sum rounded up
+            let allowed =
+                (tol + nudge(r, wa.span, wa.f).max(nudge(r, wb.span, wb.f))) * (1.0 + f64::EPSILON);
             // the span's surface: the one both ends lie nearest at once (the least of the larger
             // of their two distances; a rail along an edge between two faces lies on both, and
             // either serves: the bound holds on any)
@@ -2366,10 +2399,10 @@ fn certify(
                 qa,
                 certificate::Node { t: ta, uv: uva },
                 certificate::Node { t: tb, uv: uvb },
-                tol,
+                allowed,
             )?;
             worst = worst.max(bound);
-            if bound > tol && !failing.contains(&j) {
+            if bound > allowed && !failing.contains(&j) {
                 failing.push(j);
             }
         }
