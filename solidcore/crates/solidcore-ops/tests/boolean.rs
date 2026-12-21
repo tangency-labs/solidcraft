@@ -16191,6 +16191,8 @@ fn issue_32736_bspline_solid() -> Body {
 fn bspline_slab_cut_at_z2_refuses_with_operand_self_intersects_faces_24_and_35() {
     all_fixes();
     let solid = issue_32736_bspline_solid();
+    let tolerance = solid.tolerance().unwrap();
+    let (reference, order) = solid.copy_with_order(&solid.own_order()).unwrap();
     let slab = make_box([-50.0, -50.0, 2.0], [100.0, 100.0, 40.0]).unwrap();
     let err = boolean(solid, slab, BooleanOp::Subtract).unwrap_err();
     match err {
@@ -16206,14 +16208,16 @@ fn bspline_slab_cut_at_z2_refuses_with_operand_self_intersects_faces_24_and_35()
                 at.iter().all(|c| c.is_finite()),
                 "crossing point finite: {at:?}"
             );
-            // The transverse crossing curve of patches 24 and 35 passes through
-            // (15.1306, -2.5753, 2.0257) inside their overlap box.
-            assert!(
-                (at[0] - 15.1306).abs() <= 0.05
-                    && (at[1] - -2.5753).abs() <= 0.05
-                    && (at[2] - 2.0257).abs() <= 0.05,
-                "crossing point {at:?} moved off the faces 24/35 crossing"
-            );
+            // Both trimmed patches must contain the witness within the input record tolerance.
+            for face in [24, 35] {
+                assert!(
+                    reference
+                        .point_on_face(&order, face, at, tolerance)
+                        .unwrap()
+                        .is_some(),
+                    "crossing point {at:?} is off original face {face}"
+                );
+            }
         }
         other => panic!("expected OperandSelfIntersects naming faces 24 and 35, got: {other:?}"),
     }
@@ -16226,6 +16230,7 @@ fn bspline_slab_cut_at_z2_refuses_with_operand_self_intersects_faces_24_and_35()
 fn bspline_slab_cut_at_z4_still_cuts_as_on_main() {
     all_fixes();
     let solid = issue_32736_bspline_solid();
+    let tolerance = solid.tolerance().unwrap();
     let full_vol = solid.volume(1e-6).unwrap();
     let slab = make_box([-50.0, -50.0, 4.0], [100.0, 100.0, 40.0]).unwrap();
     let cut = boolean(solid, slab, BooleanOp::Subtract)
@@ -16240,6 +16245,11 @@ fn bspline_slab_cut_at_z4_still_cuts_as_on_main() {
         [faces, edges, vertices],
         [1588, 3247, 1661],
         "z = 4 cut topology must match main exactly"
+    );
+    let (_, upper) = cut.bounds().unwrap();
+    assert!(
+        (upper[2] - 4.0).abs() <= tolerance,
+        "the slab cuts at z = 4, got upper bound {upper:?}"
     );
     // Euler characteristic for a genus-0 closed solid: V - E + F = 2.
     assert_eq!(
