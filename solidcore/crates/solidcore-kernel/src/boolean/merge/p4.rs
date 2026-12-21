@@ -3452,7 +3452,28 @@ fn editing_stages(
             None,
         )?;
     }
+    // Not upstream (tangency-labs/solidcraft#33520): the regions the merge left untouched (no
+    // merge data, joined to none) are the first operand's own, whose flags are right; the
+    // nesting's alternation below is wrong for a body of more than one solid region (a solid
+    // region inside another, their shared faces bounding material on both sides), so their
+    // flags are kept.
+    let untouched: Vec<(RegionId, i32)> = bp::regions(primary, None)?
+        .into_iter()
+        .filter(|&r| {
+            merge_data(
+                attributes,
+                intersector.object_key(false, MergeEntity::Region(r)),
+            )
+            .is_none()
+                && !joined.contains(&r)
+                && primary.infinite_region() != Some(r)
+        })
+        .map(|r| Ok((r, void(primary, r)?)))
+        .collect::<Result<_>>()?;
     put_outer_shells_first(kernels, primary, operation)?;
+    for (r, flag) in untouched {
+        primary.region_mut(r)?.set_is_void(flag);
+    }
     intersector.propagate_regions(kernels, primary, other, attributes, operation)?;
     // #2963: remove only an extraneous cone sheet in an otherwise solid result.
     // Region flags alone are provisional during extrusion and cannot prove this.
