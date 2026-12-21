@@ -195,6 +195,7 @@ pub use dxf::read_dxf;
 pub use dxf::read_dxf_counting;
 pub use dxf::read_dxf_file;
 pub use dxf::read_dxf_file_with_profile;
+pub use dxf::read_dxf_sketch_file;
 pub use dxf::read_dxf_thinned;
 pub use dxf::write_dxf;
 pub use dxf::write_dxf_entities;

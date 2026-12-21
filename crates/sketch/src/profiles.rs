@@ -86,6 +86,25 @@ pub struct Profile {
 }
 
 impl Profile {
+    /// Construct a standalone profile directly from a closed [`Region2`] (for custom imported
+    /// sections that did not originate from an in-document sketch).
+    pub fn from_region(region: Region2) -> Self {
+        let area = region.area();
+        let centroid = region.centroid();
+        Self {
+            region,
+            outer_curves: Vec::new(),
+            outer_alternates: Vec::new(),
+            hole_curves: Vec::new(),
+            area,
+            centroid,
+            complete_outer: None,
+            complete_holes: None,
+            hull: OnceLock::new(),
+            outline: OnceLock::new(),
+        }
+    }
+
     /// Whole source boundaries, certified by complete graph-piece coverage. Crossings that
     /// subdivide the boundary, missing spans and unknown sampled geometry cannot acquire it.
     pub fn whole_curve_boundaries(&self) -> Option<(Vec<String>, Vec<Vec<String>>)> {

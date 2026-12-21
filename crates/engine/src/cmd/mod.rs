@@ -330,6 +330,7 @@ mod frame_end_cap;
 mod frame_end_plate;
 mod frame_gusset;
 mod frame_joint_plate;
+pub mod frame_profile_file;
 mod frame_rotate_member;
 mod free_occurrences;
 mod gear_profile;

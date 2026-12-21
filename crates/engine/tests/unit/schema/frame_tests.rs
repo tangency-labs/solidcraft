@@ -65,6 +65,8 @@ fn schemas_and_the_key_check_agree() {
             "pairs",
             "participants",
             "profile",
+            "profile_custom",
+            "profile_file",
             "profile_sketch",
             "profiles",
             "sketch",

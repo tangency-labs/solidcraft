@@ -29,9 +29,9 @@ use crate::params::{bad, bool_, expr, num, str_, string_list, vec2};
 use crate::schema::features::FeatureResult;
 use crate::schema::frame::{
     CORNER_ENTRY, CopeDxfParams, CopeDxfResult, CopeParams, CreatedIds, FrameMemberParams, MemberFeatureDeleted, MultiTrimParams,
-    ProfileInsertParams, ProfileInsertResult, ProfileKindInfo, ProfileListParams, ProfileListResult, ProfileOut, ProfilePropertiesParams,
-    ProfilePropertiesResult, ProfileSection, RemoveMemberParams, RemoveMemberResult, SizeFamilyInfo, TRIM_KIND, TrimParams, UP_MESSAGE, corner_entry,
-    removed_members, trim_kind, trim_members,
+    ProfileFileInspectParams, ProfileFileInspectResult, ProfileInsertParams, ProfileInsertResult, ProfileKindInfo, ProfileListParams,
+    ProfileListResult, ProfileOut, ProfilePropertiesParams, ProfilePropertiesResult, ProfileSection, RemoveMemberParams, RemoveMemberResult,
+    SizeFamilyInfo, TRIM_KIND, TrimParams, UP_MESSAGE, corner_entry, removed_members, trim_kind, trim_members,
 };
 use crate::schema::frame_plate::{BoltPattern, PlateOutline, PlateParams};
 use crate::schema::{TypedContract, output_schema_for};
@@ -56,6 +56,7 @@ const PROPERTIES_CONTRACT: TypedContract<ProfilePropertiesParams> = TypedContrac
 const INSERT_CONTRACT: TypedContract<ProfileInsertParams> = TypedContract::new();
 const REMOVE_CONTRACT: TypedContract<RemoveMemberParams> = TypedContract::new();
 const MULTI_TRIM_CONTRACT: TypedContract<MultiTrimParams> = TypedContract::new();
+const PROFILE_FILE_INSPECT_CONTRACT: TypedContract<ProfileFileInspectParams> = TypedContract::new();
 
 /// The profile parameter, as every frame command documents it.
 macro_rules! profile_doc {
@@ -111,6 +112,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&LIST_CONTRACT)
         .output(output_schema_for::<ProfileListResult>)
         .params("family?: RSC|PFC|RSA|SHS|RHS|CHS (list only that family's sizes). Returns kinds: [{kind, label, required, optional, example}]: the built-in profiles, each SolidCraft's own parametric definition; and sizes: [{family, kind, standard, source, names, additional?}]: the standard steel sizes by name, each family with the published table its dimensions come from (frame.profile.properties with {profile: {size}} gives a size's dimensions and section)"),
+    CommandSpec::new("frame.profile_file.inspect", "Inspect Profile File", crate::checked!("frame.profile_file.inspect", super::frame_profile_file::inspect_command))
+        .icon("import")
+        .noundo()
+        .doc_only()
+        .contract(&PROFILE_FILE_INSPECT_CONTRACT)
+        .output(output_schema_for::<ProfileFileInspectResult>)
+        .params("path? | text?: a DXF drawing or SolidCraft design/part file (.dxf, .sc, .scprt, .scasm, .solidcraft, .json); file_name?: display name when giving text; format?: dxf|solidcraft; units?: file|mm|in|cm (DXF unit mode, default file); layers?: [layer names] (DXF layer filter). Returns file_name, format, detected_unit_mm, layers, and sketches with their selectable enclosed areas (index, area, width, height, min, max, holes, depth). Does not modify the design."),
     CommandSpec::new("frame.profile.properties", "Profile Properties", crate::checked!("frame.profile.properties", properties))
         .icon("measure")
         .noundo()
@@ -680,15 +688,15 @@ fn parse_member(s: &Session, p: &Value) -> Result<Parsed> {
     if body_name.as_deref().is_some_and(super::browser::body_name_has_control) {
         return Err(bad(cmd, "`body_name` must not contain line breaks or other control characters"));
     }
-    let (profile, default_name) = match (p.get("profile"), p.get("profile_sketch")) {
-        (Some(_), None) => {
+    let (profile, default_name) = match (p.get("profile"), p.get("profile_sketch"), p.get("profile_file"), p.get("profile_custom")) {
+        (Some(_), None, None, None) => {
             let spec = profile_spec(cmd, p)?;
             let pr = resolve(s, cmd, &spec)?;
             pr.region().map_err(|e| bad(cmd, e.to_string()))?;
             let name = spec.size.clone().unwrap_or_else(|| pr.description());
             (MemberProfile::Library { profile: spec }, name)
         }
-        (None, Some(v)) => {
+        (None, Some(v), None, None) => {
             let id = sketch_id(s, Some(v), cmd, "profile_sketch")?;
             if Some(id) == path_sketch {
                 return Err(bad(cmd, "the profile sketch must not be the frame sketch"));
@@ -696,7 +704,14 @@ fn parse_member(s: &Session, p: &Value) -> Result<Parsed> {
             let name = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_else(|| "Member".into());
             (MemberProfile::Sketch { sketch: SketchId(id), profiles: super::feature_sketch_profiles(s, p, id, cmd)? }, name)
         }
-        _ => return Err(bad(cmd, "give `profile` (a built-in profile) or `profile_sketch` (a sketch), one of them")),
+        (None, None, Some(v), None) => super::frame_profile_file::profile_from_file_param(cmd, v)?,
+        (None, None, None, Some(v)) => super::frame_profile_file::profile_from_custom_param(cmd, v)?,
+        _ => {
+            return Err(bad(
+                cmd,
+                "give `profile` (a built-in profile), `profile_sketch` (a sketch), `profile_file` (a DXF or SolidCraft file) or `profile_custom`, one of them",
+            ));
+        }
     };
     let anchor: Anchor = match p.get("anchor") {
         None | Some(Value::Null) => Anchor::default(),
