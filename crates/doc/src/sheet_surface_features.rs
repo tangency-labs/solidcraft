@@ -3230,6 +3230,9 @@ impl SurfaceSheet {
         for (_, end) in &mut self.kept_ends {
             *end = !*end;
         }
+        for (pair, _) in &mut self.junction_tears {
+            pair.swap(0, 1);
+        }
         for c in &mut self.sheet.cuts {
             c.region = r(&c.region);
         }

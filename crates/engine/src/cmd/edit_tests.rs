@@ -6594,6 +6594,37 @@ fn a_new_parameter_takes_no_comment_or_favorite_from_a_deleted_one() {
 }
 
 #[test]
+fn removing_a_junction_relief_keeps_the_surviving_dimensions_names() {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name":"AL2","thickness":"2 mm","k_factor":0.5,"bend_radius":"1 mm","active":true}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[200,100]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch":"Base"}));
+    // Different heights make each pair of segments meet at a junction.
+    let mut params = json!({"type":"edge","edges":[{"point":[100,0,2],"segments":[
+        {"from":0,"to":0.3,"height":"20 mm","relief":{"shape":"rectangular","width":"3 mm","depth":"3 mm"}},
+        {"from":0.3,"to":0.7,"height":"15 mm","relief":{"shape":"rectangular","width":"4 mm","depth":"4 mm"}},
+        {"from":0.7,"to":1,"height":"20 mm"}]}],"height":"20 mm","angle":"90 deg","name":"Lip"});
+    run(&mut s, "sheet.flange", params.clone());
+    let names = |s: &Session| {
+        let f = s.doc.find_feature("Lip").unwrap();
+        f.kind
+            .inputs()
+            .iter()
+            .enumerate()
+            .filter(|(_, (label, _, _))| label.starts_with("Segment relief"))
+            .map(|(i, _)| f.param_names[i].clone())
+            .collect::<Vec<_>>()
+    };
+    let before = names(&s);
+    assert_eq!(before.len(), 4);
+    params["edges"][0]["segments"][0].as_object_mut().unwrap().remove("relief");
+    run(&mut s, "timeline.redefine", json!({"feature":"Lip","command":"sheet.flange","params":params}));
+    assert_eq!(names(&s), before[2..]);
+}
+
+#[test]
 fn convert_blend_switches_fillet_and_chamfer_in_place_preserving_picks_expressions_and_undo() {
     use solidcraft_doc::{FeatureKind, FilletStyle};
 
