@@ -1841,3 +1841,31 @@ fn a_swept_tube_parted_through_its_middle_is_judged_not_unchecked() {
     let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": "3 deg"})).expect_err("refused").to_string();
     assert!(e.contains("freeform face") && e.contains("Sweep") && !e.contains("can't be checked") && !e.contains("undercut"), "{e}");
 }
+
+/// #35612: only a freeform face the draft would judge stops the "drafted before" refusal. A block
+/// drafted 2° all round with a loft on its top narrowing 3° (between ellipses 15 × 10 and
+/// (15 − w) × (10 − w)), parted 1° on its base: with the loft's side kept undrafted, nothing is
+/// left to draft, as on a block alone ("already lean away"); with it judged, it has the angle
+/// and is kept as it is, as are the drafted walls.
+#[test]
+fn a_kept_freeform_face_leaves_a_drafted_body_refused_as_drafted_before() {
+    let build = || {
+        let mut s = block(0.0, 20.0);
+        run(&mut s, "solid.draft", json!({"faces": [[20, 0, 10], [-20, 0, 10], [0, 15, 10], [0, -15, 10]], "angle": 2, "neutral": "XY"}));
+        let w = 20.0 * t(3.0);
+        for (name, z, a, b) in [("Low", 20.0, 15.0, 10.0), ("High", 40.0, 15.0 - w, 10.0 - w)] {
+            run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+            run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [a, 0], "minor_radius": b}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Low"}, {"sketch": "High"}], "operation": "join", "name": "Loft1"}));
+        (s, 15.0 - w / 2.0)
+    };
+    let (mut s, x) = build();
+    let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1, "exclude": [[x, 0, 30]]})).expect_err("refused").to_string();
+    assert!(e.contains("already lean away"), "{e}");
+    let (mut s, _) = build();
+    let r = run(&mut s, "solid.parting_draft", json!({"plane": "XY", "angle": 1}));
+    assert!(listed(&r, "kept_taper").iter().any(|n| n.contains(":side")), "{r}");
+    assert!(listed(&r, "drafted").is_empty(), "{r}");
+}

@@ -1147,7 +1147,15 @@ pub(crate) fn evaluate(
     // A freeform face (a loft's, a sweep's or a Form's side) is judged with the others, side by
     // side, even with no wall to draft beside it (#35612): it may have the angle already, have
     // too little, or lean back, and the refusal below would say none of that.
-    let freeform = mb_facts.iter().any(|f| f.shape == Shape::Other && matches!(f.lie, Lie::Other | Lie::RoundAcross));
+    // Only a face the user would draft: one picked in Keep undrafted stays as drawn, and a
+    // Fillet's or Chamfer's face (a blend, by its name) is a round, not a freeform side.
+    let names = crate::naming::face_names(&mb);
+    let freeform = mb_facts.iter().enumerate().any(|(k, f)| {
+        f.shape == Shape::Other
+            && matches!(f.lie, Lie::Other | Lie::RoundAcross)
+            && !kept_input.contains(&k)
+            && !names.get(k).is_some_and(|n| crate::naming::blend_sides(n).is_some())
+    });
     if !mb_facts.iter().any(|f| f.lie == Lie::Along) && !freeform {
         // A body drafted before has no planes left along the normal: say so rather than that
         // it has nothing that could be drafted.
