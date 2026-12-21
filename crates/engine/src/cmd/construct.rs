@@ -728,7 +728,7 @@ fn plane_tangent(s: &mut Session, p: &Value) -> Result<Value> {
                 "`point` (At point) places the plane where it touches and `reference` (Reference plane) turns it: give one or the other",
             ));
         }
-        Some(_) => Some(Box::new(geo(s, p.get("point"), cmd, "point")?)),
+        Some(_) => Some(Box::new(pick_ref(s, p.get("point"), cmd, "point")?)),
         None => None,
     };
     plane(s, p, PlaneRef::Tangent { face: Box::new(face), at, reference, angle, point })

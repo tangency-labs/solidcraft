@@ -1776,29 +1776,35 @@ fn touched<'a>(ctx: &Ctx<'a>, g: &GeoRef) -> Result<Touched<'a>> {
     }
 }
 
-/// [`touched`] for a tangent plane, which reads only the face's surface: a face saved as a piece
+/// The face a tangent plane touches, its body and its index there: a face saved as a piece
 /// that no name or point finds any more is the one face its stem names now
 /// ([`crate::name_lookup::whole_again_surface_face`]), and [`whole_again_note`] says so. A name
 /// that flat faces of several bodies carry at the point, all on one plane, is that plane
 /// ([`crate::name_lookup::coplanar_level_face`]): both halves of a split keep the cut face's
 /// name (#31138).
-fn touched_surface<'a>(ctx: &Ctx<'a>, g: &GeoRef) -> Result<Touched<'a>> {
-    let GeoRef::Face { at, name: Some(n), .. } = g else { return touched(ctx, g) };
-    match touched(ctx, g) {
-        Err(DocError::Reselect { .. }) => {
-            let hit = crate::name_lookup::merged_surface_face(ctx.st, n, *at)
-                .or_else(|| crate::name_lookup::whole_again_surface_face(ctx.st, n, *at))
-                .or_else(|| crate::name_lookup::coplanar_level_face(ctx.st, n, *at))
+fn tangent_face<'a>(st: &'a ModelState, at: Vec3, name: &Option<String>, body: &Option<crate::BodyName>) -> Result<(&'a ModelBody, usize)> {
+    match (face_of(st, at, name, body), name) {
+        (Err(DocError::Reselect { .. }), Some(n)) => {
+            let hit = crate::name_lookup::merged_surface_face(st, n, at)
+                .or_else(|| crate::name_lookup::whole_again_surface_face(st, n, at))
+                .or_else(|| crate::name_lookup::coplanar_level_face(st, n, at))
                 .ok_or_else(|| DocError::reselect(n.as_str()))?;
-            let b = ctx.st.bodies.get(hit.body).filter(|b| hit.face < b.body.face_count()).ok_or_else(|| DocError::reselect(n.as_str()))?;
-            Ok(kernel::face_surface(&b.body, hit.face).map_or(Touched::Face(b, hit.face), Touched::Surface))
+            let b = st.bodies.get(hit.body).filter(|b| hit.face < b.body.face_count()).ok_or_else(|| DocError::reselect(n.as_str()))?;
+            Ok((b, hit.face))
         }
-        other => other,
+        (found, _) => found.map(|(b, f, _)| (b, f)),
     }
 }
 
+/// [`touched`] for a tangent plane, which finds its face as [`tangent_face`] does.
+fn touched_surface<'a>(ctx: &Ctx<'a>, g: &GeoRef) -> Result<Touched<'a>> {
+    let GeoRef::Face { at, name, body } = g else { return touched(ctx, g) };
+    let (b, f) = tangent_face(ctx.st, *at, name, body)?;
+    Ok(kernel::face_surface(&b.body, f).map_or(Touched::Face(b, f), Touched::Surface))
+}
+
 /// What a tangent plane says when its face was found as the one face its stem names now
-/// ([`touched_surface`]): the saved piece is gone and the saved point lies off the face. A
+/// ([`tangent_face`]): the saved piece is gone and the saved point lies off the face. A
 /// tangent under an offset, a flip or an angle is read from that base. `None` for any other
 /// plane, or a face its name or point still finds.
 pub(crate) fn whole_again_note(st: &ModelState, plane: &PlaneRef) -> Option<String> {
@@ -1851,7 +1857,7 @@ fn tangent_at_point(ctx: &Ctx, face: &GeoRef, point_ref: &GeoRef) -> Result<Plan
         return Err(bad("the plane touches a body's face where the point is: pick a face"));
     };
     let p = point(ctx, point_ref)?;
-    let (b, picked, _) = face_of(ctx.st, *pick, name, body)?;
+    let (b, picked) = tangent_face(ctx.st, *pick, name, body)?;
     // How far off a face a point counted as on it may sit. A construction point is read on its own
     // exact curve, not on the polyline the body is drawn with (`path_at`), so it misses its face by
     // about the fit the record keeps between a face and its edges, not by the display chord. Slack
@@ -1866,15 +1872,17 @@ fn tangent_at_point(ctx: &Ctx, face: &GeoRef, point_ref: &GeoRef) -> Result<Plan
     if let Some((_, plane)) = touch(picked)? {
         return Ok(plane);
     }
-    // Walking the faces joined to the picked one copies the body, so a body of more faces than the
-    // walk may measure is read on the picked face alone.
     let joined = b.body.face_count() <= TANGENT_POINT_FACES;
     let mut best: Option<(f64, Plane)> = None;
     if joined {
         let faces = kernel::tangent_face_chain_of_faces(&b.body, &[picked], solidcraft_geom::TANGENT_CHAIN)?;
         for f in faces.into_iter().filter(|&f| f != picked) {
-            // A face the kernel cannot measure is passed over, not the whole search.
-            if let Some((away, plane)) = touch(f).ok().flatten()
+            let found = match touch(f) {
+                Err(e) if kernel::watch::cancelled() => return Err(e),
+                // A face the kernel cannot measure is passed over, not the whole search.
+                found => found.ok().flatten(),
+            };
+            if let Some((away, plane)) = found
                 && best.as_ref().is_none_or(|&(nearest, _)| away < nearest)
             {
                 best = Some((away, plane));

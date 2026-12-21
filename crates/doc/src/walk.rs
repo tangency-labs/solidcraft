@@ -727,7 +727,7 @@ impl PlaneRef {
             | Self::Perpendicular { plane: a, line: b }
             | Self::SquareToLine { line: a, point: b } => geo(a) || geo(b),
             Self::ThreePoints { a, b, c } => geo(a) || geo(b) || geo(c),
-            Self::Tangent { face: on, reference, .. } => geo(on) || reference.as_deref().is_some_and(geo),
+            Self::Tangent { face: on, reference, point, .. } => geo(on) || reference.as_deref().into_iter().chain(point.as_deref()).any(geo),
             Self::AlongPath { path, .. } => geo(path),
             Self::Face { name, anchor, .. } => name.iter().chain(anchor.as_ref().map(|a| &a.target.name)).any(|n| n.contains(face)),
             Self::Origin { .. }

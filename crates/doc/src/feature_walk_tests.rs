@@ -337,6 +337,7 @@ fn picks_on_sketch_geometry_or_a_named_face_are_found_inside_the_definition() {
         json!({"type": "construction_plane", "plane": {"type": "flipped", "base": {
             "type": "offset", "distance": "10", "base": {"type": "along_path", "path": curve, "t": "0.5"}}}}),
         json!({"type": "construction_plane", "plane": {"type": "midplane", "a": top, "b": through}}),
+        json!({"type": "construction_plane", "plane": {"type": "tangent", "face": top, "at": [0, 0, 20], "point": point}}),
     ];
     let other_curve = json!({"type": "sketch_curve", "sketch": 5, "curve": "l60"});
     let left = [

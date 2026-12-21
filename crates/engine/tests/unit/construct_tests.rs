@@ -697,6 +697,20 @@ fn planes_through_a_corner_in_a_moved_component_take_the_corner_where_it_is_show
     assert!(parallel(pl.normal(), Vec3::X) && on_plane(&pl, Vec3::new(100.0, 10.0, 10.0)), "{pl:?}");
 }
 
+/// #26900: a tangent plane placed at a corner in a moved component touches at the corner where it is
+/// shown, not at the corner of the other box that would be there unmoved.
+#[test]
+fn a_tangent_plane_at_a_corner_in_a_moved_component_takes_the_corner_where_it_is_shown() {
+    let mut s = crate::session();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [100, 0, 0]}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [100, 0, 0]}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [200, 0, 0]}));
+    run(&mut s, "construct.plane.tangent", json!({"face": {"face": [110, 5, 5]}, "point": {"vertex": [110, 10, 10]}, "name": "T"}));
+    let pl = plane(&s, "T");
+    assert!(parallel(pl.normal(), Vec3::X) && near(pl.origin, Vec3::new(110.0, 10.0, 10.0)), "{pl:?}");
+}
+
 #[test]
 fn axis_through_an_edge_of_one_of_several_bodies_sharing_its_name() {
     // A bar along X and a wall along Y, members of one Frame Member feature, so their edges share names. An axis
@@ -1044,6 +1058,10 @@ fn plane_tangent_to_the_cut_face_of_a_split() {
     run(&mut s, "construct.plane.tangent", json!({"face": {"face": [10, 17.5, 5.5]}, "name": "T"}));
     let t = plane(&s, "T");
     assert!(parallel(t.normal(), Vec3::X) && on_plane(&t, Vec3::new(10.0, 3.0, 2.0)) && on_plane(&t, Vec3::new(10.0, 30.0, 9.0)), "{t:?}");
+    // With a point on it too (#26900).
+    run(&mut s, "construct.plane.tangent", json!({"face": {"face": [10, 17.5, 5.5]}, "point": {"point": [10, 30, 9]}, "name": "P"}));
+    let t = plane(&s, "P");
+    assert!(parallel(t.normal(), Vec3::X) && near(t.origin, Vec3::new(10.0, 30.0, 9.0)), "{t:?}");
 }
 
 /// #26900: an `at` the command cannot read is refused, not dropped. `at` takes a point in
@@ -1154,14 +1172,9 @@ fn plane_tangent_at_a_point_follows_it_round_a_smooth_side() {
     }
 }
 
-/// #26900: the plane touches the face the point is actually on, not the face that was picked.
-/// The picked face used to win whenever it fell inside `reach`, and `reach` was the display-mesh
-/// chord — 0.0539 mm on this box — so for a band past every flat-to-round seam the plane stayed
-/// pinned to the flat: its normal wrong by up to `2 * asin(reach / 2r)` and its origin stuck on
-/// the tangent line, then jumping in one step. That band was 0.617 degrees here and 36 on a
-/// 1200 mm plate with a 2 mm round. `reach` is now the body's own fit rather than the chord, so
-/// the flat is not a candidate at all for a point on the round, and this test fails again the
-/// moment it is widened back.
+/// #26900: the plane touches the face the point is on, not the picked one, however close to the
+/// seam between them it lies: here a round of 5 mm beside a flat wall, from a tenth of a degree
+/// round it. A wider search than the body's own fit would keep the wall there.
 #[test]
 fn a_tangent_plane_at_a_point_takes_the_face_the_point_is_on_not_the_picked_one() {
     let mut s = Session::default();
@@ -1182,16 +1195,9 @@ fn a_tangent_plane_at_a_point_takes_the_face_the_point_is_on_not_the_picked_one(
     }
 }
 
-/// #26900: a point that is on no face at all is refused, not snapped to whichever face happens to
-/// fall inside the search radius. `reach` was the display-mesh chord tolerance — 1.204 mm on this
-/// 1204 mm part — so on anything thinner than that the search reached clean across it, and the
-/// doc comment's promise that the picked face keeps the plane "however near a face across a thin
-/// slot or rib lies" was false whenever the picked face itself fell outside `reach`. A point 1 mm
-/// above this 2 mm rib took the rib's own 0.2 mm top face, 90 degrees off the wall that was
-/// picked; a point inside the rib took the opposite wall, 180 degrees off it. A path point is read
-/// on its own exact curve (`path_at`, `kernel::datum::point_along_edge`), not on a drawn polyline,
-/// so it sits on its face to the body's own tolerance and the display chord was never the right
-/// slack to allow.
+/// #26900: a point on no face is refused, not moved to the nearest one: on a thin rib that could be
+/// the opposite wall, 180° off the picked one. The rib is long, so a search as wide as the chord it
+/// is drawn with (1.2 mm) would reach across it.
 #[test]
 fn a_tangent_plane_at_a_point_refuses_a_point_that_is_off_every_face() {
     let mut s = Session::default();

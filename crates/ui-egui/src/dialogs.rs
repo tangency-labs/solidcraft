@@ -2572,7 +2572,7 @@ impl Dialog {
     /// Cylinder's Reference 2 is hidden while Reference 1 is a circle, so another face click
     /// moves the place again; a Hole's optional Target Bodies (#25466) is not visited then
     /// either, so the Face pick stays active. Align's Bodies is optional too (what the From pick
-    /// is on moves): it is not visited. A Joint side's snap between two faces is optional
+    /// is on moves): it is not visited, nor is a Tangent Plane's At point. A Joint side's snap between two faces is optional
     /// too, so a face pick goes on to the next face, not to the snap (#29708).
     fn advance(&mut self) {
         let count = self.visible_input_count();
@@ -2580,6 +2580,7 @@ impl Dialog {
         let optional = |index: usize| {
             (index == 1 && matches!(self.kind, Kind::Primitive { cmd: "solid.coil", .. }))
                 || (index == 0 && matches!(self.kind, Kind::Align { .. }))
+                || (index == 2 && matches!(self.kind, Kind::TangentPlane { .. }))
                 || matches!(self.inputs[index].label, "joint.side_1_snap" | "joint.side_2_snap")
                 || crate::dialogs_move::optional_pivot(&self.kind, index)
                 || crate::hole_refs::hidden_input(self, index)
@@ -15930,13 +15931,17 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 inp.items = reference.as_deref().and_then(|r| geo_sel(s, r)).into_iter().collect();
             }
             // The saved point, placed in the world as the command reads it, is what is sent until
-            // another is picked; its pick shows it.
+            // another is picked; its pick shows it. What is selected fills none in.
+            if let Some(inp) = d.inputs.get_mut(2) {
+                inp.items.clear();
+            }
             let mut world = f.kind.clone();
             world.transform_geometry(&feature_frame(s, f.component));
             if let FeatureKind::ConstructionPlane { plane: PlaneRef::Tangent { point: Some(point), .. } } = &world
                 && let Ok(saved) = serde_json::to_value(point)
                 && let Some(inp) = d.inputs.get_mut(2)
             {
+                let _world = WorldRefill::start();
                 inp.items = vec![point_pick(s, point)];
                 d.extra.insert("point".into(), saved);
             }
@@ -18482,6 +18487,30 @@ mod construct_ask_tests {
         let reopened = for_feature(&h.app, *id, None).expect("the plane opens for editing");
         assert_eq!(reopened.inputs[2].items, vec![Sel::ConstructionPoint { name: "P".into(), feature: Some(pid) }]);
         assert!(reopened.extra.contains_key("point"), "the saved point is sent until another is picked");
+        // Another point picked there is sent in its place.
+        h.app.run("construct.point.along_path", json!({"path": {"edge": [0, 10, 20]}, "t": 0.5, "name": "Q"})).unwrap();
+        let mut reopened = for_feature(&h.app, *id, None).expect("the plane opens for editing");
+        reopened.active = 2;
+        reopened.pick(&h.app.session, Sel::ConstructionPoint { name: "Q".into(), feature: None });
+        let commands = preview_commands(&h.app, &reopened).expect("the edit forms a command");
+        assert!(commands[0].1.to_string().contains("\"Q\""), "{commands:?}");
+    }
+
+    /// #26900: At point is optional, so it takes no pick by itself: a reference plane picked keeps its
+    /// row active, and an edit of a plane without a point takes none from what is selected.
+    #[test]
+    fn tangent_plane_takes_a_point_only_when_asked() {
+        let mut h = Harness::new();
+        cylinder(&mut h);
+        h.app.run("construct.point.along_path", json!({"path": {"edge": [0, 10, 20]}, "t": 0.25, "name": "P"})).unwrap();
+        h.app.run("construct.plane.tangent", json!({"face": {"face": [10, 0, 10]}})).unwrap();
+        let id = solidcraft_engine::view::construction_planes(&h.app.session).last().expect("the tangent plane is created").0;
+        h.app.session.selection = vec![Sel::ConstructionPoint { name: "P".into(), feature: None }];
+        let mut d = for_feature(&h.app, id, None).expect("the plane opens for editing");
+        assert_eq!(d.inputs[2].items, vec![], "the plane has no point");
+        d.active = 1;
+        d.pick(&h.app.session, Sel::Plane { name: "XZ".into(), feature: None });
+        assert_eq!((d.inputs[1].items.len(), d.active), (1, 1), "another plane can replace the reference");
     }
 }
 
