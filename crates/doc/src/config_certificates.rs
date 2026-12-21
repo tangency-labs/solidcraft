@@ -538,12 +538,9 @@ impl ExactSketchCurves<'_> {
             let direction = b - a;
             let scale = direction.len().max((d - c).len()).max(1.);
             let on_original = direction.cross(c - a).abs() <= 1e-10 * scale * scale && direction.cross(d - a).abs() <= 1e-10 * scale * scale;
-            // A profile merges lines that continue one another to within about 1e-6 rad
-            // (`solidcraft_sketch::merge_regions`), so the merged segment is a chord of lines the
-            // solver left a hair off straight: each line lies on it within that angle over its
-            // length, though the chord's far end lies off the line's own carrier (#35622).
-            let chord = d - c;
-            let on_chord = chord.cross(a - c).abs() <= 1e-6 * chord.len2() && chord.cross(b - c).abs() <= 1e-6 * chord.len2();
+            // Or the drawn line passes `merged_into_chord` against the segment, with a turn of
+            // 1e-6 (#35622).
+            let on_chord = cad_geom::numbered::merged_into_chord(a, b, c, d, 1e-6);
             if direction.len() <= 1e-12 || !(on_original || on_chord) {
                 return false;
             }
@@ -1538,7 +1535,7 @@ mod tests {
     }
 
     /// Two profiles side by side extruded together, whose bottoms are two lines the solver left
-    /// meeting a few hundredths of a micron off straight under the line between them: the merged
+    /// meeting about 3.8e-8 mm off straight under the line between them: the merged
     /// outline makes them one bottom segment, which is still drawn on both lines, so the bottom
     /// keeps its exact name `side:bottom_right` (alias `side:bottom_left`) instead of a name
     /// guessed from its midpoint, which sits on the end of all three lines and so went to
