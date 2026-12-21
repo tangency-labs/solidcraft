@@ -3281,7 +3281,7 @@ mod tests {
                 json!({
                     "id":"own-undo", "name":"Own Undo", "version":"1",
                     "capabilities":["commands@0.1", "undo-own@0.1"],
-                    "runtime":{"module":"plugin.wasm", "commands":["solid.box"],
+                    "runtime":{"module":"plugin.wasm", "commands":["solid.box", "plugin.undo_own"],
                         "entries":[{"name":"run", "effect":"edit", "input_schema":{"type":"object"}}]}
                 })
                 .to_string(),
