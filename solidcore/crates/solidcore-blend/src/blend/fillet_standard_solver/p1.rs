@@ -3359,6 +3359,13 @@ pub(super) fn section_radii_disagree(first: f64, second: f64) -> bool {
     (first - second).abs() > first / 10.0
 }
 
+/// Exact sections must reach both rails to `MODEL_TOL` (T-7758). A short
+/// arc above that gap still has an end tangent and a chord to check.
+/// This applies after snapping coincident rail ends to their midpoint.
+pub(super) fn exact_point_section(gap: f64, tolerance: f64) -> bool {
+    gap < tolerance && gap <= crate::nurbs::math::MODEL_TOL
+}
+
 /// Keep the original arc through the generator's analytic cutoff.
 /// Above it, only a gap inside the fit band permits editing the arc.
 /// Otherwise the section is a separate interpolating curve.
@@ -3662,7 +3669,7 @@ fn refine_point_span(
         let t = knot(knots, near, OP_CIRC)?;
         let (a, b) = (rail_sample(rail1, t)?.0, rail_sample(rail2, t)?.0);
         let width = a.distance(b);
-        if width < tol {
+        if exact_point_section(width, tol) {
             if offset == n - 1 {
                 return Ok(());
             }
@@ -3701,7 +3708,7 @@ fn refine_point_span(
         let skip = r.length() >= EFF_ZERO
             && s.length() >= EFF_ZERO
             && section_radii_disagree(r.length(), s.length());
-        let point = p.distance(q) < tol;
+        let point = exact_point_section(p.distance(q), tol);
         let sweep = if point || skip {
             None
         } else {
@@ -3712,7 +3719,8 @@ fn refine_point_span(
         // test to the chord after projecting both ends to the tip radius.
         let wider = min_arc_fits
             && sweep.is_some_and(|a| {
-                a < EFF_ZERO_SQRT && 2. * radius * crate::math::det::sin(a / 2.) >= tol
+                a < EFF_ZERO_SQRT
+                    && !exact_point_section(2. * radius * crate::math::det::sin(a / 2.), tol)
             });
         let exhausted = mid == inner || mid == outer || halvings == f64::MANTISSA_DIGITS as usize;
         // A point midpoint does not rule out an angular arc farther
@@ -3720,7 +3728,7 @@ fn refine_point_span(
         // bound would itself be classified as a point.
         // Even a positionally acceptable arc cannot span a radial
         // gap with no section plane. Keep it only for an opening.
-        if held_arc && (wider || (point && angular < tol)) {
+        if held_arc && (wider || (point && exact_point_section(angular, tol))) {
             return Ok(());
         }
         if exhausted || (unusable && !wider) {
@@ -4208,11 +4216,9 @@ impl CircularCrossSectionFsg {
         // section is a point, or a trace that ends where the blend closes up), both rails
         // end at that one point (not upstream: tangency-labs/smlib@5fdefb9, WR-594). Each
         // rail is lifted from its own surface, so their ends differ by up to the
-        // approximation tolerance. The cross sections below make a point section wherever
-        // the rails are closer than that tolerance, at the first rail's point, and the
-        // skinning then refuses the second rail for missing it (by more than `MODEL_TOL`)
-        // or keeps a near pole. Ends closer than the tolerance are one point to that
-        // tolerance: their midpoint lies within half of it of both.
+        // approximation tolerance. At such an end the midpoint lies within half that
+        // tolerance of both. The ends then agree for the exact point section below,
+        // even where their original gap exceeded `MODEL_TOL`.
         let mut point_ends = [false; 2];
         for (end, point_end) in point_ends.iter_mut().enumerate() {
             let ivl = rail1.natural_interval();
@@ -4266,6 +4272,12 @@ impl CircularCrossSectionFsg {
         // else                                                    - NewSurf = Skinned Surface
         let (sweep, revolve, arc) =
             circle_swept_or_revolved(k, center_line, rail1, rail2, approx_tol_3d)?;
+        // A ruled surface between two points or a revolution of a point
+        // is only a curve. Rails can still open between those ends even
+        // when they stay within the positional tolerance of that curve.
+        let [first_point, last_point] = point_ends;
+        let sweep = sweep && !(first_point && last_point);
+        let revolve = revolve && !first_point;
 
         // A span can be short even when both rails have the very same
         // knots. Only the general skin repairs them. The analytic paths
@@ -4596,8 +4608,17 @@ impl CircularCrossSectionFsg {
                 v2 = p2 - cent;
             }
 
-            // when railCurve samplePoints are close together - make a degenerate cross section curve
-            if p1.distance(p2) < approx_tol_3d {
+            // when railCurve samplePoints are close together - make a degenerate cross section curve.
+            // Not upstream (T-7758): exact arcs are skinned with the rails, which must meet each
+            // section's ends to `MODEL_TOL`; a point section at the first rail's point misses the
+            // second rail by the rails' gap. Where that gap is more than `MODEL_TOL` (a round
+            // fading out at a tangent end, its first steps a few hundredths of a micron to a few
+            // microns wide) the section is the arc, however short; only approximated arcs, which
+            // the skinning does not hold to the rails so, take a point there.
+            let gap = p1.distance(p2);
+            if exact_point_section(gap, approx_tol_3d)
+                || (self.approximate_arcs && gap < approx_tol_3d)
+            {
                 // As the chord closes the complementary arc approaches a
                 // full circle. Only a vanishing radius permits a point.
                 // Use the section centre after the varying-ball adjustment.
@@ -4741,10 +4762,16 @@ impl CircularCrossSectionFsg {
                 if ArcCounts::arcs_of(current)?.is_none_or(|n| n >= arcs.most) {
                     continue;
                 }
-                // A minor section needs at most two arcs. Once an
-                // endpoint moves, split the existing quadratic. This
-                // preserves its shape and tangents, including a mirror.
-                if !self.complement && arcs.most == 2 && (radius1 - radius2).abs() > ANALYTIC_TOL {
+                // The chord proof at a fixed point end holds for the edited
+                // quadratic, including a mirror. Split that curve in place.
+                // Elsewhere keep WR-711's equal arcs: knot insertion leaves
+                // a different weight at the join and the skin interpolates it.
+                if !ball_radius_varies
+                    && !self.complement
+                    && arcs.most == 2
+                    && (radius1 - radius2).abs() > ANALYTIC_TOL
+                    && Self::has_point_end([rail1, rail2], approx_tol_3d)?
+                {
                     current.insert_one_knot(current.natural_interval().evaluate(0.5), 2)?;
                     continue;
                 }
@@ -5014,27 +5041,35 @@ mod tests {
         }
     }
 
-    /// The tip would allow a chord of 1e-5. At the held radius
+    /// The tip would allow a chord of 1e-7. At the held radius
     /// every shorter chord would be a point.
     #[test]
     fn a_point_midpoint_uses_the_radius_of_the_held_arc() {
-        let mut a = line(p(0., 0., 0.), p(1., 0., 0.));
-        let mut b = line(p(0., 0., 0.), p(1., 1e-5, 0.));
-        let centre = Curve::from(line(p(0., 0., 5.74e-4), p(1., 0., 5.72e-4)));
-        let mut knots = a.knots(None).unwrap().0;
-        let mut budget = POINT_REPAIR_PASSES;
-        refine_point_span(
-            &Kernel::default(),
-            [&mut a, &mut b],
-            &mut knots,
-            true,
-            &mut budget,
-            &centre,
-            1e-5,
-            false,
-        )
-        .unwrap();
-        assert_eq!(knots, [0., 1.]);
+        // The chord halfway along is half the tolerance. At 1e-5
+        // this is a real arc above MODEL_TOL. At 1e-7 the chord
+        // remains a point and the wider station must be kept.
+        for (tol, z0, z1, expected) in [
+            (1e-5, 5.74e-4, 5.72e-4, vec![0., 0.5, 1.]),
+            (1e-7, 5.74e-6, 5.72e-6, vec![0., 1.]),
+        ] {
+            let mut a = line(p(0., 0., 0.), p(1., 0., 0.));
+            let mut b = line(p(0., 0., 0.), p(1., tol, 0.));
+            let centre = Curve::from(line(p(0., 0., z0), p(1., 0., z1)));
+            let mut knots = a.knots(None).unwrap().0;
+            let mut budget = POINT_REPAIR_PASSES;
+            refine_point_span(
+                &Kernel::default(),
+                [&mut a, &mut b],
+                &mut knots,
+                true,
+                &mut budget,
+                &centre,
+                tol,
+                false,
+            )
+            .unwrap();
+            assert_eq!(knots, expected);
+        }
     }
 
     /// The ideal circle at the wider station fits. Moving its last pole
@@ -5136,6 +5171,75 @@ mod tests {
                         assert!(off < 1e-5, "distance {off}");
                     }
                 }
+            }
+        }
+    }
+
+    /// Away from a fixed point end there is no chord bound to retain. The
+    /// second pass must give an edited quarter circle the same unit weight at
+    /// its join as the neighbouring two-arc circle. Splitting its original
+    /// quadratic instead leaves the join at weight (1 + cos(pi/4)) / 2.
+    #[test]
+    fn an_edited_section_without_a_point_end_has_the_same_join_weight_as_its_neighbour() {
+        let k = Kernel::default();
+        let fsg = CircularCrossSectionFsg {
+            approximate_arcs: false,
+            ..Default::default()
+        };
+        let centre = Curve::from(line(p(0., 0., 1.), p(1., 0., 1.)));
+        let a = line(p(0., 0., 0.), p(1., 0., 0.));
+        // Both end tangents are parallel to the centre line. One radius at
+        // the start differs slightly, while the other end opens past 90°.
+        let r = 1. - 2e-8;
+        let poles = vec![
+            CPoint::new(0., r, 1., NOW),
+            CPoint::new(1. / 3., r, 1., NOW),
+            CPoint::new(2. / 3., 0.8, 1.6, NOW),
+            CPoint::new(1., 0.8, 1.6, NOW),
+        ];
+        let knots = [vec![0.; 4], vec![1.; 4]].concat();
+        let b = BSplineCurve::from_nurb(NurbCurve::new(poles, 3, knots).unwrap(), 3, false);
+        for variable in [true, false] {
+            let (mut sections, mut params) = (Vec::new(), Vec::new());
+            let (mut most, mut fewest) = (0, usize::MAX);
+            let mut arcs = ArcCounts::new(true);
+            for pass in 0..2 {
+                fsg.cross_section_at(
+                    &k,
+                    pass,
+                    1,
+                    &[0., 1.],
+                    &centre,
+                    &a,
+                    &b,
+                    1e-5,
+                    variable,
+                    &mut sections,
+                    &mut params,
+                    &mut most,
+                    &mut fewest,
+                    &mut arcs,
+                )
+                .unwrap();
+            }
+            assert_eq!(params, [0., 1.]);
+            assert_eq!((arcs.fewest, arcs.most), (1, 2));
+            for (arc, t) in sections.iter().zip(params) {
+                let arc = arc.as_ref().unwrap();
+                assert_eq!(ArcCounts::arcs_of(arc).unwrap(), Some(2));
+                assert_eq!(arc.nurb_ref().unwrap().cpts()[2].w, 1.);
+                assert!(
+                    arc.evaluate_point(0.)
+                        .unwrap()
+                        .distance(a.evaluate_point(t).unwrap())
+                        < 1e-12
+                );
+                assert!(
+                    arc.evaluate_point(1.)
+                        .unwrap()
+                        .distance(b.evaluate_point(t).unwrap())
+                        < 1e-12
+                );
             }
         }
     }
@@ -5267,7 +5371,7 @@ mod tests {
 
     #[test]
     fn point_span_measures_the_first_arc_after_collapsed_stations() {
-        // With separation 0.4 t^8, the first two knots are points.
+        // With separation 0.004 t^8, the first two knots are points.
         // Width at 5/8 exceeds the chord limit. Bisecting from 1/4
         // gives 7/16, whereas restarting from the tip would give 5/16.
         for start in [true, false] {
@@ -5291,24 +5395,33 @@ mod tests {
                 }
                 r
             };
-            let (mut a, mut b) = (rail(0.), rail(0.4));
-            let mut knots = a.knots(None).unwrap().0;
-            refine_test_span(
-                &Kernel::default(),
-                &mut a,
-                &mut b,
-                &mut knots,
-                start,
-                1.,
-                1e-5,
-            )
-            .unwrap();
-            let mut expected = [0., 0.125, 0.25, 0.4375, 0.625, 1.].map(at);
-            if !start {
-                expected.reverse();
+            // At the larger scale the 1/4 station already has an arc.
+            // Its width 0.4/65536 lies between MODEL_TOL and 1e-5.
+            for (height, radius, tol, mut expected) in [
+                (0.4, 1., 1e-5, vec![0., 0.125, 0.25, 1.]),
+                (0.004, 0.01, 1e-7, vec![0., 0.125, 0.25, 0.4375, 0.625, 1.]),
+            ] {
+                let (mut a, mut b) = (rail(0.), rail(height));
+                let mut knots = a.knots(None).unwrap().0;
+                refine_test_span(
+                    &Kernel::default(),
+                    &mut a,
+                    &mut b,
+                    &mut knots,
+                    start,
+                    radius,
+                    tol,
+                )
+                .unwrap();
+                if !start {
+                    for t in &mut expected {
+                        *t = at(*t);
+                    }
+                    expected.reverse();
+                }
+                assert_eq!(knots, expected);
+                assert_eq!(knots, b.knots(None).unwrap().0);
             }
-            assert_eq!(knots, expected);
-            assert_eq!(knots, b.knots(None).unwrap().0);
         }
     }
 
@@ -5458,40 +5571,50 @@ mod tests {
     fn point_span_brackets_an_angular_arc_after_a_point_midpoint() {
         let k = Kernel::default();
         for start in [true, false] {
-            let (lo, hi) = if start {
-                (0., 0.000_76)
-            } else {
-                (0.000_76, 0.)
-            };
-            let mut a = line(p(0., 0., 0.), p(1., 0., 0.));
-            let mut b = line(p(0., lo, 0.), p(1., hi, 0.));
-            let t = if start { 0.25 } else { 0.75 };
-            for rail in [&mut a, &mut b] {
-                rail.insert_one_knot(t, 1).unwrap();
+            // At 1/8 the width is 0.95 of the fit tolerance. Only
+            // the smaller rail must go farther to find an arc.
+            for (width, radius, tol, first) in
+                [(0.000_76, 0.01, 1e-4, 0.125), (7.6e-7, 1e-5, 1e-7, 0.1875)]
+            {
+                let (lo, hi) = if start { (0., width) } else { (width, 0.) };
+                let mut a = line(p(0., 0., 0.), p(1., 0., 0.));
+                let mut b = line(p(0., lo, 0.), p(1., hi, 0.));
+                let t = if start { 0.25 } else { 0.75 };
+                for rail in [&mut a, &mut b] {
+                    rail.insert_one_knot(t, 1).unwrap();
+                }
+                let mut knots = a.knots(None).unwrap().0;
+                refine_test_span(&k, &mut a, &mut b, &mut knots, start, radius, tol).unwrap();
+                let arc = if start { first } else { 1. - first };
+                assert!(knots.contains(&arc), "stations={knots:?}");
+                assert_eq!(a.knots(None).unwrap().0, knots);
+                assert_eq!(b.knots(None).unwrap().0, knots);
             }
-            let mut knots = a.knots(None).unwrap().0;
-            refine_test_span(&k, &mut a, &mut b, &mut knots, start, 0.01, 1e-4).unwrap();
-            let arc = if start { 0.1875 } else { 0.8125 };
-            assert!(knots.contains(&arc), "stations={knots:?}");
-            assert_eq!(a.knots(None).unwrap().0, knots);
-            assert_eq!(b.knots(None).unwrap().0, knots);
         }
     }
 
     #[test]
     fn point_span_keeps_the_point_bound_between_insertions() {
         let k = Kernel::default();
-        let radius = 0.01;
-        let tangent = 2. * radius * det::sin(crate::geom::tol::ANG_TOL_RAD);
-        let tol = 0.999_99 * tangent;
-        let width = 0.00027;
-        let mut a = line(p(0., 0., 0.), p(1., 0., 0.));
-        let mut b = line(p(0., 0., 0.), p(1., width, 0.));
-        let mut knots = a.knots(None).unwrap().0;
-        refine_test_span(&k, &mut a, &mut b, &mut knots, true, radius, tol).unwrap();
-        assert!((tol..=tangent).contains(&(width * knots[1])));
-        assert_eq!(a.knots(None).unwrap().0, knots);
-        assert_eq!(b.knots(None).unwrap().0, knots);
+        for (radius, width) in [(0.01, 0.00027), (5e-6, 1.35e-7)] {
+            let tangent = 2. * radius * det::sin(crate::geom::tol::ANG_TOL_RAD);
+            let tol = 0.999_99 * tangent;
+            let mut a = line(p(0., 0., 0.), p(1., 0., 0.));
+            let mut b = line(p(0., 0., 0.), p(1., width, 0.));
+            let mut knots = a.knots(None).unwrap().0;
+            refine_test_span(&k, &mut a, &mut b, &mut knots, true, radius, tol).unwrap();
+            let chord = width * knots[1];
+            if width / 2. > crate::nurbs::math::MODEL_TOL {
+                // At the larger scale the midpoint is already an exact
+                // arc within the angular bound even though it is below tol.
+                assert_eq!(knots[1], 0.5);
+                assert!(chord < tol && chord <= tangent);
+            } else {
+                assert!((tol..=tangent).contains(&chord));
+            }
+            assert_eq!(a.knots(None).unwrap().0, knots);
+            assert_eq!(b.knots(None).unwrap().0, knots);
+        }
     }
 
     #[test]
@@ -5591,15 +5714,18 @@ mod tests {
         }
     }
 
-    /// The angular limit is a target. At radius 0.005 a chord of 1.5e-4
-    /// exceeds the angular limit 2r sin(0.5°) ≈ 8.73e-5 and meets the
-    /// positional one. At tolerance 1e-4 its midpoint, width 7.5e-5, would
-    /// be a point section, so the station is kept. Control: at 5e-5 the
-    /// midpoint is an arc and refinement goes on to the angular limit.
+    /// At radius 5e-6 a chord of 1.5e-7 exceeds the angular limit
+    /// 2r sin(0.5°) ≈ 8.73e-8 and meets the positional one. Its midpoint
+    /// is a point at tolerance 1e-7 and an arc at 5e-8. Scaled up by
+    /// 1000 the midpoint is an exact arc at either tolerance (T-7758).
     #[test]
     fn point_span_keeps_a_positional_chord_before_a_point_midpoint() {
-        let (radius, chord) = (0.005, 1.5e-4);
-        for (tol, stations) in [(1e-4, vec![0., 1.]), (5e-5, vec![0., 0.5, 1.])] {
+        for (radius, chord, tol, stations) in [
+            (5e-6, 1.5e-7, 1e-7, vec![0., 1.]),
+            (5e-6, 1.5e-7, 5e-8, vec![0., 0.5, 1.]),
+            (0.005, 1.5e-4, 1e-4, vec![0., 0.5, 1.]),
+            (0.005, 1.5e-4, 5e-5, vec![0., 0.5, 1.]),
+        ] {
             let tangent = 2. * radius * det::sin(crate::geom::tol::ANG_TOL_RAD);
             let position = 2. * (tol * (2. * radius - tol)).sqrt();
             assert!(tangent < chord && chord <= position);
@@ -5725,19 +5851,23 @@ mod tests {
         BSplineCurve::from_nurb(NurbCurve::new(pw, 9, u).expect("rail"), 3, false)
     }
 
-    /// Width 0.025 already meets the positional limit. Width 0.04 exceeds it, while at the midpoint
-    /// it is only 0.04 / 512. The arc at three quarters fits both bounds.
+    /// Width 2.5e-5 already meets the positional limit. Width 4e-5 exceeds it,
+    /// while at the midpoint it is only 4e-5 / 512. The arc at three quarters
+    /// fits both bounds. At the larger scale all three midpoints are arcs.
     #[test]
     fn point_span_brackets_an_arc_beyond_a_point_midpoint() {
         let k = Kernel::default();
-        for (w, stations) in [
-            (0.025, vec![0., 0.75, 1.]),
-            (0.06, vec![0., 0.5, 1.]),
-            (0.04, vec![0., 0.75, 1.]),
+        for (w, radius, tol, stations) in [
+            (2.5e-5, 0.001, 1e-7, vec![0., 0.75, 1.]),
+            (6e-5, 0.001, 1e-7, vec![0., 0.5, 1.]),
+            (4e-5, 0.001, 1e-7, vec![0., 0.75, 1.]),
+            (0.025, 1., 1e-4, vec![0., 0.5, 1.]),
+            (0.06, 1., 1e-4, vec![0., 0.5, 1.]),
+            (0.04, 1., 1e-4, vec![0., 0.5, 1.]),
         ] {
             let (mut a, mut b) = (power_rail(0.), power_rail(w));
             let mut knots = a.knots(None).unwrap().0;
-            refine_test_span(&k, &mut a, &mut b, &mut knots, true, 1., 1e-4).unwrap();
+            refine_test_span(&k, &mut a, &mut b, &mut knots, true, radius, tol).unwrap();
             assert_eq!(knots, stations);
             assert_eq!(b.knots(None).unwrap().0, knots);
         }
@@ -5834,32 +5964,36 @@ mod tests {
         }
     }
 
-    /// The midpoint at 1/6 is a point. The arc at 1/4 is usable.
+    /// At the smaller scale 1/6 is a point. The arc at 1/4 is usable.
     /// The two outer stations at 2/3 and 1 still have unequal radii,
     /// leaving only three sections and no section at the far end.
     #[test]
     fn point_span_keeps_the_arc_but_refuses_a_missing_final_section() {
         let k = Kernel::default();
-        let (mut a, mut b) = (power_rail(0.), power_rail(800.));
-        let centre = line(p(0., 0., 1.), p(1., 0., 1.));
-        let centre_before = centre.nurb_ref().unwrap().clone();
-        let mut center = Curve::from(centre);
-        let err = CircularCrossSectionFsg {
-            approximate_arcs: false,
-            ..Default::default()
+        // At the larger scale 800/6⁹ exceeds MODEL_TOL and the
+        // 1/6 station is already a usable arc.
+        for (width, radius, tol, arc) in [(800., 1., 1e-4, 1. / 6.), (0.8, 0.001, 1e-7, 0.25)] {
+            let (mut a, mut b) = (power_rail(0.), power_rail(width));
+            let centre = line(p(0., 0., radius), p(1., 0., radius));
+            let centre_before = centre.nurb_ref().unwrap().clone();
+            let mut center = Curve::from(centre);
+            let err = CircularCrossSectionFsg {
+                approximate_arcs: false,
+                ..Default::default()
+            }
+            .create_surface_from_curves(&k, &mut center, &mut a, &mut b, tol, false)
+            .unwrap_err();
+            assert_eq!(
+                err,
+                SolidError::blend_trace(OP_CIRC, TraceFailure::TooFewCrossSections { sections: 3 })
+            );
+            let third = 1. / 3.;
+            let knots = a.knots(None).unwrap();
+            assert_eq!(knots, b.knots(None).unwrap());
+            assert_eq!(knots.0, [0., arc, third, 2. * third, 1.]);
+            let centre = nurb_part_mut(&mut center).unwrap().unwrap();
+            assert_eq!(centre.nurb_ref().unwrap(), &centre_before);
         }
-        .create_surface_from_curves(&k, &mut center, &mut a, &mut b, 1e-4, false)
-        .unwrap_err();
-        assert_eq!(
-            err,
-            SolidError::blend_trace(OP_CIRC, TraceFailure::TooFewCrossSections { sections: 3 })
-        );
-        let third = 1. / 3.;
-        let knots = a.knots(None).unwrap();
-        assert_eq!(knots, b.knots(None).unwrap());
-        assert_eq!(knots.0, [0., 0.25, third, 2. * third, 1.]);
-        let centre = nurb_part_mut(&mut center).unwrap().unwrap();
-        assert_eq!(centre.nurb_ref().unwrap(), &centre_before);
     }
 
     /// Equal knot counts at different knots: refinement picks 0.125, which

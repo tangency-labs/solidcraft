@@ -137,7 +137,6 @@ crates/solidcore-kernel/src/blend/blend_corner/mixed/algebra.rs	boehm	Vec::inser
 crates/solidcore-kernel/src/blend/blend_corner/mixed/algebra.rs	srf_to_bspline	int-div	1	proven	ii / srf.du	srf.du > 0: the function returns above when it is 0
 crates/solidcore-kernel/src/blend/blend_corner/mixed/algebra.rs	srf_to_bspline	int-div	2	proven	jj / srf.dv	srf.dv > 0: the function returns above when it is 0
 crates/solidcore-kernel/src/blend/blend_corner/mixed/algebra.rs	tensor_u	split_at	1	open	split_at_mut(k)	
-crates/solidcore-blend/src/blend/blend_corner/setback.rs	build_setback_fill	int-rem	1	open	(m + ee) % n	
 crates/solidcore-blend/src/blend/blend_corner/setback.rs	corner_planes	int-rem	1	open	(i + n - 1) % n	
 crates/solidcore-blend/src/blend/blend_corner/setback.rs	corner_planes	with_capacity	1	open	Vec::with_capacity(n)	
 crates/solidcore-blend/src/blend/blend_corner/setback.rs	corner_planes	with_capacity	2	open	Vec::with_capacity(n)	
@@ -246,7 +245,6 @@ crates/solidcore-blend/src/blend/feature_executive.rs	FeatureExecutive::restore_
 crates/solidcore-blend/src/blend/feature_executive.rs	FeatureExecutive::take_off	Vec::remove	1	proven	remove(f.feature)	the index was just read by self.features.get_mut(f.feature), and kept is walked in descending order
 crates/solidcore-blend/src/blend/feature_executive.rs	collect_feature_loop_edges	Vec::remove	1	open	remove(kk)	
 crates/solidcore-blend/src/blend/feature_executive.rs	fix_edge_chain_list	Vec::remove	1	open	remove(id)	
-crates/solidcore-blend/src/blend/feature_executive.rs	fix_edge_chain_list	Vec::remove	2	open	remove(id)	
 crates/solidcore-blend/src/blend/fill_past_rim.rs	faces_profile	Vec::swap_remove	1	proven	swap_remove(i)	i comes from position() on the same Vec just before, so it is in bounds.
 crates/solidcore-kernel/src/blend/fillet_cliff_overflow.rs	close_round_loop	Vec::remove	1	proven	remove(i)	i is from enumerate() over the same Vec, with no intervening mutation
 crates/solidcore-kernel/src/blend/fillet_cliff_overflow.rs	close_round_loop	windows	1	proven	windows(2)	constant non-zero size
@@ -422,6 +420,8 @@ crates/solidcore-blend/src/blend/fillet_standard_solver/p2.rs	VariableRadiusFs::
 crates/solidcore-blend/src/blend/fillet_standard_solver/p2.rs	VariableRadiusFs::re_calc_fillet_geom	Vec::insert	2	open	insert(index_of_insert, vu)	
 crates/solidcore-kernel/src/blend/foot_blend.rs	FootBlend::check_stations	int-div	1	proven	div_ceil(breaks.len().saturating_sub(1).max(1))	divisor is max(.., 1) >= 1
 crates/solidcore-kernel/src/blend/foot_blend.rs	FootBlend::check_stations	windows	1	proven	windows(2)	constant non-zero size
+crates/solidcore-kernel/src/blend/foot_blend.rs	FootBlend::cut_stretch	f64::clamp	1	proven	clamp(1.0, MAX_PIECES)	constant bounds 1.0 <= MAX_PIECES (1024.0)
+crates/solidcore-kernel/src/blend/foot_blend.rs	FootBlend::cut_stretch	with_capacity	1	proven	Vec::with_capacity(count)	count is clamped to 1..=MAX_PIECES (1024) just above
 crates/solidcore-kernel/src/blend/foot_blend.rs	FootBlend::feet_series	f64::clamp	1	proven	clamp(1.0, MAX_PIECES)	constant bounds 1.0 <= MAX_PIECES (1024.0)
 crates/solidcore-kernel/src/blend/foot_blend.rs	FootBlend::of_edge	with_capacity	1	proven	Vec::with_capacity(2)	constant capacity
 crates/solidcore-kernel/src/blend/foot_blend.rs	FootBlend::of_edge	with_capacity	2	proven	Vec::with_capacity(2)	constant capacity

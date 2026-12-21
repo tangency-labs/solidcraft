@@ -3109,7 +3109,9 @@ fn rail_normal_turn(
     // The generator drops a relative radius mismatch even when
     // the absolute gap is inside the fit tolerance.
     let (first, second) = (r.length(), s.length());
-    if p.distance(q) < tolerance || super::p1::section_radii_disagree(first, second) {
+    if super::p1::exact_point_section(p.distance(q), tolerance)
+        || super::p1::section_radii_disagree(first, second)
+    {
         return Ok(None);
     }
     let (u, v) = (r.unitize()?, s.unitize()?);
@@ -3201,7 +3203,7 @@ fn checked_span_turn(
     let right = rail2.evaluate_point(mid)?;
     // Measure the normals even when a station cannot be inserted.
     let mut split = None;
-    if left.distance(right) >= tolerance {
+    if !super::p1::exact_point_section(left.distance(right), tolerance) {
         let center = centre.evaluate_point(mid)?;
         let (r, s) = (left - center, right - center);
         if super::p1::usable_section(r, s)? {
@@ -3254,6 +3256,18 @@ impl CircularCrossSectionFsg {
             [rail1, rail2],
             None,
         )
+    }
+
+    /// The two contact rails close to one point at either end of the round.
+    /// Use their own end parameters: the skin may still have to synchronize them.
+    pub(crate) fn has_point_end([left, right]: [&BSplineCurve; 2], tolerance: f64) -> Result<bool> {
+        let [a, b] = [left, right].map(BSplineCurve::natural_interval);
+        for (u, v) in [(a.min(), b.min()), (a.max(), b.max())] {
+            if left.evaluate_point(u)?.distance(right.evaluate_point(v)?) < tolerance {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Require the radius bound over the full fitting domain, including
@@ -3333,15 +3347,13 @@ impl CircularCrossSectionFsg {
         };
         let mut skin = fit(center_line, rail1, rail2)?;
         let span = rail1.natural_interval();
-        let width =
-            |t| -> Result<f64> { Ok(rail1.evaluate_point(t)?.distance(rail2.evaluate_point(t)?)) };
         // Refinement is specific to collapsed circular sections. A caller
         // asking for a radius bound still needs it on a single-pass fit.
         if solver_type != FilletSolverType::ConstRadius
             || self.approximate_arcs
             || self.mirror
             || self.complement
-            || (width(span.min())? >= approx_tol_3d && width(span.max())? >= approx_tol_3d)
+            || !Self::has_point_end([rail1, rail2], approx_tol_3d)?
         {
             if let Some(r) = radius {
                 // A mirrored section is the circle about the centre reflected
@@ -5254,6 +5266,142 @@ mod tests {
         }
     }
 
+    /// A rail on the cylinder y² + z² = r², with half-angle tangent
+    /// u = 4 h t (1-t). The other rail is at y = r, z = 0.
+    /// They meet at both ends. The largest chord is shorter than
+    /// the fit tolerance, but its angle exceeds the normal tolerance.
+    #[test]
+    fn short_exact_arcs_on_a_cylinder_follow_their_normals() {
+        let k = Kernel::default();
+        let r = 5e-5;
+        let h = 0.08;
+        let tolerance = 1e-5;
+        // Homogeneous coordinates (t(1+u²), r(1-u²), 2ru, 1+u²)
+        // in the degree-five Bernstein basis.
+        let d = 1.6 * h * h;
+        let z = r * h;
+        let poles = vec![
+            CPoint::new(0., r, 0., 1.),
+            CPoint::new(0.2, r, 1.6 * z, 1.),
+            CPoint::new(0.4, r * (1. - d), 2.4 * z, 1. + d),
+            CPoint::new(0.6 + d, r * (1. - d), 2.4 * z, 1. + d),
+            CPoint::new(0.8, r, 1.6 * z, 1.),
+            CPoint::new(1., r, 0., 1.),
+        ];
+        let mut b = BSplineCurve::from_nurb(
+            NurbCurve::new(poles, 5, [[0.; 6], [1.; 6]].concat()).unwrap(),
+            3,
+            true,
+        );
+        for i in 1..5 {
+            b.insert_one_knot(f64::from(i) / 5., 1).unwrap();
+        }
+        let fsg = CircularCrossSectionFsg {
+            approximate_arcs: false,
+            ..Default::default()
+        };
+        // An independent centre knot keeps the axis at degree one.
+        // The fit must still use the arcs between the two point ends.
+        for independent in [true, false] {
+            let mut centre = line(Vec3::ZERO, Vec3::X);
+            if independent {
+                centre.insert_one_knot(0.5, 1).unwrap();
+            }
+            let mut a = line(p(0., r, 0.), p(1., r, 0.));
+            let mut b = b.clone_exact();
+            let skin = fsg
+                .create_radius_checked_skin(&k, tolerance, r, &mut centre, [&mut a, &mut b])
+                .unwrap();
+            // At both ends the first chord must fit 2r sin(0.5°).
+            let knots = a.knots(None).unwrap().0;
+            for t in [knots[1], knots[knots.len() - 2]] {
+                let u = 4. * h * t * (1. - t);
+                assert!(det::atan(u) <= crate::geom::tol::ANG_TOL_RAD, "{t}");
+            }
+            let uv = Point2::new(0.5, skin.natural_uv_domain().max().y);
+            let d = skin.evaluate(uv, 1, 1, EvaluateFlags::default()).unwrap();
+            let dv = d.first().unwrap().get(1).unwrap().unitize().unwrap();
+            let actual = dv.angle_between(p(0., -2. * h, 1. - h * h)).unwrap();
+            assert!(actual < crate::geom::tol::ANG_TOL_RAD, "turn {actual} rad");
+        }
+    }
+
+    /// Two rails meet at both ends to the fit tolerance. At t = 1/2
+    /// the second has risen 6e-6 from the first and both run along X.
+    /// In that plane the circle tangent at (y,z) is parallel to (-z,y).
+    /// Moving the last pole of a short arc by 3e-7 turns it about 5.7°.
+    #[test]
+    fn a_short_exact_section_still_has_a_normal() {
+        let k = Kernel::default();
+        let radius = 0.1;
+        let rise = 6e-6;
+        let tolerance = 1e-5;
+        let rail = |y, offset, z, tip| {
+            let controls = vec![
+                CPoint::new(0., y, tip, 1.),
+                CPoint::new(0.5, y + 2. * offset, 2. * z - tip, 1.),
+                CPoint::new(1., y, tip, 1.),
+            ];
+            BSplineCurve::from_nurb(
+                NurbCurve::new(controls, 2, vec![0., 0., 0., 1., 1., 1.]).unwrap(),
+                3,
+                true,
+            )
+        };
+        let fsg = CircularCrossSectionFsg {
+            approximate_arcs: false,
+            ..Default::default()
+        };
+        for (offset, tip) in [(0., 0.), (0., 1e-6), (3e-7, 0.)] {
+            let mut centre = rail(0., 0., 0., 0.);
+            let mut a = rail(radius, 0., 0., -tip);
+            let mut b = rail(radius, offset, rise, tip);
+            assert!(CircularCrossSectionFsg::has_point_end([&a, &b], tolerance).unwrap());
+            let skin = fsg
+                .create_surface_of_sections(
+                    &k,
+                    tolerance,
+                    false,
+                    &mut centre.clone_exact(),
+                    &mut a.clone_exact(),
+                    &mut b.clone_exact(),
+                )
+                .unwrap();
+            let uv = Point2::new(0.5, skin.natural_uv_domain().max().y);
+            let d = skin.evaluate(uv, 1, 1, EvaluateFlags::default()).unwrap();
+            let dv = d.first().unwrap().get(1).unwrap().unitize().unwrap();
+            let actual = dv.angle_between(p(0., -rise, radius + offset)).unwrap();
+            let checked = fsg.create_radius_checked_skin(
+                &k,
+                tolerance,
+                radius,
+                &mut centre,
+                [&mut a, &mut b],
+            );
+            if offset == 0. {
+                assert!(actual < crate::geom::tol::ANG_TOL_RAD);
+                checked.unwrap();
+                // WR-594 snaps even the ends originally 2e-6 apart.
+                for t in [0., 1.] {
+                    for rail in [&a, &b] {
+                        assert_eq!(rail.evaluate_point(t).unwrap(), p(t, radius, 0.));
+                    }
+                }
+            } else {
+                assert!(actual > crate::geom::tol::ANG_TOL_RAD);
+                let err = checked.unwrap_err();
+                assert!(
+                    matches!(
+                        err.blend_failure(),
+                        Some(BlendFailure::SkinNormalPastStationCap { asked, reached, .. })
+                            if reached > asked
+                    ),
+                    "{err:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn normal_scan_omits_unequal_small_radii() {
         use crate::nurbs::b_spline_surface::SurfParamType;
@@ -5340,26 +5488,37 @@ mod tests {
 
     /// The rails meet at t = 0 and lie level, `2 half` t apart, below a
     /// centre 0.5 above them, so the flat skin between them turns away
-    /// from the circles. At a tolerance of 1, the midpoint of a span with
+    /// from the circles. At scale 1e-7 the midpoint of a span with
     /// `half` 0.75 is a point, but its shares from 3/4 on are wider.
     #[test]
     fn a_point_midpoint_still_checks_the_wider_shares() {
+        use crate::geom::certified::next_up;
         use crate::geom::tol::ANG_TOL_RAD;
         use crate::nurbs::b_spline_surface::SurfParamType;
-        let centre = line(p(0., 0., 0.5), p(1., 0., 0.5));
-        let turn = |half: f64, tolerance: f64| {
+        let turn = |half: f64, tolerance: f64, scale: f64| {
+            let centre = line(p(0., 0., 0.5 * scale), p(1., 0., 0.5 * scale));
+            let half = half * scale;
             let a = line(p(0., 0., 0.), p(1., -half, 0.));
             let b = line(p(0., 0., 0.), p(1., half, 0.));
             let skin = BSplineSurface::create_ruled_surface(&a, &b, SurfParamType::V).unwrap();
-            span_turn(&skin, &centre, [&a, &b], [0., 1.], tolerance).unwrap()
+            span_turn(&skin, &centre, [&a, &b], [0., 1.], tolerance * scale).unwrap()
         };
-        let (split, worst) = turn(0.75, 1.);
+        let (split, worst) = turn(0.75, 1., 1e-7);
         assert_eq!(split, None);
         assert!(worst > ANG_TOL_RAD, "{worst}");
         // Control: shares of point width stay individually exempt.
-        assert_eq!(turn(0.4, 1.), (None, 0.));
+        assert_eq!(turn(0.4, 1., 1e-7), (None, 0.));
         // Control: a span wide at its midpoint is still split there.
-        assert_eq!(turn(0.75, 0.5).0, Some(0.5));
+        assert_eq!(turn(0.75, 0.5, 1e-7).0, Some(0.5));
+        // T-7758 keeps exact arcs even below the approximation tolerance.
+        let (split, worst) = turn(0.4, 1., 1.);
+        assert_eq!(split, Some(0.5));
+        assert!(worst > ANG_TOL_RAD);
+        // The fit bound is strict while the skin accepts MODEL_TOL itself.
+        let gap = crate::nurbs::math::MODEL_TOL;
+        assert_eq!(turn(1., 2., gap).0, None);
+        assert_eq!(turn(1., 2., next_up(gap)).0, Some(0.5));
+        assert_eq!(turn(1., 1., gap).0, Some(0.5));
     }
 
     /// The rails of `a_point_midpoint_still_checks_the_wider_shares`, wide
@@ -6746,7 +6905,7 @@ mod tests {
             .unwrap()
             .into();
         let ivl = Extent1d::from_min_max(0.0, 360.0);
-        let e = edge_support(&k, &curve, ivl, [Vec3::Z, Vec3::X], 0.0, 10.0)
+        let e = edge_support(&k, &curve, ivl, [Vec3::Z, Vec3::X], 0.0, 10.0, 1e-9)
             .unwrap()
             .unwrap();
         let base = &e.surface;

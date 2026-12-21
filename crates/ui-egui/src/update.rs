@@ -760,7 +760,7 @@ impl Updater {
 /// The Update button shows.
 pub fn offered(app: &SolveApp) -> Option<&Release> {
     let r = app.updater.release.as_ref()?;
-    app.preferences.update.offers(r, current_version(), unix_now()).then_some(r)
+    (approved(r, app.policy.update_max_version()) && app.preferences.update.offers(r, current_version(), unix_now())).then_some(r)
 }
 
 /// Checks may run here: a release build with the host's HTTP client, or a test feed, unless the
@@ -867,6 +867,42 @@ fn fetch_latest(feed: Option<&Path>, http: Option<&HttpGet>, feed_url: Option<&s
     Release::parse(&body)
 }
 
+/// An absent policy preserves the existing offer rules.
+fn approved(release: &Release, cap: Option<&semver::Version>) -> bool {
+    cap.is_none_or(|cap| parse_version(&release.tag).is_some_and(|v| v.cmp_precedence(cap).is_le()))
+}
+
+fn fetch_approved(feed: Option<&Path>, http: Option<&HttpGet>, url: Option<&str>, cap: Option<&semver::Version>) -> Result<Release, FetchError> {
+    let latest = fetch_latest(feed, http, url)?;
+    if !approved(&latest, cap)
+        && feed.is_none()
+        && url.is_none()
+        && let (Some(get), Some(cap)) = (http, cap)
+    {
+        let tag_url = format!("https://api.github.com/repos/tangency-labs/solidcraft/releases/tags/v{cap}");
+        match get(&tag_url).and_then(|body| Release::parse(&body)) {
+            Ok(release) if approved(&release, Some(cap)) => return Ok(release),
+            Err(e @ FetchError::RateLimited { .. }) => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(latest)
+}
+
+fn approval_notice(app: &SolveApp) -> Option<String> {
+    let cap = app.policy.update_max_version()?;
+    let release = app.updater.release.as_ref()?;
+    if approved(release, Some(cap)) {
+        return None;
+    }
+    Some(tr!("update.approved_up_to", version = &cap.to_string()))
+}
+
+/// Shared by the bar's measurement and renderer.
+pub(crate) fn pill_text(app: &SolveApp) -> Option<String> {
+    approval_notice(app).or_else(|| offered(app).map(|release| tr!("update.button_version", version = release.version())))
+}
+
 fn start(app: &mut SolveApp, ctx: &egui::Context, manual: bool) {
     let (tx, rx) = std::sync::mpsc::channel();
     app.updater.status = Status::Checking;
@@ -874,7 +910,8 @@ fn start(app: &mut SolveApp, ctx: &egui::Context, manual: bool) {
     let feed = app.updater.feed.clone();
     let http = app.services.http_get.clone();
     let feed_url = app.policy.update_feed_url().map(str::to_string);
-    let fetch = move || fetch_latest(feed.as_deref(), http.as_ref(), feed_url.as_deref());
+    let cap = app.policy.update_max_version().cloned();
+    let fetch = move || fetch_approved(feed.as_deref(), http.as_ref(), feed_url.as_deref(), cap.as_ref());
     #[cfg(not(target_arch = "wasm32"))]
     {
         let ctx = ctx.clone();
@@ -921,7 +958,10 @@ fn poll(app: &mut SolveApp) {
             // Quit and update action still opens that older prepared image (#18844).
             if app.updater.job.is_none()
                 && !matches!(&app.updater.installed, Some(Ok(install::Outcome::DmgReady(_))))
-                && app.updater.release.as_ref().is_none_or(|known| !is_newer(&known.tag, &release.tag))
+                && app.updater.release.as_ref().is_none_or(|known| {
+                    !is_newer(&known.tag, &release.tag)
+                        || (!approved(known, app.policy.update_max_version()) && approved(&release, app.policy.update_max_version()))
+                })
             {
                 app.updater.release = Some(release);
             }
@@ -968,6 +1008,10 @@ pub fn start_install(app: &mut SolveApp, ctx: &egui::Context) {
     if app.updater.job.is_some() {
         return;
     }
+    if !approved(&release, app.policy.update_max_version()) || !is_newer(&release.tag, current_version()) {
+        return;
+    }
+    let cap = app.policy.update_max_version().cloned();
     let kind = app.updater.kind().clone();
     let feed = app.updater.feed.clone();
     let feed_url = app.policy.update_feed_url().map(str::to_string);
@@ -979,7 +1023,7 @@ pub fn start_install(app: &mut SolveApp, ctx: &egui::Context) {
     {
         let ctx = ctx.clone();
         let staging = std::env::temp_dir().join("solidcraft-update");
-        let net = install::Net { get, download, feed, feed_url };
+        let net = install::Net { get, download, feed, feed_url, cap };
         let spawned = std::thread::Builder::new().name("update-install".into()).spawn(move || {
             let result = install::run(&release, &kind, &method, std::env::consts::ARCH, &net, &staging, &progress);
             let _ = tx.send(result);
@@ -992,7 +1036,7 @@ pub fn start_install(app: &mut SolveApp, ctx: &egui::Context) {
     }
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = (ctx, tx, release, method, get, download, kind, feed, feed_url);
+        let _ = (ctx, tx, release, method, get, download, kind, feed, feed_url, cap);
         app.updater.job = None;
     }
 }
@@ -1236,6 +1280,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         ui_kit::Window::new(id, "update", tr!("update.title")).cards(1.7).actions(ok, cancel, apply).wrap_actions().show(ctx, true, |ui| {
             ui_kit::text(ui, &tr!("update.available", version = release.version()), ui_kit::Text::Report("available", false));
             ui_kit::text(ui, &tr!("update.you_have", version = current_version()), ui_kit::Text::Note("have"));
+            if let Some(message) = approval_notice(app) {
+                ui_kit::text(ui, &message, ui_kit::Text::Note("approval"));
+            }
             ui_kit::list_frame(ui, "release_notes", |ui| {
                 ui.set_width(ui.available_width());
                 egui::ScrollArea::vertical().max_height(260.0).auto_shrink([false, true]).show(ui, |ui| {
@@ -1358,8 +1405,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
 }
 
 /// Manual checks also have a visible result when no update can be offered.
-fn show_check_status(app: &mut SolveApp, ctx: &egui::Context) {
-    let (message, warning) = if app.policy.mandatory.check_for_updates() == Some(false) {
+fn check_status_message(app: &mut SolveApp) -> (String, bool) {
+    if app.policy.mandatory.check_for_updates() == Some(false) {
         (tr!("policy.updates_off").to_string(), false)
     } else if !available(app) {
         (tr!("update.check_unavailable").to_string(), false)
@@ -1370,11 +1417,18 @@ fn show_check_status(app: &mut SolveApp, ctx: &egui::Context) {
             Status::Failed(error) => (tr!("update.failed", error = error), true),
             Status::Idle => (tr!("update.check_unavailable").to_string(), false),
         }
-    };
+    }
+}
+
+fn show_check_status(app: &mut SolveApp, ctx: &egui::Context) {
+    let (message, warning) = check_status_message(app);
     let id = egui::Id::unique("sc_update");
     let (closed, action) =
         ui_kit::Window::new(id, "update", tr!("update.check_for_updates")).cards(1.7).actions("", tr!("ui.close"), None).show(ctx, true, |ui| {
             ui_kit::text(ui, &message, ui_kit::Text::Report("check_status", warning));
+            if let Some(notice) = approval_notice(app) {
+                ui_kit::text(ui, &notice, ui_kit::Text::Note("approval"));
+            }
             ui_kit::text(ui, &tr!("update.you_have", version = current_version()), ui_kit::Text::Note("have"));
         });
     if let Some(area) = ctx.memory(|m| m.area_rect(id)) {
@@ -1484,7 +1538,11 @@ pub fn prefs_rows(app: &mut SolveApp, ui: &mut egui::Ui) {
 
 /// The newer version found, if any (offered or skipped).
 fn offered_or_newer(app: &SolveApp) -> Option<String> {
-    app.updater.release.as_ref().filter(|r| is_newer(&r.tag, current_version())).map(|r| r.version().to_string())
+    app.updater
+        .release
+        .as_ref()
+        .filter(|r| approved(r, app.policy.update_max_version()) && is_newer(&r.tag, current_version()))
+        .map(|r| r.version().to_string())
 }
 
 // ---- release notes ----------------------------------------------------------------------------
