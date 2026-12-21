@@ -2324,7 +2324,7 @@ fn tapered_sheet_regions(ss: &SolvedSketch, profiles: Option<&ProfileSel>, curve
 }
 
 /// Whether two ends of sketch curves are one point, as [`curve_chains`] joins them.
-fn chain_ends_meet(p: Vec2, q: Vec2) -> bool {
+pub(super) fn chain_ends_meet(p: Vec2, q: Vec2) -> bool {
     p.dist(q) <= 1e-6
 }
 

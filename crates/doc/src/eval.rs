@@ -35577,30 +35577,13 @@ fn eval_feature_kind(
                     }
                     let side = if k == 0 { first_side.unwrap_or(0) } else { 0 };
                     let tool = if in_frame { tool.body.clone() } else { sheet_in_body_frame(tool)? };
-                    let mut next = Vec::with_capacity(pieces.len() + 1);
-                    let mut cut = false;
-                    for piece in pieces {
-                        // Every piece of a surface body is one too; a closed
-                        // sheet's shells close, so the body's kind decides.
-                        let parts = if mb.is_surface() {
-                            kernel::split_sheet_where_it_cuts(&piece.body, &tool)?
-                        } else {
-                            kernel::split_body_by_sheet_where_it_cuts(&piece.body, &tool, side)?
-                        };
-                        match parts {
-                            Some(parts) => {
-                                cut = true;
-                                for part in parts {
-                                    next.push(piece.then(part.with_preserved_planar_sources(&piece.body)?));
-                                }
-                            }
-                            None => next.push(piece),
-                        }
-                    }
-                    if !cut {
+                    let cut = |piece: &Traced| {
+                        let parts = sheet_parts(&piece.body, &tool, side, mb.is_surface())?;
+                        Ok(parts.map(|parts| parts.into_iter().map(|part| piece.then(part)).collect()))
+                    };
+                    if !split_where_it_cuts(&mut pieces, false, cut)? {
                         return Err(DocError::Invalid(format!("`{name}` does not cut `{body}` through")));
                     }
-                    pieces = next;
                 }
                 Ok(pieces)
             };
@@ -35608,6 +35591,7 @@ fn eval_feature_kind(
                 // Sketch curves: one straight line is the plane through it along the sketch's
                 // normal, as it always was; any other curve or chain is swept along the normal
                 // through the body, its open ends continued past it, and cuts as that sheet.
+                // Curves that do not join are several chains (#28993).
                 _ if sketch.is_some() || line.is_some() || !curves.is_empty() => {
                     let Some(sketch) = sketch else {
                         return Err(DocError::Invalid("a sketch curve tool needs its sketch".into()));
@@ -35625,24 +35609,34 @@ fn eval_feature_kind(
                             // In the sketch's own frame, as a straight line's plane is read, so a
                             // line cuts at the same place whatever `extend` says.
                             let ss = require_sketch(doc, st, sketch.0, "sketch")?;
-                            let sheet = sketch_curve_sheet(ss, &ids, &mb.body, *extend, *whole_curves)?;
-                            // A surface body, even split by one straight line, is cut into its
-                            // regions, each a surface body, as by a whole surface body tool
-                            // (#22525): a sheet has no sides to keep, so its regions come in the
-                            // kernel's order, not the sheet's sides.
-                            let parts = if mb.is_surface() {
-                                kernel::split_sheet_where_it_cuts(&mb.body, &sheet)?
-                            } else {
-                                kernel::split_body_by_sheet_where_it_cuts(&mb.body, &sheet, 0)?
+                            let mut cuts = sketch_cuts(st, ss, &ids, &mb, *extend, *whole_curves)?;
+                            // Several go round until none cuts any more: one that stops on another
+                            // cuts only once that one has, whichever was picked first.
+                            let mut pieces = vec![input.clone()];
+                            let mut going = true;
+                            while going {
+                                going = false;
+                                for (cut, made) in &mut cuts {
+                                    if split_where_it_cuts(&mut pieces, true, |piece| cut.parts(piece, mb.is_surface()))? {
+                                        (*made, going) = (true, true);
+                                        pieces = split_side_lumps(&mb.body, pieces);
+                                        if pieces.len() > MAX_SPLIT_PIECES {
+                                            return Err(DocError::Invalid(format!(
+                                                "sketch curves can split a body into at most {MAX_SPLIT_PIECES} pieces"
+                                            )));
+                                        }
+                                    }
+                                }
+                                going &= cuts.len() > 1;
                             }
-                            .ok_or_else(|| DocError::Invalid(format!("the sketch curves do not cut `{body}` through")))?;
-                            parts
-                                .into_iter()
-                                .map(|part| {
-                                    let part = part.with_preserved_planar_sources(&mb.body)?;
-                                    Ok(if mb.is_surface() { input.then(part) } else { Traced::step(part, &[&input]) })
-                                })
-                                .collect::<Result<Vec<_>>>()?
+                            // One that runs along a cut another made (two lines in a row) had nothing
+                            // left to cut; one that would not cut the whole body either is refused.
+                            for (cut, _) in cuts.iter().filter(|(_, made)| !made) {
+                                if cut.parts(&input, mb.is_surface())?.is_none() {
+                                    return Err(DocError::Invalid(format!("the sketch curves do not all cut `{body}` through")));
+                                }
+                            }
+                            pieces
                         }
                     }
                 }
@@ -40228,6 +40222,104 @@ fn split_side_lumps(whole: &Body, parts: Vec<Traced>) -> Vec<Traced> {
     sides
 }
 
+/// The most pieces sketch curves cut one body into, as many as a list of planes does.
+const MAX_SPLIT_PIECES: usize = 256;
+
+/// Replace each of `pieces` that `cut` divides with its parts and leave the others; whether it
+/// divided any. The parts go in the piece's place, or, with `further_last`, the first does and the
+/// others come after all the pieces, which then keep the names they have without this cut.
+fn split_where_it_cuts(pieces: &mut Vec<Traced>, further_last: bool, cut: impl Fn(&Traced) -> Result<Option<Vec<Traced>>>) -> Result<bool> {
+    let mut next = Vec::with_capacity(pieces.len() + 1);
+    let mut further = Vec::new();
+    let mut any = false;
+    for piece in pieces.iter() {
+        match cut(piece)? {
+            Some(parts) => {
+                any = true;
+                let mut parts = parts.into_iter();
+                next.extend(parts.next());
+                if further_last {
+                    further.extend(parts);
+                } else {
+                    next.extend(parts);
+                }
+            }
+            None => next.push(piece.clone()),
+        }
+    }
+    next.append(&mut further);
+    *pieces = next;
+    Ok(any)
+}
+
+/// The parts `sheet` cuts `piece` into, where it cuts it through. Every piece of a surface body is
+/// one too; a closed sheet's shells close, so the split body's kind (`surface`) decides.
+fn sheet_parts(piece: &Body, sheet: &Body, side: usize, surface: bool) -> Result<Option<Vec<Body>>> {
+    let parts =
+        if surface { kernel::split_sheet_where_it_cuts(piece, sheet)? } else { kernel::split_body_by_sheet_where_it_cuts(piece, sheet, side)? };
+    let keep = |part: Body| Ok(part.with_preserved_planar_sources(piece)?);
+    parts.map(|parts| parts.into_iter().map(keep).collect()).transpose()
+}
+
+/// One cut of a Split Body by sketch curves that do not all join (#28993).
+enum SketchCut {
+    /// A straight line, continued both ways, of a solid: the plane through it, and its cap's role.
+    Plane(Plane, String),
+    /// Any other curve or chain: the sheet it sweeps.
+    Sheet(Body),
+}
+
+impl SketchCut {
+    /// The parts it cuts `piece` into, where it cuts it through.
+    fn parts(&self, piece: &Traced, surface: bool) -> Result<Option<Vec<Traced>>> {
+        match self {
+            SketchCut::Plane(plane, cap) => {
+                let Some(front) = half_space_traced(piece, plane, true, cap)? else { return Ok(None) };
+                Ok(half_space_traced(piece, plane, false, cap)?.map(|back| vec![front, back]))
+            }
+            SketchCut::Sheet(sheet) => {
+                let trace = |part| if surface { piece.then(part) } else { Traced::step(part, &[piece]) };
+                Ok(sheet_parts(&piece.body, sheet, 0, surface)?.map(|parts| parts.into_iter().map(trace).collect()))
+            }
+        }
+    }
+}
+
+/// The cuts the curves `ids` of `ss` make, one for each chain they join into, and that none has cut
+/// yet. With `extend` an open chain's ends run on past the body, but one that lies on another of
+/// the curves stops there, as drawn.
+fn sketch_cuts(
+    st: &ModelState,
+    ss: &SolvedSketch,
+    ids: &[String],
+    mb: &ModelBody,
+    extend: bool,
+    whole_curves: bool,
+) -> Result<Vec<(SketchCut, bool)>> {
+    let chains = surface::curve_chains(ss, ids)?;
+    if chains.is_empty() {
+        return Err(DocError::Invalid("the sketch curves have no length".into()));
+    }
+    let mut cuts = Vec::with_capacity(chains.len());
+    for (k, chain) in chains.iter().enumerate() {
+        let others: Vec<cad_values::Seg2> = chains.iter().enumerate().filter(|(i, _)| *i != k).flat_map(|(_, c)| c.iter().copied()).collect();
+        let met = if others.is_empty() { Vec::new() } else { solidcraft_feature_sheet_metal::crossings(chain, &others) };
+        let runs_on = |end: Option<Vec2>| extend && end.is_some_and(|end| !met.iter().any(|(.., at)| surface::chain_ends_meet(*at, end)));
+        let ends = [runs_on(chain.first().map(|s| s.start())), runs_on(chain.last().map(|s| s.end()))];
+        let line = ids.iter().find(|id| ss.sketch.curve_index(id).is_some_and(|ci| ss.sketch.segs(ci) == *chain));
+        let cut = match (line, chain.as_slice()) {
+            (Some(line), [cad_values::Seg2::Line { .. }]) if ends == [true, true] && !mb.is_surface() => {
+                // The first keeps the name one line's cut face has, so what is on it stays there.
+                let cap = if k == 0 { "section".to_string() } else { format!("section-{}", k + 1) };
+                SketchCut::Plane(square_to_axes(&sketch_line_plane(st, ss.feature, line)?), cap)
+            }
+            _ => SketchCut::Sheet(sketch_curve_sheet(ss, chain.clone(), &mb.body, ends, whole_curves)?),
+        };
+        cuts.push((cut, false));
+    }
+    Ok(cuts)
+}
+
 /// Put the piece at the saved point first, preserving the order of the other pieces. Inspect
 /// the exact material of each solid, or the exact trimmed faces of an open surface piece.
 fn put_named_split_piece_first(parts: &mut [Traced], point: Vec3) -> Result<usize> {
@@ -40297,19 +40389,15 @@ fn sketch_curve_is_line(doc: &Document, st: &ModelState, sketch: u64, id: &str) 
     Ok(matches!(ss.sketch.segs(ci).as_slice(), [cad_values::Seg2::Line { .. }]))
 }
 
-/// The sheet Split Body cuts with for sketch curves that are not one straight line (#1552): the
-/// curves `ids` of `ss` joined end to end into one chain, an open chain's ends continued along
+/// The sheet Split Body cuts with for sketch curves that are not one straight line (#1552): a
+/// `chain` of curves of `ss` joined end to end, the ends of an open chain that `extend` continued along
 /// their tangents by straight lines until they are past `body` (with `extend`; else the chain as
 /// drawn), swept along the sketch's normal from below the body to above it. The sheet is the
 /// sketch's own geometry (lines, arcs and Bézier pieces exactly), so the cut is exact. It is swept
 /// from the chain run backwards, so its back is the side a straight line's plane puts first (the
 /// line's direction crossed with the sketch's normal) and the pieces come in the plane's order.
 /// Two continued ends that cross each other are refused: the sheet would cut itself.
-fn sketch_curve_sheet(ss: &SolvedSketch, ids: &[String], body: &Body, extend: bool, whole_curves: bool) -> Result<Body> {
-    let mut chains = surface::curve_chains(ss, ids)?.into_iter();
-    let (Some(mut chain), None) = (chains.next(), chains.next()) else {
-        return Err(DocError::Invalid("the sketch curves must join end to end into one chain".into()));
-    };
+fn sketch_curve_sheet(ss: &SolvedSketch, mut chain: Vec<cad_values::Seg2>, body: &Body, extend: [bool; 2], whole_curves: bool) -> Result<Body> {
     // The body's box seen in the sketch: its corners' place in the plane and height along it. The
     // exact box, as a face can bulge past its edges (a dome on a circle).
     let b = body.exact_bounds().unwrap_or_else(|_| body.outline_bounds());
@@ -40336,7 +40424,7 @@ fn sketch_curve_sheet(ss: &SolvedSketch, ids: &[String], body: &Body, extend: bo
         return Err(DocError::Invalid("the sketch curves have no length".into()));
     };
     let closed = first.start().dist(last.end()) <= 1e-6;
-    if extend && !closed {
+    if extend != [false, false] && !closed {
         // Far enough that a line from anywhere in the box (padded) leaves it.
         let reach = |p: Vec2| {
             let centre = (lo + hi) * 0.5;
@@ -40346,14 +40434,20 @@ fn sketch_curve_sheet(ss: &SolvedSketch, ids: &[String], body: &Body, extend: bo
         let (end, on) = (last.end(), last.end_tangent());
         let (head, tail) = (start - back * reach(start), end + on * reach(end));
         let (head_line, tail_line) = (cad_values::Seg2::Line { a: head, b: start }, cad_values::Seg2::Line { a: end, b: tail });
-        if !solidcraft_feature_sheet_metal::crossings(std::slice::from_ref(&head_line), std::slice::from_ref(&tail_line)).is_empty() {
+        if extend == [true, true]
+            && !solidcraft_feature_sheet_metal::crossings(std::slice::from_ref(&head_line), std::slice::from_ref(&tail_line)).is_empty()
+        {
             return Err(DocError::Invalid(
                 "the sketch curves' ends, continued past the body, cross each other: draw the curves past the body, or split with extend false"
                     .into(),
             ));
         }
-        chain.insert(0, head_line);
-        chain.push(tail_line);
+        if extend[0] {
+            chain.insert(0, head_line);
+        }
+        if extend[1] {
+            chain.push(tail_line);
+        }
     }
     let backwards: Vec<cad_values::Seg2> = chain.iter().rev().map(|s| s.reversed()).collect();
     surface::sheet_walls(ss, &[backwards], below - pad, above + pad, whole_curves)

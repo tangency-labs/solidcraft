@@ -7178,8 +7178,8 @@ fn split_body_by_sketch_curves() {
     let saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
     let split = saved["features"].as_array().and_then(|f| f.iter().find(|f| f["type"] == "split")).cloned().unwrap();
     assert_eq!((split["line"].clone(), split["curves"].clone()), (json!(b), json!([a])), "{split}");
-    // Curves that make two chains, a curve the sketch lacks or named twice, or no curve, are
-    // refused and leave the design as it was.
+    // A second chain that misses the box, a curve the sketch lacks or named twice, or no curve, is
+    // refused and leaves the design as it was.
     for bad in [
         json!({"body": "Block", "sketch": sk, "curves": [a.clone(), "apart"]}),
         json!({"body": "Block", "sketch": sk, "line": "apart", "curves": ["nope"]}),
@@ -7235,6 +7235,157 @@ fn split_body_by_sketch_curves() {
     let saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
     let split = saved["features"].as_array().and_then(|f| f.iter().find(|f| f["type"] == "split")).cloned().unwrap();
     assert_eq!(split["extend"], json!(false), "{split}");
+}
+
+/// Split Body by sketch curves that do not join (#28993): each chain cuts the pieces it crosses,
+/// one after the other, as several surface bodies do. The block is 40 × 30 × 20 from the origin.
+#[test]
+fn split_body_by_sketch_curves_that_do_not_join() {
+    let block = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Block"}));
+        let sk = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+        for (id, a, b) in [
+            ("x10", [10, 5], [10, 25]),
+            ("x25", [25, 5], [25, 25]),
+            ("y10", [5, 10], [35, 10]),
+            ("y10 again", [36, 10], [39, 10]),
+            ("corner a", [30, -5], [30, 20]),
+            ("corner b", [30, 20], [45, 20]),
+            ("outside", [50, 0], [50, 30]),
+            ("stem", [10, 15], [35, 15]),
+            ("rung", [10, 20], [25, 20]),
+            ("spoke a", [20, 15], [5, 15]),
+            ("spoke b", [20, 15], [20, 5]),
+            ("spoke c", [20, 15], [20, 25]),
+        ] {
+            run(&mut s, "sketch.line", json!({"points": [a, b], "ids": [id]}));
+        }
+        run(&mut s, "sketch.circle.center", json!({"center": [17, 20], "radius": 3, "id": "ring"}));
+        run(&mut s, "sketch.finish", json!({}));
+        (s, sk)
+    };
+    let hole = std::f64::consts::PI * 9.0 * 20.0;
+    for (curves, extend, want) in [
+        // Two parallel lines, drawn short of the block's sides.
+        (vec!["x10", "x25"], true, vec![6000.0, 9000.0, 9000.0]),
+        // Two that cross: four pieces, in either order.
+        (vec!["x10", "y10"], true, vec![2000.0, 4000.0, 6000.0, 12000.0]),
+        (vec!["y10", "x10"], true, vec![2000.0, 4000.0, 6000.0, 12000.0]),
+        // Two along one straight line cut as one: the second finds its cut made.
+        (vec!["y10", "y10 again"], true, vec![8000.0, 16000.0]),
+        // A line and a closed curve off it.
+        (vec!["x10", "ring"], true, vec![hole, 6000.0, 18000.0 - hole]),
+        // A joined pair still cuts as one path, beside a line of its own.
+        (vec!["corner a", "x10", "corner b"], true, vec![4000.0, 6000.0, 14000.0]),
+        // As drawn, too, where each cuts through.
+        (vec!["corner a", "ring", "corner b"], false, vec![hole, 4000.0, 20000.0 - hole]),
+        // An end that lies on another line stops there, whichever is picked first: a T, a rung
+        // between two lines, and three lines from one point.
+        (vec!["x10", "stem"], true, vec![6000.0, 9000.0, 9000.0]),
+        (vec!["stem", "x10"], true, vec![6000.0, 9000.0, 9000.0]),
+        (vec!["rung", "x25", "x10"], true, vec![3000.0, 6000.0, 6000.0, 9000.0]),
+        (vec!["spoke a", "spoke b", "spoke c"], true, vec![6000.0, 6000.0, 12000.0]),
+        (vec!["spoke c", "spoke b", "spoke a"], true, vec![6000.0, 6000.0, 12000.0]),
+        (vec!["spoke a", "spoke c", "spoke b"], true, vec![6000.0, 6000.0, 12000.0]),
+    ] {
+        let (mut s, sk) = block();
+        run(&mut s, "solid.split_body", json!({"body": "Block", "sketch": sk, "curves": curves, "extend": extend}));
+        let got = volumes_of(&s, "Block");
+        assert!(got.len() == want.len() && got.iter().zip(&want).all(|(a, b)| rel(*a, *b) < 1e-9), "{curves:?}: {got:?} against {want:?}");
+    }
+    // Each must cut: a line beside the block, or one drawn short and not extended, is refused with
+    // the block left whole, in any order.
+    for (curves, extend) in [(["x10", "outside"], true), (["outside", "x10"], true), (["corner a", "x10"], false)] {
+        let (mut s, sk) = block();
+        let e = s.execute("solid.split_body", &json!({"body": "Block", "sketch": sk, "curves": curves, "extend": extend}));
+        assert!(e.as_ref().is_err_and(|e| e.to_string().contains("cut `Block` through")), "{curves:?}: {e:?}");
+        assert_eq!(volumes_of(&s, "Block").len(), 1, "{curves:?}");
+    }
+    // The cuts follow the sketch, through a saved design as well.
+    let (mut s, sk) = block();
+    run(&mut s, "solid.split_body", json!({"body": "Block", "sketch": sk, "curves": ["x10", "x25"]}));
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    run(&mut s, "sketch.edit", json!({"sketch": sk}));
+    run(&mut s, "sketch.move", json!({"entities": ["x25"], "translate": [5, 0]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let got = volumes_of(&s, "Block");
+    assert!(got.len() == 3 && got.iter().zip([6000.0, 6000.0, 12000.0]).all(|(a, b)| rel(*a, b) < 1e-9), "{got:?}");
+}
+
+/// Lines that do not join cut a U-shaped solid whose sides they leave in two parts, and a grid of
+/// more pieces than a split makes is refused (#28993).
+#[test]
+fn split_body_by_sketch_lines_leaves_separate_parts_and_limits_the_pieces() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "U"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 15, "height": 10, "corner": [10, 5, 0], "operation": "cut"}));
+    let sk = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.line", json!({"points": [[-5, 10], [35, 10]], "ids": ["legs"]}));
+    run(&mut s, "sketch.line", json!({"points": [[-5, 15], [35, 15]], "ids": ["tips"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.split_body", json!({"body": "U", "sketch": sk, "curves": ["legs", "tips"]}));
+    let got = volumes_of(&s, "U");
+    assert!(got.len() == 5 && got.iter().zip([500.0, 500.0, 500.0, 500.0, 2500.0]).all(|(a, b)| rel(*a, b) < 1e-9), "{got:?}");
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [0, 0, 0], "body_name": "Plate"}));
+    let sk = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+    let mut ids = Vec::new();
+    for i in 1..=16 {
+        for (id, a, b) in [(format!("v{i}"), [2 * i, -1], [2 * i, 41]), (format!("h{i}"), [-1, 2 * i], [41, 2 * i])] {
+            run(&mut s, "sketch.line", json!({"points": [a, b], "ids": [id]}));
+            ids.push(id);
+        }
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let e = s.execute("solid.split_body", &json!({"body": "Plate", "sketch": sk, "curves": ids}));
+    assert!(e.as_ref().is_err_and(|e| e.to_string().contains("at most 256 pieces")), "{e:?}");
+}
+
+/// The pieces a split has keep their names, and a sketch on the face of one stays on it, when a line
+/// is added to the split (#28993).
+#[test]
+fn a_sketch_on_a_split_face_stays_when_a_line_is_added() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Block"}));
+    let sk = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.line", json!({"points": [[10, 5], [10, 25]], "ids": ["a"]}));
+    run(&mut s, "sketch.line", json!({"points": [[25, 5], [25, 25]], "ids": ["b"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let split = run(&mut s, "solid.split_body", json!({"body": "Block", "sketch": sk, "line": "a"}))["feature"].as_u64().unwrap();
+    let cut = solidcraft_doc::appearance::face_index_at(s.world_state().unwrap().body("Block (1)").unwrap(), Vec3::new(10.0, 15.0, 10.0)).unwrap();
+    let on = run(&mut s, "sketch.create", json!({"plane": {"face": [10, 15, 10], "body": "Block (1)", "index": cut}}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature": split, "command": "solid.split_body", "params": {"body": "Block", "sketch": sk, "line": "a", "curves": ["b"]}}),
+    );
+    run(&mut s, "sketch.edit", json!({"sketch": sk}));
+    run(&mut s, "sketch.move", json!({"entities": ["a"], "translate": [2, 0]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let at = s.world_state().unwrap().sketch(on).unwrap().plane.origin;
+    assert!((at.x - 12.0).abs() < 1e-9, "the sketch follows the cut to x = 12: {at:?}");
+}
+
+/// A surface body, too, is cut by curves that do not join, into its regions (#28993).
+#[test]
+fn split_a_surface_body_by_sketch_curves_that_do_not_join() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Base"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0]], "ids": ["l"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "Base", "curves": ["l"], "distance": 30, "body_name": "Sheet"}));
+    let sk = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.line", json!({"points": [[10, -40], [10, 40]], "ids": ["a"]}));
+    run(&mut s, "sketch.line", json!({"points": [[25, -40], [25, 40]], "ids": ["b"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.split_body", json!({"body": "Sheet", "sketch": sk, "curves": ["a", "b"]}));
+    let state = s.world_state().unwrap();
+    let mut areas: Vec<f64> = state.bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().area).collect();
+    areas.sort_by(f64::total_cmp);
+    assert!(areas.len() == 3 && areas.iter().zip([300.0, 450.0, 450.0]).all(|(a, b)| rel(*a, b) < 1e-9), "{areas:?}");
 }
 
 /// Split Body by a fit spline through five points: each piece holds one face where the spline cut
