@@ -3391,9 +3391,8 @@ fn after_turn(app: &mut SolveApp, ctx: &egui::Context, ended_on_other_tab: bool,
         app.agent_chat.stopped = true;
         return;
     }
-    if steering && !matches!(reason.as_str(), "auth" | "error") {
-        send_queue(app, ctx, reason == "cancelled");
-    } else if deliver_after_close && all_control && matches!(reason.as_str(), "" | "cancelled") {
+    let deliver_closed_control = deliver_after_close && all_control && matches!(reason.as_str(), "" | "cancelled");
+    if (steering && !matches!(reason.as_str(), "auth" | "error")) || deliver_closed_control {
         send_queue(app, ctx, reason == "cancelled");
     } else if !app.agent_chat.stopped && reason.is_empty() {
         send_queue(app, ctx, false);
