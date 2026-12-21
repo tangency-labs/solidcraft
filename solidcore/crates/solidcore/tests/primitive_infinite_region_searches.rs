@@ -39,7 +39,7 @@ use solidcore::primitive::api_primitives::{
 use solidcore::primitive::primitive_creation::p1::PrimitiveCreation;
 use solidcore::topology::brep::p1::SetRegionVoidType;
 use solidcore::topology::brep::{p1, p3};
-use solidcore::topology::Brep;
+use solidcore::topology::{edge, Brep};
 use solidcore::{Kernel, Result};
 
 fn kernel(solidcraft: bool) -> Kernel {
@@ -185,9 +185,21 @@ fn a_cone_searches_at_each_closure() {
     assert_eq!((pointed, frustum), (2, 2));
 }
 
+/// Which uses of `b`'s edges hold a UV trim curve, edge by edge.
+fn trimmed_uses(b: &Brep) -> Vec<bool> {
+    let mut held = Vec::new();
+    for e in p1::edges(b, None).unwrap() {
+        for eu in edge::edgeuses(b, e, None, None).unwrap() {
+            held.push(b.edgeuse(eu).unwrap().uv_trim_curve.is_some());
+        }
+    }
+    held
+}
+
 /// The region a ray search finds in `b`, which [`stitch::p2::find_and_set_infinite_region`]
 /// then makes the infinite one with its void flags: the region and the flags `b` already
-/// has where the infinite region was taken without a search.
+/// has where the infinite region was taken without a search. The search leaves no edge use
+/// with a UV trim it did not have: the seams already hold the trims a search gives them.
 fn assert_search_agrees(k: &mut Kernel, b: &Brep) {
     let mut searched = b.clone_standing_for_self().unwrap();
     let before = k.work_counters.infinite_region_searches();
@@ -201,6 +213,7 @@ fn assert_search_agrees(k: &mut Kernel, b: &Brep) {
     .unwrap();
     assert_eq!(k.work_counters.infinite_region_searches(), before + 1);
     assert_eq!(searched.infinite_region(), b.infinite_region());
+    assert_eq!(trimmed_uses(&searched), trimmed_uses(b));
     for region in p1::regions(b, None).unwrap() {
         assert_eq!(
             searched.region(region).unwrap().is_void,

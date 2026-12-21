@@ -2197,13 +2197,15 @@ fn find_and_set_infinite_region_with_identity(
 }
 
 /// Not upstream: the UV trims of the seam edges of `b` (an edge two of whose edge uses,
-/// one of each mated pair, lie on one face), each made where it is missing, as the ray search for the infinite region makes
-/// them when it asks each edge whether it is a seam (`SmEdge::IsSeam`, which evaluates
-/// both uses' trims). A stitch that reads its infinite region off a known outside face use
-/// fires no such search, and its seams keep the trims it would have left: a Boolean takes
-/// an operand face's exact trims over whole (tangency-labs/solidcore#488). A trim that
-/// cannot be made stays missing, as the search's own failure leaves it.
-fn seam_trims(k: &mut Kernel, b: &mut Brep) -> Result<()> {
+/// one of each mated pair, lie on one face), each made where it is missing, as the ray
+/// search for the infinite region makes them when it asks each edge whether it is a seam
+/// (`SmEdge::IsSeam`, which evaluates both uses' trims). A stitch, or the maker of a whole
+/// sphere or torus, that takes its infinite region from a known outside face use fires no
+/// such search, and its seams keep the trims it would have left: a Boolean takes an
+/// operand face's exact trims over whole (tangency-labs/solidcore#488), and a seam check
+/// reads them. A trim that cannot be made stays missing, as the search's own failure
+/// leaves it.
+pub(crate) fn seam_trims(k: &mut Kernel, b: &mut Brep) -> Result<()> {
     for e in bp1::edges(b, None)? {
         // (every other edge use, one of each mated pair, as `IsSeam` counts them)
         let uses: Vec<_> = edge::edgeuses(b, e, None, None)?

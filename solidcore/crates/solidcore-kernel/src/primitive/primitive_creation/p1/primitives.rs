@@ -473,6 +473,8 @@ fn trimmed_face(
 /// the face use outside that solid ([`outward_orientation`]), and the face's split of the
 /// infinite region takes that face use's half as the infinite one with no ray fired
 /// ([`crate::topology::brep::p8::create_face_from_surface_outside`]); `None` searches.
+/// With no search, the face's seams are given the trims the search leaves on them
+/// ([`crate::heal::stitch::p2::seam_trims`]).
 fn closed_face(
     k: &mut Kernel,
     b: &mut Brep,
@@ -480,11 +482,15 @@ fn closed_face(
     domain: Extent2d,
     outside: Option<OrientType>,
 ) -> Result<FaceId> {
-    with_face_env(k, b, |k, b, fenv| {
+    let face = with_face_env(k, b, |k, b, fenv| {
         crate::topology::brep::p8::create_face_from_surface_outside(
             k, b, surface, &domain, outside, fenv,
         )
-    })
+    })?;
+    if outside.is_some() {
+        crate::heal::stitch::p2::seam_trims(k, b)?;
+    }
+    Ok(face)
 }
 
 /// The orientation, relative to `surface`, of the face use outside the solid a whole closed
