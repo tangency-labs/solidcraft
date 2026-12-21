@@ -719,6 +719,9 @@ fn the_profiles_schema_matches_the_contract() {
         json!({"offset_boundaries": []}),
         json!({"offset_boundaries": ["a", "a"]}),
         json!({"type": "offset_boundaries", "associations": ["a", "b"]}),
+        json!({"type": "drawn_material"}),
+        json!({"type": "drawn_material", "loops": []}),
+        json!({"type": "drawn_material", "offset_boundaries": ["a"]}),
         json!({"type": "something"}),
         serde_json::from_str("18446744073709551616").unwrap_or_default(),
         // The helper's precedence: all items with `point` are points; `curves` before `loops`;
@@ -1231,6 +1234,35 @@ fn axis_lines_match_the_axis_reader() {
     // must not be zero.
     for v in [json!({"type": "edge", "at": "x"}), json!({"dir": [0, 0, 0]})] {
         assert!(parse::<AxisLine>(v.clone()).is_none() && conforms(schema, schema, &v), "{v}");
+    }
+}
+
+/// A circular pattern's `axis` accepts every [`AxisLine`] form plus a sketch line reference
+/// (`{sketch, curve}` or saved `{type: "sketch_curve", sketch, curve}`) (#33822).
+#[test]
+fn pattern_axes_match_the_axis_reader() {
+    let schema = input_schema_for::<PatternAxis>();
+    let schema = schema.as_value();
+    for (v, accepted) in [
+        (json!("Z"), true),
+        (json!({"origin": ["cx", 0, 0], "dir": [0, 0, 1]}), true),
+        (json!({"edge": [1, 2, 3]}), true),
+        (json!({"face": [1, 2, 3]}), true),
+        (json!({"sketch": 1, "curve": "l5"}), true),
+        (json!({"sketch": "Guide", "curve": "l5"}), true),
+        (json!({"type": "sketch_curve", "sketch": 1, "curve": "l5"}), true),
+        (json!({"sketch": 1}), false),
+        (json!({"sketch": 1, "point": "p1"}), false),
+        (json!({"sketch": 1, "curve": 5}), false),
+        (json!({"edge": "x", "sketch": 1, "curve": "l5"}), false),
+        (json!({}), false),
+    ] {
+        assert_eq!(parse::<PatternAxis>(v.clone()).is_some(), accepted, "{v}");
+        assert_eq!(conforms(schema, schema, &v), accepted, "schema {v}");
+    }
+    // Saved sketch_curve is read whole by serde, so bad field types fail deserialize.
+    for v in [json!({"type": "sketch_curve", "sketch": "bad", "curve": "l5"}), json!({"type": "sketch_curve"})] {
+        assert!(parse::<PatternAxis>(v.clone()).is_none() && conforms(schema, schema, &v), "{v}");
     }
 }
 

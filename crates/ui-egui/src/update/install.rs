@@ -133,15 +133,22 @@ pub fn relaunch_after(installer: &Path, args: &[String], exe: &Path) -> (PathBuf
     )
 }
 
+/// The quarantine mark a browser puts on a download (`com.apple.quarantine`), set on the disk
+/// image before Finder opens it. macOS carries it to the app dragged out of the image, so
+/// Gatekeeper checks that app's signature and notarization on its first launch, as it does for the
+/// same image downloaded from the website. `$2` is the image.
+const DMG_QUARANTINE: &str = "/usr/bin/xattr -w com.apple.quarantine \"0081;$(printf %x \"$(date +%s)\");SolidCraft;\" \"$2\" || exit 1";
+
 /// Start Finder only after the running process has fully exited. The native host spawns
 /// this detached helper during App::drop, while its own process may still hold the old app
-/// bundle open. Passing the path as an argument avoids interpreting it as shell source.
+/// bundle open. Passing the path as an argument avoids interpreting it as shell source. The
+/// image is marked as downloaded ([`DMG_QUARANTINE`]) first; if it can't be, it is not opened.
 pub fn open_dmg_after_exit(dmg: &Path, parent_pid: u32) -> (PathBuf, Vec<String>) {
     (
         PathBuf::from("/bin/sh"),
         vec![
             "-c".into(),
-            "while kill -0 \"$1\" 2>/dev/null; do sleep 0.2; done; exec /usr/bin/open \"$2\"".into(),
+            format!("while kill -0 \"$1\" 2>/dev/null; do sleep 0.2; done; {DMG_QUARANTINE}; exec /usr/bin/open \"$2\""),
             "solidcraft-dmg-update".into(),
             parent_pid.to_string(),
             dmg.to_string_lossy().to_string(),
@@ -196,6 +203,7 @@ pub struct Net {
     pub feed: Option<PathBuf>,
     /// The organization's update feed (policy `UpdateFeedUrl`), the only place asked (GitHub is never asked while it is set).
     pub feed_url: Option<String>,
+    pub cap: Option<semver::Version>,
 }
 
 /// GET `url` unless Cancel was pressed; check again after the response so a cancel during the
@@ -236,7 +244,7 @@ pub fn run(
     // organization has not approved and the user has not seen. When a feed is set and fails, the
     // install fails with a plain message and GitHub is never asked. Only a release GitHub offered
     // is refreshed from GitHub.
-    let (release, fallback) = match super::fetch_latest(net.feed.as_deref(), Some(&net.get), net.feed_url.as_deref()) {
+    let (release, fallback) = match super::fetch_approved(net.feed.as_deref(), Some(&net.get), net.feed_url.as_deref(), net.cap.as_ref()) {
         Ok(latest) if latest.from_feed => {
             if !super::is_newer(&latest.tag, super::current_version()) {
                 return Err(format!("the update feed now names {}, which is not newer than this version", latest.tag));
@@ -244,11 +252,14 @@ pub fn run(
             (latest, false)
         }
         Ok(_) if release.from_feed => (release.clone(), true),
-        Ok(latest) if super::is_newer(&latest.tag, &release.tag) => (latest, false),
+        Ok(latest) if super::approved(&latest, net.cap.as_ref()) && super::is_newer(&latest.tag, &release.tag) => (latest, false),
         Ok(_) => (release.clone(), false),
         Err(e) if net.feed_url.is_some() && net.feed.is_none() => return Err(format!("the update feed failed ({e}); nothing was installed")),
         Err(_) => (release.clone(), true),
     };
+    if !super::approved(&release, net.cap.as_ref()) {
+        return Err(tr!("update.exceeds_approval").to_string());
+    }
     *progress.selected.lock().unwrap_or_else(|e| e.into_inner()) = Some((release.clone(), fallback));
     if progress.cancel.load(Ordering::Relaxed) {
         return Err("cancelled".into());
