@@ -2251,6 +2251,46 @@ mod native {
         fixture
     }
     #[test]
+    fn panel_timers_fire_once_repeat_and_stop_on_close() {
+        let fixture = panel_fixture();
+        let mut session = Session::default();
+        fixture.install(&mut session, json!({}));
+        sync_panels(&mut session);
+        session.plugin_state.ui_caller = Some("sample".into());
+        session.plugin_state.timer_open_plugins = Some(BTreeSet::from(["sample".into()]));
+        events::register_timer(&mut session, 250, "make", false).unwrap();
+        timer_notifications(&mut session, 249);
+        assert!(session.plugin_state.listener_data.is_empty());
+        let token = session.design_token();
+        timer_notifications(&mut session, 250);
+        assert!(session.plugin_state.listener_failures.is_empty(), "{:?}", session.plugin_state.listener_failures);
+        assert!(session.plugin_state.listener_data.contains_key("sample.make"));
+        assert!(session.plugin_state.timers.is_empty());
+        session.plugin_state.listener_data = Default::default();
+        timer_notifications(&mut session, 500);
+        assert!(session.plugin_state.listener_data.is_empty(), "one-shot is consumed");
+        events::register_timer(&mut session, 250, "make", true).unwrap();
+        timer_notifications(&mut session, 750);
+        assert!(session.plugin_state.listener_data.contains_key("sample.make"));
+        session.plugin_state.listener_data = Default::default();
+        timer_notifications(&mut session, 5000);
+        assert!(session.plugin_state.listener_data.contains_key("sample.make"));
+        assert_eq!(session.plugin_state.timers.len(), 1, "missed intervals do not queue");
+        assert_eq!(session.plugin_state.timers[0].due_ms, 5250);
+        session.plugin_state.timer_open_plugins = Some(BTreeSet::new());
+        session.plugin_state.listener_data = Default::default();
+        timer_notifications(&mut session, 6000);
+        assert!(session.plugin_state.timers.is_empty());
+        assert!(session.plugin_state.listener_data.is_empty());
+        assert_eq!(session.design_token(), token);
+        session.plugin_state.timer_open_plugins = Some(BTreeSet::from(["sample".into()]));
+        events::register_timer(&mut session, 250, "make", true).unwrap();
+        session.disabled_plugins.insert("sample".into());
+        timer_notifications(&mut session, 7000);
+        assert!(session.plugin_state.timers.is_empty(), "stopping a plugin cancels timers");
+    }
+
+    #[test]
     fn design_listener_updates_only_its_open_panel() {
         let fixture = panel_fixture();
         let path = fixture.0.join("sample/plugin.json");
@@ -9123,4 +9163,27 @@ fn a_plugin_screen_follows_its_body_through_a_rename() {
     let world = s.world_state().unwrap();
     let on = s.doc.plugin_screen(&world, "arcade").unwrap().unwrap();
     assert_eq!(on.body.name, "Case");
+}
+
+#[test]
+fn panel_timer_limits_and_open_panel_authority_are_plain_errors() {
+    let mut host = panel_host();
+    let source = parse_manifest(panel_manifest().to_string().as_bytes(), "sample").unwrap();
+    let mut entries = source.runtime.unwrap().entries;
+    entries[0].effect = craft_plugin::Effect::Read;
+    let entry = entries[0].name.clone();
+    host.form_source = Some(("sample".into(), entries));
+    host.begin_transaction().unwrap();
+    assert!(host.schedule_timer(250, &entry, false).unwrap_err().to_string().contains("open panel"));
+    host.rollback_transaction().unwrap();
+    host.session.plugin_state.timer_open_plugins = Some(BTreeSet::from(["sample".into()]));
+    host.begin_transaction().unwrap();
+    assert!(host.schedule_timer(249, &entry, false).unwrap_err().to_string().contains("250"));
+    assert!(host.schedule_timer(250, "missing", false).unwrap_err().to_string().contains("read entry"));
+    for _ in 0..8 {
+        host.schedule_timer(250, &entry, true).unwrap();
+    }
+    assert!(host.schedule_timer(250, &entry, true).unwrap_err().to_string().contains("8 timers"));
+    host.rollback_transaction().unwrap();
+    assert!(host.session.plugin_state.timers.is_empty(), "failed runs cannot retain timers");
 }

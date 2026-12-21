@@ -232,6 +232,7 @@ pub const CAPABILITIES: &[(&str, (u32, u32))] = &[
     ("shaders", (0, 2)),
     ("storage", (0, 1)),
     ("themes", (0, 1)),
+    ("timer", (0, 1)),
     ("ui", (0, 1)),
     ("user-storage", (0, 1)),
 ];
@@ -414,6 +415,11 @@ pub trait PluginHost {
     /// returned valid JSON and before the transaction commits. Not a guest capability; hosts
     /// that do not report it need not implement it.
     fn run_usage(&mut self, _usage: RunUsage) {}
+
+    /// Schedule an entry while this plugin's panel is open. The host owns its lifetime.
+    fn schedule_timer(&mut self, _ms: u64, _entry: &str, _repeating: bool) -> Result<()> {
+        Err(HostError::PermissionDenied { permission: "timers require an open plugin panel".into() })
+    }
 
     /// Request a populated form. Programs refuse; interactive hosts defer opening until success.
     fn open_form(&mut self, entry: &str, _params: &Value) -> Result<()> {
@@ -1630,6 +1636,15 @@ pub fn parse_manifest_with_layouts(
         if let Some(capabilities) = value.get("capabilities")
             && let Ok(requested) = serde_json::from_value::<Vec<String>>(capabilities.clone())
         {
+            if requested.iter().any(|capability| capability.starts_with("timer@"))
+                && (value.get("role").and_then(Value::as_str) == Some("background")
+                    || value.get("runtime").and_then(|runtime| runtime.get("role")).and_then(Value::as_str) == Some("background"))
+            {
+                return Err(HostError::UnsupportedCapability {
+                    capability: "timer@0.1".into(),
+                    reason: "background timers are not supported".into(),
+                });
+            }
             check_capabilities(&requested, app)?;
         }
     }
@@ -1715,6 +1730,12 @@ pub fn parse_manifest_with_layouts(
     check_storage(&manifest)?;
     check_screens(&manifest)?;
     let has_ui = manifest.capabilities.iter().any(|cap| cap.starts_with("ui@"));
+    if granted.iter().any(|capability| capability.starts_with("timer@")) && !has_ui {
+        return Err(HostError::UnsupportedCapability {
+            capability: "timer@0.1".into(),
+            reason: "timers require an open plugin panel; background timers are not supported".into(),
+        });
+    }
     if has_ui && manifest.runtime.as_ref().is_none_or(RuntimeManifest::is_importer) {
         return Err(invalid("capabilities", "ui requires a command plugin runtime"));
     }

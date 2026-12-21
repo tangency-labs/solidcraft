@@ -676,3 +676,15 @@ world screen-plugin {
     import source;
     export screen-provider;
 }
+
+// Optional timer@0.1 import. Timers live only while the plugin's panel is open.
+// Callbacks are read-only listeners, with the event budget and no queued ticks.
+interface timer {
+    use types.{plugin-error};
+    /// At least 250 ms; at most eight active timers for the plugin.
+    after: func(ms: u64, entry: string) -> result<_, plugin-error>;
+    every: func(ms: u64, entry: string) -> result<_, plugin-error>;
+}
+world timer-host {
+    import timer;
+}

@@ -3657,3 +3657,22 @@ fn previous_control_interface_without_usage_still_loads_and_runs() {
     run(&mut app, &manifest(), &bytes, "make", &json!({})).unwrap();
     assert_eq!((app.value, app.commits), (2, 1));
 }
+
+#[test]
+fn timer_import_checks_capability_delay_and_host_call_budget() {
+    let mut denied = state(App::default());
+    assert!(matches!(timer::Host::after(&mut denied, 250, "make".into()), Err(PluginError::PermissionDenied(_))));
+    let mut short = state(App::default());
+    short.granted_capabilities.push("timer@0.1".into());
+    short.panels = panel_manifest().runtime.unwrap().ui;
+    assert!(matches!(timer::Host::every(&mut short, 249, "make".into()), Err(PluginError::InvalidInput(_))));
+    let mut budget = state(App::default());
+    budget.granted_capabilities.push("timer@0.1".into());
+    budget.panels = panel_manifest().runtime.unwrap().ui;
+    budget.max_calls = 0;
+    assert!(matches!(timer::Host::after(&mut budget, 250, "make".into()), Err(PluginError::LimitExceeded(_))));
+    let mut closed = state(App::default());
+    closed.granted_capabilities.push("timer@0.1".into());
+    closed.panels = panel_manifest().runtime.unwrap().ui;
+    assert!(matches!(timer::Host::every(&mut closed, 250, "make".into()), Err(PluginError::PermissionDenied(_))));
+}

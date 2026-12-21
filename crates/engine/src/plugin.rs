@@ -76,6 +76,16 @@ pub struct Grants {
     pub input_folder: bool,
 }
 
+/// A bounded callback owned by the open-panel host, never persisted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PanelTimer {
+    pub plugin: String,
+    pub entry: String,
+    pub approval: String,
+    pub due_ms: u64,
+    pub interval_ms: Option<u64>,
+}
+
 /// The consent and per-user settings half of [`AppState`], behind a box.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct UserState {
@@ -95,6 +105,12 @@ pub struct UserState {
 /// Trusted host state, never loaded from a design or supplied by guest code.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AppState {
+    /// Host-owned panel timers, outside designs and undo history.
+    pub timers: Vec<PanelTimer>,
+    /// Monotonic panel-host time used when registering a timer.
+    pub timer_now_ms: u64,
+    /// Window-owned plugins with a requested-open panel, excluding workspace-only activity.
+    pub timer_open_plugins: Option<BTreeSet<String>>,
     /// Listener failures are application state, displayed in Preferences, never design data.
     pub listener_failures: BTreeMap<String, String>,
     /// Diagnostics by package and listener entry. A different entry's success cannot clear them.
@@ -500,6 +516,7 @@ fn newly_failing<'a>(before: &Session, after: &'a Session) -> Option<&'a solidcr
 /// Publish a successful plugin transaction. Selection-only runs need a redraw and keep the live model.
 fn accept_plugin_session(live: &mut Session, computed: Session) -> Result<()> {
     live.plugin_state.panels.clone_from(&computed.plugin_state.panels);
+    live.plugin_state.timers.clone_from(&computed.plugin_state.timers);
     if changed_by(live, &computed) {
         return live.accept_computed(computed);
     }
@@ -1070,7 +1087,7 @@ fn run_package(
 pub mod check;
 mod events;
 mod export;
-pub use events::{LinkChange, design_changed, design_notifications};
+pub use events::{LinkChange, advance_panel_timers, design_changed, design_notifications, prune_panel_timers, timer_notifications};
 pub(crate) use events::{record_changed_link_reads, record_link_change, record_link_reads};
 pub mod folders;
 mod form;
@@ -1206,6 +1223,16 @@ fn command_error(command: &str, error: EngineError, refused_path: bool) -> HostE
 /// `timeline.roll_to` moves only that private session's marker.
 pub const EVALUATE_COMMANDS: &[&str] = &["document.inspect", "inspect.measure", "model.edges", "model.faces", "timeline.roll_to"];
 impl PluginHost for SolidCraftHost {
+    fn schedule_timer(&mut self, ms: u64, entry: &str, repeating: bool) -> craft_plugin::Result<()> {
+        let entries = self.form_source.as_ref().map(|(_, entries)| entries.as_slice()).unwrap_or_default();
+        if !entries.iter().any(|e| e.name == entry && e.effect == craft_plugin::Effect::Read) {
+            return Err(HostError::InvalidInput { field: "timer.entry".into(), reason: "timers need a declared read entry".into() });
+        }
+        let session =
+            self.transaction.as_mut().ok_or_else(|| HostError::PermissionDenied { permission: "timer outside a panel invocation".into() })?;
+        events::register_timer(session, ms, entry, repeating)
+    }
+
     fn importer_stage(&mut self, plugin: &str, preparing: bool) {
         solidcraft_doc::progress::importer_stage(Some((plugin, preparing)));
     }
