@@ -891,7 +891,10 @@ mod tests {
             let _ = crate::test_support::frame(
                 &ctx,
                 egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1600.0, 1150.0))),
+                    // Tall enough that the whole Topology section is in view: with Form Extrude's
+                    // button and Smooth's above it, Fill Hole lies near y = 1300, and a click past
+                    // the window's bottom edge finds nothing.
+                    screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1600.0, 1400.0))),
                     focused: true,
                     events,
                     ..Default::default()

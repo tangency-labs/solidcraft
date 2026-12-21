@@ -3158,3 +3158,113 @@ fn a_project_finds_its_board_through_a_link() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn exact_component_models_share_whole_coloured_bodies_and_mesh_placement() {
+    let body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(4.0, 2.0, 1.0)).unwrap().with_paint(Some(solidcraft_kernel::Paint {
+        opacity: 1.0,
+        faces: vec![solidcraft_kernel::FacePaint { face: 0, color: [0.0, 0.0, 1.0], opacity: 1.0, name: None }],
+        name: None,
+        layer: None,
+    }));
+    let step = solidcraft_kernel::step_export_bodies(
+        &[solidcraft_kernel::ExportBody { name: "box".into(), body: &body, color: Some([1.0, 0.0, 0.0]) }],
+        &Default::default(),
+    )
+    .unwrap();
+    let source = br#"(kicad_pcb (general (thickness 1.6))
+      (gr_rect (start 0 0) (end 30 20) (layer "Edge.Cuts"))
+      (footprint "part" (layer "F.Cu") (at 5 5 90) (property "Reference" "U1")
+        (model "part.step" (offset (xyz 1 2 3)) (rotate (xyz 0 0 90))))
+      (footprint "part" (layer "B.Cu") (at 15 10 90) (property "Reference" "U2")
+        (model "part.step" (offset (xyz 1 2 3)) (rotate (xyz 0 0 90)))))"#;
+    let read = |mode| {
+        let options = KicadOptions { component_bodies: mode, copper: KicadCopper::None, silkscreen: false, ..Default::default() };
+        read_kicad(source, "board.kicad_pcb", &options, &mut |path| Ok(KicadModelFile { path: path.into(), bytes: step.as_bytes().to_vec() }))
+            .unwrap()
+    };
+    let exact = read(KicadComponentBodies::Solid);
+    let mesh = read(KicadOptions::default().component_bodies);
+    assert!(mesh.component_steps.is_empty(), "the default still builds meshes");
+    assert_eq!(exact.component_steps.len(), 1);
+    assert_eq!(exact.plan.slots.len(), 1);
+    assert_eq!(exact.plan.places.len(), 2);
+    let imp = solidcraft_kernel::step_import_shared(exact.component_steps.values().next().unwrap()).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "face colours do not split the solid");
+    assert!(imp.bodies[0].closed && !imp.bodies[0].body.is_mesh());
+    assert!(imp.bodies[0].body.paint().unwrap().faces.iter().any(|f| f.color == [0.0, 0.0, 1.0]));
+    // A 4 × 2 × 1 box has volume 8 mm³; a uniform factor 2 gives 64 mm³.
+    assert!((solidcraft_kernel::measure(&imp.bodies[0].body).unwrap().volume - 8.0).abs() < 1e-6);
+    let scaled = component_solid_step(&step, [2.0; 3]).unwrap();
+    let scaled = solidcraft_kernel::step_import_shared(&scaled).unwrap();
+    assert!((solidcraft_kernel::measure(&scaled.bodies[0].body).unwrap().volume - 64.0).abs() < 1e-6);
+    let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = &mesh.feature.kind else { panic!("mesh path") };
+    for place in &exact.plan.places {
+        let moved = solidcraft_kernel::transform_matrix(&imp.bodies[0].body, place.transform).unwrap();
+        let bbox = solidcraft_kernel::measure(&moved).unwrap().bbox;
+        let mesh_place = mesh.plan.places.iter().find(|p| p.name == place.name).unwrap();
+        let points: Vec<_> = meshes
+            .iter()
+            .zip(&mesh.plan.bodies)
+            .filter(|(_, slot)| **slot == Some(mesh_place.slot))
+            .flat_map(|(m, _)| m.positions.as_chunks::<3>().0)
+            .map(|p| solidcraft_doc::apply_point(&mesh_place.transform, Vec3::new(p[0], p[1], p[2])))
+            .collect();
+        for axis in 0..3 {
+            let coord = |p: Vec3| [p.x, p.y, p.z][axis];
+            let low = points.iter().copied().map(coord).fold(f64::INFINITY, f64::min);
+            let high = points.iter().copied().map(coord).fold(f64::NEG_INFINITY, f64::max);
+            assert!((coord(bbox.min) - low).abs() < 1e-6 && (coord(bbox.max) - high).abs() < 1e-6, "{bbox:?}, {low}..{high}");
+        }
+    }
+}
+
+#[test]
+fn solid_component_option_keeps_vrml_and_nonuniform_step_as_meshes() {
+    let source = br#"(kicad_pcb (general (thickness 1.6))
+      (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+      (footprint "part" (layer "F.Cu") (at 5 5)
+        (model "part.wrl") (model "part.step" (scale (xyz 1 2 3)))))"#;
+    let body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(4.0, 2.0, 1.0)).unwrap();
+    let step = solidcraft_kernel::step_export(&[&body], "").unwrap();
+    let options = KicadOptions { component_bodies: KicadComponentBodies::Solid, copper: KicadCopper::None, silkscreen: false, ..Default::default() };
+    let imported = read_kicad(source, "board.kicad_pcb", &options, &mut |path| {
+        Ok(KicadModelFile {
+            path: path.into(),
+            bytes: if path.ends_with("wrl") { b"#VRML V2.0 utf8\nShape { geometry Box { size 2 2 2 } }".to_vec() } else { step.as_bytes().to_vec() },
+        })
+    })
+    .unwrap();
+    assert!(imported.component_steps.is_empty());
+    assert_eq!(imported.plan.slots.len(), 2);
+    assert_eq!(imported.feature.warnings.len(), 1, "{:?}", imported.feature.warnings);
+    assert!(imported.feature.warnings[0].contains("non-uniform scale"));
+}
+
+#[test]
+fn zipped_step_components_keep_their_exact_body() {
+    let body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(4.0, 2.0, 1.0)).unwrap();
+    let step = solidcraft_kernel::step_export(&[&body], "").unwrap();
+    let source = br#"(kicad_pcb (general (thickness 1.6))
+      (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+      (footprint "part" (at 5 5) (layer "F.Cu") (model "part.stpZ")))"#;
+    let options = KicadOptions { component_bodies: KicadComponentBodies::Solid, copper: KicadCopper::None, silkscreen: false, ..Default::default() };
+    let imported = read_kicad(source, "board.kicad_pcb", &options, &mut |path| Ok(KicadModelFile { path: path.into(), bytes: stpz(&step) })).unwrap();
+    assert_eq!(imported.component_steps.len(), 1);
+    let imp = solidcraft_kernel::step_import_shared(imported.component_steps.values().next().unwrap()).unwrap();
+    // 4 × 2 × 1 mm, independent of the zip wrapper.
+    assert!(imp.bodies[0].closed);
+    assert!((solidcraft_kernel::measure(&imp.bodies[0].body).unwrap().volume - 8.0).abs() < 1e-6);
+}
+
+#[test]
+fn embedded_step_components_keep_their_exact_body() {
+    let source = embedded_board(&base64_wrapped(&packed_box_step()), "0123456789ABCDEF0123456789ABCDEF", "0123456789abcdef0123456789abcdef");
+    let options = KicadOptions { component_bodies: KicadComponentBodies::Solid, copper: KicadCopper::None, silkscreen: false, ..Default::default() };
+    let imported = read_kicad(source.as_bytes(), "board.kicad_pcb", &options, &mut |_| Err("embedded models need no disk lookup".into())).unwrap();
+    assert_eq!(imported.component_steps.len(), 1);
+    let imp = solidcraft_kernel::step_import_shared(imported.component_steps.values().next().unwrap()).unwrap();
+    // The generated embedded box measures 10 × 20 × 30 mm: 6000 mm³.
+    assert!(imp.bodies[0].closed && !imp.bodies[0].body.is_mesh());
+    assert!((solidcraft_kernel::measure(&imp.bodies[0].body).unwrap().volume - 6000.0).abs() < 1e-6);
+}

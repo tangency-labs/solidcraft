@@ -1,0 +1,1 @@
+split: a union, intersection or difference keeps the flags of the regions the merge left untouched, so a body of two solid regions keeps both (#33520)
