@@ -2107,8 +2107,7 @@ fn build_to(
         let b = solidcraft_kernel::transform_matrix(&cloned.body, *scratch.doc.model_body_offset(cloned).unwrap_or(&solidcraft_doc::IDENTITY))?;
         let ma = solidcraft_kernel::measure(&a)?;
         let mb = solidcraft_kernel::measure(&b)?;
-        let roundoff = 64. * f64::EPSILON * (ma.bbox.min.len() + ma.bbox.max.len());
-        let tolerance = 1e-5 * (1.0 + ma.bbox.diagonal()) + roundoff;
+        let tolerance = 1e-5 * (1.0 + ma.bbox.diagonal()) + ma.bbox.scaled_corner_lengths(64. * f64::EPSILON);
         let members = |b: &Body, m: &solidcraft_kernel::BodyMeasure| {
             if b.is_mesh() { m.faces } else { m.faces.saturating_add(m.edges).saturating_add(m.vertices) }
         };
@@ -2122,9 +2121,9 @@ fn build_to(
                 }
             }
         }
-        // Each boundary can move within its own modelling tolerance. Sum those allowances and
-        // include rounding of the probe coordinates in the source box.
-        let reach = a.tolerance() + b.tolerance() + roundoff;
+        // The two queries receive the same representable points. Each boundary can move within
+        // its own modelling tolerance, so add those two allowances rounded up.
+        let reach = cad_geom::interval::round_up(a.tolerance() + b.tolerance());
         // Meshes of the same current circular section can have different
         // chord-volume biases after STEP. Only independently certified current
         // sections may replace that volume comparison; shape mismatches still

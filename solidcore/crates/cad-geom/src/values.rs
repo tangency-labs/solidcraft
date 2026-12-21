@@ -250,6 +250,15 @@ impl Aabb3 {
     pub fn diagonal(&self) -> f64 {
         len(self.size())
     }
+    /// The sum of the lengths of its two corner vectors, scaled before measuring.
+    #[must_use]
+    pub fn scaled_corner_lengths(&self, scale: f64) -> f64 {
+        let length = |corner: Vec3| {
+            let p = corner * scale;
+            crate::det::hypot(crate::det::hypot(p.x, p.y), p.z)
+        };
+        length(self.min) + length(self.max)
+    }
     /// The box grown by `by` on every side; an empty box stays empty.
     #[must_use]
     pub fn inflated(&self, by: f64) -> Aabb3 {
@@ -364,6 +373,11 @@ mod image_bounds_tests {
         assert_eq!(
             b.point_at_fractions(Vec3::new(0.5, 0.25, 0.75)),
             Vec3::new(0.0, -5.0, 10.0)
+        );
+        // The small y and z terms cannot change the rounded length of either scaled corner.
+        assert_eq!(
+            b.scaled_corner_lengths(64. * f64::EPSILON),
+            128. * f64::EPSILON * 1e308
         );
     }
 
