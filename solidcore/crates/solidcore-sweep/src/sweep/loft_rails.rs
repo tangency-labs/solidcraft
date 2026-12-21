@@ -2818,8 +2818,9 @@ mod tests {
             let v = f64::from(step) / 100.0;
             let station = interpolate_rail_stations(&sections, &[0.0, 0.5, 1.0], v).unwrap();
             let points = &station[0].points;
-            for c in 0..3 {
-                assert!((points[0][c] + points[2][c] - 2.0 * points[1][c]).abs() < 1e-12);
+            let (p0, p1, p2) = (&points[0], &points[1], &points[2]);
+            for ((a, m), b) in p0.iter().zip(p1).zip(p2).take(3) {
+                assert!((a + b - 2.0 * m).abs() < 1e-12);
             }
         }
     }
