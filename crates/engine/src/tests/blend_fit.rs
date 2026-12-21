@@ -1260,6 +1260,55 @@ fn a_reduced_top_round_saved_by_0_67_1_says_it_came_out_differently() {
     assert!((volume(&mut opened) - now).abs() < 1e-6, "rebuilt as built here: {} vs {now}", volume(&mut opened));
 }
 
+/// The design of `cut-corner-consume-reduce-0.67.1.sc`: a 20 cube whose front-right upright
+/// edge is chamfered 0.2, its top front, chamfer and right edges and the chamfer's two uprights
+/// then rounded 1 with fit reduce.
+fn cut_corner_consume(s: &mut Session) {
+    run(s, "solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 20, "body_name": "Block"}));
+    run(s, "solid.chamfer", json!({"edges": [[20, 0, 10]], "distance": 0.2}));
+    run(
+        s,
+        "solid.fillet",
+        json!({"edges": [[10, 0, 20], [19.9, 0.1, 20], [20, 10, 20], [19.8, 0, 10], [20, 0.2, 10]], "radius": 1, "fit": "reduce", "name": "Corner round"}),
+    );
+}
+
+/// SolidCraft 0.67.1 saved `cut-corner-consume-reduce-0.67.1.sc` from the design above. It
+/// refused the corner of rounds 1 over the chamfer's face and reduced all five to 0.341 (the
+/// block's volume then 7998.5084078332175). This build swallows the chamfer's face (the blend
+/// family's pending result version, `blend-consume-small-faces.txt`): the ball, 1 in from the
+/// front and the right, is clear of a cut of 0.2 (1 >= 0.2 / (2 - sqrt 2)), so 1 builds as
+/// asked, the cube's corner rounded as if the chamfer were not there (solidcore-ops
+/// `blend_room.rs::a_corner_of_rounds_swallows_a_small_cut_of_its_upright_edge`): 8000 less the
+/// chamfer's prism 0.2^2 / 2 x 20, less three rounds (1 - pi/4) r^2 over 20 - r and the
+/// corner's cube r^3 less its ball's eighth (pi/6) r^3, the chamfer's prism given back. Opened,
+/// the saved block is shown as saved, the rebuild says it came out differently and keeps it, and
+/// Undo shows it rebuilt at that closed form.
+#[test]
+fn a_reduced_corner_over_a_cut_saved_by_0_67_1_says_it_came_out_differently() {
+    let saved_volume = 7998.5084078332175;
+    let (l, c, r) = (20.0, 0.2, 1.0);
+    let taken = 3.0 * (1.0 - PI / 4.0) * r * r * (l - r) + r * r * r * (1.0 - PI / 6.0) - 0.5 * c * c * l;
+    let want = l * l * l - 0.5 * c * c * l - taken;
+    let mut fresh = Session::default();
+    cut_corner_consume(&mut fresh);
+    let now = volume(&mut fresh);
+    assert!((now - want).abs() < 1e-9 * want, "built at the radius asked, the cut swallowed: {now} vs {want}");
+    let round = fresh.model.results.iter().find(|r| r.name == "Corner round").expect("the round");
+    assert!(round.error.is_none() && round.warning.is_none(), "nothing reduced: {:?}", round.warning);
+
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/cut-corner-consume-reduce-0.67.1.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!((volume(&mut opened) - saved_volume).abs() < 1e-6, "shown as 0.67.1 saved it at first");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&mut opened) - saved_volume).abs() < 1e-6, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    let undone = volume(&mut opened);
+    assert!((undone - want).abs() < 1e-9 * want, "rebuilt at the closed form: {undone} vs {want}");
+}
+
 /// The design of `strip-round-reduce-0.69.0.sc`: a 20 cube whose back-left upright edge is
 /// chamfered 0.2, the chamfer's two upright edges (the 0.2828 wide strip's) then rounded 0.4 with
 /// fit reduce.
