@@ -19487,7 +19487,7 @@ pub(crate) fn hole_spots<'a>(
 ) -> Result<(Vec<HoleSpot<'a>>, Vec3, StartReport)> {
     #[cfg(test)]
     hole_start_tests::spots_once::count();
-    let FeatureKind::Hole { position, at, direction, points, from_position, position_in_component, to, references, .. } = &f.kind else {
+    let FeatureKind::Hole { position, at, direction, depth, points, from_position, position_in_component, to, references, .. } = &f.kind else {
         return Err(DocError::Invalid("not a hole".into()));
     };
     if *from_position && (to.is_some() || points.is_some() || !references.is_empty()) {
@@ -19550,7 +19550,10 @@ pub(crate) fn hole_spots<'a>(
         spot.at = hit.at;
         buried += usize::from(hit.moved_from_inside);
     }
-    let buried = (buried > 0).then(|| buried_sketch_warning(buried, spots.len()));
+    // Warn when a blind sketch-point hole starts inside a body and pulls back onto an entry face,
+    // because its depth is then measured from that outer face rather than the sketch plane;
+    // through holes pulled back from a plane inside a body still cut cleanly without truncation.
+    let buried = (buried > 0 && depth.is_some()).then(|| buried_sketch_warning(buried, spots.len()));
     Ok((spots, dir, StartReport { buried, ..StartReport::default() }))
 }
 
