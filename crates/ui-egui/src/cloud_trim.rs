@@ -13,7 +13,6 @@ use solidcraft_engine::doc::Mat;
 use solidcraft_engine::doc::apply_point;
 use solidcraft_engine::doc::ids::ObjectId;
 use solidcraft_engine::doc::point_cloud::TrimBox;
-use solidcraft_engine::geom::prelude::*;
 use solidcraft_theme::Tokens;
 
 use crate::SolveApp;
