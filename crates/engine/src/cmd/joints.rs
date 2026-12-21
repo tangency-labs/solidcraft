@@ -693,7 +693,7 @@ fn floating_chains(s: &Session, sol: &joints::Solution) -> Vec<(BTreeSet<u64>, F
     let errors: BTreeSet<u64> = sol.errors.iter().map(|e| e.0).collect();
     // A rigid group's parts join the chains through them, as its joints do in the solve; only
     // the design's own joints and the parts at their ends are listed.
-    let held = s.doc.rigid_group_joints();
+    let held = s.doc.held_joints(&s.model.state());
     let held_ids: BTreeSet<u64> = held.iter().map(|h| h.id).collect();
     let own = |j: &Joint| !held_ids.contains(&j.id);
     let mut next: BTreeMap<u64, Vec<(u64, &Joint)>> = BTreeMap::new();
@@ -1243,8 +1243,8 @@ fn plane_origin(s: &Session, v: &Value, cmd: &str) -> Result<JointOrigin> {
 fn datum_placement(s: &Session, v: &Value, occurrence: u64, key: Option<Vec<u64>>, cmd: &str) -> Result<(Option<Vec<u64>>, solidcraft_doc::Mat)> {
     let first = occurrence_path(s, occurrence);
     let given = given_path(s, v, cmd)?;
-    if given.as_ref().is_some_and(|path| path.last() != Some(&occurrence)) {
-        return Err(bad(cmd, "path and occurrence disagree"));
+    if let Some(path) = given.as_ref().filter(|path| path.last() != Some(&occurrence)) {
+        return Err(super::component::path_disagrees(cmd, path));
     }
     let path = given.or(key.filter(|path| path.last() == Some(&occurrence))).filter(|path| *path != first);
     let world = match &path {
@@ -1480,7 +1480,7 @@ fn read_origin_param(s: &Session, v: Option<&Value>, cmd: &str, allow_opposite_c
     // A between-faces origin is placed by its first face's point.
     let world = world.or_else(|| faces.map(|[at, _]| at));
     let Some(PickedPlacement { path, source_body }) = picked_placement(s, v, world, cmd)? else {
-        return origin_on_part(s, v, cmd, allow_opposite_circle_axis);
+        return origin_on_part(s, v, cmd, allow_opposite_circle_axis).map_err(|e| nested_pick_hint(s, v, world, e, cmd, allow_opposite_circle_axis));
     };
     let (occurrence, inside) = joints::origin_anchor(&s.doc, &path);
     // Validate and resolve any `snap` on a between-faces origin whose placement is a repeated
@@ -1536,6 +1536,40 @@ fn read_origin_param(s: &Session, v: Option<&Value>, cmd: &str, allow_opposite_c
         joints::resolve_origin(&s.doc, &s.model.state(), &o).map_err(|e| bad(cmd, e.to_string()))?;
     }
     Ok(if inside.is_empty() { o } else { JointOrigin { occurrence, inside, snap: o.snap } })
+}
+
+/// An origin refused on the `occurrence` it names, picked on a part placed inside that
+/// occurrence (a sub-assembly's part): the refusal names that part and the `occurrence` and
+/// `path` it is found by, once that origin is checked to be read there. Nothing else changes: the
+/// origin is still refused, not put on the part inside.
+fn nested_pick_hint(s: &Session, v: &Value, world: Option<Vec3>, e: EngineError, cmd: &str, allow_opposite_circle_axis: bool) -> EngineError {
+    let EngineError::BadParams { msg, .. } = &e else { return e };
+    let (Some(world), Some(given)) = (world, v.get("occurrence")) else { return e };
+    let Ok(given) = occurrence_id(s, Some(given), cmd) else { return e };
+    let Some(path) = placement_at(s, world) else { return e };
+    let (Some(at), Some(&inner)) = (path.iter().position(|id| *id == given), path.last()) else { return e };
+    if at + 1 >= path.len() {
+        return e;
+    }
+    let mut on_inner = v.clone();
+    if let Some(m) = on_inner.as_object_mut() {
+        m.insert("occurrence".into(), json!(inner));
+        m.insert("path".into(), json!(path));
+    }
+    if origin_param_with_options(s, Some(&on_inner), cmd, allow_opposite_circle_axis).is_err() {
+        return e;
+    }
+    let ids = path.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+    bad(
+        cmd,
+        format!(
+            "{msg}; the pick [{}, {}, {}] is on occurrence {inner} ({}), placed inside occurrence {given}: pass `occurrence: {inner}, path: [{ids}]`",
+            world.x,
+            world.y,
+            world.z,
+            occurrence_name(s, inner),
+        ),
+    )
 }
 
 /// Resolve the optional inner `snap` of a between-faces origin on `occurrence`, forbidding
@@ -2310,6 +2344,13 @@ fn add_joint(s: &mut Session, mut j: Joint, p: &Value, cmd: &str) -> Result<Valu
     if sol.conflicts.iter().any(|(c, ..)| *c == id) && close_by_half_turn(s, id, &sol) {
         sol = resolve(s);
     }
+    // Welded parts are fixed to each other: a joint whose loop through a weld can't close would
+    // pull them apart, and is refused (the design goes back as after any failed command).
+    if let Some(weld) = pulled_apart_weld(s, &sol, id) {
+        return Err(EngineError::Other(format!(
+            "{name} would pull apart the parts {weld} welds, which are fixed to each other: suppress or delete {weld} first"
+        )));
+    }
     // Between two grounded parts it can't hold unless they already meet: say so, and how to let
     // it place one of them (#12867). Parts that already meet where it puts them list nothing.
     if sol.conflicts.iter().any(|(c, ..)| *c == id)
@@ -2331,6 +2372,32 @@ fn add_joint(s: &mut Session, mut j: Joint, p: &Value, cmd: &str) -> Result<Valu
     let marker =
         if !moved.is_empty() && bool_(p, "capture").unwrap_or(false) { super::component::capture_now(s, &moved, &[id], &[id])? } else { None };
     reply(cmd, JointAddedResult { solved: solve_report(&sol, p), joint: id, name, marker, warnings, param_warnings: Vec::new() })
+}
+
+/// The weld (`W1`, from its joint's name `W1 weld`) on a loop through joint `id` that does not close, if
+/// any. Either may close the loop, whichever the solve reaches last: the weld's joint conflicting
+/// with `id` on its loop, or `id` conflicting on a loop that steps across a weld (the loop's
+/// details list the design's own joints only, so the weld is found by the two parts it joins
+/// standing side by side on the loop).
+fn pulled_apart_weld(s: &Session, sol: &joints::Solution, id: u64) -> Option<String> {
+    if s.doc.welds.is_empty() || sol.conflicts.is_empty() {
+        return None;
+    }
+    let welds = s.doc.weld_joints(&s.model.state(), &s.doc.rigid_group_joints());
+    let weld = |w: &joints::Joint| w.name.strip_suffix(" weld").unwrap_or(&w.name).to_owned();
+    for d in sol.conflict_details.iter().filter(|d| d.joint == id || d.joints.iter().any(|(j, _)| *j == id)) {
+        if let Some(w) = welds.iter().find(|w| w.id == d.joint) {
+            return Some(weld(w));
+        }
+        let ring = d.occurrences.iter().map(|(o, _)| *o);
+        let steps: Vec<(u64, u64)> = ring.clone().zip(ring.cycle().skip(1)).collect();
+        let crosses =
+            |w: &&joints::Joint| steps.iter().any(|&(x, y)| (x, y) == (w.a.occurrence, w.b.occurrence) || (y, x) == (w.a.occurrence, w.b.occurrence));
+        if let Some(w) = welds.iter().find(crosses) {
+            return Some(weld(w));
+        }
+    }
+    None
 }
 
 /// Sets of angle values a new loop-closing joint tries a half turn round, at most.

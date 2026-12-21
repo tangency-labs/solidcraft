@@ -82,6 +82,37 @@ pub struct Definition {
     /// Frozen points: logical point IDs that edits leave where they are.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub frozen: std::collections::BTreeSet<usize>,
+    /// What Finish makes: a solid or a surface. None (every design saved before the choice) makes
+    /// a solid of a closed cage and a surface of an open one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<FormResult>,
+}
+/// What a Form makes when it is finished. Create Form on the Model tab starts a solid Form, on
+/// the Surface tab a surface Form; the Form's card switches it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FormResult {
+    /// A closed solid; a cage with openings is refused.
+    Solid,
+    /// A surface body, closed or open.
+    Surface,
+}
+impl FormResult {
+    /// The name the commands and the file use.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Solid => "solid",
+            Self::Surface => "surface",
+        }
+    }
+    /// The result named `name` (`solid` or `surface`).
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "solid" => Some(Self::Solid),
+            "surface" => Some(Self::Surface),
+            _ => None,
+        }
+    }
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct ConversionReport {
@@ -237,6 +268,29 @@ pub fn convert_with_selection(
 fn convert_source(definition: &Definition, tolerance: f64) -> Result<(crate::kernel::Body, ConversionReport, FittedSource)> {
     convert_source_with_preview(definition, tolerance, false, StarFit::Independent)
 }
+/// Every edge of the Form's faces (its refined layout's, when it has one) is shared by two.
+fn cage_closed(definition: &Definition) -> Result<bool> {
+    let mut uses = std::collections::BTreeMap::new();
+    let logical = definition.hierarchy.as_ref().map(|h| h.layout()).transpose().map_err(|e| DocError::Invalid(e.to_string()))?;
+    let faces = logical.as_ref().map_or(&definition.cage.faces, |layout| &layout.faces);
+    for f in faces {
+        for (&a, &b) in f.iter().zip(f.iter().cycle().skip(1)).take(f.len()) {
+            *uses.entry((a.min(b), a.max(b))).or_insert(0_usize) += 1;
+        }
+    }
+    Ok(uses.values().all(|&n| n == 2))
+}
+
+/// What the Form makes, checked where it is final: Finish, and a saved Form's evaluation. A
+/// solid Form needs a closed cage. Edits in Form mode convert without this check, so a cage can
+/// be opened and closed again a step at a time.
+pub fn check_result(definition: &Definition) -> Result<()> {
+    if definition.profile.is_none() && definition.result == Some(FormResult::Solid) && !cage_closed(definition)? {
+        return Err(DocError::Invalid("a solid Form needs a closed cage: fill its openings, or set Result to Surface".into()));
+    }
+    Ok(())
+}
+
 fn convert_source_with_preview(
     definition: &Definition,
     tolerance: f64,
@@ -289,15 +343,11 @@ fn convert_source_with_preview(
     if body.is_mesh() {
         return Err(DocError::Invalid("Forms CAD conversion returned a mesh instead of a B-rep".into()));
     }
-    let mut uses = std::collections::BTreeMap::new();
-    let logical = definition.hierarchy.as_ref().map(|h| h.layout()).transpose().map_err(|e| DocError::Invalid(e.to_string()))?;
-    let faces = logical.as_ref().map_or(&definition.cage.faces, |layout| &layout.faces);
-    for f in faces {
-        for (&a, &b) in f.iter().zip(f.iter().cycle().skip(1)).take(f.len()) {
-            *uses.entry((a.min(b), a.max(b))).or_insert(0_usize) += 1;
-        }
-    }
-    let closed = uses.values().all(|&n| n == 2);
+    let closed = cage_closed(definition)?;
+    // A Form Surface replaces a face of its support, so the support says what it makes. A solid
+    // Form's openings are refused where its result is final (`check_result`), not here: an edit
+    // in Form mode may leave one open for the next to fill, and its skin is converted meanwhile.
+    let result = definition.result.filter(|_| definition.profile.is_none());
     if !quad_caps.is_empty() {
         quad_cap::qualify(quad_caps, &body, &patch_roots, &sheet_roots, closed)?;
     }
@@ -312,6 +362,11 @@ fn convert_source_with_preview(
             return Err(DocError::Invalid(format!("Forms CAD solid failed validation: {}", issues.join("; "))));
         }
     }
+    let solid = closed && result != Some(FormResult::Surface);
+    if closed && !solid {
+        // The same faces in the same order, so the patch owners stand.
+        body = crate::kernel::as_surface(&body)?;
+    }
     if !definition.placement.is_identity() {
         body = crate::kernel::place_matrix(&body, definition.placement.matrix())?;
     }
@@ -324,7 +379,7 @@ fn convert_source_with_preview(
             root_surfaces: fit.patches.len() + quad_caps.len(),
             trimmed_roots: *trimmed_roots,
             patch_roots,
-            solid: closed,
+            solid,
         },
         source,
     ))
@@ -597,6 +652,7 @@ mod tests {
             symmetry: None,
             hierarchy: None,
             frozen: Default::default(),
+            result: None,
         };
         let curves = edge_curves(&source, 0.01, &[edge, [edge[1], edge[0]]]).unwrap();
         for t in [0.0, 0.3, 0.65, 1.0] {
@@ -714,6 +770,7 @@ mod tests {
             symmetry: None,
             placement: Default::default(),
             frozen: Default::default(),
+            result: None,
         };
         let fitted = fitted_source(&source, 0.02).unwrap();
         assert!(fitted.trimmed_roots);
@@ -752,6 +809,7 @@ mod tests {
             symmetry: None,
             placement: Default::default(),
             frozen: Default::default(),
+            result: None,
         };
         let fitted = fitted_source(&source, 0.05).unwrap();
         assert!(fitted.fit.charts.iter().all(|chart| chart.domain == [0.0, 0.0, 1.0, 1.0]));
@@ -1140,6 +1198,7 @@ mod tests {
                 symmetry: None,
                 hierarchy: None,
                 frozen: Default::default(),
+                result: None,
             };
             let (body, report) = convert(&definition, 0.05).unwrap_or_else(|e| panic!("junction {id}: {e}"));
             assert!(!body.is_surface() && body.validity().is_empty(), "junction {id}");
@@ -1164,6 +1223,7 @@ mod tests {
             symmetry: None,
             hierarchy: None,
             frozen: Default::default(),
+            result: None,
         };
         let (body, report) = convert(&definition, 0.05).unwrap();
         assert!(!body.is_surface() && body.validity().is_empty() && report.solid);
@@ -1637,6 +1697,7 @@ mod tests {
             symmetry: None,
             hierarchy: None,
             frozen: Default::default(),
+            result: None,
         };
         let guides = SelectionGuides::Native(Box::new(native.clone()));
         let frames = SelectionFrames::from_profile(&definition, &body, Some(&[0]), &guides);
@@ -1818,6 +1879,7 @@ mod tests {
             hierarchy: None,
             symmetry: None,
             frozen: Default::default(),
+            result: None,
         };
         let saved = serde_json::to_vec(&definition).unwrap();
         assert!(!serde_json::to_value(&definition).unwrap()["profile"].as_object().unwrap().contains_key("partition"));
@@ -1860,6 +1922,7 @@ mod tests {
             hierarchy: None,
             symmetry: None,
             frozen: Default::default(),
+            result: None,
         };
         let before = definition.clone();
         let (upgraded, recovered) = profile.recompute(&definition, &state).unwrap();
@@ -1953,6 +2016,7 @@ mod tests {
             hierarchy: None,
             symmetry: None,
             frozen: Default::default(),
+            result: None,
         };
         let crate::FeatureKind::Cylinder { radius, height, .. } = &mut doc.feature_mut(source).unwrap().kind else { panic!("cylinder") };
         *radius = "4".into();
@@ -2147,6 +2211,7 @@ mod tests {
             hierarchy: None,
             symmetry: None,
             frozen: Default::default(),
+            result: None,
         };
         let (unchanged, cage) = profile.recompute(&definition, &state).unwrap();
         assert_eq!(unchanged, profile);
@@ -2243,6 +2308,7 @@ mod tests {
                 symmetry: None,
                 hierarchy: None,
                 frozen: Default::default(),
+                result: None,
             };
             let request =
                 MatchRequest { source: reference.clone(), adjacent_faces: true, edge: [ring[0], ring[1]], order, tolerances: Default::default() };
@@ -2303,6 +2369,7 @@ mod tests {
                 symmetry: None,
                 hierarchy: None,
                 frozen: Default::default(),
+                result: None,
             };
             let ring = definition.cage.boundary_loops().unwrap().remove(0);
             let request =
@@ -2425,6 +2492,7 @@ mod tests {
                 pipe: None,
                 imported: None,
                 frozen: Default::default(),
+                result: None,
             };
             let ring = definition.cage.boundary_loops().unwrap().remove(0);
             let request =
@@ -2649,6 +2717,7 @@ mod tests {
                 profile: None,
                 matching: None,
                 frozen: Default::default(),
+                result: None,
             };
             let ring = definition.cage.boundary_loops().unwrap().remove(0);
             let config = face.initialize(&definition.cage, &placement, [ring[0], ring[1]], order, Default::default()).unwrap();
@@ -2695,6 +2764,7 @@ mod tests {
             profile: None,
             matching: None,
             frozen: Default::default(),
+            result: None,
         };
         let (body, report) = convert(&definition, 0.01).unwrap();
         assert!(!report.solid && body.is_surface());
@@ -2788,6 +2858,7 @@ mod tests {
             profile: None,
             matching: None,
             frozen: Default::default(),
+            result: None,
         };
         let (body, report) = convert(&definition, 0.02).unwrap();
         assert!(report.solid && !body.is_mesh() && !body.is_surface());
@@ -2815,6 +2886,7 @@ mod tests {
             profile: None,
             matching: None,
             frozen: Default::default(),
+            result: None,
         };
         let (body, report) = convert(&definition, 0.05).unwrap();
         assert!(!report.solid && body.is_surface() && !body.is_mesh());
@@ -2845,6 +2917,7 @@ mod tests {
             profile: None,
             matching: None,
             frozen: Default::default(),
+            result: None,
         }
     }
     #[test]
@@ -3008,6 +3081,7 @@ mod tests {
                 profile: None,
                 matching: None,
                 frozen: Default::default(),
+                result: None,
             }),
             tolerance: "0.05 mm".into(),
             operation: Operation::NewBody,
@@ -3163,6 +3237,7 @@ mod tests {
             profile: None,
             matching: None,
             frozen: Default::default(),
+            result: None,
         };
         let interior = layout.faces[5][..2].try_into().unwrap();
         (definition, seed, interior)
@@ -3251,6 +3326,7 @@ mod tests {
             profile: None,
             matching: None,
             frozen: Default::default(),
+            result: None,
         };
         let prepared = prepare_quad_cap(&definition, 0.05, &[seed], &[]).unwrap();
         assert_eq!(prepared.face, face);
@@ -3418,6 +3494,7 @@ mod tests {
             symmetry: None,
             matching: None,
             frozen: Default::default(),
+            result: None,
         };
         let single = author_quad_cap(&source, 0.05, &[first_edge], &[]).unwrap();
         let legacy = serde_json::to_value(&single).unwrap();
@@ -3529,6 +3606,7 @@ mod tests {
             profile: None,
             matching: None,
             frozen: Default::default(),
+            result: None,
         };
         let single = author_quad_cap(&source, 0.05, &[a], &[]).unwrap();
         let both = author_quad_cap(&single, 0.05, &[b], &[]).unwrap();
@@ -3566,6 +3644,7 @@ mod tests {
             profile: None,
             matching: None,
             frozen: Default::default(),
+            result: None,
         };
         let previous = fitted_source(&before, 0.05).unwrap();
         assert!(previous.trimmed_roots, "the fixture must retain the old root chart");
@@ -3614,6 +3693,7 @@ mod tests {
             profile: None,
             matching: None,
             frozen: Default::default(),
+            result: None,
         };
         let started = std::time::Instant::now();
         let (body, report) = convert(&definition, 0.01).unwrap();
@@ -3638,6 +3718,7 @@ mod tests {
             profile: None,
             matching: None,
             frozen: Default::default(),
+            result: None,
         };
         let (body, report) = convert(&definition, 0.05).unwrap();
         assert!(report.trimmed_roots);
@@ -3686,6 +3767,7 @@ mod tests {
             profile: None,
             matching: None,
             frozen: Default::default(),
+            result: None,
         };
         let (saved, old, guides) = convert_with_guides(&definition, 0.05).unwrap();
         let (preview, new, preview_guides, _) = convert_with_selection(&definition, 0.05).unwrap();
@@ -3738,6 +3820,7 @@ mod tests {
                 profile: None,
                 matching: None,
                 frozen: Default::default(),
+                result: None,
             };
             let (body, report) = convert(&definition, 0.05).unwrap();
             assert!(report.trimmed_roots);
@@ -3769,6 +3852,7 @@ mod tests {
             profile: None,
             matching: None,
             frozen: Default::default(),
+            result: None,
         };
         let (body, report) = convert(&definition, 0.05).unwrap();
         assert!(!body.is_mesh());
@@ -3794,6 +3878,7 @@ mod tests {
                 symmetry: None,
                 hierarchy: None,
                 frozen: Default::default(),
+                result: None,
             };
             let curves = edge_curves(&definition, 0.05, &definition.cage.edges().unwrap()).unwrap();
             let original_error = definition.cage.fit_patches(0.05).unwrap().sampled_deviation;
@@ -3847,6 +3932,7 @@ mod tests {
             symmetry: None,
             hierarchy: None,
             frozen: Default::default(),
+            result: None,
         };
         let (body, report) = convert(&definition, 0.01).unwrap();
         assert!(report.solid && !body.is_surface() && !body.is_mesh());
@@ -3876,6 +3962,7 @@ mod tests {
                 symmetry: None,
                 hierarchy: None,
                 frozen: Default::default(),
+                result: None,
             };
             assert!(definition.cage.faces.len() > MAX_SHELLS, "{} patches must pass the {}-shell cap", definition.cage.faces.len(), MAX_SHELLS);
             let tolerance = 0.05;
@@ -3907,6 +3994,7 @@ mod tests {
                 profile: None,
                 matching: None,
                 frozen: Default::default(),
+                result: None,
             };
             let (body, report) = convert(&definition, 0.05).unwrap();
             assert!(!body.is_mesh());
@@ -3935,6 +4023,7 @@ mod tests {
             profile: None,
             matching: None,
             frozen: Default::default(),
+            result: None,
         }
     }
 
