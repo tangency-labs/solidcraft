@@ -992,7 +992,8 @@ pub(super) type CurveSpan<'a> = (&'a Curve, &'a Extent1d, f64);
 /// meet at a single point (within `tol`) more than ten times the larger of `tol` and both
 /// tolerances from every point of `exempt` (the contacts the caller expects: a loop scan
 /// passes both curves' ends, a bridge only its own two joints), where their tangents make
-/// more than the angle whose sine is `sine`. A search that fails (other than by
+/// more than the angle whose sine is `sine`; a `sine` of zero (a bridge) counts every such
+/// contact, a touch with parallel tangents too (#34749 review). A search that fails (other than by
 /// cancellation) answers `failed`: a loop scan moves on to the next pair, while a bridge
 /// that could not be checked counts as crossing, so it is not installed (#34749 review).
 ///
@@ -1088,6 +1089,10 @@ pub(super) fn curves_cross(
         let tangent = |c: &Curve, t: f64| -> Result<Option<Vec3>> {
             Ok(c.evaluate(kernel, t, 1, false, false)?.get(1).copied())
         };
+        // (a bridge is not clear of a contact however shallow, #34749 review)
+        if sine <= 0.0 {
+            return Ok(true);
+        }
         let (Some(d_a), Some(d_b)) = (tangent(curve_a, t_a)?, tangent(curve_b, t_b)?) else {
             continue;
         };
@@ -4023,6 +4028,45 @@ mod tests {
             crosses(&along, &[p0, p1]),
             "an edge along the whole bridge overlaps it"
         );
+    }
+
+    /// #34749 review: a bridge counts a touch as a contact. The bridge (0, 0) to (10, 0) and the
+    /// quadratic arc with control points (0, 2), (5, -2) and (10, 2) touch at (5, 0), where the
+    /// arc's tangent (10, 0) is parallel to the bridge: with the zero sine of a bridge the touch
+    /// refuses it, where the angle test passed over it (a cross product of 0 is not above 0).
+    #[test]
+    fn a_bridge_that_touches_an_edge_with_parallel_tangents_is_not_clear() {
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::{CPoint, NOW};
+
+        let kernel = Kernel::default();
+        let (p0, p1) = (Point3::new(0.0, 0.0, 0.0), Point3::new(10.0, 0.0, 0.0));
+        let bridge = Curve::from(BSplineCurve::create_line_segment(3, p0, p1).unwrap());
+        let bi = bridge.natural_interval();
+        let pw = [[0.0, 2.0], [5.0, -2.0], [10.0, 2.0]]
+            .iter()
+            .map(|&[x, y]| CPoint::new(x, y, 0.0, NOW))
+            .collect();
+        let arc = Curve::from(BSplineCurve::from_nurb(
+            NurbCurve::new(pw, 2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap(),
+            3,
+            false,
+        ));
+        let ai = arc.natural_interval();
+        let tol = 1e-4;
+        let cross = |sine: f64| {
+            curves_cross(
+                &kernel,
+                (&bridge, &bi, tol),
+                (&arc, &ai, tol),
+                &[p0, p1],
+                tol,
+                sine,
+                true,
+            )
+            .unwrap()
+        };
+        assert!(cross(0.0), "a bridge touching the arc is not clear");
     }
 
     /// #34749 review: a contact a few tolerances from the other edge's end, inside both curves,
