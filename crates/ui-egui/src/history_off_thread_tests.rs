@@ -2837,6 +2837,8 @@ fn an_accepted_plugin_drawing_command_shows_its_sheet() {
 fn plugin_drawing_steps_show_only_the_sheets_the_run_left() {
     let mut h = crate::scenario::Harness::new();
     h.app.preferences.design_sub_tab_sheets = true;
+    // A drawing needs something to draw.
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
     let made = h.app.run("drawing.create", json!({"name":"Plate"})).unwrap();
     h.app.run("drawing.close", json!({})).unwrap();
     h.frames(1);
