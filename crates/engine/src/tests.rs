@@ -7258,6 +7258,20 @@ fn split_body_by_sketch_curves_that_do_not_join() {
             ("spoke a", [20, 15], [5, 15]),
             ("spoke b", [20, 15], [20, 5]),
             ("spoke c", [20, 15], [20, 25]),
+            ("short stem", [10, 15], [20, 15]),
+            ("dash", [25, 15], [35, 15]),
+            ("side a", [20, 10], [30, 10]),
+            ("side b", [30, 10], [30, 20]),
+            ("side c", [30, 20], [20, 20]),
+            ("side d", [20, 20], [20, 10]),
+            ("tail", [30, 20], [35, 22]),
+            ("step a", [5, -5], [5, 10]),
+            ("step b", [5, 10], [20, 10]),
+            ("step c", [20, 10], [20, 35]),
+            ("along", [10, 10], [35, 10]),
+            ("skew a", [10, 10], [30, 21]),
+            ("skew b", [12, 20], [28, 7]),
+            ("skew c", [25, 5], [30, 24]),
         ] {
             run(&mut s, "sketch.line", json!({"points": [a, b], "ids": [id]}));
         }
@@ -7288,12 +7302,28 @@ fn split_body_by_sketch_curves_that_do_not_join() {
         (vec!["spoke a", "spoke b", "spoke c"], true, vec![6000.0, 6000.0, 12000.0]),
         (vec!["spoke c", "spoke b", "spoke a"], true, vec![6000.0, 6000.0, 12000.0]),
         (vec!["spoke a", "spoke c", "spoke b"], true, vec![6000.0, 6000.0, 12000.0]),
+        // One that stops on a line, and another in a row with it that goes right through.
+        (vec!["x10", "short stem", "dash"], true, vec![3000.0, 3000.0, 9000.0, 9000.0]),
+        (vec!["short stem", "x10", "dash"], true, vec![3000.0, 3000.0, 9000.0, 9000.0]),
+        (vec!["x10", "dash", "short stem"], true, vec![3000.0, 3000.0, 9000.0, 9000.0]),
+        // One whose end lies along a straight stretch of a path stops there too.
+        (vec!["step a", "step b", "step c", "along"], true, vec![7000.0, 8000.0, 9000.0]),
+        (vec!["along", "step a", "step b", "step c"], true, vec![7000.0, 8000.0, 9000.0]),
+        // A closed square with a line out from its corner, whichever is picked first: the line stops
+        // at the square.
+        (vec!["side a", "side b", "side c", "side d", "tail", "x25"], true, vec![1000.0, 1000.0, 2600.0, 5400.0, 14000.0]),
+        (vec!["tail", "side c", "side d", "side a", "side b", "x25"], true, vec![1000.0, 1000.0, 2600.0, 5400.0, 14000.0]),
     ] {
         let (mut s, sk) = block();
         run(&mut s, "solid.split_body", json!({"body": "Block", "sketch": sk, "curves": curves, "extend": extend}));
         let got = volumes_of(&s, "Block");
         assert!(got.len() == want.len() && got.iter().zip(&want).all(|(a, b)| rel(*a, *b) < 1e-9), "{curves:?}: {got:?} against {want:?}");
     }
+    // Lines askew to the block leave no slivers along the cuts they made.
+    let (mut s, sk) = block();
+    run(&mut s, "solid.split_body", json!({"body": "Block", "sketch": sk, "curves": ["skew a", "skew b", "skew c"]}));
+    let got = volumes_of(&s, "Block");
+    assert!(got.len() == 7 && got.iter().all(|v| *v > 50.0) && rel(got.iter().sum(), 24000.0) < 1e-9, "{got:?}");
     // Each must cut: a line beside the block, or one drawn short and not extended, is refused with
     // the block left whole, in any order.
     for (curves, extend) in [(["x10", "outside"], true), (["outside", "x10"], true), (["corner a", "x10"], false)] {
@@ -7367,6 +7397,35 @@ fn a_sketch_on_a_split_face_stays_when_a_line_is_added() {
     run(&mut s, "sketch.finish", json!({}));
     let at = s.world_state().unwrap().sketch(on).unwrap().plane.origin;
     assert!((at.x - 12.0).abs() < 1e-9, "the sketch follows the cut to x = 12: {at:?}");
+}
+
+/// A line added to a split cuts after the ones it has, also after one that stops on a later line and
+/// so waits for it: every piece keeps its name (#28993).
+#[test]
+fn a_line_added_to_a_split_leaves_its_pieces_their_names() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Block"}));
+    let sk = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+    for (id, a, b) in [("stem", [10, 15], [20, 15]), ("x10", [10, 5], [10, 25]), ("x25", [25, 5], [25, 25])] {
+        run(&mut s, "sketch.line", json!({"points": [a, b], "ids": [id]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let split = run(&mut s, "solid.split_body", json!({"body": "Block", "sketch": sk, "curves": ["stem", "x10"]}))["feature"].as_u64().unwrap();
+    let reach = |s: &Session| -> Vec<(f64, f64, f64)> {
+        let state = s.world_state().unwrap();
+        ["Block", "Block (1)", "Block (2)"]
+            .map(|name| state.body(name).unwrap().body.exact_bounds().unwrap())
+            .map(|b| (b.min.x, b.min.y, b.max.y))
+            .to_vec()
+    };
+    let before = reach(&s);
+    let params = json!({"body": "Block", "sketch": sk, "curves": ["stem", "x10", "x25"]});
+    run(&mut s, "timeline.redefine", json!({"feature": split, "command": "solid.split_body", "params": params}));
+    assert_eq!(volumes_of(&s, "Block").len(), 5);
+    for (was, is) in before.iter().zip(reach(&s)) {
+        // The new line may take a piece's far or near side in x, never its place across.
+        assert!((was.1 - is.1).abs() < 1e-6 && (was.2 - is.2).abs() < 1e-6 && (was.0 < 5.0) == (is.0 < 5.0), "{before:?} became {:?}", reach(&s));
+    }
 }
 
 /// A surface body, too, is cut by curves that do not join, into its regions (#28993).

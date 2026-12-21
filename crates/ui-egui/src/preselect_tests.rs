@@ -4974,10 +4974,12 @@ fn split_body_takes_several_sketch_curves_and_reopens_them_all() {
     assert_eq!(d.inputs[1].items, std::slice::from_ref(&plane));
     d.pick(&app.session, elsewhere.clone());
     assert_eq!(d.inputs[1].items, std::slice::from_ref(&elsewhere));
-    // A box takes the curves of one sketch, though the faces it holds come first, and with the add
-    // key adds to those already in.
+    // A box takes the curves of one sketch, and with the add key adds to those already in, though the
+    // faces it holds come first; without it the first pick is the tool, as before.
     let face = Sel::Face { body: "Target".into(), index: 0, point: Vec3::new(0.0, 0.0, 0.0) };
-    d.take_box(&app.session, vec![face.clone(), curve("a"), plane.clone(), elsewhere.clone(), curve("b")], false);
+    d.take_box(&app.session, vec![face.clone(), curve("a"), curve("b")], false);
+    assert_eq!(d.inputs[1].items, std::slice::from_ref(&face));
+    d.take_box(&app.session, vec![curve("a"), plane.clone(), elsewhere.clone(), curve("b")], false);
     assert_eq!(d.inputs[1].items, [curve("a"), curve("b")]);
     d.take_box(&app.session, vec![face, elsewhere, curve("c")], true);
     assert_eq!(d.inputs[1].items, [curve("a"), curve("b"), curve("c")]);

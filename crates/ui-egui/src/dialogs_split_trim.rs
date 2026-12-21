@@ -38,12 +38,11 @@ pub(super) fn cuts_with(tool: &Sel, sel: &Sel) -> bool {
     }
 }
 
-/// The pick a box is for: a sketch curve, which a box around it finds after the faces of the body,
-/// and one that joins the curves already in, when adding; else the first.
+/// The pick a box is for: when adding to curves, one that joins them, which a box finds after the
+/// faces of the body; else the first.
 pub(super) fn boxed_tool(input: Option<&SelInput>, sels: &[Sel], add: bool) -> Option<Sel> {
-    let held = input.and_then(|input| input.items.first()).filter(|_| add);
-    let curves = || sels.iter().filter(|sel| matches!(sel, Sel::SketchCurve { .. }));
-    held.and_then(|tool| curves().find(|sel| cuts_with(tool, sel))).or_else(|| curves().next()).or(sels.first()).cloned()
+    let held = input.and_then(|input| input.items.first()).filter(|tool| add && matches!(tool, Sel::SketchCurve { .. }));
+    held.and_then(|tool| sels.iter().find(|sel| cuts_with(tool, sel))).or(sels.first()).cloned()
 }
 
 /// Preselection and the add modifier can turn one plane or curve into a list.
