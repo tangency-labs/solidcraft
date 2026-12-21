@@ -44,12 +44,12 @@ image = { workspace = true, optional = true }
 # The blur's frame hook in our own window painter, and drawing a run of a frame (`render_run`).
 solidcraft-window-gpu = { workspace = true }
 # Text fields' context menu reads the system clipboard.
-arboard = { version = "3.6", default-features = false, features = ["image-data"] }
+arboard = { workspace = true, default-features = false, features = ["image-data"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # The macOS menu bar (window_chrome::native_menu; MIT OR Apache-2.0, already in the tree through
 # the desktop app).
-muda = { version = "0.21.2", default-features = false }
+muda = { workspace = true, default-features = false }
 
 [dev-dependencies]
 # Tests report a context locked inside its own lock (#21091).
