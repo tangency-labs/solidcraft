@@ -823,7 +823,11 @@ pub(crate) fn radii(sk: &Sketch) -> Vec<Option<f64>> {
     }
     let round = |k: usize| round_of(sk, k).is_some();
     let held = sk.held_mask();
-    for (_, c) in sk.constraints.iter().enumerate().filter(|(i, c)| !c.driven && !held.as_ref().is_some_and(|h| h.get(*i).copied().unwrap_or(false)))
+    for (_, c) in sk
+        .constraints
+        .iter()
+        .enumerate()
+        .filter(|(i, c)| !c.driven && c.drives() && !held.as_ref().is_some_and(|h| h.get(*i).copied().unwrap_or(false)))
     {
         match c.kind {
             Radius { c, value } if round(c) && radius_in_range(value) => radii.push((c, value)),
@@ -884,7 +888,9 @@ pub(crate) fn read_leaving_out(
         .constraints
         .iter()
         .enumerate()
-        .filter(|(i, c)| !c.driven && !sk.follows_its_source(&c.kind) && !held.as_ref().is_some_and(|h| h.get(*i).copied().unwrap_or(false)))
+        .filter(|(i, c)| {
+            !c.driven && c.drives() && !sk.follows_its_source(&c.kind) && !held.as_ref().is_some_and(|h| h.get(*i).copied().unwrap_or(false))
+        })
         .map(|(_, c)| &c.kind)
         .collect();
     let dim = |v: f64| (v.is_finite() && (0.0..=MAX_COORD).contains(&v)).then_some(v);

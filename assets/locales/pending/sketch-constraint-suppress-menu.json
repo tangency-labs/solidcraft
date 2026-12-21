@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.sketch_suppress_item": "Suppress",
+    "ui.sketch_unsuppress_item": "Unsuppress"
+  },
+  "ar": {
+    "ui.sketch_suppress_item": "تعليق",
+    "ui.sketch_unsuppress_item": "إلغاء التعليق"
+  },
+  "he": {
+    "ui.sketch_suppress_item": "השעיה",
+    "ui.sketch_unsuppress_item": "ביטול השעיה"
+  },
+  "ja": {
+    "ui.sketch_suppress_item": "抑制",
+    "ui.sketch_unsuppress_item": "抑制を解除"
+  },
+  "vi": {
+    "ui.sketch_suppress_item": "Chặn",
+    "ui.sketch_unsuppress_item": "Bỏ chặn"
+  },
+  "zh": {
+    "ui.sketch_suppress_item": "抑制",
+    "ui.sketch_unsuppress_item": "取消抑制"
+  },
+  "de": {
+    "ui.sketch_suppress_item": "Unterdrücken",
+    "ui.sketch_unsuppress_item": "Unterdrückung aufheben"
+  },
+  "ko": {
+    "ui.sketch_suppress_item": "억제",
+    "ui.sketch_unsuppress_item": "억제 해제"
+  }
+}

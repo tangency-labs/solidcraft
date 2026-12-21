@@ -272,7 +272,12 @@ fn place(app: &SolveApp, ctx: &egui::Context, opened: u64, at: Pos2, size: egui:
             let below = Pos2::new(at.x - size.x * 0.5, at.y + gap);
             if view.is_some_and(|rect| below.y + size.y > rect.bottom()) { Pos2::new(below.x, at.y - gap - size.y) } else { below }
         });
-        if let Some(rect) = view {
+        // Kept in the layout's whole usable region, as the value box is: the single slab `drawable`
+        // can end at a docked panel's bottom edge with open canvas below it.
+        let usable = app.viewport.layout.as_ref().and_then(|layout| layout.usable.as_ref());
+        if usable.is_some() {
+            pos = super::kept_in_usable(pos, size, view, usable);
+        } else if let Some(rect) = view {
             pos.x = pos.x.clamp(rect.left(), (rect.right() - size.x).max(rect.left()));
             pos.y = pos.y.clamp(rect.top(), (rect.bottom() - size.y).max(rect.top()));
         }

@@ -106,7 +106,8 @@ const PAGE_CHROME: &[&str] = &[
 
 /// Handles drawn inside a scrolling area, by the start of their name, with the area's published
 /// name: a click on one scrolled out of its area scrolls it into view first.
-const SCROLLED_HANDLES: &[(&str, &str)] = &[("sketch_palette:", PALETTE_OPTIONS), ("drawing:settings:", "drawing:panel:body")];
+const SCROLLED_HANDLES: &[(&str, &str)] =
+    &[("sketch_palette:", PALETTE_OPTIONS), ("sketch_constraint_list:", PALETTE_OPTIONS), ("drawing:settings:", "drawing:panel:body")];
 const PALETTE_OPTIONS: &str = "sketch_palette:options";
 
 /// The sketch palette's options area, when `at` lies in the options content scrolled out of it
@@ -698,8 +699,8 @@ impl Harness {
         Err(format!("handle `{name}` could not be scrolled into the dialog's body"))
     }
 
-    /// A step's point; a sketch palette handle scrolled out of the palette's options
-    /// area (below the navigator the column is shorter, so its last options sit under the pinned
+    /// A step's point; a sketch palette handle (the Constraints list's rows are palette options
+    /// too) scrolled out of the palette's options area (below the navigator the column is shorter, so its last options sit under the pinned
     /// footer) is first scrolled into view with wheel input, as a person scrolls to an option
     /// before clicking it, like a `widget` step does. So is a Sheet Settings handle scrolled out of
     /// the drawing panel's body (its last rows lie below what a small window shows); an option in

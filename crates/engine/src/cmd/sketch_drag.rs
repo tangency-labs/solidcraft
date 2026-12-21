@@ -747,7 +747,8 @@ fn keep_line_ends(sk: &Sketch, e: Ent, with: &[Ent], hold: &Hold) -> Option<Hold
     let mut keep = hold.clone();
     // Only lines tangent to a curve: there the far end is what the solver chose to move, where a
     // free curve could take the change. Other drags keep their one solve a frame.
-    let tangent = |line: usize| sk.constraints.iter().any(|k| matches!(k.kind, ConstraintKind::Tangent { a, b } if a == line || b == line));
+    let tangent =
+        |line: usize| sk.constraints.iter().any(|k| k.drives() && matches!(k.kind, ConstraintKind::Tangent { a, b } if a == line || b == line));
     for (i, c) in sk.curves.iter().enumerate() {
         if let CurveKind::Line { a, b } = c.kind {
             if !tangent(i) {
@@ -1016,7 +1017,8 @@ fn smallest_size(sk: &Sketch, hold: &Hold, group: Option<Group>) -> f64 {
             min = size;
         }
     };
-    for k in sk.constraints.iter().filter(|k| !k.driven).map(|k| &k.kind) {
+    // A suppressed dimension is as if deleted (#26053): it sets no step.
+    for k in sk.constraints.iter().filter(|k| !k.driven && k.drives()).map(|k| &k.kind) {
         match *k {
             ConstraintKind::Equal { a, b } => {
                 if let Some(v) = line_length(a).into_iter().chain(line_length(b)).reduce(f64::min) {
