@@ -1442,22 +1442,19 @@ impl FilletSession<'_> {
             &[ChamferSize::DistanceAngle { distance, angle }],
             along,
         )?;
-        let offsets = self.prepare_chamfers_along(
-            k,
-            edges,
-            &[ChamferSize::DistanceAngle { distance, angle }],
-            along,
-        )?;
         let mut supports = Vec::new();
         for &id in &members {
             supports.extend(edge::faces(self.objects.target, id, None)?);
         }
-        let mut out = Vec::new();
-        for ((&id, &support), &[r0, r1]) in members.iter().zip(&supports_along).zip(&offsets) {
+        // Keep original support identities and sections before preparation splits
+        // vertex fans and installs the solvers. Offsets retain this member order.
+        let mut sections = Vec::new();
+        for (&id, &support) in members.iter().zip(&supports_along) {
             let u0 = self.blendable_edgeuse(k, id)?;
             let b = &mut *self.objects.target;
             let u1 = eu1::radial(b, u0)?.ok_or_else(|| defect(OP_ALONG, RADIAL_OF_BLENDABLE))?;
             if !on_plane(b, u0)? || !on_plane(b, u1)? {
+                sections.push(None);
                 continue;
             }
             let f0 = eu1::face(b, u0)?.ok_or_else(|| defect(OP_ALONG, RADIAL_OF_BLENDABLE))?;
@@ -1468,16 +1465,30 @@ impl FilletSession<'_> {
                 Along::Face(face) => face != f0,
                 Along::Support { second } => second,
             };
-            let (r_first, r_other) = if second { (r1, r0) } else { (r0, r1) };
             // Name the individual wall, rather than the common reference face,
             // including when the user flips which support owns the first size.
             let count = |face| supports.iter().filter(|&&f| f == face).count();
             let wall = if count(f0) < count(f1) { f0 } else { f1 };
+            sections.push(Some((wall, w, second)));
+        }
+        let offsets = self.prepare_chamfers_along(
+            k,
+            edges,
+            &[ChamferSize::DistanceAngle { distance, angle }],
+            along,
+        )?;
+        if offsets.len() != sections.len() {
+            return Err(defect(OP_ALONG, ONE_PER_EDGE));
+        }
+        let mut out = Vec::new();
+        for (section, &[r0, r1]) in sections.into_iter().zip(&offsets) {
+            let Some((wall, w, second)) = section else { continue };
+            let (r_first, r_other) = if second { (r1, r0) } else { (r0, r1) };
             let (sin, cos) = det::sin_cos(w);
             let d1 = (r_other + r_first * cos) / sin;
             let d2 = (r_first + r_other * cos) / sin;
             let a = det::atan2(d2 * sin, d1 - d2 * cos);
-            if (d1 - distance).abs() > b.tolerance()
+            if (d1 - distance).abs() > self.objects.target.tolerance()
                 || (a - angle).abs() > k.tolerances.ang_tol_deg * (crate::math::PI / 180.0)
             {
                 out.push((wall, d1, a));
