@@ -1619,16 +1619,47 @@ fn projected_wires(
     let tolerance = 1e-9 * size.max(1.0);
     let smooth =
         |(c, interval): (solidcraft_kernel::api::record::brep::Curve, [f64; 2])| (crate::project3d::without_smooth_joints(&c, tolerance), interval);
-    if !past_edge {
+    let plain = || -> Result<(Vec<Vec<Vec3>>, Vec<Vec<WireCurve>>)> {
         let curves = crate::kernel::project_onto_face(&target.body, at, &ss.plane, segs, toward)?;
         let curves = curves.into_iter().map(&smooth).collect();
-        let (wires, exact) = joined_wires(first_hits(target, face, curves, toward, &ss.plane)?, size * 1e-6)?;
+        joined_wires(first_hits(target, face, curves, toward, &ss.plane)?, size * 1e-6)
+    };
+    if !past_edge {
+        let (wires, exact) = plain()?;
         return Ok((wires, exact, false));
+    }
+    // A continuation that fails for any reason but a stop leaves the projection as it is without
+    // `past_edge`, cut at the face's edge, and says so.
+    match past_face_wires(target, face, at, ss, segs, toward, size, &smooth) {
+        Ok(made) => Ok(made),
+        Err(e @ DocError::Kernel(solidcraft_kernel::api::KernelError::Stopped(_))) => Err(e),
+        Err(_) => {
+            let (wires, exact) = plain()?;
+            Ok((wires, exact, true))
+        }
+    }
+}
+
+/// The past-edge arm of [`projected_wires`]: each piece on the face continued on its surface.
+#[allow(clippy::too_many_arguments)]
+fn past_face_wires(
+    target: &crate::ModelBody,
+    face: u32,
+    at: Vec3,
+    ss: &crate::eval::SolvedSketch,
+    segs: &[Seg2],
+    toward: Vec3,
+    size: f64,
+    smooth: &dyn Fn((solidcraft_kernel::api::record::brep::Curve, [f64; 2])) -> (solidcraft_kernel::api::record::brep::Curve, [f64; 2]),
+) -> Result<(Vec<Vec<Vec3>>, Vec<Vec<WireCurve>>, bool)> {
+    #[cfg(test)]
+    if past_edge_tests::FAIL_PAST_FACE.get() {
+        return Err(DocError::Invalid("continuation failed (test)".into()));
     }
     let mut curves = Vec::new();
     let mut cut = false;
     for piece in crate::kernel::project_past_face(&target.body, at, &ss.plane, segs, toward)? {
-        let kept = first_hits(target, face, piece.on_face.into_iter().map(&smooth).collect(), toward, &ss.plane)?;
+        let kept = first_hits(target, face, piece.on_face.into_iter().map(smooth).collect(), toward, &ss.plane)?;
         if kept.is_empty() {
             continue;
         }
@@ -7689,5 +7720,89 @@ mod projection_cache_tests {
             pts[0].1
         );
         assert!((pts[1].1 - mid_pt).len() < 1e-6, "construction point at t=0.25 drifted: got={:?}, expected={mid_pt:?}", pts[1].1);
+    }
+}
+
+#[cfg(test)]
+mod past_edge_tests {
+    use super::*;
+
+    thread_local! {
+        pub(super) static FAIL_PAST_FACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Project to Surface past the face's edge (#34823) onto a box's flat wall: a line at x = 5
+    /// from z = 5 to z = 15, on the XZ plane, projected along the plane's normal onto the box's
+    /// wall at y = 10, whose top edge is z = 10. Continued, it goes on along the wall's plane to
+    /// z = 15. When the continuation fails for any reason but a stop, the projection is the one
+    /// made without `past_edge`, stopping at the wall's top edge, z = 10, and says it was cut.
+    #[test]
+    fn a_failed_continuation_falls_back_to_the_plain_projection() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                FAIL_PAST_FACE.set(false);
+            }
+        }
+        let mut doc = Document::new("project past the face's edge: fallback");
+        doc.add_feature(
+            crate::FeatureKind::Box {
+                corner: crate::point_expr(Vec3::new(0.0, 10.0, 0.0)),
+                length: "10".into(),
+                width: "10".into(),
+                height: "10".into(),
+                operation: crate::Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            Some("Box"),
+        )
+        .unwrap();
+        let mut sketch = Sketch::new();
+        // On XZ the sketch's y runs along world -z: this line is x = 5, z 5..15, at y = 0.
+        let a = sketch.add_point(Vec2::new(5.0, -5.0), None).unwrap();
+        let b = sketch.add_point(Vec2::new(5.0, -15.0), None).unwrap();
+        let line = sketch.add_line_pts(a, b, None).unwrap();
+        let curve = sketch.curves[line].id.clone();
+        let src = doc.add_feature(crate::FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XZ".into() }, sketch }, Some("Src")).unwrap();
+        let mut model = crate::Model::new();
+        model.evaluate(&doc);
+        let state = model.state();
+        let ends = state.sketch(src).unwrap().plane;
+        assert!((ends.to_world(Vec2::new(5.0, -15.0)) - Vec3::new(5.0, 0.0, 15.0)).len() < 1e-9, "{ends:?}");
+        let vals = BTreeMap::new();
+        let on_wall = |past_edge| LinkSource::OnSurface {
+            sketch: src,
+            curve: curve.clone(),
+            body: "Body1".into(),
+            at: Vec3::new(5.0, 10.0, 5.0),
+            direction: SurfaceDirection::Curve,
+            past_edge,
+        };
+        let z_span = |r: &Resolved| {
+            assert_eq!(r.wires.len(), 1, "{:?}", r.wires);
+            let w = &r.wires[0];
+            for p in w {
+                assert!((p.x - 5.0).abs() < 1e-3 && (p.y - 10.0).abs() < 1e-3, "{p:?}");
+            }
+            let mut z = [w.first().unwrap().z, w.last().unwrap().z];
+            z.sort_by(f64::total_cmp);
+            z
+        };
+        let tol = 1e-3;
+        let plain = resolve(&doc, &vals, &state, &Plane::XY, LinkKind::Project, &on_wall(false)).unwrap();
+        let [lo, hi] = z_span(&plain);
+        assert!((lo - 5.0).abs() < tol && (hi - 10.0).abs() < tol, "plain: {lo} {hi}");
+        assert!(!plain.cut_at_edge);
+        let past = resolve(&doc, &vals, &state, &Plane::XY, LinkKind::Project, &on_wall(true)).unwrap();
+        let [lo, hi] = z_span(&past);
+        assert!((lo - 5.0).abs() < tol && (hi - 15.0).abs() < tol, "past the edge: {lo} {hi}");
+        assert!(!past.cut_at_edge);
+        FAIL_PAST_FACE.set(true);
+        let _reset = Reset;
+        let fell_back = resolve(&doc, &vals, &state, &Plane::XY, LinkKind::Project, &on_wall(true)).unwrap();
+        let [lo, hi] = z_span(&fell_back);
+        assert!((lo - 5.0).abs() < tol && (hi - 10.0).abs() < tol, "fallen back: {lo} {hi}");
+        assert!(fell_back.cut_at_edge, "a fallen-back continuation is reported as cut at the edge");
     }
 }
