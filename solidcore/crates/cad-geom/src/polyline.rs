@@ -67,7 +67,13 @@ pub fn rail_end_levels(last: Vec3, p: Vec3, t: Vec3, end: Vec3, t_end: Vec3) -> 
     let short = (end - last).dot(t_end);
     let off = last - end;
     let beside = off.dot(off) - short * short;
-    Some(!((last - p).dot(t) < 0.0 || !(short >= 0.0) || 3.0 * short * short > beside))
+    // NaN keeps the comparisons' original reading: an unknown heading or distance does not
+    // refuse on its own, an unknown `short` does.
+    let ahead = (last - p).dot(t);
+    let near = 3.0 * short * short;
+    let ahead_ok = ahead.is_nan() || ahead >= 0.0;
+    let near_ok = near.is_nan() || beside.is_nan() || near <= beside;
+    Some(ahead_ok && short >= 0.0 && near_ok)
 }
 
 #[cfg(test)]
