@@ -137,7 +137,8 @@ pub enum Catch {
     /// material can be missed.
     Overhang,
     /// A cylinder whose axis is square to the pull or at a slant to it, with the material
-    /// outside it: a hole or an inside round not square to the parting plane.
+    /// outside it: a hole or an inside round not square to the parting plane; or a cone, torus or
+    /// sphere the plane cuts through its axis or centre with the material outside it.
     Hole,
     /// An outside cylinder whose axis is square to the pull (a boss, a lug) with part of it
     /// facing straight back at the plane: the point of its surface whose normal is against the
@@ -781,6 +782,48 @@ fn slanted_hole(
     })
 }
 
+/// For face `f` on the torus (`centre`, `axis`, `major` its ring's radius): an inside round
+/// ([`Catch::Hole`], the material outside its tube: a groove, a round on an inside edge), from the
+/// outward normal at a point of it against the direction from the tube's core circle to it; else
+/// nothing found.
+fn inside_torus(
+    k: &mut Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    (centre, axis, major): (Point3, Vec3, f64),
+) -> Result<Catch> {
+    let Some(axis) = unit(axis) else {
+        return Ok(Catch::Free);
+    };
+    let Some((at, normal)) = normal_near(k, b, f, centre)? else {
+        return Ok(Catch::Free);
+    };
+    let off = at - centre;
+    let Some(round) = unit(off - axis * off.dot(axis)) else {
+        return Ok(Catch::Free);
+    };
+    let core = centre + round * major;
+    Ok(if normal.dot(at - core) < 0.0 {
+        Catch::Hole
+    } else {
+        Catch::Free
+    })
+}
+
+/// For face `f` on the sphere about `centre`: a hollow ([`Catch::Hole`], the material outside
+/// it), from the outward normal at a point of it against the direction from the centre to it;
+/// else nothing found.
+fn inside_sphere(k: &mut Kernel, b: &mut Brep, f: FaceId, centre: Point3) -> Result<Catch> {
+    let Some((at, normal)) = normal_near(k, b, f, centre)? else {
+        return Ok(Catch::Free);
+    };
+    Ok(if normal.dot(at - centre) < 0.0 {
+        Catch::Hole
+    } else {
+        Catch::Free
+    })
+}
+
 /// The facts about each face of `faces` (the body's faces in the record's order) against
 /// `pull`, in that order ([`FaceFacts`]).
 ///
@@ -836,6 +879,23 @@ pub fn faces_on_side(
             }) if across(axis, p) => across_the_pull(k, b, face.face, (origin, axis, radius), p)?,
             Some(&Analytic::Cylinder { origin, axis, .. }) if !along(axis, p) => {
                 slanted_hole(k, b, face.face, (origin, axis))?
+            }
+            // a cone, torus or sphere the plane cuts through its axis or centre: a hole or an
+            // inside round (the material outside it) leans back at the plane on each side, so it
+            // has no natural draft (#35612 QA)
+            Some(&Analytic::Cone { apex, axis, .. }) if lie == Lie::CutThroughAxis => {
+                slanted_hole(k, b, face.face, (apex, axis))?
+            }
+            Some(&Analytic::Torus {
+                centre,
+                axis,
+                major,
+                ..
+            }) if lie == Lie::CutThroughAxis => {
+                inside_torus(k, b, face.face, (centre, axis, major))?
+            }
+            Some(&Analytic::Sphere { centre, .. }) if lie == Lie::CutThroughAxis => {
+                inside_sphere(k, b, face.face, centre)?
             }
             _ => Catch::Free,
         };

@@ -1934,3 +1934,23 @@ fn a_hole_parted_through_its_axis_is_refused_as_off_it() {
         assert!(e.contains("is a hole or inside round") && e.contains("Bore") && e.contains("keep them undrafted"), "y = {y}: {e}");
     }
 }
+
+/// #35612 (QA, 12-21): an inside round cut along its core circle has no natural draft either: a
+/// groove (a Ø10 circle at 30 mm revolved about z, cut into a Ø60 cylinder) parted on XY through
+/// its middle leans back at the plane on each side, so it's refused as a hole or inside round,
+/// where the same torus outside (a bent tube) is left alone.
+#[test]
+fn a_groove_parted_through_its_middle_is_refused_as_an_inside_round() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 30, "height": 30, "base": [0, 0, -15], "body_name": "B", "name": "Post"}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Section"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [30, 0], "radius": 5}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.revolve",
+        json!({"sketch": "Section", "axis": "Z", "angle": "360 deg", "operation": "cut", "targets": ["B"], "name": "Groove"}),
+    );
+    let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1})).expect_err("refused").to_string();
+    assert!(e.contains("is a hole or inside round") && e.contains("Groove"), "{e}");
+}
