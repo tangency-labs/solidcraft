@@ -9,10 +9,10 @@ use solidcore::geom::tol::ZONE_TOL_3D;
 use solidcore::nurbs::b_spline_surface::BSplineSurface;
 use solidcore::nurbs::geom::Rectangle;
 use solidcore::nurbs::srf_tool::p1::extract_patch;
-use solidcore_convert::vec3;
 use solidcore_record::brep::{Brep, Shell};
 
 use crate::eval_surface::ExactSurface;
+use crate::measure::point_distance;
 use crate::session::run;
 use crate::surface::{record, sheet_starting};
 use crate::surface_cvs::{kernel_surface, untrimmed_face};
@@ -118,6 +118,8 @@ struct Line {
 
 /// The lines of the two sections on each wall of `sheet`, in its face order, read by finer and
 /// finer steps of `sample` while a wall holds too few points of one.
+// How near a point must be to be on a wall is the sheet's tolerance scaled, not geometry.
+#[allow(clippy::float_arithmetic)]
 fn wall_lines(sheet: &Brep, sample: &dyn Fn(usize) -> SectionPoints) -> Result<Vec<[Line; 2]>> {
     let mut walls = Vec::new();
     for face in &sheet.faces {
@@ -177,7 +179,8 @@ fn lies_along(eval: &ExactSurface, on: &[OnWall], held: usize, at: f64) -> bool 
     on.iter().all(|&(uv, p)| {
         let uv = if held == 0 { [at, uv[1]] } else { [uv[0], at] };
         eval.point(uv)
-            .is_some_and(|q| vec3(q).distance(vec3(p.into())) <= ZONE_TOL_3D)
+            .and_then(|q| point_distance(q.into(), p).ok())
+            .is_some_and(|d| d.value <= ZONE_TOL_3D)
     })
 }
 

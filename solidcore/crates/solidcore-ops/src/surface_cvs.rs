@@ -2021,7 +2021,7 @@ impl RecordNet<'_> {
             Self::Plain(n) => n.iter().flatten().for_each(|p| add(*p)),
             Self::Rational(n) => {
                 for &[x, y, z, w] in n.iter().flatten() {
-                    if !(w > 0.0) {
+                    if w.is_nan() || w <= 0.0 {
                         return None;
                     }
                     add([x / w, y / w, z / w]);
