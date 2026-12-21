@@ -1733,7 +1733,7 @@ pub fn parse_manifest_with_layouts(
     if manifest.runtime.as_ref().and_then(|runtime| runtime.ui.as_ref()).is_some() && !has_ui {
         return Err(invalid("runtime.ui", "panel declarations require ui@0.1"));
     }
-    if manifest.capabilities.iter().any(|cap| cap == "ui-controls@0.1") && !has_ui {
+    if manifest.capabilities.iter().any(|cap| matches!(parse_capability(cap, "capabilities"), Ok(("ui-controls", (0, 1))))) && !has_ui {
         return Err(invalid("capabilities", "ui-controls@0.1 requires ui@0.1 and static panel declarations"));
     }
     if !manifest.shaders.is_empty() {

@@ -9165,3 +9165,33 @@ fn controls_replacement_is_transactional_and_routes_events_from_the_retained_tre
     let old = ui::UiEvent { panel: "jobs".into(), event: ui::EventKind::Press, path: "old".into(), row: None, value: None };
     assert!(panels::event_for_declarations(&parsed, live, "make", Some(&old)).is_err());
 }
+
+#[test]
+fn workspace_controls_updates_collect_and_adopt_with_data_under_approval() {
+    let mut host = panel_host();
+    let before = host.session.plugin_state.panels["sample"].clone();
+    let mut after = before.clone();
+    let tree = ui::ControlsSpec { root: json!({"control":"label","id":"ready","text":"Ready"}) };
+    after.declarations.panels[0].layout.nodes[0].widget = ui::Widget::Controls(tree.clone());
+    host.session.plugin_state.panels.get_mut("sample").unwrap().declarations.panels[0].layout.nodes[0].widget =
+        ui::Widget::Controls(ui::ControlsSpec { root: json!({"control":"label","id":"old","text":"Old"}) });
+    let mut updates = PanelUpdates { plugin: "sample".into(), approval: before.approval.clone(), ..Default::default() };
+    collect_controls_updates(Some(&before), &after, &mut updates);
+    assert!(!updates.is_empty());
+    assert_eq!(updates.controls.get("jobs"), Some(&tree));
+    let mut data = ui::PanelData::default();
+    data.set_data(&[ui::Datum { path: "/state".into(), value: ui::UiValue::Text("ready".into()) }]).unwrap();
+    updates.data.insert("jobs".into(), data);
+    let mut stale = updates.clone();
+    stale.approval.push_str("-stale");
+    let original = host.session.plugin_state.panels["sample"].clone();
+    adopt_panel_updates(&mut host.session, stale);
+    assert_eq!(host.session.plugin_state.panels["sample"], original);
+    adopt_panel_updates(&mut host.session, updates);
+    assert_eq!(host.ui_controls("jobs"), Some(tree));
+    host.session.merge_plugin_panel_data();
+    assert_eq!(host.session.plugin_state.panels["sample"].data["jobs"].get("/state"), Some(&ui::UiValue::Text("ready".into())));
+    let mut unchanged = PanelUpdates::default();
+    collect_controls_updates(Some(&after), &after, &mut unchanged);
+    assert!(unchanged.is_empty());
+}

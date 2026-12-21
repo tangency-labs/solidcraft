@@ -829,13 +829,14 @@ pub struct PanelUpdates {
     /// The package approval the hook ran against; updates for another approval are dropped.
     pub approval: String,
     pub data: BTreeMap<String, ui::PanelData>,
+    pub controls: BTreeMap<String, ui::ControlsSpec>,
     /// Panels the hook asked to show or hide.
     pub visible: BTreeMap<String, bool>,
 }
 
 impl PanelUpdates {
     pub fn is_empty(&self) -> bool {
-        self.data.is_empty() && self.visible.is_empty()
+        self.data.is_empty() && self.visible.is_empty() && self.controls.is_empty()
     }
 }
 
@@ -903,6 +904,7 @@ pub fn run_workspace_hook(
         let result = run_package(&mut scratch, package, &entry, &params, None, true)?;
         let mut updates = PanelUpdates { plugin: plugin.clone(), approval, ..Default::default() };
         if let Some(after) = scratch.plugin_state.panels.get(&plugin) {
+            collect_controls_updates(before.as_ref(), after, &mut updates);
             for (id, data) in &after.data {
                 if before.as_ref().and_then(|b| b.data.get(id)).unwrap_or(&ui::PanelData::default()) != data {
                     updates.data.insert(id.clone(), data.clone());
@@ -925,10 +927,35 @@ pub fn run_workspace_hook(
     result.map_err(messages::named_fixed_budget(&name, requested_limits))
 }
 
+fn collect_controls_updates(before: Option<&panels::PanelPackage>, after: &panels::PanelPackage, updates: &mut PanelUpdates) {
+    for panel in &after.declarations.panels {
+        for node in &panel.layout.nodes {
+            if let ui::Widget::Controls(tree) = &node.widget {
+                let previous = before.and_then(|package| package.declarations.panel(&panel.id)).and_then(|panel| {
+                    panel.layout.nodes.iter().find_map(|node| match &node.widget {
+                        ui::Widget::Controls(tree) => Some(tree),
+                        _ => None,
+                    })
+                });
+                if previous != Some(tree) {
+                    updates.controls.insert(panel.id.clone(), tree.clone());
+                }
+            }
+        }
+    }
+}
+
 /// Apply the panel changes a workspace hook made, to the live session. Only the plugin's own
 /// panels change, and only when the package is the one the hook ran against.
 pub fn adopt_panel_updates(session: &mut Session, updates: PanelUpdates) {
     let Some(package) = session.plugin_state.panels.get_mut(&updates.plugin).filter(|package| package.approval == updates.approval) else { return };
+    for (id, tree) in updates.controls {
+        if let Some(panel) = package.declarations.panels.iter_mut().find(|panel| panel.id == id)
+            && let Some(node) = panel.layout.nodes.iter_mut().find(|node| matches!(node.widget, ui::Widget::Controls(_)))
+        {
+            node.widget = ui::Widget::Controls(tree);
+        }
+    }
     for (id, data) in updates.data {
         if let Some(slot) = package.data.get_mut(&id) {
             *slot = data;

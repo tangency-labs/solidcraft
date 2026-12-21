@@ -226,7 +226,40 @@ fn event(value: &model::UiEvent) -> wit::UiEvent {
         },
     }
 }
-fn validate(mut value: model::Declarations, runtime: &craft_plugin::RuntimeManifest) -> Result<model::Declarations> {
+// Compare the two wire forms without changing the approved declarations or live tree.
+fn normalise_controls(declarations: &mut model::Declarations) {
+    fn normalise(value: &mut Value) {
+        match value {
+            Value::Number(number) if number.is_f64() => {
+                if let Some(n) = number.as_f64().filter(|n| n.fract() == 0.0) {
+                    if (-9223372036854775808.0..9223372036854775808.0).contains(&n) {
+                        *number = (n as i64).into();
+                    } else if (0.0..18446744073709551616.0).contains(&n) {
+                        *number = (n as u64).into();
+                    }
+                }
+            }
+            Value::Object(object) => {
+                if object.get("children").is_some_and(|children| children.as_array().is_some_and(Vec::is_empty)) {
+                    object.remove("children");
+                }
+                for value in object.values_mut() {
+                    normalise(value);
+                }
+            }
+            Value::Array(values) => values.iter_mut().for_each(normalise),
+            _ => {}
+        }
+    }
+    for panel in &mut declarations.panels {
+        for node in &mut panel.layout.nodes {
+            if let model::Widget::Controls(controls) = &mut node.widget {
+                normalise(&mut controls.root);
+            }
+        }
+    }
+}
+pub(super) fn validate(mut value: model::Declarations, runtime: &craft_plugin::RuntimeManifest) -> Result<model::Declarations> {
     // Whether a panel starts hidden, and its opening height, are manifest hints the WIT declarations do not carry.
     if let Some(approved) = runtime.ui.as_ref() {
         for panel in &mut value.panels {
@@ -237,7 +270,13 @@ fn validate(mut value: model::Declarations, runtime: &craft_plugin::RuntimeManif
         }
     }
     value.validate(runtime)?;
-    if runtime.ui.as_ref().is_some_and(|approved| approved != &value) {
+    if runtime.ui.as_ref().is_some_and(|approved| {
+        let mut approved = approved.clone();
+        let mut described = value.clone();
+        normalise_controls(&mut approved);
+        normalise_controls(&mut described);
+        approved != described
+    }) {
         return Err(HostError::InvalidManifest {
             field: "runtime.ui".into(),
             reason: "ui-provider.describe differs from the manifest's approved declarations".into(),

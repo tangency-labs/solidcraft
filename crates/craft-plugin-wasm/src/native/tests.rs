@@ -3751,3 +3751,39 @@ fn flat_controls_reject_invalid_graphs_and_hostile_props() {
     assert!(ui_v3::control_tree(ControlTree { root: 0, nodes: chain(16) }).is_ok());
     reject(0, chain(17));
 }
+
+fn controls_approval_case(root: Value, described: Value) -> Result<craft_plugin::ui::Declarations> {
+    let mut manifest = panel_manifest();
+    let runtime = manifest.runtime.as_mut().unwrap();
+    let declarations = runtime.ui.as_mut().unwrap();
+    declarations.ui_version = 2;
+    declarations.panels[0].layout = serde_json::from_value(json!({"root":0,"nodes":[{"widget":{"controls":{"root":root}}}]})).unwrap();
+    let mut value = declarations.clone();
+    value.panels[0].layout = serde_json::from_value(json!({"root":0,"nodes":[{"widget":{"controls":{"root":described}}}]})).unwrap();
+    ui::validate(value, runtime)
+}
+
+#[test]
+fn controls_approval_accepts_equivalent_integer_numbers() {
+    let root = json!({"control":"slider","id":"depth","label":"Depth","min":0,"max":10,"value":3,"on_change":"make"});
+    let mut described = root.clone();
+    described["min"] = json!(0.0);
+    described["max"] = json!(10.0);
+    described["value"] = json!(3.0);
+    assert!(controls_approval_case(root.clone(), described.clone()).is_ok());
+    described["value"] = json!(3.5);
+    assert!(controls_approval_case(root.clone(), described.clone()).is_err());
+    described["value"] = json!(4.0);
+    assert!(controls_approval_case(root, described).is_err());
+}
+
+#[test]
+fn controls_approval_accepts_empty_children_on_either_side() {
+    let root = json!({"control":"column","id":"root","children":[{"control":"label","id":"title","text":"Ready"}]});
+    let mut explicit = root.clone();
+    explicit["children"][0]["children"] = json!([]);
+    assert!(controls_approval_case(root.clone(), explicit.clone()).is_ok());
+    assert!(controls_approval_case(explicit.clone(), root.clone()).is_ok());
+    explicit["children"][0]["text"] = json!("Different");
+    assert!(controls_approval_case(root, explicit).is_err());
+}
