@@ -12,7 +12,7 @@ use std::f64::consts::PI;
 
 use solidcore_record::{Loop2, Plane, Seg2, Vec2, Vec3};
 
-use crate::{KernelError, RailFit, loft, loft_sheet_with_rails, loft_with_rails, measure};
+use crate::{loft, loft_sheet_with_rails, loft_with_rails, measure, KernelError, RailFit};
 
 fn at(z: f64) -> Plane {
     Plane { origin: Vec3::new(0.0, 0.0, z), x: Vec3::X, y: Vec3::Y }
@@ -848,7 +848,7 @@ fn a_spline_profile_follows_a_straight_rail_to_the_apex() {
 /// and 3 guide rails (#15367): both Scale and Stretch follow every section and guide rail.
 #[test]
 fn loft_sheet_space_follows_one_two_and_three_rails() {
-    use crate::{PointPath, PointPiece, SpaceLoftSection, loft_sheet_space_with_rails};
+    use crate::{loft_sheet_space_with_rails, PointPath, PointPiece, SpaceLoftSection};
 
     let s1 = SpaceLoftSection::Space(PointPath {
         pieces: vec![PointPiece::Spline {
@@ -1327,7 +1327,7 @@ fn a_fuselage_of_one_curve_a_section_along_four_rails_does_not_crease() {
 /// and a section too large for the skin are typed refusals, which a caller may build another way.
 #[test]
 fn loft_sheet_space_without_rails_follows_the_sections_exactly() {
-    use crate::{PointPath, PointPiece, SpaceLoftSection, loft_sheet_space_with_rails};
+    use crate::{loft_sheet_space_with_rails, PointPath, PointPiece, SpaceLoftSection};
 
     // Each section: (0, 0) → (10, 10) → (20, 0) in x/y, at height z. The loft between z = 0 and
     // z = 30 is two planar strips, each 30 by √200: area 2 · 30 · √200.
@@ -1401,7 +1401,7 @@ fn loft_sheet_space_without_rails_follows_the_sections_exactly() {
 /// closed section with no area are refused.
 #[test]
 fn loft_sheet_space_through_closed_sections_follows_them_exactly() {
-    use crate::{PathSeg, PointPath, PointPiece, SpaceLoftSection, loft_sheet_space_with_rails};
+    use crate::{loft_sheet_space_with_rails, PathSeg, PointPath, PointPiece, SpaceLoftSection};
 
     let quad = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(20.0, 0.0, 4.0), Vec3::new(20.0, 20.0, 0.0), Vec3::new(0.0, 20.0, 4.0)];
     let ring = |order: &[usize], z: f64| {
@@ -1458,4 +1458,28 @@ fn loft_sheet_space_through_closed_sections_follows_them_exactly() {
     });
     let none = loft_sheet_space_with_rails(&[ring(&[0, 1, 2, 3], 0.0), flat], &[], RailFit::Scale).unwrap_err();
     assert!(matches!(&none, KernelError::Invalid(m) if m.contains("encloses no area")), "{none:?}");
+}
+
+/// A half body's inner side is x+y+z=0: both in-plane basis vectors have
+/// component sum zero, so every point on the side has zero signed distance.
+#[test]
+fn a_rail_loft_keeps_a_tilted_half_body_symmetry_plane() {
+    let x = Vec3::new(1.0, 1.0, 1.0) / cad_geom::det::sqrt(3.0);
+    let y = Vec3::new(1.0, -1.0, 0.0) / cad_geom::det::sqrt(2.0);
+    let z = Vec3::new(1.0, 1.0, -2.0) / cad_geom::det::sqrt(6.0);
+    let data = [(0.0, 10.0, 8.0), (20.0, 14.0, 12.0), (50.0, 6.0, 5.0)];
+    let sections: Vec<_> = data
+        .iter()
+        .map(|&(h, w, top)| {
+            (Plane { origin: z * h, x, y }, Loop2::polygon(&[Vec2::new(0.0, -4.0), Vec2::new(w, -4.0), Vec2::new(w, top), Vec2::new(0.0, top)]))
+        })
+        .collect();
+    let guide: Vec<_> = data.iter().map(|&(h, _, top)| z * h + y * top).collect();
+    let b = loft_with_rails(&sections, &[guide], RailFit::Scale).unwrap();
+    // Points strictly inside the inner side, away from the rail and all caps.
+    // Their hand-derived distance to x+y+z=0 is identically zero.
+    for h in 1..50 {
+        let p = z * f64::from(h) + y * 2.0;
+        assert!(off(&b, p) < 1e-6, "side left the symmetry plane at {p:?}");
+    }
 }

@@ -21,10 +21,9 @@
 //!
 //! **The stations (SolidCraft's construction, carried over).** The sections are at loft
 //! parameters in proportion to the mean distance between their curves' starts. The plain loft
-//! at a parameter `v` takes each control point coordinate on a shape-preserving cubic Hermite
+//! at a parameter `v` takes each control point on a vector cubic Hermite
 //! through its counterparts in the sections ([`interpolate_rail_stations`]). It is tangent-continuous
-//! through every middle section and stays between the two sections of its span, so a later
-//! section cannot overshoot the earlier spans before the rail map sizes them. A rail meets each
+//! through every middle section and preserves planar relations before the rail map sizes them. A rail meets each
 //! section where it crosses the section's plane, at a point of the section's curves within the
 //! loft's tolerance ([`RailLoftOptions::tolerance`]); that point, as a wire parameter
 //! (the curve's index plus the fraction of its parameter range), is the point the rail guides.
@@ -767,13 +766,11 @@ pub fn interpolate_rail_station(
 /// The station at the loft parameter `v` of a railed loft through `sections` (`sections[s][k]`,
 /// curve `k` of section `s`), which sit at the strictly increasing parameters `along`.
 ///
-/// Each coordinate of each control point (and each weight) follows a shape-preserving cubic
-/// Hermite through its values in the sections (Fritsch-Butland slopes: the weighted harmonic
-/// mean of the two neighbouring secants, zero where they change direction or one is flat, and
-/// the end span's secant at the two ends). So the station is tangent-continuous through every
-/// middle section, never leaves the range of the two sections that bound its span, and a span
-/// between two equal values stays exactly straight: a later taper cannot pinch or bulge it.
-/// Only the sections at and beside the span matter.
+/// Each control point follows a cubic Hermite with a shared vector tangent: neighbouring
+/// secants with a negative dot product, or a zero length, give zero; otherwise their unit
+/// directions are averaged with the span weights and scaled by the weighted harmonic mean
+/// of their lengths. End tangents are the end secants. These shared affine coefficients
+/// preserve planes and commute with rigid frame changes. Weights use a monotone scalar blend.
 ///
 /// # Errors
 /// Invalid input for fewer than two sections, `along` not strictly increasing and finite or not
@@ -849,14 +846,13 @@ pub fn interpolate_rail_stations(
                         .unwrap_or(1.0);
                     column.push([q.x, q.y, q.z, w]);
                 }
-                let mut at = [0.0; 4];
-                for (c, slot) in at.iter_mut().enumerate() {
-                    let ys: Vec<f64> = column.iter().filter_map(|h| h.get(c).copied()).collect();
-                    *slot = rail_hermite(us, &ys, local, t)
-                        .ok_or_else(|| invalid("a rail station's control point"))?;
-                }
-                let [x, y, z, w] = at;
-                points.push(Point3::new(x, y, z));
+                let xyz: Vec<[f64; 3]> = column.iter().map(|p| [p[0], p[1], p[2]]).collect();
+                let at = rail_vector_hermite(us, &xyz, local, t)
+                    .ok_or_else(|| invalid("a rail station's control point"))?;
+                let ws: Vec<f64> = column.iter().map(|p| p[3]).collect();
+                let w = rail_hermite(us, &ws, local, t)
+                    .ok_or_else(|| invalid("a rail station's weight"))?;
+                points.push(Point3::new(at[0], at[1], at[2]));
                 weights.push(w);
             }
             let mut station = base.with(points);
@@ -864,6 +860,52 @@ pub fn interpolate_rail_stations(
             Ok(section_curve(&station))
         })
         .collect()
+}
+
+/// Vector Hermite: every component uses the same coefficients of the section points.
+fn rail_vector_hermite(us: &[f64], ys: &[[f64; 3]], i: usize, t: f64) -> Option<[f64; 3]> {
+    let secant = |a: usize| -> Option<[f64; 3]> {
+        let (p, q) = (ys.get(a)?, ys.get(a + 1)?);
+        let h = us.get(a + 1)? - us.get(a)?;
+        Some(std::array::from_fn(|c| (q[c] - p[c]) / h))
+    };
+    let slope = |s: usize| -> Option<[f64; 3]> {
+        if s == 0 {
+            return secant(0);
+        }
+        if s + 1 >= us.len() {
+            return secant(s - 1);
+        }
+        let (dl, dr) = (secant(s - 1)?, secant(s)?);
+        if dl == dr {
+            return Some(dl);
+        }
+        let dot = |a: [f64; 3], b: [f64; 3]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
+        let (ll, lr) = (det::sqrt(dot(dl, dl)), det::sqrt(dot(dr, dr)));
+        if ll == 0.0 || lr == 0.0 || dot(dl, dr) < 0.0 {
+            return Some([0.0; 3]);
+        }
+        let hl = us.get(s)? - us.get(s - 1)?;
+        let hr = us.get(s + 1)? - us.get(s)?;
+        let (w1, w2) = (2.0 * hr + hl, hr + 2.0 * hl);
+        // Harmonic speed times the weighted average of the two unit directions.
+        let denominator = w1 / ll + w2 / lr;
+        Some(std::array::from_fn(|c| {
+            (w1 * dl[c] / ll + w2 * dr[c] / lr) / denominator
+        }))
+    };
+    let (p, q) = (ys.get(i)?, ys.get(i + 1)?);
+    let h = us.get(i + 1)? - us.get(i)?;
+    let (m0, m1) = (slope(i)?, slope(i + 1)?);
+    let d = secant(i)?;
+    if m0 == d && m1 == d {
+        return Some(std::array::from_fn(|c| p[c] + (q[c] - p[c]) * t));
+    }
+    let u = 1.0 - t;
+    Some(std::array::from_fn(|c| {
+        (1.0 + 2.0 * t) * u * u * p[c] + t * u * u * h * m0[c] + t * t * (3.0 - 2.0 * t) * q[c]
+            - t * t * u * h * m1[c]
+    }))
 }
 
 /// The value `t` (0 to 1) of the way across span `i` of the monotone cubic Hermite through the
@@ -1499,8 +1541,8 @@ impl<'a> Loft<'a> {
                         let (_, _, distance) = closest_on_section(k, &source.curves, None, hit)?;
                         if distance > reach {
                             return Err(invalid(
-                            "a guide rail crosses a section's plane away from its curves: a rail has to pass through every section",
-                        ));
+                                "a guide rail crosses a section's plane away from its curves: a rail has to pass through every section",
+                            ));
                         }
                         Some((t, hit))
                     } else {
@@ -2682,11 +2724,8 @@ mod tests {
         }
     }
 
-    /// Three different sections on one rail: each control point's station has the same tangent
-    /// in `v` just before and just after the middle section, and (z, running 0, 100, 130 at
-    /// `v` = 0, 0.4, 1) it is the Fritsch-Butland slope there:
-    /// secants 250 and 50, spans 0.4 and 0.6, so the slope is
-    /// (w1 + w2) / (w1 / 250 + w2 / 50) with w1 = 2 * 0.6 + 0.4, w2 = 0.6 + 2 * 0.4.
+    /// Vector tangents agree from both sides of a middle section; the expected z slope
+    /// below is derived from the two vector lengths, rather than coordinate secants.
     #[test]
     #[allow(clippy::needless_range_loop)]
     fn rail_stations_have_one_tangent_through_a_middle_section() {
@@ -2710,7 +2749,11 @@ mod tests {
         let before = interpolate_rail_stations(&sections, &along, 0.4 - h).unwrap();
         let at = interpolate_rail_stations(&sections, &along, 0.4).unwrap();
         let after = interpolate_rail_stations(&sections, &along, 0.4 + h).unwrap();
-        let expected_z = 3.0 / (1.6 / 250.0 + 1.4 / 50.0);
+        // x,y change by +/-2 then +/-3: secants (+/-5,+/-5,250)
+        // and (+/-5,+/-5,50). All square corners have the same lengths.
+        let ll = det::sqrt(250.0 * 250.0 + 50.0);
+        let lr = det::sqrt(50.0 * 50.0 + 50.0);
+        let expected_z = (1.6 * 250.0 / ll + 1.4 * 50.0 / lr) / (1.6 / ll + 1.4 / lr);
         for ((b, m), a) in before.iter().zip(&at).zip(&after) {
             for ((b, m), a) in b.points.iter().zip(&m.points).zip(&a.points) {
                 for c in 0..3 {
@@ -2720,6 +2763,62 @@ mod tests {
                 }
                 assert!((m[2] - 100.0).abs() < 1e-9);
                 assert!(((a[2] - m[2]) / h - expected_z).abs() < 1e-3);
+            }
+        }
+    }
+
+    /// The engine airfoil regression's section control points, rotated by Rodrigues' formula.
+    #[test]
+    fn rail_stations_airfoil_commutes_with_an_oblique_rotation() {
+        let upper = [[0.0, 0.0], [0.0, 6.0], [15.0, 6.0], [40.0, 0.0]];
+        let lower = [[40.0, 0.0], [15.0, -2.0], [0.0, -2.0], [0.0, 0.0]];
+        let sections: Vec<Vec<SectionCurve>> =
+            [(0.0, 1.0, 0.0), (100.0, 1.0, 0.0), (120.0, 0.8, 20.0)]
+                .iter()
+                .map(|&(z, scale, shift)| {
+                    [upper, lower]
+                        .iter()
+                        .map(|side| SectionCurve {
+                            degree: 3,
+                            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+                            points: side
+                                .iter()
+                                .map(|p| [shift + scale * p[0], scale * p[1], z, 1.0])
+                                .collect(),
+                        })
+                        .collect()
+                })
+                .collect();
+        let turn = |p: [f64; 4]| {
+            let axis = Vec3::new(1.0, 2.0, 3.0) / det::sqrt(14.0);
+            let v = Vec3::new(p[0], p[1], p[2]);
+            let (s, c) = det::sin_cos(0.7);
+            let q = v * c + axis.cross(v) * s + axis * (axis.dot(v) * (1.0 - c));
+            [q.x, q.y, q.z, p[3]]
+        };
+        let rotated: Vec<Vec<_>> = sections
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .cloned()
+                    .map(|mut c| {
+                        c.points = c.points.into_iter().map(turn).collect();
+                        c
+                    })
+                    .collect()
+            })
+            .collect();
+        for step in 0..=100 {
+            let v = f64::from(step) / 100.0;
+            let original = interpolate_rail_stations(&sections, &[0.0, 0.5, 1.0], v).unwrap();
+            let turned = interpolate_rail_stations(&rotated, &[0.0, 0.5, 1.0], v).unwrap();
+            for (a, b) in original.iter().zip(&turned) {
+                for (p, q) in a.points.iter().zip(&b.points) {
+                    let expected = turn(*p);
+                    for c in 0..3 {
+                        assert!((expected[c] - q[c]).abs() < 1e-9);
+                    }
+                }
             }
         }
     }
