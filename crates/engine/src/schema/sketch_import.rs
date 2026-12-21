@@ -53,8 +53,8 @@ pub struct InsertDrawingKeys {
     #[serde(default)]
     pub at: Option<Point2>,
     /// DXF 3D import only (`three_d`), mm. Moves the placed drawing up or down, as `at` moves it
-    /// across: with `align` "center" it is where the drawing's middle height goes, with "origin"
-    /// the shift of the file's own heights. A value that is not finite is read as 0. Default: 0.
+    /// across. It shifts the file's own heights (after `scale`) for both `align` choices, which
+    /// leave the heights as they are. A value that is not finite is read as 0. Default: 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at_z: Option<f64>,
     /// A size factor, 1e-9 to 1e6 (a value outside is read as 1). Default: 1. Used only when
