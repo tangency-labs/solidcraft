@@ -1491,6 +1491,35 @@ fn timeline_delete_takes_a_folder_with_its_features_and_nested_folders() {
     }
 }
 
+/// A plane made on a part's origin, a sketch on that plane and the extrude of the sketch stay in
+/// the design when the part is deleted, and fail. The reply names them, as `timeline.delete` and
+/// `selection.delete` name what they leave failing; a delete that breaks nothing names none.
+#[test]
+fn component_delete_names_the_features_it_leaves_failing() {
+    let mut s = Session::default();
+    let made = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    let (part, occurrence) = (made["component"].as_u64().unwrap(), made["occurrence"].as_u64().unwrap());
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "body_name": "Blk"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "construct.plane.offset", json!({"base": format!("o:{occurrence}/origin/XY"), "offset": 2, "name": "OnPart"}));
+    run(&mut s, "sketch.create", json!({"plane": "OnPart", "name": "SkP"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 4, "operation": "new", "body_name": "Pin"}));
+    let spare = run(&mut s, "component.create", json!({"name": "Spare", "grounded": false}))["component"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "Cube"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+
+    let reply = run(&mut s, "component.delete", json!({"component": spare}));
+    assert!(reply.get("failing").is_none(), "{reply}");
+    run(&mut s, "edit.undo", json!({}));
+
+    let reply = run(&mut s, "component.delete", json!({"component": part}));
+    let failing: Vec<&str> = reply["failing"].as_array().unwrap().iter().map(|f| f["feature"].as_str().unwrap()).collect();
+    assert_eq!(failing, ["OnPart", "SkP", "Extrude1"], "{reply}");
+    assert!(reply["failing"].as_array().unwrap().iter().all(|f| f["error"].as_str().is_some_and(|e| !e.is_empty())), "{reply}");
+}
+
 /// #24529: deleting a component takes the timeline folders it leaves empty, a folder holding
 /// only such a folder too, in the same undo step; a folder that keeps a feature, and one the user
 /// made empty, stay.
@@ -4607,6 +4636,37 @@ fn remove_history_keeps_references_to_the_body_faces() {
 /// so Save answered "this design would not open again, so it was not written: invalid certified
 /// face appearance", and the recovery copy, which is written without being read back, could not
 /// be opened either.
+/// An older design names a face that names another face after a colon (`F2:blend:F1:…`, before
+/// format v52) where the body now names it in parentheses (`F2:blend(F1:…)`): the renaming reads
+/// both. A colour on the round of a box, saved in the older spelling, still moves to the base
+/// feature's face when Remove History freezes the box (#33325 review). The older spelling is not a
+/// piece of the newer one, so a check for the body's names by text would miss it and leave the
+/// colour naming the removed fillet's face.
+#[test]
+fn remove_history_moves_a_face_name_in_an_older_spelling() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"body_name": "Block", "length": 10, "width": 10, "height": 10}));
+    run(&mut s, "solid.fillet", json!({"edges": [[10, 5, 0]], "radius": 1, "name": "Round"}));
+    let on_round = 1.0 - std::f64::consts::FRAC_1_SQRT_2;
+    run(&mut s, "appearance.assign", json!({"faces": [[10.0 - on_round, 5, on_round]], "color": "#ff0000"}));
+    let mut doc = (*s.doc).clone();
+    let face = doc.appearances.faces.iter_mut().find(|f| f.body == "Block").expect("the painted round");
+    let name = face.name.clone().expect("a named face");
+    let (head, rest) = name.split_once(":blend(").unwrap_or_else(|| panic!("a round names its edge: {name}"));
+    let older = format!("{head}:blend:{}", rest.strip_suffix(')').unwrap_or(rest));
+    face.name = Some(older.clone());
+    *s.doc_mut() = doc;
+
+    let out = run(&mut s, "body.remove_history", json!({"body": "Block"}));
+    assert_eq!(out["broken"], json!([]), "{out}");
+    let base = out["feature"].as_u64().unwrap();
+    let painted = s.doc.appearances.faces.iter().find(|f| f.body == "Block").and_then(|f| f.name.clone()).expect("the face keeps its appearance");
+    assert_ne!(painted, older, "the older spelling is renamed");
+    assert!(painted.starts_with(&format!("F{base}:")), "{painted} names the base feature's face");
+    let state = s.model.state();
+    assert!(solidcraft_doc::naming::face_names(state.body("Block").unwrap()).contains(&painted), "{painted} is a face of the base");
+}
+
 #[test]
 fn remove_history_leaves_a_painted_face_in_a_design_that_saves() {
     let mut s = Session::default();
