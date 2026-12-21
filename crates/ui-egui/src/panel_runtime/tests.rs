@@ -17818,3 +17818,36 @@ fn plugin_point_at_closes_with_panel_and_clears_on_host_action() {
     h.frames(2);
     assert!(h.app.session.plugin_point_at_targets().is_empty());
 }
+
+#[test]
+fn plugin_point_at_paints_with_the_control_viewport_clip() {
+    let mut h = plugin_panel_harness();
+    install_plugin_panel(&mut h.app, plugin_table_snapshot());
+    h.frames(2);
+    h.app.session.plugin_state.panels.get_mut("machining").unwrap().point_at = Some(("tools".into(), "timeline-marker".into()));
+    let clip = egui::Rect::from_min_max(egui::pos2(100.0, 100.0), egui::pos2(200.0, 150.0));
+    let output = h.ctx.clone().run_ui(Default::default(), |ui| {
+        let rect = egui::Rect::from_min_max(egui::pos2(90.0, 110.0), egui::pos2(120.0, 140.0));
+        let response = ui.interact(rect, egui::Id::new("clipped_marker"), egui::Sense::hover());
+        let painter = ui.painter().with_clip_rect(clip);
+        crate::plugin_point_at::painted_response(&mut h.app, &painter, "timeline-marker", &response);
+    });
+    assert!(output.shapes.iter().any(|shape| shape.clip_rect == clip));
+    let hidden = h.ctx.clone().run_ui(Default::default(), |ui| {
+        let rect = egui::Rect::from_min_max(egui::pos2(10.0, 110.0), egui::pos2(40.0, 140.0));
+        let response = ui.interact(rect, egui::Id::new("hidden_marker"), egui::Sense::hover());
+        let painter = ui.painter().with_clip_rect(clip);
+        crate::plugin_point_at::painted_response(&mut h.app, &painter, "timeline-marker", &response);
+    });
+    assert!(!hidden.shapes.iter().any(|shape| shape.clip_rect == clip), "fully clipped controls add no outline");
+}
+
+#[test]
+fn plugin_point_at_clears_when_a_context_command_runs_without_a_pointer_click() {
+    let mut h = plugin_panel_harness();
+    install_plugin_panel(&mut h.app, plugin_table_snapshot());
+    h.frames(2);
+    h.app.session.plugin_state.panels.get_mut("machining").unwrap().point_at = Some(("tools".into(), "solid.extrude".into()));
+    crate::context_menu::run_item(&mut h.app, &crate::ui_kit::Item::action("solid.extrude", "Extrude", ""), egui::Pos2::ZERO);
+    assert!(h.app.session.plugin_point_at_targets().is_empty());
+}

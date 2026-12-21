@@ -112,6 +112,8 @@ pub struct StripOut {
     pub hovered: Option<u64>,
     /// The host may mark its own rollback control for a guided panel.
     pub marker: Option<egui::Response>,
+    /// Paint context inside the history scroll viewport.
+    pub marker_clip: Option<Rect>,
 }
 
 /// An open chip of the app's own: its first slot is both before its tray and after the chip,
@@ -342,7 +344,7 @@ fn lay_out(ui: &mut egui::Ui, bar: Bar, rect: Rect, contents: &mut dyn Contents)
         }
     });
     actions.extend(edit.map(Action::Edit));
-    StripOut { actions, hovered, marker: marker_response }
+    StripOut { actions, hovered, marker: marker_response, marker_clip: Some(p.clip_rect()) }
 }
 
 /// The marker's rect at `x` in the bar `rect`.

@@ -3011,7 +3011,7 @@ fn record_command_menu_rows(app: &mut SolveApp, ui: &egui::Ui, rows: &[(ui_kit::
     let mut placed = Vec::new();
     for (item, response) in rows {
         let Some(command) = solidcraft_engine::find_command(&item.id) else { continue };
-        crate::plugin_point_at::response(app, ui, command.id, response);
+        crate::plugin_point_at::context_response(app, ui.ctx(), command.id, response);
         if response.drag_started() {
             response.dnd_set_drag_payload(ui_kit::ReorderPayload { id: command.id.to_string(), from_menu: true });
         }

@@ -274,9 +274,11 @@ fn sync_visibility(app: &mut crate::SolveApp, state: &PluginState, id: String, p
     let open =
         (existing.is_none() && (panel.visible || request)) || (request && panel.visible && existing.is_some_and(|instance| !instance.requested_open));
     let close = request && !panel.visible && (existing.is_none() || existing.is_some_and(|instance| instance.requested_open));
-    if !open && existing.is_some_and(|instance| !instance.requested_open) {
-        app.session.clear_plugin_point_at(&panel.plugin);
-    }
+    app.session.set_plugin_panel_open(
+        &panel.plugin,
+        &panel.panel.id,
+        open || (!close && existing.is_some_and(|instance| instance.requested_open)),
+    );
     if !open && !close {
         state
             .0

@@ -247,6 +247,13 @@ pub const WIT_0_1: &str = include_str!("../wit-0.1/plugin.wit");
 /// The highest data format number a plugin may declare (`runtime.data_format`).
 pub const MAX_DATA_FORMAT: u32 = 1_000_000;
 
+/// Whether a granted capability has the requested identity, ignoring its numeric patch.
+pub fn has_capability(granted: &[String], name: &str, version: (u32, u32)) -> bool {
+    granted.iter().any(|capability| {
+        capability.split_once('@').is_some_and(|(candidate, text)| candidate == name && capability_version(text) == Some(version))
+    })
+}
+
 /// Parse a capability version as major/minor, accepting an optional numeric patch.
 pub fn capability_version(text: &str) -> Option<(u32, u32)> {
     let mut parts = text.split('.');

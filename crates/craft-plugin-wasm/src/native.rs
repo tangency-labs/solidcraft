@@ -53,6 +53,10 @@ mod guidance_bindings {
 impl<H: PluginHost> guidance_bindings::craft::host::guidance::Host for State<H> {
     fn point_at(&mut self, panel: String, target: Option<String>) -> std::result::Result<(), String> {
         self.check().map_err(|error| format!("{error:?}"))?;
+        if self.effect == Effect::Read {
+            let error = self.fail(HostError::PermissionDenied { permission: "guidance from read entry".into() });
+            return Err(format!("{error:?}"));
+        }
         if self.panels.as_ref().and_then(|panels| panels.panel(&panel)).is_none() {
             return Err("unknown panel or declarations are not loaded".into());
         }
@@ -75,7 +79,7 @@ struct ExecutionLimits {
 }
 
 fn link_host_query<H: PluginHost + 'static>(linker: &mut Linker<State<H>>, granted: &[String]) -> wasmtime::Result<()> {
-    if granted.iter().any(|capability| capability == "point-at@0.1") {
+    if craft_plugin::has_capability(granted, "point-at", (0, 1)) {
         guidance_bindings::GuidedPanel::add_to_linker::<_, wasmtime::component::HasSelf<_>>(linker, |s| s)?;
     }
     if granted.iter().any(|capability| capability.starts_with("host@")) {

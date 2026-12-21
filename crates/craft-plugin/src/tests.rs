@@ -2822,3 +2822,13 @@ fn panel_icons_collect_svg_paths_and_allow_up_to_package_path_limit() {
         ]
     );
 }
+
+#[test]
+fn capability_identity_ignores_numeric_patch() {
+    for spelling in ["point-at@0.1", "point-at@0.1.0", "point-at@0.1.42"] {
+        assert!(has_capability(&[spelling.into()], "point-at", (0, 1)));
+    }
+    for spelling in ["point-at@0.2", "point-at@0.1.no", "host@0.1"] {
+        assert!(!has_capability(&[spelling.into()], "point-at", (0, 1)));
+    }
+}

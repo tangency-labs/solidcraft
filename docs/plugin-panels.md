@@ -226,7 +226,8 @@ capability with its usual unsupported-capability error. Existing UI capabilities
 and panel layouts are unchanged.
 
 Import `craft:host/guidance@0.1.0` and call `point-at(panel, some(target))`.
-The panel must belong to the calling plugin. A target is a registered host command
+The panel must belong to the calling plugin and be open. Read-only entries,
+including workspace hooks, cannot request guidance. A target is a registered host command
 ID (for its ribbon button or menu item), `browser`, or `timeline-marker`.
 An unknown target returns an error without drawing a marker. The host draws its
 own theme accent outline when the control is visible; it never opens a menu or

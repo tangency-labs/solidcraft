@@ -3249,6 +3249,7 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
     if !item.enabled || item.is_sep() || item.is_heading() {
         return;
     }
+    crate::plugin_point_at::clear_target(app, &item.id);
     let p = item.params.as_ref().unwrap_or(&Value::Null);
     let bodies = strs(p, "bodies");
     if crate::context_menu_view::run(app, item, p, &bodies, at)
@@ -4292,6 +4293,7 @@ fn show_menu(app: &mut SolveApp, ctx: &egui::Context) {
         close(app);
     }
     if let Some(item) = output.picked {
+        crate::plugin_point_at::clear_target(app, &item.id);
         if !item.keep_open {
             close(app);
         }
