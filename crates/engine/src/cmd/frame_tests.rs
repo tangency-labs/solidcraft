@@ -11596,6 +11596,23 @@ fn opens_a_bolted_joint_plate_saved_with_whole_members(fixture: &str) {
     assert!(near(members_of(&opened), whole), "kept as saved: {:?}", members_of(&opened));
     run(&mut opened, "edit.undo", json!({}));
     assert!(near(members_of(&opened), drilled), "drilled: {:?} vs {drilled:?}", members_of(&opened));
+    // The plate's holes are where this build lays them out.
+    assert_eq!(plate_holes(&opened, "Joint plate"), plate_holes(&fresh, "Joint plate"));
+}
+
+/// The (x, y) of each bore through body `name`'s faces (its axis upright, as a plate on the XY
+/// chord's top face has them), to 0.01 mm, sorted.
+fn plate_holes(s: &Session, name: &str) -> Vec<(i64, i64)> {
+    let st = s.model.state();
+    let b = st.body(name).unwrap();
+    let mut out: Vec<(i64, i64)> = (0..b.body.face_count())
+        .filter_map(|f| solidcraft_kernel::exact_cylinder_face(&b.body, f))
+        .filter(|c| c.internal)
+        .map(|c| ((c.axis_point.x * 100.0).round() as i64, (c.axis_point.y * 100.0).round() as i64))
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 /// `joint-plate-bolted-0.68.0.sc`, written by the 0.68.0 release CLI. That release numbered its
