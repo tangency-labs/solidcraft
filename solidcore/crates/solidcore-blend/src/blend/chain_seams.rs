@@ -41,6 +41,7 @@
 //! |---------------------------|------------------------------------------------------------|
 //! | [`TurnedSeam`]            | a face's surface before and after its seam was turned     |
 //! | [`seam_turns_off_chain`]  | the turns the faces beside a chain take: which faces, to which surfaces |
+//! | [`sphere_seam_turns_off_corners`] | a sphere whose seam ends at a corner of the chain, turned about its axis so the seam leaves it (T-7759) |
 //! | [`turn_seams`]            | those turns made ([`turn_seam`])                           |
 //! | [`seams_back`]            | the turned seams put back once the blend has built         |
 //! | [`analytic_seam_in_gap`]  | a cylinder, cone, sphere, torus or other surface of revolution turned so its seam lies in the middle of the widest gap the chain's edges leave ([`seam_into_widest_gap`]) |
@@ -88,10 +89,10 @@ use crate::surface::spline_seam::spline_seam_at;
 use crate::surface::step_seam::seam_into_widest_gap;
 use crate::surface::step_window::{has_exact_nurb, BoundaryEdge};
 use crate::surface::surface::{Surface, SurfaceKind};
-use crate::topology::brep::seam_turn::turn_seam;
+use crate::topology::brep::seam_turn::{angle_about, turn_seam, turned_by, widest_gap};
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::face::p4 as face4;
-use crate::topology::{edge, Brep, EdgeId, FaceId};
+use crate::topology::{edge, vertex, Brep, EdgeId, FaceId};
 
 const OP: &str = "blend::chain_seams";
 
@@ -141,6 +142,107 @@ pub fn sphere_seam_turns_off_chain(
 ) -> Result<Vec<(FaceId, TurnedSeam)>> {
     chain_seam_turns(k, b, chain, false, true)
 }
+
+/// (T-7759) The turns the spheres beside the chain `chain` take where the sphere's seam ends at
+/// a corner of the chain: a vertex of three or more edges besides the seam, one of them the
+/// chain's (a box set into a sphere with a corner on the seam's meridian). The seam is one more
+/// edge at that corner, so the corner is built as one where an unrounded edge comes in: lopsided
+/// against the corners off the seam, though the sphere is the same point set there. Each such
+/// sphere is turned about its own axis ([`turned_by`]) so that its seam lies in the middle of
+/// the widest gap the face's vertices leave round the axis: there it crosses the face's edges
+/// between their vertices, as a seam that meets a round's edge in its middle (a tangent seam,
+/// which the session builds). The turn splits the edges it crosses ([`turn_seams`]); the caller
+/// adds the chain's pieces to the chain. A sphere takes no turn where that gap is under twice
+/// [`SEAM_CLEARANCE_DEG`], or another face lies on the turned sphere already. A seam through
+/// a vertex of two edges besides it (a round's edge split at the seam) is not a corner and
+/// takes no turn here ([`seams_back`] leaves spheres turned).
+///
+/// # Errors
+/// Those of the topology walks, the seam tests, the edges' evaluations and the placement.
+pub fn sphere_seam_turns_off_corners(
+    k: &Kernel,
+    b: &mut Brep,
+    chain: &[EdgeId],
+) -> Result<Vec<(FaceId, TurnedSeam)>> {
+    let mut faces: Vec<FaceId> = Vec::new();
+    for &e in chain {
+        for f in edge::faces(b, e, None)? {
+            if !faces.contains(&f) {
+                faces.push(f);
+            }
+        }
+    }
+    let mut chain_vertices = Vec::new();
+    for &e in chain {
+        let (s, z) = edge::start_end_vertices(b, e)?;
+        chain_vertices.extend([s, z].into_iter().flatten());
+    }
+    let mut turns: Vec<(FaceId, TurnedSeam)> = Vec::new();
+    for f in faces {
+        let Some(was) = b.face(f)?.surface.clone() else {
+            continue;
+        };
+        if was.procedural_definition().is_some() {
+            continue;
+        }
+        let SurfaceKind::Sphere(sphere) = was.kind() else {
+            continue;
+        };
+        let position = *sphere.base().position();
+        let edges = face4::edges(b, f, None, false, None)?;
+        let mut seam_at = None;
+        let mut seam_at_corner = false;
+        let mut windows: Vec<(f64, f64)> = Vec::new();
+        for &e in &edges {
+            let (start, end) = edge::start_end_vertices(b, e)?;
+            for v in [start, end].into_iter().flatten() {
+                if let Some(a) = angle_about(&position, vertex::point(b, v)?) {
+                    windows.push((a, 0.0));
+                }
+            }
+            if chain.contains(&e)
+                || edge::faces(b, e, None)?.as_slice() != [f]
+                || !edge::is_seam(k, b, e)?
+            {
+                continue;
+            }
+            if seam_at.is_none() {
+                if let Some(curve) = edge::curve(b, e)? {
+                    let on = b.edge(e)?.interval;
+                    seam_at = angle_about(&position, curve.evaluate_point(k, on.evaluate(0.5))?);
+                }
+            }
+            for v in [start, end].into_iter().flatten() {
+                seam_at_corner |=
+                    chain_vertices.contains(&v) && vertex::edges(b, v, None)?.len() >= 4;
+            }
+        }
+        if !seam_at_corner {
+            continue;
+        }
+        let (Some(seam_at), Some((gap, width))) = (seam_at, widest_gap(&mut windows)) else {
+            continue;
+        };
+        if width.to_degrees() < 2.0 * SEAM_CLEARANCE_DEG {
+            continue;
+        }
+        let turned = turned_by(k, &was, &position, gap + 0.5 * width - seam_at)?;
+        let key = turned_placed(&turned);
+        let mut taken = turns.iter().any(|(_, t)| turned_placed(&t.turned) == key);
+        for &g in b.face_list() {
+            taken |= g != f && b.face(g)?.surface.as_ref().and_then(turned_placed) == key;
+        }
+        if taken {
+            continue;
+        }
+        turns.push((f, TurnedSeam { was, turned }));
+    }
+    Ok(turns)
+}
+
+/// The least angle, in degrees, a sphere's turned seam keeps from the face's vertices round its
+/// axis ([`sphere_seam_turns_off_corners`]); a turn that keeps less is not made.
+pub const SEAM_CLEARANCE_DEG: f64 = 10.0;
 
 /// The same turns for a single open round, allowing unselected boundaries to
 /// meet its ends. End closure can extend its contact curves past the input
