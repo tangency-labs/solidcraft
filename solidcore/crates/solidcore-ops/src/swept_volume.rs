@@ -1138,8 +1138,10 @@ pub fn swept_volume_along_curve(body: &Body, path: &[crate::sweep::Curve]) -> Re
 ///
 /// # Errors
 /// - [`Error::Unsupported`] with the reason: a body other than a ball or such a prism (its
-///   envelope under such a motion is not built yet), a motion that does not move it, a path
-///   that does not fit, loops that do not close, and those of [`swept_volume_along_curve`];
+///   envelope under such a motion is not built yet), a motion that does not move a ball, a
+///   path that does not fit, a section the kernel refuses, loops that do not close or a hole
+///   in no outer loop, and those of [`swept_volume_along_curve`] (a prism the motion does not
+///   move sweeps only itself, and is returned as itself);
 /// - those of [`Body::to_record`].
 pub fn swept_volume_moved(body: &Body, moves: &Moves) -> Result<Body> {
     let moves = moves.checked().map_err(refused)?;
@@ -1232,8 +1234,13 @@ fn swept_prism(
         return Err(unsupported());
     };
     let first = polygon.first().copied().ok_or(Error::Exception)?;
-    let tolerance =
-        kernel::moves::tolerance(moves, plane.origin, kernel::planar::reach(&polygon, first));
+    // measured at a corner of the section, not the plane's origin (the face's surface origin,
+    // which may lie far from the body and loosen it)
+    let tolerance = kernel::moves::tolerance(
+        moves,
+        plane.lift(first),
+        kernel::planar::reach(&polygon, first),
+    );
     let (loops, _error) =
         kernel::planar::region_loops_of(moves, plane, &polygon, tolerance).map_err(refused)?;
     let v2 = |p: [f64; 2]| solidcore_record::Vec2 { x: p[0], y: p[1] };
@@ -1254,7 +1261,7 @@ fn swept_prism(
             .collect(),
     };
     let mut regions = Vec::new();
-    for (outer, holes) in kernel::planar::regions_of(&loops) {
+    for (outer, holes) in kernel::planar::regions_of(&loops).map_err(refused)? {
         regions.push(solidcore_record::Region2 {
             outer: loop2(loops.get(outer).ok_or(Error::Exception)?),
             holes: holes

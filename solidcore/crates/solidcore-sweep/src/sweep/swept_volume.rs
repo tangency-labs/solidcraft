@@ -105,6 +105,9 @@ pub enum Refusal {
     /// The boundary of the region a section sweeps in its plane that does not close into
     /// loops (pieces of it meeting tangentially, shorter than the joining tolerance).
     Region,
+    /// A section given in a plane whose axes are not finite unit vectors square to each other,
+    /// a corner that is not finite, or a tolerance that is not finite and positive.
+    Section,
 }
 
 impl Refusal {
@@ -127,6 +130,9 @@ impl Refusal {
             Refusal::CurveKind => "swept volume: an edge without a NURBS form",
             Refusal::Region => {
                 "swept volume: the boundary of the region the section sweeps does not close into loops yet"
+            }
+            Refusal::Section => {
+                "swept volume: the section's plane needs finite unit axes square to each other, finite corners and a finite positive tolerance"
             }
             Refusal::ScrewOffAxis => {
                 "swept volume: a cylinder, cone or torus screwed about an axis other than its own has no exact characteristic yet"
