@@ -2082,13 +2082,16 @@ fn a_square_bar_turned_a_whole_turn_sweeps_an_annulus() {
 /// while the wheel turns two thirds as fast the other way: seen from the wheel, the plus turns
 /// by `t` about z and is carried by `2t/3` about the wheel's axis, `t` from 0 to 540°. Its
 /// section's region has a hole, the wheel's middle the plus never reaches, a six-lobed star
-/// whose lobes meet where corner paths and envelopes run tangentially into each other. There
-/// the pieces of the boundary come out shorter than the joining tolerance and the hole's loop
-/// does not close yet, so the plus is refused by name. Building the region without the hole
-/// would be wrong (the wheel's middle cut away), so it is never built that way. The bench's
-/// value is 17485.5244499 (two kernels' agreement).
+/// whose lobes meet where corner paths and envelopes run tangentially into each other. The
+/// region is built with its hole: the swept volume is 10 × the region's area. That area, by an
+/// independent count (cell centres of a 0.1 grid over the annulus 19 ≤ r ≤ 81 about (−50, 0),
+/// each in the region where some one of 60001 evenly spaced fractions of the motion carries it
+/// back into the plus), is 17051.0, rising with the samples of the motion (17049.5 at 20001):
+/// 170 510 against the swept volume's 170 515.8. Without the hole (the wheel's middle cut away)
+/// it would be at least π 19.73² × 10 ≈ 12 230 more. The bench's value 17485.5244499 is the cut
+/// wheel's, not this.
 #[test]
-fn a_plus_cut_wheel_is_refused_not_built_without_its_hole() {
+fn a_plus_cut_wheel_is_built_with_its_hole() {
     let corners: [[f64; 2]; 12] = [
         [30.0, -4.0],
         [30.0, 4.0],
@@ -2127,12 +2130,9 @@ fn a_plus_cut_wheel_is_refused_not_built_without_its_hole() {
             },
         ],
     };
-    let r = swept_volume_moved(&plus, &moves);
-    assert!(
-        matches!(r, Err(Error::Unsupported(why)) if why.contains("does not close")),
-        "{:?}",
-        r.map(|b| b.volume(1e-9))
-    );
+    let swept = swept_volume_moved(&plus, &moves).unwrap();
+    let v = swept.volume(1e-9).unwrap();
+    assert!((v - 170_515.0).abs() <= 15.0, "{v}");
 }
 
 /// A key (the box (−1.5, −0.8, −1.5) to (1.5, 0.8, 2.5)) carried by a frame along a quarter

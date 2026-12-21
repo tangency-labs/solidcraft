@@ -61,8 +61,24 @@ pub struct Plane {
     pub y: V,
 }
 
+/// How far from 1 an axis's length, and from 0 the axes' dot product, a plane's axes may be.
+const SQUARE: f64 = 1e-9;
+
 impl Plane {
-    fn lift(&self, q: P2) -> V {
+    /// Whether the plane is as documented: a finite origin and finite unit axes square to each
+    /// other (each within [`SQUARE`]).
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        super::finite(self.origin)
+            && super::finite(self.x)
+            && super::finite(self.y)
+            && (norm(self.x) - 1.0).abs() <= SQUARE
+            && (norm(self.y) - 1.0).abs() <= SQUARE
+            && dot(self.x, self.y).abs() <= SQUARE
+    }
+    /// The point of space at `q` in the plane.
+    #[must_use]
+    pub fn lift(&self, q: P2) -> V {
         let mut p = self.origin;
         for k in 0..3 {
             if let (Some(pk), Some(xk), Some(yk)) = (p.get_mut(k), self.x.get(k), self.y.get(k)) {
@@ -259,38 +275,50 @@ fn sign_changes(g: &impl Fn(f64) -> f64, grid: &[f64]) -> Vec<f64> {
 /// `tolerance`, and the largest distance measured between a fitted curve and the exact path.
 ///
 /// # Errors
-/// As [`region`]; [`Refusal::Region`] where the pieces kept do not chain into loops.
+/// - [`Refusal::Section`] for a plane that is not finite with unit axes square to each other, a
+///   corner that is not finite, or a tolerance that is not finite and positive;
+///   [`Refusal::SurfaceKind`] for fewer than three corners;
+/// - [`Refusal::Motion`] for moves that are not finite or do not keep the plane on itself, or a
+///   curve that does not fit;
+/// - [`Refusal::Region`] where the pieces kept do not chain into loops.
 pub fn region_loops(
     moves: &Moves,
     plane: Plane,
     polygon: &[P2],
     tolerance: f64,
 ) -> Result<(Vec<Vec<Seg>>, f64), Refusal> {
-    region_loops_of(&moves.checked()?, plane, polygon, tolerance)
+    region_loops_of(&moves.rigid()?, plane, polygon, tolerance)
 }
 
-/// [`region_loops`] under any rigid motion that keeps the plane on itself ([`Rigid`]).
+/// [`region_loops`] under any rigid motion that keeps the plane on itself ([`Rigid`]): checked
+/// [`Moves`] ([`Moves::rigid`]) or a [`super::moves::Framed`] curve.
 ///
 /// # Errors
-/// As [`region_loops`].
+/// As [`region_loops`]; [`Refusal::Motion`] for a motion that turns faster than the intervals
+/// it is cut into can follow.
 pub fn region_loops_of(
     moves: &dyn Rigid,
     plane: Plane,
     polygon: &[P2],
     tolerance: f64,
 ) -> Result<(Vec<Vec<Seg>>, f64), Refusal> {
+    checked_section(plane, polygon, tolerance)?;
     let n = cross(plane.x, plane.y);
-    if polygon.len() < 3 {
-        return Err(Refusal::SurfaceKind);
-    }
     if !moves.keeps_plane(n) {
         return Err(Refusal::Motion);
     }
     let flat = Flat { moves, plane };
     let turning = moves.turn_rate();
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // bounded below
-    let count =
-        ((turning / TURN_PER_INTERVAL).ceil() as usize).clamp(LEAST_INTERVALS, MOST_INTERVALS);
+    // past the most intervals, one would turn further than its edges' sweeps stay one-to-one:
+    // refused, not cut into too few
+    #[allow(clippy::cast_precision_loss)] // a small count
+    let most = MOST_INTERVALS as f64;
+    let needed = (turning / TURN_PER_INTERVAL).ceil();
+    if !needed.is_finite() || needed > most {
+        return Err(Refusal::Motion);
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // within 0..=most
+    let count = (needed.max(0.0) as usize).clamp(LEAST_INTERVALS, MOST_INTERVALS);
     #[allow(clippy::cast_precision_loss)]
     let grid: Vec<f64> = (0..=count).map(|k| k as f64 / count as f64).collect();
     let corners = polygon.len();
@@ -465,10 +493,27 @@ pub fn region_loops_of(
     Ok((loops, error))
 }
 
+/// The section's input as [`region_loops`] documents it: `plane` valid ([`Plane::is_valid`]),
+/// at least three corners, every one finite, and `tolerance` finite and positive. Else
+/// [`Refusal::Section`] ([`Refusal::SurfaceKind`] for fewer than three corners).
+fn checked_section(plane: Plane, polygon: &[P2], tolerance: f64) -> Result<(), Refusal> {
+    if polygon.len() < 3 {
+        return Err(Refusal::SurfaceKind);
+    }
+    let finite = polygon.iter().all(|p| p[0].is_finite() && p[1].is_finite());
+    if !(plane.is_valid() && finite && tolerance.is_finite() && tolerance > 0.0) {
+        return Err(Refusal::Section);
+    }
+    Ok(())
+}
+
 /// The loops grouped into regions: each outer loop (counter-clockwise) with the holes
 /// (clockwise) that lie in it and in no smaller outer loop, as indices into `loops`.
-#[must_use]
-pub fn regions_of(loops: &[Vec<Seg>]) -> Vec<(usize, Vec<usize>)> {
+///
+/// # Errors
+/// [`Refusal::Region`] for a hole that lies in no outer loop: the region without it would be
+/// wrong, so it is refused, never dropped.
+pub fn regions_of(loops: &[Vec<Seg>]) -> Result<Vec<(usize, Vec<usize>)>, Refusal> {
     let poly = |lp: &[Seg]| -> Vec<P2> {
         lp.iter()
             .flat_map(|s| {
@@ -513,9 +558,11 @@ pub fn regions_of(loops: &[Vec<Seg>]) -> Vec<(usize, Vec<usize>)> {
         if a >= 0.0 {
             continue;
         }
-        let Some(q) = polys.get(h).and_then(|p| p.first()).copied() else {
-            continue;
-        };
+        let q = polys
+            .get(h)
+            .and_then(|p| p.first())
+            .copied()
+            .ok_or(Refusal::Region)?;
         let best = out
             .iter_mut()
             .filter(|(o, _)| polys.get(*o).is_some_and(|p| contains(p, q)))
@@ -524,11 +571,10 @@ pub fn regions_of(loops: &[Vec<Seg>]) -> Vec<(usize, Vec<usize>)> {
                 let ay = areas.get(y.0).copied().unwrap_or(0.0);
                 ax.total_cmp(&ay)
             });
-        if let Some((_, holes)) = best {
-            holes.push(h);
-        }
+        let (_, holes) = best.ok_or(Refusal::Region)?;
+        holes.push(h);
     }
-    out
+    Ok(out)
 }
 
 /// How far the polygon's corners reach from `from`: its size, for the tolerance.
@@ -645,5 +691,132 @@ mod tests {
         assert!(error <= 1e-7, "{error}");
         let a = loops_area(&loops);
         assert!((a - 20.603_862_5).abs() <= 1e-5, "{a}");
+    }
+
+    fn square_turned() -> (Moves, Plane, [P2; 4]) {
+        let moves = Moves {
+            steps: vec![Motion::Turn {
+                point: [0.0; 3],
+                axis: [0.0, 0.0, 1.0],
+                angle: core::f64::consts::FRAC_PI_2,
+            }],
+        };
+        let plane = Plane {
+            origin: [0.0; 3],
+            x: [1.0, 0.0, 0.0],
+            y: [0.0, 1.0, 0.0],
+        };
+        let square = [[4.0, -1.0], [6.0, -1.0], [6.0, 1.0], [4.0, 1.0]];
+        (moves, plane, square)
+    }
+
+    /// A plane whose axes are not unit (skewing `flat` and `lift`), or nearly parallel (its
+    /// normal near zero, so any motion would pass as keeping it), is refused, not built from.
+    #[test]
+    fn a_plane_not_unit_or_square_is_refused() {
+        let (moves, plane, square) = square_turned();
+        let long = Plane {
+            x: [2.0, 0.0, 0.0],
+            ..plane
+        };
+        assert_eq!(
+            region_loops(&moves, long, &square, 1e-7).err(),
+            Some(Refusal::Section)
+        );
+        let degenerate = Plane {
+            y: [1.0, 1e-9, 0.0],
+            ..plane
+        };
+        assert_eq!(
+            region_loops(&moves, degenerate, &square, 1e-7).err(),
+            Some(Refusal::Section)
+        );
+        let lost = Plane {
+            origin: [f64::NAN, 0.0, 0.0],
+            ..plane
+        };
+        assert_eq!(
+            region_loops(&moves, lost, &square, 1e-7).err(),
+            Some(Refusal::Section)
+        );
+        // a slide out of a degenerate plane's (near-zero) normal is refused for the plane, not
+        // taken as keeping it
+        let slide = Moves {
+            steps: vec![Motion::Slide {
+                by: [0.0, 0.0, 1.0],
+            }],
+        };
+        assert_eq!(
+            region_loops(&slide, degenerate, &square, 1e-7).err(),
+            Some(Refusal::Section)
+        );
+    }
+
+    /// A tolerance that is not finite and positive (a NaN would pass every fitted piece
+    /// unchecked), or a corner that is not finite, is refused.
+    #[test]
+    fn a_tolerance_or_corner_not_finite_is_refused() {
+        let (moves, plane, square) = square_turned();
+        for tolerance in [f64::NAN, f64::INFINITY, 0.0, -1e-7] {
+            assert_eq!(
+                region_loops(&moves, plane, &square, tolerance).err(),
+                Some(Refusal::Section),
+                "{tolerance}"
+            );
+        }
+        let mut corners = square;
+        corners[2] = [f64::NAN, 1.0];
+        assert_eq!(
+            region_loops(&moves, plane, &corners, 1e-7).err(),
+            Some(Refusal::Section)
+        );
+        corners[2] = [6.0, f64::INFINITY];
+        assert_eq!(
+            region_loops(&moves, plane, &corners, 1e-7).err(),
+            Some(Refusal::Section)
+        );
+    }
+
+    fn polygon(points: &[P2]) -> Vec<Seg> {
+        (0..points.len())
+            .map(|k| Seg::Line(points[k], points[(k + 1) % points.len()]))
+            .collect()
+    }
+
+    /// A hole lies in its outer loop; a hole that lies in no outer loop is refused, never
+    /// dropped.
+    #[test]
+    fn a_hole_in_no_outer_loop_is_refused() {
+        let outer = polygon(&[[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0]]);
+        let hole = polygon(&[[1.0, 1.0], [1.0, 3.0], [3.0, 3.0], [3.0, 1.0]]);
+        let away = polygon(&[[6.0, 1.0], [6.0, 3.0], [8.0, 3.0], [8.0, 1.0]]);
+        assert_eq!(
+            regions_of(&[outer.clone(), hole.clone()]),
+            Ok(vec![(0, vec![1])])
+        );
+        assert_eq!(
+            regions_of(&[outer, hole, away.clone()]),
+            Err(Refusal::Region)
+        );
+        assert_eq!(regions_of(&[away]), Err(Refusal::Region));
+    }
+
+    /// A motion that turns further than the most intervals can follow (each at most π/12) is
+    /// refused, not cut into too few for its edges' sweeps to stay one-to-one.
+    #[test]
+    fn a_motion_turning_past_the_most_intervals_is_refused() {
+        let (_, plane, square) = square_turned();
+        let spun = Moves {
+            steps: vec![Motion::Turn {
+                point: [0.0; 3],
+                axis: [0.0, 0.0, 1.0],
+                // 4097 intervals' worth
+                angle: 4097.0 * core::f64::consts::PI / 12.0,
+            }],
+        };
+        assert_eq!(
+            region_loops(&spun, plane, &square, 1e-7).err(),
+            Some(Refusal::Motion)
+        );
     }
 }
