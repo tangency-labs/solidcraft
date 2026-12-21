@@ -187,23 +187,27 @@ pub(crate) fn extend_distances_at_corners(sheet: &Body, points: &[[f64; 3]], tol
 }
 
 /// solidcore-ops' refusal of a corner Extend as this crate words it: a sheet it cannot extend so
-/// is [`Error::Unported`] with ops' reason, kept for the application to show; a distance it
-/// cannot meet exactly is [`Error::NotExact`]; the rest as solidcore-ops' calls are worded
-/// ([`refused`]).
+/// is [`Error::Unported`] with ops' reason, kept for the application to show; a distance too far
+/// for a face's surface is [`Error::ExtendTooFar`] with the kernel's reason (a shorter one may
+/// meet); a distance it cannot meet exactly is [`Error::NotExact`]; the rest as solidcore-ops'
+/// calls are worded ([`refused`]).
 fn corner_error(call: &'static str, e: solidcore_ops::Error, detail: Option<String>) -> Error {
     use solidcore_ops::Error as Ops;
     match e {
         Ops::Argument => Error::Argument,
         Ops::Unsupported(why) => Error::Unported(why),
-        Ops::NotExact | Ops::TooFar { .. } | Ops::NoEffect => Error::NotExact,
+        Ops::TooFar { largest, why } => Error::ExtendTooFar { largest, why },
+        Ops::NotExact | Ops::NoEffect => Error::NotExact,
         e => refused(call, e, detail),
     }
 }
 
 /// solidcore-ops' refusal of an Extend as the capi words it: a sheet it cannot extend is
 /// [`Error::Unported`] with ops' reason (a trimmed edge whose trim cannot grow, a sheet no route
-/// takes), kept for the application to show; a distance it cannot meet exactly is
-/// [`Error::NotExact`]; one too short to move the edge (within the body's tolerance, or below
+/// takes), kept for the application to show; a distance too far for the surface is
+/// [`Error::ExtendTooFar`] with the kernel's reason and the longest that works, when it names
+/// one (a shorter one may build); a distance it cannot meet exactly is [`Error::NotExact`]; one
+/// too short to move the edge (within the body's tolerance, or below
 /// the side's resolution) is [`Error::NoEffect`]; the rest as solidcore-ops' calls are worded
 /// ([`refused`]).
 fn extend_error(call: &'static str, e: solidcore_ops::Error, detail: Option<String>) -> Error {
@@ -212,7 +216,8 @@ fn extend_error(call: &'static str, e: solidcore_ops::Error, detail: Option<Stri
         Ops::Argument => Error::Argument,
         Ops::Unsupported(why) => Error::Unported(why),
         Ops::NoEffect => Error::NoEffect,
-        Ops::NotExact | Ops::TooFar { .. } => Error::NotExact,
+        Ops::TooFar { largest, why } => Error::ExtendTooFar { largest, why },
+        Ops::NotExact => Error::NotExact,
         e => refused(call, e, detail),
     }
 }

@@ -171,7 +171,7 @@ fn a_convex_fillet_over_a_t_joints_groove_adds_its_crest() {
     let (c, h) = (128.0_f64.sqrt(), 1.0);
     let r = (c * c / 4.0 + h * h) / (2.0 * h);
     let crest = r * r * (1.0 - h / r).det_acos() - (r - h) * (h * (2.0 * r - h)).sqrt();
-    let convex = FillOptions { face: Contour::Convex { height: h }, ..flat() };
+    let convex = FillOptions { run_out: None, face: Contour::Convex { height: h }, ..flat() };
     for picks in [[&s, &t], [&t, &s]] {
         let volume = groove_fillet_weld(picks, &convex, legs(8.0, 8.0)).unwrap().body.volume_at(1e-9).unwrap();
         let want = 120.0 * (50.0 + crest);
@@ -190,7 +190,7 @@ fn a_fillet_leg_off_its_face_or_a_fillet_off_a_t_joint_is_refused() {
     assert_eq!(off([&t, &s], 4.0, 50.0), GrooveRefusal::LegPastFace { part: JointPart::Left });
     assert_eq!(off([&s, &t], 70.0, 4.0), GrooveRefusal::LegPastFace { part: JointPart::Left });
     // a depth, a leg of no length, and a butt joint
-    let deep = FillOptions { depth: Some(2.0), ..flat() };
+    let deep = FillOptions { run_out: None, depth: Some(2.0), ..flat() };
     assert!(matches!(groove_fillet_weld([&s, &t], &deep, legs(4.0, 4.0)), Err(GrooveRefusal::Invalid(_))));
     assert!(matches!(off([&s, &t], 0.0, 4.0), GrooveRefusal::Invalid(_)));
     let (parts, faces) = y_groove();
@@ -320,5 +320,51 @@ fn a_stem_bevel_drifting_past_the_tolerance_is_refused_with_or_without_a_fillet(
         assert!(matches!(got, GrooveRefusal::GrooveFaceNotStraight { face, .. } if face == bevel[0]), "{got:?}");
         let got = groove_fillet_weld(picks, &flat(), legs(8.0, 8.0)).unwrap_err();
         assert!(matches!(got, GrooveRefusal::GrooveFaceNotStraight { face, .. } if face == bevel[0]), "{got:?}");
+    }
+}
+
+/// Guide BT10: a fillet a 5 on both sides of a stem K-bevelled under it (12 thick, root face 2
+/// from x 5 to 7, bevels up to y 6), picked on the stem's +x face above the groove and on the
+/// base behind the stem, as its own weld: one bead on each groove weld's flush face (legs 7.07
+/// from x 12 and from x 0), not both down in one bevel's root.
+#[test]
+fn a_fillet_on_both_sides_of_a_k_bevelled_t_sits_on_each_groove() {
+    use crate::weld::{WeldPick, WeldSettings};
+    let base = plate(&[(-40.0, -12.0), (52.0, -12.0), (52.0, 0.0), (-40.0, 0.0)]);
+    let stem = plate(&[(5.0, 0.0), (7.0, 0.0), (12.0, 6.0), (12.0, 60.0), (0.0, 60.0), (0.0, 6.0)]);
+    let pick = |body: &str, index: usize, p: [f64; 3]| WeldPick {
+        point: None,
+        edge: None,
+        face: Some(p),
+        body: Some(body.into()),
+        index: Some(index),
+        name: None,
+        from_edges: None,
+        source: None,
+    };
+    let (side, behind) = ([12.0, 30.0, 60.0], [-20.0, 0.0, 60.0]);
+    let line = vec![pick("stem", facing(&stem, RIGHT)[0], side), pick("base", facing(&base, UP)[0], behind)];
+    let s = WeldSettings {
+        weld_type: "fillet".into(),
+        size: [("a".to_owned(), 5.0)].into_iter().collect(),
+        picks: [("line".to_owned(), line)].into_iter().collect(),
+        face: "flat".into(),
+        both_sides: true,
+        ..WeldSettings::default()
+    };
+    let got = crate::weld_build::build_weld(&s, &[("stem", &stem), ("base", &base)]).unwrap_or_else(|e| panic!("{e}"));
+    let leg = 5.0 * std::f64::consts::SQRT_2;
+    let boxes: Vec<([f64; 3], [f64; 3])> = got.bodies.iter().map(bounds).collect();
+    for (lo, hi) in &boxes {
+        assert!(lo[1].abs() < 1e-6 && (hi[1] - leg).abs() < 1e-6 && lo[2].abs() < 1e-6 && (hi[2] - 120.0).abs() < 1e-6, "{lo:?} {hi:?}");
+    }
+    let mut xs: Vec<(f64, f64)> = boxes.iter().map(|(lo, hi)| (lo[0], hi[0])).collect();
+    xs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let [far, near] = xs[..] else { panic!("{} bodies: {xs:?}", xs.len()) };
+    assert!((far.0 + leg).abs() < 1e-6 && far.1.abs() < 1e-6, "behind: {far:?}");
+    assert!((near.0 - 12.0).abs() < 1e-6 && (near.1 - 12.0 - leg).abs() < 1e-6, "in front: {near:?}");
+    for bead in &got.bodies {
+        let v = bead.volume_at(1e-9).unwrap();
+        assert!((v - leg * leg / 2.0 * 120.0).abs() <= 1e-6 * v, "{v}");
     }
 }
