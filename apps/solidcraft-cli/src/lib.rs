@@ -3183,7 +3183,7 @@ mod tests {
     #[test]
     fn mcp_connect_refuses_another_machine_before_connecting() {
         for addr in ["example.com:7878", "192.168.1.10:7878", "[2001:db8::1]:7878", "0.0.0.0:7878"] {
-            let err = cmd_mcp(&strs(&["--connect", addr])).unwrap_err();
+            let err = crate::cmd_mcp(&strs(&["--connect", addr])).unwrap_err();
             assert!(err.contains("only connects to this machine") && err.contains(addr), "{addr}: {err}");
         }
     }
