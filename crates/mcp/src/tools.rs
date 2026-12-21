@@ -2277,7 +2277,7 @@ fn assistant(b: &mut dyn Backend, tool: &str, a: &Map<String, Value>) -> Result<
 /// The command catalog filtered by a case-insensitive substring of id, label, panel or tab
 /// (`list_commands`; not the parameter docs, which name other commands, #269).
 /// The keys of a `list_commands` entry, which `fields` may keep.
-const COMMAND_FIELDS: &[&str] = &["id", "label", "tab", "panel", "icon", "shortcut", "params", "enabled", "disabled_reason", "planned"];
+const COMMAND_FIELDS: &[&str] = &["id", "label", "tab", "panel", "ribbon", "icon", "shortcut", "params", "enabled", "disabled_reason", "planned"];
 
 /// How `list_commands` narrows the catalog (#11726): which commands, which keys of each, and
 /// which page. An unfiltered call with neither `compact` nor `fields` defaults to id-only entries;
