@@ -270,7 +270,8 @@ pub struct ExtrudeParams {
     /// Upstream features whose live created bodies take part in a join, cut or intersect.
     #[serde(default)]
     pub target_features: Option<super::types::FeatureRefList>,
-    /// What a join makes of pieces that share no face. Default: separate.
+    /// For new profile bodies, one_body unites all profiles under body_name; separate
+    /// keeps one body per profile. For joins, controls pieces that share no face. Default: separate.
     #[serde(default)]
     pub touching: Option<TouchingParam>,
     /// A cut only: each body the cut takes material from also gives a new body of that
@@ -415,7 +416,8 @@ pub struct RevolveParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub all_bodies_touched: Option<bool>,
-    /// What a join makes of pieces that share no face. Default: separate.
+    /// For new profile bodies, one_body unites all profiles under body_name; separate
+    /// keeps one body per profile. For joins, controls pieces that share no face. Default: separate.
     #[serde(default)]
     pub touching: Option<TouchingParam>,
     /// A cut only: each body the cut takes material from also gives a new body of that
@@ -649,13 +651,15 @@ pub struct TorusParams {
     pub common: FeatureCommon,
 }
 
-/// Add a cone or truncated cone: the base circle and, `height` along `axis`, the top circle (a
-/// point when its radius is 1e-6 mm or less). Its radii, height and base are within 1e7 mm.
+/// Add a cone or truncated cone: the base circle and, `height` along `axis`, the top circle
+/// (either is a point when its radius is 1e-6 mm or less, not both). Its radii, height and base
+/// are within 1e7 mm.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ConeParams {
-    /// The base circle's radius, above 1e-6 mm. Give it or `diameter`; when both are given,
-    /// `radius` is used.
+    /// The base circle's radius, 0 or more; up to 1e-6 mm makes a cone pointed at its base (the
+    /// top radius is then above 1e-6 mm). Give it or `diameter`; when both are given, `radius`
+    /// is used.
     #[serde(default)]
     pub radius: Option<LengthExpr>,
     /// The base circle's diameter, instead of `radius`.
@@ -849,7 +853,8 @@ pub struct SweepParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub all_bodies_touched: Option<bool>,
-    /// What a join makes of pieces that share no face. Default: separate.
+    /// For new profile bodies, one_body unites all profiles under body_name; separate
+    /// keeps one body per profile. For joins, controls pieces that share no face. Default: separate.
     #[serde(default)]
     pub touching: Option<TouchingParam>,
     /// A cut only: each body the cut takes material from also gives a new body of that

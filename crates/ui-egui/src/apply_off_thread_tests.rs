@@ -1401,14 +1401,15 @@ fn a_timed_batch_of_readings_is_answered_beside_the_window() {
 /// window too, as there.
 #[test]
 fn a_timed_batch_of_readings_sent_to_a_tab_behind_is_answered_beside_the_window() {
+    let (mut h, tx, document) = mechanism_behind(true);
+    let base = h.app.docs.slot(0).unwrap().session.doc.clone();
+    let arm = base.assembly.joints[0].id;
     let request = |document: &str| {
-        let slide = json!({"occurrence": "Arm:1", "direction": [0, 1, 0], "from": 0, "to": 20, "step": 10});
-        let mut request = timed_readings(slide, "timings");
+        let sweep = json!({"occurrence": "Arm:1", "joint": arm, "from": 0, "to": 90, "step": 30});
+        let mut request = timed_readings(sweep, "timings");
         request["document"] = json!(document);
         request
     };
-    let (mut h, tx, document) = mechanism_behind(true);
-    let base = h.app.docs.slot(0).unwrap().session.doc.clone();
     let (req, reply) = crate::control::ControlRequest::new("engine.batch", request(&document));
     tx.send(req).unwrap();
     h.app.drain_control(&h.ctx);

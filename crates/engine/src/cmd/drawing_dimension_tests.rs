@@ -209,6 +209,7 @@ fn placing_leaves_the_callers_dimensions_as_they_were() {
         first_end: None,
         second_end: None,
         tolerance: None,
+        role: None,
         choose_diameter: false,
         fit_sheet: false,
     };
@@ -6104,6 +6105,39 @@ fn a_domes_tip_on_its_axis_is_a_corner() {
     assert_eq!(read["record"]["kind"], added["record"]["kind"]);
 }
 
+/// A dimension added as a reference reads in parentheses and one made basic reads plain (its box
+/// is drawn on the paper); an edit changes the role and names it, undo puts it back, a reopened
+/// design keeps it, and a tolerance on a reference or basic dimension is refused.
+#[test]
+fn a_dimension_role_adds_edits_undoes_reopens_and_refuses_a_tolerance() {
+    let (mut s, view) = front_view();
+    let drawing = s.drawing("test").unwrap().id;
+    let view_id = ids::encode(view);
+    let edge = json!({"length": {"edge": [40, 0, 30]}});
+    let reference = run(&mut s, ADD, json!({"view": view_id, "kind": edge, "decimals": 0, "role": "auxiliary"}));
+    reads(&reference, 80.0, "(80)");
+    assert_eq!(reference["record"]["role"], json!("auxiliary"));
+    let id = reference["dimension"].clone();
+
+    assert_eq!(edit(&mut s, &id, json!({"role": "exact"}))["changed"], json!(["role"]));
+    reads(&run(&mut s, INSPECT, json!({"dimension": id})), 80.0, "80");
+    assert_eq!(edit(&mut s, &id, json!({"role": "exact"}))["changed"], json!([]), "the same role changes nothing");
+    run(&mut s, "edit.undo", json!({}));
+    reads(&run(&mut s, INSPECT, json!({"dimension": id})), 80.0, "(80)");
+    run(&mut s, "edit.redo", json!({}));
+
+    let tolerance = s.execute(EDIT, &json!({"dimension": id, "set": {"tolerance": {"plus": 0.1, "minus": 0.1}}}));
+    assert!(tolerance.is_err_and(|e| e.to_string().contains("takes no tolerance")), "a basic dimension takes no tolerance");
+    let both = json!({"view": view_id, "kind": edge, "role": "auxiliary", "tolerance": {"plus": 0.1, "minus": 0.1}});
+    assert!(refused(&mut s, both).contains("takes no tolerance"));
+
+    let mut opened = reopened(&mut s, drawing, "dimension-role.solidcraft");
+    let read = run(&mut opened, INSPECT, json!({"dimension": id}));
+    assert_eq!(read["record"]["role"], json!("exact"), "{read}");
+    assert_eq!(edit(&mut opened, &id, json!({"role": "normal"}))["changed"], json!(["role"]));
+    assert_eq!(run(&mut opened, INSPECT, json!({"dimension": id}))["record"].get("role"), None, "normal is not saved");
+}
+
 /// The flat pattern view's plate ([`crate::drawing_scene::tests::plate`]) with a Ø10 cut-out
 /// through its base at (30, 35), and a flat pattern view of it at `scale`, turned `turn` degrees: the
 /// session, the view's id and the flange's feature id.
@@ -6461,7 +6495,7 @@ fn edge_on_circle_linear_dimension_extension_lines_start_outside_rim() {
 
     for ((id, r), sign) in dim_ids.into_iter().zip(&resolved).zip([1.0, -1.0]) {
         let dim = drawing.dimensions.iter().find(|d| d.id == id).unwrap();
-        assert!(r.reach[0].is_some() && r.reach[1].is_some(), "both edge-on rims supply reach: {:?}", r.reach);
+        assert!(!r.reach[0].is_empty() && !r.reach[1].is_empty(), "both edge-on rims supply reach: {:?}", r.reach);
         let paper = paper_group(
             dim,
             r,
@@ -6483,6 +6517,119 @@ fn edge_on_circle_linear_dimension_extension_lines_start_outside_rim() {
         assert!((exts[0][0].y - (centre.y + sign * 11.0)).abs() < 1e-6, "left ext start {:?}", exts[0][0]);
         assert!((exts[1][0].y - (centre.y + sign * 7.0)).abs() < 1e-6, "step ext start {:?}", exts[1][0]);
     }
+}
+
+/// A linear dimension between two face-on holes with centre marks starts each extension line
+/// 1.0 mm past the end of that hole's centre mark (radius + overshoot + gap) rather than from the
+/// centre of the hole.
+#[test]
+fn hole_centre_mark_linear_dimension_extension_lines_start_past_mark_end() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 6, "corner": [-50, -30, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [-20, 0, 6], "direction": [0, 0, -1], "diameter": 8, "targets": ["Plate"]}));
+    run(&mut s, "solid.hole", json!({"position": [20, 0, 6], "direction": [0, 0, -1], "diameter": 12, "targets": ["Plate"]}));
+    run(&mut s, "drawing.create", json!({}));
+    let view = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1", "position_mm": [200, 150]}));
+    let (rim_a, rim_b) = {
+        let state = s.model.state();
+        let mesh = state.body("Plate").unwrap().mesh();
+        let at_xy = |cx: f64, r: f64| {
+            mesh.edges
+                .iter()
+                .position(|l| !l.is_empty() && l.iter().all(|p| (p.z - 6.0).abs() < 1e-4 && (cad_geom::det::hypot(p.x - cx, p.y) - r).abs() < 1e-3))
+                .unwrap()
+        };
+        (at_xy(-20.0, 4.0), at_xy(20.0, 6.0))
+    };
+    run(&mut s, "drawing.center_mark.add", json!({"view": view["view"], "edge": {"body": "Plate", "index": rim_a}, "overshoot_mm": 2.0}));
+    run(&mut s, "drawing.center_mark.add", json!({"view": view["view"], "edge": {"body": "Plate", "index": rim_b}, "overshoot_mm": 2.0}));
+    let kind = json!({
+        "linear": {
+            "a": {"centre": {"body": "Plate", "index": rim_a}},
+            "b": {"centre": {"body": "Plate", "index": rim_b}},
+            "direction": "horizontal"
+        }
+    });
+    let added = run(&mut s, ADD, json!({"view": view["view"], "kind": kind, "line_through_mm": [200, 195]}));
+    reads(&added, 40.0, "40.00");
+
+    // Inspect lays out the dimension via `alone_on_sheet` (with `view_shape_now` centre strokes).
+    let inspected = run(&mut s, INSPECT, json!({"dimension": added["dimension"]}));
+    let exts: Vec<[f64; 2]> = inspected["layout"]["extension_lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| {
+            let p = l[0].as_array().unwrap();
+            [p[0].as_f64().unwrap(), p[1].as_f64().unwrap()]
+        })
+        .collect();
+    assert_eq!(exts.len(), 2, "two extension lines: {inspected}");
+    // Left hole: R4 + 2 mm overshoot + 1 mm gap = 7 mm above view centre (150 -> 157).
+    // Right hole: R6 + 2 mm overshoot + 1 mm gap = 9 mm above view centre (150 -> 159).
+    assert!((exts[0][1] - 157.0).abs() < 1e-4, "left hole ext start {:?}", exts[0]);
+    assert!((exts[1][1] - 159.0).abs() < 1e-4, "right hole ext start {:?}", exts[1]);
+}
+
+/// A linear dimension between a hole centre and a parallel straight edge (or between two parallel
+/// straight edges) anchored at the edge's far corner starts its extension line 1.0 mm past the
+/// nearest end of that edge instead of running back over the edge.
+#[test]
+fn linear_dimension_between_hole_and_edge_picks_nearest_edge_end() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 120, "width": 20, "height": 6, "corner": [-60, -10, 0], "body_name": "Bar"}));
+    run(&mut s, "solid.hole", json!({"position": [45, 0, 6], "direction": [0, 0, -1], "diameter": 8, "targets": ["Bar"]}));
+    run(&mut s, "drawing.create", json!({}));
+    let view = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1", "position_mm": [200, 150]}));
+    let hole_rim = {
+        let state = s.model.state();
+        let mesh = state.body("Bar").unwrap().mesh();
+        mesh.edges
+            .iter()
+            .position(|l| !l.is_empty() && l.iter().all(|p| (p.z - 6.0).abs() < 1e-4 && (cad_geom::det::hypot(p.x - 45.0, p.y) - 4.0).abs() < 1e-3))
+            .unwrap()
+    };
+    run(&mut s, "drawing.center_mark.add", json!({"view": view["view"], "edge": {"body": "Bar", "index": hole_rim}, "overshoot_mm": 2.0}));
+
+    // Anchor the top edge via its FAR (left) corner [-60, 10, 6], as Picked::end does when the
+    // edge's first vertex is on the left, while placing the vertical dimension on the RIGHT side
+    // at x = 270 (10 mm right of the bar's right end at x = 260).
+    let kind = json!({
+        "linear": {
+            "a": {"centre": {"body": "Bar", "index": hole_rim}},
+            "b": [-60, 10, 6],
+            "direction": "vertical"
+        }
+    });
+    let on_right = run(&mut s, ADD, json!({"view": view["view"], "kind": kind, "line_through_mm": [270, 155]}));
+    reads(&on_right, 10.0, "10.00");
+    let inspected_right = run(&mut s, INSPECT, json!({"dimension": on_right["dimension"]}));
+    let exts_right: Vec<[f64; 2]> = inspected_right["layout"]["extension_lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| [l[0][0].as_f64().unwrap(), l[0][1].as_f64().unwrap()])
+        .collect();
+    assert_eq!(exts_right.len(), 2);
+    // Hole centre mark ends at 200 + 45 + 4 + 2 = 251 -> extension starts at 252.0.
+    // Top edge right end is at 200 + 60 = 260 -> extension starts at 261.0 (not 141.0!).
+    assert!((exts_right[0][0] - 252.0).abs() < 1e-4, "hole ext on right {:?}", exts_right[0]);
+    assert!((exts_right[1][0] - 261.0).abs() < 1e-4, "top edge ext on right {:?}", exts_right[1]);
+
+    // Placed on the LEFT side at x = 130 (10 mm left of the bar's left end at x = 140), the top
+    // edge's extension starts at 139.0 (1 mm left of its left end).
+    let on_left = run(&mut s, ADD, json!({"view": view["view"], "kind": kind, "line_through_mm": [130, 155]}));
+    reads(&on_left, 10.0, "10.00");
+    let inspected_left = run(&mut s, INSPECT, json!({"dimension": on_left["dimension"]}));
+    let exts_left: Vec<[f64; 2]> = inspected_left["layout"]["extension_lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| [l[0][0].as_f64().unwrap(), l[0][1].as_f64().unwrap()])
+        .collect();
+    assert_eq!(exts_left.len(), 2);
+    assert!((exts_left[0][0] - 238.0).abs() < 1e-4, "hole ext on left {:?}", exts_left[0]);
+    assert!((exts_left[1][0] - 139.0).abs() < 1e-4, "top edge ext on left {:?}", exts_left[1]);
 }
 
 /// The inclined hole of #33251: a shaft Ø40 x 60 along Z from the origin, called Shaft, and a hole
