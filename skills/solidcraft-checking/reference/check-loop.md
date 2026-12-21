@@ -56,7 +56,7 @@ Before the first build call, write a table: what must be true, the command that 
 - `assembly.stability {"contacts":[{"point":[x,y,z]}, ...], "study":..., "payload":{"mass_kg":..., "point":[x,y,z]}}`: `stable`, `margin_mm` (negative outside the support polygon) and, with a study, the margin at every sample.
 
 **Manufacturability**
-- `inspect.machinability {"bodies":[...], "machine":"3plus2", "min_internal_radius_mm":3, "tool_diameters_mm":[6,10]}`: `summary.errors`, `summary.machinable_in_setups`, and each `issues` entry with its `location`.
+- `inspect.machinability {"bodies":[...], "machine":"3plus2", "min_internal_radius_mm":3, "tool_diameters_mm":[6,10]}`: `summary.errors`, `summary.machinable_in_setups`, and each `issues` entry with its `location`. Only planes and cylinders are judged for undercuts: read `unjudged_faces` (cone, sphere, torus and spline faces) and `warnings` before trusting `machinable_in_setups`.
 - `inspect.thickness {"min":"2 mm"}`: `thinnest` (`body`, `thickness`, `point`) of all the bodies measured; `left_out` and `measuring` name bodies it has no number for yet.
 - `inspect.minimum_radius {"faces":[[x,y,z]]}`: `min_radius` and `at`; with no picks, every face of every shown body; a pick finds only shown bodies.
 - `inspect.overhang.report {"angle":45}` for 3D printing; `body.print_faces` before an STL or 3MF export.

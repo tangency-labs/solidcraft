@@ -20,13 +20,19 @@ solidcraft-math = { workspace = true }
 cad-values = { workspace = true }
 serde = { workspace = true }
 solidcraft-geom = { workspace = true }
+solidcraft-profile = { workspace = true }
 # weld_stake: a stake path's crossings, as sheet metal routes them
 solidcraft-feature-sheet-metal = { workspace = true }
 # weld: the execution class reads a saved string or number
 serde_json = { workspace = true }
+# the curved-face bead builder (fillets on planes and cylinders), and the clock its timings read
+solidcraft-weld-curved = { workspace = true }
+web-time = { workspace = true }
 
 [features]
 default = ["solidcore"]
 # solidcore, the kernel we ship (crates/kernel's `solidcore`); off in the kernel stub build
 # (`cargo xtask kernel-stub`, docs/design/kernel-layer.md §3).
-solidcore = ["solidcraft-kernel/solidcore"]
+solidcore = ["solidcraft-kernel/solidcore", "solidcraft-weld-curved/solidcore"]
+# the hand-run timing probe in weld_build_tests.rs (`weld_timing_probe`), as crates/doc's
+weld-timing = ["solidcraft-profile/enabled", "solidcraft-kernel/solidcore-profile"]
