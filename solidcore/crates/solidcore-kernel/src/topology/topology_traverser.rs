@@ -540,11 +540,17 @@ pub fn faceuse_shell_replacement(
 /// when its walk has nothing else, so a face with many loops is crossed only as far as
 /// needed.
 ///
-/// A link the walk from an asked vertex cannot read stops that walk only (the walk from
-/// `start` reaches whatever it held, or reports the broken link as before).
+/// It answers only when it can read every link it meets. At the first it cannot, it returns
+/// false before it marks anything or takes anything out of `asked`, and the caller walks from
+/// `start` alone, as before: that walk reports the broken link, or answers without reaching
+/// it. A walk from an asked vertex stopped there would still hold what it had reached, and
+/// `start`'s walk, meeting that, would only join it and not walk past it, so an asked vertex
+/// joined to `start` only that way would be left out and the face delete would split the
+/// shell where the walk from `start` reports the broken link. Pinned by
+/// `a_broken_link_beside_an_asked_vertex_leaves_the_answer_to_the_walk_from_the_start`.
 ///
-/// # Errors
-/// Those of [`shell_connectivity`], on the walk from `start`.
+/// An asked vertex the body does not hold gets no walk: no link leads to it, so it stays
+/// asked, as the walk from `start` leaves it.
 fn shell_meeting_walk(
     k: &Kernel,
     b: &Brep,
@@ -553,21 +559,21 @@ fn shell_meeting_walk(
     shell: ShellId,
     mark: MarkType,
     asked: &mut BTreeSet<VertexId>,
-) -> Result<()> {
+) -> bool {
     let mut meet = Meeting::default();
     meet.add_walk();
     meet.reach_vertexuse(0, start);
     // the start's own use first, so a start asked about is answered by its first face
-    meet.step(k, b, shell, 0)?;
+    if meet.step(k, b, shell, 0).is_err() {
+        return false;
+    }
     for &v in asked.iter() {
-        if meet.vertices.contains_key(&v) {
+        if meet.vertices.contains_key(&v) || b.vertex(v).is_err() {
             continue;
         }
         let w = meet.add_walk();
         if meet.reach_vertex(b, shell, w, v).is_err() {
-            if let Some(walk) = meet.walks.get_mut(w) {
-                walk.stop();
-            }
+            return false;
         }
     }
     meet.count_asked(asked);
@@ -575,13 +581,8 @@ fn shell_meeting_walk(
     let mut turns: VecDeque<usize> = (0..meet.walks.len()).collect();
     while !meet.all_joined(asked.len()) {
         let Some(w) = turns.pop_front() else { break };
-        if let Err(e) = meet.step(k, b, shell, w) {
-            if w == 0 {
-                return Err(e);
-            }
-            if let Some(walk) = meet.walks.get_mut(w) {
-                walk.stop();
-            }
+        if meet.step(k, b, shell, w).is_err() {
+            return false;
         }
         if meet.walks.get(w).is_some_and(|x| !x.done()) {
             turns.push_back(w);
@@ -607,7 +608,7 @@ fn shell_meeting_walk(
             marks.mark(k, Entity::Face(f), mark);
         }
     }
-    Ok(())
+    true
 }
 
 /// One walk of [`shell_meeting_walk`]: the vertex uses it has to take, then the loop uses
@@ -621,11 +622,6 @@ struct Walk {
 impl Walk {
     fn done(&self) -> bool {
         self.vertexuses.is_empty() && self.loops.is_empty()
-    }
-
-    fn stop(&mut self) {
-        self.vertexuses.clear();
-        self.loops.clear();
     }
 }
 
@@ -786,7 +782,17 @@ impl Meeting {
 }
 
 /// `sm_ShellConnectivity`: marks, depth first, every vertex use, vertex, face use and
-/// face that `shell` joins to `start`.
+/// face that `shell` joins to `start`. Not upstream: each vertex of `asked` is taken
+/// out as it is marked, and the walk ends when that takes out the last of them. With
+/// none asked it covers everything joined to `start`.
+///
+/// Not upstream: with vertices asked, the walk goes breadth first, so the vertices near
+/// `start` are marked before the far side of the shell. Which of `asked` the walk
+/// reaches does not depend on the order, and nothing else is read from such a walk, but
+/// depth first it often crossed most of a large shell to reach a vertex one face away:
+/// deleting the faces inside a union of a body of 10,000 faces walked it again for each
+/// face. With none asked the order is upstream's, which the lists of edge and face
+/// uses it fills keep.
 fn shell_connectivity(
     k: &Kernel,
     b: &Brep,
@@ -796,10 +802,16 @@ fn shell_connectivity(
     mark: MarkType,
     edgeuses: &mut Option<&mut Vec<EdgeuseId>>,
     faceuses: &mut Option<&mut Vec<FaceuseId>>,
+    asked: &mut BTreeSet<VertexId>,
 ) -> Result<()> {
     marks.mark(k, Entity::Vertexuse(start), mark);
-    let mut stack = vec![start];
-    while let Some(vu) = stack.pop() {
+    let breadth_first = !asked.is_empty();
+    let mut stack = VecDeque::from([start]);
+    while let Some(vu) = if breadth_first {
+        stack.pop_front()
+    } else {
+        stack.pop_back()
+    } {
         let mut propagate = Vec::new();
         let fu = if vertexuse::is_edge_vertexuse(b, vu)? {
             let e = link(vertexuse::edgeuse(b, vu)?, NO_EDGEUSE)?;
@@ -811,7 +823,7 @@ fn shell_connectivity(
                 let mate_vu = link(b.edgeuse(mate)?.vertexuse, NO_START)?;
                 if !marks.is_marked(k, Entity::Vertexuse(mate_vu), mark) {
                     marks.mark(k, Entity::Vertexuse(mate_vu), mark);
-                    stack.push(mate_vu);
+                    stack.push_back(mate_vu);
                 }
             }
             if eu::is_loop_edgeuse(b, e)? {
@@ -841,12 +853,15 @@ fn shell_connectivity(
         let v = link(b.vertexuse(vu)?.vertex, NO_VERTEX)?;
         if !marks.is_marked(k, Entity::Vertex(v), mark) {
             marks.mark(k, Entity::Vertex(v), mark);
+            if asked.remove(&v) && asked.is_empty() {
+                return Ok(());
+            }
             for next in vertex::vertexuses(b, v)? {
                 if !marks.is_marked(k, Entity::Vertexuse(next), mark)
                     && vertexuse::shell(b, next)? == Some(shell)
                 {
                     marks.mark(k, Entity::Vertexuse(next), mark);
-                    stack.push(next);
+                    stack.push_back(next);
                 }
             }
         }
@@ -858,7 +873,7 @@ fn shell_connectivity(
                         && vertexuse::shell(b, next)? == Some(shell)
                     {
                         marks.mark(k, Entity::Vertexuse(next), mark);
-                        stack.push(next);
+                        stack.push_back(next);
                     }
                 }
             }
@@ -1104,7 +1119,11 @@ fn shell_walk(
     check_mark(lock.mark_type())?;
     for vu in vertex::vertexuses(b, start)? {
         if vertexuse::shell(b, vu)? == Some(shell) {
-            if asked.is_empty() {
+            // the meeting walk when it can read every link it meets; else, and with nothing
+            // asked, the walk from `start` alone, as before
+            if asked.is_empty()
+                || !shell_meeting_walk(k, b, marks, vu, shell, lock.mark_type(), asked)
+            {
                 shell_connectivity(
                     k,
                     b,
@@ -1114,9 +1133,8 @@ fn shell_walk(
                     lock.mark_type(),
                     &mut edgeuses,
                     &mut faceuses,
+                    asked,
                 )?;
-            } else {
-                shell_meeting_walk(k, b, marks, vu, shell, lock.mark_type(), asked)?;
             }
             break;
         }
@@ -1562,6 +1580,126 @@ mod tests {
         // a vertex the shell does not join is left, after the whole walk
         let stray = VertexId::from_index(u32::MAX);
         assert_eq!(walk(&[start, stray]), (6, 8, BTreeSet::from([stray])));
+    }
+
+    /// A wire chain `v0 - v1 - ...` in one shell, each edge with an edge use at each end; the
+    /// use at `unlinked`'s end of its edge to the next vertex is left off that edge's list, so
+    /// it has no mate: a link a walk cannot read.
+    fn chain_with_an_unlinked_use(len: u32, unlinked: usize) -> (Brep, ShellId, Vec<VertexId>) {
+        let mut b = Brep::new_with_infinite_region().unwrap();
+        let region = b.infinite_region();
+        let shell = b.add_shell().unwrap();
+        if let Some(r) = region {
+            b.shell_mut(shell).unwrap().region = Some(r);
+            b.region_mut(r).unwrap().shells.push(shell);
+        }
+        let v: Vec<VertexId> = (0..len)
+            .map(|i| b.add_vertex(Vec3::new(f64::from(i), 0.0, 0.0)).unwrap())
+            .collect();
+        for (i, pair) in v.windows(2).enumerate() {
+            let e = b.add_edge(pair[0], pair[1]).unwrap();
+            for (end, orientation) in [(pair[0], OrientType::Same), (pair[1], OrientType::Opposite)]
+            {
+                let eu = b
+                    .add_edgeuse_record(Edgeuse {
+                        edge: Some(e),
+                        owner: EdgeuseOwner::Shell(Some(shell)),
+                        orientation,
+                        ..Edgeuse::default()
+                    })
+                    .unwrap();
+                let vu = b
+                    .add_vertexuse_record(Vertexuse {
+                        vertex: Some(end),
+                        owner: VertexuseOwner::Edgeuse(Some(eu)),
+                        ..Vertexuse::default()
+                    })
+                    .unwrap();
+                b.edgeuse_mut(eu).unwrap().vertexuse = Some(vu);
+                b.vertex_mut(end).unwrap().vertexuses.push(vu);
+                if !(i == unlinked && end == pair[0]) {
+                    b.edge_mut(e).unwrap().edgeuses.push(eu);
+                }
+            }
+        }
+        (b, shell, v)
+    }
+
+    /// What a face delete reads from a shell walk: the asked vertices it marked and those it
+    /// left, or its error.
+    type WalkAnswer = std::result::Result<(Vec<VertexId>, BTreeSet<VertexId>), String>;
+
+    /// The answer of the walk a face delete runs (`shell_traversal_to_vertices`), then that of
+    /// the breadth-first walk from `start` alone (`shell_connectivity` with `asked`).
+    fn both_walk_answers(
+        k: &mut Kernel,
+        b: &Brep,
+        shell: ShellId,
+        start: VertexId,
+        asked: &[VertexId],
+        lock: &MarkLock,
+    ) -> [WalkAnswer; 2] {
+        let answer = |k: &Kernel, marks: &Marks, r: Result<()>, left| -> WalkAnswer {
+            r.map(|()| {
+                let marked = asked
+                    .iter()
+                    .copied()
+                    .filter(|&v| marks.is_marked(k, Entity::Vertex(v), lock.mark_type()))
+                    .collect();
+                (marked, left)
+            })
+            .map_err(|e| format!("{e:?}"))
+        };
+        let mut marks = Marks::default();
+        let mut left: BTreeSet<VertexId> = asked.iter().copied().collect();
+        let r = shell_traversal_to_vertices(k, b, &mut marks, start, shell, &mut left, lock);
+        let walk = answer(k, &marks, r, left);
+        let mut marks = Marks::default();
+        let mut left: BTreeSet<VertexId> = asked.iter().copied().collect();
+        lock.new_mark(std::slice::from_mut(&mut k.context)).unwrap();
+        let first_use = vertex::vertexuses(b, start).unwrap()[0];
+        let r = shell_connectivity(
+            k,
+            b,
+            &mut marks,
+            first_use,
+            shell,
+            lock.mark_type(),
+            &mut None,
+            &mut None,
+            &mut left,
+        );
+        [walk, answer(k, &marks, r, left)]
+    }
+
+    /// A walk from an asked vertex that meets a link it cannot read hands the question back to
+    /// the walk from the start (bherbruck on #32446). Stopped there, it would still hold what
+    /// it had reached; the start's walk would only join that and not walk past it, so an asked
+    /// vertex beyond it was left out, and a face delete split the shell where the walk from the
+    /// start reports the broken link. Asserts the answer (the asked vertices marked, those
+    /// left, or the error) equals the breadth-first walk's from the start: its error when it
+    /// reads the broken link, its answer when it ends before reaching it.
+    #[test]
+    fn a_broken_link_beside_an_asked_vertex_leaves_the_answer_to_the_walk_from_the_start() {
+        let mut k = Kernel::default();
+        let lock = MarkLock::new(
+            std::slice::from_mut(&mut k.context),
+            0,
+            crate::geom::context::ALL_MARKS,
+        )
+        .unwrap();
+        // v1 is joined to the start by its first edge, its use on the edge to v2 has no mate,
+        // and v5 lies past it
+        let (b, shell, v) = chain_with_an_unlinked_use(6, 1);
+        let [walk, from_start] = both_walk_answers(&mut k, &b, shell, v[0], &[v[1], v[5]], &lock);
+        assert!(from_start.is_err(), "{from_start:?}");
+        assert_eq!(walk, from_start);
+        // the use without a mate past both asked vertices, beside v5: the walk from the start
+        // marks both before it would read it
+        let (b, shell, v) = chain_with_an_unlinked_use(7, 5);
+        let [walk, from_start] = both_walk_answers(&mut k, &b, shell, v[0], &[v[1], v[5]], &lock);
+        assert_eq!(from_start, Ok((vec![v[1], v[5]], BTreeSet::new())));
+        assert_eq!(walk, from_start);
     }
 
     #[test]
