@@ -3210,11 +3210,24 @@ fn blend_impl_tried(
     // 0.994347 (the bound 1.004347 less 0.01) where the reduced round was then built at 1.004.
     // Where the refusal carries the bound, the size built first is the search's own next under
     // it, the size that search ends on where every size under the bound builds; the estimate is
-    // built only where that one is not. Two blends more for a refusal at most, never a search.
-    let under_the_bound = below
-        .filter(|_| kind == Blend::Round && fit == FitKind::Radius)
-        .and_then(|bound| candidate_under(bound, asked, estimate));
-    for size in under_the_bound.into_iter().chain([estimate]) {
+    // built only where that one is not. Never a search.
+    // Where the rounds take a face whole, the bound itself comes first: rounds of a plate, a bar
+    // or a cube at half its width across are its full round, capsule or ball, which build at the
+    // bound and nowhere past it. One blend more again.
+    let round_bound = below.filter(|_| kind == Blend::Round && fit == FitKind::Radius);
+    let at_the_bound = round_bound.filter(|&bound| {
+        why == Some(RoomReason::FaceConsumed)
+            && corners == Corners::Filled
+            && bound.is_finite()
+            && bound > estimate
+            && bound < asked
+    });
+    let under_the_bound = round_bound.and_then(|bound| candidate_under(bound, asked, estimate));
+    for size in at_the_bound
+        .into_iter()
+        .chain(under_the_bound)
+        .chain([estimate])
+    {
         // on a copy: a blend that builds changes the body it is given
         let copied = match order {
             Some(o) => body.copy_with_order(o).map(|(c, m)| (c, Some(m))),
