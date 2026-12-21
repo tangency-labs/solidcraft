@@ -1727,11 +1727,8 @@ pub(super) fn break_link(s: &mut Session, comp: u64, link: &DesignLink) -> Resul
     if link.tree.as_ref().is_some_and(|tree| !tree.components.is_empty() || !tree.occurrences.is_empty()) {
         s.doc_mut().links.remove(&comp);
         out.notices.push(format!(
-            "{name} kept the linked design's components: they stay as ordinary components with the bodies the link read, since the design's history would add its components a second time. Open the linked design to edit the parts it places"
+            "{name} kept the linked design's components: they stay as ordinary components with the bodies the link read, since the design's history would add its components a second time. Open the linked design to edit the parts it places; any configuration table of that design also stays in its file"
         ));
-        if link.configuration.is_some() {
-            out.notices.push(format!("{name}: the linked design's configuration table was not brought in; it stays in that file"));
-        }
         return Ok(out);
     }
     if !link.is_design() {
@@ -2994,6 +2991,68 @@ mod tests {
         assert!(notices.contains("Default, Small, Large"), "{out}");
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(s.doc.configs, table);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #36025: a column with no copy here (a timeline folder's) is left out and named, and the
+    /// cells of the columns after it stay with them.
+    #[test]
+    fn break_link_names_a_configuration_column_it_cannot_bring() {
+        let dir = folder("break-configurations-left-out");
+        let file = dir.join("plate.sc");
+        let mut part = Session::default();
+        run(&mut part, "parameters.add", json!({"name": "w", "expression": "20 mm"}));
+        run(&mut part, "solid.box", json!({"length": 10, "width": "w", "height": 5, "body_name": "Plate"}));
+        run(&mut part, "solid.box", json!({"length": 1, "width": 1, "height": 1, "corner": [50, 0, 0], "name": "Extra", "body_name": "Peg"}));
+        let extras = run(&mut part, "timeline.group", json!({"name": "Extras", "features": ["Extra"]}))["group"].clone();
+        // The folder's column first, so `w` is not where it was once the folder's is gone.
+        run(&mut part, "config.configure", json!({"folders": [extras]}));
+        run(&mut part, "config.configure", json!({"params": ["w"]}));
+        run(&mut part, "config.row", json!({"name": "Small", "values": {"param:w": "10 mm"}}));
+        run(&mut part, "config.row", json!({"name": "Large", "values": {"param:w": "40 mm"}}));
+        run(&mut part, "file.save", json!({"path": file}));
+        let mut s = Session::default();
+        let out = break_configured_link(&mut s, &file);
+        assert!(out["notices"].to_string().contains("suppress_folder:Extras"), "{out}");
+        assert_eq!(s.doc.configs.columns, [solidcraft_doc::config::Column::Param("w".into())]);
+        let cells: Vec<&[String]> = s.doc.configs.rows.iter().map(|r| r.cells.as_slice()).collect();
+        assert_eq!(cells, [["20 mm"], ["10 mm"], ["40 mm"]]);
+        run(&mut s, "config.activate", json!({"row": "Small"}));
+        assert!((total_volume(&s) - 501.0).abs() < 1e-6, "{}", total_volume(&s));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #36025: a package has one table, the first linked design's, and names the rows of the
+    /// others. Links are broken in the order of their components' ids, the order they were
+    /// inserted in, whatever their files are called.
+    #[test]
+    fn package_takes_the_first_linked_table_and_names_the_rows_of_the_next() {
+        let dir = folder("package-configurations");
+        let (first, second) = (dir.join("zeta.sc"), dir.join("alpha.sc"));
+        save_configured_part(&first);
+        let mut part = Session::default();
+        run(&mut part, "parameters.add", json!({"name": "w", "expression": "8 mm"}));
+        run(&mut part, "solid.box", json!({"length": 4, "width": "w", "height": 4, "body_name": "Cube"}));
+        run(&mut part, "config.configure", json!({"params": ["w"]}));
+        run(&mut part, "config.row", json!({"name": "Wide", "values": {"param:w": "12 mm"}}));
+        run(&mut part, "file.save", json!({"path": second}));
+        let mut s = Session::default();
+        run(&mut s, "component.insert_design", json!({"path": first}));
+        run(&mut s, "component.insert_design", json!({"path": second, "translate": [0, 80, 0]}));
+        run(&mut s, "file.save", json!({"path": dir.join("assembly.sc")}));
+        let before = shapes(&s);
+        let package = dir.join("package.sc");
+        let out = run(&mut s, "file.package", json!({"path": package}));
+        assert_eq!(out["not_included"], json!([]), "{out}");
+        let notices: Vec<&str> = out["notices"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert!(notices.iter().any(|n| n.contains("alpha.sc") && n.contains("Default, Wide")), "{out}");
+        assert!(notices.iter().all(|n| !n.contains("zeta.sc")), "{out}");
+        assert!(s.doc.configs.is_empty(), "the open design is as it was");
+        let mut opened = Session::default();
+        run(&mut opened, "doc.open", json!({"path": package}));
+        assert_eq!(row_names(&opened), ["Default", "Small", "Large"]);
+        assert_eq!(opened.doc.configs.columns, [solidcraft_doc::config::Column::Param("w".into())]);
+        assert_eq!(shapes(&opened), before);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
