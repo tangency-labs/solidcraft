@@ -4575,7 +4575,9 @@ fn coil_keeps_face_placement_until_the_user_picks_an_axis() {
 
 /// The owner's hand test (#33676): two clicks in the view, From on the Nozzle's top face (inside
 /// Extruder inside Toolhead) and To on the loose body's top. The From chip names the face that was
-/// clicked, and only the Extruder turns over: the Nozzle ends Z 10..30, the Mount stays.
+/// clicked, and only the Extruder turns over: the Nozzle ends Z 10..30 with the face that was its
+/// top at Z 10, facing down (its bottom slid up onto the target ends at Z 10..30 too), and the
+/// Mount stays.
 #[test]
 fn align_from_a_clicked_top_face_keeps_that_face_and_turns_the_extruder_over() {
     let mut h = Harness::new();
@@ -4597,7 +4599,7 @@ fn align_from_a_clicked_top_face_keeps_that_face_and_turns_the_extruder_over() {
     let d = h.app.dialog.as_ref().unwrap();
     let from = d.inputs[1].items.clone();
     let [Sel::Face { body, index, point }] = from.as_slice() else { panic!("From holds the clicked face: {from:?}") };
-    assert_eq!((body, *index), (&nozzle, top_index), "the chip names the top face, not face 0: {from:?}");
+    assert_eq!((body, *index), (&nozzle, top_index), "the chip names the clicked face: {from:?}");
     assert!((point.z - 20.0).abs() < 1e-6, "the pick is on the top: {point:?}");
     assert!(matches!(d.kind, Kind::Align { components: true, .. }), "the From pick turns Object Type to Components");
     h.step(&json!({"click": {"world": [65.0, 5.0, 10.0]}})).unwrap();
@@ -4614,6 +4616,11 @@ fn align_from_a_clicked_top_face_keeps_that_face_and_turns_the_extruder_over() {
     assert!((lo - 10.0).abs() < 1e-6 && (hi - 30.0).abs() < 1e-6, "the Nozzle turned over onto the Loose top: {lo}..{hi}");
     let (lo, hi) = z(&mount);
     assert!(lo.abs() < 1e-6 && (hi - 5.0).abs() < 1e-6, "the Mount stays: {lo}..{hi}");
+    let faces = h.app.run("model.faces", json!({"body": nozzle})).unwrap();
+    let faces = faces.as_array().or_else(|| faces["faces"].as_array()).unwrap();
+    let was_top = faces.iter().find(|f| f["name"].as_str().is_some_and(|n| n.ends_with(":+z"))).unwrap();
+    let (at, normal) = (was_top["centroid"][2].as_f64().unwrap(), was_top["plane_normal"][2].as_f64().unwrap());
+    assert!((at - 10.0).abs() < 1e-6 && normal < -0.99, "the clicked top face lies on the target, facing down: {was_top}");
 }
 
 /// Coil from an end face: with the Axis field active, a click on a shaft's flat top takes the face
