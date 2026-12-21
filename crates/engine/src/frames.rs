@@ -1892,9 +1892,13 @@ fn to_local_unchecked(s: &Session, id: &str, params: &Value) -> crate::Result<Op
         return Ok(None);
     }
     // A move of bodies in differently turned frames keeps its world vectors: `solid.move` splits
-    // it by frame and maps each part itself (`split_move`).
-    if id == "solid.move" && split_move(s, params)?.is_some() {
-        return Ok(None);
+    // it by frame and maps each part itself (`split_move`). The bodies welded to them move along
+    // (`with_welded`), so a weld across frames splits the move too, and is not mapped here first.
+    if id == "solid.move" {
+        let welded = crate::cmd::with_welded(s, params, "moved").map(|(p, _)| p);
+        if split_move(s, welded.as_ref().unwrap_or(params))?.is_some() {
+            return Ok(None);
+        }
     }
     // Nothing placed: the model is its own world, and only the saved axis is restored.
     let placed = placed(s);
