@@ -1383,10 +1383,10 @@ fn tip(s: &mut Session, added: &Value) -> [f64; 3] {
 /// longest edge, a front one 100 mm long whose middle is at x 50. The bolt's is on one of its front
 /// uprights, 30 mm long, whose middle is at z 25. Both are visible from the front. The run is one
 /// undo step. On paper, from the view's centre (x 50, z 20 at 1:1), the boundary runs ±50 by ±20,
-/// and each balloon goes to the side its tip is nearest, a gap and a radius (7 mm) outside it, at the
+/// and each balloon goes to the side its tip is nearest, a head, gap and radius (10 mm) outside it, at the
 /// tip's own place along that side. The plate's tip (0, -20 or -10) is nearest the bottom: its balloon
-/// is at (0, -27). A bolt's upright at x 10 is 10 mm from the left side and 15 from the top, so its
-/// balloon is at (-57, 5); one at x 91 is at (57, 5); any other is above its tip, at y 27.
+/// is at (0, -30). A bolt's upright at x 10 is 10 mm from the left side and 15 from the top, so its
+/// balloon is at (-60, 5); one at x 91 is at (60, 5); any other is above its tip, at y 30.
 #[test]
 fn auto_balloons_number_each_row_the_view_shows_once() {
     let (mut s, view, plate, bolts) = plate_and_four_bolts();
@@ -1411,11 +1411,11 @@ fn auto_balloons_number_each_row_the_view_shows_once() {
     assert!((y - 27.0).abs() < 1e-9 && (z - 25.0).abs() < 1e-9, "{y} {z}");
     let near = |at: [f64; 2], want: [f64; 2]| (at[0] - want[0]).abs() < 1e-6 && (at[1] - want[1]).abs() < 1e-6;
     let at = saved_balloon(&s, on_plate).at;
-    assert!(near(at, [0.0, -27.0]), "{at:?}");
+    assert!(near(at, [0.0, -30.0]), "{at:?}");
     let want = match x - 50.0 {
-        left if left < -35.0 => [-57.0, 5.0],
-        right if right > 35.0 => [57.0, 5.0],
-        along => [along, 27.0],
+        left if left < -35.0 => [-60.0, 5.0],
+        right if right > 35.0 => [60.0, 5.0],
+        along => [along, 30.0],
     };
     let at = saved_balloon(&s, on_bolt).at;
     assert!(near(at, want), "{at:?}, its tip at x {x}");

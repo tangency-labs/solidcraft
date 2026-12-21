@@ -152,3 +152,17 @@ fn hostile_places_and_arrows_never_panic() {
         }
     }
 }
+
+/// A 5 mm radius leaves just 2 mm of leader at the old 7 mm offset. A 3 mm
+/// arrowhead cannot fit. Rotating that leader along the outline is also invalid.
+#[test]
+fn an_outline_balloon_leaves_room_for_its_head_and_never_runs_along_the_edge() {
+    let a = Vec2::new(-100.0, 0.0);
+    let b = Vec2::new(100.0, 0.0);
+    let edge = cad_values::Seg2::Line { a, b };
+    let place = |x, y| Placement::new(Vec2::ZERO, Vec2::new(x, y), 5.0, &edge, Vec2::ZERO);
+    assert!(place(0.0, -7.0).is_none());
+    assert!(place(-110.0, 0.0).is_none());
+    let chosen = place(0.0, -10.0).unwrap();
+    assert_eq!(chosen.rim, Vec2::new(0.0, -5.0));
+}

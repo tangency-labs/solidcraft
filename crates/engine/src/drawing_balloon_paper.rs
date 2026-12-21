@@ -17,7 +17,7 @@ use solidcraft_kernel::api::record::{Loop2, Vec2};
 use solidcraft_sketch::{PaperFonts, TextStyle};
 use std::collections::VecDeque;
 
-use crate::drawing_dimension_paper::{GAP_MM, Layout, LineRole, OnPaper, TEXT_MM, Text, placed, terminator};
+use crate::drawing_dimension_paper::{ARROW_LEN_MM, GAP_MM, Layout, LineRole, OnPaper, TEXT_MM, Text, placed, terminator};
 
 /// A balloon's radius, or more when its number needs it.
 const RADIUS_MM: f64 = 5.0;
@@ -209,9 +209,14 @@ pub(crate) fn sides(tip: Vec2, boundary: Aabb2, radius: f64, gap: f64) -> [Vec2;
 }
 
 impl Placement {
-    pub(crate) fn new(tip: Vec2, centre: Vec2, radius: f64) -> Option<Self> {
-        let (_, rim, _) = leader(tip, centre, radius, 0.25, EndStyle::FilledArrow)?;
-        Some(Self { tip, rim, centre, radius })
+    pub(crate) fn new(tip: Vec2, centre: Vec2, radius: f64, stroke: &cad_values::Seg2, origin: Vec2) -> Option<Self> {
+        let (_, rim, dir) = leader(tip, centre, radius, 0.25, EndStyle::FilledArrow)?;
+        // A leader running along the picked outline hides its arrow. Require the base
+        // of the head to clear the visible stroke by at least the line width.
+        if stroke.distance_to(tip - dir * ARROW_LEN_MM) <= 0.25 {
+            return None;
+        }
+        Some(Self { tip: tip + origin, rim: rim + origin, centre: centre + origin, radius })
     }
 
     pub(crate) fn fits(&self, room: &crate::drawing_view::Room, obstacles: &[Aabb2]) -> bool {

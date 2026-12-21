@@ -169,8 +169,8 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
 /// Bound model lookups and paper comparisons separately, without truncating an occurrence.
 const MAX_TIPS: usize = 100_000;
 const MAX_WORK: usize = 4_000_000;
-/// The space between two automatic balloons, and between them and their view's boundary, on paper.
-const GAP_MM: f64 = 2.0;
+/// An arrow on an outline needs its entire head plus 2 mm of visible leader before the rim.
+const GAP_MM: f64 = crate::drawing_dimension_paper::ARROW_LEN_MM + 2.0;
 
 /// An edge of a part that an automatic balloon may point at: where its arrow would end on paper, and
 /// how long the edge shows.
@@ -178,6 +178,7 @@ struct Candidate {
     path: Vec<u64>,
     edge: ModelEdge,
     tip: Vec2,
+    stroke: cad_values::Seg2,
     shows_mm: f64,
     along: f64,
 }
@@ -274,7 +275,7 @@ fn auto(s: &mut Session, p: &Value) -> Result<Value> {
             let alternatives = crate::drawing_balloon_paper::sides(c.tip, shown.boundary, radius, GAP_MM);
             for at in std::iter::once(*preferred).chain(alternatives) {
                 budget = budget.checked_sub(1 + obstacles.len()).ok_or_else(failure)?;
-                let Some(place) = Placement::new(c.tip + centre, at + centre, size) else { continue };
+                let Some(place) = Placement::new(c.tip, at, size, &c.stroke, centre) else { continue };
                 if !place.fits(&room, &obstacles) {
                     continue;
                 }
@@ -352,9 +353,9 @@ fn candidates(from: &Session, shown: &ViewEdges) -> Result<Vec<Candidate>> {
     let mut missing: HashSet<_> = shown.edges.iter().map(|e| &e.body.path).collect();
     for ((e, edge, along, shows_mm), tip) in asks.into_iter().zip(tips) {
         let Some(tip) = tip.point.map(|p| shown.frame.to_paper(p)) else { continue };
-        if e.visible.iter().flatten().any(|seg| seg.distance_to(tip) <= crate::drawing_view::CHORD_MM) {
+        if let Some(stroke) = e.visible.iter().flatten().find(|seg| seg.distance_to(tip) <= crate::drawing_view::CHORD_MM) {
             missing.remove(&e.body.path);
-            out.push(Candidate { path: e.body.path.clone(), edge, tip, shows_mm, along });
+            out.push(Candidate { path: e.body.path.clone(), edge, tip, stroke: *stroke, shows_mm, along });
         }
     }
     if !missing.is_empty() {
