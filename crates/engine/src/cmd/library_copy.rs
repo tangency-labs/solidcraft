@@ -110,7 +110,14 @@ pub(super) fn material(s: &mut Session, cmd: &str, id: &str) -> Result<(String, 
     let Definition::Material(material) = &entry.definition else {
         return Err(bad(cmd, format!("library entry {id} is an appearance: appearance.assign takes it")));
     };
-    let (name, reused) = copy_material(s, cmd, material, None, Some(receipt(cmd, &entry)?))?;
+    let origin = receipt(cmd, &entry)?;
+    // An unchanged copy of this entry is reused whatever it has been renamed to: the receipt and
+    // the values say it is the same, and the name is not part of either.
+    let unchanged = |m: &UserMaterial| m.origin.as_ref() == Some(&origin) && *m == UserMaterial { origin: Some(origin.clone()), ..material.to_material(m.name.clone()) };
+    if let Some(kept) = s.doc.user_materials.iter().find(|m| unchanged(m)) {
+        return Ok((kept.name.clone(), Some(true)));
+    }
+    let (name, reused) = copy_material(s, cmd, material, None, Some(origin))?;
     Ok((name, Some(reused)))
 }
 
