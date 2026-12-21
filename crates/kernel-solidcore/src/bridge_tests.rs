@@ -725,6 +725,18 @@ fn a_blend_opposite_a_rounded_jog_meets_both_rims_straight_across_clear_of_it() 
 }
 
 #[test]
+fn a_square_pairing_that_fails_to_build_falls_back_to_even_stations() {
+    let failed = || -> Result<u8> { Err(KernelError::Failed("bridge: sample".into())) };
+    assert_eq!(square_or_even(Ok(1), || Ok(2)).unwrap(), (1, true));
+    assert_eq!(square_or_even(failed(), || Ok(2)).unwrap(), (2, false));
+    assert!(square_or_even(failed(), failed).is_err(), "neither builds");
+    let stop = solidcore_ops::cancel::CancelToken::new();
+    stop.cancel();
+    let cancelled = solidcore_ops::cancel::within(&stop, || square_or_even(failed(), || Ok(2)));
+    assert!(cancelled.is_err(), "a cancelled build is not built again");
+}
+
+#[test]
 fn closed_chain_line_keeps_last_edge_parameter_at_seam() {
     // 1. ChainLine::of stores the last edge's own end parameter on the closing sample.
     let cyl = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0).unwrap();
