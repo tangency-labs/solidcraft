@@ -1668,12 +1668,8 @@ fn dragging_a_datum_moves_it_on_its_plane_in_one_step() {
 #[test]
 fn a_welds_symbol_is_drawn_at_its_joint_and_its_eye_hides_it() {
     let mut h = Harness::new();
-    h.app.home.open = false;
     h.app.ui.show_browser = true;
-    h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
-    let id = h.app.run("weld.create", json!({"weld_type": "fillet", "size": {"a": "4"}, "picks": {"line": [{"point": [40, 0, 30]}]}})).unwrap()["id"]
-        .as_u64()
-        .unwrap();
+    let id = plated_base(&mut h, 1, 20.0, false)[0];
     h.frames(3);
     let rect = crate::model_weld_symbols::drawn_rect(id).expect("the symbol is drawn");
     assert!(rect.width() > 10.0 && rect.height() > 10.0, "{rect:?}");
@@ -1813,7 +1809,9 @@ fn weld_symbols_on_the_model_follow_the_panel_and_draw_each_spot() {
     h.app.home.open = false;
     h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
     let points = json!({"point": [{"point": [10, 10, 30]}, {"point": [30, 10, 30]}, {"point": [50, 10, 30]}]});
-    let each = h.app.run("weld.create", json!({"weld_type": "spot", "size": {"d": "6"}, "picks": points.clone()})).unwrap()["id"].as_u64().unwrap();
+    let each = h.app.run("weld.create", json!({"weld_type": "spot", "size": {"d": "6"}, "picks": points})).unwrap()["id"].as_u64().unwrap();
+    // a row of its own: a second weld in the same places is refused
+    let points = json!({"point": [{"point": [10, 30, 30]}, {"point": [30, 30, 30]}, {"point": [50, 30, 30]}]});
     let once = h.app.run("weld.create", json!({"weld_type": "spot", "size": {"d": "6"}, "picks": points, "spots_grouped": true})).unwrap()["id"]
         .as_u64()
         .unwrap();
@@ -1871,15 +1869,9 @@ fn weld_symbols_on_the_model_take_their_own_look_over_the_designs() {
 #[test]
 fn a_weld_rows_eye_hides_only_its_own_symbol() {
     let mut h = Harness::new();
-    h.app.home.open = false;
     h.app.ui.show_browser = true;
-    h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
-    let weld = |h: &mut Harness, at: [f64; 3]| {
-        h.app.run("weld.create", json!({"weld_type": "fillet", "size": {"a": "4"}, "picks": {"line": [{"point": at}]}})).unwrap()["id"]
-            .as_u64()
-            .unwrap()
-    };
-    let (first, second) = (weld(&mut h, [40.0, 0.0, 30.0]), weld(&mut h, [40.0, 40.0, 30.0]));
+    let ids = plated_base(&mut h, 2, 40.0, false);
+    let (first, second) = (ids[0], ids[1]);
     h.frames(3);
     assert!(crate::model_weld_symbols::drawn_rect(first).is_some() && crate::model_weld_symbols::drawn_rect(second).is_some());
     let steps = h.app.session.undo.len();
@@ -1917,30 +1909,24 @@ fn plated_base(h: &mut Harness, n: usize, pitch: f64, holes: bool) -> Vec<u64> {
             )
             .unwrap();
     }
+    (0..n).map(|i| weld_plate(h, "Base", &format!("P{i}"), at(i))).collect()
+}
+
+/// A fillet weld where the plate `plate`, 8 mm thick from `x`, stands on the top (z = 8) of
+/// `base`, on the plate's +x side: the weld id.
+fn weld_plate(h: &mut Harness, base: &str, plate: &str, x: f64) -> u64 {
     let state = h.app.session.model.state();
-    let base = &state.body("Base").unwrap().body;
-    let picks: Vec<_> = (0..n)
-        .map(|i| {
-            let plate = &state.body(&format!("P{i}")).unwrap().body;
-            let side = plate
-                .face_hits_by_ray([at(i) + 14.0, 0.0, 20.0], [-1.0, 0.0, 0.0])
-                .unwrap()
-                .into_iter()
-                .find(|hit| (hit.point[0] - at(i) - 8.0).abs() < 1e-6)
-                .unwrap();
-            let top = base
-                .face_hits_by_ray([at(i) + 14.0, 0.0, 50.0], [0.0, 0.0, -1.0])
-                .unwrap()
-                .into_iter()
-                .find(|hit| (hit.point[2] - 8.0).abs() < 1e-6)
-                .unwrap();
-            json!({"weld_type": "fillet", "size": {"a": 4}, "process": "135", "picks": {"line": [
-                {"face": side.point, "body": format!("P{i}"), "index": side.face},
-                {"face": top.point, "body": "Base", "index": top.face}
-            ]}})
-        })
-        .collect();
-    picks.into_iter().map(|p| h.app.run("weld.create", p).unwrap()["id"].as_u64().unwrap()).collect()
+    let hit = |body: &str, from: [f64; 3], dir: [f64; 3], axis: usize, at: f64| {
+        let hits = state.body(body).unwrap().body.face_hits_by_ray(from, dir).unwrap();
+        hits.into_iter().find(|hit| (hit.point[axis] - at).abs() < 1e-6).unwrap()
+    };
+    let side = hit(plate, [x + 14.0, 0.0, 20.0], [-1.0, 0.0, 0.0], 0, x + 8.0);
+    let top = hit(base, [x + 14.0, 0.0, 50.0], [0.0, 0.0, -1.0], 2, 8.0);
+    let weld = json!({"weld_type": "fillet", "size": {"a": 4}, "process": "135", "picks": {"line": [
+        {"face": side.point, "body": plate, "index": side.face},
+        {"face": top.point, "body": base, "index": top.face}
+    ]}});
+    h.app.run("weld.create", weld).unwrap()["id"].as_u64().unwrap()
 }
 
 /// Each weld's id and where its symbol stands, as the view works them out now.
@@ -1965,11 +1951,18 @@ fn place_direct(h: &Harness, id: u64) -> Option<Resolved> {
 
 /// A change that touches no weld, or one only of them, finds again only the joints it touches:
 /// adding a parameter finds none; moving a part finds its weld's, equal to asking the kernel
-/// directly, and undoing the move finds it once more.
+/// directly, and undoing the move finds it once more. The joints are apart, each on a base of its
+/// own: a part takes every part welded to it along (W85), and with one base both joints would move.
 #[test]
 fn weld_symbols_find_again_only_the_joints_a_change_touches() {
     let mut h = Harness::new();
-    let ids = plated_base(&mut h, 2, 20.0, false);
+    let mut ids = plated_base(&mut h, 1, 20.0, false);
+    for (name, corner, size) in [("Base2", [90, -20, 0], [30, 40, 8]), ("P1", [100, -20, 8], [8, 40, 32])] {
+        let [length, width, height] = size;
+        let plate = json!({"length": length, "width": width, "height": height, "corner": corner, "operation": "new", "body_name": name});
+        h.app.run("solid.box", plate).unwrap();
+    }
+    ids.push(weld_plate(&mut h, "Base2", "P1", 100.0));
     let first = places(&h);
     assert!(first.iter().all(|p| p.1.is_some()), "{first:?}");
     let calls = crate::model_weld_symbols::tie_calls();
