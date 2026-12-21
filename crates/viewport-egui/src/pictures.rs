@@ -93,12 +93,7 @@ pub fn paint_callback(rect: egui::Rect, picture: impl Into<Picture>) -> egui::Pa
 }
 
 /// [`paint_callback`] for a picture of `kind` already shared.
-fn painted_callback(
-    rect: egui::Rect,
-    kind: PictureKind,
-    callback: Arc<dyn CallbackTrait>,
-    typed: Arc<dyn Any + Send + Sync>,
-) -> egui::PaintCallback {
+fn painted_callback(rect: egui::Rect, kind: PictureKind, callback: Arc<dyn CallbackTrait>, typed: Arc<dyn Any + Send + Sync>) -> egui::PaintCallback {
     let paint = egui_wgpu::Callback::new_paint_callback(rect, Shared(Arc::clone(&callback)));
     let mut painted = PAINTED.lock().unwrap_or_else(PoisonError::into_inner);
     // Callbacks live a frame or two; forget those egui has dropped.
@@ -162,9 +157,18 @@ mod tests {
     #[test]
     fn a_painted_picture_is_found_by_its_egui_callback() {
         let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(10.0, 10.0));
-        let tile = { let (c, t) = shared(Dummy); painted_callback(rect, PictureKind::Tile, c, t) };
-        let highlight = { let (c, t) = shared(Dummy); painted_callback(rect, PictureKind::ProductHighlight, c, t) };
-        let view = { let (c, t) = shared(Dummy); painted_callback(rect, PictureKind::Viewport, c, t) };
+        let tile = {
+            let (c, t) = shared(Dummy);
+            painted_callback(rect, PictureKind::Tile, c, t)
+        };
+        let highlight = {
+            let (c, t) = shared(Dummy);
+            painted_callback(rect, PictureKind::ProductHighlight, c, t)
+        };
+        let view = {
+            let (c, t) = shared(Dummy);
+            painted_callback(rect, PictureKind::Viewport, c, t)
+        };
         assert_eq!(picture(&tile.callback).map(|p| p.kind), Some(PictureKind::Tile));
         assert_eq!(picture(&highlight.callback).map(|p| p.kind), Some(PictureKind::ProductHighlight));
         assert_eq!(picture(&view.callback).map(|p| p.kind), Some(PictureKind::Viewport));
@@ -177,7 +181,10 @@ mod tests {
         drop(tile);
         assert_eq!(picture(&kept).map(|p| p.kind), Some(PictureKind::Tile), "alive while egui holds it");
         drop(kept);
-        let _next = { let (c, t) = shared(Dummy); painted_callback(rect, PictureKind::Viewport, c, t) };
+        let _next = {
+            let (c, t) = shared(Dummy);
+            painted_callback(rect, PictureKind::Viewport, c, t)
+        };
         let listed = super::PAINTED.lock().unwrap().iter().filter(|e| e.painted.kind == PictureKind::Tile && e.egui.strong_count() == 0).count();
         assert_eq!(listed, 0, "a dropped callback is forgotten at the next paint");
     }
