@@ -764,6 +764,14 @@ pub enum ExportOutput {
 #[serde(from = "EntryDeclaration")]
 pub struct Entry {
     pub name: String,
+    /// Plain text shown in the install review; absent uses the entry id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 80))]
+    pub title: Option<String>,
+    /// Plain text summary shown in the install review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(max = 240))]
+    pub description: Option<String>,
     pub kind: EntryKind,
     /// The file extensions an import or export slot claims: lowercase, without the dot. Empty for
     /// a command.
@@ -837,12 +845,18 @@ impl Entry {
 #[serde(untagged)]
 enum EntryDeclaration {
     Legacy(String),
-    Declared(DeclaredEntry),
+    Declared(Box<DeclaredEntry>),
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct DeclaredEntry {
     name: String,
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 80))]
+    title: Option<String>,
+    #[serde(default)]
+    #[schemars(length(max = 240))]
+    description: Option<String>,
     #[serde(default)]
     kind: EntryKind,
     #[serde(default)]
@@ -882,6 +896,8 @@ impl From<EntryDeclaration> for Entry {
         match value {
             EntryDeclaration::Legacy(name) => Self {
                 name,
+                title: None,
+                description: None,
                 kind: EntryKind::Command,
                 extensions: Vec::new(),
                 label: String::new(),
@@ -899,6 +915,8 @@ impl From<EntryDeclaration> for Entry {
             },
             EntryDeclaration::Declared(value) => Self {
                 name: value.name,
+                title: value.title.map(|text| text.trim().to_string()),
+                description: value.description.map(|text| text.trim().to_string()),
                 kind: value.kind,
                 extensions: value.extensions,
                 label: value.label.trim().to_string(),
@@ -1138,6 +1156,12 @@ impl RuntimeManifest {
             }
             if !names.insert(&entry.name) {
                 return Err(invalid("runtime.entries", format!("entry {shown} is declared more than once")));
+            }
+            if entry.title.as_ref().is_some_and(|text| !plain(text, 80)) {
+                return Err(invalid(format!("runtime.entries.{}.title", entry.name), "requires 1..80 printable characters"));
+            }
+            if entry.description.as_ref().is_some_and(|text| text.chars().count() > 240 || text.chars().any(char::is_control)) {
+                return Err(invalid(format!("runtime.entries.{}.description", entry.name), "requires at most 240 printable characters"));
             }
             validate_kind(self, entry)?;
             let field = format!("runtime.entries.{}.input_schema", entry.name);
