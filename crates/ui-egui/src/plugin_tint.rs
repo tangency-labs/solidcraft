@@ -151,13 +151,14 @@ pub(crate) fn begin(app: &mut SolveApp, ctx: &egui::Context) {
         }
     }
     let full_speed_unfocused = app.preferences.plugin_animations_full_speed_unfocused;
+    let limit_30fps = app.preferences.plugin_animations_limit_30fps;
     let Some(active) = app.plugin_tint.active.as_mut() else { return };
     tint::set_on(ctx, true);
     if let Some(answers) = collect(&rs.device, active) {
         tint::answer(ctx, &answers.0, &answers.1);
     }
     if active.animated {
-        crate::plugin_shaders::request_animation_frame(ctx, full_speed_unfocused);
+        crate::plugin_shaders::request_animation_frame(ctx, full_speed_unfocused, limit_30fps);
     }
 }
 

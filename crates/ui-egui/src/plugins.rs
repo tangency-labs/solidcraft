@@ -1037,6 +1037,8 @@ pub(crate) fn page_in_dir(app: &mut SolveApp, ui: &mut egui::Ui, dir: Option<&Pa
             .on_hover_text(tr!("prefs.plugin_remember_dialog_position_help"));
         crate::ui_kit::checkbox(ui, tr!("prefs.plugin_animations_full_speed_unfocused"), &mut app.preferences.plugin_animations_full_speed_unfocused)
             .on_hover_text(tr!("prefs.plugin_animations_full_speed_unfocused_help"));
+        crate::ui_kit::checkbox(ui, tr!("prefs.plugin_animations_limit_30fps"), &mut app.preferences.plugin_animations_limit_30fps)
+            .on_hover_text(tr!("prefs.plugin_animations_limit_30fps_help"));
         ui.add_space(8.0);
         if !searching {
             ui.horizontal(|ui| {
