@@ -2710,7 +2710,10 @@ impl SolveApp {
                 self.plugins.inspection_versions.insert((self.session.uid, id.to_owned()), control_job::next_plugin_inspection());
             }
             forms_prototype::command_completed(self, id);
-            if matches!(id, "form.prototype.create" | "form.edit" | "form.repair" | "form.surface" | "form.pipe" | "form.blend.import") {
+            if matches!(
+                id,
+                "form.prototype.create" | "form.edit" | "form.repair" | "form.surface" | "form.pipe" | "form.blend.import" | "form.edit_face"
+            ) {
                 forms_prototype::opened(self);
             }
             if v.get("form_restored").and_then(Value::as_bool) == Some(true)
@@ -3516,6 +3519,14 @@ impl SolveApp {
             opacity_menu::ask_for_selection(self);
             return;
         }
+        // Swap Shown and Hidden judges the Origin by what the view shows, which the Origin
+        // preference decides while the design keeps no choice of its own.
+        if id == "browser.swap_visibility" {
+            if let Err(why) = self.run(id, json!({"origin_shown": self.origin_shown()})) {
+                self.set_status(why, true);
+            }
+            return;
+        }
         // Started by its key or from command search, it shows the hidden body under the cursor
         // (#24208): the ray the view casts there.
         if id == "browser.show_hidden_at" {
@@ -4303,6 +4314,25 @@ impl SolveApp {
             forms_prototype::start_source(self, id == "form.pipe");
             return;
         }
+        if id == "form.edit_face" {
+            // Convert to Freeform: the selected face's net opens in Form mode. The button is the
+            // user's explicit choice, so an analytic face goes onto its exact NURBS form.
+            let face = match self.session.selection.as_slice() {
+                [solidcraft_engine::Sel::Face { body, point, .. }] => {
+                    Some(json!({"body": body, "face": [point.x, point.y, point.z], "freeform": true}))
+                }
+                _ => None,
+            };
+            match face {
+                Some(params) => {
+                    if let Err(error) = self.run(id, params) {
+                        self.set_status(error, true);
+                    }
+                }
+                None => self.set_status(self.tr(msg!("forms.edit_face.pick_face")).to_owned(), false),
+            }
+            return;
+        }
         if id == "form.prototype.create" {
             if let Err(error) = self.run(id, json!({})) {
                 self.set_status(error, true);
@@ -5039,6 +5069,13 @@ impl SolveApp {
     /// at 0% that the open dialog takes its source from is drawn so too.
     #[inline]
     pub(crate) fn display_opacity(&self, name: &str) -> f64 {
+        // the open Weld panel's preview bead: a ghost; a ghost corner on it fainter still
+        if crate::dialogs_weld::is_ghost(self, name) {
+            return crate::dialogs_weld::GHOST_OPACITY;
+        }
+        if crate::dialogs_weld::is_preview(self, name) {
+            return crate::dialogs_weld::PREVIEW_OPACITY;
+        }
         if self.session.visibility.opacity.is_empty() || render_workspace::active(self) {
             return 1.0;
         }
@@ -6192,6 +6229,11 @@ impl SolveApp {
         open_meshing::tick(self, ctx);
         stand_up::tick(self, ctx);
         open_meshing::refresh(self, ctx.input(|i| i.time));
+        // weld beads being built off the window thread: look again soon, to draw them when ready
+        if self.session.weld_beads_building() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(60));
+        }
+        dialogs_weld::tell_news(self);
         // Routing survives a layout re-pass, but never the next input frame. The legacy
         // policy retains its original per-pass cancellation flag behavior.
         if fresh_input {

@@ -72,6 +72,30 @@ pub(crate) struct RepairContext {
     pub moves: std::collections::BTreeMap<u64, crate::doc::Mat>,
 }
 
+/// The face a Form-mode Edit Face edits, and its net as the cage started: Finish turns each cage
+/// point's move into the moves of the net points it stands for.
+#[derive(Clone, Debug)]
+pub struct EditFaceSource {
+    /// The body, by its model name.
+    pub body: String,
+    /// The face's pick: a point on it in the body's frame.
+    pub face: [f64; 3],
+    /// The net's point counts along u and v.
+    pub count: [usize; 2],
+    /// For each net point, row by row (u index major), the cage point that stands for it: a
+    /// closed face's seam twins share one.
+    pub point_of: Vec<usize>,
+    /// The cage's points as the session started, in the body's frame.
+    pub start: Vec<Vec3>,
+    /// What each side of the face keeps (`surface.edit_face`'s locks), as given.
+    pub locks: Value,
+    /// Convert to freeform was picked: an analytic face is edited on its exact NURBS form.
+    pub freeform: bool,
+    /// Where the body is shown (its occurrence's placement) as the session opened: the cage,
+    /// in the body's frame, is placed there, and Finish reads its points back through it.
+    pub frame: crate::doc::forms::Placement,
+}
+
 #[derive(Clone)]
 pub struct Form {
     /// Transient viewport choice. Never part of the design or of sculpt history.
@@ -100,6 +124,9 @@ pub struct Form {
     pub symmetry: Option<solidcraft_feature_forms::symmetry::Symmetry>,
     /// Logical point IDs that edits leave where they are, closed under the symmetry partners.
     pub frozen: BTreeSet<usize>,
+    /// Edit Face in Form mode: the cage is a face's control net, and Finish adds an Edit Face
+    /// feature (`surface.edit_face`) instead of a Form. Not saved with any Form.
+    pub edit_face: Option<Box<EditFaceSource>>,
     pub editing_feature: Option<u64>,
     pub surface: Arc<SurfacePreview>,
     pub levels: usize,
@@ -418,6 +445,7 @@ impl Form {
             parameters,
             symmetry,
             frozen,
+            edit_face: None,
             editing_feature,
             surface: Arc::new(surface),
             levels,
