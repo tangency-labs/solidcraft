@@ -5972,6 +5972,26 @@ mod still_sheet_on_the_gpu {
         assert_eq!(maker.asks(), 0);
     }
 
+    /// A draw the device refuses once its texture exists falls back: the next frame paints the sheet's
+    /// meshes, not the texture as wgpu left it, and the picture isn't asked for again.
+    #[test]
+    fn a_refused_draw_paints_the_meshes_from_the_next_frame_and_asks_no_more() {
+        let Some(window) = Window::new() else { return };
+        let maker = window.pictures().unwrap();
+        maker.refuse_draws();
+        let (marks, ctx, pictures) = (wide_sheet(), egui::Context::default(), PictureTextures::default());
+        let paint = || {
+            frame(&ctx, &window, SCREEN, |painter| marks.paint_with(painter, &at(), visible(), [Color32::BLACK; 5], 1.0, &pictures, Some(&maker))).0
+        };
+        assert!(one_gpu_picture(&paint()), "the first frame asks for the picture");
+        assert_eq!((maker.textures_made(), maker.asks()), (1, 1), "its texture was made");
+        for n in 0..5 {
+            let textures = mesh_textures(&paint());
+            assert!(!textures.is_empty() && textures.iter().all(|id| *id == egui::TextureId::default()), "frame {n}: the meshes: {textures:?}");
+        }
+        assert_eq!(maker.asks(), 1, "not asked again");
+    }
+
     /// A zoom, another colour, a larger canvas or another pixel density draws the picture again, once each.
     #[test]
     fn a_zoom_a_colour_a_scale_or_a_resize_draws_the_picture_again() {

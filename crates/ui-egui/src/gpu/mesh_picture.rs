@@ -26,13 +26,17 @@ pub(crate) struct MeshPictures {
     /// indices, in one each, and grows a buffer it keeps to twice its size or to what is asked,
     /// whichever is more. Asked for no more than half, it never asks the device for more than all.
     max_buffer: u64,
-    /// The most pixels a picture may have: halved each time the device refuses one.
-    max_pixels: AtomicU64,
+    /// The most pixels a picture may have: below half of one whose texture or draw the device refused.
+    /// Each draw holds it, to lower it from the window's prepare.
+    max_pixels: Arc<AtomicU64>,
     /// How many textures were made and draws asked for, for the tests that count them.
     #[cfg(test)]
     textures_made: AtomicU64,
     #[cfg(test)]
     asks: AtomicU64,
+    /// Whether every draw is refused once its texture exists, as a device short of memory refuses it.
+    #[cfg(test)]
+    refuse_draws: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// A picture of some meshes: its texture, registered with the window's renderer as `id`, and how far
@@ -51,8 +55,10 @@ pub(crate) struct MeshPicture {
 }
 
 impl MeshPicture {
-    /// Whether the last draw asked for is on the texture. Until then the caller paints its meshes: a
-    /// frame skipped before the window prepares its callbacks only delays the picture.
+    /// Whether the last draw asked for is on the texture. A picture that hasn't landed is asked for
+    /// again: a frame dropped before the window prepared its callbacks only delays the picture, and a
+    /// draw the device refused lowers the pixel cap, so the ask is refused and the caller paints its
+    /// meshes.
     pub(crate) fn landed(&self) -> bool {
         self.drawn.load(Ordering::Acquire) >= self.asked
     }
@@ -91,12 +97,22 @@ impl MeshPictures {
             window: Arc::clone(window),
             options,
             max_buffer: device.limits().max_buffer_size / 2,
-            max_pixels: AtomicU64::new(MAX_PIXELS),
+            max_pixels: Arc::new(AtomicU64::new(MAX_PIXELS)),
             #[cfg(test)]
             textures_made: AtomicU64::new(0),
             #[cfg(test)]
             asks: AtomicU64::new(0),
+            #[cfg(test)]
+            refuse_draws: Arc::default(),
         })
+    }
+
+    /// Whether a picture of `size` pixels is within the device's side and the pixel cap, so it may be
+    /// asked for. A caller that gets false paints its meshes.
+    pub(crate) fn fits(&self, size: [u32; 2]) -> bool {
+        let pixels = u64::from(size[0]) * u64::from(size[1]);
+        let side = self.device.limits().max_texture_dimension_2d;
+        !size.contains(&0) && size.iter().all(|s| *s <= side) && pixels <= self.max_pixels.load(Ordering::Relaxed)
     }
 
     /// Whether `picture` is this maker's: its id names a texture in this window's renderer. A picture
@@ -121,11 +137,7 @@ impl MeshPictures {
         size: [u32; 2],
         ppp: f32,
     ) -> Option<egui::Shape> {
-        let limits = self.device.limits();
-        let pixels = u64::from(size[0]) * u64::from(size[1]);
-        let side = limits.max_texture_dimension_2d;
-        if size.contains(&0) || size.iter().any(|s| *s > side) || pixels > self.max_pixels.load(Ordering::Relaxed) || !(ppp.is_finite() && ppp > 0.0)
-        {
+        if !self.fits(size) || !(ppp.is_finite() && ppp > 0.0) {
             return None;
         }
         let meshes: Vec<&egui::Mesh> = meshes.into_iter().collect();
@@ -153,8 +165,18 @@ impl MeshPictures {
         picture.asked += 1;
         #[cfg(test)]
         self.asks.fetch_add(1, Ordering::Relaxed);
-        let draw =
-            Draw { jobs, view: picture.view.clone(), size, ppp, generation: picture.asked, drawn: Arc::clone(&picture.drawn), options: self.options };
+        let draw = Draw {
+            jobs,
+            view: picture.view.clone(),
+            size,
+            ppp,
+            generation: picture.asked,
+            drawn: Arc::clone(&picture.drawn),
+            max_pixels: Arc::clone(&self.max_pixels),
+            options: self.options,
+            #[cfg(test)]
+            refuse: Arc::clone(&self.refuse_draws),
+        };
         *slot = Some(picture);
         Some(egui::Shape::Callback(egui_wgpu::Callback::new_paint_callback(egui::Rect::ZERO, draw)))
     }
@@ -211,6 +233,13 @@ impl MeshPictures {
     pub(crate) fn refuse_pictures(&self) {
         self.max_pixels.store(0, Ordering::Relaxed);
     }
+
+    /// Makes the device refuse every draw after this once its texture exists, as one short of memory
+    /// for the offscreen renderer's buffers does.
+    #[cfg(test)]
+    pub(crate) fn refuse_draws(&self) {
+        self.refuse_draws.store(true, Ordering::Relaxed);
+    }
 }
 
 /// The offscreen renderer, kept in the window renderer's callback resources: made on the first
@@ -225,7 +254,11 @@ struct Draw {
     ppp: f32,
     generation: u64,
     drawn: Arc<AtomicU64>,
+    /// The maker's pixel cap, lowered when the device refuses this draw.
+    max_pixels: Arc<AtomicU64>,
     options: egui_wgpu::RendererOptions,
+    #[cfg(test)]
+    refuse: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl egui_wgpu::CallbackTrait for Draw {
@@ -271,11 +304,18 @@ impl egui_wgpu::CallbackTrait for Draw {
             renderer.render(&mut pass, &self.jobs, &screen);
         }
         queue.submit(extra.into_iter().chain([encoder.finish()]));
-        // A draw the device refused never lands: the sheet keeps painting its meshes.
+        // A draw the device refused never lands, and the cap drops below half its pixels, as for a
+        // refused texture: the next frame's ask for it is refused, and the sheet paints its meshes
+        // rather than this texture as wgpu left it.
         #[cfg(not(target_arch = "wasm32"))]
         {
             let invalid = pollster::block_on(validation.pop()).is_some();
-            if pollster::block_on(memory.pop()).is_some() || invalid {
+            let short = pollster::block_on(memory.pop()).is_some();
+            #[cfg(test)]
+            let short = short || self.refuse.load(Ordering::Relaxed);
+            if short || invalid {
+                let pixels = u64::from(self.size[0]) * u64::from(self.size[1]);
+                self.max_pixels.fetch_min(pixels / 2, Ordering::Relaxed);
                 return Vec::new();
             }
         }
@@ -518,8 +558,8 @@ mod tests {
         assert_eq!(pictures.max_buffer, window.device.limits().max_buffer_size / 2);
     }
 
-    /// A draw the device refuses never lands, so the sheet keeps painting its meshes: here a target
-    /// the device can't draw into.
+    /// A draw the device refuses never lands, and lowers the cap below half its pixels, so the sheet
+    /// paints its meshes: here a target the device can't draw into.
     #[test]
     fn a_refused_draw_never_lands() {
         let Some(window) = Window::new() else { return };
@@ -544,11 +584,15 @@ mod tests {
             ppp: 1.0,
             generation: picture.asked,
             drawn: Arc::clone(&picture.drawn),
+            max_pixels: Arc::clone(&pictures.max_pixels),
             options: OPTIONS,
+            refuse: Arc::default(),
         };
         let shape = egui::Shape::Callback(egui_wgpu::Callback::new_paint_callback(egui::Rect::ZERO, draw));
         window.paint(&[callback_job(shape)], [64, 64], 1.0, true);
         assert!(!picture.landed());
+        // Nor is a picture that size asked for again.
+        assert!(!pictures.fits([64, 64]) && pictures.fits([32, 32]));
     }
 
     /// A window whose target is sRGB gets no pictures: egui blends there in another space.

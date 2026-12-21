@@ -2004,6 +2004,12 @@ impl Marks {
         if ink.picture.as_ref().is_none_or(|picture| !holds(picture.origin, picture.size, needed) || !picture.texture.shown_by(gpu)) {
             let grown = need.expand2(clip.size() * 0.25).intersect(bounds);
             let (origin, size) = pixel_window(grown, ppp, max_side).unwrap_or(needed);
+            let pixels = size.map(|side| u32::try_from(side).unwrap_or(u32::MAX));
+            // A picture the GPU won't take, as after it refused a draw this size, falls back before
+            // anything is made for it, or painted: the meshes show the current ink.
+            if gpu.is_some_and(|maker| !maker.fits(pixels)) {
+                return false;
+            }
             let area = picture_area(origin, size, ppp);
             let shown = self.made_runs(ink, area, area, colours, ppp, options);
             let meshes = in_order(&ink.meshes, &shown).filter_map(|shape| if let egui::Shape::Mesh(mesh) = shape { Some(&**mesh) } else { None });
@@ -2014,7 +2020,6 @@ impl Marks {
                         PictureTexture::Gpu(picture) => Some(picture),
                         PictureTexture::Cpu(_) => None,
                     });
-                    let pixels = size.map(|side| u32::try_from(side).unwrap_or(u32::MAX));
                     // The draw goes before the picture's mesh: the window prepares it first.
                     let Some(draw) = maker.draw(&mut slot, meshes, origin, pixels, ppp) else { return false };
                     painter.add(draw);
