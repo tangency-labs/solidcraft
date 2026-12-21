@@ -26,6 +26,8 @@ struct App {
     panel_data: craft_plugin::ui::PanelData,
     saved_panel_data: Option<craft_plugin::ui::PanelData>,
     panel_visible: bool,
+    panel_controls: Option<craft_plugin::ui::ControlsSpec>,
+    saved_panel_controls: Option<craft_plugin::ui::ControlsSpec>,
     interactive: bool,
     forms: Vec<(String, Value)>,
     messages: Vec<(craft_plugin::LogLevel, String)>,
@@ -116,6 +118,7 @@ impl PluginHost for App {
         self.saved = Some(self.value);
         self.saved_user_data = Some(self.user_data.clone());
         self.saved_panel_data = Some(self.panel_data.clone());
+        self.saved_panel_controls = self.panel_controls.clone();
         self.begins += 1;
         Ok(())
     }
@@ -135,6 +138,7 @@ impl PluginHost for App {
         self.value = self.saved.take().unwrap();
         self.user_data = self.saved_user_data.take().unwrap();
         self.panel_data = self.saved_panel_data.take().unwrap();
+        self.panel_controls = self.saved_panel_controls.take();
         self.rollbacks += 1;
         self.forms.clear();
         Ok(())
@@ -151,6 +155,15 @@ impl PluginHost for App {
     fn ui_set_data(&mut self, panel: &str, updates: &[craft_plugin::ui::Datum]) -> Result<()> {
         assert_eq!(panel, "jobs");
         self.panel_data.set_data(updates)
+    }
+    fn ui_set_controls(&mut self, panel: &str, tree: &craft_plugin::ui::ControlsSpec, _runtime: &craft_plugin::RuntimeManifest) -> Result<()> {
+        assert_eq!(panel, "jobs");
+        self.panel_controls = Some(tree.clone());
+        Ok(())
+    }
+    fn ui_controls(&self, panel: &str) -> Option<craft_plugin::ui::ControlsSpec> {
+        assert_eq!(panel, "jobs");
+        self.panel_controls.clone()
     }
     fn ui_clear_data(&mut self, panel: &str) -> Result<()> {
         assert_eq!(panel, "jobs");
@@ -1355,6 +1368,7 @@ fn state<H: PluginHost>(app: H) -> State<H> {
         stopped_at: None,
         import: None,
         panels: None,
+        ui_runtime: None,
     }
 }
 #[test]
@@ -3656,4 +3670,84 @@ fn previous_control_interface_without_usage_still_loads_and_runs() {
     let mut app = App::default();
     run(&mut app, &manifest(), &bytes, "make", &json!({})).unwrap();
     assert_eq!((app.value, app.commits), (2, 1));
+}
+
+#[test]
+fn controls_component_describes_receives_events_and_replaces_its_tree() {
+    let mut manifest = panel_manifest();
+    manifest.capabilities.push("ui-controls@0.1".into());
+    let root = json!({"control":"column","id":"root","children":[
+        {"control":"label","id":"title","text":"Initial","role":"heading"},
+        {"control":"slider","id":"depth","label":"Depth","min":0.0,"max":10.0,"value":3.0,"on_change":"make"},
+        {"control":"button","id":"make","label":"Make","on_press":"make"}
+    ]});
+    let declarations = manifest.runtime.as_mut().unwrap().ui.as_mut().unwrap();
+    declarations.ui_version = 2;
+    declarations.panels[0].layout = serde_json::from_value(json!({"root":0,"nodes":[{"widget":{"controls":{"root":root}}}]})).unwrap();
+    let (package, version) = API.split_once('@').unwrap();
+    let source = include_str!("../controls_fixture.wat")
+        .replace("__PACKAGE__", package)
+        .replace("__VERSION__", version)
+        .replace("__COMMAND__", "app.write")
+        .replace("__COMMAND_LEN__", "9")
+        .replace("__ARGS__", "{}")
+        .replace("__ARGS_LEN__", "2");
+    let component = wat::parse_str(source).unwrap();
+    check_component(&manifest, &component, RuntimeOptions::default()).unwrap();
+    let mut undeclared = manifest.clone();
+    undeclared.capabilities.retain(|cap| cap != "ui-controls@0.1");
+    assert!(matches!(check_component(&undeclared, &component, RuntimeOptions::default()), Err(HostError::PermissionDenied { .. })));
+    let mut newer = manifest.clone();
+    newer.capabilities.retain(|cap| cap != "ui-controls@0.1");
+    newer.capabilities.push("ui-controls@0.2".into());
+    assert!(matches!(check_component(&newer, &component, RuntimeOptions::default()), Err(HostError::UnsupportedCapability { .. })));
+    let (_, described) = crate::describe_ui(App::default(), &manifest, &component);
+    assert_eq!(described.unwrap(), manifest.runtime.as_ref().unwrap().ui.clone().unwrap());
+    for (kind, path, value) in [
+        (craft_plugin::ui::EventKind::Press, "make", None),
+        (craft_plugin::ui::EventKind::Change, "depth", Some(craft_plugin::ui::UiValue::Number(5.0))),
+    ] {
+        let event = craft_plugin::ui::UiEvent { panel: "jobs".into(), event: kind, path: path.into(), row: None, value };
+        let (app, result) = crate::run_ui_event(App::default(), &manifest, &component, "make", &json!({}), &event);
+        result.unwrap();
+        assert_eq!(app.panel_controls.unwrap().root["children"][0]["text"], "Updated");
+        assert_eq!((app.value, app.commits), (1, 1));
+    }
+}
+
+#[test]
+fn flat_controls_reject_invalid_graphs_and_hostile_props() {
+    use panel_v3_ui::{ControlNode, ControlTree, Prop, PropValue};
+    let node = |id: &str, children: Vec<u32>| ControlNode { control: "column".into(), id: id.into(), props: vec![], children };
+    let reject = |root, nodes| {
+        assert!(ui_v3::control_tree(ControlTree { root, nodes }).is_err());
+    };
+    reject(0, vec![]);
+    reject(1, vec![node("root", vec![])]);
+    reject(0, vec![node("root", vec![1])]);
+    reject(0, vec![node("root", vec![0])]);
+    reject(0, vec![node("root", vec![1]), node("child", vec![0])]);
+    reject(0, vec![node("root", vec![1, 1]), node("child", vec![])]);
+    reject(0, vec![node("root", vec![]), node("unreachable", vec![])]);
+    for name in ["control", "id", "children"] {
+        let mut root = node("root", vec![]);
+        root.props.push(Prop { name: name.into(), value: PropValue::Text("reserved".into()) });
+        reject(0, vec![root]);
+    }
+    let mut duplicate = node("root", vec![]);
+    duplicate.props =
+        vec![Prop { name: "enabled".into(), value: PropValue::Flag(true) }, Prop { name: "enabled".into(), value: PropValue::Flag(false) }];
+    reject(0, vec![duplicate]);
+    for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut root = node("root", vec![]);
+        root.props.push(Prop { name: "value".into(), value: PropValue::Number(value) });
+        reject(0, vec![root]);
+    }
+    let mut too_many_props = node("root", vec![]);
+    too_many_props.props = (0..33).map(|i| Prop { name: format!("prop_{i}"), value: PropValue::Flag(true) }).collect();
+    reject(0, vec![too_many_props]);
+    reject(0, (0..513).map(|i| node(&format!("node-{i}"), vec![])).collect());
+    let chain = |count: u32| (0..count).map(|i| node(&format!("node-{i}"), if i + 1 < count { vec![i + 1] } else { vec![] })).collect();
+    assert!(ui_v3::control_tree(ControlTree { root: 0, nodes: chain(16) }).is_ok());
+    reject(0, chain(17));
 }

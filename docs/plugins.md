@@ -1715,8 +1715,7 @@ controls, drawn by the same functions as the built-in panels. The design is in
 }}}
 ```
 
-For now a `controls` layout is declared in `plugin.json` only: the WIT `ui` records have no
-`controls` case yet, so a component's `ui-provider.describe` can't return one. Each node has a
+Each node has a
 `control` and an `id` that is unique in the panel. A prop is a flag, a number,
 text or `{"bind": "/path"}` into the panel's data. `on_press` and `on_change` name entries in
 `runtime.entries` (entry names use dashes, like `set-coolant`); the event's `path` is the node's id, and a change carries the new value. A tree
@@ -1724,6 +1723,26 @@ naming a control or prop the app doesn't have draws the "needs a newer SolidCraf
 Rust plugins can build the tree with the generated `panel!` macro in
 [crates/ui-kit/plugin-ui/solidcraft_ui.rs](../crates/ui-kit/plugin-ui/solidcraft_ui.rs). Up to 512 nodes and
 16 levels.
+
+Compiled components can declare the same tree with `ui-controls@0.1`, alongside `ui@0.1` and
+`commands@0.2`. Target `panel-plugin-v3` in `craft:plugin@0.2.0`: import `ui-v3` and export
+`ui-provider-v3`. Set `runtime.ui.ui_version` to 2. The older `ui` and `ui-v2` interfaces remain
+unchanged. The install confirmation lists the new capability, and an older host refuses it with
+the existing update message before running code.
+
+WIT represents `widget.controls` as a `control-tree`: a root index and a list of `control-node`
+records. Each node has `control`, `id`, `props`, and child indexes. A prop has a name and one of
+`flag(bool)`, `number(f64)`, `text(string)`, or `bind(string)`. Prop names use the JSON spelling,
+such as `on_press`. The host converts this flat tree to the JSON form and applies the same shape,
+id, depth, size, text, binding, and entry checks. The component's initial `describe` must still
+match the approved manifest.
+
+During an entry, `ui-v3.set-controls(panel, tree)` replaces the tree in that panel's sole
+`controls` widget. It cannot turn an older widget layout into a controls panel, change another
+plugin's panels, or name undeclared entries. The host validates the replacement before retaining
+it. Tree and data changes share the entry's transaction: a failed entry leaves both as they were.
+Subsequent events resolve their node ids and entries against the current tree. Send `set-data`
+with bound values as usual; replacing the tree does not clear its data.
 
 ## Live screens on a face
 

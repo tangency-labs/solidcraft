@@ -1,0 +1,26 @@
+{
+  "en": {
+    "plugin_install.controls_capability": "Native controls panels (ui-controls@0.1)"
+  },
+  "ar": {
+    "plugin_install.controls_capability": "لوحات عناصر التحكم الأصلية (ui-controls@0.1)"
+  },
+  "de": {
+    "plugin_install.controls_capability": "Bedienfelder mit nativen Steuerelementen (ui-controls@0.1)"
+  },
+  "he": {
+    "plugin_install.controls_capability": "לוחות עם פקדים מקוריים (ui-controls@0.1)"
+  },
+  "ja": {
+    "plugin_install.controls_capability": "ネイティブコントロールのパネル (ui-controls@0.1)"
+  },
+  "ko": {
+    "plugin_install.controls_capability": "기본 컨트롤 패널 (ui-controls@0.1)"
+  },
+  "vi": {
+    "plugin_install.controls_capability": "Bảng điều khiển gốc (ui-controls@0.1)"
+  },
+  "zh": {
+    "plugin_install.controls_capability": "原生控件面板 (ui-controls@0.1)"
+  }
+}

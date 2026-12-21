@@ -233,6 +233,7 @@ pub const CAPABILITIES: &[(&str, (u32, u32))] = &[
     ("storage", (0, 1)),
     ("themes", (0, 1)),
     ("ui", (0, 1)),
+    ("ui-controls", (0, 1)),
     ("user-storage", (0, 1)),
 ];
 /// Older versions of [`CAPABILITIES`] the host still serves: plugins built against
@@ -539,6 +540,14 @@ pub trait PluginHost {
     /// discard these updates; successful updates are adopted once per rendered frame.
     fn ui_set_data(&mut self, _panel: &str, _updates: &[ui::Datum]) -> Result<()> {
         Err(HostError::Unsupported { reason: "plugin panels are unavailable".into() })
+    }
+    /// Replace the tree of a controls panel in the current transaction.
+    fn ui_set_controls(&mut self, _panel: &str, _controls: &ui::ControlsSpec, _runtime: &RuntimeManifest) -> Result<()> {
+        Err(HostError::Unsupported { reason: "plugin panels are unavailable".into() })
+    }
+    /// Return a retained tree for event routing after a successful earlier invocation.
+    fn ui_controls(&self, _panel: &str) -> Option<ui::ControlsSpec> {
+        None
     }
     /// Clear a declared panel's data, under the same transaction as the entry.
     fn ui_clear_data(&mut self, _panel: &str) -> Result<()> {
@@ -1723,6 +1732,9 @@ pub fn parse_manifest_with_layouts(
     }
     if manifest.runtime.as_ref().and_then(|runtime| runtime.ui.as_ref()).is_some() && !has_ui {
         return Err(invalid("runtime.ui", "panel declarations require ui@0.1"));
+    }
+    if manifest.capabilities.iter().any(|cap| cap == "ui-controls@0.1") && !has_ui {
+        return Err(invalid("capabilities", "ui-controls@0.1 requires ui@0.1 and static panel declarations"));
     }
     if !manifest.shaders.is_empty() {
         if !manifest.capabilities.iter().any(|capability| capability.starts_with("shaders@")) {

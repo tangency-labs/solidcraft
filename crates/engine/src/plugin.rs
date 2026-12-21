@@ -1037,7 +1037,10 @@ fn run_package(
         let file_read_folders = approved_file_folders(&approved, &rt.permissions.files, false);
         let file_folders = approved_file_folders(&approved, &rt.permissions.files, true);
         let host = SolidCraftHost { file_folders, file_read_folders, ..host };
-        let event = panels::event_for(&package.manifest, entry, ui_event)?;
+        let event = match host.session.plugin_state.panels.get(&package.manifest.id) {
+            Some(panel) => panels::event_for_declarations(&package.manifest, &panel.declarations, entry, ui_event)?,
+            None => panels::event_for(&package.manifest, entry, ui_event)?,
+        };
         let (host, result) = match event {
             Some(event) => craft_plugin_wasm::run_ui_event(host, &package.manifest, &package.component, entry, params, &event),
             None => craft_plugin_wasm::run(host, &package.manifest, &package.component, entry, params),
@@ -1474,6 +1477,15 @@ impl PluginHost for SolidCraftHost {
     }
     fn ui_set_data(&mut self, panel: &str, updates: &[ui::Datum]) -> craft_plugin::Result<()> {
         panels::set_data(self.transaction.as_mut(), panel, updates)
+    }
+    fn ui_set_controls(&mut self, panel: &str, controls: &ui::ControlsSpec, runtime: &RuntimeManifest) -> craft_plugin::Result<()> {
+        if self.session.plugin_state.listener_design.is_some() {
+            return Err(HostError::PermissionDenied { permission: "ui.set-controls from listener".into() });
+        }
+        panels::set_controls(self.transaction.as_mut(), panel, controls, runtime)
+    }
+    fn ui_controls(&self, panel: &str) -> Option<ui::ControlsSpec> {
+        panels::controls(self.transaction.as_ref().unwrap_or(&self.session), panel)
     }
     fn ui_clear_data(&mut self, panel: &str) -> craft_plugin::Result<()> {
         if self.session.plugin_state.listener_design.is_some() {

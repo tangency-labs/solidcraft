@@ -20,14 +20,19 @@ pub(super) fn validate_manifest(manifest: &Manifest, runtime: &craft_plugin::Run
     Ok(())
 }
 
-pub(super) fn check_imports(engine: &Engine, component: &Component, runtime: &craft_plugin::RuntimeManifest) -> Result<()> {
+pub(super) fn check_imports(engine: &Engine, component: &Component, runtime: &craft_plugin::RuntimeManifest, manifest: &Manifest) -> Result<()> {
+    if (super::panel_v3(engine, component) || component.component_type().imports(engine).any(|(name, _)| name.starts_with("craft:plugin/ui-v3@")))
+        && !manifest.capabilities.iter().any(|cap| cap.starts_with("ui-controls@0.1"))
+    {
+        return Err(HostError::PermissionDenied { permission: "ui-controls@0.1 is not declared".into() });
+    }
     if !enabled(runtime) {
         let package = craft_plugin::API.split_once('@').map(|(package, _)| package).unwrap_or(craft_plugin::API);
-        if component
-            .component_type()
-            .imports(engine)
-            .any(|(name, _)| name.starts_with(&format!("{package}/ui@")) || name.starts_with(&format!("{package}/ui-v2@")))
-        {
+        if component.component_type().imports(engine).any(|(name, _)| {
+            name.starts_with(&format!("{package}/ui@"))
+                || name.starts_with(&format!("{package}/ui-v2@"))
+                || name.starts_with(&format!("{package}/ui-v3@"))
+        }) {
             return Err(HostError::PermissionDenied { permission: "ui capability and panel declarations are not granted".into() });
         }
     }
@@ -93,8 +98,8 @@ fn zone(value: wit::DockZone) -> model::DockZone {
 fn button(value: wit::ButtonSpec) -> model::ButtonSpec {
     model::ButtonSpec { label: value.label, icon: value.icon, entry: value.entry, enabled: None }
 }
-fn widget(value: wit::Widget) -> model::Widget {
-    match value {
+fn widget(value: wit::Widget) -> Result<model::Widget> {
+    Ok(match value {
         wit::Widget::Group(children) => model::Widget::Group(children),
         wit::Widget::Tabs(tabs) => model::Widget::Tabs(tabs.into_iter().map(|tab| model::Tab { label: tab.label, child: tab.child }).collect()),
         wit::Widget::Split(split) => model::Widget::Split(model::SplitSpec { vertical: split.vertical, first: split.first, second: split.second }),
@@ -155,26 +160,28 @@ fn widget(value: wit::Widget) -> model::Widget {
         wit::Widget::Text(text) => model::Widget::Text(text),
         wit::Widget::Progress(path) => model::Widget::Progress(path),
         wit::Widget::EmptyState(text) => model::Widget::EmptyState(text),
-    }
+    })
 }
-fn declarations(value: wit::Declarations) -> model::Declarations {
-    model::Declarations {
+fn declarations(value: wit::Declarations) -> Result<model::Declarations> {
+    Ok(model::Declarations {
         ui_version: value.ui_version,
         panels: value
             .panels
             .into_iter()
-            .map(|panel| model::PanelSpec {
-                id: panel.id,
-                title: panel.title,
-                zones: panel.zones.into_iter().map(zone).collect(),
-                initially_visible: true,
-                default_height: None,
-                layout: model::Layout {
-                    root: panel.layout.root,
-                    nodes: panel.layout.nodes.into_iter().map(|node| model::Node { widget: widget(node.widget) }).collect(),
-                },
+            .map(|panel| {
+                Ok(model::PanelSpec {
+                    id: panel.id,
+                    title: panel.title,
+                    zones: panel.zones.into_iter().map(zone).collect(),
+                    initially_visible: true,
+                    default_height: None,
+                    layout: model::Layout {
+                        root: panel.layout.root,
+                        nodes: panel.layout.nodes.into_iter().map(|node| Ok(model::Node { widget: widget(node.widget)? })).collect::<Result<_>>()?,
+                    },
+                })
             })
-            .collect(),
+            .collect::<Result<_>>()?,
         workspaces: value
             .workspaces
             .into_iter()
@@ -201,7 +208,7 @@ fn declarations(value: wit::Declarations) -> model::Declarations {
                 on_exit: workspace.on_exit,
             })
             .collect(),
-    }
+    })
 }
 fn event(value: &model::UiEvent) -> wit::UiEvent {
     wit::UiEvent {
@@ -268,10 +275,23 @@ pub(super) fn call_entry<H: PluginHost + 'static>(
     store.data_mut().clock = clock;
     store.data_mut().effect = effect;
     let (guest, described) = described?;
-    let panels = match validate(declarations(described), runtime) {
+    let mut panels = match declarations(described).and_then(|value| validate(value, runtime)) {
         Ok(panels) => panels,
         Err(error) => return Ok(Err(error)),
     };
+    // Initial declarations remain approved; event dispatch uses the last accepted runtime tree.
+    for panel in &mut panels.panels {
+        if let Some(tree) = store.data().host.ui_controls(&panel.id) {
+            for node in &mut panel.layout.nodes {
+                if matches!(node.widget, model::Widget::Controls(_)) {
+                    node.widget = model::Widget::Controls(tree.clone());
+                }
+            }
+        }
+    }
+    if let Err(error) = panels.validate(runtime) {
+        return Ok(Err(error));
+    }
     if let Some(action) = action {
         if let Err(error) = action.validate() {
             return Ok(Err(error));
@@ -292,6 +312,7 @@ pub(super) fn call_entry<H: PluginHost + 'static>(
         }
     }
     store.data_mut().panels = Some(panels);
+    store.data_mut().ui_runtime = Some(runtime.clone());
     if let Some(action) = action
         && let Err(error) = panel_provider!(guest).call_on_event(&mut *store, &event(action))?
     {
@@ -324,6 +345,7 @@ pub(crate) fn describe<H: PluginHost + 'static>(
         }
         let stack = stack_bytes(&runtime.limits, options, false)?;
         let (engine, component) = compile(bytes, stack)?;
+        super::ui::check_imports(&engine, &component, runtime, manifest)?;
         if super::check_imports(&engine, &component)? != Wit::Current {
             return Err(component_error("ui requires the current WIT version"));
         }
@@ -362,6 +384,7 @@ pub(crate) fn describe<H: PluginHost + 'static>(
         deadline: GuestDeadline::new(limits.deadline_ms),
         import: None,
         panels: None,
+        ui_runtime: None,
     };
     let mut store = Store::new(&engine, state);
     let outcome = (|| {
@@ -384,7 +407,7 @@ pub(crate) fn describe<H: PluginHost + 'static>(
         if store.data().deadline.expired(Instant::now()) {
             return Err(deadline());
         }
-        validate(declarations(result), runtime)
+        declarations(result).and_then(|value| validate(value, runtime))
     })();
     let expired = store.data().deadline.expired(store.data().now());
     host = store.into_data().host;

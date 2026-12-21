@@ -81,6 +81,7 @@ fn link_host_query<H: PluginHost + 'static>(linker: &mut Linker<State<H>>, grant
 }
 include!(concat!(env!("OUT_DIR"), "/panels.rs"));
 include!(concat!(env!("OUT_DIR"), "/panels_v2.rs"));
+include!(concat!(env!("OUT_DIR"), "/panels_v3.rs"));
 include!(concat!(env!("OUT_DIR"), "/exporter.rs"));
 
 /// An exporter reads the design through commands and reports progress as it goes. An import the
@@ -315,6 +316,7 @@ struct State<H> {
     /// The file an importer reads and the design it writes; `None` for a command.
     import: Option<ImportState>,
     panels: Option<craft_plugin::ui::Declarations>,
+    ui_runtime: Option<craft_plugin::RuntimeManifest>,
 }
 struct ImportState {
     /// The folder of the file being imported, opened by the app's authority.
@@ -1247,6 +1249,7 @@ fn run_mode<H: PluginHost + 'static>(
     let user_storage = granted_capabilities.iter().any(|c| c.starts_with("user-storage@"));
     let (mut state, outcome) = execute(
         host,
+        manifest,
         runtime,
         entry,
         params,
@@ -1290,6 +1293,7 @@ fn run_mode<H: PluginHost + 'static>(
 #[allow(clippy::too_many_arguments)]
 fn execute<H: PluginHost + 'static>(
     host: H,
+    manifest: &Manifest,
     runtime: &craft_plugin::RuntimeManifest,
     entry: &craft_plugin::Entry,
     params: String,
@@ -1337,12 +1341,13 @@ fn execute<H: PluginHost + 'static>(
         limits: store_limits(limits, 10_000),
         import: None,
         panels: runtime.ui.clone(),
+        ui_runtime: None,
     };
     let mut store = Store::new(&engine, state);
     let outcome = (|| {
         prepare_store(&mut store, limits)?;
         let wit = check_imports(&engine, &component)?;
-        ui::check_imports(&engine, &component, runtime)?;
+        ui::check_imports(&engine, &component, runtime, manifest)?;
         if wit == Wit::V0_1 && ui::enabled(runtime) {
             return Err(component_error("ui requires the current WIT version"));
         }
@@ -1358,7 +1363,9 @@ fn execute<H: PluginHost + 'static>(
                 } else if runtime.is_exporter() {
                     exporter_bindings::ExporterPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)?;
                 } else if ui::enabled(runtime) {
-                    if panel_v2(&engine, &component) {
+                    if panel_v3(&engine, &component) {
+                        panel_v3_bindings::PanelPluginV3::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)?;
+                    } else if panel_v2(&engine, &component) {
                         panel_v2_bindings::PanelPluginV2::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)?;
                     } else {
                         panel_bindings::PanelPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)?;
@@ -1371,7 +1378,9 @@ fn execute<H: PluginHost + 'static>(
                 Ok(guest.craft_plugin_dialog_provider().call_update_fields(&mut store, &entry.name, &params)?.map_err(host_error))
             }
             Wit::Current if ui::enabled(runtime) => {
-                if panel_v2(&engine, &component) {
+                if panel_v3(&engine, &component) {
+                    ui_v3::call_entry(&engine, &mut store, &component, runtime, &entry.name, &params, event)
+                } else if panel_v2(&engine, &component) {
                     ui_v2::call_entry(&engine, &mut store, &component, runtime, &entry.name, &params, event)
                 } else {
                     ui::call_entry(&engine, &mut store, &component, runtime, &entry.name, &params, event)
@@ -1641,7 +1650,7 @@ pub(super) fn check_component(manifest: &Manifest, bytes: &[u8], options: Runtim
     let importer = runtime.is_importer();
     let (engine, component, _) = compile_fresh(bytes, stack_bytes(&runtime.limits, options, importer || runtime.is_exporter())?, cache().disk())?;
     let wit = check_imports(&engine, &component)?;
-    ui::check_imports(&engine, &component, runtime)?;
+    ui::check_imports(&engine, &component, runtime, manifest)?;
     let link = |e: wasmtime::Error| component_error(format!("{e:#}"));
     let hook = check_dialog_export(manifest, &engine, &component)?;
     if wit == Wit::V0_1 {
@@ -1665,7 +1674,9 @@ pub(super) fn check_component(manifest: &Manifest, bytes: &[u8], options: Runtim
         } else if ui::enabled(runtime)
             || manifest.capabilities.iter().any(|capability| capability.split_once('@').is_some_and(|(name, _)| name == "ui"))
         {
-            if panel_v2(&engine, &component) {
+            if panel_v3(&engine, &component) {
+                panel_v3_bindings::PanelPluginV3::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(link)?;
+            } else if panel_v2(&engine, &component) {
                 panel_v2_bindings::PanelPluginV2::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(link)?;
             } else {
                 panel_bindings::PanelPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(link)?;
@@ -1691,12 +1702,16 @@ pub(super) fn check_component(manifest: &Manifest, bytes: &[u8], options: Runtim
         exporter_bindings::ExporterPluginPre::new(linker.instantiate_pre(&component).map_err(link)?).map_err(link)?;
     } else if ui::enabled(runtime) || manifest.capabilities.iter().any(|capability| capability.split_once('@').is_some_and(|(name, _)| name == "ui"))
     {
-        if panel_v2(&engine, &component) {
+        if panel_v3(&engine, &component) {
+            panel_v3_bindings::PanelPluginV3::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(link)?;
+        } else if panel_v2(&engine, &component) {
             panel_v2_bindings::PanelPluginV2::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(link)?;
         } else {
             panel_bindings::PanelPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(link)?;
         }
-        if panel_v2(&engine, &component) {
+        if panel_v3(&engine, &component) {
+            panel_v3_bindings::PanelPluginV3Pre::new(linker.instantiate_pre(&component).map_err(link)?).map_err(link)?;
+        } else if panel_v2(&engine, &component) {
             panel_v2_bindings::PanelPluginV2Pre::new(linker.instantiate_pre(&component).map_err(link)?).map_err(link)?;
         } else {
             panel_bindings::PanelPluginPre::new(linker.instantiate_pre(&component).map_err(link)?).map_err(link)?;
@@ -2309,6 +2324,7 @@ fn run_import_or_dialog<H: PluginHost + 'static>(
         limits: store_limits(limits, 1_000_000),
         import: Some(import),
         panels: None,
+        ui_runtime: None,
     };
     let mut store = Store::new(&engine, state);
     let outcome = (|| {
@@ -2317,7 +2333,7 @@ fn run_import_or_dialog<H: PluginHost + 'static>(
         if dialog && wit != Wit::Current {
             return Err(component_error("dialog@0.1 needs the current WIT package"));
         }
-        ui::check_imports(&engine, &component, runtime)?;
+        ui::check_imports(&engine, &component, runtime, manifest)?;
         let response = with_interrupts(&engine, || match wit {
             Wit::V0_1 => v0_1::call_import(&engine, &mut store, &component, &entry.name, &file, &options),
             Wit::Current if dialog => {
@@ -2472,6 +2488,7 @@ pub(super) fn run_export<H: PluginHost + 'static>(
         limits: store_limits(limits, 1_000_000),
         import: None,
         panels: None,
+        ui_runtime: None,
     };
     let mut store = Store::new(&engine, state);
     let outcome = (|| {
@@ -2513,6 +2530,14 @@ pub(crate) mod screen;
 #[cfg(test)]
 mod tests;
 pub(crate) mod ui;
+mod ui_v3 {
+    include!(concat!(env!("OUT_DIR"), "/ui_v3.rs"));
+}
+
+fn panel_v3(engine: &Engine, component: &Component) -> bool {
+    component.component_type().exports(engine).any(|(name, _)| name.starts_with("craft:plugin/ui-provider-v3@"))
+}
+
 mod ui_v2 {
     include!(concat!(env!("OUT_DIR"), "/ui_v2.rs"));
 }
@@ -2539,13 +2564,19 @@ pub(crate) fn ui_describe<H: PluginHost + 'static>(
             return Err(HostError::Cancelled);
         }
         let (engine, component) = compile(bytes, stack_bytes(&runtime.limits, options, false)?)?;
-        Ok(panel_v2(&engine, &component))
+        Ok((panel_v3(&engine, &component), panel_v2(&engine, &component)))
     })();
-    let v2 = match prepared {
+    let (v3, v2) = match prepared {
         Ok(v2) => v2,
         Err(error) => return (host, Err(error)),
     };
-    if v2 { ui_v2::describe(host, manifest, bytes, options) } else { ui::describe(host, manifest, bytes, options) }
+    if v3 {
+        ui_v3::describe(host, manifest, bytes, options)
+    } else if v2 {
+        ui_v2::describe(host, manifest, bytes, options)
+    } else {
+        ui::describe(host, manifest, bytes, options)
+    }
 }
 
 mod v0_1;

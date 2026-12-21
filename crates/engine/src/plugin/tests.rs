@@ -9124,3 +9124,44 @@ fn a_plugin_screen_follows_its_body_through_a_rename() {
     let on = s.doc.plugin_screen(&world, "arcade").unwrap().unwrap();
     assert_eq!(on.body.name, "Case");
 }
+
+#[test]
+fn controls_replacement_is_transactional_and_routes_events_from_the_retained_tree() {
+    let mut manifest = panel_manifest();
+    manifest["capabilities"] = json!(["commands@0.2", "ui@0.1", "ui-controls@0.1"]);
+    manifest["runtime"]["ui"]["ui_version"] = json!(2);
+    manifest["runtime"]["ui"]["panels"][0]["layout"]["nodes"][0]["widget"] = json!({"controls":{"root":{
+        "control":"button", "id":"old", "label":"Make", "on_press":"make"
+    }}});
+    let parsed = parse_manifest(manifest.to_string().as_bytes(), "sample").unwrap();
+    let runtime = parsed.runtime.as_ref().unwrap();
+    let mut host = panel_host();
+    host.session.plugin_state.panels.get_mut("sample").unwrap().declarations = runtime.ui.clone().unwrap();
+    let tree = ui::ControlsSpec {
+        root: json!({"control":"column", "id":"root", "children":[
+            {"control":"label", "id":"heading", "text":"Ready", "role":"heading"},
+            {"control":"slider", "id":"depth", "label":"Depth", "min":0, "max":10, "value":2, "on_change":"make"},
+            {"control":"button", "id":"new", "label":"Make", "on_press":"make"}
+        ]}),
+    };
+    assert!(host.ui_set_controls("jobs", &tree, runtime).is_err());
+    host.begin_transaction().unwrap();
+    host.ui_set_controls("jobs", &tree, runtime).unwrap();
+    assert_eq!(host.ui_controls("jobs"), Some(tree.clone()));
+    host.rollback_transaction().unwrap();
+    assert_ne!(host.ui_controls("jobs"), Some(tree.clone()));
+    host.begin_transaction().unwrap();
+    host.ui_set_controls("jobs", &tree, runtime).unwrap();
+    let invalid = ui::ControlsSpec { root: json!({"control":"button", "id":"bad", "on_press":"undeclared"}) };
+    assert!(host.ui_set_controls("jobs", &invalid, runtime).is_err());
+    assert_eq!(host.ui_controls("jobs"), Some(tree.clone()));
+    host.commit_transaction().unwrap();
+    assert_eq!(host.ui_controls("jobs"), Some(tree));
+    let live = &host.session.plugin_state.panels["sample"].declarations;
+    for (path, kind) in [("new", ui::EventKind::Press), ("depth", ui::EventKind::Change)] {
+        let event = ui::UiEvent { panel: "jobs".into(), event: kind, path: path.into(), row: None, value: Some(ui::UiValue::Number(3.0)) };
+        assert!(panels::event_for_declarations(&parsed, live, "make", Some(&event)).is_ok());
+    }
+    let old = ui::UiEvent { panel: "jobs".into(), event: ui::EventKind::Press, path: "old".into(), row: None, value: None };
+    assert!(panels::event_for_declarations(&parsed, live, "make", Some(&old)).is_err());
+}

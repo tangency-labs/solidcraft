@@ -130,6 +130,23 @@ pub(super) fn set_data(session: Option<&mut Session>, panel: &str, updates: &[ui
     Ok(())
 }
 
+pub(super) fn set_controls(
+    session: Option<&mut Session>,
+    panel: &str,
+    controls: &ui::ControlsSpec,
+    runtime: &RuntimeManifest,
+) -> craft_plugin::Result<()> {
+    caller(session, panel)?.declarations.set_controls(panel, controls.clone(), runtime)
+}
+
+pub(super) fn controls(session: &Session, panel: &str) -> Option<ui::ControlsSpec> {
+    let package = session.plugin_state.panels.get(session.plugin_state.ui_caller.as_ref()?)?;
+    package.declarations.panel(panel)?.layout.nodes.iter().find_map(|node| match &node.widget {
+        ui::Widget::Controls(controls) => Some(controls.clone()),
+        _ => None,
+    })
+}
+
 /// Count the logical snapshots, including pending frame updates, before retaining them.
 pub fn check_retained_data(session: &Session) -> craft_plugin::Result<()> {
     let data: BTreeMap<_, BTreeMap<_, _>> = session
@@ -187,6 +204,17 @@ pub(super) fn event_for(manifest: &Manifest, entry: &str, event: Option<&ui::UiE
         .as_ref()
         .and_then(|runtime| runtime.ui.as_ref())
         .ok_or_else(|| HostError::InvalidInput { field: "ui_event".into(), reason: "the plugin does not declare a panel UI".into() })?;
+    event_for_declarations(manifest, declarations, entry, Some(event))
+}
+
+#[cfg(any(test, all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+pub(super) fn event_for_declarations(
+    manifest: &Manifest,
+    declarations: &ui::Declarations,
+    entry: &str,
+    event: Option<&ui::UiEvent>,
+) -> Result<Option<ui::UiEvent>> {
+    let Some(event) = event else { return Ok(None) };
     event.validate()?;
     let panel = declarations.panel(&event.panel).ok_or_else(|| error("unknown panel event target"))?;
     let command = format!("{}.{}", manifest.id, entry);
