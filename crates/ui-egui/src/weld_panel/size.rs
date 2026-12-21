@@ -1,8 +1,8 @@
-//! Approved figure-left, expression-column-right size layout.
+//! The Size section: the sketch on top, then one labelled row per size the weld takes now.
 use super::*;
-use crate::tool_form::{Content, Field, Report};
+use crate::tool_form::Field;
 
-use solidcraft_ui_intent::form::weld::SizeRow;
+use solidcraft_ui_intent::form::weld::{SizeRow, SizeSection};
 
 fn equal_leg(source: &str, by_leg: bool) -> Option<f64> {
     let source = crate::ui_kit::parse_number(source).filter(|v| *v > 0.0)?;
@@ -10,147 +10,397 @@ fn equal_leg(source: &str, by_leg: bool) -> Option<f64> {
     value.is_finite().then_some(value)
 }
 
+#[allow(dead_code)]
 pub(in crate::weld_panel) fn leg_hint(state: &WeldPanelState) -> Option<String> {
     let (source, letter) = if state.size_by_leg { (&state.size.z, tr!("ui.weld.dim.a")) } else { (&state.size.a, tr!("ui.weld.dim.z")) };
     let value = equal_leg(source, state.size_by_leg)?;
     Some(tr!("ui.weld.size.equal_leg", letter = letter, value = &format!("{value:.3}")))
 }
 
-pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState) {
-    group(host, "size", |sink| {
-        if state.weld_type == WeldType::Fillet {
-            render(
-                sink,
-                [Field::binary("size_by_leg", tr!("ui.weld.section.size"), &mut state.size_by_leg, [tr!("ui.weld.dim.a"), tr!("ui.weld.dim.z")])],
-            );
+/// A number as size text: three decimals at most, no trailing zeros.
+fn tidy(value: f64) -> String {
+    let text = format!("{value:.3}");
+    if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.').to_owned() } else { text }
+}
+
+/// The equal leg the fillet has from its a or z box: what an unequal leg left empty falls back to.
+fn kept_leg(state: &WeldPanelState) -> Option<f64> {
+    let typed = crate::ui_kit::parse_number(if state.size_by_leg { &state.size.z } else { &state.size.a }).filter(|v| *v > 0.0)?;
+    Some(if state.size_by_leg { typed } else { typed * std::f64::consts::SQRT_2 })
+}
+
+/// The equal leg as the text an empty unequal-leg box shows; empty when the fillet has none.
+pub(super) fn kept_leg_text(state: &WeldPanelState) -> String {
+    kept_leg(state).map(tidy).unwrap_or_default()
+}
+
+/// The text of the a or z box, whichever sizes the fillet now.
+pub(super) fn equal_size(state: &WeldPanelState) -> &str {
+    if state.size_by_leg { &state.size.z } else { &state.size.a }
+}
+
+/// A and z describe the same equal-leg fillet: after an edit of the one shown, the other
+/// follows. `before` is the shown one's text before the rows were drawn, so merely opening a
+/// design or selecting a dimension preserves its authored text.
+pub(super) fn follow_leg(state: &mut WeldPanelState, before: &str) {
+    let by_leg = state.size_by_leg;
+    let values = &mut state.size;
+    let (source, other) = if by_leg { (&values.z, &mut values.a) } else { (&values.a, &mut values.z) };
+    if source.as_str() != before
+        && let Some(value) = equal_leg(source, by_leg)
+    {
+        *other = value.to_string();
+    }
+}
+
+/// What a size is, in words; the row's label ends with its letter. English for now (the text
+/// moves to the message catalogs before the weld tool ships).
+fn words(weld_type: WeldType, face: Face, letter: &str) -> &'static str {
+    match (weld_type, letter) {
+        (_, "a") => "Throat",
+        (_, "z") => "Leg",
+        (_, "z1") => "Leg on the first part",
+        (_, "z2") => "Leg on the second part",
+        (_, "h") if face == Face::Concave => "Face depth",
+        (_, "h") => "Face height",
+        (WeldType::Fillet, "s") => "Throat with penetration",
+        (WeldType::Seam, "s") => "Depth into the web",
+        (_, "s") => "Depth",
+        (_, "d") => "Diameter",
+        // a surfacing job's own words: each bead's width, how far it laps the one before, and
+        // the height of a layer of beads
+        (WeldType::Surfacing, "w") => "Bead width",
+        (WeldType::Surfacing, "n") => "Layers (multiple passes)",
+        // a touching mitre's toes, w apart across the mitre (B18)
+        (WeldType::Butt, "w") => "Toe width",
+        (_, "w") => "Width",
+        (WeldType::Surfacing, "o") => "Bead overlap",
+        (_, "o") => "Toe overlap",
+        (WeldType::Surfacing, "t") => "Layer height",
+        // (a flare groove's rounds are as far across)
+        (WeldType::Butt, "t") => "Plate thickness",
+        (_, "t") => "Layer thickness",
+        (_, "l") => "Tack length",
+        (_, "e") => "Spacing",
+        (_, "n") => "Number",
+        _ => "",
+    }
+}
+
+/// What an empty box stands for: the value the weld is built with when nothing is typed.
+fn placeholder<'a>(weld_type: WeldType, letter: &str, leg: &'a str) -> &'a str {
+    match (weld_type, letter) {
+        (WeldType::Fillet, "z1" | "z2") | (WeldType::Butt, "t") => leg,
+        (WeldType::Fillet | WeldType::Butt, "h") => "1",
+        (WeldType::Butt, "s") => "3",
+        (WeldType::Butt, "o") => "2",
+        (WeldType::Butt, "w") => "4",
+        (WeldType::Surfacing, "w") => "6",
+        (WeldType::Surfacing, "n") => "1",
+        (WeldType::Edge, "w") => "both edges",
+        (WeldType::Surfacing, "o") => "half a row",
+        _ => "",
+    }
+}
+
+/// One labelled row for each of `letters`, in that order, over the panel's own size boxes, and
+/// the panel's request for the keyboard. `leg` is what an empty unequal-leg box shows.
+pub(super) fn size_rows<'a>(
+    state: &'a mut WeldPanelState,
+    letters: &[&'static str],
+    leg: &'a str,
+) -> (Vec<SizeRow<'a>>, &'a mut Option<&'static str>) {
+    let (weld_type, face) = (state.weld_type, state.face);
+    // the design's unit, as the boxes read their bare numbers (item 18)
+    let unit: &'a str = if state.unit.0 == "mm" { tr!("ui.weld.mm") } else { state.unit.0.as_str() };
+    // (h1 and h2, a face set on each half, have their boxes under Advanced)
+    let SizeValues { a, z, z1, z2, h, h1: _, h2: _, s, d, n, l, e, t, w } = &mut state.size;
+    let mut boxes = [
+        ("a", Some(a)),
+        ("z", Some(z)),
+        ("z1", Some(z1)),
+        ("z2", Some(z2)),
+        ("h", Some(h)),
+        ("s", Some(s)),
+        ("d", Some(d)),
+        ("n", Some(n)),
+        ("l", Some(l)),
+        ("e", Some(e)),
+        ("t", Some(t)),
+        ("w", Some(w)),
+        ("o", Some(&mut state.overlap)),
+    ];
+    let mut rows = Vec::new();
+    for letter in letters.iter().copied() {
+        if let Some(value) = boxes.iter_mut().find(|slot| slot.0 == letter).and_then(|slot| slot.1.take()) {
+            rows.push(SizeRow {
+                name: letter,
+                label: words(weld_type, face, letter),
+                letter: Some(letter),
+                value,
+                placeholder: placeholder(weld_type, letter, leg),
+                unit: if letter == "n" { tr!("ui.weld.unit.count") } else { unit },
+                hint: (weld_type == WeldType::Spot && letter == "d").then_some("ui.weld.size.proposed"),
+            });
         }
-        if state.weld_type == WeldType::Butt {
-            let keys: Vec<_> = solidcraft_engine::doc::weld::GROOVES.iter().map(|shape| format!("ui.weld.groove.{shape}")).collect();
-            let labels: Vec<_> = keys.iter().map(|key| tr(key)).collect();
-            render(sink, [Field::choice("groove", tr!("ui.weld.groove"), &mut state.groove, &labels)]);
-            let mut selected = usize::from(state.partial_penetration);
-            let options = [tr!("ui.weld.penetration.full"), tr!("ui.weld.penetration.partial")];
-            let shape_notice = [Report::Note("ui.weld.symbol.shape_unavailable".into(), tr!("ui.weld.symbol.shape_unavailable").into())];
-            let mut fields = vec![Field::segments("penetration", "", &mut selected, &options, &[])];
-            if state.groove > 1 {
-                fields.push(Field::content("shape_unavailable", Content::Report(&shape_notice)));
+    }
+    (rows, &mut state.focus_dimension)
+}
+
+/// A fillet is sized by its throat, by its equal leg, or by two legs of its own.
+fn fillet_mode(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
+    // a weld saved with a leg of its own opens sized by its legs
+    if state.legs_unequal() {
+        state.unequal_legs = true;
+    }
+    let current = if state.unequal_legs { 2 } else { usize::from(state.size_by_leg) };
+    let mut selected = current;
+    render(
+        sink,
+        [Field::segments(
+            "size_mode",
+            "Sized by",
+            &mut selected,
+            &["Throat a", "Leg z", "Unequal legs"],
+            &["weld:size_mode:throat", "weld:size_mode:leg", "weld:size_mode:legs"],
+        )],
+    );
+    if selected == current {
+        return;
+    }
+    if selected == 2 {
+        state.unequal_legs = true;
+        // start from the equal fillet the panel had
+        if let Some(leg) = kept_leg(state) {
+            let text = tidy(leg);
+            for value in [&mut state.size.z1, &mut state.size.z2] {
+                if value.trim().is_empty() {
+                    *value = text.clone();
+                }
             }
-            render(sink, fields);
-            state.partial_penetration = selected == 1;
         }
-        let figure_state = crate::weld_figures::from_panel(state);
-        let mut rows = Vec::new();
-        let values = &mut state.size;
-        let by_leg = state.size_by_leg;
-        let before = (state.weld_type == WeldType::Fillet).then(|| if by_leg { values.z.clone() } else { values.a.clone() });
-        let figure = match state.weld_type {
-            WeldType::Fillet => {
-                if state.size_by_leg {
-                    rows.push(SizeRow { name: "z", value: &mut values.z, hint: None });
-                } else {
-                    rows.push(SizeRow { name: "a", value: &mut values.a, hint: None });
-                }
-                SizeFigure::Fillet
-            }
-            WeldType::Butt => {
-                rows.push(SizeRow { name: "h", value: &mut values.h, hint: None });
-                if state.partial_penetration {
-                    rows.push(SizeRow { name: "s", value: &mut values.s, hint: None });
-                }
-                SizeFigure::Groove
-            }
-            WeldType::Spot => {
-                rows.push(SizeRow { name: "d", value: &mut values.d, hint: Some("ui.weld.size.proposed") });
-                SizeFigure::Spot
-            }
-            WeldType::Plug => {
-                rows.push(SizeRow { name: "h", value: &mut values.h, hint: Some("ui.weld.size.hole") });
-                SizeFigure::Plug
-            }
-            WeldType::Stud => {
-                rows.push(SizeRow { name: "d", value: &mut values.d, hint: None });
-                SizeFigure::Stud
-            }
-            WeldType::Surfacing => {
-                rows.push(SizeRow { name: "t", value: &mut values.t, hint: None });
-                SizeFigure::Overlay
-            }
-            WeldType::Tack => {
-                rows.push(SizeRow { name: "l", value: &mut values.l, hint: None });
-                if state.tack_mode == 0 {
-                    rows.push(SizeRow { name: "e", value: &mut values.e, hint: None });
-                }
-                if state.tack_mode == 1 {
-                    rows.push(SizeRow { name: "n", value: &mut values.n, hint: None });
-                }
-                SizeFigure::Tack
-            }
-            WeldType::Edge => {
-                rows.push(SizeRow { name: "w", value: &mut values.w, hint: Some("ui.weld.size.edge_width") });
-                SizeFigure::Edge
-            }
-            WeldType::Seam => {
-                rows.push(SizeRow { name: "w", value: &mut values.w, hint: None });
-                SizeFigure::Seam
-            }
-        };
-        let mut selected = None;
+    } else {
+        state.unequal_legs = false;
+        state.size_by_leg = selected == 1;
+        state.size.z1.clear();
+        state.size.z2.clear();
+    }
+}
+
+/// A groove weld goes through the plates, or to a depth.
+fn penetration(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
+    let mut selected = usize::from(state.partial_penetration);
+    let options = [tr!("ui.weld.penetration.full"), tr!("ui.weld.penetration.partial")];
+    render(sink, [Field::segments("penetration", "Penetration", &mut selected, &options, &[])]);
+    state.partial_penetration = selected == 1;
+}
+
+/// A surfacing layer is one smooth layer, or rows laid side by side.
+/// Chosen under Builds as.
+fn surfacing_rows(state: &mut WeldPanelState) {
+    if !state.surfacing_rows {
+        // one smooth layer: no row width and no overlap are kept or sent
+        state.size.w.clear();
+        state.overlap.clear();
+    }
+}
+
+/// A floating groove's own sizes beside its thickness: its width, gap, angle, root face and
+/// radius, each box showing what ISO 9692-1:2004 gives the groove while it is empty. The width and
+/// the angle set each other.
+fn groove_sizes(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
+    use solidcraft_engine::doc::weld_float::angle_for_width;
+    let dims = state.groove_dims();
+    // the dimensions are mm; the boxes show the design's unit (item 18)
+    let (scale, unit) = (state.unit.1, state.unit.0.clone());
+    let shown = |v: Option<f64>| v.map(|v| tidy(v / scale)).unwrap_or_default();
+    let (width_label, gap_label, face_label, radius_label) =
+        (format!("Width at the top W, {unit}"), format!("Root gap b, {unit}"), format!("Root face c, {unit}"), format!("Root radius R, {unit}"));
+    // the width follows the other sizes; what is typed in its own box stands until they change
+    let from = format!("{} {:?} {:?}", state.groove, state.float_depth(), state.groove_asked());
+    if state.width_from != from {
+        state.groove_width = shown(dims.map(|d| d.width));
+        state.width_from = from;
+    }
+    // (a square groove is as wide as its gap, a flare groove as its rounds and its gap leave it)
+    let angled = dims.is_none_or(|d| d.angle.is_some());
+    let mut typed = false;
+    if angled {
+        render(sink, [Field::tracked_text("groove_width", &width_label, &mut state.groove_width, "", &mut typed)]);
+    }
+    if typed
+        && let (Some(width), Some(depth)) = (state.mm(&state.groove_width), state.float_depth())
+        && let Ok(angle) = angle_for_width(state.groove_name(), depth, &state.groove_asked(), width)
+    {
+        state.float_angle = tidy(angle);
+        state.width_from = format!("{} {:?} {:?}", state.groove, state.float_depth(), state.groove_asked());
+    }
+    let own = |read: fn(&solidcraft_engine::doc::weld_float::GrooveDims) -> Option<f64>| shown(dims.as_ref().and_then(read));
+    let gap = own(|d| Some(d.gap));
+    render(sink, [Field::text("root_gap", &gap_label, &mut state.root_gap, &gap)]);
+    if angled {
+        // a V's, Y's or X's opens both plates; the rest is each plate's own
+        let label = if matches!(state.groove_name(), "v" | "y" | "x") { "Opening angle α, °" } else { "Bevel angle β, °" };
+        let (angle, face) = (own(|d| d.angle), own(|d| d.root_face));
         render(
             sink,
-            [Field::accessory(
-                "size_figure",
-                crate::tool_form::Accessory::WeldSize(solidcraft_ui_intent::form::weld::SizeSection {
-                    figure,
-                    geometry: figure_state,
-                    rows,
-                    focus: &mut state.focus_dimension,
-                    selected: &mut selected,
-                }),
-            )],
+            [Field::text("float_angle", label, &mut state.float_angle, &angle), Field::text("root_face", &face_label, &mut state.root_face, &face)],
         );
-        // A and z describe the same equal-leg fillet. Convert only on an actual numeric edit;
-        // merely opening a design or selecting a dimension preserves its authored text.
+    }
+    if matches!(state.groove_name(), "u" | "j" | "uu" | "jj") {
+        let radius = own(|d| d.radius);
+        render(sink, [Field::text("root_radius", &radius_label, &mut state.root_radius, &radius)]);
+    }
+    let hint = match state.groove_name() {
+        "flare_v" | "flare_bevel" => "The weld lies between rounds t across, flush with their tops. They touch unless a gap is typed.",
+        _ => "An empty box takes its value from ISO 9692-1:2004. The symbol carries the gap and the whole opening angle.",
+    };
+    render(sink, [Field::hint("float_groove", hint)]);
+}
+
+/// The section sketch of a weld type.
+pub(super) fn figure(weld_type: WeldType) -> SizeFigure {
+    match weld_type {
+        WeldType::Fillet => SizeFigure::Fillet,
+        WeldType::Butt => SizeFigure::Groove,
+        WeldType::Edge => SizeFigure::Edge,
+        WeldType::Plug => SizeFigure::Plug,
+        WeldType::Spot => SizeFigure::Spot,
+        WeldType::Seam => SizeFigure::Seam,
+        WeldType::Stud => SizeFigure::Stud,
+        WeldType::Surfacing => SizeFigure::Overlay,
+        WeldType::Tack => SizeFigure::Tack,
+    }
+}
+
+pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState, event: &mut crate::weld_panel::WeldPanelEvent) {
+    group(host, "size", |sink| {
+        match state.weld_type {
+            WeldType::Fillet => fillet_mode(sink, state),
+            WeldType::Butt => penetration(sink, state),
+            WeldType::Surfacing => surfacing_rows(state),
+            WeldType::Edge | WeldType::Plug | WeldType::Spot | WeldType::Seam | WeldType::Stud | WeldType::Tack => {}
+        }
+        let figure = figure(state.weld_type);
+        // one row for each size the weld takes now, in the order the sketch names them
+        let letters = state.size_letters();
+        let figure_state = crate::weld_figures::from_panel(state);
+        // what an empty leg box, or a floating groove's empty thickness box, stands for
+        let leg = match state.weld_type {
+            WeldType::Butt => tidy(solidcraft_engine::doc::weld_float::basic_depth(state.groove_name())),
+            _ => kept_leg_text(state),
+        };
+        let before = (state.weld_type == WeldType::Fillet).then(|| equal_size(state).to_owned());
+        {
+            let (rows, focus) = size_rows(state, &letters, &leg);
+            render(
+                sink,
+                [Field::accessory(
+                    "size_figure",
+                    crate::tool_form::Accessory::WeldSize(SizeSection { sketch: Some((figure, figure_state)), rows, focus, reveal: false }),
+                )],
+            );
+        }
         if let Some(before) = before {
-            let (source, other) = if by_leg { (&values.z, &mut values.a) } else { (&values.a, &mut values.z) };
-            if *source != before
-                && let Some(value) = equal_leg(source, by_leg)
-            {
-                *other = value.to_string();
+            follow_leg(state, &before);
+        }
+        // a floating weld (T79): its angle and which side of the sketch it stands on
+        if state.floating && state.weld_type.floats() {
+            let hint = match state.weld_type {
+                WeldType::Fillet => {
+                    render(sink, [Field::text("float_angle", "Angle between the legs, °", &mut state.float_angle, "90")]);
+                    return;
+                }
+                WeldType::Butt => {
+                    groove_sizes(sink, state);
+                    return;
+                }
+                WeldType::Edge => "A cap over plate edges whose tops are the sketch: type its width w.",
+                WeldType::Tack => "Domes laid along the sketch, by pitch or count.",
+                _ => "A layer over each contour picked, its holes left out.",
+            };
+            render(sink, [Field::hint("float_hint", hint)]);
+            return;
+        }
+        // what the sketch and the labels cannot say (English for now)
+        match state.weld_type {
+            WeldType::Fillet => {
+                if state.legs_unequal() {
+                    render(sink, [Field::hint("legs_hint", "A leg left empty takes the equal size shown in its box.")]);
+                }
+                // the size measured once (T355) up to an edge, a face or a corner: a pick box in
+                // its own colour; the pick made while it is active is measured and taken out again
+                let active = state.size_target_active;
+                let help = "Pick the joint, click this box, then pick the edge, face or corner the weld should reach. The size is measured once and does not follow that pick.";
+                let pick = solidcraft_ui_intent::form::GeometryPick {
+                    label: solidcraft_ui_text::tr_label("Size up to"),
+                    prompt: if active { "Pick an edge, face or corner" } else { "Click, then pick what the weld reaches" },
+                    help,
+                    active,
+                    filled: false,
+                    available: true,
+                    clearable: false,
+                    expanded: None,
+                    chain: None,
+                    listed: None,
+                    colour: Some(crate::weld_panel::pick_ink(2)),
+                };
+                let mut outcome = solidcraft_ui_intent::form::PickOutcome::default();
+                render(
+                    sink,
+                    [Field::accessory("size_up_to", crate::tool_form::Accessory::GeometryPick(&pick, &mut outcome))
+                        .target("dialog:action:size_up_to")],
+                );
+                if outcome.activate {
+                    *event = crate::weld_panel::WeldPanelEvent::SizeUpTo;
+                }
             }
-        }
-        if state.weld_type == WeldType::Fillet
-            && let Some(letter @ ("a" | "z")) = selected
-        {
-            state.size_by_leg = letter == "z";
-        }
-        if state.weld_type == WeldType::Fillet
-            && let Some(hint) = leg_hint(state)
-        {
-            let rows = [Report::Note("equal_leg".into(), hint)];
-            render(sink, [Field::content("equal_leg", Content::Report(&rows))]);
-        }
-        advanced(sink, state);
-        let mut notices = Vec::new();
-        if !matches!(state.weld_type, WeldType::Fillet | WeldType::Butt) {
-            let id = "ui.weld.symbol.type_unavailable";
-            notices.push(Report::Note(id.into(), tr(id).into()));
-        }
-        if state.weld_type == WeldType::Fillet && (!state.size.z1.trim().is_empty() || !state.size.z2.trim().is_empty()) {
-            let id = "ui.weld.symbol.legs_unavailable";
-            notices.push(Report::Note(id.into(), tr(id).into()));
-        }
-        if state.symbol_standard == "aws_a2_4_2020"
-            && match state.weld_type {
-                WeldType::Fillet => !state.size_by_leg || !state.size.s.trim().is_empty() || state.spans,
-                WeldType::Butt => state.partial_penetration,
-                WeldType::Edge | WeldType::Plug | WeldType::Spot | WeldType::Seam | WeldType::Stud | WeldType::Surfacing | WeldType::Tack => false,
+            WeldType::Butt => {
+                render(
+                    sink,
+                    [Field::hint("groove_from_parts", "The bead fills the groove as the plates are modelled: bevel the plates to change its shape.")],
+                );
             }
-        {
-            let id = "ui.weld.symbol.size_unavailable";
-            notices.push(Report::Note(id.into(), tr(id).into()));
-        }
-        if !notices.is_empty() {
-            render(sink, [Field::content("symbol_notices", Content::Report(&notices))]);
+            WeldType::Plug => {
+                render(sink, [Field::hint("size_hole", tr!("ui.weld.size.hole"))]);
+            }
+            WeldType::Stud if state.stud_picked => {
+                render(sink, [Field::hint("size_stud", "The stud's size comes from the stud part picked.")]);
+            }
+            WeldType::Stud => {
+                render(sink, [Field::hint("size_stud", "No stud part picked: a stud of this diameter is placed at the click.")]);
+            }
+            WeldType::Surfacing if state.surfacing_rows => {
+                // what one bead lays with this process and position, from the standard
+                let position = (!state.position.trim().is_empty()).then_some(state.position.trim());
+                let limits = solidcraft_engine::doc::weld_passes::pass_limits(Some(&state.process), position, false);
+                let hint = match limits {
+                    Some(l) => format!(
+                        "Beads of this width lie side by side, each lapping over the one before. One bead lays up to {:.0} mm high{} ({}).",
+                        l.fill,
+                        l.width.map(|w| format!(" and {w:.0} mm wide")).unwrap_or_default(),
+                        l.table
+                    ),
+                    None => "Beads of this width lie side by side, each lapping over the one before.".to_owned(),
+                };
+                render(sink, [Field::hint("rows_hint", &hint)]);
+            }
+            WeldType::Surfacing => {
+                render(sink, [Field::hint("rows_hint", "One smooth layer over the faces picked.")]);
+            }
+            WeldType::Tack => match state.tack_mode {
+                0 => {
+                    render(sink, [Field::hint("tack_hint", "Spacing: from one tack's start to the next one's.")]);
+                }
+                1 => {
+                    render(sink, [Field::hint("tack_hint", "The tacks are spread evenly along the joint.")]);
+                }
+                _ => {}
+            },
+            WeldType::Edge => {
+                render(sink, [Field::hint("size_edge", "The bead covers both plate edges: its width comes from the plates.")]);
+            }
+            WeldType::Spot | WeldType::Seam => {}
         }
     });
 }
