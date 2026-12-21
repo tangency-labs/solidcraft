@@ -501,6 +501,17 @@ fn browser_nested_tree_renders_indent_guides_in_both_themes() {
 
 #[test]
 fn forms_tool_actions_stay_visible_while_settings_scroll() {
+    // Frames until `handle` is laid out: under CI load the Form's card can take longer than a
+    // fixed count of frames (#35884).
+    fn until_shown(h: &mut Harness, handle: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while scenario::handle_at(handle).is_none() {
+            assert!(std::time::Instant::now() < deadline, "{handle} is never shown");
+            h.frame();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     fn open_tool(h: &mut Harness, handle: &str) {
         // Topology is under the card's More, after the primitive and refinement controls.
         h.call("ui.resize", json!({"width":1280,"height":2200}));
@@ -510,12 +521,14 @@ fn forms_tool_actions_stay_visible_while_settings_scroll() {
                 break;
             }
             if scenario::handle_at("forms.prototype.topology_section").is_none() {
+                until_shown(h, "forms_card:more");
                 h.step(&json!({"click":{"handle":"forms_card:more"}})).unwrap();
-                h.frames(10);
             }
+            until_shown(h, "forms.prototype.topology_section");
             h.step(&json!({"click":{"handle":"forms.prototype.topology_section"}})).unwrap();
         }
         h.frames(5);
+        until_shown(h, handle);
         h.step(&json!({"click":{"handle":handle}})).unwrap();
         assert!(h.app.session.forms_prototype.as_ref().unwrap().has_tool_preview(), "{handle}");
     }
