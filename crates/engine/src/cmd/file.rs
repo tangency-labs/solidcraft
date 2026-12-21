@@ -10560,6 +10560,54 @@ Shape { geometry Box { size 2 2 2 } }",
         assert_eq!(opened.model.state().bodies.len(), 2);
     }
 
+    /// A pattern copy with no material of its own takes its seed's. Kept as saved on open (a
+    /// Remove feature and a base feature), it is no copy any more: it keeps the seed's material
+    /// as its own, so the part's mass does not change; Undo gives the rebuilt copy, still
+    /// inheriting.
+    #[test]
+    fn a_copy_kept_as_saved_keeps_the_material_it_inherited() {
+        let dir = tempfile::tempdir().unwrap();
+        let build = |spacing: f64| {
+            let mut s = Session::default();
+            s.execute("solid.box", &json!({"body_name": "Block", "length": 10, "width": 10, "height": 10, "center": [0, 0, 5], "operation": "new"}))
+                .unwrap();
+            s.execute("solid.pattern.rectangular", &json!({"bodies": ["Block"], "dir1": [1, 0, 0], "count1": 2, "spacing1": spacing})).unwrap();
+            s.execute("material.assign", &json!({"bodies": ["Block"], "material": "Steel"})).unwrap();
+            s
+        };
+        let measure = |s: &mut Session| -> (f64, Vec<(String, String)>) {
+            let m = s.execute("inspect.measure", &json!({})).unwrap();
+            let bodies = m["bodies"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|b| (b["name"].as_str().unwrap_or_default().to_string(), b["material"].as_str().unwrap_or_default().to_string()))
+                .collect();
+            (m["total"]["mass_g"].as_f64().unwrap(), bodies)
+        };
+        let mut s = build(25.0);
+        assert!(!s.doc.materials.contains_key("Block (2)"), "the copy inherits: {:?}", s.doc.materials);
+        assert_eq!(s.doc.body_material("Block (2)"), "Steel");
+        let (mass, _) = measure(&mut s);
+        // The other build placed the copy 30 mm away: the copy differs, the seed does not.
+        let other = build(30.0);
+        let path = with_stale_model(dir.path(), "copy.sc", &s.doc, &other.model.saved(&other.doc).unwrap());
+        let mut opened = Session::default();
+        let reply = opened.execute("doc.open", &json!({"path": path})).unwrap();
+        assert!(opened.doc.find_feature("Block (2) Saved Model").is_some(), "{reply}");
+        assert!(opened.doc.find_feature("Block Saved Model").is_none(), "{reply}");
+        assert_eq!(opened.doc.body_material("Block (2)"), "Steel", "{:?}", opened.doc.materials);
+        assert_eq!(opened.doc.body_material("Block"), "Steel");
+        let (kept_mass, bodies) = measure(&mut opened);
+        assert_eq!(bodies.len(), 2, "{bodies:?}");
+        assert!(bodies.iter().all(|(_, m)| m == "Steel"), "{bodies:?}");
+        assert!((kept_mass - mass).abs() < 1e-6 * mass, "{kept_mass} g kept, {mass} g as saved");
+        // Undo gives the rebuilt copy, which inherits again.
+        opened.execute("edit.undo", &json!({})).unwrap();
+        assert!(!opened.doc.materials.contains_key("Block (2)"));
+        assert_eq!(opened.doc.body_material("Block (2)"), "Steel");
+    }
+
     /// Opening a design saved by another build with `read_only: true` keeps any differing saved
     /// body as saved without marking the read-only session dirty, in both synchronous open and
     /// windowed `settle_recheck`, so `document.close` succeeds; deliberate edits on a read-only

@@ -28,6 +28,8 @@ mod weld_tests {
                     length_mm: None,
                     intermittent: None,
                     contour: None,
+                    gap_mm: None,
+                    angle_deg: None,
                 }),
                 other_side: None,
                 all_round: false,
@@ -35,6 +37,8 @@ mod weld_tests {
                 tail: None,
             }),
             symbol_place: None,
+            suppressed: false,
+            symbol_deleted: false,
         }
     }
     #[test]
@@ -59,6 +63,63 @@ mod weld_tests {
         let text = serde_json::to_string(&doc).unwrap();
         assert_eq!(crate::format::read(&text).unwrap().welds, doc.welds);
         assert!(crate::format::read(&text.replace(r#""along":0.3"#, r#""along":1.3"#)).is_err());
+    }
+    /// W87: a suppressed weld and a deleted symbol are saved with the weld and read back; a weld
+    /// with neither saves neither key, so older designs read as before.
+    #[test]
+    fn a_suppressed_weld_and_its_deleted_symbol_round_trip() {
+        let mut doc = Document::new("Suppressed");
+        doc.welds.push(record());
+        // The record alone: the rest of the document has its own "suppressed" keys.
+        let plain = serde_json::to_string(&doc.welds[0]).unwrap();
+        assert!(!plain.contains("suppressed") && !plain.contains("symbol_deleted"));
+        doc.welds[0].suppressed = true;
+        doc.welds[0].symbol_deleted = true;
+        let back = crate::format::read(&serde_json::to_string(&doc).unwrap()).unwrap();
+        assert!(back.welds[0].suppressed && back.welds[0].symbol_deleted);
+    }
+    /// W78: which features hold a converted weld's bodies is saved; a design with none saves nothing.
+    #[test]
+    fn welds_converted_to_bodies_round_trip() {
+        let mut doc = Document::new("Converted");
+        doc.welds.push(record());
+        assert!(!serde_json::to_string(&doc).unwrap().contains("weld_bodies"));
+        doc.weld_bodies.push(crate::weld::WeldBody { weld: 42, feature: 43 });
+        let back = crate::format::read(&serde_json::to_string(&doc).unwrap()).unwrap();
+        assert_eq!(back.weld_bodies, doc.weld_bodies);
+    }
+    /// W79: the design's own look of the weld symbols is saved, and dropped when out of range.
+    #[test]
+    fn weld_symbol_look_round_trips_on_the_design() {
+        use crate::weld_symbol_place::Look;
+        let mut doc = crate::Document::new("Looked");
+        assert!(!serde_json::to_string(&doc).unwrap().contains("weld_symbol_look"), "the view's own look saves nothing");
+        doc.weld_symbol_look = Some(Look { font_size: Some(18.0), ..Default::default() });
+        let text = serde_json::to_string(&doc).unwrap();
+        assert_eq!(crate::format::read(&text).unwrap().weld_symbol_look, doc.weld_symbol_look);
+        assert_eq!(crate::format::read(&text.replace(r#""font_size":18.0"#, r#""font_size":-3.0"#)).unwrap().weld_symbol_look, None);
+    }
+    /// W41: groups of the Welds folder and of the weld symbols are saved and read back, keeping
+    /// the welds that exist and dropping the ones that are gone (a design is pruned as it opens).
+    #[test]
+    fn weld_groups_round_trip_and_drop_welds_that_are_gone() {
+        use crate::document::{BrowserEntry, BrowserGroup};
+        let mut doc = Document::new("Weld groups");
+        doc.welds.push(record());
+        for (id, folder) in [(7, "welds"), (8, "weld_symbols")] {
+            let items = vec![BrowserEntry::item("42"), BrowserEntry::item("43")];
+            doc.browser_groups.push(BrowserGroup {
+                id: ObjectId::numbered(id),
+                name: "Frame".into(),
+                component: 0,
+                folder: folder.into(),
+                parent: None,
+                items,
+            });
+        }
+        let back = Document::from_json(&serde_json::to_string(&doc).unwrap()).unwrap();
+        let kept: Vec<(&str, &[BrowserEntry])> = back.browser_groups.iter().map(|g| (g.folder.as_str(), g.items.as_slice())).collect();
+        assert_eq!(kept, [("welds", &[BrowserEntry::item("42")][..]), ("weld_symbols", &[BrowserEntry::item("42")][..])]);
     }
     #[test]
     fn weld_butt_full_penetration_round_trip() {
@@ -161,6 +222,68 @@ mod weld_tests {
         assert!(crate::weld::source_taken(&doc.welds[..1], &spots(&[Some(("SP1", Some("B"))), None])).is_none());
     }
     #[test]
+    fn a_weld_where_another_already_is_is_found_wherever_its_faces_were_clicked() {
+        // pg2-1 #4: two welds in exactly the same place were both kept
+        use crate::weld::{WeldPick, WeldSettings, place_taken};
+        let pick = |body: &str, index: usize, at: [f64; 3]| WeldPick {
+            point: None,
+            edge: None,
+            face: Some(at),
+            body: Some(body.into()),
+            index: Some(index),
+            name: None,
+            from_edges: None,
+            source: None,
+        };
+        let fillet = |at: f64, edit: &dyn Fn(&mut WeldSettings)| {
+            let mut s = WeldSettings { weld_type: "fillet".into(), ..WeldSettings::default() };
+            s.picks.insert("line".into(), vec![pick("Web", 3, [at, 0.0, 10.0]), pick("Base", 5, [at, 5.0, 0.0])]);
+            edit(&mut s);
+            s
+        };
+        let mut doc = Document::new("Twice");
+        let mut weld = record();
+        (weld.id, weld.number, weld.settings) = (42, 1, fillet(0.0, &|_| ()));
+        doc.welds.push(weld);
+        // the same faces clicked elsewhere on them, on a side W1 covers
+        assert_eq!(place_taken(&doc.welds, &fillet(7.0, &|_| ())).map(|w| w.id), Some(42));
+        assert!(place_taken(&doc.welds, &fillet(7.0, &|s| s.both_sides = true)).is_some());
+        // a From/To inside the whole joint W1 covers: their footprints overlap
+        assert!(place_taken(&doc.welds, &fillet(7.0, &|s| s.extent = Some([0.0, 20.0]))).is_some());
+        // the other side, another type, no picks: free
+        assert!(place_taken(&doc.welds, &fillet(7.0, &|s| s.side = "other".into())).is_none());
+        assert!(place_taken(&doc.welds, &fillet(7.0, &|s| s.weld_type = "butt".into())).is_none());
+        assert!(place_taken(&doc.welds, &fillet(7.0, &|s| s.picks.clear())).is_none());
+        // two From/Tos: clearance c = d − (a + b) below zero overlaps; end to end (c = 0) is free
+        doc.welds[0].settings.extent = Some([0.0, 20.0]);
+        assert!(place_taken(&doc.welds, &fillet(7.0, &|s| s.extent = Some([10.0, 30.0]))).is_some());
+        assert!(place_taken(&doc.welds, &fillet(7.0, &|s| s.extent = Some([20.0, 40.0]))).is_none());
+        // a From/To is saved as [start, length]: 0 to 50 mm and 60 to 90 mm are apart; 100 to 110
+        // and 105 to 305 overlap (read as [start, end], the first came out at -20 and the second +5)
+        doc.welds[0].settings.extent = Some([0.0, 50.0]);
+        assert!(place_taken(&doc.welds, &fillet(7.0, &|s| s.extent = Some([60.0, 30.0]))).is_none());
+        doc.welds[0].settings.extent = Some([100.0, 10.0]);
+        assert!(place_taken(&doc.welds, &fillet(7.0, &|s| s.extent = Some([105.0, 200.0]))).is_some());
+        // spots on one face at two points are two spots
+        let spot = |x: f64| {
+            let mut s = WeldSettings { weld_type: "spot".into(), ..WeldSettings::default() };
+            s.picks.insert("point".into(), vec![pick("Top", 0, [x, 0.0, 1.5])]);
+            s
+        };
+        doc.welds[0].settings = spot(0.0);
+        assert!(place_taken(&doc.welds, &spot(0.0)).is_some());
+        assert!(place_taken(&doc.welds, &spot(20.0)).is_none());
+        // plugs clicked on the plate's face near two holes are two plugs (pg-guide-s2 PL16)
+        let plug = |x: f64| {
+            let mut s = WeldSettings { weld_type: "plug".into(), ..WeldSettings::default() };
+            s.picks.insert("hole".into(), vec![pick("Top", 0, [x, 0.0, 18.0])]);
+            s
+        };
+        doc.welds[0].settings = plug(0.0);
+        assert!(place_taken(&doc.welds, &plug(0.0)).is_some());
+        assert!(place_taken(&doc.welds, &plug(24.0)).is_none());
+    }
+    #[test]
     fn weld_settings_validate_names_sizes_and_spans() {
         use crate::weld::{WeldSettings, WeldSpans};
         let settings = WeldSettings::default();
@@ -223,6 +346,8 @@ mod weld_tests {
                 settings.size = [((*key).into(), 1.)].into_iter().collect();
                 if *typ == "butt" {
                     settings.penetration = if *key == "s" { "partial" } else { "full" }.into();
+                    // t is a floating groove's thickness: on a butt weld with a path only
+                    settings.path = (*key == "t").then(|| crate::weld::WeldPath { sketch: 1, curves: vec!["c1".into()], contours: Vec::new() });
                 }
                 if *typ == "tack" {
                     settings.size.insert("l".into(), 5.);
@@ -247,6 +372,45 @@ mod weld_tests {
             let settings = WeldSettings { spans: Some(WeldSpans { count, length_mm, pitch_mm }), ..Default::default() };
             assert_eq!(settings.validate().is_ok(), valid);
         }
+        // a From/To: a start of 0 or more and a positive length, finite; none is left out of the file
+        for (extent, valid) in
+            [([0., 10.], true), ([25., 0.5], true), ([-1., 10.], false), ([0., 0.], false), ([f64::NAN, 10.], false), ([0., f64::INFINITY], false)]
+        {
+            let settings = WeldSettings { extent: Some(extent), ..Default::default() };
+            assert_eq!(settings.validate().is_ok(), valid, "{extent:?}");
+        }
+        assert!(serde_json::to_value(WeldSettings::default()).unwrap().get("extent").is_none());
+        // the last end's shape (6c): one of the three; none is left out of the file
+        assert!(WeldSettings { last_end: Some("rounded".into()), ..Default::default() }.validate().is_ok());
+        assert!(WeldSettings { last_end: Some("round".into()), ..Default::default() }.validate().is_err());
+        assert!(serde_json::to_value(WeldSettings::default()).unwrap().get("last_end").is_none());
+        // a row's lengths set on their own (6d): of a row, numbered once a side, saved and read back
+        // as they are; none is left out of the file
+        use crate::weld::WeldSection;
+        let row = Some(WeldSpans { count: 4, length_mm: 30., pitch_mm: 50. });
+        let moved = WeldSection { number: 2, start: Some(65.), length: Some(35.), ends: Some("tapered".into()), ..Default::default() };
+        let skipped = WeldSection { number: 3, skip: true, ..Default::default() };
+        let other = WeldSection { number: 3, other_side: true, skip: true, ..Default::default() };
+        let full = WeldSettings { spans: row.clone(), sections: vec![moved.clone(), skipped.clone(), other], ..Default::default() };
+        full.validate().unwrap();
+        let back: WeldSettings = serde_json::from_value(serde_json::to_value(&full).unwrap()).unwrap();
+        assert_eq!(back, full);
+        for sections in [
+            vec![skipped.clone(), skipped.clone()],
+            vec![WeldSection { number: 0, ..skipped.clone() }],
+            vec![WeldSection { start: Some(-1.), ..moved.clone() }],
+            vec![WeldSection { length: Some(0.), ..moved.clone() }],
+            vec![WeldSection { last_end: Some("round".into()), ..moved.clone() }],
+        ] {
+            assert!(WeldSettings { spans: row.clone(), sections: sections.clone(), ..Default::default() }.validate().is_err(), "{sections:?}");
+        }
+        assert!(WeldSettings { sections: vec![skipped.clone()], ..Default::default() }.validate().is_err(), "no row");
+        // pg2-4: a tack's or a spot's are the ones left out, with no row
+        for (weld_type, sizes) in [("tack", &[("l", 5.0), ("e", 20.0)][..]), ("spot", &[("d", 5.0)][..])] {
+            let size = sizes.iter().map(|&(k, v)| (k.to_string(), v)).collect();
+            WeldSettings { weld_type: weld_type.into(), size, sections: vec![skipped.clone()], ..Default::default() }.validate().unwrap();
+        }
+        assert!(serde_json::to_value(WeldSettings::default()).unwrap().get("sections").is_none());
     }
     #[test]
     fn weld_data_fields_validate_round_trip_and_stay_out_of_older_saves() {
