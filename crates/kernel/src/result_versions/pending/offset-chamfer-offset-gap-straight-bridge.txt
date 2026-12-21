@@ -1,1 +1,0 @@
-offset: a loop gap on the offset of a chamfer is bridged straight where the chamfer's definition proves the chord on the face, where the section bridge was taken before (#20432)
