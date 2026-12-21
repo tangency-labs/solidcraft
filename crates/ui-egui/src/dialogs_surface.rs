@@ -889,16 +889,18 @@ pub(crate) fn rows(
             render(host, [Field::choice("bo_op", "Operation", &mut op, &BOUNDARY_OPS)]);
             *join = op == 1;
         }
-        Surf::Trim { extend, stitch, .. } => {
-            render(
-                host,
-                [Field::section(
-                    "trim_options",
-                    "Options",
-                    true,
-                    vec![Field::toggle("extend", "Extend to meet", extend), Field::toggle("stitch", "Stitch the kept pieces", stitch)],
-                )],
-            );
+        Surf::Trim { extend, stitch, face_normal, .. } => {
+            let mut options = vec![Field::toggle("extend", "Extend to meet", extend), Field::toggle("stitch", "Stitch the kept pieces", stitch)];
+            // Only sketch curves are projected; the row shows while some are picked as the
+            // tool, or while a saved trim already projects along the normal (Edit Feature).
+            let curves_picked = inputs.get(1).is_some_and(|t| t.items.iter().any(|x| matches!(x, Sel::SketchCurve { .. })));
+            if curves_picked || *face_normal {
+                options.push(
+                    Field::toggle("face_normal", "ui.trim_face_normal", face_normal)
+                        .with_help(solidcraft_ui_text::tr_by_id("ui.trim_face_normal_tip")),
+                );
+            }
+            render(host, [Field::section("trim_options", "Options", true, options)]);
         }
         Surf::Sweep(opts) => enter |= crate::dialogs_sweep::rows(host, opts, "ss"),
         Surf::OffsetCurve(o) => enter |= crate::dialogs_offset_curve::rows(host, o),

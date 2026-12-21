@@ -4507,8 +4507,8 @@ fn extend_dialog_chooses_the_continuity() {
     assert_eq!(sent(&h), Some(json!("law")));
 }
 
-/// A trim whose curves are projected along the surface's normal is made by a script (the
-/// dialog has no control for it). Edit Feature keeps the choice: the dialog sends
+/// A trim whose curves are projected along the surface's normal, made by a script. Edit
+/// Feature keeps the choice: the dialog sends
 /// `direction: "face_normal"` again, so OK does not turn the trim into a sweep along the
 /// sketch's normal.
 #[test]
@@ -4531,6 +4531,56 @@ fn trim_dialog_keeps_a_projection_along_the_surface_normal_through_edit_feature(
     assert!(matches!(back.kind, Kind::Surface(crate::dialogs_surface::Surf::Trim { face_normal: true, direction: None, .. })));
     let (_, p) = apply_commands(&app, &back).unwrap().remove(0);
     assert_eq!(p["params"]["curves"]["direction"], json!("face_normal"), "{p}");
+}
+
+/// The Trim dialog's "Project along the surface's normal" row shows while sketch curves are
+/// the tool, and sends `direction: "face_normal"` while ticked; unticked, the curves are swept
+/// along the sketch's normal as before (no `direction`).
+#[test]
+fn trim_dialog_chooses_a_projection_along_the_surface_normal() {
+    // A 20 × 10 sheet on XY and the sketch line x = 3 on it: kept x > 3 is 7 × 10 = 70 either
+    // way, as the sketch's normal and the sheet's are both +Z.
+    let mut h = crate::scenario::Harness::new();
+    for (cmd, p) in [
+        ("sketch.create", json!({"plane": "XY", "name": "F"})),
+        ("sketch.rectangle.two_point", json!({"p0": [-10, 0], "p1": [10, 10]})),
+        ("sketch.finish", json!({})),
+        ("surface.patch", json!({"sketch": "F", "body_name": "Floor"})),
+        ("sketch.create", json!({"plane": "XY", "name": "Cut"})),
+        ("sketch.line", json!({"points": [[3, -5], [3, 15]], "ids": ["c1"]})),
+        ("sketch.finish", json!({})),
+    ] {
+        h.app.run(cmd, p).unwrap();
+    }
+    h.frames(4);
+    let label = solidcraft_ui_text::tr_by_id("ui.trim_face_normal").to_string();
+    let handle = format!("dialog:{label}");
+    h.app.start("surface.trim");
+    h.frames(2);
+    assert!(crate::scenario::handle_at(&handle).is_none(), "no row before curves are picked");
+    let sketch = h.app.session.doc.features.last().unwrap().id;
+    {
+        let d = h.app.dialog.as_mut().unwrap();
+        d.inputs[0].items = vec![Sel::Body { name: "Floor".into() }];
+        d.inputs[1].items = vec![Sel::SketchCurve { id: "c1".into(), sketch: Some(sketch) }];
+        d.inputs[2].items = vec![Sel::Face { body: "Floor".into(), index: 0, point: Vec3::new(5.0, 5.0, 0.0) }];
+    }
+    h.frames(2);
+    assert!(crate::scenario::handle_at(&handle).is_some(), "the row shows with curves picked");
+    let sent = |h: &crate::scenario::Harness| {
+        let (cmd, p) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
+        assert_eq!(cmd, "surface.trim");
+        p["curves"].get("direction").cloned()
+    };
+    assert_eq!(sent(&h), None, "unticked: along the sketch's normal");
+    h.step(&json!({"click": {"handle": handle}})).unwrap();
+    h.frames(2);
+    assert_eq!(sent(&h), Some(json!("face_normal")));
+    let (cmd, p) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
+    h.app.dialog = None;
+    h.app.run(&cmd, p).unwrap();
+    let area = h.app.session.world_state().unwrap().body("Floor").unwrap().mesh().measure().area;
+    assert!((area - 70.0).abs() < 1e-6, "{area}");
 }
 
 #[test]
