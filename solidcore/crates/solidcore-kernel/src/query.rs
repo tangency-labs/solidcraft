@@ -54,6 +54,7 @@ pub mod self_intersection;
 pub mod tangent_edge;
 pub mod tangent_side;
 pub mod tess;
+pub mod tool_reach;
 pub mod vertex_meet;
 pub mod walls_square;
 

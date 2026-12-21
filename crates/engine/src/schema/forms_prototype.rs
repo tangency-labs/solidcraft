@@ -72,9 +72,34 @@ pub struct BlendReply {
     pub bytes: Option<usize>,
 }
 
+/// What a Form makes when it is finished: a solid (its cage must be closed) or a surface body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ResultKind {
+    Solid,
+    Surface,
+}
+impl From<ResultKind> for crate::doc::forms::FormResult {
+    fn from(kind: ResultKind) -> Self {
+        match kind {
+            ResultKind::Solid => Self::Solid,
+            ResultKind::Surface => Self::Surface,
+        }
+    }
+}
+impl From<crate::doc::forms::FormResult> for ResultKind {
+    fn from(result: crate::doc::forms::FormResult) -> Self {
+        match result {
+            crate::doc::forms::FormResult::Solid => Self::Solid,
+            crate::doc::forms::FormResult::Surface => Self::Surface,
+        }
+    }
+}
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Create {
+    /// What Finish makes; omitted, a closed cage makes a solid and an open one a surface.
+    pub result: Option<ResultKind>,
     pub dimensions: Option<[f64; 3]>,
     pub segments: Option<[usize; 3]>,
     pub radii: Option<[f64; 2]>,
@@ -516,6 +541,9 @@ pub struct FinishOptions {
     pub tolerance: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub operation: Option<String>,
+    /// What Finish makes. Kept on the Form itself, not among the staged options.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<ResultKind>,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -766,6 +794,10 @@ pub struct Reply {
     /// Frozen points: logical point IDs that edits leave where they are.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frozen: Option<Vec<usize>>,
+    /// What Finish makes, solid or surface; null for a Form saved before the choice (a closed
+    /// cage makes a solid, an open one a surface).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<Option<ResultKind>>,
     /// What Make Symmetric did: groups (mirrored pairs), fixed (points on the plane), moved,
     /// largest_move, mismatched, deviation.
     #[serde(skip_serializing_if = "Option::is_none")]
