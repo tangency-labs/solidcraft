@@ -1,1 +1,0 @@
-offset: Surface Extend's trims, which share the single-face mutual trim (cut_by), decide contact from the B-rep boundary curves rather than display vertices, so surfaces stay whole at tangential contacts
