@@ -1596,8 +1596,10 @@ fn tapered_note(tapers: &[Option<kernel::Taper>]) -> Option<String> {
 /// chain an earlier pick took is that chain, rounded once. A pick whose chain closes on itself,
 /// which has no end for the law to start from, and every pick of a round without
 /// `tangent_chain` take the picked edge alone. A chain the kernel cannot round with the law
-/// (SMLib refuses some laws that vary along a chain through a curved edge) also takes the
-/// picked edge alone, as before chains were followed, and `warning` says so with the reason.
+/// (SMLib refuses some laws that vary along a chain through a curved edge) falls back to the
+/// picked edge alone, as before chains were followed, with `warning` noting the reason; if that
+/// single-edge fallback also fails (other than an internal error), the chain's own error is
+/// returned rather than a single-edge fallback message.
 fn law_by_law(
     input: Traced,
     edges: &[Vec3],
@@ -1620,27 +1622,20 @@ fn law_by_law(
     }
     let mut b = input;
     let mut from = None;
-    for (idx, (p, along, chain, picked)) in picks.iter().enumerate() {
+    for (p, along, chain, picked) in picks {
         if picked.iter().any(|e| taken.contains(e)) {
             continue;
         }
         let chained =
-            if *along { Some(kernel::fillet_variable_spline_chain(&b.body, &kernel::tangent_chain(&b.body, &[*p])?, start, law)) } else { None };
+            if along { Some(kernel::fillet_variable_spline_chain(&b.body, &kernel::tangent_chain(&b.body, &[p])?, start, law)) } else { None };
         let made = match chained {
             Some(Ok(made)) => {
-                taken.extend(chain.iter().copied());
+                taken.extend(chain);
                 made
             }
             Some(Err(e @ kernel::KernelError::Internal(_))) => return Err(e.into()),
             Some(Err(e)) => {
-                // Only fall back to rounding the single picked edge when the user did not
-                // also pick other edges of this chain; if that fallback also fails, report
-                // the chain's own error rather than a single-edge "not blended" note.
-                let picks_more_of_chain = picks.iter().skip(idx + 1).any(|(_, _, _, other)| other.iter().any(|edge| chain.contains(edge)));
-                if picks_more_of_chain {
-                    return Err(e.into());
-                }
-                let made = match kernel::fillet_variable_spline(&b.body, *p, start, law) {
+                let made = match kernel::fillet_variable_spline(&b.body, p, start, law) {
                     Ok(made) => made,
                     Err(f @ kernel::KernelError::Internal(_)) => return Err(f.into()),
                     Err(_) => return Err(e.into()),
@@ -1654,9 +1649,9 @@ fn law_by_law(
                 );
                 made
             }
-            None => kernel::fillet_variable_spline(&b.body, *p, start, law)?,
+            None => kernel::fillet_variable_spline(&b.body, p, start, law)?,
         };
-        taken.extend(picked.iter().copied());
+        taken.extend(picked);
         let next = Traced::step(made, &[&b]);
         from = Some(std::mem::replace(&mut b, next));
     }
