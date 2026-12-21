@@ -844,12 +844,19 @@ impl<'a> Panel<'a> {
         grow_key.with("actions_width")
     }
 
-    /// Where a card with [`Self::grow_label`] publishes how much wider it must be for its
-    /// dropdowns to show their longest choice in full (negative: how much it could lose), each
-    /// frame they are drawn. The host that wants the card to widen for them takes the value
-    /// (removes it) before it opens the card, and adds it to the growth it gave last (#30979).
-    pub fn choice_shortfall_key(grow_key: egui::Id) -> egui::Id {
-        grow_key.with("choice_shortfall")
+    /// Where a card with [`Self::grow_label`] publishes the card width its dropdowns need to show
+    /// their longest choice in full alongside the form's label column (0 when it has no dropdowns),
+    /// derived from text metrics so the width settles without rounding feedback (#30979).
+    pub fn choice_width_key(grow_key: egui::Id) -> egui::Id {
+        grow_key.with("choice_width")
+    }
+
+    pub(super) fn label_needed_key(grow_key: egui::Id) -> egui::Id {
+        grow_key.with("label_needed")
+    }
+
+    pub(super) fn choice_needed_key(grow_key: egui::Id) -> egui::Id {
+        grow_key.with("choice_needed")
     }
 
     /// The footer's primary and closing actions when they are not OK and Cancel. An empty `ok`
@@ -1195,6 +1202,32 @@ impl<'a> Panel<'a> {
                 })
                 .inner
             };
+            if let Some(key) = self.grow_key
+                && !collapsed.as_deref().copied().unwrap_or(false)
+            {
+                let pass = ui.ctx().cumulative_pass_nr();
+                let choice = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<(u64, f32)>(Self::choice_needed_key(key)))
+                    .filter(|(seen, _)| *seen == pass)
+                    .map_or(0.0, |(_, width)| width);
+                let needed = if choice > 0.0 {
+                    let label = ui
+                        .ctx()
+                        .data(|d| d.get_temp::<(u64, f32)>(Self::label_needed_key(key)))
+                        .filter(|(seen, _)| *seen == pass)
+                        .map_or(t.form_label_width, |(_, width)| width);
+                    let frame_margin = self.positioned_frame(ui.ctx()).total_margin().sum().x;
+                    let chrome = frame_margin * 2.0 + f32::from(t.space_12 as i8) * 2.0 + ui.spacing().scroll.allocated_width();
+                    let scale = ui.ctx().pixels_per_point();
+                    let pixel = if scale.is_finite() && scale > 0.0 { 1.0 / scale } else { 1.0 };
+                    // One physical pixel absorbs sub-pixel rounding at fractional display scales.
+                    chrome + label + t.space_8 + choice + pixel
+                } else {
+                    0.0
+                };
+                ui.ctx().data_mut(|d| d.insert_temp(Self::choice_width_key(key), needed));
+            }
             if let Some((_, paint)) = diagram {
                 paint(ui);
             }
