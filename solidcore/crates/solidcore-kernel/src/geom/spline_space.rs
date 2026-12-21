@@ -12,7 +12,8 @@ pub use solidcore_nurbs::spline_space::{
     contract, Cond, Linear, Refusal, MAX_END_FACTOR, MAX_SPACE_DIMENSION,
 };
 
-const OP: &str = "geom::spline_space";
+/// The operation its failures name.
+pub(crate) const OP: &str = "geom::spline_space";
 
 /// The kernel's error for a spline-space refusal.
 pub fn error(reason: Refusal) -> SolidError {

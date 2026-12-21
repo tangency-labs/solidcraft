@@ -1,7 +1,7 @@
-//! Points on a cylinder's wall, on `[x, y, z]` points.
+//! Points on a cylinder's wall, and the frame it was built on, on `[x, y, z]` points.
 
 use crate::det::DetMath;
-use crate::vector::{add, cross, dot, scaled, sub};
+use crate::vector::{add, cross, dot, length_squared, scaled, sub};
 
 /// A point of the generator in the unit radial direction `way`, and the normal of the plane
 /// through that generator and the cylinder axis. `axis` and `way` are in the same frame.
@@ -42,6 +42,55 @@ pub fn wall_point(
         add(axis_point, scaled(axis, along_on)),
         scaled(radial, radius / r_len),
     ))
+}
+
+/// The vector from `point` square towards the line through `origin` along unit `axis`.
+#[must_use]
+pub fn towards_axis(point: [f64; 3], origin: [f64; 3], axis: [f64; 3]) -> [f64; 3] {
+    let v = sub(origin, point);
+    sub(v, scaled(axis, dot(v, axis)))
+}
+
+/// Whether an outward normal at a cylinder wall point faces into its unit axis.
+#[must_use]
+pub fn inward_normal(point: [f64; 3], origin: [f64; 3], axis: [f64; 3], normal: [f64; 3]) -> bool {
+    let v = sub(point, origin);
+    let radial = sub(v, scaled(axis, dot(v, axis)));
+    dot(radial, normal) < 0.0
+}
+
+/// The y axis of the frame that, turned by the angle `u` about its normal, gives the unit frame
+/// `x`, `y`: `sin u x + cos u y`. A frame turned from the axes `a`, `b` is
+/// `x = cos u a + sin u b`, `y = -sin u a + cos u b`; turned back with the same `sin u` and
+/// `cos u`, the terms that cancel are the same floating-point products, so a frame turned from
+/// world axes comes back to them exactly across them (`sin u cos u - cos u sin u` is 0), and
+/// within a rounding of unit length along them. A record cylinder built on a plane is framed so
+/// (`solidcore_record::brep::Surface::Cylinder`), turned by the angle its seam starts at.
+#[must_use]
+pub fn y_turned_back(x: [f64; 3], y: [f64; 3], u: f64) -> [f64; 3] {
+    let (s, c) = crate::det::sin_cos(u);
+    add(scaled(x, s), scaled(y, c))
+}
+
+/// Whether the cylinder built on the unit frame `origin`, `x`, `y` (its axis `x × y`) lies on the
+/// line through `point` along the unit `axis`, and which way its own axis points along that line:
+/// `Some(false)` along `axis`, `Some(true)` against it. `None` when its axis is turned off the
+/// line's (by more than about 4.5e-5 rad), or its origin lies further than `off` from the line.
+#[must_use]
+pub fn frame_on_axis(
+    origin: [f64; 3],
+    x: [f64; 3],
+    y: [f64; 3],
+    point: [f64; 3],
+    axis: [f64; 3],
+    off: f64,
+) -> Option<bool> {
+    let along = dot(cross(x, y), axis);
+    let o = sub(origin, point);
+    let across = sub(o, scaled(axis, dot(o, axis)));
+    // Not finite: not on it.
+    let on = along.abs() >= 1.0 - 1e-9 && length_squared(across) <= off * off;
+    on.then_some(along < 0.0)
 }
 
 /// How far `p` lies along the unit `axis` from `axis_point`.
@@ -163,6 +212,65 @@ mod tests {
         assert_eq!(
             wall_point([1.0, 0.0, 0.0], [0.0; 3], Z, 1.0, 0.0, 0.5),
             Some([1.0, 0.0, 0.05])
+        );
+    }
+
+    #[test]
+    fn a_frame_turned_from_world_axes_turns_back_onto_them_exactly() {
+        let u = 0.6131;
+        let (s, c) = crate::det::sin_cos(u);
+        // the plane's axes `a`, `b`, and the frame turned by `u` from them, as a cylinder's record
+        // frame is built: y comes back with no rounding across it
+        for (a, b) in [
+            ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+            ([-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+            ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+            ([1.0, 0.0, 0.0], [0.0, -1.0, 0.0]),
+        ] {
+            let x = add(scaled(a, c), scaled(b, s));
+            let y = add(scaled(a, -s), scaled(b, c));
+            let back = y_turned_back(x, y, u);
+            for (got, want) in back.into_iter().zip(b) {
+                if want == 0.0 {
+                    assert_eq!(got, 0.0, "{a:?} {b:?}: {back:?}");
+                } else {
+                    assert!((got - want).abs() <= f64::EPSILON, "{a:?} {b:?}: {back:?}");
+                }
+            }
+        }
+        // a frame off the world axes turns back within a rounding of its plane's y
+        let (a, b) = ([0.6, 0.8, 0.0], [0.0, 0.0, 1.0]);
+        let back = y_turned_back(
+            add(scaled(a, c), scaled(b, s)),
+            add(scaled(a, -s), scaled(b, c)),
+            u,
+        );
+        assert!(
+            back.into_iter().zip(b).all(|(p, q)| (p - q).abs() <= 1e-15),
+            "{back:?}"
+        );
+    }
+
+    #[test]
+    fn a_frame_on_the_axis_says_which_way_its_own_axis_points() {
+        let (x, y) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        let point = [2.0, 3.0, -7.0];
+        // on the line through `point` along z: its axis x × y along z, y × x against it
+        assert_eq!(
+            frame_on_axis([2.0, 3.0, 5.0], x, y, point, Z, 1e-9),
+            Some(false)
+        );
+        assert_eq!(
+            frame_on_axis([2.0, 3.0, 5.0], y, x, point, Z, 1e-9),
+            Some(true)
+        );
+        // beside the line, or its axis (z × y = -x) square to it
+        assert_eq!(frame_on_axis([2.0, 3.1, 5.0], x, y, point, Z, 1e-9), None);
+        assert_eq!(frame_on_axis([2.0, 3.0, 5.0], Z, y, point, Z, 1e-9), None);
+        // within `off` of the line
+        assert_eq!(
+            frame_on_axis([2.0, 3.0 + 1e-7, 5.0], x, y, point, Z, 1e-6),
+            Some(false)
         );
     }
 
