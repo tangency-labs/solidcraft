@@ -642,6 +642,12 @@ mod tests {
         assert!(crate::plugins::busy(&h.app), "click starts the ordinary package review worker");
         assert!(h.app.plugin_install.ask.is_none());
         assert!(h.app.session.plugin_state.packages.is_empty(), "click cannot install or run code");
+        // The worker finishes with the stubbed fetch failure: no review question, no install.
+        crate::plugins::tick(&mut h.app, &h.ctx, true);
+        assert!(!crate::plugins::busy(&h.app));
+        assert!(h.app.plugin_install.ask.is_none());
+        assert!(h.app.session.plugin_state.packages.is_empty());
+        assert!(h.app.status.as_ref().is_some_and(|(message, _, error)| *error && message.contains("offline test")), "{:?}", h.app.status);
     }
 
     fn capture_confirm(app: &mut SolveApp) {
