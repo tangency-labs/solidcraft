@@ -572,3 +572,60 @@ fn thumbnail_refuses_arguments_it_does_not_take() {
     assert!(!dir.0.join("picture.png").exists());
     assert_eq!(std::fs::read(&design).unwrap(), before, "the design changed");
 }
+
+/// A saved picture whose header reads but whose pixels don't decode is refused like a missing one,
+/// and the picture at `--out` stays: no viewer could show it.
+#[test]
+fn thumbnail_refuses_a_saved_picture_that_does_not_decode() {
+    let dir = Scratch::new("thumbnail-broken");
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(parametric_design(&dir)).unwrap()).unwrap();
+    let design = dir.0.join("broken.sc");
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&design).unwrap());
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).unwrap();
+        let name = entry.name().unwrap().to_string();
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut entry, &mut bytes).unwrap();
+        if name == "cache/thumbnail.png" {
+            // The header and size stay; the pixel data after them is cut off.
+            bytes.truncate(40);
+        }
+        zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(&bytes).unwrap();
+    }
+    zip.finish().unwrap();
+    let out = dir.0.join("picture.png");
+    std::fs::write(&out, b"previous picture").unwrap();
+    let output = thumbnail(&design, &out);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("broken.sc") && stderr.contains("no saved preview picture"), "{stderr}");
+    assert_eq!(std::fs::read(&out).unwrap(), b"previous picture");
+}
+
+/// A `.png` link as `--out` is refused and the design it points to stays whole, and a pipe as the
+/// design is refused at once instead of waiting for someone to write to it.
+#[cfg(unix)]
+#[test]
+fn thumbnail_refuses_a_link_as_out_and_a_pipe_as_the_design() {
+    let dir = Scratch::new("thumbnail-special");
+    let design = parametric_design(&dir);
+    let before = std::fs::read(&design).unwrap();
+    let link = dir.0.join("picture.png");
+    std::os::unix::fs::symlink(&design, &link).unwrap();
+    let output = thumbnail(&design, &link);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("picture.png") && stderr.contains("not a regular file"), "{stderr}");
+    assert_eq!(std::fs::read(&design).unwrap(), before, "the design behind the link changed");
+    assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+
+    let pipe = dir.0.join("pipe.sc");
+    assert!(Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+    let out = dir.0.join("from-pipe.png");
+    let output = thumbnail(&pipe, &out);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("pipe.sc") && stderr.contains("not a regular file"), "{stderr}");
+    assert!(!out.exists());
+}

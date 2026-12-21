@@ -6770,6 +6770,7 @@ dependencies = [
  "cad-values",
  "image",
  "log",
+ "png",
  "serde",
  "serde_json",
  "signal-hook",

@@ -63,7 +63,9 @@ solidcraft-cli thumbnail part.sc --out part.png
 The reply gives the picture's `path`, `width`, `height` and `bytes` as JSON. The picture shows the
 design as it was last saved, from the iso view, on a transparent background. Some designs have no saved
 picture, such as a `.json` design or a very large one. The command then says so, exits with
-status 1 and writes nothing; `snapshot` draws a new picture.
+status 1 and writes nothing; `snapshot` draws a new picture. A saved picture that can't be read
+whole counts as none. `--out` must be a `.png` file, and a link there is refused, so a link to a
+design never has its design replaced.
 
 ## Errors and exit status
 

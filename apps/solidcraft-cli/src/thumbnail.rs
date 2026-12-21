@@ -13,12 +13,26 @@ pub fn run(args: &[String]) -> Result<(), String> {
     if !target.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) {
         return Err(format!("thumbnail: --out must be a .png file, not `{out}`: the saved picture is a PNG"));
     }
-    // The reader answers only "no picture", so a file that is missing or can't be read is told apart here.
-    std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
-    let picture = solidcraft_design_preview::picture(std::path::Path::new(path)).ok_or_else(|| {
+    // The reader answers only "no picture", so a file that is missing or can't be read is told apart
+    // here. A pipe or device is refused before it is opened, because opening a pipe can wait forever.
+    let regular = |meta: std::fs::Metadata| if meta.is_file() { Ok(()) } else { Err(format!("{path}: not a regular file")) };
+    std::fs::metadata(path).map_err(|e| format!("{path}: {e}")).and_then(regular)?;
+    std::fs::File::open(path).and_then(|f| f.metadata()).map_err(|e| format!("{path}: {e}")).and_then(regular)?;
+    let picture = solidcraft_design_preview::picture(std::path::Path::new(path)).filter(|p| decodes(&p.png)).ok_or_else(|| {
         format!("{path}: no saved preview picture that can be read; saving the design as .sc adds one, and `snapshot` draws a new picture")
     })?;
     solidcraft_engine::io::vfs::check(out).map_err(|e| format!("{out}: {e}"))?;
-    solidcraft_engine::io::write_atomic(target, &picture.png, false).map_err(|e| format!("{out}: {e}"))?;
+    // A link named `--out` is refused and what it points to is left alone: a `.png` name is no
+    // promise that a design isn't behind it.
+    solidcraft_engine::io::safe_write::write_atomic_no_follow(target, &picture.png).map_err(|e| format!("{out}: {e}"))?;
     crate::print_line(&crate::pretty(&json!({"path": out, "width": picture.width, "height": picture.height, "bytes": picture.png.len()})))
+}
+
+/// Whether `png` decodes whole. The reader checks only the header, and a picture that no viewer can
+/// show must not replace the one at `--out` as a success. Its size is already bounded by the reader.
+fn decodes(png: &[u8]) -> bool {
+    let Ok(mut reader) = png::Decoder::new(std::io::Cursor::new(png)).read_info() else { return false };
+    let Some(size) = reader.output_buffer_size() else { return false };
+    let mut pixels = vec![0; size];
+    reader.next_frame(&mut pixels).is_ok()
 }
