@@ -1949,6 +1949,43 @@ fn placing_a_set_lays_its_preview_out_only_past_the_relayout_distance() {
     assert_eq!(counts(&h.app).1, laid + 1, "a move past the distance lays it out once");
 }
 
+/// Placing a set does its work only when it is placed (#33833): while the pointer moves, no command
+/// runs, nothing is added and the sheet isn't made again, and only moves past the relayout distance
+/// lay the preview out. The click that places it is one command, one undo step and one new sheet.
+#[test]
+fn placing_a_set_runs_nothing_and_makes_no_sheet_until_it_is_placed() {
+    use crate::drawing_workspace::dimension_set::counts;
+    let mut h = holes_in_a_row("drawing.dimension.ordinate");
+    click_paper(&mut h, 118.0, 175.0);
+    for x in [127.0, 142.0, 157.0] {
+        click_paper(&mut h, x, 180.0);
+    }
+    move_on_paper(&mut h, 140.0, 160.0);
+    settle(&mut h);
+    let generation = |h: &Harness| h.app.drawing_workspace.page.marks.as_ref().map(|m| m.generation);
+    let (revision, undo, dims, sheet, laid) = (h.app.session.revision, h.app.session.undo.len(), dimension_ids(&h), generation(&h), counts(&h.app).1);
+    assert!(sheet.is_some(), "the sheet is drawn");
+    // Every fourth move goes 10 mm (past the relayout distance), the rest 0.05 mm back and forth.
+    let mut far = 160.0;
+    for k in 0..40 {
+        if k % 4 == 3 {
+            far = if far == 160.0 { 150.0 } else { 160.0 };
+            move_on_paper(&mut h, 140.0, far);
+        } else {
+            move_on_paper(&mut h, 140.0 + 0.05 * (k % 2) as f32, far);
+        }
+        assert_eq!((h.app.session.revision, h.app.session.undo.len()), (revision, undo), "move {k}: no command ran");
+        assert_eq!(dimension_ids(&h), dims, "move {k}: nothing was added");
+        assert_eq!(generation(&h), sheet, "move {k}: the sheet wasn't made again");
+    }
+    assert_eq!(counts(&h.app).1, laid + 10, "one layout for each long move, none for the short ones");
+    click_paper(&mut h, 140.0, 160.0);
+    settle(&mut h);
+    assert_eq!(h.app.session.undo.len(), undo + 1, "placing it is one undo step");
+    assert_eq!(dimension_ids(&h).len(), dims.len() + 1, "one dimension added: the whole set");
+    assert_ne!(generation(&h), sheet, "the sheet is made again once, with the set on it");
+    assert_eq!(counts(&h.app).0, 0, "the picks went with it");
+}
 fn click_paper(h: &mut Harness, x: f32, y: f32) {
     let paper = crate::scenario::rect_of("sheet:paper").unwrap();
     let at = [paper.left() + paper.width() * x / 420.0, paper.bottom() - paper.height() * y / 297.0];

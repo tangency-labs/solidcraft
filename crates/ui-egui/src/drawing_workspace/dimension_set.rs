@@ -261,4 +261,19 @@ mod tests {
         assert_eq!(set_axis(&points, Vec2::new(-30.0, 12.0)), "vertical");
         assert_eq!(set_axis(&points, Vec2::new(30.0, 5.0)), "horizontal");
     }
+
+    /// A set takes its origin and MAX_SET_TARGETS targets. The next pick is refused with the engine's
+    /// reason, which the tool puts in the status bar, and the set keeps what it had.
+    #[test]
+    fn a_target_past_the_cap_is_refused_and_says_why() {
+        let point = |i: usize| Point { corner: json!({"probe": i}), at: Vec2::new(i as f64, 0.0) };
+        let mut draft =
+            Draft { sheet: 1, revision: 0, view: 1, kind: SetKind::Ordinate, turn: Turn::default(), points: Vec::new(), preview: None, laid_out: 0 };
+        for i in 0..=MAX_SET_TARGETS {
+            assert_eq!(draft.add(point(i)), Ok(()), "pick {i}");
+        }
+        let why = draft.add(point(MAX_SET_TARGETS + 1)).unwrap_err();
+        assert!(why.contains(&MAX_SET_TARGETS.to_string()), "{why}");
+        assert_eq!(draft.points.len(), MAX_SET_TARGETS + 1, "the set keeps its origin and {MAX_SET_TARGETS} targets");
+    }
 }
