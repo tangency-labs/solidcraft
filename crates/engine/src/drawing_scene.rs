@@ -2470,7 +2470,7 @@ pub(crate) fn surface_visible(
         if shown.path == surface.face.path && shown.body == surface.face.body {
             let face = b.face_at_point(point).map_err(|_| "the face cannot be read")?.ok_or("the face is missing")?;
             let outward = b.face_normal_at(face, point).map_err(|_| "the face has no normal")?.ok_or("the face has no normal")?;
-            let facing = outward.dot(normal);
+            let facing = cad_geom::vector::dot(outward.into(), normal.into());
             if facing <= 0.0 {
                 return Err("the picked face does not face the viewer");
             }
