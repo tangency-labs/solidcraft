@@ -80,6 +80,13 @@ fn body(app: &mut SolveApp, ui: &mut egui::Ui) {
             }
             if !profile {
                 tools::show_switches(app, ui, true);
+                // While Insert Edge or Insert Points is on, the card is that tool's: its options
+                // stay where they were, in view, and Result comes back when it ends. It comes
+                // after the switches, so they never move as it does. Edit Face makes an Edit
+                // Face feature, never a Form, so it has no Result to choose.
+                if !tools::active(app) && !combine_preview::edit_face(app) {
+                    controls::result(app, ui);
+                }
             }
         });
     }
@@ -169,7 +176,9 @@ fn more_options(app: &mut SolveApp, ui: &mut egui::Ui, profile: bool, pipe: bool
     if !profile {
         section(app, ui, "forms.prototype.symmetry_pivot", false, controls::symmetry);
     }
-    if !profile && !pipe && !imported {
+    // Edit Face keeps the face's net: no primitive to pick.
+    let edit_face = app.session.forms_prototype.as_ref().is_some_and(|f| f.edit_face.is_some());
+    if !profile && !pipe && !imported && !edit_face {
         section(app, ui, "forms.prototype.primitive_section", false, primitive);
         section(app, ui, "forms.prototype.parameters", false, controls::parameters);
     }
@@ -339,6 +348,12 @@ fn freeze(app: &mut SolveApp, ui: &mut egui::Ui) {
         run(app, "form.prototype.freeze", params);
     }
 }
+/// Whether Create primitive may replace the Form: only before its first edit, and never on a saved
+/// Form reopened for editing. After Apply the panel could move the button under the pointer, and a
+/// second click replaced a sculpted Form with a new box.
+pub(super) fn primitive_replaceable(app: &SolveApp) -> bool {
+    app.session.forms_prototype.as_ref().is_none_or(|form| form.editing_feature.is_none() && !form.history_available().0)
+}
 fn primitive(app: &mut SolveApp, ui: &mut egui::Ui) {
     let options: Vec<_> = PRIMITIVES.iter().map(|(_, key)| app.tr_by_id(key).to_owned()).collect();
     let label = tr!(app, "forms.prototype.primitive_label").to_owned();
@@ -350,9 +365,11 @@ fn primitive(app: &mut SolveApp, ui: &mut egui::Ui) {
         &options.iter().map(String::as_str).collect::<Vec<_>>(),
     );
     crate::scenario::publish_handle("forms_primitive", r.rect.center());
-    let r = crate::ui_kit::button(ui, tr!(app, "forms.prototype.create_primitive"), crate::ui_kit::Button::Normal);
+    let replaceable = primitive_replaceable(app);
+    let r = crate::ui_kit::button(ui, tr!(app, "forms.prototype.create_primitive"), crate::ui_kit::Button::Enabled(replaceable))
+        .backing_on_disabled_hover_text(tr!(app, "forms.prototype.create_primitive_locked"));
     crate::scenario::publish_handle("forms_create_primitive", r.rect.center());
-    if r.clicked() {
+    if r.clicked() && replaceable {
         let kind = PRIMITIVES.get(app.forms_prototype.primitive).map_or("box", |p| p.0);
         if run(app, "form.prototype.create", json!({"primitive":kind})) {
             opened(app);

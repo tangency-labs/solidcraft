@@ -1686,6 +1686,11 @@ in its group or vertical split and scrolls in the height that is left, so a butt
 table stays in the panel. It keeps at least four rows, so a panel too short for four rows and the
 controls after it can still hide them.
 
+Events run one at a time, in the order they happen. While a `change` waits and nothing else is
+queued after it, a newer `change` of the same field replaces it, so quick changes can skip the
+values in between and the plugin runs for the latest one. A run that has started is not stopped,
+and `press`, `select` and `edit` events are never replaced.
+
 When a run of the plugin fails, or the host stops it (a fuel, memory or time limit, a refused
 permission, a trap), each of the plugin's panels shows the reason in a banner at the top, with
 **Copy** and a close (×). The banner goes when the user closes it or when a run of the plugin

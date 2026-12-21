@@ -1,1 +1,0 @@
-boolean: localize seam-edge crossing reach at contact points near poles (#32800)
