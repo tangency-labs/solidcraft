@@ -15,11 +15,11 @@ So a thread reads as its own hand from every side, on a shaft and in a bore alik
 mirrored with its thread (whose hand the mirror turns) shows the other hand. Plain holes remain
 smooth. Both internal and external threads use the evaluated thread metadata, including partial
 length and occurrence placement. This is schematic hatching, not a manufactured thread profile
-or helical solid: the strokes form a multi-start helix whose lead is a whole number of band
-spacings, chosen for a slope of about 0.18 whatever the pitch. A long, thin thread, whose band
-spacing is large next to its circumference, gets the least lead (one band spacing a turn) and so
-steeper strokes. The thread's own lead and number of starts are not shown: they are far too fine
-to read at this density. A thread of both hands draws two families of strokes, so twice as many.
+or helical solid. There is one interleaved stroke per start of the thread, a band spacing apart
+along the axis, and each rises the starts times the band spacing in a turn. Where the band
+spacing is the pitch, that is the thread's own lead and slope. Where the density limit below
+widens the band spacing, the lead and the slope grow with it. A thread of both hands draws two
+families of strokes, so twice as many.
 
 The strokes lie on the same triangles as the displayed surface, follow display refinement,
 use the existing edge color and depth-tested line renderer, and are clipped by section planes.

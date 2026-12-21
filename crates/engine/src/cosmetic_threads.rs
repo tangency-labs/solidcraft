@@ -94,12 +94,12 @@ pub fn segments_with_budget(body: &ModelBody, mesh: &Mesh, threads: &[ThreadInfo
         let Some(u) = t.axis.cross(seed).normalized() else { continue };
         let tilt = 0.18 * t.radius;
         let spacing = t.pitch.max((length + 2.0 * tilt) / bands);
-        // Each stroke is a helix that rises this many band spacings a turn: a whole number, so
-        // a stroke goes on across the seam at the half turn, and close to the slope of 0.18 the
-        // marking has always had (steeper only where one spacing a turn is already more). It is
-        // schematic: the thread's own lead and starts are far too fine to read at this density.
-        // `spacing` is at least 2 tilt / 32, so this is at most about 101.
-        let turns = (std::f64::consts::TAU * tilt / spacing).round().clamp(1.0, 128.0);
+        // One interleaved stroke per start of the thread, each rising `starts` band spacings a
+        // turn: with the spacing at the pitch, the thread's own lead. Where the band limit above
+        // widens the spacing, the lead and the slope grow with it. A whole number, so a stroke
+        // goes on across the seam at the half turn. A thread takes 1 to 8 starts; a saved record
+        // past that is held to 64.
+        let starts = f64::from(t.starts.clamp(1, 64));
         // A right-hand thread rises as it turns anticlockwise about its axis, as a modelled one
         // is cut (`eval_thread`); "both" draws the two crossing.
         let hands: &[f64] = match t.hand {
@@ -159,16 +159,16 @@ pub fn segments_with_budget(body: &ModelBody, mesh: &Mesh, threads: &[ThreadInfo
                     u.into(),
                     t.start,
                     spacing,
-                    hand * turns,
+                    hand * starts,
                 ) else {
                     continue;
                 };
                 // A long face can extend far beyond a short threaded interval. Restrict the
                 // candidate bands before the loop so its budget never hides that interval. The
                 // angles lie within a whole turn either way, so a stroke in the interval has a
-                // phase within `turns` of it.
-                let lo = phase.into_iter().fold(f64::INFINITY, f64::min).max(-turns).ceil();
-                let hi = phase.into_iter().fold(f64::NEG_INFINITY, f64::max).min(length / spacing + turns).floor();
+                // phase within `starts` of it.
+                let lo = phase.into_iter().fold(f64::INFINITY, f64::min).max(-starts).ceil();
+                let hi = phase.into_iter().fold(f64::NEG_INFINITY, f64::max).min(length / spacing + starts).floor();
                 if !lo.is_finite() || !hi.is_finite() || lo.abs() > 1e9 || hi.abs() > 1e9 {
                     continue;
                 }
@@ -283,6 +283,55 @@ mod tests {
             }
         }
         assert!(axes.iter().any(|z| *z > 0.5) && axes.iter().any(|z| *z < -0.5), "{axes:?}");
+    }
+
+    /// A thread of one start draws one helical line, and a thread of several starts as many
+    /// interleaved lines: along the shaft the lines are a band spacing apart, and each rises its
+    /// lead, the starts times that spacing, in a turn. Measured on the strokes in world terms:
+    /// the spacing where they cross a half-plane through the axis (a radian round from x, off the
+    /// mesh's seam), and the rise per turn from each
+    /// stroke's change in z over its change in angle about z.
+    #[test]
+    fn cosmetic_strokes_draw_one_line_per_start() {
+        let median = |mut v: Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v.get(v.len() / 2).copied().unwrap()
+        };
+        for starts in [1u32, 2, 3, 5] {
+            for hand in ["right", "left"] {
+                let mut s = Session::default();
+                run(&mut s, "solid.cylinder", json!({"radius":5,"height":30,"body_name":"Part"}));
+                run(&mut s, "solid.thread", json!({"face":[5,0,15],"designation":"M10","hand":hand,"starts":starts}));
+                let st = s.world_state().unwrap();
+                assert_eq!(st.threads[0].starts, starts);
+                let body = &st.bodies[0];
+                let lines = segments(body, &body.mesh(), &st.threads);
+                let mut crossings = Vec::new();
+                let mut leads = Vec::new();
+                let (sn, cs) = cad_geom::det::sin_cos(1.0);
+                for (a, b) in &lines {
+                    // across the half-plane: the side is the z part of dir x p, dir = (cs, sn, 0)
+                    let (sa, sb) = (cs * a.y - sn * a.x, cs * b.y - sn * b.x);
+                    if cs * a.x + sn * a.y > 0.0 && (sa < 0.0) != (sb < 0.0) {
+                        crossings.push(a.z + (b.z - a.z) * sa / (sa - sb));
+                    }
+                    let turn = cad_geom::det::atan2(a.x * b.y - a.y * b.x, a.x * b.x + a.y * b.y);
+                    if turn.abs() > 1e-3 {
+                        leads.push((b.z - a.z) / turn * std::f64::consts::TAU);
+                    }
+                }
+                crossings.sort_by(f64::total_cmp);
+                let spacing = median(crossings.windows(2).map(|w| w[1] - w[0]).collect());
+                let lead = median(leads);
+                let lines_per_turn = lead.abs() / spacing;
+                let case = format!("starts={starts} hand={hand}: spacing {spacing}, lead {lead}, {} crossings", crossings.len());
+                assert!(crossings.len() > 10, "{case}");
+                // M10 is 1.5 mm a pitch; 30 mm of thread is within 32 bands, so the spacing is the pitch
+                assert!((spacing - 1.5).abs() < 1e-3, "{case}");
+                assert!((lines_per_turn - f64::from(starts)).abs() < 0.02, "{case}");
+                assert_eq!(lead > 0.0, hand == "right", "{case}");
+            }
+        }
     }
 
     /// A mirrored copy of a body with a right-hand tapped hole has a left-hand thread (#30981),
