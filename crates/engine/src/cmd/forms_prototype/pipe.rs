@@ -93,6 +93,7 @@ impl Authoring {
     }
 }
 pub(super) fn authoring(s: &Session, wording: &Wording) -> Result<Authoring> {
+    super::keeps_net(s)?;
     if s.active_sketch.is_some() {
         return Err(error(format!("finish the sketch before creating a {}", wording.tool)));
     }

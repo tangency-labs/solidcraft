@@ -839,6 +839,7 @@ pub const SECTIONS: &[Section] = &[
             "form.surface",
             "form.extrude",
             "form.revolve",
+            "form.edit_face",
             "form.refined_weld",
             "form.blend.import",
             "form.blend.export",
@@ -924,6 +925,8 @@ pub const SECTIONS: &[Section] = &[
     // The tab a Form opens while it is edited (`environment::Form`): the cage tools, and Finish
     // and Cancel pinned at the right as on SKETCH. The buttons start the Form panel's own tools
     // (`forms_prototype::start_from_header`).
+    // The ways to start a Form's shape from the design, as Form tools.
+    Section { tab: crate::environment::FORM_TAB, panel: "CREATE", promoted: 4, ids: &["form.surface", "form.pipe", "form.extrude", "form.revolve"] },
     Section {
         tab: crate::environment::FORM_TAB,
         panel: "EDIT",
@@ -931,6 +934,7 @@ pub const SECTIONS: &[Section] = &[
         ids: &["form.prototype.insert_edge", "form.prototype.insert_points", "form.prototype.weld", "form.prototype.unweld"],
     },
     Section { tab: crate::environment::FORM_TAB, panel: "SYMMETRY", promoted: 1, ids: &["form.prototype.make_symmetric"] },
+    Section { tab: crate::environment::FORM_TAB, panel: "INSPECT", promoted: 1, ids: &["form.prototype.validate"] },
     Section { tab: crate::environment::FORM_TAB, panel: "FINISH FORM", promoted: 2, ids: &["form.prototype.commit", "form.prototype.close"] },
     Section {
         tab: "INSERT",
@@ -1278,6 +1282,7 @@ pub const RIBBON_LABELS: &[(&str, &str)] = &[
     ("form.prototype.insert_edge", "Insert Edge"),
     ("form.prototype.insert_points", "Insert Point"),
     ("form.prototype.make_symmetric", "Symmetric"),
+    ("form.prototype.validate", "Check"),
     ("frame.rotate_member", "Rotate"),
     ("frame.trim", "Trim"),
     ("generator.insert", "Ordering Code"),
