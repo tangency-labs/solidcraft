@@ -21,7 +21,8 @@
 //! require planar wires; an interpolated interior wire need not lie in a plane.
 //! Not upstream (tangency-labs/solidcore#3676): a capped skin's walls that lie on one line
 //! (between two sections' segments on that line) are deleted before the stitch, which glues the
-//! caps' edges there (`drop_walls_on_a_line`).
+//! caps' edges there (`drop_walls_on_a_line`); [`points_on_a_line`], its test, is public for
+//! the sheet loft's check of a strip with no area.
 
 use super::PrimitiveCreationAccess;
 use crate::curve::composite_curve::CompositeCurve;
@@ -38,7 +39,7 @@ use crate::primitive::primitive_creation::p3::skin_sources::{
 };
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::Surface;
-use crate::sweep::skin_ends::SkinEnd;
+use crate::sweep::skin_ends::{SkinEnd, SkinStarts};
 use crate::sweep::topology_sweep::access::FaceRef;
 use crate::topology::{BrepId, FaceId};
 
@@ -155,7 +156,7 @@ impl PrimitiveCreation {
             [start_faces, side_faces, end_faces],
             transferred,
             [SkinEnd::Free; 2],
-            false,
+            SkinStarts::default(),
             None,
         )
     }
@@ -195,7 +196,7 @@ impl PrimitiveCreation {
             [start_faces, side_faces, end_faces],
             transferred,
             [SkinEnd::Free; 2],
-            false,
+            SkinStarts::default(),
             Some(trace),
         )
     }
@@ -210,9 +211,9 @@ impl PrimitiveCreation {
     ///
     /// Those of [`PrimitiveCreation::create_skin_primitive`]; for a [`SkinEnd::Square`] end,
     /// `InvalidInput` for profiles that are not closed planar loops and for an end with no
-    /// side to leave to ([`crate::sweep::skin_ends::end_tangents_of`]). With `matched` each
-    /// closed profile's start is kept as given
-    /// ([`PrimitiveCreation::create_skin_from_faces_traced`]).
+    /// side to leave to ([`crate::sweep::skin_ends::end_tangents_of`]). `starts` says where each
+    /// closed profile starts ([`SkinStarts`]; with `starts.matched` each is kept as given,
+    /// [`PrimitiveCreation::create_skin_from_faces_traced`]).
     #[allow(clippy::too_many_arguments)] // upstream's arguments, the ends and the trace
     pub fn create_skin_primitive_with_ends(
         &mut self,
@@ -226,7 +227,7 @@ impl PrimitiveCreation {
         [start_faces, side_faces, end_faces]: [&mut Vec<FaceId>; 3],
         transferred: &mut Vec<bool>,
         ends: [SkinEnd; 2],
-        matched: bool,
+        starts: SkinStarts,
         trace: Option<&mut SkinTrace>,
     ) -> Result<()> {
         skin_primitive_internal(
@@ -241,7 +242,7 @@ impl PrimitiveCreation {
             [start_faces, side_faces, end_faces],
             transferred,
             ends,
-            matched,
+            starts,
             trace,
         )
     }
@@ -260,7 +261,7 @@ fn skin_primitive_internal(
     [start_faces, side_faces, end_faces]: [&mut Vec<FaceId>; 3],
     transferred: &mut Vec<bool>,
     ends: [SkinEnd; 2],
-    matched: bool,
+    starts: SkinStarts,
     trace: Option<&mut SkinTrace>,
 ) -> Result<()> {
     // empty entity maps
@@ -310,7 +311,7 @@ fn skin_primitive_internal(
             [start_faces, side_faces, end_faces],
             transferred,
             ends,
-            matched,
+            starts,
             trace,
         );
         a.delete_brep(scratch);
@@ -335,9 +336,12 @@ fn skin_with_scratch(
     [start_faces, side_faces, end_faces]: [&mut Vec<FaceId>; 3],
     transferred: &mut [bool],
     ends: [SkinEnd; 2],
-    matched: bool,
-    mut trace: Option<&mut SkinTrace>,
+    starts: SkinStarts,
+    trace: Option<&mut SkinTrace>,
 ) -> Result<()> {
+    // Loop provenance is needed for wall construction even without a sources request.
+    let mut local_trace = SkinTrace::default();
+    let mut trace = Some(trace.unwrap_or(&mut local_trace));
     a.set_editing(scratch, true)?;
 
     let mut count = 0usize;
@@ -488,7 +492,8 @@ fn skin_with_scratch(
                     .into_iter()
                     .map(|i| i.map_or(Segment::GapLine, |i| Segment::Curve(profile_start + i)))
                     .collect();
-                t.open_loops.push(LoopSpans { breaks, segments });
+                t.open_loops
+                    .push(LoopSpans::new(&composite, breaks, segments)?);
                 nurbs.push(joined);
             } else {
                 nurbs.push(composite.make_composite_nurb()?);
@@ -515,7 +520,7 @@ fn skin_with_scratch(
         approx_tol,
         degree,
         ends,
-        matched,
+        starts,
         side_faces,
         trace.as_deref_mut(),
     )?;
@@ -706,9 +711,27 @@ fn net_on_a_line(surface: &Surface, d: f64) -> bool {
         }
         points.push(point);
     }
+    points_on_a_line(&points, d)
+}
+
+/// Whether every one of `points` lies within `d` of the line through the first and the one
+/// farthest from it (of points within `d` of the first, that point), each distance with its
+/// rounding ([`ROUNDING`]) added: a curve or surface lies on a line exactly when its control
+/// points do (in the hull of its control points, with positive weights). No points, or a point
+/// that is not finite: no.
+#[must_use]
+pub fn points_on_a_line(points: &[Vec3], d: f64) -> bool {
     let Some(&first) = points.first() else {
         return false;
     };
+    // A coordinate that is not finite is no point on a line: the farthest point and the
+    // distances below would pass over it (a NaN compares false).
+    if !points
+        .iter()
+        .all(|p| p.x.is_finite() && p.y.is_finite() && p.z.is_finite())
+    {
+        return false;
+    }
     let far = points.iter().copied().fold(first, |far, p| {
         if (p - first).length() > (far - first).length() {
             p

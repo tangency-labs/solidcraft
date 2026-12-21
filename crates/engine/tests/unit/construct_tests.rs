@@ -500,7 +500,7 @@ fn every_axis_kind_reports_its_command_and_reference_parameters() {
         ("construct.axis.edge", json!({"edge": {"edge": [20, 0, 0]}})),
     ] {
         let id = run(&mut s, command, params)["feature"].as_u64().unwrap();
-        let solidcraft_doc::FeatureKind::ConstructionAxis { def } = &s.doc.feature(id).unwrap().kind else {
+        let solidcraft_doc::FeatureKind::ConstructionAxis { def, .. } = &s.doc.feature(id).unwrap().kind else {
             panic!("{command}: not a construction axis");
         };
         let (found, refs) = crate::cmd::picked_axis_refs(def);
@@ -540,7 +540,7 @@ fn every_point_kind_reports_its_command_and_reference_parameters() {
             PointDef::TwoEdges { a, b } => (vec!["a", "b"], vec![a, b]),
             PointDef::ThreePlanes { a, b, c } => (vec!["a", "b", "c"], vec![a, b, c]),
             PointDef::Center { of } => (vec!["of"], vec![of]),
-            PointDef::EdgeAndPlane { edge, plane } => (vec!["edge", "plane"], vec![edge, plane]),
+            PointDef::EdgeAndPlane { edge, plane, .. } => (vec!["edge", "plane"], vec![edge, plane]),
             PointDef::Average { points } => (vec!["points"; 3], points.iter().collect()),
             PointDef::AlongPath { .. } => panic!("{command}: a point along a path"),
         };
@@ -714,6 +714,19 @@ fn axis_through_an_edge_of_one_of_several_bodies_sharing_its_name() {
     run(&mut s, "construct.axis.edge", json!({"edge": {"edge": [at.x, at.y, at.z]}, "name": "E"}));
     let (o, d) = axis(&s, "E");
     assert!(parallel(d, Vec3::Y) && on_line(o, d, at), "{o:?} {d:?}");
+
+    let mut state = (*s.model.state()).clone();
+    let wall_body = state.bodies.iter().find(|b| b.body.exact_bounds().unwrap().min.x > 150.0).unwrap();
+    let name = solidcraft_doc::naming::edge_names_at(wall_body, &[at]).remove(0);
+    let expected = wall_body.name.clone();
+    // Raising the pick 100 mm puts it beyond both members' reach. The wall's edge
+    // midpoint remains nearer than the bar's: their horizontal separation exceeds 100 mm.
+    let stale = at + Vec3::new(0.0, 0.0, 100.0);
+    for _ in 0..2 {
+        let (body, _, _) = solidcraft_doc::construct::named_edge_pick(&state, stale, &name).unwrap();
+        assert_eq!(body, expected, "a stale pick chooses the nearer member in either body order");
+        state.bodies.reverse();
+    }
 }
 
 #[test]
@@ -802,6 +815,89 @@ fn point_at_the_centre_of_a_circle_sphere_or_torus() {
     assert!(near(point(&s, "T"), Vec3::new(0.0, 60.0, 0.0)), "{:?}", point(&s, "T"));
 }
 
+/// The two points are `a` and `b`, in either order.
+fn assert_two_sides(points: [Vec3; 2], a: Vec3, b: Vec3) {
+    let [p, q] = points;
+    assert!(near(p, a) && near(q, b) || near(p, b) && near(q, a), "{p:?} and {q:?}, not {a:?} and {b:?}");
+}
+
+/// #33741: a circular edge whose axis is parallel to the plane crosses it itself, at two points.
+/// `other_side` takes the other one, and the choice holds when the model changes or is reopened.
+#[test]
+fn point_where_a_round_edge_crosses_a_plane() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "r", "expression": "23 mm"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": "r", "height": 20, "body_name": "Cyl"}));
+    let top = json!({"edge": [23, 0, 20]});
+    run(&mut s, "construct.point.edge_plane", json!({"edge": top, "plane": "YZ", "name": "P"}));
+    run(&mut s, "construct.point.edge_plane", json!({"edge": top, "plane": "YZ", "other_side": true, "name": "Q"}));
+    assert_two_sides([point(&s, "P"), point(&s, "Q")], Vec3::new(0.0, 23.0, 20.0), Vec3::new(0.0, -23.0, 20.0));
+    run(&mut s, "construct.point.edge_plane", json!({"edge": top, "plane": "XZ", "name": "R"}));
+    run(&mut s, "construct.point.edge_plane", json!({"edge": top, "plane": "XZ", "other_side": true, "name": "S"}));
+    assert_two_sides([point(&s, "R"), point(&s, "S")], Vec3::new(23.0, 0.0, 20.0), Vec3::new(-23.0, 0.0, 20.0));
+
+    // A bigger cylinder keeps each point on its side, and so does the saved design.
+    let sides = |s: &Session| ["P", "Q", "R", "S"].map(|name| point(s, name));
+    let before = sides(&s);
+    run(&mut s, "parameters.change", json!({"name": "r", "expression": "30 mm"}));
+    for (now, then) in sides(&s).into_iter().zip(before) {
+        assert!(near(now, Vec3::new(then.x * 30.0 / 23.0, then.y * 30.0 / 23.0, 20.0)), "{then:?} went to {now:?}");
+    }
+    let json = s.doc.to_json();
+    assert_eq!(json.matches("\"other_side\"").count(), 2, "saved only where it is chosen");
+    let saved = solidcraft_doc::Document::from_json(&json).unwrap();
+    assert_eq!(saved.to_json(), json);
+
+    // Touching the plane is one point, with or without `other_side`; missing it says so.
+    let x = |at: f64| json!({"plane": {"origin": [at, 0, 0], "normal": [1, 0, 0]}});
+    let top = json!({"edge": [30, 0, 20]});
+    for (name, other) in [("T", false), ("U", true)] {
+        run(&mut s, "construct.point.edge_plane", json!({"edge": top, "plane": x(30.0), "other_side": other, "name": name}));
+        assert!(near(point(&s, name), Vec3::new(30.0, 0.0, 20.0)), "{:?}", point(&s, name));
+    }
+    let missed = s.execute("construct.point.edge_plane", &json!({"edge": top, "plane": x(40.0)})).unwrap_err().to_string();
+    assert!(missed.contains("does not cross the plane"), "{missed}");
+    // A plane the axis does meet still takes the axis's point, and a straight edge stays refused.
+    run(&mut s, "construct.point.edge_plane", json!({"edge": top, "plane": "XY", "name": "A"}));
+    assert!(near(point(&s, "A"), Vec3::ZERO), "{:?}", point(&s, "A"));
+    let mut s = part();
+    let straight = s.execute("construct.point.edge_plane", &json!({"edge": {"edge": [20, 0, 0]}, "plane": "XZ"})).unwrap_err().to_string();
+    assert!(straight.contains("parallel") || straight.contains("in the plane"), "{straight}");
+}
+
+/// In a moved component YZ is the component's own plane: the check for a second point reads the
+/// picks where the point is made, so it agrees with the points, whichever component is active.
+#[test]
+fn point_where_a_round_edge_crosses_a_plane_in_a_moved_component() {
+    let mut s = crate::session();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [100, 0, 0]}));
+    run(&mut s, "solid.cylinder", json!({"base": [100, 0, 0], "radius": 23, "height": 20}));
+    let part = s.active_component;
+    let picks = json!({"edge": {"edge": [123, 0, 20]}, "plane": "YZ"});
+    run(&mut s, "construct.point.edge_plane", json!({"edge": picks["edge"], "plane": "YZ", "name": "P"}));
+    run(&mut s, "construct.point.edge_plane", json!({"edge": picks["edge"], "plane": "YZ", "other_side": true, "name": "Q"}));
+    assert_two_sides([point(&s, "P"), point(&s, "Q")], Vec3::new(100.0, 23.0, 20.0), Vec3::new(100.0, -23.0, 20.0));
+    let twice = |s: &Session, component: u64| crate::cmd::point_has_other_side(s, &picks, component);
+    assert!(twice(&s, part), "made in the component");
+    run(&mut s, "component.activate", json!({"component": 0}));
+    assert!(twice(&s, part), "edited from the root");
+    assert!(!twice(&s, 0), "the root's YZ is 100 mm away");
+}
+
+/// An arc edge that crosses the plane once gives that point (#33741).
+#[test]
+fn point_where_an_arc_edge_crosses_a_plane_once() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 10]], "radius": 5}));
+    let middle = 5.0 - 5.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let x = json!({"plane": {"origin": [2, 0, 0], "normal": [1, 0, 0]}});
+    run(&mut s, "construct.point.edge_plane", json!({"edge": {"edge": [middle, middle, 20]}, "plane": x, "name": "P"}));
+    // On the round about (5, 5): 3 mm left of its centre, so 4 mm in front of it.
+    assert!(near(point(&s, "P"), Vec3::new(2.0, 1.0, 20.0)), "{:?}", point(&s, "P"));
+}
+
 #[test]
 fn point_at_edge_and_plane() {
     let mut s = part();
@@ -832,8 +928,10 @@ fn point_where_a_sketch_curve_crosses_a_plane() {
     let refused = |s: &mut Session, edge: Value, plane: Value| {
         s.execute("construct.point.edge_plane", &json!({"edge": edge, "plane": plane})).map_or_else(|e| e.to_string(), |v| v.to_string())
     };
-    let twice = refused(&mut s, curve("c1"), x(50.0));
-    assert!(twice.contains("more than once"), "{twice}");
+    // A circle crosses the plane at two points: one, or with `other_side` the other (#33741).
+    run(&mut s, "construct.point.edge_plane", json!({"edge": curve("c1"), "plane": x(50.0), "name": "C"}));
+    run(&mut s, "construct.point.edge_plane", json!({"edge": curve("c1"), "plane": x(50.0), "other_side": true, "name": "D"}));
+    assert_two_sides([point(&s, "C"), point(&s, "D")], Vec3::new(50.0, 5.0, 0.0), Vec3::new(50.0, -5.0, 0.0));
     let none = refused(&mut s, curve("s1"), x(100.0));
     assert!(none.contains("does not cross"), "{none}");
     // Two of three crossings close together are still counted.
@@ -842,7 +940,7 @@ fn point_where_a_sketch_curve_crosses_a_plane() {
     run(&mut s, "sketch.finish", json!({}));
     let second = s.doc.features.last().unwrap().id;
     let thrice = refused(&mut s, json!({"sketch": second, "curve": "s1"}), json!({"plane": {"origin": [0, 0, 0], "normal": [0, 1, 0]}}));
-    assert!(thrice.contains("more than once"), "{thrice}");
+    assert!(thrice.contains("more than twice"), "{thrice}");
     // A circle touching the plane meets it at one point.
     run(&mut s, "construct.point.edge_plane", json!({"edge": curve("c1"), "plane": x(55.0), "name": "T"}));
     assert!(near(point(&s, "T"), Vec3::new(55.0, 0.0, 0.0)), "{:?}", point(&s, "T"));
@@ -2877,7 +2975,7 @@ fn an_axis_redefined_where_two_planes_meet_keeps_what_is_built_on_it() {
     let f = s.doc.find_feature("Spine").unwrap();
     assert_eq!(f.id, spine, "the same feature");
     assert!(
-        matches!(&f.kind, crate::doc::FeatureKind::ConstructionAxis { def: solidcraft_doc::construct::AxisDef::TwoPlanes { .. } }),
+        matches!(&f.kind, crate::doc::FeatureKind::ConstructionAxis { def: solidcraft_doc::construct::AxisDef::TwoPlanes { .. }, .. }),
         "{:?}",
         f.kind
     );
@@ -2998,4 +3096,162 @@ fn an_inch_design_saved_by_0_62_with_a_plane_offset_beside_a_parameter_says_it_c
     let reply = run(&mut scripted, "doc.open", json!({"path": path.to_string_lossy()}));
     assert!(reply["warnings"].to_string().contains("came out differently"), "{reply}");
     assert!((plane(&scripted, "Shelf").origin.z - 20.32).abs() < 1e-9);
+}
+
+/// A pick 0.01 mm below the rim is on the seam, whose endpoints are z=0 and z=20.
+#[test]
+fn seam_near_rim_keeps_its_path_and_straight_axis() {
+    let mut s = crate::session_new(solidcraft_doc::Document::default());
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 20}));
+    let pick = json!({"edge": [10, 0, 19.99]});
+    run(&mut s, "construct.point.along_path", json!({"path": pick, "t": 0.5, "name": "Middle"}));
+    run(&mut s, "construct.axis.edge", json!({"edge": pick, "name": "Seam"}));
+    run(&mut s, "construct.plane.at_angle", json!({"base": "XZ", "axis": pick, "angle": "10 deg", "name": "Hinge"}));
+    let check = |s: &Session| {
+        // Half the straight seam's length gives (10,0,10), not a point on either rim.
+        assert!(near(point(s, "Middle"), Vec3::new(10.0, 0.0, 10.0)));
+        let (origin, dir) = axis(s, "Seam");
+        assert!(parallel(dir, Vec3::Z));
+        assert!(on_line(origin, dir, Vec3::new(10.0, 0.0, 0.0)));
+        let hinge = plane(s, "Hinge");
+        assert!(on_plane(&hinge, Vec3::new(10.0, 0.0, 0.0)));
+        assert!(on_plane(&hinge, Vec3::new(10.0, 0.0, 20.0)));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()));
+    };
+    check(&s);
+    let mut cold = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    cold.model.no_cache = true;
+    cold.refresh();
+    check(&cold);
+}
+
+#[test]
+fn recovered_half_rim_centre_follows_its_moved_body() {
+    let mut s = crate::session_new(solidcraft_doc::Document::default());
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 20}));
+    run(&mut s, "construct.point.center", json!({"of": {"edge": [10, 0, 20]}, "name": "Centre"}));
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let centre = saved["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Centre").unwrap();
+    let old = centre["def"]["of"]["name"].as_str().unwrap().replace(":side:c1", ":side:c1#2");
+    centre["def"]["of"]["name"] = json!(old);
+    let mut cold = crate::session_new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    cold.model.no_cache = true;
+    cold.refresh();
+    assert!(near(point(&cold, "Centre"), Vec3::new(0.0, 0.0, 20.0)));
+    let body = cold.model.state().bodies[0].name.clone();
+    run(&mut cold, "solid.move", json!({"bodies": [body], "translate": [30, 0, 0]}));
+    // Translation adds (30,0,0) to the recovered circle's centre (0,0,20).
+    assert!(near(point(&cold, "Centre"), Vec3::new(30.0, 0.0, 20.0)));
+    let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&cold.doc.to_json()).unwrap());
+    reopened.refresh();
+    assert!(near(point(&reopened, "Centre"), Vec3::new(30.0, 0.0, 20.0)));
+    assert!(reopened.model.results.iter().all(|r| r.error.is_none()));
+}
+
+/// #30164: Reverse normal turns a construction plane over where it is, and what is built on it
+/// follows: a sketch on it faces the other way and an offset plane from it goes to the other side.
+/// Turning it back through Edit Feature puts everything back, and the plane stays the same feature.
+#[test]
+fn a_reversed_plane_turns_over_the_sketches_and_offset_planes_built_on_it() {
+    let mut s = part();
+    let datum =
+        run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 5, "name": "Datum", "reverse": true}))["feature"].as_u64().unwrap();
+    run(&mut s, "construct.plane.offset", json!({"base": "Datum", "offset": 10, "name": "Upper"}));
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "Datum", "name": "Profile"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.finish", json!({}));
+    let sketch_normal = |s: &Session| s.world_state().unwrap().sketch(sketch).map(|r| r.plane.normal()).unwrap();
+    // Reversed: XY's normal +Z turned to -Z, in the same place; 10 along -Z from z = 5 is z = -5.
+    let pl = plane(&s, "Datum");
+    assert!(near(pl.normal(), -Vec3::Z) && on_plane(&pl, Vec3::new(3.0, 4.0, 5.0)), "{pl:?}");
+    assert!(near(sketch_normal(&s), -Vec3::Z), "the sketch turns over with it");
+    assert!(on_plane(&plane(&s, "Upper"), Vec3::new(1.0, 2.0, -5.0)), "{:?}", plane(&s, "Upper"));
+    assert!(matches!(
+        &s.doc.feature(datum).unwrap().kind,
+        crate::doc::FeatureKind::ConstructionPlane { plane: crate::doc::PlaneRef::Flipped { about_y: false, .. } }
+    ));
+    // Edit Feature with Reverse normal off: as made without it.
+    run(&mut s, "timeline.redefine", json!({"feature": "Datum", "command": "construct.plane.offset", "params": {"base": "XY", "offset": 5}}));
+    let f = s.doc.find_feature("Datum").unwrap();
+    assert_eq!(f.id, datum, "the same feature");
+    assert!(matches!(&f.kind, crate::doc::FeatureKind::ConstructionPlane { plane: crate::doc::PlaneRef::Offset { .. } }), "{:?}", f.kind);
+    assert!(near(plane(&s, "Datum").normal(), Vec3::Z));
+    assert!(near(sketch_normal(&s), Vec3::Z));
+    assert!(on_plane(&plane(&s, "Upper"), Vec3::new(1.0, 2.0, 15.0)), "{:?}", plane(&s, "Upper"));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+}
+
+/// #30164: a reversed plane keeps Reverse normal when Edit Feature makes it another kind of plane
+/// (its Type row), and when the design is saved and opened again.
+#[test]
+fn a_reversed_plane_stays_reversed_through_a_new_method_and_reopening() {
+    let mut s = part();
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 5, "name": "Datum", "reverse": true}));
+    let corners = json!({"a": {"vertex": [0, 0, 20]}, "b": {"vertex": [40, 0, 20]}, "c": {"vertex": [40, 30, 20]}, "reverse": true});
+    run(&mut s, "timeline.redefine", json!({"feature": "Datum", "command": "construct.plane.three_points", "params": corners}));
+    let mut plain = corners.clone();
+    plain["reverse"] = json!(false);
+    plain["name"] = json!("Plain");
+    run(&mut s, "construct.plane.three_points", plain);
+    // Through three corners of the top, facing the other way from the same plane made plainly.
+    let pl = plane(&s, "Datum");
+    assert!(near(pl.normal(), -plane(&s, "Plain").normal()) && parallel(pl.normal(), Vec3::Z), "{pl:?}");
+    assert!(on_plane(&pl, Vec3::new(10.0, 10.0, 20.0)), "{pl:?}");
+    let saved = serde_json::to_vec(&*s.doc).unwrap();
+    let mut reopened = crate::session_new(serde_json::from_slice(&saved).unwrap());
+    reopened.refresh();
+    assert_eq!(plane(&reopened, "Datum"), pl);
+}
+
+/// #30164: Reverse direction points a construction axis the other way, and what turns about it
+/// follows: a plane at an angle about it turns the other way, as do the copies of a circular
+/// pattern of less than a whole turn. Off again through Edit Feature, they come back.
+#[test]
+fn a_reversed_axis_turns_planes_at_an_angle_and_circular_patterns_the_other_way() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [40, 0, 0], "body_name": "Cube"}));
+    let up = json!({"a": {"point": [30, 0, 0]}, "b": {"point": [30, 0, 10]}});
+    let mut reversed = up.clone();
+    reversed["reverse"] = json!(true);
+    reversed["name"] = json!("Hinge");
+    let hinge = run(&mut s, "construct.axis.two_points", reversed)["feature"].as_u64().unwrap();
+    assert!(near(axis(&s, "Hinge").1.normalized().unwrap(), -Vec3::Z), "{:?}", axis(&s, "Hinge"));
+    run(&mut s, "construct.plane.at_angle", json!({"base": "XZ", "axis": "Hinge", "angle": "30 deg", "name": "Leaf"}));
+    run(&mut s, "solid.pattern.circular", json!({"bodies": ["Cube"], "axis": "Hinge", "count": 2, "angle": "90 deg"}));
+    // The copy of the cube a quarter turn about x = 30 (the cube is 10…12 from the axis along x).
+    let copy_y = |s: &Session| {
+        let st = s.model.state();
+        let boxes: Vec<_> = st.bodies.iter().filter_map(|mb| solidcraft_kernel::measure(&mb.body).ok()).map(|m| m.bbox).collect();
+        assert_eq!(boxes.len(), 2, "{boxes:?}");
+        boxes.iter().map(|b| (b.min.y + b.max.y) / 2.0).find(|y| y.abs() > 5.0).unwrap()
+    };
+    let (leaf, y) = (plane(&s, "Leaf").normal(), copy_y(&s));
+    run(&mut s, "timeline.redefine", json!({"feature": "Hinge", "command": "construct.axis.two_points", "params": up}));
+    assert_eq!(s.doc.find_feature("Hinge").unwrap().id, hinge, "the same feature");
+    assert!(near(axis(&s, "Hinge").1.normalized().unwrap(), Vec3::Z));
+    // A turn about -Z is the opposite turn about +Z: XZ's normal and the copy swing to the other
+    // side of where they start (the normal along -Y, the cube on the x axis).
+    let (leaf_up, y_up) = (plane(&s, "Leaf").normal(), copy_y(&s));
+    assert!((leaf.x + leaf_up.x).abs() < 1e-9 && (leaf.y - leaf_up.y).abs() < 1e-9 && leaf.x.abs() > 0.1, "{leaf:?} vs {leaf_up:?}");
+    assert!((y + y_up).abs() < 1e-6 && (y.abs() - 11.0).abs() < 1e-6, "{y} vs {y_up}");
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+}
+
+/// #30164: `reverse` is true or false; anything else is refused and leaves the design as it was.
+#[test]
+fn reverse_must_be_true_or_false() {
+    let mut s = part();
+    let before = (*s.doc).clone();
+    for (command, params) in [
+        ("construct.plane.offset", json!({"base": "XY", "offset": 5, "reverse": "yes"})),
+        ("construct.axis.two_planes", json!({"a": "XZ", "b": "YZ", "reverse": 1})),
+    ] {
+        assert!(s.execute(command, &params).is_err(), "{command} {params}");
+        assert_eq!(*s.doc, before);
+    }
 }
