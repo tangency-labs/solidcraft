@@ -475,6 +475,41 @@ pub trait Seg2Geom {
     fn distance_to(&self, p: Vec2) -> f64 {
         self.point_at(self.closest_param(p)).dist(p)
     }
+    /// The pieces of the segment that none of `covers` runs along, in order along it, each longer
+    /// than `tol`. A cover runs along the segment when its start, middle and end are all within
+    /// `tol` of the segment as drawn ([`Seg2Geom::distance_to`]): one that only crosses it, or
+    /// touches it, covers nothing. It covers the span between the closest parameters of its two
+    /// ends. A segment nothing covers comes back whole, as the one piece. Each piece is a
+    /// [`Seg2Geom::part`], so its ends are where [`Seg2Geom::split_at`] puts them.
+    fn uncovered_by(&self, covers: &[Seg2], tol: f64) -> Vec<Seg2> {
+        let mut covered: Vec<(f64, f64)> = covers
+            .iter()
+            .filter(|c| {
+                [c.start(), c.mid(), c.end()]
+                    .iter()
+                    .all(|p| self.distance_to(*p) <= tol)
+            })
+            .map(|c| {
+                let (a, b) = (self.closest_param(c.start()), self.closest_param(c.end()));
+                (a.min(b), a.max(b))
+            })
+            .collect();
+        covered.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // The end of the segment closes the last gap.
+        covered.push((1.0, 1.0));
+        let mut pieces = Vec::new();
+        let mut at = 0.0_f64;
+        for (from, to) in covered {
+            if from > at {
+                let piece = self.part(at, from);
+                if piece.length() > tol {
+                    pieces.push(piece);
+                }
+            }
+            at = at.max(to);
+        }
+        pieces
+    }
     /// The two halves of the segment (same kind, exact).
     fn split_half(&self) -> (Seg2, Seg2);
     /// Contribution to the loop's signed area (shoelace integral ½∮(x dy − y dx)).
@@ -1991,6 +2026,81 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The parts of a segment that no cover runs along: a line half covered leaves its other half,
+    /// an arc covered at both ends leaves the middle, covers that overlap count once, a cover that
+    /// only crosses or touches the segment covers nothing, and nothing covered leaves it whole.
+    #[test]
+    fn uncovered_by_leaves_the_parts_no_cover_runs_along() {
+        let v = Vec2::new;
+        let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line {
+            a: v(a.0, a.1),
+            b: v(b.0, b.1),
+        };
+        let total = |pieces: &[Seg2]| pieces.iter().map(Seg2::length).sum::<f64>();
+        let base = line((0.0, 0.0), (10.0, 0.0));
+        let tol = 1e-3;
+        // Half covered: the other half is left, from 5 to 10.
+        let rest = base.uncovered_by(&[line((0.0, 0.0), (5.0, 0.0))], tol);
+        assert_eq!(rest.len(), 1);
+        assert!((total(&rest) - 5.0).abs() < 1e-9, "{rest:?}");
+        assert!((rest[0].start().x - 5.0).abs() < 1e-9 && (rest[0].end().x - 10.0).abs() < 1e-9);
+        // The ends covered, the middle left; overlapping covers and a cover given twice count once.
+        let middle = base.uncovered_by(
+            &[
+                line((0.0, 0.0), (3.0, 0.0)),
+                line((2.0, 0.0), (4.0, 0.0)),
+                line((8.0, 0.0), (10.0, 0.0)),
+                line((8.0, 0.0), (10.0, 0.0)),
+            ],
+            tol,
+        );
+        assert_eq!(middle.len(), 1);
+        assert!((total(&middle) - 4.0).abs() < 1e-9, "{middle:?}");
+        // Covered all along, however it is cut up: nothing is left.
+        assert!(
+            base.uncovered_by(
+                &[line((0.0, 0.0), (6.0, 0.0)), line((6.0, 0.0), (10.0, 0.0))],
+                tol
+            )
+            .is_empty()
+        );
+        // A cover that crosses it, or touches it with an end, covers nothing; no cover, nothing
+        // covered: the whole segment comes back.
+        for covers in [
+            vec![],
+            vec![line((5.0, -3.0), (5.0, 3.0))],
+            vec![line((5.0, 0.0), (5.0, 3.0))],
+        ] {
+            let whole = base.uncovered_by(&covers, tol);
+            assert_eq!(whole.len(), 1, "{covers:?}");
+            assert!((total(&whole) - 10.0).abs() < 1e-9);
+        }
+        // A part no longer than the tolerance is not a piece.
+        assert!(
+            base.uncovered_by(&[line((0.0, 0.0), (9.9995, 0.0))], tol)
+                .is_empty()
+        );
+        // An arc covered at both ends: a three-quarter circle, covered for its first and last
+        // quarter turns of 90 degrees, leaves the 90 degrees in the middle.
+        let arc = Seg2::Arc {
+            center: v(0.0, 0.0),
+            radius: 10.0,
+            start: 0.0,
+            sweep: 3.0 * FRAC_PI_2,
+        };
+        let covers = [arc.part(0.0, 1.0 / 3.0), arc.part(2.0 / 3.0, 1.0)];
+        let middle = arc.uncovered_by(&covers, tol);
+        assert_eq!(middle.len(), 1);
+        assert!(
+            (total(&middle) - 10.0 * FRAC_PI_2).abs() < 1e-6,
+            "{middle:?}"
+        );
+        assert!(
+            arc.uncovered_by(&[arc.part(0.0, 0.5), arc.part(0.5, 1.0)], tol)
+                .is_empty()
+        );
     }
 
     /// A point's distance from a segment is from the segment as drawn: past a line's end or an

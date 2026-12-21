@@ -830,7 +830,11 @@ fn call_with_copy(
         }
         "untrim_face" => {
             let holes = p.get("holes").ok_or_else(|| bad("holes"))?;
-            let outer = p["outer"].as_bool().ok_or_else(|| bad("outer"))?;
+            // `true` / `false`, or `"full"` (#34053)
+            let outer = match &p["outer"] {
+                Value::String(full) if full == "full" => solidcore_ops::untrim::Outer::Full,
+                o => o.as_bool().ok_or_else(|| bad("outer"))?.into(),
+            };
             let in_place = p["in_place"].as_bool().ok_or_else(|| bad("in_place"))?;
             let pick = p.get("face").ok_or_else(|| bad("face"))?;
             let mut s = first()?;

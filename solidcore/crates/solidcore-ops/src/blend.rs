@@ -113,6 +113,7 @@ mod attempt_features;
 mod band_features;
 mod bore_cone;
 mod carry_on;
+mod consume;
 mod exact_round;
 mod past_opening;
 mod resize;
@@ -4186,6 +4187,39 @@ fn blend_impl_in(
                 }
                 Ok(None) | Err(_) => {}
             }
+            // (not upstream) a convex blend whose bands swallow a face with two or more of its
+            // edges: the blend of the part with that face taken out and its neighbours extended
+            // to meet, where that lies within the part ([`consume::blend_consuming_faces`])
+            if in_turn == InTurn::No
+                && corners == Corners::Filled
+                && edge_turns.is_empty()
+                && !any_swept(turn, edge_turns)
+            {
+                // the kernel error noted so far (the refusal's) put back where this gives up: the
+                // heal's own failures are not the blend's
+                let note = crate::session::note();
+                let code = crate::session::code_now();
+                match crate::attempts::run_opt("ops.blend.consuming_faces", || {
+                    consume::blend_consuming_faces(body, order, kind, edges, &each, options, split)
+                }) {
+                    Ok(Some(made)) => {
+                        return Ok(Blended {
+                            dropped: vec![false; edges.len()],
+                            holes: Vec::new(),
+                            made,
+                        });
+                    }
+                    Err(
+                        e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
+                    ) => {
+                        return Err(e);
+                    }
+                    Ok(None) | Err(_) => {
+                        crate::session::note_back(note);
+                        crate::session::code_back(code);
+                    }
+                }
+            }
             // (not upstream) a convex round wider than a face beside its edge whose far edge is
             // concave (a low step's top edge): the round keeps that edge, or rolled past it is
             // trimmed at its crease with the floor's plane, as a round wider than its wall is
@@ -4193,6 +4227,8 @@ fn blend_impl_in(
             if kind == Blend::Round && in_turn == InTurn::No && !any_swept(turn, edge_turns) {
                 let keep_edges =
                     edges.len() == 1 && options.edge_overflow == EdgeOverflow::KeepEdges;
+                let note = crate::session::note();
+                let code = crate::session::code_now();
                 match crate::attempts::run_opt("ops.blend.past_narrow_side", || {
                     blend_running_out(
                         body,
@@ -4217,7 +4253,10 @@ fn blend_impl_in(
                     ) => {
                         return Err(e);
                     }
-                    Ok(None) | Err(_) => {}
+                    Ok(None) | Err(_) => {
+                        crate::session::note_back(note);
+                        crate::session::code_back(code);
+                    }
                 }
             }
             // (#22798) rounds refused only for bands that cross past free ends of their edges,
