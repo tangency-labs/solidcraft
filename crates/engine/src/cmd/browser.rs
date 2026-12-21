@@ -8948,6 +8948,7 @@ mod tests {
             assert_eq!(p["bodies"], json!(1), "{checked}");
             let looked = ["proved", "checked", "unchecked"].iter().map(|k| p[k].as_u64().unwrap()).sum::<u64>();
             assert_eq!(looked as usize, marked(&off), "each unchecked face is proved or reported: {checked}");
+            assert_eq!(checked["crossings"], json!([]), "no two faces of the round body cross: {checked}");
             let mut on = Session::default();
             run(&mut on, "document.certify_geometry", json!({"on": true}));
             build(&mut on);
@@ -8956,6 +8957,36 @@ mod tests {
             let (a, b) = (volume(&mut off), volume(&mut on));
             assert!((a - b).abs() < 1e-6 * a, "the same round either way: {a} vs {b}");
         });
+    }
+
+    /// A check on request finds a body two of whose faces cross, which the check after each
+    /// feature does not look for: the loft of a 20-edge comb outline to a circle (kernel case
+    /// sweeps/2570, #34009) folds its side faces through each other on the +x side, from about
+    /// z 22.6 to 28.2, where a mesh of the body shows its triangles crossing and the mirror
+    /// side shows none. The loft builds, and the check on request names the body and a point of the
+    /// fold.
+    #[test]
+    fn a_check_on_request_finds_the_comb_loft_whose_faces_cross() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0.0, 0.0, 0.0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Comb"}));
+        run(
+            &mut s,
+            "sketch.line",
+            json!({"points": [[-18, 0], [18, 0], [18, 16], [14, 16], [14, 6], [10, 6], [10, 16], [6, 16], [6, 6], [2, 6], [2, 16], [-2, 16], [-2, 6], [-6, 6], [-6, 16], [-10, 16], [-10, 6], [-14, 6], [-14, 16], [-18, 16]], "infer": false, "closed": true}),
+        );
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0.0, 0.0, 40.0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Round"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 8], "radius": 10}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Comb"}, {"sketch": "Round"}], "operation": "new"}));
+        let checked = run(&mut s, "diagnostics.validation", json!({"prove": true}));
+        let crossings = checked["crossings"].as_array().unwrap();
+        assert_eq!(crossings.len(), 1, "{checked}");
+        let at: Vec<f64> = crossings[0]["at"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+        // in the fold: x 10 to 12, y 4.5 to 6, z 22 to 29 (a mesh of the body has its triangles
+        // crossing from about (11.25, 5.06, 22.87) up to (10.61, 5.20, 27.91), and none at the
+        // mirror points; which edge is met first depends on the body's edge order)
+        assert!((10.0..12.0).contains(&at[0]) && (4.5..6.0).contains(&at[1]) && (22.0..29.0).contains(&at[2]), "{checked}");
     }
 
     /// The round of a straight spline-sided extrusion's open top edge is built in closed form on
