@@ -214,8 +214,16 @@ fn deliver_form_reply(app: &mut SolveApp, value: Value) {
     request.reply.send(value).unwrap();
     let source_guard =
         solidcraft_engine::schema::plugin::FormGuard { document_id: app.session.document_id.clone(), revision: app.session.design_revision() };
-    app.plugin_menu.dialogs.last_mut().unwrap().running =
-        Some(Running { serial: request.serial, reply, ticket: request.ticket, received: None, source_guard: Some(source_guard) });
+    app.plugin_menu.dialogs.last_mut().unwrap().running = Some(Running {
+        request: json!({}),
+        retried: false,
+        consent: None,
+        serial: request.serial,
+        reply,
+        ticket: request.ticket,
+        received: None,
+        source_guard: Some(source_guard),
+    });
 }
 
 #[test]
@@ -6583,4 +6591,50 @@ fn remembered_options_omit_run_file_answers() {
     h.app.plugin_menu.listed = vec![listed("files", vec![command])];
     remember_options(&mut h.app, "files", "load", &json!({"source":{"status":"selected","path":"/tmp/private.txt"},"size":2}), true);
     assert_eq!(remembered(&h.app, "files", "load").unwrap(), &json!({"size":2}));
+}
+
+#[test]
+fn optional_folder_window_recovery_uses_picker_and_retries_once() {
+    let mut h = Harness::new();
+    let mut plugin = listed("sample", vec![entry("make", "read", json!([]))]);
+    plugin.folder_requests.push(craft_plugin::FilePermission { name: "project".into(), read: true, write: false, optional: true });
+    h.app.plugin_menu.listed.push(plugin);
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = calls.clone();
+    let path = h.dir.to_string_lossy().into_owned();
+    h.app.services.pick_folder = Some(Box::new(move |_| {
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(std::future::ready(Some(path.clone())))
+    }));
+    let failure =
+        json!({"ok":false,"error":"missing folder","plugin_error":{"kind":"permission_denied","plugin":"sample","permission":"files.read:project"}});
+    assert!(defer_folder(&mut h.app, &failure, None, json!({"command":"sample.make","params":{}}), None));
+    crate::file_picker::tick(&mut h.app, &h.ctx);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let approval = h.app.control_held.pop_front().unwrap();
+    assert_eq!(approval.params["command"], "plugin.approve");
+    assert_eq!(approval.params["params"]["approve"]["folders"][0]["name"], "project");
+    approval.reply.send(json!({"ok":true})).unwrap();
+    poll_deferred_folders(&mut h.app);
+    assert!(h.app.plugin_menu.panel_runs.last().unwrap().retried);
+    let run = h.app.control_held.pop_front().unwrap();
+    run.reply.send(failure).unwrap();
+    poll(&mut h.app);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[test]
+fn optional_folder_cancellation_keeps_missing_grant_error() {
+    let mut h = Harness::new();
+    let mut plugin = listed("sample", vec![]);
+    plugin.folder_requests.push(craft_plugin::FilePermission { name: "project".into(), read: true, write: false, optional: true });
+    h.app.plugin_menu.listed.push(plugin);
+    h.app.services.pick_folder = Some(Box::new(|_| Box::pin(std::future::ready(None))));
+    let failure =
+        json!({"ok":false,"error":"missing folder","plugin_error":{"kind":"permission_denied","plugin":"sample","permission":"files.read:project"}});
+    assert!(defer_folder(&mut h.app, &failure, None, json!({}), None));
+    crate::file_picker::tick(&mut h.app, &h.ctx);
+    assert!(h.app.plugin_menu.deferred.is_empty());
+    assert!(h.app.control_held.is_empty());
+    assert!(h.app.status.as_ref().is_some_and(|status| status.2));
 }

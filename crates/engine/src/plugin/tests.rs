@@ -1215,7 +1215,7 @@ fn plugin_log_messages_accumulate_with_levels_and_appear_in_run_result() {
 fn file_scopes_require_separate_read_and_write_approvals() {
     let folder = solidcraft_io::vfs::temp_dir().join("sc-readonly-grant-18793");
     let approved = vec![FileGrant { name: "data".into(), folder: folder.clone(), read: true, write: false }];
-    let manifest = vec![craft_plugin::FilePermission { name: "data".into(), read: true, write: false }];
+    let manifest = vec![craft_plugin::FilePermission { optional: false, name: "data".into(), read: true, write: false }];
     assert_eq!(approved_file_folders(&approved, &manifest, false), vec![folder.clone()]);
     assert!(approved_file_folders(&approved, &manifest, true).is_empty());
 
@@ -2275,6 +2275,27 @@ mod native {
     }
 
     #[test]
+    fn optional_folder_listener_reports_failure_without_granting_a_folder() {
+        let fixture = panel_fixture();
+        let path = fixture.0.join("sample/plugin.json");
+        let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        manifest["capabilities"] = json!(["commands@0.2", "deferred-folders@0.1", "design@0.1", "ui@0.1"]);
+        manifest["runtime"]["permissions"]["files"] = json!([{"name":"project","read":true,"optional":true}]);
+        manifest["runtime"]["listeners"] = json!([{"entry":"make","on":["design.changed"]}]);
+        std::fs::write(path, manifest.to_string()).unwrap();
+        std::fs::write(fixture.0.join("sample/plugin.wasm"), file_component(false)).unwrap();
+        let mut session = Session::default();
+        fixture.install(&mut session, json!({}));
+        sync_panels(&mut session);
+        session.plugin_state.listener_open_plugins = Some(BTreeSet::from(["sample".into()]));
+        session.execute("solid.box", &json!({"length":1,"width":2,"height":3})).unwrap();
+        let token = session.design_token();
+        design_changed(&mut session, Some(token));
+        assert!(session.plugin_state.listener_failures.contains_key("sample"));
+        assert!(session.plugin_state.grants["sample"].folders.is_empty());
+    }
+
+    #[test]
     fn panel_event_shaped_entry_params_remain_ordinary_inputs() {
         let fixture = panel_fixture();
         let mut session = Session::default();
@@ -2884,6 +2905,23 @@ mod native {
         let long = Limits { fuel: u64::MAX, memory_mib: 256, deadline_ms: 600_000, stack_kib: None, ..Limits::default() };
         assert_eq!(workspace_hook_limits(&long, HostLimits::default()).deadline_ms, 1000);
         assert_eq!(workspace_hook_limits(&Limits { deadline_ms: 50, ..long }, HostLimits::default()).deadline_ms, 50);
+    }
+
+    #[test]
+    fn optional_folder_programmatic_and_background_runs_return_permission_errors() {
+        for background in [false, true] {
+            let f = Fixture::new("");
+            let mut m = manifest();
+            m["capabilities"] = json!(["commands@0.1", "deferred-folders@0.1"]);
+            m["runtime"]["permissions"] = json!({"files":[{"name":"project","read":true,"optional":true}]});
+            std::fs::write(f.0.join("sample/plugin.json"), m.to_string()).unwrap();
+            std::fs::write(f.0.join("sample/plugin.wasm"), file_component(false)).unwrap();
+            let package = read_package(&f.path()).unwrap();
+            let mut session = Session::default();
+            let error = run_package(&mut session, package, "make", &json!({}), None, background).unwrap_err();
+            assert!(matches!(error.host_error(), Some(HostError::PermissionDenied { permission }) if permission == "files.read:project"), "{error}");
+            assert!(session.plugin_state.grants.is_empty());
+        }
     }
 
     #[test]

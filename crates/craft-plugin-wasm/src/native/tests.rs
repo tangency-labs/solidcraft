@@ -1434,8 +1434,10 @@ fn missing_folder_grants_are_catchable_only_with_the_capability() {
     use files::Host;
     let mut state = state(App::default());
     state.granted_capabilities.push("folder-errors@0.1".into());
-    state.requested_file_permissions =
-        vec![FilePermission { name: "input".into(), read: true, write: false }, FilePermission { name: "output".into(), read: false, write: true }];
+    state.requested_file_permissions = vec![
+        FilePermission { optional: false, name: "input".into(), read: true, write: false },
+        FilePermission { optional: false, name: "output".into(), read: false, write: true },
+    ];
     assert!(matches!(state.read_file("input".into(), "file.txt".into()), Err(PluginError::PermissionDenied(_))));
     assert!(state.failed.is_none());
     assert!(matches!(state.write_file("output".into(), "file.txt".into(), vec![]), Err(PluginError::PermissionDenied(_))));
@@ -1456,7 +1458,7 @@ fn missing_folder_recovery_refuses_undeclared_access_and_hostile_paths() {
     ] {
         let mut state = state(App::default());
         state.granted_capabilities.push("folder-errors@0.1".into());
-        state.requested_file_permissions.push(FilePermission { name: "input".into(), read: true, write: false });
+        state.requested_file_permissions.push(FilePermission { optional: false, name: "input".into(), read: true, write: false });
         let result = if write { state.write_file(grant.into(), path, vec![]) } else { state.read_file(grant.into(), path).map(|_| ()) };
         assert!(result.is_err());
         assert!(state.failed.is_some(), "{grant} write={write}");
@@ -1750,7 +1752,12 @@ fn missing_folder_recovery_can_commit_with_current_and_frozen_interfaces() {
     for version in ["0.1.0", "0.2.0"] {
         let mut manifest = manifest();
         manifest.capabilities.push("folder-errors@0.1".into());
-        manifest.runtime.as_mut().unwrap().permissions.files.push(FilePermission { name: "project".into(), read: true, write: false });
+        manifest.runtime.as_mut().unwrap().permissions.files.push(FilePermission {
+            optional: false,
+            name: "project".into(),
+            read: true,
+            write: false,
+        });
         let mut app = App::default();
         let source = files_component_source(&[false], true, "").replace("@0.2.0", &format!("@{version}"));
         let source = if version == "0.1.0" { source.replace(r#" (case "unsupported" string)"#, "") } else { source };
@@ -1773,7 +1780,7 @@ fn file_import_denial_rolls_back_even_when_guest_swallows_it_and_grants_enable_r
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join("secret.txt"), b"{}").unwrap();
     let mut manifest = manifest();
-    manifest.runtime.as_mut().unwrap().permissions.files.push(FilePermission { name: "project".into(), read: true, write: false });
+    manifest.runtime.as_mut().unwrap().permissions.files.push(FilePermission { optional: false, name: "project".into(), read: true, write: false });
     let failure = run(&mut app, &manifest, &files_component(false, false), "make", &json!({})).unwrap_err();
     assert_eq!(failure, HostError::PermissionDenied { permission: "files.read:project".into() });
     app.grants.push(FileGrant { name: "project".into(), folder: root.clone(), read: true, write: false });
@@ -1826,7 +1833,7 @@ fn dialog_hook_cannot_write_files_even_with_the_command_entries_approved_grants(
     );
     let root = import_folder(&[("secret.txt", b"original")]);
     let mut manifest = hook_manifest();
-    manifest.runtime.as_mut().unwrap().permissions.files.push(FilePermission { name: "project".into(), read: true, write: true });
+    manifest.runtime.as_mut().unwrap().permissions.files.push(FilePermission { optional: false, name: "project".into(), read: true, write: true });
     let app = App { grants: vec![FileGrant { name: "project".into(), folder: root.clone(), read: true, write: true }], ..Default::default() };
     let (_, result) = crate::dialog_fields(app, &manifest, &wat::parse_str(source).unwrap(), "make", &json!({}), craft_plugin::HostLimits::default());
     assert_eq!(result.unwrap_err(), craft_plugin::read_entry_refusal("write-file"));
@@ -1839,7 +1846,12 @@ fn component_file_writes_are_denied_without_a_host_grant() {
     for declared in [false, true] {
         let mut manifest = manifest();
         if declared {
-            manifest.runtime.as_mut().unwrap().permissions.files.push(FilePermission { name: "project".into(), read: false, write: true });
+            manifest.runtime.as_mut().unwrap().permissions.files.push(FilePermission {
+                optional: false,
+                name: "project".into(),
+                read: false,
+                write: true,
+            });
         }
         let mut app = App { value: 7, ..Default::default() };
         let failure = run(&mut app, &manifest, &files_component(true, true), "make", &json!({})).unwrap_err();
@@ -1857,7 +1869,7 @@ fn a_read_entry_is_refused_write_file_even_with_a_write_grant() {
     let mut manifest = manifest();
     let runtime = manifest.runtime.as_mut().unwrap();
     runtime.entries[0].effect = Effect::Read;
-    runtime.permissions.files.push(FilePermission { name: "project".into(), read: true, write: true });
+    runtime.permissions.files.push(FilePermission { optional: false, name: "project".into(), read: true, write: true });
     let mut app = App { grants: vec![FileGrant { name: "project".into(), folder: root.clone(), read: true, write: true }], ..Default::default() };
     // The guest ignores the refusal and returns normally: the call still fails, naming the import.
     let failure = run(&mut app, &manifest, &files_component(true, true), "make", &json!({})).unwrap_err();
@@ -1875,7 +1887,7 @@ fn staged_file_writes_publish_after_commit_and_disappear_after_traps_or_commit_f
     std::fs::create_dir_all(&root).unwrap();
     let target = root.join("secret.txt");
     let mut manifest = manifest();
-    manifest.runtime.as_mut().unwrap().permissions.files.push(FilePermission { name: "project".into(), read: false, write: true });
+    manifest.runtime.as_mut().unwrap().permissions.files.push(FilePermission { optional: false, name: "project".into(), read: false, write: true });
     for (after, fail_commit) in [("unreachable", false), ("", true), ("", false)] {
         std::fs::write(&target, b"original").unwrap();
         let mut app = App {
@@ -1927,7 +1939,7 @@ fn reading_a_missing_file_is_an_answer_and_the_entry_can_then_write_it() {
     // A whole entry: it reads the file that is not there, writes it, and the run publishes it.
     let target = root.join("secret.txt");
     let mut manifest = manifest();
-    manifest.runtime.as_mut().unwrap().permissions.files.push(FilePermission { name: "project".into(), read: true, write: true });
+    manifest.runtime.as_mut().unwrap().permissions.files.push(FilePermission { optional: false, name: "project".into(), read: true, write: true });
     let component = files_component_calls(&[false, true], true, "");
     let mut app = App { grants: vec![FileGrant { name: "project".into(), folder: root.clone(), read: true, write: true }], ..Default::default() };
     assert_eq!(run(&mut app, &manifest, &component, "make", &json!({})).unwrap(), json!({}));
@@ -2126,7 +2138,7 @@ fn file_publication_failure_reports_possible_changes_and_cleans_staged_files() {
     std::fs::create_dir_all(root.join("secret.txt")).unwrap();
     let mut app = App { grants: vec![FileGrant { name: "project".into(), folder: root.clone(), read: false, write: true }], ..Default::default() };
     let mut manifest = manifest();
-    manifest.runtime.as_mut().unwrap().permissions.files.push(FilePermission { name: "project".into(), read: false, write: true });
+    manifest.runtime.as_mut().unwrap().permissions.files.push(FilePermission { optional: false, name: "project".into(), read: false, write: true });
     let failure = run(&mut app, &manifest, &files_component(true, true), "make", &json!({})).unwrap_err();
     assert!(failure.to_string().contains("publication failed after app commit; files may have changed"), "{failure}");
     assert_eq!((app.commits, app.rollbacks), (1, 0));
@@ -3878,4 +3890,13 @@ fn a_run_file_grant_reads_or_stages_only_its_selected_file_and_rolls_back() {
     saved.publish_writes().unwrap();
     assert_eq!(std::fs::read(root.join("chosen.txt")).unwrap(), b"after");
     assert_eq!(std::fs::read(root.join("other.txt")).unwrap(), b"secret");
+}
+
+#[test]
+fn optional_missing_folder_remains_a_typed_error_without_an_interactive_host() {
+    use files::Host;
+    let mut state = state(App::default());
+    state.requested_file_permissions.push(FilePermission { name: "project".into(), read: true, write: false, optional: true });
+    assert!(matches!(state.read_file("project".into(), "part.txt".into()), Err(PluginError::PermissionDenied(_))));
+    assert!(matches!(state.failed, Some(HostError::PermissionDenied { permission }) if permission == "files.read:project"));
 }

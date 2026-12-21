@@ -1241,7 +1241,12 @@ fn folder_grants(app: &mut SolveApp, ui: &mut egui::Ui, plugin: &Plugin) {
     }
 }
 
-fn change_folder_grant(app: &mut SolveApp, plugin: &Plugin, request: &craft_plugin::FilePermission, path: Option<String>) {
+pub(crate) fn folder_grant_params(
+    app: &mut SolveApp,
+    plugin: &Plugin,
+    request: &craft_plugin::FilePermission,
+    path: Option<String>,
+) -> serde_json::Value {
     let mut grants = app
         .session
         .plugin_state
@@ -1260,9 +1265,13 @@ fn change_folder_grant(app: &mut SolveApp, plugin: &Plugin, request: &craft_plug
         });
     }
     let folders: Vec<_> = grants.folders.iter().map(|g| serde_json::json!({"name":g.name,"path":g.folder,"read":g.read,"write":g.write})).collect();
-    let params = serde_json::json!({"path":plugin.path,"approval":plugin.approval,"approve":{
+    serde_json::json!({"path":plugin.path,"approval":plugin.approval,"approve":{
         "folders":folders,"command_groups":grants.command_groups,"fuel":grants.fuel,"memory_mib":grants.memory_mib,"input_folder":grants.input_folder
-    }});
+    }})
+}
+
+fn change_folder_grant(app: &mut SolveApp, plugin: &Plugin, request: &craft_plugin::FilePermission, path: Option<String>) {
+    let params = folder_grant_params(app, plugin, request, path);
     if let Err(error) = start_package(app, "plugin.approve", params, PackageAction::Remove) {
         app.set_status(error, true);
     }

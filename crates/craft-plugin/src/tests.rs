@@ -2869,3 +2869,18 @@ fn file_dialog_fields_validate_modes_placement_and_typed_answers() {
         file_dialog_fields(&json!({"properties":{"nested":{"properties":{"source":{"type":"object","x-solidcraft-file-dialog":"open"}}}}})).is_err()
     );
 }
+
+#[test]
+fn optional_file_permissions_are_boolean_and_require_the_capability() {
+    let mut value = manifest();
+    value["runtime"]["permissions"] = json!({"files":[{"name":"project","read":true}]});
+    assert!(!parse(&value).unwrap().runtime.unwrap().permissions.files[0].optional);
+    value["runtime"]["permissions"]["files"][0]["optional"] = json!(true);
+    assert!(parse(&value).is_err());
+    value["capabilities"] = json!(["commands@0.1", "deferred-folders@0.1"]);
+    assert!(parse(&value).unwrap().runtime.unwrap().permissions.files[0].optional);
+    for invalid in [json!(null), json!("true"), json!(1), json!([])] {
+        value["runtime"]["permissions"]["files"][0]["optional"] = invalid;
+        assert!(parse(&value).is_err());
+    }
+}

@@ -2394,3 +2394,27 @@ Programs and MCP pass the same result object with a path they are already allowe
 to use. They never open a chooser or manufacture UI consent. Without an applicable
 approval, the host refuses access plainly. A required capability is listed at
 installation, and hosts lacking it refuse it through the existing capability message.
+
+### Folders requested when first needed
+
+A plugin requiring `deferred-folders@0.1` can mark a named file permission
+`"optional": true`, for example:
+
+```json
+{"name":"exports","write":true,"optional":true}
+```
+
+The install confirmation shows the capability and lists this folder as asked when
+first needed. Installation proceeds without choosing it. Permissions without
+`optional`, or with `optional: false`, keep the existing install review.
+
+When a panel button or a menu or ribbon entry first tries to use an unapproved
+optional folder, the window asks for a folder through its asynchronous folder
+picker. Approval is checked and stored through the same command as the folder
+editor in Preferences, then that run is retried once. Cancellation leaves the
+missing-grant permission error; a retry cannot open another picker. Failed runs
+roll back before a retry, including staged file writes.
+
+Scripts, MCP, control-channel calls, listeners, and timers never ask for folders.
+They receive the typed permission-denied error. A folder can also be approved,
+changed, or removed on the plugin card before running an entry.

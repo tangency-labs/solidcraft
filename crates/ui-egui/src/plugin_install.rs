@@ -119,6 +119,7 @@ pub(crate) fn described(app: &mut SolveApp, path: String, plugin: Value) {
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
+            .filter(|folder| folder.get("optional") != Some(&Value::Bool(true)))
             .map(|folder| {
                 let mut grant = solidcraft_engine::plugin::FileGrant {
                     name: text(folder, "name"),
@@ -215,6 +216,9 @@ pub(crate) fn permission_lines(plugin: &Value) -> Vec<String> {
             _ => "prefs.plugin_folder_read",
         });
         lines.push(tr!("prefs.plugin_folder", name = name, access = access));
+        if folder.get("optional") == Some(&Value::Bool(true)) {
+            lines.push(tr!("plugin_install.folder_deferred").to_owned());
+        }
     }
     let opens = list(plugin.get("opens"));
     if !opens.is_empty() {
@@ -755,7 +759,12 @@ mod tests {
 
     fn review_folder_package(h: &mut crate::scenario::Harness, version: &str, files: Value) {
         h.app.session.plugin_state.plugins_dir = Some(h.dir.join("plugins"));
-        let manifest = json!({"id":"gears","name":"Gears","version":version,"capabilities":["commands@0.1"],
+        let capabilities = if files.as_array().is_some_and(|files| files.iter().any(|file| file["optional"] == true)) {
+            json!(["commands@0.1", "deferred-folders@0.1"])
+        } else {
+            json!(["commands@0.1"])
+        };
+        let manifest = json!({"id":"gears","name":"Gears","version":version,"capabilities":capabilities,
             "runtime":{"module":"gears.wasm","entries":[{"name":"make"}],"commands":["file.export_stl"],
             "permissions":{"command_groups":["file"],"files":files}}});
         let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
@@ -781,6 +790,25 @@ mod tests {
         install_now(&mut h.app, &ask);
         crate::plugins::tick(&mut h.app, &h.ctx, true);
         assert!(h.app.session.plugin_state.packages.contains_key("gears"), "{:?}", h.app.status);
+    }
+
+    #[test]
+    fn plugin_install_required_folder_still_blocks_review() {
+        let mut h = crate::scenario::Harness::new();
+        review_folder_package(&mut h, "0.1.0", json!([{"name":"exports","write":true}]));
+        assert!(!crate::plugins::valid_grants(&h.app.plugin_install.ask.as_ref().unwrap().grants));
+    }
+
+    #[test]
+    fn plugin_install_optional_folder_can_be_deferred() {
+        let mut h = crate::scenario::Harness::new();
+        review_folder_package(&mut h, "0.1.0", json!([{"name":"exports","write":true,"optional":true}]));
+        let ask = h.app.plugin_install.ask.take().unwrap();
+        assert!(ask.grants.folders.is_empty());
+        assert!(crate::plugins::valid_grants(&ask.grants));
+        install_now(&mut h.app, &ask);
+        crate::plugins::tick(&mut h.app, &h.ctx, true);
+        assert!(h.app.session.plugin_state.grants["gears"].folders.is_empty());
     }
 
     #[test]

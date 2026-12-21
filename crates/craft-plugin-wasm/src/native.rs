@@ -389,6 +389,22 @@ impl<H: PluginHost> State<H> {
             .iter()
             .any(|permission| permission.name == grant && if write { permission.write } else { permission.read });
         let bounded = path.len() <= 4096 && Path::new(path).components().count() <= MAX_PATH_COMPONENTS && !path.chars().any(char::is_control);
+        if (!valid || !bounded) && self.requested_file_permissions.iter().any(|permission| permission.optional && permission.name == grant) {
+            return Err(self.fail(HostError::InvalidInput {
+                field: "path".into(),
+                reason: "a file path must be bounded and stay inside its approved folder".into(),
+            }));
+        }
+        if valid
+            && bounded
+            && !self.folders.contains_key(grant)
+            && self
+                .requested_file_permissions
+                .iter()
+                .any(|permission| permission.optional && permission.name == grant && if write { permission.write } else { permission.read })
+        {
+            return Err(self.fail(HostError::PermissionDenied { permission: format!("files.{}:{grant}", if write { "write" } else { "read" }) }));
+        }
         if valid
             && bounded
             && requested

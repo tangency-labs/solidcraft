@@ -1,0 +1,26 @@
+{
+  "en": {
+    "plugin_install.folder_deferred": "Asked when first needed"
+  },
+  "ar": {
+    "plugin_install.folder_deferred": "يُطلب عند الحاجة إليه لأول مرة"
+  },
+  "de": {
+    "plugin_install.folder_deferred": "Wird beim ersten Bedarf angefragt"
+  },
+  "he": {
+    "plugin_install.folder_deferred": "יתבקש בעת הצורך הראשון"
+  },
+  "ja": {
+    "plugin_install.folder_deferred": "初めて必要になったときに確認します"
+  },
+  "ko": {
+    "plugin_install.folder_deferred": "처음 필요할 때 요청합니다"
+  },
+  "vi": {
+    "plugin_install.folder_deferred": "Hỏi khi cần lần đầu"
+  },
+  "zh": {
+    "plugin_install.folder_deferred": "首次需要时询问"
+  }
+}

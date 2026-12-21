@@ -221,6 +221,7 @@ fn exhausted(limit: &str, allowed: u64) -> String {
 /// version may break the one before it, so 0.x matches only the same minor.
 pub const CAPABILITIES: &[(&str, (u32, u32))] = &[
     ("commands", (0, 2)),
+    ("deferred-folders", (0, 1)),
     ("design", (0, 1)),
     ("dialog", (0, 1)),
     ("evaluate", (0, 2)),
@@ -716,6 +717,9 @@ impl Permissions {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FilePermission {
+    /// Ask for this folder only when an interactive entry first needs it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub optional: bool,
     pub name: String,
     #[serde(default)]
     pub read: bool,
@@ -1773,6 +1777,9 @@ pub fn parse_manifest_with_layouts(
         return Err(invalid("updates.github", "must be a GitHub repository, owner/repo"));
     }
     if let Some(runtime) = &manifest.runtime {
+        if runtime.permissions.files.iter().any(|file| file.optional) && !manifest.capabilities.iter().any(|cap| cap == "deferred-folders@0.1") {
+            return Err(invalid("capabilities", "optional folders require deferred-folders@0.1"));
+        }
         if runtime.entries.iter().any(|entry| file_dialog_fields(&entry.input_schema).is_ok_and(|fields| !fields.is_empty()))
             && !manifest.capabilities.iter().any(|cap| cap.starts_with("file-dialogs@"))
         {

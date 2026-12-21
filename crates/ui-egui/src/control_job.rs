@@ -652,6 +652,9 @@ fn plugin_run_error(error: solidcraft_engine::EngineError) -> PluginRunError {
 fn plugin_error_value(error: &solidcraft_engine::EngineError) -> Option<Value> {
     let solidcraft_engine::EngineError::PluginFailed(failure) = error else { return None };
     match &failure.error {
+        solidcraft_engine::plugin::HostError::PermissionDenied { permission } => {
+            Some(json!({"kind":"permission_denied", "plugin":failure.plugin, "permission":permission}))
+        }
         solidcraft_engine::plugin::HostError::InvalidInput { field, reason } => {
             Some(json!({"kind": "invalid_input", "plugin": failure.plugin, "field": field, "reason": reason}))
         }
