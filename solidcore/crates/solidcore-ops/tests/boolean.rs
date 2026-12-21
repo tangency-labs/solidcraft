@@ -16096,6 +16096,8 @@ fn a_sphere_cut_by_a_cylinder_touching_its_pole_passes_the_check() {
             (got - want).abs() < 1e-9 * want,
             "z {z} rho {rho}: volume {got} vs {want}"
         );
+    }
+}
 
 /// #34616: two round cross holes overlapping by 0.00002 mm at right angles (one along Z, one
 /// along Y) must cut cleanly on a 60 m block—at the origin, turned, moved far from the origin,
