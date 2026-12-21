@@ -1351,22 +1351,23 @@ fn riser_rounds_on_planar_treads_consume_the_riser() {
     }
 }
 
-/// The ordinary convex tread contact is x=11, outside the tread [11.03,12].
-/// The coupled pair's contact is 13-sqrt(15)/2 > 11.03, within that tread.
+/// 0.69.0 refuses this step: a 0.5 mm riser below a tread that spans x = 11.03 to 12.
+/// The pair keeps the concave centre at (13,4). Its partner is at height 2.5 and 2 mm away, at
+/// (13-sqrt(7)/2,2.5), so the pair's tread contact x = 11.677 lies on that tread.
 #[test]
 fn riser_rounds_on_a_narrow_tread_build_after_the_ordinary_path_refuses() {
-    let left = 11.03;
+    let (left, h) = (11.03, 0.5);
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane":"XY", "name":"Step"}));
-    run(&mut s, "sketch.line", json!({"points":[[left,0],[20,0],[20,3],[12,3],[12,4.5],[left,4.5]],"closed":true}));
+    run(&mut s, "sketch.line", json!({"points":[[left,0],[20,0],[20,3],[12,3],[12,3.0 + h],[left,3.0 + h]],"closed":true}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"distance":"10 mm", "body_name":"Step"}));
-    run(&mut s, "solid.fillet", json!({"edges":[[12,3,5],[12,4.5,5]],"radius":1.0,"tangent_chain":false}));
-    let delta = 1.0 - 15.0_f64.sqrt() / 4.0;
-    // Remove a 4.5*left strip from the original section, then add the
-    // concave-fixed S's height-1.5 area shift. Extrusion depth remains 10.
-    let expected = (78.0 - 4.5 * left + 1.5 * delta) * 10.0;
-    assert_consumed_riser(&mut s, "Step", 1.0, [12.0 + delta, 3.75, 5.0], 12.0, expected, 9);
+    run(&mut s, "solid.fillet", json!({"edges":[[12,3,5],[12,3.0 + h,5]],"radius":1.0,"tangent_chain":false}));
+    // The two arcs are point-symmetric about their shared edge, so they bound the same area as
+    // a straight riser through it, delta to the right of the original one.
+    let delta = 1.0 - 7.0_f64.sqrt() / 4.0;
+    let area = 3.0 * (20.0 - left) + h * (12.0 - left) + h * delta;
+    assert_consumed_riser(&mut s, "Step", 1.0, [12.0 + delta, 3.0 + h / 2.0, 5.0], 12.0, area * 10.0, 9);
 }
 
 #[test]

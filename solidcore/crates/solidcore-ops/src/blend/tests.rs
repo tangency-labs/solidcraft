@@ -391,8 +391,8 @@ fn a_blend_of_an_input_its_caller_checked_builds_the_same_without_checking_it() 
     assert_eq!(taken, made, "the same result");
 }
 
-/// A tread ending at x=11.03 excludes the ordinary convex contact x=11.
-/// The coupled concave-fixed contact 13-sqrt(15)/2 still lies on that tread.
+/// A 0.5 mm riser below a tread from x = 11.03 to 12: the ordinary workflow refuses unit rounds.
+/// The coupled pair's tread contact, 13-sqrt(7)/2 = 11.677, lies on that tread.
 #[test]
 fn paired_riser_is_installed_only_after_the_ordinary_workflow_refuses() {
     use solidcore::eval::Frame;
@@ -405,8 +405,8 @@ fn paired_riser_is_installed_only_after_the_ordinary_workflow_refuses() {
         (20.0, 0.0),
         (20.0, 3.0),
         (12.0, 3.0),
-        (12.0, 4.5),
-        (11.03, 4.5),
+        (12.0, 3.5),
+        (11.03, 3.5),
     ]
     .into_iter()
     .map(|(x, y)| Point2::new(x, y))
@@ -439,7 +439,7 @@ fn paired_riser_is_installed_only_after_the_ordinary_workflow_refuses() {
             let b = brep.vertex(b).unwrap().point;
             ((a.x - 12.0).abs() < 1e-10
                 && (a.z - b.z).abs() > 9.0
-                && ((a.y - 3.0).abs() < 1e-10 || (a.y - 4.5).abs() < 1e-10))
+                && ((a.y - 3.0).abs() < 1e-10 || (a.y - 3.5).abs() < 1e-10))
                 .then_some(i)
         })
         .collect();
@@ -473,7 +473,10 @@ fn paired_riser_is_installed_only_after_the_ordinary_workflow_refuses() {
         options,
         InTurn::No,
     );
-    assert!(ordinary.is_err(), "ordinary workflow unexpectedly built: {ordinary:?}");
+    assert!(
+        ordinary.is_err(),
+        "ordinary workflow unexpectedly built: {ordinary:?}"
+    );
     let coupled = blend_with(
         &body,
         Blend::Round,
