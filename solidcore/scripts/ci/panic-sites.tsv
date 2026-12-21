@@ -422,6 +422,8 @@ crates/solidcore-blend/src/blend/fillet_standard_solver/p2.rs	VariableRadiusFs::
 crates/solidcore-blend/src/blend/fillet_standard_solver/p2.rs	VariableRadiusFs::re_calc_fillet_geom	Vec::insert	2	open	insert(index_of_insert, vu)	
 crates/solidcore-kernel/src/blend/foot_blend.rs	FootBlend::check_stations	int-div	1	proven	div_ceil(breaks.len().saturating_sub(1).max(1))	divisor is max(.., 1) >= 1
 crates/solidcore-kernel/src/blend/foot_blend.rs	FootBlend::check_stations	windows	1	proven	windows(2)	constant non-zero size
+crates/solidcore-kernel/src/blend/foot_blend.rs	FootBlend::cut_stretch	f64::clamp	1	proven	clamp(1.0, MAX_PIECES)	constant bounds 1.0 <= MAX_PIECES (1024.0)
+crates/solidcore-kernel/src/blend/foot_blend.rs	FootBlend::cut_stretch	with_capacity	1	proven	Vec::with_capacity(count)	count is clamped to 1..=MAX_PIECES (1024) just above
 crates/solidcore-kernel/src/blend/foot_blend.rs	FootBlend::feet_series	f64::clamp	1	proven	clamp(1.0, MAX_PIECES)	constant bounds 1.0 <= MAX_PIECES (1024.0)
 crates/solidcore-kernel/src/blend/foot_blend.rs	FootBlend::of_edge	with_capacity	1	proven	Vec::with_capacity(2)	constant capacity
 crates/solidcore-kernel/src/blend/foot_blend.rs	FootBlend::of_edge	with_capacity	2	proven	Vec::with_capacity(2)	constant capacity
