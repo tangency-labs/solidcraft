@@ -1814,6 +1814,7 @@ fn disk_reads_repairs_inherited_shifted_materials_and_metadata_cold() {
         p.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
             name: "Custom alloy".into(),
             density: 4.2,
+            origin: None,
             appearance: None,
             physical_card: None,
         });
@@ -1829,6 +1830,7 @@ fn disk_reads_repairs_inherited_shifted_materials_and_metadata_cold() {
         asm.doc_mut().user_materials.push(solidcraft_doc::UserMaterial {
             name: "Custom alloy".into(),
             density: 7.9,
+            origin: None,
             appearance: None,
             physical_card: None,
         });
