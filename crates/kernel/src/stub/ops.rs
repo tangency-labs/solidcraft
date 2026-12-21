@@ -378,6 +378,17 @@ pub fn sweep(_plane: &Plane, _region: &Region2, _path: &[PathSeg]) -> Result<Bod
     refused("sweep")
 }
 
+/// How a smooth sweep's ends finish, cad-geom's, as the solidcore build names it.
+pub use cad_geom::carried::PathEnd;
+
+/// Sweep a planar region along a smooth path as one solid of few faces, as the solidcore build's.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn sweep_smooth(_plane: &Plane, _region: &Region2, _path: &[PathSeg], _tolerance: f64, _ends: [PathEnd; 2]) -> Result<Option<Body>> {
+    refused("smooth sweep")
+}
+
 /// Sweep a planar region's outer loop along a helix about `axis` through `axis_origin`: `turns`
 /// revolutions (right-handed about `axis`), rising `pitch` per turn, the profile keeping its
 /// attitude to the axis as a screw motion does.
@@ -1852,6 +1863,14 @@ pub fn piece_spans(_piece: &PointPiece) -> Result<Option<Vec<PathSeg>>> {
 #[must_use]
 pub fn point_path_points(_path: &PointPath) -> Vec<Vec3> {
     unanswered("point_path_points", Vec::new())
+}
+
+/// The path as segments, each spline span exactly.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn path_segs(_path: &PointPath) -> Result<Vec<PathSeg>> {
+    refused("the segments of a path")
 }
 
 /// `loft_sheet_space_with_rails` where the pieces of one drawn curve are one curve for the loft:
