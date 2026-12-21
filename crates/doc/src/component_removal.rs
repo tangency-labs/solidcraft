@@ -94,6 +94,7 @@ impl Document {
         self.collision_shapes.retain(|name, _| !gone.contains(name));
         self.edgeless_bodies.retain(|name| !gone.contains(name));
         self.triangle_edge_bodies.retain(|name| !gone.contains(name));
+        self.massless_bodies.retain(|name| !gone.contains(name));
         self.print_faces.retain(|name, _| !gone.contains(name));
         self.plastic.assigned.retain(|name, _| !gone.contains(name));
     }
@@ -389,6 +390,7 @@ impl Document {
             tree.flexible.retain(|occurrence, _| !occurrences.contains(occurrence));
             tree.nested.retain(|occurrence| !occurrences.contains(occurrence));
         }
+        self.remove_configuration_occurrences(occurrences);
         self.occurrences.retain(|o| !occurrences.contains(&o.id));
         if !joints.is_empty() {
             let removed: Vec<u64> = joints.iter().copied().collect();
