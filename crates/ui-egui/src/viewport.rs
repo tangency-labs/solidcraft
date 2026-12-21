@@ -2795,7 +2795,7 @@ fn surface_types_looks(body: &solidcraft_kernel::Body) -> std::collections::Hash
         .filter_map(|(f, kind)| {
             let at = solidcraft_kernel::FaceKind::ALL.iter().position(|k| *k == kind)?;
             let color = colors.of(at)?;
-            Some((f, solidcraft_engine::doc::appearance::Look { name: kind.id().to_string(), color, opacity: 1.0, pbr: None }))
+            Some((f, solidcraft_engine::doc::appearance::Look { name: kind.id().to_string(), color, opacity: 1.0, pbr: None, origin: None }))
         })
         .collect()
 }
@@ -7334,7 +7334,10 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         let visible = solidcraft_engine::view::SketchPointVisibility::new(&ss.sketch);
         if dialog_accepts_3d_curve_points(app) && !ss.sketch.view.hide_points {
             for wire in ss.sketch.wires.iter().filter(|w| w.ink_diameter.is_none()) {
-                if wire_nodes || (move_points && wire.fit.len() == 1) {
+                if wire_nodes
+                    || (Some(sid) == app.session.active_sketch && active_tool.is_none_or(|t| crate::tools::takes_drawn_3d_point(t.cmd)))
+                    || (move_points && wire.fit.len() == 1)
+                {
                     for (index, at) in wire.fit.iter().enumerate() {
                         if let Some(sp) = proj.to_screen(*at) {
                             let dd = sp.distance(pos) - if crate::sketch_view::active_sketch(app) == Some(sid) { 2.0 } else { 0.0 };
@@ -13420,7 +13423,11 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 let group_glyph = sketch_group_glyph_at(app, p, cand.as_ref().map(|c| &c.0));
                 if crate::sketch_text_handles::over(app, &proj, p) || crate::plane_resize::over(app, &proj, p) {
                     // A text's resize or rotation handle, or a plane's: it stays selected.
-                } else if !crate::sketch3d::click(app, &proj, p) {
+                } else if !crate::sketch3d::click(app, &proj, p)
+                    // A drawn point retains its movement controls and also takes the shared
+                    // selection path, just as a planar point does.
+                    || matches!(cand.as_ref().map(|c| &c.0), Some(Hit::SketchPoint3d { .. }))
+                {
                     match annotation {
                         Some(sel) => select(app, Some(sel), add || pen_select, allow_toggle || pen_select),
                         // A group's glyph selects its members, as its Browser row does.
@@ -14333,8 +14340,15 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         use crate::prefs::SpaceMouseGhost;
         let calibration = app.preferences.space_mouse_calibrations.get(device);
         let position = app.preferences.space_mouse_ghost_position;
-        let navigation = app.viewport.layout.as_ref().map(|layout| layout.navigation);
-        let obstacles = navigation.into_iter().chain(toasts).collect::<Vec<_>>();
+        let obstacles = app
+            .viewport
+            .layout
+            .as_ref()
+            .into_iter()
+            .flat_map(|layout| [layout.navigation, layout.axis_view])
+            .filter(|r| r.is_positive())
+            .chain(toasts)
+            .collect::<Vec<_>>();
         // The Viewport positions sit in the content area, Left Window in the corner of the whole
         // window; all stay above the History card and the other bottom panels, like the bottom
         // readouts. Left Viewport moves right of a Browser grown down over its corner.
@@ -15607,6 +15621,8 @@ fn hover_highlight(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
                         crate::tools::paint_sketch_path(part, mode, phase, painter, proj, Stroke::new(3.0, col));
                     }
                 }
+            } else if let Some(w) = st.sketch(*sketch).and_then(|ss| ss.sketch.wire_index(id).and_then(|i| ss.sketch.wires.get(i))) {
+                crate::tools::paint_sketch_path(&w.pts, 0, 0.0, painter, proj, Stroke::new(3.0, col));
             }
         }
         Some(Hit::SketchMidpoint { sketch, at, .. }) => {
@@ -16000,6 +16016,14 @@ fn overlays(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         }
     }
     for item in &app.session.selection {
+        if let Sel::SketchPoint { id } = item
+            && let Some(sid) = app.session.active_sketch
+            && let Some(ss) = st.sketch(sid)
+            && let Some(point) = crate::sketch_tools::selected_wire_point(&ss.sketch, sid, id).and_then(|p| ss.sketch.wire_point_at(&p))
+            && let Some(pos) = proj.to_screen(point)
+        {
+            crate::tools::highlight_point(painter, pos);
+        }
         if let Sel::ExternalSketchPoint { sketch, id } = item
             && let Some(ss) = st.sketch(*sketch)
             && let Some(point) = ss.sketch.resolve_point(id).and_then(|i| ss.sketch.point(i))
@@ -16341,48 +16365,77 @@ pub(crate) fn refresh_layout(app: &mut SolveApp, ctx: &egui::Context) {
             };
             let navigation = if app.ui.show_navigation_bar { crate::navigation_bar_view::measured(app, ctx, rect).rect } else { Rect::NOTHING };
             let orbit = crate::navigation_bar_view::canvas_caps(app).orbit;
+            let position = app.preferences.navigator_position;
             let (usable, full) = usable;
             let layout = if app.viewport.card {
-                crate::viewport_layout::Layout::host_with_axis(rect, &usable, crate::view_gizmo::style(app), egui::Vec2::ZERO, navigation, orbit)
-            } else if let Some(confirm) = app.viewport.host_confirm {
-                crate::viewport_layout::Layout::host_with_retained_confirm(rect, &usable, crate::view_gizmo::style(app), confirm, navigation, orbit)
-            } else if orbit {
-                crate::viewport_layout::Layout::host(rect, &usable, crate::view_gizmo::style(app), crate::view_confirm::size(app), navigation)
-            } else {
-                crate::viewport_layout::Layout::host_with_axis(
+                crate::viewport_layout::Layout::host_with_axis_at(
                     rect,
                     &usable,
                     crate::view_gizmo::style(app),
+                    position,
+                    egui::Vec2::ZERO,
+                    navigation,
+                    orbit,
+                )
+            } else if let Some(confirm) = app.viewport.host_confirm {
+                crate::viewport_layout::Layout::host_with_retained_confirm_at(
+                    rect,
+                    &usable,
+                    crate::view_gizmo::style(app),
+                    position,
+                    confirm,
+                    navigation,
+                    orbit,
+                )
+            } else if orbit {
+                crate::viewport_layout::Layout::host_at(
+                    rect,
+                    &usable,
+                    crate::view_gizmo::style(app),
+                    position,
+                    crate::view_confirm::size(app),
+                    navigation,
+                )
+            } else {
+                crate::viewport_layout::Layout::host_with_axis_at(
+                    rect,
+                    &usable,
+                    crate::view_gizmo::style(app),
+                    position,
                     crate::view_confirm::size(app),
                     navigation,
                     false,
                 )
             };
-            let beside = crate::shell::navigator_clears(app).into_iter().reduce(|a, b| if b.left() < a.left() { b } else { a });
-            app.viewport.layout = Some(layout.axis_left_of(beside).beneath(&full));
+            let layout = if position == crate::prefs::NavigatorPosition::TopRight {
+                let beside = crate::shell::navigator_clears(app).into_iter().reduce(|a, b| if b.left() < a.left() { b } else { a });
+                layout.axis_left_of(beside)
+            } else {
+                layout
+            };
+            app.viewport.layout = Some(layout.beneath(&full));
             if !crate::view_tiles::shown(app) {
                 ease_axis_view(app, ctx);
             }
             return;
         }
         let navigation = if app.ui.show_navigation_bar { crate::navigation_bar_view::measured(app, ctx, rect).rect } else { Rect::NOTHING };
-        app.viewport.layout = Some(crate::viewport_layout::Layout::with_content(
+        app.viewport.layout = Some(crate::viewport_layout::Layout::with_content_at(
             rect,
             rect,
             &[],
             ctx.pixels_per_point(),
             app.preferences.navigator_style,
+            app.preferences.navigator_position,
             crate::view_confirm::size(app),
             navigation,
         ));
     }
 }
 
-/// Every place the axis navigator takes with no panel in the way, with its
-/// clearance: where it sits alone and where it sits below the OK and Cancel pair
-/// a dialog or sketch shows, both clear of the navigation bar. Side columns start
-/// below all of it, so neither docking a panel nor opening a dialog pushes the
-/// navigator aside or moves the column. `None` when the view shows no navigator.
+/// Reserve the top navigator's place with and without the OK and Cancel pair.
+/// Side columns start below this area. A bottom navigator takes the nearest
+/// free space after the panels have been placed.
 pub(crate) fn axis_home(
     app: &SolveApp,
     ctx: &egui::Context,
@@ -16391,7 +16444,9 @@ pub(crate) fn axis_home(
 ) -> Option<(solidcraft_engine::panels::LogicalRect, solidcraft_engine::panels::LogicalRect)> {
     // The render workspace keeps its approved fixed layout: the stage's inspector
     // stays level with its browser.
-    if !compass_enabled(app)
+    let position = app.preferences.navigator_position;
+    if !position.is_top()
+        || !compass_enabled(app)
         || !crate::navigation_bar_view::canvas_caps(app).orbit
         || crate::view_tiles::shown(app)
         || crate::render_workspace::active(app)
@@ -16405,7 +16460,7 @@ pub(crate) fn axis_home(
     let places: Vec<_> = corners
         .into_iter()
         .flatten()
-        .map(|corner| crate::viewport_layout::Layout::host_with_axis(domain, &usable, style, corner, navigation, true).axis_view)
+        .map(|corner| crate::viewport_layout::Layout::host_at(domain, &usable, style, position, corner, navigation).axis_view)
         .filter(|place| place.is_positive() && place.is_finite())
         .collect();
     let alone = *places.first()?;
@@ -16506,9 +16561,14 @@ pub(crate) fn show_card_controls(app: &mut SolveApp, ui: &mut egui::Ui, rect: Re
 /// Orientation controls share the layout reservation used by model fitting.
 fn axis_center(app: &SolveApp, rect: Rect) -> Pos2 {
     let c = axis_rect(app, rect).center();
-    // The compass sits a little higher in its reserved box (less margin above, the same on the
-    // right); the box itself is unchanged.
-    if crate::view_gizmo::style(app) == crate::prefs::NavigatorStyle::Axes { c - vec2(0.0, AXIS_CENTER_LIFT) } else { c }
+    // The compass sits a little closer to the outer vertical edge in its reserved box;
+    // the box itself is unchanged.
+    if crate::view_gizmo::style(app) == crate::prefs::NavigatorStyle::Axes {
+        let lift = if app.preferences.navigator_position.is_top() { -AXIS_CENTER_LIFT } else { AXIS_CENTER_LIFT };
+        c + vec2(0.0, lift)
+    } else {
+        c
+    }
 }
 
 /// How far the signed-axis compass is lifted inside its reserved box.
@@ -16531,7 +16591,10 @@ pub(crate) fn axis_rect(app: &SolveApp, rect: Rect) -> Rect {
         .map(|layout| app.viewport.axis_glide.unwrap_or(layout.axis_view))
         .unwrap_or_else(|| {
             let size = axis_view_size(crate::view_gizmo::style(app));
-            Rect::from_min_size(pos2(rect.right() - size, rect.top()), vec2(size, size))
+            let pos = app.preferences.navigator_position;
+            let x = if pos.is_left() { rect.left() } else { rect.right() - size };
+            let y = if pos.is_top() { rect.top() } else { rect.bottom() - size };
+            Rect::from_min_size(pos2(x, y), vec2(size, size))
         });
     // The edge bar leaves the native caption controls visible over the canvas.
     app.shell.top_bar_overlays[2].filter(|caption| caption.intersects(axis)).map_or(axis, |caption| {
