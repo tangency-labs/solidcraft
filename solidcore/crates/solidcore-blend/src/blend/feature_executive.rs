@@ -3520,7 +3520,10 @@ mod tests {
         // The refusals differ only in the line that made them.
         let shown = |result: Result<()>| {
             let text = format!("{result:?}");
-            text.split(", origin:").next().unwrap_or_default().to_owned()
+            text.split(", origin:")
+                .next()
+                .unwrap_or_default()
+                .to_owned()
         };
         for case in cases {
             let (mut new, mut new_starts) = (case.clone(), vec![9]);
