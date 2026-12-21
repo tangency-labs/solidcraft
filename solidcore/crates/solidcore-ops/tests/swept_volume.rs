@@ -2036,6 +2036,47 @@ fn a_square_on_a_planet_carrier() {
     );
 }
 
+/// A square bar ([4, 6] × [−1, 1], from z = 0 to 2) slid (3, 4, 0) in the plane of its section:
+/// its section sweeps the hexagon that is the square's Minkowski sum with the slide, of area
+/// `4 + 5 · 2.8 = 18` (2.8 the square's width square to the slide, `2 (3 + 4) / 5`) and perimeter
+/// `2 + 2 + 5 + 2 + 2 + 5 = 18`. So the solid's volume is `2 · 18 = 36` and its area
+/// `2 · 18 + 2 · 18 = 72`, exactly.
+#[test]
+fn a_square_bar_slid_in_its_plane_sweeps_a_hexagon() {
+    let bar = make_box([4.0, -1.0, 0.0], [2.0, 2.0, 2.0]).unwrap();
+    let moves = Moves {
+        steps: vec![Motion::Slide {
+            by: [3.0, 4.0, 0.0],
+        }],
+    };
+    let swept = swept_volume_moved(&bar, &moves).unwrap();
+    matches("square bar slid in its plane", &swept, 36.0, 72.0);
+}
+
+/// The same square bar turned a whole turn about the z axis: its section sweeps the annulus
+/// between the nearest point of the square to the axis (4) and its farthest corners (√37), a
+/// region with a hole. Volume `2π (37 − 16) = 42π`; area `2 · 21π` for the ends plus the two
+/// cylinders' `2π (√37 + 4) · 2`, exactly.
+#[test]
+fn a_square_bar_turned_a_whole_turn_sweeps_an_annulus() {
+    let bar = make_box([4.0, -1.0, 0.0], [2.0, 2.0, 2.0]).unwrap();
+    let moves = Moves {
+        steps: vec![Motion::Turn {
+            point: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            angle: TAU,
+        }],
+    };
+    let swept = swept_volume_moved(&bar, &moves).unwrap();
+    let outer = det::sqrt(37.0);
+    matches(
+        "square bar turned a whole turn",
+        &swept,
+        42.0 * PI,
+        42.0 * PI + 4.0 * PI * (outer + 4.0),
+    );
+}
+
 /// swept/rack-cut-tooth-space: a rack tooth (the trapezoid with corners (18, ±0.842856) and
 /// (24, ±3.026666) in (x, z), from y = −2 to 8) rolled round a blank (radius 22 about the y
 /// axis, y from 0 to 6) on its pitch circle of radius 20, from 60° on one side to 60° on the
