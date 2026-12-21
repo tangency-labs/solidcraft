@@ -45,6 +45,7 @@ pub mod hash;
 pub mod helix;
 pub mod in_line;
 pub mod interval;
+pub mod junction;
 pub mod lean_geom;
 pub mod loop_close;
 pub mod loop_corner;

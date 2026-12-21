@@ -744,6 +744,13 @@ fn corner_radii(l: &Lengths, w: f64, h: f64) -> (f64, f64) {
     if rx > 0.0 && ry > 0.0 { (rx, ry) } else { (0.0, 0.0) }
 }
 
+/// `a * b / c`, taken as `a` times the ratio first so that a `viewBox` of 1e308 does not overflow the
+/// product, and the other way round where that ratio itself overflows.
+fn scaled(a: f64, b: f64, c: f64) -> f64 {
+    let r = a * (b / c);
+    if r.is_finite() { r } else { a / c * b }
+}
+
 /// The root element's transformation (user units to millimetres, y flipped) and its sheet in
 /// user units (`viewBox`, else `width` and `height` as a box at the origin), when it has one.
 /// With both `width` and `height`, the `viewBox` is fitted to that box as the root's
@@ -751,6 +758,14 @@ fn corner_radii(l: &Lengths, w: f64, h: f64) -> (f64, f64) {
 fn root_transform(a: &[(String, String)], px_mm: f64) -> (Tf, Option<[f64; 4]>) {
     let vb = attr(a, "viewBox").map(numbers).filter(|v| v.len() == 4);
     let (w, h) = (attr(a, "width").and_then(|v| length_mm(v, px_mm)), attr(a, "height").and_then(|v| length_mm(v, px_mm)));
+    // With only one of the two given, the other follows from the shape of the `viewBox`, as an `auto`
+    // size takes the intrinsic ratio: a root 100 mm wide with a 200 by 100 `viewBox` is 50 mm high.
+    let missing = |k: &str| attr(a, k).is_none();
+    let (w, h) = match (w, h, &vb) {
+        (Some(w), None, Some(v)) if missing("height") && w > 0.0 && v[2] > 0.0 && v[3] > 0.0 => (Some(w), Some(scaled(w, v[3], v[2]))),
+        (None, Some(h), Some(v)) if missing("width") && h > 0.0 && v[2] > 0.0 && v[3] > 0.0 => (Some(scaled(h, v[2], v[3])), Some(h)),
+        _ => (w, h),
+    };
     let ((sx, sy, tx, ty), ox, oy, sheet) = match (vb, w, h) {
         (Some(v), Some(w), Some(h)) if v[2] > 0.0 && v[3] > 0.0 => (fitted(a, w, h, v[2], v[3]), v[0], v[1], Some([v[0], v[1], v[2], v[3]])),
         (Some(v), _, _) => ((px_mm, px_mm, 0.0, 0.0), v[0], v[1], (v[2] > 0.0 && v[3] > 0.0).then_some([v[0], v[1], v[2], v[3]])),
@@ -1521,6 +1536,35 @@ mod tests {
         // The sheet is the `viewBox` where the drawing puts it.
         let sheet = svg_sheet(r#"<svg width="20mm" height="10mm" viewBox="0 0 10 10"/>"#).unwrap();
         assert!(near(sheet.0, 5.0, -10.0) && near(sheet.1, 15.0, 0.0), "{sheet:?}");
+    }
+
+    /// A root with a `width` but no `height` (or the reverse) takes the other from the shape of its
+    /// `viewBox`, as an `auto` size does: 100 mm wide over a 200 by 100 `viewBox` is 50 mm high, half a
+    /// millimetre to the unit. It was read at a pixel to the unit, 52.9 mm wide.
+    #[test]
+    fn a_root_with_a_width_or_a_height_alone_takes_the_other_from_its_viewbox() {
+        let near = |a: Vec2, x: f64, y: f64| a.dist(Vec2::new(x, y)) < 1e-9;
+        let line = r#"<line x1="0" y1="0" x2="200" y2="100"/>"#;
+        for size in [r#"width="100mm""#, r#"height="50mm""#, r#"width="3.937007874015748in""#, r#"width="377.9527559055118""#] {
+            let svg = format!(r#"<svg {size} viewBox="0 0 200 100">{line}</svg>"#);
+            let g = read_svg(&svg).unwrap();
+            assert!(matches!(g.as_slice(), [Geom2::Line(a, b)] if near(*a, 0.0, 0.0) && near(*b, 100.0, -50.0)), "{size}: {g:?}");
+            let sheet = svg_sheet(&svg).unwrap();
+            assert!(near(sheet.0, 0.0, -50.0) && near(sheet.1, 100.0, 0.0), "{size}: {sheet:?}");
+        }
+        // With a size in percent, or none, there is no length to follow: a pixel to the unit, as before.
+        for size in [r#"width="100%""#, ""] {
+            let g = read_svg(&format!(r#"<svg {size} viewBox="0 0 200 100">{line}</svg>"#)).unwrap();
+            assert!(matches!(g.as_slice(), [Geom2::Line(_, b)] if near(*b, 200.0 * PX_MM, -100.0 * PX_MM)), "{size}: {g:?}");
+        }
+        // A size so large that the product of length and side overflows before the division: the ratio is 1.
+        for size in [r#"width="100mm""#, r#"height="100mm""#] {
+            let g = read_svg(&format!(r#"<svg {size} viewBox="0 0 1e308 1e308"><line x1="0" y1="0" x2="1e308" y2="1e308"/></svg>"#)).unwrap();
+            assert!(matches!(g.as_slice(), [Geom2::Line(a, b)] if near(*a, 0.0, 0.0) && near(*b, 100.0, -100.0)), "{size}: {g:?}");
+        }
+        // Both given: the box they make, as before.
+        let g = read_svg(&format!(r#"<svg width="100mm" height="100mm" viewBox="0 0 200 100">{line}</svg>"#)).unwrap();
+        assert!(matches!(g.as_slice(), [Geom2::Line(a, b)] if near(*a, 0.0, -25.0) && near(*b, 100.0, -75.0)), "{g:?}");
     }
 
     /// The parser recurses over groups and reads numbers out of a document the user did not write,

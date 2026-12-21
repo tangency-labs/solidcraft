@@ -505,6 +505,20 @@ impl Session {
         for name in self.doc.features.iter().flat_map(|f| f.body_names.iter().chain(&f.kept_names)) {
             gone.remove(name);
         }
+        self.forget_display_of(&gone);
+    }
+
+    /// The same for bodies a Remove took out and placements a delete took, whose names their own
+    /// features or components still list: only a body that is there now keeps its name.
+    pub(crate) fn forget_removed_bodies(&mut self, mut gone: std::collections::BTreeSet<String>) {
+        let Ok(world) = self.world_state() else { return };
+        for body in &world.bodies {
+            gone.remove(&body.name);
+        }
+        self.forget_display_of(&gone);
+    }
+
+    fn forget_display_of(&mut self, gone: &std::collections::BTreeSet<String>) {
         if gone.is_empty() {
             return;
         }
@@ -515,9 +529,12 @@ impl Session {
             before.hidden_bodies.retain(|n| !gone.contains(n));
             before.shown_bodies.retain(|n| !gone.contains(n));
         }
-        for set in [&mut self.visibility.opacity, &mut self.opacity_base] {
+        // Only the live percentages: a copy's start (`opacity_base`) keeps them, so that taking the
+        // copy in sees the removal (`accept_computed`).
+        {
+            let set = &mut self.visibility.opacity;
             let mut opacity = (**set).clone();
-            opacity.rename_bodies(&Default::default(), &gone);
+            opacity.rename_bodies(&Default::default(), gone);
             if opacity != **set {
                 *set = std::sync::Arc::new(opacity);
             }
@@ -1813,12 +1830,32 @@ impl Session {
             .collect()
     }
 
+    /// Drops occurrence `id`'s pending move, its records and an exploded view's record of it, as
+    /// [`Session::clear_pending_moves_of`] does for several.
     pub(crate) fn clear_pending_move(&mut self, id: u64) {
         self.pending_moves.remove(&id);
         self.exploded.remove(&id);
         self.pending_move_records.retain(|r| r.occurrence != id);
     }
 
+    /// Drops the pending moves of the occurrences `gone` names, and with them an exploded view's
+    /// record of them ([`Session::exploded`]): a move made later is the user's own, even one that
+    /// lands where the view would show the part (#31065).
+    pub(crate) fn clear_pending_moves_of(&mut self, gone: impl Fn(u64) -> bool) {
+        self.pending_moves.retain(|id, _| !gone(*id));
+        self.exploded.retain(|id, _| !gone(*id));
+        self.pending_move_records.retain(|r| !gone(r.occurrence));
+    }
+
+    /// Sets occurrence `id`'s pending move to `m`, a move of the user's own: it replaces an
+    /// exploded view's placement of it, so the view's record of `id` goes
+    /// ([`Session::clear_pending_moves_of`]).
+    pub(crate) fn set_pending_move(&mut self, id: u64, m: Mat) {
+        self.pending_moves.insert(id, m);
+        self.exploded.remove(&id);
+    }
+
+    /// Drops every pending move, and a shown exploded view's record of them with it.
     pub(crate) fn clear_pending_moves(&mut self) {
         self.pending_moves.clear();
         self.exploded.clear();
