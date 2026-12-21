@@ -4856,6 +4856,39 @@ mod tests {
     }
 
     #[test]
+    fn drain_control_keeps_queuing_after_starting_copy_read_past_budget() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.preferences.agent_off_thread = false;
+        h.app.run("solid.sphere", json!({"diameter": 4})).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app.control_rx = Some(rx);
+
+        let (req_edges, reply_edges) = ControlRequest::new("engine.execute", json!({"command": "model.edges", "params": {"body": "Body1"}}));
+        let (req_faces, reply_faces) = ControlRequest::new("engine.execute", json!({"command": "model.faces", "params": {"body": "Body1"}}));
+        let (req_view, reply_view) = ControlRequest::new("ui.inspect", json!({}));
+        assert!(copy_read_for(&h.app.session, &req_edges).is_some());
+        assert!(copy_read_for(&h.app.session, &req_faces).is_some());
+        tx.send(req_edges).unwrap();
+        tx.send(req_faces).unwrap();
+        tx.send(req_view).unwrap();
+
+        // Starting each copy-read worker (`control_answering` growing) exceeds a 1 ns budget on
+        // thread spawn/session clone, yet follow-up copy-reads and `ui.inspect` must still drain
+        // in the same pass.
+        h.app.drain_control_with_budget(&h.ctx, std::time::Duration::from_nanos(1));
+        assert_eq!(h.app.control_answering.len(), 2, "both copy reads must start in the same drain pass");
+        assert!(reply_view.try_recv().is_ok_and(|v| v["ok"] == true), "ui.inspect must answer in the same drain pass");
+
+        let edges = frames_until(&mut h, &reply_edges);
+        let faces = frames_until(&mut h, &reply_faces);
+        assert_eq!(edges["ok"], true, "edges: {edges}");
+        assert_eq!(faces["ok"], true, "faces: {faces}");
+        assert!(h.app.control_answering.is_empty());
+    }
+
+    #[test]
     fn background_offload_and_checks_hold_never_block_ui_thread_for_apply_at_once() {
         // 1. Background `Ahead` offload returns immediately even with a large `apply_off_thread` wait.
         let mut h = crate::scenario::Harness::new();

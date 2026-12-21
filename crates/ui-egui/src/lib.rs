@@ -7052,15 +7052,17 @@ impl SolveApp {
         }
         let drain_started = web_time::Instant::now();
         let mut rx_elapsed = std::time::Duration::ZERO;
-        let mut prev_rx: Option<(web_time::Instant, bool, bool)> = None;
+        let mut prev_rx: Option<(web_time::Instant, bool, bool, usize)> = None;
         let rx = self.control_rx.take();
         for (rx_processed, _) in (0..PER_FRAME).enumerate() {
-            if let Some((iter_started, was_waiting, was_checks_waiting)) = prev_rx.take() {
-                // Starting an off-thread job or feature-check barrier can spend up to
-                // `APPLY_AT_ONCE` (or clone a large session) on that request; do not charge
+            if let Some((iter_started, was_waiting, was_checks_waiting, was_answering)) = prev_rx.take() {
+                // Starting an off-thread job, copy-read worker, or feature-check barrier can spend
+                // up to `APPLY_AT_ONCE` (or clone a large session) on that request; do not charge
                 // that one-time transition against the budget for answering `ui.*` and
                 // queuing follow-up requests behind it.
-                let started_wait = (!was_waiting && self.control_waits()) || (!was_checks_waiting && self.control_checks_waiting);
+                let started_wait = (!was_waiting && self.control_waits())
+                    || (!was_checks_waiting && self.control_checks_waiting)
+                    || self.control_answering.len() > was_answering;
                 if !started_wait {
                     rx_elapsed = rx_elapsed.saturating_add(iter_started.elapsed());
                 }
@@ -7069,7 +7071,7 @@ impl SolveApp {
                 ctx.request_repaint();
                 break;
             }
-            prev_rx = Some((web_time::Instant::now(), self.control_waits(), self.control_checks_waiting));
+            prev_rx = Some((web_time::Instant::now(), self.control_waits(), self.control_checks_waiting, self.control_answering.len()));
             // Requests held for the checks run first, in the order they came: newer ones on the
             // active design wait held behind them, and stay on the channel once the queue is full.
             if self.control_checks_waiting && self.control_held.len() >= MAX_HELD {
