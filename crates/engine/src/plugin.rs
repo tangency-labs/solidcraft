@@ -1354,17 +1354,11 @@ impl PluginHost for SolidCraftHost {
         if catalog_command(name).is_none() {
             return Err(HostError::PermissionDenied { permission: format!("command {name} is not granted") });
         }
-<<<<<<< HEAD
-        let group = command_group(name);
+        let group = command_group(name).or_else(|| drawing_file_access(name, params).then_some("file"));
         // Only reviewed imports may reach files from the disposable preview design.
         if self.session.plugin_state.preview && group.is_some() && !preview_input_command(name) {
             return Err(HostError::PermissionDenied { permission: format!("command {name} from a preview") });
         }
-||||||| 4bab1f1394
-        let group = command_group(name);
-=======
-        let group = command_group(name).or_else(|| drawing_file_access(name, params).then_some("file"));
->>>>>>> origin/main
         if let Some(group) = group
             && !self.groups.contains(group)
         {
