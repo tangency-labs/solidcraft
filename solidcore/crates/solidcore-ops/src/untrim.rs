@@ -20,8 +20,8 @@ use solidcore::geom::vector3d::Point3;
 use solidcore::kernel::Kernel;
 use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use solidcore::surface::surface::{Surface, SurfaceKind};
-use solidcore::topology::brep::p2::{copy_source_ref, CopyNotifyState};
 use solidcore::topology::brep::p1 as brep_p1;
+use solidcore::topology::brep::p2::{copy_source_ref, CopyNotifyState};
 use solidcore::topology::brep::p3::{
     brep_copy_mapped, delete_face, new_brep, split_disconnected_shells, with_kernel_callbacks,
     DeleteFaceOptions,
@@ -492,7 +492,9 @@ pub fn untrim_face_noted(
                 };
                 // (a stop passes; the kernel refuses an edge the face uses but through the loop)
                 if native_failure(deleted)?.is_none() {
-                    return Ok(Err(Error::Unsupported("a hole edge the face itself uses again")));
+                    return Ok(Err(Error::Unsupported(
+                        "a hole edge the face itself uses again",
+                    )));
                 }
             }
             w.refresh_cached_topology();
@@ -603,7 +605,12 @@ pub fn untrim_face_noted(
         let freed = freed_from(&w, nf)?;
         Ok(Ok((w, freed)))
     })
-    .and_then(|r| r.map(|(b, freed)| Untrimmed { body: Body::new(b), freed }))
+    .and_then(|r| {
+        r.map(|(b, freed)| Untrimmed {
+            body: Body::new(b),
+            freed,
+        })
+    })
 }
 
 /// The faces of `b` other than `f` that share an edge with it, each with those edges.
@@ -673,18 +680,6 @@ fn holds_material(b: &Brep) -> solidcore::Result<bool> {
 /// body's face count bounds them; this caps a body of more.
 const MAX_MERGE_ROUNDS: usize = 4096;
 
-/// The faces sewn into the holes `removed` of `f` (in place, in `b`) that lie on `f`'s surface,
-/// merged into `f`: the kernel's `remove_topological_joins` on the holes' edges that other
-/// faces use and the edges between those faces, then on their vertices; it removes an edge
-/// only where it is a redundant join, and only where no tolerance grows. `f` keeps its record
-/// (`DeleteEdge` keeps the face of the inner loop of the two). A merge the kernel fails (but for
-/// a stop, which passes), or that leaves `f` on a surface of another kind, is undone: those
-/// faces stay, to be left free. Round after round until none merges; with `every`, the holes the
-/// merged faces bring are taken too. Returns the holes of `f` to take away now: those holding
-/// an edge asked for that is still there (with `every`, all of `f`'s inner loops).
-///
-/// A solid's face is refused when a hole taken away is sewn to another face: taking it away
-/// in place would open the solid.
 /// The faces other than `f` that use any of `edges`.
 fn faces_of_edges(b: &Brep, edges: &[EdgeId], f: FaceId) -> solidcore::Result<Vec<FaceId>> {
     let mut out = Vec::new();
@@ -699,10 +694,25 @@ fn faces_of_edges(b: &Brep, edges: &[EdgeId], f: FaceId) -> solidcore::Result<Ve
 }
 
 /// The kind of `f`'s surface (none for a face without one).
-fn surface_kind(b: &Brep, f: FaceId) -> solidcore::Result<Option<std::mem::Discriminant<SurfaceKind>>> {
+fn surface_kind(
+    b: &Brep,
+    f: FaceId,
+) -> solidcore::Result<Option<std::mem::Discriminant<SurfaceKind>>> {
     Ok(face_p2::surface(b, f)?.map(|s| std::mem::discriminant(s.kind())))
 }
 
+/// The faces sewn into the holes `removed` of `f` (in place, in `b`) that lie on `f`'s surface,
+/// merged into `f`: the kernel's `remove_topological_joins` on the holes' edges that other
+/// faces use and the edges between those faces, then on their vertices; it removes an edge
+/// only where it is a redundant join, and only where no tolerance grows. `f` keeps its record
+/// (`DeleteEdge` keeps the face of the inner loop of the two). A merge the kernel fails (but for
+/// a stop, which passes), or that leaves `f` on a surface of another kind, is undone: those
+/// faces stay, to be left free. Round after round until none merges; with `every`, the holes the
+/// merged faces bring are taken too. Returns the holes of `f` to take away now: those holding
+/// an edge asked for that is still there (with `every`, all of `f`'s inner loops).
+///
+/// A solid's face is refused when a hole taken away is sewn to another face: taking it away
+/// in place would open the solid.
 fn merge_sewn_holes(
     k: &mut Kernel,
     b: &mut Brep,
@@ -790,11 +800,15 @@ fn merge_sewn_holes(
         );
         let joined = native_failure(joined);
         let ends: Vec<VertexId> = ends.into_iter().filter(|&v| b.vertex(v).is_ok()).collect();
-        if matches!(joined, Ok(Some(true))) && !ends.is_empty() {
-            let _ = native_failure(remove_topological_joins(k, b, &[], &ends))?;
-        }
+        let vertices = if matches!(joined, Ok(Some(true))) && !ends.is_empty() {
+            native_failure(remove_topological_joins(k, b, &[], &ends)).map(|_| ())
+        } else {
+            Ok(())
+        };
+        // (the edit mode as it was, whatever the kernel said)
         b.set_editing_enabled(editing);
         b.refresh_cached_topology();
+        vertices?;
         let merged = match joined? {
             Some(true) => sewn.iter().any(|&e| b.edge(e).is_err()),
             _ => false,

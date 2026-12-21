@@ -552,7 +552,8 @@ mod tests {
     /// round (10, 10), and `filler` sewn into the hole: one surface body.
     fn sewn(filler: &Body) -> Body {
         let square = Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(20.0, 0.0), Vec2::new(20.0, 20.0), Vec2::new(0.0, 20.0)]);
-        let holed = crate::patch_region(&Plane::XY, &Region2 { outer: square, holes: vec![Loop2::circle(Vec2::new(10.0, 10.0), 5.0).reversed()] }).unwrap();
+        let holed =
+            crate::patch_region(&Plane::XY, &Region2 { outer: square, holes: vec![Loop2::circle(Vec2::new(10.0, 10.0), 5.0).reversed()] }).unwrap();
         let b = crate::stitch(&[&holed, filler], 1e-3).unwrap();
         assert!(b.is_surface(), "one sheet");
         b
@@ -603,7 +604,13 @@ mod tests {
     /// tube's two rims. The tube is the face named as left free.
     #[test]
     fn a_tube_sewn_into_the_hole_is_left_free_and_named() {
-        let tube = crate::extrude_sheet(&Plane::XY, &[vec![Seg2::Arc { center: Vec2::new(10.0, 10.0), radius: 5.0, start: 0.0, sweep: 2.0 * PI }]], 0.0, 5.0).unwrap();
+        let tube = crate::extrude_sheet(
+            &Plane::XY,
+            &[vec![Seg2::Arc { center: Vec2::new(10.0, 10.0), radius: 5.0, start: 0.0, sweep: 2.0 * PI }]],
+            0.0,
+            5.0,
+        )
+        .unwrap();
         let b = sewn(&tube);
         let a = face_at(&b, Vec3::new(2.0, 2.0, 0.0));
         let wall = face_at(&b, Vec3::new(15.0, 10.0, 2.5));

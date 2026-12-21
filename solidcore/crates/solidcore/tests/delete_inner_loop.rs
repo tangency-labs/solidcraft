@@ -4,6 +4,11 @@
 //! after every step and the deleted loops' edges, vertices and uses are gone. The outer
 //! loop and a loop already deleted are refused with `SM_ERR`, and an attribute on a
 //! hole edge goes with the edge while one on an outer edge stays.
+//!
+//! `delete_inner_loop_keeping_shared_edges` (not upstream, tangency-labs/solidcraft#34054): with
+//! a square patch sewn into the 2 x 2 hole, the plain delete is refused (the hole's edges are
+//! the patch's too) and the keeping delete gives the plate the hole's area back while the patch
+//! keeps the four edges, lamina now; on a hole no other face uses it deletes as the plain one.
 
 #![allow(
     clippy::unwrap_used,
@@ -17,10 +22,16 @@ use solidcore::geom::attribute::{Attribute, Behavior};
 use solidcore::mass::integrator::properties::face_area;
 use solidcore::primitive::api_curves::create_line_segment;
 use solidcore::primitive::api_trim_ops::create_planar_faces;
+use solidcore::topology::brep::p3;
+use solidcore::topology::brep::p4::stitch_faces;
 use solidcore::topology::brep::validation::{check_brep, CheckLevel};
-use solidcore::topology::face::p1::delete_inner_loop_with_kernel_callbacks;
+use solidcore::topology::edge;
+use solidcore::topology::face::p1::{
+    delete_inner_loop_keeping_shared_edges_with_kernel_callbacks,
+    delete_inner_loop_with_kernel_callbacks,
+};
 use solidcore::topology::face::p2 as fp2;
-use solidcore::topology::{Brep, FaceId, LoopId};
+use solidcore::topology::{Brep, EdgeId, FaceId, LoopId};
 use solidcore::{EntityRef, Kernel, SolidError, Vec3};
 
 /// The closed polygon through `points` as line segments.
@@ -179,4 +190,120 @@ fn a_hole_edge_takes_its_attribute_with_it() {
     assert!(b
         .find_attribute(EntityRef::Edge(hole_edge), 20002)
         .is_none());
+}
+
+/// [`plate`] with a 2 x 2 square patch (a face of its own) sewn into its 2 x 2 hole at (3, 2):
+/// one B-rep of two faces, the hole's four edges used by both. The plate, the patch and the
+/// hole's loop.
+fn plate_with_patch(k: &mut Kernel) -> (Brep, FaceId, FaceId, LoopId) {
+    let mut b = plate(k);
+    let mut patch = create_planar_faces(k, &square(3.0, 2.0, 2.0)).unwrap();
+    let serial = p3::notify_serial(&mut k.context, &mut patch).unwrap();
+    let source_key = move |e| p3::topology_ref(serial, e);
+    let merged = &patch;
+    p3::with_kernel_callbacks(k, &mut b, |k, b, env| {
+        p3::merge_brep(k, env, b, merged, &source_key, None, None, true)
+    })
+    .unwrap();
+    stitch_faces(k, &mut b, 1e-6, None, false).unwrap();
+    b.refresh_cached_topology();
+    let faces = b.face_list();
+    assert_eq!(faces.len(), 2);
+    let n_loops = |f| fp2::loops(&b, f, false, None).unwrap().len();
+    let (plate_face, patch_face) = if n_loops(faces[0]) == 4 {
+        (faces[0], faces[1])
+    } else {
+        (faces[1], faces[0])
+    };
+    assert_eq!((n_loops(plate_face), n_loops(patch_face)), (4, 1));
+    let shared: Vec<LoopId> = fp2::loops(&b, plate_face, false, None)
+        .unwrap()
+        .into_iter()
+        .filter(|&l| {
+            !hole_edges(&b, l)
+                .iter()
+                .all(|&e| edge::is_lamina(&b, e).unwrap())
+        })
+        .collect();
+    assert_eq!(shared.len(), 1, "the sewn hole");
+    assert!(
+        hole_edges(&b, shared[0])
+            .iter()
+            .all(|&e| !edge::is_lamina(&b, e).unwrap()),
+        "every edge of the hole is the patch's too"
+    );
+    (b, plate_face, patch_face, shared[0])
+}
+
+fn hole_edges(b: &Brep, l: LoopId) -> Vec<EdgeId> {
+    solidcore::topology::loopuse::loop_edges(b, l)
+        .unwrap()
+        .into_iter()
+        .map(Option::unwrap)
+        .collect()
+}
+
+/// The plain delete refuses the sewn hole (`SM_ERR`, nothing changed); the keeping delete
+/// removes the plate's loop, its two loop uses and their 8 edge uses and 8 vertex uses, and
+/// no edge or vertex: the plate's area is 60 - 1 - 2.25 = 56.75 (the 2 x 2 hole's 4 back),
+/// the patch keeps its 4 and the four edges, each used by the patch alone now (lamina).
+#[test]
+fn a_sewn_hole_goes_and_the_patch_keeps_its_edges() {
+    let mut k = Kernel::default();
+    let (mut b, plate_face, patch_face, hole) = plate_with_patch(&mut k);
+    let edges = hole_edges(&b, hole);
+    let before = counts(&b);
+    let a = area(&k, &mut b, plate_face);
+    assert!((a - (60.0 - 1.0 - 4.0 - 2.25)).abs() < 1e-6, "{a}");
+
+    let r = delete_inner_loop_with_kernel_callbacks(&mut k, &mut b, plate_face, hole);
+    assert!(is_sm_err(&r), "{r:?}");
+    assert_eq!(counts(&b), before);
+
+    delete_inner_loop_keeping_shared_edges_with_kernel_callbacks(&mut k, &mut b, plate_face, hole)
+        .unwrap();
+    let removed: Vec<usize> = before.iter().zip(counts(&b)).map(|(s, n)| s - n).collect();
+    assert_eq!(removed, vec![1, 2, 0, 8, 0, 8]);
+    assert_eq!(fp2::loops(&b, plate_face, false, None).unwrap().len(), 3);
+    let a = area(&k, &mut b, plate_face);
+    assert!((a - 56.75).abs() < 1e-6, "{a}");
+    let a = area(&k, &mut b, patch_face);
+    assert!((a - 4.0).abs() < 1e-6, "{a}");
+    for e in edges {
+        assert!(
+            edge::is_lamina(&b, e).unwrap(),
+            "{e:?} is the patch's alone"
+        );
+    }
+    assert_eq!(
+        hole_edges(&b, fp2::loops(&b, patch_face, false, None).unwrap()[0]).len(),
+        4
+    );
+}
+
+/// On a hole no other face uses, the keeping delete removes what the plain one does: the
+/// loop, 2 loop uses, 4 edges, 8 edge uses, 4 vertices and 8 vertex uses, and the plate gains
+/// that hole's area (the lamina holes are 1 x 1 and 1.5 x 1.5: 1 or 2.25).
+#[test]
+fn a_lamina_hole_goes_as_with_the_plain_delete() {
+    let mut k = Kernel::default();
+    let (mut b, plate_face, _, sewn) = plate_with_patch(&mut k);
+    let lamina = fp2::loops(&b, plate_face, false, None).unwrap()[1..]
+        .iter()
+        .copied()
+        .find(|&l| l != sewn)
+        .unwrap();
+    let before = counts(&b);
+    let a0 = area(&k, &mut b, plate_face);
+    delete_inner_loop_keeping_shared_edges_with_kernel_callbacks(
+        &mut k, &mut b, plate_face, lamina,
+    )
+    .unwrap();
+    let removed: Vec<usize> = before.iter().zip(counts(&b)).map(|(s, n)| s - n).collect();
+    assert_eq!(removed, vec![1, 2, 4, 8, 4, 8]);
+    let gained = area(&k, &mut b, plate_face) - a0;
+    assert!(
+        (gained - 1.0).abs() < 1e-6 || (gained - 2.25).abs() < 1e-6,
+        "gained {gained}: the 1 x 1 or the 1.5 x 1.5 hole"
+    );
 }

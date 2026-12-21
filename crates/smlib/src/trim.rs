@@ -87,7 +87,14 @@ impl Brep {
     /// left with free edges: in place, a face sewn into a hole taken away that does not lie on
     /// the face's surface (one that does is merged into it), or one along a boundary that is
     /// rebuilt.
-    pub fn untrim_face_noted(&self, point: [f64; 3], tolerance: f64, holes: Holes, outer: impl Into<Outer>, in_place: bool) -> Result<(Brep, Vec<usize>)> {
+    pub fn untrim_face_noted(
+        &self,
+        point: [f64; 3],
+        tolerance: f64,
+        holes: Holes,
+        outer: impl Into<Outer>,
+        in_place: bool,
+    ) -> Result<(Brep, Vec<usize>)> {
         let outer = outer.into();
         let holes = match holes {
             Holes::All => None,

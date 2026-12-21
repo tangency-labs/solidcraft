@@ -1599,7 +1599,10 @@ fn untrim_faces(doc: &Document, st: &mut ModelState, f: &Feature, picks: &[&Face
     }
     for (body, faces) in freed {
         let (are, they) = if faces.len() == 1 { ("is", "it was") } else { ("are", "they were") };
-        append_warning(warning, format!("Untrim: {} of `{body}` {are} left with free edges where {they} sewn to the untrimmed face.", faces.join(", ")));
+        append_warning(
+            warning,
+            format!("Untrim: {} of `{body}` {are} left with free edges where {they} sewn to the untrimmed face.", faces.join(", ")),
+        );
     }
     for pick in span_only {
         append_warning(
