@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, OnceLock};
 
 use solidcraft_doc::joints;
-use solidcraft_doc::{Document, IDENTITY, Mat, apply_point, mat_inverse, mat_mul};
+use solidcraft_doc::{Document, IDENTITY, Mat, ModelState, apply_point, mat_inverse, mat_mul};
 use solidcraft_feature_contact::{FlatPair, MetLayers, Outline, outlines};
 use solidcraft_geom::{Aabb3, Bvh, Mesh};
 use solidcraft_kernel::api::record::Vec3;
@@ -30,6 +30,28 @@ pub(super) const MAX_INTERSECTIONS: usize = 2048;
 /// Most pairs of outline segments one joint drive compares; flat parts past it are intersected as the
 /// others are.
 const MAX_COMPARED: usize = 500_000_000;
+
+/// What [`ContactGeometry::samples_within`] reads of the design a drive ends at
+/// ([`ContactGeometry::drive_end`]).
+pub(super) struct DriveEnd {
+    /// The joints' values.
+    values: BTreeMap<u64, Vec<f64>>,
+    /// Where the bodies reach.
+    bounds: Result<Aabb3>,
+    /// The pivots of each joint the drive turns on its two parts, by its place among the design's
+    /// joints, up to the first whose frames could not be read.
+    pivots: Vec<(usize, Result<[Vec3; 2]>)>,
+}
+
+/// The joints' values a drive starting from `s` reads to read its end ([`ContactGeometry::drive_end`]).
+pub(super) fn start_values(s: &Session) -> BTreeMap<u64, Vec<f64>> {
+    joints::joint_values(&s.doc.active_assembly().assembly)
+}
+
+/// How far value `index` of joint `id` moves from `a` to `b` (a value left out is 0).
+fn moved(a: &BTreeMap<u64, Vec<f64>>, b: &BTreeMap<u64, Vec<f64>>, id: u64, index: usize) -> f64 {
+    (a.get(&id).and_then(|q| q.get(index)).copied().unwrap_or(0.0) - b.get(&id).and_then(|q| q.get(index)).copied().unwrap_or(0.0)).abs()
+}
 
 fn limit(message: &str) -> crate::EngineError {
     bad("contact.sweep", message)
@@ -884,8 +906,17 @@ impl ContactGeometry {
     /// How many samples the motion from `start` to `end` needs at most, spaced evenly (no part passes
     /// through another between two, however far its joints carry it), and how many the sampling and
     /// transform budgets allow. A drive spaces its positions by how far the pairs really move
-    /// ([`ContactGeometry::stretch_share`]), never closer than this.
+    /// ([`ContactGeometry::stretch_share`]), never closer than this. Read in two halves
+    /// ([`ContactGeometry::drive_end`], [`ContactGeometry::samples_to`]), so that a drive need not keep
+    /// the design it ends at.
     pub(super) fn samples_within(&self, start: &Session, end: &Document) -> Result<(usize, usize)> {
+        self.samples_to(start, self.drive_end(end, &start.model.state(), &start_values(start)))
+    }
+
+    /// [`ContactGeometry::samples_within`] as it was read at once, before it was read in two halves:
+    /// every test that drives with contact sets on checks the halves give this, to the last bit.
+    #[cfg(test)]
+    pub(super) fn samples_within_at_once(&self, start: &Session, end: &Document) -> Result<(usize, usize)> {
         let start_doc = start.doc.active_assembly();
         let end_doc = end.active_assembly();
         let a = joints::joint_values(&start_doc.assembly);
@@ -921,6 +952,12 @@ impl ContactGeometry {
                 }
             }
         }
+        self.samples_of(linear, angular, radius)
+    }
+
+    /// The samples [`ContactGeometry::samples_within`] gives for a move of `linear` along and `angular` about
+    /// the joints, turning points up to `radius` from their pivots.
+    fn samples_of(&self, linear: f64, angular: f64, radius: f64) -> Result<(usize, usize)> {
         let required = ((linear + angular * (radius + linear)) / self.step).max(angular / 1_f64.to_radians()).ceil().max(1.0);
         if !required.is_finite() {
             return Err(limit(OUT_OF_SAMPLES));
@@ -928,6 +965,81 @@ impl ContactGeometry {
         let vertices: usize = self.bodies.iter().map(|body| body.mesh.positions.len()).sum();
         let allowed = MAX_SAMPLES.min(MAX_WORK / vertices.saturating_add(self.pairs.len()).max(1));
         Ok((required.min(usize::MAX as f64) as usize, allowed))
+    }
+
+    /// What [`ContactGeometry::samples_within`] reads of the design `end` a drive ends at, with the
+    /// model `state` of its start: a drive keeps this, not the design, so that the design it puts back
+    /// at the start is not shared and copied. `start`: the joints' values at the start
+    /// ([`start_values`]), which say which joints turn and so whose pivots are read.
+    pub(super) fn drive_end(&self, end: &Document, state: &ModelState, start: &BTreeMap<u64, Vec<f64>>) -> DriveEnd {
+        let end_doc = end.active_assembly();
+        let values = joints::joint_values(&end_doc.assembly);
+        let mut pivots = Vec::new();
+        'joints: for (at, joint) in end_doc.assembly.joints.iter().enumerate().filter(|(_, j)| !j.suppressed) {
+            if !(0..joint.kind.dofs().len()).any(|index| joint.kind.is_angle(index) && moved(start, &values, joint.id, index) != 0.0) {
+                continue;
+            }
+            let mut ends = [Vec3::ZERO; 2];
+            for (side, origin) in [&joint.a, &joint.b].into_iter().enumerate() {
+                match end_doc.origin_world(state, origin) {
+                    Ok(frame) => ends[side] = apply_point(&if side == 0 { joint.offset_frame_a(frame) } else { frame }, Vec3::ZERO),
+                    Err(e) => {
+                        pivots.push((at, Err(e.into())));
+                        break 'joints;
+                    }
+                }
+            }
+            pivots.push((at, Ok(ends)));
+        }
+        DriveEnd { values, bounds: self.bounds(end), pivots }
+    }
+
+    /// [`ContactGeometry::samples_within`] of the move from `start` to the design `end` was read from, to the
+    /// last bit, failing where it fails.
+    pub(super) fn samples_to(&self, start: &Session, end: DriveEnd) -> Result<(usize, usize)> {
+        let DriveEnd { values: b, bounds: end_bounds, mut pivots } = end;
+        let start_doc = start.doc.active_assembly();
+        let a = joints::joint_values(&start_doc.assembly);
+        let bounds = self.bounds(&start.doc)?.union(&end_bounds?);
+        let state = start.model.state();
+        let far = |pivot: Vec3| {
+            Vec3::new(
+                (bounds.min.x - pivot.x).abs().max((bounds.max.x - pivot.x).abs()),
+                (bounds.min.y - pivot.y).abs().max((bounds.max.y - pivot.y).abs()),
+                (bounds.min.z - pivot.z).abs().max((bounds.max.z - pivot.z).abs()),
+            )
+            .len()
+        };
+        let (mut linear, mut angular, mut radius) = (0.0, 0.0, 0.0_f64);
+        for (at, joint) in start_doc.assembly.joints.iter().enumerate().filter(|(_, j)| !j.suppressed) {
+            for (index, _) in joint.kind.dofs().iter().enumerate() {
+                let delta = moved(&a, &b, joint.id, index);
+                if joint.kind.is_angle(index) {
+                    angular += delta;
+                    if delta == 0.0 {
+                        continue;
+                    }
+                    for (side, origin) in [&joint.a, &joint.b].into_iter().enumerate() {
+                        let frame = start_doc.origin_world(&state, origin)?;
+                        let frame = if side == 0 { joint.offset_frame_a(frame) } else { frame };
+                        radius = radius.max(far(apply_point(&frame, Vec3::ZERO)));
+                    }
+                    let Some(i) = pivots.iter().position(|(j, _)| *j == at) else {
+                        return Err(limit("the end of a drive was read for other joints"));
+                    };
+                    let ends = match &pivots[i].1 {
+                        Ok(ends) => *ends,
+                        Err(_) => return pivots.swap_remove(i).1.map(|_| (0, 0)),
+                    };
+                    for pivot in ends {
+                        radius = radius.max(far(pivot));
+                    }
+                } else {
+                    linear += delta;
+                }
+            }
+        }
+        self.samples_of(linear, angular, radius)
     }
 
     /// How much of what one stretch of a drive may move its pairs the move through the frames of `path`

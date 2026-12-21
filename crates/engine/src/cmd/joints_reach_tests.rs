@@ -1009,7 +1009,7 @@ fn a_quiet_frame_a_contact_stops_tries_a_joint_alone_on_one_copy_of_the_design()
 
 /// The copies of the design a quiet frame of [`blocks_on_a_rail`] stopped by the contact makes:
 /// the reach's own, and one to try the rail alone.
-const COPIES_IN_A_QUIET_FRAME: usize = 3;
+const COPIES_IN_A_QUIET_FRAME: usize = 2;
 
 /// Where a joint tried alone puts the parts, worked out on a copy of the design alone, is where a
 /// copy of the session with those values stored and solved has them, to the last bit, and the

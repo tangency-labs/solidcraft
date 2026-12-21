@@ -803,7 +803,12 @@ fn drive_with_contact_within(
     // The design the last position on that layout was placed in: one the session alone holds is
     // put back to `baseline` in place, not copied from it again.
     let placed_in = PlacedIn::default();
-    let trial = |s: &mut Session, t: f64, held: &joints::Held, blocked: &BTreeSet<u64>, prepared: Option<&mut joints::Prepared>| {
+    let trial = |s: &mut Session,
+                 t: f64,
+                 held: &joints::Held,
+                 blocked: &BTreeSet<u64>,
+                 prepared: Option<&mut joints::Prepared>,
+                 kept: Option<&joints::Solution>| {
         // Trial order must not affect free anchors or linked joint placements.
         if prepared.is_some() && placed_in.again(&mut s.doc) {
             put_back(s.doc_mut(), &baseline);
@@ -829,17 +834,28 @@ fn drive_with_contact_within(
                 }
             }
         }
-        match prepared {
-            Some(prepared) => drive_solution_on(s, held, prepared, &stored),
-            None => drive_solution(s, held),
+        match (kept, prepared) {
+            // The start placed again: the design and the values are the ones its kept solve was solved
+            // on, and the solve reads nothing else.
+            (Some(kept), _) => {
+                #[cfg(test)]
+                super::joints::same_as_a_drive_solution(s, held, kept);
+                kept.clone()
+            }
+            (None, Some(prepared)) => drive_solution_on(s, held, prepared, &stored),
+            (None, None) => drive_solution(s, held),
         }
     };
     let mut check_connections = apply;
+    // The solve of the first placement at the start (t = 0), once the joints that cannot move are
+    // left out: every later placement there writes it again rather than solve the start once more.
+    let mut at_start: Option<joints::Solution> = None;
     let mut set = |s: &mut Session, t: f64| {
         s.pending_moves.clone_from(&moves0.0);
         s.exploded.clone_from(&moves0.1);
         s.pending_move_records.clone_from(&moves0.2);
-        let mut sol = trial(s, t, &held, &blocked, prepared.borrow_mut().as_mut());
+        let kept = at_start.as_ref().filter(|_| t.to_bits() == 0 && keeps_start());
+        let mut sol = trial(s, t, &held, &blocked, prepared.borrow_mut().as_mut(), kept);
         // Leaving out only the placements would let the next rebuild apply the refused
         // values (#30841). All contact and loop trials use the same joint graph.
         if std::mem::take(&mut check_connections) && !sol.ungrounded.is_empty() {
@@ -850,8 +866,11 @@ fn drive_with_contact_within(
                 // The layout dropped the expressions of values no longer driven: every position
                 // is solved in full.
                 *prepared.borrow_mut() = None;
-                sol = trial(s, t, &held, &blocked, None);
+                sol = trial(s, t, &held, &blocked, None, None);
             }
+        }
+        if t.to_bits() == 0 && at_start.is_none() {
+            at_start = Some(sol.clone());
         }
         // A drive moves nothing in a joined group nothing fixed reaches (#26373): the solve places
         // the group's parts, but the trial keeps them where the design has them.
@@ -879,17 +898,24 @@ fn drive_with_contact_within(
     let mut ran: Option<&'static str> = None;
     let mut budget_lo: Option<f64> = None;
     if let Some(cache) = cache.filter(|cache| cache.has_pairs()) {
-        // Where the joints are driven to: placed on the drive's own design and kept, then the design put
-        // back where it starts. Placed on a copy of the session, the copy and its design were made and
-        // dropped for that one placement.
+        // Where the joints are driven to: placed on the drive's own design, what the checks below read of
+        // it kept (the bodies' frames, the joints' values, what the even spacing reads), then the design
+        // put back where it starts. The design itself is not kept: shared, it would be copied to be put
+        // back.
+        let from = contact_sweep::start_values(s);
         set(s, 1.0);
-        let end = s.doc.clone();
+        let end = cache.drive_end(&s.doc, &s.model.state(), &from);
+        let (end_frames, end_values) = (cache.frames(s), joint_values(s));
+        #[cfg(test)]
+        let end_doc = (*s.doc).clone();
         set(s, 0.0);
         // The positions checked are spaced by how far the pairs move against each other between two
         // ([`contact_sweep::ContactGeometry::stretch_share`]), never closer than the even spacing of
         // `samples_within`, so a drive checks no more of them than that count. Past what the budgets
         // allow, with `stop_at_budget` it stops at the last clear one, else it is refused.
-        let (required, budget) = cache.samples_within(s, &end)?;
+        let (required, budget) = cache.samples_to(s, end)?;
+        #[cfg(test)]
+        assert_eq!(cache.samples_within_at_once(s, &end_doc)?, (required, budget), "the even spacing read in two halves");
         #[cfg(test)]
         let allowed = contact_sweep::counts::checks_allowed(budget);
         #[cfg(not(test))]
@@ -923,7 +949,7 @@ fn drive_with_contact_within(
             // out: a pair creeping by less than the tolerance between positions would never be decided.
             let clear = at.clone();
             // How far on the next position goes: guessed from the whole move, then from the last stretch.
-            let whole = stretch(&cache, &[&at, &cache.frames_in(&end)?], &[&was, &values_of(&end)], 1.0 / finest);
+            let whole = stretch(&cache, &[&at, &end_frames?], &[&was, &end_values], 1.0 / finest);
             let mut ahead = if whole > 0.0 { (0.9 / whole).min(1.0) } else { 1.0 };
             let mut checked = 0;
             // The last stretch was cut where a joint turns back: the next is not let grow across it.
@@ -1124,6 +1150,26 @@ fn drive_with_contact_within(
         out["stopped_by_budget"] = json!({"budget": budget, "fraction": fraction});
     }
     Ok((out, sol))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Off, a drive solves its start again each time it places the design there, as it did before it
+    /// kept the first solve: the tests compare the two.
+    pub(super) static KEEPS_START: Cell<bool> = const { Cell::new(true) };
+}
+
+/// Whether a drive writes the solve of its first placement at the start to the later ones there.
+#[cfg(not(test))]
+fn keeps_start() -> bool {
+    true
+}
+
+/// Whether a drive writes the solve of its first placement at the start to the later ones there
+/// ([`KEEPS_START`]).
+#[cfg(test)]
+fn keeps_start() -> bool {
+    KEEPS_START.with(Cell::get)
 }
 
 /// Drops the expressions of `j`'s first `n` values that `held` drives: a drive that takes effect
