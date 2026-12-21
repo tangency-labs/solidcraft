@@ -101,6 +101,7 @@ enum Side {
 ///   each moving as little as it can ([`spread`]).
 /// - **Overflow.** A column with more balloons than fit beside the boundary passes its outer ones
 ///   to the row at their end, the one further from the column's middle first.
+///
 /// The resulting slots seed the search. Only [`choose_placements`] accepts a complete layout.
 pub(crate) fn frame(tips: &[Vec2], around: Aabb2, radius_mm: f64, gap_mm: f64) -> std::result::Result<Vec<Vec2>, &'static str> {
     let on_paper = |p: Vec2| is_paper_coordinate(p.x) && is_paper_coordinate(p.y);
