@@ -26526,7 +26526,8 @@ fn a_round_where_a_plane_all_but_parallel_to_a_cones_generator_cuts_it_builds() 
 /// corners are already rounded to the same radius must build far from the origin just as at
 /// the origin (both solid at `r = 5` and shelled to wall 5 with bottom removed at `r = 4`),
 /// matching `V0 - 100*(1 - pi/4)*r^2 - (1 - pi/4)*r^2*(200 - 8*r) - pi*r^3/3`, while a top
-/// loop wider than the corner rounds (`r = 5.5` on `r = 5`) is still refused as too large.
+/// loop wider than the corner rounds (`r = 5.5` on `r = 5`) is still refused as too large. A
+/// round 0.00001 short of the corner rounds was refused too, until #31946; it builds.
 #[test]
 fn equal_radius_top_loop_crossing_corner_rounds_far_from_origin_builds() {
     rig_fixes();
@@ -26607,8 +26608,9 @@ fn equal_radius_top_loop_crossing_corner_rounds_far_from_origin_builds() {
         build_and_check(label, origin, true, 4.0);
     }
 
-    // Controls at 229m. A round just short of the corner radius (r = 4.99999 on r = 5 corners)
-    // leaves an arc rail shorter than the part's resolution and is still refused as TooLarge.
+    // Controls at 229m. A chamfer just short of the corner radius (d = 4.99999 on r = 5 corners)
+    // leaves an arc rail shorter than the part's resolution and is still refused as TooLarge. A
+    // round of that size closes to the corner's axis and builds, there and at the origin (#31946).
     // A chamfer wider than the corner radius (d = 5.5 on r = 5 corners) puts the rail past the
     // arc's axis; it builds with sharp inner corners there (tangency-labs/solidcraft#12127,
     // PR #28698), and at 229m it builds the same valid solid as at the origin.
@@ -26650,7 +26652,26 @@ fn equal_radius_top_loop_crossing_corner_rounds_far_from_origin_builds() {
         Ok(b.volume(1e-9).unwrap())
     };
     let far = [100000.0, -200000.0, 50000.0];
-    let err = top_loop("below-resolution", far, Blend::Round, 4.99999).unwrap_err();
+    // the round's section (1 - pi/4) r^2 along the straight edges, and round each corner, R - r
+    // from the axis to the section's near side (Pappus)
+    let (big, r) = (5.0, 4.99999);
+    let section = (1.0 - PI / 4.0) * r * r;
+    let want = 60000.0
+        - 100.0 * (1.0 - PI / 4.0) * big * big
+        - section * (200.0 - 8.0 * big)
+        - 2.0 * PI * ((big - r) * section + r * r * r / 6.0);
+    for (label, origin) in [
+        ("rail-a-point, origin", [0.0; 3]),
+        ("rail-a-point, 229m", far),
+    ] {
+        let vol =
+            top_loop(label, origin, Blend::Round, r).unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        assert!(
+            (vol - want).abs() <= 1e-8 * want,
+            "{label}: volume {vol:.12} != expected {want:.12}"
+        );
+    }
+    let err = top_loop("below-resolution", far, Blend::Chamfer, 4.99999).unwrap_err();
     assert!(
         matches!(err, Error::TooLarge { .. }),
         "below-resolution: expected TooLarge at 229m, got {err:?}"
@@ -30494,6 +30515,195 @@ fn a_cavity_walls_foot_rounded_past_a_pocket_touching_it_runs_on_across_the_pock
     }
 }
 
+/// A ball of radius `r` about the origin with everything above z = `top` cut away: a hemisphere
+/// at `top` 0, a ball segment elsewhere. Its flat face's rim is the circle of radius
+/// `sqrt(r^2 - top^2)` at z = `top`.
+fn ball_below(r: f64, top: f64) -> (Body, usize) {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{make_sphere, BooleanOp};
+    let ball = make_sphere([0.0; 3], r).unwrap();
+    let above = make_box([-2.0 * r, -2.0 * r, top], [4.0 * r, 4.0 * r, 2.0 * r]).unwrap();
+    let b = boolean(ball, above, BooleanOp::Subtract).unwrap().unwrap();
+    // off the ball's seam, which runs down the xz plane through x > 0
+    let rim = (r * r - top * top).sqrt();
+    let edge = edge_at(&b, [rim * 0.6, rim * 0.8, top]);
+    (b, edge)
+}
+
+/// What a chamfer to its flat face's centre takes off [`ball_below`], its foot on the ball the
+/// angle `psi_f` round the ball's centre from the outward level line (negative below it): in
+/// the half plane `(rho, z)`, the region between the flat face, the meridian from the rim to the
+/// foot and the line from the foot back to the flat face's centre `(0, top)`, turned about z.
+/// By Green's theorem `V = |∮ π ρ² dz|`: `π r³ [sin ψ - sin³ ψ / 3]` along the meridian (`ρ = r
+/// cos ψ`, `z = r sin ψ`) from the rim's angle to the foot's, `π (top - z_f) ρ_f² / 3` along
+/// the line to the centre, nothing along the flat face.
+fn apex_chamfer_takes(r: f64, top: f64, psi_f: f64) -> f64 {
+    let psi_a = (top / r).asin();
+    let along = |psi: f64| psi.sin() - psi.sin().powi(3) / 3.0;
+    let (rho_f, z_f) = (r * psi_f.cos(), r * psi_f.sin());
+    let meridian = PI * r.powi(3) * (along(psi_f) - along(psi_a));
+    let line = PI * (top - z_f) * rho_f * rho_f / 3.0;
+    (meridian + line).abs()
+}
+
+/// The faces of `b` by their surfaces' kinds: (spheres, cones, planes, others).
+fn sphere_cone_plane(b: &Body) -> (usize, usize, usize, usize) {
+    let (_, brep) = kernel_copy(b);
+    let mut n = (0, 0, 0, 0);
+    for &f in brep.face_list() {
+        let s = solidcore::topology::face::p2::surface(&brep, f)
+            .unwrap()
+            .unwrap();
+        match s.kind() {
+            SurfaceKind::Sphere(_) => n.0 += 1,
+            SurfaceKind::Cone(c) if !c.is_cylinder() => n.1 += 1,
+            SurfaceKind::Plane(_) => n.2 += 1,
+            _ => n.3 += 1,
+        }
+    }
+    n
+}
+
+/// A hemisphere's rim chamfered to its centre: along its flat face by its radius, so the flat
+/// face shrinks to a point, and the chamfer is a cone with its apex there. The blend refused it
+/// ("Fillet Corner Error"): the flat face's offset and the ball's normal at the foot meet in
+/// that one point, so the offsets give the chamfer no spine. Now it is the cone. The hemisphere
+/// of radius 5 chamfered 5 and 5 has its foot the chord 5 down the ball, 60° below the rim: what
+/// it takes off is the spherical sector between the flat face and the cone, `2 π R³ sin 60° / 3`,
+/// and what is left is a sphere and a cone face, both analytic, no flat face. By its sides: 5 on
+/// the flat face and 3 down the ball (`2 asin 0.3` below), either face first; 5 at 30° to the
+/// flat face (30° below). Each matches its closed form to 1e-9 and is a valid solid.
+#[test]
+fn a_hemisphere_s_rim_chamfered_to_its_centre_is_a_cone_to_its_apex() {
+    all_fixes();
+    let r: f64 = 5.0;
+    let sector = |theta: f64| 2.0 * PI * r.powi(3) * theta.sin() / 3.0;
+    let whole = 2.0 * PI * r.powi(3) / 3.0;
+    let check = |b: &Body, theta: f64, what: &str| {
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+        let (want, got) = (whole - sector(theta), volume(b));
+        assert!(rel(got, want) < 1e-9, "{what}: {got} vs {want}");
+        assert!(
+            rel(apex_chamfer_takes(r, 0.0, -theta), sector(theta)) < 1e-12,
+            "{what}: the two closed forms"
+        );
+        assert_eq!(
+            sphere_cone_plane(b),
+            (1, 1, 0, 0),
+            "{what}: a sphere and a cone"
+        );
+    };
+    let (b, rim) = ball_below(r, 0.0);
+    assert!(rel(volume(&b), whole) < 1e-9);
+    blend(&b, Blend::Chamfer, &[rim], &[5.0], &[], Corners::Filled)
+        .unwrap_or_else(|e| panic!("5 and 5: {e:?}"));
+    check(&b, PI / 3.0, "5 and 5");
+    let down3 = 2.0 * (0.3f64).asin();
+    let (b, rim) = ball_below(r, 0.0);
+    chamfer_sides_facing(
+        &b,
+        &[rim],
+        5.0,
+        ChamferSecond::Distance(3.0),
+        [0.0, 0.0, 1.0],
+    )
+    .unwrap_or_else(|e| panic!("5 on the flat, 3 down: {e:?}"));
+    check(&b, down3, "5 on the flat, 3 down");
+    let (b, rim) = ball_below(r, 0.0);
+    chamfer_sides_facing(
+        &b,
+        &[rim],
+        3.0,
+        ChamferSecond::Distance(5.0),
+        [0.0, 0.0, -1.0],
+    )
+    .unwrap_or_else(|e| panic!("3 down, 5 on the flat: {e:?}"));
+    check(&b, down3, "3 down, 5 on the flat");
+    let (b, rim) = ball_below(r, 0.0);
+    chamfer_sides_facing(
+        &b,
+        &[rim],
+        5.0,
+        ChamferSecond::Angle(PI / 6.0),
+        [0.0, 0.0, 1.0],
+    )
+    .unwrap_or_else(|e| panic!("5 at 30 degrees: {e:?}"));
+    check(&b, PI / 6.0, "5 at 30 degrees");
+}
+
+/// A ball segment's rim chamfered to its centre, as
+/// [`a_hemisphere_s_rim_chamfered_to_its_centre_is_a_cone_to_its_apex`]: the ball of radius 5
+/// cut at z = 3 (a rim of radius 4, more than half the ball) and at z = -2 (a rim of radius
+/// sqrt 21, a cap), each chamfered equally by its rim's radius. The foot is the chord down the
+/// ball from the rim, `2 asin(d / 2R)` round the ball's centre below it; what it takes off is
+/// [`apex_chamfer_takes`]. A slab of the ball between z = 0 and -2 chamfered 5 would put the
+/// foot 4.33 down, past the slab's floor: the chamfer would run off the ball into it, and is
+/// refused (too large, it runs into the part's material), the body left as it was.
+#[test]
+fn a_ball_segment_s_rim_chamfered_to_its_centre_is_a_cone_to_its_apex() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    let r: f64 = 5.0;
+    for top in [3.0_f64, -2.0] {
+        let (b, rim) = ball_below(r, top);
+        let before = volume(&b);
+        let d = (r * r - top * top).sqrt();
+        blend(&b, Blend::Chamfer, &[rim], &[d], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{top}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{top}");
+        let psi_f = (top / r).asin() - 2.0 * (d / (2.0 * r)).asin();
+        let (taken, want) = (before - volume(&b), apex_chamfer_takes(r, top, psi_f));
+        assert!(rel(taken, want) < 1e-9, "{top}: {taken} vs {want}");
+        assert_eq!(sphere_cone_plane(&b), (1, 1, 0, 0), "{top}");
+    }
+    let (b, _) = ball_below(r, 0.0);
+    let floor = make_box([-10.0, -10.0, -12.0], [20.0, 20.0, 10.0]).unwrap();
+    let slab = boolean(b, floor, BooleanOp::Subtract).unwrap().unwrap();
+    let rim = edge_at(&slab, [3.0, 4.0, 0.0]);
+    let before = volume(&slab);
+    match blend(&slab, Blend::Chamfer, &[rim], &[5.0], &[], Corners::Filled) {
+        Err(Error::TooLarge { .. } | Error::NoRoom | Error::BlendFailed { .. }) => {}
+        other => panic!("the slab built: {other:?}"),
+    }
+    assert_eq!(volume(&slab), before, "refused, yet changed");
+}
+
+/// A hemisphere's rim chamfered to its centre, where the part within the chamfer's cone holds
+/// the chamfer's volume only by coincidence: a void of radius 1/2 inside the chamfer's region
+/// (centre (3, 0, -1.5), where the region runs from the flat face z = 0 down to the ball at
+/// z = -4) takes pi/6 out of it, and a separate lump over the flat face, 1 by pi/3 by 1/2 inside
+/// the cone's reach above the face (1/8 of the rim's radius, 0.625), puts pi/6 back. The volumes
+/// match, but the void's and the lump's faces bound other material, so the chamfer is refused as
+/// running into material and the body is left as it was.
+#[test]
+fn a_chamfer_to_the_centre_whose_cone_holds_other_material_is_refused() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{make_sphere, BooleanOp, RoomReason};
+    all_fixes();
+    let r: f64 = 5.0;
+    let (b, _) = ball_below(r, 0.0);
+    let void = make_sphere([3.0, 0.0, -1.5], 0.5).unwrap();
+    let b = boolean(b, void, BooleanOp::Subtract).unwrap().unwrap();
+    let lump = make_box([-0.5, 1.0, 0.1], [1.0, PI / 3.0, 0.5]).unwrap();
+    let b = boolean(b, lump, BooleanOp::Union).unwrap().unwrap();
+    let rim = edge_at(&b, [r * 0.6, r * 0.8, 0.0]);
+    let before = volume(&b);
+    let whole = 2.0 * PI * r.powi(3) / 3.0;
+    assert!(
+        rel(before, whole) < 1e-9,
+        "the void and the lump cancel: {before} vs {whole}"
+    );
+    match blend(&b, Blend::Chamfer, &[rim], &[r], &[], Corners::Filled) {
+        Err(Error::TooLarge {
+            why: Some(RoomReason::RunsIntoMaterial),
+            ..
+        }) => {}
+        other => panic!("the cone holding other material built: {other:?}"),
+    }
+    assert_eq!(volume(&b), before, "refused, yet changed");
+}
+
 /// A variable round of the top rim of a half cylinder (radius 5 about the z axis, 6 high, its
 /// flat side the plane x = 0; brep-bench's `fillet/variable-radius-semicircular-rim`), its
 /// radius running linearly along the rim from 1 at (0, -5, 6) to 2 at (0, 5, 6) and the other
@@ -30701,6 +30911,48 @@ fn a_bored_ball_s_rim_chamfered_down_its_whole_bore_is_a_cone_to_the_far_rim() {
         Err(_) => {}
         Ok(()) => panic!("the cone holding the bead built"),
     }
+    assert_eq!(volume(&b), before, "refused, yet changed");
+}
+
+/// A ball segment's rim chamfered to its centre with its first distance along a face named by
+/// index: naming the flat face builds the cone to its apex, and naming a face that is not one
+/// of the rim's faces (the segment's floor, z = -4.6, below the chamfer's foot at -4.33) is
+/// refused, as main refuses it, and the body is left as it was.
+#[test]
+fn a_chamfer_to_the_centre_named_along_a_face_not_of_its_edge_is_refused() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    let r: f64 = 5.0;
+    let slab = || {
+        let (b, _) = ball_below(r, 0.0);
+        let floor = make_box([-10.0, -10.0, -12.0], [20.0, 20.0, 12.0 - 4.6]).unwrap();
+        let b = boolean(b, floor, BooleanOp::Subtract).unwrap().unwrap();
+        let rim = edge_at(&b, [r * 0.6, r * 0.8, 0.0]);
+        (b, rim)
+    };
+    let face_at = |b: &Body, z: f64| {
+        let (k, brep) = kernel_copy(b);
+        brep.face_list()
+            .iter()
+            .position(|&f| {
+                let bx = face_bounding_box(&k, &brep, f, true).unwrap();
+                (bx.min().z - z).abs() < 1e-9 && (bx.max().z - z).abs() < 1e-9
+            })
+            .unwrap()
+    };
+    let (b, rim) = slab();
+    let flat = face_at(&b, 0.0);
+    chamfer_sides(&b, &[rim], &[flat], r, ChamferSecond::Distance(r))
+        .unwrap_or_else(|e| panic!("along the flat face: {e:?}"));
+    assert_eq!(sphere_cone_plane(&b).1, 1, "the cone to the apex");
+    let (b, rim) = slab();
+    let floor = face_at(&b, -4.6);
+    let before = volume(&b);
+    assert!(
+        chamfer_sides(&b, &[rim], &[floor], r, ChamferSecond::Distance(r)).is_err(),
+        "a face not of the edge"
+    );
     assert_eq!(volume(&b), before, "refused, yet changed");
 }
 

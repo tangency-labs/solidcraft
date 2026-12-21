@@ -217,8 +217,38 @@ pub(super) struct Preview {
     pub entries: Vec<context::Entry>,
 }
 
+/// Edit Face in Form mode: the preview is the Edit Face Finish adds, the face on its exact NURBS
+/// form with its neighbours following, shown in place of the body (never the cage's subdivision
+/// surface, which only approximates it). Nothing is previewed before a point has moved.
+pub(super) fn edit_face(app: &SolveApp) -> bool {
+    app.session.forms_prototype.as_ref().is_some_and(|f| f.edit_face.is_some())
+}
+
+fn edit_face_moved(form: &solidcraft_engine::forms_prototype::Form) -> bool {
+    let Some(source) = &form.edit_face else { return false };
+    // The cage's points read back in the body's frame, as Finish reads them (round-off aside).
+    form.control_positions().into_iter().map(|p| source.frame.local_point(p)).zip(&source.start).any(|(now, then)| {
+        let by = now - *then;
+        by.x.abs().max(by.y.abs()).max(by.z.abs()) > 1e-9
+    })
+}
+
 fn key(app: &SolveApp) -> Option<u64> {
     let form = app.session.forms_prototype.as_ref()?;
+    if form.edit_face.is_some() {
+        // The browser's preview worker restores only independent Forms; there Finish shows the result.
+        if cfg!(target_arch = "wasm32") || !edit_face_moved(form) {
+            return None;
+        }
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        context::key(app).hash(&mut hash);
+        form.source_revision().hash(&mut hash);
+        for p in form.control_positions() {
+            [p.x, p.y, p.z].map(f64::to_bits).hash(&mut hash);
+        }
+        app.session.validation().hash(&mut hash);
+        return Some(hash.finish());
+    }
     if !app.forms_prototype.show_combination
         || controls::operation(app) == 0
         || form.profile.is_some()
@@ -290,6 +320,11 @@ pub(super) fn ready(app: &SolveApp) -> Option<&Preview> {
     if extrusion::preview(app).is_some() {
         return None;
     }
+    if edit_face(app) && key(app).is_some() {
+        // While a drag's next preview computes, the last one stays up (the cage shows the drag),
+        // so the view never falls back to the subdivision surface between answers.
+        return app.forms_prototype.combination.ready.as_ref().and_then(|(_, result)| result.as_ref().ok());
+    }
     result(app)?.as_ref().ok()
 }
 
@@ -308,6 +343,9 @@ fn localized_error(error: String) -> String {
 pub(super) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     let transforming = transform_job::active(app);
     let desired = key(app);
+    // An Edit Face preview is one face's field and tessellation: it follows the drag, one job at a
+    // time, and a drag's earlier answer is still shown until the latest one arrives.
+    let follows_drag = edit_face(app);
     let state = &mut app.forms_prototype.combination;
     #[cfg(target_arch = "wasm32")]
     if state.pending.as_ref().is_some_and(|pending| desired != Some(pending.key)) {
@@ -320,11 +358,14 @@ pub(super) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
             Err(std::sync::mpsc::TryRecvError::Empty) => return,
             Err(_) => Err("combined preview computation stopped".into()),
         };
-        if desired == Some(pending.key) {
+        if desired == Some(pending.key) || (follows_drag && desired.is_some() && received.is_ok()) {
             #[cfg(target_arch = "wasm32")]
             let received = received.map(BrowserPreview::into_preview).map_err(localized_error);
             state.ready = Some((pending.key, received));
             app.forms_prototype.uploaded = 0;
+            if desired != Some(pending.key) {
+                state.requested = None;
+            }
         } else {
             // The same inputs can be selected again after a stale job finishes.
             state.requested = None;
@@ -333,11 +374,12 @@ pub(super) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     }
     let Some(key) = desired else { return };
     if state.requested == Some(key)
-        || transforming
-        || app.forms_prototype.pending.is_some()
-        || app.forms_prototype.drag.is_some()
-        || app.forms_prototype.gizmo_drag.is_some()
-        || ctx.input(|i| i.pointer.primary_down())
+        || (!follows_drag
+            && (transforming
+                || app.forms_prototype.pending.is_some()
+                || app.forms_prototype.drag.is_some()
+                || app.forms_prototype.gizmo_drag.is_some()
+                || ctx.input(|i| i.pointer.primary_down())))
     {
         return;
     }
@@ -571,5 +613,36 @@ mod tests {
         let restored = draw(&mut app);
         assert_ne!(restored.hl_key, combined.hl_key);
         assert!(!restored.hl_slot.lock().unwrap().as_ref().unwrap().tris.is_empty(), "source highlights return when the combined preview is hidden");
+    }
+
+    /// Edit Face in Form mode previews the Edit Face Finish adds, not the cage's subdivision
+    /// surface: a cylinder's top row of points pulled out to 1.5 times the radius shows the
+    /// frustum's exact top circle (radius 15 at z = 20, the bottom still 10), drawn in place of
+    /// the cylinder. Nothing is previewed before a point moves.
+    #[test]
+    fn edit_face_in_form_mode_previews_the_exact_edited_face() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.cylinder", json!({"radius": 10, "height": 20, "base": [0, 0, 0], "axis": "Z", "body_name": "Can"})).unwrap();
+        let opened = h.app.run("form.edit_face", json!({"face": [10, 0, 10], "body": "Can", "freeform": true})).unwrap();
+        super::settle(&mut h);
+        assert!(key(&h.app).is_none() && ready(&h.app).is_none(), "an unmoved net previews nothing");
+        let points: Vec<[f64; 3]> = serde_json::from_value(opened["points"].clone()).unwrap();
+        let (ids, out): (Vec<usize>, Vec<[f64; 3]>) =
+            points.iter().enumerate().filter(|(_, p)| (p[2] - 20.0).abs() < 1e-9).map(|(i, p)| (i, [1.5 * p[0], 1.5 * p[1], p[2]])).unzip();
+        h.app.run("form.prototype.set_vertices", json!({"vertices": ids, "positions": out})).unwrap();
+        super::settle(&mut h);
+        assert!(matches!(result(&h.app), Some(Ok(_))), "{:?}", result(&h.app).and_then(|r| r.as_ref().err()));
+        let preview = ready(&h.app).expect("the moved net is previewed");
+        assert!(preview.replaced.contains("Can"), "{:?}", preview.replaced);
+        let cans: Vec<_> = context::render_entries(&h.app).filter(|e| e.name.as_deref() == Some("Can")).collect();
+        assert_eq!(cans.len(), 1, "the preview is drawn in place of the cylinder");
+        let radius_at =
+            |z: f64| cans[0].mesh.positions.iter().filter(|p| (p.z - z).abs() < 1e-6).map(|p| (p.x * p.x + p.y * p.y).sqrt()).fold(0.0, f64::max);
+        assert!((radius_at(20.0) - 15.0).abs() < 1e-6, "top radius {}", radius_at(20.0));
+        assert!((radius_at(0.0) - 10.0).abs() < 1e-6, "bottom radius {}", radius_at(0.0));
+        // The card shows no preview refusal, and Finish adds the same frustum.
+        h.app.run("form.prototype.commit", json!({})).unwrap();
+        assert!(h.app.session.forms_prototype.is_none());
     }
 }

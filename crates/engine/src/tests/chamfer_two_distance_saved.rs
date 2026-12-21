@@ -109,3 +109,120 @@ fn chamfered_hole_cones_saved_by_0_67_1_open_and_recheck_as_saved() {
     assert!(!said.contains("came out differently"), "{said}");
     assert!((volume(&mut opened) - saved_volume).abs() < 1e-6 * saved_volume, "kept: {}", volume(&mut opened));
 }
+
+/// The design of `root-round-conic-outline-run-out-0.67.1.sc` (#7794): a 60 x 60 x 4 plate with an
+/// upright 6 high on its top, the outline a straight wall from (-10, 0) to (10, 0), a short
+/// straight wall of 1 (narrower than the round) up to (10, 1), a conic arc (a parabola, apex
+/// (10, 10), weight 1/2) to (0, 10), and straight walls back round to the start. The root edge
+/// along the first wall is rounded 2: a round wider than the short wall beside the conic one,
+/// so the round runs out past the edge's end and its fill backs onto the walls round it.
+fn conic_outline_on_a_plate(s: &mut Session) {
+    run(s, "solid.box", json!({"corner": [-30, -30, -4], "length": 60, "width": 60, "height": 4}));
+    run(s, "sketch.create", json!({"plane": "XY", "name": "D"}));
+    run(s, "sketch.line", json!({"points": [[-10, 0], [10, 0], [10, 1]]}));
+    run(s, "sketch.conic", json!({"start": [10, 1], "apex": [10, 10], "end": [0, 10], "rho": 0.5, "connect": false}));
+    run(s, "sketch.line", json!({"points": [[0, 10], [-10, 10], [-10, 0]]}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"sketch": "D", "distance": 6, "operation": "join"}));
+}
+
+fn root_round_on_a_conic_outline(s: &mut Session) {
+    conic_outline_on_a_plate(s);
+    run(s, "solid.fillet", json!({"edges": [[0, 0, 0]], "radius": 2}));
+}
+
+/// #7794: the volume of that design in closed form. The plate is 60 x 60 x 4 = 14400. The upright's
+/// outline is the 20 x 10 rectangle less the corner between the conic arc and the corner (10,
+/// 10): the arc is a parabola, so the region between it and the chord of its ends (10, 1) and
+/// (0, 10) is 2/3 of the triangle of the chord and the apex, 45, and the corner holds the other
+/// 1/3, 15; the outline is 185 and the upright 6 x 185 = 1110. The round adds, along the
+/// root edge's 20, the section between the two walls and its arc, (1 - pi/4) r^2 = 4 - pi,
+/// at each point: both ends are closed by flat walls (x = -10, and the short wall at x = 10 the
+/// conic one runs on from), so nothing is lost at the ends. This checks the planar backing
+/// faces; it does not exercise the net/net reach arm.
+#[test]
+fn a_root_round_run_out_beside_a_conic_outline_wall_fills_the_corner_exactly() {
+    let want = 14400.0 + 6.0 * 185.0 + 20.0 * (4.0 - std::f64::consts::PI);
+    let mut s = Session::default();
+    root_round_on_a_conic_outline(&mut s);
+    let vol = volume(&mut s);
+    assert!((vol - want).abs() < 1e-6, "got {vol}, want {want}");
+    let state = s.model.state();
+    let b = &state.body("Body1").unwrap().body;
+    assert_eq!(b.shell_count(), 1);
+    assert!(b.validity().is_empty(), "{:?}", b.validity());
+}
+
+/// The remote glyph shares the plate top used by the round's run-out backing face.
+/// Its four rho=1/2 conics are parabolas between the midpoints of a 20 x 20 square,
+/// with the corners as apexes. Each adds 2/3 of its chord/apex triangle (area 50)
+/// to the midpoint diamond (area 200): A = 200 + 4 * 100/3 = 1000/3.
+/// Translating its centre to (0, -17) keeps it away from the round; height 3 adds 1000.
+/// Main (release 0.68.0) builds one closed shell at 16527.168146928205 mm3, the same want.
+#[test]
+fn a_root_round_run_out_with_a_remote_tangent_conic_glyph_fills_the_corner_exactly() {
+    let mut s = Session::default();
+    conic_outline_on_a_plate(&mut s);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Glyph"}));
+    let arcs =
+        [([10, -17], [10, -7], [0, -7]), ([0, -7], [-10, -7], [-10, -17]), ([-10, -17], [-10, -27], [0, -27]), ([0, -27], [10, -27], [10, -17])];
+    for (start, apex, end) in arcs {
+        run(&mut s, "sketch.conic", json!({"start": start, "apex": apex, "end": end, "rho": 0.5, "connect": false}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Glyph", "distance": 3, "operation": "join"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 0]], "radius": 2}));
+    let want = 14400.0 + 6.0 * 185.0 + 20.0 * (4.0 - std::f64::consts::PI) + 3.0 * (1000.0 / 3.0);
+    let vol = volume(&mut s);
+    assert!((vol - want).abs() < 1e-6, "got {vol}, want {want}");
+    let state = s.model.state();
+    let b = &state.body("Body1").unwrap().body;
+    assert_eq!(b.shell_count(), 1);
+    assert!(b.validity().is_empty(), "{:?}", b.validity());
+}
+
+/// SolidCraft 0.67.1 saved `root-round-conic-outline-run-out-0.67.1.sc` from the design above,
+/// the volume the closed form gives, 15527.168146928205. This build's fill gives the same, so
+/// opened, the design is shown as saved, its recheck keeps it without saying it came out
+/// differently, and built fresh it has the same volume.
+#[test]
+fn a_root_round_on_a_conic_outline_saved_by_0_67_1_opens_and_rechecks_as_saved() {
+    let saved_volume = 15527.168146928205;
+    let mut fresh = Session::default();
+    root_round_on_a_conic_outline(&mut fresh);
+    assert!((volume(&mut fresh) - saved_volume).abs() < 1e-6, "built here: {}", volume(&mut fresh));
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/root-round-conic-outline-run-out-0.67.1.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert!((volume(&mut opened) - saved_volume).abs() < 1e-6, "shown as 0.67.1 saved it");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    assert!((volume(&mut opened) - saved_volume).abs() < 1e-6, "kept: {}", volume(&mut opened));
+}
+
+/// The two parabolas enclose area 400/3, hence the plate and upright have
+/// volume 14400 + 6 * 400/3 = 15200. A root round only adds material.
+/// Its added material lies in the outward parallel strip of width r = 2,
+/// up to height r. Each parabola has speed at most sqrt(2) when parametrised
+/// by x, so the whole outline has perimeter at most 40 sqrt(2). The outer
+/// parallel region of this convex outline has area P*r + pi*r^2 (Steiner),
+/// giving the upper bound r^2*40*sqrt(2) + pi*r^3, including both ends.
+#[test]
+fn a_root_round_on_one_of_two_conic_walls_is_one_valid_shell() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-30, -30, -4], "length": 60, "width": 60, "height": 4}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Lens"}));
+    for (start, apex, end) in [([-10, 0], [0, 10], [10, 0]), ([10, 0], [0, -10], [-10, 0])] {
+        run(&mut s, "sketch.conic", json!({"start": start, "apex": apex, "end": end, "rho": 0.5, "connect": false}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Lens", "distance": 6, "operation": "join"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 5, 0]], "radius": 2}));
+    let vol = volume(&mut s);
+    assert!(vol > 15200.0 && vol < 15200.0 + 160.0 * 2.0_f64.sqrt() + 8.0 * std::f64::consts::PI, "{vol}");
+    let state = s.model.state();
+    let b = &state.body("Body1").unwrap().body;
+    assert_eq!(b.shell_count(), 1);
+    assert!(b.validity().is_empty(), "{:?}", b.validity());
+}

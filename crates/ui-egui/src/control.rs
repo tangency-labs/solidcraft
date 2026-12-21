@@ -341,6 +341,7 @@ pub(crate) fn execute(app: &mut SolveApp, id: &str, params: Value) -> Result<Val
             | "view.history_layout"
             | "timeline.play"
             | "browser.expand_all"
+            | "browser.expand_visible"
             | "browser.collapse_all"
             | "select.mode"
             | "select.dimensions_on_click"
@@ -1059,10 +1060,13 @@ fn as_agent_request(app: &mut SolveApp, req: &ControlRequest, run: impl FnOnce(&
     // An agent's request reads and answers with every feature checked, as a script's does: the
     // checks the window left running end first, and its own evaluations wait for theirs. A
     // request from the control channel waits for them held, not here (`SolveApp::control_checks_wait`,
-    // #29136): it gets here once a frame has settled them.
+    // #29136): it gets here once a frame has settled them. `document.list` reads no design: in
+    // the desktop it answers beside the checks, as the control channel takes it meanwhile.
     let background = app.session.background_checks();
-    app.session.set_background_checks(false);
-    app.session.settle_feature_checks(true);
+    if !(app.control_checks_wait() && crate::control_job::lists_designs(req)) {
+        app.session.set_background_checks(false);
+        app.session.settle_feature_checks(true);
+    }
     let app_only = std::mem::replace(&mut app.docs.app_only_caller, req.app_only);
     // Links such a model brings into the design are read again later within its folders.
     let brought_in =
