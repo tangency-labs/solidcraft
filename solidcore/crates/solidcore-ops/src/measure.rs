@@ -2103,6 +2103,16 @@ impl Body {
         })
     }
 
+    /// The kernel's face tolerance, floored at the reach-box zone tolerance.
+    /// This is the margin used by [`Body::face_boxes`].
+    ///
+    /// # Errors
+    /// An invalid record face index or the kernel's error reading its tolerance.
+    pub fn face_reach_tolerance(&self, order: &Order, face: usize) -> Result<f64> {
+        let f = order::face(order, face)?;
+        read_body("face_reach_tolerance", self, |_k, b| q::face_reach_tolerance(b, f))
+    }
+
     /// The rim of record faces `faces`: the record edges with a face of the set on one side only,
     /// in record order. A seam (its face on both sides) and an edge between two faces of the set
     /// are not on it, whether the faces meet smoothly there or not. Empty when the faces close up

@@ -574,7 +574,12 @@ impl Body {
                     }
                     match surface_of(body.record(), i)? {
                         FaceSurface::Cylinder { origin, axis, radius } => {
-                            let band = cad_geom::cylinder::trimmed_radius_band(body.record(), i, origin.into(), axis.vec().into(), radius, tol)?;
+                            let form = body.ops_body()?;
+                            let (ops, order) = &*form;
+                            let reach = ops.face_reach_tolerance(order, i).ok()?;
+                            // Widen the surface and every boundary witness by the same margin
+                            // as the reach box, including tolerant imported edges.
+                            let band = cad_geom::cylinder::trimmed_radius_band(body.record(), i, origin.into(), axis.vec().into(), radius, tol + reach)?;
                             Some((origin, axis, band))
                         }
                         _ => None,
@@ -832,6 +837,48 @@ mod tests {
         let exact = faces_closest(&sheet, &[0], &other, &faces).unwrap().unwrap();
         assert!(exact.distance <= tol, "boundary witness: {exact:?}");
         assert_eq!(sheet.touches_within(&other, tol).unwrap(), Some(true));
+        assert_eq!(other.touches_within(&sheet, tol).unwrap(), Some(true));
+    }
+
+    #[test]
+    fn touches_within_keeps_tolerant_cylinder_boundary_contact() {
+        // Imported edges lie 0.0005 outside the supporting radius, inside their
+        // 0.001 tolerance. Their on-cylinder certificate omits them from the band,
+        // so the face's reach margin must retain this exact boundary contact.
+        let radius = 2.0;
+        let offset = 5e-4;
+        let tolerance = 1e-3;
+        let cylinder = crate::cylinder(Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), radius + offset, 4.0).unwrap();
+        let wall = cylinder.record().faces.iter().position(|f| matches!(f.surface, Surface::Cylinder { .. })).unwrap();
+        let mut record = crate::surfaces::Parts::of(cylinder.record(), &[(wall, false)]).unwrap().canonical().unwrap().brep;
+        let face = &mut record.faces[0];
+        if let Surface::Cylinder { radius: r, .. } = &mut face.surface {
+            *r = radius;
+        }
+        face.nurbs = None;
+        face.tolerance = tolerance;
+        for edge in &mut record.edges {
+            edge.nurbs = None;
+            edge.tolerance = tolerance;
+        }
+        for vertex in &mut record.vertices {
+            vertex.tolerance = tolerance;
+        }
+        let sheet = Body::from_record(record).unwrap();
+        let other = crate::box_solid(Vec3::new(radius + offset, -0.1, 3.9), Vec3::new(radius + offset + 0.1, 0.1, 4.1)).unwrap();
+        let tol = 1e-5;
+        assert!(offset > tol && offset < tolerance);
+        let narrow = cad_geom::cylinder::trimmed_radius_band(sheet.record(), 0, [0.0; 3], [0.0, 0.0, 1.0], radius, tol).unwrap();
+        // Without the face reach, every partner is wrongly pruned.
+        for bounds in other.face_boxes().unwrap() {
+            let radial = cad_geom::cylinder::box_axis_distances([0.0; 3], [0.0, 0.0, 1.0], bounds.min.into(), bounds.max.into()).unwrap();
+            assert!(radial.lo > narrow.hi);
+        }
+        let faces: Vec<_> = (0..other.record().faces.len()).collect();
+        let exact = faces_closest(&sheet, &[0], &other, &faces).unwrap().unwrap();
+        assert!(exact.distance <= tol, "tolerant boundary witness: {exact:?}");
+        assert_eq!(sheet.touches_within(&other, tol).unwrap(), Some(true));
+        assert_eq!(sheet.touches_within(&other, tol).unwrap(), Some(exact.distance <= tol));
         assert_eq!(other.touches_within(&sheet, tol).unwrap(), Some(true));
     }
 

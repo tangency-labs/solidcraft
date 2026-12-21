@@ -930,10 +930,16 @@ pub fn face_bounding_box(k: &Kernel, brep: &Brep, face: FaceId, tight: bool) -> 
 /// Those of [`face_bounding_box`]; [`SolidError::NotFound`] for a dangling id.
 pub fn face_reach_box(k: &Kernel, brep: &Brep, face: FaceId) -> Result<Extent3d> {
     let mut x = face_bounding_box(k, brep, face, false)?;
-    x.expand_absolute(
-        crate::topology::face::tolerance(brep, face)?.max(crate::geom::tol::ZONE_TOL_3D),
-    );
+    x.expand_absolute(face_reach_tolerance(brep, face)?);
     Ok(x)
+}
+
+/// The margin used by [`face_reach_box`], shared with other conservative face bounds.
+///
+/// # Errors
+/// [`SolidError::NotFound`] for a dangling face id.
+pub fn face_reach_tolerance(brep: &Brep, face: FaceId) -> Result<f64> {
+    Ok(crate::topology::face::tolerance(brep, face)?.max(crate::geom::tol::ZONE_TOL_3D))
 }
 
 /// Interior face point (`SmApiFaceInternalPoint`). The face's line classifications run
