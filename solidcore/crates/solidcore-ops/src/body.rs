@@ -1610,8 +1610,7 @@ fn invalid_as_held(
         Some(SolidTest::PointersInvalid)
     } else if c.reports.reports().iter().any(|report| {
         !report.ok
-            && report.reporting_type
-                == solidcore::geom::assert_array::labels::B_SPLINE_SURFACE_TYPE
+            && report.reporting_type == solidcore::geom::assert_array::labels::B_SPLINE_SURFACE_TYPE
             && report.list_index == 0
             && report.test_index == 5
     }) {

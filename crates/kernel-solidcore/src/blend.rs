@@ -3606,10 +3606,7 @@ mod tests {
 
     #[test]
     fn variable_fillet_surface_refusal_names_the_fold() {
-        let error = crate::smlib_error(
-            "variable round",
-            solidcraft_smlib::Error::Solidcore("its surface doubles back".into()),
-        );
+        let error = crate::smlib_error("variable round", solidcraft_smlib::Error::Solidcore("its surface doubles back".into()));
         assert!(error.to_string().contains("surface doubles back"));
     }
 

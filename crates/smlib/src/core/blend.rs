@@ -756,7 +756,7 @@ mod tests {
     fn variable_fillet_surface_refusal_keeps_its_reason() {
         let error = crate::core::call::error(
             "smlib_fillet_variable_chain",
-            solidcore_ops::Error::NotSolidBecause(solidcore_ops::SolidTest::SurfaceDoublesBack),
+            solidcore_ops::Error::not_solid_because(solidcore_ops::SolidTest::SurfaceDoublesBack),
             None,
         );
         assert!(error.to_string().contains("surface doubles back"));

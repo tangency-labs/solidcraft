@@ -638,6 +638,12 @@ pub enum Error {
 }
 
 impl Error {
+    /// A failed solid validity check, retaining the kernel's reason.
+    #[must_use]
+    pub const fn not_solid_because(test: SolidTest) -> Self {
+        Self::NotSolidBecause(test)
+    }
+
     /// The test a body failed where this is [`Error::NotSolidBecause`], and `None` for every
     /// other error. A caller can then tell a body that is not a solid from one whose volume's
     /// sign the kernel could not prove ([`SolidTest::VolumeUndecided`]), which is undecided
