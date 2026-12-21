@@ -229,7 +229,10 @@ Import `craft:host/guidance@0.1.0` and call `point-at(panel, some(target))`.
 The panel must belong to the calling plugin and be open. Read-only entries,
 including workspace hooks, cannot request guidance. A target is a registered host command
 ID (for its ribbon button or menu item), `browser`, or `timeline-marker`.
-An unknown target returns an error without drawing a marker. The host draws its
+An unknown target returns `refused(reason)` without drawing a marker. Errors are a
+`guidance-error`: `refused` when the host turns a request down, and `unsupported`
+when the app offers no guidance, so a plugin that can do without the outline
+can carry on. The host draws its
 own theme accent outline when the control is visible; it never opens a menu or
 switches a ribbon tab to reveal the target.
 

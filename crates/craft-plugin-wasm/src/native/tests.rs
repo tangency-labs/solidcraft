@@ -3664,7 +3664,10 @@ fn guidance_import_refuses_read_entries_even_when_the_guest_ignores_the_error() 
     let mut state = state(App::default());
     state.effect = Effect::Read;
     state.panels = panel_manifest().runtime.unwrap().ui;
-    assert!(state.point_at("jobs".into(), Some("browser".into())).is_err());
+    assert!(matches!(
+        state.point_at("jobs".into(), Some("browser".into())),
+        Err(guidance_bindings::craft::host::guidance::GuidanceError::Refused(_))
+    ));
     assert!(matches!(state.failed, Some(HostError::PermissionDenied { .. })));
 }
 
@@ -3674,7 +3677,9 @@ fn panel_guidance_import_links_for_execution_and_standalone_describe() {
     let source = include_str!("../ui_fixture.wat");
     let import = "(import \"__PACKAGE__/ui@__VERSION__\" (instance $ui (type $ui-import)))";
     let guidance = r#"(type $guidance-type (instance
-        (type $reply (result (error string)))
+        (type $error-def (variant (case "unsupported" string) (case "refused" string)))
+        (export "guidance-error" (type $error (eq $error-def)))
+        (type $reply (result (error $error)))
         (type $target (option string))
         (type $point (func (param "panel" string) (param "target" $target) (result $reply)))
         (export "point-at" (func (type $point)))))

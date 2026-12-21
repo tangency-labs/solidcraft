@@ -50,17 +50,18 @@ mod host_bindings {
 mod guidance_bindings {
     wasmtime::component::bindgen!({ path: "../craft-plugin/wit-host", world: "guided-panel" });
 }
+use guidance_bindings::craft::host::guidance::GuidanceError;
 impl<H: PluginHost> guidance_bindings::craft::host::guidance::Host for State<H> {
-    fn point_at(&mut self, panel: String, target: Option<String>) -> std::result::Result<(), String> {
-        self.check().map_err(|error| format!("{error:?}"))?;
+    fn point_at(&mut self, panel: String, target: Option<String>) -> std::result::Result<(), GuidanceError> {
+        self.check().map_err(|error| GuidanceError::Refused(format!("{error:?}")))?;
         if self.effect == Effect::Read {
             let error = self.fail(HostError::PermissionDenied { permission: "guidance from read entry".into() });
-            return Err(format!("{error:?}"));
+            return Err(GuidanceError::Refused(format!("{error:?}")));
         }
         if self.panels.as_ref().and_then(|panels| panels.panel(&panel)).is_none() {
-            return Err("unknown panel or declarations are not loaded".into());
+            return Err(GuidanceError::Refused("unknown panel or declarations are not loaded".into()));
         }
-        self.host.ui_point_at(&panel, target.as_deref()).map_err(|error| error.to_string())
+        self.host.ui_point_at(&panel, target.as_deref()).map_err(|error| GuidanceError::Refused(error.to_string()))
     }
 }
 use host_bindings::craft::host::capabilities;
