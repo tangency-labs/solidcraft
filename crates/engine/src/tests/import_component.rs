@@ -2936,6 +2936,63 @@ fn step_export_of_chosen_bodies_keeps_their_components() {
     assert_eq!(one.matches("MANIFOLD_SOLID_BREP").count(), 1, "{one}");
 }
 
+/// #31156 (bherbruck on #33886): a STEP export of chosen bodies puts each one where the design
+/// shows it. The file is inserted into a new design and its bodies' boxes compared:
+/// - the issue's PartA at the origin and PartB at x = 40;
+/// - a component `Holder` of two 4 mm cubes (at x = 0 and x = 10, y = 50) placed twice, the
+///   second placement 30 along x: its body chosen there alone comes back at x = 30, once;
+/// - one cube chosen in each placement (the first at x = 0, the other at 10 + 30 = 40), so the
+///   two placements are written as two products, each with its own cube.
+#[test]
+fn step_export_of_chosen_bodies_puts_each_where_the_design_shows_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "PartA"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "PartB"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Holder"}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [0, 50, 0]}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [10, 50, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.copy", json!({"component": "Holder", "translate": [30, 0, 0]}));
+    // A shown body by where it is: the least corner of its box, in mm.
+    let named = |s: &Session, corner: [i64; 3]| {
+        let world = s.world_state().unwrap();
+        let found: Vec<String> = world
+            .bodies
+            .iter()
+            .filter(|b| key(solidcraft_kernel::measure(&b.body).unwrap().bbox)[..3] == corner.map(|c| c * 1000))
+            .map(|b| b.name.clone())
+            .collect();
+        assert_eq!(found.len(), 1, "{corner:?}: {found:?}");
+        found[0].clone()
+    };
+    let round_trip = |s: &mut Session, file: &str, corners: &[[i64; 3]]| {
+        let chosen: Vec<String> = corners.iter().map(|c| named(s, *c)).collect();
+        let path = dir.path().join(file);
+        run(s, "file.export", json!({"path": path.to_string_lossy(), "bodies": chosen}));
+        let mut back = Session::default();
+        run(&mut back, "file.insert_step", json!({"path": path.to_string_lossy()}));
+        (shown_boxes(&back), std::fs::read_to_string(&path).unwrap())
+    };
+    let mm = |b: [i64; 6]| b.map(|v| v * 1000);
+
+    let (boxes, _) = round_trip(&mut s, "parts.step", &[[0, 0, 0], [40, 0, 0]]);
+    assert_eq!(boxes, [mm([0, 0, 0, 20, 20, 10]), mm([40, 0, 0, 50, 10, 10])]);
+
+    let (boxes, file) = round_trip(&mut s, "second.step", &[[30, 50, 0]]);
+    assert_eq!(boxes, [mm([30, 50, 0, 34, 54, 4])]);
+    assert_eq!(file.matches("PRODUCT('','Holder'").count(), 1, "{file}");
+
+    let (boxes, file) = round_trip(&mut s, "each.step", &[[0, 50, 0], [40, 50, 0]]);
+    assert_eq!(boxes, [mm([0, 50, 0, 4, 54, 4]), mm([40, 50, 0, 44, 54, 4])]);
+    assert_eq!(file.matches("NEXT_ASSEMBLY_USAGE_OCCURRENCE(").count(), 2, "{file}");
+    assert_eq!(file.matches("MANIFOLD_SOLID_BREP").count(), 2, "{file}");
+}
+
 /// #31156 (CodeRabbit on #33886): a mesh chosen in a STEP export of chosen bodies is left out
 /// with a note by the name it has where it is placed, one for each placement chosen. A component
 /// `Holder` holds a mesh and is placed twice; with a box of another component chosen beside both
