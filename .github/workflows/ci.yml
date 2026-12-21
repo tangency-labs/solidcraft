@@ -39,9 +39,10 @@
 # Select checks, the format and repository checks and a quick compile. Adding the label (after
 # review) runs everything above, and every later push to the PR does too, except a push that only
 # merges main into a change that already passed (scripts/ci/main_merge.py): it carries that
-# result and runs the repository checks. Merge groups, the nightly run and Run workflow are not
-# pull requests and always run the full suite, except a merge group or batch of documentation only
-# (*.md and docs/, nothing a crate reads), which runs the repository checks only.
+# result and runs the repository checks. Merge groups and batches test what their diff reaches, as
+# a pull request does (scripts/ci/affected.py: the changed packages and their dependents, or the
+# whole workspace for a change that can reach every package), and a group that reaches no code runs
+# the repository checks only. The nightly run and Run workflow always run the full suite.
 # On a pull request the heavy jobs also wait for the cheap gate, Format and repository checks and
 # Native Linux Clippy (see `checks`), and are skipped when either fails: the fix's push runs them.
 # Everything else runs them side by side, as the merge queue and batches must not wait.
@@ -472,33 +473,29 @@ jobs:
               if [ "$gpu_paths" = false ] && group_has_render_label "$GROUP_BASE_SHA..$GROUP_HEAD_SHA"; then
                 gpu_paths=true
               fi
-              # A group of documentation only (every path a *.md file or under docs/, the plugin
-              # example crates aside, and nothing scripts/ci/affected.py maps to a package): the
-              # repository checks only, as such a pull request gets. The full suite proves nothing new
-              # for it, and main's push after it only warms the caches.
-              docs_only=false
+              # The native checks test what the group's diff reaches, as on a pull request
+              # (scripts/ci/affected.py): the packages it changes and every package that depends on
+              # them, or the whole workspace for anything that can reach every package (Cargo.toml,
+              # Cargo.lock, ci.yml, scripts/, .cargo/, the vendored kernel, a path no package owns).
+              # The diff is every pull request in the batch and in any unlanded batch below it, so a
+              # change in one crate and its users in another are tested together. A group that
+              # reaches no code (documentation, packaging, the other workflows, the bots' scripts)
+              # runs the repository checks only, plus the wasm job when it touches the plugin guide
+              # or its examples. Main's push after the batch only warms the caches, and the nightly
+              # runs the whole suite whatever the batches selected.
               if [ -s "$RUNNER_TEMP/ci-paths" ]; then
-                docs_only=true
-                while IFS= read -r -d '' path; do
-                  case "$path" in
-                    docs/book/plugin-examples/*) docs_only=false ;;
-                    *.md|docs/*) ;;
-                    *) docs_only=false ;;
-                  esac
-                done < "$RUNNER_TEMP/ci-paths"
-              fi
-              if [ "$docs_only" = true ]; then
                 select_packages "$RUNNER_TEMP/ci-paths"
-                if [ "$full" != true ] && [ -z "$packages" ]; then
-                  echo "Documentation only: repository checks only, no native jobs."
-                  native=false
-                  windows=false
-                  gpu_paths=false
-                  deps=false
-                  wasm=false
-                fi
+              fi
+              if [ "$full" != true ] && [ -z "$packages" ]; then
+                echo "No code changed: repository checks only, no native jobs."
+                native=false
+                windows=false
+                gpu_paths=false
+                deps=false
                 full=true
                 packages=
+              elif [ "$full" != true ]; then
+                echo "Native checks for the affected packages: $packages"
               fi
             else
               windows=true
@@ -574,7 +571,7 @@ jobs:
           # The reference tests replay recipes through solidcraft-cli: needed when it, or anything
           # it depends on, is selected.
           oracle=$native
-          if [ "$EVENT_NAME" = pull_request ] && [ "$full" != true ]; then
+          if { [ "$EVENT_NAME" = pull_request ] || [ "$EVENT_NAME" = merge_group ]; } && [ "$full" != true ]; then
             case " $packages " in *" solidcraft-cli "*) ;; *) oracle=false ;; esac
           fi
           # The pull request fast lane: Windows, the reference tests and the doc tests run on main
