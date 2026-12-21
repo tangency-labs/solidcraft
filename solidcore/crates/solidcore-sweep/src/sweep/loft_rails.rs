@@ -852,7 +852,8 @@ pub fn interpolate_rail_stations(
                 let ws: Vec<f64> = column.iter().map(|p| p[3]).collect();
                 let w = rail_hermite(us, &ws, local, t)
                     .ok_or_else(|| invalid("a rail station's weight"))?;
-                points.push(Point3::new(at[0], at[1], at[2]));
+                let [x, y, z] = at;
+                points.push(Point3::new(x, y, z));
                 weights.push(w);
             }
             let mut station = base.with(points);
@@ -867,7 +868,7 @@ fn rail_vector_hermite(us: &[f64], ys: &[[f64; 3]], i: usize, t: f64) -> Option<
     let secant = |a: usize| -> Option<[f64; 3]> {
         let (p, q) = (ys.get(a)?, ys.get(a + 1)?);
         let h = us.get(a + 1)? - us.get(a)?;
-        Some(std::array::from_fn(|c| (q[c] - p[c]) / h))
+        Some(zip3(*p, *q, |a, b| (b - a) / h))
     };
     let slope = |s: usize| -> Option<[f64; 3]> {
         if s == 0 {
@@ -890,8 +891,8 @@ fn rail_vector_hermite(us: &[f64], ys: &[[f64; 3]], i: usize, t: f64) -> Option<
         let (w1, w2) = (2.0 * hr + hl, hr + 2.0 * hl);
         // Harmonic speed times the weighted average of the two unit directions.
         let denominator = w1 / ll + w2 / lr;
-        Some(std::array::from_fn(|c| {
-            (w1 * dl[c] / ll + w2 * dr[c] / lr) / denominator
+        Some(zip3(dl, dr, |a, b| {
+            (w1 * a / ll + w2 * b / lr) / denominator
         }))
     };
     let (p, q) = (ys.get(i)?, ys.get(i + 1)?);
@@ -899,13 +900,20 @@ fn rail_vector_hermite(us: &[f64], ys: &[[f64; 3]], i: usize, t: f64) -> Option<
     let (m0, m1) = (slope(i)?, slope(i + 1)?);
     let d = secant(i)?;
     if m0 == d && m1 == d {
-        return Some(std::array::from_fn(|c| p[c] + (q[c] - p[c]) * t));
+        return Some(zip3(*p, *q, |a, b| a + (b - a) * t));
     }
     let u = 1.0 - t;
-    Some(std::array::from_fn(|c| {
-        (1.0 + 2.0 * t) * u * u * p[c] + t * u * u * h * m0[c] + t * t * (3.0 - 2.0 * t) * q[c]
-            - t * t * u * h * m1[c]
-    }))
+    let ends = zip3(*p, *q, |a, b| {
+        (1.0 + 2.0 * t) * u * u * a + t * t * (3.0 - 2.0 * t) * b
+    });
+    let slopes = zip3(m0, m1, |a, b| t * u * u * h * a - t * t * u * h * b);
+    Some(zip3(ends, slopes, |a, b| a + b))
+}
+
+/// `f` applied to the matching components of `a` and `b`.
+fn zip3(a: [f64; 3], b: [f64; 3], f: impl Fn(f64, f64) -> f64) -> [f64; 3] {
+    let ([a0, a1, a2], [b0, b1, b2]) = (a, b);
+    [f(a0, b0), f(a1, b1), f(a2, b2)]
 }
 
 /// The value `t` (0 to 1) of the way across span `i` of the monotone cubic Hermite through the
