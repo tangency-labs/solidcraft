@@ -1879,6 +1879,11 @@ pub const ELEMENTS: &[Element] = &[
             whole_number_field(ui, &mut 2_u32, 0..=6, "");
         });
     }),
+    element!("whole_number_field_with_step", "dialog:row:Gallery", Some("dialog:Gallery up"), |ui, _| {
+        row(ui, "Gallery", |ui| {
+            crate::fields::whole_number_field_with_step(ui, &mut 2_u32, 0..=6, "");
+        });
+    }),
     element!("hint_row", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, s| {
         hint_row(ui, "Gallery", &mut s.value, "Value");
     }),

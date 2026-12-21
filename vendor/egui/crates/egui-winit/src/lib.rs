@@ -323,6 +323,15 @@ impl State {
 
         self.egui_input.time = Some(self.start_time.elapsed().as_secs_f64());
 
+        #[cfg(target_os = "ios")]
+        {
+            // Keyboard appearance changes the usable area without resizing the Metal surface.
+            // UIKit supplies points before egui's optional UI zoom.
+            let mut insets = safe_area::get_safe_area_insets(window);
+            insets.0 /= self.egui_ctx.zoom_factor();
+            self.egui_input.safe_area_insets = Some(insets);
+        }
+
         // On Windows, a minimized window will have 0 width and height.
         // See: https://github.com/rust-windowing/winit/issues/208
         // This solves an issue where egui window positions would be changed when minimizing on Windows.
@@ -362,20 +371,6 @@ impl State {
         }
 
         use winit::event::WindowEvent;
-
-        #[cfg(target_os = "ios")]
-        match &event {
-            WindowEvent::Resized(_)
-            | WindowEvent::ScaleFactorChanged { .. }
-            | WindowEvent::Focused(true)
-            | WindowEvent::Occluded(false) => {
-                // Once winit v0.31 has been released this can be reworked to get the safe area from
-                // `Window::safe_area`, and updated from a new event which is being discussed in
-                // https://github.com/rust-windowing/winit/issues/3911.
-                self.egui_input_mut().safe_area_insets = Some(safe_area::get_safe_area_insets());
-            }
-            _ => {}
-        }
 
         match event {
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
@@ -576,6 +571,7 @@ impl State {
 
             // Things that may require repaint:
             WindowEvent::RedrawRequested
+            | WindowEvent::Pencil(_)
             | WindowEvent::CursorEntered { .. }
             | WindowEvent::Destroyed
             | WindowEvent::Occluded(_)
@@ -2737,6 +2733,7 @@ pub fn short_window_event_description(event: &winit::event::WindowEvent) -> &'st
         WindowEvent::PinchGesture { .. } => "WindowEvent::PinchGesture",
         WindowEvent::RedrawRequested => "WindowEvent::RedrawRequested",
         WindowEvent::DoubleTapGesture { .. } => "WindowEvent::DoubleTapGesture",
+        WindowEvent::Pencil(_) => "WindowEvent::Pencil",
         WindowEvent::RotationGesture { .. } => "WindowEvent::RotationGesture",
         WindowEvent::TouchpadPressure { .. } => "WindowEvent::TouchpadPressure",
         WindowEvent::AxisMotion { .. } => "WindowEvent::AxisMotion",

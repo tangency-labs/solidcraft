@@ -301,6 +301,12 @@ impl EpiIntegration {
         self.close
     }
 
+    /// Clear a previously accepted close request (e.g. when UIKit rejects scene destruction).
+    #[cfg(target_os = "ios")]
+    pub(crate) fn clear_close_request(&mut self) {
+        self.close = false;
+    }
+
     pub fn on_window_event(
         &mut self,
         window: &winit::window::Window,

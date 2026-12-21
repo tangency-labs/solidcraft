@@ -6,6 +6,165 @@ use egui::vec2;
 use solidcraft_theme::Tokens;
 use solidcraft_ui_kit as ui_kit;
 
+pub const TOUCH_CONTROLS: Page = Page {
+    id: "touch-controls",
+    title: "gallery.touch.title",
+    group: Group::Buttons,
+    items: &[
+        "touch::action_row",
+        "touch::action_row_at",
+        "touch::icon_button",
+        "touch::icon_button_at",
+        "touch::section",
+        "touch::section_header",
+        "touch::scroll_area",
+        "touch::bar",
+        "touch::target_size",
+        "touch::bar_height",
+        "touch::bar_button_at",
+        "touch::host_style",
+        "touch::card_frame",
+        "touch::bar_frame",
+        "touch::card",
+        "touch::ActionStyle",
+        "touch::action_button",
+        "touch::switch",
+        "touch::segmented",
+        "touch::stepper",
+        "touch::field",
+        "touch::icon_column",
+        "touch::corner_disc_at",
+        "touch::edge_tab_at",
+    ],
+    what: "gallery.touch.description",
+    usage: r#"
+let item = ui_kit::Item {
+    selection_applicable: Some(selection_matches),
+    ..ui_kit::Item::action("preview", preview_label, "eye")
+};
+ui_kit::touch::scroll_area().max_height(240.0).show(ui, |ui| {
+    ui_kit::touch::section(ui, id.with("section"), section_title, |ui| {
+        if ui_kit::touch::action_row(ui, id.with("preview"), &item).clicked() {
+            // The host handles the action.
+        }
+    });
+});
+ui_kit::touch::bar(ui, id.with("bar"), |ui| {
+    ui_kit::touch::icon_button(ui, id.with("disc"), &item);
+});
+// For an existing band, reserve at least target_size() in both directions:
+ui_kit::touch::action_row_at(ui, id.with("header"), &item, reserved_rect);
+ui_kit::touch::icon_button_at(ui, id.with("corner"), &item, reserved_icon_rect);
+"#,
+    dos: &["gallery.touch.do"],
+    donts: &["gallery.touch.dont"],
+    demo: |ui, d| {
+        use ui_kit::touch;
+        let _touch = touch::host_style(ui.ctx(), true);
+        let t = Tokens::get();
+        let text = solidcraft_ui_text::tr_by_id;
+        ui.set_max_width(ui.available_width().min(t.form_card_width * 1.35));
+        touch::bar(ui, egui::Id::unique("gallery_touch_bar"), |ui| {
+            for (id, label, icon) in [("undo", "ui.undo", "undo"), ("redo", "ui.redo", "redo")] {
+                let item = ui_kit::Item::action(id, text(label), icon);
+                if touch::icon_button(ui, egui::Id::unique(("gallery_touch_disc", id)), &item).clicked() {
+                    d.said(text(label));
+                }
+            }
+            let fit = ui_kit::Item::action("fit", text("ui.fit"), "fit");
+            let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(touch::target_size()), egui::Sense::hover());
+            if touch::icon_button_at(ui, egui::Id::unique("gallery_touch_fit"), &fit, rect).clicked() {
+                d.said(text("ui.fit"));
+            }
+        });
+        ui.add_space(t.space_8);
+        let title = ui_kit::Item::action("document", "Bracket.sc", "document_browser");
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), touch::target_size()), egui::Sense::hover());
+        if touch::action_row_at(ui, egui::Id::unique("gallery_touch_document"), &title, rect).clicked() {
+            d.said("Bracket.sc");
+        }
+        ui.add_space(t.space_8);
+        let flat = ui_kit::Item { lazy_children: true, selected: true, ..title.clone() };
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), touch::target_size()), egui::Sense::hover());
+        if touch::bar_button_at(ui, egui::Id::unique("gallery_touch_bar_button"), &flat, rect, Some("Bracket.sc")).clicked() {
+            d.said("Bracket.sc");
+        }
+        ui.add_space(t.space_8);
+        touch::scroll_area().max_height(t.space_24 * 10.0).show(ui, |ui| {
+            touch::section(ui, egui::Id::unique("gallery_touch_section"), "", |ui| {
+                let heading = ui_kit::Item::action("section", text("gallery.touch.section"), "");
+                if touch::section_header(ui, egui::Id::unique("gallery_touch_heading"), &heading, &heading.label, "4 ›").clicked() {
+                    d.said(text("gallery.touch.section"));
+                }
+                let create = ui_kit::Item { selection_applicable: Some(true), ..ui_kit::Item::action("create", text("New Sketch"), "sketch") };
+                if touch::action_row(ui, egui::Id::unique("gallery_touch_create"), &create).clicked() {
+                    d.said(text("New Sketch"));
+                }
+                let preview =
+                    ui_kit::Item { selected: d.checked, checked: Some(d.checked), ..ui_kit::Item::action("preview", text("Preview"), "eye") };
+                if touch::action_row(ui, egui::Id::unique("gallery_touch_preview"), &preview).clicked() {
+                    d.checked = !d.checked;
+                    d.said(text("Preview"));
+                }
+                let unavailable = ui_kit::Item {
+                    enabled: false,
+                    selection_applicable: Some(false),
+                    tip: Some(text("gallery.touch.no_selection").into()),
+                    ..ui_kit::Item::action("extrude", text("ui.extrude"), "extrude")
+                };
+                touch::action_row(ui, egui::Id::unique("gallery_touch_disabled"), &unavailable);
+                let long = ui_kit::Item::action("move", text("gallery.touch.long_label"), "move");
+                if touch::action_row(ui, egui::Id::unique("gallery_touch_long"), &long).clicked() {
+                    d.said(text("gallery.touch.long_label"));
+                }
+            });
+        });
+        ui.add_space(t.space_16);
+        ui.horizontal_wrapped(|ui| {
+            for (label, style) in
+                [("Done", touch::ActionStyle::Primary), ("Cancel", touch::ActionStyle::Secondary), ("Clear", touch::ActionStyle::Text)]
+            {
+                if touch::action_button(ui, egui::Id::unique(("gallery_touch_action", label)), &ui_kit::Item::action(label, label, ""), style)
+                    .clicked()
+                {
+                    d.said(label);
+                }
+            }
+        });
+        touch::switch(ui, egui::Id::unique("gallery_touch_switch"), text("ui.touch.labels"), &mut d.second);
+        touch::segmented(ui, egui::Id::unique("gallery_touch_segments"), &mut d.segment, &[text("ui.touch.labels"), text("ui.touch.icons_only")]);
+        touch::field(ui, egui::Id::unique("gallery_touch_search"), &mut d.search, text("ui.touch.search"), true);
+        touch::field(ui, egui::Id::unique("gallery_touch_text"), &mut d.text, text("Name"), false);
+        touch::stepper(ui, egui::Id::unique("gallery_touch_stepper"), &mut d.count, text("Count"), |text, step| {
+            let value = text.parse::<i64>().ok()?.checked_add(step)?;
+            (0..=10).contains(&value).then(|| value.to_string())
+        });
+        touch::card(ui, egui::Id::unique("gallery_touch_card"), |ui| {
+            let row = ui_kit::Item { selected: true, ..ui_kit::Item::action("open", "Bracket.sc", "document_browser") };
+            touch::action_row(ui, egui::Id::unique("gallery_touch_card_row"), &row);
+            touch::section(ui, egui::Id::unique("gallery_touch_nested"), text("gallery.touch.section"), |ui| {
+                touch::action_row(ui, egui::Id::unique("gallery_touch_nested_row"), &ui_kit::Item::action("fillet", text("Fillet"), "fillet"));
+            });
+        });
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(vec2(touch::bar_height(), touch::target_size() * 3.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.set_width(touch::bar_height());
+                touch::icon_column(ui, egui::Id::unique("gallery_touch_icons"), |ui| {
+                    for (id, icon) in [("Fillet", "fillet"), ("Chamfer", "chamfer")] {
+                        let row = ui_kit::Item { selection_applicable: Some(true), ..ui_kit::Item::action(id, text(id), icon) };
+                        touch::icon_button(ui, egui::Id::unique(("gallery_touch_column", id)), &row);
+                    }
+                });
+            });
+            let tab = ui_kit::Item { selection_applicable: Some(true), ..ui_kit::Item::action("model", text("Model"), "document_browser") };
+            let (edge, _) = ui.allocate_exact_size(vec2(touch::bar_height(), touch::bar_height() * 2.0), egui::Sense::hover());
+            touch::edge_tab_at(ui, egui::Id::unique("gallery_touch_edge"), &tab, edge, false);
+            let (disc, _) = ui.allocate_exact_size(egui::Vec2::splat(touch::bar_height()), egui::Sense::hover());
+            touch::corner_disc_at(ui, egui::Id::unique("gallery_touch_corner"), &tab, disc);
+        });
+    },
+};
+
 pub const BUTTON: Page = Page {
     id: "button",
     title: "Button",
