@@ -125,7 +125,8 @@ const TURN: f64 = 1e-6;
 /// their point with another are classified. A point the classifier or the limit refuses keeps
 /// the evaluator's normals.
 fn turning(s: &EvalSurface, f: &FacePlan, reach: f64) -> Vec<u32> {
-    let key = |p: &Vec3| [p.x, p.y, p.z].map(f64::to_bits);
+    let bits = |x: f64| if x == 0.0 { 0 } else { x.to_bits() };
+    let key = |p: &Vec3| [p.x, p.y, p.z].map(bits);
     let mut shared = BTreeMap::<[u64; 3], Vec<u32>>::new();
     for (k, p) in (0u32..).zip(&f.fixed) {
         shared.entry(key(p)).or_default().push(k);
@@ -389,4 +390,51 @@ pub(crate) fn apply(
         }
     }
     Ok((kept_p, kept_n, triangles))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn turning_unifies_negative_and_positive_zero_pole_coordinates() {
+        // Exact quarter-cone with apex at the origin (collapsed along u at v = 0).
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let ctrl = vec![
+            // v = 0 (collapsed apex row, homogeneous [x*w, y*w, z*w, w])
+            [0.0, 0.0, 0.0, 1.0],
+            [0.0, 0.0, 0.0, w],
+            [0.0, 0.0, 0.0, 1.0],
+            // v = 1 (unit quarter-circle at z = 1)
+            [1.0, 0.0, 1.0, 1.0],
+            [w, w, w, w],
+            [0.0, 1.0, 1.0, 1.0],
+        ];
+        let s = EvalSurface::nurbs(
+            [2, 1],
+            [vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]],
+            [3, 2],
+            ctrl,
+        );
+        let plan = FacePlan {
+            face: 0,
+            surface: Some(0),
+            uv: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [0.5, 1.0], [1.0, 1.0]],
+            // Same apex point with +0.0 vs -0.0 on the two seam ends.
+            fixed: vec![
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(-0.0, -0.0, -0.0),
+                Vec3::new(1.0, 0.0, 1.0),
+                Vec3::new(w, w, 1.0),
+                Vec3::new(0.0, 1.0, 1.0),
+            ],
+            normals: vec![],
+            flip: false,
+            triangles: vec![[0, 2, 3], [1, 3, 4]],
+            poles: vec![],
+        };
+        let mut nodes = turning(&s, &plan, 1e-6);
+        nodes.sort_unstable();
+        assert_eq!(nodes, vec![0, 1]);
+    }
 }

@@ -157,10 +157,11 @@ impl Brep {
         // copy each of the edge or vertex they share (SMLib's export splits them so): the same
         // curve over the same interval between vertices at the same points, a vertex at the same
         // point. Copies are one edge or vertex here; their owners are listed together.
+        let bits = |x: f64| if x == 0.0 { 0 } else { x.to_bits() };
         let point = |v: u32| {
             self.vertices
                 .get(v as usize)
-                .map(|x| x.point.map(f64::to_bits))
+                .map(|x| x.point.map(bits))
                 .ok_or(Invalid("vertex reference"))
         };
         let mut at_point = std::collections::BTreeMap::<[u64; 3], Vec<usize>>::new();
@@ -179,7 +180,7 @@ impl Brep {
             let edge = self.edges.get(e).ok_or(Invalid("edge reference"))?;
             let key = (
                 [point(edge.vertices[0])?, point(edge.vertices[1])?],
-                edge.interval.map(f64::to_bits),
+                edge.interval.map(bits),
             );
             let same = edge_copies.entry(key).or_default();
             match same
@@ -621,4 +622,108 @@ pub fn compound(records: &[&Brep]) -> Result<Part> {
         all.vertices.extend(r.vertices.iter().cloned());
     }
     all.part(&all.material_regions())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::brep::{Curve, Vertex};
+
+    #[test]
+    fn region_contacts_unifies_negative_and_positive_zero_vertices_and_intervals() {
+        // Two material regions touching along a copied edge and a copied vertex whose coordinates
+        // and interval bounds differ only by -0.0 vs +0.0.
+        let brep = Brep {
+            version: crate::brep::VERSION,
+            tolerance: 1e-7,
+            regions: vec![
+                Region {
+                    shells: vec![],
+                    void: false,
+                },
+                Region {
+                    shells: vec![0],
+                    void: false,
+                },
+                Region {
+                    shells: vec![1],
+                    void: false,
+                },
+                Region {
+                    shells: vec![2],
+                    void: false,
+                },
+            ],
+            shells: vec![
+                Shell::Wire { edges: vec![0] },
+                Shell::Wire { edges: vec![1] },
+                Shell::Vertex { vertex: 4 },
+            ],
+            faces: vec![],
+            edges: vec![
+                Edge {
+                    nurbs: None,
+                    curve: Curve::Line {
+                        start: [0.0, 0.0, 0.0],
+                        end: [1.0, 0.0, 0.0],
+                    },
+                    interval: [0.0, 1.0],
+                    vertices: [0, 1],
+                    tolerance: 1e-7,
+                    uses: vec![],
+                },
+                Edge {
+                    nurbs: None,
+                    curve: Curve::Line {
+                        start: [0.0, 0.0, 0.0],
+                        end: [1.0, 0.0, 0.0],
+                    },
+                    interval: [-0.0, 1.0],
+                    vertices: [2, 3],
+                    tolerance: 1e-7,
+                    uses: vec![],
+                },
+            ],
+            vertices: vec![
+                Vertex {
+                    point: [0.0, 0.0, 0.0],
+                    tolerance: 1e-7,
+                },
+                Vertex {
+                    point: [1.0, 0.0, 0.0],
+                    tolerance: 1e-7,
+                },
+                Vertex {
+                    point: [-0.0, -0.0, -0.0],
+                    tolerance: 1e-7,
+                },
+                Vertex {
+                    point: [1.0, -0.0, 0.0],
+                    tolerance: 1e-7,
+                },
+                Vertex {
+                    point: [-0.0, 0.0, -0.0],
+                    tolerance: 1e-7,
+                },
+            ],
+        };
+        let contacts = brep.region_contacts().unwrap();
+        assert_eq!(
+            contacts,
+            vec![
+                RegionContact {
+                    regions: [0, 1],
+                    contact: Contact::Edge,
+                },
+                RegionContact {
+                    regions: [0, 2],
+                    contact: Contact::Vertex,
+                },
+                RegionContact {
+                    regions: [1, 2],
+                    contact: Contact::Vertex,
+                },
+            ]
+        );
+    }
 }

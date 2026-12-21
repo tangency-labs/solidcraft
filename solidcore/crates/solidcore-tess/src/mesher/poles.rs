@@ -46,7 +46,11 @@ impl Face {
         Face {
             eval,
             kernel,
-            tolerance: if tolerance.is_finite() { tolerance.max(0.0) } else { 0.0 },
+            tolerance: if tolerance.is_finite() {
+                tolerance.max(0.0)
+            } else {
+                0.0
+            },
             collapsed: Mutex::new(BitsMap::default()),
             refused: Mutex::new(None),
             #[cfg(test)]
@@ -75,9 +79,14 @@ impl Face {
         match self.classified(q, d, reach) {
             Ok(answer) => answer,
             Err(why) => {
-                let mut slot = self.refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut slot = self
+                    .refused
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if slot.is_none() {
-                    *slot = Some(format!("the surface's poles cannot be told at {q:?}: {why}"));
+                    *slot = Some(format!(
+                        "the surface's poles cannot be told at {q:?}: {why}"
+                    ));
                 }
                 false
             }
@@ -86,7 +95,10 @@ impl Face {
 
     /// Why the kernel could not classify a point of this face, if it could not.
     pub(crate) fn refusal(&self) -> Option<String> {
-        self.refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+        self.refused
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// `q` (wrapped into the surface's period) on the surface's parameter range: moved onto it
@@ -111,31 +123,45 @@ impl Face {
         if off <= self.tolerance {
             Ok(on)
         } else {
-            Err(format!("the node lies about {off:.3e} mm off the surface's parameter range, beyond the face's tolerance of {:.3e} mm", self.tolerance))
+            Err(format!(
+                "the node lies about {off:.3e} mm off the surface's parameter range, beyond the face's tolerance of {:.3e} mm",
+                self.tolerance
+            ))
         }
     }
 
     /// The kernel's answer, asked once per iso-line.
     fn classified(&self, q: [f64; 2], d: usize, reach: f64) -> Result<bool, String> {
         if !(q[0].is_finite() && q[1].is_finite()) || d > 1 {
-            return solidcore::eval::uv::degenerate_within(&self.kernel, q, d, reach).map_err(crate::eval_message);
+            return solidcore::eval::uv::degenerate_within(&self.kernel, q, d, reach)
+                .map_err(crate::eval_message);
         }
         let q = self.on_range(q)?;
-        self.asked_on_range(q, d, reach).map_err(crate::eval_message)
+        self.asked_on_range(q, d, reach)
+            .map_err(crate::eval_message)
     }
 
     /// [`Self::classified`] at a point on the range.
-    fn asked_on_range(&self, q: [f64; 2], d: usize, reach: f64) -> Result<bool, solidcore::eval::EvalError> {
+    fn asked_on_range(
+        &self,
+        q: [f64; 2],
+        d: usize,
+        reach: f64,
+    ) -> Result<bool, solidcore::eval::EvalError> {
         let ask = || {
             #[cfg(test)]
-            self.asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.asked
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             solidcore::eval::uv::degenerate_within(&self.kernel, q, d, reach)
         };
         if matches!(self.eval, EvalSurface::Plane { .. }) {
             return ask();
         }
-        let Some(&other) = q.get(1 - d) else { return ask() };
-        let key = (d, other.to_bits(), reach.to_bits());
+        let Some(&other) = q.get(1 - d) else {
+            return ask();
+        };
+        let bits = |x: f64| if x == 0.0 { 0 } else { x.to_bits() };
+        let key = (d, bits(other), bits(reach));
         if let Some(&known) = self.lock().get(&key) {
             return Ok(known);
         }
@@ -146,7 +172,9 @@ impl Face {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, BitsMap<(usize, u64, u64), bool>> {
         // The map holds only finished answers, so one left by a panicking thread is sound.
-        self.collapsed.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.collapsed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Calls of the kernel's classifier made so far.
@@ -157,8 +185,13 @@ impl Face {
 
     /// The evaluator's point and derivatives, counted.
     #[cfg(test)]
-    pub(crate) fn derivs(&self, u: f64, v: f64) -> Option<(solidcore::Vec3, solidcore::Vec3, solidcore::Vec3)> {
-        self.evaluated.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    pub(crate) fn derivs(
+        &self,
+        u: f64,
+        v: f64,
+    ) -> Option<(solidcore::Vec3, solidcore::Vec3, solidcore::Vec3)> {
+        self.evaluated
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.eval.derivs(u, v).map(crate::vec::k3)
     }
 
@@ -179,7 +212,9 @@ impl Face {
     /// Divisions made so far along u and v.
     #[cfg(test)]
     pub(crate) fn divided(&self) -> [usize; 2] {
-        self.divided.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
+        self.divided
+            .each_ref()
+            .map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
     }
 }
 
@@ -195,9 +230,25 @@ impl std::ops::Deref for Face {
 pub(crate) fn kernel_form(s: &EvalSurface) -> solidcore::eval::EvalSurface {
     use solidcore::eval::{EvalCurve, EvalSurface as K};
     match s {
-        EvalSurface::Plane { origin, du, dv } => K::Plane { origin: (*origin).into(), du: (*du).into(), dv: (*dv).into() },
-        EvalSurface::Nurbs { degree, knots, count, ctrl, closed } => K::nurbs_closed(*degree, knots.clone(), *count, ctrl.clone(), *closed),
-        EvalSurface::Revolved { profile, origin, axis, transform, swap } => K::Revolved {
+        EvalSurface::Plane { origin, du, dv } => K::Plane {
+            origin: (*origin).into(),
+            du: (*du).into(),
+            dv: (*dv).into(),
+        },
+        EvalSurface::Nurbs {
+            degree,
+            knots,
+            count,
+            ctrl,
+            closed,
+        } => K::nurbs_closed(*degree, knots.clone(), *count, ctrl.clone(), *closed),
+        EvalSurface::Revolved {
+            profile,
+            origin,
+            axis,
+            transform,
+            swap,
+        } => K::Revolved {
             profile: EvalCurve::new(profile.degree, profile.knots.clone(), profile.ctrl.clone()),
             origin: (*origin).into(),
             axis: (*axis).into(),
@@ -218,7 +269,11 @@ mod tests {
     fn the_pole_classifier_is_asked_once_per_iso_line() {
         for name in ["smlib_coil_lower_half", "sphere_r4"] {
             for face in &crate::fixtures::fixture(name).faces {
-                let Ok((s, _)) = super::super::surface::eval_surface(face.parameters(), face.domain) else { panic!("{name}: evaluates") };
+                let Ok((s, _)) =
+                    super::super::surface::eval_surface(face.parameters(), face.domain)
+                else {
+                    panic!("{name}: evaluates")
+                };
                 if matches!(s, EvalSurface::Plane { .. }) {
                     continue;
                 }
@@ -231,7 +286,11 @@ mod tests {
                         for j in 0..9 {
                             let q = [at(u0, u1, i), at(v0, v1, j)];
                             for d in 0..2 {
-                                let Ok(want) = solidcore::eval::uv::degenerate_within(f.kernel(), q, d, reach) else { panic!("{name}: classifies {q:?}") };
+                                let Ok(want) =
+                                    solidcore::eval::uv::degenerate_within(f.kernel(), q, d, reach)
+                                else {
+                                    panic!("{name}: classifies {q:?}")
+                                };
                                 assert_eq!(f.pole(q, d, reach), want, "{name} {q:?}");
                             }
                         }
@@ -249,10 +308,14 @@ mod tests {
     #[test]
     fn a_node_past_the_range_is_clamped_within_the_tolerance_and_refused_beyond() {
         let face = &crate::fixtures::fixture("smlib_coil_lower_half").faces[0];
-        let Ok((s, _)) = super::super::surface::eval_surface(face.parameters(), face.domain) else { panic!("evaluates") };
+        let Ok((s, _)) = super::super::surface::eval_surface(face.parameters(), face.domain) else {
+            panic!("evaluates")
+        };
         let probe = Face::new(s.clone(), 0.0);
         // A direction the surface does not close along, so the node stays past its range.
-        let (Some(lo), Some(hi)) = (probe.kernel().interval(0), probe.kernel().interval(1)) else { panic!("a spline's ranges") };
+        let (Some(lo), Some(hi)) = (probe.kernel().interval(0), probe.kernel().interval(1)) else {
+            panic!("a spline's ranges")
+        };
         let ranges = [lo, hi];
         let Some(k) = (0..2).find(|&k| {
             let mut q = [0.5 * (lo.0 + lo.1), 0.5 * (hi.0 + hi.1)];
@@ -274,7 +337,9 @@ mod tests {
         // With no tolerance: refused, with the distance named.
         let beyond = Face::new(s, 0.0);
         assert!(!beyond.pole(off, 0, 0.0));
-        let Some(why) = beyond.refusal() else { panic!("refused") };
+        let Some(why) = beyond.refusal() else {
+            panic!("refused")
+        };
         assert!(why.contains("off the surface's parameter range"), "{why}");
     }
 }

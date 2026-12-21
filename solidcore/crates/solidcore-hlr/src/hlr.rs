@@ -1400,9 +1400,10 @@ fn lines_of_within(
     }
     // Silhouettes depend on the body and the direction of sight in its own frame, not on where
     // it stands: placements that share both (repeated parts turned alike) share one tracing.
+    let bits = |x: f64| if x == 0.0 { 0 } else { x.to_bits() };
     let key = |p: &Placement| {
         let dl = p.local_dir(view.d);
-        (p.body, dl.x.to_bits(), dl.y.to_bits(), dl.z.to_bits())
+        (p.body, bits(dl.x), bits(dl.y), bits(dl.z))
     };
     // Per tracing, how many placements share it and the faces whose silhouettes are needed: all
     // of them (`None`) when one of its placements' lines are wanted, else those whose screen box
