@@ -4963,6 +4963,26 @@ fn cancelling_a_new_section_leaves_no_cut_for_the_first_drawing() {
     assert!(s.drawing_scenes.section_prepared.recent.is_empty());
 }
 
+/// Cancel after measurement and staging, immediately before Session decides whether the edit sticks.
+#[test]
+fn a_late_cancel_preserves_the_previous_section_cache() {
+    let (mut s, _, [front, _]) = front_and_top();
+    let previous = add_full_section(&mut s, front, 30.0);
+    let before = s.drawing("test").unwrap().clone();
+    let kept = |s: &Session| s.drawing_scenes.section_prepared.recent.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+    assert_eq!(kept(&s), vec![previous]);
+    let line = json!({"kind": "full", "points": [[10, -10], [10, 30]], "arrows": "right"});
+    let request = json!({"parent": ids::encode(front), "line": line, "place": {"at": [260.0, 100.0]}});
+    let progress = Arc::new(solidcraft_doc::progress::Progress::default());
+    CANCEL_STAGED_SECTION.set(true);
+    let result = solidcraft_doc::progress::watch(progress, || s.execute("drawing.view.section", &request));
+    assert!(!CANCEL_STAGED_SECTION.replace(false));
+    assert!(matches!(result, Err(crate::EngineError::Cancelled(_))));
+    assert_eq!(s.drawing("test").unwrap(), &before);
+    assert!(s.drawing_scenes.staged_section.is_none());
+    assert_eq!(kept(&s), vec![previous]);
+}
+
 /// What a sheet keeps, all its stores together, stays within the bytes it may keep: it lets go of
 /// the section drawn longest ago first and of the design's own store last, of each kind in turn
 /// (the scenes `hlr` drew last), and a sheet read again after it let go of everything is the same.

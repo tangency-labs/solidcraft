@@ -3044,7 +3044,7 @@ fn section(s: &mut Session, p: &Value) -> Result<Value> {
     let placed = crate::drawing_view::placed(&resolved, Ok(bounds), centre, SECTION)?;
     let reply = created_at(s, SECTION, id, false, placed)?;
     if let (Some(cut), Some(section)) = (&resolved.cut, section) {
-        crate::drawing_scene::keep_new_section(s, staged.id, id, cut, section);
+        crate::drawing_scene::stage_new_section(s, staged.id, id, cut, section);
     }
     Ok(reply)
 }

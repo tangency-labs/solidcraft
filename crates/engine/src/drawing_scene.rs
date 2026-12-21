@@ -3710,6 +3710,8 @@ pub struct Cache {
     prepared: Option<Box<PreparedBodies>>,
     /// Recently drawn sections' prepared cut bodies and scale-independent HLR drawings.
     section_prepared: SectionCaches,
+    /// Held only between building a new section and accepting or rolling back its command.
+    pub(crate) staged_section: Option<Box<StagedSection>>,
     last: Option<Assembled>,
     /// The world state a deferred drawing may draw from: its last [`update`].
     updated: Option<Arc<ModelState>>,
@@ -5434,15 +5436,36 @@ impl Cache {
     }
 }
 
-/// Lend the new view's cut to its first draw. The ordinary section cache checks the line, source
-/// state and visible bodies again. No paper lines or view status have been computed yet.
-pub(crate) fn keep_new_section(s: &mut Session, drawing: u64, id: u64, cut: &Cut, measured: MeasuredSection) {
+pub(crate) struct StagedSection {
+    drawing: u64,
+    id: u64,
+    cut: Cut,
+    measured: MeasuredSection,
+}
+
+#[cfg(test)]
+thread_local! {
+    static CANCEL_STAGED_SECTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The outer command can still reject the edit. Leave the live cache and its eviction order alone.
+pub(crate) fn stage_new_section(s: &mut Session, drawing: u64, id: u64, cut: &Cut, measured: MeasuredSection) {
+    s.drawing_scenes.staged_section = Some(Box::new(StagedSection { drawing, id, cut: cut.clone(), measured }));
+    #[cfg(test)]
+    if CANCEL_STAGED_SECTION.replace(false) {
+        solidcraft_doc::progress::current().unwrap().cancel();
+    }
+}
+
+/// Lend only a committed cut to its first draw. A nested command can still be rolled back by its caller.
+pub(crate) fn finish_new_section(s: &mut Session, staged: StagedSection) {
     let cache = &mut s.drawing_scenes;
-    if s.open_drawing != Some(drawing) || cache.drawing.is_some_and(|current| current != drawing) || solidcraft_kernel::watch::cancelled() {
+    let StagedSection { drawing, id, cut, measured } = staged;
+    if s.open_drawing != Some(drawing) || cache.drawing.is_some_and(|current| current != drawing) {
         return;
     }
     cache.select_drawing(drawing);
-    let mut section = cache.section_prepared.take(id, cut);
+    let mut section = cache.section_prepared.take(id, &cut);
     section.measured = Some(measured);
     cache.section_prepared.keep(id, section);
     cache.keep_within(SHEET_KEPT_BYTES);
