@@ -2221,6 +2221,18 @@ impl OffsetSurface {
         } else {
             None
         };
+        // main's gate keeps main's use of the limit: a Simple evaluation to first order without
+        // the mixed derivative, and a plain one whose offset tangents there are long enough and
+        // keep the limit normal's side; otherwise the paths below, as on main
+        let pole = pole.filter(|pole| {
+            !pole.main_gate || {
+                if do_eval_simple {
+                    hod <= 1 && !cond_uv
+                } else {
+                    main_gate_plain_ok(pole, [bu, bv], [hu, hv], offset_distance, tol)
+                }
+            }
+        });
         if simple_pole {
             if let Some(pole) = &pole {
                 put(out, 0, b + offset_distance * pole.n)?;
@@ -2264,6 +2276,15 @@ impl OffsetSurface {
         // exact one, `d n'`, where it is no shorter than the step-off's threshold (#28777
         // review), else upstream's nonzero length along the exact limit direction
         let along = match &pole {
+            // main's gate: main's direction `s B_uv` at that length
+            Some(pole)
+                if !do_eval_simple
+                    && pole.main_gate
+                    && (if pole.u_degen { hu >= 1 } else { hv >= 1 }) =>
+            {
+                Some((pole.s * at(&pole.m3, 1, 1)?).unitize()? * (tol * 1.1))
+            }
+            Some(pole) if pole.main_gate => None,
             Some(pole)
                 if !do_eval_simple
                     && (offset_distance * pole.collapsed_dn).length() >= tol
@@ -4479,6 +4500,9 @@ struct PoleLimit {
     collapsed_dn: Vec3,
     /// The base's derivatives there, to third order (upper half).
     m3: Vec<Vec<Vec3>>,
+    /// Whether main's gate took the limit ([`order_one_pole_limit`]: a boundary the net does
+    /// not prove one point), so the evaluation uses it only as main did.
+    main_gate: bool,
 }
 
 impl PoleLimit {
@@ -4716,9 +4740,26 @@ fn order_one_pole_limit(
     let Some((side, s, inward_span, gap)) = boundary else {
         return Ok(None);
     };
-    if net_collapses(k, surface, eval_domain, side)? != Some(true) {
-        return Ok(None);
-    }
+    // Where the net does not prove the boundary one point (a boundary collapsed only to its
+    // spline's fit, `|S_v| ~ 1e-10` against `|S_u| ~ 1` at the pinched end of a chamfer, or a
+    // base read from no net), main's gate still decides, whole: the base's record has that side
+    // collapsed, the second derivative along it vanishes, the point's own normal is negligible
+    // beside the limit's and the limit normal is constant along the boundary (T-7758 builds
+    // on it). Only a boundary the net proves one point takes the wider limit below.
+    let main_gate = if net_collapses(k, surface, eval_domain, side)? == Some(true) {
+        false
+    } else {
+        let bit = match side {
+            PoleSide::U0 => SS_UMIN,
+            PoleSide::U1 => SS_UMAX,
+            PoleSide::V0 => SS_VMIN,
+            PoleSide::V1 => SS_VMAX,
+        };
+        if ignored(base_singularities(k, surface))?.is_none_or(|sing| sing & bit == 0) {
+            return Ok(None);
+        }
+        true
+    };
     let Some(m3) = ignored(surface.evaluate_simple(
         k,
         uv,
@@ -4740,11 +4781,56 @@ fn order_one_pole_limit(
     // tolerance, upstream's two conditions. A boundary that is merely very short passes the
     // collapse test, yet its normal is that of its actual tangents, and the limit may point the
     // other way. Where `N0` is zero the limit is the only normal, however short `N1`
+    let second_zero = !main_gate
+        || (if u_degen {
+            at(&m3, 2, 0)?
+        } else {
+            at(&m3, 0, 2)?
+        })
+        .length()
+            < tol;
+    let collapsed_span = if u_degen {
+        eval_domain.x_length()
+    } else {
+        eval_domain.y_length()
+    };
     let Some(pole) = PoleLimit::of(m3, [bu, bv], u_degen, s)?.filter(|pole| {
-        n0_len == 0.0
-            || (pole.n1_len >= tol && n0_len <= 10.0 * EFF_ZERO * pole.n1_len * inward_span)
+        let negligible =
+            pole.n1_len >= tol && n0_len <= 10.0 * EFF_ZERO * pole.n1_len * inward_span;
+        if main_gate {
+            second_zero
+                && negligible
+                && pole.collapsed_dn.length() * collapsed_span <= 10.0 * EFF_ZERO
+        } else {
+            n0_len == 0.0 || negligible
+        }
     }) else {
         return Ok(None);
+    };
+    // (#28776) under main's gate, a base whose net proves its normal there nonzero and opposed
+    // to the limit is regular at the point (a short boundary that does not collapse): it keeps
+    // its own normal, which the limit would flip
+    let pole = if main_gate {
+        let about = at(&pole.m3, 0, 0)?;
+        let proved = proved_base_normal(
+            k,
+            surface,
+            uv,
+            [base_u_side, base_v_side],
+            about,
+            offset_distance,
+            tol,
+            1,
+        )?;
+        if proved.is_some_and(|(c, _)| c.dot(pole.n) <= 0.0) {
+            return Ok(None);
+        }
+        PoleLimit {
+            main_gate: true,
+            ..pole
+        }
+    } else {
+        pole
     };
     // (#13610) beside the boundary, `gap` off it, the limit's normal is off by about its
     // derivative across the boundary times `gap`: next to a steep pole that moves the offset
@@ -4758,6 +4844,36 @@ fn order_one_pole_limit(
         }
     }
     Ok(Some(pole))
+}
+
+/// Main's test of a plain evaluation at a pole its gate passed ([`PoleLimit::main_gate`]): the
+/// offset's tangent across the boundary, `regular + d n_across`, is no shorter than `tol` (where
+/// a derivative is asked for), and
+/// where the derivative along the boundary is asked for, `B_uv` is not zero and its inward
+/// direction with that tangent keeps the limit normal's side; otherwise main stepped off.
+fn main_gate_plain_ok(
+    pole: &PoleLimit,
+    [bu, bv]: [Vec3; 2],
+    [hu, hv]: [usize; 2],
+    d: f64,
+    tol: f64,
+) -> bool {
+    let Ok(buv) = at(&pole.m3, 1, 1) else {
+        return false;
+    };
+    let regular = if pole.u_degen { bv } else { bu };
+    let Ok(dn) = pole.regular_dn(regular) else {
+        return false;
+    };
+    let across = regular + d * dn;
+    let sbuv = pole.s * buv;
+    let (wants_along, side) = if pole.u_degen {
+        (hu >= 1, sbuv.cross(across).dot(pole.n))
+    } else {
+        (hv >= 1, across.cross(sbuv).dot(pole.n))
+    };
+    (hu + hv == 0 || across.length() >= tol)
+        && (!wants_along || (buv.length() > EFF_ZERO && side > 0.0))
 }
 
 /// (#28776) Whether the base's own net proves its boundary `side` of `domain` one point
@@ -4835,6 +4951,7 @@ impl PoleLimit {
             u_degen,
             collapsed_dn,
             m3,
+            main_gate: false,
         }))
     }
 }
