@@ -865,3 +865,62 @@ fn guided_surface_loft_keeps_alignment_and_weights_through_an_edit() {
     assert_eq!(*guide_alignment, Some([true, false]));
     assert_eq!(*crown, [-0.5, 0.0]);
 }
+
+/// A rail row picked as a surface's edges is an edge guide (#7830): it gets its own continuity
+/// row, reaches `surface.loft` as `edge_guides` with that continuity, and comes back to its row
+/// with it when the loft is edited.
+#[test]
+fn an_edge_guide_picked_in_the_surface_loft_dialog_keeps_its_continuity_through_an_edit() {
+    let mut h = Harness::new();
+    let h20 = 20.0 * std::f64::consts::FRAC_1_SQRT_2;
+    h.app.run("sketch.create", json!({"name": "Floor", "plane": "XY"})).unwrap();
+    h.app.run("sketch.arc.three_point", json!({"start": [20, 0], "end": [0, 20], "through": [h20, h20], "id": "rim"})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("surface.extrude", json!({"sketch": "Floor", "curves": ["rim"], "distance": 10, "body_name": "Wall"})).unwrap();
+    let h15 = 15.0 * std::f64::consts::FRAC_1_SQRT_2;
+    h.app.run("sketch.create", json!({"name": "Top", "plane": {"origin": [0, 0, 15], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}})).unwrap();
+    h.app.run("sketch.arc.three_point", json!({"start": [15, 0], "end": [0, 15], "through": [h15, h15], "id": "ring"})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let m = 5.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let mut meridians = Vec::new();
+    for (name, x_dir) in [("MeridianX", [1, 0, 0]), ("MeridianY", [0, 1, 0])] {
+        h.app.run("sketch.create", json!({"name": name, "plane": {"origin": [0, 0, 0], "x_dir": x_dir, "y_dir": [0, 0, 1]}})).unwrap();
+        h.app.run("sketch.arc.three_point", json!({"start": [20, 10], "end": [15, 15], "through": [15.0 + m, 10.0 + m], "id": "m"})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        meridians.push(h.app.session.doc.find_feature(name).unwrap().id);
+    }
+    let top = h.app.session.doc.find_feature("Top").unwrap().id;
+    let on_edge = cad_values::Vec3::new(10.0 * 3f64.sqrt(), 10.0, 10.0);
+    h.step(&json!({"call":"ui.start","params":{"command":"surface.loft"}})).unwrap();
+    h.frames(3);
+    let edge = crate::dialogs::edge_sel_on(&h.app.session, Some("Wall"), on_edge).expect("the wall's top edge");
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = meridians.iter().map(|&sketch| Sel::SketchCurve { id: "m".into(), sketch: Some(sketch) }).collect();
+    d.inputs[1].items = vec![Sel::SketchCurve { id: "ring".into(), sketch: Some(top) }];
+    d.inputs[2].items = vec![edge.clone()];
+    h.frames(3);
+    assert!(h.widget("Guide 2 continuity").is_some());
+    let d = h.app.dialog.as_mut().unwrap();
+    let Kind::Surface(Surf::Loft { guide_orders, .. }) = &mut d.kind else { panic!("{:?}", d.kind) };
+    guide_orders[1].0 = solidcraft_engine::kernel::Continuity::G1;
+    let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(commands[0].1["rails"], json!([{"sketch": top, "curves": ["ring"]}]));
+    assert_eq!(commands[0].1["edge_guides"][0]["body"], json!("Wall"));
+    assert_eq!(commands[0].1["edge_guides"][0]["continuity"], json!("g1"));
+    ok(&mut h);
+    let name = h.app.session.doc.features.last().unwrap().name.clone();
+    let guides = |h: &Harness| match &h.app.session.doc.find_feature(&name).unwrap().kind {
+        FeatureKind::SurfaceLoft { edge_guides, .. } => edge_guides.iter().map(|g| (g.body.to_string(), g.continuity)).collect::<Vec<_>>(),
+        k => panic!("{k:?}"),
+    };
+    let stored = guides(&h);
+    assert_eq!(stored, vec![("Wall".to_string(), solidcraft_engine::kernel::Continuity::G1)]);
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
+    h.frames(8);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(matches!(d.inputs[2].items.as_slice(), [Sel::Edge { .. }]), "{:?}", d.inputs[2].items);
+    let Kind::Surface(Surf::Loft { guide_orders, .. }) = &d.kind else { panic!("{:?}", d.kind) };
+    assert_eq!(guide_orders[1].0, solidcraft_engine::kernel::Continuity::G1);
+    ok(&mut h);
+    assert_eq!(guides(&h), stored);
+}

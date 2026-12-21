@@ -601,6 +601,68 @@ fn guided_g2_loft_can_adapt_a_copy_of_its_guide() {
     assert!(measure(&s, "Sheet").area >= 10.0 * 30.0);
 }
 
+/// A loft between two meridian arcs along a quarter-cylinder wall's top edge (an edge guide) and
+/// a ring rail above it. The wall is radius 20 about Z, z from 0 to 10, from the X to the Y axis;
+/// each meridian (in the planes y = 0 and x = 0) is a quarter circle of radius 5 about (15, 10)
+/// in (radius, z), from the wall's edge at (20, 10), leaving straight up, along the wall, to the
+/// ring of radius 15 at z = 15. The loft passes through the guide. At G1 it leaves the wall
+/// tangent to it all along the guide: its normal is the wall's, the radial direction. At G0 the
+/// same network has no condition there, and its blend across the guide is the Coons patch's:
+/// halfway along the guide its radial step is the 5 mm between the rings less the chords' share,
+/// 5 (1 - cos 45°) = 1.46 mm towards the axis, against the meridians' 5π/2 = 7.85 mm rise, so the
+/// surface leans off the wall there by roughly atan(1.46 / 7.85) = 10.6° (the fit moves it a
+/// little). The check asks for more than 5°, so it measures the continuity, not the inputs.
+#[test]
+fn an_edge_guide_holds_its_continuity_with_the_face_it_bounds_between_the_sections() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"name": "Floor", "plane": "XY"}));
+    let h = 20.0 * std::f64::consts::FRAC_1_SQRT_2;
+    run(&mut s, "sketch.arc.three_point", json!({"start": [20, 0], "end": [0, 20], "through": [h, h], "id": "rim"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "Floor", "curves": ["rim"], "distance": 10, "body_name": "Wall"}));
+    run(&mut s, "sketch.create", json!({"name": "Top", "plane": {"origin": [0, 0, 15], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+    let r = 15.0 * std::f64::consts::FRAC_1_SQRT_2;
+    run(&mut s, "sketch.arc.three_point", json!({"start": [15, 0], "end": [0, 15], "through": [r, r], "id": "ring"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let m = 5.0 * std::f64::consts::FRAC_1_SQRT_2;
+    for (name, x_dir) in [("MeridianX", [1, 0, 0]), ("MeridianY", [0, 1, 0])] {
+        run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0, 0, 0], "x_dir": x_dir, "y_dir": [0, 0, 1]}}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": [20, 10], "end": [15, 15], "through": [15.0 + m, 10.0 + m], "id": "m"}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let lean = |s: &mut Session, name: &str, order: &str| -> f64 {
+        run(
+            s,
+            "surface.loft",
+            json!({
+                "sections": [{"sketch": "MeridianX", "curves": ["m"]}, {"sketch": "MeridianY", "curves": ["m"]}],
+                "rails": [{"sketch": "Top", "curves": ["ring"]}],
+                "edge_guides": [{"body": "Wall", "edges": [[10.0 * 3f64.sqrt(), 10.0, 10.0]], "continuity": order}],
+                "body_name": name
+            }),
+        );
+        let world = s.world_state().unwrap();
+        let body = &world.body(name).unwrap().body;
+        let mut worst: f64 = 0.0;
+        for k in 1..10 {
+            let a = (9.0 * k as f64).to_radians();
+            let p = cad_values::Vec3::new(20.0 * a.det_cos(), 20.0 * a.det_sin(), 10.0);
+            let on = body.closest_to_point(&[0], &[], [p.x, p.y, p.z]).unwrap().unwrap();
+            assert!(on.distance < 1e-3, "{order}: the loft misses the guide at {}° by {}", 9 * k, on.distance);
+            // The normal where the guide point lands on the face (the fitted face is within its
+            // tolerance of the guide, not on it exactly).
+            let n = body.face_normal_at(0, cad_values::Vec3::from(on.to)).unwrap().unwrap();
+            let radial = cad_values::Vec3::new(a.det_cos(), a.det_sin(), 0.0);
+            worst = worst.max(n.normalized().unwrap().dot(radial).abs().min(1.0).det_acos());
+        }
+        worst
+    };
+    let tangent = lean(&mut s, "Tangent", "g1");
+    assert!(tangent < 1e-3, "at G1 the loft leans off the wall by {tangent} rad");
+    let plain = lean(&mut s, "Plain", "g0");
+    assert!(plain > 5f64.to_radians(), "at G0 the loft should lean off the wall by about 10.6°, not {}°", plain.to_degrees());
+}
+
 /// A rail's pieces from other sketches are refused when they do not join the rest end to end,
 /// name no sketch or curve, or a sketch that is not there; the design is left as it was.
 #[test]

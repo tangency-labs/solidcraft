@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.surface_loft_guide_continuity": "Guide {n} continuity"
+  },
+  "ar": {
+    "ui.surface_loft_guide_continuity": "استمرارية الدليل {n}"
+  },
+  "de": {
+    "ui.surface_loft_guide_continuity": "Stetigkeit der Führung {n}"
+  },
+  "he": {
+    "ui.surface_loft_guide_continuity": "רציפות מדריך {n}"
+  },
+  "ja": {
+    "ui.surface_loft_guide_continuity": "ガイド {n} の連続性"
+  },
+  "ko": {
+    "ui.surface_loft_guide_continuity": "가이드 {n} 연속성"
+  },
+  "vi": {
+    "ui.surface_loft_guide_continuity": "Độ liên tục của đường dẫn {n}"
+  },
+  "zh": {
+    "ui.surface_loft_guide_continuity": "引导线 {n} 连续性"
+  }
+}

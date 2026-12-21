@@ -147,15 +147,30 @@ pub fn fill_rails(inputs: &mut Vec<SelInput>, first: usize, rails: impl IntoIter
     }
 }
 
+/// Lets the rail rows from `first` on take a chain of a surface's edges as well as sketch curves:
+/// a Surface Loft's edge guides (#7830), each with its own continuity.
+pub fn take_edge_guides(inputs: &mut [SelInput], first: usize) {
+    for input in inputs.iter_mut().skip(first) {
+        input.accept = CURVES | EDGES;
+        if input.chain.is_none() {
+            input.chain = Some(false);
+        }
+    }
+}
+
 /// [`grow_rails`] for a Loft or Surface Loft dialog, keeping its active row and its open list on
 /// rows that still exist (#12185). Other dialogs are left alone.
 pub fn grow_loft_rails(d: &mut crate::dialogs::Dialog) {
     if !matches!(d.kind, crate::dialogs::Kind::Loft { .. } | crate::dialogs::Kind::Surface(crate::dialogs_surface::Surf::Loft { .. })) {
         return;
     }
+    let edge_guides = matches!(d.kind, crate::dialogs::Kind::Surface(crate::dialogs_surface::Surf::Loft { .. }));
     // Target Bodies stays after the rails.
     crate::dialogs::targets::without_input(d, |d| {
         grow_rails(&mut d.inputs, 1);
+        if edge_guides {
+            take_edge_guides(&mut d.inputs, 1);
+        }
         d.active = d.active.min(d.inputs.len().saturating_sub(1));
     });
     if d.listed.is_some_and(|i| i >= d.inputs.len()) {
@@ -298,6 +313,9 @@ pub fn rail_params(app: &SolveApp, fit: usize, rails: &[&[Sel]], p: &mut Value) 
         let curves: Vec<String> = sels.curve_ids();
         if curves.is_empty() {
             continue;
+        }
+        if sels.iter().any(|sel| matches!(sel, Sel::Edge { .. })) {
+            return Err("a guide is either the curves of a sketch or the edges of a body".into());
         }
         // The curves of one sketch are looked up together, as before: an id two sketches share
         // is the one of the sketch that holds the whole rail.

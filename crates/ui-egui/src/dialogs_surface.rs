@@ -170,6 +170,9 @@ crate::dialog_descriptor::dialog_descriptors! {
                 crown: [f64; 2],
                 adapt_guide: bool,
                 guide_alignment: Option<[bool; 2]>,
+                /// Each rail row's continuity and tangent strength (kept from the feature) where the
+                /// row is a chain of a surface's edges: an edge guide (#7830). Indexed by rail row.
+                guide_orders: Vec<(Continuity, Option<String>)>,
             },
             /// `continuity`: each end's, [from, to]; `bulge`: how
             /// full each end leaves (0 is the plain bridge); `stitch`: sew the blend onto both bodies.
@@ -572,7 +575,9 @@ fn inputs(k: &Surf) -> Vec<SelInput> {
         }
         Surf::Loft { .. } => {
             let [rail, rail2] = crate::dialogs_sweep::rail_inputs();
-            vec![SelInput::new("Sections", PROFILES | CURVES | EDGES, true).chains(), rail, rail2]
+            let mut ins = vec![SelInput::new("Sections", PROFILES | CURVES | EDGES, true).chains(), rail, rail2];
+            crate::dialogs_sweep::take_edge_guides(&mut ins, 1);
+            ins
         }
         // The align points are optional: one each end leaves towards, for edges whose faces do not
         // say which way that is (#24876).
@@ -647,6 +652,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
             crown: [0.0; 2],
             adapt_guide: false,
             guide_alignment: None,
+            guide_orders: Vec::new(),
         },
         "surface.offset_curve" => {
             Surf::OffsetCurve(crate::dialogs_offset_curve::OffsetCurveOpts::new(crate::dialogs::length_default(&app.session, "5")))
@@ -916,12 +922,27 @@ pub(crate) fn rows(
         Surf::Sweep(opts) => enter |= crate::dialogs_sweep::rows(host, opts, "ss"),
         Surf::OffsetCurve(o) => enter |= crate::dialogs_offset_curve::rows(host, o),
         Surf::Helix(o) => enter |= crate::dialogs_helix::rows(host, o, inputs, active, drafts),
-        Surf::Loft { rail_fit, rail_type, merge_tangent, continuity, crown, adapt_guide, guide_alignment } => {
+        Surf::Loft { rail_fit, rail_type, merge_tangent, continuity, crown, adapt_guide, guide_alignment, guide_orders } => {
             crate::dialogs_sweep::rail_type_row(host, "sl", rail_type);
             let centerline = crate::dialogs_sweep::is_centerline(*rail_type);
             loft_continuity_rows(host, "sl", continuity);
+            // Each guide picked as a chain of a surface's edges has its own continuity with the
+            // face the chain bounds (#7830).
+            if !centerline {
+                for (k, input) in inputs.iter().enumerate().skip(1) {
+                    if !edge_guide(&input.items) {
+                        continue;
+                    }
+                    let row = k - 1;
+                    if guide_orders.len() <= row {
+                        guide_orders.resize(row + 1, (Continuity::G0, None));
+                    }
+                    let label = tr!("ui.surface_loft_guide_continuity", n = &k.to_string()).to_string();
+                    continuity_row(host, &label, &format!("sl_guide{row}_cont"), &mut guide_orders[row].0, &edge_guide_orders());
+                }
+            }
             let [from, to] = continuity;
-            let guided = !centerline && inputs.iter().skip(1).any(|input| !input.items.is_empty());
+            let guided = !centerline && inputs.iter().skip(1).any(|input| !input.items.is_empty() && !edge_guide(&input.items));
             if guided {
                 let initial = guide_alignment.unwrap_or([*adapt_guide; 2]);
                 let [mut start, mut end] = initial;
@@ -1210,6 +1231,16 @@ fn body_and_faces(picks: &[Sel]) -> Result<(String, Vec<Value>), String> {
 }
 
 /// The body of picked edges (all of one body) and a point on each edge.
+/// Whether a Surface Loft rail row is an edge guide (#7830): picks that are all edges of a body.
+fn edge_guide(picks: &[Sel]) -> bool {
+    !picks.is_empty() && picks.iter().all(|x| matches!(x, Sel::Edge { .. }))
+}
+
+/// What an edge guide's continuity row offers: what the curve network builds on a guide.
+fn edge_guide_orders() -> Vec<Continuity> {
+    boundary_orders()
+}
+
 fn body_and_edges(picks: &[Sel]) -> Result<(String, Vec<Value>), String> {
     let body_of = |x: &Sel| if let Sel::Edge { body, .. } = x { Some(body.clone()) } else { None };
     let body = picks.iter().find_map(body_of).ok_or("pick edges of a body")?;
@@ -1486,7 +1517,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             crate::dialogs_sweep::params(app, opts, items(inputs, 2).first(), &[items(inputs, 3), items(inputs, 4)], &mut p)?;
             ("surface.sweep", p)
         }
-        Surf::Loft { rail_fit, rail_type, merge_tangent, continuity, crown, adapt_guide, guide_alignment } => {
+        Surf::Loft { rail_fit, rail_type, merge_tangent, continuity, crown, adapt_guide, guide_alignment, guide_orders } => {
             need(0, "the sections")?;
             // Each picked profile is a section, and so is each chain of picked curves (those of
             // one sketch that meet end to end), in the order of their first pick: two sections
@@ -1528,14 +1559,41 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                 p["crown"] = json!(crown);
             }
             let rails: Vec<&[Sel]> = (1..inputs.len()).map(|i| items(inputs, i)).collect();
-            let guided = crate::dialogs_sweep::rail_params(app, *rail_fit, &rails, &mut p)?;
             let centerline = crate::dialogs_sweep::is_centerline(*rail_type);
+            // A rail row of a surface's edges is an edge guide with its own continuity (#7830).
+            let mut edge_guides = Vec::new();
+            for (row, sels) in rails.iter().enumerate() {
+                if centerline || !edge_guide(sels) {
+                    continue;
+                }
+                let (body, edges) = body_and_edges(sels)?;
+                let mut guide = json!({"body": body, "edges": edges});
+                let (g, strength) = guide_orders.get(row).cloned().unwrap_or((Continuity::G0, None));
+                if g != Continuity::G0 {
+                    guide["continuity"] = json!(g.as_str());
+                    if let Some(strength) = strength {
+                        guide["strength"] = json!(strength);
+                    }
+                }
+                edge_guides.push(guide);
+            }
+            let sketch_rails: Vec<&[Sel]> = rails.iter().copied().filter(|sels| centerline || !edge_guide(sels)).collect();
+            let guided = crate::dialogs_sweep::rail_params(app, *rail_fit, &sketch_rails, &mut p)?;
+            let edge_guided = !edge_guides.is_empty();
+            if edge_guided {
+                p["edge_guides"] = json!(edge_guides);
+            }
             if centerline {
                 crate::dialogs_sweep::rails_as_centerline(&mut p)?;
-            } else if *merge_tangent && !guided && *continuity == [Continuity::G0; 2] && picks.iter().all(|pick| !matches!(pick, Sel::Edge { .. })) {
+            } else if *merge_tangent
+                && !guided
+                && !edge_guided
+                && *continuity == [Continuity::G0; 2]
+                && picks.iter().all(|pick| !matches!(pick, Sel::Edge { .. }))
+            {
                 p["merge_tangent"] = json!(true);
             }
-            if guided && !centerline && *continuity != [Continuity::G0; 2] {
+            if guided && !edge_guided && !centerline && *continuity != [Continuity::G0; 2] {
                 if let Some([first, last]) = *guide_alignment {
                     let [start, end] = *continuity;
                     p["guide_alignment"] =
@@ -1544,8 +1602,11 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                     p["adapt_guide"] = json!(true);
                 }
             }
-            // Connectors and end leaves set with the canvas handles (#16528).
-            crate::loft_handles::shape_params(extra, count, &mut p);
+            // Connectors and end leaves set with the canvas handles (#16528); an edge-guided loft
+            // takes neither.
+            if !edge_guided {
+                crate::loft_handles::shape_params(extra, count, &mut p);
+            }
             // Each end's continuity, as the dialog shows it (#20545).
             p["continuity"] = json!(continuity.map(Continuity::as_str));
             ("surface.loft", p)
@@ -2192,6 +2253,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             guide_alignment,
             centerline,
             merge_tangent,
+            edge_guides,
             connectors,
             leave,
             sampled_sections,
@@ -2212,7 +2274,15 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                 })
                 .collect();
             let paths = centerline.as_ref().map(std::slice::from_ref).unwrap_or(rails.as_slice());
-            let fill = std::iter::once(picked).chain(crate::dialogs_sweep::rail_sels(paths, s.active_sketch)).collect();
+            // The edge guides (#7830) take the rail rows after the sketch rails', each with its
+            // continuity and tangent strength.
+            let mut guide_orders = vec![(Continuity::G0, None); paths.len()];
+            let mut guide_rows = Vec::with_capacity(edge_guides.len());
+            for g in edge_guides {
+                guide_orders.push((g.continuity, g.strength.as_ref().map(|e| e.as_str().to_string())));
+                guide_rows.push(g.edges.iter().filter_map(|p| crate::dialogs::edge_sel_on(&app.session, Some(&g.body), p.0)).collect::<Vec<Sel>>());
+            }
+            let fill = std::iter::once(picked).chain(crate::dialogs_sweep::rail_sels(paths, s.active_sketch)).chain(guide_rows).collect();
             (
                 Surf::Loft {
                     rail_fit: crate::dialogs_sweep::rail_fit_index(*rail_fit),
@@ -2222,6 +2292,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                     crown: *crown,
                     adapt_guide: *adapt_guide,
                     guide_alignment: *guide_alignment,
+                    guide_orders,
                 },
                 fill,
             )
@@ -2651,6 +2722,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
         }
         crate::dialogs_sweep::fill_rails(&mut ins, 1, fill);
         crate::dialogs_sweep::grow_rails(&mut ins, 1);
+        crate::dialogs_sweep::take_edge_guides(&mut ins, 1);
     } else {
         for (inp, items) in ins.iter_mut().zip(fill) {
             inp.items = items;
