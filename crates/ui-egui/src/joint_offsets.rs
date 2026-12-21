@@ -100,6 +100,8 @@ struct Drag {
     press: f64,
     step: f64,
     live: f64,
+    /// `live` was dragged free of the step (Alt): the joint takes it at full precision.
+    free: bool,
     /// The view the drag started in (`ViewportState::tile`; None: the one viewport). Only that
     /// view moves it and ends it: another view drawn first in the release frame would map the
     /// release point through its own projection.
@@ -303,6 +305,7 @@ pub(crate) fn drag_start(app: &SolveApp, proj: &Proj, press: Pos2) -> bool {
             press: t,
             step,
             live: h.value,
+            free: false,
             view: app.viewport.tile,
         })
     });
@@ -336,6 +339,7 @@ pub(crate) fn drag_to(proj: &Proj, pos: Pos2, free: bool) {
             let v = snapped(d.start + moved, d.step, free);
             if v.is_finite() {
                 d.live = v;
+                d.free = free;
             }
         }
     });
@@ -348,10 +352,13 @@ fn degrees(radians: f64, decimals: u8) -> String {
     format!("{} deg", if text == "-0" { "0" } else { text })
 }
 
-/// The text `joint.edit` is sent for a dragged value.
-fn dragged_text(app: &SolveApp, axis: Axis, value: f64, step: f64) -> String {
+/// The text `joint.edit` is sent for a dragged value. A free (Alt) length keeps full precision
+/// (`length_input::model`), so the joint takes exactly what the drag showed.
+fn dragged_text(app: &SolveApp, axis: Axis, value: f64, step: f64, free: bool) -> String {
     if axis == Axis::Angle {
         degrees(value, app.preferences.angle_decimals.max(3))
+    } else if free {
+        crate::length_input::model(&app.session.doc, value)
     } else {
         crate::length_input::model_drag(&app.session.doc, value, step, app.preferences.length_decimals)
     }
@@ -361,7 +368,7 @@ fn dragged_text(app: &SolveApp, axis: Axis, value: f64, step: f64) -> String {
 pub(crate) fn drag_end(app: &mut SolveApp) {
     let Some(d) = DRAG.with(|d| d.borrow_mut().take()) else { return };
     if d.live != d.start {
-        let text = dragged_text(app, d.axis, d.live, d.step);
+        let text = dragged_text(app, d.axis, d.live, d.step, d.free);
         let _ = app.run("joint.edit", json!({"joint": d.joint, d.axis.key(): text}));
     }
 }
@@ -614,6 +621,36 @@ mod tests {
         assert!(!dragging());
         let taken = joint_of(&h, joint).offset_xy[0];
         assert!((taken - shown).abs() < 1e-9, "the joint takes what the drag showed: shown {shown}, took {taken}");
+    }
+
+    /// An Alt (free) drag of a length offset commits exactly the value it showed, not one rounded
+    /// to Preferences › Length decimals: a drag that showed 5.437 mm used to commit "5.44 mm".
+    #[test]
+    fn a_free_drag_commits_the_length_it_showed_at_full_precision() {
+        let (mut h, joint) = picked_hinge();
+        h.app.preferences.length_decimals = 2;
+        let at = h.at(&json!({"handle": "joint_offset_offset"})).unwrap_or_else(|e| panic!("Offset Z handle: {e}"));
+        let pos = |f: f64| egui::pos2(at[0] as f32, (at[1] - 37.0 * f) as f32);
+        let button = |f: f64, pressed: bool| egui::Event::PointerButton {
+            pos: pos(f),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: if pressed { Default::default() } else { egui::Modifiers::ALT },
+        };
+        // The drag starts with no key held (a modified press is not a handle drag); Alt is held
+        // once it is under way.
+        h.frame_with(vec![egui::Event::PointerMoved(pos(0.0))]);
+        h.frame_with(vec![button(0.0, true)]);
+        h.frame_with(vec![egui::Event::PointerMoved(pos(0.3))]);
+        h.frame_with_modifiers(vec![egui::Event::PointerMoved(pos(0.7))], egui::Modifiers::ALT);
+        h.frame_with_modifiers(vec![egui::Event::PointerMoved(pos(1.0))], egui::Modifiers::ALT);
+        let shown = DRAG.with(|d| d.borrow().as_ref().map(|d| d.live)).expect("the drag is under way");
+        assert!(((shown * 100.0).round() / 100.0 - shown).abs() > 1e-6, "the drag shows more places than the 2 length decimals: {shown}");
+        h.frame_with_modifiers(vec![button(1.0, false)], egui::Modifiers::ALT);
+        h.frames(2);
+        assert!(!dragging());
+        let taken = joint_of(&h, joint).offset;
+        assert!((taken - shown).abs() < 1e-9, "the joint takes what the free drag showed: shown {shown}, took {taken}");
     }
 
     /// Dragging the Offset Z handle changes the joint's offset by about as far as it went, in
