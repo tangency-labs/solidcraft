@@ -168,6 +168,8 @@ pub trait Backend {
     fn subscribe_changes(&mut self, _on_event: Box<dyn FnMut(ChangeEvent) + Send>) -> SubscribeOutcome {
         SubscribeOutcome::Unsupported
     }
+    /// Close any open control connection held by this backend when the MCP session ends (#32652).
+    fn disconnect(&mut self) {}
 }
 
 /// How a tool error starts when a request is still running in the app after the wait: the
@@ -353,7 +355,8 @@ impl Headless {
                 };
                 // The grid and the axes are drawn unless the request leaves them out.
                 let shown = |k: &str| p.get(k).and_then(Value::as_bool).unwrap_or(true);
-                let guides = Guides { grid: shown("grid"), axes: shown("axes") };
+                let guides =
+                    Guides { grid: shown("grid"), axes: shown("axes"), viewport_height_px: h, ladder: solidcraft_engine::view::GridLadder::DEFAULT };
                 let path = str_p("path").ok_or("missing `path`")?;
                 // A path outside the agent's folders is refused before anything is drawn.
                 solidcraft_engine::io::vfs::check(path).map_err(|e| format!("{path}: {e}"))?;

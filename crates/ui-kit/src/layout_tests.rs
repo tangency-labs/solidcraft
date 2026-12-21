@@ -464,6 +464,49 @@ fn layout_picture_choices_wrap_inside_the_indexed_row_and_keep_real_targets() {
 }
 
 #[test]
+fn a_narrow_tree_row_keeps_the_instance_number_of_a_long_part_name() {
+    let ctx = context();
+    let shown = |width, keep_name_end: Option<(&str, &str)>, label: &str| {
+        let out = frame_output(&ctx, vec![], |ui| {
+            ui.set_width(width);
+            let row = Row {
+                depth: 1,
+                fold: Some(false),
+                eye: Some(true),
+                radio: Some(false),
+                icon: "component",
+                name: true,
+                label,
+                keep_name_end,
+                ..Default::default()
+            };
+            tree_row(ui, ui.scope_id().with("placement"), &row);
+        });
+        // The galley keeps the whole label even when its painted row ends in an ellipsis.
+        text_shapes(&out).find_map(|t| t.galley.rows.first().map(|row| row.text())).unwrap()
+    };
+    for number in [1, 2, 12] {
+        let end = format!("1/2-13 UNC x 2:{number}");
+        let name = format!("Hex Cap Screw {end}");
+        let label = format!("{name} [1/2-13 UNC×2 in]");
+        let narrow = shown(210.0, Some((&name, &end)), &label);
+        assert!(narrow.ends_with(&format!(":{number}")), "{narrow}");
+        assert!(shown(210.0, None, &label).ends_with('…'));
+    }
+    for length in [20, 30, 35] {
+        let end = format!("M6x{length}:1");
+        let name = format!("SHCS {end}");
+        let label = format!("{name} [M6×{length}]");
+        let keep = Some((name.as_str(), end.as_str()));
+        let narrow = shown(173.0, keep, &label);
+        assert!(narrow.ends_with(&end), "{narrow}");
+        assert_eq!(shown(280.0, keep, &label), label);
+        // When just the bracketed size is clipped, keep the same text as any other row.
+        assert_eq!(shown(225.0, keep, &label), shown(225.0, None, &label));
+    }
+}
+
+#[test]
 fn row_label_tooltips_override_full_label_text_only_inside_their_scope() {
     let label = "A long parameter label that must elide";
     let tip = "What this parameter controls";
@@ -810,4 +853,61 @@ fn a_theme_name_cut_on_its_card_shows_whole_on_hover() {
     let on_card = on_card.expect("the name is painted on the card");
     assert!(on_card.len() == 1 && on_card[0].ends_with('…'), "cut on the card: {on_card:?}");
     assert!(on_hover, "the whole name shows on hover");
+}
+
+#[test]
+fn list_row_with_detail_wraps_narrow_and_stays_single_line_when_wide() {
+    let ctx = crate::test_support::context();
+    let t = Tokens::get();
+    let input = |time: f64, events: Vec<egui::Event>| egui::RawInput {
+        time: Some(time),
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0))),
+        events,
+        ..Default::default()
+    };
+
+    // Wide enough: renders "Pattern 1 · Feature (3 bodies)" on a single standard row.
+    let wide = crate::test_support::raw_frame(&ctx, input(0.0, vec![]), |ui| {
+        ui.set_max_width(320.0);
+        let _ = list_row_with_detail(ui, "WideRow:0", "Pattern 1", "Feature (3 bodies)", t.form_ink);
+    });
+    let wide_rect = registry::rect_of("dialog:list:WideRow:0").expect("wide row rect");
+    assert!((wide_rect.height() - row_height()).abs() < 1e-3, "wide row should stay single-line: {wide_rect:?}");
+    assert!(
+        crate::test_support::text_shapes(&wide).any(|s| s.galley.text() == "Pattern 1 · Feature (3 bodies)" && !s.galley.elided),
+        "wide row should paint combined text on one line"
+    );
+
+    // Narrow: breaks detail onto an indented continuation line and shows the full text on hover.
+    let draw_narrow = |ui: &mut Ui| {
+        ui.set_max_width(140.0);
+        let _ = list_row_with_detail(ui, "NarrowRow:0", "Pattern 1", "Feature (3 bodies)", t.warning);
+    };
+    let narrow = crate::test_support::raw_frame(&ctx, input(0.0, vec![]), draw_narrow);
+    let narrow_rect = registry::rect_of("dialog:list:NarrowRow:0").expect("narrow row rect");
+    assert!(narrow_rect.height() > row_height(), "narrow detail row should wrap onto two lines: {narrow_rect:?}");
+    assert!(crate::test_support::text_shapes(&narrow).any(|s| s.galley.text() == "Pattern 1"));
+    assert!(crate::test_support::text_shapes(&narrow).any(|s| s.galley.text() == "Feature (3 bodies)"));
+
+    let hover = egui::pos2(narrow_rect.left() + 16.0, narrow_rect.center().y);
+    let mut hovered = crate::test_support::raw_frame(&ctx, input(0.1, vec![egui::Event::PointerMoved(hover)]), draw_narrow);
+    for step in 1..=4 {
+        hovered = crate::test_support::raw_frame(&ctx, input(0.1 + step as f64 * 0.25, vec![]), draw_narrow);
+    }
+    assert!(
+        crate::test_support::text_shapes(&hovered).any(|s| s.galley.text() == "Pattern 1 · Feature (3 bodies)"),
+        "hovering wrapped detail row should show full combined text"
+    );
+
+    // Plain `list_row_inked` does not sniff text and always keeps a single elided row.
+    let plain = crate::test_support::raw_frame(&ctx, input(2.0, vec![]), |ui| {
+        ui.set_max_width(140.0);
+        let _ = list_row_inked(ui, "PlainRow:0", "Pattern 1 · Feature (3 bodies)", t.form_ink);
+    });
+    let plain_rect = registry::rect_of("dialog:list:PlainRow:0").expect("plain row rect");
+    assert!((plain_rect.height() - row_height()).abs() < 1e-3, "list_row_inked must remain single-line");
+    assert!(
+        crate::test_support::text_shapes(&plain).any(|s| s.galley.text() == "Pattern 1 · Feature (3 bodies)" && s.galley.elided),
+        "list_row_inked must elide without string-sniffing"
+    );
 }

@@ -467,6 +467,20 @@ pub fn face_names(b: &ModelBody) -> Arc<Vec<String>> {
     names(b).faces.clone()
 }
 
+/// Names of a body's faces when they are already worked out, else `None`. It computes nothing, so
+/// the pointer passing over a face can ask without walking the history of a body nobody has
+/// named yet (that takes seconds on a large assembly opened just now). A moved copy has its
+/// source's names.
+pub fn face_names_ready(b: &ModelBody) -> Option<Arc<Vec<String>>> {
+    let mut at = b;
+    loop {
+        if let Some(known) = at.names.names.get() {
+            return Some(known.faces.clone());
+        }
+        at = at.names.copy_of.as_deref()?;
+    }
+}
+
 /// Whether face `index`'s name follows exact history (`false`: worked out from geometry, which an
 /// upstream edit can fool).
 pub fn face_name_exact(b: &ModelBody, index: usize) -> bool {
@@ -560,6 +574,45 @@ pub(crate) fn blend_sides(name: &str) -> Option<(&str, &str)> {
         return None;
     }
     edge_sides(edge)
+}
+
+/// Which of a blend's picked edges, saved as `edge_names`, the round at `point` on body `b` was
+/// made from: the one whose two faces the round runs into tangentially. `None` when no edge or
+/// more than one is. The round's own name cannot tell: rounds that meet are named after one edge.
+pub fn blend_face_pick(b: &ModelBody, point: Vec3, edge_names: &[String]) -> Option<usize> {
+    if b.body.is_mesh() || !point.is_finite() {
+        return None;
+    }
+    let face = b.body.face_at(point, (b.body.size() * 1e-3).max(1e-3))?;
+    let names = face_names(b);
+    // A face as the pick named it, whatever later split or copied it.
+    let plain = |n: &str| strip_piece(&crate::piece_names::strip_qualifiers(split_instance(n).0)).to_string();
+    let topology = b.body.topology();
+    // Whether the face and `other` share a tangent plane half way along `edge`.
+    let tangent = |edge: usize, other: usize| {
+        let Some(curve) = b.body.edge_curve(edge) else { return false };
+        let [t0, t1] = curve.interval();
+        let Some(at) = curve.point(0.5 * (t0 + t1)) else { return false };
+        let normal = |f: usize| b.body.face_normal_at(f, at).ok().flatten();
+        // Parallel within about half a degree.
+        matches!((normal(face), normal(other)), (Some(m), Some(n)) if m.dot(n).abs() > 0.999_96)
+    };
+    let beside: Vec<String> = topology
+        .face_edge_loops(face)?
+        .into_iter()
+        .flatten()
+        .map(|(e, _)| e as usize)
+        .flat_map(|e| topology.edge_faces(e).into_iter().map(move |f| (e, f)))
+        .filter(|(e, f)| *f != face && tangent(*e, *f))
+        .filter_map(|(_, f)| names.get(f))
+        .map(|n| plain(n))
+        .collect();
+    let mut found = edge_names
+        .iter()
+        .enumerate()
+        .filter(|(_, edge)| edge_sides(edge).is_some_and(|(c, d)| beside.contains(&plain(c)) && beside.contains(&plain(d))));
+    let (i, _) = found.next()?;
+    found.next().is_none().then_some(i)
 }
 
 /// The blend face a name names, whole again since: the blend of the edge's sides without their
@@ -725,11 +778,11 @@ pub(crate) fn rigid_predecessor(b: &ModelBody) -> Option<&ModelBody> {
     use solidcraft_kernel::history::{EdgeOrigin, FaceOrigin};
 
     let origin = b.names.origin.as_ref()?;
-    let bodies = match &origin.feature.kind {
-        FeatureKind::Move { bodies, copy: false, .. } | FeatureKind::Align { bodies, .. } => bodies,
+    let (bodies, body_features) = match &origin.feature.kind {
+        FeatureKind::Move { bodies, body_features, copy: false, .. } | FeatureKind::Align { bodies, body_features, .. } => (bodies, body_features),
         _ => return None,
     };
-    if !bodies.iter().any(|name| *name == b.name) {
+    if !bodies.iter().any(|name| *name == b.name) && !body_features.iter().any(|id| origin.before.feature_has_body(id.0, &b.name)) {
         return None;
     }
     let lineage = b.names.lineage.as_ref()?;
@@ -1564,6 +1617,11 @@ pub(crate) fn vertex_names_of(body: &solidcraft_kernel::Body, incident: &[Vec<u3
 /// Index in `b.body.record().vertices` of the vertex at `at`, within the body's pick reach.
 /// `None` for a mesh body, an orphan vertex with no incident faces, or a non-finite point.
 pub fn vertex_index_at(b: &ModelBody, at: Vec3) -> Option<usize> {
+    vertex_near(b, at).map(|(i, _)| i)
+}
+
+/// [`vertex_index_at`] with how far that vertex is from `at`, for callers that rank bodies by it.
+pub fn vertex_near(b: &ModelBody, at: Vec3) -> Option<(usize, f64)> {
     if b.body.is_mesh() || !at.is_finite() {
         return None;
     }
@@ -1574,7 +1632,7 @@ pub fn vertex_index_at(b: &ModelBody, at: Vec3) -> Option<usize> {
         .filter_map(|i| Some((b.body.vertex_point(i)?.dist(at), i)))
         .filter(|(d, _)| d.is_finite() && *d <= reach)
         .min_by(|a, b| a.0.total_cmp(&b.0))
-        .map(|(_, i)| i)
+        .map(|(d, i)| (i, d))
 }
 
 /// Names of the faces holding each point within modelling tolerance (any body; empty when none
