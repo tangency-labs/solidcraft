@@ -2006,6 +2006,11 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         return false;
     }
     let mut enter = false;
+    if super::shows_other_side(app, d)
+        && let Kind::Construct { other_side: Some(other_side), .. } = &mut d.kind
+    {
+        return render(host, [Field::toggle("other_side", "Other side", other_side)]);
+    }
     let scale_was_per_axis = matches!(d.kind, Kind::Scale { per_axis: true, .. });
     if let Some(fields) = super::tool_definitions::fields(d) {
         let mut enter = render(host, fields);
@@ -2333,7 +2338,9 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         }
         k @ Kind::Move { .. } => {
             enter |= crate::dialogs_move::rows(host, k, &move_constraint);
+            enter |= crate::dialogs_move::pivot_rows(host, &d.kind, &d.inputs, &mut d.extra);
             crate::dialogs_move::kept_axis_note(host, &d.inputs, &d.extra);
+            crate::dialogs_move::welded_note(host, app, d);
             if shared {
                 render(
                     host,
