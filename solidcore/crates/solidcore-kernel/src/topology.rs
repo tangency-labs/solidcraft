@@ -57,7 +57,7 @@ pub mod loopuse;
 pub mod part_file;
 pub mod proto_topology;
 pub mod shell;
-mod stamped;
+pub(crate) mod stamped;
 #[allow(clippy::module_inception)]
 pub mod topology;
 pub mod topology_traverser;
@@ -1894,6 +1894,13 @@ impl Brep {
     /// also updates the entities, is unit `topology.brep_*`).
     pub fn set_tolerance(&mut self, tolerance: f64) {
         *self.tolerance = tolerance;
+    }
+
+    /// (not upstream) The identity of this B-rep value: the same for as long as it lives,
+    /// whatever is written to it, and no other live value's ([`stamped`]). A copy, or another
+    /// B-rep put in its place, is another value.
+    pub(crate) fn value_identity(&self) -> Origin {
+        self.key.origin().clone()
     }
 
     /// The identity the B-rep is attributed and notified under (an `SmBrep*`).
