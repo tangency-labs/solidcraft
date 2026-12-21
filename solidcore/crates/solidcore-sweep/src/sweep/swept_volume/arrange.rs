@@ -131,11 +131,14 @@ fn nearest(c: &[P2; 4], p: P2) -> (f64, f64) {
     }
 }
 
+/// Cuts of a segment: each its parameter and the point it is at.
+type Cuts = Vec<(f64, P2)>;
+
 /// Where `a` and `b` lie along each other over a stretch (two corners at one distance from a
 /// whole turn's centre trace one circle): the cuts on each where the other's ends lie on it, each
 /// with that end. `None` where they do not (they meet at most at points, or not at all). Every
 /// point of such a stretch is a crossing, so the crossings are not looked for between them.
-fn overlap(a: &[P2; 4], b: &[P2; 4], eps: f64) -> Option<(Vec<(f64, P2)>, Vec<(f64, P2)>)> {
+fn overlap(a: &[P2; 4], b: &[P2; 4], eps: f64) -> Option<(Cuts, Cuts)> {
     let on = |c: &[P2; 4], p: P2| -> Option<f64> {
         let (u, d) = nearest(c, p);
         (d <= eps).then_some(u)
