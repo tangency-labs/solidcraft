@@ -1,25 +1,26 @@
 //! What changed between two saved designs, in 3D: which bodies were added, removed or changed,
 //! and which pieces of each changed body's surface moved.
 //!
-//! Works on display meshes: the preview a design file keeps when this build saved it, or else the
-//! meshes of the design evaluated here (read from its bytes, never opened for editing), so a big
+//! Each design is read from its bytes (never opened for editing) and evaluated here, so a big
 //! design, one saved by another release or one in an older format compares too.
-//! Bodies are matched by name, then leftovers by a similarity score (volume, area, centroid, box).
-//! For a matched pair every triangle of each side is measured against the other side's surface
-//! (a [`TriangleTree`]): within the tolerance it is unchanged, beyond it changed. Triangles that
-//! straddle the two are split into four, down to about twice the tolerance, so a thin change such
-//! as a chamfer along one edge is highlighted tightly instead of painting a whole flat face. No
-//! Booleans: two versions of one part share almost every surface, the case Booleans handle worst.
+//! Bodies are matched by name, then leftovers by a similarity score (volume, area, centre and box,
+//! measured on the exact faces). For a matched pair each side's display triangles, the pieces it
+//! is drawn with, are measured at their corners, edge midpoints and centre against the other
+//! side's exact faces: within the tolerance unchanged, beyond it changed. Triangles that straddle
+//! the two are split into four, down to about twice the tolerance, so a thin change such as a
+//! chamfer along one edge is highlighted tightly instead of painting a whole flat face. A mesh
+//! body has no exact faces, so its triangles are its surface. No Booleans: two versions of one
+//! part share almost every surface, the case Booleans handle worst.
 //! This compares shapes. A feature-by-feature compare of the two timelines (#7683) answers a
 //! different question about the same pair of designs: what was edited, not what the part became.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
-use solidcraft_doc::MeshData;
+use solidcraft_doc::{MeshData, ModelBody, ModelState};
 use solidcraft_geom::compare::TriangleTree;
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb3, Mesh};
@@ -86,74 +87,68 @@ const MAX_PAIRS: usize = 1_000_000;
 /// The similarity a renamed pair needs to count as the same body.
 const SIMILAR: f64 = 0.5;
 /// Triangles classified between two checks for a stop.
-const ASK_EVERY: usize = 4096;
+const ASK_EVERY: usize = 256;
 /// What a comparison stopped part way says.
 const STOPPED: &str = "the comparison was stopped";
 
 type Tri = [Vec3; 3];
 
-struct Body {
+/// One body of one version: its exact faces, which the other version is measured against, and
+/// the triangles it is drawn with, which become the coloured pieces.
+struct Body<'a> {
     name: String,
+    models: Vec<&'a ModelBody>,
     tris: Vec<Tri>,
+    /// Measured on the exact faces.
     volume: f64,
     area: f64,
     centroid: Vec3,
     bbox: Aabb3,
 }
 
-impl Body {
-    fn new(name: String, tris: Vec<Tri>) -> Body {
-        let mut bbox = Aabb3::EMPTY;
-        tris.iter().flatten().for_each(|p| bbox.add(*p));
-        let o = bbox.center();
-        let (mut volume, mut area, mut weighted) = (0.0, 0.0, Vec3::ZERO);
-        for [a, b, c] in &tris {
-            volume += (*a - o).dot((*b - o).cross(*c - o)) / 6.0;
-            let s = (*b - *a).cross(*c - *a).len() * 0.5;
-            area += s;
-            weighted += (*a + *b + *c) * (s / 3.0);
-        }
-        let centroid = if area > 0.0 { weighted / area } else { o };
-        Body { name, tris, volume, area, centroid, bbox }
-    }
+/// The triangles `body` is drawn with, for the coloured pieces; nothing is decided with them.
+fn display_triangles(body: &ModelBody) -> Vec<Tri> {
+    let mesh = body.mesh();
+    let at = |i: u32| mesh.positions.get(i as usize).copied();
+    mesh.triangles
+        .iter()
+        .filter_map(|&[i, j, k]| Some([at(i)?, at(j)?, at(k)?]))
+        .filter(|t| t.iter().all(|p| p.x.is_finite() && p.y.is_finite() && p.z.is_finite()))
+        .collect()
 }
 
-/// The bodies of one version, grouped by name; `Err` for malformed meshes.
-fn bodies(meshes: &[MeshData], label: &str, limited: &mut bool) -> Result<Vec<Body>, String> {
-    let mut groups: BTreeMap<&str, Vec<&MeshData>> = BTreeMap::new();
-    for m in meshes {
+/// The bodies of one version, grouped by name, each measured on its exact faces. `label` names
+/// the side in messages.
+fn bodies<'a>(models: &'a [ModelBody], label: &str, limited: &mut bool) -> Result<Vec<Body<'a>>, String> {
+    let mut groups: BTreeMap<&str, Vec<&ModelBody>> = BTreeMap::new();
+    for m in models {
         groups.entry(m.name.as_str()).or_default().push(m);
     }
     let mut out = Vec::new();
     let mut used = 0usize;
-    for (name, parts) in groups {
-        let count = parts.iter().fold(0usize, |n, m| n.saturating_add(m.triangles.len() / 3));
-        if count == 0 {
+    for (name, models) in groups {
+        if crate::cmd::caller_cancelled() {
+            return Err(STOPPED.into());
+        }
+        let tris: Vec<Tri> = models.iter().flat_map(|m| display_triangles(m)).collect();
+        if tris.is_empty() {
             continue;
         }
-        if used.saturating_add(count) > MAX_INPUT {
+        if used.saturating_add(tris.len()) > MAX_INPUT {
             *limited = true;
             continue;
         }
-        used += count;
-        let mut tris = Vec::with_capacity(count);
-        for m in parts {
-            if !m.positions.len().is_multiple_of(3) || !m.triangles.len().is_multiple_of(3) {
-                return Err(format!("version {label}: body \"{name}\" has a malformed mesh"));
-            }
-            let point = |i: u32| -> Result<Vec3, String> {
-                let xyz = (i as usize).checked_mul(3).and_then(|k| m.positions.get(k..k.checked_add(3)?));
-                match xyz {
-                    Some(&[x, y, z]) if x.is_finite() && y.is_finite() && z.is_finite() => Ok(Vec3::new(x, y, z)),
-                    Some(&[_, _, _]) => Err(format!("version {label}: body \"{name}\" has a coordinate that is not a number")),
-                    _ => Err(format!("version {label}: body \"{name}\" refers to a vertex it doesn't have")),
-                }
-            };
-            for &[i, j, k] in m.triangles.as_chunks::<3>().0 {
-                tris.push([point(i)?, point(j)?, point(k)?]);
-            }
+        used += tris.len();
+        let (mut volume, mut area, mut weighted, mut bbox) = (0.0, 0.0, Vec3::ZERO, Aabb3::EMPTY);
+        for m in &models {
+            let at = solidcraft_kernel::measure_mass(&m.body).map_err(|e| format!("version {label}: body \"{name}\" can't be measured: {e}"))?;
+            volume += at.volume;
+            area += at.area;
+            weighted += at.centroid * at.area;
+            bbox = bbox.union(&at.bbox);
         }
-        out.push(Body::new(name.to_string(), tris));
+        let centroid = if area > 0.0 { weighted / area } else { bbox.center() };
+        out.push(Body { name: name.to_string(), models, tris, volume, area, centroid, bbox });
     }
     Ok(out)
 }
@@ -177,9 +172,35 @@ fn longest_edge(t: &Tri) -> f64 {
     t[0].dist(t[1]).max(t[1].dist(t[2])).max(t[2].dist(t[0]))
 }
 
+/// The surface the other version's triangles are measured against.
+enum Surface<'a> {
+    /// A B-rep's exact faces, one query a body of the group, and their box grown by the tolerance.
+    Exact(Vec<solidcraft_kernel::query::Query<'a>>, Aabb3),
+    /// A mesh body, whose triangles are its surface.
+    Mesh(TriangleTree),
+}
+
+impl<'a> Surface<'a> {
+    fn of(body: &Body<'a>, tol: f64) -> Surface<'a> {
+        if body.models.iter().any(|m| m.body.is_mesh()) {
+            return Surface::Mesh(tree(&body.tris));
+        }
+        let queries = body.models.iter().map(|&m| solidcraft_kernel::query::Query::of(&m.body)).collect();
+        Surface::Exact(queries, body.bbox.inflated(tol))
+    }
+
+    /// Whether `p` lies within `tol` of the surface.
+    fn near(&self, p: Vec3, tol: f64) -> bool {
+        match self {
+            Surface::Exact(queries, reach) => reach.contains(p) && queries.iter().any(|q| !q.faces_at(p, tol).is_empty()),
+            Surface::Mesh(tree) => matches!(tree.nearest(p), Some((d, _)) if d <= tol),
+        }
+    }
+}
+
 /// Sorts one side's triangles into unchanged and changed by their distance to `other`.
-struct Classifier<'a> {
-    other: &'a TriangleTree,
+struct Classifier<'a, 'b> {
+    other: &'a Surface<'b>,
     tol: f64,
     subdivide: bool,
     /// Output triangles this side may still add by splitting.
@@ -187,11 +208,14 @@ struct Classifier<'a> {
     limited: &'a mut bool,
     /// The caller stopped the work (its time limit, or a cancel): what is classified is incomplete.
     stopped: bool,
+    /// Points already measured: neighbouring triangles share corners and edge midpoints.
+    seen: HashMap<[u64; 3], bool>,
 }
 
-impl Classifier<'_> {
-    fn far(&self, p: Vec3) -> bool {
-        !matches!(self.other.nearest(p), Some((d, _)) if d <= self.tol)
+impl Classifier<'_, '_> {
+    fn far(&mut self, p: Vec3) -> bool {
+        let (other, tol) = (self.other, self.tol);
+        *self.seen.entry(key(p)).or_insert_with(|| !other.near(p, tol))
     }
 
     fn run(&mut self, tris: &[Tri], same: &mut Vec<Tri>, changed: &mut Vec<Tri>) {
@@ -302,11 +326,10 @@ fn piece(side: Side, body: &str, change: Change, tris: &[Tri]) -> Piece {
     Piece { side, body: body.to_string(), change, mesh }
 }
 
-/// Compares two versions' display meshes, one [`MeshData`] or more per body (meshes with one name
-/// are one body). `tolerance`: None = 0.1% of the combined box diagonal, clamped to [0.001, 1.0]
-/// mm. Stops with an error when the work it runs under is stopped ([`compare_design_bytes`]'s time
-/// limit, or a cancel).
-pub fn compare_versions(a: &[MeshData], b: &[MeshData], tolerance: Option<f64>) -> Result<VersionCompare, String> {
+/// Compares two versions' evaluated bodies (bodies with one name are one body). `tolerance`: None
+/// = 0.1% of the combined box diagonal, clamped to [0.001, 1.0] mm. Stops with an error when the
+/// work it runs under is stopped ([`compare_design_bytes`]'s time limit, or a cancel).
+pub fn compare_versions(a: &[ModelBody], b: &[ModelBody], tolerance: Option<f64>) -> Result<VersionCompare, String> {
     let mut limited = false;
     let bodies_a = bodies(a, "A", &mut limited)?;
     let bodies_b = bodies(b, "B", &mut limited)?;
@@ -379,13 +402,13 @@ pub fn compare_versions(a: &[MeshData], b: &[MeshData], tolerance: Option<f64>) 
     let mut pieces = Vec::new();
     let mut rows = Vec::new();
     for (x, y) in &pairs {
-        let (tree_a, tree_b) = (tree(&x.tris), tree(&y.tris));
+        let (surface_a, surface_b) = (Surface::of(x, tol), Surface::of(y, tol));
         let (mut same_a, mut changed_a, mut same_b, mut changed_b) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for (tris, other, subdivide, budget, same, changed) in [
-            (&x.tris, &tree_b, sub_a, &mut budget_a, &mut same_a, &mut changed_a),
-            (&y.tris, &tree_a, sub_b, &mut budget_b, &mut same_b, &mut changed_b),
+            (&x.tris, &surface_b, sub_a, &mut budget_a, &mut same_a, &mut changed_a),
+            (&y.tris, &surface_a, sub_b, &mut budget_b, &mut same_b, &mut changed_b),
         ] {
-            let mut c = Classifier { other, tol, subdivide, budget, limited: &mut limited, stopped: false };
+            let mut c = Classifier { other, tol, subdivide, budget, limited: &mut limited, stopped: false, seen: HashMap::new() };
             c.run(tris, same, changed);
             if c.stopped {
                 return Err(STOPPED.into());
@@ -424,17 +447,17 @@ pub fn compare_versions(a: &[MeshData], b: &[MeshData], tolerance: Option<f64>) 
 }
 
 /// Compares two design files' bytes (containers or plain JSON designs) with
-/// [`compare_versions`], all of it stopped once `time_limit` has passed. Each side uses the
-/// preview its file keeps when this build wrote it, or else the design read and evaluated here,
-/// with the model its file keeps when that is this design's. Nothing is opened for editing, saved
-/// or locked, so a design in an older format, or one open somewhere else, compares as it is.
-/// Features that fail to rebuild are named in `warnings`: their bodies are missing from that side.
+/// [`compare_versions`], all of it stopped once `time_limit` has passed. Each design is read and
+/// evaluated here, with the model its file keeps when that is this design's. Nothing is opened for
+/// editing, saved or locked, so a design in an older format, or one open somewhere else, compares
+/// as it is. Features that fail to rebuild are named in `warnings`: their bodies are missing from
+/// that side.
 pub fn compare_design_bytes(a: &[u8], b: &[u8], tolerance: Option<f64>, time_limit: Duration) -> Result<VersionCompare, String> {
     let (result, late) = crate::cmd::within_time(time_limit, || {
-        let (meshes_a, mut warnings) = design_meshes(a, "A")?;
-        let (meshes_b, more) = design_meshes(b, "B")?;
+        let (state_a, mut warnings) = design_state(a, "A")?;
+        let (state_b, more) = design_state(b, "B")?;
         warnings.extend(more);
-        let mut r = compare_versions(&meshes_a, &meshes_b, tolerance)?;
+        let mut r = compare_versions(&state_a.bodies, &state_b.bodies, tolerance)?;
         r.warnings = warnings;
         Ok(r)
     });
@@ -445,11 +468,8 @@ pub fn compare_design_bytes(a: &[u8], b: &[u8], tolerance: Option<f64>, time_lim
     result
 }
 
-/// One design's display meshes, and what to warn about them. `label` names the side in messages.
-fn design_meshes(bytes: &[u8], label: &str) -> Result<(Vec<MeshData>, Vec<String>), String> {
-    if let Some(preview) = crate::io::read_design_preview(bytes) {
-        return Ok((preview.meshes, Vec::new()));
-    }
+/// One design evaluated, and what to warn about it. `label` names the side in messages.
+fn design_state(bytes: &[u8], label: &str) -> Result<(Arc<ModelState>, Vec<String>), String> {
     let read = if crate::io::is_design_container(bytes) {
         crate::io::read_design_with_model(bytes)
     } else {
@@ -465,15 +485,8 @@ fn design_meshes(bytes: &[u8], label: &str) -> Result<(Vec<MeshData>, Vec<String
     if !failed.is_empty() {
         warnings.push(format!("version {label}: features that don't rebuild here, so their bodies are left out: {}", failed.join(", ")));
     }
-    let world = s.world_state().map_err(|e| format!("version {label}: {e}"))?;
-    let mut meshes = Vec::with_capacity(world.bodies.len());
-    for body in &world.bodies {
-        if crate::cmd::caller_cancelled() {
-            return Err(STOPPED.into());
-        }
-        meshes.push(crate::cmd::mesh_data(&s.doc, body, &body.mesh()));
-    }
-    Ok((meshes, warnings))
+    let state = s.world_state().map_err(|e| format!("version {label}: {e}"))?;
+    Ok((state, warnings))
 }
 
 #[cfg(test)]

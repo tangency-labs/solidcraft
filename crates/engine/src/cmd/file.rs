@@ -4609,7 +4609,7 @@ fn placed_copy(
 }
 
 /// `body`'s mesh `mesh`, in the design's coordinates, as mesh data with the body's name and colour.
-pub(crate) fn mesh_data(doc: &Document, body: &solidcraft_doc::ModelBody, mesh: &solidcraft_geom::Mesh) -> solidcraft_doc::MeshData {
+pub(super) fn mesh_data(doc: &Document, body: &solidcraft_doc::ModelBody, mesh: &solidcraft_geom::Mesh) -> solidcraft_doc::MeshData {
     solidcraft_doc::MeshData {
         name: body.name.clone(),
         positions: mesh.positions.iter().flat_map(|p| [p.x, p.y, p.z]).collect(),

@@ -211,7 +211,6 @@ pub(crate) use file::READER_MESSAGE;
 pub(crate) use file::UP_MESSAGE;
 pub(crate) use file::import::realign_imports;
 pub(crate) use file::mesh_crease_angle;
-pub(crate) use file::mesh_data;
 pub(crate) use file::names_form;
 pub use file::open_steps::OpenSteps;
 pub use file::runs_plugin_exporter;
