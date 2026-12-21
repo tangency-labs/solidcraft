@@ -6320,6 +6320,70 @@ mod tests {
         400.0 - 25.0 * std::f64::consts::PI
     }
 
+    /// #34054's sheet: A, the 20 × 20 square with its Ø10 hole (400 − 25π), and `filler` made by
+    /// `make` from the hole's sketch `H` and sewn into the hole: one body A.
+    fn sewn_into_the_hole(s: &mut Session, make: &str, params: Value) {
+        untrim_sheet(s, "A", 0.0, true);
+        let mut p = params;
+        p["sketch"] = json!("HA");
+        p["body_name"] = json!("Filler");
+        run(s, make, p);
+        run(s, "surface.stitch", json!({"bodies": ["A", "Filler"], "allow_open": true}));
+        let st = s.world_state().unwrap();
+        assert!(st.body("Filler").is_none() && st.body("A").unwrap().body.is_surface(), "one sheet A");
+    }
+
+    /// #34054, the issue's design: a Ø10 disc patched into the hole lies on the square's plane, so
+    /// Untrim in place merges it in: one face of 20 · 20 = 400 mm², nothing said. 0.68.0 refused
+    /// ("another face uses its hole's edges"). The outer boundary restored too gives the same face
+    /// (the square is its own span).
+    #[test]
+    fn untrim_in_place_merges_a_disc_sewn_into_the_hole() {
+        for outer in [false, true] {
+            let mut s = Session::default();
+            sewn_into_the_hole(&mut s, "surface.patch", json!({}));
+            let reply = run(&mut s, "surface.untrim", json!({"face": {"body": "A", "point": [2, 2, 0]}, "in_place": true, "outer": outer}));
+            assert!(reply["warning"].is_null(), "{outer}: {reply}");
+            assert!((area(&s, "A") - 400.0).abs() < 1e-9, "{outer}: {}", area(&s, "A"));
+            assert_eq!(s.world_state().unwrap().body("A").unwrap().body.face_count(), 1, "{outer}");
+        }
+    }
+
+    /// #34054: a tube (radius 5, 5 high) extruded from the hole's circle and sewn into it is not on
+    /// the plane: Untrim in place restores the square (400) and keeps the tube (2π · 5 · 5 = 50π),
+    /// its bottom edge free, and says so naming the tube's face and body A.
+    #[test]
+    fn untrim_in_place_leaves_a_tube_sewn_into_the_hole_free_and_says_so() {
+        let mut s = Session::default();
+        sewn_into_the_hole(&mut s, "surface.extrude", json!({"distance": 5}));
+        let reply = run(&mut s, "surface.untrim", json!({"face": {"body": "A", "point": [2, 2, 0]}, "in_place": true}));
+        let said = reply["warning"].as_str().unwrap_or_default();
+        assert!(said.contains("of `A` is left with free edges where it was sewn to the untrimmed face"), "{reply}");
+        assert!(said.starts_with("Untrim: face "), "{said}");
+        let want = 400.0 + 50.0 * std::f64::consts::PI;
+        assert!((area(&s, "A") - want).abs() < want * 1e-3, "{} vs {want}", area(&s, "A")); // (measured on meshes)
+        assert_eq!(s.world_state().unwrap().body("A").unwrap().body.face_count(), 2);
+    }
+
+    /// #34054: 0.69.0 untrimmed the issue's sheet in place with its outer boundary restored by
+    /// leaving the disc sewn into the hole free over the restored square: two faces, 400 + 25π
+    /// (478.540). Opened here, the design shows what 0.69.0 saved, the recheck says it came out
+    /// differently, and undo shows it rebuilt: the disc merged in, one face of 400 mm² (derived in
+    /// [`untrim_in_place_merges_a_disc_sewn_into_the_hole`]).
+    #[test]
+    fn an_untrim_in_place_over_a_sewn_disc_saved_by_0_69_0_says_it_came_out_differently() {
+        let saved = 400.0 + 25.0 * std::f64::consts::PI;
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/untrim-sewn-disc-outer-0.69.0.sc");
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut opened, "doc.open", json!({"path": path}));
+        assert!((area(&opened, "A") - saved).abs() < 1e-6, "shown as 0.69.0 saved it at first: {}", area(&opened, "A"));
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(said.contains("came out differently"), "{said}");
+        run(&mut opened, "edit.undo", json!({}));
+        assert!((area(&opened, "A") - 400.0).abs() < 1e-9, "rebuilt as built here: {}", area(&opened, "A"));
+        assert_eq!(opened.world_state().unwrap().body("A").unwrap().body.face_count(), 1);
+    }
+
     /// #34052, the issue's design: sheets A (z = 0) and B (z = 30), each 400 − 25π with its hole,
     /// untrimmed in place by one feature with `faces`: both whole squares again, 20 · 20 = 400,
     /// still two bodies. One undo step takes both back, redo restores both; the saved feature

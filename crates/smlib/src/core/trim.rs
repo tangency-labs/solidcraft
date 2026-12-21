@@ -39,7 +39,8 @@ pub(super) fn nearest_within(distances: impl IntoIterator<Item = Option<f64>>, t
 /// surface: the holes nearest `holes` (all of them for `None`) taken away and its outer boundary
 /// as `outer` says (kept, back on the surface's parameter box, or full: grown where it closes).
 /// The face alone, or with `in_place` the
-/// whole body with it replaced ([`solidcore_ops::untrim::untrim_face`]).
+/// whole body with it replaced ([`solidcore_ops::untrim::untrim_face_noted`]), with the record
+/// faces (indices into the body's own order) it left with free edges.
 ///
 /// The picks are the capi's: the face nearest `point` as it is trimmed
 /// ([`solidcore_ops::Body::face_distances_within`]), and per hole point the inner loop of that
@@ -52,7 +53,7 @@ pub(crate) fn untrim_face(
     holes: Option<&[[f64; 3]]>,
     outer: impl Into<solidcore_ops::untrim::Outer>,
     in_place: bool,
-) -> Result<Body> {
+) -> Result<(Body, Vec<usize>)> {
     let outer = outer.into();
     let n_holes = holes.map(<[_]>::len);
     if !point.iter().all(|x| x.is_finite())
@@ -104,7 +105,18 @@ pub(crate) fn untrim_face(
         }
     }
     let which = if holes.is_some() { solidcore_ops::untrim::Holes::Along(&along) } else { solidcore_ops::untrim::Holes::All };
-    ops_as(CALL, &[("brep", body)], refused, || solidcore_ops::untrim::untrim_face(body, &order, face, which, outer, in_place))
+    ops_as(CALL, &[("brep", body)], untrim_error, || solidcore_ops::untrim::untrim_face_noted(body, &order, face, which, outer, in_place))
+        .map(|u| (u.body, u.freed))
+}
+
+/// solidcore-ops' refusal of an Untrim as this crate words it: a face it cannot untrim so is
+/// [`Error::Unported`] with ops' reason, kept for the application to show; the rest as
+/// solidcore-ops' calls are worded ([`refused`]).
+fn untrim_error(call: &'static str, e: solidcore_ops::Error, detail: Option<String>) -> Error {
+    match e {
+        solidcore_ops::Error::Unsupported(why) => Error::Unported(why),
+        e => refused(call, e, detail),
+    }
 }
 
 /// `smlib_extend_sheet`: the sheet `sheet` continued `distance` past the side of its surface's

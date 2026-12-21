@@ -1468,6 +1468,9 @@ fn untrim_faces(doc: &Document, st: &mut ModelState, f: &Feature, picks: &[&Face
     // said so (#34053).
     let mut span_only: Vec<FaceAt> = Vec::new();
     let mut again: Vec<&FaceAt> = Vec::new();
+    // The faces an untrim in place left with free edges, by body (#34054): a face sewn into a
+    // hole taken away that isn't on the face's surface, or sewn along a boundary rebuilt.
+    let mut freed: Vec<(String, Vec<String>)> = Vec::new();
     let mut one = |mb: &ModelBody, fi: usize, pick: &FaceAt, replace: bool| -> Result<Traced> {
         if ask.outer == kernel::UntrimOuter::Full {
             // as the kernel decides: a face held as its analytic cylinder, cone, sphere or
@@ -1483,7 +1486,19 @@ fn untrim_faces(doc: &Document, st: &mut ModelState, f: &Feature, picks: &[&Face
             None => kernel::UntrimHoles::All,
             Some(points) => kernel::UntrimHoles::At(points),
         };
-        Ok(mb.traced().then(kernel::untrim(&mb.body, fi, which, ask.outer, replace)?))
+        let (made, left) = kernel::untrim_noted(&mb.body, fi, which, ask.outer, replace)?;
+        if !left.is_empty() {
+            let names = crate::naming::face_names(mb);
+            let labels = left.iter().map(|&g| match names.get(g).filter(|n| !n.is_empty()) {
+                Some(name) => format!("face {name}"),
+                None => format!("face {}", g + 1),
+            });
+            match freed.iter_mut().find(|(body, _)| *body == mb.name) {
+                Some((_, faces)) => faces.extend(labels),
+                None => freed.push((mb.name.clone(), labels.collect())),
+            }
+        }
+        Ok(mb.traced().then(made))
     };
     // The surface bodies untrimmed where they are, in the order first picked, each with its
     // picks; every other pick is copied out.
@@ -1581,6 +1596,10 @@ fn untrim_faces(doc: &Document, st: &mut ModelState, f: &Feature, picks: &[&Face
     }
     for pick in again {
         append_warning(warning, format!("Untrim: `{}` at {} picks a face already picked: it is untrimmed once.", pick.body, pick.point.0));
+    }
+    for (body, faces) in freed {
+        let (are, they) = if faces.len() == 1 { ("is", "it was") } else { ("are", "they were") };
+        append_warning(warning, format!("Untrim: {} of `{body}` {are} left with free edges where {they} sewn to the untrimmed face.", faces.join(", ")));
     }
     for pick in span_only {
         append_warning(

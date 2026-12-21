@@ -1,0 +1,1 @@
+split: Untrim in place merges a face sewn into a hole it takes away into the untrimmed face where that face lies on its surface (#34054): a restored outer boundary no longer leaves the sewn patch lying free over it
