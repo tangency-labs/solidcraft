@@ -825,6 +825,25 @@ pub fn copy_faces(body: &Body, at: &[Vec3]) -> Result<Body> {
     taken(body, r, &chosen.into_iter().map(|f| (f, false)).collect::<Vec<_>>())
 }
 
+/// A body's faces as a surface body: the same faces, edges, vertices, shells and regions in the
+/// same order, every bounded region empty space (void) instead of material. A closed solid
+/// becomes a closed surface, which [`Body::is_surface`] reads by its regions (no material
+/// region); a surface body comes back as it is. Its history is over `[body]`: each face and edge
+/// the body's, kept.
+pub fn as_surface(body: &Body) -> Result<Body> {
+    body.require_brep("as surface")?;
+    let r = body.record();
+    let mut out = r.clone();
+    // A closed shell bounds a region on each side, so the regions stay; the one inside is empty.
+    for region in out.regions.iter_mut().skip(1) {
+        region.void = true;
+    }
+    let faces = (0..out.faces.len()).map(|f| record::from_face(0, f, Change::Kept)).collect();
+    let h = record_history(&out, 1, faces, |e, _, _| vec![EdgeOrigin::Edge { operand: 0, edge: e }]);
+    let (result, same) = record_body(&out)?;
+    with_history(result, same, h, &record::counts(&[body]))
+}
+
 /// Face `face` of a body alone, as a surface body of one face (its edges and vertices only).
 pub(crate) fn face_sheet(body: &Body, face: usize) -> Result<Body> {
     body.require_brep("face sheet")?;
@@ -5940,6 +5959,31 @@ mod tests {
         assert!(rel(measure(&t).unwrap().area, 30.0) < 1e-9);
         let t = trim(&s, &crate::SplitTool::Plane(pl), Vec3::new(8.0, 5.0, 0.0)).unwrap();
         assert!(rel(measure(&t).unwrap().area, 70.0) < 1e-9);
+    }
+
+    /// A tool that misses the whole surface is `None` from the trim that asks, for callers that
+    /// go on with the surface as it is (Surface Extend's up-to cuts read the refusal's words
+    /// before, #32938), and the same refusal in the same words from the trim that does not; a
+    /// tool that cuts is the same trim from both.
+    #[test]
+    fn a_trim_tells_a_tool_that_misses_without_its_words() {
+        let r = Region2 {
+            outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), Vec2::new(10.0, 10.0), Vec2::new(0.0, 10.0)]),
+            holes: vec![],
+        };
+        let s = patch_region(&Plane::XY, &r).unwrap();
+        let keep = [Vec3::new(1.0, 5.0, 0.0)];
+        let beside = crate::SplitTool::Plane(Plane::new(Vec3::new(30.0, 0.0, 0.0), Vec3::Y, Vec3::Z).unwrap());
+        assert!(crate::surface_trim::trim_keep_if_crossed(&s, &beside, crate::TrimKeep::Regions(&keep)).unwrap().is_none());
+        assert_eq!(
+            crate::trim_keep(&s, &beside, crate::TrimKeep::Regions(&keep)).unwrap_err(),
+            KernelError::Invalid("the tool does not cross the selected faces".into())
+        );
+        let across = crate::SplitTool::Plane(Plane::new(Vec3::new(3.0, 0.0, 0.0), Vec3::Y, Vec3::Z).unwrap());
+        let asked = crate::surface_trim::trim_keep_if_crossed(&s, &across, crate::TrimKeep::Regions(&keep)).unwrap().unwrap();
+        let plain = crate::trim_keep(&s, &across, crate::TrimKeep::Regions(&keep)).unwrap();
+        assert!(rel(measure(&asked).unwrap().area, 30.0) < 1e-9);
+        assert!(rel(measure(&plain).unwrap().area, 30.0) < 1e-9);
     }
 
     #[test]
