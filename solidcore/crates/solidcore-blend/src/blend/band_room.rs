@@ -599,7 +599,8 @@ pub fn band_room(k: &Kernel, b: &mut Brep, e: EdgeId, stations: &[f64]) -> Resul
 /// # Errors
 /// [`SolidError::RoundRefused`] with [`RoundRefusal::RoomRunsOut`] (the station, and the
 /// room's lower end there as the largest radius proved to fit); [`SolidError::InvalidInput`]
-/// for a station outside [0, 1] or a law that is not a B-spline radius; those of the room's
+/// for a station outside [0, 1], a law that is not a B-spline radius, or one whose weights
+/// are not positive or whose rounding bound overflows; those of the room's
 /// measure (not [`band_room`]'s refusals: an end that leans is not judged) and of the law's
 /// evaluation.
 pub fn law_fits_band(
@@ -659,7 +660,8 @@ pub fn law_fits_band(
 /// de Boor's scheme within `gamma_rounds` of its control values (#35677): the numerator is
 /// off by at most `gamma max |x_h|`, the weight by `gamma max w`, and the quotient by those
 /// over the least weight, the radius itself being at most `max |x_h / w|`; one more rounding
-/// for the division.
+/// for the division. A bound that overflows (control radii near the largest float over a
+/// small weight) is refused rather than let every radius through.
 fn rational_radius_error(points: &[crate::nurbs::math::CPoint], rounds: usize) -> Result<f64> {
     let (mut most_h, mut most_r, mut most_w, mut least_w) =
         (0.0_f64, 0.0_f64, 0.0_f64, f64::INFINITY);
@@ -677,7 +679,14 @@ fn rational_radius_error(points: &[crate::nurbs::math::CPoint], rounds: usize) -
         least_w = least_w.min(w);
     }
     let g = gamma(rounds + 1);
-    Ok(g * (most_h + most_r * most_w) / least_w * (1.0 + gamma(3)))
+    let bound = g * (most_h + most_r * most_w) / least_w * (1.0 + gamma(3));
+    if !bound.is_finite() {
+        return Err(SolidError::invalid_input(
+            OP,
+            "the law's rounding has a finite bound",
+        ));
+    }
+    Ok(bound)
 }
 
 #[cfg(test)]
