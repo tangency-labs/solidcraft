@@ -811,7 +811,8 @@ mod tests {
         let (_, picked_rim) = pick(&mut app, sheet, Vec2::new(200.0, 159.0), 2.0, true).unwrap().expect("boss top rim hit on sheet");
         let (_, picked_bottom) = pick(&mut app, sheet, Vec2::new(200.0, 141.0), 2.0, true).unwrap().expect("plate bottom hit on sheet");
         assert!(matches!(picked_rim.shape, Shape::Straight(_)), "edge-on rim draws straight: {:?}", picked_rim.shape);
-        let kind = kind_for(&app, view_id(&view), &[picked_bottom, picked_rim], Vec2::new(260.0, 150.0)).expect("sheet picks make a linear dimension");
+        let kind =
+            kind_for(&app, view_id(&view), &[picked_bottom, picked_rim], Vec2::new(260.0, 150.0)).expect("sheet picks make a linear dimension");
         let added = add(&mut app, &view, kind.clone()).unwrap_or_else(|e| panic!("{kind}: {e}"));
         let value = added["value"].as_f64().unwrap();
         assert!((value - 18.0).abs() < 1e-6, "got {value}, expected 18.0: {added}");
@@ -852,7 +853,8 @@ mod tests {
             ends: None,
         };
         let picks = [picked(foot, Shape::Straight([Vec2::new(-10.0, 0.0), Vec2::new(10.0, 0.0)])), picked(rim, Shape::Round(Vec2::new(0.0, 15.0)))];
-        let kind = kind_for(&app, view_id(&view), &picks, Vec2::new(20.0, 8.0)).unwrap_or_else(|| panic!("no dimension for the rim and the foot: {picks:?}"));
+        let kind = kind_for(&app, view_id(&view), &picks, Vec2::new(20.0, 8.0))
+            .unwrap_or_else(|| panic!("no dimension for the rim and the foot: {picks:?}"));
         let mut app = app;
         let added = add(&mut app, &view, kind.clone()).unwrap_or_else(|e| panic!("{kind}: {e}"));
         let value = added["value"].as_f64().unwrap_or_else(|| panic!("no value in {added}"));
@@ -953,7 +955,11 @@ mod tests {
         let (left, right, boss) = (picked(Vec2::new(160.0, 143.0)), picked(Vec2::new(240.0, 143.0)), picked(Vec2::new(188.0, 155.0)));
         for corner in [&left, &right] {
             assert!(corner.is_part_of_cylinder(), "a corner is part of a cylinder: {corner:?}");
-            assert_eq!(kind_for(&app, view_id(&view), std::slice::from_ref(corner), Vec2::new(200.0, 120.0)), None, "one corner alone measures nothing");
+            assert_eq!(
+                kind_for(&app, view_id(&view), std::slice::from_ref(corner), Vec2::new(200.0, 120.0)),
+                None,
+                "one corner alone measures nothing"
+            );
         }
         assert!(!boss.is_part_of_cylinder(), "the boss is a whole cylinder: {boss:?}");
         let draft = Draft { sheet, revision: 0, view: 0, picks: vec![left.clone()], overall: false, preview: None };
@@ -998,8 +1004,13 @@ mod tests {
             let value = added["value"].as_f64().unwrap_or_else(|| panic!("no value in {added}"));
             assert!((value - want).abs() < 1e-6, "got {value}, expected {want}: {kind}");
         }
-        assert_eq!(kind_for(&app, view_id(&view), std::slice::from_ref(&corner), Vec2::new(150.0, 120.0)), None, "past its end, a corner alone measures nothing");
-        let past = kind_for(&app, view_id(&view), std::slice::from_ref(&boss), Vec2::new(178.0, 175.0)).unwrap_or_else(|| panic!("no kind past the boss's end"));
+        assert_eq!(
+            kind_for(&app, view_id(&view), std::slice::from_ref(&corner), Vec2::new(150.0, 120.0)),
+            None,
+            "past its end, a corner alone measures nothing"
+        );
+        let past = kind_for(&app, view_id(&view), std::slice::from_ref(&boss), Vec2::new(178.0, 175.0))
+            .unwrap_or_else(|| panic!("no kind past the boss's end"));
         assert!(past.get("cylinder").is_some(), "past its end, the boss's Ø: {past}");
         // A lone corner's line waits for a second line only where it shows no length.
         let draft = Draft { sheet, revision: 0, view: 0, picks: vec![corner], overall: false, preview: None };
