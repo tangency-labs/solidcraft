@@ -943,6 +943,28 @@ fn a_library_material_flattens_by_its_closed_form_bend_allowance() {
     }
 }
 
+/// A library pick whose radius is under the material's published minimum says so in the design's length unit: 6061-T6 at
+/// 16 ga is 0.0508 in (1.29032 mm) thick with a minimum of twice that, which an inch design says in inches and a
+/// millimetre design in millimetres.
+#[test]
+fn the_note_about_a_radius_under_the_minimum_names_its_lengths_in_the_designs_unit() {
+    let note = |units: &str| {
+        let mut s = Session::default();
+        s.doc_mut().units = units.into();
+        let made =
+            run(&mut s, "sheet.manage_rules", json!({"name": "AL", "material": "Aluminium 6061-T6", "gauge": "16", "bend_radius": "Thickness"}));
+        made["notes"].to_string()
+    };
+    let mm = note("mm");
+    assert!(mm.contains("the bend radius 1.290 mm is under Aluminium 6061-T6's published minimum of 2.581 mm at 1.290 mm thick"), "{mm}");
+    let inch = note("in");
+    assert!(
+        inch.contains("the bend radius 0.0508 in is under Aluminium 6061-T6's published minimum of 0.1016 in at 0.0508 in thick")
+            && !inch.contains(" mm"),
+        "{inch}"
+    );
+}
+
 #[test]
 fn library_rules_keep_the_values_given_beside_them_and_refuse_what_the_library_lacks() {
     let mut s = Session::default();
