@@ -2359,31 +2359,36 @@ fn made_by(own: &str, stem: &str) -> bool {
 }
 
 /// A face saved as face 0 (`F3:face:0`) of a feature that numbers no face now, as a tangent-end
-/// Surface Loft's one wall before #22436 (#22855): the only face that feature made, if the point
-/// lies on it. Another number meant several faces then, so it asks again.
+/// Surface Loft's one wall before #22436 (#22855): the one wall that feature made, if the point
+/// lies on it. A wall the loft splits at its section's joins now (`F3:side:c1#1` .. `#4`, the
+/// pieces of one round wall) is that one wall: the piece the point lies on. Another number meant
+/// several walls then, so it asks again.
 fn only_face_of_numbered_feature(st: &ModelState, name: &str, p: Vec3) -> Option<FaceHit> {
     let stem = numbered_face_name(name)?;
     if !name.ends_with(":face:0") || !p.is_finite() {
         return None;
     }
-    let mut made = None;
+    let mut made: Option<(usize, &str, Vec<usize>)> = None;
     for (bi, b) in st.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh()) {
         let names = naming::names(b);
         for (face, own) in names.faces.iter().enumerate() {
             if numbered_face_name(own) == Some(stem) {
                 return None;
             }
-            if made_by(own, stem) {
-                if made.is_some() {
-                    return None;
-                }
-                made = Some((bi, face));
+            if !made_by(own, stem) {
+                continue;
+            }
+            match &mut made {
+                None => made = Some((bi, strip_piece(own), vec![face])),
+                Some((on, wall, faces)) if *on == bi && *wall == strip_piece(own) => faces.push(face),
+                Some(_) => return None,
             }
         }
     }
-    let (bi, face) = made?;
+    let (bi, _, faces) = made?;
     let b = st.bodies.get(bi)?;
-    let (_, point) = on_face(b, face, p)?;
+    // A pick on the seam between two pieces lies on both: the first is the wall.
+    let (face, point) = faces.into_iter().find_map(|face| on_face(b, face, p))?;
     Some(FaceHit { body: bi, face, point, verified: naming::names(b).verified(face), on_point: true })
 }
 
