@@ -23,17 +23,18 @@ struct Face {
 /// backslash, which the format reads as continuing on the next line. A name line is not one:
 /// a name may end in a backslash.
 fn continues(line: &str) -> bool {
-    let line = line.trim_end();
+    // A backslash inside a comment continues nothing: the comment ends the line.
+    let line = line.split('#').next().unwrap_or("").trim_end();
     line.ends_with('\\') && matches!(line.split_whitespace().next(), Some("v" | "vn" | "vt" | "vp" | "f" | "l" | "p"))
 }
 
 /// `first`, a line for which [`continues`] is true, joined with the lines after it that its
 /// backslashes continue, one space where each backslash was.
 fn join_continued<'a>(first: &str, rest: &mut impl Iterator<Item = &'a str>) -> String {
-    let mut joined = first.trim_end().trim_end_matches('\\').to_string();
+    let mut joined = first.split('#').next().unwrap_or("").trim_end().trim_end_matches('\\').to_string();
     for next in rest.by_ref() {
         joined.push(' ');
-        let next = next.trim_end();
+        let next = next.split('#').next().unwrap_or("").trim_end();
         match next.strip_suffix('\\') {
             Some(more) => joined.push_str(more),
             None => {
@@ -256,7 +257,7 @@ pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Ve
         // Faces that were all left out are not a file without faces: say what was wrong with them.
         return Err(IoError::Invalid(if face_lines > 0 && bad_lines > 0 {
             format!(
-                "OBJ has no usable faces: {bad_lines} vertex or face line(s) could not be read (a coordinate is not a finite number, or a face has fewer than three corners or names a vertex the file does not have)"
+                "OBJ has no usable faces: {bad_lines} vertex, normal or face line(s) could not be read (a coordinate is not a finite number, a normal does not have three numbers, or a face has fewer than three corners or names a vertex the file does not have)"
             )
         } else {
             "OBJ has no faces".into()
@@ -429,7 +430,10 @@ mod tests {
             assert!(error.starts_with("OBJ has no usable faces: ") && error.contains("could not be read"), "{src:?}: {error}");
         }
         let error = read_obj(b"v nan 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n", "x").unwrap_err().to_string();
-        assert!(error.contains(": 2 vertex or face line(s)"), "{error}");
+        assert!(error.contains(": 2 vertex, normal or face line(s)"), "{error}");
+        // A normal with too few numbers is counted too, and named in the reasons.
+        let error = read_obj(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nvn 0 0\nf 1 2 4\n", "x").unwrap_err().to_string();
+        assert!(error.contains(": 2 vertex, normal or face line(s)") && error.contains("a normal does not have three numbers"), "{error}");
         for src in ["", "v 0 0 0\nv 1 0 0\n", "v 0 0 0\nl 1 1\n", "v nan 0 0\n"] {
             assert_eq!(read_obj(src.as_bytes(), "x").unwrap_err().to_string(), "OBJ has no faces", "{src:?}");
         }
@@ -450,6 +454,13 @@ mod tests {
         assert_eq!((objs[0].name.as_str(), objs[0].triangles.len()), ("C:\\parts\\", 1));
         // A continued last line is the whole file, with nothing after it to join.
         let (objs, _) = read_obj(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3 \\", "x").unwrap();
+        assert_eq!(objs[0].triangles.len(), 1);
+        // A backslash inside a comment ends nothing: the next line is still its own record.
+        let (objs, warnings) = read_obj(b"v 0 0 0\nv 1 0 0\nv 0 1 0 # note \\\nf 1 2 3\n", "x").unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(objs[0].triangles.len(), 1, "a comment's backslash does not swallow the face");
+        // A comment after a real continuation is dropped, and the next line still joins.
+        let (objs, _) = read_obj(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 \\\n3 # done\n", "x").unwrap();
         assert_eq!(objs[0].triangles.len(), 1);
     }
 
