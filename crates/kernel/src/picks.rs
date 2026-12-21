@@ -11,7 +11,7 @@ use solidcraft_kernel_api::FacePicks;
 use solidcraft_kernel_api::record::Vec3;
 use solidcraft_kernel_api::{Mesh, OpKind};
 
-pub use solidcraft_kernel_api::picks::{CylinderFace, EdgeCircle, FieldKind, PieceSides};
+pub use solidcraft_kernel_api::picks::{CylinderFace, CylinderStart, EdgeCircle, FieldKind, PieceSides};
 
 #[cfg(not(feature = "solidcore"))]
 use crate::stub::{NO_KERNEL, unanswered};
