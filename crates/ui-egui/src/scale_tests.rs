@@ -1333,6 +1333,41 @@ fn large_mesh_body_highlight_cost() {
     }
 }
 
+/// #34268: a selection of every edge and face of a body is drawn from one measure of the body's
+/// mesh (where a picked edge's stored point must lie) and one read of its seam links, where each
+/// pick read them again (a minute a frame for the 107,000 edges of a converted mesh), and every
+/// pick, grouped in that one pass, lights what it lights alone.
+#[test]
+fn a_selection_of_every_edge_and_face_reads_the_body_once() {
+    use cad_values::Vec3;
+    use solidcraft_engine::Sel;
+    let mut h = Harness::new();
+    h.app.run("solid.cylinder", json!({"radius": 10, "height": 20})).unwrap();
+    h.frames(2);
+    let st = h.app.session.world_state().unwrap();
+    let b = &st.bodies[0];
+    let (name, m) = (b.name.clone(), b.mesh());
+    let edges: Vec<Sel> = (0..m.edges.len())
+        .filter(|&e| m.edge_pickable(e))
+        .map(|e| Sel::Edge { body: name.clone(), index: e, point: solidcraft_engine::pick_pieces::polyline_mid(&m.edges[e]) })
+        .collect();
+    let faces: Vec<Sel> = (0..b.body.face_count()).map(|f| Sel::Face { body: name.clone(), index: f, point: Vec3::ZERO }).collect();
+    drop(st);
+    assert!(edges.len() >= 2 && faces.len() >= 3, "a cylinder's edges and faces: {} and {}", edges.len(), faces.len());
+    let mut grouping = solidcraft_engine::pick_pieces::Grouping::default();
+    for item in edges.iter().chain(&faces) {
+        assert_eq!(
+            crate::viewport::displayed_selection_in(&h.app, item, &mut grouping),
+            crate::viewport::displayed_selection(&h.app, item),
+            "{item:?}"
+        );
+    }
+    h.app.session.selection = edges.iter().chain(&faces).cloned().collect();
+    crate::viewport::EDGE_TOLERANCES.with(|c| c.set(0));
+    drop(crate::viewport::build_highlight(&h.app));
+    assert_eq!(crate::viewport::EDGE_TOLERANCES.with(std::cell::Cell::get), 1, "the body measured once for all its picked edges");
+}
+
 /// #34268, the macOS reports: a mesh whose faces and edges are each picked on their own (face
 /// indices up to some 15,000, edge indices up to some 24,000) held the window 39–43 s in each
 /// `highlight scene` frame. That is a faceted solid: an STL inserted and converted (Convert Mesh,
@@ -1446,7 +1481,10 @@ fn faceted_mesh_highlight_cost() {
                 drop(crate::viewport::build_highlight(&h.app));
                 set(&mut h, true);
                 let again = ms(|| drop(crate::viewport::build_highlight(&h.app)));
-                println!("FACETHL faces={faces} mode={mode} case={name} key_ms={key:.1} first_ms={first:.1} again_ms={again:.1} selected={}", selection.len());
+                println!(
+                    "FACETHL faces={faces} mode={mode} case={name} key_ms={key:.1} first_ms={first:.1} again_ms={again:.1} selected={}",
+                    selection.len()
+                );
                 set(&mut h, false);
                 h.app.dialog = None;
                 h.app.preferences.hover_edge_lit = false;
