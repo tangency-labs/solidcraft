@@ -709,7 +709,7 @@ pub fn snapshot(set: Set) -> Option<Snapshot> {
             edge_max_exposed_only: true,
             stagger_gauge: Some(checked(1.2, NOTE_5, EN_1993)),
             stagger_pair: Some(checked(2.4, NOTE_5, EN_1993)),
-            punch: Some(checked(1.4, "EN 1090-2 6.6.3", EN_1090)),
+            punch: Some(checked(1.0, "EN 1090-2 6.6.3", EN_1090)),
             p3_radius: Some(checked(2.0, "ISO 8501-3 Table 1", "ISO 8501-3:2006")),
             setscrew_engagement: Some(checked(1.11, "EN 1993-1-8:2024 5.9.3 Table 5.10", "EN 1993-1-8:2024")),
             company: None,
@@ -1472,12 +1472,13 @@ mod tests {
         assert_eq!(s.bolts.len(), BOLTS.len());
     }
 
-    /// Punching only when t ≤ 1.4 d₀ (EN 1090-2 6.6.3); AISC has no thickness limit.
+    /// Punching only when t ≤ d₀: the nominal thickness no greater than the nominal hole
+    /// diameter (EN 1090-2 6.6.3). AISC has no thickness limit.
     #[test]
-    fn punching_needs_t_at_most_1_4_d0() {
+    fn punching_needs_t_at_most_d0() {
         let s = eurocode();
-        assert!(s.punch_allowed(30.0, 22.0));
-        assert!(!s.punch_allowed(31.0, 22.0));
+        assert!(s.punch_allowed(22.0, 22.0));
+        assert!(!s.punch_allowed(23.0, 22.0));
         assert!(aisc().punch_allowed(100.0, 22.0));
     }
 

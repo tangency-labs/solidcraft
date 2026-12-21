@@ -1926,6 +1926,18 @@ fn rule_checks(kind: &FeatureKind, laid: &[Laid], settings: &recipe::Settings, w
                     );
                     notes.push(Check::rule(Level::Info, text, punch));
                 }
+                if s.set == Set::Eurocode && matches!(rules.exc, Exc::Exc3 | Exc::Exc4) {
+                    let exc = if rules.exc == Exc::Exc3 { "EXC3" } else { "EXC4" };
+                    notes.push(Check {
+                        level: Level::Info,
+                        text: format!(
+                            "{exc}: what EN 1090-2 6.6.3 asks of punched holes in this class (reaming) isn't confirmed here; check it by hand"
+                        ),
+                        clause: Some("EN 1090-2 6.6.3".into()),
+                        edition: None,
+                        confidence: Some(Confidence::Unconfirmed),
+                    });
+                }
             }
             // Ruling 8: AISC has no thickness limit (✓); AS/NZS 5131's isn't confirmed.
             (None, Set::Aisc) => notes.push(Check {
