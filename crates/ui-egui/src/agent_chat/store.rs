@@ -88,7 +88,7 @@ impl StoreKey {
         Some(Self::Unsaved { id: id.to_string() })
     }
 
-    fn dir(&self, root: &Path) -> PathBuf {
+    pub(crate) fn dir(&self, root: &Path) -> PathBuf {
         match self {
             Self::Design { key, .. } => root.join("designs").join(key),
             Self::Unsaved { id } => root.join("unsaved").join(id),
@@ -625,13 +625,51 @@ impl Store {
         if staged_dir.exists() {
             let _ = fs::remove_dir_all(&staged_dir);
         }
-        if let Err(e) = write_conversation_dir(&staged_dir, snapshot, true) {
+        let existing_assets = active_dir.join("assets");
+        let existing_assets = existing_assets.is_dir().then_some(existing_assets.as_path());
+        if let Err(e) = write_conversation_dir(&staged_dir, snapshot, true, existing_assets) {
             let _ = fs::remove_dir_all(&staged_dir);
             return Err(e);
         }
         replace_dir_staged(&staged_dir, &active_dir)?;
         self.write_context(&key_dir, key, Some(&snapshot.id), snapshot.updated_at)?;
         Ok(())
+    }
+
+    /// Update only `active/draft.json` in place when `active/` already exists on disk for
+    /// `expected_conv_id`, avoiding re-encoding `transcript.jsonl` and rewriting image assets
+    /// while the user types or while a turn is streaming.
+    ///
+    /// Returns `Ok(true)` when `active/draft.json` was updated (or removed) in place, or
+    /// `Ok(false)` when `active/` does not yet exist on disk (or belongs to another conversation)
+    /// so the caller can fall back to [`Self::save_active`] for an initial draft-only folder.
+    pub(crate) fn save_active_draft_only(&self, key: &StoreKey, expected_conv_id: &str, draft: &StoredDraft) -> Result<bool, String> {
+        let key_dir = key.dir(&self.root);
+        let active_dir = key_dir.join("active");
+        if !active_dir.is_dir() {
+            return Ok(false);
+        }
+        if !expected_conv_id.is_empty()
+            && let Some(disk_id) = read_meta_id(&active_dir)
+            && disk_id != expected_conv_id
+        {
+            return Ok(false);
+        }
+        let draft_path = active_dir.join("draft.json");
+        if draft.is_empty() {
+            if draft_path.is_file() {
+                fs::remove_file(&draft_path).map_err(|e| format!("could not remove draft.json: {e}"))?;
+            }
+            let transcript_empty = fs::metadata(active_dir.join("transcript.jsonl")).map(|m| m.len() == 0).unwrap_or(true);
+            if transcript_empty {
+                fs::remove_dir_all(&active_dir).map_err(|e| format!("could not remove active conversation folder: {e}"))?;
+                self.write_context(&key_dir, key, None, unix_ms_now())?;
+            }
+        } else {
+            let bytes = encode_bounded_draft(draft, usize::try_from(MAX_DRAFT_BYTES).unwrap_or(usize::MAX))?;
+            write_private_atomic(&draft_path, &bytes).map_err(|e| format!("write draft.json: {e}"))?;
+        }
+        Ok(true)
     }
 
     /// Remove a previously persisted draft-only `active/` snapshot when the user explicitly clears
@@ -698,7 +736,9 @@ impl Store {
         if staged.exists() {
             let _ = fs::remove_dir_all(&staged);
         }
-        if let Err(e) = write_conversation_dir(&staged, &archived, true) {
+        let existing_assets = active_dir.join("assets");
+        let existing_assets = existing_assets.is_dir().then_some(existing_assets.as_path());
+        if let Err(e) = write_conversation_dir(&staged, &archived, true, existing_assets) {
             let _ = fs::remove_dir_all(&staged);
             return Err(e);
         }
@@ -1021,12 +1061,17 @@ fn replace_dir_staged(staged: &Path, target: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn write_conversation_dir(dir: &Path, snapshot: &ConversationSnapshot, include_draft: bool) -> Result<(), String> {
+fn write_conversation_dir(
+    dir: &Path,
+    snapshot: &ConversationSnapshot,
+    include_draft: bool,
+    existing_assets_dir: Option<&Path>,
+) -> Result<(), String> {
     create_private_dir_all(dir).map_err(|e| format!("create conversation folder: {e}"))?;
     let assets_dir = dir.join("assets");
     let mut encoded_lines: Vec<Vec<u8>> = Vec::with_capacity(snapshot.items.len());
     for (idx, item) in snapshot.items.iter().enumerate() {
-        let stored_item = item_to_stored(item, &assets_dir)?;
+        let stored_item = item_to_stored(item, &assets_dir, existing_assets_dir)?;
         let stamp = snapshot.times.get(idx).filter(|s| s.known()).map(|s| StoredStamp { at: s.at, took: s.took });
         let line = TranscriptLine { item: stored_item, stamp };
         let mut encoded = serde_json::to_vec(&line).map_err(|e| format!("encode transcript line: {e}"))?;
@@ -1194,12 +1239,12 @@ fn read_conversation_dir(dir: &Path, include_draft: bool) -> Result<LoadedConver
     })
 }
 
-fn item_to_stored(item: &Item, assets_dir: &Path) -> Result<StoredItem, String> {
+fn item_to_stored(item: &Item, assets_dir: &Path, existing_assets_dir: Option<&Path>) -> Result<StoredItem, String> {
     Ok(match item {
         Item::User { text, image, pictures, context, files, quotes } => {
             let mut stored_pics = Vec::with_capacity(pictures.len());
             for pic in pictures {
-                if let Some(asset) = persist_asset(assets_dir, pic.bytes())? {
+                if let Some(asset) = persist_asset(assets_dir, existing_assets_dir, pic.bytes())? {
                     stored_pics.push(StoredPicture { asset, note: pic.note().to_string(), view: pic.is_view() });
                 }
             }
@@ -1296,7 +1341,7 @@ fn stored_to_item(item: StoredItem, assets_dir: &Path) -> Option<Item> {
     })
 }
 
-fn persist_asset(assets_dir: &Path, bytes: &[u8]) -> Result<Option<String>, String> {
+fn persist_asset(assets_dir: &Path, existing_assets_dir: Option<&Path>, bytes: &[u8]) -> Result<Option<String>, String> {
     if bytes.is_empty() || bytes.len() > MAX_PICTURE_BYTES {
         return Ok(None);
     }
@@ -1311,7 +1356,12 @@ fn persist_asset(assets_dir: &Path, bytes: &[u8]) -> Result<Option<String>, Stri
     name.push_str(sniff_image_ext(bytes));
     let target = assets_dir.join(&name);
     if !target.is_file() {
-        write_private_atomic(&target, bytes).map_err(|e| format!("write asset {name}: {e}"))?;
+        let linked = existing_assets_dir
+            .map(|existing| existing.join(&name))
+            .is_some_and(|existing| existing.is_file() && fs::hard_link(&existing, &target).is_ok());
+        if !linked {
+            write_private_atomic(&target, bytes).map_err(|e| format!("write asset {name}: {e}"))?;
+        }
     }
     Ok(Some(name))
 }
@@ -1852,6 +1902,44 @@ mod tests {
         assert_eq!(mode(&active_dir.join("transcript.jsonl")), 0o600);
         assert_eq!(mode(&active_dir.join("plan.json")), 0o600);
         assert_eq!(mode(&active_dir.join("draft.json")), 0o600);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_active_draft_only_updates_draft_without_rewriting_transcript_or_assets() {
+        let (store, dir) = temp_store("draft-only");
+        let key = StoreKey::design("/tmp/draft-only.sc").unwrap();
+        let mut snap = sample_snapshot("conv-draft", "Keep transcript untouched", 1000);
+        let png = vec![0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', 1, 2, 3, 4];
+        snap.items.push(Item::User {
+            text: "with picture".into(),
+            image: true,
+            pictures: vec![Picture::shared(Arc::new(png), "view", true)],
+            context: Context::default(),
+            files: Vec::new(),
+            quotes: Vec::new(),
+        });
+        snap.times.push(Stamp::default());
+        store.save_active(&key, &snap).unwrap();
+
+        let active_dir = key.dir(&dir).join("active");
+        let transcript_path = active_dir.join("transcript.jsonl");
+        let transcript_before = fs::read(&transcript_path).unwrap();
+        let draft = StoredDraft { input: "updated composer draft".into(), ..Default::default() };
+        assert!(store.save_active_draft_only(&key, "conv-draft", &draft).unwrap());
+        assert_eq!(fs::read(&transcript_path).unwrap(), transcript_before);
+        let loaded = store.load_active(&key).unwrap().unwrap();
+        assert_eq!(loaded.draft.input, "updated composer draft");
+        assert_eq!(loaded.items.len(), snap.items.len());
+
+        // Clearing the draft removes draft.json while preserving the transcript-backed active dir.
+        assert!(store.save_active_draft_only(&key, "conv-draft", &StoredDraft::default()).unwrap());
+        assert!(!active_dir.join("draft.json").exists());
+        assert!(transcript_path.is_file());
+
+        // Foreign conv_id returns Ok(false) without clobbering.
+        assert!(!store.save_active_draft_only(&key, "other-conv", &draft).unwrap());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
