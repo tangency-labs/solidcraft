@@ -3199,6 +3199,24 @@ pub const LABELLED: &[(i64, u64)] = &[
 /// tables above.
 pub const WARNINGS: &[(i64, u64, u64)] = &[(BREP_TYPE, 0, 21), (BREP_TYPE, 1, 147)];
 
+/// The checks that find a kink, as `(type code, list index, test index)` of their label (not
+/// upstream, kept by hand): `SmBSplineCurve` tests 7 and 8 (`"Bad CurveKink"`, a 2D or 3D curve
+/// kinked at an interior knot) and `SmSurface` test 4 (`"Bad Surf Discontinuity"`, a surface whose
+/// isoline is G1 or C0 discontinuous across a knot). They fail `AssertValid`, but a kink is a
+/// legitimate shape for a solid's face or edge ([`is_kink`]).
+pub const KINKS: &[(i64, u64, u64)] = &[
+    (B_SPLINE_CURVE_TYPE, 0, 7),
+    (B_SPLINE_CURVE_TYPE, 0, 8),
+    (SURFACE_TYPE, 0, 4),
+];
+
+/// Whether check `test_index` of label table `list_index` of `type_code` finds a kink
+/// ([`KINKS`]).
+#[must_use]
+pub fn is_kink(type_code: i64, list_index: u64, test_index: u64) -> bool {
+    KINKS.contains(&(type_code, list_index, test_index))
+}
+
 /// Whether check `test_index` of label table `list_index` of `type_code` is a warning
 /// ([`WARNINGS`]).
 #[must_use]

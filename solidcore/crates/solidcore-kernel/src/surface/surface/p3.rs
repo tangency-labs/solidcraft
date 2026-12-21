@@ -1277,6 +1277,25 @@ impl Surface {
             None => other.natural_uv_domain_with_nurb(k)?,
         };
 
+        // Not upstream: where this is a plane, cylinder, sphere or torus, the middle drop
+        // below is decided first in closed form. Every surface this cover searches lies on
+        // the whole analytic surface (the domain it grows to only restricts it), so a point
+        // of the other surface farther than `tol` from the whole surface has no foot within
+        // `tol` on any part of it and the cover fails there, as the drop would find. The
+        // drop is a point solve on the surface's NURBS form, and a plane's growth before it
+        // boxes the other surface: on a part's tangent plane/round edges, which a heal
+        // tests one by one, those two were most of the heal. Only a distance far past
+        // `tol` is taken (the label and its form agree to far less), so a point near the
+        // surface is still dropped as before.
+        if analytic_far_from(
+            k,
+            self,
+            other.evaluate_point(k, other_dom.evaluate(0.5, 0.5))?,
+            tol,
+        ) {
+            return Ok(failure);
+        }
+
         // Not upstream (WR-536; the fork's tangency-labs/smlib@67b8a1e): a plane is
         // unbounded and its STEP parameterization affine, so it can grow to cover the other surface however far that lies from
         // this face (two holes 1.5 m apart on a 3 m sheet, each face a few millimetres
@@ -2538,6 +2557,29 @@ fn cover_step_inversion_in<O: SolutionObject>(
     Ok((uv, location))
 }
 
+/// Whether `point` lies so far from the whole of `surface`, a plane, cylinder, sphere or
+/// torus, that no foot of it on any part of the surface is within `tol`
+/// ([`Surface::cover_coincident_surface_deferring_trims`]'s middle drop decided in closed
+/// form): its distance to the unbounded analytic surface
+/// ([`crate::surface::implicit::Implicit::distance`]) is above a thousand times `tol` and
+/// ten times the kernel's zone tolerance. Any other surface (a cone, whose implicit form
+/// also holds the other nappe, a B-spline) is never far: its drop decides.
+fn analytic_far_from(k: &Kernel, surface: &Surface, point: Point3, tol: f64) -> bool {
+    use crate::surface::implicit::AnalyticSupport;
+    let Some(
+        support @ (AnalyticSupport::Plane { .. }
+        | AnalyticSupport::Cylinder { .. }
+        | AnalyticSupport::Sphere { .. }
+        | AnalyticSupport::Torus { .. }),
+    ) = AnalyticSupport::of(surface)
+    else {
+        return false;
+    };
+    let distance = support.implicit().distance(point);
+    let far = (1.0e3 * tol).max(10.0 * k.tolerances.zone_tol_3d);
+    distance.is_finite() && far.is_finite() && distance > far
+}
+
 /// `this->STEPInversion(..)` of `CoverCoincidentSurface`, under the caller's face
 /// context when there is one.
 fn step_inversion_in<O: SolutionObject>(
@@ -3071,6 +3113,96 @@ mod tests {
         );
         let own = this.step_uv_domain().v_interval();
         assert_eq!((own.min(), own.max()), (-90.0, 90.0));
+        Ok(())
+    }
+
+    /// `analytic_far_from` decides only far points, in closed form: the plane z = 0 is 1 from
+    /// (0, 0, 1) and 1e-9 from (5, 7, 1e-9), the torus about z (major 10, minor 3) is 0.5
+    /// from (13.5, 0, 0) and 0 from (13, 0, 0). At a cover tolerance of 1e-6 the far ones
+    /// (above 1e-3, the larger of 1000 tol and 10 zone tolerances) are far, the near ones
+    /// are not; a cone is never far (its implicit form holds its other nappe too).
+    #[test]
+    fn only_points_far_past_the_tolerance_are_far_from_an_analytic_surface() -> Result<()> {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::surface::cone::Cone;
+        let k = Kernel::default();
+        let plane = Surface::from(Plane::create_canonical(&Axis2Placement::IDENTITY)?);
+        assert!(analytic_far_from(
+            &k,
+            &plane,
+            Point3::new(0.0, 0.0, 1.0),
+            1.0e-6
+        ));
+        assert!(!analytic_far_from(
+            &k,
+            &plane,
+            Point3::new(5.0, 7.0, 1.0e-9),
+            1.0e-6
+        ));
+        let torus = quarter_torus(&k, (0.0, 90.0))?;
+        assert!(analytic_far_from(
+            &k,
+            &torus,
+            Point3::new(13.5, 0.0, 0.0),
+            1.0e-6
+        ));
+        assert!(!analytic_far_from(
+            &k,
+            &torus,
+            Point3::new(13.0, 0.0, 0.0),
+            1.0e-6
+        ));
+        // far at a tolerance of 1e-6, not at one of 1e-3 (0.5 is below 1000 x 1e-3)
+        assert!(!analytic_far_from(
+            &k,
+            &torus,
+            Point3::new(13.5, 0.0, 0.0),
+            1.0e-3
+        ));
+        let cone = Surface::from(Cone::new_bounded(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::X,
+            Vec3::Y,
+            1.0,
+            0.5,
+            0.0,
+            90.0,
+            0.5,
+            false,
+            false,
+            false,
+        ));
+        assert!(!analytic_far_from(
+            &k,
+            &cone,
+            Point3::new(0.0, 0.0, 100.0),
+            1.0e-6
+        ));
+        Ok(())
+    }
+
+    /// The plane z = 0 does not cover the torus face (major 10, minor 3) over the tube's
+    /// first quarter, which starts on the plane (the circle at v = 0) and rises to z = 3: the
+    /// face's middle (v = 45 degrees, z = 2.12) is far from the plane, decided in closed form
+    /// before any drop, and the plane keeps its domain. The torus over the whole tube still
+    /// covers its own quarter (the near point goes on to the drops,
+    /// `a_half_tube_across_zero_covers_its_own_face_below_zero`).
+    #[test]
+    fn a_plane_does_not_cover_a_torus_face_that_rises_off_it() -> Result<()> {
+        use crate::geom::axis2_placement::Axis2Placement;
+        let k = Kernel::default();
+        let mut plane = Surface::from(Plane::create_canonical(&Axis2Placement::IDENTITY)?);
+        let before = plane.step_uv_domain();
+        let torus = quarter_torus(&k, (0.0, 90.0))?;
+        let covered = plane.cover_coincident_surface_deferring_trims(&k, &torus, 1.0e-6, None)?;
+        assert!(!covered.success && covered.fold.is_none(), "{covered:?}");
+        assert_eq!(plane.step_uv_domain(), before);
+        let mut whole = quarter_torus(&k, (-180.0, 180.0))?;
+        assert!(
+            whole
+                .cover_coincident_surface_deferring_trims(&k, &torus, 1.0e-6, None)?
+                .success
+        );
         Ok(())
     }
 

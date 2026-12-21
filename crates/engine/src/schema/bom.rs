@@ -534,6 +534,9 @@ pub struct Bom {
     pub total_mass_g: Option<Option<f64>>,
     /// Whether the view's item numbers are saved.
     pub numbered: bool,
+    /// Older links whose suppressed parts may be counted until Update Links reads the source.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
