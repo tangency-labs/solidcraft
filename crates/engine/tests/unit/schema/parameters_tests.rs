@@ -22,13 +22,13 @@ fn schemas_and_the_key_check_agree() {
         input_schema_for::<ParamChangeParams>(),
         &["changes", "comment", "delete", "expression", "favorite", "name", "new_name", "unit", "value"],
     );
-    assert_keys(input_schema_for::<ParamListParams>(), &["favorites", "filter"]);
+    assert_keys(input_schema_for::<ParamListParams>(), &["favorites", "filter", "include_user_groups"]);
     assert_keys(input_schema_for::<ParamUsersParams>(), &["name"]);
     assert_keys(input_schema_for::<ParamGraphParams>(), &[]);
-    assert_keys(input_schema_for::<ParamExportParams>(), &["format", "path"]);
+    assert_keys(input_schema_for::<ParamExportParams>(), &["format", "include_model", "path"]);
     assert_keys(input_schema_for::<ParamImportParams>(), &["path", "text"]);
     assert_keys(input_schema_for::<ExprEvaluateParams>(), &["expression", "kind", "unit"]);
-    assert_keys(input_schema_for::<ExprCompleteParams>(), &["prefix"]);
+    assert_keys(input_schema_for::<ExprCompleteParams>(), &["include_groups", "prefix"]);
 }
 
 /// The calls fail on a design without parameters, with the handlers' messages or the
@@ -328,9 +328,24 @@ fn the_new_schemas_take_what_the_handlers_read() {
     );
     takes(
         input_schema_for::<ParamExportParams>(),
-        &[(json!({}), true), (json!({"format": "json", "path": "p.json"}), true), (json!({"path": 1}), false)],
+        &[
+            (json!({}), true),
+            (json!({"format": "json", "path": "p.json"}), true),
+            (json!({"include_model": true}), true),
+            (json!({"include_model": "all"}), false),
+            (json!({"path": 1}), false),
+        ],
     );
-    takes(input_schema_for::<ExprCompleteParams>(), &[(json!({}), true), (json!({"prefix": "si"}), true), (json!({"prefix": 1}), false)]);
+    takes(
+        input_schema_for::<ExprCompleteParams>(),
+        &[
+            (json!({}), true),
+            (json!({"prefix": "si"}), true),
+            (json!({"prefix": 1}), false),
+            (json!({"include_groups":true}), true),
+            (json!({"include_groups":1}), false),
+        ],
+    );
     // `conforms` doesn't read nested `anyOf` inside a branch's `properties`; the forms are pinned.
     let change = input_schema_for::<ParamChangeParams>();
     assert_eq!(
@@ -491,6 +506,48 @@ fn the_parameter_commands_reply_with_their_schemas() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The objects of `v` and of everything in it that have `key` among their `properties`.
+fn with_property<'a>(v: &'a Value, key: &str, out: &mut Vec<&'a Value>) {
+    if v.get("properties").and_then(|p| p.get(key)).is_some() {
+        out.push(v);
+    }
+    match v {
+        Value::Object(o) => o.values().for_each(|x| with_property(x, key, out)),
+        Value::Array(a) => a.iter().for_each(|x| with_property(x, key, out)),
+        _ => {}
+    }
+}
+
+/// #29849: a change that gives a feature a warning, or ends one, replies with `warnings` as the
+/// output schema says, by name and in `changes`; both shapes that rebuild the design list it.
+#[test]
+fn a_change_that_gives_or_ends_a_warning_replies_with_its_schema() {
+    let schema = output_schema_for::<ParamChanged>();
+    let mut rebuilt = Vec::new();
+    with_property(schema.as_value(), "recomputed", &mut rebuilt);
+    assert_eq!(rebuilt.len(), 2, "{}", schema.as_value());
+    for shape in rebuilt {
+        assert!(shape["properties"].get("warnings").is_some(), "{shape}");
+    }
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
+    let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+    // The design of #29849: a notched outline whose notch wall `l4` is `D` long.
+    run("parameters.add", json!({"name": "D", "expression": "20 mm"}));
+    run("sketch.create", json!({"plane": "XY", "name": "Profile"}));
+    run("sketch.line", json!({"points": [[0, 0], [40, 0], [40, 30], [20, 30], [20, 10], [0, 10]], "closed": true, "infer": true}));
+    for (line, value) in [("l1", "40 mm"), ("l2", "30 mm"), ("l3", "20 mm"), ("l4", "D")] {
+        run("sketch.dimension", json!({"entities": [line], "value": value}));
+    }
+    run("sketch.finish", json!({}));
+    run("solid.extrude", json!({"distance": 10, "name": "Block"}));
+    let r = run("parameters.change", json!({"name": "D", "expression": "35 mm"}));
+    assert!(r["warnings"][0]["feature"] == "Block" && r["warnings"][0]["warning"].is_string(), "{r}");
+    matches(output_schema_for::<ParamChanged>(), "parameters.change", &r);
+    let r = run("parameters.change", json!({"changes": {"D": "20 mm"}}));
+    assert!(r["warnings"][0]["feature"] == "Block" && r["warnings"][0]["warning"].is_null(), "{r}");
+    matches(output_schema_for::<ParamChanged>(), "parameters.change", &r);
+}
+
 /// A misspelt key runs in Warn and is reported, with a reply that still matches; strict refuses
 /// it. Each command of the group.
 #[test]
@@ -526,6 +583,7 @@ fn a_switched_feature_serializes_as_the_schema_says() {
         recomputed: 2,
         restored: 0,
         errors: Vec::new(),
+        warnings: Vec::new(),
         switched: vec![SwitchedFeature { feature: 3, name: Some("Hole".into()), suppressed: true }],
     };
     let reply = serde_json::to_value(ParamChanged { body, param_warnings: Vec::new() }).unwrap_or_default();
@@ -534,4 +592,67 @@ fn a_switched_feature_serializes_as_the_schema_says() {
         json!({"changed": {"W": 1.0}, "recomputed": 2, "restored": 0, "errors": [], "switched": [{"feature": 3, "name": "Hole", "suppressed": true}]})
     );
     matches(output_schema_for::<ParamChanged>(), "parameters.change", &reply);
+}
+
+#[test]
+fn parameter_group_completion_is_opt_in_and_scoped() {
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
+    let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|why| panic!("{id} {p}: {why}"));
+    let root = run("parameters.group.create", json!({"name":"servo","namespace":true}));
+    run("parameters.group.create", json!({"name":"mount","parent":root["group"]["id"]}));
+    run("parameters.add", json!({"name":"servo.mount.tooth_outward_diameter","expression":"5 mm"}));
+    run("parameters.add", json!({"name":"servo.width","expression":"25 mm"}));
+    let legacy = run("parameters.complete", json!({"prefix":"ser"}));
+    assert!(legacy["suggestions"].as_array().unwrap().iter().all(|s| s["kind"] != "group"));
+    let list = run("parameters.complete", json!({"prefix":"5 + servo.", "include_groups":true}));
+    matches(output_schema_for::<super::ExprCompletions>(), "parameters.complete", &list);
+    assert_eq!(list["word"], "servo.");
+    assert_eq!(list["suggestions"].as_array().unwrap().len(), 2);
+    assert_eq!(list["suggestions"][0]["kind"], "group");
+    assert_eq!(list["suggestions"][0]["text"], "servo.mount.");
+    assert_eq!(list["suggestions"][1]["text"], "servo.width");
+    let deep = run("parameters.complete", json!({"prefix":"servo.mount.toodia","include_groups":true}));
+    assert_eq!(deep["suggestions"][0]["text"], "servo.mount.tooth_outward_diameter");
+    for bad in ["servo..", "Servo.", "2.5", "missing."] {
+        let v = run("parameters.complete", json!({"prefix":bad,"include_groups":true}));
+        assert_eq!(v["suggestions"], json!([]));
+    }
+}
+
+#[test]
+fn parameter_group_commands_reply_with_their_schemas() {
+    use super::{ParamGroupAssign, ParamGroupAssigned, ParamGroupDeleted, ParamGroupSaved};
+
+    let assign_input = input_schema_for::<ParamGroupAssign>();
+    let assign_v = assign_input.as_value();
+    assert!(conforms(assign_v, assign_v, &json!({"name": "span", "group": 1})), "integer group must conform: {assign_v}");
+    assert!(conforms(assign_v, assign_v, &json!({"name": "span", "group": null})), "explicit null group must conform: {assign_v}");
+    assert!(!conforms(assign_v, assign_v, &json!({"name": "span"})), "missing group must be rejected: {assign_v}");
+
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
+    let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|why| panic!("{id} {p}: {why}"));
+    run("parameters.add", json!({"name": "span", "expression": "5 mm"}));
+
+    let created = run("parameters.group.create", json!({"name": "Mount"}));
+    matches(output_schema_for::<ParamGroupSaved>(), "parameters.group.create", &created);
+    let id = &created["group"]["id"];
+    let renamed = run("parameters.group.rename", json!({"group": id, "name": "Board"}));
+    matches(output_schema_for::<ParamGroupSaved>(), "parameters.group.rename", &renamed);
+    for group in [id, &Value::Null] {
+        let reply = run("parameters.group.assign", json!({"name": "span", "group": group}));
+        matches(output_schema_for::<ParamGroupAssigned>(), "parameters.group.assign", &reply);
+        assert_eq!(&reply["group"], group);
+    }
+    let list = run("parameters.list", json!({"include_user_groups": true}));
+    matches(output_schema_for::<ParamListResult>(), "parameters.list", &list);
+    assert_eq!(list["user_groups"][0], renamed["group"]);
+    let deleted = run("parameters.group.delete", json!({"group": id}));
+    matches(output_schema_for::<ParamGroupDeleted>(), "parameters.group.delete", &deleted);
+    let root = run("parameters.group.create", json!({"name":"servo", "namespace":true}));
+    let sub = run("parameters.group.create", json!({"name":"mount", "parent":root["group"]["id"]}));
+    matches(output_schema_for::<ParamGroupSaved>(), "parameters.group.create", &sub);
+    assert_eq!(sub["group"]["namespace"], true);
+    let moved = run("parameters.group.rename", json!({"name":"mount", "group":sub["group"]["id"], "parent":null}));
+    matches(output_schema_for::<ParamGroupSaved>(), "parameters.group.rename", &moved);
+    assert!(moved["group"].get("parent").is_none());
 }

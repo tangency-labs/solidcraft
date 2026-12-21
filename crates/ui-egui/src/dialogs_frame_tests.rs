@@ -3900,3 +3900,40 @@ fn shift_click_on_the_second_of_two_tubes_from_one_point_takes_out_that_tube() {
     h.frames(3);
     assert_eq!(path(h.app.dialog.as_ref().unwrap()), &items[..2], "the first tube stays");
 }
+
+/// A trim coped to a member's real shape (`{"body": ..}`) is not the butt joint a picked member makes:
+/// Edit Feature keeps it as stored.
+#[test]
+fn editing_a_trim_coped_to_a_members_body_keeps_the_cope() {
+    let mut app = post_and_rail();
+    let id = app.run("frame.trim", json!({"members": ["Rail"], "to": {"body": "Post"}})).unwrap()["feature"].as_u64().unwrap();
+    let before = app.session.doc.feature(id).unwrap().kind.clone();
+    let d = edit_dialog(&app, id, None).unwrap();
+    let c = apply_commands(&app, &d).unwrap();
+    run_all(&mut app, c);
+    assert_eq!(app.session.doc.feature(id).unwrap().kind, before);
+}
+
+/// Owner, 2026-12-17: changing a tool's mode keeps the value typed. A Width typed for the
+/// Rectangular Tube stays when the Profile becomes an L-Angle, which has a Width too; the angle's
+/// Height and Thickness, never typed, keep the angle's own sizes, and the member is built at them.
+#[test]
+fn a_profile_switch_keeps_a_dimension_typed_that_both_profiles_have() {
+    let mut h = crate::scenario::Harness::new();
+    for (id, p) in frame_commands() {
+        h.app.run(id, p).unwrap();
+    }
+    let lines = frame_lines(&h.app);
+    h.app.session.selection = lines[..1].iter().map(|id| Sel::SketchCurve { id: id.clone(), sketch: None }).collect();
+    h.step(&json!({"start": "frame.member"})).unwrap();
+    h.frames(4);
+    h.step(&json!({"click": {"handle": "dialog:Width"}})).unwrap();
+    h.step(&json!({"key": "A", "cmd": true})).unwrap();
+    h.step(&json!({"text": "60 mm"})).unwrap();
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "dialog:Profile"}})).unwrap();
+    h.step(&json!({"click": {"handle": "dialog:Profile:L-Angle"}})).unwrap();
+    h.frames(2);
+    let c = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(c[0].1["profile"], json!({"kind": "angle", "width": "60 mm", "height": "50 mm", "thickness": "5 mm"}), "{:?}", c[0].1);
+}

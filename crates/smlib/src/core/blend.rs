@@ -17,7 +17,6 @@
 
 use solidcore::SolidError;
 use solidcore::blend::fillet_corner::p3::MIXED_CORNER_RAILS_CROSS;
-use solidcore::error::nurbs::NurbsFailure;
 
 use super::Body;
 use crate::{Blend, ChamferSecond, Error, Hole, HoleEdge, MAX_POINTS, Result, Turn};
@@ -35,59 +34,25 @@ pub(super) fn status(e: SolidError) -> Error {
     if let Some(failed) = solidcore_ops::blend::failure(&e) {
         return Error::Refused(failed);
     }
+    if let Some(code) = solidcore_ops::error::passed_status(&e) {
+        return Error::Status(code);
+    }
     match e {
-        SolidError::Upstream { code, .. } => Error::Status(code),
-        e if stands_for_status(&e) => Error::Status(e.sm_status().unwrap_or(solidcore::error::SM_ERR)),
         SolidError::InvalidInput { operation, reason } => Error::Rejected { operation, reason },
         SolidError::Unsupported { reason, .. } if reason == MIXED_CORNER_RAILS_CROSS => Error::Unported(MIXED_CORNER_UNSUPPORTED),
-        e if is_boolean_failure(&e) => boolean_status(e),
+        // A Boolean stage without a status can wrap an unported call or a cancellation.
+        SolidError::Failed(ref f) if f.operation.starts_with("boolean::") => {
+            if e.root_cause().is_unported() {
+                Error::Unsupported
+            } else {
+                Error::Solidcore(e.to_string())
+            }
+        }
         e if e.is_unported() => Error::Unsupported,
         e => match solidcore_ops::offset::refusal(&e) {
             Some(r @ solidcore_ops::Error::OffsetRefused { .. }) => Error::Refused(r),
             _ => Error::Solidcore(e.to_string()),
         },
-    }
-}
-
-/// The kernel failures SolidCraft still passes on as the status they stand for ([`Error::Status`]),
-/// because solidcore-ops gives them no type of their own yet: each replaced a status its routine
-/// returned (`Upstream` before solidcore described it), whether or not it names an entity. A
-/// B-spline method's (`NurbsFailure::BSpline`); an intersection or classification, primitive
-/// (extrusion, revolution, skin, taper), mass-property, healing, geometry-utility, query,
-/// topology or surface routine's; and a sweep, curve or offset routine's that replaced a status
-/// (a railed loft's, a length bracket's and an offset's refusals replaced none and pass on
-/// otherwise). A blend routine's is solidcore-ops' blend failure ([`status`]). `tests::status_sites_only_shrink` counts the sites that make a status, a set that only shrinks.
-fn stands_for_status(e: &SolidError) -> bool {
-    matches!(e.nurbs_failure(), Some(NurbsFailure::BSpline(_)))
-        || e.intersect_failure().is_some()
-        || e.primitive_failure().is_some()
-        || e.mass_failure().is_some()
-        || e.heal_failure().is_some()
-        || e.geom_failure().is_some()
-        || e.sweep_failure().is_some_and(|w| w.replaces_upstream_status())
-        || e.query_failure().is_some()
-        || e.topology_failure().is_some()
-        || e.curve_failure().is_some_and(|c| c.replaces_upstream_status())
-        || e.surface_failure().is_some()
-        || e.offset_failure().is_some_and(|o| o.replaces_upstream_status())
-}
-
-/// A failure of the Boolean engine (which slice, sweep and the other users of the merge engine
-/// run), which solidcore names in its own terms as a [`SolidError::Failed`] from a
-/// `boolean::` stage where it once returned [`SolidError::Upstream`].
-fn is_boolean_failure(e: &SolidError) -> bool {
-    matches!(e, SolidError::Failed(f) if f.operation.starts_with("boolean::"))
-}
-
-/// The status of a Boolean failure as the capi passes it on: the status the failure stands for
-/// ([`Error::Status`]), as the `Upstream` it replaced gave. A stage that failed because a call is
-/// not ported is not that status ([`SolidError::is_status_answer`]): it is as unported code is,
-/// not supported.
-fn boolean_status(e: SolidError) -> Error {
-    match e.sm_status() {
-        Some(code) if e.is_status_answer() => Error::Status(code),
-        _ if e.root_cause().is_unported() => Error::Unsupported,
-        _ => Error::Solidcore(e.to_string()),
     }
 }
 
@@ -106,27 +71,12 @@ pub(super) fn points_ok(points: &[[f64; 3]], allow_none: bool) -> bool {
     points.len() <= MAX_POINTS && (allow_none || !points.is_empty()) && points.iter().flatten().all(|x| x.is_finite())
 }
 
-/// Why a pick failed: `SMLIB_ERR_PICK_NONE` or `SMLIB_ERR_PICK_AMBIGUOUS`, and the point.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Miss {
-    None(usize),
-    Ambiguous(usize),
-}
-
-/// An edge pick's failure as `pick_error` (ops.rs) reads it.
-pub(super) fn edge_miss(m: Miss) -> Error {
+/// Preserve the failed selection point for edge, vertex and face picks.
+pub(super) fn pick_miss(m: solidcore_ops::pick::Miss) -> Error {
+    use solidcore_ops::pick::Miss;
     match m {
         Miss::None(point) => Error::NoMatch { point },
         Miss::Ambiguous(point) => Error::Ambiguous { point },
-    }
-}
-
-/// A corner pick's failure as `setback_error` (ops.rs) reads it: the capi writes the corner
-/// point's index to `out_failed_corner` only, so the status comes back bare.
-fn corner_miss(m: Miss) -> Error {
-    match m {
-        Miss::None(_) => Error::Status(ERR_PICK_NONE),
-        Miss::Ambiguous(_) => Error::Status(ERR_PICK_AMBIGUOUS),
     }
 }
 
@@ -145,9 +95,40 @@ fn judged_as_kept(result: Body) -> Option<bool> {
     kept.check_owned(crate::CheckLevel::All).ok().map(|c| c.is_valid())
 }
 
-/// The capi's statuses for a pick that is near nothing, and for one equally near to two.
-const ERR_PICK_NONE: i32 = -1101;
-const ERR_PICK_AMBIGUOUS: i32 = -1102;
+thread_local! {
+    /// The body whose check its caller passed, as it was then ([`input_checked_within`]),
+    /// until the blend of that body takes it.
+    static INPUT_CHECKED: std::cell::RefCell<Option<solidcore_ops::body::BodyStamp>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` with `body`, as it is now, told checked: SMLib's whole check of it passed (the
+/// caller's own check of the same body). The first blend `f` makes of that body, unchanged,
+/// takes it as checked instead of checking it again (`solidcore_ops::BlendOptions::input_checked`);
+/// any other blend, of any other body or of this one changed, checks its input as before.
+pub(crate) fn input_checked_within<R>(body: &Body, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<solidcore_ops::body::BodyStamp>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let previous = self.0.take();
+            INPUT_CHECKED.with(|c| *c.borrow_mut() = previous);
+        }
+    }
+    let _restore = Restore(INPUT_CHECKED.with(|c| c.replace(Some(body.stamp()))));
+    f()
+}
+
+/// Whether `body`, as it is, is the one its caller told checked ([`input_checked_within`]):
+/// taken, so it serves one blend.
+fn take_input_checked(body: &Body) -> bool {
+    INPUT_CHECKED.with(|c| {
+        let mut c = c.borrow_mut();
+        let mine = c.as_ref().is_some_and(|s| *s == body.stamp());
+        if mine {
+            *c = None;
+        }
+        mine
+    })
+}
 
 /// Runs `f`, a step of the entry point `call` on solidcore-ops, for `body`, the entry point's
 /// input ([`super::call::ops_as`]: the session's fixes, the stop token, the profiler span, the
@@ -188,7 +169,7 @@ pub(super) fn refused(call: &'static str, e: solidcore_ops::Error, detail: Optio
         // the kernel's refusal of its input (`SM_ERR_INVALID_INPUT`), with its reason
         Ops::Refused { operation, reason } => Error::Rejected { operation, reason },
         Ops::NoRoom | Ops::SetbackTooLong { .. } => Error::NoRoom,
-        Ops::TooLarge { size, kind, at, face, why, builds, below: _ } => Error::TooLarge { size, kind, at, face, why, builds },
+        Ops::TooLarge { size, kind, at, face, why, builds, below } => Error::TooLarge { size, kind, at, face, why, builds, below },
         Ops::SetbackTooShort { least, at, builds, rails_cross, .. } => Error::SetbackTooShort { least, at, builds, rails_cross },
         Ops::CornerUnsupported { why, at } => Error::CornerUnsupported { why, at },
         Ops::FaceClosesToPoint { at } => Error::FaceClosesToPoint { at },
@@ -234,20 +215,12 @@ fn each_once(each: &[usize]) -> Picks {
     picks
 }
 
-/// A pick's miss as [`Miss`].
-fn miss(m: solidcore_ops::pick::Miss) -> Miss {
-    match m {
-        solidcore_ops::pick::Miss::None(point) => Miss::None(point),
-        solidcore_ops::pick::Miss::Ambiguous(point) => Miss::Ambiguous(point),
-    }
-}
-
 /// `pick_edges` on solidcore-ops: the edges of `body` nearest `points`, by their indices in its
 /// edge list.
 fn picked_edges(call: &'static str, body: &Body, points: &[[f64; 3]], tolerance: f64) -> Result<Picks> {
     match ops(call, body, || solidcore_ops::pick::edges(body, points, tolerance))? {
         Ok(each) => Ok(each_once(&each)),
-        Err(m) => Err(failed(call, body, edge_miss(miss(m)))),
+        Err(m) => Err(failed(call, body, pick_miss(m))),
     }
 }
 
@@ -457,6 +430,8 @@ fn blend_call(
         return Err(Error::Unsupported);
     }
     const CALL: &str = "blend_call";
+    // the caller's pass of this body's check, for this body as it is ([`input_checked_within`])
+    let input_checked = take_input_checked(body);
     let w = copy(CALL, body)?;
     let picked = resolve_edges(CALL, &w, edges)?;
     let each: Vec<f64> = picked.first.iter().map(|&i| sizes.get(if one_size { 0 } else { i }).copied().unwrap_or(0.0)).collect();
@@ -482,7 +457,7 @@ fn blend_call(
     } else {
         match ops(CALL, &w, || solidcore_ops::pick::vertices(&w, corners, corner_tolerance))? {
             Ok(each) => each_once(&each),
-            Err(m) => return Err(failed(CALL, &w, corner_miss(miss(m)))),
+            Err(m) => return Err(failed(CALL, &w, pick_miss(m))),
         }
     };
     let back: Vec<solidcore_ops::SetBack> = at
@@ -500,6 +475,11 @@ fn blend_call(
     let options = solidcore_ops::BlendOptions {
         turn: map_turn(turn),
         judge: Some(solidcore_ops::body::FinishJudge(judged_as_kept)),
+        input_checked,
+        edge_overflow: match crate::overflow() {
+            crate::Overflow::KeepEdges => solidcore_ops::EdgeOverflow::KeepEdges,
+            crate::Overflow::RollPast => solidcore_ops::EdgeOverflow::RollPast,
+        },
         ..solidcore_ops::BlendOptions::default()
     };
     let corners_made = match open {
@@ -777,7 +757,7 @@ mod tests {
     #[test]
     fn b_spline_failures_pass_on_as_their_status() {
         use solidcore::error::Failure;
-        use solidcore::error::nurbs::BSplineFailure;
+        use solidcore::error::nurbs::{BSplineFailure, NurbsFailure};
         let op = "nurbs::b_spline_surface::p2::BSplineSurface::split_at";
         let failed = |b| Failure::new(op, NurbsFailure::BSpline(b)).into_error();
         assert!(matches!(status(failed(BSplineFailure::NoNurbsForm)), Error::Status(1001)));

@@ -79,6 +79,7 @@ use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::extent3d::Extent3d;
+use crate::geom::matrix::Matrix;
 use crate::geom::tol::are_same;
 use crate::kernel::Kernel;
 use crate::math::det;
@@ -87,6 +88,8 @@ use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::brep::{self as qbrep, BoundingBoxOptions, LazyBrep};
 use crate::surface::surface::Surface;
+use crate::topology::brep::mirror::transform_matrix;
+use crate::topology::brep::p3::brep_copy;
 use crate::topology::brep::p5::transform;
 use crate::topology::face::p2::{
     surface_knots_inside, trim_curve_breaks, OdeIsoCurveLength, PrecisePropertyLayout, PPF_ALL,
@@ -1194,19 +1197,42 @@ where
 
 /// [`kronrod_integrate`] by `rule`.
 fn kronrod_integrate_with<F>(
+    rule: KronrodRule,
+    k: &Kernel,
+    ab: (f64, f64),
+    accuracy: f64,
+    scale: &[f64],
+    y: &mut [f64],
+    integrand: F,
+) -> Result<()>
+where
+    F: FnMut(f64, &mut [f64]) -> Result<()>,
+{
+    let n = y.len();
+    kronrod_parts_with(rule, k, ab, accuracy, scale, n, integrand, &mut |part| {
+        for (total, part) in y.iter_mut().zip(part) {
+            *total += *part;
+        }
+    })
+}
+
+/// Not upstream: [`kronrod_integrate_with`]'s accepted pieces' integrals (`n` values each),
+/// handed to `accept` one after another, in the order it adds them up: added up in that
+/// order, they are its integral to the bit.
+fn kronrod_parts_with<F>(
     (nodes, kronrod_weights, gauss_weights): KronrodRule,
     k: &Kernel,
     (a, b): (f64, f64),
     accuracy: f64,
     scale: &[f64],
-    y: &mut [f64],
+    n: usize,
     mut integrand: F,
+    accept: &mut dyn FnMut(&[f64]),
 ) -> Result<()>
 where
     F: FnMut(f64, &mut [f64]) -> Result<()>,
 {
     use crate::mass::integrator::{OP_INTEGRAND, OP_STEP_CONTROL};
-    let n = y.len();
     let mut kronrod = vec![0.0; n];
     let mut gauss = vec![0.0; n];
     let mut dy = vec![0.0; n];
@@ -1270,9 +1296,7 @@ where
             }
         }
         if accepted {
-            for (total, part) in y.iter_mut().zip(&kronrod) {
-                *total += *part;
-            }
+            accept(&kronrod);
             continue;
         }
         if depth >= KRONROD_MAX_DEPTH || unsteppable(lo, mid) || unsteppable(mid, hi) {
@@ -1816,9 +1840,13 @@ const PIECES_BESIDE: usize = 4;
 /// order the sum takes them: listed by the sum itself on a kernel of its own (its counts not
 /// kept), each integrated by [`integrate_piece`] as the sum would. A piece's integral reads
 /// the surface, the trims and the iso line's inputs only, so it is the same on any thread.
+/// A face integrated on a worker as one of a body's faces beside each other
+/// ([`summands_beside`]) shares its pieces over the same workers, taken by those with no face
+/// left ([`crate::beside::work_beside_within`]): a body's one long face no longer integrates
+/// on one thread while the others wait.
 /// `None`, before anything is listed, where the helper declines
-/// ([`crate::beside::declines`]: a face integrated on a worker already, as a body's faces
-/// beside each other are, a cancel token that counts its polls, one core); for fewer than
+/// ([`crate::beside::declines_within`]: a face integrated on a worker already other than as
+/// one of those faces, a cancel token that counts its polls, one core); for fewer than
 /// [`PIECES_BESIDE`] pieces or a face whose trim pieces are all one 3-point Gauss
 /// piece each (a plane's: cheaper than a worker's start), where nothing is worked out beside
 /// each other, or where the listing or any piece fails: the caller then integrates every
@@ -1829,7 +1857,7 @@ fn pieces_beside(
     trims: &[Curve],
     bands: &Bands<'_>,
 ) -> Option<Vec<(Piece, Vec<f64>, crate::kernel::Counted)>> {
-    if crate::beside::declines(k)
+    if crate::beside::declines_within(k)
         || (iso.polynomial && trims.iter().all(straight) && bands.floors.len() <= 1)
     {
         return None;
@@ -1845,7 +1873,7 @@ fn pieces_beside(
         return None;
     }
     let n = iso.layout.num_components;
-    let made = crate::beside::work_beside(k, pieces.len(), |wk, i| {
+    let made = crate::beside::work_beside_within(k, pieces.len(), |wk, i| {
         let mut out = vec![0.0; n];
         integrate_piece(wk, iso, trims, pieces.get(i)?, &mut out).ok()?;
         Some(out)
@@ -2246,6 +2274,77 @@ fn gap_side(trim: Curve, vertex: Vec3) -> ClosureSide {
     }
 }
 
+/// Not upstream: [`kronrod_integrate`]'s accepted pieces of the integral of `integrand`
+/// (13 values: a closure strip's column) from `a` to `b`, handed to `accept` in the order it
+/// adds them up ([`kronrod_parts_with`]).
+fn kronrod_parts<F>(
+    k: &Kernel,
+    a: f64,
+    b: f64,
+    accuracy: f64,
+    scale: &[f64],
+    accept: &mut dyn FnMut(&[f64]),
+    integrand: F,
+) -> Result<()>
+where
+    F: FnMut(f64, &mut [f64]) -> Result<()>,
+{
+    kronrod_parts_with(
+        (&KRONROD_NODES, &KRONROD_WEIGHTS, &GAUSS_WEIGHTS),
+        k,
+        (a, b),
+        accuracy,
+        scale,
+        13,
+        integrand,
+        accept,
+    )
+}
+
+/// Not upstream: a closure strip's `pieces`, each integrated by `piece` (its accepted parts
+/// handed on in order, [`kronrod_parts`]), added into `strip` part after part, piece after
+/// piece. With [`PIECES_BESIDE`] pieces or more, from an item of a nesting call (a face of
+/// [`summands_beside`]), the pieces are worked out beside each other
+/// ([`crate::beside::work_beside_within`]) and their parts and counts then taken here in
+/// order; else, or where a piece fails there, each is worked out here as it comes. Either
+/// way the strip is added up from the same parts in the same order, so it is the same to the
+/// bit, and so is every count.
+fn strip_pieces<P: Sync>(
+    k: &Kernel,
+    pieces: &[P],
+    strip: &mut [f64; 13],
+    piece: impl Fn(&Kernel, &P, &mut dyn FnMut(&[f64])) -> Result<()> + Sync,
+) -> Result<()> {
+    let mut add = |part: &[f64]| {
+        for (o, x) in strip.iter_mut().zip(part) {
+            *o += *x;
+        }
+    };
+    if pieces.len() >= PIECES_BESIDE && !crate::beside::declines_within(k) {
+        let made = crate::beside::work_beside_within(k, pieces.len(), |wk, i| {
+            let mut parts: Vec<f64> = Vec::new();
+            piece(wk, pieces.get(i)?, &mut |part| {
+                parts.extend_from_slice(part);
+            })
+            .ok()?;
+            Some(parts)
+        });
+        if let Some(made) = made.filter(|made| made.iter().all(|(parts, _)| parts.is_some())) {
+            for (parts, counted) in made {
+                k.work_counters.add_counted(&counted);
+                for part in parts.unwrap_or_default().chunks_exact(13) {
+                    add(part);
+                }
+            }
+            return Ok(());
+        }
+    }
+    for p in pieces {
+        piece(k, p, &mut add)?;
+    }
+    Ok(())
+}
+
 /// Not upstream (#16735): the volume group of the strips and corners closing face `f`'s
 /// trims onto its edges' curves and vertices (see above), its area vectors the face's
 /// surface normal's way round, relative to `origin`; the strips integrated along the
@@ -2421,7 +2520,8 @@ fn gap_closure(
     )?;
     // the surface as the face's integrand evaluates it (`OdeIsoCurveLength`): the point,
     // then the u and v derivatives
-    let at = |uv: Vec3| -> Result<(Vec3, Vec3, Vec3)> {
+    // (on the kernel given: a strip's pieces may be worked out beside each other)
+    let at = |k: &Kernel, uv: Vec3| -> Result<(Vec3, Vec3, Vec3)> {
         let flags = EvaluateFlags {
             u_side: Side::Left,
             v_side: Side::Left,
@@ -2458,26 +2558,32 @@ fn gap_closure(
         for side in sides.iter_mut() {
             let ivl = side.trim.natural_interval();
             let (c0, c1) = (ivl.min(), ivl.max());
-            let p0 = at(side.trim.evaluate_point(k, c0)?)?.0;
-            let p1 = at(side.trim.evaluate_point(k, c1)?)?.0;
+            let p0 = at(k, side.trim.evaluate_point(k, c0)?)?.0;
+            let p1 = at(k, side.trim.evaluate_point(k, c1)?)?.0;
             let Some((curve, e0, e1)) = &side.edge else {
                 // no edge curve: the strip is the cone from the trim to the vertex
                 let v = side.vertex;
                 side.trim_ends = if side.same { [p0, p1] } else { [p1, p0] };
                 let mut strip = [0.0; 13];
                 let breaks = trim_curve_breaks(k, &side.trim, &surface, &v_lines)?;
-                for piece in breaks.windows(2) {
-                    let [lo, hi] = piece else { continue };
-                    if hi.partial_cmp(lo) != Some(std::cmp::Ordering::Greater) {
-                        continue;
-                    }
-                    kronrod_integrate(k, *lo, *hi, accuracy, &scale, &mut strip, |t, dy| {
+                let pieces: Vec<(f64, f64)> = breaks
+                    .windows(2)
+                    .filter_map(|piece| match piece {
+                        [lo, hi] if hi.partial_cmp(lo) == Some(std::cmp::Ordering::Greater) => {
+                            Some((*lo, *hi))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let trim = &side.trim;
+                strip_pieces(k, &pieces, &mut strip, |k, &(lo, hi), accept| {
+                    kronrod_parts(k, lo, hi, accuracy, &scale, accept, |t, dy| {
                         k.work_counters.add_mass_closure_evaluation();
-                        let d = side.trim.evaluate(k, t, 1, true, false)?;
+                        let d = trim.evaluate(k, t, 1, true, false)?;
                         let (Some(&uv), Some(&duv)) = (d.first(), d.get(1)) else {
                             return Err(missing());
                         };
-                        let (p, su, sv) = at(uv)?;
+                        let (p, su, sv) = at(k, uv)?;
                         let mut col = [0.0; 13];
                         let zero = Vec3::new(0.0, 0.0, 0.0);
                         ruled_column(
@@ -2492,8 +2598,8 @@ fn gap_closure(
                             *o = c;
                         }
                         Ok(())
-                    })?;
-                }
+                    })
+                })?;
                 let sigma = if side.same { 1.0 } else { -1.0 };
                 for (o, v) in sum.iter_mut().zip(strip) {
                     *o -= sigma * v;
@@ -2511,7 +2617,7 @@ fn gap_closure(
             let mut last = e0;
             for i in 1..grid {
                 let tau = c0 + (c1 - c0) * f64::from(i) / f64::from(grid);
-                let p = at(side.trim.evaluate_point(k, tau)?)?.0;
+                let p = at(k, side.trim.evaluate_point(k, tau)?)?.0;
                 // marched from the last point; where that seed is singular (the edge's
                 // end, for the first), from the grid point's share of the edge's interval;
                 // singular from both, the strip is refused
@@ -2545,38 +2651,52 @@ fn gap_closure(
             breaks.sort_by(f64::total_cmp);
             breaks.dedup();
             let mut strip = [0.0; 13];
-            for piece in breaks.windows(2) {
-                let [lo, hi] = piece else { continue };
-                // the grid segment holding the piece
-                let mid = 0.5 * (lo + hi);
-                let j = table
-                    .partition_point(|&(tau, _)| tau <= mid)
-                    .saturating_sub(1);
-                let (Some(&(ta, sa)), Some(&(tb, sb))) = (table.get(j), table.get(j + 1)) else {
-                    continue;
-                };
-                let slope = if tb > ta { (sb - sa) / (tb - ta) } else { 0.0 };
-                kronrod_integrate(k, *lo, *hi, accuracy, &scale, &mut strip, |tau, dy| {
-                    k.work_counters.add_mass_closure_evaluation();
-                    let d = side.trim.evaluate(k, tau, 1, true, false)?;
-                    let (Some(&uv), Some(&duv)) = (d.first(), d.get(1)) else {
-                        return Err(missing());
+            // each piece with the grid segment holding it: its start, the edge's parameter
+            // there and the segment's slope
+            let pieces: Vec<[f64; 5]> = breaks
+                .windows(2)
+                .filter_map(|piece| {
+                    let [lo, hi] = piece else { return None };
+                    let mid = 0.5 * (lo + hi);
+                    let j = table
+                        .partition_point(|&(tau, _)| tau <= mid)
+                        .saturating_sub(1);
+                    let (Some(&(ta, sa)), Some(&(tb, sb))) = (table.get(j), table.get(j + 1))
+                    else {
+                        return None;
                     };
-                    let (p, su, sv) = at(uv)?;
-                    let dp = su * duv.x + sv * duv.y;
-                    let t = sa + (tau - ta) * slope;
-                    let e = curve.evaluate(k, t, 1, true, false)?;
-                    let (Some(&ep), Some(&de)) = (e.first(), e.get(1)) else {
-                        return Err(missing());
-                    };
-                    let mut col = [0.0; 13];
-                    ruled_column(p - origin, dp, ep - origin, de * slope, 1.0, &mut col);
-                    for (o, c) in dy.iter_mut().zip(col) {
-                        *o = c;
-                    }
-                    Ok(())
-                })?;
-            }
+                    let slope = if tb > ta { (sb - sa) / (tb - ta) } else { 0.0 };
+                    Some([*lo, *hi, ta, sa, slope])
+                })
+                .collect();
+            let trim = &side.trim;
+            strip_pieces(
+                k,
+                &pieces,
+                &mut strip,
+                |k, &[lo, hi, ta, sa, slope], accept| {
+                    kronrod_parts(k, lo, hi, accuracy, &scale, accept, |tau, dy| {
+                        k.work_counters.add_mass_closure_evaluation();
+                        let d = trim.evaluate(k, tau, 1, true, false)?;
+                        let (Some(&uv), Some(&duv)) = (d.first(), d.get(1)) else {
+                            return Err(missing());
+                        };
+                        let (p, su, sv) = at(k, uv)?;
+                        let dp = su * duv.x + sv * duv.y;
+                        let t = sa + (tau - ta) * slope;
+                        let e = curve.evaluate(k, t, 1, true, false)?;
+                        let (Some(&ep), Some(&de)) = (e.first(), e.get(1)) else {
+                            return Err(missing());
+                        };
+                        let mut col = [0.0; 13];
+                        ruled_column(p - origin, dp, ep - origin, de * slope, 1.0, &mut col);
+                        for (o, c) in dy.iter_mut().zip(col) {
+                            *o = c;
+                        }
+                        Ok(())
+                    })
+                },
+            )?;
             // the strip's area vector X_tau x X_w runs against the face's along the trim
             let sigma = if side.same { 1.0 } else { -1.0 };
             for (o, v) in sum.iter_mut().zip(strip) {
@@ -2914,13 +3034,15 @@ const FACES_BESIDE: usize = 4;
 /// (taken mutably, its missing UV trims made first, as the face loop makes them:
 /// [`make_trims_in_face_order`]), so no face makes anything on it; no attribute of its own
 /// on any face; and a helper that does not decline ([`crate::beside::declines`]: a cancel
-/// token whose polls are counted, one core, the browser build), asked before any trim is
+/// token whose polls are counted, one thread: the browser build without its worker pool), asked before any trim is
 /// made. A face's integration reads
 /// the body and writes only its own surface's continuation flags ([`Unclamped`], each face
 /// owning its surface, and its closure a copy of it) and the kernel's caches, whose hits are
 /// what working them out gives; each worker has its own kernel ([`Kernel::metadata_view`]).
 /// Each face's summands are then what [`face_summands`] makes of it alone, and
-/// [`properties_in_box`] adds them in face order, so the total is the same, bit for bit.
+/// [`properties_in_box`] adds them in face order, so the total is the same, bit for bit. A
+/// face's trim pieces are shared over the same workers once more ([`pieces_beside`],
+/// [`crate::beside::work_beside_nesting`]), each piece's integral the same on any thread.
 /// `None` where any of that does not hold, or making the trims or any face fails (a
 /// cancellation, a failure of its own): the caller then integrates every face itself, one
 /// after another, and fails where it fails.
@@ -2935,70 +3057,262 @@ fn summands_beside(
     origin: Point3,
     estimated: f64,
 ) -> Option<Vec<Vec<Summand>>> {
-    #[cfg(target_arch = "wasm32")]
+    if faces.len() < FACES_BESIDE
+        || crate::beside::declines(k)
+        || faces
+            .iter()
+            .any(|&f| attributes.has_mass(EntityRef::Face(f)))
     {
-        let _ = (
-            k, b, faces, attributes, behavior, accuracy, origin, estimated,
-        );
-        None
+        return None;
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        if faces.len() < FACES_BESIDE
-            || crate::beside::declines(k)
-            || faces
-                .iter()
-                .any(|&f| attributes.has_mass(EntityRef::Face(f)))
+    // (no face has a mass attribute: each face's is the behaviour's)
+    let mass = {
+        let mut m = Vec3::new(behavior.density, behavior.face_thickness, 0.0);
+        if m.x < EFF_ZERO {
+            m.x = 1.0;
+        }
+        m
+    };
+    if let QueryTopology::Mutable(_) = b {
+        if !matches!(missing_uv_trim(b, None), Ok(None))
+            && make_trims_in_face_order(k, b, faces, mass, behavior).is_err()
         {
             return None;
         }
-        // (no face has a mass attribute: each face's is the behaviour's)
-        let mass = {
-            let mut m = Vec3::new(behavior.density, behavior.face_thickness, 0.0);
-            if m.x < EFF_ZERO {
-                m.x = 1.0;
-            }
-            m
-        };
-        if let QueryTopology::Mutable(_) = b {
-            if !matches!(missing_uv_trim(b, None), Ok(None))
-                && make_trims_in_face_order(k, b, faces, mass, behavior).is_err()
-            {
-                return None;
-            }
-        }
-        let read: &Brep = b;
-        let made = crate::beside::work_beside(k, faces.len(), |wk, i| {
-            let &f = faces.get(i)?;
-            face_summands(
-                wk,
-                &mut QueryTopology::Prepared(read),
-                f,
-                mass,
-                behavior,
-                accuracy,
-                origin,
-                estimated,
-            )
-            .ok()
-        })?;
-        let made: Vec<_> = made
-            .into_iter()
-            .map(|(summands, counted)| summands.map(|s| (s, counted)))
-            .collect::<Option<_>>()?;
-        // (the workers' work is the integration's: counted where it was made)
-        Some(
-            made.into_iter()
-                .map(|(summands, counted)| {
-                    k.work_counters.add_counted(&counted);
-                    summands
-                })
-                .collect(),
-        )
     }
+    let read: &Brep = b;
+    let made = crate::beside::work_beside_nesting(k, faces.len(), |wk, i| {
+        let &f = faces.get(i)?;
+        face_summands(
+            wk,
+            &mut QueryTopology::Prepared(read),
+            f,
+            mass,
+            behavior,
+            accuracy,
+            origin,
+            estimated,
+        )
+        .ok()
+    })?;
+    let made: Vec<_> = made
+        .into_iter()
+        .map(|(summands, counted)| summands.map(|s| (s, counted)))
+        .collect::<Option<_>>()?;
+    // (the workers' work is the integration's: counted where it was made)
+    Some(
+        made.into_iter()
+            .map(|(summands, counted)| {
+                k.work_counters.add_counted(&counted);
+                summands
+            })
+            .collect(),
+    )
 }
 
 /// [`brep_properties_in_box`], recording its summands on `terms` when given.
+/// Not upstream (#33013): how many times the volume the face summands' volumes may add up to,
+/// by magnitude, before [`properties_in_box`] measures the body again turned
+/// ([`cancelling_turn`]). Each summand is integrated to a share of its own size, so a volume
+/// that is a small difference of large summands keeps their error: a body thin along a
+/// direction off z, a ring 0.001 wide and 30000 across turned off its axis, came out 5%
+/// small, and thinner ones negative.
+const CANCELLING: f64 = 100.0;
+
+/// The most the area's least spread may be, against its middle one, for a cancelling body to
+/// be measured turned ([`cancelling_turn`]): the body is thin along that one direction. A
+/// thin ring 30000 across and 0.001 thick has about (0.001 / 30000)^2; a shelled box about 1.
+const THIN_ALONG_ONE: f64 = 1e-2;
+
+/// Not upstream (#33013): a rotation, by its rows, that a body is measured turned by.
+/// Upstream integrates the volume along z (the integrand `z n_z`), whose summands on a body
+/// thin along another direction are its extent times its area, far above its volume, which
+/// is their small difference; along the direction it is thin in they are of the size of the
+/// volume. The body itself is turned, not each point the integrals evaluate: a point of a
+/// body 30000 across carries a rounding of about 3e-12 in every coordinate, which along a
+/// ring 0.001 deep is noise the faces' large Green's-theorem terms magnify a millionfold;
+/// turned control points are one fixed perturbation of the body, which they do not.
+/// Rotations keep the volume and the area; the moments come back by [`Turn::back`].
+#[derive(Debug, Clone, Copy)]
+struct Turn([Vec3; 3]);
+
+impl Turn {
+    /// The world's vector of `v`, a vector of this frame.
+    fn vector_back(self, v: Vec3) -> Vec3 {
+        let [r0, r1, r2] = self.0;
+        r0 * v.x + r1 * v.y + r2 * v.z
+    }
+
+    /// The world's second moments of the frame's, given as their `(xx, yy, zz)` and
+    /// `(yz, zx, xy)`: `R^T T R` for the rows `r_k` of `R`, the sum of `r_k (T r)_k^T`.
+    fn tensor_back(self, diag: Vec3, off: Vec3) -> (Vec3, Vec3) {
+        let [r0, r1, r2] = self.0;
+        let u0 = r0 * diag.x + r1 * off.z + r2 * off.y;
+        let u1 = r0 * off.z + r1 * diag.y + r2 * off.x;
+        let u2 = r0 * off.y + r1 * off.x + r2 * diag.z;
+        let diag = Vec3::new(
+            r0.x * u0.x + r1.x * u1.x + r2.x * u2.x,
+            r0.y * u0.y + r1.y * u1.y + r2.y * u2.y,
+            r0.z * u0.z + r1.z * u1.z + r2.z * u2.z,
+        );
+        let off = Vec3::new(
+            r0.y * u0.z + r1.y * u1.z + r2.y * u2.z,
+            r0.z * u0.x + r1.z * u1.x + r2.z * u2.x,
+            r0.x * u0.y + r1.x * u1.y + r2.x * u2.y,
+        );
+        (diag, off)
+    }
+
+    /// `p`, measured on the body turned about the origin, in the world's frame: its area
+    /// and volume groups' first moments, second moments, products and axial moments
+    /// turned back.
+    fn back(self, p: &PreciseProperties) -> PreciseProperties {
+        let mut out = p.clone();
+        let [m0, m1, m2, m3, m4, m5, m6, m7] = &mut out.moments;
+        for (first, diag, off, axial) in [(m0, m1, m2, m3), (m4, m5, m6, m7)] {
+            *first = self.vector_back(*first);
+            let (d, o) = self.tensor_back(*diag, *off);
+            *diag = d;
+            *off = o;
+            *axial = Vec3::new(d.y + d.z, d.x + d.z, d.x + d.y);
+        }
+        out
+    }
+
+    /// The affine matrix ([`transform_matrix`]'s rows: the images of x, y and z, then the
+    /// translation) of this rotation about `origin`.
+    fn about(self, origin: Point3) -> [[f64; 4]; 4] {
+        let [r0, r1, r2] = self.0;
+        let o = origin - Point3::ZERO;
+        let t = o - Vec3::new(r0.dot(o), r1.dot(o), r2.dot(o));
+        [
+            [r0.x, r1.x, r2.x, 0.0],
+            [r0.y, r1.y, r2.y, 0.0],
+            [r0.z, r1.z, r2.z, 0.0],
+            [t.x, t.y, t.z, 1.0],
+        ]
+    }
+}
+
+/// Not upstream (#33013): the rotation [`properties_in_box`] measures the body again turned
+/// by, for a `total` whose face summands' volumes add up, by magnitude, to `spread`: `None`
+/// unless that is over [`CANCELLING`] times the volume and the body is thin along one
+/// direction ([`THIN_ALONG_ONE`]). It turns to z the direction the
+/// faces' area is least spread along (the smallest principal axis of the area's second
+/// moments about its centroid, which no cancellation spoils), the one a thin body is thin
+/// in, taken as the face direction in `axes` it is closest to where one is within `SNAP`:
+/// the moments, integrated to a share of the box's size, leave that direction off by about
+/// 1e-10 on a ring 30000 across, and its summands turned by it the size of that times its
+/// extent. `None` where that direction is z already, or where it cannot be found.
+fn cancelling_turn(total: &PreciseProperties, spread: f64, axes: &[Vec3]) -> Option<Turn> {
+    // (1 - cos of the angle, about 1.4e-3 rad, within which a face direction is taken)
+    const SNAP: f64 = 1e-6;
+    let cancels = spread > CANCELLING * total.volume.abs();
+    if !cancels || total.area.is_nan() || total.area <= 0.0 {
+        return None;
+    }
+    let [m0, m1, m2, ..] = total.moments;
+    let a = total.area;
+    let c = m0 * (1.0 / a);
+    let (xx, yy, zz) = (
+        m1.x / a - c.x * c.x,
+        m1.y / a - c.y * c.y,
+        m1.z / a - c.z * c.z,
+    );
+    let (yz, zx, xy) = (
+        m2.x / a - c.y * c.z,
+        m2.y / a - c.z * c.x,
+        m2.z / a - c.x * c.y,
+    );
+    let mut spread_of_area =
+        Matrix::from_row_major(3, 3, vec![xx, xy, zx, xy, yy, yz, zx, yz, zz]).ok()?;
+    // (eigenvalues ascending)
+    let ([least_spread, middle_spread, _], [least, ..]) =
+        spread_of_area.compute_3x3_eigen_vectors().ok()?;
+    // Only a body thin along one direction is helped by the turn. One thin in every
+    // direction (a shelled box, sheet metal) cancels as much along any direction, and its
+    // area spreads about as far every way, so it keeps the single pass.
+    // (a NaN spread is not thin)
+    let thin_along_one = least_spread < THIN_ALONG_ONE * middle_spread;
+    if !thin_along_one {
+        return None;
+    }
+    let mut thin = least.unitize().ok()?;
+    if let Some(exact) = axes
+        .iter()
+        .filter_map(|a| a.unitize().ok())
+        .map(|a| if a.dot(thin) < 0.0 { -a } else { a })
+        .max_by(|a, b| a.dot(thin).total_cmp(&b.dot(thin)))
+    {
+        if exact.dot(thin) > 1.0 - SNAP {
+            thin = exact;
+        }
+    }
+    if !(thin.x.is_finite() && thin.y.is_finite() && thin.z.is_finite())
+        || thin.z.abs() > 1.0 - EFF_ZERO
+    {
+        return None;
+    }
+    // (a world axis well off `thin`: the one it has least of)
+    let (ax, ay, az) = (thin.x.abs(), thin.y.abs(), thin.z.abs());
+    let off = if ax <= ay && ax <= az {
+        Vec3::new(1.0, 0.0, 0.0)
+    } else if ay <= az {
+        Vec3::new(0.0, 1.0, 0.0)
+    } else {
+        Vec3::new(0.0, 0.0, 1.0)
+    };
+    let e0 = off.cross(thin).unitize().ok()?;
+    Some(Turn([e0, thin.cross(e0), thin]))
+}
+
+/// The exact directions of the faces' surfaces: planes' normals, and the axes of cones,
+/// cylinders and surfaces of revolution ([`cancelling_turn`]).
+fn face_axes(b: &Brep) -> Result<Vec<Vec3>> {
+    use crate::surface::surface::SurfaceKind;
+    let mut axes = Vec::new();
+    for f in faces(b)? {
+        let Some(surface) = b.face(f)?.surface.as_ref() else {
+            continue;
+        };
+        match surface.kind() {
+            SurfaceKind::Plane(p) => axes.push(p.position().z_axis()),
+            SurfaceKind::Cone(c) => axes.push(c.rev().position().z_axis()),
+            SurfaceKind::SurfOfRevolution(r) => axes.push(r.position().z_axis()),
+            _ => {}
+        }
+    }
+    Ok(axes)
+}
+
+/// Whether `b` can be measured turned ([`turned_pass`]): no face, edge or vertex has a mass
+/// attribute (its copy's entities are new, and the attributes are taken by entity), and no
+/// vertex is a shell vertex (whose ball is taken about the world's origin).
+fn turnable(b: &Brep, attributes: &PropertyAttributes<'_>) -> Result<bool> {
+    for f in faces(b)? {
+        if attributes.has_mass(EntityRef::Face(f)) {
+            return Ok(false);
+        }
+    }
+    for e in edges(b)? {
+        if attributes.has_mass(EntityRef::Edge(e)) {
+            return Ok(false);
+        }
+    }
+    for v in vertices(b)? {
+        if attributes.has_mass(EntityRef::Vertex(v)) || vertex::is_shell_vertex(b, v)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The properties of the body in `bbox` about `origin` ([`brep_properties_in_box`]), its
+/// summands recorded on `terms`. Not upstream (#33013): where its face summands' volumes
+/// cancel ([`cancelling_turn`]), the body is measured on a copy turned so it is thin along z
+/// ([`turned_pass`]), and that measure, turned back, is the body's: the first pass only
+/// decides that the body is measured turned. Where the turned measure fails (other than a
+/// cancel or a spent work budget, which stop the measure), the first pass's is kept.
 #[allow(clippy::too_many_arguments)] // brep_properties_in_box's inputs and the record
 fn properties_in_box(
     k: &Kernel,
@@ -3008,8 +3322,103 @@ fn properties_in_box(
     behavior: MassPropertyBehavior,
     attributes: &PropertyAttributes<'_>,
     bbox: &Extent3d,
-    mut terms: Option<&mut Vec<PreciseProperties>>,
+    terms: Option<&mut Vec<PreciseProperties>>,
 ) -> Result<PreciseProperties> {
+    let mut first = terms.as_ref().map(|_| Vec::new());
+    let (total, spread) = properties_pass(
+        k,
+        b,
+        accuracy,
+        origin,
+        behavior,
+        attributes,
+        bbox,
+        first.as_mut(),
+    )?;
+    let turn = if spread > CANCELLING * total.volume.abs() && turnable(b, attributes)? {
+        cancelling_turn(&total, spread, &face_axes(b)?)
+    } else {
+        None
+    };
+    let (total, recorded) = match turn {
+        Some(turn) => {
+            k.work_counters.add_mass_turned_pass();
+            let mut second = terms.as_ref().map(|_| Vec::new());
+            match turned_pass(
+                k,
+                b,
+                turn,
+                accuracy,
+                origin,
+                behavior,
+                attributes,
+                bbox,
+                second.as_mut(),
+            ) {
+                Ok(turned) => (turned, second),
+                // A stop the caller asked for stops the measure; any other failure of the
+                // turned copy leaves the body its first pass's measure, as before the turn.
+                Err(e) if e.is_cancelled() => return Err(e),
+                Err(_) => (total, first),
+            }
+        }
+        None => (total, first),
+    };
+    if let (Some(terms), Some(recorded)) = (terms, recorded) {
+        terms.extend(recorded);
+    }
+    Ok(total)
+}
+
+/// [`properties_pass`] on a copy of `b` turned by `turn` about `origin` (on a kernel of its
+/// own, [`Kernel::metadata_view`]), the total and each summand turned back.
+#[allow(clippy::too_many_arguments)] // properties_pass' inputs and the turn
+fn turned_pass(
+    k: &Kernel,
+    b: &Brep,
+    turn: Turn,
+    accuracy: f64,
+    origin: Point3,
+    behavior: MassPropertyBehavior,
+    attributes: &PropertyAttributes<'_>,
+    bbox: &Extent3d,
+    terms: Option<&mut Vec<PreciseProperties>>,
+) -> Result<PreciseProperties> {
+    let mut wk = k.metadata_view(&k.context);
+    let mut copy = brep_copy(&mut wk, b)?;
+    transform_matrix(&mut wk, &mut copy, &turn.about(origin), false)?;
+    let mut recorded = terms.as_ref().map(|_| Vec::new());
+    // (the box sets only the error scales, by its size, which the turn keeps)
+    let (total, _) = properties_pass(
+        k,
+        &mut QueryTopology::Mutable((&mut copy).into()),
+        accuracy,
+        origin,
+        behavior,
+        attributes,
+        bbox,
+        recorded.as_mut(),
+    )?;
+    if let (Some(terms), Some(recorded)) = (terms, recorded) {
+        terms.extend(recorded.iter().map(|t| turn.back(t)));
+    }
+    Ok(turn.back(&total))
+}
+
+/// One measure of the body ([`properties_in_box`]): the total and its face summands'
+/// volumes added by magnitude.
+#[allow(clippy::too_many_arguments)] // brep_properties_in_box's inputs and the record
+fn properties_pass(
+    k: &Kernel,
+    b: &mut QueryTopology<'_>,
+    accuracy: f64,
+    origin: Point3,
+    behavior: MassPropertyBehavior,
+    attributes: &PropertyAttributes<'_>,
+    bbox: &Extent3d,
+    mut terms: Option<&mut Vec<PreciseProperties>>,
+) -> Result<(PreciseProperties, f64)> {
+    let mut spread = 0.0;
     let size = bbox.size();
     let estimated = size.z.max(size.x.max(size.y));
     let estimated = estimated * estimated / 100.0;
@@ -3036,6 +3445,9 @@ fn properties_in_box(
             face_summands(k, b, f, mass, behavior, accuracy, origin, estimated)?
         };
         for summand in &summands {
+            let mut alone = PreciseProperties::default();
+            summand.add_to(&mut alone);
+            spread += alone.volume.abs();
             summand.add_to(&mut total);
             record(&mut terms, |t| summand.add_to(t));
         }
@@ -3097,7 +3509,7 @@ fn properties_in_box(
         m7.y += volume * mass.x * (p.x * p.x + p.z * p.z);
         m7.z += volume * mass.x * (p.x * p.x + p.y * p.y);
     }
-    Ok(total)
+    Ok((total, spread))
 }
 /// `SmApiEdgeComputeLength` (the curve's virtual Length). The edge's curve is owned by
 /// the edge, so its zone tolerance (`SmTol::GetZoneTol3d(pCurve)`) is the edge's.
@@ -3743,7 +4155,15 @@ fn estimate(
     )?;
     valid_api_number(properties.mass)?;
     valid_api_number(properties.volume)?;
-    if properties.mass < EFF_ZERO || properties.volume < EFF_ZERO {
+    // The floor under which a mass or volume counts as nonpositive scales with the body below
+    // a millimetre: the cube of its box's diagonal, capped at 1 mm³, times `EFF_ZERO`. A true
+    // solid smaller than a millimetre has a volume far under 1e-12 mm³ (the tip a block leaves
+    // of a cone, 0.00002 mm high: 4.7e-15 mm³, #29866) and is measured; a body of a millimetre
+    // or more keeps the absolute floor, and an inverted or empty one is still refused.
+    let size = bbox.size();
+    let diagonal_sq = size.x * size.x + size.y * size.y + size.z * size.z;
+    let floor = EFF_ZERO * (diagonal_sq * diagonal_sq.sqrt()).min(1.0);
+    if !(properties.mass >= floor && properties.volume >= floor && properties.volume > 0.0) {
         return Err(SolidError::invalid_input(OP, "nonpositive mass or volume"));
     }
     // [4] = static moment S about the midpoint; [7] = moments of inertia
@@ -4571,6 +4991,134 @@ mod tests {
         assert_eq!(p.area, 20_800.0, "{p:?}");
     }
 
+    /// #33013's turn is only for a body thin along one direction. A box 200 x 400 x 300
+    /// shelled to a 0.5 wall is thin in every direction: about the middle of its box its face
+    /// summands add up, by magnitude, to about 185 times its volume, as a thin ring's do, but
+    /// its area spreads about as far every way. It is measured in one pass, as before the
+    /// turn, both square (its least spread is along x, which the turn would take to z) and
+    /// turned about x by the 3-4-5 rotation, and its volume is `200 400 300 - 199 399 299`.
+    #[test]
+    fn a_shelled_box_is_measured_in_one_pass_square_or_turned() {
+        let exact = 200.0 * 400.0 * 300.0 - 199.0 * 399.0 * 299.0;
+        for turned in [false, true] {
+            let mut k = Kernel::default();
+            let corner = Point3::new(-30.0, -35.0, 10.0);
+            let outer =
+                crate::primitive::api_primitives::create_box(&mut k, corner, 200.0, 400.0, 300.0)
+                    .unwrap();
+            let inner = crate::primitive::api_primitives::create_box(
+                &mut k,
+                corner + Vec3::new(0.5, 0.5, 0.5),
+                199.0,
+                399.0,
+                299.0,
+            )
+            .unwrap();
+            let mut b = crate::boolean::api_brep::boolean_difference(&mut k, outer, inner).unwrap();
+            if turned {
+                let about_x = [
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.6, -0.8, 0.0],
+                    [0.0, 0.8, 0.6, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                ];
+                transform_matrix(&mut k, &mut b, &about_x, false).unwrap();
+            }
+            let bbox = crate::query::api_queries::brep_bounding_box(&k, &b, true).unwrap();
+            let store = no_attributes();
+            let attrs = PropertyAttributes {
+                store: &store,
+                key_of: &|_| ObjectKey(0),
+            };
+            k.work_counters.reset();
+            let p = brep_properties_in_box(
+                &k,
+                &mut b,
+                1e-8,
+                bbox.mid(),
+                MassPropertyBehavior::default(),
+                &attrs,
+                &bbox,
+            )
+            .unwrap();
+            assert_eq!(k.work_counters.mass_turned_passes(), 0, "turned {turned}");
+            assert!(
+                (p.volume - exact).abs() <= 1e-6 * exact,
+                "turned {turned}: volume {} where it is {exact}",
+                p.volume
+            );
+        }
+    }
+
+    /// A tube 2000 across, 10 long and 0.01 thick in its wall, turned about x by the 3-4-5
+    /// rotation: its two side faces' summands cancel about 6e4-fold, and its area spreads least
+    /// along its axis, so it is measured again turned with its axis along z. A work budget spent
+    /// in that second pass stops the measure as out of fuel: only failures other than a stop
+    /// keep the first pass's measure.
+    #[test]
+    fn a_work_budget_spent_in_the_turned_pass_stops_the_measure() {
+        let about_x = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.6, -0.8, 0.0],
+            [0.0, 0.8, 0.6, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let measure = |cancel: crate::kernel::CancelToken| {
+            let mut k = Kernel::default();
+            let base = Point3::new(5.0, -3.0, 2.0);
+            let outer =
+                crate::primitive::api_primitives::create_cylinder(&mut k, base, 1000.0, 10.0)
+                    .unwrap();
+            let inner = crate::primitive::api_primitives::create_cylinder(
+                &mut k,
+                base + Vec3::new(0.0, 0.0, -1.0),
+                999.99,
+                12.0,
+            )
+            .unwrap();
+            let mut b = crate::boolean::api_brep::boolean_difference(&mut k, outer, inner).unwrap();
+            transform_matrix(&mut k, &mut b, &about_x, false).unwrap();
+            let bbox = crate::query::api_queries::brep_bounding_box(&k, &b, true).unwrap();
+            let store = no_attributes();
+            let attrs = PropertyAttributes {
+                store: &store,
+                key_of: &|_| ObjectKey(0),
+            };
+            k.work_counters.reset();
+            k.cancel = Some(cancel.clone());
+            let p = brep_properties_in_box(
+                &k,
+                &mut b,
+                1e-8,
+                bbox.mid(),
+                MassPropertyBehavior::default(),
+                &attrs,
+                &bbox,
+            );
+            (
+                p,
+                k.work_counters.mass_turned_passes(),
+                cancel.polls().unwrap(),
+            )
+        };
+        let (whole, turned, polls) = measure(crate::kernel::CancelToken::after_polls(u64::MAX));
+        let exact = std::f64::consts::PI * (1000.0 * 1000.0 - 999.99 * 999.99) * 10.0;
+        let whole = whole.unwrap();
+        assert_eq!(turned, 1);
+        assert!(
+            (whole.volume - exact).abs() <= 1e-6 * exact,
+            "volume {} where it is {exact}",
+            whole.volume
+        );
+        // the last poll is the turned pass's
+        let (spent, turned, _) = measure(crate::kernel::CancelToken::with_fuel(polls - 1));
+        assert_eq!(turned, 1);
+        assert!(
+            spent.as_ref().is_err_and(SolidError::is_out_of_fuel),
+            "{spent:?}"
+        );
+    }
+
     /// #27205: a cylinder of radius 0.0075 and height 0.015 based at (1e5, -2e5, 5e4), 1.5e7
     /// of its sizes from the origin, measures (it failed as not converging: its integrands,
     /// evaluated at world points, are only about 3e-9 exact relative to its size, and step
@@ -4623,6 +5171,45 @@ mod tests {
         assert!(near(p.inertia.x, shifted, 1e-6), "{p:?}");
         assert!(near(p.inertia.y, shifted, 1e-6), "{p:?}");
         assert!(near(p.inertia.z, along, 1e-6), "{p:?}");
+    }
+
+    /// #29866: a solid far smaller than a millimetre is measured, not refused as having no
+    /// volume: a cylinder of radius 0.000015 and height 0.00002 (the size of the tip a block
+    /// leaves of a cone) has volume `pi r^2 h` = 1.4e-14, under the 1e-12 a body of a
+    /// millimetre or more must have, at the origin and 0.3 away from it. Its lengths are exact
+    /// to a few rounding units of 0.3 (6e-17, 4e-12 of the radius), so 1e-7 of the volume
+    /// holds with room beside the 1e-8 asked for.
+    #[test]
+    fn a_solid_smaller_than_a_micrometre_is_measured() {
+        let (r, h) = (0.000_015, 0.000_02);
+        for base in [Point3::new(0.0, 0.0, 0.0), Point3::new(0.3, 0.2, 0.19998)] {
+            let mut k = Kernel::default();
+            let mut b =
+                crate::primitive::api_primitives::create_cylinder(&mut k, base, r, h).unwrap();
+            let store = no_attributes();
+            let attrs = PropertyAttributes {
+                store: &store,
+                key_of: &|_| ObjectKey(0),
+            };
+            let c = brep_mass_properties_estimated(
+                &k,
+                &mut b,
+                1e-8,
+                &MassPropertyRequest::centroidal(),
+                &attrs,
+            )
+            .unwrap_or_else(|e| panic!("{base:?}: {e}"));
+            let volume = PI * r * r * h;
+            assert!(
+                (c.volume - volume).abs() <= 1e-7 * volume,
+                "{base:?}: {c:?}"
+            );
+            let centre = base + Vec3::new(0.0, 0.0, h / 2.0);
+            assert!(
+                (c.centroid - centre).length() <= 1e-6 * r,
+                "{base:?}: {c:?}"
+            );
+        }
     }
 
     /// #27205: a body far from the origin holding a curve of a kind with no transform is not
@@ -5072,7 +5659,8 @@ mod tests {
 
     /// A plate with four holes, all of it turned to splines (ten curved faces, curved edges),
     /// a sphere and a torus: what a measure works out beside each other (the box's edges and
-    /// faces, a body's faces, a face's pieces: `crate::beside`) is what it works out one
+    /// faces, a body's faces, a face's pieces within its body's faces or alone:
+    /// `crate::beside`) is what it works out one
     /// after another with a cancel token that counts its polls, which works nothing out
     /// beside each other. The box and every mass property are the same bit for bit, and so is
     /// every work count.
@@ -5115,6 +5703,96 @@ mod tests {
         };
         assert!(plate_faces >= 8, "{plate_faces} faces");
         assert_eq!(measure(false), measure(true));
+    }
+
+    /// A cube whose top front edge is moved off its faces' trims (#16735): a quadratic
+    /// bowed 1e-5 out at its middle control point, run along the trims at a changing rate,
+    /// so both of its uses' strips keep their grid's 64 pieces and have width all along.
+    /// Measured with the pool (the faces beside each other, each strip's pieces beside each
+    /// other within its face) and with a cancel token that counts its polls (which declines
+    /// all sharing), the mass properties and every work count are equal bit for bit.
+    #[test]
+    fn strips_worked_out_side_by_side_are_the_serial_ones_bit_for_bit() {
+        use crate::nurbs::b_spline_curve::p1::{
+            BSplineCurve, BSplineCurveForm, CanonicalData, KnotType,
+        };
+        let measure = |serial: bool| {
+            let mut k = Kernel::default();
+            let mut b = crate::primitive::api_primitives::create_box(
+                &mut k,
+                Point3::ZERO,
+                20.0,
+                20.0,
+                20.0,
+            )
+            .unwrap();
+            // measured once first, which makes the edge uses' trims on the straight edges
+            estimated(&k, &mut b, &MassPropertyRequest::centroidal()).unwrap();
+            let e = edges(&b)
+                .unwrap()
+                .into_iter()
+                .find(|&e| {
+                    crate::query::api_queries::edge_closest_point(
+                        &k,
+                        &b,
+                        e,
+                        Point3::new(10.0, 0.0, 20.0),
+                    )
+                    .unwrap()
+                    .closest
+                    .distance
+                        < 1e-9
+                })
+                .unwrap();
+            let interval = b.edge(e).unwrap().interval;
+            let line = b.edge(e).unwrap().curve.clone().unwrap();
+            let a0 = line.evaluate_point(&k, interval.min()).unwrap();
+            let a1 = line.evaluate_point(&k, interval.max()).unwrap();
+            let out = Vec3::new(0.0, -1.0, 1.0) * (2e-5 / 2f64.sqrt());
+            let curve = BSplineCurve::create_canonical(&CanonicalData {
+                dim: 3,
+                degree: 2,
+                control_points: &[a0, a0 + (a1 - a0) * 0.3 + out, a1],
+                form: BSplineCurveForm::default(),
+                knot_multiplicities: &[3, 3],
+                knots: &[0.0, 1.0],
+                knot_type: KnotType::default(),
+                weights: None,
+                trim: None,
+            })
+            .unwrap();
+            let edge = b.edge_mut(e).unwrap();
+            edge.curve = Some(curve.into());
+            edge.interval = Extent1d::from_min_max(0.0, 1.0);
+            edge.tolerance = 2e-5;
+            k.work_counters.reset();
+            if serial {
+                k.cancel = Some(crate::kernel::CancelToken::after_polls(u64::MAX));
+            }
+            let m = estimated(&k, &mut b, &MassPropertyRequest::centroidal()).unwrap();
+            // and each face's closure on its own, whose low bits the whole's sums would hide
+            let closures: Vec<String> = faces(&b)
+                .unwrap()
+                .into_iter()
+                .map(|f| {
+                    let mut q = QueryTopology::Prepared(&b);
+                    let c = gap_closure(&k, &mut q, f, Point3::new(1.0, 2.0, 3.0), 1e-9, 400.0)
+                        .unwrap();
+                    format!("{:?} {:?}", c.volume.to_bits(), c.moments)
+                })
+                .collect();
+            (
+                format!("{m:?}"),
+                closures,
+                k.work_counters.mass_closure_evaluations(),
+                format!("{:?}", k.work_counters),
+            )
+        };
+        let (pooled, serial) = (measure(false), measure(true));
+        // (both of the bowed edge's uses keep their 64 pieces, so at least 4 x 64 x 7 with
+        // the closures measured again face by face)
+        assert!(pooled.2 >= 4 * 64 * 7, "{} closure evaluations", pooled.2);
+        assert_eq!(pooled, serial);
     }
 
     /// On a body whose UV trims exist, each `_prepared` form gives the `&mut` form's

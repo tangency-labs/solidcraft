@@ -702,3 +702,179 @@ fn curved_strip_join_union_is_one_valid_solid() {
         "union − (body + kept) in {diff:?}"
     );
 }
+
+/// tangency-labs/solidcraft#15417: the joins of a body with a cylindrical boss face B and
+/// the material a curvature-continuous (G2) round adds at the boss's foot, at G2 6 and 7.5.
+/// The round's face A leaves B at third order along its contact edge, so for about 3e-3
+/// either side of it A lies within 3e-7 of B, far inside the tolerance. A and B were
+/// intersected along a curve inside that band (1.3e-3 to 4.9e-3 from the contact edge at
+/// G2 6), the union kept both faces between that curve and the contact edge, a sliver whose
+/// edges have three faces each, and the merge failed ("the merge put a face in the wrong
+/// sector there"). solidcore certifies the strip between the curve and the contact edge
+/// within the tolerance of B (`topology_intersector::curved_strip`: at G2 6 beside a chain
+/// of two of A's edges, at 7.5 beside an edge whose trim is kept 2D) and drops the curve:
+/// the union is one valid manifold solid, every edge between two faces, and its volume is
+/// the operands' sum (they touch along the coincident faces and do not overlap), checked
+/// as in `curved_strip_join_union_is_one_valid_solid`.
+#[test]
+fn g2_band_join_union_is_one_valid_solid() {
+    use solidcore::geom::attribute::AttributeStore as Store;
+    use solidcore::mass::enclosure::enclose_volume;
+    use solidcore::topology::api_files::read_brep_from_file;
+    use solidcore::topology::brep::p10::TopologyEnv;
+    use solidcore::topology::topology::NotifyRecords;
+
+    const WIDTH: f64 = 0.04;
+    let load = |k: &mut Kernel, bytes: &[u8]| {
+        let fresh = Brep::new();
+        let mut store = Store::new();
+        let mut records = NotifyRecords::new();
+        let key_of = |e| fresh.owner_identity(e);
+        let mut env = TopologyEnv {
+            all_attributes: &[],
+            attributes: &mut store,
+            key_of: &key_of,
+            records: &mut records,
+            next_key: 1 << 50,
+        };
+        let mut b = read_brep_from_file(k, Some(bytes.to_vec()), false, false, &mut env).unwrap();
+        b.refresh_cached_topology();
+        b
+    };
+    let joins: [(&str, &[u8], &[u8]); 2] = [
+        (
+            "G2 6",
+            include_bytes!("../../solidcore-kernel/tests/data/g2_band_join_body_6.smb"),
+            include_bytes!("../../solidcore-kernel/tests/data/g2_band_join_kept_6.smb"),
+        ),
+        (
+            "G2 7.5",
+            include_bytes!("../../solidcore-kernel/tests/data/g2_band_join_body_7_5.smb"),
+            include_bytes!("../../solidcore-kernel/tests/data/g2_band_join_kept_7_5.smb"),
+        ),
+    ];
+    for (what, body, kept) in joins {
+        let mut k = Kernel {
+            fixes: UpstreamFixes::all(),
+            ..Kernel::default()
+        };
+        let mut body = load(&mut k, body);
+        let mut kept = load(&mut k, kept);
+        let body_v = enclose_volume(&k, &mut body, WIDTH).unwrap();
+        let kept_v = enclose_volume(&k, &mut kept, WIDTH).unwrap();
+
+        let mut u = boolean_union(&mut k, body, kept).unwrap();
+        assert_eq!(shape(&u).3, 1, "{what}: one solid region");
+        assert!(shape(&u).4, "{what}: manifold solid");
+        // (no sliver left: every edge has two faces)
+        for e in p1::edges(&u, None).unwrap() {
+            assert_eq!(
+                edge::faces(&u, e, None).unwrap().len(),
+                2,
+                "{what}: edge {e:?}"
+            );
+        }
+        assert_valid(&mut k, &mut u, what);
+        let v = enclose_volume(&k, &mut u, WIDTH).unwrap();
+        for e in [&body_v, &kept_v, &v] {
+            assert!(e.hi - e.lo <= WIDTH, "{what}: {e:?} wider than {WIDTH}");
+        }
+        // (each subtraction and sum rounds by under 1e-11 at these sizes: 1e-9 outward covers it)
+        let diff = (
+            v.lo - (body_v.hi + kept_v.hi) - 1e-9,
+            v.hi - (body_v.lo + kept_v.lo) + 1e-9,
+        );
+        assert!(
+            -3.0 * WIDTH <= diff.0 && diff.1 <= 3.0 * WIDTH,
+            "{what}: union − (body + kept) in {diff:?}"
+        );
+    }
+}
+
+/// tangency-labs/solidcraft#15417: the cut of the material a G2 round of 5.5 adds at the
+/// boss's foot (the fill) to the part it is joined to (the keep). The fill's top face lies
+/// in the keep's top plane and ends in a cusp at a vertex V: its outline e and the round's
+/// contact arc on the boss leave V tangent to each other and stay within the tolerance of
+/// each other for 0.085. The coincident face pair classifies e on its own face against the
+/// arc, and the solve reports the run to V as a range ending at V and a point P 0.085
+/// before it. Inserted, P made e meet the arc a second time, both edges were split there,
+/// and the merge was then refused (`EdgeMergeOverreaches`: the relation of an edge to the
+/// other body classifies the edge's own curve, which the split trims in place). solidcore
+/// proves the stretches of the two edges from P to V within the tolerance of each other
+/// and takes the run as the contact the edges have at V
+/// (`intersect::curve_class::shared_vertex_run`), so neither edge is split.
+///
+/// MEASURED with that step switched off: this test fails with `EdgeMergeOverreaches`.
+///
+/// The intersection is one valid manifold solid, every edge between two faces, of six
+/// faces, twelve edges and eight vertices (MEASURED; 6 − 12 + 8 = 2). The intersection and
+/// the difference part the fill, so their volumes sum to the fill's: the certified
+/// enclosures (`enclose_volume`, each at most 0.01 wide, checked) of
+/// `(fill ∩ keep) + (fill − keep) − fill`, rounded outward, must lie within ±0.03, three
+/// widths (MEASURED: fill [175.93673, 175.94067], intersection [175.93852, 175.93888],
+/// difference within 2.4e-6 of 0: the fill passes the keep's side x = 32.5 only by a
+/// wedge thinner than the tolerance).
+#[test]
+fn g2_band_outline_cut_is_one_valid_solid() {
+    use solidcore::geom::attribute::AttributeStore as Store;
+    use solidcore::mass::enclosure::enclose_volume;
+    use solidcore::topology::api_files::read_brep_from_file;
+    use solidcore::topology::brep::p10::TopologyEnv;
+    use solidcore::topology::topology::NotifyRecords;
+
+    const WIDTH: f64 = 0.01;
+    let load = |k: &mut Kernel, bytes: &[u8]| {
+        let fresh = Brep::new();
+        let mut store = Store::new();
+        let mut records = NotifyRecords::new();
+        let key_of = |e| fresh.owner_identity(e);
+        let mut env = TopologyEnv {
+            all_attributes: &[],
+            attributes: &mut store,
+            key_of: &key_of,
+            records: &mut records,
+            next_key: 1 << 50,
+        };
+        let mut b = read_brep_from_file(k, Some(bytes.to_vec()), false, false, &mut env).unwrap();
+        b.refresh_cached_topology();
+        b
+    };
+    let fill: &[u8] =
+        include_bytes!("../../solidcore-kernel/tests/data/g2_band_outline_fill_5_5.smb");
+    let keep: &[u8] =
+        include_bytes!("../../solidcore-kernel/tests/data/g2_band_outline_keep_5_5.smb");
+    let mut k = Kernel {
+        fixes: UpstreamFixes::all(),
+        ..Kernel::default()
+    };
+    let mut whole = load(&mut k, fill);
+    let fill_v = enclose_volume(&k, &mut whole, WIDTH).unwrap();
+
+    let (a, b) = (load(&mut k, fill), load(&mut k, keep));
+    let mut cut = boolean_intersection(&mut k, a, b).unwrap();
+    assert_eq!(shape(&cut), (6, 12, 8, 1, true), "the cut's shape");
+    // (no sliver left: every edge has two faces)
+    for e in p1::edges(&cut, None).unwrap() {
+        assert_eq!(edge::faces(&cut, e, None).unwrap().len(), 2, "edge {e:?}");
+    }
+    assert_valid(&mut k, &mut cut, "fill ∩ keep");
+    let cut_v = enclose_volume(&k, &mut cut, WIDTH).unwrap();
+
+    let (a, b) = (load(&mut k, fill), load(&mut k, keep));
+    let mut rest = boolean_difference(&mut k, a, b).unwrap();
+    assert_valid(&mut k, &mut rest, "fill − keep");
+    let rest_v = enclose_volume(&k, &mut rest, WIDTH).unwrap();
+
+    for e in [&fill_v, &cut_v, &rest_v] {
+        assert!(e.hi - e.lo <= WIDTH, "{e:?} wider than {WIDTH}");
+    }
+    // (each subtraction and sum rounds by under 1e-12 at these sizes: 1e-9 outward covers it)
+    let diff = (
+        cut_v.lo + rest_v.lo - fill_v.hi - 1e-9,
+        cut_v.hi + rest_v.hi - fill_v.lo + 1e-9,
+    );
+    assert!(
+        -3.0 * WIDTH <= diff.0 && diff.1 <= 3.0 * WIDTH,
+        "(fill ∩ keep) + (fill − keep) − fill in {diff:?}"
+    );
+}

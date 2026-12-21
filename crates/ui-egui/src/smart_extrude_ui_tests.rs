@@ -404,3 +404,34 @@ fn an_open_extrude_asks_for_its_operation_only_when_something_changes() {
     assert!(crate::dialogs::auto_operation_asked() > after_drag, "a changed design is asked about");
     assert_eq!(state(&h), (0, CUT, true), "still into the box: Cut");
 }
+
+/// #9083: the Extrude window's Options show "Reverse Direction" and "Thin Extrude" whole at
+/// 1280 x 720: one line each, no ellipsis, inside the window's clip.
+#[test]
+fn the_extrude_options_show_their_labels_whole() {
+    let mut h = box_with_top_extrude(false);
+    h.call("ui.resize", json!({"width": 1280, "height": 720}));
+    h.frames(3);
+    for label in ["Thin Extrude", "Reverse Direction"] {
+        let mut painted = Vec::new();
+        for shape in &h.shapes {
+            let clip = shape.clip_rect;
+            crate::test_support::each_shape(&shape.shape, &mut |shape| {
+                if let egui::Shape::Text(text) = shape
+                    && text.galley.job.text == label
+                {
+                    painted.push((
+                        text.galley.rows.iter().map(|row| row.text()).collect::<Vec<_>>(),
+                        egui::Rect::from_min_size(text.pos, text.galley.size()),
+                        clip,
+                    ));
+                }
+            });
+        }
+        assert!(!painted.is_empty(), "{label} is painted");
+        for (rows, rect, clip) in painted {
+            assert_eq!(rows, [label], "{label}: one line, no ellipsis");
+            assert!(rect.right() <= clip.right() + 0.5, "{label}: {rect:?} is not clipped by {clip:?}");
+        }
+    }
+}

@@ -1146,6 +1146,63 @@ fn unchanged_pending_record_is_not_a_successful_restore_until_actual_admission_s
     );
 }
 
+/// #32618: while a saved layout waits to be restored, the panels show the default arrangement
+/// as a fallback and every panel command is refused. Reset Layout was greyed out in the menu
+/// and in Preferences because that fallback equals the default, so nothing the user could
+/// reach ended the wait. It stays available now and the refusal names it.
+#[test]
+fn reset_layout_is_available_and_named_while_a_saved_layout_waits_to_be_restored() {
+    let mut source = crate::SolveApp::new(Default::default(), Default::default());
+    super::specimen::control_specimen(&mut source, &serde_json::json!({"preset":"overflow","remember":true})).unwrap();
+    let saved = source.prefs();
+    let mut app = crate::SolveApp::new(Default::default(), Default::default());
+    app.load_prefs(&saved);
+    super::specimen::control_specimen(&mut app, &serde_json::json!({"preset":"docks","remember":true})).unwrap();
+    let small = LogicalRect { origin: Point { x: 0.0, y: 0.0 }, size: Size { width: 300.0, height: 200.0 } };
+    app.panel_runtime.as_mut().unwrap().prepare_host(&app.session, small).unwrap();
+    assert!(app.panel_runtime.as_ref().unwrap().preferences.as_ref().unwrap().pending.is_some());
+    let view = layout_preferences_view(&app).unwrap();
+    assert!(view.restore_pending);
+    let refused = app.run_panel_command("layout.workspace.select", &serde_json::json!({"workspace": view.selected_workspace.0})).unwrap_err();
+    assert_eq!(refused.rule, Rule::Availability);
+    assert!(refused.detail.contains("run Reset Layout"), "{}", refused.detail);
+    // Reset Layout itself is let through. In this fixture the wait is for room (a 300 x 200
+    // window), which the default arrangement lacks as well, so the reset is refused for that and
+    // not for the wait.
+    let reset = app.run_panel_command("layout.reset", &serde_json::json!({})).unwrap_err();
+    assert_eq!(reset.rule, Rule::NoSpace, "{}", reset.detail);
+}
+
+/// #32618: Reset Layout during the wait kept the record that waited beside the reset layouts,
+/// and the next start read it there, restored it over whatever had been saved since, and
+/// waited again. The wait is set by hand here on a window the default fits in (the record is
+/// the app's own, as a start would hold one it could not place yet): Reset Layout ends it,
+/// nothing is kept aside, and a layout saved afterwards is there at the next start, which
+/// does not wait.
+#[test]
+fn reset_layout_ends_a_waiting_restore_for_good() {
+    let mut app = remembered_preference_fixture();
+    let waiting = app.panel_runtime.as_ref().unwrap().preference_record().unwrap();
+    app.panel_runtime.as_mut().unwrap().preferences.as_mut().unwrap().pending = Some(waiting);
+    assert!(layout_preferences_view(&app).unwrap().restore_pending);
+    app.run_panel_command("layout.reset", &serde_json::json!({})).unwrap();
+    let state = app.panel_runtime.as_ref().unwrap().preferences.as_ref().unwrap();
+    assert!(state.pending.is_none() && !state.failed, "the reset ends the wait");
+    assert!(state.rejected.is_none(), "the record that waited is not kept aside: {:?}", state.rejected);
+    app.run_panel_command("layout.save", &serde_json::json!({"name":"After reset"})).unwrap();
+    let saved = app.prefs();
+    let stored = serde_json::from_str::<serde_json::Value>(&saved).unwrap()[PREFERENCES_KEY].clone();
+    assert!(stored.get("rejected").is_none(), "{stored}");
+    let mut next = crate::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    next.load_prefs(&saved);
+    super::specimen::control_specimen(&mut next, &serde_json::json!({"preset":"docks","remember":true})).unwrap();
+    prepare_preference_fixture(&mut next);
+    let state = next.panel_runtime.as_ref().unwrap().preferences.as_ref().unwrap();
+    assert!(state.pending.is_none() && !state.failed && state.rejected.is_none(), "the next start does not wait");
+    assert_eq!(user_preset_names(&next), ["After reset"], "what was saved after the reset is kept");
+    assert!(!layout_preferences_view(&next).unwrap().restore_pending);
+}
+
 #[test]
 fn preference_restore_retains_live_controller_draft_and_failed_admission_is_atomic() {
     let mut fixture = PanelMountHarness::new(false).unwrap();
@@ -14515,6 +14572,48 @@ fn plugin_panels_register_declared_zones_and_draw_virtual_table_actions() {
 }
 
 #[test]
+fn plugin_panel_toolbar_enabled_binding_gates_clicks() {
+    use solidcraft_engine::plugin::ui::*;
+    for (enabled, picked, expected) in [
+        (Some(serde_json::json!({"bind": "/picked"})), Some(false), 0),
+        (Some(serde_json::json!({"bind": "/picked"})), None, 0),
+        (Some(serde_json::json!({"bind": "/picked"})), Some(true), 1),
+        (Some(serde_json::json!({"bind": "bad"})), Some(true), 0),
+        (Some(serde_json::json!(false)), Some(true), 0),
+        (Some(serde_json::json!(true)), None, 1),
+        (None, None, 1),
+    ] {
+        let mut panel = plugin_table_snapshot();
+        let spec: ButtonSpec = serde_json::from_value({
+            let mut value = serde_json::json!({"label": "Edit", "entry": "edit"});
+            if let Some(enabled) = enabled {
+                value["enabled"] = enabled;
+            }
+            value
+        })
+        .unwrap();
+        panel.panel.layout = Layout { root: 0, nodes: vec![Node { widget: Widget::Toolbar(vec![spec]) }] };
+        if let Some(picked) = picked {
+            panel.data.set_data(&[Datum { path: "/picked".into(), value: UiValue::Flag(picked) }]).unwrap();
+            panel.data.merge_frame();
+        }
+        let ctx = crate::fonts::test_context();
+        let mut actions = Vec::new();
+        let mut frame = |events| {
+            crate::test_support::frame(&ctx, egui::RawInput { events, ..Default::default() }, |ui| {
+                super::plugin::draw(ui, &panel, 0, &mut actions, "mm", 0);
+            });
+        };
+        frame(Vec::new());
+        let at = crate::scenario::rect_of("plugin-panel:machining:tools:button:edit").unwrap().center();
+        frame(crate::test_support::pointer(at, true));
+        frame(crate::test_support::pointer(at, false));
+        frame(Vec::new());
+        assert_eq!(actions.len(), expected, "enabled={:?}, picked={picked:?}", panel.panel.layout);
+    }
+}
+
+#[test]
 fn plugin_panel_toolbar_button_receives_selected_table_row() {
     use solidcraft_engine::plugin::ui::*;
     let mut panel = plugin_table_snapshot();
@@ -14522,7 +14621,7 @@ fn plugin_panel_toolbar_button_receives_selected_table_row() {
         root: 0,
         nodes: vec![
             Node { widget: Widget::Group(vec![1, 2]) },
-            Node { widget: Widget::Toolbar(vec![ButtonSpec { label: "Edit".into(), icon: None, entry: "edit".into() }]) },
+            Node { widget: Widget::Toolbar(vec![ButtonSpec { label: "Edit".into(), icon: None, entry: "edit".into(), enabled: None }]) },
             Node {
                 widget: Widget::Table(TableSpec {
                     bind: "/tools".into(),
@@ -14596,7 +14695,7 @@ fn plugin_panel_button_after_a_long_table_stays_in_the_panel_as_it_resizes() {
             on_edit: None,
         }),
     };
-    let apply = Node { widget: Widget::Button(ButtonSpec { label: "Apply".into(), icon: None, entry: "apply".into() }) };
+    let apply = Node { widget: Widget::Button(ButtonSpec { label: "Apply".into(), icon: None, entry: "apply".into(), enabled: None }) };
     // The issue's layouts (#26057): the button after the table in a group, and below it in a vertical split.
     let layouts = [
         vec![Node { widget: Widget::Group(vec![1, 2]) }, table.clone(), apply.clone()],
@@ -14644,6 +14743,39 @@ fn plugin_panel_button_after_a_long_table_stays_in_the_panel_as_it_resizes() {
             frame(crate::test_support::pointer(button.center(), false));
         }
         assert_eq!(actions.iter().filter(|(entry, event)| entry == "apply" && event.event == EventKind::Press).count(), 3, "{actions:?}");
+    }
+}
+
+#[test]
+fn plugin_panel_text_and_buttons_start_where_a_table_card_does() {
+    use solidcraft_engine::plugin::ui::*;
+    // #29501: only tables were set in from the panel's sides; text and buttons sat on its edge.
+    let mut panel = plugin_table_snapshot();
+    let table = panel.panel.layout.nodes[0].clone();
+    let text = Node { widget: Widget::Text("Operations, cut from the top down.".into()) };
+    let apply = Node { widget: Widget::Button(ButtonSpec { label: "Apply".into(), icon: None, entry: "apply".into(), enabled: None }) };
+    let bar = Node { widget: Widget::Toolbar(vec![ButtonSpec { label: "Check".into(), icon: None, entry: "check".into(), enabled: None }]) };
+    panel.panel.layout = Layout { root: 0, nodes: vec![Node { widget: Widget::Group(vec![1, 2, 3, 4]) }, text, bar, table, apply] };
+    let ctx = crate::fonts::test_context();
+    let mut actions = Vec::new();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 400.0));
+    for _ in 0..3 {
+        crate::scenario::clear_handles();
+        let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        crate::test_support::frame(&ctx, input, |ui| super::plugin::draw(ui, &panel, 0, &mut actions, "in", 0));
+    }
+    let side = solidcraft_theme::Tokens::get().space_12;
+    let row = crate::scenario::rect_of("plugin-panel:machining:tools:row:tool-0").unwrap();
+    let text = crate::scenario::rect_of("plugin-panel:machining:tools:text:1").unwrap();
+    let check = crate::scenario::rect_of("plugin-panel:machining:tools:button:check").unwrap();
+    let apply = crate::scenario::rect_of("plugin-panel:machining:tools:button:apply").unwrap();
+    for (name, rect) in [("text", text), ("toolbar button", check), ("button", apply)] {
+        assert!((rect.left() - text.left()).abs() < 0.5, "the {name} starts where the text does: {rect:?} {text:?}");
+        assert!(rect.left() >= side - 0.5, "the {name} is set in by the table card's margin: {rect:?}");
+        // A row sits inside the card: past its border and the cell padding, never left of the text.
+        let inside = row.left() - rect.left();
+        assert!((0.0..=side).contains(&inside), "the {name} starts at the table card's edge, just left of its rows: {rect:?} {row:?}");
+        assert!(rect.right() <= screen.right() - side + 0.5, "the {name} ends inside the same margin: {rect:?}");
     }
 }
 
@@ -15024,7 +15156,7 @@ fn lone_docked_plugin_panel(
         root: 0,
         nodes: vec![
             Node { widget: Widget::Group(vec![1, 2, 3, 4]) },
-            Node { widget: Widget::Toolbar(vec![ButtonSpec { label: "Add".into(), icon: None, entry: "add".into() }]) },
+            Node { widget: Widget::Toolbar(vec![ButtonSpec { label: "Add".into(), icon: None, entry: "add".into(), enabled: None }]) },
             Node {
                 widget: Widget::Table(TableSpec {
                     bind: "/tools".into(),
@@ -15433,6 +15565,50 @@ fn production_preferences_without_a_panel_record_preserve_the_live_catalogue() {
     h.frames(2);
     assert_eq!(super::preferences::preferences_value(&h.app).unwrap(), current);
     assert!(super::preferences::preferences_enabled(&h.app));
+}
+
+/// #31020: the Assistant was closed while it shared a tab group with History. History then moved
+/// to the bottom strip and kept the group's section id, as a sole tab does. The Assistant button
+/// must open the Assistant where it may dock, not try to join that bottom group and fail.
+#[test]
+fn production_assistant_reopens_where_it_may_dock_after_its_former_tab_group_moved_to_the_bottom() {
+    let mut h = production_content_harness(false, true);
+    let layout = h.app.panel_runtime().unwrap().layout().layout().clone();
+    let bottom = layout.containing(&id("history")).unwrap().clone();
+    assert_eq!(bottom.location.zone(), Zone::Bottom);
+    let group = layout.containing(&id("assistant")).unwrap().id.clone();
+    h.app
+        .dispatch_panel_layout(transaction(vec![Mutation::Move {
+            instance: id("history"),
+            destination: Destination::JoinTab { section: group.clone(), index: 1 },
+        }]))
+        .unwrap();
+    h.app.dispatch_panel_layout(transaction(vec![Mutation::Close { instance: id("assistant") }])).unwrap();
+    h.frames(2);
+    let index = h.app.panel_runtime().unwrap().layout().layout().sections.len() - 1;
+    h.app
+        .dispatch_panel_layout(transaction(vec![Mutation::Move {
+            instance: id("history"),
+            destination: Destination::NewSection {
+                section: group.clone(),
+                index,
+                location: SectionLocation::Dock { zone: Zone::Bottom },
+                size: bottom.size,
+            },
+        }]))
+        .unwrap();
+    h.frames(2);
+    assert_eq!(h.app.panel_runtime().unwrap().layout().layout().section(&group).unwrap().location.zone(), Zone::Bottom);
+    let column = h.app.panel_runtime().unwrap().layout().layout().instance(&id("assistant")).unwrap().memory.column.clone();
+    assert!(column.is_some());
+    h.app.status = None;
+    crate::agent_chat::toggle(&mut h.app);
+    h.frames(2);
+    let layout = h.app.panel_runtime().unwrap().layout().layout().clone();
+    let zone = layout.containing(&id("assistant")).map(|section| section.location.zone());
+    assert!(matches!(zone, Ok(Zone::Left | Zone::Right)), "the Assistant reopens docked at a side, got {zone:?}; status {:?}", h.app.status);
+    assert!(h.app.status.as_ref().is_none_or(|(_, _, error)| !error), "no refusal is shown: {:?}", h.app.status);
+    assert_eq!(layout.containing(&id("assistant")).unwrap().column, column, "it returns to its own remembered column");
 }
 
 #[test]
@@ -17363,7 +17539,7 @@ fn plugin_panel_button_beside_an_unselected_item_list_sends_no_row() {
         root: 0,
         nodes: vec![
             Node { widget: Widget::Group(vec![1, 2]) },
-            Node { widget: Widget::Toolbar(vec![ButtonSpec { label: "Refresh".into(), icon: None, entry: "show".into() }]) },
+            Node { widget: Widget::Toolbar(vec![ButtonSpec { label: "Refresh".into(), icon: None, entry: "show".into(), enabled: None }]) },
             Node { widget: Widget::ItemList(ListSpec { bind: "/tools".into(), on_select: None }) },
         ],
     };
@@ -17416,7 +17592,7 @@ fn plugin_panel_button_sends_the_picked_row_beside_tables_without_selection() {
         root: 0,
         nodes: vec![
             Node { widget: Widget::Group(vec![1, 2, 3, 4]) },
-            Node { widget: Widget::Toolbar(vec![ButtonSpec { label: "Edit".into(), icon: None, entry: "edit".into() }]) },
+            Node { widget: Widget::Toolbar(vec![ButtonSpec { label: "Edit".into(), icon: None, entry: "edit".into(), enabled: None }]) },
             Node { widget: table("/tools", SelectionMode::Single) },
             Node { widget: table("/notes", SelectionMode::None) },
             Node { widget: Widget::ItemList(ListSpec { bind: "/warnings".into(), on_select: None }) },
@@ -17505,4 +17681,118 @@ fn assistant_header_follow_opened_tabs_toggles_pref_and_pressed_state() {
     let pres = production::Product::Assistant.presentation(&h.app);
     let binding = pres.actions.iter().find(|a| a.id == action_id).unwrap();
     assert_eq!(binding.label, solidcraft_ui_text::tr_by_id("ui.agent_follow_opened_tabs_tip"));
+}
+
+#[test]
+fn design_tab_switch_after_tick_keeps_docked_assistant_presented_on_same_frame() {
+    let mut h = production_content_harness(false, true);
+    crate::documents::new_tab(&mut h.app);
+    h.frames(2);
+    assert!(
+        h.app.universal_panel_frame().unwrap().layout.sections.iter().any(|card| card.instance == id("assistant")),
+        "Assistant starts presented on tab 1"
+    );
+
+    // Run `tick_app` on tab 1, then switch to tab 0 later in the same frame
+    // (mirroring an app-bar tab click inside `cad_ui` after `tick_app`).
+    let doc_before = h.app.session.document_id.clone();
+    super::app::tick_app(&mut h.app, &h.ctx);
+    crate::documents::switch(&mut h.app, 0);
+    assert_ne!(h.app.session.document_id, doc_before);
+
+    let domain = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
+    let mut prepared = false;
+    h.ctx
+        .run_ui(egui::RawInput { screen_rect: Some(domain), ..Default::default() }, |ui| {
+            prepared = h.app.prepare_workspace_panels(ui, domain, true);
+        })
+        .drop_without_applying_deltas();
+    assert!(prepared);
+    let runtime = h.app.panel_runtime().unwrap();
+    assert_eq!(runtime.layout().availability(&id("assistant")), Availability::Available);
+    assert_eq!(runtime.layout().availability(&id("browser")), Availability::Available);
+    assert!(
+        h.app.universal_panel_frame().unwrap().layout.sections.iter().any(|card| card.instance == id("assistant")),
+        "Assistant must remain presented on the tab-switch frame instead of flickering out"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn design_tab_switch_after_tick_keeps_popped_out_assistant_window_without_suspending() {
+    let mut h = production_content_harness(false, true);
+    crate::documents::new_tab(&mut h.app);
+    h.frames(2);
+
+    // Enable the desktop native adapter via `tick_app` and pop Assistant out to its own window.
+    let ctx = egui::Context::default();
+    ctx.set_embed_viewports(false);
+    super::app::tick_app(&mut h.app, &ctx);
+    let desktop = h.app.panel_runtime.as_ref().unwrap().desktop_adapter().expect("desktop native adapter enabled");
+
+    let host = HostId::new("assistant-window").unwrap();
+    h.app
+        .dispatch_panel_layout(LayoutAction::Apply {
+            expected_revision: None,
+            mutations: vec![Mutation::Move {
+                instance: id("assistant"),
+                destination: Destination::NewSection {
+                    section: section("assistant-popout"),
+                    index: 0,
+                    location: SectionLocation::Window {
+                        host: host.clone(),
+                        origin: Point { x: 80.0, y: 80.0 },
+                        return_to: DockReturn {
+                            zone: Zone::Right,
+                            index: 0,
+                            size: Size { width: 360.0, height: 480.0 },
+                            collapsed: false,
+                            join: None,
+                            section: None,
+                            column: None,
+                            column_index: 0,
+                            column_width: None,
+                            weight: 1.0,
+                            preferred_extent: None,
+                            extent_priority: 0,
+                        },
+                    },
+                    size: Size { width: 380.0, height: 520.0 },
+                },
+            }],
+        })
+        .unwrap();
+
+    // Mark the popped-out desktop window as already started so `desktop.suspend`
+    // would rotate its ViewportId if Assistant reported Unavailable.
+    let before_viewport = desktop.viewport_id(&host).expect("popped-out window registered");
+    ctx.run_ui(egui::RawInput::default(), |ui| {
+        let builder = desktop
+            .builder(
+                ui.ctx(),
+                &host,
+                &id("assistant"),
+                "Assistant".into(),
+                Size { width: 380.0, height: 520.0 },
+                (Size { width: 240.0, height: 240.0 }, Size { width: 1200.0, height: 1000.0 }),
+            )
+            .expect("window builder");
+        let _ = desktop.ready(ui.ctx(), &host, &builder);
+    })
+    .drop_without_applying_deltas();
+
+    // Tick on tab 1, then switch to tab 0 mid-frame and render desktop windows.
+    super::app::tick_app(&mut h.app, &ctx);
+    crate::documents::switch(&mut h.app, 0);
+    ctx.run_ui(egui::RawInput::default(), |ui| {
+        super::app::show_desktop_windows(&mut h.app, ui.ctx());
+    })
+    .drop_without_applying_deltas();
+
+    assert_eq!(
+        desktop.viewport_id(&host),
+        Some(before_viewport),
+        "switching design tabs must not suspend or recreate the popped-out Assistant window"
+    );
+    assert_eq!(h.app.panel_runtime().unwrap().layout().availability(&id("assistant")), Availability::Available);
 }

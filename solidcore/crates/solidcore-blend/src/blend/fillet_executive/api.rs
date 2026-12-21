@@ -209,6 +209,59 @@ pub fn fillet_edges(
     continuity: u32,
     thumbweight: f64,
 ) -> Result<()> {
+    fillet_edges_with(
+        k,
+        brep,
+        edges,
+        radius,
+        xsect_type,
+        continuity,
+        thumbweight,
+        true,
+    )
+}
+
+/// [`fillet_edges`], with a lone round bigger than a face beside its edge rolling past that
+/// face's far edge on the face continued and swallowing it, as fillets were built before
+/// tangency-labs/solidcraft#30466 ([`FilletSession::set_keep_edges`] off), where
+/// [`fillet_edges`] keeps the edge.
+///
+/// # Errors
+/// As [`fillet_edges`].
+pub fn fillet_edges_rolling_past(
+    k: &mut Kernel,
+    brep: &mut Brep,
+    edges: &[EdgeId],
+    radius: f64,
+    xsect_type: u32,
+    continuity: u32,
+    thumbweight: f64,
+) -> Result<()> {
+    fillet_edges_with(
+        k,
+        brep,
+        edges,
+        radius,
+        xsect_type,
+        continuity,
+        thumbweight,
+        false,
+    )
+}
+
+/// [`fillet_edges`], its lone rounds keeping the far edges of faces they are bigger than as
+/// `keep_edges` says.
+#[allow(clippy::too_many_arguments)]
+fn fillet_edges_with(
+    k: &mut Kernel,
+    brep: &mut Brep,
+    edges: &[EdgeId],
+    radius: f64,
+    xsect_type: u32,
+    continuity: u32,
+    thumbweight: f64,
+    keep_edges: bool,
+) -> Result<()> {
     if edges.is_empty() {
         return Err(no_edges());
     }
@@ -216,6 +269,7 @@ pub fn fillet_edges(
     keeping_a_solid_closed(k, brep, |k, brep| {
         let status = {
             let mut session = FilletSession::new(k, brep)?;
+            session.set_keep_edges(keep_edges);
             session
                 .prepare_constant_radius_edges(
                     k,
@@ -731,6 +785,54 @@ mod tests {
         crate::primitive::api_primitives::create_box(k, Vec3::ZERO, 10.0, 20.0, 30.0).unwrap()
     }
 
+    /// A chamfer and a round of a plate with two holes, made with each split's face domains
+    /// kept for all its classifications and with each one worked out per point as before
+    /// (#6478; the kernel's `memoize_curve_caches` off runs every such shortcut in full): the
+    /// same body and volume bits, with fewer domains worked out
+    /// ([`WorkCounters::face_trim_domains`](crate::kernel::WorkCounters::face_trim_domains)).
+    /// The splits of the top face classify several rails and corners each, so a split that
+    /// keeps its domains works out each face's once.
+    #[test]
+    fn keeping_a_splits_face_domains_gives_the_body_of_working_them_out_per_point() {
+        let made = |off: bool, round: bool| {
+            let mut k = Kernel {
+                memoize_curve_caches: !off,
+                ..Default::default()
+            };
+            let mut body =
+                crate::primitive::api_primitives::create_box(&mut k, Vec3::ZERO, 60.0, 30.0, 5.0)
+                    .unwrap();
+            for x in [15.0, 45.0] {
+                let drill = crate::primitive::api_primitives::create_cylinder(
+                    &mut k,
+                    Vec3::new(x, 15.0, -1.0),
+                    5.0,
+                    7.0,
+                )
+                .unwrap();
+                body = crate::boolean::api_brep::boolean_difference(&mut k, body, drill).unwrap();
+            }
+            if round {
+                circular_fillet(&mut k, &mut body, 1.0).unwrap();
+            } else {
+                chamfer_fillet(&mut k, &mut body, 1.0).unwrap();
+            }
+            let worked_out = k.work_counters.face_trim_domains();
+            crate::topology::integrity::check(&body).unwrap();
+            (shape(&body), volume(&k, &mut body).to_bits(), worked_out)
+        };
+        for round in [false, true] {
+            let (shape_each, volume_each, each) = made(true, round);
+            let (shape_kept, volume_kept, kept) = made(false, round);
+            assert!(
+                kept > 0 && kept < each,
+                "round {round}: kept domains work out fewer ({kept} against {each})"
+            );
+            assert_eq!(shape_kept, shape_each, "round {round}: the same body");
+            assert_eq!(volume_kept, volume_each, "round {round}: the same volume");
+        }
+    }
+
     /// The face count, every vertex's point and tolerance and every edge's tolerance, as bits.
     fn shape(b: &Brep) -> Vec<u64> {
         let mut bits = vec![u64::try_from(b.face_list().len()).unwrap()];
@@ -1108,6 +1210,137 @@ mod tests {
             1.0,
         )));
         assert_eq!(p1::faces(&body, None).unwrap().len(), 6);
+    }
+
+    /// The reported line/arc prism: the cap round trims the radius 8 wall;
+    /// it must not replace that wall by a tangent extension of its spline net.
+    #[test]
+    fn fillet_cap_end_keeps_neighbouring_arc_wall_cylindrical() {
+        use crate::curve::curve::Curve;
+        use crate::primitive::api_curves::{create_arc, create_line_segment};
+        use crate::query::api_queries::edge_closest_point;
+        use crate::surface::implicit::{off_surface_bound, Implicit};
+        use crate::surface::surface::SurfaceKind;
+        use crate::sweep::api_brep::create_taper_extrude;
+
+        let mut k = Kernel {
+            fixes: crate::kernel::UpstreamFixes::all(),
+            ..Kernel::default()
+        };
+        let y = -6.928203230275509;
+        let points = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(30.0, 0.0, 0.0),
+            Vec3::new(34.0, y, 0.0),
+            Vec3::new(50.0, y, 0.0),
+            Vec3::new(50.0, 20.0, 0.0),
+            Vec3::new(0.0, 20.0, 0.0),
+        ];
+        let curves: Vec<Curve> = (0..6)
+            .map(|i| {
+                if i == 1 {
+                    Curve::from(create_arc(Vec3::new(38.0, 0.0, 0.0), 8.0, 180.0, 240.0).unwrap())
+                } else {
+                    Curve::from(create_line_segment(points[i], points[(i + 1) % 6]).unwrap())
+                }
+            })
+            .collect();
+        let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
+        let mut body = create_taper_extrude(&mut k, &refs, 12.0, 0.0, 3, false).unwrap();
+        let edge = body
+            .edge_list()
+            .iter()
+            .copied()
+            .find(|&e| {
+                edge_closest_point(&k, &body, e, Vec3::new(15.0, 0.0, 12.0))
+                    .unwrap()
+                    .closest
+                    .distance
+                    < 1e-9
+            })
+            .unwrap();
+        fillet_edges(&mut k, &mut body, &[edge], 1.0, 1, 1, 1.0).unwrap();
+        let mut radii = Vec::new();
+        let mut planes = 0;
+        for face in p1::faces(&body, None).unwrap() {
+            match body.face(face).unwrap().surface.as_ref().unwrap().kind() {
+                SurfaceKind::Plane(_) => planes += 1,
+                SurfaceKind::Cone(c) if c.is_cylinder() => {
+                    radii.push(c.radius(0.0));
+                    if (c.radius(0.0) - 8.0).abs() < 1e-9 {
+                        let frame = c.rev().position();
+                        assert!((frame.origin().x - 38.0).abs() < 1e-9);
+                        assert!(frame.origin().y.abs() < 1e-9);
+                        assert!((frame.z_axis().z.abs() - 1.0).abs() < 1e-9);
+                    }
+                }
+                SurfaceKind::BSpline(net) => {
+                    // A rational net need not carry an analytic label. Prove the
+                    // whole surface, not sampled points, lies on one of the two
+                    // cylinders derived from the profile and the round's supports. The wall's
+                    // net is continued past its ends, which adds rounding (about 4e-12), so
+                    // the proved distance is held to 1e-9, as the radii below are.
+                    let wall = Implicit::Cone {
+                        origin: Vec3::new(38.0, 0.0, 0.0),
+                        axis: Vec3::new(0.0, 0.0, 1.0),
+                        radius: 8.0,
+                        tan_angle: 0.0,
+                    };
+                    let round = Implicit::Cone {
+                        origin: Vec3::new(0.0, 1.0, 11.0),
+                        axis: Vec3::new(1.0, 0.0, 0.0),
+                        radius: 1.0,
+                        tan_angle: 0.0,
+                    };
+                    let on = |form: &Implicit| {
+                        off_surface_bound(net, form, net)
+                            .unwrap()
+                            .is_some_and(|off| off < 1e-9)
+                    };
+                    if on(&wall) {
+                        radii.push(8.0);
+                    } else {
+                        assert!(on(&round), "unexpected fillet surface");
+                        radii.push(1.0);
+                    }
+                }
+                other => panic!("unexpected fillet face: {other:?}"),
+            }
+        }
+        radii.sort_by(f64::total_cmp);
+        assert_eq!(planes, 7);
+        assert_eq!(radii.len(), 2);
+        assert!((radii[0] - 1.0).abs() < 1e-9);
+        assert!((radii[1] - 8.0).abs() < 1e-9);
+        crate::topology::integrity::check(&body).unwrap();
+        assert!(is_manifold_solid(&body).unwrap());
+        // The volume in closed form: the profile's area (its polygon, by the shoelace
+        // formula, plus the radius 8 arc's 60 degree segment, which bulges outwards)
+        // times the height 12, less the round. The round takes the corner
+        // 0 < y < 1, 11 < z < 12 outside the unit circle about (y, z) = (1, 11), whose
+        // area is 1 - pi/4, from x = 0 to the radius 8 wall continued as the same
+        // cylinder, x = 38 - sqrt(64 - y^2): 30 (1 - pi/4) up to x = 30, plus the sliver
+        // between x = 30 and that wall, integrated below over y (midpoint rule).
+        let h = 48.0_f64.sqrt();
+        // Vertices (0, 0), (30, 0), (34, -h), (50, -h), (50, 20), (0, 20): the shoelace
+        // sum is -30 h + 16 h + 50 (20 + h) + 1000 = 2000 + 36 h.
+        let polygon = 1000.0 + 18.0 * h;
+        let segment = 32.0 * (std::f64::consts::FRAC_PI_3 - 3.0_f64.sqrt() / 2.0);
+        let n = 20_000_i32;
+        let sliver: f64 = (0..n)
+            .map(|i| {
+                let y = (f64::from(i) + 0.5) / f64::from(n);
+                let depth = 1.0 - (1.0 - (y - 1.0) * (y - 1.0)).sqrt();
+                depth * (8.0 - (64.0 - y * y).sqrt()) / f64::from(n)
+            })
+            .sum();
+        let expected =
+            (polygon + segment) * 12.0 - 30.0 * (1.0 - std::f64::consts::FRAC_PI_4) - sliver;
+        let after = volume(&k, &mut body);
+        assert!(
+            (after - expected).abs() <= 1e-6 * expected,
+            "{after} vs {expected}"
+        );
     }
 
     fn volume(k: &Kernel, body: &mut Brep) -> f64 {

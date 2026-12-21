@@ -231,7 +231,7 @@ pub enum BlendFailure {
     /// positive (an angle so small the second underflows to 0), offsets that overflow,
     /// any size where the edge's
     /// faces make no wedge (tangent or folded back), or on a knife edge any size but two
-    /// equal distances; the failure is at the edge. An angle past the room a wedge leaves
+    /// distances, or distances whose feet cross; the failure is at the edge. An angle past the room a wedge leaves
     /// is [`crate::error::blend::BlendRefusal::ChamferAngleTooLarge`] instead. A
     /// check of the caller's arguments ([`ErrorKind::InvalidInput`]); status
     /// `SM_ERR_INVALID_INPUT`.
@@ -2059,7 +2059,7 @@ impl core::fmt::Display for BlendFailure {
             ),
             Self::ChamferSizeInvalid => write!(
                 f,
-                "{}: the chamfer size is not one the edge can take (sizes and setbacks finite and positive, offsets finite, faces that make a wedge, on a knife edge two equal distances)",
+                "{}: the chamfer size is not one the edge can take (sizes and setbacks finite and positive, offsets finite, faces that make a wedge, on a knife edge two distances)",
                 self.class()
             ),
             Self::CliffInputMissing { face, input } => {
@@ -2824,6 +2824,11 @@ impl core::fmt::Display for BlendFailure {
                 "{}: a convex weld bead is not built where another face of the part stands over it beyond a toe (an undercut lip, a dovetail, a hem); this face crosses the toe's normal within the bead's reach",
                 self.class()
             ),
+            Self::WeldNotBuilt(WeldGap::HalvesDifferAtCorner) => write!(
+                f,
+                "{}: two beads of two halves meet at this sharp outside corner with different halves on a face they share (their faces are named in other orders, and each half is its own face's); the corner joins them only where each face has the same half on both",
+                self.class()
+            ),
             Self::WeldNotBuilt(WeldGap::ObtuseToe) => write!(
                 f,
                 "{}: a weld bead with an obtuse toe (one leg at most the other's cosine of the angle between the faces) is not built yet",
@@ -3233,6 +3238,10 @@ mod tests {
             ),
             (
                 BlendFailure::WeldNotBuilt(WeldGap::FaceBeyondToe),
+                ErrorKind::Unsupported,
+            ),
+            (
+                BlendFailure::WeldNotBuilt(WeldGap::HalvesDifferAtCorner),
                 ErrorKind::Unsupported,
             ),
             (
@@ -5241,6 +5250,7 @@ mod tests {
                 ErrorKind::NotFound,
                 SM_ERR,
             ),
+            (RemovalStop::SplitRailNotJoined, ErrorKind::Failed, SM_ERR),
             (
                 RemovalStop::TangentIntersectionNotFound,
                 ErrorKind::NotFound,

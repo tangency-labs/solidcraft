@@ -52,7 +52,7 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
                 .rect,
             );
         }
-        Accessory::FilteredChoice { label, value, placeholder, options, pending } => {
+        Accessory::FilteredChoice { label, value, placeholder, options, pending, highlighted } => {
             let options: Vec<_> =
                 options.into_iter().map(|(name, target)| kit::SearchOption { label: name, value: name, handle: Some(target) }).collect();
             let response = kit::row(ui, label, |ui| {
@@ -62,6 +62,8 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
                 if let Some(chosen) = kit::searchable_dropdown_fitting(ui, id, current, &mut filter, &options, pending, true) {
                     *value = chosen;
                     filter.clear();
+                } else if ui.is_enabled() {
+                    *highlighted = kit::searchable_dropdown_highlight(ui, id);
                 }
                 ui.data_mut(|data| data.insert_temp(state, filter));
                 ui.response()
@@ -93,8 +95,8 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
             return kit::row(ui, label, |ui| if expression { kit::focused_field(ui, text) } else { kit::focused_text_field(ui, text, "") });
         }
         Accessory::GeometryPick(pick, outcome) => super::geometry_pick::show(ui, id, pick, outcome),
-        Accessory::Readouts { namespace, wrapped, rows, chosen, hovered } => {
-            super::readouts::show(ui, id, namespace, wrapped, &rows, chosen, hovered)
+        Accessory::Readouts { namespace, secondary_label, rows, chosen, hovered } => {
+            super::readouts::show(ui, id, namespace, secondary_label, &rows, chosen, hovered)
         }
         Accessory::ValidatedExpression { label, value, placeholder, warning, focused } => {
             let (entered, response) = kit::checked_row(ui, label, value, placeholder, warning);
@@ -135,7 +137,7 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
         }
         Accessory::Palette { items, current, more, hint, open, chosen } => super::palette::show(ui, id, &items, current, more, hint, open, chosen),
         Accessory::Notice { message, icon, severity, inspected, actions, chosen } => {
-            use solidcraft_panel_layout::form::ResultSeverity;
+            use solidcraft_ui_intent::form::ResultSeverity;
             let t = solidcraft_theme::Tokens::get();
             let tone = match severity {
                 ResultSeverity::Normal => t.form_ink,
@@ -232,16 +234,9 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
         Accessory::Swatches { items, chosen, dragged } => {
             use kit::BackingTooltipExt as _;
             kit::swatch_grid(ui, &items, |ui, item| {
-                let [r, g, b, a] = item.rgba;
                 ui.add_enabled_ui(item.enabled, |ui| {
-                    let response = kit::color_swatch(
-                        ui,
-                        ui.make_persistent_id(&item.key),
-                        egui::Color32::from_rgba_unmultiplied(r, g, b, a),
-                        item.selected,
-                        &item.tip,
-                        item.key.clone(),
-                    );
+                    let response =
+                        kit::color_swatch(ui, ui.make_persistent_id(&item.key), swatch_colour(item.rgba), item.selected, &item.tip, item.key.clone());
                     if let Some(target) = &item.target {
                         crate::scenario::publish_target(target, response.rect);
                     }
@@ -256,17 +251,29 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
                 .backing_on_hover_text(&item.tip);
             });
         }
+        Accessory::ColourGrid { items, chosen, own, own_selected, own_tip } => {
+            kit::centred_swatch_grid(ui, items.len() + 1, |ui, place| {
+                let Some(item) = items.get(place) else {
+                    kit::color_field_swatch(ui, own, own_selected, own_tip);
+                    return;
+                };
+                let response =
+                    kit::color_swatch(ui, ui.make_persistent_id(&item.key), swatch_colour(item.rgba), item.selected, &item.tip, item.key.clone());
+                if let Some(target) = &item.target {
+                    crate::scenario::publish_target(target, response.rect);
+                }
+                if response.clicked() {
+                    *chosen = Some(item.key.clone());
+                }
+            });
+        }
         Accessory::Checked { label, value, hint, flagged } => return kit::checked_expr_row(ui, label, value, hint, flagged),
         Accessory::WeldSize(section) => super::weld::size(ui, section),
         Accessory::WeldTexture { label, pattern, note } => super::weld::texture_row(ui, label, pattern, note),
         Accessory::SpotLooks { labels, selected } => super::weld::spot_looks(ui, labels, selected),
+        Accessory::WeldReferenceLine { dashed_below } => super::weld::reference_line(ui, dashed_below),
         Accessory::GroupHeading(label) => {
             kit::section_heading(ui, label);
-        }
-        Accessory::RemovableHeading { title, action_name, tooltip, removed } => {
-            let response = kit::removable_heading(ui, title, action_name, tooltip);
-            *removed = response.clicked();
-            *control_rect = Some(response.rect);
         }
         Accessory::InactiveGroup(text) => {
             let t = solidcraft_theme::Tokens::get();
@@ -340,4 +347,9 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
         }
     }
     false
+}
+
+/// A swatch's colour: the design's or the library's own RGBA, drawn as it is.
+fn swatch_colour([r, g, b, a]: [u8; 4]) -> egui::Color32 {
+    egui::Color32::from_rgba_unmultiplied(r, g, b, a)
 }

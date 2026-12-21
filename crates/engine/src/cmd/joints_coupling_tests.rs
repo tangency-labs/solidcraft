@@ -321,6 +321,27 @@ fn couplings_refuse_what_they_cannot_couple() {
     assert_eq!(s.doc.assembly, before);
 }
 
+/// `ib: 0.7` was cut to value 0, and `joint.delete` with `link: 0.7` deleted motion link 0.
+#[test]
+fn a_fraction_is_not_the_index_of_a_value_or_a_link() {
+    let mut s = gear_train();
+    let before = s.doc.assembly.clone();
+    for (id, p, key) in [
+        ("joint.motion_link", json!({"a": "G1", "b": "G2", "ratio": 1, "link": 0, "ia": 0.5}), "ia"),
+        ("joint.motion_link", json!({"a": "G1", "b": "G2", "ratio": 1, "link": 0, "ib": 0.7}), "ib"),
+        ("joint.limits", json!({"joint": "G1", "index": 0.7, "min": 0, "max": 10}), "index"),
+        ("joint.delete", json!({"link": 0.7}), "link"),
+    ] {
+        let e = s.execute(id, &p).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains(&format!("`{key}` must be a whole number")), "{id} {p}: {e}");
+    }
+    assert_eq!(s.doc.assembly, before);
+    // A whole number written with a point is the same index.
+    run(&mut s, "joint.limits", json!({"joint": "G1", "index": 0.0, "min": 0, "max": 10}));
+    run(&mut s, "joint.delete", json!({"link": 1.0}));
+    assert_eq!(s.doc.assembly.links.len(), 1);
+}
+
 /// Gears of radii 10 and 20 on the grounded base, turned to 30° and 40° before they are coupled.
 fn meshed_at_30_and_40() -> Session {
     let mut s = Session::default();
@@ -503,4 +524,107 @@ fn pinning_the_names_after_the_marker_leaves_a_gear_on_a_later_face_alone() {
     assert_eq!(opened.doc.assembly.links.first().map(|l| l.ratio), Some(0.25));
     assert_eq!(opened.doc.assembly, plain.doc.assembly);
     assert_eq!(opened.doc.occurrences, plain.doc.occurrences);
+}
+
+/// A joint in a motion link changes type only while the link keeps its meaning. A turn a gear
+/// ties can't become a slide, and a screw's travel can't go: the link would drive on in the new
+/// units (a gear moving a slider, a link of 0.5 mm per degree turning its follower 28.6 degrees
+/// per degree). The refusal names the link to delete; a type that keeps the turn is taken.
+#[test]
+fn a_joint_in_a_motion_link_keeps_the_values_the_link_ties() {
+    let refused = |s: &mut Session, joint: &str, kind: &str| {
+        s.execute("joint.edit", &json!({"joint": joint, "type": kind})).err().map(|e| e.to_string()).unwrap_or_default()
+    };
+    let mut s = Session::default();
+    base(&mut s);
+    disc(&mut s, "GA", 0.0, "10 mm");
+    disc(&mut s, "GB", 30.0, "20 mm");
+    run(&mut s, "joint.gear", json!({"a": "GA", "b": "GB", "ra": 10, "rb": 20}));
+    let before = s.doc.assembly.clone();
+    for (joint, kind, why) in [
+        ("GB", "slider", "which would become a distance"),
+        ("GA", "slider", "which would become a distance"),
+        ("GB", "rigid", "a rigid joint has no angle"),
+    ] {
+        let e = refused(&mut s, joint, kind);
+        assert!(e.contains("motion link 0 (gears)") && e.contains(why) && e.contains("joint.delete"), "{joint} {kind}: {e}");
+    }
+    assert_eq!(s.doc.assembly, before);
+    // The Edit Joint dialog sends the type it has; a type that keeps the turn is taken, and the
+    // gear turns GB half as far as GA, the other way.
+    run(&mut s, "joint.edit", json!({"joint": "GA", "type": "revolute"}));
+    run(&mut s, "joint.edit", json!({"joint": "GB", "type": "cylindrical"}));
+    run(&mut s, "joint.drive", json!({"joint": "GA", "value": 90}));
+    assert!(close_to(shown(&mut s, "GB"), -45.0), "{}", shown(&mut s, "GB"));
+    // A plain link from a turn to a slide: the slide stays a slide.
+    let mut s = rack();
+    run(&mut s, "joint.motion_link", json!({"a": "Pinion", "b": "Rail", "ratio": 0.5}));
+    assert!(refused(&mut s, "Rail", "revolute").contains("ties its distance to Pinion, which would become an angle"));
+    run(&mut s, "joint.drive", json!({"joint": "Pinion", "value": 20}));
+    assert!(close_to(shown(&mut s, "Rail"), 10.0), "{}", shown(&mut s, "Rail"));
+    // A screw on one cylindrical joint: its travel is the joint's own.
+    let mut s = Session::default();
+    base(&mut s);
+    part(&mut s, "Nut", [-1.0, -1.0, 0.0]);
+    pin(&mut s, "cylindrical", "Thread", "Base", "Nut", Vec3::ZERO, Vec3::Z);
+    run(&mut s, "joint.screw", json!({"joint": "Thread", "pitch": 2}));
+    let e = refused(&mut s, "Thread", "revolute");
+    assert!(e.contains("motion link 0 (screw) ties its distance to its other value, and a revolute joint has no distance"), "{e}");
+}
+
+/// G2 follows G1 through a gear: tracing or playing G2's own value moves nothing, and the reply
+/// said nothing about why.
+#[test]
+fn a_trace_or_study_of_a_linked_value_says_a_motion_link_sets_it() {
+    let mut s = gear_train();
+    let why = "G2's angle follows G1's angle through a motion link (gears)";
+    let r = run(&mut s, "motion.trace", json!({"occurrence": "G2", "point": [50, 0, 2.5], "joint": "G2", "from": 0, "to": 90, "samples": 3}));
+    assert_eq!(r["unmoved"][0]["reason"], why, "{r}");
+    run(&mut s, "motion.study", json!({"name": "Follower", "steps": 10, "keys": [{"joint": "G2", "points": [[0, 0], [10, 30]]}]}));
+    for p in [json!({"study": "Follower", "step": 10}), json!({"study": "Follower", "step": 10, "preview": true})] {
+        let r = run(&mut s, "motion.play", p);
+        assert_eq!((&r["moved"], &r["unmoved"][0]["reason"]), (&json!(false), &json!(why)), "{r}");
+    }
+    let r = run(&mut s, "motion.export", json!({"study": "Follower", "samples": 2}));
+    assert_eq!(r["unmoved"][0]["reason"], why, "{r}");
+    let e = s.execute("motion.trace.keep", &json!({"occurrence": "G2", "point": [50, 0, 2.5], "study": "Follower"})).unwrap_err().to_string();
+    assert!(e.contains(why), "{e}");
+    // A study that keys the driver too moves the follower: nothing is unmoved.
+    run(
+        &mut s,
+        "motion.study",
+        json!({"name": "Both", "steps": 10, "keys": [{"joint": "G1", "points": [[0, 0], [10, 30]]}, {"joint": "G2", "points": [[0, 0], [10, 30]]}]}),
+    );
+    let r = run(&mut s, "motion.play", json!({"study": "Both", "step": 10}));
+    assert_eq!(r["moved"], true, "{r}");
+    assert!(r["unmoved"].as_array().is_none_or(Vec::is_empty), "{r}");
+}
+
+/// G1 turns G3 through G2: keying the two ends moves G3, though G2's angle is not keyed. Keying
+/// G2 and G3 without G1 moves neither, and both are said to stand still.
+#[test]
+fn a_study_keying_the_ends_of_a_gear_chain_moves_the_far_gear() {
+    let mut s = gear_train();
+    let keys =
+        |joints: &[&str]| json!({"steps": 10, "keys": joints.iter().map(|j| json!({"joint": j, "points": [[0, 0], [10, 30]]})).collect::<Vec<_>>()});
+    let mut study = |name: &str, joints: &[&str]| {
+        let mut k = keys(joints);
+        k["name"] = json!(name);
+        run(&mut s, "motion.study", k);
+    };
+    study("Ends", &["G1", "G3"]);
+    study("Followers", &["G2", "G3"]);
+    // Played for real the discs turn; the preview after it starts from that pose, so it shows no
+    // further move.
+    for (preview, turns) in [(false, true), (true, false)] {
+        let r = run(&mut s, "motion.play", json!({"study": "Ends", "step": 10, "preview": preview}));
+        assert_eq!(r["moved"], turns, "{r}");
+        assert!(r["unmoved"].as_array().is_none_or(Vec::is_empty), "{r}");
+    }
+    let r = run(&mut s, "motion.export", json!({"study": "Ends", "samples": 2}));
+    assert!(r["unmoved"].as_array().is_none_or(Vec::is_empty), "{r}");
+    let r = run(&mut s, "motion.play", json!({"study": "Followers", "step": 10}));
+    assert_eq!(r["moved"], false, "{r}");
+    let named: Vec<&str> = r["unmoved"].as_array().into_iter().flatten().filter_map(|u| u["name"].as_str()).collect();
+    assert_eq!(named, ["G2", "G3"], "{r}");
 }

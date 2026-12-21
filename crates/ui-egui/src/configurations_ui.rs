@@ -12,6 +12,41 @@ fn folder_name_counts(app: &SolveApp) -> std::collections::BTreeMap<&str, usize>
     counts
 }
 
+/// A placement keeps its numeric column key even when renamed. Only names shared
+/// by several placements need the id in the picker and the header.
+fn occurrence_names(app: &SolveApp) -> std::collections::BTreeMap<u64, String> {
+    occurrence_labels(&app.session.doc.occurrences)
+}
+
+/// A label for each placement that no other placement has: its name, with its id after a name
+/// that would also stand for another placement. Labels with an id never meet each other (the ids
+/// differ), so only a plain name can still meet one: `Support (#1)` beside two `Support`, the
+/// first of them with id 1. That name takes its id on the next round.
+fn occurrence_labels(occurrences: &[solidcraft_engine::doc::Occurrence]) -> std::collections::BTreeMap<u64, String> {
+    let mut labels: std::collections::BTreeMap<u64, String> = occurrences.iter().map(|o| (o.id, o.name.clone())).collect();
+    // Each round gives at least one more placement its id, so there are no more rounds than placements.
+    for _ in occurrences {
+        let mut counts = std::collections::BTreeMap::<&str, usize>::new();
+        for label in labels.values() {
+            *counts.entry(label.as_str()).or_default() += 1;
+        }
+        let plain = |o: &&solidcraft_engine::doc::Occurrence| labels.get(&o.id).is_some_and(|label| *label == o.name);
+        let shared: Vec<_> = occurrences.iter().filter(plain).filter(|o| counts.get(o.name.as_str()).copied().unwrap_or(0) > 1).collect();
+        if shared.is_empty() {
+            break;
+        }
+        for o in shared {
+            labels.insert(o.id, format!("{} (#{})", o.name, o.id));
+        }
+    }
+    labels
+}
+
+fn occurrence_header(tb: &super::Table, key: &str) -> String {
+    let label = key.parse::<u64>().ok().and_then(|id| tb.occurrence_names.get(&id)).map_or(key, String::as_str);
+    tr!("config.suppress_occurrence", name = label)
+}
+
 /// The Configurations table, its rules and errors.
 pub(super) fn configurations_rows(
     app: &mut SolveApp,
@@ -25,10 +60,14 @@ pub(super) fn configurations_rows(
     // The table and its cells are made once per design revision: a table of hundreds of rows
     // costs too much to rebuild every frame.
     let revision = app.session.revision;
-    if rule_editor.table.as_ref().is_none_or(|shown| shown.0 != revision) {
+    // ... and when what the configurations' last rebuilds left wrong changes, which leaves the
+    // revision as it was: Rebuild All, also when it finishes in the background (#28994).
+    let shown_at = (revision, app.session.config_problems_stamp());
+    if rule_editor.table.as_ref().is_none_or(|shown| shown.0 != shown_at) {
         let value = app.session.execute("config.table", &json!({})).unwrap_or(Value::Null);
-        let tb = with_units(app, table(&value));
-        rule_editor.table = Some(std::sync::Arc::new((revision, value, tb)));
+        let mut tb = with_units(app, table(&value));
+        tb.occurrence_names = occurrence_names(app);
+        rule_editor.table = Some(std::sync::Arc::new((shown_at, value, tb)));
     }
     let Some(shown) = rule_editor.table.clone() else { return };
     let (_, v, tb) = &*shown;
@@ -67,6 +106,7 @@ pub(super) fn configurations_rows(
                             .map_or(name, |joint| joint.name.as_str());
                         format!("{}: {joint_name}", tr!("config.suppress_joint"))
                     }
+                    "suppress_occurrence" => occurrence_header(tb, name),
                     "suppress_folder" => {
                         let folder_label = app
                             .session
@@ -131,7 +171,7 @@ pub(super) fn configurations_rows(
                 } else {
                     match tb.columns.get(index - 1).map(|column| column_parts(column).0) {
                         Some("param") => 0.9,
-                        Some("suppress" | "suppress_joint" | "suppress_folder") => 1.1,
+                        Some("suppress" | "suppress_joint" | "suppress_occurrence" | "suppress_folder") => 1.1,
                         Some("material") => 1.2,
                         _ => 1.3,
                     }
@@ -163,7 +203,7 @@ pub(super) fn configurations_rows(
     let swapped = ui
         .horizontal(|ui| {
             let mut swapped = ui.ctx().data_mut(|m| m.get_persisted::<bool>(swapped_id())).unwrap_or(false);
-            column_menu(app, ui, error, &tb.columns, rule_editor, swapped);
+            column_menu(app, ui, error, tb, rule_editor, swapped);
             let toggle = ui_kit::checkbox(ui, tr!("config.as_columns"), &mut swapped);
             crate::scenario::publish_handle("config:as_columns", toggle.rect.center());
             if toggle.changed() {
@@ -192,7 +232,9 @@ pub(super) fn configurations_rows(
                     }
                     true
                 } else {
-                    false
+                    ui_kit::header_label(ui, labels.first().map_or("", String::as_str));
+                    rebuild_all_button(app, ui, error, rule_editor);
+                    true
                 }
             });
             let matches = v.get("matches").and_then(Value::as_bool) != Some(false);
@@ -248,6 +290,16 @@ pub(super) fn configurations_rows(
                         });
                     });
                 });
+                // Under its Activate button: what its last rebuild left wrong (#28994).
+                for (kind, line) in PROBLEM_KINDS.iter().zip(problem_lines(v, name)) {
+                    let Some(line) = line else { continue };
+                    table.row(ui, &format!("{name}:problem:{kind}"), false, |row| {
+                        row.cell(|ui| problem_line(ui, name, kind, &line));
+                        for _ in 0..=tb.columns.len() {
+                            row.cell(|_| {});
+                        }
+                    });
+                }
             }
             if rule_editor.adding_row {
                 let menu_was_open = egui::Popup::is_any_open(ui.ctx()) || crate::ui_kit::Menu::any_open(ui.ctx());
@@ -280,7 +332,7 @@ pub(super) fn configurations_rows(
                                             .unwrap_or_default()
                                     });
                                     let (kind, _) = column_parts(column);
-                                    if matches!(kind, "suppress" | "suppress_joint" | "suppress_folder") {
+                                    if matches!(kind, "suppress" | "suppress_joint" | "suppress_occurrence" | "suppress_folder") {
                                         let (response, toggled) = suppress_box(ui, column, &value);
                                         crate::scenario::publish_handle(&format!("config:new:cell:{column}"), response.rect.center());
                                         if let Some(on) = toggled {
@@ -358,6 +410,7 @@ pub(super) fn configurations_rows(
             .map(|key| match column_parts(key) {
                 ("suppress", name) => format!("{} {name}", solidcraft_ui_text::tr_label("Suppress")),
                 ("suppress_joint", name) => format!("{} {name}", tr!("config.suppress_joint")),
+                ("suppress_occurrence", name) => occurrence_header(tb, name),
                 ("suppress_folder", name) => tr!("config.suppress_folder", name = name),
                 (_, name) => name.to_owned(),
             })
@@ -426,6 +479,12 @@ fn swapped_id() -> egui::Id {
 /// Remove `column` (a column key) from the table.
 fn remove_column(app: &mut SolveApp, error: &mut Option<String>, column: &str) {
     let (kind, name) = column_parts(column);
+    if kind == "suppress_occurrence"
+        && let Ok(id) = name.parse::<u64>()
+    {
+        *error = app.run("config.column", json!({"occurrence": id, "delete": true})).err();
+        return;
+    }
     if kind == "suppress_folder" {
         let id = app
             .session
@@ -518,10 +577,11 @@ fn column_menu(
     app: &mut SolveApp,
     ui: &mut egui::Ui,
     error: &mut Option<String>,
-    columns: &[String],
+    tb: &super::Table,
     rule_editor: &mut configuration_rules_ui::Editor,
     swapped: bool,
 ) {
+    let columns = &tb.columns;
     let run = |app: &mut SolveApp, error: &mut Option<String>, id: &str, params: Value| {
         *error = app.run(id, params).err();
     };
@@ -581,6 +641,15 @@ fn column_menu(
     let face_appearance = solidcraft_ui_text::tr_label("Face Appearance");
     let filter_handle = if swapped { "dialog:menu:Add Row:filter" } else { "dialog:menu:Add Column:filter" };
     let draw_menu = |ui: &mut egui::Ui| {
+        // Only build the placement choices while the menu is open. Include suppressed
+        // placements too, so another row can keep them in the assembly.
+        let listed: std::collections::BTreeSet<_> = columns.iter().map(String::as_str).collect();
+        for (&id, name) in &tb.occurrence_names {
+            let key = app.session.doc.config_key(&solidcraft_engine::doc::config::Column::SuppressOccurrence(id));
+            if !listed.contains(key.as_str()) {
+                options.push((tr!("config.add_suppress_occurrence", name = name), json!({"occurrence":id})));
+            }
+        }
         // A design has many parameters, features and bodies: a filter narrows the list as the
         // Parameters dialog's does. It takes focus as the menu opens, so typing filters at once.
         let search = ui_kit::menu_filter(ui, ui.make_persistent_id("config_column_filter"), filter, "Filter");
@@ -694,6 +763,8 @@ fn column_menu(
                     json!({ "features": [n] })
                 } else if let Some(n) = p.get("joint") {
                     json!({ "joints": [n] })
+                } else if let Some(n) = p.get("occurrence") {
+                    json!({ "occurrences": [n] })
                 } else if let Some(n) = p.get("folder") {
                     json!({ "folders": [n] })
                 } else if let Some(n) = p.get("material") {
@@ -783,6 +854,59 @@ fn value_control(ui: &mut egui::Ui, id: egui::Id, text: &mut String, kind: &str,
     (response, choice)
 }
 
+/// Rebuild All, in the heading of the configurations' column (#28994): builds every
+/// configuration and marks what each one's rebuild left wrong. The design doesn't change, so the
+/// table is read again for what it found.
+fn rebuild_all_button(app: &mut SolveApp, ui: &mut egui::Ui, error: &mut Option<String>, rule_editor: &mut configuration_rules_ui::Editor) {
+    // A regular action button with an icon, so it doesn't read as one of the rows' Activate
+    // buttons, with a gap that keeps it apart from the column's heading (#28994 review).
+    ui.add_space(solidcraft_theme::Tokens::get().space_16);
+    let rebuild =
+        ui_kit::icon_label_button(ui, tr!("config.rebuild_all"), "refresh", true, false).backing_on_hover_text(tr!("config.rebuild_all_tip"));
+    crate::scenario::publish_handle("config:rebuild_all", rebuild.rect.center());
+    if rebuild.clicked() {
+        *error = app.run_heavy("config.rebuild_all", json!({})).err();
+        rule_editor.table = None;
+    }
+}
+
+/// The kinds of problem a configuration's last rebuild can leave, as the table lists them
+/// (#28994), in the order their lines show.
+const PROBLEM_KINDS: [&str; 3] = ["failures", "warnings", "sketches"];
+
+/// One line of what configuration `name` had wrong the last time it was built: its mark (×
+/// for a feature, ! for a sketch, so it reads in any theme and without colour), what kind of
+/// problem by feature or sketch name, and each one's message on hover.
+struct ProblemLine {
+    status: ui_kit::CheckStatus,
+    text: String,
+    messages: String,
+}
+
+/// Configuration `name`'s problem line of each kind ([`PROBLEM_KINDS`]), `None` for a kind it
+/// hasn't got.
+fn problem_lines(v: &Value, name: &str) -> [Option<ProblemLine>; 3] {
+    let row = v["rows"].as_array().into_iter().flatten().find(|r| r["name"].as_str() == Some(name));
+    PROBLEM_KINDS.map(|kind| {
+        let messages: Vec<&str> = row.and_then(|r| r[kind].as_array()).into_iter().flatten().filter_map(Value::as_str).collect();
+        if messages.is_empty() {
+            return None;
+        }
+        let names = messages.iter().map(|m| m.split_once(": ").map_or(*m, |(named, _)| named)).collect::<Vec<_>>().join(", ");
+        let (status, text) = match kind {
+            "failures" => (ui_kit::CheckStatus::Error, tr!("config.fails_to_rebuild", features = &names)),
+            "warnings" => (ui_kit::CheckStatus::Error, tr!("config.rebuilt_with_warnings", features = &names)),
+            _ => (ui_kit::CheckStatus::Warning, tr!("config.sketches_not_solved", sketches = &names)),
+        };
+        Some(ProblemLine { status, text, messages: messages.join("\n") })
+    })
+}
+
+/// Draw configuration `name`'s problem line of kind `kind`.
+fn problem_line(ui: &mut egui::Ui, name: &str, kind: &str, line: &ProblemLine) {
+    ui_kit::check_status_line(ui, &format!("config:problem:{name}:{kind}"), &line.text, line.status).backing_on_hover_text(line.messages.as_str());
+}
+
 /// A configuration's status: the Active pill with Apply and Update while the design no longer
 /// matches it, or Activate for another configuration.
 fn status_controls(
@@ -853,7 +977,7 @@ fn value_cell(
     };
     let tab_target = [ui_kit::CellKey::Next, ui_kit::CellKey::Previous].into_iter().any(|key| goes(key).is_some());
     let (kind, _) = column_parts(column);
-    if matches!(kind, "suppress" | "suppress_joint" | "suppress_folder") {
+    if matches!(kind, "suppress" | "suppress_joint" | "suppress_occurrence" | "suppress_folder") {
         let (response, toggled) = suppress_box(ui, column, value);
         crate::scenario::publish_handle(&format!("config:cell:{name}:{column}"), response.rect.center());
         if let Some(on) = toggled {
@@ -1022,6 +1146,8 @@ fn swapped_table(
                 if let Some(rename) = config_name_cell(app, ui, name, rule_editor) {
                     pending_rename = Some(rename);
                 }
+            } else if index == 0 {
+                rebuild_all_button(app, ui, error, rule_editor);
             } else if index == names.len() + 1 {
                 let add = ui_kit::plus_button(ui, "Add configuration");
                 crate::scenario::publish_handle("dialog:table:configuration_table_swapped:add", add.rect.center());
@@ -1054,6 +1180,25 @@ fn swapped_table(
             }
             row.cell(|_| {});
         });
+        // Under each Activate button: what that configuration's last rebuild left wrong, a row
+        // per kind of problem any of them has (#28994).
+        let lines: Vec<[Option<ProblemLine>; 3]> = names.iter().map(|name| problem_lines(v, name)).collect();
+        for (index, kind) in PROBLEM_KINDS.iter().enumerate() {
+            if lines.iter().all(|of| of[index].is_none()) {
+                continue;
+            }
+            table.row(ui, &format!("problem:{kind}"), false, |row| {
+                row.cell(|_| {});
+                for (name, of) in names.iter().zip(&lines) {
+                    row.cell(|ui| {
+                        if let Some(line) = &of[index] {
+                            problem_line(ui, name, kind, line);
+                        }
+                    });
+                }
+                row.cell(|_| {});
+            });
+        }
         for (item, column) in tb.columns.iter().enumerate() {
             let editing = landing || rule_editor.drafts.keys().any(|(_, at)| at == column);
             table.row_visible(ui, column, false, editing, |row| {

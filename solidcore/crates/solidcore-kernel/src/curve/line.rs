@@ -279,6 +279,44 @@ impl Default for Line {
     }
 }
 
+/// Whether all three coordinates of `p` are finite.
+fn point_is_finite(p: Point3) -> bool {
+    p.x.is_finite() && p.y.is_finite() && p.z.is_finite()
+}
+
+/// Overflow- and underflow-safe Euclidean distance between two points.
+/// Returns `NaN` when any coordinate of `b - a` is non-finite.
+fn rescaled_distance(a: Point3, b: Point3) -> f64 {
+    let v = b - a;
+    if !point_is_finite(v) {
+        return f64::NAN;
+    }
+    let m = v.x.abs().max(v.y.abs()).max(v.z.abs());
+    if m == 0.0 {
+        return 0.0;
+    }
+    m * Vec3::new(v.x / m, v.y / m, v.z / m).length()
+}
+
+/// Overflow- and underflow-safe Euclidean length and unit direction of `v`.
+/// Returns `None` when `v` has a non-finite coordinate, is zero, or overflows on norm.
+fn rescaled_length_and_unit(v: Vec3) -> Option<(f64, Vec3)> {
+    if !point_is_finite(v) {
+        return None;
+    }
+    let m = v.x.abs().max(v.y.abs()).max(v.z.abs());
+    if m == 0.0 {
+        return None;
+    }
+    let scaled = Vec3::new(v.x / m, v.y / m, v.z / m);
+    let slen = scaled.length();
+    let len = m * slen;
+    if !slen.is_finite() || slen == 0.0 || !len.is_finite() {
+        return None;
+    }
+    Some((len, scaled / slen))
+}
+
 /// `SmCurve::IsLine` answer of the other curve of [`Line::join_with`].
 fn other_is_line(other: &Curve, num_samples: u64, tol: f64) -> Result<bool> {
     match other.kind() {
@@ -648,6 +686,19 @@ impl Line {
             Extent1d::from_min_max(self.anal_domain.min() + h, self.anal_domain.max() + h);
     }
 
+    /// The same line at the speed `scale` on its STEP parameters (`SetLineScale`), its point
+    /// moved so that the middle of its analytic domain stays where it was. Not upstream: a
+    /// cone's generator whose speed was read off a short stretch of its form is set to the
+    /// semi-angle's speed (`implicit::AnalyticSupport::build`, #29944). A domain without a
+    /// finite middle only takes the speed.
+    pub(crate) fn set_line_scale_about_middle(&mut self, scale: f64) {
+        let middle = 0.5 * (self.anal_domain.min() + self.anal_domain.max());
+        if middle.is_finite() {
+            self.point += middle * self.vector * (self.scale - scale);
+        }
+        self.scale = scale;
+    }
+
     /// `TRUE` (`IsAnalytic`).
     #[must_use]
     pub const fn is_analytic(&self) -> bool {
@@ -797,11 +848,21 @@ impl Line {
     /// ones are zero.
     #[must_use]
     pub fn evaluate(&self, t: f64, num_derivs: usize) -> Vec<Vec3> {
-        // convert to STEP parameter
-        let step_param = self.convert_t_from_nurbs_to_step(t);
-
         // Set 2nd order and higher derivatives to zero
         let mut out = vec![Vec3::ZERO; num_derivs + 1];
+        self.evaluate_into(t, num_derivs, &mut out);
+        out
+    }
+
+    /// Not upstream: [`Line::evaluate`] written into `out` (the entries past `num_derivs`
+    /// or past its end are left as they are; those from 2 to `num_derivs` are set to zero),
+    /// without an allocation.
+    pub fn evaluate_into(&self, t: f64, num_derivs: usize, out: &mut [Vec3]) {
+        // convert to STEP parameter
+        let step_param = self.convert_t_from_nurbs_to_step(t);
+        for d in out.iter_mut().take(num_derivs.saturating_add(1)).skip(2) {
+            *d = Vec3::ZERO;
+        }
 
         // position
         if let Some(p) = out.first_mut() {
@@ -820,7 +881,6 @@ impl Line {
                 };
             }
         }
-        out
     }
 
     /// Position and derivatives `0..=num_derivs` at STEP parameter `t`
@@ -968,6 +1028,19 @@ impl Line {
             (q.x.is_finite() && q.y.is_finite() && q.z.is_finite()).then_some((q, e))
         };
         Some([end(interval.min())?, end(interval.max())?])
+    }
+
+    /// Not upstream: the ends of [`Self::segment_over`] and a bound on the distance between
+    /// the line and that segment at equal parameters over `interval` (the segment taken
+    /// linear in the NURB parameter from its first end to its second). Both are affine in
+    /// the parameter, so their difference is, and each coordinate of it stays within the
+    /// larger of the ends' coordinate bounds `e`: the distance within `sqrt(3) e <= 2 e`
+    /// (doubling is exact). `None` for numbers not finite.
+    #[must_use]
+    pub fn segment_gap_over(&self, interval: &Extent1d) -> Option<([Point3; 2], f64)> {
+        let [(p, e), (q, f)] = self.segment_over(interval)?;
+        let gap = 2.0 * e.max(f);
+        gap.is_finite().then_some(([p, q], gap))
     }
 
     /// Not upstream: the error bound of each coordinate of [`Self::evaluate_point`] at
@@ -1957,6 +2030,12 @@ impl Line {
 
         // Get a tolerance to use.
         let tol = gap_tolerance.unwrap_or(this_len * EFF_ZERO_SQRT * 1000.0);
+        if !tol.is_finite() || tol < 0.0 {
+            return Err(SolidError::curve(
+                OP_JOIN,
+                CurveFailure::JoinToleranceInvalid { tolerance: tol },
+            ));
+        }
 
         // Grab all end points here.
         self.ensure_nurb(None)?;
@@ -1964,6 +2043,15 @@ impl Line {
         let (mut this_common, mut this_end) = (this_ends.start, this_ends.end);
         let other_ends = other_ends(other)?;
         let (mut other_common, mut other_end) = (other_ends.start, other_ends.end);
+        if ![this_common, this_end, other_common, other_end]
+            .into_iter()
+            .all(point_is_finite)
+        {
+            return Err(SolidError::curve(
+                OP_JOIN,
+                CurveFailure::JoinEndpointNonFinite,
+            ));
+        }
 
         // Sort out which are the common point vs. the new end points.
         if join_end_this == 1 {
@@ -1974,12 +2062,13 @@ impl Line {
         }
 
         // Check join-point distance.
-        if this_common.distance(other_common) > tol {
+        let join_gap = rescaled_distance(this_common, other_common);
+        if !join_gap.is_finite() || join_gap > tol {
             return Err(SolidError::curve(
                 OP_JOIN,
                 CurveFailure::JoinMismatch {
                     check: JoinCheck::JoinPoint,
-                    off: this_common.distance(other_common),
+                    off: join_gap,
                     tolerance: tol,
                 },
             ));
@@ -1993,24 +2082,76 @@ impl Line {
             ));
         }
 
-        // And it must be collinear with us.
+        // `this_common` must lie within `tol` of the chord between the outer endpoints, and the
+        // chord itself must be non-degenerate so the joined line has a well-defined unit
+        // direction. `other_common` is not checked: it lies within `join_gap <= tol` of
+        // `this_common`, and both common points go away in the join. Validate everything
+        // before mutating `self`.
         let whole_line_vec = other_end - this_end;
-        let (dist, _) = line_point_distance(this_end, whole_line_vec, this_common);
-        if dist > tol {
+        let Some((whole_len, whole_unit)) = rescaled_length_and_unit(whole_line_vec) else {
+            return Err(SolidError::curve(
+                OP_JOIN,
+                CurveFailure::JoinChordDegenerate {
+                    length: rescaled_distance(this_end, other_end),
+                },
+            ));
+        };
+        if whole_len <= EFF_ZERO {
+            return Err(SolidError::curve(
+                OP_JOIN,
+                CurveFailure::JoinChordDegenerate { length: whole_len },
+            ));
+        }
+        let dist_to_chord = |pt: Point3| -> f64 {
+            let rel = pt - this_end;
+            let proj = rel.dot(whole_unit);
+            rescaled_distance(whole_unit * proj, rel)
+        };
+        let dist_this = dist_to_chord(this_common);
+        if !dist_this.is_finite() || dist_this > tol {
             return Err(SolidError::curve(
                 OP_JOIN,
                 CurveFailure::JoinMismatch {
                     check: JoinCheck::Collinear,
-                    off: dist,
+                    off: dist_this,
                     tolerance: tol,
                 },
             ));
         }
 
         // Length of other curve's param range will be ours, scaled by the 3d lengths.
-        let other_len = other_common.distance(other_end);
+        let other_len = rescaled_distance(other_common, other_end);
         let step_ivl = self.step_interval();
-        let delta_param = step_ivl.length() * other_len / this_len;
+        let step_len = step_ivl.length();
+        if !this_len.is_finite()
+            || this_len <= EFF_ZERO
+            || !other_len.is_finite()
+            || !step_len.is_finite()
+            || step_len <= EFF_ZERO
+        {
+            return Err(SolidError::curve(
+                OP_JOIN,
+                CurveFailure::JoinSegmentLengthInvalid {
+                    this_len,
+                    other_len,
+                    step_len,
+                },
+            ));
+        }
+        let delta_param = step_len * (other_len / this_len);
+        let expected_domain_len = step_len + delta_param;
+        if !delta_param.is_finite()
+            || !expected_domain_len.is_finite()
+            || expected_domain_len <= EFF_ZERO
+        {
+            return Err(SolidError::curve(
+                OP_JOIN,
+                CurveFailure::JoinIntervalInvalid {
+                    delta_param,
+                    domain_len: expected_domain_len,
+                },
+            ));
+        }
 
         // Join ends refer to NURBS parameters. For an inside-out line, its NURBS
         // start is the analytic end, so extend the opposite end of the STEP interval.
@@ -2020,7 +2161,74 @@ impl Line {
         } else {
             step_ivl.max() + delta_param
         };
-        self.anal_domain.add_value(new_param);
+        let mut new_domain = step_ivl;
+        new_domain.add_value(new_param);
+
+        // Not upstream: extending `self` along its original ray amplifies the collinearity
+        // offset at `this_common` by `(L1 + L2) / L1` at `other_end`, which can place the
+        // joined line's far end farther than `tol` from `other_end`. Refitting to the chord
+        // between `this_end` and `other_end` keeps both outer endpoints exact (up to
+        // coordinate-scale rounding) and bounds both join endpoints' deviations by `tol`.
+        // When `anal_domain` sits far from zero, storing `point` at parameter 0 would lose
+        // endpoint digits to cancellation; in that case re-anchor the domain at `0`.
+        let (start, end) = if join_end_this == 1 {
+            (this_end, other_end)
+        } else {
+            (other_end, this_end)
+        };
+        let (anchor, other_anchor) = if self.inside_out {
+            (end, start)
+        } else {
+            (start, end)
+        };
+        let dir = if (join_end_this == 1) == self.inside_out {
+            -whole_unit
+        } else {
+            whole_unit
+        };
+        let coord_scale = [
+            anchor.x.abs(),
+            anchor.y.abs(),
+            anchor.z.abs(),
+            other_anchor.x.abs(),
+            other_anchor.y.abs(),
+            other_anchor.z.abs(),
+            whole_len,
+        ]
+        .into_iter()
+        .fold(1.0_f64, f64::max);
+        let endpoint_round = gamma(64) * coord_scale;
+
+        let candidate_len = new_domain.length();
+        let candidate_scale = whole_len / candidate_len;
+        let candidate_point = anchor - dir * (candidate_scale * new_domain.min());
+        let eval_min = candidate_point + new_domain.min() * dir * candidate_scale;
+        let eval_max = candidate_point + new_domain.max() * dir * candidate_scale;
+        let domain_ok = candidate_len.is_finite()
+            && candidate_len > EFF_ZERO
+            && candidate_scale.is_finite()
+            && (candidate_len - expected_domain_len).abs() <= gamma(16) * expected_domain_len
+            && rescaled_distance(eval_min, anchor) <= endpoint_round
+            && rescaled_distance(eval_max, other_anchor) <= endpoint_round;
+
+        let (final_domain, final_scale, final_point) = if domain_ok {
+            (new_domain, candidate_scale, candidate_point)
+        } else {
+            let reanchored = Extent1d::from_min_max(0.0, expected_domain_len);
+            let scale = whole_len / expected_domain_len;
+            if !scale.is_finite() || scale <= 0.0 {
+                return Err(SolidError::curve(
+                    OP_JOIN,
+                    CurveFailure::JoinScaleInvalid { scale },
+                ));
+            }
+            (reanchored, scale, anchor)
+        };
+
+        self.anal_domain = final_domain;
+        self.vector = dir;
+        self.scale = final_scale;
+        self.point = final_point;
 
         // And update the Nurbs.
         ignore_status(self.make_nurb_owned(None))
@@ -2995,5 +3203,183 @@ mod tests {
         assert!(lo.0.x.abs() <= lo.1);
         // still tight: about 8 ulps of the parameter, times the scale
         assert!(hi.1 < 1e-2);
+    }
+
+    /// The same rounded-away end (above): the segment's second end is computed at `x = 0`,
+    /// while the line's exact point there is `x = 1e12 * 2^-54`, so the gap bound must cover
+    /// that miss, and stays tight (#17740).
+    #[test]
+    fn segment_gap_over_covers_a_rounded_away_end() {
+        let domain = Extent1d::from_min_max(-1.0, 1.0);
+        let l = Line::bounded(
+            Vec3::ZERO,
+            Vec3::X,
+            &domain,
+            &BoundedLineOptions {
+                scale: 1e12,
+                ..BoundedLineOptions::default()
+            },
+        );
+        let t = det::powi(2f64, -54);
+        let ([_, z], gap) = l
+            .segment_gap_over(&Extent1d::from_min_max(0.0, t))
+            .expect("finite line");
+        assert_eq!(z, Vec3::ZERO);
+        assert!(gap >= 1e12 * t, "bound {gap} below the miss {}", 1e12 * t);
+        assert!(gap < 2e-2);
+    }
+
+    /// tangency-labs/solidcore#3751: joining two line segments whose shared join point lies
+    /// within `tol` of the chord between their outer ends must pass through both outer ends.
+    /// Extending `self`'s original ray instead amplifies the collinearity offset by
+    /// `(L1 + L2) / L1`, missing `other_end` by more than `tol`.
+    #[test]
+    fn join_with_slightly_bent_line_preserves_both_outer_endpoints() {
+        let p = |x: f64, y: f64| Vec3::new(x, y, 0.0);
+        let tol = 1e-5;
+        let cases = [
+            // d_chord = 6e-6 <= 1e-5, old ray misses by 6e-6 * 2.0 / 1.1 = 1.0909e-5 > tol
+            (p(0.0, 0.0), p(1.1, 6e-6), p(2.0, 0.0)),
+            // d_chord = 9e-6 * 100 / 101 <= 1e-5, old ray misses by ~9.09e-4 (~91 * tol)
+            (p(0.0, 0.0), p(1.0, 9e-6), p(101.0, 0.0)),
+        ];
+        for (a, mid, b) in cases {
+            for inside_out in [false, true] {
+                for join_end_this in [0u64, 1u64] {
+                    let (start1, end1, start2, end2, join_end_other, want_start, want_end) =
+                        if join_end_this == 1 {
+                            (a, mid, mid, b, 0u64, a, b)
+                        } else {
+                            (mid, b, a, mid, 1u64, a, b)
+                        };
+                    let dir1 = end1 - start1;
+                    let len1 = dir1.length();
+                    let (origin, vec) = if inside_out {
+                        (end1, -dir1 / len1)
+                    } else {
+                        (start1, dir1 / len1)
+                    };
+                    let mut line = Line::bounded(
+                        origin,
+                        vec,
+                        &Extent1d::from_min_max(0.0, 1.0),
+                        &BoundedLineOptions {
+                            scale: len1,
+                            inside_out,
+                            ..BoundedLineOptions::default()
+                        },
+                    );
+                    let other = Curve::from(Line::from_points(start2, end2, 3));
+                    line.join_with(join_end_this, &other, join_end_other, Some(tol))
+                        .unwrap();
+                    let ends = line.ends().unwrap();
+                    assert!(
+                        ends.start.distance(want_start) < 1e-12,
+                        "inside_out={inside_out} join_end_this={join_end_this}: start {:?} vs {:?}",
+                        ends.start,
+                        want_start
+                    );
+                    assert!(
+                        ends.end.distance(want_end) < 1e-12,
+                        "inside_out={inside_out} join_end_this={join_end_this}: end {:?} vs {:?}",
+                        ends.end,
+                        want_end
+                    );
+                    let ivl = line.natural_interval();
+                    let p0 = line.evaluate_point(ivl.min());
+                    let p1 = line.evaluate_point(ivl.max());
+                    assert!(p0.distance(want_start) < 1e-12);
+                    assert!(p1.distance(want_end) < 1e-12);
+                    let (d_mid, _) = line_point_distance(line.point, line.vector, mid);
+                    assert!(d_mid <= tol, "mid distance {d_mid} exceeds {tol}");
+                }
+            }
+        }
+
+        // A parameter domain far from 0 must not lose endpoint precision to cancellation
+        // when anchoring `point` at parameter 0.
+        let u = (1u64 << 50) as f64;
+        let mut shifted = Line::bounded(
+            p(1.0 - u, 2.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            &Extent1d::from_min_max(u, u + 1.0),
+            &BoundedLineOptions::default(),
+        );
+        let other = Curve::from(Line::from_points(p(2.0, 2.0), p(4.0, 2.000_005), 3));
+        shifted.join_with(1, &other, 0, Some(tol)).unwrap();
+        let shifted_ends = shifted.ends().unwrap();
+        assert!(
+            shifted_ends.start.distance(p(1.0, 2.0)) < 1e-12,
+            "shifted start {:?}",
+            shifted_ends.start
+        );
+        assert!(
+            shifted_ends.end.distance(p(4.0, 2.000_005)) < 1e-12,
+            "shifted end {:?}",
+            shifted_ends.end
+        );
+        let shifted_ivl = shifted.natural_interval();
+        assert!(
+            shifted
+                .evaluate_point(shifted_ivl.min())
+                .distance(p(1.0, 2.0))
+                < 1e-12
+        );
+        assert!(
+            shifted
+                .evaluate_point(shifted_ivl.max())
+                .distance(p(4.0, 2.000_005))
+                < 1e-12
+        );
+
+        // Only `this_common` must stay within `tol` of the joined chord: here it is ~4.5e-6
+        // off it while `other_common` is ~1.35e-5 off, within `tol + join_gap` (gap 9e-6).
+        // Main joined this, and the joined line still runs exactly through both outer ends.
+        let mut base = Line::from_points(p(0.0, 0.0), p(5.0, 0.0), 3);
+        let offset_other = Curve::from(Line::from_points(p(5.0, -9e-6), p(10.0, 9e-6), 3));
+        base.join_with(1, &offset_other, 0, Some(tol)).unwrap();
+        let base_ends = base.ends().unwrap();
+        assert!(
+            base_ends.start.distance(p(0.0, 0.0)) < 1e-12,
+            "offset start {:?}",
+            base_ends.start
+        );
+        assert!(
+            base_ends.end.distance(p(10.0, 9e-6)) < 1e-12,
+            "offset end {:?}",
+            base_ends.end
+        );
+        let base_ivl = base.natural_interval();
+        assert!(base.evaluate_point(base_ivl.min()).distance(p(0.0, 0.0)) < 1e-12);
+        assert!(base.evaluate_point(base_ivl.max()).distance(p(10.0, 9e-6)) < 1e-12);
+
+        // A folded-back join whose outer endpoints coincide within `EFF_ZERO` must be
+        // refused without mutating `self`.
+        let mut fold = Line::from_points(p(0.0, 0.0), p(6e-6, 0.0), 3);
+        let before_ivl = fold.step_interval();
+        let back = Curve::from(Line::from_points(p(6e-6, 0.0), p(5e-13, 0.0), 3));
+        let fold_err = fold.join_with(1, &back, 0, Some(tol)).unwrap_err();
+        assert!(
+            matches!(
+                fold_err.curve_failure(),
+                Some(CurveFailure::JoinChordDegenerate { .. })
+            ),
+            "expected degenerate chord refusal, got {fold_err:?}"
+        );
+        assert_eq!(fold.step_interval(), before_ivl);
+
+        // A NaN tolerance must be refused without mutating `self`.
+        let mut nan_line = Line::from_points(p(0.0, 0.0), p(5.0, 0.0), 3);
+        let before_nan_ivl = nan_line.step_interval();
+        let cont = Curve::from(Line::from_points(p(5.0, 0.0), p(10.0, 0.0), 3));
+        let nan_err = nan_line.join_with(1, &cont, 0, Some(f64::NAN)).unwrap_err();
+        assert!(
+            matches!(
+                nan_err.curve_failure(),
+                Some(CurveFailure::JoinToleranceInvalid { .. })
+            ),
+            "expected invalid tolerance refusal, got {nan_err:?}"
+        );
+        assert_eq!(nan_line.step_interval(), before_nan_ivl);
     }
 }

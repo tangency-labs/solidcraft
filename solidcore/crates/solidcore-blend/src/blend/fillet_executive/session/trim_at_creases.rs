@@ -74,8 +74,9 @@ use crate::blend::fillet_geom::p1::{
     FilletEdgeType, FilletErrorType, FilletGeomId, FilletSurfaceStorage,
 };
 use crate::blend::fillet_overflow::{
-    creases, edge_curve, edge_on_surface, extend, in_material, make_extension_face, outward_plane,
-    plane_of, ExtendOutcome, Extension, Rail,
+    continued_cone_covering, creases, creases_with_surface, edge_curve, edge_on_continued_wall,
+    edge_on_surface, extend, in_material, make_extension_face, plane_of, ContinuedWall,
+    ExtendOutcome, Extension, Rail,
 };
 use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::curve::curve::{Curve, CurveKind};
@@ -118,19 +119,27 @@ fn input_missing(input: OverflowInput) -> SolidError {
 }
 
 /// Whether a face of `gone` (faces of `target` the trim takes off) reaches past the box round
-/// `sheet`'s edges and the blended edges' curves (`blended`), by more than `tol` (T-5609).
+/// `sheet`'s edges and `bounds`, the curves of the blended edges and of the loops that
+/// continue a wall into the void (where the wall leans in, its rim stands outside the sheet),
+/// by more than `tol` (T-5609).
 /// The box is the curves' own (their extreme points), and each face is sampled along its
 /// edges, so a sample outside it is outside the material the blend takes off.
-fn takes_off_past_the_sheet(
+/// The faces of `cut` (those that hold a blended edge or that the sheet's boundary is imprinted
+/// on) are not sampled: the blend cuts them, so what of them it takes off is the blend's own,
+/// and a face it rolls past whole reaches past the box with its far edge (the side of a thin
+/// disc tilted off the axes, #32370). A part standing on the band is reached through them and
+/// touches neither, so its faces are still sampled.
+fn takes_off_past_the_sheet<'a>(
     k: &Kernel,
     target: &Brep,
     sheet: &Brep,
-    blended: &[Curve],
+    bounds: impl Iterator<Item = &'a Curve>,
     gone: &[FaceId],
+    cut: &BTreeSet<FaceId>,
     tol: f64,
 ) -> Result<bool> {
     let mut reach = crate::geom::extent3d::Extent3d::new();
-    for c in blended {
+    for c in bounds {
         reach = reach.union(&c.calculate_tight_bounding_box(k, &c.natural_interval())?);
     }
     for e in crate::topology::brep::p1::edges(sheet, None)? {
@@ -141,7 +150,7 @@ fn takes_off_past_the_sheet(
     if !reach.is_defined() {
         return Ok(false);
     }
-    for &f in gone {
+    for &f in gone.iter().filter(|f| !cut.contains(f)) {
         for e in face::p4::edges(target, f, None, false, None)? {
             let Some(c) = edge::curve(target, e)? else {
                 continue;
@@ -295,7 +304,7 @@ fn delete(k: &mut Kernel, b: &mut Brep, env: &mut NotifyEnv<'_>, f: FaceId) -> R
 
 /// The drop of `point` onto `curve` over `interval`: `Some(parameter, distance)` when it
 /// succeeds.
-fn drop_on(
+pub(super) fn drop_on(
     k: &Kernel,
     curve: &Curve,
     interval: &crate::geom::extent1d::Extent1d,
@@ -1105,6 +1114,104 @@ fn pieces_in_face_to_ends(
     Ok(events)
 }
 
+/// Deletes detached pieces of a split round face that lie strictly in an extension beyond
+/// the blended edge's ends, separated from the real round by a deleted obstacle or gap piece.
+///
+/// When an extended fillet sheet passes completely through an adjoining wall or boss (for an
+/// adding blend) or across a gap into another wall (for a taking blend), the tail that
+/// re-emerges on the far side has the same in/out material class as the real fillet and would
+/// otherwise survive crease trimming as an unsewn island.
+#[allow(clippy::too_many_arguments)]
+fn prune_detached_extension_pieces(
+    k: &mut Kernel,
+    sheet: &mut Brep,
+    orig_domain: &crate::geom::extent2d::Extent2d,
+    kept_of_s: &[(FaceId, crate::geom::extent2d::Extent2d)],
+    blended_edge: EdgeId,
+    blended_curve: &Curve,
+    target: &Brep,
+    piece_round: &mut BTreeMap<FaceId, usize>,
+) -> Result<()> {
+    if kept_of_s.len() <= 1 || edge::is_closed(target, blended_edge)? {
+        return Ok(());
+    }
+    let Some(&(first_piece, _)) = kept_of_s.first() else {
+        return Ok(());
+    };
+    let surface = face::p2::surface(sheet, first_piece)?
+        .ok_or_else(|| input_missing(OverflowInput::FaceSurface))?
+        .clone_for_evaluation()?;
+    let ivl = blended_curve.natural_interval();
+    let p_start = blended_curve.evaluate_point(k, ivl.min())?;
+    let p_mid = blended_curve.evaluate_point(k, ivl.evaluate(0.5))?;
+    let p_end = blended_curve.evaluate_point(k, ivl.max())?;
+    let d_start =
+        surface.drop_point::<NoObject>(k, p_start, orig_domain, &DropPointOptions::default())?;
+    let d_mid =
+        surface.drop_point::<NoObject>(k, p_mid, orig_domain, &DropPointOptions::default())?;
+    let d_end =
+        surface.drop_point::<NoObject>(k, p_end, orig_domain, &DropPointOptions::default())?;
+    if !(d_start.success && d_mid.success && d_end.success) {
+        return Ok(());
+    }
+    let du_span = (orig_domain.max().x - orig_domain.min().x).abs();
+    let dv_span = (orig_domain.max().y - orig_domain.min().y).abs();
+    if !(du_span > 0.0 && dv_span > 0.0) {
+        return Ok(());
+    }
+    let u_travel = ((d_start.result_uv.x - d_mid.result_uv.x).abs()
+        + (d_mid.result_uv.x - d_end.result_uv.x).abs())
+        / du_span;
+    let v_travel = ((d_start.result_uv.y - d_mid.result_uv.y).abs()
+        + (d_mid.result_uv.y - d_end.result_uv.y).abs())
+        / dv_span;
+    let spine_is_u = u_travel >= v_travel;
+    let (s_start, s_mid, s_end) = if spine_is_u {
+        (d_start.result_uv.x, d_mid.result_uv.x, d_end.result_uv.x)
+    } else {
+        (d_start.result_uv.y, d_mid.result_uv.y, d_end.result_uv.y)
+    };
+    let (spine_lo, spine_hi) = (smos_min(s_start, s_end), smos_max(s_start, s_end));
+    let spine_len = spine_hi - spine_lo;
+    if !(spine_len > 0.0 && s_mid > spine_lo && s_mid < spine_hi) {
+        return Ok(());
+    }
+    let pad = 1.0e-6 * spine_len;
+    let mut keep: BTreeSet<FaceId> = BTreeSet::new();
+    for &(p, dom) in kept_of_s {
+        let (p_lo, p_hi) = if spine_is_u {
+            (dom.min().x, dom.max().x)
+        } else {
+            (dom.min().y, dom.max().y)
+        };
+        if p_hi >= spine_lo - pad && p_lo <= spine_hi + pad {
+            keep.insert(p);
+        }
+    }
+    if keep.is_empty() || keep.len() == kept_of_s.len() {
+        return Ok(());
+    }
+    // Retain any piece still edge-connected in `sheet` to a piece covering the blended edge.
+    let candidates: BTreeSet<FaceId> = kept_of_s.iter().map(|&(p, _)| p).collect();
+    let mut front: Vec<FaceId> = keep.iter().copied().collect();
+    while let Some(f) = front.pop() {
+        for e in face::p4::edges(sheet, f, None, false, None)? {
+            for nb in edge::faces(sheet, e, None)? {
+                if candidates.contains(&nb) && keep.insert(nb) {
+                    front.push(nb);
+                }
+            }
+        }
+    }
+    for &(p, _) in kept_of_s {
+        if !keep.contains(&p) {
+            with_kernel_callbacks(k, sheet, |k, b, env| delete(k, b, env, p))?;
+            piece_round.remove(&p);
+        }
+    }
+    Ok(())
+}
+
 /// #19696: the material class of sheet piece `p` (`in_material`'s `(in, on_boundary)`)
 /// from a probe at least `clearance` from every edge of the piece, when its first probe
 /// `inner` (classified on the target's boundary) lies within `clearance` of one; `None`
@@ -1735,6 +1842,8 @@ impl SessionObjects<'_> {
                     &mut faces,
                     &end_surface,
                     continued,
+                    // (#24779) several pieces only for the concave overflow trim's chamfers
+                    executive.took_concave_overflow_trim && !executive.roll_over_pass,
                     vertex_point,
                     edge_mid,
                     solver_tol,
@@ -2430,6 +2539,37 @@ impl FilletSession<'_> {
         let mut kept_rounds: BTreeSet<usize> = BTreeSet::new();
         // #18646: each kept piece of a round's face, with its round
         let mut piece_round: BTreeMap<FaceId, usize> = BTreeMap::new();
+        // #33398: for concave overflow trims, a cap or corner face of `sheet` adjacent to a
+        // round face with `continued_cliffs` inherits those continued walls so the cap is
+        // clipped flush to the same outer wall and its crease chains cleanly with the round's.
+        let mut adjacent_cliff_solvers: BTreeMap<FaceId, Vec<usize>> = BTreeMap::new();
+        if self.executive.took_concave_overflow_trim && !self.executive.roll_over_pass {
+            for s in crate::topology::brep::p1::faces(&sheet, None)? {
+                if round_of.contains_key(&s) {
+                    continue;
+                }
+                let mut adj = Vec::new();
+                for e in face::p4::edges(&sheet, s, None, false, None)? {
+                    for nb in edge::faces(&sheet, e, None)? {
+                        if nb == s {
+                            continue;
+                        }
+                        if let Some(&i) = round_of.get(&nb) {
+                            if solvers.get(i).is_some_and(|sol| {
+                                self.executive.continued_cliffs.contains_key(sol)
+                            }) && !adj.contains(&i)
+                            {
+                                adj.push(i);
+                            }
+                        }
+                    }
+                }
+                if !adj.is_empty() {
+                    adjacent_cliff_solvers.insert(s, adj);
+                }
+            }
+        }
+        let mut cap_cliff_walls: BTreeMap<FaceId, Vec<FaceId>> = BTreeMap::new();
 
         // each round's side of the body (the fork's ce748fa): a
         // convex blend's sheet lies in the material it takes off, a concave blend's (an open
@@ -2455,6 +2595,8 @@ impl FilletSession<'_> {
         // #17633: each such crease with the face it crosses
         let mut face_creases: Vec<(FaceId, Curve)> = Vec::new();
         let mut continued_walls: BTreeMap<FaceId, BTreeSet<EdgeId>> = BTreeMap::new();
+        let mut continued_wall_geoms: BTreeMap<FaceId, ContinuedWall> = BTreeMap::new();
+        let mut all_obstacle_walls: BTreeSet<FaceId> = BTreeSet::new();
         // WR-717: the body's edges those creases stand for
         let mut crease_edges: Vec<EdgeId> = Vec::new();
         for s in crate::topology::brep::p1::faces(&sheet, None)? {
@@ -2471,16 +2613,31 @@ impl FilletSession<'_> {
                 crate::query::face::p1::calculate_bounding_box(k, &sheet, s, false)?;
             sheet_box.expand_absolute(on_tol);
             let sheet_edges = face::p4::edges(&sheet, s, None, false, None)?;
-            let mut cliffs = BTreeMap::new();
-            if let Some(crossings) = round_of
-                .get(&s)
-                .and_then(|&i| solvers.get(i))
-                .and_then(|solver| self.executive.continued_cliffs.get(solver))
-            {
+            let mut cliffs: BTreeMap<FaceId, Option<ContinuedWall>> = BTreeMap::new();
+            let cliff_solvers: Vec<usize> = if let Some(&i) = round_of.get(&s) {
+                vec![i]
+            } else {
+                adjacent_cliff_solvers.get(&s).cloned().unwrap_or_default()
+            };
+            for i in cliff_solvers {
+                let Some(crossings) = solvers
+                    .get(i)
+                    .and_then(|solver| self.executive.continued_cliffs.get(solver))
+                else {
+                    continue;
+                };
                 for &(rim, wall) in crossings {
                     continued_walls.entry(wall).or_default().insert(rim);
                     if let std::collections::btree_map::Entry::Vacant(entry) = cliffs.entry(wall) {
-                        entry.insert(outward_plane(k, self.objects.target, wall)?);
+                        // Planar, cylindrical and conical continued walls use their exact analytic
+                        // outward distance (`ContinuedWall::of`, #31695); any other curved
+                        // wall (#24779, a concave blend's floor consumed up to a round
+                        // outline) falls back to `outward_face_side`.
+                        let geom = ContinuedWall::of(k, self.objects.target, wall)?;
+                        if let Some(geom) = geom {
+                            continued_wall_geoms.insert(wall, geom);
+                        }
+                        entry.insert(geom);
                     }
                 }
             }
@@ -2515,12 +2672,37 @@ impl FilletSession<'_> {
                     supports.insert(f);
                 }
             }
+            let s_adds = round_of
+                .get(&s)
+                .and_then(|&i| adds.get(i).copied())
+                .unwrap_or(any_adds && !any_takes);
+            let obstacle_walls = if s_adds {
+                BTreeSet::new()
+            } else {
+                curved_obstacle_walls_for_sheet_face(
+                    k,
+                    &sheet,
+                    s,
+                    &sheet_edges,
+                    self.objects.target,
+                    &supports,
+                    &rolled_on,
+                    blended_edges,
+                    tol,
+                    on_tol,
+                )?
+            };
+            all_obstacle_walls.extend(&obstacle_walls);
             for (&f, bx) in target_faces.iter().zip(&target_boxes) {
                 // WR-717: a face that holds a rail only to the looser `on_tol` (a rail that
                 // runs past it by less than that, beside the edge where the sheet crosses
                 // it) is still looked at for creases
                 let continues = cliffs.contains_key(&f);
-                if !continues && (bx.are_disjoint(&sheet_box, on_tol) || held.contains(&f)) {
+                let is_obstacle = obstacle_walls.contains(&f);
+                if !continues
+                    && !is_obstacle
+                    && (bx.are_disjoint(&sheet_box, on_tol) || held.contains(&f))
+                {
                     continue;
                 }
                 // fitted to a thousandth of the body's accuracy (#17673, `SECTION_FIT`), so
@@ -2545,20 +2727,59 @@ impl FilletSession<'_> {
                 };
                 let found = match certified {
                     Some(found) => found,
-                    None => creases(
-                        k,
-                        &mut sheet,
-                        s,
-                        self.objects.target,
-                        f,
-                        body_tol * SECTION_FIT,
-                    )?,
+                    None => match cliffs.get(&f).copied().flatten() {
+                        Some(ContinuedWall::Cone {
+                            origin,
+                            axis,
+                            radius,
+                            tan_angle,
+                            ..
+                        }) => {
+                            let (lo, hi) = (sheet_box.min, sheet_box.max);
+                            let corners = [
+                                Point3::new(lo.x, lo.y, lo.z),
+                                Point3::new(hi.x, lo.y, lo.z),
+                                Point3::new(lo.x, hi.y, lo.z),
+                                Point3::new(hi.x, hi.y, lo.z),
+                                Point3::new(lo.x, lo.y, hi.z),
+                                Point3::new(hi.x, lo.y, hi.z),
+                                Point3::new(lo.x, hi.y, hi.z),
+                                Point3::new(hi.x, hi.y, hi.z),
+                            ];
+                            let extended = continued_cone_covering(
+                                k,
+                                self.objects.target,
+                                f,
+                                origin,
+                                axis,
+                                radius,
+                                tan_angle,
+                                &corners,
+                                tol,
+                            )?;
+                            creases_with_surface(
+                                k,
+                                &mut sheet,
+                                s,
+                                &extended,
+                                body_tol * SECTION_FIT,
+                            )?
+                        }
+                        _ => creases(
+                            k,
+                            &mut sheet,
+                            s,
+                            self.objects.target,
+                            f,
+                            body_tol * SECTION_FIT,
+                        )?,
+                    },
                 };
                 // each crease where it lies inside both faces
                 let mut in_face = Vec::new();
                 let mut along = Vec::new();
                 let mut seam_events = Vec::new();
-                if continues {
+                if continues || is_obstacle {
                     in_face = found;
                 } else {
                     for c in &found {
@@ -2635,6 +2856,7 @@ impl FilletSession<'_> {
                     );
                 }
             }
+            let orig_domain = face::p2::uv_domain(&sheet, s)?;
             let mut new_faces = Vec::new();
             if !pieces.is_empty() {
                 split_sheet_edges_at_meets(k, &mut sheet, &meet_splits, tol)?;
@@ -2648,6 +2870,7 @@ impl FilletSession<'_> {
             // keep the pieces inside the target
             let mut all = vec![s];
             all.extend(new_faces);
+            let mut kept_of_s: Vec<(FaceId, crate::geom::extent2d::Extent2d)> = Vec::new();
             for p in all {
                 // a piece keeps the domain of the face it was split from: its own, from its
                 // trims
@@ -2704,14 +2927,54 @@ impl FilletSession<'_> {
                         "Fillet Error: a corner's face between blends that add and blends that take off material, past their faces or at an open setback, is not built",
                     );
                 }
-                let beyond_cliff = cliffs
-                    .values()
-                    .any(|&(at, outward)| (inner - at).dot(outward) > tol);
-                if beyond_cliff || if piece_adds { inside } else { !inside } {
+                let mut beyond_cliff = false;
+                for (&wall, geom) in &cliffs {
+                    beyond_cliff = match *geom {
+                        Some(geom) => geom.signed_outward_distance(inner) > tol,
+                        None => {
+                            outward_face_side(k, self.objects.target, wall, inner, tol)?
+                                == Some(crate::query::continuity::FaceSide::Front)
+                        }
+                    };
+                    if beyond_cliff {
+                        break;
+                    }
+                }
+                let mut inside_obstacle = false;
+                for &wall in &obstacle_walls {
+                    if outward_face_side(k, self.objects.target, wall, inner, tol)?
+                        == Some(crate::query::continuity::FaceSide::Back)
+                    {
+                        inside_obstacle = true;
+                        break;
+                    }
+                }
+                if beyond_cliff || inside_obstacle || if piece_adds { inside } else { !inside } {
                     with_kernel_callbacks(k, &mut sheet, |k, b, env| delete(k, b, env, p))?;
                 } else if let Some(&i) = round_of.get(&s) {
                     kept_rounds.insert(i);
                     piece_round.insert(p, i);
+                    kept_of_s.push((p, domain));
+                } else if !cliffs.is_empty() {
+                    cap_cliff_walls.insert(p, cliffs.keys().copied().collect());
+                }
+            }
+            if kept_of_s.len() > 1 {
+                if let Some(&i) = round_of.get(&s) {
+                    if let (Some(&blended_edge), Some(blended_curve)) =
+                        (blended_edges.get(i), blended_curves.get(i))
+                    {
+                        prune_detached_extension_pieces(
+                            k,
+                            &mut sheet,
+                            &orig_domain,
+                            &kept_of_s,
+                            blended_edge,
+                            blended_curve,
+                            self.objects.target,
+                            &mut piece_round,
+                        )?;
+                    }
                 }
             }
         }
@@ -2774,7 +3037,11 @@ impl FilletSession<'_> {
         for &e in &lamina_edges {
             let mut on = Vec::new();
             for &f in &target_faces {
-                if edge_on_surface(k, &sheet, e, self.objects.target, f, on_tol)? {
+                let on_wall = match continued_wall_geoms.get(&f) {
+                    Some(wall) => edge_on_continued_wall(k, &sheet, e, wall, on_tol)?,
+                    None => edge_on_surface(k, &sheet, e, self.objects.target, f, on_tol)?,
+                };
+                if on_wall {
                     on.push(f);
                 }
             }
@@ -2792,6 +3059,7 @@ impl FilletSession<'_> {
         }
         let mut extensions: Vec<Extension> = Vec::new();
         let mut along: Vec<Curve> = Vec::new();
+        let mut void_loops: Vec<Curve> = Vec::new();
         for &f in &target_faces {
             let mut rails = Vec::new();
             let mut cliff_rails = Vec::new();
@@ -2812,13 +3080,16 @@ impl FilletSession<'_> {
                     // A shared target face can carry an ordinary rail from a
                     // different span. Only this span's crease extends into void.
                     let fills_void = rim.is_some()
-                        && edge::faces(&sheet, e, None)?
-                            .iter()
-                            .filter_map(|face| piece_round.get(face))
-                            .filter_map(|&i| solvers.get(i))
-                            .filter_map(|solver| self.executive.continued_cliffs.get(solver))
-                            .flatten()
-                            .any(|&(_, wall)| wall == f);
+                        && edge::faces(&sheet, e, None)?.iter().any(|face| {
+                            piece_round
+                                .get(face)
+                                .and_then(|&i| solvers.get(i))
+                                .and_then(|solver| self.executive.continued_cliffs.get(solver))
+                                .is_some_and(|cs| cs.iter().any(|&(_, wall)| wall == f))
+                                || cap_cliff_walls
+                                    .get(face)
+                                    .is_some_and(|walls| walls.contains(&f))
+                        });
                     if fills_void {
                         cliff_rails.push(rail);
                     } else {
@@ -2830,7 +3101,16 @@ impl FilletSession<'_> {
                 if rails.is_empty() {
                     continue;
                 }
-                match extend(k, self.objects.target, f, rails, blended_edges, tol, rim)? {
+                match extend(
+                    k,
+                    self.objects.target,
+                    f,
+                    rails,
+                    blended_edges,
+                    tol,
+                    rim,
+                    rim.is_some() || all_obstacle_walls.contains(&f),
+                )? {
                     ExtendOutcome::Refused(why) => {
                         // the fork's NoteFitOnFace(f) (49f393d, WR-696)
                         let face = FilletObject::Topology(FilletBody::Target, EntityRef::Face(f));
@@ -2846,6 +3126,11 @@ impl FilletSession<'_> {
                         for ext in &made {
                             for &e in &ext.along {
                                 along.push(edge_curve(k, self.objects.target, e)?);
+                            }
+                            if rim.is_some() {
+                                for piece in &ext.lp {
+                                    void_loops.push(piece.curve.copy(k)?);
+                                }
                             }
                         }
                         extensions.extend(made);
@@ -2938,7 +3223,9 @@ impl FilletSession<'_> {
         // imprint, on its face or on the face beyond, and only one of its pieces keeps its
         // edge; which one follows the edge's direction. Every piece of a face's edges along
         // one of its imprint curves is that imprint, so the trim does not depend on which
-        // way the body's edges run.
+        // way the body's edges run. Require both endpoints and the midpoint to stay within
+        // `tol` and span along `c`, so a short transverse edge or near-tangent corner leg
+        // meeting `c` at one end is not misclassified as an imprint edge.
         for (faces, curves) in &imprints {
             for &g in faces {
                 for e in face::p4::edges(self.objects.target, g, None, false, None)? {
@@ -2948,15 +3235,41 @@ impl FilletSession<'_> {
                     let target = &*self.objects.target;
                     let curve = edge::curve(target, e)?
                         .ok_or_else(|| input_missing(OverflowInput::EdgeCurve))?;
-                    let mid = curve.evaluate_point(k, edge::interval(target, e)?.evaluate(0.5))?;
+                    let ivl = edge::interval(target, e)?;
+                    let start = curve.evaluate_point(k, ivl.min())?;
+                    let mid = curve.evaluate_point(k, ivl.evaluate(0.5))?;
+                    let end = curve.evaluate_point(k, ivl.max())?;
+                    let chord = start.distance(end);
                     for c in curves {
-                        if matches!(
-                            drop_on(k, c, &c.natural_interval(), mid)?,
-                            Some((_, dist)) if dist <= tol
-                        ) {
-                            imprinted.insert(e);
-                            break;
+                        let c_ivl = c.natural_interval();
+                        let Some((t_start, d_start)) = drop_on(k, c, &c_ivl, start)? else {
+                            continue;
+                        };
+                        if d_start > tol {
+                            continue;
                         }
+                        let Some((_, d_mid)) = drop_on(k, c, &c_ivl, mid)? else {
+                            continue;
+                        };
+                        if d_mid > tol {
+                            continue;
+                        }
+                        let Some((t_end, d_end)) = drop_on(k, c, &c_ivl, end)? else {
+                            continue;
+                        };
+                        if d_end > tol {
+                            continue;
+                        }
+                        if chord > 0.0 {
+                            let proj_chord = c
+                                .evaluate_point(k, t_start)?
+                                .distance(c.evaluate_point(k, t_end)?);
+                            if proj_chord < 0.5 * chord {
+                                continue;
+                            }
+                        }
+                        imprinted.insert(e);
+                        break;
                     }
                 }
             }
@@ -3072,6 +3385,8 @@ impl FilletSession<'_> {
         let mut gone: BTreeSet<FaceId> = BTreeSet::new();
         let mut gone_order: Vec<FaceId> = Vec::new();
         let mut front: Vec<FaceId> = Vec::new();
+        // the faces the blend cuts: they hold a blended edge or the sheet's boundary
+        let mut cut: BTreeSet<FaceId> = BTreeSet::new();
         for &e in &target_edges {
             let curve =
                 edge::curve(target, e)?.ok_or_else(|| input_missing(OverflowInput::EdgeCurve))?;
@@ -3085,10 +3400,15 @@ impl FilletSession<'_> {
                     }
                 }
             }
-            if !on_blended || imprinted.contains(&e) {
+            if imprinted.contains(&e) {
+                cut.extend(edge::faces(target, e, None)?);
+                continue;
+            }
+            if !on_blended {
                 continue;
             }
             for g in edge::faces(target, e, None)? {
+                cut.insert(g);
                 if gone.insert(g) {
                     gone_order.push(g);
                     front.push(g);
@@ -3112,8 +3432,10 @@ impl FilletSession<'_> {
         // its sheet and the blended edges, so a face reached past the box of the two is a face
         // the creases and rails leave open, not one they enclose: a part of the body standing
         // on the band that the trim would take off whole with it (a bar joined on a tube's
-        // rim when a chamfer as wide as the wall leaves no rim face under it)
-        if takes_off_past_the_sheet(k, target, &sheet, &blended_curves, &gone_order, on_tol)? {
+        // rim when a chamfer as wide as the wall leaves no rim face under it). The faces the
+        // blend cuts are its own to take, whole where it rolls past them (#32370).
+        let bounds = blended_curves.iter().chain(&void_loops);
+        if takes_off_past_the_sheet(k, target, &sheet, bounds, &gone_order, &cut, on_tol)? {
             return refuse(
                 note,
                 FilletErrorType::BadMerge,
@@ -3355,6 +3677,149 @@ impl FilletSession<'_> {
             )
         })
     }
+}
+
+/// Curved faces of `target` that bound a convex planar chamfer sheet face `s` as solid
+/// obstacles: where a lamina edge of `s` lies on a rolled support face `f_sup`, runs off `f_sup`
+/// into the material across a concave edge `rim` into a curved face `wall`, and enters `wall`'s
+/// inward (solid) side (`v_out · n_wall < -1e-6`). Continuing `wall`'s surface into the body
+/// trims the chamfer at its exact crease with `wall` and extends `wall` onto that crease,
+/// instead of tunnelling past `rim` into `wall`.
+#[allow(clippy::too_many_arguments)]
+fn curved_obstacle_walls_for_sheet_face(
+    k: &Kernel,
+    sheet: &Brep,
+    s: FaceId,
+    sheet_edges: &[EdgeId],
+    target: &mut Brep,
+    supports: &BTreeSet<FaceId>,
+    rolled_on: &BTreeSet<FaceId>,
+    blended_edges: &[EdgeId],
+    tol: f64,
+    on_tol: f64,
+) -> Result<BTreeSet<FaceId>> {
+    let mut walls = BTreeSet::new();
+    let Some(s_surf) = face::p2::surface(sheet, s)? else {
+        return Ok(walls);
+    };
+    if plane_of(k, s_surf)?.is_none() {
+        return Ok(walls);
+    }
+    let rolled_supports: Vec<FaceId> = supports.intersection(rolled_on).copied().collect();
+    if rolled_supports.is_empty() {
+        return Ok(walls);
+    }
+    for &e in sheet_edges {
+        if !edge::is_lamina(sheet, e)? {
+            continue;
+        }
+        let curve = edge_curve(k, sheet, e)?;
+        let all = curve.natural_interval();
+        for &f_sup in &rolled_supports {
+            if !edge_on_surface(k, sheet, e, target, f_sup, on_tol)? {
+                continue;
+            }
+            let classes =
+                face::p2::classify_free_curve_on_face(k, target, f_sup, &curve, all, tol, true)?;
+            let on_mid = classes
+                .iter()
+                .find(|c| c.mid == PointClassType::Face && c.interval.length() > tol)
+                .map(|c| curve.evaluate_point(k, c.interval.evaluate(0.5)))
+                .transpose()?;
+            let Some(on_mid) = on_mid else {
+                continue;
+            };
+            for class in classes {
+                if class.mid != PointClassType::Unknown {
+                    continue;
+                }
+                let run = class.interval;
+                let a = curve.evaluate_point(k, run.min())?;
+                let bb = curve.evaluate_point(k, run.max())?;
+                if a.distance(bb) <= tol {
+                    continue;
+                }
+                let mid = curve.evaluate_point(k, run.evaluate(0.5))?;
+                if !in_material(k, target, mid)?.0 {
+                    continue;
+                }
+                for (p_cross, (pc, cross)) in [(a, class.start), (bb, class.end)] {
+                    let (PointClassType::Edge, Some(rim)) = (pc, cross) else {
+                        continue;
+                    };
+                    if blended_edges.contains(&rim) || !is_concave_edge(k, target, rim)? {
+                        continue;
+                    }
+                    let faces = edge::faces(target, rim, None)?;
+                    let wall = match faces.as_slice() {
+                        [fa, fb] if *fa == f_sup => *fb,
+                        [fa, fb] if *fb == f_sup => *fa,
+                        _ => continue,
+                    };
+                    if supports.contains(&wall) {
+                        continue;
+                    }
+                    let Some(wall_surf) = face::p2::surface(target, wall)? else {
+                        continue;
+                    };
+                    if plane_of(k, wall_surf)?.is_some() {
+                        continue;
+                    }
+                    let Ok(v_out) = (mid - p_cross).unitize() else {
+                        continue;
+                    };
+                    let Some(n_wall) = crate::blend::carried_face::face_normal_at(
+                        k, target, wall, p_cross, on_tol,
+                    )?
+                    else {
+                        continue;
+                    };
+                    // Require the rail to cross from the wall's outward side (where the kept
+                    // on-face stretch lies) into the wall's inward/solid side. This excludes
+                    // concave bores whose outward normals face inward toward the axis.
+                    if v_out.dot(n_wall) < -1e-6
+                        && outward_face_side(k, target, wall, on_mid, tol)?
+                            == Some(crate::query::continuity::FaceSide::Front)
+                    {
+                        walls.insert(wall);
+                    }
+                }
+            }
+        }
+    }
+    Ok(walls)
+}
+
+/// Side of `point` relative to `wall`'s outward faceuse (`Front` = air/outward, `Back` =
+/// solid/inward), delegating the surface drop and normal query to
+/// [`crate::query::continuity::point_side`] and accounting for faces whose outer faceuse is
+/// opposite to their upward faceuse.
+fn outward_face_side(
+    k: &Kernel,
+    b: &Brep,
+    wall: FaceId,
+    point: Point3,
+    tol: f64,
+) -> Result<Option<crate::query::continuity::FaceSide>> {
+    use crate::query::continuity::FaceSide;
+
+    let Some(outer) = face::p2::outer_faceuse(b, wall)? else {
+        return Ok(None);
+    };
+    let Some(upward) = face::p2::upward_faceuse(b, wall)? else {
+        return Ok(None);
+    };
+    let side = crate::query::continuity::point_side(k, b, wall, point, tol)?;
+    let flipped = b.faceuse(outer)?.orientation != b.faceuse(upward)?.orientation;
+    Ok(if flipped {
+        side.map(|s| match s {
+            FaceSide::Front => FaceSide::Back,
+            FaceSide::Back => FaceSide::Front,
+            FaceSide::On => FaceSide::On,
+        })
+    } else {
+        side
+    })
 }
 
 /// Nearest blended edge to an unstitched lamina edge after a failed crease-trim stitch,

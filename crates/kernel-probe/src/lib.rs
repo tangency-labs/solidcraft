@@ -116,6 +116,11 @@ fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 
+fn distance(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let d = sub(a, b);
+    (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
+}
+
 fn unit(v: [f64; 3]) -> Option<[f64; 3]> {
     let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
     (len > 0.0 && len.is_finite()).then(|| [v[0] / len, v[1] / len, v[2] / len])
@@ -137,6 +142,29 @@ impl ProbeBox {
         let (b, c) = ((a + 1) % 3, (a + 2) % 3);
         let origin = self.corner(face_corners(f)[0]);
         if s == 1 { (origin, axis(b, 1.0), axis(c, 1.0)) } else { (origin, axis(c, 1.0), axis(b, 1.0)) }
+    }
+
+    /// The point of face `f` (a rectangle) nearest `p`: `p` held to the face's plane and within
+    /// its sides.
+    fn face_nearest(&self, f: usize, p: [f64; 3]) -> [f64; 3] {
+        let (a, s) = axis_side(f);
+        let mut q = self.clamped(p);
+        if let Some(slot) = q.get_mut(a) {
+            *slot = if s == 1 { self.max[a] } else { self.min[a] };
+        }
+        q
+    }
+
+    /// The point of edge `e` (a segment along one axis) nearest `p`: `p` held to the segment.
+    fn edge_nearest(&self, e: usize, p: [f64; 3]) -> Option<[f64; 3]> {
+        let [from, to] = *edges().get(e)?;
+        let (start, end) = (self.corner(from), self.corner(to));
+        Some(std::array::from_fn(|k| if start[k] == end[k] { start[k] } else { p[k].clamp(start[k], end[k]) }))
+    }
+
+    /// `p` held within the box.
+    fn clamped(&self, p: [f64; 3]) -> [f64; 3] {
+        std::array::from_fn(|k| p[k].clamp(self.min[k], self.max[k]))
     }
 }
 
@@ -229,6 +257,12 @@ impl HeldBody for ProbeBox {
         let (a, s) = axis_side(f);
         let (origin, _, _) = self.plane(f);
         Some(Ok(HeldSurface::Plane { point: origin, normal: axis(a, if s == 1 { 1.0 } else { -1.0 }) }))
+    }
+
+    fn face_surface_points(&self, face: u64, points: &[[f64; 3]]) -> Option<Result<Vec<Option<[f64; 3]>>, BackendError>> {
+        // A face's plane over its parameter box is the face itself: a rectangle.
+        let Some(f) = index_of(face, 6, face_id) else { return Some(Err(BackendError::Invalid(format!("no face {face}")))) };
+        Some(Ok(points.iter().map(|&p| p.iter().all(|v| v.is_finite()).then(|| self.face_nearest(f, p))).collect()))
     }
 
     fn vertex_point(&self, vertex: u64) -> Option<Result<[f64; 3], BackendError>> {
@@ -343,6 +377,41 @@ impl HeldBody for ProbeBox {
         }
         hits.sort_by(|a, b| a.distance.total_cmp(&b.distance));
         Some(Ok(hits))
+    }
+
+    fn point_on_face(&self, face: u64, point: [f64; 3], tolerance: f64) -> Option<Result<Option<[f64; 3]>, BackendError>> {
+        let Some(f) = index_of(face, 6, face_id) else { return Some(Err(BackendError::Invalid(format!("no face {face}")))) };
+        if !(point.iter().all(|v| v.is_finite()) && tolerance.is_finite() && tolerance >= 0.0) {
+            return Some(Err(BackendError::Invalid("a point or tolerance that is not finite".into())));
+        }
+        // On the face itself: its foot on the plane within the face's sides (as solidcore's trim
+        // test decides), then within `tolerance` of the plane.
+        let (a, _) = axis_side(f);
+        let within = (0..3).filter(|&k| k != a).all(|k| point[k] >= self.min[k] - TOLERANCE && point[k] <= self.max[k] + TOLERANCE);
+        if !within {
+            return Some(Ok(None));
+        }
+        let near = self.face_nearest(f, point);
+        Some(Ok((distance(near, point) <= tolerance).then_some(near)))
+    }
+
+    fn closest_to_point(&self, point: [f64; 3], faces: &[u64], edges: &[u64]) -> Option<Result<Option<([f64; 3], f64)>, BackendError>> {
+        if !point.iter().all(|v| v.is_finite()) {
+            return Some(Err(BackendError::Invalid("a point that is not finite".into())));
+        }
+        let mut nearest: Vec<[f64; 3]> = Vec::with_capacity(faces.len() + edges.len());
+        for &id in faces {
+            let Some(f) = index_of(id, 6, face_id) else { return Some(Err(BackendError::Invalid(format!("no face {id}")))) };
+            nearest.push(self.face_nearest(f, point));
+        }
+        for &id in edges {
+            let Some(q) = index_of(id, 12, edge_id).and_then(|e| self.edge_nearest(e, point)) else {
+                return Some(Err(BackendError::Invalid(format!("no edge {id}"))));
+            };
+            nearest.push(q);
+        }
+        let closest = nearest.into_iter().map(|q| (q, distance(q, point))).min_by(|a, b| a.1.total_cmp(&b.1));
+        Some(Ok(closest))
     }
 
     fn classify(&self, point: [f64; 3]) -> Option<Result<ClassifiedPoint, BackendError>> {

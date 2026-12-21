@@ -54,162 +54,7 @@ pub fn fillet_variable(body: &Body, edge_at: Vec3, start: Vec3, r0: f64, r1: f64
     fillet_variable_points(body, edge_at, start, &[(0.0, r0), (1.0, r1)], false)
 }
 
-/// A fillet radius along an edge: a clamped B-spline of the position along it (0 at one end, 1
-/// at the other), given by its degree, knots and control radii. The radius is a smooth curve
-/// shaped by its control radii, each pulling it toward itself near its Greville position.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct RadiusSpline {
-    pub degree: usize,
-    pub knots: Vec<f64>,
-    pub radii: Vec<f64>,
-}
-
-impl RadiusSpline {
-    /// Through (position, radius) points sorted by position from 0 to 1: straight between them,
-    /// or `smooth` (cubic pieces with Catmull-Rom slopes, C¹ through every point).
-    pub fn through(pts: &[(f64, f64)], smooth: bool) -> RadiusSpline {
-        if !smooth || pts.len() < 3 {
-            let mut knots = vec![0.0];
-            knots.extend(pts.iter().map(|p| p.0));
-            knots.push(1.0);
-            return RadiusSpline { degree: 1, knots, radii: pts.iter().map(|p| p.1).collect() };
-        }
-        let n = pts.len();
-        let at = |i: usize| pts.get(i).copied().unwrap_or((0.0, 0.0));
-        let slope = |i: usize| {
-            let (a, b) = (at(i.saturating_sub(1)), at((i + 1).min(n - 1)));
-            if b.0 > a.0 { (b.1 - a.1) / (b.0 - a.0) } else { 0.0 }
-        };
-        let mut knots = vec![0.0; 4];
-        let mut radii = vec![at(0).1];
-        for i in 0..n - 1 {
-            let ((t0, r0), (t1, r1)) = (at(i), at(i + 1));
-            let h = t1 - t0;
-            radii.extend([r0 + slope(i) * h / 3.0, r1 - slope(i + 1) * h / 3.0, r1]);
-            knots.extend(if i + 2 == n { vec![1.0; 4] } else { vec![t1; 3] });
-        }
-        RadiusSpline { degree: 3, knots, radii }
-    }
-
-    /// [`RadiusSpline::through`] (position, radius) points in any order, checked: 2 to 100 of
-    /// them, positions from 0 to 1 with both ends given (points at one position are one).
-    pub fn of_points(points: &[(f64, f64)], smooth: bool) -> Result<RadiusSpline> {
-        if points.len() < 2 || points.len() > 100 {
-            return Err(KernelError::Invalid("a variable radius needs 2…100 points".into()));
-        }
-        if points.iter().any(|(t, _)| !(t.is_finite() && (0.0..=1.0).contains(t))) {
-            return Err(KernelError::Invalid("radius positions run from 0 to 1 along the edge".into()));
-        }
-        let mut pts = points.to_vec();
-        pts.sort_by(|a, b| a.0.total_cmp(&b.0));
-        pts.dedup_by(|a, b| (a.0 - b.0).abs() < 1e-9);
-        if pts.first().map(|p| p.0) != Some(0.0) || pts.last().map(|p| p.0) != Some(1.0) || pts.len() < 2 {
-            return Err(KernelError::Invalid("give the radius at both ends of the edge".into()));
-        }
-        Ok(RadiusSpline::through(&pts, smooth))
-    }
-
-    /// Greville abscissae: where each control radius sits along the edge.
-    pub fn greville(&self) -> Vec<f64> {
-        (0..self.radii.len()).map(|j| self.knots.iter().skip(j + 1).take(self.degree).sum::<f64>() / self.degree as f64).collect()
-    }
-
-    /// The radius at position `t`.
-    pub fn eval(&self, t: f64) -> f64 {
-        use solidcraft_geom::bspline::{Side, local_basis};
-        let t = t.clamp(0.0, 1.0);
-        // At the end of the domain the closing span's left limit holds.
-        let side = if t >= 1.0 { Side::Left } else { Side::Right };
-        self.radii.iter().enumerate().filter_map(|(j, r)| Some(local_basis(self.knots.get(j..=j + self.degree + 1)?, t, side, 0).first()? * r)).sum()
-    }
-
-    /// The same radius with its positions taken from the other end.
-    pub fn reversed(&self) -> RadiusSpline {
-        RadiusSpline {
-            degree: self.degree,
-            knots: self.knots.iter().rev().map(|k| 1.0 - k).collect(),
-            radii: self.radii.iter().rev().copied().collect(),
-        }
-    }
-
-    /// The same radius with one more control radius: the knot `u` inserted (Boehm), which leaves
-    /// the curve as it was. None for `u` at or beyond an end, on an existing knot, or a spline
-    /// already at 100 control radii.
-    pub fn insert(&self, u: f64) -> Option<RadiusSpline> {
-        let (n, p) = (self.radii.len(), self.degree);
-        if !(u > 1e-6 && u < 1.0 - 1e-6) || n >= 100 || self.knots.iter().any(|k| (k - u).abs() < 1e-6) {
-            return None;
-        }
-        // The span holding u: knots[k] <= u < knots[k + 1], p <= k < n.
-        let k = (p..n).rev().find(|i| self.knots.get(*i).is_some_and(|x| *x <= u))?;
-        let mut radii = Vec::with_capacity(n + 1);
-        radii.extend_from_slice(self.radii.get(..=k - p)?);
-        for i in k - p + 1..=k {
-            let (lo, hi) = (*self.knots.get(i)?, *self.knots.get(i + p)?);
-            let a = (u - lo) / (hi - lo);
-            radii.push((1.0 - a) * self.radii.get(i - 1)? + a * self.radii.get(i)?);
-        }
-        radii.extend_from_slice(self.radii.get(k..)?);
-        let mut knots = self.knots.clone();
-        knots.insert(k + 1, u);
-        Some(RadiusSpline { degree: self.degree, knots, radii })
-    }
-
-    /// The same spline without control radius `j` and the inner knot nearest its position: the
-    /// curve changes around it, the ends stay. None for an end radius or a spline with no inner
-    /// knot to remove.
-    pub fn remove(&self, j: usize) -> Option<RadiusSpline> {
-        let (n, p) = (self.radii.len(), self.degree);
-        if j == 0 || j + 1 >= n || n <= p + 1 {
-            return None;
-        }
-        let at = *self.greville().get(j)?;
-        let inner = p + 1..n;
-        let drop = inner.min_by(|a, b| (self.knots[*a] - at).abs().total_cmp(&(self.knots[*b] - at).abs()))?;
-        let mut knots = self.knots.clone();
-        knots.remove(drop);
-        let mut radii = self.radii.clone();
-        radii.remove(j);
-        Some(RadiusSpline { degree: self.degree, knots, radii })
-    }
-
-    /// Refused unless it is a clamped B-spline from 0 to 1 of degree 1 to 3 with 2 to 100 control
-    /// radii, positive along the edge and zero at most at one end.
-    pub(crate) fn check(&self) -> Result<()> {
-        let (n, deg) = (self.radii.len(), self.degree);
-        if !(1..=3).contains(&deg) || !(2..=100).contains(&n) || n <= deg || self.knots.len() != n + deg + 1 {
-            return Err(KernelError::Invalid("a radius spline has degree 1…3, 2…100 control radii and as many knots as both and one more".into()));
-        }
-        let clamped = self.knots.iter().take(deg + 1).all(|k| *k == 0.0) && self.knots.iter().skip(n).all(|k| *k == 1.0);
-        if !clamped || !self.knots.iter().all(|k| k.is_finite()) || self.knots.windows(2).any(|w| w[1] < w[0]) {
-            return Err(KernelError::Invalid("radius spline knots rise from 0 to 1, repeated degree + 1 times at each end".into()));
-        }
-        if self.radii.iter().any(|r| !(r.is_finite() && (*r == 0.0 || *r > 1e-6) && *r < 1e6)) {
-            return Err(KernelError::Invalid("fillet radii must be positive (zero only at an end)".into()));
-        }
-        let zeros: Vec<usize> = (0..n).filter(|i| self.radii.get(*i) == Some(&0.0)).collect();
-        if !matches!(zeros[..], [] | [0]) && zeros[..] != [n - 1] {
-            return Err(KernelError::Invalid("the radius may be zero at one end of the edge only".into()));
-        }
-        // Positive inside the edge (a zero end is given exactly, as a control radius).
-        if (1..200).any(|k| self.eval(k as f64 / 200.0) <= 1e-6) {
-            return Err(KernelError::Invalid("the radius must stay positive along the edge".into()));
-        }
-        Ok(())
-    }
-}
-
-impl From<&RadiusSpline> for solidcraft_kernel_api::RadiusLaw {
-    fn from(s: &RadiusSpline) -> Self {
-        solidcraft_kernel_api::RadiusLaw { degree: s.degree, knots: s.knots.clone(), radii: s.radii.clone() }
-    }
-}
-
-impl From<solidcraft_kernel_api::RadiusLaw> for RadiusSpline {
-    fn from(l: solidcraft_kernel_api::RadiusLaw) -> Self {
-        RadiusSpline { degree: l.degree, knots: l.knots, radii: l.radii }
-    }
-}
+pub use solidcraft_kernel_api::op_values::RadiusSpline;
 
 /// Fillet one straight edge with a radius that varies along it: (position, radius) points with
 /// positions 0 (the end nearest `start`) to 1 (the other end) and any between, the radius
@@ -243,7 +88,8 @@ pub fn fillet_variable_spline_chain(body: &Body, edges: &[Vec3], start: Vec3, sp
     let made = crate::blend_smlib::fillet_variable_chain(body, edges, start, spline)?;
     // SMLib can build a law that varies along a chain through a curved edge with its round's
     // edges off its surfaces; refused here, so a caller can round the picked edge alone instead
-    if let Some(failure) = crate::validation::failing_check(&made)? {
+    // GATE: kept only on a check that ran; one SMLib's check does not run on is refused (gate)
+    if let Some(failure) = crate::validation::failing_check(&made)?.gate()? {
         return Err(KernelError::Failed(format!("SMLib's check refuses the round along the chain: {failure}")));
     }
     Ok(made)
@@ -426,12 +272,7 @@ const TAPER_SHARE: f64 = 0.9;
 /// Spans of the cubic radius spline a taper builds.
 const TAPER_SPANS: usize = 8;
 
-/// The radius a taper gives one edge: its positions from `start`.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct Taper {
-    pub start: Vec3,
-    pub spline: RadiusSpline,
-}
+pub use solidcraft_kernel_api::op_values::Taper;
 
 /// The radius spline that tapers `radius` on the straight edge at `edge_at` to the room along
 /// it: `radius` where that fits, following the room down where it doesn't, to zero at an end

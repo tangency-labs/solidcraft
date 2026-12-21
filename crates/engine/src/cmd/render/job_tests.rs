@@ -558,6 +558,26 @@ fn additional_executor_routes_by_capability_and_survives_document_adoption() {
 }
 
 #[test]
+fn missing_image_host_reports_availability_and_supported_cli_entry_points() {
+    let mut s = Session::default();
+    // The report's script, up to its refused third command.
+    s.execute("solid.box", &json!({"length":100,"width":60,"height":40,"body_name":"Block"})).unwrap();
+    s.execute("render.settings.set", &json!({"name":"cpu_check","set":{"width":320,"height":200,"job":{"method":"cpu_raytrace"}}})).unwrap();
+    for (command, params) in
+        [("render.preflight", json!({"setup":"cpu_check"})), ("render.preflight", json!({})), ("render.start", json!({"setup":"cpu_check"}))]
+    {
+        let error = s.execute(command, &params).unwrap_err();
+        assert!(matches!(&error, crate::EngineError::Disabled(id, _) if id == command), "{error}");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "`{command}` is not available right now: no image host is installed; this command requires an image host, which solidcraft-cli run and exec do not install; use a headless MCP session or solidcraft-cli render"
+            )
+        );
+    }
+}
+
+#[test]
 fn missing_image_host_is_rejected_before_stale_scene_capture() {
     let mut s = Session::default();
     for (command, params) in [
@@ -1537,7 +1557,8 @@ fn registered_product_camera_fit_changes_only_view_and_keeps_orientation() {
     let doc = s.doc.to_json();
     let undo = s.undo.len();
     let inspected = s.execute("render.camera.get", &json!({})).unwrap();
-    assert_eq!(inspected["camera"], json!(camera));
+    // Test change: a reply's camera always says its frame, null for none (#6455).
+    assert_eq!(inspected["camera"], json!(camera.captured()));
     assert_eq!(inspected["document_changed"], false);
     assert!(s.execute("render.camera.get", &json!({"fit":true})).is_err());
     let fitted = s.execute("render.camera.fit", &json!({})).unwrap();
@@ -1575,7 +1596,8 @@ fn explicit_render_camera_preserves_orientation_and_refuses_invalid_state_atomic
         let camera = solidcraft_viewport::Camera { roll: 0.41, yaw: -0.3, pitch: 0.5, up, ..Default::default() };
         let reply = s.execute("render.camera.set", &json!({"camera":camera})).unwrap();
         assert_eq!(s.camera, Some(camera));
-        assert_eq!(reply["camera"], json!(camera));
+        // Test change: a reply's camera always says its frame, null for none (#6455).
+        assert_eq!(reply["camera"], json!(camera.captured()));
         assert_eq!(reply["document_changed"], false);
         for (key, value) in [
             ("roll", json!(null)),
@@ -4201,7 +4223,8 @@ fn render_start_without_settings_camera_keeps_render_camera_after_viewport_consu
 
     let inspected = s.execute("render.camera.get", &json!({})).unwrap();
     assert_eq!(inspected["explicit_view"], json!(true));
-    assert_eq!(inspected["camera"], json!(custom));
+    // Test change: a reply's camera always says its frame, null for none (#6455).
+    assert_eq!(inspected["camera"], json!(custom.captured()));
 
     let no_settings = s.execute("render.preflight", &json!({})).unwrap();
     assert_eq!(no_settings["request"]["camera"], json!(custom));
