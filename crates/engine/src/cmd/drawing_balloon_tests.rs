@@ -1438,9 +1438,9 @@ fn auto_balloons_run_again_add_none() {
 }
 
 /// A bar 100 mm long behind a post that hides the middle of both its long front edges: its balloon
-/// goes on the longest edge whose middle the view shows, an upright 6 mm end at x 0 or 100, z 3.
+/// lands on an exposed stretch of the long edge, outside the post spanning x = 45 to 55.
 #[test]
-fn an_auto_balloon_skips_an_edge_whose_middle_is_hidden() {
+fn an_auto_balloon_uses_the_exposed_end_when_the_middle_is_hidden() {
     let made: &[(&str, [f64; 3], [f64; 3], &[[f64; 3]])] =
         &[("Bar", [100.0, 6.0, 6.0], [0.0, 30.0, 0.0], &[]), ("Post", [10.0, 6.0, 40.0], [45.0, 0.0, 0.0], &[])];
     let (mut s, view, placed) = parts(made);
@@ -1450,7 +1450,9 @@ fn an_auto_balloon_skips_an_edge_whose_middle_is_hidden() {
     let bar = added.iter().find(|a| saved_balloon(&s, a).occurrence() == placed[0].as_slice());
     let bar = bar.unwrap_or_else(|| panic!("{reply}")).clone();
     let [x, _, z] = tip(&mut s, &bar);
-    assert!((x.abs() < 1e-9 || (x - 100.0).abs() < 1e-9) && (z - 3.0).abs() < 1e-9, "{x} {z}");
+    assert!((0.0 < x && x < 45.0 || 55.0 < x && x < 100.0) && (z.abs() < 1e-9 || (z - 6.0).abs() < 1e-9), "{x} {z}");
+    let record = saved_balloon(&s, &bar);
+    assert!(record.tip.is_none() && record.along.is_some_and(|f| (f - 0.5).abs() > 0.05));
 }
 
 /// What auto balloons can't number by is refused, and nothing changes: no list, two lists and none
@@ -1506,7 +1508,6 @@ fn an_auto_balloon_goes_on_the_copy_that_shows_most() {
     assert!((x - 50.0).abs() < 1e-9 && (y + 10.0).abs() < 1e-9, "{x} {y}");
 }
 
-
 /// Auto-balloons on an exploded view number its moved parts where the view draws them: a plate and
 /// a bolt 6 x 6 x 30 mm standing on it, as [`plate_and_four_bolts`] makes them but placed once, with
 /// the bolt moved 50 mm up. The view draws the bolt's front uprights 50 mm above where the design
@@ -1529,4 +1530,37 @@ fn auto_balloons_on_an_exploded_view_number_its_moved_parts() {
     assert!(on_bolt.is_some(), "the moved bolt is numbered: {reply}");
     let [_, y, z] = tip(&mut s, &on_bolt.unwrap_or_default());
     assert!((y - 27.0).abs() < 1e-6 && (z - 75.0).abs() < 1e-6, "{y} {z}");
+}
+
+#[test]
+fn auto_balloon_saved_sheet_keeps_the_same_tips_and_export() {
+    let (mut s, view, ..) = plate_and_four_bolts();
+    list(&mut s, json!({}));
+    let drawing = s.drawing("test").unwrap().id;
+    let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    let made = auto(&mut s, view);
+    let added = made["added"].as_array().unwrap();
+    assert_eq!(added.len(), 2);
+    let tips = |s: &mut Session| added.iter().map(|a| tip(s, a)).collect::<Vec<_>>();
+    let before = tips(&mut s);
+    let export = |s: &mut Session| run(s, "drawing.export", json!({"sheet": sheet}));
+    let rendered = export(&mut s);
+    let mut reopened = crate::drawing_scene::tests::reopened(&mut s, drawing, "placed.solidcraft");
+    assert_eq!(before, tips(&mut reopened));
+    assert_eq!(rendered, export(&mut reopened));
+    assert_eq!(auto(&mut reopened, view)["added"], json!([]));
+}
+
+#[test]
+fn auto_balloon_no_room_keeps_the_drawing_and_undo_history() {
+    let (mut s, view, ..) = plate_and_four_bolts();
+    list(&mut s, json!({}));
+    let mut d = (**s.drawing("test").unwrap()).clone();
+    let at = d.view_index(view).unwrap();
+    Arc::make_mut(d.views.get_mut(at).unwrap()).place = ViewPlace::At([1000.0, 1000.0]);
+    s.doc_mut().put_drawing(Arc::new(d));
+    let before = (saved(&s), s.undo.len());
+    let why = refused(&mut s, AUTO, json!({"view": ids::encode(view)}));
+    assert!(why.contains("layout"), "{why}");
+    assert_eq!((saved(&s), s.undo.len()), before);
 }

@@ -8,14 +8,14 @@
 //! its text. One with no row to read keeps an empty circle. A balloon is centred on its view, as the
 //! view's lines are, and the scene moves it to the view's centre.
 
-use std::collections::VecDeque;
-use solidcraft_geom::{Aabb2, drawing_view::is_paper_coordinate};
 use solidcraft_doc::drawing::balloon::Balloon;
 use solidcraft_geom::paper::annotate::{EndStyle, Leader};
 use solidcraft_geom::paper::{Group, Item, ObjectKind};
 use solidcraft_geom::prelude::*;
+use solidcraft_geom::{Aabb2, drawing_view::is_paper_coordinate};
 use solidcraft_kernel::api::record::{Loop2, Vec2};
 use solidcraft_sketch::{PaperFonts, TextStyle};
+use std::collections::VecDeque;
 
 use crate::drawing_dimension_paper::{GAP_MM, Layout, LineRole, OnPaper, TEXT_MM, Text, placed, terminator};
 
@@ -61,9 +61,8 @@ fn leader(tip: Vec2, centre: Vec2, radius: f64, line_mm: f64, style: EndStyle) -
 
 /// The most balloons [`frame`] places at once.
 pub(crate) const MAX_FRAMED: usize = 1000;
-/// The one radius of balloons showing `items`, set in `lettering`: the radius the widest of their
-/// numbers needs, and never less than [`RADIUS_MM`]. The sheet draws every balloon on a parts list
-/// at its list's size ([`balloon_group`]), and automatic balloons are spaced by it.
+/// The clearance radius for balloons showing `items`, set in `lettering`: the radius the widest of their
+/// numbers needs, and never less than [`RADIUS_MM`].
 pub(crate) fn one_size<'a>(items: impl IntoIterator<Item = &'a str>, lettering: &PaperFonts) -> f64 {
     items.into_iter().map(|item| radius(number(Some(item), lettering).half)).fold(RADIUS_MM, f64::max)
 }
@@ -102,13 +101,7 @@ enum Side {
 ///   each moving as little as it can ([`spread`]).
 /// - **Overflow.** A column with more balloons than fit beside the boundary passes its outer ones
 ///   to the row at their end, the one further from the column's middle first.
-/// - **No crossings.** Two leaders that cross swap balloons ([`uncross`]), for at most
-///   [`MAX_PASSES`] passes; if leaders still cross then, [`Framed::crossing`] counts them.
-///
-/// Each place has room for a balloon `radius_mm` in radius, the widest the caller places: a swap
-/// moves a balloon into another's place, so a place sized for a narrower one would let a wide one
-/// touch its neighbours. Refused, with the reason, for more than [`MAX_FRAMED`] tips, a tip or
-/// boundary off paper, and a radius or gap that isn't a size on paper.
+/// The resulting slots seed the search. Only [`choose_placements`] accepts a complete layout.
 pub(crate) fn frame(tips: &[Vec2], around: Aabb2, radius_mm: f64, gap_mm: f64) -> std::result::Result<Vec<Vec2>, &'static str> {
     let on_paper = |p: Vec2| is_paper_coordinate(p.x) && is_paper_coordinate(p.y);
     if tips.len() > MAX_FRAMED {
@@ -207,7 +200,30 @@ pub struct Placement {
     radius: f64,
 }
 
+/// Other points on the same four rows, ordered by distance to the arrowhead.
+pub(crate) fn sides(tip: Vec2, boundary: Aabb2, radius: f64, gap: f64) -> [Vec2; 4] {
+    let outer = boundary.inflated(radius + gap);
+    let mut places = [Vec2::new(tip.x, outer.max.y), Vec2::new(tip.x, outer.min.y), Vec2::new(outer.min.x, tip.y), Vec2::new(outer.max.x, tip.y)];
+    places.sort_by(|a, b| a.dist(tip).total_cmp(&b.dist(tip)));
+    places
+}
+
 impl Placement {
+    pub(crate) fn new(tip: Vec2, centre: Vec2, radius: f64) -> Option<Self> {
+        let (_, rim, _) = leader(tip, centre, radius, 0.25, EndStyle::FilledArrow)?;
+        Some(Self { tip, rim, centre, radius })
+    }
+
+    pub(crate) fn fits(&self, room: &crate::drawing_view::Room, obstacles: &[Aabb2]) -> bool {
+        let disc = Aabb2 { min: self.centre, max: self.centre }.inflated(self.radius + 0.25);
+        room.holds(&disc)
+            && room.space.contains(self.tip)
+            && obstacles
+                .iter()
+                .chain(room.block.iter())
+                .all(|area| !area.meets(&disc) && !crate::drawing_dimension_paper::crosses_inside(self.tip, self.rim, area))
+    }
+
     /// Use the same lettering and leader as the drawing, including a wide item's larger circle.
     pub fn from_paper(on: &OnPaper) -> Option<Self> {
         if on.why.is_some() || on.pending || on.group.kind != ObjectKind::Balloon {
@@ -222,9 +238,9 @@ impl Placement {
 
     fn clear_of(&self, other: &Self) -> bool {
         use cad_geom::profile::segment_distance;
-        let misses = |a: &Self, b: &Self| segment_distance(a.tip, a.rim, b.centre, b.centre) > b.radius;
-        self.centre.dist(other.centre) > self.radius + other.radius
-            && segment_distance(self.tip, self.rim, other.tip, other.rim) > 0.0
+        let misses = |a: &Self, b: &Self| segment_distance(a.tip, a.rim, b.centre, b.centre) > b.radius + 0.25;
+        self.centre.dist(other.centre) >= self.radius + other.radius + 2.0 - 1e-8
+            && segment_distance(self.tip, self.rim, other.tip, other.rim) > 0.25
             && misses(self, other)
             && misses(other, self)
     }

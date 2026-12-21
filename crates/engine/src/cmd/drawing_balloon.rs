@@ -27,8 +27,9 @@ use super::CommandSpec;
 use super::drawing_dimension::{Slot, repair_reference, status_words};
 use super::drawing_view::{check_drawn, drawn_warning};
 use crate::drawing_balloon_paper::{MAX_FRAMED, frame, one_size};
-use crate::drawing_scene::{ViewEdge, ViewEdges, row_why, view_edges};
-use crate::drawing_view::{CHORD_MM, ViewSessions};
+use crate::drawing_balloon_paper::{Placement, choose_placements};
+use crate::drawing_scene::{ViewEdges, row_why, view_edges};
+use crate::drawing_view::{Room, ViewSessions};
 use crate::params::bad;
 use crate::schema::drawing_balloon::{
     AddParams, AtEdge, AutoAdded, AutoParams, AutoResult, AutoSkipped, BalloonResult, DeleteParams, DeleteResult, EditParams, EditResult,
@@ -36,6 +37,7 @@ use crate::schema::drawing_balloon::{
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
+use solidcraft_geom::paper::ObjectKind;
 
 const ADD: &str = "drawing.balloon.add";
 const ADD_CONTRACT: TypedContract<AddParams> = TypedContract::new();
@@ -74,16 +76,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&AUTO_CONTRACT)
         .output(output_schema_for::<AutoResult>)
         .params(
-            "view: a saved view's id; parts_list?: the table its balloons read (default the one a balloon on the view reads: its sheet's \
-             only parts list, else the drawing's) → {parts_list, added: [{balloon, item}], skipped?: [{occurrence, item?, why}], \
-             warnings?: [text]}. One \
-             balloon for each row of the list that the view shows a part of and no balloon numbers yet, pointing at an edge of the part \
-             whose middle the view draws visible. The balloons go in a row above the view, a row below it and a column on each side, \
-             each to the side its arrow's end is nearest, pushed apart until they don't touch; a column too full passes its outer ones \
-             to the next row, and two leaders that cross swap balloons, at most 64 passes of swaps; if leaders still cross then, the \
-             balloons are added and warnings says how many to move by hand. Running it again adds none. Refused for a view \
-             that isn't drawn or that a deferred drawing holds out of date. One undo step, none when it adds nothing; a view of another \
-             configuration evaluates a copy of the design; the design is unchanged.",
+            "view, parts_list? → {parts_list, added: [{balloon, item}], skipped?: [{occurrence, item?, why}]}. Place one balloon per visible parts-list row on an exposed edge. The sheet's only list or the drawing's only list is used if omitted. A repeated run adds nothing. A layout without a complete, clear placement is refused before editing. One undo step.",
         ),
     CommandSpec::new(DELETE, "Delete Balloon", crate::checked!("drawing.balloon.delete", delete)).begins_edit()
         .icon("delete")
@@ -173,11 +166,9 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     serde_json::to_value(DeleteResult { balloon: ids::encode(id) }).map_err(|e| EngineError::Other(e.to_string()))
 }
 
-/// The most edges of one part tried, longest first, for one whose middle its view draws visible.
-const TRIES: usize = 3;
-/// How far a balloon's tip may be from a visible stroke of its edge and be on it, on paper: a few of
-/// the chords a view's lines are sampled at.
-const ON_STROKE_MM: f64 = 5.0 * CHORD_MM;
+/// Bound model lookups and paper comparisons separately, without truncating an occurrence.
+const MAX_TIPS: usize = 100_000;
+const MAX_WORK: usize = 4_000_000;
 /// The space between two automatic balloons, and between them and their view's boundary, on paper.
 const GAP_MM: f64 = 2.0;
 
@@ -188,134 +179,186 @@ struct Candidate {
     edge: ModelEdge,
     tip: Vec2,
     shows_mm: f64,
+    along: f64,
 }
 
 fn auto(s: &mut Session, p: &Value) -> Result<Value> {
     let request: AutoParams = crate::schema::read(AUTO, p)?;
     let view = request.view.0;
     let record = s.drawing(AUTO)?.clone();
-    record.view(view).ok_or_else(|| bad(AUTO, format!("the drawing has no view {}", ids::encode(view))))?;
+    let sheet = record.view(view).ok_or_else(|| bad(AUTO, format!("the drawing has no view {}", ids::encode(view))))?.sheet;
     let named = request.parts_list.map(|list| list.0);
     if let Some(id) = named.filter(|id| !record.tables.by_id(*id).is_some_and(|t| matches!(t.kind, Kind::PartsList(_)))) {
         return Err(bad(AUTO, format!("table {} isn't one of the drawing's parts lists", ids::encode(id))));
     }
-    let (list, _) = record.parts_list_on(view, named).map_err(|choices| match choices.as_slice() {
-        [] => bad(AUTO, "the drawing has no parts list to number its balloons by"),
-        _ => bad(AUTO, format!("name the parts list to number by: {}", choices.iter().map(|id| ids::encode(*id)).collect::<Vec<_>>().join(", "))),
-    })?;
+    let list = match named {
+        Some(id) => id,
+        None => {
+            record
+                .only_parts_list(Some(sheet))
+                .map_err(|choices| match choices.as_slice() {
+                    [] => bad(AUTO, "the drawing has no parts list to number its balloons by"),
+                    _ => bad(
+                        AUTO,
+                        format!("name the parts list to number by: {}", choices.iter().map(|id| ids::encode(*id)).collect::<Vec<_>>().join(", ")),
+                    ),
+                })?
+                .0
+        }
+    };
     let shown = view_edges(s, view, AUTO)?;
     // Its edges are found where it drew them: on a posed or exploded view, its own copy of the design.
-    let (candidates, mut skipped) = {
+    let candidates = {
         let mut sessions = ViewSessions::new(s);
         let from = sessions.of(&shown.view).map_err(|why| bad(AUTO, format!("view {} isn't drawn: {why}", ids::encode(view))))?;
-        candidates(from, &shown)
+        candidates(from, &shown)?
     };
     // One read of the list's rows: the balloons that already read it, then each candidate's.
-    let reading = record.balloons_by_list().remove(&list).unwrap_or_default();
-    let probes: Vec<Balloon> =
-        candidates.iter().map(|c| Balloon { id: 0, view, edge: c.edge.clone(), at: [0.0, 0.0], parts_list: Some(list), along: None, tip: None }).collect();
+    let reading: Vec<_> = record.balloons_by_list().remove(&list).unwrap_or_default().into_iter().filter(|b| b.view == view).collect();
+    let probes: Vec<Balloon> = candidates
+        .iter()
+        .map(|c| Balloon { id: 0, view, edge: c.edge.clone(), at: [0.0, 0.0], parts_list: Some(list), along: None, tip: None })
+        .collect();
     let all: Vec<&Balloon> = reading.iter().copied().chain(&probes).collect();
     let mut rows = balloon_rows(&record, &all, |source| s.source_design(&record, source));
     let theirs: Vec<RowRead> = rows.drain(..reading.len().min(rows.len())).collect();
     let numbered: HashSet<&str> = theirs.iter().filter_map(RowRead::item).collect();
-    // For each row, the part whose edge shows longest; on a tie, the first of the view's parts.
-    let mut chosen: BTreeMap<&str, usize> = BTreeMap::new();
-    for (at, (c, row)) in candidates.iter().zip(&rows).enumerate() {
-        let occurrence = c.path.clone();
-        match row.item() {
-            Some(item) if numbered.contains(item) => {
-                skipped.push(AutoSkipped { occurrence, item: Some(item.into()), why: "it has a balloon".into() })
-            }
-            Some(item) => {
-                let longer = |kept: &usize| candidates.get(*kept).is_none_or(|k| c.shows_mm > k.shows_mm);
-                if chosen.get(item).is_none_or(longer) {
-                    chosen.insert(item, at);
-                }
-            }
-            None => skipped.push(AutoSkipped { occurrence, item: None, why: row_why(row).unwrap_or_default() }),
+    let mut skipped = Vec::new();
+    let mut seen = HashSet::new();
+    let mut groups = BTreeMap::<&str, Vec<&Candidate>>::new();
+    for (c, row) in candidates.iter().zip(&rows) {
+        if let Some(item) = row.item().filter(|item| !numbered.contains(*item)) {
+            groups.entry(item).or_default().push(c);
+        } else if seen.insert(&c.path) {
+            let why = row_why(row).unwrap_or_else(|| "it has a balloon".into());
+            skipped.push(AutoSkipped { occurrence: c.path.clone(), item: row.item().map(str::to_owned), why });
         }
     }
-    let mut picked: Vec<(usize, String)> = chosen.into_iter().map(|(item, at)| (at, item.to_string())).collect();
-    picked.sort_unstable();
-    if picked.is_empty() {
-        return reply(list, Vec::new(), skipped, Vec::new());
+    let reply = |added| {
+        let reply = AutoResult { parts_list: ids::encode(list), added, skipped, param_warnings: Vec::new() };
+        serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+    };
+    if groups.is_empty() {
+        return reply(Vec::new());
     }
-    if picked.len() > MAX_FRAMED || record.balloons.len().saturating_add(picked.len()) > MAX_BALLOONS {
+    if groups.len() > MAX_FRAMED || record.balloons.len().saturating_add(groups.len()) > MAX_BALLOONS {
         return Err(bad(AUTO, format!("one call adds at most {MAX_FRAMED} balloons, and a drawing has at most {MAX_BALLOONS}")));
     }
-    let chosen: Vec<&Candidate> = picked.iter().filter_map(|(at, _)| candidates.get(*at)).collect();
-    let tips: Vec<Vec2> = chosen.iter().map(|c| c.tip).collect();
-    // Every place has room for the list's one size once these join it: the sheet draws them all at it.
     let lettering = PaperFonts::new(&record.font, &record.language, true);
-    let widest = one_size(numbered.iter().copied().chain(picked.iter().map(|(_, item)| item.as_str())), &lettering);
-    let framed = frame(&tips, shown.boundary, widest, GAP_MM).map_err(|why| bad(AUTO, why))?;
-    let warnings: Vec<String> = framed.warning().into_iter().collect();
-    check_drawn(s, &record, view, chosen.iter().map(|c| Reference::Edge(&c.edge)), AUTO)?;
-    let mut balloons = Vec::with_capacity(chosen.len());
-    let mut added = Vec::with_capacity(chosen.len());
-    for ((c, (_, item)), place) in chosen.iter().zip(picked).zip(framed.places) {
-        let id = record.allocate_id(&mut s.ids).map_err(|e| bad(AUTO, e.to_string()))?;
-        balloons.push(Arc::new(Balloon { id, view, edge: c.edge.clone(), at: [place.x, place.y], parts_list: named, along: None, tip: None }));
-        added.push(AutoAdded { balloon: ids::encode(id), item });
+    let radius = one_size(groups.keys().copied(), &lettering);
+    let tips: Vec<_> = groups.values().filter_map(|group| group.first().map(|c| c.tip)).collect();
+    let slots = frame(&tips, shown.boundary, radius, GAP_MM).map_err(|why| bad(AUTO, why))?;
+    let centre = crate::drawing_scene::views_on(s, &record, sheet)?
+        .into_iter()
+        .find(|(id, ..)| *id == view)
+        .map(|(.., centre)| centre)
+        .ok_or_else(|| bad(AUTO, "the view has no place on the sheet"))?;
+    let room = Room::on(crate::drawing_view::sheet(&record, sheet, AUTO)?, AUTO)?;
+    let page = crate::drawing_scene::as_shown(s, &record, sheet)?;
+    let obstacles: Vec<_> = page
+        .objects
+        .iter()
+        .filter(|o| !matches!(o.kind, ObjectKind::SheetBorder | ObjectKind::DrawingBorder) && !(o.kind == ObjectKind::View && o.object == view))
+        .map(|o| o.boundary_mm.unwrap_or(o.bounds_mm).inflated(0.25))
+        .collect();
+    let mut choices = Vec::new();
+    let mut placements = Vec::new();
+    let mut budget = MAX_WORK;
+    let failure =
+        || bad(AUTO, format!("no complete clear layout for items {}: make room on the sheet", groups.keys().copied().collect::<Vec<_>>().join(", ")));
+    for ((item, group), preferred) in groups.iter().zip(&slots) {
+        let mut options = Vec::new();
+        let mut paths = Vec::new();
+        let size = one_size([*item], &lettering);
+        for c in group {
+            let alternatives = crate::drawing_balloon_paper::sides(c.tip, shown.boundary, radius, GAP_MM);
+            for at in std::iter::once(*preferred).chain(alternatives) {
+                budget = budget.checked_sub(1 + obstacles.len()).ok_or_else(failure)?;
+                let Some(place) = Placement::new(c.tip + centre, at + centre, size) else { continue };
+                if !place.fits(&room, &obstacles) {
+                    continue;
+                }
+                options.push((*c, at));
+                paths.push(place);
+            }
+        }
+        if options.is_empty() {
+            return Err(failure());
+        }
+        choices.push(options);
+        placements.push(paths);
     }
+    let selected = choose_placements(&placements, &[], budget).ok_or_else(failure)?;
+    let mut balloons = Vec::new();
+    let mut added = Vec::new();
+    for ((item, options), index) in groups.keys().zip(&choices).zip(selected) {
+        let &(c, at) = options.get(index).ok_or_else(failure)?;
+        let id = record.allocate_id(&mut s.ids).map_err(|e| bad(AUTO, e.to_string()))?;
+        balloons.push(Arc::new(Balloon {
+            id,
+            view,
+            edge: c.edge.clone(),
+            at: [at.x, at.y],
+            parts_list: Some(list),
+            along: Some(c.along),
+            tip: None,
+        }));
+        added.push(AutoAdded { balloon: ids::encode(id), item: (*item).into() });
+    }
+    check_drawn(s, &record, view, balloons.iter().map(|b| Reference::Edge(&b.edge)), AUTO)?;
     s.edit_drawing(AUTO, |d| {
         d.balloons.add(balloons);
         Ok(())
     })?;
-    reply(list, added, skipped, warnings)
+    reply(added)
 }
 
-/// For each part `shown` draws, in the view's order of parts, the first of its [`TRIES`] longest
-/// edges whose middle lies on a visible stroke of it; and the parts with none. `from` is the session
-/// the view drew its lines from ([`ViewEdges::view`]).
-fn candidates(from: &Session, shown: &ViewEdges) -> (Vec<Candidate>, Vec<AutoSkipped>) {
-    let length = |e: &ViewEdge| e.visible.iter().flatten().map(|seg| seg.length()).sum::<f64>();
-    let mut by_part: BTreeMap<usize, Vec<(&ViewEdge, f64)>> = BTreeMap::new();
+/// Project the directed endpoints of a straight edge. Each exposed run then supplies an
+/// interior fraction even when both its ends and its midpoint are behind another part.
+/// Curved edges use length stations, verified against their own visible strokes.
+fn candidates(from: &Session, shown: &ViewEdges) -> Result<Vec<Candidate>> {
+    let mut asks = Vec::new();
+    let mut work = MAX_WORK;
     for e in &shown.edges {
-        by_part.entry(e.body.index).or_default().push((e, length(e)));
-    }
-    for edges in by_part.values_mut() {
-        edges.sort_by(|a, b| b.1.total_cmp(&a.1));
-    }
-    let on_stroke = |e: &ViewEdge, tip: Vec2| e.visible.iter().flatten().any(|seg| seg.point_at(seg.closest_param(tip)).dist(tip) <= ON_STROKE_MM);
-    let mut found: BTreeMap<usize, Candidate> = BTreeMap::new();
-    // Every part's next edge at once, so one lookup finds the middles of a round: only the parts
-    // whose edge missed try their next one.
-    for round in 0..TRIES {
-        let asked: Vec<(usize, &ViewEdge, f64, ModelEdge)> = by_part
-            .iter()
-            .filter(|(part, _)| !found.contains_key(*part))
-            .filter_map(|(part, edges)| {
-                let (e, shows_mm) = edges.get(round)?;
-                let pick = EdgePick::Index { body: e.body.body.clone(), index: e.edge };
-                Some((*part, *e, *shows_mm, from.doc.edge_reference(&from.model, &pick, &e.body.path).ok()?))
-            })
-            .collect();
-        if asked.is_empty() {
-            continue;
+        let pick = EdgePick::Index { body: e.body.body.clone(), index: e.edge };
+        let edge = from.doc.edge_reference(&from.model, &pick, &e.body.path).map_err(|why| bad(AUTO, why.to_string()))?;
+        let mut stations = vec![0.5];
+        let pieces: Vec<_> = e.visible.iter().flatten().collect();
+        if let Ok([a, b]) = from.doc.edge_line(&from.model, &pick, &e.body.path) {
+            let line = cad_values::Seg2::Line { a: shown.frame.to_paper(a), b: shown.frame.to_paper(b) };
+            for piece in &pieces {
+                stations.extend([0.5, 0.25, 0.75].map(|f| line.closest_param(piece.point_at(f))));
+            }
+        } else {
+            stations.extend((1..32).filter(|i| *i != 16).map(|i| f64::from(i) / 32.0));
         }
-        let tips = from.doc.balloon_tips(&from.model, &asked.iter().map(|(.., edge)| (edge, None)).collect::<Vec<_>>());
-        for ((part, e, shows_mm, edge), tip) in asked.into_iter().zip(tips) {
-            let Some(tip) = tip.point.map(|p| shown.frame.to_paper(p)) else { continue };
-            if on_stroke(e, tip) {
-                found.insert(part, Candidate { path: e.body.path.clone(), edge, tip, shows_mm });
+        let shows_mm = pieces.iter().map(|p| p.length()).sum::<f64>();
+        work = work.checked_sub(stations.len().saturating_mul(pieces.len())).ok_or_else(|| bad(AUTO, "too many visible edge pieces"))?;
+        let mut distinct = HashSet::new();
+        for along in stations {
+            if along > 0.0 && along < 1.0 && distinct.insert(along.to_bits()) {
+                if asks.len() >= MAX_TIPS {
+                    return Err(bad(AUTO, "too many edge positions to place balloons"));
+                }
+                asks.push((e, edge.clone(), along, shows_mm));
             }
         }
     }
-    let skipped = by_part
-        .iter()
-        .filter(|(part, _)| !found.contains_key(*part))
-        .filter_map(|(_, edges)| edges.first())
-        .map(|(e, _)| AutoSkipped { occurrence: e.body.path.clone(), item: None, why: "no edge of it shows its middle".into() })
-        .collect();
-    (found.into_values().collect(), skipped)
-}
-
-/// `drawing.balloon.auto`'s answer.
-fn reply(list: u64, added: Vec<AutoAdded>, mut skipped: Vec<AutoSkipped>, warnings: Vec<String>) -> Result<Value> {
-    skipped.truncate(MAX_BALLOONS);
-    let reply = AutoResult { parts_list: ids::encode(list), added, skipped, param_warnings: Vec::new() };
-    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+    let tips = from.doc.balloon_tips(&from.model, &asks.iter().map(|(_, edge, along, _)| (edge, Some(*along))).collect::<Vec<_>>());
+    let mut out = Vec::new();
+    let mut missing: HashSet<_> = shown.edges.iter().map(|e| &e.body.path).collect();
+    for ((e, edge, along, shows_mm), tip) in asks.into_iter().zip(tips) {
+        let Some(tip) = tip.point.map(|p| shown.frame.to_paper(p)) else { continue };
+        if e.visible.iter().flatten().any(|seg| seg.distance_to(tip) <= 1e-6) {
+            missing.remove(&e.body.path);
+            out.push(Candidate { path: e.body.path.clone(), edge, tip, shows_mm, along });
+        }
+    }
+    if !missing.is_empty() {
+        return Err(bad(AUTO, "a visible occurrence has no resolvable edge position"));
+    }
+    out.sort_by(|a, b| b.shows_mm.total_cmp(&a.shows_mm));
+    Ok(out)
 }
 
 fn edit(s: &mut Session, p: &Value) -> Result<Value> {
