@@ -1111,6 +1111,45 @@ mod tests {
         }
     }
 
+    /// Extend a radius-10 cylinder along a single guide y = 10 - z²/20.
+    /// At z = 0 the guide has tangent Z and normal curvature -1/10 about Y.
+    #[test]
+    fn guided_loft_matches_the_cylinder_along_the_shared_edge() {
+        let plane = Plane::new(Vec3::ZERO, Vec3::Y, Vec3::Z).unwrap();
+        let arc = Seg2::Arc { center: Vec2::ZERO, radius: 10.0, start: -std::f64::consts::FRAC_PI_2, sweep: std::f64::consts::FRAC_PI_2 };
+        let cylinder = crate::extrude_sheet(&plane, &[vec![arc]], 0.0, 10.0).unwrap();
+        let support = face_surface(&cylinder);
+        let curve = crate::SpaceBezier::cubic([
+            Vec3::new(0.0, 10.0, 0.0),
+            Vec3::new(0.0, 10.0, 10.0 / 3.0),
+            Vec3::new(0.0, 25.0 / 3.0, 20.0 / 3.0),
+            Vec3::new(0.0, 5.0, 10.0),
+        ])
+        .unwrap();
+        let path = PointPath { pieces: vec![crate::PointPiece::Spans(vec![PathSeg::Bezier(curve)])] };
+        for continuity in [Continuity::G1, Continuity::G2] {
+            let rim = BoundaryCurve {
+                label: "rim".into(),
+                source: CurveSource::Edges { body: &cylinder, at: vec![Vec3::new(5.0, 10.0, 0.0)] },
+                continuity,
+                strength: 1.0,
+            };
+            let top = line3("top", Vec3::new(0.0, 5.0, 10.0), Vec3::new(10.0, 5.0, 10.0));
+            let guide = BoundaryCurve { label: "guide".into(), source: CurveSource::ExactPath(&path), continuity: Continuity::G0, strength: 1.0 };
+            let loft = face_surface(&boundary_surface(&[rim, top], &[guide]).unwrap());
+            for x in 1..=9 {
+                let p = Vec3::new(f64::from(x), 10.0, 0.0);
+                let angle = normal_angle(&support, &loft, p).to_radians();
+                assert!(angle < 1e-6, "{continuity:?} at x={x}: {angle} rad");
+                if continuity == Continuity::G2 {
+                    let k = |s| normal_curvature(s, p, Vec3::Z, Vec3::Y);
+                    let difference = (k(&loft) - k(&support)).abs();
+                    assert!(difference < 1e-4, "x={x}: {difference} per mm");
+                }
+            }
+        }
+    }
+
     #[test]
     fn aligns_a_reversed_guide_only_at_its_curved_support() {
         let arc = Seg2::Arc { center: Vec2::ZERO, radius: 10.0, start: -std::f64::consts::FRAC_PI_2, sweep: std::f64::consts::FRAC_PI_2 };

@@ -823,3 +823,17 @@ fn a_half_nose_lofted_along_rails_joins_its_mirror_image_on_x_0() {
         assert!((whole.bbox.min.x + whole.bbox.max.x).abs() <= 1e-6, "rails {rails}: {:?}", whole.bbox);
     }
 }
+
+/// 0.69.0 rejects the guided command, so the rail was added to the plain G1
+/// document before saving it with the release CLI (--allow-errors). Its cache
+/// contains the refusal and only Support. Opening must build the missing sheet.
+#[test]
+fn guided_g1_loft_refused_by_0_69_0_builds_on_open() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/guided-g1-loft-0.69.0.sc");
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let messages = opened.settle_recheck(true);
+    // The straight guide extends the 10 mm edge from z = 10 to z = 40.
+    let area = measure(&opened, "TangentSheet").area;
+    assert!((area - 300.0).abs() < 1e-4, "{area} mm² after opening: {messages:?}");
+}
