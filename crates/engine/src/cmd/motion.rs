@@ -904,7 +904,7 @@ fn drive_with_contact_within(
         // back.
         let from = contact_sweep::start_values(s);
         set(s, 1.0);
-        let end = cache.drive_end(&s.doc, &s.model.state(), &from);
+        let end = cache.drive_end(&s.doc, &s.model.state(), from);
         let (end_frames, end_values) = (cache.frames(s), joint_values(s));
         #[cfg(test)]
         let end_doc = (*s.doc).clone();
@@ -913,9 +913,21 @@ fn drive_with_contact_within(
         // ([`contact_sweep::ContactGeometry::stretch_share`]), never closer than the even spacing of
         // `samples_within`, so a drive checks no more of them than that count. Past what the budgets
         // allow, with `stop_at_budget` it stops at the last clear one, else it is refused.
-        let (required, budget) = cache.samples_to(s, end)?;
+        let (required, budget) = match cache.samples_to(s, end)? {
+            Some(found) => found,
+            // The joints' values at the start are not the ones the end was read against: the end is
+            // placed again, on a copy of the session so that the session's own placements are the
+            // ones above, and the move read at once.
+            None => {
+                #[cfg(test)]
+                contact_sweep::ENDS_READ_AGAIN.with(|n| n.set(n.get() + 1));
+                let mut end = s.scratch();
+                set(&mut end, 1.0);
+                cache.samples_within(s, &end.doc)?
+            }
+        };
         #[cfg(test)]
-        assert_eq!(cache.samples_within_at_once(s, &end_doc)?, (required, budget), "the even spacing read in two halves");
+        assert_eq!(cache.samples_within(s, &end_doc)?, (required, budget), "the even spacing read in two halves");
         #[cfg(test)]
         let allowed = contact_sweep::counts::checks_allowed(budget);
         #[cfg(not(test))]
