@@ -527,6 +527,20 @@ fn advice(doc: &Document, mb: &ModelBody, why: Why, faces: &[(String, bool)], an
 const WHYS: [Why; 8] =
     [Why::Undercut, Why::KeptTangent, Why::HoleAcross, Why::DraftedLess, Why::NearlySquare, Why::Freeform, Why::TooLittle, Why::Unproved];
 
+/// `refused` (faces by index, `names` the body's face names) with every round (a Fillet's or a
+/// Chamfer's face, by its name) refused as a freeform face with too little draft refused instead
+/// as a round that can't follow: it gets the rounds' advice (move the draft before it), not that
+/// of a freeform face to shape with draft where it's made, which a Fillet can't do.
+fn rounds_as_rounds(names: &[String], refused: &[(usize, Why)]) -> Vec<(usize, Why)> {
+    refused
+        .iter()
+        .map(|&(k, why)| match why {
+            Why::Freeform if names.get(k).is_some_and(|n| crate::naming::blend_sides(n).is_some()) => (k, Why::TooLittle),
+            _ => (k, why),
+        })
+        .collect()
+}
+
 /// The refusal of faces `refused` of `mb` (faces of the body before the feature): its words are
 /// [`refusal_message`]'s, and it carries the faces, grouped by why, for the dialog to list and
 /// light. In each group the rows follow the History (the feature that made each face), then the
@@ -535,16 +549,7 @@ const WHYS: [Why; 8] =
 /// words do ([`advice`]); no other group names a feature.
 fn refusal_error(doc: &Document, mb: &ModelBody, refused: &[(usize, Why)], angle: f64, mb_facts: &[FaceFacts]) -> DocError {
     let names = crate::naming::face_names(mb);
-    // A round (a Fillet's, say, on a freeform face) with too little draft is a round that can't
-    // follow, with the rounds' advice (move the draft before it), not a freeform face to shape
-    // with draft where it's made.
-    let refused: Vec<(usize, Why)> = refused
-        .iter()
-        .map(|&(k, why)| match why {
-            Why::Freeform if names.get(k).is_some_and(|n| crate::naming::blend_sides(n).is_some()) => (k, Why::TooLittle),
-            _ => (k, why),
-        })
-        .collect();
+    let refused = rounds_as_rounds(&names, refused);
     let refused = refused.as_slice();
     let mut groups = Vec::new();
     for why in WHYS {
@@ -1544,5 +1549,37 @@ mod tests {
         }
         let plain = kernel::KernelError::Failed("draft: refused".into());
         assert!(matches!(refusal(plain.clone(), PartingMethod::Shrink, "Part", "", 3f64.to_radians()), DocError::Kernel(e) if e == plain));
+    }
+
+    /// #35612: a round (a Fillet's face, by its name) with too little draft on a freeform body
+    /// keeps the rounds' reason and advice (move Parting Draft before the Fillet); a freeform
+    /// face that isn't a round keeps its own, and other reasons are left as they are.
+    #[test]
+    fn a_freeform_round_with_too_little_draft_is_a_round_that_can_t_follow() {
+        let names: Vec<String> = ["F4:side:e1", "F5:blend(F4:side:e1|F4:end)", "F1:+x"].iter().map(|n| n.to_string()).collect();
+        let refused = [(0, Why::Freeform), (1, Why::Freeform), (2, Why::Undercut), (7, Why::Freeform)];
+        assert_eq!(rounds_as_rounds(&names, &refused), vec![(0, Why::Freeform), (1, Why::TooLittle), (2, Why::Undercut), (7, Why::Freeform)]);
+    }
+
+    /// #35612: what the kernel proves about a freeform face decides it, whatever its range of
+    /// normals: a point leaning back is an undercut; no point short of the angle keeps it as it
+    /// is (its taper); a point short of it is a freeform face with too little draft; neither
+    /// proved is a face that can't be checked. A face not asked about is sorted as before.
+    #[test]
+    fn what_the_kernel_proves_about_a_freeform_face_decides_it() {
+        use std::f64::consts::FRAC_PI_2;
+        let angle = 2f64.to_radians();
+        // reaching a degree past square to the pull: an undercut by its range alone
+        let wide = facts(Lie::Other, Shape::Other, [FRAC_PI_2 - 0.5, FRAC_PI_2 + 0.02], Vec::new(), None);
+        let side = |proved: Option<Proved>| sort_side_with(std::slice::from_ref(&wide), angle, &BTreeSet::new(), &[proved]);
+        let point = NormalsPast::Somewhere { point: Vec3::new(1.0, 2.0, 3.0) };
+        let by = |leans_back, short| Some(Proved { leans_back, short });
+        assert_eq!(side(by(true, NormalsPast::Unknown)).refused, vec![(0, Why::Undercut)]);
+        assert_eq!(side(by(false, point)).refused, vec![(0, Why::Freeform)]);
+        assert_eq!(side(by(false, NormalsPast::Unknown)).refused, vec![(0, Why::Unproved)]);
+        let kept = side(by(false, NormalsPast::Nowhere));
+        assert!(kept.refused.is_empty(), "{kept:?}");
+        assert_eq!(kept.done, vec![Done::KeptTaper]);
+        assert_eq!(side(None).refused, vec![(0, Why::Undercut)]);
     }
 }
