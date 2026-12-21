@@ -19241,6 +19241,17 @@ impl FreeStart {
 /// no normal is, by the class of the point a fixed [`PAST_CONTACT`] further along the axis,
 /// whatever the size of the body (a thin sheet entered at its edge is entered on a long sheet
 /// too).
+/// Where a hole placed at `p` in the air enters the bodies of `scope` along `dir`, as evaluation
+/// snaps a free start ([`free_start_in`]): `p` itself on a face, `None` where it stays off every
+/// face. A command placing the hole by references measures them from this entry, not from the
+/// point in the air (#34880 review).
+pub fn hole_entry_point(st: &ModelState, scope: &[String], p: Vec3, dir: Vec3) -> Option<Vec3> {
+    match free_start_in(st, scope, p, dir) {
+        FreeStart::Stays(_) => None,
+        start => Some(start.at(p)),
+    }
+}
+
 fn free_start_in(st: &ModelState, scope: &[String], p: Vec3, dir: Vec3) -> FreeStart {
     let Some(unit) = crate::unit_direction(dir) else { return FreeStart::On };
     let mut inside = false;

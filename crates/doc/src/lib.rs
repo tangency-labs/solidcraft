@@ -288,6 +288,7 @@ pub use eval::face_point_state;
 pub use eval::feature_pattern_matrices;
 pub use eval::from_slope_height;
 pub use eval::hole_direction_at;
+pub use eval::hole_entry_point;
 pub use eval::hole_on_surface;
 pub use eval::hole_start;
 pub use eval::hole_through_recess_check;

@@ -1519,14 +1519,8 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
             Vec::new(),
             solidcraft_doc::sheet::sheet_edge_names_for(&s.doc, &s.model.state(), body, s.active_component, &solidcraft_doc::plain(edges)),
         ),
-        // A hole's reference edges (#37) are edges of the body it is drilled into.
-        FeatureKind::Hole { position, references, .. } if !references.is_empty() => {
-            (Vec::new(), solidcraft_doc::hole_reference::reference_names(&s.model.state(), position.0, references))
-        }
-        // A cylinder's (#6380) or a cone's (#24230) reference edges are edges of the body it stands on.
-        FeatureKind::Cylinder { base, references, .. } | FeatureKind::Cone { base, references, .. } if !references.is_empty() => {
-            (Vec::new(), solidcraft_doc::hole_reference::cylinder_edge_names(&s.doc, &s.model.state(), base, references))
-        }
+        // A hole's (#37), a cylinder's (#6380) or a cone's (#24230) reference edges are named
+        // below, once its participants are known: they are edges of one of those bodies.
         // A conversion's bend edges are edges of the body it converts.
         FeatureKind::SheetConvert { body, bends, .. }
         | FeatureKind::SheetSurfaceConvert { body, bends, .. }
@@ -1621,6 +1615,18 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
             }
         }
         _ => participants,
+    };
+    // A hole's reference edges (#37) are edges of the body it is drilled into, a cylinder's
+    // (#6380) or a cone's (#24230) of the body it stands on: one of the bodies it names, as
+    // evaluation measures them (#34880).
+    let names = match &kind {
+        FeatureKind::Hole { position, references, .. } if !references.is_empty() => {
+            solidcraft_doc::hole_reference::reference_names(&s.model.state(), position.0, references, &participants)
+        }
+        FeatureKind::Cylinder { base, references, .. } | FeatureKind::Cone { base, references, .. } if !references.is_empty() => {
+            solidcraft_doc::hole_reference::cylinder_edge_names(&s.doc, &s.model.state(), base, references, &participants)
+        }
+        _ => names,
     };
     if matches!(kind, FeatureKind::ConstructionPlane { .. })
         && let Some(n) = name
@@ -8123,6 +8129,18 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
         v if v.is_empty() => string_list(cmd, p, "targets")?,
         v => v,
     };
+    // A position in the air is taken onto the face its axis enters first, as evaluation snaps it,
+    // before the references move it: measured from the point in the air, an origin offset would
+    // put the centre off the part's top while the hole is drilled into it (#34880 review).
+    let entry = (!references.is_empty() && off_face && can_snap && measure_from == solidcraft_doc::HoleMeasure::EntryFace)
+        .then(|| {
+            let st = s.model.state();
+            let scope = solidcraft_doc::scope_bodies(&st, &named);
+            let scope: &[String] = if scope.iter().any(|b| b == "*") { &[] } else { &scope };
+            solidcraft_doc::hole_entry_point(&st, scope, position, direction)
+        })
+        .flatten();
+    let position = entry.unwrap_or(position);
     let position = if references.is_empty() { position } else { referenced_centre(s, cmd, &references, position, direction, &named)? };
     // The diameter: given, or the tapped thread's drill as the thread service gives it, or an ISO
     // 273 clearance hole for a bolt size (close, normal or loose fit).
@@ -8388,7 +8406,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             clearance,
         },
     )?;
-    if off_face && measure_from == solidcraft_doc::HoleMeasure::EntryFace && reply.get("note").is_none() {
+    if off_face && entry.is_none() && measure_from == solidcraft_doc::HoleMeasure::EntryFace && reply.get("note").is_none() {
         return Err(no_face());
     }
     if let Some(id) = reply.get("feature").and_then(Value::as_u64)

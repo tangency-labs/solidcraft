@@ -724,6 +724,17 @@ fn component_of(s: &Session, d: &Dialog) -> u64 {
     d.editing.and_then(|(id, _)| s.doc.feature(id)).map_or(0, |f| f.component)
 }
 
+/// The bodies the feature dialog `d` edits measures its origin reference on, as evaluation reads
+/// them: a Hole's, Cylinder's or Cone's participants (a part scope expanded where it is read);
+/// none (every body) for a new feature (#34880 review).
+fn origin_scope(s: &Session, d: &Dialog) -> Vec<String> {
+    use solidcraft_engine::doc::FeatureKind;
+    match d.editing.and_then(|(id, _)| s.doc.feature(id)) {
+        Some(f) if matches!(f.kind, FeatureKind::Hole { .. } | FeatureKind::Cylinder { .. } | FeatureKind::Cone { .. }) => f.participants.clone(),
+        _ => Vec::new(),
+    }
+}
+
 /// Where saved references `refs` that name the origin or an axis put a hole at about `at`,
 /// drilled along `dir`, with their values worked out now; `None` where they place nothing.
 fn datum_place(
@@ -733,8 +744,10 @@ fn datum_place(
     refs: &[HoleReference],
     names: &[String],
     frame: Option<&solidcraft_engine::doc::Mat>,
+    scope: &[String],
 ) -> Option<Vec3> {
     let st = crate::open_meshing::session_world(s);
+    let scope = solidcraft_engine::doc::scope_bodies(&st, scope);
     // Read as the feature reads it: the parameters, and a bare number in the design's unit
     // (#34482; #34880 review: an expression such as `1 + 0` too).
     let length = |e: &solidcraft_engine::doc::Expr| s.doc.eval_as_built(e.as_str(), ValueKind::Length).ok();
@@ -745,7 +758,7 @@ fn datum_place(
             Some(o) => [length(&o.x)?, length(&o.y)?],
             None => [0.0, 0.0],
         };
-        return solidcraft_engine::doc::hole_reference::origin_frame(&st, at, dir, frame, &[]).ok()?.place(offset).ok();
+        return solidcraft_engine::doc::hole_reference::origin_frame(&st, at, dir, frame, &scope).ok()?.place(offset).ok();
     }
     let distances: Option<Vec<f64>> = refs.iter().map(|r| length(&r.distance)).collect();
     let lines = solidcraft_engine::doc::hole_reference::line_refs(refs, names, frame);
@@ -778,6 +791,8 @@ fn keep_up(s: &Session, d: &mut Dialog) {
     let names = kept_names(refs, refs.kept.len());
     let frame = datum_world(s, component_of(s, d), &refs.kept);
     let kept = references_now(s, p, Some(dir), &refs.kept, &names, frame.as_ref());
+    let scope = origin_scope(s, d);
+    let shown = p;
     if unmoved {
         // the marker taken onto the face where it is now, as opening the editor takes it
         // (`hole_start`): a parameter that moved the face would leave it at the old height,
@@ -788,13 +803,15 @@ fn keep_up(s: &Session, d: &mut Dialog) {
             }
             _ => p,
         };
-        let now = datum_place(s, p, dir, &kept, &names, frame.as_ref());
+        let now = datum_place(s, p, dir, &kept, &names, frame.as_ref(), &scope);
         if let Some(q) = now {
             set_place(d, q);
         }
         if let Some(refs) = refs_mut(d) {
             refs.kept = kept;
-            refs.kept_at = now.or(Some(p));
+            // the point the marker shows: unplaced, it stays where it was, and the next sync
+            // tries the placement again rather than measuring a new offset from it (#34880 review)
+            refs.kept_at = now.or(Some(shown));
             refs.kept_revision = now.map(|_| s.revision);
             refs.kept_drill = drill;
         }
@@ -805,7 +822,8 @@ fn keep_up(s: &Session, d: &mut Dialog) {
     if let [r] = kept.as_mut_slice()
         && r.datum == Some(solidcraft_engine::doc::HoleDatum::Origin)
     {
-        let Ok(origin) = solidcraft_engine::doc::hole_reference::origin_frame(&st, p, dir, frame.as_ref(), &[]) else { return };
+        let scope = solidcraft_engine::doc::scope_bodies(&st, &scope);
+        let Ok(origin) = solidcraft_engine::doc::hole_reference::origin_frame(&st, p, dir, frame.as_ref(), &scope) else { return };
         let [x, y] = origin.offset_of(p);
         // measured in mm: written with its unit, so a design in inches reads it as measured
         let (x, y) = (crate::length_input::model(&s.doc, x), crate::length_input::model(&s.doc, y));
@@ -880,7 +898,7 @@ pub(crate) fn restore(s: &Session, d: &mut Dialog, component: u64, references: &
         };
         // the marker goes where the references put the hole now (an offset's expression may
         // have changed since it was saved), as an edge's restore does (#34880 review)
-        let now = at.zip(dir).and_then(|(at, dir)| datum_place(s, at, dir, &kept, names, frame.as_ref()));
+        let now = at.zip(dir).and_then(|(at, dir)| datum_place(s, at, dir, &kept, names, frame.as_ref(), &origin_scope(s, d)));
         if let Some(p) = now {
             set_place(d, p);
         }

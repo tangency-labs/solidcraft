@@ -1572,6 +1572,22 @@ fn a_part_scoped_cylinders_origin_reference_measures_on_the_part() {
     assert!(solid_at(&s, Vec3::new(30.0, 30.0, 12.0)), "the pattern's copy stands on B at (30, 30)");
 }
 
+/// #34880 review: a hole placed in the air over the plate, by the origin reference, is taken onto
+/// the top it drills into before the offset moves it. On the 50 × 40 × 10 plate, a hole at
+/// (10, 8, 20) drilled down 4 mm with the origin offset (25, 20) is drilled at (25, 20) from the top.
+/// Before, the offset moved the point in the air, evaluation snapped it, and the command then
+/// refused the hole as off every face.
+#[test]
+fn a_hole_in_the_air_placed_by_the_origin_is_drilled_from_the_face_below() {
+    let mut s = plate();
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [10, 8, 20], "direction": [0, 0, -1], "depth": 4, "diameter": 5, "references": [{"origin": true, "offset": [25, 20]}]}),
+    );
+    bore_at(&s, 25.0, 20.0, 10.0);
+}
+
 /// #34880 review: `timeline.edit` can't merge a base of formulas into a cylinder placed by
 /// references, as `solid.cylinder` refuses that pair when it is made. Before the check the edit
 /// was accepted and stored `["bx", 15, 10]` beside the origin reference; now it is refused with

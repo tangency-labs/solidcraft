@@ -361,8 +361,10 @@ fn lies_on_face(b: &ModelBody, face: usize, p: Vec3) -> bool {
 
 /// The persistent names of the edges at `edges`, on the body the hole at `at` is drilled into
 /// (empty where an edge has none).
-pub fn reference_edge_names(st: &ModelState, at: Vec3, edges: &[Vec3]) -> Vec<String> {
-    match body_for(st, at, edges) {
+pub fn reference_edge_names(st: &ModelState, at: Vec3, edges: &[Vec3], scope: &[String]) -> Vec<String> {
+    // a part scope is its part's bodies, as evaluation reads it
+    let scope = crate::scope_bodies(st, scope);
+    match body_among(st, at, edges, |name| in_scope(&scope, name)) {
         Ok(Some(b)) => crate::naming::edge_names_at(b, edges),
         _ => Vec::new(),
     }
@@ -381,18 +383,27 @@ pub fn base_point(doc: &crate::Document, base: &crate::PointExpr) -> Option<Vec3
 
 /// The persistent names of a cylinder's (#6380) or a cone's (#24230) reference edges, on the body
 /// it stands on at `base` ([`base_point`]).
-pub fn cylinder_edge_names(doc: &crate::Document, st: &ModelState, base: &crate::PointExpr, references: &[crate::HoleReference]) -> Vec<String> {
-    reference_names(st, base_point(doc, base).unwrap_or(Vec3::ZERO), references)
+pub fn cylinder_edge_names(
+    doc: &crate::Document,
+    st: &ModelState,
+    base: &crate::PointExpr,
+    references: &[crate::HoleReference],
+    scope: &[String],
+) -> Vec<String> {
+    reference_names(st, base_point(doc, base).unwrap_or(Vec3::ZERO), references, scope)
 }
 
 /// The persistent names of a hole's (or a cylinder's) references, one per reference, on the body
 /// at `at`: an edge's name, empty for one with none and for the design's datums (#33236), which
-/// are found by what they are, not by name.
-pub fn reference_names(st: &ModelState, at: Vec3, references: &[crate::HoleReference]) -> Vec<String> {
+/// are found by what they are, not by name. The body is one of those `scope` names (the feature's
+/// participants; empty or `*` for every body), as [`reference_frame_in`] measures the references
+/// on it: two parts drawn alike overlap in their own frames, and an edge named on the other part's
+/// body would not be found on the one drilled (#34880).
+pub fn reference_names(st: &ModelState, at: Vec3, references: &[crate::HoleReference], scope: &[String]) -> Vec<String> {
     // The body is found from the real edges alone, as the placement finds it: a datum's point
     // (the origin) would pull it toward a body near the origin (#34880 review).
     let edges: Vec<Vec3> = references.iter().filter(|r| r.datum.is_none()).map(|r| r.edge.0).collect();
-    let named = reference_edge_names(st, at, &edges);
+    let named = reference_edge_names(st, at, &edges, scope);
     // no body found for the edges: no names, as for any reference that finds none
     if named.len() < edges.len() {
         return Vec::new();
