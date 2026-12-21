@@ -95,6 +95,7 @@ pub(crate) fn evaluate(doc: &Document, st: &mut ModelState, bodies: &[String], f
         let mut body = ModelBody::new(old.name.clone(), shape, old.feature);
         body.component = to;
         body.transferred = true;
+        body.separated_from = old.separated_from.clone();
         body.source_name = old.source_name.clone();
         body.source_transform = crate::mat_mul(&transform, &old.source_transform).into();
         body.support_frame = old.support_frame.as_ref().map(|s| std::sync::Arc::new(crate::mat_mul(&transform, s)));
@@ -247,7 +248,7 @@ mod tests {
             doc.feature_mut(axis).unwrap().component = axis_owner;
             let coil = serde_json::from_value(serde_json::json!({
                 "type": "coil", "base": ["0", "0", "0"], "sketch": sketch,
-                "axis_ref": {"type": "construction", "name": "Winding axis"},
+                "axis_ref": {"type": "construction", "feature": axis},
                 "pitch": "8", "turns": "2", "operation": "new_body"
             }))
             .unwrap();

@@ -1,6 +1,5 @@
 use cad_values::Vec3;
 use serde_json::json;
-use solidcraft_engine::Session;
 use solidcraft_engine::geom::prelude::*;
 
 use super::*;
@@ -11,7 +10,7 @@ use crate::dialogs::{Kind, apply_commands, preview_commands};
 /// through the origin, a tappet on a slider along +X, its end on the cam, and a spare part on a
 /// revolute joint of its own.
 fn valve() -> SolveApp {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
     run("component.create", json!({"name": "Base"}));
     run("solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [-80, -80, -20]}));

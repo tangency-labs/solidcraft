@@ -20,12 +20,20 @@
 //!
 //! A face bounded by a slit alone (a loop out along edges and straight back, of no (u, v) area)
 //! on a closed surface is all of that surface less a cut of none: its slit is made its seams
-//! ([`Assembly::complete_slits`]), so the loop bounds the surface's whole (u, v) domain. A slit that
-//! is only one bound of a face with another loop encloses nothing of it either, and is left out
-//! of the face ([`Assembly::drop_inner_slits`]).
+//! ([`Assembly::complete_slits`]), so the loop bounds the surface's whole (u, v) domain. A slit
+//! beside other loops that runs from pole to pole along a meridian is the surface's seam too: it
+//! is the face's outer bound, and the other loops are holes. Any other slit that is only one bound
+//! of a face encloses nothing of it, and is left out of the face ([`Assembly::drop_inner_slits`]).
+//! Before that, on a sphere, it says which side of its loops the face is, since the slit lies on
+//! the face ([`Assembly::complete_sphere_round_slit`]).
+//!
+//! A sphere face bounded by a vertex loop at a pole and by loops that each enclose a patch (a
+//! ball with holes that all miss its seam, as OpenCASCADE writes it) has no loop round its axis:
+//! it gets the sphere's own seam, the meridian from pole to pole out and back, as its outer
+//! bound, clear of its loops, which are its holes ([`Assembly::complete_outsides`]).
 
 use crate::vec::Vec3Geom as _;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use crate::kernel::{CurveEval, Starts, SurfaceEval};
@@ -43,6 +51,8 @@ const SAMPLES: usize = 16;
 /// How often a Bézier piece that reaches half a turn about an axis is halved for its parts'
 /// arcs before its edge is taken to reach every angle.
 const MAX_HALVINGS: u32 = 4;
+/// Points along a face's slits tried to settle which side of its loops the face is.
+const MAX_SLIT_POINTS: usize = 12;
 /// Edges split to place seams, per solid.
 const MAX_SPLITS: usize = 10_000;
 
@@ -391,6 +401,11 @@ fn restarted(surface: &BSurface, s: f64, period: f64, require_exact: bool) -> Op
             return None;
         }
         pts.extend(b.get(1..)?.iter().copied());
+        // Translation by a period can round distinct knots to the same value: for
+        // example (pi + one ULP) + 2*pi == pi + 2*pi. Remove the resulting
+        // zero-support basis functions and their controls before storing the patch.
+        // This changes no point of the translated spline, including its weights.
+        solidcore_ops::pcurve::drop_unsupported_knots(p, &mut k, &mut pts);
         if k.len() != pts.len() + p + 1 || knots.as_ref().is_some_and(|x| *x != k) {
             return None;
         }
@@ -409,6 +424,14 @@ fn restarted(surface: &BSurface, s: f64, period: f64, require_exact: bool) -> Op
         },
         _ => BSurface::RationalSpline { u_knots, v_knots: v_knots.clone(), homogeneous: rows },
     })
+}
+
+/// What [`Assembly::settle_lunes`] asks of the faces beside a lune.
+struct Beside {
+    /// [`Assembly::edge_users`].
+    users: HashMap<u32, Vec<(usize, bool)>>,
+    /// [`Assembly::plane_settled`] of each flat asked so far: one flat can lie beside many lunes.
+    settled: HashMap<usize, bool>,
 }
 
 impl Assembly<'_> {
@@ -872,7 +895,7 @@ impl Assembly<'_> {
             for &li in piece.winding.iter().chain(&piece.other) {
                 loops.push(orig_loops.get(li).cloned().ok_or("loop reference")?);
             }
-            built.push(super::FaceB { origin, surface: surface.clone(), loops, outer: Some(0), forward, extent: None, given: None });
+            built.push(super::FaceB { origin, surface: surface.clone(), loops, outer: Some(0), forward, extent: None, sided: false, given: None });
         }
         let mut iter = built.into_iter();
         let Some(first_face) = iter.next() else {
@@ -1385,11 +1408,16 @@ impl Assembly<'_> {
     /// its axis, a spline closed round u that collapses at both v ends), the meridian the slit
     /// lies along is run on from its ends to the poles, out and back; on a torus, the circle the
     /// slit lies along (round the tube or round the axis) is closed and the other circle through
-    /// its start is the second seam. Returns how many faces were completed.
+    /// its start is the second seam. A face with other bounds beside its slit is looked at for the
+    /// surface's seam ([`Assembly::mark_seam_outer`]). Returns how many faces were completed.
     pub(crate) fn complete_slits(&mut self) -> R<usize> {
         let mut completed = 0;
         for fi in 0..self.faces.len() {
             let Some(face) = self.faces.get(fi) else { continue };
+            if face.loops.len() > 1 {
+                self.mark_seam_outer(fi)?;
+                continue;
+            }
             let [Bound::Edges(es)] = face.loops.as_slice() else { continue };
             let Some(path) = slit_path(es) else { continue };
             let (step, surface) = (face.origin, face.surface.clone());
@@ -1426,6 +1454,114 @@ impl Assembly<'_> {
         Ok(completed)
     }
 
+    /// Make the seam of face `fi`'s surface the face's outer bound, where one of its several bounds
+    /// is that seam: a slit along a meridian from pole to pole, on a surface of revolution closed
+    /// at both poles (a ball with a hole in it, its seam written as a bound of its own, #34295).
+    /// The seam bounds the surface's whole (u, v) domain, so it is the outer bound whichever bound
+    /// the file marks, and the other loops are the face's holes. Taken for a slit inside the face
+    /// it was left out ([`Self::drop_inner_slits`]), and the face became the piece cut off. Of
+    /// several such slits the first that the face's other loops leave clear is the seam: no
+    /// other loop reaches its angle about the axis, decided on the angles the loops' Bézier pieces
+    /// reach, widened by their rounding and the tolerance ([`Perpendicular::pieces`], as
+    /// [`Self::blocked_angles`] decides a seam). A loop that winds round the axis reaches every
+    /// angle. Where a loop reaches every such slit, the face is left as it is. On such a surface
+    /// any other slit the file marks as the outer bound loses the mark.
+    fn mark_seam_outer(&mut self, fi: usize) -> R<()> {
+        let Some(face) = self.faces.get(fi) else { return Ok(()) };
+        let slits: Vec<(usize, Vec<(u32, bool)>)> = face
+            .loops
+            .iter()
+            .enumerate()
+            .filter_map(|(li, l)| match l {
+                Bound::Edges(es) => slit_path(es).map(|path| (li, path)),
+                Bound::Vertex(_) => None,
+            })
+            .collect();
+        if slits.is_empty() {
+            return Ok(());
+        }
+        let step = face.origin;
+        let eval = SurfaceEval::new(&face.surface).map_err(|e| e.to_string())?;
+        let found = axis(&face.surface).map_or_else(|| spline_axis(&face.surface, &eval), |ax| Ok(Some(ax)));
+        let Some(ax) = found.map_err(|why| format!("face #{step}: {why}"))?.filter(|ax| ax.kind.winds_in() == 0) else { return Ok(()) };
+        let [Some(south), Some(north)] = ax.poles else { return Ok(()) };
+        if south.dist(north) <= self.tol {
+            return Ok(());
+        }
+        // The angles about the axis the face's other loops reach.
+        let frame = Perpendicular::new(&ax);
+        let is_slit = |li: usize| slits.iter().any(|(s, _)| *s == li);
+        let mut arcs = Vec::new();
+        for (li, l) in face.loops.iter().enumerate() {
+            match l {
+                Bound::Edges(_) if is_slit(li) => {}
+                Bound::Edges(es) => {
+                    for &(e, _) in es {
+                        let edge = self.edges.get(e as usize).ok_or("edge reference")?;
+                        arcs.extend(frame.pieces(&edge.curve, edge.interval, self.tol).iter().map(Piece::blocked));
+                    }
+                }
+                Bound::Vertex(v) => {
+                    // A vertex loop at a pole is on every meridian and crosses none.
+                    let x = self.vertices.get(*v as usize).ok_or("vertex reference")?;
+                    if !ax.poles.iter().flatten().any(|p| Vec3::from(x.point).dist(*p) <= self.tol.max(x.tolerance)) {
+                        arcs.push(frame.point_arc(self.vpoint(*v)?, self.tol));
+                    }
+                }
+            }
+        }
+        let blocked = Blocked { arcs };
+        let (mut seam, mut meridians) = (None, false);
+        for (li, path) in &slits {
+            let (Some(&first), Some(&last)) = (path.first(), path.last()) else { continue };
+            let (a, b) = (self.start(first)?, self.end(last)?);
+            let ends = (self.at(a, south)? && self.at(b, north)?) || (self.at(a, north)? && self.at(b, south)?);
+            if ends
+                && let Some(u) = self.meridian_of(path, &ax, &eval)?
+                && self.on_meridian_at(path, &ax, &eval, u)?
+            {
+                meridians = true;
+                // Its angle, at the middle of its edge farthest from the axis.
+                let mut far: Option<(f64, Vec3)> = None;
+                for &(e, _) in path {
+                    let edge = self.edges.get(e as usize).ok_or("edge reference")?;
+                    let c = CurveEval::new(&edge.curve).map_err(|m| m.to_string())?;
+                    let p = c.point(0.5 * (edge.interval[0] + edge.interval[1])).ok_or("edge point")?;
+                    let off = (p - ax.origin).cross(ax.z).len();
+                    if far.is_none_or(|(d, _)| off > d) {
+                        far = Some((off, p));
+                    }
+                }
+                if let Some((_, p)) = far
+                    && blocked.clear(frame.angle(p))
+                {
+                    seam = Some(*li);
+                    break;
+                }
+            }
+        }
+        if meridians && seam.is_none() {
+            // Every slit along a meridian from pole to pole has a loop at its angle.
+            return Ok(());
+        }
+        let Some(seam) = seam else {
+            // A slit that is not the seam encloses nothing: it is no outer bound of a face that has
+            // an edge loop beside it, whatever the file says, and marked so it was kept and refused
+            // the face.
+            if let Some(face) = self.faces.get_mut(fi)
+                && face.outer.is_some_and(is_slit)
+                && face.loops.iter().enumerate().any(|(li, l)| matches!(l, Bound::Edges(_)) && !is_slit(li))
+            {
+                face.outer = None;
+            }
+            return Ok(());
+        };
+        if let Some(face) = self.faces.get_mut(fi) {
+            face.outer = Some(seam);
+        }
+        Ok(())
+    }
+
     /// Complete every face on a torus that is the outside of its loops into the torus less what
     /// they enclose (#17930). A loop runs counter-clockwise about the face's normal round the
     /// region it bounds; on a torus, which is closed both ways, a loop that winds round neither
@@ -1441,24 +1577,17 @@ impl Assembly<'_> {
     /// tube, through a new vertex, in the middle of the widest stretches of longitude and tube
     /// angle its loops keep clear of, where its torus is turned to start) as its outer bound,
     /// and its loops become its holes. A face on a sphere is completed the same way
-    /// ([`Self::complete_sphere_outside`]). `shells` are the solid's shells, each face with the
+    /// ([`Self::complete_sphere_outside`]), and one the file bounds by a vertex loop at its pole
+    /// and by holes' rims gets the sphere's seam as its outer bound
+    /// ([`Self::complete_sphere_round_holes`]), as one with a slit in it does
+    /// ([`Self::complete_sphere_round_slit`]). `shells` are the solid's shells, each face with the
     /// side it takes in its shell. Returns how many faces were completed.
     pub(crate) fn complete_outsides(&mut self, shells: &[Vec<(u32, bool)>]) -> R<usize> {
         let mut completed = 0;
         // Each face's side in its shell, where an oriented face takes the other one.
         let sides: HashMap<usize, bool> = shells.iter().flatten().map(|&(f, side)| (f as usize, side)).collect();
         let sides = &sides;
-        // The faces each edge bounds, so a face's neighbours are found without a pass over all.
-        let mut users: HashMap<u32, Vec<usize>> = HashMap::new();
-        for (fi, f) in self.faces.iter().enumerate() {
-            for l in &f.loops {
-                if let Bound::Edges(es) = l {
-                    for (e, _) in es {
-                        users.entry(*e).or_default().push(fi);
-                    }
-                }
-            }
-        }
+        let users = self.edge_users();
         for fi in 0..self.faces.len() {
             let Some(face) = self.faces.get(fi) else { continue };
             if let BSurface::Sphere { frame, radius } = face.surface.clone() {
@@ -1558,6 +1687,171 @@ impl Assembly<'_> {
             completed += 1;
         }
         Ok(completed)
+    }
+
+    /// The faces each edge bounds and the way each runs it, so a face's neighbours are found
+    /// without a pass over all faces, or over a neighbour's own loops.
+    fn edge_users(&self) -> HashMap<u32, Vec<(usize, bool)>> {
+        let mut users: HashMap<u32, Vec<(usize, bool)>> = HashMap::new();
+        for (fi, f) in self.faces.iter().enumerate() {
+            for l in &f.loops {
+                if let Bound::Edges(es) = l {
+                    for (e, way) in es {
+                        users.entry(*e).or_default().push((fi, *way));
+                    }
+                }
+            }
+        }
+        users
+    }
+
+    /// Settle which side of its loop each face of revolution is on that passes both poles with no
+    /// seam: a lune, up one meridian and down another. STEP has no edge at a pole, so the loop's
+    /// way round alone says which of the two lunes between its meridians the face is. From the
+    /// face alone a right file's wide lune and a narrow one written the wrong way round (its loop,
+    /// or its `same_sense`) are the same, and [`Self::face_extent`] reads both as the narrow one,
+    /// which turns the second over as it should be and made the first its own complement: a
+    /// spline turned 4.7 rad came back as the 1.58 rad left out of it. The faces beside it tell
+    /// them apart, as they do a torus's or a sphere's outside ([`Self::complete_outsides`]): the
+    /// face is taken as its loop says where every flat face and every other part of its surface
+    /// that shares an edge of the loop agrees ([`Self::lune_confirmed`]), at least one of them a
+    /// flat through the axis or such a part. Every other lune stays as it was read. Returns how
+    /// many were settled; a narrow lune written right is among them, and reads the same.
+    pub(crate) fn settle_lunes(&mut self, shells: &[Vec<(u32, bool)>], kind: super::Kind) -> R<usize> {
+        let mut beside = None;
+        let mut settled = 0;
+        for (si, shell) in shells.iter().enumerate() {
+            // A void's shell is written facing either way (#3730), so its sides say nothing of
+            // which way it faces; an outer shell's faces out of the material.
+            let cavity = si > 0 && !matches!(kind, super::Kind::Model);
+            let mut sides: Option<HashMap<usize, bool>> = None;
+            for &(f, _) in shell {
+                let fi = f as usize;
+                let Some(face) = self.faces.get(fi) else { continue };
+                let Some(ax) = axis(&face.surface) else { continue };
+                let (Kind::Revolved(_), [Some(low), Some(high)]) = (&ax.kind, ax.poles) else { continue };
+                let mut lune = None;
+                for l in &face.loops {
+                    let Bound::Edges(es) = l else { continue };
+                    let (mut at_low, mut at_high) = (false, false);
+                    for u in es {
+                        let v = self.start(*u)?;
+                        at_low |= self.at(v, low)?;
+                        at_high |= self.at(v, high)?;
+                    }
+                    if !(at_low && at_high) {
+                        continue;
+                    }
+                    // A loop that runs an edge twice has a seam.
+                    let mut run = HashSet::with_capacity(es.len());
+                    if es.iter().all(|(e, _)| run.insert(*e)) {
+                        lune = Some(es.clone());
+                    }
+                }
+                let Some(lune) = lune else { continue };
+                let beside = beside.get_or_insert_with(|| Beside { users: self.edge_users(), settled: HashMap::new() });
+                let sides = sides.get_or_insert_with(|| shell.iter().map(|&(g, s)| (g as usize, s)).collect());
+                // The answer only decides how the face is read: where it can't be had (a curve
+                // that can't be evaluated) nothing is settled, and the import goes on.
+                if self.lune_confirmed(fi, &lune, &ax, beside, sides, cavity).unwrap_or(false)
+                    && let Some(face) = self.faces.get_mut(fi)
+                {
+                    face.sided = true;
+                    face.extent = None;
+                    settled += 1;
+                }
+            }
+        }
+        Ok(settled)
+    }
+
+    /// The faces beside `lune`, the loop of face `fi` past both poles of its surface about `ax`,
+    /// agree that it runs the right way round; `sides` is each face's side in their shell. Two
+    /// faces of a closed shell run an edge they share against each other. So each flat face
+    /// beside it must run every shared edge against it, its own loops being right
+    /// ([`Self::plane_settled`]), and so must each other part of the same surface, facing the
+    /// same way. One that does not disagrees, and nothing is confirmed. A neighbour on any
+    /// other surface has no way round that is certain, and says nothing.
+    ///
+    /// That settles the loop, not the face's `same_sense`, which turns the lune into the other
+    /// one as well. A flat through the axis settles that: where it lies between the lune and the
+    /// axis, the normal of an outer shell's lune points away from the axis, or the shell is inside
+    /// out there. A flat on the lune's far side (a boss against two walls) allows either, as does
+    /// a `cavity`'s shell, which may face either way, and the file's `same_sense` stands.
+    fn lune_confirmed(&self, fi: usize, lune: &[(u32, bool)], ax: &Axis, beside: &mut Beside, sides: &HashMap<usize, bool>, cavity: bool) -> R<bool> {
+        let (Some(face), Some(&side), [Some(low), Some(high)]) = (self.faces.get(fi), sides.get(&fi), ax.poles) else { return Ok(false) };
+        let surface = SurfaceEval::new(&face.surface)?;
+        let mut confirmed = false;
+        // Each flat beside the lune, with the edges they share and the way the flat runs them.
+        let mut flats: BTreeMap<usize, Vec<(u32, bool)>> = BTreeMap::new();
+        // Whether each neighbour is another part of the lune's surface, compared once.
+        let mut parts: HashMap<usize, bool> = HashMap::new();
+        for &(e, way) in lune {
+            for &(gi, theirs_way) in beside.users.get(&e).into_iter().flatten().filter(|u| u.0 != fi) {
+                let (Some(g), Some(&theirs)) = (self.faces.get(gi), sides.get(&gi)) else { continue };
+                let flat = matches!(g.surface, BSurface::Plane { .. } | BSurface::PlaneThrough { .. });
+                if !flat && !*parts.entry(gi).or_insert_with(|| g.surface == face.surface) {
+                    continue;
+                }
+                if (way == side) == (theirs_way == theirs) || (!flat && g.forward != face.forward) {
+                    return Ok(false);
+                }
+                if flat {
+                    flats.entry(gi).or_default().push((e, theirs_way));
+                } else {
+                    confirmed = true;
+                }
+            }
+        }
+        for (gi, shared) in flats {
+            let normal = match self.faces.get(gi).map(|g| &g.surface) {
+                Some(BSurface::Plane { u_axis, v_axis, .. }) => Some(Vec3::from(*u_axis).cross(Vec3::from(*v_axis))),
+                Some(s) => SurfaceEval::new(s)?.derivs(0.0, 0.0).map(|(_, u, v)| u.cross(v)),
+                None => None,
+            };
+            if !*beside.settled.entry(gi).or_insert_with(|| self.plane_settled(gi)) {
+                return Ok(false);
+            }
+            // The flat's inside is `normal` × the way its loop runs. Summed along the shared
+            // edges, its part away from the axis says which side of them the flat is on; at the
+            // farthest point from the axis, its part along the lune's normal, which way that one
+            // points.
+            let Some(normal) = normal.and_then(|n| n.normalized()) else { return Ok(false) };
+            let (mut outward, mut widest) = (0.0, None::<(f64, f64)>);
+            let mut through_axis = normal.dot(high - low).abs() <= self.tol;
+            for (e, way) in shared {
+                let edge = self.edges.get(e as usize).ok_or("edge reference")?;
+                let curve = CurveEval::new(&edge.curve).map_err(|m| m.to_string())?;
+                let [lo, hi] = if way { edge.interval } else { [edge.interval[1], edge.interval[0]] };
+                let points: Vec<Vec3> =
+                    (0..=SAMPLES).map(|k| curve.point(lo + (hi - lo) * k as f64 / SAMPLES as f64).ok_or("edge point")).collect::<Result<_, _>>()?;
+                for w in points.windows(3) {
+                    let [a, p, b] = w else { continue };
+                    let d = *p - low;
+                    let radial = d - ax.z * d.dot(ax.z);
+                    let reach = radial.len();
+                    through_axis &= d.dot(normal).abs() <= self.tol.max(edge.tolerance);
+                    let inside = normal.cross(*b - *a);
+                    if reach > self.tol {
+                        outward += inside.dot(radial) / reach;
+                    }
+                    if widest.is_none_or(|(r, _)| reach > r)
+                        && let Some((_, u, v)) = surface.project(*p, None, f64::INFINITY).and_then(|q| surface.derivs(q[0], q[1]))
+                    {
+                        widest = Some((reach, u.cross(v).dot(inside) * if side { 1.0 } else { -1.0 }));
+                    }
+                }
+            }
+            if !through_axis {
+                continue;
+            }
+            let Some((_, along)) = widest else { return Ok(false) };
+            if !cavity && outward < 0.0 && along > 0.0 {
+                return Ok(false);
+            }
+            confirmed = true;
+        }
+        Ok(confirmed)
     }
 
     /// The two full-circle seams bound one period in each direction, about the natural normal.
@@ -1673,14 +1967,14 @@ impl Assembly<'_> {
         &self,
         fi: usize,
         loops: &[Vec<(u32, bool)>],
-        users: &HashMap<u32, Vec<usize>>,
+        users: &HashMap<u32, Vec<(usize, bool)>>,
         sides: &HashMap<usize, bool>,
         same: impl Fn(&BSurface) -> bool,
     ) -> bool {
         let Some(forward) = self.faces.get(fi).map(|f| f.forward) else { return false };
         let mut planes: Vec<usize> = Vec::new();
         for &(e, _) in loops.iter().flatten() {
-            for &gi in users.get(&e).into_iter().flatten() {
+            for &(gi, _) in users.get(&e).into_iter().flatten() {
                 let Some(g) = self.faces.get(gi).filter(|_| gi != fi) else { continue };
                 if g.forward == forward && same(&g.surface) {
                     return true;
@@ -1781,16 +2075,25 @@ impl Assembly<'_> {
     /// same surface) to put the upper pole inside the patch, towards the loop's mean point, and
     /// its x axis through the loop's first vertex: the loop then runs once round the axis the
     /// way u falls, so the face covers the lower pole, and gets its seam to it as a cap bounded
-    /// by one circle does ([`Self::add_seams`]). Returns whether it was completed.
+    /// by one circle does ([`Self::add_seams`]). Returns whether it was completed. A face with a
+    /// vertex loop among its bounds is [`Self::complete_sphere_round_holes`]'s: the vertex says
+    /// which side of its loops the face is, so no neighbour has to. One with a slit among them is
+    /// [`Self::complete_sphere_round_slit`]'s, for the same reason.
     fn complete_sphere_outside(
         &mut self,
         fi: usize,
         frame: &Frame,
         radius: f64,
-        users: &HashMap<u32, Vec<usize>>,
+        users: &HashMap<u32, Vec<(usize, bool)>>,
         sides: &HashMap<usize, bool>,
     ) -> R<bool> {
         let Some(face) = self.faces.get(fi) else { return Ok(false) };
+        if face.loops.iter().any(|l| matches!(l, Bound::Vertex(_))) {
+            return self.complete_sphere_round_holes(fi, frame, radius);
+        }
+        if face.loops.len() > 1 {
+            return self.complete_sphere_round_slit(fi, frame, radius, users);
+        }
         let [Bound::Edges(l)] = face.loops.as_slice() else { return Ok(false) };
         if l.is_empty() || super::seam_only(l) {
             return Ok(false);
@@ -1798,49 +2101,27 @@ impl Assembly<'_> {
         let l = l.clone();
         let o = Vec3::from(frame.origin);
         let (x, y) = (Vec3::from(frame.x_axis), Vec3::from(frame.y_axis));
-        let z = x.cross(y);
-        // The loop's samples: their points, and as (longitude, latitude) on the sphere, the
-        // longitude unwrapped along it.
-        let (mut points, mut path): (Vec<Vec3>, Vec<[f64; 2]>) = (Vec::new(), Vec::new());
-        for &(e, forward) in &l {
-            let edge = self.edges.get(e as usize).ok_or("edge reference")?;
-            let c = CurveEval::new(&edge.curve).map_err(|m| m.to_string())?;
-            let [lo, hi] = edge.interval;
-            for k in 0..SAMPLES {
-                let s = k as f64 / SAMPLES as f64;
-                let t = if forward { lo + (hi - lo) * s } else { hi - (hi - lo) * s };
-                let p = c.point(t).ok_or("edge point")?;
-                points.push(p);
-                let d = p - o;
-                let h = d.dot(z);
-                let q = [det::atan2(d.dot(y), d.dot(x)), det::atan2(h, (d - z * h).len())];
-                let q = match path.last() {
-                    Some(l) => [l[0] + wrap(q[0] - l[0]), q[1]],
-                    None => q,
-                };
-                path.push(q);
+        // A loop that turns back along one edge at a pole has the sphere's seam already.
+        let z = x.cross(y) * radius;
+        for (&(e, way), &(next, back)) in l.iter().zip(l.iter().cycle().skip(1)) {
+            let v = self.start((next, back))?;
+            if e == next && way != back && (self.at(v, o + z)? || self.at(v, o - z)?) {
+                return Ok(false);
             }
         }
-        let (Some(first), Some(last)) = (path.first(), path.last()) else { return Ok(false) };
-        // Back to the start: a loop that winds round the axis encloses a pole, not a patch.
-        let back = [last[0] + wrap(first[0] - last[0]), first[1]];
-        if (back[0] - first[0]).abs() > PI {
-            return Ok(false);
-        }
-        // Twice the signed area in (longitude, latitude): the sphere's natural normal is
-        // ∂u × ∂v, outward, and the loop is kept about it.
-        let mut twice = 0.0;
-        for (a, b) in path.iter().zip(path.iter().skip(1).chain(std::iter::once(&back))) {
-            twice += a[0] * b[1] - b[0] * a[1];
-        }
+        let Some((points, twice)) = self.sphere_patch(&l, o, x, y, radius)? else { return Ok(false) };
         let tol = self.tol;
         let same =
             |s: &BSurface| matches!(s, BSurface::Sphere { frame: f, radius: r } if Vec3::from(f.origin).dist(o) <= tol && (r - radius).abs() <= tol);
-        if !(twice < 0.0) || !self.patch_beside(fi, std::slice::from_ref(&l), users, sides, same) {
+        if twice.is_some_and(|a| !(a < 0.0)) || !self.patch_beside(fi, std::slice::from_ref(&l), users, sides, same) {
             return Ok(false);
         }
-        // The new axis, towards the loop's mean point, and the x axis through its first vertex.
+        // The new axis, towards the loop's mean point, and the x axis through its first vertex. A
+        // great circle's mean is the centre: it has no side that is the patch.
         let mean = points.iter().fold(Vec3::ZERO, |s, p| s + (*p - o)) * (1.0 / points.len() as f64);
+        if !(mean.len() > tol) {
+            return Ok(false);
+        }
         let Some(up) = mean.normalized() else { return Ok(false) };
         let start = self.vpoint(self.start(*l.first().ok_or("empty loop")?)?)? - o;
         let Some(ex) = (start - up * start.dot(up)).normalized() else { return Ok(false) };
@@ -1864,6 +2145,258 @@ impl Assembly<'_> {
         let seated = BSurface::Sphere { frame: Frame { origin: frame.origin, x_axis: arr(ex), y_axis: arr(ey) }, radius };
         let Some(face) = self.faces.get_mut(fi) else { return Ok(false) };
         face.surface = seated;
+        face.extent = None;
+        Ok(true)
+    }
+
+    /// Loop `l` on the sphere about `o` whose frame's axes are `x` and `y`, where it encloses a
+    /// patch: its samples' points, and twice the area it encloses in (longitude, latitude), the
+    /// longitude unwrapped along it. The sphere's natural normal is ∂u × ∂v, outward, so a loop
+    /// that runs clockwise about it has a negative area. `None` for a loop that winds round the
+    /// axis: it encloses a pole, not a patch. No area for a loop through a pole: every longitude
+    /// is the pole, so the one measured there, and the way round taken past it, is rounding (#31934).
+    fn sphere_patch(&self, l: &[(u32, bool)], o: Vec3, x: Vec3, y: Vec3, radius: f64) -> R<Option<(Vec<Vec3>, Option<f64>)>> {
+        let z = x.cross(y);
+        let mut through_pole = false;
+        let (mut points, mut path): (Vec<Vec3>, Vec<[f64; 2]>) = (Vec::new(), Vec::new());
+        for &(e, forward) in l {
+            let edge = self.edges.get(e as usize).ok_or("edge reference")?;
+            let c = CurveEval::new(&edge.curve).map_err(|m| m.to_string())?;
+            let [lo, hi] = edge.interval;
+            for pole in [o + z * radius, o - z * radius] {
+                through_pole = through_pole || self.at(self.start((e, forward))?, pole)? || self.through_at(e, pole)?.is_some();
+            }
+            for k in 0..SAMPLES {
+                let s = k as f64 / SAMPLES as f64;
+                let t = if forward { lo + (hi - lo) * s } else { hi - (hi - lo) * s };
+                let p = c.point(t).ok_or("edge point")?;
+                points.push(p);
+                let d = p - o;
+                let h = d.dot(z);
+                let q = [det::atan2(d.dot(y), d.dot(x)), det::atan2(h, (d - z * h).len())];
+                let q = match path.last() {
+                    Some(l) => [l[0] + wrap(q[0] - l[0]), q[1]],
+                    None => q,
+                };
+                path.push(q);
+            }
+        }
+        if through_pole {
+            return Ok(Some((points, None)));
+        }
+        let (Some(first), Some(last)) = (path.first(), path.last()) else { return Ok(None) };
+        // Back to the start.
+        let back = [last[0] + wrap(first[0] - last[0]), first[1]];
+        if (back[0] - first[0]).abs() > PI {
+            return Ok(None);
+        }
+        let mut twice = 0.0;
+        for (a, b) in path.iter().zip(path.iter().skip(1).chain(std::iter::once(&back))) {
+            twice += a[0] * b[1] - b[0] * a[1];
+        }
+        Ok(Some((points, Some(twice))))
+    }
+
+    /// Complete face `fi`, on the sphere about `frame` of `radius`, when one of its bounds is a slit
+    /// that is not the sphere's seam (a part of a meridian, or of any other curve, out and back,
+    /// #34295) and the others are edge loops that each enclose a patch and run clockwise about the
+    /// sphere's outward normal. The slit encloses nothing, so it is left out of the face
+    /// ([`Self::drop_inner_slits`]); but it lies on the face, so it says which side of the loops
+    /// the face is, as a vertex loop does ([`Self::complete_sphere_round_holes`]). Without it the
+    /// face was taken for what one of its loops encloses, and turned over.
+    ///
+    /// The sphere is turned (any frame about its centre is the same surface) to put its upper pole
+    /// at a point of the slit. About that axis a loop that does not wind has both poles on one
+    /// side, so run clockwise it is a hole of the face, and a loop that winds the way u rises has
+    /// the upper pole on its left, the face's side. Where no loop winds, the face gets the
+    /// sphere's seam as its outer bound, clear of its loops; where one does, the face is a cap
+    /// round the upper pole, and gets its seam to it later ([`Self::add_seams`]). Points along the
+    /// slit are tried until one settles it.
+    ///
+    /// Every other mix is left as read: a loop that winds round the file's own axis (its way round
+    /// says which pole the face covers), a loop that runs counter-clockwise, and a slit inside a
+    /// loop's patch (the loop is written the wrong way round, and turning the face over is right).
+    /// Returns whether the face was completed.
+    fn complete_sphere_round_slit(&mut self, fi: usize, frame: &Frame, radius: f64, users: &HashMap<u32, Vec<(usize, bool)>>) -> R<bool> {
+        let Some(face) = self.faces.get(fi) else { return Ok(false) };
+        let (mut slits, mut loops): (Vec<(usize, Vec<(u32, bool)>)>, Vec<(usize, Vec<(u32, bool)>)>) = (Vec::new(), Vec::new());
+        for (li, l) in face.loops.iter().enumerate() {
+            let Bound::Edges(es) = l else { return Ok(false) };
+            let alone = |e: u32| users.get(&e).is_some_and(|f| f.len() == 2 && f.iter().all(|&(g, _)| g == fi));
+            match slit_path(es) {
+                Some(path) if es.iter().all(|(e, _)| alone(*e)) => slits.push((li, path)),
+                _ if es.is_empty() || super::seam_only(es) => return Ok(false),
+                _ => loops.push((li, es.clone())),
+            }
+        }
+        // A slit still marked outer is the sphere's seam ([`Self::mark_seam_outer`]).
+        if slits.is_empty() || loops.is_empty() || slits.iter().any(|(li, _)| face.outer == Some(*li)) {
+            return Ok(false);
+        }
+        let o = Vec3::from(frame.origin);
+        let (x, y) = (Vec3::from(frame.x_axis), Vec3::from(frame.y_axis));
+        for (_, l) in &loops {
+            if !self.sphere_patch(l, o, x, y, radius)?.is_some_and(|(_, twice)| twice.is_none_or(|a| a < 0.0)) {
+                return Ok(false);
+            }
+        }
+        let mut points = Vec::new();
+        for (e, _) in slits.iter().flat_map(|(_, path)| path).take(MAX_SLIT_POINTS) {
+            let edge = self.edges.get(*e as usize).ok_or("edge reference")?;
+            let c = CurveEval::new(&edge.curve).map_err(|m| m.to_string())?;
+            let [lo, hi] = edge.interval;
+            for s in [0.5, 0.25, 0.75] {
+                points.push(c.point(lo + (hi - lo) * s).ok_or("edge point")?);
+            }
+        }
+        for p in points.into_iter().take(MAX_SLIT_POINTS) {
+            let Some(up) = (p - o).normalized() else { continue };
+            // Any x axis square to it: the file's own where it is farthest from it.
+            let towards = [x, y, x.cross(y)].into_iter().min_by(|a, b| a.dot(up).abs().total_cmp(&b.dot(up).abs()));
+            let Some((z, x)) = towards.and_then(|t| crate::kernel::square_frame(up, t)) else { continue };
+            let y = z.cross(x);
+            let seated = Frame { origin: frame.origin, x_axis: arr(x), y_axis: arr(y) };
+            let surface = BSurface::Sphere { frame: seated.clone(), radius };
+            let eval = SurfaceEval::new(&surface).map_err(|e| e.to_string())?;
+            let Some(ax) = axis(&surface) else { continue };
+            let poles = [o - z * radius, o + z * radius];
+            let (mut round, mut settled) = (None, true);
+            for (li, l) in &loops {
+                settled = settled
+                    && match self.winding(&eval, l, [Some(TAU), None], &poles)?[0] {
+                        0 => self.sphere_patch(l, o, x, y, radius)?.is_some_and(|(_, twice)| twice.is_some_and(|a| a < 0.0)),
+                        1 => round.replace(*li).is_none() && !self.through_pole(l, &ax),
+                        _ => false,
+                    };
+            }
+            if !settled {
+                continue;
+            }
+            if let Some(li) = round {
+                let Some(face) = self.faces.get_mut(fi) else { return Ok(false) };
+                face.surface = surface;
+                face.extent = None;
+                face.outer = Some(li);
+                return Ok(true);
+            }
+            let holes: Vec<Vec<(u32, bool)>> = loops.iter().map(|(_, l)| l.clone()).collect();
+            let Some((seam, seated)) = self.sphere_seam_clear_of(&holes, &seated, z, radius, &[])? else { continue };
+            let Some(face) = self.faces.get_mut(fi) else { return Ok(false) };
+            face.loops.splice(0..0, seam);
+            face.outer = Some(0);
+            face.surface = BSurface::Sphere { frame: seated, radius };
+            face.extent = None;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// The seam of the sphere about `frame` (its axis along `unit`) of `radius`, clear of `loops`:
+    /// the meridian from pole to pole, out and back, and the frame it is the start of. It stays
+    /// where the frame has it when no loop reaches that angle about the axis; else the frame is
+    /// turned about its axis to the middle of the widest range of angles no loop reaches. Both are
+    /// decided on the angles the loops' Bézier pieces reach, widened by their rounding and the
+    /// tolerance ([`Perpendicular::pieces`], as a band's seam is kept clear of its other loops): a
+    /// loop through a pole reaches every angle. `at` are the vertices the file has at the poles,
+    /// which the seam ends on. `None` where the loops leave no angle clear.
+    fn sphere_seam_clear_of(
+        &mut self,
+        loops: &[Vec<(u32, bool)>],
+        frame: &Frame,
+        unit: Vec3,
+        radius: f64,
+        at: &[u32],
+    ) -> R<Option<(Vec<Bound>, Frame)>> {
+        let o = Vec3::from(frame.origin);
+        let x = Vec3::from(frame.x_axis);
+        let z = x.cross(Vec3::from(frame.y_axis));
+        let about = Perpendicular::about(o, unit);
+        let mut arcs = Vec::new();
+        for &(e, _) in loops.iter().flatten() {
+            let edge = self.edges.get(e as usize).ok_or("edge reference")?;
+            arcs.extend(about.pieces(&edge.curve, edge.interval, self.tol).iter().map(Piece::blocked));
+        }
+        let blocked = Blocked { arcs };
+        let (frame, z, x) = if blocked.clear(about.angle(o + x)) {
+            (frame.clone(), z, x)
+        } else {
+            let Some(angle) = blocked.widest_clear() else { return Ok(None) };
+            let towards = about.x * det::cos(angle) + about.y * det::sin(angle);
+            let Some((z, x)) = crate::kernel::square_frame(unit, towards) else { return Ok(None) };
+            // The poles are the same points; a vertex at one stays within its reach of it.
+            for &v in at {
+                if self.sphere_pole(v, o, z, radius)?.is_none() {
+                    return Ok(None);
+                }
+            }
+            (Frame { origin: frame.origin, x_axis: arr(x), y_axis: arr(z.cross(x)) }, z, x)
+        };
+        let poles: Vec<Bound> = at.iter().map(|v| Bound::Vertex(*v)).collect();
+        let seam = self.whole_sphere(frame.origin, arr(z), arr(x), radius, &poles)?;
+        Ok(Some((seam, frame)))
+    }
+
+    /// Which pole (0: south, 1: north) of the sphere about `o`, its axis `z`, vertex `v` is at.
+    fn sphere_pole(&self, v: u32, o: Vec3, z: Vec3, radius: f64) -> R<Option<usize>> {
+        let vertex = self.vertices.get(v as usize).ok_or("vertex reference")?;
+        let (p, reach) = (Vec3::from(vertex.point), vertex.tolerance.max(self.tol));
+        Ok([o - z * radius, o + z * radius].iter().position(|q| q.dist(p) <= reach))
+    }
+
+    /// Complete face `fi`, on the sphere about `frame` of `radius`, when its bounds are vertex
+    /// loops at the sphere's poles and edge loops that each enclose a patch and run clockwise
+    /// about the sphere's outward normal (#7075): a ball with holes that all miss its sphere's
+    /// seam, which OpenCASCADE writes as a vertex loop at the pole and one loop for each hole,
+    /// with no seam edge. A vertex loop is on its face, so the face holds the pole, and a loop
+    /// that does not go round the axis has both poles on one side: the face is the sphere less
+    /// the patches, all its loops holes. No loop winds, so it got no seam, and with no outer
+    /// loop one hole was read as it, the face turned over and the other holes run backwards (a
+    /// refused shell, or the patch inside the one hole for the face).
+    ///
+    /// The face gets the sphere's own seam as its outer bound: the meridian from pole to pole,
+    /// out and back, through the pole's vertex ([`Assembly::whole_sphere`]), and the vertex
+    /// loops leave it. The seam is kept clear of the loops ([`Self::sphere_seam_clear_of`]).
+    ///
+    /// Every other mix is left as read: a vertex loop off the poles (one round rim beside it
+    /// has turned the sphere's axis into its hole in [`Assembly::add_face`], and gets its seam
+    /// to the pole), a loop round the axis, a loop running counter-clockwise, or loops that
+    /// leave no angle clear between them. Returns whether the face was completed.
+    fn complete_sphere_round_holes(&mut self, fi: usize, frame: &Frame, radius: f64) -> R<bool> {
+        let Some(face) = self.faces.get(fi) else { return Ok(false) };
+        let o = Vec3::from(frame.origin);
+        let (x, y) = (Vec3::from(frame.x_axis), Vec3::from(frame.y_axis));
+        let z = x.cross(y);
+        let Some(unit) = z.normalized() else { return Ok(false) };
+        let (mut at, mut loops): (Vec<u32>, Vec<Vec<(u32, bool)>>) = (Vec::new(), Vec::new());
+        let mut held = [false; 2];
+        for l in &face.loops {
+            match l {
+                Bound::Vertex(v) => {
+                    // One vertex loop at a pole at most: two there bound nothing more.
+                    let Some(slot) = self.sphere_pole(*v, o, z, radius)?.and_then(|k| held.get_mut(k)) else { return Ok(false) };
+                    if std::mem::replace(slot, true) {
+                        return Ok(false);
+                    }
+                    at.push(*v);
+                }
+                Bound::Edges(es) if es.is_empty() || super::seam_only(es) => return Ok(false),
+                Bound::Edges(es) => loops.push(es.clone()),
+            }
+        }
+        if at.is_empty() || loops.is_empty() {
+            return Ok(false);
+        }
+        // Every loop is a hole: it encloses a patch, clockwise about the outward normal.
+        for l in &loops {
+            if !self.sphere_patch(l, o, x, y, radius)?.is_some_and(|(_, twice)| twice.is_some_and(|a| a < 0.0)) {
+                return Ok(false);
+            }
+        }
+        let Some((seam, frame)) = self.sphere_seam_clear_of(&loops, frame, unit, radius, &at)? else { return Ok(false) };
+        let Some(face) = self.faces.get_mut(fi) else { return Ok(false) };
+        face.loops = seam.into_iter().chain(loops.into_iter().map(Bound::Edges)).collect();
+        face.outer = Some(0);
+        face.surface = BSurface::Sphere { frame, radius };
         face.extent = None;
         Ok(true)
     }
@@ -2166,7 +2699,14 @@ impl Assembly<'_> {
     /// Every point of the path's edges lies on one meridian of the surface (the spline's
     /// boundary column for [`Kind::Iso`]), the poles apart.
     fn on_meridian(&self, path: &[(u32, bool)], ax: &Axis, eval: &SurfaceEval) -> R<bool> {
-        let u_ref = match ax.kind {
+        let Some(u) = self.meridian_of(path, ax, eval)? else { return Ok(false) };
+        self.on_meridian_at(path, ax, eval, u)
+    }
+
+    /// The longitude of the meridian the path's edges would lie on (the spline's boundary column
+    /// for [`Kind::Iso`]); `None` for a path with no point off the poles.
+    fn meridian_of(&self, path: &[(u32, bool)], ax: &Axis, eval: &SurfaceEval) -> R<Option<f64>> {
+        Ok(match ax.kind {
             Kind::Iso { start, .. } => Some(start),
             _ => {
                 // Choose the reference longitude at the non-pole sample farthest from the axis so
@@ -2190,9 +2730,7 @@ impl Assembly<'_> {
                 }
                 best.and_then(|(_, p)| eval.project(p, None, f64::INFINITY).map(|q| q[0]))
             }
-        };
-        let Some(u) = u_ref else { return Ok(false) };
-        self.on_meridian_at(path, ax, eval, u)
+        })
     }
 
     /// Every non-pole sample of `path`'s edges lies on meridian `u` within each edge's tolerance.
@@ -3363,9 +3901,9 @@ impl Perpendicular {
         cuts.extend(knots.iter().copied().filter(|k| *k > a && *k < b));
         cuts.push(b);
         cuts.dedup();
-        // A piece that reaches half a turn about the axis (a closed spline of two pieces, each
-        // half way round: a cylinder's end as some exporters write it) has no arc of its own:
-        // halved, exactly, until each part has.
+        // A piece that reaches half a turn about the axis, or comes within the tolerance of it (a
+        // closed spline of two pieces, each half way round: a cylinder's end as some exporters
+        // write it), has no arc of its own: halved, exactly, until each part has.
         let mut todo: Vec<(f64, f64, u32)> = cuts.windows(2).rev().filter_map(|w| if let &[s, t] = w { Some((s, t, 0)) } else { None }).collect();
         let mut out = Vec::new();
         while let Some((s, t, halvings)) = todo.pop() {
@@ -3404,7 +3942,10 @@ impl Perpendicular {
     /// rounding (each angle's `atan2` and coordinates, `γ` of the operations at the points'
     /// distance over their radius) and `tol` at the smallest radius the points' hull reaches (the
     /// least radius times the cosine of half the arc, as their convex hull lies within the wedge).
-    /// `None` when a point is not finite or on the axis, or they reach half a turn.
+    /// `None` when a point is not finite or on the axis, or they reach half a turn, or their hull
+    /// comes within `tol` of the axis: there `tol` is every angle, so the points have no arc (a
+    /// piece going half way round whose end angle is a rounding short of it would get its arc
+    /// widened to the whole turn).
     pub(crate) fn span(&self, points: &[Vec3], tol: f64) -> Option<([f64; 2], f64)> {
         let first = *points.first()?;
         let a0 = self.angle(first);
@@ -3429,7 +3970,7 @@ impl Perpendicular {
         }
         let r = least * det::cos(0.5 * (hi - lo));
         let pad = gamma(16) * (PI + far) + if tol > 0.0 { tol / r } else { 0.0 };
-        (pad.is_finite() && r > 0.0).then_some(([a0 + lo, a0 + hi], pad))
+        (pad.is_finite() && r > tol.max(0.0)).then_some(([a0 + lo, a0 + hi], pad))
     }
 
     /// A vertex loop's point as a blocked arc: its angle, widened as [`Self::span`] widens one.
@@ -3712,6 +4253,16 @@ impl Blocked {
                 *h = [last[0] - TAU, h[1].max(last[1] - TAU)];
             }
         }
+        // The first arc, run back from 0 by the one it took in, may now reach over the arcs
+        // after it: those are part of it, not the start of a gap.
+        let mut joined: Vec<[f64; 2]> = Vec::new();
+        for [a, b] in merged {
+            match joined.last_mut() {
+                Some(last) if a <= last[1] => last[1] = last[1].max(b),
+                _ => joined.push([a, b]),
+            }
+        }
+        let merged = joined;
         let first = *merged.first()?;
         let mut best: Option<(f64, f64)> = None;
         for (k, m) in merged.iter().enumerate() {
@@ -3728,6 +4279,24 @@ impl Blocked {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An arc that runs past the whole turn over the first arcs takes them in, and with them
+    /// every arc its far end reaches: [−30°, 120°] over [0°, 6°] and [30°, 36°]. Beside
+    /// [150°, 290°] that leaves 120° to 150° and 290° to 330° clear, so the widest clear range
+    /// has its middle at 310°. The arc at 30° was left standing as the start of a range from
+    /// 36° to 150°, whose middle, 93°, lies in the first arc (found in review of #7075).
+    #[test]
+    fn the_widest_clear_range_is_clear_of_an_arc_that_wraps_over_others() {
+        let arcs: Vec<[f64; 2]> = [[-30.0_f64, 120.0], [0.0, 6.0], [30.0, 36.0], [150.0, 290.0]].iter().map(|a| a.map(f64::to_radians)).collect();
+        for turn in 0..4 {
+            let mut arcs = arcs.clone();
+            arcs.rotate_left(turn);
+            let blocked = Blocked { arcs };
+            let middle = blocked.widest_clear().unwrap();
+            assert!(blocked.clear(middle), "{turn}: {} degrees lies in an arc", middle.to_degrees());
+            assert!((middle - 310.0_f64.to_radians()).abs() < 1e-12, "{turn}: {} degrees", middle.to_degrees());
+        }
+    }
 
     #[test]
     fn a_spline_rim_with_an_excursion_between_eighths_is_not_a_pole() {

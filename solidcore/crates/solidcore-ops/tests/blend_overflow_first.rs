@@ -239,11 +239,110 @@ fn a_plate_s_whole_top_rounded_past_its_thickness_is_trimmed_at_its_bottom() {
     }
 }
 
+/// A plate 60 x 40 x 20 with a ball of radius `r` cut out of its top, the ball's centre in the
+/// top face `gap` from the plate's side at `side` degrees about z (a multiple of 90), and the
+/// indices of the pocket's rim's arcs.
+#[allow(clippy::disallowed_methods)] // the test's own set-up, not ops computing geometry
+fn open_ball_pocket(r: f64, gap: f64, side: f64) -> (Body, Vec<usize>) {
+    let (sin, cos) = side.to_radians().sin_cos();
+    let centre = [(30.0 - gap) * cos.round(), (20.0 - gap) * sin.round(), 20.0];
+    let plate = solidcore_ops::make_box([-30.0, -20.0, 0.0], [60.0, 40.0, 20.0]).unwrap();
+    let ball = solidcore_ops::make_sphere(centre, r).unwrap();
+    let b = solidcore_ops::boolean::boolean(plate, ball, solidcore_ops::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let at: Vec<[f64; 3]> = (0..72)
+        .map(|i| {
+            let (s, c) = f64::from(5 * i + 2).to_radians().sin_cos();
+            [centre[0] + r * c, centre[1] + r * s, 20.0]
+        })
+        .filter(|p| p[0].abs() < 30.0 && p[1].abs() < 20.0)
+        .collect();
+    let mut edges = edges_at(&b.to_smb(false).unwrap(), &at);
+    edges.sort_unstable();
+    edges.dedup();
+    (b, edges)
+}
+
+/// What a chamfer `d` takes off the rim of [`open_ball_pocket`]: at the depth `z` the chamfer's
+/// cone has a circle that runs from `r + d` on the face to `r cos(t)` at `r sin(t)`, the chord
+/// `d` from the rim round the ball (`t = 2 asin(d / 2r)`), and the ball one of radius
+/// `sqrt(r^2 - z^2)`; both are cut off at the side, `gap` from the centre. Simpson's rule over
+/// the depth.
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn open_ball_pocket_chamfer(r: f64, gap: f64, d: f64) -> f64 {
+    let inside = |rho: f64| {
+        let past = if rho > gap {
+            rho * rho * (gap / rho).acos() - gap * (rho * rho - gap * gap).sqrt()
+        } else {
+            0.0
+        };
+        std::f64::consts::PI * rho * rho - past
+    };
+    let (sin, cos) = (2.0 * (d / (2.0 * r)).asin()).sin_cos();
+    let n = 20_000;
+    let step = r * sin / f64::from(n);
+    (0..=n)
+        .map(|i| {
+            let weight = match i {
+                0 => 1.0,
+                _ if i == n => 1.0,
+                _ if i % 2 == 1 => 4.0,
+                _ => 2.0,
+            };
+            let z = step * f64::from(i);
+            let cone = r + d + (r * cos - r - d) * z / (r * sin);
+            weight * step / 3.0 * (inside(cone) - inside((r * r - z * z).sqrt()))
+        })
+        .sum()
+}
+
+/// Chamfers the pocket's rim by `d` and holds the result to the closed form, with one face more
+/// for each of the rim's arcs and no other.
+fn chamfer_open_ball_pocket(r: f64, gap: f64, side: f64, d: f64) {
+    let case = format!("ball {r}, {gap} from the side at {side} degrees, chamfer {d}");
+    let (b, edges) = open_ball_pocket(r, gap, side);
+    let (faces, before) = (b.counts().unwrap()[0], b.volume(1e-10).unwrap());
+    let sizes = vec![d; edges.len()];
+    let refused = blend(&b, Blend::Chamfer, &edges, &sizes, &[], Corners::Filled).err();
+    assert!(refused.is_none(), "{case}: {refused:?}");
+    assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{case}");
+    let (taken, want) = (
+        before - b.volume(1e-10).unwrap(),
+        open_ball_pocket_chamfer(r, gap, d),
+    );
+    assert!(
+        (taken - want).abs() <= 1e-6 * want,
+        "{case}: it took off {taken}, not {want}"
+    );
+    assert_eq!(b.counts().unwrap()[0], faces + edges.len(), "{case}");
+}
+
+/// The rim of a ball's pocket that opens through a plate's side, chamfered so wide that the
+/// chamfer's edge on the ball no longer reaches the side while the ball still does (#32020): the
+/// chamfer takes the whole edge between the ball and the side, and its two ends meet past it.
+/// Each end was closed with a flat cap where its edge on the ball comes nearest the side: a thin
+/// piece of wall between the two caps stayed, or a wall of no thickness where they coincide. On
+/// the sides away from the ball's seam; at every side, as the app builds it:
+/// `kernel-solidcore`'s `a_chamfer_past_a_ball_pocket_s_opening_leaves_no_wall_in_it`.
+#[test]
+fn a_chamfer_past_a_ball_pocket_s_opening_leaves_no_wall_in_it() {
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    for side in [90.0, 180.0, 270.0] {
+        for d in [3.3, 3.5, 3.8] {
+            chamfer_open_ball_pocket(5.0, 4.0, side, d);
+        }
+    }
+}
+
 /// The same plate's front side alone, rounded 1.3, is refused naming the radius that fits: its
 /// round would overflow the wall and run on past its ends onto the corners' cylindrical walls,
-/// which do not cut it (an open end is cut only by a plane). The largest radius that fits keeps
-/// its rail on the wall: the thickness less the fit margin (a thousand of the edge's
-/// tolerances, 0.01 here), 1.09, which builds.
+/// which do not cut it (an open end is cut only by a plane). A radius that fits keeps its rail
+/// on the wall, so is under the thickness: the kernel's estimate is the thickness less the fit
+/// margin (a thousand of the edge's tolerances, 0.01 here), 1.09, and the size named is the
+/// one next under the thickness that a search for the largest takes (its steps are 0.001 for
+/// a round asked at 1.3), 1.099, which builds (#27832: the refusal named 1.09 and the search
+/// then built 1.099).
 #[test]
 fn a_plate_s_side_alone_rounded_past_its_thickness_is_refused_naming_its_thickness() {
     use solidcore_ops::{Error, FitKind};
@@ -260,10 +359,12 @@ fn a_plate_s_side_alone_rounded_past_its_thickness_is_refused_naming_its_thickne
         other => panic!("{other:?}"),
     };
     let margin = 1000.0 * edge_tolerance(&b.to_smb(false).unwrap(), front);
+    let step = solidcore_ops::fit_step(1.3);
+    assert!(step < margin, "{step} {margin}");
     assert!(
-        (size - (h - margin)).abs() <= 1e-10,
+        (size - (h - step)).abs() <= 1e-10,
         "{size} against {}",
-        h - margin
+        h - step
     );
     blend(&b, Blend::Round, &[front], &[size], &[], Corners::Filled).unwrap();
     assert!(b.check(CheckLevel::All).unwrap().is_valid());
@@ -288,9 +389,11 @@ fn a_plate_s_corner_arc_alone_reports_the_radius_that_fits() {
         }) => size,
         other => panic!("{other:?}"),
     };
+    // under the thickness by a step of a search for the largest (0.001 for a round asked at
+    // 1.3), not by the kernel's margin (0.01), which that search then passed (#27832)
     let margin = 1000.0 * edge_tolerance(&b.to_smb(false).unwrap(), arc);
-    assert!((size - (h - margin)).abs() <= 1e-12, "size {size}");
-    assert!((size - 1.09).abs() <= 1e-12, "size {size}");
+    assert!(size > h - margin && size < h, "size {size}");
+    assert!((size - 1.099).abs() <= 1e-12, "size {size}");
     let made = blend(&b, Blend::Round, &[arc], &[size], &[], Corners::Filled).unwrap();
     assert_eq!(made.dropped, vec![false]);
     assert!(b.check(CheckLevel::All).unwrap().is_valid());

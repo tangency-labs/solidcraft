@@ -133,6 +133,14 @@
 //!   interval-intersection errors, as the fork does; upstream drops them and installs
 //!   unset intersections. Earlier successful edits and parameter snapping remain;
 //!   the operation is not transactional.
+//! - **The cubic round a rail crossing (solidcore-native, #29150).**
+//!   `sm_CreateCubicRailRailInterpolant`'s curve is [`cubic_rail_rail_curve`]: a cubic
+//!   whose handles lie on the two tangent lines, the bulge factor of the way to the rails'
+//!   crossing, the same from either end. Upstream builds it with degree 2 over a cubic's
+//!   knots (one handle is then dropped, by which rail comes first) and scales the handles
+//!   by the lengths of the derivative vectors it is given: at one end of a rib's tip the
+//!   curve left the face and the corner did not return, at the mirror end it doubled back
+//!   and the corner was refused.
 //! - **Arguments.** Out-params become return values; `SmContext` arguments are the
 //!   [`Kernel`]; `int iDebugLevel` arguments and debug drawing are dropped.
 //!   `sm_TwoPntsIntersection` takes the start and end *points* of its `SmVertex`
@@ -483,6 +491,18 @@ impl<'c> CornerLookup<'c> {
         }
     }
 
+    /// Not upstream (#32020): whether one of the table's corners is an End at `vertex`.
+    #[must_use]
+    pub fn end_at(&self, vertex: VertexId) -> bool {
+        self.table.is_some_and(|corners| {
+            corners.iter().any(|c| {
+                c.vertex == Some(vertex)
+                    && c.blend
+                        .is_some_and(crate::blend::blend_corner::BlendCorner::is_end)
+            })
+        })
+    }
+
     /// The corner `id` (`GetFilletCorner()`, dereferenced).
     ///
     /// # Errors
@@ -669,6 +689,10 @@ pub struct FilletVertex {
     /// (`side_edgeuse_across_end_face_run_on`); `None` where it took no such step. The End
     /// sends a rail end on N to the global merge.
     pub end_face_run_on: Option<EdgeuseId>,
+    /// Not upstream (#32020): the vertex at the far end of the side edge (or of the last of its
+    /// pieces, split by seams) the rail's search found no meeting on, where another End of the
+    /// blend stands: the two Ends face each other along that edge. `None` otherwise.
+    pub facing_end: Option<VertexId>,
 }
 
 impl FilletVertex {
@@ -685,6 +709,7 @@ impl FilletVertex {
             corner,
             tangent_end: false,
             end_face_run_on: None,
+            facing_end: None,
         }
     }
 
@@ -1435,6 +1460,20 @@ pub struct FilletBrep {
     geoms: Vec<FilletGeom>,
     /// `m_bEditingEnabled`.
     editing_enabled: bool,
+    /// Not upstream: the knees of the end ribs built at tangent ends
+    /// ([`FilletBrep::note_end_rib_knee`]).
+    end_rib_knees: Vec<EndRibKnee>,
+}
+
+/// Not upstream: the knee of a round's end rib at a tangent end its end surface crosses at
+/// a small angle (`tangent_end_rib::TangentEndRib::knee`), as points of the rib, which the
+/// result's edge along the rib is found by once the fillet faces are in the target.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EndRibKnee {
+    /// The rib's tangent end.
+    pub tangent_end: Point3,
+    /// The rib's point where the knee ends.
+    pub at: Point3,
 }
 
 impl Default for FilletBrep {
@@ -1462,7 +1501,18 @@ impl FilletBrep {
             vertexuses: BTreeMap::new(),
             geoms: Vec::new(),
             editing_enabled: true,
+            end_rib_knees: Vec::new(),
         }
+    }
+
+    /// Not upstream: notes the knee of an end rib just built ([`EndRibKnee`]).
+    pub fn note_end_rib_knee(&mut self, knee: EndRibKnee) {
+        self.end_rib_knees.push(knee);
+    }
+
+    /// Not upstream: the knees noted ([`FilletBrep::note_end_rib_knee`]), taken out.
+    pub fn take_end_rib_knees(&mut self) -> Vec<EndRibKnee> {
+        std::mem::take(&mut self.end_rib_knees)
     }
 
     /// `m_bEditingEnabled`.
@@ -1918,7 +1968,7 @@ impl FilletBrep {
         orig_face: FaceId,
         new_face: FaceId,
     ) -> Result<()> {
-        self.update_split_face_apart_from(k, v, target, orig_face, new_face, None)
+        self.update_split_face_apart_from(k, v, target, orig_face, new_face, SplitHints::default())
     }
 
     /// [`Self::update_split_face`] with a proved box holding the split-off face: a
@@ -1932,12 +1982,12 @@ impl FilletBrep {
         target: &mut Brep,
         orig_face: FaceId,
         new_face: FaceId,
-        new_face_box: Option<&Extent3d>,
+        split: SplitHints<'_>,
     ) -> Result<()> {
         let pos = self.vertex_point(v)?;
         let fv = self.fillet_vertex_mut(v)?;
         let pc = &mut fv.point_class;
-        if let Some(new_box) = new_face_box {
+        if let Some(new_box) = split.new_face_box {
             let would_classify = pc.face_object() == Some(EntityRef::Face(orig_face))
                 || pc.face() == Some(EntityRef::Face(orig_face));
             if would_classify {
@@ -1950,7 +2000,8 @@ impl FilletBrep {
         let mut which_face: i32 = -1; // Unset. values: 0: neither Face; 1: 1st Face; 2: 2nd Face; 3: both.
 
         if pc.face_object() == Some(EntityRef::Face(orig_face)) {
-            which_face = classify_face_point(k, target, pos, orig_face, new_face)?;
+            which_face =
+                classify_face_point_in(k, target, pos, orig_face, new_face, split.domains)?;
             if which_face == 2 {
                 pc.set_class_object(PointClassType::Face, Some(EntityRef::Face(new_face)));
             }
@@ -1959,7 +2010,8 @@ impl FilletBrep {
         // It also has another Face pointer:
         if pc.face() == Some(EntityRef::Face(orig_face)) {
             if which_face < 0 {
-                which_face = classify_face_point(k, target, pos, orig_face, new_face)?;
+                which_face =
+                    classify_face_point_in(k, target, pos, orig_face, new_face, split.domains)?;
             }
             if which_face == 2 {
                 pc.set_face(Some(EntityRef::Face(new_face)));
@@ -3168,6 +3220,43 @@ fn point_3d_classify(
     }
 }
 
+/// What a split's updates know about it, kept for all its objects (#2811, #6478).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SplitHints<'a> {
+    /// A proved box holding the split-off face: an object farther than the zone tolerance
+    /// from it cannot lie on that face.
+    pub(crate) new_face_box: Option<&'a Extent3d>,
+    /// The split's two faces' UV domains, worked out at its first classification.
+    pub(crate) domains: Option<&'a FaceDomains>,
+}
+
+/// Each face's UV domain from its trim curves ([`uv_domain_from_uv_trim_curves`]), worked
+/// out once and kept for one split's updates. They do not change the two faces' trims (a
+/// classification makes any missing UV trim curve before it reads the domain, and a made one
+/// is not made again), so every later classification of the split would work out the same
+/// domain. On the pegboard of #6478 this was a pass over all edge uses of a face with hundreds
+/// of hole loops, about 12 times per split.
+#[derive(Default)]
+pub(crate) struct FaceDomains(std::cell::RefCell<Vec<(FaceId, Extent2d)>>);
+
+impl FaceDomains {
+    fn get(&self, k: &Kernel, brep: &mut Brep, face: FaceId) -> Result<Extent2d> {
+        if let Some(&(_, d)) = self.0.borrow().iter().find(|(f, _)| *f == face) {
+            return Ok(d);
+        }
+        let d = face_trim_domain(k, brep, face)?;
+        self.0.borrow_mut().push((face, d));
+        Ok(d)
+    }
+}
+
+/// The face's UV domain from its trim curves, as [`classify_face_point`] reads it.
+fn face_trim_domain(k: &Kernel, brep: &mut Brep, face: FaceId) -> Result<Extent2d> {
+    k.work_counters.add_face_trim_domain();
+    let domain = face2::uv_domain(brep, face)?;
+    uv_domain_from_uv_trim_curves(k, brep, face, domain)
+}
+
 /// `sm_ClassifyFacePoint`: which of two faces that were one face before a split
 /// contains `pos`: `0` neither, `1` `orig_face` only, `2` `new_face` only, `3` both.
 /// Both surfaces get a normalised point drop (success only inside the face's trimmed UV
@@ -3187,9 +3276,24 @@ pub fn classify_face_point(
     orig_face: FaceId,
     new_face: FaceId,
 ) -> Result<i32> {
+    classify_face_point_in(k, brep, pos, orig_face, new_face, None)
+}
+
+/// [`classify_face_point`] reading the faces' domains from `domains`, the ones its split
+/// already worked out (#6478).
+pub(crate) fn classify_face_point_in(
+    k: &Kernel,
+    brep: &mut Brep,
+    pos: Point3,
+    orig_face: FaceId,
+    new_face: FaceId,
+    domains: Option<&FaceDomains>,
+) -> Result<i32> {
     k.work_counters.add_fillet_split_face_classification();
-    let face_domain1 = face2::uv_domain(brep, orig_face)?;
-    let face_domain1 = uv_domain_from_uv_trim_curves(k, brep, orig_face, face_domain1)?;
+    let face_domain1 = match domains {
+        Some(d) => d.get(k, brep, orig_face)?,
+        None => face_trim_domain(k, brep, orig_face)?,
+    };
 
     // Use Normalize: it should be over the Face it's in, and don't bother finding the
     // closest approach if it's not.
@@ -3198,8 +3302,10 @@ pub fn classify_face_point(
         success1 = false;
     }
 
-    let face_domain2 = face2::uv_domain(brep, new_face)?;
-    let face_domain2 = uv_domain_from_uv_trim_curves(k, brep, new_face, face_domain2)?;
+    let face_domain2 = match domains {
+        Some(d) => d.get(k, brep, new_face)?,
+        None => face_trim_domain(k, brep, new_face)?,
+    };
 
     let (stat2, mut success2, uv2, gap2) = normalized_drop(k, brep, new_face, pos, &face_domain2)?;
     if success2 && !face_domain2.contains_point(uv2, 0.0) {
@@ -3220,8 +3326,16 @@ pub fn classify_face_point(
         return Ok(2);
     }
 
-    // If both succeeded, check gaps.
-    if success1 {
+    // SmTol::GetZoneTol3d(pOrigFace): the face's tolerance returned as an SmZoneTol3d,
+    // used for both faces
+    let tol = zone_tol3d(k, face2::tolerance(brep, orig_face)?);
+
+    // If both succeeded, check gaps. (not upstream: only a gap past the tolerance says the
+    // point is off a face. Below it the point lies on both surfaces, and the ratio of two
+    // gaps of rounding size says nothing: a point on the new face's boundary, dropped
+    // there within a trimmed domain that ends 1e-11 short of it, went to the other face,
+    // and its rail with it, #25836.)
+    if success1 && gap1.max(gap2) > tol {
         if gap2 > 0.0 && gap1 > gap2 * 20.0 {
             return Ok(2);
         }
@@ -3232,9 +3346,6 @@ pub fn classify_face_point(
 
     // If we're still here, we'll have to do the more expensive point-in-Face test.
     let guess_uv = if success1 { Some(uv1) } else { None };
-    // SmTol::GetZoneTol3d(pOrigFace): the face's tolerance returned as an SmZoneTol3d,
-    // used for both faces
-    let tol = zone_tol3d(k, face2::tolerance(brep, orig_face)?);
     let (class1, stat1) = point_3d_classify(
         k, brep, orig_face, pos, tol, true, guess_uv, false, None, true,
     )?;
@@ -3464,11 +3575,12 @@ pub fn adjust_uv_on_seam(
     Ok(())
 }
 
-/// `sm_CreateCubicRailRailInterpolant`: a 2D (parameter space) cubic through the
+/// `sm_CreateCubicRailRailInterpolant`: a 2D (parameter space) cubic round the
 /// intersection of two solvers' rails on `face`, from `start_pnt` with `start_tangent`
-/// to `end_pnt` with `end_tangent`; `bulge_factor` in `[0, 1]` sets the tangent lengths
-/// (bigger is sharper). `hold_end_radii` is passed to `RailRailIntersect` (the fork's
-/// `bHoldEndRadii`, tangency-labs/smlib@465b62b; `true` is upstream).
+/// to `end_pnt` with `end_tangent`; `bulge_factor` in `[0, 1]` sets how far towards the
+/// intersection its handles go (bigger is sharper). The curve itself is
+/// [`cubic_rail_rail_curve`]. `hold_end_radii` is passed to `RailRailIntersect` (the
+/// fork's `bHoldEndRadii`, tangency-labs/smlib@465b62b; `true` is upstream).
 ///
 /// # Errors
 ///
@@ -3551,24 +3663,61 @@ pub fn create_cubic_rail_rail_interpolant(
     // SmPoint2d to SmPoint3d: z = 0
     let uv_pnt = Point3::from(tsect_pnt1.uv_pos(rail_srf));
 
-    let vec = uv_pnt - start_pnt;
-    let len = bulge_factor * vec.length();
-    let angle = start_tangent.angle_between(vec)?;
-    let len1 = (len / det::cos(angle)).abs();
-    let p1 = start_pnt + start_tangent * len1;
-    let vec = uv_pnt - end_pnt;
-    let len = bulge_factor * vec.length();
+    cubic_rail_rail_curve(
+        start_pnt,
+        start_tangent,
+        end_pnt,
+        end_tangent,
+        uv_pnt,
+        bulge_factor,
+    )
+}
 
-    let angle = end_tangent.angle_between(vec)?;
-    let len1 = (len / det::cos(angle)).abs();
-    let p2 = end_pnt + end_tangent * len1;
+/// The curve of [`create_cubic_rail_rail_interpolant`] from its data: a 2D cubic of two
+/// spans from `start_pnt` to `end_pnt`, leaving along `start_tangent` and `end_tangent`
+/// (each pointing away from its end; only their directions are read) and bending round
+/// `crossing`, where the two rails meet. Its control points are the ends, the crossing,
+/// and between them one handle on each tangent line, placed so that its projection on
+/// the line from its end to the crossing is `bulge_factor` of that line. So the curve
+/// stays inside its control polygon, and it is the same curve from either end.
+///
+/// Not as upstream (#29150). `sm_CreateCubicRailRailInterpolant` passes degree 2 to
+/// `SmBSplineCurve::CreateCanonical` with these five control points and the knot
+/// multiplicities 4, 1, 4 of a cubic, and `N_IgesCorrectCrvKnots` then drops the start
+/// handle only: the curve depended on which rail it started from. It also scales the
+/// handles by the lengths of the tangents it is given, which are first derivatives of
+/// the rails' interpolant over its parameter range, not directions: a handle's distance
+/// grew with the square of the corner's size and went past the crossing (at the rib tip
+/// of #29150 by 14.7 mm, off the face).
+///
+/// # Errors
+///
+/// Those of the unitisations (a zero tangent), the angle computations and
+/// [`BSplineCurve::create_canonical`].
+pub(crate) fn cubic_rail_rail_curve(
+    start_pnt: Point3,
+    start_tangent: Vec3,
+    end_pnt: Point3,
+    end_tangent: Vec3,
+    crossing: Point3,
+    bulge_factor: f64,
+) -> Result<BSplineCurve> {
+    let handle = |end: Point3, tangent: Vec3| -> Result<Point3> {
+        let direction = tangent.unitize()?;
+        let to_crossing = crossing - end;
+        let angle = direction.angle_between(to_crossing)?;
+        let len = (bulge_factor * to_crossing.length() / det::cos(angle)).abs();
+        Ok(end + direction * len)
+    };
+    let p1 = handle(start_pnt, start_tangent)?;
+    let p2 = handle(end_pnt, end_tangent)?;
 
-    let cntrl_poly = [start_pnt, p1, uv_pnt, p2, end_pnt];
+    let cntrl_poly = [start_pnt, p1, crossing, p2, end_pnt];
     let knots = [0.0, 0.5, 1.0];
     let knot_mult = [4, 1, 4];
     BSplineCurve::create_canonical(&CanonicalData {
         dim: 2,
-        degree: 2,
+        degree: 3,
         control_points: &cntrl_poly,
         form: BSplineCurveForm::Unspecified,
         knot_multiplicities: &knot_mult,
@@ -5008,6 +5157,86 @@ mod tests {
         .unwrap();
         assert_eq!(c.degree().unwrap(), 3);
         assert_eq!(c.dim(), 2);
+    }
+
+    /// The corner curve at the tip of a rib 1 mm rounds run up to (#29150), in the
+    /// parameter space of the wall the rib stands on: from `s` on the upright round's
+    /// contact line to `e` on the level one's, round their crossing `x`. The tangents
+    /// are the first derivatives of the rails' interpolant there, as the caller has
+    /// them: 11.7 and 4 long.
+    fn rib_tip_corner_curve_data() -> (Point3, Vec3, Point3, Vec3, Point3) {
+        let s = Point3::new(11.0, 16.323_825_022_320_094, 0.0);
+        let e = Point3::new(13.0, 22.176_174_977_679_9, 0.0);
+        let x = Point3::new(11.0, 22.176_174_977_679_9, 0.0);
+        let ts = Vec3::new(0.0, 11.704_699_910_719_611, 0.0);
+        let te = Vec3::new(-4.0, 0.0, 0.0);
+        (s, ts, e, te, x)
+    }
+
+    /// The curve is the same whichever rail it starts from: the mirror image of a
+    /// corner has the mirror image of its curve (#29150, where one side of a rib got a
+    /// curve that shot 14.7 mm past the crossing and the other side one that did not).
+    #[test]
+    fn cubic_rail_rail_curve_is_the_same_from_either_end() {
+        let (s, ts, e, te, x) = rib_tip_corner_curve_data();
+        let forward = cubic_rail_rail_curve(s, ts, e, te, x, 0.3).unwrap();
+        let backward = cubic_rail_rail_curve(e, te, s, ts, x, 0.3).unwrap();
+        for i in 0..=16 {
+            let t = f64::from(i) / 16.0;
+            let a = forward.evaluate_point(t).unwrap();
+            let b = backward.evaluate_point(1.0 - t).unwrap();
+            assert!(a.distance(b) < 1e-12, "at {t}: {a:?} and {b:?}");
+        }
+    }
+
+    /// The curve is a cubic whose handles lie on the rails, `bulge_factor` of the way
+    /// from each end to the crossing, however long the tangents passed in are: it
+    /// stays in the triangle of its ends and the crossing, and leaves along the rails.
+    #[test]
+    fn cubic_rail_rail_curve_stays_between_its_ends_and_the_crossing() {
+        let (s, ts, e, te, x) = rib_tip_corner_curve_data();
+        let c = cubic_rail_rail_curve(s, ts, e, te, x, 0.3).unwrap();
+        assert_eq!(c.degree().unwrap(), 3);
+        assert_eq!(c.dim(), 2);
+        let handles: Vec<Point3> = c
+            .control_points()
+            .unwrap()
+            .iter()
+            .map(|p| Point3::new(p.x, p.y, 0.0))
+            .collect();
+        let expected = [s, s + (x - s) * 0.3, x, e + (x - e) * 0.3, e];
+        assert_eq!(handles.len(), expected.len());
+        for (h, want) in handles.iter().zip(expected) {
+            assert!(h.distance(want) < 1e-12, "{h:?} for {want:?}");
+        }
+        // inside the triangle s, x, e: right of the upright rail, below the level one,
+        // and on the crossing's side of the chord
+        let chord = e - s;
+        for i in 0..=64 {
+            let p = c.evaluate_point(f64::from(i) / 64.0).unwrap();
+            assert!(
+                p.x >= s.x - 1e-12 && p.y <= e.y + 1e-12,
+                "{p:?} is past a rail"
+            );
+            let side = chord.x * (p.y - s.y) - chord.y * (p.x - s.x);
+            assert!(side >= -1e-12, "{p:?} is on the far side of the chord");
+        }
+        // the same curve for unit tangents
+        let unit = cubic_rail_rail_curve(
+            s,
+            Vec3::new(0.0, 1.0, 0.0),
+            e,
+            Vec3::new(-1.0, 0.0, 0.0),
+            x,
+            0.3,
+        )
+        .unwrap();
+        for i in 0..=16 {
+            let t = f64::from(i) / 16.0;
+            let a = c.evaluate_point(t).unwrap();
+            let b = unit.evaluate_point(t).unwrap();
+            assert!(a.distance(b) < 1e-12, "at {t}: {a:?} and {b:?}");
+        }
     }
 
     #[test]

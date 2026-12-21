@@ -9,7 +9,7 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 /// A door, `Door`, on a revolute joint `Hinge` at the origin, a `Block` beside it, and a motion
 /// study `Swing` that turns the hinge from 0 to 90° over 10 steps.
 fn door(level: ParamCheck) -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     for (name, corner, size) in [("Door", [0, 0, 0], [100, 4, 50]), ("Block", [60, 30, 0], [20, 20, 50])] {
         for (id, p) in [
             ("component.activate", json!({"component": "root"})),

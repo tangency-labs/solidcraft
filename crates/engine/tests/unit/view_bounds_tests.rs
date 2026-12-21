@@ -52,7 +52,7 @@ fn block(s: &mut Session) {
 
 #[test]
 fn moved_body_leaves_its_used_sketch_out() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     block(&mut s);
     near(crate::view::bounds(&s).unwrap(), [0., 0., 0.], [10., 10., 5.]);
     let body = s.world_state().unwrap().bodies[0].name.clone();
@@ -63,7 +63,7 @@ fn moved_body_leaves_its_used_sketch_out() {
 
 #[test]
 fn overhang_plate_follows_body_moves_and_visibility() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 5, "body_name": "Base"}));
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 5, "corner": [0, 0, 20], "body_name": "Upper", "operation": "new"}));
     run(&mut s, "inspect.overhang", json!({}));
@@ -82,7 +82,7 @@ fn overhang_plate_follows_body_moves_and_visibility() {
 
 #[test]
 fn overhang_plate_uses_the_curved_body_in_the_chosen_build_frame() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.sphere", json!({"radius": 5, "center": [3, 0, 4]}));
     run(&mut s, "inspect.overhang", json!({"direction": [3, 0, 4]}));
     let view = crate::view::scene(&s, &solidcraft_viewport::Camera::default()).unwrap();
@@ -95,7 +95,7 @@ fn overhang_plate_uses_the_curved_body_in_the_chosen_build_frame() {
 
 #[test]
 fn moved_component_frames_where_it_is_now() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "component.create", json!({"name": "A"}));
     block(&mut s);
     run(&mut s, "component.activate", json!({"component": "root"}));
@@ -115,7 +115,7 @@ fn moved_component_frames_where_it_is_now() {
 
 #[test]
 fn body_consumed_by_a_join_or_cut_is_not_framed() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [200, 0, 0], "operation": "new"}));
     let names: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
@@ -127,7 +127,7 @@ fn body_consumed_by_a_join_or_cut_is_not_framed() {
 
 #[test]
 fn hidden_component_is_not_framed() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "component.create", json!({"name": "A"}));
     block(&mut s);
     run(&mut s, "component.activate", json!({"component": "root"}));
@@ -146,6 +146,25 @@ fn hidden_component_is_not_framed() {
     same(crate::view::bounds(&s).unwrap(), drawn(&s));
     run(&mut s, "browser.visibility", json!({"visible": false, "paths": [[b]]}));
     near(crate::view::bounds(&s).unwrap(), [0., 0., 0.], [10., 10., 5.]);
+    same(crate::view::bounds(&s).unwrap(), drawn(&s));
+}
+
+/// A body at 0% display opacity is shown in the Browser but not drawn: Home and Fit leave it out,
+/// as they leave out a hidden one. At 1% it is drawn and framed. A body or placement's opacity
+/// changes only the modelling view: Render's bounds keep it.
+#[test]
+fn body_at_zero_opacity_is_not_framed() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 5, "body_name": "Near"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 5, "corner": [600, 0, 0], "body_name": "Far", "operation": "new"}));
+    near(crate::view::bounds(&s).unwrap(), [0., 0., 0.], [610., 10., 5.]);
+    run(&mut s, "browser.opacity", json!({"percent": 0, "bodies": ["Far"]}));
+    near(crate::view::bounds(&s).unwrap(), [0., 0., 0.], [10., 10., 5.]);
+    same(crate::view::bounds(&s).unwrap(), drawn(&s));
+    near(crate::view::unmeshed_bounds(&s).unwrap(), [0., 0., 0.], [10., 10., 5.]);
+    near(crate::view::product_bounds(&s).unwrap(), [0., 0., 0.], [610., 10., 5.]);
+    run(&mut s, "browser.opacity", json!({"percent": 1, "bodies": ["Far"]}));
+    near(crate::view::bounds(&s).unwrap(), [0., 0., 0.], [610., 10., 5.]);
     same(crate::view::bounds(&s).unwrap(), drawn(&s));
 }
 
@@ -180,7 +199,7 @@ fn block_leaf(s: &mut Session) {
 
 #[test]
 fn joint_and_drive_frame_the_joined_place() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     hinge(&mut s);
     let b = crate::view::bounds(&s).unwrap();
     assert!(b.max.x < 50.0, "the joint brought B onto A: {b:?}");

@@ -71,17 +71,22 @@ impl OpenSteps {
         // One reading of the file gives the document, the model, whether it is signed, its
         // provenance records and the signature check, so all describe the same bytes.
         // Opened in steps for a window: a signed file's model is read to show.
-        let file = read_design(&mut Session::default(), path, verify, true)?;
+        let (mut file, mut unread) = read_design(&mut Session::default(), path, verify, true)?;
         let disk = file.disk;
         let (mut doc, saved, chain) = (file.doc, file.model, file.chain);
         // A file with provenance must not adopt its excluded cache: the shield would then vouch
         // for geometry the signature does not cover.
         let signed = file.signed;
         // The app's open: another build's model is taken as it is, as a window's `doc.open` takes it.
-        let mut kept = OpenedEvaluation::find(path, &doc, saved.is_some() || signed || !super::reuse_kept(p)?, true);
+        let mut kept = OpenedEvaluation::find(path, file.content.as_deref(), saved.is_some() || signed || !super::reuse_kept(p)?, true);
         let kept_stale = kept.as_ref().is_some_and(|k| k.model.is_some() && !k.current);
         let saved = saved.or_else(|| kept.as_mut().and_then(|k| k.model.take()));
         let reused = kept.is_some() && saved.is_some();
+        // The file's cache from another build is neither taken, shown nor compared with a kept
+        // model taken: it is read only otherwise (#29815).
+        if !reused {
+            super::read_stale(&mut file.stale, &mut unread);
+        }
         // Another build's saved model is taken as it is, as a window's `doc.open` takes it.
         let taken = !signed && saved.is_none() && file.stale.is_some() && super::stale_model_taken();
         let (saved, file_stale, taken) = if taken { (None, None, file.stale) } else { (saved, file.stale, None) };
@@ -216,6 +221,13 @@ impl OpenSteps {
         if evaluated {
             // Every result is current: this takes them all and keeps the placement proof
             // `Session::opened` keeps.
+            self.model.evaluate_shared(&self.doc);
+        }
+        // A model taken as saved that holds a body in another component than the design records
+        // (#33535) is evaluated now: these steps run outside `Session::execute`, so no refresh
+        // after a command would evaluate it before the first edit. Every result before the first
+        // stale state is reused.
+        if !evaluated && !self.model.stamps_hold(&self.doc) {
             self.model.evaluate_shared(&self.doc);
         }
         let opened = Session { linked_bodies: self.linked_bodies, ..Session::with_model(self.doc, self.visibility, self.model) }

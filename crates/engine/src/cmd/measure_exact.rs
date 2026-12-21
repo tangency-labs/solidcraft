@@ -1,14 +1,15 @@
 //! What a face measures on the surface behind it (#9086), and around it (#12048).
 //!
 //! A curved face's area is the area of the surface it lies on: a cylinder's band is
-//! r·θ·h and a whole sphere 4πr². A face on a sphere, cut or whole, takes the kernel's
-//! exact face area (#22556). The display mesh's triangles run inside a curve, so their
-//! sum falls short of it.
+//! r·θ·h and a whole sphere 4πr². A face on a sphere, cone or torus, cut or whole, and a
+//! cylinder face that is no plain band take the kernel's exact face area (#22556, #32385).
+//! The display mesh's triangles run inside a curve, so their sum falls short of it.
 //!
 //! A flat face's area is the area its exact edges enclose (#12372): its outer loop's area
 //! less its holes'. The display mesh's polygon for a round hole runs inside the circle, so
 //! the mesh's holes are too small and the face reads too big.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Mesh, UnitVec3};
 use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _};
@@ -17,14 +18,19 @@ use solidcraft_kernel::api::record::brep::Curve;
 use solidcraft_kernel::{Body, FaceSurface};
 
 /// The area of the patch of faces `patch` of `body`, worked out on the surface behind
-/// them: a flat patch, a cylinder's band, or a sphere. `None` where the surface does not
+/// them: a flat patch, a cylinder's band, or on a sphere, cone or torus the sum of the faces'
+/// exact areas. A cylinder patch that is no band between two rims (a hole split out of it, a
+/// bore through the wall) is that sum as well (#32385). `None` where the surface does not
 /// give one, and the caller keeps the measure of the mesh.
 pub(crate) fn patch_area(body: &Body, mesh: &Mesh, patch: &[usize]) -> Option<f64> {
     match solidcraft_kernel::face_surface(body, *patch.first()?)? {
         FaceSurface::Plane { normal, point } => flat_patch(body, patch, normal, point),
-        FaceSurface::Cylinder { origin, axis, radius } => cylinder_band(body, mesh, patch, origin, axis, radius),
-        FaceSurface::Sphere { center, radius } => sphere(body, patch, center, radius),
-        _ => None,
+        FaceSurface::Cylinder { origin, axis, radius } => {
+            cylinder_band(body, mesh, patch, origin, axis, radius).or_else(|| surface_faces(body, patch, radius * 1e-6))
+        }
+        FaceSurface::Sphere { radius, .. } => surface_faces(body, patch, radius * 1e-6),
+        FaceSurface::Cone { .. } => surface_faces(body, patch, body.size() * 1e-6),
+        FaceSurface::Torus { major, minor, .. } => surface_faces(body, patch, (major + minor) * 1e-6),
     }
 }
 
@@ -130,7 +136,7 @@ fn edge_sweep(body: &Body, edge: usize, forward: bool, frame: &PlaneFrame, tol: 
         }
         // The arc runs counter-clockwise about its axis from its start to its end.
         let (a, b, turn) = if forward { (c.start, c.end, along.signum()) } else { (c.end, c.start, -along.signum()) };
-        let segment = 0.5 * c.radius * c.radius * (c.angle - c.angle.sin());
+        let segment = 0.5 * c.radius * c.radius * (c.angle - c.angle.det_sin());
         return Some(triangle(a, b) + turn * segment);
     }
     let e = body.edge_exact(edge)?;
@@ -324,17 +330,21 @@ fn cylinder_band(body: &Body, mesh: &Mesh, patch: &[usize], origin: Vec3, axis: 
     Some(radius * low_turn * height)
 }
 
-/// The area of a patch of faces on one sphere: the sum of its faces' exact areas, each from
-/// the kernel ([`face_area`]).
-fn sphere(body: &Body, patch: &[usize], center: Vec3, radius: f64) -> Option<f64> {
-    if !(radius.is_finite() && radius > 0.0) {
+/// The area of a patch of faces on one curved surface: the sum of its faces' exact areas, each
+/// from the kernel ([`face_area`]). Every face must lie on the first face's surface within `tol`
+/// inside the body's box ([`solidcraft_kernel::same_surface`]); `None` otherwise, or where the
+/// kernel gives a face no area. The display mesh's chords run inside the curve, so its sum
+/// falls short (#22556, #32385).
+fn surface_faces(body: &Body, patch: &[usize], tol: f64) -> Option<f64> {
+    if !(tol.is_finite() && tol > 0.0) {
         return None;
     }
+    let first = solidcraft_kernel::face_surface(body, *patch.first()?)?;
+    let region = body.exact_bounds().unwrap_or_else(|_| body.outline_bounds());
     let mut total = 0.0;
     for &face in patch {
-        match solidcraft_kernel::face_surface(body, face)? {
-            FaceSurface::Sphere { center: c, radius: r } if (r - radius).abs() <= radius * 1e-6 && c.dist(center) <= radius * 1e-6 => {}
-            _ => return None,
+        if !solidcraft_kernel::same_surface(&first, &solidcraft_kernel::face_surface(body, face)?, tol, &region) {
+            return None;
         }
         total += face_area(body, face)?;
     }

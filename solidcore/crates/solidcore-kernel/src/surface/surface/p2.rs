@@ -312,7 +312,7 @@ use crate::surface::surface::p3::SingularitiesMemo;
 use crate::surface::surface::p6::ContinuityMemo;
 use crate::surface::surface::p8::BoundaryMemo;
 use crate::surface::surface::p8::FaceSolveCache;
-use crate::surface::surface_cache::p1::{PolarMemo, SolveModes, SurfaceCache};
+use crate::surface::surface_cache::p1::{BaseTreeMemo, PolarMemo, SolveModes, SurfaceCache};
 use crate::surface::torus::Torus;
 use crate::surface::trim_srf_cache::TrimSrfCache;
 use crate::topology::database_io::DatabaseReader;
@@ -754,6 +754,19 @@ impl Clone for Surface {
 }
 
 impl Surface {
+    /// Copies an extension for a standalone intersection. A screw support's identical net
+    /// keeps its geometry memos between edges. The copied surface owns its own trim cache.
+    #[must_use]
+    pub fn copy_for_extension_intersection(&self) -> Self {
+        let mut copy = self.clone();
+        if self.is_unowned_normal_offset_screw()
+            && matches!(self.kind(), SurfaceKind::BSpline(net) if net.copies_as_is_for_queries())
+        {
+            copy.continuity_memo = self.continuity_memo.share();
+        }
+        copy
+    }
+
     /// A temporary evaluation copy: retain the owner and exact NURBS data rather
     /// than invoking the upstream copy constructor's knot fix-up.
     pub fn clone_for_evaluation(&self) -> Result<Self> {
@@ -1474,6 +1487,17 @@ impl Surface {
         }
     }
 
+    /// A live offset screw with no owner or pending face trim context.
+    pub(super) fn is_unowned_normal_offset_screw(&self) -> bool {
+        self.owner().is_none()
+            && self.cache_slot.with(|slot| {
+                slot.cleared_for.is_empty() && matches!(slot.trim, TrimCacheSlot::Empty)
+            })
+            && self
+                .kept_sweep()
+                .is_some_and(|sweep| !sweep.is_label() && sweep.normal_offset_source().is_some())
+    }
+
     /// Whether the stored net is a fitted approximation of a definition rather than the
     /// surface itself (not upstream): a definition kept with a bound other than 0 (a swept
     /// wall, a Setback or Mixed corner's patch; a bound that is not a number counts), or an
@@ -1970,6 +1994,12 @@ impl Surface {
     /// replaces, as this memo needs, and which `Debug` does not print.
     pub(crate) const fn polar_memo(&self) -> &PolarMemo {
         self.continuity_memo.polar()
+    }
+
+    /// The memo of the decomposition the surface's trimmed caches start from (see
+    /// `BaseTreeMemo`): kept in the continuity memo, as [`Surface::polar_memo`].
+    pub(crate) const fn base_tree_memo(&self) -> &BaseTreeMemo {
+        self.continuity_memo.base_tree()
     }
 
     /// The concrete kind: once a `const` query made a cone's, sphere's, torus's or
@@ -2610,6 +2640,35 @@ impl Surface {
         }
     }
 
+    /// Not upstream (#29960): the domain [`Surface::evaluate`] clamps `uv` into, kind by kind
+    /// as it dispatches: past it the point and partials are those on its boundary. `None`
+    /// where the evaluation takes `uv` as given (out-of-bounds evaluation enabled, a
+    /// power-basis B-spline) or where the kind does not say (an offset surface, a STEP
+    /// surface, a surface in a volume).
+    ///
+    /// # Errors
+    ///
+    /// Those of making a lazy kind's NURB.
+    pub fn evaluation_domain(&self, k: &Kernel) -> Result<Option<Extent2d>> {
+        Ok(match self.kind_with_nurb(k)? {
+            SurfaceKind::BSpline(s) => s.evaluation_domain(),
+            SurfaceKind::BallPatch(s) => s.net().evaluation_domain(),
+            SurfaceKind::ProceduralBlend(s) => s.evaluation_domain(k),
+            SurfaceKind::CurveBounded(s) => s.basis().evaluation_domain(k)?,
+            SurfaceKind::Plane(s) => s.evaluation_domain(),
+            SurfaceKind::Cone(s) => s.rev().base().evaluation_domain(),
+            SurfaceKind::SurfOfRevolution(s) => s.base().evaluation_domain(),
+            SurfaceKind::SurfOfExtrusion(_) => {
+                self.extrusion_base_with_nurb(k)?.evaluation_domain()
+            }
+            SurfaceKind::Sphere(s) => s.base().base().evaluation_domain(),
+            SurfaceKind::Torus(s) => s.base().base().evaluation_domain(),
+            SurfaceKind::Step(_) | SurfaceKind::SrfInVolume(_) | SurfaceKind::OffsetSurface(_) => {
+                None
+            }
+        })
+    }
+
     /// [`Surface::evaluate`] for a caller that ignores its status: the derivative array
     /// the evaluation leaves, `None` when it fails before writing it (the caller's
     /// array is unchanged).
@@ -2712,6 +2771,25 @@ impl Surface {
                 }
             }
         }
+    }
+
+    /// Not upstream: the point, `S_u` and `S_v` [`Surface::evaluate`] gives at `uv` with
+    /// derivatives to `(1, 1)`, without its arrays, for a plane; `None` for every other kind
+    /// (the caller evaluates). A plane's derivatives read neither the sides nor the
+    /// zero-tangent flag.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Surface::evaluate`] on a plane.
+    pub fn plane_first_partials(&self, k: &Kernel, uv: Point2) -> Result<Option<[Vec3; 3]>> {
+        if !matches!(self.kind(), SurfaceKind::Plane(_)) {
+            return Ok(None);
+        }
+        self.check_evaluation_copy_depth(0)?;
+        Ok(match self.kind_with_nurb(k)? {
+            SurfaceKind::Plane(s) => Some(s.first_partials(uv)),
+            _ => None,
+        })
     }
 
     /// The point at `uv` (`EvaluatePoint`).
@@ -4705,7 +4783,9 @@ impl Surface {
         // (not upstream) A screw-swept wall cut by a cylinder on its axis: the net's iso curves at
         // the profile's crossings of the radius, exactly (`procedural_sweep::cylinder_section`).
         {
-            use crate::surface::procedural_sweep::cylinder_section::intersect as screw_section;
+            use crate::surface::procedural_sweep::cylinder_section::{
+                intersect as screw_section, SectionOptions,
+            };
             let swept = match (
                 screw_wall(self),
                 other.kind(),
@@ -4719,7 +4799,10 @@ impl Surface {
                     (c, other),
                     other_uv_domain,
                     tolerance,
-                    true,
+                    SectionOptions {
+                        wall_first: true,
+                        cubic_rail_bound: None,
+                    },
                 )
                 .map(|r| r.map(|r| (r, false))),
                 (_, _, Some(wall), SurfaceKind::Cone(c)) => screw_section(
@@ -4729,7 +4812,10 @@ impl Surface {
                     (c, self),
                     uv_domain,
                     tolerance,
-                    false,
+                    SectionOptions {
+                        wall_first: false,
+                        cubic_rail_bound: None,
+                    },
                 )
                 .map(|r| r.map(|r| (r, true))),
                 _ => Ok(None),
@@ -5398,6 +5484,17 @@ pub trait SurfaceEvaluate {
         flags: EvaluateFlags,
     ) -> Result<Vec<Vec<Vec3>>>;
 
+    /// Not upstream: the point, `S_u` and `S_v` of [`SurfaceEvaluate::evaluate`] to `(1, 1)`
+    /// when the surface gives them without its arrays ([`Surface::plane_first_partials`]);
+    /// `None` makes the caller evaluate.
+    ///
+    /// # Errors
+    ///
+    /// Those of the evaluation.
+    fn first_partials(&self, _k: &Kernel, _uv: Point2) -> Result<Option<[Vec3; 3]>> {
+        Ok(None)
+    }
+
     /// `EvaluatePoint`.
     ///
     /// # Errors
@@ -5536,6 +5633,10 @@ impl SurfaceEvaluate for Surface {
         flags: EvaluateFlags,
     ) -> Result<Vec<Vec<Vec3>>> {
         Self::evaluate(self, k, uv, highest_u_deriv, highest_v_deriv, flags)
+    }
+
+    fn first_partials(&self, k: &Kernel, uv: Point2) -> Result<Option<[Vec3; 3]>> {
+        self.plane_first_partials(k, uv)
     }
 
     fn evaluate_point(&self, k: &Kernel, uv: Point2) -> Result<Point3> {
@@ -7707,7 +7808,12 @@ pub fn evaluate_geometric(eval: &mut [[Vec3; 3]; 3]) -> Result<GeometricProperti
 
     // compute principal curvature values
     let mut hhk = h * h - k;
-    if hhk < EFF_ZERO_SQ {
+    // Not upstream: also zero below the rounding of `h * h - k` itself (four ulps of the
+    // larger term). At an umbilic (a sphere: `h * h == k`) the difference is rounding, and
+    // its square root split the two curvatures by ~1e-8 relative, which side of zero the
+    // last bit fell on deciding whether a sphere read `1/r` twice.
+    let rounding = 4.0 * f64::EPSILON * (h * h).max(k.abs());
+    if hhk < EFF_ZERO_SQ || hhk <= rounding {
         // was SM_EFF_ZERO_SQRT, but it's a square
         hhk = 0.0; // [B16, 091015]
     }
@@ -8633,7 +8739,7 @@ impl Surface {
             match surface.kind() {
                 SurfaceKind::BSpline(s) => {
                     d.tag(1);
-                    s.content(d)?;
+                    s.write_evaluation_content(d)?;
                 }
                 SurfaceKind::Plane(s) => {
                     d.tag(2);
@@ -9671,6 +9777,82 @@ mod tests {
             evaluate_geometric(&mut s).unwrap_err().surface_failure(),
             Some(&SurfaceFailure::SingularPoint)
         );
+    }
+
+    /// The derivative array of the sphere `S(u, v) = r (cos v cos u, cos v sin u, sin v)`
+    /// at `(u, v)`, as [`evaluate_geometric`] reads it.
+    fn sphere_eval(r: f64, u: f64, v: f64) -> [[Vec3; 3]; 3] {
+        use crate::math::det::{cos, sin};
+        let (su, cu, sv, cv) = (sin(u), cos(u), sin(v), cos(v));
+        let mut e = [[Vec3::ZERO; 3]; 3];
+        e[0][0] = Vec3::new(r * cv * cu, r * cv * su, r * sv);
+        e[1][0] = Vec3::new(-r * cv * su, r * cv * cu, 0.0);
+        e[0][1] = Vec3::new(-r * sv * cu, -r * sv * su, r * cv);
+        e[2][0] = Vec3::new(-r * cv * cu, -r * cv * su, 0.0);
+        e[1][1] = Vec3::new(r * sv * su, -r * sv * cu, 0.0);
+        e[0][2] = Vec3::new(-r * cv * cu, -r * cv * su, -r * sv);
+        e
+    }
+
+    /// #35102: every point of a sphere is an umbilic, `h * h == k` exactly, so its two
+    /// principal curvatures are `1/r` (here `-1/r`: the second derivatives point against
+    /// the outward normal `Su x Sv`) twice. Computed, `h * h - k` is rounding, a few ulps of
+    /// `h * h` either side of zero; where it fell above zero its square root split the two
+    /// by up to `2 sqrt(4 eps) |h|`, 7.5e-9 for `r = 4` at `(-3, -1.4)` on main. Now both
+    /// read one value, the mean curvature `h`, within its own rounding of `-1/r` (a few
+    /// ulps, bounded here by `1e-12` relative).
+    #[test]
+    fn a_sphere_reads_one_principal_curvature_at_every_point() {
+        for r in [4.0_f64, 1.0, 0.3, 7.25, 250.0] {
+            for i in 0..24 {
+                for j in 0..24 {
+                    let u = -3.0 + 0.25 * f64::from(i);
+                    let v = -1.4 + 2.8 * f64::from(j) / 23.0;
+                    let mut e = sphere_eval(r, u, v);
+                    let g = evaluate_geometric(&mut e).unwrap();
+                    let (k1, k2) = (g.principle_curvature1, g.principle_curvature2);
+                    assert_eq!(k1, k2, "r {r} at ({u}, {v}): split {}", k1 - k2);
+                    assert!(
+                        (k1 * r + 1.0).abs() <= 1e-12,
+                        "r {r} at ({u}, {v}): {k1} against {}",
+                        -1.0 / r
+                    );
+                }
+            }
+        }
+    }
+
+    /// #35102 control: a genuine split well inside the old umbilic tolerance is kept. The
+    /// spheroid `S(u, v) = (cos v cos u, cos v sin u, c sin v)` at `(0, 0)` has `E = 1`,
+    /// `F = 0`, `G = c^2`, `L = N = -1`, `M = 0` against the normal `(1, 0, 0)`: principal
+    /// curvatures `-1/c^2` (the meridian) and `-1` (the equator), a split of `1 - 1/c^2`.
+    /// With `1/c^2 = 1 - s`, `s = 1e-6` and `s = 2e-7`, `h * h - k = (s/2)^2` (2.5e-13,
+    /// 1e-14) stands well above the new zeroing bound `4 eps max(h^2, |k|)` (about 8.9e-16):
+    /// the split stays, to the rounding of `h * h - k` (a few ulps of `h^2 ~ 1`, under 1e-15,
+    /// at most 5% of 1e-14 under the square root: a bound of 5% on the split).
+    #[test]
+    fn a_near_umbilic_keeps_its_two_principal_curvatures() {
+        for s in [1e-6_f64, 2e-7] {
+            let c = 1.0 / (1.0 - s).sqrt();
+            let mut e = [[Vec3::ZERO; 3]; 3];
+            e[0][0] = Vec3::new(1.0, 0.0, 0.0);
+            e[1][0] = Vec3::new(0.0, 1.0, 0.0);
+            e[0][1] = Vec3::new(0.0, 0.0, c);
+            e[2][0] = Vec3::new(-1.0, 0.0, 0.0);
+            e[1][1] = Vec3::ZERO;
+            e[0][2] = Vec3::new(-1.0, 0.0, 0.0);
+            let g = evaluate_geometric(&mut e).unwrap();
+            let split = g.principle_curvature1 - g.principle_curvature2;
+            assert!((split - s).abs() <= 0.05 * s, "{s}: split {split}");
+            assert!(
+                (g.principle_curvature2 + 1.0).abs() <= 0.05 * s,
+                "{s}: {g:?}"
+            );
+            assert!(
+                (g.principle_curvature1 + 1.0 - s).abs() <= 0.05 * s,
+                "{s}: {g:?}"
+            );
+        }
     }
 
     /// `TestSmPrincipalDirectionPairing` (`SM_API_test`, `TestSmGeneral.cpp`): curvatures 1

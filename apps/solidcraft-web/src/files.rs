@@ -20,7 +20,7 @@ use crate::{disk, keep};
 use wasm_bindgen::{JsCast as _, JsValue, closure::Closure};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{
-    FileSystemDirectoryHandle, FileSystemFileHandle, FileSystemGetDirectoryOptions, FileSystemGetFileOptions, FileSystemWritableFileStream,
+    FileList, FileSystemDirectoryHandle, FileSystemFileHandle, FileSystemGetDirectoryOptions, FileSystemGetFileOptions, FileSystemWritableFileStream,
 };
 
 /// Where OPFS files appear to the engine.
@@ -102,6 +102,9 @@ pub struct Files {
     pub kept_failed: RefCell<std::collections::HashMap<String, f64>>,
     /// Copies earlier pages left, newer than their design's last save: offered at start.
     pub keep_offered: RefCell<Vec<keep::Entry>>,
+    /// Renames whose copy is not stored yet, as (old name, new name): both names are held until
+    /// it is (`disk::rename_waits`, `disk::save_waits`).
+    renaming: RefCell<Vec<(String, String)>>,
     /// Only one browser write at a time. Each prepared save retains its own acknowledgment.
     writes: RefCell<VecDeque<Write>>,
     writing: Cell<bool>,
@@ -231,6 +234,34 @@ async fn file_handle(dir: &FileSystemDirectoryHandle, name: &str, create: bool) 
     let opts = FileSystemGetFileOptions::new();
     opts.set_create(create);
     JsFuture::from(dir.get_file_handle_with_options(name, &opts)).await.map_err(err)?.dyn_into().map_err(|_| "not a file".to_string())
+}
+
+// Direct-mapped slots cap disk use at 512 MiB per channel. The directory is
+// separate from user files, so startup never loads cache data into the VFS.
+pub(crate) const MESH_SLOTS: usize = 128;
+pub(crate) const MESH_FILE_LIMIT: usize = 4 * 1024 * 1024;
+async fn mesh_file(slot: usize, create: bool) -> Result<FileSystemFileHandle, String> {
+    if !(1..=MESH_SLOTS).contains(&slot) {
+        return Err("invalid mesh slot".into());
+    }
+    let opts = FileSystemGetDirectoryOptions::new();
+    opts.set_create(create);
+    let dir: FileSystemDirectoryHandle =
+        JsFuture::from(root().await?.get_directory_handle_with_options("display-cache", &opts)).await.map_err(err)?.dyn_into().map_err(err)?;
+    file_handle(&dir, &slot.to_string(), create).await
+}
+pub(crate) async fn load_mesh(slot: usize) -> Result<Vec<u8>, String> {
+    let file: web_sys::File = JsFuture::from(mesh_file(slot, false).await?.get_file()).await.map_err(err)?.dyn_into().map_err(err)?;
+    if file.size() > MESH_FILE_LIMIT as f64 {
+        return Err("mesh cache entry too large".into());
+    }
+    blob_bytes(&file).await
+}
+pub(crate) async fn store_mesh(slot: usize, data: &[u8]) -> Result<(), String> {
+    if data.len() > MESH_FILE_LIMIT {
+        return Err("mesh cache entry too large".into());
+    }
+    write_handle(&mesh_file(slot, true).await?, data).await
 }
 
 async fn write_file(name: &str, bytes: &[u8]) -> Result<(), String> {
@@ -443,6 +474,10 @@ pub fn persist_design(files: &Rc<Files>, path: String, bytes: Vec<u8>) -> Receiv
         let _ = done.send(Err(format_write_error(shown, error)));
         return reply;
     }
+    if let Some(why) = path.strip_prefix(OPFS).and_then(|name| disk::save_waits(&files.renaming.borrow(), name)) {
+        let _ = done.send(Err(why));
+        return reply;
+    }
     flush(files);
     let snapshot = vfs::snapshot(&path);
     enqueue(files, Write { path, bytes, done: Some((snapshot, done)), replaces: None });
@@ -584,6 +619,12 @@ pub fn rename(files: &Rc<Files>, from: &str, to: &str) -> Result<Receiver<SaveOu
     if let Some(why) = disk::stored_name_refusal(to, &reserved) {
         return Err(why);
     }
+    if let Some(why) = disk::rename_kind_refusal(from, to) {
+        return Err(why);
+    }
+    if let Some(why) = disk::rename_waits(&files.renaming.borrow(), from, to) {
+        return Err(why);
+    }
     if vfs::exists(&format!("{OPFS}{to}")) || files.entries.borrow().iter().any(|e| e.name == to) {
         return Err(format!("there is already a file named {to}"));
     }
@@ -593,8 +634,16 @@ pub fn rename(files: &Rc<Files>, from: &str, to: &str) -> Result<Receiver<SaveOu
     flush(files);
     let path = format!("{OPFS}{to}");
     let snapshot = vfs::snapshot(&path);
+    // Both names are held until the app has followed the rename (`rename_settled`).
+    files.renaming.borrow_mut().push((from.to_string(), to.to_string()));
     enqueue(files, Write { path, bytes, done: Some((snapshot, done)), replaces: Some(from.to_string()) });
     Ok(reply)
+}
+
+/// A rename of `from` is over (its copy stored or not) and the app has followed it: its two names
+/// may be renamed and saved again.
+pub fn rename_settled(files: &Files, from: &str) {
+    files.renaming.borrow_mut().retain(|(old, _)| old != from);
 }
 
 /// Keep (or drop) the autosave of the open design. A previous asynchronous
@@ -933,6 +982,40 @@ pub fn pick_upload(files: &Rc<Files>, extensions: &[&str]) -> impl std::future::
     }
 }
 
+/// Ask for one or more files of these types. Insert Mesh uses this. The answer is each file's
+/// path in the engine's files; none when the dialog was closed or nothing could be read.
+pub fn pick_uploads(files: &Rc<Files>, extensions: &[&str]) -> impl std::future::Future<Output = Vec<String>> + use<> {
+    let chosen = choose_files(&disk::input_accept(extensions, apple_touch()));
+    let limit = disk::upload_limit(extensions);
+    let files = files.clone();
+    async move {
+        let read = async {
+            let value = JsFuture::from(chosen?).await.map_err(err)?;
+            let Ok(list) = value.dyn_into::<FileList>() else { return Ok(Vec::new()) };
+            let mut paths = Vec::new();
+            for i in 0..list.length() {
+                let Some(file) = list.get(i) else { continue };
+                let name = file.name();
+                if limit.is_some_and(|max| !file.size().is_finite() || file.size() > max as f64) {
+                    return Err(format!("{name}: the file is too large"));
+                }
+                let bytes = blob_bytes(&file).await.map_err(|e| format!("{name}: {e}"))?;
+                let path = format!("{UPLOAD}{name}");
+                vfs::insert(&path, bytes);
+                paths.push(path);
+            }
+            Ok(paths)
+        };
+        match read.await {
+            Ok(paths) => paths,
+            Err(e) => {
+                files.say(format!("open: {e}"), true);
+                Vec::new()
+            }
+        }
+    }
+}
+
 /// The page runs on an iPhone or iPad, whose file inputs offer every file (`disk::input_accept`).
 fn apple_touch() -> bool {
     web_sys::window().is_some_and(|w| {
@@ -961,6 +1044,33 @@ fn choose_file(accept: &str) -> Result<js_sys::Promise, String> {
                 input.files().and_then(|list| list.get(0))
             });
             let _ = resolve.call1(&JsValue::UNDEFINED, &file.map_or(JsValue::NULL, JsValue::from));
+        });
+        input.set_onchange(Some(done.unchecked_ref()));
+        input.set_oncancel(Some(done.unchecked_ref()));
+    });
+    input.click();
+    Ok(promise)
+}
+
+/// Show a hidden `<input type=file multiple>` offering `accept` (call in the click). The promise
+/// answers the picked [`FileList`], or `null` when the dialog is closed.
+fn choose_files(accept: &str) -> Result<js_sys::Promise, String> {
+    let doc = web_sys::window().and_then(|w| w.document()).ok_or("this page can't show a file dialog")?;
+    let input = doc.create_element("input").map_err(err)?.dyn_into::<web_sys::HtmlInputElement>().map_err(|_| "no file input".to_string())?;
+    input.set_type("file");
+    input.set_accept(accept);
+    input.set_multiple(true);
+    input.set_attribute("style", "display:none").map_err(err)?;
+    doc.body().ok_or("this page has no body")?.append_child(&input).map_err(err)?;
+    let promise = js_sys::Promise::new(&mut |resolve: Function, _reject: Function| {
+        let done = Closure::once_into_js(move |event: web_sys::Event| {
+            let list = event.target().and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok()).and_then(|input| {
+                input.set_onchange(None);
+                input.set_oncancel(None);
+                input.remove();
+                input.files()
+            });
+            let _ = resolve.call1(&JsValue::UNDEFINED, &list.map_or(JsValue::NULL, JsValue::from));
         });
         input.set_onchange(Some(done.unchecked_ref()));
         input.set_oncancel(Some(done.unchecked_ref()));

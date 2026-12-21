@@ -165,6 +165,18 @@ pub struct ThicknessParams {
     /// `min` and less than 1e6 mm. Default none.
     #[serde(default)]
     pub max: Option<LengthExpr>,
+    /// Measurement method: `ray` (inward normal to opposite face, default) or `ball` (largest
+    /// inscribed sphere diameter).
+    #[serde(default)]
+    pub method: Option<crate::ThicknessMethod>,
+    /// When true, draw in-range points in the body's own shading and highlight only out-of-range
+    /// clipped regions. Default false.
+    #[serde(default)]
+    pub focus: Option<bool>,
+    /// Exclude points within this distance of a sharp convex edge (a number in the design's
+    /// length unit, or an expression; 0 or more and less than 1e6 mm). Default 0.
+    #[serde(default)]
+    pub edge_margin: Option<LengthExpr>,
     pub clear: Option<bool>,
 }
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -233,10 +245,14 @@ pub enum Analysis {
     Access {
         dir: [f64; 3],
     },
-    /// The thinnest and thickest wall wanted (mm), as given.
+    /// The thinnest and thickest wall wanted (mm), measurement method, focus mode and sharp-edge
+    /// margin (mm).
     Thickness {
         min: f64,
         max: Option<f64>,
+        method: crate::ThicknessMethod,
+        focus: bool,
+        edge_margin: f64,
     },
 }
 #[derive(Serialize, JsonSchema)]
@@ -254,8 +270,11 @@ pub struct ThicknessPlace {
     pub point: [f64; 3],
     /// The body face the point is on.
     pub face: usize,
+    /// Centre of the largest inscribed sphere in world coordinates (mm), for `method: "ball"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub center: Option<[f64; 3]>,
 }
-/// The thinnest place of every body measured.
+/// An extreme thickness place across all measured bodies.
 #[derive(Serialize, JsonSchema)]
 pub struct BodyPlace {
     pub body: String,
@@ -265,6 +284,9 @@ pub struct BodyPlace {
     pub point: [f64; 3],
     /// The body face the point is on.
     pub face: usize,
+    /// Centre of the largest inscribed sphere in world coordinates (mm), for `method: "ball"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub center: Option<[f64; 3]>,
 }
 /// What a Thickness analysis measured on one body.
 #[derive(Serialize, JsonSchema)]
@@ -274,6 +296,9 @@ pub struct BodyThickness {
     pub measured: usize,
     /// Points that could not be measured.
     pub unmeasured: usize,
+    /// Points left out because they lie within `edge_margin` of a sharp convex edge (not counted
+    /// in `below_min`).
+    pub near_edge: usize,
     /// Why nothing was measured on the body, if nothing was (a surface body, a mesh body, too
     /// many points).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -296,6 +321,8 @@ pub struct BodyThickness {
 #[derive(Serialize, JsonSchema)]
 pub struct ThicknessResult {
     pub analysis: Option<Analysis>,
+    /// Which measurement method produced these numbers (`ray` or `ball`).
+    pub method: crate::ThicknessMethod,
     /// Each shown body, as measured.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bodies: Vec<BodyThickness>,
@@ -311,6 +338,9 @@ pub struct ThicknessResult {
     /// The thinnest place of all the bodies measured.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinnest: Option<BodyPlace>,
+    /// The thickest place of all the bodies measured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thickest: Option<BodyPlace>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }

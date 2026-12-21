@@ -3,6 +3,7 @@
 
 // The cases are kept as they were written in SolidCraft.
 #![allow(clippy::cast_lossless, clippy::doc_markdown)]
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 
 use super::cut_holes;
@@ -63,6 +64,7 @@ fn bend(angle: f64, datum: Datum, span: (f64, f64)) -> Bend {
         ends: ZoneEnds { near: span, far: span },
         tails: (Tail::Keep, Tail::Trim),
         relief: (Relief::None, Relief::None),
+        k_factor: None,
     }
 }
 
@@ -143,6 +145,31 @@ fn an_l_bracket_lays_out_with_its_bend_deduction() {
     let fb = bounds(band);
     assert!(fb.min.x < 0.0 && fb.max.x > 100.0 && (fb.min.y - (4.0 - ba)).abs() < 1e-9, "{fb:?}");
     assert!(dev.loops.is_empty());
+}
+
+/// #32315: a bend with a K-factor of its own lays out by it, whatever the sheet's (0.5 here): the
+/// flange's sharp lands 8 - BA below the base's and the zone is BA wide, BA = pi / 2 x (2 + K x 2).
+/// A K-factor outside 0 to 1, as a measured bend allowance gives (1.59, or -0.4), lays out the
+/// same way. One that leaves no neutral arc (R + K T at 0 or below), or is not finite, is refused.
+#[test]
+fn a_bend_with_a_k_factor_of_its_own_lays_out_by_it() {
+    let own = |k: f64| bracket(Bend { k_factor: Some(k), ..bend(FRAC_PI_2, Datum::Sharp, (0.0, 100.0)) });
+    for k in [0.0, 0.3, 0.9, 1.59, -0.4] {
+        let sheet = own(k);
+        let dev = develop(&sheet, &[(0, Rigid2::IDENTITY)]).unwrap_or_default();
+        let ba = FRAC_PI_2 * (R + k * T);
+        let Some(Some(flange)) = dev.placements.get(1) else { panic!("K {k}: the flange is placed: {dev:?}") };
+        let Some(region) = sheet.panels.get(1).map(|p| flange.region(&p.region)) else { panic!() };
+        let b = bounds(&region);
+        assert!((b.max.y - (8.0 - ba)).abs() < 1e-9 && (b.min.y - (8.0 - ba - 20.0)).abs() < 1e-9, "K {k}: {b:?}");
+        let [zone] = dev.zones.as_slice() else { panic!("K {k}: one zone: {dev:?}") };
+        assert!((zone.region.area() - 100.0 * ba).abs() < 1e-9, "K {k}: {}", zone.region.area());
+    }
+    // The sheet's own K-factor still has to be one: a bend's own does not excuse it.
+    for k in [-R / T, -2.0, f64::NAN, f64::INFINITY] {
+        let refused = develop(&own(k), &[(0, Rigid2::IDENTITY)]);
+        assert_eq!(refused, Err(Refusal::Joint { joint: 0, why: JointRefusal::BendNeutral }), "K {k}");
+    }
 }
 
 /// Laid out from the flange instead, the base lands where the flange's chart puts it: the two
@@ -278,6 +305,22 @@ fn a_rip_curve_not_finite_inside_is_refused() {
     assert_eq!(develop(&sheet, &[(0, Rigid2::IDENTITY)]), Err(Refusal::Joint { joint: 0, why: JointRefusal::RipNotFinite }));
 }
 
+/// A rip whose edge on a panel runs the opposite way to the panel's outline there (its material
+/// on the wrong side) is refused as running against the outline (#33844): the rip of
+/// `a_rip_lays_its_panels_out_apart_and_bad_joints_are_refused` with its base's points reversed.
+#[test]
+fn a_rip_against_its_panels_outline_is_refused() {
+    let mut sheet = bracket(bend(FRAC_PI_2, Datum::Sharp, (0.0, 100.0)));
+    if let Some(j) = sheet.joints.get_mut(0) {
+        let mut kind = rip_along(j, 100.0, FRAC_PI_2, Lap::Cut(0.5, 0.25));
+        if let JointKind::Rip(rip) = &mut kind {
+            rip.edges.0.reverse();
+        }
+        j.kind = kind;
+    }
+    assert_eq!(develop(&sheet, &[(0, Rigid2::IDENTITY)]), Err(Refusal::Joint { joint: 0, why: JointRefusal::RipAgainstOutline }));
+}
+
 /// A cut that took part of a rip's edge out to the rip's line leaves the panel's outline along the
 /// line in stretches, and each is cut back on its own; the cut keeps its shape. The base of the
 /// rip of `a_rip_lays_its_panels_out_apart_and_bad_joints_are_refused` (cut back 0.5 along y = 0)
@@ -364,7 +407,7 @@ fn a_roll_flattens_through_its_neutral_surface() {
 fn a_cone_flattens_to_a_sector_at_its_neutral_radii() {
     let half_angle: f64 = 0.5;
     let turn = std::f64::consts::TAU;
-    let sweep = turn * half_angle.sin();
+    let sweep = turn * half_angle.det_sin();
     let sheet = Sheet {
         thickness: T,
         k_factor: K,
@@ -379,7 +422,7 @@ fn a_cone_flattens_to_a_sector_at_its_neutral_radii() {
     };
     let dev = develop(&sheet, &[(0, Rigid2::IDENTITY)]).unwrap_or_default();
     let Some(Some(flat)) = dev.panels.first() else { panic!("laid out: {dev:?}") };
-    let d = K * T / half_angle.tan();
+    let d = K * T / half_angle.det_tan();
     let arcs: Vec<(f64, f64)> =
         flat.region.outer.segs.iter().filter_map(|s| if let Seg2::Arc { radius, sweep, .. } = s { Some((*radius, *sweep)) } else { None }).collect();
     assert_eq!(arcs.len(), 2, "{:?}", flat.region.outer.segs);
@@ -441,7 +484,7 @@ fn a_hole_in_a_roll_flattens_to_an_exact_ellipse() {
     for s in &ellipse.segs {
         for t in [0.0, 0.3, 0.7, 1.0] {
             let p = s.point_at(t);
-            let e = ((p.x - c.x) / hole).powi(2) + ((p.y - c.y * k) / (hole * k)).powi(2);
+            let e = ((p.x - c.x) / hole).det_powi(2) + ((p.y - c.y * k) / (hole * k)).det_powi(2);
             assert!((e - 1.0).abs() < 1e-12, "{e}");
         }
     }
@@ -760,7 +803,7 @@ fn a_mitered_rip_keeps_both_panels_off_the_plane_between_them() {
 fn a_lapped_rip_covers_one_panel_with_the_other() {
     let (amount, gap) = (1.0, 0.5);
     let angle = 72.0_f64.to_radians();
-    let (sin, cos) = angle.sin_cos();
+    let (sin, cos) = angle.det_sin_cos();
     for (turn, covering, covered) in [
         (FRAC_PI_2, T - amount, T + gap),
         (-FRAC_PI_2, -amount, gap),
@@ -786,7 +829,7 @@ fn an_acute_overlap_keeps_the_requested_gap_between_the_cut_walls() {
     let gap = 0.5;
     for angle in [10.0_f64, 41.4, 60.0, 75.5, 89.99] {
         for turn in [angle.to_radians(), -angle.to_radians()] {
-            let (sin, cos) = turn.sin_cos();
+            let (sin, cos) = turn.det_sin_cos();
             let normal_a = Vec2::new(1.0, 0.0);
             let normal_b = Vec2::new(cos, -sin);
             for amount in [None, Some(0.5), Some(0.1)] {
@@ -1196,9 +1239,9 @@ fn a_free_end_follows_both_panels_outlines_through_the_bend() {
         let across = -p.y;
         // On the plate's half, `q` past its tangent line; on the flange's, past the flange's.
         let along = if across <= ba / 2.0 - 4.0 {
-            -3.0 + 0.75 * r * ((across + 4.0) / rn).tan()
+            -3.0 + 0.75 * r * ((across + 4.0) / rn).det_tan()
         } else {
-            3.0 - 0.75 * r * (((ba - 4.0) - across) / rn).tan()
+            3.0 - 0.75 * r * (((ba - 4.0) - across) / rn).det_tan()
         };
         assert!((p.x - along).abs() < 2e-3, "({}, {}) is {} along the bend, not {along}", p.x, p.y, p.x);
     }
@@ -1207,7 +1250,7 @@ fn a_free_end_follows_both_panels_outlines_through_the_bend() {
     let ends = zone.near.iter().chain(&zone.far).copied().collect::<Vec<_>>();
     assert!(ends.iter().any(|p| p.dist(Vec2::new(-3.0, 4.0)) < 1e-9) && ends.iter().any(|p| p.dist(Vec2::new(3.0, 4.0 - ba)) < 1e-9), "{ends:?}");
     // Leaving the plate's tangent line the end turns 9.30° off the side's slant.
-    let turn = (0.75 * r / rn).atan() - (0.75f64).atan();
+    let turn = (0.75 * r / rn).det_atan() - (0.75f64).det_atan();
     assert!((turn.to_degrees() - 9.2992).abs() < 1e-3, "{}", turn.to_degrees());
 }
 

@@ -43,6 +43,12 @@ pub struct HolesParams {
     #[serde(default, deserialize_with = "tolerance")]
     #[schemars(schema_with = "tolerance_schema")]
     pub angle_tolerance_deg: Option<f64>,
+    /// Only the holes whose entry point lies in this world-coordinate box (mm), its boundary
+    /// included, as `inspect.measure`'s `within` writes it: `{min: [x, y, z], max: [x, y, z]}`.
+    /// `groups` and `quantity` then count those holes only. Default: every hole.
+    #[serde(default, deserialize_with = "super::types::present")]
+    #[schemars(with = "super::inspect::MeasureRegion")]
+    pub within: Option<super::inspect::MeasureRegion>,
 }
 
 /// `inspect.holes`'s reply: the holes, and the holes grouped by specification.
@@ -56,6 +62,9 @@ pub struct Holes {
     pub angle_tolerance_deg: f64,
     /// Bodies that could not be inspected, with why (a mesh body, a body the kernel refuses).
     pub unchecked: Vec<Unchecked>,
+    /// With `within`: how many holes lie outside the box, so are not in `holes`. Absent without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outside_within: Option<usize>,
 }
 
 /// One hole, read from the exact faces of the final body.
@@ -74,13 +83,14 @@ pub struct Hole {
     pub depth: f64,
     /// Whether the hole runs through (open at both ends).
     pub through: bool,
-    /// The thread, when the feature that made the hole tapped it.
+    /// The thread from a tapped hole or a modeled thread cut into its wall.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread: Option<HoleThread>,
     /// The counterbore at the entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub counterbore: Option<Counterbore>,
-    /// The countersink (or chamfer) at the entry.
+    /// The countersink (or chamfer) at the entry, or at the floor of the counterbore there (a
+    /// countersink's head clearance).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub countersink: Option<Countersink>,
     /// The feature that made the hole's wall, when its face name traces to one.
@@ -94,12 +104,17 @@ pub struct Hole {
     pub off_normal: bool,
 }
 
-/// A tapped hole's thread, as its feature records it.
+/// A tapped hole's thread: its designation, class and whether it is modelled as its feature
+/// records them, its hand as the thread turns in the model (see `hand`).
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct HoleThread {
-    /// The designation as written (`M6`, `1/4-20 UNC`).
+    /// The designation as written (`M6`, `1/4-20 UNC`); one given as a text parameter or
+    /// expression, the size it comes to now. A body mirror's copy keeps it as written, `-LH`
+    /// included, though its `hand` is the other one.
     pub designation: String,
-    /// `right`, `left` or `both`.
+    /// `right`, `left` or `both`: the hand the thread turns in the model. `left` for a designation
+    /// that ends in `LH`, except on a body mirror's copy, which turns the other way (the copy of
+    /// an `M6-LH` hole is right-hand, as `model.threads` records it).
     pub hand: String,
     /// The tolerance class, when one was given.
     #[serde(default, skip_serializing_if = "Option::is_none")]

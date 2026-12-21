@@ -1,6 +1,6 @@
 //! Shared-face replacement qualified by exact positive-weight support bounds.
+use crate::services::tess::EvalSurface;
 use solidcore_ops::form_surface_replace::{self, SupportFace};
-use solidcraft_geom::tess::EvalSurface;
 
 use crate::{Body, FaceGeometry, Result, eval_geometry::face_geometry};
 

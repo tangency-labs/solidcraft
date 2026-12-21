@@ -18,7 +18,7 @@
     "ui.line_arc_drag_hint": "相切圆弧：在圆弧终点处松开；按 Esc 放弃"
   },
   "de": {
-    "ui.line_arc_drag_hint": "Tangentialbogen: am Ende des Bogens loslassen; Esc verwirft ihn"
+    "ui.line_arc_drag_hint": "Kreisbogen – Tangential: am Ende des Bogens loslassen; Esc verwirft ihn"
   },
   "ko": {
     "ui.line_arc_drag_hint": "접선 호: 호가 끝나는 곳에서 놓으세요. Esc를 누르면 취소됩니다"

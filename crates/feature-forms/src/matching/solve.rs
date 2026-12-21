@@ -1,6 +1,7 @@
 //! Map topology-qualified control responses to SolidCore Match constraints.
 use super::*;
-use solidcraft_geom::form_services::form_match as kernel;
+use cad_geom::symmetry::SymmetryMap;
+use solidcraft_kernel::form_services::form_match as kernel;
 
 pub(super) struct Response {
     values: Vec<Vec<[f64; 6]>>,
@@ -15,7 +16,10 @@ fn mirror_columns(controls: &[usize], symmetry: &Symmetry) -> Result<kernel::Mir
             controls.binary_search(partner).map_err(|_| bad("missing Match mirror control"))
         })
         .collect::<Result<Vec<_>>>()?;
-    kernel::MirrorColumns::new(partners, symmetry.axis).map_err(|error| bad(&error.to_string()))
+    let SymmetryMap::Mirror(plane) = symmetry.map()? else {
+        return Err(bad("Match keeps a mirror only"));
+    };
+    kernel::MirrorColumns::new(partners, plane.normal().into()).map_err(|error| bad(&error.to_string()))
 }
 
 fn component(v: Vec3, i: usize) -> f64 {

@@ -356,10 +356,29 @@ fn derivs_over(
                 // k >= p (sm_Span)
                 let li = 4 * (k + j - p);
                 let nj = nb.at(d as isize, j as isize);
-                x = x + nj * Ivl::from(pw_at(&cn.pw, li));
-                y = y + nj * Ivl::from(pw_at(&cn.pw, li + 1));
-                z = z + nj * Ivl::from(pw_at(&cn.pw, li + 2));
-                w = w + nj * Ivl::from(pw_at(&cn.pw, li + 3));
+                let weight = pw_at(&cn.pw, li + 3);
+                let coordinate = |axis: usize| {
+                    let value = Ivl::from(pw_at(&cn.pw, li + axis));
+                    match shift {
+                        // Subtract before summing derivatives. At collapsed
+                        // polynomial endpoints this preserves the exact zero
+                        // controls instead of subtracting two wide sums.
+                        CurveShift::About(o) => {
+                            let origin = Ivl::from(o.get(axis).copied().unwrap_or(f64::NAN));
+                            value
+                                - if weight == 1.0 {
+                                    origin
+                                } else {
+                                    origin * Ivl::from(weight)
+                                }
+                        }
+                        _ => value,
+                    }
+                };
+                x = x + nj * coordinate(0);
+                y = y + nj * coordinate(1);
+                z = z + nj * coordinate(2);
+                w = w + nj * Ivl::from(weight);
             }
             if let (Some(ad), Some(wd)) = (am.get_mut(d), wm.get_mut(d)) {
                 *ad = V3 { x, y, z };
@@ -367,8 +386,7 @@ fn derivs_over(
             }
         }
         let (about, add_back) = match shift {
-            CurveShift::None => (None, false),
-            CurveShift::About(o) => (Some(o), false),
+            CurveShift::None | CurveShift::About(_) => (None, false),
             CurveShift::Middle if a == b => (None, false),
             CurveShift::Middle => {
                 // The curve's point at the piece's middle, as doubles: any finite point is

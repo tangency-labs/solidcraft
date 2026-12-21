@@ -2,6 +2,7 @@
 //! were, in faces, edges, volume and area, and the history of the operation that made them
 //! comes back in the record's indices.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 use solidcore_record::brep::{Loop, Surface};
@@ -178,15 +179,15 @@ fn uv_on(s: &Surface, p: Vec3, range: [[f64; 2]; 2]) -> [f64; 2] {
     let uv = match s {
         Surface::Cylinder { frame, .. } | Surface::Cone { frame, .. } => {
             let (a, b, h) = local(frame);
-            [b.atan2(a), h]
+            [b.det_atan2(a), h]
         }
         Surface::Sphere { frame, .. } => {
             let (a, b, h) = local(frame);
-            [b.atan2(a), h.atan2(a.hypot(b))]
+            [b.det_atan2(a), h.det_atan2(a.det_hypot(b))]
         }
         Surface::Torus { frame, major_radius, tube_start, .. } => {
             let (a, b, h) = local(frame);
-            [b.atan2(a), h.atan2(a.hypot(b) - major_radius) - tube_start]
+            [b.det_atan2(a), h.det_atan2(a.det_hypot(b) - major_radius) - tube_start]
         }
         _ => {
             let n = 48;

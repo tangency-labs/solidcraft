@@ -16,7 +16,7 @@ macro_rules! navigation_preferences {
             /// While the Browser has the keyboard (the last click was on one of its rows), Up/Down move
             /// the selection, Left/Right fold or unfold, and the arrows do not turn the view (#17931).
             /// Off: the arrows always turn the view, as before.
-            browser_arrow_keys: bool = true, PAGE_NAVIGATION => check_tr("prefs.browser_arrow_keys");
+            browser_arrow_keys: bool = true, PAGE_NAVIGATION => check_id_help("prefs.browser_arrow_keys", "prefs.browser_arrow_keys_tip");
             /// Browser-only wheel classification; native platforms keep their scroll phases.
             browser_scroll_wheel: BrowserScrollWheel = BrowserScrollWheel::Automatic, PAGE_NAVIGATION;
             /// The browser's one-time question to make a smooth mouse wheel zoom was answered "don't ask again".
@@ -76,13 +76,16 @@ macro_rules! navigation_preferences {
             navigator_fit: bool = false, PAGE_NAVIGATION;
             /// The custom view gizmo has the Home button beside it.
             navigator_home: bool = true, PAGE_NAVIGATION;
+            /// Which corner of the 3D viewport shows the view navigator (#28233). Top right by default.
+            navigator_position: NavigatorPosition = NavigatorPosition::default(), PAGE_NAVIGATION;
             /// View orientation widget: original signed axes (default) or a custom body.
             navigator_style: NavigatorStyle = NavigatorStyle::default(), PAGE_NAVIGATION;
             /// The custom view gizmo's colours: the theme's (themed) or the body's own (modeled).
             navigator_texture: NavigatorTexture = NavigatorTexture::default(), PAGE_NAVIGATION;
             /// Show the axes navigator's half-turn button; disabling it restores the previous layout.
             navigator_turn_around: bool = true, PAGE_NAVIGATION;
-            /// What an orbit turns around.
+            /// What an orbit turns around: a drag's, and the 3D mouse's when its Orbit is Classic (the
+            /// 3D mouse's Traced orbit picks the model in the middle of the view instead, #10452).
             orbit_around: OrbitAround = OrbitAround::default(), PAGE_NAVIGATION;
             /// While something is selected, a mouse orbit, a trackpad twist and the 3D mouse turn
             /// about the middle of the selection's box instead of the Orbit around point. Off by
@@ -112,7 +115,7 @@ macro_rules! navigation_preferences {
             prefer_option_drag_rotation: bool = false, PAGE_NAVIGATION => check_tr("nav.prefer_option_drag_rotation.label");
             /// The quick menu (`quick_menu`) also opens by itself shortly after a click in the viewport
             /// selects something a command takes (#5501). Off by default: a click only selects.
-            quick_menu_after_selection: bool = false, PAGE_NAVIGATION => check_tr("prefs.quick_menu_after_selection");
+            quick_menu_after_selection: bool = false, PAGE_NAVIGATION => check_id_help("prefs.quick_menu_after_selection", "prefs.quick_menu_after_selection_tip");
             /// Show the radial ring and enable hold/flick gestures for viewport context menus.
             radial_context_menu: bool = false, PAGE_NAVIGATION => check("Radial context menu");
             /// Off: a right drag that the mouse mapping would orbit leaves the camera alone (#6492).
@@ -142,7 +145,7 @@ macro_rules! navigation_preferences {
             /// Speed multiplier for wheel zoom, independent of the 3D mouse.
             wheel_zoom_speed: f32 = 1.0, PAGE_NAVIGATION, accept(0.25..=4.0) => slider("ui.wheel_zoom_speed", 0.25..=4.0, 0.05, |v| format!("{v:.2}×"), "prefs:wheel_zoom_speed");
             /// The wheel zooms out when turned forward.
-            zoom_reverse: bool = false, PAGE_NAVIGATION => check("Reverse zoom direction");
+            zoom_reverse: bool = false, PAGE_NAVIGATION => check_label_help("Reverse zoom direction", "ui.reverse_zoom_direction_tip");
             /// Opt-in surface anchoring for the 3D mouse, navigation bridge and drag-zoom. The wheel
             /// and pinch retain their independent `zoom_to_cursor` preference.
             zoom_stop_at_model: bool = false, PAGE_NAVIGATION => check_id("prefs.zoom_stop_at_model");

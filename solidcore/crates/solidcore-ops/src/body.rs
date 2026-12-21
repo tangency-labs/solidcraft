@@ -379,7 +379,75 @@ impl std::ops::DerefMut for BodyGuard<'_> {
     }
 }
 
+// Not upstream: a body this thread's next change of it must find as it was, and how
+// many times its B-rep had been open to change then (`expecting_unchanged`).
+thread_local! {
+    static EXPECT_UNCHANGED: std::cell::Cell<Option<(usize, u64)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn body_key(body: &Body) -> usize {
+    std::ptr::from_ref(body) as usize
+}
+
+/// `f`, during which the first change of `body` this thread keeps ([`with_body`] and its kin
+/// committing, [`Body::take_from_unchanged`] installing) is kept only where the body is as it
+/// was when it had been open to change `edits` times: a retry of an operation that failed on
+/// `body` (whose rollback left that count, [`BodyGuard::reset_edits`]) never installs a result
+/// on a body another call changed meanwhile, as its picks, indices into the body's lists, may
+/// name other entities there. Where it was changed, that change is not kept and the call
+/// answers [`Error::ChangedMeanwhile`].
+pub(crate) fn expecting_unchanged<T>(body: &Body, edits: u64, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<(usize, u64)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            EXPECT_UNCHANGED.with(|c| c.set(before));
+        }
+    }
+    let _restore = Restore(EXPECT_UNCHANGED.with(|c| c.replace(Some((body_key(body), edits)))));
+    f()
+}
+
+/// Whether `body`, its lock held with the count `edits`, is not as [`expecting_unchanged`]
+/// expects it on this thread. False where nothing is expected of it.
+pub(crate) fn changed_since_expected(body: &Body, edits: u64) -> bool {
+    EXPECT_UNCHANGED.with(|c| {
+        c.get()
+            .is_some_and(|(key, want)| key == body_key(body) && want != edits)
+    })
+}
+
+/// A change of `body` was kept: what [`expecting_unchanged`] expected of it is answered.
+pub(crate) fn expected_change_kept(body: &Body) {
+    EXPECT_UNCHANGED.with(|c| {
+        if c.get().is_some_and(|(key, _)| key == body_key(body)) {
+            c.set(None);
+        }
+    });
+}
+
+impl Body {
+    /// How many times this body's B-rep has been open to change ([`Held::edits`]).
+    pub(crate) fn edits_now(&self) -> u64 {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).edits
+    }
+}
+
 impl BodyGuard<'_> {
+    /// How many times the B-rep has been open to change ([`Held::edits`]).
+    pub(crate) fn edits(&self) -> u64 {
+        self.0.edits
+    }
+
+    /// Not upstream: after an edit that was rolled back, the B-rep exactly as it was
+    /// when the lock was taken with the count `edits`: the count as it was, so a copy or an
+    /// expectation read before the edit still finds the body unchanged. The proof and the kept
+    /// ray structure the edit dropped stay dropped.
+    pub(crate) fn reset_edits(&mut self, edits: u64) {
+        self.0.edits = edits;
+    }
+
     /// A copy of the proof and template the body holds beside its B-rep, for an operation that
     /// works on a copy of the B-rep (the same content, so the same proof stands for it, as
     /// [`Body::copy_counted`]'s copy keeps it): [`Expect::of_held`] then reads it instead of
@@ -430,6 +498,21 @@ impl BodyGuard<'_> {
     /// Marks this body as one built from a record its caller trusts.
     pub(crate) fn set_trusted_record(&mut self) {
         self.0.trusted_record = true;
+    }
+}
+
+/// What a [`Body`]'s B-rep is now, as a token ([`Body::stamp`]): two stamps are equal only when
+/// they are of the same B-rep with nothing written to it between them. For a caller that tells
+/// an operation something it found of the body (`crate::BlendOptions::input_checked`) and must
+/// tell it only of that body as it found it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BodyStamp(solidcore::topology::WriteStamps);
+
+impl Body {
+    /// This body's B-rep as it is now ([`BodyStamp`]).
+    #[must_use]
+    pub fn stamp(&self) -> BodyStamp {
+        BodyStamp(self.lock().write_stamps())
     }
 }
 
@@ -553,9 +636,10 @@ impl Body {
     /// body stays and the result built on the older one is not installed.
     pub(crate) fn take_from_unchanged(&self, other: &Body, seen: u64) -> bool {
         let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if held.edits != seen {
+        if held.edits != seen || changed_since_expected(self, held.edits) {
             return false;
         }
+        expected_change_kept(self);
         let (brep, proof) = other.take_held();
         held.brep = brep;
         held.outward = proof.outward;
@@ -1101,6 +1185,10 @@ pub struct Expect {
     /// The input is a solid that passes the validity check at level 2, so the result must
     /// too ([`Expect::with_valid`]).
     valid: bool,
+    /// Who judges that the result passes the check `valid` asks for: the caller's
+    /// [`FinishJudge`] where it gave one ([`Expect::judged_by`]), else the level-2 check of
+    /// the result.
+    judge: Option<FinishJudge>,
 }
 
 impl Expect {
@@ -1138,6 +1226,7 @@ impl Expect {
                 solid,
                 touching: false,
                 valid: false,
+                judge: None,
             });
         }
         // (the trims only for a body the solid test will check: past its topology test)
@@ -1149,6 +1238,7 @@ impl Expect {
             solid,
             touching: false,
             valid: false,
+            judge: None,
         })
     }
 
@@ -1182,6 +1272,7 @@ impl Expect {
             solid,
             touching: false,
             valid: false,
+            judge: None,
         })
     }
 
@@ -1202,6 +1293,7 @@ impl Expect {
                 solid: is_manifold_solid(input)?,
                 touching: false,
                 valid: false,
+                judge: None,
             }),
             Contract::Proved => Expect::of_held(k, input, proof),
         }
@@ -1231,6 +1323,7 @@ impl Expect {
                     solid,
                     touching: false,
                     valid: false,
+                    judge: None,
                 })
             }
         }
@@ -1260,8 +1353,19 @@ impl Expect {
     /// # Errors
     /// The kernel's, from the check.
     pub(crate) fn with_valid(self, k: &mut Kernel, input: &mut Brep) -> solidcore::Result<Expect> {
+        #[cfg(test)]
+        INPUT_CHECKS.with(|c| c.set(c.get() + 1));
         let valid = self.solid && level2(k, input)?.is_some_and(|c| c.is_valid());
         Ok(Expect { valid, ..self })
+    }
+
+    /// [`Expect::with_valid`] of an input whose level-2 check its caller already passed
+    /// (`crate::BlendOptions::input_checked`): what `with_valid` gives a passing input.
+    pub(crate) fn checked_valid(self) -> Expect {
+        Expect {
+            valid: self.solid,
+            ..self
+        }
     }
 
     /// `self`, holding the result to its input's validity as `held` does
@@ -1272,8 +1376,15 @@ impl Expect {
     pub(crate) fn valid_as(self, held: Expect) -> Expect {
         Expect {
             valid: held.valid,
+            judge: held.judge,
             ..self
         }
+    }
+
+    /// `self`, its result judged by `judge` where `self` holds it to its input's validity
+    /// ([`Expect::with_valid`]); `None` keeps the level-2 check of the result.
+    pub(crate) fn judged_by(self, judge: Option<FinishJudge>) -> Expect {
+        Expect { judge, ..self }
     }
 
     /// A result that must be a solid (an operation whose every input is one).
@@ -1281,6 +1392,7 @@ impl Expect {
         solid: true,
         touching: false,
         valid: false,
+        judge: None,
     };
 
     /// A result of an operation with no solid input (a primitive, a sheet's).
@@ -1288,6 +1400,7 @@ impl Expect {
         solid: false,
         touching: false,
         valid: false,
+        judge: None,
     };
 
     /// Whether a result must be a solid: closed, manifold, valid and facing out.
@@ -1385,13 +1498,95 @@ fn level2(k: &mut Kernel, b: &mut Brep) -> solidcore::Result<Option<BrepCheck>> 
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For tests: the level-2 checks of an input this thread made ([`Expect::with_valid`]).
+    pub(crate) static INPUT_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A caller's judge of a blend's result as the caller keeps it, in place of the level-2 check
+/// of the result ([`crate::BlendOptions::judge`]). An application that keeps every result as a
+/// record and checks the body it builds from that record (SolidCraft) checks the same result
+/// twice otherwise: once here, on the B-rep the blend made, and once on the body it keeps,
+/// whose trims and curves the round trip through the record rebuilds. Judged on the kept body
+/// instead, its check is the one the application makes next, and the kernel's check memo
+/// answers that one.
+///
+/// The function gets a copy of the result, which it may take apart, and answers `Some(true)`
+/// where the body it keeps from it passes its check, `Some(false)` where it fails, and `None`
+/// where it cannot say (the level-2 check of the result decides then). It runs on a thread of
+/// its own, outside the blend's kernel call (a kernel call cannot be made from inside one),
+/// its calls run as the blend's call runs: under its stop token and fuel ([`crate::cancel`],
+/// [`crate::fuel`]), with its fixes and its "Certify geometry"
+/// ([`crate::session::certifying`]). Stopping the blend stops it, and the fuel it spends is
+/// the blend's.
+///
+/// Only `Some(true)` is taken as it is. A result it does not pass goes to the level-2 check
+/// as before, which names the test the result fails (or keeps it), so a judge can only spare
+/// a check, never refuse a result the check passes.
+#[derive(Clone, Copy)]
+pub struct FinishJudge(pub fn(Body) -> Option<bool>);
+
+impl PartialEq for FinishJudge {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::fn_addr_eq(self.0, other.0)
+    }
+}
+
+impl Eq for FinishJudge {}
+
+impl std::fmt::Debug for FinishJudge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FinishJudge")
+    }
+}
+
+/// `judge`'s verdict on a copy of `b` ([`FinishJudge`]), on a thread of its own whose calls
+/// run as `k`'s call runs: its stop token and fuel, its fixes and its "Certify geometry".
+/// `None` where it cannot say or its thread panicked.
+///
+/// # Errors
+/// The kernel's, from the copy; the blend's stop or its fuel running out
+/// ([`Kernel::check_cancelled`]) when either stopped the judge.
+fn judged(k: &mut Kernel, b: &Brep, judge: FinishJudge) -> solidcore::Result<Option<bool>> {
+    let copy = Body::from_kernel(brep_copy(k, b)?);
+    let stop = k.cancel.clone();
+    let fuel = crate::fuel::current();
+    let (fixes, certify) = (k.fixes, k.certify_geometry);
+    let verdict = std::thread::scope(|s| {
+        // A thread the system refuses (the browser build has none) is a judge that cannot say:
+        // the result goes to the level-2 check, as before there was a judge.
+        std::thread::Builder::new()
+            .spawn_scoped(s, move || {
+                let run = || {
+                    crate::session::with_thread_fixes(fixes, || {
+                        crate::session::certifying(certify, || {
+                            crate::fuel::within(fuel, || (judge.0)(copy))
+                        })
+                    })
+                };
+                match &stop {
+                    Some(token) => crate::cancel::within(token, run),
+                    None => run(),
+                }
+            })
+            .ok()?
+            .join()
+            .ok()
+            .flatten()
+    });
+    k.check_cancelled("blend finish judge")?;
+    Ok(verdict)
+}
+
 /// Where `expect` holds the result to its input's validity ([`Expect::with_valid`]), the test
 /// of the level-2 check that `b` fails: [`SolidTest::PointersInvalid`] where the pointer check
 /// fails (and `AssertValid` does not run), else [`SolidTest::Invalid`]. `None` where `b`
-/// passes, where the check cannot be run on it ([`level2`]), or where nothing is asked.
+/// passes, where the check cannot be run on it ([`level2`]), or where nothing is asked. With
+/// a judge ([`Expect::judged_by`]), a result it passes passes without the check.
 ///
 /// # Errors
-/// The kernel's, from the check.
+/// The kernel's, from the check and the judge's copy.
 fn invalid_as_held(
     k: &mut Kernel,
     b: &mut Brep,
@@ -1399,6 +1594,12 @@ fn invalid_as_held(
 ) -> solidcore::Result<Option<SolidTest>> {
     if !expect.valid {
         return Ok(None);
+    }
+    // (only where the check runs on `b`: a body that records no naming scheme passes as before)
+    if let Some(judge) = expect.judge.filter(|_| b.naming() != NamingScheme::Unknown) {
+        if judged(k, b, judge)? == Some(true) {
+            return Ok(None);
+        }
     }
     let Some(c) = level2(k, b)? else {
         return Ok(None);
@@ -1665,6 +1866,97 @@ mod tests {
         assert!(!body.take_from_unchanged(&stale, seen));
         assert_eq!(faces(&body), built_faces);
         assert_eq!(faces(&stale), 6);
+    }
+
+    /// An edit that is rolled back leaves the body's count of changes as it was: a result built
+    /// on a copy counted before it, on another thread, is still installed. An edit that is kept
+    /// moves the count, and such a result is refused.
+    #[test]
+    fn a_rolled_back_edit_on_another_thread_leaves_a_copy_installable() {
+        let mut k = Kernel::default();
+        let faces = |b: &Body| b.lock().face_list().len();
+        let body = Body::from_kernel(
+            primitives::create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 10.0).unwrap(),
+        );
+        let before = body.edits_now();
+        let (_, seen) = body.copy_counted().unwrap();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                // the B-rep lent to the edit (open to change), which refuses: rolled back
+                let r: Result<()> = with_body("on purpose: refused", &body, |_, _| {
+                    Err(SolidError::invalid_input("test", "refused"))
+                });
+                assert!(r.is_err());
+            })
+            .join()
+            .unwrap();
+        });
+        assert_eq!(body.edits_now(), before, "rolled back: the count as it was");
+        let built = Body::from_kernel(united(&mut k));
+        let built_faces = faces(&built);
+        assert!(body.take_from_unchanged(&built, seen));
+        assert_eq!(faces(&body), built_faces);
+
+        // a kept edit on another thread: the count moves, a result on the older copy is refused
+        let (_, seen) = body.copy_counted().unwrap();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let r: Result<()> = with_body("kept", &body, |_, _| Ok(()));
+                assert!(r.is_ok());
+            })
+            .join()
+            .unwrap();
+        });
+        let stale =
+            Body::from_kernel(primitives::create_box(&mut k, Vec3::ZERO, 1.0, 1.0, 1.0).unwrap());
+        assert!(!body.take_from_unchanged(&stale, seen));
+        assert_eq!(faces(&body), built_faces);
+    }
+
+    /// Under [`expecting_unchanged`], an edit of a body another call changed since the count
+    /// expected is not kept and answers [`Error::ChangedMeanwhile`], the body as the other call
+    /// left it; on the body as expected it is kept, and once kept nothing more is expected.
+    #[test]
+    fn an_edit_expecting_an_unchanged_body_answers_changed_meanwhile_after_another_edit() {
+        let mut k = Kernel::default();
+        let body = Body::from_kernel(
+            primitives::create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 10.0).unwrap(),
+        );
+        let expected = body.edits_now();
+        // another thread changes the body (a kept edit)
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let r: Result<()> = with_body("the other edit", &body, |_, _| Ok(()));
+                assert!(r.is_ok());
+            })
+            .join()
+            .unwrap();
+        });
+        let after_other = body.edits_now();
+        assert_ne!(after_other, expected);
+        let r: Result<()> = expecting_unchanged(&body, expected, || {
+            with_body("the retry", &body, |_, _| Ok(()))
+        });
+        assert_eq!(r, Err(Error::ChangedMeanwhile));
+        assert_eq!(
+            body.edits_now(),
+            after_other,
+            "not kept: the body as the other call left it"
+        );
+        // a result built on a copy is not installed either
+        let (_, seen) = body.copy_counted().unwrap();
+        let other =
+            Body::from_kernel(primitives::create_box(&mut k, Vec3::ZERO, 1.0, 1.0, 1.0).unwrap());
+        assert!(!expecting_unchanged(&body, expected, || body.take_from_unchanged(&other, seen)));
+        assert_eq!(body.lock().face_list().len(), 6);
+
+        // on the body as expected: kept, and nothing more is expected after the first kept edit
+        let now = body.edits_now();
+        let r: Result<()> = expecting_unchanged(&body, now, || {
+            with_body("first", &body, |_, _| Ok(()))?;
+            with_body("second", &body, |_, _| Ok(()))
+        });
+        assert_eq!(r, Ok(()));
     }
 
     /// The faces of `b` without their UV trims.

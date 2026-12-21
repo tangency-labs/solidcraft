@@ -273,6 +273,61 @@ fn physical_material_panel_reviews_saved_si_card_without_changing_the_design() {
     assert_eq!(h.app.run("component.properties", json!({})).unwrap(), mass);
 }
 
+/// A schema 2 card, which the panel can't draft yet, shows every value and is kept whole: a
+/// density edit and Duplicate save it as it is.
+#[test]
+fn physical_material_panel_keeps_a_version_2_card_whole() {
+    let mut h = fixture();
+    let card = json!({"schema_version":2,"designation":"Original synthetic printed card","family":"polymer",
+        "description":"Invented values for tests.","similar_to":["Generic PLA"],
+        "sources":[{"id":"test","title":"Original illustrative source","kind":"illustrative"}],
+        "properties":[
+            {"source_id":"test","basis":"typical","conditions":{"direction":"xy","method":"Synthetic method A"},"data":{"kind":"tensile_strength","pa":5e7}},
+            {"source_id":"test","conditions":{"direction":"z"},"data":{"kind":"tensile_strength","pa":3.5e7}},
+            {"source_id":"test","basis":"typical","data":{"kind":"hardness","scale":"shore_d","value":80.0}}]});
+    h.app.run("material.create", json!({"name":"Printed","density_g_cm3":1.24,"physical_card":card})).unwrap();
+    let saved = h.app.session.doc.user_material("Printed").unwrap().physical_card.clone();
+    h.app.start("material.assign");
+    let selected = h.app.session.doc.material_names().iter().position(|name| name == "Printed").unwrap();
+    let dialogs::Kind::Material { index, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("physical-material panel missing") };
+    *index = selected;
+    h.frames(3);
+    h.step(&json!({"click":{"handle":"dialog:section:Properties"}})).unwrap();
+    h.frames(2);
+    for shown in [
+        "Description: Invented values for tests.",
+        "Similar to: Generic PLA",
+        "Tensile strength (xy, typical)",
+        "Tensile strength (z)",
+        "Hardness (shore_d, typical)",
+        "method: Synthetic method A ",
+        "basis: Unknown ",
+    ] {
+        assert!(h.widget(shown).is_some(), "{shown}");
+    }
+
+    h.step(&json!({"click":{"handle":"material:edit"}})).unwrap();
+    h.frames(2);
+    assert!(h.widget(solidcraft_ui_text::tr_by_id("material.editor.card_kept")).is_some());
+    physical_type(&mut h, "density", "1.3");
+    let draft = physical_editor(&mut h).draft.as_ref().unwrap().clone();
+    let command = draft.command(&h.app.session.doc).unwrap().unwrap();
+    assert_eq!(command, ("material.edit", json!({"material":"Printed","density_g_cm3":1.3})), "the card is not sent");
+    // The kept card makes the form scroll; Save runs the same operation as the button.
+    let mut dialog = h.app.dialog.take().unwrap();
+    let dialogs::Kind::Material { index, editor } = &mut dialog.kind else { panic!("physical material") };
+    editor.save(&mut h.app, index).unwrap();
+    let edited = h.app.session.doc.user_material("Printed").unwrap();
+    assert_eq!((edited.density, &edited.physical_card), (1.3, &saved));
+
+    editor.begin(&h.app.session.doc, Some("Printed"), true);
+    editor.draft.as_mut().unwrap().name = "Printed copy".into();
+    editor.save(&mut h.app, index).unwrap();
+    h.app.dialog = Some(dialog);
+    dialogs::cancel(&mut h.app);
+    assert_eq!(h.app.session.doc.user_material("Printed copy").unwrap().physical_card, saved);
+}
+
 #[test]
 fn appearance_is_dense_and_preserves_color_opacity_and_targets() {
     form("appearance.assign", &["Bodies", "Apply To", "Colour", "Opacity", "Library", "Search"]);
@@ -541,6 +596,42 @@ fn configuration_inventory_keeps_library_rules_preview_and_inline_row_lifecycle(
 }
 
 #[test]
+fn a_configuration_that_fails_to_rebuild_says_so_under_its_activate_button_until_it_builds() {
+    // #28994: the switch goes ahead; the configuration names what failed, and keeps saying so
+    // after another is activated, until it builds (Rebuild All, or switching to it again).
+    let mut h = fixture();
+    h.app.run("parameters.change", json!({"name":"radius","expression":"10 mm"})).unwrap();
+    h.app.run("solid.sphere", json!({"radius":"radius","name":"Ball","center":[30,0,0]})).unwrap();
+    h.app.run("config.configure", json!({"params":["radius"]})).unwrap();
+    h.app.run("config.row", json!({"name":"Inside out","values":{"radius":"-1 mm"}})).unwrap();
+    h.app.start("config.table");
+    h.frames(4);
+    let warning = crate::tr!("config.fails_to_rebuild", features = "Ball");
+    assert!(h.widget(&warning).is_none());
+    h.step(&json!({"click":{"handle":"config:activate:Inside out"}})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.session.doc.configs.active.as_deref(), Some("Inside out"));
+    assert!(h.widget(&warning).is_some(), "the configuration names the feature it fails on: {warning}");
+    assert!(scenario::rect_of("dialog:report:config_error").is_none(), "a switch that went ahead is not an error");
+    // Under its Activate button.
+    let (button, line) = (scenario::handle_at("config:activate:Default").unwrap(), scenario::rect_of("config:problem:Inside out:failures").unwrap());
+    assert!(line.top() > button.y, "the line is under the Inside out row");
+    // Remembered after leaving it.
+    h.step(&json!({"click":{"handle":"config:activate:Default"}})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.session.doc.configs.active.as_deref(), Some("Default"));
+    assert!(h.widget(&warning).is_some(), "still failing: it has not been rebuilt");
+    // Its value fixed, it is still marked until it is rebuilt; Rebuild All does that.
+    h.app.run("config.row", json!({"name":"Inside out","values":{"radius":"4 mm"}})).unwrap();
+    h.frames(3);
+    assert!(h.widget(&warning).is_some());
+    h.step(&json!({"click":{"handle":"config:rebuild_all"}})).unwrap();
+    h.frames(3);
+    assert!(h.widget(&warning).is_none(), "it builds now");
+    assert_eq!(h.app.session.doc.configs.active.as_deref(), Some("Default"), "Rebuild All changes nothing");
+}
+
+#[test]
 fn configuration_rows_rename_by_double_click_and_move_with_the_arrows() {
     // #17287: a Configuration is renamed by double-clicking its name, and moved up or down the
     // table with the arrows, without deleting and recreating it.
@@ -618,6 +709,36 @@ fn configuration_add_column_menu_filters_as_typed_and_resets_on_close() {
     assert!(h.widget(&format!("Suppress {feature}")).is_none(), "an added column leaves the menu");
     h.step(&json!({"key":"Escape"})).unwrap();
     assert!(h.app.dialog.is_some(), "menu Escape leaves the card open");
+}
+
+#[test]
+fn configuration_add_column_menu_offers_each_of_two_features_with_one_name() {
+    // Two features named Peg: each is offered with its id, and each picked gets a column of its own.
+    let mut h = fixture();
+    let mut pegs = Vec::new();
+    for x in [20, 40] {
+        let made = h.app.run("solid.box", json!({"corner":[x,0,0],"length":5,"width":5,"height":5,"name":"Peg"})).unwrap();
+        pegs.push(made["feature"].as_u64().unwrap());
+    }
+    h.app.run("config.configure", json!({"params":["width"]})).unwrap();
+    h.app.start("config.table");
+    h.frames(4);
+    for id in &pegs {
+        h.step(&json!({"click":{"handle":"dialog:menu:Add Column"}})).unwrap();
+        h.frames(2);
+        assert!(h.widget(&format!("Suppress Peg (#{id})")).is_some(), "each peg is offered with its id");
+        // The filter narrows the long list to this one peg, and Enter picks it.
+        h.step(&json!({"click":{"handle":"dialog:menu:Add Column:filter"}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"text": format!("(#{id})")})).unwrap();
+        h.step(&json!({"key":"Enter"})).unwrap();
+        h.frames(3);
+    }
+    let suppressed: Vec<_> = pegs.iter().map(|id| solidcraft_engine::doc::config::Column::Suppress(*id)).collect();
+    assert_eq!(h.app.session.doc.configs.columns[1..], suppressed[..]);
+    for id in &pegs {
+        assert!(h.widget(&format!("Suppress: Peg (#{id})")).is_some(), "each column's heading names its peg");
+    }
 }
 
 #[test]
@@ -1626,7 +1747,8 @@ fn configuration_joint_suppression_columns_add_toggle_activate_and_remove() {
 fn configuration_folder_suppression_columns_add_toggle_activate_and_remove() {
     let mut h = fixture();
     h.app.run("solid.box", json!({"corner":[20,0,0],"length":10,"width":10,"height":10,"name":"ExtraBox"})).unwrap();
-    let folder = h.app.run("timeline.group", json!({"name":"ExtraGroup","features":["ExtraBox"]})).unwrap()["group"].as_u64().unwrap();
+    let reply = h.app.run("timeline.group", json!({"name":"ExtraGroup","features":["ExtraBox"]})).unwrap();
+    let folder = solidcraft_engine::doc::ids::ObjectId::from_json(&reply["group"]).unwrap();
     h.app.run("config.configure", json!({"params":["width"]})).unwrap();
     h.app.start("config.table");
     h.frames(4);

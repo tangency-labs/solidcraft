@@ -30,6 +30,7 @@
 //! | `bending_toward_ball`, `focal_offset`, `edge_match`, `EdgeMatch` (private) | none (solidcore #2652) |
 //! | `across`, `lines_meet`, `coaxial`, `inscribed_radius`, `pair_plane`, `points_with_contact`, `directions_with_dots`, `touching_point` (private) | `sm_Across`, `sm_LinesMeet`, `sm_Coaxial`, `sm_InscribedRadius`, `sm_PairPlane`, `sm_PointsWithContact`, `sm_DirectionsWithDots`, `sm_TouchingPoint` |
 //! | [`classify_ball_on_collapsed_offset`], `curve_crosses_quadric` (private) | none (solidcore #2403) |
+//! | `curves_cross` (private) | none (solidcore #3650): two collapsed offsets crossing |
 //! | `ball_on_face_along_arc` (private) | none (solidcore #2652) |
 //! | [`ball_past_an_end`], [`PastAnEnd`], `ball_on_line`, `past_end` (private) | not the fork's (#14846): a round with no section between its edge's ends, certified over the face it rolls on |
 //!
@@ -59,7 +60,10 @@
 //!   the ball's piece ([`BlendSpine::Point`]) where the geometry says the face is as wide as
 //!   the ball: the ball's centre is the same at every point of the round and the ball lies
 //!   on the face along its contact arc, within the solver's tolerance
-//!   (`ball_on_face_along_arc`, decided where it is built); otherwise it is traced.
+//!   (`ball_on_face_along_arc`, decided where it is built); otherwise it is traced. Where
+//!   the edge's points find the zone open, the face is read again where the ball touches it
+//!   (solidcraft #23594): its radius at the edge itself is not where the ball rolls, and the
+//!   round takes that strip away.
 //! - **Out-params.** `FromSurface`, `ClassifyExactBlend` and `CalcExactFilletGeom` return
 //!   their results (`rQuadric`, `rBlend`, `rbBuilt`); `Implicit` returns `(A, b, c)`.
 //! - **Rational classes.** The conic, conic-pair and nodal-quartic classes are built
@@ -87,8 +91,8 @@
 //!   a deeper one is a surface of no kind.
 
 use crate::blend::fillet_exact::class::{
-    across, classify_faces, coaxial, curve_crosses_quadric, inscribed_radius, lines_meet, meet,
-    meridian, meridians_cross, pair_plane_form, point_and_normal, OP,
+    across, circle_offset_meridian, classify_faces, coaxial, curve_crosses_quadric, curves_cross,
+    inscribed_radius, lines_meet, meet, meridians_cross, pair_plane_form, point_and_normal, OP,
 };
 pub use crate::blend::fillet_exact::class::{
     arc_section_implicit, chord_implicit, circle_chord_feet, circle_chord_implicit, class_surface,
@@ -147,8 +151,15 @@ fn bending_toward_ball(
     };
     let m = su.cross(sv);
     let dl = m.length();
-    // (a NaN length is a pole too)
-    if dl.is_nan() || dl <= EFF_ZERO * su.length() * sv.length() || dl <= 0.0 {
+    // (a NaN length is a pole too) (T-7758) so is a point where one partial vanishes against
+    // the other, as on a boundary that collapses to a point (the end of a chamfer that pinches
+    // out where its faces meet tangentially): there `|Su x Sv|` is about `|Su| |Sv|` however
+    // small `Sv` is, so the test against their product alone misses it, and the curvatures
+    // read from the rounding noise of `Sv` (about 1e14 here) name a face far narrower than the
+    // ball
+    let (lu, lv) = (su.length(), sv.length());
+    let scale = lu.max(lv);
+    if dl.is_nan() || dl <= EFF_ZERO * lu * lv || dl <= EFF_ZERO * scale * scale || dl <= 0.0 {
         return Ok(None);
     }
     let n = m * ((if off < 0.0 { -1.0 } else { 1.0 }) / dl);
@@ -247,9 +258,19 @@ fn focal_offset(
 /// Not the fork (solidcore #2652): how a face of no natural quadric matches a ball of
 /// radius `|off|` along an edge (`curve` over `ivl`, on the face): [`EdgeMatch::Full`] where
 /// its larger radius of curvature toward the ball is the ball's (within `tol`) at each of
-/// 17 stations, [`EdgeMatch::Partial`] with its least radius there where that holds at some
-/// stations only or the radius crosses the ball's between two, [`EdgeMatch::None`]
-/// otherwise (or where a station does not drop onto the face).
+/// [`EDGE_STATIONS`]` + 1` stations, [`EdgeMatch::Partial`] with its least radius there where
+/// that holds at some stations only or the radius crosses the ball's between two,
+/// [`EdgeMatch::None`] otherwise (or where a station does not drop onto the face).
+///
+/// Not the fork (solidcraft #23594): given `contacts` (the caller solves them where the
+/// edge's points find the zone open), a station is read where the ball touches the face, its
+/// section's contact on the face (the face's `face`-th, at the station's index), as Lukács's
+/// enclosure check reads it (`docs/generic-blend.md` §3.3). The face's radius on the edge
+/// itself is not where the ball rolls: a face that bends tighter than the ball just at the
+/// edge (a wave's crest), on the strip the round takes away, has no offset collapsing under
+/// the ball. A station without a section (a face as wide as the ball, whose offset
+/// collapses, has none: #16768's `BallCheck::Collapsed`), or whose bending does not read at
+/// the contact, is read at the edge's point, as before.
 ///
 /// # Errors
 ///
@@ -261,10 +282,12 @@ fn edge_match(
     ivl: crate::geom::extent1d::Extent1d,
     off: f64,
     tol: f64,
+    contacts: &[Option<[Point2; 2]>],
+    face: usize,
 ) -> Result<EdgeMatch> {
     use crate::surface::surface::p4::NoObject;
     use crate::surface::surface::p5::DropPointOptions;
-    const STATIONS: u32 = 16;
+    const STATIONS: u32 = EDGE_STATIONS;
     let radius = off.abs();
     let domain = surface.natural_uv_domain_with_nurb(k)?;
     let (mut all, mut some, mut crosses) = (true, false, false);
@@ -277,7 +300,17 @@ fn edge_match(
         if !dropped.success {
             return Ok(EdgeMatch::None);
         }
-        let rho = match bending_toward_ball(k, surface, dropped.result_uv, off)? {
+        // (solidcraft #23594) where the ball touches the face, else (no section there, or no
+        // bending read at the contact) the edge's point
+        let at_contact = match contact_uv(contacts, i as usize, face) {
+            Some(uv) => bending_toward_ball(k, surface, uv, off)?,
+            None => None,
+        };
+        let bending = match at_contact {
+            Some(b) => Some(b),
+            None => bending_toward_ball(k, surface, dropped.result_uv, off)?,
+        };
+        let rho = match bending {
             Some(b) if b.k_max > 0.0 => 1.0 / b.k_max,
             _ => BIG_DOUBLE,
         };
@@ -301,6 +334,37 @@ fn edge_match(
     } else {
         EdgeMatch::None
     })
+}
+
+/// The steps of the edge's parameter [`edge_match`] reads a face at (its stations: the ends
+/// and the 15 points between, equally spaced), for the ball's contacts the caller solves
+/// there.
+pub const EDGE_STATIONS: u32 = 16;
+
+/// The ball's contact on face `face` at station `station` of `contacts` (solidcraft #23594),
+/// `None` where none was solved there.
+fn contact_uv(contacts: &[Option<[Point2; 2]>], station: usize, face: usize) -> Option<Point2> {
+    contacts
+        .get(station)
+        .copied()
+        .flatten()
+        .and_then(|c| c.get(face).copied())
+}
+
+/// The face's collapsed offset at `uv` ([`focal_offset`]) with its bending toward the ball
+/// there, `None` where either reads nothing.
+///
+/// # Errors
+///
+/// Those of the evaluation.
+fn focal_at(
+    k: &Kernel,
+    surface: &Surface,
+    uv: Point2,
+    off: f64,
+    tol: f64,
+) -> Result<Option<(BlendQuadric, Bending)>> {
+    Ok(focal_offset(k, surface, uv, off, tol)?.zip(bending_toward_ball(k, surface, uv, off)?))
 }
 
 /// [`edge_match`]'s answer.
@@ -470,8 +534,8 @@ pub fn circle_spine_station(blend: &ExactBlend, near: Point3) -> Option<Point3> 
         return None;
     }
     let (a, d) = (blend.point, blend.dir);
-    let ma = meridian(&blend.offsets[0], a, d)?;
-    let mb = meridian(&blend.offsets[1], a, d)?;
+    let ma = circle_offset_meridian(blend, 0, a, d)?;
+    let mb = circle_offset_meridian(blend, 1, a, d)?;
     let w = near - a;
     let radial = across(w, d);
     let at = Point2::new(radial.length(), w.dot(d));
@@ -554,6 +618,9 @@ pub enum CollapsedBallZone {
 /// As wide as the ball along part of the edge only, it is refused
 /// ([`CollapsedOffset::partial`]), naming the face's least radius of curvature toward the
 /// ball along the edge: open, as below it the ball no longer matches the face anywhere.
+/// (solidcraft #23594) Its geometry is read where the ball touches it: `contacts` holds the
+/// ball's section's contacts on the two faces at each of the edge's [`EDGE_STATIONS`]` + 1`
+/// stations (`None` where no section is found; empty where neither face needs them).
 ///
 /// # Errors
 ///
@@ -565,11 +632,14 @@ pub fn ball_zone_open_at_an_end(
     b: &Brep,
     radius: Option<f64>,
     joined: &[EdgeId],
+    contacts: &[Option<[Point2; 2]>],
 ) -> Result<Option<CollapsedOffset>> {
-    Ok(match ball_zone_state(ops, k, b, radius, joined)? {
-        CollapsedBallZone::Open(open) => Some(open),
-        CollapsedBallZone::Unclassified | CollapsedBallZone::ClosedPointBall => None,
-    })
+    Ok(
+        match ball_zone_state(ops, k, b, radius, joined, contacts)? {
+            CollapsedBallZone::Open(open) => Some(open),
+            CollapsedBallZone::Unclassified | CollapsedBallZone::ClosedPointBall => None,
+        },
+    )
 }
 
 /// Classifies a collapsed-offset edge into open zone, closed point-ball (`#2403`), or
@@ -584,6 +654,7 @@ pub fn ball_zone_state(
     b: &Brep,
     radius: Option<f64>,
     joined: &[EdgeId],
+    contacts: &[Option<[Point2; 2]>],
 ) -> Result<CollapsedBallZone> {
     use crate::surface::surface::p4::NoObject;
     use crate::surface::surface::p5::DropPointOptions;
@@ -629,7 +700,7 @@ pub fn ball_zone_state(
                 BlendFailure::InputMissing(BlendInput::SupportSurface { rail: i }),
             )
         })?;
-        let (face, p, n, uv) = {
+        let (face, n, uv) = {
             let base = slot.surface.base_surface();
             let domain = base.natural_uv_domain_with_nurb(k)?;
             let dropped =
@@ -639,17 +710,19 @@ pub fn ball_zone_state(
             }
             let uv = dropped.result_uv;
             let face = BlendQuadric::from_surface(k, base, uv, tol)?;
-            let (p, n) = point_and_normal(k, base, uv)?;
-            (face, p, n, uv)
+            let (_, n) = point_and_normal(k, base, uv)?;
+            (face, n, uv)
         };
-        let q = slot.surface.surface.evaluate_point_extending(k, uv)?;
-        let mut off = (q - p).dot(n);
+        let mut off = slot
+            .surface
+            .surface
+            .signed_offset_along_extending(k, uv, n)?;
         if let Some(r) = radius {
             off = if off < 0.0 { -r } else { r };
         }
         let offset = if face.kind == QuadricKind::None {
             let base = slot.surface.base_surface();
-            match edge_match(k, base, &curve, ivl, off, tol)? {
+            match edge_match(k, base, &curve, ivl, off, tol, contacts, i)? {
                 // as wide as the ball along part of the edge only: refused, naming the face's
                 // least radius there (hub #2243)
                 EdgeMatch::Partial(least) => {
@@ -660,15 +733,29 @@ pub fn ball_zone_state(
                 }
                 EdgeMatch::None => face.offset(off, tol),
                 EdgeMatch::Full => {
-                    let (Some(collapsed), Some(Bending { k_max, .. })) = (
-                        focal_offset(k, base, uv, off, tol)?,
-                        bending_toward_ball(k, base, uv, off)?,
-                    ) else {
+                    // (solidcraft #23594) read where the ball touches the face in the edge's
+                    // middle and at its ends, as `edge_match` read it, where it was solved
+                    let mid_station = (EDGE_STATIONS / 2) as usize;
+                    let ends = [
+                        contact_uv(contacts, 0, i),
+                        contact_uv(contacts, EDGE_STATIONS as usize, i),
+                    ];
+                    // a contact that reads nothing is read at the edge's point, as
+                    // `edge_match` reads it
+                    let at_contact = match contact_uv(contacts, mid_station, i) {
+                        Some(at) => focal_at(k, base, at, off, tol)?,
+                        None => None,
+                    };
+                    let read = match at_contact {
+                        Some(read) => Some(read),
+                        None => focal_at(k, base, uv, off, tol)?,
+                    };
+                    let Some((collapsed, Bending { k_max, .. })) = read else {
                         return Ok(CollapsedBallZone::Unclassified);
                     };
                     // the face's radius there, the one named
                     if let Some(slot) = focal.get_mut(i) {
-                        *slot = Some((off, 1.0 / k_max, base.clone()));
+                        *slot = Some((off, 1.0 / k_max, base.clone(), ends));
                     }
                     collapsed
                 }
@@ -708,11 +795,11 @@ pub fn ball_zone_state(
         } else {
             face.radius
         },
-        |(_, rho, _)| *rho,
+        |(_, rho, _, _)| *rho,
     );
 
     // each end of the edge: does the plane through it square to the edge hold the centre?
-    for t in [ivl.min(), ivl.max()] {
+    for (end, t) in [ivl.min(), ivl.max()].into_iter().enumerate() {
         let pv = curve.evaluate(k, t, 1, true, false)?;
         let (Some(&v), Some(&d)) = (pv.first(), pv.get(1)) else {
             return Ok(CollapsedBallZone::Unclassified);
@@ -724,15 +811,20 @@ pub fn ball_zone_state(
             continue;
         }
         // the collapsed offset as it is at this end: (solidcore #2652) a focal curve read again
-        // at the end's own foot
-        let here = if let Some((off, _, base)) = focal.as_ref() {
-            let domain = base.natural_uv_domain_with_nurb(k)?;
-            let dropped =
-                base.drop_point::<NoObject>(k, v, &domain, &DropPointOptions::default())?;
-            if !dropped.success {
-                return Ok(CollapsedBallZone::Unclassified);
-            }
-            let Some(at_end) = focal_offset(k, base, dropped.result_uv, *off, tol)? else {
+        // at the end's own foot, (solidcraft #23594) or where the ball touches the face there
+        let here = if let Some((off, _, base, ends)) = focal.as_ref() {
+            let at = if let Some(uv) = ends.get(end).copied().flatten() {
+                uv
+            } else {
+                let domain = base.natural_uv_domain_with_nurb(k)?;
+                let dropped =
+                    base.drop_point::<NoObject>(k, v, &domain, &DropPointOptions::default())?;
+                if !dropped.success {
+                    return Ok(CollapsedBallZone::Unclassified);
+                }
+                dropped.result_uv
+            };
+            let Some(at_end) = focal_offset(k, base, at, *off, tol)? else {
                 return Ok(CollapsedBallZone::Unclassified);
             };
             at_end
@@ -814,9 +906,11 @@ pub fn ball_zone_state(
             }));
         }
     }
+    // (solidcore #3650) or both collapsed onto curves that cross: lines (#17379), or a line
+    // or circle and a circle
+    let curve = |q: &BlendQuadric| matches!(q.kind, QuadricKind::Line | QuadricKind::Circle);
     if focal.is_none()
-        && (touches_at_one_point(&other)
-            || (axis.kind == QuadricKind::Line && other.kind == QuadricKind::Line))
+        && (touches_at_one_point(&other) || (curve(&axis) && curve(&other)))
         && fixed_centre(&axis, &other, mid, approx).is_some()
     {
         return Ok(CollapsedBallZone::ClosedPointBall);
@@ -836,8 +930,9 @@ fn touches_at_one_point(other: &BlendQuadric) -> bool {
 
 /// Not the fork's (#18190, #17379): the fixed centre of a ball whose offset of one face is
 /// `collapsed` (a point, a line, or a circle: a torus's centre circle) and of the other `other`
-/// (a plane, sphere, cylinder, cone, or a second non-parallel intersecting line): that point, or
-/// where the curve crosses `other`, nearest `near`. `None` where they do not cross transversally.
+/// (a plane, sphere, cylinder, cone, or (solidcore #3650) a second line or circle,
+/// [`curves_cross`]): that point, or where the curve crosses `other`, nearest `near`. `None`
+/// where they do not cross transversally.
 fn fixed_centre(
     collapsed: &BlendQuadric,
     other: &BlendQuadric,
@@ -846,10 +941,12 @@ fn fixed_centre(
 ) -> Option<Point3> {
     match collapsed.kind {
         QuadricKind::Point => Some(collapsed.point),
+        QuadricKind::Line | QuadricKind::Circle
+            if matches!(other.kind, QuadricKind::Line | QuadricKind::Circle) =>
+        {
+            curves_cross(collapsed, other, near, tol)
+        }
         QuadricKind::Line => {
-            if other.kind == QuadricKind::Line {
-                return lines_meet(collapsed.point, collapsed.dir, other.point, other.dir, tol);
-            }
             // in a frame at the line's point, so `other`'s implicit constant is read from its
             // own place relative to the line, not from a world origin far away
             let (p, d) = (collapsed.point, collapsed.dir);
@@ -1158,7 +1255,7 @@ fn judge_faces_at_the_edge_middle(
     let tol = b.tolerance();
     let mid = curve.evaluate_point(k, ivl.evaluate(0.5))?;
     for i in 0..2 {
-        let (base, p, n, uv) = {
+        let (base, n, uv) = {
             let Some(off) = ops.solver().surface(i)? else {
                 return Ok(());
             };
@@ -1170,16 +1267,18 @@ fn judge_faces_at_the_edge_middle(
                 return Ok(());
             }
             let uv = dropped.result_uv;
-            let (p, n) = point_and_normal(k, &base, uv)?;
-            (base, p, n, uv)
+            let (_, n) = point_and_normal(k, &base, uv)?;
+            (base, n, uv)
         };
         // the ball's side of the face: its centre's signed offset along the face's normal
-        let q = crate::blend::fillet_solver::p2::eval_offset(k, ops.solver_mut(), i, uv)?;
-        let off = if (q - p).dot(n) < 0.0 {
-            -radius
-        } else {
-            radius
+        let Some(slot) = ops.solver_mut().surface_mut(i)? else {
+            return Ok(());
         };
+        let signed = slot
+            .surface
+            .surface
+            .signed_offset_along_extending(k, uv, n)?;
+        let off = if signed < 0.0 { -radius } else { radius };
         if judge(&base, uv, off, tol)? {
             return Ok(());
         }
@@ -1328,12 +1427,12 @@ pub fn ball_past_an_end(
     let mut faces = [BlendQuadric::default(); 2];
     let mut offs = [0.0; 2];
     for i in 0..2 {
-        let (face, p, n, uv) = {
-            let off = ops
-                .solver()
-                .surface(i)?
-                .ok_or_else(|| SolidError::port_invariant(OP, "the solver's support surface"))?;
-            let base = off.surface.base_surface();
+        let slot = ops
+            .solver_mut()
+            .surface_mut(i)?
+            .ok_or_else(|| SolidError::port_invariant(OP, "the solver's support surface"))?;
+        let (face, n, uv) = {
+            let base = slot.surface.base_surface();
             let domain = base.natural_uv_domain_with_nurb(k)?;
             let dropped =
                 base.drop_point::<NoObject>(k, mid, &domain, &DropPointOptions::default())?;
@@ -1342,11 +1441,13 @@ pub fn ball_past_an_end(
             }
             let uv = dropped.result_uv;
             let face = BlendQuadric::from_surface(k, base, uv, tol)?;
-            let (p, n) = point_and_normal(k, base, uv)?;
-            (face, p, n, uv)
+            let (_, n) = point_and_normal(k, base, uv)?;
+            (face, n, uv)
         };
-        let q = crate::blend::fillet_solver::p2::eval_offset(k, ops.solver_mut(), i, uv)?;
-        let mut off = (q - p).dot(n);
+        let mut off = slot
+            .surface
+            .surface
+            .signed_offset_along_extending(k, uv, n)?;
         if let Some(r) = radius {
             off = if off < 0.0 { -r } else { r };
         }
@@ -1594,15 +1695,17 @@ pub struct RailBelowResolution {
     pub past_axis: bool,
 }
 
-/// A coaxial quadric's trace in the meridian half-plane of `axis` through the edge, as a
-/// line `(point, unit direction)` in `(r, h)`: `r` the signed distance from the axis
-/// along `radial`, `h` along the axis from `axis_point`. A plane square to the axis, a
-/// cylinder or its axis, and a cone are lines there; a sphere, a torus or a plane at an
-/// angle to the axis have none (`None`). `radius` is the cylinder's signed radius (an
-/// offset taken through the axis stays on its far side, as `r < 0`).
+/// A coaxial quadric's trace (offset by `off` along its normal) in the meridian
+/// half-plane of `axis` through the edge, as a line `(point, unit direction)` in `(r, h)`:
+/// `r` the signed distance from the axis along `radial`, `h` along the axis from
+/// `axis_point`. A plane square to the axis, a cylinder or its axis, and a cone are lines
+/// there; a sphere, a torus or a plane at an angle to the axis have none (`None`). An
+/// offset of a cylinder taken through the axis stays on its far side as `r < 0`. Shifting
+/// directly in `(r, h)` avoids rounding `q.point + offset` in world coordinates far from
+/// the origin.
 fn meridian_line(
     q: &BlendQuadric,
-    radius: f64,
+    off: f64,
     axis_point: Point3,
     axis: Vec3,
     ang_tol: f64,
@@ -1612,15 +1715,16 @@ fn meridian_line(
             if q.dir.cross(axis).length() > ang_tol {
                 return None;
             }
-            Some(([0.0, (q.point - axis_point).dot(axis)], [1.0, 0.0]))
+            let h = (q.point - axis_point).dot(axis) + q.dir.dot(axis) * off;
+            Some(([0.0, h], [1.0, 0.0]))
         }
-        QuadricKind::Cylinder | QuadricKind::Line => Some(([radius, 0.0], [0.0, 1.0])),
+        QuadricKind::Cylinder => Some(([q.radius + q.side * off, 0.0], [0.0, 1.0])),
+        QuadricKind::Line => Some(([off.abs(), 0.0], [0.0, 1.0])),
         QuadricKind::Cone => {
             let s = if q.dir.dot(axis) < 0.0 { -1.0 } else { 1.0 };
-            Some((
-                [0.0, (q.point - axis_point).dot(axis)],
-                [det::sin(q.angle), s * det::cos(q.angle)],
-            ))
+            let h = (q.point - axis_point).dot(axis)
+                - q.dir.dot(axis) * (q.side * off / det::sin(q.angle));
+            Some(([0.0, h], [det::sin(q.angle), s * det::cos(q.angle)]))
         }
         _ => None,
     }
@@ -1641,14 +1745,19 @@ fn foot_on(line: ([f64; 2], [f64; 2]), m: [f64; 2]) -> [f64; 2] {
 /// edge's is `R_e`, so its ends are `C_e |r_i| / R_e` apart for the edge's chord `C_e`.
 /// The rail whose ends come within the resolution (two of the solver's approximation
 /// tolerances, `2 tol`: its two end vertices would be one) without closing to a point
-/// cannot be represented: it is reported with the size that builds. The spine point is
-/// where the faces' offsets by the ball meet in that half-plane, and the rail point its
-/// foot on the face, in closed form; each moves linearly with the ball's radius `t`, so
+/// cannot be represented: it is reported with the size that builds, unless the part's own
+/// tolerance makes its ends one vertex and the round puts it on the axis (below). The spine
+/// point is where the faces' offsets by the ball meet in that half-plane, and the rail
+/// point its foot on the face, in closed form; each moves linearly with the ball's
+/// radius `t`, so
 /// `r_i(t) = R_e + t (r_i - R_e) / d` for the solver's radius `d`, and the rail closes
 /// to a point at `t0 = -R_e / g` (`g` that slope) and leaves the resolution at
 /// `r_i(t) = 2 tol R_e / C_e`. A rail at a point to rounding (`|r_i| <= EFF_ZERO (1 +
 /// R_e)`: the ball's centre on the axis, a chamfer as wide as the round it runs round)
-/// is not refused: it builds as the cone's apex. A rail on the far side of the axis from
+/// is not refused: it builds as the cone's apex. Nor is the rail of a round of circular
+/// section whose ends the part's own tolerance `t_p` makes one vertex (`C_e |r_i| / R_e <=
+/// 2 t_p`) and which the generator puts on the axis (`|r_i| < tol`): it builds as that point,
+/// the ball's pole (#31946). A rail on the far side of the axis from
 /// the edge (`r_i < 0`: the ball's section runs through the axis, a chamfer wider than the
 /// round it runs round) is no blend of the edge whatever its length: it is reported
 /// `past_axis`, with `t0` as its fit, the largest size that keeps the rail on the edge's
@@ -1693,7 +1802,12 @@ pub fn rail_below_resolution(
         .clone();
     let ivl = edge::interval(b, e)?;
     let tol = b.tolerance();
-    let resolution = 2.0 * ops.solver().approx_tol_3d;
+    let approx = ops.solver().approx_tol_3d;
+    let resolution = 2.0 * approx;
+    let circular = ops.solver().chamfer.is_none()
+        && ops.solver().fsg.as_ref().is_some_and(|fsg| {
+            fsg.fillet_surface_generator_type() == FilletSurfaceGeneratorType::Circular
+        });
     let start = curve.evaluate_point(k, ivl.min())?;
     let mid = curve.evaluate_point(k, ivl.evaluate(0.5))?;
     let end = curve.evaluate_point(k, ivl.max())?;
@@ -1702,14 +1816,14 @@ pub fn rail_below_resolution(
     let mut faces = [BlendQuadric::default(); 2];
     let mut offs = [0.0; 2];
     for i in 0..2 {
-        let (face, p, n, uv) = {
-            let off = ops.solver().surface(i)?.ok_or_else(|| {
-                SolidError::blend(
-                    OP,
-                    BlendFailure::InputMissing(BlendInput::SupportSurface { rail: i }),
-                )
-            })?;
-            let base = off.surface.base_surface();
+        let slot = ops.solver_mut().surface_mut(i)?.ok_or_else(|| {
+            SolidError::blend(
+                OP,
+                BlendFailure::InputMissing(BlendInput::SupportSurface { rail: i }),
+            )
+        })?;
+        let (face, n, uv) = {
+            let base = slot.surface.base_surface();
             let domain = base.natural_uv_domain_with_nurb(k)?;
             let dropped =
                 base.drop_point::<NoObject>(k, mid, &domain, &DropPointOptions::default())?;
@@ -1721,13 +1835,16 @@ pub fn rail_below_resolution(
             if face.kind == QuadricKind::None {
                 return Ok(None);
             }
-            let (p, n) = point_and_normal(k, base, uv)?;
-            (face, p, n, uv)
+            let (_, n) = point_and_normal(k, base, uv)?;
+            (face, n, uv)
         };
-        let q = crate::blend::fillet_solver::p2::eval_offset(k, ops.solver_mut(), i, uv)?;
+        let off = slot
+            .surface
+            .surface
+            .signed_offset_along_extending(k, uv, n)?;
         if let (Some(f), Some(o)) = (faces.get_mut(i), offs.get_mut(i)) {
             *f = face;
-            *o = (q - p).dot(n);
+            *o = off;
         }
     }
     let [fa, fb] = faces;
@@ -1751,16 +1868,7 @@ pub fn rail_below_resolution(
     if edge_radius <= tol || edge_chord <= tol {
         return Ok(None);
     }
-    let lines = |q: &BlendQuadric, off: f64| {
-        let moved = if q.kind == QuadricKind::Cylinder {
-            let mut m = *q;
-            m.radius = q.radius + q.side * off;
-            m
-        } else {
-            q.offset(off, 0.0)
-        };
-        meridian_line(&moved, moved.radius, axis_point, axis, ang_tol)
-    };
+    let lines = |q: &BlendQuadric, off: f64| meridian_line(q, off, axis_point, axis, ang_tol);
     let (Some(face_a), Some(face_b), Some(off_a), Some(off_b)) = (
         lines(&fa, 0.0),
         lines(&fb, 0.0),
@@ -1780,6 +1888,10 @@ pub fn rail_below_resolution(
         let chord = edge_chord * r.abs() / edge_radius;
         let past_axis = r < 0.0;
         if r.abs() <= point_zero || (!past_axis && chord > resolution) {
+            continue;
+        }
+        // (#31946) one vertex to the part, and put on the axis by the generator
+        if circular && !past_axis && chord <= 2.0 * tol && r < approx {
             continue;
         }
         let slope = (r - edge_radius) / d;
@@ -2085,8 +2197,44 @@ fn keep_circle_chord(
         circle_chord_feet(blend).ok_or_else(|| refused("the class gives the chamfer no feet"))?;
     let mut inputs = inputs;
     let offsets = inputs.offsets.map(f64::abs);
+    let feet_wedge = || -> Result<f64> {
+        // each face's unit normal at its foot towards the spine, in the half-plane
+        let mut inward = [Point2::new(0.0, 0.0); 2];
+        for (n, f) in inward.iter_mut().zip(feet) {
+            let (x, y) = (spine.x - f.x, spine.y - f.y);
+            let l = det::hypot(x, y);
+            if l.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater) {
+                return Err(refused("a foot is the spine: no wedge"));
+            }
+            *n = Point2::new(x / l, y / l);
+        }
+        let [n0, n1] = inward;
+        Ok(core::f64::consts::PI - det::acos((n0.x * n1.x + n0.y * n1.y).clamp(-1.0, 1.0)))
+    };
     let s = ops.solver();
     let chamfer = match s.chamfer {
+        Some(c) if c.station_setbacks().is_some() => {
+            // A station-wise chamfer (equal setbacks or two) solves its offsets at the feet's
+            // own tangent-plane wedge, which on curved supports differs from the edge's
+            // reference wedge stored on `c`. Re-evaluate `c.size` at the circle's constant
+            // feet wedge and verify the solved offsets match it within tolerance.
+            let local = ChamferDefinition::new(c.size, feet_wedge()?)?.at_every_station()?;
+            if !local.holds(offsets) {
+                let own = local.offsets()?;
+                if own.iter().zip(offsets).any(|(a, b)| {
+                    !matches!(
+                        (a - b).abs().partial_cmp(&inputs.tol),
+                        Some(core::cmp::Ordering::Less | core::cmp::Ordering::Equal)
+                    )
+                }) {
+                    return Err(refused("the chamfer's sizes are not its solver's offsets"));
+                }
+                for (o, a) in inputs.offsets.iter_mut().zip(own) {
+                    *o = o.signum() * a;
+                }
+            }
+            local
+        }
         Some(c) if c.holds(offsets) => c,
         // (the class's offsets are measured on the offset faces, to the solver's tolerance,
         // not to rounding: sizes within the class's tolerance of them are the solver's, and
@@ -2106,22 +2254,7 @@ fn keep_circle_chord(
             }
             c
         }
-        None => {
-            // each face's unit normal at its foot towards the spine, in the half-plane
-            let mut inward = [Point2::new(0.0, 0.0); 2];
-            for (n, f) in inward.iter_mut().zip(feet) {
-                let (x, y) = (spine.x - f.x, spine.y - f.y);
-                let l = det::hypot(x, y);
-                if l.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater) {
-                    return Err(refused("a foot is the spine: no wedge"));
-                }
-                *n = Point2::new(x / l, y / l);
-            }
-            let [n0, n1] = inward;
-            let wedge =
-                core::f64::consts::PI - det::acos((n0.x * n1.x + n0.y * n1.y).clamp(-1.0, 1.0));
-            ChamferDefinition::of_offsets(offsets, wedge)?
-        }
+        None => ChamferDefinition::of_offsets(offsets, feet_wedge()?)?,
     };
     let support = |rail: usize| -> Result<&Surface> {
         Ok(s.surface(rail)?
@@ -2186,18 +2319,44 @@ fn exact_fillet_geom_of_class(
     };
     let conic = generator_type(ops) == Some(FilletSurfaceGeneratorType::Conic);
     if conic {
-        // Setbacks along the faces and along their section rays coincide when
-        // both supports are straight in the section plane.
+        // Setbacks along the faces and along their section rays coincide when both supports
+        // are straight in the section plane: two planes on a line, and on a circle a plane
+        // with a cylinder or a cone around the circle's axis (#15243). On a circle a sphere
+        // about a point of the axis bends in the section (its meridian), but its section is
+        // still exact all along the edge: where the preparation's offsets are those whose feet
+        // are the sizes asked along its curve (`chamfer_section`, `chamfer_on_curves`), the
+        // conic from rail to rail, tangent to each face at its foot, is the one asked there
+        // too. Offsets read on the straight section (a chain that keeps its straight sections)
+        // would make another conic: those keep the gate as it was.
         let supports = blend.faces.map(|face| face.kind);
-        let supported = matches!(
+        let straight = matches!(
             (blend.spine, supports),
             (BlendSpine::Line, [QuadricKind::Plane, QuadricKind::Plane])
                 | (
                     BlendSpine::Circle,
-                    [QuadricKind::Plane, QuadricKind::Cylinder]
-                        | [QuadricKind::Cylinder, QuadricKind::Plane]
+                    [
+                        QuadricKind::Plane,
+                        QuadricKind::Cylinder | QuadricKind::Cone
+                    ] | [
+                        QuadricKind::Cylinder | QuadricKind::Cone,
+                        QuadricKind::Plane
+                    ]
                 )
         );
+        let on_a_turn = |kind: QuadricKind| {
+            matches!(
+                kind,
+                QuadricKind::Plane
+                    | QuadricKind::Cylinder
+                    | QuadricKind::Cone
+                    | QuadricKind::Sphere
+            )
+        };
+        let on_curves = blend.spine == BlendSpine::Circle
+            && supports.contains(&QuadricKind::Sphere)
+            && supports.iter().all(|&kind| on_a_turn(kind))
+            && ops.solver().chamfer_on_curves;
+        let supported = straight || on_curves;
         if !supported {
             return Ok(false);
         }
@@ -2308,7 +2467,15 @@ fn exact_fillet_geom_of_class(
             if recalc {
                 return Ok(false);
             }
-            FilletSolver::calc_sphere_fillet_geom(ops, k, b, pseudo, tsects, fillet_geom)?;
+            FilletSolver::calc_sphere_fillet_geom(
+                ops,
+                k,
+                b,
+                pseudo,
+                tsects,
+                fillet_geom,
+                Some(blend.point),
+            )?;
             Ok(true)
         }
         // tangency-labs/smlib@0061c41 (conic) and 1b5f1e7 (conic pair): the exact
@@ -2523,6 +2690,114 @@ mod tests {
             matches!(refused, Err(SolidError::InvalidInput { .. })),
             "{refused:?}"
         );
+    }
+
+    /// #29930: a near-full rim fillet on an R = 10 cylinder (r = 9.99999, leaving a 1e-5
+    /// flat on top, and r = 9.999995 within `inputs.tol = 1e-5`) keeps the exact positive
+    /// remaining cylinder offset radius in its circle-class torus instead of collapsing
+    /// `major` to 0, so `supports_distance` stays at rounding level before and after any
+    /// rigid rotation (quarter turn about Z, quarter turn about X, and general rotation),
+    /// while a full r = 10.0 round still certifies at `major = 0`.
+    #[test]
+    fn near_full_rim_round_certifies_before_and_after_rotation() {
+        use crate::blend::fillet_executive::session::FilletSession;
+        use crate::surface::procedural_blend::BlendRef;
+        use crate::topology::face;
+
+        let rot_z = crate::geom::axis2_placement::Axis2Placement::new(
+            Point3::ZERO,
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(-1.0, 0.0, 0.0),
+        );
+        let rot_x = crate::geom::axis2_placement::Axis2Placement::new(
+            Point3::ZERO,
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        );
+        let gen_x = Vec3::new(0.36, 0.48, -0.8).unitize().unwrap();
+        let gen_y = Vec3::new(-0.8, 0.6, 0.0).unitize().unwrap();
+        let rot_gen = crate::geom::axis2_placement::Axis2Placement::new(
+            Point3::new(5.0, -7.0, 3.0),
+            gen_x,
+            gen_y,
+        );
+
+        for (r, expected_faces) in [
+            (9.9999_f64, 4_usize),
+            (9.99999_f64, 3_usize),
+            (9.999995_f64, 3_usize),
+            (10.0_f64, 3_usize),
+        ] {
+            let mut k = Kernel {
+                fixes: crate::kernel::UpstreamFixes::all(),
+                ..Kernel::default()
+            };
+            let mut b = crate::primitive::api_primitives::create_cylinder(
+                &mut k,
+                Point3::new(0.0, 0.0, 0.0),
+                10.0,
+                30.0,
+            )
+            .unwrap();
+            let rim = *b
+                .edge_list()
+                .iter()
+                .min_by(|&&x, &&y| {
+                    let d = |e| {
+                        crate::query::api_queries::edge_closest_point(
+                            &k,
+                            &b,
+                            e,
+                            Point3::new(6.0, 8.0, 30.0),
+                        )
+                        .unwrap()
+                        .closest
+                        .distance
+                    };
+                    d(x).total_cmp(&d(y))
+                })
+                .unwrap();
+            {
+                let mut s = FilletSession::new(&mut k, &mut b).unwrap();
+                s.prepare_constant_radius_edges(&mut k, &[rim], r, 1, 1, 1.0)
+                    .unwrap();
+                s.do_fillet(&mut k).unwrap();
+            }
+            assert_eq!(
+                b.face_list().len(),
+                expected_faces,
+                "r={r}: unexpected face count"
+            );
+            let surf = b
+                .face_list()
+                .iter()
+                .find_map(|&f| {
+                    let s = face::surface(&b, f).ok()??;
+                    matches!(
+                        s.procedural_blend(),
+                        Some(BlendRef::Exact { round, .. }) if round.class == ExactClass::Circle
+                    )
+                    .then(|| s.clone())
+                })
+                .expect("circle-class round face");
+            let Some(BlendRef::Exact { round, .. }) = surf.procedural_blend() else {
+                unreachable!()
+            };
+            let d0 = round.supports_distance(&k, &surf).unwrap();
+            assert!(d0 < 1e-11, "r={r}: unrotated supports_distance {d0:e}");
+            assert_eq!(round.recertify(&k, &surf).unwrap(), 0.0);
+
+            for (label, place) in [("rot_z", &rot_z), ("rot_x", &rot_x), ("rot_gen", &rot_gen)] {
+                let mut moved = surf.clone();
+                moved.transform(&k, place, None).unwrap();
+                let Some(BlendRef::Exact { round: mr, .. }) = moved.procedural_blend() else {
+                    panic!("r={r} {label}: lost exact round after transform");
+                };
+                let dm = mr.supports_distance(&k, &moved).unwrap();
+                assert!(dm < 1e-11, "r={r} {label}: supports_distance {dm:e}");
+                assert_eq!(mr.recertify(&k, &moved).unwrap(), 0.0);
+            }
+        }
     }
 
     fn plane(point: Point3, normal: Vec3) -> BlendQuadric {
@@ -2973,8 +3248,37 @@ mod tests {
         assert_eq!(e.spine, BlendSpine::Traced);
         let e = collapsed(circle, plane(at, x), 2.0, at);
         assert_eq!(e.spine, BlendSpine::Traced);
-        // two collapsed offsets are not this class
+        // (solidcore #3650) two collapsed offsets crossing: the one ball about the crossing,
+        // either way round, the line in the circle's plane or a second circle across it
         let e = collapsed(circle, line, 2.0, at);
+        assert_eq!(e.spine, BlendSpine::Point);
+        assert!(e.point.distance(at) < 1e-15, "{:?}", e.point);
+        let e = collapsed(line, circle, 2.0, at + y * 1e-9);
+        assert_eq!(e.spine, BlendSpine::Point);
+        assert!(e.point.distance(at) < 1e-15, "{:?}", e.point);
+        let upright = BlendQuadric {
+            kind: QuadricKind::Circle,
+            point: Point3::new(5.0, 0.0, 3.0),
+            dir: y,
+            radius: 3.0,
+            ..BlendQuadric::default()
+        };
+        let e = collapsed(circle, upright, 2.0, at);
+        assert_eq!(e.spine, BlendSpine::Point);
+        assert!(e.point.distance(at) < 1e-14, "{:?}", e.point);
+        // a line touching the circle, one crossing it away from the centre, the circle
+        // itself: traced
+        let touching = BlendQuadric {
+            dir: y,
+            point: at,
+            ..line
+        };
+        let e = collapsed(circle, touching, 2.0, at);
+        assert_eq!(e.spine, BlendSpine::Traced);
+        let off = BlendQuadric { point: y, ..line };
+        let e = collapsed(circle, off, 2.0, at);
+        assert_eq!(e.spine, BlendSpine::Traced);
+        let e = collapsed(circle, circle, 2.0, at);
         assert_eq!(e.spine, BlendSpine::Traced);
     }
 
@@ -3035,6 +3339,126 @@ mod tests {
     }
 
     #[test]
+    fn curves_cross_in_closed_form() {
+        let tol = 1e-7;
+        let (x, y, z) = (
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        );
+        let line = |point: Point3, dir: Vec3| BlendQuadric {
+            kind: QuadricKind::Line,
+            point,
+            dir,
+            ..BlendQuadric::default()
+        };
+        let circle = |point: Point3, dir: Vec3, radius: f64| BlendQuadric {
+            kind: QuadricKind::Circle,
+            point,
+            dir,
+            radius,
+            ..BlendQuadric::default()
+        };
+        let close = |p: Option<Point3>, q: Point3, within: f64| {
+            let p = p.unwrap_or_else(|| panic!("no crossing, expected {q:?}"));
+            assert!(p.distance(q) <= within, "{p:?} vs {q:?}");
+        };
+
+        // a line in the circle's plane: both ends of its chord, the one nearest `near`, either
+        // way round; and far from the origin, the same points moved
+        let ring = circle(Point3::new(0.0, 0.0, 2.0), z, 12.0);
+        let axis = line(Point3::new(-5.0, 0.0, 2.0), y);
+        let r119 = 119.0f64.sqrt();
+        let hi = Point3::new(-5.0, r119, 2.0);
+        let lo = Point3::new(-5.0, -r119, 2.0);
+        close(
+            curves_cross(&axis, &ring, Point3::new(-4.0, 11.0, 3.0), tol),
+            hi,
+            1e-14,
+        );
+        close(
+            curves_cross(&ring, &axis, Point3::new(-4.0, -11.0, 3.0), tol),
+            lo,
+            1e-14,
+        );
+        let far = Vec3::new(1e6, -1e6, 1e6);
+        let moved = |mut q: BlendQuadric| {
+            q.point += far;
+            q
+        };
+        close(
+            curves_cross(&moved(axis), &moved(ring), hi + far, tol),
+            hi + far,
+            1e-8,
+        );
+        // a line across the circle's plane, through the circle and beside it
+        let upright = line(Point3::new(12.0, 0.0, -7.0), z);
+        close(
+            curves_cross(&upright, &ring, Point3::ZERO, tol),
+            Point3::new(12.0, 0.0, 2.0),
+            1e-14,
+        );
+        assert!(curves_cross(
+            &line(Point3::new(12.5, 0.0, 0.0), z),
+            &ring,
+            Point3::ZERO,
+            tol
+        )
+        .is_none());
+
+        // a line just inside the circle crosses it twice about 2 sqrt(24e-7) apart; one
+        // touching it (its chord within tol) or missing it does not
+        let xin = 12.0 - 1e-7;
+        let inside = line(Point3::new(xin, 0.0, 2.0), y);
+        let half = ((12.0 - xin) * (12.0 + xin)).sqrt();
+        close(
+            curves_cross(&inside, &ring, Point3::new(12.0, 1.0, 2.0), tol),
+            Point3::new(xin, half, 2.0),
+            1e-15,
+        );
+        for at in [12.0, 12.0 - 1e-16, 12.0 + 1e-9] {
+            let touching = line(Point3::new(at, 0.0, 2.0), y);
+            assert!(curves_cross(&touching, &ring, Point3::new(12.0, 0.0, 2.0), tol).is_none());
+        }
+
+        // two circles in planes square to each other, crossing once at (0, 1, 0) (the start
+        // a Newton step from (1, 0, 0) on the plane x = 0 would stand still at)
+        let unit = circle(Point3::ZERO, z, 1.0);
+        let across_it = circle(Point3::new(0.0, 0.5, 0.0), x, 0.5);
+        close(
+            curves_cross(&unit, &across_it, x, tol),
+            Point3::new(0.0, 1.0, 0.0),
+            1e-15,
+        );
+        // two circles in one plane: the ends of their common chord; touching, the same
+        // circle, or a circle of no radius: none
+        let beside = circle(x, z, 1.0);
+        let h = 0.75f64.sqrt();
+        close(
+            curves_cross(&unit, &beside, Point3::new(0.5, 1.0, 0.0), tol),
+            Point3::new(0.5, h, 0.0),
+            1e-15,
+        );
+        // two circles of radius 100 in planes 1e-8 apart in angle, both through (100, 0, 0):
+        // the crossing, either way round
+        let flat = circle(Point3::ZERO, z, 100.0);
+        let tilted = circle(
+            Point3::new(40.0, -80.0, 6e-7),
+            Vec3::new(1e-8, 0.0, 1.0),
+            100.0,
+        );
+        let at = Point3::new(100.0, 0.0, 0.0);
+        close(curves_cross(&flat, &tilted, at, tol), at, 1e-12);
+        close(curves_cross(&tilted, &flat, at, tol), at, 1e-12);
+        assert!(curves_cross(&unit, &circle(x * 2.0, z, 1.0), x, tol).is_none());
+        assert!(curves_cross(&unit, &unit, x, tol).is_none());
+        assert!(curves_cross(&axis, &circle(hi, z, 0.0), hi, tol).is_none());
+        // a NaN in either curve: none
+        assert!(curves_cross(&axis, &circle(hi, z, f64::NAN), hi, tol).is_none());
+        assert!(curves_cross(&line(Point3::new(f64::NAN, 0.0, 2.0), y), &ring, hi, tol).is_none());
+    }
+
+    #[test]
     fn fixed_centre_handles_two_intersecting_collapsed_lines() {
         let tol = 1e-7;
         let theta = 22.5_f64.to_radians();
@@ -3056,5 +3480,116 @@ mod tests {
         assert!(fixed_centre(&l0, &parallel, apex, tol).is_none());
         let skew = cylinder(apex + Vec3::new(0.0, 0.0, 1.0), d1, 2.0, -1.0).offset(2.0, 1e-9);
         assert!(fixed_centre(&l0, &skew, apex, tol).is_none());
+
+        // (solidcore #3650) a line and a torus's centre circle in one plane: the rib foot's
+        // axis x = -5 crossing the boss foot's circle rho = 12, both at z = 2, at
+        // (-5, sqrt(119), 2), either way round; a line touching the circle there has none
+        let foot = cylinder(
+            Point3::new(-5.0, 0.0, 2.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            2.0,
+            -1.0,
+        )
+        .offset(2.0, 1e-9);
+        let ring = BlendQuadric {
+            kind: QuadricKind::Torus,
+            point: Point3::new(0.0, 0.0, 2.0),
+            dir: Vec3::new(0.0, 0.0, 1.0),
+            radius: 12.0,
+            tube: 2.0,
+            side: -1.0,
+            ..BlendQuadric::default()
+        }
+        .offset(2.0, 1e-9);
+        assert_eq!(
+            (foot.kind, ring.kind),
+            (QuadricKind::Line, QuadricKind::Circle)
+        );
+        let ball = Point3::new(-5.0, 119.0f64.sqrt(), 2.0);
+        let near = Point3::new(-4.0, 11.0, 2.5);
+        for c in [
+            fixed_centre(&foot, &ring, near, tol).unwrap(),
+            fixed_centre(&ring, &foot, near, tol).unwrap(),
+        ] {
+            assert!(c.distance(ball) < 1e-13, "{c:?} vs {ball:?}");
+        }
+        let touching = BlendQuadric {
+            point: Point3::new(-12.0, 0.0, 2.0),
+            ..foot
+        };
+        assert!(fixed_centre(&touching, &ring, near, tol).is_none());
+    }
+
+    /// T-7758: a biquadratic patch whose boundary `u = 0` collapses to one point, as a chamfer
+    /// between two cylinders pinches out where they meet tangentially, its net there off that
+    /// point by rounding noise (1e-15). On that boundary `Sv` is that noise, `|Su x Sv|` is
+    /// about `|Su| |Sv|`, and the second derivatives against so small a first fundamental form
+    /// read curvatures of about 1e14: a face 1e-14 wide, which named a 1 mm round refused as
+    /// limited to 0 mm. The boundary is a pole: no bending is read there. Inside the patch
+    /// the bending reads as before, of the patch's own size (its net spans 10 with a bulge of
+    /// 2 to 4, so its curvatures are well under 1).
+    #[test]
+    fn a_collapsed_boundary_reads_no_bending() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
+        use crate::nurbs::math::{CPoint, NOW};
+        let k = Kernel::default();
+        let noise = 1e-15;
+        let row = |i: usize| -> Vec<CPoint> {
+            (0..3_i32)
+                .map(|j| {
+                    let jf = f64::from(j);
+                    match i {
+                        0 => CPoint::new(0.0, noise * jf, noise * jf * jf, NOW),
+                        1 => CPoint::new(5.0, -5.0 + 5.0 * jf, if j == 1 { 3.0 } else { 1.0 }, NOW),
+                        _ => CPoint::new(
+                            10.0,
+                            -10.0 + 10.0 * jf,
+                            if j == 1 { 4.0 } else { 0.0 },
+                            NOW,
+                        ),
+                    }
+                })
+                .collect()
+        };
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let s = Surface::from(BSplineSurface::from_nurb(
+            crate::nurbs::srf_basic::Surface::new(
+                vec![row(0), row(1), row(2)],
+                2,
+                2,
+                knots.clone(),
+                knots,
+            )
+            .unwrap(),
+            false,
+        ));
+        let at = Point2::new(0.0, 0.5);
+        // the old pole test alone (against |Su| |Sv|) does not see the pole here
+        let flags = EvaluateFlags {
+            u_side: Side::Left,
+            v_side: Side::Left,
+            only_upper_half: true,
+            non_zero_tangents: false,
+        };
+        let d = s.evaluate(&k, at, 1, 1, flags).unwrap();
+        let (su, sv) = (d[1][0], d[0][1]);
+        assert!(sv.length() < 1e-13 && su.length() > 1.0, "{su:?} {sv:?}");
+        assert!(su.cross(sv).length() > EFF_ZERO * su.length() * sv.length());
+        for off in [1.0, -1.0] {
+            assert!(
+                bending_toward_ball(&k, &s, at, off).unwrap().is_none(),
+                "{off}"
+            );
+            let inside = bending_toward_ball(&k, &s, Point2::new(0.5, 0.5), off)
+                .unwrap()
+                .expect("the bending reads inside the patch");
+            assert!(
+                inside.k_max.abs() < 1.0 && inside.k_min.abs() < 1.0,
+                "{} {}",
+                inside.k_max,
+                inside.k_min
+            );
+        }
     }
 }

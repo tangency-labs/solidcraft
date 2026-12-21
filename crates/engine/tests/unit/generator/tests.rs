@@ -65,7 +65,7 @@ pub(crate) fn run(s: &mut Session, id: &str, params: Value) -> Value {
 /// The T-nut design: parameters `w`, `h` (by row) and `length` (free, 20 to 100 mm), a plate and
 /// a row of 8 mm3 pegs, one per 20 mm of length.
 fn write_model(path: &Path) {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "w", "expression": "7 mm"}));
     run(&mut s, "parameters.add", json!({"name": "h", "expression": "3.2 mm"}));
     run(&mut s, "parameters.add", json!({"name": "length", "expression": "40 mm"}));
@@ -378,4 +378,31 @@ fn a_raw_fallback_preserves_the_scripts_own_refusal_message() {
         assert_eq!(refusal.kind, RefusalKind::Invalid);
         assert_eq!(refusal.message, "Please check the catalog code.");
     }
+}
+
+#[test]
+fn library_generator_roots_are_sorted_and_use_the_newest_release() {
+    let base = tempfile::tempdir().unwrap();
+    let standalone = base.path().join("generators");
+    let libraries = base.path().join("parts-libraries");
+    for relative in ["z-package", "a-package"] {
+        let folder = standalone.join(relative);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("generator.toml"), "").unwrap();
+    }
+    for relative in ["z.library/1.0.0/pkg", "a.library/2.0.0/top/pkg", "a.library/10.0.0/top/pkg", "a.library/.11.partial/pkg"] {
+        let folder = libraries.join(relative);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("generator.toml"), "").unwrap();
+    }
+    let roots = super::installed::roots_in(Some(&standalone), Some(&libraries));
+    assert_eq!(
+        roots,
+        vec![
+            (standalone.join("a-package"), None),
+            (standalone.join("z-package"), None),
+            (libraries.join("a.library/10.0.0/top/pkg"), Some("a.library".into())),
+            (libraries.join("z.library/1.0.0/pkg"), Some("z.library".into())),
+        ]
+    );
 }

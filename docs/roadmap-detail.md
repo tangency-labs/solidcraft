@@ -1,12 +1,59 @@
 # SolidCraft roadmap: developer detail
 
-The short, user-facing roadmap is [ROADMAP.md](../ROADMAP.md). This page is the detailed
-developer status, kept as it was.
+The [user roadmap](../ROADMAP.md) covers available workflows. Use the references below
+to check the status of an area, its tested limits or the version in which a change shipped.
+
+## At a glance
+
+| Question | Where to look |
+|---|---|
+| What can a user do? | The [modelling guide](book/src/guide/features.md), [assembly guide](book/src/guide/assemblies.md) and [sheet metal guide](book/src/guide/sheet-metal.md) walk through supported operations. The [command reference](features.md) lists the registered commands and marks planned tools. |
+| What can a drawing or render produce? | The command reference includes drawing sheets, views and exports. The [Render workspace](render-workspace.md) documents materials, lighting, image output and host capabilities. |
+| What can be exchanged or reopened? | The [file guide](book/src/guide/files.md) lists each format and direction. Older design formats upgrade on open. Newer formats open with a warning and unreadable features stay on the timeline. Saving retains unknown data and the newer format number. |
+| How is behaviour checked? | [Reference tests](oracle.md) describe the geometry cases and their expected results. The [CI workflow](../.github/workflows/ci.yml) defines the checks. [Performance measurements](perf.md) give the versions, cases and test conditions for individual results. |
+| Which build contains a change? | Read the notes for that version in the [release history](https://github.com/tangency-labs/solidcraft/releases). |
+
+## Milestones
+
+The [GitHub milestones](https://github.com/tangency-labs/solidcraft/milestones) list open and
+closed work by area. The [user roadmap](../ROADMAP.md#in-progress-now) links directly to the
+modelling, assembly, sheet metal, drawing, rendering, interchange and app milestones.
+
+SolidCraft can send selected bodies to a slicer today. For CNC machining, the plan is
+to add CamCraft as a workspace inside SolidCraft. The
+[Manufacturing / CAM milestone](https://github.com/tangency-labs/solidcraft/milestone/9)
+tracks manufacturing work. The
+[earlier CAM decision](https://github.com/tangency-labs/solidcraft/pull/5751#issuecomment-6853354577)
+and [draft Craft bridge RFC](rfcs/0001-craft-bridge.md) document the previous plan for
+separate applications.
+
+## Known limitations
+
+- A curvature-continuous (G2) fillet takes straight edges between planar faces, with one
+  planar face at each end. Curved edges and intersecting corner blends are outside this
+  operation's supported geometry. [Modelling guide](book/src/guide/features.md)
+- After you shell an already shelled body, SolidCraft can no longer identify its faces
+  individually. You cannot attach a sketch to one or mark it as a print face for the
+  slicer. [Print faces and Send to Slicer](book/src/guide/files.md)
+- Contact sets check tessellated bodies along a motion. The contact tolerance and the spacing
+  of checks matter for thin obstacles and small details. [Contact sets](contact-sets.md)
+- Interchange formats preserve different parts of a design. For example, a STEP import can
+  bring in solids and assembly placements while STL brings in mesh bodies. The
+  [format table](book/src/guide/files.md) gives the supported content for each direction.
+
+## Historical planning and implementation notes
+
+The original M-numbered plan, effort estimates, limitations and measurements below describe
+earlier development checkpoints. The dates and milestone numbers belong to that plan. The
+current work for each area is linked [above](#milestones).
+
+<details>
+<summary>Read the earlier roadmap and implementation notes</summary>
 
 Status as of **2026-10-14**. SolidCraft supports parametric modelling (sketch →
 features → parametric timeline) as an open, pure-Rust, agent-drivable application.
 
-## At a glance
+### October status at a glance
 
 | Question | Answer |
 |---|---|
@@ -48,7 +95,7 @@ In scope, in priority order:
 Deferred until further notice: MESH, FORM (T-splines), SURFACE beyond what solids need (scope proposed in #772), PCB / 3D
 PCB / Package, Render, Animation, Simulation, Manufacture/CAM, Drawings.
 
-## Milestones
+### Original milestone estimates
 
 | # | Milestone | Status | Hours left |
 |---|---|---|---|
@@ -85,7 +132,7 @@ existing command paths.
 M11 precursor: File → Export Current View as DXF exports shown placed bodies and sketches from the current
 camera as a 2D millimetre drawing, with hidden edges omitted or dashed. Vector occlusion splits
 partly hidden edges and includes curved silhouettes. Repeated part meshes and triangle
-hierarchies are shared; bounded desktop preparation and occlusion use up to eight workers.
+hierarchies are shared; desktop meshing and occlusion use every core.
 Curves are approximated; drawing sheets,
 annotations and exact projected curves remain deferred. See [view DXF](view-dxf.md).
 
@@ -405,7 +452,7 @@ completed drawings publish atomically. The browser still exports synchronously.
 - Navigation bar customisation (#6585): approved light/dark bar and settings geometry, live position preview,
   accessible reordering and per-menu display options.
 
-## Known limitations
+### Limitations recorded at those checkpoints
 
 - Scheduled and manual CI scan locked dependency advisories, bans and sources with
   cargo-deny. Vulnerabilities fail the scan; unmaintained crates warn. Local vendored
@@ -418,10 +465,11 @@ completed drawings publish atomically. The browser still exports synchronously.
   of a body that is already shelled, no face of that body has an exact name, and none can be
   marked (`body.print_face` says so). Fixing it needs the shell to report its face history,
   which is kernel work, done in `solidcore/` (CONTRIBUTING.md, "Kernel work goes in solidcore/").
-- G2 fillets: exact quintic blends of straight edges between planar faces, with one planar
-  end face at each end, including sloped ends (#2708). The UI and `solid.fillet` expose
-  `curvature` (alias `g2`); the size is an equivalent circular setback. Curved faces/edges,
-  multi-face ends and corner junctions remain unsupported.
+- G2 fillets match the curvature of both adjacent faces (#2708). Examples include
+  straight edges between planes, edges between lofted spline faces and the closed rim
+  of an extruded periodic spline. Choose **Curvature (G2)** in the Fillet dialog or
+  `type: "curvature"` (alias `g2`) in `solid.fillet`. The radius sets the equivalent
+  circular setback. Only exact fit is available.
 - Fillets and chamfers: constant, variable-radius and chord-length fillets; a radius per edge,
   rounds next to earlier rounds of another radius, and smooth corner patches where three rounds
   meet (a sphere for equal radii); perpendicular corner fillets after a closed ring of earlier
@@ -730,3 +778,5 @@ and reference-object placement remain separate work, as do loft rails and center
 solidcore (Apache-2.0), the Rust port of NVIDIA's SMLib, vendored in `solidcore` behind
 our own `kernel` crate, with our own boundary and boolean retry/validation; see
 `plan/adr/0001-geometry-kernel.md` (local) — summary in README.
+
+</details>
