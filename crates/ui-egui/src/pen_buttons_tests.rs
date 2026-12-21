@@ -171,6 +171,35 @@ fn pen_page_lists_only_the_buttons_the_pen_has() {
     assert!(crate::scenario::rect_of("dialog:row:Eraser (end or button)").is_some());
 }
 
+/// On the desktop, Pencil mode is offered once the platform has reported a pen: where a pen
+/// still arrives as a finger, Pencil mode would take it for one.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn pencil_mode_is_offered_once_a_pen_is_seen() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.prefs", serde_json::json!({"language": "en"}));
+    h.call("ui.resize", serde_json::json!({"width": 1600, "height": 2000}));
+    crate::prefs::open_at(&mut h.app, crate::prefs::PAGE_PEN);
+    h.frames(5);
+    assert!(crate::scenario::rect_of("prefs:pencil_mode").is_none());
+    h.app.pointers.begin_frame(stream(vec![pen(Phase::Move, AT, 0)]), &[]);
+    h.frames(5);
+    assert!(crate::scenario::rect_of("prefs:pencil_mode").is_some());
+}
+
+/// The desktop and web hook hands a barrel press to its job: the platform's middle press becomes
+/// the right press of Right-click.
+#[test]
+fn a_barrel_press_reaches_its_job_through_the_hook() {
+    let mut h = with_job(PenButton::Barrel, PenJob::RightClick);
+    let ctx = h.ctx.clone();
+    let mut raw = RawInput { events: vec![button(PointerButton::Middle, true)], ..Default::default() };
+    h.app.raw_input_hook_with_input(&ctx, &mut raw, stream(vec![pen(Phase::Down, AT, 2)]));
+    assert!(presses(&raw.events, PointerButton::Middle).is_empty(), "{:?}", raw.events);
+    assert_eq!(presses(&raw.events, PointerButton::Secondary), [true]);
+}
+
 /// Clearing the last job while its button holds the synthetic right button lets go of it.
 #[test]
 fn clearing_the_jobs_releases_a_held_right_click() {
