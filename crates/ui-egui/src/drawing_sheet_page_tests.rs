@@ -4247,10 +4247,15 @@ fn a_selection_of_a_view_and_its_dimension_drags_the_dimension_with_the_view() {
     assert!(crate::dim_view::preview().is_some(), "the selection drags");
     assert!(h.app.drawing_workspace.page.view_tools.live_shown(id).is_none(), "the dimension isn't laid out alone");
     {
+        // Each moved view goes as its own group (#30731), the first group being what goes the whole way.
         let marks = h.app.drawing_workspace.page.marks.as_ref().unwrap();
-        let dragged = marks.dragged.lock().unwrap();
-        let owners = dragged.as_ref().and_then(|ink| ink.key.only.clone()).map(|(owners, _)| owners).unwrap_or_default();
-        assert!(owners.contains(&id) && owners.contains(&front), "the view and its dimension move as one picture: {owners:?}");
+        let mut groups: Vec<Vec<u64>> =
+            marks.dragged.lock().unwrap().iter().filter_map(|ink| ink.key.only.clone()).map(|(owners, _)| owners).collect();
+        groups.extend(marks.dragged_more.lock().unwrap().iter().flatten().filter_map(|ink| ink.key.only.clone()).map(|(owners, _)| owners));
+        assert!(
+            groups.iter().any(|owners| owners.contains(&id) && owners.contains(&front)),
+            "the view and its dimension move as one picture: {groups:?}"
+        );
     }
     assert_eq!(h.app.session.doc.to_json(), original, "nothing has moved before the pointer lets go");
     release(&mut h, from + by);
@@ -4264,8 +4269,38 @@ fn a_selection_of_a_view_and_its_dimension_drags_the_dimension_with_the_view() {
     assert_eq!(h.app.session.doc.to_json(), moved, "the drag gives what one move of both by its way gives");
 }
 
-/// The plate sheet with a hole through its middle and a horizontal chain across the front view's bottom
-/// corners and the hole's centre: the harness and the chain.
+/// A dimension dragged with a view that isn't its own is laid out where it goes only while its view
+/// stays. The front view dragged sideways leaves the right view where it is, so the right view's
+/// dimension is laid out alone. Dragged up, the right view follows it (#30731), so the dimension goes
+/// with the right view as it is. Each drag is one move on release.
+#[test]
+fn a_dimension_on_a_view_that_follows_a_dragged_view_goes_with_that_view() {
+    let (mut h, front) = plate_sheet();
+    let front = solidcraft_engine::doc::ids::decode(&front).unwrap();
+    let d = h.app.session.drawing("drawing.inspect").unwrap();
+    let right = d.views.iter().map(|view| view.id).find(|&view| view != front).unwrap();
+    let edge = json!({"length": {"edge": [100, 40, 20]}});
+    h.app.run("drawing.dimension.add", json!({"view": solidcraft_engine::doc::ids::encode(right), "kind": edge})).unwrap();
+    settle(&mut h);
+    let d = h.app.session.drawing("drawing.inspect").unwrap();
+    let (drawing, id) = (d.id, d.dimensions.iter().find(|dimension| dimension.view == right).unwrap().id);
+    for (what, by, alone) in [("sideways", egui::vec2(60.0, 0.0), true), ("up", egui::vec2(0.0, -40.0), false)] {
+        h.app.session.selection = [front, id].map(|object| Sel::Drawing { drawing, object }).to_vec();
+        let (text, _) = text_of(&mut h, id);
+        let [x, y] = on_screen(text.x, text.y);
+        let (from, undo) = (pos2(x, y), h.app.session.undo.len());
+        drag_in_frames(&mut h, from, by, 20);
+        assert!(crate::dim_view::preview().is_some(), "{what}: the selection drags");
+        let shown = h.app.drawing_workspace.page.view_tools.live_shown(id).is_some();
+        assert_eq!(shown, alone, "{what}: the dimension is laid out alone only while its view stays");
+        release(&mut h, from + by);
+        assert_eq!(h.app.session.undo.len(), undo + 1, "{what}: one command, one undo step");
+        h.app.run("edit.undo", json!({})).unwrap();
+        settle(&mut h);
+    }
+}
+
+/// The plate sheet with a hole through its middle and a horizontal chain across the front view's bottom/// corners and the hole's centre: the harness and the chain.
 fn plate_chain_sheet() -> (Harness, u64) {
     let (mut h, front) = plate_sheet();
     let hole = json!({"radius": 4, "height": 82, "base": [50, -1, 10], "axis": "Y", "operation": "cut", "targets": ["Plate"]});
