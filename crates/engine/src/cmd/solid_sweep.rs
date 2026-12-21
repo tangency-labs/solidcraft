@@ -27,8 +27,10 @@ path: path_sketch: sketch; path: [curve ids in order] (the tool's points follow 
 or a solid of revolution upright along a path in a plane square to its axis; a path that bends tighter than the tool or comes back \
 within its size of itself is refused); slide: direction: [x,y,z]; distance: expr; turn: origin?: [x,y,z] (a point on the axis, \
 default the origin); axis?: [x,y,z] (default Z); angle: expr (right-handed about the axis, less than a whole turn); screw: as turn, \
-angle any number of turns, and pitch: expr (the rise along the axis per whole turn); operation?: new|join|cut|intersect (default new); \
-targets?: [body] (the bodies a join, cut or intersect works on); target_features?: [feature] (upstream features whose live bodies \
+angle any number of turns, and pitch: expr (the rise along the axis per whole turn); a negative angle turns the other way; \
+operation?: new|new_component|join|cut|intersect (default new); keep_removed?: bool (a cut: the material taken is also a new body); \
+component_name?; targets?: [body] (the bodies a join, cut or intersect works on, never the tool; default the active component's \
+bodies but the tool); target_features?: [feature] (upstream features whose live bodies \
 take part in a join, cut or intersect); name?; body_name?. The kernel builds the swept volume exactly or \
 refuses what it cannot sweep yet by name";
 
@@ -43,6 +45,10 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("solid.solid_sweep", "S
 const MAX_TURNS: f64 = 100.0;
 
 fn solid_sweep(s: &mut Session, p: &Value) -> Result<Value> {
+    super::extrude_component::construct(s, p, "solid.solid_sweep", solid_sweep_body)
+}
+
+fn solid_sweep_body(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.solid_sweep";
     let tool = str_(p, "tool").map(str::trim).filter(|t| !t.is_empty()).ok_or_else(|| bad(cmd, "`tool` must name the body to carry"))?;
     if !s.model.state().bodies.iter().any(|b| b.name == tool) {

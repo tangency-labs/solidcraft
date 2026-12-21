@@ -65,7 +65,19 @@ pub struct SolidSweepParams {
     /// How the swept volume combines with existing bodies. Default: new.
     #[serde(default)]
     pub operation: Option<OperationParam>,
-    /// The bodies a join, cut or intersect works on.
+    /// A cut only: each body the cut takes material from also gives a new body of that
+    /// material, the first named `body_name`. Default: false.
+    #[serde(default)]
+    pub keep_removed: Option<bool>,
+    /// True: as `operation: new_component`. False, in `timeline.redefine`: take the feature out
+    /// of the component it started.
+    #[serde(default)]
+    pub new_component: Option<bool>,
+    /// With `new_component`: the component's name. Default: `Component1`, `Component2`…
+    #[serde(default)]
+    pub component_name: Option<String>,
+    /// The bodies a join, cut or intersect works on; never the tool. Default: the bodies of the
+    /// active component but the tool.
     #[serde(default)]
     pub targets: Option<StringList>,
     /// Upstream features whose live created bodies take part in a join, cut or intersect.
