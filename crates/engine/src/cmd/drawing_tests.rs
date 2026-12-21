@@ -5782,3 +5782,32 @@ fn a_drawing_file_opens_only_on_the_design_it_draws() {
     let why = refused(&mut other, "drawing.open_file", json!({"path": file}));
     assert!(why.contains("not this design") && other.doc.drawings.is_empty(), "{why}");
 }
+
+/// The design a drawing file names is judged like a linked design's path before it is opened: a
+/// network location not allowed, or a device, is refused, and nothing opens. The same drawing
+/// naming a design beside it still opens it.
+#[test]
+fn a_drawing_file_never_opens_a_design_on_a_refused_path() {
+    let folder = Folder::new("drawing-file-refused");
+    let (part, file) = (folder.path("plate.scprt"), folder.path("plate.scdwg"));
+    let mut s = design();
+    run(&mut s, "file.save_as", json!({"path": part}));
+    run(&mut s, "drawing.create", json!({}));
+    run(&mut s, "drawing.save_file", json!({"path": file}));
+    let saved = solidcraft_io::read_drawing_file(&file).unwrap();
+    for (named, why) in
+        [(r"\\server\share\plate.scprt", "network location"), ("//server/share/plate.scprt", "network location"), (r"\\.\pipe\plate.scprt", "device")]
+    {
+        let mut drawing = saved.clone();
+        drawing.sources[0].path = Some(named.into());
+        let crafted = folder.path("crafted.scdwg");
+        std::fs::write(&crafted, drawing.to_json().unwrap()).unwrap();
+        let mut opened = Session::default();
+        let error = refused(&mut opened, "doc.open", json!({"path": crafted}));
+        assert!(error.contains(why), "{named}: {error}");
+        assert!(opened.path.is_none() && opened.doc.drawings.is_empty(), "{named}: nothing opens");
+    }
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": file}));
+    assert_eq!(opened.path.as_deref(), Some(part.as_str()), "a design beside the drawing still opens");
+}
