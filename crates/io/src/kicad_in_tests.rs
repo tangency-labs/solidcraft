@@ -3159,6 +3159,361 @@ fn a_project_finds_its_board_through_a_link() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn solder_mask_source(items: &str) -> String {
+    format!(
+        r#"(kicad_pcb (general (thickness 1.6))
+        (gr_rect (start 0 0) (end 50 30) (layer "Edge.Cuts")) {items})"#
+    )
+}
+
+fn solder_mask_import(items: &str, holes: KicadHoles) -> KicadImport {
+    let source = solder_mask_source(items);
+    let options = KicadOptions {
+        solder_mask: KicadSolderMask::Mesh,
+        copper: KicadCopper::None,
+        components: false,
+        silkscreen: false,
+        holes,
+        ..Default::default()
+    };
+    let mut load = |_: &str| Err("not used".to_string());
+    read_kicad(source.as_bytes(), "mask.kicad_pcb", &options, &mut load).unwrap()
+}
+
+// Preserve the strict geometric checks on analytic regions. Verify the displayed mesh
+// separately: each circular chord's lost area is bounded by arc length * chord tolerance.
+fn solder_mask_analytic_opening(items: &str, holes: KicadHoles, layer: &str, imported: &KicadImport) -> f64 {
+    let options = KicadOptions { solder_mask: KicadSolderMask::Mesh, holes, ..Default::default() };
+    let mut board = parse_kicad_board_with(solder_mask_source(items).as_bytes(), "mask.kicad_pcb", options).unwrap();
+    keep_holes(&mut board, holes);
+    let base = regions_from_loops_noted(outline_loops(&board).unwrap(), Some(&board.drills), &mut Vec::new());
+    let side = usize::from(layer == "B.Mask");
+    let (regions, skipped) = solder_mask_regions(&board, &base, side, layer).unwrap();
+    assert_eq!(skipped, 0);
+    let analytic = 1500.0 - regions.iter().map(|r| r.area()).sum::<f64>();
+    let sampling_bound: f64 = regions
+        .iter()
+        .flat_map(|r| std::iter::once(&r.outer).chain(r.holes.iter()))
+        .flat_map(|l| &l.segs)
+        .map(|segment| match segment {
+            Seg2::Arc { radius, sweep, .. } => radius.abs() * sweep.abs() * CURVE_TOLERANCE,
+            _ => 0.0,
+        })
+        .sum();
+    let mesh = 1500.0 - layer_area(imported, &format!("Solder mask {layer}"), 0.01);
+    assert!((mesh - analytic).abs() <= sampling_bound + 1e-6, "{layer}: mesh {mesh}, analytic {analytic}, sampling bound {sampling_bound}");
+    println!("{layer}: analytic opening {analytic:.12} mm², mesh {mesh:.12} mm², sampling bound {sampling_bound:.12} mm²");
+    analytic
+}
+
+#[test]
+fn solder_mask_shapes_match_the_cc0_k10_opening_measurements() {
+    // Our CC0 k10-mask-shapes README records KiCad 10.0.8 polygon areas in mm².
+    // Curves are faceted inside their analytic boundary. Straight fills also have exact
+    // hand-derived areas: L = 10*3 + 3*4 = 42; triangle = 5*6/2 = 15; rectangle = 4*3 = 12.
+    let cases = [
+        (
+            "L",
+            r#"(gr_poly (pts (xy 5 5) (xy 15 5) (xy 15 8) (xy 8 8) (xy 8 12) (xy 5 12)) (stroke (width 0)) (fill yes) (layer "F.Mask"))"#,
+            "F.Mask",
+            42.0,
+            Some(42.0),
+        ),
+        (
+            "rectangle",
+            r#"(gr_rect (start 20 5) (end 28 12) (stroke (width 0.2)) (fill yes) (layer "F.Mask"))"#,
+            "F.Mask",
+            59.0312,
+            Some(56.0 + 30.0 * 0.1 + std::f64::consts::PI * 0.01),
+        ),
+        ("disc", r#"(gr_circle (center 36 8.5) (end 39 8.5) (stroke (width 0.2)) (fill yes) (layer "F.Mask"))"#, "F.Mask", 30.1843, None),
+        (
+            "triangle",
+            r#"(gr_poly (pts (xy 42 4) (xy 47 4) (xy 44.5 10)) (stroke (width 0)) (fill yes) (layer "B.Mask"))"#,
+            "B.Mask",
+            15.0,
+            Some(15.0),
+        ),
+        ("line", r#"(gr_line (start 5 16) (end 15 16) (stroke (width 0.5)) (layer "F.Mask"))"#, "F.Mask", 5.1959, None),
+        ("arc", r#"(gr_arc (start 20 20) (mid 22 18) (end 24 20) (stroke (width 0.4)) (layer "F.Mask"))"#, "F.Mask", 2.6354, None),
+        ("ring", r#"(gr_circle (center 30 20) (end 32 20) (stroke (width 0.3)) (fill no) (layer "F.Mask"))"#, "F.Mask", 3.7639, None),
+        (
+            "flipped footprint",
+            r#"(footprint "test:Shapes" (layer "B.Cu") (at 40 22 150)
+          (fp_poly (pts (xy -2 1.5) (xy 2 1.5) (xy 2 -1.5) (xy -2 -1.5)) (stroke (width 0)) (fill yes) (layer "B.Mask")))"#,
+            "B.Mask",
+            12.0,
+            Some(12.0),
+        ),
+    ];
+    for (name, items, side, measured, exact) in cases {
+        let imported = solder_mask_import(items, KicadHoles::None);
+        let opening = solder_mask_analytic_opening(items, KicadHoles::None, side, &imported);
+        assert!((opening - measured).abs() <= measured * 0.001, "{name}: opening {opening}, measured {measured}");
+        if let Some(exact) = exact {
+            assert!((opening - exact).abs() < 0.001, "{name}: opening {opening}, exact {exact}");
+        }
+    }
+}
+
+#[test]
+fn solder_mask_pad_margin_has_round_corners_and_preserves_precedence() {
+    // Expansion of a 1×2 rectangle by r: A = 2 + perimeter*r + pi*r².
+    // Erosion by 0.1 leaves a 0.8×1.8 rectangle. Explicit zero overrides inheritance.
+    for (footprint, pad, margin) in [
+        ("", "", 0.3),
+        ("(solder_mask_margin 0.2)", "", 0.2),
+        ("(solder_mask_margin 0.2)", "(solder_mask_margin 0.1)", 0.1),
+        ("(solder_mask_margin 0.2)", "(solder_mask_margin 0)", 0.0),
+        ("(solder_mask_margin 0.2)", "(solder_mask_margin -0.1)", -0.1),
+    ] {
+        let items = format!(
+            r#"(setup (pad_to_mask_clearance 0.3))
+          (footprint "test:Pad" (layer "F.Cu") (at 10 10) {footprint}
+            (pad "1" smd rect (at 0 0) (size 1 2) (layers "F.Cu" "*.Mask") {pad}))"#
+        );
+        let imported = solder_mask_import(&items, KicadHoles::None);
+        let exact = if margin < 0.0 { 0.8 * 1.8 } else { 2.0 + 6.0 * margin + std::f64::consts::PI * margin * margin };
+        for side in ["F.Mask", "B.Mask"] {
+            let opening = solder_mask_analytic_opening(&items, KicadHoles::None, side, &imported);
+            assert!((opening - exact).abs() < 0.001, "{side}, margin {margin}: {opening} vs {exact}");
+        }
+    }
+}
+
+#[test]
+fn solder_mask_vias_use_the_setup_and_each_sides_override() {
+    // With holes off, front opens two discs and back one, all radius 0.6 mm.
+    // With holes on, tented vias additionally lose only their radius 0.3 mm drill.
+    let items = r#"(setup (tenting (front no) (back yes)))
+      (via (at 4 5) (size 1.2) (drill 0.6) (layers "F.Cu" "B.Cu"))
+      (via (at 10 5) (size 1.2) (drill 0.6) (layers "F.Cu" "B.Cu") (tenting (front yes) (back no)))
+      (via (at 16 5) (size 1.2) (drill 0.6) (layers "F.Cu" "B.Cu"))"#;
+    for holes in [KicadHoles::None, KicadHoles::All] {
+        let imported = solder_mask_import(items, holes);
+        for (side, open, tented) in [("F.Mask", 2.0, 1.0), ("B.Mask", 1.0, 2.0)] {
+            let exact = std::f64::consts::PI * (open * 0.36 + if holes == KicadHoles::All { tented * 0.09 } else { 0.0 });
+            let opening = solder_mask_analytic_opening(items, holes, side, &imported);
+            assert!((opening - exact).abs() < 0.005, "{holes:?} {side}: {opening} vs {exact}");
+        }
+    }
+}
+
+#[test]
+fn solder_mask_is_closed_on_both_sides_and_uses_the_board_colour() {
+    let imported = solder_mask_import(r#"(gr_rect (start 20 10) (end 25 15) (layer "Edge.Cuts"))"#, KicadHoles::None);
+    let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = &imported.feature.kind else { panic!("expected a mesh import") };
+    for side in ["F.Mask", "B.Mask"] {
+        let mesh = meshes.iter().find(|mesh| mesh.name == format!("Solder mask {side}")).unwrap();
+        let positions: Vec<Vec3> = mesh.positions.as_chunks::<3>().0.iter().map(|p| Vec3::new(p[0], p[1], p[2])).collect();
+        let triangles = mesh.triangles.as_chunks::<3>().0.to_vec();
+        let body = solidcraft_kernel::mesh_body(&positions, &triangles).unwrap();
+        assert_eq!(mesh.color, Some(DEFAULT_BOARD_COLOR));
+        assert!(body.is_closed_mesh(), "{side}");
+        // Both coats lose the 5×5 mm board cutout and are 0.01 mm thick.
+        assert!((solidcraft_kernel::measure(&body).unwrap().volume - 14.75).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn solder_mask_default_is_identical_to_explicit_none() {
+    assert_eq!(KicadOptions::default().solder_mask, KicadSolderMask::None);
+    let source = BOARD.replace(
+        "(general (thickness 1.6))",
+        r#"(general (thickness 1.6))
+      (gr_rect (start 2 2) (end 4 4) (layer "F.Mask") (fill yes) (stroke (width 0)))"#,
+    );
+    let mut load = |_: &str| Err("not used".to_string());
+    let default = read_kicad(source.as_bytes(), "default.kicad_pcb", &KicadOptions::default(), &mut load).unwrap();
+    let none = KicadOptions { solder_mask: KicadSolderMask::None, ..Default::default() };
+    let explicit = read_kicad(source.as_bytes(), "default.kicad_pcb", &none, &mut load).unwrap();
+    let baseline = read_kicad(BOARD.as_bytes(), "default.kicad_pcb", &KicadOptions::default(), &mut load).unwrap();
+    assert_eq!(default.feature.kind, baseline.feature.kind, "ignored mask graphics leave all existing bodies unchanged");
+    assert_eq!(default.feature.kind, explicit.feature.kind);
+    assert_eq!(default.feature.body_names, explicit.feature.body_names);
+    assert_eq!(default.feature.warnings, explicit.feature.warnings);
+    assert_eq!(default.board_step, explicit.board_step);
+    let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = &default.feature.kind else { panic!("expected a mesh import") };
+    assert!(meshes.iter().all(|mesh| !mesh.name.starts_with("Solder mask")));
+}
+
+#[test]
+fn solder_mask_minimum_web_width_is_reported_once_without_changing_openings() {
+    // The two 1×2 mm openings stay separate. The setup's minimum web rule is unmeasured,
+    // so it must not fill their 0.1 mm gap or change their combined 4 mm² area.
+    let items = r#"(setup (solder_mask_min_width 0.5))
+      (footprint "test:Pads" (layer "F.Cu") (at 10 10)
+        (pad "1" smd rect (at 0 0) (size 1 2) (layers "F.Cu" "F.Mask"))
+        (pad "2" smd rect (at 1.1 0) (size 1 2) (layers "F.Cu" "F.Mask")))"#;
+    let imported = solder_mask_import(items, KicadHoles::None);
+    assert_eq!(imported.feature.warnings.iter().filter(|warning| warning.contains("solder_mask_min_width")).count(), 1);
+    assert!((solder_mask_analytic_opening(items, KicadHoles::None, "F.Mask", &imported) - 4.0).abs() < 0.001);
+}
+
+#[test]
+fn solder_mask_stackup_depth_and_measured_outer_faces_do_not_share_copper_planes() {
+    for depth in [0.01, 0.015, 0.02] {
+        let items = format!(
+            r#"(setup (stackup
+          (layer "F.Mask" (type "Top Solder Mask") (thickness {depth}))
+          (layer "B.Mask" (type "Bottom Solder Mask") (thickness {depth}))))"#
+        );
+        let imported = solder_mask_import(&items, KicadHoles::None);
+        let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = &imported.feature.kind else { panic!("expected a mesh import") };
+        for side in ["F.Mask", "B.Mask"] {
+            let mesh = meshes.iter().find(|mesh| mesh.name == format!("Solder mask {side}")).unwrap();
+            let (low, high) = z_range(mesh);
+            assert!((high - low - depth).abs() < 1e-12, "{side}: {low}..{high}, thickness {depth}");
+            // Our measured STEP face is 0.015 mm beyond the 0.035 mm foil.
+            // The importer keeps its existing 1.6 mm substrate; a one-nanometre separation avoids
+            // coplanar faces when the inward coat face reaches foil or proud pad height.
+            let outer = if side == "F.Mask" { high } else { low };
+            let measured = if side == "F.Mask" { 1.6 + 0.035 + 0.015 } else { -0.035 - 0.015 };
+            assert!((outer - measured).abs() < 2e-6, "{side}: outer {outer} vs measured {measured}");
+            for copper in if side == "F.Mask" { [1.6 + 0.035, 1.6 + 0.04] } else { [-0.035, -0.04] } {
+                assert!((low - copper).abs() > 1e-9 && (high - copper).abs() > 1e-9, "{side}: {low}..{high} shares copper plane {copper}");
+            }
+        }
+    }
+}
+
+#[test]
+fn solder_mask_keeps_three_thousand_round_pad_openings_on_both_faces() {
+    let mut source = String::from(
+        r#"(kicad_pcb (general (thickness 1.6))
+      (gr_rect (start 0 0) (end 61 51) (layer "Edge.Cuts"))
+      (footprint "test:Grid" (layer "F.Cu") (at 0 0)"#,
+    );
+    for row in 0..50 {
+        for column in 0..60 {
+            source.push_str(&format!(
+                r#"(pad "{}" smd circle (at {} {}) (size 0.5 0.5) (layers "F.Cu" "*.Mask"))"#,
+                row * 60 + column,
+                column + 1,
+                row + 1
+            ));
+        }
+    }
+    source.push_str("))");
+    let options = KicadOptions {
+        solder_mask: KicadSolderMask::Mesh,
+        copper: KicadCopper::None,
+        components: false,
+        silkscreen: false,
+        holes: KicadHoles::None,
+        ..Default::default()
+    };
+    // Check the analytic arrangement too: every isolated pad remains a distinct hole.
+    let board = parse_kicad_board_with(source.as_bytes(), "grid.kicad_pcb", options.clone()).unwrap();
+    let base = regions_from_loops_noted(outline_loops(&board).unwrap(), None, &mut Vec::new());
+    for (side, layer) in ["F.Mask", "B.Mask"].into_iter().enumerate() {
+        let (regions, skipped) = solder_mask_regions(&board, &base, side, layer).unwrap();
+        assert_eq!(skipped, 0);
+        assert_eq!(regions.iter().map(|r| r.holes.len()).sum::<usize>(), 3000);
+        let opening = 61.0 * 51.0 - regions.iter().map(|r| r.area()).sum::<f64>();
+        assert!((opening - 3000.0 * std::f64::consts::PI / 16.0).abs() < 1e-7, "{layer}: {opening}");
+        println!("3000 pads {layer}: analytic opening {opening:.12} mm², expected {:.12} mm², holes 3000", 3000.0 * std::f64::consts::PI / 16.0);
+    }
+    let mut load = |_: &str| Err("not used".to_string());
+    let imported = read_kicad(source.as_bytes(), "grid.kicad_pcb", &options, &mut load).unwrap();
+    assert!(imported.feature.warnings.is_empty(), "{:?}", imported.feature.warnings);
+    // 60*50 disjoint discs, radius 0.25: exact opening = 3000*pi/16 mm².
+    // Inscribed chords within tolerance t can lose at most the radial band's area:
+    // 3000*pi*(r²-(r-t)²). This bound comes from geometry, not the measured mesh.
+    let exact = 3000.0 * std::f64::consts::PI * 0.25_f64.det_powi(2);
+    let sampling_bound = 3000.0 * std::f64::consts::PI * (0.25_f64.det_powi(2) - (0.25 - CURVE_TOLERANCE).det_powi(2));
+    for side in ["F.Mask", "B.Mask"] {
+        let opening = 61.0 * 51.0 - layer_area(&imported, &format!("Solder mask {side}"), 0.01);
+        assert!(opening <= exact + 1e-6 && exact - opening <= sampling_bound, "{side}: opening {opening}, exact {exact}, bound {sampling_bound}");
+        println!("3000 pads {side}: mesh opening {opening:.12} mm², exact {exact:.12} mm², sampling bound {sampling_bound:.12} mm²");
+    }
+}
+
+#[test]
+fn solder_mask_unions_a_row_of_touching_openings_and_clips_an_edge_opening() {
+    // Three 2*2 squares at x=10,11,12 unite to a 4*2 rectangle (8 mm²).
+    // The 2*2 square centred on x=0 loses its outside half, opening another 2 mm².
+    let items = r#"(footprint "test:Row" (layer "F.Cu") (at 0 10)
+      (pad "1" smd rect (at 10 0) (size 2 2) (layers "F.Cu" "*.Mask"))
+      (pad "2" smd rect (at 11 0) (size 2 2) (layers "F.Cu" "*.Mask"))
+      (pad "3" smd rect (at 12 0) (size 2 2) (layers "F.Cu" "*.Mask"))
+      (pad "4" smd rect (at 0 0) (size 2 2) (layers "F.Cu" "*.Mask")))"#;
+    let imported = solder_mask_import(items, KicadHoles::None);
+    assert!(imported.feature.warnings.is_empty(), "{:?}", imported.feature.warnings);
+    for side in ["F.Mask", "B.Mask"] {
+        let opening = 1500.0 - layer_area(&imported, &format!("Solder mask {side}"), 0.01);
+        assert!((opening - 10.0).abs() < 1e-6, "{side}: {opening}");
+        println!("overlap row and edge {side}: opening {opening:.12} mm², expected 10 mm²");
+    }
+}
+
+#[test]
+fn solder_mask_accepts_solid_and_yes_fills_on_board_and_footprint_graphics() {
+    // Every filled 2*3 rectangle opens exactly 6 mm²; zero stroke contributes no area.
+    for fill in ["solid", "yes"] {
+        for footprint in [false, true] {
+            let shape = if footprint { "fp_rect" } else { "gr_rect" };
+            let graphic = format!(r#"({shape} (start 5 5) (end 7 8) (stroke (width 0)) (fill {fill}) (layer "F.Mask"))"#);
+            let items = if footprint { format!(r#"(footprint "test:Fill" (layer "F.Cu") (at 0 0) {graphic})"#) } else { graphic };
+            let imported = solder_mask_import(&items, KicadHoles::None);
+            assert!(imported.feature.warnings.is_empty(), "{:?}", imported.feature.warnings);
+            let opening = 1500.0 - layer_area(&imported, "Solder mask F.Mask", 0.01);
+            assert!((opening - 6.0).abs() < 1e-6, "{fill}, footprint {footprint}: {opening}");
+            println!("fill {fill}, footprint {footprint}: opening {opening:.12} mm², expected 6 mm²");
+        }
+    }
+}
+
+#[test]
+fn solder_mask_omits_disabled_drills_but_keeps_their_pad_openings() {
+    // A tented plated pad has no mask opening unless its drill is kept.
+    // An explicitly open 2*2 pad opens 4 mm² even when its 1 mm drill is omitted.
+    for open in [false, true] {
+        let layers = if open { r#""*.Cu" "*.Mask""# } else { r#""*.Cu""# };
+        let items = format!(
+            r#"(footprint "test:Plated" (layer "F.Cu") (at 10 10)
+          (pad "1" thru_hole rect (at 0 0) (size 2 2) (drill 1) (layers {layers})))"#
+        );
+        for holes in [KicadHoles::None, KicadHoles::Mounting, KicadHoles::Pads, KicadHoles::All] {
+            let imported = solder_mask_import(&items, holes);
+            assert!(imported.feature.warnings.is_empty(), "{:?}", imported.feature.warnings);
+            let expected = if open {
+                4.0
+            } else if matches!(holes, KicadHoles::Pads | KicadHoles::All) {
+                std::f64::consts::PI * 0.25
+            } else {
+                0.0
+            };
+            for side in ["F.Mask", "B.Mask"] {
+                let opening = 1500.0 - layer_area(&imported, &format!("Solder mask {side}"), 0.01);
+                // The circular drill's chords stay within CURVE_TOLERANCE of radius 0.5.
+                let tolerance = if expected > 0.0 && !open { std::f64::consts::PI * (0.25 - (0.5 - CURVE_TOLERANCE).det_powi(2)) } else { 1e-6 };
+                assert!((opening - expected).abs() <= tolerance, "{side}, {holes:?}, open {open}: {opening} vs {expected}");
+            }
+        }
+    }
+}
+
+#[test]
+fn solder_mask_kernel_offset_and_path_buffer_preserve_analytic_areas() {
+    let region =
+        Region2 { outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0), Vec2::new(1.0, 2.0), Vec2::new(0.0, 2.0)]), holes: Vec::new() };
+    let grown = solidcraft_kernel::offset_planar_regions(std::slice::from_ref(&region), 0.1).unwrap();
+    // Steiner's formula: area + perimeter*r + pi*r² = 2 + 0.6 + pi*0.01.
+    let area: f64 = grown.iter().map(|r| r.area()).sum();
+    let exact = 2.6 + std::f64::consts::PI * 0.01;
+    assert!((area - exact).abs() < 1e-8, "offset: {area} vs {exact}");
+    let shrunk = solidcraft_kernel::offset_planar_regions(&[region], -0.1).unwrap();
+    assert!((shrunk.iter().map(|r| r.area()).sum::<f64>() - 0.8 * 1.8).abs() < 1e-8);
+    let line = [Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(2.0, 0.0) }];
+    let buffered = solidcraft_kernel::buffer_planar_path(&line, 0.1).unwrap();
+    // A 2*0.2 strip and two half-discs of radius 0.1.
+    let area: f64 = buffered.iter().map(|r| r.area()).sum();
+    let exact = 0.4 + std::f64::consts::PI * 0.01;
+    assert!((area - exact).abs() < 1e-8, "buffer: {area} vs {exact}");
+    assert!(solidcraft_kernel::buffer_planar_path(&line, f64::NAN).is_err());
+}
+
 #[test]
 fn exact_component_models_share_whole_coloured_bodies_and_mesh_placement() {
     let body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(4.0, 2.0, 1.0)).unwrap().with_paint(Some(solidcraft_kernel::Paint {
