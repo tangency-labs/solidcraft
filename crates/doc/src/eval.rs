@@ -2195,16 +2195,19 @@ pub enum KeptSeparate {
     /// A line or a point their boundaries don't hold (a face tangent to another): found on the
     /// exact geometry, which doesn't say which.
     Touching,
+    /// A line (tangent faces along a generator, without a shared edge in the topology).
+    AlongLine,
     /// A curve: an edge of both.
     AlongEdge,
 }
 
 impl KeptSeparate {
-    /// Its id in a feature's result: `at_point`, `touching` or `along_edge`.
+    /// Its id in a feature's result: `at_point`, `touching`, `along_line` or `along_edge`.
     pub fn id(self) -> &'static str {
         match self {
             KeptSeparate::AtPoint => "at_point",
             KeptSeparate::Touching => "touching",
+            KeptSeparate::AlongLine => "along_line",
             KeptSeparate::AlongEdge => "along_edge",
         }
     }
@@ -2214,6 +2217,7 @@ impl KeptSeparate {
         match self {
             KeptSeparate::AtPoint => "These bodies only touch at a point, so they were kept as separate bodies.",
             KeptSeparate::Touching => "These bodies only touch along a line or at a point, so they were kept as separate bodies.",
+            KeptSeparate::AlongLine => "These bodies only touch along a line, so they were kept as separate bodies.",
             KeptSeparate::AlongEdge => "These bodies only touch along an edge, so they were kept as separate bodies.",
         }
     }
@@ -4835,6 +4839,13 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // (`kernel::extend_surface`), and a later change to it adds an `offset-` file to
         // `crates/kernel/src/result_versions/pending/` instead of a line here.
         "surface-extend-numbered-30989".hash(&mut h);
+    }
+    if matches!(f.kind, FeatureKind::SurfaceMidsurface { .. }) {
+        // Saved Midsurfaces predating wall pairs tested past distant blend faces (#33954), whose
+        // pairs can now build where they were left for review, rebuild once. The pairing runs on
+        // every Midsurface, not only where the extension marks the offset family, so the offset
+        // file alone does not reach a flat-only one.
+        "midsurface-distant-blend-pairs-33954".hash(&mut h);
     }
     if matches!(
         f.kind,
@@ -9465,7 +9476,40 @@ fn hash_object_faces_pinned(
 /// relative to it (a sketch projecting a face of another part, To Object, a mirror of a placed
 /// body) is evaluated again. `st` is the model the feature starts from, which says what
 /// component a body it names belongs to (without it, every component is taken as read).
+///
+/// The placements the active configuration suppresses are read too
+/// ([`crate::config::Column::SuppressOccurrence`]): what a feature reads from other components
+/// is found in the model as it is placed now, without the bodies of a suppressed placement and
+/// with a component's sketches and construction geometry at its first placement still placed
+/// (`world_state_placed`). A row that suppresses other placements so evaluates such a feature
+/// again, where it would otherwise keep what the row before it built. Which placement stands
+/// in for a suppressed first one is not worked out here: while a row suppresses any, such a
+/// feature reads where every placement stands.
 fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, components: &FeatureComponents) -> u64 {
+    let digest = stored_placement_digest(doc, f, st, components);
+    let suppressed = &doc.configs.suppressed_occurrences;
+    if digest == 0 || suppressed.is_empty() {
+        return digest;
+    }
+    // Only a placement the table still has a column for is suppressed
+    // (`Document::inactive_pattern_occurrences`).
+    let columns = doc.configs.columns.iter().filter_map(|column| match column {
+        crate::config::Column::SuppressOccurrence(id) if suppressed.contains(id) => Some(*id),
+        _ => None,
+    });
+    let mut ids: Vec<u64> = columns.collect();
+    if ids.is_empty() {
+        return digest;
+    }
+    ids.sort_unstable();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (digest, ids, placements_hash(doc, components)).hash(&mut h);
+    h.finish() | 1
+}
+
+/// [`placement_digest`] of the placements as the design has them, whatever the active
+/// configuration suppresses.
+fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, components: &FeatureComponents) -> u64 {
     use crate::walk::Walk;
     if let FeatureKind::FrameGusset { supports, .. } = &f.kind {
         return gusset_placements_digest(doc, f, st, supports, components);
@@ -16411,6 +16455,7 @@ fn separate_touching(
     // the most any two of them share.
     let mut touches: Vec<Vec<usize>> = vec![Vec::new(); groups.len()];
     let mut most: Option<KeptSeparate> = None;
+    let mut vertex_pairs: Vec<[usize; 2]> = Vec::new();
     for c in &contacts {
         let (Some(&a), Some(&b)) = (group_of.get(c.regions[0]), group_of.get(c.regions[1])) else { continue };
         if a == b {
@@ -16421,18 +16466,41 @@ fn separate_touching(
                 list.push(h);
             }
         }
-        most = most.max(Some(if c.contact == Contact::Vertex { KeptSeparate::AtPoint } else { KeptSeparate::AlongEdge }));
+        if c.contact == Contact::Vertex {
+            let pair = [a.min(b), a.max(b)];
+            if !vertex_pairs.contains(&pair) {
+                vertex_pairs.push(pair);
+            }
+            most = most.max(Some(KeptSeparate::AtPoint));
+        } else {
+            most = most.max(Some(KeptSeparate::AlongEdge));
+        }
     }
     // Groups the record has apart may still touch where SMLib left the contact out of the
-    // topology (a face tangent to another along a line).
+    // topology (a face tangent to another along a line), and pairs recorded only with vertex
+    // contacts may still meet along a generator line between tangent faces (for example, two
+    // parallel cylinders overlapping by one tolerance, whose rims share vertices without a side
+    // edge).
     if groups.len() > 1 {
-        for [a, b] in unrecorded_touches(&mb.body.parts(&groups)?, &touches)? {
+        let piece_bodies = mb.body.parts(&groups)?;
+        let unrecorded = unrecorded_touches(&piece_bodies, &touches)?;
+        for &[a, b] in &unrecorded {
             for (g, h) in [(a, b), (b, a)] {
                 if let Some(list) = touches.get_mut(g) {
                     list.push(h);
                 }
             }
             most = most.max(Some(KeptSeparate::Touching));
+        }
+        if most.is_some_and(|m| m < KeptSeparate::AlongLine) {
+            for &[a, b] in vertex_pairs.iter().chain(&unrecorded) {
+                let (Some(pa), Some(pb)) = (piece_bodies.get(a), piece_bodies.get(b)) else { continue };
+                let tol = pa.tolerance().max(pb.tolerance());
+                if kernel::points::bodies_touch_along_line(pa, pb, tol) == Some(true) {
+                    most = Some(KeptSeparate::AlongLine);
+                    break;
+                }
+            }
         }
     }
     if most.is_none() && !separate_disjoint {
@@ -38576,7 +38644,7 @@ fn world_state_placed(
     let feature_components: std::collections::HashMap<u64, u64> = doc.features.iter().rev().map(|f| (f.id, f.component)).collect();
     let comp_of_feature = |id: u64| feature_components.get(&id).copied().unwrap_or(0);
     let mut first_occ_by_comp: std::collections::HashMap<u64, &crate::Occurrence> = std::collections::HashMap::new();
-    for o in &doc.occurrences {
+    for o in doc.active_occurrences() {
         first_occ_by_comp.entry(o.component).or_insert(o);
     }
     let mut first_paths: std::collections::HashMap<u64, Vec<u64>> = std::collections::HashMap::new();
