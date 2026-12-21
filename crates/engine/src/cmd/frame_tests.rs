@@ -8410,7 +8410,11 @@ fn a_member_coped_to_a_solid_is_taken_from_its_save_with_or_without_a_gap() {
     let f = run(&mut s, "frame.trim", json!({"members": m, "to": {"body": "Plate"}}))["feature"].clone();
     for (gap, end) in [(None, 200.0), (Some(2.0), 198.0)] {
         if let Some(gap) = gap {
-            run(&mut s, "timeline.redefine", json!({"feature": f, "command": "frame.trim", "params": {"members": m, "to": {"body": "Plate"}, "gap": gap}}));
+            run(
+                &mut s,
+                "timeline.redefine",
+                json!({"feature": f, "command": "frame.trim", "params": {"members": m, "to": {"body": "Plate"}, "gap": gap}}),
+            );
         }
         let (volume, _, hi) = bar_volume_and_box(&mut s, &m[0]);
         assert!((hi[0] - end).abs() < 1e-6, "gap {gap:?}: {hi:?}");
