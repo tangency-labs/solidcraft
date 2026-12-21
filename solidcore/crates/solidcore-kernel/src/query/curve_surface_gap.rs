@@ -4632,6 +4632,35 @@ fn iso_row_gap_bound(
     worst.is_finite().then_some(worst)
 }
 
+/// A degree-one trim on an end row of a net with its original knots.
+/// `Nurbs::of` can group nearby knots. A row proof uses the stored basis, so that grouped
+/// net cannot stand in for the surface even if their probe points nearly agree.
+fn trim_on_exact_end_row(
+    k: &Kernel,
+    surface: &Surface,
+    wn: &NurbsCurve,
+    net: &Nurbs,
+) -> Result<bool> {
+    let [u0, v0, _, w0, u1, v1, _, w1] = wn.pw.as_slice() else {
+        return Ok(false);
+    };
+    let at_end = |a: &f64, b: &f64, knots: &[f64]| {
+        a == b && (knots.first() == Some(a) || knots.last() == Some(a))
+    };
+    let on_end =
+        wn.p == 1 && *w0 == 1.0 && *w1 == 1.0 && (at_end(v0, v1, &net.v) || at_end(u0, u1, &net.u));
+    if !on_end {
+        return Ok(false);
+    }
+    let spline = crate::surface::surface::exact_pieces::exact_nurbs_surface(k, surface)?;
+    Ok(spline
+        .as_deref()
+        .and_then(|surface| surface.gw_nurb())
+        .is_some_and(|stored| {
+            stored.u_knots() == net.u.as_slice() && stored.v_knots() == net.v.as_slice()
+        }))
+}
+
 /// An upper bound on the speed `|r'|` of the polynomial B-spline with the control points `row`
 /// (every weight 1) of degree `p` over the knots `k`, whatever the knots' multiplicities, for
 /// [`iso_row_gap_bound`]: `r'` is the B-spline of degree `p - 1` with the control points
@@ -8403,12 +8432,29 @@ fn bound_trim_pair(
         // covers end rows/columns of higher-degree nets such as ball patches and spheres as
         // well as sub-interval lines; only used when the caller treats all bounds <= `enough`
         // identically so exact bound values for other callers stay bit-for-bit unchanged.)
-        if fitted && any_within_enough && (net.far_from_origin || curve_is_far_from_origin(cn)) {
-            if let Some(bound) =
-                structured_pair_bound(k, cn, c_slack, wn, net, range, true, || {
-                    Ok(Some(to_surface))
-                })?
-            {
+        // A sweep's boundary row may have the edge's own parameter and simple interior knots.
+        // Use the same proof near the origin for the stitch's leaping cover and the capped
+        // verdict queries. Keep the existing fitted answer for uncapped callers that compare
+        // the sizes of bounds within the cutoff, such as ranking a refitted trim.
+        let far =
+            fitted && any_within_enough && (net.far_from_origin || curve_is_far_from_origin(cn));
+        let cover_end_row = fitted
+            && any_within_enough
+            && !far
+            && (leap || verdict || enough == over)
+            && structured.is_none()
+            && trim_on_exact_end_row(k, surface, wn, &net.net)?;
+        if far || cover_end_row {
+            if cover_end_row {
+                k.check_cancelled(OP)?;
+            }
+            let bound = structured_pair_bound(k, cn, c_slack, wn, net, range, true, || {
+                Ok(Some(to_surface))
+            })?;
+            if cover_end_row {
+                k.check_cancelled(OP)?;
+            }
+            if let Some(bound) = bound {
                 if meets(bound) {
                     return finish(memo_key, TrimBoundOutcome::Proved(bound));
                 }
@@ -14160,6 +14206,89 @@ mod tests {
         assert!(sampled > 1e-5, "{sampled:e}");
         let g = bound(&slid);
         assert!(g >= sampled, "{g:e} under the sampled {sampled:e}");
+    }
+
+    #[test]
+    fn a_sweep_end_row_proves_the_trim_image_gap_without_bisection() {
+        assert_sweep_end_row_proof(5);
+        assert_sweep_end_row_proof(1);
+    }
+
+    fn assert_sweep_end_row_proof(transverse_degree: usize) {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+
+        let k = Kernel::default();
+        let range = [0.0, 1.0];
+        let tol = 1e-5;
+        let gap = 1.0 / 1_048_576.0;
+        let row = [
+            (0.0, 0.0),
+            (0.125, 0.5),
+            (0.5, 0.75),
+            (0.875, 0.5),
+            (1.0, 0.0),
+        ];
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0];
+        let net = row
+            .iter()
+            .map(|&(x, z)| {
+                (0..=transverse_degree)
+                    .map(|i| {
+                        let y = i as f64 / transverse_degree as f64;
+                        CPoint::new(x, y, z + y * y, 1.0)
+                    })
+                    .collect()
+            })
+            .collect();
+        let order = transverse_degree + 1;
+        let transverse_knots = [vec![0.0; order], vec![1.0; order]].concat();
+        let surface = Surface::from(BSplineSurface::from_nurb(
+            NurbSurface::new(net, 3, transverse_degree, knots.clone(), transverse_knots).unwrap(),
+            false,
+        ));
+        // At v = 0 the row has the edge's own basis. The edge is its translation by
+        // (0, gap, 0), so the gap is exactly gap at equal parameters and as sets.
+        let edge = Curve::from(BSplineCurve::from_nurb(
+            NurbCurve::new(
+                row.map(|(x, z)| CPoint::new(x, gap, z, 1.0)).to_vec(),
+                3,
+                knots,
+            )
+            .unwrap(),
+            3,
+            false,
+        ));
+        let trim = Curve::from(BSplineCurve::from_nurb(
+            NurbCurve::new(
+                vec![
+                    CPoint::new(0.0, 0.0, 0.0, 1.0),
+                    CPoint::new(1.0, 0.0, 0.0, 1.0),
+                ],
+                1,
+                vec![0.0, 0.0, 1.0, 1.0],
+            )
+            .unwrap(),
+            2,
+            false,
+        ));
+        // The first stitch cover uses the edge tolerance as its target and can leap over
+        // the finer bisection. It can still prove a trim whose gap is above that target.
+        let bound = trim_image_gap_bound_within_any(
+            &k,
+            &surface,
+            &edge,
+            &trim,
+            range,
+            1e-8,
+            [tol, f64::INFINITY],
+            None,
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(k.work_counters.fitted_trim_bisections(), 0);
+        assert!((gap..=gap + 1e-12).contains(&bound), "{bound:e}");
     }
 
     #[test]
