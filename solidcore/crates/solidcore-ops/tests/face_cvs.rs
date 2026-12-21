@@ -260,6 +260,54 @@ fn index_of(net: &Net, p: [f64; 3]) -> (usize, usize) {
     (n / net.cols, n % net.cols)
 }
 
+/// The top of a prism on the quadrilateral (0, 0), (4, 0), (t, t), (0, 4), 1 high: its Coons
+/// spline is the bilinear patch of the four corners, whose normal component at (t, t) is the
+/// cross product of its two sides there, `(t, t - 4) x (t - 4, t) = 8t - 16`. A dart (t below 2)
+/// folds at its reflex corner however close t is to 2, where a grid inside the box misses the
+/// fold (t = 1.95 was built and its edit came out with the wrong sign of volume, found by SCX's
+/// truth catalogue); a convex outline (t above 2) folds nowhere and keeps its net.
+#[test]
+fn a_darts_coons_patch_folding_at_its_reflex_corner_is_refused_and_a_convex_one_is_not() {
+    let top_of = |t: f64| {
+        let corners = [
+            [0.0, 0.0, 0.0],
+            [4.0, 0.0, 0.0],
+            [t, t, 0.0],
+            [0.0, 4.0, 0.0],
+        ];
+        let outline: Vec<Curve3> = (0..4)
+            .map(|i| Curve3::Line {
+                start: corners[i],
+                end: corners[(i + 1) % 4],
+            })
+            .collect();
+        let prism = extrude(
+            &outline,
+            [0.0, 0.0, 1.0],
+            1.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        let r = record(&prism);
+        let top = face_at_height(&r, 1.0);
+        (r, top)
+    };
+    for t in [1.5, 1.95, 1.99] {
+        let (r, top) = top_of(t);
+        match face_net(&r, top) {
+            Err(Error::Unsupported(why)) => assert!(why.contains("folds"), "t {t}: {why}"),
+            other => panic!("t {t}: the folded patch must be refused, got {other:?}"),
+        }
+    }
+    for t in [2.05, 2.5, 3.0] {
+        let (r, top) = top_of(t);
+        let net = face_net(&r, top).unwrap_or_else(|e| panic!("t {t}: {e}"));
+        assert_eq!(net.points.len(), net.rows * net.cols, "t {t}");
+    }
+}
+
 /// A box's top face with a corner CV raised along the box's vertical edge there (the corner gap
 /// #16577 left): the two top edges at the corner tilt within their walls, and the vertical edge
 /// between those walls runs on to the raised corner. The body stays a valid closed solid, its
@@ -2000,4 +2048,414 @@ fn a_rebuild_that_breaks_a_tangent_seam_is_refused_under_keep() {
         "{report:?}"
     );
     Body::from_record(&after, false).unwrap();
+}
+
+/// The displacement of an offset field at `(s, t)` on its normalised box: the sum of its
+/// vectors weighted by the products of their B-spline basis functions (NURBS Book eq. 3.1),
+/// worked out here apart from the kernel's knot insertion and degree raising.
+fn field_at(field: &solidcore::nurbs::offset_field::OffsetField, s: f64, t: f64) -> [f64; 3] {
+    let (p, q) = field.degrees;
+    let (n, m) = (field.vectors.len(), field.vectors[0].len());
+    let (ku, kv) = (&field.u_knots, &field.v_knots);
+    let (su, sv) = (
+        solidcore_nurbs::span_of(ku, p, n, s),
+        solidcore_nurbs::span_of(kv, q, m, t),
+    );
+    let (mut nu, mut nv) = ([0.0; solidcore_nurbs::W], [0.0; solidcore_nurbs::W]);
+    solidcore_nurbs::basis_funs(ku, su, p, s, &mut nu).unwrap();
+    solidcore_nurbs::basis_funs(kv, sv, q, t, &mut nv).unwrap();
+    let mut d = [0.0; 3];
+    for (a, wu) in nu.iter().take(p + 1).enumerate() {
+        for (b, wv) in nv.iter().take(q + 1).enumerate() {
+            let v = field.vectors[su - p + a][sv - q + b];
+            let w = wu * wv;
+            d[0] += w * v.x;
+            d[1] += w * v.y;
+            d[2] += w * v.z;
+        }
+    }
+    d
+}
+
+/// The point of spline face `face` of `r` at `(s, t)`, fractions of its parameter box.
+fn face_point_at(r: &Brep, face: usize, s: f64, t: f64) -> [f64; 3] {
+    let surface = &r.faces[face].surface;
+    let Surface::Spline {
+        u_knots,
+        v_knots,
+        points,
+    } = surface
+    else {
+        panic!("a spline face")
+    };
+    let span = |k: &[f64], count: usize| {
+        let degree = k.len() - count - 1;
+        [k[degree], k[count]]
+    };
+    let ([u0, u1], [v0, v1]) = (span(u_knots, points.len()), span(v_knots, points[0].len()));
+    let uv = [u0 + (u1 - u0) * s, v0 + (v1 - v0) * t];
+    solidcore_ops::pcurve::surface_points(surface, &[uv]).unwrap()[0]
+}
+
+/// Fractions of a box to sample at: the corners, the middle, and points off every knot.
+const SAMPLES: [f64; 7] = [0.0, 0.1, 0.3, 0.5, 0.62, 0.9, 1.0];
+
+/// Edit Face (`field_face`): a wavy wall's spline face bulged by an offset field made on its own,
+/// finer net, every side locked (the field's boundary rows zero). The wall moves by exactly the
+/// field at every point sampled, its edges and every other face stay exactly as they were, and
+/// the body is still a closed solid. (Analytic faces, taken on their exact NURBS form when Edit
+/// Face is asked for, are the cylinder and round tests at the end.)
+#[test]
+fn an_offset_field_bulges_a_spline_wall_in_place_and_leaves_its_edges() {
+    use solidcore::nurbs::offset_field::OffsetField;
+    use solidcore::Vec3;
+    let r = wavy_wall();
+    let wall = wall_face(&r);
+    // A bicubic field over the wall's box on its own knots, zero on its two outer rows and
+    // columns (a G1 lock all round), pushing the middle out along -y (away from the wave's arch
+    // is +y, so this flattens it) and up.
+    let knots = vec![0.0, 0.0, 0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0, 1.0, 1.0];
+    let vectors: Vec<Vec<Vec3>> = (0..7)
+        .map(|i| {
+            (0..7)
+                .map(|j| {
+                    if (2..=4).contains(&i) && (2..=4).contains(&j) {
+                        Vec3::new(0.0, -0.4, 0.1)
+                    } else {
+                        Vec3::new(0.0, 0.0, 0.0)
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let field = OffsetField {
+        degrees: (3, 3),
+        u_knots: knots.clone(),
+        v_knots: knots,
+        vectors,
+    };
+    let out = solidcore_ops::surface_cvs::field_face(&r, wall, &field).unwrap();
+    assert_eq!(out.faces.len(), r.faces.len());
+    assert_eq!(
+        out.edges, r.edges,
+        "no edge moved: every side of the field is still"
+    );
+    for (i, (a, b)) in r.faces.iter().zip(&out.faces).enumerate() {
+        if i != wall {
+            assert_eq!(a, b, "face {i} is not touched");
+        }
+    }
+    // The wall moved by the field and nothing else: at each sample, the new point less the old
+    // is the field's basis sum there, worked out apart from the kernel ([`field_at`]).
+    let mut largest = 0.0_f64;
+    for &s in &SAMPLES {
+        for &t in &SAMPLES {
+            let (a, b) = (
+                face_point_at(&r, wall, s, t),
+                face_point_at(&out, wall, s, t),
+            );
+            let d = field_at(&field, s, t);
+            for k in 0..3 {
+                assert!(
+                    (b[k] - a[k] - d[k]).abs() <= 1e-12,
+                    "({s}, {t}) axis {k}: moved {}, the field {}",
+                    b[k] - a[k],
+                    d[k]
+                );
+            }
+            largest = largest.max(d[1].abs());
+        }
+    }
+    assert!(largest > 0.1, "the samples see the bulge: {largest}");
+    let (body, _) = Body::from_record(&out, true).unwrap();
+    let report = body.check(CheckLevel::Geometry).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+}
+
+/// Edit Face with a side moved: a field on the wavy wall's own net that pushes the inner points
+/// of its top row along +y (in the top cap's plane), its corners still. The wall's top edge
+/// moves by exactly the field, the top cap follows it in its own plane, the back wall and the
+/// bottom cap stay exactly as they were, and the body is still a closed solid.
+#[test]
+fn an_offset_field_that_moves_a_side_takes_the_face_across_it_along() {
+    use solidcore::nurbs::offset_field::OffsetField;
+    use solidcore::Vec3;
+    let r = wavy_wall();
+    let wall = wall_face(&r);
+    let Surface::Spline {
+        u_knots,
+        v_knots,
+        points,
+    } = &r.faces[wall].surface
+    else {
+        panic!("a spline wall")
+    };
+    let (rows, cols) = (points.len(), points[0].len());
+    let unit = |k: &[f64], count: usize| {
+        let degree = k.len() - count - 1;
+        let (a, b) = (k[degree], k[count]);
+        (
+            degree,
+            k.iter().map(|x| (x - a) / (b - a)).collect::<Vec<f64>>(),
+        )
+    };
+    let ((p, ku), (q, kv)) = (unit(u_knots, rows), unit(v_knots, cols));
+    // the top side: the row or column of the net all at z = 2
+    let top_row = points[rows - 1].iter().all(|c| (c[2] - 2.0).abs() < 1e-9);
+    let top_col = points
+        .iter()
+        .all(|row| (row[cols - 1][2] - 2.0).abs() < 1e-9);
+    assert!(top_row != top_col, "one side of the wall is its top");
+    let push = Vec3::new(0.0, 0.5, 0.0);
+    let vectors: Vec<Vec<Vec3>> = (0..rows)
+        .map(|i| {
+            (0..cols)
+                .map(|j| {
+                    let on_top = if top_row {
+                        i == rows - 1 && j > 0 && j < cols - 1
+                    } else {
+                        j == cols - 1 && i > 0 && i < rows - 1
+                    };
+                    if on_top {
+                        push
+                    } else {
+                        Vec3::new(0.0, 0.0, 0.0)
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let field = OffsetField {
+        degrees: (p, q),
+        u_knots: ku,
+        v_knots: kv,
+        vectors,
+    };
+    let out = solidcore_ops::surface_cvs::field_face(&r, wall, &field).unwrap();
+    assert_eq!(out.faces.len(), r.faces.len());
+    assert_eq!(out.edges.len(), r.edges.len());
+    let top = face_at_height(&r, 2.0);
+    let bottom = face_at_height(&r, 0.0);
+    let back = (0..r.faces.len())
+        .find(|&i| i != wall && i != top && i != bottom)
+        .unwrap();
+    assert_eq!(out.faces[bottom], r.faces[bottom], "the bottom cap stays");
+    // The back wall stays: its plane, and each of its trims on the same points (the trim along
+    // the top edge is made again with the cap's, so its parameter may be another).
+    assert_eq!(
+        out.faces[back].surface, r.faces[back].surface,
+        "the back wall stays"
+    );
+    let trims = |f: &solidcore_record::brep::Face| -> Vec<(u32, Vec<[f64; 2]>)> {
+        let Some(Loop::Edges { edges }) = f.loops.first() else {
+            panic!("an edge loop")
+        };
+        edges
+            .iter()
+            .map(|u| match &u.pcurve {
+                Curve2::Spline { points, .. } => (u.edge, points.clone()),
+                Curve2::RationalSpline { .. } => panic!("a plain spline trim"),
+            })
+            .collect()
+    };
+    assert_eq!(
+        trims(&out.faces[back]),
+        trims(&r.faces[back]),
+        "the back wall's trims stay"
+    );
+    assert_eq!(
+        out.faces[top].surface, r.faces[top].surface,
+        "the top cap stays on its plane"
+    );
+    assert_ne!(out.faces[top], r.faces[top], "the top cap's trim follows");
+    // The wall moved by the field: its top edge out along +y, its bottom not at all.
+    let mut largest = 0.0_f64;
+    for &s in &SAMPLES {
+        for &t in &SAMPLES {
+            let (a, b) = (
+                face_point_at(&r, wall, s, t),
+                face_point_at(&out, wall, s, t),
+            );
+            let d = field_at(&field, s, t);
+            for k in 0..3 {
+                assert!(
+                    (b[k] - a[k] - d[k]).abs() <= 1e-12,
+                    "({s}, {t}) axis {k}: moved {}, the field {}",
+                    b[k] - a[k],
+                    d[k]
+                );
+            }
+            largest = largest.max(d[1]);
+        }
+    }
+    assert!(largest > 0.2, "the top edge moved out: {largest}");
+    let (body, _) = Body::from_record(&out, true).unwrap();
+    let report = body.check(CheckLevel::Geometry).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+}
+
+/// Edit Face on an analytic face, asked for: a cylinder's side (radius 2, height 5) on its exact
+/// rational form, its top row moved out from the axis by half the radius. Each point moves, its
+/// weight kept, so the top rim is a circle of radius 3 and the side a cone's frustum; the top
+/// cap follows the rim in its own plane, the bottom stays, and the volume is the frustum's,
+/// pi h (r^2 + r R + R^2) / 3.
+#[test]
+fn an_edit_face_widens_a_cylinder_s_top_and_the_cap_follows() {
+    use solidcore::nurbs::offset_field::Locks;
+    use solidcore_ops::surface_cvs::{field_face, field_of_moves};
+    let (r, h, k) = (2.0, 5.0, 1.5);
+    let cylinder = make_cylinder([0.0, 0.0, 0.0], r, h).unwrap();
+    let before = record(&cylinder);
+    let f = side(&before);
+    let net = face_net(&before, f).unwrap();
+    let moves: Vec<((usize, usize), [f64; 3])> = (0..net.points.len())
+        .filter(|&n| (net.points[n][2] - h).abs() < 1e-9)
+        .map(|n| {
+            let p = net.points[n];
+            (
+                (n / net.cols, n % net.cols),
+                [(k - 1.0) * p[0], (k - 1.0) * p[1], 0.0],
+            )
+        })
+        .collect();
+    assert!(moves.len() >= 3, "the top row: {}", moves.len());
+    let field = field_of_moves(&before, f, &moves, Locks::default()).unwrap();
+    let after = field_face(&before, f, &field).unwrap();
+    let body = holds_its_record(&before, &after, f);
+    // the top rim on radius k r at its height, every vertex of it
+    for v in &after.vertices {
+        let [x, y, z] = v.point;
+        // squared radii: ops computes no roots
+        let r2 = x * x + y * y;
+        if (z - h).abs() < 1e-9 {
+            assert!((r2 - k * k * r * r).abs() < 1e-8, "{:?}", v.point);
+        } else {
+            assert!(z.abs() < 1e-9 && (r2 - r * r).abs() < 1e-8, "{:?}", v.point);
+        }
+    }
+    let big = k * r;
+    let frustum = std::f64::consts::PI * h * (r * r + r * big + big * big) / 3.0;
+    let v = body.volume(1e-9).unwrap();
+    assert!((v - frustum).abs() <= 1e-6 * frustum, "{v} {frustum}");
+}
+
+/// The same edit lifting the top row instead: the flat top cap cannot follow an edge out of its
+/// plane, and the edit is refused saying so.
+#[test]
+fn an_edit_face_that_lifts_a_rim_off_its_flat_cap_is_refused_in_words() {
+    use solidcore::nurbs::offset_field::Locks;
+    use solidcore_ops::surface_cvs::{field_face, field_of_moves};
+    let cylinder = make_cylinder([0.0, 0.0, 0.0], 2.0, 5.0).unwrap();
+    let before = record(&cylinder);
+    let f = side(&before);
+    let net = face_net(&before, f).unwrap();
+    let moves: Vec<((usize, usize), [f64; 3])> = (0..net.points.len())
+        .filter(|&n| (net.points[n][2] - 5.0).abs() < 1e-9 && net.points[n][1] > 1.0)
+        .map(|n| ((n / net.cols, n % net.cols), [0.0, 0.0, 1.0]))
+        .collect();
+    let field = field_of_moves(&before, f, &moves, Locks::default()).unwrap();
+    let refused = field_face(&before, f, &field);
+    assert!(
+        matches!(&refused, Err(Error::Unsupported(why)) if why.contains("plane")),
+        "{refused:?}"
+    );
+}
+
+/// Edit Face on a round: a box's top front edge rounded (radius 0.5, a quarter cylinder on its
+/// exact rational form), its inner points moved onto the chord between its two tangent sides,
+/// which are held (G0). The round becomes the flat chamfer across those sides: its end arcs
+/// straighten in the box's end walls, which follow in their planes, and the volume is the
+/// chamfered box's, 24 - L r^2 / 2, where the round's was 24 - L r^2 (1 - pi / 4).
+#[test]
+fn an_edit_face_flattens_a_round_into_its_chamfer_and_the_ends_follow() {
+    use solidcore::nurbs::offset_field::{Lock, Locks};
+    use solidcore_ops::surface_cvs::{field_face, field_of_moves};
+    let (length, r) = (2.0, 0.5);
+    let b = make_box([0.0, 0.0, 0.0], [length, 3.0, 4.0]).unwrap();
+    let (before, order) = b.to_record().unwrap();
+    let front = before
+        .edges
+        .iter()
+        .position(|e| {
+            e.vertices.iter().all(|&v| {
+                let p = before.vertices[v as usize].point;
+                p[1] == 0.0 && p[2] == 4.0
+            })
+        })
+        .expect("the top front edge");
+    blend_ordered(
+        &b,
+        &order,
+        Blend::Round,
+        &[front],
+        &[r],
+        &[],
+        Corners::Filled,
+        BlendOptions::default(),
+    )
+    .unwrap();
+    let before = record(&b);
+    let round = side(&before);
+    let rounded = Body::from_record(&before, false)
+        .unwrap()
+        .0
+        .volume(1e-9)
+        .unwrap();
+    let full = length * 3.0 * 4.0;
+    let quarter = r * r * (1.0 - std::f64::consts::PI / 4.0) * length;
+    assert!((rounded - (full - quarter)).abs() < 1e-6, "{rounded}");
+    let net = face_net(&before, round).unwrap();
+    let at = |i: usize, j: usize| net.points[i * net.cols + j];
+    // The cross-sections run along the index whose lines keep one x.
+    let across_v =
+        (0..net.rows).all(|i| (0..net.cols).all(|j| (at(i, j)[0] - at(i, 0)[0]).abs() < 1e-9));
+    let (sections, points) = if across_v {
+        (net.rows, net.cols)
+    } else {
+        (net.cols, net.rows)
+    };
+    assert!(points >= 3, "an arc across the round");
+    let point = |s: usize, p: usize| if across_v { (s, p) } else { (p, s) };
+    let mut moves = Vec::new();
+    for s in 0..sections {
+        let (a, z) = (point(s, 0), point(s, points - 1));
+        let (pa, pz) = (at(a.0, a.1), at(z.0, z.1));
+        for p in 1..points - 1 {
+            let t = p as f64 / (points - 1) as f64;
+            let (i, j) = point(s, p);
+            let q = at(i, j);
+            let to = [0, 1, 2].map(|c| pa[c] + t * (pz[c] - pa[c]) - q[c]);
+            moves.push(((i, j), to));
+        }
+    }
+    let held = if across_v {
+        Locks {
+            v_min: Lock::G0,
+            v_max: Lock::G0,
+            ..Locks::default()
+        }
+    } else {
+        Locks {
+            u_min: Lock::G0,
+            u_max: Lock::G0,
+            ..Locks::default()
+        }
+    };
+    let field = field_of_moves(&before, round, &moves, held).unwrap();
+    let after = field_face(&before, round, &field).unwrap();
+    let body = holds_its_record(&before, &after, round);
+    let chamfered = full - r * r / 2.0 * length;
+    let v = body.volume(1e-9).unwrap();
+    assert!((v - chamfered).abs() <= 1e-6 * chamfered, "{v} {chamfered}");
+    // the round's sides stay on the top and the front wall
+    for (a, b) in before
+        .faces
+        .iter()
+        .zip(&after.faces)
+        .enumerate()
+        .filter(|(n, _)| *n != round)
+        .map(|(_, p)| p)
+    {
+        assert_eq!(a.surface, b.surface);
+    }
 }

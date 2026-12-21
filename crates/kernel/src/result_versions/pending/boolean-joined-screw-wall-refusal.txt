@@ -1,1 +1,0 @@
-boolean: a joined screw-swept wall past half a turn read as lying on a plane or a quadric is refused (ScrewWallEdgeRun), not built as a body off its closed form
