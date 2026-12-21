@@ -1985,3 +1985,75 @@ fn a_swallowed_chain_asked_with_swept_turns_is_not_built_as_the_mitre() {
         );
     }
 }
+
+/// The cross-section a round of radius `r` takes off the top edge of a step `h` high (`h < r`)
+/// standing on a floor, the step's top and side square to each other and the floor parallel to
+/// the top. With `s = sqrt(r^2 - (r - h)^2)`, `S(u) = (u sqrt(r^2 - u^2) + r^2 asin(u / r)) / 2`
+/// the area under a circle of radius r, and `u` along the top from where the round leaves it:
+///
+/// - keeping the step's foot, the round's centre `r` under the top and `r` from the foot, so it
+///   leaves the top `s` back from the edge and meets the side at the foot: it takes the top's
+///   corner over the arc, `int_0^s (r - sqrt(r^2 - u^2)) du = r s - S(s)`;
+/// - rolled past the foot, the round tangent to the top and the side carried on, its centre `r`
+///   from each, trimmed at the floor's plane `s` along from where it leaves the top (where the
+///   arc has dropped `h`): the same `r s - S(s)` above the arc up to there, and the strip
+///   `(r - s) h` from there to the side, between the floor's plane and the top.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn step_round_taken(r: f64, h: f64, keep: bool) -> f64 {
+    let s = (r * r - (r - h) * (r - h)).sqrt();
+    let area = |u: f64| 0.5 * (u * (r * r - u * u).sqrt() + r * r * (u / r).asin());
+    let corner = r * s - area(s);
+    if keep {
+        corner
+    } else {
+        corner + (r - s) * h
+    }
+}
+
+/// A round of a low step's top edge wider than the step is high: refused before as running off
+/// the step's side into the material. It is built as a round asked wider than its wall is: by
+/// default it keeps the step's foot, the ball touching the foot and tangent to the top; rolled
+/// past (`EdgeOverflow::RollPast`) it is tangent to the side carried on and trimmed by the floor
+/// carried on under the step. Either way the side face is swallowed: the round replaces it (8
+/// faces, as before), its rail on the top replaces the edge, and it meets the floor along the
+/// foot (kept) or along its crease with the floor, the floor running on to it (18 edges, 12
+/// vertices, as before). The volume taken is [`step_round_taken`] along the step's 20.
+#[test]
+fn a_round_wider_than_a_low_step_keeps_its_foot_or_rolls_past_it_onto_the_floor() {
+    all_fixes();
+    for (h, r) in [(0.2, 1.0), (0.5, 2.0), (1.0, 1.5)] {
+        for overflow in [EdgeOverflow::KeepEdges, EdgeOverflow::RollPast] {
+            // the section in xy (x across the step, y up), extruded 20 along z
+            let b = prism(
+                &[
+                    (0.0, 0.0),
+                    (20.0, 0.0),
+                    (20.0, 10.0),
+                    (10.0, 10.0),
+                    (10.0, 10.0 + h),
+                    (0.0, 10.0 + h),
+                ],
+                20.0,
+            );
+            let before = b.volume(1e-12).unwrap();
+            let e = edge_at(&b, [10.0, 10.0 + h, 10.0]);
+            let label = format!("h {h} r {r} {overflow:?}");
+            let options = BlendOptions {
+                edge_overflow: overflow,
+                ..BlendOptions::default()
+            };
+            blend_with(&b, Blend::Round, &[e], &[r], &[], Corners::Filled, options)
+                .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{label}: {report}");
+            assert_eq!(b.counts().unwrap(), [8, 18, 12], "{label}");
+            let keep = overflow == EdgeOverflow::KeepEdges;
+            let want = before - 20.0 * step_round_taken(r, h, keep);
+            let got = b.volume(1e-12).unwrap();
+            assert!(
+                (got - want).abs() < 1e-9 * want,
+                "{label}: volume {got} vs {want}"
+            );
+        }
+    }
+}
