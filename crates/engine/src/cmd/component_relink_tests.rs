@@ -5836,7 +5836,8 @@ fn relink_sync_names_cycle_undo_and_redo_preserve_drawing_references() {
     d.balloons.add([std::sync::Arc::new(Balloon {
         id: b1_id,
         view: view_id,
-        edge: ModelEdge { body: "Beta".into(), origin_feature: beta_feat, name: beta_edge, path: vec![occ] },
+        edge: Some(ModelEdge { body: "Beta".into(), origin_feature: beta_feat, name: beta_edge, path: vec![occ] }),
+        surface: None,
         at: [10.0, 10.0],
         parts_list: None,
         along: None,
@@ -5846,7 +5847,8 @@ fn relink_sync_names_cycle_undo_and_redo_preserve_drawing_references() {
     d.balloons.add([std::sync::Arc::new(Balloon {
         id: b2_id,
         view: view_id,
-        edge: ModelEdge { body: "Alpha".into(), origin_feature: alpha_feat, name: alpha_edge, path: vec![occ] },
+        edge: Some(ModelEdge { body: "Alpha".into(), origin_feature: alpha_feat, name: alpha_edge, path: vec![occ] }),
+        surface: None,
         at: [20.0, 10.0],
         parts_list: None,
         along: None,
@@ -5861,7 +5863,7 @@ fn relink_sync_names_cycle_undo_and_redo_preserve_drawing_references() {
 
     let balloon_bodies = |s: &Session| -> (String, String) {
         let dr = &s.doc.drawings[0];
-        (dr.balloons.by_id(b1_id).unwrap().edge.body.clone(), dr.balloons.by_id(b2_id).unwrap().edge.body.clone())
+        (dr.balloons.by_id(b1_id).unwrap().edge.as_ref().unwrap().body.clone(), dr.balloons.by_id(b2_id).unwrap().edge.as_ref().unwrap().body.clone())
     };
     assert_eq!(balloon_bodies(&s), ("Beta".into(), "Alpha".into()));
 
@@ -6174,12 +6176,13 @@ fn relink_sync_names_cycle_save_as_and_undo_preserve_drawing_references() {
     d.balloons.add([std::sync::Arc::new(Balloon {
         id: b1_id,
         view: view_id,
-        edge: ModelEdge {
+        edge: Some(ModelEdge {
             body: "Beta".into(),
             origin_feature: beta_body.feature,
             name: solidcraft_doc::naming::edge_names(beta_body)[0].clone(),
             path: vec![occ],
-        },
+        }),
+        surface: None,
         at: [10.0, 10.0],
         parts_list: None,
         along: None,
@@ -6189,12 +6192,13 @@ fn relink_sync_names_cycle_save_as_and_undo_preserve_drawing_references() {
     d.balloons.add([std::sync::Arc::new(Balloon {
         id: b2_id,
         view: view_id,
-        edge: ModelEdge {
+        edge: Some(ModelEdge {
             body: "Alpha".into(),
             origin_feature: alpha_body.feature,
             name: solidcraft_doc::naming::edge_names(alpha_body)[0].clone(),
             path: vec![occ],
-        },
+        }),
+        surface: None,
         at: [20.0, 10.0],
         parts_list: None,
         along: None,
@@ -6207,7 +6211,7 @@ fn relink_sync_names_cycle_save_as_and_undo_preserve_drawing_references() {
 
     let balloon_bodies = |s: &Session| -> (String, String) {
         let dr = &s.doc.drawings[0];
-        (dr.balloons.by_id(b1_id).unwrap().edge.body.clone(), dr.balloons.by_id(b2_id).unwrap().edge.body.clone())
+        (dr.balloons.by_id(b1_id).unwrap().edge.as_ref().unwrap().body.clone(), dr.balloons.by_id(b2_id).unwrap().edge.as_ref().unwrap().body.clone())
     };
     assert_eq!(balloon_bodies(&s), ("Alpha".into(), "Beta".into()));
 
@@ -6259,12 +6263,13 @@ fn relink_sync_names_cycle_sketch_edit_with_later_features_undoes_and_redoes_dra
     d.balloons.add([std::sync::Arc::new(Balloon {
         id: b1_id,
         view: view_id,
-        edge: ModelEdge {
+        edge: Some(ModelEdge {
             body: "Beta".into(),
             origin_feature: beta_body.feature,
             name: solidcraft_doc::naming::edge_names(beta_body)[0].clone(),
             path: vec![occ],
-        },
+        }),
+        surface: None,
         at: [10.0, 10.0],
         parts_list: None,
         along: None,
@@ -6274,12 +6279,13 @@ fn relink_sync_names_cycle_sketch_edit_with_later_features_undoes_and_redoes_dra
     d.balloons.add([std::sync::Arc::new(Balloon {
         id: b2_id,
         view: view_id,
-        edge: ModelEdge {
+        edge: Some(ModelEdge {
             body: "Alpha".into(),
             origin_feature: alpha_body.feature,
             name: solidcraft_doc::naming::edge_names(alpha_body)[0].clone(),
             path: vec![occ],
-        },
+        }),
+        surface: None,
         at: [20.0, 10.0],
         parts_list: None,
         along: None,
@@ -6294,7 +6300,7 @@ fn relink_sync_names_cycle_sketch_edit_with_later_features_undoes_and_redoes_dra
 
     let balloon_bodies = |s: &Session| -> (String, String) {
         let dr = &s.doc.drawings[0];
-        (dr.balloons.by_id(b1_id).unwrap().edge.body.clone(), dr.balloons.by_id(b2_id).unwrap().edge.body.clone())
+        (dr.balloons.by_id(b1_id).unwrap().edge.as_ref().unwrap().body.clone(), dr.balloons.by_id(b2_id).unwrap().edge.as_ref().unwrap().body.clone())
     };
     assert_eq!(balloon_bodies(&s), ("Alpha".into(), "Beta".into()));
 
@@ -6343,12 +6349,13 @@ fn relink_sync_names_cycle_model_and_drawing_undo_in_both_orders() {
     d.balloons.add([std::sync::Arc::new(Balloon {
         id: b1_id,
         view: view_id,
-        edge: ModelEdge {
+        edge: Some(ModelEdge {
             body: "Beta".into(),
             origin_feature: beta_body.feature,
             name: solidcraft_doc::naming::edge_names(beta_body)[0].clone(),
             path: vec![occ],
-        },
+        }),
+        surface: None,
         at: [10.0, 10.0],
         parts_list: None,
         along: None,
@@ -6358,12 +6365,13 @@ fn relink_sync_names_cycle_model_and_drawing_undo_in_both_orders() {
     d.balloons.add([std::sync::Arc::new(Balloon {
         id: b2_id,
         view: view_id,
-        edge: ModelEdge {
+        edge: Some(ModelEdge {
             body: "Alpha".into(),
             origin_feature: alpha_body.feature,
             name: solidcraft_doc::naming::edge_names(alpha_body)[0].clone(),
             path: vec![occ],
-        },
+        }),
+        surface: None,
         at: [20.0, 10.0],
         parts_list: None,
         along: None,
@@ -6378,7 +6386,7 @@ fn relink_sync_names_cycle_model_and_drawing_undo_in_both_orders() {
 
     let balloon_bodies = |s: &Session| -> (String, String) {
         let dr = &s.doc.drawings[0];
-        (dr.balloons.by_id(b1_id).unwrap().edge.body.clone(), dr.balloons.by_id(b2_id).unwrap().edge.body.clone())
+        (dr.balloons.by_id(b1_id).unwrap().edge.as_ref().unwrap().body.clone(), dr.balloons.by_id(b2_id).unwrap().edge.as_ref().unwrap().body.clone())
     };
     assert_eq!(balloon_bodies(&s), ("Alpha".into(), "Beta".into()));
 

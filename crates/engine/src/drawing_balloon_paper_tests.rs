@@ -11,7 +11,8 @@ fn balloon(at: [f64; 2]) -> Balloon {
     Balloon {
         id: 7,
         view: 8,
-        edge: ModelEdge { body: "B".into(), origin_feature: 1, name: "e".into(), path: vec![1] },
+        edge: Some(ModelEdge { body: "B".into(), origin_feature: 1, name: "e".into(), path: vec![1] }),
+        surface: None,
         at,
         parts_list: None,
         along: None,

@@ -2782,7 +2782,7 @@ fn balloon_tool_points_a_balloon_at_the_part_clicked_and_stays_in_hand() {
     let drawing = h.app.session.drawing("drawing.inspect").unwrap().clone();
     assert_eq!(drawing.balloons.len(), 1, "the second click places one");
     let balloon = drawing.balloons[0].clone();
-    assert_eq!(balloon.edge.path, [part], "it numbers the part whose edge was clicked");
+    assert_eq!(balloon.occurrence(), [part], "it numbers the part whose edge was clicked");
     assert_eq!(balloon.view, drawing.views[0].id);
     let centre = drawing.view_centre(balloon.view).unwrap();
     let [x, y] = balloon.at;
