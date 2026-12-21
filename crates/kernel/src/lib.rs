@@ -397,8 +397,8 @@ pub mod stub;
 mod surface_ops;
 #[cfg(feature = "solidcore")]
 pub use surface_ops::{
-    blend_between, copy_faces, extend, extend_surface, extend_surface_noted, morph_surface, patch_edges, patch_edges_on_face, remove_faces,
-    reverse_faces, stitch, stitch_at_requested_tolerance, unstitch,
+    as_surface, blend_between, copy_faces, extend, extend_surface, extend_surface_noted, morph_surface, patch_edges, patch_edges_on_face,
+    remove_faces, reverse_faces, stitch, stitch_at_requested_tolerance, unstitch,
 };
 #[cfg(feature = "solidcore")]
 pub mod surfaces;
@@ -430,7 +430,7 @@ pub use rigor::with_rigor;
 pub use runtime::{Stop, for_each_on_threads, kernel_thread, map_on_threads, stop_token};
 /// The facts about a body's faces against a pull ([`pull_side_facts`]): kernel-api's types.
 pub use solidcraft_kernel_api::pull_side;
-pub use validity::{SmlibCheck, Validity, largest_gap, validity};
+pub use validity::{Crossing, SmlibCheck, Validity, crossing, largest_gap, validity};
 
 use solidcraft_kernel_api::OpKind;
 
