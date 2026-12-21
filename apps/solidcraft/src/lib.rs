@@ -355,7 +355,7 @@ impl eframe::App for App {
         self.watch_device();
         self.continue_recovery(ctx);
         continue_pictures(self);
-        continue_textures(self);
+        continue_textures(self, ctx);
         self.prove_full_graphics(ctx);
         // The design on screen is the one whose commands a crash report replays.
         self.solve.session.crash_journal = solidcraft_engine::crash::enabled();
@@ -666,7 +666,7 @@ impl eframe::App for App {
                     if picture_job.is_some_and(|job| !job.wait(limit)) {
                         log::warn!("the pictures' shader compile was still running as the app closed");
                     }
-                    if texture_job.is_some_and(|job| !job.worker.wait(limit)) {
+                    if texture_job.is_some_and(|job| !job.wait(limit)) {
                         log::warn!("the viewport's textured shader compile was still running as the app closed");
                     }
                 })
@@ -3066,39 +3066,92 @@ fn continue_pictures(a: &mut App) {
     a.picture_job = None;
 }
 
-/// The view's pipelines with long faces' textures, compiling beside the window
+/// The view's pipelines with long faces' textures, waiting to start or compiling beside the window
 /// ([`start_textures`]), and the window's render state they are for.
 struct TextureJob {
-    worker: solidcraft_ui_egui::starting::Worker<solidcraft_ui_egui::gpu::Renderer>,
+    state: TextureState,
     rs: eframe::egui_wgpu::RenderState,
 }
 
-/// After the view appeared with pipelines that lack the long faces' textures (D3D12 with FXC,
-/// where compiling them took minutes on some laptops, 0.69.0): compile them beside the window, to
-/// switch in when they are ready ([`continue_textures`]). Until then, and for good if they never
-/// compile, long faces (weld beads) are drawn plain.
-fn start_textures(a: &mut App, ctx: &egui::Context, rs: &eframe::egui_wgpu::RenderState) {
-    use solidcraft_ui_egui::starting::Worker;
-    if !SolveApp::view_lacks_strip_textures(rs) {
-        return;
-    }
-    let Some(scene) = a.solve.viewport.gpu else { return };
-    let job_rs = rs.clone();
-    match Worker::spawn("viewport textures", ctx.clone(), move || SolveApp::build_wgpu_textured(&job_rs, scene)) {
-        Ok(worker) => {
-            log::info!("viewport pipelines: the view is up; compiling the textured ones beside it");
-            a.texture_job = Some(TextureJob { worker, rs: rs.clone() });
+enum TextureState {
+    /// The view is up; the compile starts once the window has presented [`TEXTURES_AFTER_FRAMES`]
+    /// frames over at least [`TEXTURES_AFTER`] (`pass`: egui's pass count when the view came up).
+    Waiting {
+        since: std::time::Instant,
+        pass: u64,
+        scene: solidcraft_ui_egui::gpu::GpuTarget,
+    },
+    Compiling(solidcraft_ui_egui::starting::Worker<solidcraft_ui_egui::gpu::Renderer>),
+}
+
+/// How long after the view came up, and how many frames, the textured compile waits: the first
+/// frames of the app (Home, its pictures, a design opening) are drawn before it takes a core.
+const TEXTURES_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+const TEXTURES_AFTER_FRAMES: u64 = 10;
+
+impl TextureJob {
+    /// The compile is done or never started: nothing to wait for as the app closes.
+    fn wait(self, limit: std::time::Duration) -> bool {
+        match self.state {
+            TextureState::Waiting { .. } => true,
+            TextureState::Compiling(worker) => worker.wait(limit),
         }
-        Err(e) => log::warn!("viewport textures: no thread for them ({e}); long faces stay plain"),
     }
 }
 
-/// The textured pipelines ([`start_textures`]) in use once they are ready; a compile that failed
-/// leaves the view as it is.
-fn continue_textures(a: &mut App) {
-    use solidcraft_ui_egui::starting::Poll;
-    let Some(job) = &a.texture_job else { return };
-    match job.worker.poll() {
+/// After the view appeared with pipelines that lack the long faces' textures (D3D12 with FXC,
+/// where compiling them took minutes on some laptops, 0.69.0): compile them beside the window once
+/// it has drawn its first frames, to switch in when they are ready ([`continue_textures`]). Until
+/// then, and for good if they never compile, long faces (weld beads) are drawn plain. Not with the
+/// software renderer (WARP): it draws every frame on the processor, and FXC compiling beside it
+/// left the window presenting no frame for longer than 8 s (#35995's Windows startup check).
+fn start_textures(a: &mut App, ctx: &egui::Context, rs: &eframe::egui_wgpu::RenderState) {
+    if !SolveApp::view_lacks_strip_textures(rs) {
+        return;
+    }
+    if rs.adapter.get_info().device_type == eframe::wgpu::DeviceType::Cpu {
+        log::info!("viewport pipelines: the view is up; long faces stay plain with the software renderer");
+        return;
+    }
+    let Some(scene) = a.solve.viewport.gpu else { return };
+    let state = TextureState::Waiting { since: std::time::Instant::now(), pass: ctx.cumulative_pass_nr(), scene };
+    a.texture_job = Some(TextureJob { state, rs: rs.clone() });
+    ctx.request_repaint_after(TEXTURES_AFTER);
+}
+
+/// The textured pipelines ([`start_textures`]): their compile started once the window has drawn
+/// its first frames, and in use once they are ready; a compile that failed leaves the view as it is.
+fn continue_textures(a: &mut App, ctx: &egui::Context) {
+    use solidcraft_ui_egui::starting::{Poll, Worker};
+    let Some(job) = &mut a.texture_job else { return };
+    let worker = match &job.state {
+        TextureState::Waiting { since, pass, scene } => {
+            let waited = since.elapsed();
+            if waited < TEXTURES_AFTER || ctx.cumulative_pass_nr().saturating_sub(*pass) < TEXTURES_AFTER_FRAMES {
+                ctx.request_repaint_after(TEXTURES_AFTER.saturating_sub(waited).max(std::time::Duration::from_millis(100)));
+                return;
+            }
+            let (job_rs, scene) = (job.rs.clone(), *scene);
+            let work = move || {
+                behind_the_window();
+                SolveApp::build_wgpu_textured(&job_rs, scene)
+            };
+            match Worker::spawn("viewport textures", ctx.clone(), work) {
+                Ok(worker) => {
+                    log::info!("viewport pipelines: the view is up; compiling the textured ones beside it");
+                    job.state = TextureState::Compiling(worker);
+                    return;
+                }
+                Err(e) => {
+                    log::warn!("viewport textures: no thread for them ({e}); long faces stay plain");
+                    a.texture_job = None;
+                    return;
+                }
+            }
+        }
+        TextureState::Compiling(worker) => worker,
+    };
+    match worker.poll() {
         Poll::Running => return,
         Poll::Done(renderer) => {
             log::info!("viewport pipelines: the textured ones are in use");
@@ -3108,6 +3161,17 @@ fn continue_textures(a: &mut App) {
         Poll::Failed => log::warn!("viewport textures: their compile failed; long faces stay plain"),
     }
     a.texture_job = None;
+}
+
+/// The calling thread gives way to the window's: a compile beside the window never slows its
+/// frames. Windows only (FXC's compile is the long one); elsewhere it keeps its priority.
+fn behind_the_window() {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST};
+        // SAFETY: the pseudo handle of the calling thread, always valid; a failure leaves the priority.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST) };
+    }
 }
 
 /// The viewport's pipelines, compiled beside the window, in use.
