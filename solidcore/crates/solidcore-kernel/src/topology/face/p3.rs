@@ -463,6 +463,26 @@ pub fn set_tolerance(
     Ok(())
 }
 
+/// Every face of `b` whose tolerance is below the body's (not upstream), raised to it with its
+/// edges ([`set_tolerance`], tolerances only grow): the check holds a face's tolerance at the
+/// body's or above (`SmBrep` Test #6). A body whose tolerance an offset raised to cover a net it
+/// fitted coarser (a runaway fit of an imported loft's offset) keeps its other faces, the ones
+/// the operation copied from its input, at the tolerance they had; this states them at the
+/// body's. No face of a body whose faces already are is touched.
+///
+/// # Errors
+///
+/// Those of the face walk and [`set_tolerance`].
+pub fn raise_faces_to_body_tolerance(b: &mut Brep) -> Result<()> {
+    let body = b.tolerance();
+    for f in crate::topology::brep::p1::faces(b, None)? {
+        if b.face(f)?.tolerance < body {
+            set_tolerance(b, f, body, true, true)?;
+        }
+    }
+    Ok(())
+}
+
 /// `delete pFace`: `~SmFace` notifies `SM_NO_DESTRUCTION` (`Notify(op, this, NULL,
 /// NULL)` through the face's context, `GetContext()`: the environment's, else `k`'s;
 /// no trim cache), whose status it ignores ([`SolidError::Unported`] propagates); the

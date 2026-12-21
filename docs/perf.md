@@ -49,6 +49,41 @@ patterns, faces) catches that kind; such cases go to solidcore's corpus.
 
 # Design loading
 
+## STEP import: solids are read on up to 32 threads, not at most eight (2026-12-17)
+
+An import reads and orients its solids on worker threads (`step_in::parallel`). `workers()` gave
+it at most eight, and `bodies()` cut any count it was given to eight again. That cap was kept to
+hold peak memory (#25390). But the solids in memory at once are bounded by the import's batches,
+not by its threads: a batch holds at most `MAX_WINDOW` (64) jobs and the queue works at most two
+windows ahead. On a 20-thread machine a large assembly's profile sat flat at eight busy threads
+through most of its checks, with the other twelve idle.
+
+Now `workers()` is the machine's hardware thread count up to `MOST_WORKERS` (32; one in the
+browser, as before), and `bodies()` uses every worker it is given, up to its jobs. The bound of 32
+follows the kernel pool's measurements on many-core servers (#34241); counts above 20 are not
+measured here. `an_import_reads_its_solids_on_up_to_32_threads` checks the count, and that twenty
+different solids shared between 12, 16 and 20 workers import exactly as on one thread.
+
+Cold imports with `solidcraft-cli bench-open` and `SOLIDCRAFT_NO_MODEL_CACHE=1`, main and the
+change alternating, on Linux, Intel Core i7-12800H, 20 threads, `profiling` build. Wall time and
+peak resident memory (`/usr/bin/time -v`):
+
+| File | Bodies | Runs | Before | After | Peak memory before | Peak memory after |
+|---|---:|---:|---:|---:|---:|---:|
+| `1-largest-parts-first.step` (#25383) | 121 | 5 | 2.06 s (1.87–2.07) | 1.97 s (1.94–2.04) | 0.49–0.51 GB | 0.49–0.51 GB |
+| CATALYST board (FreeCAD, 26 MB) | 1,918 | 2 | 1:04.6–1:05.8 | 1:00.2–1:00.5 | 4.25–4.39 GB | 4.16–4.21 GB |
+| V0 Tri/Hex assembly (FreeCAD, 22 MB) | 2,986 | 2 | 2:12.0–2:12.2 | 1:49.6–1:50.2 | 4.78–4.83 GB | 4.79–4.84 GB |
+| Sherpa Mini extruder STEP | 51 | 2 | 3:37.1–3:38.1 | 3:37.7–3:38.2 | 1.54–1.56 GB | 1.63–1.66 GB |
+| V0 core assembly (FreeCAD, 61 MB) | 1,116 | 2 | 6:25.0–6:31.1 | 6:06.0–6:07.4 | 10.51–11.00 GB | 11.11–11.58 GB |
+
+The Sherpa import waits on one solid's repair, so more threads don't shorten it. Peak memory moves
+by at most about 6% (Sherpa 1.56 → 1.66 GB, V0 core 11.00 → 11.58 GB at most). With the
+trim-curve bound's rounding stop (#33331) also applied, the V0 core import takes 3:16 at 20
+threads against 3:36 at 8, and the measurements at 8 and 16 threads are identical.
+
+Every file imports the same bodies and triangles, and the measurements of the saved designs are
+identical, each read by the build that saved it.
+
 ## STEP import: the trim-curve check of a body's repair reads each spline once (2026-12-14)
 
 A body's tolerance repair checks each trim curve it cleans against the original
