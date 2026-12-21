@@ -14302,11 +14302,13 @@ mod tests {
     }
 
     /// #35880 review: two surfaces with one control net whose stored `u` knots differ by
-    /// `2^-45` at a double interior knot. [`Nurbs::of`] groups knots within the scaled zero,
-    /// so both give the same net and the same memo key, but only the surface stored with the
-    /// grouped knots may use the end-row proof ([`trim_on_exact_end_row`]). Asked after its
-    /// twin, the other surface gets the bound it gets on a fresh kernel, bit for bit, and runs
-    /// the same bisections.
+    /// `2^-45` at a double interior knot. Both borrow their NURB, so `from_nurb` keeps the
+    /// knots as given (an owned NURB has close knots made equal). [`Nurbs::of`] groups knots
+    /// within the scaled zero, so both give the same net, but only `exact`, stored with the
+    /// net's own knots, may use
+    /// the end-row proof ([`trim_on_exact_end_row`]). `grouped` alone is bisected. Asked after
+    /// `exact`, it gets the bound it gets on a fresh kernel, bit for bit, and runs the same
+    /// bisections.
     #[test]
     fn a_grouped_net_does_not_read_back_its_twins_end_row_proof() {
         use crate::nurbs::b_spline_surface::BSplineSurface;
@@ -14335,10 +14337,12 @@ mod tests {
                 .collect();
             BSplineSurface::from_nurb(
                 NurbSurface::new(net, 3, 1, knots(second), vec![0.0, 0.0, 1.0, 1.0]).unwrap(),
-                false,
+                true,
             )
         };
         let (exact, grouped) = (surface(0.5), surface(0.5 + 2.0_f64.powi(-45)));
+        let stored = |s: &BSplineSurface| s.gw_nurb().map(|n| n.u_knots().to_vec());
+        assert_ne!(stored(&exact), stored(&grouped));
         assert_eq!(Nurbs::of(&exact).unwrap(), Nurbs::of(&grouped).unwrap());
         let (exact, grouped) = (Surface::from(exact), Surface::from(grouped));
         let edge = Curve::from(BSplineCurve::from_nurb(
@@ -14387,7 +14391,13 @@ mod tests {
         let k = Kernel::default();
         let proved = bound(&k, &exact);
         assert_eq!(proved.1, 0, "the end-row proof bisected");
-        assert_eq!(bound(&k, &grouped), alone, "the grouped net read back the twin's proof");
+        assert!(alone.1 > 0, "the grouped surface was proved without bisection");
+        assert!(alone.0.is_some_and(|bits| f64::from_bits(bits) >= gap), "{alone:?}");
+        assert_eq!(
+            bound(&k, &grouped),
+            alone,
+            "the grouped net read back the twin's proof"
+        );
     }
 
     #[test]
