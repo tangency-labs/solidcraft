@@ -471,7 +471,8 @@ pub(crate) fn resolve_view_label(s: &Session, cmd: &str, given: &str) -> Result<
     if let [view] = matches.as_slice() {
         return Ok(view.id);
     }
-    let reason = if matches.is_empty() { "unknown view id or label" } else { "ambiguous view label" };
+    // An unknown view keeps the refusal it always had; the labels follow it.
+    let reason = if matches.is_empty() { format!("the drawing has no view {given}") } else { format!("ambiguous view label `{given}`") };
     let candidates: Vec<_> = if matches.is_empty() { d.views.iter().collect() } else { matches };
     let labels: Vec<_> = candidates
         .iter()
@@ -481,7 +482,7 @@ pub(crate) fn resolve_view_label(s: &Session, cmd: &str, given: &str) -> Result<
             format!("{label} ({})", ids::encode(view.id))
         })
         .collect();
-    Err(bad(cmd, format!("{reason} `{given}`; candidate labels (up to 8): {}", labels.join(", "))))
+    Err(bad(cmd, format!("{reason}; candidate labels (up to 8): {}", labels.join(", "))))
 }
 
 /// What view `view` is called until views have saved names: which way it looks, where it sits of
