@@ -955,6 +955,8 @@ fn rail_hermite(us: &[f64], ys: &[f64], i: usize, t: f64) -> Option<f64> {
         if dl * dr <= 0.0 {
             return Some(0.0);
         }
+        let hl = us.get(s)? - us.get(s - 1)?;
+        let hr = us.get(s + 1)? - us.get(s)?;
         let (w1, w2) = (2.0 * hr + hl, hr + 2.0 * hl);
         Some((w1 + w2) / (w1 / dl + w2 / dr))
     };
