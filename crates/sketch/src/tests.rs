@@ -6581,3 +6581,35 @@ fn crossing_loops_of_a_large_simple_polygon_search_for_no_curve() {
     assert_eq!(crossing_loops(&sk), Vec::new());
     assert_eq!(ID_SEARCHES.with(std::cell::Cell::get), 0, "id searches in the crossing check");
 }
+
+#[test]
+fn spline_osculating_circle_uses_normal_acceleration_handle_component() {
+    let mut sketch = Sketch::new();
+    let start = sketch.add_point(Vec2::ZERO, None).unwrap();
+    let end = sketch.add_point(Vec2::new(10.0, 0.0), None).unwrap();
+    let curve = sketch
+        .add_curve(CurveKind::Spline { pts: vec![start, end], control: false, degree: 5, periodic: false, nurbs: None, handles: Vec::new() }, None)
+        .unwrap();
+    sketch.add_spline_handles(curve).unwrap();
+    let (tangent_tip, acceleration_tip) = match &sketch.curves[curve].kind {
+        CurveKind::Spline { handles, .. } => (handles[0][0], handles[0][1]),
+        _ => unreachable!(),
+    };
+    sketch.points[tangent_tip].pos = Vec2::X;
+    sketch.points[acceleration_tip].pos = Vec2::Y;
+
+    let first_circle = |sketch: &Sketch| sketch.spline_osculating_circles(curve).unwrap()[0].unwrap();
+    let (center, radius) = first_circle(&sketch);
+    assert!((center - Vec2::Y).length() < 1e-12);
+    assert!((radius - 1.0).abs() < 1e-12);
+
+    sketch.points[acceleration_tip].pos = Vec2::new(3000.0 / 9.0, 1.0);
+    let (center, radius) = first_circle(&sketch);
+    assert!((center - Vec2::Y).length() < 1e-12, "tangential acceleration changed the circle: {center:?}, {radius}");
+    assert!((radius - 1.0).abs() < 1e-12);
+
+    sketch.points[acceleration_tip].pos = Vec2::new(0.0, 2.0);
+    let (center, radius) = first_circle(&sketch);
+    assert!((center - Vec2::new(0.0, 0.5)).length() < 1e-12);
+    assert!((radius - 0.5).abs() < 1e-12);
+}

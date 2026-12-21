@@ -652,12 +652,7 @@ fn fit_spline_segment(span: &[Vec2]) -> Option<Seg2> {
     if let [p0, p1, p2, p3] = span { Some(Seg2::Cubic { p0: *p0, p1: *p1, p2: *p2, p3: *p3 }) } else { solidcraft_geom::bezier(span) }
 }
 
-fn spline_span_osculating_circle(segment: &Seg2, at_end: bool) -> Option<(Vec2, f64)> {
-    let parameter = if at_end { 1.0 } else { 0.0 };
-    let derivatives = segment.derivatives(parameter, 2)?;
-    let tangent = *derivatives.first()?;
-    let acceleration = *derivatives.get(1)?;
-    let point = segment.point_at(parameter);
+fn spline_osculating_circle(point: Vec2, tangent: Vec2, acceleration: Vec2) -> Option<(Vec2, f64)> {
     let (center, radius) = solidcraft_kernel::curves::osculating_circle_from_derivatives(point, tangent, acceleration)?;
     (in_range(center) && (1e-9..crate::MAX_COORD).contains(&radius)).then_some((center, radius))
 }
@@ -3754,7 +3749,8 @@ impl Sketch {
     }
 
     /// Osculating circles at the fit points of an open degree-five, seven or nine fit spline, or a C2 polynomial cubic.
-    /// Interior points use the outgoing span; the final point uses the incoming span.
+    /// Interior points use the outgoing span; the final point uses the incoming span. Where stored, the source
+    /// derivative handles define each circle; cubic acceleration comes from the exact span derivative.
     pub fn spline_osculating_circles(&self, curve: usize) -> Option<Vec<Option<(Vec2, f64)>>> {
         let spline = self.curves.get(curve)?;
         if !matches!(spline.kind, CurveKind::Spline { control: false, degree: 5 | 7 | 9, periodic: false, .. })
@@ -3764,12 +3760,27 @@ impl Sketch {
         {
             return None;
         }
+        let CurveKind::Spline { pts, degree, .. } = &spline.kind else { return None };
+        let fit_points: Vec<Vec2> = pts.iter().map(|point| self.point(*point)).collect::<Option<_>>()?;
+        let tangent_tips = self.spline_derivative_preview(curve, 1)?;
+        let acceleration_tips = (*degree > 3).then(|| self.spline_derivative_preview(curve, 2)).flatten();
         let segs = self.exact_segs(curve)?;
-        let mut circles = Vec::with_capacity(segs.len() + 1);
-        for seg in &segs {
-            circles.push(spline_span_osculating_circle(seg, false));
+        let mut circles = Vec::with_capacity(fit_points.len());
+        for (index, point) in fit_points.iter().copied().enumerate() {
+            let at_end = index + 1 == fit_points.len();
+            let mut tips = Vec::with_capacity(2);
+            tips.push(*tangent_tips.get(index)?);
+            if let Some(acceleration_tips) = &acceleration_tips {
+                tips.push(*acceleration_tips.get(index)?);
+            }
+            let derivatives = solidcraft_kernel::curves::fit_point_spline_endpoint_derivatives(point, &tips, at_end).ok()?;
+            let tangent = *derivatives.first()?;
+            let acceleration = derivatives.get(1).copied().or_else(|| {
+                let span = if at_end { segs.last()? } else { segs.get(index)? };
+                span.derivatives(if at_end { 1.0 } else { 0.0 }, 2)?.get(1).copied()
+            });
+            circles.push(acceleration.and_then(|acceleration| spline_osculating_circle(point, tangent, acceleration)));
         }
-        circles.push(spline_span_osculating_circle(segs.last()?, true));
         Some(circles)
     }
 
