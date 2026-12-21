@@ -421,15 +421,18 @@ pub(super) fn drag_entity(
         }
         if followed {
             // The correction moved the point on without its carried handles: they follow it
-            // there when the sketch still solves with them (a handle may have constraints too).
+            // there when the sketch still solves with them (a handle may have constraints too)
+            // and the carried pose passes the checks every other step passes. Otherwise the
+            // whole corrected sketch comes back, its driven dimension values with it.
             if !carried.is_empty() {
-                let mut corrected = Geometry::default();
-                corrected.take(sk);
+                let corrected = sk.clone();
+                let seed: Vec<_> = corrected.points.iter().map(|p| p.pos).collect();
                 sk.carry_spline_handles(&carried);
                 let mut own = Budget::full();
                 let budget = frame.as_mut().unwrap_or(&mut own);
-                if !counted_solve(sk, &hold, Some(&corrected.pos), Analysis::StatusOnly, Some(budget)).ok() {
-                    corrected.restore(sk);
+                let solved = counted_solve(sk, &hold, Some(&seed), Analysis::StatusOnly, Some(budget)).ok();
+                if !(solved && valid(&corrected, sk)) {
+                    *sk = corrected;
                 }
             }
             #[cfg(test)]
