@@ -493,7 +493,9 @@ fn one_face(
             Err(e) => return Ok(Err(e)),
         };
         if measure == Measure::AtMiddle || surf.distance_is_uniform(k, grow, how)? {
-            return Ok(surface_grown(k, b, f, &surf, &dom, grow, how, distance)?.map(plain));
+            return Ok(
+                surface_grown(k, b, f, &surf, &dom, grow, picked, how, distance)?.map(plain),
+            );
         }
         return all_along(k, b, f, &surf, &dom, grow, picked, how, distance);
     }
@@ -505,7 +507,7 @@ fn one_face(
         // a distance below the side's resolution is the answer whatever the route: there is no
         // extension that short (the trim's route would only refuse it otherwise)
         if let r @ (Ok(_) | Err(Error::NoEffect)) =
-            surface_grown(k, b, f, &surf, &dom, grow, how, distance)?
+            surface_grown(k, b, f, &surf, &dom, grow, picked, how, distance)?
         {
             return Ok(r.map(plain));
         }
@@ -552,7 +554,7 @@ fn all_along(
         _ => None,
     };
     let note = Some(ExtendNote::MiddleOnly { uniform_up_to, why });
-    Ok(surface_grown(k, b, f, surf, dom, grow, how, distance)?.map(|r| (r, note)))
+    Ok(surface_grown(k, b, f, surf, dom, grow, picked, how, distance)?.map(|r| (r, note)))
 }
 
 /// [`one_face`] on a plane face by its trim ([`extend_trim`]): the edge, on its outer loop,
@@ -663,6 +665,7 @@ fn surface_grown(
     surf: &Surface,
     dom: &Extent2d,
     grow: BoxSide,
+    picked: EdgeId,
     how: Continuity,
     distance: f64,
 ) -> solidcore::Result<Result<Brep>> {
