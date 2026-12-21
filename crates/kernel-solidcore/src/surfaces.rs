@@ -3302,6 +3302,147 @@ fn open_space_sections(sections: &[SpaceLoftSection], joins: Option<&[Vec<bool>]
         .collect())
 }
 
+/// The spans a section of a loft through 3D sketch curves runs through, end to end, and for each
+/// whether it goes on the drawn curve of the span before it: a planar section's segments carried
+/// onto its plane (joined where `joins` says), a 3D section's spans joined within each drawn 3D
+/// sketch curve of its path.
+fn space_section_spans(k: usize, sec: &SpaceLoftSection, joins: &[Vec<bool>]) -> Result<(Vec<crate::PathSeg>, Vec<bool>)> {
+    match sec {
+        SpaceLoftSection::Planar { plane, segs } => {
+            checked_planar_space_section(plane, segs)?;
+            let joined = (0..segs.len()).map(|i| i > 0 && joins.get(k).and_then(|j| j.get(i)).copied().unwrap_or(false)).collect();
+            Ok((segs.iter().map(|s| crate::PathSeg::of_sketch(plane, s)).collect(), joined))
+        }
+        SpaceLoftSection::Space(path) => {
+            let segs = crate::point_path::path_segs_by_piece(path)?;
+            if segs.len() > MAX_SPACE_SECTION_PIECES {
+                return Err(too_many_pieces(segs.len()));
+            }
+            if segs.is_empty() {
+                return Err(invalid("a loft section has no curves"));
+            }
+            let joined = (0..segs.len()).map(|i| i > 0 && segs.get(i - 1).zip(segs.get(i)).is_some_and(|(a, b)| a.1 == b.1)).collect();
+            Ok((segs.into_iter().map(|(s, _)| s).collect(), joined))
+        }
+    }
+}
+
+/// The point at `fraction` (0 to 1) of a 3D sketch curve held as `path` (its drawn direction),
+/// as a loft connector's point on it is placed: each span of the curve takes the same part of
+/// the fraction, at its own parameter (solidcore's `space_loft_curve_point`). `None` for a curve
+/// with no spans or a fraction that is not a number.
+///
+/// # Errors
+/// A path whose pieces do not read.
+pub fn space_loft_curve_point(path: &crate::PointPath, fraction: f64) -> Result<Option<Vec3>> {
+    let spans: Vec<crate::PathSeg> = crate::point_path::path_segs_by_piece(path)?.into_iter().map(|(s, _)| s).collect();
+    Ok(solidcore_ops::sweep::space_loft_curve_point(&spans, fraction).map(Vec3::from))
+}
+
+/// How far from a section of total length `length` (mm) a loft connector's point may lie and
+/// still be on it: a millionth of the length, at least a millionth of a millimetre (as on planar
+/// sections).
+fn space_connector_gap(length: f64) -> f64 {
+    1e-6 * length.max(1.0)
+}
+
+/// [`loft_sheet_space_with_rails_joined`] without rails, with `connectors` (#34055): each a point
+/// in space on every section, in order, pairing those points as connectors pair the points of
+/// planar sketch sections. The open sections are matched by solidcore's 3D section matcher
+/// (`solidcore_ops::sweep::match_open_space_loft_sections`): each turned to run the way the one
+/// before it does, cut at its connector points, and given as many runs in every strip between
+/// them; the walls run through the sections' own curves, exactly. `faced` as in
+/// [`loft_sheet_space_with_rails`] and its legacy sides.
+///
+/// # Errors
+/// As [`loft_sheet_space_with_rails_joined`]; invalid input for a connector point off its section
+/// (more than a millionth of the section's length away) or with not one point a section; the connector refusals of planar
+/// sections (crossing, meeting on one section only) as sentences; not supported yet
+/// ([`KernelError::Failed`]) for closed sections.
+pub fn loft_sheet_space_connected(sections: &[SpaceLoftSection], joins: &[Vec<bool>], connectors: &[Vec<Vec3>], faced: bool) -> Result<Body> {
+    if sections.len() < 2 || sections.len() > 50 {
+        return Err(invalid("a loft needs 2…50 sections"));
+    }
+    if sections.iter().any(space_loft_section_closed) {
+        return Err(KernelError::Failed("not supported yet: connectors on a closed section in a loft through 3D sketch curves".into()));
+    }
+    let mut given: Vec<solidcore_ops::sweep::LoftSpaceSection> = Vec::with_capacity(sections.len());
+    let mut flags: Vec<Vec<bool>> = Vec::with_capacity(sections.len());
+    for (k, sec) in sections.iter().enumerate() {
+        let (spans, joined) = space_section_spans(k, sec, joins)?;
+        given.push(solidcore_ops::sweep::LoftSpaceSection { spans });
+        flags.push(joined);
+    }
+    // Each connector's point on each section: the piece it is on and that piece's parameter.
+    let mut points: Vec<Vec<solidcore_ops::sweep::LoftSectionPoint>> = Vec::with_capacity(connectors.len());
+    for (c, at) in connectors.iter().enumerate() {
+        if at.len() != sections.len() {
+            return Err(invalid(format!(
+                "loft connector {} has {} points: it needs one on each of the {} sections, in order",
+                c + 1,
+                at.len(),
+                sections.len()
+            )));
+        }
+        let mut these = Vec::with_capacity(at.len());
+        for (s, (p, sec)) in at.iter().zip(&given).enumerate() {
+            let off = || invalid(format!("loft connector {}'s point is not on section {}", c + 1, s + 1));
+            let found = solidcore_ops::sweep::space_loft_section_point(sec, (*p).into()).map_err(|_| off())?;
+            let length: f64 = sec.spans.iter().filter_map(crate::PathSeg::length).sum();
+            match found {
+                Some((point, gap)) if gap <= space_connector_gap(length) => these.push(point),
+                _ => return Err(off()),
+            }
+        }
+        points.push(these);
+    }
+    let matched = match solidcore_ops::sweep::match_open_space_loft_sections(&given, &flags, &points, crate::build::MAX_SEGS) {
+        Ok(solidcore_ops::sweep::LoftSpaceMatched::Matched(m)) => m,
+        Ok(solidcore_ops::sweep::LoftSpaceMatched::Refused(r)) => return Err(loft_shape::refusal(&r, sections.len(), false)),
+        Ok(solidcore_ops::sweep::LoftSpaceMatched::TooLarge) => return Err(loft_shape::refuse_resplit()),
+        Err(solidcore_ops::Error::Argument) => {
+            return Err(invalid("these loft sections cannot be matched (a section with no curves, or a curve that does not evaluate)"));
+        }
+        Err(e) => return Err(failed(format!("loft sections could not be paired: {e}"))),
+    };
+    // The matched pieces as exact curves, each numbered by the given piece it is part of
+    // (section after section), and joined to the piece before as solidcore says.
+    let mut offset = 0usize;
+    let mut pieces: Vec<(Vec<solidcraft_geom::bspline::CurveN<4>>, Vec<bool>)> = Vec::with_capacity(sections.len());
+    let mut numbered: Vec<Vec<usize>> = Vec::with_capacity(sections.len());
+    for (m, g) in matched.sections.iter().zip(&given) {
+        let curves = m.spans.iter().map(crate::loft_rails::path_seg_nurbs).collect::<Result<Vec<_>>>()?;
+        let joined = (0..curves.len()).map(|i| i > 0 && m.joins.get(i).copied().unwrap_or(false)).collect();
+        numbered.push(m.from.iter().map(|f| offset + f.first().copied().unwrap_or(0)).collect());
+        offset += g.spans.len();
+        pieces.push((curves, joined));
+    }
+    let runs = loft_runs(&pieces, true)?;
+    let lofted_sections: Vec<crate::loft_rails::Section> = numbered
+        .iter()
+        .zip(runs)
+        .map(|(numbers, runs)| {
+            let numbers = runs.iter().map(|r| r.pieces.iter().filter_map(|i| numbers.get(*i).copied()).collect()).collect();
+            let pieces = runs.iter().map(|r| r.pieces.len()).collect();
+            let curves = runs.into_iter().map(|r| crate::loft_rails::curve_n(r.curve)).collect();
+            crate::loft_rails::Section { plane: None, curves, numbers, segs: Vec::new(), pieces }
+        })
+        .collect();
+    let lofted = crate::loft_rails::railed(&lofted_sections, false, &[], crate::RailFit::default())?;
+    let curves: usize = lofted.iter().map(Vec::len).sum();
+    if curves > solidcore_ops::sweep::MAX_CURVES {
+        return Err(KernelError::TooLarge(format!(
+            "a surface loft takes at most {} curves in all its sections and stations, this one has {curves}",
+            solidcore_ops::sweep::MAX_CURVES
+        )));
+    }
+    if let Some((section, curve, column)) = imp::strip_without_area(&lofted)? {
+        return Err(KernelError::DegenerateStrip { section, curve, column });
+    }
+    let (r, sources) = imp::lofted(&lofted, [Default::default(); 2], false)?;
+    named_sheet(r, sources, &lofted_sections, false, faced)
+}
+
 /// SMLib's side of this module.
 mod imp {
     use cad_geom::det::DetMath;

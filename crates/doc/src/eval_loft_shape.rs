@@ -29,7 +29,7 @@ pub(crate) struct ShapeSection<'a> {
 
 /// The pieces a sketch curve is drawn as, which its parameter runs through
 /// ([`crate::LoftConnectorPoint`]): a free-form curve's exact pieces, else its segments.
-fn curve_pieces(ss: &SolvedSketch, ci: usize) -> Vec<Seg2> {
+pub(super) fn curve_pieces(ss: &SolvedSketch, ci: usize) -> Vec<Seg2> {
     sketch_curve_pieces(&ss.sketch, ci)
 }
 
@@ -144,7 +144,7 @@ fn connector_sections(kind: &FeatureKind) -> Option<(&[LoftConnector], Vec<Optio
 
 /// The point of a curve (its `pieces`) at the fraction `at` of its parameter (solidcore's
 /// [`kernel::profile_curve_point`]).
-fn on_curve(pieces: &[Seg2], at: f64) -> Option<Vec2> {
+pub(super) fn on_curve(pieces: &[Seg2], at: f64) -> Option<Vec2> {
     kernel::profile_curve_point(pieces, at).ok()
 }
 

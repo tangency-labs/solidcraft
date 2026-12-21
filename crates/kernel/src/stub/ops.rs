@@ -1900,6 +1900,22 @@ pub fn loft_sheet_space_with_rails_joined(_sections: &[SpaceLoftSection], _joins
     refused("loft sheet space with rails joined")
 }
 
+/// `loft_sheet_space_with_rails_joined` without rails, with connectors given as points in space.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn loft_sheet_space_connected(_sections: &[SpaceLoftSection], _joins: &[Vec<bool>], _connectors: &[Vec<Vec3>], _faced: bool) -> Result<Body> {
+    refused("loft sheet space connected")
+}
+
+/// The point at a fraction of a 3D sketch curve, as a loft connector's point on it is placed.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn space_loft_curve_point(_path: &PointPath, _fraction: f64) -> Result<Option<Vec3>> {
+    refused("space loft curve point")
+}
+
 /// `loft_sheet_space_with_rails_joined` as designs saved before `faced` built it.
 ///
 /// # Errors

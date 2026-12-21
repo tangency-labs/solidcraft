@@ -8619,6 +8619,83 @@ fn a_loft_with_an_end_above_g0_takes_no_end_arrows() {
     }
 }
 
+/// Two open zig-zag 3D sketch polylines, A through (0,0,0), (10,0,2), (20,0,0), (30,0,2),
+/// (40,0,0) and B the same at y = 20 (#34055), lofted as a surface with and without one
+/// connector.
+fn zig_zag_surface_loft(connectors: Value) -> Result<Session, String> {
+    let mut s = Session::default();
+    for (name, y) in [("A", 0.0), ("B", 20.0)] {
+        run(&mut s, "sketch.create3d", json!({"name": name}));
+        run(&mut s, "sketch.line3d", json!({"points": [[0, y, 0], [10, y, 2], [20, y, 0], [30, y, 2], [40, y, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let curves = json!(["w1", "w2", "w3", "w4"]);
+    let p = json!({"sections": [{"sketch": "A", "curves": curves}, {"sketch": "B", "curves": curves}], "connectors": connectors, "body_name": "L"});
+    s.execute("surface.loft", &p).map_err(|e| e.to_string())?;
+    Ok(s)
+}
+
+/// Whether the body `name` has an edge from `a` to `b` (either way round).
+fn has_edge(s: &Session, name: &str, a: [f64; 3], b: [f64; 3]) -> bool {
+    let st = s.model.state();
+    let body = st.bodies.iter().find(|m| m.name == name).unwrap();
+    let near = |p: Vec3, q: [f64; 3]| (p.x - q[0]).det_hypot(p.y - q[1]).det_hypot(p.z - q[2]) < 1e-6;
+    body.body.edge_ends(1e-3).unwrap().iter().any(|[p, q]| (near(*p, a) && near(*q, b)) || (near(*p, b) && near(*q, a)))
+}
+
+/// A connector on sections drawn in 3D sketches pairs their points as on planar sections
+/// (#34055): joining A's second vertex (the end of `w1`) to B's third (the end of `w2`), the
+/// surface has an edge from (10,0,2) to (20,20,0), and no longer the straight one from (10,0,2)
+/// to (10,20,2) that the loft without connectors pairs them with. Before it, A's one curve is
+/// halved at (5,0,1) to meet B's two; after it, B's last curve is halved at (35,20,1) to meet
+/// A's three (solidcore's 3D section match), so (5,0,1) runs to (10,20,2) and (40,0,0) to
+/// (40,20,0).
+#[test]
+fn a_connector_pairs_3d_sketch_sections_of_a_surface_loft() {
+    let plain = zig_zag_surface_loft(json!([])).unwrap();
+    assert!(has_edge(&plain, "L", [10.0, 0.0, 2.0], [10.0, 20.0, 2.0]));
+    assert!(!has_edge(&plain, "L", [10.0, 0.0, 2.0], [20.0, 20.0, 0.0]));
+    let joined = zig_zag_surface_loft(json!([[{"curve": "w1", "at": 1}, {"curve": "w2", "at": 1}]])).unwrap();
+    assert!(has_edge(&joined, "L", [10.0, 0.0, 2.0], [20.0, 20.0, 0.0]));
+    assert!(has_edge(&joined, "L", [5.0, 0.0, 1.0], [10.0, 20.0, 2.0]));
+    assert!(has_edge(&joined, "L", [30.0, 0.0, 2.0], [35.0, 20.0, 1.0]));
+    assert!(has_edge(&joined, "L", [40.0, 0.0, 0.0], [40.0, 20.0, 0.0]));
+    assert!(!has_edge(&joined, "L", [10.0, 0.0, 2.0], [10.0, 20.0, 2.0]));
+    // A connector inside curves: half way along A's `w2`, (15,0,1), to half way along B's `w3`,
+    // (25,20,1). Both sections run straight through those points, so the walls either side meet
+    // smoothly there and the match shows at the corners. Before them A has two runs (`w1` and
+    // half of `w2`) and B three: A's longer, `w1` (√104 against √26), is halved at (5,0,1), so
+    // (5,0,1) runs to (10,20,2) and A's corner (10,0,2) to B's (20,20,0). After them A has three
+    // (half of `w2`, `w3`, `w4`) and B two (half of `w3`, `w4`): B's longer, `w4`, is halved at
+    // (35,20,1), so A's corner (20,0,0) runs to B's (30,20,2) and (30,0,2) to (35,20,1).
+    let inside = zig_zag_surface_loft(json!([[{"curve": "w2", "at": 0.5}, {"curve": "w3", "at": 0.5}]])).unwrap();
+    assert!(has_edge(&inside, "L", [5.0, 0.0, 1.0], [10.0, 20.0, 2.0]));
+    assert!(has_edge(&inside, "L", [10.0, 0.0, 2.0], [20.0, 20.0, 0.0]));
+    assert!(has_edge(&inside, "L", [20.0, 0.0, 0.0], [30.0, 20.0, 2.0]));
+    assert!(has_edge(&inside, "L", [30.0, 0.0, 2.0], [35.0, 20.0, 1.0]));
+    assert!(!has_edge(&inside, "L", [20.0, 0.0, 0.0], [20.0, 20.0, 0.0]));
+}
+
+/// What connectors on 3D sketch sections are refused with, as on planar sections: a curve the
+/// section does not have, not one point a section, and two connectors that come along the
+/// sections in opposite orders (the walls would cross).
+#[test]
+fn connectors_on_3d_sketch_sections_are_refused_where_they_do_not_pair() {
+    let refused = |r: Result<Session, String>| match r {
+        Err(e) => e,
+        Ok(_) => panic!("the loft built"),
+    };
+    let lost = refused(zig_zag_surface_loft(json!([[{"curve": "w9", "at": 1}, {"curve": "w2", "at": 1}]])));
+    assert!(lost.contains("w9"), "{lost}");
+    let one = refused(zig_zag_surface_loft(json!([[{"curve": "w1", "at": 1}]])));
+    assert!(one.contains("one on each section"), "{one}");
+    let crossing = refused(zig_zag_surface_loft(json!([
+        [{"curve": "w1", "at": 1}, {"curve": "w3", "at": 1}],
+        [{"curve": "w3", "at": 1}, {"curve": "w1", "at": 1}]
+    ])));
+    assert!(crossing.contains("cross"), "{crossing}");
+}
+
 /// The handles of the square-to-circle loft, worked out from the command's parameters as a
 /// dialog's preview has them: the four corners of the square, each paired by the loft with a
 /// point of the circle, every point on its section and its curve (#16528).
