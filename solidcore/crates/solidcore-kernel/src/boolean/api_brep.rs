@@ -1091,7 +1091,10 @@ fn merge_boolean_by(
         method,
         crate::boolean::merge::p3::DependencyMerge::carrying_attributes(),
     )
+    .map(|(outcome, edges, _)| (outcome, edges))
 }
+
+type MergeOutcome = (BooleanOutcome, Vec<EdgeId>, Option<BooleanFailure>);
 
 fn merge_boolean_with_driver(
     k: &mut Kernel,
@@ -1101,7 +1104,7 @@ fn merge_boolean_with_driver(
     options: Option<MergeOptions>,
     method: MergeMethod,
     driver: crate::boolean::merge::p3::DependencyMerge,
-) -> Result<(BooleanOutcome, Vec<EdgeId>)> {
+) -> Result<MergeOutcome> {
     use crate::geom::tol::{MODEL_SIZE_ESTIMATE, UNINIT_TOL, USE_DEFAULT, ZONE_TOL_3D};
 
     struct RestoreZone<'a> {
@@ -1161,7 +1164,7 @@ fn merge_boolean_with_driver_in(
     options: Option<MergeOptions>,
     method: MergeMethod,
     mut driver: crate::boolean::merge::p3::DependencyMerge,
-) -> Result<(BooleanOutcome, Vec<EdgeId>)> {
+) -> Result<MergeOutcome> {
     // SmMerge sMerge(*pContext, pBrep1, pBrep2) (or 0, 0, &sOptions): tolerance and
     // angle 0, both computed by the constructor.
     use crate::boolean::merge::p3::BooleanDriver;
@@ -1257,7 +1260,10 @@ fn merge_boolean_with_driver_in(
             ));
         }
     }
-    Ok((BooleanOutcome { result, other }, edges))
+    let empty_crossing = driver
+        .engine()
+        .and_then(|engine| engine.state.empty_crossing);
+    Ok((BooleanOutcome { result, other }, edges, empty_crossing))
 }
 
 /// On a Boolean refusal path, runs a bounded probe for non-adjacent crossing faces on the
@@ -1524,6 +1530,31 @@ pub fn boolean(
     merge_boolean(k, brep1, brep2, operation, None)
 }
 
+/// Runs a Boolean for a caller that can refute an empty result from the original operands.
+/// A found crossing is evidence for that refusal and never turns an empty result into an error.
+///
+/// # Errors
+/// The same as [`boolean`].
+pub fn boolean_with_empty_crossing_diagnostic(
+    k: &mut Kernel,
+    brep1: Brep,
+    brep2: Brep,
+    operation: BooleanOperation,
+) -> Result<(Brep, Option<BooleanFailure>)> {
+    validate_boolean_operands(operation)?;
+    merge_boolean_with_driver(
+        k,
+        brep1,
+        brep2,
+        operation,
+        None,
+        MergeMethod::ByOperands,
+        crate::boolean::merge::p3::DependencyMerge::carrying_attributes()
+            .with_empty_crossing_diagnostic(),
+    )
+    .map(|(outcome, _, crossing)| (outcome.result, crossing))
+}
+
 /// Unites two B-reps (`SmApiBooleanUnion`); `brep2` is consumed.
 ///
 /// # Errors
@@ -1553,7 +1584,7 @@ pub fn boolean_union_constrained(k: &mut Kernel, brep1: Brep, brep2: Brep) -> Re
         crate::boolean::merge::p3::DependencyMerge::carrying_attributes()
             .with_constrain_mated_regions(true),
     )
-    .map(|(o, _)| o.result)
+    .map(|(o, _, _)| o.result)
 }
 
 /// Combines non-empty mutually disjoint closed manifold solids sharing the same B-rep tolerance

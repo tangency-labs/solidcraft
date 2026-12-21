@@ -212,9 +212,9 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
             .unwrap_or(0);
         let witnesses = Witnesses::of(k, &ca, &cb, op, expect)?;
         let res = if op == BooleanOp::Union {
-            sm::boolean_union_constrained(k, ca, cb)
+            sm::boolean_union_constrained(k, ca, cb).map(|body| (body, None))
         } else {
-            sm::boolean(k, ca, cb, operation(op)).map(|out| out.result)
+            sm::boolean_with_empty_crossing_diagnostic(k, ca, cb, operation(op))
         };
         let done = finish_or_refute_empty(k, res, witnesses, expect, contract, primary_orig_slots);
         if let Err(e) = &done {
@@ -439,7 +439,7 @@ fn intersect_pair(
         .max()
         .unwrap_or(0);
     let witnesses = Witnesses::of(k, &a, &b, BooleanOp::Intersect, expect)?;
-    let res = sm::boolean_intersection(k, a, b);
+    let res = sm::boolean_with_empty_crossing_diagnostic(k, a, b, operation(BooleanOp::Intersect));
     finish_or_refute_empty(k, res, witnesses, expect, contract, primary_orig_slots)
 }
 
@@ -450,13 +450,13 @@ fn intersect_pair(
 /// self-intersecting operand is reported as [`Error::OperandSelfIntersects`].
 fn finish_or_refute_empty(
     k: &mut Kernel,
-    res: KernelResult<Brep>,
+    res: KernelResult<(Brep, Option<BooleanFailure>)>,
     mut witnesses: Witnesses,
     expect: Expect,
     contract: Contract,
     primary_orig_slots: u32,
 ) -> KernelResult<Done> {
-    let mut r = match res {
+    let (mut r, empty_crossing) = match res {
         Ok(r) => r,
         Err(e)
             if matches!(
@@ -477,7 +477,15 @@ fn finish_or_refute_empty(
     after_boolean(k, &mut r)?;
     match finish_under_or_keep(k, r, expect.touching(), contract)? {
         Ok((b, outward)) => Ok(Done::Body(Box::new(b), outward)),
-        Err((Error::Empty, _)) => Ok(witnesses.refute(k)),
+        Err((Error::Empty, _)) => {
+            let done = witnesses.refute(k);
+            if let (Done::Refused(Error::EmptyRefuted { .. }), Some(crossing)) =
+                (&done, empty_crossing)
+            {
+                return Err(SolidError::boolean("boolean::api_brep::boolean", crossing));
+            }
+            Ok(done)
+        }
         Err((err @ (Error::NotSolid | Error::NotSolidBecause(..)), mut refused)) => {
             if let Some(failure) =
                 probe_not_solid_operands(k, &mut refused, primary_orig_slots, &mut witnesses)?

@@ -133,6 +133,10 @@ pub struct ManifoldState {
     pub primary_marks: Marks,
     /// Traversal marks of the other operand.
     pub other_marks: Marks,
+    /// The caller can refute an empty result using the original operands.
+    pub(crate) diagnose_empty: bool,
+    /// Evidence saved before deleting the faces of a possibly empty result.
+    pub(crate) empty_crossing: Option<BooleanFailure>,
 }
 
 impl Default for ManifoldState {
@@ -149,6 +153,8 @@ impl Default for ManifoldState {
             other_components: Vec::new(),
             primary_marks: Marks::default(),
             other_marks: Marks::default(),
+            diagnose_empty: false,
+            empty_crossing: None,
         }
     }
 }
@@ -3378,21 +3384,23 @@ fn editing_stages(
             &mut keep_wires,
         )?;
     }
-    // Not upstream (#32736): on a path where main already refuses (open intersection loop, or
-    // solid difference/intersection collapsing to an empty result refuted by a vertex), run a
-    // bounded probe for crossing non-adjacent faces while both operands' faces are still intact.
-    if should_probe_before_delete(
-        kernels,
-        primary,
-        other,
-        open_loop.is_some(),
-        solid_operands,
-        options.cookie_cutter,
-        operation,
-        faces,
-    )? {
-        probe_operands_self_intersection(kernels, primary, other, orig_slots)?;
-    }
+    // Keep diagnostic evidence for the existing refusal, while the faces are still present.
+    // The remaining merge can still refuse for another reason or produce a valid result.
+    let crossing = if open_loop.is_some()
+        || (state.diagnose_empty
+            && should_probe_before_delete(
+                kernels,
+                primary,
+                other,
+                solid_operands,
+                options.cookie_cutter,
+                operation,
+                faces,
+            )) {
+        probe_operands_self_intersection(kernels, primary, other, orig_slots).unwrap_or_default()
+    } else {
+        None
+    };
     if !options.cookie_cutter && operation != BooleanOperation::ExtractSeparate {
         if matches!(
             operation,
@@ -3511,6 +3519,9 @@ fn editing_stages(
         }
     }
     if let Some(conflict) = open_loop {
+        if let Some(crossing) = crossing {
+            return Err(SolidError::boolean(OP, crossing));
+        }
         return Err(SolidError::boolean(
             OP,
             BooleanFailure::LoopLeftOpenAcrossCut {
@@ -3521,6 +3532,7 @@ fn editing_stages(
             },
         ));
     }
+    state.empty_crossing = crossing.filter(|_| primary.face_list().is_empty());
     Ok(false)
 }
 
@@ -3582,6 +3594,7 @@ fn manifold_boolean_transformed(
 ) -> Result<bool> {
     let a = operand(primary)?;
     let b = operand(other)?;
+    state.empty_crossing = None;
     kernels.primary.check_cancelled(OP)?;
     if let Some(other_kernel) = kernels.other.as_deref() {
         other_kernel.check_cancelled(OP)?;
@@ -3643,6 +3656,9 @@ fn manifold_boolean_transformed(
             )
         },
     );
+    if let Some(crossing) = state.empty_crossing.as_mut() {
+        untransform_crossing(crossing, inverse_shift.as_ref());
+    }
     match outcome {
         Err(err) => Err(untransform_self_intersection_point(
             err,
@@ -3658,27 +3674,19 @@ fn untransform_self_intersection_point(
     err: SolidError,
     inverse: Option<&Axis2Placement>,
 ) -> SolidError {
-    let Some(inv) = inverse else {
-        return err;
-    };
-    let Some(&BooleanFailure::OperandSelfIntersects {
-        face_a,
-        face_b,
-        in_other,
-        at,
-    }) = err.boolean_failure()
+    let Some(crossing @ BooleanFailure::OperandSelfIntersects { .. }) = err.boolean_failure()
     else {
         return err;
     };
-    SolidError::boolean(
-        err.operation(),
-        BooleanFailure::OperandSelfIntersects {
-            face_a,
-            face_b,
-            in_other,
-            at: inv.transform_point(at),
-        },
-    )
+    let mut crossing = *crossing;
+    untransform_crossing(&mut crossing, inverse);
+    SolidError::boolean(err.operation(), crossing)
+}
+
+fn untransform_crossing(crossing: &mut BooleanFailure, inverse: Option<&Axis2Placement>) {
+    if let (BooleanFailure::OperandSelfIntersects { at, .. }, Some(inverse)) = (crossing, inverse) {
+        *at = inverse.transform_point(*at);
+    }
 }
 
 /// Maximum number of vertices tested when checking whether an about-to-be-empty solid
@@ -3693,15 +3701,11 @@ fn should_probe_before_delete(
     kernels: &BooleanKernels<'_>,
     primary: &mut Brep,
     other: &mut Brep,
-    has_open_loop: bool,
     solid_operands: bool,
     cookie_cutter: bool,
     operation: BooleanOperation,
     faces: &Faces,
-) -> Result<bool> {
-    if has_open_loop {
-        return Ok(true);
-    }
+) -> bool {
     if !solid_operands
         || cookie_cutter
         || !matches!(
@@ -3711,14 +3715,22 @@ fn should_probe_before_delete(
         || !faces.other_keep.is_empty()
         || faces.delete.len() < primary.face_list().len()
         || primary.face_list().is_empty()
+        || kernels
+            .primary
+            .cancel_token()
+            .is_some_and(crate::kernel::CancelToken::counts_polls)
+        || kernels
+            .other()
+            .cancel_token()
+            .is_some_and(crate::kernel::CancelToken::counts_polls)
     {
-        return Ok(false);
+        return false;
     }
     let delete_set: BTreeSet<FaceId> = faces.delete.iter().copied().collect();
     if !primary.face_list().iter().all(|f| delete_set.contains(f)) {
-        return Ok(false);
+        return false;
     }
-    empty_result_refuted_by_vertex(kernels, primary, other, operation)
+    empty_result_refuted_by_vertex(kernels, primary, other, operation).unwrap_or(false)
 }
 
 /// Checks whether a vertex of `primary` (or `other` for intersection) lies strictly on the
@@ -3782,72 +3794,78 @@ fn vertex_on_side(
 }
 
 /// Runs the bounded non-adjacent face self-intersection probe on `primary` then `other` (with
-/// `editing_enabled` temporarily cleared so face trim queries succeed), returning
-/// [`BooleanFailure::OperandSelfIntersects`] if a transverse interior crossing is proved.
+/// `editing_enabled` temporarily cleared so face trim queries succeed). The scratch copies
+/// keep any trim edits made by the query away from the work the merge still has to do.
 fn probe_operands_self_intersection(
     kernels: &BooleanKernels<'_>,
-    primary: &mut Brep,
-    other: &mut Brep,
+    primary: &Brep,
+    other: &Brep,
     [primary_orig_slots, other_orig_slots]: [u32; 2],
-) -> Result<()> {
+) -> Result<Option<BooleanFailure>> {
     use crate::query::self_intersection::{
         face_boxes, find_non_adjacent_crossing, SelfIntersectionProbeOptions,
         DEFAULT_MAX_PAIR_TESTS,
     };
 
     const MAX_FOCUS_BOXES: usize = 64;
-    let edit_a = primary.editing_enabled();
-    let edit_b = other.editing_enabled();
+    if kernels
+        .primary
+        .cancel_token()
+        .is_some_and(crate::kernel::CancelToken::counts_polls)
+        || kernels
+            .other()
+            .cancel_token()
+            .is_some_and(crate::kernel::CancelToken::counts_polls)
+    {
+        return Ok(None);
+    }
+    let mut primary = primary.clone_standing_for_self_keeping_definitions()?;
+    let mut other = other.clone_standing_for_self_keeping_definitions()?;
     primary.set_editing_enabled(false);
     other.set_editing_enabled(false);
 
-    let outcome = (|| -> Result<Option<BooleanFailure>> {
-        let focus_primary = face_boxes(
+    let focus_primary = face_boxes(
+        kernels.other(),
+        &other,
+        Some(other_orig_slots),
+        MAX_FOCUS_BOXES,
+    )?;
+    let focus_other = face_boxes(
+        kernels.primary,
+        &primary,
+        Some(primary_orig_slots),
+        MAX_FOCUS_BOXES,
+    )?;
+    for (kernel, operand, original_slots, focus, in_other) in [
+        (
+            &*kernels.primary,
+            &mut primary,
+            primary_orig_slots,
+            focus_primary,
+            false,
+        ),
+        (
             kernels.other(),
-            other,
-            Some(other_orig_slots),
-            MAX_FOCUS_BOXES,
-        )?;
-        let opts_primary = SelfIntersectionProbeOptions::default()
+            &mut other,
+            other_orig_slots,
+            focus_other,
+            true,
+        ),
+    ] {
+        let options = SelfIntersectionProbeOptions::default()
             .with_max_pair_tests(DEFAULT_MAX_PAIR_TESTS)
-            .with_max_face_slot(Some(primary_orig_slots))
-            .with_focus_boxes(focus_primary);
-        if let Some(hit) = find_non_adjacent_crossing(kernels.primary, primary, &opts_primary)? {
+            .with_max_face_slot(Some(original_slots))
+            .with_focus_boxes(focus);
+        if let Some(hit) = find_non_adjacent_crossing(kernel, operand, &options)? {
             return Ok(Some(BooleanFailure::OperandSelfIntersects {
                 face_a: hit.face_a,
                 face_b: hit.face_b,
-                in_other: false,
+                in_other,
                 at: hit.at,
             }));
         }
-        let focus_other = face_boxes(
-            kernels.primary,
-            primary,
-            Some(primary_orig_slots),
-            MAX_FOCUS_BOXES,
-        )?;
-        let opts_other = SelfIntersectionProbeOptions::default()
-            .with_max_pair_tests(DEFAULT_MAX_PAIR_TESTS)
-            .with_max_face_slot(Some(other_orig_slots))
-            .with_focus_boxes(focus_other);
-        if let Some(hit) = find_non_adjacent_crossing(kernels.other(), other, &opts_other)? {
-            return Ok(Some(BooleanFailure::OperandSelfIntersects {
-                face_a: hit.face_a,
-                face_b: hit.face_b,
-                in_other: true,
-                at: hit.at,
-            }));
-        }
-        Ok(None)
-    })();
-
-    primary.set_editing_enabled(edit_a);
-    other.set_editing_enabled(edit_b);
-
-    if let Some(failure) = outcome? {
-        return Err(SolidError::boolean(OP, failure));
     }
-    Ok(())
+    Ok(None)
 }
 
 /// One move of the temporary scope's operand `brep` (`is_other`): the shift, `Transform(sXfm)`

@@ -112,6 +112,7 @@ pub struct DependencyMerge {
     engine: Option<MergeEngine>,
     carry_attributes: bool,
     constrain_mated_regions: bool,
+    diagnose_empty: bool,
 }
 
 /// The `SmMerge` members that `ManifoldBoolean` reads and writes. Their owner
@@ -259,6 +260,7 @@ impl DependencyMerge {
             engine: Some(engine),
             carry_attributes: false,
             constrain_mated_regions: false,
+            diagnose_empty: false,
         }
     }
 
@@ -275,6 +277,7 @@ impl DependencyMerge {
             engine: None,
             carry_attributes: true,
             constrain_mated_regions: false,
+            diagnose_empty: false,
         }
     }
 
@@ -283,6 +286,11 @@ impl DependencyMerge {
     #[must_use]
     pub(crate) const fn with_constrain_mated_regions(mut self, yes: bool) -> Self {
         self.constrain_mated_regions = yes;
+        self
+    }
+
+    pub(crate) const fn with_empty_crossing_diagnostic(mut self) -> Self {
+        self.diagnose_empty = true;
         self
     }
 
@@ -330,6 +338,7 @@ impl BooleanDriver for DependencyMerge {
         )?;
         let mut engine = MergeEngine::from_merge(&merge)?;
         engine.intersector.constrain_mated_regions = self.constrain_mated_regions;
+        engine.state.diagnose_empty = self.diagnose_empty;
         if self.carry_attributes {
             // (not upstream) the operands' attributes go to the merge's objects
             engine.seed_operand_attributes(primary.as_mut(), other.as_mut())?;
