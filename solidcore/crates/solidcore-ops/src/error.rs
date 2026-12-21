@@ -438,6 +438,14 @@ pub enum Error {
         /// A pair of points, one on each boundary, is this far apart.
         upper: f64,
     },
+    /// A round would lose a hole or a boss standing inside its band (`blend::band_features`):
+    /// the kernel does not keep it yet, so the round is refused rather than drop it.
+    BandFeatureLost {
+        /// A hole or a boss.
+        kind: crate::blend::BandFeatureKind,
+        /// The middle of its rim on the face the round rolls on.
+        at: [f64; 3],
+    },
     /// The application cancelled the call.
     Cancelled,
     /// The call spent the fuel it was given ([`crate::fuel`]): a deterministic budget of
@@ -753,6 +761,7 @@ impl Error {
             Error::Exception => "Exception",
             Error::Invariant { .. } => "Invariant",
             Error::ContactUndecided { .. } => "ContactUndecided",
+            Error::BandFeatureLost { .. } => "BandFeatureLost",
             Error::Cancelled => "Cancelled",
             Error::OutOfFuel { .. } => "OutOfFuel",
             Error::DefinitionNotCertified { .. } => "DefinitionNotCertified",
@@ -987,6 +996,7 @@ impl Error {
             | Error::RailPastTolerance { .. }
             | Error::Exception
             | Error::ContactUndecided { .. }
+            | Error::BandFeatureLost { .. }
             | Error::Cancelled
             | Error::DefinitionNotCertified { .. }
             | Error::Reentered
@@ -2019,6 +2029,16 @@ impl std::fmt::Display for Error {
                 f,
                 "contact with body {other} is undecided: the boundary distance is in [{lower}, {upper}]"
             ),
+            Error::BandFeatureLost { kind, at: [x, y, z] } => {
+                let what = match kind {
+                    crate::blend::BandFeatureKind::Hole => "hole",
+                    crate::blend::BandFeatureKind::Boss => "boss",
+                };
+                write!(
+                    f,
+                    "the round would remove the {what} inside its band at ({x}, {y}, {z}), which it cannot keep yet: round it smaller, or make the {what} after the round"
+                )
+            }
             Error::Cancelled => write!(f, "cancelled"),
             Error::OutOfFuel { op, spent, limit } => write!(
                 f,
