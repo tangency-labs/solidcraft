@@ -3948,8 +3948,8 @@ fn loop_distance_is_the_gap_between_loops_and_zero_where_they_touch() {
 
 #[test]
 fn round_planar_offsets_match_parallel_body_area_and_erosion() {
-    all_fixes();
     use solidcore_ops::prism::offset_planar_regions;
+    all_fixes();
     let source = rectangle(v(0.0, 0.0), v(1.0, 2.0));
     let grown = offset_planar_regions(std::slice::from_ref(&source), 0.1).unwrap();
     // Steiner's formula: A + perimeter*r + pi*r^2 = 2 + 6*0.1 + pi*0.01.
@@ -3972,8 +3972,8 @@ fn round_planar_offsets_match_parallel_body_area_and_erosion() {
 
 #[test]
 fn round_planar_path_buffer_keeps_arc_area_and_round_ends() {
-    all_fixes();
     use solidcore_ops::prism::buffer_planar_path;
+    all_fixes();
     let line = [Seg2::Line {
         a: v(0.0, 0.0),
         b: v(2.0, 0.0),
@@ -4004,8 +4004,8 @@ fn round_planar_path_buffer_keeps_arc_area_and_round_ends() {
 
 #[test]
 fn inward_round_offset_normalizes_overlap_and_expands_holes() {
-    all_fixes();
     use solidcore_ops::prism::offset_planar_regions;
+    all_fixes();
     let ring = Region2 {
         outer: Loop2::circle(v(0.0, 0.0), 3.0),
         holes: vec![Loop2 {
