@@ -5920,8 +5920,25 @@ fn chain_fingerprint(
     // One whose source bodies hold a torus face now keeps that face a torus (#26246), so a saved
     // one rebuilds once. A mirror of bodies without a torus keeps the key it had.
     let fp = if !rolled_back && !f.suppressed && st.is_some_and(|st| mirror_source_holds_torus(doc, f, st)) { fp ^ mirror_torus_salt() } else { fp };
+    // Exact face lookup can change a hole's start/depth or an object limit. Rebuild saved
+    // results once rather than retaining the face or depth chosen from the display mesh.
+    let exact_pick = match &f.kind {
+        FeatureKind::Hole { .. } => true,
+        FeatureKind::Extrude { extent, .. } => extent.to.is_some() || extent.from.is_some() || extent.to2.is_some(),
+        FeatureKind::Revolve { to, .. } => to.is_some(),
+        _ => false,
+    };
+    let fp = if !rolled_back && !f.suppressed && exact_pick { fp ^ exact_face_lookup_salt() } else { fp };
     // An edge flange on a sheet with a cut across a joint rebuilds once (#25042).
     if !rolled_back && !f.suppressed && st.is_some_and(|st| more::edge_flange_on_cut_sheet(f, st)) { fp ^ edge_flange_cut_salt() } else { fp }
+}
+
+/// Invalidates results whose start face or object limit was chosen from a display mesh.
+#[doc(hidden)]
+pub fn exact_face_lookup_salt() -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    "exact-face-lookup-33041".hash(&mut h);
+    h.finish()
 }
 
 /// The salt a mirror of a torus face adds to its fingerprint (a saved model's old fingerprint is
@@ -16974,40 +16991,35 @@ fn snap_on_boundary(b: &ModelBody, p: Vec3, dir: Vec3) -> Vec3 {
 }
 
 /// The faces of the model near `p`, nearest first, before their surfaces are looked at: for
-/// each, how far `p` is from it, its body, its index and the outward normal of its nearest mesh
-/// facet. Only faces within `reach` of `p`, of the bodies in `scope` (every body when it is
+/// each, how far `p` is from it, its body, its index and the outward normal at its exact closest
+/// point. Only faces within `reach` of `p`, of the bodies in `scope` (every body when it is
 /// empty). Ties keep body order, then face order.
 fn faces_near(st: &ModelState, p: Vec3, reach: f64, scope: &[String]) -> Vec<NearFace> {
     let mut out: Vec<NearFace> = Vec::new();
     for (i, b) in st.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh() && in_hole_scope(scope, b)) {
-        let m = b.mesh();
-        // No facet is nearer `p` than the mesh's box: one beyond `reach` has none to give.
-        if !m.bounds().inflated(reach).contains(p) {
+        if b.body.exact_bounds().is_ok_and(|bounds| !bounds.inflated(reach).contains(p)) {
             continue;
         }
-        // The nearest facet of each face of this body.
-        let mut near: BTreeMap<u32, (f64, Vec3)> = BTreeMap::new();
-        for (t, f) in m.triangles.iter().zip(&m.tri_face) {
-            let Some([a, bb, c]) = m.tri(t) else { continue };
-            let d = crate::appearance::closest_on_triangle(p, a, bb, c).dist(p);
-            let Some(n) = (bb - a).cross(c - a).normalized() else { continue };
-            if d <= reach && near.get(f).is_none_or(|(x, _)| d < *x) {
-                near.insert(*f, (d, n));
+        for face in 0..b.body.face_count() {
+            let Ok(Some(closest)) = kernel::point_closest(p, &b.body, kernel::Members::Faces(&[face])) else { continue };
+            if closest.distance > reach {
+                continue;
             }
+            let Ok(Some(normal)) = b.body.face_normal_at(face, closest.to) else { continue };
+            out.push((closest.distance, i, face as u32, normal));
         }
-        out.extend(near.into_iter().map(|(f, (d, n))| (d, i, f, n)));
     }
     out.sort_by(|a, b| a.0.total_cmp(&b.0));
     out
 }
 
 /// A face of [`faces_near`]: its distance from the point, its body, its index and the outward
-/// normal of its nearest mesh facet.
+/// normal at its exact closest point.
 type NearFace = (f64, usize, u32, Vec3);
 
 /// One face of [`faces_near`] as [`faces_through`] gives it: the distance, the outward normal
 /// (the surface's own normal for planes, cylinders, spheres, cones and tori, turned the way the
-/// face looks out of its body; the nearest mesh facet's otherwise), how far `p` is from the
+/// face looks out of its body; the exact closest point's normal otherwise), how far `p` is from the
 /// surface itself (planes, cylinders, spheres and tori) and whether that surface is curved.
 /// Classifying the surface is the costly part, so callers that stop at the first face that answers
 /// them ask for no more than that.
@@ -18900,15 +18912,18 @@ fn spot_has_body_ahead(st: &ModelState, p: Vec3, d: Vec3, scope: &[String]) -> b
 }
 
 /// The first face of `b` the ray from `o` along `d` meets, as `(distance, face)`, found on its
-/// exact faces. A ray the kernel will not fire (one that starts on the body) goes on the display
-/// mesh as before, which passes the face it starts on.
+/// exact faces. Hits at the origin are passed so a ray starting on the body can reach its
+/// next face without consulting the display mesh.
 fn ray_face(b: &ModelBody, o: Vec3, d: Vec3) -> Option<(f64, usize)> {
     match b.body.fire_ray(o, d) {
         Ok(hit) => hit.map(|h| (h.depth, h.face)),
-        Err(_) => {
-            let m = b.mesh();
-            m.raycast(o, d).and_then(|(t, tri)| m.tri_face.get(tri).map(|f| (t, *f as usize)))
-        }
+        Err(_) => b
+            .body
+            .face_hits_by_ray(o.into(), d.into())
+            .ok()?
+            .into_iter()
+            .find(|hit| hit.distance > b.body.ray_tolerance())
+            .map(|hit| (hit.distance, hit.face)),
     }
 }
 
@@ -21816,6 +21831,7 @@ fn form_tool(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &M
     if let Some(matching) = &definition.matching {
         resolved = std::borrow::Cow::Owned(matching.recompute(&resolved, &source, tolerance)?.0);
     }
+    crate::forms::check_result(&resolved)?;
     let (body, report) = crate::forms::convert(&resolved, tolerance)?;
     let hierarchy = resolved.hierarchy.as_ref();
     let roles = Some(
@@ -28148,6 +28164,17 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
         // Only a thread may find a numbered piece of a round side again as its whole face (#16602).
         let hit = if let FeatureKind::TransformFace { body, .. } = &f.kind {
             crate::name_lookup::locate_owned_face(input, body, n, from)
+        } else if matches!(f.kind, FeatureKind::SurfaceOffset { .. }) {
+            crate::name_lookup::locate_offset_face_on_body(doc, input, body, n, from).map(|(hit, whole_wall)| {
+                if whole_wall && let Some((stem, _)) = n.rsplit_once('#') {
+                    // The old new-body Cylinder named its wall as exactly two halves.
+                    // Only a selection containing both halves already covered the whole wall.
+                    if !(1..=2).all(|piece| f.face_names.iter().any(|saved| saved == &format!("{stem}#{piece}"))) {
+                        notes.push(format!("saved face `{n}` was a numbered piece; the offset now covers the whole side wall"));
+                    }
+                }
+                hit
+            })
         } else if matches!(f.kind, FeatureKind::Thread { .. }) {
             crate::name_lookup::locate_thread_face_on_body(input, body, n, from)
         } else if matches!(
@@ -32298,11 +32325,9 @@ fn face_at(st: &ModelState, p: Vec3, normal: Option<Vec3>) -> Option<(usize, usi
 /// past the whole body and try to trim it, even when the tool never intersects that body.
 /// Only settle a distance tie; a nearby plane must not steal a pick on another face.
 fn nearest_object_face(b: &ModelBody, p: Vec3, normal: Option<Vec3>) -> Option<(f64, usize)> {
-    let nearest = crate::appearance::nearest_face(b, p)?;
+    let distances = b.body.faces_within(p, crate::appearance::pick_tolerance(b)).ok()?;
+    let nearest = distances.iter().map(|&(f, d)| (d, f)).min_by(|a, b| a.0.total_cmp(&b.0))?;
     let Some(n) = normal else { return Some(nearest) };
-    if nearest.0 > crate::appearance::pick_tolerance(b) {
-        return Some(nearest);
-    }
     let tol = (b.body.size() * 1e-3).max(1e-3);
     let Ok(faces) = b.body.faces(tol) else { return Some(nearest) };
     let caps: std::collections::BTreeSet<usize> =
@@ -32311,16 +32336,10 @@ fn nearest_object_face(b: &ModelBody, p: Vec3, normal: Option<Vec3>) -> Option<(
         return Some(nearest);
     }
     let tie = (b.body.size() * 1e-9).max(1e-7);
-    let mesh = b.mesh();
-    mesh.triangles
-        .iter()
-        .zip(&mesh.tri_face)
-        .filter(|(_, fi)| caps.contains(&(**fi as usize)))
-        .filter_map(|(tri, fi)| {
-            let [a, b, c] = mesh.tri(tri)?;
-            let d = crate::appearance::closest_on_triangle(p, a, b, c).dist(p);
-            (d <= nearest.0 + tie).then_some((d, *fi as usize))
-        })
+    distances
+        .into_iter()
+        .filter(|(fi, d)| caps.contains(fi) && *d <= nearest.0 + tie)
+        .map(|(fi, d)| (d, fi))
         .min_by(|a, b| a.0.total_cmp(&b.0))
         .or(Some(nearest))
 }

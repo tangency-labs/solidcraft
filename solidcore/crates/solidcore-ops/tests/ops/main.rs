@@ -33,6 +33,8 @@ mod blend_overflow_first;
 mod blend_room;
 #[path = "../blend_seam_band.rs"]
 mod blend_seam_band;
+#[path = "../blend_sphere_seam_corner.rs"]
+mod blend_sphere_seam_corner;
 #[path = "../blend_surface.rs"]
 mod blend_surface;
 #[path = "../centerline.rs"]
@@ -161,6 +163,8 @@ mod round_on_noisy_cylinders;
 mod round_runs_out_past_its_side_edge;
 #[path = "../sheet_reverse.rs"]
 mod sheet_reverse;
+#[path = "../shell_narrow_faces.rs"]
+mod shell_narrow_faces;
 #[path = "../shell_rib_at_width.rs"]
 mod shell_rib_at_width;
 #[path = "../step_assembly_real.rs"]
