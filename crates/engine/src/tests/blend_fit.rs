@@ -1224,16 +1224,16 @@ fn a_box_end_past_its_full_round_reduces_to_the_full_round() {
 }
 
 /// `ski-holder-slot-rounds-refused-0.69.0.sc`, saved by SolidCraft 0.69.0 (`solidcraft-cli run
-/// --save --allow-errors`): the slotted plate of tangency-labs/solidcore#3750 with a fillet of
-/// 0.1 mm along every edge of `F4:side:l14`. The release refused it at the slot mouth where a
-/// convex and a concave round meet as their common face narrows to zero width. The file keeps
-/// the plate as it was before the rounds, at 279974.2430 mm³.
+/// --save --allow-errors`): the slotted plate of tangency-labs/solidcore#3750 as a STEP import
+/// from the same release, with a fillet of 0.1 mm along every edge of the top face. The release
+/// refused it where a convex and a concave round meet as their common face narrows to zero width.
+/// The file keeps the plate as it was before the rounds, at 279974.2430 mm³.
 ///
 /// Opening shows the plate as saved with the refusal. The rebuild now builds the rounds and
 /// reports the difference while keeping the saved plate. Undo shows the rebuilt plate at
 /// 279971.766 mm³. That change is consistent with the rounds: (1 - π/4) r² ≈ 0.0021 mm³ per mm
-/// removed at a square convex edge and added at a concave one. Rolling to `Fillet6` shows the
-/// same plate 0.69.0 saved.
+/// removed at a square convex edge and added at a concave one. Rolling back to the Import shows
+/// the same plate 0.69.0 saved.
 #[test]
 fn slot_mouth_rounds_0_69_0_refused_build_when_opened_and_keep_the_saved_plate() {
     let saved = 279974.2429869067;
@@ -1254,7 +1254,7 @@ fn slot_mouth_rounds_0_69_0_refused_build_when_opened_and_keep_the_saved_plate()
     assert_eq!(feature_error(&s, "Slot rounds"), None);
     let rounded = volume(&mut s);
     assert!((rounded - 279971.766).abs() < 5e-3, "the rebuild's rounds: {rounded} against 279971.766 ({saved} saved)");
-    run(&mut s, "timeline.roll_to", json!({"feature": "Fillet6"}));
+    run(&mut s, "timeline.roll_to", json!({"position": 1}));
     assert!(rel(volume(&mut s), saved) < 1e-9, "the plate before the rounds is as saved: {}", volume(&mut s));
 }
 
