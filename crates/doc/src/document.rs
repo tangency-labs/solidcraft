@@ -2134,6 +2134,11 @@ pub enum FeatureKind {
         /// change of curvature.
         #[serde(default = "loft_plain_continuity", skip_serializing_if = "loft_continuity_is_plain")]
         continuity: [Continuity; 2],
+        /// The loft closes back onto its first section (#34056): periodic across the sections,
+        /// smooth (curvature-continuous) through every one and the first again, with no ends, so
+        /// a solid loft is a ring (`format/pending/loft-closed.rs`). Lofts saved before it are open.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        closed: bool,
     },
     /// Sweep profiles along a chain of sketch curves, or along a chain of a body's edges.
     Sweep {
@@ -4063,6 +4068,11 @@ pub enum FeatureKind {
         /// lofted exactly whatever it says (#32025).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sampled_sections: bool,
+        /// The loft closes back onto its first section (#34056): periodic across the sections,
+        /// smooth (curvature-continuous) through every one and the first again, with no ends, so
+        /// a solid loft is a ring (`format/pending/loft-closed.rs`). Lofts saved before it are open.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        closed: bool,
     },
     /// The faces at `faces` copied out at a signed `distance` along their normals as a new
     /// surface body (0 copies them); `chain` takes each pick's whole smooth chain of faces;

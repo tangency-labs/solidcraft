@@ -231,7 +231,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
         "features: [id|name], position: insertion slot in the current history | after: id|name | before: id|name (exactly one; a feature not in `features`, found in the timeline as it is when the command runs); selected features keep their relative order; active?: bool (as timeline.reorder's); refused when a feature that worked would fail, unless allow_errors?: bool (default false): then made, and broken: [{feature, error}] lists the features it broke",
     ),
-    CommandSpec::new("timeline.redefine", "Edit Feature", crate::checked!("timeline.redefine", redefine))
+    CommandSpec::new("timeline.redefine", "Edit Feature", crate::checked!("timeline.redefine", redefine_or_restore))
         .icon("edit")
         .contract(&REDEFINE_CONTRACT)
         .output(output_schema_for::<TimelineRedefined>)
@@ -4831,15 +4831,12 @@ fn given_group_name(p: &serde_json::Map<String, Value>, line: &str) -> Option<St
 /// A feature that makes one body and is redefined with a new `body_name` renames that body as
 /// `body.rename` does first, so what names it (a sketch on its face, a later cut's target)
 /// follows it (#31602). A rename `body.rename` refuses is left to the redefinition as before.
-fn rename_the_one_body_first(s: &mut Session, cmd: &str, id: u64, params: &Value) {
-    let Some(name) = params.get("body_name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()) else {
-        return;
-    };
-    let Some(f) = s.doc.feature(id) else {
-        return;
-    };
+/// Gives the document as it was before a rename it made, for a refused redefinition to restore.
+fn rename_the_one_body_first(s: &mut Session, cmd: &str, id: u64, params: &Value) -> Option<Arc<Document>> {
+    let name = params.get("body_name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty())?;
+    let f = s.doc.feature(id)?;
     if f.keep_removed || matches!(f.kind, FeatureKind::Pattern { .. } | FeatureKind::FrameMember { .. }) {
-        return;
+        return None;
     }
     let made: Vec<String> = s
         .model
@@ -4854,11 +4851,31 @@ fn rename_the_one_body_first(s: &mut Session, cmd: &str, id: u64, params: &Value
         let before = s.doc.clone();
         if super::browser::rename_one(s, cmd, body, name, false).is_err() {
             s.doc = before;
+            return None;
         }
+        return Some(before);
     }
+    None
 }
 
-fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
+fn redefine_or_restore(s: &mut Session, p: &Value) -> Result<Value> {
+    // A redefinition refused before it is taken leaves the design as it was, its body's name
+    // included.
+    let mut before_rename = None;
+    let result = redefine(s, p, &mut before_rename);
+    if result.is_err()
+        && let Some(before) = before_rename
+    {
+        // (the model follows the name back, as an undone rename)
+        let renamed = std::mem::replace(&mut s.doc, before);
+        s.refresh_from(&renamed, false);
+    }
+    result
+}
+
+/// [`redefine_or_restore`]'s work, with the document as it was before the body's rename in
+/// `before_rename` until the redefinition is taken.
+fn redefine(s: &mut Session, p: &Value, before_rename: &mut Option<Arc<Document>>) -> Result<Value> {
     let cmd = "timeline.redefine";
     let id = feature_id(s, p.get("feature"), cmd)?;
     let cid = str_(p, "command").ok_or_else(|| bad(cmd, "`command` must name the feature's command"))?;
@@ -4916,7 +4933,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, format!("`{cid}` does not make a feature")));
     }
     let mut params = p.get("params").cloned().unwrap_or_else(|| json!({}));
-    rename_the_one_body_first(s, cmd, id, &params);
+    *before_rename = rename_the_one_body_first(s, cmd, id, &params);
     let idx = s.doc.feature_index(id).ok_or_else(|| bad(cmd, "feature"))?;
     let old = s.doc.feature(id).cloned().ok_or_else(|| bad(cmd, "feature"))?;
     // What the edit does to the component an extrude belongs to (New Component).
@@ -5099,6 +5116,15 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         && let Some(parameters) = params.as_object_mut()
     {
         parameters.entry("faced").or_insert_with(|| json!(faced));
+    }
+    // A redefine that does not say `closed` keeps a closed loft closed (#34056).
+    let stored_closed = match &old.kind {
+        FeatureKind::Loft { closed, .. } if cid == "solid.loft" => *closed,
+        FeatureKind::SurfaceLoft { closed, .. } if cid == "surface.loft" => *closed,
+        _ => false,
+    };
+    if stored_closed && let Some(parameters) = params.as_object_mut() {
+        parameters.entry("closed").or_insert_with(|| json!(true));
     }
     // A redefine that names no end continuity keeps the stored one (#20545): it does not depend on
     // the sections, so it carries over whatever they become.
@@ -6052,6 +6078,8 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     s.pending_move_records = trial.pending_move_records;
     s.pending_joint_bases = trial.pending_joint_bases;
     s.last_capture_state = trial.last_capture_state;
+    // (taken: the rename is part of it now)
+    *before_rename = None;
     s.doc = trial.doc;
     // The component left behind may have been the active one, and gone with the edit.
     if let super::extrude_component::Change::Leave { from, to } = &ownership

@@ -6534,3 +6534,238 @@ fn loft_piece_parts_of_different_degrees_join_into_one_curve() {
     breaks.dedup();
     assert_eq!(breaks.len(), 4, "{knots:?}");
 }
+
+/// The four sections of a ring of `n` circles of radius `r` round the Z axis at radius `big_r`:
+/// circle `k` at angle `2πk/n`, square to the ring (its axis along the ring's tangent there),
+/// started at its outer point, so each is the first turned about Z (tangency-labs/solidcraft#34056).
+fn ring_sections(n: usize, big_r: f64, r: f64) -> Vec<Vec<Curve>> {
+    (0..n)
+        .map(|k| {
+            let a = TAU * k as f64 / n as f64;
+            let (c, s) = (det::cos(a), det::sin(a));
+            vec![circle(
+                [big_r * c, big_r * s, 0.0],
+                [-s, c, 0.0],
+                [c, s, 0.0],
+                r,
+            )]
+        })
+        .collect()
+}
+
+/// The unit-scale closed curve `(a(u), b(u))` a closed loft through [`ring_sections`] turns each
+/// section's points along: the periodic cubic spline on `n` uniform knots through the points
+/// `(cos 2πk/n, sin 2πk/n)` at them. Every section is the first turned about Z and the closing
+/// step is as long as the others, so the chord-length parameters are uniform; a column of a
+/// section's control point `(ρ c, ρ s, ζ, w)` (homogeneous) interpolated periodically is
+/// `(ρ a(u), ρ b(u), ζ, w)`, since the interpolation is linear and a constant stays itself. On
+/// uniform knots the periodic interpolant of a Fourier mode is that mode scaled: control points
+/// `λ (cos 2πk/n, sin 2πk/n)` with `λ = 6 / (4 + 2 cos 2π/n)` (at a knot the cubic B-splines weigh
+/// `(1, 4, 1) / 6`; de Boor, A Practical Guide to Splines, ch. IV). Returns the point and its
+/// derivative in `u ∈ [0, n)` (one unit a span).
+fn ring_spline(n: usize, u: f64) -> ([f64; 2], [f64; 2]) {
+    let lambda = 6.0 / (4.0 + 2.0 * det::cos(TAU / n as f64));
+    let span = (u.floor() as usize).min(n - 1);
+    let t = u - span as f64;
+    // the uniform cubic B-spline's pieces on a span and their derivatives
+    let b = [
+        (1.0 - t).powi(3) / 6.0,
+        (3.0 * t.powi(3) - 6.0 * t * t + 4.0) / 6.0,
+        (-3.0 * t.powi(3) + 3.0 * t * t + 3.0 * t + 1.0) / 6.0,
+        t.powi(3) / 6.0,
+    ];
+    let db = [
+        -(1.0 - t).powi(2) / 2.0,
+        (9.0 * t * t - 12.0 * t) / 6.0,
+        (-9.0 * t * t + 6.0 * t + 3.0) / 6.0,
+        t * t / 2.0,
+    ];
+    let (mut p, mut d) = ([0.0; 2], [0.0; 2]);
+    for m in 0..4 {
+        let k = (span + n + m - 1) % n;
+        let a = TAU * k as f64 / n as f64;
+        let c = [lambda * det::cos(a), lambda * det::sin(a)];
+        for i in 0..2 {
+            p[i] += b[m] * c[i];
+            d[i] += db[m] * c[i];
+        }
+    }
+    (p, d)
+}
+
+/// The area and volume of the closed loft through [`ring_sections`]`(n, R, r)`, from
+/// [`ring_spline`]: the skin is `S(u, φ) = (ρ(φ) a(u), ρ(φ) b(u), z(φ))` with `ρ = R + r cos φ`,
+/// `z = r sin φ` (the section circle, whatever its parameterisation). Its volume by the
+/// divergence theorem with the field `(0, 0, z)` is `|∫ z ρ ρ' dφ| · |∮ (a b' − a' b) du| =
+/// π R r² · 2 A`, `A` the area the curve `(a, b)` encloses (the exact torus, `A = π`, gives
+/// `2π² R r²`); `A` is a polynomial of degree 5 on each span, so three Gauss points a span
+/// integrate it exactly. The area is `∫∫ ρ √(z'² (a'² + b'²) + ρ'² (a' b − a b')²) dφ du`, by
+/// Gauss–Legendre on 16 pieces of every span and on 64 pieces of the circle (smooth integrands:
+/// below 1e-9 relative, far under the tests' tolerance).
+fn ring_area_volume(n: usize, big_r: f64, r: f64) -> (f64, f64) {
+    let gauss = |f: &mut dyn FnMut(f64, f64), lo: f64, hi: f64| {
+        let g = [
+            (-0.774_596_669_241_483_4, 5.0 / 9.0),
+            (0.0, 8.0 / 9.0),
+            (0.774_596_669_241_483_4, 5.0 / 9.0),
+        ];
+        for (x, w) in g {
+            f(lo + (hi - lo) * (x + 1.0) / 2.0, w * (hi - lo) / 2.0);
+        }
+    };
+    let mut enclosed = 0.0;
+    for span in 0..n {
+        gauss(
+            &mut |u, w| {
+                let (p, d) = ring_spline(n, u);
+                enclosed += w * (p[0] * d[1] - d[0] * p[1]) / 2.0;
+            },
+            span as f64,
+            span as f64 + 1.0,
+        );
+    }
+    let volume = PI * big_r * r * r * 2.0 * enclosed;
+    let pieces: usize = 64;
+    let mut area = 0.0;
+    // (the square root is not a polynomial in u: 16 pieces a span)
+    for piece_u in 0..n * 16 {
+        gauss(
+            &mut |u, wu| {
+                let (p, d) = ring_spline(n, u);
+                for piece in 0..pieces {
+                    let lo = TAU * piece as f64 / pieces as f64;
+                    gauss(
+                        &mut |phi, wp| {
+                            let (rho, drho, dz) = (
+                                big_r + r * det::cos(phi),
+                                -r * det::sin(phi),
+                                r * det::cos(phi),
+                            );
+                            let turn = d[0] * p[1] - p[0] * d[1];
+                            area += wu
+                                * wp
+                                * rho
+                                * (dz * dz * (d[0] * d[0] + d[1] * d[1])
+                                    + drho * drho * turn * turn)
+                                    .sqrt();
+                        },
+                        lo,
+                        lo + TAU / pieces as f64,
+                    );
+                }
+            },
+            piece_u as f64 / 16.0,
+            (piece_u + 1) as f64 / 16.0,
+        );
+    }
+    (area, volume)
+}
+
+/// #34056: a closed loft through four R5 circles round a ring of radius 50 is a ring solid with
+/// no free edge and one face, smooth through every section and through its seam at the first, whose volume and area are those of the periodic cubic interpolation of the
+/// circles' points ([`ring_area_volume`]); with more sections it converges on the torus
+/// (`2π² R r²` = 24674.011 mm³, `4π² R r` = 9869.604 mm²). The closed sheet has the same faces
+/// and no free edge either.
+#[test]
+fn closed_loft_through_a_ring_of_circles_is_the_periodic_skin() {
+    let (big_r, r) = (50.0, 5.0);
+    let torus = (4.0 * PI * PI * big_r * r, 2.0 * PI * PI * big_r * r * r);
+    let mut errors = Vec::new();
+    for n in [4, 8, 16] {
+        let sections = ring_sections(n, big_r, r);
+        let ring = loft_with_ends(&sections, true, [LoftEnd::Closed; 2])
+            .unwrap_or_else(|e| panic!("{n}: {e:?}"));
+        let (area, volume) = ring_area_volume(n, big_r, r);
+        let (v, a) = (ring.volume(1e-10).unwrap(), ring.area(1e-10).unwrap());
+        assert!(
+            rel(v, volume) < 1e-6 && rel(a, area) < 1e-6,
+            "{n}: volume {v} ({volume}), area {a} ({area})"
+        );
+        assert!(
+            solidcore_ops::stitch::open_edges(&ring).unwrap().is_empty(),
+            "{n}: a free edge"
+        );
+        // one face, closed both ways: the sections are interior knots of the cubic across them
+        // and the seam closes with value, slope and curvature (periodic interpolation), so no edge
+        // is left between faces; the area and volume above are the C2 periodic spline's
+        assert_eq!(ring.counts().unwrap()[0], 1, "{n}: one face");
+        let (sheet, _) = loft_sheet_with_ends(&sections, [LoftEnd::Closed; 2])
+            .unwrap_or_else(|e| panic!("{n}: {e:?}"));
+        assert!(
+            solidcore_ops::stitch::open_edges(&sheet)
+                .unwrap()
+                .is_empty(),
+            "{n}: the sheet has a free edge"
+        );
+        assert!(
+            rel(sheet.area(1e-10).unwrap(), area) < 1e-6,
+            "{n}: sheet area"
+        );
+        errors.push((rel(v, torus.1), rel(a, torus.0)));
+    }
+    // fourth order in the spacing: each halving cuts the error at least eightfold
+    for w in errors.windows(2) {
+        assert!(w[1].0 * 8.0 < w[0].0 && w[1].1 * 8.0 < w[0].1, "{errors:?}");
+    }
+    assert!(errors[2].0 < 1e-4 && errors[2].1 < 1e-4, "{errors:?}");
+}
+
+/// #34056: what a closed loft refuses, each by name: two sections (they close only onto
+/// themselves), and a last section that faces back from the first. Circles on the planes
+/// x = 0, x = 10 and y = 5: the third faces back from the second (the step (−5, 5, 0) leaves
+/// x = 10 against its normal +x and arrives at y = 5 along +y), so the skin turns it round;
+/// the closing step (−5, −5, 0) then leaves it along its turned normal −y and arrives at the
+/// first against +x, so the first, paired with the second as given, would fold the skin.
+#[test]
+fn closed_loft_refuses_two_sections_and_a_fold_at_the_close() {
+    let refused = |r: Result<Body, Error>, words: &str| match r {
+        Err(Error::Refused { reason, .. }) => assert!(reason.contains(words), "{reason}"),
+        other => panic!("{other:?}"),
+    };
+    let x = [1.0, 0.0, 0.0];
+    let y = [0.0, 1.0, 0.0];
+    let two = vec![
+        vec![circle([0.0; 3], Z, x, 1.0)],
+        vec![circle([0.0, 0.0, 10.0], Z, x, 1.0)],
+    ];
+    let _ = solidcore_ops::session::take_failure_code();
+    refused(
+        loft_with_ends(&two, true, [LoftEnd::Closed; 2]),
+        "three sections",
+    );
+    // the refusal keeps the kernel's code, not ops' own
+    let code = solidcore_ops::session::take_failure_code().unwrap();
+    assert_ne!(code.kind, solidcore_ops::FailureCode::OPS, "{code}");
+    refused(
+        loft_sheet_with_ends(&two, [LoftEnd::Closed; 2]).map(|(b, _)| b),
+        "three sections",
+    );
+    let code = solidcore_ops::session::take_failure_code().unwrap();
+    assert_ne!(code.kind, solidcore_ops::FailureCode::OPS, "{code}");
+    let folds = vec![
+        vec![circle([0.0; 3], x, y, 1.0)],
+        vec![circle([10.0, 0.0, 0.0], x, y, 1.0)],
+        vec![circle([5.0, 5.0, 0.0], y, x, 1.0)],
+    ];
+    refused(
+        loft_with_ends(&folds, true, [LoftEnd::Closed; 2]),
+        "faces back",
+    );
+}
+
+/// #34056: a closed loft through sections with holes is refused for now, by name: each loop
+/// closes into a shell of its own, and the shells are not yet one solid with the hole facing in
+/// (four R5 rings round R2 holes measured 23954.6 + 3832.8 mm³, the hole's skin counted as
+/// material, where `6405π` = 20121.9 is right).
+#[test]
+fn closed_loft_through_sections_with_holes_is_refused() {
+    let sections: Vec<Vec<Curve>> = ring_sections(4, 50.0, 5.0)
+        .into_iter()
+        .zip(ring_sections(4, 50.0, 2.0))
+        .map(|(outer, inner)| outer.into_iter().chain(inner).collect())
+        .collect();
+    match loft_with_ends(&sections, true, [LoftEnd::Closed; 2]) {
+        Err(Error::Refused { reason, .. }) => assert!(reason.contains("holes"), "{reason}"),
+        other => panic!("{other:?}"),
+    }
+}

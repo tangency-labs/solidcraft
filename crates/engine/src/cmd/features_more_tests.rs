@@ -9828,3 +9828,95 @@ fn a_rib_reads_its_chain_however_its_curves_were_drawn_and_listed() {
         assert!((v - 1760.).abs() < 1e-3, "{curves:?}: {v}");
     }
 }
+
+/// The issue's ring (#34056): four R5 circles at radius 50 round Z, on XZ and YZ, as sketches
+/// `C0`…`C3`.
+fn closed_loft_ring(s: &mut Session) {
+    for (name, plane, x) in [("C0", "XZ", 50), ("C1", "YZ", 50), ("C2", "XZ", -50), ("C3", "YZ", -50)] {
+        run(s, "sketch.create", json!({"plane": plane, "name": name}));
+        run(s, "sketch.circle.center", json!({"center": [x, 0], "radius": 5}));
+        run(s, "sketch.finish", json!({}));
+    }
+}
+
+/// #34056: `closed: true` closes a loft through the issue's four circles back onto the first.
+/// Each section is the first turned about Z a quarter turn at a time, so the closed skin is
+/// `(ρ a(u), ρ b(u), z)` over each circle's `(ρ, z)`, `(a, b)` the periodic cubic spline on
+/// four uniform knots through the unit points `(±1, 0), (0, ±1)` (control points those scaled by
+/// `λ = 6 / (4 + 2 cos 90°) = 3/2`; solidcore-ops' `ring_spline`). Its enclosed area is 61/20
+/// (a polynomial integral: `½ ∮ (a b' − a' b) du` over the four spans), so by the divergence
+/// theorem with `(0, 0, z)` the ring's volume is `π R r² · 2 · 61/20 = 7625π` = 23954.644 mm³,
+/// short of the torus's `2π² R r²` = 24674.011 by the spline's inward bulge between the
+/// sections. The surface loft is the same closed skin: one shell, the solid's area.
+#[test]
+fn a_closed_loft_through_four_circles_is_a_ring() {
+    let mut s = Session::default();
+    closed_loft_ring(&mut s);
+    let sections = json!([{"sketch": "C0"}, {"sketch": "C1"}, {"sketch": "C2"}, {"sketch": "C3"}]);
+    run(&mut s, "solid.loft", json!({"sections": sections, "closed": true, "body_name": "Ring", "name": "RingLoft"}));
+    run(&mut s, "surface.loft", json!({"sections": sections, "closed": true, "body_name": "Sheet", "name": "SheetLoft"}));
+    let want = 7625.0 * std::f64::consts::PI;
+    let v = body_volume(&s, "Ring");
+    assert!((v - want).abs() < 1e-6 * want, "{v} (want {want})");
+    let st = s.model.state();
+    let (ring, sheet) = (st.body("Ring").unwrap(), st.body("Sheet").unwrap());
+    assert_eq!(sheet.body.shell_count(), 1);
+    let area = |b: &solidcraft_doc::kernel::Body| solidcraft_kernel::measure(b).unwrap().area;
+    assert!((area(&sheet.body) - area(&ring.body)).abs() < 1e-9 * area(&ring.body));
+    // saved only when set: an open loft's feature has no `closed`
+    let saved = serde_json::to_value(&s.doc.find_feature("RingLoft").unwrap().kind).unwrap();
+    assert_eq!(saved["closed"], json!(true), "{saved}");
+    // Edit Feature that does not say `closed` keeps the loft closed; `closed: false` opens it
+    for (cmd, feature) in [("solid.loft", "RingLoft"), ("surface.loft", "SheetLoft")] {
+        let p = json!({"feature": feature, "command": cmd, "params": {"sections": sections}});
+        run(&mut s, "timeline.redefine", p);
+        let kind = serde_json::to_value(&s.doc.find_feature(feature).unwrap().kind).unwrap();
+        assert_eq!(kind["closed"], json!(true), "{feature}: {kind}");
+    }
+    assert!((body_volume(&s, "Ring") - want).abs() < 1e-6 * want);
+    // a refused redefinition that renames the body leaves the design as it was, its name
+    // included (the stored `closed` refuses the g1 end)
+    let p = json!({"feature": "RingLoft", "command": "solid.loft",
+        "params": {"sections": sections, "body_name": "Renamed", "continuity": ["g1", "g0"]}});
+    let design_before = serde_json::to_value(&*s.doc).unwrap();
+    let refused = s.execute("timeline.redefine", &p).unwrap_err().to_string();
+    assert!(refused.contains("no ends"), "{refused}");
+    assert!((body_volume(&s, "Ring") - want).abs() < 1e-6 * want);
+    let design_after = serde_json::to_value(&*s.doc).unwrap();
+    assert!(!design_after.to_string().contains("Renamed"));
+    assert_eq!(design_after, design_before, "the stored design, its body names included");
+    let p = json!({"feature": "RingLoft", "command": "solid.loft", "params": {"sections": sections, "closed": false}});
+    run(&mut s, "timeline.redefine", p);
+    let kind = serde_json::to_value(&s.doc.find_feature("RingLoft").unwrap().kind).unwrap();
+    assert!(kind.get("closed").is_none(), "{kind}");
+}
+
+/// #34056: what a closed loft refuses, each by name, and nothing is added: two sections (solidcore:
+/// they close only onto themselves), a point section, guide rails and ends above g0 (a closed loft
+/// has no ends).
+#[test]
+fn a_closed_loft_refuses_what_has_ends() {
+    let mut s = Session::default();
+    closed_loft_ring(&mut s);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}));
+    run(&mut s, "sketch.point", json!({"point": [0, 0], "id": "apex"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "R"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 55}));
+    run(&mut s, "sketch.finish", json!({}));
+    let four = json!([{"sketch": "C0"}, {"sketch": "C1"}, {"sketch": "C2"}, {"sketch": "C3"}]);
+    let features = s.doc.features.len();
+    for (cmd, p, words) in [
+        ("solid.loft", json!({"sections": [{"sketch": "C0"}, {"sketch": "C1"}], "closed": true}), "three sections"),
+        ("surface.loft", json!({"sections": [{"sketch": "C0"}, {"sketch": "C1"}], "closed": true}), "three sections"),
+        ("solid.loft", json!({"sections": [{"sketch": "C0"}, {"sketch": "P", "point": "apex"}], "closed": true}), "point section"),
+        ("solid.loft", json!({"sections": four, "closed": true, "continuity": ["g1", "g0"]}), "no ends"),
+        ("surface.loft", json!({"sections": four, "closed": true, "continuity": ["g1", "g1"]}), "no ends"),
+        ("solid.loft", json!({"sections": four, "closed": true, "rails": [{"sketch": "R", "curves": ["c1"]}]}), "guide rails"),
+        ("solid.loft", json!({"sections": four, "closed": "yes"}), "true or false"),
+    ] {
+        let e = s.execute(cmd, &p).unwrap_err().to_string();
+        assert!(e.contains(words), "{cmd} {p}: {e}");
+        assert_eq!(s.doc.features.len(), features, "{cmd} {p}: nothing added");
+    }
+}

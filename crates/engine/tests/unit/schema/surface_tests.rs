@@ -532,6 +532,7 @@ fn surface_loft_contract_and_reply() {
         &[
             "body_name",
             "body_names",
+            "closed",
             "connectors",
             "continuity",
             "crown",
@@ -554,6 +555,8 @@ fn surface_loft_contract_and_reply() {
         loft(json!({"continuity": ["g0", "G1"], "crown": [0.5, -0.9]})),
         loft(json!({"crown": null, "body_name": "Skin", "name": "Loft"})),
         loft(json!({"rails": [{"sketch": "A", "curves": "a"}], "rail_fit": "stretch"})),
+        loft(json!({"closed": true})),
+        loft(json!({"closed": null})),
         loft_of(json!({"sketch": 1, "profiles": [0]})),
         loft_of(json!({"body": "Box", "edges": [[0, 0, 10], {"x": 1, "y": 0, "z": 10}]})),
     ] {
@@ -672,6 +675,7 @@ fn solid_loft_contract_describes_sections_guides_and_operations() {
             "body_name",
             "body_names",
             "centerline",
+            "closed",
             "component_name",
             "connectors",
             "continuity",
@@ -705,6 +709,8 @@ fn solid_loft_contract_describes_sections_guides_and_operations() {
         solid_loft(json!({"operation": "join", "touching": "one_body", "all_bodies_touched": true})),
         solid_loft(json!({"operation": "subtract", "targets": "Pin", "keep_removed": true, "participants": ["Pin"]})),
         solid_loft(json!({"operation": "intersect", "targets": ["Pin"], "body_names": "Stem"})),
+        solid_loft(json!({"closed": true})),
+        solid_loft(json!({"closed": false})),
     ] {
         assert!(conforms(schema, schema, &p), "{p}");
         assert!(crate::schema::issues("solid.loft", &p).is_empty(), "{p}");
@@ -715,6 +721,7 @@ fn solid_loft_contract_describes_sections_guides_and_operations() {
         solid_loft(json!({"sections": [{"face": [1, 2, 3], "boddy": "Pin"}, {"sketch": "Top"}]})),
         solid_loft(json!({"centerline": {"sketch": "Path", "curves": [{"sketch": 4, "curve": "a1"}]}})),
         solid_loft(json!({"continuity": null})),
+        solid_loft(json!({"closed": "yes"})),
     ] {
         assert!(!conforms(schema, schema, &p), "{p}");
         assert!(!crate::schema::issues("solid.loft", &p).is_empty(), "{p}");

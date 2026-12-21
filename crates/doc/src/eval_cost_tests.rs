@@ -12829,6 +12829,7 @@ fn planar_loft_rail_in_moved_component_recomputes_and_matches_fresh() {
                 connectors: Vec::new(),
                 leave: [None, None],
                 continuity: [kernel::Continuity::G0; 2],
+                closed: false,
             },
             None,
         )
@@ -12923,6 +12924,7 @@ fn planar_surface_loft_rail_in_moved_component_recomputes_and_matches_fresh() {
                 leave: [None, None],
                 sampled_ends: false,
                 sampled_sections: false,
+                closed: false,
             },
             None,
         )
@@ -14059,6 +14061,7 @@ fn circle_loft(connectors: Vec<LoftConnector>, leave: [Option<LoftEndLeave>; 2])
                 connectors,
                 leave,
                 continuity: [kernel::Continuity::G0; 2],
+                closed: false,
             },
             None,
         )

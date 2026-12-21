@@ -2582,7 +2582,12 @@ fn lofted_sheet(
     }
     let lofted = sheet_rows(&matched, all_closed, rails, fit)?;
     // The rows run as the sections were matched: last section first when `reversed`.
-    let (r, sources) = imp::lofted(&lofted, loft_shape::leaves(shape, reversed)?, reversed)?;
+    // A closed loft (#34056) is solidcore's closed skin, through the rows as matched.
+    let (r, sources) = if shape.closed {
+        imp::lofted_with_ends(&lofted, loft_shape::ends(shape, reversed)?)?
+    } else {
+        imp::lofted(&lofted, loft_shape::leaves(shape, reversed)?, reversed)?
+    };
     named_sheet(r, sources, &matched, all_closed, faced)
 }
 

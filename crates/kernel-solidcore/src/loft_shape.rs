@@ -33,6 +33,18 @@ fn leave_ops(leave: LoftLeave) -> OpsLeave {
 /// speed. Refused past `g3`, and beside an end angle or strength or connectors, which measure
 /// against the free loft.
 pub(crate) fn ends(shape: &LoftShape, reversed: bool) -> Result<[OpsEnd; 2]> {
+    // A closed loft has no ends (#34056): solidcore's closed skin, both ways round alike.
+    if shape.closed {
+        if !shape.free_ends() || !shape.leaves_default() {
+            return Err(KernelError::Invalid(
+                "a closed loft has no ends, so it takes no end continuity, angle or strength: set both ends to g0, angle 0 and strength 1, or open the loft".into(),
+            ));
+        }
+        if !shape.connectors.is_empty() {
+            return Err(KernelError::Invalid("not supported yet: loft connectors on a closed loft".into()));
+        }
+        return Ok([OpsEnd::Closed; 2]);
+    }
     let mut ends = [OpsEnd::Free; 2];
     for ((end, g), angle) in ends.iter_mut().zip(shape.continuity).zip(shape.draft) {
         let g = crate::continuity_order::built_by(g, Construction::LoftEnds)?;
@@ -78,6 +90,9 @@ pub(crate) fn leaves(shape: &LoftShape, reversed: bool) -> Result<[OpsLeave; 2]>
 /// The refusal of end angles and strengths, and of ends above `g0`, on a loft that follows guide
 /// rails.
 pub(crate) fn refuse_leave_with_rails(shape: &LoftShape, rails: usize) -> Result<()> {
+    if rails > 0 && shape.closed {
+        return Err(KernelError::Invalid("not supported yet: a closed loft that follows guide rails".into()));
+    }
     if rails > 0 && !shape.leaves_default() {
         return Err(KernelError::Invalid(
             "a loft that follows guide rails takes no end angle or strength: remove the rails, or set both ends back to angle 0 and strength 1"

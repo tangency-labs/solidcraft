@@ -2469,12 +2469,25 @@ fn leave_refused(e: &SolidError) -> Option<Error> {
         SweepFailure::LoftEndFolds { .. } => {
             "the loft's walls may fold with the angle and strength at the last section: lower the strength or the angle"
         }
+        SweepFailure::LoftClosedSections { .. } => "a closed loft needs three sections or more",
+        SweepFailure::LoftClosedWithEnds => "a closed loft has no ends, so it takes no end condition",
+        SweepFailure::LoftClosedFacesBack => {
+            "the closed loft's last section faces back from its first, so the loft would fold where it closes"
+        }
+        SweepFailure::LoftClosedHoles => "not supported yet: a closed loft through sections with holes",
+        SweepFailure::LoftClosedWeights => {
+            "the closed loft's weights through the sections are not all above 0"
+        }
         _ => return None,
     };
-    Some(Error::Refused {
-        operation: "loft",
-        reason,
-    })
+    // (the refusal keeps the kernel's failure code)
+    Some(crate::session::noted(
+        e,
+        Error::Refused {
+            operation: "loft",
+            reason,
+        },
+    ))
 }
 
 /// [`loft`] through sections matched and started alike
@@ -2767,7 +2780,7 @@ pub fn loft_sheet_leaving(
 }
 
 /// [`loft_sheet_leaving`] with how it leaves its first section and arrives at its last given
-/// as [`loft_with_ends`] takes them (at least one [`LoftEnd::Square`]): the sheet of
+/// as [`loft_with_ends`] takes them (at least one [`LoftEnd::Square`], or both closed): the sheet of
 /// [`loft_with_ends`]'s skin, uncapped, cubic across the sections (quartic for an end of
 /// order 3), with the sources [`loft_sheet`] gives. Every section must lie in a plane for a
 /// square end, as there.
@@ -2775,6 +2788,8 @@ pub fn loft_sheet_leaving(
 /// # Errors
 /// As [`loft_sheet`]; [`Error::Argument`] for no square end, a weight that is not a number above
 /// 0 or an order outside 1 to [`LOFT_END_MOST_ORDER`].
+/// With both ends [`LoftEnd::Closed`] the sheet closes back onto its first section;
+/// [`Error::Refused`] as [`loft_with_ends`] refuses a closed loft.
 pub fn loft_sheet_with_ends(
     sections: &[Vec<Curve>],
     ends: [LoftEnd; 2],
@@ -2784,15 +2799,26 @@ pub fn loft_sheet_with_ends(
 
 /// `ends` as the kernel's skin takes them, checked: at least one square or drafted, each one's
 /// weight a number above 0, its order 1 to [`LOFT_END_MOST_ORDER`] and its draft a number within
-/// [`LOFT_END_MOST_DRAFT`] (a draft of 0 is square).
+/// [`LOFT_END_MOST_DRAFT`] (a draft of 0 is square); or both [`LoftEnd::Closed`], the kernel's
+/// closed skin (one closed end beside another end is refused).
 fn square_ends(ends: [LoftEnd; 2]) -> Result<[SkinEnd; 2]> {
     if ends == [LoftEnd::Free; 2] {
         return Err(Error::Argument);
+    }
+    // (a closed loft has no ends: both or neither)
+    if ends == [LoftEnd::Closed; 2] {
+        return Ok([SkinEnd::Closed; 2]);
     }
     let mut kernel_ends = [SkinEnd::Free; 2];
     for (to, end) in kernel_ends.iter_mut().zip(ends) {
         let (weight, order, angle) = match end {
             LoftEnd::Free => continue,
+            LoftEnd::Closed => {
+                return Err(Error::Refused {
+                    operation: "loft",
+                    reason: "a closed loft has no ends, so it takes no end condition",
+                })
+            }
             LoftEnd::Square { weight, order } => (weight, order, 0.0),
             LoftEnd::Drafted {
                 angle,
@@ -3166,6 +3192,14 @@ pub enum LoftEnd {
         /// The derivatives across the section fixed, 1 to [`LOFT_END_MOST_ORDER`].
         order: usize,
     },
+    /// No end (tangency-labs/solidcraft#34056): at both ends, the loft closes back onto its
+    /// first section, periodic across the sections, cubic and curvature-continuous through
+    /// every section and the first again (the kernel's `sweep::skin_closed`). The closing step
+    /// pairs the last section's curves with the first's. Three sections or more; a closed end
+    /// beside any other end is refused, and a last section that faces back from the first (the
+    /// loft would fold where it closes). Capped, the closed shell is the solid (a ring through
+    /// closed sections); uncapped, a closed sheet.
+    Closed,
 }
 
 /// The largest draft a [`LoftEnd::Drafted`] takes either way: 85 degrees, in radians.
@@ -3184,6 +3218,9 @@ pub const LOFT_END_MOST_ORDER: usize = solidcore::sweep::skin_ends::SQUARE_MOST_
 /// number above 0 and an order outside 1 to [`LOFT_END_MOST_ORDER`]; the kernel's status
 /// (sections that are not closed planar loops, an end whose next section's centre lies in its
 /// plane); [`Error::Empty`], [`Error::NotSolid`].
+/// [`Error::Refused`] for a closed loft ([`LoftEnd::Closed`]) of fewer than three sections, with a
+/// closed end beside another end, whose last section faces back from its first, or whose
+/// interpolated weights are not all above 0.
 pub fn loft_with_ends(sections: &[Vec<Curve>], cap: bool, ends: [LoftEnd; 2]) -> Result<Body> {
     if sections.len() < 2 || sections.len() > MAX_CURVES {
         return Err(Error::Argument);
@@ -3201,7 +3238,7 @@ pub fn loft_with_ends(sections: &[Vec<Curve>], cap: bool, ends: [LoftEnd; 2]) ->
         match skin_with_ends(k, &counts, &made.refs(), cap, ends) {
             Ok(Ok(b)) => finish_closed(k, b, if cap { Expect::SOLID } else { Expect::FACES }),
             Ok(Err(e)) => Ok(Err(e)),
-            Err(e) => Ok(Err(status(e))),
+            Err(e) => Ok(Err(leave_refused(&e).unwrap_or_else(|| status(e)))),
         }
     })
 }
