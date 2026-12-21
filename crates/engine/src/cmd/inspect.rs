@@ -811,6 +811,14 @@ impl Session {
             }
         }
     }
+
+    /// Keep the revision of the document at `from` for the one held now, which is the same design
+    /// at another address. Nothing to keep when the revision last given names another document.
+    pub(crate) fn keep_design_revision(&mut self, from: *const solidcraft_doc::Document) {
+        if let Some(followed) = self.followed.as_mut().filter(|f| std::ptr::eq(f.doc.as_ptr(), from)) {
+            followed.doc = Arc::downgrade(&self.doc);
+        }
+    }
 }
 
 /// `document.revision`: the design's id and [`Session::design_revision`].

@@ -5949,7 +5949,9 @@ impl Session {
             && self.doc.next_id < self.issued_ids
         {
             self.doc_mut().next_id = self.issued_ids;
-            Some(Arc::downgrade(&self.doc))
+            // The raise is no change of the design: the command sees the revision it had (#35773).
+            self.keep_design_revision(Arc::as_ptr(&before.doc));
+            Some((Arc::downgrade(&self.doc), Arc::downgrade(&before.doc)))
         } else {
             None
         };
@@ -5965,7 +5967,7 @@ impl Session {
                 Err(EngineError::Internal(spec.id.to_string(), msg))
             }
         };
-        if raised.and_then(|raised| raised.upgrade()).is_some_and(|raised| Arc::ptr_eq(&raised, &self.doc)) {
+        if raised.as_ref().is_some_and(|(raised, _)| std::ptr::eq(raised.as_ptr(), Arc::as_ptr(&self.doc))) {
             self.doc = before.doc.clone();
         }
         // A virtual component holds nothing, whichever change tries to put something in it (opening
@@ -6323,6 +6325,12 @@ impl Session {
         // What undo or redo offered from its step was for the evaluation just made.
         if matches!(spec.id, "edit.undo" | "edit.redo") {
             self.model.unprime_after(offered_before);
+        }
+        // The design as it was before the raise is back: so is its revision.
+        if let Some((raised, unraised)) = raised
+            && std::ptr::eq(unraised.as_ptr(), Arc::as_ptr(&self.doc))
+        {
+            self.keep_design_revision(raised.as_ptr());
         }
         // Refresh/pinning preserve the authored state just committed. A failure
         // restored its immutable snapshot and pre-call token; saves keep their token.
