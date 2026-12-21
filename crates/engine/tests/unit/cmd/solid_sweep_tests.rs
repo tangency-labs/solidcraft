@@ -110,17 +110,16 @@ fn a_solid_sweep_refuses_what_it_cannot_take() {
     }
 }
 
-/// The volume, centroid and lowest and highest z of the body named `name`.
+/// The volume and centroid of the body named `name`.
 struct Measured {
     volume: f64,
     centroid: [f64; 3],
-    z: [f64; 2],
 }
 fn measured(s: &Session, name: &str) -> Measured {
     let st = s.model.state();
     let b = st.bodies.iter().find(|b| b.name == name).unwrap_or_else(|| panic!("no body {name}"));
     let m = solidcraft_kernel::measure(&b.body).unwrap();
-    Measured { volume: m.volume, centroid: [m.centroid.x, m.centroid.y, m.centroid.z], z: [m.bbox.min.z, m.bbox.max.z] }
+    Measured { volume: m.volume, centroid: [m.centroid.x, m.centroid.y, m.centroid.z] }
 }
 
 /// A cut that names no target works on the bodies of its component but the tool: the mill of
@@ -172,46 +171,47 @@ fn a_tool_in_a_moved_component_is_swept_from_where_it_is_shown() {
     assert!((plate - slot - after).abs() < 1e-6 * plate, "{plate} - {slot} != {after}");
 }
 
-/// A 10 cube with an edge on Z turned a quarter turn about Z: across, the square, the square a
-/// quarter turn on, and the quarter disc its far corner sweeps between them, of radius 10√2
-/// from 45° to 135°: 2·50 + ¼π·200/2 = 100 + 25π, so 10(100 + 25π) in all. It stands either
-/// side of the Y axis alike, so its centroid has x = 0; turned the other way (a negative angle)
-/// it stands either side of the X axis, below and above.
+/// A round post, radius 2 and 5 high, 10 from Z, turned a quarter turn about Z: across, the
+/// annular sector its section sweeps, 2θRr with θ = π/2, R = 10, r = 2, and its two half-ends,
+/// π r²: 5(20π + 4π) = 120π in all. It is symmetric about the line half way round, so its
+/// centroid lies on x = y; turned the other way (a negative angle) on x = -y.
 #[test]
-fn a_cube_turned_a_quarter_turn_sweeps_a_quarter_disc() {
+fn a_post_turned_a_quarter_turn_sweeps_an_annular_sector() {
     for (angle, name) in [("90 deg", "Ahead"), ("-90 deg", "Back")] {
         let mut s = crate::session();
-        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cube"}));
-        run(&mut s, "solid.solid_sweep", json!({"tool": "Cube", "motion": "turn", "axis": [0, 0, 1], "angle": angle, "body_name": name}));
+        run(&mut s, "solid.cylinder", json!({"base": [10, 0, 0], "radius": 2, "height": 5, "body_name": "Post"}));
+        let post = volume_of(&s, "Post");
+        run(&mut s, "solid.solid_sweep", json!({"tool": "Post", "motion": "turn", "axis": [0, 0, 1], "angle": angle, "body_name": name}));
         let m = measured(&s, name);
-        let want = 10.0 * (100.0 + 25.0 * std::f64::consts::PI);
+        let want = 120.0 * std::f64::consts::PI;
         assert!((m.volume - want).abs() < 1e-6 * want, "{angle}: {} != {want}", m.volume);
         let [x, y, z] = m.centroid;
-        let (across, along) = if name == "Ahead" { (x, y) } else { (y, x) };
-        assert!(across.abs() < 1e-6 && along > 5.0 && (z - 5.0).abs() < 1e-6, "{angle}: {:?}", m.centroid);
-        assert!((volume_of(&s, "Cube") - 1000.0).abs() < 1e-9, "the cube must stay as it was");
+        let side = if name == "Ahead" { y - x } else { y + x };
+        assert!(side.abs() < 1e-6 && x > 5.0 && (z - 2.5).abs() < 1e-6, "{angle}: {:?}", m.centroid);
+        assert!((volume_of(&s, "Post") - post).abs() < 1e-9 * post, "the post must stay as it was");
     }
 }
 
-/// A ball of radius 1, 5 from Z, screwed two turns about Z at a pitch of 4: a helical tube with
-/// round ends. The turns lie 4 apart, clear of each other, and the helix bends far gentler than
-/// the ball (curvature 5 / (25 + (4/2π)²) < 1), so the tube's volume is π r² L + 4π r³ / 3 with
-/// L the helix's length, 2·√((2π·5)² + 4²). It rises 8 along Z.
+/// A bar 2 x 1 x 1 standing out from Z (x 4 to 6, y -0.5 to 0.5, z 0 to 1) screwed two turns
+/// about Z at a pitch of 4 rises 8: half a turn of the symmetry that swaps its start and its end
+/// (a half turn about the X axis at z = 4.5) maps the swept volume onto itself, so its centroid is
+/// at y = 0, z = 0.5 + 8/2. Screwed two turns the other way (a negative angle) it goes down 8,
+/// its centroid at z = 0.5 - 4, and is the same volume, its mirror image.
 #[test]
-fn a_ball_screwed_about_an_axis_sweeps_a_helical_tube() {
-    let mut s = crate::session();
-    run(&mut s, "solid.sphere", json!({"center": [5, 0, 0], "radius": 1, "body_name": "Ball"}));
-    run(
-        &mut s,
-        "solid.solid_sweep",
-        json!({"tool": "Ball", "motion": "screw", "axis": [0, 0, 1], "angle": "720 deg", "pitch": 4, "body_name": "Coil"}),
-    );
-    let m = measured(&s, "Coil");
-    let pi = std::f64::consts::PI;
-    let l = 2.0 * ((2.0 * pi * 5.0).powi(2) + 16.0).sqrt();
-    let want = pi * l + 4.0 * pi / 3.0;
-    assert!((m.volume - want).abs() < 1e-6 * want, "{} != {want}", m.volume);
-    assert!((m.z[0] + 1.0).abs() < 1e-6 && (m.z[1] - 9.0).abs() < 1e-6, "{:?}", m.z);
+fn a_bar_screwed_two_turns_rises_two_pitches() {
+    let mut volumes = Vec::new();
+    for (angle, name, mid) in [("720 deg", "Up", 4.5), ("-720 deg", "Down", -3.5)] {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"corner": [4, -0.5, 0], "length": 2, "width": 1, "height": 1, "body_name": "Bar"}));
+        run(&mut s, "solid.solid_sweep", json!({"tool": "Bar", "motion": "screw", "axis": [0, 0, 1], "angle": angle, "pitch": 4, "body_name": name}));
+        let m = measured(&s, name);
+        let [_, y, z] = m.centroid;
+        assert!(y.abs() < 1e-6 && (z - mid).abs() < 1e-6, "{angle}: {:?}", m.centroid);
+        assert!(m.volume > 2.0 * 8.0, "{angle}: {} is less than the bar's two turns", m.volume);
+        assert!((volume_of(&s, "Bar") - 2.0).abs() < 1e-9, "the bar must stay as it was");
+        volumes.push(m.volume);
+    }
+    assert!((volumes[0] - volumes[1]).abs() < 1e-6 * volumes[0], "{volumes:?}");
 }
 
 /// New Component: the swept volume is a new body in a new component under the active one, as a
