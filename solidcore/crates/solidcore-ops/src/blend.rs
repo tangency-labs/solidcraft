@@ -108,6 +108,7 @@ use crate::{Error, FitKind, Result, RoomReason, Unblendable};
 
 mod apex_cone;
 mod attempt_features;
+mod band_features;
 mod bore_cone;
 mod carry_on;
 mod exact_round;
@@ -117,6 +118,7 @@ mod rim_cone;
 mod room;
 mod round_into_wall;
 mod wall_carried_down;
+pub use band_features::BandFeatureKind;
 pub use carry_on::{
     carry_on, carry_on_loop, fill_past_rim, Carried, CarryOnBool, CarryOnOps, StepCause,
     StepFailure,
@@ -3325,20 +3327,48 @@ fn blend_impl_tried(
         input_checked: false,
         ..options
     };
-    let made = held_or_one_offset(body, || {
-        blend_impl_in(
-            body,
-            order,
-            kind,
-            edges,
-            sizes,
-            edge_turns,
-            setbacks,
-            corners,
-            options,
-            InTurn::No,
-        )
-    });
+    // a constant round over a hole or boss inside its band: refused where it would lose it
+    // ([`band_features`], solidcraft#33635-#33637)
+    let over = if kind == Blend::Round
+        && setbacks.is_empty()
+        && edge_turns.is_empty()
+        && sizes.iter().all(|&s| s.is_finite() && s > 0.0)
+    {
+        band_features::round_over(body, order, edges, sizes, |copy, copy_order| {
+            blend_impl_in(
+                copy,
+                Some(copy_order),
+                kind,
+                edges,
+                sizes,
+                &[],
+                &[],
+                corners,
+                options,
+                InTurn::No,
+            )
+        })
+    } else {
+        Ok(None)
+    };
+    let made = match over {
+        Ok(Some(made)) => Ok(made),
+        Err(e) => Err(e),
+        Ok(None) => held_or_one_offset(body, || {
+            blend_impl_in(
+                body,
+                order,
+                kind,
+                edges,
+                sizes,
+                edge_turns,
+                setbacks,
+                corners,
+                options,
+                InTurn::No,
+            )
+        }),
+    };
     let made = match made {
         // a round of one radius whose corner could not be built: refused as too large, naming
         // no size, so a caller that fits the size (a fillet's `fit: reduce`) looks for one that

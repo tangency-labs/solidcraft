@@ -1491,6 +1491,35 @@ fn timeline_delete_takes_a_folder_with_its_features_and_nested_folders() {
     }
 }
 
+/// A plane made on a part's origin, a sketch on that plane and the extrude of the sketch stay in
+/// the design when the part is deleted, and fail. The reply names them, as `timeline.delete` and
+/// `selection.delete` name what they leave failing; a delete that breaks nothing names none.
+#[test]
+fn component_delete_names_the_features_it_leaves_failing() {
+    let mut s = Session::default();
+    let made = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    let (part, occurrence) = (made["component"].as_u64().unwrap(), made["occurrence"].as_u64().unwrap());
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "body_name": "Blk"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "construct.plane.offset", json!({"base": format!("o:{occurrence}/origin/XY"), "offset": 2, "name": "OnPart"}));
+    run(&mut s, "sketch.create", json!({"plane": "OnPart", "name": "SkP"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 4, "operation": "new", "body_name": "Pin"}));
+    let spare = run(&mut s, "component.create", json!({"name": "Spare", "grounded": false}))["component"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "Cube"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+
+    let reply = run(&mut s, "component.delete", json!({"component": spare}));
+    assert!(reply.get("failing").is_none(), "{reply}");
+    run(&mut s, "edit.undo", json!({}));
+
+    let reply = run(&mut s, "component.delete", json!({"component": part}));
+    let failing: Vec<&str> = reply["failing"].as_array().unwrap().iter().map(|f| f["feature"].as_str().unwrap()).collect();
+    assert_eq!(failing, ["OnPart", "SkP", "Extrude1"], "{reply}");
+    assert!(reply["failing"].as_array().unwrap().iter().all(|f| f["error"].as_str().is_some_and(|e| !e.is_empty())), "{reply}");
+}
+
 /// #24529: deleting a component takes the timeline folders it leaves empty, a folder holding
 /// only such a folder too, in the same undo step; a folder that keeps a feature, and one the user
 /// made empty, stay.
