@@ -253,7 +253,7 @@ mod tests {
     fn cut(kind: SectionKind, points: &[(f64, f64)], arrows: ArrowSide, angle: f64) -> Cut {
         let line = CuttingLine::new(kind, points.iter().map(|(x, y)| Vec2::new(*x, *y)).collect(), arrows).unwrap();
         let map = Similarity2::new(0.5, angle, Vec2::ZERO).unwrap();
-        let drawn = CutState { view: 7, parent: 3, line, map, centre: Vec2::new(100.0, 50.0) };
+        let drawn = CutState { view: 7, parent: 3, line, map, centre: Vec2::new(100.0, 50.0), letter_half: None };
         Cut { points: drawn.points_mm(), arrows: drawn.line.arrows(), drawn }
     }
 

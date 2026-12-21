@@ -567,6 +567,8 @@ pub struct CutState {
     pub map: Similarity2,
     /// The parent's centre on the sheet.
     pub centre: Vec2,
+    /// Half the size of its letter on the sheet, when the letter is drawn.
+    pub letter_half: Option<Vec2>,
 }
 
 impl CutState {
@@ -603,6 +605,14 @@ impl CutState {
             _ => Vec::new(),
         };
         ends.into_iter().map(|end| (end, end + way * crate::drawing_dimension_paper::ARROW_LEN_MM)).collect()
+    }
+
+    /// Each arrow's letter on the sheet, as the box it is drawn in: past the arrow's tip by [`CUT_GAP_MM`], its
+    /// middle half its size further on, so its nearest corner meets the gap. None while the letter is hidden.
+    pub fn letters_mm(&self) -> Vec<Aabb2> {
+        let (Some(half), Some(way)) = (self.letter_half, self.arrows_way()) else { return Vec::new() };
+        let off = Vec2::new(way.x * half.x, way.y * half.y);
+        self.arrows_mm().into_iter().map(|(_, tip)| tip + way * CUT_GAP_MM + off).map(|mid| Aabb2 { min: mid - half, max: mid + half }).collect()
     }
 
     /// What a click finds the section by ([`HitBy::Stroke`]): the line, then each arrow, on the sheet.
@@ -653,23 +663,27 @@ pub fn hit_by(kind: RecordKind) -> &'static [HitBy] {
     }
 }
 
-/// Every record on the sheet found by its strokes, with its kind, what a click on it hits and the runs
-/// it draws: one list for every such kind.
-fn stroked(cuts: &[CutState]) -> impl Iterator<Item = (RecordKind, Hit, Vec<Vec<Vec2>>)> + '_ {
-    cuts.iter().map(|cut| (RecordKind::View, Hit { object: cut.view, kind: ObjectKind::View, on_edge: true }, cut.strokes_mm()))
+/// Every record on the sheet found by its strokes, with its kind, what a click on it hits, the runs it
+/// draws and the boxes of the text it draws (a section's letters): one list for every such kind.
+fn stroked(cuts: &[CutState]) -> impl Iterator<Item = (RecordKind, Hit, Vec<Vec<Vec2>>, Vec<Aabb2>)> + '_ {
+    cuts.iter().map(|cut| (RecordKind::View, Hit { object: cut.view, kind: ObjectKind::View, on_edge: true }, cut.strokes_mm(), cut.letters_mm()))
 }
 
 /// Of the records found by their strokes ([`stroked`]), the one whose strokes pass nearest
-/// `point_mm`, within `band_mm`: of two as near, the later. A point or a band that isn't finite is
-/// near nothing.
+/// `point_mm`, within `band_mm`, a point inside its text counting as on it: of two as near, the later.
+/// A point or a band that isn't finite is near nothing.
 fn stroke_hit(cuts: &[CutState], point_mm: Vec2, band_mm: f64) -> Option<Hit> {
     if !point_mm.is_finite() || !band_mm.is_finite() {
         return None;
     }
     let mut found: Option<(f64, Hit)> = None;
-    for (_, hit, runs) in stroked(cuts).filter(|(kind, ..)| hit_by(*kind).contains(&HitBy::Stroke)) {
-        let Some(near) = cad_geom::vec_geom::nearest_on_polylines(&runs, point_mm) else { continue };
-        let distance = near.dist(point_mm);
+    for (_, hit, runs, text) in stroked(cuts).filter(|(kind, ..)| hit_by(*kind).contains(&HitBy::Stroke)) {
+        let distance = if text.iter().any(|b| b.contains(point_mm)) {
+            0.0
+        } else {
+            let Some(near) = cad_geom::vec_geom::nearest_on_polylines(&runs, point_mm) else { continue };
+            near.dist(point_mm)
+        };
         if distance <= band_mm && found.is_none_or(|(nearest, _)| distance <= nearest) {
             found = Some((distance, hit));
         }
@@ -3192,22 +3206,23 @@ impl Assembly {
     fn add_cut_mark(&mut self, view: u64, cut: &SectionCut) {
         let Some((frame, centre)) = self.placed.get(&cut.parent).copied() else { return };
         // Drawn about the parent's centre, as the parent's own lines are, and moved there on joining.
-        let state = CutState { view, parent: cut.parent, line: cut.line.clone(), map: frame.paper_map(), centre: Vec2::ZERO };
+        let letter_half = cut.letter.as_ref().map(|_| cut.half);
+        let state = CutState { view, parent: cut.parent, line: cut.line.clone(), map: frame.paper_map(), centre: Vec2::ZERO, letter_half };
         // Nothing to point when the map folds the arrows' way onto a point.
-        let Some(way) = state.arrows_way() else { return };
+        if state.arrows_way().is_none() {
+            return;
+        }
         let width_mm = LineKind::Thin.width_mm(cut.line_group);
         let mut items = cutting_line_strokes(&state.points_mm(), cut.line_group);
         // An arrow at each end that crosses the arrows' way (a half line's last end runs along it),
         // its base on the line's end and its tip the arrows' way: all point the same way, to the side
         // the section keeps and sees.
-        let gap = crate::drawing_dimension_paper::ARROW_LEN_MM + CUT_GAP_MM;
-        for (end, tip) in state.arrows_mm() {
+        // Each letter where [`CutState::letters_mm`] boxes it, so a click finds it where it is drawn.
+        let letters = state.letters_mm();
+        for (k, (end, tip)) in state.arrows_mm().into_iter().enumerate() {
             items.extend(crate::drawing_dimension_paper::ARROW.place(tip, end, width_mm).map(|(items, _)| items).unwrap_or_default());
-            // The letter past the arrow's tip, its middle a half its size further on, so its nearest
-            // corner meets the gap, as the section's own label reads the letter about a dash.
-            if let Some(letter) = &cut.letter {
-                let anchor = end + way * gap;
-                items.extend(moved(letter, anchor + Vec2::new(way.x * cut.half.x, way.y * cut.half.y)).items);
+            if let (Some(letter), Some(at)) = (&cut.letter, letters.get(k)) {
+                items.extend(moved(letter, at.center()).items);
             }
         }
         let group = Group { object: view, kind: ObjectKind::ViewLabel, items };

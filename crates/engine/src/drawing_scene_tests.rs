@@ -10406,8 +10406,8 @@ fn a_turned_parents_cut_is_listed_where_it_is_drawn() {
 }
 
 /// A click on a section's cutting line picks the section view, before the parent it is drawn on
-/// (#32740); its arrow picks it too. Beside the line, inside the parent, the parent is picked: the
-/// line has no box to take that click. `drawing.scene.hit` picks by the same rule.
+/// (#32740); its arrow and its letter pick it too. Beside the line, inside the parent, the parent is
+/// picked: the line has no box to take that click. `drawing.scene.hit` picks by the same rule.
 #[test]
 fn a_click_on_a_cutting_line_picks_its_section_view_before_its_parent() {
     let (mut s, sheet, front, section) = front_cut(json!({"kind": "full", "points": [[50.0, -10.0], [50.0, 70.0]], "arrows": "right"}));
@@ -10419,6 +10419,11 @@ fn a_click_on_a_cutting_line_picks_its_section_view_before_its_parent() {
     assert_eq!(pick(on_line), Some((section, ObjectKind::View)), "on the line");
     let (base, tip) = cut.arrows_mm()[0];
     assert_eq!(pick(base.lerp(tip, 0.6)), Some((section, ObjectKind::View)), "on its arrow");
+    let letters = cut.letters_mm();
+    assert_eq!(letters.len(), cut.arrows_mm().len(), "a letter past each arrow");
+    for letter in &letters {
+        assert_eq!(pick(letter.center()), Some((section, ObjectKind::View)), "on its letter {letter:?}");
+    }
     assert_eq!(pick(a.lerp(b, 0.25) + Vec2::new(3.0, 0.0)), Some((front, ObjectKind::View)), "beside it, inside the parent");
     assert_eq!(cut_at(&scene.cuts, Vec2::new(f64::NAN, 0.0), 0.5), None);
     let read = run(&mut s, "drawing.scene.hit", json!({"sheet": ids::encode(sheet), "point_mm": [on_line.x, on_line.y], "band_mm": 0.5}));
