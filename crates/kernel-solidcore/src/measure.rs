@@ -450,8 +450,8 @@ mod tests {
     /// #35612's issue, between ellipses 30 × 20 at x = 0 and 20 × 12 at x = 100 (each four
     /// quarter conics, as a sketch's ellipse goes to the loft), pulled along +y. Its side (one
     /// freeform face round the whole body) faces back against the pull on its −y half, so a
-    /// point past a quarter turn and 0.01° is found there; its flat end caps are analytic, which
-    /// the query doesn't read (their range of normals is already tight). A face the body doesn't
+    /// point past a quarter turn and 0.01° is found there; its flat end caps, square to the pull,
+    /// are read from their own (tight) range of normals: nowhere past it. A face the body doesn't
     /// have and an angle past a half turn are refused.
     #[test]
     fn normals_past_an_angle_reach_the_interface_with_a_point_of_the_face() {
@@ -482,7 +482,7 @@ mod tests {
                     let NormalsPast::Somewhere { point } = p else { panic!("the side: {p:?}") };
                     assert!(point.y < 0.0 && (0.0..=100.0).contains(&point.x), "{point:?}");
                 }
-                _ => assert_eq!(*p, NormalsPast::Unknown, "{f:?}"),
+                _ => assert_eq!(*p, NormalsPast::Nowhere, "{f:?}"),
             }
         }
         assert!(facts.iter().any(|f| f.shape == Shape::Other), "{facts:?}");

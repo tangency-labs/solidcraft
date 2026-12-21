@@ -1655,7 +1655,8 @@ impl NetNormals {
     /// [`NetNormals::interval`]), at most [`PAST_SPLITS`] times and [`PAST_PIECES`] pieces in
     /// all. A piece past it everywhere is
     /// a witness only where `on_face` takes its centre (the domain may be larger than the
-    /// face); else it is split, at most [`PAST_TRIES`] centres in all.
+    /// face); else its quarters are offered, breadth first, at most [`PAST_TRIES`] centres in
+    /// all.
     ///
     /// # Errors
     ///
@@ -1699,7 +1700,19 @@ impl NetNormals {
         let mut work = 0_usize;
         let mut tries = 0_usize;
         let mut open = false;
-        while let Some((r, depth, past)) = stack.pop() {
+        // pieces proved past everywhere whose centres weren't the face's: their quarters are
+        // offered breadth first, before the undecided pieces are split further, so the tries
+        // spread over the piece rather than down one corner of it
+        let mut witnesses: std::collections::VecDeque<(Rect, usize)> =
+            std::collections::VecDeque::new();
+        loop {
+            let (r, depth, past) = match witnesses.pop_front() {
+                Some((r, depth)) => (r, depth, true),
+                None => match stack.pop() {
+                    Some((r, depth, past)) => (r, depth, past),
+                    None => break,
+                },
+            };
             k.check_cancelled(OP_PAST)?;
             work = work.saturating_add(1);
             if work > form.max_pieces.min(PAST_PIECES) {
@@ -1724,11 +1737,8 @@ impl NetNormals {
                     if last || tries >= PAST_TRIES {
                         open = true;
                     } else {
-                        stack.extend(
-                            r.splits(form.split_v)
-                                .into_iter()
-                                .map(|q| (q, depth + 1, true)),
-                        );
+                        witnesses
+                            .extend(r.splits(form.split_v).into_iter().map(|q| (q, depth + 1)));
                     }
                 }
                 Some(Side::Open) | None => {
@@ -1742,6 +1752,10 @@ impl NetNormals {
                         );
                     }
                 }
+            }
+            // undecided, and no more centres to offer: neither answer can be proved now
+            if open && tries >= PAST_TRIES {
+                return Ok(NetPast::Unknown);
             }
         }
         Ok(if open {
@@ -1777,7 +1791,7 @@ const PAST_PIECES: usize = 1 << 13;
 
 /// The most piece centres [`NetNormals::past`] offers `on_face` (each a classification
 /// against the face's trim).
-const PAST_TRIES: usize = 64;
+pub(crate) const PAST_TRIES: usize = 64;
 
 /// The operation path of [`NetNormals::past`]'s cancel polls.
 const OP_PAST: &str = "surface::fold_certificate::NetNormals::past";
