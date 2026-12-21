@@ -8696,6 +8696,74 @@ fn connectors_on_3d_sketch_sections_are_refused_where_they_do_not_pair() {
     assert!(crossing.contains("cross"), "{crossing}");
 }
 
+#[cfg(feature = "solidcore")]
+/// The handles of a surface loft through 3D sketch sections (#34055): the zig-zags A and B with
+/// the connector from A's (10,0,2) (the end of `w1`) to B's (20,20,0) (the end of `w2`). Each
+/// outline is the section's five corners, each a piece of length √104 (10 along, 2 up or down),
+/// so the corners lie at 0, √104, 2√104, ... along it; a corner where two curves meet is the
+/// start of the curve that follows and, as `before`, the end of the one before. The loft shows
+/// the stored connector and the vertex pairs of solidcore's 3D section match, as its walls run
+/// (see the test above): the starts, (5,0,1) (the middle of A's `w1`, halved to meet B's two
+/// curves) to B's (10,20,2), A's (20,0,0) to B's (30,20,2), A's (30,0,2) to (35,20,1) (the middle
+/// of B's `w4`) and the ends: six. Each end's foot is the middle of its section's first curve,
+/// and its end takes no angle or strength there yet; a new connector is not proposed yet.
+#[test]
+fn a_surface_loft_through_3d_sketch_sections_shows_its_connectors() {
+    let joined = json!([[{"curve": "w1", "at": 1}, {"curve": "w2", "at": 1}]]);
+    let mut s = zig_zag_surface_loft(joined.clone()).unwrap();
+    let curves = json!(["w1", "w2", "w3", "w4"]);
+    let params = json!({"sections": [{"sketch": "A", "curves": curves}, {"sketch": "B", "curves": curves}], "connectors": joined, "body_name": "M"});
+    let h = run(&mut s, "surface.loft.handles", json!({"params": params}));
+    assert_eq!(h["problems"], json!([]), "{h}");
+    let l = 104f64.sqrt();
+    let close = |a: &Value, b: [f64; 3]| (0..3).all(|i| (a[i].as_f64().unwrap() - b[i]).abs() < 1e-9);
+    let sections = h["sections"].as_array().unwrap();
+    assert_eq!(sections.len(), 2);
+    let a = sections[0]["outline"].as_array().unwrap();
+    assert_eq!(a.len(), 5, "{h}");
+    assert!(close(&a[1]["at"], [10.0, 0.0, 2.0]));
+    assert_eq!((a[1]["curve"].as_str(), a[1]["fraction"].as_f64()), (Some("w2"), Some(0.0)), "{}", a[1]);
+    assert_eq!(a[1]["before"], json!({"curve": "w1", "fraction": 1.0}), "{}", a[1]);
+    assert!(a[0]["before"].is_null() && a[0]["curve"] == "w1", "{}", a[0]);
+    for (k, want) in sections[0]["lengths"].as_array().unwrap().iter().zip([0.0, l, 2.0 * l, 3.0 * l, 4.0 * l]) {
+        assert!((k.as_f64().unwrap() - want).abs() < 1e-9, "{h}");
+    }
+    assert_eq!(sections[0]["closed"], json!(false));
+    // Each connector's points: on A, on B.
+    let connectors = h["connectors"].as_array().unwrap();
+    let ends: Vec<([f64; 3], [f64; 3])> = vec![
+        ([0.0, 0.0, 0.0], [0.0, 20.0, 0.0]),
+        ([5.0, 0.0, 1.0], [10.0, 20.0, 2.0]),
+        ([10.0, 0.0, 2.0], [20.0, 20.0, 0.0]),
+        ([20.0, 0.0, 0.0], [30.0, 20.0, 2.0]),
+        ([30.0, 0.0, 2.0], [35.0, 20.0, 1.0]),
+        ([40.0, 0.0, 0.0], [40.0, 20.0, 0.0]),
+    ];
+    assert_eq!(connectors.len(), ends.len(), "{h}");
+    for (c, (pa, pb)) in connectors.iter().zip(&ends) {
+        assert!(close(&c["points"][0]["at"], *pa) && close(&c["points"][1]["at"], *pb), "{c}");
+    }
+    let stored = &connectors[2];
+    assert_eq!(stored["stored"], json!(0), "{stored}");
+    assert_eq!((stored["points"][1]["curve"].as_str(), stored["points"][1]["fraction"].as_f64()), (Some("w3"), Some(0.0)), "{stored}");
+    let places: Vec<f64> = stored["places"].as_array().unwrap().iter().map(|p| p.as_f64().unwrap()).collect();
+    assert!((places[0] - l).abs() < 1e-9 && (places[1] - 2.0 * l).abs() < 1e-9, "{stored}");
+    let halved = &connectors[1];
+    assert!(halved["stored"].is_null(), "{halved}");
+    assert_eq!((halved["points"][0]["curve"].as_str(), halved["points"][0]["fraction"].as_f64()), (Some("w1"), Some(0.5)), "{halved}");
+    assert!((halved["places"][0].as_f64().unwrap() - 0.5 * l).abs() < 1e-9, "{halved}");
+    let ends = h["ends"].as_array().unwrap();
+    assert_eq!(ends.len(), 2, "{h}");
+    for (e, y) in ends.iter().zip([0.0, 20.0]) {
+        assert!(close(&e["foot"]["at"], [5.0, y, 1.0]) && e["foot"]["curve"] == "w1", "{e}");
+        assert!(e["angle_refused"].as_str().unwrap().contains("not supported yet"), "{e}");
+        assert!(e["strength_refused"].is_string() && e["leaving"].is_null(), "{e}");
+    }
+    let asked = run(&mut s, "surface.loft.handles", json!({"params": params, "at": {"section": 0, "curve": "w3", "fraction": 0.5}}));
+    assert!(asked["proposed"].is_null(), "{asked}");
+    assert!(asked["problems"][0].as_str().unwrap().contains("not supported yet"), "{asked}");
+}
+
 /// The handles of the square-to-circle loft, worked out from the command's parameters as a
 /// dialog's preview has them: the four corners of the square, each paired by the loft with a
 /// point of the circle, every point on its section and its curve (#16528).

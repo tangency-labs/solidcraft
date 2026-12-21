@@ -3346,20 +3346,17 @@ fn space_connector_gap(length: f64) -> f64 {
     1e-6 * length.max(1.0)
 }
 
-/// [`loft_sheet_space_with_rails_joined`] without rails, with `connectors` (#34055): each a point
-/// in space on every section, in order, pairing those points as connectors pair the points of
-/// planar sketch sections. The open sections are matched by solidcore's 3D section matcher
-/// (`solidcore_ops::sweep::match_open_space_loft_sections`): each turned to run the way the one
-/// before it does, cut at its connector points, and given as many runs in every strip between
-/// them; the walls run through the sections' own curves, exactly. `faced` as in
-/// [`loft_sheet_space_with_rails`] and its legacy sides.
+/// The open sections of a loft through 3D sketch curves as solidcore's 3D section matcher takes
+/// them, and its match with `connectors` (each a point in space on every section, in order):
+/// what [`loft_sheet_space_connected`] lofts and [`loft_space_shown`] shows.
 ///
 /// # Errors
-/// As [`loft_sheet_space_with_rails_joined`]; invalid input for a connector point off its section
-/// (more than a millionth of the section's length away) or with not one point a section; the connector refusals of planar
-/// sections (crossing, meeting on one section only) as sentences; not supported yet
-/// ([`KernelError::Failed`]) for closed sections.
-pub fn loft_sheet_space_connected(sections: &[SpaceLoftSection], joins: &[Vec<bool>], connectors: &[Vec<Vec3>], faced: bool) -> Result<Body> {
+/// As [`loft_sheet_space_connected`].
+fn space_connected_match(
+    sections: &[SpaceLoftSection],
+    joins: &[Vec<bool>],
+    connectors: &[Vec<Vec3>],
+) -> Result<(Vec<solidcore_ops::sweep::LoftSpaceSection>, solidcore_ops::sweep::LoftSpaceMatch)> {
     if sections.len() < 2 || sections.len() > 50 {
         return Err(invalid("a loft needs 2…50 sections"));
     }
@@ -3405,6 +3402,66 @@ pub fn loft_sheet_space_connected(sections: &[SpaceLoftSection], joins: &[Vec<bo
         }
         Err(e) => return Err(failed(format!("loft sections could not be paired: {e}"))),
     };
+    Ok((given, matched))
+}
+
+/// The connectors a surface loft through open 3D sketch sections shows (#34055), as the loft
+/// with `connectors` (points in space, one on every section in order) pairs its sections: each
+/// given one (its place in `connectors`) and each pair of vertices the match finds by itself
+/// (`None`), with its point on every section in loft order, in space.
+///
+/// # Errors
+/// As [`loft_sheet_space_connected`] for sections and connectors it refuses.
+pub fn loft_space_shown(sections: &[SpaceLoftSection], joins: &[Vec<bool>], connectors: &[Vec<Vec3>]) -> Result<Vec<(Option<usize>, Vec<Vec3>)>> {
+    let (given, matched) = space_connected_match(sections, joins, connectors)?;
+    matched
+        .shown
+        .iter()
+        .map(|c| {
+            let points = c
+                .points
+                .iter()
+                .zip(&given)
+                .map(|(p, sec)| {
+                    let span = sec.spans.get(p.piece).ok_or_else(|| failed("a shown loft connector lies on no piece of its section"))?;
+                    solidcore_ops::sweep::space_loft_curve_point(std::slice::from_ref(span), p.fraction)
+                        .map(Vec3::from)
+                        .ok_or_else(|| failed("a shown loft connector's point does not evaluate"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok((c.connector, points))
+        })
+        .collect()
+}
+
+/// The fraction of a 3D sketch curve held as `path` (its drawn direction) nearest `point`, as a
+/// loft connector's point on it is stored (the inverse of [`space_loft_curve_point`]: each span
+/// an equal share), and how far the curve is from `point` there (solidcore's
+/// `space_loft_curve_fraction`). `None` for a curve with no spans.
+///
+/// # Errors
+/// A path whose pieces do not read, or a point that is not finite.
+pub fn space_loft_curve_fraction(path: &crate::PointPath, point: Vec3) -> Result<Option<(f64, f64)>> {
+    let spans: Vec<crate::PathSeg> = crate::point_path::path_segs_by_piece(path)?.into_iter().map(|(s, _)| s).collect();
+    solidcore_ops::sweep::space_loft_curve_fraction(&spans, point.into())
+        .map_err(|_| invalid("a loft section point is not finite, or its curve does not evaluate"))
+}
+
+/// [`loft_sheet_space_with_rails_joined`] without rails, with `connectors` (#34055): each a point
+/// in space on every section, in order, pairing those points as connectors pair the points of
+/// planar sketch sections. The open sections are matched by solidcore's 3D section matcher
+/// (`solidcore_ops::sweep::match_open_space_loft_sections`): each turned to run the way the one
+/// before it does, cut at its connector points, and given as many runs in every strip between
+/// them; the walls run through the sections' own curves, exactly. `faced` as in
+/// [`loft_sheet_space_with_rails`] and its legacy sides.
+///
+/// # Errors
+/// As [`loft_sheet_space_with_rails_joined`]; invalid input for a connector point off its section
+/// (more than a millionth of the section's length away) or with not one point a section; the connector refusals of planar
+/// sections (crossing, meeting on one section only) as sentences; not supported yet
+/// ([`KernelError::Failed`]) for closed sections.
+pub fn loft_sheet_space_connected(sections: &[SpaceLoftSection], joins: &[Vec<bool>], connectors: &[Vec<Vec3>], faced: bool) -> Result<Body> {
+    let (given, matched) = space_connected_match(sections, joins, connectors)?;
     // The matched pieces as exact curves, each numbered by the given piece it is part of
     // (section after section), and joined to the piece before as solidcore says.
     let mut offset = 0usize;

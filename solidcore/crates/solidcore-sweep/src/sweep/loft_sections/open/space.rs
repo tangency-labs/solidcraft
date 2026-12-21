@@ -328,6 +328,25 @@ pub fn space_section_point_nearest(
     Ok(best.map(|(piece, fraction, gap)| (SectionPoint { piece, fraction }, gap)))
 }
 
+/// The fraction (0 to 1) of a curve drawn as the spans `spans`, end to end, nearest the point
+/// `point`, and how far the curve is from it there: the inverse of [`space_curve_point`], each
+/// span the same part of the fraction, so the point at fraction `t` of span `i` of `n` is at
+/// `(i + t) / n`. The first of spans as near. `None` for no spans.
+///
+/// # Errors
+/// `InvalidInput` for a point that is not finite or a span that does not evaluate.
+pub fn space_curve_fraction(
+    spans: &[PathSpan],
+    point: cad_values::Vec3,
+) -> Result<Option<(f64, f64)>> {
+    let section = SpaceSection {
+        spans: spans.to_vec(),
+    };
+    let n = spans.len() as f64;
+    Ok(space_section_point_nearest(&section, point)?
+        .map(|(p, gap)| (((p.piece as f64 + p.fraction) / n).clamp(0.0, 1.0), gap)))
+}
+
 /// The point at `fraction` (0 to 1) of a curve drawn as the spans `spans`, end to end: each span
 /// takes the same part of the fraction, at its own parameter (as a connector's point on a planar
 /// sketch curve of several pieces is placed). `None` for no spans, a fraction that is not a
@@ -732,5 +751,29 @@ mod tests {
         ));
         assert!(space_curve_point(&s.spans, f64::NAN).is_none());
         assert!(space_curve_point(&[], 0.5).is_none());
+    }
+
+    /// A curve drawn as two lines, (0,0,0) to (10,0,0) to (10,10,0): the point (5, 3, 0) is
+    /// nearest the first's middle, fraction 0.5 · 1/2 = 0.25, 3 away; (12, 7.5, 0) the second's
+    /// three quarters, (1 + 0.75)/2 = 0.875, 2 away; the end is 1. Each fraction's point is the
+    /// point again ([`space_curve_point`]). No spans: none; a point that is not finite: refused.
+    #[test]
+    fn a_curves_fraction_nearest_a_point_is_its_points_inverse() {
+        let s = polyline(&[v(0., 0., 0.), v(10., 0., 0.), v(10., 10., 0.)]);
+        for (p, want, gap) in [
+            (v(5., 3., 0.), 0.25, 3.0),
+            (v(12., 7.5, 0.), 0.875, 2.0),
+            (v(10., 10., 0.), 1.0, 0.0),
+        ] {
+            let (f, d) = space_curve_fraction(&s.spans, p).unwrap().unwrap();
+            assert!(
+                (f - want).abs() < 1e-12 && (d - gap).abs() < 1e-12,
+                "{f} {d}"
+            );
+            let back = space_curve_point(&s.spans, f).unwrap();
+            assert!(v3(back).distance(v3(p)) <= gap + 1e-12);
+        }
+        assert!(space_curve_fraction(&[], v(0., 0., 0.)).unwrap().is_none());
+        assert!(space_curve_fraction(&s.spans, v(f64::NAN, 0., 0.)).is_err());
     }
 }

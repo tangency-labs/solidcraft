@@ -1916,6 +1916,22 @@ pub fn space_loft_curve_point(_path: &PointPath, _fraction: f64) -> Result<Optio
     refused("space loft curve point")
 }
 
+/// The connectors a surface loft through open 3D sketch sections shows, points in space.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn loft_space_shown(_sections: &[SpaceLoftSection], _joins: &[Vec<bool>], _connectors: &[Vec<Vec3>]) -> Result<Vec<(Option<usize>, Vec<Vec3>)>> {
+    refused("loft space shown")
+}
+
+/// The fraction of a 3D sketch curve nearest a point, as a loft connector's point stores it.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn space_loft_curve_fraction(_path: &PointPath, _point: Vec3) -> Result<Option<(f64, f64)>> {
+    refused("space loft curve fraction")
+}
+
 /// `loft_sheet_space_with_rails_joined` as designs saved before `faced` built it.
 ///
 /// # Errors

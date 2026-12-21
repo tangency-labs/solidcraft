@@ -666,8 +666,9 @@ fn handles_of(
 /// the kernel's matching, no mesh.
 ///
 /// # Errors
-/// A loft to a point or along a centerline, a surface loft through 3D sketch curves or a body's
-/// edges (not supported yet), a section that is not one profile or chain, and whatever the loft
+/// A loft to a point or along a centerline, a surface loft through a body's edges, through 3D
+/// sketch curves beside planar ones or with rails or ends above g0 (not supported yet), a
+/// section that is not one profile or chain, and whatever the loft
 /// itself refuses of its connectors.
 /// `at`, when given, asks for a new connector through that point ([`LoftHandles::proposed`]).
 pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, component: u64, at: Option<&LoftHandleAt>) -> Result<LoftHandles> {
@@ -721,6 +722,15 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
             handles_of(&sections, &joins, &rails, connectors, leave, frames, &refused, at)
         }
         FeatureKind::SurfaceLoft { sections, rails, rail_fit, connectors, leave, continuity, .. } => {
+            // Sections all drawn in 3D sketches, as the loft takes connectors on them (#34055):
+            // both ends g0, no rails.
+            if !sections.is_empty()
+                && sections.iter().all(|s| super::surface::section_in_space(st, s))
+                && rails.is_empty()
+                && *continuity == [kernel::Continuity::G0, kernel::Continuity::G0]
+            {
+                return space_handles(doc, st, component, sections, connectors, leave, at);
+            }
             let mut found = Vec::with_capacity(sections.len());
             for sec in sections {
                 if sec.body.is_some() || super::surface::section_in_space(st, sec) {
@@ -754,4 +764,203 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
         }
         _ => Err(DocError::Invalid("only a loft or a surface loft has connectors".into())),
     }
+}
+
+/// Why an end of a surface loft through 3D sketch curves takes no angle or strength.
+const SPACE_TAKES_NO_LEAVE: &str = "not supported yet: end angles and strengths on a surface loft through 3D sketch curves";
+
+/// A section drawn in a 3D sketch, for its handles: its outline's points in order and each
+/// curve's own path, by which a point is placed on a curve.
+struct SpaceLookup {
+    curves: Vec<(String, kernel::PointPath)>,
+    /// How far from a curve (mm) a point may be and still be on it: a millionth of the section's
+    /// length, at least a millionth of a millimetre (as a connector's point on a section).
+    tol: f64,
+}
+
+impl SpaceLookup {
+    /// Every curve the point `p` lies on, with the fraction of its parameter there, nearest first.
+    fn on(&self, p: Vec3) -> Vec<(String, f64, f64)> {
+        let mut out: Vec<(String, f64, f64)> = self
+            .curves
+            .iter()
+            .filter_map(|(id, path)| kernel::space_loft_curve_fraction(path, p).ok().flatten().map(|(f, gap)| (id.clone(), f, gap)))
+            .filter(|(_, _, gap)| *gap <= self.tol)
+            .collect();
+        out.sort_by(|a, b| a.2.total_cmp(&b.2));
+        out
+    }
+}
+
+/// The handles of a surface loft through `sections` all drawn in 3D sketches (#34055), in
+/// `component`, with its stored `connectors` and `leave`: each section's outline, every
+/// connector the loft shows (the stored ones that resolve, and the vertex pairs its 3D section
+/// match finds by itself, [`kernel::loft_space_shown`]) and its ends, which take no angle or
+/// strength there yet. A new connector through a point (`at`) is not proposed yet: dragging a
+/// dot of one the loft found stores it.
+fn space_handles(
+    doc: &Document,
+    st: &ModelState,
+    component: u64,
+    sections: &[crate::SheetSection],
+    connectors: &[LoftConnector],
+    leave: &[Option<LoftEndLeave>; 2],
+    at: Option<&LoftHandleAt>,
+) -> Result<LoftHandles> {
+    let mut paths = Vec::with_capacity(sections.len());
+    for sec in sections {
+        paths.push(super::surface::space_section_paths(doc, st, component, sec)?);
+    }
+    let secs: Vec<kernel::SpaceLoftSection> = paths.iter().map(|(path, _)| kernel::SpaceLoftSection::Space(path.clone())).collect();
+    let joins: Vec<Vec<bool>> = vec![Vec::new(); secs.len()];
+    let outline_points: Vec<Vec<Vec3>> = paths.iter().map(|(path, _)| kernel::point_path_points(path)).collect();
+    let lookups: Vec<SpaceLookup> = paths
+        .iter()
+        .zip(&outline_points)
+        .map(|((_, curves), pts)| {
+            let length: f64 = pts.windows(2).map(|w| w[0].dist(w[1])).sum();
+            SpaceLookup { curves: curves.clone(), tol: 1e-6 * length.max(1.0) }
+        })
+        .collect();
+    // Each outline point on its curve; where two curves meet, as the start of the one that
+    // follows, and the end of the one before as `before`.
+    let outlines: Vec<LoftHandleSection> = outline_points
+        .iter()
+        .zip(&lookups)
+        .map(|(pts, l)| {
+            let on: Vec<Vec<(String, f64, f64)>> = pts.iter().map(|p| l.on(*p)).collect();
+            let outline = pts
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    let here = on.get(i).map(Vec::as_slice).unwrap_or_default();
+                    let has = |k: Option<usize>, id: &str| k.and_then(|k| on.get(k)).is_some_and(|c| c.iter().any(|(x, _, _)| x == id));
+                    let next = here.iter().find(|(id, _, _)| has(i.checked_add(1), id)).or_else(|| here.first());
+                    let before = here.iter().find(|(id, _, _)| Some(id) != next.map(|n| &n.0) && has(i.checked_sub(1), id));
+                    LoftHandlePoint {
+                        at: <[f64; 3]>::from(*p),
+                        curve: next.map(|n| n.0.clone()),
+                        fraction: next.map_or(0.0, |n| n.1),
+                        before: before.map(|(curve, fraction, _)| LoftHandleLabel { curve: curve.clone(), fraction: *fraction }),
+                    }
+                })
+                .collect();
+            let (lengths, closed) = kernel::loft_outline_lengths(pts);
+            LoftHandleSection { outline, lengths, closed }
+        })
+        .collect();
+    // A point of section `k` as the app shows it: as the outline point it is, else on its curve.
+    let label = |k: usize, p: Vec3| -> LoftHandlePoint {
+        let (Some(s), Some(l)) = (outlines.get(k), lookups.get(k)) else {
+            return LoftHandlePoint { at: <[f64; 3]>::from(p), curve: None, fraction: 0.0, before: None };
+        };
+        if let Some(o) = s.outline.iter().find(|o| Vec3::from(o.at).dist(p) <= l.tol) {
+            return LoftHandlePoint { at: <[f64; 3]>::from(p), ..o.clone() };
+        }
+        let on = l.on(p);
+        let first = on.first();
+        LoftHandlePoint { at: <[f64; 3]>::from(p), curve: first.map(|c| c.0.clone()), fraction: first.map_or(0.0, |c| c.1), before: None }
+    };
+    let connector = |stored: Option<usize>, points: Vec<LoftHandlePoint>| {
+        let places = points
+            .iter()
+            .zip(outlines.iter().zip(&outline_points))
+            .map(|(p, (s, pts))| kernel::loft_outline_place(pts, &s.lengths, Vec3::from(p.at)))
+            .collect();
+        LoftHandleConnector { stored, points, places }
+    };
+    // The stored connectors that resolve, as points in space, and why each other one does not.
+    let (mut kept, mut places, mut problems) = (Vec::new(), Vec::new(), Vec::new());
+    for (c, stored) in connectors.iter().enumerate() {
+        match space_connector(c, stored, &paths) {
+            Ok(points) => {
+                kept.push(points);
+                places.push(c);
+            }
+            Err(e) => problems.push(e.to_string()),
+        }
+    }
+    // A loft that does not match its sections with these connectors still shows them, as stored.
+    let shown = kernel::loft_space_shown(&secs, &joins, &kept).unwrap_or_else(|e| {
+        problems.push(e.to_string());
+        kept.iter().enumerate().map(|(i, points)| (Some(i), points.clone())).collect()
+    });
+    let connectors = shown
+        .into_iter()
+        .map(|(stored, points)| {
+            connector(stored.and_then(|i| places.get(i).copied()), points.iter().enumerate().map(|(k, p)| label(k, *p)).collect())
+        })
+        .collect();
+    // Each end's foot: the middle of the section's first curve, along the outline's direction.
+    let foot = |k: usize| -> Option<LoftHandlePoint> {
+        let first = outlines.get(k)?.outline.first()?.curve.clone()?;
+        let (_, path) = paths.get(k)?.1.iter().find(|(id, _)| *id == first)?;
+        let p = kernel::space_loft_curve_point(path, 0.5).ok().flatten()?;
+        Some(label(k, p))
+    };
+    let last = outlines.len().saturating_sub(1);
+    let feet = [foot(0), foot(last)];
+    let mut ends = Vec::new();
+    for (e, k) in [(0usize, 0usize), (1, last)] {
+        let Some(foot) = feet.get(e).cloned().flatten() else { continue };
+        let stored = leave.get(e).copied().flatten().unwrap_or(LoftEndLeave { angle: 0.0, strength: 1.0 });
+        let (Some(s), Some(pts)) = (outlines.get(k), outline_points.get(k)) else { continue };
+        let arrows = kernel::loft_end_arrows(&kernel::LoftArrowsGiven {
+            foot: Vec3::from(foot.at),
+            other: feet.get(1 - e.min(1)).cloned().flatten().map(|f| Vec3::from(f.at)),
+            leaving: None,
+            normal: None,
+            tangent: None,
+            outward: None,
+            outline: pts,
+            lengths: &s.lengths,
+        });
+        ends.push(LoftHandleEnd {
+            foot,
+            leaving: None,
+            speed: None,
+            tangent: None,
+            normal: None,
+            outward: None,
+            angle: stored.angle,
+            strength: stored.strength,
+            angle_refused: Some(SPACE_TAKES_NO_LEAVE.to_string()),
+            strength_refused: Some(SPACE_TAKES_NO_LEAVE.to_string()),
+            direction: arrows.map(|(d, _)| <[f64; 3]>::from(d)),
+            side: arrows.and_then(|(_, s)| s).map(<[f64; 3]>::from),
+        });
+    }
+    if at.is_some() {
+        problems.push("a new connector: not supported yet on a surface loft through 3D sketch curves: drag a dot the loft shows to store one".into());
+    }
+    Ok(LoftHandles { sections: outlines, connectors, ends, proposed: None, problems })
+}
+
+/// Stored connector `c`'s points on sections drawn in 3D sketches (`paths`, as
+/// [`super::surface::space_section_paths`] gives them), in space: the point of each named curve
+/// at the stored fraction of its parameter.
+fn space_connector(c: usize, connector: &LoftConnector, paths: &[(kernel::PointPath, Vec<(String, kernel::PointPath)>)]) -> Result<Vec<Vec3>> {
+    if connector.points.len() != paths.len() {
+        return Err(DocError::Invalid(format!(
+            "loft connector {} has {} points: it needs one on each of the {} sections, in order",
+            c + 1,
+            connector.points.len(),
+            paths.len()
+        )));
+    }
+    connector
+        .points
+        .iter()
+        .zip(paths)
+        .enumerate()
+        .map(|(s, (point, (_, curves)))| {
+            if !(point.at.is_finite() && (0.0..=1.0).contains(&point.at)) {
+                return Err(DocError::Invalid(format!("loft connector {}'s point on section {} must be at a fraction from 0 to 1", c + 1, s + 1)));
+            }
+            let id = &point.curve;
+            let lost = || DocError::LoftConnectorLost { connector: c, section: s, what: format!("curve `{id}`") };
+            let (_, path) = curves.iter().find(|(k, _)| k == id).ok_or_else(lost)?;
+            kernel::space_loft_curve_point(path, point.at)?.ok_or_else(lost)
+        })
+        .collect()
 }

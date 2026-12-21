@@ -2180,6 +2180,20 @@ pub fn space_loft_curve_point(
     solidcore::sweep::loft_sections::open::space_curve_point(spans, fraction).map(Into::into)
 }
 
+/// The fraction (0 to 1) of a curve drawn as the spans `spans` nearest `point`, each span an
+/// equal share (the inverse of [`space_loft_curve_point`]), and the distance there. `None` for
+/// no spans (the kernel's `sweep::loft_sections::open::space_curve_fraction`).
+///
+/// # Errors
+/// [`Error::Argument`] for a point that is not finite or a span that does not evaluate.
+pub fn space_loft_curve_fraction(
+    spans: &[cad_geom::path::PathSpan],
+    point: [f64; 3],
+) -> Result<Option<(f64, f64)>> {
+    solidcore::sweep::loft_sections::open::space_curve_fraction(spans, point.into())
+        .map_err(argument_or_status)
+}
+
 /// The point of `section` as given nearest `point` (in space): its piece and the fraction of
 /// that piece's own parameter, and the distance (off the plane included). `None` for a section
 /// with no pieces (the kernel's `sweep::loft_sections::points::section_point_nearest`).

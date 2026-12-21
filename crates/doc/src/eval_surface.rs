@@ -2609,6 +2609,38 @@ fn space_loft_sections(
     Ok((secs, joins))
 }
 
+/// A loft section drawn in a 3D sketch as the loft through 3D sketch curves takes it, in the
+/// frame of `component`: the path of its curves end to end, and each of its curves' own path in
+/// the curve's drawn direction (the parameter a connector's point on it is stored on), in the
+/// order the section names them.
+///
+/// # Errors
+/// A section that is not one chain of curves meeting end to end, or names a curve its sketch
+/// does not have.
+pub(super) fn space_section_paths(
+    doc: &Document,
+    st: &ModelState,
+    component: u64,
+    sec: &SheetSection,
+) -> Result<(kernel::PointPath, Vec<(String, kernel::PointPath)>)> {
+    if sec.profiles.is_some() {
+        return Err(loft_section_chain_error());
+    }
+    let raw = loft_section_sketch(doc, st, sec)?;
+    let mapped = path_in_frame(doc, raw, component)?;
+    let nowhere = Vec3::new(f64::NAN, f64::NAN, f64::NAN);
+    let path = path_points(&curves_in(mapped.as_ref(), &sec.curves), nowhere)?.ok_or_else(loft_section_chain_error)?;
+    let curves = sec
+        .curves
+        .iter()
+        .map(|id| {
+            let own = path_points(&curves_in(mapped.as_ref(), std::slice::from_ref(id)), nowhere)?.ok_or_else(loft_section_chain_error)?;
+            Ok((id.clone(), own))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok((path, curves))
+}
+
 /// Each of a surface loft's `connectors` as a point in space on every section (#34055), for
 /// [`kernel::loft_sheet_space_connected`]: on a section drawn in a 3D sketch, the point of its
 /// curve at the fraction `at` of that curve's parameter, in the curve's drawn direction (each
