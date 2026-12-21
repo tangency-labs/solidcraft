@@ -4573,8 +4573,9 @@ impl Body {
     /// orientation. A mesh body gives one face measured on its stored facets. The chord argument
     /// is retained for callers and has no effect on either measurement.
     ///
-    /// A body held by another kernel needs a canonical B-rep export when solidcore cannot read
-    /// its own form directly. A refused export or failed integration returns an error.
+    /// An unmeasurable face retains its index with zero area, a zero centroid and no normal.
+    /// A partition still has its area and centroid. Cancellation and body-level errors, such as
+    /// a refused canonical export from another kernel, propagate.
     pub fn faces(&self, _tol: f64) -> Result<Vec<FaceInfo>> {
         if crate::watch::stopped() {
             return Err(KernelError::Stopped("face measurement cancelled".into()));
@@ -4593,13 +4594,18 @@ impl Body {
                         if crate::watch::stopped() {
                             return Err(KernelError::Stopped("face measurement cancelled".into()));
                         }
-                        let (area, centroid) =
-                            body.face_centroid(index)?.ok_or_else(|| KernelError::Failed(format!("face {index}: area centroid unavailable")))?;
+                        let unmeasured = FaceInfo { index, area: 0.0, centroid: Vec3::ZERO, plane_normal: None };
+                        let (area, centroid) = match body.face_centroid(index) {
+                            Ok(Some(measured)) => measured,
+                            Err(error @ KernelError::Stopped(_)) => return Err(error),
+                            Ok(None) | Err(_) => return Ok(unmeasured),
+                        };
                         let plane_normal = match ops.face_plane_normal(order, index) {
                             Ok(normal) => normal.map(|normal| v3(normal.value)),
                             // A partition has area but no outward side.
                             Err(solidcore_ops::Error::Unsupported(_)) => None,
-                            Err(error) => return Err(ops_failure("flat face normal", error)),
+                            Err(error) if ops_stopped(&error) => return Err(ops_failure("flat face normal", error)),
+                            Err(_) => return Ok(unmeasured),
                         };
                         Ok(FaceInfo { index, area, centroid, plane_normal })
                     })
