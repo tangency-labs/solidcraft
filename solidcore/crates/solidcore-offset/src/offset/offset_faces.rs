@@ -2659,7 +2659,26 @@ fn collapsed_round_rim(
     open: &[FaceId],
     wall: f64,
 ) -> Result<Vec<FaceId>> {
+    use crate::surface::procedural_blend::{exact::ExactClass, BlendRef};
     use std::collections::BTreeMap;
+
+    // A straight section only has plane supports. Inspect possible nested
+    // collapses only when a circular-spine round can reach its collapse.
+    let mut has_circular_section = false;
+    for &f in faces {
+        k.check_cancelled(OP)?;
+        let definition =
+            crate::topology::face::p2::surface(b, f)?.and_then(Surface::procedural_blend);
+        if matches!(definition, Some(BlendRef::Exact { round, .. })
+            if round.order() == 1 && round.class() == ExactClass::Circle && round.radius() <= wall)
+        {
+            has_circular_section = true;
+            break;
+        }
+    }
+    if !has_circular_section {
+        return Ok(Vec::new());
+    }
 
     let mut rounds = BTreeMap::new();
     for &f in faces {
@@ -2688,13 +2707,12 @@ fn collapsed_round_rim(
             continue;
         }
         let edges = face_edges(b, cap)?;
-        let ring = edges
-            .iter()
-            .map(|&e| face_across(b, e, cap))
-            .collect::<Result<Vec<_>>>()?;
         let mut members = Vec::new();
-        let mut rides_on_round = false;
-        for neighbour in ring.into_iter().flatten() {
+        let mut has_collapsed_support = false;
+        for &edge in &edges {
+            let Some(neighbour) = face_across(b, edge, cap)? else {
+                break;
+            };
             let Some(&[a, z]) = rounds.get(&neighbour) else {
                 break;
             };
@@ -2708,10 +2726,10 @@ fn collapsed_round_rim(
             if members.contains(&neighbour) {
                 break;
             }
-            rides_on_round |= rounds.contains_key(&other);
+            has_collapsed_support |= rounds.contains_key(&other);
             members.push(neighbour);
         }
-        if rides_on_round && members.len() == edges.len() {
+        if has_collapsed_support && members.len() == edges.len() {
             rims.extend(members);
         }
     }
@@ -2751,9 +2769,8 @@ fn inside_round_supports(
     } else {
         residual.is_positive() && !is_radius_supported(residual.hi, tol)
     };
-    if !(tol.is_finite() && tol > 0.0 && wall >= 2.0 * tol && residual.is_finite() && removes_round)
-        || !inside_round_turn_fits(k, s, radius, tol)?
-    {
+    let resolved = tol.is_finite() && tol > 0.0 && wall >= 2.0 * tol && residual.is_finite();
+    if !(resolved && removes_round && inside_round_turn_fits(k, s, radius, tol)?) {
         return Ok(None);
     }
     let id = identify_fillet(
