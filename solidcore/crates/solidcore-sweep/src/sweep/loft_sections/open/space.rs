@@ -171,7 +171,7 @@ impl OpenSeg for PathSpan {
         }
     }
     fn cut(&self, ts: &[f64]) -> Option<Vec<Self>> {
-        let mut out = Vec::with_capacity(ts.len() + 1);
+        let mut out = Vec::new();
         let (mut rest, mut done) = (*self, 0.0);
         for &t in ts {
             if !(t > done && t < 1.0) {
@@ -189,11 +189,37 @@ impl OpenSeg for PathSpan {
     fn reversed(&self) -> Self {
         PathSpan::reversed(self)
     }
+    /// Each end's own direction, as a planar piece's is found: the derivative there, else (a
+    /// Bézier whose end derivative vanishes) towards the first control point apart from that
+    /// end, else along the chord.
     fn direction(&self, end: bool) -> Vec3 {
-        self.tangents().map_or_else(
-            || Vec3::new(0.0, 0.0, 0.0),
-            |(s, e)| v3(if end { e } else { s }),
-        )
+        let unit = |q: Vec3| {
+            let l = q.length();
+            (l > 0.0 && l.is_finite()).then(|| q * (1.0 / l))
+        };
+        let own = match *self {
+            PathSpan::Bezier(b) => b
+                .derivative(if end { 1.0 } else { 0.0 })
+                .and_then(|d| unit(v3(d)))
+                .or_else(|| {
+                    let c: Vec<Vec3> = b
+                        .ctrl()
+                        .iter()
+                        .filter_map(|h| h.project())
+                        .map(v3)
+                        .collect();
+                    if end {
+                        let last = *c.last()?;
+                        c.iter().rev().skip(1).find_map(|q| unit(last - *q))
+                    } else {
+                        let first = *c.first()?;
+                        c.iter().skip(1).find_map(|q| unit(*q - first))
+                    }
+                }),
+            _ => self.tangents().map(|(s, e)| v3(if end { e } else { s })),
+        };
+        own.or_else(|| unit(v3(PathSpan::end(self)) - v3(PathSpan::start(self))))
+            .unwrap_or_else(|| Vec3::new(0.0, 0.0, 0.0))
     }
     fn nearest(&self, p: Self::At) -> (f64, f64) {
         const SAMPLES: usize = 64;
@@ -319,7 +345,7 @@ pub fn space_section_point_nearest(
     }
     let mut best: Option<(usize, f64, f64)> = None;
     for (i, s) in section.spans.iter().enumerate() {
-        let s = plain(s).ok_or_else(not_evaluated)?;
+        let s = plain(s).filter(OpenSeg::finite).ok_or_else(not_evaluated)?;
         let (t, gap) = s.nearest(point);
         if best.is_none_or(|b| gap < b.2) {
             best = Some((i, t, gap));
@@ -705,6 +731,14 @@ mod tests {
             "{p:?} {d}"
         );
         assert!(space_section_point_nearest(&s, v(f64::NAN, 0., 0.)).is_err());
+        // A piece that runs to a point that is not finite does not evaluate, wherever it is.
+        let bad = SpaceSection {
+            spans: vec![
+                line(v(0., 0., 0.), v(f64::NAN, 0., 0.)),
+                line(v(0., 0., 0.), v(10., 0., 0.)),
+            ],
+        };
+        assert!(space_section_point_nearest(&bad, v(3., 4., 0.)).is_err());
         assert!(
             space_section_point_nearest(&SpaceSection { spans: vec![] }, v(0., 0., 0.))
                 .unwrap()
@@ -732,5 +766,27 @@ mod tests {
         ));
         assert!(space_curve_point(&s.spans, f64::NAN).is_none());
         assert!(space_curve_point(&[], 0.5).is_none());
+    }
+
+    /// Each end of a piece has its own direction. The cubic with control points (0,0,0) twice,
+    /// (10,0,0) and (20,0,0) has no derivative at its start (3 (P1 - P0) = 0), so its start runs
+    /// towards the first control point apart from it, along +x; its end's derivative is
+    /// 3 (P3 - P2) = (30,0,0), along +x too. A line's ends both run along it, and a line of no
+    /// length has no direction.
+    #[test]
+    fn each_end_of_a_piece_in_space_has_its_own_direction() {
+        let x = Vec3::new(1.0, 0.0, 0.0);
+        let close = |a: Vec3, b: Vec3| a.distance(b) < 1e-12;
+        let c = PathSpan::Bezier(
+            SpaceBezier::cubic([v(0., 0., 0.), v(0., 0., 0.), v(10., 0., 0.), v(20., 0., 0.)])
+                .unwrap(),
+        );
+        assert!(close(c.direction(false), x), "{:?}", c.direction(false));
+        assert!(close(c.direction(true), x), "{:?}", c.direction(true));
+        let l = line(v(1., 2., 3.), v(1., 2., 7.));
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        assert!(close(l.direction(false), z) && close(l.direction(true), z));
+        let dot = line(v(1., 2., 3.), v(1., 2., 3.));
+        assert!(close(dot.direction(false), Vec3::new(0.0, 0.0, 0.0)));
     }
 }
