@@ -4618,8 +4618,14 @@ impl SolveApp {
     }
 
     /// Edit Feature started without a feature (a key, command search): the one selected feature,
-    /// else a status line asking for one.
+    /// else a status line asking for one. While a change to the design is still being worked out
+    /// (a Cancel Sketch or Finish Sketch rebuilding the history), it waits and says so: opening
+    /// the editor first would take the sketch as it was, and a cancelled sketch's changes with it.
     fn start_feature_edit(&mut self) {
+        if self.deferred.is_some() {
+            self.set_status(tr!(self, "ui.edit_in_place_wait").to_owned(), true);
+            return;
+        }
         match timeline::selected_feature_ids(self).as_slice() {
             [id] => self.edit_feature(*id),
             _ => self.set_status(tr!(self, "timeline.select_one_feature").to_owned(), true),
