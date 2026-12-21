@@ -182,6 +182,30 @@ fn representation_params(e: &Entity) -> Option<&[Param]> {
 /// translation), millimetres.
 type M4 = [[f64; 4]; 4];
 
+/// The diagonal (mm) of the exact box past which a body may be too large to measure: the kernel's
+/// mass integration refuses a volume above 1e18 mm³ (a hundredth of its `BIG_DOUBLE`), and a box
+/// of diagonal `d` holds at most `(d / sqrt 3)³`, which is 1e18 at 1.7321e6.
+const MEASURE_REACH_MM: f64 = 1.7321e6;
+
+/// Why `body` cannot be measured for its size, `None` when it can (or is plainly small enough).
+/// Only a body with a long enough box diagonal is measured here, so the usual import pays
+/// nothing. A part this large is nearly always a file whose length unit is larger than its part
+/// (miles or kilometres for a part drawn in millimetres): the measure, the check on its volume
+/// and every operation that reads it would fail with an error that names no cause.
+fn too_large_to_measure(body: &Body) -> Option<String> {
+    let bounds = body.exact_bounds().ok()?;
+    if bounds.diagonal().is_nan() || bounds.diagonal() <= MEASURE_REACH_MM {
+        return None;
+    }
+    let refusal = crate::measure_mass(body).err()?;
+    let size = bounds.size();
+    Some(format!(
+        "its box is {:.3e} x {:.3e} x {:.3e} mm, too large to measure ({refusal}), so its volume, mass and checks that need them will fail; \
+         the file's length unit may be larger than the part (kilometres or miles for a part drawn in millimetres)",
+        size.x, size.y, size.z
+    ))
+}
+
 const IDENTITY: M4 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
 
 /// `a · b`.
@@ -851,6 +875,14 @@ impl Reader {
 
     fn units_of(&mut self, rep: u64) -> Units {
         let ctx = self.reps.get(&rep).and_then(|r| r.1);
+        // A context's length unit that the file leaves out or cannot be read is said once, when
+        // the context is first read; its lengths still read as they always have.
+        if let Some(id) = ctx
+            && !self.units.contains_key(&id)
+            && let Some(why) = solidcore_step::units::length_unit_note(&self.ex, id)
+        {
+            self.note(IssueKind::File, None, 0, format!("representation context #{id}: {why}"));
+        }
         context_units(&self.ex, ctx, &mut self.units)
     }
 
@@ -1364,6 +1396,9 @@ impl Reader {
                         } else {
                             format!("solid '{name}'")
                         };
+                        if let Some(why) = too_large_to_measure(&body) {
+                            self.note(IssueKind::File, Some(item), 0, format!("{what}: {why}"));
+                        }
                         if let Some(refused) = body.smlib_refusal() {
                             let at = refused.face.map(|f| format!(" (face {})", f + 1)).unwrap_or_default();
                             let msg = format!("{what}: needs repair before it can be modelled: {}{at}", refused.why);
@@ -1560,7 +1595,6 @@ impl Reader {
         let mut fields = ProductFields::default();
         let Some(pd_e) = self.ex.get(pd) else { return fields };
         let p = pd_e.params();
-        fields.pd_id = text_param(p.first());
         fields.pd_description = text_param(p.get(1));
         let Some(pdf) = p.get(2).and_then(Param::as_ref_id).and_then(|id| self.ex.get(id)) else { return fields };
         let pp = pdf.params();
@@ -1593,14 +1627,13 @@ impl Reader {
             props.insert(key, value);
         }
         let part_number = [
-            fields.pd_id.as_str(),
-            fields.product_id.as_str(),
-            props.get("part_number").map(String::as_str).unwrap_or(""),
-            props.get("drawing_number").map(String::as_str).unwrap_or(""),
+            (fields.product_id.as_str(), false),
+            (props.get("part_number").map(String::as_str).unwrap_or(""), true),
+            (props.get("drawing_number").map(String::as_str).unwrap_or(""), true),
         ]
         .into_iter()
-        .find(|v| usable_identifier(v) && metadata_text_ok(v))
-        .map(str::to_string);
+        .find(|(v, explicit)| !placeholder_identifier(v) && (*explicit || !generic_name(v)) && metadata_text_ok(v))
+        .map(|(v, _)| v.to_string());
         let description = [
             fields.pd_description.as_str(),
             fields.product_description.as_str(),
@@ -1612,7 +1645,7 @@ impl Reader {
         .map(str::to_string);
         let revision = props.get("revision").filter(|v| usable_identifier(v) && metadata_text_ok(v)).cloned().or_else(|| {
             let id = fields.formation_id.trim();
-            (usable_identifier(id) && metadata_text_ok(id) && Some(id) != part_number.as_deref()).then(|| id.to_string())
+            (usable_identifier(id) && metadata_text_ok(id)).then(|| id.to_string())
         });
         let material = props.get("material").filter(|v| !v.trim().is_empty()).cloned();
         let finish = props.get("finish").filter(|v| !v.trim().is_empty()).cloned();
@@ -1848,7 +1881,6 @@ impl Reader {
 /// The product definition's own fields, as the file gives them.
 #[derive(Default)]
 struct ProductFields {
-    pd_id: String,
     pd_description: String,
     formation_id: String,
     formation_description: String,
@@ -1953,11 +1985,14 @@ fn usable(text: &str) -> bool {
 fn placeholder_identifier(n: &str) -> bool {
     let n = n.trim();
     let lower = n.to_ascii_lowercase();
-    generic_name(n) || lower.contains("step translator") || lower.contains("step processor") || n.eq_ignore_ascii_case("none")
+    n.is_empty()
+        || lower.contains("step translator")
+        || lower.contains("step processor")
+        || ["none", "unknown", "any"].iter().any(|v| n.eq_ignore_ascii_case(v))
 }
 
 fn usable_identifier(text: &str) -> bool {
-    !placeholder_identifier(text)
+    !generic_name(text) && !placeholder_identifier(text)
 }
 
 /// A metadata text: at most [`METADATA_MAX_TEXT_BYTES`], with line breaks and tabs but no other

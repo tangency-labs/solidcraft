@@ -690,6 +690,9 @@ pub struct FillOptions {
     /// The depth (measured from the deeper toe along the depth normal, or from the chord);
     /// `None` fills the whole channel.
     pub depth: Option<f64>,
+    /// The face's toes run out this far past each toe along its side, a circle tangent to the
+    /// side and to the face; `None` keeps them sharp. Not with [`Contour::ConvexBlended`].
+    pub run_out: Option<f64>,
 }
 
 /// What a caller may want to report about a channel fill that built. A copy of solidcore's,
