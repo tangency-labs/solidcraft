@@ -3059,8 +3059,8 @@ impl UnusedEdges {
 
     /// The first edge left in input order.
     fn first(&mut self) -> Option<EdgeId> {
-        while let Some(&e) = self.order.get(self.next) {
-            if self.copy[self.next] >= self.taken.get(&e).copied().unwrap_or(0) {
+        while let (Some(&e), Some(&copy)) = (self.order.get(self.next), self.copy.get(self.next)) {
+            if copy >= self.taken.get(&e).copied().unwrap_or(0) {
                 return Some(e);
             }
             self.next += 1;
@@ -3517,16 +3517,17 @@ mod tests {
             let n = two.len();
             cases.push((0..n).map(|i| two[(i * step) % n]).collect());
         }
+        // The refusals differ only in the line that made them.
+        let shown = |result: Result<()>| {
+            let text = format!("{result:?}");
+            text.split(", origin:").next().unwrap_or_default().to_owned()
+        };
         for case in cases {
             let (mut new, mut new_starts) = (case.clone(), vec![9]);
             let (mut old, mut old_starts) = (case.clone(), vec![9]);
             let new_result = fix_edge_chain_list(&b, &mut new, &mut new_starts);
             let old_result = fix_edge_chain_list_by_list(&b, &mut old, &mut old_starts);
-            assert_eq!(
-                format!("{new_result:?}"),
-                format!("{old_result:?}"),
-                "{case:?}"
-            );
+            assert_eq!(shown(new_result), shown(old_result), "{case:?}");
             assert_eq!(new, old, "{case:?}");
             assert_eq!(new_starts, old_starts, "{case:?}");
         }
