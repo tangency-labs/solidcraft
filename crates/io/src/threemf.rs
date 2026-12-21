@@ -1507,7 +1507,16 @@ pub fn read_3mf(bytes: &[u8]) -> Result<(Vec<MeshObject>, Vec<String>)> {
         }
     }
     if out.is_empty() {
-        return bad(warnings.first().cloned().unwrap_or_else(|| "no meshes to build".into()));
+        // The slice-stack note leads `warnings` when there is one; the failure itself comes after it,
+        // and both are said.
+        let note = usize::from(slice_stacks > 0);
+        let message = match (warnings.get(note), warnings.first()) {
+            (Some(failure), Some(first)) if note == 1 => format!("{failure} ({first})"),
+            (Some(failure), _) => failure.clone(),
+            (None, Some(first)) => first.clone(),
+            (None, None) => "no meshes to build".into(),
+        };
+        return bad(message);
     }
     Ok((out, warnings))
 }
@@ -2237,6 +2246,9 @@ pub(crate) mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains(note), "{error}");
+        // A build item that names an object the package does not have keeps its own cause in the error.
+        let error = read_3mf(&package(&model("", "<s:slicestack id=\"8\"/>").replace("objectid=\"1\"", "objectid=\"9\""), None)).unwrap_err().to_string();
+        assert!(error.contains("missing object 9") && error.contains(note), "{error}");
         // A vertex that is no part of a stack is still one outside an object.
         let error = read_3mf(&package(&model("", r#"<vertex x="0" y="0" z="0"/>"#), None)).unwrap_err().to_string();
         assert!(error.contains("vertex outside an object"), "{error}");
