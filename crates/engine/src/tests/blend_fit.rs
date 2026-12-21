@@ -1259,3 +1259,49 @@ fn a_reduced_top_round_saved_by_0_67_1_says_it_came_out_differently() {
     run(&mut opened, "edit.undo", json!({}));
     assert!((volume(&mut opened) - now).abs() < 1e-6, "rebuilt as built here: {} vs {now}", volume(&mut opened));
 }
+
+/// The design of `strip-round-reduce-0.69.0.sc`: a 20 cube whose back-left upright edge is
+/// chamfered 0.2, the chamfer's two upright edges (the 0.2828 wide strip's) then rounded 0.4 with
+/// fit reduce.
+fn strip_round(s: &mut Session) {
+    run(s, "solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 20, "body_name": "Block"}));
+    run(s, "solid.chamfer", json!({"edges": [[0, 20, 10]], "distance": 0.2}));
+    run(s, "solid.fillet", json!({"edges": [[0.2, 20, 10], [0, 19.8, 10]], "radius": 0.4, "fit": "reduce", "name": "Strip round"}));
+}
+
+/// SolidCraft 0.69.0 saved `strip-round-reduce-0.69.0.sc` from the design above. It refused the
+/// rounds of 0.4 (their bands on the 135 degree edges, 0.4 tan(pi/8) = 0.1657 each, together pass
+/// the strip's 0.2828) and reduced them to 0.3414, two separate rounds: the block then
+/// 8000 - 20 (0.2^2 / 2 + 2 x 0.3414^2 (tan(pi/8) - pi/8)) = 7999.4997. This build swallows the
+/// strip (the blend family's pending result version, `blend-strip-swallowed-by-both-edges.txt`):
+/// 0.4 is past 0.2 / (2 - sqrt 2) = 0.3414, so the ball clears the strip and 0.4 builds as asked,
+/// the round of the cube's corner as if the strip were not there, 8000 - 20 (1 - pi/4) 0.4^2,
+/// nothing reduced. Opened, the saved block is shown as saved, the rebuild says it came out
+/// differently and keeps it, and Undo shows it rebuilt, as the design built fresh here.
+#[test]
+fn a_reduced_strip_round_saved_by_0_69_0_says_it_came_out_differently() {
+    let saved_volume = 7999.499696083204;
+    let reduced = 0.3414_f64;
+    let saved_want = 8000.0 - 20.0 * (0.2 * 0.2 / 2.0 + 2.0 * reduced * reduced * ((PI / 8.0).det_tan() - PI / 8.0));
+    assert!((saved_volume - saved_want).abs() < 1e-9, "0.69.0's body is the two reduced rounds: {saved_want}");
+
+    let mut fresh = Session::default();
+    strip_round(&mut fresh);
+    let now = volume(&mut fresh);
+    let want = 8000.0 - 20.0 * (1.0 - PI / 4.0) * 0.4 * 0.4;
+    assert!((now - want).abs() < 1e-9, "the corner's round of 0.4: {now} vs {want}");
+    let round = fresh.model.results.iter().find(|r| r.name == "Strip round").expect("the round");
+    assert!(round.error.is_none() && round.warning.is_none(), "nothing reduced: {:?}", round.warning);
+
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/strip-round-reduce-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!((volume(&mut opened) - saved_volume).abs() < 1e-6, "shown as 0.69.0 saved it at first");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&mut opened) - saved_volume).abs() < 1e-6, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    assert!((volume(&mut opened) - now).abs() < 1e-6, "rebuilt as built here: {} vs {now}", volume(&mut opened));
+    let round = opened.model.results.iter().find(|r| r.name == "Strip round").expect("the round");
+    assert!(round.error.is_none() && round.warning.is_none(), "rebuilt with nothing reduced: {:?}", round.warning);
+}
