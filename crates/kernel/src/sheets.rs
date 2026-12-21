@@ -14,7 +14,7 @@ use std::sync::Arc;
 use solidcraft_kernel_api::record::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::{Axis2, BackendError, HeldBody, HeldKernel, RailFit};
 
-use crate::{Body, PathSeg, PointPath, Result, SweepControl};
+use crate::{Body, PathSeg, PointPath, Result, SweepOptions};
 use solidcraft_kernel_solidcore as adapter;
 use solidcraft_kernel_solidcore::{adopt, checks};
 
@@ -124,9 +124,9 @@ pub fn revolve_sheet_legacy_sides(plane: &Plane, chains: &[Vec<Seg2>], axis_orig
 }
 
 /// The sheet sweep a registered kernel makes of `chains` along `path` ([`held_sheet`]).
-fn held_sweep(plane: &Plane, chains: &[Vec<Seg2>], path: &[PathSeg], ctl: &SweepControl) -> Option<Result<Body>> {
+fn held_sweep(plane: &Plane, chains: &[Vec<Seg2>], path: &[PathSeg], ctl: &SweepOptions) -> Option<Result<Body>> {
     let check = || checks::sweep_sheet(plane, chains, path, ctl);
-    held_sheet("sweep sheet", check, |k| k.sweep_sheet(plane, chains, &adopt::sweep_path(path), &adopt::sweep_options(ctl)))
+    held_sheet("sweep sheet", check, |k| k.sweep_sheet(plane, chains, &adopt::sweep_path(path), ctl))
 }
 
 /// A surface swept from chains of sketch segments on `plane` along a path that starts near them
@@ -135,14 +135,14 @@ fn held_sweep(plane: &Plane, chains: &[Vec<Seg2>], path: &[PathSeg], ctl: &Sweep
 /// # Errors
 /// The kernel's refusal (an empty path, a chain with a gap).
 pub fn sweep_sheet(plane: &Plane, chains: &[Vec<Seg2>], path: &[PathSeg]) -> Result<Body> {
-    sweep_sheet_with(plane, chains, path, &SweepControl::default())
+    sweep_sheet_with(plane, chains, path, &SweepOptions::default())
 }
 
 /// [`sweep_sheet`] with sweep options ([`adapter::sweep_sheet_with`]).
 ///
 /// # Errors
 /// As [`sweep_sheet`], and options solidcore does not take.
-pub fn sweep_sheet_with(plane: &Plane, chains: &[Vec<Seg2>], path: &[PathSeg], ctl: &SweepControl) -> Result<Body> {
+pub fn sweep_sheet_with(plane: &Plane, chains: &[Vec<Seg2>], path: &[PathSeg], ctl: &SweepOptions) -> Result<Body> {
     let _ = crate::which(solidcraft_kernel_api::OpKind::Sweep);
     if let Some(made) = held_sweep(plane, chains, path, ctl) {
         return made;
@@ -155,7 +155,7 @@ pub fn sweep_sheet_with(plane: &Plane, chains: &[Vec<Seg2>], path: &[PathSeg], c
 ///
 /// # Errors
 /// As [`sweep_sheet_with`].
-pub fn sweep_sheet_whole_curves(plane: &Plane, chains: &[Vec<Seg2>], path: &[PathSeg], ctl: &SweepControl, one_curve: OneCurve<'_>) -> Result<Body> {
+pub fn sweep_sheet_whole_curves(plane: &Plane, chains: &[Vec<Seg2>], path: &[PathSeg], ctl: &SweepOptions, one_curve: OneCurve<'_>) -> Result<Body> {
     let _ = crate::which(solidcraft_kernel_api::OpKind::Sweep);
     if let Some(made) = held_sweep(plane, chains, path, ctl) {
         return made;
@@ -171,7 +171,7 @@ pub fn sweep_sheet_point_path_whole_curves(
     plane: &Plane,
     chains: &[Vec<Seg2>],
     path: &PointPath,
-    ctl: &SweepControl,
+    ctl: &SweepOptions,
     one_curve: OneCurve<'_>,
 ) -> Result<Body> {
     sweep_sheet_whole_curves(plane, chains, &adopt::point_path_segs(path)?, ctl, one_curve)
@@ -183,14 +183,14 @@ pub fn sweep_sheet_point_path_whole_curves(
 /// # Errors
 /// As [`sweep_sheet`], and fewer than two points.
 pub fn sweep_sheet_points(plane: &Plane, chains: &[Vec<Seg2>], path: &[Vec3]) -> Result<Body> {
-    sweep_sheet_points_with(plane, chains, path, &SweepControl::default())
+    sweep_sheet_points_with(plane, chains, path, &SweepOptions::default())
 }
 
 /// [`sweep_sheet_points`] with sweep options.
 ///
 /// # Errors
 /// As [`sweep_sheet_points`].
-pub fn sweep_sheet_points_with(plane: &Plane, chains: &[Vec<Seg2>], path: &[Vec3], ctl: &SweepControl) -> Result<Body> {
+pub fn sweep_sheet_points_with(plane: &Plane, chains: &[Vec<Seg2>], path: &[Vec3], ctl: &SweepOptions) -> Result<Body> {
     sweep_sheet_with(plane, chains, &adopt::polyline_path(path)?, ctl)
 }
 
@@ -199,7 +199,7 @@ pub fn sweep_sheet_points_with(plane: &Plane, chains: &[Vec<Seg2>], path: &[Vec3
 ///
 /// # Errors
 /// As [`sweep_sheet_with`], and a path that is not finite.
-pub fn sweep_sheet_point_path_with(plane: &Plane, chains: &[Vec<Seg2>], path: &PointPath, ctl: &SweepControl) -> Result<Body> {
+pub fn sweep_sheet_point_path_with(plane: &Plane, chains: &[Vec<Seg2>], path: &PointPath, ctl: &SweepOptions) -> Result<Body> {
     sweep_sheet_with(plane, chains, &adopt::point_path_segs(path)?, ctl)
 }
 

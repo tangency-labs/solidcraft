@@ -1,0 +1,38 @@
+{
+  "en": {
+    "ui.weld.symbol_reset": "Reset position",
+    "ui.weld.symbol_reset_tip": "Put the symbol on the model back where it starts"
+  },
+  "ar": {
+    "ui.weld.symbol_reset": "إعادة تعيين موضع رمز اللحام",
+    "ui.weld.symbol_reset_tip": "إعادة الرمز على النموذج إلى موضعه الأصلي"
+  },
+  "de": {
+    "ui.weld.symbol_reset": "Position des Schweißsymbols zurücksetzen",
+    "ui.weld.symbol_reset_tip": "Das Symbol am Modell an seine Ausgangsposition zurücksetzen"
+  },
+  "eu": {
+    "ui.weld.symbol_reset": "Berrezarri soldadura-sinboloaren posizioa",
+    "ui.weld.symbol_reset_tip": "Ereduko sinboloa hasierako lekura itzuli"
+  },
+  "he": {
+    "ui.weld.symbol_reset": "איפוס מיקום סמל הריתוך",
+    "ui.weld.symbol_reset_tip": "החזרת הסמל שעל הדגם למקומו ההתחלתי"
+  },
+  "ja": {
+    "ui.weld.symbol_reset": "溶接記号の位置をリセット",
+    "ui.weld.symbol_reset_tip": "モデル上の記号を最初の位置に戻します"
+  },
+  "ko": {
+    "ui.weld.symbol_reset": "용접 기호 위치 초기화",
+    "ui.weld.symbol_reset_tip": "모델의 기호를 처음 위치로 되돌립니다"
+  },
+  "vi": {
+    "ui.weld.symbol_reset": "Đặt lại vị trí ký hiệu hàn",
+    "ui.weld.symbol_reset_tip": "Đưa ký hiệu trên mô hình về vị trí ban đầu"
+  },
+  "zh": {
+    "ui.weld.symbol_reset": "重置焊接符号位置",
+    "ui.weld.symbol_reset_tip": "将模型上的符号放回初始位置"
+  }
+}

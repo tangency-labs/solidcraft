@@ -133,6 +133,7 @@ use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::tol::is_zero;
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::geom::vector3d::{sqrt, Point3, Vec3};
+use crate::intersect::surface_drop_lib::knot_lines::KnotLines;
 use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::{
@@ -643,6 +644,10 @@ pub struct SpanAccuracy {
 pub struct SurfaceIntersector<'s> {
     /// `m_cpSurface`.
     surfaces: [&'s Surface; 2],
+    /// Interior C0 lines of the B-spline patches, in the trace domains.
+    pub(super) trace_knot_lines: [Option<KnotLines>; 2],
+    /// The departing side of a knot crossing, kept until the tracer accepts the arriving point.
+    pub(super) knot_departure: Option<(TsectId, TsectPnt)>,
     /// `m_vUVDomain`: the domain of each surface.
     pub uv_domains: [Extent2d; 2],
     /// `m_bClosedU`.
@@ -936,8 +941,14 @@ impl<'s> SurfaceIntersector<'s> {
             }
         };
 
+        let trace_knot_lines = [surface1, surface2].map(|surface| {
+            (from_fillet_intersector || !matches!(surface.kind(), SurfaceKind::BSpline(_)))
+                .then(KnotLines::none)
+        });
         Ok(Self {
             surfaces: [surface1, surface2],
+            trace_knot_lines,
+            knot_departure: None,
             uv_domains: [surf1_uv_domain, surf2_uv_domain],
             closed_u: [closed_u0, closed_u1],
             closed_v: [closed_v0, closed_v1],
@@ -1542,7 +1553,7 @@ impl<'s> SurfaceIntersector<'s> {
         // Not upstream (#16669): the samples above are clamped to the domains and see five
         // parameters; a span is accepted only once its UV images are certified within the
         // tolerance of the 3D span over the whole span, or a shorter step is taken.
-        if !self.span_images_certified(&tsect, &next_tsp, step_size) {
+        if !self.span_images_certified(k, &tsect, &next_tsp, step_size) {
             self.demote_singularity(next)?;
             return Ok(SpanAccuracy {
                 found_good_point: false,
@@ -1578,7 +1589,7 @@ impl<'s> SurfaceIntersector<'s> {
         // a span this short passes the sampled tests; on a sphere it is still certified
         // (#16669: a snapped seam point can be a whole period away in u)
         if step_size <= EFF_ZERO * 100.0 {
-            return Ok(self.span_images_certified(a, b, step_size));
+            return Ok(self.span_images_certified(k, a, b, step_size));
         }
         if a.crv_deriv().angle_between(b.crv_deriv())? > self.this_ang_tol_rad {
             return Ok(false);
@@ -1623,7 +1634,7 @@ impl<'s> SurfaceIntersector<'s> {
                 return Ok(false);
             }
         }
-        Ok(self.span_images_certified(a, b, step_size))
+        Ok(self.span_images_certified(k, a, b, step_size))
     }
 
     /// Not upstream (#16669): whether, on each surface that is an analytic sphere, the UV
@@ -1631,7 +1642,13 @@ impl<'s> SurfaceIntersector<'s> {
     /// at every parameter, certified ([`sphere_span::sphere_span_image`]); other surface
     /// kinds keep the sampled test alone. The spans are those [`Self::test_span_accuracy`]
     /// builds, their derivatives scaled by `step_size`.
-    pub(super) fn span_images_certified(&self, a: &TsectPnt, b: &TsectPnt, step_size: f64) -> bool {
+    pub(super) fn span_images_certified(
+        &self,
+        k: &Kernel,
+        a: &TsectPnt,
+        b: &TsectPnt,
+        step_size: f64,
+    ) -> bool {
         let lift = |p: Point2| Vec3::new(p.x, p.y, 0.0);
         let lift_d = |d: Vec2| Vec3::new(d.x * step_size, d.y * step_size, 0.0);
         let xyz = [
@@ -1651,7 +1668,13 @@ impl<'s> SurfaceIntersector<'s> {
                     lift_d(b.uv_deriv(srf)),
                 ];
                 !matches!(
-                    sphere_span::sphere_span_image(surface, uv, xyz, self.this_approx_tol_3d),
+                    sphere_span::sphere_span_image_kept(
+                        k,
+                        surface,
+                        uv,
+                        xyz,
+                        self.this_approx_tol_3d
+                    ),
                     sphere_span::SpanImage::NotCertified(_)
                 )
             })
