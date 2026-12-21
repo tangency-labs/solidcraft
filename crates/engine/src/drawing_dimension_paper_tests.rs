@@ -533,7 +533,7 @@ fn a_turned_parts_radius_points_at_the_round_whichever_side_the_text_is_on() {
     let frame = view_at("1:1");
     let draw = |kind, at| laid(&dimension(kind, 10.0, TextPlace::At(at)), &resolved, &frame).unwrap();
     let round = |at| draw(DimensionKind::Torus { face: face() }, at);
-    let arc = |at| draw(DimensionKind::Radial { edge: edge(), diameter: false }, at);
+    let arc = |at| draw(DimensionKind::Radial { edge: edge(), diameter: false, linear: None }, at);
 
     // At 315 degrees the leader already lands on the round.
     let clear = [22.0 * FRAC_1_SQRT_2, -22.0 * FRAC_1_SQRT_2];
@@ -564,7 +564,7 @@ fn a_turned_parts_radius_points_at_the_round_whichever_side_the_text_is_on() {
     // Text at the centre leaves only the outside leg. Do not run back through the head.
     let centred = |kind| laid(&dimension(kind, -3.0, TextPlace::At([0.0, 0.0])), &resolved, &frame).unwrap();
     let paper = centred(DimensionKind::Torus { face: face() });
-    let ordinary = centred(DimensionKind::Radial { edge: edge(), diameter: false });
+    let ordinary = centred(DimensionKind::Radial { edge: edge(), diameter: false, linear: None });
     assert_eq!(paper.layout.text_boxes, ordinary.layout.text_boxes);
     let (lines, tips) = parts(&paper.group);
     let [line] = lines.as_slice() else { panic!("{lines:?}") };
@@ -621,7 +621,7 @@ fn a_small_round_keeps_its_printed_leader() {
                 round_with_end(&dim, &resolved, &frame, TEXT_MM, end)
             };
             let round = |style| draw(DimensionKind::Torus { face: face() }, style);
-            let arc = |style| draw(DimensionKind::Radial { edge: edge(), diameter: false }, style);
+            let arc = |style| draw(DimensionKind::Radial { edge: edge(), diameter: false, linear: None }, style);
             if pick == clear {
                 for end in [EndStyle::OpenArrow, EndStyle::FilledArrow] {
                     let (round, arc) = (round(end), arc(end));
@@ -663,7 +663,7 @@ fn a_round_keeps_a_visible_stroke_behind_the_head_in_a_tight_gap() {
     let base = tip * -2.0;
     for (y, tight) in [(-3.75, true), (-6.0, false), (-12.0, false)] {
         let dim = |kind| dimension(kind, Vec2::new(-0.25, y).len() - 1.0, TextPlace::At([-0.25, y]));
-        let arc = laid(&dim(DimensionKind::Radial { edge: edge(), diameter: false }), &resolved, &frame).unwrap();
+        let arc = laid(&dim(DimensionKind::Radial { edge: edge(), diameter: false, linear: None }), &resolved, &frame).unwrap();
         let text = arc.layout.text_boxes[0].into_iter().collect::<Aabb2>();
         assert_eq!(text.inflated(GAP_MM).contains(base), tight);
         for end in [EndStyle::OpenArrow, EndStyle::FilledArrow] {
@@ -708,7 +708,7 @@ fn a_small_round_keeps_the_text_end_when_the_leader_clears_the_label_and_head() 
         let round = dim(DimensionKind::Torus { face: face() });
         let paper = laid(&round, resolved, &frame).unwrap();
         check_open_round(&round_with_end(&round, resolved, &frame, TEXT_MM, EndStyle::OpenArrow), &paper);
-        let ordinary = laid(&dim(DimensionKind::Radial { edge: edge(), diameter: false }), resolved, &frame).unwrap().layout;
+        let ordinary = laid(&dim(DimensionKind::Radial { edge: edge(), diameter: false, linear: None }), resolved, &frame).unwrap().layout;
         assert_eq!(paper.layout.text_boxes, ordinary.text_boxes);
         assert!(lines_as(&paper.layout, LineRole::Extension).is_empty());
         let text = paper.layout.text_boxes[0].into_iter().collect::<Aabb2>();
@@ -951,7 +951,7 @@ fn a_round_prefers_a_straight_radius_only_when_the_leader_would_cross_the_head()
             let dim = dimension(kind, pick.len() - 3.0, TextPlace::At(at));
             round_with_end(&dim, &shoulder, &view_at("1:2"), height, style)
         };
-        let ordinary = draw(DimensionKind::Radial { edge: edge(), diameter: false }, EndStyle::FilledArrow);
+        let ordinary = draw(DimensionKind::Radial { edge: edge(), diameter: false, linear: None }, EndStyle::FilledArrow);
         let path = if middle { vec![from, tip] } else { vec![from, Vec2::ZERO, tip] };
         for style in [EndStyle::FilledArrow, EndStyle::OpenArrow] {
             let paper = draw(DimensionKind::Torus { face: face() }, style);
@@ -1092,7 +1092,7 @@ fn a_rounds_arrow_clears_its_own_text_without_moving_it() {
             .unwrap()
         };
         let round = |at| draw(DimensionKind::Torus { face: face() }, at);
-        let arc = |at| draw(DimensionKind::Radial { edge: edge(), diameter: false }, at);
+        let arc = |at| draw(DimensionKind::Radial { edge: edge(), diameter: false, linear: None }, at);
         let clear = [1.0, -1.0];
         assert_eq!(round(clear).layout, arc(clear).layout);
 
@@ -1126,7 +1126,7 @@ fn a_rounds_leader_starts_clear_of_its_text() {
         let at = Vec2::new(-3.5, y);
         let draw = |kind| laid(&dimension(kind, at.len() - 15.0, TextPlace::At([at.x, at.y])), &resolved, &frame).unwrap();
         let paper = draw(DimensionKind::Torus { face: face() });
-        let ordinary = draw(DimensionKind::Radial { edge: edge(), diameter: false });
+        let ordinary = draw(DimensionKind::Radial { edge: edge(), diameter: false, linear: None });
         assert_eq!(paper.layout.text_boxes, ordinary.layout.text_boxes);
         let dir = -at.normalized().unwrap();
         let tip = dir * 15.0;
@@ -1153,7 +1153,7 @@ fn a_rounds_leader_breaks_only_where_it_crosses_the_text() {
     for (at, crosses) in [(-5.0, false), (-3.0, true)] {
         let draw = |kind| laid(&dimension(kind, Vec2::new(at, at).len() - 15.0, TextPlace::At([at, at])), &resolved, &frame).unwrap();
         let paper = draw(DimensionKind::Torus { face: face() });
-        assert_eq!(paper.layout.text_boxes, draw(DimensionKind::Radial { edge: edge(), diameter: false }).layout.text_boxes);
+        assert_eq!(paper.layout.text_boxes, draw(DimensionKind::Radial { edge: edge(), diameter: false, linear: None }).layout.text_boxes);
         let rect = paper.layout.text_boxes[0];
         let top = rect[2].y + GAP_MM;
         let right = rect[1].x + GAP_MM;
@@ -1179,7 +1179,7 @@ fn a_rounds_printed_leader_reaches_the_arrow_past_a_wide_label() {
         let offset = Vec2::new(x, y).len() - r;
         let draw = |kind| laid(&dimension(kind, offset, TextPlace::At([x, y])), &resolved, &frame).unwrap();
         let paper = draw(DimensionKind::Torus { face: face() });
-        let ordinary = draw(DimensionKind::Radial { edge: edge(), diameter: false }).layout;
+        let ordinary = draw(DimensionKind::Radial { edge: edge(), diameter: false, linear: None }).layout;
         assert_eq!(paper.layout.text_boxes, ordinary.text_boxes);
         assert!(lines_as(&paper.layout, LineRole::Extension).is_empty());
         let [(tip, dir)] = paper.layout.arrows.as_slice() else { panic!("{:?}", paper.layout.arrows) };

@@ -192,7 +192,7 @@ fn broken_views_keep_linear_and_angle_dimensions_and_refuse_unmapped_dimension_k
     assert_eq!(Drawing::from_json(&drawing.to_json().unwrap()).unwrap(), drawing);
     let mut radial = drawing.clone();
     let angle = radial.dimensions.iter().position(|dimension| matches!(dimension.kind, DimensionKind::Angle { .. })).unwrap();
-    Arc::make_mut(&mut radial.dimensions[angle]).kind = DimensionKind::Radial { edge: edge("F3:hole"), diameter: false };
+    Arc::make_mut(&mut radial.dimensions[angle]).kind = DimensionKind::Radial { edge: edge("F3:hole"), diameter: false, linear: None };
     let why = radial.validate().unwrap_err().to_string();
     assert!(why.contains("a radial, sphere, cone, chain, baseline or ordinate dimension on a broken view"), "{why}");
 }
@@ -494,6 +494,7 @@ fn a_linear_diameter_saves_its_way_and_keeps_its_rules() {
         length_format: None,
         first_end: None,
         second_end: None,
+        role: Default::default(),
     })]);
     d.validate().unwrap();
     let radial_id = ids::encode(id);
@@ -532,6 +533,7 @@ fn a_dimensions_own_text_direction_is_saved_and_an_old_one_follows_its_drawing()
         length_format: None,
         first_end: None,
         second_end: None,
+        role: Default::default(),
     })]);
     d.validate().unwrap();
     let key = ids::encode(id);
