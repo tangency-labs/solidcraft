@@ -1141,6 +1141,7 @@ pub fn swept_volume_moved(body: &Body, moves: &Moves) -> Result<Body> {
             "swept volume under moves done together: only a ball is swept yet; another solid needs its envelope, not built yet",
         ));
     };
+    let moves = &moves.checked().map_err(refused)?;
     let tolerance = kernel::moves::tolerance(moves, centre, radius);
     let (path, _error) = kernel::moves::path(moves, centre, tolerance).map_err(refused)?;
     swept_volume_along_curve(body, &[sweep_curve(&path)?])
