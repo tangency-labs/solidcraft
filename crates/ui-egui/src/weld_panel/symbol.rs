@@ -3,84 +3,191 @@ use super::*;
 use egui::{FontId, vec2};
 use solidcraft_feature_weld::symbol_drawing as weld;
 
-pub(crate) fn record(state: &WeldPanelState) -> weld::Result<weld::Weld> {
-    use solidcraft_engine::doc::weld::{GROOVES, WeldSettings, WeldSpans};
+/// The weld's settings as the symbol needs them. With `sized` off the sizes are left out (a
+/// placeholder where one is required), for the symbol's bare shape while a size box holds no
+/// number.
+fn settings(state: &WeldPanelState, sized: bool) -> weld::Result<solidcraft_engine::doc::weld::WeldSettings> {
+    use solidcraft_engine::doc::weld::{ROOTS, WeldPath, WeldSettings, WeldSpans};
     let typ = state.weld_type.info().label.strip_prefix("ui.weld.type.").ok_or(weld::Invalid("unknown panel type"))?;
+    // the settings' sizes are mm; the boxes are in the panel's unit (item 18)
+    let number = |text: &str, what: &'static str| state.mm(text).ok_or(weld::Invalid(what));
     let mut size = std::collections::BTreeMap::new();
-    if state.weld_type == WeldType::Fillet {
-        let (key, value) = if state.size_by_leg { ("z", &state.size.z) } else { ("a", &state.size.a) };
-        size.insert(key.into(), crate::ui_kit::parse_number(value).ok_or(weld::Invalid("size is not a number"))?);
-        for (key, value) in [("z1", &state.size.z1), ("z2", &state.size.z2)] {
-            if !value.trim().is_empty() {
-                size.insert(key.into(), crate::ui_kit::parse_number(value).ok_or(weld::Invalid("leg is not a number"))?);
+    if !sized {
+        if state.weld_type == WeldType::Fillet {
+            size.insert(if state.size_by_leg { "z" } else { "a" }.into(), 1.0);
+        }
+    } else {
+        match state.weld_type {
+            WeldType::Fillet => {
+                let unequal = state.legs_unequal();
+                for (key, value) in [("z1", &state.size.z1), ("z2", &state.size.z2)] {
+                    if unequal && !value.trim().is_empty() {
+                        size.insert(key.into(), number(value, "leg is not a number")?);
+                    }
+                }
+                // two legs given need no equal size; a leg left empty takes it
+                let (key, value) = if state.size_by_leg { ("z", &state.size.z) } else { ("a", &state.size.a) };
+                if size.len() < 2 || !value.trim().is_empty() {
+                    size.insert(key.into(), number(value, "size is not a number")?);
+                }
+                if !state.size.s.trim().is_empty() {
+                    size.insert("s".into(), number(&state.size.s, "penetration is not a number")?);
+                }
             }
+            WeldType::Butt => {
+                if state.partial_penetration {
+                    size.insert("s".into(), number(&state.size.s, "penetration is not a number")?);
+                }
+            }
+            // the one size these carry on the symbol; an empty box leaves it off
+            WeldType::Spot | WeldType::Stud | WeldType::Seam | WeldType::Edge | WeldType::Surfacing => {
+                let (key, value) = match state.weld_type {
+                    WeldType::Spot | WeldType::Stud => ("d", &state.size.d),
+                    WeldType::Surfacing => ("t", &state.size.t),
+                    _ => ("w", &state.size.w),
+                };
+                if let Some(value) = state.mm(value) {
+                    size.insert(key.into(), value);
+                }
+            }
+            // a tack's lengths go in its tail (`WeldSettings::symbol`), as its mode saves them
+            WeldType::Tack => {
+                let second = match state.tack_mode {
+                    1 => Some(("n", &state.size.n)),
+                    2 => None,
+                    _ => Some(("e", &state.size.e)),
+                };
+                for (key, value) in std::iter::once(("l", &state.size.l)).chain(second) {
+                    // a count stays a count
+                    if let Some(value) = if key == "n" { crate::ui_kit::parse_number(value) } else { state.mm(value) } {
+                        size.insert(key.into(), value);
+                    }
+                }
+            }
+            WeldType::Plug => {}
         }
     }
-    if (state.weld_type == WeldType::Fillet && !state.size.s.trim().is_empty()) || (state.weld_type == WeldType::Butt && state.partial_penetration) {
-        size.insert("s".into(), crate::ui_kit::parse_number(&state.size.s).ok_or(weld::Invalid("penetration is not a number"))?);
-    }
-    let spans = if state.spans {
-        state
-            .span_count
-            .trim()
-            .parse::<u32>()
-            .ok()
-            .zip(crate::ui_kit::parse_number(&state.span_length))
-            .zip(crate::ui_kit::parse_number(&state.span_pitch))
-            .map(|((count, length_mm), pitch_mm)| WeldSpans { count, length_mm, pitch_mm })
+    let spans = if state.spans && sized {
+        state.span_count_value().zip(state.mm(&state.span_length)).zip(state.span_pitch_value()).map(|((count, length_mm), pitch_mm)| WeldSpans {
+            count,
+            length_mm,
+            pitch_mm,
+        })
     } else {
         None
     };
-    WeldSettings {
+    let kept = |text: &str| (!text.trim().is_empty()).then(|| text.trim().to_owned());
+    // the other side's own weld, its symbol and sizes its own
+    let other_side = match state.other.as_deref().filter(|_| state.both_sides) {
+        Some(other) => Some(solidcraft_engine::doc::weld::WeldOtherSide::of(&settings(other, sized)?)),
+        None => None,
+    };
+    // the spots where they are, for a row labelled once (`WeldSettings::spot_row`)
+    let spot_picks: Vec<solidcraft_engine::doc::weld::WeldPick> = if state.weld_type == WeldType::Spot && state.spots_grouped {
+        state.spot_points.iter().filter_map(|p| serde_json::from_value(serde_json::json!({ "point": p })).ok()).collect()
+    } else {
+        Vec::new()
+    };
+    let picks = if spot_picks.is_empty() { Default::default() } else { std::iter::once(("point".to_owned(), spot_picks)).collect() };
+    // on a sketch: a path of some kind is all the symbol reads of it, and a groove's thickness and
+    // preparation are the panel's own (no plates show them)
+    let floating = state.floating && state.weld_type.floats();
+    let asked = if floating && state.weld_type == WeldType::Butt { state.groove_asked() } else { Default::default() };
+    if floating
+        && state.weld_type == WeldType::Butt
+        && !state.partial_penetration
+        && let Some(t) = state.float_depth()
+    {
+        size.insert("t".into(), t);
+    }
+    Ok(WeldSettings {
+        other_side,
+        picks,
+        spots_grouped: state.spots_grouped,
+        symbol_standard: state.symbol_standard.clone(),
         weld_type: typ.into(),
         size,
         size_by_leg: state.size_by_leg,
-        groove: GROOVES.get(state.groove).copied().unwrap_or("v").into(),
-        penetration: if state.partial_penetration { "partial" } else { "full" }.into(),
+        groove: state.groove_name().into(),
+        path: floating.then(|| WeldPath { sketch: 0, curves: vec!["path".into()], contours: Vec::new() }),
+        root_gap: asked.gap,
+        angle: asked.angle,
+        root_face: asked.root_face,
+        root_radius: asked.radius,
+        tack_mode: ["pitch", "count", "points"].get(state.tack_mode).copied().unwrap_or("pitch").into(),
+        root: ROOTS.get(state.root).copied().unwrap_or("as_welded").into(),
+        penetration: if state.partial_penetration && sized { "partial" } else { "full" }.into(),
         face: face_name(state.face).into(),
+        blend_toes: state.blend_toes && matches!(state.weld_type, WeldType::Butt | WeldType::Fillet),
         // halves of different shapes show no contour (W23)
         different_halves: state.different_halves,
         face2: Some(face_name(state.face2).into()),
         side: if on_other_side(state) { "other" } else { "arrow" }.into(),
         spans,
-        staggered: state.staggered,
+        staggered: state.staggered_shown() && state.staggered,
         both_sides: state.both_sides,
         all_around: state.all_around,
         field_weld: state.field_weld,
-        process: (!state.process.is_empty()).then(|| state.process.clone()),
+        // the tail: everything the weld says about how it is made
+        process: kept(&state.process),
+        quality: kept(&state.quality),
+        position: kept(&state.position),
+        filler: kept(&state.filler),
+        wps: kept(&state.wps),
+        tail_text: kept(&state.tail_text),
         ..Default::default()
-    }
-    .symbol()
+    })
+}
+
+pub(crate) fn record(state: &WeldPanelState) -> weld::Result<weld::Weld> {
+    let record = settings(state, true)?.symbol()?;
+    // a seam read as a stake weld from the parts: its own symbol, sized at the faying surface
+    Ok(if state.stake { record.as_stake(state.stake_size) } else { record })
 }
 /// A face's saved name.
 pub(crate) fn face_name(face: Face) -> &'static str {
     match face {
+        Face::Standard => "standard",
         Face::Flat => "flat",
         Face::Convex => "convex",
         Face::Concave => "concave",
     }
 }
-/// Manufacturing side: the arrow side or the other side of the joint.
+/// Manufacturing side. A weld on both sides is kept as the arrow side with `both_sides`.
 fn on_other_side(state: &WeldPanelState) -> bool {
-    state.side == 1
+    state.side == 1 && !state.both_sides
 }
 
+/// The symbol's shape alone (no size, contour or length), drawn while a size box holds no number.
 fn basic(state: &WeldPanelState) -> Option<weld::Weld> {
-    let kind = match state.weld_type {
-        WeldType::Fillet => weld::Kind::Fillet,
-        WeldType::Butt if state.groove == 0 => weld::Kind::SquareButt,
-        WeldType::Butt if state.groove == 1 => weld::Kind::SingleVButt,
-        _ => return None,
-    };
-    let side = Some(weld::WeldSide { kind, size: None, length_mm: None, intermittent: None, contour: None });
-    let other = on_other_side(state);
-    Some(weld::Weld {
-        arrow_side: if other { None } else { side.clone() },
-        other_side: if other { side } else { None },
-        all_round: false,
-        field: false,
-        tail: None,
-    })
+    let mut record = settings(state, false).ok()?.symbol().ok()?;
+    if state.stake {
+        record = record.as_stake(None);
+    }
+    for side in [&mut record.arrow_side, &mut record.other_side].into_iter().flatten() {
+        side.size = None;
+        side.length_mm = None;
+        side.intermittent = None;
+        side.contour = None;
+    }
+    Some(record)
+}
+
+/// The record as the convention writes it. AWS A2.4 sizes a fillet by its leg: an equal-leg
+/// fillet's throat is shown as that leg (throat times the square root of two, to a tenth).
+fn for_convention(record: &weld::Weld, convention: weld::Convention) -> weld::Weld {
+    let mut record = record.clone();
+    if convention == weld::Convention::AwsA2_4_2020 {
+        let leg = |throat: f64| (throat * std::f64::consts::SQRT_2 * 10.0).round() / 10.0;
+        for side in [&mut record.arrow_side, &mut record.other_side].into_iter().flatten() {
+            side.size = match side.size {
+                Some(weld::Size::Throat(throat)) => Some(weld::Size::Leg(leg(throat))),
+                Some(weld::Size::DeepPenetrationThroat { nominal_mm, .. }) => Some(weld::Size::Leg(leg(nominal_mm))),
+                other => other,
+            };
+        }
+    }
+    record
 }
 
 fn format_number(value: f64) -> weld::Result<(String, f64)> {
@@ -100,12 +207,21 @@ pub(crate) fn convention(state: &WeldPanelState) -> weld::Convention {
     }
 }
 
+/// The symbol with its lettering as high as the panel's text (the tests' check of its labels).
+#[cfg(test)]
 pub(super) fn drawing(ui: &Ui, record: &weld::Weld, state: &WeldPanelState, t: &Tokens) -> weld::Result<weld::Drawing> {
-    let h = f64::from(t.font_body);
-    let width = f64::from(t.space_2 / 2.0);
-    let mut drawing = record.draw(convention(state), weld::Style { height_mm: h, width_mm: width }, format_number, |text, height| {
-        f64::from(ui.painter().layout_no_wrap(text.into(), FontId::proportional(height as f32), t.form_ink).size().x)
-    })?;
+    drawing_at(ui, record, state, t, f64::from(t.font_body))
+}
+
+/// The symbol with its lettering `h` high, in the units it is then painted in. Painted at one
+/// unit a pixel the text and the lines are laid out at their real size and stay sharp.
+fn drawing_at(ui: &Ui, record: &weld::Weld, state: &WeldPanelState, t: &Tokens, h: f64) -> weld::Result<weld::Drawing> {
+    let width = (h / 9.0).max(1.25).min(h / 4.0);
+    let convention = convention(state);
+    let mut drawing =
+        for_convention(record, convention).draw(convention, weld::Style { height_mm: h, width_mm: width }, format_number, |text, height| {
+            f64::from(ui.painter().layout_no_wrap(text.into(), FontId::proportional(height as f32), t.form_ink).size().x)
+        })?;
     add_arrow(&mut drawing, h, width);
     Ok(drawing)
 }
@@ -114,12 +230,13 @@ pub(super) fn drawing(ui: &Ui, record: &weld::Weld, state: &WeldPanelState, t: &
 fn add_arrow(drawing: &mut weld::Drawing, h: f64, width: f64) {
     use cad_values::{Loop2, Region2, Seg2, Vec2};
     use solidcraft_engine::geom::paper::Item;
-    let tip = Vec2::new(-1.4 * h, -2.0 * h);
-    let along = Vec2::new(-0.57, -0.82);
-    let side = Vec2::new(0.82, -0.57);
-    let base = Vec2::new(tip.x - along.x * 1.2 * h, tip.y - along.y * 1.2 * h);
-    let left = Vec2::new(base.x + side.x * 0.45 * h, base.y + side.y * 0.45 * h);
-    let right = Vec2::new(base.x - side.x * 0.45 * h, base.y - side.y * 0.45 * h);
+    let tip = Vec2::new(-3.2 * h, -2.0 * h);
+    let length = (tip.x * tip.x + tip.y * tip.y).sqrt();
+    let along = Vec2::new(tip.x / length, tip.y / length);
+    let side = Vec2::new(-along.y, along.x);
+    let base = Vec2::new(tip.x - along.x * 1.1 * h, tip.y - along.y * 1.1 * h);
+    let left = Vec2::new(base.x + side.x * 0.3 * h, base.y + side.y * 0.3 * h);
+    let right = Vec2::new(base.x - side.x * 0.3 * h, base.y - side.y * 0.3 * h);
     drawing.items.push(Item::Stroke { path: vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: base }], closed: false, width_mm: width, pattern: None });
     drawing.items.push(Item::Fill {
         region: Region2 {
@@ -129,20 +246,28 @@ fn add_arrow(drawing: &mut weld::Drawing, h: f64, width: f64) {
     });
 }
 
-fn prepared(ui: &Ui, state: &WeldPanelState, t: &Tokens) -> (Option<weld::Drawing>, bool) {
-    let complete = record(state).and_then(|record| drawing(ui, &record, state, t));
-    let defined = complete.is_ok();
-    (complete.ok().or_else(|| basic(state).and_then(|record| drawing(ui, &record, state, t).ok())), defined)
+/// The lettering height the symbol is drawn at in a box `height` high: six of them fill the box.
+/// Kept within what the drawing takes, so the symbol is painted at one unit a pixel wherever the
+/// box allows.
+fn lettering(height: f32) -> f64 {
+    f64::from(height / 6.0).clamp(6.0, 20.0)
 }
 
-/// The symbol keeps one scale whatever the state: four text heights of paper fill `height`.
-pub(super) fn scale(height: f32, t: &Tokens) -> f32 {
-    height / (6.0 * t.font_body)
+fn prepared(ui: &Ui, state: &WeldPanelState, t: &Tokens, h: f64) -> (Option<weld::Drawing>, bool) {
+    let complete = record(state).and_then(|record| drawing_at(ui, &record, state, t, h));
+    let defined = complete.is_ok();
+    (complete.ok().or_else(|| basic(state).and_then(|record| drawing_at(ui, &record, state, t, h).ok())), defined)
+}
+
+/// The symbol keeps one scale whatever the state: six lettering heights fill `height`.
+pub(super) fn scale(height: f32, _t: &Tokens) -> f32 {
+    height / (6.0 * lettering(height) as f32)
 }
 
 /// Returns whether a complete symbol is defined; the caller uses that for the strip hint.
 pub(super) fn paint(ui: &Ui, rect: Rect, state: &WeldPanelState, t: &Tokens) -> bool {
-    let (drawing, defined) = prepared(ui, state, t);
+    let inner = rect.shrink2(vec2(t.space_4, t.space_2));
+    let (drawing, defined) = prepared(ui, state, t, lettering(inner.height()));
     let Some(drawing) = drawing else {
         let icon = Rect::from_center_size(
             egui::pos2(rect.left() + t.space_24, rect.center().y),
@@ -156,9 +281,40 @@ pub(super) fn paint(ui: &Ui, rect: Rect, state: &WeldPanelState, t: &Tokens) -> 
     };
     let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
     let ink = if defined { t.form_ink } else { t.form_dim };
-    let inner = rect.shrink2(vec2(t.space_4, t.space_2));
-    if let Some(fit) = crate::weld_symbol_paint::centre_in_rect(&drawing, inner, scale(inner.height(), t), &painter) {
+    // at its own scale where it fits; a symbol wider than the box (a long tail) is made to fit
+    let fit = crate::weld_symbol_paint::centre_in_rect(&drawing, inner, scale(inner.height(), t), &painter)
+        .filter(|fit| fit.size.x <= inner.width())
+        .or_else(|| crate::weld_symbol_paint::fit_into_rect(&drawing, inner, &painter));
+    if let Some(fit) = fit {
         crate::weld_symbol_paint::paint(&drawing, |point| fit.map(point), fit.pixels_per_mm, ink, 1.0, &painter);
     }
     defined
+}
+
+/// The 3D symbol look the panel stands for (W79): its font, size and line width, and the colour
+/// typed, #RRGGBB (empty: the design's).
+pub(crate) fn look(state: &WeldPanelState) -> Result<solidcraft_engine::doc::weld_symbol_place::Look, String> {
+    Ok(solidcraft_engine::doc::weld_symbol_place::Look { colour: colour("symbol", &state.symbol_colour)?, ..state.symbol_look.clone() })
+}
+
+/// The beads' own colour as the panel has it (W68), #RRGGBB (empty: weld blue).
+pub(crate) fn bead_colour(state: &WeldPanelState) -> Result<Option<[u8; 3]>, String> {
+    colour("bead", &state.bead_colour)
+}
+
+fn colour(what: &str, text: &str) -> Result<Option<[u8; 3]>, String> {
+    let hex = text.trim().trim_start_matches('#');
+    if hex.is_empty() {
+        return Ok(None);
+    }
+    let byte = |at: usize| hex.get(at..at + 2).and_then(|b| u8::from_str_radix(b, 16).ok());
+    match (hex.len(), hex.bytes().all(|b| b.is_ascii_hexdigit()), byte(0), byte(2), byte(4)) {
+        (6, true, Some(r), Some(g), Some(b)) => Ok(Some([r, g, b])),
+        _ => Err(format!("The {what} colour must be #RRGGBB, for example #1F6FD1.")),
+    }
+}
+
+/// A colour as the panel's colour box shows it.
+pub(crate) fn hex([r, g, b]: [u8; 3]) -> String {
+    format!("#{r:02X}{g:02X}{b:02X}")
 }

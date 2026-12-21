@@ -82,7 +82,16 @@ pub enum Continuation {
     Tangent,
     /// Curvature continuous.
     Curvature,
+    /// Tangent continuous and flat: each row goes on straight along its end tangent, so the
+    /// extension does not bend back the way a mirrored (Tangent) one does.
+    Ruled,
 }
+
+/// [`Error::Unsupported`]'s reason for a [`Continuation::Ruled`] extension of an edge trimmed
+/// within a curved surface: its trim grows along the surface itself, which bends, so a flat
+/// run-off is not that; the caller builds the flat strip from the edge instead.
+pub const FLAT_RUN_OFF_OF_A_TRIMMED_EDGE: &str =
+    "a flat run-off of an edge trimmed within a curved surface is not grown on the surface";
 
 /// Where an extension's distance is met along the edge it grows past.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -418,6 +427,7 @@ pub fn extend_sheet_measured(
         Continuation::Natural => Continuity::Natural,
         Continuation::Tangent => Continuity::Tangent,
         Continuation::Curvature => Continuity::Curvature,
+        Continuation::Ruled => Continuity::Ruled,
     };
     // the sheet is only read: the result is a new body, and the record's edge is the sheet's own
     read_body("extend_sheet", sheet, |k, b| {
@@ -468,8 +478,13 @@ fn one_face(
         // surface past that side where one parameter means one distance all along it (or the
         // middle is asked); one trimmed within its surface (or with holes) grows its trim
         // within the surface, the surface continued past its box where the trim needs it
+        // (a flat run-off is not the trim grown along the bending surface: it is refused with
+        // its own reason, for the caller to build from the edge)
         let grow = match whole_box_side(k, b, f, &surf, &dom, holed, picked)? {
             Ok(s) => s,
+            Err(e) if trimmed_within(&e) && how == Continuity::Ruled => {
+                return Ok(Err(Error::Unsupported(FLAT_RUN_OFF_OF_A_TRIMMED_EDGE)))
+            }
             Err(e) if trimmed_within(&e) => {
                 return Ok(curved_trim_grown(k, b, f, picked, how, distance)?.map(plain))
             }
@@ -901,6 +916,7 @@ pub fn extend_distances_at_corners(
         Continuation::Natural => Continuity::Natural,
         Continuation::Tangent => Continuity::Tangent,
         Continuation::Curvature => Continuity::Curvature,
+        Continuation::Ruled => Continuity::Ruled,
     };
     read_body("extend_distances_at_corners", sheet, |k, b| {
         let faces = brep_p1::faces(b, None)?;
