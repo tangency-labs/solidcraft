@@ -255,6 +255,9 @@ pub struct OffsetExecutive {
     shell_faces: Vec<FaceId>,
     /// The cavity source's collapsed triangles were given planar charts.
     pub(super) recharted_shell_triangles: bool,
+    /// Not upstream (solidcraft#35926): the offset is a shell's cavity, whose merge's split
+    /// vertices that mark nothing are joined away (`join_merge_splits`).
+    pub(super) shell_cavity: bool,
     offset_brep: Option<Brep>,
     closing_faces: Vec<FaceId>,
     pub(super) faceuse_to_faces: Relation<FaceuseId, FaceId>,
@@ -428,6 +431,7 @@ impl OffsetExecutive {
             create_offset_solid: false,
             shell_faces: Vec::new(),
             recharted_shell_triangles: false,
+            shell_cavity: false,
             offset_brep: None,
             closing_faces: Vec::new(),
             faceuse_to_faces: Relation::default(),
