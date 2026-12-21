@@ -3,8 +3,9 @@
 //! drawing's unit and language, and, on a flat pattern view, where its hole is in the flat. Both are
 //! none when the hole is lost, so the note keeps its saved text and draws no leader there.
 
+use solidcraft_doc::display_units::DecimalMarker;
 use solidcraft_doc::drawing::hardware_callout::{self, HardwareRef};
-use solidcraft_doc::drawing::hole_callout::{DEFAULT_DECIMALS, TextStyle};
+use solidcraft_doc::drawing::hole_callout::{CountPlace, DEFAULT_DECIMALS, TextStyle};
 use solidcraft_doc::drawing::note::Note;
 use solidcraft_doc::drawing::{Drawing, Units};
 use solidcraft_doc::{Document, ModelState, expr};
@@ -20,8 +21,30 @@ pub(crate) fn style(s: &Session, d: &Drawing) -> TextStyle {
         Units::Fixed { unit } => unit.clone(),
         _ => expr::length_unit_or_mm(&s.doc.units).to_string(),
     };
-    TextStyle { units, decimals: DEFAULT_DECIMALS, language: d.language.clone(), count: Default::default() }
+    text_style(units, DEFAULT_DECIMALS, d.language.clone(), Default::default(), d.decimal_marker())
 }
+
+/// A callout's style: its numbers with `marker` (the drawing's, as its dimensions'), and a through
+/// hole's word the drawing message [`THROUGH`] in `language` (#22084).
+pub(crate) fn text_style(units: String, decimals: u8, language: String, count: CountPlace, marker: DecimalMarker) -> TextStyle {
+    let through = through(&language).to_string();
+    TextStyle { units, decimals, language, count, marker, through }
+}
+
+/// A through hole's word in `language`: its catalog's, else, where the host installs no catalogs
+/// (the command line), German's DURCH, which callouts printed before the word was a message, else
+/// the English.
+fn through(language: &str) -> &'static str {
+    let german = language.split(['-', '_']).next().is_some_and(|base| base.eq_ignore_ascii_case("de"));
+    match crate::paper_words::translated(language, THROUGH) {
+        Some(word) => word,
+        None if german => "DURCH",
+        None => crate::paper_words::word("en", THROUGH),
+    }
+}
+
+/// The drawing message a through hole's callout line ends with.
+pub(crate) const THROUGH: &str = "drawing.paper.callout.through";
 
 /// What `note` says now when it reads a hardware hole that is still there, in the drawing's fixed unit
 /// (else the design's) and its language.
@@ -108,4 +131,23 @@ fn holes_now(s: &Session, d: &Drawing, state: &ModelState, view: u64) -> Vec<(u6
             Some((feature, copy, hardware_callout::text(&read, &style).ok()?.join(" ")))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A through hole's word follows the drawing's language (#22084): a catalog's word, a regional
+    /// tag its base language's, German DURCH where its catalog lacks the word, and the English for a
+    /// language no catalog has.
+    #[test]
+    fn a_through_holes_word_follows_the_language() {
+        crate::paper_words::install_test_catalogs();
+        let word = |language: &str| text_style("mm".into(), 2, language.into(), CountPlace::default(), DecimalMarker::Point).through;
+        for (language, expected) in
+            [("fr", "DÉBOUCHANT"), ("fr-CA", "DÉBOUCHANT"), ("zh", "通孔"), ("de-AT", "DURCH"), ("en-GB", "THRU"), ("sw", "THRU")]
+        {
+            assert_eq!(word(language), expected, "{language}");
+        }
+    }
 }

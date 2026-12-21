@@ -80,7 +80,7 @@ use solidcraft_kernel::PointClass;
 use solidcraft_kernel::affine;
 
 use super::dimension::DIAMETER_SIGN;
-use crate::display_units::NumberFormat;
+use crate::display_units::{DecimalMarker, NumberFormat};
 use crate::expr::{Kind, Value};
 use crate::thread_forms::ThreadHand;
 use crate::{DocError, Document, Feature, FeatureKind, HoleKind, Mat, Model, ModelState, Operation, Result, display_units};
@@ -93,6 +93,8 @@ pub use super::dimension::MAX_DECIMALS;
 
 /// The most bytes of a sketch point id a callout takes.
 pub const MAX_POINT_BYTES: usize = 256;
+/// The longest word a through hole's line may end with, in bytes.
+pub const MAX_WORD_BYTES: usize = 64;
 /// The most holes one Hole feature drills (as the feature itself takes).
 const MAX_HOLES: usize = 10_000;
 /// The largest length or diameter a callout shows, in millimetres.
@@ -212,6 +214,11 @@ pub struct TextStyle {
     pub language: String,
     /// Where the count of holes alike goes.
     pub count: CountPlace,
+    /// The decimal mark its numbers print with: the drawing's, as its dimensions' (#22084).
+    pub marker: DecimalMarker,
+    /// The word a through hole's line ends with, in the content language (`THRU`, `DURCH`): the
+    /// drawing message the engine reads in `language`, as a drawing's other printed words.
+    pub through: String,
 }
 
 /// Where a callout writes how many holes it describes, when more than one.
@@ -244,6 +251,9 @@ impl TextStyle {
         }
         if !super::is_language_tag(&self.language) {
             return Err(DocError::Invalid("the language is not a BCP 47 tag (such as `en` or `de-DE`)".into()));
+        }
+        if self.through.trim().is_empty() || self.through.len() > MAX_WORD_BYTES || self.through.chars().any(char::is_control) {
+            return Err(DocError::Invalid(format!("a through hole's word is 1 to {MAX_WORD_BYTES} bytes, without control characters")));
         }
         Ok(())
     }
@@ -2199,7 +2209,7 @@ fn count_copies(st: &ModelState, id: u64, at: Vec3, dir: Vec3, r: f64) -> std::r
 /// tapped hole whose thread runs its length is one line, the thread in place of the drill.
 pub fn text(c: &HoleCallout, style: &TextStyle) -> Result<Vec<String>> {
     style.validate()?;
-    let len = |mm: f64| length(mm, style);
+    let len = |mm: f64| length(mm, style).map(|shown| style.marker.written(&shown).into_owned());
     let diameter = len(c.diameter)?;
     let (count, after) = match (c.count > 1, style.count) {
         (false, _) => (String::new(), String::new()),
@@ -2213,10 +2223,10 @@ pub fn text(c: &HoleCallout, style: &TextStyle) -> Result<Vec<String>> {
         (t, _) => t,
     };
     let extent = match c.extent {
-        Extent::Through => format!(" {}", words(&style.language).through),
+        Extent::Through => format!(" {}", style.through),
         Extent::Blind { depth } => format!(" ↧ {}", len(depth)?),
     };
-    let thread = c.thread.as_ref().map(|t| designation(t, c.thread_class.as_deref(), c.hand));
+    let thread = c.thread.as_ref().map(|t| style.marker.written(&designation(t, c.thread_class.as_deref(), c.hand)).into_owned());
     let mut lines = match (thread, thread_depth) {
         (Some(t), Some(depth)) => vec![format!("{count}{t} ↧ {}", len(depth)?), format!("{DIAMETER_SIGN}{diameter}{extent}")],
         (Some(t), None) => vec![format!("{count}{t}{extent}")],
@@ -2225,7 +2235,9 @@ pub fn text(c: &HoleCallout, style: &TextStyle) -> Result<Vec<String>> {
     match c.form {
         Form::Simple | Form::Drilled { .. } => {}
         Form::Counterbore { diameter, depth } => lines.push(format!("⌴ {DIAMETER_SIGN}{} ↧ {}", len(diameter)?, len(depth)?)),
-        Form::Countersink { diameter, angle } => lines.push(format!("⌵ {DIAMETER_SIGN}{} × {}°", len(diameter)?, degrees(angle)?)),
+        Form::Countersink { diameter, angle } => {
+            lines.push(format!("⌵ {DIAMETER_SIGN}{} × {}°", len(diameter)?, style.marker.written(&degrees(angle)?)))
+        }
     }
     if let Some(first) = lines.first_mut() {
         first.push_str(&after);
@@ -2291,27 +2303,21 @@ fn degrees(radians: f64) -> Result<String> {
     Ok(text.trim_end_matches('.').to_string())
 }
 
-/// The words of a callout in one content language.
-struct Words {
-    through: &'static str,
-}
-
-/// The words in `language` (its primary subtag); English for a language without its own yet.
-fn words(language: &str) -> Words {
-    let primary = language.split('-').next().unwrap_or_default().to_ascii_lowercase();
-    match primary.as_str() {
-        "de" => Words { through: "DURCH" },
-        _ => Words { through: "THRU" },
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use cad_geom::det::DetMath;
 
     fn style(units: &str, decimals: u8, language: &str) -> TextStyle {
-        TextStyle { units: units.into(), decimals, language: language.into(), count: CountPlace::Before }
+        let through = if language.starts_with("de") { "DURCH" } else { "THRU" };
+        TextStyle {
+            units: units.into(),
+            decimals,
+            language: language.into(),
+            count: CountPlace::Before,
+            marker: DecimalMarker::Point,
+            through: through.into(),
+        }
     }
 
     fn callout(count: usize, extent: Extent, form: Form) -> HoleCallout {
@@ -2431,13 +2437,36 @@ mod tests {
         assert_eq!(dimension, "Ø6.60");
     }
 
+    /// A through hole ends with the style's word, which the engine reads in the drawing's language
+    /// (#22084); one that is empty, too long or has a control character is refused.
     #[test]
-    fn words_follow_the_content_language() {
+    fn a_through_hole_ends_with_the_styles_word() {
         let through = callout(6, Extent::Through, Form::Simple);
-        assert_eq!(text(&through, &style("mm", 1, "de-DE")).unwrap(), ["6× Ø6.6 DURCH"]);
-        assert_eq!(text(&through, &style("mm", 1, "en-GB")).unwrap(), ["6× Ø6.6 THRU"]);
-        // A language without its own words yet is written in English.
-        assert_eq!(text(&through, &style("mm", 1, "ja")).unwrap(), ["6× Ø6.6 THRU"]);
+        let word = |w: &str| TextStyle { through: w.into(), ..style("mm", 1, "fr") };
+        assert_eq!(text(&through, &word("DÉBOUCHANT")).unwrap(), ["6× Ø6.6 DÉBOUCHANT"]);
+        assert_eq!(text(&through, &word("貫通")).unwrap(), ["6× Ø6.6 貫通"]);
+        // A word's own point is a letter's, not a decimal mark: a comma drawing keeps it.
+        let abbreviated = TextStyle { marker: DecimalMarker::Comma, ..word("СКВОЗН.") };
+        assert_eq!(text(&through, &abbreviated).unwrap(), ["6× Ø6,6 СКВОЗН."]);
+        for bad in ["", "  ", "A\nB", "W".repeat(MAX_WORD_BYTES + 1).as_str()] {
+            assert!(text(&through, &word(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    /// With the drawing's decimal comma every number of a callout writes a comma, its sizes and
+    /// depths, a thread's pitch and a countersink's angle, as the dimensions beside it (#22084).
+    #[test]
+    fn a_comma_drawings_callout_writes_its_numbers_with_a_comma() {
+        let comma = |units: &str, decimals: u8| TextStyle { marker: DecimalMarker::Comma, ..style(units, decimals, "de") };
+        let mut c = callout(2, Extent::Blind { depth: 15.0 }, Form::Counterbore { diameter: 11.0, depth: 6.8 });
+        c.thread = Some("M6x0.75".into());
+        c.thread_depth = Some(10.0);
+        assert_eq!(text(&c, &comma("mm", 2)).unwrap(), ["2× M6x0,75 ↧ 10,00", "Ø6,60 ↧ 15,00", "⌴ Ø11,00 ↧ 6,80"]);
+        let cs = callout(1, Extent::Through, Form::Countersink { diameter: 12.0, angle: 82.5_f64.to_radians() });
+        assert_eq!(text(&cs, &comma("mm", 1)).unwrap(), ["Ø6,6 DURCH", "⌵ Ø12,0 × 82,5°"]);
+        assert_eq!(text(&cs, &comma("in", 0)).unwrap(), ["Ø0,2598 DURCH", "⌵ Ø0,4724 × 82,5°"]);
+        // The point drawing is as before.
+        assert_eq!(text(&cs, &style("mm", 1, "en")).unwrap(), ["Ø6.6 THRU", "⌵ Ø12.0 × 82.5°"]);
     }
 
     #[test]

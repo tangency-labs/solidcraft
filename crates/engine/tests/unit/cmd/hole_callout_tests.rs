@@ -451,6 +451,43 @@ fn hostile_callout_input_is_refused_without_a_panic() {
     assert!(refused(&mut s, json!({"feature": holes, "point": "p1"})).contains("10000"));
 }
 
+/// A through hole's word with no catalogs installed, as on the command line (#22084): German keeps
+/// DURCH, as before the word was a drawing message, a drawing's language reaches it, and every other
+/// language writes the English. The app's catalogs give the rest their own word.
+#[test]
+fn a_through_holes_word_with_no_catalogs_keeps_durch_and_the_english() {
+    let mut s = crate::session();
+    bearing_block(&mut s);
+    run(&mut s, "solid.hole", json!({"position": [10, 30, 40], "diameter": 6.6, "name": "H"}));
+    for (language, word) in [("de-AT", "DURCH"), ("fr", "THRU"), ("ja", "THRU"), ("en-GB", "THRU")] {
+        let shown = lines(&callout_with(&mut s, "H", None, json!({"language": language})));
+        assert_eq!(shown, [format!("Ø6.60 {word}")], "{language}");
+    }
+    run(&mut s, "drawing.create", json!({"language": "de"}));
+    assert_eq!(lines(&callout(&mut s, "H")), ["Ø6.60 DURCH"]);
+}
+
+/// A drawing whose profile writes a decimal comma writes its callouts' numbers with one, as its
+/// dimensions (#22084); a call with no drawing open, or a point drawing, keeps the point.
+#[test]
+fn a_comma_drawings_callouts_write_a_comma() {
+    let mut s = crate::session();
+    bearing_block(&mut s);
+    run(&mut s, "solid.hole", json!({"position": [10, 30, 40], "diameter": 6.6, "name": "H"}));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [90, 30, 40], "diameter": 6.6, "depth": 15, "type": "countersink", "cs_diameter": 12, "cs_angle": "82.5 deg", "name": "CS"}),
+    );
+    assert_eq!(lines(&callout(&mut s, "CS")), ["Ø6.60 ↧ 15.00", "⌵ Ø12.00 × 82.5°"]);
+    run(&mut s, "drawing.create", json!({"language": "de", "units": "mm"}));
+    assert_eq!(lines(&callout(&mut s, "H")), ["Ø6.60 DURCH"]);
+    run(&mut s, "drawing.set", json!({"profile": "iso_129_1"}));
+    assert_eq!(lines(&callout(&mut s, "H")), ["Ø6,60 DURCH"]);
+    assert_eq!(lines(&callout(&mut s, "CS")), ["Ø6,60 ↧ 15,00", "⌵ Ø12,00 × 82,5°"]);
+    assert_eq!(lines(&callout_with(&mut s, "CS", None, json!({"units": "in"}))), ["Ø0,2598 ↧ 0,5906", "⌵ Ø0,4724 × 82,5°"]);
+}
+
 #[test]
 fn a_callout_reads_with_a_drawing_open_and_takes_its_unit_and_language() {
     let mut s = crate::session();

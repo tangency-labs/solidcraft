@@ -1,5 +1,6 @@
 {
   "en": {
+    "drawing.paper.callout.through": "THRU",
     "drawing.paper.cell.approved_by": "Approved by",
     "drawing.paper.cell.created_by": "Created by",
     "drawing.paper.cell.date_of_issue": "Date of issue",
@@ -39,6 +40,7 @@
     "drawing.paper.view_label.view": "VIEW"
   },
   "ar": {
+    "drawing.paper.callout.through": "نافذ",
     "drawing.paper.cell.approved_by": "اعتمده",
     "drawing.paper.cell.created_by": "أعدّه",
     "drawing.paper.cell.date_of_issue": "تاريخ الإصدار",
@@ -78,6 +80,7 @@
     "drawing.paper.view_label.view": "مسقط"
   },
   "de": {
+    "drawing.paper.callout.through": "DURCH",
     "drawing.paper.cell.approved_by": "Freigegeben von",
     "drawing.paper.cell.created_by": "Erstellt von",
     "drawing.paper.cell.date_of_issue": "Ausgabedatum",
@@ -117,6 +120,7 @@
     "drawing.paper.view_label.view": "ANSICHT"
   },
   "fr": {
+    "drawing.paper.callout.through": "DÉBOUCHANT",
     "drawing.paper.cell.approved_by": "Approuvé par",
     "drawing.paper.cell.created_by": "Établi par",
     "drawing.paper.cell.date_of_issue": "Date d'édition",
@@ -156,6 +160,7 @@
     "drawing.paper.view_label.view": "VUE"
   },
   "he": {
+    "drawing.paper.callout.through": "עובר",
     "drawing.paper.cell.approved_by": "אושר על ידי",
     "drawing.paper.cell.created_by": "נוצר על ידי",
     "drawing.paper.cell.date_of_issue": "תאריך הוצאה",
@@ -195,6 +200,7 @@
     "drawing.paper.view_label.view": "מבט"
   },
   "ja": {
+    "drawing.paper.callout.through": "貫通",
     "drawing.paper.cell.approved_by": "承認者",
     "drawing.paper.cell.created_by": "作成者",
     "drawing.paper.cell.date_of_issue": "発行日",
@@ -234,6 +240,7 @@
     "drawing.paper.view_label.view": "ビュー"
   },
   "ko": {
+    "drawing.paper.callout.through": "관통",
     "drawing.paper.cell.approved_by": "승인자",
     "drawing.paper.cell.created_by": "작성자",
     "drawing.paper.cell.date_of_issue": "발행일",
@@ -273,6 +280,7 @@
     "drawing.paper.view_label.view": "뷰"
   },
   "ru": {
+    "drawing.paper.callout.through": "НАСКВОЗЬ",
     "drawing.paper.cell.approved_by": "Утвердил",
     "drawing.paper.cell.created_by": "Разработал",
     "drawing.paper.cell.date_of_issue": "Дата выпуска",
@@ -312,6 +320,7 @@
     "drawing.paper.view_label.view": "ВИД"
   },
   "vi": {
+    "drawing.paper.callout.through": "XUYÊN SUỐT",
     "drawing.paper.cell.approved_by": "Người duyệt",
     "drawing.paper.cell.created_by": "Người lập",
     "drawing.paper.cell.date_of_issue": "Ngày ban hành",
@@ -351,6 +360,7 @@
     "drawing.paper.view_label.view": "HÌNH CHIẾU"
   },
   "zh": {
+    "drawing.paper.callout.through": "通孔",
     "drawing.paper.cell.approved_by": "批准",
     "drawing.paper.cell.created_by": "编制",
     "drawing.paper.cell.date_of_issue": "发布日期",
@@ -390,6 +400,7 @@
     "drawing.paper.view_label.view": "视图"
   },
   "zh-TW": {
+    "drawing.paper.callout.through": "通孔",
     "drawing.paper.cell.approved_by": "核准",
     "drawing.paper.cell.created_by": "編製",
     "drawing.paper.cell.date_of_issue": "發行日期",
@@ -429,6 +440,7 @@
     "drawing.paper.view_label.view": "視圖"
   },
   "bg": {
+    "drawing.paper.callout.through": "ПРОХОДЕН",
     "drawing.paper.cell.approved_by": "Одобрил",
     "drawing.paper.cell.created_by": "Изготвил",
     "drawing.paper.cell.date_of_issue": "Дата на издаване",
@@ -468,6 +480,7 @@
     "drawing.paper.view_label.view": "ИЗГЛЕД"
   },
   "bs": {
+    "drawing.paper.callout.through": "PROLAZNO",
     "drawing.paper.cell.approved_by": "Odobrio",
     "drawing.paper.cell.created_by": "Izradio",
     "drawing.paper.cell.date_of_issue": "Datum izdavanja",
@@ -507,6 +520,7 @@
     "drawing.paper.view_label.view": "POGLED"
   },
   "ca": {
+    "drawing.paper.callout.through": "PASSANT",
     "drawing.paper.cell.approved_by": "Aprovat per",
     "drawing.paper.cell.created_by": "Elaborat per",
     "drawing.paper.cell.date_of_issue": "Data d'emissió",
@@ -546,6 +560,7 @@
     "drawing.paper.view_label.view": "VISTA"
   },
   "cs": {
+    "drawing.paper.callout.through": "PRŮCHOZÍ",
     "drawing.paper.cell.approved_by": "Schválil",
     "drawing.paper.cell.created_by": "Vypracoval",
     "drawing.paper.cell.date_of_issue": "Datum vydání",
@@ -585,6 +600,7 @@
     "drawing.paper.view_label.view": "POHLED"
   },
   "da": {
+    "drawing.paper.callout.through": "GENNEMGÅENDE",
     "drawing.paper.cell.approved_by": "Godkendt af",
     "drawing.paper.cell.created_by": "Udarbejdet af",
     "drawing.paper.cell.date_of_issue": "Udgivelsesdato",
@@ -624,6 +640,7 @@
     "drawing.paper.view_label.view": "VISNING"
   },
   "es": {
+    "drawing.paper.callout.through": "PASANTE",
     "drawing.paper.cell.approved_by": "Aprobado por",
     "drawing.paper.cell.created_by": "Elaborado por",
     "drawing.paper.cell.date_of_issue": "Fecha de emisión",
@@ -663,6 +680,7 @@
     "drawing.paper.view_label.view": "VISTA"
   },
   "eu": {
+    "drawing.paper.callout.through": "ZEHARKAKOA",
     "drawing.paper.cell.approved_by": "Onartzailea",
     "drawing.paper.cell.created_by": "Egilea",
     "drawing.paper.cell.date_of_issue": "Jaulkipen-data",
@@ -702,6 +720,7 @@
     "drawing.paper.view_label.view": "BISTA"
   },
   "fi": {
+    "drawing.paper.callout.through": "LÄPI",
     "drawing.paper.cell.approved_by": "Hyväksynyt",
     "drawing.paper.cell.created_by": "Laatinut",
     "drawing.paper.cell.date_of_issue": "Julkaisupäivä",
@@ -741,6 +760,7 @@
     "drawing.paper.view_label.view": "NÄKYMÄ"
   },
   "gl": {
+    "drawing.paper.callout.through": "PASANTE",
     "drawing.paper.cell.approved_by": "Aprobado por",
     "drawing.paper.cell.created_by": "Elaborado por",
     "drawing.paper.cell.date_of_issue": "Data de emisión",
@@ -780,6 +800,7 @@
     "drawing.paper.view_label.view": "VISTA"
   },
   "hi": {
+    "drawing.paper.callout.through": "आर-पार",
     "drawing.paper.cell.approved_by": "अनुमोदनकर्ता",
     "drawing.paper.cell.created_by": "तैयारकर्ता",
     "drawing.paper.cell.date_of_issue": "जारी करने की तिथि",
@@ -819,6 +840,7 @@
     "drawing.paper.view_label.view": "दृश्य"
   },
   "hr": {
+    "drawing.paper.callout.through": "PROLAZNO",
     "drawing.paper.cell.approved_by": "Odobrio",
     "drawing.paper.cell.created_by": "Izradio",
     "drawing.paper.cell.date_of_issue": "Datum izdavanja",
@@ -858,6 +880,7 @@
     "drawing.paper.view_label.view": "POGLED"
   },
   "hu": {
+    "drawing.paper.callout.through": "ÁTMENŐ",
     "drawing.paper.cell.approved_by": "Jóváhagyta",
     "drawing.paper.cell.created_by": "Készítette",
     "drawing.paper.cell.date_of_issue": "Kiadás dátuma",
@@ -897,6 +920,7 @@
     "drawing.paper.view_label.view": "NÉZET"
   },
   "id": {
+    "drawing.paper.callout.through": "TEMBUS",
     "drawing.paper.cell.approved_by": "Disetujui oleh",
     "drawing.paper.cell.created_by": "Dibuat oleh",
     "drawing.paper.cell.date_of_issue": "Tanggal terbit",
@@ -936,6 +960,7 @@
     "drawing.paper.view_label.view": "TAMPAK"
   },
   "it": {
+    "drawing.paper.callout.through": "PASSANTE",
     "drawing.paper.cell.approved_by": "Approvato da",
     "drawing.paper.cell.created_by": "Redatto da",
     "drawing.paper.cell.date_of_issue": "Data di emissione",
@@ -975,6 +1000,7 @@
     "drawing.paper.view_label.view": "VISTA"
   },
   "ka": {
+    "drawing.paper.callout.through": "გამჭოლი",
     "drawing.paper.cell.approved_by": "დაამტკიცა",
     "drawing.paper.cell.created_by": "შეადგინა",
     "drawing.paper.cell.date_of_issue": "გამოცემის თარიღი",
@@ -1014,6 +1040,7 @@
     "drawing.paper.view_label.view": "ხედი"
   },
   "lo": {
+    "drawing.paper.callout.through": "ທະລຸ",
     "drawing.paper.cell.approved_by": "ອະນຸມັດໂດຍ",
     "drawing.paper.cell.created_by": "ສ້າງໂດຍ",
     "drawing.paper.cell.date_of_issue": "ວັນທີອອກ",
@@ -1053,6 +1080,7 @@
     "drawing.paper.view_label.view": "ມຸມມອງ"
   },
   "lv": {
+    "drawing.paper.callout.through": "CAURĒJOŠS",
     "drawing.paper.cell.approved_by": "Apstiprināja",
     "drawing.paper.cell.created_by": "Izstrādāja",
     "drawing.paper.cell.date_of_issue": "Izdošanas datums",
@@ -1092,6 +1120,7 @@
     "drawing.paper.view_label.view": "SKATS"
   },
   "ms": {
+    "drawing.paper.callout.through": "TEMBUS",
     "drawing.paper.cell.approved_by": "Diluluskan oleh",
     "drawing.paper.cell.created_by": "Disediakan oleh",
     "drawing.paper.cell.date_of_issue": "Tarikh keluaran",
@@ -1131,6 +1160,7 @@
     "drawing.paper.view_label.view": "PANDANGAN"
   },
   "nb": {
+    "drawing.paper.callout.through": "GJENNOMGÅENDE",
     "drawing.paper.cell.approved_by": "Godkjent av",
     "drawing.paper.cell.created_by": "Utarbeidet av",
     "drawing.paper.cell.date_of_issue": "Utgivelsesdato",
@@ -1170,6 +1200,7 @@
     "drawing.paper.view_label.view": "VISNING"
   },
   "nl": {
+    "drawing.paper.callout.through": "DOORGAAND",
     "drawing.paper.cell.approved_by": "Goedgekeurd door",
     "drawing.paper.cell.created_by": "Opgesteld door",
     "drawing.paper.cell.date_of_issue": "Uitgiftedatum",
@@ -1209,6 +1240,7 @@
     "drawing.paper.view_label.view": "AANZICHT"
   },
   "pl": {
+    "drawing.paper.callout.through": "PRZELOTOWY",
     "drawing.paper.cell.approved_by": "Zatwierdził",
     "drawing.paper.cell.created_by": "Opracował",
     "drawing.paper.cell.date_of_issue": "Data wydania",
@@ -1248,6 +1280,7 @@
     "drawing.paper.view_label.view": "WIDOK"
   },
   "pt-BR": {
+    "drawing.paper.callout.through": "PASSANTE",
     "drawing.paper.cell.approved_by": "Aprovado por",
     "drawing.paper.cell.created_by": "Elaborado por",
     "drawing.paper.cell.date_of_issue": "Data de emissão",
@@ -1287,6 +1320,7 @@
     "drawing.paper.view_label.view": "VISTA"
   },
   "pt-PT": {
+    "drawing.paper.callout.through": "PASSANTE",
     "drawing.paper.cell.approved_by": "Aprovado por",
     "drawing.paper.cell.created_by": "Elaborado por",
     "drawing.paper.cell.date_of_issue": "Data de emissão",
@@ -1326,6 +1360,7 @@
     "drawing.paper.view_label.view": "VISTA"
   },
   "ro": {
+    "drawing.paper.callout.through": "STRĂPUNS",
     "drawing.paper.cell.approved_by": "Aprobat",
     "drawing.paper.cell.created_by": "Întocmit",
     "drawing.paper.cell.date_of_issue": "Data emiterii",
@@ -1365,6 +1400,7 @@
     "drawing.paper.view_label.view": "VEDERE"
   },
   "sr": {
+    "drawing.paper.callout.through": "ПРОЛАЗНО",
     "drawing.paper.cell.approved_by": "Одобрио",
     "drawing.paper.cell.created_by": "Израдио",
     "drawing.paper.cell.date_of_issue": "Датум издавања",
@@ -1404,6 +1440,7 @@
     "drawing.paper.view_label.view": "ПОГЛЕД"
   },
   "sv": {
+    "drawing.paper.callout.through": "GENOMGÅENDE",
     "drawing.paper.cell.approved_by": "Godkänd av",
     "drawing.paper.cell.created_by": "Upprättad av",
     "drawing.paper.cell.date_of_issue": "Utgivningsdatum",
@@ -1443,6 +1480,7 @@
     "drawing.paper.view_label.view": "VY"
   },
   "tr": {
+    "drawing.paper.callout.through": "BOYDAN BOYA",
     "drawing.paper.cell.approved_by": "Onaylayan",
     "drawing.paper.cell.created_by": "Hazırlayan",
     "drawing.paper.cell.date_of_issue": "Yayın tarihi",
@@ -1482,6 +1520,7 @@
     "drawing.paper.view_label.view": "GÖRÜNÜŞ"
   },
   "uk": {
+    "drawing.paper.callout.through": "НАСКРІЗЬ",
     "drawing.paper.cell.approved_by": "Затвердив",
     "drawing.paper.cell.created_by": "Розробив",
     "drawing.paper.cell.date_of_issue": "Дата випуску",

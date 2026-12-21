@@ -2849,7 +2849,8 @@ fn every_word_a_drawing_prints_comes_from_its_language() {
     assert!(lines.is_empty(), "printed outside the drawing's language and on no list:\n{}", lines.join("\n"));
     let ballooned = format!("drawing.paper.heading.{BALLOONED}");
     // The design is never named, so its Title and Identification number cells print its default name.
-    let messages = MESSAGES.iter().filter(|(id, _)| *id != ballooned).map(|(_, english)| *english);
+    // A through hole's word prints only in a callout, which this design's sheets have none of.
+    let messages = MESSAGES.iter().filter(|(id, _)| *id != ballooned && *id != crate::drawing_hardware_callout::THROUGH).map(|(_, english)| *english);
     let printed: BTreeSet<String> = messages.chain([UNTITLED.0]).map(str::to_string).collect();
     assert_eq!(wrapped, printed, "every built-in word and default name a sheet prints, in the drawing's language");
     let unseen: Vec<&&str> = listed.iter().filter(|phrase| !found.contains(*phrase)).collect();

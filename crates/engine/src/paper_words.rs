@@ -30,6 +30,7 @@ use solidcraft_geom::title_block::{CellKind, TitleBlock};
 /// words a built-in template gives its cells (`drawing.paper.template.*`) and the words of a new view
 /// label (`drawing.paper.view_label.*`).
 pub const MESSAGES: &[(&str, &str)] = &[
+    ("drawing.paper.callout.through", "THRU"),
     ("drawing.paper.cell.approved_by", "Approved by"),
     ("drawing.paper.cell.created_by", "Created by"),
     ("drawing.paper.cell.date_of_issue", "Date of issue"),
@@ -74,9 +75,15 @@ pub const MESSAGES: &[(&str, &str)] = &[
 pub fn resolve<'t>(language: &str, text: &'t PaperText) -> Cow<'t, str> {
     match (text.typed_text(), text.message()) {
         (Some(typed), _) => Cow::Borrowed(typed),
-        (None, Some(id)) => Cow::Borrowed(translated(language, id).or_else(|| english(id)).unwrap_or(id)),
+        (None, Some(id)) => Cow::Borrowed(word(language, id)),
         (None, None) => Cow::Borrowed(""),
     }
+}
+
+/// Built-in message `id` as a drawing in `language` prints it: in that language, else in English,
+/// else its id, which no catalog has.
+pub fn word<'i>(language: &str, id: &'i str) -> &'i str {
+    translated(language, id).or_else(|| english(id)).unwrap_or(id)
 }
 
 /// Message `id`'s English, as the CLI prints it.
@@ -88,7 +95,7 @@ pub fn english(id: &str) -> Option<&'static str> {
 /// (`fr-CA`, then `fr`), in reading order; none when neither catalog has it. Read through
 /// [`Locale::reading`](solidcraft_ui_text::Locale::reading): the app embeds most catalogs as a
 /// table with no JSON, so the catalog's JSON alone would read as empty there.
-fn translated(language: &str, id: &str) -> Option<&'static str> {
+pub(crate) fn translated(language: &str, id: &str) -> Option<&'static str> {
     let base = language.split(['-', '_']).next().unwrap_or(language);
     [language, base].into_iter().find_map(|tag| {
         let catalog = solidcraft_ui_text::locales().iter().find(|catalog| catalog.id.eq_ignore_ascii_case(tag))?;
@@ -168,8 +175,8 @@ pub(crate) const PSEUDO_OPEN: char = '‹';
 pub(crate) const PSEUDO_CLOSE: char = '›';
 
 /// Catalogs for the engine's tests, which no host installs: English; French and German with the
-/// paper words and default names they read; Chinese with the words a zh-CN drawing printed in
-/// English in 0.57.0 (#19884) and Traditional Chinese with a paper word;
+/// paper words and default names they read (French a through hole's word too); Chinese with the
+/// words a zh-CN drawing printed in English in 0.57.0 (#19884) and a through hole's word, and Traditional Chinese with a paper word;
 /// Hebrew, right to left, with one name; and [`PSEUDO`] with every one of [`MESSAGES`] and the
 /// default names, made from them. One list, installed once per process, so tests running side by side agree; the system
 /// language is pinned to English first, as the app's own tests pin it.
@@ -190,7 +197,8 @@ pub(crate) fn install_test_catalogs() {
             "browser.component_name": "Composant{number}",
             "drawing.paper.template.part_note": "Sauf indication contraire : linéaire ±0.2 mm, angles ±0.5°. Casser les arêtes vives 0.2 mm.",
             "drawing.paper.template.assembly_note": "Sauf indication contraire : positions d'assemblage ±0.5 mm, angles ±1°. Les tolérances des pièces figurent sur les plans de pièces.",
-            "drawing.paper.template.part_type": "Plan de pièce", "drawing.paper.template.assembly_type": "Plan d'assemblage"}"#,
+            "drawing.paper.template.part_type": "Plan de pièce", "drawing.paper.template.assembly_type": "Plan d'assemblage",
+            "drawing.paper.callout.through": "DÉBOUCHANT"}"#,
     );
     static GERMAN: Catalog = Catalog::new(
         "de",
@@ -205,7 +213,8 @@ pub(crate) fn install_test_catalogs() {
         "zh",
         "中文",
         r#"{"drawing.paper.view_label.view": "视图", "drawing.paper.view_label.scale": "比例", "drawing.paper.cell.scale": "比例",
-            "drawing.paper.template.part_note": "除非另有说明：线性 ±0.2 mm，角度 ±0.5°。去除锐边 0.2 mm。"}"#,
+            "drawing.paper.template.part_note": "除非另有说明：线性 ±0.2 mm，角度 ±0.5°。去除锐边 0.2 mm。",
+            "drawing.paper.callout.through": "通孔"}"#,
     );
     static CHINESE_TRADITIONAL: Catalog = Catalog::new("zh-TW", "繁體中文", r#"{"drawing.paper.view_label.view": "視圖"}"#);
     static WRAPPED: OnceLock<Catalog> = OnceLock::new();
@@ -265,7 +274,9 @@ mod tests {
             assert!(english(id).is_some(), "{id} has no English");
         }
         // And nothing here that nothing names.
-        let ids: std::collections::BTreeSet<&str> = named.iter().filter_map(PaperText::message).collect();
+        let mut ids: std::collections::BTreeSet<&str> = named.iter().filter_map(PaperText::message).collect();
+        // And the word a through hole's callout ends with.
+        ids.insert(crate::drawing_hardware_callout::THROUGH);
         assert_eq!(ids.len(), MESSAGES.len());
         assert!(MESSAGES.windows(2).all(|pair| pair[0].0 < pair[1].0), "sorted by id, once each");
     }

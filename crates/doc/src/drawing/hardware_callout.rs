@@ -112,11 +112,12 @@ pub fn text(h: &Hardware, style: &TextStyle) -> Result<Vec<String>> {
         Some(mm) => {
             let whole = style.units == "mm" && (mm - mm.round()).abs() < 1e-9;
             let decimals = if whole { 0 } else { style.decimals };
-            format!(" × {}", display_units::length_number(mm, &style.units, decimals))
+            format!(" × {}", style.marker.written(&display_units::length_number(mm, &style.units, decimals)))
         }
         None => String::new(),
     };
-    Ok(vec![format!("{count}{} {}{length}{after}", name(h.kind, &style.language), h.thread)])
+    let thread = style.marker.written(&h.thread);
+    Ok(vec![format!("{count}{} {thread}{length}{after}", name(h.kind, &style.language))])
 }
 
 /// The name of `kind` on a drawing in `language` (its primary subtag), in capitals; English for a
@@ -138,9 +139,17 @@ fn name(kind: HardwareKind, language: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::display_units::DecimalMarker;
 
     fn style() -> TextStyle {
-        TextStyle { units: "mm".into(), decimals: 2, language: "en".into(), count: Default::default() }
+        TextStyle {
+            units: "mm".into(),
+            decimals: 2,
+            language: "en".into(),
+            count: Default::default(),
+            marker: DecimalMarker::Point,
+            through: "THRU".into(),
+        }
     }
 
     fn hardware(kind: HardwareKind, length: Option<f64>, count: usize) -> Hardware {
@@ -170,6 +179,17 @@ mod tests {
         assert_eq!(text(&nuts, &after).unwrap(), ["FLUSH NUT M5 (x2)"]);
         let stud = hardware(HardwareKind::Stud, Some(10.0), 1);
         assert_eq!(text(&stud, &de).unwrap(), ["EINPRESSBOLZEN M4 × 10"]);
+    }
+
+    /// A comma drawing writes a length's and a thread's decimals with a comma, as its hole
+    /// callouts and dimensions (#22084).
+    #[test]
+    fn a_comma_drawing_writes_a_lengths_and_a_threads_decimals_with_a_comma() {
+        let comma = TextStyle { marker: DecimalMarker::Comma, ..style() };
+        assert_eq!(text(&hardware(HardwareKind::Standoff, Some(6.35), 1), &comma).unwrap(), ["STANDOFF M4 × 6,35"]);
+        let fine = Hardware { thread: "M3.5x0.6".into(), ..hardware(HardwareKind::Stud, Some(10.0), 2) };
+        assert_eq!(text(&fine, &comma).unwrap(), ["2× STUD M3,5x0,6 × 10"]);
+        assert_eq!(text(&fine, &style()).unwrap(), ["2× STUD M3.5x0.6 × 10"]);
     }
 
     #[test]
