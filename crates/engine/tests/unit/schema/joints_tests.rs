@@ -1,4 +1,5 @@
 use cad_geom::det::DetMath;
+use cad_geom::vec_geom::Vec3Geom;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
