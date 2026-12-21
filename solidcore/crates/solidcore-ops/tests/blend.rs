@@ -30951,6 +30951,122 @@ fn a_cavity_walls_foot_rounded_past_a_pocket_touching_it_runs_on_across_the_pock
     }
 }
 
+/// SCX 187 (tangency-labs/solidcraft#34108): a low block 15 x 7 x 4 leaning back (its front face
+/// y = -1 + z / 4, the block less the half space in front of it), joined to a tall block x 10..20,
+/// y -2..6, z 0..8 whose face x = 10 meets a cylinder R sqrt(18) about (c, 3) (c = 7: a groove
+/// cut into it; c = 13: the cylinder's piece added, a bulge). The low block's front top edge,
+/// from x = 0 to the tall block, ends at (10, 0, 4) on two faces: the plane x = 10 (on the
+/// front face's side, y < 0) and the cylinder (on the top's, y > 0). Rounded at r it was refused
+/// (`PointersInvalid`): the End took one of the two faces as its end face. The round takes off
+/// its section between the top and the front face, at each point of it across x from 0 to
+/// x = 10 where y < 0, and to the cylinder, c +- sqrt(18 - (y - 3)^2), where y > 0: integrated
+/// over the section's arc, z = 4 - r + r sin t.
+#[test]
+fn a_round_ending_on_two_faces_meeting_at_its_end_runs_to_each() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    use std::f64::consts::FRAC_PI_2;
+    all_fixes();
+    let k = 0.25_f64;
+    // a rotation about `axis` by `angle`, as `Body::transform` takes it (row j the image of axis j)
+    let turn = |axis: [f64; 3], angle: f64| {
+        let n = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+        let (x, y, z) = (axis[0] / n, axis[1] / n, axis[2] / n);
+        let (s, c) = angle.sin_cos();
+        let t = 1.0 - c;
+        let r = [
+            [t * x * x + c, t * x * y - s * z, t * x * z + s * y],
+            [t * x * y + s * z, t * y * y + c, t * y * z - s * x],
+            [t * x * z - s * y, t * y * z + s * x, t * z * z + c],
+        ];
+        let mut m = [[0.0; 4]; 4];
+        for (i, row) in r.iter().enumerate() {
+            for (j, v) in row.iter().enumerate() {
+                m[j][i] = *v;
+            }
+        }
+        m[3][3] = 1.0;
+        m
+    };
+    let body = |c: f64| {
+        let low = make_box([0.0, -1.0, 0.0], [15.0, 7.0, 4.0]).unwrap();
+        let front = make_box([0.0, -500.0, -500.0], [1000.0, 1000.0, 1000.0]).unwrap();
+        front.transform(&turn([0.0, 0.0, 1.0], -FRAC_PI_2)).unwrap();
+        front.transform(&turn([1.0, 0.0, 0.0], -k.atan())).unwrap();
+        let mut shift = [[0.0; 4]; 4];
+        for (i, row) in shift.iter_mut().enumerate() {
+            row[i] = 1.0;
+        }
+        shift[3][1] = -1.0;
+        front.transform(&shift).unwrap();
+        let low = boolean(low, front, BooleanOp::Subtract).unwrap().unwrap();
+        let block = make_box([10.0, -2.0, 0.0], [10.0, 8.0, 8.0]).unwrap();
+        let cylinder = make_cylinder([c, 3.0, -1.0], 18f64.sqrt(), 10.0).unwrap();
+        let tall = if c < 10.0 {
+            boolean(block, cylinder, BooleanOp::Subtract)
+                .unwrap()
+                .unwrap()
+        } else {
+            let piece = make_box([0.0, -1.0, 0.0], [10.0, 8.0, 8.0]).unwrap();
+            let piece = boolean(cylinder, piece, BooleanOp::Intersect)
+                .unwrap()
+                .unwrap();
+            boolean(block, piece, BooleanOp::Union).unwrap().unwrap()
+        };
+        boolean(low, tall, BooleanOp::Union).unwrap().unwrap()
+    };
+    let taken = |c: f64, r: f64| {
+        let disc = |u: f64| {
+            0.5 * (u * (18.0 - u * u).max(0.0).sqrt()
+                + 18.0 * (u / 18f64.sqrt()).clamp(-1.0, 1.0).asin())
+        };
+        let across = |y0: f64, y1: f64| {
+            let mut sum = 0.0;
+            let mut y0 = y0;
+            if y0 < 0.0 {
+                sum += 10.0 * (y1.min(0.0) - y0);
+                y0 = 0.0;
+            }
+            if y1 > y0 {
+                let bulge = if c < 10.0 { 1.0 } else { -1.0 };
+                sum += c * (y1 - y0) + bulge * (disc(y1 - 3.0) - disc(y0 - 3.0));
+            }
+            sum
+        };
+        let q1 = (1.0 + k * k).sqrt();
+        let (zc, yc) = (4.0 - r, r * (q1 - k));
+        let t0 = (k / q1).asin();
+        let n = 20_000;
+        let step = (FRAC_PI_2 - t0) / f64::from(n);
+        let mut sum = 0.0;
+        for i in 0..=n {
+            let t = t0 + f64::from(i) * step;
+            let weight = if i == 0 || i == n {
+                1.0
+            } else if i % 2 == 1 {
+                4.0
+            } else {
+                2.0
+            };
+            let z = zc + r * t.sin();
+            sum += weight * across(-k * (4.0 - z), yc - r * t.cos()) * r * t.cos();
+        }
+        sum * step / 3.0
+    };
+    for c in [7.0, 13.0] {
+        for r in [0.5, 1.0, 2.0] {
+            let b = body(c);
+            let before = volume(&b);
+            let e = nearest_edge(&b, [5.0, 0.0, 4.0]);
+            let made = blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("c {c} r {r}: {e:?}"));
+            assert_eq!(made.dropped, [false], "c {c} r {r}");
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "c {c} r {r}");
+            let (got, want) = (before - volume(&b), taken(c, r));
+            assert!(rel(got, want) < 1e-9, "c {c} r {r}: {got} vs {want}");
+        }
+    }
+}
+
 /// A hole inside a rim round's band that the round keeps: a cylinder of radius 20 and height 10
 /// with a hole of radius 0.5 at radius 17.2 down to z 8, its top rim rounded 3 (the band runs in
 /// to radius 17, so the hole's rim reaches into it). The round leaves the hole's void below its
