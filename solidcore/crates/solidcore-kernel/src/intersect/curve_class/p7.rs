@@ -4764,6 +4764,28 @@ mod tests {
         assert!(ruling_frame(&k, &ruling, &uv_ruling, &cylinder, domain)
             .unwrap()
             .is_some());
+        // The exact constant-angle UV line says nothing about the stored 3D curve: the
+        // spline leaves the ruling by 2e-3 between the stations.
+        assert!(ruling_frame(&k, &seam, &uv_ruling, &cylinder, domain)
+            .unwrap()
+            .is_none());
+        // A spline whose control points all lie on the ruling is that ruling.
+        let straight = Curve::from(BSplineCurve::from_nurb(
+            NurbCurve::new(
+                [0.0, 0.125, 0.25, 0.5, 0.75, 1.0]
+                    .iter()
+                    .map(|&z| CPoint::new(1.0, 0.0, z, NOW))
+                    .collect(),
+                1,
+                vec![0.0, 0.0, 0.125, 0.25, 0.5, 0.75, 1.0, 1.0],
+            )
+            .unwrap(),
+            3,
+            false,
+        ));
+        assert!(ruling_frame(&k, &straight, &uv_ruling, &cylinder, domain)
+            .unwrap()
+            .is_some());
     }
 
     #[test]
