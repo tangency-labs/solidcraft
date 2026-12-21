@@ -114,7 +114,12 @@ fn typed_reply(cmd: &str, reply: impl serde::Serialize) -> Result<Value> {
 
 fn manage_rules(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "plastic.manage_rules";
-    let name = str_(p, "name").map(str::trim).filter(|n| !n.is_empty() && n.len() <= 128).ok_or_else(|| bad(cmd, "`name` is required"))?.to_string();
+    let given = str_(p, "name");
+    let name = given
+        .map(str::trim)
+        .filter(|n| !n.is_empty() && n.len() <= 128)
+        .ok_or_else(|| bad(cmd, crate::schema::plastic::rule_name_refusal(given)))?
+        .to_string();
     if bool_(p, "delete").unwrap_or(false) {
         let doc = s.doc_mut();
         let before = doc.plastic.rules.len();
@@ -787,6 +792,37 @@ mod tests {
         p["fillet"] = json!(0);
         run(&mut b, "plastic.boss", p);
         assert!(rel(volume(&mut b) - 6400.0, PI * 9.0 * 5.0) < 1e-3, "{}", volume(&mut b));
+    }
+
+    /// A rule's name is 1 to 128 bytes once spaces at either end are dropped. A name over that says
+    /// how long it is and what the limit is.
+    #[test]
+    fn a_rule_name_over_the_limit_says_how_long_it_is() {
+        let mut s = Session::default();
+        for (name, bytes) in [("n".repeat(129), 129), ("é".repeat(65), 130), (format!("  {}  ", "n".repeat(200)), 200)] {
+            let error = s.execute("plastic.manage_rules", &json!({"name": name})).unwrap_err().to_string();
+            assert!(error.contains(&format!("is {bytes} bytes")) && error.contains("at most 128"), "{bytes} bytes: {error}");
+        }
+    }
+
+    /// A name that is empty, only spaces, or not text is still a name that was not given.
+    #[test]
+    fn an_empty_or_untextual_rule_name_is_still_required() {
+        let mut s = Session::default();
+        for name in [json!(""), json!("   "), json!(null), json!(true)] {
+            let error = s.execute("plastic.manage_rules", &json!({"name": name})).unwrap_err().to_string();
+            assert!(error.contains("`name` is required"), "{name}: {error}");
+        }
+    }
+
+    /// 128 bytes are taken, as 128 letters or as 64 letters of two bytes each.
+    #[test]
+    fn a_rule_name_of_128_bytes_is_taken() {
+        let mut s = Session::default();
+        for name in ["n".repeat(128), "é".repeat(64)] {
+            run(&mut s, "plastic.manage_rules", json!({"name": name}));
+            assert!(s.doc.plastic_rule(&name).is_some(), "{name}");
+        }
     }
 
     #[test]
