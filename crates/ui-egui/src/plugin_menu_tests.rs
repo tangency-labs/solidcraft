@@ -4714,6 +4714,20 @@ mod native {
 
     #[test]
     fn a_panel_press_waits_for_the_finishing_feature_and_applies_once() {
+        panel_press_after_feature_in_view(false, false);
+    }
+
+    #[test]
+    fn a_panel_press_waits_for_the_finishing_feature_on_home_and_applies_once() {
+        panel_press_after_feature_in_view(true, false);
+    }
+
+    #[test]
+    fn a_panel_press_waits_for_the_finishing_feature_in_clean_view_and_applies_once() {
+        panel_press_after_feature_in_view(false, true);
+    }
+
+    fn panel_press_after_feature_in_view(home: bool, clean: bool) {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
         let root = package("panel-after-feature");
@@ -4737,12 +4751,22 @@ mod native {
         h.frames(1);
         assert_eq!(h.app.control_held.len(), 1, "the press waits before taking its source snapshot");
         assert!(h.app.plugin_menu.panel_runs[0].source_guard.is_none());
-        // The result is ready in the same frame that next handles the queued press.
+        h.app.home.open = home;
+        if clean {
+            h.app.run("tab.window.clean", json!({"on":true})).unwrap();
+            assert!(crate::view_windows::is_clean(&h.app));
+        }
+        // A hidden dialog still holds the press until the feature commits.
+        h.frames(1);
+        assert_eq!(h.app.control_held.len(), 1);
+        assert!(h.app.plugin_menu.panel_runs[0].source_guard.is_none());
         finish.send(Ok(prepared)).unwrap();
         settle(&mut h);
         h.frames(3);
         assert!(h.app.applying.is_none() && h.app.dialog.is_none());
         assert!(h.app.control_held.is_empty());
+        assert_eq!(h.app.home.open, home);
+        assert_eq!(crate::view_windows::is_clean(&h.app), clean);
         assert_eq!(h.app.session.doc.features.len(), 2, "both the finishing feature and exactly one panel edit apply");
     }
 
