@@ -218,9 +218,12 @@ fn bezier(b: &[P2; 4], u: f64) -> P2 {
 /// The times where `g` changes sign over `grid`, each interval sampled [`SIGN_SAMPLES`] times,
 /// bisected, in order. A sample where `g` is zero (an edge's end where the motion stops turning,
 /// a frame at a curve's inflection) is passed over: the change is taken between the samples
-/// either side of it that are not zero, even across a grid point.
+/// either side of it that are not zero, even across a grid point. A sample below a
+/// [`VANISHING`] fraction of `g`'s largest over the grid is taken as zero, so a `g` that is
+/// zero throughout (an edge's end that stays on its envelope) gives rounding, not changes.
 fn sign_changes(g: &impl Fn(f64) -> f64, grid: &[f64]) -> Vec<f64> {
     let mut out = Vec::new();
+    let small = VANISHING * grid.iter().fold(0.0f64, |m, &t| m.max(g(t).abs()));
     // the last sample that was not zero
     let mut last: Option<(f64, f64)> = None;
     for w in grid.windows(2) {
@@ -232,7 +235,7 @@ fn sign_changes(g: &impl Fn(f64) -> f64, grid: &[f64]) -> Vec<f64> {
             #[allow(clippy::cast_precision_loss)]
             let t = t0 + (t1 - t0) * k as f64 / SIGN_SAMPLES as f64;
             let now = g(t);
-            if now == 0.0 || !now.is_finite() {
+            if now.abs() <= small || !now.is_finite() {
                 continue;
             }
             if let Some((tp, prev)) = last {
@@ -424,6 +427,17 @@ pub fn region_loops(
                 *w.get(1).ok_or(Refusal::Motion)?,
             );
             if t1 - t0 <= 0.0 || flat.envelope(a, b, 0.5 * (t0 + t1)).is_none() {
+                continue;
+            }
+            // an envelope that stays on the edge's end over the stretch is that corner's path,
+            // already a curve of the boundary: taken twice it would lie along itself
+            let length = dist2(a, b);
+            #[allow(clippy::cast_precision_loss)]
+            let on_an_end = (0..=SIGN_SAMPLES).all(|k| {
+                let t = t0 + (t1 - t0) * k as f64 / SIGN_SAMPLES as f64;
+                fraction(t).is_none_or(|s| s.min(1.0 - s) * length <= tolerance)
+            });
+            if on_an_end {
                 continue;
             }
             // fitted a grid interval at a time, so it breaks where the corners' paths do
