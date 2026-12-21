@@ -775,7 +775,7 @@ A guided panel walks someone through a task beside the model: a lesson for a new
 own setup steps, a checklist that waits for the user to do each step and then moves on. It is a
 docked panel plugin (section 1, amendment 2) that reads the design and the view, points at what to
 do next, and reacts when the user has done it. Most of that works today. This amendment lists only
-what such a plugin still can't do, as fourteen separate additive capabilities. Each follows amendment
+what such a plugin still can't do, as fifteen separate additive capabilities. Each follows amendment
 1's [rules for every new capability](#rules-for-every-new-capability): nothing that loads today
 changes, a host without the capability refuses it with the existing message, and each one is shown
 on the install confirmation.
@@ -915,6 +915,17 @@ first shown, as a workspace's on-enter does, under the same listener rules.
 A plugin can't tell whether an optional grant (a folder, the clock) was approved, so it can't grey
 out a button that would fail. Proposed: a read-only call that lists this plugin's own granted
 permissions and folder names (names only, never paths), and its granted optional capabilities.
+
+### 4o. A folder granted when it is first needed
+
+A featured plugin's install review today can't finish until a folder is typed for every files
+permission, even one the plugin uses only for an occasional export. Proposed: a manifest may mark a
+files permission `optional`. The install proceeds without it. The first time an entry needs it,
+in a run the person started from the window (a panel button, a menu or ribbon entry), the host
+asks for the folder once and records the grant, as editing the plugin's card would (4l). A
+required permission still asks at install. A run from a script, the control channel, or MCP never
+opens a picker: there the missing grant is the same catchable error as in 4l. Listeners and
+timers never prompt.
 
 ### Open work this leans on
 
