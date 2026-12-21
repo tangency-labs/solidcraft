@@ -6940,6 +6940,7 @@ dependencies = [
  "solidcraft-ui-text",
  "solidcraft-viewport",
  "solidcraft-views",
+ "solidcraft-weld-curved",
  "tempfile",
  "thiserror 2.0.21",
  "tiny-skia",
@@ -7162,7 +7163,10 @@ dependencies = [
  "solidcraft-geom",
  "solidcraft-kernel",
  "solidcraft-math",
+ "solidcraft-profile",
+ "solidcraft-weld-curved",
  "thiserror 2.0.21",
+ "web-time",
 ]
 
 [[package]]
@@ -7750,6 +7754,16 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+]
+
+[[package]]
+name = "solidcraft-weld-curved"
+version = "0.69.0"
+dependencies = [
+ "cad-geom",
+ "solidcraft-geom",
+ "solidcraft-kernel",
+ "solidcraft-profile",
 ]
 
 [[package]]
