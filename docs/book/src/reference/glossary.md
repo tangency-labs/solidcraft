@@ -528,6 +528,21 @@ makes is a *group*.
 - **Elsewhere:** folder, node.
 - **For translators:** not a group and not a folder on disk.
 
+### Form Extrude
+
+A command that starts a Form from one closed, flat profile by moving the profile along the normal
+of its plane.
+
+The Form's cage follows the profile until it is sculpted, as a Form Pipe follows its path. Compare
+Extrude, which makes an exact solid from a profile; a Form Extrude makes a cage to sculpt.
+
+- **In SolidCraft:** `form.extrude` with `distance`, `symmetric`, `segments`, `layers`,
+  `corner_angle` and `caps`; a Form's saved `pipe` record carries `generator: {extrude: …}` beside
+  its source.
+- **Don't use:** Form sweep, cage extrude (for this command).
+- **Elsewhere:** extrude in a freeform or subdivision workspace.
+- **For translators:** not Extrude, and not the drag that extrudes faces or edges of a Form's cage.
+
 ### frozen point
 
 A Form control point that edits of the Form's shape leave where it is.

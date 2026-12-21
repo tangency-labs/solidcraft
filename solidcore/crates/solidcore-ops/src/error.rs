@@ -381,10 +381,14 @@ pub enum Error {
     },
     /// An extension that cannot run as far as asked (a weight of the extended surface would
     /// vanish, a pole, an apex or a full turn is reached, or its length there cannot be
-    /// measured to the kernel's stop): the longest distance proved to work, when there is one.
+    /// measured to the kernel's stop; a trimmed face's offset folds or leaves its surface, or
+    /// its grown trim runs past the surface's continuation or across its own outline): the
+    /// longest distance proved to work, when there is one, and why, as the kernel says it.
     TooFar {
         /// The longest distance that works.
         largest: Option<f64>,
+        /// Why the distance is too far.
+        why: ExtendRefusal,
     },
     /// An offset whose distance from its curve, measured at stations along it, strays from the
     /// distance asked by more than the tolerance: the tolerance and the worst found.
@@ -871,7 +875,7 @@ impl Error {
             }
             Error::RoundsCross { fit, .. } => at_most(*fit, Radius),
             Error::RoomRunsOut { largest, .. } => at_most(Some(*largest), Radius),
-            Error::TooFar { largest } => at_most(*largest, Distance),
+            Error::TooFar { largest, .. } => at_most(*largest, Distance),
             Error::RoundTooSmall { edge, smallest, .. } => {
                 resize(*smallest, Radius, Bound::AtLeast, true, Some(*edge))
             }
@@ -2020,7 +2024,9 @@ impl std::fmt::Display for Error {
             Error::PastTolerance { bound } => {
                 write!(f, "the change would move the curve by up to {bound}")
             }
-            Error::TooFar { largest } => write!(f, "too far to extend (largest {largest:?})"),
+            Error::TooFar { largest, why } => {
+                write!(f, "too far to extend ({why:?}, largest {largest:?})")
+            }
             Error::Exception => write!(f, "solidcore raised an internal exception"),
             Error::Invariant {
                 class,
@@ -3398,11 +3404,26 @@ mod remedy_tests {
             ),
             (Error::PastTolerance { bound: 0.1 }, None),
             (
-                Error::TooFar { largest: Some(4.0) },
+                Error::TooFar {
+                    largest: Some(4.0),
+                    why: ExtendRefusal::PastPole,
+                },
                 Some(closed(4.0, Distance, Bound::AtMost, None)),
             ),
-            (Error::TooFar { largest: None }, SOME_SIZE),
-            (Error::TooFar { largest: Some(0.0) }, None),
+            (
+                Error::TooFar {
+                    largest: None,
+                    why: ExtendRefusal::Folds,
+                },
+                SOME_SIZE,
+            ),
+            (
+                Error::TooFar {
+                    largest: Some(0.0),
+                    why: ExtendRefusal::OverATurn,
+                },
+                None,
+            ),
             (
                 Error::RoundTooSmall {
                     edge: 3,
