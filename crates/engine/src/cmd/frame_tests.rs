@@ -11563,6 +11563,54 @@ fn joint_plate_fixings_make_and_check() {
     }
 }
 
+/// Opens `fixture`, saved with its model by a build that drilled a bolted Joint Plate's plate
+/// alone: `Chord` (−500,0)→(500,0) and `Brace` (0,0)→(300,300) on XY in SHS 100×100×5 with Auto
+/// corners, and a Joint Plate on the chord's top face (z = 50) joining them, reach 260, t 10, one
+/// hole line, the rest default. This build bolts through the members too: the design is shown as
+/// saved at first, members whole, the rebuild beside the window says the members came out
+/// differently and keeps them as saved, and Undo shows them drilled, as built here (#21885).
+fn opens_a_bolted_joint_plate_saved_with_whole_members(fixture: &str) {
+    let (mut fresh, members) = joint_plate_members(
+        Session::default(),
+        &[("Chord", "SHS 100x100x5", &[[[-500, 0], [500, 0]]]), ("Braces", "SHS 100x100x5", &[[[0, 0], [300, 300]]])],
+    );
+    let volume = |s: &Session, name: &str| s.model.state().body(name).unwrap().mesh().measure().volume;
+    let whole = [volume(&fresh, &members[0]), volume(&fresh, &members[1])];
+    let mut p = joint_plate_args(&fresh, &members);
+    p["lines"] = json!("one");
+    run(&mut fresh, "frame.joint_plate", p);
+    let drilled = [volume(&fresh, &members[0]), volume(&fresh, &members[1])];
+    assert!(drilled[0] < whole[0] - 1000. && drilled[1] < whole[1] - 1000., "bored here: {whole:?} → {drilled:?}");
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(fixture);
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({ "path": path }));
+    let members_of = |s: &Session| [volume(s, "Chord"), volume(s, "Brace")];
+    let near = |got: [f64; 2], want: [f64; 2]| got.iter().zip(want).all(|(g, w)| rel(*g, w) < 1e-6);
+    assert!(near(members_of(&opened), whole), "shown as saved at first, whole: {:?}", members_of(&opened));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Chord came out differently") && said.contains("Brace came out differently"), "{said}");
+    assert!(said.contains("Undo shows the rebuilt one"), "{said}");
+    assert!(near(members_of(&opened), whole), "kept as saved: {:?}", members_of(&opened));
+    run(&mut opened, "edit.undo", json!({}));
+    assert!(near(members_of(&opened), drilled), "drilled: {:?} vs {drilled:?}", members_of(&opened));
+}
+
+/// `joint-plate-bolted-0.68.0.sc`, written by the 0.68.0 release CLI. That release numbered its
+/// kernel results otherwise, so its features are evaluated again whatever their fingerprints.
+#[test]
+fn a_bolted_joint_plate_saved_by_0_68_0_says_its_members_came_out_differently() {
+    opens_a_bolted_joint_plate_saved_with_whole_members("joint-plate-bolted-0.68.0.sc");
+}
+
+/// `joint-plate-bolted-before-member-holes.sc`, written by the CLI of a build of main from just
+/// before the member holes, which numbers its kernel results as this version does: only the salt
+/// in the plate's fingerprint has it evaluated again.
+#[test]
+fn a_bolted_joint_plate_saved_before_its_member_holes_says_its_members_came_out_differently() {
+    opens_a_bolted_joint_plate_saved_with_whole_members("joint-plate-bolted-before-member-holes.sc");
+}
+
 /// A bolt hole must find the member's far wall: a brace trimmed on a slant ends 250 mm from the
 /// joint at its bottom wall and 350 mm at its top, so a hole between them has a near wall to cut
 /// (its faces grow) but no far wall. The plate is refused, naming the brace; a rivet, fastened
