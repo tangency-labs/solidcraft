@@ -2686,6 +2686,9 @@ impl SolveApp {
             r => r,
         };
         if let Ok(v) = &r {
+            if id == "drawing.close" {
+                sheet_views::command_closed(self, v);
+            }
             sheet_views::command_opened(self, id, v);
             brush_3d::forget_picks(self);
             if matches!(id, "face.delete" | "timeline.redefine")
