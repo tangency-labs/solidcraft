@@ -28,7 +28,7 @@ use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandl
 use solidcore::topology::{edge, vertex};
 use solidcore::EntityRef;
 
-use super::{blend_expect, blend_impl_in, done, Blend, BlendOptions, Corners, InTurn};
+use super::{blend_expect, blend_impl_in, done, Blend, BlendOptions, Corners, InTurn, SplitEnds};
 use crate::session::with_body;
 use crate::{Body, BooleanOp, Error, Result};
 
@@ -140,6 +140,7 @@ pub(super) fn at_limit_apart(
             Corners::Filled,
             inner,
             InTurn::Yes,
+            SplitEnds::No,
         ) {
             Ok(made) => made.made,
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),

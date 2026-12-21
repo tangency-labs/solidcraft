@@ -711,6 +711,11 @@ pub struct FilletExecutive<O> {
     /// default, so a session nobody asks rolls past, as designs saved before the option do):
     /// rolls past (`FilletSession::set_keep_edges`).
     pub keep_edges: bool,
+    /// Not upstream (tangency-labs/solidcraft#34108): an Nx1 End whose two side edges lie on
+    /// two faces meeting at the vertex along a straight notch edge is built split along the
+    /// notch's line, each part of its cap on its own face
+    /// (`FilletSession::set_split_ends_at_notches`).
+    pub split_ends_at_notches: bool,
     /// Not upstream (`false` from the constructor): set by `choose_cliff_overflow`
     /// when a blend's rails took the trim of [`Self::concave_overflow_trim`]
     /// (`FilletSession::took_concave_overflow_trim`).
