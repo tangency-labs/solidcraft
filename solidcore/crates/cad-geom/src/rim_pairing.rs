@@ -475,7 +475,7 @@ pub fn turning(points: &[Vec3], leaves: Option<&[Vec3]>) -> Vec<f64> {
             turn.iter_mut().skip(k).take(2).for_each(|t| *t += half);
         }
     }
-    if let Some(leaves) = leaves {
+    if let Some(leaves) = leaves.filter(|l| l.len() == points.len()) {
         for (t, w) in turn.iter_mut().zip(leaves.windows(2)) {
             if let (Some(a), Some(b)) = (w.first(), w.get(1)) {
                 *t += angle(*a, *b);

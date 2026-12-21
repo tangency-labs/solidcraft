@@ -371,7 +371,8 @@ fn a_straight_chain_leaves_in_order_opposite_a_fold() {
 #[test]
 fn a_chain_turns_by_its_corners_and_by_the_way_it_is_left() {
     // A right-angle corner turns a quarter turn, half on each side of it; a straight run turns
-    // nothing. Leaves that turn a quarter turn between the last two points add it there.
+    // nothing. Leaves that turn a quarter turn between the last two points add it there; leaves
+    // at only some of the points add nothing.
     let corner = [
         Vec3::ZERO,
         Vec3::X,
@@ -388,6 +389,11 @@ fn a_chain_turns_by_its_corners_and_by_the_way_it_is_left() {
     for (t, want) in left.iter().zip([FRAC_PI_4, FRAC_PI_4, FRAC_PI_2]) {
         assert!((t - want).abs() < 1e-15, "{left:?}");
     }
+    let straight = [Vec3::ZERO, Vec3::X, Vec3::new(2.0, 0.0, 0.0)];
+    assert_eq!(
+        turning(&straight, Some(&[Vec3::Z, Vec3::X])),
+        vec![0.0, 0.0]
+    );
     assert!(turning(&[Vec3::ZERO], None).is_empty());
 }
 
