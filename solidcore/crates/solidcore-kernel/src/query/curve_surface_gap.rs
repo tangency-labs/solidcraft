@@ -4632,20 +4632,35 @@ fn iso_row_gap_bound(
     worst.is_finite().then_some(worst)
 }
 
-/// A degree-one trim on an end row whose transverse degree exceeds one. This selects a
-/// candidate for the equal-parameter proof. `iso_row_gap_bound` still checks the row's knots,
-/// weights, range and control points before giving a bound.
-fn trim_on_higher_degree_end_row(wn: &NurbsCurve, net: &Nurbs) -> bool {
+/// A degree-one trim on an end row of a higher-degree net with its original knots.
+/// `Nurbs::of` can group nearby knots. A row proof uses the stored basis, so that grouped
+/// net cannot stand in for the surface even if their probe points nearly agree.
+fn trim_on_higher_degree_end_row(
+    k: &Kernel,
+    surface: &Surface,
+    wn: &NurbsCurve,
+    net: &Nurbs,
+) -> Result<bool> {
     let [u0, v0, _, w0, u1, v1, _, w1] = wn.pw.as_slice() else {
-        return false;
+        return Ok(false);
     };
     let at_end = |a: &f64, b: &f64, knots: &[f64]| {
         a == b && (knots.first() == Some(a) || knots.last() == Some(a))
     };
-    wn.p == 1
+    let on_end = wn.p == 1
         && *w0 == 1.0
         && *w1 == 1.0
-        && ((net.q > 1 && at_end(v0, v1, &net.v)) || (net.p > 1 && at_end(u0, u1, &net.u)))
+        && ((net.q > 1 && at_end(v0, v1, &net.v)) || (net.p > 1 && at_end(u0, u1, &net.u)));
+    if !on_end {
+        return Ok(false);
+    }
+    let spline = crate::surface::surface::exact_pieces::exact_nurbs_surface(k, surface)?;
+    Ok(spline
+        .as_deref()
+        .and_then(|surface| surface.gw_nurb())
+        .is_some_and(|stored| {
+            stored.u_knots() == net.u.as_slice() && stored.v_knots() == net.v.as_slice()
+        }))
 }
 
 /// An upper bound on the speed `|r'|` of the polynomial B-spline with the control points `row`
@@ -8423,13 +8438,15 @@ fn bound_trim_pair(
         // Use the same proof near the origin for the stitch's leaping cover and the capped
         // verdict queries. Keep the existing fitted answer for uncapped callers that compare
         // the sizes of bounds within the cutoff, such as ranking a refitted trim.
-        let cover_end_row = (leap || verdict || enough == over)
-            && structured.is_none()
-            && trim_on_higher_degree_end_row(wn, &net.net);
-        if fitted
+        let far =
+            fitted && any_within_enough && (net.far_from_origin || curve_is_far_from_origin(cn));
+        let cover_end_row = fitted
             && any_within_enough
-            && (net.far_from_origin || curve_is_far_from_origin(cn) || cover_end_row)
-        {
+            && !far
+            && (leap || verdict || enough == over)
+            && structured.is_none()
+            && trim_on_higher_degree_end_row(k, surface, wn, &net.net)?;
+        if far || cover_end_row {
             if let Some(bound) =
                 structured_pair_bound(k, cn, c_slack, wn, net, range, true, || {
                     Ok(Some(to_surface))
