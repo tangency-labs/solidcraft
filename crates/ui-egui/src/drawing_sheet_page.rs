@@ -469,10 +469,7 @@ pub(crate) fn active_sheet(app: &SolveApp) -> Option<u64> {
     app.session
         .open_sheet
         .filter(|id| drawing.sheets.iter().any(|s| s.id == *id))
-        .or_else(|| {
-            page.sheet
-                .filter(|id| page.drawing == Some((app.session.uid, drawing.id)) && drawing.sheets.iter().any(|s| s.id == *id))
-        })
+        .or_else(|| page.sheet.filter(|id| page.drawing == Some((app.session.uid, drawing.id)) && drawing.sheets.iter().any(|s| s.id == *id)))
         .or_else(|| drawing.sheets.first().map(|s| s.id))
 }
 
