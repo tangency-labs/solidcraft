@@ -3146,6 +3146,11 @@ pub(crate) fn run_panel(app: &mut SolveApp, command: String, params: Value) -> R
     Ok(())
 }
 
+/// Whether this queued request came from a panel in the active design.
+pub(crate) fn is_panel_run(app: &SolveApp, serial: u64) -> bool {
+    app.plugin_menu.panel_runs.iter().any(|run| run.serial == serial && run.session == app.session.uid)
+}
+
 /// A queued run is for the design its dialog was opened on: refused, when its turn comes, if
 /// another design tab is active by then.
 pub(crate) fn check_dispatch(app: &mut SolveApp, req: &solidcraft_control::ControlRequest) -> Result<(), String> {

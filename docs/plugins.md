@@ -1574,6 +1574,10 @@ it. See [plugin panels](plugin-panels.md).
 
 ## Docked panels
 
+Panel presses wait for a feature that is finishing to commit before the entry takes its design
+snapshot. The entry runs once against that finished design. A later change while the entry runs
+still refuses its result rather than applying it against a stale snapshot.
+
 Add `"ui@0.1"` alongside `"commands@0.2"`, declare `runtime.ui`, and target `panel-plugin` in
 `crates/craft-plugin/wit/plugin.wit`. The `panel-plugin` world includes `command-plugin`, bringing
 `storage`, `forms` and `design-state` to panel plugins. Plugins that also provide a dialog field hook
