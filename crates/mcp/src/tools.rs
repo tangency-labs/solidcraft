@@ -199,6 +199,9 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "id": string("Command id, e.g. \"solid.box\""),
                     "params": {"type": "object", "description": "The command's parameters"},
                     "delta": delta_schema(opts.step_mode),
+                    "wait_s": {"type": "number", "minimum": 0, "description": "Only with render.status: wait up to this many seconds \
+                        (at most 300) for the render to end (the job's phase completed, cancelled or failed; with no job, an empty \
+                        queue) before replying, instead of asking again and again; not in a batch step"},
                 }),
                 &["id"],
             ),
@@ -426,6 +429,9 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              `camera` to any camera (as view.apply). \
              `grid: false` and `axes: false` leave the ground grid (on Z 0) and the origin's axes out of a model render. \
              `labels: \"bodies\"` adds names or numbered callouts to a model render and reports the labelled, unlabelled and hidden bodies. \
+             A model render shows the bodies the design shows, as browser.visibility and browser.opacity set them; \
+             `isolate`, `hide` and `opacity` change that for this one picture only (the design, what it shows and its undo history stay as they are): \
+             to look at parts inside others, hide the outer bodies or fade them with `opacity`. \
              A body whose appearance is see-through (appearance.assign with an `opacity` below 1) is drawn see-through, \
              so what is inside it shows: that is how to look at the body a cut would remove inside the material it meets.",
             object(
@@ -442,6 +448,9 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "grid": {"type": "boolean", "description": "false: leave the ground grid out of the render. It lies on Z 0 and cuts through a part that straddles it. Model renders only: default true, or as the app shows it when connected; with `grid` or `axes` a connected screenshot is a model render, and source \"window\" is an error"},
                     "axes": {"type": "boolean", "description": "false: leave the origin's three axes out of the render (see `grid`). Axes hidden with browser.visibility stay hidden"},
                     "labels": {"type": "string", "enum": ["bodies"], "description": "Label visible bodies or placed parts. Implies source \"model\"; source \"window\" is an error"},
+                    "isolate": {"type": "array", "description": "This picture only: show just these, as browser.visibility with isolate: true: body names, or occurrence paths ([ids]), not both. Implies source \"model\"", "items": {}},
+                    "hide": {"type": "array", "description": "This picture only: leave these out, as browser.visibility with visible: false: body (or other Browser item) names and occurrence paths ([ids]). Applied after `isolate`. Implies source \"model\"", "items": {}},
+                    "opacity": {"type": "array", "description": "This picture only: draw these see-through, each entry as browser.opacity's parameters, e.g. [{percent: 25, bodies: [\"Shell\"]}] (paths: [[ids]] for placements; 0 leaves them out). Implies source \"model\"", "items": {"type": "object"}},
                 }),
                 &[],
             ),
@@ -803,7 +812,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              The counts describe the tab, which can differ from the file on disk even when clean. \
              A file of another kind opens with an installed importer plugin that claims its extension (the `<plugin>.<entry>` tools \
              titled \"Open .ext files with …\" list them). \
-             A KiCad board takes the options `thickness`, `components`, `copper`, `silkscreen`, `color` and `representation`, the same as \
+             A KiCad board takes the options `thickness`, `components`, `copper`, `silkscreen`, `color`, `representation` and `component_bodies`, the same as \
              `execute` with `doc.open` takes; a component model that could not be read is named in the reply's warnings, with why. A model is \
              read from the board's folder or from KiCad's own 3D model library on this machine; a model in another folder outside the agent's \
              folders is refused with the folder named, and the user allows it with `--allow-path`.",
@@ -1371,6 +1380,19 @@ fn call_command(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options, ctx:
     if let Some(why) = crate::find::refusal(id, &params) {
         return text_result(&Value::String(enrich_command_error(id, &params, why)), true, opts);
     }
+    match a.get("wait_s").filter(|v| !v.is_null()).map(|v| v.as_f64().filter(|w| w.is_finite() && *w >= 0.0)) {
+        None => {}
+        Some(Some(wait)) if id == "render.status" => {
+            if wait_for_render(b, &params, wait.min(RENDER_WAIT_MAX_S), ctx) {
+                return text_result(&Value::String("cancelled: `call_command` was cancelled by client".into()), true, opts);
+            }
+        }
+        Some(Some(_)) => {
+            let id: String = id.chars().take(64).collect();
+            return text_result(&Value::String(format!("`wait_s` waits for a render: it goes with render.status, not {id}")), true, opts);
+        }
+        Some(None) => return text_result(&Value::String("`wait_s` must be a number of seconds, 0 or more".into()), true, opts),
+    }
     let mut call = Map::new();
     call.insert("command".into(), json!(id));
     call.insert("params".into(), params);
@@ -1379,6 +1401,63 @@ fn call_command(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options, ctx:
         call.insert("delta".into(), v.clone());
     }
     execute(b, &call, opts, ctx)
+}
+
+/// The longest `call_command {id: "render.status", wait_s}` waits, in seconds: well inside an MCP
+/// client's own time limit for a call.
+const RENDER_WAIT_MAX_S: f64 = 300.0;
+
+/// How often a waiting `render.status` asks again.
+const RENDER_WAIT_POLL: std::time::Duration = if cfg!(test) { std::time::Duration::from_millis(1) } else { std::time::Duration::from_millis(500) };
+
+/// A `render.status` reply shows nothing left to wait for: the job it names has ended (completed,
+/// cancelled or failed), or, asked with no job, the queue has nothing running or waiting and no
+/// shot being prepared (`preparing`, present only while true: the claimed shot is in neither count).
+fn render_settled(status: &Value) -> bool {
+    match status.pointer("/progress/phase").and_then(Value::as_str) {
+        Some(phase) => matches!(phase, "completed" | "cancelled" | "failed"),
+        None => {
+            ["/queue/running", "/queue/waiting"].iter().all(|k| status.pointer(k).and_then(Value::as_u64) == Some(0))
+                && status.pointer("/queue/preparing").and_then(Value::as_bool) != Some(true)
+        }
+    }
+}
+
+/// `call_command {id: "render.status", wait_s}`: `render.status` never waits (it runs in the app),
+/// so the server asks again every [`RENDER_WAIT_POLL`] until the render has ended, `wait_s` has
+/// passed, the client cancels or a status fails, reporting progress as it goes (seconds waited of
+/// `wait_s`, the phase and its count as the message). The caller then sends the status once more as
+/// a plain call does, so the reply, an error included, is the one `render.status` gives. `true` when
+/// the client cancelled: the caller answers as every cancelled tool call is answered.
+fn wait_for_render(b: &mut dyn Backend, params: &Value, wait_s: f64, ctx: &CallContext) -> bool {
+    let start = std::time::Instant::now();
+    let end = start + std::time::Duration::from_secs_f64(wait_s);
+    while !ctx.is_cancelled() {
+        let Ok(status) = exec(b, "render.status", params.clone()) else { return false };
+        if render_settled(&status) {
+            return false;
+        }
+        let now = std::time::Instant::now();
+        if now >= end {
+            return false;
+        }
+        let phase = match status.get("progress") {
+            Some(p) => format!(
+                "{} {}/{}",
+                p.get("phase").and_then(Value::as_str).unwrap_or("running"),
+                p.get("done").and_then(Value::as_u64).unwrap_or(0),
+                p.get("total").and_then(Value::as_u64).unwrap_or(0)
+            ),
+            None => format!(
+                "queue: {} running, {} waiting",
+                status.pointer("/queue/running").and_then(Value::as_u64).unwrap_or(0),
+                status.pointer("/queue/waiting").and_then(Value::as_u64).unwrap_or(0)
+            ),
+        };
+        ctx.report_progress((now - start).as_secs_f64(), Some(wait_s), Some(&phase));
+        std::thread::sleep(RENDER_WAIT_POLL.min(end - now));
+    }
+    true
 }
 
 /// What `execute` or `batch` was told the design would measure once the call went through
@@ -2422,6 +2501,11 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
             let inner = str_arg(a, "id").ok_or("a `call_command` step needs params {id, params}")?;
             if !inner.contains('.') && TOOL_STEPS.contains(&inner) {
                 return Err(format!("a `call_command` step runs an engine command, not the `{inner}` tool"));
+            }
+            // A batch runs its steps back to back with the design held; a wait there would hold
+            // every later step, so `wait_s` is refused rather than dropped.
+            if a.get("wait_s").is_some_and(|v| !v.is_null()) {
+                return Err("`wait_s` is not read in a batch step: send `call_command {id: \"render.status\", wait_s}` on its own".into());
             }
             mapped(inner, a.get("params").cloned().filter(Value::is_object).unwrap_or(json!({})))
         }
@@ -4368,14 +4452,20 @@ fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Valu
         None => false,
     };
     let targeted_document = a.get("document").is_some_and(|v| !v.is_null());
+    // Bodies hidden, isolated or faded in this picture only: a model render of a copy.
+    let shown: Vec<(&str, Value)> =
+        solidcraft_engine::view::PICTURE_SHOWN_KEYS.into_iter().filter_map(|k| a.get(k).filter(|v| !v.is_null()).map(|v| (k, v.clone()))).collect();
     let window = match str_arg(a, "source") {
         Some("model") => false,
         Some("window") if labels => return Err("screenshot: `labels` applies to model renders; use source \"model\"".into()),
+        Some("window") if !shown.is_empty() => {
+            return Err("screenshot: `hide`, `isolate` and `opacity` apply to model renders; use source \"model\"".into());
+        }
         Some("window") if !guides.is_empty() => {
             return Err("screenshot: `grid` and `axes` apply to model renders; use source \"model\" (the window shows what it shows)".into());
         }
         Some("window") => true,
-        _ => b.has_ui() && guides.is_empty() && !targeted_document && !labels,
+        _ => b.has_ui() && guides.is_empty() && !targeted_document && !labels && shown.is_empty(),
     };
     if labels && !b.supports_body_labels()? {
         return Err(crate::backend::BODY_LABELS_NOT_ADVERTISED.into());
@@ -4418,6 +4508,9 @@ fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Valu
         }
         if labels {
             params["labels"] = json!("bodies");
+        }
+        for (k, v) in &shown {
+            params[*k] = v.clone();
         }
         b.call("ui.render", params)
     };

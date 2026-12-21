@@ -188,6 +188,8 @@ pub(crate) const NOT_RUNNING: &str = "no SolidCraft app is listening at";
 
 pub(crate) const BODY_LABELS_NOT_ADVERTISED: &str = "screenshot: the connected app does not advertise body labels; update it and try again";
 
+pub(crate) const PICTURE_SHOWN_NOT_ADVERTISED: &str = "screenshot: the connected app does not take `isolate`, `hide` and `opacity` for one picture; update it, or set them with browser.visibility and browser.opacity";
+
 /// What a call refused at the app's connection limit says (#10967): the app ran nothing, so
 /// `batch` says that, not that the steps may have run.
 pub(crate) const REFUSED_UNRUN: &str = "refused this call without running it";
@@ -360,7 +362,12 @@ impl Headless {
                 let path = str_p("path").ok_or("missing `path`")?;
                 // A path outside the agent's folders is refused before anything is drawn.
                 solidcraft_engine::io::vfs::check(path).map_err(|e| format!("{path}: {e}"))?;
-                let mut scene = solidcraft_engine::view::scene_with_guides(s, &cam, &s.section, guides).map_err(|e| e.to_string())?;
+                // Bodies this picture hides, isolates or fades: drawn from a copy, the design
+                // and its undo history stay as they are.
+                let shown = solidcraft_engine::view::picture_shown(s, &p).map_err(|e| e.to_string())?;
+                let section = s.section.clone();
+                let s = shown.as_ref().unwrap_or(s);
+                let mut scene = solidcraft_engine::view::scene_with_guides(s, &cam, &section, guides).map_err(|e| e.to_string())?;
                 // Drawn on the GPU by the renderer the host installed (`solidcraft-cli mcp`).
                 use solidcraft_engine::capture;
                 let (png, labels) = if labels {

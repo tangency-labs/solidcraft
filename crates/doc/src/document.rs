@@ -4244,6 +4244,10 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         orders: Vec<Continuity>,
         /// How full the middle is: 0 the plain construction, up to 3 fuller, down to -0.9 flatter.
+        /// On a loop of three or four curves it is Patch's crown: the middle raised along the
+        /// loop plane's normal by `crown` times the loop's size, the edges kept (#34060). That
+        /// normal is turned so its largest component is positive, as Patch's: on a sketch facing
+        /// -z a positive crown still bulges towards +z.
         #[serde(default)]
         crown: f64,
         /// The stations every boundary carries.
@@ -7518,6 +7522,11 @@ pub struct Document {
     /// This is informational, not verified provenance, and is not part of document.json.
     #[serde(skip)]
     pub container_generator: Option<serde_json::Value>,
+    /// Per weld id, the parts its beads touch, by body name, as the view last built them: a spot
+    /// picked on its top sheet ties the sheet under it too ([`Document::welded_to`]). Never
+    /// saved; shared by this design's copies (a cache of the built beads, not an input).
+    #[serde(skip)]
+    pub weld_touches: crate::joints::WeldTouches,
     /// Named image intent and immutable embedded HDR sources. Active jobs and device state are not saved.
     #[serde(default, skip_serializing_if = "crate::render_settings::RenderSettings::is_empty")]
     pub render: std::sync::Arc<crate::render_settings::RenderSettings>,
@@ -7661,6 +7670,12 @@ pub struct Document {
     /// inspected. Every other mesh body draws only its outlines.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub triangle_edge_bodies: std::collections::BTreeSet<String>,
+    /// Bodies left out of the mass (by body name), set with `body.mass`: a body there only to be
+    /// seen, such as a cable or tendon drawn along its route, keeps its material and its look
+    /// but adds no mass, centre of mass or inertia to physical properties, the bill of materials'
+    /// weight or a physics export. Every other body weighs what its material says.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub massless_bodies: std::collections::BTreeSet<String>,
     /// Physical materials defined in this design (`material.create`), next to the built-in ones.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub user_materials: Vec<UserMaterial>,
@@ -7718,6 +7733,14 @@ pub struct Document {
     /// Weld graphics, independent of timeline features and bodies.
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::weld::deserialize_records")]
     pub welds: Vec<crate::weld::WeldRecord>,
+    /// The welds converted to bodies (#24180 W78), each with a base feature holding a copy of one
+    /// of its beads. Left out of the file when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub weld_bodies: Vec<crate::weld::WeldBody>,
+    /// The look every weld symbol in the 3D view takes where its own leaves a part unset (W79);
+    /// none: the view's own. Left out of the file when none.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::weld_symbol_place::checked_look")]
+    pub weld_symbol_look: Option<crate::weld_symbol_place::Look>,
     /// The design's execution class to EN 1090-2 (#24180 W43), for its welds as one weldment.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::weld::deserialize_execution_class")]
     pub weld_execution_class: Option<crate::weld::ExecutionClass>,
@@ -7927,8 +7950,9 @@ pub struct NamedSelection {
     pub generated: bool,
 }
 
-/// A browser group: items of one folder (`bodies`, `sketches` or `construction`) of a
-/// component, by key (body name, or the feature id of a sketch or construction plane).
+/// A browser group: items of one folder (`bodies`, `sketches`, `construction`, `welds` or
+/// `weld_symbols`) of a component, by key (body name, the feature id of a sketch or construction
+/// plane, or a weld's id).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct BrowserGroup {
     #[serde(deserialize_with = "read_numbered_group_id")]
@@ -8034,8 +8058,10 @@ impl BrowserEntry {
 /// How many groups may sit inside one another (a top-level group is level 1).
 pub const MAX_GROUP_NESTING: usize = 8;
 
-/// The folders a browser group or order list can be for. `components` only orders sub-components.
-pub const BROWSER_FOLDERS: [&str; 4] = ["bodies", "sketches", "construction", "components"];
+/// The folders a browser group or order list can be for. `components` only orders sub-components;
+/// `welds` (the Welds folder) and `weld_symbols` (the Annotations folder's weld symbols) hold weld
+/// ids, in component 0 (W41).
+pub const BROWSER_FOLDERS: [&str; 6] = ["bodies", "sketches", "construction", "components", "welds", "weld_symbols"];
 
 impl BrowserGroup {
     /// The keys of the items directly in this group, in order.
@@ -8242,6 +8268,7 @@ impl Document {
             body_name_log: BodyNameLog::default(),
             newer_file: None,
             container_generator: None,
+            weld_touches: Default::default(),
             render: Default::default(),
             format: default_format(),
             format_pending: crate::format::pending_names(),
@@ -8278,6 +8305,7 @@ impl Document {
             collision_shapes: Default::default(),
             edgeless_bodies: Default::default(),
             triangle_edge_bodies: Default::default(),
+            massless_bodies: Default::default(),
             print_faces: Default::default(),
             plugin_screens: Default::default(),
             user_materials: Vec::new(),
@@ -8298,6 +8326,8 @@ impl Document {
             notes: Vec::new(),
             annotations: Default::default(),
             welds: Vec::new(),
+            weld_bodies: Vec::new(),
+            weld_symbol_look: None,
             weld_execution_class: None,
             bend_notes: Vec::new(),
             visibility: Visibility::default(),
@@ -8382,6 +8412,7 @@ impl Document {
         remap_body_map(&mut self.collision_shapes, pairs);
         remap_body_set(&mut self.edgeless_bodies, pairs);
         remap_body_set(&mut self.triangle_edge_bodies, pairs);
+        remap_body_set(&mut self.massless_bodies, pairs);
         if !self.print_faces.is_empty() {
             let mut moved = Vec::new();
             for &(old, new) in pairs {
@@ -8403,6 +8434,12 @@ impl Document {
         for f in &mut self.appearances.faces {
             if let Some(&new) = renames.get(f.body.as_str()) {
                 f.body = new.to_string();
+            }
+        }
+        // A weld's picks follow their part's new name: by the old one the weld was lost (item 20)
+        for pick in self.welds.iter_mut().flat_map(|w| w.settings.picks.values_mut().flatten()) {
+            if let Some(&new) = pick.body.as_deref().and_then(|b| renames.get(b)) {
+                pick.body = Some(new.to_string());
             }
         }
         // A saved intended contact's body side follows its body, also by a placed name (`KB (K:2)`
@@ -8709,6 +8746,8 @@ impl Document {
         }
         let Document {
             load_warnings,
+            // which parts the built beads touch: read from the beads, never an edit
+            weld_touches: _,
             body_name_log: _,
             newer_file,
             container_generator,
@@ -8752,6 +8791,7 @@ impl Document {
             collision_shapes,
             edgeless_bodies,
             triangle_edge_bodies,
+            massless_bodies,
             user_materials,
             appearances,
             body_components,
@@ -8768,7 +8808,9 @@ impl Document {
             notes,
             annotations,
             welds,
+            weld_bodies,
             weld_execution_class,
+            weld_symbol_look,
             bend_notes,
             visibility,
             weld_sequence,
@@ -8797,7 +8839,9 @@ impl Document {
             && *notes == other.notes
             && *annotations == other.annotations
             && *welds == other.welds
+            && *weld_bodies == other.weld_bodies
             && *weld_execution_class == other.weld_execution_class
+            && *weld_symbol_look == other.weld_symbol_look
             && *weld_sequence == other.weld_sequence
             && *bend_notes == other.bend_notes
             && *timeline_groups == other.timeline_groups
@@ -8834,6 +8878,7 @@ impl Document {
             && *collision_shapes == other.collision_shapes
             && *edgeless_bodies == other.edgeless_bodies
             && *triangle_edge_bodies == other.triangle_edge_bodies
+            && *massless_bodies == other.massless_bodies
             && *user_materials == other.user_materials
             && *body_components == other.body_components
             && *body_offsets == other.body_offsets
@@ -9311,6 +9356,12 @@ impl Document {
             .and_then(|m| self.material_name(m))
             .filter(|m| self.material_density(m).is_some())
             .unwrap_or_else(|| DEFAULT_MATERIAL.into())
+    }
+
+    /// Whether a body adds its mass, centre of mass and inertia wherever mass is worked out:
+    /// false for one left out with `body.mass` ([`Self::massless_bodies`]).
+    pub fn adds_mass(&self, body: &str) -> bool {
+        !self.massless_bodies.contains(body)
     }
 
     pub fn collision_shape(&self, body: &str) -> CollisionShape {
@@ -11169,6 +11220,9 @@ pub struct UserMaterial {
     pub name: String,
     /// Density (g/cm³).
     pub density: f64,
+    /// The library entry it was copied from, when a command copied it from one (`library.entry.status`).
+    #[serde(default, deserialize_with = "crate::library_origin::read", skip_serializing_if = "crate::library_origin::unsaved")]
+    pub origin: Option<crate::library_origin::LibraryOrigin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub appearance: Option<crate::appearance::Look>,
     /// Candidate engineering data; independent of assigned mass density and optics.

@@ -1,1 +1,0 @@
-make: a solid sweep of a torus slid neither along nor square to its axis cuts its exact silhouette and builds, where it was refused (#33308)
