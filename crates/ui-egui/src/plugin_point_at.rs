@@ -15,7 +15,7 @@ pub(crate) fn region(app: &mut SolveApp, ui: &egui::Ui, target: &str, rect: egui
             app.session.clear_plugin_point_at(&plugin);
         }
     } else if ui.is_rect_visible(rect) {
-        let tokens = crate::theme::Tokens::get();
+        let tokens = solidcraft_theme::Tokens::get();
         let radius = tokens.control_radius;
         ui.painter().add(crate::ui_kit::CardSurface(tokens).focus(rect, radius));
     }
@@ -31,7 +31,7 @@ pub(crate) fn context_response(app: &mut SolveApp, ctx: &egui::Context, target: 
             app.session.clear_plugin_point_at(&plugin);
         }
     } else {
-        let tokens = crate::theme::Tokens::get();
+        let tokens = solidcraft_theme::Tokens::get();
         let radius = tokens.control_radius;
         ctx.layer_painter(response.layer_id).add(crate::ui_kit::CardSurface(tokens).focus(response.rect, radius));
     }
