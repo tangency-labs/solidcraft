@@ -766,11 +766,12 @@ pub fn interpolate_rail_station(
 /// The station at the loft parameter `v` of a railed loft through `sections` (`sections[s][k]`,
 /// curve `k` of section `s`), which sit at the strictly increasing parameters `along`.
 ///
-/// Each control point follows a cubic Hermite with a shared vector tangent: neighbouring
-/// secants with a negative dot product, or a zero length, give zero; otherwise their unit
-/// directions are averaged with the span weights and scaled by the weighted harmonic mean
-/// of their lengths. End tangents are the end secants. These shared affine coefficients
-/// preserve planes and commute with rigid frame changes. Weights use a monotone scalar blend.
+/// Each control point follows a cubic Hermite with blend coefficients shared by the whole
+/// section, including all its curves. The concatenated control polygons supply the secant
+/// lengths and dot product: opposing or zero secants give zero; otherwise the span-weighted
+/// unit directions are scaled by the harmonic mean length. End tangents are the end secants.
+/// Shared affine coefficients preserve wire closure and linear tangent constraints, preserve
+/// planes and commute with rigid frame changes. Weights use a monotone scalar blend.
 ///
 /// # Errors
 /// Invalid input for fewer than two sections, `along` not strictly increasing and finite or not
@@ -808,17 +809,19 @@ pub fn interpolate_rail_stations(
     let Some(us) = along.get(first..=last) else {
         return Err(invalid("sections"));
     };
+    let polygons: Vec<Vec<Plain>> = sections
+        .get(first..=last)
+        .ok_or_else(|| invalid("sections"))?
+        .iter()
+        .map(|row| row.iter().map(plain_of).collect())
+        .collect::<Result<_>>()?;
     (0..lead.len())
         .map(|k| {
             // The window's section curves of column `k`, each paired with the span's first.
-            let mut plains = Vec::new();
-            for s in first..=last {
-                let c = sections
-                    .get(s)
-                    .and_then(|row| row.get(k))
-                    .ok_or_else(|| invalid("sections"))?;
-                plains.push(plain_of(c)?);
-            }
+            let plains: Vec<&Plain> = polygons
+                .iter()
+                .map(|row| row.get(k).ok_or_else(|| invalid("sections")))
+                .collect::<Result<_>>()?;
             let base = plains.get(local).ok_or_else(|| invalid("sections"))?;
             // Keep the existing pairing contract (Plain::pairs), including its knot
             // roundoff allowance. Weights may differ: a monotone blend of them stays positive.
@@ -847,7 +850,7 @@ pub fn interpolate_rail_stations(
                     column.push([q.x, q.y, q.z, w]);
                 }
                 let xyz: Vec<[f64; 3]> = column.iter().map(|p| [p[0], p[1], p[2]]).collect();
-                let at = rail_vector_hermite(us, &xyz, &plains, local, t)
+                let at = rail_vector_hermite(us, &xyz, &polygons, local, t)
                     .ok_or_else(|| invalid("a rail station's control point"))?;
                 let ws: Vec<f64> = column.iter().map(|p| p[3]).collect();
                 let w = rail_hermite(us, &ws, local, t)
@@ -867,7 +870,7 @@ pub fn interpolate_rail_stations(
 fn rail_vector_hermite(
     us: &[f64],
     ys: &[[f64; 3]],
-    plains: &[Plain],
+    polygons: &[Vec<Plain>],
     i: usize,
     t: f64,
 ) -> Option<[f64; 3]> {
@@ -884,23 +887,25 @@ fn rail_vector_hermite(
             return secant(s - 1);
         }
         let (dl, dr) = (secant(s - 1)?, secant(s)?);
-        // One metric for the entire control polygon: pointwise limiting breaks the
-        // linear tangent constraints at rational curves' internal knots. The polygon
-        // secant lengths are rotation invariant and give every point the same blend.
-        let (left, at, right) = (plains.get(s - 1)?, plains.get(s)?, plains.get(s + 1)?);
+        // One metric for the entire section: separate metrics for adjacent curves
+        // give their common endpoint different slopes and open the wire. Sharing
+        // across every control point also preserves internal tangent constraints.
+        let (left, at, right) = (polygons.get(s - 1)?, polygons.get(s)?, polygons.get(s + 1)?);
         let hl = us.get(s)? - us.get(s - 1)?;
         let hr = us.get(s + 1)? - us.get(s)?;
         let mut ll = 0.0;
         let mut lr = 0.0;
         let mut dot = 0.0;
         let mut same = true;
-        for ((p, q), r) in left.points.iter().zip(&at.points).zip(&right.points) {
-            let a = (*q - *p) / hl;
-            let b = (*r - *q) / hr;
-            ll += a.dot(a);
-            lr += b.dot(b);
-            dot += a.dot(b);
-            same &= a == b;
+        for ((left, at), right) in left.iter().zip(at).zip(right) {
+            for ((p, q), r) in left.points.iter().zip(&at.points).zip(&right.points) {
+                let a = (*q - *p) / hl;
+                let b = (*r - *q) / hr;
+                ll += a.dot(a);
+                lr += b.dot(b);
+                dot += a.dot(b);
+                same &= a == b;
+            }
         }
         if same {
             return Some(dl);
@@ -2756,7 +2761,6 @@ mod tests {
     /// Vector tangents agree from both sides of a middle section; the expected z slope
     /// below is derived from the two vector lengths, rather than coordinate secants.
     #[test]
-    #[allow(clippy::needless_range_loop)]
     fn rail_stations_have_one_tangent_through_a_middle_section() {
         let root = square_lines();
         let scaled = |z: f64, k: f64| -> Vec<SectionCurve> {
@@ -2785,10 +2789,10 @@ mod tests {
         let expected_z = (1.6 * 250.0 / ll + 1.4 * 50.0 / lr) / (1.6 / ll + 1.4 / lr);
         for ((b, m), a) in before.iter().zip(&at).zip(&after) {
             for ((b, m), a) in b.points.iter().zip(&m.points).zip(&a.points) {
-                for c in 0..3 {
-                    let left = (m[c] - b[c]) / h;
-                    let right = (a[c] - m[c]) / h;
-                    assert!((left - right).abs() < 1e-3, "{c}: {left} against {right}");
+                for ((b, m), a) in b.iter().zip(m).zip(a).take(3) {
+                    let left = (m - b) / h;
+                    let right = (a - m) / h;
+                    assert!((left - right).abs() < 1e-3, "{left} against {right}");
                 }
                 assert!((m[2] - 100.0).abs() < 1e-9);
                 assert!(((a[2] - m[2]) / h - expected_z).abs() < 1e-3);
@@ -2821,6 +2825,46 @@ mod tests {
             let (p0, p1, p2) = (&points[0], &points[1], &points[2]);
             for ((a, m), b) in p0.iter().zip(p1).zip(p2).take(3) {
                 assert!((a + b - 2.0 * m).abs() < 1e-12);
+            }
+        }
+    }
+
+    /// Adjacent curves have different polygon secant lengths but share their corner.
+    /// That corner must follow exactly the same path from either curve; each input
+    /// section must also be reproduced at its own (non-uniform) parameter.
+    #[test]
+    fn rail_stations_keep_adjacent_curves_closed_and_reproduce_sections() {
+        let sections: Vec<Vec<SectionCurve>> =
+            [(0.0, 1.0, 1.0), (20.0, 1.4, 1.2), (50.0, 0.6, 0.5)]
+                .into_iter()
+                .map(|(z, x, y)| {
+                    square_lines()
+                        .into_iter()
+                        .map(|mut c| {
+                            for p in &mut c.points {
+                                p[0] *= x;
+                                if p[1] > 0.0 {
+                                    p[1] *= y;
+                                }
+                                p[2] = z;
+                            }
+                            c
+                        })
+                        .collect()
+                })
+                .collect();
+        let along = [0.0, 0.3, 1.0];
+        for step in 0..=100 {
+            let station = interpolate_rail_stations(&sections, &along, f64::from(step) / 100.0).unwrap();
+            for (a, b) in station.iter().zip(station.iter().cycle().skip(1)) {
+                assert_eq!(a.points.last(), b.points.first());
+            }
+        }
+        for (row, v) in sections.iter().zip(along) {
+            let station = interpolate_rail_stations(&sections, &along, v).unwrap();
+            for (expected, actual) in row.iter().zip(station) {
+                assert_eq!(expected.knots, actual.knots);
+                assert_eq!(expected.points, actual.points);
             }
         }
     }
