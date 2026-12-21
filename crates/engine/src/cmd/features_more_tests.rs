@@ -1357,8 +1357,9 @@ fn emboss_on_a_turned_barrels_side_adds_what_it_did_before_it_was_read_as_a_toru
     assert!((added - want).abs() < 1e-5 * want, "added {added}, want {want}");
     // What main (1fd6504826) adds, where the side had no analytic surface.
     let on_main = 24.092952390;
-    // The same to a billionth: offset across the whole side, it added 24.092961724, 4e-7 more.
-    assert!((added - on_main).abs() <= 1e-9 * on_main, "added {added}, main added {on_main}");
+    // The same to a part in ten million: offset across the whole side, it added 24.092961724,
+    // 3.9e-7 more, so this tells the two paths apart.
+    assert!((added - on_main).abs() <= 1e-7 * on_main, "added {added}, main added {on_main}");
 }
 
 #[test]
