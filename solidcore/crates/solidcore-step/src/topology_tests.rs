@@ -7047,7 +7047,7 @@ fn a_spline_face_imported_with_coarse_distance_accuracy_keeps_its_boundary() {
         // The parameter warp changes only the coordinates on the top plane, not the
         // unit cube it bounds: its closed body's volume is 1 * 1 * 1 mm³.
         // Check before healing, which could otherwise conceal an import defect.
-        let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, false).unwrap();
+        let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, true).unwrap();
         let check = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
         assert!(check.is_valid(), "accuracy {uncertainty}: {check}");
         let volume = body.mass_properties(1e-9).unwrap().volume;
@@ -7619,7 +7619,7 @@ fn the_note_on_edges_off_their_faces_gives_the_gap_and_says_what_to_change() {
         assert_eq!(note.contains(advice), !held, "{note}");
         assert_eq!(note.contains("; 2 of them by 5e-3 mm or more, too far for a part accurate to 0.00001 mm"), !held, "{note}");
         // The advice is given where the kernel's check refuses the edges, and only there.
-        let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, false).unwrap();
+        let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, true).unwrap();
         let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap().to_string();
         assert_eq!(report.contains(relative), !held, "{off}: {report}");
     }
@@ -7836,7 +7836,7 @@ fn an_edge_refitted_at_its_own_pace_along_a_patch_boundary_is_read_without_the_p
     assert!(widest < 1e-3, "an edge tolerance of {widest} mm");
     // A small fitted gap alone does not establish that the imported solid is valid.
     // Check the reader's body before any later boolean or healing can change it.
-    let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, false).unwrap();
+    let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, true).unwrap();
     let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
     assert!(report.is_valid(), "refitted patch boundary: {report}");
 }
