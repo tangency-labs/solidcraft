@@ -25991,6 +25991,10 @@ fn pattern_seed_center(
                     seed = seed.union(&tool.body.exact_bounds()?);
                 }
             } else {
+                // a Cylinder or Cone placed from the origin and axes, where the Moves took its
+                // body off the drawn base: resolved as drawn, as its markers are (#34880 review)
+                let drawn = datum_base_as_drawn(doc, vals, st, src, component, copier)?;
+                let src = drawn.as_ref().unwrap_or(src);
                 let moved = pattern_source_at_faces(doc, vals, st, st, src)?;
                 let tools = feature_tools_with_constructor(
                     doc,
@@ -28934,10 +28938,8 @@ fn pattern_tool_positions(
 /// A pattern's marker seed of a Cylinder or Cone placed from the design's origin and axes, alone
 /// or with reference edges (#33236), where Moves after it carried its body (#34880 review): its
 /// base resolved where they carried the body, as [`hole_spots_before_moves`] resolves a hole's,
-/// as a plain base. From the origin and axes alone it is taken back to where it was drawn, and
-/// the copies' transforms carry it again; with edges as well it stays where the Moves took
-/// them, as the copies are rebuilt there ([`referenced_base_back`]). Either way the markers are
-/// where the copies go. On the model as it is now, a base the Moves took off its face finds
+/// as a plain base, taken back through the carry the copies are given ([`carried_once`]), which
+/// carries it again: so the markers are where the copies go. On the model as it is now, a base the Moves took off its face finds
 /// no face at the drawn point and is refused, which failed the whole pattern's markers. `None`
 /// for any other source, and where no Move carries it (the seed is then built as before).
 fn datum_base_as_drawn(
@@ -28957,14 +28959,17 @@ fn datum_base_as_drawn(
         return Ok(None);
     }
     let Some(carry) = moves_since(doc, st, src, own, copier) else { return Ok(None) };
-    // with edges as well the copies are rebuilt where the Moves took them
-    let mixed = references.iter().any(|r| r.datum.is_none());
-    let Some(back) = crate::mat_inverse(&carry) else { return Ok(None) };
     let axis = direction(vals, axis, "axis")?;
     let centre = with_references(vals, st, src, point(vals, base)?, -axis, true, Some(&carry))?;
+    // taken back through the carry the copies are given ([`carried_once`]), so that carrying it
+    // again puts it at `centre`: from the axes alone that is the Moves; with edges as well it
+    // also holds the shift back to where they found the base, so a Move across the body is not
+    // taken twice (#34880 review)
+    let carried = carried_once(vals, st, src, Some(carry)).unwrap_or(carry);
+    let Some(back) = crate::mat_inverse(&carried) else { return Ok(None) };
     let mut drawn = src.clone();
     if let FeatureKind::Cylinder { base, references, .. } | FeatureKind::Cone { base, references, .. } = &mut drawn.kind {
-        *base = crate::point_expr(if mixed { centre } else { crate::apply_point(&back, centre) });
+        *base = crate::point_expr(crate::apply_point(&back, centre));
         references.clear();
     }
     Ok(Some(drawn))

@@ -385,6 +385,34 @@ fn a_cylinder_on_an_edge_and_an_axis_is_patterned_from_where_a_move_carried_it()
     assert!(!solid_at(&s, Vec3::new(25.0, 0.0, 12.5)), "no peg at (25, 0)");
 }
 
+/// #34880 review: the markers of a pattern of a Cylinder or Cone placed from an edge and an axis
+/// stand where its copies go after a Move across the plate, as after one along the axis. The
+/// feature 5 mm in from the right edge (x = 50) on the X axis stands at (45, 0); the plate moved
+/// 5 mm along +y takes it to (45, 5), and a pattern 20 mm along -x copies it to (25, 5): its
+/// marker, at the copy's middle 2.5 mm above the top, is at (25, 5, 12.5), and none is at y = 10,
+/// where taking the Move twice put it.
+#[test]
+fn edge_and_axis_features_moved_across_keep_their_markers_on_their_copies() {
+    for (cmd, extra) in [("solid.cylinder", json!({"radius": 2})), ("solid.cone", json!({"radius": 2, "top_radius": 1}))] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 70, "width": 40, "height": 10, "corner": [-20, -20, 0], "body_name": "Plate"}));
+        let mut params = json!({"base": [40, 2, 10], "axis": [0, 0, 1], "height": 5, "operation": "join", "name": "Peg", "references": [{"edge": [50, 10, 10], "distance": 5}, {"axis": "x", "distance": 0}]});
+        for (k, v) in extra.as_object().unwrap() {
+            params[k] = v.clone();
+        }
+        run(&mut s, cmd, params);
+        run(&mut s, "solid.move", json!({"bodies": ["Plate"], "translate": [0, 5, 0]}));
+        let pattern = json!({"features": ["Peg"], "dir1": [-1, 0, 0], "count1": 2, "spacing1": 20, "name": "P"});
+        let markers = s.pattern_markers("solid.pattern.rectangular", &pattern).expect("the pattern's markers");
+        let positions: Vec<Vec3> = markers.iter().flat_map(|m| m.positions).collect();
+        let near = |q: Vec3| positions.iter().any(|p| (*p - q).len() < 1e-6);
+        assert!(near(Vec3::new(25.0, 5.0, 12.5)), "{cmd}: a marker at (25, 5, 12.5): {positions:?}");
+        assert!(!positions.iter().any(|p| (p.y - 10.0).abs() < 1e-6), "{cmd}: no marker at y = 10: {positions:?}");
+        run(&mut s, "solid.pattern.rectangular", pattern);
+        assert!(solid_at(&s, Vec3::new(25.0, 5.0, 12.0)), "{cmd}: the copy at (25, 5)");
+    }
+}
+
 /// #34880 review: a hole placed from the origin, on a plate moved 5 mm up along its drill, is
 /// copied by a pattern from its moved place: the copy 20 mm along +x is a bore 4 mm down from the
 /// moved top face (z = 15). The origin's lift was taken from the hole's drawn point (z = 10)
@@ -586,6 +614,25 @@ fn a_cylinder_on_the_origin_whose_base_is_off_its_face_is_refused() {
     assert!(solid_at(&s, Vec3::new(25.0, 20.0, 12.5)), "the cylinder stands at the offset's centre");
 }
 
+/// #34880 review: a cylinder placed from an axis checks that its base itself lies on the face the
+/// distance is measured on, as one placed from the origin does. On the 50 x 40 plate, a base at
+/// (55, 20, 10) is beside the plate, level with its top: the top was picked by its plane, and the
+/// distance of 25 mm from the Y axis put the centre back on it, so the cylinder was built. It is
+/// refused now and adds nothing; the same cylinder with its base on the top stands at x = 25.
+#[test]
+fn a_cylinder_on_an_axis_whose_base_is_off_its_face_is_refused() {
+    let mut s = plate();
+    let before = s.doc.features.len();
+    let cylinder = |base: Value| json!({"base": base, "axis": [0, 0, 1], "radius": 2, "height": 5, "operation": "join", "references": [{"axis": "y", "distance": 25}]});
+    match s.execute("solid.cylinder", &cylinder(json!([55, 20, 10]))) {
+        Err(e) => assert!(e.to_string().contains("`base` [55, 20, 10] lies off the face"), "{e}"),
+        Ok(_) => panic!("a base off the plate is refused"),
+    }
+    assert_eq!(s.doc.features.len(), before, "nothing was added");
+    run(&mut s, "solid.cylinder", cylinder(json!([10, 20, 10])));
+    assert!(solid_at(&s, Vec3::new(25.0, 20.0, 12.5)), "the cylinder stands 25 mm from the Y axis");
+}
+
 /// #34880 review: an offset from the design's origin that takes the hole's centre off the face it
 /// was picked on is refused with that reason, as reference edges' distances are, and adds nothing.
 /// The plate's top is 50 x 40 from the origin: (80, 5) is off it, (45, 35) on it.
@@ -687,6 +734,35 @@ fn an_edge_and_axis_cylinder_moved_off_its_base_keeps_its_pattern_markers() {
     }
     for x in [45.0, 25.0] {
         assert!(solid_at(&s, Vec3::new(x, 2.0, 42.0)), "a cylinder at ({x}, 2) above the moved plate");
+    }
+}
+
+/// #34880 review: a pattern that runs to a reference edge measures from its seed's middle, and a
+/// seed placed from the design's origin is resolved where its base was drawn, as its markers
+/// are. The cylinder 10 mm along X and 20 mm along Y from the origin stands on the top (z = 10);
+/// the plate is moved 30 mm up, and a pattern of 3 along +x to 10 mm before the moved right
+/// edge (x = 50) puts copies at x = 25 and 40. Before, the seed was rebuilt on the model as it
+/// is now, where no face is at the drawn base, and the whole pattern was refused.
+#[test]
+fn an_origin_cylinder_moved_off_its_base_is_patterned_to_a_reference_edge() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 50, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [10, 20, 10], "axis": [0, 0, 1], "radius": 2, "height": 5, "operation": "join", "name": "C", "references": [{"origin": true, "offset": [10, 20]}]}),
+    );
+    run(&mut s, "solid.move", json!({"bodies": ["Plate"], "translate": [0, 0, 30]}));
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"features": ["C"], "dir1": [1, 0, 0], "count1": 3, "reference1": {"edge": [50, 20, 40]}, "offset1": 10, "name": "P"}),
+    );
+    for f in &s.doc.features {
+        assert!(s.model.result(f.id).is_some_and(|r| r.error.is_none()), "{}: {:?}", f.name, s.model.result(f.id).map(|r| &r.error));
+    }
+    for x in [10.0, 25.0, 40.0] {
+        assert!(solid_at(&s, Vec3::new(x, 20.0, 42.0)), "a cylinder at ({x}, 20) above the moved plate");
     }
 }
 

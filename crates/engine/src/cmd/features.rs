@@ -8468,6 +8468,12 @@ fn referenced_centre(s: &Session, cmd: &str, references: &[solidcraft_doc::HoleR
     let framed = references.iter().find_map(|r| r.datum_frame.as_ref());
     let lines = solidcraft_doc::hole_reference::line_refs(references, &[], framed);
     let frame = solidcraft_doc::hole_reference::reference_frame_with(&st, at, dir, &lines, true).map_err(|e| bad(cmd, e.to_string()))?;
+    // With an axis among them, the base itself must lie on the face the distances are measured
+    // on, as with the origin: the face is looked up at the base, which may pick a coplanar face
+    // it is off, and the centre alone would pass (#34880 review). Edges alone keep their check.
+    if cmd != "solid.hole" && references.iter().any(|r| r.datum.is_some()) && !solidcraft_doc::hole_reference::on_reference_face(&st, &frame, at) {
+        return Err(bad(cmd, format!("`base` [{}, {}, {}] lies off the face the references are measured on", at.x, at.y, at.z)));
+    }
     let centre = frame.place(at, &distances).map_err(|e| bad(cmd, e.to_string()))?;
     if !solidcraft_doc::hole_reference::on_reference_face(&st, &frame, centre) {
         return Err(bad(cmd, format!("the reference distances put the {} off its face", placed_what(cmd))));
