@@ -93,9 +93,7 @@ pub fn view_notifications(session: &mut Session, design: Option<DesignToken>, ch
         if runtime_has_panels(&package) && !session.plugin_state.listener_open_plugins.as_ref().is_some_and(|open| open.contains(&id)) {
             continue;
         }
-        if runtime_has_view_listener(&package) && !session.plugin_state.listener_open_plugins.as_ref().is_some_and(|open| open.contains(&id)) {
-            continue;
-        }
+        let view_changed = view_changed && session.plugin_state.listener_open_plugins.as_ref().is_some_and(|open| open.contains(&id));
         // Background execution requires approval of this exact declaration and component.
         if session.plugin_state.grants.get(&id).and_then(|grants| grants.package_hash.as_deref()) != Some(package.approval.as_str()) {
             continue;
@@ -240,12 +238,4 @@ fn publish_listener(session: &mut Session, scratch: &Session, plugin: &str, entr
         current.data.clone_from(&after.data);
     }
     Ok(())
-}
-
-fn runtime_has_view_listener(package: &Package) -> bool {
-    package
-        .manifest
-        .runtime
-        .as_ref()
-        .is_some_and(|runtime| runtime.listeners.iter().any(|listener| listener.on.iter().any(|on| on == "view.changed")))
 }

@@ -1720,7 +1720,7 @@ pub fn parse_manifest_with_layouts(
         return Err(invalid("runtime.listeners", "design listeners require capability design@0.1"));
     }
     if manifest.runtime.as_ref().is_some_and(|runtime| runtime.listeners.iter().any(|listener| listener.on.iter().any(|on| on == "view.changed")))
-        && !granted.iter().any(|capability| capability == "view@0.1")
+        && !granted.iter().any(|capability| parse_capability(capability, "capabilities").ok() == Some(("view", (0, 1))))
     {
         return Err(invalid("runtime.listeners", "view listeners require capability view@0.1"));
     }

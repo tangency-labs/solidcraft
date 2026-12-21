@@ -2999,6 +2999,7 @@ fn execute_background(
                 to.up = cam.up;
                 *cam = to;
             }
+            session.plugin_state.view_camera = Some(*cam);
         }
         Err(e) => {
             session.echo(crate::friendly_error(id, e));
@@ -3167,6 +3168,24 @@ pub(crate) mod tests {
         let why = super::background_only_refusal("assembly.drag_scope").expect("refused in a background tab");
         assert!(why.contains("requires the design tab to be active"), "{why}");
         assert!(super::background_only_refusal("joint.reach").is_none());
+    }
+
+    #[test]
+    fn background_camera_query_follows_camera_commands() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let background = solidcraft_engine_app::session();
+        let document = background.document_id.clone();
+        crate::documents::open_tab_behind(&mut h.app, background).unwrap();
+        h.frames(2);
+        let shown_camera = h.app.cam;
+        let (front, _) = h.call_queued("engine.execute", json!({"document":document,"command":"view.front","params":{}}));
+        assert_eq!(front["ok"], true, "{front}");
+        let (query, _) = h.call_queued("engine.execute", json!({"document":document,"command":"view.camera","params":{}}));
+        assert_eq!(query["ok"], true, "{query}");
+        assert_eq!(query["result"]["camera"], front["result"]["camera"]);
+        assert_eq!(h.app.cam, shown_camera);
+        assert_eq!(h.app.docs.active, 0);
     }
 
     fn units_intent() -> Value {

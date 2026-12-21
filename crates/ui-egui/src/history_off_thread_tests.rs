@@ -2129,6 +2129,8 @@ fn design_notifications_retry_a_disconnected_worker_after_the_interval() {
         drop(send);
         Some(done)
     });
+    // View settlement has a separate notification; this test exercises design retry only.
+    assert!(app.plugins.events.take_due(0.11).is_none());
     app.now = 0.12;
     let mut spawned = false;
     crate::plugin_events::tick_with_spawner_for_test(&mut app, &ctx, |_, _| {
@@ -2152,6 +2154,8 @@ fn design_notifications_preserve_a_newer_pending_token_when_a_worker_disconnects
         drop(send);
         Some(done)
     });
+    // View settlement has a separate notification; this test exercises design retry only.
+    assert!(app.plugins.events.take_due(0.11).is_none());
     app.now = 0.12;
     app.run("document.metadata.set", json!({"key":"description","value":"Newer state"})).unwrap();
     let latest = app.session.design_token();
@@ -3516,8 +3520,19 @@ fn design_notifications_coalesce_changes_during_a_running_listener() {
     });
     crate::plugin_events::drain(&mut app).unwrap();
     app.now = 1.0;
+    let mut view_spawned = false;
+    crate::plugin_events::tick_with_spawner_for_test(&mut app, &ctx, |scratch, _| {
+        // The design burst has drained; the independently settled view has its own call.
+        view_spawned = true;
+        let (send, done) = std::sync::mpsc::channel();
+        send.send(scratch.plugin_state).unwrap();
+        Some(done)
+    });
+    assert!(view_spawned);
+    crate::plugin_events::drain(&mut app).unwrap();
+    app.now = 1.1;
     crate::plugin_events::tick_with_spawner_for_test(&mut app, &ctx, |_, _| {
-        panic!("the coalesced follow-up must drain the entire burst");
+        panic!("the design and view bursts have both drained");
     });
 }
 
@@ -3584,4 +3599,22 @@ fn compute_all_is_built_beside_the_window_and_not_again_on_it() {
     }
     assert_eq!(want["features"], 3, "{want}");
     assert!((volume(&mut h) - volume(&mut direct)).abs() < 1e-6, "the same design");
+}
+
+#[test]
+fn design_listener_result_survives_camera_movement() {
+    let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    let ctx = egui::Context::default();
+    crate::plugin_events::observe(&mut app);
+    app.now = 0.11;
+    crate::plugin_events::tick_with_spawner_for_test(&mut app, &ctx, |scratch, _| {
+        let (send, done) = std::sync::mpsc::channel();
+        let mut state = scratch.plugin_state;
+        state.listener_failures.insert("sample".into(), "design diagnostic".into());
+        send.send(state).unwrap();
+        Some(done)
+    });
+    app.cam.yaw += 0.5;
+    crate::plugin_events::drain(&mut app).unwrap();
+    assert_eq!(app.session.plugin_state.listener_failures.get("sample").map(String::as_str), Some("design diagnostic"));
 }

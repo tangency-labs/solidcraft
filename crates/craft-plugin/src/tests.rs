@@ -2830,6 +2830,10 @@ fn view_listeners_require_capability_and_read_effect() {
     value["runtime"]["entries"] = json!([{"name":"refresh","effect":"read"}]);
     value["runtime"]["listeners"] = json!([{"entry":"refresh","on":["view.changed"]}]);
     assert!(parse(&value).is_ok());
+    value["capabilities"] = json!(["commands@0.1", "view@0.1.0"]);
+    assert!(parse(&value).is_ok());
+    value["capabilities"] = json!(["commands@0.1", "view@0.2.0"]);
+    assert!(parse(&value).is_err());
     value["capabilities"] = json!(["commands@0.1"]);
     assert!(parse(&value).is_err());
     value["capabilities"] = json!(["commands@0.1", "view@0.1"]);
