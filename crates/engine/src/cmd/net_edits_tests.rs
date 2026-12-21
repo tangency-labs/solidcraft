@@ -143,6 +143,40 @@ fn a_dense_loft_rebuilds_lighter_within_its_tolerance_and_is_refused_past_it() {
     assert!(why.contains("past_tolerance"), "{why}");
 }
 
+/// `dense-wave-loft-0.69.0.sc` was saved by SolidCraft 0.69.0 from the commands of `dense_loft`
+/// (that release's `solidcraft-cli run --save`, the waves' points computed with `math.sin`):
+/// 0.69.0 skinned the sheet on the exact union of its sections' knots, 2 x 129 control points at
+/// (50, y, 0), in 8 faces with 25 edges and 18 vertices, 2424.918397 mm2. On open the loft is
+/// marked `union_knots` (`format/pending/surface-loft-union-knots.rs`), so it is built on that same
+/// union: the window shows it as saved, the rebuild beside it finds nothing that came out
+/// differently, and the sheet keeps its 2 x 129 net, its 8 faces and its area (the same skin of
+/// the same rows). A new loft of the same sections is skinned on the knots they need, 2 x 112 as
+/// `a_dense_loft_rebuilds_lighter_within_its_tolerance_and_is_refused_past_it` has it, in 5 faces,
+/// with the area within 1e-6 of the saved one (each section still on the face within the kernel's
+/// approximation tolerance).
+#[test]
+fn a_dense_loft_saved_by_0_69_0_reopens_on_the_knots_it_needs() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/dense-wave-loft-0.69.0.sc");
+    let on = [50.0, 3.0 * cad_geom::det::sin(2.0 * std::f64::consts::PI * 50.0 / 19.0), 0.0];
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert_eq!(count(&mut s, "Wave", on), (2, 129), "shown as saved");
+    let saved = area(&s, "Wave");
+    assert!((saved - 2424.918397).abs() < 1e-6 * saved, "{saved}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    assert!(s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", s.model.results);
+    assert_eq!(count(&mut s, "Wave", on), (2, 129), "built here as 0.69.0 built it");
+    assert_eq!(face_count(&s, "Wave"), 8);
+    assert!((area(&s, "Wave") - saved).abs() < 1e-9 * saved, "{} vs {saved}", area(&s, "Wave"));
+
+    let mut fresh = Session::default();
+    dense_loft(&mut fresh);
+    assert_eq!(count(&mut fresh, "Wave", on), (2, 112), "a new loft of the same sections");
+    assert_eq!(face_count(&fresh, "Wave"), 5);
+    assert!((area(&fresh, "Wave") - saved).abs() < 1e-6 * saved, "{} vs {saved}", area(&fresh, "Wave"));
+}
+
 /// The dense loft as SolidCraft 0.69.0 saved it, with an Edit Face that drags its lower edge
 /// (`dense-wave-loft-edit-face-0.69.0.sc`: that release's `solidcraft-cli run --save` of
 /// [`dense_loft`]'s commands, the waves' points computed with `math.sin`, then `surface.edit_face`
