@@ -6801,7 +6801,7 @@ mod tests {
                 matches!(joint.kind, JointKind::Rip(_)) && (pair == [slanted, wall] || pair == [wall, slanted])
             })
             .unwrap_or_else(|| panic!("the corner has a rip"));
-        let JointKind::Rip(rip) = &joint.kind else { unreachable!("the joint was a rip") };
+        let JointKind::Rip(rip) = &joint.kind else { panic!("the joint was a rip") };
         let Lap::Cut(cut_a, cut_b) = rip.lap else { panic!("the corner is a butt, not {:?}", rip.lap) };
         let (cut_45, cut_90) = if joint.a.panel == slanted { (cut_a, cut_b) } else { (cut_b, cut_a) };
         assert!(cut_90.abs() < 1e-9, "the 90° wall is not cut back, cut {cut_90}");
