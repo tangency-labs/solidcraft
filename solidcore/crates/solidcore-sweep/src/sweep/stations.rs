@@ -1203,30 +1203,33 @@ fn spline_integral(
         let (lo, hi) = span.param_bounds();
         let (lo, hi) = (lo.max(a), hi.min(b));
         if lo < hi {
+            // Normalise every non-empty span so a tiny knot interval cannot be
+            // mistaken for a zero-length integration domain.
+            let width = hi - lo;
             if rate.is_none() {
                 sum +=
-                    solidcore_kernel::mass::integrator::integrate(lo, hi, SPLINE_ACCURACY, |u| {
-                        f(&span, u)
+                    solidcore_kernel::mass::integrator::integrate(0.0, 1.0, SPLINE_ACCURACY, |s| {
+                        Ok(f(&span, lo + width * s)? * width)
                     })?;
                 continue;
             }
             let mut value = [0.0];
             OdeIntegrator::default().integrate(
                 &mut value,
-                lo,
-                hi,
+                0.0,
+                1.0,
                 OdeOptions {
                     accuracy: SPLINE_ACCURACY,
-                    initial_step: (hi - lo) / 10.0,
-                    minimum_step: (hi - lo) / 100_000_000.0,
+                    initial_step: 0.1,
+                    minimum_step: 1.0 / 100_000_000.0,
                     scale: None,
                     quadrature: true,
                     rounding: None,
-                    rate,
+                    rate: rate.map(|r| r * width),
                 },
-                |u, _, dy| {
+                |s, _, dy| {
                     if let Some(out) = dy.first_mut() {
-                        *out = f(&span, u)?;
+                        *out = f(&span, lo + width * s)? * width;
                     }
                     Ok(())
                 },
@@ -1412,24 +1415,25 @@ fn spline_at(c: &NurbCurve, f: f64) -> Result<(Point3, Vec3, Map)> {
         if from >= to {
             continue;
         }
+        let width = to - from;
         let initial = delta;
         let mut step = [0.0; 9];
         OdeIntegrator::default().integrate(
             &mut step,
-            from,
-            to,
+            0.0,
+            1.0,
             OdeOptions {
                 accuracy: SPLINE_ACCURACY,
-                initial_step: to - from,
+                initial_step: 1.0,
                 minimum_step: 0.0,
                 scale: Some(&[1.0; 9]),
                 quadrature: false,
                 rounding: None,
                 rate: None,
             },
-            |t, y, dy| {
-                let (v, d) = spline_derivatives(&span, t)?;
-                let omega = v.cross(d) / v.length_squared();
+            |s, y, dy| {
+                let (v, d) = spline_derivatives(&span, from + width * s)?;
+                let omega = v.cross(d) / v.length_squared() * width;
                 for (j, (values, out)) in y.chunks_exact(3).zip(dy.chunks_exact_mut(3)).enumerate()
                 {
                     let offset = j * 3;
@@ -1476,7 +1480,7 @@ mod tests {
     fn a_tiny_last_spline_span_does_not_repeat_the_frame_rotation() {
         // The first quadratic turns from +x to (1,1,0). The last span is
         // straight along that tangent, so its exact transport is the identity,
-        // even though its parameter width makes the ODE integrator take no step.
+        // even though its parameter width is below the integrator's raw-domain guard.
         let knot = 1.0 - 1e-13;
         let points = vec![
             CPoint::new(0.0, 0.0, 0.0, NOW),
@@ -1494,6 +1498,35 @@ mod tests {
         let (_, _, actual) = spline_at(&full, 1.0).unwrap();
         for (a, b) in actual.iter().zip(expected) {
             assert!((*a - b).length() < 1e-10, "{actual:?} != {expected:?}");
+        }
+    }
+
+    #[test]
+    fn a_tiny_last_spline_span_keeps_its_length_and_stations() {
+        let knot = 1.0 - 1e-13;
+        let curve = NurbCurve::new(
+            vec![
+                CPoint::new(0.0, 0.0, 0.0, NOW),
+                CPoint::new(1.0, 0.0, 0.0, NOW),
+                CPoint::new(2.0, 1.0, 0.0, NOW),
+                CPoint::new(3.0, 2.0, 0.0, NOW),
+                CPoint::new(4.0, 3.0, 0.0, NOW),
+            ],
+            2,
+            vec![0.0, 0.0, 0.0, knot, knot, 1.0, 1.0, 1.0],
+        )
+        .unwrap();
+        // First span: B(t) = (2t, t², 0), 0 <= t <= 1, so its length
+        // is integral 2 sqrt(1+t²) dt = sqrt(2) + ln(1+sqrt(2)).
+        // The final straight span adds |(4,3,0)-(2,1,0)| = 2 sqrt(2).
+        let root2 = det::sqrt(2.0);
+        let expected = 3.0 * root2 + det::ln(1.0 + root2);
+        let length = Piece::Spline(curve.clone()).length().unwrap();
+        assert!((length - expected).abs() < 1e-9 * expected);
+        for f in [0.99, 0.999, 0.9999] {
+            let (at, _, _) = spline_at(&curve, f).unwrap();
+            assert!(at.x > 3.9 && at.y > 2.9, "f={f}: {at:?}");
+            assert!((at.x - at.y - 1.0).abs() < 1e-12);
         }
     }
 }
