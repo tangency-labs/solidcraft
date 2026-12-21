@@ -641,9 +641,14 @@ pub(crate) fn picked_face(body: &Body, p: Vec3) -> Result<usize> {
     }
 }
 
-/// Index of the face with a display triangle's corner or middle nearest a point: how
-/// [`copy_faces`] reads its picks, and [`picked_face`] a body solidcore can't measure.
+/// Index of the face nearest a point: by the exact distance to the trimmed faces, else (a mesh
+/// body) the face with a display triangle's corner or middle nearest it: how [`copy_faces`]
+/// reads its picks, and [`picked_face`] a body solidcore can't measure. A triangle's corners and
+/// centroid alone pick a small end face for a point far inside a big flat face of two triangles.
 pub(crate) fn nearest_face(body: &Body, p: Vec3) -> Result<usize> {
+    if let Some((_, f)) = body.nearest_face(p) {
+        return Ok(f);
+    }
     let m = body.mesh(&crate::MeshTolerance::chord(body.size() * 2e-3))?;
     let mut best: Option<(f64, u32)> = None;
     for (t, f) in m.triangles.iter().zip(&m.tri_face) {

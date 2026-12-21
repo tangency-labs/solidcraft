@@ -1369,6 +1369,22 @@ pub fn temp_dir() -> std::path::PathBuf {
     long_names(&std::env::temp_dir())
 }
 
+/// The system's temporary folder holding `path`, when an agent's [`PathScope`] is active on this
+/// thread and `path` (an existing file, or one whose folder exists) lies inside that folder. An
+/// agent's design saved there is at risk: the system may empty the folder (Windows' Storage
+/// Sense and Disk Cleanup delete old files in it), and the MCP server's own folder in it
+/// (`solidcraft-mcp-<pid>-<n>`) is a new one each session, so a later session cannot reach it.
+/// `None` without a scope: the user's own saves and the CLI are not judged.
+pub fn agent_path_in_temp_dir(path: &str) -> Option<std::path::PathBuf> {
+    if cfg!(target_arch = "wasm32") || !SCOPE.with(|s| s.borrow().is_some()) {
+        return None;
+    }
+    let temp = canonical(&temp_dir()).filter(|t| t.parent().is_some())?;
+    let p = std::path::Path::new(path);
+    let resolved = canonical(p).or_else(|| Some(canonical(p.parent()?)?.join(p.file_name()?)))?;
+    resolved.starts_with(&temp).then_some(temp)
+}
+
 /// `path` with symlinks and `..` resolved. A file that doesn't exist yet resolves through its
 /// folder, which must exist; a symlink whose target is missing is refused (writing through it
 /// would land wherever it points).
@@ -1559,6 +1575,22 @@ pub fn read_to_string(path: &str, max: usize) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    /// An agent's path in the temporary folder is named, a file outside it is not, and with no
+    /// scope (the user's own saves) nothing is.
+    #[test]
+    fn agent_path_in_temp_dir_needs_a_scope_and_the_temporary_folder() {
+        let dir = super::temp_dir().join(format!("solidcraft-vfs-agent-temp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let new_file = dir.join("new.sc").to_string_lossy().to_string();
+        let outside = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+        assert_eq!(super::agent_path_in_temp_dir(&new_file), None, "no scope: not judged");
+        super::scoped(Some(super::PathScope::new([dir.clone()])), || {
+            assert!(super::agent_path_in_temp_dir(&new_file).is_some());
+            assert_eq!(super::agent_path_in_temp_dir(outside), None);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A path refused on a worker thread an evaluation or a link read starts counts for the
     /// caller, so a plugin host sees it (#25682).
     #[test]
