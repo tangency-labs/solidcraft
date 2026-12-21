@@ -16068,13 +16068,13 @@ fn bspline_slab_cut_at_z2_refuses_with_operand_self_intersects_faces_24_and_35()
                 at.iter().all(|c| c.is_finite()),
                 "crossing point finite: {at:?}"
             );
-            // The intersection of face 24 and face 35's control-net bounding boxes is
-            // x in [14.22, 15.66], y in [-2.97, -2.05], z in [1.29, 2.31].
+            // The transverse crossing curve of patches 24 and 35 passes through
+            // (15.1306, -2.5753, 2.0257) inside their overlap box.
             assert!(
-                (14.2..=15.7).contains(&at[0])
-                    && (-3.0..=-2.0).contains(&at[1])
-                    && (1.2..=2.4).contains(&at[2]),
-                "crossing point {at:?} outside overlap of faces 24 and 35"
+                (at[0] - 15.1306).abs() <= 0.05
+                    && (at[1] - -2.5753).abs() <= 0.05
+                    && (at[2] - 2.0257).abs() <= 0.05,
+                "crossing point {at:?} moved off the faces 24/35 crossing"
             );
         }
         other => panic!("expected OperandSelfIntersects naming faces 24 and 35, got: {other:?}"),
@@ -16098,7 +16098,11 @@ fn bspline_slab_cut_at_z4_still_cuts_as_on_main() {
     let report = cut.check(CheckLevel::All).unwrap();
     assert!(report.is_valid(), "{}", report.text);
     let [faces, edges, vertices] = cut.counts().unwrap();
-    assert!(faces > 0 && edges > 0 && vertices > 0);
+    assert_eq!(
+        [faces, edges, vertices],
+        [1588, 3247, 1661],
+        "z = 4 cut topology must match main exactly"
+    );
     // Euler characteristic for a genus-0 closed solid: V - E + F = 2.
     assert_eq!(
         vertices + faces,
