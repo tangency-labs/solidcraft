@@ -135,9 +135,12 @@ pub(crate) fn add_step_in_component(s: &mut Session, component: u64, file: &str,
         records: None,
         body_index: None,
     };
+    let mut body_names = Vec::new();
+    avoid_stale_body_names(s, &kind, Some(&imp), &mut body_names);
     let id = s.doc_mut().add_feature(kind, Some(feature_name))?;
     if let Some(f) = s.doc_mut().feature_mut(id) {
         f.component = component;
+        f.body_names = body_names;
     }
     s.refresh();
     if let Some(e) = s.model.result(id).and_then(|r| r.error.clone()) {
@@ -617,6 +620,8 @@ pub(crate) struct Placed {
     pub name: String,
     /// Components made below it (an assembly's parts and sub-assemblies).
     pub components: usize,
+    /// Component ids in the source plan's slot order, for hybrid exact/mesh imports.
+    pub slot_components: Vec<u64>,
     /// The rigid group holding its contents together, with how many occurrences it holds.
     pub rigid_group: Option<(u64, usize)>,
 }
@@ -683,7 +688,7 @@ pub(crate) fn add_into_component(
     top_occ: Option<u64>,
     mut kind: FeatureKind,
     feature_name: &str,
-    body_names: Vec<String>,
+    mut body_names: Vec<String>,
     hidden: &[bool],
     layers: &[Option<String>],
     materials: &[Option<solidcraft_kernel::FileMaterial>],
@@ -744,6 +749,7 @@ pub(crate) fn add_into_component(
         skip.sort_unstable();
         skip.dedup();
     }
+    avoid_stale_body_names(s, &kind, imp, &mut body_names);
     // The bodies' names, as the feature will give them (checked once it is built).
     let names = match (&kind, imp) {
         (FeatureKind::Import { skip, .. }, Some(imp)) => solidcraft_doc::import_body_names(&s.model.state(), &body_names, imp, skip),
@@ -820,7 +826,7 @@ pub(crate) fn add_into_component(
         built_names.iter().zip(materials).filter_map(|(name, m)| Some((name.as_deref()?, m.as_ref()?))).collect();
     assign_materials(s, id, &stated);
     let name = s.doc.components.iter().find(|c| c.id == top).map(|c| c.name.clone()).unwrap_or_default();
-    Ok((id, Placed { component: top, occurrence: top_occ, name, components: comps.len(), rigid_group }))
+    Ok((id, Placed { component: top, occurrence: top_occ, name, components: comps.len(), slot_components: comps, rigid_group }))
 }
 
 /// Give each of the feature's bodies named in `stated` the physical material its file states
@@ -891,7 +897,7 @@ fn file_material(doc: &mut solidcraft_doc::Document, m: &solidcraft_kernel::File
     } else {
         (1..=solidcraft_doc::MAX_USER_MATERIALS + 1).map(|k| format!("{name} (imported {k})")).find(|n| doc.material_name(n).is_none())?
     };
-    doc.user_materials.push(solidcraft_doc::UserMaterial { name: new.clone(), density, appearance: None, physical_card: None });
+    doc.user_materials.push(solidcraft_doc::UserMaterial { name: new.clone(), density, appearance: None, physical_card: None, origin: None });
     Some(new)
 }
 
@@ -1041,7 +1047,7 @@ pub(crate) fn add_design(s: &mut Session, design: &solidcraft_io::NativeDesign, 
     let (top, top_occ) = new_component(s, name)?;
     let made = add_design_in(s, design, top)?;
     let name = s.doc.components.iter().find(|c| c.id == top).map(|c| c.name.clone()).unwrap_or_default();
-    Ok((made, Placed { component: top, occurrence: top_occ, name, components: 0, rigid_group: None }))
+    Ok((made, Placed { component: top, occurrence: top_occ, name, components: 0, slot_components: Vec::new(), rigid_group: None }))
 }
 
 /// Add a design rebuilt from a file (as [`add_design`] does) inside component `top`, which
@@ -1051,7 +1057,15 @@ pub(crate) fn add_design_in(s: &mut Session, design: &solidcraft_io::NativeDesig
     let mut sketches: BTreeMap<u64, u64> = BTreeMap::new();
     let mut names: BTreeMap<String, String> = BTreeMap::new();
     let mut bodies: BTreeMap<String, String> = BTreeMap::new();
-    let mut used: BTreeSet<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    let mut used: BTreeSet<String> = s
+        .model
+        .state()
+        .bodies
+        .iter()
+        .map(|b| b.name.clone())
+        .chain(s.doc.body_components.keys().cloned())
+        .chain(s.doc.body_offsets.keys().cloned())
+        .collect();
     let mut made = Vec::new();
     for f in &source.features {
         let mut kind = f.kind.clone();
@@ -1133,6 +1147,81 @@ fn put_bodies(s: &mut Session, names: &[Option<String>], moves: &[(usize, u64, M
         if !solidcraft_doc::is_identity(offset) {
             d.body_offsets.insert(name.clone(), *offset);
         }
+    }
+}
+
+/// The requested name for slot `index` (`body_names[index]` when non-empty, else `fallback`,
+/// trimmed, falling back to `"Body"` as `BodyNames::unique` does).
+fn slot_base_name<'a>(body_names: &'a [String], index: usize, fallback: &'a str) -> &'a str {
+    let base = body_names.get(index).map(String::as_str).filter(|n| !n.trim().is_empty()).unwrap_or(fallback).trim();
+    if base.is_empty() { "Body" } else { base }
+}
+
+/// Give a fresh name (`copy_name`) to any body this import will build whose name has an entry in
+/// `body_components` or `body_offsets`. Those maps are design-wide and keyed by name, so removing
+/// or overwriting an entry would change the ownership or frame of an earlier body of that name at
+/// earlier points in the timeline. Naming the new body past those entries keeps earlier timeline
+/// states unchanged and puts the new body in this import's component and frame.
+fn avoid_stale_body_names(s: &Session, kind: &FeatureKind, imp: Option<&StepImport>, body_names: &mut Vec<String>) {
+    if s.doc.body_components.is_empty() && s.doc.body_offsets.is_empty() {
+        return;
+    }
+    let slots: Vec<(usize, String)> = match (kind, imp) {
+        (FeatureKind::Import { skip, .. }, Some(imp)) => {
+            let skipped: std::collections::HashSet<u64> = skip.iter().copied().collect();
+            imp.bodies
+                .iter()
+                .enumerate()
+                .filter(|(k, _)| !skipped.contains(&(*k as u64)))
+                .map(|(k, b)| (k, slot_base_name(body_names, k, &b.name).to_string()))
+                .collect()
+        }
+        (FeatureKind::MeshImport { meshes, .. }, _) => {
+            meshes.iter().enumerate().map(|(k, m)| (k, slot_base_name(body_names, k, &m.name).to_string())).collect()
+        }
+        _ => return,
+    };
+    if slots.is_empty() {
+        return;
+    }
+    let state = s.model.state();
+    // Names the evaluator sees as taken before this import (live bodies plus trailing kept names),
+    // updated as each slot claims a name so later slots see the same numbering as `BodyNames`.
+    let mut eval_taken: std::collections::HashSet<String> = state.bodies.iter().map(|b| b.name.clone()).collect();
+    if let Some(imp) = imp {
+        for kept in body_names.iter().skip(imp.bodies.len()).map(|n| n.trim()).filter(|n| !n.is_empty()) {
+            eval_taken.insert(kept.to_string());
+        }
+    }
+    let mut next: HashMap<String, u64> = HashMap::new();
+    let has_owner = |name: &str| s.doc.body_components.contains_key(name) || s.doc.body_offsets.contains_key(name);
+    for (k, base) in slots {
+        let (natural, next_i) = if !eval_taken.contains(&base) {
+            (base.clone(), None)
+        } else {
+            let mut i = next.get(&base).copied().unwrap_or(2);
+            let chosen = loop {
+                let candidate = format!("{base} ({i})");
+                i += 1;
+                if !eval_taken.contains(&candidate) {
+                    break candidate;
+                }
+            };
+            (chosen, Some(i))
+        };
+        if !has_owner(&natural) {
+            eval_taken.insert(natural);
+            if let Some(i) = next_i {
+                next.insert(base, i);
+            }
+            continue;
+        }
+        let fresh = solidcraft_doc::copy_name(&base, |n| eval_taken.contains(n) || has_owner(n));
+        eval_taken.insert(fresh.clone());
+        if body_names.len() <= k {
+            body_names.resize(k + 1, String::new());
+        }
+        body_names[k] = fresh;
     }
 }
 
