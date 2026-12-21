@@ -1,0 +1,94 @@
+{
+  "area": "fillets",
+  "bodies": {
+    "b455": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [
+        "b455"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b460"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "inputs": [
+        "b460"
+      ],
+      "op": "blend_dropping",
+      "outputs": [
+        "b461"
+      ],
+      "params": {
+        "edges": {
+          "kind": "edge",
+          "picked": [
+            {
+              "at": [],
+              "index": 23
+            },
+            {
+              "at": [],
+              "index": 6
+            },
+            {
+              "at": [],
+              "index": 26
+            },
+            {
+              "at": [],
+              "index": 8
+            }
+          ]
+        },
+        "kind": "round",
+        "sizes": [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "turn": "mitre_first"
+      }
+    }
+  ],
+  "case": "7053-fillet-boss-foot-touching-its-plate-rim",
+  "expected": {
+    "body_count": 1,
+    "method": "V0 = 3037.99511 mm3 is the operand's volume (the profile's areas times its depths: 2 (11 (40 + 25 pi) + 3 A), A the boss half's area). The round adds material (its edges are concave). Along each straight edge (9.91211 long, 9.07 deg off the z axis) the round's section is r^2 (1 - pi/4), r = 1, its centroid 0.22338 from the edge on the floor; the bottom plane z = 0 cuts the prism at that slant, so each adds A L + A ubar tan(9.07 deg) = 2.13481. Along each arc (the boss's cylinder R5 about (0, y, 9), 80.930 deg from the top to where the line runs on) the section turns about the boss's axis (a torus, tube 1 at radius 6), less what lies outside the plate's cylinder R10 about (0, y, 4) continued past its rim: integrated in the section's radius rho over [5, 6] with the angle from the top where rho^2 + 10 rho cos(phi) + 25 <= 100, 1.15403 each (400000 midpoints; untrimmed it would be 1.58331). Added: 2 (2.13481 + 1.15403) = 6.57768, so V = 3044.57279; the interval is that within 1e-3 (a third of a millionth). Untrimmed overflow (+0.86) or the arcs' rounds missing (-2.31) falls outside.",
+    "outcome": "solid",
+    "source": "analytic",
+    "sources": [
+      "https://tickets.solidcraft.io/t/7053",
+      "tangency-labs/solidcore#3466"
+    ],
+    "valid_after_reimport": true,
+    "volume_mm3": [
+      3044.5718,
+      3044.5738
+    ]
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "records": "7053-fillet-boss-foot-touching-its-plate-rim.bodies.json.gz",
+  "result": [
+    {
+      "body": "part",
+      "made": "b461"
+    }
+  ],
+  "sources": [
+    "https://tickets.solidcraft.io/t/7053"
+  ],
+  "ungraded": [],
+  "what": "T-7053 (public test case): an R1 round of the four concave edges at the foot of a boss 3 high on a plate 11 thick, both from one profile mirrored about x = 0. The boss's outline is a cylinder R5 about (0, y, 9) running on tangentially into two slanted flat sides; the plate's is a cylinder R10 about (0, y, 4). The boss's cylinder touches the plate's from inside at the top, (0, 0, 14), so the plate's top face beside the boss narrows to a point there, between the boss's foot and the plate's rim, the two tangent. Six edges meet at that point: the boss's foot and the plate's rim either side, and the seams where each cylinder is split by the mirror. Within 4.56 of the axis the face is narrower than the round, whose contact line runs past the rim: the round keeps its radius and the plate's cylinder, continued up past the rim, trims it, so it dies out to the point where the two cylinders touch. It was refused as a face that narrows to a point where no round of any size fits.",
+  "why_not": []
+}

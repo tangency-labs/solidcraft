@@ -91,7 +91,8 @@ impl Family {
             | OpKind::ControlNets
             | OpKind::Datum
             | OpKind::Measure
-            | OpKind::MeshFit => None,
+            | OpKind::MeshFit
+            | OpKind::TSplines => None,
         }
     }
 
@@ -111,13 +112,13 @@ impl Family {
 /// `result_versions/pending/` (its `README.md`), and the release folds those files into this table
 /// (`scripts/fold-result-versions-pending.sh`, run by `scripts/fold-format-pending.sh`).
 const BASE: [(Family, u32); Family::ALL.len()] = [
-    (Family::Make, 83),
-    (Family::Boolean, 90),
-    (Family::Blend, 175),
-    (Family::Offset, 175),
-    (Family::Split, 61),
-    (Family::Exchange, 59),
-    (Family::Sketch, 12),
+    (Family::Make, 138),
+    (Family::Boolean, 139),
+    (Family::Blend, 283),
+    (Family::Offset, 310),
+    (Family::Split, 105),
+    (Family::Exchange, 106),
+    (Family::Sketch, 17),
 ];
 
 /// The result changes no release has folded yet, one per file in `result_versions/pending/`:
@@ -216,6 +217,12 @@ pub(crate) fn mark(op: OpKind) {
 /// that does not go through [`crate::which`]).
 pub fn mark_family(family: Family) {
     USED.with(|u| u.set(u.get() | family.bit()));
+}
+
+/// Marks `used` on this thread: the families work on a helper thread used, taken there with
+/// [`take_used`], so the evaluation that handed it the work names them too.
+pub fn mark_used(used: Used) {
+    USED.with(|u| u.set(u.get() | used.0));
 }
 
 /// The families used on this thread since the last call, and starts over.

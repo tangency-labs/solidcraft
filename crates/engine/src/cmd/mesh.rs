@@ -174,11 +174,11 @@ pub(crate) fn stack_extrudes(ats: &[f64], step: f64, far: f64) -> Vec<Option<f64
 }
 
 /// The outer curve ids of a sketch's material profiles, by the rule an extrude takes when it is
-/// given none ([`super::features::material_profiles`]). Read from the sketch, not the model: the
+/// given none ([`solidcraft_doc::material_profiles`]). Read from the sketch, not the model: the
 /// model is evaluated once the whole stack is made. A section's fitted outlines never cross, so it
 /// has no enclosed gaps.
 fn material_outlines(profiles: &[solidcraft_sketch::Profile]) -> Vec<Vec<String>> {
-    super::features::material_profiles(profiles, &[]).into_iter().map(|p| p.outer_curves.clone()).collect()
+    solidcraft_doc::material_profiles(profiles, &[]).into_iter().map(|p| p.outer_curves.clone()).collect()
 }
 
 /// A length key: `None` when absent, else its value in mm, refused when it doesn't evaluate as a
@@ -556,6 +556,15 @@ pub(crate) fn facet_normals(b: &solidcraft_doc::ModelBody, facet: u32) -> Vec<ca
         .filter_map(|(t, _)| m.tri(t))
         .filter_map(|[a, b, c]| (b - a).cross(c - a).normalized())
         .collect()
+}
+
+/// The polylines of facet `facet`'s edges of the mesh body `b`, seams left out. Empty for a B-rep
+/// body, whose face edges come from their exact curves.
+pub(crate) fn facet_edges(b: &solidcraft_doc::ModelBody, facet: u32) -> Vec<Vec<cad_values::Vec3>> {
+    if !b.body.is_mesh() {
+        return Vec::new();
+    }
+    cad_geom::retained_triangle::mesh_facet_edges(&b.mesh(), facet)
 }
 
 /// The distance from `p` to the triangle abc (to its nearest side for a degenerate one: infinite).

@@ -47,9 +47,25 @@ fn independent_links(sketch: &solidcraft_sketch::Sketch, features: &BTreeSet<u64
     Ok(())
 }
 
-fn free_parameter_name(base: &str, taken: &mut BTreeSet<String>) -> Result<String> {
-    for index in 1..=solidcraft_doc::MAX_PARAMS + 1 {
-        let name = if index == 1 { base.to_string() } else { format!("{base}_{index}") };
+pub(super) fn copy_parameter_names(doc: &Document) -> BTreeSet<String> {
+    doc.param_defs()
+        .into_iter()
+        .map(|p| p.name)
+        .chain(doc.text_params.iter().map(|p| p.name.clone()))
+        .chain(doc.driven_params().into_iter().map(|p| p.name))
+        .chain(doc.user_parameter_groups.groups().iter().filter(|g| g.namespace && g.parent.is_none()).map(|g| g.name.clone()))
+        .collect()
+}
+
+// A paste brings the dependency closure, not the source design's namespace tree.
+// Map every reference to an independent flat key, including at the byte limit.
+pub(super) fn free_parameter_name(base: &str, taken: &mut BTreeSet<String>) -> Result<String> {
+    let stem = base.replace('.', "_");
+    for index in 1..=taken.len() + 2 {
+        let suffix = if index == 1 { String::new() } else { format!("_{index}") };
+        let mut name = stem.clone();
+        name.truncate(stem.floor_char_boundary(64 - suffix.len()));
+        name.push_str(&suffix);
         if Document::param_name_problem(&name).is_none() && taken.insert(name.clone()) {
             return Ok(name);
         }
@@ -110,7 +126,8 @@ fn parameters(target: &mut Document, source: &Document, features: &[Feature], ma
     if target.params.len() + target.text_params.len() + used.len() + texts.len() > solidcraft_doc::MAX_PARAMS {
         return Err(bad(CMD, "too many copied parameters"));
     }
-    let mut taken: BTreeSet<_> = target.param_defs().into_iter().map(|p| p.name).chain(target.text_params.iter().map(|p| p.name.clone())).collect();
+    let mut taken = copy_parameter_names(target);
+    taken.extend(mapped.values().cloned());
     for name in &used {
         if mapped.contains_key(name) {
             continue;
@@ -313,12 +330,13 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         };
         let name = if taken(&feature.name) { solidcraft_doc::copy_name(&feature.name, taken) } else { feature.name.clone() };
         let id = scratch.doc_mut().add_feature(feature.kind.clone(), Some(&name))?;
-        let mut taken: BTreeSet<_> =
-            scratch.doc.param_defs().into_iter().map(|p| p.name).chain(scratch.doc.text_params.iter().map(|p| p.name.clone())).collect();
+        let mut taken: BTreeSet<_> = copy_parameter_names(&scratch.doc);
         let text_names: BTreeSet<_> = scratch.doc.text_params.iter().map(|p| p.name.clone()).collect();
         if let Some(added) = scratch.doc_mut().feature_mut(id) {
             // A copied Tab and Slot keeps its original's plate face history (#26957).
             added.plate_face_history = feature.plate_face_history;
+            // A pasted cut chooses anew which piece keeps a body's name (#29302).
+            added.name_kept_by = solidcraft_doc::names_pieces_by_size(added).then(Vec::new);
             for name in &mut added.param_names {
                 if text_names.contains(name) {
                     *name = model_parameter_name(&mut taken)?;
@@ -348,7 +366,13 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if let FeatureKind::Sketch { plane, sketch } = &mut feature.kind {
             let source = |id| transforms.get(&id).copied().unwrap_or(solidcraft_doc::IDENTITY);
-            solidcraft_doc::project::reframe_link_sketch_placements(sketch, transform, source)?;
+            // A copy in the root reads its sources live, like any root sketch.
+            if component == 0 {
+                // Every source is copied with it, so no link names a placement of the other design.
+                solidcraft_doc::project::release_link_sketch_placements(sketch, transform, |_| true);
+            } else {
+                solidcraft_doc::project::reframe_link_sketch_placements(sketch, transform, source)?;
+            }
             solidcraft_doc::reframe_plane_placements(plane, transform, source)?;
         }
         feature.remap_clone(&ids, &names, &BTreeMap::new(), &mapped, None)?;
@@ -522,4 +546,41 @@ fn onto_plane(matrix: &solidcraft_doc::Mat, plane: solidcraft_sketch::OriginPlan
     };
     let shift = solidcraft_doc::apply_point(matrix, cad_values::Vec3::ZERO).dot(to.normal());
     Some((to, n.dot(to.normal()) < 0.0, shift))
+}
+
+#[cfg(test)]
+mod namespace_tests {
+    use super::*;
+
+    #[test]
+    fn namespace_copy_maps_the_dependency_closure_without_shadowing_a_root() {
+        let mut source = Document::new("source");
+        source.create_parameter_group("servo", None, true).unwrap();
+        source.set_param("servo.width", "5 mm", None, None).unwrap();
+        source.set_param("servo.span", "2 * servo.width", None, None).unwrap();
+        let kind = serde_json::from_value(serde_json::json!({
+            "type":"box","length":"servo.span","width":"10 mm","height":"10 mm","corner":[0,0,0]
+        }))
+        .unwrap();
+        source.add_feature(kind, Some("Box")).unwrap();
+        let mut target = Document::new("target");
+        target.create_parameter_group("servo_width", None, true).unwrap();
+        target.create_parameter_group("servo", None, true).unwrap();
+        target.create_parameter_group("d1", None, true).unwrap();
+        let mut reserved = copy_parameter_names(&target);
+        assert_eq!(free_parameter_name("servo", &mut reserved).unwrap(), "servo_2");
+        assert_eq!(model_parameter_name(&mut reserved).unwrap(), "d2");
+        let mut mapped = BTreeMap::new();
+        parameters(&mut target, &source, &source.features, &mut mapped).unwrap();
+        assert_eq!(mapped["servo.width"], "servo_width_2");
+        assert_eq!(target.param("servo_span").unwrap().expr, "2 * servo_width_2");
+        assert_eq!(target.param_values().0["servo_span"].v, 10.0);
+        let reopened = Document::from_json(&target.to_json()).unwrap();
+        assert!(reopened.load_warnings.is_empty(), "{:?}", reopened.load_warnings);
+        assert_eq!(reopened.user_parameter_groups, target.user_parameter_groups);
+        let key = format!("a.{}", "界".repeat(20));
+        let mut taken = BTreeSet::from([key.replace('.', "_")]);
+        let copy = free_parameter_name(&key, &mut taken).unwrap();
+        assert!(copy.len() <= 64 && copy.ends_with("_2"));
+    }
 }
