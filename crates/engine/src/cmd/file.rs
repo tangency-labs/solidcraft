@@ -260,7 +260,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&EXPORT_STEP_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::file::ExportResult>)
-        .params("path; bodies?: [names] (default: every body; a design with components then exports as a STEP assembly); visible_only?: bool (default false: true writes only the bodies the view shows, leaving hidden bodies out, and a design with components exports flat when a body is hidden, unless structure is products; refused with bodies, and when no body is visible); structure?: products (one product per placed body under one assembly, without face names, PMI or instance_suffix: false); face_names?: {body: {persistent_face_name: export_name}}; persistent_face_names?: bool (default false; true: every face not in face_names is named by its persistent name, the one model.faces lists); with named faces, a design with components and several bodies lists the placed bodies for flat export; stamp?: bool (default false: the header as before; true: the design's provenance stamp as extra FILE_DESCRIPTION strings, solidcraft:design-hash=<hex> and the like, for file.verify_export, and stamp in the reply); instance_suffix?: bool (default true: keep :1, :2 occurrence index suffixes in STEP assembly exports; false: omit the :n suffix to preserve clean base names) → {path, bytes, format, warnings?, skipped?}: STEP, whatever the path's extension"),
+        .params("path; bodies?: [names] (default: every body; a design with components then exports as a STEP assembly); visible_only?: bool (default false: true writes only the bodies the view shows, leaving hidden bodies out, and a design with components exports flat when a body is hidden, unless structure is products; refused with bodies, and when no body is visible); structure?: products (one product per placed body under one assembly, without face names, PMI or instance_suffix: false); face_names?: {body: {persistent_face_name: export_name}}; persistent_face_names?: bool (default false; true: every face not in face_names is named by its persistent name, the one model.faces lists); named_selections?: bool (default false; true: use saved face-only selections as names and write a flat STEP file, refusing missing faces or conflicting names); for other named-face exports, a design with components and several bodies lists the placed bodies for flat export; stamp?: bool (default false: the header as before; true: the design's provenance stamp as extra FILE_DESCRIPTION strings, solidcraft:design-hash=<hex> and the like, for file.verify_export, and stamp in the reply); instance_suffix?: bool (default true: keep :1, :2 occurrence index suffixes in STEP assembly exports; false: omit the :n suffix to preserve clean base names) → {path, bytes, format, warnings?, skipped?}: STEP, whatever the path's extension"),
     CommandSpec::new("file.stl_to_step", "Convert STL to STEP", crate::checked!("file.stl_to_step", stl_to_step))
         .any_part()
         .icon("export")
@@ -3520,6 +3520,18 @@ fn errored_cache_note(s: &Session) -> Option<String> {
     }
 }
 
+/// An agent's save into the system's temporary folder (#35583): the design is saved, but it is
+/// not safe there, and the agent should say so and save it in one of the user's folders.
+fn temp_folder_save_warning(temp: &std::path::Path) -> String {
+    format!(
+        "Saved in the system's temporary folder ({}), where it is not kept safe: the system may delete files there \
+         (on Windows, Storage Sense and Disk Cleanup do), and a later agent session cannot reach this server's own folder in it. \
+         Save the design in a folder of the user's to keep it: one this server was started with `--allow-path DIR`, \
+         or the folder of a design the user opened.",
+        temp.display()
+    )
+}
+
 /// A successful save can exceed the opening limit on disk or when its contents are unpacked.
 fn save_limit_warning(bytes: usize, over_expanded_limit: bool) -> Option<String> {
     let limit = solidcraft_io::limits::max_design_bytes();
@@ -3763,6 +3775,9 @@ fn write_bytes(
         }
     }
     notes.extend(s.doc.plugin_data.summary_warning());
+    if !host_save && let Some(temp) = solidcraft_io::vfs::agent_path_in_temp_dir(path) {
+        notes.insert(0, temp_folder_save_warning(&temp));
+    }
     if !notes.is_empty() {
         out.warnings.get_or_insert_with(Vec::new).extend(notes);
     }
@@ -5097,7 +5112,8 @@ fn refuse_cancelled_export() -> Result<()> {
 /// For a design with Certify Geometry on: proves the unchecked blend faces of the bodies an exact
 /// export writes (`bodies`, or every body) ([`solidcraft_kernel::Body::prove`], which answers at
 /// once for a body with none), with one warning for each body with faces the proof could not
-/// hold, written as they were built. Nothing is refused: the geometry is what was built either
+/// hold, written as they were built, and one for each body two of whose faces cross
+/// ([`solidcraft_kernel::crossing`]). Nothing is refused: the geometry is what was built either
 /// way. With the setting off (the default) nothing is proved and the bodies are written as
 /// built, as other CAD programs write theirs; a check on request (`diagnostics.validation` with
 /// `prove`) still proves them.
@@ -5118,6 +5134,13 @@ fn prove_for_export(s: &Session, bodies: &[String]) -> Result<Vec<String>> {
                 "{}: {unchecked} of its blend faces built with Certify Geometry off could not be proved within their bounds; they are written as built",
                 b.name
             ));
+        }
+        // (a check that could not run is a note too: the export refuses nothing but a cancel)
+        match solidcraft_kernel::crossing(&b.body) {
+            Ok(None) => {}
+            Ok(Some(c)) => notes.push(format!("{}: two of its faces cross ({c}); it is written as built", b.name)),
+            Err(_) if solidcraft_doc::progress::cancelled() => return Err(EngineError::Cancelled("export".into())),
+            Err(e) => notes.push(format!("{}: whether two of its faces cross could not be checked ({e}); it is written as built", b.name)),
         }
     }
     Ok(notes)
@@ -5643,7 +5666,7 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => false,
         Some(value) => value.as_bool().ok_or_else(|| bad(cmd, "`pmi` must be true or false"))?,
     };
-    let names: solidcraft_io::StepFaceNames = match p.get("face_names").filter(|value| !value.is_null()) {
+    let mut names: solidcraft_io::StepFaceNames = match p.get("face_names").filter(|value| !value.is_null()) {
         Some(value) => serde_json::from_value(value.clone()).map_err(|e| bad(cmd, format!("face_names: {e}")))?,
         None => solidcraft_io::StepFaceNames::new(),
     };
@@ -5652,20 +5675,28 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err(bad(cmd, "`persistent_face_names` must be true or false")),
     };
+    let selections = match p.get("named_selections") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(bad(cmd, "`named_selections` must be true or false")),
+    };
     let products = match p.get("structure") {
         None | Some(Value::Null) => false,
         Some(Value::String(v)) if v == "products" => true,
         Some(v) => return Err(bad(cmd, format!("`structure` must be products, not {v}"))),
     };
-    if products && (pmi || persistent || !names.is_empty()) {
-        return Err(bad(cmd, "`structure: products` cannot be combined with `pmi`, `face_names` or `persistent_face_names`"));
+    if products && (pmi || persistent || selections || !names.is_empty()) {
+        return Err(bad(cmd, "`structure: products` cannot be combined with `pmi`, `face_names`, `persistent_face_names` or `named_selections`"));
+    }
+    if selections {
+        super::named_selection::step_face_names(s, &bodies, &mut names)?;
     }
     let instance_suffix = step_instance_suffix(p, cmd, Format::Step)?;
     if products && !instance_suffix {
         return Err(bad(cmd, "`structure: products` cannot be combined with `instance_suffix: false`"));
     }
     if pmi {
-        if bodies.is_empty() && !s.doc.occurrences.is_empty() {
+        if !selections && bodies.is_empty() && !s.doc.occurrences.is_empty() {
             return Err(bad(cmd, "supply bodies to export PMI in a flat STEP file for an assembly"));
         }
         let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
@@ -5684,6 +5715,13 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
         let (bytes, warnings, mut report) =
             solidcraft_io::export_step_with_pmi(&state, &bodies, Some(&names), persistent, &name, &s.doc.metadata, &now, &s.doc.units)?;
         report.not_written.extend(gone);
+        // Notes are personal documentation (#1631), not PMI, so none is written; the reply says
+        // how many were left out, so an instruction kept as a note is never dropped unseen (#34415).
+        match s.doc.notes.len() {
+            0 => {}
+            1 => report.not_written.push("1 note: notes are not written to STEP".to_owned()),
+            n => report.not_written.push(format!("{n} notes: notes are not written to STEP")),
+        }
         let (bytes, stamped) = if stamp { stamp_step(s, cmd, bytes)? } else { (bytes, None) };
         let mut reply = write_export_reply(path, Format::Step, &bytes, warnings, proof_notes, stamped)?;
         reply["pmi"] = serde_json::to_value(crate::schema::file::PmiWritten {
@@ -5703,7 +5741,8 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
     // assembly, so with several bodies the caller says which placed bodies the flat file holds;
     // a design of one body, built or imported, is the same file either way.
     let state = s.doc.painted(&*s.world_state()?);
-    if !products && bodies.is_empty() && !s.doc.occurrences.is_empty() && state.bodies.len() > 1 {
+    // Opting into saved face names explicitly requests a flat file of all placed bodies.
+    if !products && !selections && bodies.is_empty() && !s.doc.occurrences.is_empty() && state.bodies.len() > 1 {
         const LISTED: usize = 8;
         let mut listed = state.bodies.iter().take(LISTED).map(|b| format!("`{}`", b.name)).collect::<Vec<_>>().join(", ");
         if state.bodies.len() > LISTED {
@@ -6475,7 +6514,20 @@ fn export_urdf(s: &Session, cmd: &str, path: &str, p: &Value) -> Result<Value> {
 /// The assembly as an MJCF and its meshes next to it (docs/mjcf.md): the design as the URDF export
 /// takes it ([`jointed_document`]), the meshes first and the `.xml` last.
 fn export_mjcf(s: &Session, cmd: &str, path: &str, p: &Value) -> Result<Value> {
-    let options = solidcraft_io::MjcfOptions { robot: robot_options(s, cmd, p)? };
+    let tendons = match p.get("tendons") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => None,
+        Some(Value::Bool(true)) => Some(Vec::new()),
+        Some(Value::Array(names)) => Some(
+            names
+                .iter()
+                .map(|n| n.as_str().filter(|n| !n.trim().is_empty()).map(str::to_string))
+                .collect::<Option<Vec<_>>>()
+                .filter(|n| !n.is_empty())
+                .ok_or_else(|| bad(cmd, "`tendons` must be true, false or a list of route names"))?,
+        ),
+        Some(_) => return Err(bad(cmd, "`tendons` must be true, false or a list of route names")),
+    };
+    let options = solidcraft_io::MjcfOptions { robot: robot_options(s, cmd, p)?, tendons };
     let stem = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
     let st = s.model.state();
     let (doc, held) = jointed_document(s);
@@ -7384,6 +7436,7 @@ Shape { geometry Box { size 2 2 2 } }",
             json!({"structure": true}),
             json!({"structure": "products", "pmi": true}),
             json!({"structure": "products", "persistent_face_names": true}),
+            json!({"structure": "products", "named_selections": true}),
             json!({"structure": "products", "face_names": {"Part": {"F2:top": "inlet"}}}),
             json!({"structure": "products", "instance_suffix": false}),
         ] {
@@ -7412,6 +7465,67 @@ Shape { geometry Box { size 2 2 2 } }",
             assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
         }
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn step_named_selections_resolve_saved_faces_and_refuse_conflicts_before_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("air.step");
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":14,"width":14,"height":8,"body_name":"Air"})).unwrap();
+        let face = json!({"type":"face","body":"Air","index":0});
+        let body = json!({"type":"body","name":"Air"});
+        s.execute("named_selection.save", &json!({"name":"outer","items":[face,{"type":"face","body":"Air","index":1}]})).unwrap();
+        s.execute("named_selection.save", &json!({"name":"mixed","items":[face,body]})).unwrap();
+        s.execute("select.set", &json!({"items":[body]})).unwrap();
+        let selection = s.selection.clone();
+        // A saved index can refer to a different face after an edit. The name still resolves.
+        s.doc_mut().named_selections[0].items[0]["index"] = json!(1);
+        let params = json!({"path":path,"named_selections":true});
+        s.execute("file.export_step", &params).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches("ADVANCED_FACE('outer',").count(), 2);
+        assert_eq!(text.matches("ADVANCED_FACE('',").count(), 4);
+        assert_eq!(s.selection, selection);
+
+        let reference = s.doc.named_selections[0].items[0]["name"].as_str().unwrap();
+        let manual = json!({"path":path,"named_selections":true,"face_names":{"Air":{(reference):"wall"}}});
+        let error = s.execute("file.export_step", &manual).unwrap_err().to_string();
+        assert!(error.contains("wall") && error.contains("outer"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+
+        s.execute("named_selection.save", &json!({"name":"inlet","items":[face]})).unwrap();
+        let error = s.execute("file.export_step", &params).unwrap_err().to_string();
+        assert!(error.contains("inlet") && error.contains("outer"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        s.doc_mut().named_selections[0].items[0]["gone"] = json!(true);
+        let error = s.execute("file.export_step", &params).unwrap_err().to_string();
+        assert!(error.contains("missing") && error.contains("outer"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+
+    #[test]
+    fn step_named_selections_export_placed_bodies_flat_and_respect_the_body_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("parts.step");
+        let mut s = Session::default();
+        for x in [0, 20] {
+            s.execute("solid.box", &json!({"length":10,"width":10,"height":10,"corner":[x,0,0],"operation":"new_component"})).unwrap();
+        }
+        let bodies: Vec<_> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+        assert_eq!(bodies.len(), 2);
+        let faces: Vec<_> = bodies.iter().map(|body| json!({"type":"face","body":body,"index":0})).collect();
+        s.execute("named_selection.save", &json!({"name":"ends","items":faces})).unwrap();
+        s.execute("file.export_step", &json!({"path":path,"structure":"products","named_selections":false})).unwrap();
+        let products = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(products.matches("NEXT_ASSEMBLY_USAGE_OCCURRENCE(").count(), 2);
+        assert!(!products.contains("ADVANCED_FACE('ends',"));
+        for (filter, count) in [(json!([]), 2), (json!([bodies[0]]), 1)] {
+            s.execute("file.export_step", &json!({"path":path,"named_selections":true,"bodies":filter})).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(text.matches("ADVANCED_FACE('ends',").count(), count);
+            assert_eq!(text.matches("ADVANCED_FACE('',").count(), 5 * count);
+        }
     }
 
     /// `persistent_face_names` names every face of a STEP export by its persistent name, the one
@@ -7566,6 +7680,30 @@ Shape { geometry Box { size 2 2 2 } }",
                 assert_eq!(proofs(&mut s, cmd, p), 1, "Certify Geometry on: {cmd} {p} proves the one body first");
             }
         });
+    }
+
+    /// A mesh body has no B-rep faces to cross: with one in the design, a check on request
+    /// (`diagnostics.validation` with `prove`) and a STEP export with Certify Geometry on both
+    /// still answer, finding no crossing for it, as they did before the crossing test.
+    #[test]
+    fn a_mesh_body_is_skipped_by_the_crossing_check_on_request_and_on_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let stl = dir.path().join("cube.stl");
+        let mut part = Session::default();
+        part.execute("solid.box", &json!({"length": 6, "width": 6, "height": 6, "corner": [20, 0, 0], "body_name": "Cube"})).unwrap();
+        part.execute("file.export", &json!({"path": stl})).unwrap();
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "B"})).unwrap();
+        s.execute("file.insert_mesh", &json!({"path": stl})).unwrap();
+        let meshes = s.model.state().bodies.iter().filter(|b| b.body.is_mesh()).count();
+        assert_eq!(meshes, 1, "the cube is a mesh body");
+        let checked = s.execute("diagnostics.validation", &json!({"prove": true})).unwrap();
+        assert_eq!(checked["crossings"], json!([]), "{checked}");
+        s.execute("document.certify_geometry", &json!({"on": true})).unwrap();
+        let out = dir.path().join("design.step");
+        let reply = s.execute("file.export", &json!({"path": out})).unwrap();
+        assert!(out.is_file(), "the export writes the file: {reply}");
+        assert!(!reply.to_string().contains("could not be checked"), "{reply}");
     }
 
     /// `solids: face` writes one named ASCII STL solid per B-rep face, named by the face's
@@ -8522,6 +8660,9 @@ Shape { geometry Box { size 2 2 2 } }",
                 assert_ne!(changed["content_sha256"], cold["content_sha256"]);
             }
         }
+        // The last miss may still be writing on its own thread (after SMLib's check of the parts);
+        // a write landing after the overwrite below would leave a good entry behind.
+        cache.wait_for_writes();
         // Corruption is disposable; every open can recompute without losing the source.
         for entry in std::fs::read_dir(&cache_dir).unwrap() {
             std::fs::write(entry.unwrap().path(), b"damaged").unwrap();
@@ -8536,6 +8677,7 @@ Shape { geometry Box { size 2 2 2 } }",
         );
         assert_eq!(std::fs::read_dir(&cache_dir).unwrap().count(), 0, "disabled reuse never stores an import");
         assert_eq!(open_step(&path, &json!({}), Some(&cache), solidcraft_kernel::Validation::default()).unwrap().1["import_reused"], false);
+        cache.wait_for_writes();
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -8560,6 +8702,7 @@ Shape { geometry Box { size 2 2 2 } }",
         assert_eq!(open(true), (one.clone(), json!(false)), "a folder, fresh import");
         assert_eq!(open(true), (one, json!(true)), "a folder, reused import");
         assert_eq!(open(false), (vec![], json!(true)), "no folder, reused import");
+        cache.wait_for_writes();
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -8588,6 +8731,7 @@ Shape { geometry Box { size 2 2 2 } }",
         assert_eq!(open(true), (1, true, json!(false)), "PMI, fresh import");
         assert_eq!(open(true), (1, true, json!(true)), "PMI, reused import");
         assert_eq!(open(false), (0, false, json!(true)), "no PMI, reused import");
+        cache.wait_for_writes();
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -9360,6 +9504,29 @@ Shape { geometry Box { size 2 2 2 } }",
         std::fs::write(&path, bytes).unwrap();
         retime();
         opened.execute("file.save", &json!({})).expect("the original bytes are back");
+    }
+
+    /// An agent's save into the system's temporary folder (the MCP server's scratch folder is
+    /// in it) succeeds and warns that the design is not kept safe there, naming where to save it
+    /// instead (#35583). The user's own save there, with no agent's scope, has no such warning.
+    #[test]
+    fn an_agents_save_into_the_temporary_folder_warns_that_it_is_not_kept() {
+        use solidcraft_io::vfs;
+        let dir = vfs::temp_dir().join(format!("solidcraft-mcp-save-warn-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Bracket.sc").to_string_lossy().to_string();
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let warned = |r: &Value| r["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).any(|w| w.contains("temporary folder"));
+        let agent = vfs::scoped(Some(vfs::PathScope::new([dir.clone()])), || s.execute("file.save", &json!({"path": path}))).unwrap();
+        assert!(warned(&agent), "{agent}");
+        let w = agent["warnings"][0].as_str().unwrap();
+        assert!(w.contains("--allow-path") && w.contains("Storage Sense"), "{w}");
+        assert!(std::path::Path::new(&path).is_file(), "the design is saved all the same");
+        s.execute("solid.sphere", &json!({"diameter": 6})).unwrap();
+        let user = s.execute("file.save", &json!({})).unwrap();
+        assert!(!warned(&user), "{user}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A Save into a folder that refuses the write says "can't write <file>" once, keeps the
@@ -10429,6 +10596,54 @@ Shape { geometry Box { size 2 2 2 } }",
         assert_eq!(names, ["Box1", "Fillet1", "Ghost Saved Model"], "Block matches; Ghost is brought back: {reply}");
         assert!(reply["warnings"].to_string().contains("Ghost"), "{reply}");
         assert_eq!(opened.model.state().bodies.len(), 2);
+    }
+
+    /// A pattern copy with no material of its own takes its seed's. Kept as saved on open (a
+    /// Remove feature and a base feature), it is no copy any more: it keeps the seed's material
+    /// as its own, so the part's mass does not change; Undo gives the rebuilt copy, still
+    /// inheriting.
+    #[test]
+    fn a_copy_kept_as_saved_keeps_the_material_it_inherited() {
+        let dir = tempfile::tempdir().unwrap();
+        let build = |spacing: f64| {
+            let mut s = Session::default();
+            s.execute("solid.box", &json!({"body_name": "Block", "length": 10, "width": 10, "height": 10, "center": [0, 0, 5], "operation": "new"}))
+                .unwrap();
+            s.execute("solid.pattern.rectangular", &json!({"bodies": ["Block"], "dir1": [1, 0, 0], "count1": 2, "spacing1": spacing})).unwrap();
+            s.execute("material.assign", &json!({"bodies": ["Block"], "material": "Steel"})).unwrap();
+            s
+        };
+        let measure = |s: &mut Session| -> (f64, Vec<(String, String)>) {
+            let m = s.execute("inspect.measure", &json!({})).unwrap();
+            let bodies = m["bodies"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|b| (b["name"].as_str().unwrap_or_default().to_string(), b["material"].as_str().unwrap_or_default().to_string()))
+                .collect();
+            (m["total"]["mass_g"].as_f64().unwrap(), bodies)
+        };
+        let mut s = build(25.0);
+        assert!(!s.doc.materials.contains_key("Block (2)"), "the copy inherits: {:?}", s.doc.materials);
+        assert_eq!(s.doc.body_material("Block (2)"), "Steel");
+        let (mass, _) = measure(&mut s);
+        // The other build placed the copy 30 mm away: the copy differs, the seed does not.
+        let other = build(30.0);
+        let path = with_stale_model(dir.path(), "copy.sc", &s.doc, &other.model.saved(&other.doc).unwrap());
+        let mut opened = Session::default();
+        let reply = opened.execute("doc.open", &json!({"path": path})).unwrap();
+        assert!(opened.doc.find_feature("Block (2) Saved Model").is_some(), "{reply}");
+        assert!(opened.doc.find_feature("Block Saved Model").is_none(), "{reply}");
+        assert_eq!(opened.doc.body_material("Block (2)"), "Steel", "{:?}", opened.doc.materials);
+        assert_eq!(opened.doc.body_material("Block"), "Steel");
+        let (kept_mass, bodies) = measure(&mut opened);
+        assert_eq!(bodies.len(), 2, "{bodies:?}");
+        assert!(bodies.iter().all(|(_, m)| m == "Steel"), "{bodies:?}");
+        assert!((kept_mass - mass).abs() < 1e-6 * mass, "{kept_mass} g kept, {mass} g as saved");
+        // Undo gives the rebuilt copy, which inherits again.
+        opened.execute("edit.undo", &json!({})).unwrap();
+        assert!(!opened.doc.materials.contains_key("Block (2)"));
+        assert_eq!(opened.doc.body_material("Block (2)"), "Steel");
     }
 
     /// Opening a design saved by another build with `read_only: true` keeps any differing saved
@@ -12649,5 +12864,30 @@ Shape { geometry Box { size 2 2 2 } }",
         opened.execute("edit.undo", &json!({})).unwrap();
         assert!((vol(&opened, "Body1") - 16000.0).abs() < 1e-3, "rebuilt Body1");
         assert!((vol(&opened, "Body2") - (8000.0 - round)).abs() < 1e-3, "rebuilt Body2");
+    }
+
+    /// `slot-tangent-to-bore-0.60.2.sc`, saved by the 0.60.2 release with its model: a block with
+    /// a straight bore, a bore at 30 degrees, and a slot `2*r` wide whose sides touch the slanted
+    /// bore where it leaves the block's side. 0.60.2 cut the edge between that side and the bore
+    /// 0.06 µm short of the face it touches and joined the rest on as a second edge (56 edges, 36
+    /// vertices); this version ends it on that face (55, 35). The same shape: the open keeps no
+    /// saved model, says nothing came out differently, and a parameter change rebuilds the block.
+    #[test]
+    fn a_slot_tangent_to_a_bore_saved_by_0_60_2_opens_as_rebuilt() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/slot-tangent-to-bore-0.60.2.sc");
+        let mut opened = Session::default();
+        let reply = opened.execute("doc.open", &json!({"path": path})).unwrap();
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(!reply.to_string().contains("came out differently") && !said.contains("came out differently"), "{reply} {said:?}");
+        let names: Vec<&str> = opened.doc.features.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["Block sketch", "Block", "Straight bore", "Angled bore", "Slot sketch", "Slot"], "{reply}");
+        assert!(opened.undo.is_empty(), "nothing to undo");
+        let block = volumes(&opened);
+        assert_eq!(block.len(), 1);
+        assert!((block[0].1 - 1499.382327).abs() < 1e-5, "{block:?}");
+
+        opened.execute("parameters.change", &json!({"name": "w", "expression": "14 mm"})).unwrap();
+        let wider = volumes(&opened);
+        assert!((wider[0].1 - 1730.541662).abs() < 1e-5, "the block follows w: {wider:?}");
     }
 }

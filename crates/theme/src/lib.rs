@@ -1258,6 +1258,10 @@ pub struct Tokens {
     // ---- viewport selection feedback ----
     /// Selected face (shaded fill).
     pub sel_face: Color32,
+    /// A face picked to be kept as drawn (Parting Draft's Keep undrafted, #12626): apart from
+    /// the selection blue and from a preview's new (blue) and removed (red) surface, which it
+    /// is shown with.
+    pub sel_face_kept: Color32,
     /// Selected edge core and its lighter rim.
     pub sel_edge: Color32,
     pub sel_edge_rim: Color32,
@@ -1278,6 +1282,8 @@ pub struct Tokens {
     /// Hovered profile: faint tint and a bright outline.
     pub hover_profile: Color32,
     pub hover_profile_edge: Color32,
+    /// A weld bead under the pointer, picked or being moved: a see-through yellow drawn over it.
+    pub weld_lit: Color32,
     /// Selected vertex dot.
     pub sel_vertex: Color32,
     // ---- origin ----
@@ -1697,6 +1703,7 @@ impl Tokens {
     pub fn with_viewport(self, view: Tokens) -> Tokens {
         Tokens {
             sel_face: view.sel_face,
+            sel_face_kept: view.sel_face_kept,
             sel_edge: view.sel_edge,
             sel_edge_rim: view.sel_edge_rim,
             hover_edge: view.hover_edge,
@@ -1708,6 +1715,7 @@ impl Tokens {
             sel_profile_edge: view.sel_profile_edge,
             hover_profile: view.hover_profile,
             hover_profile_edge: view.hover_profile_edge,
+            weld_lit: view.weld_lit,
             sel_vertex: view.sel_vertex,
             origin_plane: view.origin_plane,
             origin_plane_edge: view.origin_plane_edge,
