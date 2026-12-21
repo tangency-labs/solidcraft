@@ -18,8 +18,8 @@
 # Windows jobs (D3D12 shaders and app startup) run nightly, and in the merge queue only for a group
 # that changes what they exercise. The wasm check and browser smoke (up to 45 minutes) run nightly and in
 # the merge queue for a group that touches app dependencies, the web app, assets or the browser
-# tests, not on pull requests, so pull request CI stays fast. Dependency advisories run nightly
-# and on any pull request or merge group that changes Cargo.lock or a Cargo.toml. Only main saves the build caches; pull requests restore them.
+# tests, not on pull requests, so pull request CI stays fast. Dependency checks (advisories, bans, sources) run nightly
+# and on any pull request or merge group that changes Cargo.lock, a Cargo.toml or deny.toml. Only main saves the build caches; pull requests restore them.
 # sccache is on a Blacksmith sticky disk that only main commits. So is each build job's target/
 # (WARM_TARGET below): every push to main builds them, a push the queue already tested without
 # running the tests (`warm`), and every other run starts from main's latest build and recompiles
@@ -39,12 +39,17 @@
 # Select checks, the format and repository checks and a quick compile. Adding the label (after
 # review) runs everything above, and every later push to the PR does too, except a push that only
 # merges main into a change that already passed (scripts/ci/main_merge.py): it carries that
-# result and runs the repository checks. Merge groups, the nightly run and Run workflow are not
-# pull requests and always run the full suite, except a merge group or batch of documentation only
-# (*.md and docs/, nothing a crate reads), which runs the repository checks only.
+# result and runs the repository checks. Merge groups and batches test what their diff reaches, as
+# a pull request does (scripts/ci/affected.py: the changed packages and their dependents, or the
+# whole workspace for a change that can reach every package), and a group that reaches no code runs
+# the repository checks only. The nightly run and Run workflow always run the full suite.
 # On a pull request the heavy jobs also wait for the cheap gate, Format and repository checks and
 # Native Linux Clippy (see `checks`), and are skipped when either fails: the fix's push runs them.
 # Everything else runs them side by side, as the merge queue and batches must not wait.
+# Adding `checks:refresh` or `render-tests` (render-tests also runs the GPU path tests) starts a
+# fresh run of the head like approved-for-ci, never carrying an earlier pass (scripts/ci/main_merge.py):
+# the way to refresh stale CI, or to add the GPU path tests, without a push. Before, only
+# approved-for-ci did, so these labels started a run with every check skipped.
 # GitHub cannot filter `labeled` events by label name, so any other label starts a run whose jobs
 # are all skipped; it gets its own concurrency group (below) so it never cancels the real run. Its
 # `ci` job still runs and reports the commit's real result (see the `ci` job): the merge queue
@@ -79,8 +84,8 @@ name: CI
 
 on:
   # Draft pull requests run no CI (see `changes`, `checks` and `ci`): it starts when the PR is
-  # marked ready for review, and on every push after that. `labeled` is there for approved-for-ci
-  # only (other labels are skipped, see the top of this file).
+  # marked ready for review, and on every push after that. `labeled` is there for approved-for-ci,
+  # checks:refresh and render-tests only (other labels are skipped, see the top of this file).
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, labeled]
   # The merge queue: each queued group runs the full suite before it lands on main.
@@ -116,11 +121,11 @@ permissions:
 concurrency:
   # A new PR push replaces the old run. Only one run per group may wait, so a busy main would
   # cancel the waiting nightly (or a Run workflow) before it starts: they get groups of their own.
-  # A `labeled` event for any label but approved-for-ci does no work and must not cancel (or queue
-  # behind) the PR's real run, so it gets a group of its own; approved-for-ci replaces the
-  # unlabelled run with the full one.
+  # A `labeled` event for any label but approved-for-ci, checks:refresh or render-tests does no work
+  # and must not cancel (or queue behind) the PR's real run, so it gets a group of its own; those
+  # three replace the PR's run with a fresh one.
   # A re-run (attempt 2 or later, often of an older commit) gets a group of its own, so it never cancels the live run for the PR's current head.
-  group: ci-${{ github.event_name }}-${{ github.ref }}${{ github.run_attempt > 1 && format('-rerun-{0}', github.run_id) || '' }}${{ github.event.action == 'labeled' && github.event.label.name != 'approved-for-ci' && format('-ignored-{0}', github.run_id) || '' }}
+  group: ci-${{ github.event_name }}-${{ github.ref }}${{ github.run_attempt > 1 && format('-rerun-{0}', github.run_id) || '' }}${{ github.event.action == 'labeled' && !contains(fromJSON('["approved-for-ci", "checks:refresh", "render-tests"]'), github.event.label.name) && format('-ignored-{0}', github.run_id) || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -137,10 +142,11 @@ env:
 
 jobs:
   dependency-advisories:
-    # Nightly and by hand: advisories, bans and sources for everything. A pull request or merge
-    # group that changes Cargo.lock or a Cargo.toml (Select checks' `deps`) checks the advisories
-    # only, so a dependency with a known vulnerability is caught before it lands, not the next
-    # morning; other pull requests skip it. `ci` requires it whenever `deps` is true.
+    # Advisories, bans (including deny.toml's build-script allow-list) and sources, nightly, by
+    # hand, and on a pull request or merge group that changes Cargo.lock, a Cargo.toml or deny.toml
+    # (Select checks' `deps`), so a dependency with a known vulnerability or a new build script is
+    # caught before it lands, not the next morning; other pull requests skip it. `ci` requires it
+    # whenever `deps` is true. docs/dependencies.md has the policy.
     name: Dependency advisories
     needs: changes
     if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.deps == 'true') }}
@@ -152,19 +158,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.99.1
       - name: Install advisory scanner
         run: cargo install cargo-deny --version 0.20.2 --locked
+      # deny.toml denies unmaintained crates; they are reported, not fatal.
       - name: Check locked dependencies
-        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         run: cargo deny --locked check --warn unmaintained advisories bans sources
-      # deny.toml denies unmaintained crates; like the nightly, they are reported, not fatal.
-      - name: Check advisories for the changed dependencies
-        if: github.event_name != 'schedule' && github.event_name != 'workflow_dispatch'
-        run: cargo deny --locked check --warn unmaintained advisories
 
   changes:
     name: Select checks
     # Not on a draft: every other check needs this one, so they skip too. Not on a label other than
-    # approved-for-ci either (the same skip, for the same reason).
-    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && (github.event.action != 'labeled' || github.event.label.name == 'approved-for-ci')
+    # approved-for-ci, checks:refresh or render-tests either (the same skip, for the same reason).
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && (github.event.action != 'labeled' || contains(fromJSON('["approved-for-ci", "checks:refresh", "render-tests"]'), github.event.label.name))
     runs-on: ${{ vars.CI_RUNNER || 'blacksmith-2vcpu-ubuntu-2404' }}
     permissions:
       contents: read
@@ -243,6 +245,9 @@ jobs:
           RELEASE_AUTHOR: bherbruck
           REPO: ${{ github.repository }}
           APPROVED: ${{ contains(github.event.pull_request.labels.*.name, 'approved-for-ci') }}
+          # The label this run's `labeled` event added (checks:refresh or render-tests ask for a
+          # fresh run at the head, see `carried` below), else empty.
+          ADDED_LABEL: ${{ github.event.action == 'labeled' && github.event.label.name || '' }}
           REPO_ID: ${{ github.repository_id }}
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -303,8 +308,8 @@ jobs:
               esac
             done < "$1"
           }
-          # Whether the NUL-separated paths in $1 change the dependencies (Cargo.lock or any
-          # Cargo.toml: deps), and whether they reach what `cargo xtask wasm` compiles (wasm): the
+          # Whether the NUL-separated paths in $1 change the dependencies (Cargo.lock, any
+          # Cargo.toml or deny.toml: deps), and whether they reach what `cargo xtask wasm` compiles (wasm): the
           # crates below the apps, the web app, the vendored crates, the manifests and lockfile, the
           # toolchain and cargo config, and this workflow. #8227 put a native-only call in
           # crates/ui-egui and the merge queue passed it, because nothing built for wasm there.
@@ -312,7 +317,7 @@ jobs:
           deps_wasm_paths() {
             while IFS= read -r -d '' path; do
               case "$path" in
-                Cargo.lock|Cargo.toml|*/Cargo.toml) deps=true ;;
+                Cargo.lock|Cargo.toml|*/Cargo.toml|deny.toml) deps=true ;;
               esac
               case "$path" in
                 crates/*|apps/solidcraft-web/*|assets/*|xtask/*|vendor/*|solidcore/*|Cargo.lock|Cargo.toml|rust-toolchain*|.cargo/*|.github/workflows/ci.yml|docs/book/plugin-examples/*|docs/book/src/dev/plugins.md) wasm=true ;;
@@ -472,33 +477,29 @@ jobs:
               if [ "$gpu_paths" = false ] && group_has_render_label "$GROUP_BASE_SHA..$GROUP_HEAD_SHA"; then
                 gpu_paths=true
               fi
-              # A group of documentation only (every path a *.md file or under docs/, the plugin
-              # example crates aside, and nothing scripts/ci/affected.py maps to a package): the
-              # repository checks only, as such a pull request gets. The full suite proves nothing new
-              # for it, and main's push after it only warms the caches.
-              docs_only=false
+              # The native checks test what the group's diff reaches, as on a pull request
+              # (scripts/ci/affected.py): the packages it changes and every package that depends on
+              # them, or the whole workspace for anything that can reach every package (Cargo.toml,
+              # Cargo.lock, ci.yml, scripts/, .cargo/, the vendored kernel, a path no package owns).
+              # The diff is every pull request in the batch and in any unlanded batch below it, so a
+              # change in one crate and its users in another are tested together. A group that
+              # reaches no code (documentation, packaging, the other workflows, the bots' scripts)
+              # runs the repository checks only, plus the wasm job when it touches the plugin guide
+              # or its examples. Main's push after the batch only warms the caches, and the nightly
+              # runs the whole suite whatever the batches selected.
               if [ -s "$RUNNER_TEMP/ci-paths" ]; then
-                docs_only=true
-                while IFS= read -r -d '' path; do
-                  case "$path" in
-                    docs/book/plugin-examples/*) docs_only=false ;;
-                    *.md|docs/*) ;;
-                    *) docs_only=false ;;
-                  esac
-                done < "$RUNNER_TEMP/ci-paths"
-              fi
-              if [ "$docs_only" = true ]; then
                 select_packages "$RUNNER_TEMP/ci-paths"
-                if [ "$full" != true ] && [ -z "$packages" ]; then
-                  echo "Documentation only: repository checks only, no native jobs."
-                  native=false
-                  windows=false
-                  gpu_paths=false
-                  deps=false
-                  wasm=false
-                fi
+              fi
+              if [ "$full" != true ] && [ -z "$packages" ]; then
+                echo "No code changed: repository checks only, no native jobs."
+                native=false
+                windows=false
+                gpu_paths=false
+                deps=false
                 full=true
                 packages=
+              elif [ "$full" != true ]; then
+                echo "Native checks for the affected packages: $packages"
               fi
             else
               windows=true
@@ -558,7 +559,7 @@ jobs:
             git diff --no-renames --name-only -z "$BASE_SHA...$HEAD_SHA" > "$RUNNER_TEMP/ci-paths"
             # Computed as for a merge group, then turned off below (the fast lane).
             windows_paths "$RUNNER_TEMP/ci-paths" "$BASE_SHA...$HEAD_SHA"
-            # The advisories run on the pull request itself (it builds nothing of ours: about two minutes, most of it installing cargo-deny);
+            # The dependency checks run on the pull request itself (they build nothing of ours: about two minutes, most of it installing cargo-deny);
             # the wasm build and browser smoke wait for the merge queue (and the nightly), so pull
             # request CI stays fast.
             deps_wasm_paths "$RUNNER_TEMP/ci-paths"
@@ -574,7 +575,7 @@ jobs:
           # The reference tests replay recipes through solidcraft-cli: needed when it, or anything
           # it depends on, is selected.
           oracle=$native
-          if [ "$EVENT_NAME" = pull_request ] && [ "$full" != true ]; then
+          if { [ "$EVENT_NAME" = pull_request ] || [ "$EVENT_NAME" = merge_group ]; } && [ "$full" != true ]; then
             case " $packages " in *" solidcraft-cli "*) ;; *) oracle=false ;; esac
           fi
           # The pull request fast lane: Windows, the reference tests and the doc tests run on main
@@ -601,8 +602,14 @@ jobs:
           # result before it lands. Over 11 hours on 2026-11-26, 827 pull request runs covered 524
           # heads: one full run per head is the goal. Over three days, 872 of 1,241 such merges brought in nothing that
           # touched the pull request's files, and each restarted the whole run.
+          # Adding checks:refresh or render-tests asks for a fresh run of this head (on today's main,
+          # with the GPU path tests for render-tests), so it never carries an earlier pass.
           carried=
-          if [ "$EVENT_NAME" = pull_request ] && [ "$native" = true ]; then
+          case "$ADDED_LABEL" in
+            checks:refresh|render-tests) echo "$ADDED_LABEL added: a fresh run of this head, no carried result." ;;
+            *) carry_ok=true ;;
+          esac
+          if [ "$EVENT_NAME" = pull_request ] && [ "$native" = true ] && [ "${carry_ok:-}" = true ]; then
             carried=$(python3 -I scripts/ci/main_merge.py --base "$BASE_SHA" --head "$HEAD_SHA" --repo "$REPO" \
               --pr "$PR_NUMBER" --head-repo "$HEAD_REPO" --head-ref "$HEAD_REF" \
               --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" | sed -n 's/^carried=//p')
@@ -618,9 +625,11 @@ jobs:
           # on its release-<version> branch, with a tree that is exactly its merge base plus the version
           # bump and the format fold (scripts/ci/release_pr.py replays them; a title proves nothing). Its
           # merge batch runs alone and runs the full suite before it lands, so here only the repository
-          # checks run, and `Release version PR` marks the head for the merge tooling.
+          # checks run, and `Release version PR` marks the head for the merge tooling. A fold-only release
+          # PR (the version already on main, a late fold into it) is the same on a release-<version>-<what>
+          # branch; release_pr.py proves it folds something and nothing else.
           if [ "$EVENT_NAME" = pull_request ] && [ "$HEAD_REPO" = "$REPO" ] && [ "$PR_AUTHOR" = "$RELEASE_AUTHOR" ] \
-            && [[ "$HEAD_REF" =~ ^release-[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
+            && [[ "$HEAD_REF" =~ ^release-[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?(-[a-z0-9][a-z0-9.-]*)?$ ]]; then
             release_pr=$(python3 -I scripts/ci/release_pr.py --base "$BASE_SHA" --head "$HEAD_SHA" --branch "$HEAD_REF" | sed -n 's/^release=//p')
             if [ -n "$release_pr" ]; then
               echo "Release $release_pr version PR: repository checks only; its merge batch runs the full suite."
@@ -743,7 +752,7 @@ jobs:
     name: Format and repository checks
     needs: changes
     # Not for a release's version PR (Select checks' `release_pr`): nothing runs for it but the marker.
-    if: github.event_name == 'pull_request' && !github.event.pull_request.draft && (github.event.action != 'labeled' || github.event.label.name == 'approved-for-ci') && needs.changes.outputs.release_pr == ''
+    if: github.event_name == 'pull_request' && !github.event.pull_request.draft && (github.event.action != 'labeled' || contains(fromJSON('["approved-for-ci", "checks:refresh", "render-tests"]'), github.event.label.name)) && needs.changes.outputs.release_pr == ''
     runs-on: ${{ vars.CI_RUNNER || 'blacksmith-4vcpu-ubuntu-2404' }}
     timeout-minutes: ${{ vars.CI_RUNNER && 75 || 25 }}
     steps: &repo-checks-steps
@@ -1960,7 +1969,7 @@ jobs:
       actions: read
     steps:
       - name: Report the commit's real result (a run another label started)
-        if: github.event.action == 'labeled' && github.event.label.name != 'approved-for-ci'
+        if: github.event.action == 'labeled' && !contains(fromJSON('["approved-for-ci", "checks:refresh", "render-tests"]'), github.event.label.name)
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -2012,7 +2021,7 @@ jobs:
       # them. A push with the fix runs everything.
       - name: Report the pull request gate
         if: >-
-          github.event_name == 'pull_request' && (github.event.action != 'labeled' || github.event.label.name == 'approved-for-ci') &&
+          github.event_name == 'pull_request' && (github.event.action != 'labeled' || contains(fromJSON('["approved-for-ci", "checks:refresh", "render-tests"]'), github.event.label.name)) &&
           needs.changes.result == 'success' && needs.changes.outputs.release_pr == '' && (needs.checks.result != 'success' || !contains(fromJSON('["success", "skipped"]'), needs.clippy.result))
         env:
           CHECKS: ${{ needs.checks.result }}
@@ -2023,7 +2032,7 @@ jobs:
           echo "$msg" >> "$GITHUB_STEP_SUMMARY"
           exit 1
       - name: Verify required checks
-        if: github.event.action != 'labeled' || github.event.label.name == 'approved-for-ci'
+        if: github.event.action != 'labeled' || contains(fromJSON('["approved-for-ci", "checks:refresh", "render-tests"]'), github.event.label.name)
         env:
           CHANGES: ${{ needs.changes.result }}
           # The pull request gate's copies, or the queue and main ones (see `checks`).
@@ -2113,7 +2122,7 @@ jobs:
             test "$WINDOWS_BUILD" = success
             test "$WINDOWS_STARTUP" = success
           fi
-          # Cargo.lock or a Cargo.toml changed on a pull request or in a merge group.
+          # Cargo.lock, a Cargo.toml or deny.toml changed on a pull request or in a merge group.
           if [ "$DEPS_RUN" = true ]; then
             test "$ADVISORIES" = success
           fi
