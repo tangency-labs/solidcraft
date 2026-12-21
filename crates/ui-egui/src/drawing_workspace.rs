@@ -59,6 +59,9 @@ pub struct State {
     detail_edit: Option<detail::DetailEdit>,
     breaks: Option<breaks::Draft>,
     export: Option<export::ExportForm>,
+    /// The choices of the last export in this session: the panel opens with them. Kept when the
+    /// drawing workspace closes, unlike `export`.
+    export_last: Option<export::ExportForm>,
     dimension: Option<dimension::Draft>,
     edge_hover: Option<edge_pick::Hover>,
     dimension_edit: Option<panels::DimensionEdit>,
@@ -771,7 +774,8 @@ pub fn start_from(app: &mut SolveApp, id: &str, opener: Option<Rect>) -> bool {
         _ => app.drawing_workspace.options = Tool::for_command(id),
     }
     if sheet_dxf {
-        app.drawing_workspace.export.get_or_insert_default().format = export::DXF_FORMAT;
+        let form = export::opening_form(app);
+        app.drawing_workspace.export.get_or_insert(form).format = export::DXF_FORMAT;
     }
     true
 }
