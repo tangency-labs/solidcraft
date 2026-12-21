@@ -6057,6 +6057,8 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         doc.massless_bodies = s.doc.massless_bodies.clone();
     }
     s.pending_moves = trial.pending_moves;
+    // The trial's joint solve moves a shown view's placements with the parts (`joints.rs`).
+    s.exploded = trial.exploded;
     s.pending_move_records = trial.pending_move_records;
     s.pending_joint_bases = trial.pending_joint_bases;
     s.last_capture_state = trial.last_capture_state;
