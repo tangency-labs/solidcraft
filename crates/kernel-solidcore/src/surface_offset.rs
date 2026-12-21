@@ -851,9 +851,11 @@ mod tests {
         crate::surfaces::extrude_sheet(&plane, &[segs], 0.0, 10.0).unwrap()
     }
 
-    /// The joined construction itself never bridges two faces meeting smoothly at different
-    /// distances with a step wall (#34044): asked straight (SMLib, below the refusal above), it
-    /// says the faces are not joined, for that reason, so the caller moves them apart.
+    /// The joined construction itself never joins two faces meeting smoothly at different
+    /// distances (#34044): asked straight (SMLib, below the refusal above), it refuses them, so a
+    /// caller moves them apart. Here S1's reach finds the two offsets meet nowhere near their
+    /// edge (`FacesApart`, face 0); a pair S2 bridges with a step wall between two moved rails is
+    /// not joined either (`SheetNotJoined`, naming the edge).
     #[test]
     fn the_construction_does_not_join_faces_meeting_smoothly_at_different_distances() {
         use solidcore_ops::{Error as Ops, OffsetRefusal as Why};
@@ -862,6 +864,7 @@ mod tests {
         let (sm, _) = crate::native::smlib_record_ordered(sheet.record()).unwrap();
         match sm.offset_sheet_joined(&[2.0, 4.0]).err() {
             Some(Sm::Refused(refusal) | Sm::RefusedWithDiagnostic { refusal, .. }) => match refusal {
+                Ops::OffsetRefused { face, why: Why::FacesApart } => assert!(matches!(face, Some(0)), "{face:?}"),
                 Ops::OffsetRefused { why: Why::SheetNotJoined { defect, edge, .. }, .. } => {
                     assert!(defect.contains("meeting smoothly") && defect.contains("never meet"), "{defect}");
                     assert!(edge.is_some(), "the edge is named");

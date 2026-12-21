@@ -834,7 +834,7 @@ fn moved_face_reach(
 ) -> Result<f64> {
     // an unmoved neighbour at +0 exactly, as `extension_reach` holds it
     let other = |nb: FaceId| match displacements.get(&(nb, side)).copied() {
-        Some(nd) if nd == 0.0 => 0.0,
+        Some(0.0) => 0.0,
         Some(nd) => nd,
         None => d,
     };
