@@ -628,7 +628,7 @@ pub fn parse_kicad_board_with(bytes: &[u8], file: &str, options: KicadOptions) -
                 .and_then(|stack| children(stack).iter().find(|e| head(e) == Some("layer") && children(e).get(1).and_then(atom) == Some(name)))
                 .and_then(|e| scalar(e, "thickness"))
                 .filter(|v| *v > 0.0 && *v <= BOARD_THICKNESS_MAX_MM)
-                .unwrap_or(0.01)
+                .unwrap_or(MASK_DEPTH_DEFAULT)
         }),
         mask_min_width: field(&root, "setup").and_then(|e| scalar(e, "solder_mask_min_width")).is_some_and(|v| v != 0.0),
         copper_thicknesses: Vec::new(),
@@ -4531,6 +4531,14 @@ fn inner_pad_outlines(board: &KicadBoard, n: u32) -> Vec<Vec<[f64; 2]>> {
 /// in reality, but two coplanar faces in different colours (the masked trace and the bare pad it
 /// runs into) fight for the pixel; this keeps the bare pad on top.
 const PAD_PROUD: f64 = 0.005;
+/// How far (mm) the outer face of the solder mask sits beyond the outer copper, measured on our
+/// CC0 board exports from KiCad 10.0.8, whatever the mask thickness.
+const MASK_GAP: f64 = 0.015;
+/// The mask thickness (mm) used when the stackup does not give one.
+const MASK_DEPTH_DEFAULT: f64 = 0.01;
+/// A 1 nm nudge (mm) that keeps two coplanar faces of different colors apart, so they do not
+/// fight for the same pixel.
+const COPLANAR_NUDGE: f64 = 1e-6;
 
 /// Copper where the solder mask is opened (a pad) with a gold finish (see [`finish_color`]).
 const PAD_COLOR: [f32; 3] = [0.84, 0.69, 0.24];
@@ -4588,12 +4596,12 @@ fn solder_mask_meshes(board: &KicadBoard, thickness: f64, warnings: &mut Vec<Str
                 skipped_groups = skipped_groups.saturating_add(skipped);
                 // KiCad's measured face is 0.015 mm beyond the copper. A depth equal to
                 // that gap must not leave a differently coloured face on the copper face.
-                let depth = board.mask_thickness.get(side).copied().unwrap_or(0.01);
-                let separation = if (depth - 0.015).abs() < 1e-9 || (depth - (0.015 - PAD_PROUD)).abs() < 1e-9 { 1e-6 } else { 0.0 };
+                let depth = board.mask_thickness.get(side).copied().unwrap_or(MASK_DEPTH_DEFAULT);
+                let separation = if (depth - MASK_GAP).abs() < 1e-9 || (depth - (MASK_GAP - PAD_PROUD)).abs() < 1e-9 { COPLANAR_NUDGE } else { 0.0 };
                 let outer = if side == 0 {
-                    thickness + foil_thickness(board, CopperLayer::Front) + 0.015 + separation
+                    thickness + foil_thickness(board, CopperLayer::Front) + MASK_GAP + separation
                 } else {
-                    -foil_thickness(board, CopperLayer::Back) - 0.015 - separation
+                    -foil_thickness(board, CopperLayer::Back) - MASK_GAP - separation
                 };
                 let (z0, z1) = if side == 0 { (outer - depth, outer) } else { (outer, outer + depth) };
                 let mut plate = Plate::default();
@@ -4695,7 +4703,7 @@ fn solder_mask_regions(board: &KicadBoard, base: &[Region2], side: usize, layer:
 fn silkscreen_meshes(board: &KicadBoard, thickness: f64, mask: bool, warnings: &mut Vec<String>) -> Vec<(Plate, &'static str)> {
     let mut front = Plate::default();
     let mut back = Plate::default();
-    let surface = |layer| if mask { foil_thickness(board, layer) + 0.015 + 1e-6 } else { 0.0 };
+    let surface = |layer| if mask { foil_thickness(board, layer) + MASK_GAP + COPLANAR_NUDGE } else { 0.0 };
     let (front_surface, back_surface) = (surface(CopperLayer::Front), surface(CopperLayer::Back));
     let (top, top_end) = (thickness + front_surface + 0.001, thickness + front_surface + 0.001 + SILK_THICKNESS);
     let (bottom, bottom_end) = (-back_surface - 0.001 - SILK_THICKNESS, -back_surface - 0.001);
