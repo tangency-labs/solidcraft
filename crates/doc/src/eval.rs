@@ -4261,6 +4261,11 @@ pub struct FeatureResult {
     /// certified preview or OK run may still build the feature (#29568).
     #[serde(skip)]
     pub unretried: bool,
+    /// Its whole state was charged to the shared cache when it was built (a full walk's row, or a
+    /// resumed pass's checkpoint): a full walk that reuses it continues the charges from it, and
+    /// one that reuses any other row does not (#34422 review).
+    #[serde(skip)]
+    pub(crate) charged: bool,
 }
 
 impl FeatureResult {
@@ -12222,10 +12227,14 @@ impl Model {
                         component_keys.insert(f.id, k);
                     }
                     // A full walk charges each whole state against the one before it, so a reused
-                    // row's state, charged by the pass that built it, is the last one charged: the
+                    // row whose state was charged when it was built is the last one charged: the
                     // tail this pass saves starts the next resume's charges there, not at the empty
-                    // model, which charged the reused bodies again (#34422 review).
-                    let charged_here = resumed_at == 0 && !old.skipped && old.error.is_none();
+                    // model, which charged the reused bodies again. A row a resumed pass built
+                    // between its checkpoints was never charged, so the baseline stays before it
+                    // and the next checkpoint charges its bodies (#34422 review). Pinned by
+                    // `a_checkpoint_after_a_reused_walk_is_charged_only_for_what_was_added` and
+                    // `a_reused_walk_over_resumed_rows_still_charges_their_bodies`.
+                    let charged_here = resumed_at == 0 && old.charged && !old.skipped && old.error.is_none();
                     if moved.is_empty() {
                         if !old.skipped {
                             state = old.state.clone();
@@ -12277,6 +12286,7 @@ impl Model {
                         state: state.clone(),
                         unchecked: None,
                         unretried: false,
+                        charged: false,
                     });
                     continue;
                 }
@@ -12317,6 +12327,7 @@ impl Model {
                         state: state.clone(),
                         unchecked: None,
                         unretried: false,
+                        charged: false,
                     });
                     continue;
                 }
@@ -12448,6 +12459,7 @@ impl Model {
                         state: state.clone(),
                         unchecked: c.unchecked,
                         unretried: false,
+                        charged: false,
                     });
                     if ok && let (Some(s), Some(before_cache)) = (stepper.as_mut(), before_cache.as_ref()) {
                         s.advance(&mut resolved_joints, vals, f, before_cache, &state);
@@ -12575,6 +12587,7 @@ impl Model {
                             state: state.clone(),
                             unchecked: None,
                             unretried: false,
+                            charged: false,
                         });
                         if let (Some(s), Some(before_taken)) = (stepper.as_mut(), before_taken.as_ref()) {
                             s.advance(&mut resolved_joints, vals, f, before_taken, &state);
@@ -13058,6 +13071,7 @@ impl Model {
                 let lost_projections = lost_projections.filter(|_| error.is_some());
                 // A panic is no result to reuse: the kernel was replaced after it. Work its watcher
                 // stopped may have been cut short (a boolean that gave up): it is not kept either.
+                let mut charged_row = false;
                 if !self.no_cache && !watched.cancelled() && !internal && !(unretried && error.is_some()) && (!replayed || self.kept.0.is_some()) {
                     let whole = CachedEval {
                         error: error.clone(),
@@ -13091,6 +13105,7 @@ impl Model {
                     let kept_bytes = if self.kept.0.is_some() { state.added_bytes(&before) } else { 0 };
                     if cache_whole {
                         charged_base = state.clone();
+                        charged_row = true;
                     }
                     let entry = CacheEntry { key: key.whole, feature: f.id, bytes, kept_bytes, cache_whole, whole, change };
                     // Held while a check before it, or its own, runs.
@@ -13129,6 +13144,7 @@ impl Model {
                     state: state.clone(),
                     unchecked,
                     unretried,
+                    charged: charged_row,
                 });
             }
             // Every check still running ends before the results stand, unless they are left to end

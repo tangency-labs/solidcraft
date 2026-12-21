@@ -20327,6 +20327,44 @@ fn a_checkpoint_after_a_reused_walk_is_charged_only_for_what_was_added() {
     assert!(charged > 0 && charged <= 4 * per_box, "the checkpoint is charged {charged} bytes, {} boxes", charged / per_box);
 }
 
+/// #34422 review: a full walk advances the charged baseline only over rows whose whole state was
+/// charged when they were built. 6 boxes evaluated, boxes 7 to 30 added one by one (resumed
+/// passes, which charge a whole state only at their checkpoints, none of them before the 32nd
+/// feature), a component's colour changed (the design walked again, all 30 rows reused), then
+/// two boxes added: the checkpoint at the 32nd feature is charged for the 26 boxes no cache entry
+/// charged yet. On the old pass every reused row moved the baseline, so it charged only 2.
+#[test]
+fn a_reused_walk_over_resumed_rows_still_charges_their_bodies() {
+    let mut doc = boxes("resumed rows charged", 6, 5.0);
+    let comp = doc.add_component(Some("Part"), 0).unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let states = |m: &Model| m.cache.lock().unwrap().states.bytes;
+    let per_box = states(&model) / 6;
+    assert!(per_box > 0);
+    let add = |doc: &mut Document, k: usize| {
+        let x = 20.0 * k as f64;
+        let b = serde_json::json!({"type": "box", "corner": [x, 0.0, 0.0], "length": "10", "width": "10", "height": "5", "operation": "new_body"});
+        doc.add_feature(serde_json::from_value(b).unwrap(), None).unwrap();
+    };
+    for k in 6..30 {
+        add(&mut doc, k);
+        model.evaluate(&doc);
+        assert_eq!(model.last_walked, 1, "box {k}: only the new feature is walked");
+    }
+    doc.components.iter_mut().find(|c| c.id == comp).unwrap().identification_color = Some([10, 20, 30]);
+    model.evaluate(&doc);
+    let mut charged = 0;
+    for k in 30..32 {
+        add(&mut doc, k);
+        let before = states(&model);
+        model.evaluate(&doc);
+        assert_eq!(model.last_walked, 1, "box {k}: only the new feature is walked");
+        charged = states(&model).saturating_sub(before);
+    }
+    assert!(charged >= 20 * per_box, "the checkpoint is charged {charged} bytes, {} boxes", charged / per_box);
+}
+
 /// #27041: what can change an earlier result is never skipped by resuming after it. A Through
 /// All cut whose distance names `later` before it exists keeps the positive side; once `later`
 /// is defined as -5 mm the cut takes the negative side, as a fresh evaluation does, so the
