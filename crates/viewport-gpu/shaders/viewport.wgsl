@@ -810,15 +810,22 @@ fn strip_puddles(look: StripLook, p: vec2<f32>, px: f32) -> vec2<f32> {
 fn strip_relief(look: StripLook, p: vec2<f32>, px: f32) -> vec2<f32> {
     let kind = u32(look.a.x + 0.5);
     let runs = look.b.w;
-    if ((kind != 1u && kind != 3u) || runs < 1.5) { return strip_run(look, p, px); }
+    // Use one call to strip_run for both single and multiple passes.
+    let multiple = (kind == 1u || kind == 3u) && runs >= 1.5;
     var one = look;
-    one.half_width = look.half_width / runs;
+    var local = p;
+    if (multiple) {
+        one.half_width = look.half_width / runs;
+        let width = 2.0 * one.half_width;
+        let run = clamp(floor((p.y + look.half_width) / width), 0.0, runs - 1.0);
+        // Each pass starts somewhere else along the weld so the ripples don't line up.
+        local.x += width * strip_hash(vec2<f32>(run, 3.7));
+        local.y = p.y + look.half_width - (run + 0.5) * width;
+    }
+    var made = strip_run(one, local, px);
+    if (!multiple) { return made; }
     let width = 2.0 * one.half_width;
-    let run = clamp(floor((p.y + look.half_width) / width), 0.0, runs - 1.0);
-    let y = p.y + look.half_width - (run + 0.5) * width;
-    // (each starts somewhere else along the weld, or their ripples would line up)
-    var made = strip_run(one, vec2<f32>(p.x + width * strip_hash(vec2<f32>(run, 3.7)), y), px);
-    let side = clamp(abs(y) / one.half_width, 0.0, 1.0);
+    let side = clamp(abs(local.y) / one.half_width, 0.0, 1.0);
     let shown = strip_fade(width, px);
     made.x += 0.22 * one.half_width * (1.0 - side * side) * shown;
     made.y = max(made.y, smoothstep(0.9, 0.99, side) * shown);
@@ -880,8 +887,18 @@ fn textured(i: TOut, front: bool) -> TOut {
     let p = vec2<f32>(i.strip.x, i.strip.y * look.half_width);
     let px = max(max(abs(sx.x), abs(sy.x)), max(abs(sx.y), abs(sy.y)) * look.half_width);
     let e = max(0.35 * px, 0.004 * look.half_width);
-    let here = strip_relief(look, p, px);
-    let slope = vec2<f32>(strip_relief(look, p + vec2<f32>(e, 0.0), px).x, strip_relief(look, p + vec2<f32>(0.0, e), px).x) - here.x;
+    // Sample the same relief at the centre, one step along and one step across.
+    // Keep one call site for the shader compiler to inline.
+    var here = vec2<f32>(0.0);
+    var next = vec2<f32>(0.0);
+    for (var k = 0; k < 3; k++) {
+        let step_p = vec2<f32>(select(0.0, e, k == 1), select(0.0, e, k == 2));
+        let relief = strip_relief(look, p + step_p, px);
+        if (k == 0) { here = relief; }
+        else if (k == 1) { next.x = relief.x; }
+        else { next.y = relief.x; }
+    }
+    let slope = next - here.x;
     var tilt = STRIP_BUMP * (along * slope.x + across * slope.y) / e;
     tilt = tilt / max(length(tilt), 1.0);
     o.n = normalize(n - tilt);
