@@ -1263,6 +1263,36 @@ fn classify_points_honours_tolerance_trim_and_face_selection() {
     assert!(s.execute(id, &json!({"body":"Block", "points":[[2,2,10]], "face":[5,5,10]})).is_err());
 }
 
+/// Both sides of the boundary use the sum of the point and face tolerances (#32803).
+/// Here each is 1e-5 mm. Keep a little clear of the cutoff on curved faces where
+/// adding a tiny displacement to a large radius can round either way.
+#[cfg(feature = "solidcore")]
+#[test]
+fn classify_points_counts_both_tolerances_at_a_plane_bore_and_ball() {
+    for scale in [1.0, 1000.0] {
+        let mut s = Session { param_check: ParamCheck::Strict, ..Session::default() };
+        run(&mut s, "solid.box", json!({"length":60.*scale, "width":40.*scale, "height":25.*scale, "body_name":"Block"}));
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"radius":8.*scale, "height":25.*scale, "base":[30.*scale,20.*scale,0], "operation":"cut", "targets":["Block"]}),
+        );
+        run(&mut s, "solid.sphere", json!({"radius":20.*scale, "center":[0,0,0], "operation":"new", "body_name":"Ball"}));
+
+        // Positive distances point out of the material, towards the axis for the bore.
+        let mut check = |body: &str, points: [[f64; 3]; 4]| {
+            let r = run(&mut s, "inspect.classify_points", json!({"body":body, "points":points}));
+            for (i, expected) in ["inside", "on", "on", "outside"].into_iter().enumerate() {
+                assert_eq!(r["results"][i]["class"], expected, "{body} at {:?}: {r}", points[i]);
+            }
+        };
+        check("Block", [-2.1e-5, -2e-5, 2e-5, 2.1e-5].map(|d| [-d, 20. * scale, 12.5 * scale]));
+        let offsets = [-2.1e-5, -1.9e-5, 1.9e-5, 2.1e-5];
+        check("Block", offsets.map(|d| [38. * scale - d, 20. * scale, 12.5 * scale]));
+        check("Ball", offsets.map(|d| [12. * scale + 0.6 * d, 16. * scale + 0.8 * d, 0.]));
+    }
+}
+
 #[cfg(feature = "solidcore")]
 /// A hollow rectangular tube (60x25x238 mm, 2.5 mm walls) with a batch containing points
 /// squarely on outer/inner planar faces, edges, vertices and within the `(tol, 2*tol)`

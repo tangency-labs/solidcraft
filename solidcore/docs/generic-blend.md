@@ -707,7 +707,18 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   own faces, and no vertex or face has all its edges blended, the swallow is decided from those
   lines before anything is built, and each edge's prism, carried along its line, is cut from the
   part as it was (`blend::run_out::plan_past_swallowed_edges`). Tests: `blend_room.rs`
-  `a_short_edge_between_two_mitred_blends_is_swallowed_by_their_bands`.
+  `a_short_edge_between_two_mitred_blends_is_swallowed_by_their_bands`, `blend_crossing.rs`
+  `rounds_converging_onto_a_rounded_cap_build_past_the_cap_s_swallow`.
+  Two parallel edges of a flat strip blended so wide that their bands into the strip together
+  reach past its width swallow it, where the faces beyond the strip make a convex corner past it
+  (`swallowed_strips`; between parallel faces, a box end's sides, the full round and the refusal past
+  it stay the executives'). Two rounds of one radius and nothing
+  else roll off the strip onto the faces beyond it: one round of the corner those faces' planes
+  make, as if the strip were not there, where its contact lines lie on them past the strip and
+  its ball stays clear of the strip (`onto_faces_beyond`). Otherwise (chamfers, rounds in a
+  chain) the blends meet each other in a crease along it, what their prisms take off together,
+  neither band ending on the strip. Test: `blend_room.rs`
+  `both_edges_of_a_strip_blended_wider_than_it_swallow_it`.
   Where the rounded edges meet G1 at a vertex of three edges and the side edge leaves the
   vertex along one of them (a chamfer's top edge running tangent into a cone's rim, the cone
   cutting into the chamfer), the face between that edge and the side edge closes to a point
@@ -1216,7 +1227,7 @@ certificate), `fillet_solver` (the trace and the §3.3 checks), `fillet_overflow
 |---|---|
 | [#2400](https://github.com/tangency-labs/solidcore/issues/2400) | delete the old corner hierarchy |
 | [#2361](https://github.com/tangency-labs/solidcore/issues/2361) | several concave rounds at one vertex; mixed corners with every edge blended |
-| [#2343](https://github.com/tangency-labs/solidcore/issues/2343) | the Setback beside curved faces. The curved Setback is carried in steps (`blend_setback/curved.rs` is the fill; the ledge corner's Roll-over is a separate build); step 3 (the cylinder's free coefficient) and step 5 (four or more rounds, and the cone grown or placed) are queued |
+| Curved Setback | the Setback beside curved faces (`blend_setback/curved.rs`). A certified unshifted fill keeps its original setbacks. For unequal rounds on a cylinder that need a lift, the free axial coefficient follows the chord between its neighbouring control points. If that curve reaches the trim, the construction looks for a proved fit in the coefficient range bounded by the face. The ledge corner is a Roll-over. |
 | [#2344](https://github.com/tangency-labs/solidcore/issues/2344) | the least certifying setback scale; streamed QP rows |
 | [#2346](https://github.com/tangency-labs/solidcore/issues/2346) | a G2 setback fill beside circular rounds |
 | [#2347](https://github.com/tangency-labs/solidcore/issues/2347) | the G2 setback fill held convex |
