@@ -225,7 +225,7 @@ fn ops_contour(c: Contour) -> solidcore_ops::prism::Contour {
 
 /// Fill options as solidcore takes them.
 fn ops_options(o: &FillOptions) -> solidcore_ops::prism::FillOptions {
-    solidcore_ops::prism::FillOptions { face: ops_contour(o.face), second_face: o.second_face.map(ops_contour), depth: o.depth }
+    solidcore_ops::prism::FillOptions { face: ops_contour(o.face), second_face: o.second_face.map(ops_contour), depth: o.depth, run_out: o.run_out }
 }
 
 /// solidcore's fill side as kernel-api's.

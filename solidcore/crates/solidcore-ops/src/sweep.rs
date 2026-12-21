@@ -2325,6 +2325,26 @@ pub fn join_profile_pieces(pieces: &[Curve]) -> Result<Curve> {
     })
 }
 
+/// Rational Bézier pieces of any degrees (each its homogeneous control points), end to end, as
+/// the one B-spline they are, exactly (the kernel's
+/// `sweep::loft_sections::runs::joined_any_degree`): each raised to the highest degree, then
+/// joined as [`join_profile_pieces`] joins pieces of one degree. A loft section's matched piece
+/// that runs across several drawn spans so becomes one curve.
+///
+/// # Errors
+/// [`Error::Argument`] for no pieces, a piece of no degree or too high a degree, a weight that
+/// is not positive and finite, a joint whose weights do not meet at a positive finite ratio, or
+/// a piece left with no knot span of its own (a short piece after a very long one).
+pub fn join_loft_piece_parts(pieces: &[Vec<[f64; 4]>]) -> Result<Curve> {
+    let c = solidcore::sweep::loft_sections::runs::joined_any_degree(pieces)
+        .map_err(argument_or_status)?;
+    Ok(Curve::Nurbs {
+        degree: c.degree,
+        points: c.points,
+        knots: c.knots,
+    })
+}
+
 /// Every column of loft section curves (`columns[k][s]`, curve `k` of section `s`) on one degree
 /// and one knot vector over `[0, 1]`, each curve the same curve; knots of different sections
 /// that nearly agree are shared (the kernel's `sweep::loft_sections::runs::unify_curves`).
@@ -4056,6 +4076,67 @@ pub fn face_section(
     plane_normal: [f64; 3],
     tolerance: f64,
 ) -> Result<Vec<(Curve, [f64; 2])>> {
+    // Validate the selected face even when the plane misses the whole body.
+    order::face(order, face)?;
+    let out: Vec<_> =
+        selected_sections(body, order, &[face], plane_point, plane_normal, tolerance)?
+            .into_iter()
+            .filter(|(index, _, _)| *index == face)
+            .map(|(_, curve, interval)| (curve, interval))
+            .collect();
+    if out.is_empty() {
+        Err(Error::Empty)
+    } else {
+        Ok(out)
+    }
+}
+
+/// Exact plane sections grouped by record face index. Shared boundary curves occur for
+/// each incident face, so selecting either face retains its boundary.
+///
+/// # Errors
+/// The same argument, conversion and section errors as [`face_section`].
+pub fn body_sections(
+    body: &Body,
+    order: &Order,
+    plane_point: [f64; 3],
+    plane_normal: [f64; 3],
+    tolerance: f64,
+) -> Result<Vec<(usize, Curve, [f64; 2])>> {
+    sections(body, order, None, plane_point, plane_normal, tolerance)
+}
+
+/// Exact sections of only the selected record faces. Other faces are never intersected
+/// or converted; shared boundaries remain present for each selected incident face.
+///
+/// # Errors
+/// The same errors as [`body_sections`], including invalid selected face indices.
+pub fn selected_sections(
+    body: &Body,
+    order: &Order,
+    faces: &[usize],
+    plane_point: [f64; 3],
+    plane_normal: [f64; 3],
+    tolerance: f64,
+) -> Result<Vec<(usize, Curve, [f64; 2])>> {
+    sections(
+        body,
+        order,
+        Some(faces),
+        plane_point,
+        plane_normal,
+        tolerance,
+    )
+}
+
+fn sections(
+    body: &Body,
+    order: &Order,
+    selected: Option<&[usize]>,
+    plane_point: [f64; 3],
+    plane_normal: [f64; 3],
+    tolerance: f64,
+) -> Result<Vec<(usize, Curve, [f64; 2])>> {
     if !plane_point
         .iter()
         .chain(&plane_normal)
@@ -4064,17 +4145,31 @@ pub fn face_section(
     {
         return Err(Error::Argument);
     }
-    with_body("face_section", body, |k, b| {
-        let face = parsed!(face_of(b, order, face));
+    with_body("body_sections", body, |k, b| {
+        for index in 0..order.faces.len() {
+            parsed!(face_of(b, order, index));
+        }
+        let subset_faces = match selected {
+            Some(indices) => {
+                let mut faces = Vec::new();
+                for &index in indices {
+                    faces.push(parsed!(face_of(b, order, index)));
+                }
+                Some(faces)
+            }
+            None => None,
+        };
         // UV curves are asked for, so the classify is forced: an analytic face's intersector
         // makes none, and without it the trim drops the whole section (solidcore#1769).
         let opts = PlanarSectionOptions {
+            subset_faces,
             approx_tol_3d: Some(tolerance),
             outputs: SectionOutputs {
                 curves_3d: true,
                 uv_curves: true,
                 faces: true,
             },
+            shared_for_each_face: true,
             force_uv_classify: true,
             ..PlanarSectionOptions::default()
         };
@@ -4092,9 +4187,9 @@ pub fn face_section(
         }
         let mut out = Vec::new();
         for (c, &f) in curves.iter().zip(&faces) {
-            if f == face {
+            if let Some(index) = order.faces.iter().position(|id| *id == f) {
                 match put_curve(c)? {
-                    Ok(x) => out.push(x),
+                    Ok((curve, interval)) => out.push((index, curve, interval)),
                     Err(e) => return Ok(Err(e)),
                 }
             }
@@ -4596,6 +4691,28 @@ mod tests {
         let body = loft(&[lower, upper], 1, true).expect("loft");
         assert_eq!(body.counts().expect("counts"), [6, 12, 8]);
         assert!((body.volume(1.0e-3).expect("volume") - 96.0).abs() < 1.0e-6);
+    }
+
+    /// A spline beside the axis (its plane misses it), revolved a whole turn, is a valid band
+    /// whatever its knots start at: with parameter 0 inside them, the revolution's frame faces
+    /// the point there and not the profile's start, from which its angles are measured.
+    #[test]
+    fn a_profile_beside_the_axis_revolves_whatever_its_knots() {
+        for start in [0.0, -1.0] {
+            let profile = [Curve::Nurbs {
+                degree: 3,
+                points: vec![
+                    [2.0, -3.0, -3.0, 1.0],
+                    [2.0, -1.0, -1.0, 1.0],
+                    [2.5, 1.0, 1.0, 1.0],
+                    [2.0, 3.0, 3.0, 1.0],
+                ],
+                knots: vec![start, start, start, start, 1.0, 1.0, 1.0, 1.0],
+            }];
+            let band = revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, false).unwrap();
+            let report = band.check(crate::CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "knots from {start}: {report}");
+        }
     }
 
     /// A whole circle touching the revolve axis must not depend on the position of its seam.

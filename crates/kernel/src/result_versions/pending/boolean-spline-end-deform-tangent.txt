@@ -1,1 +1,0 @@
-boolean: deforming a spline's end to a tangent reads the tangent a rational end has from its points, not from the difference of its weighted points, and keeps the end's side when the tangent asked is the one it has (#33565)
