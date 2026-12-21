@@ -2634,6 +2634,7 @@ fn an_older_designs_fold_gets_its_side_once_as_it_opens_and_keeps_it() {
 #[test]
 fn an_older_designs_fold_keeps_the_side_the_build_that_saved_it_kept() {
     use solidcraft_doc::FoldSide::{Left, Right};
+    const BEFORE_FOLD_SIDE_AS_BEFORE: u32 = 96;
     let as_before = |d: &solidcraft_doc::Document| {
         d.features.iter().any(|f| matches!(f.kind, solidcraft_doc::FeatureKind::SheetFold { side_as_before: true, .. }))
     };
@@ -2648,7 +2649,8 @@ fn an_older_designs_fold_keeps_the_side_the_build_that_saved_it_kept() {
     // The file such a build saved: no side on the fold, and a format before this change's.
     let mut file: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
     strip_stays(&mut file);
-    file["format_pending"].as_array_mut().unwrap().retain(|n| n != "fold-side-as-before");
+    file["format"] = json!(solidcraft_doc::format::format_string(BEFORE_FOLD_SIDE_AS_BEFORE));
+    file.as_object_mut().unwrap().remove("format_pending");
     let older = solidcraft_doc::Document::from_json(&file.to_string()).unwrap();
     assert!(as_before(&older));
     let mut s = Session::new(older);
