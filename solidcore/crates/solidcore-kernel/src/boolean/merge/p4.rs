@@ -3729,10 +3729,11 @@ fn empty_result_refuted_by_vertex(
     other: &mut Brep,
     operation: BooleanOperation,
 ) -> Result<bool> {
-    if vertex_on_side(kernels.primary, primary, kernels.other(), other, false)? {
+    let want_solid = operation == BooleanOperation::Intersection;
+    if vertex_on_side(kernels.primary, primary, kernels.other(), other, want_solid)? {
         return Ok(true);
     }
-    if operation == BooleanOperation::Intersection {
+    if want_solid {
         return vertex_on_side(kernels.other(), other, kernels.primary, primary, true);
     }
     Ok(false)
