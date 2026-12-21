@@ -390,6 +390,7 @@ impl Document {
             tree.flexible.retain(|occurrence, _| !occurrences.contains(occurrence));
             tree.nested.retain(|occurrence| !occurrences.contains(occurrence));
         }
+        self.remove_configuration_occurrences(occurrences);
         self.occurrences.retain(|o| !occurrences.contains(&o.id));
         if !joints.is_empty() {
             let removed: Vec<u64> = joints.iter().copied().collect();
