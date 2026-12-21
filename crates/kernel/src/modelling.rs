@@ -23,7 +23,7 @@ use solidcraft_kernel_api::{
     RailFit, RevolveSides, Taper, TrimKeep,
 };
 
-use crate::{Body, PathSeg, PointPath, Result, SplitTool, SweepControl, Which, which};
+use crate::{Body, PathSeg, PointPath, Result, SplitTool, SweepOptions, Which, which};
 use solidcraft_kernel_solidcore::adopt;
 use solidcraft_kernel_solidcore::backend::Solidcore;
 
@@ -649,6 +649,21 @@ pub fn draft(b: &Body, faces: &[Vec3], neutral: &Plane, pull: Vec3, angle: f64) 
     }
 }
 
+/// [`draft`] of the faces given by their numbers in `b`'s face order, as a feature that sorts
+/// the faces itself has them (Parting Draft): solidcore hands them to SMLib by index, as
+/// [`draft`] hands the faces it picks, so the faces drafted are exactly these. A body another
+/// kernel holds is drafted by solidcore too: the route's other kernels take faces by point.
+///
+/// # Errors
+/// A face number past the body's faces; the kernel's refusal (a face it cannot tilt).
+pub fn draft_faces(b: &Body, faces: &[usize], neutral: &Plane, pull: Vec3, angle: f64) -> Result<Body> {
+    match which(OpKind::Draft) {
+        Which::Solidcore => {
+            crate::held_kernel::reran(OpKind::Draft.name(), || solidcraft_kernel_solidcore::draft_faces(b, faces, neutral, pull, angle))
+        }
+    }
+}
+
 /// `op` on `body` made by the registered kernel the route asks first for it, when that kernel
 /// holds the body, and adopted by `adopt` (`M`: what the kernel gives back). `None` when no kernel
 /// is asked, it does not hold the body (counted), or it does not take the operation: solidcore
@@ -873,7 +888,7 @@ fn held_mutual_trim(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, exte
 /// # Errors
 /// The kernel's refusal (a path it cannot sweep along, a profile that meets itself).
 pub fn sweep(plane: &Plane, region: &Region2, path: &[PathSeg]) -> Result<Body> {
-    sweep_with(plane, region, path, &SweepControl::default())
+    sweep_with(plane, region, path, &SweepOptions::default())
 }
 
 /// [`sweep`] with sweep options. The default options are exactly [`sweep`]; a twist, an end
@@ -881,7 +896,7 @@ pub fn sweep(plane: &Plane, region: &Region2, path: &[PathSeg]) -> Result<Body> 
 ///
 /// # Errors
 /// As [`sweep`].
-pub fn sweep_with(plane: &Plane, region: &Region2, path: &[PathSeg], ctl: &SweepControl) -> Result<Body> {
+pub fn sweep_with(plane: &Plane, region: &Region2, path: &[PathSeg], ctl: &SweepOptions) -> Result<Body> {
     swept(plane, region, path, ctl, ExtrudeSides::AsDrawn)
 }
 
@@ -897,7 +912,7 @@ pub fn sweep_whole_sides(
     plane: &Plane,
     region: &Region2,
     path: &[PathSeg],
-    ctl: &SweepControl,
+    ctl: &SweepOptions,
     one_curve: &dyn Fn(&Seg2, &Seg2) -> bool,
 ) -> Result<Body> {
     swept(plane, region, path, ctl, ExtrudeSides::Whole(one_curve))
@@ -905,16 +920,16 @@ pub fn sweep_whole_sides(
 
 /// A sweep made by the registered kernel the route asks first for it and adopted with the
 /// history solidcore gives its own, else by the kernel [`which`] names.
-fn swept(plane: &Plane, region: &Region2, path: &[PathSeg], ctl: &SweepControl, sides: ExtrudeSides<'_>) -> Result<Body> {
+fn swept(plane: &Plane, region: &Region2, path: &[PathSeg], ctl: &SweepOptions, sides: ExtrudeSides<'_>) -> Result<Body> {
     let op = OpKind::Sweep;
     // Marked whoever makes it: a held kernel's sweep is of the family too.
     crate::result_versions::mark(op);
-    let (path, options) = (adopt::sweep_path(path), adopt::sweep_options(ctl));
-    if let Some(made) = crate::held_kernel::ask(op.name(), |k| k.sweep(plane, region, &path, &options)) {
+    let path = adopt::sweep_path(path);
+    if let Some(made) = crate::held_kernel::ask(op.name(), |k| k.sweep(plane, region, &path, ctl)) {
         return made.and_then(adopt::made_from_nothing);
     }
     match which(op) {
-        Which::Solidcore => crate::held_kernel::reran(op.name(), || Solidcore.sweep(plane, region, &path, &options, sides)),
+        Which::Solidcore => crate::held_kernel::reran(op.name(), || Solidcore.sweep(plane, region, &path, ctl, sides)),
     }
 }
 
@@ -924,16 +939,16 @@ fn swept(plane: &Plane, region: &Region2, path: &[PathSeg], ctl: &SweepControl, 
 ///
 /// # Errors
 /// As [`sweep`].
-pub fn sweep_point_path_with(plane: &Plane, region: &Region2, path: &PointPath, ctl: &SweepControl) -> Result<Body> {
+pub fn sweep_point_path_with(plane: &Plane, region: &Region2, path: &PointPath, ctl: &SweepOptions) -> Result<Body> {
     let op = OpKind::Sweep;
     // Marked whoever makes it: a held kernel's sweep is of the family too.
     crate::result_versions::mark(op);
-    let (path, options) = (adopt::point_path(path), adopt::sweep_options(ctl));
-    if let Some(made) = crate::held_kernel::ask(op.name(), |k| k.sweep_points(plane, region, &path, &options)) {
+    let path = adopt::point_path(path);
+    if let Some(made) = crate::held_kernel::ask(op.name(), |k| k.sweep_points(plane, region, &path, ctl)) {
         return made.and_then(adopt::made_from_nothing);
     }
     match which(op) {
-        Which::Solidcore => crate::held_kernel::reran(op.name(), || Solidcore.sweep_points(plane, region, &path, &options)),
+        Which::Solidcore => crate::held_kernel::reran(op.name(), || Solidcore.sweep_points(plane, region, &path, ctl)),
     }
 }
 
@@ -1846,10 +1861,10 @@ mod tests {
         ];
         let pl = Plane::XY;
         assert_eq!(rec(sweep(&pl, &region, &path)), rec(adapter::sweep(&pl, &region, &path)));
-        let ctl = SweepControl { twist: 0.5, scale: 1.5, orientation: SweepOrientation::Perpendicular, ..SweepControl::default() };
+        let ctl = SweepOptions { twist: 0.5, scale: 1.5, orientation: SweepOrientation::Perpendicular, ..SweepOptions::default() };
         assert_eq!(rec(sweep_with(&pl, &region, &path, &ctl)), rec(adapter::sweep_with(&pl, &region, &path, &ctl)));
         let points = PointPath::polyline(vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 5.0), Vec3::new(3.0, 0.0, 9.0)]);
-        let plain = SweepControl::default();
+        let plain = SweepOptions::default();
         assert_eq!(rec(sweep_point_path_with(&pl, &region, &points, &plain)), rec(adapter::sweep_point_path_with(&pl, &region, &points, &plain)));
         let off =
             Region2 { outer: Loop2::polygon(&[Vec2::new(4.0, -0.5), Vec2::new(5.0, -0.5), Vec2::new(5.0, 0.5), Vec2::new(4.0, 0.5)]), holes: vec![] };
@@ -2047,7 +2062,7 @@ mod tests {
         let sq = Loop2::polygon(&[Vec2::new(-1.0, -1.0), Vec2::new(1.0, -1.0), Vec2::new(1.0, 1.0), Vec2::new(-1.0, 1.0)]);
         let region = Region2 { outer: sq, holes: vec![] };
         let points = PointPath::polyline(vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 5.0), Vec3::new(3.0, 0.0, 9.0)]);
-        let ctl = SweepControl { twist: 0.5, ..SweepControl::default() };
+        let ctl = SweepOptions { twist: 0.5, ..SweepOptions::default() };
         let want = sweep_point_path_with(&Plane::XY, &region, &points, &ctl).unwrap();
         assert!(want.held_body().is_none(), "solidcore's own with no kernel registered");
         for takes in [true, false] {

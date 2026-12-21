@@ -2,7 +2,7 @@
 use cad_values::Vec2;
 use serde_json::Value;
 use solidcraft_doc::drawing::Drawing;
-use solidcraft_doc::drawing::dimension::{Dimension, Resolved};
+use solidcraft_doc::drawing::dimension::{Dimension, DimensionKind, Resolved};
 use solidcraft_doc::drawing::view::ViewBreaks;
 use solidcraft_doc::ids;
 use solidcraft_geom::drawing_break::{Band, BreakMap, MAX_BREAKS};
@@ -124,6 +124,24 @@ fn check_anchors(dimension: &Dimension, resolved: &Resolved, frame: &ViewFrame, 
             solidcraft_feature_drawing::view_break::paper_point(frame, map, frame.to_paper(*point)).map_err(|why| bad(cmd, why.to_string()))?;
         if retained.is_none() {
             return Err(bad(cmd, format!("dimension {} has an anchor inside a removed break span", ids::encode(dimension.id))));
+        }
+    }
+    // An angle is laid out on its two edges' lines (#34337): a break may move each one, but a
+    // line it crosses at a slant would be drawn turned, so the angle shown would not be the one
+    // read. A line along the shortening axis only slides along itself.
+    if matches!(dimension.kind, DimensionKind::Angle { .. }) {
+        for &[a, b] in resolved.points.as_chunks::<2>().0 {
+            let kept = solidcraft_feature_drawing::view_break::keeps_direction(frame, map, frame.to_paper(a), frame.to_paper(b))
+                .map_err(|why| bad(cmd, why.to_string()))?;
+            if !kept {
+                return Err(bad(
+                    cmd,
+                    format!(
+                        "angle dimension {} has an edge that crosses a break at a slant, so the view can't show the angle: move the break clear of the edge",
+                        ids::encode(dimension.id)
+                    ),
+                ));
+            }
         }
     }
     Ok(())
