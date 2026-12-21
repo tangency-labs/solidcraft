@@ -1034,7 +1034,7 @@ impl SurfaceEval {
             let Some(&(a, unit, start, end)) = segs.get(idx).or_else(|| segs.last()) else {
                 return (t_start, Vec3::ZERO);
             };
-            let local = (s - start).clamp(0.0, (end - start).max(0.0));
+            let local = (s - start).max(0.0).min((end - start).max(0.0));
             (a + unit * local, unit)
         };
 
@@ -1049,7 +1049,7 @@ impl SurfaceEval {
         let mut candidates: Vec<(f64, MatchSide)> = Vec::new();
 
         for (side, is_u, fixed, (a0, a1)) in sides {
-            let mut side_samples: Vec<(Vec3, Option<Vec3>, f64)> = Vec::with_capacity(SAMPLES);
+            let mut side_samples: Vec<(Vec3, Option<Vec3>, f64)> = Vec::new();
             let mut align_samples = 0_usize;
             let mut side_len = 0.0_f64;
             let mut prev_pt: Option<Vec3> = None;
