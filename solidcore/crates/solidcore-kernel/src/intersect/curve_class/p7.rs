@@ -4052,7 +4052,9 @@ fn constant_sweep_parameter(uv_seam: &Curve, swap_uv: bool) -> Option<f64> {
 /// ruling, a straight line along which the surface normal is constant, so the
 /// across-seam direction `n x t` is one vector for the whole seam. The relief is
 /// granted only on proof: the classified curve is a native line, or its UV curve is an
-/// exact constant-angle line on the analytic cone ([`constant_sweep_parameter`]).
+/// exact constant-angle line on the analytic cone ([`constant_sweep_parameter`]). The UV
+/// curve says nothing about a 3D curve stored beside it, so the seam itself is proved
+/// straight over its whole length too ([`ruling_hull`]).
 /// Agreement at a few stations proves nothing between them, so it never grants the
 /// relief; the stations only derive the frame (a point, the line's direction and a
 /// normal perpendicular to it) of a seam already proven straight. The values are
@@ -4074,27 +4076,34 @@ fn ruling_frame(
     if !(matches!(seam.kind(), CurveKind::Line(_)) || const_angle) {
         return Ok(None);
     }
-    let stations = [domain.min(), domain.mid(), domain.max()];
-    let mut points = Vec::with_capacity(3);
-    for t in stations {
-        let Some(point) = ignored(seam.evaluate_point(k, t))? else {
-            return Ok(None);
-        };
-        points.push(point);
-    }
-    let (Some(&p0), Some(&p1), Some(&p2)) = (points.first(), points.get(1), points.get(2)) else {
+    let (Some(p0), Some(p2)) = (
+        ignored(seam.evaluate_point(k, domain.min()))?,
+        ignored(seam.evaluate_point(k, domain.max()))?,
+    ) else {
         return Ok(None);
     };
-    let line = p2 - p0;
+    let Some(hull) = ruling_hull(seam, p0, p2) else {
+        return Ok(None);
+    };
+    let (Some(&first), Some(&last)) = (hull.first(), hull.last()) else {
+        return Ok(None);
+    };
+    let line = last - first;
     let length = line.length();
     if !(length > 0.0 && length.is_finite()) {
         return Ok(None);
     }
     let direction = line / length;
-    let scale = 1.0 + length.max(p0.max_dimension()).max(p2.max_dimension());
-    let straight_err = (p1 - p0).cross(direction).length();
-    if !straight_err.is_finite() || straight_err > MARGIN * scale {
-        return Ok(None);
+    let scale = 1.0 + length.max(first.max_dimension()).max(last.max_dimension());
+    // (the distance from a line is convex, so no point of the hull is farther from it than
+    // the farthest of its points)
+    let mut straight_err = 0.0_f64;
+    for &p in &hull {
+        let err = (p - first).cross(direction).length();
+        if !err.is_finite() || err > MARGIN * scale {
+            return Ok(None);
+        }
+        straight_err = straight_err.max(err);
     }
     // Derive the meridian plane directly from the cone's analytic placement when the
     // seam is a constant-angle ruling, before sampling NURB normals: on a small-radius
@@ -4103,12 +4112,12 @@ fn ruling_frame(
     // the analytic meridian plane `(P - O) · (Z × R(u)) = 0` is exact, and the fallback's
     // `MARGIN * (1 + |p0|)` bloat swamps `near_miss_dist_3d` (1e-9).
     if const_angle {
-        if let Some(frame) = analytic_cone_meridian_frame(k, cone, uv_seam, domain, p0, p2)? {
+        if let Some(frame) = analytic_cone_meridian_frame(k, cone, uv_seam, domain, &hull)? {
             return Ok(Some(frame));
         }
     }
     let mut normals = Vec::with_capacity(3);
-    for t in stations {
+    for t in [domain.min(), domain.mid(), domain.max()] {
         let Some(uv) = ignored(uv_seam.evaluate_point(k, t))? else {
             return Ok(None);
         };
@@ -4131,22 +4140,49 @@ fn ruling_frame(
     }
     let across = (n0 / normal_length).cross(direction);
     let widen = |v: f64| Ivl::new(v - MARGIN * (1.0 + v.abs()), v + MARGIN * (1.0 + v.abs()));
+    let bow = Ivl::new(-straight_err, straight_err);
     Ok(Some((
-        [p0.x, p0.y, p0.z].map(widen),
+        [p0.x, p0.y, p0.z].map(|v| widen(v) + bow),
         [across.x, across.y, across.z].map(widen),
     )))
 }
 
+/// Points whose convex hull holds the whole of `seam`, a cone's or cylinder's ruling between
+/// `p0` and `p2`: the two ends of a native line, and of a curve on a cone or cylinder whose
+/// own UV curve keeps its sweep parameter ([`constant_sweep_parameter`]), a ruling by its
+/// definition; every control point of a clamped B-spline with positive weights. `None` for
+/// any other curve, whose course between its ends nothing here encloses.
+fn ruling_hull(seam: &Curve, p0: Point3, p2: Point3) -> Option<Vec<Point3>> {
+    match seam.kind() {
+        CurveKind::Line(_) => Some(vec![p0, p2]),
+        CurveKind::CrvOnSurf(source) => {
+            let SurfaceKind::Cone(cone) = source.surface().kind() else {
+                return None;
+            };
+            constant_sweep_parameter(source.uv_curve(), cone.rev.swap_uv()).map(|_| vec![p0, p2])
+        }
+        CurveKind::BSpline(spline) => convex_native_net(spline)?
+            .cpts()
+            .iter()
+            .map(|p| {
+                let positive = p.w == crate::nurbs::math::NOW || (p.w > 0.0 && p.w.is_finite());
+                positive.then(|| p.to_euclid())
+            })
+            .collect(),
+        _ => None,
+    }
+}
+
 /// Exact interval enclosure of the meridian plane `(P - O) · (Z × R(u)) = 0` for a
 /// constant-angle ruling on `cone` over `domain`, where `O, X, Y, Z` come from the cone's
-/// stored analytic placement and `R(u) = cos(u) X + sin(u) Y`.
+/// stored analytic placement and `R(u) = cos(u) X + sin(u) Y`. The seam lies in the convex
+/// hull of `hull` ([`ruling_hull`]).
 fn analytic_cone_meridian_frame(
     k: &Kernel,
     cone: &crate::surface::cone::Cone,
     uv_seam: &Curve,
     domain: Extent1d,
-    p0: Point3,
-    p2: Point3,
+    hull: &[Point3],
 ) -> Result<Option<([Ivl; 3], [Ivl; 3])>> {
     const MARGIN: f64 = 1e-12;
     let pos = cone.rev.position();
@@ -4221,7 +4257,7 @@ fn analytic_cone_meridian_frame(
         return Ok(None);
     }
     let mut seam_off = 0.0_f64;
-    for p in [p0, p2] {
+    for &p in hull {
         let [px, py, pz] = interval_point(p);
         let [ox, oy, oz] = origin;
         let off = [px - ox, py - oy, pz - oz];
@@ -4232,8 +4268,8 @@ fn analytic_cone_meridian_frame(
         }
         seam_off = seam_off.max(dist.lo.abs().max(dist.hi.abs()));
     }
-    // The strip is the analytic plane and the seam (a line, so its ends bound it) lies up
-    // to seam_off from it: widen the origin with outward-rounded interval addition so
+    // The strip is the analytic plane and the seam (in the hull, so its points bound it) lies
+    // up to seam_off from it: widen the origin with outward-rounded interval addition so
     // small seam offsets below half an ulp of `r_o` are never lost to nearest rounding.
     let origin = if seam_off > 0.0 {
         let pad = Ivl::new(-seam_off, seam_off);
@@ -5498,8 +5534,7 @@ mod tests {
             &cone_copy,
             &uv,
             domain,
-            seam_start,
-            seam_end + y_axis * 2.5e-8,
+            &[seam_start, seam_end + y_axis * 2.5e-8],
         )
         .unwrap()
         .expect("shifted seam still within MARGIN * (1 + |p - O|) of analytic meridian");
@@ -5607,8 +5642,7 @@ mod tests {
                 &cone_copy,
                 &uv,
                 domain,
-                seam_start,
-                seam_end + y_axis * 2.5e-8,
+                &[seam_start, seam_end + y_axis * 2.5e-8],
             )
             .unwrap()
             .unwrap_or_else(|| {
