@@ -898,6 +898,26 @@ fn a_path_too_long_for_the_bodies_names_writes_no_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A per-body export that stops part way says which files it had written by then, so nobody
+/// takes the first body's new file for the whole set (the OBJ, URDF, MJCF and SDF exports say it too).
+#[test]
+fn a_per_body_export_that_fails_part_way_names_the_files_already_written() {
+    let mut s = lid_and_wall();
+    let dir = solidcraft_io::vfs::temp_dir().join(format!("solidcraft-dxf-partial-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap_or_default();
+    // A folder where the second body's file goes: that write fails after the first has landed.
+    std::fs::create_dir_all(dir.join("panel-Side Wall.dxf")).unwrap_or_default();
+    let path = dir.join("panel.dxf").to_string_lossy().to_string();
+    let refused = s.execute("sheet.export_dxf", &json!({"per_body": true, "path": path})).map(|_| ()).map_err(|e| e.to_string());
+    let first = dir.join("panel-Lid.dxf").to_string_lossy().to_string();
+    assert!(std::path::Path::new(&first).is_file(), "the first file was written");
+    let message = refused.err().unwrap_or_default();
+    assert!(message.contains("Side Wall"), "names the file that failed: {message}");
+    assert!(message.contains(&format!("written before it: {first}")), "names the file already written: {message}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #4314: a cutter that cuts every line gets a file without the bend lines, or with everything
 /// on layer 0. The default keeps the role layers and the dashed bend lines.
 #[test]
