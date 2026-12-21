@@ -708,6 +708,13 @@ fn corner_radii(l: &Lengths, w: f64, h: f64) -> (f64, f64) {
     if rx > 0.0 && ry > 0.0 { (rx, ry) } else { (0.0, 0.0) }
 }
 
+/// `a * b / c`, taken as `a` times the ratio first so that a `viewBox` of 1e308 does not overflow the
+/// product, and the other way round where that ratio itself overflows.
+fn scaled(a: f64, b: f64, c: f64) -> f64 {
+    let r = a * (b / c);
+    if r.is_finite() { r } else { a / c * b }
+}
+
 /// The root element's transformation (user units to millimetres, y flipped) and its sheet in
 /// user units (`viewBox`, else `width` and `height` as a box at the origin), when it has one.
 /// With both `width` and `height`, the `viewBox` is fitted to that box as the root's
@@ -719,8 +726,8 @@ fn root_transform(a: &[(String, String)], px_mm: f64) -> (Tf, Option<[f64; 4]>) 
     // size takes the intrinsic ratio: a root 100 mm wide with a 200 by 100 `viewBox` is 50 mm high.
     let missing = |k: &str| attr(a, k).is_none();
     let (w, h) = match (w, h, &vb) {
-        (Some(w), None, Some(v)) if missing("height") && w > 0.0 && v[2] > 0.0 && v[3] > 0.0 => (Some(w), Some(w * v[3] / v[2])),
-        (None, Some(h), Some(v)) if missing("width") && h > 0.0 && v[2] > 0.0 && v[3] > 0.0 => (Some(h * v[2] / v[3]), Some(h)),
+        (Some(w), None, Some(v)) if missing("height") && w > 0.0 && v[2] > 0.0 && v[3] > 0.0 => (Some(w), Some(scaled(w, v[3], v[2]))),
+        (None, Some(h), Some(v)) if missing("width") && h > 0.0 && v[2] > 0.0 && v[3] > 0.0 => (Some(scaled(h, v[2], v[3])), Some(h)),
         _ => (w, h),
     };
     let ((sx, sy, tx, ty), ox, oy, sheet) = match (vb, w, h) {
@@ -1501,6 +1508,11 @@ mod tests {
         for size in [r#"width="100%""#, ""] {
             let g = read_svg(&format!(r#"<svg {size} viewBox="0 0 200 100">{line}</svg>"#)).unwrap();
             assert!(matches!(g.as_slice(), [Geom2::Line(_, b)] if near(*b, 200.0 * PX_MM, -100.0 * PX_MM)), "{size}: {g:?}");
+        }
+        // A size so large that the product of length and side overflows before the division: the ratio is 1.
+        for size in [r#"width="100mm""#, r#"height="100mm""#] {
+            let g = read_svg(&format!(r#"<svg {size} viewBox="0 0 1e308 1e308"><line x1="0" y1="0" x2="1e308" y2="1e308"/></svg>"#)).unwrap();
+            assert!(matches!(g.as_slice(), [Geom2::Line(a, b)] if near(*a, 0.0, 0.0) && near(*b, 100.0, -100.0)), "{size}: {g:?}");
         }
         // Both given: the box they make, as before.
         let g = read_svg(&format!(r#"<svg width="100mm" height="100mm" viewBox="0 0 200 100">{line}</svg>"#)).unwrap();
