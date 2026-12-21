@@ -2334,6 +2334,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         k @ Kind::Move { .. } => {
             enter |= crate::dialogs_move::rows(host, k, &move_constraint);
             crate::dialogs_move::kept_axis_note(host, &d.inputs, &d.extra);
+            crate::dialogs_move::welded_note(host, app, d);
             if shared {
                 render(
                     host,
