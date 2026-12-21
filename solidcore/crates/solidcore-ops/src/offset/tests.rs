@@ -8477,6 +8477,29 @@ fn every_other_offset_refusal_says_why_and_where() {
                 what: Unsoundness::VolumeUndecided,
             },
         ),
+        // a result with a face of no area or an edge with an empty interval (#35746)
+        (
+            O::Unsound {
+                what: K::FaceWithoutArea {
+                    surface: "cylinder",
+                },
+            },
+            None,
+            R::Unsound {
+                what: Unsoundness::FaceWithoutArea {
+                    surface: "cylinder",
+                },
+            },
+        ),
+        (
+            O::Unsound {
+                what: K::EdgeWithoutInterval,
+            },
+            None,
+            R::Unsound {
+                what: Unsoundness::EdgeWithoutInterval,
+            },
+        ),
         // a routine's own failure, so far only a phrase: its class, whether it is the kernel's
         // fault, and the kernel's words, as it said them when it arrived as text
         (
@@ -19668,4 +19691,60 @@ fn a_quarter_ring_with_a_rounded_open_end_shells() {
         }
     }
     assert!(misses.is_empty(), "{}", misses.join("\n"));
+}
+
+/// solidcraft#35746: the quarter ring the app hands the kernel for the issue's script with the
+/// round r 3 and a wall of 0.5 (`data/issue_35746_quarter_ring_round_3_from_the_app.smb`: the
+/// ring revolved 90 degrees, z −12.5..0, its open end's top edge rounded r 3). Its shell's
+/// difference leaves a face of no area on the outer round (its domain a point): closed and
+/// manifold, of the closed-form volume, but with no valid record, so the export failed with
+/// "empty parameter interval". The shell refuses it by name and leaves the body as it was.
+/// The same ring rounded r 2 (`..._round_2_from_the_app.smb`) is refused by the Boolean's
+/// imprint (a merged vertex's tolerance reaches a vertex it does not bound), still a bare
+/// status at ops (the kernel's `MergedVertexReaches` has no ops type yet), and also leaves the
+/// body as it was.
+#[test]
+#[allow(clippy::disallowed_methods)] // a face pick, not ops geometry
+fn the_apps_quarter_ring_with_a_thin_wall_is_refused_by_name_unchanged() {
+    use crate::{OffsetRefusal, Unsoundness};
+    all_fixes();
+    for (label, bytes) in [
+        (
+            "round 3",
+            &include_bytes!("../../tests/data/issue_35746_quarter_ring_round_3_from_the_app.smb")[..],
+        ),
+        (
+            "round 2",
+            &include_bytes!("../../tests/data/issue_35746_quarter_ring_round_2_from_the_app.smb")[..],
+        ),
+    ] {
+        let b = Body::from_smb(bytes.to_vec(), false).unwrap();
+        let o = order(&b);
+        let end = face(&b, &o, |bx| {
+            bx.min().y.abs() < 1e-9 && bx.max().y.abs() < 1e-9 && bx.min().x > 1.0
+        });
+        let (before, counts) = (volume(&b), b.counts().unwrap());
+        let Err(refused) = shell_with(&b, &o, &[end], -0.5, Contract::Closed) else {
+            panic!("{label}: a wall of 0.5 builds no valid body, yet it built");
+        };
+        match (label, &refused) {
+            (
+                "round 3",
+                Error::OffsetRefused {
+                    why:
+                        OffsetRefusal::Unsound {
+                            what: Unsoundness::FaceWithoutArea { .. },
+                        },
+                    ..
+                },
+            ) => assert!(
+                refused.to_string().contains("has a face of no area on a "),
+                "{refused}"
+            ),
+            ("round 2", e) if e.is_generic_kernel_failure() => {}
+            _ => panic!("{label}: {refused:?}"),
+        }
+        assert_eq!(volume(&b).to_bits(), before.to_bits(), "{label}");
+        assert_eq!(b.counts().unwrap(), counts, "{label}");
+    }
 }

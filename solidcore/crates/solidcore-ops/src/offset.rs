@@ -477,6 +477,8 @@ fn unsound(
         K::NotManifoldSolid => Unsoundness::NotManifoldSolid,
         K::VolumeNotPositive => Unsoundness::VolumeNotPositive,
         K::VolumeUndecided => Unsoundness::VolumeUndecided,
+        K::FaceWithoutArea { surface } => Unsoundness::FaceWithoutArea { surface },
+        K::EdgeWithoutInterval => Unsoundness::EdgeWithoutInterval,
         K::ToleranceBeyondBound {
             entity,
             tolerance,
