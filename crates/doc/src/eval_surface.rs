@@ -118,6 +118,16 @@ pub(super) fn eval_refined_weld(
 }
 
 pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelState, warning: &mut Option<String>) -> Result<()> {
+    // A Surface Loft a design saved before #34057 keeps the exact union of its sections' knots
+    // (`union_knots`), so an Edit Face made on its net still finds it.
+    if matches!(f.kind, FeatureKind::SurfaceLoft { union_knots: true, .. }) {
+        return kernel::loft_on_united_knots(|| eval_kind(doc, vals, f, st, warning));
+    }
+    eval_kind(doc, vals, f, st, warning)
+}
+
+/// [`eval`] of `f`, whatever setting it runs under.
+fn eval_kind(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelState, warning: &mut Option<String>) -> Result<()> {
     match &f.kind {
         FeatureKind::Patch { sketch, profiles, profiles_3d, body, edges, crown, continuity, points, shown_pick } => {
             let mut made = Vec::new();
@@ -1109,6 +1119,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             leave,
             sampled_ends,
             sampled_sections,
+            union_knots: _,
         } => {
             use kernel::Continuity::{G0, G1};
             let in_space = sections.iter().any(|s| section_in_space(st, s));

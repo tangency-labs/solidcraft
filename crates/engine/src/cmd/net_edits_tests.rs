@@ -143,26 +143,46 @@ fn a_dense_loft_rebuilds_lighter_within_its_tolerance_and_is_refused_past_it() {
     assert!(why.contains("past_tolerance"), "{why}");
 }
 
-/// The dense loft as SolidCraft 0.69.0 saved it (`dense-wave-loft-0.69.0.sc`: its
-/// `solidcraft-cli run --save` of [`dense_loft`]'s commands, the waves' points computed with
-/// `math.sin`), opened in a window. 0.69.0 skinned the sections on the exact union of their knots:
-/// 2 × 129 control points, shown at once as saved. Its Surface Loft is in the `make` family, whose
-/// number this build raises (`make-loft-sections-common-knots.txt`), so the rebuild beside the
-/// window builds it again, on each section's knots within the kernel's approximation tolerance
-/// (tangency-labs/solidcraft#34057): 2 × 112, T3's count. The net differs, so the note says the
-/// loft came out differently and the body is kept as saved; Undo takes this build's.
+/// The dense loft as SolidCraft 0.69.0 saved it, with an Edit Face that drags its lower edge
+/// (`dense-wave-loft-edit-face-0.69.0.sc`: that release's `solidcraft-cli run --save` of
+/// [`dense_loft`]'s commands, the waves' points computed with `math.sin`, then `surface.edit_face`
+/// moving net point [0, 60] by (0, 0, -2)). 0.69.0 skinned the sections on the exact union of
+/// their knots, 2 × 129 control points, and the Edit Face's field is on that net. Opened here the
+/// loft is marked `union_knots` (`format/pending/surface-loft-union-knots.rs`): it is built on
+/// the same union, so the window shows the design as saved, the rebuild beside it finds nothing
+/// different, and every feature builds. Without the mark the loft is skinned on the knots its
+/// sections need, 2 × 112 (T3's count), and the field, which moves a side, no longer finds the
+/// net it was made on: the Edit Face fails (`net_changed`), which is why saved lofts keep the
+/// union. A new loft gets the lighter net.
 #[test]
-fn a_dense_loft_saved_by_0_69_0_says_it_came_out_differently_and_undo_shows_the_lighter_net() {
-    let on = [50.0, 3.0 * cad_geom::det::sin(2.0 * std::f64::consts::PI * 50.0 / 19.0), 0.0];
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/dense-wave-loft-0.69.0.sc");
+fn a_dense_loft_with_an_edit_face_saved_by_0_69_0_opens_as_saved_and_a_new_loft_is_lighter() {
+    fn loft(f: &&mut Value) -> bool {
+        f["type"] == json!("surface_loft")
+    }
+    let y = 3.0 * cad_geom::det::sin(2.0 * std::f64::consts::PI * 50.0 / 19.0);
+    let mid = [50.0, y, 10.0];
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/dense-wave-loft-edit-face-0.69.0.sc");
     let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut opened, "doc.open", json!({"path": path}));
-    assert_eq!(count(&mut opened, "Wave", on), (2, 129), "shown as 0.69.0 saved it at first");
+    assert_eq!(count(&mut opened, "Wave", mid), (2, 129), "shown as 0.69.0 saved it");
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("came out differently"), "{said}");
-    assert_eq!(count(&mut opened, "Wave", on), (2, 129), "kept as saved");
-    run(&mut opened, "edit.undo", json!({}));
-    assert_eq!(count(&mut opened, "Wave", on), (2, 112), "rebuilt as built here");
+    assert!(!said.contains("came out differently"), "{said}");
+    assert_eq!(count(&mut opened, "Wave", mid), (2, 129), "built here as 0.69.0 built it");
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "every feature builds, the Edit Face included");
+    let mut saved: Value = serde_json::from_str(&opened.doc.to_json()).unwrap();
+    let features = saved["features"].as_array_mut().unwrap();
+    assert!(features.iter_mut().filter(loft).all(|f| f["union_knots"] == json!(true)), "the mark is saved");
+    for f in features.iter_mut().filter(loft) {
+        f.as_object_mut().unwrap().remove("union_knots");
+    }
+    let unmarked = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    let failed: Vec<String> = unmarked.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(failed.len() == 1 && failed[0].contains("net_changed"), "{failed:?}");
+
+    let mut fresh = Session::default();
+    dense_loft(&mut fresh);
+    assert_eq!(count(&mut fresh, "Wave", mid), (2, 112), "a new loft");
+    assert!(!fresh.doc.to_json().contains("union_knots"), "a new loft saves no mark");
 }
 
 /// T4: a solid whose top wall is a 21-point wave (y = 10 + 3 sin(2πx/19), x = 0…100) closed by

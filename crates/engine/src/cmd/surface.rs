@@ -687,6 +687,7 @@ pub(super) fn surface_loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKin
         leave,
         sampled_ends,
         sampled_sections,
+        union_knots: false,
     })
 }
 

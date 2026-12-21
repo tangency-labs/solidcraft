@@ -7,11 +7,16 @@
 //! the job's own stop ([`job_stopped`]), so nothing that built before is refused: the rows as
 //! given are main's, and what is built on them is main's result.
 //!
+//! A design saved before this keeps the exact union ([`on_united_knots`], its loft marked by the
+//! application): what was made on its net (an Edit Face's field) still finds it.
+//!
 //! The bound is the kernel's approximation tolerance ([`context_approx_tol_3d`]), half its zone
 //! tolerance: every row lies within it of the face, since the skin interpolates the rows'
 //! corresponding control points, so the face passes through each row it is given. Two faces made
 //! from one section (two lofts that share it, or a loft and an extrusion of it) then have edges
 //! within the zone tolerance of each other, which every kernel comparison takes as one.
+
+use std::cell::Cell;
 
 use solidcore::geom::tol::{context_approx_tol_3d, SmallTopoType};
 use solidcore::kernel::{CancelToken, Kernel};
@@ -25,11 +30,34 @@ use crate::Error;
 
 const OP: &str = "solidcore_ops::sweep::common_knots";
 
+thread_local! {
+    /// Whether the sheet lofts made on this thread keep the exact union ([`on_united_knots`]).
+    static UNITED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `f` with the sheet lofts it makes on this thread (`loft_sheet`, `loft_sheet_leaving`,
+/// `loft_sheet_with_ends` and their `loft_sheet_end_frames`) skinned on the exact union of their
+/// sections' knots, as before tangency-labs/solidcraft#34057, for a loft a design saved before
+/// then: what was made on its net (an Edit Face's field, which needs the net it was made on to
+/// move a side) still finds it. The setting before is put back after it, also on a panic.
+pub fn on_united_knots<R>(f: impl FnOnce() -> R) -> R {
+    /// The setting before, put back on drop.
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let previous = self.0;
+            UNITED.with(|c| c.set(previous));
+        }
+    }
+    let _restore = Restore(UNITED.with(|c| c.replace(true)));
+    f()
+}
+
 /// `attempt` on the curves of `rows` (section by section, flattened) with each column put on
 /// common knots ([`on_common_knots`]); where that changed a column and the attempt fails for
 /// any reason but the job's own stop ([`job_stopped`]), `attempt` again on `rows` as given: the
 /// loft as it was built before, with main's answer, a refusal included. Without a column
-/// changed, the one attempt on `rows` as given.
+/// changed, or inside [`on_united_knots`], the one attempt on `rows` as given.
 ///
 /// # Errors
 /// The attempt's on the rows as given, and the job's stops.
@@ -40,7 +68,7 @@ pub(super) fn with_common_knots<T>(
 ) -> solidcore::Result<Out<T>> {
     let flat = |rows: &[Vec<Curve>]| -> Vec<Curve> { rows.iter().flatten().cloned().collect() };
     let mut common = rows.to_vec();
-    if on_common_knots(k, &mut common)? {
+    if !UNITED.with(Cell::get) && on_common_knots(k, &mut common)? {
         match attempt(k, &flat(&common)) {
             Ok(Ok(made)) => return Ok(Ok(made)),
             Ok(Err(e))
@@ -290,6 +318,34 @@ mod tests {
         });
         assert!(matches!(r, Err(SolidError::OutOfFuel { .. })), "{r:?}");
         assert_eq!(calls, 3, "one attempt");
+    }
+
+    /// Inside [`on_united_knots`] (a loft a design saved before #34057) the one attempt is on the
+    /// rows as given, the exact union main skins; after it, and after a panic in it, the
+    /// common-knot rows come first again.
+    #[test]
+    fn a_loft_on_united_knots_is_skinned_on_its_rows_as_given() {
+        let rows = cut_apart();
+        let mut k = Kernel::default();
+        let mut given = Vec::new();
+        let mut attempt = |_: &mut Kernel, all: &[Curve]| -> solidcore::Result<Out<()>> {
+            given.push(all.to_vec());
+            Ok(Ok(()))
+        };
+        let r = on_united_knots(|| with_common_knots(&mut k, &rows, &mut attempt));
+        assert!(matches!(r, Ok(Ok(()))));
+        assert_eq!(given, vec![rows.concat()]);
+        let panicked =
+            std::panic::catch_unwind(|| on_united_knots::<()>(|| panic!("in the scope")));
+        assert!(panicked.is_err());
+        given.clear();
+        let r = with_common_knots(&mut k, &rows, |_, all| -> solidcore::Result<Out<()>> {
+            given.push(all.to_vec());
+            Ok(Ok(()))
+        });
+        assert!(matches!(r, Ok(Ok(()))));
+        assert_eq!(given.len(), 1);
+        assert_ne!(given[0], rows.concat(), "the common-knot rows");
     }
 
     /// A cancelled kernel stops before the first column (`CodeRabbit` on #35144): no column is

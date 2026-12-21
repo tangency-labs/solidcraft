@@ -4063,6 +4063,13 @@ pub enum FeatureKind {
         /// lofted exactly whatever it says (#32025).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sampled_sections: bool,
+        /// The sections' knots are united exactly, as designs saved before #34057 skinned them, so
+        /// their net and what was made on it (an Edit Face's field, which needs the net it was made
+        /// on to move a side) stay as they were (`format/pending/surface-loft-union-knots.rs`). Off
+        /// for a new surface loft and after any redefine: each column of the sections is then put
+        /// on the knots its curves need within the kernel's approximation tolerance.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        union_knots: bool,
     },
     /// The faces at `faces` copied out at a signed `distance` along their normals as a new
     /// surface body (0 copies them); `chain` takes each pick's whole smooth chain of faces;
