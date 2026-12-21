@@ -141,6 +141,9 @@ pub struct SectionPicker {
     pub error: Option<String>,
     /// True when Edit Feature could not reload the original source file or saved selection.
     pub source_missing: bool,
+    /// True when Edit Feature read the source file but its areas at the saved selection are no
+    /// longer the saved section: the saved section is shown and kept until the user re-picks.
+    pub source_changed: bool,
     /// Original `ProfileSource` preserved during Edit Feature fallback so saving an unrelated edit
     /// (such as angle or offset) does not overwrite the source path/filter while a file is offline.
     saved_origin: Option<ProfileSource>,
@@ -151,6 +154,19 @@ pub struct SectionPicker {
     /// Cached 2D rendering geometry keyed by `(source_tag, sketch_id, region_count)`.
     cache_key: Option<(u8, u64, usize, usize)>,
     cache: Vec<CachedRegion>,
+}
+
+/// Whether two sections are the same, every number within 1e-6 (an unchanged file read again).
+fn same_section(a: &[Region2], b: &[Region2]) -> bool {
+    fn same(a: &Value, b: &Value) -> bool {
+        match (a, b) {
+            (Value::Number(x), Value::Number(y)) => matches!((x.as_f64(), y.as_f64()), (Some(x), Some(y)) if (x - y).abs() <= 1e-6),
+            (Value::Array(x), Value::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(x, y)| same(x, y)),
+            (Value::Object(x), Value::Object(y)) => x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| same(v, w))),
+            _ => a == b,
+        }
+    }
+    matches!((serde_json::to_value(a), serde_json::to_value(b)), (Ok(a), Ok(b)) if same(&a, &b))
 }
 
 impl SectionPicker {
@@ -172,6 +188,7 @@ impl SectionPicker {
                 self.enabled_layers = enabled_layers;
                 self.error = None;
                 self.source_missing = false;
+                self.source_changed = false;
                 self.saved_origin = None;
                 self.show_selected_only = false;
                 let first_valid = inspected.sketches.iter().position(|s| !s.profiles.is_empty()).unwrap_or(0);
@@ -205,11 +222,13 @@ impl SectionPicker {
         self.error = None;
         self.show_selected_only = false;
         self.source_missing = false;
+        self.source_changed = false;
         self.saved_origin = None;
 
         // When the original DXF or SolidCraft file is still readable on disk, reload with its saved
-        // units and layer filter so Edit Feature offers sibling sections while keeping the exact
-        // saved region indices valid.
+        // units and layer filter so Edit Feature offers sibling sections, but only while its areas
+        // at the saved indices are still the saved section: the embedded regions are the member's
+        // definition, which an edit of its path, anchor or angle must not swap.
         if let Some(path) = source.and_then(|s| s.file_path.as_deref()).filter(|p| !p.trim().is_empty())
             && let Ok(inspected) = inspect_path(path, None, dxf_units, layers_vec.as_deref())
             && !inspected.sketches.is_empty()
@@ -219,9 +238,13 @@ impl SectionPicker {
                 .and_then(|name| inspected.sketches.iter().position(|sk| sk.name == name))
                 .or_else(|| inspected.sketches.iter().position(|sk| !sk.profiles.is_empty()))
                 .unwrap_or(0);
-            let sk_len = inspected.sketches.get(sketch_idx).map_or(0, |s| s.profiles.len());
-            let restored: BTreeSet<usize> = source.map(|s| s.regions.iter().copied().filter(|&i| i < sk_len).collect()).unwrap_or_default();
-            if !restored.is_empty() {
+            let saved: &[usize] = source.map_or(&[], |s| s.regions.as_slice());
+            let reread: Option<Vec<Region2>> =
+                inspected.sketches.get(sketch_idx).and_then(|sk| saved.iter().map(|&i| sk.profiles.get(i).map(|p| p.region.clone())).collect());
+            let restored: BTreeSet<usize> = saved.iter().copied().collect();
+            let same = reread.is_some_and(|r| restored.len() == saved.len() && same_section(&r, regions));
+            self.source_changed = !restored.is_empty() && !same;
+            if !restored.is_empty() && same {
                 self.file_path = Some(path.to_string());
                 self.enabled_layers = saved_layers;
                 self.file_sketch_idx = sketch_idx;
@@ -619,6 +642,8 @@ fn show_file_sheet(app: &mut SolveApp, ui: &mut egui::Ui, m: &mut Member, t: &To
 
     if let Some(err) = &m.picker.error {
         status_line(ui, err, StatusTone::Warning);
+    } else if m.picker.source_changed {
+        status_line(ui, tr!(app, "ui.frame_section.source_changed"), StatusTone::Warning);
     } else if m.picker.source_missing {
         status_line(ui, tr!(app, "ui.frame_section.source_unavailable"), StatusTone::Dim);
     }

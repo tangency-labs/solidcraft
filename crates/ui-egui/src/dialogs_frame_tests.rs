@@ -4214,6 +4214,51 @@ fn frame_section_picker_handles_design_sketch_and_dxf_file_with_overall_dimensio
     assert_eq!(m_live.picker.file_selected.len(), 1, "saved selection is preserved on edit");
     assert!(!m_live.picker.source_missing);
 
+    // The supplier's DXF changes after the member is made: its 30 x 20 area is now 50 x 20, so the
+    // area at the saved index is no longer the saved section. Edit Feature shows the saved section
+    // and says the file changed, and OK after changing only the anchor keeps the section as made:
+    // the same volume and the same box size (bherbruck's review of #33300).
+    let measure = |app: &mut SolveApp| {
+        let m = app.session.execute("inspect.measure", &json!({})).unwrap();
+        let bodies = m["bodies"].as_array().unwrap().clone();
+        bodies
+            .iter()
+            .map(|b| {
+                let size: Vec<f64> = (0..3).map(|i| b["bbox"]["max"][i].as_f64().unwrap() - b["bbox"]["min"][i].as_f64().unwrap()).collect();
+                (b["volume_mm3"].as_f64().unwrap(), size)
+            })
+            .collect::<Vec<_>>()
+    };
+    let made = measure(app);
+    let changed = [
+        ("0", Geom2::Line(Vec2::new(-25.0, -10.0), Vec2::new(25.0, -10.0))),
+        ("0", Geom2::Line(Vec2::new(25.0, -10.0), Vec2::new(25.0, 10.0))),
+        ("0", Geom2::Line(Vec2::new(25.0, 10.0), Vec2::new(-25.0, 10.0))),
+        ("0", Geom2::Line(Vec2::new(-25.0, 10.0), Vec2::new(-25.0, -10.0))),
+        ("0", Geom2::Line(Vec2::new(40.0, -10.0), Vec2::new(60.0, -10.0))),
+        ("0", Geom2::Line(Vec2::new(60.0, -10.0), Vec2::new(60.0, 10.0))),
+        ("0", Geom2::Line(Vec2::new(60.0, 10.0), Vec2::new(40.0, 10.0))),
+        ("0", Geom2::Line(Vec2::new(40.0, 10.0), Vec2::new(40.0, -10.0))),
+    ];
+    std::fs::write(&dxf_path, solidcraft_engine::io::write_dxf_entities(&changed, 4).as_bytes()).unwrap();
+    let mut edit_changed = edit_dialog(app, feat_id, None).unwrap();
+    let Kind::Frame(m) = &mut edit_changed.kind else { panic!("expected Frame dialog") };
+    assert!(m.picker.source_changed, "the changed file is noticed");
+    let (_, count, overall) = m.picker.summary(app, m.section_source, &edit_changed.inputs, m.whole);
+    assert_eq!(count, 1);
+    let sz = overall.expect("saved bounds").size();
+    assert!((sz.x - 30.0).abs() < 1e-2 && (sz.y - 20.0).abs() < 1e-2, "the saved section is shown: {sz:?}");
+    m.anchor = if m.anchor == 0 { 1 } else { 0 };
+    for (id, params) in apply_commands(app, &edit_changed).unwrap() {
+        app.run(&id, params).unwrap();
+    }
+    let edited = measure(app);
+    assert_eq!(edited.len(), made.len());
+    for ((v0, s0), (v1, s1)) in made.iter().zip(&edited) {
+        assert!((v0 - v1).abs() <= 1e-6 * v0, "volume {v0} → {v1}");
+        assert!(s0.iter().zip(s1).all(|(a, b)| (a - b).abs() < 1e-6), "box {s0:?} → {s1:?}");
+    }
+
     // Edit Feature after the source file is removed still recalls the saved custom section cleanly.
     let _ = std::fs::remove_file(&dxf_path);
     let edit = edit_dialog(app, feat_id, None).unwrap();
