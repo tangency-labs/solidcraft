@@ -847,15 +847,17 @@ mod tests {
         assert!(v.params_now(&p, &Map::new()).is_empty(), "untouched, nothing is sent at the answer either");
         // A project file finds its board; a board that cannot be read starts at the table's 1.6 mm.
         let project = Values::for_path(&board.with_extension("kicad_pro").to_string_lossy(), &[], &Map::new()).unwrap();
-        assert_eq!(project.fields[5].initial, Choice::Number(2.2));
+        assert_eq!(project.fields[6].initial, Choice::Number(2.2));
         let missing = Values::for_path("missing.kicad_pcb", &[], &Map::new()).unwrap();
-        assert_eq!(missing.fields[5].initial, Choice::Number(1.6));
+        assert_eq!(missing.fields[6].initial, Choice::Number(1.6));
 
         let changes = [
             Choice::Bool(false),
             Choice::Choice(2),
             Choice::Bool(false),
             Choice::Choice(3),
+            // The stackup stays at its default, so it is not sent.
+            Choice::Choice(0),
             Choice::Color([1, 2, 3]),
             Choice::Number(2.4),
             Choice::Choice(0),
@@ -971,8 +973,8 @@ mod tests {
         h.frames(2);
         // The colour picker and the number field are the kit's, tested there: set their values.
         if let Some(ask) = h.app.import_options.as_mut() {
-            ask.values.fields[4].value = Choice::Color([200, 30, 30]);
-            ask.values.fields[5].value = Choice::Number(1.2);
+            ask.values.fields[5].value = Choice::Color([200, 30, 30]);
+            ask.values.fields[6].value = Choice::Number(1.2);
         }
         h.frames(1);
         let held = h.app.import_options.clone().expect("still open");
