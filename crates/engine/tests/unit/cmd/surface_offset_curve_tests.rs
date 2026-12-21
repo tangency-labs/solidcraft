@@ -554,12 +554,12 @@ fn offset_curve_runs_on_across_a_smooth_edge() {
 }
 
 /// A large tolerance is not a reason to take a curve off the face as on it: the line (2, 1, 5)-
-/// (18, 1, 5) of a 3D sketch misses the plane y = 0 by 1 mm, and offset 3 at the tolerance 1 it
-/// is refused as not on the face, both where the plane runs on across the smooth edge onto the
-/// quarter cylinder (the reading is capped at a thousandth of the sheet's size, its box's
-/// diagonal √(30² + 10² + 10²) = 33.2, so 0.033) and on the plane alone (main's reading, a
-/// millionth of the size). The same line on the plane, y = 0, is offset at that tolerance: the
-/// line z = 2 (16 long) toward the face point at z = 2.
+/// (18, 1, 5) of a 3D sketch (a control point spline through (10, 1, 5)) misses the plane y = 0
+/// by 1 mm, and offset 3 at the tolerance 1 it is refused as not on the face, both where the
+/// plane runs on across the smooth edge onto the quarter cylinder (the reading is capped at a
+/// thousandth of the sheet's size, its box's diagonal √(30² + 10² + 10²) = 33.2, so 0.033) and
+/// on the plane alone (main's reading, a millionth of the size). The same line on the plane,
+/// y = 0, is offset at that tolerance: the line z = 2 (16 long) toward the face point at z = 2.
 #[test]
 fn offset_curve_at_a_large_tolerance_refuses_a_curve_1_mm_off_the_face() {
     for more in [vec![arc()], vec![]] {
@@ -568,8 +568,11 @@ fn offset_curve_at_a_large_tolerance_refuses_a_curve_1_mm_off_the_face() {
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "sketch.create3d", json!({"name": "L"}));
         let id = |r: Value| r["curves"][0].as_str().unwrap().to_string();
-        let off = id(run(&mut s, "sketch.line3d", json!({"points": [[2, 1, 5], [18, 1, 5]]})));
-        let on = id(run(&mut s, "sketch.line3d", json!({"points": [[2, 0, 5], [18, 0, 5]]})));
+        // control point splines through three points on a line: the line itself, with an exact
+        // form to offset (a 3D sketch line has none)
+        let line = |y: i32| json!({"points": [[2, y, 5], [10, y, 5], [18, y, 5]]});
+        let off = id(run(&mut s, "sketch.spline3d.control_point", line(1)));
+        let on = id(run(&mut s, "sketch.spline3d.control_point", line(0)));
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "sketch.create3d", json!({"name": "O"}));
         let call = |curve: &str| json!({"face": [10, 0, 2], "body": "W", "from": {"sketch": "L", "curve": curve}, "distance": 3, "tolerance": 1});
@@ -723,7 +726,8 @@ fn area(s: &mut Session, body: &str) -> f64 {
 ///
 /// The sketch family's pending result version (`sketch-offset-curve-across-smooth-edges.txt`)
 /// makes both sketches solve again on open. Shown as saved at first, the rebuild says the strip
-/// came out differently and keeps it; Undo shows it rebuilt: `C`'s offset 5 runs on along the
+/// came out differently and keeps it (as the base feature `Strip Saved Model`); Undo shows it
+/// rebuilt: `C`'s offset 5 runs on along the
 /// quarter cylinder at z = 5, 20 + 10 π / 2 = 20 + 5 π long, and the strip between z = 5 and 8 is
 /// 3 (20 + 5 π). The lone cylinder has no smooth neighbour, so its offsets are 0.69.0's: the same
 /// six pieces, the band unchanged and not said.
@@ -740,7 +744,7 @@ fn offset_curves_on_a_smooth_sheet_saved_by_0_69_0_say_they_came_out_differently
     let lone = sketch_wires(&opened, "E");
     assert_eq!(lone.len(), 6, "0.69.0 cut each lone offset into three pieces");
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("Strip (StripLoft) came out differently"), "{said}");
+    assert!(said.contains("Strip came out differently") && said.contains("Strip Saved Model"), "{said}");
     assert!(!said.contains("Band"), "the lone cylinder's offsets are 0.69.0's: {said}");
     assert!((area(&mut opened, "Strip") - 60.0).abs() < 1e-9, "kept as saved");
     run(&mut opened, "edit.undo", json!({}));
