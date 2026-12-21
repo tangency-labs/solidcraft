@@ -339,6 +339,8 @@ pub enum Item {
         options: Vec<PermissionOption>,
         answer: Option<String>,
         plan: Option<String>,
+        /// The tool call it asks about, when the backend names one.
+        call: Option<String>,
     },
     /// A request of the agent's that SolidCraft holds for the user (files, replacing the design,
     /// or any change while the mode is "ask"); `tool`: what "Always allow" remembers.
@@ -1254,14 +1256,17 @@ impl AgentChat {
         self.prepare_stop_backend().and_then(|mut b| b.shutdown_async())
     }
 
-    /// Exclude an approval/permission wait from the latest open tool call's start time, or mark it
-    /// declined so it records no run duration. (Approximate if multiple calls overlap.)
-    fn adjust_tool_for_approval(&mut self, since: f64, allow: bool) {
-        let Some(idx) = self
-            .items
-            .iter()
-            .rposition(|item| matches!(item, Item::Tool { status, .. } if !matches!(status, Some(ToolStatus::Completed | ToolStatus::Failed))))
-        else {
+    /// Exclude an approval/permission wait from the targeted tool call's start time, or mark it
+    /// declined so it records no run duration. When `call` is `None` (or empty), fall back to the
+    /// latest open tool call (approximate if multiple calls overlap).
+    fn adjust_tool_for_approval(&mut self, call: Option<&str>, since: f64, allow: bool) {
+        let call = call.filter(|id| !id.is_empty());
+        let is_open = |status: &Option<ToolStatus>| !matches!(status, Some(ToolStatus::Completed | ToolStatus::Failed));
+        let idx = match call {
+            Some(target) => self.items.iter().rposition(|item| matches!(item, Item::Tool { id, status, .. } if id == target && is_open(status))),
+            None => self.items.iter().rposition(|item| matches!(item, Item::Tool { status, .. } if is_open(status))),
+        };
+        let Some(idx) = idx else {
             return;
         };
         if self.times.len() != self.items.len() {
@@ -1278,6 +1283,25 @@ impl AgentChat {
                 let wait = (now - since).max(0.0);
                 stamp.at = (stamp.at + wait).min(now);
             }
+        }
+    }
+
+    /// Mark open tool calls waiting on unanswered permissions or held approvals as declined.
+    fn decline_waiting_tools(&mut self) {
+        let permission_calls: Vec<Option<String>> = self
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Permission { answer: None, plan: None, call, .. } => Some(call.clone()),
+                _ => None,
+            })
+            .collect();
+        let has_held = !self.held.is_empty();
+        for call in permission_calls {
+            self.adjust_tool_for_approval(call.as_deref(), 0.0, false);
+        }
+        if has_held {
+            self.adjust_tool_for_approval(None, 0.0, false);
         }
     }
 
@@ -1301,19 +1325,19 @@ impl AgentChat {
 
     /// Answer the agent's own permission question at `index` (`None`: cancelled).
     pub fn answer(&mut self, index: usize, option: Option<&str>) {
-        let (key, chosen_kind, is_plan) = {
-            let Some(Item::Permission { key, options, answer, plan, .. }) = self.items.get_mut(index) else { return };
+        let (key, chosen_kind, is_plan, call) = {
+            let Some(Item::Permission { key, options, answer, plan, call, .. }) = self.items.get_mut(index) else { return };
             if answer.is_some() {
                 return;
             }
             let chosen = option.and_then(|o| options.iter().find(|x| x.id == o));
             let label = chosen.map_or_else(|| tr!("ui.agent_chat_cancel").to_string(), |o| o.name.clone());
             *answer = Some(label);
-            (*key, chosen.map(|o| o.kind.clone()), plan.is_some())
+            (*key, chosen.map(|o| o.kind.clone()), plan.is_some(), call.clone())
         };
         if !is_plan && let Some(since) = self.times.get(index).filter(|s| s.known()).map(|s| s.at) {
             let allow = chosen_kind.as_deref().is_some_and(|k| k.starts_with("allow"));
-            self.adjust_tool_for_approval(since, allow);
+            self.adjust_tool_for_approval(call.as_deref(), since, allow);
         }
         // A plan approved with its "allow once" answer, the one that promises the user approves
         // each change: SolidCraft asks before each from now on ([`ManualEdits`]). Another yes
@@ -1519,8 +1543,8 @@ impl AgentChat {
                     self.push(Item::Plan(entries));
                 }
             }
-            Event::Permission { key, title, kind, options, reads, writes, plan, claude_tool } => {
-                return Some(Outcome::Permission(Question { key, title, kind, options, reads, writes, plan, claude_tool }));
+            Event::Permission { key, title, kind, options, reads, writes, plan, call, claude_tool } => {
+                return Some(Outcome::Permission(Question { key, title, kind, options, reads, writes, plan, call, claude_tool }));
             }
             Event::Unasked { tool } => return Some(Outcome::Unasked { tool }),
             Event::Modes { current, available } => {
@@ -1669,9 +1693,7 @@ impl AgentChat {
                 self.state = Some(if matches!(self.state(), State::Starting | State::Failed) { State::Failed } else { State::Exited });
                 self.queued = None;
                 self.steering = false;
-                if self.waiting() > 0 {
-                    self.adjust_tool_for_approval(0.0, false);
-                }
+                self.decline_waiting_tools();
                 let now = crate::now_ms();
                 let aligned = self.times.len() == self.items.len();
                 for (idx, item) in self.items.iter_mut().enumerate() {
@@ -1722,6 +1744,8 @@ struct Question {
     reads: Option<std::path::PathBuf>,
     writes: Option<std::path::PathBuf>,
     plan: Option<String>,
+    /// The tool call it asks about, when the backend names one.
+    call: Option<String>,
     /// Which of Claude Code's own tools it is about, when its adapter says ([`acp::ClaudeCalls`]).
     claude_tool: Option<String>,
 }
@@ -3771,9 +3795,7 @@ fn decline_all(app: &mut SolveApp, why: &str) {
 }
 
 fn decline_all_on(chat: &mut AgentChat, why: &str) {
-    if chat.waiting() > 0 {
-        chat.adjust_tool_for_approval(0.0, false);
-    }
+    chat.decline_waiting_tools();
     let held = std::mem::take(&mut chat.held);
     for h in held {
         for item in &mut chat.items {
@@ -3865,7 +3887,7 @@ fn in_allowed_folders(path: &std::path::Path, allowed: &[String]) -> bool {
 }
 
 fn on_permission_on(chat: &mut AgentChat, question: Question, preferences: &crate::prefs::Prefs, policy: &crate::policy::Policy, claude: bool) {
-    let Question { key, title, kind, options, reads, writes, plan, claude_tool } = question;
+    let Question { key, title, kind, options, reads, writes, plan, call, claude_tool } = question;
     let agent = chat.running_id.clone();
     let locked = policy.locks("ai_permissions");
     let attached = reads.as_deref().is_some_and(|path| chat.attached_by_path(path));
@@ -3931,7 +3953,7 @@ fn on_permission_on(chat: &mut AgentChat, question: Question, preferences: &crat
             // Nothing for the user to do, so nothing in the chat; the log keeps it.
             log::debug!("agent chat: auto-allowed {title} ({why})");
         }
-        _ => chat.push(Item::Permission { key, title, options, answer: None, plan }),
+        _ => chat.push(Item::Permission { key, title, options, answer: None, plan, call }),
     }
 }
 
@@ -4042,7 +4064,7 @@ fn approve_with_on(chat: &mut AgentChat, out_held: &mut std::collections::VecDeq
             *answer = Some(allow);
         }
     }
-    chat.adjust_tool_for_approval(h.since, allow);
+    chat.adjust_tool_for_approval(None, h.since, allow);
     if allow {
         out_held.push_back(h.req);
     } else {

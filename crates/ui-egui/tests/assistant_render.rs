@@ -58,6 +58,7 @@ fn assistant_transcript_tools_and_approvals_fit_in_both_themes() {
                     title: "Export plate.step".into(),
                     answer: None,
                     plan: None,
+                    call: None,
                     options: vec![
                         PermissionOption { id: "deny".into(), name: "Deny".into(), kind: "reject_once".into() },
                         PermissionOption { id: "always".into(), name: "Always allow".into(), kind: "allow_always".into() },

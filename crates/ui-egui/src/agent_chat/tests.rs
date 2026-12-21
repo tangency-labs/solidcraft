@@ -496,7 +496,7 @@ fn a_plan_update_replaces_the_turns_plan() {
 fn a_permission_is_answered_once() {
     let mut c = chat();
     let opts = vec![PermissionOption { id: "allow".into(), name: "Allow".into(), kind: "allow_once".into() }];
-    c.push(Item::Permission { key: 5, title: "batch".into(), options: opts, answer: None, plan: None });
+    c.push(Item::Permission { key: 5, title: "batch".into(), options: opts, answer: None, plan: None, call: None });
     assert_eq!(c.waiting(), 1);
     c.answer(0, Some("allow"));
     c.answer(0, None);
@@ -1782,6 +1782,7 @@ fn question(key: u64, title: String, kind: Option<&str>, options: Vec<Permission
         reads: reads.map(std::path::Path::to_path_buf),
         writes: None,
         plan: None,
+        call: None,
         claude_tool: None,
     }
 }
@@ -1816,6 +1817,7 @@ fn claude_code_writes_only_its_plan() {
         reads: None,
         writes: Some(path),
         plan: None,
+        call: None,
         claude_tool: None,
     };
     let answered = |script: &Script, key: u64| script.calls().iter().rev().find(|c| c.starts_with(&format!("permission: {key} "))).cloned();
@@ -1838,6 +1840,7 @@ fn claude_code_writes_only_its_plan() {
         reads: Some(path),
         writes: None,
         plan: None,
+        call: None,
         claude_tool: None,
     };
     let before = app.agent_chat.items.len();
@@ -1912,6 +1915,7 @@ fn the_plan_comes_with_the_question_that_asks_to_approve_it() {
             reads: None,
             writes: None,
             plan: Some(plan.clone()),
+            call: None,
             claude_tool: None,
         },
     );
@@ -1987,6 +1991,7 @@ fn manually_approving_a_plan_asks_before_each_change() {
             ],
             answer: None,
             plan: Some("# Plan\n\n1. Two boxes.".into()),
+            call: None,
         });
         app.agent_chat.items.len() - 1
     };
@@ -2304,6 +2309,7 @@ fn a_late_sign_in_retry_or_permission_cannot_restart_a_stopped_turn() {
         reads: None,
         writes: None,
         plan: None,
+        call: None,
         claude_tool: None,
     });
     ended(&script, "auth");
@@ -8566,6 +8572,7 @@ fn shared_assistant_header_uses_live_status_and_one_click_starts_one_new_chat() 
         options: Vec::new(),
         answer: None,
         plan: None,
+        call: None,
     });
     h.frames(2);
     let presentation = h.app.panel_runtime().unwrap().instance_presentation(&assistant).unwrap();
@@ -9024,6 +9031,7 @@ fn approval_wait_is_excluded_from_duration_and_declined_calls_have_none() {
         reads: None,
         writes: None,
         plan: None,
+        call: Some("t_perm".into()),
         claude_tool: None,
     });
     h.frames(2);
@@ -9116,6 +9124,7 @@ fn approval_wait_is_excluded_from_duration_and_declined_calls_have_none() {
         reads: None,
         writes: None,
         plan: None,
+        call: Some("t_perm_fail".into()),
         claude_tool: None,
     });
     h.frames(2);
@@ -9249,6 +9258,7 @@ fn heartbeat_elapsed_backdates_start_and_pending_completed_checks_peer_calls() {
         reads: None,
         writes: None,
         plan: None,
+        call: Some("t_clamp".into()),
         claude_tool: None,
     });
     h.frames(2);
@@ -9395,6 +9405,268 @@ fn heartbeat_elapsed_backdates_start_and_pending_completed_checks_peer_calls() {
     assert_eq!(times::duration(&find_stamp(&h.app.agent_chat, "t_busy")).as_deref(), Some("20 s"));
 }
 
+#[test]
+fn permission_answer_targets_its_named_call_without_affecting_newer_open_call() {
+    let _clock = crate::test_support::freeze_wall_clock(1_793_801_825_000.0);
+    let (mut h, script) = timed_chat();
+    let ctx = h.ctx.clone();
+    let find_stamp = |chat: &AgentChat, id: &str| {
+        let idx = chat.items.iter().position(|item| matches!(item, Item::Tool { id: x, .. } if x == id)).unwrap();
+        chat.stamp(idx)
+    };
+    let opts = || {
+        vec![
+            PermissionOption { id: "allow".into(), name: "Allow".into(), kind: "allow_once".into() },
+            PermissionOption { id: "no".into(), name: "Reject".into(), kind: "reject_once".into() },
+        ]
+    };
+
+    // 1. Declining call A while newer call B is already open leaves B untouched.
+    send(&mut h.app, &ctx, "parallel decline".into());
+    script.report(Event::Tool {
+        id: "t_a".into(),
+        title: Some("Write".into()),
+        kind: None,
+        status: Some(ToolStatus::Pending),
+        input: None,
+        output: None,
+        elapsed_ms: None,
+    });
+    script.report(Event::Permission {
+        key: 1,
+        title: "Write".into(),
+        kind: Some("edit".into()),
+        options: opts(),
+        reads: None,
+        writes: None,
+        plan: None,
+        call: Some("t_a".into()),
+        claude_tool: None,
+    });
+    h.frames(2);
+    crate::test_support::skip_wall_clock(5_000.0);
+    script.report(Event::Tool {
+        id: "t_b".into(),
+        title: Some("Bash".into()),
+        kind: None,
+        status: Some(ToolStatus::InProgress),
+        input: None,
+        output: None,
+        elapsed_ms: None,
+    });
+    h.frames(2);
+    let perm_a = h.app.agent_chat.items.iter().rposition(|i| matches!(i, Item::Permission { key: 1, .. })).unwrap();
+    crate::test_support::skip_wall_clock(15_000.0);
+    answer_permission(&mut h.app, perm_a, Some("no"));
+    script.report(Event::Tool {
+        id: "t_a".into(),
+        title: None,
+        kind: None,
+        status: Some(ToolStatus::Failed),
+        input: None,
+        output: None,
+        elapsed_ms: None,
+    });
+    h.frames(2);
+    crate::test_support::skip_wall_clock(5_000.0);
+    script.report(Event::Tool {
+        id: "t_b".into(),
+        title: None,
+        kind: None,
+        status: Some(ToolStatus::Completed),
+        input: None,
+        output: None,
+        elapsed_ms: None,
+    });
+    h.frames(2);
+    assert!(times::duration(&find_stamp(&h.app.agent_chat, "t_a")).is_none(), "declined call A keeps no duration");
+    assert!(!find_stamp(&h.app.agent_chat, "t_b").declined, "declining A must not mark B declined");
+    assert_eq!(times::duration(&find_stamp(&h.app.agent_chat, "t_b")).as_deref(), Some("20 s"));
+
+    // 2. Allowing call A after a 20 s wait excludes the wait from A only; newer call B keeps its exact run time.
+    ended(&script, "");
+    send(&mut h.app, &ctx, "parallel allow".into());
+    script.report(Event::Tool {
+        id: "t_allow_a".into(),
+        title: Some("Write".into()),
+        kind: None,
+        status: Some(ToolStatus::Pending),
+        input: None,
+        output: None,
+        elapsed_ms: None,
+    });
+    script.report(Event::Permission {
+        key: 2,
+        title: "Write".into(),
+        kind: Some("edit".into()),
+        options: opts(),
+        reads: None,
+        writes: None,
+        plan: None,
+        call: Some("t_allow_a".into()),
+        claude_tool: None,
+    });
+    h.frames(2);
+    crate::test_support::skip_wall_clock(5_000.0);
+    script.report(Event::Tool {
+        id: "t_allow_b".into(),
+        title: Some("Bash".into()),
+        kind: None,
+        status: Some(ToolStatus::InProgress),
+        input: None,
+        output: None,
+        elapsed_ms: None,
+    });
+    h.frames(2);
+    let perm_allow_a = h.app.agent_chat.items.iter().rposition(|i| matches!(i, Item::Permission { key: 2, .. })).unwrap();
+    crate::test_support::skip_wall_clock(15_000.0);
+    answer_permission(&mut h.app, perm_allow_a, Some("allow"));
+    crate::test_support::skip_wall_clock(5_000.0);
+    script.report(Event::Tool {
+        id: "t_allow_b".into(),
+        title: None,
+        kind: None,
+        status: Some(ToolStatus::Completed),
+        input: None,
+        output: None,
+        elapsed_ms: None,
+    });
+    h.frames(2);
+    crate::test_support::skip_wall_clock(2_000.0);
+    script.report(Event::Tool {
+        id: "t_allow_a".into(),
+        title: None,
+        kind: None,
+        status: Some(ToolStatus::Completed),
+        input: None,
+        output: None,
+        elapsed_ms: None,
+    });
+    h.frames(2);
+    assert_eq!(times::duration(&find_stamp(&h.app.agent_chat, "t_allow_a")).as_deref(), Some("7 s"));
+    assert_eq!(times::duration(&find_stamp(&h.app.agent_chat, "t_allow_b")).as_deref(), Some("20 s"));
+
+    // 3. A non-empty call id that matches no open call leaves other open calls untouched,
+    //    while a missing call id still falls back to the latest open call.
+    ended(&script, "");
+    send(&mut h.app, &ctx, "missing and unknown call ids".into());
+    script.report(Event::Tool {
+        id: "t_keep".into(),
+        title: Some("Bash".into()),
+        kind: None,
+        status: Some(ToolStatus::InProgress),
+        input: None,
+        output: None,
+        elapsed_ms: None,
+    });
+    script.report(Event::Permission {
+        key: 3,
+        title: "Write".into(),
+        kind: Some("edit".into()),
+        options: opts(),
+        reads: None,
+        writes: None,
+        plan: None,
+        call: Some("t_nonexistent".into()),
+        claude_tool: None,
+    });
+    h.frames(2);
+    let perm_unknown = h.app.agent_chat.items.iter().rposition(|i| matches!(i, Item::Permission { key: 3, .. })).unwrap();
+    crate::test_support::skip_wall_clock(10_000.0);
+    answer_permission(&mut h.app, perm_unknown, Some("no"));
+    script.report(Event::Tool {
+        id: "t_keep".into(),
+        title: None,
+        kind: None,
+        status: Some(ToolStatus::Completed),
+        input: None,
+        output: None,
+        elapsed_ms: None,
+    });
+    h.frames(2);
+    assert!(!find_stamp(&h.app.agent_chat, "t_keep").declined);
+    assert_eq!(times::duration(&find_stamp(&h.app.agent_chat, "t_keep")).as_deref(), Some("10 s"));
+
+    script.report(Event::Tool {
+        id: "t_fallback".into(),
+        title: Some("Bash".into()),
+        kind: None,
+        status: Some(ToolStatus::InProgress),
+        input: None,
+        output: None,
+        elapsed_ms: None,
+    });
+    script.report(Event::Permission {
+        key: 4,
+        title: "Write".into(),
+        kind: Some("edit".into()),
+        options: opts(),
+        reads: None,
+        writes: None,
+        plan: None,
+        call: None,
+        claude_tool: None,
+    });
+    h.frames(2);
+    let perm_fallback = h.app.agent_chat.items.iter().rposition(|i| matches!(i, Item::Permission { key: 4, .. })).unwrap();
+    crate::test_support::skip_wall_clock(10_000.0);
+    answer_permission(&mut h.app, perm_fallback, Some("allow"));
+    crate::test_support::skip_wall_clock(3_000.0);
+    script.report(Event::Tool {
+        id: "t_fallback".into(),
+        title: None,
+        kind: None,
+        status: Some(ToolStatus::Completed),
+        input: None,
+        output: None,
+        elapsed_ms: None,
+    });
+    h.frames(2);
+    assert_eq!(times::duration(&find_stamp(&h.app.agent_chat, "t_fallback")).as_deref(), Some("3 s"));
+
+    // 4. Exiting with an unanswered permission for call A only declines A; newer call B keeps its run time.
+    ended(&script, "");
+    send(&mut h.app, &ctx, "exit with parallel permission".into());
+    script.report(Event::Tool {
+        id: "t_exit_a".into(),
+        title: Some("Write".into()),
+        kind: None,
+        status: Some(ToolStatus::Pending),
+        input: None,
+        output: None,
+        elapsed_ms: None,
+    });
+    script.report(Event::Permission {
+        key: 5,
+        title: "Write".into(),
+        kind: Some("edit".into()),
+        options: opts(),
+        reads: None,
+        writes: None,
+        plan: None,
+        call: Some("t_exit_a".into()),
+        claude_tool: None,
+    });
+    h.frames(2);
+    crate::test_support::skip_wall_clock(5_000.0);
+    script.report(Event::Tool {
+        id: "t_exit_b".into(),
+        title: Some("Bash".into()),
+        kind: None,
+        status: Some(ToolStatus::InProgress),
+        input: None,
+        output: None,
+        elapsed_ms: None,
+    });
+    h.frames(2);
+    crate::test_support::skip_wall_clock(15_000.0);
+    script.report(Event::Exited { tail: Vec::new() });
+    h.frames(2);
+    assert!(times::duration(&find_stamp(&h.app.agent_chat, "t_exit_a")).is_none(), "unanswered call A keeps no duration on exit");
+    assert!(!find_stamp(&h.app.agent_chat, "t_exit_b").declined, "unanswered A must not mark B declined on exit");
+    assert_eq!(times::duration(&find_stamp(&h.app.agent_chat, "t_exit_b")).as_deref(), Some("15 s"));
+}
+
 /// #11986: while the agent works with nothing running, the conversation counts how long since it
 /// last said or did something, so a long think is visibly still running; anything it does starts
 /// the count again.
@@ -9415,7 +9687,7 @@ fn a_working_agent_shows_how_long_it_has_been_thinking() {
     h.frames(2);
     assert!(drawn(&h, "Thinking for 2 h 5 min") > 0);
     // Waiting for the user is not thinking.
-    h.app.agent_chat.push(Item::Permission { key: 1, title: "Write a file".into(), options: Vec::new(), answer: None, plan: None });
+    h.app.agent_chat.push(Item::Permission { key: 1, title: "Write a file".into(), options: Vec::new(), answer: None, plan: None, call: None });
     h.frames(2);
     assert!(crate::scenario::rect_of("agent_chat:thinking").is_none(), "an open question is the user's turn");
     ended(&script, "");
@@ -9800,7 +10072,7 @@ fn markdown_snapshot_keeps_attachments_and_filters_chat_cards() {
         },
         Item::Agent { thought: true, text: "secret-thought".into() },
         Item::Plan(vec![("secret-plan".into(), "pending".into())]),
-        Item::Permission { key: 1, title: "secret-permission".into(), options: Vec::new(), answer: Some("Allow".into()), plan: None },
+        Item::Permission { key: 1, title: "secret-permission".into(), options: Vec::new(), answer: Some("Allow".into()), plan: None, call: None },
         Item::Approval { id: 2, title: "secret-approval".into(), tool: "file.save".into(), answer: None },
         Item::Changes { steps: 4, summary: Vec::new(), features: Vec::new(), revision: revision.clone(), history: revision, undone: false },
         Item::Tool {
@@ -10722,7 +10994,7 @@ fn the_overview_counts_and_sorts_the_tabs_by_urgency() {
     app.docs.slot_mut(0).unwrap().agent_chat.state = Some(State::Busy);
     app.docs.slot_mut(1).unwrap().agent_chat.unread_done = true;
     app.docs.slot_mut(2).unwrap().agent_chat.state = Some(State::Failed);
-    app.agent_chat.items.push(Item::Permission { key: 1, title: "batch".into(), options: Vec::new(), answer: None, plan: None });
+    app.agent_chat.items.push(Item::Permission { key: 1, title: "batch".into(), options: Vec::new(), answer: None, plan: None, call: None });
 
     let overview = assistant_overview(&app);
     let order: Vec<(usize, Option<TabStatus>, bool)> = overview.entries.iter().map(|e| (e.index, e.status, e.active)).collect();

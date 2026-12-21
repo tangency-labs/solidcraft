@@ -940,7 +940,7 @@ pub fn parse(line: &str) -> Option<Incoming> {
                 .unwrap_or_default();
             let reads = call.and_then(read_path);
             let text = |pointer: &str| call.and_then(|c| c.pointer(pointer)).and_then(Value::as_str).map(str::to_string);
-            let (claude_tool, call_id) = (text("/_meta/claudeCode/toolName"), text("/toolCallId"));
+            let (claude_tool, call_id) = (text("/_meta/claudeCode/toolName"), text("/toolCallId").filter(|id| !id.is_empty()));
             let writes = call.and_then(write_path);
             let plan = call.and_then(plan_text);
             Some(Incoming::Permission { rpc: id.clone(), title, kind, options, reads, writes, plan, call: call_id, claude_tool })

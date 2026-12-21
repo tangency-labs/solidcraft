@@ -1736,7 +1736,14 @@ mod tests {
 
         // Busy, but paused waiting for the person to approve a permission: wakes immediately.
         app.agent_chat.state = Some(State::Busy);
-        app.agent_chat.push(Item::Permission { key: 1, title: "Run shell command".into(), options: Vec::new(), answer: None, plan: None });
+        app.agent_chat.push(Item::Permission {
+            key: 1,
+            title: "Run shell command".into(),
+            options: Vec::new(),
+            answer: None,
+            plan: None,
+            call: None,
+        });
         let (res, _rx) = wait_req(&mut app, &ctx, empty_wait());
         let reply = res.expect("wait succeeds").expect("awaiting approval returns immediately");
         assert_eq!(reply["timed_out"], false, "{reply}");
@@ -1772,7 +1779,7 @@ mod tests {
         app.agent_chat.state = Some(State::Busy);
         let (res, rx) = wait_req(&mut app, &ctx, AssistantWait { timeout_ms: Some(10_000), ..empty_wait() });
         assert!(res.expect("parked").is_none());
-        app.agent_chat.push(Item::Permission { key: 2, title: "Save part.sc".into(), options: Vec::new(), answer: None, plan: None });
+        app.agent_chat.push(Item::Permission { key: 2, title: "Save part.sc".into(), options: Vec::new(), answer: None, plan: None, call: None });
         poll_waits(&mut app, &ctx);
         let reply = rx.try_recv().expect("completed when approval requested");
         assert_eq!(reply["ok"], true, "{reply}");
@@ -1977,7 +1984,7 @@ mod tests {
         });
         chat.push(Item::Notice { text: "Shell warning".into(), error: true });
         chat.push(Item::Agent { thought: false, text: "Final summary reply".into() });
-        chat.push(Item::Permission { key: 9, title: "Export STL".into(), options: Vec::new(), answer: None, plan: None });
+        chat.push(Item::Permission { key: 9, title: "Export STL".into(), options: Vec::new(), answer: None, plan: None, call: None });
 
         // Default read: full transcript, no `model` key unless requested.
         let full = read_of(&mut app, None);

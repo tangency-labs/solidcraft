@@ -4479,6 +4479,7 @@ mod tests {
                 title: "Run solid.fillet".into(),
                 answer: None,
                 plan: None,
+                call: None,
                 options: vec![
                     PermissionOption { id: "reject".into(), name: "Deny".into(), kind: "reject_once".into() },
                     PermissionOption { id: "remember".into(), name: "Always allow".into(), kind: "allow_always".into() },
@@ -4517,6 +4518,7 @@ mod tests {
                 title: "Ready to code?".into(),
                 answer: None,
                 plan: Some("# Plan: a block with a hole\n\n1. `solid.box` 40 x 20 x 10 mm, named Block.\n2. A 5 mm hole through its centre.".into()),
+                call: None,
                 options: vec![
                     PermissionOption { id: "exit-plan-default".into(), name: "Yes, manually approve edits".into(), kind: "allow_once".into() },
                     PermissionOption { id: "reject".into(), name: "No, keep planning".into(), kind: "reject_once".into() },

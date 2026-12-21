@@ -125,6 +125,8 @@ pub enum Event {
         writes: Option<std::path::PathBuf>,
         /// The plan it asks the user to approve ([`super::acp::plan_text`]).
         plan: Option<String>,
+        /// The tool call it asks about (`toolCall.toolCallId`), when the backend names one.
+        call: Option<String>,
         /// Which of Claude Code's own tools it asks about, when the Claude adapter says
         /// ([`super::acp::ClaudeCalls`]), whatever command started it.
         claude_tool: Option<String>,
