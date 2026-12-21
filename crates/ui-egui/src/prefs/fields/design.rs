@@ -63,22 +63,20 @@ macro_rules! design_preferences {
             exports_folder: String = String::new(), PAGE_DESIGN;
             /// Fit tolerance for new interactive Forms; saved features retain their tolerance.
             forms_cad_tolerance: f64 = 0.05, PAGE_DESIGN, accept(0.000001..=1.0);
-            /// Focus the Form editor on sculpting controls and the active insertion tool.
-            forms_compact_editor: bool = false, PAGE_DESIGN => check_tr("prefs.forms_compact_editor");
             /// Show submitted Form transforms and their request status beside the viewport.
             forms_drag_feedback: bool = true, PAGE_DESIGN => check_tr("prefs.forms_drag_feedback");
             /// Use qualified native CAD faces for Form clicks on desktop.
             forms_exact_face_picking: bool = false, PAGE_DESIGN => check_tr("prefs.forms_exact_face_picking");
             /// Toggle Form elements without holding a selection modifier.
-            forms_greedy_selection: bool = false, PAGE_DESIGN => check_tr("prefs.forms_greedy_selection");
-            forms_match_adjacent:bool = false, PAGE_DESIGN => check_tr("prefs.forms_match_adjacent");
+            forms_greedy_selection: bool = false, PAGE_DESIGN => check_id_help("prefs.forms_greedy_selection", "prefs.forms_greedy_selection_tip");
+            forms_match_adjacent:bool = false, PAGE_DESIGN => check_id_help("prefs.forms_match_adjacent", "prefs.forms_match_adjacent_tip");
             /// Keep subdivision feedback during a drag; false requests fitted CAD while interacting.
             forms_mesh_while_dragging: bool = true, PAGE_DESIGN => check_tr("prefs.forms_mesh_while_dragging");
             /// Keep selected Form entities and the custom pivot when changing pick filters.
             forms_preserve_selection: bool = false, PAGE_DESIGN => check_tr("prefs.forms_preserve_selection");
             /// Drag empty viewport space to select logical Form elements. False keeps click-only selection.
             forms_region_selection: bool = true, PAGE_DESIGN => check_tr("prefs.forms_region_selection");
-            forms_surface_partition:bool = true, PAGE_DESIGN => check_tr("prefs.forms_surface_partition");
+            forms_surface_partition:bool = true, PAGE_DESIGN => check_id_help("prefs.forms_surface_partition", "prefs.forms_surface_partition_tip");
             /// GLB export writes each component occurrence as a named node holding its part's bodies, so a
             /// viewer can move each part on its own (#5296). Off: every body under the root in world
             /// coordinates, named as the model names it, as SolidCraft 0.40 wrote it.
@@ -98,7 +96,7 @@ macro_rules! design_preferences {
             hide_origin: OriginDisplay = OriginDisplay::default(), PAGE_DESIGN;
             /// Insert Design lists the designs open in other tabs, each inserted with one click, then
             /// Browse… for a file (#8570). Off: it opens the file picker at once, as before.
-            insert_lists_open_designs: bool = true, PAGE_DESIGN => check_id("settings.insert_lists_open_designs");
+            insert_lists_open_designs: bool = true, PAGE_DESIGN => check_id_help("settings.insert_lists_open_designs", "settings.insert_lists_open_designs_tip");
             /// Dragging a part a ball joint holds to a part fixed in place turns it like a trackball: by
             /// the smallest turn about the joint, on a sphere at least the part's size (`joint_drag`,
             /// #13262). Off: the grabbed point goes to the pointer and the part may spin about it, as
@@ -114,7 +112,7 @@ macro_rules! design_preferences {
             mass_unit: String = "kg".into(), PAGE_DESIGN;
             /// A saved design's tab and its Browser top row are named after its file, so a Save As or a
             /// renamed file shows (#7267). Off: both show the name stored in the design, as before.
-            names_from_file: bool = true, PAGE_DESIGN => check_id("settings.names_from_file");
+            names_from_file: bool = true, PAGE_DESIGN => check_id_help("settings.names_from_file", "settings.names_from_file_tip");
             /// After a STEP or IGES file opens, offer to stand a Y-up part up (`stand_up`).
             offer_stand_up: bool = true, PAGE_DESIGN => check_tr("ui.offer_to_stand_up_y_up_files");
             /// The X, Y and Z origin axes run through the origin to the edges of the view, both ways, so
@@ -161,7 +159,7 @@ macro_rules! design_preferences {
             up_axis: String = "z".into(), PAGE_DESIGN;
             /// A design coming back to its tab reads again the linked designs whose files changed since
             /// it last read them. Off: they wait for Update Links, as before.
-            update_changed_links: bool = true, PAGE_DESIGN => check_id("settings.update_changed_links");
+            update_changed_links: bool = true, PAGE_DESIGN => check_id_help("settings.update_changed_links", "settings.update_changed_links_tip");
             /// When SMLib's full check runs while features are computed (`diagnostics.validation`):
             /// `each_feature` (the default) checks the bodies each feature keeps once; `each_step`, as
             /// before, checks after every sweep, boolean and blend; `off` (experimental) never does.

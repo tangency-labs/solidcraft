@@ -1172,8 +1172,12 @@ fn changing_move_types_keeps_an_off_origin_rotation() {
     let mut h = translated_box();
     let mut d = h.app.dialog.take().unwrap();
     switch_type(&h.app, &mut d, FREE);
-    d.extra.insert("pivot".into(), json!([20.0, 15.0, 5.0]));
-    d.extra.insert("origin".into(), json!(["20 mm", "15 mm", "5 mm"]));
+    // Free Move keeps Translate's 10 mm along X (owner, 2026-12-17) and turns before it, so the
+    // turn about the box's centre as it stood, (10, 15, 5), lands where a turn about the moved
+    // box's centre (20, 15, 5) after the translation did.
+    assert!(matches!(&d.kind, Kind::Move { x, .. } if x == "10 mm"), "{:?}", d.kind);
+    d.extra.insert("pivot".into(), json!([10.0, 15.0, 5.0]));
+    d.extra.insert("origin".into(), json!(["10 mm", "15 mm", "5 mm"]));
     if let Kind::Move { rz, .. } = &mut d.kind {
         *rz = "90 deg".into();
     }
@@ -1911,6 +1915,43 @@ fn the_browser_move_opens_move_copy_on_the_component() {
     let d = h.app.dialog.as_ref().expect("Move/Copy opens");
     assert!(matches!(d.kind, Kind::Move { mode: FREE, .. }));
     assert_eq!(placements(d), vec![vec![occurrence]]);
+}
+
+#[test]
+fn move_copy_moves_selected_placements_from_ribbon() {
+    assert_move_copy_moves_selected_placements(|app, _| app.start("solid.move"));
+}
+
+#[test]
+fn move_copy_moves_selected_placements_from_browser() {
+    assert_move_copy_moves_selected_placements(|app, clicked| {
+        let target = crate::context_menu::Target::Occurrence { path: vec![clicked] };
+        let item = crate::context_menu::items(app, &target).into_iter().find(|item| item.id == "ui.moveOccurrence").unwrap();
+        crate::context_menu::run_item(app, &item, egui::Pos2::ZERO);
+    });
+}
+
+fn assert_move_copy_moves_selected_placements(open: impl Fn(&mut crate::SolveApp, u64)) {
+    let (mut h, first) = part_harness();
+    let second = h.app.run("occurrence.copy", json!({"occurrence":first,"translate":[50,0,0]})).unwrap()["occurrence"].as_u64().unwrap();
+    let third = h.app.run("occurrence.copy", json!({"occurrence":first,"translate":[100,0,0]})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("occurrence.move", json!({"occurrence":first,"translate":[5,0,0],"capture":false})).unwrap();
+
+    let selected = vec![occurrence(&[first]), occurrence(&[second])];
+    h.app.run("select.set", json!({"items":selected})).unwrap();
+    open(&mut h.app, second);
+    assert!(h.app.tree.capture_prompt.is_none(), "Move/Copy can continue from a pending position");
+    assert_eq!(picks(&h), selected);
+    crate::dialogs::cancel(&mut h.app);
+    assert_eq!(h.app.session.selection, selected);
+
+    open(&mut h.app, second);
+    type_x(&mut h, "10 mm");
+    press_ok(&mut h);
+    assert!(h.app.dialog.is_none());
+    assert!((placement_x(&h, first) - 15.0).abs() < 1e-6);
+    assert!((placement_x(&h, second) - 60.0).abs() < 1e-6);
+    assert!((placement_x(&h, third) - 100.0).abs() < 1e-6);
 }
 
 #[test]

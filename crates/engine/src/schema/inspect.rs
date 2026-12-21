@@ -1432,6 +1432,10 @@ pub enum Measured {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct BodyCount {
     pub body_count: usize,
+    /// What the reply says of itself, such as bodies of an assembly too large to walk whole left
+    /// out of the count. Omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Each world body's name and its definition's.
@@ -1445,6 +1449,10 @@ pub struct BodyNames {
     /// Whether more bodies follow this page; present only when `limit` or `offset` is given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub truncated: Option<bool>,
+    /// What the reply says of itself, such as bodies of an assembly too large to walk whole left
+    /// out of the list. Omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// A body by its name and its definition's.
@@ -1495,7 +1503,8 @@ pub struct MeasuredBody {
     /// The material's density; only for a body with a volume.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub density_g_cm3: Option<f64>,
-    /// Its mass (g); only for a body with a volume.
+    /// Its mass (g); only for a body with a volume, and 0 for one left out of the mass
+    /// (`body.mass`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mass_g: Option<f64>,
     /// True for a sheet metal body, whose counts are its own, with round holes as the design
