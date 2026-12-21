@@ -343,53 +343,7 @@ fn emboss(s: &mut Session, p: &Value) -> Result<Value> {
         let local = vec3(value).ok_or_else(|| bad(cmd, "`face` must be a finite point [x,y,z]"))?;
         let at = solidcraft_doc::apply_point(&s.active_component_frame(), local);
         let state = s.world_state()?;
-        let mut candidates = Vec::new();
-        // The nearest face off the point: (distance, body), for the error when none holds it.
-        let mut nearest: Option<(f64, &str)> = None;
-        for body in &state.bodies {
-            let definition = body.definition_name();
-            if !search_targets.is_empty() && !search_targets.iter().any(|n| n == definition || n == &body.name) {
-                continue;
-            }
-            let mesh = body.mesh();
-            let closest = mesh
-                .triangles
-                .iter()
-                .zip(&mesh.tri_face)
-                .filter_map(|(tri, face)| {
-                    let [a, b, c] = mesh.tri(tri)?;
-                    let n = (b - a).cross(c - a).normalized()?;
-                    let q = at - n * (at - a).dot(n);
-                    let inside = [(a, b), (b, c), (c, a)].iter().all(|(u, v)| (*v - *u).cross(q - *u).dot(n) >= -1e-9);
-                    inside.then_some(((at - a).dot(n).abs(), *face as usize))
-                })
-                .min_by(|a, b| a.0.total_cmp(&b.0));
-            match closest {
-                Some((distance, index)) if distance < (body.body.size() * 1e-3).max(1e-3) => candidates.push((body, index)),
-                Some((distance, _)) if nearest.is_none_or(|(d, _)| distance < d) => nearest = Some((distance, body.name.as_str())),
-                _ => {}
-            }
-        }
-        // #392: say what is wrong with the point, not only that it picks no single face.
-        let point = format!("[{}, {}, {}]", local.x, local.y, local.z);
-        match (candidates.as_slice(), nearest) {
-            ([], Some((d, body))) => {
-                return Err(bad(
-                    cmd,
-                    format!("`face` {point} lies on no face: the nearest, on `{body}`, is {d:.3} mm away; give a point on the face"),
-                ));
-            }
-            ([], None) => return Err(bad(cmd, format!("`face` {point} lies on no face of the target bodies"))),
-            ([_], _) => {}
-            (more, _) => {
-                let names: Vec<&str> = more.iter().map(|(b, _)| b.name.as_str()).collect();
-                return Err(bad(
-                    cmd,
-                    format!("`face` {point} lies on faces of {} bodies ({}): name one in `targets`", names.len(), names.join(", ")),
-                ));
-            }
-        }
-        let (selected, index) = candidates.first().copied().ok_or_else(|| bad(cmd, "no target face"))?;
+        let (selected, index) = emboss_face_at(&state.bodies, &search_targets, at, local, cmd)?;
         let name = selected.definition_name();
         let body = &selected.body;
         if targets.len() > 1 {
@@ -437,6 +391,49 @@ fn emboss(s: &mut Session, p: &Value) -> Result<Value> {
         },
     );
     built.map_err(|e| with_round_refusal(e, round_refusal))
+}
+
+/// The body and face an Emboss `face` point picks (#23361): the face of a target body nearest the
+/// point by exact distance, when it lies within two display chords of it. The dialog sends a
+/// point on a displayed triangle, which on a curved face lies up to one chord off the surface;
+/// the second chord is the margin. A point farther off is refused naming the nearest face.
+fn emboss_face_at<'a>(
+    bodies: &'a [solidcraft_doc::ModelBody],
+    targets: &[String],
+    at: Vec3,
+    local: Vec3,
+    cmd: &str,
+) -> Result<(&'a solidcraft_doc::ModelBody, usize)> {
+    let mut candidates = Vec::new();
+    // The nearest face off the point: (distance, body), for the error when none holds it.
+    let mut nearest: Option<(f64, &str)> = None;
+    for body in bodies {
+        let definition = body.definition_name();
+        if !targets.is_empty() && !targets.iter().any(|n| n == definition || n == &body.name) {
+            continue;
+        }
+        // By exact distance (#23361). A mesh body has no faces to emboss: it gives none.
+        let closest = body.body.nearest_face(at);
+        match closest {
+            Some((distance, index)) if distance < 2.0 * (body.body.size() * 1e-3).max(1e-3) => candidates.push((body, index)),
+            Some((distance, _)) if nearest.is_none_or(|(d, _)| distance < d) => nearest = Some((distance, body.name.as_str())),
+            _ => {}
+        }
+    }
+    // #392: say what is wrong with the point, not only that it picks no single face.
+    let point = format!("[{}, {}, {}]", local.x, local.y, local.z);
+    match (candidates.as_slice(), nearest) {
+        ([], Some((d, body))) => {
+            return Err(bad(cmd, format!("`face` {point} lies on no face: the nearest, on `{body}`, is {d:.3} mm away; give a point on the face")));
+        }
+        ([], None) => return Err(bad(cmd, format!("`face` {point} lies on no face of the target bodies"))),
+        ([_], _) => {}
+        (more, _) => {
+            let names: Vec<&str> = more.iter().map(|(b, _)| b.name.as_str()).collect();
+            return Err(bad(cmd, format!("`face` {point} lies on faces of {} bodies ({}): name one in `targets`", names.len(), names.join(", "))));
+        }
+    }
+    candidates.first().copied().ok_or_else(|| bad(cmd, "no target face"))
 }
 
 /// An Emboss the picked face refused, said with the reason the round the text lies on gave
