@@ -868,7 +868,10 @@ mod tests {
             for num in [1.0, 2.0, 3.0, 7.0, 10.0, 0.1, 1e-3, 123.456, 1e9] {
                 let r = over_square(num, den);
                 assert!(r.mul_add(den * den, -num) >= 0.0, "{num} / {den}^2 <= {r}");
-                assert!(r <= num / (den * den) * (1.0 + 1e-14), "{num} / {den}^2: {r}");
+                assert!(
+                    r <= num / (den * den) * (1.0 + 1e-14),
+                    "{num} / {den}^2: {r}"
+                );
             }
         }
         // the old form rounded the square up, which made the quotient smaller than the exact
