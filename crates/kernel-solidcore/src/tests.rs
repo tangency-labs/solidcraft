@@ -2986,7 +2986,7 @@ fn fillet_partial_mixed_arc_and_line_perimeter_run() {
 /// resolution, the intersection loop stays open, and main returned the sector unchanged
 /// (volume 20π) as success. The right cut is 479π/24 (kernel cases
 /// `booleans/23570-sector-groove-cut-by-screwed-disc-*`); until it is built (a filed follow-up)
-/// the cut is refused by name, never returned unchanged.
+/// the cut is refused by name, never returned unchanged. The tangent contact must be refused by name before radial-sector classification.
 #[test]
 fn a_cut_by_a_screwed_disc_touching_a_groove_is_refused_not_returned_unchanged() {
     let (lead, a0, turns) = (0.5, (-140f64).to_radians(), 280.0 / 360.0);
@@ -3010,12 +3010,13 @@ fn a_cut_by_a_screwed_disc_touching_a_groove_is_refused_not_returned_unchanged()
         let disc = Region2 { outer: Loop2::circle(Vec2::new(10.0, 0.0), 1.0), holes: Vec::new() };
         let ramp = sweep_helix(&at, &disc, Vec3::ZERO, Vec3::Z, lead, turns).unwrap();
         match boolean(&cut1, &ramp, BoolOp::Cut) {
-            // refused by name: the disc's wall hugs the groove's cylinders past half a turn
-            // (`screw_edge_run`), or, where that rule does not read it, a loop left open
-            Err(e) => assert!(
-                e.to_string().contains("the intersection loop is left open across the cut") || e.to_string().contains("screw-swept wall"),
-                "wall {wall}: {e}"
-            ),
+            Err(e) => {
+                let reason = e.to_string();
+                assert!(
+                    reason.contains("screw-swept wall") || reason.contains("the intersection loop is left open across the cut"),
+                    "wall {wall}: {e}"
+                );
+            }
             Ok(r) => {
                 let v = r.map(|b| measure(&b).unwrap().volume);
                 // a built cut: the same 5e-5 nets over about 85 mm^2 of walls, 6.8e-5 relative
