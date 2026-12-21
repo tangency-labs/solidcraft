@@ -1673,19 +1673,16 @@ fn draw(
     // A successful cut replaces this boundary with the shortened one below.
     let placement = crate::drawing_view::unbroken_placement(view, placing, Vec2::ZERO, CMD);
     let boundary = placement.as_ref().ok().map(|(placed, _)| placed.boundary);
-    // A section view also says which of its parts it draws uncut, and a view which overlays it leaves out.
-    let uncut_bodies = measured.as_ref().ok().and_then(|(set, ..)| set.uncut_bodies.clone());
-    let uncut = measured.as_ref().ok().and_then(|(set, ..)| set.uncut.clone());
-    let uncut = match (uncut, &uncut_bodies) {
-        (Some(why), Some(parts)) => Some(format!("{why} ({})", parts.names)),
-        (why, _) => why,
-    };
     // An offset section also says when it closed a step of its line.
-    let uncut = match (measured.as_ref().ok().and_then(|(set, ..)| set.closed.clone()), uncut) {
-        (Some(closed), Some(uncut)) => Some(format!("{closed}; {uncut}")),
-        (closed, uncut) => closed.or(uncut),
+    let closed = measured.as_ref().ok().and_then(|(set, ..)| set.closed.clone());
+    let explain = |uncut: Option<String>| {
+        let uncut = match (closed.clone(), uncut) {
+            (Some(closed), Some(uncut)) => Some(format!("{closed}; {uncut}")),
+            (closed, uncut) => closed.or(uncut),
+        };
+        view_reason(s, view, failing, uncut, overlays.iter().map(|overlay| overlay.as_ref().err().copied()))
     };
-    let why = view_reason(s, view, failing, uncut, overlays.iter().map(|overlay| overlay.as_ref().err().copied()));
+    let failure_note = measured.as_ref().ok().and_then(|(set, ..)| set.uncut.clone());
     let none = |status| Drawn {
         group: None,
         status,
@@ -1695,7 +1692,7 @@ fn draw(
         unbroken: None,
         frame: None,
         owners: None,
-        why: why.clone(),
+        why: explain(failure_note.clone()),
         uncut_bodies: None,
         hatches: Vec::new(),
         chord_mm: None,
@@ -1814,6 +1811,16 @@ fn draw(
                 }
                 Err(why) => return none(Status::Failed(why)),
             };
+            // Count skipped placements by their surviving strokes, before adding the
+            // underlay's ownerless items. The parent still reports the whole section.
+            let kept = window
+                .filter(|_| set.uncut.is_some())
+                .map(|_| drew.iter().flatten().filter_map(|&at| lines.lines.get(at).map(|line| line.shown)).collect::<BTreeSet<_>>());
+            let (uncut, uncut_bodies) = set.uncut_summary(kept.as_ref());
+            let why = explain(match (uncut, &uncut_bodies) {
+                (Some(why), Some(parts)) => Some(format!("{why} ({})", parts.names)),
+                (why, _) => why,
+            });
             let owner = |at: usize| lines.lines.get(at).map(|line| (line.shown, line.source));
             let items = std::iter::repeat_n(None, under.len()).chain(drew.into_iter().map(|at| at.and_then(owner))).collect();
             group.items.splice(0..0, under);
@@ -1827,7 +1834,7 @@ fn draw(
                 let name = set.bodies.get(*at).map_or("a body", |b| b.body.as_str());
                 format!("{name}: {why}")
             });
-            let says = why.clone().into_iter().chain(refused).chain(doubted).reduce(|a, b| format!("{a}; {b}"));
+            let says = why.into_iter().chain(refused).chain(doubted).reduce(|a, b| format!("{a}; {b}"));
             let hatches = hatched
                 .bodies
                 .iter()

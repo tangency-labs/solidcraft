@@ -6909,6 +6909,8 @@ fn a_views_state_is_in_words() {
 #[test]
 fn uncut_section_warning_is_painted_beside_the_view_without_hiding_failures() {
     use solidcraft_engine::drawing_view::UncutBodies;
+    // This test can be the first UI call in a fresh process.
+    crate::i18n::install();
     let ctx = egui::Context::default();
     let bounds_mm = Aabb2 { min: Vec2::new(200.0, -150.0), max: Vec2::new(400.0, 50.0) };
     let objects = [SheetObject { object: 7, kind: ObjectKind::View, bounds_mm, boundary_mm: None }];
@@ -6933,19 +6935,29 @@ fn uncut_section_warning_is_painted_beside_the_view_without_hiding_failures() {
         });
         for shape in &out.shapes {
             if let egui::Shape::Text(text) = &shape.shape {
-                assert!(canvas.contains(text.pos), "the section extends off screen, but its words must be visible");
+                let bounds = text.visual_bounding_rect();
+                assert!(canvas.contains_rect(bounds), "the whole label must be visible: {bounds:?} in {canvas:?}");
             }
         }
         texts(&out.shapes).join(" ")
     };
     let current = paint(&view, &[]);
-    assert!(current.contains("2") && current.contains("Pin ×2") && !current.contains("Needs update"), "{current}");
     let stale = paint(&view, &[7]);
-    assert!(stale.contains("Needs update") && stale.contains("Pin ×2"), "{stale}");
+    for label in [&current, &stale] {
+        assert!(label.contains("Warning — parts shown uncut"), "{label}");
+        assert!(label.contains("(2)"), "{label}");
+        assert!(label.contains("Pin ×2"), "{label}");
+    }
+    assert!(!current.contains("Needs update"), "{current}");
+    assert!(stale.contains("Needs update"), "{stale}");
     view.status = Status::Failed("too many lines".into());
     let failed = paint(&view, &[]);
     assert!(failed.contains("too many lines") && !failed.contains("Pin"), "{failed}");
     view.status = Status::Drawn;
+    let long = "W".repeat(32);
+    view.uncut_bodies = Some(Arc::new(UncutBodies { count: 1, names: long.clone() }));
+    let wrapped = paint(&view, &[]);
+    assert!(wrapped.contains("(1)") && wrapped.contains(&long), "{wrapped}");
     view.uncut_bodies = None;
     assert!(paint(&view, &[]).is_empty());
 }
