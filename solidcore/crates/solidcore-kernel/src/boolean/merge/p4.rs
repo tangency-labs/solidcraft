@@ -3808,11 +3808,10 @@ fn probe_operands_self_intersection(
             Some(other_orig_slots),
             MAX_FOCUS_BOXES,
         )?;
-        let opts_primary = SelfIntersectionProbeOptions {
-            max_pair_tests: DEFAULT_MAX_PAIR_TESTS,
-            max_face_slot: Some(primary_orig_slots),
-            focus_boxes: focus_primary,
-        };
+        let opts_primary = SelfIntersectionProbeOptions::default()
+            .with_max_pair_tests(DEFAULT_MAX_PAIR_TESTS)
+            .with_max_face_slot(Some(primary_orig_slots))
+            .with_focus_boxes(focus_primary);
         if let Some(hit) = find_non_adjacent_crossing(kernels.primary, primary, &opts_primary)? {
             return Ok(Some(BooleanFailure::OperandSelfIntersects {
                 face_a: hit.face_a,
@@ -3827,11 +3826,10 @@ fn probe_operands_self_intersection(
             Some(primary_orig_slots),
             MAX_FOCUS_BOXES,
         )?;
-        let opts_other = SelfIntersectionProbeOptions {
-            max_pair_tests: DEFAULT_MAX_PAIR_TESTS,
-            max_face_slot: Some(other_orig_slots),
-            focus_boxes: focus_other,
-        };
+        let opts_other = SelfIntersectionProbeOptions::default()
+            .with_max_pair_tests(DEFAULT_MAX_PAIR_TESTS)
+            .with_max_face_slot(Some(other_orig_slots))
+            .with_focus_boxes(focus_other);
         if let Some(hit) = find_non_adjacent_crossing(kernels.other(), other, &opts_other)? {
             return Ok(Some(BooleanFailure::OperandSelfIntersects {
                 face_a: hit.face_a,

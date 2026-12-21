@@ -487,11 +487,10 @@ fn probe_not_solid_operands(
         Some(Err(cancel)) if cancel.is_cancelled() => return Err(cancel),
         None | Some(Err(_)) => Vec::new(),
     };
-    let opts = SelfIntersectionProbeOptions {
-        max_pair_tests: DEFAULT_MAX_PAIR_TESTS,
-        max_face_slot: Some(primary_orig_slots),
-        focus_boxes: focus_primary,
-    };
+    let opts = SelfIntersectionProbeOptions::default()
+        .with_max_pair_tests(DEFAULT_MAX_PAIR_TESTS)
+        .with_max_face_slot(Some(primary_orig_slots))
+        .with_focus_boxes(focus_primary);
     if let Some(hit) = find_non_adjacent_crossing(k, result, &opts)? {
         return Ok(Some(BooleanFailure::OperandSelfIntersects {
             face_a: hit.face_a,
@@ -504,11 +503,8 @@ fn probe_not_solid_operands(
     // holds `b` at index 0 and `a` at index 1).
     for (idx, check) in witnesses.0.iter_mut().enumerate() {
         let in_other = idx == 0;
-        let opts = SelfIntersectionProbeOptions {
-            max_pair_tests: DEFAULT_MAX_PAIR_TESTS,
-            max_face_slot: None,
-            focus_boxes: Vec::new(),
-        };
+        let opts =
+            SelfIntersectionProbeOptions::default().with_max_pair_tests(DEFAULT_MAX_PAIR_TESTS);
         if let Some(hit) = find_non_adjacent_crossing(k, &mut check.against, &opts)? {
             return Ok(Some(BooleanFailure::OperandSelfIntersects {
                 face_a: hit.face_a,

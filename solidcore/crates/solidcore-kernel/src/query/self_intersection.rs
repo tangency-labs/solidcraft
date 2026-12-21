@@ -63,6 +63,7 @@ const DEFAULT_CRV_ANG_TOL_DEG: f64 = 15.0;
 
 /// Options bounding [`find_non_adjacent_crossing`].
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct SelfIntersectionProbeOptions {
     /// Maximum number of overlapping non-adjacent face pairs whose surfaces are intersected.
     pub max_pair_tests: usize,
@@ -86,8 +87,32 @@ impl Default for SelfIntersectionProbeOptions {
     }
 }
 
+impl SelfIntersectionProbeOptions {
+    /// Sets [`Self::max_pair_tests`].
+    #[must_use]
+    pub fn with_max_pair_tests(mut self, max_pair_tests: usize) -> Self {
+        self.max_pair_tests = max_pair_tests;
+        self
+    }
+
+    /// Sets [`Self::max_face_slot`].
+    #[must_use]
+    pub fn with_max_face_slot(mut self, max_face_slot: Option<u32>) -> Self {
+        self.max_face_slot = max_face_slot;
+        self
+    }
+
+    /// Sets [`Self::focus_boxes`].
+    #[must_use]
+    pub fn with_focus_boxes(mut self, focus_boxes: Vec<Extent3d>) -> Self {
+        self.focus_boxes = focus_boxes;
+        self
+    }
+}
+
 /// A proved transverse interior crossing between two non-adjacent faces of one B-rep.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct FaceSelfIntersection {
     /// The first face (lower arena index).
     pub face_a: FaceId,
@@ -246,8 +271,9 @@ fn collect_candidate_pairs(
     let mut focused: Vec<(usize, usize)> = Vec::new();
     let mut other: Vec<(usize, usize)> = Vec::new();
     let has_focus = !options.focus_boxes.is_empty();
+    let mut inner_steps: usize = 0;
 
-    for (pos, &i) in order.iter().enumerate() {
+    'outer: for (pos, &i) in order.iter().enumerate() {
         if pos.trailing_zeros() >= 8 {
             k.check_cancelled(OP)?;
         }
@@ -256,6 +282,10 @@ fn collect_candidate_pairs(
         };
         let max_i = axis_max(&ei.bbox, axis);
         for &j in order.iter().skip(pos + 1) {
+            inner_steps = inner_steps.wrapping_add(1);
+            if inner_steps.trailing_zeros() >= 8 {
+                k.check_cancelled(OP)?;
+            }
             let Some(ej) = entries.get(j) else {
                 continue;
             };
@@ -282,6 +312,14 @@ fn collect_candidate_pairs(
                 }
             } else if other.len() < MAX_CANDIDATE_PAIRS {
                 other.push(pair);
+            }
+            let done = if has_focus {
+                focused.len() >= MAX_CANDIDATE_PAIRS && other.len() >= MAX_CANDIDATE_PAIRS
+            } else {
+                other.len() >= MAX_CANDIDATE_PAIRS
+            };
+            if done {
+                break 'outer;
             }
         }
     }
@@ -446,29 +484,35 @@ fn verify_curve_crossing(
         let (Ok(p1), Ok(p2)) = (s1.evaluate_point(k, uv1), s2.evaluate_point(k, uv2)) else {
             continue;
         };
-        if !is_finite_point(p1) || !is_finite_point(p2) || p1.distance(p2) > 2.0 * approx_tol {
+        let tol_2 = 2.0 * approx_tol;
+        if !tol_2.is_finite()
+            || !is_finite_point(p1)
+            || !is_finite_point(p2)
+            || p1.distance(p2) > tol_2
+        {
             continue;
         }
         if !normals_cross_transversely(k, s1, uv1, s2, uv2)? {
             continue;
         }
-        if !matches!(
-            face_classify_uv(k, brep, ea.face, uv1),
-            Ok(PointClassType::Face)
-        ) {
-            continue;
+        match face_classify_uv(k, brep, ea.face, uv1) {
+            Ok(PointClassType::Face) => {}
+            Err(e) if e.is_cancelled() => return Err(e),
+            Ok(_) | Err(_) => continue,
         }
-        if !matches!(
-            face_classify_uv(k, brep, eb.face, uv2),
-            Ok(PointClassType::Face)
-        ) {
-            continue;
+        match face_classify_uv(k, brep, eb.face, uv2) {
+            Ok(PointClassType::Face) => {}
+            Err(e) if e.is_cancelled() => return Err(e),
+            Ok(_) | Err(_) => continue,
         }
         let mid = Point3::new(
-            0.5 * (p1.x + p2.x),
-            0.5 * (p1.y + p2.y),
-            0.5 * (p1.z + p2.z),
+            p1.x + 0.5 * (p2.x - p1.x),
+            p1.y + 0.5 * (p2.y - p1.y),
+            p1.z + 0.5 * (p2.z - p1.z),
         );
+        if !is_finite_point(mid) {
+            continue;
+        }
         if clear_of_boundary_edges(k, brep, &ea.edges, mid, approx_tol)?
             && clear_of_boundary_edges(k, brep, &eb.edges, mid, approx_tol)?
         {
@@ -567,6 +611,7 @@ fn clear_of_boundary_edges(
     approx_tol: f64,
 ) -> Result<bool> {
     for &edge_id in edges {
+        k.check_cancelled(OP)?;
         let edge_tol = brep.edge(edge_id)?.tolerance;
         let tol = if edge_tol.is_finite() && edge_tol > 0.0 {
             edge_tol.max(approx_tol)
@@ -574,6 +619,9 @@ fn clear_of_boundary_edges(
             approx_tol
         };
         let clearance = BOUNDARY_CLEARANCE_FACTOR * tol;
+        if !clearance.is_finite() {
+            return Ok(false);
+        }
         match query_edge::closest_point(k, brep, edge_id, point) {
             Ok(Some(hit)) => {
                 if !hit.distance.is_finite() || hit.distance <= clearance {
@@ -753,23 +801,27 @@ mod tests {
         assert!(hit.at.x.abs() < 5.0, "{:?}", hit.at);
 
         // Zero budget skips all pair tests.
-        let zero = SelfIntersectionProbeOptions {
-            max_pair_tests: 0,
-            ..SelfIntersectionProbeOptions::default()
-        };
+        let zero = SelfIntersectionProbeOptions::default().with_max_pair_tests(0);
         assert_eq!(
             find_non_adjacent_crossing(&k, &mut brep, &zero).unwrap(),
             None
         );
 
         // Slot cap excluding f2 skips the pair.
-        let capped = SelfIntersectionProbeOptions {
-            max_face_slot: Some(f1.max(f2).index()),
-            ..SelfIntersectionProbeOptions::default()
-        };
+        let capped =
+            SelfIntersectionProbeOptions::default().with_max_face_slot(Some(f1.max(f2).index()));
         assert_eq!(
             find_non_adjacent_crossing(&k, &mut brep, &capped).unwrap(),
             None
         );
+
+        // Cancellation propagates immediately as Cancelled rather than Ok(None).
+        let token = crate::kernel::CancelToken::new();
+        token.cancel();
+        k.set_cancel_token(Some(token));
+        let err =
+            find_non_adjacent_crossing(&k, &mut brep, &SelfIntersectionProbeOptions::default())
+                .unwrap_err();
+        assert!(err.is_cancelled(), "expected Cancelled, got {err:?}");
     }
 }

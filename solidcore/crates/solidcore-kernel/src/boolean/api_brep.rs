@@ -1318,11 +1318,10 @@ fn maybe_operand_self_intersects(
         };
         let edit = brep.editing_enabled();
         brep.set_editing_enabled(false);
-        let opts = SelfIntersectionProbeOptions {
-            max_pair_tests: DEFAULT_MAX_PAIR_TESTS,
-            max_face_slot: Some(max_slot),
-            focus_boxes: focus,
-        };
+        let opts = SelfIntersectionProbeOptions::default()
+            .with_max_pair_tests(DEFAULT_MAX_PAIR_TESTS)
+            .with_max_face_slot(Some(max_slot))
+            .with_focus_boxes(focus);
         let probed = find_non_adjacent_crossing(k, brep, &opts);
         brep.set_editing_enabled(edit);
         match probed {
