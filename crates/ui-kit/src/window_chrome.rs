@@ -481,6 +481,8 @@ const BUTTONS: [PointerButton; 3] = [PointerButton::Primary, PointerButton::Seco
 /// and Wayland does not let it leave at all. So a pointer that left with a button held and comes
 /// back with no motion reported outside lost that press to the system (a compositor gesture or
 /// grab took the release), and a press of a button egui still holds means its release was lost.
+/// A leave reported while the pointer is already outside (Windows reports a drag's leave twice)
+/// is the platform following the drag, not a lost release.
 /// Either way the stale press is let go first, away from where it was pressed so it is no click.
 fn release_lost_presses(ctx: &egui::Context, raw: &mut egui::RawInput, pen_touches: &[egui::TouchId]) {
     let window = raw.screen_rect.unwrap_or_else(|| ctx.viewport_rect());
@@ -497,7 +499,10 @@ fn release_lost_presses(ctx: &egui::Context, raw: &mut egui::RawInput, pen_touch
     let mut pending = std::mem::take(&mut raw.events).into_iter().peekable();
     while let Some(event) = pending.next() {
         match &event {
-            egui::Event::PointerGone => left_holding = !held.is_empty(),
+            // Only a pointer last seen inside: one already reported outside is followed by the
+            // platform, whose leave can come twice (Windows sends it on the way out and again
+            // from its leave notice, after the motion outside, #35589).
+            egui::Event::PointerGone => left_holding = !held.is_empty() && window.contains(at),
             egui::Event::PointerMoved(p) => {
                 if left_holding && !held.is_empty() && window.contains(*p) {
                     release_all(&mut held, at, &mut events);
@@ -1583,6 +1588,34 @@ mod tests {
         h.frame(vec![Event::PointerGone, Event::PointerMoved(pos2(450.0, 60.0))], true, |_| {});
         assert!(!released(&h.frame(vec![Event::PointerMoved(pos2(300.0, 60.0))], true, |_| {})));
         assert!(h.ctx.input(|i| i.pointer.primary_down()));
+    }
+
+    /// #35589: Windows reports a drag's way out twice, once as the pointer crosses the window's
+    /// edge (followed by its motion outside) and again, later, from the system's leave notice.
+    /// The pointer was already reported outside, so the platform is following the drag: coming
+    /// back inside, the button is still held, in one frame or spread over several.
+    #[test]
+    fn a_drag_tracked_outside_stays_held_when_its_leave_is_reported_again() {
+        let released = |events: &[Event]| events.iter().any(|e| matches!(e, Event::PointerButton { pressed: false, .. }));
+        let mut h = Hooked::new();
+        h.frame(h.press(pos2(50.0, 60.0), Default::default()), true, |_| {});
+        h.frame(vec![Event::PointerGone, Event::PointerMoved(pos2(450.0, 60.0))], true, |_| {});
+        h.frame(vec![Event::PointerGone], true, |_| {});
+        assert!(!released(&h.frame(vec![Event::PointerMoved(pos2(300.0, 60.0))], true, |_| {})), "back inside, still held");
+        assert!(h.ctx.input(|i| i.pointer.primary_down()));
+        let mut h = Hooked::new();
+        h.frame(h.press(pos2(50.0, 60.0), Default::default()), true, |_| {});
+        let out_and_back =
+            vec![Event::PointerGone, Event::PointerMoved(pos2(-20.0, 60.0)), Event::PointerGone, Event::PointerMoved(pos2(30.0, 60.0))];
+        assert!(!released(&h.frame(out_and_back, true, |_| {})), "the same in one frame");
+        assert!(h.ctx.input(|i| i.pointer.primary_down()));
+        // Let go of where it is, as ever.
+        h.frame(
+            vec![Event::PointerButton { pos: pos2(30.0, 60.0), button: PointerButton::Primary, pressed: false, modifiers: Default::default() }],
+            true,
+            |_| {},
+        );
+        assert!(!h.ctx.input(|i| i.pointer.primary_down()));
     }
 
     #[test]
