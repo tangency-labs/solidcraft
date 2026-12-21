@@ -1468,4 +1468,5 @@ includes Model › Sketch › New Sketch, and `parameters.change` includes Confi
 An empty list means the command has no ribbon placement. These defaults precede
 user customisation and responsive overflow. The existing `label`, `tab`, and
 `panel` fields retain the command's own label and legacy categories; they do not
-describe ribbon placement. MCP field projections can omit `ribbon`.
+describe ribbon placement. MCP field projections can select `ribbon`, for example
+with `fields: ["id", "ribbon"]`.
