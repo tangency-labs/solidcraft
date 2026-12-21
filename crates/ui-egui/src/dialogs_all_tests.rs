@@ -3700,6 +3700,7 @@ fn picked_geometry_list_resolves_only_visible_labels() {
                     turn: None,
                     flip: None,
                 }),
+                colour: None,
             };
             crate::tool_form::render(ui, [Field::accessory("test_pick", Accessory::GeometryPick(&pick, &mut outcome))]);
         });
