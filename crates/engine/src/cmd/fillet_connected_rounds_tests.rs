@@ -1093,6 +1093,14 @@ fn too_many_edges_name_the_count_and_the_limit() {
         let over = json!({"edges": vec![index("Block", 0); limit + 1], "radius": 1, "distance": 1});
         let e = super::edge_points(&s, &over, cmd).map(|_| ()).unwrap_err().to_string();
         assert!(e.contains("1001 edges") && e.contains("at most 1000"), "{cmd}: {e}");
+        // The strict schema draws the line at the same count, with the same words.
+        let about_edges =
+            |p: &Value| -> Vec<String> { crate::schema::issues(cmd, p).into_iter().map(|i| i.message).filter(|m| m.contains("edges")).collect() };
+        assert!(about_edges(&full).is_empty(), "{cmd}: {:?}", about_edges(&full));
+        let strict = about_edges(&over);
+        assert!(strict.iter().any(|m| m.contains("1001 edges") && m.contains("at most 1000")), "{cmd}: {strict:?}");
+        let strict = about_edges(&json!({"edges": [], "radius": 1, "distance": 1}));
+        assert!(strict.iter().any(|m| m.contains("select 1…1000 edges")), "{cmd}: {strict:?}");
     }
     // An empty list keeps its words: nothing is picked yet.
     let e = super::edge_points(&s, &json!({"edges": [], "distance": 1}), "solid.chamfer").map(|_| ()).unwrap_err().to_string();
