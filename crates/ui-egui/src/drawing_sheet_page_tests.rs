@@ -1689,27 +1689,6 @@ fn a_view_waiting_for_its_first_lines_says_projecting() {
 }
 
 #[test]
-fn dimension_tool_places_a_view_edge_length() {
-    let (mut h, front) = plate_sheet();
-    let existing = h.app.session.drawing("drawing.inspect").unwrap().dimensions[0].id;
-    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
-    h.frames(4);
-    let screen = |x: f32, y: f32| {
-        let paper = crate::scenario::rect_of("sheet:paper").unwrap();
-        [paper.left() + paper.width() * x / 420.0, paper.bottom() - paper.height() * y / 297.0]
-    };
-    h.step(&json!({"click": screen(140.0, 175.0)})).unwrap();
-    assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().dimensions.len(), 1);
-    h.frames(4);
-    h.step(&json!({"click": screen(140.0, 163.0)})).unwrap();
-    let drawing = h.app.session.drawing("drawing.inspect").unwrap();
-    assert_eq!(drawing.dimensions.len(), 2);
-    let placed = drawing.dimensions.iter().find(|dimension| dimension.id != existing).unwrap();
-    assert_eq!(solidcraft_engine::doc::ids::encode(placed.view), front);
-    assert!((placed.offset_mm.abs() - 12.0).abs() < 0.75, "offset was {} mm", placed.offset_mm);
-}
-
-#[test]
 fn dimension_tool_places_text_below_the_paper() {
     let (mut h, front) = plate_sheet();
     set_navigation_zoom(&mut h.app, 0.2);
@@ -1728,6 +1707,27 @@ fn dimension_tool_places_text_below_the_paper() {
     assert!(text.y < 0.0, "dimension text at {text:?}");
     h.app.run("edit.undo", json!({})).unwrap();
     assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().dimensions.len(), 1);
+}
+
+#[test]
+fn dimension_tool_places_a_view_edge_length() {
+    let (mut h, front) = plate_sheet();
+    let existing = h.app.session.drawing("drawing.inspect").unwrap().dimensions[0].id;
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
+    h.frames(4);
+    let screen = |x: f32, y: f32| {
+        let paper = crate::scenario::rect_of("sheet:paper").unwrap();
+        [paper.left() + paper.width() * x / 420.0, paper.bottom() - paper.height() * y / 297.0]
+    };
+    h.step(&json!({"click": screen(140.0, 175.0)})).unwrap();
+    assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().dimensions.len(), 1);
+    h.frames(4);
+    h.step(&json!({"click": screen(140.0, 163.0)})).unwrap();
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+    assert_eq!(drawing.dimensions.len(), 2);
+    let placed = drawing.dimensions.iter().find(|dimension| dimension.id != existing).unwrap();
+    assert_eq!(solidcraft_engine::doc::ids::encode(placed.view), front);
+    assert!((placed.offset_mm.abs() - 12.0).abs() < 0.75, "offset was {} mm", placed.offset_mm);
 }
 
 /// The plate's sheet with a hole 12 across through the plate's middle, seen face on in the front
