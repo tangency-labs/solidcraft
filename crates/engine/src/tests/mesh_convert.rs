@@ -84,6 +84,62 @@ fn reduction_reports_actual_count_for_a_noisy_mesh() {
 }
 
 #[test]
+fn reduction_reports_zero_area_cleanup_without_editing_the_source() {
+    let mut s = subdivided_box();
+    let FeatureKind::MeshImport { meshes, .. } = &mut s.doc_mut().features[0].kind else { panic!("mesh") };
+    let m = &mut meshes[0];
+    let mut positions = m.positions.to_vec();
+    let extra = (positions.len() / 3) as u32;
+    positions.extend([20., 0., 0., 21., 0., 0., 22., 0., 0.]);
+    m.positions = positions.into();
+    let mut triangles = m.triangles.to_vec();
+    triangles.extend([extra, extra + 1, extra + 2]);
+    m.triangles = triangles.into();
+    s.refresh();
+    let reply = run(&mut s, "mesh.reduce", json!({"body":"Mesh","percentage":40}));
+    assert!(reply["warning"].as_str().unwrap().contains("removed 1 zero-area triangle"));
+    let state = s.model.state();
+    let original = state.body("Mesh").unwrap().body.triangle_mesh().unwrap().1.len();
+    assert_eq!(original, 6 * 32 + 1);
+    assert_eq!(reply["original_triangles"], original);
+    let reduced = &state.body(reply["created_bodies"][0].as_str().unwrap()).unwrap().body;
+    assert!(reduced.is_closed_mesh());
+}
+
+#[test]
+fn reduction_refusal_identifies_the_original_uncertain_triangle() {
+    let mut s = subdivided_box();
+    let FeatureKind::MeshImport { meshes, .. } = &mut s.doc_mut().features[0].kind else { panic!("mesh") };
+    let m = &mut meshes[0];
+    let mut positions = m.positions.to_vec();
+    let extra = (positions.len() / 3) as u32;
+    positions.extend([20., 0., 0., 21., 0., 0., 22., 0., 0.]);
+    positions.extend([0., 0., 30., 1e-170, 0., 30., 0., 1e-170, 30.]);
+    m.positions = positions.into();
+    let mut triangles = m.triangles.to_vec();
+    triangles.extend([extra, extra + 1, extra + 2]);
+    let original_index = triangles.len() / 3;
+    let vertices = [extra + 3, extra + 4, extra + 5];
+    triangles.extend(vertices);
+    m.triangles = triangles.into();
+    s.refresh();
+    // Mesh import can weld and renumber vertices. Check against the indexed
+    // mesh on the body, which is what Reduce Mesh actually receives.
+    let state_before = s.model.state();
+    let (_, original_triangles) = state_before.body("Mesh").unwrap().body.triangle_mesh().unwrap();
+    let original_triangles = original_triangles.to_vec();
+    assert_eq!(original_triangles.len(), original_index + 1);
+    let original_vertices = original_triangles[original_index];
+    let error = s.execute("mesh.reduce", &json!({"body":"Mesh","percentage":40})).unwrap_err();
+    let expected = format!("numerically uncertain triangle at input index {original_index} (zero-based), vertices {original_vertices:?}");
+    assert!(error.to_string().contains(&expected), "expected {expected}; got {error}");
+    let state = s.model.state();
+    let triangles_after = state.body("Mesh").unwrap().body.triangle_mesh().unwrap().1;
+    assert_eq!(triangles_after, original_triangles.as_slice());
+    assert!(state.body("Mesh Reduced").is_none());
+}
+
+#[test]
 fn reduction_uses_source_component_and_its_placements() {
     let path = std::env::temp_dir().join(format!("solidcraft-reduce-placed-{}.stl", std::process::id()));
     let mut source = subdivided_box();
@@ -1609,6 +1665,24 @@ fn open_names_an_unsupported_file_instead_of_the_design_readers_complaint() {
         assert!(error.contains(&format!("can't open .{ext} files")), "{error}");
         assert!(error.contains("export STEP") && error.contains("importer plugin") && error.contains("Preferences › Plugins"), "{error}");
     }
+    // #33751: of a file that is no design at all, the message ends at the advice, without what the
+    // design reader's first check (of embedded HDR images) made of it.
+    let html = &b"<!DOCTYPE html><html><body>x</body></html>"[..];
+    for (name, bytes) in [
+        ("page.html", html),
+        ("bom.html", b"\xef\xbb\xbf<html></html>"),
+        ("note.rtf", b"{\\rtf1 x}"),
+        ("empty.dat", b""),
+        ("binary.dat", b"\xff\xfe\x00\x01"),
+    ] {
+        let error = s.execute("doc.open", &json!({"path": write(name, bytes)})).unwrap_err().to_string();
+        assert!(error.contains("can't open .") && error.ends_with("(Preferences › Plugins)"), "{name}: {error}");
+    }
+    // A damaged design under another name still says what is wrong with it, and a DWG what to do.
+    let cut = s.execute("doc.open", &json!({"path": write("cut.bak", b"{\"format\": \"solidcraft/1\", ")})).unwrap_err().to_string();
+    assert!(cut.contains("can't open .bak files") && cut.contains("EOF while parsing"), "{cut}");
+    let dwg = s.execute("doc.open", &json!({"path": write("plan.bak2", b"AC1032\0\0\0\0")})).unwrap_err().to_string();
+    assert!(dwg.contains("this is a DWG file"), "{dwg}");
     let broken = s.execute("doc.open", &json!({"path": write("broken.sc", b"PK\x03\x04not a design")})).unwrap_err().to_string();
     assert!(!broken.contains("can't open"), "{broken}");
     for missing_native in ["missing.scprt", "missing.scasm", "missing.scdwg"] {

@@ -1,1 +1,0 @@
-blend: extend torus tube sides with the requested non-Natural continuity while keeping round-the-axis sides on the torus, and guard analytic/ball extensions against knot-fixup merging (#32441)

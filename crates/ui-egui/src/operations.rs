@@ -209,7 +209,10 @@ fn command_name(id: &str) -> String {
 pub fn current(app: &SolveApp) -> Vec<Row> {
     let mut rows = Vec::new();
     // The bodies of a design just opened, meshed for the view.
-    if let Some((done, total)) = crate::open_meshing::progress(app) {
+    // The live staged preview already has a cancellable file row.
+    if !crate::file_load::browser_preview(app)
+        && let Some((done, total)) = crate::open_meshing::progress(app)
+    {
         rows.push(Row { steps: Some((done, total)), ..Row::new("meshing".into(), tr!("operations.meshing").to_string()) });
     }
     // A drawing being read for the Insert SVG/DXF window before its placement window opens.

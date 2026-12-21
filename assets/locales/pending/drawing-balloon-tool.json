@@ -10,7 +10,7 @@
   "ar": {
     "ui.drawing_balloon.parts_list": "قائمة الأجزاء {number} · {sheet}",
     "ui.drawing_balloon_tool.not_component": "يحتاج البالون إلى جزء موضوع كمكوّن. هذه الحافة على جسم التصميم نفسه.",
-    "ui.drawing_balloon_tool.pick": "انقر على حافة جزء في المسقط.",
+    "ui.drawing_balloon_tool.pick": "انقر على حافة جزء في مسقط.",
     "ui.drawing_balloon_tool.place": "انقر على الورقة لوضع البالون.",
     "ui.drawing_panel.balloon": "بالون",
     "ui.drawing_panel.number": "الرقم"

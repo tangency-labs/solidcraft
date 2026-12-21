@@ -1,5 +1,6 @@
 use super::*;
 use crate::{scenario::Harness, ui_kit::LayoutMode};
+use solidcraft_engine::doc::ids::ObjectId;
 
 use crate::ui_kit::toast::{
     self, Action as ToastKind, Lead as ToastLead, action_spots as toast_action_spots, action_spots_trailing as toast_action_spots_trailing,
@@ -78,8 +79,9 @@ fn thickness_details_edit_each_limit_in_mm() {
     h.app.run("inspect.thickness", json!({"min":2})).unwrap();
     let effect = h.app.session.status_items().remove(0);
     let details = crate::viewport_details::description(&h.app, &effect);
-    assert_eq!(details.settings.len(), 3);
-    assert_eq!(details.key.len(), 3);
+    assert_eq!(details.settings.len(), 6);
+    assert_eq!(details.key.len(), 4);
+    assert!(details.key[0].pattern, "below-min legend row is hatched");
     // Without a thickest wall the card shows where the colours end: twice the thinnest.
     assert!(matches!(details.settings[1].value, V::Check(false)));
     assert!(matches!(details.settings[2].value, V::Length { value, .. } if value == 4.0));
@@ -89,16 +91,37 @@ fn thickness_details_edit_each_limit_in_mm() {
     let params = crate::viewport_details::edit_params(&h.app, &effect, "max", &inch).unwrap();
     assert_eq!(params, json!({"min": "2 mm", "max": "25.4 mm"}));
     h.app.run(&effect.command, params).unwrap();
-    assert_eq!(h.app.session.analysis, Some(solidcraft_engine::SurfaceAnalysis::Thickness { min: 2.0, max: Some(25.4) }));
+    assert_eq!(
+        h.app.session.analysis,
+        Some(solidcraft_engine::SurfaceAnalysis::Thickness {
+            min: 2.0,
+            max: Some(25.4),
+            method: solidcraft_engine::ThicknessMethod::Ray,
+            focus: false,
+            edge_margin: 0.0,
+        })
+    );
     let effect = h.app.session.status_items().remove(0);
+    let with_max = crate::viewport_details::description(&h.app, &effect);
+    assert_eq!(with_max.key.len(), 5, "above-max hatched row appears when max is set");
+    assert!(with_max.key[4].pattern, "above-max legend row is hatched");
     let params = crate::viewport_details::edit_params(&h.app, &effect, "min", &V::Length { value: 1.5, units: "mm".into(), decimals: 2 }).unwrap();
     assert_eq!(params, json!({"min": "1.5 mm", "max": "25.4 mm"}));
     // Unchecking the limit takes the thickest wall away and keeps the thinnest.
-    assert!(matches!(crate::viewport_details::description(&h.app, &effect).settings[1].value, V::Check(true)));
+    assert!(matches!(with_max.settings[1].value, V::Check(true)));
     let params = crate::viewport_details::edit_params(&h.app, &effect, "limit", &V::Check(false)).unwrap();
     assert_eq!(params, json!({"min": "2 mm"}));
     h.app.run(&effect.command, params).unwrap();
-    assert_eq!(h.app.session.analysis, Some(solidcraft_engine::SurfaceAnalysis::Thickness { min: 2.0, max: None }));
+    assert_eq!(
+        h.app.session.analysis,
+        Some(solidcraft_engine::SurfaceAnalysis::Thickness {
+            min: 2.0,
+            max: None,
+            method: solidcraft_engine::ThicknessMethod::Ray,
+            focus: false,
+            edge_margin: 0.0,
+        })
+    );
 }
 
 #[test]
@@ -350,6 +373,42 @@ fn section_details_offset_steps_with_the_wheel_when_value_stepping_is_on() {
             assert_eq!(h.app.cam, cam, "the view did not zoom");
         } else {
             assert_eq!(offset(&h), 4.0, "stepping off leaves the Offset");
+        }
+    }
+}
+
+#[test]
+fn section_details_offset_hover_steps_without_focus_when_value_stepping_is_on() {
+    let offset = |h: &Harness| match h.app.session.status_items()[0].setting {
+        solidcraft_engine::status_items::StatusSetting::Section { origin_mm, .. } => origin_mm[2],
+        _ => panic!("a section setting"),
+    };
+    for on in [false, true] {
+        let mut h = Harness::new();
+        h.app.preferences.step_values = on;
+        h.app.run("inspect.section", json!({"plane":"XY","at":4})).unwrap();
+        h.frames(3);
+        let owner = crate::viewport_status::identity(&h.app.session.status_items()[0]);
+        h.step(&json!({"click":{"handle":format!("viewport_status:{owner}:setting")}})).unwrap();
+        h.frames(3);
+        // Surrender focus from the Offset field so we test unfocused hover-scrolling.
+        if let Some(focused) = h.ctx.memory(|m| m.focused()) {
+            h.ctx.memory_mut(|m| m.surrender_focus(focused));
+        }
+        h.frames(2);
+        let rect = crate::scenario::rect_of("details:field:offset").unwrap();
+        let (x, y) = (rect.center().x, rect.center().y);
+        let cam = h.app.cam;
+        h.call("ui.scroll", json!({"x": x, "y": y, "delta": 40.0}));
+        h.frames(3);
+        if on {
+            assert!((offset(&h) - 4.5).abs() < 1e-6, "hover notch up steps unfocused Offset by 0.5, got {}", offset(&h));
+            h.call("ui.scroll", json!({"x": x, "y": y, "delta": -80.0}));
+            h.frames(3);
+            assert!((offset(&h) - 3.5).abs() < 1e-6, "two hover notches down step by 1.0, got {}", offset(&h));
+            assert_eq!(h.app.cam, cam, "the view did not zoom");
+        } else {
+            assert_eq!(offset(&h), 4.0, "stepping off leaves unfocused Offset unchanged");
         }
     }
 }
@@ -3422,7 +3481,7 @@ fn a_long_note_wraps_inside_its_box() {
 }
 
 /// The notes on the design, as `note.list` reads them back: (id, anchor, text, hidden).
-fn listed_notes(h: &mut Harness) -> Vec<(u64, [f64; 3], String, bool)> {
+fn listed_notes(h: &mut Harness) -> Vec<(ObjectId, [f64; 3], String, bool)> {
     let list = h.app.session.execute("note.list", &json!({})).unwrap();
     list["notes"]
         .as_array()
@@ -3430,7 +3489,12 @@ fn listed_notes(h: &mut Harness) -> Vec<(u64, [f64; 3], String, bool)> {
         .flatten()
         .map(|n| {
             let a = |i: usize| n["anchor"][i].as_f64().unwrap_or(f64::NAN);
-            (n["id"].as_u64().unwrap_or(0), [a(0), a(1), a(2)], n["text"].as_str().unwrap_or("").to_string(), n["hidden"].as_bool().unwrap_or(false))
+            (
+                ObjectId::from_json(&n["id"]).unwrap_or(ObjectId::numbered(0)),
+                [a(0), a(1), a(2)],
+                n["text"].as_str().unwrap_or("").to_string(),
+                n["hidden"].as_bool().unwrap_or(false),
+            )
         })
         .collect()
 }

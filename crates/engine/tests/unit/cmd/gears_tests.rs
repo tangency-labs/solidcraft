@@ -310,6 +310,72 @@ fn a_double_helical_gear_is_one_body_of_two_mirrored_halves() {
     assert!(b[0]["bbox"]["min"][2].as_f64().unwrap_or(1.0).abs() < 1e-6);
 }
 
+/// The volume and z extent of the body named `name`.
+fn body_volume_and_height(s: &mut Session, name: &str) -> (f64, f64, f64) {
+    let b = bodies(s).into_iter().find(|b| b["name"] == name).unwrap_or_default();
+    let z = |end: &str| b["bbox"][end][2].as_f64().unwrap_or(f64::NAN);
+    (b["volume_mm3"].as_f64().unwrap_or(0.0), z("min"), z("max"))
+}
+
+/// Each body's volume and z extent, in the design's order.
+fn volumes_and_heights(s: &mut Session) -> Vec<(f64, f64, f64)> {
+    let z = |b: &Value, end: &str| b["bbox"][end][2].as_f64().unwrap_or(f64::NAN);
+    bodies(s).iter().map(|b| (b["volume_mm3"].as_f64().unwrap_or(0.0), z(b, "min"), z(b, "max"))).collect()
+}
+
+#[test]
+fn a_double_helical_gear_mirrors_its_own_half_not_a_body_already_in_the_design() {
+    // The mirror once named the first body in the design: here the box, mirrored onto itself,
+    // leaving the gear one half high.
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 10, "center": [100, 0, 5], "body_name": "Box"}));
+    let (box_volume, _, _) = body_volume_and_height(&mut s, "Box");
+    let mut twin = crate::session();
+    run(&mut twin, "gear.insert", json!({"module": 2, "teeth": 20, "face_width": 10}));
+    let straight = volume(&mut twin);
+    run(&mut s, "gear.insert", json!({"module": 2, "teeth": 20, "face_width": 10, "helix_angle": 25, "double_helical": true}));
+    let b = bodies(&mut s);
+    assert_eq!(b.len(), 2, "{b:?}");
+    let (v, _, top) = body_volume_and_height(&mut s, "Box");
+    assert!((v - box_volume).abs() < 1e-9 * box_volume && (top - 10.0).abs() < 1e-9, "{v} {top}");
+    let gear = b.iter().find(|x| x["name"] != "Box").and_then(|x| x["name"].as_str()).unwrap_or_default().to_string();
+    let (v, low, top) = body_volume_and_height(&mut s, &gear);
+    // Both halves: the straight twin's volume over the whole face width.
+    assert!((v - straight).abs() < 0.005 * straight, "{v} vs {straight}");
+    assert!(low.abs() < 1e-6 && (top - 10.0).abs() < 1e-6, "{low}..{top}");
+}
+
+#[test]
+fn editing_a_double_helical_gear_mirrors_the_new_half_not_the_old_gear() {
+    // An edit first builds the saved gear in a throwaway copy of the design, which still holds the
+    // old gear, to learn its feature kinds. A mirror naming the first body in the design united the
+    // old whole gear with its own mirror image there, and left the copy's new gear one half high.
+    let mut twin = crate::session();
+    run(&mut twin, "gear.insert", json!({"module": 2, "teeth": 20, "face_width": 10}));
+    let straight = volume(&mut twin);
+    let mut s = crate::session();
+    let gear = json!({"module": 2, "teeth": 20, "face_width": 10, "helix_angle": 20, "double_helical": true, "name": "G"});
+    run(&mut s, "gear.insert", gear.clone());
+    // What the edit's probe builds: the same gear again beside the whole old one. Each is both
+    // halves, the straight twin's volume over the whole face width.
+    let mut probe = s.scratch();
+    run(&mut probe, "gear.insert", gear);
+    let both = volumes_and_heights(&mut probe);
+    assert_eq!(both.len(), 2, "{both:?}");
+    for (v, low, top) in both {
+        assert!((v - straight).abs() < 0.005 * straight && low.abs() < 1e-6 && (top - 10.0).abs() < 1e-6, "{v} {low}..{top} vs {straight}");
+    }
+    // And the edit itself: 22 teeth, both halves, the old teeth gone.
+    let mut twin = crate::session();
+    run(&mut twin, "gear.insert", json!({"module": 2, "teeth": 22, "face_width": 10}));
+    let straight = volume(&mut twin);
+    run(&mut s, "gear.edit", json!({"component": "G", "teeth": 22}));
+    let edited = volumes_and_heights(&mut s);
+    assert_eq!(edited.len(), 1, "{edited:?}");
+    let (v, low, top) = edited[0];
+    assert!((v - straight).abs() < 0.005 * straight && low.abs() < 1e-6 && (top - 10.0).abs() < 1e-6, "{v} {low}..{top} vs {straight}");
+}
+
 #[test]
 fn an_internal_gear_can_be_helical_and_an_axle_hole_can_sit_off_centre() {
     let mut s = crate::session();
@@ -510,4 +576,20 @@ fn an_origin_on_a_tooth_outline_point_is_not_moved_to_another_outline() {
     run(&mut s, "edit.undo", json!({}));
     run(&mut s, "gear.edit", json!({"component": g["component"], "face_width": 12}));
     assert_ne!(snap(&s), before);
+}
+
+/// The reply names the component the gear made as the design holds it: a name is trimmed, and a
+/// blank one is numbered like any new component.
+#[test]
+fn the_reply_names_the_gears_component_as_the_design_holds_it() {
+    let mut s = crate::session();
+    let padded = run(&mut s, "gear.insert", json!({"module": 2, "teeth": 20, "face_width": 10, "name": "  Drive  "}));
+    assert_eq!(padded["name"], json!("Drive"), "{padded}");
+    let blank = run(&mut s, "gear.insert", json!({"module": 2, "teeth": 20, "face_width": 10, "name": "   "}));
+    let held = s.doc.components.iter().find(|c| Some(c.id) == blank["component"].as_u64()).map(|c| c.name.clone());
+    assert_eq!(blank["name"].as_str(), held.as_deref(), "{blank}");
+    assert_ne!(blank["name"], json!("   "), "{blank}");
+    // The name the reply gives finds the gear again.
+    let found = run(&mut s, "component.activate", json!({"component": padded["name"]}));
+    assert_eq!(found["active"], padded["component"], "{found}");
 }

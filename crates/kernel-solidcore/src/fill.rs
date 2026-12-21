@@ -26,10 +26,12 @@ use solidcraft_geom::fill_matched::{MatchedFill, MatchedSpec};
 use solidcraft_geom::prelude::*;
 
 use crate::body::Body;
+
 use crate::bridge::Continuity;
 use crate::history::{Change, EdgeOrigin, EdgeProv, FaceProv, History};
 use crate::sew::{PartEdge, PartFace, PartUse, Parts, assemble};
 use crate::{KernelError, Result};
+pub use solidcraft_kernel_api::op_values::{PatchReport, PatchSpec};
 
 mod rechart;
 
@@ -135,59 +137,6 @@ fn spline_error(e: SplineError) -> KernelError {
         SplineError::Unsupported(m) => KernelError::Invalid(format!("not supported yet: {m}")),
         other => KernelError::Invalid(format!("cannot fill the loop: {other}")),
     }
-}
-
-/// What a patch on a loop of edges must do besides filling it.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PatchSpec {
-    /// How every edge's neighbour is met (G0 … G4).
-    pub continuity: Continuity,
-    /// Edges met otherwise: a point on the edge and its continuity.
-    pub edges: Vec<(Vec3, Continuity)>,
-    /// Points the patch passes through.
-    pub points: Vec<Vec3>,
-    /// How full the patch's middle is, `crown` times the loop's size (−0.9…3): the bump of
-    /// [`patch_edges_crowned`], laid along the general fill's own normal there (to the side its
-    /// G1/G2 neighbours' normals face) on control points clear of the loop, so the loop and the
-    /// conditions across it do not move. A general fill needs a G1 or G2 edge to crown.
-    pub crown: f64,
-}
-
-impl Default for PatchSpec {
-    fn default() -> PatchSpec {
-        PatchSpec { continuity: Continuity::G0, edges: Vec::new(), points: Vec::new(), crown: 0.0 }
-    }
-}
-
-impl PatchSpec {
-    /// Whether this is the plain patch of [`patch_edges_crowned`]: G0 everywhere, no points.
-    pub fn is_plain(&self) -> bool {
-        self.continuity == Continuity::G0 && self.edges.iter().all(|(_, g)| *g == Continuity::G0) && self.points.is_empty()
-    }
-}
-
-/// What a general fill achieved (all zero for a planar or height-field patch, which meet their
-/// edges within [`face_tolerance`] and ask nothing else).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct PatchReport {
-    /// Whether the general fill made the face.
-    pub general: bool,
-    /// The farthest loop station from the surface.
-    pub gap: f64,
-    /// The largest angle (degrees) between the patch's normal and a G1/G2 neighbour's, away from
-    /// corners where the neighbours themselves disagree, and anywhere.
-    pub normal_deviation_deg: f64,
-    pub normal_deviation_all_deg: f64,
-    /// The largest angle (degrees) by which the patch's normal misses a neighbour's beyond the
-    /// loop edge's own lean out of that neighbour's tangent plane (what the tolerance holds).
-    pub normal_excess_deg: f64,
-    /// `jumps[k]`, k = 2 … 4: the largest jump across the edges asked for order k or more, clear
-    /// of the loop's corners, of the k-th derivative of the linkage curves' height above the
-    /// neighbour (1/mmᵏ⁻¹): the normal curvature (k = 2), its rate of change
-    /// (3) and that rate's (4) (`solidcraft_geom::fill_iso::Achieved::jumps`).
-    pub jumps: [f64; solidcraft_geom::linkage::MAX_CONTINUITY + 1],
-    /// The farthest point from the surface.
-    pub point_gap: f64,
 }
 
 /// [`crate::patch_edges`] meeting the faces beside the loop with the continuity `spec` asks for

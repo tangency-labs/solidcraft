@@ -5,8 +5,10 @@
 //! original edge-based validation.
 
 use super::{
-    buffer, check_cancel, check_stride, dot, face_normal, filled, invalid, invariant, Result,
+    buffer, check_cancel, check_stride, collision, dot, face_normal, filled, invalid, invariant,
+    orient, Result,
 };
+use crate::error::SolidError;
 
 /// Compare directions without changing the original corner attributes. Scaling
 /// first avoids overflow and underflow for finite, nonzero normals.
@@ -43,6 +45,7 @@ pub(super) struct PreparedTopology {
     pub crease: Vec<Option<[usize; 2]>>,
     pub retained: Vec<bool>,
     pub triangles: usize,
+    pub removed_degenerate_triangles: usize,
     pub closed: bool,
 }
 
@@ -209,6 +212,7 @@ pub(super) fn validate_with_cancel(
     let original_triangles = indices.len() / 3;
     let mut retained = filled(original_triangles, true)?;
     let mut triangles = original_triangles;
+    let mut degenerate_faces = Vec::new();
     // Drop the grouping records before allocating the edge table. Original IDs in the
     // key select the earliest occurrence, while the mask preserves input facet order.
     {
@@ -226,6 +230,33 @@ pub(super) fn validate_with_cancel(
                 || c as usize >= positions.len()
             {
                 return Err(invalid("invalid triangle indices"));
+            }
+            let vertex = |v: u32| {
+                positions
+                    .get(v as usize)
+                    .copied()
+                    .ok_or_else(|| invalid("invalid triangle indices"))
+            };
+            let (p, q, r) = (vertex(a)?, vertex(b)?, vertex(c)?);
+            // The fast orientation filter also returns None for uncertain but
+            // nonzero determinants. Drop a facet only when every projection
+            // is certified exactly zero, before forming edge incidence.
+            if !(0..3).any(|axis| orient(p, q, r, axis).is_some()) {
+                if !(0..3).all(|axis| collision::orient2_exact(p, q, r, axis) == Some(0)) {
+                    return Err(SolidError::MeshReductionTriangleUncertain {
+                        triangle: i,
+                        vertices: [a, b, c],
+                    });
+                }
+                *retained
+                    .get_mut(i)
+                    .ok_or_else(|| invariant("invalid degenerate slot"))? = false;
+                triangles -= 1;
+                degenerate_faces
+                    .try_reserve(1)
+                    .map_err(|_| invalid("mesh topology is too large"))?;
+                degenerate_faces.push(i);
+                continue;
             }
             let mut face = [a, b, c];
             face.sort_unstable();
@@ -249,6 +280,11 @@ pub(super) fn validate_with_cancel(
         }
     }
 
+    let removed_degenerate_triangles = degenerate_faces.len();
+    if triangles == 0 && removed_degenerate_triangles > 0 {
+        return Err(invalid("mesh has no triangles with nonzero area"));
+    }
+
     // The low bit records direction; the remaining bits are the face index.
     let mut edges = Vec::new();
     edges
@@ -270,11 +306,7 @@ pub(super) fn validate_with_cancel(
         let &[a, b, c] = tri else {
             return Err(invalid("indices are not triangle triples"));
         };
-        for (from, to) in [(a, b), (b, c), (c, a)] {
-            let (lo, hi) = if from < to { (from, to) } else { (to, from) };
-            let key = (u64::from(lo) << 32) | u64::from(hi);
-            edges.push((key, (face << 1) | usize::from(from < to)));
-        }
+        edges.extend(triangle_edge_records(face, [a, b, c]));
     }
     check_cancel(cancel)?;
     sort_records(&mut edges, cancel)?;
@@ -388,6 +420,49 @@ pub(super) fn validate_with_cancel(
         i = end;
     }
     check_cancel(cancel)?;
+    // Dropping a zero-area seal can create a crack in an already open
+    // surface, not just in a closed component. Ignore harmless flaps and
+    // detached slivers, but refuse when the dropped patch's whole perimeter
+    // was paired with retained faces.
+    if !closed && !degenerate_faces.is_empty() {
+        let sealing_error = |face| -> Result<SolidError> {
+            let vertices = triangle(face).ok_or_else(|| invariant("invalid degenerate face"))?;
+            Ok(SolidError::MeshReductionBoundarySeal {
+                triangle: face,
+                vertices,
+            })
+        };
+        let mut dropped_edges = buffer(
+            degenerate_faces
+                .len()
+                .checked_mul(3)
+                .ok_or_else(|| invalid("mesh topology is too large"))?,
+        )?;
+        for (slot, &face) in degenerate_faces.iter().enumerate() {
+            check_stride(slot, cancel)?;
+            let tri = triangle(face).ok_or_else(|| invariant("invalid degenerate face"))?;
+            let records = triangle_edge_records(slot, tri);
+            // Preserve the earlier check even if a single seal shares an
+            // edge with additional degenerate facets.
+            if records
+                .iter()
+                .all(|&(key, dropped)| pairs_boundary_edge(&edges, key, dropped))
+            {
+                return Err(sealing_error(face)?);
+            }
+            dropped_edges.extend(records);
+        }
+        sort_records(&mut dropped_edges, cancel)?;
+        if let Some(slot) =
+            sealed_dropped_patch(&edges, &dropped_edges, degenerate_faces.len(), cancel)?
+        {
+            let face = *degenerate_faces
+                .get(slot)
+                .ok_or_else(|| invariant("invalid sealing facet"))?;
+            return Err(sealing_error(face)?);
+        }
+    }
+    check_cancel(cancel)?;
     let mut protected = buffer(positions.len())?;
     let mut crease = buffer(positions.len())?;
     for feature in features {
@@ -402,8 +477,145 @@ pub(super) fn validate_with_cancel(
         crease,
         retained,
         triangles,
+        removed_degenerate_triangles,
         closed,
     })
+}
+
+fn triangle_edge_records(face: usize, [a, b, c]: [u32; 3]) -> [(u64, usize); 3] {
+    [(a, b), (b, c), (c, a)].map(|(from, to)| {
+        let (lo, hi) = if from < to { (from, to) } else { (to, from) };
+        let key = (u64::from(lo) << 32) | u64::from(hi);
+        (key, (face << 1) | usize::from(from < to))
+    })
+}
+
+fn pairs_boundary_edge(edges: &[(u64, usize)], key: u64, dropped: usize) -> bool {
+    let first = edges.partition_point(|record| record.0 < key);
+    edges.get(first).is_some_and(|&(kept_key, kept)| {
+        kept_key == key
+            && kept & 1 != dropped & 1
+            && edges.get(first + 1).is_none_or(|record| record.0 != key)
+    })
+}
+
+#[derive(Clone, Copy)]
+struct Component {
+    parent: usize,
+    rank: u8,
+    // Before cleanup: every edge has exactly two opposite uses.
+    closed: bool,
+    // After cleanup: at least one paired edge has only one remaining use.
+    exposes_edge: Option<usize>,
+}
+
+fn component_root(components: &mut [Component], mut face: usize) -> Result<usize> {
+    loop {
+        let parent = components
+            .get(face)
+            .ok_or_else(|| invariant("invalid component face"))?
+            .parent;
+        if parent == face {
+            return Ok(face);
+        }
+        let next = components
+            .get(parent)
+            .ok_or_else(|| invariant("invalid component parent"))?
+            .parent;
+        components
+            .get_mut(face)
+            .ok_or_else(|| invariant("invalid component face"))?
+            .parent = next;
+        face = next;
+    }
+}
+
+fn join_components(components: &mut [Component], first: usize, second: usize) -> Result<()> {
+    let a = component_root(components, first)?;
+    let b = component_root(components, second)?;
+    if a == b {
+        return Ok(());
+    }
+    let rank = |id: usize| {
+        components
+            .get(id)
+            .map(|c| c.rank)
+            .ok_or_else(|| invariant("invalid component root"))
+    };
+    let (ra, rb) = (rank(a)?, rank(b)?);
+    let (parent, child) = if ra < rb { (b, a) } else { (a, b) };
+    components
+        .get_mut(child)
+        .ok_or_else(|| invariant("invalid component root"))?
+        .parent = parent;
+    if ra == rb {
+        components
+            .get_mut(parent)
+            .ok_or_else(|| invariant("invalid component root"))?
+            .rank += 1;
+    }
+    Ok(())
+}
+
+fn record_exposed_face(component: &mut Component, face: usize) {
+    component.exposes_edge = Some(component.exposes_edge.map_or(face, |prior| prior.min(face)));
+}
+
+fn sealed_dropped_patch(
+    retained_edges: &[(u64, usize)],
+    dropped_edges: &[(u64, usize)],
+    count: usize,
+    cancel: &mut impl FnMut() -> bool,
+) -> Result<Option<usize>> {
+    let mut components = buffer(count)?;
+    for parent in 0..count {
+        check_stride(parent, cancel)?;
+        components.push(Component {
+            parent,
+            rank: 0,
+            closed: true,
+            exposes_edge: None,
+        });
+    }
+    for (i, pair) in dropped_edges.windows(2).enumerate() {
+        check_stride(i, cancel)?;
+        let &[(key, first), (other, second)] = pair else {
+            return Err(invariant("invalid dropped edge window"));
+        };
+        if key == other {
+            join_components(&mut components, first >> 1, second >> 1)?;
+        }
+    }
+    for (i, group) in dropped_edges.chunk_by(|a, b| a.0 == b.0).enumerate() {
+        check_stride(i, cancel)?;
+        let &(key, first) = group
+            .first()
+            .ok_or_else(|| invariant("empty dropped edge group"))?;
+        let root = component_root(&mut components, first >> 1)?;
+        let component = components
+            .get_mut(root)
+            .ok_or_else(|| invariant("invalid dropped component"))?;
+        match *group {
+            [(key, edge)] if pairs_boundary_edge(retained_edges, key, edge) => {
+                record_exposed_face(component, edge >> 1);
+            }
+            [(_, a), (_, b)]
+                if a & 1 != b & 1
+                    && retained_edges
+                        .get(retained_edges.partition_point(|record| record.0 < key))
+                        .is_none_or(|record| record.0 != key) => {}
+            _ => component.closed = false,
+        }
+    }
+    let mut first = None;
+    for (i, component) in components.into_iter().enumerate() {
+        check_stride(i, cancel)?;
+        if let Some(face) = component.exposes_edge.filter(|_| component.closed) {
+            first = Some(first.map_or(face, |prior: usize| prior.min(face)));
+        }
+    }
+    check_cancel(cancel)?;
+    Ok(first)
 }
 
 #[cfg(test)]
@@ -417,6 +629,24 @@ mod tests {
         [0.0, 0.0, 1.0],
         [-1.0, 0.0, 0.0],
     ];
+
+    #[test]
+    fn dropped_edge_groups_poll_cancellation_after_a_singleton() {
+        let mut dropped_edges = vec![(0, 0)];
+        for key in 1..=8193 {
+            dropped_edges.extend([(key, 0), (key, 1)]);
+        }
+        let mut polls = 0;
+        let result = super::sealed_dropped_patch(&[], &dropped_edges, 1, &mut || {
+            polls += 1;
+            false
+        })
+        .expect("dropped-only flap is not a seal");
+        assert_eq!(result, None);
+        // One initialization poll, five adjacency polls, one final scan
+        // poll and one explicit check, plus three perimeter group polls.
+        assert_eq!(polls, 11);
+    }
 
     #[test]
     fn accepts_open_and_closed_manifolds_and_disconnected_vertex_links() {
@@ -433,7 +663,11 @@ mod tests {
         assert!(validate(&[0, 1, 1], &P).is_err());
         assert!(validate(&[0, 1, 2, 2, 1, 0], &P).is_err());
         assert!(validate(&[0, 1, 2, 0, 1, 3], &P).is_err());
-        assert!(validate(&[0, 1, 2, 1, 0, 3, 0, 1, 4], &P).is_err());
+        // Three nonzero facets share edge (0, 1). The collinear point in P
+        // would instead make the third facet eligible for zero-area cleanup.
+        let mut points = P;
+        points[4] = [0.0, -1.0, 0.0];
+        assert!(validate(&[0, 1, 2, 1, 0, 3, 0, 1, 4], &points).is_err());
     }
 
     #[test]

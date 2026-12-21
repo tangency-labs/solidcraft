@@ -751,11 +751,14 @@ macro_rules! two_operands {
 
 two_operands! {
     /// Make two curves, a curve and a sketch axis, or a curve's end point and another curve,
-    /// tangent. Two different curves are needed.
+    /// tangent. Two different curves are needed. In a 3D sketch, also a drawn 3D curve and a
+    /// 2D curve, a model edge, or a plane.
     TangentParams,
-    a: "A curve's id, or `x` / `y` for the sketch's own axis (a curve with that id wins; an axis becomes a linked construction line, reported in `created`), or a model edge, or the end point of a line or an arc (such as `l1.end`): that end then lies on the other curve, and its curve is tangent there (`constraints` lists both).",
-    b: "The other curve or end point, as `a`.",
-    what: "a curve id, or x / y for a sketch axis"
+    a: "A curve's id, or `x` / `y` for the sketch's own axis (a curve with that id wins; an axis becomes a linked construction line, reported in `created`), or a model edge, or the end point of a line or an arc (such as `l1.end`): that end then lies on the other curve, and its curve is tangent there (`constraints` lists both). In a 3D sketch also a plane: `xy`, `yz` or `xz`, a construction plane's name, or a planar model face `{face: [x, y, z], body?}`.",
+    b: "The other curve, end point or plane, as `a`.",
+    what: "a curve id, or x / y for a sketch axis",
+    operand: "ParallelOperand",
+    read: parallel_operand_of
 }
 
 two_operands! {
@@ -771,11 +774,13 @@ two_operands! {
 
 two_operands! {
     /// Make two lines, or a line and a sketch axis, perpendicular. Two different lines are
-    /// needed.
+    /// needed. In a 3D sketch, also a drawn 3D line and a plane.
     PerpendicularParams,
-    a: "A line's id, or `x` / `y` for the sketch's own axis (a curve with that id wins; an axis becomes a linked construction line, reported in `created`), or a model edge.",
-    b: "The other line, as `a`.",
-    what: "a curve id, or x / y for a sketch axis"
+    a: "A line's id, or `x` / `y` for the sketch's own axis (a curve with that id wins; an axis becomes a linked construction line, reported in `created`), or a model edge. In a 3D sketch also a plane: `xy`, `yz` or `xz`, a construction plane's name, or a planar model face `{face: [x, y, z], body?}`.",
+    b: "The other line or plane, as `a`.",
+    what: "a curve id, or x / y for a sketch axis",
+    operand: "ParallelOperand",
+    read: parallel_operand_of
 }
 
 two_operands! {

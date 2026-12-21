@@ -134,12 +134,6 @@
     "shell_file_problemShell4_face2_round": "tangency-labs/solidcore#3094: success with a body that fails check_brep level 2 (5 lines, the first SmBrep::Test #59 Tolerance)"
   },
   "surface.offset_surface": {
-    "dome_pole_d0_2_p2": "tangency-labs/solidcraft#13610: simple evaluation succeeds with incorrect finite first and second partials at the collapsed boundary",
-    "dome_pole_d0_2_p3": "tangency-labs/solidcraft#13610: simple evaluation succeeds with incorrect finite first and second partials at the collapsed boundary",
-    "dome_pole_d2_0_p2": "tangency-labs/solidcraft#13610: simple evaluation succeeds with incorrect finite first and second partials at the collapsed boundary",
-    "dome_pole_d2_0_p3": "tangency-labs/solidcraft#13610: simple evaluation succeeds with incorrect finite first and second partials at the collapsed boundary",
-    "dome_pole_dm0_2_p2": "tangency-labs/solidcraft#13610: simple evaluation succeeds with incorrect finite first and second partials at the collapsed boundary",
-    "dome_pole_dm0_2_p3": "tangency-labs/solidcraft#13610: simple evaluation succeeds with incorrect finite first and second partials at the collapsed boundary",
     "gen0033": "tangency-labs/solidcore#2717: step 3 names D(2,0), overwritten by D(1,1) at out[67]; input-only oracle confirms the named value is wrong",
     "gen0086": "tangency-labs/solidcore#2717: step 1 names D(3,0), overwritten by D(1,2) at out[30]",
     "gen0111": "tangency-labs/solidcore#2717: step 2 names D(2,0), overwritten by D(1,2) at out[178]",

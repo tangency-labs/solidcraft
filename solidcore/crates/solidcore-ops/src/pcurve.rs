@@ -521,19 +521,31 @@ pub fn surface_points(surface: &Surface, uvs: &[[f64; 2]]) -> Option<Vec<[f64; 3
         .collect()
 }
 
-/// The point of pcurve `c` at `t` and its first derivative there (`None` outside its interval or
-/// for a malformed record) ([`solidcore::eval::pcurve::eval_d1`]).
-#[must_use]
-pub fn eval_d1(c: &Curve2, t: f64) -> Option<([f64; 2], [f64; 2])> {
-    k::eval_d1(&solidcore_convert::curve2(c), t)
-}
+/// A pcurve converted once, for the flux of a field through its face: the pieces it is
+/// integrated over and its points with their first derivatives, read many times each.
+pub struct FluxPcurve(solidcore::eval::Curve2);
 
-/// The pieces of pcurve `c`'s interval that the flux of a field through its face is integrated
-/// over, a Gauss rule on each: one or two to each knot span, at most 64 (`None` for a malformed
-/// record) ([`solidcore::eval::pcurve::flux_pieces`]).
-#[must_use]
-pub fn flux_pieces(c: &Curve2) -> Option<Vec<[f64; 2]>> {
-    k::flux_pieces(&solidcore_convert::curve2(c))
+impl FluxPcurve {
+    /// Pcurve `c` as the kernel's value.
+    #[must_use]
+    pub fn new(c: &Curve2) -> Self {
+        Self(solidcore_convert::curve2(c))
+    }
+
+    /// The pieces of the pcurve's interval that the flux of a field through its face is
+    /// integrated over, a Gauss rule on each: one or two to each knot span, at most 64 (`None`
+    /// for a malformed record) ([`solidcore::eval::pcurve::flux_pieces`]).
+    #[must_use]
+    pub fn pieces(&self) -> Option<Vec<[f64; 2]>> {
+        k::flux_pieces(&self.0)
+    }
+
+    /// The point of the pcurve at `t` and its first derivative there (`None` outside its
+    /// interval or for a malformed record) ([`solidcore::eval::pcurve::eval_d1`]).
+    #[must_use]
+    pub fn eval_d1(&self, t: f64) -> Option<([f64; 2], [f64; 2])> {
+        k::eval_d1(&self.0, t)
+    }
 }
 
 /// One use's records as the kernel's values.
