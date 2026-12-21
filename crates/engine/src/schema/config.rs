@@ -1030,3 +1030,106 @@ pub struct ConfigActivation {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
+/// SolidWorks-style target scope for `config.scoped_edit`.
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum ConfigScopeParam {
+    /// Edit only the currently active configuration (auto-adds a column if needed).
+    ThisConfiguration,
+    /// Edit all configurations (updates every row if configured, else edits the base design).
+    #[default]
+    AllConfigurations,
+    /// Edit only the listed configuration row IDs (auto-adds a column if needed).
+    Specify { rows: Vec<u64> },
+}
+
+impl From<ConfigScopeParam> for solidcraft_doc::config::ConfigEditScope {
+    fn from(scope: ConfigScopeParam) -> Self {
+        match scope {
+            ConfigScopeParam::ThisConfiguration => Self::ThisConfiguration,
+            ConfigScopeParam::AllConfigurations => Self::AllConfigurations,
+            ConfigScopeParam::Specify { rows } => Self::Specify { rows },
+        }
+    }
+}
+
+/// Apply an inline parameter or suppression change to one, some, or all configurations.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ConfigScopedEditParams {
+    /// Parameter name to edit (requires `expression`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub param: Option<String>,
+    /// Feature name or ID to suppress/unsuppress (requires `suppressed`).
+    #[serde(default, deserialize_with = "some_feature_key", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<FeatureKey>")]
+    pub feature: Option<FeatureKey>,
+    /// Joint name or ID to suppress/unsuppress (requires `suppressed`).
+    #[serde(default, deserialize_with = "some_joint_key", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<JointKey>")]
+    pub joint: Option<JointKey>,
+    /// Timeline folder name or ID to suppress/unsuppress (requires `suppressed`).
+    #[serde(default, deserialize_with = "some_folder_key", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<FolderKey>")]
+    pub folder: Option<FolderKey>,
+    /// New expression when targeting `param`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expression: Option<String>,
+    /// New suppression state when targeting `feature`, `joint`, or `folder`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suppressed: Option<bool>,
+    /// Which configurations receive the edit (default: `all_configurations`).
+    #[serde(default)]
+    pub scope: ConfigScopeParam,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct DisplayStateEditParams {
+    /// Display state name or id (optional when only toggling `link`).
+    #[serde(default, deserialize_with = "some_row", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<RowRef>")]
+    pub name: Option<RowRef>,
+    /// Source display state (name or id) to copy when creating a new one.
+    #[serde(default, deserialize_with = "some_row", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<RowRef>")]
+    pub from: Option<RowRef>,
+    /// Rename an existing display state.
+    #[serde(default, deserialize_with = "rename", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<String>")]
+    pub rename: Option<String>,
+    /// Delete the named display state.
+    #[serde(default)]
+    pub delete: Option<bool>,
+    /// Capture current live visibility/opacity/appearances into the target display state.
+    #[serde(default)]
+    pub capture: Option<bool>,
+    /// Toggle SolidWorks-style "Link display states to configurations".
+    #[serde(default)]
+    pub link: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct DisplayStateActivateParams {
+    /// Display state to activate, by id or name.
+    #[serde(deserialize_with = "row")]
+    pub state: RowRef,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DisplayStateSummary {
+    pub id: u64,
+    pub name: String,
+    pub config_id: Option<u64>,
+    pub active: bool,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DisplayStateListReply {
+    pub linked: bool,
+    pub active: Option<u64>,
+    pub states: Vec<DisplayStateSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}

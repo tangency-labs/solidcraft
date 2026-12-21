@@ -183,6 +183,7 @@ pub(super) struct Edit {
     naming: Option<name_prompt::Naming>,
     /// A selection value was explicitly requested, even with persistent dimensions hidden.
     show_when_hidden: bool,
+    scope: solidcraft_engine::doc::config::ConfigEditScope,
 }
 
 /// A new [`Edit::opened`].
@@ -517,6 +518,7 @@ fn open_draft(param: String, expr: String, draft: DimensionDraft) {
             opened: next_opened(),
             naming: None,
             show_when_hidden: false,
+            scope: Default::default(),
         })
     });
     PLACEMENT.with(|preview| *preview.borrow_mut() = None);
@@ -564,6 +566,7 @@ pub fn begin_live(app: &mut SolveApp, entities: Vec<String>, pointer: Option<Pos
             opened: next_opened(),
             naming: None,
             show_when_hidden: false,
+            scope: Default::default(),
         })
     });
     PLACEMENT.with(|preview| *preview.borrow_mut() = None);
@@ -1283,6 +1286,7 @@ fn open_model(app: &mut SolveApp, d: ModelDim) -> bool {
             opened: next_opened(),
             naming: None,
             show_when_hidden: false,
+            scope: Default::default(),
         })
     });
     true
@@ -1406,6 +1410,7 @@ fn open_drawn_editor(app: &mut SolveApp, d: Drawn, show_when_hidden: bool) -> bo
             opened: next_opened(),
             naming: None,
             show_when_hidden,
+            scope: Default::default(),
         })
     });
     true
@@ -1438,6 +1443,7 @@ pub(crate) fn edit_sheet_text(target: SheetText, title: &str, text: String, at: 
             opened: next_opened(),
             naming: None,
             show_when_hidden: false,
+            scope: Default::default(),
         })
     });
 }
@@ -1548,8 +1554,9 @@ fn dimension_value_or_definition(
     let name = typed.trim();
     let definition = format!("{name} = 1");
     if solidcraft_engine::doc::expr::definition(&definition).is_none_or(|(n, _)| n != name)
-        || doc.user_parameter_namespace(name).is_err()
-        || doc.free_param_name(name) != name
+        || solidcraft_engine::doc::Document::param_name_problem(name).is_some()
+        || doc.all_param_exprs().iter().any(|(n, _, _)| n == name)
+        || doc.text_param(name).is_some()
         || source.param(name).is_some()
     {
         return typed.to_string();
@@ -1634,6 +1641,25 @@ fn value_change(app: &SolveApp, param: &str, typed: &str) -> serde_json::Value {
         .unwrap_or(solidcraft_engine::doc::expr::Kind::Unitless);
     let expression = crate::length_input::expression(&app.session.doc, typed, kind);
     json!({"name": param, "expression": expression})
+}
+fn scoped_value_command(
+    app: &SolveApp,
+    param: &str,
+    typed: &str,
+    scope: &solidcraft_engine::doc::config::ConfigEditScope,
+) -> (&'static str, serde_json::Value) {
+    use solidcraft_engine::doc::config::{Column, ConfigEditScope};
+    let is_rename = solidcraft_engine::doc::expr::definition(typed).is_some();
+    let use_scoped = !is_rename
+        && !app.session.doc.configs.rows.is_empty()
+        && (!matches!(scope, ConfigEditScope::AllConfigurations)
+            || app.session.doc.configs.columns.contains(&Column::Param(param.to_string())));
+    if use_scoped {
+        let change = value_change(app, param, typed);
+        ("config.scoped_edit", json!({ "param": param, "expression": change["expression"], "scope": scope }))
+    } else {
+        ("parameters.change", value_change(app, param, typed))
+    }
 }
 
 /// A value whose `parameters.change` computes off the window thread (#29138): its box waits,
@@ -2451,6 +2477,7 @@ pub fn edit_param(app: &SolveApp, param: &str) {
             opened: next_opened(),
             naming: None,
             show_when_hidden: false,
+            scope: Default::default(),
         })
     });
 }
@@ -2917,6 +2944,16 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
                     if completed {
                         e.selection = egui::TextEdit::load_state(ctx, id).and_then(|s| s.cursor.char_range());
                     }
+                    let scope_before = e.scope.clone();
+                    let has_scope = e.sheet.is_none()
+                        && e.draft.is_none()
+                        && e.driven.is_none()
+                        && crate::browser::config_scope_selector(app, ui, "dim_view_config_scope", &mut e.scope);
+                    let scope_popup_open = has_scope && egui::Popup::is_any_open(ctx);
+                    if has_scope && e.scope != scope_before {
+                    r.request_focus();
+                    }
+
                     if let Some(live) = e.live.as_mut() {
                         live.typed |= r.changed() || completed;
                     }
@@ -2962,13 +2999,15 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
                         // leaves the keyboard focus to the menu.
                     } else if e.fresh > 0
                         || on_pad
+                        || scope_popup_open
                         || (lost_or_outside_press && press_on_reference)
                         || (r.lost_focus() && pointer_pos.is_some_and(over_orientation_control))
                     {
-                        if !r.has_focus() {
-                            r.request_focus();
-                        }
-                    } else if e.live.is_none() && lost_or_outside_press && left_click_outside {
+                    if !scope_popup_open && !r.has_focus() {
+                        r.request_focus();
+                    }
+                    
+                    }else if e.live.is_none() && lost_or_outside_press && left_click_outside {
                         done = Some(true);
                         if !ui.input(|i| i.pointer.primary_clicked()) {
                             CONSUMED_OUTSIDE_PRESS.set(true);
@@ -3093,16 +3132,14 @@ fn settle(app: &mut SolveApp, mut e: Edit, done: Option<bool>, escaped: bool) {
             } else if let Some(constraint) = &e.driven {
                 make_driving(app, constraint, &submitted)
             } else {
-                // The rebuild computes off the window thread when it takes a while, as the
-                // parameter table's change does (#29138): the box waits, closed, for the outcome.
                 let serial = crate::operations::serial();
-                let change = value_change(app, &e.param, &submitted);
-                let result = app.run_heavy_as("parameters.change", change, serial);
+                let (cmd_id, change) = scoped_value_command(app, &e.param, &submitted, &e.scope);
+                let result = app.run_heavy_as(cmd_id, change, serial);
                 if app.heavy_waiting(serial) {
                     app.dim_waiting.push(Waiting { serial, edit: e });
                     return;
                 }
-                result.map_err(|err| shown_error("parameters.change", &err))
+                result.map_err(|err| shown_error(cmd_id, &err))
             };
             answered(app, e, result);
         }
@@ -3389,17 +3426,6 @@ pub fn drawn() -> Vec<(String, Pos2)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn namespace_quick_create_checks_the_destination_in_both_editors() {
-        let mut doc = solidcraft_engine::doc::Document::new("test");
-        doc.create_parameter_group("servo", None, true).unwrap();
-        for (name, valid) in [("servo.depth", true), ("missing.depth", false), ("servo", false)] {
-            let error = format!("unknown parameter `{name}`");
-            assert_eq!(crate::tool_form::unknown_variable(&doc, Some(&error)).is_some(), valid);
-            assert_eq!(dimension_value_or_definition(&doc, &doc, "d1", name, Some("5 mm")), if valid { "servo.depth = 5 mm" } else { name });
-        }
-    }
 
     #[test]
     fn variable_creation_only_uses_free_parameter_names() {

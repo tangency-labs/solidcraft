@@ -139,16 +139,6 @@ pub(crate) fn transport_availability(app: &SolveApp, control: crate::ui_kit::His
     if info.enabled { Ok(()) } else { Err(info.disabled_reason.unwrap_or_else(|| info.label.to_owned())) }
 }
 
-/// Whether the History panel is a vertical list: anywhere but the bottom row, where it is the strip
-/// or the 2D Timeline.
-pub(crate) fn history_is_list(app: &SolveApp) -> bool {
-    app.panel_runtime().is_none_or(|runtime| {
-        !runtime.layout().layout().sections.iter().any(|section| {
-            section.location.zone() == solidcraft_engine::panels::Zone::Bottom && section.tabs.iter().any(|instance| instance.0 == "history")
-        })
-    })
-}
-
 /// The features the History controls step through: those the bottom bar shows (one component's
 /// and those inside it while the bar shows one, without the components kept out of the bar), or
 /// every feature for the History on the left or in the browser, or when Preferences > Layout
@@ -581,7 +571,7 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
         FeatureKind::Pattern { .. } => "pattern_circ",
         FeatureKind::Mirror { .. } => "mirror",
         FeatureKind::ConstructionPlane { plane } => construction_plane_icon(plane),
-        FeatureKind::ConstructionAxis { def, .. } => match def {
+        FeatureKind::ConstructionAxis { def } => match def {
             AxisDef::ThroughFace { .. } => "axis_through_cylinder",
             AxisDef::NormalToFace { .. } => "axis_normal_to_face",
             AxisDef::TwoPlanes { .. } => "axis_two_planes",
@@ -603,7 +593,7 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
         FeatureKind::Sweep { .. } => "sweep",
         FeatureKind::Shell { .. } => "shell",
         FeatureKind::Dome { .. } => "dome",
-        FeatureKind::Draft { .. } | FeatureKind::PartingDraft { .. } => "draft",
+        FeatureKind::Draft { .. } => "draft",
         FeatureKind::Split { .. } => "split",
         FeatureKind::Move { .. } | FeatureKind::TransformFace { .. } => "move",
         FeatureKind::CapturePosition { .. } => "capture",
@@ -683,8 +673,7 @@ pub(crate) fn folder_kind_icon(app: &SolveApp, id: ObjectId) -> Option<&'static 
 }
 
 fn construction_plane_icon(plane: &PlaneRef) -> &'static str {
-    // A reversed plane (#30164) shows how it is made.
-    match plane.unreversed().0 {
+    match plane {
         PlaneRef::AtAngle { .. } => "plane_angle",
         PlaneRef::Midplane { .. } => "plane_midplane",
         PlaneRef::TwoEdges { .. } => "plane_two_edges",
@@ -898,10 +887,11 @@ pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
         v.push(rule.one(Item::action("ui.editFeature", edit, icon).with(json!({ "feature": id }))));
     }
     if matches!(feature.kind, FeatureKind::Sketch { .. }) {
-        // Reuse the sketch menu's in-place edit, plane and colour entries with their selection rules.
+        // Redefine Sketch Plane and the sketch's own colour (#18115), from the sketch's own menu,
+        // which already has the rule on it.
         let from_sketch = crate::context_menu::items(app, &crate::context_menu::Target::Sketch { id })
             .into_iter()
-            .filter(|item| matches!(item.id.as_str(), "ui.editSketchInPlace" | "ui.redefineSketch" | "sketch.set_color"));
+            .filter(|item| item.id == "ui.redefineSketch" || item.id == "sketch.set_color");
         v.extend(from_sketch);
     }
     if let Some(sketch) = TimelineKind::of(&feature.kind).profile_sketch() {
@@ -930,6 +920,18 @@ pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
     // rule off it is an extra entry, and this one still acts on this feature alone.
     if !rule.many {
         v.push(Item::action("timeline.suppress", solidcraft_ui_text::tr_by_id(suppress), "suppress").with(json!({ "feature": id })));
+    }
+    if !rule.many && app.session.doc.configs.active.is_some() {
+        let label = if feature.suppressed {
+            "Unsuppress (This Configuration)"
+        } else {
+            "Suppress (This Configuration)"
+        };
+        v.push(Item::action("config.scoped_edit", label, "suppress").with(json!({
+            "feature": id,
+            "suppressed": !feature.suppressed,
+            "scope": { "mode": "this_configuration" }
+        })));
     }
     if let Some((label, params)) = suppress_selected(app, id) {
         v.push(Item::action("timeline.suppress", &label, "suppress").with(params));
@@ -2520,7 +2522,7 @@ mod tests {
             ("two_points", AxisDef::TwoPoints { a: point(), b: point() }),
             ("edge", AxisDef::Edge { edge: point() }),
         ] {
-            cases.push((format!("construct.axis.{id}"), FeatureKind::ConstructionAxis { def, reverse: false }));
+            cases.push((format!("construct.axis.{id}"), FeatureKind::ConstructionAxis { def }));
         }
         for (id, def) in [
             ("vertex", PointDef::At { point: point() }),
@@ -4107,25 +4109,6 @@ mod tests {
         assert_eq!(super::selected_feature_ids(&h.app), ids(&h, &["First", "Second"]));
     }
 
-    #[test]
-    fn edit_sketch_in_place_from_either_history_layout_leaves_the_solid_built() {
-        for left in [false, true] {
-            let mut h = Harness::new();
-            h.app.run("view.history_layout", json!({"dock":if left { "left" } else { "bottom" }})).unwrap();
-            let id = h.app.run("sketch.create", json!({"plane":"XY","name":"Base"})).unwrap()["sketch"].as_u64().unwrap();
-            h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[40,30]})).unwrap();
-            h.app.run("sketch.finish", json!({})).unwrap();
-            h.app.run("solid.extrude", json!({"sketch":"Base","distance":10})).unwrap();
-            h.settle();
-            h.step(&json!({"click":{"handle":"timeline:Base"},"button":"right"})).unwrap();
-            h.step(&json!({"widget":"Edit Sketch in Place"})).unwrap();
-            h.settle();
-            assert_eq!(h.app.session.active_sketch, Some(id));
-            assert_eq!(h.app.session.doc.marker, None);
-            assert_eq!(h.app.session.model.state().bodies.len(), 1);
-        }
-    }
-
     /// Delete in the menu of a selected feature deletes the whole selection in one undo step,
     /// and says how many; on a feature outside the selection it deletes that one (#5005). The
     /// same in both timelines, and the history beside the browser no longer adds its own Delete
@@ -5413,9 +5396,7 @@ mod tests {
     /// the first frame of the same design, which builds them. `every_chip`: each feature has its
     /// own chip (no run folds), in the design's order.
     fn assert_a_warm_frame_matches_the_first(h: &mut Harness, every_chip: bool, what: &str) {
-        // Let the visible scrollbar finish animating before comparing the two frames.
-        let settle = (h.ctx.global_style().animation_time * 60.0).ceil() as usize + 2;
-        h.frames(settle.max(2));
+        h.frames(2);
         let bar = |h: &Harness| {
             let card = h.app.shell.history.expect("the History bar is shown");
             let shapes: Vec<egui::epaint::ClippedShape> =
