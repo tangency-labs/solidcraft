@@ -1,6 +1,8 @@
 //! The Loft dialog's centerline (#20229): with Rail Type set to Centerline, the curves picked in
-//! the Rail row reach `solid.loft` as its centerline, and editing the loft brings them back.
+//! the Rail row reach `solid.loft` as its centerline, and editing the loft brings them back. The
+//! Surface Loft dialog's alike, for `surface.loft` (#7754).
 use crate::dialogs::Kind;
+use crate::dialogs_surface::Surf;
 use crate::scenario::Harness;
 use serde_json::json;
 use solidcraft_engine::Sel;
@@ -89,4 +91,37 @@ fn a_centerline_needs_exactly_one_rail_row() {
     assert!(error(&h).is_some_and(|e| e.contains("one chain of curves")), "{:?}", error(&h));
     assert!(h.app.dialog.is_some());
     assert_eq!(h.app.session.doc.features.len(), features);
+}
+
+/// The Surface Loft dialog's Rail Type (#7754): set to Centerline, the curves picked in the Rail
+/// row reach `surface.loft` as its centerline, with no fit, and editing it brings them back.
+#[test]
+fn a_centerline_picked_in_the_surface_loft_dialog_is_kept_through_an_edit() {
+    let mut h = Harness::new();
+    let (start, end, path) = setup(&mut h);
+    h.step(&json!({"call":"ui.start","params":{"command":"surface.loft"}})).unwrap();
+    h.frames(3);
+    assert!(h.widget("Rail Type").is_some() && h.widget("Rail Fit").is_some());
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = vec![Sel::Profile { sketch: start, index: 0 }, Sel::Profile { sketch: end, index: 0 }];
+    d.inputs[1].items = vec![Sel::SketchCurve { id: "bend".into(), sketch: Some(path) }];
+    let Kind::Surface(Surf::Loft { rail_type, .. }) = &mut d.kind else { panic!("{:?}", d.kind) };
+    *rail_type = 1;
+    h.frames(2);
+    assert!(h.widget("Rail Fit").is_none(), "a centerline has no fit");
+    ok(&mut h);
+    let name = h.app.session.doc.features.last().unwrap().name.clone();
+    let stored = |h: &Harness| match &h.app.session.doc.find_feature(&name).unwrap().kind {
+        FeatureKind::SurfaceLoft { centerline, rails, .. } => (centerline.clone(), rails.clone()),
+        k => panic!("{k:?}"),
+    };
+    let centerline = Some(SweepRail { sketch: SketchId(path), curves: vec!["bend".into()] });
+    assert_eq!(stored(&h), (centerline.clone(), Vec::new()));
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
+    h.frames(8);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs[1].items, vec![Sel::SketchCurve { id: "bend".into(), sketch: Some(path) }]);
+    assert!(matches!(d.kind, Kind::Surface(Surf::Loft { rail_type: 1, .. })), "{:?}", d.kind);
+    ok(&mut h);
+    assert_eq!(stored(&h), (centerline, Vec::new()));
 }

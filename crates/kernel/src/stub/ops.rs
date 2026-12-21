@@ -845,6 +845,14 @@ pub fn loft_along_centerline(_sections: &[(Plane, Loop2)], _centerline: &[PathSe
     refused("loft along centerline")
 }
 
+/// The surface of a loft along a centerline, without its ends.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn loft_sheet_along_centerline(_sections: &[(Plane, Loop2)], _centerline: &[PathSeg]) -> Result<Body> {
+    refused("surface loft along centerline")
+}
+
 /// Whether `rail` (a polyline) runs through the middle of every one of `sections` (closed loops
 /// on their planes, in loft order) rather than along their outlines (T-5169): solidcore's
 /// (`solidcore_ops::sweep::centerline::rail_through_middles`). Such a rail cannot guide the

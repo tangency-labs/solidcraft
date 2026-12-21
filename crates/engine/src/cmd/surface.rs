@@ -658,12 +658,17 @@ pub(super) fn surface_loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKin
         }
     };
     let (rails, rail_fit) = super::features::guide_rails(s, p, cmd, "loft", None)?;
+    // A centerline the walls follow, as a solid loft's (#7754).
+    let centerline = super::features::loft_centerline(s, p, cmd)?;
     let faced = match p.get("faced") {
         None | Some(Value::Null) => true,
         Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`faced` must be true or false"))?,
     };
     let stays_surface = stays_surface(p, cmd)?;
     let (connectors, leave) = super::features::loft_shape_params(p, cmd, sections.len())?;
+    if centerline.is_some() && (!connectors.is_empty() || solidcraft_doc::LoftEndLeave::any_set(&leave)) {
+        return Err(bad(cmd, "a loft along a centerline takes no connectors, end angle or strength: remove them, or the centerline"));
+    }
     if !connectors.is_empty() && sections.iter().any(|sec| sec.body.is_some()) {
         return Err(bad(cmd, "a section picked from a body's edges takes no connector yet: remove the connectors, or draw that section in a sketch"));
     }
@@ -681,6 +686,7 @@ pub(super) fn surface_loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKin
         crown,
         rails,
         rail_fit,
+        centerline,
         faced,
         stays_surface,
         connectors,

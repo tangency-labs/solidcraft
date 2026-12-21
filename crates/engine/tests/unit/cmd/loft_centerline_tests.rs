@@ -1,6 +1,7 @@
 //! A centerline through solid.loft (#20229): circles lofted along an arc make that part of a
 //! torus, checked against its closed-form volume; the centerline is saved with the feature; and
-//! what a centerline cannot be, or cannot yet be combined with, is refused.
+//! what a centerline cannot be, or cannot yet be combined with, is refused. surface.loft takes a
+//! centerline too (#7754): the walls of the same loft, checked against the torus's area.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -162,4 +163,66 @@ fn a_broken_centerline_curve_is_still_followed_whole() {
     }
     let built = volume(&s, "Elbow");
     assert!((built - want).abs() < 1e-3 * want, "volume {built} vs {want}");
+}
+
+fn area(s: &Session, body: &str) -> f64 {
+    solidcraft_kernel::measure(&s.world_state().unwrap().body(body).unwrap().body).unwrap().area
+}
+
+fn surface_loft(s: &mut Session, sections: [&str; 2], body: &str, extra: Value) -> Result<Value, String> {
+    let mut p = json!({"sections": [{"sketch": sections[0]}, {"sketch": sections[1]}], "body_name": body});
+    p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    s.execute("surface.loft", &p).map_err(|e| e.to_string())
+}
+
+/// A surface loft along the quarter circle of radius 20 between the circles of radius 5: the
+/// walls of a quarter torus, without ends. By Pappus their area is the circle's length times the
+/// length of the path its middle runs, `2 pi 5 * (pi 20 / 2) = 100 pi^2` (to the accuracy of the
+/// loft's fitted circles): no end faces, which would add `2 * 25 pi`. The centerline is saved with the feature and
+/// builds the same walls when the design is opened again.
+#[test]
+fn a_surface_loft_along_a_quarter_circle_makes_the_walls_of_a_quarter_torus() {
+    let mut s = setup();
+    surface_loft(&mut s, ["Start", "End"], "Duct", json!({"centerline": {"sketch": "Path", "curves": ["quarter"]}, "name": "Bent"})).unwrap();
+    let want = 100.0 * PI * PI;
+    let built = area(&s, "Duct");
+    assert!((built - want).abs() < 1e-3 * want, "area {built} vs {want}");
+    let path = s.doc.find_feature("Path").unwrap().id;
+    match &s.doc.find_feature("Bent").unwrap().kind {
+        FeatureKind::SurfaceLoft { centerline, rails, .. } => {
+            assert_eq!(centerline, &Some(SweepRail { sketch: solidcraft_doc::SketchId(path), curves: vec!["quarter".into()] }));
+            assert!(rails.is_empty());
+        }
+        k => panic!("{k:?}"),
+    }
+    let reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert!((area(&reopened, "Duct") - built).abs() < 1e-9 * want);
+}
+
+/// `Start` and `Far` on one plane: along the half circle between their middles the surface loft is
+/// the walls of half the torus, `2 pi 5 * pi 20 = 200 pi^2`.
+#[test]
+fn a_surface_loft_between_sections_on_one_plane_follows_a_half_circle() {
+    let mut s = setup();
+    surface_loft(&mut s, ["Start", "Far"], "Bend", json!({"centerline": {"sketch": "Path", "curves": ["quarter", "rest"]}})).unwrap();
+    let want = 200.0 * PI * PI;
+    let built = area(&s, "Bend");
+    assert!((built - want).abs() < 1e-3 * want, "area {built} vs {want}");
+}
+
+/// What a surface loft's centerline cannot yet be combined with is refused, saying so, and the
+/// design stays as it was: guide rails, an end above g0, and connectors.
+#[test]
+fn a_surface_loft_centerline_with_what_it_cannot_take_is_refused() {
+    let mut s = setup();
+    let before = s.doc.features.len();
+    let line = json!({"sketch": "Path", "curves": ["quarter"]});
+    let said = |s: &mut Session, extra: Value| surface_loft(s, ["Start", "End"], "Bad", extra.clone()).expect_err(&extra.to_string());
+    let railed = said(&mut s, json!({"centerline": line, "rails": [{"sketch": "Side", "curves": ["rail"]}]}));
+    assert!(railed.contains("both a centerline and guide rails"), "{railed}");
+    let smooth = said(&mut s, json!({"centerline": line, "continuity": ["g1", "g0"]}));
+    assert!(smooth.contains("whose ends are above g0"), "{smooth}");
+    let joined = said(&mut s, json!({"centerline": line, "connectors": [[{"curve": "c", "at": 0}, {"curve": "c", "at": 1}]]}));
+    assert!(joined.contains("takes no connectors"), "{joined}");
+    assert_eq!(s.doc.features.len(), before);
 }

@@ -1103,6 +1103,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             crown,
             rails,
             rail_fit,
+            centerline,
             faced,
             stays_surface,
             connectors,
@@ -1138,6 +1139,10 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                             .into(),
                     ));
                 }
+            }
+            // A centerline (#7754): the walls of the solid loft along it, without its two ends.
+            if let Some(line) = centerline {
+                return surface_loft_along_centerline(doc, st, f, sections, line, planar, rails, *continuity, *stays_surface);
             }
             let plain = planar && *continuity == [G0, G0];
             // Ends above g0 through planar sketch sections are square to the sections' planes,
@@ -2431,6 +2436,52 @@ pub(super) fn planar_loft_section_in(doc: &Document, raw: &SolvedSketch, compone
     let mut chains = sheet_chains(&ss, profiles, &sec.curves)?.into_iter();
     let (Some(chain), None) = (chains.next(), chains.next()) else { return Err(loft_section_chain_error()) };
     Ok((ss, chain))
+}
+
+/// A Surface Loft along a centerline (#7754): the walls of the solid loft through `sections`
+/// along the centerline `line` (as [`FeatureKind::Loft`]'s centerline builds it, #20229), without
+/// its two ends, each wall named as a loft's. The sections are closed planar sketch chains and
+/// both ends `g0`; anything else is refused, saying which (a centerline is new to a surface loft,
+/// so no design main builds is refused).
+#[allow(clippy::too_many_arguments)]
+fn surface_loft_along_centerline(
+    doc: &Document,
+    st: &mut ModelState,
+    f: &Feature,
+    sections: &[SheetSection],
+    line: &crate::SweepRail,
+    planar: bool,
+    rails: &[crate::SweepRail],
+    continuity: [kernel::Continuity; 2],
+    stays_surface: bool,
+) -> Result<()> {
+    if !planar {
+        return Err(DocError::Invalid("not supported yet: a centerline on a surface loft through 3D sketch curves or a body's edges".into()));
+    }
+    if !rails.is_empty() {
+        return Err(DocError::Invalid("not supported yet: a surface loft with both a centerline and guide rails".into()));
+    }
+    if continuity != [kernel::Continuity::G0; 2] {
+        return Err(DocError::Invalid("not supported yet: a surface loft along a centerline whose ends are above g0".into()));
+    }
+    let mut sketches = Vec::with_capacity(sections.len());
+    let mut outlines: Vec<(Plane, cad_values::Loop2)> = Vec::with_capacity(sections.len());
+    for sec in sections {
+        let (ss, chain) = planar_loft_section(doc, loft_section_sketch(doc, st, sec)?, f, sec)?;
+        if !kernel::loft_section_closed(&chain) {
+            return Err(DocError::Invalid("not supported yet: an open section in a surface loft along a centerline".into()));
+        }
+        outlines.push((ss.plane, cad_values::Loop2 { segs: chain }));
+        sketches.push(ss);
+    }
+    // The centerline runs from its end nearest the first section, as a solid loft's does.
+    let start = outlines.first().map(|(p, lp)| p.to_world(lp.centroid())).unwrap_or_default();
+    let path = super::centerline_segments(doc, st, line, f.component, start)?;
+    let body = kernel::loft_sheet_along_centerline(&outlines, &path)?;
+    let traced = crate::lineage::SectionRoles { sections: sketches.iter().zip(&outlines).map(|(s, (_, lp))| (s, vec![lp])).collect() }.tool(body);
+    push_sheet(st, f, traced);
+    stays_a_surface(st, stays_surface);
+    Ok(())
 }
 
 /// Why a Surface Loft through 3D sketch sections without guide rails is blended after all, as
