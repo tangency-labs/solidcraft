@@ -976,6 +976,28 @@ fn a_held_drawing_keeps_its_balloons_and_exports_them_from_a_scratch_copy() {
     assert!(!listed["out_of_date"].as_array().into_iter().flatten().any(|v| *v == json!(ids::encode(id))), "{listed}");
 }
 
+/// The bracket's front edge moves to (205, 20, 5), behind the root cube at
+/// x = 200..210, y = 0..10, z = 0..10. The association still resolves.
+#[test]
+fn drawing_check_sees_an_occluded_balloon_and_allows_a_second_view() {
+    let (mut s, view, [_, bracket]) = placed();
+    list(&mut s, json!({}));
+    let id = add(&mut s, view, bracket)["balloon"].clone();
+    let other = run(&mut s, "drawing.view.base", json!({"sheet":"Sheet 1","view":"top","position_mm":[200,310],"scale":"1:1"}));
+    add(&mut s, ids::decode(other["view"].as_str().unwrap()).unwrap(), bracket);
+    let check = |s: &mut Session| {
+        let reply = run(s, "drawing.check", json!({}));
+        let findings = reply["findings"].as_array().unwrap();
+        assert!(!findings.iter().any(|f| f["kind"] == "duplicate_balloon"));
+        findings.iter().any(|f| f["kind"] == "occluded_balloon" && f["object"]["id"] == id)
+    };
+    assert!(!check(&mut s));
+    in_the_model(&mut s, "occurrence.move", json!({"occurrence":bracket,"move_grounded":true,"translate":[165,20,5]}));
+    assert!(check(&mut s));
+    in_the_model(&mut s, "edit.undo", json!({}));
+    assert!(!check(&mut s));
+}
+
 #[test]
 fn drawing_check_finds_a_hidden_balloon_part_until_restored() {
     let (mut s, view, [_, bracket]) = placed();
