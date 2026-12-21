@@ -2304,15 +2304,16 @@ pub fn read_kicad(bytes: &[u8], file: &str, options: &KicadOptions, load: KicadL
             for piece in plate.pieces {
                 match extrude_regions(&piece.regions, piece.z0, piece.z1) {
                     Ok(parts) => {
-                        for part in parts {
-                            merged.add_mesh(part.positions, part.triangles);
+                        for solidcraft_geom::Mesh { positions, triangles, .. } in parts {
+                            merged.add_mesh(positions, triangles);
                         }
                     }
                     Err(error) => warnings.push(format!("solder mask {layer} could not be meshed: {error}")),
                 }
             }
-            if !merged.triangles.is_empty() {
-                meshes.push(mesh_data(format!("Solder mask {layer}"), merged.positions, merged.triangles, Some(board.color)));
+            if !merged.is_empty() {
+                let Plate { positions, triangles, .. } = merged;
+                meshes.push(mesh_data(format!("Solder mask {layer}"), positions, triangles, Some(board.color)));
                 plan.bodies.push(None);
             }
         }
