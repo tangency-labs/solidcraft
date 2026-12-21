@@ -154,8 +154,9 @@ fn card_schema(generator: &mut SchemaGenerator) -> Schema {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MaterialCreateParams {
-    /// The new material's name: 1 to 128 characters, not a built-in material's or another of the
-    /// design's (letter case doesn't matter). Spaces at either end are dropped.
+    /// The new material's name: 1 to 128 bytes (UTF-8, so a non-ASCII letter counts as more than
+    /// one) and no control characters; not a built-in material's or another of the design's
+    /// (letter case doesn't matter). Spaces at either end are dropped.
     pub name: String,
     pub density_g_cm3: Density,
     /// The look, a library appearance by name (see `appearance.library`). Not with `color`.
