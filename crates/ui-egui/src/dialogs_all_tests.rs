@@ -640,7 +640,7 @@ fn move_and_hole_recall_rebuild_the_inputs_of_the_remembered_mode() {
     remember(&mut h.app, &rotate);
     let recalled = Dialog::for_command(&h.app, "solid.move").unwrap();
     let labels: Vec<&str> = recalled.inputs.iter().map(|i| i.label).collect();
-    assert!(labels.contains(&"Axis") && !labels.contains(&"Pivot"), "{labels:?}");
+    assert_eq!(labels, ["Selection", "Axis", "Pivot"], "Rotate's own inputs: its Pivot is the optional one");
 
     let mut hole = Dialog::for_command(&h.app, "solid.hole").unwrap();
     if let Kind::Hole { opts, .. } = &mut hole.kind {
@@ -3487,6 +3487,23 @@ fn transform_face_accepts_a_curved_display_pick_and_disables_ok_for_invalid_fiel
     }
 }
 
+/// #33734: a face of a mesh body in the Transform Face dialog gets a message that names the body
+/// and Convert Mesh, not one that asks for another point.
+#[test]
+fn transform_face_on_a_mesh_body_names_convert_mesh() {
+    let mut h = crate::preselect_tests::mesh_conversion_harness();
+    h.app.start("solid.transform_face");
+    h.frames(3);
+    let point = Vec3::new(5.0, 10.0, 30.0);
+    let d = h.app.dialog.as_mut().unwrap();
+    d.pick(&h.app.session, Sel::Face { body: "Mesh".into(), index: 0, point });
+    h.frames(3);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs[0].items.len(), 1, "the dialog takes the mesh face that was clicked");
+    assert_eq!(apply_commands(&h.app, d).unwrap_err(), "Mesh is a mesh body. Use Convert Mesh to make it a solid first.");
+    assert_eq!(scenario::count_of("dialog:ok:enabled"), Some(0.0));
+}
+
 #[test]
 fn draft_rejects_faces_from_different_bodies() {
     let h = Harness::new();
@@ -3726,6 +3743,7 @@ fn picked_geometry_list_resolves_only_visible_labels() {
                 expanded: Some(expanded),
                 chain: None,
                 listed: expanded.then_some(PickList { count, label: &label, detail: None, tone: None, missing: 0, lit: None, turn: None }),
+                colour: None,
             };
             crate::tool_form::render(ui, [Field::accessory("test_pick", Accessory::GeometryPick(&pick, &mut outcome))]);
         });
@@ -5555,6 +5573,109 @@ fn editing_a_circular_pattern_keeps_its_origin_expressions() {
         h.app.run(&command, params).unwrap();
     }
     assert_eq!(origin(&h), json!(["cx", 15.0, 0.0]), "the expression is kept, not its value now");
+}
+
+/// #33822: picking a sketch line as Circular Pattern's axis sends a sketch-curve reference
+/// instead of fixed numbers, follows parameter changes, and reopens Edit Circular Pattern naming
+/// the sketch line rather than falling back to "Custom Axis".
+#[test]
+fn circular_pattern_dialog_keeps_a_sketch_line_reference_and_names_it_on_edit() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("parameters.add", json!({"name": "axis_x", "expression": "10 mm"})).unwrap();
+    let guide = h.app.run("sketch.create", json!({"plane": "XZ", "name": "Guide"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.line", json!({"points": [[10, 0], [10, -20]], "ids": ["l5"], "infer": false})).unwrap();
+    for end in ["l5.start", "l5.end"] {
+        h.app.run("sketch.dimension", json!({"entities": ["origin", end], "type": "horizontal", "value": "axis_x"})).unwrap();
+    }
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.box", json!({"corner": [38, -2, 0], "length": 4, "width": 4, "height": 4, "body_name": "Lug"})).unwrap();
+
+    // Pick Lug as Objects and the sketch line `l5` as Axis in the Circular Pattern dialog.
+    let mut d = Dialog::for_command(&h.app, "solid.pattern.circular").unwrap();
+    d.inputs[0].items = vec![Sel::Body { name: "Lug".into() }];
+    d.inputs[1].items = vec![Sel::SketchCurve { id: "l5".into(), sketch: Some(guide) }];
+    let commands = crate::dialogs::apply_commands(&h.app, &d).unwrap();
+    assert_eq!(commands[0].0, "solid.pattern.circular");
+    assert_eq!(commands[0].1["axis"], json!({"sketch": guide, "curve": "l5"}), "sends sketch reference: {}", commands[0].1);
+    let mut params = commands[0].1.clone();
+    params["count"] = json!(4);
+    params["name"] = json!("Ring");
+    let pattern_id = h.app.run(&commands[0].0, params).unwrap()["feature"].as_u64().unwrap();
+
+    // Change the parameter so the sketch line moves, then open Edit Circular Pattern.
+    h.app.run("parameters.change", json!({"name": "axis_x", "expression": "25 mm"})).unwrap();
+    h.app.edit_feature(pattern_id);
+    h.frames(4);
+    let edit = h.app.dialog.as_ref().expect("Edit Circular Pattern dialog opens");
+    assert!(
+        matches!(&edit.inputs[1].items[..], [Sel::SketchCurve { id, sketch: Some(sk) }] if id == "l5" && *sk == guide),
+        "Axis input refills the sketch line: {:?}",
+        edit.inputs[1].items
+    );
+    assert!(h.widget("Custom Axis").is_none(), "Axis row must not fall back to Custom Axis");
+    assert!(h.widget("l5").is_some(), "Axis row names the picked sketch line");
+
+    // Confirming OK without touching the Axis row keeps the sketch line reference.
+    h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "OK closes the dialog");
+    let axis_ref = match &h.app.session.doc.feature(pattern_id).unwrap().kind {
+        solidcraft_engine::doc::FeatureKind::Pattern { pattern: solidcraft_engine::doc::PatternKind::Circular { axis_ref, .. }, .. } => {
+            axis_ref.clone()
+        }
+        other => panic!("expected circular pattern, got {other:?}"),
+    };
+    assert_eq!(
+        axis_ref,
+        Some(solidcraft_engine::doc::construct::GeoRef::SketchCurve { sketch: guide, curve: "l5".into() }),
+        "OK preserves the sketch curve reference"
+    );
+}
+
+/// #33822: editing a Circular Pattern whose axis is a revolve face or circular edge refills the
+/// face or edge pick after a parameter changes instead of falling back to "Custom Axis".
+#[test]
+fn circular_pattern_edit_refills_revolve_face_and_edge_axis_after_parameter_change() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("parameters.add", json!({"name": "Teeth_0", "expression": "8", "unit": "none"})).unwrap();
+    h.app.run("parameters.add", json!({"name": "r_hub", "expression": "15 mm"})).unwrap();
+    // Revolve a hub around Z; its outer wall is a cylinder face and its top rim is a circular edge.
+    let sk = h.app.run("sketch.create", json!({"plane": "XZ", "name": "HubProfile"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [5, 0], "p1": [15, -10]})).unwrap();
+    h.app.run("sketch.dimension", json!({"entities": ["origin", "l2.end"], "type": "horizontal", "value": "r_hub"})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.revolve", json!({"sketch": sk, "axis": "Z", "angle": "360 deg", "body_name": "Hub"})).unwrap();
+    h.app.run("solid.box", json!({"corner": [22, -1, 0], "length": 4, "width": 2, "height": 4, "body_name": "Tooth", "operation": "new"})).unwrap();
+
+    // Pattern 1: axis on the revolved cylinder face.
+    let pat_face = h
+        .app
+        .run("solid.pattern.circular", json!({"bodies": ["Tooth"], "axis": {"face": [15, 0, 5]}, "count": "Teeth_0", "name": "FaceRing"}))
+        .unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    // Pattern 2: axis on the revolved circular edge.
+    let pat_edge = h
+        .app
+        .run("solid.pattern.circular", json!({"bodies": ["Tooth"], "axis": {"edge": [15, 0, 10]}, "count": "Teeth_0", "name": "EdgeRing"}))
+        .unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+
+    // Change Teeth_0 and hub radius so the revolve geometry rebuilds at a new radius.
+    h.app.run("parameters.change", json!({"name": "Teeth_0", "expression": "16"})).unwrap();
+    h.app.run("parameters.change", json!({"name": "r_hub", "expression": "20 mm"})).unwrap();
+
+    for (pat, label) in [(pat_face, "revolve face"), (pat_edge, "revolve edge")] {
+        h.app.edit_feature(pat);
+        h.frames(4);
+        let edit = h.app.dialog.as_ref().expect("Edit Circular Pattern dialog opens");
+        assert!(!edit.inputs[1].items.is_empty(), "{label}: Axis input must refill its pick");
+        assert!(h.widget("Custom Axis").is_none(), "{label}: Axis row must not show Custom Axis");
+        crate::dialogs::cancel(&mut h.app);
+    }
 }
 
 /// The Circular Pattern dialog must show only one field active at a time (#10066): the pick
