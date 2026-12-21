@@ -2795,8 +2795,10 @@ fn reference_face(body: &Body, record: &brep::Brep, edges: &BTreeSet<usize>, fac
 /// edge already has its two faces. Up to a whole body is not supported yet: its stop keeps the
 /// pieces the surface's own faces lie in, and a strip alone has none.
 fn law_between(body: &Body, at: &[Vec3], record: &brep::Brep, edges: &BTreeSet<usize>, opts: &ExtendOptions) -> Result<Body> {
-    if matches!(opts.limit, ExtendLimit::Distance(_) | ExtendLimit::UpTo(_)) {
-        off_the_body(body, at, opts.angle, opts.face)?;
+    match opts.limit {
+        ExtendLimit::Distance(d) => off_the_body(body, at, opts.angle, opts.face, d)?,
+        ExtendLimit::UpTo(_) => off_the_body(body, at, opts.angle, opts.face, f64::INFINITY)?,
+        _ => {}
     }
     match opts.limit {
         ExtendLimit::Distance(d) => law_strip(body, at, opts.angle, d, opts.face),
@@ -2815,18 +2817,33 @@ fn law_between(body: &Body, at: &[Vec3], record: &brep::Brep, edges: &BTreeSet<u
     }
 }
 
-/// How far, as a share of the body's size, the strip [`off_the_body`] builds to look at reaches.
+/// How far, as a share of the body's size, the strip [`off_the_body`] builds to look at reaches
+/// at most.
 const PROBE_REACH: f64 = 0.05;
+
+/// How many times [`off_the_body`] halves a probe that does not build (one folding sooner, on a
+/// tightly curved edge) before it leaves the question to the strip itself.
+const PROBE_HALVINGS: usize = 8;
 
 /// Refuses a law strip off edges between two faces (picked by `at`) that would lie on a face of
 /// the body itself: an angle that turns it onto the other face beside its edges (the top face
 /// the reference and -90° on a box's top edge lays it on the side face below). Such a strip is a
 /// copy of that face, not an extension, and its stop up to a target could not tell its far edge
-/// from the body's ([`keeps_far_edge`] skips edges that end on the body). A short strip is built
-/// and a point inside each of its faces asked whether it lies on the body.
-fn off_the_body(body: &Body, at: &[Vec3], angle: f64, face: Option<Vec3>) -> Result<()> {
-    let reach = body.size().max(1e-6) * PROBE_REACH;
-    let probe = law_strip(body, at, angle, reach, face)?;
+/// from the body's ([`keeps_far_edge`] skips edges that end on the body). A short strip, no
+/// longer than `length` (the strip asked for), is built and a point inside each of its faces
+/// asked whether it lies on the body. A probe that does not build is halved: one that never
+/// builds proves nothing, and the strip asked for answers for itself.
+fn off_the_body(body: &Body, at: &[Vec3], angle: f64, face: Option<Vec3>, length: f64) -> Result<()> {
+    let mut reach = length.min(body.size().max(1e-6) * PROBE_REACH);
+    let mut built = law_strip(body, at, angle, reach, face);
+    for _ in 0..PROBE_HALVINGS {
+        if built.is_ok() {
+            break;
+        }
+        reach /= 2.0;
+        built = law_strip(body, at, angle, reach, face);
+    }
+    let Ok(probe) = built else { return Ok(()) };
     let tol = far_tolerance(body.size(), reach);
     for f in 0..probe.face_count() {
         if body.face_at(probe.point_inside_face(f)?, tol).is_some() {
@@ -4924,6 +4941,26 @@ mod tests {
         let (out, _) = extend_surface_noted(&b, &at, &law_from(90.0, ExtendLimit::Distance(10.0), top)).unwrap();
         assert!(rel(area(&out), 200.0) < 1e-9, "{}", area(&out));
         assert!(has_vertex(&out, Vec3::new(0.0, 20.0, 30.0), 1e-6));
+    }
+
+    /// A tall thin cylinder (radius 1, 1000 tall), its top rim, the wall the reference, -60°: the
+    /// strip leaves the rim up the wall's line (+z) turned 60° away from the wall's normal (in,
+    /// toward the axis), so its rulings meet on the axis 1 / sin 60° = 1.155 from the rim and a
+    /// probe of a twentieth of the body would fold. 0.5 builds: the cone from radius 1 in to
+    /// r₁ = 1 − 0.5 sin 60° at z = 1000 + 0.5 cos 60°, its area π (1 + r₁) · 0.5 =
+    /// π (2 − 0.25 √3) · 0.5; up to the plane z = 1000.25 the same.
+    #[test]
+    fn a_short_law_strip_off_a_tight_rim_is_not_refused_for_a_longer_probe() {
+        let c = crate::cylinder(Vec3::ZERO, Vec3::Z, 1.0, 1000.0).unwrap();
+        let wall = Some(Vec3::new(1.0, 0.0, 500.0));
+        let (out, notes) = extend_surface_noted(&c, &[Vec3::new(1.0, 0.0, 1000.0)], &law_from(-60.0, ExtendLimit::Distance(0.5), wall)).unwrap();
+        assert_eq!(notes, vec![ExtendNote::StandsAlone]);
+        let want = PI * (2.0 - 0.25 * 3.0f64.sqrt()) * 0.5;
+        assert!(rel(area(&out), want) < 1e-6, "{} vs {want}", area(&out));
+        // Up to the plane z = 1000.25 the same strip: 0.5 cos 60° = 0.25 above the rim.
+        let to = SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, 0.0, 1000.25), Vec3::Z).unwrap());
+        let (out, _) = extend_surface_noted(&c, &[Vec3::new(1.0, 0.0, 1000.0)], &law_from(-60.0, ExtendLimit::UpTo(&to), wall)).unwrap();
+        assert!(rel(area(&out), want) < 1e-6, "{} vs {want}", area(&out));
     }
 
     #[test]
