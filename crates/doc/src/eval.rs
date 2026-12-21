@@ -602,6 +602,11 @@ impl ModelBody {
         self.volume.get().is_some_and(|(b, _)| b.same(&self.body)) || self.measured.get().is_some_and(|(b, _)| b.same(&self.body))
     }
 
+    /// What tells this body's cached volume from another's: clones share it ([`ModelBody::volume`]).
+    pub(crate) fn volume_key(&self) -> usize {
+        Arc::as_ptr(&self.volume) as usize
+    }
+
     /// Whether [`ModelBody::measure`] is already cached for the current body.
     pub fn has_cached_measure(&self) -> bool {
         self.measured.get().is_some_and(|(b, _)| b.same(&self.body))

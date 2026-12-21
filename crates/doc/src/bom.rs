@@ -459,6 +459,66 @@ pub struct Tree<'a> {
     sheets: &'a crate::SurfaceSheets,
 }
 
+/// The bodies a [`without_weighing`] read left unmeasured, each once, in the order they were met.
+#[derive(Default)]
+struct Left {
+    keys: HashSet<usize>,
+    bodies: Vec<ModelBody>,
+}
+
+thread_local! {
+    /// Set while [`without_weighing`] runs on this thread.
+    static LEFT: std::cell::RefCell<Option<Left>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Puts back what [`LEFT`] held when it is dropped, also on a panic.
+struct Restore(Option<Left>);
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        LEFT.with(|left| *left.borrow_mut() = self.0.take());
+    }
+}
+
+/// Runs `read` with no tree measuring a volume on this thread, and gives what it left: a body whose
+/// volume isn't cached yet weighs as unmeasurable meanwhile, so what `read` shows of its mass is
+/// what an unmeasurable body shows, and its material and the rest are read as ever. The window reads
+/// a sheet this way and has [`measure_volumes`] measure the bodies left beside it (#36128).
+pub fn without_weighing<R>(read: impl FnOnce() -> R) -> (R, Vec<ModelBody>) {
+    let _restore = Restore(LEFT.with(|left| left.borrow_mut().replace(Left::default())));
+    let out = read();
+    let left = LEFT.with(|left| left.borrow_mut().take()).unwrap_or_default();
+    (out, left.bodies)
+}
+
+/// Measures the volume of each of `bodies`, on as many threads as it helps ([`without_weighing`]'s
+/// answer): the volume is kept by the body and shared by its clones, so what weighs them later
+/// finds it measured. A body that can't be measured keeps that as its answer.
+pub fn measure_volumes(bodies: &[ModelBody]) {
+    solidcraft_kernel::for_each_on_threads(bodies, 16, |body| {
+        if !solidcraft_kernel::watch::current().is_some_and(|w| w.cancelled()) {
+            let _ = body.volume();
+        }
+    });
+}
+
+/// Whether a [`without_weighing`] read runs on this thread.
+fn weighing_left() -> bool {
+    LEFT.with(|left| left.borrow().is_some())
+}
+
+/// Whether a [`without_weighing`] read runs on this thread, in which case `body` is noted as left.
+fn left_unmeasured(body: &ModelBody) -> bool {
+    LEFT.with(|left| {
+        let mut left = left.borrow_mut();
+        let Some(left) = left.as_mut() else { return false };
+        if left.keys.insert(body.volume_key()) {
+            left.bodies.push(body.clone());
+        }
+        true
+    })
+}
+
 /// One occurrence: its id, and the component it places with the type it counts as there.
 #[derive(Clone, Copy, Debug)]
 struct Placed {
@@ -1075,6 +1135,9 @@ impl<'a> Tree<'a> {
     /// Measure the volumes of every uncached body reachable from `seeds` in parallel so that
     /// [`Tree::weigh`] reads warm caches in deterministic tree order.
     fn warm_volumes(&self, seeds: &[(u64, Holds)]) {
+        if weighing_left() {
+            return;
+        }
         let mut visited: HashSet<(u64, Holds)> = HashSet::new();
         let mut stack: Vec<(u64, Holds, usize)> = Vec::new();
         for &(id, holds) in seeds {
@@ -1163,6 +1226,10 @@ impl<'a> Tree<'a> {
         // A body left out of the mass (`body.mass`) weighs nothing, as far as is known.
         if !self.doc.adds_mass(&body.name) {
             return Some((0.0, 1));
+        }
+        // Read without weighing ([`without_weighing`]): unknown until its volume is measured.
+        if !body.has_cached_volume() && left_unmeasured(body) {
+            return None;
         }
         let scale = self.doc.model_body_offset(body).map_or(1.0, crate::mat_volume_scale);
         let holes: f64 = match self.sheets.iter().find(|sheet| sheet.body == body.name && !sheet.perforations.is_empty()) {
@@ -1371,6 +1438,15 @@ impl Tree<'_> {
         self.warm_volumes(&[(id, Holds::All)]);
         let mass = agree(&[self.weigh(id, Holds::All, 0)?]);
         Ok((mass, self.made_of(id, Holds::All, 0)?))
+    }
+
+    /// What [`Tree::component`] says `id` is made of, with nothing weighed: a title block that shows
+    /// the material alone measures no body.
+    pub fn component_materials(&mut self, id: u64) -> Result<Vec<String>> {
+        if id != 0 && !self.components.contains_key(&id) {
+            return Err(DocError::Unknown(format!("component {id}")));
+        }
+        self.made_of(id, Holds::All, 0)
     }
 }
 
