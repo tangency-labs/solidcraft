@@ -69,6 +69,24 @@ fn ends_at(reply: &Value, p: [f64; 3]) {
     assert!(point.iter().zip(p).all(|(a, b)| (a - b).abs() < 1e-9), "{reply}");
 }
 
+/// A surface dot needs a single persistent face, including the occurrence. The front
+/// face's interior moves with the bracket. Its bottom boundary also belongs to the base face.
+#[test]
+fn balloon_surface_pick_keeps_its_face_and_refuses_a_shared_edge() {
+    let (mut s, _, [_, bracket]) = placed();
+    let pick = |s: &Session, x, z| {
+        let point = EdgePick::Point(cad_values::Vec3::new(x, 0.0, z));
+        s.doc.face_reference(&s.model, &point, &[bracket])
+    };
+    let face = pick(&s, 40.0, 15.0).unwrap();
+    assert_eq!(face.path, [bracket]);
+    assert_eq!(face.body, "Box");
+    assert!(pick(&s, 40.0, 0.0).is_err());
+    in_the_model(&mut s, "occurrence.move", json!({"occurrence": bracket, "space": "world", "translate": [100, 0, 0]}));
+    assert!(pick(&s, 40.0, 15.0).is_err());
+    assert_eq!(pick(&s, 140.0, 15.0).unwrap(), face);
+}
+
 /// A balloon numbers the part its edge is placed through, saves the edge by name (any point on it
 /// picks the same record), and its arrow ends on the edge's middle, whatever point was picked. An
 /// add is one undo step.
