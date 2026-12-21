@@ -300,8 +300,6 @@ pub use eval::map_wire;
 pub use eval::mesh_content_digest;
 #[doc(hidden)]
 pub use eval::mirror_torus_salt;
-#[doc(hidden)]
-pub use eval::thread_cone_tip_salt;
 pub use eval::object_height;
 pub use eval::on_a_face_exactly;
 pub use eval::pattern_instance_markers;
@@ -332,6 +330,8 @@ pub use eval::tab_slot::TabSlotLeftOut;
 pub use eval::tab_slot::TabSlotReport;
 pub use eval::tab_slot::offset_plate_text as tab_slot_offset_plate_text;
 pub use eval::tangent_face_chain;
+#[doc(hidden)]
+pub use eval::thread_cone_tip_salt;
 pub use eval::thin_wall_paths;
 pub use eval::through_all_distance;
 pub use eval::through_all_kept_distance;

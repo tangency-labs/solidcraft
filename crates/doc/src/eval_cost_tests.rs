@@ -12979,8 +12979,9 @@ fn mirrored_in_yz(make: impl FnOnce(&mut Document)) -> (Document, u64, Model) {
     (doc, id, model)
 }
 
-/// The Mirror's chain fingerprint as it was before the torus salt, and the saved model's.
-fn mirror_fingerprint_before_salt(doc: &Document, id: u64, model: &Model) -> u64 {
+/// The last feature's chain fingerprint as it was before a salt (a Mirror's torus salt, a
+/// Thread's cone-tip salt), from the result before it.
+fn fingerprint_before_salt(doc: &Document, id: u64, model: &Model) -> u64 {
     let vals = super::evaluation_values(doc).0;
     let f = doc.feature(id).unwrap();
     let before = &model.results[model.results.len() - 2];
@@ -13015,7 +13016,7 @@ fn saved_mirror_of_a_torus_rebuilds_once_and_one_without_keeps_its_result() {
         (0..copy.face_count()).any(|i| matches!(kernel::face_surface(&copy, i), Some(kernel::FaceSurface::Torus { .. })))
     };
     assert!(has_torus(&model), "the mirrored copy holds a torus face");
-    let old = mirror_fingerprint_before_salt(&doc, id, &model);
+    let old = fingerprint_before_salt(&doc, id, &model);
     let now = model.result(id).unwrap().fingerprint;
     assert_eq!(now, old ^ super::mirror_torus_salt());
     assert_ne!(now, old);
@@ -13030,7 +13031,7 @@ fn saved_mirror_of_a_torus_rebuilds_once_and_one_without_keeps_its_result() {
 
     // No torus: nothing is added to the fingerprint, so the saved result stands.
     let (doc, id, model) = mirrored_in_yz(|doc| block(doc, "Block", Vec3::new(10.0, 0.0, 0.0), [20.0, 10.0, 5.0]));
-    assert_eq!(model.result(id).unwrap().fingerprint, mirror_fingerprint_before_salt(&doc, id, &model));
+    assert_eq!(model.result(id).unwrap().fingerprint, fingerprint_before_salt(&doc, id, &model));
     let saved = model.saved(&doc).unwrap();
     assert!(Model::adopt(&doc, &saved).is_ok());
 }
@@ -13058,7 +13059,7 @@ fn a_mirror_of_a_torus_cut_is_salted_and_one_of_a_box_cut_is_not() {
             .unwrap();
         let model = built(&doc);
         let now = model.result(id).unwrap().fingerprint;
-        let old = mirror_fingerprint_before_salt(&doc, id, &model);
+        let old = fingerprint_before_salt(&doc, id, &model);
         (now, old)
     };
     let torus =
@@ -13112,7 +13113,7 @@ fn a_mirror_of_a_combine_with_a_torus_tool_is_salted() {
     let id = doc.add_feature(kind, None).unwrap();
     let model = built(&doc);
     let now = model.result(id).unwrap().fingerprint;
-    assert_eq!(now, mirror_fingerprint_before_salt(&doc, id, &model) ^ super::mirror_torus_salt());
+    assert_eq!(now, fingerprint_before_salt(&doc, id, &model) ^ super::mirror_torus_salt());
 }
 
 /// #33713: a Thread with `cone_tip` and chamfered ends no longer leaves a ring ledge where an end
@@ -13131,11 +13132,38 @@ fn a_thread_with_cone_tips_is_salted_and_one_without_is_not() {
         }
         let id = doc.add_feature(kind, None).unwrap();
         let model = built(&doc);
-        (model.result(id).unwrap().fingerprint, mirror_fingerprint_before_salt(&doc, id, &model))
+        (model.result(id).unwrap().fingerprint, fingerprint_before_salt(&doc, id, &model))
     };
     let (now, old) = fingerprints(true, ThreadTip::Both);
     assert_eq!(now, old ^ super::thread_cone_tip_salt());
     assert_ne!(now, old);
+    // A saved thread keeps its result with the salted key and is evaluated again under the old one.
+    let saved_with = |cone_tip: bool, key: Option<u64>| {
+        let mut doc = holed_plate();
+        let at = tapped_spots()[0];
+        let mut kind = marking(Vec3::new(at.x + 2.0, at.y, 5.0));
+        if let FeatureKind::Thread { cone_tip: c, tip: t, .. } = &mut kind {
+            (*c, *t) = (cone_tip, ThreadTip::Both);
+        }
+        let id = doc.add_feature(kind, None).unwrap();
+        let model = built(&doc);
+        let mut saved = model.saved(&doc).unwrap();
+        let old = fingerprint_before_salt(&doc, id, &model);
+        if let Some(key) = key {
+            saved.records["features"].as_array_mut().unwrap().last_mut().unwrap()["fingerprint"] = serde_json::json!(format!("{key:016x}"));
+        }
+        let kept = Model::adopt(&doc, &saved).is_ok();
+        (kept, old, built(&doc).result(id).unwrap().fingerprint)
+    };
+    let (kept, old, rebuilt) = saved_with(true, None);
+    assert!(kept, "a result saved with the salt is kept");
+    assert_eq!(rebuilt, old ^ super::thread_cone_tip_salt(), "a rebuild stores the salted key");
+    let (kept, ..) = saved_with(true, Some(old));
+    assert!(!kept, "a cone-tip thread saved under the old fingerprint is evaluated again");
+    let (kept, old, _) = saved_with(false, None);
+    assert!(kept, "a thread without cone_tip is kept");
+    let (kept, ..) = saved_with(false, Some(old));
+    assert!(kept, "and its old fingerprint is still its own");
     let (now, old) = fingerprints(true, ThreadTip::Start);
     assert_eq!(now, old ^ super::thread_cone_tip_salt());
     for (cone_tip, tip) in [(true, ThreadTip::None), (false, ThreadTip::Both), (false, ThreadTip::None)] {

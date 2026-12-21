@@ -178,10 +178,11 @@ fn a_design_saved_with_a_hole_to_a_point_near_a_face_keeps_its_saved_hole_and_sa
 }
 
 /// #33713: a design a release saved with an M5 thread, its ends chamfered 1 mm (`cone_tip`), on a
-/// hole with a 10 mm 90 degree countersink holds the body with the ring ledge the chamfer's cone
-/// left below the countersink. The thread's fingerprint is salted, so opening it rebuilds the
-/// thread (the saved fingerprint is the new one without the salt), keeps the saved body at
-/// first, and says it came out differently; Undo shows the rebuilt body, without the ledge.
+/// hole with a 10 mm 90 degree countersink holds a body with a ring ledge below the countersink.
+/// A file a release saved opens through the another-build path, which rebuilds every feature
+/// whatever fingerprints it holds: the window shows the saved body at first, says it came out
+/// differently, and Undo shows the rebuilt body, without the ledge. (The thread's fingerprint
+/// salt is checked in the doc crate, where fingerprints are compared.)
 #[test]
 fn a_thread_on_a_countersunk_hole_saved_by_the_last_release_says_it_came_out_differently() {
     let dir = tempfile::tempdir().unwrap();
@@ -195,17 +196,22 @@ fn a_thread_on_a_countersunk_hole_saved_by_the_last_release_says_it_came_out_dif
         s
     };
     let this_build = thread(true);
-    // The release cut the chamfer's cone before the countersink: the ledge stays.
+    // A body with a ring ledge below the countersink, as the release left one (here cut the old
+    // way, by a thread without `cone_tip`, a stand-in for the release's own body).
     let older = thread(false);
     let (kept, made) = (volumes(&older)[0].1, volumes(&this_build)[0].1);
     assert!((kept - made).abs() > 1e-3, "the ledge is in the saved body only: {kept} against {made}");
+    let top = cad_values::Vec3::new(10.0, 10.0, 12.0);
+    let down = cad_values::Vec3::new(0.0, 0.0, -1.0);
+    for r in crate::thread_tests::end_radii(&older, top, down, 2.55, true, 9.0) {
+        assert!((r - 3.017).abs() < 4e-3, "the saved body has the ledge: radius {r} at 2.55 mm depth");
+    }
+    for r in crate::thread_tests::end_radii(&this_build, top, down, 2.55, true, 9.0) {
+        assert!((r - 2.5).abs() < 4e-3, "the rebuilt body has none: radius {r} at 2.55 mm depth");
+    }
 
     let mut saved = this_build.model.saved(&this_build.doc).unwrap();
     saved.bodies = older.model.saved(&older.doc).unwrap().bodies;
-    // The release's fingerprint of that thread, before the salt.
-    let thread_record = saved.records["features"].as_array_mut().unwrap().last_mut().unwrap();
-    let now = u64::from_str_radix(thread_record["fingerprint"].as_str().unwrap(), 16).unwrap();
-    thread_record["fingerprint"] = json!(format!("{:016x}", now ^ solidcraft_doc::thread_cone_tip_salt()));
     let path = with_stale_model(dir.path(), "thread-on-countersink.sc", &this_build.doc, &saved);
 
     let mut window = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };

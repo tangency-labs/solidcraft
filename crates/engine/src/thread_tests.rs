@@ -7420,7 +7420,7 @@ fn end_radius(b: &solidcraft_kernel::Body, at: Vec3, inward: Vec3, depth: f64, a
 }
 
 /// The radii at four angles about the axis of body `B`, `depth` in from `at`.
-fn end_radii(s: &Session, at: Vec3, inward: Vec3, depth: f64, internal: bool, max: f64) -> [f64; 4] {
+pub(crate) fn end_radii(s: &Session, at: Vec3, inward: Vec3, depth: f64, internal: bool, max: f64) -> [f64; 4] {
     let state = s.model.state();
     let body = &state.body("B").unwrap().body;
     [0.3, 1.7, 3.5, 5.0].map(|angle| end_radius(body, at, inward, depth, angle, internal, max))
