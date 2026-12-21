@@ -3406,6 +3406,26 @@ fn grow_and_finish_cylindrical<S: SetbackSolvers>(
             Ok(grown) => grown,
             Err(refusal) => return Ok(Err(refusal)),
         };
+    finish_cylindrical_fill(
+        growth,
+        pseudo,
+        corner,
+        order,
+        &ends,
+        springs,
+        &mut FillStats::default(),
+    )
+}
+
+fn finish_cylindrical_fill(
+    growth: &Growth<'_>,
+    pseudo: &mut FilletBrep,
+    corner: &mut FilletCorner,
+    order: usize,
+    ends: &Ends,
+    springs: FittedSprings,
+    stats: &mut FillStats,
+) -> Result<core::result::Result<(), SetbackRefusal>> {
     let rounds = rounds_of(&ends.0, &ends.1);
     let fill = match fill_hole_with_spring_lifts(
         growth.k,
@@ -3415,10 +3435,10 @@ fn grow_and_finish_cylindrical<S: SetbackSolvers>(
         growth.tol,
         true,
         &springs.lifts,
-        &mut FillStats::default(),
+        stats,
     ) {
         Ok(fill) => fill,
-        Err(refusal) => return Ok(Err(fill_refused(refusal))),
+        Err(refusal) => return Ok(Err(fill_refused(&refusal))),
     };
     finish_setback_fill(
         growth.k,
@@ -3434,7 +3454,7 @@ fn grow_and_finish_cylindrical<S: SetbackSolvers>(
     )
 }
 
-fn fill_refused(refusal: crate::blend::blend_setback::Refusal) -> SetbackRefusal {
+fn fill_refused(refusal: &crate::blend::blend_setback::Refusal) -> SetbackRefusal {
     SetbackRefusal::not_built(
         refusal
             .reason
@@ -3442,20 +3462,18 @@ fn fill_refused(refusal: crate::blend::blend_setback::Refusal) -> SetbackRefusal
     )
 }
 
-/// Keep a certified unshifted fill at the original setbacks. If that fill
-/// needs growth, the original growth remains available when the lifted fill
-/// refuses. Both searches start at the same setbacks and rail bounds.
+/// Try the original spring, fill, and growth before searching for a lift.
+/// Both paths start at the same setbacks and use the same rail bounds.
 #[allow(clippy::too_many_arguments)]
 fn fill_cylindrical_setback<S: SetbackSolvers>(
     mut growth: Growth<'_>,
     pseudo: &mut FilletBrep,
     corner: &mut FilletCorner,
     solvers: &mut S,
-    asked: Option<SetBackFill>,
+    fills: &[SetBackFill],
     hi_scale: f64,
     order: usize,
-    ends: Ends,
-    lifted: FittedSprings,
+    ends: &Ends,
 ) -> Result<core::result::Result<(), SetbackRefusal>> {
     let Growth {
         k,
@@ -3464,69 +3482,58 @@ fn fill_cylindrical_setback<S: SetbackSolvers>(
         tol,
         ..
     } = growth;
+    let vertex = corner.vertex.ok_or_else(|| defect(OP_FILL, WHY_CHECKED))?;
+    let asked = set_back_fill_of(fills, vertex);
     let original = match springs_on_faces(k, target, pseudo, corner, planes, tol, false)? {
         Springs::Clear(fit) => Some(fit),
         Springs::Unmade => Some(FittedSprings::default()),
         Springs::Leave | Springs::Holds => None,
     };
-    let rounds = rounds_of(&ends.0, &ends.1);
-    let mut unshifted_stats = FillStats::default();
-    let unshifted = original.and_then(|springs| {
-        let fill = fill_hole_counted(
-            k,
-            &planes.planes,
-            &rounds,
-            order,
-            tol,
-            true,
-            &mut unshifted_stats,
-        )
-        .ok()?;
-        Some((fill, springs))
-    });
-    if let Some((fill, springs)) = unshifted {
-        if finish_setback_fill(
-            k, target, pseudo, corner, planes, &rounds, springs, fill, false, true,
-        )?
-        .is_ok()
-        {
+    let mut restored_ends = None;
+    let original_refusal = if let Some(springs) = original {
+        let mut stats = FillStats::default();
+        let Err(refusal) =
+            finish_cylindrical_fill(&growth, pseudo, corner, order, ends, springs, &mut stats)?
+        else {
             return Ok(Ok(()));
+        };
+        if stats.uncertified {
+            let Err(refusal) = grow_and_finish_cylindrical(
+                &growth, pseudo, corner, solvers, asked, hi_scale, order,
+            )?
+            else {
+                return Ok(Ok(()));
+            };
+            restored_ends = Some(
+                growth
+                    .place(pseudo, corner, solvers, 1.0)?
+                    .ok_or_else(|| unbuildable(OP_FILL, CornerStep::SetbackGrowthUnplaced))?,
+            );
+            Some(refusal)
+        } else {
+            Some(refusal)
         }
-    }
-
-    let mut lifted_stats = FillStats::default();
-    let lifted_refusal = match fill_hole_with_spring_lifts(
-        k,
-        &planes.planes,
-        &rounds,
-        order,
-        tol,
-        true,
-        &lifted.lifts,
-        &mut lifted_stats,
-    ) {
-        Ok(fill) => match finish_setback_fill(
-            k, target, pseudo, corner, planes, &rounds, lifted, fill, false, true,
-        )? {
-            Ok(()) => return Ok(Ok(())),
-            Err(refusal) => refusal,
-        },
-        Err(refusal) => fill_refused(refusal),
+    } else {
+        None
     };
-    // Keep the lifted diagnosis if both constructions refuse the corner.
-    if unshifted_stats.uncertified
-        && grow_and_finish_cylindrical(&growth, pseudo, corner, solvers, asked, hi_scale, order)?
-            .is_ok()
-    {
-        return Ok(Ok(()));
+
+    let lifted = match springs_refusal(k, target, pseudo, corner, solvers, planes, fills, tol)? {
+        Ok(fit) => fit,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    growth.lift_springs = !lifted.lifts.is_empty();
+    if let Some(refusal) = original_refusal.filter(|_| !growth.lift_springs) {
+        return Ok(Err(refusal));
     }
-    if lifted_stats.uncertified {
-        growth.lift_springs = true;
+    let mut stats = FillStats::default();
+    let ends = restored_ends.as_ref().unwrap_or(ends);
+    let result = finish_cylindrical_fill(&growth, pseudo, corner, order, ends, lifted, &mut stats)?;
+    if result.is_err() && stats.uncertified {
         return grow_and_finish_cylindrical(
             &growth, pseudo, corner, solvers, asked, hi_scale, order,
         );
     }
-    Ok(Err(lifted_refusal))
+    Ok(result)
 }
 
 /// `SmBlendCorner::BuildSetBackFill` (the fork's 61547af, 1506e2f): the Setback's fill
@@ -3614,6 +3621,28 @@ pub fn build_setback_fill<S: SetbackSolvers>(
     if open && order == 1 {
         return open_setback_springs(pseudo, corner, &planes.planes, &planes.edges);
     }
+    if curved && (0..planes.planes.len()).any(|f| uses_cylindrical_chord(&planes, f)) {
+        let (growth, hi_scale) = setback_growth(
+            k,
+            target,
+            &planes,
+            corner,
+            fills,
+            (vtx, n),
+            &rail_reaches,
+            (curved, order, false, false),
+        )?;
+        return fill_cylindrical_setback(
+            growth,
+            pseudo,
+            corner,
+            solvers,
+            fills,
+            hi_scale,
+            order,
+            &(surfaces, sides),
+        );
+    }
     // beside a curved face, the spring curves stay inside their trimmed faces (#2343 (d))
     let mut fitted_springs = if curved {
         match springs_refusal(k, target, pseudo, corner, solvers, &planes, fills, tol)? {
@@ -3630,29 +3659,6 @@ pub fn build_setback_fill<S: SetbackSolvers>(
     } else {
         (surfaces, sides)
     };
-    if !fitted_springs.lifts.is_empty() {
-        let (growth, hi_scale) = setback_growth(
-            k,
-            target,
-            &planes,
-            corner,
-            fills,
-            (vtx, n),
-            &rail_reaches,
-            (curved, order, mixed_planar_g1, false),
-        )?;
-        return fill_cylindrical_setback(
-            growth,
-            pseudo,
-            corner,
-            solvers,
-            set_back_fill_of(fills, vtx),
-            hi_scale,
-            order,
-            (surfaces, sides),
-            fitted_springs,
-        );
-    }
     let mut stats = FillStats::default();
     let model_named = corner.setback.as_ref().and_then(|sb| sb.model_named);
     // a corner left open derives its face curves from the fill without building it, and
@@ -3776,7 +3782,7 @@ pub fn build_setback_fill<S: SetbackSolvers>(
         // whose setbacks were grown before the fill on the model's rounds (certified_scale)
         // where its real rounds' fill is not certified there (the r5 box corner asked
         // 5.935005935, the least the model certifies past its rails' crossing)
-        Err(refusal) if !stats.uncertified => return Ok(Err(fill_refused(refusal))),
+        Err(refusal) if !stats.uncertified => return Ok(Err(fill_refused(&refusal))),
         // the G2 planar corner's certificate is a degree preference at the setbacks the
         // rule gave: where no degree certifies, the fill without the certificate builds
         // as it always did (the owner's requirement: a corner the kernel built before
@@ -3838,7 +3844,7 @@ pub fn build_setback_fill<S: SetbackSolvers>(
                     certified = true;
                     fill
                 }
-                Err(refusal) => return Ok(Err(fill_refused(refusal))),
+                Err(refusal) => return Ok(Err(fill_refused(&refusal))),
             }
         }
     };
