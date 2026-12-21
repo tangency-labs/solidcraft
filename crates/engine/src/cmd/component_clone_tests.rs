@@ -2804,6 +2804,44 @@ fn paste_new_recovers_positional_face_name_on_frozen_body() {
 }
 
 #[test]
+fn a_component_of_seven_small_spheres_copies() {
+    let mut s = Session::default();
+    let id = component(&mut s, "Balls");
+    for i in 0..7 {
+        let name = format!("Ball{i}");
+        run(&mut s, "solid.sphere", json!({"radius": 4, "center": [10 * i, 0, 0], "operation": "new", "body_name": name}));
+    }
+    let before = volume(&mut s, id);
+    let copied = copy(&mut s, id);
+    near(volume(&mut s, copied["component"].as_u64().unwrap()), before);
+}
+
+#[test]
+fn a_component_of_forty_small_spheres_copies() {
+    // The check's budget is per body: forty spheres went far past the old component-wide sum.
+    let mut s = Session::default();
+    let id = component(&mut s, "Balls");
+    for i in 0..40 {
+        let name = format!("Ball{i}");
+        run(&mut s, "solid.sphere", json!({"radius": 4, "center": [10 * (i % 8), 10 * (i / 8), 0], "operation": "new", "body_name": name}));
+    }
+    let before = volume(&mut s, id);
+    let started = std::time::Instant::now();
+    let copied = copy(&mut s, id);
+    eprintln!("forty-sphere copy: {:?}", started.elapsed());
+    near(volume(&mut s, copied["component"].as_u64().unwrap()), before);
+}
+
+#[test]
+fn one_body_too_fine_to_check_is_refused_by_name() {
+    // 200 million probes over 756 per triangle: 264 550 triangles of source and copy together.
+    assert!(super::proof_work(132_275, 132_275).is_ok());
+    let refused = super::proof_work(132_276, 132_275).unwrap_err().to_string();
+    assert!(refused.contains("geometry verification exceeds copy work limit"), "{refused}");
+    assert!(super::proof_work(usize::MAX, usize::MAX).is_err());
+}
+
+#[test]
 fn namespace_component_copy_avoids_existing_text_names() {
     let mut source = solidcraft_doc::Document::new("source");
     source.create_parameter_group("servo", None, true).unwrap();
@@ -2822,4 +2860,53 @@ fn namespace_component_copy_avoids_existing_text_names() {
     assert!(table.columns.contains(&solidcraft_doc::config::Column::Param("servo_width_2".into())));
     let reopened = solidcraft_doc::Document::from_json(&target.doc.to_json()).unwrap();
     assert!(reopened.load_warnings.is_empty(), "{:?}", reopened.load_warnings);
+}
+
+#[test]
+fn a_copy_of_a_component_shows_its_sketches_and_planes_as_the_original_does() {
+    let mut s = Session::default();
+    let knob = component(&mut s, "Knob");
+    let sketch = run(&mut s, "sketch.create", json!({"plane":"XY","name":"Aux"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[3,3]}));
+    run(&mut s, "sketch.finish", json!({}));
+    box2(&mut s);
+    let plane = run(&mut s, "construct.plane.offset", json!({"base":{"face":[1,1,2]},"offset":2,"name":"Above"}))["feature"].as_u64().unwrap();
+    s.visibility.hidden_sketches.push(sketch);
+    s.visibility.shown_sketches.push(sketch);
+    s.visibility.hidden_profiles.push(sketch);
+    s.visibility.shown_dimensions.push(sketch);
+    s.doc_mut().plane_extents.insert(plane, [0.0, 0.0, 9.0, 9.0]);
+    let new = copy(&mut s, knob)["component"].as_u64().unwrap();
+    let in_copy = |s: &Session, name: &str| s.doc.features.iter().find(|f| f.component == new && f.name.starts_with(name)).unwrap().id;
+    let (copied_sketch, copied_plane) = (in_copy(&s, "Aux"), in_copy(&s, "Above"));
+    let v = &s.visibility;
+    assert_eq!(v.hidden_sketches, [sketch, copied_sketch], "a hidden sketch is hidden in the copy");
+    assert_eq!(v.shown_sketches, [sketch, copied_sketch]);
+    assert_eq!(v.hidden_profiles, [sketch, copied_sketch]);
+    assert_eq!(v.shown_dimensions, [sketch, copied_sketch]);
+    assert_eq!(s.doc.plane_extents.get(&copied_plane), Some(&[0.0, 0.0, 9.0, 9.0]), "a plane dragged to a size keeps it");
+}
+
+#[test]
+fn a_copy_of_an_assembly_follows_the_parameters_its_parts_were_moved_by() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "dy", "expression": "10 mm"}));
+    let knob = component(&mut s, "Knob");
+    let kid = run(&mut s, "component.create", json!({"name": "Kid", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length":1,"width":1,"height":1,"body_name":"KidBox"}));
+    run(&mut s, "component.activate", json!({"component": knob}));
+    run(&mut s, "occurrence.move", json!({"occurrence": kid["occurrence"], "translate": ["0 mm", "dy", 0]}));
+    let copied = copy(&mut s, knob);
+    let new = copied["component"].as_u64().unwrap();
+    let placement = |s: &Session, owner: u64| s.doc.occurrences.iter().find(|o| o.parent == owner).unwrap().clone();
+    let (source, made) = (placement(&s, knob), placement(&s, new));
+    assert_eq!(made.expressed_moves.len(), 1, "the copy's part keeps the move it was typed with");
+    assert_eq!(made.expressed_moves[0].translate, source.expressed_moves[0].translate);
+    run(&mut s, "parameters.change", json!({"name": "dy", "expression": "25 mm"}));
+    let (source_after, made_after) = (placement(&s, knob), placement(&s, new));
+    let shift =
+        |a: &solidcraft_doc::Mat, b: &solidcraft_doc::Mat| -> Vec<f64> { a.iter().flatten().zip(b.iter().flatten()).map(|(a, b)| b - a).collect() };
+    let moved = shift(&source.transform, &source_after.transform);
+    assert!(moved.iter().any(|d| d.abs() > 1e-9), "the source's part follows the parameter");
+    assert_eq!(shift(&made.transform, &made_after.transform), moved, "the copy's part follows it by as much");
 }
