@@ -378,6 +378,17 @@ pub fn sweep(_plane: &Plane, _region: &Region2, _path: &[PathSeg]) -> Result<Bod
     refused("sweep")
 }
 
+/// How a smooth sweep's ends finish, cad-geom's, as the solidcore build names it.
+pub use cad_geom::carried::PathEnd;
+
+/// Sweep a planar region along a smooth path as one solid of few faces, as the solidcore build's.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn sweep_smooth(_plane: &Plane, _region: &Region2, _path: &[PathSeg], _tolerance: f64, _ends: [PathEnd; 2]) -> Result<Option<Body>> {
+    refused("smooth sweep")
+}
+
 /// Sweep a planar region's outer loop along a helix about `axis` through `axis_origin`: `turns`
 /// revolutions (right-handed about `axis`), rising `pitch` per turn, the profile keeping its
 /// attitude to the axis as a screw motion does.
@@ -539,6 +550,14 @@ pub fn blend_between(
     refused("blend between")
 }
 
+/// A body's faces as a surface body.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn as_surface(_body: &Body) -> Result<Body> {
+    refused("as surface")
+}
+
 /// Faces of a body, picked by points on them, copied out as a surface body.
 ///
 /// # Errors
@@ -578,6 +597,14 @@ pub fn reverse_faces(_body: &Body, _at: &[Vec3]) -> Result<Body> {
 /// # Errors
 /// Always, in the stub build.
 pub fn stitch(_bodies: &[&Body], _tol: f64) -> Result<Body> {
+    refused("stitch")
+}
+
+/// Sew for the explicit Sew command.
+///
+/// # Errors
+/// This kernel cannot sew bodies.
+pub fn stitch_at_requested_tolerance(_bodies: &[&Body], _tol: f64) -> Result<Body> {
     refused("stitch")
 }
 
@@ -1099,6 +1126,21 @@ pub fn planar_regions_boolean_with_history(_a: &[Region2], _b: &[Region2], _op: 
     refused("planar regions boolean with history")
 }
 
+/// Round offset of planar regions. Always refused in the stub build.
+pub fn offset_planar_regions(_regions: &[Region2], _distance: f64) -> Result<Vec<Region2>> {
+    refused("planar round offset")
+}
+
+/// Grouped planar openings. Always refused in the stub build.
+pub fn subtract_planar_openings(_base: &[Region2], _openings: &[Region2]) -> Result<(Vec<Region2>, usize)> {
+    refused("grouped planar openings")
+}
+
+/// Circular buffer of a planar path. Always refused in the stub build.
+pub fn buffer_planar_path(_segments: &[Seg2], _radius: f64) -> Result<Vec<Region2>> {
+    refused("planar path buffer")
+}
+
 /// A split tool of 3D curves (`wires`, each its segments end to end) for the faces `faces` of
 /// `body`: each swept along `along`, or with none along the mean normal of the faces at the curve
 /// (at each of its sample points the normal at the nearest point of the nearest face,
@@ -1252,6 +1294,15 @@ pub fn replace_matched_face(_base: &Body, _face: usize, _skin: &Body, _cut: bool
 /// Always, in the stub build.
 pub fn mutual_trim(_a: &Body, _b: &Body, _keep_a: TrimKeep, _keep_b: TrimKeep, _extend: bool) -> Result<(Body, Body)> {
     refused("mutual trim")
+}
+
+/// Why Split Body by a face leaves the body whole where the face's surface can't be continued:
+/// never asked in the stub build.
+///
+/// # Errors
+/// None: `None` in the stub build.
+pub fn split_body_not_continued(_body: &Body, _sheet: &Body, _face: usize) -> Result<Option<String>> {
+    Ok(None)
 }
 
 /// A surface body split by the complete bounded surface body `sheet` into its connected regions,
@@ -1532,11 +1583,17 @@ pub fn extend_surface_growing_target(_body: &Body, _at: &[Vec3], _opts: &ExtendO
     refused("extend surface growing its target")
 }
 
-/// Face `face` with its holes `holes` (and its outer trim, when `outer`) removed.
+/// Face `face` with its holes `holes` (and its outer trim, as `outer` says) removed.
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn untrim(_body: &Body, _face: usize, _holes: solidcraft_kernel_api::op_values::UntrimHoles, _outer: bool, _in_place: bool) -> Result<Body> {
+pub fn untrim(
+    _body: &Body,
+    _face: usize,
+    _holes: solidcraft_kernel_api::op_values::UntrimHoles,
+    _outer: impl Into<solidcraft_kernel_api::op_values::UntrimOuter>,
+    _in_place: bool,
+) -> Result<Body> {
     refused("untrim")
 }
 
@@ -1723,6 +1780,15 @@ pub fn boundary_patch(_boundaries: &[Boundary], _crown: f64, _samples: usize) ->
     refused("boundary patch")
 }
 
+/// The one-face sheet of a planar loop with its middle raised by `crown` times the loop's size
+/// along the loop plane's normal, the sheet's edges kept.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn crown_loop_sheet(_sheet: &Body, _crown: f64) -> Result<Body> {
+    refused("crown loop sheet")
+}
+
 /// A blend surface through `sections`, in order, that leaves the first and the last of them with
 /// the continuity their frames ask for.
 ///
@@ -1844,6 +1910,14 @@ pub fn piece_spans(_piece: &PointPiece) -> Result<Option<Vec<PathSeg>>> {
 #[must_use]
 pub fn point_path_points(_path: &PointPath) -> Vec<Vec3> {
     unanswered("point_path_points", Vec::new())
+}
+
+/// The path as segments, each spline span exactly.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn path_segs(_path: &PointPath) -> Result<Vec<PathSeg>> {
+    refused("the segments of a path")
 }
 
 /// `loft_sheet_space_with_rails` where the pieces of one drawn curve are one curve for the loft:
@@ -2092,6 +2166,14 @@ pub type Grown = solidcraft_kernel_api::op_values::Grown<Body>;
 /// Always, in the stub build.
 pub fn delete_faces_grown(_body: &Body, _faces: &[usize]) -> Result<Grown> {
     refused("delete faces grown")
+}
+
+/// The solid that the faces `faces` of `body` stand for.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn face_set_tool(_body: &Body, _faces: &[usize]) -> std::result::Result<crate::FaceSetTool, crate::FaceSetRefusal> {
+    Ok(refused("face set tool")?)
 }
 
 /// The uniform prism `body` is along `plane`'s normal, when its record proves it one.

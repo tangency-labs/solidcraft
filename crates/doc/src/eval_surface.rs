@@ -191,7 +191,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     .collect::<Result<_>>()?;
                 let refs: Vec<&kernel::Body> =
                     idx.iter().zip(&placed).filter_map(|(&i, p)| p.as_ref().or_else(|| st.bodies.get(i).map(|b| &b.body))).collect();
-                kernel::stitch(&refs, tol)?
+                kernel::stitch_at_requested_tolerance(&refs, tol)?
             };
             let mut consumed = vec![false; st.bodies.len()];
             for &i in &idx {
@@ -531,8 +531,9 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 None => {
                     let d = val(vals, distance, Kind::Length)?;
                     let (out, notes) = kernel::extend_surface_noted(sheet, &edges, &at(kernel::ExtendLimit::Distance(d)))?;
-                    // Never silent: an edge whose distance is met at its side's middle only.
-                    for said in notes.iter().filter_map(|n| middle_only(n, d)) {
+                    // Never silent: an edge whose distance is met at its side's middle only, an
+                    // extension that could not be checked for running back through its face.
+                    for said in notes.iter().filter_map(|n| middle_only(n, d).or_else(|| self_crossing_unchecked(n))) {
                         super::append_warning(warning, said);
                     }
                     (out, notes)
@@ -657,18 +658,22 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let ss = sketch_in_feature_frame(doc, super::require_sketch(doc, st, sketch.0, "sketch")?, f.component)?;
             // Two curves are the two sides of a bridge. Three or four run round a loop: the Coons
             // patch of the loop, which lies in the sketch's plane with them, so every order holds.
+            // A crown raises its middle as Patch's crown raises a fitted patch's, on the same edges
+            // and flat along them, so every order still holds (#34060).
             let body = if curves.len() >= 3 {
-                if *crown != 0.0 {
-                    return Err(DocError::Invalid(
-                        "not supported yet: crown on a patch through three or four curves (it is the flat patch of its sides)".into(),
-                    ));
-                }
-                loop_patch(&ss, curves)?
+                let flat = loop_patch(&ss, curves)?;
+                if *crown == 0.0 { flat } else { kernel::crown_loop_sheet(&flat, *crown)? }
             } else {
                 let boundaries = boundary_frames(&ss, curves, orders, *samples)?;
                 kernel::boundary_patch(&boundaries, *crown, *samples)?
             };
             push_sheet(st, f, numbered(body));
+            Ok(())
+        }
+        FeatureKind::SurfaceTspline { definition } => {
+            // The saved T-spline is checked as it is read (the file is untrusted), then built
+            // exactly as one face: its grid lines carried across give one tensor B-spline.
+            push_sheet(st, f, numbered(definition.sheet()?));
             Ok(())
         }
         FeatureKind::SurfaceNetwork { u, v, operation } => {
@@ -1415,20 +1420,35 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             stays_a_surface(st, *stays_surface);
             Ok(())
         }
-        FeatureKind::SurfaceUntrim { face, holes, outer, in_place, shown_pick } => {
+        FeatureKind::SurfaceUntrim { face, holes, outer, full, in_place, shown_pick } => {
             let i = st.bodies.iter().position(|b| b.name == face.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", face.body)))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
             let hole_points = holes.as_ref().map(|points| crate::plain(points));
             // A surface body's face is untrimmed where it is when asked; a solid's is copied out.
             let replace = *in_place && mb.body.is_surface();
+            // Full on a face that isn't held as a cylinder, cone, sphere or torus restores its span:
+            // said so (#34053).
+            let span_only = std::cell::Cell::new(false);
             let build = |mb: &ModelBody| -> Result<Traced> {
                 let fi = crate::appearance::face_index_at(mb, face.point.0)
                     .ok_or_else(|| DocError::Invalid(format!("Untrim: no face of {} at {}", mb.name, face.point.0)))?;
+                if *outer && *full {
+                    // as the kernel decides: a face held as its analytic cylinder, cone, sphere or
+                    // torus, not a spline found to be one
+                    use kernel::FaceSurface as S;
+                    let analytic =
+                        matches!(kernel::face_surface(&mb.body, fi), Some(S::Cylinder { .. } | S::Cone { .. } | S::Sphere { .. } | S::Torus { .. }));
+                    span_only.set(!analytic || kernel::face_label(&mb.body, fi) == kernel::FaceLabel::Spline);
+                }
                 let which = match &hole_points {
                     None => kernel::UntrimHoles::All,
                     Some(points) => kernel::UntrimHoles::At(points),
                 };
-                Ok(mb.traced().then(kernel::untrim(&mb.body, fi, which, *outer, replace)?))
+                let outer = match (*outer, *full) {
+                    (true, true) => kernel::UntrimOuter::Full,
+                    (o, _) => o.into(),
+                };
+                Ok(mb.traced().then(kernel::untrim(&mb.body, fi, which, outer, replace)?))
             };
             // The body kept stays in its own frame; a new one is made in this feature's.
             let made = if replace {
@@ -1445,6 +1465,13 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             } else {
                 let name = new_name(st, f, 0);
                 st.bodies.push(ModelBody::traced_new(name, made, f.id));
+            }
+            if span_only.get() {
+                append_warning(
+                    warning,
+                    "Untrim: the face isn't held as a cylinder, cone, sphere or torus, so a full outer boundary is restored to the face's span."
+                        .to_string(),
+                );
             }
             Ok(())
         }
@@ -2629,9 +2656,42 @@ fn middle_only(n: &kernel::ExtendNote, d: f64) -> Option<String> {
     }
 }
 
+/// What Surface Extend says about an extension that could not be checked for running back
+/// through the face it extends ([`kernel::ExtendNote::SelfCrossingUnchecked`], #34464): it is
+/// built as asked, and the user is told it was not checked, in their terms: the kernel's reason
+/// (an SMLib check's text) is for the log, not the warning. Nothing for another note.
+fn self_crossing_unchecked(n: &kernel::ExtendNote) -> Option<String> {
+    match n {
+        kernel::ExtendNote::SelfCrossingUnchecked { why } => {
+            log::debug!("Surface Extend: self-crossing check not made: {why}");
+            Some("the extension could not be checked for running back through the face it extends, so it is built unchecked: look it over".into())
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #34464: an extension the self-crossing check could not be made on is built and said,
+    /// without the kernel's reason, after a warning already said; the other note is not taken for it.
+    #[test]
+    fn an_extension_not_checked_against_its_own_face_says_so() {
+        let n = kernel::ExtendNote::SelfCrossingUnchecked { why: "a classification found 0 nearest points".into() };
+        assert_eq!(
+            self_crossing_unchecked(&n).as_deref(),
+            Some("the extension could not be checked for running back through the face it extends, so it is built unchecked: look it over")
+        );
+        assert_eq!(middle_only(&n, 20.0), None);
+        let other = kernel::ExtendNote::MiddleOnly { at: Vec3::new(0.0, 0.0, 0.0), uniform_up_to: None, why: String::new() };
+        assert_eq!(self_crossing_unchecked(&other), None);
+        let mut warning = Some("earlier".to_string());
+        for said in [n].iter().filter_map(|n| middle_only(n, 20.0).or_else(|| self_crossing_unchecked(n))) {
+            super::super::append_warning(&mut warning, said);
+        }
+        assert!(warning.as_deref().is_some_and(|w| w.starts_with("earlier; the extension could not be checked")), "{warning:?}");
+    }
 
     /// #32916: an edge whose distance is met at its side's middle only is said, with how far
     /// the same distance all along it builds where the kernel names that.

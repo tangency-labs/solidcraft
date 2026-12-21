@@ -147,6 +147,10 @@ const PICKED_POINTS: [&str; 7] = [
     "construct.point.average",
 ];
 
+/// Commands of which [`table`] maps only the face picks: the rest of their geometry goes into the
+/// active component's frame with the feature, as for a command with no entry.
+const FACE_PICKS_ONLY: [&str; 2] = ["solid.pattern.rectangular", "solid.pattern.circular"];
+
 /// The keys whose values name bodies, wherever they are in a command's params: a body name given
 /// with spaces around it is looked up without them. Every `Body` key of `table` is here.
 pub(crate) const BODY_NAME_KEYS: &[&str] = &[
@@ -222,6 +226,9 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         // vertex, face or edge it grows about, in the frame of the body picked, where it is looked for.
         "solid.scale" => &[("origin", Moved), ("about", Picks), ("bodies", Body)],
         "solid.offset_face" | "solid.shell" | "face.delete" => &[("faces", Picks), ("body", Body)],
+        // A pattern of faces. Its directions and axes stay in the world for `to_active_frame`
+        // (`FACE_PICKS_ONLY`).
+        "solid.pattern.rectangular" | "solid.pattern.circular" => &[("faces", Picks), ("body", Body)],
         // Split Face finds its faces where they are shown, and its plane in the frame of the faces
         // picked. Its tool face's point goes into that frame too: the split cuts with the tool's
         // surface as the tool body has it, so a tool face is found only on a body placed with the
@@ -251,6 +258,10 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "surface.midsurface" => &[("pairs", Picks), ("exclude", Picks), ("body", Body)],
         // Rebuild Surface refits its faces in their body's own frame, as Offset Faces does.
         "surface.rebuild" => &[("faces", Picks), ("body", Body)],
+        // Edit Face moves its face's points in their body's own frame, as Rebuild Surface does.
+        "surface.edit_face" => &[("face", Pick), ("body", Body)],
+        // Convert to Freeform opens its face's net in that body's frame, as Edit Face reads it.
+        "form.edit_face" => &[("face", Pick), ("body", Body)],
         // A trim cuts its sheet in the sheet's own frame: the points to keep go there (a mutual
         // trim's on the other sheet too: it is cut where the first one is), and so does a cutting
         // plane given by points.
@@ -1576,7 +1587,8 @@ impl Nested {
         });
         if outer || HOST_WORLD_PICKS.with(std::cell::Cell::get) {
             let inner = if id == "timeline.redefine" { None } else { Some(id) };
-            MAPPED.with(|m| m.set(inner.is_none_or(|i| table(i).iter().any(|(_, k)| *k != PendingPicks))));
+            let maps = |i: &str| !FACE_PICKS_ONLY.contains(&i) && table(i).iter().any(|(_, k)| *k != PendingPicks);
+            MAPPED.with(|m| m.set(inner.is_none_or(maps)));
             OUTER_MOVE.with(|m| m.set(id == "solid.move"));
         }
         (Nested, outer)
@@ -1888,9 +1900,13 @@ fn to_local_unchecked(s: &Session, id: &str, params: &Value) -> crate::Result<Op
         return Ok(None);
     }
     // A move of bodies in differently turned frames keeps its world vectors: `solid.move` splits
-    // it by frame and maps each part itself (`split_move`).
-    if id == "solid.move" && split_move(s, params)?.is_some() {
-        return Ok(None);
+    // it by frame and maps each part itself (`split_move`). The bodies welded to them move along
+    // (`with_welded`), so a weld across frames splits the move too, and is not mapped here first.
+    if id == "solid.move" {
+        let welded = crate::cmd::with_welded(s, params, "moved").map(|(p, _)| p);
+        if split_move(s, welded.as_ref().unwrap_or(params))?.is_some() {
+            return Ok(None);
+        }
     }
     // Nothing placed: the model is its own world, and only the saved axis is restored.
     let placed = placed(s);
