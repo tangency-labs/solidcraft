@@ -15,6 +15,7 @@
 //! | [`loft_runs`]     | (none)   |
 //! | [`unify_curves`]  | (none)   |
 //! | [`joined_pieces`] | (none; SolidCraft's `joined`) |
+//! | [`joined_profile_pieces`] | (none; smooth profile join) |
 //!
 //! **Runs.** A loft's result depends on the curves as they were drawn, not on how a curve is
 //! stored: the pieces of one sketch curve (the spans of a fit point spline, the knot spans of a
@@ -55,9 +56,13 @@
 //! Deviations: none. Sizes are bounded by [`MAX_DEGREE`] and [`MAX_SPANS`].
 
 use crate::error::{Result, SolidError};
+use crate::geom::vector3d::Point3;
 use crate::math::{det, Vec3};
 use crate::nurbs::crv_basic::Curve as NCurve;
+use crate::nurbs::crv_reduce::without_smooth_joints_if;
+use crate::nurbs::knots::MAX_DEGREE as NURBS_MAX_DEGREE;
 use crate::nurbs::math::{CPoint, NOW};
+use crate::surface::surface::assert_valid::grid_has_non_monotonic_points_to_rounding;
 
 use super::{GAUSS_8, ONE_DERIVATIVE};
 
@@ -682,6 +687,102 @@ pub fn joined_pieces(pieces: &[(usize, &[[f64; 4]])]) -> Result<WeightedCurve> {
         knots,
         points,
     })
+}
+
+/// A sweep profile's Bézier pieces of one degree, end to end, as the one B-spline they are, with
+/// redundant interior joint knots removed whenever the removal is certified within coordinate
+/// rounding and does not newly fold the control polygon.
+///
+/// Joins `pieces` via [`joined_pieces`] and then simplifies interior joint knots with
+/// [`without_smooth_joints_if`] using a rounding-scale tolerance capped at `1e-7`, rejecting any
+/// single removal that would introduce a non-monotonic control-polygon fold
+/// ([`grid_has_non_monotonic_points_to_rounding`]).
+///
+/// # Errors
+/// Those of [`joined_pieces`].
+pub fn joined_profile_pieces(pieces: &[(usize, &[[f64; 4]])]) -> Result<WeightedCurve> {
+    let joined = joined_pieces(pieces)?;
+    if pieces.len() <= 1
+        || joined.degree > NURBS_MAX_DEGREE
+        || joined
+            .points
+            .iter()
+            .any(|q| !(q.iter().all(|v| v.is_finite()) && q[3] > 0.0))
+    {
+        return Ok(joined);
+    }
+    let polynomial = joined.points.iter().all(|q| q[3] == 1.0);
+    let cpts: Vec<CPoint> = joined
+        .points
+        .iter()
+        .map(|q| {
+            if polynomial {
+                CPoint::from_point(Vec3::new(q[0], q[1], q[2]))
+            } else {
+                CPoint::weighted(Vec3::new(q[0], q[1], q[2]), q[3])
+            }
+        })
+        .collect();
+    let Ok(curve) = NCurve::new(cpts, joined.degree, joined.knots.clone()) else {
+        return Ok(joined);
+    };
+    let coord_scale = joined
+        .points
+        .iter()
+        .fold(0.0_f64, |m, q| {
+            m.max(q[0].abs()).max(q[1].abs()).max(q[2].abs())
+        })
+        .max(f64::MIN_POSITIVE);
+    let tol = ((REMOVAL + 256.0 * joined.degree as f64) * f64::EPSILON * coord_scale).min(1e-7);
+    let closed = match (joined.points.first(), joined.points.last()) {
+        (Some(a), Some(b)) => {
+            let d = Vec3::new(a[0] - b[0], a[1] - b[1], a[2] - b[2]).length();
+            d <= 1e-6 * (1.0 + coord_scale)
+        }
+        _ => false,
+    };
+    let orig_folds = polygon_folds(&curve, closed).unwrap_or(false);
+    let Ok((reduced, _)) = without_smooth_joints_if(&curve, tol, |cand| {
+        if orig_folds {
+            return Ok(true);
+        }
+        Ok(!polygon_folds(cand, closed)?)
+    }) else {
+        return Ok(joined);
+    };
+    let points: Vec<[f64; 4]> = reduced
+        .cpts()
+        .iter()
+        .map(|q| {
+            if polynomial {
+                [q.x, q.y, q.z, 1.0]
+            } else {
+                let (e, w) = q.to_euclid_and_w();
+                [e.x, e.y, e.z, w]
+            }
+        })
+        .collect();
+    Ok(WeightedCurve {
+        degree: reduced.degree(),
+        knots: reduced.knots().to_vec(),
+        points,
+    })
+}
+
+/// Whether `curve`'s Euclidean control polygon has a > 170 degree fold-back as judged by
+/// `AssertValid` test #5 (`grid_has_non_monotonic_points_to_rounding`).
+fn polygon_folds(curve: &NCurve, closed: bool) -> Result<bool> {
+    if curve.cpts().len() < 2 {
+        return Ok(false);
+    }
+    let mut grid = Vec::new();
+    for q in curve.cpts() {
+        let v = q.to_euclid();
+        let p = Point3::new(v.x, v.y, v.z);
+        grid.push(p);
+        grid.push(p);
+    }
+    grid_has_non_monotonic_points_to_rounding(&grid, 2, closed, false)
 }
 
 /// Rational Bézier pieces of any degrees, each its homogeneous control points (`[x·w, y·w, z·w,
@@ -2712,5 +2813,179 @@ mod tests {
             matches!(joint_kind(&chains, (0, 1)), Joint::Matched(_)),
             "uncertain third section must not hide 1% speed-ratio mismatch"
         );
+    }
+
+    #[test]
+    fn joined_profile_pieces_simplifies_closed_and_open_fit_splines() {
+        let weighted_from_2d = |pts: &[[f64; 2]], closed: bool| -> Vec<Vec<[f64; 4]>> {
+            let spans = crate::curve::fit_projection::fit_beziers(
+                &pts.iter()
+                    .map(|p| crate::math::Vec2::new(p[0], p[1]))
+                    .collect::<Vec<_>>(),
+                closed,
+            )
+            .unwrap();
+            spans
+                .iter()
+                .map(|s| s.iter().map(|q| [q.x, q.y, 0.0, 1.0]).collect())
+                .collect()
+        };
+
+        // Closed 4-point periodic fit spline (Issue #32052): 13 -> 7 control points, simple knots.
+        let closed_pts = [
+            [60.0, 0.0],
+            [70.0, 8.0],
+            [80.0, 0.0],
+            [70.0, -8.0],
+            [60.0, 0.0],
+        ];
+        let closed_spans = weighted_from_2d(&closed_pts, true);
+        let closed_refs: Vec<(usize, &[[f64; 4]])> =
+            closed_spans.iter().map(|s| (3, s.as_slice())).collect();
+        let raw_closed = joined_pieces(&closed_refs).unwrap();
+        let smooth_closed = joined_profile_pieces(&closed_refs).unwrap();
+        assert_eq!(raw_closed.points.len(), 13);
+        assert_eq!(smooth_closed.points.len(), 7);
+        assert_eq!(
+            interior(3, &smooth_closed.knots)
+                .iter()
+                .map(|&(_, m)| m)
+                .collect::<Vec<_>>(),
+            vec![1, 1, 1],
+            "{:?}",
+            smooth_closed.knots
+        );
+        let raw_sec = SectionCurve {
+            degree: raw_closed.degree,
+            knots: raw_closed.knots.clone(),
+            points: raw_closed.points.clone(),
+        };
+        let smooth_sec = SectionCurve {
+            degree: smooth_closed.degree,
+            knots: smooth_closed.knots.clone(),
+            points: smooth_closed.points.clone(),
+        };
+        let t_end = *smooth_closed.knots.last().unwrap();
+        for i in 0..=200 {
+            let u = t_end * f64::from(i) / 200.0;
+            assert!(
+                (at(&raw_sec, u) - at(&smooth_sec, u)).length() < 1e-11,
+                "closed at {u}"
+            );
+        }
+
+        // Open 4-point fit spline: 10 -> 6 control points, simple interior knots.
+        let open_pts = [[0.0, 0.0], [10.0, 8.0], [25.0, -5.0], [40.0, 2.0]];
+        let open_spans = weighted_from_2d(&open_pts, false);
+        let open_refs: Vec<(usize, &[[f64; 4]])> =
+            open_spans.iter().map(|s| (3, s.as_slice())).collect();
+        let raw_open = joined_pieces(&open_refs).unwrap();
+        let smooth_open = joined_profile_pieces(&open_refs).unwrap();
+        assert_eq!(raw_open.points.len(), 10);
+        assert_eq!(smooth_open.points.len(), 6);
+        assert_eq!(
+            interior(3, &smooth_open.knots)
+                .iter()
+                .map(|&(_, m)| m)
+                .collect::<Vec<_>>(),
+            vec![1, 1],
+            "{:?}",
+            smooth_open.knots
+        );
+    }
+
+    #[test]
+    fn joined_profile_pieces_keeps_rational_ellipse_quarters_and_c1_joints() {
+        // Four rational quadratic quarters of an ellipse keep 9 control points and mult-2 joints.
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let (a, b) = (20.0, 12.0);
+        let quarters: [[f64; 4]; 12] = [
+            [a, 0.0, 0.0, 1.0],
+            [a, b, 0.0, w],
+            [0.0, b, 0.0, 1.0],
+            [0.0, b, 0.0, 1.0],
+            [-a, b, 0.0, w],
+            [-a, 0.0, 0.0, 1.0],
+            [-a, 0.0, 0.0, 1.0],
+            [-a, -b, 0.0, w],
+            [0.0, -b, 0.0, 1.0],
+            [0.0, -b, 0.0, 1.0],
+            [a, -b, 0.0, w],
+            [a, 0.0, 0.0, 1.0],
+        ];
+        let q_refs: Vec<(usize, &[[f64; 4]])> =
+            (0..4).map(|k| (2, &quarters[3 * k..3 * k + 3])).collect();
+        let ellipse = joined_profile_pieces(&q_refs).unwrap();
+        assert_eq!(ellipse.points.len(), 9);
+        assert_eq!(
+            interior(2, &ellipse.knots)
+                .iter()
+                .map(|&(_, m)| m)
+                .collect::<Vec<_>>(),
+            vec![2, 2, 2],
+            "{:?}",
+            ellipse.knots
+        );
+
+        // A C1-only cubic joint (continuous 1st derivative, discontinuous 2nd derivative) drops
+        // from multiplicity 3 (7 points) to multiplicity 2 (6 points) and stops there.
+        let left = [
+            [0.0, 0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0, 1.0],
+            [2.0, 0.0, 0.0, 1.0],
+            [3.0, 0.0, 0.0, 1.0],
+        ];
+        let right = [
+            [3.0, 0.0, 0.0, 1.0],
+            [4.0, 0.0, 0.0, 1.0],
+            [5.0, 2.0, 0.0, 1.0],
+            [6.0, 6.0, 0.0, 1.0],
+        ];
+        let c1 = joined_profile_pieces(&[(3, &left), (3, &right)]).unwrap();
+        assert_eq!(c1.points.len(), 6);
+        assert_eq!(
+            interior(3, &c1.knots)
+                .iter()
+                .map(|&(_, m)| m)
+                .collect::<Vec<_>>(),
+            vec![2],
+            "{:?}",
+            c1.knots
+        );
+    }
+
+    #[test]
+    fn joined_profile_pieces_guards_against_control_polygon_fold() {
+        // Folded-handle cubic (#13243) split in half: the two halves have an un-folded 7-point
+        // polygon, and removing 2 of the 3 midpoint knots gives a clean 5-point polygon (mult 1)
+        // while removing the 3rd copy would restore the 174-degree fold-back and is vetoed.
+        let whole = [
+            [10.0, 10.0, 0.0, 1.0],
+            [4.0, 10.0, 0.0, 1.0],
+            [4.02, 10.002, 0.0, 1.0],
+            [0.0, 10.0, 0.0, 1.0],
+        ];
+        let (left, right) = split(&whole, 0.5);
+        let refs = [(3, left.as_slice()), (3, right.as_slice())];
+        let raw = joined_pieces(&refs).unwrap();
+        assert_eq!(raw.points.len(), 7);
+        let smooth = joined_profile_pieces(&refs).unwrap();
+        assert_eq!(smooth.points.len(), 5, "{:?}", smooth.points);
+        assert_eq!(
+            interior(3, &smooth.knots)
+                .iter()
+                .map(|&(_, m)| m)
+                .collect::<Vec<_>>(),
+            vec![1],
+            "{:?}",
+            smooth.knots
+        );
+        let cpts: Vec<CPoint> = smooth
+            .points
+            .iter()
+            .map(|q| CPoint::from_point(Vec3::new(q[0], q[1], q[2])))
+            .collect();
+        let curve = NCurve::new(cpts, smooth.degree, smooth.knots).unwrap();
+        assert!(!polygon_folds(&curve, false).unwrap());
     }
 }

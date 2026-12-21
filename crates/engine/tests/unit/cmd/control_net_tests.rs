@@ -327,3 +327,70 @@ fn a_shown_net_follows_a_rename_and_leaves_the_count_with_its_body() {
     assert!(s.control_net_overlay().is_empty());
     assert!(s.status_items().iter().all(|i| i.id != StatusId::ControlNet), "no pill for a deleted body's face");
 }
+
+/// #32052: extruded, revolved and surface-extruded sketch splines drop certified redundant Bézier
+/// joint knots so their wall control nets keep simple interior profile knots and pass
+/// `inspect.control_net_check` cleanly at `1e-6 mm`.
+#[test]
+fn swept_sketch_splines_keep_minimal_control_nets_without_c0_bezier_joints() {
+    let interior_mults = |r: &Value, dir: &str| -> Vec<usize> {
+        let distinct = r["distinct_knots"][dir].as_array().cloned().unwrap_or_default();
+        if distinct.len() <= 2 {
+            return Vec::new();
+        }
+        distinct[1..distinct.len() - 1].iter().map(|k| n(&k["multiplicity"])).collect()
+    };
+
+    // 1. Issue #32052 exact reproduction: 4-point periodic fit spline extruded 20 mm -> 7 x 2 net.
+    {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[60, 0], [70, 8], [80, 0], [70, -8]], "periodic": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 20, "body_name": "Extruded"}));
+
+        let net = run(&mut s, "model.control_net", json!({"body": "Extruded", "face": [60, 0, 10]}));
+        let (cu, cv) = (n(&net["count"]["u"]), n(&net["count"]["v"]));
+        let (du, dv) = (n(&net["degree"]["u"]), n(&net["degree"]["v"]));
+        assert!(((cu, cv, du, dv) == (7, 2, 3, 1)) || ((cu, cv, du, dv) == (2, 7, 1, 3)), "{net}");
+        let profile_dir = if cu == 7 { "u" } else { "v" };
+        assert_eq!(interior_mults(&net, profile_dir), vec![1, 1, 1], "{net}");
+
+        let check = run(&mut s, "inspect.control_net_check", json!({"body": "Extruded", "face": [60, 0, 10], "tolerance_mm": 1e-6}));
+        assert_eq!(check["findings"], json!([]), "{check}");
+    }
+
+    // 2. Open 4-point fit spline revolved 360 deg about Y -> 9 x 6 (or 6 x 9) rational net with
+    // simple interior profile knots.
+    {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[20, 0], [26, 6], [24, 14], [20, 20]]}));
+        run(&mut s, "sketch.line", json!({"points": [[20, 20], [20, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.revolve", json!({"axis": "y", "body_name": "Revolved"}));
+
+        let net = run(&mut s, "model.control_net", json!({"body": "Revolved", "face": [26, 6, 0]}));
+        let (cu, cv) = (n(&net["count"]["u"]), n(&net["count"]["v"]));
+        assert!(((cu, cv) == (9, 6)) || ((cu, cv) == (6, 9)), "{net}");
+        assert!(!net["weights"].is_null(), "revolved spline face is rational: {net}");
+        let profile_dir = if cu == 6 { "u" } else { "v" };
+        assert_eq!(interior_mults(&net, profile_dir), vec![1, 1], "{net}");
+    }
+
+    // 3. 6-point cubic control-point spline surface-extruded -> 6 x 2 net, no findings at 1e-6 mm.
+    {
+        let mut s = crate::session();
+        sheet_through(&mut s, json!([[0, 0], [10, 8], [20, -6], [30, 10], [40, -4], [50, 0]]), "OpenCV");
+
+        let net = run(&mut s, "model.control_net", json!({"body": "OpenCV", "face": {"index": 0}}));
+        let (cu, cv) = (n(&net["count"]["u"]), n(&net["count"]["v"]));
+        let (du, dv) = (n(&net["degree"]["u"]), n(&net["degree"]["v"]));
+        assert!(((cu, cv, du, dv) == (6, 2, 3, 1)) || ((cu, cv, du, dv) == (2, 6, 1, 3)), "{net}");
+        let profile_dir = if cu == 6 { "u" } else { "v" };
+        assert_eq!(interior_mults(&net, profile_dir), vec![1, 1], "{net}");
+
+        let check = run(&mut s, "inspect.control_net_check", json!({"body": "OpenCV", "face": {"index": 0}, "tolerance_mm": 1e-6}));
+        assert_eq!(check["findings"], json!([]), "{check}");
+    }
+}

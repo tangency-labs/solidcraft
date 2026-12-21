@@ -2325,6 +2325,30 @@ pub fn join_profile_pieces(pieces: &[Curve]) -> Result<Curve> {
     })
 }
 
+/// Like [`join_profile_pieces`], removing redundant interior Bézier joint knots whenever the
+/// removal is certified within coordinate rounding and does not newly fold the control polygon
+/// (the kernel's `sweep::loft_sections::runs::joined_profile_pieces`).
+///
+/// # Errors
+/// [`Error::Argument`] for no pieces, a piece that is not such a Bézier, pieces of different
+/// degrees, or a joint whose weights do not meet at a positive finite ratio.
+pub fn join_smooth_profile_pieces(pieces: &[Curve]) -> Result<Curve> {
+    let given = pieces
+        .iter()
+        .map(|c| match c {
+            Curve::Nurbs { degree, points, .. } => Ok((*degree, points.as_slice())),
+            _ => Err(Error::Argument),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let c = solidcore::sweep::loft_sections::runs::joined_profile_pieces(&given)
+        .map_err(argument_or_status)?;
+    Ok(Curve::Nurbs {
+        degree: c.degree,
+        points: c.points,
+        knots: c.knots,
+    })
+}
+
 /// Rational Bézier pieces of any degrees (each its homogeneous control points), end to end, as
 /// the one B-spline they are, exactly (the kernel's
 /// `sweep::loft_sections::runs::joined_any_degree`): each raised to the highest degree, then

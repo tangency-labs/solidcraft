@@ -323,16 +323,16 @@ mod imp {
     }
 
     /// Bézier curves of one degree, each starting where the one before ends, as the one B-spline
-    /// they are, exactly, by solidcore (`solidcore_ops::sweep::join_profile_pieces`): their control
-    /// points in a row on knots repeated the degree times at each joint, each piece's knot span as
-    /// long as keeps the speed through the joint the same on both sides, so pieces meeting
-    /// tangentially (the pieces of one ellipse or spline) join with a continuous first derivative:
-    /// SMLib makes one wall over a curve that is, and splits it where the derivative jumps.
+    /// they are, by solidcore (`solidcore_ops::sweep::join_smooth_profile_pieces`): their control
+    /// points in a row on speed-matched spans with redundant Bézier joint knots removed whenever
+    /// certified within coordinate rounding and free of control-polygon folds, so pieces meeting
+    /// smoothly (a spline's spans) become a clean simple-knot wall while rational conics and
+    /// derivative jumps keep the multiplicity they need.
     fn joined(run: Vec<Curve>) -> Result<Curve> {
         if run.len() == 1 {
             return run.into_iter().next().ok_or_else(|| KernelError::Invalid("an empty run of curves".into()));
         }
-        solidcore_ops::sweep::join_profile_pieces(&run)
+        solidcore_ops::sweep::join_smooth_profile_pieces(&run)
             .map_err(|_| KernelError::Invalid("the pieces of one curve are not Béziers of one degree".into()))
     }
 
