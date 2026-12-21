@@ -133,6 +133,17 @@ pub fn face_surface_kind(b: &Body, face: usize) -> FaceSurfaceKind {
     face_surface_kind_of_found(b, face, face_surface(b, face))
 }
 
+/// How many faces of `b` its record holds by their definition as a sweep: a modelled thread's
+/// flanks, and the exact offsets Offset Face makes of them (#14683). Zero for a mesh body, or a
+/// body another kernel holds.
+#[must_use]
+pub fn sweep_face_count(b: &Body) -> usize {
+    if b.is_mesh() || b.held_body().is_some() {
+        return 0;
+    }
+    b.record().faces.iter().filter(|f| matches!(f.surface, Surface::Sweep { .. })).count()
+}
+
 /// Whether `a` and `b` are one surface within `tol` inside `region`, the box of the faces
 /// compared ([`solidcore_ops::face_surface::same_surface`]). A surface or box the kernel
 /// refuses (a number that is not finite, an empty box) is not one surface with any.

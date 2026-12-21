@@ -22,10 +22,12 @@
 //! [`crate::parameter_line`]); the T-mesh, the surface, its refinement and its Bézier
 //! extraction are unchanged.
 
+mod cage;
 mod extract;
 mod mesh;
 mod refine;
 
+pub use cage::CageSquare;
 pub use extract::{BezierPatch, Tensor};
 pub use mesh::Extension;
 pub use mesh::IndexRect;
