@@ -4946,8 +4946,9 @@ fn finite(vals: &Values) -> bool {
 /// reaches that follow on it within one step of a drag, whose designs differ from it only in the
 /// values of the joints and where the occurrences stand: `joint.reach`'s reach, its contact drive,
 /// and the step past a contact (its solves, each joint's reach alone and its placement on a copy of
-/// the design) laid the same graph out 5 to 7 times. Passed down from the step that makes it, it
-/// lives no longer than that step.
+/// the design) laid the same graph out 5 to 7 times. Passed down from the step that makes it; the
+/// step may then carry it on to the next ([`SharedLayout::carry`], [`SharedLayout::carried`]), with
+/// the model state it was laid out on, where it is served by the same check at each use.
 ///
 /// A layout is: each joint's frames on its two parts (its origins resolved from the model's
 /// geometry), the spanning tree out from the fixed occurrences and where it places those, the
@@ -4955,7 +4956,8 @@ fn finite(vals: &Values) -> bool {
 /// tree, and the errors laying out found. Laying out reads, and a layout is served again only
 /// where every one of these is as it was (checked at each use, [`KeptLayout::serves`]):
 /// - the model state the origins are resolved against: the very one (`st`, by address; it is
-///   borrowed for the layout's life, so no other state can take its address);
+///   borrowed for the layout's life, and a layout carried to another step holds it, so no other
+///   state can take its address);
 /// - the joints, the design's and then its rigid groups', in order, every field but their values:
 ///   kind, both origins (occurrence, `inside`, snap), offsets, angle, flip, limits, expressions,
 ///   suppressed, name;
@@ -4973,7 +4975,8 @@ fn finite(vals: &Values) -> bool {
 ///
 /// The rest of the design it reads through the model (the features, components and bodies'
 /// offsets the origins are found on, component patterns: none may place a copy) is not compared:
-/// nothing a drag step does writes it. A step writes joint values, the placements of occurrences,
+/// nothing a drag step does writes it (and a caller that carries a layout from one step to the next
+/// drops it on anything else that changes the design in between). A step writes joint values, the placements of occurrences,
 /// the mirrors that follow them and, working expressions and couplings out again, joint offsets,
 /// angles, limits and link ratios, which the comparisons above take in. A design whose solve is
 /// more than its own joints laid out once (another assembly active, flexible occurrences of linked
@@ -4981,6 +4984,8 @@ fn finite(vals: &Values) -> bool {
 /// associative mirror images) is laid out at every use, as before.
 pub struct SharedLayout<'s> {
     st: &'s ModelState,
+    /// The state as it is shared, where the layout may be carried on with it ([`SharedLayout::carried`]).
+    shared: Option<&'s std::sync::Arc<ModelState>>,
     kept: Option<Box<KeptLayout>>,
     /// Layouts laid out through it, and served from the one kept.
     laid: usize,
@@ -4990,7 +4995,22 @@ pub struct SharedLayout<'s> {
 impl<'s> SharedLayout<'s> {
     /// A layout for the design's solves on the model state `st`, laid out at the first.
     pub fn new(st: &'s ModelState) -> Self {
-        SharedLayout { st, kept: None, laid: 0, served: 0 }
+        SharedLayout { st, shared: None, kept: None, laid: 0, served: 0 }
+    }
+
+    /// A layout for the design's solves on the model state `st` that starts from the one an earlier
+    /// step carried on ([`SharedLayout::carry`]) where that was laid out on this very state, else
+    /// laid out at the first use, as [`SharedLayout::new`] does. Each use checks that the kept
+    /// layout serves the design as it is then, as it does within a step.
+    pub fn carried(st: &'s std::sync::Arc<ModelState>, carried: Option<CarriedLayout>) -> Self {
+        let kept = carried.filter(|c| std::sync::Arc::ptr_eq(&c.st, st)).map(|c| c.kept);
+        SharedLayout { st, shared: Some(st), kept, laid: 0, served: 0 }
+    }
+
+    /// The layout kept, to carry on to the next step with the model state it was laid out on
+    /// ([`SharedLayout::carried`]); `None` where none is kept or the state was not given shared.
+    pub fn carry(self) -> Option<CarriedLayout> {
+        Some(CarriedLayout { st: self.shared?.clone(), kept: self.kept? })
     }
 
     /// How many times it laid the joint graph out, and how many times it served the one it kept.
@@ -5043,6 +5063,13 @@ impl<'s> SharedLayout<'s> {
         }
         built
     }
+}
+
+/// A layout one step carries on to the next ([`SharedLayout::carry`]): the layout kept, and the model
+/// state it was laid out on, held so that no other state takes its address while it is carried.
+pub struct CarriedLayout {
+    st: std::sync::Arc<ModelState>,
+    kept: Box<KeptLayout>,
 }
 
 /// A layout [`SharedLayout`] keeps: what it was laid out from, and what laying out made.
@@ -7812,5 +7839,106 @@ mod tests {
         let sol = solve_holding_on(&doc, &other, &Held::new(), Analysis::Placement, &mut layout);
         same_solve(&sol, &solve_holding_with_analysis(&doc, &other, &Held::new(), Analysis::Placement), "another model state");
         assert_eq!(layout.counts(), (2, 0), "another model state");
+    }
+
+    /// A layout carried from each step to the next on one model state serves the next step's
+    /// solves and reaches on a linkage as laying it out again does, to the last bit: the crank
+    /// driven on and the design moved to its solve at each step. Laid out once for all the steps.
+    #[test]
+    fn a_carried_layout_solves_a_linkage_as_laying_it_out_again_does() {
+        for base in [0, 4] {
+            let st = std::sync::Arc::new(ModelState::default());
+            let mut doc = linkage(base);
+            let (mut carried, mut laid, mut served, mut uses) = (None, 0, 0, 0);
+            for (k, crank) in [0.6, 0.8, 1.1, 1.5].into_iter().enumerate() {
+                let what = format!("base {base}, crank {crank}");
+                let mut layout = SharedLayout::carried(&st, carried.take());
+                let from = doc.assembly.joints[0].values[0];
+                doc.assembly.joints[0].values = vec![crank];
+                let held = Held::from([((1, 0), from)]);
+                for analysis in [Analysis::Placement, Analysis::DegreesOfFreedom, Analysis::PairFreedom] {
+                    let shared = solve_holding_on(&doc, &st, &held, analysis, &mut layout);
+                    same_solve(&shared, &solve_holding_with_analysis(&doc, &st, &held, analysis), &format!("{what}, {analysis:?}"));
+                }
+                let r = Reach {
+                    occurrence: 2,
+                    point: Vec3::new(35.0, 0.0, 0.0),
+                    to: Vec3::new(20.0 + 5.0 * k as f64, 40.0, 0.0),
+                    axis: None,
+                    joints: None,
+                    path: Vec::new(),
+                    scope: ReachScope::Chain,
+                };
+                same_reach(&reach_on(&doc, &st, &r, &mut layout), &reach(&doc, &st, &r), &format!("{what}, reach"));
+                let moved = solve_holding_on(&doc, &st, &held, Analysis::Placement, &mut layout);
+                assert!(moved.conflicts.is_empty(), "{what}: {:?}", moved.conflicts);
+                assert!(doc.apply_joint_solution(&moved), "{what}: the linkage moves");
+                uses += 5;
+                let (l, s) = layout.counts();
+                (laid, served) = (laid + l, served + s);
+                carried = layout.carry();
+                assert!(carried.is_some(), "{what}: carried on");
+            }
+            assert_eq!((laid, served), (1, uses - 1), "base {base}: laid out once, served to every other use");
+        }
+    }
+
+    /// A layout carried to the next step is laid out again there, not served, where anything it was
+    /// laid out from changed in between: a joint suppressed, a joint's type, an origin moved, an
+    /// offset, a mate's option, the grounded base moved, another occurrence grounded, a parameter, a
+    /// motion link, an occurrence added, or another model state (even an equal one). Each solve is then
+    /// the one a fresh layout gives. Values alone changing is served.
+    #[test]
+    fn a_carried_layout_is_laid_out_again_when_its_design_changes() {
+        type Change = fn(&mut Document);
+        let changes: [(&str, Change); 11] = [
+            ("values", |doc| doc.assembly.joints[0].values = vec![0.7]),
+            ("a joint suppressed", |doc| doc.assembly.joints[2].suppressed = true),
+            ("a joint's type", |doc| doc.assembly.joints[1].kind = JointKind::Slider),
+            ("an origin moved", |doc| doc.assembly.joints[1].a.snap = Snap::Point { point: Vec3::new(33.0, 0.0, 0.0), z: None, x: None }),
+            ("an offset", |doc| doc.assembly.joints[1].offset = 3.0),
+            ("a mate's option", |doc| doc.assembly.joints[1].center_faces = true),
+            ("the base moved", |doc| doc.occurrences[3].transform = mat_mul(&shift(9.0, 1.0, 2.0), &rot_x(0.2))),
+            ("another occurrence grounded", |doc| doc.occurrences[0].grounded = true),
+            ("a parameter", |doc| {
+                doc.params.push(crate::Param { name: "w".into(), expr: "2".into(), unit: String::new(), comment: String::new(), model: false })
+            }),
+            ("a motion link", |doc| {
+                let (a, b) = (doc.assembly.joints[0].id, doc.assembly.joints[3].id);
+                let link = chain(4, 0.5).links.into_iter().next().map(|l| MotionLink { a, b, ..l });
+                doc.assembly.links.extend(link);
+            }),
+            ("an occurrence added", |doc| {
+                let mut o = doc.occurrences[0].clone();
+                (o.id, o.component) = (9, 9);
+                doc.occurrences.push(o);
+            }),
+        ];
+        for (what, change) in changes {
+            let st = std::sync::Arc::new(ModelState::default());
+            let mut doc = linkage(4);
+            let (held, analysis) = (Held::new(), Analysis::DegreesOfFreedom);
+            let mut layout = SharedLayout::carried(&st, None);
+            solve_holding_on(&doc, &st, &held, analysis, &mut layout);
+            assert_eq!(layout.counts(), (1, 0), "{what}: laid out at the first step");
+            let carried = layout.carry();
+            assert!(carried.is_some(), "{what}: carried on");
+            change(&mut doc);
+            let mut layout = SharedLayout::carried(&st, carried);
+            let after = solve_holding_on(&doc, &st, &held, analysis, &mut layout);
+            same_solve(&after, &solve_holding_with_analysis(&doc, &st, &held, analysis), what);
+            assert_eq!(layout.counts(), if what == "values" { (0, 1) } else { (1, 0) }, "{what}");
+        }
+        // Another model state, even one equal to it: laid out again for it.
+        let (st, other) = (std::sync::Arc::new(ModelState::default()), std::sync::Arc::new(ModelState::default()));
+        let doc = linkage(0);
+        let mut layout = SharedLayout::carried(&st, None);
+        solve_holding_on(&doc, &st, &Held::new(), Analysis::Placement, &mut layout);
+        let mut layout = SharedLayout::carried(&other, layout.carry());
+        let sol = solve_holding_on(&doc, &other, &Held::new(), Analysis::Placement, &mut layout);
+        same_solve(&sol, &solve_holding_with_analysis(&doc, &other, &Held::new(), Analysis::Placement), "another model state");
+        assert_eq!(layout.counts(), (1, 0), "another model state");
+        // A layout made without the state shared is not carried.
+        assert!(SharedLayout::new(&st).carry().is_none(), "nothing kept, nothing carried");
     }
 }

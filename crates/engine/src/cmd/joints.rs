@@ -3902,8 +3902,11 @@ fn reach(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.model.state();
     // The joint graph laid out once for the whole step: the reach, its contact drive, the step past
     // a contact and the solve that ends it place one design, whose joint values and placements
-    // alone change in between ([`joints::SharedLayout`] says what a layout reads and checks).
-    let mut layout = joints::SharedLayout::new(&st);
+    // alone change in between ([`joints::SharedLayout`] says what a layout reads and checks). The
+    // one the reach before this left is taken up where nothing but that reach ran since and the
+    // document has not changed since it ended (every use still checks that it serves the design).
+    let carried = s.carried_layout.take().filter(|(uid, generation, _)| *uid == s.uid && *generation == s.doc_generation).map(|(.., c)| c);
+    let mut layout = joints::SharedLayout::carried(&st, carried);
     let asked = joints::Reach { occurrence: occ, point: at, to, axis, joints: only, path: path.clone(), scope };
     let r = reach_on(&s.doc, &st, &asked, &mut layout);
     let mut stopped_by_contact = None;
@@ -3947,6 +3950,10 @@ fn reach(s: &mut Session, p: &Value) -> Result<Value> {
         Some(sol) => sol,
         None => resolve_uncaptured_on(s, response_analysis(p), &mut layout),
     };
+    #[cfg(test)]
+    solve_counts::shared_layout(layout.counts());
+    // Carried on to the next reach, which takes it up only if the document is as this one leaves it.
+    s.carried_layout = layout.carry().map(|c| (s.uid, s.doc_generation, c));
     // That solve placed every occurrence for this model: the refresh after the command keeps it.
     s.joints_placed();
     let mut pending = std::mem::take(&mut s.pending_joint_bases);
@@ -5990,5 +5997,22 @@ pub(super) mod solve_counts {
     /// The layouts made and the positions solved on them since the last call.
     pub fn take_laid() -> (usize, usize) {
         LAID.with(|c| c.replace((0, 0)))
+    }
+
+    thread_local! {
+        static SHARED: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    }
+
+    /// A reach laid its joint graph out `laid` times and served the one kept `served` times
+    /// ([`joints::SharedLayout::counts`]).
+    ///
+    /// [`joints::SharedLayout::counts`]: solidcraft_doc::joints::SharedLayout::counts
+    pub fn shared_layout((laid, served): (usize, usize)) {
+        SHARED.with(|c| c.set((c.get().0 + laid, c.get().1 + served)));
+    }
+
+    /// What the reaches since the last call laid out and served.
+    pub fn take_shared() -> (usize, usize) {
+        SHARED.with(|c| c.replace((0, 0)))
     }
 }

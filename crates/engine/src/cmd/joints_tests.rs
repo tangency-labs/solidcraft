@@ -9541,3 +9541,63 @@ fn a_huge_joint_index_or_link_number_names_nothing_and_is_refused() {
     }
     assert_eq!(s.doc.to_json(), before, "nothing changed");
 }
+
+/// The reaches of a drag lay the joint graph out once: each reach takes up the layout the reach
+/// before it carried on (every solve and reach on it is checked against one laid out afresh, as in
+/// every test). Anything else run in between drops it, as do a command that fails and a change made
+/// to the document directly: the reach after lays the graph out again and carries that on.
+#[test]
+fn a_reach_takes_up_the_layout_the_reach_before_carried_on() {
+    let (mut s, p0, _) = four_bar();
+    let reach = |s: &mut Session, k: f64| {
+        super::solve_counts::take_shared();
+        let th = (90.0 + 5.0 * k).to_radians();
+        run(s, "joint.reach", json!({"occurrence": "Coupler", "at": [p0.x, p0.y, p0.z], "point": [20.0 * th.det_cos(), 20.0 * th.det_sin(), p0.z]}));
+        super::solve_counts::take_shared()
+    };
+    assert!(reach(&mut s, 1.0).0 >= 1, "the first reach lays the graph out");
+    for k in 2..5 {
+        let (laid, served) = reach(&mut s, f64::from(k));
+        assert_eq!((laid, served > 0), (0, true), "reach {k}: served the layout carried on");
+    }
+    type Between = fn(&mut Session);
+    let between: [(&str, Between); 9] = [
+        ("a command that reads", |s| {
+            run(s, "joint.list", json!({}));
+        }),
+        ("undo", |s| {
+            run(s, "edit.undo", json!({}));
+        }),
+        ("undo and redo", |s| {
+            run(s, "edit.undo", json!({}));
+            run(s, "edit.redo", json!({}));
+        }),
+        ("a joint suppressed", |s| {
+            run(s, "joint.edit", json!({"joint": "Rocker pin", "suppressed": true}));
+        }),
+        ("a joint no longer suppressed", |s| {
+            run(s, "joint.edit", json!({"joint": "Rocker pin", "suppressed": false}));
+        }),
+        ("an occurrence grounded", |s| {
+            let rocker = occ(s, "Rocker");
+            run(s, "occurrence.ground", json!({"occurrence": rocker, "grounded": true}));
+        }),
+        ("an occurrence no longer grounded", |s| {
+            let rocker = occ(s, "Rocker");
+            run(s, "occurrence.ground", json!({"occurrence": rocker, "grounded": false}));
+        }),
+        ("a command that fails", |s| {
+            assert!(s.execute("joint.reach", &json!({"occurrence": "Coupler", "point": "nowhere"})).is_err());
+        }),
+        ("a change made to the document", |s| {
+            s.doc_mut();
+        }),
+    ];
+    for (k, (what, between)) in between.into_iter().enumerate() {
+        between(&mut s);
+        let k = 5.0 + 2.0 * k as f64;
+        assert!(reach(&mut s, k).0 >= 1, "{what}: laid out again");
+        let (laid, served) = reach(&mut s, k + 1.0);
+        assert_eq!((laid, served > 0), (0, true), "{what}: then carried on again");
+    }
+}

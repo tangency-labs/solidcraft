@@ -2123,6 +2123,12 @@ pub struct Session {
     contact_meshes: std::sync::Arc<std::sync::Mutex<cmd::motion::contact_sweep::ContactMeshes>>,
     /// Monotonic counter bumped whenever `self.doc` is mutated or replaced (#24011).
     doc_generation: u64,
+    /// The joint graph the last `joint.reach` laid out, carried on to the next one with the model
+    /// state it was laid out on ([`solidcraft_doc::joints::SharedLayout::carry`]), and the
+    /// document's identity and generation when that reach left it: the steps of a drag lay their
+    /// design out once. Dropped by every other command, by a command that fails and by every change
+    /// to the document; never copied, saved or put in an undo step.
+    pub(crate) carried_layout: Option<(u64, u64, solidcraft_doc::joints::CarriedLayout)>,
     /// Successful undo and redo steps, including steps that only change visibility.
     history_traversals: u64,
     /// Features copied with `timeline.copy` (pasted by `timeline.paste`).
@@ -3242,6 +3248,7 @@ impl Session {
             body_name_change: None,
             contact_meshes: Default::default(),
             doc_generation: 0,
+            carried_layout: None,
             history_traversals: 0,
             clipboard: Vec::new(),
             clipboard_ups: Default::default(),
@@ -3784,6 +3791,7 @@ impl Session {
     /// outlives it.
     fn forget_document_caches(&mut self) {
         self.doc_generation = self.doc_generation.wrapping_add(1);
+        self.carried_layout = None;
         if let Ok(mut index) = self.placement_index_cache.lock() {
             *index = None;
         }
@@ -6412,10 +6420,17 @@ impl Session {
     }
 
     fn execute_spec(&mut self, spec: &cmd::CommandSpec, params: &Value) -> Result<Value> {
+        // A joint graph laid out by one reach serves only the next reach, with nothing in between.
+        if spec.id != "joint.reach" {
+            self.carried_layout = None;
+        }
         // Plugin data is transient view state, so it stays out of undo snapshots.
         // Restore it for every command error, including failures after guest publication.
         let plugin_panels_before = (spec.id == "plugin.run").then(|| self.plugin_state.panels.clone());
         let result = self.run_copy_command(spec.id, params, |session| session.execute_spec_inner(spec, params));
+        if result.is_err() {
+            self.carried_layout = None;
+        }
         if result.is_err()
             && let Some(panels) = plugin_panels_before
         {
@@ -7458,6 +7473,7 @@ impl Session {
             body_name_change: self.body_name_change.clone(),
             contact_meshes: self.contact_meshes.clone(),
             doc_generation: self.doc_generation,
+            carried_layout: None,
             history_traversals: self.history_traversals,
             clipboard: self.clipboard.clone(),
             clipboard_ups: self.clipboard_ups.clone(),
@@ -7750,6 +7766,7 @@ impl Session {
             body_name_change: None,
             contact_meshes: Default::default(),
             doc_generation: self.doc_generation,
+            carried_layout: None,
             history_traversals: self.history_traversals,
             clipboard: Vec::new(),
             clipboard_ups: Default::default(),
