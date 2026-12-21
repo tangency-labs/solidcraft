@@ -709,40 +709,36 @@ fn transferred_frozen_face_paint_ignores_consumed_legacy_offset() {
 fn copy_boundary_distance_reads_the_round_wall() {
     use cad_values::Vec3;
     let cylinder = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 10., 10.).unwrap();
-    let mesh = cylinder.mesh(&solidcraft_kernel::MeshTolerance::chord(0.02)).unwrap();
+    let m = solidcraft_kernel::measure(&cylinder).unwrap();
+    assert_eq!((m.faces, m.edges, m.vertices, m.shells), (3, 3, 2, 1));
     // At mid-height, 6² + 8² = 10² puts the point on the wall. A chord cuts inside it.
     let point = Vec3::new(6., 8., 5.);
-    let distance = super::mesh_distance(&mesh, point);
+    let distance = super::boundary_distance(&cylinder, point, 0.02).unwrap().unwrap();
     assert!(distance <= 1e-8, "the point is on the wall, measured {distance} mm away");
+    let distance = super::boundary_distance(&cylinder, Vec3::new(6.6, 8.8, 5.), 2.).unwrap().unwrap();
+    assert!((distance - 1.).abs() <= 1e-8, "radius 11 is 1 mm outside the wall, measured {distance} mm away");
+    let wider = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 10.02, 10.).unwrap();
+    // At radius 10.01, the point is void in the first cylinder and stock in the wider one.
+    assert!(!super::material_probes_match(&cylinder, &wider, &[Vec3::new(6.006, 8.008, 5.)], 1e-5).unwrap());
 }
 
 #[test]
 fn boundary_material_proof_requires_resolvable_stock_and_void() {
     use cad_values::Vec3;
-    let a = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 10., 10.)).unwrap().mesh(&solidcraft_kernel::MeshTolerance::chord(1e-3)).unwrap();
-    let b = solidcraft_kernel::box_solid(Vec3::new(1e-5, 0., 0.), Vec3::new(10.00001, 10., 10.))
-        .unwrap()
-        .mesh(&solidcraft_kernel::MeshTolerance::chord(1e-3))
-        .unwrap();
+    let a = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 10., 10.)).unwrap();
+    let b = solidcraft_kernel::box_solid(Vec3::new(1e-5, 0., 0.), Vec3::new(10.00001, 10., 10.)).unwrap();
     let p = Vec3::new(5e-6, 5., 5.);
-    assert_ne!(a.contains(p), b.contains(p));
-    assert!((super::mesh_distance(&a, p) - 5e-6).abs() < 1e-12);
-    assert!((super::mesh_distance(&b, p) - 5e-6).abs() < 1e-12);
-    assert!(super::material_probe_matches(&a, &b, p, 1e-3, 1e-3));
-    let shifted = solidcraft_kernel::box_solid(Vec3::new(1., 0., 0.), Vec3::new(11., 10., 10.))
-        .unwrap()
-        .mesh(&solidcraft_kernel::MeshTolerance::chord(1e-3))
-        .unwrap();
-    assert!(!super::material_probe_matches(&a, &shifted, p, 1e-3, 1e-3));
-    let thin =
-        solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 10., 1e-4)).unwrap().mesh(&solidcraft_kernel::MeshTolerance::chord(1e-6)).unwrap();
-    let thin_shifted = solidcraft_kernel::box_solid(Vec3::new(0., 0., 1e-4), Vec3::new(10., 10., 2e-4))
-        .unwrap()
-        .mesh(&solidcraft_kernel::MeshTolerance::chord(1e-6))
-        .unwrap();
+    assert_ne!(a.classify_point(p).unwrap(), b.classify_point(p).unwrap());
+    assert!((super::boundary_distance(&a, p, 1e-3).unwrap().unwrap() - 5e-6).abs() < 1e-12);
+    assert!((super::boundary_distance(&b, p, 1e-3).unwrap().unwrap() - 5e-6).abs() < 1e-12);
+    assert!(super::material_probes_match(&a, &b, &[p], 1e-3).unwrap());
+    let shifted = solidcraft_kernel::box_solid(Vec3::new(1., 0., 0.), Vec3::new(11., 10., 10.)).unwrap();
+    assert!(!super::material_probes_match(&a, &shifted, &[p], 1e-3).unwrap());
+    let thin = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 10., 1e-4)).unwrap();
+    let thin_shifted = solidcraft_kernel::box_solid(Vec3::new(0., 0., 1e-4), Vec3::new(10., 10., 2e-4)).unwrap();
     // Every resolvable replacement is void: thin ambiguous material is refused.
-    assert!(!super::material_probe_matches(&thin, &thin_shifted, Vec3::new(5., 5., 5e-5), 1e-3, 1e-3));
-    assert!(!super::material_probe_matches(&a, &b, p, f64::INFINITY, 1e-3));
+    assert!(!super::material_probes_match(&thin, &thin_shifted, &[Vec3::new(5., 5., 5e-5)], 1e-3).unwrap());
+    assert!(!super::material_probes_match(&a, &b, &[p], f64::INFINITY).unwrap());
 }
 
 #[test]
@@ -755,15 +751,13 @@ fn frozen_bore_boundary_copy_preserves_stock_void_and_reopen() {
         s
     };
     let mut s = bore(10.);
-    let source = s.model.state().body("Drilled").unwrap().body.mesh(&solidcraft_kernel::MeshTolerance::chord(1e-3)).unwrap();
-    // The exact R4 wall passes through x6; a chord may end either side of that
-    // cardinal angle, so its distance is bounded by the requested sag tolerance.
-    assert!(super::mesh_distance(&source, Vec3::new(6., 10., 5.)) <= 1e-3);
-    let shifted = bore(11.).model.state().body("Drilled").unwrap().body.mesh(&solidcraft_kernel::MeshTolerance::chord(1e-3)).unwrap();
-    let lost =
-        solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(30., 20., 10.)).unwrap().mesh(&solidcraft_kernel::MeshTolerance::chord(1e-3)).unwrap();
-    assert!(!super::material_probe_matches(&source, &shifted, Vec3::new(6.5, 10., 5.), 1e-3, 1e-3));
-    assert!(!super::material_probe_matches(&source, &lost, Vec3::new(10., 10., 5.), 1e-3, 1e-3));
+    let source = s.model.state().body("Drilled").unwrap().body.clone();
+    // At x = 10 - 4 the point lies on the exact R4 wall, regardless of the display chord.
+    assert!(super::boundary_distance(&source, Vec3::new(6., 10., 5.), 1e-3).unwrap().unwrap() <= 1e-8);
+    let shifted = bore(11.).model.state().body("Drilled").unwrap().body.clone();
+    let lost = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(30., 20., 10.)).unwrap();
+    assert!(!super::material_probes_match(&source, &shifted, &[Vec3::new(6.5, 10., 5.)], 1e-3).unwrap());
+    assert!(!super::material_probes_match(&source, &lost, &[Vec3::new(10., 10., 5.)], 1e-3).unwrap());
     let created = run(&mut s, "component.from_bodies", json!({"bodies":["Drilled"]}));
     let part = created["components"][0]["component"].as_u64().unwrap();
     let copied = copy(&mut s, part)["component"].as_u64().unwrap();
@@ -2845,7 +2839,7 @@ fn a_component_of_forty_small_spheres_copies() {
 
 #[test]
 fn one_body_too_fine_to_check_is_refused_by_name() {
-    // 200 million probes over 756 per triangle: 264 550 triangles of source and copy together.
+    // 200 million probes over 756 per member: 264 550 boundary members across source and copy.
     assert!(super::proof_work(132_275, 132_275).is_ok());
     let refused = super::proof_work(132_276, 132_275).unwrap_err().to_string();
     assert!(refused.contains("geometry verification exceeds copy work limit"), "{refused}");

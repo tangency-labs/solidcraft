@@ -229,6 +229,17 @@ impl Aabb3 {
             self.max - self.min
         }
     }
+    /// The point at the given fractions of the way from the least to the greatest corner.
+    #[must_use]
+    pub fn point_at_fractions(&self, fractions: Vec3) -> Vec3 {
+        let size = self.size();
+        self.min
+            + Vec3::new(
+                size.x * fractions.x,
+                size.y * fractions.y,
+                size.z * fractions.z,
+            )
+    }
     /// The length of its diagonal.
     pub fn diagonal(&self) -> f64 {
         len(self.size())

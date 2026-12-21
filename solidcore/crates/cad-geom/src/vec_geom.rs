@@ -235,6 +235,22 @@ impl Vec3Geom for Vec3 {
 /// The squared length under which a line's direction is taken as no direction.
 const NO_DIRECTION_SQ: f64 = 1.0e-24;
 
+/// The two points at distance `offset` from `point` along each coordinate axis.
+#[must_use]
+pub fn axis_offset_points(point: Vec3, offset: f64) -> [Vec3; 6] {
+    let x = Vec3::X * offset;
+    let y = Vec3::Y * offset;
+    let z = Vec3::Z * offset;
+    [
+        point - x,
+        point + x,
+        point - y,
+        point + y,
+        point - z,
+        point + z,
+    ]
+}
+
 /// The distance of `point` from the line through `line_point` along `line_dir` (not necessarily
 /// a unit vector): its distance from its foot on the line. A direction whose squared length is
 /// below `1e-24` is no direction, and the line's start is the foot. Numbers that are not finite
