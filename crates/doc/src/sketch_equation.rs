@@ -451,15 +451,16 @@ impl crate::Document {
                 // a rebuilt design has the curve a fresh one has (#29376). A curve a 3D
                 // constraint names keeps its points: the constraint names a fit point by its
                 // index. Whether the curve closes comes from the points the formulas give now,
-                // not from the ones it had (#12662).
+                // not from the ones it had (#12662). A refit the sketch's point budget refuses
+                // leaves the curve as it was, and the curve keeps its count as before.
                 let count = w.fit.len();
                 let fit = sample3(vals, &eq, count, None).map_err(|e| DocError::Expr(format!("equation curve {}: {e}", eq.curve)))?;
                 let held = || sk.wire_constraints.iter().any(|c| c.kind.wires().contains(&eq.curve.as_str()));
                 if fit.deviation > eq.tolerance
                     && !held()
                     && let Ok(refit) = fit3(vals, &eq)
+                    && sk.refit_equation_wire(wi, &refit.points).is_ok()
                 {
-                    sk.refit_equation_wire(wi, &refit.points)?;
                     continue;
                 }
                 sk.place_equation_wire_points(wi, &fit.points)?;

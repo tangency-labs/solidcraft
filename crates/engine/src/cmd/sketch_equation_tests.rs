@@ -532,7 +532,7 @@ fn a_3d_curve_its_points_still_follow_keeps_them() {
 fn a_3d_curve_a_constraint_names_keeps_its_points() {
     let mut s = Session::default();
     let id = helix(&mut s, "10 mm");
-    let before = wire_points(&s, &id).len();
+    let before = wire_points(&s, &id);
     run(&mut s, "sketch.edit", json!({"sketch": "S"}));
     // A line from the curve's end (two turns up: (10, 0, 8)), held to it by a 3D constraint.
     let line = run(&mut s, "sketch.line3d", json!({"points": [[10, 0, 8], [0, 0, 20]]}))["curves"][0].as_str().unwrap().to_string();
@@ -540,7 +540,13 @@ fn a_3d_curve_a_constraint_names_keeps_its_points() {
     run(&mut s, "sketch.finish", json!({}));
     assert!(solved(&s).wire_constraints.iter().any(|c| c.kind.wires().contains(&id.as_str())), "the line is held to the curve's end");
     run(&mut s, "parameters.change", json!({"name": "r", "expression": "200 mm"}));
-    assert_eq!(wire_points(&s, &id).len(), before);
+    // The same points, by index, still on the formulas: x and y 20 times as far out, z as it was.
+    let after = wire_points(&s, &id);
+    assert_eq!(after.len(), before.len());
+    assert!(
+        before.iter().zip(&after).all(|(a, b)| (b.x - a.x * 20.0).abs() < 1e-6 && (b.y - a.y * 20.0).abs() < 1e-6 && (b.z - a.z).abs() < 1e-6),
+        "{after:?}"
+    );
 }
 
 /// A circle swept up a 3D curve from a formula: the path is a line straight up, so the sweep is a
