@@ -888,6 +888,32 @@ fn rubbers_have_no_stiffness_and_printed_values_have_a_direction() {
     }
 }
 
+/// A value measured in one direction says so in its structured `direction`, never only in its
+/// state text; a thermal value measured lengthwise (`long.`) is not written on all three axes;
+/// and an Rp0.2 is a yield strength, not a fastener's proof stress.
+#[test]
+fn a_value_measured_one_way_names_its_direction_and_rp02_is_a_yield_strength() {
+    use solidcraft_doc::physical_material::PropertyData;
+    let library = built_in_library();
+    let cards = curated_cards(&library);
+    assert!(!cards.is_empty());
+    for (id, _, card) in &cards {
+        for property in &card.properties {
+            let state = property.conditions.state.as_deref().unwrap_or_default().to_lowercase();
+            let label = property.label();
+            let one_way = ["transverse", "parallel to grain", "horizontal", "long."].iter().any(|w| state.contains(w))
+                && !state.contains("parallel and perpendicular");
+            match property.data {
+                PropertyData::ThermalExpansion { .. } | PropertyData::ThermalConductivity { .. } => {
+                    assert!(!one_way, "{id}: {label} is measured one way but written on every axis: {state}")
+                }
+                PropertyData::ProofStress { .. } => assert!(!state.contains("rp0"), "{id}: {label} is an Rp0.2, a yield strength"),
+                _ => assert!(!one_way || property.conditions.direction.is_some(), "{id}: {label} says its direction only in its state: {state}"),
+            }
+        }
+    }
+}
+
 /// Values a page prints in US units are converted exactly: each converts back to the printed number.
 #[test]
 fn values_printed_in_us_units_convert_back_to_the_printed_number() {

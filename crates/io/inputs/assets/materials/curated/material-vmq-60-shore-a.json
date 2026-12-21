@@ -69,21 +69,6 @@
       {
         "data": {
           "kind": "tensile_strength",
-          "pa": 7000000
-        },
-        "source_id": "NEW-19",
-        "conditions": {
-          "temperature_k": null,
-          "moisture_dry_basis_kg_kg": null,
-          "strain_rate_per_s": null,
-          "state": "\"> 7 (Nominal Range column)\"; DIN 53504, S2",
-          "method": "DIN 53504, S2"
-        },
-        "basis": "nominal"
-      },
-      {
-        "data": {
-          "kind": "tensile_strength",
           "pa": 8800000
         },
         "source_id": "NEW-19",
@@ -95,21 +80,6 @@
           "method": "DIN 53504, S2"
         },
         "basis": "typical"
-      },
-      {
-        "data": {
-          "kind": "elongation_break",
-          "ratio": 3.2
-        },
-        "source_id": "NEW-19",
-        "conditions": {
-          "temperature_k": null,
-          "moisture_dry_basis_kg_kg": null,
-          "strain_rate_per_s": null,
-          "state": "\"> 320 (Nominal Range column)\"; DIN 53504, S2",
-          "method": "DIN 53504, S2"
-        },
-        "basis": "nominal"
       },
       {
         "data": {

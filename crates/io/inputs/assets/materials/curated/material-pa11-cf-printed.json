@@ -5,7 +5,7 @@
     "schema_version": 2,
     "designation": "PA11-CF (printed)",
     "family": "polymer",
-    "description": "Prusament PA11 Carbon Fiber, technical datasheet version 1.0, linked from https://prusament.com/materials/prusament-pa11-nylon-carbon-fiber/ . The dry or conditioned state of the specimens is not stated on the sheet. Specimens: Original Prusa i3 MK3S/S+, Slic3r Prusa Edition 2.4.2, 0.20 mm FAST, solid layers top 0, bottom 0, perimeters 2, infill 100% rectilinear, infill print speed 100 mm/s, nozzle 285 °C all layers, bed 110 °C all layers, other parameters default. The sheet gives yield, not strength at break, and no elongation at break.\nPrusa Polymers sheet: table \"Mechanical properties of 3D printed testing specimens\" (no basis word) and \"Typical material properties | Typical Value | Method\". \"Vertical xz\" is direction xz; a plain \"Horizontal\" gets no direction value and is quoted in the state. The sheet says its results are for information and comparison only. The sheet states no dry or conditioned state, annealing or test speed.",
+    "description": "Prusament PA11 Carbon Fiber, technical datasheet version 1.0, linked from https://prusament.com/materials/prusament-pa11-nylon-carbon-fiber/ . The dry or conditioned state of the specimens is not stated on the sheet. Specimens: Original Prusa i3 MK3S/S+, Slic3r Prusa Edition 2.4.2, 0.20 mm FAST, solid layers top 0, bottom 0, perimeters 2, infill 100% rectilinear, infill print speed 100 mm/s, nozzle 285 °C all layers, bed 110 °C all layers, other parameters default. The sheet gives yield, not strength at break, and no elongation at break.\nPrusa Polymers sheet: table \"Mechanical properties of 3D printed testing specimens\" (no basis word) and \"Typical material properties | Typical Value | Method\". \"Vertical xz\" is direction xz; the plain \"Horizontal\" values are left off, because \"Horizontal\" names no axis and a card value without a direction would read as one for every direction. The sheet says its results are for information and comparison only. The sheet states no dry or conditioned state, annealing or test speed.",
     "designations": [
       "Prusament PA11 (Nylon) Carbon Fiber",
       "Polyamide 11 filled with carbon fibers"
@@ -38,20 +38,6 @@
       {
         "data": {
           "kind": "tensile_modulus",
-          "pa": 2500000000
-        },
-        "source_id": "NEW-4",
-        "conditions": {
-          "temperature_k": null,
-          "moisture_dry_basis_kg_kg": null,
-          "strain_rate_per_s": null,
-          "state": "basis not stated on the page; ISO 527-1; no direction value (state printed \"Horizontal\"); dry/conditioned state not stated; printed \"2.5 ± 0.1\"",
-          "method": "ISO 527-1"
-        }
-      },
-      {
-        "data": {
-          "kind": "tensile_modulus",
           "pa": 3300000000
         },
         "source_id": "NEW-4",
@@ -61,20 +47,6 @@
           "strain_rate_per_s": null,
           "state": "basis not stated on the page; ISO 527-1; direction Xz (printed \"Vertical xz\"); state not stated; printed \"3.3 ± 0.1\"",
           "direction": "xz",
-          "method": "ISO 527-1"
-        }
-      },
-      {
-        "data": {
-          "kind": "yield_strength",
-          "pa": 42000000
-        },
-        "source_id": "NEW-4",
-        "conditions": {
-          "temperature_k": null,
-          "moisture_dry_basis_kg_kg": null,
-          "strain_rate_per_s": null,
-          "state": "basis not stated on the page; tensile yield strength; ISO 527-1; no direction value (state printed \"Horizontal\"); state not stated; printed \"42 ± 1\"",
           "method": "ISO 527-1"
         }
       },

@@ -100,7 +100,7 @@
       },
       {
         "data": {
-          "kind": "proof_stress",
+          "kind": "yield_strength",
           "pa": 90000000.0
         },
         "source_id": "RAUL-AL",
