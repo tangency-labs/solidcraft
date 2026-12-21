@@ -212,6 +212,6 @@ fn touches_within_nonunit_cylinder_frame_is_rejected_at_record_entry() {
     if let Surface::Cylinder { frame, .. } = &mut face.surface {
         frame.x_axis = [2.0, 0.0, 0.0];
     }
-    let err = Body::from_record(record).err().expect("a nonunit frame must not enter a distance query");
+    let err = Body::from_record(record).expect_err("a nonunit frame must not enter a distance query");
     assert!(err.to_string().contains("nonorthonormal frame"), "{err}");
 }
