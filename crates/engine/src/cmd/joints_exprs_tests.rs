@@ -579,9 +579,11 @@ fn joint_value_failed_release_keeps_the_redo_steps() {
     let mut s = pier_on_the_rocker();
     s.joint_unsettled_now = true;
     run(&mut s, "joint.edit", json!({"joint": "Rocker", "a": {"occurrence": "Ground", "face": [40, 0, 0]}}));
-    s.joint_unsettled_now = false;
+    // An unrelated edit and its undo, on a design known to be unsettled, leave a step to redo.
     run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [300, 0, 0], "body_name": "Extra"}));
     run(&mut s, "edit.undo", json!({}));
+    // The drag starts from a design not known to be unsettled.
+    s.joint_unsettled_now = false;
     let steps = (s.undo.len(), s.redo.len());
     assert_eq!(steps.1, 1, "something to redo");
     let joints = serde_json::to_value(&s.doc.assembly.joints).unwrap_or_default();
@@ -591,6 +593,7 @@ fn joint_value_failed_release_keeps_the_redo_steps() {
     failure(&mut s, "joint.drive", json!({"joint": "Crank", "value": 20, "continuous": true, "quiet": true}));
     assert_eq!((s.undo.len(), s.redo.len()), steps, "the history is as the drag found it");
     assert_eq!(serde_json::to_value(&s.doc.assembly.joints).unwrap_or_default(), joints, "and the design");
+    s.joint_unsettled_now = true;
     run(&mut s, "edit.redo", json!({}));
     assert!(s.doc.features.iter().any(|f| f.body_names.iter().any(|b| b == "Extra")), "redo brings the edit back");
 }

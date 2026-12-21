@@ -6538,9 +6538,11 @@ impl Session {
                         if let Some(nets) = before_control_nets {
                             self.control_nets = nets;
                         }
-                        // No settle check runs during a hold, so a refusal never happens on frames 2..N of a drag.
-                        debug_assert!(self.joint_value_hold.is_none() || pushed_step, "a refusal during a hold comes from its first frame");
+                        // No settle check runs during a hold, so no frame of a drag is ever refused.
+                        debug_assert!(self.joint_value_hold.is_none(), "no settle check runs during a hold");
                         if pushed_step && let Some(step) = self.undo.pop() {
+                            // The drag's step is gone, so its next frame pushes one again.
+                            self.joint_hold_pushed = false;
                             for (at, dropped) in std::mem::take(&mut superseded) {
                                 self.redo.insert(at.min(self.redo.len()), dropped);
                             }
