@@ -37,6 +37,7 @@ pub mod faces_continue;
 pub mod flush_contact;
 pub mod joint_offset;
 pub mod like_features;
+pub mod line_contact;
 mod line_meeting;
 pub mod r#loop;
 pub mod normal;
@@ -54,6 +55,7 @@ pub mod section_corners;
 pub mod tangent_edge;
 pub mod tangent_side;
 pub mod tess;
+pub mod tool_reach;
 pub mod vertex_meet;
 pub mod walls_square;
 
