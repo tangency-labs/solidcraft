@@ -1521,11 +1521,13 @@ struct IOut {
 @vertex
 fn vs_img(@location(0) p: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) a: f32) -> IOut {
     var o: IOut;
-    // On a face it shows over it: the face is pushed back (`FACE_BIAS`).
-    o.pos = u.vp * vec4<f32>(p, 1.0);
+    // On a face it shows over it: the face is pushed back (`FACE_BIAS`). Placed like its
+    // scene (`placed`): a scene's own images (a weld bead's texture) move with a dragged layer.
+    let w = placed(p);
+    o.pos = u.vp * vec4<f32>(w, 1.0);
     o.uv = uv;
     o.a = a;
-    o.wp = p;
+    o.wp = w;
     return o;
 }
 
