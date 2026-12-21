@@ -13,6 +13,15 @@
 //! ones that did not. That is safe: an MCP server shows nothing and keeps no one's designs open
 //! in a window, and AI apps start it again when they next need it (on the new version).
 //!
+//! A server answering a call, and a command-line run (`solidcraft-cli run`, `exec`, ...), are at
+//! work: they are not ended unless the user says so (Close them and update), since that would
+//! stop what they are doing. A server says whether it is answering a call (solidcraft_io::at_work);
+//! a program that says nothing is taken to be at work.
+//!
+//! The macOS Quick Look extensions in the app bundle (Finder's icons and Space previews) run from
+//! the installation too, started by the system and kept for its next request. They hold nothing:
+//! they are always ended, and the system starts them again when Finder next asks.
+//!
 //! Another SolidCraft *window* is never ended. On Windows the update asks it to close only when
 //! the user says so (Close them and update), and it then asks about its unsaved designs as its
 //! close button would. On macOS and Linux it is never signalled at all: a window answers SIGTERM
@@ -23,6 +32,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use solidcraft_engine::io::at_work::Report;
 use solidcraft_engine::io::processes::Process;
 
 /// What another SolidCraft program from this installation is.
@@ -32,6 +42,8 @@ pub enum Role {
     Background,
     /// The desktop app with its window.
     Window,
+    /// A macOS Quick Look extension (Finder icons, Space previews): holds nothing.
+    QuickLook,
 }
 
 /// Another SolidCraft program from this installation.
@@ -47,6 +59,9 @@ pub struct Other {
     pub launcher: bool,
     /// The program outside SolidCraft that started it (`Claude`, `Cursor`), for an MCP server.
     pub started_by: Option<String>,
+    /// A background program at work: a server answering a call, a command-line run, or one that
+    /// does not say. A launcher and the app it started are at work together.
+    pub busy: bool,
 }
 
 /// The installation an update replaces, for the installers that cannot replace a file in use:
@@ -61,14 +76,26 @@ pub fn installation(method: &super::install::Method, exe: &Path) -> Option<PathB
     }
 }
 
-/// The program file names SolidCraft installs: the app and the CLI launcher beside it.
-fn our_program(exe: &Path) -> Option<bool> {
+/// Which of the programs SolidCraft installs a file is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Program {
+    /// The app (`solidcraft`), with a window or as the CLI (`--cli`).
+    App,
+    /// The CLI launcher beside it (`solidcraft-cli`).
+    Launcher,
+    /// A Quick Look extension in the macOS app bundle.
+    QuickLook,
+}
+
+/// The program file names SolidCraft installs.
+fn our_program(exe: &Path) -> Option<Program> {
     // Either separator: a Windows path reads as one name on other systems (and in tests).
     let path = exe.to_string_lossy().to_ascii_lowercase();
     let name = path.rsplit(['/', '\\']).next()?;
     match name.strip_suffix(".exe").unwrap_or(name) {
-        "solidcraft" => Some(false),
-        "solidcraft-cli" => Some(true),
+        "solidcraft" => Some(Program::App),
+        "solidcraft-cli" => Some(Program::Launcher),
+        "solidcraft-thumbnail-extension" | "solidcraft-preview-extension" => Some(Program::QuickLook),
         _ => None,
     }
 }
@@ -76,7 +103,8 @@ fn our_program(exe: &Path) -> Option<bool> {
 /// The other SolidCraft programs in `list` that run from `root`. `me` is this process: it, and
 /// the processes it was started by (the copy that watches it for crashes), are not counted.
 /// The crash-watch helper and the graphics test a window starts end with that window.
-pub fn find(list: &[Process], me: u32, root: &Path) -> Vec<Other> {
+/// `reports` are the servers' own (solidcraft_io::at_work::read): which of them wait for a call.
+pub fn find(list: &[Process], me: u32, root: &Path, reports: &[Report]) -> Vec<Other> {
     let by_pid = |pid: u32| list.iter().find(|p| p.pid == pid);
     let mut mine = vec![me];
     let mut at = by_pid(me).and_then(|p| p.parent);
@@ -84,21 +112,24 @@ pub fn find(list: &[Process], me: u32, root: &Path) -> Vec<Other> {
         mine.push(pid);
         at = by_pid(pid).and_then(|p| p.parent);
     }
-    let launcher = |p: &Process| p.exe.as_deref().and_then(our_program) == Some(true);
+    let launcher = |p: &Process| p.exe.as_deref().and_then(our_program) == Some(Program::Launcher);
     let role = |p: &Process| -> Option<Role> {
         let exe = p.exe.as_deref()?;
-        let launcher = our_program(exe)?;
+        let program = our_program(exe)?;
         if !super::same_or_inside(exe, root, true) {
             return None;
         }
         let first = p.args.get(1).map(|a| a.to_string_lossy());
         match first.as_deref() {
+            _ if program == Program::QuickLook => Some(Role::QuickLook),
             Some("--crash-watch" | "--gpu-probe") => None,
-            _ if launcher => Some(Role::Background),
+            _ if program == Program::Launcher => Some(Role::Background),
             Some("--cli") => Some(Role::Background),
             _ => Some(Role::Window),
         }
     };
+    // Waiting for its next call, by its own report; a program without one is at work.
+    let waits = |p: &Process| reports.iter().any(|r| r.of(p) && r.calls == 0);
     let found: Vec<(&Process, Role)> = list.iter().filter(|p| !mine.contains(&p.pid)).filter_map(|p| Some((p, role(p)?))).collect();
     let role_of = |pid: Option<u32>| pid.and_then(|pid| found.iter().find(|(p, _)| p.pid == pid).map(|(_, r)| *r));
     found
@@ -109,12 +140,16 @@ pub fn find(list: &[Process], me: u32, root: &Path) -> Vec<Other> {
                 Role::Background => role_of(p.parent) != Some(Role::Background),
                 // The window, not the copy that watches it (its parent).
                 Role::Window => !found.iter().any(|(c, r)| *r == Role::Window && c.parent == Some(p.pid)),
+                Role::QuickLook => true,
             };
             let started_by = (role == Role::Background && counted)
                 .then(|| p.parent.and_then(by_pid).map(|parent| client_name(&parent.name)))
                 .flatten()
                 .filter(|n| !n.is_empty());
-            Other { pid: p.pid, role, counted, launcher: launcher(p), started_by }
+            // A launcher waits for the app it started (Windows), which is the one that reports.
+            let app = found.iter().find(|(c, r)| *r == Role::Background && c.parent == Some(p.pid)).map(|(c, _)| *c);
+            let busy = role == Role::Background && !waits(app.unwrap_or(p));
+            Other { pid: p.pid, role, counted, launcher: launcher(p), started_by, busy }
         })
         .collect()
 }
@@ -146,25 +181,33 @@ pub const WINDOW_GRACE: Duration = Duration::from_secs(60);
 /// there the user closes the windows, and the update only waits for them.
 pub const ASKS_WINDOWS: bool = !cfg!(unix);
 
-/// Close `others`: the MCP servers always (asked, then ended after [`BACKGROUND_GRACE`]); with
-/// `windows`, the other windows too: asked where [`ASKS_WINDOWS`], never ended, and waited for up
-/// to [`WINDOW_GRACE`]. Returns the ones still running.
-pub fn close(others: &[Other], windows: bool, how: &Ending) -> Vec<Other> {
-    close_asking(others, windows, ASKS_WINDOWS, how)
+/// Close `others`: the Quick Look extensions and the MCP servers waiting for a call always (asked,
+/// then ended after [`BACKGROUND_GRACE`]); with `all`, the background programs at work the same
+/// way, and the other windows: asked where [`ASKS_WINDOWS`], never ended, and waited for up to
+/// [`WINDOW_GRACE`]. Returns the ones still running.
+pub fn close(others: &[Other], all: bool, how: &Ending) -> Vec<Other> {
+    close_asking(others, all, ASKS_WINDOWS, how)
 }
 
 /// [`close`], asking the windows only when `ask_windows` (the tests take both ways).
-pub fn close_asking(others: &[Other], windows: bool, ask_windows: bool, how: &Ending) -> Vec<Other> {
+pub fn close_asking(others: &[Other], all: bool, ask_windows: bool, how: &Ending) -> Vec<Other> {
+    let windows = all;
     // A window is asked through the app itself, not the copy that watches it for crashes, which
     // ends after it.
-    let asked: Vec<&Other> =
-        others.iter().filter(|o| o.role == Role::Background || (windows && ask_windows && o.role == Role::Window && o.counted)).collect();
+    let asked: Vec<&Other> = others
+        .iter()
+        .filter(|o| match o.role {
+            Role::Background => all || !o.busy,
+            Role::QuickLook => true,
+            Role::Window => windows && ask_windows && o.counted,
+        })
+        .collect();
     for o in &asked {
         // A launcher has nothing to ask: it ends with the app it started (and is ended with the
         // stragglers if it does not). An MCP server that can't be asked (on Windows, a CLI older
         // than cli_close) is ended at once.
         let launcher = cfg!(windows) && o.launcher;
-        if !(launcher || (how.ask)(o.pid)) && o.role == Role::Background {
+        if !(launcher || (how.ask)(o.pid)) && o.role != Role::Window {
             (how.end)(o.pid);
         }
     }
@@ -177,7 +220,7 @@ pub fn close_asking(others: &[Other], windows: bool, ask_windows: bool, how: &En
             waited += step;
         }
     };
-    let background: Vec<u32> = asked.iter().filter(|o| o.role == Role::Background).map(|o| o.pid).collect();
+    let background: Vec<u32> = asked.iter().filter(|o| o.role != Role::Window).map(|o| o.pid).collect();
     wait(&background, BACKGROUND_GRACE);
     let mut stuck = 0;
     for &pid in &background {
@@ -207,19 +250,61 @@ pub fn system() -> Ending<'static> {
     }
 }
 
-/// What still runs, for the Update window: "2 MCP servers (Claude, Cursor), 1 SolidCraft window".
+/// What quitting the last SolidCraft window ends ([`at_quit`]), and what it asks about.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AtQuit {
+    /// Ended without asking: the Quick Look extensions, and the MCP servers waiting for a call
+    /// when an update waits.
+    pub end: Vec<Other>,
+    /// At work when an update waits: ended only if the user says so.
+    pub ask: Vec<Other>,
+}
+
+/// What quitting does about the other programs `found` from this installation, so that an update
+/// (SolidCraft's own, or a launcher's) can replace it: the Quick Look extensions are ended; when
+/// `update_waits` (a newer version is known, or one is ready to install), so are the MCP servers
+/// waiting for a call, and the programs at work are asked about. Without an update they are left
+/// to the AI apps that use them. None while another SolidCraft window runs from here: it still
+/// uses the installation, and quitting this one leaves everything as it is.
+pub fn at_quit(found: &[Other], update_waits: bool) -> Option<AtQuit> {
+    if found.iter().any(|o| o.role == Role::Window) {
+        return None;
+    }
+    let (end, ask) =
+        found.iter().filter(|o| o.role == Role::QuickLook || (update_waits && o.role == Role::Background)).cloned().partition(|o| !o.busy);
+    Some(AtQuit { end, ask })
+}
+
+/// What still runs, for the Update window: "2 MCP servers (started by Claude, Cursor), 1 SolidCraft
+/// program at work, 1 SolidCraft window".
 pub fn describe(others: &[Other]) -> String {
     let counted = |role: Role| others.iter().filter(move |o| o.counted && o.role == role);
-    let servers = counted(Role::Background).count();
     let windows = counted(Role::Window).count();
-    let mut clients: Vec<&str> = counted(Role::Background).filter_map(|o| o.started_by.as_deref()).collect();
-    clients.sort_unstable();
-    clients.dedup();
+    let quick_look = counted(Role::QuickLook).count();
     let mut parts = Vec::new();
-    if servers > 0 {
-        let text =
-            if servers == 1 { tr!("update.running_servers_one").to_string() } else { tr!("update.running_servers", count = &servers.to_string()) };
+    for busy in [false, true] {
+        let group: Vec<&Other> = counted(Role::Background).filter(|o| o.busy == busy).collect();
+        let n = group.len();
+        if n == 0 {
+            continue;
+        }
+        let mut clients: Vec<&str> = group.iter().filter_map(|o| o.started_by.as_deref()).collect();
+        clients.sort_unstable();
+        clients.dedup();
+        let text = match (busy, n) {
+            (false, 1) => tr!("update.running_servers_one").to_string(),
+            (false, _) => tr!("update.running_servers", count = &n.to_string()),
+            (true, 1) => tr!("update.running_busy_one").to_string(),
+            (true, _) => tr!("update.running_busy", count = &n.to_string()),
+        };
         parts.push(if clients.is_empty() { text } else { tr!("update.running_started_by", what = &text, clients = &clients.join(", ")) });
+    }
+    if quick_look > 0 {
+        parts.push(if quick_look == 1 {
+            tr!("update.running_quick_look_one").to_string()
+        } else {
+            tr!("update.running_quick_look", count = &quick_look.to_string())
+        });
     }
     if windows > 0 {
         parts.push(if windows == 1 {

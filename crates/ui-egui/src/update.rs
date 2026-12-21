@@ -739,6 +739,8 @@ pub struct Updater {
     closing: Option<Receiver<Vec<others::Other>>>,
     /// Still running after closing: the update waits for them, and the Update window says so.
     pub blocked: Vec<others::Other>,
+    /// What quitting does about the other programs from this installation (at_quit.rs).
+    pub at_quit: at_quit::AtQuit,
 }
 
 impl Updater {
@@ -780,6 +782,7 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     }
     poll_install(app);
     poll_closing(app);
+    at_quit::tick(app, ctx);
     if app.updater.closing.is_some() {
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
@@ -1104,7 +1107,8 @@ fn hand_off(app: &mut SolveApp, launch: (PathBuf, Vec<String>)) {
     close_others(app, false);
 }
 
-/// Close the other programs (the windows too when `windows`), then go on with the hand-off.
+/// Close the other programs (the programs at work and the windows too when `windows`), then go on
+/// with the hand-off.
 fn close_others(app: &mut SolveApp, windows: bool) {
     if app.updater.closing.is_some() || app.updater.pending.is_none() {
         return;
@@ -1119,7 +1123,8 @@ fn close_others(app: &mut SolveApp, windows: bool) {
     };
     let (tx, rx) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new().name("update-close-others".into()).spawn(move || {
-        let found = others::find(&solidcraft_engine::io::processes::list(), std::process::id(), &root);
+        let reports = solidcraft_engine::io::at_work::read();
+        let found = others::find(&solidcraft_engine::io::processes::list(), std::process::id(), &root, &reports);
         let still = if found.is_empty() { found } else { others::close(&found, windows, &others::system()) };
         let _ = tx.send(still);
     });
@@ -1159,7 +1164,8 @@ fn finish_hand_off(app: &mut SolveApp) {
     }
 }
 
-/// Close them and update: ask the other SolidCraft windows to close too, then go on.
+/// Close them and update: end the programs at work and ask the other SolidCraft windows to close
+/// too, then go on.
 pub fn close_others_and_update(app: &mut SolveApp) {
     close_others(app, true);
 }
@@ -1349,6 +1355,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 let said =
                     if user_closes { tr!("update.others_running_close_yourself", what = what) } else { tr!("update.others_running", what = what) };
                 ui_kit::text(ui, &said, ui_kit::Text::Report("others_running", true));
+                if app.updater.blocked.iter().any(|o| o.busy) {
+                    ui_kit::text(ui, tr!("update.others_at_work"), ui_kit::Text::Note("others_at_work"));
+                }
             }
             // With a one-click install the footer's main action installs; the download stays one click away.
             if state == State::Offer && one_click {
@@ -1831,6 +1840,7 @@ fn show_markdown_blocks(ui: &mut egui::Ui, blocks: &[Block], t: &Tokens, inline_
     }
 }
 
+pub mod at_quit;
 pub mod install;
 pub mod others;
 

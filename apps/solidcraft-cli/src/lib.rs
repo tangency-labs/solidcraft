@@ -2484,6 +2484,9 @@ fn cmd_mcp(args: &[String]) -> Result<(), String> {
         }
         Ok(headless)
     };
+    // From here this process serves: it says whether it is answering a call, so the app, quitting
+    // or updating, ends it only when it waits (solidcraft_io::at_work). Removed as it ends.
+    let _at_work = solidcraft_engine::io::at_work::report(solidcraft_mcp::requests_in_progress);
     if let Some(http @ McpHttpArgs { session_designs: true, .. }) = http {
         let step_log = solidcraft_mcp::StepLog::named(flag(args, solidcraft_mcp::STEP_LOG_FLAG)).map_err(|e| format!("mcp: {e}"))?;
         return serve_mcp_http(http, |listener, config| {

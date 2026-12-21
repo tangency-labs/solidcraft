@@ -259,6 +259,33 @@ pub struct Info {
     pub max_line: usize,
 }
 
+/// The messages this process's servers are answering now, all servers together: what
+/// [`requests_in_progress`] reads.
+static ANSWERING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// How many messages this process's MCP servers are answering at this moment: 0 while they wait
+/// for the next one. `solidcraft-cli mcp` reports it, so that the app, quitting or updating, can
+/// tell a server at work from one that only waits (`solidcraft_io::at_work`).
+pub fn requests_in_progress() -> usize {
+    ANSWERING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Counts one message in [`ANSWERING`] while it lives.
+struct Answering;
+
+impl Answering {
+    fn start() -> Self {
+        ANSWERING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Answering
+    }
+}
+
+impl Drop for Answering {
+    fn drop(&mut self) {
+        ANSWERING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// An MCP server over the app's [`Tools`].
 pub struct Server<T: Tools> {
     info: Info,
@@ -454,6 +481,7 @@ impl<T: Tools> Server<T> {
     }
 
     pub fn handle(&mut self, msg: Value) -> Option<Value> {
+        let _answering = Answering::start();
         let Value::Object(o) = &msg else { return Some(error(Value::Null, INVALID_REQUEST, "message must be an object")) };
         let id = o.get("id").cloned();
         let Some(method) = o.get("method").and_then(Value::as_str) else {

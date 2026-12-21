@@ -19,6 +19,9 @@ pub struct Process {
     pub args: Vec<OsString>,
     /// The program's name as the system lists it (`Claude`, `Cursor.exe`).
     pub name: String,
+    /// When it started (seconds since 1970, 0 when the system doesn't say): with the id, which
+    /// the system gives again to a later program, it names this one ([`crate::at_work`]).
+    pub started: u64,
 }
 
 /// Every program the system lets this user see.
@@ -39,6 +42,7 @@ pub fn list() -> Vec<Process> {
             exe: p.exe().map(PathBuf::from),
             args: p.cmd().to_vec(),
             name: p.name().to_string_lossy().into_owned(),
+            started: p.start_time(),
         })
         .collect()
 }
@@ -121,6 +125,7 @@ mod tests {
         let exe = std::env::current_exe().unwrap();
         assert_eq!(found.exe.map(|e| std::fs::canonicalize(e).unwrap()), Some(std::fs::canonicalize(exe).unwrap()));
         assert!(!found.args.is_empty());
+        assert!(found.started > 0);
         assert!(running(me));
     }
 
