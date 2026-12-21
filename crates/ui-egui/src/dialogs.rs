@@ -193,6 +193,11 @@ pub(crate) const SOLID_SWEEP_MOTIONS: [&str; 4] = ["path", "slide", "turn", "scr
 pub(crate) const SOLID_SWEEP_MOTION_LABELS: [&str; 4] = ["Path", "Slide", "Turn", "Screw"];
 /// The world axes a Solid Sweep's window offers for a slide's direction or a turn's axis.
 pub(crate) const WORLD_AXES: [&str; 3] = ["X", "Y", "Z"];
+/// [`WORLD_AXES`] and, for an edited Solid Sweep whose direction or axis lies along none of
+/// them, that saved direction, so the row shows the axis the sweep uses.
+pub(crate) const WORLD_AXES_OR_SAVED: [&str; 4] = ["X", "Y", "Z", "ui.solid_sweep_saved_direction"];
+/// The Axis row's place for a saved direction along no world axis, in [`WORLD_AXES_OR_SAVED`].
+pub(crate) const SAVED_AXIS: usize = 3;
 
 /// A saved motion's place in [`SOLID_SWEEP_MOTIONS`].
 fn solid_sweep_motion_index(m: solidcraft_engine::doc::SolidSweepMotion) -> usize {
@@ -205,17 +210,25 @@ fn solid_sweep_motion_index(m: solidcraft_engine::doc::SolidSweepMotion) -> usiz
     }
 }
 
-/// The world axis a saved direction lies along (0 X, 1 Y, 2 Z); Z for any other.
+/// The world axis a saved direction lies along (0 X, 1 Y, 2 Z), either way; [`SAVED_AXIS`] for
+/// any other, or a direction given by expressions.
 fn world_axis_index(d: &solidcraft_engine::doc::DirExpr) -> usize {
     match solidcraft_engine::doc::literal_dir(d).map(|v| [v.x.abs(), v.y.abs(), v.z.abs()]) {
         Some([x, _, _]) if x > 0.999_999 => 0,
         Some([_, y, _]) if y > 0.999_999 => 1,
-        _ => 2,
+        Some([_, _, z]) if z > 0.999_999 => 2,
+        _ => SAVED_AXIS,
     }
 }
 
-/// An edited Solid Sweep's saved direction or axis and its point: the window shows the nearest
-/// world axis, and while Axis stays on it, OK sends these as saved, so a slide along -X or a turn
+/// Whether the dialog `d` edits a Solid Sweep whose saved direction lies along no world axis:
+/// its Axis row then offers that direction as well as the world axes.
+pub(crate) fn solid_sweep_has_saved_axis(d: &Dialog) -> bool {
+    d.extra.get(SOLID_SWEEP_SAVED_AXIS).and_then(|v| v.get("index")).and_then(Value::as_u64) == Some(SAVED_AXIS as u64)
+}
+
+/// An edited Solid Sweep's saved direction or axis and its point: the window shows the world axis
+/// it lies along, or "Saved direction" for any other, and while Axis stays on it, OK sends these as saved, so a slide along -X or a turn
 /// about an axis off the origin is not changed by editing its other rows.
 const SOLID_SWEEP_SAVED_AXIS: &str = "solid_sweep_saved_axis";
 
@@ -11994,9 +12007,11 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             let dir = match axis {
                 0 => json!([1, 0, 0]),
                 1 => json!([0, 1, 0]),
+                // Z, and Saved direction, which the saved axis below replaces.
                 _ => json!([0, 0, 1]),
             };
-            // Axis left where an edited feature had it: its own direction and point, as saved.
+            // Axis left where an edited feature had it (or put back on Saved direction): its own
+            // direction and point, as saved.
             let saved = d.extra.get(SOLID_SWEEP_SAVED_AXIS).filter(|v| v.get("index").and_then(Value::as_u64) == Some(*axis as u64));
             let dir = saved.and_then(|v| v.get("axis")).cloned().unwrap_or(dir);
             let mut p = json!({"tool": tool, "motion": named});

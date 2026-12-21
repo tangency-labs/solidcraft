@@ -5,6 +5,7 @@ use solidcraft_ui_intent::form::Quantity;
 
 pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
     let through_point = offset_through_point(d).is_some();
+    let saved_axis = super::solid_sweep_has_saved_axis(d);
     Some(match &mut d.kind {
         Kind::Dome { height, spherical, reverse } => vec![
             Field::positive("height", "Height", height, "").with_quantity(Quantity::Length),
@@ -27,9 +28,14 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         }
         Kind::SolidSweep { motion, axis, distance, angle, pitch, operation } => {
             let m = *motion;
+            // Saved direction is offered only by an edited sweep that has one.
+            let axes: &[&str] = if saved_axis { &super::WORLD_AXES_OR_SAVED } else { &super::WORLD_AXES };
+            if *axis >= axes.len() {
+                *axis = 2;
+            }
             vec![
                 Field::choice("ss_motion", "Motion", motion, &super::SOLID_SWEEP_MOTION_LABELS),
-                Field::choice("ss_axis", if m == 1 { "Direction" } else { "Axis" }, axis, &super::WORLD_AXES).enabled(m != 0),
+                Field::choice("ss_axis", if m == 1 { "Direction" } else { "Axis" }, axis, axes).enabled(m != 0),
                 Field::expr("ss_distance", "Distance", distance, "").with_quantity(Quantity::Length).enabled(m == 1),
                 Field::expr("ss_angle", "Angle", angle, "").with_quantity(Quantity::Angle).enabled(m >= 2),
                 Field::expr("ss_pitch", "Pitch", pitch, "").with_quantity(Quantity::Length).enabled(m == 3),

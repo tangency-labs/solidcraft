@@ -2198,6 +2198,40 @@ fn edited_solid_sweep_keeps_its_saved_direction() {
     let p = &apply_commands(&h.app, &d).unwrap()[0].1["params"];
     assert_eq!(p["direction"], json!([0, 1, 0]), "{p}");
 }
+/// An edited turn about an axis along no world axis shows Saved direction, not Z: the row offers
+/// it beside X, Y and Z, OK sends the saved axis and point, and picking Saved direction again
+/// after Y brings them back. A sweep along a world axis is offered X, Y and Z only.
+#[test]
+fn edited_solid_sweep_shows_an_off_axis_direction_as_saved() {
+    let mut h = Harness::new();
+    h.app.run("solid.sphere", json!({"center": [0, 0, 0], "radius": 2, "body_name": "Cutter"})).unwrap();
+    h.app.run("solid.solid_sweep", json!({"tool": "Cutter", "motion": "turn", "axis": [1, 1, 0], "origin": [0, 0, 20], "angle": "30 deg"})).unwrap();
+    let id = h.app.session.doc.features.last().unwrap().id;
+    let mut d = crate::dialogs::for_feature(&h.app, id, None).expect("the solid sweep opens for editing");
+    assert!(crate::dialogs::solid_sweep_has_saved_axis(&d));
+    let Kind::SolidSweep { motion, axis, .. } = &mut d.kind else { panic!("no solid sweep") };
+    assert_eq!((*motion, *axis), (2, crate::dialogs::SAVED_AXIS), "not shown as Z");
+    assert_eq!(crate::dialogs::WORLD_AXES_OR_SAVED[*axis], "ui.solid_sweep_saved_direction");
+    let p = &apply_commands(&h.app, &d).unwrap()[0].1["params"];
+    let sent = |v: &Value| v.as_array().map(|a| a.iter().filter_map(Value::as_f64).collect::<Vec<_>>());
+    let half = std::f64::consts::FRAC_1_SQRT_2;
+    let along = |v: &Value, want: [f64; 3]| sent(v).is_some_and(|a| a.len() == 3 && a.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-9));
+    assert!(along(&p["axis"], [1.0, 1.0, 0.0]) || along(&p["axis"], [half, half, 0.0]), "{p}");
+    assert!(along(&p["origin"], [0.0, 0.0, 20.0]), "{p}");
+    let Kind::SolidSweep { axis, .. } = &mut d.kind else { panic!("no solid sweep") };
+    *axis = 1;
+    let p = &apply_commands(&h.app, &d).unwrap()[0].1["params"];
+    assert_eq!(p["axis"], json!([0, 1, 0]), "{p}");
+    let Kind::SolidSweep { axis, .. } = &mut d.kind else { panic!("no solid sweep") };
+    *axis = crate::dialogs::SAVED_AXIS;
+    let p = &apply_commands(&h.app, &d).unwrap()[0].1["params"];
+    assert!(along(&p["axis"], [1.0, 1.0, 0.0]) || along(&p["axis"], [half, half, 0.0]), "{p}");
+    h.app.run("solid.solid_sweep", json!({"tool": "Cutter", "motion": "slide", "direction": [0, -1, 0], "distance": 5})).unwrap();
+    let id = h.app.session.doc.features.last().unwrap().id;
+    let d = crate::dialogs::for_feature(&h.app, id, None).expect("the slide opens for editing");
+    assert!(!crate::dialogs::solid_sweep_has_saved_axis(&d), "a world axis needs no Saved direction");
+    assert!(matches!(d.kind, Kind::SolidSweep { axis: 1, .. }));
+}
 form_case!(stock, "solid.bounding_solid", ["Margin"]);
 form_case!(frame_plate, "frame.plate", ["Shape", "Width", "Height", "Thickness", "Offset", "Bolt Pattern"]);
 form_case!(frame_member, "frame.member", ["All Lines", "Anchor", "Angle", "Mirror", "Name"]);
