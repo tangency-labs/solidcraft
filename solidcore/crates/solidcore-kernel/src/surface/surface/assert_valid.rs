@@ -1323,6 +1323,12 @@ pub fn has_internal_pole(_k: &Kernel, _s: &Surface, b: &BSplineSurface, tol: f64
 /// these rows away from the origin. A run of `degree` collapsed rows across a simple
 /// knot collapses the iso line there, and is still degenerate.
 ///
+/// Not upstream: every interior row and every interior column is read. Upstream's loops
+/// run `while (... && bDegen)`, the flag carried from one line to the next and from the
+/// rows to the columns, so its scan stops at the first line that is not collapsed: it
+/// reads row 1 only (column 1 only when there is no interior row), and a pinch further
+/// on, or across the columns, is never seen (#34157).
+///
 /// # Errors
 ///
 /// Those of the control net query.
@@ -1359,26 +1365,17 @@ pub fn has_degenerate_control_point_row(b: &BSplineSurface, tol: f64) -> Result<
     let column = |jj: i64| collapsed(i_n, &|ii| (ii, jj));
     let (_, mults_u) = b.knots(SurfParamType::U, None)?;
     let (_, mults_v) = b.knots(SurfParamType::V, None)?;
-    // (as upstream, `degen` carries from one line to the next and from the rows to
-    // the columns: the scan stops at the first line that is not collapsed)
-    let mut degen = true;
-
-    let mut ii = 1;
-    while ii < i_n && degen {
-        degen = row(ii)?;
-        if degen && iso_line_collapses(ii, i_n, degree_u, &mults_u, &row)? {
+    // every interior row, then every interior column (upstream stops at the first line
+    // that is not collapsed, so it reads row 1 only)
+    for ii in 1..i_n {
+        if row(ii)? && iso_line_collapses(ii, i_n, degree_u, &mults_u, &row)? {
             return Ok(true);
         }
-        ii += 1;
     }
-
-    let mut jj = 1;
-    while jj < i_m && degen {
-        degen = column(jj)?;
-        if degen && iso_line_collapses(jj, i_m, degree_v, &mults_v, &column)? {
+    for jj in 1..i_m {
+        if column(jj)? && iso_line_collapses(jj, i_m, degree_v, &mults_v, &column)? {
             return Ok(true);
         }
-        jj += 1;
     }
 
     Ok(false)
@@ -3096,6 +3093,75 @@ mod tests {
         let ring = |rho: f64, h: f64| [[rho, 0.0, h], [rho, rho, h], [0.0, rho, h]];
         let waist = quadratic_rows(&[ring(20.0, 0.0), ring(0.0, 20.0), ring(20.0, 40.0)]);
         assert!(!has_degenerate_control_point_row(&waist, tol).unwrap());
+    }
+
+    /// The B-spline surface of degrees `p`, `q` over the knots `ku`, `kv` with the
+    /// control rows `rows` (row `i` = u, each across v).
+    fn net_surface(
+        p: usize,
+        q: usize,
+        ku: &[f64],
+        kv: &[f64],
+        rows: &[Vec<[f64; 3]>],
+    ) -> BSplineSurface {
+        let net = rows
+            .iter()
+            .map(|r| {
+                r.iter()
+                    .map(|c| CPoint::new(c[0], c[1], c[2], NOW))
+                    .collect()
+            })
+            .collect();
+        let nurb = NlSurface::new(net, p, q, ku.to_vec(), kv.to_vec()).unwrap();
+        BSplineSurface::from_nurb(nurb, false)
+    }
+
+    /// #34157: every interior row and column is read, not only the first row. The
+    /// scan stopped at the first row that was not collapsed, so a pinch further on, or
+    /// across the columns, was never seen.
+    #[test]
+    fn a_degenerate_row_past_the_first_or_a_column_is_found() {
+        let tol = 1e-6;
+        let ring = |rho: f64, h: f64| vec![[rho, 0.0, h], [rho, rho, h], [0.0, rho, h]];
+        let ku = [0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0];
+        let k3 = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+
+        // the surface pinches to a point at its double knot, through row 2; row 1 is
+        // a ring
+        let pinched_row = net_surface(
+            2,
+            2,
+            &ku,
+            &k3,
+            &[
+                ring(1.0, 0.0),
+                ring(1.0, 1.0),
+                ring(0.0, 2.0),
+                ring(1.0, 3.0),
+                ring(1.0, 4.0),
+            ],
+        );
+        assert!(has_degenerate_control_point_row(&pinched_row, tol).unwrap());
+
+        // the same pinch across v: column 2 collapsed onto (2, 0, 0), each row dipping
+        // to it, so no interior row is collapsed
+        let width = [1.0, 1.0, 0.0, 1.0, 1.0];
+        let rows: Vec<Vec<[f64; 3]>> = (0..3)
+            .map(|i| {
+                (0..5)
+                    .map(|j| [j as f64, f64::from(i) * width[j], 0.0])
+                    .collect()
+            })
+            .collect();
+        let pinched_column = net_surface(2, 2, &k3, &ku, &rows);
+        assert!(has_degenerate_control_point_row(&pinched_column, tol).unwrap());
+
+        // a plain grid with the same knots has no degenerate row or column
+        let rows: Vec<Vec<[f64; 3]>> = (0..5)
+            .map(|i| (0..5).map(|j| [f64::from(j), f64::from(i), 0.0]).collect())
+            .collect();
+        let grid = net_surface(2, 2, &ku, &ku, &rows);
+        assert!(!has_degenerate_control_point_row(&grid, tol).unwrap());
     }
 
     use crate::curve::curve::Curve;
