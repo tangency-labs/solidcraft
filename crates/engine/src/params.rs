@@ -32,6 +32,13 @@ pub fn num(p: &Value, k: &str) -> Option<f64> {
     p.get(k).and_then(Value::as_f64).and_then(finite)
 }
 
+/// A number as [`num`] reads it, but without its limit of 1e9: a number of any size is still a
+/// number. For a setting that a range check or a clamp follows, so that a huge value meets that
+/// check and its message, instead of being read as left out and replaced by the default.
+pub fn num_any(p: &Value, k: &str) -> Option<f64> {
+    p.get(k).and_then(Value::as_f64).filter(|x| x.is_finite())
+}
+
 pub fn str_<'a>(p: &'a Value, k: &str) -> Option<&'a str> {
     p.get(k).and_then(Value::as_str)
 }
@@ -374,6 +381,23 @@ mod tests {
     use super::*;
 
     const CMD: &str = "solid.test";
+
+    /// A number of 1e9 or more is a number for `num_any`, though `num` reads it as left out.
+    #[test]
+    fn a_number_of_any_size_is_read_by_num_any_but_not_by_num() {
+        for (value, any) in [
+            (json!(1e9), Some(1e9)),
+            (json!(-1e12), Some(-1e12)),
+            (json!(1e300), Some(1e300)),
+            (json!(5), Some(5.0)),
+            (json!("5"), None),
+            (json!(null), None),
+        ] {
+            assert_eq!(num_any(&json!({"k": value}), "k"), any, "{value}");
+        }
+        assert_eq!(num(&json!({"k": 1e9}), "k"), None);
+        assert_eq!(num_any(&json!({}), "k"), None);
+    }
 
     fn list(p: &Value) -> Result<Vec<String>> {
         string_list(CMD, p, "bodies")

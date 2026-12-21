@@ -231,13 +231,21 @@ fn moves_of_held_points_rational_surfaces_and_bad_input_are_refused() {
         Locks::default()
     )
     .is_err());
+    // A rational surface takes a field only on the net it was made on: here the wing's net
+    // refined once along u, so its counts differ.
     let mut rational = s.clone();
     rational.non_rat_to_rat();
-    assert!(OffsetField::from_moves(&rational, &[], Locks::default()).is_err());
+    let refined = insert_knots(&rational, &[0.6], Direction::U).unwrap();
+    let field = OffsetField::from_moves(
+        &rational,
+        &[((3, 2), Vec3::new(0.0, 0.0, 1.0))],
+        Locks::default(),
+    )
+    .unwrap();
+    assert!(field.apply(&refined).is_err(), "another net");
     let field =
         OffsetField::from_moves(&s, &[((3, 2), Vec3::new(0.0, 0.0, 1.0))], Locks::default())
             .unwrap();
-    assert!(field.apply(&rational).is_err());
     let mut broken = field.clone();
     broken.u_knots.pop();
     assert!(
@@ -247,4 +255,69 @@ fn moves_of_held_points_rational_surfaces_and_bad_input_are_refused() {
     assert!(OffsetField::from_moves(&s, &[], Locks::default())
         .unwrap()
         .is_zero());
+}
+
+/// A quarter of a cylinder of radius 10 and height 20 on its exact rational form (degree 2 round,
+/// 1 along the axis). Its top row moved out from the axis by half the radius is exactly a quarter
+/// of a cone's rim of radius 15: each control point moved, its weight kept, so the rim is still a
+/// circle; the bottom row is where it was, and the sides read back: the rim and the two straight sides moved.
+#[test]
+fn a_rational_net_takes_its_points_moved_with_their_weights() {
+    let (r, h, k) = (10.0, 20.0, 1.5);
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let round = [(r, 0.0, 1.0), (r, r, w), (0.0, r, 1.0)];
+    let net: Vec<Vec<CPoint>> = round
+        .iter()
+        .map(|&(x, y, wt)| {
+            (0..2)
+                .map(|j| CPoint::weighted(Vec3::new(x, y, h * f64::from(j)), wt))
+                .collect()
+        })
+        .collect();
+    let s = Surface::new(
+        net,
+        2,
+        1,
+        vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        vec![0.0, 0.0, 1.0, 1.0],
+    )
+    .unwrap();
+    assert!(s.is_rational());
+    let moves: Vec<((usize, usize), Vec3)> = round
+        .iter()
+        .enumerate()
+        .map(|(i, &(x, y, _))| ((i, 1), Vec3::new((k - 1.0) * x, (k - 1.0) * y, 0.0)))
+        .collect();
+    let field = OffsetField::from_moves(
+        &s,
+        &moves,
+        Locks {
+            v_min: Lock::G0,
+            ..Locks::default()
+        },
+    )
+    .unwrap();
+    assert!(field.on_net(&s));
+    let edited = field.apply(&s).unwrap();
+    assert!(edited.is_rational());
+    for i in 0..=20 {
+        let u = f64::from(i) / 20.0;
+        let (bottom, top) = (at(&edited, u, 0.0), at(&edited, u, 1.0));
+        let r2 = |p: Vec3| p.x * p.x + p.y * p.y;
+        assert!(
+            (r2(bottom) - r * r).abs() < 1e-10 && bottom.z.abs() < 1e-12,
+            "{bottom:?}"
+        );
+        assert!(
+            (r2(top) - k * k * r * r).abs() < 1e-10 && (top.z - h).abs() < 1e-12,
+            "{top:?}"
+        );
+        let was = at(&s, u, 1.0);
+        assert!(
+            (top.x - k * was.x).abs() < 1e-12 && (top.y - k * was.y).abs() < 1e-12,
+            "the rim scaled about the axis"
+        );
+    }
+    // The two straight sides lean out with the rim; the bottom stays.
+    assert_eq!(moved_sides(&s, &edited).unwrap(), [true, true, false, true]);
 }
