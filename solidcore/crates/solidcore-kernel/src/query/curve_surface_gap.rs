@@ -14163,6 +14163,76 @@ mod tests {
     }
 
     #[test]
+    fn a_sweep_end_row_proves_the_trim_image_gap_without_bisection() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+
+        let k = Kernel::default();
+        let range = [0.0, 1.0];
+        let tol = 1e-5;
+        let gap = 1.0 / 1_048_576.0;
+        let row = [
+            (0.0, 0.0),
+            (0.125, 0.5),
+            (0.5, 0.75),
+            (0.875, 0.5),
+            (1.0, 0.0),
+        ];
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0];
+        let net = row
+            .iter()
+            .map(|&(x, z)| {
+                [0.0, 0.125, 0.25, 0.5, 0.75, 1.0]
+                    .map(|y| CPoint::new(x, y, z + y * y, 1.0))
+                    .to_vec()
+            })
+            .collect();
+        let surface = Surface::from(BSplineSurface::from_nurb(
+            NurbSurface::new(
+                net,
+                3,
+                5,
+                knots.clone(),
+                vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+            )
+            .unwrap(),
+            false,
+        ));
+        // At v = 0 the row has the edge's own basis. The edge is its translation by
+        // (0, gap, 0), so the gap is exactly gap at equal parameters and as sets.
+        let edge = Curve::from(BSplineCurve::from_nurb(
+            NurbCurve::new(
+                row.map(|(x, z)| CPoint::new(x, gap, z, 1.0)).to_vec(),
+                3,
+                knots,
+            )
+            .unwrap(),
+            3,
+            false,
+        ));
+        let trim = Curve::from(BSplineCurve::from_nurb(
+            NurbCurve::new(
+                vec![
+                    CPoint::new(0.0, 0.0, 0.0, 1.0),
+                    CPoint::new(1.0, 0.0, 0.0, 1.0),
+                ],
+                1,
+                vec![0.0, 0.0, 1.0, 1.0],
+            )
+            .unwrap(),
+            2,
+            false,
+        ));
+        let bound = trim_image_gap_bound_within_any(
+            &k, &surface, &edge, &trim, range, 1e-8, [tol; 2], None, false,
+        )
+        .unwrap()
+        .unwrap();
+        assert!((gap..=tol).contains(&bound), "{bound:e}");
+        assert_eq!(k.work_counters.fitted_trim_bisections(), 0);
+    }
+
+    #[test]
     fn affine_row_bound_uses_the_active_degree_one_span() {
         use crate::nurbs::b_spline_surface::BSplineSurface;
         use crate::nurbs::srf_basic::Surface as NurbSurface;
