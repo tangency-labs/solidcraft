@@ -1,0 +1,26 @@
+{
+  "en": {
+    "prefs.plugins_featured": "Featured plugins"
+  },
+  "ar": {
+    "prefs.plugins_featured": "إضافات مميزة"
+  },
+  "de": {
+    "prefs.plugins_featured": "Empfohlene Plug-ins"
+  },
+  "he": {
+    "prefs.plugins_featured": "תוספים מומלצים"
+  },
+  "ja": {
+    "prefs.plugins_featured": "おすすめのプラグイン"
+  },
+  "ko": {
+    "prefs.plugins_featured": "추천 플러그인"
+  },
+  "vi": {
+    "prefs.plugins_featured": "Plugin nổi bật"
+  },
+  "zh": {
+    "prefs.plugins_featured": "推荐插件"
+  }
+}

@@ -976,6 +976,7 @@ pub(crate) fn page_in_dir(app: &mut SolveApp, ui: &mut egui::Ui, dir: Option<&Pa
             crate::scenario::publish_rect("prefs:plugins:file_only", note.rect);
         }
         ui.add_space(8.0);
+        crate::plugin_install::featured(app, ui);
         let t = solidcraft_theme::Tokens::get();
         let path = dir.display().to_string();
         let searching = crate::ui_kit::settings_search::querying(ui);

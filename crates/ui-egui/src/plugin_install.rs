@@ -45,6 +45,73 @@ pub fn from_addresses() -> bool {
     solidcraft_engine::plugin::install::NETWORK_INSTALLS
 }
 
+/// Forks may replace the shipped, offline list; invalid lists are never offered.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Featured {
+    name: String,
+    url: String,
+}
+
+fn parse_featured(text: &str) -> Result<Vec<Featured>, String> {
+    if text.len() > 16 * 1024 {
+        return Err("featured list is too large".into());
+    }
+    let entries: Vec<Featured> = serde_json::from_str(text).map_err(|error| error.to_string())?;
+    if entries.len() > 16 {
+        return Err("too many featured plugins".into());
+    }
+    let mut sources = std::collections::BTreeSet::new();
+    for entry in &entries {
+        if entry.name.trim().is_empty() || entry.name.len() > 128 || entry.name.chars().any(char::is_control) {
+            return Err("invalid featured plugin name".into());
+        }
+        let source = solidcraft_engine::plugin::github::Source::parse(&entry.url).map_err(|error| error.to_string())?;
+        if !sources.insert((source.repository.to_lowercase(), source.tag)) {
+            return Err("duplicate featured plugin".into());
+        }
+    }
+    Ok(entries)
+}
+
+pub(crate) fn featured(app: &mut SolveApp, ui: &mut egui::Ui) {
+    featured_list(app, ui, include_str!("../../../assets/featured-plugins.json"));
+}
+
+fn featured_list(app: &mut SolveApp, ui: &mut egui::Ui, text: &str) {
+    if !available() || !from_addresses() {
+        return;
+    }
+    let Ok(entries) = parse_featured(text) else { return };
+    if entries.is_empty() {
+        return;
+    }
+    ui_kit::settings_list_section(ui, "plugins_featured", tr!("prefs.plugins_featured"), None, |ui| {
+        for (index, entry) in entries.iter().enumerate() {
+            let response = ui_kit::icon_label_button(ui, &entry.name, "import", !crate::plugins::busy(app), false);
+            crate::scenario::publish_target(&format!("prefs:plugins:featured:{index}"), response.rect);
+            if response.clicked() {
+                review_url(app, entry.url.clone());
+            }
+        }
+    });
+}
+
+/// Both URL entry points use the ordinary dry-run, digest checks, and confirmation.
+fn review_url(app: &mut SolveApp, source: String) {
+    if !available() || !from_addresses() {
+        return;
+    }
+    if let Err(error) = crate::plugins::start_package(
+        app,
+        "plugin.install",
+        json!({"url":source,"dry_run":true}),
+        crate::plugins::PackageAction::Describe { path: source },
+    ) {
+        app.set_status(tr!("plugin_install.failed", error = &error), true);
+    }
+}
+
 /// Install plugin…: the file dialog for a `.zip`, then the question.
 pub fn start(app: &mut SolveApp) {
     if !available() {
@@ -75,14 +142,7 @@ fn show_url(app: &mut SolveApp, ctx: &egui::Context) {
     match action {
         ui_kit::Action::Ok => {
             let source = url.trim().to_string();
-            if let Err(error) = crate::plugins::start_package(
-                app,
-                "plugin.install",
-                json!({"url":source,"dry_run":true}),
-                crate::plugins::PackageAction::Describe { path: source },
-            ) {
-                app.set_status(tr!("plugin_install.failed", error = &error), true);
-            }
+            review_url(app, source);
         }
         ui_kit::Action::Cancel => {}
         _ if closed => {}
@@ -522,6 +582,56 @@ pub(crate) fn installed(app: &mut SolveApp, plugin: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn featured_list_refuses_hostile_input() {
+        assert!(parse_featured(include_str!("../../../assets/featured-plugins.json")).is_ok());
+        assert!(parse_featured(r#"[{"name":"Gears","url":"maker/gears"}]"#).is_ok());
+        for value in [
+            json!({}),
+            json!([{"name":"", "url":"maker/gears"}]),
+            json!([{"name":"Bad\nname", "url":"maker/gears"}]),
+            json!([{"name":"Gears", "url":"https://evil.test/maker/gears"}]),
+            json!([{"name":"Gears", "url":"../gears"}]),
+            json!([{"name":"Gears", "url":"maker/gears", "approve":true}]),
+            json!([{"name":"Gears", "url":"maker/gears"}, {"name":"Duplicate", "url":"MAKER/gears"}]),
+            json!(vec![json!({"name":"Gears", "url":"maker/gears"}); 17]),
+        ] {
+            assert!(parse_featured(&value.to_string()).is_err(), "{value}");
+        }
+        assert!(parse_featured(&" ".repeat(16 * 1024 + 1)).is_err());
+    }
+
+    #[test]
+    fn featured_list_uses_url_review_and_is_hidden_without_network_installs() {
+        crate::i18n::install();
+        let mut h = crate::scenario::Harness::new();
+        let ctx = crate::fonts::test_context();
+        let list = r#"[{"name":"Gears","url":"maker/gears"}]"#;
+        // No real network: a fetch failure still exercises the normal package worker.
+        h.app.session.plugin_state.http = Some(solidcraft_engine::plugin::github::Client {
+            get: std::sync::Arc::new(|_| Err(solidcraft_engine::plugin::github::FetchError::Failed("offline test".into()))),
+            download: std::sync::Arc::new(|_, _, _| panic!("failed review must not download")),
+        });
+        let mut draw = |events| {
+            let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                crate::ui_kit::scope(ui, |ui| featured_list(&mut h.app, ui, list));
+            });
+            output.textures_delta.clear();
+        };
+        draw(vec![]);
+        draw(vec![]);
+        if !from_addresses() || !available() {
+            assert!(crate::scenario::rect_of("prefs:plugins:featured:0").is_none());
+            return;
+        }
+        let at = crate::scenario::handle_at("prefs:plugins:featured:0").unwrap();
+        draw(crate::test_support::pointer(at, true));
+        draw(crate::test_support::pointer(at, false));
+        assert!(crate::plugins::busy(&h.app), "click starts the ordinary package review worker");
+        assert!(h.app.plugin_install.ask.is_none());
+        assert!(h.app.session.plugin_state.packages.is_empty(), "click cannot install or run code");
+    }
 
     fn capture_confirm(app: &mut SolveApp) {
         for (size, filename) in [(egui::vec2(1280.0, 720.0), "plugin-install-confirm.png"), (egui::vec2(640.0, 480.0), "plugin-install-small.png")] {
