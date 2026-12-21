@@ -1963,4 +1963,20 @@ mod tests {
             .unwrap_err();
         assert!(matches!(e, SolidError::InvalidInput { .. }), "{e:?}");
     }
+
+    /// The witness's trim check (`inside_face`) takes a point decisively inside the face; a point
+    /// outside it is not taken (the classification's answer, not an error); and an error that
+    /// [`native_failure`] passes on, here a face the body doesn't have, stops it rather than
+    /// reading as "not the face's".
+    #[test]
+    fn the_trim_check_takes_points_inside_the_face_and_passes_the_kernel_s_errors_on() {
+        let mut k = Kernel::default();
+        let half = Extent2d::from_bounds(0.0, 0.0, 0.5, 1.0);
+        let (mut b, f) = sheet_over(&mut k, paraboloid(0.25), &half);
+        assert!(inside_face(&k, &mut b, f, Point2::new(0.25, 0.5)).unwrap());
+        assert!(!inside_face(&k, &mut b, f, Point2::new(0.75, 0.5)).unwrap());
+        let e =
+            inside_face(&k, &mut b, FaceId::from_index(999), Point2::new(0.25, 0.5)).unwrap_err();
+        assert!(native_failure::<()>(Err(e.clone())).is_err(), "{e:?}");
+    }
 }
