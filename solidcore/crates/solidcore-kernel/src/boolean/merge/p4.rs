@@ -1550,7 +1550,10 @@ fn classify_edge_faces(
             "an edge use that is not a shell edge use has no face, though only shell edge \
              uses lie outside a face",
         )?;
-        if source_marks.is_marked(source_k, Entity::Face(source_face), mark) {
+        let source_marked = source_marks.is_marked(source_k, Entity::Face(source_face), mark);
+        if source_marked
+            && (operation != BooleanOperation::Difference || state.intersection_loop_closed)
+        {
             continue;
         }
         // Not upstream (#18235): a strip of a wall crossing a parallel wall of the other
@@ -1577,6 +1580,9 @@ fn classify_edge_faces(
             )?
         };
         if let Some(r) = strip {
+            if source_marked {
+                continue;
+            }
             let (source, source_marks, source_k, opposite) = if reverse {
                 (&*other, &mut state.other_marks, kernels.other(), &*primary)
             } else {
@@ -1639,8 +1645,65 @@ fn classify_edge_faces(
             ))?
         };
         let Some(sector) = sector else {
+            // A missing sector alone does not prove that a union or a closed cut
+            // is invalid. Only an open difference needs this early cut refusal.
+            if operation != BooleanOperation::Difference || state.intersection_loop_closed {
+                continue;
+            }
+            // No radial sector can classify this contact. Keep the named screw-wall
+            // refusal here, after the strip classification, rather than refusing
+            // contacts whose non-coincident sectors build a valid cut.
+            let (partner_b, partner_edge) = if reverse {
+                (&*primary, edge_id)
+            } else {
+                (&*other, other_edge)
+            };
+            for partner_use in edge::edgeuses(partner_b, partner_edge, None, None)? {
+                if let Some(partner_face) = eu::face(partner_b, partner_use)? {
+                    if reverse
+                        && p1::faces_coincide(
+                            kernels.primary,
+                            primary,
+                            partner_face,
+                            other,
+                            source_face,
+                        )?
+                    {
+                        crate::boolean::screw_edge_run::refuse_coincident_screw_wall(
+                            kernels.primary,
+                            primary,
+                            partner_face,
+                            other,
+                            source_face,
+                            intersector.approx_tol_3d(),
+                        )?;
+                    } else if !reverse
+                        && p1::faces_coincide(
+                            kernels.primary,
+                            primary,
+                            source_face,
+                            other,
+                            partner_face,
+                        )?
+                    {
+                        crate::boolean::screw_edge_run::refuse_coincident_screw_wall(
+                            kernels.primary,
+                            primary,
+                            source_face,
+                            other,
+                            partner_face,
+                            intersector.approx_tol_3d(),
+                        )?;
+                    }
+                }
+            }
             continue;
         };
+        // A flood mark does not prove that every contact has a radial sector.
+        // Check missing sectors above even for faces classified at another edge.
+        if source_marked {
+            continue;
+        }
         if let Some(found) = sector.coincident_faceuse {
             let source_fu = linked(
                 eu::faceuse(if reverse { other } else { primary }, edgeuse)?,
@@ -3362,6 +3425,23 @@ fn editing_stages(
     if operation == BooleanOperation::ImprintClassify || options.imprint_and_classify_faces {
         label_classification(state, intersector, faces, attributes)?;
         return Ok(true);
+    }
+    // A difference has no union-leak refusal to give priority to. Once a
+    // classified face has a proved witness across the open cut, copying the
+    // other faces cannot repair it: it can only try to insert inconsistent
+    // radial uses before the deferred refusal below is reached.
+    if operation == BooleanOperation::Difference {
+        if let Some(conflict) = open_loop {
+            return Err(SolidError::boolean(
+                OP,
+                BooleanFailure::LoopLeftOpenAcrossCut {
+                    face: conflict.face,
+                    edge: conflict.edge,
+                    in_other: conflict.in_other,
+                    result_empty: faces.keep.is_empty() && faces.other_keep.is_empty(),
+                },
+            ));
+        }
     }
     let mut keep_wires = Vec::new();
     if !options.cookie_cutter && operation != BooleanOperation::PartialMerge {
