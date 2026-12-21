@@ -199,9 +199,15 @@ fn cylinder_face_reaches_the_peak_of_a_traced_rim() {
     let cross = cylinder(Vec3::new(-20.0, 0.0, 10.0), Vec3::X, 10.0, 40.0).unwrap();
     let cut = boolean(&shaft, &cross, BoolOp::Intersect).unwrap().unwrap();
     let walls = cylinder_walls(&cut);
+    // The lower plane and the two cylinder walls enclose one shell.
+    assert_eq!((crate::topo::merged_topology(&cut).unwrap().faces, walls.len(), cut.record().shells.len()), (3, 2, 1));
     let [(face, _)] = walls.iter().copied().filter(|(_, radius)| (*radius - 5.0).abs() < 1e-9).collect::<Vec<_>>()[..] else {
         panic!("expected one shaft wall: {walls:?}");
     };
+    assert!(crate::face_edge_indices(&cut, face).into_iter().any(|e| {
+        use solidcore_record::brep::Curve;
+        matches!(cut.record().edges[e].parameters(), Curve::SurfaceIntersection { .. } | Curve::Spline { .. } | Curve::RationalSpline { .. })
+    }));
     let c = crate::cylinder_face(&cut, face).unwrap();
     // On the shaft the crossing cylinder gives z = 10 + sqrt(100 - y²), with a maximum
     // of 20 at y = 0. Its lower half lies below the shaft's flat bottom at z = 2.
@@ -210,6 +216,14 @@ fn cylinder_face_reaches_the_peak_of_a_traced_rim() {
     assert!((a.min(b) - 2.0).abs() < 1e-9, "the wall starts at z = {}", a.min(b));
     let tol = (cut.size() * 1e-6).max(1e-6);
     assert!((a.max(b) - 20.0).abs() <= tol, "the wall reaches z = {}, expected 20", a.max(b));
+
+    // A trace keeps the original circle pick as its reference. The point query used to
+    // resolve that reference must agree with the indexed query used for its current point.
+    let pick = Vec3::new(5.0, 0.0, 19.0);
+    let by_point = crate::cylinder_face_at(&cut, pick).unwrap();
+    let p = (by_point.axis_point + by_point.axis * by_point.start).z;
+    let q = (by_point.axis_point + by_point.axis * by_point.end).z;
+    assert!((a.max(b) - p.max(q)).abs() <= tol, "indexed: {}, by point: {}", a.max(b), p.max(q));
 }
 
 /// A placed copy that shows its original's display is planned as the original, moved: the same
