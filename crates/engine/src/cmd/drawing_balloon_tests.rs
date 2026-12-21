@@ -976,6 +976,21 @@ fn a_held_drawing_keeps_its_balloons_and_exports_them_from_a_scratch_copy() {
     assert!(!listed["out_of_date"].as_array().into_iter().flatten().any(|v| *v == json!(ids::encode(id))), "{listed}");
 }
 
+#[test]
+fn drawing_check_finds_a_hidden_balloon_part_until_restored() {
+    let (mut s, view, [_, bracket]) = placed();
+    let balloon = add(&mut s, view, bracket)["balloon"].clone();
+    let hidden = |s: &mut Session| {
+        let check = run(s, "drawing.check", json!({}));
+        check["findings"].as_array().unwrap().iter().any(|f| f["kind"] == "hidden_balloon_part" && f["object"]["id"] == balloon)
+    };
+    assert!(!hidden(&mut s));
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(view), "set": {"hide": [[bracket]]}}));
+    assert!(hidden(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(!hidden(&mut s));
+}
+
 /// A view's `hide_bodies` leaves out one body of a part (#22107): a balloon on it is refused in words
 /// that name the body and its path, on the view and on a view projected from it (naming the parent),
 /// and the drawing is left as it was; one added before warns until the edit is undone. Hiding another
