@@ -289,8 +289,6 @@ pub(super) fn draw(s: &mut Session, p: &Value) -> Result<Value> {
     serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
 }
 
-/// The solve of the target sketch as it is now (what `sketch.dimension` reports after an edit), or
-/// None when the sketch cannot be read or solved.
 /// Whether the arc the creator drew (the one entity named) is stored reversed: drawn clockwise.
 fn drawn_reversed(scratch: &Session, params: &Value, entities: &[Value]) -> bool {
     let Ok(id) = super::sketch_store::target(scratch, params, "sketch.draw.dimensioned") else { return false };
@@ -299,6 +297,8 @@ fn drawn_reversed(scratch: &Session, params: &Value, entities: &[Value]) -> bool
     curve.as_str().and_then(|c| sketch.curve_index(c)).and_then(|c| sketch.curves.get(c)).is_some_and(|c| c.reversed)
 }
 
+/// The solve of the target sketch as it is now (what `sketch.dimension` reports after an edit), or
+/// None when the sketch cannot be read or solved.
 fn solve_now(scratch: &Session, params: &Value) -> Option<SketchSolve> {
     let id = super::sketch_store::target(scratch, params, "sketch.draw.dimensioned").ok()?;
     let mut sketch = super::sketch_store::read(&scratch.doc, id).ok()?.clone();
