@@ -56,6 +56,39 @@ pub fn ui_font(name: &str) -> Option<egui::FontData> {
     Some(font)
 }
 
+/// The family text in the installed font `name` is laid out in (a weld symbol's lettering), or none
+/// while the font is being read, off the window thread, and where this computer has none of that
+/// name. Asked each time the text is drawn: fonts installed afresh (another language chosen) drop
+/// it, and it is added again.
+pub(crate) fn installed_family(ctx: &egui::Context, name: &str) -> Option<FontFamily> {
+    type Read = Arc<std::sync::OnceLock<Option<egui::FontData>>>;
+    let entry = crate::ui_kit::type_face::installed_entry(name);
+    let family = crate::ui_kit::type_face::installed_family(name);
+    if ctx.fonts(|f| f.definitions().families.contains_key(&family)) {
+        return Some(family);
+    }
+    let id = egui::Id::unique(&entry);
+    let read = ctx.data(|d| d.get_temp::<Read>(id)).unwrap_or_else(|| {
+        let read = Read::default();
+        ctx.data_mut(|d| d.insert_temp(id, read.clone()));
+        let (slot, name, ctx) = (read.clone(), name.to_owned(), ctx.clone());
+        let work = move || {
+            let _ = slot.set(ui_font(&name));
+            ctx.request_repaint();
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        // (with no thread to be had the font is not read: the view's own is drawn)
+        let _ = std::thread::Builder::new().name("symbol font".into()).spawn(work);
+        #[cfg(target_arch = "wasm32")]
+        work();
+        read
+    });
+    let font = read.get()?.clone()?;
+    ctx.add_font(egui::FontInsert::new(&entry, font, vec![egui::InsertFontFamily { family, priority: egui::FontPriority::Highest }]));
+    ctx.request_repaint();
+    None
+}
+
 /// Names of the chosen font file's medium, semibold and bold siblings, each ahead of
 /// [`UI_FONT`] in its weight family.
 const UI_FONT_WEIGHTS: [&str; 3] = ["ui_font_medium", "ui_font_semibold", "ui_font_bold"];

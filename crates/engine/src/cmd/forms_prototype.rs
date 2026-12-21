@@ -57,7 +57,7 @@ macro_rules! form_state_doc {
     () => {
         " → the Form editor's state: active: true, repair, placement, tool_preview, points: control points [[x,y,z]] in mm, faces, parameters, \
          editing_feature, finish_options, parts, consumed_features, imported, hierarchy, pipe, pipe_segments, profile, matching, match_report, \
-         edge_creases, vertex_creases, symmetry, symmetry_plane, levels, triangles, undo and redo (how many Form edits each can step through), revision"
+         edge_creases, vertex_creases, symmetry, symmetry_plane, result (solid|surface|null), levels, triangles, undo and redo (how many Form edits each can step through), revision"
     };
 }
 
@@ -161,7 +161,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("tolerance?: active/saved Finish tolerance, 0.05 mm by default (the app's Forms CAD tolerance). Read-only checks of the active fitted Form before Finish booleans; staged Forms are counted but not checked. Reports sampled-fit metrics, conversion stage, shape kind, and separate record/SMLib passed, failed, not-supported or not-run coverage. Does not change Finish acceptance policy."),
     CommandSpec::new("form.prototype.finish_options","Form Finish Options",crate::checked!("form.prototype.finish_options",finish_options)).icon("edit")
         .noundo().doc_only().contract(&FINISH_OPTIONS).output(output_schema_for::<params::FinishOptions>)
-        .params("tolerance?: CAD fitting expression in mm; operation?: new|join|cut|intersect|new_component. Stages output settings in the active Form without committing it."),
+        .params("tolerance?: CAD fitting expression in mm; operation?: new|join|cut|intersect|new_component; result?: solid|surface, what Finish makes. Stages output settings in the active Form without committing it."),
     CommandSpec::new("form.repair","Repair Form Support",crate::checked!("form.repair",repair)).icon("edit").noundo().doc_only().contract(&EDIT).output(output_schema_for::<params::RepairReply>)
         .params("feature: saved associated Form id. Explicitly open structurally valid retained source after support resolution fails; ordinary edit stays strict. Reattach through a qualified tool preview and Apply, or Cancel; unresolved source cannot Finish."),
     CommandSpec::new("form.edit","Edit Form",crate::checked!("form.edit",edit)).icon("edit").noundo().doc_only().contract(&EDIT).output(output_schema_for::<params::Reply>)
@@ -181,7 +181,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&CREATE)
         .output(output_schema_for::<params::Reply>)
         .params(
-            "primitive?: box|cylinder|quadball|sphere|pipe|face|torus|tube; dimensions?: [x,y,z] mm; segments?: [x,y,z]; radii?: [major,minor]; path?: [[x,y,z]]; size?: 40 mm; spans?: 2; levels?: 0..4 (3). Begin an editable Form session. Finish Form saves fitted CAD and editable source.",
+            "result?: solid|surface, what Finish makes (the Model tab's button starts solid, the Surface tab's surface; omitted, a closed cage makes a solid and an open one a surface; solid refuses an open cage at Finish); primitive?: box|cylinder|quadball|sphere|pipe|face|torus|tube; dimensions?: [x,y,z] mm; segments?: [x,y,z]; radii?: [major,minor]; path?: [[x,y,z]]; size?: 40 mm; spans?: 2; levels?: 0..4 (3). Begin an editable Form session. Finish Form saves fitted CAD and editable source.",
         ),
     CommandSpec::new("form.prototype.set_vertices", "Pull Form Vertices", crate::checked!("form.prototype.set_vertices", set)).icon("move")
         .noundo()
@@ -234,6 +234,14 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<params::Reply>)
         .params("No parameters. Closes the Form editor and drops what it holds; the design is not changed → active: false"),
 ];
+/// Edit Face in Form mode keeps the face's net: its points move (drag, Smooth, Freeze and the
+/// point tools), its topology and kind stay.
+fn keeps_net(s: &Session) -> Result<()> {
+    if s.forms_prototype.as_ref().is_some_and(|f| f.edit_face.is_some()) {
+        return Err(EngineError::Other("Edit Face keeps the face's control net: move its points (drag, Smooth, Freeze), or Cancel".into()));
+    }
+    Ok(())
+}
 fn parse<T: serde::de::DeserializeOwned>(p: &Value) -> Result<T> {
     serde_json::from_value(p.clone()).map_err(|e| EngineError::Other(e.to_string()))
 }
@@ -347,6 +355,7 @@ fn tool_cancel(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(f.inspect())
 }
 fn create(s: &mut Session, p: &Value) -> Result<Value> {
+    keeps_net(s)?;
     if s.forms_prototype.as_ref().is_some_and(|f| f.repair.is_some()) {
         return Err(EngineError::Other("reattach the retained Form support and Apply, or Cancel".into()));
     }
@@ -357,6 +366,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(EngineError::Other("remove the refined Weld before replacing its Form source".into()));
     }
     let p: params::Create = parse(p)?;
+    let result = p.result.map(crate::doc::forms::FormResult::from);
     if s.active_sketch.is_some() {
         return Err(EngineError::Other("finish the active sketch before starting a Form".into()));
     }
@@ -375,6 +385,9 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         s.forms_prototype = Some(Box::new(f));
     }
+    if let Some(form) = s.forms_prototype.as_mut().filter(|_| result.is_some()) {
+        form.set_result(result);
+    }
     Ok(s.forms_prototype.as_ref().map_or_else(|| json!({"active":false}), |f| f.inspect()))
 }
 fn match_state(s: &Session) -> Result<crate::doc::ModelState> {
@@ -390,6 +403,7 @@ fn match_state(s: &Session) -> Result<crate::doc::ModelState> {
     Ok(crate::doc::world_state(&document, &before)?)
 }
 fn surface(s: &mut Session, p: &Value) -> Result<Value> {
+    keeps_net(s)?;
     surface_with_mode(s, p, false)
 }
 fn surface_repair(s: &mut Session, p: &Value) -> Result<Value> {
@@ -443,6 +457,7 @@ fn surface_with_mode(s: &mut Session, p: &Value, retained: bool) -> Result<Value
         hierarchy: None,
         symmetry: None,
         frozen: Default::default(),
+        result: None,
     };
     if let Some(current) = &s.forms_prototype
         && let (Some(old), Some(next)) = (&current.profile, &definition.profile)
@@ -468,6 +483,7 @@ fn surface_with_mode(s: &mut Session, p: &Value, retained: bool) -> Result<Value
     Ok(s.forms_prototype.as_ref().map_or_else(|| json!({"active":false}), |f| f.inspect()))
 }
 fn matching(s: &mut Session, p: &Value) -> Result<Value> {
+    keeps_net(s)?;
     matching_with_mode(s, p, false)
 }
 fn matching_repair(s: &mut Session, p: &Value) -> Result<Value> {
@@ -561,6 +577,7 @@ fn tolerance_or(s: &Session, requested: Option<f64>, fallback: f64) -> Result<f6
     )
 }
 fn parameters(s: &mut Session, p: &Value) -> Result<Value> {
+    keeps_net(s)?;
     let args: params::Parameters = parse(p)?;
     let tolerance = active_tolerance(s, args.tolerance)?;
     let current = s.forms_prototype.as_ref().ok_or_else(|| EngineError::Other("no Form is being edited".into()))?;
@@ -596,6 +613,7 @@ fn parameters(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(current.inspect())
 }
 fn refine(s: &mut Session, p: &Value) -> Result<Value> {
+    keeps_net(s)?;
     let args: params::Refine = parse(p)?;
     refine_form(s, |f| f.refine(&args.faces, args.counts))
 }
@@ -610,6 +628,7 @@ fn refine_form(s: &mut Session, edit: impl FnOnce(&mut crate::forms_prototype::F
     Ok(form(s)?.inspect())
 }
 fn insert_edge(s: &mut Session, p: &Value) -> Result<Value> {
+    keeps_net(s)?;
     let args: params::InsertEdge = parse(p)?;
     if args.axis > 1 {
         return Err(EngineError::Other("insert axis must be U or V".into()));
@@ -617,6 +636,7 @@ fn insert_edge(s: &mut Session, p: &Value) -> Result<Value> {
     refine_form(s, |f| f.refine(&[args.face], if args.axis == 0 { [2, 1] } else { [1, 2] }))
 }
 fn insert_points(s: &mut Session, p: &Value) -> Result<Value> {
+    keeps_net(s)?;
     let args: params::InsertPoints = parse(p)?;
     let points: Vec<_> = args.points.into_iter().map(|p| (p.edge, p.fraction)).collect();
     let tolerance = active_tolerance(s, args.tolerance)?;
@@ -626,6 +646,7 @@ fn insert_points(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(current.inspect())
 }
 fn insert_loop(s: &mut Session, p: &Value) -> Result<Value> {
+    keeps_net(s)?;
     let args: params::InsertLoop = parse(p)?;
     if s.forms_prototype.as_ref().is_some_and(|f| f.hierarchy.is_some()) {
         let requested = match &args {
@@ -652,6 +673,7 @@ fn insert_loop(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(reply)
 }
 fn extrude_drag(s: &mut Session, p: &Value) -> Result<Value> {
+    keeps_net(s)?;
     let args: params::ExtrudeDrag = parse(p)?;
     if args.surface {
         let state = if form(s)?.matching.is_some() { Some(match_state(s)?) } else { None };
@@ -788,7 +810,7 @@ fn finish_options(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let active = form(s)?;
     active.update_finish_options(update);
-    Ok(json!(active.finish_options))
+    Ok(json!(active.finish_options_reply()))
 }
 // Named support identity is authoritative. Its original point can legitimately
 // be stale after a source edit or a component move; recapturing that hint on every
@@ -839,6 +861,9 @@ fn reattached_face_names(s: &Session, feature: &crate::doc::Feature, kind: &crat
     Ok(crate::doc::face_point_names(&s.doc, &state, kind, feature.component)?)
 }
 fn commit(s: &mut Session, p: &Value) -> Result<Value> {
+    if s.forms_prototype.as_ref().is_some_and(|f| f.edit_face.is_some()) {
+        return super::edit_face::finish_in_form(s, p.get("name"));
+    }
     let f = s.forms_prototype.as_ref().ok_or_else(|| EngineError::Other("no Form is being edited".into()))?;
     let component = f.authoring_component;
     let path = f.authoring_path.clone();
@@ -909,6 +934,8 @@ fn commit_in_author(s: &mut Session, p: &Value, ownership: &super::extrude_compo
         definition.profile = Some(Box::new(profile));
         definition.cage = cage;
     }
+    // A solid Form's cage is closed by Finish; the edits before it may leave openings.
+    crate::doc::forms::check_result(&definition)?;
     if let Some(feature) = form.editing_feature.and_then(|id| s.doc.feature(id)) {
         let frame = if feature.component == s.active_component { s.active_component_frame() } else { s.doc.component_transform(feature.component) };
         let inverse = crate::doc::mat_inverse(&frame).ok_or_else(|| EngineError::Other("the Form component frame is not invertible".into()))?;
@@ -1049,6 +1076,7 @@ fn commit_in_author(s: &mut Session, p: &Value, ownership: &super::extrude_compo
     Ok(result)
 }
 fn topology(s: &mut Session, p: &Value) -> Result<Value> {
+    keeps_net(s)?;
     let mut args: params::Topology = parse(p)?;
     let new_cap = matches!(&args.fill_mode, params::FillMode::NewCap);
     if new_cap && args.tool != "fill_hole" {
@@ -1254,6 +1282,7 @@ fn topology(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(form.inspect())
 }
 fn symmetry(s: &mut Session, p: &Value) -> Result<Value> {
+    keeps_net(s)?;
     let args: params::Symmetry = parse(p)?;
     let form = form(s)?;
     if args.axis.is_some() && form.hierarchy.as_ref().is_some_and(|h| h.has_boundary_collapse()) {
@@ -1269,6 +1298,7 @@ fn freeze(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(form.inspect())
 }
 fn make_symmetric(s: &mut Session, p: &Value) -> Result<Value> {
+    keeps_net(s)?;
     use crate::geom::PlaneGeom;
     use solidcraft_feature_forms::make_symmetric::MirrorKeep;
     const CMD: &str = "form.prototype.make_symmetric";
@@ -1320,6 +1350,7 @@ fn symmetry_report(report: solidcraft_feature_forms::make_symmetric::Report) -> 
     })
 }
 fn make_circular(s: &mut Session, p: &Value) -> Result<Value> {
+    keeps_net(s)?;
     use solidcraft_feature_forms::make_symmetric::CircularKeep;
     let args: params::MakeCircular = parse(p)?;
     let (origin, direction) = match (args.axis, &args.line) {
@@ -1492,6 +1523,7 @@ fn standalone(s: &Session) -> Result<()> {
     Ok(())
 }
 fn unweld(s: &mut Session, p: &Value) -> Result<Value> {
+    keeps_net(s)?;
     standalone(s)?;
     let args: params::Unweld = parse(p)?;
     let current = s.forms_prototype.as_ref().ok_or_else(|| EngineError::Other("no Form is being edited".into()))?;
@@ -1504,6 +1536,7 @@ fn unweld(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(f.inspect())
 }
 fn weld(s: &mut Session, p: &Value) -> Result<Value> {
+    keeps_net(s)?;
     standalone(s)?;
     let args: params::Weld = parse(p)?;
     let current = s.forms_prototype.as_ref().ok_or_else(|| EngineError::Other("no Form is being edited".into()))?;
@@ -1542,6 +1575,7 @@ fn weld(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(f.inspect())
 }
 fn detach_surface(s: &mut Session, p: &Value) -> Result<Value> {
+    keeps_net(s)?;
     let _: params::Empty = parse(p)?;
     let f = form(s)?;
     f.detach_surface()?;
@@ -1623,6 +1657,151 @@ mod tests {
         let undescribed: Vec<&String> = reply.as_object().into_iter().flat_map(|o| o.keys()).filter(|k| !described.contains(k)).collect();
         assert!(undescribed.is_empty(), "{undescribed:?} of {reply} are not in the schema's {described:?}");
         assert!(crate::schema::tests::conforms(schema, schema, &reply), "{reply}");
+    }
+
+    /// Create Form's two doors: `result` solid (the Model tab) and surface (the Surface tab) make
+    /// one kind of body each from the same box cage, saved with the Form and opened again with it.
+    #[test]
+    fn a_form_finishes_as_the_solid_or_surface_its_entry_chose() {
+        use crate::doc::forms::FormResult;
+        let finish = |result: &str| {
+            let mut s = Session::default();
+            let reply = s
+                .execute("form.prototype.create", &json!({"primitive":"box","dimensions":[10,10,10],"segments":[1,1,1],"levels":0,"result":result}))
+                .unwrap();
+            assert_eq!(reply["result"], result);
+            let id = s.execute("form.prototype.commit", &json!({"tolerance":0.05})).unwrap()["feature"].as_u64().unwrap();
+            let state = s.model.state();
+            let body = state.bodies.iter().find(|b| b.feature == id).unwrap().body.clone();
+            let crate::doc::FeatureKind::Form { definition, .. } = &s.doc.feature(id).unwrap().kind else { panic!() };
+            let saved = definition.result;
+            (s, id, body, saved)
+        };
+        let (_, _, solid, saved) = finish("solid");
+        assert_eq!(saved, Some(FormResult::Solid));
+        assert!(!solid.is_surface() && solid.validity().is_empty());
+        let (mut s, id, surface, saved) = finish("surface");
+        assert_eq!(saved, Some(FormResult::Surface));
+        // The same six faces, closed, with nothing inside.
+        assert!(surface.is_surface(), "a surface Form of a closed cage is a surface body");
+        assert_eq!(surface.face_count(), solid.face_count());
+        let (a, b) = (crate::doc::kernel::measure(&solid).unwrap().area, crate::doc::kernel::measure(&surface).unwrap().area);
+        assert!((a - b).abs() <= 1e-6 * a, "{a} {b}");
+        // Edit Form opens on what the Form makes, and the card's switch changes it.
+        s.execute("form.edit", &json!({"feature":id})).unwrap();
+        assert_eq!(s.forms_prototype.as_ref().unwrap().result, Some(FormResult::Surface));
+        let reply = s.execute("form.prototype.finish_options", &json!({"result":"solid"})).unwrap();
+        assert_eq!(reply["result"], "solid");
+        s.execute("form.prototype.commit", &json!({"tolerance":0.05})).unwrap();
+        let state = s.model.state();
+        let body = &state.bodies.iter().find(|b| b.feature == id).unwrap().body;
+        assert!(!body.is_surface());
+    }
+
+    /// A solid Form may be opened and closed again a step at a time: only Finish needs the cage
+    /// closed. A refined solid box with a face deleted in each of two sides fills the first
+    /// opening while the second is still open, then the second, and finishes as the solid the
+    /// unbroken box makes (the same volume).
+    #[test]
+    fn a_solid_form_fills_its_openings_one_at_a_time() {
+        let create = json!({"primitive":"box","dimensions":[12,10,8],"segments":[1,1,1],"levels":0,"result":"solid"});
+        let mut whole = Session::default();
+        whole.execute("form.prototype.create", &create).unwrap();
+        whole.execute("form.prototype.refine", &json!({"faces":[0,1],"counts":[4,4]})).unwrap();
+        let id = whole.execute("form.prototype.commit", &json!({"tolerance":0.05})).unwrap()["feature"].as_u64().unwrap();
+        let state = whole.model.state();
+        let unbroken = crate::kernel::measure(&state.bodies.iter().find(|b| b.feature == id).unwrap().body).unwrap().volume;
+        assert!(unbroken > 0.0);
+
+        let mut s = Session::default();
+        s.execute("form.prototype.create", &create).unwrap();
+        s.execute("form.prototype.refine", &json!({"faces":[0,1],"counts":[4,4]})).unwrap();
+        let intact = s.forms_prototype.as_ref().unwrap().definition();
+        let h = intact.hierarchy.as_ref().unwrap();
+        // One leaf inside each refined side, away from the side's edges, so each leaves its own opening.
+        let inner = |root: usize| {
+            let leaves: Vec<_> = h.leaves.iter().enumerate().filter(|(_, l)| l.active && l.root == root).collect();
+            let (lo, hi) = leaves.iter().fold((usize::MAX, 0), |(lo, hi), (_, l)| (lo.min(l.domain[2]), hi.max(l.domain[2])));
+            let (lo_y, hi_y) = leaves.iter().fold((usize::MAX, 0), |(lo, hi), (_, l)| (lo.min(l.domain[3]), hi.max(l.domain[3])));
+            leaves.iter().find(|(_, l)| l.domain[2] > lo && l.domain[2] < hi && l.domain[3] > lo_y && l.domain[3] < hi_y).unwrap().0
+        };
+        let removed = [inner(0), inner(1)];
+        s.execute("form.prototype.topology", &json!({"tool":"delete_faces","faces":removed})).unwrap();
+        let fill_one = |s: &mut Session| {
+            let hole = s.forms_prototype.as_ref().unwrap().definition();
+            let h = hole.hierarchy.as_ref().unwrap();
+            let rims = crate::doc::forms::match_openings(&hole.cage, Some(h)).unwrap();
+            let rim = &rims[0];
+            let rim_edges: std::collections::BTreeSet<_> =
+                rim.iter().copied().zip(rim.iter().copied().cycle().skip(1)).take(rim.len()).map(|(a, b)| (a.min(b), a.max(b))).collect();
+            let edge = h
+                .layout()
+                .unwrap()
+                .paths
+                .into_iter()
+                .find(|(_, path)| path.windows(2).all(|pair| rim_edges.contains(&(pair[0].min(pair[1]), pair[0].max(pair[1])))))
+                .unwrap()
+                .0;
+            s.execute("form.prototype.topology", &json!({"tool":"fill_hole","edges":[edge]})).map(|_| rims.len())
+        };
+        assert_eq!(fill_one(&mut s).unwrap(), 2, "the first of two openings fills while the other is open");
+        let one_open = s.forms_prototype.as_ref().unwrap().definition();
+        assert_eq!(crate::doc::forms::match_openings(&one_open.cage, Some(one_open.hierarchy.as_ref().unwrap())).unwrap().len(), 1);
+        // Finish waits for the last one.
+        let error = s.execute("form.prototype.commit", &json!({"tolerance":0.05})).unwrap_err().to_string();
+        assert!(error.contains("closed cage"), "{error}");
+        assert_eq!(fill_one(&mut s).unwrap(), 1);
+        assert_eq!(s.forms_prototype.as_ref().unwrap().definition(), intact, "both fills give back the unbroken box");
+        let id = s.execute("form.prototype.commit", &json!({"tolerance":0.05})).unwrap()["feature"].as_u64().unwrap();
+        let state = s.model.state();
+        let body = &state.bodies.iter().find(|b| b.feature == id).unwrap().body;
+        assert!(!body.is_surface() && body.validity().is_empty());
+        let volume = crate::kernel::measure(body).unwrap().volume;
+        assert!((volume - unbroken).abs() <= 1e-6 * unbroken, "{volume} {unbroken}");
+    }
+
+    /// A quad cap deleted from a solid Form leaves the opening it closed: the deletion is an edit,
+    /// so it goes through; Finish is what asks for the cage closed again.
+    #[test]
+    fn a_solid_form_s_quad_cap_can_be_deleted() {
+        let mut s = Session::default();
+        s.execute("form.prototype.create", &json!({"primitive":"face","dimensions":[8,8,1],"segments":[4,4,1],"levels":0,"result":"solid"})).unwrap();
+        let edge: [usize; 2] = s.forms_prototype.as_ref().unwrap().logical.faces[10][..2].try_into().unwrap();
+        s.execute("form.prototype.topology", &json!({"tool":"delete_faces","faces":[10]})).unwrap();
+        s.execute("form.prototype.refine", &json!({"faces":[0],"counts":[2,2]})).unwrap();
+        let before = s.forms_prototype.as_ref().unwrap().definition();
+        s.execute("form.prototype.topology", &json!({"tool":"fill_hole","edges":[edge],"fill_mode":"new_cap","tolerance":0.05})).unwrap();
+        let face = s.forms_prototype.as_ref().unwrap().definition().hierarchy.as_ref().unwrap().quad_cap_face().unwrap();
+        s.execute("form.prototype.topology", &json!({"tool":"delete_faces","faces":[face],"tolerance":0.05})).unwrap();
+        let after = s.forms_prototype.as_ref().unwrap().definition();
+        assert_eq!(after.hierarchy.as_ref().unwrap().quad_cap_face(), None);
+        assert_eq!(after.cage, before.cage);
+        let error = s.execute("form.prototype.commit", &json!({"tolerance":0.05})).unwrap_err().to_string();
+        assert!(error.contains("closed cage"), "{error}");
+    }
+
+    /// A solid Form needs a closed cage: Finish of an open one names the openings and the switch,
+    /// and leaves the Form open. A Form with no choice saved (every older design) makes a surface
+    /// of it, as it always did.
+    #[test]
+    fn a_solid_form_with_openings_is_refused_and_an_older_one_keeps_its_meaning() {
+        let mut s = Session::default();
+        s.execute("form.prototype.create", &json!({"primitive":"face","segments":[2,2,1],"levels":0,"result":"solid"})).unwrap();
+        let error = s.execute("form.prototype.commit", &json!({"tolerance":0.05})).unwrap_err().to_string();
+        assert!(error.contains("closed cage") && error.contains("Surface"), "{error}");
+        assert!(s.forms_prototype.is_some(), "the Form stays open to be fixed");
+        s.execute("form.prototype.finish_options", &json!({"result":"surface"})).unwrap();
+        let id = s.execute("form.prototype.commit", &json!({"tolerance":0.05})).unwrap()["feature"].as_u64().unwrap();
+        assert!(s.model.state().bodies.iter().find(|b| b.feature == id).unwrap().body.is_surface());
+
+        let mut old = Session::default();
+        let reply = old.execute("form.prototype.create", &json!({"primitive":"face","segments":[2,2,1],"levels":0})).unwrap();
+        assert!(reply["result"].is_null());
+        let id = old.execute("form.prototype.commit", &json!({"tolerance":0.05})).unwrap()["feature"].as_u64().unwrap();
+        let crate::doc::FeatureKind::Form { definition, .. } = &old.doc.feature(id).unwrap().kind else { panic!() };
+        assert_eq!(definition.result, None);
+        assert!(serde_json::to_value(definition.as_ref()).unwrap().get("result").is_none(), "nothing new is saved");
+        assert!(old.model.state().bodies.iter().find(|b| b.feature == id).unwrap().body.is_surface());
     }
 
     /// Pull's reply and its preview's carry `pull`: the points moved and left, and how the Form
@@ -3998,6 +4177,7 @@ mod tests {
             imported: None,
             symmetry: None,
             frozen: Default::default(),
+            result: None,
         }
     }
     #[test]
@@ -4198,6 +4378,7 @@ mod tests {
                 profile: None,
                 matching: None,
                 frozen: Default::default(),
+                result: None,
             };
             s.forms_prototype = Some(Box::new(crate::forms_prototype::Form::from_definition(definition, 2, None).unwrap()));
             s.execute("form.prototype.commit", &json!({"name": if lower {"Lower"} else {"Upper"}, "tolerance": 0.05})).unwrap()["feature"]
@@ -4762,6 +4943,7 @@ mod tests {
             profile: None,
             matching: None,
             frozen: Default::default(),
+            result: None,
         };
         let mut s = Session {
             forms_prototype: Some(Box::new(crate::forms_prototype::Form::from_definition(definition.clone(), 1, None).unwrap())),
@@ -5773,6 +5955,7 @@ mod tests {
             profile: None,
             symmetry: None,
             frozen: Default::default(),
+            result: None,
         };
         let mut s = Session {
             forms_prototype: Some(Box::new(crate::forms_prototype::Form::from_definition(before.clone(), 1, None).unwrap())),
@@ -6943,6 +7126,7 @@ mod tests {
             hierarchy: None,
             placement: Default::default(),
             frozen: Default::default(),
+            result: None,
         };
         s.forms_prototype = Some(Box::new(crate::forms_prototype::Form::from_definition(definition, 0, None).unwrap()));
         s.execute("form.prototype.match", &json!({"body":"RoundSupport","face":top,"edge":[ring[0],ring[1]],"order":order})).unwrap();

@@ -3774,6 +3774,10 @@ mod tests {
                 h.app.run("solid.hole", json!({"position": [10, 10, 10], "diameter": 6, "depth": "10 mm", "name": "Hole"})).unwrap()["feature"]
                     .as_u64()
                     .unwrap();
+            // Exact names of the cut can already be resolved when its evaluation is cached.
+            // An in-place Move keeps its naming history instead of detaching it for the cache,
+            // so the hover meets a genuinely unnamed body while the hole stays the face's maker.
+            h.app.run("solid.move", json!({"bodies": ["Plate"], "translate": [1, 0, 0]})).unwrap();
             (h, hole)
         };
         // The hole's face, found on a second plate, so nobody asks the first one for its names.
