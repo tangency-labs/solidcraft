@@ -79,7 +79,7 @@ pub(super) struct JointRead {
 impl JointRead {
     fn fits(&self, parts: &[(&str, &Body)], picks: &[WeldPick], s: &WeldSettings) -> bool {
         self.picks == picks
-            && self.around == s.all_around
+            && self.around == around(s, parts)
             && self.shaped == shaped(s)
             && self.model.len() == parts.len()
             && self.model.iter().zip(parts).all(|((old, body), &(name, now))| old == name && body.same_shape(now))
@@ -149,9 +149,15 @@ fn shaped(s: &WeldSettings) -> bool {
     matches!(s.ends.as_str(), "tapered" | "rounded")
 }
 
+/// Whether the joint is looked for on past the picks: all around, but not where the picks close the
+/// loop themselves, which are then the joint as they are (W127).
+fn around(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
+    s.all_around && !super::fillet_picks_closed(s, parts)
+}
+
 fn read_joint(s: &WeldSettings, parts: &[(&str, &Body)], picks: &[WeldPick]) -> Option<Arc<JointRead>> {
     let started = web_time::Instant::now();
-    let edges = contact_edges(&picked(s, "line", parts).ok()?, parts, s.all_around, shaped(s))?;
+    let edges = contact_edges(&picked(s, "line", parts).ok()?, parts, around(s, parts), shaped(s))?;
     let found = started.elapsed().as_secs_f64();
     // (a weld whose every joint is a ring is another builder's)
     if fillet_runs_closed(s, parts) {
@@ -170,7 +176,7 @@ fn read_joint(s: &WeldSettings, parts: &[(&str, &Body)], picks: &[WeldPick]) -> 
     Some(Arc::new(JointRead {
         model: snapshot(parts),
         picks: picks.to_vec(),
-        around: s.all_around,
+        around: around(s, parts),
         shaped: shaped(s),
         covers: parents.into_iter().map(Cover::new).collect(),
         roots,

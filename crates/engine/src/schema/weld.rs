@@ -297,7 +297,7 @@ mod tests {
         assert_eq!(solidcraft_doc::format::read(&v.to_string()).unwrap().weld_execution_class, None);
     }
     /// T355: a fillet's leg up to a plate's edge is measured once, as a number; nothing is saved,
-    /// and a pick off the joint's faces is refused in words.
+    /// and a pick that tells no one leg is refused in words.
     #[test]
     fn weld_size_up_to_measures_once_and_saves_nothing() {
         let mut s = Session::default();
@@ -329,9 +329,12 @@ mod tests {
         half_typed["size"] = json!({"z":""});
         let reply = s.execute("weld.size_up_to", &json!({"weld":half_typed,"size":"z","target":{"body":"Base","index":edge}})).unwrap();
         assert!(reply["value_mm"].as_f64().is_some_and(|v| (v - 8.0).abs() < 1e-9), "{reply}");
-        let refused = s.execute("weld.size_up_to", &json!({"weld":weld,"size":"z","target":{"point":[50,0,50]}}));
+        // a point off both faces: the leg on the nearer one, 46 off the web (W136); as near to both, none
+        let reply = s.execute("weld.size_up_to", &json!({"weld":weld,"size":"z","target":{"point":[50,0,50]}})).unwrap();
+        assert!(reply["value_mm"].as_f64().is_some_and(|v| (v - 46.0).abs() < 1e-9), "{reply}");
+        let refused = s.execute("weld.size_up_to", &json!({"weld":weld,"size":"z","target":{"point":[24,0,28]}}));
         assert!(matches!(&refused, Err(crate::EngineError::BadParams { .. })), "{refused:?}");
-        assert!(refused.is_err_and(|e| e.to_string().contains("not on one of the joint's faces")));
+        assert!(refused.is_err_and(|e| e.to_string().contains("tells no one leg")));
     }
     /// The published schema takes what the measure takes: a size half typed in the panel conforms.
     #[test]

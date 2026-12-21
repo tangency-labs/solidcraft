@@ -271,8 +271,13 @@ fn create_parsed(s: &mut Session, mut settings: WeldSettings, symbol: Option<Sym
     let mut placed = None;
     let mut early = None;
     let mut notes = Vec::new();
-    {
-        let state = s.world_state().map_err(|e| bad(CMD, e.to_string()))?;
+    let state = s.world_state().map_err(|e| bad(CMD, e.to_string()))?;
+    // an edited weld whose look alone changed keeps its beads and its picks as saved: nothing is
+    // built or measured (W120)
+    let stands = replace.filter(|&old| s.weld_stands(old, &settings, &state));
+    if let Some(saved) = stands.and_then(|old| s.doc.welds.iter().find(|w| w.id == old)) {
+        settings.picks = saved.settings.picks.clone();
+    } else {
         // Tangent Chain on a pick by command, as the Weld panel's picks bring it (FO44)
         solidcraft_doc::weld_path::chain_edge_picks(&mut settings, &state);
         // a seam clicked at the ends of a guide sketch's curves follows them (SE16)
@@ -310,6 +315,8 @@ fn create_parsed(s: &mut Session, mut settings: WeldSettings, symbol: Option<Sym
             s.keep_weld_beads(id, &world, beads, notices);
         } else if let Some(beads) = early {
             s.keep_early_weld(id, beads);
+        } else if stands.is_some() {
+            s.restyle_weld(id);
         }
         return serde_json::to_value(WeldCreated { id, number: format!("W{number}"), notes, param_warnings: Vec::new() })
             .map_err(|e| bad(CMD, e.to_string()));
