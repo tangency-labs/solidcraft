@@ -107,6 +107,9 @@ pub fn relimit_between_sections(
 /// The refusal of a face that is no loft wall.
 const NOT_A_WALL: &str = "a loft wall that is not one untrimmed spline face";
 
+/// The refusal of a section that is no line of a wall.
+const NOT_ALONG: &str = "a section that does not lie on a loft wall along one line of its surface";
+
 /// The parameter line a section lies along on a wall.
 #[derive(Clone, Copy)]
 struct Line {
@@ -143,8 +146,8 @@ fn wall_lines(sheet: &Brep, sample: &dyn Fn(usize) -> SectionPoints) -> Result<V
             if slot.is_some() {
                 continue;
             }
-            let [a, b] = [&sections[0], &sections[1]]
-                .map(|pts| section_line(eval, *domain, *hull, pts, accept));
+            let a = section_line(eval, *domain, *hull, &sections[0], accept)?;
+            let b = section_line(eval, *domain, *hull, &sections[1], accept)?;
             if let (Some((a, on_a)), Some((b, _))) = (a, b) {
                 if a.held == b.held && lies_along(eval, &on_a, a.held, b.at) {
                     return Err(Error::Unsupported(
@@ -163,9 +166,7 @@ fn wall_lines(sheet: &Brep, sample: &dyn Fn(usize) -> SectionPoints) -> Result<V
                 .iter()
                 .any(|s| s.len().saturating_mul(2) > MAX_SECTION_POINTS)
         {
-            return Err(Error::Unsupported(
-                "a section that does not lie on a loft wall along one line of its surface",
-            ));
+            return Err(Error::Unsupported(NOT_ALONG));
         }
         steps = finer;
     }
@@ -198,10 +199,13 @@ fn on_side(mut sheet: Brep, forward: bool) -> Brep {
 }
 
 /// The line of the surface `eval` over `domain` the points `pts` of one section lie along, with
-/// the points on the face: `None` when fewer than [`MIN_POINTS_ON_WALL`] of them lie on the face
-/// (within `accept`; only those in the net's box `hull` are looked for), or those that do stray
-/// from one value of both parameters by more than [`SAME_LINE`] of its range. A line that is an
-/// end of the domain within the kernel's zone tolerance is that end.
+/// the points on the face: `None` when fewer than [`MIN_POINTS_ON_WALL`] places of them lie on
+/// the face (within `accept`; only those in the net's box `hull` are looked for). A line that is
+/// an end of the domain within the kernel's zone tolerance is that end.
+///
+/// # Errors
+/// [`Error::Unsupported`] for points on the face that stray from one value of both parameters by
+/// more than [`SAME_LINE`] of its range.
 // Bookkeeping of the kernel's projected parameters against the face's box (a spread, a midpoint,
 // a share of the range): no geometric quantity of the body is computed here.
 #[allow(clippy::float_arithmetic)]
@@ -211,7 +215,7 @@ fn section_line(
     hull: Option<[[f64; 3]; 2]>,
     pts: &[[f64; 3]],
     accept: f64,
-) -> Option<(Line, Vec<OnWall>)> {
+) -> Result<Option<(Line, Vec<OnWall>)>> {
     let inside = |uv: [f64; 2]| {
         uv.iter().zip(domain).all(|(&x, [lo, hi])| {
             let pad = SAME_LINE * (hi - lo);
@@ -232,7 +236,7 @@ fn section_line(
         .filter(|(uv, _)| inside(*uv))
         .collect();
     if on.len() < MIN_POINTS_ON_WALL {
-        return None;
+        return Ok(None);
     }
     let spread = |pick: fn(&[f64; 2]) -> f64| {
         on.iter()
@@ -243,24 +247,20 @@ fn section_line(
     };
     let (u, v) = (spread(|uv| uv[0]), spread(|uv| uv[1]));
     let [u_range, v_range] = domain;
-    let line = [(0, u, v, u_range, v_range), (1, v, u, v_range, u_range)]
+    let moves = |(min, max): (f64, f64), [lo, hi]: [f64; 2]| max - min > SAME_LINE * (hi - lo);
+    let (held, (min, max), [lo, hi]) = match (moves(u, u_range), moves(v, v_range)) {
+        (false, true) => (0, u, u_range),
+        (true, false) => (1, v, v_range),
+        // one point, met more than once
+        (false, false) => return Ok(None),
+        // more points of it stray no less
+        (true, true) => return Err(Error::Unsupported(NOT_ALONG)),
+    };
+    let end = [lo, hi]
         .into_iter()
-        .find_map(|(held, (min, max), (omin, omax), [lo, hi], [olo, ohi])| {
-            // The other parameter must move along the section, or the points are one point.
-            (max - min <= SAME_LINE * (hi - lo) && omax - omin > SAME_LINE * (ohi - olo)).then(
-                || {
-                    let at = (0.5 * (min + max)).clamp(lo, hi);
-                    let end = [lo, hi]
-                        .into_iter()
-                        .find(|&end| lies_along(eval, &on, held, end));
-                    Line {
-                        held,
-                        at: end.unwrap_or(at),
-                    }
-                },
-            )
-        })?;
-    Some((line, on))
+        .find(|&end| lies_along(eval, &on, held, end));
+    let at = end.unwrap_or_else(|| (0.5 * (min + max)).clamp(lo, hi));
+    Ok(Some((Line { held, at }, on)))
 }
 
 #[cfg(test)]
