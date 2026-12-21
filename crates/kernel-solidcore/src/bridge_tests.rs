@@ -675,3 +675,118 @@ fn a_blend_between_concentric_planar_rings_builds_the_annulus() {
         }
     }
 }
+
+#[test]
+fn closed_chain_line_keeps_last_edge_parameter_at_seam() {
+    // 1. ChainLine::of stores the last edge's own end parameter on the closing sample.
+    let cyl = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0).unwrap();
+    let top = face_at(&cyl, Vec3::new(0.0, 0.0, 20.0));
+    let loop_chain = loop_of(&cyl, top);
+    let built = ChainLine::of(&cyl, &loop_chain).unwrap();
+    assert!(built.closed);
+    let prev = built.samples[built.samples.len() - 2];
+    let closing = built.samples[built.samples.len() - 1];
+    assert_eq!(closing.edge, prev.edge);
+    assert_eq!(closing.t, prev.t);
+
+    // 2. Two half-circle edges with distinct intervals [0, pi] and [pi, 2*pi] and a small
+    // closing gap (> 1e-12): evaluating at the seam must never interpolate t backwards from
+    // 2*pi toward 0 on the last edge.
+    let circle = solidcore_record::brep::Curve::Circle {
+        frame: solidcore_record::brep::Frame { origin: [0.0, 0.0, 0.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] },
+        radius: 1.0,
+    };
+    let pi = std::f64::consts::PI;
+    let tau = std::f64::consts::TAU;
+    let c0 = ExactCurve::read(&circle).unwrap();
+    let c1 = ExactCurve::read(&circle).unwrap();
+    let gap = 1e-5;
+    let p_start = Vec3::new(1.0, 0.0, 0.0);
+    let p_mid = Vec3::new(-1.0, 0.0, 0.0);
+    let p_end = Vec3::new(1.0, -gap, 0.0);
+    let line = ChainLine {
+        curves: vec![(c0, [0.0, pi]), (c1, [pi, tau])],
+        samples: vec![
+            Sample { p: p_start, s: 0.0, edge: 0, t: 0.0 },
+            Sample { p: p_mid, s: pi, edge: 0, t: pi },
+            Sample { p: p_mid, s: pi, edge: 1, t: pi },
+            Sample { p: p_end, s: tau - gap, edge: 1, t: tau - gap },
+            Sample { p: p_start, s: tau, edge: 1, t: tau - gap },
+        ],
+        closed: true,
+    };
+    let st = line.at(tau - 0.5 * gap).unwrap();
+    assert_eq!(st.edge, 1);
+    assert!(st.p.dist(p_start) < 1e-4, "seam teleported to {:?}", st.p);
+    let (_, dist) = line.nearest_with_distance(Vec3::new(1.0, -0.5 * gap, 0.0));
+    assert!(dist.unwrap() < 1e-4, "unexpected seam distance: {dist:?}");
+
+    // 3. Single closed circular edge with interval [0, 2*pi - gap] and a closing sample at
+    // p_start: nearest-point refinement on the closing window must measure against both the
+    // end parameter and the start seam endpoint.
+    let single_curve = ExactCurve::read(&circle).unwrap();
+    let single_end = single_curve.point(tau - gap).unwrap();
+    let single = ChainLine {
+        curves: vec![(single_curve, [0.0, tau - gap])],
+        samples: vec![
+            Sample { p: p_start, s: 0.0, edge: 0, t: 0.0 },
+            Sample { p: p_mid, s: pi, edge: 0, t: pi },
+            Sample { p: single_end, s: tau - gap, edge: 0, t: tau - gap },
+            Sample { p: p_start, s: tau, edge: 0, t: tau - gap },
+        ],
+        closed: true,
+    };
+    let seam_gap = p_start.dist(single_end);
+    let q_start = p_start + (single_end - p_start) * 0.25;
+    let (_, d_start) = single.nearest_with_distance(q_start);
+    assert!(d_start.is_some_and(|d| (d - 0.25 * seam_gap).abs() < 1e-9), "expected ~0.25 * {seam_gap}, got {d_start:?}");
+    let q_end = p_start + (single_end - p_start) * 0.75;
+    let (_, d_end) = single.nearest_with_distance(q_end);
+    assert!(d_end.is_some_and(|d| (d - 0.25 * seam_gap).abs() < 1e-9), "expected ~0.25 * {seam_gap}, got {d_end:?}");
+}
+
+/// A planar sheet `[x0, x1] x [0, 20]` lying in `z = height`.
+fn flat_sheet(x0: f64, x1: f64, height: f64) -> Body {
+    let points = [Vec3::new(x0, 0.0, height), Vec3::new(x1, 0.0, height), Vec3::new(x0, 20.0, height), Vec3::new(x1, 20.0, height)];
+    let knots = [vec![0.0, 0.0, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]];
+    crate::surfaces::tensor_sheet(&NurbsSurface::new([1, 1], knots, &points, &[1.0; 4]).unwrap()).unwrap()
+}
+
+/// The unaligned blend from the `x = 20` edge of `[0, 20]²` at `z = 0` to the `x = 5` edge of
+/// `[-15, 5] x [0, 20]` at `z = 10`, with the outward frames refusing as `refusal` says (none: they
+/// build), and the least and greatest `x` it reaches.
+fn over_the_sheet_blend(refusal: Option<KernelError>) -> Result<(f64, f64)> {
+    REFUSE_OUTWARD.with(|r| *r.borrow_mut() = refusal);
+    let made = blend_between(
+        &flat_sheet(0.0, 20.0, 0.0),
+        &[Vec3::new(20.0, 10.0, 0.0)],
+        &flat_sheet(-15.0, 5.0, 10.0),
+        &[Vec3::new(5.0, 10.0, 10.0)],
+        [Continuity::G1; 2],
+        [0.0, 0.0],
+        None,
+        None,
+        9,
+        false,
+    );
+    REFUSE_OUTWARD.with(|r| *r.borrow_mut() = None);
+    let (made, _) = made?;
+    let xs: Vec<f64> = sample_grid(&made, 9, 11)?.into_iter().flatten().map(|p| p.x).collect();
+    Ok((xs.iter().copied().fold(f64::INFINITY, f64::min), xs.iter().copied().fold(f64::NEG_INFINITY, f64::max)))
+}
+
+/// #35842 review: whatever the outward frames refuse, an unaligned blend falls back to the frames
+/// main built it from, so nothing main built becomes a refusal. Here the second sheet's edge lies
+/// over the first: main's direction from the first chain's middle (20, 10, 0) to the second's
+/// (5, 10, 10) projects to -x on the first sheet, so main's blend leaves it back over itself and
+/// stays within x 5 to 20 (0.69.0 built it there: x 5 to 20, 362.6088 mm²). The outward frames
+/// leave the first sheet along +x, past x = 20. A stop is not a refusal: it stops the blend.
+#[test]
+fn an_unaligned_blend_the_outward_frames_refuse_builds_on_mains_frames() {
+    let (low, high) = over_the_sheet_blend(None).unwrap();
+    assert!(high > 20.0 + 0.1 && low > 5.0 - 1e-9, "outward from both sheets: x {low} to {high}");
+    let (low, high) = over_the_sheet_blend(Some(KernelError::Failed("refused".into()))).unwrap();
+    assert!(low > 5.0 - 1e-9 && high < 20.0 + 1e-9, "main's frames, back over the first sheet: x {low} to {high}");
+    let stopped = over_the_sheet_blend(Some(KernelError::Stopped("blend: cancelled".into())));
+    assert!(matches!(stopped, Err(KernelError::Stopped(_))), "{stopped:?}");
+}

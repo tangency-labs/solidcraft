@@ -4116,6 +4116,7 @@ fn redefine_after(s: &mut Session, id: u64, plane: u64, p: &Value, cmd: &str) ->
     let mut out = redefine_in_place(&mut moved, id, p, cmd)?;
     s.doc = moved.doc;
     s.pending_moves = moved.pending_moves;
+    s.exploded = moved.exploded;
     let note = format!("{sketch} moved after {plane_name} in the timeline, because {later}");
     out.note = Some(match out.note.take() {
         Some(frame) => format!("{note}; {frame}"),
@@ -4220,6 +4221,8 @@ fn redefine_in_place(s: &mut Session, id: u64, p: &Value, cmd: &str) -> Result<R
     trial.refresh();
     s.doc = trial.doc;
     s.pending_moves = trial.pending_moves;
+    // The trial's joint solve moves a shown view's placements with the parts (`joints.rs`).
+    s.exploded = trial.exploded;
     s.pending_move_records = trial.pending_move_records;
 
     let attachment = s.doc.feature(id).and_then(|feature| match &feature.kind {
@@ -4319,6 +4322,51 @@ mod tests {
             run(&mut s, "edit.redo", json!({}));
             assert!(!s.construction_visible("Mid") && !s.construction_visible("Deck"), "{kind}");
         }
+    }
+
+    /// A deleted construction's hide goes with it: the next one takes its default name and
+    /// starts shown. Undo brings the deleted one back hidden.
+    #[test]
+    fn a_new_construction_does_not_take_a_deleted_constructions_hide() {
+        for (kind, params) in
+            [("construct.plane.offset", json!({"base": "XY", "offset": 2})), ("construct.axis.two_planes", json!({"a": "XZ", "b": "YZ"}))]
+        {
+            for delete in ["timeline.delete", "component.delete"] {
+                let mut s = Session::default();
+                let component = run(&mut s, "component.create", json!({"name": "K"}))["component"].clone();
+                let old = run(&mut s, kind, params.clone())["feature"].as_u64().unwrap();
+                let name = s.doc.feature(old).unwrap().name.clone();
+                run(&mut s, "browser.visibility", json!({"items": [name], "visible": false}));
+                match delete {
+                    "component.delete" => run(&mut s, delete, json!({"component": component})),
+                    _ => run(&mut s, delete, json!({"feature": old})),
+                };
+                run(&mut s, "component.activate", json!({"component": 0}));
+                let new = run(&mut s, kind, params.clone())["feature"].as_u64().unwrap();
+                assert_eq!(s.doc.feature(new).unwrap().name, name, "{kind} {delete}: the new one takes the freed name");
+                assert!(s.construction_visible(&name), "{kind} {delete}: {:?}", s.visibility.hidden_origin);
+                while s.doc.feature(old).is_none() {
+                    run(&mut s, "edit.undo", json!({}));
+                }
+                assert!(!s.construction_visible(&name), "{kind} {delete}: undo gives the deleted one back hidden");
+            }
+        }
+    }
+
+    /// A component's origin item is hidden under its own key (`o:<placement>/origin/X`), which
+    /// no delete frees: deleting a construction that was given that name leaves the hide in place.
+    #[test]
+    fn deleting_a_construction_named_like_an_origin_key_keeps_that_keys_hide() {
+        let mut s = Session::default();
+        let placed = run(&mut s, "component.create", json!({"name": "P"}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let key = format!("o:{placed}/origin/X");
+        let axis = run(&mut s, "construct.axis.two_planes", json!({"a": "XZ", "b": "YZ"}))["feature"].as_u64().unwrap();
+        run(&mut s, "timeline.rename", json!({"feature": axis, "name": key}));
+        s.visibility.hidden_origin.push(key.clone());
+        run(&mut s, "timeline.delete", json!({"feature": axis}));
+        assert!(s.doc.feature(axis).is_none());
+        assert_eq!(s.visibility.hidden_origin, [key], "the placement's own X axis stays hidden");
     }
 
     fn names(s: &Session) -> Vec<String> {
@@ -8948,6 +8996,7 @@ mod tests {
             assert_eq!(p["bodies"], json!(1), "{checked}");
             let looked = ["proved", "checked", "unchecked"].iter().map(|k| p[k].as_u64().unwrap()).sum::<u64>();
             assert_eq!(looked as usize, marked(&off), "each unchecked face is proved or reported: {checked}");
+            assert_eq!(checked["crossings"], json!([]), "no two faces of the round body cross: {checked}");
             let mut on = Session::default();
             run(&mut on, "document.certify_geometry", json!({"on": true}));
             build(&mut on);
@@ -8956,6 +9005,36 @@ mod tests {
             let (a, b) = (volume(&mut off), volume(&mut on));
             assert!((a - b).abs() < 1e-6 * a, "the same round either way: {a} vs {b}");
         });
+    }
+
+    /// A check on request finds a body two of whose faces cross, which the check after each
+    /// feature does not look for: the loft of a 20-edge comb outline to a circle (kernel case
+    /// sweeps/2570, #34009) folds its side faces through each other on the +x side, from about
+    /// z 22.6 to 28.2, where a mesh of the body shows its triangles crossing and the mirror
+    /// side shows none. The loft builds, and the check on request names the body and a point of the
+    /// fold.
+    #[test]
+    fn a_check_on_request_finds_the_comb_loft_whose_faces_cross() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0.0, 0.0, 0.0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Comb"}));
+        run(
+            &mut s,
+            "sketch.line",
+            json!({"points": [[-18, 0], [18, 0], [18, 16], [14, 16], [14, 6], [10, 6], [10, 16], [6, 16], [6, 6], [2, 6], [2, 16], [-2, 16], [-2, 6], [-6, 6], [-6, 16], [-10, 16], [-10, 6], [-14, 6], [-14, 16], [-18, 16]], "infer": false, "closed": true}),
+        );
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0.0, 0.0, 40.0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Round"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 8], "radius": 10}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Comb"}, {"sketch": "Round"}], "operation": "new"}));
+        let checked = run(&mut s, "diagnostics.validation", json!({"prove": true}));
+        let crossings = checked["crossings"].as_array().unwrap();
+        assert_eq!(crossings.len(), 1, "{checked}");
+        let at: Vec<f64> = crossings[0]["at"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+        // in the fold: x 10 to 12, y 4.5 to 6, z 22 to 29 (a mesh of the body has its triangles
+        // crossing from about (11.25, 5.06, 22.87) up to (10.61, 5.20, 27.91), and none at the
+        // mirror points; which edge is met first depends on the body's edge order)
+        assert!((10.0..12.0).contains(&at[0]) && (4.5..6.0).contains(&at[1]) && (22.0..29.0).contains(&at[2]), "{checked}");
     }
 
     /// The round of a straight spline-sided extrusion's open top edge is built in closed form on
