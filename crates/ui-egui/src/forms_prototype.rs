@@ -471,8 +471,8 @@ pub(crate) fn command_completed(app: &mut SolveApp, id: &str) {
             | "form.surface"
             | "form.pipe"
             | "form.extrude"
-            | "form.loft"
             | "form.revolve"
+            | "form.loft"
             | "form.blend.import"
     ) {
         app.forms_prototype.elements.clear();
