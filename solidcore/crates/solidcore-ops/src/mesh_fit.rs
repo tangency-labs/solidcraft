@@ -123,8 +123,11 @@ pub fn repair_mesh(
 }
 
 /// What the repair's [`RepairError::Limit`] means for a mesh of `triangles` (#36058): more
-/// triangles than [`repair::MOST_TRIANGLES`], with the size conversion takes after it, or holes
-/// that need more filling work than the repair allows. The repair's own words say neither.
+/// triangles than [`repair::MOST_TRIANGLES`], with the size conversion takes after it; under that
+/// size, more work than the repair allows in one of the stages that share its work limit
+/// (splitting edges where corners meet them part way, pairing the triangles of edges that more
+/// than two share, filling holes). The repair does not say which stage stopped, so the words
+/// name all three. The repair's own words say none of this.
 fn limit_refusal(triangles: usize) -> String {
     if triangles > repair::MOST_TRIANGLES {
         format!(
@@ -132,7 +135,9 @@ fn limit_refusal(triangles: usize) -> String {
             repair::MOST_TRIANGLES
         )
     } else {
-        "the mesh has holes too large for the repair to fill within its work limit; close the largest holes (for example in the program that made the mesh) before converting".to_string()
+        format!(
+            "the mesh, of {triangles} triangles, needs more repair work than the repair's limit allows: to split edges where corners meet them part way, to sort out edges that more than two triangles share, or to fill holes; fix those in the program that made the mesh before converting"
+        )
     }
 }
 
@@ -304,7 +309,7 @@ mod tests {
 
     /// #36058: a mesh past the repair's size is refused with its count, the repair's limit and
     /// the size to reduce it to (conversion's, the smaller), not "the mesh is too large to
-    /// repair"; a limit reached under that size is the holes' filling work, and says so.
+    /// repair".
     #[test]
     fn a_mesh_too_large_to_repair_is_refused_with_its_size_the_limit_and_the_route() {
         let most = repair::MOST_TRIANGLES;
@@ -324,12 +329,37 @@ mod tests {
         ] {
             assert!(refused.contains(&words), "{refused}");
         }
-        // The limit at or under that size is the filling work: the holes, not the size.
-        let holes = limit_refusal(most);
-        assert!(
-            holes.contains("holes too large for the repair to fill"),
-            "{holes}"
-        );
-        assert!(!holes.contains("triangles"), "{holes}");
+    }
+
+    /// #36058 review: under the size limit, the repair's work limit is not only the holes': it is
+    /// shared by splitting edges, pairing the triangles of crowded edges and filling holes, so the
+    /// refusal names the work and the three stages, never only the holes. 25,000 closed
+    /// tetrahedra share one edge, each with one triangle running along it each way and no other
+    /// defect, so pairing that edge weighs 25,000 x 25,000 pairs, past the limit, before any hole
+    /// is looked at (there is none).
+    #[test]
+    fn a_work_limit_reached_before_any_hole_is_filled_names_the_work_not_the_holes() {
+        let mut points = vec![Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0)];
+        let mut triangles: Vec<[u32; 3]> = Vec::new();
+        for i in 0..25_000_u32 {
+            let z = 0.5 + f64::from(i) * 0.1;
+            let (a, b) = (2 + 2 * i, 3 + 2 * i);
+            points.push(Vec3::new(5.0, 1.0, z));
+            points.push(Vec3::new(5.0, -1.0, z));
+            // a tetrahedron on the shared edge 0-1, every other edge shared by two of its faces
+            triangles.extend([[0, 1, a], [1, 0, b], [0, a, b], [1, b, a]]);
+        }
+        let refused = match repair_mesh(&points, &triangles, &|| false) {
+            Err(Error::Mesh(why)) => why.to_string(),
+            other => panic!("expected a mesh refusal, got {other:?}"),
+        };
+        for words in [
+            "100000 triangles",
+            "needs more repair work than the repair's limit allows",
+            "to sort out edges that more than two triangles share",
+        ] {
+            assert!(refused.contains(words), "{refused}");
+        }
+        assert!(!refused.contains("holes too large"), "{refused}");
     }
 }
