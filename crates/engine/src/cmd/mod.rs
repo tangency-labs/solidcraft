@@ -86,6 +86,8 @@ mod drawing_template_import;
 mod drawing_ui;
 mod drawing_view;
 mod edit;
+pub use edit::convert_blend_refusal;
+mod edit_face;
 mod envelopes;
 mod export_stamp;
 mod extrude_component;
@@ -93,10 +95,13 @@ mod face;
 mod face_dxf;
 mod fastener_rationalize;
 mod features;
+pub(crate) use features::with_welded;
 mod features_more;
+mod help_text;
 mod hole_stacks;
 mod holes;
 mod join_pieces;
+mod living_hinge;
 mod loft_handles;
 mod tab_slot;
 mod thread_engagement;
@@ -230,7 +235,7 @@ pub use joints::reach_preview;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use motion::drives_solved;
-pub use parameters::parameter_completions;
+pub use parameters::{completion_catalog, completion_rank, completion_word, parameter_completions};
 pub use parts::part_length_label;
 pub use shaft_spline::SplineArc;
 pub use shaft_spline::SplineCircle;
@@ -287,6 +292,7 @@ pub mod frame;
 mod frame_end_cap;
 mod frame_end_plate;
 mod frame_gusset;
+mod frame_joint_plate;
 mod frame_rotate_member;
 mod free_occurrences;
 mod gear_profile;
@@ -294,6 +300,7 @@ mod gears;
 mod generator;
 mod hole_callout;
 pub(crate) mod inspect;
+mod intended_contacts;
 pub(crate) mod interference;
 pub(crate) mod joints;
 mod libraries;
@@ -317,12 +324,14 @@ pub(crate) mod motion;
 mod motion_simulate;
 pub mod motion_warm;
 mod named_selection;
+mod net_edits;
 mod notes;
 #[cfg(test)]
 mod open_kept_tests;
 pub(crate) mod open_saved_model;
 #[cfg(test)]
 mod open_saved_model_pass_tests;
+mod parting_draft;
 mod parts;
 mod plugin;
 #[cfg(test)]
@@ -425,6 +434,7 @@ mod sketch_construction;
 mod sketch_corner_freeform;
 mod sketch_create;
 mod sketch_group;
+mod sketch_helix;
 #[doc(hidden)]
 pub use sketch_create::AT_MUST;
 pub(crate) use sketch_create::MAX_TEXT_EDITS;
@@ -461,10 +471,12 @@ pub mod state;
 mod surface;
 mod surface_analysis;
 pub use surface_analysis::ThicknessJob;
+pub use surface_tspline::net as tspline_net;
 mod surface_boundary;
 mod surface_match;
 mod surface_morph;
 mod surface_offset_curve;
+mod surface_tspline;
 mod sweep_clearance;
 mod tab_layouts;
 mod tab_views;
@@ -474,7 +486,7 @@ mod vertex_chamfer;
 mod view_dxf;
 mod view_navigation;
 mod view_pick;
-mod weld;
+pub(crate) mod weld;
 mod weld_export;
 mod weld_import;
 mod where_used;
@@ -909,20 +921,26 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(surface::COMMANDS.iter());
     v.extend(surface_match::COMMANDS.iter());
     v.extend(surface_morph::COMMANDS.iter());
+    v.extend(surface_tspline::COMMANDS.iter());
     v.extend(surface_offset_curve::COMMANDS.iter());
     v.extend(sketch_modify::COMMANDS.iter());
     v.extend(sketch_project::COMMANDS.iter());
+    v.extend(sketch_helix::COMMANDS.iter());
     v.extend(sketch_links::COMMANDS.iter());
     v.extend(features::COMMANDS.iter());
     v.extend(dogbone::COMMANDS.iter());
+    v.extend(parting_draft::COMMANDS.iter());
     v.extend(vertex_chamfer::COMMANDS.iter());
     v.extend(features_more::COMMANDS.iter());
     v.extend(family("cam"));
     v.extend(cell_grid::COMMANDS.iter());
+    v.extend(living_hinge::COMMANDS.iter());
     v.extend(tab_slot::COMMANDS.iter());
     v.extend(mesh::COMMANDS.iter());
     v.extend(construct_auto::COMMANDS.iter());
     v.extend(control_net::COMMANDS.iter());
+    v.extend(net_edits::COMMANDS.iter());
+    v.extend(edit_face::COMMANDS.iter());
     v.extend(plugin::COMMANDS.iter());
     v.extend(plugin_storage::COMMANDS.iter());
     v.extend(construct::COMMANDS.iter());
@@ -933,6 +951,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(frame_end_cap::COMMANDS.iter());
     v.extend(frame_end_plate::COMMANDS.iter());
     v.extend(frame_gusset::COMMANDS.iter());
+    v.extend(frame_joint_plate::COMMANDS.iter());
     v.extend(frame_rotate_member::COMMANDS.iter());
     v.extend(weld::COMMANDS.iter());
     v.extend(weld_export::COMMANDS.iter());
@@ -949,6 +968,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(holes::COMMANDS.iter());
     v.extend(machinability::COMMANDS.iter());
     v.extend(fastener_rationalize::COMMANDS.iter());
+    v.extend(intended_contacts::COMMANDS.iter());
     v.extend(socket_reach::COMMANDS.iter());
     v.extend(sweep_clearance::COMMANDS.iter());
     v.extend(tolerance_stack::COMMANDS.iter());
@@ -1064,18 +1084,25 @@ pub fn find_command(id: &str) -> Option<&'static CommandSpec> {
     by_id.get(id).copied().or_else(|| all_command_specs().iter().find(|c| c.id.eq_ignore_ascii_case(id)).copied())
 }
 
-/// Whether two ids use common alternative verbs in the same namespace. This only ranks
-/// suggestions; it never makes either id an execution alias for the other.
+/// Whether two ids use common alternative verbs in the same namespace (`note.create`,
+/// `note.add`), or the same verb in namespaces that both name the design file (`doc.save`,
+/// `file.save`; `file.open`, `doc.open`). This only ranks suggestions; it never makes either id
+/// an execution alias for the other.
 pub fn command_verb_alternative(id: &str, candidate: &str) -> bool {
     let Some((namespace, verb)) = id.rsplit_once('.') else { return false };
     let Some((other_namespace, other_verb)) = candidate.rsplit_once('.') else { return false };
-    if namespace.is_empty() || !namespace.eq_ignore_ascii_case(other_namespace) {
+    if namespace.is_empty() || verb.is_empty() {
+        return false;
+    }
+    let same = |words: &[&str], a: &str, b: &str| words.iter().any(|w| a.eq_ignore_ascii_case(w)) && words.iter().any(|w| b.eq_ignore_ascii_case(w));
+    if verb.eq_ignore_ascii_case(other_verb) {
+        return !namespace.eq_ignore_ascii_case(other_namespace) && same(&["doc", "document", "file"], namespace, other_namespace);
+    }
+    if !namespace.eq_ignore_ascii_case(other_namespace) {
         return false;
     }
     let groups: &[&[&str]] = &[&["add", "create", "new"], &["delete", "remove"]];
-    groups
-        .iter()
-        .any(|words| words.iter().any(|word| verb.eq_ignore_ascii_case(word)) && words.iter().any(|word| other_verb.eq_ignore_ascii_case(word)))
+    groups.iter().any(|words| same(words, verb, other_verb))
 }
 
 /// A command id as [`find_command`] reads it: without surrounding whitespace, and `None` when it
@@ -1181,6 +1208,7 @@ pub(super) fn pattern_distance_param(p: &Value, key: &str, cmd: &str) -> Result<
         Some(value) => value
             .as_str()
             .and_then(solidcraft_sketch::PatternDistance::from_word)
+            .filter(|d| *d != solidcraft_sketch::PatternDistance::CountTotal)
             .ok_or_else(|| crate::params::bad(cmd, format!("`{key}` must be count_spacing, count_extent, spacing_extent or count_list"))),
     }
 }

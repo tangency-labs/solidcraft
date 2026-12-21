@@ -52,6 +52,25 @@ pub struct DescribeResult {
     pub param_warnings: Vec<String>,
 }
 
+/// Which commands' TypeScript declarations to write.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ScriptTypesParams {
+    /// Command ids or families (`solid.box`, `sketch`); the declarations of these only, with the
+    /// runtime's own. Left out: every command a script can call (large: over a megabyte).
+    #[serde(default)]
+    pub commands: Option<Vec<String>>,
+}
+
+/// What `engine.script_types` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ScriptTypesResult {
+    /// The `.d.ts` text: the globals of a TypeScript code-mode script.
+    pub declarations: String,
+    /// How many commands it declares.
+    pub commands: usize,
+}
+
 /// List a body's edges or faces, with what picks each one.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -1413,6 +1432,10 @@ pub enum Measured {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct BodyCount {
     pub body_count: usize,
+    /// What the reply says of itself, such as bodies of an assembly too large to walk whole left
+    /// out of the count. Omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Each world body's name and its definition's.
@@ -1426,6 +1449,10 @@ pub struct BodyNames {
     /// Whether more bodies follow this page; present only when `limit` or `offset` is given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub truncated: Option<bool>,
+    /// What the reply says of itself, such as bodies of an assembly too large to walk whole left
+    /// out of the list. Omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// A body by its name and its definition's.
@@ -1476,7 +1503,8 @@ pub struct MeasuredBody {
     /// The material's density; only for a body with a volume.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub density_g_cm3: Option<f64>,
-    /// Its mass (g); only for a body with a volume.
+    /// Its mass (g); only for a body with a volume, and 0 for one left out of the mass
+    /// (`body.mass`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mass_g: Option<f64>,
     /// True for a sheet metal body, whose counts are its own, with round holes as the design

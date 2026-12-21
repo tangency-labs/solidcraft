@@ -35,6 +35,8 @@ struct App {
     real_clock: bool,
     /// Cancel pressed at this moment, as the progress card's Cancel does while a call runs.
     cancel_at: Option<Instant>,
+    /// The error the next `app.write` returns instead of running.
+    refuse_next: Option<HostError>,
     /// Design token JSON of exactly this many bytes; 0 keeps the small token every other test uses.
     /// The host builds the token, so no plugin can make it too big: the size check is there for a
     /// host that does, and its refusal has to name the size it refused (#25891).
@@ -103,6 +105,9 @@ impl PluginHost for App {
         }
         if name == "document.inspect" {
             return Ok(json!({"name":"Bracket","bodies":1}));
+        }
+        if let Some(error) = self.refuse_next.take() {
+            return Err(error);
         }
         self.value += 1;
         Ok(json!({"value":self.value}))
@@ -955,15 +960,19 @@ fn native_host_time_does_not_consume_guest_deadline() {
     let mut deadline = GuestDeadline::new(5000);
     deadline.transition(CallHook::CallingWasm, at(0));
     deadline.transition(CallHook::CallingHost, at(1000));
+    assert_eq!(deadline.running_ms(), 1000);
     assert!(!deadline.expired(at(81000)), "80 seconds of native work must not consume guest time");
+    assert_eq!(deadline.running_ms(), 1000, "usage must exclude native work too");
     // A native host can invoke a guest callback; count that guest interval too.
     deadline.transition(CallHook::CallingWasm, at(81000));
     deadline.transition(CallHook::ReturningFromWasm, at(82000));
+    assert_eq!(deadline.running_ms(), 2000, "guest callbacks contribute to usage");
     assert!(!deadline.expired(at(162000)));
     deadline.transition(CallHook::ReturningFromHost, at(162000));
     assert!(!deadline.expired(at(164999)));
     assert!(deadline.expired(at(165000)));
     deadline.transition(CallHook::ReturningFromWasm, at(165000));
+    assert_eq!(deadline.running_ms(), 5000);
     assert!(deadline.expired(at(165000)), "completion and post-return are charged");
     let mut maximum = GuestDeadline::new(u64::MAX);
     maximum.transition(CallHook::CallingWasm, start);
@@ -1044,6 +1053,26 @@ fn traps_runaway_loops_memory_and_swallowed_failures_rollback() {
         let failure = run(&mut app, &manifest(), &component(code), "make", &json!({})).unwrap_err();
         assert!(failure.to_string().contains(diagnostic), "{code}: {failure}");
         assert_eq!((app.value, app.begins, app.commits, app.rollbacks), (7, 1, 0, 1));
+    }
+}
+/// A command's own error comes back to the guest and its run goes on and commits (#25682);
+/// a refused permission, a limit or a cancel from the host still ends the run.
+#[test]
+fn a_commands_own_error_comes_back_and_only_host_refusals_end_the_run() {
+    let failed = HostError::CommandFailed { command: "app.write".into(), reason: "no body `Nope`".into() };
+    let mut app = App { value: 7, refuse_next: Some(failed), ..Default::default() };
+    let result = run(&mut app, &manifest(), &component("call $box call $box"), "make", &json!({})).unwrap();
+    assert_eq!(result, json!({"value":8}), "the second call ran after the first was refused");
+    assert_eq!((app.value, app.commits, app.rollbacks), (8, 1, 0));
+    for refusal in [
+        HostError::PermissionDenied { permission: "command app.write: outside the folders this agent may use".into() },
+        HostError::LimitExceeded { limit: "command JSON size".into() },
+        HostError::Cancelled,
+    ] {
+        let mut app = App { value: 7, refuse_next: Some(refusal.clone()), ..Default::default() };
+        let failure = run(&mut app, &manifest(), &component("call $box call $box"), "make", &json!({})).unwrap_err();
+        assert_eq!(failure, refusal);
+        assert_eq!((app.value, app.commits, app.rollbacks), (7, 0, 1), "{refusal}");
     }
 }
 #[test]
@@ -1316,6 +1345,7 @@ fn state<H: PluginHost>(app: H) -> State<H> {
         clock: false,
         forms: false,
         execution_limits: Limits::default(),
+        fuel_remaining: 0,
         limits: MemoryLimits { inner: StoreLimitsBuilder::new().build(), peak_bytes: 0 },
         failed: None,
         calls: 0,
@@ -3511,4 +3541,119 @@ fn a_screen_component_imports_nothing_but_log_and_source() {
     let error = check_component(&manifest, &component("call $box"), RuntimeOptions::default()).unwrap_err();
     assert!(matches!(error, HostError::InvalidInput { .. }), "{error}");
     assert!(crate::ScreenSession::start(&manifest, &component("call $box"), None, RuntimeOptions::default()).is_err());
+}
+
+#[test]
+fn ui_v2_toolbar_enabled_binding_describes_and_runs() {
+    let mut manifest = panel_manifest();
+    manifest.runtime.as_mut().unwrap().ui.as_mut().unwrap().panels[0].layout = serde_json::from_value(json!({
+        "root": 0, "nodes": [{"widget": {"button": {"label": "Jobs", "entry": "make", "enabled": {"bind": "/picked"}}}}]
+    }))
+    .unwrap();
+    let (package, version) = API.split_once('@').unwrap();
+    let mut source = include_str!("../ui_fixture.wat")
+        .replace("__PACKAGE__", package)
+        .replace("__VERSION__", version)
+        .replace("__COMMAND__", "app.write")
+        .replace("__COMMAND_LEN__", "9")
+        .replace("__ARGS__", "{}")
+        .replace("__ARGS_LEN__", "2")
+        .replace("/ui@", "/ui-v2@")
+        .replace("/ui-provider@", "/ui-provider-v2@");
+    source = source
+        .replace(
+            "(type $button-spec (record",
+            r#"(type $bindable-bool (variant (case "literal" bool) (case "bind" string)))
+(export "bindable-bool" (type $export-bindable-bool (eq $bindable-bool)))
+(type $button-spec (record"#,
+        )
+        .replace(r#"(field "entry" string)))"#, r#"(field "entry" string) (field "enabled" (option $export-bindable-bool))))"#);
+    // Canonical widget tag 4 is a button. Optional enabled contains variant 1, a binding.
+    let words: [u32; 12] = [4, 4010, 4, 0, 0, 0, 4040, 4, 1, 1, 4200, 7];
+    let bytes: String = words.into_iter().flat_map(u32::to_le_bytes).map(|b| format!("\\{b:02x}")).collect();
+    // The first core module is the guest, the only one with a memory; the shims after it have none.
+    source = source.replacen(
+        "    (@producers",
+        &format!("    (data (i32.const 3300) \"{bytes}\")\n    (data (i32.const 4200) \"/picked\")\n    (@producers"),
+        1,
+    );
+    let component = wat::parse_str(source).unwrap();
+    check_component(&manifest, &component, RuntimeOptions::default()).unwrap();
+    let (_, described) = crate::describe_ui(App::default(), &manifest, &component);
+    assert_eq!(described.unwrap(), manifest.runtime.as_ref().unwrap().ui.clone().unwrap());
+    let (_, result) = crate::run(App::default(), &manifest, &component, "make", &json!({}));
+    result.unwrap();
+}
+
+// Extend the existing text fixture; wat::parse_str builds it in the test, with no
+// committed Wasm or separate guest toolchain (as for with_capability_query).
+fn with_control_probe(probe: &str) -> Vec<u8> {
+    let (package, version) = API.split_once('@').unwrap();
+    let source = include_str!("../fixture.wat").replace("__PACKAGE__", package).replace("__VERSION__", version);
+    let end = source.rfind(')').unwrap();
+    wat::parse_str(format!("{}\n{probe}\n)", &source[..end])).unwrap()
+}
+
+#[test]
+fn control_usage_reports_live_budgets_without_spending_host_calls() {
+    let bytes = with_control_probe(
+        r#"
+      (import "craft:plugin/control@0.2.0" (instance $control
+        (type $usage (record (field "fuel-used" u64) (field "fuel-limit" u64)
+          (field "host-calls-used" u64) (field "host-calls-limit" u64)
+          (field "elapsed-ms" u64) (field "deadline-ms" u64)))
+        (export "run-usage" (type $run-usage (eq $usage)))
+        (export "usage" (func (result $run-usage)))))
+      (alias export $control "usage" (func $usage))
+      (core func $usage-lowered (canon lower (func $usage) (memory $memory)))
+      (core module $probe
+        (import "probe" "usage" (func $usage (param i32)))
+        (import "probe" "memory" (memory 1))
+        (func $check (local $n i32)
+          i32.const 128 call $usage
+          i32.const 1000 local.set $n
+          (loop $work
+            local.get $n i32.const 1 i32.sub local.tee $n br_if $work)
+          i32.const 192 call $usage
+          ;; Fuel grows across guest work; limits are the effective manifest budgets.
+          i32.const 192 i64.load i32.const 128 i64.load i64.le_u if unreachable end
+          i32.const 136 i64.load i64.const 100000 i64.ne if unreachable end
+          i32.const 200 i64.load i64.const 100000 i64.ne if unreachable end
+          ;; Neither observation spends a host call.
+          i32.const 144 i64.load i64.const 0 i64.ne if unreachable end
+          i32.const 208 i64.load i64.const 0 i64.ne if unreachable end
+          i32.const 152 i64.load i64.const 37 i64.ne if unreachable end
+          i32.const 216 i64.load i64.const 37 i64.ne if unreachable end
+          i32.const 168 i64.load i64.const 5000 i64.ne if unreachable end
+          i32.const 232 i64.load i64.const 5000 i64.ne if unreachable end
+          i32.const 224 i64.load i32.const 160 i64.load i64.lt_u if unreachable end)
+        (start $check))
+      (core instance $probe-imports
+        (export "usage" (func $usage-lowered))
+        (export "memory" (memory $memory)))
+      (core instance $probe-instance (instantiate $probe (with "probe" (instance $probe-imports))))
+    "#,
+    );
+    let mut manifest = manifest();
+    manifest.runtime.as_mut().unwrap().limits.host_calls = 37;
+    // Validate the imported record type before exercising its live values. The
+    // function signature must use the exported type alias, as generated WIT does.
+    crate::check_component(&manifest, &bytes).unwrap();
+    let mut app = App::default();
+    run(&mut app, &manifest, &bytes, "make", &json!({})).unwrap();
+    assert_eq!((app.value, app.commits), (2, 1));
+}
+
+#[test]
+fn previous_control_interface_without_usage_still_loads_and_runs() {
+    let bytes = with_control_probe(
+        r#"
+      (import "craft:plugin/control@0.2.0" (instance $previous-control
+        (export "progress" (func (param "fraction" float32) (param "message" string)))
+        (export "cancelled" (func (result bool)))))
+    "#,
+    );
+    let mut app = App::default();
+    run(&mut app, &manifest(), &bytes, "make", &json!({})).unwrap();
+    assert_eq!((app.value, app.commits), (2, 1));
 }
