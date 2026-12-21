@@ -17,11 +17,15 @@
 //! `sketch.line`, `sketch.arc.three_point`, `sketch.spline.fit_point` and
 //! `sketch.spline.control_point`.
 //! The Older sketch move handles preference gives a clicked drawn point arrows of its own instead.
+//! A click of a dedicated 3D tool that snaps to nothing lands on a drawing plane through the last
+//! point the tool took: whichever of the sketch frame's XY, YZ and ZX planes faces the view most
+//! squarely, the sketch plane on a near tie (#19426). The planar tools, and every 2D sketch, keep
+//! the sketch plane.
 
 use solidcraft_engine::geom::prelude::*;
 use std::cell::RefCell;
 
-use cad_values::{Vec2, Vec3};
+use cad_values::{Plane, Vec2, Vec3};
 use egui::{Pos2, Rect, Shape, Stroke, vec2};
 use serde_json::{Value, json};
 
@@ -220,6 +224,51 @@ pub fn point_at(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<(Vec3, &'stati
     ss.plane.intersect_ray(o, d).map(|w| (w, "Plane"))
 }
 
+/// The dedicated 3D tools: every point they take is a world point. A click of one that snaps to
+/// nothing lands on its drawing plane ([`drawing_plane`]), not on the sketch plane.
+fn free_tool(cmd: &str) -> bool {
+    matches!(cmd, "sketch.line3d" | "sketch.arc3d" | "sketch.spline3d" | "sketch.spline3d.control_point" | "sketch.point3d")
+}
+
+/// How much more squarely another of the sketch frame's planes must face the view than the
+/// sketch plane itself to be drawn on: a cosine difference. The iso view faces all three alike,
+/// so it keeps the sketch plane; a view turned clearly toward a side draws on that side.
+pub(crate) const SIDE_MARGIN: f64 = 0.05;
+
+/// The plane a click of `cmd`'s tool lands on when it snaps to nothing, in the 3D sketch being
+/// edited, with its name as shown beside the cursor. For the dedicated 3D tools: through the last
+/// point the tool took (the sketch origin before the first), the one of the sketch frame's XY, YZ
+/// and ZX planes that faces the view most squarely ([`SIDE_MARGIN`]), so turning the view to look
+/// at a side draws on that side (#19426). Every other tool, and every 2D sketch: the sketch plane,
+/// as always.
+pub(crate) fn drawing_plane(app: &SolveApp, cmd: &str, proj: &Proj) -> Option<(Plane, &'static str)> {
+    let st = crate::open_meshing::session_world(&app.session);
+    let ss = app.session.active_sketch.and_then(|s| st.sketch(s))?;
+    if !ss.sketch.view.three_d || !free_tool(cmd) {
+        return Some((ss.plane, "Plane"));
+    }
+    let last = CHAIN.with(|c| {
+        let c = c.borrow();
+        c.1.last().copied().filter(|_| c.0 == Some(cmd))
+    });
+    // The kernel says which of the sketch frame's planes faces the view, as the plane through
+    // the last point.
+    let (which, plane) = cad_geom::sketch::plane_frame_facing(&ss.plane, proj.cam.back(), last.unwrap_or(ss.plane.origin), SIDE_MARGIN)?;
+    Some((plane, ["XY", "YZ", "ZX"][which]))
+}
+
+/// The point `cmd`'s tool takes under the cursor: [`point_at`]'s snap, or where that snaps to
+/// nothing, the point of the tool's [`drawing_plane`].
+fn tool_point(app: &SolveApp, cmd: &str, proj: &Proj, pos: Pos2) -> Option<(Vec3, &'static str)> {
+    let snapped = point_at(app, proj, pos);
+    if !free_tool(cmd) || snapped.is_some_and(|(_, label)| label != "Plane") {
+        return snapped;
+    }
+    let (plane, _) = drawing_plane(app, cmd, proj)?;
+    let (o, d) = proj.ray(pos);
+    plane.intersect_ray(o, d).map(|w| (w, "Plane"))
+}
+
 /// The sketch-plane coordinates of `p` when it lies on the plane.
 fn on_plane(app: &SolveApp, p: Vec3) -> Option<Vec2> {
     let st = crate::open_meshing::session_world(&app.session);
@@ -336,7 +385,7 @@ pub fn on_hover(app: &SolveApp, proj: &Proj, pos: Pos2) {
         // Another tool, or none: an end taken earlier is forgotten.
         BLEND_FIRST.with(|f| *f.borrow_mut() = None);
     }
-    let h = if app.tool.as_ref().is_some_and(|t| takes(t.cmd) || lifts(t.cmd)) && active(app) { point_at(app, proj, pos) } else { None };
+    let h = app.tool.as_ref().filter(|t| (takes(t.cmd) || lifts(t.cmd)) && active(app)).and_then(|t| tool_point(app, t.cmd, proj, pos));
     HOVER.with(|x| *x.borrow_mut() = h);
 }
 
@@ -370,7 +419,7 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) -> 
     if !takes(tool.cmd) || !active(app) {
         return false;
     }
-    let Some((p, _)) = point_at(app, proj, pos) else { return true };
+    let Some((p, _)) = tool_point(app, tool.cmd, proj, pos) else { return true };
     if CHAIN.with(|c| c.borrow().0) != Some(tool.cmd) {
         set_chain(Some(tool.cmd), Vec::new());
     }
@@ -544,7 +593,15 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) -
             all.push(s);
         }
         painter.circle_stroke(s, if label == "Plane" { 3.0 } else { 6.0 }, stroke);
-        if label != "Plane" {
+        // Beside the cursor: what the point snapped to, or the plane a dedicated 3D tool draws on.
+        let shown = if label != "Plane" {
+            Some(label)
+        } else if free_tool(t.cmd) {
+            drawing_plane(app, t.cmd, proj).map(|(_, name)| name)
+        } else {
+            None
+        };
+        if let Some(label) = shown {
             painter.text(
                 s + vec2(10.0, -14.0),
                 egui::Align2::LEFT_BOTTOM,

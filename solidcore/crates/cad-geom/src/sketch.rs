@@ -427,6 +427,39 @@ pub fn plane_to_world_weighted(p: &Plane, q: Vec2, w: f64) -> [f64; 4] {
     [r.x * w, r.y * w, r.z * w, w]
 }
 
+/// Which of plane `p`'s three frame planes faces the direction `toward` most squarely, as the
+/// plane through `through`: 0 is `p`'s own (its x and y), 1 the plane of its y and normal, 2 that
+/// of its normal and x, each kept right-handed (normal x, then y). `p`'s own wins unless another
+/// faces `toward` by more than `margin` in the size of the cosine, so a direction at the same
+/// angle to all three (an iso view's) keeps it. 3D sketching draws a click that snaps to nothing
+/// on this plane, `toward` being the view's direction back to the eye (#19426). `None` when
+/// `toward` is not finite or `through` is not.
+pub fn plane_frame_facing(
+    p: &Plane,
+    toward: Vec3,
+    through: Vec3,
+    margin: f64,
+) -> Option<(usize, Plane)> {
+    if !toward.is_finite() {
+        return None;
+    }
+    let n = plane_normal(p);
+    let square = |axis: Vec3| crate::vector::dot(axis.into(), toward.into()).abs();
+    let (own, side_x, side_y) = (square(n), square(p.x), square(p.y));
+    let (which, best) = if side_x >= side_y {
+        (1, side_x)
+    } else {
+        (2, side_y)
+    };
+    let which = if best > own + margin { which } else { 0 };
+    let (u, v) = match which {
+        1 => (p.y, n),
+        2 => (n, p.x),
+        _ => (p.x, p.y),
+    };
+    Some((which, plane_new(through, u, v)?))
+}
+
 /// The plane turned over: the same origin and x axis, y reversed, so a turn that is clockwise
 /// on `p` is counter-clockwise on it.
 pub fn plane_turned_over(p: &Plane) -> Plane {
@@ -959,6 +992,63 @@ pub fn runs_along(start: Vec2, end: Vec2, a: Vec2, b: Vec2, tol: f64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The XY plane's frame planes as seen from a direction: square on from +Z, +X or -Y gives
+    /// the plane that direction is normal to, each through the given point and right-handed. The
+    /// iso direction (1, 1, 1)/sqrt 3 is at cos 1/sqrt 3 to all three normals, so the plane's own
+    /// wins; 20 degrees above the horizon looking along +Y, ZX is at cos 20 = 0.940 and XY at
+    /// sin 20 = 0.342, so ZX wins, but not within a margin of 0.6.
+    #[test]
+    fn the_frame_plane_facing_a_direction() {
+        let xy = plane_new(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        )
+        .unwrap();
+        let at = Vec3::new(1.0, 2.0, 3.0);
+        let (w, top) = plane_frame_facing(&xy, Vec3::new(0.0, 0.0, 1.0), at, 0.05).unwrap();
+        assert_eq!(
+            (w, top.origin, plane_normal(&top)),
+            (0, at, Vec3::new(0.0, 0.0, 1.0))
+        );
+        let (w, right) = plane_frame_facing(&xy, Vec3::new(1.0, 0.0, 0.0), at, 0.05).unwrap();
+        assert_eq!(
+            (w, right.origin, plane_normal(&right)),
+            (1, at, Vec3::new(1.0, 0.0, 0.0))
+        );
+        let (w, front) = plane_frame_facing(&xy, Vec3::new(0.0, -1.0, 0.0), at, 0.05).unwrap();
+        assert_eq!(
+            (w, front.origin, plane_normal(&front)),
+            (2, at, Vec3::new(0.0, 1.0, 0.0))
+        );
+        let k = 1.0 / 3.0_f64.sqrt();
+        for (sx, sy) in [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
+            assert_eq!(
+                plane_frame_facing(&xy, Vec3::new(sx * k, sy * k, k), at, 0.05)
+                    .unwrap()
+                    .0,
+                0
+            );
+        }
+        let (s, c) = (0.342_020_143_325_668_7, 0.939_692_620_785_908_4);
+        assert_eq!(
+            plane_frame_facing(&xy, Vec3::new(0.0, -c, s), at, 0.05)
+                .unwrap()
+                .0,
+            2
+        );
+        assert_eq!(
+            plane_frame_facing(&xy, Vec3::new(0.0, -c, s), at, 0.6)
+                .unwrap()
+                .0,
+            0
+        );
+        assert_eq!(
+            plane_frame_facing(&xy, Vec3::new(f64::NAN, 0.0, 1.0), at, 0.05),
+            None
+        );
+    }
 
     /// A circle of radius 1 a million along the x axis meets it where its centre is 0.99999 above
     /// it, about 0.00447 either side, and misses it where the centre is 1.00001 above: the gap of
