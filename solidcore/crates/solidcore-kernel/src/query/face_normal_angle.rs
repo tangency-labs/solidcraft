@@ -1017,6 +1017,12 @@ fn revolved_sphere_interval(
     {
         return Ok(None);
     }
+    let Some(nurb) = surface.analytic_base_with_nurb(k)?.gw_nurb() else {
+        return Ok(None);
+    };
+    if !revolved_net_stays_on_one_side(nurb, rev_o, a, rev.swap_uv()) {
+        return Ok(None);
+    }
     // Only a sphere proved exactly on the surface's stored NURBS net is taken.
     let recognised = match analytic_of(k, surface, 0.0) {
         Ok(found) => found,
@@ -1094,6 +1100,148 @@ fn revolved_sphere_interval(
     let lo = (det::acos(cos_hi) * (1.0 - g) - g).max(0.0);
     let hi = (det::acos(cos_lo) * (1.0 + g) + g).min(PI);
     Ok((lo > 0.0 || hi < PI).then_some([lo, hi]))
+}
+
+/// Whether the stored rational control net `nurb` of a surface of revolution about `axis`
+/// through `rev_o` keeps every non-collapsed sweep slice on one radial side of the axis (with
+/// separable positive weights and any collapsed pole slice only at a generator boundary), so
+/// `Du x Dv` cannot reverse across the axis anywhere on the evaluated surface.
+fn revolved_net_stays_on_one_side(
+    nurb: &NlSurface,
+    rev_o: Vec3,
+    axis: Vec3,
+    swap_uv: bool,
+) -> bool {
+    let rows: Vec<&[crate::nurbs::math::CPoint]> = nurb.rows().collect();
+    let n_u = rows.len();
+    let Some(first_row) = rows.first() else {
+        return false;
+    };
+    let n_v = first_row.len();
+    if n_u < 2 || n_v < 2 || rows.iter().any(|r| r.len() != n_v) {
+        return false;
+    }
+    let (n_sweep, n_gen) = if swap_uv { (n_v, n_u) } else { (n_u, n_v) };
+    let at = |i_sweep: usize, j_gen: usize| -> Option<(Vec3, f64)> {
+        let (r, col) = if swap_uv {
+            (j_gen, i_sweep)
+        } else {
+            (i_sweep, j_gen)
+        };
+        let c = rows.get(r)?.get(col)?;
+        let w = if c.w == NOW { 1.0 } else { c.w };
+        if !(w.is_finite() && above(w, 0.0)) {
+            return None;
+        }
+        let p = Vec3::new(c.x, c.y, c.z) / w;
+        (p.x.is_finite() && p.y.is_finite() && p.z.is_finite()).then_some((p, w))
+    };
+    let Some((_, w00)) = at(0, 0) else {
+        return false;
+    };
+    let mut slices: Vec<(Vec<Vec3>, Vec<Vec3>, bool, f64)> = Vec::with_capacity(n_gen);
+    let mut ref_idx: Option<usize> = None;
+    let mut max_non_collapsed_r = 0.0_f64;
+    let mut min_non_collapsed_r = f64::INFINITY;
+    for j in 0..n_gen {
+        let Some((p0, w0j)) = at(0, j) else {
+            return false;
+        };
+        let mut pts = Vec::with_capacity(n_sweep);
+        let mut rads = Vec::with_capacity(n_sweep);
+        let mut collapsed = true;
+        let mut max_r = 0.0_f64;
+        for i in 0..n_sweep {
+            let Some((p, wij)) = at(i, j) else {
+                return false;
+            };
+            let Some((_, wi0)) = at(i, 0) else {
+                return false;
+            };
+            // Separable positive weights (`w_{i, j} = w_u[i] * w_v[j]`): collapsed pole slices
+            // contribute identically zero to `Du`.
+            let lhs = wij * w00;
+            let rhs = wi0 * w0j;
+            if !(lhs.is_finite()
+                && rhs.is_finite()
+                && (lhs - rhs).abs() <= gamma(16) * lhs.max(rhs))
+            {
+                return false;
+            }
+            if (p.x - p0.x).abs() > gamma(8) * p0.x.abs()
+                || (p.y - p0.y).abs() > gamma(8) * p0.y.abs()
+                || (p.z - p0.z).abs() > gamma(8) * p0.z.abs()
+            {
+                collapsed = false;
+            }
+            let d = p - rev_o;
+            let r = d - axis * d.dot(axis);
+            let rlen = r.length();
+            if !rlen.is_finite() {
+                return false;
+            }
+            max_r = max_r.max(rlen);
+            pts.push(p);
+            rads.push(r);
+        }
+        if collapsed {
+            if j != 0 && j + 1 != n_gen {
+                return false;
+            }
+            let scale = p0.length() + rev_o.length() + 1.0;
+            if !scale.is_finite() || max_r > gamma(64) * scale {
+                return false;
+            }
+        } else {
+            if max_r > max_non_collapsed_r {
+                max_non_collapsed_r = max_r;
+                ref_idx = Some(j);
+            }
+            min_non_collapsed_r = min_non_collapsed_r.min(max_r);
+        }
+        slices.push((pts, rads, collapsed, max_r));
+    }
+    let Some(ref_idx) = ref_idx else {
+        return false;
+    };
+    let Some((_, ref_rads, _, _)) = slices.get(ref_idx) else {
+        return false;
+    };
+    let mut ref_dirs = Vec::with_capacity(n_sweep);
+    for &r in ref_rads {
+        let len = r.length();
+        if !(len.is_finite() && above(len, 0.0)) {
+            return false;
+        }
+        ref_dirs.push(r / len);
+    }
+    for (pts, rads, collapsed, max_r) in &slices {
+        if *collapsed {
+            if *max_r >= 0.25 * min_non_collapsed_r {
+                return false;
+            }
+            continue;
+        }
+        for (i, &r) in rads.iter().enumerate() {
+            let Some(&u) = ref_dirs.get(i) else {
+                return false;
+            };
+            let len = r.length();
+            let Some(&p) = pts.get(i) else {
+                return false;
+            };
+            let scale = p.length() + rev_o.length();
+            if !(len.is_finite() && above(len, gamma(64) * scale)) {
+                return false;
+            }
+            // Every non-collapsed sweep control point must point strictly on the same radial
+            // side as the reference slice (zero slack for opposite-side tails).
+            if r.dot(u) <= 0.5 * len {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// The normals of the extrusion `e`'s own net, in the face's UV parameters (swapped or not),
@@ -1816,6 +1964,87 @@ mod tests {
         let (one, other) = fp2::faceuses(&b, f).unwrap();
         for fu in [one.unwrap(), other.unwrap()] {
             assert_eq!(normal_angle_interval(&k, &b, f, fu, Vec3::Z).unwrap(), None);
+        }
+        // Slightly past the north pole within `gamma(64)` of 90°:
+        // (1) At radius 10 centred at (0, 0, 5), `30°..90.0000000000001°` collapses its pole row
+        //     during NURBS construction, so no opposite-side tail exists and every evaluated
+        //     normal right up to the pole stays inside the returned bound.
+        // (2) At radius 10000 centred at (0, 0, -10000) (pole at the world origin),
+        //     `30°..90.0000000000004°` retains an uncollapsed micro-circle on the opposite side of
+        //     the axis (radius ~7e-11 > `pole_round_tol` ~1.78e-11), flipping `Du x Dv`: the net
+        //     check must reject it (`None`).
+        {
+            let arc = Ellipse::new_circle(
+                &k,
+                centre,
+                Vec3::X,
+                Vec3::Z,
+                Extent1d::from_min_max(30.0, 90.0000000000001),
+                r,
+                &EllipseOptions::default(),
+            )
+            .unwrap();
+            let mut rev_tiny = SurfOfRevolution::new(
+                &k,
+                Curve::from(arc),
+                centre,
+                Vec3::X,
+                Vec3::Y,
+                Extent2d::from_bounds(0.0, 30.0, 360.0, 90.0000000000001),
+                false,
+            )
+            .unwrap();
+            rev_tiny.make_nurb(&k).unwrap();
+            let surf = Surface::from(rev_tiny);
+            let dom = surf.natural_uv_domain_with_nurb(&k).unwrap();
+            let (b, f) = sheet_on(&mut k, surf, 1e-6).unwrap();
+            let (one, other) = fp2::faceuses(&b, f).unwrap();
+            for fu in [one.unwrap(), other.unwrap()] {
+                if let Some([lo, hi]) = normal_angle_interval(&k, &b, f, fu, Vec3::Z).unwrap() {
+                    for u_frac in [0.0, 0.25, 0.5, 0.75] {
+                        for dv in [1e-2, 1e-6, 1e-10, 1e-13] {
+                            let uv = dom.evaluate(u_frac, 1.0 - dv);
+                            if let Some(n) = outward_at(&k, &b, f, uv, fu).unwrap() {
+                                let a = angle(n.value, Vec3::Z);
+                                assert!(
+                                    a + n.bound >= lo && a - n.bound <= hi,
+                                    "past-pole collapsed normal outside [{lo}, {hi}]: {a} at u={u_frac}, dv={dv:e}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        {
+            let big_r = 10000.0;
+            let big_c = Vec3::new(0.0, 0.0, -big_r);
+            let arc = Ellipse::new_circle(
+                &k,
+                big_c,
+                Vec3::X,
+                Vec3::Z,
+                Extent1d::from_min_max(30.0, 90.0000000000004),
+                big_r,
+                &EllipseOptions::default(),
+            )
+            .unwrap();
+            let mut rev_tail = SurfOfRevolution::new(
+                &k,
+                Curve::from(arc),
+                big_c,
+                Vec3::X,
+                Vec3::Y,
+                Extent2d::from_bounds(0.0, 30.0, 360.0, 90.0000000000004),
+                false,
+            )
+            .unwrap();
+            rev_tail.make_nurb(&k).unwrap();
+            let (b, f) = sheet_on(&mut k, Surface::from(rev_tail), 1e-6).unwrap();
+            let (one, other) = fp2::faceuses(&b, f).unwrap();
+            for fu in [one.unwrap(), other.unwrap()] {
+                assert_eq!(normal_angle_interval(&k, &b, f, fu, Vec3::Z).unwrap(), None);
+            }
         }
         // A full revolved sphere (-90°..90° over 360°) seen sideways spans all angles 0..=pi, so
         // proves nothing.
