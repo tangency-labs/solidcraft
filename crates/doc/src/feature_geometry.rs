@@ -101,6 +101,7 @@ impl FeatureKind {
             | FeatureKind::SurfaceRebuild { .. }
             | FeatureKind::SurfaceConvertToNurbs { .. }
             | FeatureKind::SurfaceMorph { .. } => &["faces"],
+            FeatureKind::PartingDraft { .. } => &["exclude"],
             FeatureKind::SplitFace { .. } => &["faces", "face_bodies", "tool"],
             FeatureKind::Split { .. } => &["tool", "tool_faces"],
             FeatureKind::SurfaceTrim { .. } => &["tool"],
@@ -113,6 +114,7 @@ impl FeatureKind {
                 &["face"]
             }
             FeatureKind::Emboss { .. } | FeatureKind::Dome { .. } | FeatureKind::TransformFace { .. } => &["face"],
+            FeatureKind::EditFace { .. } => &["face"],
             FeatureKind::Revolve { .. } => &["to"],
             FeatureKind::Extrude { .. } | FeatureKind::SurfaceExtrude { .. } => &["extent.to", "extent.from", "extent.to2"],
             FeatureKind::SurfaceExtend { .. } => &["up_to"],
@@ -130,6 +132,7 @@ impl FeatureKind {
             | FeatureKind::Shell { body, .. }
             | FeatureKind::Dome { body, .. }
             | FeatureKind::Draft { body, .. }
+            | FeatureKind::PartingDraft { body, .. }
             | FeatureKind::Dogbone { body, .. }
             | FeatureKind::OffsetFace { body, .. }
             | FeatureKind::DeleteFace { body, .. }
@@ -147,7 +150,8 @@ impl FeatureKind {
             | FeatureKind::SheetRecognize { body, .. }
             | FeatureKind::SurfaceRuled { body, .. }
             | FeatureKind::SurfaceRebuild { body, .. }
-            | FeatureKind::SurfaceConvertToNurbs { body, .. } => Some(body.as_ref()),
+            | FeatureKind::SurfaceConvertToNurbs { body, .. }
+            | FeatureKind::EditFace { body, .. } => Some(body.as_ref()),
             FeatureKind::SurfaceUntrim { face, .. } | FeatureKind::Split { tool: Some(face), .. } => Some(face.body.as_ref()),
             _ => None,
         }
