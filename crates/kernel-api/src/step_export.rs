@@ -36,6 +36,10 @@ pub struct ExportBody<'a, B> {
 
 /// A part or assembly: its own bodies and placed child products.
 pub struct ExportProduct<'a, B> {
+    /// `PRODUCT.id`; empty means no part number.
+    pub part_number: String,
+    /// `PRODUCT_DEFINITION_FORMATION.id`.
+    pub revision: String,
     /// The product's name.
     pub name: String,
     /// Its own bodies.
@@ -47,6 +51,10 @@ pub struct ExportProduct<'a, B> {
 /// Header fields.
 #[derive(Clone, Debug, Default)]
 pub struct StepHeader {
+    /// Part number for a single-part export; empty means unspecified.
+    pub part_number: String,
+    /// Revision for a single-part export; empty means unspecified.
+    pub revision: String,
     /// FILE_NAME name (the file's own name).
     pub file_name: String,
     /// FILE_NAME time stamp (ISO 8601), empty when unknown.

@@ -403,6 +403,17 @@ pub enum RoleParam {
     Exact,
 }
 
+impl RoleParam {
+    /// The role it names, as a dimension saves it.
+    pub fn role(self) -> solidcraft_sketch::DimensionRole {
+        match self {
+            RoleParam::Normal => solidcraft_sketch::DimensionRole::Normal,
+            RoleParam::Auxiliary => solidcraft_sketch::DimensionRole::Auxiliary,
+            RoleParam::Exact => solidcraft_sketch::DimensionRole::Exact,
+        }
+    }
+}
+
 /// What `sketch.dimension_tolerance` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct DimensionToleranceResult {
