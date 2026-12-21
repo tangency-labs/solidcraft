@@ -683,10 +683,12 @@ pub fn start_from(app: &mut SolveApp, id: &str, opener: Option<Rect>) -> bool {
         }
         return true;
     }
-    // Revision Table puts the drawing's revision table on the sheet shown.
+    // Revision Table puts the drawing's revision table on the sheet shown, and a drawing with no
+    // revision yet gets its first: First Issue, dated today, Drawn the name last given.
     if id == "drawing.revision_table" && active(app) && app.session.open_drawing.is_some() {
         let sheet = active_sheet(app).map(solidcraft_engine::doc::ids::encode);
-        if let Err(error) = app.run(id, serde_json::json!({"sheet": sheet})) {
+        let first = crate::revision_dialog::first_row(app);
+        if let Err(error) = app.run(id, serde_json::json!({"sheet": sheet, "first": first})) {
             app.set_status(error, true);
         }
         return true;
@@ -3896,12 +3898,26 @@ mod tests {
 
         h.app.ui.tab = "DRAWING PARTS".into();
         h.frames(2);
+        h.app.preferences.revision_drawn_last = "R. Brown".into();
         crate::test_support::click(&mut h, "button:drawing.revision_table");
         assert_eq!(tables(&h), 1, "a revision table on the open sheet");
         let sheet = drawing(&h).sheets[0].id;
         assert!(drawing(&h).tables.iter().all(|t| t.sheet == sheet));
+        // Its first row comes with it: revision 1, First Issue, dated today, Drawn the last name given.
+        let rows = |h: &Harness| drawing(h).revisions.rows().to_vec();
+        let first = rows(&h);
+        let texts: Vec<_> =
+            ["revision", "description", "designer", "date"].iter().map(|k| first[0].field(k).unwrap_or_default().to_string()).collect();
+        assert_eq!(first.len(), 1);
+        assert_eq!(texts, ["1", crate::tr!(h.app, "revision.first_issue"), "R. Brown", &crate::revision_dialog::today_text()]);
         h.app.run("edit.undo", json!({})).unwrap();
-        assert_eq!(tables(&h), 0, "in one undo step");
+        assert_eq!((tables(&h), rows(&h).len()), (0, 0), "in one undo step");
+        // A drawing that has its revisions keeps them as they are.
+        h.app.run("drawing.revision.add", json!({"set": {"description": "Made earlier"}})).unwrap();
+        crate::test_support::click(&mut h, "button:drawing.revision_table");
+        assert_eq!(rows(&h).iter().map(|r| r.field("description").unwrap_or_default().to_string()).collect::<Vec<_>>(), ["Made earlier"]);
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.app.run("edit.undo", json!({})).unwrap();
 
         h.app.ui.tab = "DRAWING REVIEW".into();
         h.frames(2);
