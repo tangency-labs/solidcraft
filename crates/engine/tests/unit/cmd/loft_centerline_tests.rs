@@ -251,8 +251,8 @@ fn a_saved_surface_loft_with_a_centerline_and_a_connector_is_not_built_without_t
     let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
     assert_eq!(add_centerline(&mut saved, &json!({"sketch": path, "curves": ["quarter"]})), 1);
     let reopened = crate::session_new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
-    let state = reopened.world_state().unwrap();
-    let said: Vec<&str> = state.results.iter().filter_map(|r| r.error.as_deref()).collect();
+    assert!(reopened.world_state().unwrap().body("Duct").is_none(), "nothing is built in its place");
+    let said: Vec<&str> = reopened.model.results.iter().filter_map(|r| r.error.as_deref()).collect();
     let said = said.join("; ");
     assert!(said.contains("takes no connectors"), "{said}");
 }
