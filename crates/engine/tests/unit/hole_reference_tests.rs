@@ -658,6 +658,38 @@ fn an_origin_cylinder_moved_off_its_base_keeps_its_pattern_markers() {
     }
 }
 
+/// #34880 review: a pattern's markers of a cylinder placed from an edge and an axis, after a Move
+/// took the plate 30 mm up and off the cylinder's drawn base. The cylinder 5 mm in from the
+/// plate's right edge and 2 mm from the X axis stands at (45, 2) and is carried to z = 40; a
+/// pattern 20 mm along -x copies it to (25, 2). Before, a seed with any edge reference was rebuilt
+/// at its drawn base, where no face is now, and the whole pattern's markers were refused.
+#[test]
+fn an_edge_and_axis_cylinder_moved_off_its_base_keeps_its_pattern_markers() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 50, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [40, 5, 10], "axis": [0, 0, 1], "radius": 1, "height": 5, "operation": "join", "name": "C", "references": [{"edge": [50, 20, 10], "distance": 5}, {"axis": "x", "distance": 2}]}),
+    );
+    run(&mut s, "solid.move", json!({"bodies": ["Plate"], "translate": [0, 0, 30]}));
+    let pattern = json!({"features": ["C"], "dir1": [-1, 0, 0], "count1": 2, "spacing1": 20, "name": "P"});
+    let markers = s.pattern_markers("solid.pattern.rectangular", &pattern).expect("the pattern's markers");
+    let at_copy = |p: &Vec3| (p.x - 25.0).abs() < 1e-6 && (p.y - 2.0).abs() < 1e-6 && (p.z - 42.5).abs() < 1e-6;
+    assert!(
+        markers.iter().any(|m| m.positions.iter().any(at_copy)),
+        "a marker at (25, 2, 42.5): {:?}",
+        markers.iter().map(|m| m.positions).collect::<Vec<_>>()
+    );
+    run(&mut s, "solid.pattern.rectangular", pattern);
+    for f in &s.doc.features {
+        assert!(s.model.result(f.id).is_some_and(|r| r.error.is_none()), "{}: {:?}", f.name, s.model.result(f.id).map(|r| &r.error));
+    }
+    for x in [45.0, 25.0] {
+        assert!(solid_at(&s, Vec3::new(x, 2.0, 42.0)), "a cylinder at ({x}, 2) above the moved plate");
+    }
+}
+
 /// #34880 review: a cylinder placed from the design's origin whose base point has no flat face
 /// (here 50 mm above the plate) is refused and adds nothing, while the nearest body is far away:
 /// before, the plate was taken as its body and the cylinder was built in empty space. The same
