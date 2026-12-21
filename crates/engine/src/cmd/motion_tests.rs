@@ -89,6 +89,52 @@ fn default_names_skip_names_in_use() {
     assert_eq!(names(&s), ["Arm:2", "Arm:3", "Arm:1"]);
 }
 
+/// A contact set, a motion study and an exploded view take a name as every other command takes
+/// one: without the spaces round it, numbered when blank, refused over 128 characters. A study
+/// or set renamed with blank text keeps its name.
+#[test]
+fn motion_item_names_are_trimmed_numbered_when_blank_and_limited() {
+    for (create, edit, key, params, prefix) in [
+        ("contact.create", "contact.edit", "set", json!({"occurrences": ["A", "B"]}), "Contact Set"),
+        ("motion.study", "motion.study", "study", json!({"steps": 10}), "Motion Study"),
+        ("explode.create", "", "view", json!({"moves": [{"occurrence": "B", "translate": [20, 0, 0]}]}), "Exploded View"),
+    ] {
+        let mut s = Session::default();
+        for name in ["A", "B"] {
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            run(&mut s, "component.create", json!({"name": name}));
+        }
+        let made = |s: &mut Session, name: Value| {
+            let mut p = params.clone();
+            p["name"] = name;
+            s.execute(create, &p)
+        };
+        let padded = made(&mut s, json!("  Travel  ")).unwrap_or_else(|e| panic!("{create}: {e}"));
+        assert_eq!(padded["name"], "Travel", "{create}: the name without the spaces round it");
+        let blank = made(&mut s, json!("   ")).unwrap_or_else(|e| panic!("{create}: {e}"));
+        assert_eq!(blank["name"], format!("{prefix}1"), "{create}: blank text numbers the name");
+        let long = "x".repeat(129);
+        let error = made(&mut s, json!(long)).unwrap_err().to_string();
+        assert!(error.contains("`name` must be 1…128 characters"), "{create}: {error}");
+        assert_eq!(made(&mut s, json!("y".repeat(128))).unwrap()["name"], "y".repeat(128), "{create}: 128 characters are fine");
+        if edit.is_empty() {
+            continue;
+        }
+        let id = padded[key].as_u64().unwrap();
+        let change = |s: &mut Session, name: Value| s.execute(edit, &json!({key: id, "name": name}));
+        let error = change(&mut s, json!(long)).unwrap_err().to_string();
+        assert!(error.contains("`name` must be 1…128 characters"), "{edit}: {error}");
+        let held = |s: &Session| match key {
+            "set" => s.doc.assembly.contact_sets.iter().find(|c| c.id == id).map(|c| c.name.clone()),
+            _ => s.doc.assembly.studies.iter().find(|m| m.id == id).map(|m| m.name.clone()),
+        };
+        change(&mut s, json!("  Sweep  ")).unwrap();
+        assert_eq!(held(&s).as_deref(), Some("Sweep"), "{edit}: the new name without the spaces round it");
+        change(&mut s, json!("   ")).unwrap();
+        assert_eq!(held(&s).as_deref(), Some("Sweep"), "{edit}: blank text keeps the name");
+    }
+}
+
 #[test]
 fn ambiguous_motion_item_names_are_refused_without_changing_the_session() {
     for (create, delete, key, kind, params) in [
@@ -1111,6 +1157,23 @@ fn a_study_leaves_a_suppressed_joint_as_it_was() {
     // Unsuppressed, the study moves it.
     run(&mut s, "motion.play", json!({"study": "Push", "step": 10}));
     assert!((b_x(&s) - 40.0).abs() < 1e-6, "{}", b_x(&s));
+}
+
+/// Two keys for one joint value used to be taken, the later winning without a word, however the
+/// joint was named. The refusal names the study and the two keys, and a saved study stays as it was.
+#[test]
+fn a_study_refuses_two_keys_for_one_joint_value() {
+    let mut s = rail();
+    let id = s.doc.assembly.joints.iter().find(|j| j.name == "Rail").map(|j| j.id).unwrap_or(0);
+    let keys = json!([{"joint": "Rail", "points": [[0, 10], [10, 30]]}, {"joint": id, "index": 0, "points": [[0, 0], [10, 5]]}]);
+    let e = s.execute("motion.study", &json!({"name": "Push", "steps": 10, "keys": keys.clone()})).unwrap_err().to_string();
+    assert!(e.contains("`Push`") && e.contains("keys 1 and 2") && e.contains("`Rail`"), "{e}");
+    assert!(s.doc.assembly.studies.is_empty(), "a refused study is not saved");
+    // Editing a saved study names it too, and leaves it as it was.
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 10, "keys": [{"joint": "Rail", "points": [[0, 10], [10, 30]]}]}));
+    let e = s.execute("motion.study", &json!({"study": "Push", "keys": keys})).unwrap_err().to_string();
+    assert!(e.contains("`Push`") && e.contains("keys 1 and 2"), "{e}");
+    assert_eq!(s.doc.assembly.studies.first().map(|m| m.keys.len()), Some(1));
 }
 
 /// A part kept at the mirror image of a moving part follows it through a study wherever the study
@@ -2632,6 +2695,33 @@ fn motion_play_records_pending_joint_bases_across_steps_contact_and_errors() {
     assert!(s.pending_joint_bases.is_empty());
     assert!(s.execute("motion.play", &json!({"study": "Missing", "step": 10})).is_err());
     assert!(s.pending_joint_bases.is_empty());
+}
+
+/// A key's `index` of -1, 1.5 or "1" was read as 0, so the study keyed the joint's angle while the
+/// caller meant its distance (or something else).
+#[test]
+fn a_key_index_that_is_no_whole_number_is_refused_not_read_as_the_first_value() {
+    let mut s = Session::default();
+    for (name, x) in [("A", 0), ("B", 20)] {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": name}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]}));
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let a = occ(&s, "A");
+    run(&mut s, "occurrence.ground", json!({"occurrence": a, "grounded": true}));
+    run(&mut s, "joint.create", json!({"type": "cylindrical", "a": {"face": [10, 5, 5]}, "b": {"face": [20, 5, 5]}, "name": "Cyl"}));
+    for index in [json!(-1), json!(1.5), json!(-0.5), json!("1"), json!(null), json!(true), json!(1e19), json!(2.9999999999)] {
+        let p = json!({"name": "Slide", "keys": [{"joint": "Cyl", "index": index, "points": [[0, 0], [100, 5]]}]});
+        let e = s.execute("motion.study", &p).unwrap_err().to_string();
+        assert!(e.contains("`index` must be a whole number of 0 or more"), "{index}: {e}");
+        assert!(s.doc.assembly.studies.is_empty(), "{index} left a study behind");
+    }
+    // Whole numbers still work, and a key left without an index keys the first value.
+    run(&mut s, "motion.study", json!({"name": "Slide", "keys": [{"joint": "Cyl", "index": 1, "points": [[0, 0], [100, 5]]}]}));
+    assert_eq!(s.doc.assembly.studies[0].keys[0].index, 1);
+    run(&mut s, "motion.study", json!({"name": "Turn", "keys": [{"joint": "Cyl", "points": [[0, 0], [100, 90]]}]}));
+    assert_eq!(s.doc.assembly.studies[1].keys[0].index, 0);
 }
 
 #[test]
@@ -5918,6 +6008,32 @@ fn a_cable_body_follows_its_route_as_the_hinge_turns_and_keeps_its_length() {
     // Saved and opened again, the body is rebuilt the same.
     let reopened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
     assert!(reopened.features.iter().any(|f| matches!(f.kind, solidcraft_doc::FeatureKind::CableBody { route, .. } if route == id)));
+}
+
+/// A joint drive rebuilds only the cables whose anchors it moves: a cable across the hinge made
+/// first does not rebuild a cable after it that lies on the base alone. A robot's legs carry
+/// dozens of cables; every one rebuilt for each drive took seconds.
+#[test]
+fn a_joint_drive_rebuilds_only_the_cables_it_moves() {
+    let mut s = lid();
+    let across = run(&mut s, "route.create", json!({"name": "Across", "anchors": lid_cable(false), "cut_length": 62.2, "od": 4}));
+    run(&mut s, "route.body", json!({"route": across["route"], "body_name": "Cable"}));
+    let still = json!([{"occurrence": "Base", "point": [-20, -50, -6]}, {"occurrence": "Base", "point": [10, -50, -6]}]);
+    let still = run(&mut s, "route.create", json!({"name": "Still", "anchors": still, "od": 3}));
+    run(&mut s, "route.body", json!({"route": still["route"], "body_name": "Still cable"}));
+    let still_at = |s: &Session| crate::kernel::measure(&s.model.state().body("Still cable").unwrap().body).unwrap().centroid;
+    let (_, shut) = cable_measure(&s);
+    let lying = still_at(&s);
+    run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 90}));
+    assert_eq!(s.model.last_recomputed, 1, "only the cable across the hinge is laid again");
+    let (_, open) = cable_measure(&s);
+    assert!((open - shut).len() > 5.0, "the cable across the hinge moved with the lid: {shut:?} → {open:?}");
+    assert!((still_at(&s) - lying).len() < 1e-9, "the base's own cable stayed where it was");
+    // Back at the pose it was built at, the cable is where it was.
+    run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 0}));
+    let (_, again) = cable_measure(&s);
+    assert!((again - shut).len() < 1e-6, "{shut:?} → {again:?}");
+    assert!((still_at(&s) - lying).len() < 1e-9);
 }
 
 #[test]

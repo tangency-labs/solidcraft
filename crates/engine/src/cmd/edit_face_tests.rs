@@ -273,3 +273,178 @@ fn locked_points_and_hostile_moves_are_refused() {
     }
     assert_eq!(net(&mut s).1, before, "nothing changed");
 }
+
+/// Edit Face in Form mode: a box's top opens as a cage of its net; its points dragged up by 2
+/// with Form mode's own drag, Finish adds the Edit Face (the walls follow: 1200 mm^3) and closes
+/// the Form. The cage's topology stays the net's: a topology tool is refused. Cancel changes
+/// nothing.
+#[test]
+fn form_mode_opens_a_face_s_net_and_finish_adds_the_edit() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Box"}));
+    let top = [5.0, 5.0, 10.0];
+    let asked = s.execute("form.edit_face", &json!({"face": top, "body": "Box"}));
+    assert!(asked.is_err_and(|e| e.to_string().contains("Convert to freeform")), "a plane opens only through Convert to freeform");
+    let opened = run(&mut s, "form.edit_face", json!({"face": top, "body": "Box", "freeform": true}));
+    let points: Vec<[f64; 3]> = serde_json::from_value(opened["points"].clone()).unwrap();
+    assert!(points.len() >= 4 && points.iter().all(|p| (p[2] - 10.0).abs() < 1e-9), "{points:?}");
+    let refused_tool = s.execute("form.prototype.topology", &json!({"tool": "subdivide", "faces": [0]}));
+    assert!(refused_tool.is_err_and(|e| e.to_string().contains("control net")));
+    // Make Circular repeats the cage round an axis: refused like Make Symmetric, straight away
+    // and as a tool preview.
+    let circular = s.execute("form.prototype.make_circular", &json!({"axis": 2, "sectors": 8}));
+    assert!(circular.is_err_and(|e| e.to_string().contains("control net")));
+    run(&mut s, "form.prototype.tool.begin", json!({}));
+    let previewed = s.execute("form.prototype.tool.preview", &json!({"make_circular": {"axis": 2, "sectors": 8}}));
+    assert!(previewed.is_err_and(|e| e.to_string().contains("control net")));
+    // Finish with a tool preview open is refused, as Finish Form is, and leaves the session open.
+    let finished = s.execute("form.prototype.commit", &json!({}));
+    assert!(finished.is_err_and(|e| e.to_string().contains("apply or cancel the active Form tool")));
+    assert!(s.forms_prototype.as_ref().is_some_and(|f| f.edit_face.is_some()));
+    run(&mut s, "form.prototype.tool.cancel", json!({}));
+    let ids: Vec<usize> = (0..points.len()).collect();
+    let raised: Vec<[f64; 3]> = points.iter().map(|p| [p[0], p[1], p[2] + 2.0]).collect();
+    run(&mut s, "form.prototype.set_vertices", json!({"vertices": ids, "positions": raised}));
+    run(&mut s, "form.prototype.commit", json!({}));
+    assert!(s.forms_prototype.is_none(), "Finish closes the Form");
+    let v = volume(&s, "Box");
+    assert!((v - 1200.0).abs() <= 1e-6 * 1200.0, "{v}");
+    assert!(s.doc.features.iter().any(|f| matches!(f.kind, solidcraft_doc::FeatureKind::EditFace { .. })));
+
+    let mut c = Session::default();
+    run(&mut c, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Box"}));
+    run(&mut c, "form.edit_face", json!({"face": top, "body": "Box", "freeform": true}));
+    run(&mut c, "form.prototype.close", json!({}));
+    assert_eq!(c.doc.features.len(), 1, "Cancel adds nothing");
+    assert!((volume(&c, "Box") - 1000.0).abs() < 1e-9);
+}
+
+/// Edit Face in Form mode on a box inside a component whose placement is moved 50 mm along X and
+/// turned 30 degrees about Z: opened from a world point on its shown top, the cage lies on the
+/// shown top; its points raised 2 and Finish adds the Edit Face to that body (1200 mm^3), the
+/// root body beside it unchanged.
+#[test]
+fn form_mode_edits_a_face_of_a_moved_and_turned_occurrence() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-40, -40, 0], "length": 10, "width": 10, "height": 10, "body_name": "Other"}));
+    let occurrence = run(&mut s, "component.create", json!({"name": "Part"}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Box"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "space": "world", "translate": [50, 0, 0], "move_grounded": true}));
+    run(
+        &mut s,
+        "occurrence.move",
+        json!({"occurrence": occurrence, "space": "world", "axis": [0, 0, 1], "angle": "30 deg", "origin": [50, 0, 0], "move_grounded": true}),
+    );
+    let frames = s.body_frames();
+    let (shown, _, frame) = frames.iter().find(|(_, own, _)| own == "Box").expect("the placed box").clone();
+    let top = solidcraft_doc::apply_point(&frame, solidcraft_kernel::api::record::Vec3::new(5.0, 5.0, 10.0));
+    assert!((top.x - 50.0).abs() > 1.0, "the box is shown away from its own frame: {top:?}");
+    let opened = run(&mut s, "form.edit_face", json!({"face": [top.x, top.y, top.z], "body": shown, "freeform": true}));
+    let points: Vec<[f64; 3]> = serde_json::from_value(opened["points"].clone()).unwrap();
+    // The cage is on the shown top: each point is a corner of it, in the world.
+    let corners: Vec<_> = [[0.0, 0.0], [10.0, 0.0], [0.0, 10.0], [10.0, 10.0]]
+        .iter()
+        .map(|[x, y]| solidcraft_doc::apply_point(&frame, solidcraft_kernel::api::record::Vec3::new(*x, *y, 10.0)))
+        .collect();
+    assert!(points.iter().all(|p| (p[2] - 10.0).abs() < 1e-9), "on the top's plane: {points:?}");
+    let near_corner = points.iter().filter(|p| corners.iter().any(|c| (c.x - p[0]).abs() < 1e-9 && (c.y - p[1]).abs() < 1e-9)).count();
+    assert_eq!(near_corner, 4, "the net's corners are the shown top's corners: {points:?}");
+    let ids: Vec<usize> = (0..points.len()).collect();
+    let raised: Vec<[f64; 3]> = points.iter().map(|p| [p[0], p[1], p[2] + 2.0]).collect();
+    run(&mut s, "form.prototype.set_vertices", json!({"vertices": ids, "positions": raised}));
+    run(&mut s, "form.prototype.commit", json!({}));
+    assert!(s.forms_prototype.is_none(), "Finish closes the Form");
+    let v = volume(&s, &shown);
+    assert!((v - 1200.0).abs() <= 1e-6 * 1200.0, "{v}");
+    assert!((volume(&s, "Other") - 1000.0).abs() < 1e-9, "the root body is unchanged");
+}
+
+/// Edit Face in Form mode on the second placement of a part placed twice, the copy 30 mm along X:
+/// opened at the copy's top (named, and again unnamed), the cage lies on the copy's top (x 30 to
+/// 40), not on the first placement's; its points raised 2 and Finish edits the part (1200 mm^3 in
+/// both placements).
+#[test]
+fn form_mode_places_the_cage_on_the_placement_picked() {
+    for named in [true, false] {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Box"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [30, 0, 0]}));
+        let copy = "Box (Part:2)";
+        let mut p = json!({"face": [35, 5, 10], "freeform": true});
+        if named {
+            p["body"] = json!(copy);
+        }
+        let opened = run(&mut s, "form.edit_face", p);
+        let points: Vec<[f64; 3]> = serde_json::from_value(opened["points"].clone()).unwrap();
+        assert!(!points.is_empty());
+        assert!(
+            points.iter().all(|p| (30.0 - 1e-9..=40.0 + 1e-9).contains(&p[0]) && (p[2] - 10.0).abs() < 1e-9),
+            "named={named}: the cage is on the copy's top: {points:?}"
+        );
+        for x in [30.0, 40.0] {
+            assert!(points.iter().any(|p| (p[0] - x).abs() < 1e-9), "named={named}: a cage point at x {x}: {points:?}");
+        }
+        let ids: Vec<usize> = (0..points.len()).collect();
+        let raised: Vec<[f64; 3]> = points.iter().map(|p| [p[0], p[1], p[2] + 2.0]).collect();
+        run(&mut s, "form.prototype.set_vertices", json!({"vertices": ids, "positions": raised}));
+        run(&mut s, "form.prototype.commit", json!({}));
+        assert!(s.forms_prototype.is_none(), "Finish closes the Form");
+        for body in ["Box", copy] {
+            let v = volume(&s, body);
+            assert!((v - 1200.0).abs() <= 1e-6 * 1200.0, "named={named} {body}: {v}");
+        }
+    }
+}
+
+/// A cylinder's side in Form mode: its seam twins are one cage point each, so the cage closes
+/// round; the top row's points dragged out from the axis by half the radius make the frustum
+/// (pi h (r^2 + r R + R^2) / 3), the cap following.
+#[test]
+fn form_mode_widens_a_cylinder_s_top_into_a_frustum() {
+    use std::f64::consts::PI;
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 20, "base": [0, 0, 0], "axis": "Z", "body_name": "Can"}));
+    let net_points = edit_points(&mut s, "Can", [10.0, 0.0, 10.0]).len();
+    let opened = run(&mut s, "form.edit_face", json!({"face": [10, 0, 10], "body": "Can", "freeform": true}));
+    let points: Vec<[f64; 3]> = serde_json::from_value(opened["points"].clone()).unwrap();
+    assert!(points.len() < net_points, "the seam twins are one point: {} of {net_points}", points.len());
+    let (ids, out): (Vec<usize>, Vec<[f64; 3]>) =
+        points.iter().enumerate().filter(|(_, p)| (p[2] - 20.0).abs() < 1e-9).map(|(i, p)| (i, [1.5 * p[0], 1.5 * p[1], p[2]])).unzip();
+    run(&mut s, "form.prototype.set_vertices", json!({"vertices": ids, "positions": out}));
+    run(&mut s, "form.prototype.commit", json!({}));
+    let frustum = PI * 20.0 * (100.0 + 150.0 + 225.0) / 3.0;
+    let v = volume(&s, "Can");
+    assert!((v - frustum).abs() <= 1e-6 * frustum, "{v} {frustum}");
+}
+
+/// A cylinder's side in Form mode, every point scaled 1.5x out from the axis: a move of the whole
+/// cage that is not rigid, kept as the Form's placement. The session stays an Edit Face through
+/// it and through Undo and Redo, and Finish adds one Edit Face (no Form): the side at radius 15,
+/// the caps following, pi 15^2 20.
+#[test]
+fn form_mode_keeps_the_edit_face_through_a_whole_cage_scale_and_its_undo() {
+    use std::f64::consts::PI;
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 20, "base": [0, 0, 0], "axis": "Z", "body_name": "Can"}));
+    let opened = run(&mut s, "form.edit_face", json!({"face": [10, 0, 10], "body": "Can", "freeform": true}));
+    let points: Vec<[f64; 3]> = serde_json::from_value(opened["points"].clone()).unwrap();
+    let ids: Vec<usize> = (0..points.len()).collect();
+    let out: Vec<[f64; 3]> = points.iter().map(|p| [1.5 * p[0], 1.5 * p[1], p[2]]).collect();
+    run(&mut s, "form.prototype.set_vertices", json!({"vertices": ids, "positions": out}));
+    let editing = |s: &Session| s.forms_prototype.as_ref().is_some_and(|f| f.edit_face.is_some());
+    assert!(editing(&s), "a whole-cage scale keeps the Edit Face");
+    run(&mut s, "form.prototype.undo", json!({}));
+    assert!(editing(&s), "Undo keeps the Edit Face");
+    run(&mut s, "form.prototype.redo", json!({}));
+    assert!(editing(&s), "Redo keeps the Edit Face");
+    run(&mut s, "form.prototype.commit", json!({}));
+    assert!(s.forms_prototype.is_none(), "Finish closes the Form");
+    assert!(s.doc.features.iter().any(|f| matches!(f.kind, solidcraft_doc::FeatureKind::EditFace { .. })));
+    assert!(!s.doc.features.iter().any(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Form { .. })), "no ordinary Form");
+    let cylinder = PI * 225.0 * 20.0;
+    let v = volume(&s, "Can");
+    assert!((v - cylinder).abs() <= 1e-6 * cylinder, "{v} {cylinder}");
+}
