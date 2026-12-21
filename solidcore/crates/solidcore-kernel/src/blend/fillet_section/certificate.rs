@@ -2630,26 +2630,52 @@ fn vat(v: &VSer<Ivl>, q: usize, i: usize, k: usize) -> Ivl {
     v.a.get(q).map_or(IZ, |c| c.at(i, k))
 }
 
-/// `sm_GnRowTermsOver`: the row terms over one piece, folded into `rt` (largest X, Y, R;
-/// least W); `false` where w's enclosure or a term is not proved. `f`, `centre`: the
-/// feet's and V's series over the piece (to order `K = 4 + SM_GN_TAYLOR` in s); `fm`,
-/// `cm`: at its middle (to K - 1); `d`: s less the middle over the piece.
-#[allow(clippy::too_many_arguments)]
-pub fn gn_row_terms_over(
-    k: &Kernel,
-    vary: &mut GnVarying,
+/// The equal area thumbweight over a piece: an interval that holds, for every s of the
+/// piece, the root w of `I(w) = Tg(s)` (`tg0`, the target's enclosure over the piece), by
+/// interval Newton about the float root `guess` on intervals of w widened from it; `None`
+/// where no step proves it (from `sm_GnRowTermsOver`, shared with the volume enclosure,
+/// #13644).
+pub(crate) fn gn_w_root(k: &Kernel, cells: &mut GnAreaCells, guess: f64, tg0: Ivl) -> Option<Ivl> {
+    let phi = cells.at(k, guess) - tg0;
+    let mut rho = 1.0e-12 * (1.0 + guess.abs());
+    for _ in 0..40 {
+        let w = Ivl::new(guess - rho, guess + rho);
+        if w.hi >= 1.0 {
+            return None;
+        }
+        // `held`: the interval (holding w, so the guess) over which `d1` holds I'; off the
+        // cells' grid the wider one the sum is kept by (#13383), where the root's
+        // interval Newton test is taken: `nn` inside it holds the root for every s
+        let (series, held) = cells.over_held(k, w);
+        let d1 = series.at(1);
+        if d1.hi < 0.0 {
+            let nn = Ivl::from(guess) - phi / d1;
+            if nn.lo > held.lo && nn.hi < held.hi {
+                return Some(nn);
+            }
+        }
+        rho *= 4.0;
+    }
+    None
+}
+
+/// `x = (F1 - V).(F2 - V) / (r1 r2)`, the cosine of the angle between the ball's radii to
+/// its contacts (offsets `r`), as a series in s over a piece, in its Taylor form at the
+/// piece's middle ([`centred`]) over `d`, s less the middle: its coefficients to order
+/// `K - 1` at the middle from the feet's and V's series there (`fm`, `cm`), its coefficient
+/// of order `K = 4 + SM_GN_TAYLOR` from theirs over the piece (`f`, `centre`). Taken about
+/// the middle, the feet and V keep the travel they share along the piece (from
+/// `sm_GnRowTermsOver`, shared with the volume enclosure, #13644).
+#[must_use]
+pub(crate) fn gn_wedge_cos_over(
     f: &[VSer<Ivl>; 2],
     centre: &VSer<Ivl>,
     fm: &[VSer<Ivl>; 2],
     cm: &VSer<Ivl>,
+    r: [f64; 2],
     d: Ivl,
-    guess: f64,
-    bar: &GnSectionFormT<Ivl>,
-    o: [f64; 3],
-    rt: &mut GnRowTerms,
-) -> bool {
+) -> Tay<Ivl> {
     const K: usize = 4 + TAYLOR;
-    let n = vary.n;
     let [f0, f1] = f;
     let [fm0, fm1] = fm;
     // x = (F1 - V).(F2 - V) / (r1 r2): at the middle to order K - 1, over the piece at
@@ -2673,43 +2699,40 @@ pub fn gn_row_terms_over(
             }
         }
     }
-    let [r1, r2] = vary.r;
+    let [r1, r2] = r;
     let inv_rr = Ivl::from(1.0) / (Ivl::from(r1) * Ivl::from(r2));
     for xi in &mut x_mid {
         *xi = *xi * inv_rr;
     }
     x_top = x_top * inv_rr;
-    let u = gn_half_angle(&centred(&x_mid, x_top, K, d));
+    centred(&x_mid, x_top, K, d)
+}
+
+/// `sm_GnRowTermsOver`: the row terms over one piece, folded into `rt` (largest X, Y, R;
+/// least W); `false` where w's enclosure or a term is not proved. `f`, `centre`: the
+/// feet's and V's series over the piece (to order `K = 4 + SM_GN_TAYLOR` in s); `fm`,
+/// `cm`: at its middle (to K - 1); `d`: s less the middle over the piece.
+#[allow(clippy::too_many_arguments)]
+pub fn gn_row_terms_over(
+    k: &Kernel,
+    vary: &mut GnVarying,
+    f: &[VSer<Ivl>; 2],
+    centre: &VSer<Ivl>,
+    fm: &[VSer<Ivl>; 2],
+    cm: &VSer<Ivl>,
+    d: Ivl,
+    guess: f64,
+    bar: &GnSectionFormT<Ivl>,
+    o: [f64; 3],
+    rt: &mut GnRowTerms,
+) -> bool {
+    const K: usize = 4 + TAYLOR;
+    let n = vary.n;
+    let u = gn_half_angle(&gn_wedge_cos_over(f, centre, fm, cm, vary.r, d));
     let tg = gn_target(&u);
-    let phi = vary.cells.at(k, guess) - tg.at(0);
-    let mut w0 = IZ;
-    let mut root = false;
-    let mut rho = 1.0e-12 * (1.0 + guess.abs());
-    let mut it = 0;
-    while it < 40 && !root {
-        let w = Ivl::new(guess - rho, guess + rho);
-        let below_one = w.hi < 1.0;
-        if !below_one {
-            break;
-        }
-        // `held`: the interval (holding w, so the guess) over which `d1` holds I'; off the
-        // cells' grid the wider one the sum is kept by (#13383), where the root's
-        // interval Newton test is taken: `nn` inside it holds the root for every s
-        let (series, held) = vary.cells.over_held(k, w);
-        let d1 = series.at(1);
-        if d1.hi < 0.0 {
-            let nn = Ivl::from(guess) - phi / d1;
-            if nn.lo > held.lo && nn.hi < held.hi {
-                w0 = nn;
-                root = true;
-            }
-        }
-        it += 1;
-        rho *= 4.0;
-    }
-    if !root {
+    let Some(w0) = gn_w_root(k, &mut vary.cells, guess, tg.at(0)) else {
         return false;
-    }
+    };
     let [w_lo, w_hi] = rt.w;
     rt.w = [cmin(w_lo, w0.lo), cmax(w_hi, w0.hi)];
     let over_w0 = vary.cells.over(k, w0);
@@ -2780,6 +2803,25 @@ pub fn gn_row_terms_over(
 
 /// The arc's homogeneous rows `H[j][q]` and weights `W[j]` ([`arc_rows`]).
 pub type ArcRows<S, const N: usize = { TAY + 1 }> = ([[TayN<S, N>; 3]; 3], [TayN<S, N>; 3]);
+
+/// The displacement from the ball centre to the touch circle centre, along the ball's
+/// velocity. It is the projection of the first rail's radius onto the tangent.
+pub(super) fn touch_offset<S: TayScalar + GnScalar, const N: usize>(
+    radius: &[TayN<S, N>; 3],
+    tangent: &[TayN<S, N>; 3],
+) -> Option<[TayN<S, N>; 3]> {
+    let mut dd = TayN::<S, N>::zero();
+    let mut bd = TayN::<S, N>::zero();
+    for (&dq, &bq) in tangent.iter().zip(radius) {
+        dd = dd + dq * dq;
+        bd = bd + bq * dq;
+    }
+    if !dd.at(0).is_positive() {
+        return None;
+    }
+    let along = bd / dd;
+    Some(tangent.map(|dq| along * dq))
+}
 
 /// `sm_ArcRows` (cc08236): the ball's circle as rows: the rational quadratic arc from the
 /// rail `rho1` to `rho2` about the ball's centre `m`, its control points `rho1, P1, rho2`
@@ -2950,18 +2992,13 @@ fn arc_terms_of<S: OverPiece>(
 ) -> ArcTerms {
     let [rho0, rho1] = rho;
     if let Some(dm) = dm {
-        let mut dd = Tay::<S>::zero();
-        let mut bd = Tay::<S>::zero();
-        for ((&dq, &mq), &r0q) in dm.iter().zip(&mc).zip(rho0) {
-            dd = dd + dq * dq;
-            bd = bd + (r0q - mq) * dq;
-        }
-        if !dd.at(0).is_positive() {
+        let [a, b, c] = *rho0;
+        let [x, y, z] = mc;
+        let Some(offset) = touch_offset(&[a - x, b - y, c - z], dm) else {
             return ArcTerms::UNPROVED;
-        }
-        let kk = bd / dd;
-        for (mq, &dq) in mc.iter_mut().zip(dm) {
-            *mq = *mq + kk * dq;
+        };
+        for (mq, dq) in mc.iter_mut().zip(offset) {
+            *mq = *mq + dq;
         }
     }
     let Some((h, w)) = arc_rows(rho0, rho1, &mc, o) else {

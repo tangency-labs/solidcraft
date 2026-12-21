@@ -11,7 +11,8 @@ with other workbenches or of general downstream kernel robustness.
 ## Try it
 
 In the **Surface** tab, choose **Forms** to create a primitive, **Form Pipe**
-for a sketch/edge path, or **Form Surface** for an existing CAD face. The
+for a sketch/edge path, **Form Extrude** for a closed sketch or edge profile,
+or **Form Surface** for an existing CAD face. The
 primitive selector offers Box, Cylinder, Quadball, Sphere, Pipe, Plane, Torus
 and Tube.
 
@@ -393,8 +394,32 @@ Both sides must have the same layout, and the plane must lie between them: when
 it cuts into the kept side, move the plane or keep the other side. The symmetry
 row shows a plane other than the Form's own three as **Other plane**.
 
-Make symmetric works on an unrefined Form without Match or Form Surface, and
-Apply is one Undo step.
+**Make circular…** repeats the cage around an axis, for spinners, cowls and
+hubs: edit one sector and the others follow. Choose one of the Form's own axes
+or a construction axis, the number of **Sectors** (2 to 64), and what is kept:
+the **Average of all sectors**, or the **Sector of the selected point**, the
+one centred on the point selected when the tool opened. Points on the axis then
+move only along it. A layout that does not repeat that many times is refused
+with the counts that do fit: a cylinder's square end caps repeat two or four
+times around, a tube with eight points around its ring two, four or eight times.
+A cage of many hundred points is refused without those counts. A result that
+would fold is refused too, as with an axis far off the middle: a face that
+would face the other way than all of its copies did, with three or more sectors
+an edge that would run across the axis, or a face the axis passes through that
+is not its own copy. So is one in which points that belong around the axis
+would meet their copies on it, with no neighbouring point to show where they
+belong. Faces are not tested against each other, so copies that overlap
+anywhere else are made as they are; the preview shows them before Apply. The
+symmetry row shows **Circular** with the sector count; choose **Off** to turn
+it off.
+
+Both tools work on an unrefined Form without Match or Form Surface, and Apply is
+one Undo step.
+
+A saved circular symmetry has to be the cage's own: every point's partner one
+sector further around, with the faces and creases to match. A design in which
+it is not, which no command writes, opens with that Form's symmetry turned off
+and a warning that names the Form.
 
 ### Freeze
 
@@ -409,21 +434,23 @@ follows its free neighbours, and an edit that adds faces at a frozen point keeps
 the point but changes the surface there.
 
 A tool that would move or remove a frozen point, such as Delete of its face, a
-Weld that merges it, Make symmetric where it has to move it or a dimension
-change, is refused and names the point. Tools that leave it in place keep it
-frozen, also when they renumber the points: Delete of another face, Extrude,
-Insert Edge and Bridge. Thicken cannot move a frozen point, because it leaves
-the points of the sheet where they are and builds the second skin from new ones.
-Make symmetric also freezes the mirror partners of the frozen points. Unweld
-keeps each frozen point in the part it lands in, and a point on the cut stays
-frozen on both sides. Weld refuses another Form that has frozen points; unfreeze
-them there first. Refine adds a finer level; the frozen points keep their place
-on the coarser level, and the surface does not change.
+Weld that merges it, Make symmetric or Make circular where it has to move it or
+a dimension change, is refused and names the point. Tools that leave it in place
+keep it frozen, also when they renumber the points: Delete of another face,
+Extrude, Insert Edge and Bridge. Thicken cannot move a frozen point, because it
+leaves the points of the sheet where they are and builds the second skin from
+new ones. Make symmetric also freezes the mirror partners of the frozen points,
+and Make circular all their turned copies. Unweld keeps each frozen point in the
+part it lands in, and a point on the cut stays frozen on both sides. Weld
+refuses another Form that has frozen points; unfreeze them there first. Refine
+adds a finer level; the frozen points keep their place on the coarser level, and
+the surface does not change.
 
 Moving or scaling the whole Form, by Place or by moving all its points, takes
 frozen points along (Pull leaves frozen points out, so it never moves them all), and so does a support that Match or a Form Surface follows
 when it changes. With symmetry on, a point and its mirror partner freeze and
-unfreeze together. **Unfreeze** and **Unfreeze all** free them again. Each
+unfreeze together; with circular symmetry, a point and all its turned copies
+around the axis. **Unfreeze** and **Unfreeze all** free them again. Each
 change is one Undo step, and the frozen points are saved with the Form. Freezing
 a point of a Form Pipe stops it from following its path, like any other
 sculpting.
@@ -500,6 +527,56 @@ curves or CAD edges, with per-chain overrides, closed loops and supported
 junctions. Sculpting a pipe freezes its cage until explicit regeneration
 replaces it.
 
+Form Extrude starts a Form from one closed, flat profile of sketch curves or
+CAD edges and moves it along the normal of its plane: a sketch's own normal,
+or for CAD edges the normal the loop runs anticlockwise about. A negative
+distance goes the other way, and **Symmetric** splits the distance to both
+sides. **Around** sets the segments around the profile: their points are set
+on the profile at equal lengths between its corners, and the cage is solved so
+that the Form's surface passes through them. **Along** sets the segments along
+the distance. The profile is followed from the exact form of its curves, so
+the points lie within 0.001 mm of it, from a sketch as from CAD edges. A
+corner is where two curves meet, or two pieces of one curve such as the
+straight spans of a control point spline of degree 1 or the two sides of a
+kink in an edge, never on a curved stretch. One that turns by more than the
+**Corner angle** takes a point of its own and stays a sharp edge along the
+distance. **Close ends** fills each end with one grid of quads behind a sharp
+rim, so that the ends are flat and the Form finishes to a solid; it takes an
+even number of segments and raises an odd one by one. Like a pipe, the cage
+follows its source until it is sculpted, and regenerating replaces the
+sculpted cage.
+
+Form Extrude refuses a profile that is open, branches, has more than one loop
+(a hole inside an outline), does not lie in one plane, or crosses or touches
+itself, with open and with closed ends. Two parts of a curved profile that
+touch are refused wherever its points fall, and two that stay more than 0.0011
+mm apart are not; in between it depends on where the points fall. A thin tip,
+such as a trailing edge, is no touch, and neither is a part that stays within
+about 0.0015 mm of another all the way to the tip where they meet. A profile
+is at most 128 sketch curves or edges: draw a run of many short lines, such as
+an imported airfoil, as one spline through its points. A curve of a 3D sketch
+that is known only as points, such as one taken from a mesh body, is refused:
+draw the curve, or pick the edges of a body. The cage has at most 1875 faces,
+those of closed ends included, so the largest numbers of segments do not go
+together: with open ends 125 around the profile take 15 along the distance. In
+the panel the profile is one closed loop of whole curves of the chosen sketch,
+or picked CAD edges. The only such loop of a sketch is taken at once; of
+several, choose one under **Loop**, and in a 2D sketch the viewport outlines
+the chosen one. **Loop** also shows when the Form's own curves are no loop of
+its sketch any more. An outline that other curves cross or cut into regions,
+such as two overlapping circles or a rib with a spar line across it, is not
+offered, and one that another curve touches can drop out as well; a line that
+only runs into an outline from inside leaves it whole. A sketch in which the
+panel finds no such loop is given whole, and the command says why it is not
+one. The command also takes a list of curves.
+Closed ends are refused for a profile with a sharp corner that turns inward,
+such as an L or a T, and where no grid of quads fills the outline
+without folding: clear **Close ends** and close the Form with Fill Hole. The
+grid's four corners go where the outline turns. On an outline of straight
+sides whose corners cannot all be corners of the grid, such as a triangle, one
+lies on a side; Finish is then slower and can ask for a larger CAD fit
+tolerance.
+
 Preferences on the Design page control greedy selection, mesh feedback while
 dragging, the interactive fit tolerance, adjacent-face matching and the
 editable Surface face grid. Saved features retain their own source data.
@@ -529,9 +606,10 @@ file pickers; their host UI supplies file paths. Useful entry points are:
 | `form.prototype.insert_edge`, `form.prototype.insert_points`, `form.prototype.insert_loop` | Insert topology |
 | `form.prototype.match` | Associate an opening with CAD support |
 | `form.prototype.symmetry`, `form.prototype.make_symmetric` | Mirror about the Form's planes, or make a cage symmetric about any plane |
+| `form.prototype.make_circular` | Repeat a cage around an axis and keep circular symmetry |
 | `form.prototype.pull` | Move Form points onto a CAD body, optionally an offset off it |
 | `form.prototype.freeze` | Freeze or unfreeze points so that edits leave them where they are |
-| `form.surface`, `form.pipe` | Start source-driven Forms |
+| `form.surface`, `form.pipe`, `form.extrude` | Start source-driven Forms |
 | `form.prototype.commit`, `form.prototype.close` | Finish or discard editing |
 | `form.prototype.finish_options` | Stage the CAD tolerance and output operation |
 | `form.edit` | Reopen a saved Form feature |
@@ -550,7 +628,10 @@ an active Form for export does not finish or mutate the live editor.
 
 - With symmetry on, Insert Point, Bridge, Weld, Unweld, refined Erase and Fill,
   Collapse, New cap, derived caps, trim walls and Form Surface stay unavailable.
-  Make symmetric does not add or remove points.
+  Circular symmetry also refuses Match and refined Insert Loop, and does not
+  keep a mirror inside each sector. With as many sectors as faces around the
+  axis, a side face touches its own copies, so it extrudes along the axis only.
+  Make symmetric and Make circular do not add or remove points.
 - Pull is a one-off edit: the Form keeps no reference to the target, so it
   does not follow when the body changes; pull again. Whether the Form keeps the
   offset between the points is told only for a Form evaluated straight from its
