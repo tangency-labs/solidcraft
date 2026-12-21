@@ -1,17 +1,18 @@
-//! Weld symbols on a sheet (#33763): each weld annotation of the views drawn, in view-local paper
-//! millimetres as the centre marks are ([`super::marks`]), so the sheet moves them with their view.
-//! The symbol's strokes, fills and lettering are [`Weld::draw`]'s; its leader and filled arrowhead
-//! are the paper leader's ([`Leader`]), from the elbow to what it welds as a GD&T frame's is
-//! ([`super::gdt::leader_end`]). A lost reference loses only the leader: the symbol stays where it
-//! is. A symbol whose lettering can't be set, or whose convention refuses its fields, has no group
-//! and says why.
+//! Manual weld symbols on a sheet (#33763): each weld annotation of the views drawn, in view-local
+//! paper millimetres as the centre marks are ([`super::marks`]), so the sheet moves them with
+//! their view. The symbol's strokes, fills and lettering are [`Weld::draw`]'s, in the convention
+//! the drawing's drafting profile draws it in now ([`drawn_convention`]); its leader and filled
+//! arrowhead are the paper leader's ([`Leader`]), from the elbow to what it welds as a GD&T
+//! frame's is ([`super::gdt::leader_end`]). A lost reference loses only the leader: the symbol
+//! stays where it is. A symbol whose lettering can't be set, or whose drawn convention refuses
+//! its fields, has no group and says why.
 
 use std::collections::BTreeMap;
 
 use solidcraft_doc::display_units::{format_number, unit_scale};
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::dimension::Status;
-use solidcraft_doc::drawing::weld::WeldAnnotation;
+use solidcraft_doc::drawing::weld::{WeldAnnotation, drawn_convention};
 use solidcraft_feature_weld::symbol_drawing as weld;
 use solidcraft_geom::drawing_view::ViewFrame;
 use solidcraft_geom::paper::annotate::{ArrowShape, Leader, Terminator};
@@ -124,7 +125,8 @@ fn draw(s: &Session, drawing: &Drawing, annotation: &WeldAnnotation, &(frame, at
     if crate::drawing_view::centre_on_another_design(drawing, annotation.view) {
         return failed("weld annotations on a view of another design are not supported yet".to_owned(), false);
     }
-    let (drawn, measured) = match draw_symbol(s, drawing, &annotation.weld, annotation.convention, wait) {
+    let convention = drawn_convention(drawing.drafting_profile(), annotation.system_b);
+    let (drawn, measured) = match draw_symbol(s, drawing, &annotation.weld, convention, wait) {
         Ok(ok) => ok,
         Err((why, pending)) => return failed(why, pending),
     };

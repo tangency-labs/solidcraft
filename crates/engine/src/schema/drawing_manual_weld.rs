@@ -1,4 +1,6 @@
-//! Contracts and replies for the weld symbol commands in `cmd/drawing_weld.rs` (#33763).
+//! Contracts and replies for the manual weld symbol commands in `cmd/drawing_manual_weld.rs`
+//! (#33763). These are a drawing view's own weld symbols, for welds that aren't modelled: they hold
+//! their [`Weld`] content, unlike a model weld's symbol (W50, #33890), which saves only its place.
 
 use std::borrow::Cow;
 
@@ -6,7 +8,7 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
-use solidcraft_feature_weld::symbol_drawing::{Convention, Weld};
+use solidcraft_feature_weld::symbol_drawing::Weld;
 
 use super::drawing_dimension::{EdgeParam, FaceParam};
 use super::drawing_view::ViewIdParam;
@@ -14,20 +16,20 @@ use super::weld::SymbolSchema;
 
 /// A weld annotation's id, in lowercase Crockford base32.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct WeldId(pub u64);
+pub struct ManualWeldId(pub u64);
 
-impl<'de> Deserialize<'de> for WeldId {
+impl<'de> Deserialize<'de> for ManualWeldId {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         match Value::deserialize(d)? {
-            Value::String(s) => solidcraft_doc::ids::decode(&s).map(WeldId).ok_or_else(|| D::Error::custom("must be a weld annotation id")),
+            Value::String(s) => solidcraft_doc::ids::decode(&s).map(ManualWeldId).ok_or_else(|| D::Error::custom("must be a weld annotation id")),
             _ => Err(D::Error::custom("must be a weld annotation id")),
         }
     }
 }
 
-impl JsonSchema for WeldId {
+impl JsonSchema for ManualWeldId {
     fn schema_name() -> Cow<'static, str> {
-        "DrawingWeldAnnotationId".into()
+        "DrawingManualWeldAnnotationId".into()
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({"description": "weld annotation id, in lowercase Crockford base32", "type": "string", "pattern": "^[0-9a-hjkmnp-tv-z]{13}$"})
@@ -39,47 +41,26 @@ impl JsonSchema for WeldId {
 /// leader's end on paper from the view's centre. Dimensions are not accepted.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
-pub enum WeldControlsParam {
+pub enum ManualWeldControlsParam {
     Edge(EdgeParam),
     Face { face: FaceParam, end: [f64; 2] },
-}
-
-/// Page position of the identification (dashed) line in ISO system A.
-#[derive(JsonSchema)]
-#[schemars(rename_all = "snake_case")]
-pub enum IdentificationLineSchema {
-    Above,
-    Below,
-}
-
-/// Drawing convention for a weld symbol: ISO 2553 system A (`iso2553_2019_a`), ISO 2553 system B
-/// (`iso2553_2019_b`), or AWS A2.4 (`aws_a2_4_2020`).
-#[derive(JsonSchema)]
-#[schemars(deny_unknown_fields)]
-pub enum ConventionSchema {
-    #[schemars(rename = "iso2553_2019_a")]
-    Iso2553_2019A { identification: IdentificationLineSchema },
-    #[schemars(rename = "iso2553_2019_b")]
-    Iso2553_2019B,
-    #[schemars(rename = "aws_a2_4_2020")]
-    AwsA2_4_2020,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
-pub struct WeldAddParams {
+pub struct ManualWeldAddParams {
     pub view: ViewIdParam,
-    pub controls: WeldControlsParam,
+    pub controls: ManualWeldControlsParam,
     /// The symbol's elbow, in millimetres of paper from the view's centre.
     pub at: [f64; 2],
     #[schemars(with = "SymbolSchema")]
     pub weld: Weld,
-    /// Drawing convention; defaults from the drawing's standard and units (`aws_a2_4_2020` for
-    /// ASME or inch/foot drawings, otherwise `{"iso2553_2019_a": {"identification": "below"}}`).
+    /// ISO 2553 system B (default false, system A): drawn only on an ISO-profile drawing — the
+    /// drawing's drafting profile otherwise decides the convention (AWS A2.4 on `asme_y14_5`), and
+    /// the choice is kept for when the profile is ISO again.
     #[serde(default)]
-    #[schemars(with = "Option<ConventionSchema>")]
-    pub convention: Option<Convention>,
+    pub system_b: Option<bool>,
     /// Check and answer without adding.
     #[serde(default)]
     pub dry_run: bool,
@@ -89,21 +70,20 @@ pub struct WeldAddParams {
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
-pub struct WeldSet {
-    pub controls: Option<WeldControlsParam>,
+pub struct ManualWeldSet {
+    pub controls: Option<ManualWeldControlsParam>,
     pub at: Option<[f64; 2]>,
     #[schemars(with = "Option<SymbolSchema>")]
     pub weld: Option<Weld>,
-    #[schemars(with = "Option<ConventionSchema>")]
-    pub convention: Option<Convention>,
+    pub system_b: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
-pub struct WeldEditParams {
-    pub weld: WeldId,
-    pub set: WeldSet,
+pub struct ManualWeldEditParams {
+    pub weld: ManualWeldId,
+    pub set: ManualWeldSet,
     #[serde(default)]
     pub dry_run: bool,
 }
@@ -111,15 +91,18 @@ pub struct WeldEditParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
-pub struct WeldParams {
-    pub weld: WeldId,
+pub struct ManualWeldParams {
+    pub weld: ManualWeldId,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
-pub struct WeldResult {
+pub struct ManualWeldResult {
     pub weld: String,
     pub view: String,
     pub record: Value,
+    /// The convention the sheet draws it in now, from the drawing's drafting profile:
+    /// `iso2553_2019_a`, `iso2553_2019_b` or `aws_a2_4_2020`.
+    pub drawn_to: String,
     /// Semantic summary of the weld symbol, when valid.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,

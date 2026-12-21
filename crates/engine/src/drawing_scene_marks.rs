@@ -311,7 +311,7 @@ pub(super) fn groups(
 ) -> Vec<Mark> {
     let mut out = super::gdt::groups(s, drawing, frames, dimensions);
     out.extend(centre_groups(s, drawing, frames, shown));
-    out.extend(super::weld::groups(s, drawing, frames, wait));
+    out.extend(super::manual_weld::groups(s, drawing, frames, wait));
     out
 }
 

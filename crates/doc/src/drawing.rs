@@ -1694,7 +1694,7 @@ impl Drawing {
             controls(&mut Arc::make_mut(d).controls, renames);
         }
         for w in self.weld_annotations.iter_mut() {
-            controls(&mut Arc::make_mut(w).controls, old, new);
+            controls(&mut Arc::make_mut(w).controls, renames);
         }
     }
 }

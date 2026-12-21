@@ -1,0 +1,50 @@
+{
+  "en": {
+    "cmd.drawing.manual_weld.add": "Add Manual Weld Symbol",
+    "cmd.drawing.manual_weld.edit": "Edit Manual Weld Symbol",
+    "cmd.drawing.manual_weld.inspect": "Inspect Manual Weld Symbol",
+    "cmd.drawing.manual_weld.remove": "Remove Manual Weld Symbol"
+  },
+  "ar": {
+    "cmd.drawing.manual_weld.add": "إضافة رمز اللحام",
+    "cmd.drawing.manual_weld.edit": "تحرير رمز اللحام",
+    "cmd.drawing.manual_weld.inspect": "فحص رمز اللحام",
+    "cmd.drawing.manual_weld.remove": "إزالة رمز اللحام"
+  },
+  "de": {
+    "cmd.drawing.manual_weld.add": "Schweißsymbol hinzufügen",
+    "cmd.drawing.manual_weld.edit": "Schweißsymbol bearbeiten",
+    "cmd.drawing.manual_weld.inspect": "Schweißsymbol prüfen",
+    "cmd.drawing.manual_weld.remove": "Schweißsymbol entfernen"
+  },
+  "he": {
+    "cmd.drawing.manual_weld.add": "הוספת סמל ריתוך",
+    "cmd.drawing.manual_weld.edit": "עריכת סמל ריתוך",
+    "cmd.drawing.manual_weld.inspect": "בדיקת סמל ריתוך",
+    "cmd.drawing.manual_weld.remove": "הסרת סמל ריתוך"
+  },
+  "ja": {
+    "cmd.drawing.manual_weld.add": "溶接記号を追加",
+    "cmd.drawing.manual_weld.edit": "溶接記号を編集",
+    "cmd.drawing.manual_weld.inspect": "溶接記号を確認",
+    "cmd.drawing.manual_weld.remove": "溶接記号を削除"
+  },
+  "ko": {
+    "cmd.drawing.manual_weld.add": "용접 기호 추가",
+    "cmd.drawing.manual_weld.edit": "용접 기호 편집",
+    "cmd.drawing.manual_weld.inspect": "용접 기호 검사",
+    "cmd.drawing.manual_weld.remove": "용접 기호 제거"
+  },
+  "vi": {
+    "cmd.drawing.manual_weld.add": "Thêm ký hiệu hàn",
+    "cmd.drawing.manual_weld.edit": "Sửa ký hiệu hàn",
+    "cmd.drawing.manual_weld.inspect": "Kiểm tra ký hiệu hàn",
+    "cmd.drawing.manual_weld.remove": "Xóa ký hiệu hàn"
+  },
+  "zh": {
+    "cmd.drawing.manual_weld.add": "添加焊接符号",
+    "cmd.drawing.manual_weld.edit": "编辑焊接符号",
+    "cmd.drawing.manual_weld.inspect": "查看焊接符号",
+    "cmd.drawing.manual_weld.remove": "删除焊接符号"
+  }
+}

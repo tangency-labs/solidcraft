@@ -80,39 +80,43 @@ fn add_edit_inspect_remove_dry_run_and_undo() {
     let before = s.drawing("test").unwrap().to_json().unwrap();
 
     // dry_run leaves document byte-identical.
-    let dry = run(&mut s, WELD_ADD, json!({"view": view, "controls": edge(top), "at": [10, 25], "weld": fillet(5.0), "dry_run": true}));
+    let dry = run(&mut s, MANUAL_WELD_ADD, json!({"view": view, "controls": edge(top), "at": [10, 25], "weld": fillet(5.0), "dry_run": true}));
     assert_eq!(dry["dry_run"], true);
     assert_eq!(dry["status"], "ok");
     assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
 
-    // Add with default convention -> iso2553_2019_a below.
-    let added = run(&mut s, WELD_ADD, json!({"view": view, "controls": edge(top), "at": [10, 25], "weld": fillet(5.0)}));
+    // Add on the default ISO profile: drawn as ISO 2553 system A, and no convention is saved.
+    let added = run(&mut s, MANUAL_WELD_ADD, json!({"view": view, "controls": edge(top), "at": [10, 25], "weld": fillet(5.0)}));
     let id = added["weld"].as_str().unwrap().to_owned();
     assert_eq!(added["status"], "ok");
-    assert_eq!(added["record"]["convention"], json!({"iso2553_2019_a": {"identification": "below"}}));
+    assert_eq!(added["drawn_to"], "iso2553_2019_a");
+    assert!(added["record"].get("convention").is_none(), "no convention saved: {}", added["record"]);
+    assert!(added["record"].get("system_b").is_none(), "system_b false is not saved: {}", added["record"]);
     assert!(added["text"].as_str().unwrap().contains("fillet"));
 
-    // Inspect returns the same record and status.
-    let inspected = run(&mut s, WELD_INSPECT, json!({"weld": id}));
+    // Inspect returns the same record, drawn convention and status.
+    let inspected = run(&mut s, MANUAL_WELD_INSPECT, json!({"weld": id}));
     assert_eq!(inspected["record"], added["record"]);
+    assert_eq!(inspected["drawn_to"], "iso2553_2019_a");
     assert_eq!(inspected["status"], "ok");
 
     // Edit dry_run leaves record unchanged.
     let after_add = s.drawing("test").unwrap().to_json().unwrap();
-    let dry_edit = run(&mut s, WELD_EDIT, json!({"weld": id, "set": {"convention": "iso2553_2019_b"}, "dry_run": true}));
+    let dry_edit = run(&mut s, MANUAL_WELD_EDIT, json!({"weld": id, "set": {"system_b": true}, "dry_run": true}));
     assert_eq!(dry_edit["dry_run"], true);
-    assert_eq!(dry_edit["changed"], json!(["convention"]));
+    assert_eq!(dry_edit["changed"], json!(["system_b"]));
     assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), after_add);
 
-    // Edit for real: convention + at + weld.
-    let edited = run(&mut s, WELD_EDIT, json!({"weld": id, "set": {"convention": "aws_a2_4_2020", "at": [15, 30], "weld": fillet(6.0)}}));
-    assert_eq!(edited["changed"], json!(["at", "weld", "convention"]));
-    let inspected2 = run(&mut s, WELD_INSPECT, json!({"weld": id}));
-    assert_eq!(inspected2["record"]["convention"], "aws_a2_4_2020");
+    // Edit for real: system_b + at + weld.
+    let edited = run(&mut s, MANUAL_WELD_EDIT, json!({"weld": id, "set": {"system_b": true, "at": [15, 30], "weld": fillet(6.0)}}));
+    assert_eq!(edited["changed"], json!(["at", "weld", "system_b"]));
+    let inspected2 = run(&mut s, MANUAL_WELD_INSPECT, json!({"weld": id}));
+    assert_eq!(inspected2["record"]["system_b"], true);
+    assert_eq!(inspected2["drawn_to"], "iso2553_2019_b");
     assert_eq!(inspected2["record"]["at"], json!([15.0, 30.0]));
 
     // Remove and undo all three steps back to before.
-    let removed = run(&mut s, WELD_REMOVE, json!({"weld": id}));
+    let removed = run(&mut s, MANUAL_WELD_REMOVE, json!({"weld": id}));
     assert_eq!(removed["changed"], json!(["removed"]));
     assert!(s.drawing("test").unwrap().weld_annotations.is_empty());
 
@@ -123,24 +127,28 @@ fn add_edit_inspect_remove_dry_run_and_undo() {
 }
 
 #[test]
-fn conventions_deserialize_all_three_wire_forms() {
+fn system_b_is_saved_and_the_old_convention_wire_forms_are_refused() {
     let (mut s, view, top, _) = fixture();
-    for (i, conv) in [
-        json!("iso2553_2019_b"),
-        json!("aws_a2_4_2020"),
-        json!({"iso2553_2019_a": {"identification": "above"}}),
-        json!({"iso2553_2019_a": {"identification": "below"}}),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let reply = run(
-            &mut s,
-            WELD_ADD,
-            json!({"view": view, "controls": edge(top), "at": [10.0 + i as f64 * 5.0, 25.0], "weld": fillet(5.0), "convention": conv}),
-        );
-        assert_eq!(reply["record"]["convention"], conv);
-    }
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    // The convention is no longer a parameter: the drawing's profile decides it.
+    refused(
+        &mut s,
+        MANUAL_WELD_ADD,
+        json!({"view": view, "controls": edge(top), "at": [10, 25], "weld": fillet(5.0), "convention": "iso2553_2019_b"}),
+    );
+    refused(
+        &mut s,
+        MANUAL_WELD_ADD,
+        json!({"view": view, "controls": edge(top), "at": [10, 25], "weld": fillet(5.0), "convention": {"iso2553_2019_a": {"identification": "above"}}}),
+    );
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+
+    let b = run(&mut s, MANUAL_WELD_ADD, json!({"view": view, "controls": edge(top), "at": [10, 25], "weld": fillet(5.0), "system_b": true}));
+    assert_eq!(b["record"]["system_b"], true);
+    assert_eq!(b["drawn_to"], "iso2553_2019_b");
+    let a = run(&mut s, MANUAL_WELD_ADD, json!({"view": view, "controls": edge(top), "at": [20, 25], "weld": fillet(5.0), "system_b": false}));
+    assert!(a["record"].get("system_b").is_none(), "{}", a["record"]);
+    assert_eq!(a["drawn_to"], "iso2553_2019_a");
 }
 
 #[test]
@@ -155,10 +163,15 @@ fn hostile_params_and_aws_unsupported_size_are_refused_without_saving() {
     let before = s.drawing("test").unwrap().to_json().unwrap();
 
     // Bad id, non-finite at, dimension control, unknown field, AWS-unsupported deep penetration throat.
-    refused(&mut s, WELD_ADD, json!({"view": "not_an_id", "controls": edge(top), "at": [10, 25], "weld": fillet(5.0)}));
-    refused(&mut s, WELD_ADD, json!({"view": view, "controls": edge(top), "at": [f64::NAN, 25.0], "weld": fillet(5.0)}));
-    refused(&mut s, WELD_ADD, json!({"view": view, "controls": {"dimension": dim}, "at": [10, 25], "weld": fillet(5.0)}));
-    refused(&mut s, WELD_ADD, json!({"view": view, "controls": edge(top), "at": [10, 25], "weld": fillet(5.0), "extra": 1}));
+    refused(&mut s, MANUAL_WELD_ADD, json!({"view": "not_an_id", "controls": edge(top), "at": [10, 25], "weld": fillet(5.0)}));
+    refused(&mut s, MANUAL_WELD_ADD, json!({"view": view, "controls": edge(top), "at": [f64::NAN, 25.0], "weld": fillet(5.0)}));
+    refused(&mut s, MANUAL_WELD_ADD, json!({"view": view, "controls": {"dimension": dim}, "at": [10, 25], "weld": fillet(5.0)}));
+    refused(&mut s, MANUAL_WELD_ADD, json!({"view": view, "controls": edge(top), "at": [10, 25], "weld": fillet(5.0), "extra": 1}));
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+
+    // Under the ASME profile (AWS A2.4), a deep penetration throat has no form and is refused.
+    run(&mut s, "drawing.set", json!({"profile": "asme_y14_5"}));
+    let asme_before = s.drawing("test").unwrap().to_json().unwrap();
     let deep = json!({
         "arrow_side": {
             "kind": "fillet",
@@ -172,28 +185,27 @@ fn hostile_params_and_aws_unsupported_size_are_refused_without_saving() {
         "field": false,
         "tail": null
     });
-    refused(&mut s, WELD_ADD, json!({"view": view, "controls": edge(top), "at": [10, 25], "weld": deep, "convention": "aws_a2_4_2020"}));
-
-    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+    refused(&mut s, MANUAL_WELD_ADD, json!({"view": view, "controls": edge(top), "at": [10, 25], "weld": deep}));
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), asme_before);
 }
 
 #[test]
 fn lost_reference_keeps_symbol_allows_non_control_edits_and_reports_in_check() {
     let (mut s, view, _, hole) = fixture();
-    let added = run(&mut s, WELD_ADD, json!({"view": view, "controls": edge(hole), "at": [10, 25], "weld": fillet(5.0)}));
+    let added = run(&mut s, MANUAL_WELD_ADD, json!({"view": view, "controls": edge(hole), "at": [10, 25], "weld": fillet(5.0)}));
     let id = added["weld"].as_str().unwrap().to_owned();
 
     // Suppress the hole so its edge reference is lost.
     run(&mut s, "timeline.suppress", json!({"feature": "Hole", "suppressed": true}));
 
-    let inspected = run(&mut s, WELD_INSPECT, json!({"weld": id}));
+    let inspected = run(&mut s, MANUAL_WELD_INSPECT, json!({"weld": id}));
     assert_eq!(inspected["status"], "suppressed");
     assert!(!inspected["attention"].as_array().unwrap().is_empty());
 
-    // Editing weld/convention/at on a broken reference must still succeed.
-    run(&mut s, WELD_EDIT, json!({"weld": id, "set": {"at": [20, 30], "weld": fillet(8.0)}}));
+    // Editing weld/system_b/at on a broken reference must still succeed.
+    run(&mut s, MANUAL_WELD_EDIT, json!({"weld": id, "set": {"at": [20, 30], "weld": fillet(8.0)}}));
     // Editing controls on a broken reference must refuse.
-    refused(&mut s, WELD_EDIT, json!({"weld": id, "set": {"controls": edge(hole)}}));
+    refused(&mut s, MANUAL_WELD_EDIT, json!({"weld": id, "set": {"controls": edge(hole)}}));
 
     let check = run(&mut s, "drawing.check", json!({}));
     let findings = check["findings"].as_array().unwrap();
@@ -206,7 +218,7 @@ fn lost_reference_keeps_symbol_allows_non_control_edits_and_reports_in_check() {
 #[test]
 fn units_rounding_to_zero_reports_failed_in_check_and_set_invalidates_scene_cache() {
     let (mut s, view, top, _) = fixture();
-    let added = run(&mut s, WELD_ADD, json!({"view": view, "controls": edge(top), "at": [10, 25], "weld": fillet(5.0)}));
+    let added = run(&mut s, MANUAL_WELD_ADD, json!({"view": view, "controls": edge(top), "at": [10, 25], "weld": fillet(5.0)}));
     let id = added["weld"].as_str().unwrap().to_owned();
     let raw_id = ids::decode(&id).unwrap();
 
@@ -255,7 +267,7 @@ fn units_rounding_to_zero_reports_failed_in_check_and_set_invalidates_scene_cach
 
     // Edit weld to 0.05 mm (valid in mm at 2 decimals, but rounds to 0.00 in inches: 0.05 / 25.4 ≈ 0.002 in).
     run(&mut s, "drawing.set", json!({"units": "mm"}));
-    run(&mut s, WELD_EDIT, json!({"weld": id, "set": {"weld": fillet(0.05)}}));
+    run(&mut s, MANUAL_WELD_EDIT, json!({"weld": id, "set": {"weld": fillet(0.05)}}));
     run(&mut s, "drawing.set", json!({"units": "in"}));
 
     let check = run(&mut s, "drawing.check", json!({}));
@@ -267,23 +279,66 @@ fn units_rounding_to_zero_reports_failed_in_check_and_set_invalidates_scene_cach
 }
 
 #[test]
-fn default_convention_follows_standard_and_units() {
+fn drawn_convention_follows_the_drafting_profile_not_units_or_gdt_standard() {
     let (mut s, view, top, _) = fixture();
 
-    // Default ISO / mm drawing picks ISO 2553-2019 system A (below).
-    let iso = run(&mut s, WELD_ADD, json!({"view": view, "controls": edge(top), "at": [10, 25], "weld": fillet(5.0)}));
-    assert_eq!(iso["record"]["convention"], json!({"iso2553_2019_a": {"identification": "below"}}));
+    // Default ISO drawing: ISO 2553-2019 system A (identification line below); nothing saved.
+    let iso = run(&mut s, MANUAL_WELD_ADD, json!({"view": view, "controls": edge(top), "at": [10, 25], "weld": fillet(5.0)}));
+    let iso_id = iso["weld"].as_str().unwrap().to_owned();
+    assert_eq!(iso["drawn_to"], "iso2553_2019_a");
+    assert!(iso["record"].get("convention").is_none(), "{}", iso["record"]);
 
-    // Inch units pick AWS A2.4-2020.
+    // A saved ISO profile decides it, even when the units are inches or the GD&T standard is ASME
+    // (which can differ from the profile): RFC 0025 4.6.
+    run(&mut s, "drawing.set", json!({"profile": "iso_decimal_point"}));
     run(&mut s, "drawing.set", json!({"units": "in"}));
-    let inch = run(&mut s, WELD_ADD, json!({"view": view, "controls": edge(top), "at": [20, 25], "weld": fillet(5.0)}));
-    assert_eq!(inch["record"]["convention"], json!("aws_a2_4_2020"));
-
-    // Back to mm, but ASME standard picks AWS A2.4-2020.
+    let inch = run(&mut s, MANUAL_WELD_ADD, json!({"view": view, "controls": edge(top), "at": [20, 25], "weld": fillet(5.0)}));
+    assert_eq!(inch["drawn_to"], "iso2553_2019_a");
     run(&mut s, "drawing.set", json!({"units": "mm"}));
     run(&mut s, "drawing.gdt.standard", json!({"standard": "asme"}));
-    let asme = run(&mut s, WELD_ADD, json!({"view": view, "controls": edge(top), "at": [30, 25], "weld": fillet(5.0)}));
-    assert_eq!(asme["record"]["convention"], json!("aws_a2_4_2020"));
+    let gdt = run(&mut s, MANUAL_WELD_ADD, json!({"view": view, "controls": edge(top), "at": [30, 25], "weld": fillet(5.0)}));
+    assert_eq!(gdt["drawn_to"], "iso2553_2019_a");
+
+    // The ASME drafting profile draws AWS A2.4, including symbols added before the switch.
+    run(&mut s, "drawing.set", json!({"profile": "asme_y14_5"}));
+    assert_eq!(run(&mut s, MANUAL_WELD_INSPECT, json!({"weld": iso_id}))["drawn_to"], "aws_a2_4_2020");
+
+    // System B is stored on an ASME drawing (where AWS draws instead) and honoured once the profile is ISO again.
+    let b = run(&mut s, MANUAL_WELD_ADD, json!({"view": view, "controls": edge(top), "at": [40, 25], "weld": fillet(5.0), "system_b": true}));
+    let b_id = b["weld"].as_str().unwrap().to_owned();
+    assert_eq!(b["record"]["system_b"], true);
+    assert_eq!(b["drawn_to"], "aws_a2_4_2020");
+    assert!(b["attention"].to_string().contains("ISO 2553 system B"), "{}", b["attention"]);
+    run(&mut s, "drawing.set", json!({"profile": "iso_decimal_point"}));
+    assert_eq!(run(&mut s, MANUAL_WELD_INSPECT, json!({"weld": b_id}))["drawn_to"], "iso2553_2019_b");
+    assert_eq!(run(&mut s, MANUAL_WELD_INSPECT, json!({"weld": iso_id}))["drawn_to"], "iso2553_2019_a");
+}
+
+#[test]
+fn switching_the_drafting_profile_redraws_the_weld_symbol_and_invalidates_the_scene_cache() {
+    let (mut s, view, top, _) = fixture();
+    let added = run(&mut s, MANUAL_WELD_ADD, json!({"view": view, "controls": edge(top), "at": [10, 25], "weld": fillet(5.0)}));
+    let raw_id = ids::decode(added["weld"].as_str().unwrap()).unwrap();
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let settled = |s: &mut Session| {
+        let mut answer = crate::drawing_scene::extract(s, sheet).unwrap();
+        while crate::drawing_scene::step(s) || answer.waiting_for_fonts {
+            answer = crate::drawing_scene::extract(s, sheet).unwrap();
+        }
+        crate::drawing_scene::extract(s, sheet).unwrap()
+    };
+    let iso = settled(&mut s);
+    let group = |scene: &crate::drawing_scene::SheetView| {
+        scene.scene.groups.iter().find(|g| g.object == raw_id && g.kind == ObjectKind::WeldAnnotation).unwrap().items.clone()
+    };
+    let iso_items = group(&iso);
+    assert!(!iso_items.is_empty());
+
+    // The profile decides the drawn convention, so changing it must redraw the symbol.
+    run(&mut s, "drawing.set", json!({"profile": "asme_y14_5"}));
+    let aws = settled(&mut s);
+    assert_ne!(aws.generation, iso.generation, "a profile change invalidates the scene cache");
+    assert_ne!(group(&aws), iso_items, "ISO 2553-A and AWS A2.4 draw the symbol differently");
 }
 
 #[test]
@@ -293,7 +348,7 @@ fn move_delete_cascade_and_svg_dxf_export() {
     let svg_before = run(&mut s, "drawing.export", json!({"sheet": sheet_id}))["svg"].as_str().unwrap().to_owned();
     let dxf_before = run(&mut s, "drawing.export", json!({"sheet": sheet_id, "format": "dxf"}))["dxf"].as_str().unwrap().to_owned();
 
-    let added = run(&mut s, WELD_ADD, json!({"view": view, "controls": edge(top), "at": [10, 25], "weld": fillet(5.0)}));
+    let added = run(&mut s, MANUAL_WELD_ADD, json!({"view": view, "controls": edge(top), "at": [10, 25], "weld": fillet(5.0)}));
     let id = added["weld"].as_str().unwrap().to_owned();
     let raw_id = ids::decode(&id).unwrap();
     let drawing_id = ids::encode(s.drawing("test").unwrap().id);
@@ -328,10 +383,10 @@ fn move_delete_cascade_and_svg_dxf_export() {
 fn face_controls_take_the_nested_wire_form() {
     let (mut s, view, _, _) = fixture();
     // The flat {"face": pick, "end": ...} form the old docs showed is not the wire form.
-    refused(&mut s, WELD_ADD, json!({"view": view, "controls": {"face": [46, 20, 15], "end": [6, 0]}, "at": [10, 25], "weld": fillet(5.0)}));
+    refused(&mut s, MANUAL_WELD_ADD, json!({"view": view, "controls": {"face": [46, 20, 15], "end": [6, 0]}, "at": [10, 25], "weld": fillet(5.0)}));
     let added = run(
         &mut s,
-        WELD_ADD,
+        MANUAL_WELD_ADD,
         json!({"view": view, "controls": {"face": {"face": [46, 20, 15], "end": [6, 0]}}, "at": [10, 25], "weld": fillet(5.0)}),
     );
     assert_eq!(added["status"], "ok");
@@ -343,7 +398,7 @@ fn rotating_the_view_turns_weld_offsets_with_it() {
     let (mut s, view, _, _) = fixture();
     let added = run(
         &mut s,
-        WELD_ADD,
+        MANUAL_WELD_ADD,
         json!({"view": view, "controls": {"face": {"face": [46, 20, 15], "end": [6, 0]}}, "at": [10, 20], "weld": fillet(5.0)}),
     );
     let raw_id = ids::decode(added["weld"].as_str().unwrap()).unwrap();
@@ -357,7 +412,7 @@ fn rotating_the_view_turns_weld_offsets_with_it() {
 #[test]
 fn welds_on_a_view_of_another_design_are_not_drawn_or_exported() {
     let (mut s, view, top, _) = fixture();
-    let added = run(&mut s, WELD_ADD, json!({"view": view, "controls": edge(top), "at": [10, 25], "weld": fillet(5.0)}));
+    let added = run(&mut s, MANUAL_WELD_ADD, json!({"view": view, "controls": edge(top), "at": [10, 25], "weld": fillet(5.0)}));
     let raw_id = ids::decode(added["weld"].as_str().unwrap()).unwrap();
     let sheet = s.drawing("test").unwrap().sheets[0].id;
     let settled = |s: &mut Session| {
@@ -392,4 +447,41 @@ fn welds_on_a_view_of_another_design_are_not_drawn_or_exported() {
     for failures in [&once.annotation_failures, &shown.annotation_failures] {
         assert!(failures.iter().any(|f| f.object == raw_id && f.reason.contains("another design")), "{failures:?}");
     }
+}
+
+/// A view copied to another sheet brings its manual weld annotations with it: each on the copy,
+/// with an id of its own, the same controls, place, weld and system_b, and its original stays.
+#[test]
+fn a_view_copied_to_a_sheet_takes_its_manual_weld_annotations() {
+    let (mut s, view, top, _) = fixture();
+    let original_view = ids::decode(&view).unwrap();
+    let added = run(&mut s, MANUAL_WELD_ADD, json!({"view": view, "controls": edge(top), "at": [10, 25], "weld": fillet(5.0), "system_b": true}));
+    let original_id = ids::decode(added["weld"].as_str().unwrap()).unwrap();
+    let sheet = run(&mut s, "drawing.sheet.add", json!({}))["sheet"].clone();
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    let copy = run(&mut s, "drawing.view.copy_to_sheet", json!({"view": view, "sheet": sheet}))["view"].clone();
+    let copy = ids::decode(copy.as_str().unwrap()).unwrap();
+
+    let d = s.drawing("test").unwrap().clone();
+    let copied: Vec<_> = d.weld_annotations.iter().filter(|w| w.view == copy).collect();
+    let [copy_weld] = &copied[..] else { panic!("expected one copy on the new view, got {copied:?}") };
+    let original = d.weld_annotation(original_id).unwrap();
+    assert_ne!(copy_weld.id, original_id, "the copy has an id of its own");
+    assert_eq!(copy_weld.controls, original.controls);
+    assert_eq!(copy_weld.at, original.at);
+    assert_eq!(copy_weld.weld, original.weld);
+    assert!(copy_weld.system_b, "system_b carries over to the copy");
+    assert_eq!(original.view, original_view, "the original stays on its view");
+    assert_eq!(d.weld_annotations.len(), 2, "the original stays");
+
+    // The copy draws on its sheet as the original does, without a broken reference.
+    let check = run(&mut s, "drawing.check", json!({}));
+    assert!(
+        !check["findings"].as_array().unwrap().iter().any(|f| f["object"]["id"] == ids::encode(copy_weld.id)),
+        "the copied weld annotation resolves cleanly: {check}"
+    );
+
+    // One undo takes the copy and its weld annotation back out.
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
 }

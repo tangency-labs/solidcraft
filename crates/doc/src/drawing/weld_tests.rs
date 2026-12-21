@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use super::*;
+use crate::drafting_profile::DraftingProfile;
 use crate::drawing::Source;
 use crate::drawing::dimension::{ModelEdge, ModelFace};
 use crate::drawing::view::{View, ViewKind, ViewPlace};
@@ -44,7 +45,15 @@ fn face() -> Controls {
 
 fn fillet() -> Weld {
     Weld {
-        arrow_side: Some(WeldSide { kind: Kind::Fillet, size: Some(Size::Leg(3.0)), length_mm: None, intermittent: None, contour: None }),
+        arrow_side: Some(WeldSide {
+            kind: Kind::Fillet,
+            size: Some(Size::Leg(3.0)),
+            length_mm: None,
+            intermittent: None,
+            contour: None,
+            gap_mm: None,
+            angle_deg: None,
+        }),
         other_side: None,
         all_round: false,
         field: false,
@@ -54,14 +63,7 @@ fn fillet() -> Weld {
 
 fn annotation(d: &mut Drawing, ids: &mut IdSource, view: u64) -> u64 {
     let id = d.allocate_id(ids).unwrap();
-    d.weld_annotations.add([Arc::new(WeldAnnotation {
-        id,
-        view,
-        controls: edge(),
-        at: [10.0, 20.0],
-        weld: fillet(),
-        convention: Convention::Iso2553_2019A { identification: IdentificationLine::Below },
-    })]);
+    d.weld_annotations.add([Arc::new(WeldAnnotation { id, view, controls: edge(), at: [10.0, 20.0], weld: fillet(), system_b: false })]);
     id
 }
 
@@ -82,11 +84,34 @@ fn weld_annotations_save_and_read_back_and_a_drawing_without_any_saves_none() {
     // An older drawing: the field absent, the record opening unchanged.
     let old = Drawing::from_json(&plain).unwrap();
     assert!(old.weld_annotations.is_empty());
-    // A record saved without a convention reads as ISO A, identification below.
-    let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
-    value["weld_annotations"][0].as_object_mut().unwrap().remove("convention");
-    let defaulted = Drawing::from_value(value).unwrap();
-    assert_eq!(defaulted.weld_annotation(id).unwrap().convention, Convention::Iso2553_2019A { identification: IdentificationLine::Below });
+    // The convention is never saved: only `system_b` is, and only when set.
+    let saved: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert!(saved["weld_annotations"][0].get("convention").is_none(), "no convention is saved: {saved}");
+    assert!(saved["weld_annotations"][0].get("system_b").is_none(), "system_b false is not saved: {saved}");
+    // A record saved without system_b reads as system A.
+    let defaulted = Drawing::from_value(saved).unwrap();
+    assert!(!defaulted.weld_annotation(id).unwrap().system_b);
+    // system_b true is saved and read back.
+    let mut b = d.clone();
+    b.weld_annotations.clear();
+    b.weld_annotations.add([Arc::new(WeldAnnotation { id, view, controls: edge(), at: [10.0, 20.0], weld: fillet(), system_b: true })]);
+    let json_b = b.to_json().unwrap();
+    let saved_b: serde_json::Value = serde_json::from_str(&json_b).unwrap();
+    assert_eq!(saved_b["weld_annotations"][0]["system_b"], serde_json::json!(true), "{json_b}");
+    assert!(Drawing::from_json(&json_b).unwrap().weld_annotation(id).unwrap().system_b);
+}
+
+#[test]
+fn the_drafting_profile_picks_the_convention() {
+    let library = DraftingProfile::library();
+    let profile = |id: &str| library.iter().find(|p| p.id == id).unwrap();
+    for iso in [profile("iso_decimal_point"), profile("iso_129_1")] {
+        assert_eq!(drawn_convention(iso, false), Convention::Iso2553_2019A { identification: IdentificationLine::Below });
+        assert_eq!(drawn_convention(iso, true), Convention::Iso2553_2019B);
+    }
+    let asme = profile("asme_y14_5");
+    assert_eq!(drawn_convention(asme, false), Convention::AwsA2_4_2020);
+    assert_eq!(drawn_convention(asme, true), Convention::AwsA2_4_2020, "the ASME profile draws AWS whatever system_b says");
 }
 
 #[test]
@@ -104,14 +129,7 @@ fn a_weld_on_a_removed_view_goes_with_it() {
 #[test]
 fn a_damaged_weld_annotation_is_refused_when_read() {
     let (mut d, view, mut ids) = drawing();
-    let mut bad = WeldAnnotation {
-        id: d.allocate_id(&mut ids).unwrap(),
-        view,
-        controls: edge(),
-        at: [1e9, 0.0],
-        weld: fillet(),
-        convention: Convention::AwsA2_4_2020,
-    };
+    let mut bad = WeldAnnotation { id: d.allocate_id(&mut ids).unwrap(), view, controls: edge(), at: [1e9, 0.0], weld: fillet(), system_b: true };
     let set = |d: &mut Drawing, record: WeldAnnotation| {
         d.weld_annotations.clear();
         d.weld_annotations.add([Arc::new(record)]);
@@ -151,14 +169,7 @@ fn more_weld_annotations_than_the_cap_are_refused() {
     let (mut d, view, mut ids) = drawing();
     let new_ids: Vec<u64> = (0..=MAX_WELD_ANNOTATIONS).map(|_| d.allocate_id(&mut ids).unwrap()).collect();
     for id in new_ids {
-        d.weld_annotations.add([Arc::new(WeldAnnotation {
-            id,
-            view,
-            controls: edge(),
-            at: [0.0, 0.0],
-            weld: fillet(),
-            convention: Convention::AwsA2_4_2020,
-        })]);
+        d.weld_annotations.add([Arc::new(WeldAnnotation { id, view, controls: edge(), at: [0.0, 0.0], weld: fillet(), system_b: true })]);
     }
     assert!(d.validate().is_err(), "more than {MAX_WELD_ANNOTATIONS} weld annotations");
 }
@@ -202,14 +213,7 @@ fn resolving_a_weld_whose_reference_is_gone_loses_only_its_leader() {
 fn a_weld_on_a_curved_face_outline_saves_and_reads_back() {
     let (mut d, view, mut ids) = drawing();
     let id = d.allocate_id(&mut ids).unwrap();
-    d.weld_annotations.add([Arc::new(WeldAnnotation {
-        id,
-        view,
-        controls: face(),
-        at: [10.0, 20.0],
-        weld: fillet(),
-        convention: Convention::AwsA2_4_2020,
-    })]);
+    d.weld_annotations.add([Arc::new(WeldAnnotation { id, view, controls: face(), at: [10.0, 20.0], weld: fillet(), system_b: true })]);
     d.validate().unwrap();
     let read = Drawing::from_json(&d.to_json().unwrap()).unwrap();
     assert_eq!(read.weld_annotations, d.weld_annotations);
@@ -231,8 +235,8 @@ fn a_template_refuses_weld_annotations_and_from_drawing_drops_them_with_their_vi
 fn renaming_a_body_rewrites_what_a_weld_annotation_points_at() {
     let (mut d, view, mut ids) = drawing();
     let id = annotation(&mut d, &mut ids, view);
-    d.rename_body("Part", "Bracket");
-    let controls = &d.weld_annotation(id).unwrap().controls;
+    let renamed = crate::drawing::with_bodies_renamed(&d, &[("Part", "Bracket")]).expect("the drawing names Part");
+    let controls = &renamed.weld_annotation(id).unwrap().controls;
     assert!(matches!(controls, Controls::Edge { edge, .. } if edge.body == "Bracket"), "{controls:?}");
-    d.validate().unwrap();
+    renamed.validate().unwrap();
 }

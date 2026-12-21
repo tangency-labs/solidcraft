@@ -137,10 +137,10 @@ pub use marks::CENTRE_MARK_OVERSHOOT_MM;
 use marks::Mark;
 #[path = "drawing_scene_gdt.rs"]
 pub mod gdt;
+#[path = "drawing_scene_manual_weld.rs"]
+pub mod manual_weld;
 #[path = "drawing_scene_marks.rs"]
 mod marks;
-#[path = "drawing_scene_weld.rs"]
-pub mod weld;
 
 /// Eligible automatic marks and centre lines on one view, before exclusions.
 pub(crate) fn automatic_mark_candidates(
@@ -1117,7 +1117,7 @@ fn built_sheet(
     }
     let mut marks = gdt::groups(s, drawing, &mark_frames, &datum_lines);
     marks.extend(centre_marks);
-    marks.extend(weld::groups(s, drawing, &mark_frames, true));
+    marks.extend(manual_weld::groups(s, drawing, &mark_frames, true));
     for state in &assembly.states {
         if !assembly.placed.contains_key(&state.view) {
             marks.extend(marks::unframed(drawing, state.view, &state.status));
@@ -5209,7 +5209,7 @@ impl ViewJob {
         let marks = if drawn.frame.is_some() {
             let mut all = gdt::groups(from, &drawing, &frames, &dimension_lines(lines.iter()));
             all.extend(centre_marks);
-            all.extend(weld::groups(from, &drawing, &frames, false));
+            all.extend(manual_weld::groups(from, &drawing, &frames, false));
             all
         } else {
             marks::unframed(&drawing, ticket.view, &drawn.status)
