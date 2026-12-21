@@ -568,7 +568,11 @@ mod tests {
     fn free_edges(b: &Body) -> usize {
         let r = crate::native::brep_record(b).unwrap();
         let mut uses = vec![0usize; r.edges.len()];
-        for u in r.faces.iter().flat_map(|f| f.loops.iter().flatten()) {
+        let edge_uses = r.faces.iter().flat_map(|f| &f.loops).flat_map(|l| match l {
+            solidcore_record::brep::Loop::Edges { edges } => edges.as_slice(),
+            solidcore_record::brep::Loop::Vertex { .. } => &[],
+        });
+        for u in edge_uses {
             if let Some(n) = uses.get_mut(u.edge as usize) {
                 *n += 1;
             }

@@ -1562,33 +1562,35 @@ fn untrim_faces(doc: &Document, st: &mut ModelState, f: &Feature, picks: &[&Face
             vec![String::new(); kept.len()]
         };
         let mut current = mb.clone();
-        // the names of the faces untrimmed so far (each keeps its name)
-        let mut done: Vec<String> = Vec::new();
-        for (pick, name) in kept.into_iter().zip(names) {
-            let all = crate::naming::face_names(&current);
-            let by_name = if name.is_empty() {
-                None
-            } else {
-                let mut on = all.iter().enumerate().filter(|(_, n)| **n == name).map(|(fi, _)| fi);
-                match (on.next(), on.next()) {
-                    (Some(fi), None) => Some(fi),
-                    _ => None,
+        // The face of `current` a pick is on: by the name it had before any was untrimmed, where
+        // that names one face, else by its point.
+        let resolve = |current: &ModelBody, pick: &FaceAt, name: &str| -> Result<usize> {
+            if !name.is_empty() {
+                let all = crate::naming::face_names(current);
+                let mut on = all.iter().enumerate().filter(|(_, n)| n.as_str() == name).map(|(fi, _)| fi);
+                if let (Some(fi), None) = (on.next(), on.next()) {
+                    return Ok(fi);
                 }
-            };
-            let fi = match by_name {
-                Some(fi) => fi,
-                None => find(&current, pick).map_err(|e| named(pick, e))?,
-            };
-            // a named face gone from the body, its point now on a face untrimmed before: merged
-            // into that face by its untrim (a face sewn into a hole taken away, on its surface)
-            let gone = !name.is_empty() && !all.contains(&name);
-            if gone && all.get(fi).is_some_and(|n| !n.is_empty() && done.contains(n)) {
+            }
+            find(current, pick).map_err(|e| named(pick, e))
+        };
+        // the picks untrimmed so far, with their names
+        let mut done: Vec<(&FaceAt, String)> = Vec::new();
+        for (pick, name) in kept.into_iter().zip(names) {
+            let fi = resolve(&current, pick, &name)?;
+            // on a face a pick untrimmed before, though first on a face of its own: merged into
+            // that face by its untrim (a face sewn into a hole taken away, on its surface)
+            let mut earlier = Vec::new();
+            for (d, n) in &done {
+                earlier.push(resolve(&current, d, n)?);
+            }
+            if earlier.contains(&fi) {
                 merged.push(pick);
                 continue;
             }
             let made = one(&current, fi, pick, true).map_err(|e| named(pick, e))?;
             current = current.remade(made);
-            done.push(name);
+            done.push((pick, name));
         }
         remade.push((*i, current));
     }
