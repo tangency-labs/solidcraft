@@ -3452,6 +3452,23 @@ fn transform_face_accepts_a_curved_display_pick_and_disables_ok_for_invalid_fiel
     }
 }
 
+/// #33734: a face of a mesh body in the Transform Face dialog gets a message that names the body
+/// and Convert Mesh, not one that asks for another point.
+#[test]
+fn transform_face_on_a_mesh_body_names_convert_mesh() {
+    let mut h = crate::preselect_tests::mesh_conversion_harness();
+    h.app.start("solid.transform_face");
+    h.frames(3);
+    let point = Vec3::new(5.0, 10.0, 30.0);
+    let d = h.app.dialog.as_mut().unwrap();
+    d.pick(&h.app.session, Sel::Face { body: "Mesh".into(), index: 0, point });
+    h.frames(3);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs[0].items.len(), 1, "the dialog takes the mesh face that was clicked");
+    assert_eq!(apply_commands(&h.app, d).unwrap_err(), "Mesh is a mesh body. Use Convert Mesh to make it a solid first.");
+    assert_eq!(scenario::count_of("dialog:ok:enabled"), Some(0.0));
+}
+
 #[test]
 fn draft_rejects_faces_from_different_bodies() {
     let h = Harness::new();
