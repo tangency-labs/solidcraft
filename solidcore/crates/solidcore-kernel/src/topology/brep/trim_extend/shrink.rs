@@ -456,10 +456,10 @@ fn once(k: &mut Kernel, b: &Brep, f: FaceId, e: EdgeId, distance: f64) -> Result
     };
     // about the continued surface's normal, which may face the other way from the face's own
     let flip = !plane && normal_at(k, &on, &on_dom, middle)?.dot(normal) < 0.0;
-    let side = if inward_left != flip {
-        Side::Left
-    } else {
+    let side = if inward_left == flip {
         Side::Right
+    } else {
+        Side::Left
     };
     let (moved, m0, m1, away0, away1) = if straight {
         let run = (v1 - v0)
@@ -489,7 +489,7 @@ fn once(k: &mut Kernel, b: &Brep, f: FaceId, e: EdgeId, distance: f64) -> Result
                     Some(CurveFailure::OffsetRadiusNegative { .. })
                 ) =>
             {
-                return Err(too_far(ExtendRefusal::Folds))
+                return Err(too_far(ExtendRefusal::Folds));
             }
             Err(e) => return Err(e),
         };

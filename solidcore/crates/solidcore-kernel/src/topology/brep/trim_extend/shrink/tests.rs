@@ -1,6 +1,7 @@
 use super::*;
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent2d::Extent2d;
+use crate::math::det;
 use crate::primitive::api_curves::create_arc;
 use crate::primitive::api_primitives::create_plane;
 use crate::primitive::api_trim_ops::create_planar_faces;
@@ -314,7 +315,7 @@ fn a_half_disc_s_arc_is_pulled_back_to_a_smaller_arc() {
     let e = edge_at(
         &k,
         &b,
-        [10.0 * (PI / 4.0).cos(), 10.0 * (PI / 4.0).sin(), 0.0],
+        [10.0 * det::cos(PI / 4.0), 10.0 * det::sin(PI / 4.0), 0.0],
     );
     let mut out = shrink_trim(&mut k, &b, f, &[e], 4.0).unwrap();
     let a = area(&k, &mut out.brep, out.face);
@@ -405,7 +406,7 @@ fn a_half_cylinder_pulled_back_along_its_arc_and_down_its_rulings() {
     let want = (10.0 * PI - 5.0) * 15.0;
     assert!((a - want).abs() < 1e-5 * want, "{a} against {want}");
     // the moved side is the ruling at 0.5 radian round
-    let (c, s) = (10.0 * 0.5_f64.cos(), 10.0 * 0.5_f64.sin());
+    let (c, s) = (10.0 * det::cos(0.5), 10.0 * det::sin(0.5));
     edge_at(&k, &out.brep, [c, s, 7.5]);
     assert!(out.added.is_empty());
 
@@ -433,7 +434,7 @@ fn a_half_cylinder_pulled_back_along_its_arc_and_down_its_rulings() {
 /// `∫0^d sqrt(a² - y²) dy`: the area of the circle of radius `a` about the origin's strip
 /// 0 <= y <= d, x >= 0.
 fn strip(a: f64, d: f64) -> f64 {
-    0.5 * (d * (a * a - d * d).sqrt() + a * a * (d / a).asin())
+    0.5 * (d * (a * a - d * d).sqrt() + a * a * det::asin(d / a))
 }
 
 /// The quarter disc of radius 10 (the radii along x and y, the arc between), its radius y = 0
@@ -487,7 +488,7 @@ fn an_arc_pulled_back_past_its_radius_folds() {
     let e = edge_at(
         &k,
         &b,
-        [10.0 * (PI / 4.0).cos(), 10.0 * (PI / 4.0).sin(), 0.0],
+        [10.0 * det::cos(PI / 4.0), 10.0 * det::sin(PI / 4.0), 0.0],
     );
     match shrink_trim(&mut k, &b, f, &[e], 12.0) {
         Err(SolidError::ExtendRefused {
@@ -637,8 +638,8 @@ fn a_face_turned_over_is_pulled_back_the_same() {
 
 /// Half the cone of radius 10 at z = 0 narrowing to 5 at z = 10, the whole of its box (u 0 to
 /// 180 degrees, v 0 to 10), its ruling from (10, 0, 0) to (5, 0, 10) pulled back 3 round it.
-/// Unrolled, the face is the annular sector between the radii s_b = 2 sqrt 125 (the apex to the
-/// bottom: the generator is sqrt 125 long and the apex 10 above the top) and s_t = sqrt 125,
+/// Unrolled, the face is the annular sector between the radii `s_b` = 2 sqrt 125 (the apex to the
+/// bottom: the generator is sqrt 125 long and the apex 10 above the top) and `s_t` = sqrt 125,
 /// its ruling a radius of it; geodesics are straight lines there, so the moved ruling is the
 /// line 3 from it. It crosses the bottom circle (the face narrowing inward from the bottom
 /// corner: the geodesic square to the ruling there leaves the surface's box at once, found on
@@ -678,23 +679,24 @@ fn a_narrowing_half_cone_s_ruling_is_pulled_back_round_it() {
 
 /// A stop during the search for the longest (the kernel's fuel run out after the first
 /// construction, the one that tells the refusal) is passed on as that stop, not taken as a
-/// distance that does not build.
+/// distance that does not build: the half cylinder's top pulled back its whole height, whose
+/// geodesics poll the kernel's token.
 #[test]
 fn a_stop_in_the_search_is_passed_on() {
     use crate::kernel::CancelToken;
     let mut k = Kernel::default();
-    let (b, f) = square(&mut k);
-    let e = edge_at(&k, &b, [20.0, 10.0, 0.0]);
+    let (b, f) = half_cylinder_face(&mut k);
+    let top = edge_at(&k, &b, [0.0, 10.0, 15.0]);
     let count = CancelToken::after_polls(u64::MAX);
     k.set_cancel_token(count.clone());
     assert!(matches!(
-        all_edges(&mut k, &b, f, &[e], 25.0),
+        all_edges(&mut k, &b, f, &[top], 15.0),
         Ok(Err(ExtendRefusal::PastFarSide))
     ));
     let first = count.polls().unwrap();
     assert!(first > 0, "the construction polls the kernel's token");
     k.set_cancel_token(CancelToken::with_fuel(first + 1));
-    match shrink_trim(&mut k, &b, f, &[e], 25.0) {
+    match shrink_trim(&mut k, &b, f, &[top], 15.0) {
         Err(e) => assert!(e.is_out_of_fuel(), "{e:?}"),
         Ok(_) => panic!("built past the far side"),
     }
