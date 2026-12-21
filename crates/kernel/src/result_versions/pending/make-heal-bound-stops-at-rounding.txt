@@ -1,0 +1,1 @@
+make: heal deviation bounds can loosen by up to the rounding, which only matters near the 1e6 mm coordinate ceiling, where the band reaches the 1e-7 STEP tolerance floor (#33331)
