@@ -12,7 +12,7 @@ use std::f64::consts::PI;
 
 use solidcore_record::{Loop2, Plane, Seg2, Vec2, Vec3};
 
-use crate::{loft, loft_sheet_with_rails, loft_with_rails, measure, KernelError, RailFit};
+use crate::{KernelError, RailFit, loft, loft_sheet_with_rails, loft_with_rails, measure};
 
 fn at(z: f64) -> Plane {
     Plane { origin: Vec3::new(0.0, 0.0, z), x: Vec3::X, y: Vec3::Y }
@@ -848,7 +848,7 @@ fn a_spline_profile_follows_a_straight_rail_to_the_apex() {
 /// and 3 guide rails (#15367): both Scale and Stretch follow every section and guide rail.
 #[test]
 fn loft_sheet_space_follows_one_two_and_three_rails() {
-    use crate::{loft_sheet_space_with_rails, PointPath, PointPiece, SpaceLoftSection};
+    use crate::{PointPath, PointPiece, SpaceLoftSection, loft_sheet_space_with_rails};
 
     let s1 = SpaceLoftSection::Space(PointPath {
         pieces: vec![PointPiece::Spline {
@@ -1327,7 +1327,7 @@ fn a_fuselage_of_one_curve_a_section_along_four_rails_does_not_crease() {
 /// and a section too large for the skin are typed refusals, which a caller may build another way.
 #[test]
 fn loft_sheet_space_without_rails_follows_the_sections_exactly() {
-    use crate::{loft_sheet_space_with_rails, PointPath, PointPiece, SpaceLoftSection};
+    use crate::{PointPath, PointPiece, SpaceLoftSection, loft_sheet_space_with_rails};
 
     // Each section: (0, 0) → (10, 10) → (20, 0) in x/y, at height z. The loft between z = 0 and
     // z = 30 is two planar strips, each 30 by √200: area 2 · 30 · √200.
@@ -1401,7 +1401,7 @@ fn loft_sheet_space_without_rails_follows_the_sections_exactly() {
 /// closed section with no area are refused.
 #[test]
 fn loft_sheet_space_through_closed_sections_follows_them_exactly() {
-    use crate::{loft_sheet_space_with_rails, PathSeg, PointPath, PointPiece, SpaceLoftSection};
+    use crate::{PathSeg, PointPath, PointPiece, SpaceLoftSection, loft_sheet_space_with_rails};
 
     let quad = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(20.0, 0.0, 4.0), Vec3::new(20.0, 20.0, 0.0), Vec3::new(0.0, 20.0, 4.0)];
     let ring = |order: &[usize], z: f64| {
