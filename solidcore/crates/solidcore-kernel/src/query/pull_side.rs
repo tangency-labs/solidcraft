@@ -307,8 +307,7 @@ impl InPlane {
 /// within `0..=pi`) from `direction` anywhere on it, with a point where it does, in order
 /// ([`normal_angle_past`]): for telling a face that truly leans back past a threshold (a point
 /// of it does, proved) from one whose proved interval only reaches past it. `None` for a face
-/// where neither is proved, whose outer use is unknown, or whose surface the query doesn't read
-/// (the analytic kinds: their intervals are already tight). A cancel stops it between faces.
+/// where neither is proved or whose outer use is unknown. A cancel stops it between faces.
 ///
 /// # Errors
 ///

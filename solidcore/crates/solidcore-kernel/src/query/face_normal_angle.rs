@@ -75,8 +75,9 @@
 //! same nets. Each piece compares `N . d` with `cos(angle) |N|` rather than bounding `N` in a
 //! cone, so a face that runs along the direction somewhere (a wall along a pull, its normals
 //! square to it) is proved within a quarter turn, which the interval's cones can't prove
-//! (they reach past it by up to their half angle). For a caller that must tell a face that
-//! leans back past a threshold from one the interval merely can't clear.
+//! (they reach past it by up to their half angle). Another surface is read from its interval,
+//! whose closed forms are tight. For a caller that must tell a face that leans back past a
+//! threshold from one the interval merely can't clear.
 //!
 //! Deviations: not a port.
 
@@ -957,8 +958,10 @@ pub enum NormalPast {
 /// trim by the face's own UV classification (`face_classify_uv`, decisively inside, not on
 /// an edge); the classification is the kernel's, within its tolerances.
 ///
-/// `None` for another surface kind (an analytic one: its closed-form interval is already
-/// tight), any net [`normal_angle_interval`] proves nothing for, a direction of no length,
+/// Any other surface (an analytic one, a ball patch) is read from its proved interval, whose
+/// closed forms are tight: `Nowhere` where it ends within the angle, `Somewhere` (a point of the
+/// face) where it starts past it. `None` where that interval straddles the angle or there is
+/// none, any net [`normal_angle_interval`] proves nothing for, a direction of no length,
 /// an angle outside `0..=pi`, a piece left undecided at the last split (the face's normals
 /// reaching the angle exactly, or a pole), past the work bound, or a construction the kernel
 /// refuses on the way. Thresholds and words are the caller's.
@@ -987,11 +990,7 @@ fn past(
     direction: Vec3,
     angle: f64,
 ) -> Result<Option<NormalPast>> {
-    let len = direction.length();
-    if !(len.is_finite() && above(len, 0.0)) {
-        return Ok(None);
-    }
-    let d = direction / len;
+    // (`direction` as given: `NetNormals::past` bounds its length itself)
     let use_ = b.faceuse(fu)?;
     if use_.face != Some(f) || use_.orientation == OrientType::Unknown {
         return Ok(None);
@@ -1004,20 +1003,15 @@ fn past(
             surface.kind(),
             SurfaceKind::BSpline(_) | SurfaceKind::SurfOfExtrusion(_)
         ) {
-            return Ok(None);
+            return past_by_interval(k, b, f, fu, direction, angle);
         }
         net_sense(k, b, f, fu, surface)?
     };
     let Some((normals, domain, reversed)) = sense else {
         return Ok(None);
     };
-    let found = normals.past(k, &domain, reversed, d, angle, &mut |uv| {
-        match face_classify_uv(k, b, f, uv) {
-            Ok(PointClassType::Face) => Ok(true),
-            Err(e) if e.is_cancelled() => Err(e),
-            // on an edge, outside, or not decided: not taken
-            _ => Ok(false),
-        }
+    let found = normals.past(k, &domain, reversed, direction, angle, &mut |uv| {
+        inside_face(k, b, f, uv)
     })?;
     Ok(match found {
         NetPast::Nowhere => Some(NormalPast::Nowhere),
@@ -1032,6 +1026,55 @@ fn past(
             })
         }
     })
+}
+
+/// Whether `uv` classifies decisively inside face `f` ([`face_classify_uv`]): not on an edge,
+/// outside or undecided. A classification the kernel can't make (a refused construction) is
+/// not taken; the errors [`native_failure`] passes on (a cancel, an unported call, the port's
+/// invariants, trims not available, a dangling id) stop the caller.
+fn inside_face(k: &Kernel, b: &mut Brep, f: FaceId, uv: Point2) -> Result<bool> {
+    Ok(native_failure(face_classify_uv(k, b, f, uv))? == Some(PointClassType::Face))
+}
+
+/// [`normal_angle_past`] of a face on a surface other than a net, read from its proved interval
+/// ([`normal_angle_interval`]: closed forms, tight but for rounding): `Nowhere` where its upper
+/// end is within `angle`, `Somewhere` (the first of its UV box's centre and its trim curves'
+/// middles that classifies inside it) where its lower end is past `angle`, else `None`.
+fn past_by_interval(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    fu: FaceuseId,
+    direction: Vec3,
+    angle: f64,
+) -> Result<Option<NormalPast>> {
+    if !(angle.is_finite() && (0.0..=PI).contains(&angle)) {
+        return Ok(None);
+    }
+    let Some([lo, hi]) = interval(k, b, f, fu, direction)? else {
+        return Ok(None);
+    };
+    if hi <= angle {
+        return Ok(Some(NormalPast::Nowhere));
+    }
+    if lo <= angle {
+        return Ok(None);
+    }
+    let Some(domain) = proved_uv_box(k, b, f, &mut None)? else {
+        return Ok(None);
+    };
+    for uv in candidate_uvs(k, b, f, domain.evaluate(0.5, 0.5))? {
+        if inside_face(k, b, f, uv)? {
+            let Some(surface) = fp2::surface(b, f)? else {
+                return Ok(None);
+            };
+            return Ok(Some(NormalPast::Somewhere {
+                uv,
+                point: surface.evaluate_point(k, uv)?,
+            }));
+        }
+    }
+    Ok(None)
 }
 
 /// The normals of the extrusion `e`'s own net, in the face's UV parameters (swapped or not),
@@ -1822,11 +1865,31 @@ mod tests {
         );
     }
 
-    /// An analytic surface is not read (its interval is already tight), a direction of no
-    /// length or an angle past a half turn proves nothing, and a cancel stops the search.
+    /// A surface other than a net is read from its proved interval: a whole sphere's normals
+    /// straddle any angle (nothing proved), and a ball patch's (a cap about the pole, its
+    /// interval from `+x` tight) are nowhere past its upper end and somewhere past less than its
+    /// lower end, at a point of it. A direction of no length or an angle past a half turn
+    /// proves nothing, and a cancel stops the search.
     #[test]
-    fn past_an_angle_reads_only_nets_and_stops_on_a_cancel() {
+    fn past_an_angle_reads_other_surfaces_by_their_interval_and_stops_on_a_cancel() {
         let mut k = Kernel::default();
+        let c = Point3::new(1.0, -2.0, 0.5);
+        let cap = sphere_piece(&k, c, 3.0, [0.25, 0.5], [0.8, 1.0]);
+        let patch = Surface::from(BallPatch::create(&cap, c, 3.0).unwrap());
+        let (mut b, f) = sheet_on(&mut k, patch, 1e-6).unwrap();
+        let (one, _) = fp2::faceuses(&b, f).unwrap();
+        let fu = one.unwrap();
+        let x = Vec3::new(1.0, 0.0, 0.0);
+        let [lo, hi] = normal_angle_interval(&k, &b, f, fu, x).unwrap().unwrap();
+        assert!(lo > 0.1, "[{lo}, {hi}]");
+        assert_eq!(
+            past_checked(&k, &mut b, f, fu, x, hi + 0.01),
+            Some(NormalPast::Nowhere)
+        );
+        assert!(matches!(
+            past_checked(&k, &mut b, f, fu, x, lo - 0.05),
+            Some(NormalPast::Somewhere { .. })
+        ));
         let sphere = Sphere::create_canonical(
             &k,
             &Axis2Placement::new(Point3::ZERO, Vec3::X, Vec3::Y),
@@ -1853,5 +1916,51 @@ mod tests {
         k.set_cancel_token(token);
         let e = normal_angle_past(&k, &mut b, f, fu, x, FRAC_PI_2).unwrap_err();
         assert!(e.is_cancelled(), "{e:?}");
+    }
+
+    /// A piece of the net past the angle everywhere is a witness only where the face takes its
+    /// centre (a face's box can hold more of the surface than the face): on the flat net leaning
+    /// back 0.02°, offered only the corner `u, v < 0.2`, the search finds a point there within a
+    /// few tries, the pieces' quarters tried breadth first; offered nothing, it proves nothing
+    /// after its tries; a classification's error stops it.
+    #[test]
+    fn a_piece_past_the_angle_is_a_witness_only_where_the_face_takes_its_centre() {
+        use crate::surface::surface::fold_certificate::PAST_TRIES;
+        let mut k = Kernel::default();
+        let (surface, d) = flat_and_leaning(0.02 * PI / 180.0);
+        let (b, f) = sheet_on(&mut k, surface, 1e-6).unwrap();
+        let fu = up_use(&k, &b, f);
+        let s = fp2::surface(&b, f).unwrap().unwrap();
+        let (normals, domain, reversed) = net_sense(&k, &b, f, fu, s).unwrap().unwrap();
+        let angle = FRAC_PI_2 + HUNDREDTH;
+        let mut offered = 0;
+        let found = normals
+            .past(&k, &domain, reversed, d, angle, &mut |uv| {
+                offered += 1;
+                Ok(uv.x < 0.2 && uv.y < 0.2)
+            })
+            .unwrap();
+        let NetPast::Somewhere(uv) = found else {
+            panic!("{found:?}")
+        };
+        assert!(uv.x < 0.2 && uv.y < 0.2, "{uv:?}");
+        assert!(offered <= 1 + 4 + 16, "{offered} tries");
+        let mut offered = 0;
+        let none = normals
+            .past(&k, &domain, reversed, d, angle, &mut |_| {
+                offered += 1;
+                Ok(false)
+            })
+            .unwrap();
+        assert_eq!((none, offered), (NetPast::Unknown, PAST_TRIES));
+        let e = normals
+            .past(&k, &domain, reversed, d, angle, &mut |_| {
+                Err(SolidError::invalid_input(
+                    "test",
+                    "a classification that fails",
+                ))
+            })
+            .unwrap_err();
+        assert!(matches!(e, SolidError::InvalidInput { .. }), "{e:?}");
     }
 }

@@ -127,8 +127,8 @@ pub enum NormalsPast {
     },
     /// Nowhere on the face.
     Nowhere,
-    /// Neither is proved: a surface the kernel doesn't read this way (an analytic one, whose
-    /// range of normals is already tight), normals that reach the angle exactly, its work
+    /// Neither is proved: normals that reach the angle exactly, a range of normals that
+    /// straddles it on a surface read only by that range, a surface it can't bound, its work
     /// bound.
     Unknown,
 }
