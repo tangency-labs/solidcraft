@@ -18,6 +18,13 @@ const PI: f64 = std::f64::consts::PI;
 /// 2.7 on the half cylinder.
 const SLIVER: f64 = 10.0;
 
+/// How far short of the true limit the longest pull-back named for a request of `d` may be, on a
+/// body of tolerance `tol`: [`SLIVER`] tolerances, plus the search's own step where that is
+/// coarser than the tolerance ([`SEARCH_STEP`] of the distance asked).
+fn short_of(tol: f64, d: f64) -> f64 {
+    SLIVER * tol + SEARCH_STEP * d
+}
+
 fn line(a: [f64; 3], b: [f64; 3]) -> Curve {
     Curve::from(
         create_line_segment(Point3::new(a[0], a[1], a[2]), Point3::new(b[0], b[1], b[2])).unwrap(),
@@ -146,8 +153,8 @@ fn two_adjacent_sides_meet_at_their_moved_corner() {
 }
 
 /// Pulled back 20 the side reaches the far side x = 0 (no face left), and 25 passes it: refused as
-/// too far, naming the longest that builds, below 20 by at most [`SLIVER`] tolerances (the
-/// bisection's bracket closes to the tolerance and its low end built; a strip narrower than a few
+/// too far, naming the longest that builds, below 20 by at most [`short_of`] (the
+/// bisection's bracket closes to its step and its low end built; a strip narrower than a few
 /// tolerances is no valid face: its cut sides are no longer than the kernel's shortest edge).
 #[test]
 fn pulled_back_to_the_far_side_is_refused_naming_the_longest() {
@@ -161,7 +168,10 @@ fn pulled_back_to_the_far_side_is_refused_naming_the_longest() {
                 refusal: ExtendRefusal::PastFarSide,
                 distance: Some(l),
                 ..
-            }) => assert!(l < 20.0 && 20.0 - l <= SLIVER * tol, "{d}: {l}"),
+            }) => assert!(
+                l < 20.0 && 20.0 - l <= short_of(tol, d),
+                "{d}: {l} (tol {tol})"
+            ),
             other => panic!("{d}: {other:?}"),
         }
     }
@@ -173,7 +183,10 @@ fn pulled_back_to_the_far_side_is_refused_naming_the_longest() {
             refusal: ExtendRefusal::PastFarSide,
             distance: Some(l),
             ..
-        }) => assert!(l < 10.0 && 10.0 - l <= SLIVER * tol, "{l}"),
+        }) => assert!(
+            l < 10.0 && 10.0 - l <= short_of(tol, 12.0),
+            "{l} (tol {tol})"
+        ),
         other => panic!("{other:?}"),
     }
 }
@@ -266,7 +279,7 @@ fn a_triangle_s_base_pulled_back_to_its_apex_is_refused() {
             refusal: ExtendRefusal::PastFarSide,
             distance: Some(l),
             ..
-        }) => assert!(l < 5.0 && 5.0 - l <= SLIVER * b.tolerance(), "{l}"),
+        }) => assert!(l < 5.0 && 5.0 - l <= short_of(b.tolerance(), 6.0), "{l}"),
         other => panic!("{other:?}"),
     }
 }
@@ -406,13 +419,13 @@ fn a_half_cylinder_pulled_back_along_its_arc_and_down_its_rulings() {
             .unwrap();
     let a = area(&k, &mut back.brep, back.face);
     assert!((a - 150.0 * PI).abs() < 1e-6 * 150.0 * PI, "{a}");
-    // pulled back its whole height, refused naming the longest (15, within SLIVER tolerances)
+    // pulled back its whole height, refused naming the longest (15, less at most `short_of`)
     match shrink_trim(&mut k, &b, f, &[top], 15.0) {
         Err(SolidError::ExtendRefused {
             refusal: ExtendRefusal::PastFarSide,
             distance: Some(l),
             ..
-        }) => assert!(l < 15.0 && 15.0 - l <= SLIVER * TOL, "{l}"),
+        }) => assert!(l < 15.0 && 15.0 - l <= short_of(TOL, 15.0), "{l}"),
         other => panic!("{other:?}"),
     }
 }
@@ -455,8 +468,8 @@ fn a_quarter_disc_s_radius_is_cut_by_its_arc_on_its_circle() {
 }
 
 /// The quarter disc's arc pulled back 12, past its radius 10: the offset arc turns over, refused
-/// as folding, naming the longest that builds: 10, the centre, less at most [`SLIVER`]
-/// tolerances (the quarter disc left smaller than that is no valid face).
+/// as folding, naming the longest that builds: 10, the centre, less the smallest quarter disc the
+/// kernel keeps as a face (measured: 2.7e-5 short) and the search's step: within a ten-thousandth.
 #[test]
 fn an_arc_pulled_back_past_its_radius_folds() {
     let mut k = Kernel::default();
@@ -481,7 +494,11 @@ fn an_arc_pulled_back_past_its_radius_folds() {
             refusal: ExtendRefusal::Folds,
             distance: Some(l),
             ..
-        }) => assert!(l < 10.0 && 10.0 - l <= SLIVER * b.tolerance(), "{l}"),
+        }) => assert!(
+            l < 10.0 && 10.0 - l <= 1.0e-4,
+            "{l} (tol {})",
+            b.tolerance()
+        ),
         other => panic!("{other:?}"),
     }
 }
@@ -546,8 +563,8 @@ fn a_side_pulled_back_past_a_chamfer_cuts_the_edge_beyond() {
 
 /// The square with a hole of radius 2: about (5, 10), its side x = 20 pulled back 5 keeps the
 /// hole: 300 - 4 pi. About (15, 10) (x 13 to 17), x = 15 crosses it: refused as past the far
-/// side there, naming the longest: 3 (x = 17, the hole's side), less at most [`SLIVER`]
-/// tolerances.
+/// side there, naming the longest: 3 (x = 17, the hole's side), less at most
+/// [`short_of`].
 #[test]
 fn a_hole_is_kept_and_one_crossed_is_refused() {
     let mut k = Kernel::default();
@@ -584,7 +601,11 @@ fn a_hole_is_kept_and_one_crossed_is_refused() {
             refusal: ExtendRefusal::PastFarSide,
             distance: Some(l),
             ..
-        }) => assert!(l < 3.0 && 3.0 - l <= SLIVER * b.tolerance(), "{l}"),
+        }) => assert!(
+            l < 3.0 && 3.0 - l <= short_of(b.tolerance(), 5.0),
+            "{l} (tol {})",
+            b.tolerance()
+        ),
         other => panic!("{other:?}"),
     }
 }

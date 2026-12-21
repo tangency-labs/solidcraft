@@ -38,12 +38,11 @@ use std::collections::BTreeMap;
 use crate::curve::curve::Curve;
 use crate::curve::geodesic_offset::{geodesic_end, Side};
 use crate::error::curve::CurveFailure;
-use crate::error::intersect::IntersectFailure;
 use crate::error::{Result, SolidError};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::global_solver::SolverOperation;
 use crate::geom::tol::USE_DEFAULT;
-use crate::intersect::api_intersectors::intersect_curves;
+use crate::intersect::api_intersectors::curve_crossings;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
@@ -227,28 +226,23 @@ struct Cut {
     added: Option<Curve>,
 }
 
-/// The meetings of `a` and `b`: each point with its parameters on `a` and on `b`. None where they
-/// do not meet (the intersector's typed empty search).
-fn meetings(k: &Kernel, a: &Curve, b: &Curve) -> Result<Vec<(Point3, f64, f64)>> {
-    let found = match intersect_curves(k, a, b, true) {
-        Ok(found) => found,
-        Err(e)
-            if matches!(
-                e.intersect_failure(),
-                Some(IntersectFailure::NoIntersection)
-            ) =>
-        {
-            return Ok(Vec::new());
-        }
-        Err(e) => return Err(e),
-    };
-    let points = found.points.unwrap_or_default();
-    Ok(points
+/// The meetings of `a` and `b` within `tol` (the body's tolerance: curves farther apart than it
+/// do not meet in the body, whatever the intersector's own default): each point with its
+/// parameters on `a` and on `b`; none where they do not meet.
+fn meetings(k: &Kernel, a: &Curve, b: &Curve, tol: f64) -> Result<Vec<(Point3, f64, f64)>> {
+    let found = curve_crossings(
+        k,
+        a,
+        &a.natural_interval(),
+        b,
+        &b.natural_interval(),
+        None,
+        tol,
+    )?;
+    found
         .into_iter()
-        .zip(found.params1)
-        .zip(found.params2)
-        .map(|((p, t1), t2)| (p, t1, t2))
-        .collect())
+        .map(|(t1, t2)| Ok((a.evaluate_point(k, t1)?, t1, t2)))
+        .collect()
 }
 
 /// The neighbour `nb`'s parameter at the vertex it shares with the picked edge: its loop end for
@@ -311,7 +305,7 @@ fn cut(
             .filter(|(p, t, _)| keeps(*p, *t))
             .min_by(|a, b| (a.1 - shared).abs().total_cmp(&(b.1 - shared).abs()))
     };
-    if let Some((p, t, on)) = nearest(meetings(k, &nb.curve, moved)?) {
+    if let Some((p, t, on)) = nearest(meetings(k, &nb.curve, moved, tol)?) {
         return Ok(Some(Cut {
             point: p,
             on_neighbour: t,
@@ -325,7 +319,7 @@ fn cut(
     let Some(on) = carried.as_ref() else {
         return Ok(None);
     };
-    let Some((p, t, along)) = nearest(meetings(k, &nb.curve, on)?) else {
+    let Some((p, t, along)) = nearest(meetings(k, &nb.curve, on, tol)?) else {
         return Ok(None);
     };
     // met at the moved edge's own end (within the tolerance): the corner is the end
@@ -497,6 +491,22 @@ fn once(k: &mut Kernel, b: &Brep, f: FaceId, e: EdgeId, distance: f64) -> Result
             }
             Err(e) => return Err(e),
         };
+        // past its radius of curvature on the face's side the offset turns over without failing
+        // (an arc's offset is then the arc through its centre on the other side, a full circle's
+        // a smaller circle running the other way): it runs against the edge, the fold the
+        // geodesic offset tells on a curved face. Read where the offset keeps the edge's
+        // parameters, at its ends and middle: an arc's offset turns over whole.
+        let ivl = picked.interval;
+        for (s, at_max) in [(0.0, false), (0.5, false), (1.0, true)] {
+            let t = ivl.evaluate(s);
+            let along = picked.curve.evaluate(k, t, 1, at_max, true)?;
+            let moved_along = c.evaluate(k, t, 1, at_max, true)?;
+            if let (Some(a), Some(b)) = (along.get(1), moved_along.get(1)) {
+                if a.dot(*b) < 0.0 {
+                    return Err(too_far(ExtendRefusal::Folds));
+                }
+            }
+        }
         let ivl = c.natural_interval();
         let (a, z) = if picked.same {
             (ivl.min(), ivl.max())
@@ -669,7 +679,7 @@ fn once(k: &mut Kernel, b: &Brep, f: FaceId, e: EdgeId, distance: f64) -> Result
         }
         for c in &fresh {
             for o in &others {
-                if !meetings(k, &c.curve, o)?.is_empty() {
+                if !meetings(k, &c.curve, o, tol)?.is_empty() {
                     return Err(too_far(ExtendRefusal::PastFarSide));
                 }
             }

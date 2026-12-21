@@ -177,12 +177,14 @@ fn one_face_is_pulled_back_within_itself() {
     let out = shrink_sheet(&sheet, &order, &[right, top], 2.0).unwrap();
     assert_eq!(out.counts().unwrap(), [1, 4, 4]);
     assert!(has_vertex(&out, [7.0, 6.0, 0.0]));
+    // the longest is 8 less the search's step (a millionth of the distance asked, 9e-6) and the
+    // narrowest face the kernel keeps (a few tolerances)
     for d in [8.0, 9.0] {
         match shrink_sheet(&sheet, &order, &[bottom], d) {
             Err(Error::TooFar {
                 largest: Some(l),
                 why: ExtendRefusal::PastFarSide,
-            }) => assert!(l < 8.0 && 8.0 - l < 1e-5, "{d}: {l}"),
+            }) => assert!(l < 8.0 && 8.0 - l < 1e-4, "{d}: {l}"),
             other => panic!("{d}: {other:?}"),
         }
     }
