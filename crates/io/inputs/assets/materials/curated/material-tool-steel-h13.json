@@ -1,0 +1,130 @@
+{
+  "id": "material-tool-steel-h13",
+  "look": "appearance-steel-satin",
+  "card": {
+    "schema_version": 2,
+    "designation": "Tool steel H13",
+    "family": "metal",
+    "description": "Uddeholm's own grade Orvar Supreme, sold as \"Superior AISI H13 per NADCA#207 Grade B\". Every specimen was cut from the centre of a 407 x 127 mm (16 x 5 in) bar and, unless stated, hardened for 30 minutes at 1025 °C (1875 °F), cooled in air and tempered 2 + 2 h at 610 °C (1130 °F), to 45 ± 1 HRC.\nTensile values are \"Approximate tensile strength at room temperature\", at 45 HRC (the standard state). The sheet also prints density at 400 and 600 °C, expansion from 20 to 600 °C and tensile values at 52 HRC; the card keeps the 20 °C density, the 20-400 °C expansion and the 45 HRC values. The hardness is the delivery condition, soft annealed.\nThe publisher's notice forbids reproducing the publication for commercial purposes without permission; only single facts are cited.",
+    "designations": [
+      "Uddeholm Orvar Supreme",
+      "Superior AISI H13 per NADCA#207 Grade B"
+    ],
+    "sources": [
+      {
+        "id": "S42",
+        "title": "Uddeholms AB, \"Uddeholm Orvar Supreme\" technical data sheet, Edition 13, 06.2021",
+        "kind": "public_reference",
+        "license": "Facts cited from Uddeholms AB's public page; the page is not copied or redistributed.",
+        "reference": "https://uddeholm.com/app/uploads/sites/230/2024/05/Tech-Uddeholm-Orvar-Supreme-EN-1.pdf"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 7800
+        },
+        "source_id": "S42",
+        "conditions": {
+          "temperature_k": 293.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; 20 °C; standard state (hardened 1025 °C, tempered 2 + 2 h at 610 °C, 45 ± 1 HRC); specimens from the centre of a 407 x 127 mm bar"
+        }
+      },
+      {
+        "data": {
+          "kind": "tensile_modulus",
+          "pa": 210000000000
+        },
+        "source_id": "S42",
+        "conditions": {
+          "temperature_k": 293.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; \"Modulus of elasticity\"; 20 °C; standard state; specimen location as above"
+        }
+      },
+      {
+        "data": {
+          "kind": "thermal_expansion",
+          "per_k": [
+            0.0000126,
+            0.0000126,
+            0.0000126
+          ],
+          "axes": "material123"
+        },
+        "source_id": "S42",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; from 20 °C to 400 °C (the 20 °C cell is \"–\"); standard state; specimen location"
+        }
+      },
+      {
+        "data": {
+          "kind": "thermal_conductivity",
+          "w_m_k": [
+            25,
+            25,
+            25
+          ],
+          "axes": "material123"
+        },
+        "source_id": "S42",
+        "conditions": {
+          "temperature_k": 293.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; 20 °C; standard state; specimen location"
+        }
+      },
+      {
+        "data": {
+          "kind": "tensile_strength",
+          "pa": 1420000000
+        },
+        "source_id": "S42",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "approximate; room temperature; 45 HRC column (the standard state); specimen location"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "yield_strength",
+          "pa": 1280000000
+        },
+        "source_id": "S42",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "approximate; room temperature; 45 HRC column; Rp0.2; specimen location"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "hardness",
+          "scale": "brinell",
+          "value": 180
+        },
+        "source_id": "S42",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "approximate (\"Soft annealed to approx. 180 HB\"); delivery condition"
+        },
+        "basis": "typical"
+      }
+    ]
+  }
+}
