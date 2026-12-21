@@ -1,0 +1,20 @@
+{
+  "en": {
+    "ui.surface_corner_miter": "Miter"
+  },
+  "ar": {
+    "ui.surface_corner_miter": "تقاطع مائل"
+  },
+  "he": {
+    "ui.surface_corner_miter": "מיטר"
+  },
+  "ja": {
+    "ui.surface_corner_miter": "留め継ぎ"
+  },
+  "vi": {
+    "ui.surface_corner_miter": "Góc vát chéo (Mitre)"
+  },
+  "zh": {
+    "ui.surface_corner_miter": "斜接"
+  }
+}

@@ -1247,6 +1247,17 @@ fn the_rim_plan_requires_the_selected_plate() {
         );
         let got = curved_rim_in_passes(&plate, &selected, asked, BlendOptions::default());
         assert!(matches!(got, Err(Error::ChangedMeanwhile)), "{got:?}");
+        let got = consume::blend_consuming_faces(
+            &plate,
+            &selected,
+            order,
+            Blend::Round,
+            &[0, 1],
+            &[1., 1.],
+            BlendOptions::default(),
+            SplitEnds::No,
+        );
+        assert_eq!(got, Err(Error::ChangedMeanwhile));
     }
 }
 

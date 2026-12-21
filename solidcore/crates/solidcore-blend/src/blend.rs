@@ -17,6 +17,7 @@ pub mod carried_face;
 pub mod chain_seams;
 pub mod chamfer_section;
 pub mod chamfer_side;
+pub mod consume;
 pub use solidcore_kernel::blend::definition_check;
 pub mod edge_support;
 pub mod exact_round;
