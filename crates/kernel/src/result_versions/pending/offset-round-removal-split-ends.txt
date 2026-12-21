@@ -1,0 +1,1 @@
+offset: Delete Face takes off a round whose end two faces close (a split end), where it was refused as not four-sided

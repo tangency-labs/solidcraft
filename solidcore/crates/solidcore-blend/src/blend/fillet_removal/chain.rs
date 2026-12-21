@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::chain_edit::{remove_chain, Junction, Section};
 use super::{
     bspline_part_with_nurb, defect, delete_fillet_face, edge_curve, editing_disabled, face_surface,
-    null, own, refused,
+    null, own, refused, stopped,
 };
 use crate::blend::fillet_exact::{
     circle_spine_station, classify_blend_spine, BlendQuadric, BlendSpine, ExactBlend, QuadricKind,
@@ -14,15 +14,19 @@ use crate::blend::fillet_exact::{
 use crate::curve::curve::Curve;
 use crate::curve::ellipse::{Ellipse, EllipseOptions};
 use crate::curve::line::Line;
-use crate::error::blend::{BlendFailure, RemovalRefusal as R};
-use crate::error::{Result, SolidError};
+use crate::error::blend::{BlendFailure, RemovalRefusal as R, RemovalStop};
+use crate::error::{EntityRef, Result, SolidError};
 use crate::geom::context::Context;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::geom_utility::p2::{intersect_two_planes, PlanesIntersection};
+use crate::geom::global_solver::SolverOperation;
+use crate::geom::object::ObjectRef;
 use crate::kernel::Kernel;
 use crate::math::{det, Point3, Vec3, EFF_ZERO};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::surface::implicit::{curve_lies_on, curve_off_bound, AnalyticSupport};
+use crate::topology::brep::p3::with_kernel_callbacks;
+use crate::topology::brep::p9::make_vertex_split_edge;
 use crate::topology::brep::validation;
 use crate::topology::{edge, face, vertex, Brep, EdgeId, FaceId, VertexId};
 
@@ -118,8 +122,18 @@ fn delete_group(k: &mut Kernel, b: &mut Brep, group: &BTreeSet<FaceId>, tol: f64
     if let Some((sections, junctions)) = lens_plan(k, b, group, tol)? {
         return remove_checked(k, b, &sections, &junctions, tol);
     }
+    // A lone round goes to the ordinary removal, unless it has five edges and reads as a
+    // round with a split end (read on a copy, so any other face reaches the ordinary removal
+    // exactly as it was).
     if group.len() == 1 {
-        return delete_fillet_face(k, b, first, Some(tol));
+        let five = face::p4::edges(b, first, None, false, None)?.len() == 5;
+        let split = five && {
+            let mut scratch = b.clone_standing_for_self()?;
+            Band::read(k, &mut scratch, first, group).is_ok()
+        };
+        if !split {
+            return delete_fillet_face(k, b, first, Some(tol));
+        }
     }
     let mut bands = BTreeMap::new();
     for &id in group {
@@ -128,10 +142,11 @@ fn delete_group(k: &mut Kernel, b: &mut Brep, group: &BTreeSet<FaceId>, tol: f64
     check_connected(first, &bands)?;
     let mut sections = Vec::new();
     let mut junctions = BTreeMap::new();
+    let mut loose = Vec::new();
     for (&id, band) in &bands {
-        sections.push(band.plan(k, b, id, tol, &mut junctions)?);
+        sections.extend(band.plan(k, b, id, tol, &mut junctions, &mut loose)?);
     }
-    let junctions: Vec<_> = junctions.into_values().collect();
+    let junctions: Vec<_> = junctions.into_values().chain(loose).collect();
     remove_checked(k, b, &sections, &junctions, tol)
 }
 
@@ -486,7 +501,7 @@ fn lens_plan(
                 e,
                 (
                     Junction {
-                        cross_edge: e,
+                        cross_edge: Some(e),
                         vertices,
                         point,
                     },
@@ -608,12 +623,22 @@ fn endpoints(b: &Brep, edge_id: EdgeId) -> Result<[VertexId; 2]> {
     }
 }
 
+/// One end of a round split between two faces: its two edges in loop order (the first
+/// beside the first rail), and the faces across them.
+struct Split {
+    edges: [EdgeId; 2],
+    faces: [FaceId; 2],
+}
+
 struct Band {
     rails: [EdgeId; 2],
     supports: [FaceId; 2],
     ends: [EdgeId; 2],
     adjacent: [Option<FaceId>; 2],
     end_faces: [FaceId; 2],
+    /// The second end, when two faces share it: then `ends[1]` and `end_faces[1]` are its
+    /// first edge and face, and `adjacent[1]` is `None`.
+    split: Option<Split>,
 }
 
 impl Band {
@@ -622,6 +647,9 @@ impl Band {
         let mut around = Vec::with_capacity(4);
         for eid in edges {
             around.push((eid, neighbour(b, eid, id)?));
+        }
+        if around.len() == 5 {
+            return Self::read_split(k, b, &around, selected);
         }
         let [first, second, third, fourth]: [(_, _); 4] =
             around.try_into().map_err(|_| refused(R::NotFourEdges))?;
@@ -658,10 +686,83 @@ impl Band {
             ends,
             adjacent,
             end_faces,
+            split: None,
         })
     }
 
+    /// A round with five edges: an end (or the join to the next section of the chain), a
+    /// rail, two edges across which two faces close the other end, and a rail. Exactly one
+    /// turn of the loop must read so.
+    fn read_split(
+        k: &Kernel,
+        b: &mut Brep,
+        around: &[(EdgeId, FaceId)],
+        selected: &BTreeSet<FaceId>,
+    ) -> Result<Self> {
+        let five: [(EdgeId, FaceId); 5] =
+            around.try_into().map_err(|_| refused(R::NotFourEdges))?;
+        let mut edges = five.map(|(eid, f)| (eid, f, false));
+        for (eid, _, tangent) in &mut edges {
+            *tangent = edge::is_tangent_edge(k, b, *eid, 2.0, false)?;
+        }
+        let mut found = None;
+        for turn in 0..edges.len() {
+            let mut turned = edges;
+            turned.rotate_left(turn);
+            let [first, second, third, fourth, fifth] = turned;
+            let (end, next, end_tangent) = first;
+            let (rail0, support0, tangent0) = second;
+            let (cut0, face0, tangent_cut0) = third;
+            let (cut1, face1, tangent_cut1) = fourth;
+            let (rail1, support1, tangent1) = fifth;
+            let joined = selected.contains(&next);
+            let fits = tangent0
+                && tangent1
+                && !tangent_cut0
+                && !tangent_cut1
+                && end_tangent == joined
+                && support0 != support1
+                && face0 != face1
+                && [support0, support1, face0, face1]
+                    .iter()
+                    .all(|f| !selected.contains(f));
+            if !fits {
+                continue;
+            }
+            if found.is_some() {
+                return Err(refused(R::NotFourEdges));
+            }
+            found = Some(Self {
+                rails: [rail0, rail1],
+                supports: [support0, support1],
+                ends: [end, cut0],
+                adjacent: [joined.then_some(next), None],
+                end_faces: [next, face0],
+                split: Some(Split {
+                    edges: [cut0, cut1],
+                    faces: [face0, face1],
+                }),
+            });
+        }
+        found.ok_or_else(|| refused(R::NotFourEdges))
+    }
+
     fn plan(
+        &self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        id: FaceId,
+        tol: f64,
+        junctions: &mut BTreeMap<EdgeId, Junction>,
+        loose: &mut Vec<Junction>,
+    ) -> Result<Vec<Section>> {
+        match &self.split {
+            Some(split) => self.plan_split(k, b, id, split, tol, junctions, loose),
+            None => Ok(vec![self.plan_four(k, b, id, tol, junctions)?]),
+        }
+    }
+
+    fn plan_four(
         &self,
         k: &Kernel,
         b: &Brep,
@@ -669,34 +770,8 @@ impl Band {
         tol: f64,
         junctions: &mut BTreeMap<EdgeId, Junction>,
     ) -> Result<Section> {
-        let rail = edge_curve(b, self.rails[0])?;
-        let mid = rail.evaluate_point(k, edge::interval(b, self.rails[0])?.mid())?;
-        let [a, z] = self.supports;
-        let surfaces = [face_surface(b, a)?, face_surface(b, z)?];
-        // At zero offset the existing blend spine classifier intersects the support
-        // surfaces themselves. The nearest meridian crossing picks the local branch.
-        let quadric = |s: &crate::surface::surface::Surface| {
-            BlendQuadric::from_surface(k, s, s.natural_uv_domain_with_nurb(k)?.mid(), tol)
-        };
-        let faces = [quadric(surfaces[0])?, quadric(surfaces[1])?];
-        let mut spine = ExactBlend {
-            faces,
-            offsets: faces,
-            ..ExactBlend::default()
-        };
-        if faces.iter().all(|q| q.kind == QuadricKind::Plane) {
-            let [a, b] = faces;
-            let PlanesIntersection::Line { point, direction } =
-                intersect_two_planes(a.point, a.dir, b.point, b.dir)?
-            else {
-                return Err(refused(R::TangentSurfacesDoNotMeet));
-            };
-            spine.spine = BlendSpine::Line;
-            spine.point = point;
-            spine.dir = direction;
-        } else {
-            classify_blend_spine(mid, tol, &mut spine);
-        }
+        let mid = edge_mid(k, b, self.rails[0])?;
+        let spine = support_spine(k, b, self.supports, mid, tol)?;
         let rail0 = endpoints(b, self.rails[0])?;
         let rail1 = endpoints(b, self.rails[1])?;
         let mut corners = [Point3::ZERO; 2];
@@ -704,96 +779,506 @@ impl Band {
         for ((eid, next), end_face) in self.ends.into_iter().zip(self.adjacent).zip(self.end_faces)
         {
             let vertices = endpoints(b, eid)?;
-            let start0 = vertices.contains(&rail0[0]);
-            let start1 = vertices.contains(&rail1[0]);
-            if start0 == vertices.contains(&rail0[1]) || start1 == vertices.contains(&rail1[1]) {
-                return Err(refused(R::SeamDoesNotJoinRails));
-            }
-            let sense = if start0 == start1 {
-                OrientType::Same
-            } else {
-                OrientType::Opposite
-            };
+            let (start0, sense) = rail_sense(rail0, rail1, vertices)?;
             if orientation != OrientType::Unknown && orientation != sense {
                 return Err(refused(R::SeamDoesNotJoinRails));
             }
             orientation = sense;
-            let near = (vertex::point(b, vertices[0])? + vertex::point(b, vertices[1])?) * 0.5;
-            let (origin, normal) = if next.is_some() {
-                // A shared circular section lies in the rolling ball's normal plane.
-                let curve = edge_curve(b, eid)?;
-                let arc = Ellipse::is_nurb_curve_circle(k, curve, None)?
-                    .ok_or_else(|| refused(R::CornerNeedsFittedIntersection))?;
-                let placement = arc.canonical().position;
-                (placement.origin(), placement.z_axis())
-            } else {
-                let end = face_surface(b, end_face)?.is_planar(k, tol)?;
-                if !end.is_planar {
-                    return Err(refused(R::CornerNeedsFittedIntersection));
-                }
-                (end.point, end.normal.unitize()?)
-            };
-            let point = sharp_corner(&spine, near, origin, normal)?;
-            let joint = junctions.entry(eid).or_insert(Junction {
-                cross_edge: eid,
-                vertices,
-                point,
-            });
-            if joint.point.distance(point) > tol {
-                return Err(refused(R::SeamsCrossApart));
-            }
+            let point = end_corner(k, b, &spine, eid, next.is_some(), end_face, tol)?;
+            let joint = join(junctions, eid, vertices, point, tol)?;
             let [from, to] = &mut corners;
-            *(if start0 { from } else { to }) = joint.point;
+            *(if start0 { from } else { to }) = joint;
         }
-        let [from, to] = corners;
-        if from.distance(to) <= tol {
+        sharp_section(
+            k,
+            b,
+            id,
+            self.rails,
+            self.supports,
+            &spine,
+            mid,
+            corners,
+            orientation,
+            tol,
+        )
+    }
+
+    /// A round whose second end two faces close, A beside the first rail and B beside the
+    /// second. The supports' sharp edge runs from the first end until it leaves through one
+    /// of them, B say (the one it reaches first): there it meets the side edge B has on the
+    /// second support. The first rail is split at that point; its upper part and the second
+    /// rail are glued on the sharp edge, and its lower part and the edge to B on the first
+    /// support's intersection with B, down to where the A|B edge runs on to the first
+    /// support. The edge to A collapses there. The mirror case swaps the rails.
+    #[allow(clippy::too_many_arguments)]
+    fn plan_split(
+        &self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        id: FaceId,
+        split: &Split,
+        tol: f64,
+        junctions: &mut BTreeMap<EdgeId, Junction>,
+        loose: &mut Vec<Junction>,
+    ) -> Result<Vec<Section>> {
+        let [rail0, rail1] = self.rails;
+        let [support_a, support_b] = self.supports;
+        let [cut_a, cut_b] = split.edges;
+        let [face_a, face_b] = split.faces;
+        let spine = support_spine(k, b, self.supports, edge_mid(k, b, rail0)?, tol)?;
+        let far = end_corner(
+            k,
+            b,
+            &spine,
+            self.ends[0],
+            self.adjacent[0].is_some(),
+            self.end_faces[0],
+            tol,
+        )?;
+        let foot_a = shared_vertex(b, rail0, cut_a)?;
+        let knee = shared_vertex(b, cut_a, cut_b)?;
+        let foot_b = shared_vertex(b, cut_b, rail1)?;
+        let leaves = |b: &Brep, face, support, at| -> Result<Option<Point3>> {
+            Ok(match cutter(k, b, face, support, at, tol)? {
+                Some((origin, normal)) => {
+                    sharp_corner(&spine, vertex::point(b, at)?, origin, normal).ok()
+                }
+                None => None,
+            })
+        };
+        let through_b = leaves(b, face_b, support_b, foot_b)?;
+        let through_a = leaves(b, face_a, support_a, foot_a)?;
+        let leaves_by_b = match (through_a, through_b) {
+            (Some(a), Some(z)) => z.distance(far) <= a.distance(far),
+            (None, Some(_)) => true,
+            (Some(_), None) => false,
+            (None, None) => return Err(refused(R::CornerNeedsFittedIntersection)),
+        };
+        // (point, rail cut, rail kept whole, its foot, the cut rail's foot, the second
+        // rail, the face it borders, the cut rail's support, the collapsing edge, the face
+        // across it)
+        let (point, cut, whole, partner, low_end, second, other, cut_support, cap, cap_face) =
+            if leaves_by_b {
+                let p = through_b.ok_or_else(|| defect("the chosen exit was found"))?;
+                (
+                    p, rail0, rail1, foot_b, foot_a, cut_b, face_b, support_a, cut_a, face_a,
+                )
+            } else {
+                let p = through_a.ok_or_else(|| defect("the chosen exit was found"))?;
+                (
+                    p, rail1, rail0, foot_a, foot_b, cut_a, face_a, support_b, cut_b, face_b,
+                )
+            };
+        let mid = edge_mid(k, b, whole)?;
+        let (low, high, kink) = split_rail(k, b, cut, point, low_end, tol)?;
+        let upper = if cut == rail0 {
+            [high, rail1]
+        } else {
+            [rail0, high]
+        };
+        let far_vertices = endpoints(b, self.ends[0])?;
+        let far = join(junctions, self.ends[0], far_vertices, far, tol)?;
+        let first = section_between(
+            k,
+            b,
+            id,
+            upper,
+            self.supports,
+            &spine,
+            mid,
+            [(far_vertices, far), ([kink, partner], point)],
+            tol,
+        )?;
+        let mid2 = edge_mid(k, b, second)?;
+        let supports2 = [cut_support, other];
+        let spine2 = support_spine(k, b, supports2, mid2, tol)?;
+        let corner = run_on_corner(k, b, &spine2, knee, split, cut_support, cap_face, tol)?;
+        let cap_vertices = endpoints(b, cap)?;
+        let corner = join(junctions, cap, cap_vertices, corner, tol)?;
+        let lower = section_between(
+            k,
+            b,
+            id,
+            [low, second],
+            supports2,
+            &spine2,
+            mid2,
+            [([kink, partner], point), (cap_vertices, corner)],
+            tol,
+        )?;
+        loose.push(Junction {
+            cross_edge: None,
+            vertices: [kink, partner],
+            point,
+        });
+        Ok(vec![first, lower])
+    }
+}
+
+/// The point halfway along `e`'s parameter range.
+fn edge_mid(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Point3> {
+    edge_curve(b, e)?.evaluate_point(k, edge::interval(b, e)?.mid())
+}
+
+/// The vertex the edges `a` and `z` share.
+fn shared_vertex(b: &Brep, a: EdgeId, z: EdgeId) -> Result<VertexId> {
+    let [a0, a1] = endpoints(b, a)?;
+    let ends = endpoints(b, z)?;
+    match (ends.contains(&a0), ends.contains(&a1)) {
+        (true, false) => Ok(a0),
+        (false, true) => Ok(a1),
+        _ => Err(refused(R::SeamDoesNotJoinRails)),
+    }
+}
+
+/// Record the junction at `eid` (or check it against the one a neighbouring section
+/// recorded) and give its point.
+fn join(
+    junctions: &mut BTreeMap<EdgeId, Junction>,
+    eid: EdgeId,
+    vertices: [VertexId; 2],
+    point: Point3,
+    tol: f64,
+) -> Result<Point3> {
+    let joint = junctions.entry(eid).or_insert(Junction {
+        cross_edge: Some(eid),
+        vertices,
+        point,
+    });
+    if joint.point.distance(point) > tol {
+        return Err(refused(R::SeamsCrossApart));
+    }
+    Ok(joint.point)
+}
+
+/// Which end the rails start at: whether `vertices` (one end's) hold the first rail's start,
+/// and whether the second rail runs the same way.
+fn rail_sense(
+    rail0: [VertexId; 2],
+    rail1: [VertexId; 2],
+    vertices: [VertexId; 2],
+) -> Result<(bool, OrientType)> {
+    let start0 = vertices.contains(&rail0[0]);
+    let start1 = vertices.contains(&rail1[0]);
+    if start0 == vertices.contains(&rail0[1]) || start1 == vertices.contains(&rail1[1]) {
+        return Err(refused(R::SeamDoesNotJoinRails));
+    }
+    let sense = if start0 == start1 {
+        OrientType::Same
+    } else {
+        OrientType::Opposite
+    };
+    Ok((start0, sense))
+}
+
+/// The supports' intersection near `near`: a line or a circle, classified as a blend spine
+/// at zero offset.
+fn support_spine(
+    k: &Kernel,
+    b: &Brep,
+    supports: [FaceId; 2],
+    near: Point3,
+    tol: f64,
+) -> Result<ExactBlend> {
+    let [a, z] = supports;
+    let surfaces = [face_surface(b, a)?, face_surface(b, z)?];
+    // At zero offset the existing blend spine classifier intersects the support
+    // surfaces themselves. The nearest meridian crossing picks the local branch.
+    let quadric = |s: &crate::surface::surface::Surface| {
+        BlendQuadric::from_surface(k, s, s.natural_uv_domain_with_nurb(k)?.mid(), tol)
+    };
+    let faces = [quadric(surfaces[0])?, quadric(surfaces[1])?];
+    let mut spine = ExactBlend {
+        faces,
+        offsets: faces,
+        ..ExactBlend::default()
+    };
+    if faces.iter().all(|q| q.kind == QuadricKind::Plane) {
+        let [a, b] = faces;
+        let PlanesIntersection::Line { point, direction } =
+            intersect_two_planes(a.point, a.dir, b.point, b.dir)?
+        else {
+            return Err(refused(R::TangentSurfacesDoNotMeet));
+        };
+        spine.spine = BlendSpine::Line;
+        spine.point = point;
+        spine.dir = direction;
+    } else {
+        classify_blend_spine(near, tol, &mut spine);
+    }
+    Ok(spine)
+}
+
+/// Where the sharp edge meets the end across `eid`: the plane of a planar end face, or the
+/// circle's plane of a section shared with the next round of the chain.
+fn end_corner(
+    k: &Kernel,
+    b: &Brep,
+    spine: &ExactBlend,
+    eid: EdgeId,
+    joined: bool,
+    end_face: FaceId,
+    tol: f64,
+) -> Result<Point3> {
+    let vertices = endpoints(b, eid)?;
+    let near = (vertex::point(b, vertices[0])? + vertex::point(b, vertices[1])?) * 0.5;
+    let (origin, normal) = if joined {
+        // A shared circular section lies in the rolling ball's normal plane.
+        let curve = edge_curve(b, eid)?;
+        let arc = Ellipse::is_nurb_curve_circle(k, curve, None)?
+            .ok_or_else(|| refused(R::CornerNeedsFittedIntersection))?;
+        let placement = arc.canonical().position;
+        (placement.origin(), placement.z_axis())
+    } else {
+        let end = face_surface(b, end_face)?.is_planar(k, tol)?;
+        if !end.is_planar {
+            return Err(refused(R::CornerNeedsFittedIntersection));
+        }
+        (end.point, end.normal.unitize()?)
+    };
+    sharp_corner(spine, near, origin, normal)
+}
+
+/// The plane the sharp edge crosses where it leaves the round's split end through `face`
+/// beside `support`, at the round's vertex `at`: the face's own plane, or, where the face is
+/// tangent to a planar support along a straight side edge at `at` (a round's tangent line),
+/// the plane through that line across the support. `None` for any other face.
+fn cutter(
+    k: &Kernel,
+    b: &Brep,
+    face: FaceId,
+    support: FaceId,
+    at: VertexId,
+    tol: f64,
+) -> Result<Option<(Point3, Vec3)>> {
+    let own = face_surface(b, face)?.is_planar(k, tol)?;
+    if own.is_planar {
+        return Ok(own.normal.unitize().ok().map(|n| (own.point, n)));
+    }
+    let plane = face_surface(b, support)?.is_planar(k, tol)?;
+    if !plane.is_planar {
+        return Ok(None);
+    }
+    let mut sides = Vec::new();
+    for e in vertex::edges(b, at, None)? {
+        let faces = edge::faces(b, e, None)?;
+        if faces.len() == 2 && faces.contains(&face) && faces.contains(&support) {
+            sides.push(e);
+        }
+    }
+    let [side] = sides[..] else {
+        return Ok(None);
+    };
+    let line = edge_curve(b, side)?.is_linear(k, tol, false)?;
+    if !line.linear {
+        return Ok(None);
+    }
+    let across = line.line_tangent.cross(plane.normal);
+    Ok(across.unitize().ok().map(|n| (line.line_point, n)))
+}
+
+/// Where the second section's sharp curve ends: where the edge between the split end's two
+/// faces, at `knee`, runs on to the cut rail's support (a straight edge onto a plane), or
+/// else where the curve meets the plane of the face across the collapsing edge.
+#[allow(clippy::too_many_arguments)]
+fn run_on_corner(
+    k: &Kernel,
+    b: &Brep,
+    spine: &ExactBlend,
+    knee: VertexId,
+    split: &Split,
+    support: FaceId,
+    cap_face: FaceId,
+    tol: f64,
+) -> Result<Point3> {
+    let mut between = Vec::new();
+    for e in vertex::edges(b, knee, None)? {
+        if split.edges.contains(&e) {
+            continue;
+        }
+        let faces = edge::faces(b, e, None)?;
+        if split.faces.iter().all(|f| faces.contains(f)) {
+            between.push(e);
+        }
+    }
+    if let [e] = between[..] {
+        let line = edge_curve(b, e)?.is_linear(k, tol, false)?;
+        let plane = face_surface(b, support)?.is_planar(k, tol)?;
+        if line.linear && plane.is_planar {
+            let n = plane.normal.unitize()?;
+            let d = line.line_tangent;
+            let den = d.dot(n);
+            if den.abs() > EFF_ZERO {
+                return Ok(line.line_point + d * ((plane.point - line.line_point).dot(n) / den));
+            }
+        }
+    }
+    let plane = face_surface(b, cap_face)?.is_planar(k, tol)?;
+    if !plane.is_planar {
+        return Err(refused(R::CornerNeedsFittedIntersection));
+    }
+    sharp_corner(
+        spine,
+        vertex::point(b, knee)?,
+        plane.point,
+        plane.normal.unitize()?,
+    )
+}
+
+/// Split the rail `cut` where it comes nearest `point`, which must be well inside it. The
+/// parts: the one at `low_end`, the other, and the new vertex.
+fn split_rail(
+    k: &mut Kernel,
+    b: &mut Brep,
+    cut: EdgeId,
+    point: Point3,
+    low_end: VertexId,
+    tol: f64,
+) -> Result<(EdgeId, EdgeId, VertexId)> {
+    let span = edge::interval(b, cut)?;
+    let at = edge_curve(b, cut)?.drop_point(
+        k,
+        &span,
+        point,
+        None,
+        tol,
+        None,
+        SolverOperation::Minimize,
+    )?;
+    if !at.success {
+        return Err(stopped(RemovalStop::RailDropStopped));
+    }
+    let margin = (span.max() - span.min()) * 1e-6;
+    let t = at.parameter;
+    if !(t > span.min() + margin && t < span.max() - margin) {
+        return Err(refused(R::CornerNeedsFittedIntersection));
+    }
+    let out = with_kernel_callbacks(k, b, |k, b, env| {
+        let key_of = env.key_of;
+        let curve_ref = |e: EdgeId, kind: i64| ObjectRef {
+            key: key_of(EntityRef::Edge(e)).key,
+            type_code: kind,
+        };
+        make_vertex_split_edge(k, b, cut, t, env, &curve_ref)
+    })?;
+    let (true, Some([e1, e2]), Some(kink)) = (out.split, out.edges, out.vertex) else {
+        return Err(refused(R::CornerNeedsFittedIntersection));
+    };
+    let (low, high) = if endpoints(b, e1)?.contains(&low_end) {
+        (e1, e2)
+    } else {
+        (e2, e1)
+    };
+    Ok((low, high, kink))
+}
+
+/// The section of `rails` between two ends, each the pair of vertices that come together
+/// there and their point.
+#[allow(clippy::too_many_arguments)]
+fn section_between(
+    k: &Kernel,
+    b: &Brep,
+    id: FaceId,
+    rails: [EdgeId; 2],
+    supports: [FaceId; 2],
+    spine: &ExactBlend,
+    mid: Point3,
+    ends: [([VertexId; 2], Point3); 2],
+    tol: f64,
+) -> Result<Section> {
+    let rail0 = endpoints(b, rails[0])?;
+    let rail1 = endpoints(b, rails[1])?;
+    let mut corners = [None; 2];
+    let mut orientation = OrientType::Unknown;
+    for (vertices, point) in ends {
+        let (start0, sense) = rail_sense(rail0, rail1, vertices)?;
+        if orientation != OrientType::Unknown && orientation != sense {
+            return Err(refused(R::SeamDoesNotJoinRails));
+        }
+        orientation = sense;
+        let [from, to] = &mut corners;
+        *(if start0 { from } else { to }) = Some(point);
+    }
+    let [Some(from), Some(to)] = corners else {
+        return Err(refused(R::SeamDoesNotJoinRails));
+    };
+    sharp_section(
+        k,
+        b,
+        id,
+        rails,
+        supports,
+        spine,
+        mid,
+        [from, to],
+        orientation,
+        tol,
+    )
+}
+
+/// The section of `rails` on the supports' sharp curve from `corners[0]` (at the first
+/// rail's start) to `corners[1]`, proved to lie on both supports.
+#[allow(clippy::too_many_arguments)]
+fn sharp_section(
+    k: &Kernel,
+    b: &Brep,
+    id: FaceId,
+    rails: [EdgeId; 2],
+    supports: [FaceId; 2],
+    spine: &ExactBlend,
+    mid: Point3,
+    corners: [Point3; 2],
+    orientation: OrientType,
+    tol: f64,
+) -> Result<Section> {
+    let [from, to] = corners;
+    if from.distance(to) <= tol {
+        return Err(refused(R::TangentSurfacesDoNotMeet));
+    }
+    let sharp = match spine.spine {
+        BlendSpine::Line => Curve::from(Line::create_line_segment(3, from, to, None)?),
+        BlendSpine::Circle => {
+            let interior = circle_spine_station(spine, mid)
+                .ok_or_else(|| refused(R::TangentSurfacesDoNotMeet))?;
+            Curve::from(Ellipse::circle_from_3_points(
+                k, from, interior, to, 3, false,
+            )?)
+        }
+        other => return Err(refused(R::UnsupportedSharpSpine(other))),
+    };
+    let [first, second] = rails;
+    let budgets = [edge::tolerance(b, first)?, edge::tolerance(b, second)?];
+    if !budgets.iter().all(|t| t.is_finite() && *t >= 0.0) {
+        return Err(refused(R::RailTrimOutsideTolerance));
+    }
+    // Prove the entire new trim lies on both supports, including a long arc
+    // across the parameter seam. A pair of accepted endpoints is insufficient. On a
+    // support exactly (to rounding), or within the budget its trims must fit (the tighter
+    // rail's tolerance) by a certified bound: the corners are worked out on the supports'
+    // quadrics, which for an imported part stand off its faces' own surfaces by roundings
+    // far inside that budget.
+    let net = own(
+        bspline_part_with_nurb(&sharp)?,
+        "a line or circle just made has a B-spline part",
+    )?;
+    let budget = budgets[0].min(budgets[1]);
+    for f in supports {
+        let support = AnalyticSupport::of(face_surface(b, f)?)
+            .ok_or_else(|| refused(R::TangentSurfacesDoNotMeet))?;
+        let implicit = support.implicit();
+        let on = curve_lies_on(&net, &implicit)?
+            || curve_off_bound(&net, &implicit)?.is_some_and(|d| d <= budget);
+        if !on {
             return Err(refused(R::TangentSurfacesDoNotMeet));
         }
-        let sharp = match spine.spine {
-            BlendSpine::Line => Curve::from(Line::create_line_segment(3, from, to, None)?),
-            BlendSpine::Circle => {
-                let interior = circle_spine_station(&spine, mid)
-                    .ok_or_else(|| refused(R::TangentSurfacesDoNotMeet))?;
-                Curve::from(Ellipse::circle_from_3_points(
-                    k, from, interior, to, 3, false,
-                )?)
-            }
-            other => return Err(refused(R::UnsupportedSharpSpine(other))),
-        };
-        let [first, second] = self.rails;
-        let budgets = [edge::tolerance(b, first)?, edge::tolerance(b, second)?];
-        if !budgets.iter().all(|t| t.is_finite() && *t >= 0.0) {
-            return Err(refused(R::RailTrimOutsideTolerance));
-        }
-        // Prove the entire new trim lies on both supports, including a long arc
-        // across the parameter seam. A pair of accepted endpoints is insufficient. On a
-        // support exactly (to rounding), or within the budget its trims must fit (the tighter
-        // rail's tolerance) by a certified bound: the corners are worked out on the supports'
-        // quadrics, which for an imported part stand off its faces' own surfaces by roundings
-        // far inside that budget.
-        let net = own(
-            bspline_part_with_nurb(&sharp)?,
-            "a line or circle just made has a B-spline part",
-        )?;
-        let budget = budgets[0].min(budgets[1]);
-        for s in surfaces {
-            let support =
-                AnalyticSupport::of(s).ok_or_else(|| refused(R::TangentSurfacesDoNotMeet))?;
-            let implicit = support.implicit();
-            let on = curve_lies_on(&net, &implicit)?
-                || curve_off_bound(&net, &implicit)?.is_some_and(|d| d <= budget);
-            if !on {
-                return Err(refused(R::TangentSurfacesDoNotMeet));
-            }
-        }
-        Ok(Section {
-            face: id,
-            rails: self.rails,
-            rail_tolerance: budget,
-            sharp,
-            rail_orientation: orientation,
-        })
     }
+    Ok(Section {
+        face: id,
+        rails,
+        rail_tolerance: budget,
+        sharp,
+        rail_orientation: orientation,
+    })
 }
 
 /// Intersect the sharp support curve with the section or the real terminal face.
