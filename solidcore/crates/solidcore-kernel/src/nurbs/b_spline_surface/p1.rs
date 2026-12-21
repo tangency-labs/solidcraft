@@ -771,25 +771,35 @@ fn global_point_solve_with_context<O: SolutionObject>(
 ) -> Result<Vec<Point2>> {
     let (context, handle) = context;
     let mut solutions = crate::geom::solution_array::SolutionArray::<O>::new();
-    let solve = if point_test_off {
-        crate::surface::surface::Surface::global_point_solve_into_with_context_point_test_off
+    if point_test_off {
+        surface.global_point_solve_into_with_context_point_test_off(
+            k,
+            handle,
+            None,
+            context,
+            domain,
+            SolverOperation::Intersect,
+            point,
+            tol_3d,
+            None,
+            SolutionRequested::All,
+            &mut solutions,
+        )?;
     } else {
-        crate::surface::surface::Surface::global_point_solve_into_with_context
-    };
-    solve(
-        surface,
-        k,
-        handle,
-        None,
-        context,
-        domain,
-        SolverOperation::Intersect,
-        point,
-        tol_3d,
-        None,
-        SolutionRequested::All,
-        &mut solutions,
-    )?;
+        surface.global_point_solve_into_with_context(
+            k,
+            handle,
+            None,
+            context,
+            domain,
+            SolverOperation::Intersect,
+            point,
+            tol_3d,
+            None,
+            SolutionRequested::All,
+            &mut solutions,
+        )?;
+    }
     Ok(solutions
         .as_slice()
         .iter()
@@ -2295,38 +2305,15 @@ impl BSplineSurface {
         )
     }
 
-    /// [`BSplineSurface::step_inversion_on_with_context`] whose `GlobalPointSolve` keeps
-    /// every solution, the face's trims not tested (as `SmSurface::DropCurve` sets point
-    /// testing off for its call).
+    /// The step inversion behind [`BSplineSurface::step_inversion_on_with_context`];
+    /// with `point_test_off` its `GlobalPointSolve` keeps every solution, the face's
+    /// trims not tested (as `SmSurface::DropCurve` sets point testing off for its call).
     ///
     /// # Errors
     ///
     /// As [`BSplineSurface::step_inversion_on_with_context`].
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn step_inversion_on_with_context_point_test_off<O: SolutionObject>(
-        &self,
-        k: &Kernel,
-        surface: &crate::surface::surface::Surface,
-        anal_domain: &Extent2d,
-        point_on_surf: Point3,
-        tol_3d: f64,
-        uv_guess: Option<Point2>,
-        context: (&mut dyn SurfaceSolveContext<O>, Option<O>),
-    ) -> Result<(Point2, LocationType)> {
-        self.step_inversion_on_in(
-            k,
-            surface,
-            anal_domain,
-            point_on_surf,
-            tol_3d,
-            uv_guess,
-            Some(context),
-            true,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn step_inversion_on_in<O: SolutionObject>(
+    pub(crate) fn step_inversion_on_in<O: SolutionObject>(
         &self,
         k: &Kernel,
         surface: &crate::surface::surface::Surface,

@@ -2602,17 +2602,16 @@ fn step_inversion_in<O: SolutionObject>(
     context: &mut Option<(&mut dyn SurfaceSolveContext<O>, Option<O>)>,
 ) -> Result<(Point2, LocationType)> {
     match (context, surface.kind()) {
-        (Some((solve, handle)), SurfaceKind::Plane(plane)) => {
-            plane.base().step_inversion_on_with_context_point_test_off(
-                k,
-                surface,
-                anal_domain,
-                point,
-                tol,
-                uv_guess,
-                (&mut **solve, *handle),
-            )
-        }
+        (Some((solve, handle)), SurfaceKind::Plane(plane)) => plane.base().step_inversion_on_in(
+            k,
+            surface,
+            anal_domain,
+            point,
+            tol,
+            uv_guess,
+            Some((&mut **solve, *handle)),
+            true,
+        ),
         (Some((solve, handle)), _) => surface.step_inversion_with_context(
             k,
             anal_domain,
