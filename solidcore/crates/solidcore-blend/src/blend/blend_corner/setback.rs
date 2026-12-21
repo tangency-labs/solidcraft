@@ -2236,21 +2236,18 @@ impl Growth<'_> {
         let Some(ends) = self.place(pseudo, corner, solvers, scale)? else {
             return Ok(false);
         };
-        let Some(fit) = self.cylindrical_springs(pseudo, corner)? else {
+        let Springs::Clear(fit) = self.cylindrical_springs(pseudo, corner)? else {
             return Ok(false);
         };
         trial_certifies(self.k, &self.planes.planes, self.tol, &ends, &fit.lifts)
     }
 
-    fn cylindrical_springs(
-        &self,
-        pseudo: &FilletBrep,
-        corner: &FilletCorner,
-    ) -> Result<Option<FittedSprings>> {
+    /// Where the lifted springs stand at the setbacks placed; clear where none is lifted.
+    fn cylindrical_springs(&self, pseudo: &FilletBrep, corner: &FilletCorner) -> Result<Springs> {
         if !self.lift_springs {
-            return Ok(Some(FittedSprings::default()));
+            return Ok(Springs::Clear(FittedSprings::default()));
         }
-        match springs_on_faces(
+        springs_on_faces(
             self.k,
             self.target,
             pseudo,
@@ -2258,10 +2255,7 @@ impl Growth<'_> {
             self.planes,
             self.tol,
             true,
-        )? {
-            Springs::Clear(fit) => Ok(Some(fit)),
-            _ => Ok(None),
-        }
+        )
     }
 }
 
@@ -2345,20 +2339,24 @@ fn grow_curved<S: SetbackSolvers>(
         };
     let top = (hi_scale * 1000.0) as i32;
     let mut clear_top = top;
-    let mut trim_limited = false;
+    let mut trim_limit = None;
     if growth.lift_springs {
         // Bracket the scales with both placed ends and proved springs before
         // testing curvature. Each rejection replaces the upper end of the
-        // bracket. Only a spring failure after placement sets a trim limit.
+        // bracket. Only a spring failure after placement sets a trim limit, the
+        // one just above the scales left.
         let mut blocked = |step| -> Result<bool> {
             let scale = f64::from(step) / 1000.0;
-            match growth.place(pseudo, corner, solvers, scale)? {
-                None => trim_limited = false,
-                Some(_) if growth.cylindrical_springs(pseudo, corner)?.is_none() => {
-                    trim_limited = true;
-                }
-                Some(_) => return Ok(false),
-            }
+            trim_limit = match growth.place(pseudo, corner, solvers, scale)? {
+                None => None,
+                Some(_) => match growth.cylindrical_springs(pseudo, corner)? {
+                    Springs::Clear(_) => return Ok(false),
+                    Springs::Leave => Some(SetbackUncertifiedWhy::SpringLeaves),
+                    Springs::Holds => Some(SetbackUncertifiedWhy::PieceHoldsEdge),
+                    // no spring, so no fill is made there
+                    Springs::Unmade => Some(SetbackUncertifiedWhy::ConcaveFill),
+                },
+            };
             Ok(true)
         };
         if blocked(top)? {
@@ -2371,11 +2369,16 @@ fn grow_curved<S: SetbackSolvers>(
         f64::from(clear_top) / 1000.0
     };
     if !next && (clear_top <= 1000 || !growth.trial(pseudo, corner, solvers, trial_scale)?) {
-        if trim_limited {
+        if let Some(why_kind) = trim_limit {
+            let why = if why_kind == SetbackUncertifiedWhy::PieceHoldsEdge {
+                "Fillet Error: no setback fill is certified below where the corner's piece of a face is not shown to hold no other edge or loop of it"
+            } else {
+                "Fillet Error: no setback fill is certified within the spring curve's trim limit"
+            };
             return Ok(Err(SetbackRefusal::none_certified(
-                "Fillet Error: no setback fill is certified within the spring curve's trim limit",
+                why,
                 corner.vertex,
-                SetbackUncertifiedWhy::SpringLeaves,
+                why_kind,
             )));
         }
         if let Some(reach) = growth.rail_bound {
@@ -3165,7 +3168,9 @@ fn largest_clear_scale(
 /// as the growth does). One asked for is refused as [`BlendRefusal::SetbackTooLong`] naming
 /// that scale times it, [`SetbackTooLongWhy::SpringLeaves`] or
 /// [`SetbackTooLongWhy::PieceHoldsEdge`] by which condition the asked setbacks fail; the
-/// rule's, naming those setbacks. None at or above the least: no setback builds. A trial whose
+/// rule's, naming those setbacks. None at or above the least: no setback builds, refused as
+/// [`BlendRefusal::SetbackUncertified`] by the condition the corner's own setbacks fail (at a
+/// smaller one it may be the other). A trial whose
 /// vertices are not placed counts as failing, which again can only make the scale named
 /// smaller; whether the fill certifies there is the fill's to say when that setback is asked.
 /// Returns the fitted springs where both checks hold. If the ends cannot make a spring,
@@ -4570,9 +4575,9 @@ mod tests {
         );
     }
 
-    /// A growth that certifies no fill, the rails' reach not holding it, is refused at its
-    /// vertex by the certificate its faces ask: convex between planes, else no more concave
-    /// than the faces.
+    /// A growth that certifies no fill, the rails' reach not holding it (here no scale places
+    /// the vertices), is refused at its vertex by the certificate asked for: convex between
+    /// planes, else no more concave than the faces.
     #[test]
     fn growth_that_certifies_nothing_is_refused_at_its_vertex() {
         for (curved, why) in [
