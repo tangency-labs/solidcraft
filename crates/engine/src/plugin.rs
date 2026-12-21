@@ -55,6 +55,9 @@ fn error(s: impl Into<String>) -> EngineError {
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Grants {
+    /// Exact install-time command snapshot; legacy exact-name packages need none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commands: Option<BTreeSet<String>>,
     /// Exact manifest and component approved at install. Legacy records require re-approval.
     #[serde(default)]
     pub package_hash: Option<String>,
@@ -350,9 +353,28 @@ fn layout_file_error(file: &str, reason: &str) -> HostError {
     }
 }
 
-fn validate_manifest(manifest: Manifest) -> Result<Manifest> {
+fn validate_manifest(mut manifest: Manifest) -> Result<Manifest> {
     let refuse = |field: &str, reason: String| -> EngineError { HostError::InvalidManifest { field: field.into(), reason }.into() };
-    if let Some(runtime) = &manifest.runtime {
+    let storage = manifest.granted_capabilities().iter().any(|capability| capability.starts_with("storage@"));
+    if let Some(runtime) = &mut manifest.runtime {
+        let mut expanded = BTreeSet::new();
+        for item in &runtime.commands {
+            if let Some(prefix) = item.strip_suffix('*') {
+                let matches: BTreeSet<String> = crate::command_specs()
+                    .into_iter()
+                    .filter(|c| c.planned.is_none() && c.id.starts_with(prefix))
+                    .map(|c| c.id.to_string())
+                    .collect();
+                if matches.is_empty() {
+                    return Err(refuse("runtime.commands", format!("pattern `{item}` matches no callable SolidCraft commands")));
+                }
+                expanded.extend(matches.iter().cloned());
+                runtime.command_patterns.insert(item.clone(), matches);
+            } else {
+                expanded.insert(item.clone());
+            }
+        }
+        runtime.commands = expanded;
         for entry in &runtime.entries {
             let id = format!("{}.{}", manifest.id, entry.name);
             if crate::find_command(&id).is_some() {
@@ -368,7 +390,6 @@ fn validate_manifest(manifest: Manifest) -> Result<Manifest> {
         if runtime.is_exporter() {
             export::refuse_unreadable(runtime)?;
         }
-        let storage = manifest.granted_capabilities().iter().any(|capability| capability.starts_with("storage@"));
         for command in &runtime.commands {
             if command.starts_with("storage.") && !storage {
                 return Err(refuse("runtime.commands", format!("`{command}` needs the storage capability: add \"storage@0.1\" to capabilities")));
@@ -600,11 +621,28 @@ pub fn read_package(path: &str) -> Result<Package> {
     Ok(Package { requested_limits, manifest, approval, component })
 }
 
+/// Freeze namespace requests to the exact command ids approved at installation.
+fn apply_command_snapshot(session: &Session, package: &mut Package) -> Result<()> {
+    let Some(runtime) = package.manifest.runtime.as_mut() else { return Ok(()) };
+    if runtime.command_patterns.is_empty() {
+        return Ok(());
+    }
+    let commands = session
+        .plugin_state
+        .grants
+        .get(&package.manifest.id)
+        .filter(|g| g.package_hash.as_deref() == Some(package.approval.as_str()))
+        .and_then(|g| g.commands.as_ref())
+        .ok_or_else(|| HostError::PermissionDenied { permission: "command namespace patterns need install approval".into() })?;
+    runtime.commands = runtime.commands.intersection(commands).cloned().collect();
+    Ok(())
+}
+
 /// A live-screen plugin (`screen@0.1`) ready to start, checked as a run is: the package at `path`
 /// still has the approved hash, is enabled, and asks for no more than the app allows. Its code
 /// runs only when the app starts the screen ([`craft_plugin_wasm::ScreenSession`]).
 pub fn open_screen(session: &Session, path: &str, approval: &str) -> Result<Package> {
-    let package = with_installed(session, path, || read_package(path))?;
+    let mut package = with_installed(session, path, || read_package(path))?;
     if package.approval != approval {
         return Err(
             HostError::PermissionDenied { permission: "the package changed since it was reviewed; install and review it again".into() }.into()
@@ -621,6 +659,7 @@ pub fn open_screen(session: &Session, path: &str, approval: &str) -> Result<Pack
         }
         .into());
     }
+    apply_command_snapshot(session, &mut package)?;
     let rt = package.manifest.runtime.as_ref().ok_or_else(|| error("no executable runtime"))?;
     if rt.screen.is_none() {
         return Err(error("this plugin has no screen"));
@@ -758,6 +797,14 @@ fn update_dialog_with_schema(
     }
     #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
     let (messages, result) = {
+        let mut package = Package {
+            requested_limits: package.requested_limits.clone(),
+            manifest: package.manifest.clone(),
+            approval: package.approval.clone(),
+            component: package.component.clone(),
+        };
+        apply_command_snapshot(session, &mut package)?;
+        let rt = package.manifest.runtime.as_ref().ok_or_else(|| error("no executable runtime"))?;
         // The hook reads the plugin's own data the way its entry does: `storage.get {}` is its own
         // (#22038). It runs as a read entry, so a write is still refused.
         let mut scratch = session.scratch();
@@ -958,7 +1005,7 @@ fn workspace_hook_limits(requested: &Limits, ceilings: HostLimits) -> Limits {
 
 fn run_package(
     session: &mut Session,
-    package: Package,
+    mut package: Package,
     entry: &str,
     params: &serde_json::Value,
     ui_event: Option<&ui::UiEvent>,
@@ -977,6 +1024,7 @@ fn run_package(
         }
         .into());
     }
+    apply_command_snapshot(session, &mut package)?;
     let rt = package.manifest.runtime.as_ref().ok_or_else(|| error("no executable runtime"))?;
     host_limits_for(session, &package.manifest.id, &package.approval).check(&rt.limits)?;
     let declared = rt.entries.iter().find(|e| e.name == entry).ok_or_else(|| error("unknown entry"))?;
@@ -1306,6 +1354,11 @@ impl PluginHost for SolidCraftHost {
             && command_group(name).is_some_and(|group| !(matches!(group, "file" | "doc") && input_only_command(name)))
         {
             return Err(HostError::PermissionDenied { permission: format!("command {name} from a workspace hook") });
+        }
+        if let Some(caller) = &self.session.plugin_state.ui_caller
+            && self.session.plugin_state.grants.get(caller).and_then(|g| g.commands.as_ref()).is_some_and(|commands| !commands.contains(name))
+        {
+            return Err(HostError::PermissionDenied { permission: format!("command {name} is not in the approved command snapshot") });
         }
         if catalog_command(name).is_none() {
             return Err(HostError::PermissionDenied { permission: format!("command {name} is not granted") });

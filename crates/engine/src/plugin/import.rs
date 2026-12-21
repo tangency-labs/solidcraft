@@ -144,7 +144,8 @@ pub(super) fn slot_for(session: &Session, kind: EntryKind, path: &str, format: O
 /// this exact package and its limits within the user's.
 pub(super) fn checked_package(session: &mut Session, slot: &FormatSlot) -> Result<Package> {
     session.plugin_state.refresh_stored();
-    let package = with_installed(session, &slot.folder, || read_package(&slot.folder))?;
+    let mut package = with_installed(session, &slot.folder, || read_package(&slot.folder))?;
+    apply_command_snapshot(session, &mut package)?;
     if package.manifest.id != slot.plugin_id || session.disabled_plugins.contains(&slot.plugin_id) {
         return Err(error("plugin is disabled or was replaced; try again"));
     }

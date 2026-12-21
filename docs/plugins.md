@@ -25,6 +25,30 @@ are lists. Entries may declare named menu or ribbon slots; each app decides
 which slots exist and draws forms from the input schemas. Plugins ship no UI
 code. SolidCraft retains approval, cancellation and plugin preferences.
 
+## Command namespace permissions
+
+Declare `command-namespaces@0.1` alongside `commands@0.2` to use namespace
+patterns in `runtime.commands`, for example:
+
+```json
+"commands": ["drawing.*", "sketch.constraint.*", "model.faces"]
+```
+
+A pattern contains one or more nonempty command-name segments followed by `.*`.
+A bare `*`, an empty segment, or an asterisk elsewhere is refused. The limit of
+128 items counts patterns and exact names as written, rather than their expansion.
+Hosts without this capability refuse the package with the existing unsupported
+capability message.
+
+During install, including a dry run, the host expands each pattern against its
+registered command IDs, excluding commands plugins may never call. A pattern
+matching no commands is refused and the error names it. The install review shows
+each pattern and its command count, with a collapsed list of covered IDs. Exact
+names retain their existing presentation. The approval stores the expanded exact
+names: commands added in a later app version require reinstalling or updating the
+plugin. Updates expand again and show changes for review. Command-group grants
+are still required separately, and read entries still cannot run edit commands.
+
 ## Design revisions and notifications
 
 Declare `design@0.1` alongside `commands@0.2` to import the optional

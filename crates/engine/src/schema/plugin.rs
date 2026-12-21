@@ -419,6 +419,9 @@ pub struct InstallResult {
     pub host_limits: craft_plugin::HostLimits,
     /// App commands it calls.
     pub commands: Vec<String>,
+    /// Namespace patterns and the exact ids covered by this review.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub command_patterns: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
     /// Its entries, as namespaced commands (`id.entry`).
     pub entries: Vec<String>,
     /// Entry declarations, including where the host will show them.
@@ -562,6 +565,8 @@ impl From<InstallApproval> for crate::plugin::Grants {
     fn from(approve: InstallApproval) -> Self {
         Self {
             package_hash: None,
+            // Filled with the expanded namespace snapshot at install.
+            commands: None,
             command_groups: approve.command_groups,
             folders: approve
                 .folders

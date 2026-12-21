@@ -241,6 +241,7 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
         limits: runtime.map(|r| r.limits.clone()),
         host_limits: s.plugin_limits,
         commands: runtime.map(|r| r.commands.iter().cloned().collect()).unwrap_or_default(),
+        command_patterns: runtime.map(|r| r.command_patterns.clone()).unwrap_or_default(),
         entries: runtime.map(|r| r.entries.iter().map(|e| format!("{}.{}", manifest.id, e.name)).collect()).unwrap_or_default(),
         entry_points: runtime.map(|r| r.entries.clone()).unwrap_or_default(),
         opens: runtime
