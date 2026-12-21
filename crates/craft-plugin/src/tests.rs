@@ -2770,6 +2770,37 @@ fn a_screen_frame_is_at_most_the_declared_size_with_four_bytes_a_pixel() {
 }
 
 #[test]
+fn own_ribbon_tab_is_additive_bounded_and_requires_tools() {
+    let mut value = manifest();
+    assert!(parse(&value).is_ok());
+    value["runtime"]["ribbon_tab"] = json!({"name":"Joinery","after":"Weldments"});
+    assert!(parse(&value).is_err());
+    value["capabilities"] = json!(["commands@0.1", "tools@0.1"]);
+    assert!(parse(&value).is_ok());
+    for bad in [
+        json!({"name":""}),
+        json!({"name":"x".repeat(81)}),
+        json!({"name":"bad\nname"}),
+        json!({"name":"Joinery","icon":"../x.svg"}),
+        json!({"name":"Joinery","after":42}),
+        json!([{"name":"one"},{"name":"two"}]),
+    ] {
+        value["runtime"]["ribbon_tab"] = bad;
+        assert!(parse(&value).is_err(), "{value}");
+    }
+    value["runtime"]["ribbon_tab"] = json!({"name":"Joinery"});
+    value["runtime"]["entries"] = json!([
+        {"name":"one", "slots":[{"kind":"ribbon","name":"joinery"}]},
+        {"name":"two", "slots":[{"kind":"ribbon","name":"Joinery"}]}
+    ]);
+    value["runtime"]["ribbon_groups"] = json!([{"label":"Joints","entries":["one","-","two"]}]);
+    assert!(parse(&value).is_ok());
+    value["runtime"]["entries"][1]["slots"] = json!([]);
+    assert!(parse(&value).is_err());
+    assert!(check_capabilities(&["tools@0.2".into()], "SolidCraft").is_err());
+}
+
+#[test]
 fn panel_toolbar_enabled_flags_validate_and_round_trip() {
     for enabled in [json!(true), json!(false), json!({"bind": "/picked"}), json!({"bind": "bad"})] {
         let mut value = panel_manifest();

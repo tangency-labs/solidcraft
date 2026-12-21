@@ -720,11 +720,19 @@ pub fn toolbar_items(app: &SolveApp) -> Vec<Item> {
     let mut v = Vec::new();
     if !crate::render_workspace::active(app) {
         v.push(Item::heading(tr!(app, "prefs.toolbar_tabs")));
-        for tab in crate::workspace::choosable_tabs() {
+        let mut tabs: Vec<&str> = crate::workspace::choosable_tabs().collect();
+        tabs.extend(
+            app.plugin_menu.listed.iter().filter(|p| p.ribbon_tab.is_some() && crate::plugin_menu::shown(app, p)).map(|p| p.ribbon_tab_key.as_str()),
+        );
+        for tab in tabs {
             let on = crate::workspace::tab_turned_on(app, tab);
             // The row reads as the tab does, in every language.
-            let item = Item::action("ui.toolbarTab", &crate::toolbar::tab_title(app, tab), crate::workspace::tab_icon(tab))
-                .with(json!({ "tab": tab, "shown": !on }));
+            let item = Item::action(
+                "ui.toolbarTab",
+                &crate::toolbar::tab_title(app, tab),
+                crate::plugin_menu::tab_icon(app, tab).unwrap_or_else(|| crate::workspace::tab_icon(tab)),
+            )
+            .with(json!({ "tab": tab, "shown": !on }));
             v.push(if on { item.key("current") } else { item });
         }
         // With every tab hidden there is no tab to customise.
@@ -1127,7 +1135,7 @@ mod tab_name_tests {
         let mut h = crate::scenario::Harness::new();
         h.app.preferences.sketch_tab_always = true;
         h.app.preferences.hidden_toolbar_tabs = vec!["INSERT".into()];
-        let usual = crate::workspace::visible_tabs(&h.app);
+        let usual: Vec<String> = crate::workspace::visible_tabs(&h.app).into_iter().map(str::to_owned).collect();
         h.app.toolbar_custom.load(&json!({
             "version": 4,
             "tab_names": {"MODEL": "  Features ", "INSPECT": "Evaluate", "SURFACE": "", "VIEW": "x".repeat(MAX_TAB_NAME + 1), "ANNOTATE": "a\nb"},
@@ -1141,8 +1149,8 @@ mod tab_name_tests {
         let tabs = crate::workspace::visible_tabs(&h.app);
         assert_eq!(tabs[..4], ["MODEL", "SKETCH", "SURFACE", "INSPECT"], "listed tabs first, Sketch after Model");
         assert!(!tabs.contains(&"INSERT"), "a hidden tab stays hidden");
-        let rest: Vec<_> = usual.iter().filter(|t| !matches!(**t, "MODEL" | "SKETCH" | "SURFACE" | "INSPECT")).collect();
-        assert_eq!(tabs[4..].iter().collect::<Vec<_>>(), rest, "the others keep their usual order");
+        let rest: Vec<_> = usual.iter().filter(|t| !matches!(t.as_str(), "MODEL" | "SKETCH" | "SURFACE" | "INSPECT")).collect();
+        assert_eq!(tabs[4..].to_vec(), rest.iter().map(|t| t.as_str()).collect::<Vec<_>>(), "the others keep their usual order");
         assert_eq!(crate::toolbar::tab_title(&h.app, "MODEL"), "Features");
         assert_eq!(crate::toolbar::tab_title(&h.app, "SURFACE"), crate::toolbar::ribbon_label(&h.app, "SURFACE"));
         let menu = toolbar_items(&h.app);

@@ -1,0 +1,26 @@
+{
+  "ar": {
+    "ui.plugin_tab.label": "{tab} · إضافة: {plugin}"
+  },
+  "de": {
+    "ui.plugin_tab.label": "{tab} · Plugin: {plugin}"
+  },
+  "en": {
+    "ui.plugin_tab.label": "{tab} · Plugin: {plugin}"
+  },
+  "he": {
+    "ui.plugin_tab.label": "{tab} · תוסף: {plugin}"
+  },
+  "ja": {
+    "ui.plugin_tab.label": "{tab} · プラグイン: {plugin}"
+  },
+  "ko": {
+    "ui.plugin_tab.label": "{tab} · 플러그인: {plugin}"
+  },
+  "vi": {
+    "ui.plugin_tab.label": "{tab} · Phần bổ trợ: {plugin}"
+  },
+  "zh": {
+    "ui.plugin_tab.label": "{tab} · 插件：{plugin}"
+  }
+}

@@ -129,6 +129,9 @@ fn declared(plugin: &plugins::Plugin) -> Vec<Item> {
                     (Slot::Menu(name), label.as_deref())
                 }
                 UiSlot::Ribbon { name, label, .. } => {
+                    if plugin.ribbon_tab.as_ref().is_some_and(|t| t.name.trim().eq_ignore_ascii_case(name.trim())) {
+                        continue;
+                    }
                     let Some(name) = ribbon_name(name) else { continue };
                     (Slot::Ribbon(name), label.as_deref())
                 }
@@ -560,6 +563,8 @@ mod tests {
             disabled: false,
             groups: Default::default(),
             ribbon_groups: Vec::new(),
+            ribbon_tab: None,
+            ribbon_tab_key: String::new(),
             images: Default::default(),
             swatches: Default::default(),
             updates: None,
@@ -604,6 +609,8 @@ mod tests {
             disabled: false,
             groups: Default::default(),
             ribbon_groups: Vec::new(),
+            ribbon_tab: None,
+            ribbon_tab_key: String::new(),
             panel_entries: Default::default(),
             images: Default::default(),
             declarations: Default::default(),

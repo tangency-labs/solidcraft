@@ -762,3 +762,38 @@ only after the user starts it, and always gives them back on Escape.
 
 A docked panel showing a screen (the same frames in a plugin panel, with the pointer) builds on the
 same worker and contract, as its own small step.
+
+## Amendment 4: a plugin's own ribbon tab
+
+| | |
+|---|---|
+| Status | Proposed |
+| Started | 2026-12-11 |
+| Implements | `tools@0.1` |
+
+We propose an optional plugin-owned ribbon tab so related commands can stay together,
+without adding a workspace or mode.
+
+A manifest may declare one `runtime.ribbon_tab` object: `name` is a UK English label,
+1–80 printable characters; `icon` is optional, a package-relative SVG using the existing
+entry icon checks, with the plugin badge as fallback. `after` optionally names a Design
+tab, for example `"Weldments"` (meaning “after Weldments”). Matching is case-insensitive;
+an absent, unknown or hidden anchor places the tab after the last visible built-in tab.
+Plugin order follows inventory order. Multiple plugins never share a tab, even when their
+labels match. The host draws the label with plugin identity and a badge, using the theme
+accent; plugins supply no widgets. Tabs appear only in Design, obey tab visibility, and
+vanish immediately when their plugin is off.
+
+Entries whose ribbon slot names the declared tab go there, using the existing
+`ribbon_groups` declarations; other entries retain their placements. A group must not mix
+entries targeting the own tab and other placements. Limits remain 32 entries and 32 groups
+per plugin, 32 entries per group, within the existing host inventory limits. The declaration
+is optional: without it, today's behaviour is unchanged. Invalid declarations refuse the
+manifest with a field-specific message before code runs; they are never silently ignored.
+There is no design-format change.
+
+The required capability is `tools@0.1`, alongside `commands@0.1` or `commands@0.2`.
+It is required, not optional, when declaring a tab. The capability/version rules in amendment 1
+apply: a host without it refuses with the existing “needs tools 0.1 … update SolidCraft or
+the plugin” message before inspecting new fields or executing code. Other plugins still load.
+No WIT interface changes: entries remain ordinary `<plugin>.<entry>` commands.

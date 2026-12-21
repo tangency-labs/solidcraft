@@ -1,0 +1,124 @@
+{
+  "id": "joinery",
+  "name": "Joinery",
+  "version": "0.1.0",
+  "capabilities": [
+    "commands@0.2",
+    "tools@0.1"
+  ],
+  "runtime": {
+    "module": "plugin.wasm",
+    "commands": [
+      "solid.box"
+    ],
+    "ribbon_tab": {
+      "name": "Joinery",
+      "after": "Weldments"
+    },
+    "ribbon_groups": [
+      {
+        "label": "Joints",
+        "entries": [
+          "mortise",
+          "tenon",
+          "dovetail"
+        ]
+      }
+    ],
+    "entries": [
+      {
+        "name": "mortise",
+        "effect": "edit",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "length": {
+              "type": "number",
+              "default": 20,
+              "exclusiveMinimum": 0
+            },
+            "width": {
+              "type": "number",
+              "default": 10,
+              "exclusiveMinimum": 0
+            },
+            "height": {
+              "type": "number",
+              "default": 3,
+              "exclusiveMinimum": 0
+            }
+          }
+        },
+        "slots": [
+          {
+            "kind": "ribbon",
+            "name": "Joinery",
+            "label": "Mortise"
+          }
+        ]
+      },
+      {
+        "name": "tenon",
+        "effect": "edit",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "length": {
+              "type": "number",
+              "default": 20,
+              "exclusiveMinimum": 0
+            },
+            "width": {
+              "type": "number",
+              "default": 10,
+              "exclusiveMinimum": 0
+            },
+            "height": {
+              "type": "number",
+              "default": 3,
+              "exclusiveMinimum": 0
+            }
+          }
+        },
+        "slots": [
+          {
+            "kind": "ribbon",
+            "name": "Joinery",
+            "label": "Tenon"
+          }
+        ]
+      },
+      {
+        "name": "dovetail",
+        "effect": "edit",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "length": {
+              "type": "number",
+              "default": 20,
+              "exclusiveMinimum": 0
+            },
+            "width": {
+              "type": "number",
+              "default": 10,
+              "exclusiveMinimum": 0
+            },
+            "height": {
+              "type": "number",
+              "default": 3,
+              "exclusiveMinimum": 0
+            }
+          }
+        },
+        "slots": [
+          {
+            "kind": "ribbon",
+            "name": "Joinery",
+            "label": "Dovetail"
+          }
+        ]
+      }
+    ]
+  }
+}
