@@ -288,6 +288,43 @@ fn face_list_measures_an_eccentric_bore_without_tessellating() {
 }
 
 #[test]
+fn face_list_keeps_the_other_faces_when_one_trim_encloses_no_area() {
+    let cube = box_solid(Vec3::ZERO, Vec3::new(2.0, 2.0, 2.0)).unwrap();
+    let mut record = cube.record().clone();
+    let collapsed = 2;
+    let face = &mut record.faces[collapsed];
+    let [[u0, u1], [v0, v1]] = face.domain;
+    let v = (v0 + v1) * 0.5;
+    let solidcore_record::brep::Loop::Edges { edges } = &mut face.loops[0] else { panic!("a box face has an edge loop") };
+    // The four trims trace the same segment back and forth. Only this face loses its area.
+    assert_eq!(edges.len(), 4);
+    for (i, edge) in edges.iter_mut().enumerate() {
+        let [a, b] = record.edges[edge.edge as usize].interval;
+        let points = if (i % 2 == 0) == edge.forward { vec![[u0, v], [u1, v]] } else { vec![[u1, v], [u0, v]] };
+        edge.pcurve = solidcore_record::brep::Curve2::Spline { knots: vec![a, a, b, b], points };
+    }
+    let body = Body::from_record(record).unwrap().keeping_meshes();
+    assert!(body.face_centroid(collapsed).unwrap().is_none());
+
+    let faces = body.faces(0.01).unwrap();
+    assert_eq!((faces.len(), body.edge_count(), body.vertex_count(), body.record().shells.len()), (6, 12, 8, 1));
+    let reference = cube.faces(0.01).unwrap();
+    for (index, (face, original)) in faces.iter().zip(reference).enumerate() {
+        assert_eq!(face.index, index);
+        if index == collapsed {
+            assert_eq!(face.area, 0.0);
+            assert_eq!(face.centroid, Vec3::ZERO);
+            assert!(face.plane_normal.is_none());
+        } else {
+            assert!((face.area - 4.0).abs() < 1e-8, "{face:?}");
+            assert!(face.centroid.dist(original.centroid) < 1e-8, "{face:?}");
+            assert_eq!(face.plane_normal, original.plane_normal);
+        }
+    }
+    assert_eq!(body.cached_mesh_count(), 0);
+}
+
+#[test]
 fn face_list_keeps_the_exterior_faces_of_a_partitioned_solid() {
     let outer = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
     let inner = box_solid(Vec3::new(3.0, 3.0, 3.0), Vec3::new(7.0, 7.0, 7.0)).unwrap();
