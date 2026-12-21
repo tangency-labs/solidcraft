@@ -2986,7 +2986,7 @@ fn fillet_partial_mixed_arc_and_line_perimeter_run() {
 /// resolution, the intersection loop stays open, and main returned the sector unchanged
 /// (volume 20π) as success. The right cut is 479π/24 (kernel cases
 /// `booleans/23570-sector-groove-cut-by-screwed-disc-*`); until it is built (a filed follow-up)
-/// the cut is refused by name, never returned unchanged.
+/// the cut is refused by name, never returned unchanged. The tangent contact must be refused by name before radial-sector classification.
 #[test]
 fn a_cut_by_a_screwed_disc_touching_a_groove_is_refused_not_returned_unchanged() {
     let (lead, a0, turns) = (0.5, (-140f64).to_radians(), 280.0 / 360.0);
@@ -3010,12 +3010,13 @@ fn a_cut_by_a_screwed_disc_touching_a_groove_is_refused_not_returned_unchanged()
         let disc = Region2 { outer: Loop2::circle(Vec2::new(10.0, 0.0), 1.0), holes: Vec::new() };
         let ramp = sweep_helix(&at, &disc, Vec3::ZERO, Vec3::Z, lead, turns).unwrap();
         match boolean(&cut1, &ramp, BoolOp::Cut) {
-            // refused by name: the disc's wall hugs the groove's cylinders past half a turn
-            // (`screw_edge_run`), or, where that rule does not read it, a loop left open
-            Err(e) => assert!(
-                e.to_string().contains("the intersection loop is left open across the cut") || e.to_string().contains("screw-swept wall"),
-                "wall {wall}: {e}"
-            ),
+            Err(e) => {
+                let reason = e.to_string();
+                assert!(
+                    reason.contains("screw-swept wall") || reason.contains("the intersection loop is left open across the cut"),
+                    "wall {wall}: {e}"
+                );
+            }
             Ok(r) => {
                 let v = r.map(|b| measure(&b).unwrap().volume);
                 // a built cut: the same 5e-5 nets over about 85 mm^2 of walls, 6.8e-5 relative
@@ -3591,6 +3592,40 @@ fn retained_bytes_charges_a_spline_wall_by_its_record() {
     let uses: usize = r.edges.iter().map(|e| e.uses.len()).sum();
     let topology = r.faces.len() * 2048 + uses * (512 + 96);
     assert_eq!(loft.retained_bytes(), topology + r.heap_bytes() + std::mem::size_of::<solidcore_record::brep::Brep>());
+}
+
+/// Distances measured in one pass ([`Body::nearest_distances`]) are each point's distance to
+/// its nearest face, as measured alone: above, in the bore, off an end and inside the block.
+#[test]
+fn nearest_distances_in_one_pass_are_each_points_nearest_face() {
+    let block = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap();
+    let hole = cylinder(Vec3::new(20.0, 15.0, -5.0), Vec3::Z, 5.0, 30.0).unwrap();
+    let drilled = boolean(&block, &hole, BoolOp::Cut).unwrap().unwrap();
+    let points = [Vec3::new(20.0, 5.0, 13.0), Vec3::new(20.0, 15.0, 5.0), Vec3::new(-7.0, 15.0, 5.0), Vec3::new(10.0, 10.0, 5.0)];
+    let batch = drilled.nearest_distances(&points);
+    for (p, d) in points.iter().zip(&batch) {
+        let one = drilled.nearest_face(*p).unwrap().0;
+        assert!((d - one).abs() < 1e-9, "{p:?}: {d} in one pass, {one} alone");
+    }
+    // 3 above the top, 5 from the bore on its axis, 7 off the end
+    assert!((batch[0] - 3.0).abs() < 1e-9 && (batch[1] - 5.0).abs() < 1e-9 && (batch[2] - 7.0).abs() < 1e-9, "{batch:?}");
+}
+
+/// #24180 W6: asked at a growing reach, the nearest face and its distance are those of one ask
+/// at the full reach (every face measured): near the drilled block, a few reaches out, far off
+/// and inside it.
+#[test]
+fn nearest_face_at_a_growing_reach_is_the_nearest_of_every_face() {
+    let block = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap();
+    let hole = cylinder(Vec3::new(20.0, 15.0, -5.0), Vec3::Z, 5.0, 30.0).unwrap();
+    let drilled = boolean(&block, &hole, BoolOp::Cut).unwrap().unwrap();
+    let full = drilled.size().max(1.0) * 100.0;
+    for p in [Vec3::new(20.0, 15.0, 10.5), Vec3::new(20.0, -25.0, 5.0), Vec3::new(500.0, 15.0, 5.0), Vec3::new(20.0, 15.0, 5.0)] {
+        let all = drilled.faces_within(p, full).unwrap().into_iter().min_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+        let (d, f) = drilled.nearest_face(p).unwrap();
+        assert!(f == all.0 && (d - all.1).abs() < 1e-9, "{p:?}: face {f} at {d}, every face measured: face {} at {}", all.0, all.1);
+        assert!((drilled.nearest_distances(&[p])[0] - all.1).abs() < 1e-9, "{p:?}: in one pass");
+    }
 }
 
 /// #19629: a body lets go of its kernel forms, which are several times its record once it was

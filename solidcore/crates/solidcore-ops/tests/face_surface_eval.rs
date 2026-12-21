@@ -9,6 +9,11 @@
 //! - A variable round (a general procedural blend): the nearest point on its definition S of a
 //!   point of its net is within the certified bound, its residual along S's normal; a point off
 //!   S along its normal has that point for its nearest.
+//! - A cylinder's side face (radius 10 on Z, its seam on x = 10, y = 0): the nearest point of a
+//!   point level with the seam, on it, outside or inside it or 1e-9 round from it, searched from
+//!   the middle of the face's parameter box (the angle pi, the farthest point of the circle), is
+//!   the point of the circle at the query's angle, at the radius's difference (#30531), to 1e-9,
+//!   and to the kernel's seam snap (1e-7) where that point is within it of the seam.
 
 #![allow(
     clippy::unwrap_used,
@@ -300,4 +305,47 @@ fn two_faces_on_one_plane_are_one_surface_inside_their_box_and_an_inverted_box_i
         same_surface(floor, under, 1e-9, hi, lo),
         Err(Error::Refused { .. })
     ));
+}
+
+#[test]
+fn a_point_on_a_cylinders_seam_is_its_own_nearest_from_the_middle() {
+    all_fixes();
+    // radius 10, height 20, axis Z, base at the origin: the side face's seam is x = 10, y = 0,
+    // and the middle of its parameter box is the angle pi, the point (-10, 0, z)
+    let (record, _) = make_cylinder([0.0; 3], 10.0, 20.0)
+        .unwrap()
+        .to_record()
+        .unwrap();
+    let side = (0..record.faces.len())
+        .find(|&i| matches!(record.faces[i].surface, Surface::Cylinder { .. }))
+        .map(|i| FaceSurface::of(&record, i).unwrap())
+        .unwrap();
+    // a point of the circle within the kernel's seam snap of the seam, the default zone
+    // tolerance 1e-5 over 100, is inverted, so evaluated, as the seam point: a foot that close
+    // to the seam is found to within that snap
+    let snap = 1e-5 / 100.0;
+    for (rho, angle, bound) in [
+        (10.0, 0.0, 1e-9),
+        (12.0, 0.0, 1e-9),
+        (5.0, 0.0, 1e-9),
+        (10.0, 1e-10, snap + 1e-9),
+        (10.0, -1e-10, snap + 1e-9),
+        (10.0, 1e-8, snap + 1e-9),
+        (10.0, -1e-8, snap + 1e-9),
+        (10.0, 0.5 * std::f64::consts::PI, 1e-9),
+    ] {
+        let (c, s) = (f64::cos(angle), f64::sin(angle));
+        let q = [rho * c, rho * s, 10.0];
+        // the closed form: the point of the circle at the query's angle
+        let foot = [10.0 * c, 10.0 * s, 10.0];
+        let near = side.closest_point_from_middle(q).unwrap();
+        assert!(
+            length(sub(near.point, foot)) <= bound,
+            "{q:?}: {near:?}, not {foot:?}"
+        );
+        assert!(
+            (near.distance - (rho - 10.0_f64).abs()).abs() <= bound,
+            "{q:?}: {near:?}"
+        );
+    }
 }
