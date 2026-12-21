@@ -47,12 +47,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_fair")
         .contract(&FROM_NET_CONTRACT)
         .output(output_schema_for::<FromNetResult>)
-        .params(
+        .params(concat!(
             "net: model.control_net's reply as it prints, or {control_points: [[[x,y,z], …], …] (control_points[i][j] the point of u \
              index i and v index j, mm; at most 65536 in all and 16384 along u or v), degree: {u, v} (1…16), knots?: {u: […], v: […]} \
              (count + degree + 1 each; left out: clamped uniform), distinct_knots?: {u: [{value, multiplicity}], v: […]}, \
-             weights?: [[w, …], …] (laid out as the points: a rational surface), frame?: world (default) | component}; name?; \
-             body_name?. Makes a sheet body of one face on that surface over its whole parameter box: a polynomial net's \
+             weights?: [[w, …], …] (laid out as the points: a rational surface), frame?: world (default) | component}",
+            feature_common_doc!(),
+            ". Makes a sheet body of one face on that surface over its whole parameter box: a polynomial net's \
              points and knots, as stored in the active component's frame, are the face's bit for bit, a rational one's stored as x·w (one rounding each); unclamped knots are clamped first by knot insertion, no refit \
              (clamped_input). The sheet faces ∂S/∂u × ∂S/∂v. A crease (an interior knot repeated degree times) is allowed and \
              reported. The net is data, not expressions: it does not follow parameters. Refused with a code: too_many_points, \
@@ -62,7 +63,7 @@ pub static COMMANDS: &[CommandSpec] = &[
              net that doubles back on itself). → the feature's result, plus body, face_name, surface, degree {u,v}, count {u,v}, \
              knots {u,v}, clamped_input {u,v}, closed {u,v}, poles [u_min|u_max|v_min|v_max], creases [{direction, value, \
              multiplicity}], kink_findings, faces, edges, vertices, area_mm2, frame",
-        ),
+        )),
     CommandSpec::new("surface.rebuild", "Rebuild Surface", crate::checked!("surface.rebuild", rebuild))
         .begins_edit()
         .icon("surface_fair")
