@@ -2644,6 +2644,25 @@ mod tests {
         check(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()));
     }
 
+    /// The seam of the test above from a sheet that stops 3 above the split top (z 3..10), with
+    /// `extend`: extended down to both halves, it gives the same 80 + 10 pi. Without `extend` it
+    /// is refused as short of the top. A radius that fits neither half (30, on a box 10 either
+    /// side of the sheet) is refused for the round, not as a seam that leaves the picked half.
+    #[test]
+    fn surface_fillet_extends_a_sheet_to_a_seam_across_two_faces() {
+        let mut s = box_and_standing_sheet(3.0);
+        run(&mut s, "solid.split_face", json!({"body": "Box", "faces": [[5, 2, 0]], "plane": {"origin": [0, 5, 0], "normal": [0, 1, 0]}}));
+        let fillet = |radius: f64, extend: bool| json!({"a": {"body": "S", "point": [0, 5, 6]}, "b": {"body": "Box", "point": [5, 2, 0]}, "radius": radius, "extend": extend});
+        let e = s.execute("surface.fillet", &fillet(2.0, false)).unwrap_err().to_string();
+        assert!(e.contains("does not reach"), "{e}");
+        let e = s.execute("surface.fillet", &fillet(30.0, true)).unwrap_err().to_string();
+        assert!(!e.contains("along whole edges"), "{e}");
+        run(&mut s, "surface.fillet", fillet(2.0, true));
+        let want = 80.0 + 10.0 * std::f64::consts::PI;
+        assert!((area(&s, "S") - want).abs() < 1e-3, "{} vs {want}", area(&s, "S"));
+        assert!((volume(&s, "Box") - 2000.0).abs() < 1e-9, "the box is not changed");
+    }
+
     /// A sheet through a solid, its seam a closed ring across four faces (#32434): the box x
     /// -10..10, y -5..5, z -10..0 and the sheet y = 0, x -15..15, z -15..5 (XZ sketches have v
     /// along -z), crossing the top, the bottom and both ends. The rounds (radius r = 2) sit on the
