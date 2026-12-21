@@ -178,20 +178,22 @@ fn a_corner_whose_other_edge_is_gone_asks_again() {
 /// found as the same edge of the part as on the first copy (#31387).
 #[test]
 fn an_edge_on_the_second_copy_of_an_assembly_is_found() {
+    // Frame (grounded, so the joint moves the Plate, not the picked Post) holds Post and is copied
+    // 300 along y; Plate is a part of the root. The Post's edge is picked on the copy at `dy`.
     let joined = |dy: f64| {
         let mut s = Session::default();
-        let frame = run(&mut s, "component.create", json!({"name": "Frame", "grounded": false}))["component"].as_u64().unwrap();
-        let plate = run(&mut s, "component.create", json!({"name": "Plate", "grounded": false}))["component"].as_u64().unwrap();
-        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "corner": [0, 0, 0]}));
-        let plate_occ = s.doc.occurrence_of(plate).unwrap().id;
-        run(&mut s, "component.activate", json!({"component": frame}));
+        let frame = run(&mut s, "component.create", json!({"name": "Frame", "grounded": true}))["component"].as_u64().unwrap();
         let post = run(&mut s, "component.create", json!({"name": "Post", "grounded": false}))["component"].as_u64().unwrap();
         run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 50, "corner": [100, 0, 0]}));
         let post_occ = s.doc.occurrence_of(post).unwrap().id;
         run(&mut s, "component.activate", json!({"component": "root"}));
+        let plate = run(&mut s, "component.create", json!({"name": "Plate", "grounded": false}))["component"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "corner": [0, 0, 0]}));
+        let plate_occ = s.doc.occurrence_of(plate).unwrap().id;
+        run(&mut s, "component.activate", json!({"component": "root"}));
         run(&mut s, "occurrence.copy", json!({"component": frame, "translate": [0, 300, 0]}));
         let side = |edge: [f64; 3], on: [f64; 3], occurrence: u64| json!({"edge": edge, "on": on, "occurrence": occurrence});
-        let a = side([30.0, dy, 10.0], [30.0, dy + 20.0, 10.0], plate_occ);
+        let a = side([30.0, 0.0, 10.0], [30.0, 20.0, 10.0], plate_occ);
         let b = side([105.0, dy, 50.0], [105.0, dy + 5.0, 50.0], post_occ);
         s.execute("joint.create", &json!({"type": "rigid", "a": a, "b": b})).unwrap_or_else(|e| panic!("copy at y = {dy}: {e}"));
         let joint = s.doc.assembly.joints.last().unwrap().clone();
