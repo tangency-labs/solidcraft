@@ -1336,6 +1336,7 @@ fn commands(s: &mut Session, _p: &Value) -> Result<Value> {
                     label: entry.name,
                     tab: String::new(),
                     panel: String::new(),
+                    ribbon: Vec::new(),
                     icon: "play".into(),
                     shortcut: None,
                     params: "approval, params: declared entry inputs (engine.describe)".into(),

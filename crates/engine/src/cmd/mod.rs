@@ -814,6 +814,7 @@ impl CommandSpec {
             label: self.label,
             tab: self.tab,
             panel: self.panel,
+            ribbon: crate::ribbon::placements(self.id),
             icon: self.icon,
             shortcut: self.shortcut,
             params: self.params,
@@ -828,9 +829,13 @@ impl CommandSpec {
 #[derive(Clone, Debug, Serialize, schemars::JsonSchema)]
 pub struct CommandInfo {
     pub id: &'static str,
+    /// The command’s own label, not its ribbon caption.
     pub label: &'static str,
     pub tab: &'static str,
+    /// The command’s category, not its ribbon placement.
     pub panel: &'static str,
+    /// Default built-in ribbon placements; empty when absent from the ribbon.
+    pub ribbon: Vec<crate::ribbon::Placement>,
     pub icon: &'static str,
     pub shortcut: Option<&'static str>,
     pub params: &'static str,

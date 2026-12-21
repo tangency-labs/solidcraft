@@ -1715,7 +1715,7 @@ pub enum MeasureKind {
     Min,
 }
 
-/// List every command: its id, label, place on the toolbar, icon, shortcut, parameter prose and
+/// List every command: its id, label, category, ribbon placements, icon, shortcut, parameter prose and
 /// whether it can run now.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -1726,11 +1726,14 @@ pub struct CommandsParams {}
 pub struct CommandEntry {
     /// The command's id, such as `solid.extrude`.
     pub id: String,
+    /// The command’s own label, not its ribbon caption.
     pub label: String,
-    /// The toolbar tab it is on; empty when it is on none.
+    /// The command’s legacy tab category, not its ribbon placement.
     pub tab: String,
-    /// The panel of that tab.
+    /// The command’s own category, not its ribbon placement.
     pub panel: String,
+    /// Default built-in ribbon placements, in English; empty when absent.
+    pub ribbon: Vec<crate::ribbon::Placement>,
     pub icon: String,
     pub shortcut: Option<String>,
     /// The parameter documentation, as prose (`engine.describe` has the schemas).
@@ -1752,6 +1755,7 @@ impl From<crate::cmd::CommandInfo> for CommandEntry {
             label: c.label.into(),
             tab: c.tab.into(),
             panel: c.panel.into(),
+            ribbon: c.ribbon,
             icon: c.icon.into(),
             shortcut: c.shortcut.map(Into::into),
             params: c.params.into(),
