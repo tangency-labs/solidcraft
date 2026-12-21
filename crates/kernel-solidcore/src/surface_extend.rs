@@ -237,16 +237,9 @@ fn extend_meeting(body: &Body, at: &[Vec3], opts: &ExtendOptions, notes: &mut Ve
         ExtendLimit::Distance(d) => continued(body, at, &picked, d, opts.mode, true).and_then(|(out, _, free, said, grew)| {
             crosses_nothing_now(&out, &free)?;
             if body.face_count() == 1 {
-                notes.extend(runs_back_through_nothing(body, &out, &picked, opts.mode)?);
+                notes.extend(runs_back_through_nothing(body, &out, &picked, opts.mode, halts)?);
             }
-            // each face of a body of several, against itself as it was (#35119); one whose edges
-            // could not be picked alone is not checked, and says so
-            for g in &grew {
-                notes.extend(match &g.picked {
-                    Ok(picked) => runs_back_through_nothing(&g.was, &g.now, picked, opts.mode)?,
-                    Err(e) => crossing_verdict(Err(e.clone()), halts)?,
-                });
-            }
+            notes.extend(grown_faces_run_back_through_nothing(&grew, opts.mode)?);
             notes.extend(said);
             Ok(alone(out))
         }),
@@ -1128,9 +1121,17 @@ fn crosses_nothing_now(out: &Body, free: &BTreeSet<usize>) -> Result<()> {
 /// continuation found on the face's analytic surface (a cylinder's Tangent one along its
 /// rulings): those need no check and say nothing. Where the test cannot be made (a split
 /// refused), the result stands as it did, that being no proof of a crossing, and says so
-/// ([`ExtendNote::SelfCrossingUnchecked`], [`crossing_verdict`]). A stop, or the kernel failing
-/// inside, still ends the work.
-fn runs_back_through_nothing(body: &Body, out: &Body, picked: &[(usize, usize)], mode: ExtendMode) -> Result<Option<ExtendNote>> {
+/// ([`ExtendNote::SelfCrossingUnchecked`], [`crossing_verdict`]). A stop, or what `halts` says
+/// ends the work, still ends it: on a one-face body [`halts`] (the kernel failing inside too, as
+/// since #34728); on a face of several [`stopped`] alone, so a check the kernel failed in leaves
+/// the face built as before #35119, with the note.
+fn runs_back_through_nothing(
+    body: &Body,
+    out: &Body,
+    picked: &[(usize, usize)],
+    mode: ExtendMode,
+    halts: fn(&KernelError) -> bool,
+) -> Result<Option<ExtendNote>> {
     let was = crate::face_surface(body, 0);
     match &was {
         Some(crate::FaceSurface::Plane { .. }) => return Ok(None),
@@ -1154,6 +1155,23 @@ fn runs_back_through_nothing(body: &Body, out: &Body, picked: &[(usize, usize)],
         Ok(false)
     };
     crossing_verdict(crosses(), halts)
+}
+
+/// Each face of a body of several that a distance extension grew ([`Grew`]), tested against
+/// itself as it was (#35119), as a one-face body is ([`runs_back_through_nothing`]); a face whose
+/// edges could not be picked alone is not checked, and says so. Main built these faces
+/// unchecked, so only a stop ([`stopped`]) ends the work here: any other failure of the check,
+/// the kernel failing inside included, leaves the face built as main built it, with the note
+/// ([`ExtendNote::SelfCrossingUnchecked`]). The check reads copies; the faces are not touched.
+fn grown_faces_run_back_through_nothing(grew: &[Grew], mode: ExtendMode) -> Result<Vec<ExtendNote>> {
+    let mut notes = Vec::new();
+    for g in grew {
+        notes.extend(match &g.picked {
+            Ok(picked) => runs_back_through_nothing(&g.was, &g.now, picked, mode, stopped)?,
+            Err(e) => crossing_verdict(Err(e.clone()), stopped)?,
+        });
+    }
+    Ok(notes)
 }
 
 /// What [`runs_back_through_nothing`] makes of its read `got`: a crossing found is refused; none
@@ -1589,7 +1607,14 @@ fn searched<T>(reach: f64, mut attempt: impl FnMut(f64) -> Result<Option<T>>) ->
 /// Whether failure `e` is the work's own rather than the extension's answer: the kernel failed
 /// inside, or the work on this thread was stopped (cancelled, or its allowance spent).
 fn halts(e: &KernelError) -> bool {
-    matches!(e, KernelError::Internal(_)) || solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) || crate::watch::cancelled()
+    matches!(e, KernelError::Internal(_)) || stopped(e)
+}
+
+/// Whether the work on this thread was stopped (cancelled, or its allowance spent), whatever
+/// failure `e` it met: [`halts`] without the kernel's own failures. Taken where a failed check
+/// means only "not verified" (the several-face self-crossing check, #35119).
+fn stopped(_e: &KernelError) -> bool {
+    solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) || crate::watch::cancelled()
 }
 
 /// The faces extended past the target and cut back where the target meets them ([`cut_back`]):
@@ -3125,7 +3150,8 @@ mod tests {
     /// The verdict on #34464's self-crossing read: a crossing is the typed refusal, none passes
     /// without a word, a stop still ends the work, and a read that could not be made at all (a
     /// split refused, the kernel's words kept) leaves the extension built with a note that it was
-    /// not checked, never a silent pass.
+    /// not checked, never a silent pass. The kernel failing inside ends a one-face check
+    /// ([`halts`]) but only leaves the note on a face of several ([`stopped`], #35119).
     #[test]
     fn a_self_crossing_check_that_cannot_be_made_says_so() {
         let never = |_: &KernelError| false;
@@ -3135,7 +3161,25 @@ mod tests {
         let stop = KernelError::Stopped("split: cancelled".into());
         assert_eq!(crossing_verdict(Err(stop.clone()), never), Err(stop));
         let halted = KernelError::Internal("panic".into());
-        assert_eq!(crossing_verdict(Err(halted.clone()), |e| matches!(e, KernelError::Internal(_))), Err(halted));
+        assert_eq!(crossing_verdict(Err(halted.clone()), |e| matches!(e, KernelError::Internal(_))), Err(halted.clone()));
+        // A one-face sheet's check (`halts`, as since #34728): the kernel failing inside ends
+        // the work. A face of several (`stopped`, #35119): main built it unchecked, so the same
+        // failure builds it with the note, in the kernel's words; a stop still ends the work.
+        assert_eq!(crossing_verdict(Err(halted.clone()), halts), Err(halted.clone()));
+        assert_eq!(
+            crossing_verdict(Err(halted), stopped),
+            Ok(Some(ExtendNote::SelfCrossingUnchecked { why: "kernel internal error: panic".into() }))
+        );
+        let stop = KernelError::Stopped("split: cancelled".into());
+        assert_eq!(crossing_verdict(Err(stop.clone()), stopped), Err(stop.clone()));
+        // The several-face loop itself: a face whose check the kernel failed in is built with
+        // the note; a stopped one ends the work.
+        let grew = |picked: Result<Vec<(usize, usize)>>| Grew { was: cylinder_strip(FRAC_PI_2), now: cylinder_strip(FRAC_PI_2), picked };
+        assert_eq!(
+            grown_faces_run_back_through_nothing(&[grew(Err(KernelError::Internal("panic".into())))], ExtendMode::Tangent),
+            Ok(vec![ExtendNote::SelfCrossingUnchecked { why: "kernel internal error: panic".into() }])
+        );
+        assert_eq!(grown_faces_run_back_through_nothing(&[grew(Err(stop.clone()))], ExtendMode::Tangent), Err(stop));
         let refused = KernelError::Failed("SMLib extend: a classification found 0 nearest points".into());
         assert_eq!(
             crossing_verdict(Err(refused), never),

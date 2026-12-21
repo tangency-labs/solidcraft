@@ -6928,6 +6928,41 @@ mod tests {
         }
     }
 
+    /// #35119's hook saved by the 0.69.0 release CLI (`solidcraft-cli run --save`), the sheet of
+    /// the kernel's `a_hooked_face_of_a_two_face_sheet_run_back_through_itself_is_never_passed_in_silence`:
+    /// a line (−10, 0) to (0, 0) and the cubic (0, 0) (15, 0) (4, 12) (4, 6) on XY, extruded as a
+    /// sheet 20 (`Hook`, two faces), the hook's edge at (4, 6, 10) extended 10 mm in Tangent mode
+    /// (`Extend1`). 0.69.0 checked only a one-face sheet against itself, so it built the run-off
+    /// back through the hook with no warning: two faces, area 740.7167944402997, reaching
+    /// y = −4. The offset family's result version goes up with this check, so the design opens
+    /// shown as saved and rebuilds once beside the window, where the extension is now refused.
+    /// The saved body is kept and said, the extension's refusal is shown on it, and Undo shows the
+    /// sheet as the refused extension leaves it: the two faces extruded, 200 less, at y ≥ 0.
+    #[test]
+    fn a_two_face_hook_saved_through_itself_by_0_69_0_is_refused_when_opened() {
+        let saved = 740.716_794_440_299_7;
+        let mut s = opened_0_62_0("surface-extend-tangent-two-face-hook-10-0.69.0.sc");
+        let faces = |s: &Session| s.world_state().unwrap().body("Hook").unwrap().body.face_count();
+        assert!((area(&s, "Hook") - saved).abs() < saved * 1e-9, "shown as saved: {}", area(&s, "Hook"));
+        assert!((bbox(&s, "Hook").min.y + 4.0).abs() < 1e-6, "saved through itself: {:?}", bbox(&s, "Hook"));
+        assert_eq!(faces(&s), 2);
+        let grow = s.doc.find_feature("Extend1").unwrap().id;
+        let error = |s: &Session| s.model.results.iter().find(|r| r.id == grow).and_then(|r| r.error.clone());
+        assert_eq!(error(&s), None, "0.69.0 built it");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(s.model.recomputed > 0, "the rebuild evaluates the design again");
+        assert!(error(&s).is_some_and(|e| e.contains("run back through the face it extends")), "refused: {:?}", error(&s));
+        assert!(said.contains("Hook came out differently") && said.contains("The body as it was saved is kept"), "{said}");
+        assert!(s.doc.find_feature("Hook Saved Model").is_some(), "{said}");
+        assert!((area(&s, "Hook") - saved).abs() < saved * 1e-9, "kept as saved: {}", area(&s, "Hook"));
+        assert!((bbox(&s, "Hook").min.y + 4.0).abs() < 1e-6, "kept as saved: {:?}", bbox(&s, "Hook"));
+        run(&mut s, "edit.undo", json!({}));
+        assert!(error(&s).is_some_and(|e| e.contains("run back through the face it extends")), "{:?}", error(&s));
+        assert!((area(&s, "Hook") - (saved - 200.0)).abs() < saved * 1e-6, "not extended: {}", area(&s, "Hook"));
+        assert!(bbox(&s, "Hook").min.y.abs() < 1e-6, "not extended: {:?}", bbox(&s, "Hook"));
+        assert_eq!(faces(&s), 2);
+    }
+
     /// Opens the 0.67.1 release's saved design `name`: sheet `QC` (`saved` its area), its edge at
     /// (0, 10) extended `distance` in Tangent mode (`Extend1`) and curled back round the axis as
     /// that release built it. The rebuild beside the window runs it off flat, with no error: the
