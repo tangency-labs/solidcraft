@@ -3260,7 +3260,18 @@ fn arc_center(s: &mut Session, p: &Value) -> Result<Value> {
                 // 1e-3 of it), so an `end` rounded to three or four figures, as scripts write
                 // it, still draws; only an end on a clearly different ray is refused.
                 let (radius, reach) = (a.pos().dist(c.pos()), given.pos().dist(c.pos()));
-                if reach > 1e-9 && (c.pos() + (given.pos() - c.pos()) * (radius / reach)).dist(end) > 1e-3 * radius {
+                // An end on the centre has no direction, so it cannot agree with the sweep's.
+                if reach <= 1e-9 {
+                    return Err(bad(
+                        cmd,
+                        format!(
+                            "`end` [{}, {}] is at the centre, so it names no direction: give an `end` away from the centre, or `sweep` alone",
+                            given.pos().x,
+                            given.pos().y
+                        ),
+                    ));
+                }
+                if (c.pos() + (given.pos() - c.pos()) * (radius / reach)).dist(end) > 1e-3 * radius {
                     return Err(bad(
                         cmd,
                         format!(

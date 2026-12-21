@@ -4344,6 +4344,11 @@ fn an_arc_whose_end_or_direction_disagrees_with_its_sweep_is_refused() {
     assert!(err.contains("`sweep` 180") && err.contains("`end` [0, 10]"), "{err}");
     let err = s.execute("sketch.arc.center_point", &with(json!({"sweep": 90, "clockwise": true}))).unwrap_err().to_string();
     assert!(err.contains("`clockwise`") && err.contains("`sweep` 90"), "{err}");
+    // An end on the centre names no direction, so it cannot agree with the sweep's (also one a hair off it).
+    for end in [json!([0, 0]), json!([1e-10, 0])] {
+        let err = s.execute("sketch.arc.center_point", &with(json!({"end": end, "sweep": 90}))).unwrap_err().to_string();
+        assert!(err.contains("is at the centre") && err.contains("names no direction"), "{err}");
+    }
     assert!(sketch(&s).curves.is_empty(), "nothing was drawn");
     for extra in [
         json!({"end": [0, 20], "sweep": 90}),
