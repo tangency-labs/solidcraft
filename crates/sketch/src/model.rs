@@ -3238,6 +3238,13 @@ impl Sketch {
     /// origin and free points, and a removed ellipse's centre while one of its axes stays, as a
     /// Center Rectangle's centre stays), and constraints that referred to removed entities.
     pub fn remove_curves(&mut self, which: &[usize]) {
+        self.remove_curves_keeping(which, &[]);
+    }
+
+    /// [`Sketch::remove_curves`], leaving the points `keep` (by index) even where no curve uses
+    /// them any more: a user's delete keeps the points a shape was drawn on (#36000). A rebuild
+    /// of a link or a pattern takes its own points, so it keeps none.
+    pub fn remove_curves_keeping(&mut self, which: &[usize], keep: &[usize]) {
         let mut which = which.to_vec();
         let removed_ids: std::collections::BTreeSet<String> = which
             .iter()
@@ -3285,6 +3292,8 @@ impl Sketch {
             })
             .collect();
         owned.retain(|p| !centres.contains(p));
+        let keep: std::collections::BTreeSet<usize> = keep.iter().copied().collect();
+        owned.retain(|p| !keep.contains(p));
         let on_ends = self.points_on_ends_of(&which);
         self.drop_curves(&which);
         for (p, q) in on_ends {

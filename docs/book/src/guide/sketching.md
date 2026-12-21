@@ -122,6 +122,11 @@ ending the sketch clears the references. **Center and midpoint alignment guides*
 guides off, which also leaves the cursor unmoved; the configured snap-suppression modifier
 does the same for that gesture.
 
+Deleting a curve also deletes its points that no other curve uses. A point it was drawn on stays
+if it is fixed with **Fix**, placed by expressions over parameters, or projected by a link the
+deleted curves are not part of; select the point too to delete it. A point made with the Point
+tool and held by none of these still goes with the curve.
+
 ## Geometry
 
 **Point** is available directly on the default Sketch **CREATE** toolbar. Click it, then
