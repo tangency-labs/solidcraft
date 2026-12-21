@@ -129,13 +129,13 @@ pub use stub::query;
 pub use stub::validation::{KeptCheck, check_kept, detach_kept, failing_check, kept_check_intact, not_recordable, validating, validating_recorded};
 #[cfg(feature = "solidcore")]
 pub use unrouted::{
-    behind_planes, boundary_join, boundary_patch, boundary_surface, draft_corners, extrude_sheet_tapered, extrude_to_next, face_split_extended,
-    face_split_if_on_face, faceted_boolean, fair_faces, half_space, half_space_body_sized, intersect_prism, loft_along_centerline, loft_blend,
-    loft_regions_shaped, loft_sheet_planar_g1, loft_sheet_shaped, loft_sheet_space_with_rails_joined, loft_sheet_space_with_rails_legacy_sides,
-    loft_sheet_square_ends, loft_with_rails_shaped, match_surface, mesh_body, offset_loop, offset_on_face, offset_tool, patch_region,
-    planar_regions_boolean_with_history, reduce_mesh, repair, replace_matched_face, ruled_surface_with, sew_touching_traced,
-    split_body_not_continued, split_sheet_where_it_cuts, stitch_split, stop_at_bodies, sweep_helix_mesh, thicken_opposite_sides, trim_sheet_keep,
-    untrim,
+    behind_planes, boundary_join, boundary_patch, boundary_surface, crown_loop_sheet, draft_corners, extrude_sheet_tapered, extrude_to_next,
+    face_split_extended, face_split_if_on_face, faceted_boolean, fair_faces, half_space, half_space_body_sized, intersect_prism,
+    loft_along_centerline, loft_blend, loft_regions_shaped, loft_sheet_planar_g1, loft_sheet_shaped, loft_sheet_space_with_rails_joined,
+    loft_sheet_space_with_rails_legacy_sides, loft_sheet_square_ends, loft_with_rails_shaped, match_surface, mesh_body, offset_loop, offset_on_face,
+    offset_tool, patch_region, planar_regions_boolean_with_history, reduce_mesh, repair, replace_matched_face, ruled_surface_with,
+    sew_touching_traced, split_body_not_continued, split_sheet_where_it_cuts, stitch_split, stop_at_bodies, sweep_helix_mesh, thicken_opposite_sides,
+    trim_sheet_keep, untrim,
 };
 
 pub mod affine;
@@ -184,13 +184,44 @@ mod modelling;
 #[cfg(feature = "solidcore")]
 pub use modelling::{
     boolean, box_solid, chamfer, chamfer_carrying_face, chamfer_end, chamfer_sides, chamfer_sides_carrying_face, cylinder, delete_faces,
-    delete_faces_grown, draft, draft_faces, extrude, extrude_planar_regions, extrude_tapered, extrude_tapered_between, extrude_whole_sides, fillet,
-    fillet_each, fillet_removing, fillet_setback, loft, loft_regions, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails,
-    loft_with_rails, mirror_symmetric, mutual_trim, offset_faces, revolve, revolve_joining_arcs, revolve_joining_arcs_and_curves, revolve_whole,
-    revolve_whole_sides, shell, sphere, split_body, split_body_by_faces, split_body_by_sheet_where_it_cuts, split_faces, split_faces_where_crossed,
-    split_faces_with_map, sweep, sweep_helix, sweep_helix_radial, sweep_point_path_with, sweep_whole_sides, sweep_with, swept_volume, thicken, torus,
-    transform_face, trim_keep, union_all, wedge,
+    delete_faces_grown, draft, draft_faces, extrude, extrude_planar_regions, extrude_tapered, extrude_tapered_between, extrude_whole_sides,
+    face_set_tool, fillet, fillet_each, fillet_removing, fillet_setback, loft, loft_regions, loft_to_point, loft_to_point_tangent,
+    loft_to_point_with_rails, loft_with_rails, mirror_symmetric, mutual_trim, offset_faces, revolve, revolve_joining_arcs,
+    revolve_joining_arcs_and_curves, revolve_whole, revolve_whole_sides, shell, sphere, split_body, split_body_by_faces,
+    split_body_by_sheet_where_it_cuts, split_faces, split_faces_where_crossed, split_faces_with_map, sweep, sweep_helix, sweep_helix_radial,
+    sweep_point_path_with, sweep_whole_sides, sweep_with, swept_volume, thicken, torus, transform_face, trim_keep, union_all, wedge,
 };
+
+/// The solid a set of faces stands for ([`face_set_tool`]).
+#[derive(Clone, Debug)]
+pub struct FaceSetTool {
+    /// What the faces close in: the material of a boss, or the space of a pocket or hole.
+    pub tool: Body,
+    /// The body has `tool`'s material (a boss): a copy is joined. Otherwise the body lacks it (a
+    /// pocket or hole): a copy is cut.
+    pub joins: bool,
+    /// The faces taken beyond the pick to close the gap ([`delete_faces_grown`]).
+    pub added: Vec<usize>,
+}
+
+/// Why a set of faces stands for no solid ([`face_set_tool`]).
+#[derive(Debug)]
+pub enum FaceSetRefusal {
+    /// The gap the faces leave cannot be healed, with the kernel's reason.
+    Open(KernelError),
+    /// The healed body is the body: the faces close in nothing.
+    Empty,
+    /// The faces are partly a recess and partly a raised shape.
+    Mixed,
+    /// The kernel failed on the healed body.
+    Kernel(KernelError),
+}
+
+impl From<KernelError> for FaceSetRefusal {
+    fn from(e: KernelError) -> FaceSetRefusal {
+        FaceSetRefusal::Kernel(e)
+    }
+}
 
 /// The cosine between two directions and whether two agree within a cosine (cad-geom's), in every
 /// build.
@@ -232,7 +263,7 @@ pub use solidcraft_kernel_api::op_values::{
     MAX_CHAIN_POINTS, MAX_FAIR_ITERATIONS, MAX_LOFT_RAILS, MAX_NETWORK_CURVES, MAX_TRIANGLES, MeetingEdge, MorphMapMode, MorphOptions,
     MorphProjection, OffsetFrom, OpenStretch, PLANAR_FIT_TOL, PatchReport, PatchSpec, PrismSection, RadiusSpline, RebuiltFace, RefusedFace,
     RepairOptions, RepairReport, Ruled, RuledCorners, RuledMode, RunArc, SeamHeal, SectionNearest, SewnGap, SpaceLoftSection, Straight, StraightBy,
-    SurfSpec, SurfaceKind, TANGENT_FOLLOWS_THE_SURFACE, Taper, ToleranceHeal, UntrimHoles,
+    SurfSpec, SurfaceKind, TANGENT_FOLLOWS_THE_SURFACE, Taper, ToleranceHeal, UntrimHoles, UntrimOuter,
 };
 /// The record's planar region boundaries and their history, as solidcore's adapter names them.
 pub use solidcraft_kernel_api::record::{BoundaryLoop, InputBoundary, RegionWithHistory};
@@ -398,8 +429,8 @@ pub mod stub;
 mod surface_ops;
 #[cfg(feature = "solidcore")]
 pub use surface_ops::{
-    as_surface, blend_between, copy_faces, extend, extend_surface, extend_surface_noted, morph_surface, patch_edges, patch_edges_on_face,
-    remove_faces, reverse_faces, stitch, stitch_at_requested_tolerance, unstitch,
+    as_surface, blend_between, copy_faces, extend, extend_surface, extend_surface_growing_target, extend_surface_noted, morph_surface, patch_edges,
+    patch_edges_on_face, remove_faces, reverse_faces, stitch, stitch_at_requested_tolerance, unstitch,
 };
 #[cfg(feature = "solidcore")]
 pub mod surfaces;

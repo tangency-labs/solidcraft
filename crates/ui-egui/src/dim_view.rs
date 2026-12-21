@@ -1712,6 +1712,9 @@ struct Drag {
     /// which `applied` has moved so far, while the pointer rested ([`PAUSE`]). The rest moves on
     /// release.
     preview: bool,
+    /// Whether a drag shown where it goes moves there while the pointer rests: one that shows a
+    /// dimension laid out where it goes doesn't, and moves only on release.
+    rests: bool,
     applied: Vec2,
     /// Frames the pointer has stayed where it is.
     still: u8,
@@ -1727,6 +1730,12 @@ impl Drag {
     fn on_top(&self, app: &SolveApp) -> bool {
         self.owned == undo_top(app)
     }
+
+    /// Where the steps this drag adds next fold to ([`fold_above`]): into its own step while that is
+    /// still on top, else into the first new step, above whatever ran since.
+    fn fold_point(&self, app: &SolveApp) -> (usize, usize) {
+        if self.stepped && self.on_top(app) { (self.owned.1, 0) } else { (undo_top(app).1, 1) }
+    }
 }
 
 /// The undo depth, and which step is on top (by the design it keeps).
@@ -1735,8 +1744,21 @@ fn undo_top(app: &SolveApp) -> (usize, usize) {
     (undo.len(), undo.last().map_or(0, |step| Arc::as_ptr(&step.doc) as usize))
 }
 
-/// Frames a sheet drag's pointer rests before what the drag shows moves there: while it rests the
-/// sheet shows the real result, and while it moves the drag runs nothing.
+/// Drops the undo steps above the one that keeps `design` (an [`undo_top`]'s second; 0: the
+/// history was empty), all but the first `keep` of them. Steps are found by the design they keep,
+/// not by depth: a command run in between stays below them, and a full history, which drops its
+/// oldest step for each new one, folds as well. A design no longer in the history leaves it alone.
+fn fold_above(app: &mut SolveApp, design: usize, keep: usize) {
+    let undo = &mut app.session.undo;
+    let from = if design == 0 { Some(0) } else { undo.iter().rposition(|step| Arc::as_ptr(&step.doc) as usize == design).map(|at| at + 1) };
+    if let Some(from) = from {
+        undo.truncate(from + keep);
+    }
+}
+
+/// Frames a sheet drag's pointer rests before what the drag shows moves there, when the drag rests
+/// ([`begin_preview_drag`]): while it rests the sheet shows the real result, and while it moves the
+/// drag runs nothing.
 const PAUSE: u8 = 2;
 
 /// Start dragging the text of the dimension under `press` (true: a dimension took the drag).
@@ -1761,24 +1783,25 @@ pub(crate) fn begin_drag(app: &SolveApp, dragged: Dragged, text: Vec2, press: Ve
 /// Start dragging several things at once, each from where it is now (`items`), by the pointer's
 /// way from `press`: a drawing's selection moves together, one undo step for the whole drag.
 pub(crate) fn begin_group_drag(app: &SolveApp, items: Vec<(Dragged, Vec2)>, press: Vec2) {
-    begin(app, items, press, false);
+    begin(app, items, press, false, false);
 }
 
 /// Start dragging things on a drawing's sheet as a view drags: the sheet shows them where they go
 /// ([`preview`]) and nothing changes until the pointer lets go ([`drag_finish`]), so a drag costs
-/// one command however long it is.
-pub(crate) fn begin_preview_drag(app: &SolveApp, items: Vec<(Dragged, Vec2)>, press: Vec2) {
-    begin(app, items, press, true);
+/// one command however long it is. With `rests`, what the sheet shows also moves there while the
+/// pointer rests ([`PAUSE`]), in the drag's one undo step.
+pub(crate) fn begin_preview_drag(app: &SolveApp, items: Vec<(Dragged, Vec2)>, press: Vec2, rests: bool) {
+    begin(app, items, press, true, rests);
 }
 
-fn begin(app: &SolveApp, items: Vec<(Dragged, Vec2)>, press: Vec2, preview: bool) {
+fn begin(app: &SolveApp, items: Vec<(Dragged, Vec2)>, press: Vec2, preview: bool, rests: bool) {
     if items.is_empty() {
         return;
     }
     let depth = app.session.undo.len();
     let owned = undo_top(app);
     DRAG.with(|g| {
-        *g.borrow_mut() = Some(Drag { items, depth, press, moved: Vec2::ZERO, preview, applied: Vec2::ZERO, still: 0, owned, stepped: false })
+        *g.borrow_mut() = Some(Drag { items, depth, press, moved: Vec2::ZERO, preview, rests, applied: Vec2::ZERO, still: 0, owned, stepped: false })
     });
 }
 
@@ -1799,12 +1822,12 @@ pub fn drag_to(app: &mut SolveApp, to: Vec2) {
     let by = to - drag.press;
     if drag.preview {
         // While the pointer moves, only the way: the sheet shows it. Once it rests, the way so far
-        // moves, in the drag's one undo step.
+        // moves, in the drag's one undo step, unless the drag doesn't rest.
         let still = if by == drag.moved { drag.still.saturating_add(1) } else { 0 };
         let mut drag = drag;
         // A provisional design (its tab still rebuilding) queues commands to run after the
         // rebuild, where Esc can't take them back: only the release moves it, once.
-        if still == PAUSE && by != drag.applied && !app.session.provisional && move_sheet_items(app, &mut drag, by, false) {
+        if drag.rests && still == PAUSE && by != drag.applied && !app.session.provisional && move_sheet_items(app, &mut drag, by, false) {
             drag.applied = by;
         }
         DRAG.with(|g| {
@@ -1923,6 +1946,24 @@ pub fn drag_end() {
     DRAG.with(|g| *g.borrow_mut() = None);
 }
 
+/// Stop dragging as [`drag_finish`] does, then run `command` as the drag's last step, inside its one
+/// undo step: a preview's move lands first, so the command sees the dimension where it was let go.
+pub(crate) fn finish_drag_with(app: &mut SolveApp, command: &str, params: &serde_json::Value) -> Result<(), String> {
+    let Some(mut drag) = DRAG.with(|g| g.borrow_mut().take()) else { return Ok(()) };
+    // Taken before the move lands: the move and the command fold together, above what ran meanwhile.
+    let fold = drag.preview.then(|| drag.fold_point(app));
+    if drag.preview && drag.moved != drag.applied {
+        let to = drag.moved;
+        move_sheet_items(app, &mut drag, to, true);
+    }
+    let done = app.session.execute(command, params).map(|_| ()).map_err(|e| e.to_string());
+    match fold {
+        Some((design, keep)) => fold_above(app, design, keep),
+        None => app.session.undo.truncate(drag.depth + 1),
+    }
+    done
+}
+
 /// What a sheet drag shown as a preview moves, each from where it was when the drag began, how much
 /// further than the sheet now draws it the pointer has gone, and the pointer's whole way.
 pub(crate) fn preview() -> Option<(Vec<(Dragged, Vec2)>, Vec2, Vec2)> {
@@ -1959,8 +2000,9 @@ pub(crate) fn drag_finish(app: &mut SolveApp) {
 /// step, that step is no longer on top: this move is a step of its own, and the other command's
 /// stays.
 fn move_sheet_items(app: &mut SolveApp, drag: &mut Drag, to: Vec2, report: bool) -> bool {
-    // The undo depth this move's steps fold back to, keeping one step for the drag.
-    let base = if drag.on_top(app) && drag.stepped { drag.owned.0.saturating_sub(1) } else { app.session.undo.len() };
+    // Where this move's steps fold to, keeping one step for the drag.
+    let before = undo_top(app);
+    let (design, keep) = drag.fold_point(app);
     let encode = solidcraft_engine::doc::ids::encode;
     let run = |app: &mut SolveApp, id: &str, params: serde_json::Value| match app.run(id, params) {
         Ok(_) => true,
@@ -1989,8 +2031,8 @@ fn move_sheet_items(app: &mut SolveApp, drag: &mut Drag, to: Vec2, report: bool)
         moved &= run(app, "drawing.object.move", json!({"objects": objects, "labels": labels, "by_mm": [step.x, step.y]}));
     }
     // Each move keeps the design as it was before the drag: one undo step for the whole drag.
-    app.session.undo.truncate(base + 1);
-    drag.stepped |= app.session.undo.len() > base;
+    fold_above(app, design, keep);
+    drag.stepped |= undo_top(app) != before;
     drag.owned = undo_top(app);
     moved
 }
