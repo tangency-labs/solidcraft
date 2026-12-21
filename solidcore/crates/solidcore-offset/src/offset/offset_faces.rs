@@ -2765,7 +2765,8 @@ fn inside_round_supports(
     let tol = b.tolerance();
     let residual = Ivl::from(radius) - Ivl::from(wall);
     let removes_round = if collapsed {
-        residual.hi <= 0.0
+        // Comparing the stored radii needs no subtraction or rounding.
+        radius <= wall
     } else {
         residual.is_positive() && !is_radius_supported(residual.hi, tol)
     };

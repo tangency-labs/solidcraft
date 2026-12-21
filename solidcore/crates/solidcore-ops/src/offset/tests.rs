@@ -16556,23 +16556,27 @@ fn shell_with_both_upright_and_top_rounds_thinner_than_the_wall() {
     blend(&b, Blend::Round, &top, &[2.0], &[], Corners::Filled).unwrap();
     let o = order(&b);
     let bottom = b.face_at(&o, [30.0, 20.0, 0.0], 1.0).unwrap().unwrap();
-    shell_with(&b, &o, &[bottom], -6.0, Contract::Closed).unwrap();
-    assert!(b.is_manifold_solid().unwrap());
-    let report = b.check(crate::CheckLevel::All).unwrap();
-    assert_eq!(report.failures, 0, "{}", report.text);
+    for wall in [6.0, 4.0] {
+        let (shelled, order) = b.copy_with_order(&o).unwrap();
+        shell_with(&shelled, &order, &[bottom], -wall, Contract::Closed).unwrap();
+        assert!(shelled.is_manifold_solid().unwrap());
+        let report = shelled.check(crate::CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "wall {wall}: {}", report.text);
 
-    // Five outer planes, twelve rounds, one rim, five inner planes. The three
-    // octagonal vertex rings contribute 24 vertices and 40 outer edges. The
-    // rectangular cavity adds 8 vertices and 12 edges to the same shell.
-    assert_eq!(b.counts().unwrap(), [23, 52, 32]);
-    assert_eq!(b.to_record().unwrap().0.shells.len(), 1);
+        // Five outer planes, twelve rounds, one rim, five inner planes. The three
+        // octagonal vertex rings contribute 24 vertices and 40 outer edges. The
+        // rectangular cavity adds 8 vertices and 12 edges to the same shell.
+        assert_eq!(shelled.counts().unwrap(), [23, 52, 32], "wall {wall}");
+        assert_eq!(shelled.to_record().unwrap().0.shells.len(), 1);
 
-    // Integrate the rounded-rectangle sections, subtracting the sharp
-    // 48 x 28 x 19 cavity. Over the top two millimetres, the outline shrinks
-    // by the sag of the radius-2 quarter circle (including all four corners).
-    let want = 32_192.0 + (1648.0 / 3.0) * PI + 4.0 * PI * PI;
-    let got = volume(&b);
-    assert!((got - want).abs() < 1e-7 * want, "volume {got} vs {want}");
+        // Integrate the rounded-rectangle sections. Over the top two millimetres,
+        // the outline shrinks by the sag of the radius-2 quarter circle.
+        let outer = 57_728.0 + (1648.0 / 3.0) * PI + 4.0 * PI * PI;
+        let cavity = (60.0 - 2.0 * wall) * (40.0 - 2.0 * wall) * (25.0 - wall);
+        let want = outer - cavity;
+        let got = volume(&shelled);
+        assert!((got - want).abs() < 1e-7 * want, "wall {wall}: volume {got} vs {want}");
+    }
 }
 
 /// #29848: a 60 m × 40 m × 25 m tray whose four vertical edges are rounded to 3000.01 mm
