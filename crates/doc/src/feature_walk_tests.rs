@@ -312,6 +312,65 @@ fn construction_reference_walk_keeps_its_depth_limit_across_geometry() {
     assert_eq!(changed, seen.len());
 }
 
+/// A pick holds a sketch's point or curve by its id, or a face, edge or vertex by its name, inside
+/// the definition, where neither `input_sketches` nor the feature's own names list it.
+/// `picks_named` finds both through every nesting, leaves alone what names something else, and
+/// counts a pick nested too deep to read.
+#[test]
+fn picks_on_sketch_geometry_or_a_named_face_are_found_inside_the_definition() {
+    use crate::construct::GeoRef;
+    use serde_json::json;
+
+    let curve = json!({"type": "sketch_curve", "sketch": 3, "curve": "l60"});
+    let point = json!({"type": "sketch_point", "sketch": 3, "point": "p540"});
+    let edge = json!({"type": "edge", "at": [0, 0, 0], "name": "F4:side:l60|F4:start"});
+    let vertex = json!({"type": "vertex", "at": [0, 0, 0], "edges": ["F4:side:l60|F4:top", "F4:side:s60|F4:top"]});
+    let top = json!({"type": "face", "at": [0, 0, 20], "name": "F4:top"});
+    let through = json!({"type": "plane", "plane": {"type": "through_point", "base": {"type": "origin", "name": "XY"}, "point": point}});
+    let found = [
+        json!({"type": "construction_axis", "def": {"type": "edge", "edge": curve}}),
+        json!({"type": "construction_axis", "def": {"type": "edge", "edge": edge}}),
+        json!({"type": "construction_axis", "def": {"type": "normal_to_face", "face": top, "point": point}}),
+        json!({"type": "construction_point", "def": {"type": "at", "point": point}}),
+        json!({"type": "construction_point", "def": {"type": "at", "point": vertex}}),
+        json!({"type": "construction_point", "def": {"type": "center", "of": {"type": "snap", "of": curve, "kind": "middle", "at": [0, 0, 0]}}}),
+        json!({"type": "construction_plane", "plane": {"type": "flipped", "base": {
+            "type": "offset", "distance": "10", "base": {"type": "along_path", "path": curve, "t": "0.5"}}}}),
+        json!({"type": "construction_plane", "plane": {"type": "midplane", "a": top, "b": through}}),
+    ];
+    let other_curve = json!({"type": "sketch_curve", "sketch": 5, "curve": "l60"});
+    let left = [
+        json!({"type": "construction_axis", "def": {"type": "normal_to_face", "face": top, "point": {"type": "point", "p": [5, 0, 20]}}}),
+        json!({"type": "construction_axis", "def": {"type": "edge", "edge": other_curve}}),
+        json!({"type": "construction_plane", "plane": {"type": "perpendicular", "plane": {"type": "sketch_plane", "sketch": 3}, "line": other_curve}}),
+        json!({"type": "construction_plane", "plane": {"type": "offset", "distance": "5", "base": {"type": "sketch", "sketch": 3}}}),
+    ];
+    let picks = |definition: &serde_json::Value| {
+        let kind: FeatureKind = serde_json::from_value(definition.clone()).unwrap_or_else(|e| panic!("{definition}: {e}"));
+        kind.picks_named(3, "F4:side")
+    };
+    for definition in &found {
+        assert!(picks(definition), "{definition}");
+    }
+    for definition in &left {
+        assert!(!picks(definition), "{definition}");
+    }
+
+    // Nothing in this nest names the sketch or the face: 20 deep it is read, 80 deep it is not.
+    let nested = |depth: usize| {
+        let mut plane = crate::PlaneRef::Construction { feature: crate::FeatureId(7), placement: None };
+        for _ in 0..depth {
+            plane = crate::PlaneRef::Perpendicular {
+                plane: Box::new(GeoRef::Plane { plane }),
+                line: Box::new(GeoRef::Axis { feature: crate::FeatureId(9) }),
+            };
+        }
+        FeatureKind::ConstructionPlane { plane }.picks_named(3, "F4:side")
+    };
+    assert!(!nested(20));
+    assert!(nested(80));
+}
+
 #[test]
 fn inputs_and_expressions_match_the_golden_record() {
     check_golden("golden_exprs.txt", GOLDEN_EXPRS, &record());
@@ -342,6 +401,27 @@ fn a_conversion_without_bends_still_picks_its_first_face() {
         let kind: FeatureKind = serde_json::from_value(v).unwrap();
         assert_eq!(kind.face_points().len(), 2, "bends {bends}: both picked faces are face picks");
     }
+}
+
+/// An Edit Face's displacements are vectors in its body's frame: moved into a turned frame, they
+/// turn with it as its face pick moves, and the frame's shift does not move them.
+#[test]
+fn an_edit_faces_displacements_turn_with_its_frame() {
+    let v = serde_json::json!({"type": "edit_face", "body": "B", "face": [1.0, 2.0, 3.0],
+        "field": {"degree": {"u": 1, "v": 1}, "count": {"u": 2, "v": 2}, "knots": {"u": [0.0, 0.0, 1.0, 1.0], "v": [0.0, 0.0, 1.0, 1.0]},
+            "vectors": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 2.0, 0.0]]},
+        "made_on": {"degree": {"u": 1, "v": 1}, "count": {"u": 2, "v": 2}}});
+    let mut kind: FeatureKind = serde_json::from_value(v).unwrap();
+    // A quarter turn about X (y to z, z to -y), shifted by (5, 6, 7).
+    let quarter = [[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, -1.0, 0.0, 0.0], [5.0, 6.0, 7.0, 1.0]];
+    kind.transform_geometry(&quarter);
+    let FeatureKind::EditFace { face, field, .. } = &kind else { panic!("not an Edit Face") };
+    let want = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 2.0]];
+    for (got, want) in field.vectors.iter().zip(want) {
+        assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-12), "{got:?}, want {want:?}");
+    }
+    let pick = [face.0.x, face.0.y, face.0.z];
+    assert!(pick.iter().zip([6.0, 3.0, 9.0]).all(|(g, w)| (g - w).abs() < 1e-12), "the pick moves with the frame: {pick:?}");
 }
 
 /// A Morph's projection direction is a direction of the model: moved into a turned frame (a

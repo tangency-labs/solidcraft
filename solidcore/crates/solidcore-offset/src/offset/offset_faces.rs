@@ -163,12 +163,13 @@ use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;
 use crate::topology::brep::p5::{
-    remove_topological_edges_and_vertices, stitch_and_orient, StitchAndOrientOptions,
+    remove_splits_of_one_surface, remove_topological_edges_and_vertices, stitch_and_orient,
+    StitchAndOrientOptions,
 };
 use crate::topology::brep::validation::assert_valid;
 use crate::topology::edgeuse::p1::primary_edgeuse;
 use crate::topology::edgeuse::p3::normalized_evaluate;
-use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, FaceuseId, VertexId};
+use crate::topology::{edge, vertex, Brep, EdgeId, EdgeuseId, FaceId, FaceuseId, VertexId};
 
 mod holes;
 pub mod lumps;
@@ -1334,6 +1335,58 @@ fn lies_on_offset(k: &Kernel, s: &Surface, target: &OffsetSurface, tol: f64) -> 
     Ok(sheet_bound(k, target.base_surface(), &part, d)? <= tol)
 }
 
+/// For a planar face `f` whose boundary edges are all straight lines, proves whether every
+/// vertex of `f` lies strictly beyond planar `surface` on `outward`'s side (#33411).
+///
+/// A planar polygon lies inside the convex hull of its vertices and a half-space of a plane is
+/// convex, so checking each vertex through [`crate::offset::offset_executive::reach::beyond_surface`]
+/// (which applies interval-arithmetic rounding with `tol`) certifies slanted faces such as
+/// chamfers whose axis-aligned bounding box has an empty corner on the unpassed side.
+fn planar_face_beyond_plane(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    surface: &Surface,
+    at: crate::math::Vec3,
+    outward: crate::math::Vec3,
+    tol: f64,
+) -> Result<bool> {
+    use crate::offset::offset_executive::reach;
+    if !matches!(surface.kind(), SurfaceKind::Plane(_)) {
+        return Ok(false);
+    }
+    if !matches!(
+        b.face(f)?.surface.as_ref().map(Surface::kind),
+        Some(SurfaceKind::Plane(_))
+    ) {
+        return Ok(false);
+    }
+    let edges = face_edges(b, f)?;
+    if edges.is_empty() {
+        return Ok(false);
+    }
+    for e in edges {
+        if !matches!(
+            edge::curve(b, e)?.map(crate::curve::curve::Curve::kind),
+            Some(CurveKind::Line(_))
+        ) {
+            return Ok(false);
+        }
+    }
+    let verts = crate::topology::face::p4::vertices(b, f, None, false, None)?;
+    if verts.is_empty() {
+        return Ok(false);
+    }
+    for v in verts {
+        let p = vertex::point(b, v)?;
+        let pt_box = crate::geom::extent3d::Extent3d::from_points(p, p);
+        if !reach::beyond_surface(k, surface, at, outward, &pt_box, tol)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Whether `s` is proved to coincide with `target` (e.g., an extension of `target` built by
 /// `Surface::extended_sides` during a local operation, which preserves `target`'s exact
 /// parameterisation over `target`'s natural domain while extending past its ends) everywhere
@@ -1739,14 +1792,17 @@ fn lies_on_extension(k: &Kernel, s: &Surface, target: &Surface, tol: f64) -> Res
 /// and the face beside it has no image (the moved surface and its wall share no point there),
 /// which the local operation refuses (`OffsetFailure::SideMissesFace`). Faces of a surface the
 /// proof does not cover (a net, a torus), or a feature only partly past the surface, are not
-/// taken.
+/// taken. Nor is a feature that meets the moved face along a concave edge (solidcraft#33729): it
+/// stands out from the face (a boss on a drafted side), material the move does not take away,
+/// which stays and runs on to the face's new surface. A passed feature is cut into the
+/// material: it meets the moved face only along convex edges.
 ///
 /// # Errors
 ///
 /// Those of the topology walk, the boxes, the normals and the proof.
 fn passed_features(
     k: &Kernel,
-    b: &Brep,
+    b: &mut Brep,
     faces: &[FaceId],
     surfaces: &[Surface],
     excluded: &[FaceId],
@@ -1765,7 +1821,9 @@ fn passed_features(
                 continue;
             }
             let extent = crate::query::api_queries::face_bounding_box(k, b, f, true)?;
-            if reach::beyond_surface(k, surface, at, outward, &extent, tol)? {
+            if reach::beyond_surface(k, surface, at, outward, &extent, tol)?
+                || planar_face_beyond_plane(k, b, f, surface, at, outward, tol)?
+            {
                 beyond.push(f);
             }
         }
@@ -1787,10 +1845,79 @@ fn passed_features(
                     }
                 }
             }
-            found.push(feature);
+            if cut_into(k, b, moved, &feature, convex_on_moved)? {
+                found.push(feature);
+            }
         }
     }
     Ok(found)
+}
+
+/// (not in the fork, solidcraft#33729) Whether every edge between the moved face `moved` and
+/// the faces of `feature` is convex on `moved`'s side (`convex` on `moved`'s use of the edge;
+/// [`convex_on_moved`] in the move): the feature is cut into the material (a notch), not
+/// standing out from the face (a boss). A feature with no such edge, or an edge `moved` has
+/// no use of, is not shown cut in.
+///
+/// The test only chooses between taking a feature off as passed and leaving it to the local
+/// operation, so where it fails (an edge use with no radial partner, a binormal that cannot be
+/// evaluated) the answer is main's before #33729: passed. Only a cancel goes on up.
+///
+/// # Errors
+///
+/// [`SolidError::is_cancelled`] errors of the topology walk and of `convex`.
+fn cut_into(
+    k: &Kernel,
+    b: &mut Brep,
+    moved: FaceId,
+    feature: &[FaceId],
+    convex: impl FnMut(&Kernel, &mut Brep, EdgeuseId) -> Result<bool>,
+) -> Result<bool> {
+    match edges_cut_in(k, b, moved, feature, convex) {
+        Err(e) if !e.is_cancelled() => Ok(true),
+        r => r,
+    }
+}
+
+/// [`cut_into`]'s walk, its errors not yet read.
+fn edges_cut_in(
+    k: &Kernel,
+    b: &mut Brep,
+    moved: FaceId,
+    feature: &[FaceId],
+    mut convex: impl FnMut(&Kernel, &mut Brep, EdgeuseId) -> Result<bool>,
+) -> Result<bool> {
+    let Some(own) = crate::topology::face::p2::outer_faceuse(b, moved)? else {
+        return Ok(false);
+    };
+    let mut met = false;
+    for e in crate::topology::face::p4::edges(b, moved, None, false, None)? {
+        if !edge::faces(b, e, None)?.iter().any(|g| feature.contains(g)) {
+            continue;
+        }
+        let mut used = None;
+        for u in edge::edgeuses(b, e, None, None)? {
+            if crate::topology::edgeuse::p1::faceuse(b, u)? == Some(own) {
+                used = Some(u);
+            }
+        }
+        let Some(used) = used else {
+            return Ok(false);
+        };
+        if !convex(k, b, used)? {
+            return Ok(false);
+        }
+        met = true;
+    }
+    Ok(met)
+}
+
+/// The sector test [`passed_features`] gives [`cut_into`]: [`is_convex_radial_sector`] at
+/// five points, within [`TANGENCY_TOL_DEG`].
+///
+/// [`is_convex_radial_sector`]: crate::topology::edgeuse::p2::is_convex_radial_sector
+fn convex_on_moved(k: &Kernel, b: &mut Brep, u: EdgeuseId) -> Result<bool> {
+    crate::topology::edgeuse::p2::is_convex_radial_sector(k, b, u, 5, false, TANGENCY_TOL_DEG)
 }
 
 // One boundary can have two shells: each owns one use of every face.
@@ -3788,14 +3915,23 @@ impl OffsetFacesExecutive {
                     refused,
                 ));
             }
-            // the extended faces were split where the blends had been: join them again
+            // the extended faces were split where the blends had been: join them again.
+            // Not upstream (tangency-labs/solidcore#3752): a face's extension is a B-spline
+            // on its analytic surface, which comes back as that analytic only when its net has
+            // the analytic's own parameters. A cone an earlier offset rebuilt does not, so its
+            // extension stays a B-spline beside the cone face: every edge let go here is a
+            // split of one surface, and the analytic face covers the spline
+            // (`remove_splits_of_one_surface`). That call also takes out a split between two
+            // pieces of one cone, torus or surface of revolution across their sweeps
+            // (`remove_splits_of_one_sweep`): only the take-off's splits can go, because every
+            // edge from before it has MARK_BEFORE and is kept.
             let mut keep = Vec::new();
             for e in crate::topology::brep::p1::edges(b, None)? {
                 if FollowedBlendMark::has(b, Some(EntityRef::Edge(e)), MARK_BEFORE) {
                     keep.push(e);
                 }
             }
-            remove_topological_edges_and_vertices(k, b, Some(&keep), None)?;
+            remove_splits_of_one_surface(k, b, Some(&keep), None)?;
             b.refresh_cached_topology();
             // as SmApiRemoveFillet's defeature: the rebuilt body valid, and taken in afresh
             let valid = {
@@ -4218,6 +4354,27 @@ impl OffsetFacesExecutive {
                 .find(|(i, _)| FollowedBlendMark::has(b, e, onto_code(*i)))
                 .map(|(_, s)| s.clone())
                 .ok_or_else(|| defect(MOVED_FACE_WITHOUT_SURFACE, SM_ERR))?;
+            // Removing a passed feature can extend `f` past its pre-defeature UV domain; rebuild
+            // a drafted replacement surface from the extended face so `local_operation` does not
+            // clamp the lifted loop back to the pre-defeature boundary (#33411).
+            let surface = match surface.procedural_blend() {
+                Some(crate::surface::procedural_blend::BlendRef::Draft { draft, .. }) => {
+                    match crate::offset::draft::draft_surface(k, b, f, draft.draft())? {
+                        Ok(redrafted) => redrafted,
+                        Err(why) => {
+                            FollowedBlendMark::remove_from_topology(b)?;
+                            b.refresh_cached_topology();
+                            return Err(self.refuse_after(
+                                OffsetFacesRefusal::Unsupported,
+                                "a drafted face's surface could not be rebuilt after taking off a passed feature",
+                                Some(&format!("{why:?}")),
+                                None,
+                            ));
+                        }
+                    }
+                }
+                _ => surface,
+            };
             moved.push(f);
             onto.push(surface);
         }
@@ -5424,6 +5581,39 @@ mod tests {
             .unwrap();
         fillet_edges(k, &mut b, &[foot], 2.0, 1, 1, 1.0).unwrap();
         b
+    }
+
+    /// solidcraft#33729 review: `cut_into`'s sector test only chooses between passing a feature
+    /// and keeping it, so where the test fails the answer is main's (passed) and the move goes
+    /// on; a cancel still goes up. On a block every edge of the top is convex, so its side is
+    /// cut in by the real test, and one sector the test calls concave keeps the feature.
+    #[test]
+    fn a_failing_sector_test_passes_the_feature_as_main_did() {
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 20.0, 20.0, 10.0).unwrap();
+        let top = face_where(&b, |p| (p.z - 10.0).abs() < 1e-9);
+        let side = face_where(&b, |p| (p.x - 20.0).abs() < 1e-9);
+        let feature = [side];
+
+        assert!(cut_into(&k, &mut b, top, &feature, convex_on_moved).unwrap());
+        assert!(!cut_into(&k, &mut b, top, &feature, |_, _, _| Ok(false)).unwrap());
+
+        let mut asked = 0;
+        let failing = |_: &Kernel, _: &mut Brep, _: EdgeuseId| -> Result<bool> {
+            asked += 1;
+            Err(SolidError::null_pointer(
+                "IsConvexRadialSector: edge use without radial",
+            ))
+        };
+        assert!(cut_into(&k, &mut b, top, &feature, failing).unwrap());
+        assert_eq!(asked, 1, "the shared edge is tested");
+
+        let cancelled = |_: &Kernel, _: &mut Brep, _: EdgeuseId| -> Result<bool> {
+            Err(SolidError::cancelled("is_convex_radial_sector"))
+        };
+        assert!(cut_into(&k, &mut b, top, &feature, cancelled)
+            .unwrap_err()
+            .is_cancelled());
     }
 
     fn draft_rim_fixture() -> (Kernel, Brep, FaceId, Surface) {

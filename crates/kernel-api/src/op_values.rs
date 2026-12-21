@@ -136,6 +136,28 @@ pub struct RepairOptions {
 /// The inner loops Untrim takes away: [`crate::modelling::UntrimHoles`], named here too.
 pub use crate::modelling::UntrimHoles;
 
+/// What Untrim does with a face's outer boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UntrimOuter {
+    /// Kept as it is.
+    Kept,
+    /// Back on the surface's natural bounds: a free-form surface's own, an analytic surface's the
+    /// face's own span.
+    Span,
+    /// As [`UntrimOuter::Span`], and a surface of revolution (a cylinder, cone, sphere, torus)
+    /// grown past the face's span to its full turn, and to its poles, wherever it closes; a
+    /// direction that doesn't close (a cylinder's height) keeps the span (#34053).
+    Full,
+}
+
+impl From<bool> for UntrimOuter {
+    /// `true`: [`UntrimOuter::Span`] (what `outer` asked before [`UntrimOuter::Full`]); `false`:
+    /// [`UntrimOuter::Kept`].
+    fn from(outer: bool) -> Self {
+        if outer { Self::Span } else { Self::Kept }
+    }
+}
+
 /// What the offset is taken from.
 #[derive(Clone, Copy, Debug)]
 pub enum OffsetFrom<'a> {
@@ -217,6 +239,13 @@ pub enum ExtendNote {
         /// The longest distance the offset is built to, where the kernel names one.
         uniform_up_to: Option<f64>,
         /// Why the offset across the surface was not built, in the kernel's words.
+        why: String,
+    },
+    /// The extension of a one-face sheet could not be checked for running back through the face
+    /// it extends (#34464): the reads that look for that crossing failed, so the extension is
+    /// built as it was before the check, unchecked rather than shown to pass.
+    SelfCrossingUnchecked {
+        /// Why the check could not be made, in the kernel's words.
         why: String,
     },
     /// A tangent extension of an edge trimmed within a curved surface could not run off flat
@@ -683,6 +712,9 @@ pub struct FillOptions {
     /// The depth (measured from the deeper toe along the depth normal, or from the chord);
     /// `None` fills the whole channel.
     pub depth: Option<f64>,
+    /// The face's toes run out this far past each toe along its side, a circle tangent to the
+    /// side and to the face; `None` keeps them sharp. Not with [`Contour::ConvexBlended`].
+    pub run_out: Option<f64>,
 }
 
 /// What a caller may want to report about a channel fill that built. A copy of solidcore's,

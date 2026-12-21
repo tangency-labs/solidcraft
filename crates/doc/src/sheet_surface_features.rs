@@ -219,6 +219,8 @@ pub enum CornerJoinKind {
     /// The panel edges meet with a gap between them.
     #[default]
     Butt,
+    /// Both panels are cut at half the corner angle and meet along the diagonal.
+    Miter,
     /// One panel covers part of the other panel's thickness.
     PartialOverlap,
     /// One panel covers the other panel's whole thickness.
@@ -621,7 +623,8 @@ impl SurfaceSheet {
             return err(format!("the corner gap must be at least {min_gap} mm"));
         }
         let lap = match kind {
-            CornerJoinKind::Butt => Lap::Miter { gap },
+            CornerJoinKind::Butt => Lap::Overlap { covering_a, amount: Some(0.0), gap },
+            CornerJoinKind::Miter => Lap::Miter { gap },
             CornerJoinKind::PartialOverlap => {
                 let Some(amount) = overlap else { return err("partial overlap needs an overlap length") };
                 if !(amount.is_finite() && amount > 0.0 && amount <= self.sheet.thickness) {
@@ -1905,8 +1908,21 @@ impl SurfaceSheet {
     /// point's material does (#639). Where
     /// only the fixed point's side frees anything (the fixed point on a tongue the line frees),
     /// the fold is refused.
+    /// `as_before` (a fold saved before folds kept their side, with no fixed point: see
+    /// `FeatureKind::SheetFold::side_as_before`) weighs the sides as the builds that saved such
+    /// folds did ([`Self::held_before`]).
     #[allow(clippy::too_many_arguments)]
-    pub fn fold_side(&self, a: Vec3, b: Vec3, angle: f64, radius: f64, position: &str, flip: bool, fixed: Option<Vec3>) -> Result<FoldSide> {
+    pub fn fold_side(
+        &self,
+        a: Vec3,
+        b: Vec3,
+        angle: f64,
+        radius: f64,
+        position: &str,
+        flip: bool,
+        fixed: Option<Vec3>,
+        as_before: bool,
+    ) -> Result<FoldSide> {
         let f = self.fold_setup(a, b, angle, radius, flip)?;
         let from = f.line[0].dot(f.across);
         let fixed = fixed.map(|p| {
@@ -1917,7 +1933,7 @@ impl SurfaceSheet {
         let moves_across = match fixed {
             Some(q) => q.dot(f.across) < from,
             None => {
-                let (along, against) = self.held_beside(&f, from)?;
+                let (along, against) = self.held_beside(&f, from, as_before)?;
                 along <= against
             }
         };
@@ -2037,11 +2053,11 @@ impl SurfaceSheet {
     /// How much of the sheet lies on either side of a fold's line `x · across = from` in its
     /// panel's chart: the panel's own material there, and the flat material of every panel that
     /// bends and seams join to the panel on that side, through any panels beyond it (a rip holds
-    /// nothing). Along `across` first.
-    fn held_beside(&self, f: &FoldSetup, from: f64) -> Result<(f64, f64)> {
+    /// nothing). Along `across` first. `as_before`: as [`Self::held_before`] weighs them.
+    fn held_beside(&self, f: &FoldSetup, from: f64, as_before: bool) -> Result<(f64, f64)> {
         let n = f.across;
-        let mut held = [area(&half(&f.region, n, from)?), area(&half(&f.region, -n, -from)?)];
-        for (slot, sign) in held.iter_mut().zip([1.0, -1.0]) {
+        // The panels joined on either side, never the fold's own.
+        let joined = [1.0, -1.0].map(|sign: f64| {
             let mut queue: Vec<usize> = Vec::new();
             for joint in &self.sheet.joints {
                 let length = match &joint.kind {
@@ -2069,10 +2085,35 @@ impl SurfaceSheet {
                     }
                 }
             }
-            *slot += reached.iter().filter_map(|p| f.flat_area.get(*p)).sum::<f64>();
+            reached
+        });
+        if as_before {
+            return self.held_before(f, from, &joined);
+        }
+        let mut held = [area(&half(&f.region, n, from)?), area(&half(&f.region, -n, -from)?)];
+        for (slot, panels) in held.iter_mut().zip(&joined) {
+            *slot += panels.iter().filter_map(|p| f.flat_area.get(*p)).sum::<f64>();
         }
         let [along, against] = held;
         Ok((along, against))
+    }
+
+    /// How builds before folds kept their side (format 61 and older) weighed the two sides of a
+    /// fold's line with no fixed point, along `across` first, `joined` the panels joined on
+    /// either side: on the sheet's first panel (its base), the panel's own outline on either
+    /// side, the larger side staying; on another panel, the side the way back to the first panel
+    /// leaves by (toward the panel's own bend), else its own outline as on the first.
+    fn held_before(&self, f: &FoldSetup, from: f64, joined: &[std::collections::BTreeSet<usize>; 2]) -> Result<(f64, f64)> {
+        let outline = Region2 { outer: f.region.outer.clone(), holes: Vec::new() };
+        let own = (area(&half(&outline, f.across, from)?), area(&half(&outline, -f.across, -from)?));
+        if f.i == 0 {
+            return Ok(own);
+        }
+        Ok(match joined.each_ref().map(|panels| panels.contains(&0)) {
+            [true, false] => (1.0, 0.0),
+            [false, true] => (0.0, 1.0),
+            _ => own,
+        })
     }
 
     /// How a fold folds panel `i` (its region `region`, and the sheet's cuts across joints in its
@@ -3188,6 +3229,9 @@ impl SurfaceSheet {
         }
         for (_, end) in &mut self.kept_ends {
             *end = !*end;
+        }
+        for (pair, _) in &mut self.junction_tears {
+            pair.swap(0, 1);
         }
         for c in &mut self.sheet.cuts {
             c.region = r(&c.region);
@@ -5719,6 +5763,7 @@ mod tests {
         for (value, expected) in [
             (serde_json::Value::Null, CornerJoinKind::Butt),
             (serde_json::json!("butt"), CornerJoinKind::Butt),
+            (serde_json::json!("miter"), CornerJoinKind::Miter),
             (serde_json::json!("partial_overlap"), CornerJoinKind::PartialOverlap),
             (serde_json::json!("full_overlap"), CornerJoinKind::FullOverlap),
         ] {
@@ -5796,7 +5841,7 @@ mod tests {
     fn corner_join_unused_overlap_is_not_evaluated() {
         use crate::walk::Walk;
 
-        for kind in [CornerJoinKind::Butt, CornerJoinKind::FullOverlap] {
+        for kind in [CornerJoinKind::Butt, CornerJoinKind::Miter, CornerJoinKind::FullOverlap] {
             let mut params = source_params();
             params.kind = kind;
             params.overlap = Some(serde_json::from_value(serde_json::json!("unused_length")).unwrap());
@@ -6039,12 +6084,13 @@ mod tests {
 
     #[test]
     fn corner_join_records_all_modes_and_covering_sides_on_the_surface_joint() {
-        for kind in [CornerJoinKind::Butt, CornerJoinKind::PartialOverlap, CornerJoinKind::FullOverlap] {
+        for kind in [CornerJoinKind::Butt, CornerJoinKind::Miter, CornerJoinKind::PartialOverlap, CornerJoinKind::FullOverlap] {
             for covering_joint in [0, 1] {
                 let mut sheet = corner_sheet();
                 sheet.set_corner_join([0, 1], covering_joint, kind, Some(1.0), None).unwrap();
                 let expected = match kind {
-                    CornerJoinKind::Butt => Lap::Miter { gap: 0.5 },
+                    CornerJoinKind::Butt => Lap::Overlap { covering_a: covering_joint == 0, amount: Some(0.0), gap: 0.5 },
+                    CornerJoinKind::Miter => Lap::Miter { gap: 0.5 },
                     CornerJoinKind::PartialOverlap => Lap::Overlap { covering_a: covering_joint == 0, amount: Some(1.0), gap: 0.5 },
                     CornerJoinKind::FullOverlap => Lap::Overlap { covering_a: covering_joint == 0, amount: None, gap: 0.5 },
                 };
@@ -6058,7 +6104,7 @@ mod tests {
         let mut sheet = corner_sheet();
         sheet.set_corner_join([0, 1], 0, CornerJoinKind::Butt, None, Some(0.8)).unwrap();
         let JointKind::Rip(rip) = &sheet.sheet.joints[2].kind else { panic!("the corner stays a rip") };
-        assert_eq!(rip.lap, Lap::Miter { gap: 0.8 });
+        assert_eq!(rip.lap, Lap::Overlap { covering_a: true, amount: Some(0.0), gap: 0.8 });
     }
 
     #[test]
@@ -6185,7 +6231,12 @@ mod tests {
 
         let gap = 0.5;
         let chord = 1e-3;
-        for (kind, overlap) in [(CornerJoinKind::FullOverlap, None), (CornerJoinKind::PartialOverlap, Some(1.0))] {
+        for (kind, overlap) in [
+            (CornerJoinKind::Butt, None),
+            (CornerJoinKind::Miter, None),
+            (CornerJoinKind::FullOverlap, None),
+            (CornerJoinKind::PartialOverlap, Some(1.0)),
+        ] {
             let (mut sheet, [covering, covered]) = unequal_corner(20.0, 20.0, std::f64::consts::FRAC_PI_4);
             sheet.set_corner_join([covering, covered], covering, kind, overlap, Some(gap)).unwrap();
             let solids = sheet.corner_panel_solids(&sheet.develop().unwrap()).unwrap();
@@ -6245,11 +6296,18 @@ mod tests {
                 for (kind, overlap, gap, cut) in [
                     (CornerJoinKind::FullOverlap, None, None, 0.0),
                     (CornerJoinKind::PartialOverlap, Some(1.0), Some(0.8), 1.0),
-                    (CornerJoinKind::Butt, None, None, 2.0 + 0.5 / 2.0_f64.sqrt()),
+                    (CornerJoinKind::Miter, None, None, 2.0 + 0.5 / 2.0_f64.sqrt()),
+                    (CornerJoinKind::Butt, None, None, 2.0),
                     (CornerJoinKind::FullOverlap, None, Some(0.8), 0.0),
                 ] {
                     sheet.set_corner_join(joints, joints[covering], kind, overlap, gap).unwrap();
-                    let cut = if kind != CornerJoinKind::Butt && taller != covering { 2.0 + gap.unwrap_or(0.5) } else { cut };
+                    let cut = if kind == CornerJoinKind::Butt {
+                        2.0 + if taller == covering { 0.0 } else { gap.unwrap_or(0.5) }
+                    } else if kind != CornerJoinKind::Miter && taller != covering {
+                        2.0 + gap.unwrap_or(0.5)
+                    } else {
+                        cut
+                    };
                     let panel = sheet.sheet.joints[joints[taller]].b.panel;
                     let corner = Vec2::new(if taller == 0 { 120.0 - cut } else { cut }, -40.0);
                     assert!(
@@ -6271,15 +6329,18 @@ mod tests {
     }
 
     #[test]
-    fn corner_join_slanted_unequal_height_modes_restore_the_original_butt_contour() {
+    fn corner_join_slanted_unequal_height_modes_restore_the_original_miter_contour() {
         for angle in [72.0_f64, 108.0] {
             for heights in [(40.0, 20.0), (20.0, 40.0)] {
                 let (mut sheet, joints) = unequal_corner(heights.0, heights.1, angle.to_radians());
                 let original = sheet.sheet.panels.clone();
                 for covering in joints {
-                    for (kind, overlap) in
-                        [(CornerJoinKind::FullOverlap, None), (CornerJoinKind::PartialOverlap, Some(1.0)), (CornerJoinKind::Butt, None)]
-                    {
+                    for (kind, overlap) in [
+                        (CornerJoinKind::FullOverlap, None),
+                        (CornerJoinKind::PartialOverlap, Some(1.0)),
+                        (CornerJoinKind::Butt, None),
+                        (CornerJoinKind::Miter, None),
+                    ] {
                         sheet.set_corner_join(joints, covering, kind, overlap, None).unwrap();
                         let folded = sheet.build().unwrap();
                         assert!(folded.face_count() > 0, "{angle} {heights:?} {covering} {kind:?}");
@@ -6289,7 +6350,7 @@ mod tests {
                         assert!((sheet.regions.iter().map(Region2::area).sum::<f64>() - area).abs() < 1e-9);
                         sheet.unfolded = false;
                         assert_eq!(sheet.build().unwrap().face_count(), folded.face_count());
-                        if kind == CornerJoinKind::Butt {
+                        if kind == CornerJoinKind::Miter {
                             for (before, after) in original.iter().zip(&sheet.sheet.panels) {
                                 assert_eq!(before.region.outer.segs.len(), after.region.outer.segs.len());
                                 for segment in &before.region.outer.segs {
@@ -6326,7 +6387,7 @@ mod tests {
 
     #[test]
     fn corner_join_record_survives_body_rebuild_unfold_and_refold() {
-        for kind in [CornerJoinKind::Butt, CornerJoinKind::PartialOverlap, CornerJoinKind::FullOverlap] {
+        for kind in [CornerJoinKind::Butt, CornerJoinKind::Miter, CornerJoinKind::PartialOverlap, CornerJoinKind::FullOverlap] {
             for covering in [0, 1] {
                 let mut sheet = corner_sheet();
                 sheet.places[0] = Some(Rigid3::IDENTITY);
@@ -6402,7 +6463,8 @@ mod tests {
                     .unwrap_or_else(|e| panic!("{what}: {e}"));
             let t = rule.thickness;
             let (a, b, fixed) = (Vec3::new(0.0, 80.0, t), Vec3::new(200.0, 80.0, t), Vec3::new(100.0, 10.0, t));
-            let stays = s.fold_side(a, b, FRAC_PI_2, rule.bend_radius, "centerline", false, Some(fixed)).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let stays =
+                s.fold_side(a, b, FRAC_PI_2, rule.bend_radius, "centerline", false, Some(fixed), false).unwrap_or_else(|e| panic!("{what}: {e}"));
             let j = s.add_fold(a, b, FRAC_PI_2, rule.bend_radius, "centerline", false, stays).unwrap_or_else(|e| panic!("{what}: {e}"));
             let body = s.build().unwrap_or_else(|e| panic!("{what}: {e}"));
             assert!(body.validity().is_empty(), "{what}: {:?}", body.validity());
@@ -6459,11 +6521,11 @@ mod tests {
         let point = |y| Vec3::new(-7.0, y, 2.0);
         let fixed = Some(Vec3::new(-40.0, 0.0, 2.0));
         let angle = std::f64::consts::FRAC_PI_2;
-        let why = sheet.fold_side(point(-40.0), point(40.0), angle, rule.bend_radius, "centerline", false, fixed).unwrap_err().to_string();
+        let why = sheet.fold_side(point(-40.0), point(40.0), angle, rule.bend_radius, "centerline", false, fixed, false).unwrap_err().to_string();
         assert!(why.contains("intervening strip at (-7.000, 0.000,"), "{why}");
 
         let (a, b) = (point(-15.0), point(15.0));
-        let stays = sheet.fold_side(a, b, angle, rule.bend_radius, "centerline", false, fixed).unwrap();
+        let stays = sheet.fold_side(a, b, angle, rule.bend_radius, "centerline", false, fixed, false).unwrap();
         sheet.add_fold(a, b, angle, rule.bend_radius, "centerline", false, stays).unwrap();
         let body = sheet.build().unwrap();
         assert!(body.validity().is_empty(), "{:?}", body.validity());
