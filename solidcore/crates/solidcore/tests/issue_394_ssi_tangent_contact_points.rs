@@ -12,7 +12,8 @@
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
-    clippy::indexing_slicing
+    clippy::indexing_slicing,
+    clippy::cast_precision_loss
 )]
 
 use solidcore::geom::extent2d::Extent2d;
@@ -372,5 +373,30 @@ fn isolated_contact_near_a_crossing_curve_is_retained() {
             }
         }
         assert_eq!((crossing, touching), (1, 1));
+    }
+}
+
+/// solidcraft#33606 (SCX's truth catalogue, `flat-contact-misread`): the biquartic Bezier
+/// patch `z = (x - 1/2)^4 + (y - 1/2)^4` over `[0, 1]^2` (control heights `b_i + b_j`,
+/// `b = (1, -1, 1, -1, 1) / 16`, the Bernstein coefficients of `(2x - 1)^4 / 16`) touches
+/// the plane `z = 0` at `(1/2, 1/2, 0)` only, with a contact of fourth order: its
+/// curvatures are the plane's there, so the contact system is singular at the root.
+/// The search found nothing; it reports the one point, in both operand orders. The
+/// contact's stationary condition is cubic in the distance to it, so the point is found
+/// to about the cube root of the rounding of that condition: within `1e-5`.
+#[test]
+fn a_quartic_touching_a_plane_at_one_point_is_found() {
+    let b = [1.0, -1.0, 1.0, -1.0, 1.0].map(|c| c / 16.0);
+    let mut net = Vec::new();
+    for (i, bi) in b.iter().enumerate() {
+        for (j, bj) in b.iter().enumerate() {
+            net.push([i as f64 / 4.0, j as f64 / 4.0, bi + bj]);
+        }
+    }
+    let quartic = bezier(4, &net);
+    let plane = plane_z0_in(Extent2d::from_bounds(-0.5, -0.5, 1.5, 1.5));
+    for (a, bb) in [(&quartic, &plane), (&plane, &quartic)] {
+        let x = intersect(a, bb);
+        assert_points(&touching_points(&x, a, bb), &[[0.5, 0.5, 0.0]], 1e-5);
     }
 }

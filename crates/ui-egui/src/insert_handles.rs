@@ -221,6 +221,7 @@ mod tests {
             align: Align::Middle,
             simplify: 0.0,
             group: false,
+            dropped: false,
             auto: false,
             auto_value: None,
         }
