@@ -401,7 +401,7 @@ fn inspect_schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<MeasureParams>(), &["bodies", "count_only", "items", "limit", "mode", "names_only", "offset", "within"]);
     assert_keys(input_schema_for::<CommandsParams>(), &[]);
     assert_keys(input_schema_for::<MaterialListParams>(), &[]);
-    assert_keys(input_schema_for::<MaterialAssignParams>(), &["bodies", "material"]);
+    assert_keys(input_schema_for::<MaterialAssignParams>(), &["bodies", "entry", "material"]);
     assert_keys(input_schema_for::<SketchInspectParams>(), &["sketch"]);
     assert_keys(input_schema_for::<DocumentRevisionParams>(), &[]);
 }
@@ -534,7 +534,7 @@ fn the_types_read_each_key_as_the_handler_does() {
 }
 
 /// The schemas say what the handlers need: `material.assign` can't do without `bodies` and
-/// `material`, though its type leaves them to the handler's message; `inspect.measure` takes
+/// `material` or `entry` (one of them), though its type leaves them to the handler's message; `inspect.measure` takes
 /// bodies or items.
 #[test]
 fn the_schemas_take_what_the_handlers_read() {
@@ -553,6 +553,9 @@ fn the_schemas_take_what_the_handlers_read() {
             (json!({"bodies": ["A"]}), false),
             (json!({"bodies": [], "material": "Steel"}), false),
             (json!({"bodies": ["A"], "material": 4}), false),
+            (json!({"bodies": ["A"], "entry": "user.shop/material-steel"}), true),
+            (json!({"bodies": ["A"], "material": "Steel", "entry": "user.shop/material-steel"}), false),
+            (json!({"bodies": ["A"], "entry": 4}), false),
         ],
     );
     takes(
@@ -1206,6 +1209,27 @@ fn classify_points_reads_material_and_outward_normals_without_editing() {
     matches::<ClassifyPointsResult>(id, &warned, true);
     assert_eq!(s.doc, before);
     assert_eq!(s.design_token(), revision);
+}
+
+/// A flat face's outward normal has plain zeros in its other two slots: the reply never
+/// reads `-0.0`, which prints as a signed zero a client has to special-case.
+#[test]
+fn classify_points_normals_of_flat_faces_have_no_negative_zero() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":10, "width":10, "height":10, "body_name":"Block"}));
+    let id = "inspect.classify_points";
+    let points = [[0, 5, 5], [10, 5, 5], [5, 0, 5], [5, 10, 5], [5, 5, 0], [5, 5, 10]];
+    let r = run(&mut s, id, json!({"body":"Block", "points":points}));
+    let mut seen = 0;
+    for (i, row) in r["results"].as_array().unwrap().iter().enumerate() {
+        assert_eq!(row["class"], "on", "{r}");
+        for c in row["normal"].as_array().unwrap() {
+            let x = c.as_f64().unwrap();
+            assert!(!(x == 0.0 && x.is_sign_negative()), "point {i} has a -0.0 in its normal: {row}");
+            seen += 1;
+        }
+    }
+    assert_eq!(seen, 18);
 }
 
 #[cfg(feature = "solidcore")]

@@ -1147,3 +1147,115 @@ fn a_round_ending_on_an_earlier_round_meshes_every_face_at_ultra() {
         assert!(meshed.iter().all(|&m| m), "faces left out of the mesh: {meshed:?}");
     });
 }
+
+/// The design of `rounded-rim-over-a-hole-0.67.1.sc` (#33635): a disc of radius 20, 10 thick,
+/// a hole of radius 0.5 at (18.5, 0) cut 2 down from the top, and the top rim rounded 3. The
+/// hole stands inside the round's band (the round's face reaches 17 from the axis), and its
+/// floor, at z 8, lies below the round (at 18.5 from the axis the round is at
+/// z = 7 + sqrt(9 - 1.5^2) = 9.598), so part of its void is the part's.
+fn rim_round_over_a_hole(s: &mut Session) {
+    run(s, "sketch.create", json!({"plane": "XY", "name": "Disc"}));
+    run(s, "sketch.circle.center", json!({"center": [0, 0], "radius": 20}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"sketch": "Disc", "distance": 10, "operation": "new", "body_name": "Part"}));
+    run(s, "sketch.create", json!({"plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Hole"}));
+    run(s, "sketch.circle.center", json!({"center": [18.5, 0], "radius": 0.5}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"sketch": "Hole", "distance": -2, "operation": "cut"}));
+}
+
+/// The feature `name`'s error, if it failed.
+fn feature_error(s: &Session, name: &str) -> Option<String> {
+    let id = s.doc.find_feature(name)?.id;
+    s.model.results.iter().find(|r| r.id == id).and_then(|r| r.error.clone())
+}
+
+/// #33635: SolidCraft 0.67.1 saved `rounded-rim-over-a-hole-0.67.1.sc` from the design above
+/// when the round dropped the hole's void without a word: its volume then was the rounded disc's
+/// with no hole at all, `4000 pi - 2 pi (20 - k r) (1 - pi/4) r^2` at r 3, k the spandrel's
+/// centroid factor `(10 - 3 pi) / (3 (4 - pi))` (12331.79366516 mm3). This build refuses that
+/// round, naming the hole (the blend family's pending result version,
+/// `blend-band-feature-lost.txt`). Opened, the design is shown as saved, the rebuild says the
+/// part came out differently and keeps it as saved with the round's refusal on its feature, and
+/// Undo shows the rebuild: the round refused, the part as before it, hole and all. Rounded
+/// fresh, the round is refused the same way.
+#[test]
+fn a_rim_round_that_lost_a_hole_saved_by_0_67_1_reopens_to_its_refusal() {
+    let r = 3.0;
+    let k = (10.0 - 3.0 * PI) / (3.0 * (4.0 - PI));
+    let saved_volume = 4000.0 * PI - 2.0 * PI * (20.0 - k * r) * (1.0 - PI / 4.0) * r * r;
+    let unrounded = 4000.0 * PI - PI * 0.25 * 2.0;
+    let refused = |e: &str| e.contains("hole inside its band");
+
+    let mut fresh = Session::default();
+    rim_round_over_a_hole(&mut fresh);
+    let e = fresh.execute("solid.fillet", &json!({"edges": [[-20, 0, 10]], "radius": 3})).unwrap_err().to_string();
+    assert!(refused(&e), "{e}");
+    assert!((volume(&mut fresh) - unrounded).abs() < 1e-6 * unrounded, "the part stays as it was");
+
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/rounded-rim-over-a-hole-0.67.1.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert_eq!(feature_error(&s, "Rim"), None, "0.67.1 built it");
+    assert!((volume(&mut s) - saved_volume).abs() < 1e-6 * saved_volume, "shown as 0.67.1 saved it: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!(feature_error(&s, "Rim").is_some_and(|e| refused(&e)), "the rebuild's refusal is reported: {:?}", feature_error(&s, "Rim"));
+    assert!((volume(&mut s) - saved_volume).abs() < 1e-6 * saved_volume, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(feature_error(&s, "Rim").is_some_and(|e| refused(&e)), "{:?}", feature_error(&s, "Rim"));
+    assert!((volume(&mut s) - unrounded).abs() < 1e-6 * unrounded, "the rebuild keeps the hole: {}", volume(&mut s));
+}
+
+/// #4782 (the rig's `4782-fillet-two-end-verticals-past-a-full-round-reduce-fit`): both vertical
+/// edges of an 80 x 15 x 20 box's end rounded 10 with fit reduce. The faces beyond the 15 wide
+/// end are the box's parallel sides, so the end is not swallowed (no corner past it for a ball to
+/// roll onto) and the rounds past the full round are refused, as before: reduce gives the full
+/// round, 7.5, half the width, taking 2 (1 - pi/4) 7.5^2 off the end along the 20.
+#[test]
+fn a_box_end_past_its_full_round_reduces_to_the_full_round() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 80, "width": 15, "height": 20}));
+    let out = run(&mut s, "solid.fillet", json!({"edges": [[80, 0, 10], [80, 15, 10]], "radius": 10, "fit": "reduce"}));
+    assert_eq!(out["radius_applied"].as_f64(), Some(7.5), "{out}");
+    let want = 24000.0 - 2.0 * (1.0 - PI / 4.0) * 7.5 * 7.5 * 20.0;
+    let got = volume(&mut s);
+    assert!((got - want).abs() < 1e-6 * want, "{got} vs {want}");
+}
+
+/// The design of `cut-corner-top-round-reduce-0.67.1.sc`: a 20 cube whose front-right upright
+/// edge is chamfered 0.5, its top front, chamfer and right edges then rounded 2 with fit reduce.
+fn cut_corner_top_round(s: &mut Session) {
+    run(s, "solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 20, "body_name": "Block"}));
+    run(s, "solid.chamfer", json!({"edges": [[20, 0, 10]], "distance": 0.5}));
+    run(s, "solid.fillet", json!({"edges": [[10, 0, 20], [19.75, 0.25, 20], [20, 10, 20]], "radius": 2, "fit": "reduce", "name": "Top round"}));
+}
+
+/// SolidCraft 0.67.1 saved `cut-corner-top-round-reduce-0.67.1.sc` from the design above. It
+/// refused the rounds of 2 (the chamfer's band is crossed whole by the front's and the right's)
+/// and reduced them to 0.853 (the block's volume then 7991.349178109803). This build swallows the
+/// chamfer's short top edge (the blend family's pending result version,
+/// `blend-chain-swallows-short-edge.txt`), so 2 builds as asked: the mitre of the three rounds,
+/// 8000 - 0.5^2 / 2 x 20 less what the three prisms take off together, nothing reduced. Opened,
+/// the saved block is shown as saved, the rebuild says it came out differently and keeps it, and
+/// Undo shows it rebuilt, as the design built fresh here.
+#[test]
+fn a_reduced_top_round_saved_by_0_67_1_says_it_came_out_differently() {
+    let saved_volume = 7991.349178109803;
+    let mut fresh = Session::default();
+    cut_corner_top_round(&mut fresh);
+    let now = volume(&mut fresh);
+    assert!(now < saved_volume - 20.0, "built at the radius asked, the rounds take more: {now} vs {saved_volume}");
+    let round = fresh.model.results.iter().find(|r| r.name == "Top round").expect("the round");
+    assert!(round.error.is_none() && round.warning.is_none(), "nothing reduced: {:?}", round.warning);
+
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/cut-corner-top-round-reduce-0.67.1.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!((volume(&mut opened) - saved_volume).abs() < 1e-6, "shown as 0.67.1 saved it at first");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&mut opened) - saved_volume).abs() < 1e-6, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    assert!((volume(&mut opened) - now).abs() < 1e-6, "rebuilt as built here: {} vs {now}", volume(&mut opened));
+}
