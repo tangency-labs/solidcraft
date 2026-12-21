@@ -135,7 +135,10 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
     let second = painter.layout_no_wrap(projection.clone(), font, t.text_dim);
     let gap = 2.0;
     let size = vec2(first.size().x.max(second.size().x), first.size().y + gap + second.size().y) + vec2(12.0, 6.0);
-    let chip = Rect::from_min_size(pos2(axis.right() - 4.0 - size.x, axis.bottom() + 2.0), size);
+    let pos = app.preferences.navigator_position;
+    let chip_x = if pos.is_left() { axis.left() + 4.0 } else { axis.right() - 4.0 - size.x };
+    let chip_y = if pos.is_top() { axis.bottom() + 2.0 } else { axis.top() - 2.0 - size.y };
+    let chip = Rect::from_min_size(pos2(chip_x, chip_y), size);
     if !rect.contains_rect(chip) {
         ui.data_mut(|d| d.remove::<ViewAngles>(draft_id()));
         set_readout_rect(ui, rect, None);
@@ -144,9 +147,15 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
     set_readout_rect(ui, rect, Some(chip));
     let mut draft = ui.data(|d| d.get_temp::<ViewAngles>(draft_id()));
     painter.rect(chip, t.radius_sm, t.overlay, t.control_border_stroke(if draft.is_some() { t.accent } else { t.border }), egui::StrokeKind::Inside);
-    let right = chip.right() - 6.0;
-    painter.galley(pos2(right - first.size().x, chip.top() + 3.0), first, t.text);
-    painter.galley(pos2(right - second.size().x, chip.bottom() - 3.0 - second.size().y), second, t.text_dim);
+    if pos.is_left() {
+        let left = chip.left() + 6.0;
+        painter.galley(pos2(left, chip.top() + 3.0), first, t.text);
+        painter.galley(pos2(left, chip.bottom() - 3.0 - second.size().y), second, t.text_dim);
+    } else {
+        let right = chip.right() - 6.0;
+        painter.galley(pos2(right - first.size().x, chip.top() + 3.0), first, t.text);
+        painter.galley(pos2(right - second.size().x, chip.bottom() - 3.0 - second.size().y), second, t.text_dim);
+    }
     crate::scenario::publish_target("view_angles:readout", chip);
     let label = format!("{angles} · {projection}");
     let response = ui.interact(chip, ui.scope_id().with("view_angles_readout"), Sense::click());
@@ -162,11 +171,17 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
         ui.data_mut(|d| d.remove::<ViewAngles>(draft_id()));
         return;
     };
+    let (card_pivot, card_pos) = match pos {
+        crate::prefs::NavigatorPosition::TopLeft => (Align2::LEFT_TOP, chip.left_bottom() + vec2(0.0, 4.0)),
+        crate::prefs::NavigatorPosition::TopRight => (Align2::RIGHT_TOP, chip.right_bottom() + vec2(0.0, 4.0)),
+        crate::prefs::NavigatorPosition::BottomLeft => (Align2::LEFT_BOTTOM, chip.left_top() - vec2(0.0, 4.0)),
+        crate::prefs::NavigatorPosition::BottomRight => (Align2::RIGHT_BOTTOM, chip.right_top() - vec2(0.0, 4.0)),
+    };
     let area = Container::new(ui.ctx(), Surface::Popup)
         .area(egui::Id::unique("sc_view_angles_card"))
         .order(egui::Order::Foreground)
-        .pivot(Align2::RIGHT_TOP)
-        .fixed_pos(chip.right_bottom() + vec2(0.0, 4.0));
+        .pivot(card_pivot)
+        .fixed_pos(card_pos);
     let mut applied = false;
     let card = area.show(ui.ctx(), |ui| {
         let frame = Container::popup_frame(ui.style());

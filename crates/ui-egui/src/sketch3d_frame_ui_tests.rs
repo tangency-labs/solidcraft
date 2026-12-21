@@ -1339,6 +1339,51 @@ fn a_3d_line_and_an_axis_selected_for_tangent_start_the_tool() {
 }
 
 #[test]
+fn mixed_3d_constraint_glyph_is_pickable_and_deletable() {
+    let (mut h, sketch, _, _) = preselected_one_then_click("Glyph3d", "sketch.constraint.perpendicular", true);
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.frames(3);
+    let state = crate::open_meshing::session_world(&h.app.session);
+    let id = state
+        .sketch(sketch)
+        .unwrap()
+        .sketch
+        .wire_constraints
+        .iter()
+        .find(|c| matches!(c.kind, solidcraft_engine::sketch::WireConstraintKind::Perpendicular { .. }))
+        .unwrap()
+        .id
+        .clone();
+    let point = state.sketch(sketch).unwrap().sketch.wire_constraints.iter().find(|c| c.id == id).unwrap().kind.points()[0].clone();
+    h.app.ui.constraint_glyphs_selected_only = true;
+    let at = state.sketch(sketch).unwrap().sketch.wire_point_at(&point).unwrap();
+    h.app.session.selection.clear();
+    h.step(&json!({"click": {"world": [at.x, at.y, at.z]}})).unwrap();
+    assert!(
+        h.app.session.selection.iter().any(|s| matches!(s,
+            solidcraft_engine::Sel::SketchPoint { id } if id == &format!("{sketch}:{}:{}", point.wire, point.index)
+        )),
+        "the endpoint click stores a scoped point selection: {:?}, point {}:{}:{}, tool {:?}",
+        h.app.session.selection,
+        sketch,
+        point.wire,
+        point.index,
+        h.app.tool.as_ref().map(|t| t.cmd)
+    );
+    h.frames(3);
+    let glyphs = crate::sketch_tools::glyph_positions();
+    let positions: Vec<_> = glyphs.iter().filter(|(c, _)| c == &id).collect();
+    assert_eq!(positions.len(), 1, "the drawn 3D line carries the mixed constraint badge");
+    let at = positions[0].1;
+    assert_eq!(crate::sketch_tools::glyph_at(at), Some(id.clone()));
+    h.step(&json!({"click":[at.x, at.y]})).unwrap();
+    h.step(&json!({"key":"Delete"})).unwrap();
+    h.frames(2);
+    let state = crate::open_meshing::session_world(&h.app.session);
+    assert!(!state.sketch(sketch).unwrap().sketch.wire_constraints.iter().any(|c| c.id == id));
+}
+
+#[test]
 fn tangent_takes_a_3d_line_and_a_2d_circle() {
     let (mut h, sketch) = box_and_3d_sketch("Tan3d2d");
     let circle = h.app.run("sketch.circle.center", json!({"center":[0, 0], "radius": 10})).unwrap()["curves"][0].as_str().unwrap().to_string();

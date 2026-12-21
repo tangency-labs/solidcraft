@@ -516,6 +516,12 @@ across the side at its middle is the distance. That length is measured, not esti
 its truncation and rounding parts. The solve stops when the enclosure is within
 max(1e-9 d, its own width) of d, with the truncation part at most 1e-9 d and the rounding part at
 most 1e-6 d. `Extended::extension` is the extension's own certified bound against its construction.
+Where it is the smaller, `Ruled` counts each leg coordinate ρH_n − H_(n−1) at its own rounding,
+carried out to the extension's end, rather than at its terms' size: the product's fused remainder, with the difference exact by Sterbenz's lemma (or
+one more rounding of the leg), and ρ's own rounding (the division's residual over w_n) times
+|H_n|. Bounding the leg by its terms' size instead held a short rational arc far from the origin to
+the part's size times p e / h: the shell's 1e-4 offset round 17000 out, ruled 3000, came to
+4.9·10⁻³ against the 3·10⁻³ allowed (5.0·10⁻⁴ at its own and ρ's rounding), and was refused as `NotExact`.
 
 An extension that cannot be made exactly is refused with `SolidError::ExtendRefused` and an
 `ExtendRefusal`, naming a distance that works: `WeightVanishes` (a weight would not be positive),
@@ -610,11 +616,17 @@ A reviewer checks each of these on a change that touches a definition, a net or 
    proof: an identity for ε = 0, an enclosure otherwise. No net is stored with an estimated bound.
 2. **S answers final questions.** Intersection points, projections, the model check and continuity
    grading read S, or B only inside a `NetScope` that asks for at least ε.
-   The volume enclosure reads a round of one radius between NURBS faces on its S, by the rows
-   of its arc, or for a Gⁿ section of a fixed thumbweight by its feet's jets, which one
-   rational form in t takes to the section (`definition_box::section_enclosable`), where its map takes the net onto the leader's knots, its feet stay on its
-   supports' domains and its trims lie on the net's domain along s, and on its net B where S
-   is not enclosed at a point or along a trim. The sign of a body's volume (the solid test and
+   The volume enclosure reads round definitions between NURBS faces
+   (`definition_box::section_enclosable`). It uses the arc rows for a circular section with a
+   constant radius or one linear radius span. The linear law requires an exact NURBS form for
+   both supports and proof on the support pieces its feet reach. The law defines the span
+   outside its ends only when continuation is enabled. For a constant-radius Gⁿ section with a
+   fixed thumbweight, one rational form in t takes the feet's jets to the section. At the equal
+   area thumbweight the form follows w(s), which is enclosed from the feet as the certificate
+   encloses it, so the form's rows become series in s. The net's
+   longitudinal domain must map onto the leader, and the feet and trims must stay in the
+   supported domains. A round whose definition cannot be enclosed at a point or along a trim
+   is read on B. The sign of a body's volume (the solid test and
    the local operation's gate) reads every face on its net B first, so it decides on the body
    as stored, and reads those rounds on S only where the nets leave the sign undecided; until
    the enclosure widens the other certified faces by their ε, it reads them on B.

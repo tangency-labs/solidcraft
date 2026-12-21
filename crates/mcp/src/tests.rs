@@ -1208,6 +1208,10 @@ fn measure_summary_keeps_only_the_check_fields() {
     assert_eq!(r["results"][0], m, "{r}");
     assert_eq!(r["results"][1], full, "{r}");
     assert_eq!(raw_tool(&mut s, "measure", json!({"summary": "yes"}))["error"]["code"], -32602);
+
+    // A reply that says bodies are left out of its totals still says so (#34440).
+    let said = json!({"body_count": 0, "bodies": [], "total": {"volume_mm3": 0.0}, "warnings": ["left out"]});
+    assert_eq!(crate::tools::measure_summary(said.clone()), said);
 }
 
 #[test]
@@ -2744,6 +2748,10 @@ fn tool_unknown_commands_suggest_equivalent_verbs() {
         ("parameters.create", "parameters.add"),
         ("render.lights.create", "render.lights.add"),
         ("render.lights.delete", "render.lights.remove"),
+        // The design file's namespaces: `doc.open` and `file.save` are both real.
+        ("doc.save", "file.save"),
+        ("doc.export", "file.export"),
+        ("file.open", "doc.open"),
     ] {
         for name in ["describe_command", "execute", "batch"] {
             let step = json!({"command": id, "params": {}});
@@ -3625,6 +3633,27 @@ fn screenshot_renders_a_saved_named_view() {
     assert_eq!(shot(&mut s, "iso"), iso);
 }
 
+/// `fit: true` frames the whole model from where a camera looks: from far away and from close by
+/// in the same direction, the fitted pictures are the same; without it the far one stays far.
+#[test]
+fn screenshot_fit_frames_the_model_from_the_cameras_direction() {
+    if !renders() {
+        return;
+    }
+    let mut s = server();
+    tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 40, "width": 20, "height": 10}}));
+    let shot = |s: &mut Server, distance: f64, fit: bool| {
+        let camera = json!({"target": [20, 10, 5], "yaw": 0.5, "pitch": -0.6, "distance": distance});
+        let img = tool(s, "screenshot", json!({"camera": camera, "fit": fit, "width": 96, "height": 64}));
+        img["data"].as_str().unwrap_or_default().to_string()
+    };
+    let far = shot(&mut s, 5000.0, false);
+    let far_fitted = shot(&mut s, 5000.0, true);
+    assert!(far_fitted.starts_with("iVBORw0KGgo"), "not a PNG");
+    assert_ne!(far_fitted, far, "fit left the far camera where it was");
+    assert_eq!(shot(&mut s, 60.0, true), far_fitted, "fit depends on how far the camera was");
+}
+
 /// The ground grid lies on Z 0 and cuts through a part that straddles it: `grid: false` and
 /// `axes: false` leave it and the origin's axes out of the render. An axis hidden with
 /// `browser.visibility` stays out whatever `axes` says.
@@ -3703,6 +3732,57 @@ fn headless_screenshot_labels_visible_bodies_and_reports_occlusion() {
     assert_eq!(info["hidden"], json!([{"body":"Rear"}]), "{info}");
 }
 
+/// A screenshot's own `hide`, `isolate` and `opacity` show the part inside another without
+/// changing the design: the hidden body has no pixels in that picture, and the next picture and
+/// the design's undo history are as before.
+#[test]
+fn headless_screenshot_hides_isolates_and_fades_bodies_for_one_picture() {
+    if !renders() {
+        return;
+    }
+    let mut s = server();
+    for (name, size, z) in [("Rear", 18, 0), ("Front", 30, 10)] {
+        tool(
+            &mut s,
+            "execute",
+            json!({"command":"solid.box", "params":{
+                "length":size, "width":size, "height":4, "center":[0,0,z], "operation":"new", "body_name":name
+            }}),
+        );
+    }
+    let shoot = |s: &mut Server, extra: Value| {
+        let mut args = json!({"view": "top", "width": 320, "height": 200, "grid": false, "axes": false, "labels": "bodies"});
+        args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let shot = raw_tool(s, "screenshot", args);
+        assert_ne!(shot["result"]["isError"], true, "{shot}");
+        let content = &shot["result"]["content"];
+        let info: Value = serde_json::from_str(content[1]["text"].as_str().unwrap()).unwrap();
+        let labelled: Vec<Value> = info["labelled"].as_array().unwrap().iter().map(|l| l["body"].clone()).collect();
+        (content[0]["data"].clone(), labelled, info["hidden"].clone())
+    };
+    let (plain, labelled, hidden) = shoot(&mut s, json!({}));
+    assert_eq!((labelled, hidden), (vec![json!("Front")], json!([{"body":"Rear"}])), "Front covers Rear from the top");
+    // Hiding the cover shows what is under it; isolating it shows only it.
+    let (picture, labelled, hidden) = shoot(&mut s, json!({"hide": ["Front"]}));
+    assert_eq!((labelled, hidden), (vec![json!("Rear")], json!([])));
+    assert_ne!(picture, plain);
+    let (_, labelled, hidden) = shoot(&mut s, json!({"isolate": ["Rear"]}));
+    assert_eq!((labelled, hidden), (vec![json!("Rear")], json!([])));
+    let (faded, _, _) = shoot(&mut s, json!({"opacity": [{"percent": 25, "bodies": ["Front"]}]}));
+    assert!(faded != plain && faded != picture, "a faded cover is neither drawn solid nor left out");
+    // The design shows both, as before, and the last undo step is still the second box.
+    assert_eq!(shoot(&mut s, json!({})).0, plain);
+    let d = tool(&mut s, "inspect_design", json!({"measure": false}));
+    assert!(d["bodies"].as_array().unwrap().iter().all(|b| b["visible"] == true), "{d}");
+    tool(&mut s, "undo", json!({}));
+    let d = tool(&mut s, "inspect_design", json!({"measure": false}));
+    assert_eq!(d["bodies"].as_array().unwrap().len(), 1, "{d}");
+    // A name that names nothing is an error.
+    let shot = raw_tool(&mut s, "screenshot", json!({"hide": ["Missing"]}));
+    assert_eq!(shot["result"]["isError"], true, "{shot}");
+    assert!(shot["result"]["content"][0]["text"].as_str().unwrap().contains("`hide`"), "{shot}");
+}
+
 /// Bridged to an app, guides and labels ask for a model render and travel with it. Without
 /// either the window is captured as before. Window captures cannot have these options.
 #[test]
@@ -3758,8 +3838,18 @@ fn bridged_screenshots_with_guides_or_labels_are_model_renders() {
     let (calls, r) = shoot(json!({"source": "model", "grid": false}), true);
     assert!(r["isError"] != json!(true), "{r}");
     assert_eq!(calls, [("ui.render".to_string(), json!({"path": path, "width": 64, "height": 48, "grid": false}))]);
+    // A picture's own Show/Hide and Opacity make it a model render and travel with it.
+    let opacity = json!([{"percent": 25, "bodies": ["Shell"]}]);
+    let (calls, r) = shoot(json!({"hide": ["Shell"], "isolate": [[4]], "opacity": opacity}), true);
+    assert!(r["isError"] != json!(true), "{r}");
+    let render = json!({"path": path, "width": 64, "height": 48, "hide": ["Shell"], "isolate": [[4]], "opacity": opacity});
+    assert_eq!(calls, [("ui.render".to_string(), render)]);
     // The window shows what it shows: nothing is called, and the error says what to ask for.
-    for args in [json!({"source": "window", "grid": false, "view": "top"}), json!({"source": "window", "labels": "bodies", "view": "top"})] {
+    for args in [
+        json!({"source": "window", "grid": false, "view": "top"}),
+        json!({"source": "window", "labels": "bodies", "view": "top"}),
+        json!({"source": "window", "hide": ["Shell"], "view": "top"}),
+    ] {
         let (calls, r) = shoot(args, true);
         assert_eq!(r["isError"], json!(true), "{r}");
         assert!(r["content"][0]["text"].as_str().unwrap().contains("source"), "{r}");
@@ -3816,7 +3906,49 @@ fn bridged_screenshot_checks_for_labels_before_moving_the_view_or_writing() {
             assert_eq!(methods, &["control.capabilities"]);
             assert_eq!(std::fs::read(&path).unwrap(), b"existing picture");
             assert!(reply["content"][0]["text"].as_str().unwrap().contains("does not advertise body labels"), "{reply}");
+            // Nor does it take a picture's own Show/Hide: refused, not drawn as the design is.
+            use crate::Backend;
+            let hide = json!({"hide": ["Shell"], "path": path});
+            assert_eq!(remote.call("ui.render", hide).unwrap_err(), crate::backend::PICTURE_SHOWN_NOT_ADVERTISED);
+            assert_eq!(std::fs::read(&path).unwrap(), b"existing picture");
         }
+    }
+}
+
+/// `fit: true` asks the app for one fit after the view it turns to: also after `home`, which keeps
+/// a saved home camera as it is, never twice after a standard view, which already fits.
+#[test]
+fn bridged_screenshot_fit_fits_once_after_the_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shot.png");
+    let views = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let log = views.clone();
+    let (addr, _) = scripted_app(move |req| match req["method"].as_str() {
+        Some("ui.view") => {
+            log.lock().unwrap().push(req["params"]["view"].as_str().unwrap_or_default().to_string());
+            json!({"ok": true, "result": {}})
+        }
+        Some("ui.render") => {
+            std::fs::write(req["params"]["path"].as_str().unwrap(), b"\x89PNG").unwrap();
+            json!({"ok": true, "result": {}})
+        }
+        _ => json!({"ok": true, "result": {}}),
+    });
+    let mut remote = crate::Remote::connect_with_token(&addr, Some("0123456789abcdef0123456789abcdef")).unwrap();
+    for (args, want) in [
+        (json!({"view": "home", "fit": true}), &["home", "fit"][..]),
+        (json!({"view": "home"}), &["home"][..]),
+        (json!({"view": "top", "fit": true}), &["top", "fit"][..]),
+        (json!({"fit": true}), &["fit"][..]),
+        (json!({"fit": false}), &[][..]),
+    ] {
+        views.lock().unwrap().clear();
+        let mut args = args;
+        args["source"] = json!("model");
+        args["path"] = json!(path);
+        let reply = crate::tools::call_tool(&mut remote, "screenshot", &args);
+        assert_ne!(reply["isError"], true, "{args}: {reply}");
+        assert_eq!(*views.lock().unwrap(), want, "{args}");
     }
 }
 
