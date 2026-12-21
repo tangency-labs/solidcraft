@@ -1,5 +1,6 @@
 //! The band's room against closed forms: a box edge, a notch, a wedge closing to a point,
-//! faces closing at both ends, a leaning end, and a radius law refused where it runs out.
+//! faces closing at both ends, a leaning end, a radius law refused where it runs out, and a
+//! boundary edge with no hull ahead of the edge that limits the room.
 
 use super::*;
 use crate::boolean::api_brep::boolean_difference;
@@ -195,4 +196,31 @@ fn a_radius_law_is_refused_where_the_room_runs_out() {
     );
     let follows = FilletLaw::of_radii(1, &[0.0, 0.0, 1.0, 1.0], &[15.0, 0.0], reversed).unwrap();
     law_fits_band(&k, &mut b, e, &stations, &follows).unwrap();
+}
+
+/// The box edge's top face with one of its side edges stripped of its curve, so it has no
+/// hull to bound the room by, read before the back edge 20 away: the side edge proves no
+/// room, and the back edge still caps it at 20 (#35677). Before, the edge with no hull ended
+/// the reading, and the room had no upper end.
+#[test]
+fn an_edge_with_no_hull_still_lets_the_next_edges_cap_the_room() {
+    let mut k = Kernel::default();
+    let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 30.0, 20.0, 10.0).unwrap();
+    let e = edge_at(&k, &b, Point3::new(15.0, 0.0, 10.0));
+    let side_edge = edge_at(&k, &b, Point3::new(0.0, 10.0, 10.0));
+    b.edge_mut(side_edge).unwrap().curve = None;
+    let band = EdgeBand::of(&k, &mut b, e).unwrap().unwrap();
+    let top = band
+        .sides
+        .iter()
+        .find(|s| s.others.contains(&side_edge))
+        .unwrap();
+    let mut others = top.others.clone();
+    others.retain(|&x| x != side_edge);
+    others.insert(0, side_edge);
+    let first = Side { t: top.t, others };
+    let (p, ep) = band.station(0.5);
+    let [lower, upper] = band.reach(&b, &first, p, ep).unwrap();
+    assert_eq!(lower, 0.0);
+    assert!((upper - 20.0).abs() < 1e-11 && upper >= 20.0, "{upper}");
 }
