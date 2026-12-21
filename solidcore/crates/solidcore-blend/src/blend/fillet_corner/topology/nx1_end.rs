@@ -2148,20 +2148,17 @@ mod tests {
             fixes: crate::kernel::UpstreamFixes::all(),
             ..Kernel::default()
         };
-        let mut body = prism(
-            &mut k,
-            &[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)],
-            10.0,
-        );
-        // Continue the end walls using the decision made from the failed proof,
-        // then build the round on those supports.
-        for face in body.face_list().to_vec() {
-            let surface = body.face(face).unwrap().surface.as_ref().unwrap();
-            let extended = surface
-                .extended_sides(&k, &super::BoxSide::ALL, extension, 1.0)
-                .unwrap()
-                .surface;
-            body.face_mut(face).unwrap().surface = Some(extended);
+        let mut body =
+            crate::primitive::api_primitives::create_box(&mut k, Vec3::ZERO, 10.0, 20.0, 30.0)
+                .unwrap();
+        // Keep the original supports and their curve associations intact. The
+        // executive owns temporary end-face extensions; replacing the body's
+        // surfaces here would leave its intersection curves on orphan supports.
+        // A plane is not a cylinder, so this box's end walls take exactly the
+        // Tangent continuation selected above after the injected proof error.
+        for face in body.face_list() {
+            let surface = body.face(*face).unwrap().surface.as_ref().unwrap();
+            assert!(!super::cylindrical_end_wall(&k, surface).unwrap());
         }
         let edge = body.edge_list()[0];
         fillet_edges(&mut k, &mut body, &[edge], 1.0, 1, 1, 1.0).unwrap();
