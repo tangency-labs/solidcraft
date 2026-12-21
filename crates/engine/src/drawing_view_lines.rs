@@ -77,32 +77,17 @@ fn flatten_paper_arc_depth(seg: Seg2, chord: f64, depth: u32, path: &mut Vec<Seg
     flatten_paper_arc_depth(second, chord, depth + 1, path) && one
 }
 
-/// One exposed portion of an edge before display turns uncertain lines into visible strokes.
-/// The placement indexes this hidden-line scene. The caller must resolve it to the full occurrence
-/// path and check the view's drawing filters. The interval is in source parameters, not arc length.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct EdgeSpan {
-    pub placement: usize,
-    pub edge: usize,
-    pub interval: [f64; 2],
-}
-
-/// Retain the separate visible stretches, including those that do not contain the edge midpoint.
-/// A projected silhouette has no edge name to save. Covered runs belong to another stroke.
-pub fn visible_edge_spans(drawing: &hlr::Drawing) -> impl Iterator<Item = EdgeSpan> + '_ {
-    drawing.lines.iter().flat_map(|line| {
-        line.pieces.iter().filter_map(move |piece| {
-            let Source::Edge { edge, .. } = line.source else { return None };
-            let [a, b] = piece.t;
-            if piece.covered || piece.visibility != Visibility::Visible || !a.is_finite() || !b.is_finite() || a == b {
-                return None;
-            }
-            if !piece.geometry.iter().any(|seg| seg.length() > 0.0) {
-                return None;
-            }
-            Some(EdgeSpan { placement: line.placement, edge, interval: piece.t })
-        })
-    })
+/// A source-curve interval is available only from a positively visible kernel run.
+/// The display also paints uncertain runs, which cannot establish attachment.
+pub(super) fn exposed(piece: &hlr::Piece) -> Option<[f64; 2]> {
+    let [a, b] = piece.t;
+    (!piece.covered
+        && piece.visibility == Visibility::Visible
+        && a.is_finite()
+        && b.is_finite()
+        && a != b
+        && piece.geometry.iter().any(|seg| seg.length() > 0.0))
+    .then_some(piece.t)
 }
 
 /// One source's lines in a view: a placed body's edge or silhouette.
@@ -119,6 +104,8 @@ pub struct ViewLine {
 /// A run of a line at one visibility, on paper.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Piece {
+    /// Original parameter interval before clipping, only for certified visible geometry.
+    pub interval: Option<[f64; 2]>,
     pub visibility: Visibility,
     /// Paper millimetres, end to end.
     pub path: Vec<Seg2>,
@@ -386,8 +373,11 @@ fn meshed(
                 .map(|(part, whole)| (frame.seg_to_paper(&part), whole))
                 .filter(|(seg, _)| paper_arc_fits(seg))
             {
-                Some((seg, whole)) => Piece { visibility, path: vec![seg], accuracy: if whole { CurveAccuracy::Analytic } else { sampled } },
+                Some((seg, whole)) => {
+                    Piece { interval: None, visibility, path: vec![seg], accuracy: if whole { CurveAccuracy::Analytic } else { sampled } }
+                }
                 None => Piece {
+                    interval: None,
                     visibility,
                     path: points.windows(2).filter_map(|w| Some(frame.seg_to_paper(&Seg2::Line { a: *w.first()?, b: *w.get(1)? }))).collect(),
                     accuracy: sampled,
@@ -438,11 +428,13 @@ pub fn paper_group(lines: &Lines, object: u64, group: LineGroup) -> Group {
 /// it: root lines thin, limit lines as the part's edges.
 pub fn paper_lines(lines: &Lines, object: u64, group: LineGroup) -> (Group, Vec<Option<usize>>) {
     let (group, sources) = paper_strokes(lines, object, group);
-    (group, sources.into_iter().map(|source| source.map(|(index, _)| index)).collect())
+    (group, sources.into_iter().map(|source| source.map(|(index, _, _)| index)).collect())
 }
 
+type StrokeSource = (usize, Visibility, Option<[f64; 2]>);
+
 /// Keep visibility alongside the owner through clipping, breaks and overlays.
-pub(crate) fn paper_strokes(lines: &Lines, object: u64, group: LineGroup) -> (Group, Vec<Option<(usize, Visibility)>>) {
+pub(crate) fn paper_strokes(lines: &Lines, object: u64, group: LineGroup) -> (Group, Vec<Option<StrokeSource>>) {
     let drawn = |piece: &Piece, width_mm: f64| {
         let hidden = piece.visibility == Visibility::Hidden;
         stroke(piece, width_mm, hidden.then(|| LineKind::Hidden.dashes_mm(group)).flatten().map(|d| d.to_vec()))
@@ -477,7 +469,7 @@ pub(crate) fn paper_strokes(lines: &Lines, object: u64, group: LineGroup) -> (Gr
                 } else {
                     phase.reset();
                 }
-                Some((item, Some((at, visibility))))
+                Some((item, Some((at, visibility, piece.interval))))
             })
         })
     };
@@ -487,7 +479,7 @@ pub(crate) fn paper_strokes(lines: &Lines, object: u64, group: LineGroup) -> (Gr
         let pieces = lines.threads.iter().filter(move |t| t.reference == reference).flat_map(|t| &t.pieces);
         pieces.filter(move |p| p.visibility == visibility).filter_map(move |p| {
             let width_mm = if p.stroke == ThreadStroke::Limit { width_mm } else { thin_mm.min(width_mm) };
-            Some((drawn(&Piece { visibility, path: vec![p.seg], accuracy: CurveAccuracy::Analytic }, width_mm)?, None))
+            Some((drawn(&Piece { interval: None, visibility, path: vec![p.seg], accuracy: CurveAccuracy::Analytic }, width_mm)?, None))
         })
     };
     let painted = |reference: bool, visibility: Visibility, width_mm: f64| {
@@ -845,9 +837,15 @@ mod tests {
             line(3, vec![visible([4.0, 2.0]), visible([2.0, 2.0]), visible([f64::NAN, 2.0])]),
             hlr::Line { placement: 7, source: Source::Silhouette { face: 3 }, pieces: vec![visible([0.0, 1.0])] },
         ];
-        let drawing = hlr::Drawing { lines, ..Default::default() };
-        let span = |edge, interval| EdgeSpan { placement: 7, edge, interval };
-        assert_eq!(visible_edge_spans(&drawing).collect::<Vec<_>>(), [span(0, [0.0, 0.2]), span(0, [0.8, 1.0]), span(3, [4.0, 2.0])]);
+        let spans = lines
+            .iter()
+            .filter_map(|line| match line.source {
+                Source::Edge { edge, .. } => Some((edge, &line.pieces)),
+                _ => None,
+            })
+            .flat_map(|(edge, pieces)| pieces.iter().filter_map(exposed).map(move |t| (edge, t)))
+            .collect::<Vec<_>>();
+        assert_eq!(spans, [(0, [0.0, 0.2]), (0, [0.8, 1.0]), (3, [4.0, 2.0])]);
     }
 
     fn lines_of(pieces: Vec<Piece>) -> Lines {
@@ -856,7 +854,7 @@ mod tests {
     }
 
     fn piece(visibility: Visibility, path: Vec<Seg2>) -> Piece {
-        Piece { visibility, path, accuracy: CurveAccuracy::Sampled { max_sample_deviation_mm: 0.0 } }
+        Piece { interval: None, visibility, path, accuracy: CurveAccuracy::Sampled { max_sample_deviation_mm: 0.0 } }
     }
 
     /// Each visible piece is one stroke of the view's kind, 0.5 mm wide; a whole circle and a run

@@ -748,6 +748,8 @@ pub struct ViewEdge {
     pub edge: usize,
     /// Its visible strokes, on paper in millimetres from the view's centre, in paint order.
     pub visible: Vec<Vec<Seg2>>,
+    /// One original interval per visible stroke, checked again after view clipping.
+    pub intervals: Vec<[f64; 2]>,
 }
 
 /// A view's edges as its sheet draws them ([`view_edges`]), the frame and boundary they are in, and
@@ -780,18 +782,22 @@ pub fn view_edges(s: &mut Session, view: u64, cmd: &str) -> Result<ViewEdges> {
     let not_drawn = |why: String| bad(cmd, format!("view {} isn't drawn: {why}", ids::encode(view)));
     let DrawnLines { view: drawn_as, group, owners, frame, boundary } = drawn_lines(s, &answer, view).map_err(not_drawn)?;
     let (Some(frame), Some(boundary)) = (frame, boundary) else { return Err(not_drawn("it has no frame".into())) };
-    let mut edges: BTreeMap<(usize, usize), Vec<Vec<Seg2>>> = BTreeMap::new();
+    let mut edges = BTreeMap::<(usize, usize), ViewEdge>::new();
     for (item, owner) in group.items.iter().zip(&owners.items) {
-        let (Item::Stroke { path, .. }, Some(Owner { shown, source: Source::Edge { edge, .. }, visibility: Visibility::Visible })) = (item, owner)
+        let (Item::Stroke { path, .. }, Some(Owner { shown, source: Source::Edge { edge, .. }, visibility: Visibility::Visible, interval })) =
+            (item, owner)
         else {
             continue;
         };
-        if owners.bodies.get(*shown).is_some_and(|b| !b.reference && !b.path.is_empty()) {
-            edges.entry((*shown, *edge)).or_default().push(path.clone());
+        let Some(body) = owners.bodies.get(*shown).filter(|b| !b.reference && !b.path.is_empty()) else { continue };
+        let entry =
+            edges.entry((*shown, *edge)).or_insert_with(|| ViewEdge { body: body.clone(), edge: *edge, visible: Vec::new(), intervals: Vec::new() });
+        if let Some(t) = interval {
+            entry.visible.push(path.clone());
+            entry.intervals.push(*t);
         }
     }
-    let edge = |((shown, edge), visible): ((usize, usize), Vec<Vec<Seg2>>)| Some(ViewEdge { body: owners.bodies.get(shown)?.clone(), edge, visible });
-    Ok(ViewEdges { view: drawn_as.clone(), frame, boundary, edges: edges.into_iter().filter_map(edge).collect() })
+    Ok(ViewEdges { view: drawn_as.clone(), frame, boundary, edges: edges.into_values().collect() })
 }
 
 /// Sheet `sheet` of `d`, the drawing open, as the page shows it: what is out of date drawn first
@@ -1566,6 +1572,7 @@ struct Owner {
     shown: usize,
     source: Source,
     visibility: Visibility,
+    interval: Option<[f64; 2]>,
 }
 
 /// A dimension's lines for a sheet scene, centred on its view, and how it read; or a note's or a
@@ -1895,8 +1902,9 @@ fn draw(
                 }
                 Err(why) => return none(Status::Failed(why)),
             };
-            let owner =
-                |(at, visibility): (usize, Visibility)| lines.lines.get(at).map(|line| Owner { shown: line.shown, source: line.source, visibility });
+            let owner = |(at, visibility, interval): (usize, Visibility, Option<[f64; 2]>)| {
+                lines.lines.get(at).map(|line| Owner { shown: line.shown, source: line.source, visibility, interval })
+            };
             let items = std::iter::repeat_n(None, under.len()).chain(drew.into_iter().map(|at| at.and_then(owner))).collect();
             group.items.splice(0..0, under);
             // A body the hatcher refused is drawn unhatched, and the view says so.
