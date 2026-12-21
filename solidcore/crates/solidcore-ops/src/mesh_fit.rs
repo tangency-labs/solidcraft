@@ -109,7 +109,7 @@ pub fn repair_mesh(
     let repaired = repair::repair(&points, triangles, &stopped).map_err(|error| match error {
         RepairError::Cancelled => Error::Cancelled,
         RepairError::Limit => Error::Mesh(limit_refusal(triangles.len()).into()),
-        other => Error::Mesh(other.to_string().into()),
+        invalid @ RepairError::Invalid => Error::Mesh(invalid.to_string().into()),
     })?;
     let (points, triangles) = repaired.mesh.into_parts();
     Ok(MeshRepair {
