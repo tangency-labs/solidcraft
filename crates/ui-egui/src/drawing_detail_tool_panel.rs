@@ -24,7 +24,7 @@ fn shape_field(selected: &mut usize) -> Field<'_> {
     static NAMES: std::sync::LazyLock<[&'static str; 2]> = std::sync::LazyLock::new(|| LABELS.map(tr));
     Field::control(
         "drawing:detail:shape",
-        Control::Icons { leading: None, label: tr!("ui.drawing_detail.shape"), selected, labels: &*NAMES, icons: &SHAPE_ICONS },
+        Control::Icons { leading: None, label: tr!("ui.drawing_detail.shape"), selected, labels: &*NAMES, icons: &SHAPE_ICONS, off: None },
     )
 }
 
