@@ -4694,6 +4694,17 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
         Some(given) => insert_importer(s, p, given)?,
         None => None,
     };
+    // A STEP, IGES, FreeCAD or Rhino file no importer plugin claims is not a design: it is
+    // refused before anything reads it, naming the command that inserts it. Read as a design,
+    // only the design reader's first complaint came back. `reuse` still places one more
+    // occurrence of a link file.insert_step keeps to the file; without one it is refused below.
+    let reuse = p.get("reuse").and_then(Value::as_bool).unwrap_or(false);
+    let cad_file = given.filter(|given| importer.is_none() && solidcraft_io::is_step_path(given));
+    if let Some(given) = cad_file
+        && (!reuse || selection.is_some())
+    {
+        return Err(cad_file_refusal(given));
+    }
     if held.is_some() && p.get("format").is_some_and(|f| !f.is_null()) {
         return Err(bad(cmd, "`format` applies to a file an importer plugin reads, not to `document`"));
     }
@@ -4728,7 +4739,7 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
     // reused or new. A source that can't be read is told of when it is imported (or reused as is).
     let mut check_incomplete = false;
     let mut preread = match (&source, &importer) {
-        (Source::File(file), None) => match read_link(file, s.path.as_deref(), false) {
+        (Source::File(file), None) if cad_file.is_none() => match read_link(file, s.path.as_deref(), false) {
             Ok(bytes) => {
                 check_incomplete = !check_link_candidate(file, s.path.as_deref(), &bytes)?;
                 Some(bytes)
@@ -4765,7 +4776,7 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
     {
         return Err(bad(cmd, why));
     }
-    if p.get("reuse").and_then(Value::as_bool).unwrap_or(false) {
+    if reuse {
         // A design in memory has no file to be found by: every link to a file is another design.
         let existing = match &source {
             Source::File(file) => {
@@ -4837,6 +4848,9 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
                 },
             );
         }
+    }
+    if let Some(given) = cad_file {
+        return Err(cad_file_refusal(given));
     }
     let bytes = match selected_bytes.or_else(|| preread.take()) {
         Some(bytes) => bytes,
@@ -5042,6 +5056,26 @@ pub(super) fn insert_importer(s: &Session, p: &Value, given: &str) -> Result<Opt
         return Ok(None);
     }
     crate::plugin::importer_for(s, given, format)
+}
+
+/// Why `component.insert_design` does not take `given`, a STEP, IGES, FreeCAD or Rhino file that
+/// no importer plugin claims: SolidCraft reads it itself, through `file.insert_step`.
+fn cad_file_refusal(given: &str) -> EngineError {
+    let name = Path::new(given).file_name().map_or_else(|| given.to_string(), |n| n.to_string_lossy().into_owned());
+    let kind = if solidcraft_io::is_iges_path(given) {
+        "an IGES file".to_string()
+    } else if is_step_source(given) {
+        "a STEP file".to_string()
+    } else {
+        let extension = Path::new(given).extension().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
+        format!("a .{extension} CAD file")
+    };
+    bad(
+        "component.insert_design",
+        format!(
+            "{name} is {kind}: component.insert_design links a design (.sc, .json) or a file an installed importer plugin reads; insert it with file.insert_step, which takes `name` and `matrix` too"
+        ),
+    )
 }
 
 /// The options a link keeps: none (null) when an importer was given none.
@@ -7329,6 +7363,7 @@ fn remove_stale_body_properties(doc: &mut Document, feature: u64, removed: &[Str
     doc.appearances.bodies.retain(|name, _| !stale.contains(name.as_str()));
     doc.appearances.faces.retain(|face| !stale.contains(face.body.as_str()));
     doc.collision_shapes.retain(|name, _| !stale.contains(name.as_str()));
+    doc.massless_bodies.retain(|name| !stale.contains(name.as_str()));
     doc.print_faces.retain(|name, _| !stale.contains(name.as_str()));
     doc.plastic.assigned.retain(|name, _| !stale.contains(name.as_str()));
     for g in doc.browser_groups.iter_mut().filter(|g| g.folder == "bodies") {
