@@ -2629,6 +2629,27 @@ fn radical_piece(
     found
 }
 
+/// The piece `found` by the radical planes ([`radical_piece`]) where they decide it; where
+/// they do not ([`PieceBound::Unknown`]: a cone pair, or a skewed plane past its allowance),
+/// the shared certificate's (`certified`, [`quadric_pair_piece`]), as the pair would have it
+/// without the planes. A stop or cancel of the certificate passes through. Any other failure
+/// of it leaves the piece undecided, as the planes alone left it, so the certificate never
+/// refuses a pair the planes' subdivision decides; with a skewed plane (`skewed`) its failure
+/// passes through, as before.
+fn undecided_to_certificate(
+    found: PieceBound,
+    skewed: bool,
+    certified: impl FnOnce() -> Result<PieceBound>,
+) -> Result<PieceBound> {
+    match found {
+        PieceBound::Unknown => match certified() {
+            Err(e) if !skewed && !e.is_cancelled() => Ok(PieceBound::Unknown),
+            other => other,
+        },
+        found => Ok(found),
+    }
+}
+
 /// One radical plane's [`trace_quadric_piece`]. A skewed plane (two cylinders whose axes
 /// differ within rounding, [`quadric::Radical::is_skewed`]) holds the meeting only with an
 /// allowance near the edge: the bound found on the bare plane is found again with the plane
@@ -4846,16 +4867,15 @@ pub fn local_extension_reach_across(
                         // one tangent to a kept one is not decided there)
                         _ => {
                             if let Some(planes) = quadric::Radical::planes(q, r, false) {
-                                // a skewed plane's piece it does not decide goes to the
-                                // certificate, as the pair would without the plane
+                                // a piece the planes do not decide goes to the certificate,
+                                // as the pair would without the planes
                                 let skewed = planes.iter().any(quadric::Radical::is_skewed);
-                                let piece = |over, mid, dt| match radical_piece(
-                                    over, mid, dt, &planes, tolerance,
-                                ) {
-                                    PieceBound::Unknown if skewed => {
-                                        quadric_pair_piece(k, over, mid, dt, a, c)
-                                    }
-                                    found => Ok(found),
+                                let piece = |over, mid, dt| {
+                                    undecided_to_certificate(
+                                        radical_piece(over, mid, dt, &planes, tolerance),
+                                        skewed,
+                                        || quadric_pair_piece(k, over, mid, dt, a, c),
+                                    )
                                 };
                                 let (reach, apart, crosses) =
                                     pieces(&piece, bounds, pair, surfaces.as_deref())?;
@@ -8843,6 +8863,52 @@ mod tests {
                         other => panic!("{other:?}"),
                     }
                 }
+            }
+        }
+    }
+
+    /// A piece the radical planes leave undecided goes to the certificate whatever the planes
+    /// (a cone pair's as well as a skewed one's), and takes its answer: a bound, apart, or
+    /// still undecided. A piece the planes decide never reaches it. A failure of the
+    /// certificate leaves the piece undecided, except a cancel, and except with a skewed plane,
+    /// whose failure passed through before.
+    #[test]
+    fn an_undecided_radical_piece_falls_back_to_the_certificate() {
+        let value = PieceBound::Value {
+            upper: 2.0,
+            lower: 1.0,
+            crosses: true,
+        };
+        let failed = || Err(SolidError::invalid_input("certificate", "failed"));
+        let cancelled = || Err(SolidError::cancelled("certificate"));
+        for skewed in [false, true] {
+            let mut asked = 0;
+            let mut certified = |answer: PieceBound| {
+                asked += 1;
+                Ok(answer)
+            };
+            for answer in [value, PieceBound::Apart, PieceBound::Unknown] {
+                let got =
+                    undecided_to_certificate(PieceBound::Unknown, skewed, || certified(answer));
+                assert_eq!(got.unwrap(), answer, "{skewed}");
+            }
+            for found in [value, PieceBound::Apart] {
+                let got =
+                    undecided_to_certificate(found, skewed, || certified(PieceBound::Unknown));
+                assert_eq!(got.unwrap(), found, "{skewed}");
+            }
+            assert_eq!(asked, 3, "only the undecided pieces asked the certificate");
+            let error =
+                undecided_to_certificate(PieceBound::Unknown, skewed, cancelled).unwrap_err();
+            assert!(error.is_cancelled(), "{error}");
+            let after_failure = undecided_to_certificate(PieceBound::Unknown, skewed, failed);
+            if skewed {
+                assert!(after_failure.is_err());
+            } else {
+                assert!(
+                    matches!(after_failure, Ok(PieceBound::Unknown)),
+                    "{after_failure:?}"
+                );
             }
         }
     }
