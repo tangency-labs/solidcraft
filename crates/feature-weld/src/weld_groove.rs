@@ -1397,16 +1397,22 @@ fn build(
     // butt plates too far apart at the root to be a groove weld (a plate moved 1 m away): past
     // W30's butt gap band; under it the gap is kept as modelled and filled (the plates' own gap,
     // not one asked)
-    if butt
-        && !joint.through
-        && let (Some(lf), Some(ll), Some(rf), Some(rl)) = (walls[0].first(), walls[0].last(), walls[1].first(), walls[1].last())
-        && let Some(opening) = span(ends(ll).1, ends(rl).1)
-    {
-        let thinner = (ends(lf).0.y - ends(ll).1.y).abs().min((ends(rf).0.y - ends(rl).1.y).abs());
-        let limit = crate::weld_tolerance::butt_gap_past(thinner);
-        if opening > limit + tol {
-            return Err(GrooveRefusal::RootOpeningPastLimit { opening, limit });
+    // the walls no farther apart at the root than a groove weld can bridge: twice the thinner
+    // plate, at most 20 mm; the middle's here, a lofted groove's ends below (#35749)
+    let within_cap = |left: &[Seg2], right: &[Seg2]| -> Result<()> {
+        if let (Some(lf), Some(ll), Some(rf), Some(rl)) = (left.first(), left.last(), right.first(), right.last())
+            && let Some(opening) = span(ends(ll).1, ends(rl).1)
+        {
+            let thinner = (ends(lf).0.y - ends(ll).1.y).abs().min((ends(rf).0.y - ends(rl).1.y).abs());
+            let limit = crate::weld_tolerance::butt_gap_past(thinner);
+            if opening > limit + tol {
+                return Err(GrooveRefusal::RootOpeningPastLimit { opening, limit });
+            }
         }
+        Ok(())
+    };
+    if butt && !joint.through {
+        within_cap(&walls[0], &walls[1])?;
     }
     let fill = fill_of(left_wall, right_wall, depth_normal, options)?;
     let mut own: Vec<WeldNote> = Vec::new();
@@ -1434,6 +1440,11 @@ fn build(
                 let Some([l, r]) = piece_walls(picks, joint.parts, false, &joint.reads, &end, &mut why)? else {
                     return Err(GrooveRefusal::GrooveFaceNotStraight { part, face });
                 };
+                // the loft runs between the two ends: an end opening past the cap is refused as
+                // the middle is (#35749)
+                if butt {
+                    within_cap(&l, &r)?;
+                }
                 let [x, y, z] = end.at(Vec2::new(0.0, 0.0), u);
                 sections.push((Plane { origin: Vec3::new(x, y, z), ..frame }, fill_of(&l, &r, depth_normal, options)?.region));
             }
