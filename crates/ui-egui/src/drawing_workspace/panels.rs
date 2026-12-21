@@ -1353,11 +1353,22 @@ pub(super) struct SheetNotice {
 }
 
 fn change_sheet(app: &mut SolveApp, sheet: u64, key: &str, value: Value) {
-    let mut params = json!({"sheet": ids::encode(sheet)});
+    let mut params = json!({});
     params[key] = value;
+    set_sheet(app, sheet, params);
+}
+
+pub(super) fn set_sheet(app: &mut SolveApp, sheet: u64, mut params: Value) -> bool {
+    params["sheet"] = json!(ids::encode(sheet));
     match app.run("drawing.sheet.set", params) {
-        Ok(reply) => note_outside(app, sheet, &reply),
-        Err(error) => app.set_status(error, true),
+        Ok(reply) => {
+            note_outside(app, sheet, &reply);
+            true
+        }
+        Err(error) => {
+            app.set_status(error, true);
+            false
+        }
     }
 }
 
@@ -1429,10 +1440,22 @@ pub(super) fn sheet_settings(app: &mut SolveApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
     super::inset(ui, |ui| {
         ui.spacing_mut().item_spacing.y = t.space_2;
+        let owner = (app.session.uid, drawing.id, sheet.id);
+        if let Some(mut editor) = app.drawing_workspace.margins.take()
+            && editor.owner == owner
+            && let Some(border) = &sheet.border
+        {
+            sheet_notice(app, ui, &drawing, sheet);
+            // A view picked in the notice opens its own editor, which closes this panel and the margins with it.
+            if app.drawing_workspace.settings_open && !editor.show(app, ui, border) {
+                app.drawing_workspace.margins = Some(editor);
+            }
+            return;
+        }
         super::sheet_settings_actions(app, ui);
         ui_kit::settings_form(ui, t.form_label_width + t.space_24, |ui| {
             sheet_notice(app, ui, &drawing, sheet);
-            sheet_fields(app, ui, sheet);
+            sheet_fields(app, ui, sheet, owner);
             length_format_fields(app, ui, &drawing);
             tangent_edges_field(app, ui, &drawing);
             title_block_design_field(app, ui, &drawing, sheet);
@@ -1576,7 +1599,7 @@ fn sheet_scale_field(app: &mut SolveApp, ui: &mut egui::Ui, sheet: &Sheet) {
     }
 }
 
-fn sheet_fields(app: &mut SolveApp, ui: &mut egui::Ui, sheet: &Sheet) {
+fn sheet_fields(app: &mut SolveApp, ui: &mut egui::Ui, sheet: &Sheet, owner: (u64, u64, u64)) {
     let context = ui.ctx().clone();
     let name_id = ui.make_persistent_id(("sheet_settings_name", app.session.uid, sheet.id));
     let mut name = context.data(|data| data.get_temp::<String>(name_id)).unwrap_or_else(|| sheet.name.clone());
@@ -1661,6 +1684,14 @@ fn sheet_fields(app: &mut SolveApp, ui: &mut egui::Ui, sheet: &Sheet) {
     sheet_scale_field(app, ui, sheet);
     next_sheet_section(ui, "ui.drawing_panel.border_title");
     paper_border(ui, Some(sheet.sheet), sheet.border.as_ref());
+    if let Some(border) = &sheet.border {
+        let edit = ui_kit::button(ui, tr!("ui.drawing_settings.edit_margins"), Button::Normal);
+        crate::scenario::publish_target("drawing:margins:edit", edit.rect);
+        crate::scenario::publish_rect("drawing:margins:viewport", ui.clip_rect());
+        if edit.clicked() {
+            app.drawing_workspace.margins = Some(super::margins::Editor::new(owner, border));
+        }
+    }
     let built_in = tr!("ui.drawing_panel.built_in");
     let none = tr!("ui.drawing_panel.none");
     let compact = tr!("ui.drawing_panel.compact");

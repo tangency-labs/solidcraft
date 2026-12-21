@@ -1693,3 +1693,24 @@ fn a_kernel_switch_builds_the_designs_again_off_the_window_thread() {
     assert!(!std::sync::Arc::ptr_eq(&hidden, &h.app.session.model.state()), "the design shown again was not built anew");
     h.step(&json!({"expect":{"bodies":1,"volume":1000}})).unwrap();
 }
+
+/// An Undo offered by an earlier notice is dropped when OK adopts a computed result: left up, its
+/// button would undo what the dialog just made.
+#[test]
+fn ok_that_adopts_a_computed_result_drops_an_earlier_notices_undo() {
+    for wait in [None, Some(Duration::ZERO)] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.apply_off_thread = wait;
+        h.app.start("gear.insert");
+        h.frames(2);
+        h.app.set_status("an earlier move", false);
+        h.app.status_undo = true;
+        h.step(&json!({"key": "Enter"})).unwrap();
+        until_applied(&mut h);
+        assert!(h.app.dialog.is_none(), "{wait:?}: OK did not apply: {:?}", h.app.dialog);
+        h.step(&json!({"expect": {"bodies": 1}})).unwrap();
+        assert!(!h.app.status_undo, "{wait:?}: the earlier Undo is still offered: {:?}", h.app.status);
+        assert!(!h.app.status.as_ref().is_some_and(|(text, ..)| text.contains("an earlier move")), "{wait:?}: {:?}", h.app.status);
+    }
+}
