@@ -10,8 +10,12 @@
 //! moves (u, v) by no more than their rounding, or once a step within the square root of the
 //! rounding no longer halves the one before (Newton's quadratic steps have reached the noise of
 //! the evaluations, which dither (u, v) in their last bits), and is refused (`NotConverged`) past
-//! the cap.
-//! Nothing is sampled, and the steps are a function of the inputs alone.
+//! the cap. A step that stops where the Hessian is not positive may sit on a maximum or a saddle
+//! of the distance (a point on a cylinder's seam searched from the middle of the face's box, the
+//! opposite side of the circle, #30531): there the iteration goes on from the least distance along
+//! the Hessian's direction of negative curvature ([`leave_saddle_along`]), and stops there when
+//! that direction gives no fall.
+//! Nothing is sampled but that line's search, and the steps are a function of the inputs alone.
 //!
 //! Not upstream. Deviations: none (no upstream counterpart). No recursion.
 
@@ -25,6 +29,7 @@ use crate::surface::face_surface::FaceSurface;
 use crate::surface::implicit::{ClassSurface, Implicit};
 use crate::surface::procedural_blend::exact::ExactClass;
 use crate::surface::procedural_blend::BlendRef;
+use crate::surface::surface_point_solve::p3::{leave_saddle_along, SaddlePartials};
 
 const OP_NORMAL: &str = "surface::face_evaluation::normal";
 const OP_NEAREST: &str = "surface::face_evaluation::nearest";
@@ -192,7 +197,8 @@ pub fn nearest(k: &Kernel, f: &FaceSurface, p: Point3, guess: [f64; 2]) -> Resul
         let (a, b, c) = (guu + r.dot(suu), guv + r.dot(suv), gvv + r.dot(svv));
         let det = a * c - b * b;
         // Newton where the Hessian is positive, else Gauss-Newton (the first fundamental form)
-        let (a, b, c, det) = if det > 0.0 && a > 0.0 && det.is_finite() {
+        let newton = det > 0.0 && a > 0.0 && det.is_finite();
+        let (a, b, c, det) = if newton {
             (a, b, c, det)
         } else {
             (guu, guv, gvv, guu * gvv - guv * guv)
@@ -212,7 +218,25 @@ pub fn nearest(k: &Kernel, f: &FaceSurface, p: Point3, guess: [f64; 2]) -> Resul
         let settled =
             size <= 4.0 * f64::EPSILON || (size <= f64::EPSILON.sqrt() && size >= 0.5 * last);
         last = size;
+        let here = uv;
         uv = next;
+        if settled && !newton {
+            // not a minimum where the Hessian is not positive: on from the least distance along
+            // its direction of negative curvature, where that falls
+            let at = SaddlePartials {
+                gap: r,
+                su,
+                sv,
+                suu,
+                suv,
+                svv,
+            };
+            if let Some(to) = leave_saddle_along(k, &f.surface, &f.uv_domain, p, here, 0.0, &at)? {
+                uv = to;
+                last = f64::INFINITY;
+                continue;
+            }
+        }
         if settled {
             let point = f.surface.evaluate_point(k, uv)?;
             return Ok(Nearest {

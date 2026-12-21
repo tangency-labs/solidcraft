@@ -2,6 +2,7 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use solidcraft_doc::ids::ObjectId;
 
 /// Add a note on every bend of a sheet-metal body, as one undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -17,7 +18,8 @@ pub struct BendNotesAddParams {
 pub struct BendNotesAdded {
     pub body: String,
     /// The new notes' ids, in the bend table's order. A bend that already has a note gets none.
-    pub notes: Vec<u64>,
+    #[schemars(with = "Vec<u64>")]
+    pub notes: Vec<ObjectId>,
 }
 
 /// Move a bend note's label. What is left out stays as it is.
@@ -37,7 +39,8 @@ pub struct BendNotePlaceParams {
 /// The result of `bend_note.place`.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct BendNotePlaced {
-    pub id: u64,
+    #[schemars(with = "u64")]
+    pub id: ObjectId,
     /// The offset, left out at the default place.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub at: Option<[f64; 3]>,
@@ -54,7 +57,8 @@ pub struct BendNoteDeleteParams {
 /// The result of `bend_note.delete`.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct BendNoteDeleted {
-    pub deleted: u64,
+    #[schemars(with = "u64")]
+    pub deleted: ObjectId,
 }
 
 /// List the design's bend notes (takes nothing).
@@ -65,7 +69,8 @@ pub struct BendNoteListParams {}
 /// One bend note as `bend_note.list` gives it.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct BendNoteItem {
-    pub id: u64,
+    #[schemars(with = "u64")]
+    pub id: ObjectId,
     pub component: u64,
     pub body: String,
     /// The bend's inner face, by persistent name.
