@@ -9,7 +9,7 @@ use solidcraft_feature_fabrication::overhang::{Settings, report_body};
 use solidcraft_geom::prelude::*;
 
 use super::CommandSpec;
-use crate::params::{bad, bool_, direction3, num, str_, vec3};
+use crate::params::{bad, bool_, direction3, num, num_any, str_, vec3};
 use crate::schema::{TypedContract, output_schema_for, surface_analysis as contract};
 use crate::{ContinuitySeam, Result, Session, SurfaceAnalysis, kernel};
 
@@ -246,7 +246,7 @@ fn turn_on(s: &mut Session, p: &Value, a: SurfaceAnalysis) -> Option<contract::A
 }
 
 fn zebra(s: &mut Session, p: &Value) -> Result<Value> {
-    let stripes = num(p, "stripes").unwrap_or(12.0);
+    let stripes = num_any(p, "stripes").unwrap_or(12.0);
     if !(stripes.is_finite() && (1.0..=200.0).contains(&stripes)) {
         return Err(bad("inspect.zebra", "`stripes` must be 1…200"));
     }
@@ -259,7 +259,7 @@ fn draft(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v) => direction3(v).and_then(Vec3::normalized).ok_or_else(|| bad(cmd, "`pull` must be a non-zero [x,y,z]"))?,
         None => Vec3::Z,
     };
-    let angle = num(p, "angle").unwrap_or(1.0);
+    let angle = num_any(p, "angle").unwrap_or(1.0);
     if !(angle.is_finite() && (0.0..90.0).contains(&angle)) {
         return Err(bad(cmd, "`angle` must be 0…90 degrees"));
     }
@@ -348,7 +348,8 @@ fn overhang_report(s: &mut Session, p: &Value) -> Result<Value> {
         angle_tolerance_deg: settings.angle_tolerance_deg,
         effective_angle_deg: settings.effective_angle_deg(),
         plate_level_mm,
-        total_area_mm2: faces.iter().map(|f| f.area_mm2).sum(),
+        // An empty f64 sum is -0.0, which the report would print as "-0.0"; an area total is never negative.
+        total_area_mm2: faces.iter().map(|f| f.area_mm2).sum::<f64>().abs(),
         face_count: faces.len(),
         steepest_angle_deg: steepest.map(|f| f.steepest_angle_deg),
         steepest_point_mm: steepest.map(|f| f.steepest_point_mm),
@@ -1766,6 +1767,22 @@ mod tests {
 
     fn boxed(s: &mut Session, size: f64) {
         s.execute("solid.box", &json!({"length": size, "width": size, "height": size})).unwrap();
+    }
+
+    /// A number of 1e9 or more for the stripes or the draft angle meets the range check, instead of
+    /// being replaced by the default.
+    #[test]
+    fn a_huge_zebra_stripe_count_or_draft_angle_is_refused_not_replaced_by_the_default() {
+        let mut s = Session::default();
+        boxed(&mut s, 10.0);
+        for (id, key, message) in
+            [("inspect.zebra", "stripes", "`stripes` must be 1…200"), ("inspect.draft", "angle", "`angle` must be 0…90 degrees")]
+        {
+            for huge in [json!(1e9), json!(1e12), json!(1e300), json!(-1e12)] {
+                let e = s.execute(id, &json!({key: huge})).unwrap_err().to_string();
+                assert!(e.contains(message), "{id} {key} {huge}: {e}");
+            }
+        }
     }
 
     #[test]

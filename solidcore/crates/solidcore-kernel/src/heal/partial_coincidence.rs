@@ -216,6 +216,10 @@ fn face_has_missing_seam(k: &Kernel, b: &mut Brep, f: FaceId) -> bool {
 /// tolerance checks (not upstream, #32995): most candidates are refused by `op` itself, and the
 /// local check of `b` before each one was most of the heal's time on a body with many of them.
 /// For a kept edit, `b` is put back as it was to make them, and the edit put back again after.
+/// What those checks write to `b` (a missing UV trim they make, an edge tolerance they raise)
+/// is therefore kept only when the edit is refused: a kept edit is the body `op` left, where
+/// the checks made before `op` used to leave their trims and raises under it (an `exchange`
+/// result change).
 fn try_with_rollback<F>(
     k: &mut Kernel,
     b: &mut Brep,
@@ -296,9 +300,9 @@ where
     })();
     // (an error here is the one the checks before `op` returned, with `b` as it came in)
     let (before_edges, before_local, before_state) = before?;
-    // The checks may have made a missing UV trim on `b` and raised an edge's tolerance; the
-    // edit keeps what they made, so a raise past the caps refuses it, as it did when they ran
-    // before the edit. (`b` stays as the checks left it, as then.)
+    // The checks may have made a missing UV trim on `b` and raised an edge's tolerance. A
+    // raise past the caps refuses the edit, as it did when they ran before it, and `b` stays
+    // as the checks left it. A kept edit is put back below as `op` left it, without them.
     if !tol_snap.verify_no_growth(b)? {
         return Ok(false);
     }
