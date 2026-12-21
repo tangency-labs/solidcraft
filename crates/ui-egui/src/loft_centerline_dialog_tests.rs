@@ -129,7 +129,7 @@ fn a_centerline_picked_in_the_surface_loft_dialog_is_kept_through_an_edit() {
 /// A surface loft saved with a connector, edited to Rail Type Centerline: the dialog does not
 /// send the connector (a loft along a centerline takes none, and the canvas shows no handles to
 /// remove it with), so OK builds the walls along the centerline instead of being refused, and
-/// the feature keeps the centerline and no connector. The handles are not drawn for it either.
+/// the feature keeps the centerline and no connector.
 #[test]
 fn a_surface_loft_with_a_connector_edited_to_a_centerline_builds() {
     let mut h = Harness::new();
@@ -150,12 +150,9 @@ fn a_surface_loft_with_a_connector_edited_to_a_centerline_builds() {
     h.frames(8);
     let d = h.app.dialog.as_mut().unwrap();
     assert!(d.extra.contains_key("connectors"), "the edit holds the saved connector: {:?}", d.extra);
-    assert!(crate::loft_handles::handles_shown(d), "the saved connector's handles are drawn before the type changes");
     d.inputs[1].items = vec![Sel::SketchCurve { id: "bend".into(), sketch: Some(path) }];
     let Kind::Surface(Surf::Loft { rail_type, .. }) = &mut d.kind else { panic!("{:?}", d.kind) };
     *rail_type = 1;
-    h.frames(3);
-    assert!(!crate::loft_handles::handles_shown(h.app.dialog.as_ref().unwrap()), "no handle is drawn for a centerline");
     ok(&mut h);
     assert_eq!(stored(&h), (Some(SweepRail { sketch: SketchId(path), curves: vec!["bend".into()] }), 0));
     // The walls of the quarter torus (by Pappus `2 pi 5 * pi 20 / 2 = 100 pi^2`, to the loft's

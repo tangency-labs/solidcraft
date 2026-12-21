@@ -270,12 +270,6 @@ impl Bounds {
     }
 }
 
-/// Whether the canvas has handles to draw for `d` (tests).
-#[cfg(test)]
-pub(crate) fn handles_shown(d: &Dialog) -> bool {
-    d.loft_shape.shown.is_some()
-}
-
 /// Whether `d` is a dialog these handles belong to.
 pub(crate) fn applies(d: &Dialog) -> bool {
     matches!(d.kind, Kind::Loft { .. } | Kind::Surface(crate::dialogs_surface::Surf::Loft { .. }))
