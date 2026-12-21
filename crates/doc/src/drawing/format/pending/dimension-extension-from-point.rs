@@ -1,7 +1,7 @@
 //! A linear, length, flat length, chain or baseline dimension's extension lines now start past a
 //! visible edge in line with them (#32542). An older drawing's such dimensions are marked
 //! `extension_from_point` as it opens, so they keep starting at a gap from their points and the
-//! drawing draws as it did. A dimension placed from now on saves no mark. The last release (v0.68.0)
+//! drawing draws as it did. A dimension placed from now on saves no mark. The last release (v0.69.0)
 //! doesn't know the key: it warns about the newer format, sets aside only the marked dimensions,
 //! keeps them through a save, and opens the rest.
 use serde_json::Value;
