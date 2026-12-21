@@ -4,7 +4,7 @@
 //! Deviations: no upstream counterpart. No recursion; all walks are source-count bounded.
 
 use solidcore_kernel::math::det;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 
 use solidcore_kernel::curve::curve::Curve;
@@ -94,6 +94,7 @@ pub(super) fn build(
             }
         }
     }
+    split_touching_loop_groups(k, mesh, &mut groups, &mut planes)?;
     let mut uses = BTreeMap::<(usize, (u32, u32)), Vec<(u32, u32)>>::new();
     for (i, &t) in mesh.triangles.iter().enumerate() {
         let g = groups
@@ -603,4 +604,178 @@ fn face_loops(
         std::mem::swap(first, outer_loop);
     }
     Ok(loops)
+}
+
+/// Split any planar triangle group whose boundary has a vertex with out-degree >= 2.
+///
+/// Two boundary loops of one face (outer boundary touching a hole, or two holes touching each
+/// other) share a vertex iff that vertex starts at least two boundary edges of the group. Because
+/// an oriented triangle emits at most one outgoing edge from any vertex, two outgoing boundary
+/// edges at the same vertex always belong to two distinct triangles `t1 != t2`. Simultaneous
+/// two-source BFS from `t1` and `t2` over the group's interior edges partitions the group into
+/// strictly smaller edge-connected subgroups until every subgroup has boundary out-degree <= 1
+/// everywhere, so no rebuilt face can have loops sharing a vertex (#34774).
+fn split_touching_loop_groups(
+    k: &Kernel,
+    mesh: &TriMesh,
+    groups: &mut [Option<usize>],
+    planes: &mut Vec<(Vec3, f64)>,
+) -> Result<()> {
+    let initial_groups = planes.len();
+    let mut by_group = vec![Vec::new(); initial_groups];
+    for (tri_idx, group) in groups.iter().enumerate() {
+        let g = group.ok_or_else(|| invalid("missing facet group"))?;
+        by_group
+            .get_mut(g)
+            .ok_or_else(|| invalid("missing facet group"))?
+            .push(tri_idx);
+    }
+    for (g, tris) in by_group.into_iter().enumerate() {
+        k.check_cancelled("reconstruct mesh")?;
+        let Some((t1, t2)) = first_pinch_seeds(mesh, &tris)? else {
+            continue;
+        };
+        let plane = *planes
+            .get(g)
+            .ok_or_else(|| invalid("missing facet plane"))?;
+        let mut pending = VecDeque::new();
+        pending.push_back((tris, Some((t1, t2))));
+        let mut finished = Vec::new();
+        while let Some((comp, cached_seeds)) = pending.pop_front() {
+            k.check_cancelled("reconstruct mesh")?;
+            let seeds = match cached_seeds {
+                Some(pair) => Some(pair),
+                None => first_pinch_seeds(mesh, &comp)?,
+            };
+            let Some((seed_a, seed_b)) = seeds else {
+                finished.push(comp);
+                continue;
+            };
+            let adj = interior_adjacency(mesh, &comp)?;
+            let mut side_of = BTreeMap::<usize, u8>::new();
+            let mut queue = VecDeque::new();
+            side_of.insert(seed_a, 0);
+            side_of.insert(seed_b, 1);
+            queue.push_back(seed_a);
+            queue.push_back(seed_b);
+            while let Some(cur) = queue.pop_front() {
+                let Some(&side) = side_of.get(&cur) else {
+                    continue;
+                };
+                for &nxt in adj.get(&cur).into_iter().flatten() {
+                    if let std::collections::btree_map::Entry::Vacant(slot) = side_of.entry(nxt) {
+                        slot.insert(side);
+                        queue.push_back(nxt);
+                    }
+                }
+            }
+            let mut side_a = Vec::new();
+            let mut side_b = Vec::new();
+            for &tri in &comp {
+                if side_of.get(&tri).copied() == Some(1) {
+                    side_b.push(tri);
+                } else {
+                    side_a.push(tri);
+                }
+            }
+            if side_a.is_empty() || side_b.is_empty() {
+                finished.push(comp);
+                continue;
+            }
+            for piece in connected_subgroups(&side_a, &adj)
+                .into_iter()
+                .chain(connected_subgroups(&side_b, &adj))
+            {
+                pending.push_back((piece, None));
+            }
+        }
+        // Keep the first piece on the original group id; give each extra piece a fresh group id.
+        for piece in finished.into_iter().skip(1) {
+            let new_group = planes.len();
+            planes.push(plane);
+            for tri in piece {
+                *groups
+                    .get_mut(tri)
+                    .ok_or_else(|| invalid("missing facet group"))? = Some(new_group);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Find two distinct triangles in `tris` that each own an outgoing boundary edge from the same
+/// vertex, or `None` if every boundary vertex of `tris` has out-degree <= 1.
+fn first_pinch_seeds(mesh: &TriMesh, tris: &[usize]) -> Result<Option<(usize, usize)>> {
+    let mut edge_uses = BTreeMap::<(u32, u32), Vec<((u32, u32), usize)>>::new();
+    for &tri in tris {
+        for (a, b) in sides(triangle(mesh, tri)?) {
+            edge_uses
+                .entry((a.min(b), a.max(b)))
+                .or_default()
+                .push(((a, b), tri));
+        }
+    }
+    let mut first_out = BTreeMap::<u32, usize>::new();
+    for entries in edge_uses.values() {
+        if let &[(side, tri)] = entries.as_slice() {
+            if let Some(&prev) = first_out.get(&side.0) {
+                if prev != tri {
+                    return Ok(Some((prev, tri)));
+                }
+            } else {
+                first_out.insert(side.0, tri);
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Build the dual adjacency of triangles in `tris` across edges shared inside `tris`.
+fn interior_adjacency(mesh: &TriMesh, tris: &[usize]) -> Result<BTreeMap<usize, Vec<usize>>> {
+    let mut edge_tris = BTreeMap::<(u32, u32), Vec<usize>>::new();
+    for &tri in tris {
+        for (a, b) in sides(triangle(mesh, tri)?) {
+            edge_tris.entry((a.min(b), a.max(b))).or_default().push(tri);
+        }
+    }
+    let mut adj = BTreeMap::<usize, Vec<usize>>::new();
+    for incident in edge_tris.values() {
+        if incident.len() < 2 {
+            continue;
+        }
+        for (i, &u) in incident.iter().enumerate() {
+            for &v in incident.iter().skip(i + 1) {
+                if u != v {
+                    adj.entry(u).or_default().push(v);
+                    adj.entry(v).or_default().push(u);
+                }
+            }
+        }
+    }
+    Ok(adj)
+}
+
+/// Split `subset` into edge-connected components using `adj`.
+fn connected_subgroups(subset: &[usize], adj: &BTreeMap<usize, Vec<usize>>) -> Vec<Vec<usize>> {
+    let members: BTreeSet<usize> = subset.iter().copied().collect();
+    let mut seen = BTreeSet::new();
+    let mut components = Vec::new();
+    for &seed in subset {
+        if !seen.insert(seed) {
+            continue;
+        }
+        let mut comp = Vec::new();
+        let mut queue = VecDeque::new();
+        queue.push_back(seed);
+        while let Some(cur) = queue.pop_front() {
+            comp.push(cur);
+            for &nxt in adj.get(&cur).into_iter().flatten() {
+                if members.contains(&nxt) && seen.insert(nxt) {
+                    queue.push_back(nxt);
+                }
+            }
+        }
+        components.push(comp);
+    }
+    components
 }
