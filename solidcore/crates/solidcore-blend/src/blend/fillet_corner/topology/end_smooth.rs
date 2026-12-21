@@ -196,6 +196,17 @@ fn end_cap(k: &Kernel, target: &mut Brep, at: &EndAt) -> Result<Vec3> {
 ///
 /// # Errors
 /// Those of the edge queries and the binormal evaluations.
+fn crease_exceeds_angle(n0: Vec3, n1: Vec3, b0: Vec3, b1: Vec3, angle_rad: f64) -> bool {
+    if n0.dot(n1) < 0.0 {
+        return true;
+    }
+    let off = b1.dot(n0).abs().max(b0.dot(n1).abs());
+    if !off.is_finite() {
+        return false;
+    }
+    det::asin(off.min(1.0)) > angle_rad
+}
+
 fn is_crease_at(
     k: &Kernel,
     target: &mut Brep,
@@ -228,11 +239,7 @@ fn is_crease_at(
     ) else {
         return Ok(false);
     };
-    if n0.dot(n1) < 0.0 {
-        return Ok(true);
-    }
-    let off = b1.dot(n0).abs().max(b0.dot(n1).abs());
-    Ok(det::asin(off) > angle_rad)
+    Ok(crease_exceeds_angle(n0, n1, b0, b1, angle_rad))
 }
 
 /// Why a blended edge use at a smooth vertex without a face is the kernel's fault.
@@ -959,4 +966,58 @@ pub(crate) fn cap_plane_through(
     let mut plane = Plane::new(origin, x, y, Vec2::new(1.0, 1.0), &uv_domain);
     plane.make_nurb()?;
     Ok(Surface::from(plane))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crease_exceeds_angle_clamps_unit_dot_overshoot() {
+        let n0 = Vec3::new(1.0, 1.0, 1.0).unitize().unwrap();
+        let n1 = Vec3::new(1.0, -1.0, 0.0).unitize().unwrap();
+        let b0 = n1;
+        let b1 = n0;
+        assert!(n0.dot(n1) >= 0.0, "expected non-negative normal dot");
+        assert!(b1.dot(n0) > 1.0, "expected 1-ULP overshoot on dot product");
+        assert!(crease_exceeds_angle(n0, n1, b0, b1, 1.0_f64.to_radians()));
+
+        // Smooth edge: parallel normals, opposite binormals orthogonal to normals.
+        assert!(!crease_exceeds_angle(
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(-1.0, 0.0, 0.0),
+            1.0_f64.to_radians(),
+        ));
+
+        // Obtuse edge (> 90 deg) is always a crease.
+        assert!(crease_exceeds_angle(
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(0.0, -0.5, -0.5).unitize().unwrap(),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            80.0_f64.to_radians(),
+        ));
+
+        // Moderate 30 deg crease.
+        let a = 30.0_f64.to_radians();
+        let (s, c) = (det::sin(a), det::cos(a));
+        let n_tilted = Vec3::new(s, 0.0, c);
+        let b_tilted = Vec3::new(-c, 0.0, s);
+        assert!(crease_exceeds_angle(
+            Vec3::new(0.0, 0.0, 1.0),
+            n_tilted,
+            Vec3::new(1.0, 0.0, 0.0),
+            b_tilted,
+            10.0_f64.to_radians(),
+        ));
+        assert!(!crease_exceeds_angle(
+            Vec3::new(0.0, 0.0, 1.0),
+            n_tilted,
+            Vec3::new(1.0, 0.0, 0.0),
+            b_tilted,
+            45.0_f64.to_radians(),
+        ));
+    }
 }
