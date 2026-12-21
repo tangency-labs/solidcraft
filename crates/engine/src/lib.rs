@@ -79,6 +79,7 @@ pub mod title_block_text;
 pub mod usage;
 pub mod view;
 mod view_context;
+pub mod weld_beads;
 
 use solidcraft_geom::prelude::*;
 use std::sync::{Arc, Weak};
@@ -1277,9 +1278,6 @@ impl Preview {
     }
 }
 
-/// The world [`Session::drawn_world_state`] drew the beads on, the beads, and the world with them.
-type DrawnWorld = (Arc<solidcraft_doc::ModelState>, Arc<[solidcraft_doc::ModelBody]>, Arc<solidcraft_doc::ModelState>);
-
 /// Prepared world geometry depends on design/model identity and placement context, not
 /// selection or the view revision. Retained Arcs prevent pointer reuse after a design closes.
 #[derive(Clone)]
@@ -1650,7 +1648,7 @@ pub struct Session {
     /// document and model untouched.
     visibility_revision: u64,
     /// [`Document::browser_stamp`] when the browser's groups and order were last checked.
-    browser_stamp: [u64; 6],
+    browser_stamp: [u64; 7],
     /// The open-session design identity for programs that follow it (`document.revision`).
     pub document_id: String,
     /// The current plugin revision, outside authored data and undo snapshots.
@@ -1796,9 +1794,8 @@ pub struct Session {
     deferred_edits: Vec<u64>,
     deferred_dirty: bool,
     world_cache: std::sync::Mutex<Option<WorldCache>>,
-    /// The world the beads were last drawn on, the beads, and that world with them
-    /// ([`Session::drawn_world_state`] of a design with occurrences).
-    drawn_cache: std::sync::Mutex<Option<DrawnWorld>>,
+    /// The welds' beads in the view (display only), shared with this session's copies.
+    weld_beads: Arc<std::sync::Mutex<weld_beads::WeldBeads>>,
     overhang_plate: std::sync::Mutex<Option<view::OverhangPlate>>,
     /// The design the joints were last solved for, as the solve left it, and the model it read
     /// (see [`Session::solve_joints`]).
@@ -1821,6 +1818,9 @@ pub struct Session {
     opacity_base: Arc<solidcraft_doc::display_opacity::DisplayOpacity>,
     /// The bodies of disabled placements ([`Session::body_disabled`]).
     disabled_cache: std::sync::Mutex<Option<occurrences::DisabledCache>>,
+    /// The view before the last Swap Shown and Hidden and the one it left
+    /// (`browser.swap_visibility`), for a second swap to put back exactly. Not saved.
+    pub(crate) swap_memory: Option<Box<cmd::browser::SwapMemory>>,
     /// [`Session::design_hidden`]'s last answer (#22107).
     design_hidden_cache: std::sync::Mutex<Option<occurrences::DesignHiddenCache>>,
     /// The hidden joints, folders and bodies of the view, as sets: the browser asks about every
@@ -2803,7 +2803,7 @@ impl Session {
             log: Vec::new(),
             revision: 1,
             visibility_revision: 0,
-            browser_stamp: [0; 6],
+            browser_stamp: [0; 7],
             document_id,
             design_revision: solidcraft_doc::ids::new_design_revision(),
             design_state,
@@ -2842,7 +2842,7 @@ impl Session {
             drag_preview: None,
             play_preview: None,
             world_cache: Default::default(),
-            drawn_cache: Default::default(),
+            weld_beads: Default::default(),
             overhang_plate: Default::default(),
             joints_settled: None,
             joint_issues: Default::default(),
@@ -2852,6 +2852,7 @@ impl Session {
             opacity_cache: Default::default(),
             opacity_base: Default::default(),
             disabled_cache: Default::default(),
+            swap_memory: None,
             design_hidden_cache: Default::default(),
             visibility_index_cache: Default::default(),
             consumed_sketches_cache: Default::default(),
@@ -3676,38 +3677,18 @@ impl Session {
         Ok(self.world_state()?.bodies.iter().filter(|b| self.body_visible(&b.name)).map(|b| b.name.clone()).collect())
     }
 
-    /// The welds' beads, display only for the Welds folder: not bodies of the model, so they are
-    /// not in [`Session::world_state`], mass properties or exports.
-    pub fn weld_beads(&self) -> Arc<[solidcraft_doc::ModelBody]> {
-        self.model.weld_beads()
+    /// The shown welds' beads, display only: not bodies of the model, so they are not in
+    /// [`Session::world_state`], mass properties or exports.
+    pub fn weld_beads(&self) -> Vec<solidcraft_doc::ModelBody> {
+        let Ok(world) = self.world_state() else { return Vec::new() };
+        let bodies = world.bodies.len();
+        self.with_weld_beads(world).bodies.iter().skip(bodies).cloned().collect()
     }
 
-    /// What the viewport draws: [`Session::world_state`] with the welds' beads after its bodies
-    /// ([`solidcraft_doc::Model::drawn_state`]), for drawing only.
+    /// What a picture of the design draws: [`Session::world_state`] with the shown welds' beads
+    /// after its bodies ([`Session::with_weld_beads`]), for drawing only.
     pub fn drawn_world_state(&self) -> Result<Arc<solidcraft_doc::ModelState>> {
-        if self.doc.occurrences.is_empty() {
-            return Ok(self.model.drawn_state());
-        }
-        let world = self.world_state()?;
-        let beads = self.model.weld_beads();
-        if beads.is_empty() {
-            return Ok(world);
-        }
-        // A weld is no feature of a component, so its beads are the root's, placed where the
-        // root is (the identity), as when they were bodies of the model. Kept while the world and
-        // the beads are the same, so the viewport meshes them once.
-        if let Ok(c) = self.drawn_cache.lock()
-            && let Some((w, b, drawn)) = c.as_ref()
-            && Arc::ptr_eq(w, &world)
-            && Arc::ptr_eq(b, &beads)
-        {
-            return Ok(drawn.clone());
-        }
-        let drawn = Arc::new(world.with_bodies(world.bodies.iter().cloned().chain(beads.iter().cloned()).collect()));
-        if let Ok(mut c) = self.drawn_cache.lock() {
-            *c = Some((world, beads, drawn.clone()));
-        }
-        Ok(drawn)
+        Ok(self.with_weld_beads(self.world_state()?))
     }
 
     /// The model placed in the world through component occurrences (and uncaptured moves): what
@@ -4210,6 +4191,10 @@ impl Session {
                 placed.take_kernel_forms(&mut forms);
             }
         }
+        // the welds' beads are drawn but are not in the model's state
+        if let Ok(held) = self.weld_beads.lock() {
+            held.take_kernel_forms(&mut forms);
+        }
         forms
     }
 
@@ -4339,10 +4324,6 @@ impl Session {
         self.model.set_background_checks(self.background_checks && !self.is_copy);
         let evaluated = self.model.evaluate_shared(&self.doc);
         self.model.set_background_checks(false);
-        // A weld change alone does not evaluate the timeline: its beads are laid here.
-        if !evaluated {
-            self.model.lay_weld_beads(&self.doc);
-        }
         if evaluated {
             self.evaluations = self.evaluations.saturating_add(1);
         }
@@ -4352,12 +4333,9 @@ impl Session {
         // Only a design with such a Pattern is touched, and only when the placements change: the
         // live document stays the same document otherwise (undo, checkpoints and Save rely on it).
         let patterns_components = has_component_pattern(&self.doc);
+        let no_keep = std::collections::BTreeSet::new();
         if patterns_components {
-            let state = self.model.state();
-            let mut doc = (*self.doc).clone();
-            if solidcraft_doc::reconcile_component_patterns(&mut doc, &state).is_ok() && doc != *self.doc {
-                *self.doc_mut() = doc;
-            }
+            self.reconcile_component_patterns_if_changed(&no_keep);
         }
         self.revision += 1;
         self.prune_occurrence_state();
@@ -4377,33 +4355,34 @@ impl Session {
         // Occurrences moved by expressions follow the parameters they name (#8192); features that
         // read where a part is placed are evaluated again for where it now is.
         if cmd::follow_expressed_moves(self) {
-            self.model.evaluate(&self.doc);
-            self.evaluations = self.evaluations.saturating_add(1);
-            self.sync_capture_position_state();
+            self.evaluate_after_occurrence_move(patterns_components, &no_keep);
         }
         self.prune_sheet_sketch_edit();
         let held = std::mem::take(&mut self.hold_after_body_move);
+        let mut jointed_copies = std::collections::BTreeSet::new();
         // Joints follow the geometry their origins snap to.
         if !self.doc.assembly.joints.is_empty() {
             if !held.is_empty() {
                 cmd::joints::hold_after_body_move(self, &held);
             }
             // A solve that moves parts changes what features reading where a part is placed
-            // (a mirror of a placed body) make: the model is evaluated again for the placements
-            // the design now holds, and the joints solved for that model, a few times at most.
+            // (a mirror of a placed body, or a component pattern whose seed moved) make: the
+            // model is evaluated again for the placements the design now holds, and the joints
+            // solved for that model, a few times at most.
             let mut evaluated_after_solve = false;
             for _ in 0..3 {
                 let before = self.doc.clone();
                 if let Some(solution) = self.solve_joints() {
+                    jointed_copies = solution.jointed_copies.clone();
                     solved = Some(solution);
                 }
-                if Arc::ptr_eq(&before, &self.doc) || !joint_solve_moved(&before.occurrences, &self.doc.occurrences) {
+                let moved = !Arc::ptr_eq(&before, &self.doc) && joint_solve_moved(&before.occurrences, &self.doc.occurrences);
+                drop(before);
+                if !moved {
                     evaluated_after_solve = false;
                     break;
                 }
-                self.model.evaluate(&self.doc);
-                self.evaluations = self.evaluations.saturating_add(1);
-                self.sync_capture_position_state();
+                self.evaluate_after_occurrence_move(patterns_components, &jointed_copies);
                 evaluated_after_solve = true;
             }
             if want_joint_report && evaluated_after_solve {
@@ -4418,7 +4397,17 @@ impl Session {
             }
         }
         // Mirrored occurrences follow their sources, where the joints left them.
+        let gen_before_mirrors = self.doc_generation;
         cmd::follow_mirrors(self);
+        if patterns_components && self.doc_generation != gen_before_mirrors {
+            if solved.is_none() && !self.doc.assembly.joints.is_empty() {
+                jointed_copies = solidcraft_doc::joints::solve(&self.doc, &self.model.state()).jointed_copies;
+            }
+            if self.reconcile_component_patterns_if_changed(&jointed_copies) {
+                self.model.evaluate(&self.doc);
+                self.evaluations = self.evaluations.saturating_add(1);
+            }
+        }
         cmd::motion::associative::refresh(self);
         if let Some(id) = self.active_sketch
             && self.doc.feature(id).is_none()
@@ -4445,6 +4434,48 @@ impl Session {
             )
         });
         solved
+    }
+
+    /// Reconcile component pattern copies against the current model and occurrence poses,
+    /// returning `true` when the document changed. Preserves the existing transform of every
+    /// occurrence in `keep` (copies placed by an explicit joint) before comparing against
+    /// `self.doc`, so unchanged refreshes keep the exact same `Arc<Document>`.
+    fn reconcile_component_patterns_if_changed(&mut self, keep: &std::collections::BTreeSet<u64>) -> bool {
+        let state = self.model.state();
+        let mut doc = (*self.doc).clone();
+        if solidcraft_doc::reconcile_component_patterns(&mut doc, &state).is_ok() {
+            if !keep.is_empty() {
+                for occ in &mut doc.occurrences {
+                    if keep.contains(&occ.id)
+                        && let Some(prev) = self.doc.occurrences.iter().find(|o| o.id == occ.id)
+                    {
+                        occ.transform = prev.transform;
+                    }
+                }
+            }
+            if doc != *self.doc {
+                self.set_doc(doc);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Re-evaluate the model after occurrences moved (by expressed moves or a joint solve),
+    /// placing component pattern copies from any moved seed before the model rebuilds and again
+    /// if that rebuild changes geometry a pattern reads.
+    fn evaluate_after_occurrence_move(&mut self, patterns_components: bool, keep: &std::collections::BTreeSet<u64>) {
+        if patterns_components {
+            self.reconcile_component_patterns_if_changed(keep);
+        }
+        self.model.evaluate(&self.doc);
+        self.evaluations = self.evaluations.saturating_add(1);
+        self.sync_capture_position_state();
+        if patterns_components && self.reconcile_component_patterns_if_changed(keep) {
+            self.model.evaluate(&self.doc);
+            self.evaluations = self.evaluations.saturating_add(1);
+            self.sync_capture_position_state();
+        }
     }
 
     /// Whether [`Session::refresh_with_joint_report`] just finished refreshing this exact
@@ -5716,6 +5747,16 @@ impl Session {
             self.flush_deferred_edits();
             self.deferred_edits.clear();
         }
+        // welded parts move as one: the parts each weld's beads touch are those of the model as it
+        // is before a command moves or solves parts, also with no view to build the beads (the
+        // CLI): the moves, and in an assembly any edit, since an edit solves its joints again
+        if !self.doc.welds.is_empty()
+            && (["joint.", "occurrence.", "assembly.", "motion."].iter().any(|p| spec.id.starts_with(p))
+                || ["solid.move", "solid.align"].contains(&spec.id)
+                || (spec.undoable && !self.doc.occurrences.is_empty()))
+        {
+            self.tie_welds_to_model();
+        }
         // Before an open edit is finished for it: a refused sheet sketch leaves the model's open.
         cmd::refuse_outside_drawing(self, spec)?;
         self.note_edit_entry(spec, params);
@@ -6648,7 +6689,7 @@ impl Session {
             drag_preview: None,
             play_preview: None,
             world_cache: std::sync::Mutex::new(self.world_cache.lock().ok().and_then(|cache| cache.clone())),
-            drawn_cache: Default::default(),
+            weld_beads: self.weld_beads.clone(),
             overhang_plate: Default::default(),
             joints_settled: self.joints_settled.clone(),
             joint_issues: self.joint_issues.clone(),
@@ -6661,6 +6702,7 @@ impl Session {
             opacity_cache: Default::default(),
             opacity_base: self.visibility.opacity.clone(),
             disabled_cache: Default::default(),
+            swap_memory: None,
             design_hidden_cache: Default::default(),
             visibility_index_cache: Default::default(),
             consumed_sketches_cache: Default::default(),
@@ -6795,6 +6837,7 @@ impl Session {
     pub fn scratch_for_links(&self) -> Session {
         Session {
             stop: self.stop.clone(),
+            weld_beads: Default::default(),
             is_copy: true,
             stamp_as: None,
             forms_prototype: None,
@@ -6898,7 +6941,6 @@ impl Session {
             drag_preview: None,
             play_preview: None,
             world_cache: Default::default(),
-            drawn_cache: Default::default(),
             overhang_plate: Default::default(),
             joints_settled: None,
             joint_issues: Default::default(),
@@ -6909,6 +6951,7 @@ impl Session {
             opacity_cache: Default::default(),
             opacity_base: Default::default(),
             disabled_cache: Default::default(),
+            swap_memory: None,
             design_hidden_cache: Default::default(),
             visibility_index_cache: Default::default(),
             consumed_sketches_cache: Default::default(),
@@ -8494,6 +8537,7 @@ fn joint_solve_moved(before: &[solidcraft_doc::Occurrence], after: &[solidcraft_
 fn same_but_features(a: &Document, b: &Document) -> bool {
     let Document {
         load_warnings: _,
+        weld_touches: _,
         body_name_log: _,
         newer_file: _,
         render,
@@ -8547,6 +8591,8 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         notes,
         annotations,
         welds,
+        weld_bodies,
+        weld_symbol_look,
         weld_execution_class,
         bend_notes,
         visibility,
@@ -8620,6 +8666,8 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *notes == b.notes
         && *annotations == b.annotations
         && *welds == b.welds
+        && *weld_bodies == b.weld_bodies
+        && *weld_symbol_look == b.weld_symbol_look
         && *weld_execution_class == b.weld_execution_class
         && *bend_notes == b.bend_notes
         && *visibility == b.visibility
