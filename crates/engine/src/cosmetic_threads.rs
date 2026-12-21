@@ -1,9 +1,11 @@
-//! Original schematic cylindrical hatching for evaluated cosmetic threads. The segments lie
-//! on the displayed triangles, so neither a separate cylinder nor a helical B-rep is needed.
+//! Original schematic cylindrical hatching for evaluated cosmetic threads: helical strokes that
+//! turn the way the thread does. The segments lie on the displayed triangles, so neither a
+//! separate cylinder nor a helical B-rep is needed.
 use solidcraft_geom::prelude::*;
 use std::collections::HashMap;
 
 use cad_values::Vec3;
+use solidcraft_doc::thread_forms::ThreadHand;
 use solidcraft_doc::{ModelBody, ThreadInfo};
 use solidcraft_geom::Mesh;
 
@@ -92,6 +94,19 @@ pub fn segments_with_budget(body: &ModelBody, mesh: &Mesh, threads: &[ThreadInfo
         let Some(u) = t.axis.cross(seed).normalized() else { continue };
         let tilt = 0.18 * t.radius;
         let spacing = t.pitch.max((length + 2.0 * tilt) / bands);
+        // One interleaved stroke per start of the thread, each rising `starts` band spacings a
+        // turn: with the spacing at the pitch, the thread's own lead. Where the band limit above
+        // widens the spacing, the lead and the slope grow with it. A whole number, so a stroke
+        // goes on across the seam at the half turn. A thread takes 1 to 8 starts; a saved record
+        // past that is held to 64.
+        let starts = f64::from(t.starts.clamp(1, 64));
+        // A right-hand thread rises as it turns anticlockwise about its axis, as a modelled one
+        // is cut (`eval_thread`); "both" draws the two crossing.
+        let hands: &[f64] = match t.hand {
+            ThreadHand::Right => &[1.0],
+            ThreadHand::Left => &[-1.0],
+            ThreadHand::Both => &[1.0, -1.0],
+        };
         let tolerance = (t.radius * 1e-6).max(1e-7);
         let mut faces = HashMap::new();
         for (tri, face) in mesh.triangles.iter().zip(&mesh.tri_face) {
@@ -134,36 +149,47 @@ pub fn segments_with_budget(body: &ModelBody, mesh: &Mesh, threads: &[ThreadInfo
             if inward != t.internal {
                 continue;
             }
-            // Tilt bands across the placed cylindrical wall. The world-axis seed can change
-            // their schematic orientation after rotation; it never changes their surface.
-            let phase = points.map(|p| {
-                let v = p - t.axis_point;
-                (v.dot(t.axis) - t.start + 0.18 * v.dot(u)) / spacing
-            });
-            // A long face can extend far beyond a short threaded interval. Restrict the
-            // candidate bands before the loop so its budget never hides that interval.
-            let lo = phase.into_iter().fold(f64::INFINITY, f64::min).max(-tilt / spacing).ceil();
-            let hi = phase.into_iter().fold(f64::NEG_INFINITY, f64::max).min((length + tilt) / spacing).floor();
-            if !lo.is_finite() || !hi.is_finite() || lo.abs() > 1e9 || hi.abs() > 1e9 {
-                continue;
-            }
-            for band in (lo as i64..=hi as i64).take(64) {
-                if !budget.spend(1) || out.len() >= 32_768 {
-                    return out;
+            for &hand in hands {
+                // Helical bands round the placed cylindrical wall, in the thread's hand. The
+                // world-axis seed only sets where round the wall a stroke starts.
+                let Some(phase) = cad_geom::cylinder::helix_phases(
+                    points.map(Into::into),
+                    t.axis_point.into(),
+                    t.axis.vec().into(),
+                    u.into(),
+                    t.start,
+                    spacing,
+                    hand * starts,
+                ) else {
+                    continue;
+                };
+                // A long face can extend far beyond a short threaded interval. Restrict the
+                // candidate bands before the loop so its budget never hides that interval. The
+                // angles lie within a whole turn either way, so a stroke in the interval has a
+                // phase within `starts` of it.
+                let lo = phase.into_iter().fold(f64::INFINITY, f64::min).max(-starts).ceil();
+                let hi = phase.into_iter().fold(f64::NEG_INFINITY, f64::max).min(length / spacing + starts).floor();
+                if !lo.is_finite() || !hi.is_finite() || lo.abs() > 1e9 || hi.abs() > 1e9 {
+                    continue;
                 }
-                let mut hits = Vec::with_capacity(2);
-                for (i, j) in [(0, 1), (1, 2), (2, 0)] {
-                    let (Some(&a), Some(&b), Some(&fa), Some(&fb)) = (points.get(i), points.get(j), phase.get(i), phase.get(j)) else { continue };
-                    let level = band as f64;
-                    if (fa <= level && fb > level) || (fb <= level && fa > level) {
-                        hits.push(a + (b - a) * ((level - fa) / (fb - fa)));
+                for band in (lo as i64..=hi as i64).take(64) {
+                    if !budget.spend(1) || out.len() >= 32_768 {
+                        return out;
                     }
-                }
-                if let [a, b] = hits.as_slice()
-                    && let Some(pair) = trim(*a, *b, t)
-                {
-                    out.push(pair);
-                    budget.strokes -= 1;
+                    let mut hits = Vec::with_capacity(2);
+                    for (i, j) in [(0, 1), (1, 2), (2, 0)] {
+                        let (Some(&a), Some(&b), Some(&fa), Some(&fb)) = (points.get(i), points.get(j), phase.get(i), phase.get(j)) else { continue };
+                        let level = band as f64;
+                        if (fa <= level && fb > level) || (fb <= level && fa > level) {
+                            hits.push(a + (b - a) * ((level - fa) / (fb - fa)));
+                        }
+                    }
+                    if let [a, b] = hits.as_slice()
+                        && let Some(pair) = trim(*a, *b, t)
+                    {
+                        out.push(pair);
+                        budget.strokes -= 1;
+                    }
                 }
             }
         }
@@ -197,6 +223,139 @@ mod tests {
 
     fn run(s: &mut Session, command: &str, params: serde_json::Value) {
         s.execute(command, &params).unwrap();
+    }
+
+    /// How many strokes turn right-handed and how many left-handed about the world z line
+    /// through `centre`: a stroke from `a` to `b` turns anticlockwise seen from +z by the sign of
+    /// the z part of (a - centre) x (b - centre), and rises by b.z - a.z. A right-hand stroke
+    /// rises as it turns anticlockwise, whichever way the thread's axis points. Strokes that
+    /// barely turn or rise are left out.
+    fn hands_about_z(lines: &[(Vec3, Vec3)], centre: [f64; 2]) -> (usize, usize) {
+        let (mut right, mut left) = (0, 0);
+        for (a, b) in lines {
+            let (ax, ay, bx, by) = (a.x - centre[0], a.y - centre[1], b.x - centre[0], b.y - centre[1]);
+            let turn = (ax * by - ay * bx) / (cad_geom::det::hypot(ax, ay) * cad_geom::det::hypot(bx, by));
+            let rise = b.z - a.z;
+            if turn.abs() < 1e-9 || rise.abs() < 1e-9 {
+                continue;
+            }
+            if turn * rise > 0.0 { right += 1 } else { left += 1 }
+        }
+        (right, left)
+    }
+
+    /// The strokes wind the way the thread turns, on a shaft and in a bore alike, so a thread
+    /// reads as its own hand from every side: right, left, or both crossing. A flat tilted ring
+    /// rose on one side and fell on the other, so it had as many strokes of each hand. Each part
+    /// is also turned upside down, so the threads' axes point both ways along z.
+    #[test]
+    fn cosmetic_strokes_turn_the_way_the_thread_does_on_shafts_and_in_bores() {
+        let mut axes = Vec::new();
+        for internal in [false, true] {
+            for turned in [false, true] {
+                for hand in ["right", "left", "both"] {
+                    let mut s = Session::default();
+                    let face = if internal {
+                        run(&mut s, "solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,0],"body_name":"Part"}));
+                        run(&mut s, "solid.hole", json!({"position":[10,10,10],"diameter":5,"direction":[0,0,-1]}));
+                        json!([12.5, 10, 5])
+                    } else {
+                        run(&mut s, "solid.cylinder", json!({"radius":3,"height":10,"body_name":"Part"}));
+                        json!([3, 0, 5])
+                    };
+                    run(&mut s, "solid.thread", json!({"face":face,"designation":"M6","hand":hand}));
+                    if turned {
+                        run(&mut s, "solid.move", json!({"bodies":["Part"],"axis":[1,0,0],"angle":"180 deg"}));
+                    }
+                    let st = s.world_state().unwrap();
+                    let body = &st.bodies[0];
+                    assert_eq!(st.threads.len(), 1);
+                    let t = &st.threads[0];
+                    axes.push(t.axis.z);
+                    let (right, left) = hands_about_z(&segments(body, &body.mesh(), &st.threads), [t.axis_point.x, t.axis_point.y]);
+                    let case = format!("internal={internal} turned={turned} hand={hand} axis={:?}: {right} right, {left} left", t.axis);
+                    match hand {
+                        "right" => assert!(right > 20 && left == 0, "{case}"),
+                        "left" => assert!(left > 20 && right == 0, "{case}"),
+                        _ => assert!(right > 20 && left > 20, "{case}"),
+                    }
+                }
+            }
+        }
+        assert!(axes.iter().any(|z| *z > 0.5) && axes.iter().any(|z| *z < -0.5), "{axes:?}");
+    }
+
+    /// A thread of one start draws one helical line, and a thread of several starts as many
+    /// interleaved lines: along the shaft the lines are a band spacing apart, and each rises its
+    /// lead, the starts times that spacing, in a turn. Measured on the strokes in world terms:
+    /// the spacing where they cross a half-plane through the axis (a radian round from x, off the
+    /// mesh's seam), and the rise per turn from each
+    /// stroke's change in z over its change in angle about z.
+    #[test]
+    fn cosmetic_strokes_draw_one_line_per_start() {
+        let median = |mut v: Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v.get(v.len() / 2).copied().unwrap()
+        };
+        for starts in [1u32, 2, 3, 5] {
+            for hand in ["right", "left"] {
+                let mut s = Session::default();
+                run(&mut s, "solid.cylinder", json!({"radius":5,"height":30,"body_name":"Part"}));
+                run(&mut s, "solid.thread", json!({"face":[5,0,15],"designation":"M10","hand":hand,"starts":starts}));
+                let st = s.world_state().unwrap();
+                assert_eq!(st.threads[0].starts, starts);
+                let body = &st.bodies[0];
+                let lines = segments(body, &body.mesh(), &st.threads);
+                let mut crossings = Vec::new();
+                let mut leads = Vec::new();
+                let (sn, cs) = cad_geom::det::sin_cos(1.0);
+                for (a, b) in &lines {
+                    // across the half-plane: the side is the z part of dir x p, dir = (cs, sn, 0)
+                    let (sa, sb) = (cs * a.y - sn * a.x, cs * b.y - sn * b.x);
+                    if cs * a.x + sn * a.y > 0.0 && (sa < 0.0) != (sb < 0.0) {
+                        crossings.push(a.z + (b.z - a.z) * sa / (sa - sb));
+                    }
+                    let turn = cad_geom::det::atan2(a.x * b.y - a.y * b.x, a.x * b.x + a.y * b.y);
+                    if turn.abs() > 1e-3 {
+                        leads.push((b.z - a.z) / turn * std::f64::consts::TAU);
+                    }
+                }
+                crossings.sort_by(f64::total_cmp);
+                let spacing = median(crossings.windows(2).map(|w| w[1] - w[0]).collect());
+                let lead = median(leads);
+                let lines_per_turn = lead.abs() / spacing;
+                let case = format!("starts={starts} hand={hand}: spacing {spacing}, lead {lead}, {} crossings", crossings.len());
+                assert!(crossings.len() > 10, "{case}");
+                // M10 is 1.5 mm a pitch; 30 mm of thread is within 32 bands, so the spacing is the pitch
+                assert!((spacing - 1.5).abs() < 1e-3, "{case}");
+                assert!((lines_per_turn - f64::from(starts)).abs() < 0.02, "{case}");
+                assert_eq!(lead > 0.0, hand == "right", "{case}");
+            }
+        }
+    }
+
+    /// A mirrored copy of a body with a right-hand tapped hole has a left-hand thread (#30981),
+    /// and its strokes turn left-handed while the original's still turn right-handed.
+    #[test]
+    fn a_mirrored_bodys_strokes_turn_the_other_way() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,0],"body_name":"Plate"}));
+        run(&mut s, "solid.hole", json!({"position":[10,10,10],"direction":[0,0,-1],"thread":"M6"}));
+        run(&mut s, "solid.mirror", json!({"bodies":["Plate"],"plane":"YZ"}));
+        let st = s.world_state().unwrap();
+        assert_eq!(st.threads.len(), 2);
+        for body in &st.bodies {
+            let thread = st.threads.iter().find(|t| t.body == body.name).unwrap();
+            let mirrored = body.name != "Plate";
+            assert_eq!(thread.hand, if mirrored { ThreadHand::Left } else { ThreadHand::Right }, "{}", body.name);
+            let centre = [if mirrored { -10.0 } else { 10.0 }, 10.0];
+            let (right, left) = hands_about_z(&segments(body, &body.mesh(), &st.threads), centre);
+            if mirrored {
+                assert!(left > 20 && right == 0, "{}: {right} right, {left} left", body.name);
+            } else {
+                assert!(right > 20 && left == 0, "{}: {right} right, {left} left", body.name);
+            }
+        }
     }
 
     #[test]
