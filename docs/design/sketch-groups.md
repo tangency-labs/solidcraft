@@ -521,7 +521,7 @@ drive, which is what an open group already does, so saving the state costs older
 
 ## Design format
 
-`crates/doc/src/format/pending/sketch-groups.rs` holds a `//!` note only, with no `step`. It
+`crates/doc/src/format/v78/sketch-groups.rs` holds a `//!` note only, with no `step`. It
 records what each side of the change sees:
 
 - **What is saved:** `groups` on the sketch, plus one construction line per group, and `open` on
