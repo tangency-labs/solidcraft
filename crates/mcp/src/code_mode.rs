@@ -450,7 +450,8 @@ pub(crate) fn run_script(b: &mut dyn Backend, a: &Map<String, Value>, opts: Opti
 
 /// The tool's description: what an MCP-only agent reads to write a script.
 pub(crate) const RUN_SCRIPT_DESCRIPTION: &str = "Run one TypeScript program inside SolidCraft that builds or edits the model with many \
-commands, its own maths, loops and checks, in one call. Commands are functions taking one object: `solid.box({length: 100, width: 60, \
+commands, its own maths, loops and checks, in one call. For an attached History TSX design prefer code.source and code.apply via \
+call_command. Commands are functions taking one object: `solid.box({length: 100, width: 60, \
 height: 8})`; a failure throws (`e.error.message`). Checked steps: `solid.extrude({...}, {expect: {bodies: 1, volume_mm3: 48000}})`, \
 `expect({...})` anywhere, `check(ok, \"what\")`. The run stops at the first wrong step (uncaught error, failed expectation, a step \
 that leaves a feature failing), names its line in `error` and `failed_step`, and rolls the design back. The reply lists each step's \

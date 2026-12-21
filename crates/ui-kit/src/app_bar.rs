@@ -1048,6 +1048,8 @@ pub fn show(ui: &mut egui::Ui, data: &AppBar, bar: Rect, content: Rect) -> BarOu
 /// Measured app-owned transient controls, present from the first frame.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Offers {
+    /// A code-backed design has a transient editor toggle beside Assistant.
+    pub code: Option<bool>,
     pub update: Option<f32>,
     pub managed: Option<f32>,
 }
@@ -1093,6 +1095,19 @@ pub fn show_with_offers(ui: &mut egui::Ui, data: &AppBar, bar: Rect, content: Re
     } else {
         application::spec(dimensions.0, dimensions.1, dimensions.2, measured)
     };
+    if offers.code.is_some() {
+        // Follow Assistant in a customised bar. The ordinary layout engine owns
+        // spacing and overflow, without adding an item to the saved arrangement.
+        use crate::app_bar_layout::{Item, Zone};
+        let (at, zone) = spec
+            .items
+            .iter()
+            .enumerate()
+            .find(|(_, i)| i.id == "assistant")
+            .map(|(i, item)| (i, item.zone))
+            .unwrap_or_else(|| (spec.items.iter().position(|i| i.zone == Zone::End).unwrap_or(spec.items.len()), Zone::End));
+        spec.items.insert(at, Item::new("code", zone, &[application::ICON_WIDTH], 60));
+    }
     application::set_editing(&mut spec, editing_active(ui.ctx()));
     let placed = layout(&spec);
     let geometry = placed.application.clone().unwrap_or_default();
@@ -1224,6 +1239,20 @@ pub fn show_with_offers(ui: &mut egui::Ui, data: &AppBar, bar: Rect, content: Re
         solidcraft_ui_registry::publish_handle(h.settings, gear.center());
         if gresp.backing_on_hover_text(data.settings.tip).clicked() {
             actions.push(BarAction::Button { id: data.settings.id.to_string() });
+        }
+    }
+    if let Some(open) = offers.code
+        && let Some(slot) = spec.items.iter().position(|i| i.id == "code")
+        && let Some(p) = &placed.placements[slot]
+    {
+        let at = Rect::from_center_size(pos2(r.left() + p.x + p.width / 2., r.center().y), vec2(p.width, ITEM_HEIGHT));
+        let tip = solidcraft_ui_text::tr_by_id("tsx.title");
+        let resp = ui.interact(at, ui.scope_id().with("code_button"), Sense::click_and_drag());
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tip));
+        paint_item(ui, at, Control::File { label: "{}", enabled: true, open }, &resp, item_opacity(ui.ctx(), "code"), "code");
+        solidcraft_ui_registry::publish_target("titlebar:code", at);
+        if resp.backing_on_hover_text(tip).clicked() {
+            actions.push(BarAction::App { id: "code".into() });
         }
     }
     let assistant = geometry.assistant.map(|span| rect(span, ITEM_HEIGHT));

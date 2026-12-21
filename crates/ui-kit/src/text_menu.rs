@@ -232,6 +232,17 @@ fn keep_selection(ui: &Ui, response: &Response, len: usize) -> Option<CCursorRan
 /// The right-click menu of the text field `response` draws, editing `text`: call it right after
 /// adding the field's `TextEdit`. A change made from the menu marks `response` changed.
 pub fn menu(ui: &Ui, response: &mut Response, text: &mut dyn TextBuffer, field: Field) {
+    menu_with_actions(ui, response, text, field, &[]);
+}
+
+/// Extend the standard text menu, preserving its keyboard and clipboard behavior.
+pub(super) fn menu_with_actions(
+    ui: &Ui,
+    response: &mut Response,
+    text: &mut dyn TextBuffer,
+    field: Field,
+    actions: &[super::Item],
+) -> Option<String> {
     let id = response.id;
     let len = text.as_str().chars().count();
     if response.has_focus() {
@@ -239,7 +250,7 @@ pub fn menu(ui: &Ui, response: &mut Response, text: &mut dyn TextBuffer, field: 
     }
     let range = keep_selection(ui, response, len);
     if !super::Menu::context_active(response) {
-        return;
+        return None;
     }
     let keyboard_open = response.has_focus() && ui.input(|input| input.modifiers.shift && input.key_pressed(egui::Key::F10));
     if !super::Menu::response_is_open(response) || response.secondary_clicked() || keyboard_open {
@@ -254,20 +265,24 @@ pub fn menu(ui: &Ui, response: &mut Response, text: &mut dyn TextBuffer, field: 
         pastable: clip().is_some_and(|c| !c.is_empty()),
         text: len > 0,
     };
-    let entries = Edit::ALL
+    let mut entries = Edit::ALL
         .into_iter()
         .map(|edit| {
             let (row, message, icon, key) = edit.row();
             super::Item::action(row, solidcraft_ui_text::tr_by_id(message), icon).key(&super::chord_label(key)).on_if(enabled(edit, state))
         })
         .collect::<Vec<_>>();
+    if !actions.is_empty() {
+        entries.push(super::Item::sep());
+        entries.extend_from_slice(actions);
+    }
     let escape = super::Menu::response_is_open(response) && ui.ctx().input(|input| input.key_pressed(egui::Key::Escape));
     let output = super::Menu::context_items_output(response, &entries);
     if escape {
         ui.ctx().memory_mut(|memory| memory.request_focus(id));
     }
     let open = output.open;
-    let picked = output.picked.and_then(|item| Edit::ALL.into_iter().find(|edit| edit.row().0 == item.id));
+    let picked = output.picked.as_ref().and_then(|item| Edit::ALL.into_iter().find(|edit| edit.row().0 == item.id));
     if open {
         let pass = ui.ctx().cumulative_pass_nr();
         ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique(OPEN), (id, pass)));
@@ -277,7 +292,13 @@ pub fn menu(ui: &Ui, response: &mut Response, text: &mut dyn TextBuffer, field: 
         // a dialog) never sees the key that would cancel it.
         ui.ctx().memory_mut(|m| m.request_focus(id));
     }
-    let Some(edit) = picked else { return };
+    let Some(edit) = picked else {
+        let action = output.picked.filter(|item| actions.iter().any(|a| a.id == item.id)).map(|item| item.id.clone());
+        if action.is_some() {
+            ui.ctx().memory_mut(|m| m.request_focus(id));
+        }
+        return action;
+    };
     let done = apply(text, range, edit, clip().as_deref(), field);
     let ctx = ui.ctx();
     if let Some(copied) = done.copied {
@@ -292,4 +313,5 @@ pub fn menu(ui: &Ui, response: &mut Response, text: &mut dyn TextBuffer, field: 
     if done.changed {
         response.mark_changed();
     }
+    None
 }

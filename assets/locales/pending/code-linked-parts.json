@@ -1,0 +1,34 @@
+{
+  "en": {
+    "tsx.invalid_parts": "Select each required part once, using the original file names.",
+    "tsx.linked_parts": "Select linked parts ({count} remaining)"
+  },
+  "ar": {
+    "tsx.invalid_parts": "اختر كل جزء مطلوب مرة واحدة بأسماء الملفات الأصلية.",
+    "tsx.linked_parts": "اختر الأجزاء المرتبطة (المتبقي {count})"
+  },
+  "de": {
+    "tsx.invalid_parts": "Wählen Sie jedes benötigte Teil einmal mit dem ursprünglichen Dateinamen aus.",
+    "tsx.linked_parts": "Verknüpfte Teile auswählen (noch {count})"
+  },
+  "he": {
+    "tsx.invalid_parts": "יש לבחור כל חלק נדרש פעם אחת בשם הקובץ המקורי.",
+    "tsx.linked_parts": "בחירת חלקים מקושרים (נותרו {count})"
+  },
+  "ja": {
+    "tsx.invalid_parts": "各パーツの元のファイル名を使って、必要なパーツを 1 回ずつ選択してください。",
+    "tsx.linked_parts": "リンクされたパーツを選択（残り {count} 件）"
+  },
+  "ko": {
+    "tsx.invalid_parts": "필요한 각 부품을 원래 파일 이름으로 한 번씩 선택하세요.",
+    "tsx.linked_parts": "연결된 부품 선택({count}개 남음)"
+  },
+  "vi": {
+    "tsx.invalid_parts": "Chọn mỗi chi tiết cần thiết một lần bằng tên tệp gốc.",
+    "tsx.linked_parts": "Chọn chi tiết liên kết (còn {count})"
+  },
+  "zh": {
+    "tsx.invalid_parts": "请使用原始文件名，每个所需零件仅选择一次。",
+    "tsx.linked_parts": "选择链接的零件（剩余 {count} 个）"
+  }
+}

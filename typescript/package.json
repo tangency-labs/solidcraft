@@ -21,6 +21,8 @@
   "files": [
     "src",
     "examples",
+    "HISTORY.md",
+    "language-server/README.md",
     "README.md"
   ],
   "engines": {

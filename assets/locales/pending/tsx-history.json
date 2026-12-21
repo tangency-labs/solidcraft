@@ -1,0 +1,58 @@
+{
+  "en": {
+    "tsx.enable": "Enable Code",
+    "tsx.history_caret": "Place the cursor inside a feature to show it in History.",
+    "tsx.history_jump": "Show in History",
+    "tsx.history_replace": "Replace Source with Editable History",
+    "tsx.problem": "Go to problem"
+  },
+  "ar": {
+    "tsx.enable": "تفعيل الكود",
+    "tsx.history_caret": "ضع المؤشر داخل ميزة لعرضها في السجل.",
+    "tsx.history_jump": "إظهار في السجل",
+    "tsx.history_replace": "استبدال المصدر بسجل قابل للتحرير",
+    "tsx.problem": "الانتقال إلى المشكلة"
+  },
+  "de": {
+    "tsx.enable": "Code aktivieren",
+    "tsx.history_caret": "Platzieren Sie den Cursor in einem Element, um es im Verlauf anzuzeigen.",
+    "tsx.history_jump": "Im Verlauf anzeigen",
+    "tsx.history_replace": "Quelltext durch bearbeitbaren Verlauf ersetzen",
+    "tsx.problem": "Zum Problem"
+  },
+  "he": {
+    "tsx.enable": "הפעלת קוד",
+    "tsx.history_caret": "כדי להציג תכונה בהיסטוריה, יש למקם את הסמן בתוכה.",
+    "tsx.history_jump": "הצגה בהיסטוריה",
+    "tsx.history_replace": "החלפת קוד המקור בהיסטוריה הניתנת לעריכה",
+    "tsx.problem": "מעבר לבעיה"
+  },
+  "ja": {
+    "tsx.enable": "コードを有効化",
+    "tsx.history_caret": "フィーチャー内にカーソルを置くと、履歴に表示できます。",
+    "tsx.history_jump": "履歴に表示",
+    "tsx.history_replace": "ソースを編集可能な履歴に置き換え",
+    "tsx.problem": "問題の箇所に移動"
+  },
+  "ko": {
+    "tsx.enable": "코드 활성화",
+    "tsx.history_caret": "피처 안에 커서를 놓으면 기록에서 해당 피처를 볼 수 있습니다.",
+    "tsx.history_jump": "기록에 표시",
+    "tsx.history_replace": "소스를 편집 가능한 기록으로 바꾸기",
+    "tsx.problem": "문제로 이동"
+  },
+  "vi": {
+    "tsx.enable": "Bật mã",
+    "tsx.history_caret": "Đặt con trỏ trong một tính năng để hiển thị tính năng đó trong Lịch sử.",
+    "tsx.history_jump": "Hiển thị trong Lịch sử",
+    "tsx.history_replace": "Thay mã nguồn bằng lịch sử có thể chỉnh sửa",
+    "tsx.problem": "Đi tới vấn đề"
+  },
+  "zh": {
+    "tsx.enable": "启用代码",
+    "tsx.history_caret": "请将光标置于特征内，以在历史记录中显示该特征。",
+    "tsx.history_jump": "在历史记录中显示",
+    "tsx.history_replace": "用可编辑的历史记录替换源代码",
+    "tsx.problem": "转到问题"
+  }
+}

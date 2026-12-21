@@ -347,6 +347,10 @@ pub fn app_bar(app: &mut SolveApp, ui: &mut egui::Ui) {
             };
             let measure = |text: &str| app_bar::chip_width(ui.ctx(), Some(text));
             let offers = app_bar::Offers {
+                #[cfg(not(target_arch = "wasm32"))]
+                code: app.tsx.as_ref().filter(|_| shown && solidcraft_engine::solid_code::source(&app.session.doc).is_some()).map(|p| p.visible),
+                #[cfg(target_arch = "wasm32")]
+                code: None,
                 update: crate::update::offered(app).map(|release| measure(&tr!("update.button_version", version = release.version()))),
                 managed: app.policy.managed_by().map(|label| measure(&label)),
             };
@@ -539,6 +543,7 @@ fn fill_overflow_rows(app: &SolveApp, rows: &mut [app_bar::OverflowItem], shown:
                 row.label = app.policy.managed_by().unwrap_or_else(|| tr!(app, "policy.managed_short").to_string());
                 row.icon = "briefcase".to_string();
             }
+            "code" => row.label = tr!(app, "tsx.title").to_string(),
             "assistant" => {
                 row.label = tr!(app, "ui.assistant").to_string();
                 row.icon = "assistant".to_string();
@@ -576,6 +581,14 @@ fn run_overflow_control(app: &mut SolveApp, id: &str) {
             }
         }
         "managed" => crate::prefs::open_at(app, 0),
+        #[cfg(not(target_arch = "wasm32"))]
+        "code" => {
+            if let Some(panel) = app.tsx.as_mut()
+                && solidcraft_engine::solid_code::source(&app.session.doc).is_some()
+            {
+                panel.visible = !panel.visible;
+            }
+        }
         "assistant" => crate::agent_chat::toggle(app),
         "search" => app.start("ui.palette"),
         "leading" => crate::parts_library::toggle(app),
@@ -897,6 +910,10 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     }
     rows.push(Item::sep());
     rows.push(row("document.metadata", &format!("{}…", app.tr_label("Design Properties")), "", "settings", shown));
+    #[cfg(not(target_arch = "wasm32"))]
+    if shown && !crate::drawing_workspace::active(app) && solidcraft_engine::solid_code::source(&app.session.doc).is_none() {
+        rows.push(row("code.enable", tr!(app, "tsx.enable"), "", "", crate::solid_code::can_enable(app)));
+    }
     // The open drawing's own settings, beside the design's: only while a drawing is open in Drawing.
     if crate::drawing_workspace::drawing_settings::available(app) {
         let id = crate::drawing_workspace::drawing_settings::COMMAND;
@@ -1004,6 +1021,8 @@ pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
         "file.export_mjcf" => FileAction::Command("file.export_mjcf").run(app),
         "file.export_sdf" => FileAction::Command("file.export_sdf").run(app),
         "document.metadata" => FileAction::Command("document.metadata").run(app),
+        #[cfg(not(target_arch = "wasm32"))]
+        "code.enable" => crate::solid_code::enable(app),
         "drawing.export" | "drawing.print" => app.start(id),
         "drawing.set" => FileAction::Command("drawing.set").run(app),
         "pointcloud.insert" | "file.send_to_slicer" | "file.send_to_app" => app.start(id),

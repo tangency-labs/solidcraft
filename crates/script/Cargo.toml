@@ -8,6 +8,17 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+tsx = []
+
+[[example]]
+name = "solidcraft-tsx"
+required-features = ["tsx"]
+
+[dev-dependencies]
+sha2.workspace = true
+zip.workspace = true
+
 [dependencies]
 rhai = { workspace = true }
 oxc_allocator = { workspace = true }

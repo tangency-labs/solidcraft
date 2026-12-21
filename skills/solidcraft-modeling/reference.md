@@ -1,6 +1,8 @@
 # SolidCraft command reference for agents
 
-Over MCP, build a part as one `run_script` program (TypeScript; each command below is a function taking the same parameters, `solid.box({...})`): see `code-mode.md` next to this file. The command shapes here are the same in a script, a `batch` and `call_command`.
+Check `inspect_design` before editing and after switching designs. If `code.pending` is true, wait for the user to resolve the draft. For `code.kind` of `history`, prefer editing the attached TSX. Read `call_command {"id":"code.source","params":{}}` on the same design. Check the full UTF-8 byte count against `code.source_bytes`, preserve IDs, references and unrelated text, then use `call_command {"id":"code.apply","params":{"source":"<complete edited TSX>","revision":"<fresh revision>"}}`. On a stale revision read again and reconcile. For `compact` starters, explicit native requests or unsupported edits, use supported native commands and refresh `code.source`. Never enable or convert Code unasked. Check selection, timeline and measurements before and after, including clearance, manufacturability and views as relevant.
+
+Over MCP, build an ordinary part as one `run_script` program (TypeScript; each command below is a function taking the same parameters, `solid.box({...})`): see `code-mode.md` next to this file. The command shapes here are the same in a script, a `batch` and `call_command`.
 
 These are the shapes of the commands a part build needs, so an agent rarely has to call `find_commands`. The worked example at the end runs in CI (`skill_reference_example_builds_as_documented` in `crates/mcp/src/tests.rs`).
 

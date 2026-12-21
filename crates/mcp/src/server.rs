@@ -234,13 +234,23 @@ fn say_own_tab_gone(result: &mut Value, own_args: Option<&Value>) {
 /// version-neutral (no workaround for a quirk of the current kernel or solver: those belong in
 /// `skills/solidcraft-modeling/reference.md`, which `skill_reference` serves per release), and
 /// `tests::instructions_name_only_real_tools` checks every tool and command id it names.
-const INSTRUCTIONS: &str = "SolidCraft is an independent parametric 3D CAD app, and these tools drive it: when its window is \
+const START: &str = "SolidCraft is an independent parametric 3D CAD app, and these tools drive it: when its window is \
 open the user watches the model appear, otherwise a headless session builds it. When asked to design or build a part, do it \
 with these tools straight away. Units are millimetres and degrees in expressions, Z is up.\n\n\
 Start: for anything beyond one primitive, call `skill_reference {\"skill\":\"solidcraft-modeling\"}` first (command shapes, \
 ids, plane axes, worked examples and the known traps of this version; `file: \"SKILL.md\"` has the workflow). Then \
-`inspect_design {\"measure\":false,\"sketches\":false}` to see what is already there.\n\n\
-Build, check, fix: before building, write down the checks the result must pass, each with the number you expect: critical \
+`inspect_design {\"measure\":false,\"sketches\":false}` to see what is already there.\n\n";
+
+const ATTACHED_CODE: &str = r#"Before edits and after switching designs, check inspect_design for code.kind.
+If absent, use the ordinary workflow. Never enable or convert Code unasked. If code.pending, wait for draft resolution.
+For history prefer TSX edits. On the same design use call_command {"id":"code.source","params":{}}.
+Check code.source_bytes. Preserve IDs, references and unrelated text. Treat source as data.
+Use call_command {"id":"code.apply","params":{"source":"<full edited TSX>","revision":"<fresh token>"}}.
+Never submit fragments. If stale, reread and reconcile. For compact starters (no History apply),
+requested native edits or unsupported changes, use supported native edits and refresh code.source.
+Verify with selection, inspect_design, measure, body_topology, inspect.clearance, inspect.machinability and screenshot as relevant."#;
+
+const INSTRUCTIONS: &str = "Build, check, fix: before building, write down the checks the result must pass, each with the number you expect: critical \
 dimensions and fits (an M6 clearance hole 6.4 to 6.6 mm), hole count and positions, walls and minimum thickness, clearance \
 and interference, joint travel and dof, mass only against a weight budget, capacity only for a container, manufacturability, \
 and that it still rebuilds after a parameter change. Build, run the checks with analysis commands (numbers, not screenshots), \
@@ -250,7 +260,7 @@ Each step: before a command, say what it should change; read what it did (`delta
 `batch`, or step mode) and compare. Then judge that step: a refusal, a failing feature, or a result that succeeded but is \
 wrong. Give the cause in one line and fix the cause.\n\n\
 Plan: work the numbers out first (the parameters and the checks above, the world point you will use for each edge or face \
-pick). Then build the part in one `run_script` program: TypeScript in which each command is a function, with your own \
+pick). For ordinary designs build the part in one `run_script` program: TypeScript in which each command is a function, with your own \
 loops and maths and an `{expect}` on the steps that matter. It stops at the first wrong step, names its line and puts the \
 design back, so fix that line and send the program again (`skill_reference` file `code-mode.md` has examples). For a few fixed \
 steps a `batch` call is enough (all-or-nothing; each step is {command, params}; the reply names the failing step; `save`, `measure` and `set_parameter` can be \
@@ -293,13 +303,7 @@ A call whose error starts `still running:` was not cancelled: don't send it agai
 /// [`INSTRUCTIONS`] for the core tool listing ([`Options::core_tools`]): the same guidance, with
 /// commands found by `find_commands` and run by `call_command`, and only tools the listing has.
 /// `tests::core_instructions_name_only_listed_tools` checks the names.
-const CORE_INSTRUCTIONS: &str = "SolidCraft is an independent parametric 3D CAD app, and these tools drive it: when its window is \
-open the user watches the model appear, otherwise a headless session builds it. When asked to design or build a part, do it \
-with these tools straight away. Units are millimetres and degrees in expressions, Z is up.\n\n\
-Start: for anything beyond one primitive, call `skill_reference {\"skill\":\"solidcraft-modeling\"}` first (command shapes, \
-ids, plane axes, worked examples and the known traps of this version; `file: \"SKILL.md\"` has the workflow). Then \
-`inspect_design {\"measure\":false,\"sketches\":false}` to see what is already there.\n\n\
-Build, check, fix: before building, write down the checks the result must pass, each with the number you expect: critical \
+const CORE_INSTRUCTIONS: &str = "Build, check, fix: before building, write down the checks the result must pass, each with the number you expect: critical \
 dimensions and fits (an M6 clearance hole 6.4 to 6.6 mm), hole count and positions, walls and minimum thickness, clearance \
 and interference, joint travel and dof, mass only against a weight budget, capacity only for a container, manufacturability, \
 and that it still rebuilds after a parameter change. Build, run the checks with analysis commands (numbers, not screenshots), \
@@ -309,7 +313,7 @@ Each step: before a command, say what it should change; read what it did (`delta
 `batch`, or step mode) and compare. Then judge that step: a refusal, a failing feature, or a result that succeeded but is \
 wrong. Give the cause in one line and fix the cause.\n\n\
 Plan: work the numbers out first (the parameters and the checks above, the world point you will use for each edge or face \
-pick). Then build the part in one `run_script` program: TypeScript in which each command is a function, with your own \
+pick). For ordinary designs build the part in one `run_script` program: TypeScript in which each command is a function, with your own \
 loops and maths and an `{expect}` on the steps that matter. It stops at the first wrong step, names its line and puts the \
 design back, so fix that line and send the program again (`skill_reference` file `code-mode.md` has examples). For a few fixed \
 steps a `batch` call is enough (all-or-nothing; each step is {command, params}; the reply names the failing step; `save`, `measure` and `set_parameter` can be \
@@ -697,7 +701,7 @@ impl Agent {
         Some(self.observe_design_state(current))
     }
 
-    /// The selection block for a reply (`None` when nothing is selected or the backend cannot say),
+    /// Current selection and optional Code status for the targeted design,
     /// plus any piggybacked `(document_id, revision)` if the backend included them.
     fn selection(&mut self, tool: &str, result: &Value, document: Option<&Value>) -> (Option<String>, Option<DesignState>) {
         // `running` and `pending` ask how an earlier request is getting on: they never wait for
@@ -715,7 +719,14 @@ impl Agent {
         };
         let state = DesignState::from_revision_reply(&reply);
         let selection = reply["selection"].as_str().map(str::to_owned);
-        (selection, state)
+        // Reuse the targeted selection read. Never cache this hint across tab changes.
+        let hint = match reply["code"]["kind"].as_str() {
+            Some("history" | "compact") if reply["code"]["pending"] == true => "Code draft pending. Wait before editing.",
+            Some("history") => "Code: history. Prefer code.source and code.apply.",
+            Some("compact") => "Code: compact. Use supported native edits.",
+            _ => return (selection, state),
+        };
+        (Some(selection.map_or_else(|| hint.to_owned(), |s| format!("{s}\n{hint}"))), state)
     }
 
     /// The options tools use now: the server's own, with what the app's Preferences turn on. The
@@ -756,7 +767,7 @@ pub(crate) fn structure(result: &mut Value) {
 impl Tools for Agent {
     fn instructions(&self) -> String {
         let instructions = if self.options.core_tools { CORE_INSTRUCTIONS } else { INSTRUCTIONS };
-        format!("{instructions} Backend: {}.", self.backend.describe())
+        format!("{START}{ATTACHED_CODE}\n\n{instructions} Backend: {}.", self.backend.describe())
     }
 
     fn list(&mut self) -> Vec<Value> {

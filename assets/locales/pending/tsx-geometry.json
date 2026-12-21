@@ -1,0 +1,90 @@
+{
+  "en": {
+    "tsx.geometry_cancel": "Cancel geometry check",
+    "tsx.geometry_check": "Check Geometry",
+    "tsx.geometry_contact": "Contact",
+    "tsx.geometry_gap": "Clearance",
+    "tsx.geometry_intended": "Declared intended",
+    "tsx.geometry_milling": "3-axis milling",
+    "tsx.geometry_overlap": "Overlap",
+    "tsx.geometry_partial": "Some pairs or milling checks were untested.",
+    "tsx.geometry_summary": "Overlaps {overlaps} · Contacts {contacts} · Gaps below 0.1 mm {gaps} · 3-axis milling issues {milling}"
+  },
+  "ar": {
+    "tsx.geometry_cancel": "إلغاء فحص الهندسة",
+    "tsx.geometry_check": "فحص الهندسة",
+    "tsx.geometry_contact": "تلامس",
+    "tsx.geometry_gap": "خلوص",
+    "tsx.geometry_intended": "محدد كمقصود",
+    "tsx.geometry_milling": "تفريز بثلاثة محاور",
+    "tsx.geometry_overlap": "تداخل",
+    "tsx.geometry_partial": "لم تُختبر بعض الأزواج أو فحوص التفريز.",
+    "tsx.geometry_summary": "تداخلات {overlaps} · تلامسات {contacts} · خلوص أقل من 0.1 مم {gaps} · مشكلات تفريز بثلاثة محاور {milling}"
+  },
+  "de": {
+    "tsx.geometry_cancel": "Geometrieprüfung abbrechen",
+    "tsx.geometry_check": "Geometrie prüfen",
+    "tsx.geometry_contact": "Kontakt",
+    "tsx.geometry_gap": "Abstand",
+    "tsx.geometry_intended": "Als beabsichtigt markiert",
+    "tsx.geometry_milling": "3-Achs-Fräsen",
+    "tsx.geometry_overlap": "Überschneidung",
+    "tsx.geometry_partial": "Einige Paare oder Fräsmerkmale wurden nicht geprüft.",
+    "tsx.geometry_summary": "Überschneidungen {overlaps} · Kontakte {contacts} · Abstände unter 0,1 mm {gaps} · Probleme beim 3-Achs-Fräsen {milling}"
+  },
+  "he": {
+    "tsx.geometry_cancel": "ביטול בדיקת הגאומטריה",
+    "tsx.geometry_check": "בדיקת גאומטריה",
+    "tsx.geometry_contact": "מגע",
+    "tsx.geometry_gap": "מרווח",
+    "tsx.geometry_intended": "מסומן כמכוון",
+    "tsx.geometry_milling": "כרסום בשלושה צירים",
+    "tsx.geometry_overlap": "חפיפה",
+    "tsx.geometry_partial": "חלק מהזוגות או מבדיקות הכרסום לא נבדקו.",
+    "tsx.geometry_summary": "חפיפות {overlaps} · מגעים {contacts} · מרווחים מתחת ל־0.1 מ״מ {gaps} · בעיות כרסום בשלושה צירים {milling}"
+  },
+  "ja": {
+    "tsx.geometry_cancel": "形状チェックをキャンセル",
+    "tsx.geometry_check": "形状をチェック",
+    "tsx.geometry_contact": "接触",
+    "tsx.geometry_gap": "隙間",
+    "tsx.geometry_intended": "意図的な接触として指定",
+    "tsx.geometry_milling": "3軸切削",
+    "tsx.geometry_overlap": "干渉",
+    "tsx.geometry_partial": "一部のペアまたは切削項目は未確認です。",
+    "tsx.geometry_summary": "干渉 {overlaps} · 接触 {contacts} · 0.1 mm 未満の隙間 {gaps} · 3軸切削の問題 {milling}"
+  },
+  "ko": {
+    "tsx.geometry_cancel": "형상 검사 취소",
+    "tsx.geometry_check": "형상 검사",
+    "tsx.geometry_contact": "접촉",
+    "tsx.geometry_gap": "간격",
+    "tsx.geometry_intended": "의도적으로 지정됨",
+    "tsx.geometry_milling": "3축 밀링",
+    "tsx.geometry_overlap": "겹침",
+    "tsx.geometry_partial": "일부 쌍 또는 밀링 항목을 검사하지 않았습니다.",
+    "tsx.geometry_summary": "겹침 {overlaps} · 접촉 {contacts} · 0.1 mm 미만의 간격 {gaps} · 3축 밀링 문제 {milling}"
+  },
+  "vi": {
+    "tsx.geometry_cancel": "Hủy kiểm tra hình học",
+    "tsx.geometry_check": "Kiểm tra hình học",
+    "tsx.geometry_contact": "Tiếp xúc",
+    "tsx.geometry_gap": "Khe hở",
+    "tsx.geometry_intended": "Đã xác định là có chủ ý",
+    "tsx.geometry_milling": "Phay 3 trục",
+    "tsx.geometry_overlap": "Chồng lấn",
+    "tsx.geometry_partial": "Một số cặp hoặc mục phay chưa được kiểm tra.",
+    "tsx.geometry_summary": "Chồng lấn {overlaps} · Tiếp xúc {contacts} · Khe hở dưới 0,1 mm {gaps} · Vấn đề phay 3 trục {milling}"
+  },
+  "zh": {
+    "tsx.geometry_cancel": "取消几何检查",
+    "tsx.geometry_check": "检查几何",
+    "tsx.geometry_contact": "接触",
+    "tsx.geometry_gap": "间隙",
+    "tsx.geometry_intended": "已标记为预期",
+    "tsx.geometry_milling": "三轴铣削",
+    "tsx.geometry_overlap": "重叠",
+    "tsx.geometry_partial": "有些几何体对或铣削项目尚未检查。",
+    "tsx.geometry_summary": "重叠 {overlaps} · 接触 {contacts} · 小于 0.1 mm 的间隙 {gaps} · 三轴铣削问题 {milling}"
+  }
+}

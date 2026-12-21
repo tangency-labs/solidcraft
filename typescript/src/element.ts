@@ -1,11 +1,13 @@
 // Elements and rendering: function components are called until only intrinsic elements
 // (`<box>`, `<extrude>`, ...) are left, as a plain tree of nodes.
+import type { IntrinsicElements } from "./elements.ts";
 
 /** Where an element is in the user's file, from the JSX development transform. */
 export interface Source {
   fileName?: string;
   lineNumber?: number;
   columnNumber?: number;
+  attributes?: Record<string,string>;
 }
 
 export const Fragment = Symbol.for("solidcraft.fragment");
@@ -22,6 +24,32 @@ export type Child = Element | Child[] | null | undefined | false | true | string
 export function createElement(type: Element["type"], props: Record<string, unknown>, _key?: unknown, source?: Source): Element {
   return { $$element: true, type, props: props ?? {}, source: source?.fileName ? source : callerSource() };
 }
+
+export const modelTags = ["part", "box", "hole", "linearPattern", "op", "native", "assembly", "linkedDesign", "component", "revolute"] as const;
+type Tag = typeof modelTags[number];
+type Props<K extends Tag> = K extends "op" | "native" ? IntrinsicElements[K] : Omit<IntrinsicElements[K], "children"> & { id: string };
+
+/** A rendered model operation. Both syntaxes retain IDs and source locations in this tree. */
+export type Operation = {
+  [K in Tag]: { tag: K; props: Props<K>; children: Operation[]; source?: Source; component?: string };
+}[Tag];
+
+/** Functional forms use the same props, source tracking and elements as intrinsic JSX. */
+function operation<K extends Tag>(type: K) {
+  return (props: Props<K>, ...children: "children" extends keyof IntrinsicElements[K] ? Child[] : []): Element =>
+    createElement(type, children.length ? { ...props, children } : { ...props });
+}
+
+export const part = operation("part");
+export const op = operation("op");
+export const native = operation("native");
+export const assembly = operation("assembly");
+export const linkedDesign = operation("linkedDesign");
+export const component = operation("component");
+export const revolute = operation("revolute");
+export const box = operation("box");
+export const hole = operation("hole");
+export const linearPattern = operation("linearPattern");
 
 /**
  * Where the JSX was written, from the stack, when the transform passes no source (the

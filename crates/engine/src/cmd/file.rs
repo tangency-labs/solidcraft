@@ -3331,6 +3331,13 @@ fn write(
     sign: bool,
     signing_key: Option<&str>,
 ) -> Result<Value> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::solid_code::source(&s.doc).is_some() {
+        if format == "json" {
+            return Err(bad(cmd, "Save this code-based document as an .sc container to keep its source"));
+        }
+        crate::solid_code::verified(&s.doc).map_err(|msg| bad(cmd, &msg))?;
+    }
     // A path outside the agent's folders says so first, whatever its name.
     solidcraft_io::vfs::check(path).map_err(|e| EngineError::Other(e.to_string()))?;
     if s.forms_prototype.is_some() {
