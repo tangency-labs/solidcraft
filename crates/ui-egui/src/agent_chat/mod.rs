@@ -4607,7 +4607,8 @@ fn poll_background_events(
     turn_ended
 }
 
-fn after_turn_background(
+#[allow(clippy::too_many_arguments)]
+fn flush_background_queue(
     chat: &mut AgentChat,
     session: &solidcraft_engine::Session,
     cam: &solidcraft_viewport::Camera,
@@ -4615,19 +4616,11 @@ fn after_turn_background(
     entries: &[agents::Entry],
     viewport_dark: bool,
     show_grid: bool,
+    interrupted: bool,
 ) {
-    let reason = chat.ended.take().unwrap_or_default();
-    let steering = std::mem::take(&mut chat.steering);
     if chat.state() != State::Ready || chat.pending.is_empty() {
         return;
     }
-    let interrupted = if steering && !matches!(reason.as_str(), "auth" | "error") {
-        reason == "cancelled"
-    } else if !chat.stopped && reason.is_empty() {
-        false
-    } else {
-        return;
-    };
     let takes_paths = agents::pick_entry(entries, chat.agent_id.as_deref(), &preferences.agent_default).is_some_and(|e| !e.kind.is_api());
     let max = if takes_paths { attach::MAX_ON_MESSAGE } else { attach::MAX_FILES };
     chat.pending_edit = None;
@@ -4677,6 +4670,39 @@ fn after_turn_background(
     let text = context::with_context(&prompt, &context);
     let view_png = image.then(|| crate::control::view_png_for(session, cam, preferences, viewport_dark, show_grid, VIEW_IMAGE.0, VIEW_IMAGE.1));
     start_turn_with_on(chat, session, None, text, image, at, files, interrupted.then_some(INTERRUPT_NOTE), view_png);
+}
+
+pub(super) fn send_background_queue(app: &mut SolveApp, index: usize, interrupted: bool) {
+    let viewport_dark = app.viewport_dark();
+    let show_grid = app.ui.show_grid;
+    let entries = agents::entries(app);
+    let SolveApp { docs, preferences, .. } = app;
+    let Some(slot) = docs.slot_mut(index) else { return };
+    flush_background_queue(&mut slot.agent_chat, &slot.session, &slot.cam, preferences, &entries, viewport_dark, show_grid, interrupted);
+}
+
+fn after_turn_background(
+    chat: &mut AgentChat,
+    session: &solidcraft_engine::Session,
+    cam: &solidcraft_viewport::Camera,
+    preferences: &crate::prefs::Prefs,
+    entries: &[agents::Entry],
+    viewport_dark: bool,
+    show_grid: bool,
+) {
+    let reason = chat.ended.take().unwrap_or_default();
+    let steering = std::mem::take(&mut chat.steering);
+    if chat.state() != State::Ready || chat.pending.is_empty() {
+        return;
+    }
+    let interrupted = if steering && !matches!(reason.as_str(), "auth" | "error") {
+        reason == "cancelled"
+    } else if !chat.stopped && reason.is_empty() {
+        false
+    } else {
+        return;
+    };
+    flush_background_queue(chat, session, cam, preferences, entries, viewport_dark, show_grid, interrupted);
 }
 
 fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {

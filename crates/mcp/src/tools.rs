@@ -104,7 +104,8 @@ pub const CORE_TOOLS: &[&str] = &[
 /// Unlike CAD commands, these are not in the engine command registry (so `find_commands`
 /// never discovers them); they are listed alongside [`CORE_TOOLS`] when bridged to the
 /// desktop app for external MCP clients.
-pub const ASSISTANT_TOOLS: &[&str] = &["assistant_list", "assistant_read", "assistant_send", "assistant_stop", "assistant_reset", "assistant_wait"];
+pub const ASSISTANT_TOOLS: &[&str] =
+    &["assistant_list", "assistant_read", "assistant_send", "assistant_send_now", "assistant_stop", "assistant_reset", "assistant_wait"];
 
 /// Every tool, with its JSON schema, as the server has them by default. The same list serves the
 /// headless and the bridged backend.
@@ -621,8 +622,8 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              small local CAD work in that design): `document` (id), `tab_id`, `title`, `path`, `active`, `connected`, `running` (a turn is in \
              progress), `queued` (messages waiting), `waiting_approvals_count` (questions waiting for the person), `revision` and \
              `shared_session`. Tabs whose design lies outside this server's folders are not listed. Use it to pick the `document` for \
-             `assistant_read`, `assistant_wait`, `assistant_send`, `assistant_stop` and `assistant_reset`. External MCP clients only; not \
-             available in the in-app Assistant. Needs the desktop app: headless returns an error.",
+             `assistant_read`, `assistant_wait`, `assistant_send`, `assistant_send_now`, `assistant_stop` and `assistant_reset`. External MCP \
+             clients only; not available in the in-app Assistant. Needs the desktop app: headless returns an error.",
             object(json!({}), &[]),
             Effect::ReadOnly,
         ),
@@ -670,6 +671,24 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "document": {"anyOf": [{"type": "string"}, {"type": "integer"}], "description": "The tab: its `document` id, `tab_id`, path or title from `assistant_list` (default: the active tab)"},
                 }),
                 &["prompt"],
+            ),
+            Effect::Edits,
+        ),
+        tool(
+            "assistant_send_now",
+            "Send an Assistant's queued messages now",
+            "Force-send the queued messages waiting in a design tab's built-in Assistant, as its Send now button does: interrupts/steers \
+             the running turn when `Busy` so the queued messages go once it ends (`status: \"steering\"`), or flushes held queued \
+             messages immediately when `Ready` (`status: \"started\"`). Refuses when the queue is empty, while the person is editing a \
+             queued message, while it needs a sign-in, when it is not ready (`Starting`, `Off`, `Exited` or `Failed`), or for a \
+             background tab in shared-session mode. The person's approvals stay in force. A lost reply is never sent again by this \
+             server so a stale call cannot interrupt a later turn or flush later messages. External MCP clients only; not available in \
+             the in-app Assistant. Needs the desktop app: headless returns an error.",
+            object(
+                json!({
+                    "document": {"anyOf": [{"type": "string"}, {"type": "integer"}], "description": "The tab: its `document` id, `tab_id`, path or title from `assistant_list` (default: the active tab)"},
+                }),
+                &[],
             ),
             Effect::Edits,
         ),
@@ -1257,7 +1276,7 @@ pub fn call_tool_with_context(b: &mut dyn Backend, name: &str, args: &Value, opt
     let empty = Map::new();
     let a = args.as_object().unwrap_or(&empty);
     if let Some(doc) = a.get("document").filter(|v| !v.is_null())
-        && !matches!(name, "assistant_read" | "assistant_wait" | "assistant_send" | "assistant_stop" | "assistant_reset")
+        && !matches!(name, "assistant_read" | "assistant_wait" | "assistant_send" | "assistant_send_now" | "assistant_stop" | "assistant_reset")
     {
         if !is_document_targeted_tool(name) {
             return text_result(&Value::String(format!("`{name}` does not support `document`")), true, opts);
@@ -2227,7 +2246,9 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
             }
             b.call("ui.agent_cursor", params)
         }
-        "assistant_list" | "assistant_read" | "assistant_send" | "assistant_stop" | "assistant_reset" | "assistant_wait" => assistant(b, name, a),
+        "assistant_list" | "assistant_read" | "assistant_send" | "assistant_send_now" | "assistant_stop" | "assistant_reset" | "assistant_wait" => {
+            assistant(b, name, a)
+        }
         "undo" => exec(b, "edit.undo", json!({})),
         "redo" => exec(b, "edit.redo", json!({})),
         "new_design" => exec(b, "file.new", pick(a, &["name", "new_tab"])),
@@ -2237,10 +2258,11 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
     }
 }
 
-/// `assistant_list`, `assistant_read`, `assistant_send`, `assistant_stop`, `assistant_reset` and
-/// `assistant_wait` (#23624, #24085): the desktop app's per-tab Assistant, over the `assistant.*`
-/// control methods. They are the app's own, so a headless session says so at once;
-/// `assistant_send`, `assistant_stop` and `assistant_reset` are never sent twice (see `Remote`).
+/// `assistant_list`, `assistant_read`, `assistant_send`, `assistant_send_now`, `assistant_stop`,
+/// `assistant_reset` and `assistant_wait` (#23624, #24085, #35916): the desktop app's per-tab
+/// Assistant, over the `assistant.*` control methods. They are the app's own, so a headless session
+/// says so at once; `assistant_send`, `assistant_send_now`, `assistant_stop` and `assistant_reset`
+/// are never sent twice (see `Remote`).
 fn assistant(b: &mut dyn Backend, tool: &str, a: &Map<String, Value>) -> Result<Value, String> {
     if !b.has_ui() {
         return Err(format!("{tool}: needs the desktop app (headless has no design tabs, so no per-tab Assistant)"));
@@ -2249,6 +2271,7 @@ fn assistant(b: &mut dyn Backend, tool: &str, a: &Map<String, Value>) -> Result<
         "assistant_list" => ("assistant.list", &[]),
         "assistant_read" => ("assistant.read", &["document", "since", "limit", "summary_only", "include_model_summary"]),
         "assistant_send" => ("assistant.send", &["prompt", "document"]),
+        "assistant_send_now" => ("assistant.send_now", &["document"]),
         "assistant_reset" => ("assistant.reset", &["document", "agent"]),
         "assistant_wait" => ("assistant.wait", &["document", "documents", "since", "timeout_ms", "limit", "summary_only", "include_model_summary"]),
         _ => ("assistant.stop", &["document"]),
@@ -2581,7 +2604,7 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
         "quit_app" => Err("`quit_app` is a tool, not a command: call it on its own".into()),
         "preferences" => Err("`preferences` is a tool, not a command: call it on its own".into()),
         "agent_cursor" => Err("`agent_cursor` is a tool, not a command: call it on its own".into()),
-        "assistant_list" | "assistant_read" | "assistant_send" | "assistant_stop" | "assistant_reset" | "assistant_wait" => {
+        "assistant_list" | "assistant_read" | "assistant_send" | "assistant_send_now" | "assistant_stop" | "assistant_reset" | "assistant_wait" => {
             Err(format!("`{command}` is a tool, not a command: call it on its own"))
         }
         "version" => Err("`version` is a tool, not a command: call it on its own".into()),
@@ -2630,6 +2653,7 @@ const TOOL_STEPS: &[&str] = &[
     "assistant_read",
     "assistant_reset",
     "assistant_send",
+    "assistant_send_now",
     "assistant_stop",
     "assistant_wait",
     "batch",

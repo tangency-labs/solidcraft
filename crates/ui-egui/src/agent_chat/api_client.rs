@@ -73,6 +73,7 @@ const HIDDEN_TOOLS: &[&str] = &[
     "assistant_read",
     "assistant_reset",
     "assistant_send",
+    "assistant_send_now",
     "assistant_stop",
     "assistant_wait",
     "crash_reports",
