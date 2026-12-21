@@ -5892,7 +5892,11 @@ fn chain_fingerprint(
     // one rebuilds once. A mirror of bodies without a torus keeps the key it had.
     let fp = if !rolled_back && !f.suppressed && st.is_some_and(|st| mirror_source_holds_torus(doc, f, st)) { fp ^ mirror_torus_salt() } else { fp };
     // An edge flange on a sheet with a cut across a joint rebuilds once (#25042).
-    if !rolled_back && !f.suppressed && st.is_some_and(|st| more::edge_flange_on_cut_sheet(f, st)) { fp ^ edge_flange_cut_salt() } else { fp }
+    let fp =
+        if !rolled_back && !f.suppressed && st.is_some_and(|st| more::edge_flange_on_cut_sheet(f, st)) { fp ^ edge_flange_cut_salt() } else { fp };
+    // A cable solved from its lengths is solved in its first anchor's part, not the world: it
+    // rebuilds once, as it can bow to its other side.
+    if !rolled_back && !f.suppressed && cable_body::solved_in_part_frame(doc, f) { fp ^ cable_part_frame_salt() } else { fp }
 }
 
 /// The salt a mirror of a torus face adds to its fingerprint (a saved model's old fingerprint is
@@ -31679,7 +31683,7 @@ mod cable_body;
 mod model_cache;
 #[path = "eval_more.rs"]
 mod more;
-pub use cable_body::{installation_now, part_frame, solved_shape, swept_cable_body};
+pub use cable_body::{cable_part_frame_salt, installation_now, part_frame, solved_shape, swept_cable_body};
 pub use model_cache::{PendingChecks, SavedModel};
 pub use more::{align_motion, edge_flange_cut_salt};
 #[path = "eval_ancestry.rs"]

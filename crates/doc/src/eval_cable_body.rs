@@ -52,26 +52,28 @@ pub(super) fn tool(doc: &Document, f: &Feature, route: u64, corner_radius: Optio
     let key = frame.filter(|_| route.accepted.is_none()).map(|frame| CableKey::of(route, radius, corner_radius, &placed, frame));
     let kept = key.as_ref().and_then(|key| CABLES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(|k| k.matches(key)));
     let body = match (kept, &key) {
-        (Some((body, then, said)), Some(key)) => {
-            if said.is_some() {
-                *warning = said;
+        (Some((body, then, smaller)), Some(key)) => {
+            // The corners rounded smaller, named for this route: another route of the same
+            // numbers can have put the body.
+            if let Some(said) = smaller_corners_warning(route, corner_radius, &smaller) {
+                *warning = Some(said);
             }
             moved(&body, then, key.frame)?
         }
         _ => {
-            let segs: Vec<kernel::PathSeg> = match &route.lengths {
-                Some(lengths) => solved(route, &placed, lengths, accepted.as_ref(), frame)?,
-                None => laid(route, &placed, corner_radius, warning)?,
+            let (segs, smaller): (Vec<kernel::PathSeg>, Vec<(usize, f64)>) = match &route.lengths {
+                Some(lengths) => (solved(route, &placed, lengths, accepted.as_ref(), frame)?, Vec::new()),
+                None => laid(route, &placed, corner_radius)?,
             };
+            if let Some(said) = smaller_corners_warning(route, corner_radius, &smaller) {
+                *warning = Some(said);
+            }
             let body = swept_cable_body(radius, &segs)?;
             if let Some(key) = key {
                 let frame = key.frame;
                 // Dropped after the lock: the cable another thread put meanwhile, or the oldest.
-                let dropped = CABLES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).put(
-                    key,
-                    (body.clone(), frame, warning.clone()),
-                    CableKey::matches,
-                );
+                let dropped =
+                    CABLES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).put(key, (body.clone(), frame, smaller), CableKey::matches);
                 drop(dropped);
             }
             body
@@ -99,6 +101,25 @@ const RIBBON_SECTION_TURN: f64 = std::f64::consts::PI / 18.0;
 /// The most sections a twisting ribbon's body is lofted through (the kernel's loft along a
 /// centreline takes 50).
 const RIBBON_SECTIONS: usize = 50;
+
+/// The salt a Cable feature whose route holds its cable's lengths adds to its fingerprint (a
+/// saved model's old fingerprint is the new one XOR this; a test of a saved design reads it).
+/// Such a cable is now solved in its first anchor's part's frame, where it was solved in the
+/// world's, and can bow to its other side: a design saved before evaluates it once again, with
+/// the changed-result note where it does.
+#[doc(hidden)]
+pub fn cable_part_frame_salt() -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    "cable-solved-in-part-frame".hash(&mut h);
+    h.finish()
+}
+
+/// Whether `f` is a Cable feature whose route's shape is solved from its lengths
+/// ([`cable_part_frame_salt`]); one laid along its anchors does not pick a side, and is not.
+pub(super) fn solved_in_part_frame(doc: &Document, f: &Feature) -> bool {
+    let FeatureKind::CableBody { route, .. } = &f.kind else { return false };
+    doc.cable_routes.iter().any(|r| r.id == *route && r.lengths.is_some())
+}
 
 /// The body of a flat cable along `route`: its rectangle swept along the route as laid along its
 /// anchors, its face turned as [`solidcraft_feature_route::laid_ribbon`] lays it. With
@@ -138,7 +159,10 @@ fn laid_ribbon(
     warning: &mut Option<String>,
 ) -> Result<(Vec<kernel::PathSeg>, Lay)> {
     let pose: Vec<Vec3> = placed.iter().map(|&(p, _)| p).collect();
-    let corners = corners(route, &pose, corner_radius, warning)?;
+    let (corners, smaller) = corners(route, &pose, corner_radius)?;
+    if let Some(said) = smaller_corners_warning(route, corner_radius, &smaller) {
+        *warning = Some(said);
+    }
     let name = &route.name;
     match solidcraft_feature_route::laid_ribbon(&pose, &corners, normals) {
         Ok(laid) => Ok((laid.path, laid.lay)),
@@ -310,8 +334,9 @@ fn first_part_frame(doc: &Document, route: &CableRoute, placed: &[(Vec3, Option<
 /// The most Cable bodies kept to be moved again.
 const CABLES_KEPT: usize = 128;
 
-/// Cable bodies lately swept, each with the frame it was solved in and the warning it gave.
-static CABLES: std::sync::Mutex<crate::end_plate::Recent<CableKey, (kernel::Body, Rigid3, Option<String>)>> =
+/// Cable bodies lately swept, each with the frame it was solved in and the corners it rounded
+/// smaller than the feature's corner radius (each anchor and radius), which the warning names.
+static CABLES: std::sync::Mutex<crate::end_plate::Recent<CableKey, (kernel::Body, Rigid3, Vec<(usize, f64)>)>> =
     std::sync::Mutex::new(crate::end_plate::Recent::new(CABLES_KEPT));
 
 /// How near, in mm (and as a part of a unit direction), an anchor must sit where it sat
@@ -397,39 +422,35 @@ fn moved(body: &kernel::Body, then: Rigid3, now: Rigid3) -> Result<kernel::Body>
 
 /// The cable along its placed anchors: straight between them, round at each corner it rounds,
 /// and with `corner_radius` round at each other corner it turns at, as large as fits up to that
-/// radius (`warning` names those rounded smaller). A corner it turns without rounding, or rounds
-/// more widely than its spans hold, is the feature's error, naming the anchor: a tube swept
-/// through either would not keep the route.
-fn laid(
-    route: &CableRoute,
-    placed: &[(Vec3, Option<Vec3>)],
-    corner_radius: Option<f64>,
-    warning: &mut Option<String>,
-) -> Result<Vec<kernel::PathSeg>> {
+/// radius (with the corners rounded smaller, each anchor and radius). A corner it turns without
+/// rounding, or rounds more widely than its spans hold, is the feature's error, naming the
+/// anchor: a tube swept through either would not keep the route.
+fn laid(route: &CableRoute, placed: &[(Vec3, Option<Vec3>)], corner_radius: Option<f64>) -> Result<(Vec<kernel::PathSeg>, Vec<(usize, f64)>)> {
     let pose: Vec<Vec3> = placed.iter().map(|&(p, _)| p).collect();
-    let corners = corners(route, &pose, corner_radius, warning)?;
-    laid_arcs(&pose, &corners).map_err(|e| laid_error(&route.name, e))
+    let (corners, smaller) = corners(route, &pose, corner_radius)?;
+    Ok((laid_arcs(&pose, &corners).map_err(|e| laid_error(&route.name, e))?, smaller))
 }
 
 /// The corners a cable's body rounds along `pose`, each its anchor and radius: the route's own
 /// rounded corners, and with `corner_radius` every other corner it turns at, as large as fits up
-/// to that radius (`warning` names those rounded smaller; [`body_corners`]).
-fn corners(route: &CableRoute, pose: &[Vec3], corner_radius: Option<f64>, warning: &mut Option<String>) -> Result<Vec<(usize, f64)>> {
-    let mut corners: Vec<(usize, f64)> = route.anchors.iter().enumerate().filter_map(|(i, a)| a.round.then_some((i, a.radius?))).collect();
-    let name = &route.name;
-    if let Some(radius) = corner_radius {
-        let (all, smaller) = body_corners(pose, &corners, radius)
-            .ok_or_else(|| invalid(format!("the Cable feature of route `{name}` needs a corner radius above 0 mm")))?;
-        corners = all;
-        if !smaller.is_empty() {
-            let at: Vec<String> = smaller.iter().map(|&(i, r)| format!("anchor {} at {r:.2} mm", i + 1)).collect();
-            *warning = Some(format!(
-                "cable route `{name}`: the corner radius of {radius} mm does not fit every corner where the parts are now, so the body rounds smaller there: {}",
-                at.join(", ")
-            ));
-        }
-    }
-    Ok(corners)
+/// to that radius, and those rounded smaller ([`body_corners`]; [`smaller_corners_warning`]).
+fn corners(route: &CableRoute, pose: &[Vec3], corner_radius: Option<f64>) -> Result<(Vec<(usize, f64)>, Vec<(usize, f64)>)> {
+    let corners: Vec<(usize, f64)> = route.anchors.iter().enumerate().filter_map(|(i, a)| a.round.then_some((i, a.radius?))).collect();
+    let Some(radius) = corner_radius else { return Ok((corners, Vec::new())) };
+    body_corners(pose, &corners, radius)
+        .ok_or_else(|| invalid(format!("the Cable feature of route `{}` needs a corner radius above 0 mm", route.name)))
+}
+
+/// The warning naming the corners of `route` its Cable feature rounds smaller than its
+/// `corner_radius`, each anchor and the radius it is rounded at; none where none is.
+fn smaller_corners_warning(route: &CableRoute, corner_radius: Option<f64>, smaller: &[(usize, f64)]) -> Option<String> {
+    let radius = corner_radius.filter(|_| !smaller.is_empty())?;
+    let at: Vec<String> = smaller.iter().map(|&(i, r)| format!("anchor {} at {r:.2} mm", i + 1)).collect();
+    Some(format!(
+        "cable route `{}`: the corner radius of {radius} mm does not fit every corner where the parts are now, so the body rounds smaller there: {}",
+        route.name,
+        at.join(", ")
+    ))
 }
 
 /// Why route `name` cannot be laid along its anchors, naming the anchor.
