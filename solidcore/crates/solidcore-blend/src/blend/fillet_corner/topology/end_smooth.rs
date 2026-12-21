@@ -241,7 +241,11 @@ fn is_crease_at(
 /// angle, not a NaN from `asin` that would make the crease read as smooth (#36015). A NaN `off`
 /// is not past any angle.
 fn tilts_past(off: f64, angle_rad: f64) -> bool {
-    let tilt = if off >= 1.0 { core::f64::consts::FRAC_PI_2 } else { det::asin(off) };
+    let tilt = if off >= 1.0 {
+        core::f64::consts::FRAC_PI_2
+    } else {
+        det::asin(off)
+    };
     tilt > angle_rad
 }
 
@@ -985,9 +989,15 @@ mod tests {
             for angle in [0.0, 0.1, 1.0, FRAC_PI_2 - 1e-9] {
                 assert!(tilts_past(off, angle), "off {off:e}, angle {angle}");
             }
-            assert!(!tilts_past(off, FRAC_PI_2), "off {off:e} is a right angle, not more");
+            assert!(
+                !tilts_past(off, FRAC_PI_2),
+                "off {off:e} is a right angle, not more"
+            );
         }
-        assert!(tilts_past(0.5, 0.5) && !tilts_past(0.5, 0.6), "below 1 it is asin, as before");
+        assert!(
+            tilts_past(0.5, 0.5) && !tilts_past(0.5, 0.6),
+            "below 1 it is asin, as before"
+        );
         assert!(!tilts_past(f64::NAN, 0.0));
     }
 }
