@@ -7452,6 +7452,19 @@ fn a_turned_views_notes_and_balloons_turn_with_it() {
     }
 }
 
+/// A view that has a section view isn't turned, as the section's cutting line is drawn on its paper
+/// and the grips move it there (#32740): the edit is refused and the drawing is as it was.
+#[test]
+fn a_view_with_a_section_view_isnt_turned() {
+    let mut s = block_drawing();
+    let (_, front) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "scale": "1:2"}));
+    let line = json!({"kind": "full", "points": [[-10.0, 10.0], [110.0, 10.0]], "arrows": "right"});
+    create(&mut s, SECTION, json!({"parent": ids::encode(front), "line": line}));
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    let why = edit_refused(&mut s, front, json!({"rotation": 30}));
+    assert!(why.contains("not supported yet: a section, auxiliary, looking or detail view of a turned view"), "{why}");
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+}
 /// A view that has an auxiliary view isn't turned, as its side is drawn on its paper: the edit is
 /// refused and the drawing is as it was.
 #[test]
