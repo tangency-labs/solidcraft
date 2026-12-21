@@ -2079,21 +2079,31 @@ mod tests {
     }
 
     /// Install from URL… hands the keyboard to its repository field, as other one-field prompts
-    /// do, so typing fills it and not the Preferences search behind the dialog (#35802).
+    /// do, so typing fills it and not the Preferences search behind the dialog (#35802). Also
+    /// while the window itself is not focused (the control channel types into it then, as an
+    /// agent driving the app or a display without a window manager does): egui's field still
+    /// takes the text, so Preferences must leave it alone.
     #[cfg(not(feature = "mas"))]
     #[test]
     fn install_from_url_field_takes_the_keyboard_from_preferences_search() {
-        let mut h = crate::scenario::Harness::new();
-        h.app.home.open = false;
-        h.call("ui.prefs", serde_json::json!({"open": "Plugins"}));
-        h.frames(3);
-        h.step(&serde_json::json!({"click": {"handle": "prefs:plugins:install_url"}})).expect("press Install from URL…");
-        h.frames(3);
-        assert!(crate::scenario::rect_of("prefs:plugins:url").is_some(), "the URL form is open");
-        h.step(&serde_json::json!({"text": "abc"})).expect("type an address");
-        h.frames(2);
-        assert_eq!(h.app.prefs_window.shell.filter, "", "typed text went to Preferences search");
-        assert_eq!(h.app.plugin_install.url.as_deref(), Some("abc"), "the repository field holds the typed text");
+        for window_unfocused in [false, true] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.call("ui.prefs", serde_json::json!({"open": "Plugins"}));
+            h.frames(3);
+            h.step(&serde_json::json!({"click": {"handle": "prefs:plugins:install_url"}})).expect("press Install from URL…");
+            h.window_unfocused = window_unfocused;
+            h.frames(3);
+            assert!(crate::scenario::rect_of("prefs:plugins:url").is_some(), "the URL form is open");
+            h.step(&serde_json::json!({"text": "abc"})).expect("type an address");
+            h.frames(2);
+            assert_eq!(h.app.prefs_window.shell.filter, "", "typed text went to Preferences search (window unfocused: {window_unfocused})");
+            assert_eq!(
+                h.app.plugin_install.url.as_deref(),
+                Some("abc"),
+                "the repository field holds the typed text (window unfocused: {window_unfocused})"
+            );
+        }
     }
 
     /// The Mac App Store build (`mas`, issue #26091) installs plugins from a file only: Install

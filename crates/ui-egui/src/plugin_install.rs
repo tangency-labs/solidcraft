@@ -63,6 +63,10 @@ fn show_url(app: &mut SolveApp, ctx: &egui::Context) {
     if !from_addresses() {
         return;
     }
+    // The form owns the keys while it is open, as Preferences' other popups do (the profile
+    // rename): Preferences types into its own search only while nothing else takes them, and a
+    // field's own focus check misses an unfocused window (#35802).
+    crate::ui_kit::settings_search::note_key_sink(ctx);
     let valid = !url.trim().is_empty() && !crate::plugins::busy(app);
     let (closed, action) = ui_kit::Confirm::new(egui::Id::unique("sc_plugin_install_url"), "import", tr!("plugin_install.url_title"))
         .actions(tr!("plugin_install.url_fetch"), tr!("plugin_install.cancel"), None)
