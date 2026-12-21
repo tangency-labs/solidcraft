@@ -345,6 +345,10 @@ pub(crate) struct State {
 }
 
 impl State {
+    pub(crate) fn exit_history(&mut self) -> bool {
+        self.open && self.history.take().is_some()
+    }
+
     fn focused_row(&self) -> Option<&Row> {
         let id = self.hovered.or(self.chosen)?;
         self.rows().iter().find(|m| m.id == id)
@@ -1562,11 +1566,20 @@ fn history_controls(app: &mut SolveApp, ui: &mut egui::Ui, row: &Row) {
         return;
     }
     let t = Tokens::get();
-    ui.horizontal(|ui| {
-        let show = ui_kit::button(ui, format!("{} ({n})", tr!(app, "review.history")), ui_kit::Button::Small);
+    if app.review.history.is_some() {
+        ui.label(RichText::new(tr!(app, "review.history_overlay")).strong().color(t.warning));
+    }
+    ui.horizontal_wrapped(|ui| {
+        let show = if app.review.history.is_some() {
+            let exit = ui_kit::button(ui, tr!(app, "review.exit_history"), ui_kit::Button::Primary);
+            solidcraft_ui_registry::publish_handle("review:exit_history", exit.rect.center());
+            exit
+        } else {
+            ui_kit::button(ui, format!("{} ({n})", tr!(app, "review.history")), ui_kit::Button::Small)
+        };
         solidcraft_ui_registry::publish_handle("review:history", show.rect.center());
-        if show.clicked() {
-            app.review.history = if app.review.history.is_some() { None } else { Some(n - 1) };
+        if show.clicked() && !app.review.exit_history() {
+            app.review.history = Some(n - 1);
         }
         if let Some(i) = app.review.history
             && n > 1
@@ -1618,7 +1631,7 @@ fn read_card(app: &mut SolveApp, ui: &mut egui::Ui, row: &Row) -> Option<Do> {
         _ if row.uncertain() => drop(ui.add(egui::Label::new(RichText::new(tr!(app, "review.uncertain")).size(t.font_small).color(t.error)).wrap())),
         Look::Gone => drop(ui.label(RichText::new(app.tr("review.gone_line")).size(t.font_small).color(t.error))),
         Look::Hidden => drop(ui.label(RichText::new(app.tr("review.hidden_line")).size(t.font_small).color(t.text_dim))),
-        _ if row.pin_state() == "moved" => drop(ui.label(RichText::new(app.tr("review.moved_line")).size(t.font_small).color(t.text_dim))),
+        _ if row.pin_state() == "moved" => drop(ui.label(RichText::new(tr!(app, "review.moved_line")).size(t.font_small).color(t.text_dim))),
         _ => {}
     }
     ui.add_space(t.space_4);
