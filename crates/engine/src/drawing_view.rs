@@ -1057,22 +1057,10 @@ enum SectionCut {
 /// A conservative subset of the kernel's half-space shortcut, before constructing its tool.
 /// Tangencies and near misses still need the original history and cut-face classification.
 fn clear_of_plane(body: &ModelBody, plane: &Plane) -> Option<SectionCut> {
-    let b = &body.body;
-    if b.is_mesh() || b.is_surface() {
-        return None;
-    }
-    let bounds = b.exact_bounds().ok()?;
-    let size = bounds.diagonal();
-    let (fit, model) = (b.planar_edges_tolerance(), b.tolerance());
-    let [lo, hi] = solidcraft_kernel::box_levels(b, plane).ok()?;
-    if ![lo, hi, size, fit, model].into_iter().all(f64::is_finite) || lo > hi || size <= 0.0 || fit <= 0.0 || model <= 0.0 {
-        return None;
-    }
-    let margin = (1e-9 * (1.0 + size)).max(fit).max(model);
     // For retained bodies the regular section constructor resets placement-dependent mesh
     // sharing and creates the two-operand history. Reusing the original body instead can
     // change which tessellation supplies an occurrence, even when the plane misses it.
-    if hi < -margin { Some(SectionCut::Away) } else { None }
+    solidcraft_kernel::measure::box_clear_behind_plane(&body.body, plane).ok()?.then_some(SectionCut::Away)
 }
 
 /// Pre-warms the display meshes of unmeshed bodies in parallel so measuring extents across
