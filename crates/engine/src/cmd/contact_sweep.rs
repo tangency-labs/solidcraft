@@ -48,6 +48,17 @@ const OUT_OF_GAP_WORK: &str = "gaps exceed the work budget; check fewer parts or
 /// with how far the driven values travel, up to a cap): the loops were not followed to the end.
 pub(super) const OUT_OF_LOOP_WORK: &str = "motion exceeds the loop solver's work budget; drive the joint in smaller increments";
 
+/// The most the joints of a design may turn in one stretch of a drive between two positions checked (the
+/// sum of how far each angle value goes): a full turn ends where it starts, and over a turn this size a
+/// path is its chord to a thousandth.
+pub(super) const STRETCH_TURN: f64 = 10.0 * std::f64::consts::PI / 180.0;
+
+/// The error of a drive that needs more positions checked than the budgets allow: of samples where
+/// `allowed` is [`MAX_SAMPLES`], else of transforms.
+pub(super) fn over_budget(allowed: usize) -> crate::EngineError {
+    limit(if allowed < MAX_SAMPLES { OUT_OF_TRANSFORMS } else { OUT_OF_SAMPLES })
+}
+
 /// Which work cap an error is, for the checks that stop there with what they found instead of
 /// failing (#5963): `samples`, `intersections` or `work`; `None`: another error.
 pub(super) fn ran_out(e: &crate::EngineError) -> Option<&'static str> {
@@ -757,8 +768,10 @@ impl ContactGeometry {
         Ok(bounds)
     }
 
-    /// How many samples the motion from `start` to `end` needs (no part passes through another
-    /// between two), and how many the sampling and transform budgets allow.
+    /// How many samples the motion from `start` to `end` needs at most, spaced evenly (no part passes
+    /// through another between two, however far its joints carry it), and how many the sampling and
+    /// transform budgets allow. A drive spaces its positions by how far the pairs really move
+    /// ([`ContactGeometry::stretch_share`]), never closer than this.
     pub(super) fn samples_within(&self, start: &Session, end: &Session) -> Result<(usize, usize)> {
         let start_doc = start.doc.active_assembly();
         let end_doc = end.doc.active_assembly();
@@ -804,17 +817,59 @@ impl ContactGeometry {
         Ok((required.min(usize::MAX as f64) as usize, allowed))
     }
 
-    /// How many samples the motion from `start` to `end` needs, refused past the sampling and
-    /// transform budgets.
-    pub(super) fn samples(&self, start: &Session, end: &Session) -> Result<usize> {
-        let (required, allowed) = self.samples_within(start, end)?;
-        if required > MAX_SAMPLES {
-            return Err(limit(OUT_OF_SAMPLES));
+    /// How much of what one stretch of a drive may move its pairs the move through the frames of `path`
+    /// (its start, its end and any placements between, in order) takes: at most 1 for a stretch the
+    /// checks at its two ends cover. `spacings`: how many of the drive's even spacings the stretch spans.
+    /// Of each pair, how far one body moves against the other ([`ContactGeometry::relative_travel`],
+    /// summed over the legs of the path), longer by `arc` for the turn on the way, over the gap between
+    /// their exact boxes at the start plus the pair's travel in one even spacing, at most a step.
+    /// Starting that gap apart, the two can pass into each other only in the stretch's last even
+    /// spacing: a pair that passes in and out again between the two checks does so within one even
+    /// spacing, which checking every even position can miss too, wherever they fall; and no point of
+    /// one gets more than a step into the other, so none passes through a body four steps thick. That
+    /// holds where the pair moves at an even pace through the stretch, as where one joint slides or
+    /// turns one part against another; elsewhere the stretch is taken as smooth. A pair that does not
+    /// move against the other takes nothing.
+    pub(super) fn stretch_share(&self, path: &[&[Mat]], arc: f64, spacings: f64) -> f64 {
+        let Some(from) = path.first() else { return 0.0 };
+        let mut most = 0.0_f64;
+        for (a, b, ..) in &self.pairs {
+            let mut travel = 0.0;
+            for leg in path.windows(2) {
+                let Some(t) = self.relative_travel((*a, *b), leg[0], leg[1]) else { return f64::INFINITY };
+                travel += t;
+            }
+            if travel > 0.0 {
+                let travel = travel * arc;
+                let spacing = self.step.min(travel / spacings.max(1.0));
+                most = most.max(travel / (spacing + self.box_gap((*a, *b), from)));
+            }
         }
-        if required > allowed {
-            return Err(limit(OUT_OF_TRANSFORMS));
+        most
+    }
+
+    /// The furthest a corner of the exact box of body `b` moves in the frame of body `a` from where
+    /// `from` has the two to where `to` has them: as far as any point of `b` moves against `a`, for
+    /// the two moved rigidly.
+    pub(super) fn relative_travel(&self, (a, b): (usize, usize), from: &[Mat], to: &[Mat]) -> Option<f64> {
+        let into_a = |f: &[Mat]| Some(mat_mul(&solidcraft_doc::mat_inverse(f.get(a)?)?, f.get(b)?));
+        let (r0, r1) = (into_a(from)?, into_a(to)?);
+        let local = &self.bodies.get(b)?.exact_box;
+        let mut most = 0.0_f64;
+        for c in 0..8 {
+            let pick = |bit: usize, lo: f64, hi: f64| if c & bit == 0 { lo } else { hi };
+            let corner = Vec3::new(pick(1, local.min.x, local.max.x), pick(2, local.min.y, local.max.y), pick(4, local.min.z, local.max.z));
+            most = most.max(apply_point(&r0, corner).dist(apply_point(&r1, corner)));
         }
-        Ok(required)
+        Some(most)
+    }
+
+    /// The gap between the exact boxes of bodies `a` and `b` where `frames` has them, b's placed in a's
+    /// frame: no point of either is nearer the other.
+    fn box_gap(&self, (a, b): (usize, usize), frames: &[Mat]) -> f64 {
+        let (Some(fa), Some(fb), Some(ba), Some(bb)) = (frames.get(a), frames.get(b), self.bodies.get(a), self.bodies.get(b)) else { return 0.0 };
+        let Some(into_a) = solidcraft_doc::mat_inverse(fa) else { return 0.0 };
+        box_distance(&ba.exact_box, &placed_box(&bb.exact_box, &mat_mul(&into_a, fb)))
     }
 
     /// The bodies where `s` places them.
@@ -1339,6 +1394,21 @@ impl ContactGeometry {
         }
     }
 
+    /// How far from their contact `hits` come to rest when closed in on: the stand-off and the band within
+    /// which closing in stops. Flat parts are measured exactly, so they come to rest just out of the touch
+    /// band, where the next drive finds them clear by their distance alone.
+    fn rest_band(&self, hits: &[Overlap]) -> (f64, f64) {
+        let touch = self.touch_band();
+        if hits.iter().all(Overlap::is_flat) { (1.5 * touch, 0.5 * touch) } else { (0.0, 1e-9 * self.scale()) }
+    }
+
+    /// Whether `hits` are at rest at `frames`, as near their contact as closing in brings them: closing in
+    /// from there does not advance.
+    pub(super) fn at_rest(&self, frames: &[Mat], hits: &[Overlap]) -> Result<bool> {
+        let (stand_off, near) = self.rest_band(hits);
+        Ok(self.gap(frames, hits)? - stand_off <= near)
+    }
+
     /// The last placement from `at` toward `hi` at which `hits` are known clear, next to their contact.
     fn close_in(
         &self,
@@ -1348,10 +1418,7 @@ impl ContactGeometry {
         hits: &[Overlap],
         advances: &mut usize,
     ) -> Result<Arc<Stand>> {
-        // Flat parts are measured exactly, so they come to rest just out of the touch band, where the
-        // next drive finds them clear by their distance alone.
-        let touch = self.touch_band();
-        let (stand_off, near) = if hits.iter().all(Overlap::is_flat) { (1.5 * touch, 0.5 * touch) } else { (0.0, 1e-9 * self.scale()) };
+        let (stand_off, near) = self.rest_band(hits);
         while *advances > 0 {
             *advances -= 1;
             let gap = self.gap(&at.frames, hits)? - stand_off;
@@ -1625,6 +1692,61 @@ thread_local! {
     static MEASURED: Cell<usize> = const { Cell::new(0) };
     /// Meshes [`Placed::mesh`] placed (tests).
     static PLACED: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Counts for tests: positions drives checked and placed, and a smaller check budget a test sets.
+#[cfg(test)]
+pub(crate) mod counts {
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Positions drives checked for contact.
+        static CHECKED: Cell<usize> = const { Cell::new(0) };
+        /// The most positions one drive may check for this test's thread: what the budgets allow
+        /// unless a test sets fewer.
+        static CHECKS: Cell<Option<usize>> = const { Cell::new(None) };
+        /// Middles of stretches drives placed (and did not check).
+        static MIDDLES: Cell<usize> = const { Cell::new(0) };
+        /// Positions drives checked between a clear position and one found passing in.
+        static NARROWED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn checked() {
+        CHECKED.with(|c| c.set(c.get() + 1));
+    }
+
+    /// Positions drives checked for contact since the last call.
+    pub(crate) fn take_checked() -> usize {
+        CHECKED.with(|c| c.replace(0))
+    }
+
+    pub(crate) fn narrowed() {
+        NARROWED.with(|c| c.set(c.get() + 1));
+    }
+
+    /// Positions drives checked between a clear position and one found passing in since the last call.
+    pub(crate) fn take_narrowed() -> usize {
+        NARROWED.with(|c| c.replace(0))
+    }
+
+    pub(crate) fn middle() {
+        MIDDLES.with(|c| c.set(c.get() + 1));
+    }
+
+    /// Middles of stretches drives placed since the last call.
+    pub(crate) fn take_middles() -> usize {
+        MIDDLES.with(|c| c.replace(0))
+    }
+
+    /// Lets a drive check at most `n` positions (`None`: what the budgets allow).
+    pub(crate) fn checks(n: Option<usize>) {
+        CHECKS.with(|c| c.set(n));
+    }
+
+    /// `allowed`, or fewer where a test set fewer.
+    pub(crate) fn checks_allowed(allowed: usize) -> usize {
+        CHECKS.with(|c| c.get()).map_or(allowed, |n| n.min(allowed))
+    }
 }
 
 #[cfg(test)]

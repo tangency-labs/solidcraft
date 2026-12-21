@@ -631,7 +631,8 @@ fn prepare_menu(app: &mut SolveApp, k: &mut SaveMesh) {
 
 /// Register installed slicer icons for desktop catalogue rows.
 pub(crate) fn prepare_images(ctx: &egui::Context, app: &mut SolveApp, k: &mut SaveMesh) {
-    if !k.open {
+    // Add app uses the same picker. Leave its answer for the app form.
+    if !k.open || k.app.on {
         return;
     }
     prepare_menu(app, k);
@@ -2292,6 +2293,26 @@ mod tests {
             copy_overwrite: false,
             app: AppMode { on: true, format: format.into(), adding: None },
         }
+    }
+
+    #[test]
+    fn add_app_keeps_the_picked_program_out_of_the_slicer_list() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 20, "width": 10, "height": 5})).unwrap();
+        h.app.services.pick_program = Some(Box::new(|_| Box::pin(async { None })));
+        h.app.start("file.send_to_app");
+        h.settle();
+
+        let Kind::SaveMesh(k) = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("expected Send to App") };
+        k.app.adding = Some(AddApp::default());
+        // The native picker leaves its answer here for the next desktop frame.
+        let program = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+        h.app.slicer_menu.picked = Some(program.clone());
+        h.settle();
+
+        let Kind::SaveMesh(k) = &h.app.dialog.as_ref().unwrap().kind else { panic!("expected Send to App") };
+        assert_eq!(k.app.adding.as_ref().unwrap().program, program);
+        assert!(h.app.preferences.custom_slicers.is_empty());
     }
 
     #[test]
