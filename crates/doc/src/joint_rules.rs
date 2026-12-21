@@ -937,6 +937,8 @@ impl Snapshot {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Use {
+    /// Stored by stages 4 to 6 of #21885 in their own shape too ([`stored_snapshot`]).
+    #[serde(deserialize_with = "stored_snapshot")]
     pub snapshot: Snapshot,
     pub mode: Mode,
     /// For display: a rebuild never re-applies it.
@@ -955,6 +957,92 @@ pub struct Use {
     /// How the plate's edges are cut (AS 4100 9.5.2); sheared when missing.
     #[serde(default)]
     pub edge_cut: EdgeCut,
+}
+
+/// A snapshot as stages 4 to 6 of #21885 stored it: Eurocode's numbers with the hole clearance by
+/// bolt size in place of a bolt table, and no options the other sets brought. Those builds reach
+/// main and nightlies one stage at a time, so their plates are read, never written.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Stage4Snapshot {
+    set: Set,
+    edition: String,
+    draft: bool,
+    clearance_small: Limit,
+    clearance_medium: Limit,
+    clearance_large: Limit,
+    edge_min: Limit,
+    end_min: Limit,
+    pitch_min: Limit,
+    gauge_min: Limit,
+    pitch_max_factor: Limit,
+    pitch_max_cap: Limit,
+    edge_max_factor: Limit,
+    edge_max_add: Limit,
+    stagger_gauge: Limit,
+    stagger_pair: Limit,
+    punch: Limit,
+    #[serde(default)]
+    setscrew_engagement: Option<Limit>,
+    #[serde(default)]
+    company: Option<Company>,
+}
+
+impl Stage4Snapshot {
+    /// The snapshot it was: the Eurocode bolt table with its clearances (M12–M14, M16–M24, M27 up),
+    /// edge distances by d₀ and the greatest edge only when exposed, as stage 4 checked them, and
+    /// the options it didn't have at their Eurocode values.
+    fn snapshot(self) -> Snapshot {
+        let hole = |d: f64| {
+            let c = if d <= 14.0 {
+                &self.clearance_small
+            } else if d <= 24.0 {
+                &self.clearance_medium
+            } else {
+                &self.clearance_large
+            };
+            Limit { value: d + c.value, ..c.clone() }
+        };
+        let bolts = BOLTS.iter().map(|&(name, d)| BoltRow { name: name.into(), d, hole: hole(d), edge: None }).collect();
+        let p3_radius = snapshot(Set::Eurocode).and_then(|s| s.p3_radius);
+        Snapshot {
+            set: self.set,
+            edition: self.edition,
+            draft: self.draft,
+            basis: Basis::D0,
+            bolts,
+            edge_min: self.edge_min,
+            edge_min_cut: None,
+            end_min: self.end_min,
+            pitch_min: self.pitch_min,
+            gauge_min: self.gauge_min,
+            pitch_max_factor: self.pitch_max_factor,
+            pitch_max_cap: self.pitch_max_cap,
+            pitch_max_weathering: None,
+            edge_max_factor: self.edge_max_factor,
+            edge_max_add: Some(self.edge_max_add),
+            edge_max_cap: None,
+            edge_max_exposed_only: true,
+            stagger_gauge: Some(self.stagger_gauge),
+            stagger_pair: self.stagger_pair,
+            punch: Some(self.punch),
+            p3_radius,
+            setscrew_engagement: self.setscrew_engagement,
+            company: self.company,
+        }
+    }
+}
+
+/// A stored snapshot: this build's shape, or stage 4 to 6's ([`Stage4Snapshot`], one with hole
+/// clearances and no bolt table) as the snapshot it stood for.
+fn stored_snapshot<'de, D: Deserializer<'de>>(de: D) -> Result<Snapshot, D::Error> {
+    let v = serde_json::Value::deserialize(de)?;
+    let stage4 = v.get("bolts").is_none() && v.get("clearance_small").is_some();
+    if stage4 {
+        serde_json::from_value::<Stage4Snapshot>(v).map(Stage4Snapshot::snapshot).map_err(serde::de::Error::custom)
+    } else {
+        serde_json::from_value(v).map_err(serde::de::Error::custom)
+    }
 }
 
 /// A preset's edge distance, pitch, gauge and end clearance.
@@ -992,6 +1080,37 @@ pub fn preset(s: &Snapshot, bolt: &BoltRow, preset: Preset, staggered: bool, cut
 
 #[cfg(test)]
 mod tests {
+    /// A plate stored by stage 4 to 6 (Eurocode with M12–M14 +1, M16–M24 +2, M27 up +3 clearances
+    /// and no bolt table) opens: its snapshot is the Eurocode table with those holes, d₀ the basis,
+    /// the greatest edge only when exposed.
+    #[test]
+    fn a_stage_4_snapshot_reads_as_eurocode() {
+        let l = |v: f64, clause: &str, ed: &str| serde_json::json!({"value": v, "clause": clause, "edition": ed, "confidence": "checked"});
+        let (t33, n5, t11, e93, e90) = (TABLE_3_3, NOTE_5, TABLE_11, EN_1993, EN_1090);
+        let snapshot = serde_json::json!({
+            "set": "eurocode", "edition": format!("{e93} + {e90}"), "draft": true,
+            "clearance_small": l(1.0, t11, e90), "clearance_medium": l(2.0, t11, e90), "clearance_large": l(3.0, t11, e90),
+            "edge_min": l(1.2, t33, e93), "end_min": l(1.2, "EN 1993-1-8 1.5", e93), "pitch_min": l(2.2, t33, e93),
+            "gauge_min": l(2.4, t33, e93), "pitch_max_factor": l(14.0, t33, e93), "pitch_max_cap": l(200.0, t33, e93),
+            "edge_max_factor": l(4.0, t33, e93), "edge_max_add": l(40.0, t33, e93), "stagger_gauge": l(1.2, n5, e93),
+            "stagger_pair": l(2.4, n5, e93), "punch": l(1.4, "EN 1090-2 6.6.3", e90),
+        });
+        let stored = serde_json::json!({
+            "snapshot": snapshot, "mode": "enforce", "preset": "typical", "bolt": "M20", "bolt_grade": "8.8", "exc": "exc2",
+            "edge_grade": "p1", "holes": "drilled", "exposed": true,
+        });
+        let used: Use = serde_json::from_value(stored).unwrap();
+        let s = &used.snapshot;
+        assert_eq!((s.set, s.basis, s.edge_max_exposed_only), (Set::Eurocode, Basis::D0, true));
+        for (name, d0) in [("M12", 13.0), ("M14", 15.0), ("M16", 18.0), ("M20", 22.0), ("M24", 26.0), ("M27", 30.0), ("M36", 39.0)] {
+            assert_eq!(s.hole(name), Some(d0), "{name}");
+        }
+        assert_eq!(s.edge_max(10.0, true), Some(80.0));
+        assert_eq!(s.edge_max(10.0, false), None);
+        // A stored limit stays as it was stored: a later edition doesn't change a plate already made.
+        assert_eq!(s.punch.as_ref().map(|p| p.value), Some(1.4));
+    }
+
     use super::*;
     use cad_geom::det::DetMath;
 

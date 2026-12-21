@@ -1342,6 +1342,35 @@ fn k_joint_rule_checks(extra: serde_json::Value) -> Vec<(crate::joint_plate::Lev
     checks.into_iter().filter(|c| !weld_rule(c)).filter_map(|c| Some((c.level, c.text, c.clause?))).collect()
 }
 
+/// A plate with Eurocode rules saved by stages 4 to 6 of #21885, its snapshot in their shape (the
+/// hole clearances by bolt size, no bolt table), opens and builds as the same plate made now, with
+/// the same checks.
+#[test]
+fn a_plate_with_rules_saved_by_stages_4_to_6_opens() {
+    let (doc, model, id) = k_joint(None, (0.0, 0.0), eurocode_k_joint("enforce", "65"));
+    let mut json: serde_json::Value = serde_json::from_str(&doc.to_json()).unwrap();
+    let f = json["features"].as_array_mut().unwrap().iter_mut().find(|f| f["id"] == id).unwrap();
+    let snapshot = f["rules"]["snapshot"].as_object_mut().unwrap();
+    for key in ["basis", "bolts", "edge_min_cut", "pitch_max_weathering", "edge_max_cap", "edge_max_exposed_only", "p3_radius"] {
+        snapshot.remove(key);
+    }
+    let table_11 =
+        |v: f64| serde_json::json!({"value": v, "clause": "EN 1090-2 6.6.1 Table 11", "edition": "EN 1090-2:2018", "confidence": "checked"});
+    for (key, v) in [("clearance_small", 1.0), ("clearance_medium", 2.0), ("clearance_large", 3.0)] {
+        snapshot.insert(key.into(), table_11(v));
+    }
+    let old = crate::Document::from_json(&json.to_string()).unwrap();
+    let mut opened = crate::Model::new();
+    opened.evaluate(&old);
+    assert_eq!(error_of(&opened, id), "");
+    assert_eq!(member_bodies(&opened), member_bodies(&model));
+    let texts = |doc: &crate::Document, model: &crate::Model| {
+        let f = doc.feature(id).unwrap();
+        crate::joint_plate::checks(doc, &doc.evaluation_values(), f, &model.state_before(id)).unwrap().into_iter().map(|c| c.text).collect::<Vec<_>>()
+    };
+    assert_eq!(texts(&old, &opened), texts(&doc, &model));
+}
+
 /// Whether check `c` is one of the weld rules (stage 6), which the bolt tests leave out.
 fn weld_rule(c: &crate::joint_plate::Check) -> bool {
     let weld = ["EN 1993-1-8 4.", "EN 10219-2", "ISO 9692-1", "ISO 12944-3", "GAA "];
