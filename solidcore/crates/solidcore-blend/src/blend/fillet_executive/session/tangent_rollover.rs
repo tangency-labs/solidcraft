@@ -2328,6 +2328,43 @@ fn end_inset_clear_of(
         )? {
             continue;
         }
+        if let Some(seam) = ctx.transferred.filter(|_| ctx.orig_face == Some(other)) {
+            let Some(curve) = edge::curve(target, seam)? else {
+                return Ok(None);
+            };
+            let Some((a, b)) =
+                super::straight_seam(k, curve, &edge::interval(target, seam)?, CURVE_TOL)?
+            else {
+                return Ok(None);
+            };
+            let Some(normal) =
+                crate::blend::carried_face::plane_normal(k, target, other, ctx.tolerance)?
+            else {
+                return Ok(None);
+            };
+            let Ok(mut inward) = normal.cross(b - a).unitize() else {
+                return Ok(None);
+            };
+            // Orient the seam's transverse direction by the classified interior point.
+            let side = (q - a).dot(inward);
+            if !side.is_finite() || side.abs() <= ctx.gap {
+                continue;
+            }
+            if side < 0.0 {
+                inward = -inward;
+            }
+            let (lo, hi) = if at_start {
+                (ctx.lo, t_in)
+            } else {
+                (t_in, ctx.hi)
+            };
+            let Some(stub) = rail_pieces_with_kernel(Some(k), ctx.curve, lo, hi)? else {
+                return Ok(None);
+            };
+            if !stub_on_inward_side(&stub, [a, b], inward, ctx.gap) {
+                return Ok(None);
+            }
+        }
         for step in STUB_STEPS {
             let t = if at_start {
                 ctx.lo + step * delta
@@ -2353,6 +2390,32 @@ fn end_inset_clear_of(
         return Ok(Some(t_in));
     }
     Ok(None)
+}
+
+/// A transferred rail can double back across the seam between the face
+/// samples. Bound its whole departure in the tangent plane. With positive
+/// weights the signed distance is bounded by the projected control points.
+/// Compare against both ends of the chord to cover rounding in its normal,
+/// reserving the seam's own deviation out of the existing boundary zone.
+fn stub_on_inward_side(stub: &[RailPiece], ends: [Point3; 2], inward: Vec3, gap: f64) -> bool {
+    use crate::blend::fillet_section::interval::Ivl;
+    let margin = Ivl::from(gap) - Ivl::from(CURVE_TOL);
+    !stub.is_empty()
+        && stub.iter().all(|piece| {
+            let error = Ivl::new(-piece.err, piece.err);
+            !piece.h.is_empty()
+                && piece.h.iter().all(|&[x, y, z, w]| {
+                    let w = Ivl::from(w) + error;
+                    w.is_positive()
+                        && ends.iter().all(|p| {
+                            let offset = |v, origin| Ivl::from(v) + error - Ivl::from(origin) * w;
+                            let distance = offset(x, p.x) * Ivl::from(inward.x)
+                                + offset(y, p.y) * Ivl::from(inward.y)
+                                + offset(z, p.z) * Ivl::from(inward.z);
+                            (distance + margin * w).is_positive()
+                        })
+                })
+        })
 }
 
 /// Certifies that `ctx.rail` stays clear of `other` everywhere except at trimmed end(s) that
@@ -3042,12 +3105,11 @@ fn crossed_contacts(
         };
         // On a straight seam the transverse displacement is affine in
         // distance. Intersect its trimmed chord with the contact line.
-        if curve.is_line(k, LINE_SAMPLES, CURVE_TOL)?.is_none() {
+        let Some((start, end)) =
+            super::straight_seam(k, curve, &edge::interval(b, seam)?, CURVE_TOL)?
+        else {
             return Ok(None);
-        }
-        let iv = edge::interval(b, seam)?;
-        let start = curve.evaluate_point(k, iv.min())?;
-        let end = curve.evaluate_point(k, iv.max())?;
+        };
         let u = (start - contact).dot(dir);
         let w = (end - contact).dot(dir);
         if !(u.min(w) < -b.tolerance() && u.max(w) > b.tolerance()) {
@@ -3252,6 +3314,33 @@ mod tests {
         )
         .unwrap();
         assert!(!nurb_offset_unfolded(&k, &broken, 2.0 * inward, uv_box).unwrap());
+    }
+
+    /// y = t(t - 0.2) leaves the face y >= 0 at the seam but is back
+    /// inside at every old stub sample. Check both parameter directions.
+    #[test]
+    fn a_transferred_stub_cannot_double_back_between_face_samples() {
+        let ends = [Point3::new(0., 0., 0.), Point3::new(1., 0., 0.)];
+        let inward = Vec3::new(0., 1., 0.);
+        let mut piece = RailPiece {
+            h: vec![[0., 0., 0., 1.], [0.5, -0.1, 0., 1.], [1., 0.8, 0., 1.]],
+            err: 0.,
+            depth: 0,
+        };
+        for t in [0.25, 0.5, 0.75, 1.] {
+            assert!(t * (t - 0.2) > 0.);
+        }
+        for _ in 0..2 {
+            assert!(!stub_on_inward_side(
+                std::slice::from_ref(&piece),
+                ends,
+                inward,
+                1e-4
+            ));
+            piece.h.reverse();
+        }
+        piece.h[1][1] = 0.1;
+        assert!(stub_on_inward_side(&[piece], ends, inward, 1e-4));
     }
 
     /// A rail with a NaN control point gives no pieces, and a piece with one no ball: the
