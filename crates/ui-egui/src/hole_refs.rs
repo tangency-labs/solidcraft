@@ -70,7 +70,9 @@ pub struct Refs {
     kept_at: Option<Vec3>,
     /// The design's revision when `kept_at` was found: under a later one (a parameter of an
     /// offset changed) an unmoved placement goes where `kept` put the hole now (#34880 review).
-    kept_revision: u64,
+    /// `None` after a sync whose references found no place, so the next one tries again, as
+    /// the world may resolve them later without a new revision (#34880 review).
+    kept_revision: Option<u64>,
     /// The saved edge names of `kept`, as the restore resolved them: a marker measured again
     /// finds each edge by its name, not by the point saved for it, which a parameter change may
     /// have moved off the edge (#34880 review).
@@ -752,7 +754,7 @@ fn keep_up(s: &Session, d: &mut Dialog) {
         return;
     }
     let unmoved = refs.kept_at.is_some_and(|q| (q - p).length() <= 1e-9);
-    if unmoved && refs.kept_revision == s.revision {
+    if unmoved && refs.kept_revision == Some(s.revision) {
         return;
     }
     let Some(dir) = direction(s, d, p) else { return };
@@ -769,7 +771,7 @@ fn keep_up(s: &Session, d: &mut Dialog) {
         if let Some(refs) = refs_mut(d) {
             refs.kept = kept;
             refs.kept_at = now.or(Some(p));
-            refs.kept_revision = s.revision;
+            refs.kept_revision = now.map(|_| s.revision);
         }
         return;
     }
@@ -794,7 +796,7 @@ fn keep_up(s: &Session, d: &mut Dialog) {
     if let Some(refs) = refs_mut(d) {
         refs.kept = kept;
         refs.kept_at = Some(p);
-        refs.kept_revision = s.revision;
+        refs.kept_revision = Some(s.revision);
     }
 }
 
@@ -859,7 +861,7 @@ pub(crate) fn restore(s: &Session, d: &mut Dialog, component: u64, references: &
         if let Some(refs) = refs_mut(d) {
             refs.kept = kept;
             refs.kept_at = now.or(at);
-            refs.kept_revision = s.revision;
+            refs.kept_revision = now.map(|_| s.revision);
             refs.kept_names = names.to_vec();
         }
         return;

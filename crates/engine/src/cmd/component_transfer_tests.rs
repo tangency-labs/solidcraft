@@ -600,7 +600,7 @@ fn blocks_bored_at_five_five(s: &Session) -> usize {
     for b in &st.bodies {
         let class = |p: Vec3| b.body.classify_point(p).unwrap();
         assert_eq!(class(Vec3::new(7.0, 5.0, 3.0)), solidcraft_kernel::PointClass::Inside, "{} holds the block at (7, 5)", b.name);
-        assert_ne!(class(Vec3::new(5.0, 5.0, 3.0)), solidcraft_kernel::PointClass::Inside, "{} is bored at (5, 5)", b.name);
+        assert_eq!(class(Vec3::new(5.0, 5.0, 3.0)), solidcraft_kernel::PointClass::Outside, "{} is bored at (5, 5)", b.name);
     }
     st.bodies.len()
 }
@@ -756,7 +756,7 @@ fn move_features_keeps_a_hole_placed_from_the_origin_in_the_world() {
     let (mut s, part) = block_and_part();
     run(&mut s, "solid.hole", json!({"position": [3, 3, 5], "diameter": 2, "name": "H", "references": [{"origin": true, "offset": [5, 5]}]}));
     let bored = |s: &Session, p: Vec3| {
-        s.world_state().unwrap().bodies.iter().all(|b| b.body.classify_point(p).unwrap() != solidcraft_kernel::PointClass::Inside)
+        s.world_state().unwrap().bodies.iter().all(|b| b.body.classify_point(p).unwrap() == solidcraft_kernel::PointClass::Outside)
     };
     assert!(bored(&s, Vec3::new(5.0, 5.0, 3.0)) && !bored(&s, Vec3::new(7.0, 5.0, 3.0)), "the bore is at (5, 5) before the move");
     let corners = world_corners(&s);
@@ -797,7 +797,7 @@ fn an_edit_with_parameter_names_keeps_the_origin_frame_of_a_moved_hole() {
     }
     run(&mut s, "timeline.edit", json!({"feature": "H", "set": {"references": sent, "param_names": names}}));
     let bored = |s: &Session, p: Vec3| {
-        s.world_state().unwrap().bodies.iter().all(|b| b.body.classify_point(p).unwrap() != solidcraft_kernel::PointClass::Inside)
+        s.world_state().unwrap().bodies.iter().all(|b| b.body.classify_point(p).unwrap() == solidcraft_kernel::PointClass::Outside)
     };
     assert!(bored(&s, Vec3::new(5.0, 5.0, 3.0)) && !bored(&s, Vec3::new(7.0, 5.0, 3.0)), "the bore is still at (5, 5) in the world");
     match &s.doc.find_feature("H").unwrap().kind {
@@ -819,7 +819,7 @@ fn a_moved_hole_redefined_from_the_origin_to_the_axes_keeps_the_moved_frame() {
     let params = json!({"position": [5, 5, 5], "diameter": 2, "references": [{"axis": "y", "distance": 5}, {"axis": "x", "distance": 5}]});
     run(&mut s, "timeline.redefine", json!({"feature": "H", "command": "solid.hole", "params": params}));
     let bored = |s: &Session, p: Vec3| {
-        s.world_state().unwrap().bodies.iter().all(|b| b.body.classify_point(p).unwrap() != solidcraft_kernel::PointClass::Inside)
+        s.world_state().unwrap().bodies.iter().all(|b| b.body.classify_point(p).unwrap() == solidcraft_kernel::PointClass::Outside)
     };
     assert!(bored(&s, Vec3::new(5.0, 5.0, 3.0)) && !bored(&s, Vec3::new(7.0, 5.0, 3.0)), "the bore is still at (5, 5) in the world");
 }
