@@ -167,6 +167,26 @@ fn a_shell_that_opens_no_face_seals_its_void() {
     }
 }
 
+/// #29727: a cone from R2 down to R1, 3 mm tall, with a variable round (0.14 to 0.28 mm) on its
+/// top rim, shelled 0.12 mm with no face opened. The shell came back as the solid it started from
+/// (21.96 mm³) with no error. The kernel does not build this hollow yet, so the shell is refused
+/// and the solid stays. When it builds, expect two shells and between 4 and 5.46 mm³: the outside
+/// is about 45.5 mm² (base 4π, top under π, side 3π√10) and the wall 0.12 mm.
+#[test]
+fn a_closed_shell_of_a_cone_with_a_variable_rim_round_is_never_the_solid_unchanged() {
+    let mut s = crate::session();
+    run(&mut s, "solid.cone", json!({"radius": 2, "top_radius": 1, "height": 3, "base": [0, 0, 0], "body_name": "Part"}));
+    run(
+        &mut s,
+        "solid.fillet",
+        json!({"edges": [[0, -1, 3]], "radius": 0.14, "type": "variable", "radius2": 0.14, "start": [1, 0, 3], "mid": [[0.5, 0.28]]}),
+    );
+    let solid = volume(&s);
+    let error = s.execute("solid.shell", &json!({"faces": [], "thickness": 0.12, "body": "Part"})).unwrap_err().to_string();
+    assert!(error.contains("cavity"), "{error}");
+    assert_eq!(volume(&s), solid, "the solid stays as it was");
+}
+
 /// #17158: a box with a round pocket cut into its top through two of its sides, and the two
 /// edges where the pocket's wall meets those sides rounded, so each round is tangent to the
 /// pocket's wall. An outside shell moves the round and the wall out together: they stay
@@ -606,13 +626,15 @@ fn revolved_spline_shell_distinguishes_wall_pole_from_cap() {
 /// 4π/3 · (4³ − 3³) = 154.98524…, 4718.98524….
 #[test]
 fn shell_keeps_a_closed_cavity_of_the_body_empty() {
-    // No errors, one body, valid: it has more shells than one (the cavity's walls).
+    // Each disconnected material region becomes a valid body; cavity voids stay empty.
     let valid = |s: &Session| {
         let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
         assert!(errors.is_empty(), "{errors:?}");
         let st = s.model.state();
-        assert_eq!(st.bodies.len(), 1, "one body");
-        assert!(st.bodies[0].body.validity().is_empty(), "{:?}", st.bodies[0].body.validity());
+        for body in &st.bodies {
+            assert!(body.body.validity().is_empty(), "{:?}", body.body.validity());
+            assert_eq!(body.body.material_region_count(), 1);
+        }
     };
     let block = |s: &mut Session| {
         run(s, "solid.box", json!({"corner": [-20, -20, 0], "length": 40, "width": 40, "height": 20, "operation": "new", "body_name": "Part"}))
@@ -624,6 +646,7 @@ fn shell_keeps_a_closed_cavity_of_the_body_empty() {
         run(&mut s, "solid.box", json!({"corner": [-15, -15, 5], "length": 30, "width": 30, "height": 10, "operation": "cut", "targets": ["Part"]}));
         run(&mut s, "solid.shell", json!({"faces": faces, "thickness": wall}));
         valid(&s);
+        assert_eq!(s.model.state().bodies.len(), if wall < 3.0 { 2 } else { 1 });
         let got = volume(&s);
         assert!((got - want).abs() < 1e-6 * want, "wall {wall}, open {faces}: shell volume {got}, want {want}");
         // The middle of the old cavity is empty.
@@ -652,7 +675,15 @@ fn shell_keeps_a_closed_cavity_of_the_body_empty() {
         (0.0, solidcraft_kernel::PointClass::Inside),
     ] {
         let state = s.model.state();
-        let class = state.bodies[0].body.classify_point(cad_values::Vec3::new(x, 0.0, 10.0)).unwrap();
+        let class = if state
+            .bodies
+            .iter()
+            .any(|b| b.body.classify_point(cad_values::Vec3::new(x, 0.0, 10.0)).unwrap() == solidcraft_kernel::PointClass::Inside)
+        {
+            solidcraft_kernel::PointClass::Inside
+        } else {
+            solidcraft_kernel::PointClass::Outside
+        };
         assert_eq!(class, want, "x {x}");
     }
 
@@ -681,9 +712,11 @@ fn a_shell_over_a_cavity_saved_by_0_64_0_says_it_came_out_differently() {
     assert!(near(saved, 18296.0), "shown as 0.64.0 saved it at first: {saved}");
     let said = opened.settle_recheck(true).join(" ");
     assert!(said.contains("Part came out differently"), "{said}");
+    assert_eq!(opened.model.state().bodies.len(), 1, "only the saved whole remains");
     let kept = volume(&opened);
     assert!(near(kept, 18296.0), "kept as saved: {kept}");
     run(&mut opened, "edit.undo", json!({}));
+    assert_eq!(opened.model.state().bodies.len(), 2, "outer wall and disconnected cavity skin");
     let rebuilt = volume(&opened);
     assert!(near(rebuilt, 9296.0), "{rebuilt}");
 }

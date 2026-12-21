@@ -316,6 +316,63 @@ pub(super) fn body_collision(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"bodies": bodies, "shape": text}))
 }
 
+pub(super) const BODY_MASS_CONTRACT: crate::schema::TypedContract<crate::schema::component::BodyMassParams> = crate::schema::TypedContract::new();
+
+/// Count bodies in the mass, or leave them out of it: a body there only to be seen (a cable or
+/// tendon drawn along its route) keeps its material and look and weighs nothing.
+pub(super) fn body_mass(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "body.mass";
+    let include = match p.get("include") {
+        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`include` must be true or false"))?,
+        None => return Err(bad(cmd, "give `include`: false leaves the bodies out of the mass, true counts them")),
+    };
+    let state = s.model.state();
+    // A `body` that is not a name is refused here, not read as missing (which would let a
+    // `component` beside it set all of that component's bodies).
+    let body = match p.get("body").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => Some(v.as_str().ok_or_else(|| bad(cmd, "`body` must be a body's name"))?),
+    };
+    let list = p.get("bodies").filter(|v| !v.is_null());
+    let component = p.get("component").filter(|v| !v.is_null());
+    let bodies: Vec<String> = match (body, list, component) {
+        (Some(name), None, None) => vec![name.to_string()],
+        (None, Some(list), None) => {
+            let list = list.as_array().ok_or_else(|| bad(cmd, "`bodies` must be a list of body names"))?;
+            list.iter()
+                .map(|v| v.as_str().map(str::to_string).ok_or_else(|| bad(cmd, "`bodies` must be a list of body names")))
+                .collect::<Result<_>>()?
+        }
+        (None, None, Some(_)) => {
+            let id = super::component(s, p, "component", cmd)?;
+            let bodies: Vec<String> = state.bodies.iter().filter(|b| s.doc.model_body_component(b) == id).map(|b| b.name.clone()).collect();
+            if bodies.is_empty() {
+                return Err(bad(cmd, "this component has no bodies of its own: set the components that hold them"));
+            }
+            bodies
+        }
+        (None, None, None) => return Err(bad(cmd, "give `body`, `bodies` or `component`")),
+        _ => return Err(bad(cmd, "give one of `body`, `bodies` or `component`")),
+    };
+    if bodies.is_empty() {
+        return Err(bad(cmd, "`bodies` is empty"));
+    }
+    // One set of the model's names: a Select All can send tens of thousands of bodies.
+    let known: HashSet<&str> = state.bodies.iter().map(|b| b.name.as_str()).collect();
+    if let Some(name) = bodies.iter().find(|name| !known.contains(name.as_str())) {
+        return Err(bad(cmd, format!("no body `{name}`")));
+    }
+    let doc = s.doc_mut();
+    for b in &bodies {
+        if include {
+            doc.massless_bodies.remove(b);
+        } else {
+            doc.massless_bodies.insert(b.clone());
+        }
+    }
+    Ok(json!({"bodies": bodies, "include": include}))
+}
+
 pub(super) const BODY_EDGE_LINES_CONTRACT: crate::schema::TypedContract<crate::schema::component::BodyEdgeLinesParams> =
     crate::schema::TypedContract::new();
 
@@ -499,8 +556,11 @@ fn measure_together(
     // Each component's bodies (with their index in the model), the timeline looked up once rather
     // than for every body at every placement.
     let mut by_component: std::collections::HashMap<u64, Vec<(usize, &solidcraft_doc::ModelBody)>> = std::collections::HashMap::new();
+    // A body left out of the mass (`body.mass`) is left out here, as a reference placement is.
     for (index, (body, component)) in state.bodies.iter().zip(doc.model_body_components(&state)).enumerate() {
-        by_component.entry(component).or_default().push((index, body));
+        if doc.adds_mass(&body.name) {
+            by_component.entry(component).or_default().push((index, body));
+        }
     }
     // A window waiting for the result (the Properties window) sees how far it is and can stop it.
     let watch = solidcraft_kernel::watch::current();

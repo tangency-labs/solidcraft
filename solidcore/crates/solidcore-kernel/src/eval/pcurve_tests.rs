@@ -4240,3 +4240,91 @@ fn collapsed_side_check_keeps_micro_edge_and_far_rational_corner() {
     assert_eq!(ulp_gaps.len(), 3);
     assert!(ulp_gaps.iter().all(|g| *g < 1e-6), "{ulp_gaps:?}");
 }
+
+/// An imported aircraft loft's 869 × 515 bicubic net (447,535 points, past the evaluator's old
+/// cap of 2^18 = 262,144, which refused it as "too large: a spline surface of 869 × 515
+/// points") evaluates and takes its boundary's pcurves. Its control points sit at the
+/// Greville abscissae (`ξ_i`, `η_j`) of a linear map, which a B-spline reproduces exactly, so
+/// `S(u, v) = (1000 u, 600 v, 50 u + 20 v)`, `S_u = (1000, 0, 50)` and `S_v = (0, 600, 20)`
+/// everywhere; each boundary row is its own edge's curve, lifting to the side of the unit box.
+#[test]
+fn a_net_of_869_by_515_points_evaluates_and_takes_its_pcurves() {
+    let clamped = |n: usize| {
+        let spans = n - 3;
+        let mut k = vec![0.0; 4];
+        k.extend((1..spans).map(|i| i as f64 / spans as f64));
+        k.extend([1.0; 4]);
+        k
+    };
+    let greville = |k: &[f64]| -> Vec<f64> {
+        (0..k.len() - 4)
+            .map(|i| (k[i + 1] + k[i + 2] + k[i + 3]) / 3.0)
+            .collect()
+    };
+    let (nu, nv) = (869, 515);
+    let (ku, kv) = (clamped(nu), clamped(nv));
+    let (gu, gv) = (greville(&ku), greville(&kv));
+    let map = |u: f64, v: f64| [1000.0 * u, 600.0 * v, 50.0 * u + 20.0 * v];
+    let points: Vec<Vec<[f64; 3]>> = gu
+        .iter()
+        .map(|&u| gv.iter().map(|&v| map(u, v)).collect())
+        .collect();
+    assert!(nu * nv > 1 << 18);
+    let row = |i: usize| Curve::Spline {
+        knots: kv.clone(),
+        points: points[i].clone(),
+    };
+    let column = |j: usize| Curve::Spline {
+        knots: ku.clone(),
+        points: points.iter().map(|r| r[j]).collect(),
+    };
+    let surface = Surface::Spline {
+        u_knots: ku.clone(),
+        v_knots: kv.clone(),
+        points: points.clone(),
+    };
+    let s = SurfaceEval::new(&surface).unwrap();
+    for (u, v) in [
+        (0.0, 0.0),
+        (0.123_4, 0.876_5),
+        (0.5, 0.5),
+        (0.999, 0.001),
+        (1.0, 1.0),
+    ] {
+        let (p, su, sv) = s.derivs(u, v).unwrap();
+        let want = v3(map(u, v));
+        assert!(p.dist(want) < 1e-9, "S({u}, {v}) = {p:?}, not {want:?}");
+        assert!(
+            su.dist(Vec3::new(1000.0, 0.0, 50.0)) < 1e-6,
+            "S_u({u}, {v}) = {su:?}"
+        );
+        assert!(
+            sv.dist(Vec3::new(0.0, 600.0, 20.0)) < 1e-6,
+            "S_v({u}, {v}) = {sv:?}"
+        );
+    }
+    // the loop (0, 0) → (1, 0) → (1, 1) → (0, 1): v = 0 along u, u = 1 along v, then back
+    let (bottom, right, top, left) = (column(0), row(nu - 1), column(nv - 1), row(0));
+    let edges = [
+        (&bottom, true),
+        (&right, true),
+        (&top, false),
+        (&left, false),
+    ];
+    let uses: Vec<EdgeUse<'_>> = edges
+        .iter()
+        .enumerate()
+        .map(|(e, (curve, forward))| EdgeUse {
+            edge: e as u32,
+            curve,
+            interval: [0., 1.],
+            forward: *forward,
+            tolerance: 0.0,
+            given: None,
+        })
+        .collect();
+    let pcs = pcurves(&surface, &[uses], 1e-7).unwrap();
+    for ((curve, _), pc) in edges.iter().zip(&pcs[0]) {
+        assert!(lift_error(&surface, curve, [0., 1.], pc) <= 1e-9, "{pc:?}");
+    }
+}
