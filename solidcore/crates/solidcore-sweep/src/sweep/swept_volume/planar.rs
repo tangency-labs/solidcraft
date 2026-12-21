@@ -21,6 +21,10 @@
 use super::moves::Moves;
 use super::{cross, dot, norm, sub, Motion, Refusal, V};
 
+/// Below this fraction of its largest, an edge's Jacobians' difference is taken as vanishing.
+const VANISHING: f64 = 1e-9;
+/// The step either side of a time where an edge's Jacobians vanish together.
+const LIMIT_STEP: f64 = 1e-6;
 /// The most turn, radians, one interval of the motion makes (summed over its turning steps):
 /// short enough that an edge's sweep over it is one-to-one away from its envelope.
 const TURN_PER_INTERVAL: f64 = core::f64::consts::PI / 12.0;
@@ -388,13 +392,30 @@ pub fn region_loops(
         let mut stops = vec![0.0];
         stops.extend(cuts.iter().copied());
         stops.push(1.0);
-        let env = |t: f64| {
+        // the Jacobians' difference at its largest over the motion, the scale below which
+        // the fraction along the edge is a ratio of two vanishing numbers
+        let scale = grid.iter().fold(0.0f64, |m, &t| {
             let [ja, jb] = flat.jacobians(a, b, t);
-            let s = if ja == jb {
-                0.5
-            } else {
-                (ja / (ja - jb)).clamp(0.0, 1.0)
-            };
+            m.max((ja - jb).abs())
+        });
+        let fraction = |t: f64| {
+            let [ja, jb] = flat.jacobians(a, b, t);
+            let d = ja - jb;
+            (d.abs() > VANISHING * scale).then(|| (ja / d).clamp(0.0, 1.0))
+        };
+        let env = |t: f64| {
+            // where both Jacobians vanish together (an edge along the motion where it stops
+            // turning, a frame at a curve's inflection) the fraction is their limit, the mean
+            // of the fractions either side, good to the step's square
+            let s = fraction(t)
+                .or_else(|| {
+                    let (l, r) = (fraction(t - LIMIT_STEP), fraction(t + LIMIT_STEP));
+                    match (l, r) {
+                        (Some(l), Some(r)) => Some(0.5 * (l + r)),
+                        (l, r) => l.or(r),
+                    }
+                })
+                .unwrap_or(0.5);
             flat.at(lerp2(a, b, s), t)
         };
         for w in stops.windows(2) {
