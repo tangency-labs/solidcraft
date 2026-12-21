@@ -5544,12 +5544,142 @@ pub fn offset_leaves_out(sk: &Sketch, picks: &[String], id: &str, use_chain: boo
     false
 }
 
+/// How near a line's end has to lie to the curve it is constrained onto before that curve's
+/// direction there decides which way the line offsets. Farther than this, the nearest tangent
+/// can belong to another part of a long curve.
+const SPUR_NEAR: f64 = 1.0;
+
+/// The direction `curve` is walked, `forward`, at the point of it nearest `at`, and how far
+/// `at` is from that point. A positive offset steps to the left of this direction.
+fn walk_dir_near(sk: &Sketch, curve: usize, forward: bool, at: Vec2) -> Option<(Vec2, f64)> {
+    let mut pieces = sk.exact_pieces(curve);
+    if pieces.is_empty() {
+        return None;
+    }
+    if !forward {
+        pieces = pieces.into_iter().rev().map(|piece| piece.reversed()).collect();
+    }
+    let mut best: Option<(f64, Vec2)> = None;
+    for piece in &pieces {
+        let t = piece.closest_param(at);
+        let p = piece.point_at(t);
+        let d = p.dist(at);
+        if !d.is_finite() || best.as_ref().is_some_and(|(bd, _)| d >= *bd) {
+            continue;
+        }
+        let dir = piece.derivative(t);
+        let length = dir.len();
+        if !length.is_finite() || length <= 1e-9 {
+            continue;
+        }
+        best = Some((d, dir));
+    }
+    best.map(|(gap, dir)| (dir, gap))
+}
+
+/// Whether `host` is walked forward in the chain Offset builds for it from `selection`.
+/// The walk is the one [`offset`] uses: groups in pick order, each dropped once it is taken,
+/// so a curve met in the middle does not change which way the chain runs.
+fn host_chain_forward(sk: &Sketch, host: usize, selection: &[usize], eligible: &std::collections::HashSet<String>, use_chain: bool) -> Option<bool> {
+    let mut pending = selection.to_vec();
+    let mut guard = 0usize;
+    while let Some(&first) = pending.first() {
+        guard += 1;
+        if guard > 10_000 {
+            return None;
+        }
+        let pool = offset_pool(sk, first, &pending, eligible, use_chain);
+        let (order, _, strays) = chain(sk, first, &pool, &pending);
+        if let Some((_, forward)) = order.iter().find(|(curve, _)| *curve == host) {
+            return Some(*forward);
+        }
+        let before = pending.len();
+        pending.retain(|curve| *curve != first && !strays.contains(curve) && !order.iter().any(|(index, _)| index == curve));
+        if pending.len() == before {
+            return None;
+        }
+    }
+    None
+}
+
+/// The signed distance for one group. A line that ends on another selected curve, held there
+/// by a point-on-curve and a tangent, is not part of that curve's chain: each would otherwise
+/// step to the left of its own stored direction, and the line can land on the other side of
+/// the outline. The curve it ends on decides the side, including when Flip has already turned
+/// `d0` round. A pair that already shares the chain is left as the walk signed it.
+fn tangent_matched_distance(
+    sk: &Sketch,
+    order: &[(usize, bool)],
+    selection: &[usize],
+    eligible: &std::collections::HashSet<String>,
+    use_chain: bool,
+    d0: f64,
+) -> f64 {
+    if !use_chain || !d0.is_finite() || order.is_empty() {
+        return d0;
+    }
+    let in_order = |curve: usize| order.iter().any(|(index, _)| *index == curve);
+    let held: Vec<(usize, usize)> = sk
+        .constraints
+        .iter()
+        .filter_map(|constraint| match constraint.kind {
+            ConstraintKind::PointOnCurve { p, c } if !constraint.driven => Some((p, c)),
+            _ => None,
+        })
+        .collect();
+    let tangents: Vec<(usize, usize)> = sk
+        .constraints
+        .iter()
+        .filter_map(|constraint| match constraint.kind {
+            ConstraintKind::Tangent { a, b } if !constraint.driven => Some((a, b)),
+            _ => None,
+        })
+        .collect();
+    // (spur, walked forward, contact point, host curve)
+    let mut hits: Vec<(usize, bool, usize, usize)> = Vec::new();
+    for &(spur, spur_forward) in order {
+        let Some((start, end)) = sk.curves.get(spur).and_then(|curve| curve.kind.ends()) else { continue };
+        for contact in [start, end] {
+            for &(p, host) in &held {
+                if p != contact || host == spur || in_order(host) || !selection.contains(&host) {
+                    continue;
+                }
+                if tangents.iter().any(|&(a, b)| (a == spur && b == host) || (a == host && b == spur)) {
+                    hits.push((spur, spur_forward, contact, host));
+                }
+            }
+        }
+    }
+    let mut negate: Option<bool> = None;
+    for (spur, spur_forward, contact, host) in hits {
+        let Some(at) = sk.point(contact).filter(|p| p.x.is_finite() && p.y.is_finite()) else { continue };
+        let Some(host_forward) = host_chain_forward(sk, host, selection, eligible, use_chain) else { continue };
+        let Some((host_dir, host_gap)) = walk_dir_near(sk, host, host_forward, at) else { continue };
+        if host_gap > SPUR_NEAR {
+            continue;
+        }
+        let Some((spur_dir, _)) = walk_dir_near(sk, spur, spur_forward, at) else { continue };
+        // Left of a direction is that direction turned a quarter turn, so the left sides
+        // disagree exactly when the walks themselves are more than a right angle apart.
+        let want = host_dir.angle_between(spur_dir) > FRAC_PI_2;
+        match negate {
+            None => negate = Some(want),
+            Some(already) if already != want => return d0,
+            Some(_) => {}
+        }
+    }
+    if negate == Some(true) { -d0 } else { d0 }
+}
+
 /// Build every side of one connected source group. The pool is frozen before any output
 /// is created, so later groups cannot accidentally walk a newly created offset. The stray picks
 /// a closed chain leaves alone (see [`chain`]) come back with the sides.
+/// `selection` is every curve the command was given, in pick order. It stays put while groups
+/// are consumed, so a line offset after the curve it ends on still sees that curve.
 fn offset_group(
     sk: &mut Sketch,
     ids: &[String],
+    selection: &[usize],
     eligible: &std::collections::HashSet<String>,
     options: OffsetOptions,
 ) -> Result<(Vec<Side>, Vec<String>)> {
@@ -5636,7 +5766,7 @@ fn offset_group(
             });
             if toward { d0.abs() } else { -d0.abs() }
         }
-        None => d0,
+        None => tangent_matched_distance(sk, &order, selection, eligible, use_chain, d0),
     };
     let runs = offset_runs(d, symmetric, distance2);
     if order.iter().any(|(i, _)| sk.shape(*i).is_none()) {
@@ -5700,11 +5830,12 @@ fn offset_rung(
     sk: &mut Sketch,
     cmd: &str,
     ids: &[String],
+    selection: &[usize],
     eligible: &std::collections::HashSet<String>,
     options: OffsetOptions,
     names: &[String],
 ) -> Result<(Vec<Side>, Vec<String>)> {
-    let (mut group, strays) = offset_group(sk, ids, eligible, options)?;
+    let (mut group, strays) = offset_group(sk, ids, selection, eligible, options)?;
     let output = group.first().and_then(|side| side.curves.first()).ok_or_else(|| bad(cmd, "offset produced no curves"))?;
     let sources = sk
         .offsets
@@ -5797,13 +5928,14 @@ fn offset_ladder(
     sk: &mut Sketch,
     cmd: &str,
     ids: &[String],
+    selection: &[usize],
     eligible: &std::collections::HashSet<String>,
     options: OffsetOptions,
     instances: usize,
     names: &[String],
 ) -> Result<(Vec<(usize, Side)>, Vec<String>)> {
     let primary = names.first().cloned().ok_or_else(|| bad(cmd, "offset has no driving dimension"))?;
-    let (first, sources) = offset_rung(sk, cmd, ids, eligible, options, names)?;
+    let (first, sources) = offset_rung(sk, cmd, ids, selection, eligible, options, names)?;
     let mut rung: Vec<(Vec<String>, f64, String)> = first.iter().map(|side| offset_leaves(side, &primary)).collect();
     let mut sides: Vec<(usize, Side)> = first.into_iter().map(|side| (1, side)).collect();
     for instance in 2..=instances {
@@ -5815,7 +5947,7 @@ fn offset_ladder(
             let step = OffsetOptions { side: beyond, side_of_chain: false, chain: false, distance: *distance, symmetric: false, distance2: None };
             // Which instance ran out of room is the whole of the answer, so the refusal names it
             // in front of the reason, rather than wrapping one "invalid parameters" in another.
-            let (made, _) = offset_rung(sk, cmd, curves, eligible, step, std::slice::from_ref(name)).map_err(|error| {
+            let (made, _) = offset_rung(sk, cmd, curves, selection, eligible, step, std::slice::from_ref(name)).map_err(|error| {
                 let reason = match &error {
                     crate::EngineError::BadParams { msg, .. } => msg.clone(),
                     other => other.to_string(),
@@ -5924,11 +6056,13 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
             (param, expression2.as_ref().map(|e| make(name2, e)).transpose()?)
         };
         let made: Vec<String> = std::iter::once(param.clone()).chain(param2.clone()).collect();
+        let selection: Vec<usize> =
+            ids.iter().map(|id| sk.curve_index(id).ok_or_else(|| bad(cmd, format!("unknown curve `{id}`")))).collect::<Result<_>>()?;
         let mut pending = ids.clone();
         let mut sides = Vec::new();
         while !pending.is_empty() {
             let options = OffsetOptions { side, side_of_chain: true, chain: use_chain, distance: d0, symmetric, distance2 };
-            let (group, sources) = offset_ladder(sk, cmd, &pending, &eligible, options, instances, &made)?;
+            let (group, sources) = offset_ladder(sk, cmd, &pending, &selection, &eligible, options, instances, &made)?;
             let before = pending.len();
             pending.retain(|id| !sources.contains(id));
             if pending.len() == before {
@@ -5936,6 +6070,9 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
             }
             sides.extend(group);
         }
+        // The line that only touches its neighbour in the middle is snapped onto that
+        // neighbour's offset here, once both exist, whichever was built first.
+        sk.refresh_offsets()?;
         // Construction offsets (#29333). A rebuild keeps a live output's line type. An output
         // with no curve yet (a corner arc a smaller distance brings back) takes its role's
         // flags, so the roles of these offsets are construction too.
