@@ -1216,7 +1216,7 @@ certificate), `fillet_solver` (the trace and the §3.3 checks), `fillet_overflow
 |---|---|
 | [#2400](https://github.com/tangency-labs/solidcore/issues/2400) | delete the old corner hierarchy |
 | [#2361](https://github.com/tangency-labs/solidcore/issues/2361) | several concave rounds at one vertex; mixed corners with every edge blended |
-| [#2343](https://github.com/tangency-labs/solidcore/issues/2343) | the Setback beside curved faces. The curved Setback is carried in steps (`blend_setback/curved.rs` is the fill; the ledge corner's Roll-over is a separate build); step 3 (the cylinder's free coefficient) and step 5 (four or more rounds, and the cone grown or placed) are queued |
+| Curved Setback | the Setback beside curved faces (`blend_setback/curved.rs`). A certified unshifted fill keeps its original setbacks. For unequal rounds on a cylinder that need a lift, the free axial coefficient follows the chord between its neighbouring control points. If that curve reaches the trim, the construction looks for a proved fit in the coefficient range bounded by the face. The ledge corner is a Roll-over. |
 | [#2344](https://github.com/tangency-labs/solidcore/issues/2344) | the least certifying setback scale; streamed QP rows |
 | [#2346](https://github.com/tangency-labs/solidcore/issues/2346) | a G2 setback fill beside circular rounds |
 | [#2347](https://github.com/tangency-labs/solidcore/issues/2347) | the G2 setback fill held convex |
