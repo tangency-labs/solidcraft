@@ -253,6 +253,22 @@ fn every_kind_is_counted_whatever_is_listed() {
 }
 
 #[test]
+fn joint_origin_search_distinguishes_a_joint_with_the_same_name() {
+    let mut s = assembly();
+    run(&mut s, "joint.origin", json!({"name":"Washer seat","occurrence":0,"point":[2,3,4]}));
+    let results = run(&mut s, "browser.find", json!({"text":"seat","kinds":["joint"]}));
+    assert_eq!(results["total"], 2);
+    let joint = &results["found"][0];
+    assert_eq!(joint["key"], s.doc.assembly.joints[0].id.to_string());
+    assert!(joint.get("item").is_none());
+    let origin = &results["found"][1];
+    assert_eq!(origin["key"], "joint-origin:Washer seat");
+    assert_eq!(origin["item"], json!({"type":"joint_origin","name":"Washer seat"}));
+    run(&mut s, "select.set", json!({"items":[origin["item"]]}));
+    assert_eq!(s.selection, [Sel::JointOrigin { name: "Washer seat".into() }]);
+}
+
+#[test]
 fn what_it_finds_selects() {
     let mut s = assembly();
     let found = run(&mut s, "browser.find", json!({"text": "m20:1"}));
