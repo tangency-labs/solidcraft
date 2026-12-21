@@ -1220,18 +1220,21 @@ mod tests {
         let ctx = crate::test_support::context();
         let id = egui::Id::unique("inline-menu-opening-enter");
         let items = [Item::action("delete", "Delete", "delete")];
-        let frame = |fresh| {
+        let frame = |events, fresh| {
             let mut result = MenuOutput::default();
-            let mut output = ctx.run_ui(egui::RawInput { events: key(egui::Key::Enter), ..Default::default() }, |ui| {
+            let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
                 result = Menu::items(ui, id, &items, fresh);
             });
             output.textures_delta.clear();
             result
         };
-        let opened = frame(true);
+        let opened = frame(key(egui::Key::Enter), true);
         assert!(opened.open && !opened.close && opened.picked.is_none());
-        assert_eq!(frame(false).picked.map(|item| item.id), Some("delete".into()));
-        let reopened = frame(true);
+        let unchosen = frame(key(egui::Key::Enter), false);
+        assert!(unchosen.open && !unchosen.close && unchosen.picked.is_none(), "Enter without a chosen row does not pick Delete");
+        frame(key(egui::Key::ArrowDown), false);
+        assert_eq!(frame(key(egui::Key::Enter), false).picked.map(|item| item.id), Some("delete".into()));
+        let reopened = frame(key(egui::Key::Enter), true);
         assert!(reopened.open && !reopened.close && reopened.picked.is_none(), "immediate reopening also protects the opener key");
     }
 
@@ -1873,5 +1876,63 @@ mod tests {
             translucent.borders.tertiary = Some(Stroke::new(1.0, Color32::from_white_alpha(8)));
             assert_eq!(Menu::separator_stroke(&translucent), Stroke::new(1.0, base.dialog_rule));
         }
+    }
+
+    #[test]
+    fn enter_without_keyboard_cursor_consumes_key_without_picking_a_row() {
+        let ctx = crate::test_support::context();
+        let id = egui::Id::unique("menu-enter-without-cursor");
+        let items = vec![
+            Item::action("trim", "Trim", ""),
+            Item::action("extend", "Extend", ""),
+            Item::submenu("more", "More", "", vec![Item::action("sub.first", "First child", "")]),
+        ];
+        let frame = |events| {
+            let mut result = MenuOutput::default();
+            let mut enter_left = false;
+            let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                result = Menu::popup(ui.ctx(), id, MenuAnchor::Point(pos2(20.0, 20.0)), &items, false);
+                enter_left = ui.input(|input| input.key_pressed(egui::Key::Enter));
+            });
+            output.textures_delta.clear();
+            (result, enter_left)
+        };
+        // Settle initial sizing and paint frames with no row chosen.
+        frame(vec![]);
+        let (painted, _) = frame(vec![]);
+        assert_eq!(Menu::cursor(&ctx, id, 0), None);
+
+        // Enter with no keyboard cursor chosen does nothing and consumes the key.
+        let (idle, enter_left) = frame(key(egui::Key::Enter));
+        assert!(idle.open && !idle.close && idle.picked.is_none(), "Enter must not pick the first row when no row is highlighted");
+        assert_eq!(Menu::cursor(&ctx, id, 0), None);
+        assert!(!enter_left, "the open menu must consume Enter so it cannot reach a sketch or dialog behind");
+
+        // Hovering a row with the pointer does not turn Enter into an activation either.
+        let second = painted.rows[1].1.rect.center();
+        frame(vec![egui::Event::PointerMoved(second)]);
+        let (hovered, enter_left) = frame(key(egui::Key::Enter));
+        assert!(hovered.open && !hovered.close && hovered.picked.is_none(), "Enter must not pick a row on pointer hover alone");
+        assert_eq!(Menu::cursor(&ctx, id, 0), None);
+        assert!(!enter_left);
+
+        // Hovering a submenu opens its flyout with no cursor chosen; Enter must not pick its first child.
+        let submenu = painted.rows[2].1.rect.center();
+        frame(vec![egui::Event::PointerMoved(submenu)]);
+        let (opened_sub, _) = frame(vec![egui::Event::PointerMoved(submenu)]);
+        assert_eq!(opened_sub.depth, 1);
+        assert_eq!(Menu::cursor(&ctx, id, 1), None);
+        let (sub_idle, enter_left) = frame(key(egui::Key::Enter));
+        assert!(sub_idle.open && !sub_idle.close && sub_idle.picked.is_none(), "Enter must not pick the first flyout row without a cursor");
+        assert_eq!(Menu::cursor(&ctx, id, 1), None);
+        assert!(!enter_left);
+
+        // Choosing a row with the arrow keys lets Enter run that row.
+        frame(key(egui::Key::ArrowDown));
+        assert_eq!(Menu::cursor(&ctx, id, 1), Some(0));
+        let (picked, enter_left) = frame(key(egui::Key::Enter));
+        assert_eq!(picked.picked.as_ref().map(|item| item.id.as_str()), Some("sub.first"));
+        assert!(picked.close && !picked.open);
+        assert!(!enter_left);
     }
 }
