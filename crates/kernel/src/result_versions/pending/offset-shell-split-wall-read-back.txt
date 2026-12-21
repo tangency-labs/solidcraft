@@ -1,1 +1,0 @@
-offset: a shell whose wall moves the corner of a cylinder or cone past the line where its wall is split in two faces now builds on a body read back from a file, where it was refused (#27815)

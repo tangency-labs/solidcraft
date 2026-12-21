@@ -7,13 +7,79 @@
 //! path segment is it. The code moved here from the adapter unchanged, operation for operation,
 //! so its results are bit-identical (pinned in the tests below).
 
-use cad_values::{Plane, Seg2, Vec2, Vec3};
+use cad_values::{MAX_BEZIER_CTRL, Plane, Seg2, Vec2, Vec3};
 
 use crate::bezier::{HPoint, SpaceBezier};
 use crate::sketch::{
     cross3, len3, plane_dir_to_world, plane_new, plane_normal, plane_to_world, seg_end,
     seg_end_tangent, seg_polyline, seg_reversed, seg_start, seg_start_tangent, unit3,
 };
+use crate::vec_geom::Vec2Geom as _;
+
+/// Dash phase carried along consecutive pieces of one path. The caller decides when a source
+/// or visibility change starts a new run, and whether two endpoints share its canonical grid cell.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DashPhase {
+    phase: f64,
+    end: Option<Vec2>,
+}
+
+impl DashPhase {
+    /// The preceding piece's endpoint, for a caller's canonical grid comparison.
+    #[must_use]
+    pub fn end(&self) -> Option<Vec2> {
+        self.end
+    }
+
+    /// Start a new independent run.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// The phase at this piece's start, then retain its endpoint and advanced phase. Segment
+    /// lengths are supplied by the caller's existing curve-length evaluator, in path order.
+    /// Closed pieces begin and end their own run. Invalid numbers reset the run and return None.
+    pub fn advance(
+        &mut self,
+        ends: [Vec2; 2],
+        closed: bool,
+        lengths: impl IntoIterator<Item = f64>,
+        pattern: &[f64],
+        join_tolerance: f64,
+        same_cell: bool,
+    ) -> Option<f64> {
+        let previous = *self;
+        self.reset();
+        if !ends.iter().all(|p| p.is_finite())
+            || !join_tolerance.is_finite()
+            || join_tolerance < 0.0
+            || !pattern
+                .iter()
+                .all(|length| length.is_finite() && *length >= 0.0)
+        {
+            return None;
+        }
+        let length = lengths.into_iter().try_fold(0.0, |sum, length| {
+            (length.is_finite() && length >= 0.0).then_some(sum + length)
+        })?;
+        let period: f64 = pattern.iter().sum();
+        if !(length.is_finite() && period.is_finite() && period > 0.0) {
+            return None;
+        }
+        let connected = !closed
+            && previous
+                .end
+                .is_some_and(|end| end.dist(ends[0]) <= join_tolerance || same_cell);
+        let phase = if connected { previous.phase } else { 0.0 };
+        let next = (phase + length).rem_euclid(period);
+        if !next.is_finite() {
+            return None;
+        }
+        self.phase = next;
+        self.end = (!closed).then_some(ends[1]);
+        Some(phase)
+    }
+}
 
 /// A 3D path segment of a sweep.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -98,9 +164,11 @@ impl PathSpan {
             } => {
                 let k = unit3(axis)?;
                 let end = rotate_about(a, center, k, angle);
+                // a negative angle runs the other way round the axis
+                let s = if angle < 0.0 { -1.0 } else { 1.0 };
                 Some((
-                    unit3(cross3(k, a - center))?,
-                    unit3(cross3(k, end - center))?,
+                    unit3(cross3(k, a - center) * s)?,
+                    unit3(cross3(k, end - center) * s)?,
                 ))
             }
             PathSpan::Curve { plane, seg } => Some((
@@ -144,6 +212,72 @@ impl PathSpan {
             } => SpaceBezier::new(&[w(a, 1.0), w(apex, weight), w(b, 1.0)]),
             Seg2::Line { .. } | Seg2::Arc { .. } => None,
         }
+    }
+
+    /// A Bézier span that lies in one plane as the sketch curve on that plane that is the same
+    /// curve, the other way from [`PathSpan::space_bezier`]: its controls within a picometre of the
+    /// plane, and its weights what a sketch segment holds (all alike, or a conic's three).
+    /// `None` for any other span (one that leaves every plane, or a straight one, which lies in
+    /// many) and any other segment.
+    #[must_use]
+    pub fn flat(&self) -> Option<PathSpan> {
+        let PathSpan::Bezier(b) = self else {
+            return None;
+        };
+        let points: Vec<Vec3> = b
+            .ctrl()
+            .iter()
+            .map(|q| q.project())
+            .collect::<Option<_>>()?;
+        let a = *points.first()?;
+        let wide = |n: &Vec3| crate::vector::dot((*n).into(), (*n).into());
+        // The widest triangle the controls make with the first, its normal the plane's.
+        let (along, normal) = points
+            .iter()
+            .flat_map(|p| points.iter().map(move |q| (*p - a, cross3(*p - a, *q - a))))
+            .max_by(|(_, m), (_, n)| wide(m).total_cmp(&wide(n)))?;
+        let size = points.iter().map(|p| len3(*p - a)).fold(0.0, f64::max);
+        if len3(normal) <= 1e-6 * size * size {
+            return None;
+        }
+        let plane = plane_new(a, along, cross3(normal, along))?;
+        let on = |d: Vec3, axis: Vec3| crate::vector::dot(d.into(), axis.into());
+        let up = plane_normal(&plane);
+        if points.iter().any(|p| on(*p - a, up).abs() > 1e-9) {
+            return None;
+        }
+        let flat: Vec<Vec2> = points
+            .iter()
+            .map(|p| Vec2::new(on(*p - a, plane.x), on(*p - a, plane.y)))
+            .collect();
+        let weights: Vec<f64> = b.ctrl().iter().map(|q| q.w).collect();
+        let first = weights.first()?;
+        let alike = weights.iter().all(|w| (w - first).abs() <= 1e-15 * first);
+        let seg = match (flat.as_slice(), weights.as_slice()) {
+            // (the weights of a conic's ends scaled to one, which only moves its parameter)
+            ([a, apex, b], [w0, w1, w2]) => Seg2::Conic {
+                a: *a,
+                apex: *apex,
+                b: *b,
+                w: w1 / (w0 * w2).sqrt(),
+            },
+            ([p0, p1, p2, p3], _) if alike => Seg2::Cubic {
+                p0: *p0,
+                p1: *p1,
+                p2: *p2,
+                p3: *p3,
+            },
+            (ctrl, _) if alike => {
+                let mut p = [Vec2::new(0.0, 0.0); MAX_BEZIER_CTRL];
+                p.get_mut(..ctrl.len())?.copy_from_slice(ctrl);
+                Seg2::Bezier {
+                    n: u8::try_from(b.degree()).ok()?,
+                    p,
+                }
+            }
+            _ => return None,
+        };
+        Some(PathSpan::Curve { plane, seg })
     }
 
     /// The segment's length: a line's and an arc's in closed form, a free-form span's by its
@@ -383,6 +517,33 @@ mod tests {
             1e-6
         ));
         assert!(!runs_square_to(&[], z, 16, 1e-6));
+    }
+
+    /// An arc of negative angle runs the other way round its axis, and its tangents say so:
+    /// a quarter turn clockwise from (0, 3.5) about Z starts along +x and ends along -y, as the
+    /// same arc reversed (axis flipped, angle kept) does backwards; so it meets a line on along
+    /// -y smoothly, not turning back.
+    #[test]
+    fn an_arc_of_negative_angle_has_its_tangents_the_way_it_runs() {
+        let arc = PathSpan::Arc {
+            a: Vec3::new(0.0, 3.5, 0.0),
+            center: Vec3::new(0.0, 0.0, 0.0),
+            axis: Vec3::new(0.0, 0.0, 1.0),
+            angle: -std::f64::consts::FRAC_PI_2,
+        };
+        let near = |p: Vec3, q: [f64; 3]| {
+            (p.x - q[0]).abs() + (p.y - q[1]).abs() + (p.z - q[2]).abs() < 1e-12
+        };
+        let (t0, t1) = arc.tangents().unwrap();
+        assert!(
+            near(t0, [1.0, 0.0, 0.0]) && near(t1, [0.0, -1.0, 0.0]),
+            "{t0:?} {t1:?}"
+        );
+        let (r0, r1) = arc.reversed().tangents().unwrap();
+        assert!(
+            near(r0, [0.0, 1.0, 0.0]) && near(r1, [-1.0, 0.0, 0.0]),
+            "{r0:?} {r1:?}"
+        );
     }
 
     fn bits(v: Vec3) -> [u64; 3] {
@@ -637,5 +798,174 @@ mod tests {
             assert_eq!(bits(m.end()), pin.mapped_end);
             assert_eq!(bits(m.along(0.81).unwrap().1), pin.mapped_along);
         }
+    }
+
+    #[test]
+    fn dash_phase_tracks_lengths_and_resets_independent_runs() {
+        let mut phase = DashPhase::default();
+        let pattern = [3.0, 0.75];
+        let a = Vec2::new(0.0, 0.0);
+        let b = Vec2::new(4.0, 0.0);
+        let c = Vec2::new(5.0, 0.0);
+        assert_eq!(
+            phase.advance([a, b], false, [1.0, 3.0], &pattern, 1e-9, false),
+            Some(0.0)
+        );
+        assert_eq!(
+            phase.advance([b, c], false, [1.0], &pattern, 1e-9, false),
+            Some(0.25)
+        );
+        assert_eq!(
+            phase.advance([b, c], false, [1.0], &pattern, 1e-9, false),
+            Some(0.0),
+            "a physical gap starts again"
+        );
+        phase.reset();
+        assert_eq!(
+            phase.advance([c, a], false, [5.0], &pattern, 1e-9, false),
+            Some(0.0)
+        );
+        assert_eq!(
+            phase.advance([a, a], true, [2.0], &pattern, 1e-9, false),
+            Some(0.0)
+        );
+        assert_eq!(phase.end(), None, "a closed piece finishes its run");
+    }
+
+    #[test]
+    fn dash_phase_accepts_tolerant_and_canonical_joins_without_moving_points() {
+        let pattern = [3.0, 0.75];
+        for (next, same_cell, expected) in [
+            (1.0 + 5e-10, false, 1.0),
+            (1.0 + 5e-7, true, 1.0),
+            (1.0 + 5e-7, false, 0.0),
+        ] {
+            let mut phase = DashPhase::default();
+            phase
+                .advance(
+                    [Vec2::ZERO, Vec2::new(1.0, 0.0)],
+                    false,
+                    [1.0],
+                    &pattern,
+                    1e-9,
+                    false,
+                )
+                .unwrap();
+            let end = Vec2::new(2.0, 0.0);
+            assert_eq!(
+                phase.advance(
+                    [Vec2::new(next, 0.0), end],
+                    false,
+                    [1.0],
+                    &pattern,
+                    1e-9,
+                    same_cell
+                ),
+                Some(expected)
+            );
+            assert_eq!(phase.end(), Some(end));
+        }
+        let mut phase = DashPhase::default();
+        for lengths in [[f64::NAN], [f64::INFINITY], [-1.0]] {
+            assert_eq!(
+                phase.advance(
+                    [Vec2::ZERO, Vec2::new(1.0, 0.0)],
+                    false,
+                    lengths,
+                    &pattern,
+                    1e-9,
+                    false
+                ),
+                None
+            );
+            assert_eq!(phase.end(), None);
+        }
+        assert_eq!(
+            phase.advance([Vec2::ZERO; 2], false, [1.0], &[0.0], 1e-9, false),
+            None
+        );
+        assert_eq!(
+            phase.advance(
+                [Vec2::new(f64::NAN, 0.0); 2],
+                false,
+                [1.0],
+                &pattern,
+                1e-9,
+                false
+            ),
+            None
+        );
+    }
+
+    /// A cubic, a conic (its weights scaled, which keeps the curve) and a quintic drawn on a tilted
+    /// plane and carried into space come back as a sketch curve that is the same curve there; a
+    /// cubic that leaves its plane by a thousandth, a straight one and a line do not.
+    #[test]
+    fn a_span_in_one_plane_is_its_sketch_curve() {
+        let tilted = plane_new(
+            Vec3::new(3.0, -4.0, 5.0),
+            Vec3::new(1.0, 2.0, 2.0),
+            Vec3::new(-2.0, 1.0, 0.5),
+        )
+        .unwrap();
+        let q = Vec2::new;
+        let mut p = [q(0.0, 0.0); MAX_BEZIER_CTRL];
+        for (slot, at) in p.iter_mut().zip([
+            q(0.0, 0.0),
+            q(5.0, 9.0),
+            q(14.0, -8.0),
+            q(20.0, 3.0),
+            q(33.0, 1.0),
+            q(40.0, 12.0),
+        ]) {
+            *slot = at;
+        }
+        let cubic = Seg2::Cubic {
+            p0: q(0.0, 0.0),
+            p1: q(10.0, 10.0),
+            p2: q(20.0, -10.0),
+            p3: q(30.0, 0.0),
+        };
+        let conic = Seg2::Conic {
+            a: q(50.0, 0.0),
+            apex: q(50.0, 50.0),
+            b: q(0.0, 50.0),
+            w: 0.6,
+        };
+        for seg in [cubic, conic, Seg2::Bezier { n: 5, p }] {
+            let span = PathSpan::Curve { plane: tilted, seg }
+                .space_bezier()
+                .unwrap();
+            let scaled: Vec<HPoint> = span.ctrl().iter().map(|h| *h * 3.0).collect();
+            let span = PathSpan::Bezier(SpaceBezier::new(&scaled).unwrap());
+            let flat = span.flat().unwrap();
+            assert!(matches!(flat, PathSpan::Curve { .. }), "{flat:?}");
+            for f in [0.0, 0.2, 0.5, 0.9, 1.0] {
+                let ((a, _), (b, _)) = (span.along(f).unwrap(), flat.along(f).unwrap());
+                assert!(len3(a - b) < 1e-9, "{f}: {a:?} {b:?}");
+            }
+        }
+        let v = Vec3::new;
+        let lifted = [
+            v(0.0, 0.0, 0.0),
+            v(10.0, 10.0, 0.0),
+            v(20.0, -10.0, 1e-3),
+            v(30.0, 0.0, 0.0),
+        ];
+        let straight = [0.0, 4.0, 7.0, 9.0].map(|s| v(s, 2.0 * s, -s));
+        for ctrl in [lifted, straight] {
+            assert_eq!(
+                PathSpan::Bezier(SpaceBezier::cubic(ctrl).unwrap()).flat(),
+                None
+            );
+        }
+        assert_eq!(
+            PathSpan::Line {
+                a: v(0.0, 0.0, 0.0),
+                b: v(1.0, 0.0, 0.0)
+            }
+            .flat(),
+            None
+        );
     }
 }

@@ -134,6 +134,20 @@ struct OnPanel {
     countersinks: Vec<(Countersink, Vec<usize>)>,
 }
 
+/// Whether a panel's faces show in `after` what they showed in `before`, to `tol`: the same
+/// regions on each face, the same floors as deep, and as many countersinks.
+fn untouched(before: &OnPanel, after: &OnPanel, tol: f64) -> bool {
+    let floors = |a: &[(f64, Region2)], b: &[(f64, Region2)]| {
+        a.len() == b.len()
+            && a.iter().zip(b).all(|(x, y)| (x.0 - y.0).abs() <= tol && same_regions(std::slice::from_ref(&x.1), std::slice::from_ref(&y.1), tol))
+    };
+    same_regions(&before.near, &after.near, tol)
+        && same_regions(&before.far, &after.far, tol)
+        && floors(&before.near_floors, &after.near_floors)
+        && floors(&before.far_floors, &after.far_floors)
+        && before.countersinks.len() == after.countersinks.len()
+}
+
 /// An extrude as it was drawn: its sketch plane and the interval along the plane's normal it ran
 /// over (see `ModelState::cut_extents`).
 pub(crate) type Drawn = (Plane, (f64, f64));
@@ -1823,7 +1837,7 @@ fn outline_edge(body: &str, f: &Feature) -> Option<String> {
 /// What [`absorb`] made of a sheet: the sheet read with its body built again, or why the sheet
 /// can't hold the change.
 pub(crate) enum Absorbed {
-    Read(Box<SurfaceSheet>, Body),
+    Read(Box<(SurfaceSheet, Body)>),
     Refused(String),
 }
 
@@ -1871,7 +1885,7 @@ pub(crate) fn absorb(before: &ModelState, after: &ModelState, f: &Feature, weigh
                 if drilled_tip {
                     out.push((i, Absorbed::Refused(format!("`{}`: what {} cut {NOT_SQUARE}: not supported yet (a drill point)", sk.body, f.name))));
                 } else {
-                    out.push((i, Absorbed::Read(Box::new(cut), built)));
+                    out.push((i, Absorbed::Read(Box::new((cut, built)))));
                 }
             }
             Err(e) => {
@@ -2363,6 +2377,13 @@ fn onto_panels(
         let (bands, bored) = lying(now, &qb, frame, t, &here, &panel.name, tol)?;
         let read = |b: &Body, q: &Query| on_panel(b, q, frame, t, std::slice::from_ref(&region), tol, level, drawn).map_err(|e| e.to_string());
         let (before, after) = (read(was, &qa)?, read(now, &qb)?);
+        // A panel the cut left as it was, none of its walls here and each of its faces showing
+        // what it showed before, stays as it is (#32780): whatever its faces show unevenly was
+        // there before the cut (the end of a flange beside it standing in its slab, say), and is
+        // not the cut's to answer for.
+        if strict && here.is_empty() && bands.is_empty() && untouched(&before, &after, tol) {
+            continue;
+        }
         let cs_faces: BTreeSet<usize> = after.countersinks.iter().flat_map(|(_, faces)| faces.iter().copied()).collect();
         let others: Vec<usize> = here.iter().copied().filter(|f| !bored.contains(f) && !cs_faces.contains(f)).collect();
         // A wall that leans by so little that it moves no farther across the thickness than the

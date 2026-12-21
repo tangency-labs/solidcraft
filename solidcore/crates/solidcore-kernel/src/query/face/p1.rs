@@ -1601,6 +1601,35 @@ pub fn point_within_face_outline(
     point_on_face_within(k, b, f, point, tolerance, opts)
 }
 
+/// (not upstream) Whether `point` lies on face `f` within `tolerance` away from its edges and
+/// vertices: [`point_on_face`], with the classification inside the face's trimmed area.
+///
+/// # Errors
+///
+/// Those of [`point_3d_classify_at`].
+pub fn point_inside_face(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    point: Point3,
+    tolerance: f64,
+) -> Result<bool> {
+    let mut pc = PointClassification::new(zone_tol3d(k, tolerance));
+    let opts = Point3dClassifyOptions::default();
+    let Some(uv) = point_3d_classify_at(k, b, f, point, tolerance, true, &mut pc, opts)? else {
+        return Ok(false);
+    };
+    if pc.point_class() != PointClassType::Face {
+        return Ok(false);
+    }
+    let surface = fp2::surface(b, f)?
+        .ok_or_else(|| SolidError::invalid_input(OP_POINT, "face without surface"))?;
+    let Some(nearest) = ignored(surface.evaluate_point(k, uv))? else {
+        return Ok(false);
+    };
+    Ok(point.distance(nearest) <= tolerance)
+}
+
 /// [`point_on_face`] with the classification's loop options `opts`.
 fn point_on_face_within(
     k: &Kernel,

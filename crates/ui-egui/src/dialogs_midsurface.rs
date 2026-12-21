@@ -66,6 +66,9 @@ pub struct MidOpts {
     /// an edited feature (no box); `None` is the engine's default. Sent to the analysis too, so
     /// Find Pairs ticks what the feature was made with.
     pub min_aspect: Option<f64>,
+    /// How far the sheets may lie from the true mid-surface, kept from an edited feature (no box);
+    /// empty is the engine's default for each wall. Sent with the command so a rebuild keeps it.
+    pub tolerance: String,
     pub carry_holes: bool,
     /// Holes no wider than this are filled; empty keeps all.
     pub suppress_holes_below: String,
@@ -93,6 +96,7 @@ impl Default for MidOpts {
             max_thickness: String::new(),
             min_thickness: String::new(),
             min_aspect: None,
+            tolerance: String::new(),
             carry_holes: true,
             suppress_holes_below: String::new(),
             keep_original: true,
@@ -171,6 +175,20 @@ fn propose(o: &mut MidOpts, reply: &Value) {
 /// Asks the engine for the pairs of `body` (read-only: the design does not change) and shows
 /// them. A refusal is shown under the button and changes no card.
 fn find_pairs(app: &mut SolveApp, o: &mut MidOpts, body: &str) {
+    let p = analyze_params(o, body);
+    match app.session.execute("surface.midsurface_analyze", &p) {
+        Ok(reply) => {
+            o.error = None;
+            propose(o, &reply);
+        }
+        Err(e) => o.error = Some(e.to_string()),
+    }
+}
+
+/// Find Pairs' request for `body`: the limits and the tolerance the command will be sent with
+/// ([`command`]), so the cards show the pairs it accepts. Empty fields are left out (the engine's
+/// defaults).
+fn analyze_params(o: &MidOpts, body: &str) -> Value {
     let mut p = json!({"body": body});
     if !o.max_thickness.trim().is_empty() {
         p["max_thickness"] = json!(o.max_thickness);
@@ -181,13 +199,10 @@ fn find_pairs(app: &mut SolveApp, o: &mut MidOpts, body: &str) {
     if let Some(a) = o.min_aspect {
         p["min_aspect"] = json!(a);
     }
-    match app.session.execute("surface.midsurface_analyze", &p) {
-        Ok(reply) => {
-            o.error = None;
-            propose(o, &reply);
-        }
-        Err(e) => o.error = Some(e.to_string()),
+    if !o.tolerance.trim().is_empty() {
+        p["tolerance"] = json!(o.tolerance);
     }
+    p
 }
 
 /// A card's words, made before its fields borrow them.
@@ -333,6 +348,9 @@ pub fn command(o: &MidOpts, inputs: &[SelInput]) -> Result<(&'static str, Value)
     if !o.suppress_holes_below.trim().is_empty() {
         p["suppress_holes_below"] = json!(o.suppress_holes_below);
     }
+    if !o.tolerance.trim().is_empty() {
+        p["tolerance"] = json!(o.tolerance);
+    }
     Ok(("surface.midsurface", p))
 }
 
@@ -350,6 +368,7 @@ pub fn for_feature(kind: &FeatureKind) -> Option<(MidOpts, Vec<SelInput>)> {
         suppress_holes_below,
         stitch,
         remove_original,
+        tolerance,
     } = kind
     else {
         return None;
@@ -365,6 +384,7 @@ pub fn for_feature(kind: &FeatureKind) -> Option<(MidOpts, Vec<SelInput>)> {
         proposed_with: max_thickness.to_string().trim().to_string(),
         min_thickness: min_thickness.as_ref().map(|e| e.to_string()).unwrap_or_default(),
         min_aspect: *min_aspect,
+        tolerance: tolerance.as_ref().map(|e| e.to_string()).unwrap_or_default(),
         carry_holes: *carry_holes,
         suppress_holes_below: suppress_holes_below.as_ref().map(|e| e.to_string()).unwrap_or_default(),
         keep_original: !*remove_original,
@@ -468,6 +488,15 @@ mod tests {
         // None stored: the key is left out (the engine's default of 0).
         let (_, p) = command(&MidOpts { min_thickness: String::new(), ..o.clone() }, &ins).unwrap();
         assert!(p.get("min_thickness").is_none());
+        // A stored tolerance (no box either) goes back the same way, and none stored is left out.
+        assert!(p.get("tolerance").is_none());
+        let (_, p) = command(&MidOpts { tolerance: "0.01 mm".into(), ..o.clone() }, &ins).unwrap();
+        assert_eq!(p["tolerance"], json!("0.01 mm"));
+        // and Find Pairs asks with it too, so its cards are the pairs the command accepts
+        assert!(analyze_params(&o, "Plate").get("tolerance").is_none());
+        let stored = MidOpts { tolerance: "0.01 mm".into(), ..o.clone() };
+        assert_eq!(analyze_params(&stored, "Plate")["tolerance"], json!("0.01 mm"));
+        assert_eq!(analyze_params(&stored, "Plate")["min_thickness"], json!("1.5 mm"));
         // A stored min_aspect (no box either) is sent back unchanged; none stored leaves it out.
         assert!(p.get("min_aspect").is_none());
         let (_, p) = command(&MidOpts { min_aspect: Some(8.0), ..o }, &ins).unwrap();
@@ -565,6 +594,7 @@ mod tests {
             max_thickness,
             min_thickness,
             min_aspect,
+            tolerance,
             carry_holes,
             suppress_holes_below,
             keep_original,
@@ -580,6 +610,7 @@ mod tests {
             format!("max_thickness {max_thickness:?}"),
             format!("min_thickness {min_thickness:?}"),
             format!("min_aspect {min_aspect:?}"),
+            format!("tolerance {tolerance:?}"),
             format!("carry_holes {carry_holes}"),
             format!("suppress_holes_below {suppress_holes_below:?}"),
             format!("keep_original {keep_original}"),

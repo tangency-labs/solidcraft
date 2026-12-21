@@ -19,7 +19,9 @@ const COLORS: crate::preview::Colors = crate::preview::Colors {
     cut_tint: true,
     replaced_ghost: true,
     glass_new: false,
-    wireframe: false,
+    style: 0,
+    wire_edge: [0, 0, 0, 255],
+    hidden_edge: [0, 0, 0, 255],
 };
 
 /// A grounded plate (100 x 100 x 10, top at z 10) and a 20 mm block above it at (30, 40, 50).
@@ -239,6 +241,106 @@ fn a_new_pick_after_loading_makes_a_new_rule() {
     let d = app.dialog.as_ref().unwrap();
     let c = apply_commands(&app, d).unwrap();
     assert_eq!(c[0].0, "assembly.constraint.create", "{c:?}");
+}
+
+/// #32769: a wrong turn into Joint should cost no extra picks on the way to Constrain.
+#[test]
+fn cancelling_joint_returns_the_preselection_to_constrain() {
+    for cancel in [json!({"key":"Escape"}), json!({"click":{"handle":"dialog:Cancel"}})] {
+        let mut h = crate::scenario::Harness::new();
+        *h.app = plate_and_block();
+        h.app.home.open = false;
+        h.call("ui.view", json!({"view":"top"}));
+        h.call("ui.view", json!({"view":"fit"}));
+        h.frames(3);
+        h.step(&json!({"click":{"world":[70,35,10]}})).unwrap();
+        h.frames(30);
+        h.step(&json!({"click":{"world":[43,51,70]},"ctrl":true})).unwrap();
+        let picks = h.app.session.selection.clone();
+        assert!(matches!(picks.as_slice(), [Sel::Face { body: a, .. }, Sel::Face { body: b, .. }] if a != b), "{picks:?}");
+        let history = (h.app.session.undo.len(), h.app.session.redo.len());
+        h.app.start("joint.create");
+        h.frames(3);
+        assert!(!h.app.session.has_selection(), "Joint owns the picks while open");
+        let joint = h.app.dialog.as_mut().unwrap();
+        assert_eq!(joint.inputs[0].items, picks[..1]);
+        assert_eq!(joint.inputs[1].items, picks[1..]);
+        // The user can change the dialog's inputs before abandoning it.
+        joint.inputs[0].items.clear();
+        h.frames(3);
+        let revision = h.app.session.revision;
+        h.step(&cancel).unwrap();
+        h.frames(2);
+        assert!(h.app.dialog.is_none(), "{cancel}");
+        assert_eq!(h.app.session.selection, picks, "{cancel}");
+        assert_eq!(h.app.highlighted(), picks, "{cancel}");
+        assert_eq!(h.app.session.revision, revision, "{cancel}");
+        assert_eq!((h.app.session.undo.len(), h.app.session.redo.len()), history);
+        h.app.start("assembly.constraint.create");
+        let constrain = h.app.dialog.as_ref().unwrap();
+        assert_eq!(constrain.inputs[0].items, picks[..1]);
+        assert_eq!(constrain.inputs[1].items, picks[1..]);
+    }
+}
+
+#[test]
+fn cancelled_preselection_respects_new_picks_and_model_changes() {
+    let mut app = plate_and_block();
+    let plate = face(&app, Vec3::new(5.0, 5.0, 10.0));
+    let block = face(&app, Vec3::new(31.0, 41.0, 50.0));
+    app.session.selection = vec![plate];
+    app.start("joint.create");
+    app.session.selection = vec![block.clone()];
+    crate::dialogs::cancel(&mut app);
+    assert_eq!(app.session.selection, vec![block], "a newer pick wins");
+    app.start("joint.create");
+    app.session.execute("edit.undo", &json!({})).unwrap();
+    assert!(!app.session.has_selection(), "Undo clears the selection");
+    crate::dialogs::cancel(&mut app);
+    assert!(!app.session.has_selection(), "Cancel must not undo the selection clear from Undo");
+}
+
+#[test]
+fn cancelled_preselection_stays_cleared_after_a_visibility_history_round_trip() {
+    let mut app = plate_and_block();
+    let hidden = app.session.visibility.hidden_origin.iter().any(|name| name == "XY");
+    app.session.execute("browser.visibility", &json!({"items":["XY"],"visible":hidden})).unwrap();
+    let design = app.session.design_token();
+    app.session.selection = vec![face(&app, Vec3::new(5.0, 5.0, 10.0))];
+    app.start("joint.create");
+    app.session.execute("edit.undo", &json!({})).unwrap();
+    app.session.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(app.session.design_token(), design);
+    crate::dialogs::cancel(&mut app);
+    assert!(!app.session.has_selection());
+}
+
+#[test]
+fn cancelled_preselection_keeps_select_all_as_a_scope() {
+    let mut app = plate_and_block();
+    // On large assemblies Select All holds a scope instead of listing every body.
+    app.session.clear_selection();
+    app.session.selection_all_bodies = true;
+    app.start("joint.as_built");
+    assert!(!app.session.has_selection());
+    crate::dialogs::cancel(&mut app);
+    assert!(app.session.all_bodies_selected());
+}
+
+#[test]
+fn cancelling_after_apply_leaves_the_consumed_preselection_cleared() {
+    let mut h = crate::scenario::Harness::new();
+    *h.app = plate_and_block();
+    h.app.session.selection = vec![face(&h.app, Vec3::new(5.0, 5.0, 10.0)), face(&h.app, Vec3::new(31.0, 41.0, 50.0))];
+    h.app.start("assembly.constraint.create");
+    h.frames(3);
+    h.step(&json!({"click":{"handle":"dialog:Apply"}})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.session.doc.assembly.joints.len(), 1);
+    assert!(h.app.dialog.is_some());
+    h.step(&json!({"click":{"handle":"dialog:Cancel"}})).unwrap();
+    assert!(h.app.dialog.is_none());
+    assert!(!h.app.session.has_selection());
 }
 
 /// Apply runs the rule and keeps the two parts: the picks clear, the first reference is active,
@@ -487,6 +589,113 @@ fn a_new_constrain_offers_the_last_rule_applied_when_remembering_values() {
         let c = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
         let rule = want.0.map(Constraint::name);
         assert_eq!((c[0].1["type"].as_str(), c[0].1["offset"].as_str(), c[0].1.get("flip")), (rule, Some(want.1), None), "{}", c[0].1);
+    }
+}
+
+/// The plate and the block in a design whose unit is `units`.
+fn plate_and_block_in(units: &str) -> SolveApp {
+    let mut app = plate_and_block();
+    app.run("document.units", json!({ "units": units })).unwrap();
+    app
+}
+
+/// The Offset starts at 0 in the design's unit, in a new dialog and after Apply, and a bare number
+/// typed there is in that unit, by OK and by Apply (#32639).
+#[test]
+fn a_new_offset_is_in_the_designs_unit() {
+    for (units, zero, mm) in [("mm", "0 mm", 2.0), ("in", "0 in", 50.8)] {
+        for button in ["dialog:OK", "dialog:Apply"] {
+            let mut h = crate::scenario::Harness::new();
+            *h.app = plate_and_block_in(units);
+            picked(&mut h.app);
+            assert_eq!(form(&mut h.app).offset, zero);
+            form(&mut h.app).rule = Some(Constraint::Distance);
+            form(&mut h.app).offset = "2".into();
+            h.frames(3);
+            h.step(&json!({"click": {"handle": button}})).unwrap();
+            h.frames(2);
+            let j = h.app.session.doc.assembly.joints.first().expect("the constraint is made");
+            assert!((j.offset - mm).abs() < 1e-9, "{button} in {units}: {} mm", j.offset);
+            if button == "dialog:Apply" {
+                assert_eq!(form(&mut h.app).offset, zero, "the next rule");
+            }
+        }
+    }
+}
+
+/// A listed constraint's offset shows in the design's unit, and OK with it unchanged keeps the
+/// exact value, also one that inches would round. An expression shows and stays as typed; a
+/// tangent's gap, which the engine keeps as text in mm, shows in the design's unit too (#32639).
+#[test]
+fn a_loaded_offset_shows_in_the_designs_unit_and_keeps_its_value() {
+    let third = 100.0 / 3.0;
+    for (units, offset, text) in [
+        ("in", json!(12.7), "0.5 in"),
+        ("in", json!(third), "1.31233595801 in"),
+        ("mm", json!(12.7), "12.7 mm"),
+        ("mm", json!(third), "33.3333333333 mm"),
+        ("in", json!("gap + 1 mm"), "gap + 1 mm"),
+    ] {
+        let mut app = plate_and_block_in(units);
+        app.run("parameters.add", json!({"name": "gap", "expression": "4 mm"})).unwrap();
+        let p = json!({"type": "distance", "a": {"occurrence": "Plate:1", "face": [5, 5, 10]}, "b": {"occurrence": "Block:1", "face": [31, 41, 50]}, "offset": offset});
+        app.run("assembly.constraint.create", p).unwrap();
+        let before = app.session.doc.assembly.joints.first().unwrap().clone();
+        app.dialog = edit_constraint(&app, before.id);
+        assert_eq!(form(&mut app).offset, text);
+        for (id, p) in apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap() {
+            app.run(&id, p).unwrap();
+        }
+        let after = app.session.doc.assembly.joints.first().unwrap();
+        assert_eq!((after.offset, &after.exprs.offset), (before.offset, &before.exprs.offset), "{text}");
+    }
+
+    let mut app = plate_and_block();
+    add_pins(&mut app);
+    app.run("document.units", json!({"units": "in"})).unwrap();
+    app.start("assembly.constraint.create");
+    pick_again(&mut app, [Vec3::new(5.0, 5.0, 10.0), Vec3::new(80.0, 20.0, 45.0)]);
+    form(&mut app).rule = Some(Constraint::Tangent);
+    form(&mut app).offset = "12.7 mm".into();
+    for (id, p) in apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap() {
+        app.run(&id, p).unwrap();
+    }
+    let before = app.session.doc.assembly.joints.first().unwrap().clone();
+    assert_eq!((before.offset, before.exprs.offset.as_deref()), (17.7, Some("12.7 mm")), "the gap and the 5 mm radius");
+    app.dialog = edit_constraint(&app, before.id);
+    assert_eq!(form(&mut app).offset, "0.5 in");
+    for (id, p) in apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap() {
+        app.run(&id, p).unwrap();
+    }
+    let after = app.session.doc.assembly.joints.first().unwrap();
+    assert_eq!((after.offset, &after.exprs.offset), (before.offset, &before.exprs.offset));
+}
+
+/// A remembered offset keeps its length when the design's unit changes before the next Constrain,
+/// and shows in the new unit; with the same unit it comes back as typed. A rule that has no offset
+/// to recall leaves the Offset at 0 in the new unit (#32639).
+#[test]
+fn a_remembered_offset_follows_a_changed_design_unit() {
+    for (rule, typed, units, want) in [
+        (Constraint::Distance, "2", "mm", "50.8 mm"),
+        (Constraint::Distance, "12.7 mm", "in", "12.7 mm"),
+        (Constraint::Mate, "0 in", "mm", "0 mm"),
+        (Constraint::Distance, "gap", "mm", "gap"),
+        (Constraint::Parallel, "0 in", "mm", "0 mm"),
+    ] {
+        let mut app = plate_and_block_in("in");
+        app.run("parameters.add", json!({"name": "gap", "expression": "4 mm"})).unwrap();
+        app.preferences.remember_dialog_values = true;
+        picked(&mut app);
+        form(&mut app).rule = Some(rule);
+        form(&mut app).offset = typed.into();
+        let d = app.dialog.take().unwrap();
+        crate::dialogs::remember(&mut app, &d);
+        app.run("document.units", json!({ "units": units })).unwrap();
+        picked(&mut app);
+        shown(&mut app);
+        let f = form(&mut app);
+        assert_eq!((f.rule, f.offset.as_str()), (Some(rule), want), "{typed} in inches, then {units}");
     }
 }
 

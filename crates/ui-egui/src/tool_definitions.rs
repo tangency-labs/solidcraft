@@ -153,6 +153,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         | Kind::Align { .. }
         | Kind::ScanAlign { .. }
         | Kind::PathPattern { .. }
+        | Kind::PartingDraft { .. }
         | Kind::Material { .. }
         | Kind::Section { .. }
         | Kind::Measure { .. }
@@ -172,6 +173,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         | Kind::ViewNavigator { .. }
         | Kind::UrdfExport { .. }
         | Kind::SdfExport(_)
+        | Kind::StepExport { .. }
         | Kind::ViewDxf { .. }
         | Kind::InsertDrawing { .. }
         | Kind::InsertAirfoil { .. }
@@ -185,6 +187,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         | Kind::Dogbone { .. }
         | Kind::TabSlot { .. }
         | Kind::CellGrid { .. }
+        | Kind::LivingHinge { .. }
         | Kind::RotateMember { .. }
         | Kind::FrameTrim { .. }
         | Kind::Gusset { .. }
@@ -196,6 +199,8 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         | Kind::Part { .. }
         | Kind::PartSize { .. }
         | Kind::Pulley { .. }
+        | Kind::Tspline { .. }
+        | Kind::TsplineEdit { .. }
         | Kind::Gear(_)
         | Kind::Generator(_)
         | Kind::Note(_)
