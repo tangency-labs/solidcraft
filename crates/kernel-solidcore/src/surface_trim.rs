@@ -121,15 +121,22 @@ pub fn split_sheet_where_it_cuts(body: &Body, sheet: &Body) -> Result<Option<Vec
 /// A surface body trimmed by a tool, keeping what `keep` says. Each kept face is the face it is
 /// a piece of (its history is over `[body]`).
 ///
-/// The body is split where the tool meets it ([`crate::splitface::split_any`]), each piece's side
+/// The body is split where the tool meets it ([`crate::splitface::split_if_crossed`]), each piece's side
 /// read at a point inside it ([`face_sides`]), and the pieces not kept are taken away ([`crate::surfaces::faces_taken_away`]); both carry their history, so the kept
 /// faces are the body's own, cut.
 pub fn trim_keep(body: &Body, tool: &SplitTool, keep: TrimKeep) -> Result<Body> {
+    trim_keep_if_crossed(body, tool, keep)?.ok_or_else(crate::splitface::misses_the_faces)
+}
+
+/// [`trim_keep`], `None` where the tool misses the whole body instead of that refusal (#32938: a
+/// caller that goes on with the body as it is reads the miss here, not in the refusal's words);
+/// a tool that stops inside the body, and every other failure, is still an error.
+pub(crate) fn trim_keep_if_crossed(body: &Body, tool: &SplitTool, keep: TrimKeep) -> Result<Option<Body>> {
     body.require_brep("trim")?;
     check_keep(&keep)?;
     let all: Vec<usize> = (0..body.face_count()).collect();
-    let (split, _) = crate::splitface::split_any(body, &all, tool)?;
-    keep_pieces(body, &split, tool, keep, nearest_faces)
+    let Some((split, _)) = crate::splitface::split_if_crossed(body, &all, tool)? else { return Ok(None) };
+    keep_pieces(body, &split, tool, keep, nearest_faces).map(Some)
 }
 
 /// Which face of a body each point picks, given the region of each face: [`nearest_faces`] or
