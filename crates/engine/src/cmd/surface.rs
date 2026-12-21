@@ -16,8 +16,8 @@ use super::features::{add_feature, axis_param, built_length, check_expr, extent_
 use crate::params::{bad, bool_, direction3, expr, expr_problem, num_any, str_, string_list, vec3};
 use crate::schema::features::{FeatureResult, SurfaceSweepParams};
 use crate::schema::surface::{
-    FairParams, OffsetParams, PatchParams, PatchResult, ReverseNormalParams, StitchParams, SurfaceExtendParams, SurfaceLoftParams, SurfaceTrimParams,
-    ThickenParams, UnstitchParams, UntrimParams,
+    FairParams, InsetParams, OffsetParams, PatchParams, PatchResult, ReverseNormalParams, StitchParams, SurfaceExtendParams, SurfaceLoftParams,
+    SurfaceTrimParams, ThickenParams, UnstitchParams, UntrimParams,
 };
 use crate::schema::surface_blend::BlendParams;
 use crate::schema::surface_fillet::{SurfaceChamferParams, SurfaceFilletParams};
@@ -40,6 +40,7 @@ const UNTRIM_CONTRACT: TypedContract<UntrimParams> = TypedContract::new();
 const FAIR_CONTRACT: TypedContract<FairParams> = TypedContract::new();
 const SURFACE_EXTEND_CONTRACT: TypedContract<SurfaceExtendParams> = TypedContract::new();
 const SURFACE_TRIM_CONTRACT: TypedContract<SurfaceTrimParams> = TypedContract::new();
+const INSET_CONTRACT: TypedContract<InsetParams> = TypedContract::new();
 const SURFACE_SWEEP_CONTRACT: TypedContract<SurfaceSweepParams> = TypedContract::new();
 const SURFACE_LOFT_CONTRACT: TypedContract<SurfaceLoftParams> = TypedContract::new();
 const BLEND_CONTRACT: TypedContract<BlendParams> = TypedContract::new();
@@ -136,6 +137,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&BLEND_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(concat!("from, to: {body, edges: [[x,y,z]]} (points on the edges of one chain of each body: two picks on the same edge is that one edge, more chain up); continuity?: [g0|g1|g2|g3, g0|g1|g2|g3] (each end, default g1: how much of the surface at the picked edges the blend repeats — the tangent plane, the curvature, or how that curvature changes); bulge?: [number, number] (default 0: how full each end leaves, -0.9 flattest to 3 fullest); align?: [[x,y,z], [x,y,z]] (a point each end leaves towards, when the faces at the picks do not say); seam?: [[x,y,z], [x,y,z]] (a point on each chain its stations start from: two closed chains otherwise pair the way that keeps the blend from twisting; an open chain starts at the end nearer its point; a closed chain blends only to a closed chain); stitch?: bool (sew the blend onto its two bodies where the boundaries meet, replacing them)", feature_common_doc!())),
+    CommandSpec::new("surface.inset", "Inset Surface", crate::checked!("surface.inset", inset)).begins_edit()
+        .icon("surface_trim")
+        .contract(&INSET_CONTRACT)
+        .output(output_schema_for::<FeatureResult>)
+        .params(concat!("body (a surface body of one face); distance: expr (more than 0: how far in from the face's edges, measured along the face); keep: [x,y,z] or [[x,y,z]] (a point on the part to keep, at least the distance in from the edges; several points where what is left comes apart). The face trimmed back from every edge by the distance, its surface unchanged: each edge's offset along the face, rounded about each corner where the face turns in; a hole grows by the distance. Refused where nothing that far from the edges is left at a point, never a band kept instead", feature_common_doc!())),
     CommandSpec::new("surface.untrim", "Untrim", crate::checked!("surface.untrim", untrim)).begins_edit()
         .at("SURFACE", "EDIT")
         .icon("surface_untrim")
@@ -446,6 +452,33 @@ fn unstitch(s: &mut Session, p: &Value) -> Result<Value> {
 fn reverse_normal(s: &mut Session, p: &Value) -> Result<Value> {
     let (body, faces) = picked_body_faces(s, p, "surface.reverse_normal")?;
     add_feature(s, p, FeatureKind::ReverseNormal { body: BodyName(body), faces: faces.into_iter().map(Position).collect() })
+}
+
+/// `surface.inset`: a one-face surface body trimmed back from its edges by a distance along it.
+fn inset(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "surface.inset";
+    let body = str_(p, "body").ok_or_else(|| bad(cmd, "`body` is required"))?.to_string();
+    {
+        let state = s.model.state();
+        let Some(mb) = state.body(&body) else { return Err(bad(cmd, format!("no body `{body}`"))) };
+        if !mb.body.is_surface() {
+            return Err(bad(cmd, format!("`{body}` is not a surface body")));
+        }
+    }
+    let distance = expr(p, "distance").ok_or_else(|| bad(cmd, "`distance` is required: how far in from the edges"))?;
+    check_expr(s, distance.as_str(), Kind::Length, cmd, "distance")?;
+    let mut keep = keep_points(p.get("keep"), cmd, "keep")?;
+    if keep.is_empty() {
+        return Err(bad(cmd, "`keep` must be [x, y, z] on the part of the face to keep (or a list of points)"));
+    }
+    // The points as the sheet is modelled: given where it is shown.
+    if let Some(m) = pick_on_body(s, &body, cmd)? {
+        for k in &mut keep {
+            *k = solidcraft_doc::apply_point(&m, *k);
+        }
+    }
+    let kind = FeatureKind::SurfaceInset { body: BodyName(body), distance, keep: keep.into_iter().map(Position).collect() };
+    add_feature(s, p, kind)
 }
 
 fn untrim(s: &mut Session, p: &Value) -> Result<Value> {
@@ -6227,6 +6260,46 @@ mod tests {
         assert!((area(&s, "Wall") - 24.0).abs() < 1e-6 && (area(&s, "Sheet") - 400.0).abs() < 1e-6, "{}", area(&s, "Wall"));
         run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [edge], "up_to": {"body": "Wall"}}));
         assert!((area(&s, "Sheet") - 600.0).abs() < 1e-6 && (area(&s, "Wall") - 24.0).abs() < 1e-6);
+    }
+
+    /// Inset Surface (#34969): a 40 × 20 sheet trimmed back 5 from every edge is the 30 × 10
+    /// rectangle in its middle, 300. The distance follows a parameter (L = 4: 32 × 12 = 384),
+    /// Edit Feature redefines it (3: 34 × 14 = 476), and a reopened design builds the same. A
+    /// point to keep within the distance of an edge, a distance past half the width, a solid and
+    /// a missing `keep` are refused.
+    #[test]
+    fn inset_trims_a_sheet_back_from_its_edges() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "F"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"sketch": "F", "body_name": "Sheet"}));
+        run(&mut s, "surface.inset", json!({"body": "Sheet", "distance": 5, "keep": [20, 10, 0], "name": "In"}));
+        assert!((area(&s, "Sheet") - 300.0).abs() < 1e-6, "{}", area(&s, "Sheet"));
+        let b = bbox(&s, "Sheet");
+        assert!((b.min.x - 5.0).abs() < 1e-6 && (b.max.y - 15.0).abs() < 1e-6, "{b:?}");
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "parameters.add", json!({"name": "L", "expression": "4 mm"}));
+        run(&mut s, "surface.inset", json!({"body": "Sheet", "distance": "L", "keep": [[20, 10, 0]], "name": "In"}));
+        assert!((area(&s, "Sheet") - 384.0).abs() < 1e-6, "{}", area(&s, "Sheet"));
+        run(
+            &mut s,
+            "timeline.redefine",
+            json!({"feature": "In", "command": "surface.inset", "params": {"body": "Sheet", "distance": 3, "keep": [20, 10, 0]}}),
+        );
+        assert!((area(&s, "Sheet") - 476.0).abs() < 1e-6, "{}", area(&s, "Sheet"));
+        let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!((area(&cold, "Sheet") - 476.0).abs() < 1e-6, "{}", area(&cold, "Sheet"));
+        for bad in [
+            json!({"body": "Sheet", "distance": 2, "keep": [1, 10, 0]}),
+            json!({"body": "Sheet", "distance": 2}),
+            json!({"body": "Sheet", "keep": [20, 10, 0]}),
+            json!({"body": "Nope", "distance": 2, "keep": [20, 10, 0]}),
+        ] {
+            assert!(s.execute("surface.inset", &bad).is_err(), "{bad}");
+        }
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Box"}));
+        assert!(s.execute("surface.inset", &json!({"body": "Box", "distance": 1, "keep": [5, 5, 10]})).is_err(), "a solid");
     }
 
     /// A 40 × 20 × 2 plate with three holes of radius 2 through it at x = 10, 20, 30 on y = 10.

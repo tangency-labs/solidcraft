@@ -3437,6 +3437,137 @@ pub fn offset_on_surface_over(
     })?
 }
 
+/// The arc of radius `radius` about `center` along the one-face `sheet`'s surface: every point
+/// the end of the geodesic of that length leaving the centre, its direction turning from `from`
+/// to `to` (each taken into the tangent plane there) the short way round (the kernel's
+/// [`solidcore::curve::geodesic_offset::geodesic_arc`], its stations doubled until its measured
+/// deviation is within `tolerance`), as a cubic spline on the angle turned from 0. On a plane the
+/// circle's arc. Refused when the measured deviation is still past `tolerance` at the kernel's
+/// most stations.
+///
+/// # Errors
+/// [`Error::Argument`] for a radius or a tolerance not finite and positive, a coordinate past the
+/// bound, or a sheet that is not one face with a surface; [`Error::OffsetPastTolerance`] for an
+/// arc whose measured deviation strays past `tolerance`; [`Error::Record`] for an arc the record
+/// cannot hold; the kernel's refusals otherwise (directions with no short way round, a geodesic
+/// leaving the surface, a centre off it, a singular surface); those of
+/// [`crate::Body::from_record`].
+pub fn geodesic_arc_on(
+    sheet: &solidcore_record::brep::Brep,
+    center: [f64; 3],
+    from: [f64; 3],
+    to: [f64; 3],
+    radius: f64,
+    tolerance: f64,
+) -> Result<SurfaceOffset> {
+    use solidcore::curve::geodesic_offset::geodesic_arc;
+    let positive = |x: f64| x.is_finite() && x > 0.0;
+    if !positive(radius)
+        || !positive(tolerance)
+        || !coord_ok(&[radius])
+        || !coord_ok(&center)
+        || !coord_ok(&from)
+        || !coord_ok(&to)
+    {
+        return Err(Error::Argument);
+    }
+    let v = |p: [f64; 3]| Vec3::new(p[0], p[1], p[2]);
+    let (body, _) = crate::Body::from_record(sheet, true)?;
+    crate::session::read_body("curve::geodesic_arc", &body, |k, b| {
+        let [f] = b.face_list() else {
+            return Ok(Err(Error::Argument));
+        };
+        let face = b.face(*f)?;
+        let Some(surface) = face.surface.as_ref() else {
+            return Ok(Err(Error::Argument));
+        };
+        let arc = match geodesic_arc(
+            k,
+            surface,
+            &face.uv_domain,
+            v(center),
+            v(from),
+            v(to),
+            radius,
+            tolerance,
+        ) {
+            Ok(a) => a,
+            Err(e) => return Ok(Err(crate::error::status(e))),
+        };
+        if arc.worst > tolerance {
+            return Ok(Err(Error::OffsetPastTolerance {
+                tolerance,
+                worst: arc.worst,
+            }));
+        }
+        let held = solidcore::curve::from_parameters::record_of(
+            k,
+            &arc.curve,
+            &arc.curve.natural_interval(),
+        )?;
+        Ok(match solidcore_convert::record_curve(held.curve) {
+            Ok(c) => Ok(SurfaceOffset {
+                curve: c,
+                deviation: arc.worst,
+            }),
+            Err(Invalid(why)) => Err(Error::Record(why.to_owned())),
+        })
+    })?
+}
+
+/// How a face's boundary turns where one edge meets the next, for rounding an inset of it about
+/// the corner: the normal it turns about, the directions square to each edge into the face (each
+/// edge's inset leaves its end along these), and the angle between them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CornerTurn {
+    /// The unit normal the face's loop turns about (the face lies to its left about it).
+    pub normal: [f64; 3],
+    /// Unit, square to the incoming edge into the face.
+    pub from: [f64; 3],
+    /// Unit, square to the outgoing edge into the face.
+    pub to: [f64; 3],
+    /// The angle from `from` to `to`, turning right about `normal`, in (0, π].
+    pub sweep: f64,
+}
+
+/// The turn at a corner where the face turns in (re-entrant), or `None` where it turns out, runs
+/// straight on within `smooth` radians, or the inputs are degenerate. `incoming` and `outgoing`
+/// are the loop's unit directions into and out of `corner`; `inward` is any point off `corner`
+/// on the face's side of the incoming edge (the end of its inset there), which fixes the normal:
+/// the face lies to the left of its loop about it. Turning right about it the face turns in.
+#[must_use]
+pub fn reentrant_corner_turn(
+    corner: [f64; 3],
+    inward: [f64; 3],
+    incoming: [f64; 3],
+    outgoing: [f64; 3],
+    smooth: f64,
+) -> Option<CornerTurn> {
+    let v = |p: [f64; 3]| Vec3::new(p[0], p[1], p[2]);
+    let a = |p: Vec3| [p.x, p.y, p.z];
+    let t = solidcore::curve::geodesic_offset::reentrant_corner_turn(
+        v(corner),
+        v(inward),
+        v(incoming),
+        v(outgoing),
+        smooth,
+    )?;
+    Some(CornerTurn {
+        normal: a(t.normal),
+        from: a(t.from),
+        to: a(t.to),
+        sweep: t.sweep,
+    })
+}
+
+/// Whether a path running along unit direction `a` and on along unit direction `b` runs
+/// straight on within `angle` radians.
+#[must_use]
+pub fn runs_straight_on(a: [f64; 3], b: [f64; 3], angle: f64) -> bool {
+    let v = |p: [f64; 3]| Vec3::new(p[0], p[1], p[2]);
+    solidcore::curve::geodesic_offset::runs_straight_on(v(a), v(b), angle)
+}
+
 /// Whether two closed curve runs with the same start traverse in the same direction.
 /// Equal arc-length stations avoid dependence on knot spacing.
 ///

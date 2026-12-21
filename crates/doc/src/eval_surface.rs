@@ -472,6 +472,25 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             Ok(())
         }
+        FeatureKind::SurfaceInset { body, distance, keep } => {
+            let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
+            let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
+            if !mb.body.is_surface() {
+                return Err(DocError::Invalid(format!("Inset Surface: `{body}` is not a surface body")));
+            }
+            let d = val(vals, distance, Kind::Length)?;
+            if !(d.is_finite() && d > 0.0) {
+                return Err(DocError::Invalid("Inset Surface: the distance must be more than 0".into()));
+            }
+            // The offsets fit within a millionth of the sheet's size, at least 10 nm.
+            let tolerance = (mb.body.size() * 1e-6).max(1e-5);
+            let made = kernel::inset_face(&mb.body, 0, d, &crate::plain(keep), tolerance)?;
+            let made = Traced::step(made, &[&mb.traced()]);
+            if let Some(slot) = st.bodies.get_mut(i) {
+                *slot = mb.remade(made);
+            }
+            Ok(())
+        }
         FeatureKind::SurfaceExtend { body, edges, distance, mode, angle, up_to, neighbours, stays_surface, extend_target, picks_on_bodies } => {
             let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };

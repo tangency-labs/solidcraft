@@ -1,0 +1,139 @@
+//! Inset Surface ([`inset_face`]): a face trimmed back from its edges, against closed forms: a
+//! rectangle (the smaller rectangle), an L (the smaller L, rounded at its re-entrant corner),
+//! a plate with a hole (the hole grown), a quarter of a cylinder (unrolled, the smaller
+//! rectangle), the surface kept as it was; and the refusals.
+
+use cad_geom::det::DetMath;
+use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+use solidcraft_geom::prelude::*;
+use std::f64::consts::PI;
+
+use crate::*;
+
+const TOL: f64 = 1e-5;
+
+fn area(b: &Body) -> f64 {
+    crate::measure(b).unwrap().area
+}
+
+fn sheet(outer: &[(f64, f64)], holes: Vec<Loop2>) -> Body {
+    let pts: Vec<Vec2> = outer.iter().map(|&(x, y)| Vec2::new(x, y)).collect();
+    patch_region(&Plane::XY, &Region2 { outer: Loop2::polygon(&pts), holes }).unwrap()
+}
+
+/// A 40 × 20 rectangle inset 5: the 30 × 10 rectangle in the middle, 300 mm², on the same plane.
+#[test]
+fn a_rectangle_insets_to_the_smaller_rectangle() {
+    let body = sheet(&[(0.0, 0.0), (40.0, 0.0), (40.0, 20.0), (0.0, 20.0)], vec![]);
+    let cut = inset_face(&body, 0, 5.0, &[Vec3::new(20.0, 10.0, 0.0)], TOL).unwrap();
+    assert!((area(&cut) - 300.0).abs() < 1e-6, "{}", area(&cut));
+    let b = cut.exact_bounds().unwrap();
+    assert!(b.min.dist(Vec3::new(5.0, 5.0, 0.0)) < 1e-6 && b.max.dist(Vec3::new(35.0, 15.0, 0.0)) < 1e-6, "{b:?}");
+    assert_eq!(cut.face_count(), 1);
+}
+
+/// An L (the 20 square less its quarter x, y > 10: 300 mm²) inset 2. The points at least 2 from
+/// its edges: the sharp-cornered inner L, 16 × 6 + 6 × 10 = 156, and at the re-entrant corner
+/// (10, 10) the square [8, 10]² less the quarter disc of radius 2 about the corner: 4 − π.
+/// So 160 − π.
+#[test]
+fn an_l_insets_to_the_smaller_l_rounded_at_its_re_entrant_corner() {
+    let body = sheet(&[(0.0, 0.0), (20.0, 0.0), (20.0, 10.0), (10.0, 10.0), (10.0, 20.0), (0.0, 20.0)], vec![]);
+    assert!((area(&body) - 300.0).abs() < 1e-9);
+    let cut = inset_face(&body, 0, 2.0, &[Vec3::new(5.0, 5.0, 0.0)], TOL).unwrap();
+    let want = 160.0 - PI;
+    assert!((area(&cut) - want).abs() < 1e-4, "{} vs {want}", area(&cut));
+    // The rounded corner crosses the bisector 2 from (10, 10): 1.95 along it is trimmed away
+    // (0.05 from what is kept), 2.05 along it kept.
+    let along = |a: f64| Vec3::new(10.0 - a / 2f64.sqrt(), 10.0 - a / 2f64.sqrt(), 0.0);
+    assert!(cut.nearest_face(along(1.95)).is_some_and(|(d, _)| (d - 0.05).abs() < 1e-4), "{:?}", cut.nearest_face(along(1.95)));
+    assert!(cut.nearest_face(along(2.05)).is_some_and(|(d, _)| d < 1e-6));
+}
+
+/// A 40 square with a hole of radius 5 at its middle, inset 3: the 34 square less the disc of
+/// radius 8, 1156 − 64π.
+#[test]
+fn a_plates_hole_grows_by_the_distance() {
+    let body = sheet(&[(0.0, 0.0), (40.0, 0.0), (40.0, 40.0), (0.0, 40.0)], vec![Loop2::circle(Vec2::new(20.0, 20.0), 5.0)]);
+    let cut = inset_face(&body, 0, 3.0, &[Vec3::new(5.0, 5.0, 0.0)], TOL).unwrap();
+    let want = 34.0 * 34.0 - 64.0 * PI;
+    assert!((area(&cut) - want).abs() < 1e-3, "{} vs {want}", area(&cut));
+}
+
+/// A quarter of the cylinder of radius 10 (from +x to +y) 20 high, inset 2 along it: unrolled,
+/// the 5π × 20 rectangle less 2 all round, (5π − 4) × 16; and every point still on the cylinder.
+#[test]
+fn a_quarter_cylinder_insets_along_its_surface() {
+    let arc = Seg2::Arc { center: Vec2::ZERO, radius: 10.0, start: 0.0, sweep: PI / 2.0 };
+    let body = extrude_sheet(&Plane::XY, &[vec![arc]], 0.0, 20.0).unwrap();
+    let on = Vec3::new(10.0 * (PI / 4.0).det_cos(), 10.0 * (PI / 4.0).det_sin(), 10.0);
+    let cut = inset_face(&body, 0, 2.0, &[on], TOL).unwrap();
+    let want = (5.0 * PI - 4.0) * 16.0;
+    assert!((area(&cut) - want).abs() < 1e-3, "{} vs {want}", area(&cut));
+    let b = cut.exact_bounds().unwrap();
+    assert!((b.min.z - 2.0).abs() < 1e-5 && (b.max.z - 18.0).abs() < 1e-5, "{b:?}");
+    // The kept edges at the ends lie 0.2 rad round from +x and from +y.
+    assert!((b.max.x - 10.0 * 0.2f64.det_cos()).abs() < 1e-4 && (b.max.y - 10.0 * 0.2f64.det_cos()).abs() < 1e-4, "{b:?}");
+}
+
+fn cut_refused(e: solidcraft_smlib::Error) -> KernelError {
+    KernelError::Invalid(e.to_string())
+}
+
+/// The quarter cylinder above with its corner above z = 10 past 45 degrees cut away: unrolled, an
+/// L of width W = 5π and height 20 less the corner [s, W] × [10, 20], s = 10 · π/4. Inset 2 along
+/// the surface (a cylinder unrolls, so the plane's sums hold): the sharp inner L
+/// (W − 4) · 6 + (s − 4) · 10, and at the re-entrant corner the geodesic circle's quarter about
+/// it, 4 − π more, crossing the bisector 2 along the surface from the corner.
+#[test]
+fn an_l_on_a_cylinder_insets_round_its_re_entrant_corner_along_the_surface() {
+    use solidcraft_smlib::sweeps::Curve;
+    let arc = Seg2::Arc { center: Vec2::ZERO, radius: 10.0, start: 0.0, sweep: PI / 2.0 };
+    let quarter = extrude_sheet(&Plane::XY, &[vec![arc]], 0.0, 20.0).unwrap();
+    let t = PI / 4.0;
+    let (c, s) = (10.0 * t.det_cos(), 10.0 * t.det_sin());
+    let notch = vec![
+        Curve::Line { start: [c, s, 20.0], end: [c, s, 10.0] },
+        Curve::Arc { center: [0.0, 0.0, 10.0], axis: [0.0, 0.0, 1.0], reference: [1.0, 0.0, 0.0], radius: 10.0, start: t, end: PI / 2.0 },
+    ];
+    let low = Vec3::new(10.0 * 0.3f64.det_cos(), 10.0 * 0.3f64.det_sin(), 5.0);
+    let l = crate::surface_trim::trim_dropped_curves("test", &quarter, &[notch], &[low], cut_refused).unwrap();
+    let (w, s1) = (5.0 * PI, 10.0 * t);
+    assert!((area(&l) - (w * 20.0 - (w - s1) * 10.0)).abs() < 1e-4, "{}", area(&l));
+    let cut = inset_face(&l, 0, 2.0, &[low], TOL).unwrap();
+    let want = (w - 4.0) * 6.0 + (s1 - 4.0) * 10.0 + (4.0 - PI);
+    assert!((area(&cut) - want).abs() < 1e-3, "{} vs {want}", area(&cut));
+    // The bisector leaves the corner (at angle t, z = 10) down and back round at 45 degrees:
+    // 2 along it is √2 down and √2 round, so at angle t − √2 / 10, z = 10 − √2.
+    // 1.9 along it is trimmed away, 2.1 along it kept.
+    let along = |a: f64| {
+        let h = a / 2f64.sqrt();
+        Vec3::new(10.0 * (t - h / 10.0).det_cos(), 10.0 * (t - h / 10.0).det_sin(), 10.0 - h)
+    };
+    assert!(cut.nearest_face(along(1.9)).is_some_and(|(d, _)| d > 0.05), "{:?}", cut.nearest_face(along(1.9)));
+    assert!(cut.nearest_face(along(2.1)).is_some_and(|(d, _)| d < 1e-6));
+}
+
+/// Past half the width nothing is left that far from the edges: refused, not a band kept.
+/// A point picked within the distance of an edge is refused too. So are a sheet of several
+/// faces, a distance that is not positive and no point to keep.
+#[test]
+fn an_inset_that_would_reach_the_edges_and_bad_inputs_are_refused() {
+    let body = sheet(&[(0.0, 0.0), (40.0, 0.0), (40.0, 20.0), (0.0, 20.0)], vec![]);
+    let middle = [Vec3::new(20.0, 10.0, 0.0)];
+    assert!(inset_face(&body, 0, 11.0, &middle, TOL).is_err());
+    let e = inset_face(&body, 0, 5.0, &[Vec3::new(2.0, 10.0, 0.0)], TOL).unwrap_err();
+    assert!(e.to_string().contains("reach the face's edges"), "{e}");
+    assert!(inset_face(&body, 0, 0.0, &middle, TOL).is_err());
+    assert!(inset_face(&body, 0, f64::NAN, &middle, TOL).is_err());
+    assert!(inset_face(&body, 0, 5.0, &[], TOL).is_err());
+    let walls = extrude_sheet(
+        &Plane::XY,
+        &[vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(10.0, 0.0) }, Seg2::Line { a: Vec2::new(10.0, 0.0), b: Vec2::new(10.0, 10.0) }]],
+        0.0,
+        10.0,
+    )
+    .unwrap();
+    let e = inset_face(&walls, 0, 1.0, &[Vec3::new(5.0, 0.0, 5.0)], TOL).unwrap_err();
+    assert!(e.to_string().contains("not supported yet"), "{e}");
+}

@@ -108,15 +108,45 @@ pub fn offset_on_face_to(
             out
         }
     };
-    let mut out = FaceOffset { curves: Vec::new(), deviation: 0.0, clipped: false, edge_at };
+    let mut out = offset_sources(&on, sheet.record(), sources, distance, tolerance)?;
+    out.edge_at = edge_at;
+    if out.curves.is_empty() {
+        return Err(KernelError::Invalid(format!("offset curve: at {distance} mm the offset runs off the face everywhere; use a smaller distance")));
+    }
+    Ok(out)
+}
+
+/// The offset of the edge `edge` of face `face` of `body` into the face by `distance` (mm, > 0)
+/// along it, within `tolerance`: [`offset_on_face`] from that edge, picked by its index rather
+/// than a point near it, the side the face is on voted as there. Its pieces on the face, none
+/// where the offset runs off the face everywhere. Inset Surface offsets each edge of a face so.
+pub(crate) fn offset_edge_into_face(body: &Body, face: usize, edge: usize, forward: bool, distance: f64, tolerance: f64) -> Result<FaceOffset> {
+    if !(distance.is_finite() && distance > 0.0 && tolerance.is_finite() && tolerance > 0.0) {
+        return Err(KernelError::Invalid("offset curve: the distance and the tolerance must be positive numbers".into()));
+    }
+    let trims = FaceTrims::new(body, face)?;
+    let sheet = crate::surfaces::face_sheet(body, face)?;
+    let size = body.size().max(1e-9);
+    let on = OnFace { trims: &trims, accept: size * 1e-6 + 1e-6, eps: trims.widths(size * 1e-6 + 1e-7) };
+    let e = body.record().edges.get(edge).ok_or_else(|| KernelError::Invalid(format!("offset curve: the body has no edge {edge}")))?;
+    let mut s = Source { curve: e.parameters().clone(), range: e.interval, side: if forward { OffsetSide::Left } else { OffsetSide::Right } };
+    s.side = on.edge_side(&s, sheet.record(), (size * 1e-3).min(0.5 * distance))?;
+    offset_sources(&on, sheet.record(), vec![s], distance, tolerance)
+}
+
+/// The offsets of `sources` by `distance` along the one-face `sheet`, cut to the face `on`
+/// reads: the runs whose geodesics stay on the surface where some leave it, each piece cut where
+/// it crosses the face's boundary. Empty where every piece lies off the face.
+fn offset_sources(on: &OnFace<'_>, sheet: &brep::Brep, sources: Vec<Source>, distance: f64, tolerance: f64) -> Result<FaceOffset> {
+    let mut out = FaceOffset { curves: Vec::new(), deviation: 0.0, clipped: false, edge_at: None };
     for s in sources {
-        let offset = |range: [f64; 2]| solidcore_ops::curve::offset_on_surface_over(&s.curve, range, sheet.record(), distance, s.side, tolerance);
+        let offset = |range: [f64; 2]| solidcore_ops::curve::offset_on_surface_over(&s.curve, range, sheet, distance, s.side, tolerance);
         let offsets = match offset(s.range) {
             Ok(o) => vec![o],
             // Some geodesics leave the face's surface: the runs of the source whose geodesics stay.
             Err(e) if leaves_surface(&e) => {
                 out.clipped = true;
-                staying_runs(&s, sheet.record(), distance)?.into_iter().map(|r| offset(r).map_err(refused)).collect::<Result<Vec<_>>>()?
+                staying_runs(&s, sheet, distance)?.into_iter().map(|r| offset(r).map_err(refused)).collect::<Result<Vec<_>>>()?
             }
             Err(e) => return Err(refused(e)),
         };
@@ -127,9 +157,6 @@ pub fn offset_on_face_to(
             out.clipped |= clipped;
             out.curves.extend(pieces.into_iter().map(|r| (o.curve.clone(), r)));
         }
-    }
-    if out.curves.is_empty() {
-        return Err(KernelError::Invalid(format!("offset curve: at {distance} mm the offset runs off the face everywhere; use a smaller distance")));
     }
     Ok(out)
 }
