@@ -433,6 +433,7 @@ fn case_grants(manifest: &Manifest, approval: &str, tests: &Path, work: &Path, c
     }
     let grants = Grants {
         package_hash: Some(approval.to_string()),
+        commands: None,
         command_groups: wanted.command_groups.clone(),
         folders,
         fuel: wanted.fuel,

@@ -1,0 +1,26 @@
+{
+  "en": {
+    "plugin_install.command_pattern": "{pattern} - {count} commands"
+  },
+  "ar": {
+    "plugin_install.command_pattern": "{pattern} - {count} أوامر"
+  },
+  "de": {
+    "plugin_install.command_pattern": "{pattern} - {count} Befehle"
+  },
+  "he": {
+    "plugin_install.command_pattern": "{pattern} - {count} פקודות"
+  },
+  "ja": {
+    "plugin_install.command_pattern": "{pattern} - {count} 個のコマンド"
+  },
+  "ko": {
+    "plugin_install.command_pattern": "{pattern} - 명령 {count}개"
+  },
+  "vi": {
+    "plugin_install.command_pattern": "{pattern} - {count} lệnh"
+  },
+  "zh": {
+    "plugin_install.command_pattern": "{pattern} - {count} 个命令"
+  }
+}

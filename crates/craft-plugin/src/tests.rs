@@ -2822,3 +2822,30 @@ fn panel_icons_collect_svg_paths_and_allow_up_to_package_path_limit() {
         ]
     );
 }
+
+#[test]
+fn command_namespace_patterns_validate_segments_and_count_manifest_items() {
+    let mut value = manifest();
+    value["capabilities"] = json!(["commands@0.1", "command-namespaces@0.1"]);
+    for pattern in ["drawing.*", "drawing.sheet.*", "a_b-c.2.*"] {
+        value["runtime"]["commands"] = json!([pattern]);
+        assert!(parse(&value).is_ok(), "{pattern}");
+    }
+    for pattern in ["*", ".*", "drawing*", "drawing.*.edit", "drawing.**", "drawing..*", ".drawing.*", "Drawing.*"] {
+        value["runtime"]["commands"] = json!([pattern]);
+        assert!(matches!(parse(&value), Err(HostError::InvalidManifest { field, .. }) if field == "runtime.commands"), "{pattern}");
+    }
+    value["runtime"]["commands"] = json!(vec!["drawing.*"; 128]);
+    assert!(parse(&value).is_ok());
+    value["runtime"]["commands"] = json!(vec!["drawing.*"; 129]);
+    assert!(matches!(parse(&value), Err(HostError::InvalidManifest { field, .. }) if field == "runtime.commands"));
+}
+
+#[test]
+fn command_namespace_patterns_require_the_capability() {
+    let mut value = manifest();
+    value["runtime"]["commands"] = json!(["drawing.*"]);
+    let error = parse(&value).unwrap_err().to_string();
+    assert!(error.contains("command-namespaces@0.1"), "{error}");
+    assert!(check_capabilities(&["command-namespaces@0.1".into()], "SolidCraft").is_ok());
+}
