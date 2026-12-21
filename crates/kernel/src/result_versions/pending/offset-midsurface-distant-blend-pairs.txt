@@ -1,0 +1,1 @@
+offset: Midsurface pairs a wall with a distant blend face whose exact surface cannot be read when that face's certified net box proves the ray misses it, so pairs it listed for review may now build sheets (#33954)

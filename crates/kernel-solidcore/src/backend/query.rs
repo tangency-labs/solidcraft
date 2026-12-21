@@ -113,6 +113,10 @@ impl Queries for Solidcore {
         query.ray_known(o, d, accept, reach)
     }
 
+    fn query_ray_known_in_segment(&self, query: &Query<'_>, o: Vec3, d: Vec3, accept: f64, reach: f64) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
+        query.ray_known_in_segment(o, d, accept, reach)
+    }
+
     fn query_closest_in_ball_known(&self, query: &Query<'_>, center: Vec3, radius: f64, accept: f64) -> (Option<(f64, usize, Vec3)>, Vec<usize>) {
         query.closest_in_ball_known(center, radius, accept)
     }
