@@ -68,6 +68,19 @@ fn near(a: [f64; 4], b: [f64; 4]) -> bool {
     a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-9)
 }
 
+/// The z of face `f`'s unit normal at `p` on it, in the sense of its upward use: the side the
+/// face faces in the world. Turning a face over changes it (its surface's normal and its uses
+/// both swap, so the upward use's orientation alone does not).
+fn facing_z(k: &Kernel, b: &mut Brep, f: FaceId, p: [f64; 3]) -> f64 {
+    let fu = fp2::upward_faceuse(b, f).unwrap().unwrap();
+    let at = Point3::new(p[0], p[1], p[2]);
+    crate::query::api_queries::face_normal_at_point(k, b, f, at, 1e-6, fu)
+        .unwrap()
+        .expect("the point on the face")
+        .value
+        .z
+}
+
 /// The 20 by 20 square sheet on z = 0 from the origin (#34042's sheet).
 fn square(k: &mut Kernel) -> (Brep, FaceId) {
     let b = create_plane(k, Point3::new(0.0, 0.0, 0.0), 20.0, 20.0).unwrap();
@@ -76,11 +89,12 @@ fn square(k: &mut Kernel) -> (Brep, FaceId) {
 }
 
 /// The square's edge x = 20 pulled back 5: x = 15 exactly, the sides y = 0 and y = 20 cut there,
-/// 15 by 20 = 300 (#34042). Every old edge has its new edge, none added; still a plane.
+/// 15 by 20 = 300 (#34042). Every old edge has its new edge, none added; still a plane, facing
+/// +z as the square does.
 #[test]
 fn a_square_s_side_pulled_back_5_is_15_by_20() {
     let mut k = Kernel::default();
-    let (b, f) = square(&mut k);
+    let (mut b, f) = square(&mut k);
     let e = edge_at(&k, &b, [20.0, 10.0, 0.0]);
     let mut out = shrink_trim(&mut k, &b, f, &[e], 5.0).unwrap();
     assert!(
@@ -99,13 +113,9 @@ fn a_square_s_side_pulled_back_5_is_15_by_20() {
         .map(|(_, n)| *n)
         .unwrap();
     assert_eq!(moved, edge_at(&k, &out.brep, [15.0, 10.0, 0.0]));
-    // the face faces the way it did
-    let up = |b: &Brep, f| {
-        b.faceuse(fp2::upward_faceuse(b, f).unwrap().unwrap())
-            .unwrap()
-            .orientation
-    };
-    assert_eq!(up(&b, f), up(&out.brep, out.face));
+    // the face faces the way it did: +z
+    assert_eq!(facing_z(&k, &mut b, f, [10.0, 10.0, 0.0]), 1.0);
+    assert_eq!(facing_z(&k, &mut out.brep, out.face, [7.5, 10.0, 0.0]), 1.0);
 }
 
 /// Pulled back 5 then grown 5 again by the positive extension, the square is 20 by 20 again: its
@@ -325,8 +335,16 @@ fn a_half_disc_s_arc_is_pulled_back_to_a_smaller_arc() {
         "{:?}",
         bounds(&out.brep)
     );
-    // pulled back 10 the arc closes to the centre: refused
-    assert!(shrink_trim(&mut k, &b, f, &[e], 10.0).is_err());
+    // pulled back 10 the arc's offset closes to the centre, a point: the fold reached, refused
+    // as folding, naming the longest as past it ([`an_arc_pulled_back_past_its_radius_folds`])
+    match shrink_trim(&mut k, &b, f, &[e], 10.0) {
+        Err(SolidError::ExtendRefused {
+            refusal: ExtendRefusal::Folds,
+            distance: Some(l),
+            ..
+        }) => assert!(l < 10.0 && 10.0 - l <= 1.0e-4, "{l}"),
+        other => panic!("{other:?}"),
+    }
 }
 
 /// The surface of the half cylinder of radius 10 about z, from (10, 0) over (0, 10) to (-10, 0)
@@ -525,6 +543,15 @@ fn a_disc_pulled_back_is_a_smaller_disc() {
             ..
         })
     ));
+    // pulled back 10, its radius, the circle closes to its centre: folds too
+    assert!(matches!(
+        shrink_trim(&mut k, &b, f, &[e], 10.0),
+        Err(SolidError::ExtendRefused {
+            refusal: ExtendRefusal::Folds,
+            distance: Some(l),
+            ..
+        }) if l < 10.0
+    ));
 }
 
 /// The square with its corner (20, 20) chamfered 2 (the chamfer from (20, 18) to (18, 20)), its
@@ -563,9 +590,9 @@ fn a_side_pulled_back_past_a_chamfer_cuts_the_edge_beyond() {
 }
 
 /// The square with a hole of radius 2: about (5, 10), its side x = 20 pulled back 5 keeps the
-/// hole: 300 - 4 pi. About (15, 10) (x 13 to 17), x = 15 crosses it: refused as past the far
-/// side there, naming the longest: 3 (x = 17, the hole's side), less at most
-/// [`short_of`].
+/// hole: 300 - 4 pi. About (15, 10) (x 13 to 17), x = 15 crosses it, and x = 10 passes it whole
+/// (the hole left outside the face): each refused as past the far side there, naming the
+/// longest: 3 (x = 17, the hole's side), less at most [`short_of`].
 #[test]
 fn a_hole_is_kept_and_one_crossed_is_refused() {
     let mut k = Kernel::default();
@@ -597,17 +624,50 @@ fn a_hole_is_kept_and_one_crossed_is_refused() {
     );
     let (b, f) = sheet(&mut k, 15.0);
     let e = edge_at(&k, &b, [20.0, 10.0, 0.0]);
-    match shrink_trim(&mut k, &b, f, &[e], 5.0) {
-        Err(SolidError::ExtendRefused {
-            refusal: ExtendRefusal::PastFarSide,
-            distance: Some(l),
-            ..
-        }) => assert!(
-            l < 3.0 && 3.0 - l <= short_of(b.tolerance(), 5.0),
-            "{l} (tol {})",
-            b.tolerance()
-        ),
-        other => panic!("{other:?}"),
+    for d in [5.0, 10.0] {
+        match shrink_trim(&mut k, &b, f, &[e], d) {
+            Err(SolidError::ExtendRefused {
+                refusal: ExtendRefusal::PastFarSide,
+                distance: Some(l),
+                ..
+            }) => assert!(
+                l < 3.0 && 3.0 - l <= short_of(b.tolerance(), d),
+                "{d}: {l} (tol {})",
+                b.tolerance()
+            ),
+            other => panic!("{d}: {other:?}"),
+        }
+    }
+}
+
+/// The disc of radius 10 (one closed edge) with a hole of radius 2 about (5, 0) (x 3 to 7): its
+/// circle pulled back 4 (radius 6) crosses the hole, pulled back 8 (radius 2) passes it whole.
+/// Each refused as past the far side there, naming the longest: 3 (radius 7, the hole's far
+/// side), less at most [`short_of`]. Pulled back 2 (radius 8) the hole is kept: 64 pi - 4 pi.
+#[test]
+fn a_disc_s_hole_crossed_or_passed_is_refused() {
+    let mut k = Kernel::default();
+    let circle = Curve::from(create_arc(Point3::new(0.0, 0.0, 0.0), 10.0, 0.0, 360.0).unwrap());
+    let hole = Curve::from(create_arc(Point3::new(5.0, 0.0, 0.0), 2.0, 0.0, 360.0).unwrap());
+    let b = create_planar_faces(&mut k, &[circle, hole]).unwrap();
+    let f = *b.face_list().first().unwrap();
+    let e = edge_at(&k, &b, [0.0, 10.0, 0.0]);
+    let mut out = shrink_trim(&mut k, &b, f, &[e], 2.0).unwrap();
+    let a = area(&k, &mut out.brep, out.face);
+    assert!((a - 60.0 * PI).abs() < 1e-6, "{a}");
+    for d in [4.0, 8.0] {
+        match shrink_trim(&mut k, &b, f, &[e], d) {
+            Err(SolidError::ExtendRefused {
+                refusal: ExtendRefusal::PastFarSide,
+                distance: Some(l),
+                ..
+            }) => assert!(
+                l < 3.0 && 3.0 - l <= short_of(b.tolerance(), d),
+                "{d}: {l} (tol {})",
+                b.tolerance()
+            ),
+            other => panic!("{d}: {other:?}"),
+        }
     }
 }
 
@@ -628,12 +688,11 @@ fn a_face_turned_over_is_pulled_back_the_same() {
     );
     let a = area(&k, &mut out.brep, out.face);
     assert!((a - 300.0).abs() < 1e-9, "{a}");
-    let up = |b: &Brep, f| {
-        b.faceuse(fp2::upward_faceuse(b, f).unwrap().unwrap())
-            .unwrap()
-            .orientation
-    };
-    assert_eq!(up(&b, f), up(&out.brep, out.face));
+    assert_eq!(facing_z(&k, &mut b, f, [10.0, 10.0, 0.0]), -1.0);
+    assert_eq!(
+        facing_z(&k, &mut out.brep, out.face, [7.5, 10.0, 0.0]),
+        -1.0
+    );
 }
 
 /// Half the cone of radius 10 at z = 0 narrowing to 5 at z = 10, the whole of its box (u 0 to

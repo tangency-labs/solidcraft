@@ -22,11 +22,14 @@
 //! Too far, refused by its kind with the longest distance that builds ([`shrink_trim`]): the
 //! moved edge passes a neighbour's far end (it reaches the face's far side), the neighbours meet
 //! the moved edge the wrong way round (they meet each other first: a triangle's apex), or the
-//! rebuilt face is not valid (the moved edge crosses the face's other edges or holes) are
-//! [`ExtendRefusal::PastFarSide`]; a curved edge's geodesic offset that folds over itself or
-//! leaves the surface keeps its own kind. The longest is the distance found by bisection on the
-//! same construction that builds, to the body's tolerance or to a millionth of the distance asked
-//! where that is coarser (the application names it to the micrometre).
+//! moved edge crosses the face's other edges or a hole, or passes a hole whole (the hole left
+//! outside the face) are [`ExtendRefusal::PastFarSide`]; a plane edge's offset that turns over
+//! or closes to nothing (an arc pulled back to or past its radius) is [`ExtendRefusal::Folds`];
+//! a curved edge's geodesic offset that folds over itself or leaves the surface keeps its own
+//! kind. A face rebuilt that is still not valid is not a distance too far: it is passed on. The
+//! longest is the distance found by bisection on the same construction that builds, to the
+//! body's tolerance or to a millionth of the distance asked where that is coarser (the
+//! application names it to the micrometre).
 //!
 //! Several edges of the face are pulled back one after another, in the order given, each
 //! tracked through the previous step's edge map: a later edge's neighbour may be an earlier one's
@@ -49,6 +52,7 @@ use crate::math::{Point3, Vec3};
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::primitive::api_curves::create_line_segment;
+use crate::query::face::p1::point_within_face_outline;
 use crate::surface::extend::ExtendRefusal;
 use crate::surface::surface::Surface;
 use crate::topology::brep::p3::new_brep;
@@ -106,12 +110,15 @@ fn too_far(refusal: ExtendRefusal) -> SolidError {
 ///   not on the face's outer loop;
 /// - `ExtendRefused` for a distance too far for the face, with the longest distance that builds
 ///   where one does (past the body's tolerance): [`ExtendRefusal::PastFarSide`] where a moved
-///   edge passes a neighbour's far end, the neighbours meet it the wrong way round, or the face
-///   rebuilt is not valid; [`ExtendRefusal::Folds`] or [`ExtendRefusal::LeavesSurface`] where a
-///   curved edge's geodesic offset folds over itself or leaves the surface;
+///   edge passes a neighbour's far end, the neighbours meet it the wrong way round, or it
+///   crosses the face's other edges or a hole or passes a hole whole; [`ExtendRefusal::Folds`]
+///   where a plane edge's offset turns over or closes to nothing; [`ExtendRefusal::Folds`] or
+///   [`ExtendRefusal::LeavesSurface`] where a curved edge's geodesic offset folds over itself or
+///   leaves the surface;
 /// - `Unsupported`: a vertex loop, an outer loop of two edges, an edge the outer loop runs along
 ///   twice (a seam), a face whose outer loop does not run round it counter-clockwise about its
-///   normal, an edge curve that cannot be offset, a picked edge with a corner within it;
+///   normal, an edge curve that cannot be offset, a picked edge with a corner within it, a face
+///   rebuilt that is not valid for any other reason;
 /// - `NotConverged`: an offset or a geodesic not within a tenth of the body's tolerance;
 /// - those of the curve, intersection and face constructors.
 pub fn shrink_trim(
@@ -493,6 +500,11 @@ fn once(k: &mut Kernel, b: &Brep, f: FaceId, e: EdgeId, distance: f64) -> Result
             }
             Err(e) => return Err(e),
         };
+        // pulled back to its radius (within the offset's tolerance) an arc's offset closes to
+        // its centre, a point with no tangent: the fold reached, too far as one past it
+        if c.is_degenerate(k, tol, None)? {
+            return Err(too_far(ExtendRefusal::Folds));
+        }
         // past its radius of curvature on the face's side the offset turns over without failing
         // (an arc's offset is then the arc through its centre on the other side, a full circle's
         // a smaller circle running the other way): it runs against the edge, the fold the
@@ -564,7 +576,15 @@ fn once(k: &mut Kernel, b: &Brep, f: FaceId, e: EdgeId, distance: f64) -> Result
 
     let mut curves: Vec<NewCurve> = Vec::new();
     if n == 1 {
-        // a closed edge: no neighbours, the moved edge alone
+        // a closed edge: no neighbours, the moved edge alone; where it meets a hole the pull-back
+        // reaches past the face's far side there, as below
+        for l in loops.iter().skip(1) {
+            for u in l {
+                if !meetings(k, &moved, &u.curve, tol)?.is_empty() {
+                    return Err(too_far(ExtendRefusal::PastFarSide));
+                }
+            }
+        }
         curves.push(NewCurve {
             from: Some(e),
             curve: moved,
@@ -698,6 +718,12 @@ fn once(k: &mut Kernel, b: &Brep, f: FaceId, e: EdgeId, distance: f64) -> Result
         curves.push(kept(k, &after, false, c1.point, c1.on_neighbour, tol)?);
     }
     let mut counts = vec![curves.len()];
+    // a point of each hole: one the new curves pass whole lies outside the face's new outer loop
+    let holes = loops
+        .iter()
+        .skip(1)
+        .filter_map(|l| l.first().map(|u| u.start(k)))
+        .collect::<Result<Vec<Point3>>>()?;
     for l in loops.into_iter().skip(1) {
         counts.push(l.len());
         for u in l {
@@ -718,6 +744,14 @@ fn once(k: &mut Kernel, b: &Brep, f: FaceId, e: EdgeId, distance: f64) -> Result
     let mut nb = new_brep(k, USE_DEFAULT, USE_DEFAULT)?;
     nb.set_tolerance(tol);
     let Built { face, edges, added } = build_into(k, &mut nb, g)?;
+    // the new curves cross no hole (refused above), so a hole lies wholly inside the face's new
+    // outer loop or wholly in the part pulled back past: there the pull-back reaches past the
+    // face's far side, as where it crosses one
+    for p in holes {
+        if point_within_face_outline(k, &mut nb, face, p, tol)?.is_none() {
+            return Err(too_far(ExtendRefusal::PastFarSide));
+        }
+    }
     // built facing the surface's normal (`build_into`): turned over where the old face did not
     if !old_same {
         face_p1::turn_over(k, &mut nb, face)?;
