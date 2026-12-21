@@ -234,6 +234,11 @@ const RADIUS_GRID: usize = 32;
 const RADIUS_STEPS: usize = 400;
 /// Curvatures this small (1/mm) are a face with no bend: no radius.
 const FLAT: f64 = 1e-6;
+/// How near (mm) a pole of the surface's parameters a point may be and still be read. A sphere's
+/// partials shrink to nothing at its pole, and the curvature worked out from them there is
+/// rounding noise that can read many times too sharp: a sphere of radius 10 away from the origin
+/// read 0.85. A point this near a pole is skipped, not read.
+const POLE_REACH: f64 = 1e-3;
 
 /// The smallest radius of curvature the search finds on face `face` of `body`, and where: the
 /// largest principal curvature (either sign) it meets on the face's exact surface, from the
@@ -283,6 +288,10 @@ pub fn face_min_radius(body: &Body, face: usize) -> Result<Option<(f64, Vec3)>> 
             let k = k1.abs().max(k2.abs());
             (k.is_finite() && at.is_finite()).then_some((k, at))
         };
+        // A point at a pole of the parameters, which `sharpness` cannot be trusted at. Asked only of
+        // a point that would become the sharpest so far, as the trims are. A blend is read on its
+        // definition, which has no such poles.
+        let at_pole = |u: f64, v: f64| definition.is_none() && surface.pole_within([u, v], POLE_REACH).is_ok_and(|[a, b]| a || b);
         let trims = crate::iso::FaceTrims::new(body, face)?;
         let [[u0, u1], [v0, v1]] = trims.extent();
         if !(u1 > u0 && v1 > v0 && (u1 - u0).is_finite() && (v1 - v0).is_finite()) {
@@ -302,7 +311,10 @@ pub fn face_min_radius(body: &Body, face: usize) -> Result<Option<(f64, Vec3)>> 
                 let steps = (((b - a) / du).ceil() as usize).clamp(1, RADIUS_GRID);
                 for k in 0..=steps {
                     let u = a + (b - a) * k as f64 / steps as f64;
-                    if let Some((c, at)) = sharpness(u, v) {
+                    if let Some((c, at)) = sharpness(u, v)
+                        && best.is_none_or(|b| c > b.0)
+                        && !at_pole(u, v)
+                    {
                         keep(c, [u, v], at, &mut best);
                     }
                 }
@@ -325,6 +337,7 @@ pub fn face_min_radius(body: &Body, face: usize) -> Result<Option<(f64, Vec3)>> 
                 if let Some((c, p)) = sharpness(q[0], q[1])
                     && c > k
                     && trims.contains(q, [0.0, 0.0])
+                    && !at_pole(q[0], q[1])
                 {
                     (k, uv, at) = (c, q, p);
                     moved = true;
