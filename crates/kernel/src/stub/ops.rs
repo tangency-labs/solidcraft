@@ -4,6 +4,7 @@
 //! builds. An operation refuses with the words "this build has no geometry kernel"; a read that
 //! cannot refuse answers a value no caller takes for an answer ([`super::unanswered`]).
 
+use solidcraft_kernel_api::body_values::Penetration;
 use solidcraft_kernel_api::history::History;
 use solidcraft_kernel_api::op_values::{Boundary, Frame, LoftEndFrame, LoftPoint, LoftShape, LoftShown, RadiusSpline, SpaceLoftSection, Taper};
 use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
@@ -98,6 +99,15 @@ pub fn chamfer_sides_carrying_face(_body: &Body, _edges: &[Vec3], _d1: f64, _sid
 /// Always, in the stub build.
 pub fn draft(_b: &Body, _faces: &[Vec3], _neutral: &Plane, _pull: Vec3, _angle: f64) -> Result<Body> {
     refused("draft")
+}
+
+/// Tilt the faces of `b` at indices `faces` by `angle` about their line on the neutral plane, as
+/// [`draft`] tilts the faces near points.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn draft_faces(_b: &Body, _faces: &[usize], _neutral: &Plane, _pull: Vec3, _angle: f64) -> Result<Body> {
+    refused("draft faces")
 }
 
 /// `region` extruded `length` along `dir_sign` × the plane's normal with its sides sloping by
@@ -368,6 +378,17 @@ pub fn sweep(_plane: &Plane, _region: &Region2, _path: &[PathSeg]) -> Result<Bod
     refused("sweep")
 }
 
+/// How a smooth sweep's ends finish, cad-geom's, as the solidcore build names it.
+pub use cad_geom::carried::PathEnd;
+
+/// Sweep a planar region along a smooth path as one solid of few faces, as the solidcore build's.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn sweep_smooth(_plane: &Plane, _region: &Region2, _path: &[PathSeg], _tolerance: f64, _ends: [PathEnd; 2]) -> Result<Option<Body>> {
+    refused("smooth sweep")
+}
+
 /// Sweep a planar region's outer loop along a helix about `axis` through `axis_origin`: `turns`
 /// revolutions (right-handed about `axis`), rising `pitch` per turn, the profile keeping its
 /// attitude to the axis as a screw motion does.
@@ -529,6 +550,14 @@ pub fn blend_between(
     refused("blend between")
 }
 
+/// A body's faces as a surface body.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn as_surface(_body: &Body) -> Result<Body> {
+    refused("as surface")
+}
+
 /// Faces of a body, picked by points on them, copied out as a surface body.
 ///
 /// # Errors
@@ -568,6 +597,14 @@ pub fn reverse_faces(_body: &Body, _at: &[Vec3]) -> Result<Body> {
 /// # Errors
 /// Always, in the stub build.
 pub fn stitch(_bodies: &[&Body], _tol: f64) -> Result<Body> {
+    refused("stitch")
+}
+
+/// Sew for the explicit Sew command.
+///
+/// # Errors
+/// This kernel cannot sew bodies.
+pub fn stitch_at_requested_tolerance(_bodies: &[&Body], _tol: f64) -> Result<Body> {
     refused("stitch")
 }
 
@@ -787,6 +824,17 @@ pub fn iso_curves(_body: &Body, _face: usize, _at: Vec3, _along_u: bool) -> Resu
     refused("iso curves")
 }
 
+/// The most turns [`helix_curve`] makes, as in the solidcore build.
+pub const HELIX_CURVE_MAX_TURNS: f64 = 124.0;
+
+/// The helix `placement` describes, as its exact record curve on its knot interval.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn helix_curve(_placement: &cad_geom::helix::HelixPlacement) -> Result<(solidcraft_kernel_api::record::brep::Curve, [f64; 2])> {
+    refused("helix curve")
+}
+
 /// A loft through `sections` (2…50 closed loops, in order) that follows `centerline`, a chain
 /// of lines and arcs meeting tangent that crosses the plane of every section once, in the
 /// sections' order.
@@ -887,6 +935,18 @@ pub fn reduce_mesh_with_cleanup(_body: &Body, _target: usize) -> Result<(Body, u
 /// Always, in the stub build.
 pub fn apart(_a: &Body, _b: &Body) -> Result<bool> {
     refused("apart")
+}
+
+/// Depth of overlap of two placed B-reps. The stub kernel refuses the measurement.
+pub fn penetration_at(
+    _a: &Body,
+    _a_frame: &[[f64; 4]; 4],
+    _b: &Body,
+    _b_frame: &[[f64; 4]; 4],
+    _tol: f64,
+    _remaining: &mut usize,
+) -> Result<Penetration> {
+    refused("penetration")
 }
 
 /// `body` cut by every one of `planes` at once, keeping what lies on the side each normal points away from (the
@@ -1133,8 +1193,24 @@ pub fn has_sweep_end_cap_at(_body: &Body, _plane: &Plane, _positive: bool) -> bo
     unanswered("has_sweep_end_cap_at", false)
 }
 
-/// The largest length or distance a build takes, kernel-api's in every build.
-pub use solidcraft_kernel_api::op_values::BUILD_PARAMETER_LIMIT;
+/// The largest length or distance a build takes, and where a primitive starts its circles:
+/// kernel-api's in every build.
+pub use solidcraft_kernel_api::op_values::{BUILD_PARAMETER_LIMIT, SEAM_ANGLE};
+
+/// Where a thread on `cyl`, the cylinder `b` has at `p`, starts on the frame it was built on.
+///
+/// Unanswered in the stub build (`super::unanswered`), so the thread keeps the world's start.
+#[must_use]
+pub fn cylinder_start_at(_b: &Body, _p: Vec3, _cyl: &crate::CylinderFace, _seam: impl Fn(usize) -> Option<f64>) -> Option<crate::CylinderStart> {
+    unanswered("cylinder_start_at", None)
+}
+
+/// How many faces of `b` its record holds by their definition as a sweep: none, as the solidcore
+/// build answers for every body another kernel holds.
+#[must_use]
+pub fn sweep_face_count(_b: &Body) -> usize {
+    0
+}
 
 /// Revolve to a plane: how far a profile revolves before the plane stops it, under the solidcore
 /// build's names.
@@ -1297,6 +1373,15 @@ pub fn loft_section_closed(_chain: &[Seg2]) -> bool {
     unanswered("loft_section_closed", false)
 }
 
+/// Whether a section of a loft through 3D sketch curves is closed: a planar one whose ends
+/// meet at the sketch chain's join tolerance, a 3D one whose path ends where it starts.
+///
+/// Unanswered in the stub build (`super::unanswered`).
+#[must_use]
+pub fn space_loft_section_closed(_section: &SpaceLoftSection) -> bool {
+    unanswered("space_loft_section_closed", false)
+}
+
 /// Whether a planar sketch chain spans a plane of its own (solidcore's
 /// `loft_section_spans_plane`): a section `loft_sheet_square_ends` can be square to.
 ///
@@ -1454,6 +1539,14 @@ pub type ExtendOptions<'a> = solidcraft_kernel_api::op_values::ExtendOptions<'a,
 /// # Errors
 /// Always, in the stub build.
 pub fn extend_surface(_body: &Body, _at: &[Vec3], _opts: &ExtendOptions) -> Result<Body> {
+    refused("extend surface")
+}
+
+/// [`extend_surface`], with what the caller may want to say about the extension.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn extend_surface_noted(_body: &Body, _at: &[Vec3], _opts: &ExtendOptions) -> Result<(Body, Vec<crate::ExtendNote>)> {
     refused("extend surface")
 }
 
@@ -1778,6 +1871,14 @@ pub fn piece_spans(_piece: &PointPiece) -> Result<Option<Vec<PathSeg>>> {
 #[must_use]
 pub fn point_path_points(_path: &PointPath) -> Vec<Vec3> {
     unanswered("point_path_points", Vec::new())
+}
+
+/// The path as segments, each spline span exactly.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn path_segs(_path: &PointPath) -> Result<Vec<PathSeg>> {
+    refused("the segments of a path")
 }
 
 /// `loft_sheet_space_with_rails` where the pieces of one drawn curve are one curve for the loft:
