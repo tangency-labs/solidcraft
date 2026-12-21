@@ -11,6 +11,7 @@ use super::drawing_view::ViewIdParam;
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct FromModelParams {
+    /// An existing view id or an unambiguous label in the open drawing; ids take priority.
     pub view: ViewIdParam,
     /// Only this sketch's dimensions, by id or name.
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]

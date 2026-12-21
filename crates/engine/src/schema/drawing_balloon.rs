@@ -53,6 +53,7 @@ pub enum AtEdge {
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct AddParams {
+    /// An existing view id or an unambiguous label in the open drawing; ids take priority.
     pub view: ViewIdParam,
     /// The edge its arrow points at. `path` is a field of this object, not of the call: the ids of
     /// the occurrences its body is placed through, from the top (at least one), which is the part

@@ -14,6 +14,7 @@ pub struct BreakBand {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ViewBreakParams {
+    /// An existing view id or an unambiguous label in the open drawing; ids take priority.
     pub view: super::drawing_view::ViewIdParam,
     /// Direction of the cut lines, counterclockwise in the original view plane.
     pub angle_rad: f64,

@@ -158,6 +158,7 @@ pub struct DatumRefParam {
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct FrameAddParams {
+    /// An existing view id or an unambiguous label in the open drawing; ids take priority.
     pub view: ViewIdParam,
     pub controls: ControlsParam,
     /// The frame's lower-left corner, in millimetres of paper from the view's centre.
@@ -217,6 +218,7 @@ pub struct FrameParams {
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct DatumAddParams {
+    /// An existing view id or an unambiguous label in the open drawing; ids take priority.
     pub view: ViewIdParam,
     pub controls: ControlsParam,
     /// The middle of the box's lower side, in millimetres of paper from the view's centre.

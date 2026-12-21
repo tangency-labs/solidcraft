@@ -34,6 +34,7 @@ impl JsonSchema for MarkId {
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct AddParams {
+    /// An existing view id or an unambiguous label in the open drawing; ids take priority.
     pub view: ViewIdParam,
     pub edge: EdgeParam,
     pub overshoot_mm: f64,

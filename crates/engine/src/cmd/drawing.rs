@@ -451,6 +451,22 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"deleted": ids::encode(id)}))
 }
 
+/// Resolve a view reference once, with ids taking priority over display labels.
+pub(crate) fn resolve_view_label(s: &Session, cmd: &str, given: &str) -> Result<u64> {
+    let d = s.drawing(cmd)?;
+    if let Some(view) = ids::decode(given).and_then(|id| d.view(id)) {
+        return Ok(view.id);
+    }
+    let matches: Vec<_> = d.views.iter().filter(|view| view_label(d, view) == given).collect();
+    if let [view] = matches.as_slice() {
+        return Ok(view.id);
+    }
+    let candidates: Vec<_> = if matches.is_empty() { d.views.iter().collect() } else { matches };
+    let labels: Vec<_> = candidates.iter().take(8).map(|view| format!("{} ({})", view_label(d, view), ids::encode(view.id))).collect();
+    let reason = if candidates.iter().any(|view| view_label(d, view) == given) { "ambiguous view label" } else { "unknown view id or label" };
+    Err(bad(cmd, format!("{reason} `{given}`; candidate labels (up to 8): {}", labels.join(", "))))
+}
+
 /// What view `view` is called until views have saved names: which way it looks, where it sits of
 /// the view it is made from, or what it is a section of (`Front`, `Right of Front`, `Section of
 /// Front`, `Pictorial above right of Front`, `Auxiliary of Right of Front`).

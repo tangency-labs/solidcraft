@@ -87,6 +87,7 @@ pub(crate) mod diagnostics;
 mod dogbone;
 mod drag_scope;
 mod drawing;
+pub(crate) use drawing::resolve_view_label;
 mod drawing_auto_mark;
 mod drawing_balloon;
 mod drawing_break;
