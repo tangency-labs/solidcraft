@@ -2644,7 +2644,32 @@ mod tests {
         check(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()));
     }
 
-    /// The seam of the test above from a sheet that stops 3 above the split top (z 3..10), with
+    /// `surface-fillet-across-a-split-top-0.69.0.sc`: the design of
+    /// `surface_fillet_to_a_solid_rounds_a_seam_across_two_faces`, its sheet's start along y set by
+    /// the parameter `s0`: made on one half of the top (s0 = 5), then run across both (s0 = 0) and
+    /// saved by SolidCraft 0.69.0, whose Surface Fillet failed there (the sheet y 0..10, z -5..10:
+    /// 150). It opens showing what it saved, and the rebuild beside the
+    /// window, where the fillet builds, says that the sheet came out differently; Undo shows it
+    /// rebuilt, the sheet and one round.
+    #[test]
+    fn a_surface_fillet_saved_failing_by_0_69_across_a_split_top_builds_when_opened() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/surface-fillet-across-a-split-top-0.69.0.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        let sheet = |s: &Session| (s.world_state().unwrap().body("S").unwrap().body.face_count(), area(s, "S"));
+        let (faces, shown) = sheet(&s);
+        assert!(faces == 1 && (shown - 150.0).abs() < 1e-6, "shown as saved: {faces} faces, {shown}");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("S came out differently") && said.contains("1 faces saved, 2 rebuilt"), "{said}");
+        run(&mut s, "edit.undo", json!({}));
+        let (faces, rebuilt) = sheet(&s);
+        let want = 80.0 + 10.0 * std::f64::consts::PI;
+        assert!(faces == 2 && (rebuilt - want).abs() < 1e-3, "rebuilt: {faces} faces, {rebuilt} vs {want}");
+        assert!((volume(&s, "Box") - 2000.0).abs() < 1e-9, "the box is not changed");
+    }
+
+    /// The seam of `surface_fillet_to_a_solid_rounds_a_seam_across_two_faces` from a sheet that
+    /// stops 3 above the split top (z 3..10), with
     /// `extend`: extended down to both halves, it gives the same 80 + 10 pi. Without `extend` it
     /// is refused as short of the top. A radius that fits neither half (30, on a box 10 either
     /// side of the sheet) is refused for the round, not as a seam that leaves the picked half.
