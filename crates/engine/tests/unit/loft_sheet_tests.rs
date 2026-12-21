@@ -149,3 +149,26 @@ fn a_surface_loft_kept_between_two_sections_is_the_whole_lofts_part_between_them
         assert!(err.is_err(), "keep_between {bad} is refused");
     }
 }
+
+/// A section drawn as one line beside one drawn as 16: the loft halves the one line into 16
+/// walls, each narrower than an eighth of the line, and keeping it between those two sections
+/// still finds each wall's part. Lines 16 long as in the test above, so the part kept is
+/// 16/20 of that area, 80 (√2 + asinh 1), in 16 walls.
+#[test]
+fn a_surface_loft_kept_between_a_whole_line_and_one_drawn_in_pieces_builds() {
+    let mut s = crate::session();
+    let pieces: Vec<String> = (0..16).map(|k| format!("p{k}")).collect();
+    let points: Vec<[i32; 2]> = (0..=16).map(|x| [x, 0]).collect();
+    for (name, y, z) in [("A", 0, 0), ("B", 5, 10), ("C", 0, 20)] {
+        run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0, y, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        let line = if name == "B" { json!({"points": points, "ids": pieces}) } else { json!({"points": [[0, 0], [16, 0]], "ids": ["l"]}) };
+        run(&mut s, "sketch.line", line);
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let sections = json!([{"sketch": "A", "curves": ["l"]}, {"sketch": "B", "curves": pieces}, {"sketch": "C", "curves": ["l"]}]);
+    run(&mut s, "surface.loft", json!({"sections": sections, "keep_between": [0, 1], "body_name": "Kept"}));
+    let kept = measure(&s, "Kept");
+    let exact = 80.0 * (2f64.sqrt() + 1f64.det_asinh());
+    assert!((kept.area - exact).abs() < 1e-6 * exact, "kept area {} vs {exact}", kept.area);
+    assert_eq!(s.world_state().unwrap().body("Kept").unwrap().body.face_count(), 16);
+}

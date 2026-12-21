@@ -1239,8 +1239,10 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 };
                 let body = match keep_between {
                     Some([a, b]) => {
-                        let points = |i: usize| secs.get(i).map(space_section_points).unwrap_or_default();
-                        kernel::loft_sheet_relimited(&body, &points(a), &points(b))?
+                        let (Some(from), Some(to)) = (secs.get(a), secs.get(b)) else {
+                            return Err(DocError::Invalid("a surface loft kept between sections it does not have".into()));
+                        };
+                        kernel::loft_sheet_relimited(&body, from, to)?
                     }
                     None => body,
                 };
@@ -1515,39 +1517,14 @@ fn loft_keep_between(keep: Option<[usize; 2]>, count: usize) -> Result<Option<[u
     }
 }
 
-/// How many points along each piece of a section [`planar_loft_kept_between`] reads it by.
-const KEEP_BETWEEN_POINTS: usize = 8;
-
 /// `body`, a loft through the planar sections `secs`, kept between the two `keep` names.
 fn planar_loft_kept_between(body: kernel::Body, keep: Option<[usize; 2]>, secs: &[(Plane, Vec<Seg2>)]) -> Result<kernel::Body> {
     let Some([a, b]) = keep else { return Ok(body) };
-    let points = |i: usize| -> Vec<Vec3> {
-        secs.get(i)
-            .map(|(plane, chain)| {
-                chain
-                    .iter()
-                    .flat_map(|seg| {
-                        (0..=KEEP_BETWEEN_POINTS)
-                            .map(move |k| plane.to_world(kernel::affine::segment_point(seg, k as f64 / KEEP_BETWEEN_POINTS as f64)))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+    let section = |i: usize| secs.get(i).map(|(plane, segs)| kernel::SpaceLoftSection::Planar { plane: *plane, segs: segs.clone() });
+    let (Some(from), Some(to)) = (section(a), section(b)) else {
+        return Err(DocError::Invalid("a surface loft kept between sections it does not have".into()));
     };
-    Ok(kernel::loft_sheet_relimited(&body, &points(a), &points(b))?)
-}
-
-/// Points along a section of a loft through 3D sketch curves, for [`kernel::loft_sheet_relimited`].
-fn space_section_points(sec: &kernel::SpaceLoftSection) -> Vec<Vec3> {
-    match sec {
-        kernel::SpaceLoftSection::Planar { plane, segs } => segs
-            .iter()
-            .flat_map(|seg| {
-                (0..=KEEP_BETWEEN_POINTS).map(move |k| plane.to_world(kernel::affine::segment_point(seg, k as f64 / KEEP_BETWEEN_POINTS as f64)))
-            })
-            .collect(),
-        kernel::SpaceLoftSection::Space(path) => kernel::point_path_points(path),
-    }
+    Ok(kernel::loft_sheet_relimited(&body, &from, &to)?)
 }
 
 /// A surface extrude to a curved or slanted face runs its walls out further, each time

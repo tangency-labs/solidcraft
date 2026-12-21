@@ -88,7 +88,7 @@ pub fn loft_sheet_space_with_rails_legacy_sides(
 }
 
 /// [`solidcraft_kernel_solidcore::loft_sheet_relimited`], marking the Loft operation's family used.
-pub fn loft_sheet_relimited(body: &Body, from: &[Vec3], to: &[Vec3]) -> Result<Body> {
+pub fn loft_sheet_relimited(body: &Body, from: &SpaceLoftSection, to: &SpaceLoftSection) -> Result<Body> {
     let _ = which(OpKind::Loft);
     solidcraft_kernel_solidcore::loft_sheet_relimited(body, from, to)
 }

@@ -2003,6 +2003,33 @@ impl RecordNet<'_> {
     fn is_rational(self) -> bool {
         matches!(self, Self::Rational(_))
     }
+
+    /// The box (least and greatest corner) of the net's points, which holds the surface; `None`
+    /// for a net with a weight that is not positive, whose surface can leave it.
+    // A homogeneous point read as the point it is.
+    #[allow(clippy::float_arithmetic)]
+    pub(crate) fn hull_box(self) -> Option<[[f64; 3]; 2]> {
+        let mut out = [[f64::INFINITY; 3], [f64::NEG_INFINITY; 3]];
+        let mut add = |p: [f64; 3]| {
+            let [min, max] = &mut out;
+            for ((lo, hi), x) in min.iter_mut().zip(max).zip(p) {
+                *lo = lo.min(x);
+                *hi = hi.max(x);
+            }
+        };
+        match self {
+            Self::Plain(n) => n.iter().flatten().for_each(|p| add(*p)),
+            Self::Rational(n) => {
+                for &[x, y, z, w] in n.iter().flatten() {
+                    if !(w > 0.0) {
+                        return None;
+                    }
+                    add([x / w, y / w, z / w]);
+                }
+            }
+        }
+        Some(out)
+    }
 }
 
 /// The kernel's surface of a record net and its knots (degrees from the knot counts).

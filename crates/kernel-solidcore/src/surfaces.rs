@@ -2403,7 +2403,7 @@ pub fn loft_sheet_square_ends(
 }
 
 /// The lofted sheet `body` kept between two of the sections it runs through: `from` and `to`
-/// are points along each of the two sections (in the sheet's space), and each wall's surface is
+/// are the two sections as the loft was given them, and each wall's surface is
 /// cut back, exactly, to the lines of it those sections lie along (solidcore's
 /// `loft_relimit::relimit_between_sections`). Each wall stays the face it was (its history over
 /// `[body]` modified, carried back to what `body` was made from), so it keeps its name; the
@@ -2412,20 +2412,47 @@ pub fn loft_sheet_square_ends(
 /// # Errors
 /// A wall that is not one untrimmed spline face (a blended or a trimmed loft), a section that
 /// does not run across a wall along one line of its surface, or both on one line: all refused
-/// as invalid input, naming the reason.
-pub fn loft_sheet_relimited(body: &Body, from: &[Vec3], to: &[Vec3]) -> Result<Body> {
-    let pts = |s: &[Vec3]| -> Vec<[f64; 3]> { s.iter().map(|p| [p.x, p.y, p.z]).collect() };
-    let (a, b) = (pts(from), pts(to));
-    let walls = solidcore_ops::loft_relimit::relimit_between_sections(body.record(), [&a, &b]).map_err(|e| match e {
-        solidcore_ops::Error::Unsupported(why) => KernelError::Invalid(format!("the loft cannot stop at those sections: {why}")),
-        e @ solidcore_ops::Error::Argument => KernelError::Invalid(format!("the loft cannot stop at those sections: {e}")),
-        e => KernelError::Failed(format!("stopping the loft at its sections: {e}")),
-    })?;
+/// as invalid input, naming the reason. Stopped work is [`KernelError::Stopped`].
+pub fn loft_sheet_relimited(body: &Body, from: &SpaceLoftSection, to: &SpaceLoftSection) -> Result<Body> {
+    let ends = [section_curves(from)?, section_curves(to)?];
+    // Each section's curves by `steps` steps along each.
+    let sample = |steps: usize| {
+        ends.each_ref().map(|curves| {
+            curves
+                .iter()
+                .flat_map(|c| (0..=steps).filter_map(move |k| crate::loft_rails::point_at(c, k as f64 / steps.max(1) as f64)))
+                .map(|p| [p.x, p.y, p.z])
+                .collect()
+        })
+    };
+    let walls = solidcore_ops::loft_relimit::relimit_between_sections(body.record(), &sample).map_err(relimit_failure)?;
     let pieces = walls.into_iter().enumerate().map(|(i, wall)| (wall, vec![record::from_face(0, i, Change::Modified)])).collect();
     let step = sheet_of(pieces, true, &[body])?;
     // A loft through sketch sections is made from no operand bodies: its history names profile
     // segments, which the composed history keeps.
     Ok(record::after(step, body, &[]))
+}
+
+/// solidcore's error at [`loft_sheet_relimited`]: a loft that cannot stop at the sections is
+/// invalid input, in solidcore's words; the rest as [`crate::body::ops_failure`], so stopped work
+/// stays a stop.
+fn relimit_failure(e: solidcore_ops::Error) -> KernelError {
+    match e {
+        solidcore_ops::Error::Unsupported(why) => KernelError::Invalid(format!("the loft cannot stop at those sections: {why}")),
+        solidcore_ops::Error::Argument => KernelError::Invalid(format!("the loft cannot stop at those sections: {e}")),
+        e => crate::body::ops_failure("stopping the loft at its sections", e),
+    }
+}
+
+/// A loft section's pieces as exact curves.
+fn section_curves(sec: &SpaceLoftSection) -> Result<Vec<solidcraft_geom::bspline::CurveN<4>>> {
+    match sec {
+        SpaceLoftSection::Planar { plane, segs } => {
+            checked_planar_space_section(plane, segs)?;
+            segs.iter().map(|s| crate::loft_rails::nurbs(&crate::freeform::segment(plane, s)?.0)).collect()
+        }
+        SpaceLoftSection::Space(path) => crate::point_path::path_segs(path)?.iter().map(crate::loft_rails::path_seg_nurbs).collect(),
+    }
 }
 
 pub use solidcraft_kernel_api::op_values::SpaceLoftSection;
@@ -4250,6 +4277,15 @@ mod tests {
     use cad_geom::det::DetMath;
     use solidcore_ops::eval_surface::ExactSurface;
     use solidcore_record::Loop2;
+
+    /// A cancel, or work that ran out of its allowance, while a loft is cut at its sections is a
+    /// stop, passed on by the caller, not a refusal of the loft; what the cut refuses is invalid.
+    #[test]
+    fn a_cancelled_cut_at_a_lofts_sections_is_a_stop() {
+        assert!(matches!(relimit_failure(solidcore_ops::Error::Cancelled), KernelError::Stopped(_)));
+        assert!(matches!(relimit_failure(solidcore_ops::Error::Unsupported("why")), KernelError::Invalid(_)));
+        assert!(matches!(relimit_failure(solidcore_ops::Error::Argument), KernelError::Invalid(_)));
+    }
 
     /// The nearest parameter is the same, bit for bit, as the search that measured each sample
     /// again at every comparison gave, which measured twice the curve points (T-7072): a spline of

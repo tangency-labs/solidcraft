@@ -1431,7 +1431,7 @@ pub fn loft_sheet_planar_g1(_sections: &[(Plane, Vec<Seg2>); 2], _tangent_at: us
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn loft_sheet_relimited(_body: &Body, _from: &[Vec3], _to: &[Vec3]) -> Result<Body> {
+pub fn loft_sheet_relimited(_body: &Body, _from: &SpaceLoftSection, _to: &SpaceLoftSection) -> Result<Body> {
     refused("loft sheet relimited")
 }
 
