@@ -76,6 +76,12 @@ pub fn parse(path: &str) -> Option<(&str, &str)> {
     (!id.is_empty() && !name.is_empty() && !name.contains('/')).then_some((id, name))
 }
 
+/// A browser handle grants access to one file. A companion path can have
+/// the same id but must never write through the design's handle.
+fn check_write_name(requested: &str, actual: &str) -> Result<(), &'static str> {
+    if requested == actual { Ok(()) } else { Err("the selected file has a different name. Use Save As to choose the file again") }
+}
+
 /// The pairs of recent designs on the computer that may be one file: the browser hands out a new
 /// handle (and so a new id) each time a file is picked, so only the handles can tell. Two
 /// entries can only be one file when they have the same name; the earlier entry comes first.
@@ -602,6 +608,7 @@ mod web {
     pub async fn write(path: &str, bytes: &[u8]) -> Result<(), String> {
         let (id, name) = parse(path).ok_or("not a file on the computer")?;
         let handle = handle_for(id).await.map_err(|e| format!("{name}: {e}"))?;
+        super::check_write_name(name, &handle.name()).map_err(|e| format!("{name}: {e}"))?;
         write_handle(&handle, bytes).await.map_err(|e| format!("{name}: {e}"))
     }
 
@@ -986,6 +993,15 @@ mod tests {
         let p = path("18f-2a", "Bracket v2.solidcraft");
         assert_eq!(p, "/disk/18f-2a/Bracket v2.solidcraft");
         assert_eq!(parse(&p), Some(("18f-2a", "Bracket v2.solidcraft")));
+    }
+
+    #[test]
+    fn a_review_file_cannot_overwrite_the_design_through_its_disk_handle() {
+        let design = "Plate.sc";
+        let p = path("18f-2a", design);
+        let side = format!("{p}.markups.json");
+        assert!(check_write_name(parse(&p).unwrap().1, design).is_ok());
+        assert!(check_write_name(parse(&side).unwrap().1, design).is_err());
     }
 
     #[test]

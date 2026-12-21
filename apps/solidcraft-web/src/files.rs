@@ -426,7 +426,7 @@ pub fn start(files: &Rc<Files>, suppress_recovery_after_leave: bool) {
                         *files.recovery.borrow_mut() = Some((n, meta["path"].as_str().map(str::to_string)));
                         continue;
                     }
-                    if name != RECOVERY && keep::parse_name(&name).is_none() {
+                    if name != RECOVERY && keep::parse_name(&name).is_none() && !name.ends_with(solidcraft_engine::io::markups::SUFFIX) {
                         entries.push(Entry { name: name.clone(), size: bytes.len() as u64, modified });
                     }
                     vfs::insert(&format!("{OPFS}{name}"), bytes);
@@ -633,7 +633,7 @@ fn format_write_error(shown: &str, error: &str) -> String {
 
 async fn store_opfs(files: &Files, name: &str, bytes: &[u8]) -> SaveOutcome {
     write_file(name, bytes).await?;
-    if name != RECOVERY && name != RECOVERY_META && keep::parse_name(name).is_none() {
+    if name != RECOVERY && name != RECOVERY_META && keep::parse_name(name).is_none() && !name.ends_with(solidcraft_engine::io::markups::SUFFIX) {
         let mut entries = files.entries.borrow_mut();
         entries.retain(|entry| entry.name != name);
         entries.push(Entry { name: name.to_string(), size: bytes.len() as u64, modified: js_sys::Date::now() });

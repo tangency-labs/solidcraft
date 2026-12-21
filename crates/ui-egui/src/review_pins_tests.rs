@@ -360,3 +360,83 @@ fn the_list_is_not_asked_again_while_nothing_changed() {
     h.frames(20);
     assert_eq!(h.app.review.listed_at, listed_at, "the set and the model did not change");
 }
+
+#[test]
+fn right_click_keeps_the_picks_while_composing_and_replays_them_together() {
+    let mut h = reviewed_box();
+    h.app.run("view.review", json!({"visible":false})).unwrap();
+    let st = h.app.session.world_state().unwrap();
+    let body = st.bodies.first().unwrap();
+    let bounds = body.body.exact_bounds().unwrap();
+    let c = bounds.center();
+    let picks = json!([
+        {"type":"face","body":body.name,"point":[c.x,c.y,bounds.max.z]},
+        {"type":"edge","body":body.name,"point":[c.x,bounds.min.y,bounds.max.z]},
+        {"type":"vertex","body":body.name,"point":[bounds.min.x,bounds.min.y,bounds.max.z]}
+    ]);
+    h.app.run("select.set", json!({"items":picks})).unwrap();
+    let initial = h.app.session.selection.clone();
+    let menu = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
+    let item = menu.iter().find(|m| m.id == "ui.reviewSelection").unwrap();
+    assert!(crate::context_menu_selection::run(&mut h.app, item, &json!({"primary":initial[1]}), &[], Pos2::ZERO));
+    h.frames(3);
+    assert!(h.app.review.open);
+    let frozen = h.app.review.draft.as_ref().unwrap().picks.clone();
+    assert_eq!(frozen, vec![initial[1].clone(), initial[0].clone(), initial[2].clone()]);
+    h.app.review.draft.as_mut().unwrap().text = "Check these".into();
+    h.app.run("select.clear", json!({})).unwrap();
+    h.frames(2);
+    assert_eq!(highlights(&h.app).len(), 3);
+    crate::test_support::click(&mut h, "review:add");
+    h.frames(4);
+    assert_eq!(listed(&h).len(), 1);
+    assert_eq!(listed(&h)[0].targets.len(), 3);
+    assert!(h.app.session.selection.is_empty());
+    crate::test_support::click(&mut h, "review:select");
+    h.frames(3);
+    assert_eq!(h.app.session.selection, frozen);
+    mark_selection(&mut h.app, None);
+    h.app.review.draft.as_mut().unwrap().text = "Keep the draft".into();
+    h.app.run("select.set", json!({"items":[initial[0]]})).unwrap();
+    h.frames(3);
+    crate::test_support::click(&mut h, "review:use_selection");
+    h.frames(2);
+    let draft = h.app.review.draft.as_ref().unwrap();
+    assert_eq!(draft.text, "Keep the draft");
+    assert_eq!(draft.picks, h.app.session.selection);
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.frames(3);
+    assert!(h.app.review.draft.is_none());
+    assert_eq!(listed(&h).len(), 1);
+    let original = listed(&h).remove(0);
+    h.app.run("body.rename", json!({"body":body.name,"name":"Lid"})).unwrap();
+    h.frames(3);
+    select(&mut h.app, &original);
+    assert_eq!(h.app.session.selection.len(), 3);
+    assert!(matches!(h.app.session.selection.as_slice(), [
+        Sel::Edge {body: e, ..}, Sel::Face {body: f, ..}, Sel::Vertex {body: v, ..}
+    ] if e == "Lid" && f == e && v == e));
+}
+
+#[test]
+fn pin_history_compares_saved_steps_without_changing_the_selection() {
+    let mut h = reviewed_box();
+    let at = top_middle(&h);
+    mark(&mut h, at, "Chamfer");
+    let body = listed(&h)[0].text_of("body");
+    for x in [10, 30] {
+        h.app.run("markup.edit", json!({"markup":1,"by":"agent","targets":[{"type":"face","body":body,"point":[x,15,10]}]})).unwrap();
+    }
+    h.app.review.stale = true;
+    h.frames(5);
+    let before = h.app.session.selection.clone();
+    let row = &listed(&h)[0];
+    assert_eq!(row.after(0), vec![[10., 15., 10.]]);
+    assert_eq!(row.after(1), vec![[30., 15., 10.]]);
+    for (button, expected) in [("review:history", Some(1)), ("review:previous", Some(0)), ("review:next", Some(1)), ("review:history", None)] {
+        crate::test_support::click(&mut h, button);
+        h.frames(4);
+        assert_eq!(h.app.review.history, expected);
+        assert_eq!(h.app.session.selection, before);
+    }
+}

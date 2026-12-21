@@ -3,6 +3,7 @@
 
 use cad_geom::det::DetMath;
 use serde_json::{Value, json};
+use solidcraft_geom::Vec3Geom;
 
 use crate::{EngineError, Session};
 
@@ -363,7 +364,7 @@ fn two_writers_at_once_lose_nothing() {
 fn a_set_from_a_newer_solidcraft_is_refused_and_kept() {
     let (mut s, dir) = session("newer");
     let set = dir.join("part.sc.markups.json");
-    let newer = r#"{"format":2,"next_id":1,"markups":[],"areas":[]}"#;
+    let newer = r#"{"format":5,"next_id":1,"markups":[],"areas":[]}"#;
     std::fs::write(&set, newer).unwrap();
     assert!(refusal(&mut s, "markup.list", json!({})).contains("newer SolidCraft"));
     assert!(refusal(&mut s, "markup.add", json!({"at": [0.0, 0.0, 0.0], "text": "x"})).contains("newer SolidCraft"));
@@ -397,8 +398,27 @@ fn hostile_markup_params_never_panic() {
         s.path = start.path.clone();
         s
     };
-    let keys =
-        ["set", "markup", "text", "by", "reason", "status", "face", "edge", "body", "at", "feature", "occurrence", "view", "file", "name", "remove"];
+    let keys = [
+        "set",
+        "markup",
+        "text",
+        "by",
+        "reason",
+        "status",
+        "face",
+        "edge",
+        "body",
+        "at",
+        "feature",
+        "occurrence",
+        "targets",
+        "if_target_revision",
+        "include_samples",
+        "view",
+        "file",
+        "name",
+        "remove",
+    ];
     let commands = [
         "markup.list",
         "markup.add",
@@ -579,4 +599,168 @@ fn a_markup_on_a_body_converted_to_sheet_metal_stays_on_it() {
     let maker = listed(&mut s)[0]["anchor"]["maker"].as_u64().unwrap();
     let st = s.world_state().unwrap();
     assert_eq!(crate::marked_body(&s.doc, &st, "Plate", maker, None, None, None).map(|b| b.name.as_str()), Some("Plate"));
+}
+
+#[test]
+fn mixed_markup_keeps_one_thread_and_resolves_each_pick_separately() {
+    let (mut s, dir) = session("mixed");
+    run(&mut s, "solid.box", json!({"length":10,"width":20,"height":30,"body_name":"Box"}));
+    run(&mut s, "solid.box", json!({"length":5,"width":5,"height":5,"corner":[40,0,0],"body_name":"Other","name":"Peg"}));
+    let face = json!({"type":"face","body":"Box","point":[5,10,30]});
+    let edge = json!({"type":"edge","body":"Box","point":[5,0,30]});
+    let vertex = json!({"type":"vertex","body":"Other","point":[40,0,5]});
+    let file = dir.join("part.sc.markups.json");
+    run(&mut s, "markup.add", json!({"text":"Original","body":"Box"}));
+    assert_eq!(run(&mut s, "markup.list", json!({}))["format"], 1);
+    let before = std::fs::read(&file).unwrap();
+    let near = json!({"type":"vertex","body":"Other","point":[40.0001,0,5]});
+    refusal(&mut s, "markup.add", json!({"text":"Repeated vertex","targets":[vertex,near]}));
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    for picks in
+        [json!([]), json!([face, face]), json!([face,{"type":"body","name":"Box"}]), json!([edge,{"type":"vertex","body":"Box","point":[4,3,2]}])]
+    {
+        refusal(&mut s, "markup.add", json!({"text":"Invalid","targets":picks}));
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+    }
+    run(&mut s, "select.set", json!({"items":[face,edge,vertex]}));
+    let made = run(&mut s, "markup.add", json!({"text":"Clearance"}));
+    assert_eq!(made["markup"], 2);
+    let group = run(&mut s, "markup.list", json!({}));
+    assert_eq!(group["format"], 3);
+    let picks = group["markups"][1]["targets"].as_array().unwrap();
+    assert_eq!(picks.len(), 3);
+    for (i, kind) in ["face", "edge", "vertex"].iter().enumerate() {
+        assert_eq!(picks[i]["item"]["type"], *kind, "{picks:?}");
+        assert_eq!(picks[i]["found"]["state"], "anchored");
+    }
+    run(&mut s, "markup.reply", json!({"markup":2,"text":"Checking"}));
+    run(&mut s, "timeline.delete", json!({"features":["Peg"]}));
+    let checked = listed(&mut s);
+    let latest = &checked[1]["targets"];
+    assert_eq!(latest[0]["found"]["state"], "anchored");
+    assert_eq!(latest[1]["found"]["state"], "anchored");
+    assert_eq!(latest[2]["found"]["state"], "gone");
+    assert!(latest[2].get("item").is_none());
+    assert_eq!(checked[1]["target_revision"], 0);
+    let guid = &checked[1]["guid"];
+    run(&mut s, "markup.edit", json!({"markup":guid,"targets":[edge,face],"if_target_revision":0,"by":"agent","reason":"Peg removed"}));
+    let saved = std::fs::read(&file).unwrap();
+    assert!(refusal(&mut s, "markup.edit", json!({"markup":guid,"targets":[face],"if_target_revision":0})).contains("targets changed"));
+    assert_eq!(std::fs::read(&file).unwrap(), saved);
+    run(&mut s, "markup.edit", json!({"markup":guid,"targets":[edge,face],"if_target_revision":1}));
+    let mut reprojection = face.clone();
+    reprojection["point"][0] = json!(5.00000000000002);
+    run(&mut s, "markup.edit", json!({"markup":guid,"targets":[edge,reprojection],"if_target_revision":1}));
+    let edited = listed(&mut s);
+    assert_eq!(edited[1]["targets"].as_array().unwrap().len(), 2);
+    assert_eq!(edited[1]["thread"][1]["text"], "Checking");
+    assert_eq!(edited[1]["anchor"]["kind"], "edge");
+    assert_eq!(edited[1]["target_revision"], 1);
+    let change = &edited[1]["history"][0];
+    assert_eq!(change["by"], "agent");
+    assert_eq!(change["reason"], "Peg removed");
+    assert_eq!(change["previous"][1]["geometry"]["kind"], "line");
+    assert_eq!(change["previous"][2]["kind"], "vertex");
+    run(&mut s, "markup.edit", json!({"markup":guid,"targets":[face],"if_target_revision":1}));
+    let changed = listed(&mut s);
+    assert_eq!(changed[1]["target_revision"], 2);
+    assert_eq!(changed[1]["history"][0], *change);
+    assert_eq!(changed[1]["history"][1]["previous"][0], edited[1]["anchor"]);
+}
+
+#[test]
+fn a_resized_cylinder_matches_its_axis_and_span_independently_of_face_number() {
+    let (mut s, _dir) = session("cylinder");
+    run(&mut s, "solid.cylinder", json!({"radius":4,"height":8,"body_name":"Post"}));
+    let st = s.world_state().unwrap();
+    let body = st.body("Post").unwrap();
+    let p = super::vec([4., 0., 3.]);
+    let geometry =
+        (0..body.body.face_count()).filter_map(|i| super::face_geometry(body, i, p)).find(|g| matches!(g, super::Geometry::Cylinder { .. })).unwrap();
+    let anchor =
+        super::Anchor::Face { body: "Post".into(), maker: 1, face: "F1:face:99".into(), geometry: Some(geometry), at: super::point(p), config: None };
+    for (radius, x, ok) in [(4.5, 0., true), (4.5, 1., false), (10., 0., false)] {
+        let (mut rebuilt, _dir) = session("rebuilt");
+        run(&mut rebuilt, "solid.cylinder", json!({"radius":radius,"height":8,"body_name":"Post","base":[x,0,0]}));
+        let state = rebuilt.world_state().unwrap();
+        let found = super::imported_pick(state.body("Post").unwrap(), &anchor, p);
+        assert_eq!(found.is_some(), ok, "radius {radius}, x {x}");
+        if let Some(crate::Sel::Face { point, .. }) = found {
+            assert!((point.x - radius).abs() < 1e-6);
+        }
+    }
+}
+
+#[test]
+fn a_pick_just_off_an_arc_replays_at_the_exact_point_on_the_edge() {
+    let (mut s, dir) = session("arc-pick");
+    run(&mut s, "solid.box", json!({"body_name":"Block","length":26,"width":19,"height":7}));
+    run(&mut s, "solid.fillet", json!({"edges":[[0,0,3]],"radius":6,"body":"Block"}));
+    let d = 6. - 6. / std::f64::consts::SQRT_2;
+    let near = [d + 0.004, d + 0.004, 7.];
+    run(&mut s, "markup.add", json!({"text":"Pick","targets":[{"body":"Block","type":"edge","point":near}]}));
+    let edge = listed(&mut s)[0]["anchor"]["edge"].clone();
+    run(&mut s, "markup.add", json!({"text":"Name","body":"Block","edge":edge,"at":near}));
+    let st = s.world_state().unwrap();
+    let b = st.body("Block").unwrap();
+    let set = super::set::read(dir.join("part.sc.markups.json").to_str().unwrap()).unwrap();
+    for m in &set.markups {
+        let at = super::vec(m.anchor.at().unwrap());
+        assert!(at.dist(super::vec([d, d, 7.])) < super::MATCH_MM);
+        assert!(super::imported_pick(b, &m.anchor, at).is_some());
+    }
+}
+
+#[test]
+fn history_keeps_the_actual_quarter_arc_instead_of_drawing_a_whole_circle() {
+    let (mut s, _dir) = session("arc");
+    run(&mut s, "solid.box", json!({"body_name":"Block","length":26,"width":19,"height":7}));
+    run(&mut s, "solid.fillet", json!({"edges":[[0,0,3]],"radius":6,"body":"Block"}));
+    // The rounded corner is a quarter circle about (6,6,7).
+    let d = 6.0 - 6.0 / std::f64::consts::SQRT_2;
+    run(&mut s, "markup.add", json!({"text":"Corner","targets":[{"body":"Block","type":"edge","point":[d,d,7]}]}));
+    run(&mut s, "markup.edit", json!({"markup":1,"targets":[{"body":"Block","type":"face","point":[12,10,7]}]}));
+    let list = run(&mut s, "markup.list", json!({}));
+    assert_eq!(list["format"], 4);
+    let old = &list["markups"][0]["history"][0]["previous"][0];
+    let g = &old["geometry"];
+    assert_eq!(g["kind"], "arc");
+    assert!(close(&g["center"], [6., 6., 7.]));
+    assert!((g["sweep"].as_f64().unwrap() - std::f64::consts::FRAC_PI_2).abs() < 1e-6);
+    assert!(close(&g["start"], [6., 0., 7.]) || close(&g["start"], [0., 6., 7.]));
+    assert!(old.get("samples").is_none());
+}
+
+#[test]
+fn edge_samples_are_opt_in_and_survive_replacing_the_original_curve() {
+    let (mut s, dir) = session("outline");
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Oval"}));
+    run(&mut s, "sketch.ellipse", json!({"center":[0,0],"major":[15,0],"minor_radius":8}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"body_name":"Disc","sketch":"Oval","distance":9,"operation":"new"}));
+    let added = run(&mut s, "markup.add", json!({"text":"Rim","targets":[{"type":"edge","body":"Disc","point":[-15,0,9]}]}));
+    assert!(added["anchor"].get("samples").is_none());
+    let file = dir.join("part.sc.markups.json");
+    let saved = std::fs::read(&file).unwrap();
+    let plain = run(&mut s, "markup.list", json!({}));
+    let verbose = run(&mut s, "markup.list", json!({"include_samples":true}));
+    assert_eq!(saved, std::fs::read(&file).unwrap());
+    assert!(!plain.to_string().contains("\"samples\""));
+    let a = &verbose["markups"][0];
+    assert_eq!(plain["markups"][0]["targets"][0]["item"], a["targets"][0]["item"]);
+    let samples = &a["anchor"]["samples"];
+    let pts = samples.as_array().unwrap();
+    assert!((5..=64).contains(&pts.len()));
+    assert_eq!(pts.first(), pts.last());
+    for p in pts {
+        let x = p[0].as_f64().unwrap() / 15.;
+        let y = p[1].as_f64().unwrap() / 8.;
+        // Per-coordinate rounding to 0.001 mm perturbs x²/15² + y²/8² by less than 0.0002.
+        assert!((x * x + y * y - 1.).abs() < 0.0002);
+        assert_eq!(p[2], 9.);
+    }
+    run(&mut s, "markup.edit", json!({"markup":1,"targets":[{"type":"face","body":"Disc","point":[0,0,9]}]}));
+    assert!(!listed(&mut s)[0].to_string().contains("\"samples\""));
+    let history = run(&mut s, "markup.list", json!({"include_samples":true}));
+    assert_eq!(history["markups"][0]["history"][0]["previous"][0]["samples"], *samples);
 }
