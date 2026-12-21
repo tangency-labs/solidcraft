@@ -2485,7 +2485,7 @@ impl<'target> FilletSession<'target> {
                 var_rad_laws: None,
                 approx_tol: -1.0,
                 ang_tol_deg: -1.0,
-                tan_tol_deg: self.executive.seam_roll_tan_tol_deg,
+                tan_tol_deg: -1.0,
                 xsect_tol: -1.0,
                 continuity,
                 thumbweight,
@@ -2624,7 +2624,7 @@ impl<'target> FilletSession<'target> {
                 var_rad_laws: None,
                 approx_tol: -1.0,
                 ang_tol_deg: -1.0,
-                tan_tol_deg: self.executive.seam_roll_tan_tol_deg,
+                tan_tol_deg: -1.0,
                 xsect_tol: -1.0,
                 continuity,
                 thumbweight,
@@ -2696,7 +2696,7 @@ impl<'target> FilletSession<'target> {
                 var_rad_laws: None,
                 approx_tol: -1.0,
                 ang_tol_deg: -1.0,
-                tan_tol_deg: self.executive.seam_roll_tan_tol_deg,
+                tan_tol_deg: -1.0,
                 xsect_tol: -1.0,
                 continuity,
                 thumbweight,
@@ -2811,7 +2811,7 @@ impl<'target> FilletSession<'target> {
                 var_rad_laws: Some(laws),
                 approx_tol: -1.0,
                 ang_tol_deg: -1.0,
-                tan_tol_deg: self.executive.seam_roll_tan_tol_deg,
+                tan_tol_deg: -1.0,
                 xsect_tol: -1.0,
                 continuity,
                 // SetFilletParameters' default thumbweight: the fork's
@@ -3975,24 +3975,6 @@ impl<'target> FilletSession<'target> {
     /// [`Self::create_corners`], which rolls the rounds over.
     pub fn set_seam_split(&mut self, on: bool) {
         self.executive.seam_split = on;
-    }
-
-    /// Not upstream: the steepest crease (radians) a seam split session's pieces roll over
-    /// ([`crate::blend::contact_crossings::SeamSplit::roll_turn`]). Where it is steeper than
-    /// the default tangency tolerance (10 degrees), the session's roll-over and corners take it
-    /// as their tangency tolerance, so the pieces roll over that crease as over a tangent one;
-    /// otherwise, and in every other session, the default stands. Set it before the session
-    /// prepares its solvers.
-    pub fn set_seam_roll_turn(&mut self, turn: f64) {
-        let deg = turn.to_degrees();
-        self.executive.seam_roll_tan_tol_deg = if deg.is_finite()
-            && deg > crate::blend::contact_crossings::ROLL_TANGENCY_DEG
-            && deg < 90.0
-        {
-            deg
-        } else {
-            -1.0
-        };
     }
 
     /// Not the fork's (owner 2026-12-06: overflow builds): whether a concave blend (one that

@@ -32,9 +32,11 @@
 //! blend's pass again after a first pass that does not build): only that session's roll-over
 //! and corners take a piece's end on the seam (`FilletSolver::seam_split`), so every other
 //! round, and Move/Offset Faces' put-back, rolls over and builds its corners as before.
-//! Where a contact lies past a crease steeper than the roll-over's angle, that session rolls over
-//! within the steepest such crease's turn ([`SeamSplit::roll_turn`],
-//! `FilletSession::set_seam_roll_turn`), measured as the roll-over's tangency test measures it.
+//! Where a contact lies past a crease steeper than the roll-over's angle, that session takes that
+//! crease, and only it, as tangent up to its turn, measured as the roll-over's tangency test
+//! measures it ([`SeamSplit::rolled_creases`], `Kernel::rolled_creases`): every other crease of
+//! the round's faces (a wall's own crease at a corner of the round) stays a crease, and the
+//! corners' tests keep their tolerance.
 //!
 //! | Rust                       | What                                                         |
 //! |----------------------------|--------------------------------------------------------------|
@@ -74,22 +76,30 @@ const NEWTON_STEPS: u32 = 40;
 struct Side {
     faces: Vec<FaceId>,
     seams: Vec<(EdgeId, [FaceId; 2])>,
-    /// The faces across a crease of the round's face steeper than [`ROLL_TANGENCY_DEG`], each
-    /// with the crease's turn (radians, [`crease_turn`]).
-    creases: Vec<(FaceId, f64)>,
+    /// The creases of the round's face steeper than [`ROLL_TANGENCY_DEG`] a contact may lie
+    /// past: each edge, a face past it (the face across it, or one reached from that across
+    /// seams) and its turn (radians, [`crease_turn`]).
+    creases: Vec<(EdgeId, FaceId, f64)>,
 }
 
 /// A round's edges split at their contact crossings ([`split_at_contact_crossings`]).
 pub struct SeamSplit {
     /// Each edge's pieces, in the order of its parameter (the edge alone where it is not split).
     pub pieces: Vec<Vec<EdgeId>>,
-    /// The steepest crease (radians) between a round's face and a face across one of its edges
-    /// that a contact of the ball lies on, over all the edges, split or not: the turn the pieces
-    /// roll over, which a roll-over takes only within its tangency tolerance
-    /// (`FilletSession::set_seam_roll_turn`); 0 where no contact lies past a crease steeper than
-    /// [`ROLL_TANGENCY_DEG`].
-    pub roll_turn: f64,
+    /// The creases steeper than [`ROLL_TANGENCY_DEG`] between a round's face and a face across
+    /// one of its edges that a contact of the ball lies on, over all the edges, split or not:
+    /// each edge with its turn (radians, as the roll-over's tangency test measures it). The
+    /// pieces roll over them, which the roll-over takes as tangent while the pass runs
+    /// (`Kernel::rolled_creases`); empty where no contact lies past such a crease.
+    pub rolled_creases: Vec<(EdgeId, f64)>,
 }
+
+/// Where a side's contact crosses a seam: the edge's parameter there, and the faces the contact
+/// crosses from and to.
+type Crossing = (f64, FaceId, FaceId);
+
+/// A crease a contact lies past: its edge and its turn (radians).
+type RolledCrease = (EdgeId, f64);
 
 /// One contact of a solved ball: its face and point.
 #[derive(Clone, Copy)]
@@ -113,10 +123,11 @@ pub fn contact_crossings(
     e: EdgeId,
     radius: f64,
 ) -> Result<Option<Vec<f64>>> {
-    Ok(crossings_and_roll(k, b, e, radius)?.map(|(ts, _)| ts))
+    let (crossings, _) = crossings_and_roll(k, b, e, radius)?;
+    Ok(crossings.map(|found| found.into_iter().map(|(t, _, _)| t).collect()))
 }
 
-/// [`contact_crossings`] with the steepest crease its contacts lie past ([`SeamSplit::roll_turn`]).
+/// [`contact_crossings`] with the creases its contacts lie past ([`SeamSplit::rolled_creases`]).
 ///
 /// # Errors
 /// As [`contact_crossings`].
@@ -125,13 +136,13 @@ fn crossings_and_roll(
     b: &mut Brep,
     e: EdgeId,
     radius: f64,
-) -> Result<Option<(Vec<f64>, f64)>> {
+) -> Result<(Option<Vec<Crossing>>, Vec<RolledCrease>)> {
     if !(radius.is_finite() && radius > 0.0) {
-        return Ok(None);
+        return Ok((None, Vec::new()));
     }
     let faces = edge::faces(b, e, None)?;
     let [f0, f1] = faces.as_slice() else {
-        return Ok(None);
+        return Ok((None, Vec::new()));
     };
     let (f0, f1) = (*f0, *f1);
     let budget_deg = crate::blend::blend_corner::join_within_xsect_tolerance_deg(
@@ -143,35 +154,38 @@ fn crossings_and_roll(
         side_of(k, b, e, f0, budget_deg)?,
         side_of(k, b, e, f1, budget_deg)?,
     ];
-    if sides.iter().all(|s| s.seams.is_empty()) {
-        return Ok(Some((Vec::new(), 0.0)));
+    if sides
+        .iter()
+        .all(|s| s.seams.is_empty() && s.creases.is_empty())
+    {
+        return Ok((Some(Vec::new()), Vec::new()));
     }
     let convex = !crate::blend::fillet_solver::p5::is_concave_edge(k, b, e)?;
     let Some(curve) = edge::evaluation_curve(b, e)? else {
-        return Ok(None);
+        return Ok((None, Vec::new()));
     };
     let ivl = edge::interval(b, e)?;
     let (t0, t1) = (ivl.min(), ivl.max());
     if !(t0.is_finite() && t1.is_finite() && t0 < t1) {
-        return Ok(None);
+        return Ok((None, Vec::new()));
     }
     let ball = |b: &mut Brep, t: f64| -> Result<Option<[Contact; 2]>> {
         ball_at(k, b, &curve, t, radius, convex, &sides)
     };
     let mut out = Vec::new();
-    let mut roll_turn = 0.0_f64;
+    let mut rolled: Vec<(EdgeId, f64)> = Vec::new();
     let mut previous: Option<(f64, [Contact; 2])> = None;
     for i in 0..=STATIONS {
         let t = ivl.evaluate(f64::from(i) / f64::from(STATIONS));
         let Some(contacts) = ball(b, t)? else {
-            return Ok(None);
+            return Ok((None, rolled));
         };
         // a contact on a face across a crease steeper than the default roll-over angle: the
         // pieces roll over that crease
         for (side, contact) in sides.iter().zip(&contacts) {
-            for &(face, turn) in &side.creases {
-                if face == contact.face {
-                    roll_turn = roll_turn.max(turn);
+            for &(g, face, turn) in &side.creases {
+                if face == contact.face && !rolled.iter().any(|&(h, _)| h == g) {
+                    rolled.push((g, turn));
                 }
             }
         }
@@ -189,14 +203,14 @@ fn crossings_and_roll(
                     .iter()
                     .any(|(_, fs)| fs.contains(&was.face) && fs.contains(&now.face))
                 {
-                    return Ok(None);
+                    return Ok((None, rolled));
                 }
                 // the crossing: the last parameter whose contact is still on the earlier face
                 let (mut lo, mut hi) = (tp, t);
                 for _ in 0..BISECTIONS {
                     let mid = 0.5 * (lo + hi);
                     let Some(at) = ball(b, mid)? else {
-                        return Ok(None);
+                        return Ok((None, rolled));
                     };
                     let on = at.get(rail).map(|c| c.face);
                     if on == Some(was.face) {
@@ -209,9 +223,9 @@ fn crossings_and_roll(
                 // test samples it: the two faces' normals at the last contact on the earlier
                 // face, within the Join's budget
                 if !seam_within_budget_at(k, b, &ball, lo, rail, was.face, now.face, budget_deg)? {
-                    return Ok(None);
+                    return Ok((None, rolled));
                 }
-                out.push(0.5 * (lo + hi));
+                out.push((0.5 * (lo + hi), was.face, now.face));
             }
         }
         previous = Some((t, contacts));
@@ -222,10 +236,68 @@ fn crossings_and_roll(
             .evaluate(k, 0.5 * (t0 + t1), 1, true, false)?
             .get(1)
             .map_or(1.0, |d| d.length().max(EFF_ZERO));
-    out.retain(|&t| t - t0 > tol && t1 - t > tol);
-    out.sort_by(f64::total_cmp);
-    out.dedup_by(|a, b| (*a - *b).abs() <= tol);
-    Ok(Some((out, roll_turn)))
+    out.retain(|&(t, _, _)| t - t0 > tol && t1 - t > tol);
+    out.sort_by(|a, c| a.0.total_cmp(&c.0));
+    out.dedup_by(|a, c| (a.0 - c.0).abs() <= tol);
+    Ok((Some(out), rolled))
+}
+
+/// The parameters of `crossings` (each with the faces its contact crosses from and to) at which
+/// `e` is split: all but those across the seam between a face of `e` and a face of another edge
+/// of `edges` sharing `e`'s end nearer the crossing. Where two edges of one round meet at a
+/// vertex, the seam between their own faces runs into it, and near it the ball of one touches
+/// the other's face: that crossing is the two edges' junction, which the pass builds as it
+/// builds the chain (each rolls on its own faces up to their common section at the vertex), and
+/// a piece of `e` up to it would be a sliver at that junction with nothing to roll over. A
+/// crossing of any other seam (between faces beyond `e`'s own, one of them the other edge's
+/// face, as where a seam climbs to meet the rim) is the ball's crossing of a seam of its sides,
+/// split at.
+///
+/// # Errors
+/// The kernel's, reading the topology.
+fn crossings_off_junctions(
+    b: &Brep,
+    e: EdgeId,
+    edges: &[EdgeId],
+    crossings: Vec<Crossing>,
+) -> Result<Vec<f64>> {
+    if crossings.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ivl = edge::interval(b, e)?;
+    let ends = edge::vertices(b, e, None)?;
+    let own = crate::query::edge::edge_faces(b, e)?;
+    let mut out = Vec::new();
+    for (t, was, now) in crossings {
+        // the end nearer the crossing: the start vertex at the interval's lower end
+        let near_start = t - ivl.min() <= ivl.max() - t;
+        let end = if near_start {
+            ends.first().copied().flatten()
+        } else {
+            ends.last().copied().flatten()
+        };
+        let mut junction = false;
+        if let Some(end) = end {
+            for &g in edges {
+                if g == e || !edge::vertices(b, g, None)?.contains(&Some(end)) {
+                    continue;
+                }
+                let theirs = crate::query::edge::edge_faces(b, g)?;
+                // the seam between `e`'s own face and the other edge's own face
+                let between = |mine: FaceId, other: FaceId| {
+                    own.contains(&mine) && !own.contains(&other) && theirs.contains(&other)
+                };
+                if between(was, now) || between(now, was) {
+                    junction = true;
+                    break;
+                }
+            }
+        }
+        if !junction {
+            out.push(t);
+        }
+    }
+    Ok(out)
 }
 
 /// Whether a side of some edge of `edges`, rounded at the matching radius of `radii`, has a seam
@@ -273,12 +345,20 @@ pub fn split_at_contact_crossings(
         return Ok(None);
     }
     let mut found = Vec::new();
-    let mut roll_turn = 0.0_f64;
+    let mut rolled_creases: Vec<(EdgeId, f64)> = Vec::new();
     for (&e, &r) in edges.iter().zip(radii) {
-        // every edge of the pass is rolled over in its session, split or not: the steepest
-        // crease any of them rolls over
-        let (ts, turn) = crossings_and_roll(k, b, e, r)?.unwrap_or_default();
-        roll_turn = roll_turn.max(turn);
+        // every edge of the pass is rolled over in its session, split or not: the creases any
+        // of them rolls over
+        // an edge whose crossings are not decided is not split, but the creases its solved
+        // stations' contacts lie past are rolled over all the same
+        let (crossings, creases) = crossings_and_roll(k, b, e, r)?;
+        let crossings = crossings.unwrap_or_default();
+        let ts = crossings_off_junctions(b, e, edges, crossings)?;
+        for (g, turn) in creases {
+            if !rolled_creases.iter().any(|&(h, _)| h == g) {
+                rolled_creases.push((g, turn));
+            }
+        }
         found.push(ts);
     }
     if found.iter().all(Vec::is_empty) {
@@ -329,7 +409,7 @@ pub fn split_at_contact_crossings(
     }
     Ok(any_split.then_some(SeamSplit {
         pieces: out,
-        roll_turn,
+        rolled_creases,
     }))
 }
 
@@ -355,7 +435,7 @@ fn side_of(k: &Kernel, b: &mut Brep, e: EdgeId, face: FaceId, budget_deg: f64) -
         } else if let Some((beyond, turn)) = crease_beyond(k, b, g, face)? {
             if turn < half_own && !faces.contains(&beyond) {
                 faces.push(beyond);
-                creases.push((beyond, turn));
+                creases.push((g, beyond, turn));
             }
         }
     }
@@ -373,6 +453,16 @@ fn side_of(k: &Kernel, b: &mut Brep, e: EdgeId, face: FaceId, budget_deg: f64) -
             seams.push((g, [f, beyond]));
             if !faces.contains(&beyond) && faces.len() < 16 {
                 faces.push(beyond);
+                // a face reached across a seam from one past a crease lies past that crease
+                // too: a contact on it rolls the pieces over the crease
+                let past: Vec<(EdgeId, f64)> = creases
+                    .iter()
+                    .filter(|&&(_, c, _)| c == f)
+                    .map(|&(h, _, turn)| (h, turn))
+                    .collect();
+                for (h, turn) in past {
+                    creases.push((h, beyond, turn));
+                }
             }
         }
     }

@@ -1332,10 +1332,6 @@ struct Pass<'a> {
     /// (`FilletSession::set_seam_split`), so only that pass rolls over and builds its corners
     /// for those pieces' ends. `false` for every other pass.
     seam_split: bool,
-    /// The steepest crease (radians) the split pass's pieces roll over
-    /// ([`solidcore::blend::contact_crossings::SeamSplit::roll_turn`]), 0 in every other pass
-    /// (`FilletSession::set_seam_roll_turn`).
-    seam_roll_turn: f64,
 }
 
 /// A blend's concave-overflow trim (owner 2026-12-06: overflow builds, never a new refusal):
@@ -1835,11 +1831,15 @@ fn pass_split_at_contact_crossings(
                 section: Section::Round(&sizes),
                 edge_turns: &turns,
                 seam_split: true,
-                seam_roll_turn: split.roll_turn,
                 ..p.clone()
             };
             let mut stopped = Stopped::default();
-            Ok(Some(pass(k, b, again, &mut stopped)?))
+            // the creases the pieces roll over, their contacts lying past them, taken as tangent
+            // by the roll-over for this pass alone (`Kernel::rolled_creases`)
+            let before = std::mem::replace(&mut k.rolled_creases, split.rolled_creases);
+            let made = pass(k, b, again, &mut stopped);
+            k.rolled_creases = before;
+            Ok(Some(made?))
         },
         |r| matches!(r, Ok(Some(Ok(_)))),
     )
@@ -1952,8 +1952,6 @@ fn pass_on(
             ChamferCorner::Mitre => solidcore::blend::blend_corner::BlendChamferCorner::Mitre,
             ChamferCorner::Facet => solidcore::blend::blend_corner::BlendChamferCorner::Facet,
         });
-        // the roll-over's tangency the solvers are made with
-        s.set_seam_roll_turn(p.seam_roll_turn);
         let prepared = prepare(k, &mut s, p.edges, p.section, p.laws);
         let prepared_ok = prepared.is_ok();
         // a set-back vertex is no Ball: its corner is the one the setback is set on
@@ -2171,7 +2169,6 @@ fn together<'a>(
         contract,
         trim,
         seam_split: false,
-        seam_roll_turn: 0.0,
     }
 }
 
@@ -2331,7 +2328,6 @@ fn crossing_end_passes(
             contract,
             trim,
             seam_split: false,
-            seam_roll_turn: 0.0,
         };
         pass_or_refuse(k, b, p).map(|result| result.map(|_| ()))
     };
@@ -2649,7 +2645,6 @@ fn overflow_first(
             contract,
             trim,
             seam_split: false,
-            seam_roll_turn: 0.0,
         };
         // (#10843) an edge whose blend alone fails (a corner arc of a plate's outline, whose
         // trace alone has no section where it runs on into unblended sides) is not classified:
@@ -6367,7 +6362,6 @@ fn blend_on_body_inner(
                 contract,
                 trim,
                 seam_split: false,
-                seam_roll_turn: 0.0,
             };
             let mut stopped = Stopped::default();
             let refused = match pass(k, b, p, &mut stopped)? {
@@ -6550,7 +6544,6 @@ fn blend_on_body_inner(
         contract,
         trim,
         seam_split: false,
-        seam_roll_turn: 0.0,
     };
     // a round whose ball's contact may cross a tangent seam of the faces it rolls on partway
     // along an edge: the body as it is before the pass, for the pass again with each such edge
@@ -9152,7 +9145,6 @@ fn chamfer_sides_once(
                 contract,
                 trim,
                 seam_split: false,
-                seam_roll_turn: 0.0,
             };
             if let Err(e) = pass_or_refuse(k, b, p)? {
                 // A fixed angle scales both setbacks with the first distance. Explicit
@@ -9539,7 +9531,6 @@ pub fn fillet_variable_chain_from_section(
                 contract,
                 trim,
                 seam_split: false,
-                seam_roll_turn: 0.0,
             };
             if let Err(e) = pass_or_refuse(k, b, p)? {
                 return Ok(Err(e));
@@ -9655,7 +9646,6 @@ fn fillet_variable_impl(
                 contract,
                 trim,
                 seam_split: false,
-                seam_roll_turn: 0.0,
             };
             if let Err(e) = pass_or_refuse(k, b, p)? {
                 return Ok(Err(named(e)));

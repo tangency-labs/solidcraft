@@ -3981,7 +3981,14 @@ pub(crate) fn test_manifold_tangent_rollover_at(
     // the Faces are tangent.
     let dot_limit = det::cos(PI / 2.0 - tangency_tol_rad); // [B683]
     if across.abs() > dot_limit {
-        return Ok((false, opposite_normals));
+        // (not upstream) a crease a round's seam split pass rolls over, its contacts lying
+        // past it ([`Kernel::rolled_creases`]): tangent where the faces turn no more than its
+        // measured turn
+        let rolled = k
+            .rolled_creases
+            .iter()
+            .any(|&(g, turn)| g == e && det::asin(across.abs().min(1.0)) <= turn);
+        return Ok((rolled, opposite_normals));
     }
     Ok((true, opposite_normals))
 }

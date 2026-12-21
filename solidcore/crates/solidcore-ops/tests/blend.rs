@@ -2803,27 +2803,40 @@ fn a_round_s_edge_is_split_where_its_ball_crosses_a_tangent_seam() {
 /// on a sliver behind x = 0 (at most 0.052 wide) and on along the arch ahead. Ahead of x = 0 the
 /// section is also sheared `turn` degrees sideways, into the block (y grows as x tan(`turn`)), so
 /// the side there turns `turn` degrees off the side behind, along the line x = y = 0: the wall's
-/// rim up the side runs on a strip behind x = 0 (0.052 wide) beside that crease. Made of a box,
-/// two extrusions of one profile (one sheared) and a box turned about z.
-fn tunnel_through_a_tilted_wall(ahead: f64, turn: f64) -> Body {
+/// rim up the side runs on a strip behind x = 0 (0.052 wide) beside that crease. With `whole`
+/// the arch is a half circle down to a second spring line and side at y = -6, all in a block
+/// 9 wide (y -7..2): the wall's rim is one loop from the floor up the side, over the arch and down
+/// the far side to the floor, crossing both spring lines, the far one ahead of x = 0. Made of a
+/// box, two extrusions of one profile (one sheared) and a box turned about z.
+fn tunnel_through_a_tilted_wall(ahead: f64, turn: f64, whole: bool) -> Body {
     use solidcore_ops::{boolean::boolean, BooleanOp};
     let (big, spring) = (3.0, 1.2);
     let at = |y: f64, z: f64| [0.0, y, z];
     let line = |a: [f64; 3], b: [f64; 3]| Curve::Line { start: a, end: b };
-    let profile = vec![
-        line(at(0.0, -1.0), at(0.0, spring)),
-        Curve::Arc {
-            center: at(-big, spring),
-            axis: [1.0, 0.0, 0.0],
-            reference: [0.0, 1.0, 0.0],
-            radius: big,
-            start: 0.0,
-            end: PI / 2.0,
-        },
-        line(at(-big, spring + big), at(-6.0, spring + big)),
-        line(at(-6.0, spring + big), at(-6.0, -1.0)),
-        line(at(-6.0, -1.0), at(0.0, -1.0)),
-    ];
+    let arch = |end: f64| Curve::Arc {
+        center: at(-big, spring),
+        axis: [1.0, 0.0, 0.0],
+        reference: [0.0, 1.0, 0.0],
+        radius: big,
+        start: 0.0,
+        end,
+    };
+    let profile = if whole {
+        vec![
+            line(at(0.0, -1.0), at(0.0, spring)),
+            arch(PI),
+            line(at(-2.0 * big, spring), at(-2.0 * big, -1.0)),
+            line(at(-2.0 * big, -1.0), at(0.0, -1.0)),
+        ]
+    } else {
+        vec![
+            line(at(0.0, -1.0), at(0.0, spring)),
+            arch(PI / 2.0),
+            line(at(-big, spring + big), at(-6.0, spring + big)),
+            line(at(-6.0, spring + big), at(-6.0, -1.0)),
+            line(at(-6.0, -1.0), at(0.0, -1.0)),
+        ]
+    };
     let tunnel = |along: f64, shear: f64, aside: f64| {
         let b = extrude(
             &profile,
@@ -2849,7 +2862,12 @@ fn tunnel_through_a_tilted_wall(ahead: f64, turn: f64) -> Body {
         .unwrap();
         b
     };
-    let block = make_box([-2.0, -2.2, 0.0], [3.5, 4.2, 5.0]).unwrap();
+    let block = if whole {
+        make_box([-2.0, -7.0, 0.0], [3.5, 9.0, 5.0])
+    } else {
+        make_box([-2.0, -2.2, 0.0], [3.5, 4.2, 5.0])
+    }
+    .unwrap();
     let b = boolean(block, tunnel(1.0, ahead, turn), BooleanOp::Subtract)
         .unwrap()
         .unwrap();
@@ -2889,7 +2907,7 @@ fn tunnel_through_a_tilted_wall(ahead: f64, turn: f64) -> Body {
 /// block's side at a slant, at most r times the larger section.
 #[test]
 fn a_round_along_a_tunnel_side_sliver_builds_where_its_ball_crosses_a_climbing_seam() {
-    tunnel_rim_rounds(13.0, 0.0, &[0.1, 0.2, 0.3]);
+    tunnel_rim_rounds(13.0, 0.0, false, &[0.1, 0.2, 0.3]);
 }
 
 /// The tunnel of [`tunnel_through_a_tilted_wall`] with its side ahead of x = 0 turned 12 degrees
@@ -2900,21 +2918,40 @@ fn a_round_along_a_tunnel_side_sliver_builds_where_its_ball_crosses_a_climbing_s
 /// 12 degrees, past the roll-over's default 10, and no contact was looked for past a crease
 /// steeper than that, so the split was not tried; the round was refused (`TooLarge`, a corner
 /// not built). Now the contacts are looked for on the faces across creases turning less than half
-/// the round's own turn, the split pass rolls over at the steepest crease its contacts lie past,
-/// and the round builds at r 0.2 and 0.3: a valid body, nothing dropped, its volume within its
-/// sections' bounds. (At r 0.1 a corner of this tunnel is not built, with or without this; the
-/// part from the app, not included, builds at r 0.1 too.)
+/// the round's own turn, the split pass's roll-over takes the creases its contacts lie past as
+/// tangent, each up to its own turn (and no other crease), and the round builds at r 0.2 and
+/// 0.3: a valid body, nothing dropped, its volume within its sections' bounds. (At r 0.1 a
+/// corner of this tunnel is not built, with or without this; the part from the app, not
+/// included, builds at r 0.1 too.)
 #[test]
 fn a_round_along_a_tunnel_side_strip_builds_where_its_ball_rolls_past_a_crease() {
-    tunnel_rim_rounds(13.0, 12.0, &[0.2, 0.3]);
+    tunnel_rim_rounds(13.0, 12.0, false, &[0.2, 0.3]);
 }
 
-/// The wall's rim of [`tunnel_through_a_tilted_wall`]`(ahead, turn)` rounded at each of `radii`:
+/// The whole rim of [`tunnel_through_a_tilted_wall`]`(13, 0, true)`, from the floor up the side,
+/// over the arch and down the far side, rounded r 0.1, 0.2 and 0.3, as the app's tangent chain
+/// picks it. Down the far side, ahead of x = 0, the arch's edge of the rim meets the far side's
+/// edge at the far spring line, and near that vertex the ball of the arch's edge touches the far
+/// side, the other edge's own face: its contact crosses the spring line's seam there. The edge was
+/// split at that crossing, a sliver hundredths of a millimetre long at the vertex, and the pass
+/// was refused (`NoRoom`). Now a crossing of the seam between an edge's own face and the face of
+/// the next edge of the round, at their common end, is no split (the two edges' junction, which
+/// the pass builds as a chain), while the crossing on the sliver behind x = 0 still is: the round
+/// builds, a valid body, nothing dropped, its volume within its sections' bounds. (The part from
+/// the app showed this on its own tunnel; it is not included.)
+#[test]
+fn a_round_along_a_tunnel_rim_loop_builds_where_its_ball_meets_the_next_edges_face() {
+    tunnel_rim_rounds(13.0, 0.0, true, &[0.1, 0.2, 0.3]);
+}
+
+/// The wall's rim of [`tunnel_through_a_tilted_wall`]`(ahead, turn, whole)` rounded at each of
+/// `radii` (with `whole`, the rim's whole tangent chain; else its edges up the side, the sliver
+/// arch and the arch ahead):
 /// a valid body with nothing dropped, the volume taken within the bounds of the round's sections
 /// along the rim. The tunnel's faces ahead are parallel to (1, tan `turn`, tan `ahead`), `tilt`
 /// off x, so the cosine of the angle between the wall and the tunnel is at most
 /// m = sin `tilt` + sin 3 (sin `ahead` + sin 3 with no turn).
-fn tunnel_rim_rounds(ahead: f64, turn: f64, radii: &[f64]) {
+fn tunnel_rim_rounds(ahead: f64, turn: f64, whole: bool, radii: &[f64]) {
     all_fixes();
     let t = det::tan(3.0_f64.to_radians());
     let wall = |y: f64| -(y + 1.0) * t;
@@ -2961,9 +2998,14 @@ fn tunnel_rim_rounds(ahead: f64, turn: f64, radii: &[f64]) {
     let section = |r: f64, a: f64| r * r * (1.0 / det::tan(a / 2.0) - (PI - a) / 2.0);
     let (narrow, wide) = (det::acos(m), PI - det::acos(m));
     for &r in radii {
-        let b = tunnel_through_a_tilted_wall(ahead, turn);
+        let b = tunnel_through_a_tilted_wall(ahead, turn, whole);
         assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
-        let edges: Vec<usize> = picks.iter().map(|&p| nearest_edge(&b, p)).collect();
+        let mut edges: Vec<usize> = picks.iter().map(|&p| nearest_edge(&b, p)).collect();
+        if whole {
+            edges = tangent_chain(&b, None, &edges[..1], &[], 2.0_f64.to_radians())
+                .unwrap()
+                .members;
+        }
         let length = rim_length(&b, &edges);
         let before = volume(&b);
         let made = blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled)
