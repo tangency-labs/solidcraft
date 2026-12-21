@@ -24,7 +24,8 @@
 
 use super::curve::Curve;
 use super::geodesic_offset::{
-    fitted, geodesic_end, geodesic_leg, station_params, unfolded, GeodesicOffset, Side,
+    fitted, geodesic_end, geodesic_leg, station_params, unfolded, GeodesicError, GeodesicOffset,
+    Overrun, Side,
 };
 use crate::error::{Result, SolidError};
 use crate::geom::extent1d::Extent1d;
@@ -135,9 +136,10 @@ pub fn geodesic_offset_across(
         tolerance,
     };
     let crossed = std::cell::Cell::new(false);
+    // the fit's own error type: this module's refusals as kernel ones
     let end_at = |t: f64| {
         let mut c = false;
-        let end = across.end_at(t, &mut c)?;
+        let end = across.end_at(t, &mut c).map_err(GeodesicError::Kernel)?;
         if c {
             crossed.set(true);
         }
@@ -159,7 +161,8 @@ pub fn geodesic_offset_across(
         },
         |t| Ok(end_at(t)?.0),
         tolerance,
-    )?;
+    )
+    .map_err(GeodesicError::into_solid_error)?;
     Ok(AcrossFaces {
         offset,
         crossed: crossed.get(),
@@ -224,8 +227,8 @@ impl Across<'_> {
             self.tolerance,
         ) {
             Ok(end) => return Ok(end),
-            Err(e) if is_leaving(&e) => {}
-            Err(e) => return Err(e),
+            Err(GeodesicError::Overrun(Overrun::Leaves)) => {}
+            Err(e) => return Err(e.into_solid_error()),
         }
         // in legs: the start as the single-face offset takes it
         let c = self.curve.evaluate(k, t, 1, false, true)?;
@@ -288,8 +291,8 @@ impl Across<'_> {
                     (ivl.max(), end, way)
                 }
                 Err(e) if e.to_string().contains("at its start") => (0.0, p, w),
-                Err(e) if is_leaving(&e) => return Err(leaves()),
-                Err(e) => return Err(e),
+                Err(GeodesicError::Overrun(Overrun::Leaves)) => return Err(leaves()),
+                Err(e) => return Err(e.into_solid_error()),
             };
             let (n1, _) = self.normal(face, q)?.ok_or_else(leaves)?;
             let out = along.cross(n1) * sign;

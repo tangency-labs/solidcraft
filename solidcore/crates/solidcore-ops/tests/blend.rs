@@ -16105,6 +16105,100 @@ fn delete_fillet_chain_takes_separate_rounds_off_together() {
     assert!(rel(v, want) < 1e-9, "{v} {want}");
 }
 
+/// Three rounds of one radius meeting at a cube's corner, their corner a ball's patch, taken
+/// off together: each round's sharp edge runs on to the third face, where the three meet, and
+/// the corner's three vertices close to that point. The cube comes back, 8000, with its 6 faces
+/// and 12 edges. Every corner of the cube is tried, so the rounds meet in every orientation.
+#[test]
+fn delete_fillet_chain_takes_rounds_off_where_three_meet_at_a_ball_corner() {
+    use solidcore_record::brep::Surface as S;
+    all_fixes();
+    for corner in 0..8 {
+        let at = |i: usize| if corner & (1 << i) != 0 { 20.0 } else { 0.0 };
+        let c = [at(0), at(1), at(2)];
+        let cube = make_box([0.0; 3], [20.0; 3]).unwrap();
+        let edges: Vec<usize> = (0..3)
+            .map(|axis| {
+                let mut p = c;
+                p[axis] = 10.0;
+                nearest_edge(&cube, p)
+            })
+            .collect();
+        blend(&cube, Blend::Round, &edges, &[2.0; 3], &[], Corners::Filled).unwrap();
+        let (record, order) = cube.to_record().unwrap();
+        let rounds: Vec<usize> = (0..record.faces.len())
+            .filter(|&i| {
+                !matches!(
+                    record.faces[i].surface,
+                    S::Plane { .. } | S::PlaneThrough { .. }
+                )
+            })
+            .collect();
+        assert_eq!(rounds.len(), 4, "corner {corner}: {rounds:?}");
+        let removed = blend::delete_fillet_chain(&cube, &order, &rounds)
+            .unwrap_or_else(|e| panic!("corner {corner}: {e}"))
+            .unwrap_or_else(|| panic!("corner {corner}: no removable rounds"));
+        assert_eq!(
+            [removed.record.faces.len(), removed.record.edges.len()],
+            [6, 12],
+            "corner {corner}"
+        );
+        let (back, _) = Body::from_record(&removed.record, true).unwrap();
+        let report = back.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "corner {corner}: {}", report.text);
+        assert!(back.is_manifold_solid().unwrap(), "corner {corner}");
+        let v = back.volume(1e-10).unwrap();
+        assert!(rel(v, 8000.0) < 1e-9, "corner {corner}: {v}");
+    }
+}
+
+/// The inside of a pocket with every edge rounded 1: its four upright edges and its floor's
+/// four, meeting at the floor's corners in four ball patches (concave corners), one chain of
+/// twelve faces. Taken off together it gives the sharp pocket back:
+/// `40 * 40 * 10 - 20 * 20 * 5`, with the plate's 11 faces.
+#[test]
+fn delete_fillet_chain_takes_a_pockets_rounds_off_with_their_ball_corners() {
+    use solidcore_record::brep::Surface as S;
+    all_fixes();
+    let plate = make_box([0.0; 3], [40.0, 40.0, 10.0]).unwrap();
+    let cut = make_box([10.0, 10.0, 5.0], [20.0, 20.0, 10.0]).unwrap();
+    let b = solidcore_ops::boolean::boolean(plate, cut, solidcore_ops::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let corners = [[10.0, 10.0], [30.0, 10.0], [30.0, 30.0], [10.0, 30.0]];
+    let mut edges: Vec<usize> = corners
+        .iter()
+        .map(|&[x, y]| nearest_edge(&b, [x, y, 7.5]))
+        .collect();
+    edges.extend(
+        [[20.0, 10.0], [30.0, 20.0], [20.0, 30.0], [10.0, 20.0]]
+            .iter()
+            .map(|&[x, y]| nearest_edge(&b, [x, y, 5.0])),
+    );
+    blend(&b, Blend::Round, &edges, &[1.0; 8], &[], Corners::Filled).unwrap();
+    let (record, order) = b.to_record().unwrap();
+    let rounds: Vec<usize> = (0..record.faces.len())
+        .filter(|&i| {
+            !matches!(
+                record.faces[i].surface,
+                S::Plane { .. } | S::PlaneThrough { .. }
+            )
+        })
+        .collect();
+    assert_eq!(rounds.len(), 12, "{rounds:?}");
+    let removed = blend::delete_fillet_chain(&b, &order, &rounds)
+        .unwrap_or_else(|e| panic!("{e}"))
+        .expect("removable rounds");
+    assert_eq!(removed.record.faces.len(), 11);
+    let (back, _) = Body::from_record(&removed.record, true).unwrap();
+    let report = back.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert!(back.is_manifold_solid().unwrap());
+    let v = back.volume(1e-10).unwrap();
+    let want = 40.0 * 40.0 * 10.0 - 20.0 * 20.0 * 5.0;
+    assert!(rel(v, want) < 1e-9, "{v} {want}");
+}
+
 /// A round taken off a cube whose planes are only as large as their faces, as a STEP file's
 /// planes come in: each plane face's domain shrunk to the box of its loops. The new sharp edge
 /// is where the two tangent planes meet, past both faces' edges (where the round stood); the
@@ -16283,12 +16377,13 @@ fn resize_blend_takes_a_pockets_floor_chain() {
     }
 }
 
-/// Three rounds of one radius meeting at a cube's corner, their corner a ball: one picked
-/// grows to the three and the ball, which the kernel's removal does not take yet (a three-sided
-/// corner face in the chain). It is refused, typed, with the kernel's reason, and the body given
-/// is left as it was.
+/// Three rounds of one radius meeting at a cube's corner, their corner a ball's patch: one picked
+/// grows to the three and the patch (a ball's patch is a round of its radius). Taken off, the
+/// sharp cube (8000); resized to 3 and back to 2, the rounded cube's closed form: near the
+/// corner it keeps an eighth of the ball, along each edge past it the spandrel,
+/// `L^3 - 3 (1 - pi/4) r^2 (L - r) - r^3 (1 - pi/6)`.
 #[test]
-fn resize_blend_refuses_rounds_meeting_at_a_ball_corner_typed() {
+fn resize_blend_takes_rounds_meeting_at_a_ball_corner() {
     all_fixes();
     let l = 20.0;
     let cube = make_box([0.0; 3], [l; 3]).unwrap();
@@ -16299,16 +16394,18 @@ fn resize_blend_refuses_rounds_meeting_at_a_ball_corner_typed() {
     let made = blend(&cube, Blend::Round, &edges, &[2.0; 3], &[], Corners::Filled)
         .unwrap()
         .made;
-    let before = cube.volume(1e-10).unwrap();
     let order = cube.own_order();
-    match blend::resize_blend(&cube, &order, &made[..1], 3.0) {
-        Err(blend::ResizeRefusal::NotABlend {
-            why: blend::NotABlendWhy::NotRemovable { reason },
-            ..
-        }) => assert!(reason.contains("AdjacentEdgesTangent"), "{reason}"),
-        other => panic!("{other:?}"),
+    let removed = blend::remove_blends(&cube, &order, &made[..1]).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(removed.chain.len(), 4);
+    assert_eq!(removed.sharp.len(), 3);
+    let v = removed.body.volume(1e-10).unwrap();
+    assert!(rel(v, 8000.0) < 1e-9, "{v}");
+    for r in [3.0, 2.0] {
+        let want = l * l * l - 3.0 * spandrel(r).0 * (l - r) - r * r * r * (1.0 - PI / 6.0);
+        let (v, taken, _) = resized(&cube, &made, r);
+        assert_eq!(taken, 4, "r {r}");
+        assert!(rel(v, want) < 1e-9, "r {r}: {v} {want}");
     }
-    assert_eq!(cube.volume(1e-10).unwrap().to_bits(), before.to_bits());
 }
 
 /// Delete on imported rounds gives the sharp body back: a 20 mm cube with its four upright
@@ -30851,6 +30948,122 @@ fn a_cavity_walls_foot_rounded_past_a_pocket_touching_it_runs_on_across_the_pock
         assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
         let (got, want) = (volume(&b) - before, added(r));
         assert!(rel(got, want) < 1e-9, "r {r}: {got} vs {want}");
+    }
+}
+
+/// SCX 187 (tangency-labs/solidcraft#34108): a low block 15 x 7 x 4 leaning back (its front face
+/// y = -1 + z / 4, the block less the half space in front of it), joined to a tall block x 10..20,
+/// y -2..6, z 0..8 whose face x = 10 meets a cylinder R sqrt(18) about (c, 3) (c = 7: a groove
+/// cut into it; c = 13: the cylinder's piece added, a bulge). The low block's front top edge,
+/// from x = 0 to the tall block, ends at (10, 0, 4) on two faces: the plane x = 10 (on the
+/// front face's side, y < 0) and the cylinder (on the top's, y > 0). Rounded at r it was refused
+/// (`PointersInvalid`): the End took one of the two faces as its end face. The round takes off
+/// its section between the top and the front face, at each point of it across x from 0 to
+/// x = 10 where y < 0, and to the cylinder, c +- sqrt(18 - (y - 3)^2), where y > 0: integrated
+/// over the section's arc, z = 4 - r + r sin t.
+#[test]
+fn a_round_ending_on_two_faces_meeting_at_its_end_runs_to_each() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    use std::f64::consts::FRAC_PI_2;
+    all_fixes();
+    let k = 0.25_f64;
+    // a rotation about `axis` by `angle`, as `Body::transform` takes it (row j the image of axis j)
+    let turn = |axis: [f64; 3], angle: f64| {
+        let n = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+        let (x, y, z) = (axis[0] / n, axis[1] / n, axis[2] / n);
+        let (s, c) = angle.sin_cos();
+        let t = 1.0 - c;
+        let r = [
+            [t * x * x + c, t * x * y - s * z, t * x * z + s * y],
+            [t * x * y + s * z, t * y * y + c, t * y * z - s * x],
+            [t * x * z - s * y, t * y * z + s * x, t * z * z + c],
+        ];
+        let mut m = [[0.0; 4]; 4];
+        for (i, row) in r.iter().enumerate() {
+            for (j, v) in row.iter().enumerate() {
+                m[j][i] = *v;
+            }
+        }
+        m[3][3] = 1.0;
+        m
+    };
+    let body = |c: f64| {
+        let low = make_box([0.0, -1.0, 0.0], [15.0, 7.0, 4.0]).unwrap();
+        let front = make_box([0.0, -500.0, -500.0], [1000.0, 1000.0, 1000.0]).unwrap();
+        front.transform(&turn([0.0, 0.0, 1.0], -FRAC_PI_2)).unwrap();
+        front.transform(&turn([1.0, 0.0, 0.0], -k.atan())).unwrap();
+        let mut shift = [[0.0; 4]; 4];
+        for (i, row) in shift.iter_mut().enumerate() {
+            row[i] = 1.0;
+        }
+        shift[3][1] = -1.0;
+        front.transform(&shift).unwrap();
+        let low = boolean(low, front, BooleanOp::Subtract).unwrap().unwrap();
+        let block = make_box([10.0, -2.0, 0.0], [10.0, 8.0, 8.0]).unwrap();
+        let cylinder = make_cylinder([c, 3.0, -1.0], 18f64.sqrt(), 10.0).unwrap();
+        let tall = if c < 10.0 {
+            boolean(block, cylinder, BooleanOp::Subtract)
+                .unwrap()
+                .unwrap()
+        } else {
+            let piece = make_box([0.0, -1.0, 0.0], [10.0, 8.0, 8.0]).unwrap();
+            let piece = boolean(cylinder, piece, BooleanOp::Intersect)
+                .unwrap()
+                .unwrap();
+            boolean(block, piece, BooleanOp::Union).unwrap().unwrap()
+        };
+        boolean(low, tall, BooleanOp::Union).unwrap().unwrap()
+    };
+    let taken = |c: f64, r: f64| {
+        let disc = |u: f64| {
+            0.5 * (u * (18.0 - u * u).max(0.0).sqrt()
+                + 18.0 * (u / 18f64.sqrt()).clamp(-1.0, 1.0).asin())
+        };
+        let across = |y0: f64, y1: f64| {
+            let mut sum = 0.0;
+            let mut y0 = y0;
+            if y0 < 0.0 {
+                sum += 10.0 * (y1.min(0.0) - y0);
+                y0 = 0.0;
+            }
+            if y1 > y0 {
+                let bulge = if c < 10.0 { 1.0 } else { -1.0 };
+                sum += c * (y1 - y0) + bulge * (disc(y1 - 3.0) - disc(y0 - 3.0));
+            }
+            sum
+        };
+        let q1 = (1.0 + k * k).sqrt();
+        let (zc, yc) = (4.0 - r, r * (q1 - k));
+        let t0 = (k / q1).asin();
+        let n = 20_000;
+        let step = (FRAC_PI_2 - t0) / f64::from(n);
+        let mut sum = 0.0;
+        for i in 0..=n {
+            let t = t0 + f64::from(i) * step;
+            let weight = if i == 0 || i == n {
+                1.0
+            } else if i % 2 == 1 {
+                4.0
+            } else {
+                2.0
+            };
+            let z = zc + r * t.sin();
+            sum += weight * across(-k * (4.0 - z), yc - r * t.cos()) * r * t.cos();
+        }
+        sum * step / 3.0
+    };
+    for c in [7.0, 13.0] {
+        for r in [0.5, 1.0, 2.0] {
+            let b = body(c);
+            let before = volume(&b);
+            let e = nearest_edge(&b, [5.0, 0.0, 4.0]);
+            let made = blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("c {c} r {r}: {e:?}"));
+            assert_eq!(made.dropped, [false], "c {c} r {r}");
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "c {c} r {r}");
+            let (got, want) = (before - volume(&b), taken(c, r));
+            assert!(rel(got, want) < 1e-9, "c {c} r {r}: {got} vs {want}");
+        }
     }
 }
 
