@@ -2037,6 +2037,48 @@ fn a_box_s_record_faces_section_at_their_index() {
     );
 }
 
+/// Two quarter-meridians revolve into hemispheres sharing the radius-5 equator.
+/// Starting at either pole swaps their creation order; both selected faces must retain
+/// the equator, whose rational control points have z = 0.
+#[test]
+fn hemisphere_sections_keep_the_shared_equator_in_both_orders() {
+    rig_fixes();
+    for pole in [-1.0, 1.0] {
+        let arc = |start, end| Curve::Arc {
+            center: [0.0; 3],
+            axis: [0.0, pole, 0.0],
+            reference: [0.0, 0.0, pole],
+            radius: 5.0,
+            start,
+            end,
+        };
+        let profile = [
+            arc(0.0, FRAC_PI_2),
+            arc(FRAC_PI_2, PI),
+            line([0.0, 0.0, -5.0 * pole], [0.0, 0.0, 5.0 * pole]),
+        ];
+        let body = revolve(&profile, [0.0; 3], Z, TAU, true).unwrap();
+        let (record, order) = body.to_record().unwrap();
+        assert_eq!(record.faces.len(), 2, "two hemispheres, pole {pole}");
+        let all = solidcore_ops::sweep::body_sections(&body, &order, [0.0; 3], Z, 1e-6).unwrap();
+        for face in 0..2 {
+            let curves = face_section(&body, &order, face, [0.0; 3], Z, 1e-6).unwrap();
+            assert!(!curves.is_empty(), "pole {pole}, face {face}");
+            assert_eq!(
+                all.iter().filter(|(index, _, _)| *index == face).count(),
+                curves.len()
+            );
+            for (curve, _) in curves {
+                let Curve::Nurbs { points, .. } = curve else {
+                    panic!("expected rational equator")
+                };
+                assert!(points.iter().all(|p| p[2].abs() < 1e-9));
+                assert!(points.iter().any(|p| p[0].abs() + p[1].abs() > 1.0));
+            }
+        }
+    }
+}
+
 /// A segment over a 10 mm box projected down (the direction at length 3) lands on two record
 /// faces, the top at z = 10 and the bottom at z = 0: a parallel projection onto a face is onto
 /// that face's own surface (`SmBrep::CreateParallelProjectionCurves`), whatever lies between;
