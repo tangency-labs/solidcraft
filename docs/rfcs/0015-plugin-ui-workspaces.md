@@ -775,7 +775,7 @@ A guided panel walks someone through a task beside the model: a lesson for a new
 own setup steps, a checklist that waits for the user to do each step and then moves on. It is a
 docked panel plugin (section 1, amendment 2) that reads the design and the view, points at what to
 do next, and reacts when the user has done it. Most of that works today. This amendment lists only
-what such a plugin still can't do, as fifteen separate additive capabilities. Each follows amendment
+what such a plugin still can't do, as sixteen separate additive capabilities. Each follows amendment
 1's [rules for every new capability](#rules-for-every-new-capability): nothing that loads today
 changes, a host without the capability refuses it with the existing message, and each one is shown
 on the install confirmation.
@@ -926,6 +926,21 @@ asks for the folder once and records the grant, as editing the plugin's card wou
 required permission still asks at install. A run from a script, the control channel, or MCP never
 opens a picker: there the missing grant is the same catchable error as in 4l. Listeners and
 timers never prompt.
+
+### 4p. A whole command namespace in `runtime.commands`
+
+A guided-course plugin drives most of the app, so it lists well over a hundred exact command
+names. `runtime.commands` stops at 128, and the install review reduces the list to "use of N
+SolidCraft commands", which nobody reads. Proposed: an item in `runtime.commands` may be a
+namespace pattern, `drawing.*`, matching every command whose id starts with `drawing.`. A pattern
+is expanded at install against the commands the app has then. The install review shows one line
+per pattern with the commands it covers listed under it, and the approval record stores the
+expanded names, so a plugin gets exactly what the person saw. A command added to the namespace by a
+later app version is not covered until the plugin is reinstalled or updated and the review shows
+it. Patterns don't widen anything else: command-group permissions (files, designs, settings, other
+plugins) are still asked for separately, and a read entry still reaches only reads. A bare `*`,
+a pattern deeper than one segment's prefix, or one that matches nothing is refused. The cap of 128
+counts items as written, not expanded names.
 
 ### Open work this leans on
 
