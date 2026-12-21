@@ -11,6 +11,7 @@ The servers are the caller's (run-web.sh). Exit status 0 when every test passed.
 import base64
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -404,6 +405,8 @@ def main():
         return 0 if scenario.report(tests, out, "web", run.measured) else 1
     finally:
         chrome.close()
+        # The browser's profile lives as long as the run (a restart reopens it), and goes with it.
+        shutil.rmtree(f"{out}/profile", ignore_errors=True)
 
 
 if __name__ == "__main__":
