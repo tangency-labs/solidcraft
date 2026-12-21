@@ -425,3 +425,88 @@ fn panel_button_package_icons_load_and_missing_or_refused_images_show_label_alon
     let _ = std::fs::remove_dir_all(root);
     let _ = std::fs::remove_dir_all(cap_dir);
 }
+
+#[test]
+fn panel_artwork_reloads_clear_stale_images_and_readiness_repaints() {
+    let ctx = crate::fonts::test_context();
+    let prefix = "plugin-panel:review:main";
+    let old = Swatches::default();
+    let report = solidcraft_engine::plugin::swatches::Report {
+        pictures: [("step.png".into(), solidcraft_engine::plugin::swatches::Swatch { size: [1, 1], rgba: vec![255; 4] })].into(),
+        ..Default::default()
+    };
+    old.set(artwork(report)).unwrap();
+    register_panel(&ctx, prefix, Some(&old));
+    let key = egui::Id::unique(("plugin-ui-image", prefix, "step.png"));
+    assert!(ctx.data_mut(|data| data.get_temp::<egui::load::SizedTexture>(key)).is_some());
+    let pending = Swatches::default();
+    register_panel(&ctx, prefix, Some(&pending));
+    assert!(ctx.data_mut(|data| data.get_temp::<egui::load::SizedTexture>(key)).is_none());
+    let repaints = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed = repaints.clone();
+    ctx.set_request_repaint_callback(move |_| {
+        observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    });
+    // Consume startup repaint requests before completing the worker.
+    for _ in 0..3 {
+        crate::test_support::frame(&ctx, egui::RawInput::default(), |_| {});
+    }
+    let before = repaints.load(std::sync::atomic::Ordering::SeqCst);
+    std::thread::spawn(move || pending.set(Artwork::default()).unwrap()).join().unwrap();
+    assert!(repaints.load(std::sync::atomic::Ordering::SeqCst) > before);
+    register_panel(&ctx, prefix, Some(&old));
+    let removed = Swatches::default();
+    removed.set(Artwork::default()).unwrap();
+    register_panel(&ctx, prefix, Some(&removed));
+    assert!(ctx.data_mut(|data| data.get_temp::<egui::load::SizedTexture>(key)).is_none());
+}
+
+#[test]
+fn package_panel_picture_above_layout_limit_loads_and_missing_picture_shows_alt() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.lane/panel-picture-regression");
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = json!({"id":"sample", "name":"Sample", "version":"1", "capabilities":["commands@0.2","ui@0.4"],
+        "runtime":{"module":"plugin.wasm", "entries":["make"], "commands":["app.make"], "ui":{
+            "ui_version":4, "panels":[{"id":"main", "title":"Guide", "zones":["right"], "layout":{"root":0,"nodes":[
+                {"widget":{"controls":{"root":{"control":"image","id":"picture","file":"step.png","alt":"The next step"}}}}
+            ]}}], "workspaces":[]}}});
+    let mut seed = 123456789u32;
+    let pixels = image::RgbImage::from_fn(320, 320, |_, _| {
+        let mut rgb = [0; 3];
+        for byte in &mut rgb {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            *byte = seed as u8;
+        }
+        image::Rgb(rgb)
+    });
+    let mut png = std::io::Cursor::new(Vec::new());
+    pixels.write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let png = png.into_inner();
+    assert!((290 * 1024..330 * 1024).contains(&png.len()));
+    std::fs::write(dir.join("step.png"), &png).unwrap();
+    let parsed = solidcraft_engine::plugin::parse_package_manifest(&serde_json::to_vec(&manifest).unwrap(), "sample", &dir).unwrap();
+    let declarations = parsed.runtime.unwrap().ui.unwrap();
+    let report =
+        solidcraft_engine::plugin::swatches::load_panel_images(&declarations, |path| solidcraft_engine::plugin::swatches::read_artwork(&dir, path));
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    assert_eq!(report.pictures["step.png"].size, [320, 320]);
+    let missing = solidcraft_engine::plugin::swatches::load_panel_images(&declarations, |_| Err("not found".into()));
+    assert!(missing.pictures.is_empty());
+    assert!(missing.warnings[0].contains("not found"));
+    let ctx = crate::fonts::test_context();
+    let root = &manifest["runtime"]["ui"]["panels"][0]["layout"]["nodes"][0]["widget"]["controls"]["root"];
+    let output = crate::test_support::frame(&ctx, egui::RawInput::default(), |ui| {
+        let host = crate::ui_kit::plugin_ui::Host { prefix: "plugin-panel:sample:main", data: &|_| None, browse: None, read_once: "Read once" };
+        crate::ui_kit::plugin_ui::draw(ui, root, &host, &|_| false).unwrap();
+    });
+    fn has_alt(shape: &egui::epaint::Shape) -> bool {
+        match shape {
+            egui::epaint::Shape::Text(text) => text.galley.text() == "The next step",
+            egui::epaint::Shape::Vec(shapes) => shapes.iter().any(has_alt),
+            _ => false,
+        }
+    }
+    assert!(output.shapes.iter().any(|shape| has_alt(&shape.shape)));
+}

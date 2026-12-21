@@ -2876,6 +2876,53 @@ fn panel_pictures_refuse_missing_bad_oversized_and_animated_files() {
     for control in ["paragraph", "heading", "image"] {
         value["runtime"]["ui"]["ui_version"] = json!(3);
         value["runtime"]["ui"]["panels"][0]["layout"]["nodes"][0]["widget"]["controls"]["root"]["control"] = json!(control);
-        assert!(parse(&value).is_err());
+        let error = parse(&value).unwrap_err().to_string();
+        assert!(error.contains("runtime.ui.controls"), "{error}");
+        assert!(error.contains("UI version 4"), "{error}");
+        value["runtime"]["ui"]["ui_version"] = json!(4);
+        parse_manifest_with_layouts(&serde_json::to_vec(&value).unwrap(), "sample", "SolidCraft", "99.0.0", |_| {
+            panic!("pictures must use the artwork reader")
+        })
+        .unwrap();
     }
+}
+
+#[test]
+fn panel_file_control_requires_version_three() {
+    let mut value = panel_manifest();
+    value["capabilities"] = json!(["commands@0.2", "ui@0.4"]);
+    value["runtime"]["ui"]["panels"][0]["layout"]["nodes"][0]["widget"] = json!({"controls":{"root":
+        {"control":"file", "id":"input", "label":"Input"}
+    }});
+    for version in [2, 3, 4] {
+        value["runtime"]["ui"]["ui_version"] = json!(version);
+        if version == 2 {
+            let error = parse(&value).unwrap_err().to_string();
+            assert!(error.contains("runtime.ui.controls") && error.contains("UI version 3"), "{error}");
+        } else {
+            parse(&value).unwrap();
+        }
+    }
+}
+
+#[test]
+fn missing_panel_picture_keeps_manifest_and_records_warning() {
+    let mut value = panel_manifest();
+    value["capabilities"] = json!(["commands@0.2", "ui@0.4"]);
+    value["runtime"]["ui"]["ui_version"] = json!(4);
+    value["runtime"]["ui"]["panels"][0]["layout"]["nodes"][0]["widget"] = json!({"controls":{"root":
+        {"control":"image", "id":"picture", "file":"missing.png", "alt":"The next step"}
+    }});
+    let ui = parse(&value).unwrap().runtime.unwrap().ui.unwrap();
+    let report = swatches::load_panel_images(&ui, |_| Err("not found".into()));
+    assert!(report.pictures.is_empty());
+    assert_eq!(report.warnings.len(), 1);
+    assert!(report.warnings[0].contains("missing.png") && report.warnings[0].contains("not found"));
+    let invalid = swatches::load_panel_images(&ui, |_| Ok(b"bad picture".to_vec()));
+    assert!(invalid.pictures.is_empty());
+    assert_eq!(invalid.warnings.len(), 1);
+    let ui::Widget::Controls(tree) = &ui.panels[0].layout.nodes[0].widget else { panic!("controls") };
+    assert_eq!(tree.root["alt"], "The next step");
+    value["runtime"]["ui"]["panels"][0]["layout"]["nodes"][0]["widget"]["controls"]["root"]["file"] = json!("../missing.png");
+    assert!(parse(&value).is_err());
 }

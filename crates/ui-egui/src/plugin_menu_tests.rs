@@ -1461,7 +1461,7 @@ fn swatch_dialog_dropdown_and_filtered_grid_render_and_send_const_values() {
         let mut command = entry("finish", "read", json!([]));
         command.input_schema = schema(complete);
         let mut plugin = listed(if complete { "grid" } else { "dropdown" }, vec![command]);
-        plugin.swatches = Arc::new(std::sync::OnceLock::from(crate::plugin_images::read_swatches(&dir, &plugin.entries)));
+        plugin.swatches = Arc::new(crate::plugin_images::PendingArtwork::from(crate::plugin_images::read_swatches(&dir, &plugin.entries)));
         h.app.plugin_menu.listed = vec![plugin];
         h.app.plugin_menu.loaded = true;
         h.app.plugin_menu.dialogs.clear();
@@ -1552,7 +1552,7 @@ fn option_swatch_is_the_fallback_for_a_missing_picture_and_oversized_swatches_ar
     let artwork = crate::plugin_images::read_swatches(&dir, &plugin.entries);
     assert_eq!(artwork.swatches.keys().collect::<Vec<_>>(), ["small.png"], "the oversized swatch is refused");
     assert!(artwork.pictures.is_empty());
-    plugin.swatches = Arc::new(std::sync::OnceLock::from(artwork));
+    plugin.swatches = Arc::new(crate::plugin_images::PendingArtwork::from(artwork));
     h.app.plugin_menu.listed = vec![plugin];
     h.app.plugin_menu.loaded = true;
     h.app.plugin_menu.dialogs.clear();
@@ -2142,7 +2142,7 @@ fn dialog_hook_narrowing_preserves_an_edited_choice_until_the_user_selects_an_av
             if artwork == "complete" {
                 options[1]["x-solidcraft-swatch"] = json!("size.png");
             }
-            plugin.swatches = Arc::new(std::sync::OnceLock::from(crate::plugin_images::read_swatches(&h.dir, &plugin.entries)));
+            plugin.swatches = Arc::new(crate::plugin_images::PendingArtwork::from(crate::plugin_images::read_swatches(&h.dir, &plugin.entries)));
             assert_eq!(plugin.swatches.get().unwrap().swatches.len(), 1, "the swatch path must be exercised");
         }
         h.app.plugin_menu.dialogs.clear();

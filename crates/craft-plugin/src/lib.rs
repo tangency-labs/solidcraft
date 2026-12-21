@@ -1717,8 +1717,7 @@ pub fn parse_manifest_with_layouts(
             if ui.ui_version >= 4 && !granted.iter().any(|capability| capability.strip_prefix("ui@").and_then(capability_version) == Some((0, 4))) {
                 return Err(invalid("capabilities", "UI version 4 requires capability ui@0.4"));
             }
-            swatches::check_panel_images(ui, |path| read(path).map_err(|error| error.to_string()))
-                .map_err(|why| invalid("runtime.ui.images", why))?;
+            swatches::validate_panel_image_paths(ui).map_err(|why| invalid("runtime.ui.images", why))?;
         }
     }
     if manifest.runtime.as_ref().is_some_and(|runtime| !runtime.listeners.is_empty())

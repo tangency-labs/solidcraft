@@ -234,9 +234,11 @@ text. It preserves the picture's proportions and fits within the panel width.
 Only still PNG and JPEG pictures are accepted: at most 512 KiB per file,
 1024 pixels per side before decoding, and 64 distinct pictures per package.
 Decoded pictures are kept at most 512 pixels per side, within a 64 MiB total.
-The host checks paths, file size,
-and decoded dimensions before drawing; missing files and invalid pictures are
-refused with a plain message. Pictures never read granted folders or URLs.
+The host validates package paths when loading the manifest. It reads and decodes
+pictures in the background, using the picture limits independently of the 256 KiB
+layout-file limit. Missing files and invalid pictures produce warnings and show
+the declared alt text; the rest of the plugin keeps working. Pictures never read
+granted folders or URLs.
 
 For example, a column's children can include:
 
