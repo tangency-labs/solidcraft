@@ -207,6 +207,35 @@ mod tests {
     }
 
     #[test]
+    fn stale_surface_extent_reconciles_to_live_window_size() {
+        use crate::painter::reconcile_extent;
+        use core::num::NonZeroU32;
+
+        // Stale surface after a missed resize reconciles to the live client size.
+        assert_eq!(reconcile_extent(true, (1920, 1080), (1900, 1060)), Some((NonZeroU32::new(1900).unwrap(), NonZeroU32::new(1060).unwrap())));
+        // Zero-size surface installed while minimized reconciles once presentable.
+        assert_eq!(reconcile_extent(true, (0, 0), (1280, 720)), Some((NonZeroU32::new(1280).unwrap(), NonZeroU32::new(720).unwrap())));
+        // Matching requested size (including device-clamped oversized windows) does not reconfigure.
+        assert_eq!(reconcile_extent(true, (1920, 1080), (1920, 1080)), None);
+        assert_eq!(reconcile_extent(true, (11512, 6808), (11512, 6808)), None);
+        // Minimized or zero-sized windows do not reconcile.
+        assert_eq!(reconcile_extent(false, (1920, 1080), (1900, 1060)), None);
+        assert_eq!(reconcile_extent(true, (1920, 1080), (0, 1060)), None);
+        assert_eq!(reconcile_extent(true, (1920, 1080), (1900, 0)), None);
+    }
+
+    #[test]
+    fn recreated_surface_prefers_live_window_size_over_stale_requested() {
+        use crate::painter::recreate_extent;
+
+        assert_eq!(recreate_extent((1920, 1080), (1600, 900)), (1600, 900));
+        assert_eq!(recreate_extent((0, 0), (1280, 720)), (1280, 720));
+        assert_eq!(recreate_extent((1920, 1080), (0, 0)), (1920, 1080));
+        assert_eq!(recreate_extent((1920, 1080), (1600, 0)), (1920, 1080));
+        assert_eq!(recreate_extent((1920, 1080), (0, 900)), (1920, 1080));
+    }
+
+    #[test]
     fn a_skipped_minimized_viewport_syncs_shared_textures_before_skipping() {
         use crate::painter::sync_textures_and_skip_present_with;
         use crate::recovery::TextureShadow;
