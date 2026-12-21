@@ -25,7 +25,7 @@ pub enum SheetKind {
 
 impl SheetKind {
     /// Every kind, in the order [`Drawing::kind_of`] asks.
-    pub const ALL: [SheetKind; 13] = [
+    pub const ALL: &[SheetKind] = &[
         SheetKind::View,
         SheetKind::Dimension,
         SheetKind::Balloon,
@@ -45,7 +45,7 @@ impl SheetKind {
 impl Drawing {
     /// The kind of object `id` is on this drawing's sheets, or none if it names no such object.
     pub fn kind_of(&self, id: u64) -> Option<SheetKind> {
-        SheetKind::ALL.into_iter().find(|kind| self.holds(*kind, id))
+        SheetKind::ALL.iter().copied().find(|kind| self.holds(*kind, id))
     }
 
     /// The view object `id` of `kind` sits on and moves with, or none for an object on the sheet

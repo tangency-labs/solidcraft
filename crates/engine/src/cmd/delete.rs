@@ -203,7 +203,7 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
         ));
     }
     let mut gone = open.with_contents(all.into_iter().collect());
-    for kind in SheetKind::ALL.into_iter().filter(|kind| *kind != SheetKind::View) {
+    for kind in SheetKind::ALL.iter().copied().filter(|kind| *kind != SheetKind::View) {
         // A tag sits on its sheet, never in a view, so none goes with a view: only those asked for.
         gone.add(kind, asked.iter().filter(|(one, _)| *one == kind).map(|(_, id)| *id));
     }
@@ -1080,7 +1080,7 @@ mod tests {
         ];
         let d = s.drawing("test").unwrap().clone();
         for (id, kind) in placed {
-            let holding: Vec<SheetKind> = SheetKind::ALL.into_iter().filter(|one| d.holds(*one, id)).collect();
+            let holding: Vec<SheetKind> = SheetKind::ALL.iter().copied().filter(|one| d.holds(*one, id)).collect();
             assert_eq!(holding, [kind], "{}", ids::encode(id));
             assert_eq!(d.kind_of(id), Some(kind));
             assert!(d.has_object(id));
