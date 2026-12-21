@@ -7024,7 +7024,11 @@ impl SolveApp {
     }
 
     fn drain_control(&mut self, ctx: &egui::Context) {
-        self.drain_control_with_budget(ctx, control_job::CONTROL_DRAIN_BUDGET);
+        // Headless callers and tests (`apply_off_thread` unset) run requests synchronously and
+        // expect up to `PER_FRAME` requests to drain per call; the desktop app sets
+        // `apply_off_thread` and caps per-frame drain time to keep rendering responsive.
+        let budget = self.apply_off_thread.map_or(std::time::Duration::MAX, |_| control_job::CONTROL_DRAIN_BUDGET);
+        self.drain_control_with_budget(ctx, budget);
     }
 
     pub(crate) fn drain_control_with_budget(&mut self, ctx: &egui::Context, budget: std::time::Duration) {
@@ -7047,12 +7051,25 @@ impl SolveApp {
             return;
         }
         let drain_started = web_time::Instant::now();
+        let mut rx_elapsed = std::time::Duration::ZERO;
+        let mut prev_rx: Option<(web_time::Instant, bool, bool)> = None;
         let rx = self.control_rx.take();
         for (rx_processed, _) in (0..PER_FRAME).enumerate() {
-            if rx_processed > 0 && drain_started.elapsed() >= budget {
+            if let Some((iter_started, was_waiting, was_checks_waiting)) = prev_rx.take() {
+                // Starting an off-thread job or feature-check barrier can spend up to
+                // `APPLY_AT_ONCE` (or clone a large session) on that request; do not charge
+                // that one-time transition against the budget for answering `ui.*` and
+                // queuing follow-up requests behind it.
+                let started_wait = (!was_waiting && self.control_waits()) || (!was_checks_waiting && self.control_checks_waiting);
+                if !started_wait {
+                    rx_elapsed = rx_elapsed.saturating_add(iter_started.elapsed());
+                }
+            }
+            if rx_processed > 0 && rx_elapsed >= budget {
                 ctx.request_repaint();
                 break;
             }
+            prev_rx = Some((web_time::Instant::now(), self.control_waits(), self.control_checks_waiting));
             // Requests held for the checks run first, in the order they came: newer ones on the
             // active design wait held behind them, and stay on the channel once the queue is full.
             if self.control_checks_waiting && self.control_held.len() >= MAX_HELD {

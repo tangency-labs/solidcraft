@@ -2577,7 +2577,8 @@ impl SolveApp {
     /// each background `DocSlot`.
     #[cfg(test)]
     pub(crate) fn drain_background_chat_jobs(&mut self, ctx: &egui::Context) {
-        self.drain_background_chat_jobs_with_budget(ctx, CONTROL_DRAIN_BUDGET);
+        let budget = self.apply_off_thread.map_or(std::time::Duration::MAX, |_| CONTROL_DRAIN_BUDGET);
+        self.drain_background_chat_jobs_with_budget(ctx, budget);
     }
 
     pub(crate) fn drain_background_chat_jobs_with_budget(&mut self, ctx: &egui::Context, budget: std::time::Duration) {
@@ -4822,6 +4823,35 @@ mod tests {
         h.app.drain_control_with_budget(&h.ctx, std::time::Duration::from_secs(1));
         for (i, rep) in replies.iter().enumerate().skip(1) {
             assert_eq!(rep.try_recv().unwrap_or_else(|_| panic!("request {i} answered"))["ok"], true);
+        }
+    }
+
+    #[test]
+    fn drain_control_keeps_queuing_after_starting_wait_past_budget() {
+        let mut h = desktop_window_with_a_box();
+        let end = h.app.session.model.running_feature_checks_for_tests(std::time::Duration::ZERO);
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app.control_rx = Some(rx);
+
+        let mut replies = Vec::with_capacity(4);
+        for _ in 0..4 {
+            let (req, rep) = ControlRequest::new("document.revision", json!({}));
+            tx.send(req).unwrap();
+            replies.push(rep);
+        }
+
+        // The first request waits up to `APPLY_AT_ONCE` (150 ms > 8 ms) to arm the checks barrier;
+        // follow-up requests must still drain into `control_held` in the same pass.
+        h.app.drain_control_with_budget(&h.ctx, CONTROL_DRAIN_BUDGET);
+        let checks_waiting = h.app.control_checks_waiting;
+        let held_len = h.app.control_held.len();
+        end();
+        assert!(checks_waiting, "first request must arm the feature-checks barrier");
+        assert_eq!(held_len, 4, "follow-up requests must queue behind the newly armed barrier");
+
+        for (i, rep) in replies.iter().enumerate() {
+            let got = frames_until(&mut h, rep);
+            assert_eq!(got["ok"], true, "request {i}: {got}");
         }
     }
 
