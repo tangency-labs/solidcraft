@@ -1482,7 +1482,9 @@ impl FilletSession<'_> {
         }
         let mut out = Vec::new();
         for (section, &[r0, r1]) in sections.into_iter().zip(&offsets) {
-            let Some((wall, w, second)) = section else { continue };
+            let Some((wall, w, second)) = section else {
+                continue;
+            };
             let (r_first, r_other) = if second { (r1, r0) } else { (r0, r1) };
             let (sin, cos) = det::sin_cos(w);
             let d1 = (r_other + r_first * cos) / sin;
