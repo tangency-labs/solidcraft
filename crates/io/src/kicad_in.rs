@@ -4338,6 +4338,8 @@ fn copper_meshes(board: &KicadBoard, thickness: f64, mode: KicadCopper, warnings
             }
         }
     }
+    // The board's own regions, its half-holes notched in, read once for the first castellated pad.
+    let mut board_regions: Option<Vec<Region2>> = None;
     for footprint in &board.footprints {
         let transform = footprint_world(footprint);
         for pad in &footprint.pads {
@@ -4348,25 +4350,56 @@ fn copper_meshes(board: &KicadBoard, thickness: f64, mode: KicadCopper, warnings
             if !on_front && !on_back && on_inner.is_empty() {
                 continue;
             }
+            // A pad whose hole reaches the board's edge or a cutout (a castellated pad) is cut
+            // where the board is: the router that cuts the half-hole cuts its copper too.
+            let castellated = pad_drill(&transform, pad).is_some_and(|drill| reaches_an_outline(&board.outlines, &drill));
             let loops = pad_loops(pad);
             for loop_ in loops {
                 let points: Vec<[f64; 2]> = loop_.iter().map(|p| apply2(&transform, p[0], p[1])).collect();
-                let holes = clean_loop(&points).map(|outer| pad_holes(&outer, &points, &board.drills)).unwrap_or_default();
-                if on_front {
-                    let exposed = mask_open(pad, "F.Mask");
-                    let plate = if exposed { &mut front_pads } else { &mut front };
-                    let (z0, z1) = if exposed { (top, bottom + PAD_PROUD) } else { (top, bottom) };
-                    add(plate, &|p| p.add_pad(&points, &holes, z0, z1));
-                }
-                if on_back {
-                    let exposed = mask_open(pad, "B.Mask");
-                    let plate = if exposed { &mut back_pads } else { &mut back };
-                    let (z0, z1) = if exposed { (under - PAD_PROUD, under_top) } else { (under, under_top) };
-                    add(plate, &|p| p.add_pad(&points, &holes, z0, z1));
-                }
-                for n in &on_inner {
-                    let (z0, z1) = heights(CopperLayer::Inner(*n));
-                    add(inner.entry(*n).or_default(), &|p| p.add_pad(&points, &holes, z0, z1));
+                let on_board = if castellated {
+                    let regions = board_regions
+                        .get_or_insert_with(|| outline_loops(board).map(|loops| regions_from_loops(loops, Some(&board.drills))).unwrap_or_default());
+                    clip_to_board(&points, regions)
+                } else {
+                    None
+                };
+                let Some(pieces) = on_board else {
+                    let holes = clean_loop(&points).map(|outer| pad_holes(&outer, &points, &board.drills)).unwrap_or_default();
+                    if on_front {
+                        let exposed = mask_open(pad, "F.Mask");
+                        let plate = if exposed { &mut front_pads } else { &mut front };
+                        let (z0, z1) = if exposed { (top, bottom + PAD_PROUD) } else { (top, bottom) };
+                        add(plate, &|p| p.add_pad(&points, &holes, z0, z1));
+                    }
+                    if on_back {
+                        let exposed = mask_open(pad, "B.Mask");
+                        let plate = if exposed { &mut back_pads } else { &mut back };
+                        let (z0, z1) = if exposed { (under - PAD_PROUD, under_top) } else { (under, under_top) };
+                        add(plate, &|p| p.add_pad(&points, &holes, z0, z1));
+                    }
+                    for n in &on_inner {
+                        let (z0, z1) = heights(CopperLayer::Inner(*n));
+                        add(inner.entry(*n).or_default(), &|p| p.add_pad(&points, &holes, z0, z1));
+                    }
+                    continue;
+                };
+                for piece in &pieces {
+                    if on_front {
+                        let exposed = mask_open(pad, "F.Mask");
+                        let plate = if exposed { &mut front_pads } else { &mut front };
+                        let (z0, z1) = if exposed { (top, bottom + PAD_PROUD) } else { (top, bottom) };
+                        add(plate, &|p| p.add_region(piece, z0, z1));
+                    }
+                    if on_back {
+                        let exposed = mask_open(pad, "B.Mask");
+                        let plate = if exposed { &mut back_pads } else { &mut back };
+                        let (z0, z1) = if exposed { (under - PAD_PROUD, under_top) } else { (under, under_top) };
+                        add(plate, &|p| p.add_region(piece, z0, z1));
+                    }
+                    for n in &on_inner {
+                        let (z0, z1) = heights(CopperLayer::Inner(*n));
+                        add(inner.entry(*n).or_default(), &|p| p.add_region(piece, z0, z1));
+                    }
                 }
             }
         }
@@ -4696,6 +4729,50 @@ fn barrel_loops(drill: &KicadDrill, turn: f64) -> Option<(Loop2, Loop2)> {
         }
     };
     Some((outline(size), outline([size[0] - walls, size[1] - walls])))
+}
+
+/// The part of a pad on the board: its outline kept inside each region's outer edge (notched with
+/// the board's half-holes) and outside the region's holes (its drills and cutouts). None when the
+/// cut fails, so the caller keeps the whole pad, as before.
+fn clip_to_board(points: &[[f64; 2]], regions: &[Region2]) -> Option<Vec<Region2>> {
+    use cavalier_contours::polyline::{BooleanOp, BooleanResultInfo, PlineSource, PlineSourceMut, Polyline};
+    let oriented = |loop_: &Loop2| {
+        let mut pl = loop_to_pline(loop_)?;
+        if pl.area() < 0.0 {
+            pl.invert_direction_mut();
+        }
+        Some(pl)
+    };
+    let pad = oriented(&clean_loop(points)?)?;
+    let mut out = Vec::new();
+    for region in regions {
+        let result = pad.boolean(&oriented(&region.outer)?, BooleanOp::And);
+        if matches!(result.result_info, BooleanResultInfo::InvalidInput) || !result.neg_plines.is_empty() {
+            return None;
+        }
+        // Each piece, with the holes that fall wholly inside it.
+        let mut pieces: Vec<(Polyline<f64>, Vec<Polyline<f64>>)> = result.pos_plines.into_iter().map(|r| (r.pline, Vec::new())).collect();
+        for hole in &region.holes {
+            let hole = oriented(hole)?;
+            let mut next = Vec::new();
+            for (piece, inside) in pieces {
+                let result = piece.boolean(&hole, BooleanOp::Not);
+                match result.result_info {
+                    BooleanResultInfo::InvalidInput => return None,
+                    BooleanResultInfo::Disjoint => next.push((piece, inside)),
+                    BooleanResultInfo::Pline2InsidePline1 => next.push((piece, inside.into_iter().chain([hole.clone()]).collect())),
+                    _ if result.neg_plines.is_empty() => next.extend(result.pos_plines.into_iter().map(|r| (r.pline, inside.clone()))),
+                    _ => return None,
+                }
+            }
+            pieces = next;
+        }
+        for (piece, inside) in pieces {
+            let holes = inside.iter().map(|h| pline_to_loop(h).map(|h| h.reversed())).collect::<Option<Vec<_>>>()?;
+            out.push(Region2 { outer: pline_to_loop(&piece)?, holes });
+        }
+    }
+    Some(out)
 }
 
 /// The barrel of a plated hole that reaches the board's edge or a cutout (a castellated pad): the

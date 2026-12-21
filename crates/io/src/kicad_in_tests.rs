@@ -1960,6 +1960,40 @@ fn only_drilled_plated_pad_holes_have_a_barrel() {
     assert!((x0 - 26.5).abs() < 5e-3 && (x1 - 27.5).abs() < 1e-6, "X {x0} to {x1}");
 }
 
+/// A castellated pad's copper stops at the board's edge, as the router that cuts the half-hole
+/// cuts it, on both faces and with modelled copper or the overlay; a pad inside the board keeps
+/// all of its copper.
+#[test]
+fn a_castellated_pads_copper_stops_at_the_boards_edge() {
+    let source = r#"(kicad_pcb (general (thickness 1.6))
+      (gr_rect (start 0 0) (end 30 10) (layer "Edge.Cuts"))
+      (footprint "Connector:Castellated" (layer "F.Cu") (at 5 10)
+        (pad "1" thru_hole oval (at 0 0) (size 2 3) (drill 1.2) (layers "*.Cu" "*.Mask")))
+      (footprint "Connector:Pin" (layer "F.Cu") (at 20 5)
+        (pad "1" thru_hole oval (at 0 0) (size 2 3) (drill 1.2) (layers "*.Cu" "*.Mask"))))"#;
+    for copper in [KicadCopper::Mesh, KicadCopper::Overlay] {
+        let imported = import_copper(source, KicadHoles::All, copper);
+        let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = &imported.feature.kind else { panic!("expected a mesh import") };
+        for name in ["Copper F.Cu pads", "Copper B.Cu pads"] {
+            let points: Vec<[f64; 3]> = meshes
+                .iter()
+                .filter(|mesh| mesh.name == name || mesh.name.starts_with(&format!("{name} (")))
+                .flat_map(|mesh| mesh.positions.as_chunks::<3>().0.iter().copied())
+                .collect();
+            // The edge pad at (5, 10): the board is SolidCraft's y > −10, and its copper reaches
+            // from the edge up to the pad's end at y = −8.5, around the half-hole.
+            let edge: Vec<[f64; 3]> = points.iter().copied().filter(|p| (p[0] - 5.0).abs() < 2.0).collect();
+            let (y0, y1) = span(&edge, 1);
+            assert!((y0 + 10.0).abs() < 1e-6 && (y1 + 8.5).abs() < 1e-3, "{copper:?} {name}: Y {y0} to {y1}");
+            let (x0, x1) = span(&edge, 0);
+            assert!((x0 - 4.0).abs() < 1e-3 && (x1 - 6.0).abs() < 1e-3, "{copper:?} {name}: X {x0} to {x1}");
+            // The pin inside the board keeps its whole pad, 3 mm tall.
+            let (y0, y1) = span(&points.iter().copied().filter(|p| (p[0] - 20.0).abs() < 2.0).collect::<Vec<_>>(), 1);
+            assert!((y1 - y0 - 3.0).abs() < 1e-3, "{copper:?} {name}: pin Y {y0} to {y1}");
+        }
+    }
+}
+
 /// A castellated pad's hole, cut in half by the board's edge, has the half of its barrel on the
 /// board: the tube lining the notch, from the front face to the back one, and nothing past the
 /// edge. A hole across the edge of a cutout keeps the side outside the cutout.
