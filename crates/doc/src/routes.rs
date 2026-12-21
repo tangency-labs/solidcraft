@@ -227,7 +227,7 @@ impl Document {
     pub fn cable_body_reads_changed_route(&self, other: &Document) -> bool {
         let route = |d: &Document, id: u64| d.cable_routes.iter().find(|r| r.id == id).cloned();
         self.features.iter().chain(&other.features).any(|f| match f.kind {
-            crate::FeatureKind::CableBody { route: id } => route(self, id) != route(other, id),
+            crate::FeatureKind::CableBody { route: id, .. } => route(self, id) != route(other, id),
             _ => false,
         })
     }
