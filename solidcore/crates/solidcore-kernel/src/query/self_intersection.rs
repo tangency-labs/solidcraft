@@ -27,11 +27,12 @@ use crate::math::Point3;
 use crate::nurbs::knots::Side;
 use crate::query::api_queries::{face_bounding_box, face_classify_uv};
 use crate::query::edge as query_edge;
+use crate::query::face::p1::linear_face_surface_box;
 use crate::surface::surface::p11::LocalSurfaceIntersectOptions;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::p6::COINCIDENT_TANGENT_SINE;
-use crate::surface::surface::Surface;
+use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::face;
 use crate::topology::face::p3::{
     face_intersect_breps_cached, FaceBreps, FaceIntersectCaches, FaceIntersectOptions,
@@ -141,13 +142,24 @@ pub fn face_boxes(
             continue;
         }
         k.check_cancelled(OP)?;
-        match face_bounding_box(k, brep, f, false) {
+        match probe_face_box(k, brep, f) {
             Ok(bb) if is_finite_extent(&bb) => boxes.push(bb),
             Err(e) if e.is_cancelled() => return Err(e),
             Ok(_) | Err(_) => {}
         }
     }
     Ok(boxes)
+}
+
+fn probe_face_box(k: &Kernel, brep: &Brep, f: FaceId) -> Result<Extent3d> {
+    // A degree-one direction can contain interior knots. Its edges alone may miss a bulge.
+    let bounds = match face::surface(brep, f)? {
+        Some(surface) if !matches!(surface.kind(), SurfaceKind::Plane(_)) => {
+            linear_face_surface_box(k, brep, f)?
+        }
+        _ => None,
+    };
+    bounds.map_or_else(|| face_bounding_box(k, brep, f, false), Ok)
 }
 
 /// Cached broad-phase data for one face.
@@ -200,7 +212,7 @@ pub fn find_non_adjacent_crossing(
         if !has_surface {
             continue;
         }
-        let bbox = match face_bounding_box(k, brep, f, false) {
+        let bbox = match probe_face_box(k, brep, f) {
             Ok(bb) if is_finite_extent(&bb) => bb,
             Err(e) if e.is_cancelled() => return Err(e),
             Ok(_) | Err(_) => continue,
