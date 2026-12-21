@@ -91,7 +91,8 @@ impl Family {
             | OpKind::ControlNets
             | OpKind::Datum
             | OpKind::Measure
-            | OpKind::MeshFit => None,
+            | OpKind::MeshFit
+            | OpKind::TSplines => None,
         }
     }
 
@@ -111,13 +112,13 @@ impl Family {
 /// `result_versions/pending/` (its `README.md`), and the release folds those files into this table
 /// (`scripts/fold-result-versions-pending.sh`, run by `scripts/fold-format-pending.sh`).
 const BASE: [(Family, u32); Family::ALL.len()] = [
-    (Family::Make, 113),
-    (Family::Boolean, 121),
-    (Family::Blend, 239),
-    (Family::Offset, 253),
-    (Family::Split, 86),
-    (Family::Exchange, 84),
-    (Family::Sketch, 14),
+    (Family::Make, 138),
+    (Family::Boolean, 139),
+    (Family::Blend, 283),
+    (Family::Offset, 310),
+    (Family::Split, 105),
+    (Family::Exchange, 106),
+    (Family::Sketch, 17),
 ];
 
 /// The result changes no release has folded yet, one per file in `result_versions/pending/`:
