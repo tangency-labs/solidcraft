@@ -3228,6 +3228,24 @@ fn list_commands_narrows_by_prefix_panel_fields_and_page() {
     }
 }
 
+#[test]
+fn list_commands_projects_ribbon_placements() {
+    let mut s = server();
+    let def = tool_definitions().into_iter().find(|d| d["name"] == "list_commands").unwrap();
+    assert!(def["inputSchema"]["properties"]["fields"]["items"]["enum"].as_array().unwrap().contains(&json!("ribbon")));
+    let projected = tool(&mut s, "list_commands", json!({"prefix": "sketch.create", "fields": ["id", "ribbon"]}));
+    let entries = projected.as_array().unwrap();
+    assert!(!entries.is_empty(), "{projected}");
+    assert!(entries.iter().all(|entry| entry.as_object().unwrap().keys().eq(["id", "ribbon"].iter())), "{projected}");
+    let sketch = entries.iter().find(|entry| entry["id"] == "sketch.create").unwrap();
+    assert!(
+        sketch["ribbon"].as_array().unwrap().contains(&json!({
+            "tab": "Model", "group": "Sketch", "label": "New Sketch", "in_menu": false
+        })),
+        "{sketch}"
+    );
+}
+
 /// Compatibility shim (docs/compatibility.md): a design saved before the rename (old extension
 /// and format tag) still opens through MCP, by its contents.
 #[test]
