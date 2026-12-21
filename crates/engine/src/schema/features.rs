@@ -436,8 +436,8 @@ pub struct RevolveParams {
 pub struct FeatureNotice {
     /// The text to show.
     pub message: String,
-    /// How the bodies split off touched the others: `along_edge`, `at_point` or `touching` (along
-    /// a line or at a point their boundaries don't hold).
+    /// How the bodies split off touched the others: `along_edge`, `along_line`, `at_point` or
+    /// `touching` (along a line or at a point their boundaries don't hold).
     pub contact: String,
     /// The command that changes the feature as the notice offers.
     pub action: NoticeAction,
