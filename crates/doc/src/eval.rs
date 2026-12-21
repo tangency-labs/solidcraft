@@ -4339,9 +4339,9 @@ impl FeatureResult {
         Some(format!("{cells} cells: cutting more than {} takes a while", cell_grid::SLOW_CUT_CELLS))
     }
 
-    /// Everything the feature's timeline row says that is not a warning.
-    pub fn info_note(&self) -> Option<String> {
-        [self.hole_start_note(), self.cut_split_note()].into_iter().flatten().reduce(|a, b| format!("{a} {b}"))
+    /// Everything the feature's timeline row says that is not a warning, with lengths in `doc`'s own unit.
+    pub fn info_note(&self, doc: &Document) -> Option<String> {
+        [self.hole_start_note_in(doc), self.cut_split_note()].into_iter().flatten().reduce(|a, b| format!("{a} {b}"))
     }
 
     /// A name pin or an adopted sketch solution keeps the geometry that the import slots describe.
