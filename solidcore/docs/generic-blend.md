@@ -203,6 +203,20 @@ Evaluation solves one station per point (Newton from the seeds, then derivatives
 the implicit function theorem) and the section in closed form along it. The Jacobian is singular
 exactly at the events of §3, so a definition never evaluates through an event silently.
 
+One such event is reached by the definition itself: the point where the two contacts merge, for a
+ball of one radius with no law on two supports that are not blends and share one height profile over
+a plane: two tubes, tori or cylinders, whose centre lines lie in one plane and whose circles run on
+one parameter, such as the rounds of one radius along two edges of a planar face's rim, whose mitre
+is rounded in turn. There the normals agree and
+`V1 = V2` is singular: the offset points' height is stationary in the tube's parameter. On such a
+pair the height of `V` is one function of that parameter on both supports, so the station takes the
+equality of the two parameters in place of the equality of the heights. It has the same roots on the
+mitre's branch and stays regular up to and at the point, where the section's arc closes to nothing,
+so the last span is enclosed and certified as any other
+(`fillet_section/shared_profile.rs`). The pair is proved from the supports' forms: each lies on its
+tube, with one plane and one radius for both, the profiles' weights and heights agree within
+rounding, and the ball is inside both tubes or outside both. On any other pair a round whose rails meet at an end is not yet built as its definition.
+
 The net B is a certified approximation of the definition S, kept beside it. B serves bounding boxes,
 the surface cache, tessellation and display; final intersection points, projections, the model check
 and continuity grading are solved on S. B is never an operand, so error does not stack under later
@@ -604,6 +618,23 @@ the two vertices the model has; q ≥ k keeps a ∝ s^(k/2) at P. Every point of
 |λ(t)| ≤ |λ0| of E. It is built only where the rib of the surfaces as they are is not certified, and
 is certified as that rib is, against E moved by λ(t) n at the section t; a standoff past what the
 model allows is refused as before (`blend::fillet_geom::tangent_end_rib::Standoff`).
+
+**A tangent end crossed at a small angle.** T is taken as tangent within the corner's angle
+tolerance, so E may cross F along T at a small angle θ where it would touch it. Where E turns away
+from the blend there, E stands off F by θ a + ½ Δκ a², and the round's end curve is the branch
+through P of the hyperbola θ a + ½ Δκ a² = c s²: a = A (√(1 + (s/s₀)²) − 1), with A = θ/Δκ and
+s₀ = θ/√(2 c Δκ). It leaves P along the section, not along the node's branch, and turns onto that
+branch (its asymptote, which passes A behind P) within the knee s₀, on the radius r θ at P; as
+θ → 0 it is the tangent end's straight branch. The end is still built from P outward, in the round's
+own t = s, with its stations refined where the fit is off the curve: the knee is shorter than any
+uniform spacing as θ → 0. This holds on analytic walls as on free-form ones. Against the whole end
+curve the knee is a sharp turn, and the model check reads it as a kink where r θ falls below its
+scale for the edge, a ten-thousandth of the curve's size. There the end rib's edge is cut where the
+knee ends, at s₀: two edges on the one curve, each read at its own size, the geometry and every
+tolerance as they were; a rib that passes as one edge stays one edge
+(`blend::fillet_executive::session::end_rib_knees`). Where E turns into the blend instead, the
+branch through P runs outside the round, and the end curve starts where the rail crosses E a second
+time, 2A before P: that end is not built from P, and is refused.
 
 **A tangent end on a wall held as two faces.** The face across the seam T may reach the rail's
 other side edge only through a second face of the same wall: a cylinder cut at the level of the
@@ -1135,7 +1166,17 @@ given.
   with the radius that would pass. A crease by default with a rounded turn as an option matches the
   documented practice of most systems.
 - **Three or more rounds of unequal radii at a vertex: Setback with a certified convex fill by
-  default.** Common practice offers setback corners as an option the user sets up.
+  default.** Common practice offers setback corners as an option the user sets up. The corners
+  the two-pass planner takes (`blend_corner/mixed_saddle.rs`) are built in two passes instead.
+  One more is built in two passes only where the single pass and every other route refuse the
+  selection for a corner they do not build, as where a neighbouring mitre of the same rim cuts
+  the Setback's setback off: a smaller round on an edge between two cylinders square to a plane
+  whose whole rim is rounded with the larger radius, the three edges of one convexity. A
+  selection that builds otherwise keeps its corners. In the two passes the rim
+  goes first; its mitre above the wall leaves along the walls' common ruling and ends where the
+  rails cross on the plane, and the smaller round runs on along it to that point, by its
+  definition where the two rim rounds share one profile (§2.3; where their nets do not, it is
+  skinned as before). That corner needs no setback. A swept turn asked for keeps the Setback.
 - **Default setback: max(1.5 r, contact-line minimum + 0.25 r)**, grown automatically to the
   smallest scale that certifies; an explicit setback that does not fit is refused, naming the size.
   Common practice has the user enter it.
@@ -1195,7 +1236,7 @@ certificate), `fillet_solver` (the trace and the §3.3 checks), `fillet_overflow
 |---|---|
 | [#2400](https://github.com/tangency-labs/solidcore/issues/2400) | delete the old corner hierarchy |
 | [#2361](https://github.com/tangency-labs/solidcore/issues/2361) | several concave rounds at one vertex; mixed corners with every edge blended |
-| [#2343](https://github.com/tangency-labs/solidcore/issues/2343) | the Setback beside curved faces. The curved Setback is carried in steps (`blend_setback/curved.rs` is the fill; the ledge corner's Roll-over is a separate build); step 3 (the cylinder's free coefficient) and step 5 (four or more rounds, and the cone grown or placed) are queued |
+| Curved Setback | the Setback beside curved faces (`blend_setback/curved.rs`). A certified unshifted fill keeps its original setbacks. For unequal rounds on a cylinder that need a lift, the free axial coefficient follows the chord between its neighbouring control points. If that curve reaches the trim, the construction looks for a proved fit in the coefficient range bounded by the face. The ledge corner is a Roll-over. |
 | [#2344](https://github.com/tangency-labs/solidcore/issues/2344) | the least certifying setback scale; streamed QP rows |
 | [#2346](https://github.com/tangency-labs/solidcore/issues/2346) | a G2 setback fill beside circular rounds |
 | [#2347](https://github.com/tangency-labs/solidcore/issues/2347) | the G2 setback fill held convex |
