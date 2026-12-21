@@ -591,6 +591,204 @@ fn issue_32347_shell_chamfered_cylinder_far_from_origin() {
     );
 }
 
+/// solidcraft#32235: a block with all twelve edges rounded and hollowed closed builds far from
+/// the origin `(100000, -200000, 50000)` as it does at the origin. The shell extends each
+/// face's surface by its neighbours' reach and one wall more. Far out, a corner ball's
+/// extension measures a few `1e-12` off the length it was solved to, a rounding of
+/// coordinates near `1e5`; the ball's length test allows one rounding of its points'
+/// coordinates as well as `MEET` of the goal, so it is met. The corpus's four parts:
+/// 60 x 40 x 25 round 5 wall 3 and the 20 cube round 8 wall 2, each also at a hundredth.
+/// The 20 cube builds at both places; the 60 block only at the origin here, as it is still
+/// refused far out after its balls' length test is met (#32235 stays open for it).
+///
+/// The volumes by hand. A box rounded by `r` on every edge is its inner box `p x q x s`
+/// (each side less `2r`) swept by a ball of radius `r`:
+/// `pqs + 2r(pq + qs + sp) + pi r^2 (p + q + s) + 4/3 pi r^3`. The cavity is the same inner
+/// box swept by `r - t`, so the wall is the difference of the last three terms. For
+/// `(p, q, s) = (50, 30, 15)`, `r = 5`, `t = 3`: `2 (5 - 2) (1500 + 450 + 750) = 16200`,
+/// `pi (25 - 4) 95 = 1995 pi` and `4/3 pi (125 - 8) = 156 pi`, so `16200 + 2151 pi`. For
+/// `(4, 4, 4)`, `r = 8`, `t = 2`: `2 (8 - 6) 48 = 192`, `pi (64 - 36) 12 = 336 pi` and
+/// `4/3 pi (512 - 216) = 1184/3 pi`, so `192 + 2192/3 pi`. A hundredth scales each by 1e-6.
+#[test]
+fn issue_32235_shell_fully_rounded_block_far_from_origin() {
+    use solidcore_ops::{blend, pick, shell, Blend, CheckLevel, Corners};
+    all_fixes();
+
+    let rt = |b: &Body| -> Body {
+        let (rec, _) = b.to_record().unwrap();
+        Body::from_record(&rec, true).unwrap().0
+    };
+
+    let far = [100_000.0, -200_000.0, 50_000.0];
+    // (size, round, wall, volume) at a scale of 1, and whether it is tried far out
+    let parts = [
+        ([60.0, 40.0, 25.0], 5.0, 3.0, 16200.0 + 2151.0 * PI, false),
+        (
+            [20.0, 20.0, 20.0],
+            8.0,
+            2.0,
+            192.0 + 2192.0 / 3.0 * PI,
+            true,
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (size, round, wall, volume, far_too) in parts {
+        let places = [
+            (1.0, [0.0; 3], false),
+            (1.0, far, true),
+            (0.01, [0.0; 3], false),
+            (0.01, far, true),
+        ];
+        for (s, corner, is_far) in places {
+            if is_far && !far_too {
+                continue;
+            }
+            let [a, b, c] = size.map(|l| l * s);
+            let (r, t, want) = (round * s, wall * s, volume * s * s * s);
+            let [x, y, z] = corner;
+            let label = format!("{a} x {b} x {c} round {r} wall {t} at {corner:?}");
+            let body = make_box(corner, [a, b, c]).unwrap();
+            let (ha, hb, hc) = (0.5 * a, 0.5 * b, 0.5 * c);
+            let middles = [
+                [x + ha, y, z],
+                [x + ha, y, z + c],
+                [x + ha, y + b, z],
+                [x + ha, y + b, z + c],
+                [x, y + hb, z],
+                [x, y + hb, z + c],
+                [x + a, y + hb, z],
+                [x + a, y + hb, z + c],
+                [x, y, z + hc],
+                [x, y + b, z + hc],
+                [x + a, y, z + hc],
+                [x + a, y + b, z + hc],
+            ];
+            let edges = pick::edges(&body, &middles, 1e-3 * r).unwrap().unwrap();
+            if let Err(e) = blend(&body, Blend::Round, &edges, &[r; 12], &[], Corners::Filled) {
+                failures.push(format!("{label}: round failed: {e:?}"));
+                continue;
+            }
+            let body = rt(&body);
+            let order = body.own_order();
+            match shell(&body, &order, &[], -t) {
+                Ok(()) => {
+                    let body = rt(&body);
+                    let report = body.check(CheckLevel::All).unwrap();
+                    let got = body.volume(1e-9).unwrap();
+                    if !report.is_valid() {
+                        failures.push(format!("{label}: invalid: {}", report.text));
+                    } else if !got.is_finite() || (got - want).abs() > 1e-9 * want {
+                        failures.push(format!("{label}: vol={got:.12} vs want={want:.12}"));
+                    }
+                }
+                Err(e) => failures.push(format!("{label}: shell failed: {e:?}")),
+            }
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "#32235 failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// A wall just below the chamfer's collapse leaves a narrow conical band: its radial
+/// width is (6000 - 5999.99) / 2 = 0.005 mm. Moving the part far from the origin must keep
+/// that face (seven faces, as at the origin), a valid body, and the volume of the outer
+/// cylinder and frustum less its inset cavity.
+#[test]
+fn issue_34135_shell_thin_chamfer_far_from_origin() {
+    use solidcore_ops::{chamfer_sides_facing, pick, shell, ChamferSecond, CheckLevel};
+    all_fixes();
+
+    let pi = PI;
+    let exact_vol = |s: f64, t: f64| -> f64 {
+        let (r, h, d1, d2) = (20.0 * s, 30.0 * s, 3.0 * s, 4.0 * s);
+        let r_top_out = r - d1;
+        let v_out = pi * r * r * (h - d2)
+            + (pi * d2 / 3.0) * (r * r + r * r_top_out + r_top_out * r_top_out);
+        let (r_in, z_in) = (r - t, h - t);
+        let v_in = if t >= 6.0 * s {
+            pi * r_in * r_in * z_in
+        } else {
+            let hyp = d1.hypot(d2);
+            let r_top_in = r - d1 + (d1 - hyp) * t / d2;
+            let z_side_in = h - d2 + (d2 - hyp) * t / d1;
+            let d2_in = z_in - z_side_in;
+            pi * r_in * r_in * z_side_in
+                + (pi * d2_in / 3.0) * (r_in * r_in + r_in * r_top_in + r_top_in * r_top_in)
+        };
+        v_out - v_in
+    };
+
+    // Sanity-check the closed-form formula against the issue's exact values.
+    assert!((exact_vol(1.0, 6.0) - 7068.0 * pi).abs() < 1e-10);
+    assert!((exact_vol(1.0, 6.5) - 7489.125 * pi).abs() < 1e-10);
+
+    let rt = |b: &Body| -> Body {
+        let (rec, _) = b.to_record().unwrap();
+        Body::from_record(&rec, true).unwrap().0
+    };
+
+    let far = [100_000.0, -200_000.0, 50_000.0];
+    let cases: &[(&str, [f64; 3], f64, &[f64])] = &[
+        ("s=1000 origin", [0.0; 3], 1000.0, &[5999.99]),
+        ("s=1000 far", far, 1000.0, &[5999.99]),
+    ];
+
+    let mut failures = Vec::new();
+    for &(label, base, s, walls) in cases {
+        let (r, h, d1, d2) = (20.0 * s, 30.0 * s, 3.0 * s, 4.0 * s);
+        for &t in walls {
+            let want = exact_vol(s, t);
+            let body = make_cylinder(base, r, h).unwrap();
+            let top_rim = [base[0], base[1] + r, base[2] + h];
+            let rim_edges = pick::edges(&body, &[top_rim], 1e-3 * r).unwrap().unwrap();
+            chamfer_sides_facing(
+                &body,
+                &rim_edges,
+                d1,
+                ChamferSecond::Distance(d2),
+                [0.0, 0.0, 1.0],
+            )
+            .unwrap_or_else(|e| panic!("{label} t={t}: chamfer failed: {e:?}"));
+            let body = rt(&body);
+            let bottom = pick::faces(&body, &[base], 1e-3 * r).unwrap().unwrap();
+            let order = body.own_order();
+            match shell(&body, &order, &bottom, -t) {
+                Ok(()) => {
+                    let body = rt(&body);
+                    let report = body.check(CheckLevel::All).unwrap();
+                    if report.is_valid() {
+                        let [got_faces, _, _] = body.counts().unwrap();
+                        // The 0.005 mm conical band is #34135's case: it must stay, so the
+                        // shell keeps all seven faces at the origin and far from it.
+                        if got_faces != 7 {
+                            failures.push(format!("{label} t={t}: unexpected faces={got_faces}"));
+                        }
+                        let got = body.volume(1e-7).unwrap();
+                        if !got.is_finite() || (got - want).abs() > 1e-6 * want {
+                            failures.push(format!("{label} t={t}: vol={got:.9} vs want={want:.9}"));
+                        }
+                    } else {
+                        failures.push(format!("{label} t={t}: invalid: {}", report.text));
+                    }
+                }
+                Err(e) => failures.push(format!("{label} t={t}: shell failed: {e:?}")),
+            }
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "thin chamfer shell failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
 /// SolidCraft #32528: moving the flat face of a cut sphere (by +1 or -1) must succeed with
 /// the exact closed-form cut-sphere volume regardless of which axis direction the flat face
 /// points along (`±X`, `±Y`, `±Z`) and whether less or more than a hemisphere remains.
