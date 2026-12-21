@@ -1,1 +1,0 @@
-blend: a fillet whose G2 corners sew through the stitch checks the sewn body as the stitch made it, before its export rewrites it, so a corner kinked a hair that main refused since #28985 builds again (#32959)

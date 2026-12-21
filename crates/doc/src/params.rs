@@ -1104,7 +1104,9 @@ impl Document {
                 .collect::<Result<_>>()?
         } else {
             let mut records = split_csv(text.strip_prefix('\u{feff}').unwrap_or(text), '\n');
-            let header = csv_fields(records.next().unwrap_or_default())?;
+            let header_line = records.next().unwrap_or_default();
+            let separator = crate::csv::separator(header_line);
+            let header = csv_fields(header_line, separator)?;
             let col = |n: &str| header.iter().position(|h| h.trim().eq_ignore_ascii_case(n));
             let (Some(ni), Some(ei)) = (col("name"), col("expression").or(col("value"))) else {
                 return Err(DocError::Invalid("the CSV needs `name` and `expression` columns".into()));
@@ -1114,7 +1116,7 @@ impl Document {
                 .filter(|record| !record.trim().is_empty())
                 .take(MAX_PARAMS + 1)
                 .map(|record| {
-                    let c = csv_fields(record)?;
+                    let c = csv_fields(record, separator)?;
                     let get = |i: Option<usize>| i.and_then(|i| c.get(i)).map(|s| s.trim().to_string());
                     let comment = ci.and_then(|i| c.get(i)).cloned();
                     let favorite = match get(fi).filter(|mark| !mark.is_empty()) {
@@ -3042,8 +3044,8 @@ fn split_csv(text: &str, separator: char) -> impl Iterator<Item = &str> {
     })
 }
 
-fn csv_fields(record: &str) -> Result<Vec<String>> {
-    split_csv(record, ',')
+fn csv_fields(record: &str, separator: char) -> Result<Vec<String>> {
+    split_csv(record, separator)
         .map(|raw| {
             // `unguard` takes off the `'` an export put before a value a spreadsheet would run.
             let field = raw.trim();
