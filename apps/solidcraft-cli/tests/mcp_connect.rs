@@ -350,12 +350,39 @@ mod scratch_cleanup {
         child.wait_with_output().unwrap()
     }
 
+    // A headless server cannot capture a window, but the attempt needs a scratch path.
+    fn temporary_picture() -> Value {
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+               "params": {"name": "screenshot", "arguments": {"source": "window"}}})
+    }
+
+    #[test]
+    fn stopping_after_tool_discovery_leaves_no_scratch_folder() {
+        let (dir, mut command) = command("discovery");
+        let mut child = command.spawn().unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        for request in [initialize(), json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})] {
+            writeln!(input, "{request}").unwrap();
+            let mut line = String::new();
+            output.read_line(&mut line).unwrap();
+            let reply: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(reply["id"], request["id"]);
+            assert!(reply.get("result").is_some(), "{reply}");
+        }
+        // Keep stdin open. An abrupt stop cannot run the normal EOF cleanup.
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(scratch_folders(&dir).is_empty(), "tool discovery left a scratch folder in {dir:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn eof_removes_only_the_process_scratch_folder() {
         let (dir, command) = command("eof");
         let unrelated = dir.join("solidcraft-mcp-unrelated");
         std::fs::create_dir(&unrelated).unwrap();
-        let out = run(command, initialize());
+        let out = run(command, temporary_picture());
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert!(reply.get("result").is_some(), "{reply}");
@@ -380,7 +407,7 @@ mod scratch_cleanup {
         let (dir, mut command) = command("nonempty");
         let mut child = command.spawn().unwrap();
         let mut input = child.stdin.take().unwrap();
-        writeln!(input, "{}", initialize()).unwrap();
+        writeln!(input, "{}", temporary_picture()).unwrap();
         let mut reply = String::new();
         BufReader::new(child.stdout.take().unwrap()).read_line(&mut reply).unwrap();
         let reply: Value = serde_json::from_str(&reply).unwrap();
@@ -406,7 +433,7 @@ mod scratch_cleanup {
             let (dir, mut command) = command(if keep { "terminated-nonempty" } else { "terminated" });
             let mut child = command.spawn().unwrap();
             let mut input = child.stdin.take().unwrap();
-            writeln!(input, "{}", initialize()).unwrap();
+            writeln!(input, "{}", temporary_picture()).unwrap();
             let mut reply = String::new();
             BufReader::new(child.stdout.take().unwrap()).read_line(&mut reply).unwrap();
             let scratch = scratch_folders(&dir);
@@ -439,15 +466,7 @@ mod scratch_cleanup {
     fn failed_screenshot_scratch_folder_is_removed_without_a_path_scope() {
         let (dir, mut command) = command("screenshot");
         command.arg("--allow-any-path");
-        // A headless server cannot capture a window. The request still allocates a scratch
-        // path before the backend refuses it, without relying on a GPU or installed renderer.
-        let out = run(
-            command,
-            json!({
-                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                "params": {"name": "screenshot", "arguments": {"source": "window"}},
-            }),
-        );
+        let out = run(command, temporary_picture());
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(reply["result"]["isError"], true, "{reply}");
