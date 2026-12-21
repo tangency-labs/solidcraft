@@ -3774,9 +3774,9 @@ fn vertex_on_side(
         } else {
             body_tol
         };
-        let located = ignored(p1::classify_point_editing_disabled(
-            against_k, &query, against, vd.point, tol, true,
-        ))?;
+        let located = ignored(against_k.with_held_trim_raise_ref(|k| {
+            p1::classify_point_editing_disabled(k, &query, against, vd.point, tol, true)
+        }))?;
         if let Some(c) = located {
             if c.point_class() == PointClassType::Region {
                 if let Some(EntityRef::Region(r)) = c.object() {
@@ -3819,8 +3819,8 @@ fn probe_operands_self_intersection(
     {
         return Ok(None);
     }
-    let mut primary = primary.clone_standing_for_self_keeping_definitions()?;
-    let mut other = other.clone_standing_for_self_keeping_definitions()?;
+    let mut primary = primary.clone_for_trial_keeping_definitions()?;
+    let mut other = other.clone_for_trial_keeping_definitions()?;
     primary.set_editing_enabled(false);
     other.set_editing_enabled(false);
 
@@ -3857,11 +3857,12 @@ fn probe_operands_self_intersection(
             .with_max_face_slot(Some(original_slots))
             .with_focus_boxes(focus);
         if let Some(hit) = find_non_adjacent_crossing(kernel, operand, &options)? {
+            let [face_a, face_b] = hit.faces();
             return Ok(Some(BooleanFailure::OperandSelfIntersects {
-                face_a: hit.face_a,
-                face_b: hit.face_b,
+                face_a,
+                face_b,
                 in_other,
-                at: hit.at,
+                at: hit.point(),
             }));
         }
     }

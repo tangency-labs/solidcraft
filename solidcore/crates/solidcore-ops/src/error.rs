@@ -503,9 +503,9 @@ pub enum Error {
     LoopLeftOpen(OpenLoop),
     /// A Boolean operand self-intersects: two non-adjacent faces of that operand (`face_a`,
     /// `face_b`) cross transversely in their interiors at `at` (the kernel's
-    /// `BooleanFailure::OperandSelfIntersects`). Probed only when the Boolean already fails, so
-    /// valid operands pay nothing. The face indices are the operand's face indices in the
-    /// kernel's B-rep; `in_other` distinguishes the second operand from the first.
+    /// `BooleanFailure::OperandSelfIntersects`). The diagnostic explains a Boolean refusal.
+    /// The face indices are the operand's face indices in the kernel's B-rep. `in_other`
+    /// distinguishes the second operand from the first.
     OperandSelfIntersects {
         /// The first crossing face (lower index).
         face_a: usize,

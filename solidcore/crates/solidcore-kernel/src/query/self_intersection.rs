@@ -13,7 +13,7 @@
 //! edge and cross transversely strictly inside both trimmed faces are reported by their face
 //! ids and a point on the crossing.
 //!
-//! Deviations: bounded work ([`SelfIntersectionProbeOptions::max_pair_tests`] and
+//! Deviations: bounded work ([`SelfIntersectionProbeOptions::with_max_pair_tests`] and
 //! `MAX_CANDIDATE_PAIRS`); no recursion.
 
 use crate::curve::curve::Curve;
@@ -65,15 +65,15 @@ const DEFAULT_CRV_ANG_TOL_DEG: f64 = 15.0;
 #[non_exhaustive]
 pub struct SelfIntersectionProbeOptions {
     /// Maximum number of overlapping non-adjacent face pairs whose surfaces are intersected.
-    pub max_pair_tests: usize,
+    max_pair_tests: usize,
     /// When set, only faces whose arena index is strictly below this limit are considered
     /// (used after a Boolean begins editing, so faces added from the other operand or split
     /// copies are never read as the original operand's faces).
-    pub max_face_slot: Option<u32>,
+    max_face_slot: Option<u32>,
     /// Optional 3D boxes (for instance, the other operand's face boxes) used to prioritize
     /// candidate pairs whose joint overlap box meets the cut region before scanning the rest of
     /// the body.
-    pub focus_boxes: Vec<Extent3d>,
+    focus_boxes: Vec<Extent3d>,
 }
 
 impl Default for SelfIntersectionProbeOptions {
@@ -87,21 +87,21 @@ impl Default for SelfIntersectionProbeOptions {
 }
 
 impl SelfIntersectionProbeOptions {
-    /// Sets [`Self::max_pair_tests`].
+    /// Sets the maximum number of pairs sent to surface intersection.
     #[must_use]
     pub fn with_max_pair_tests(mut self, max_pair_tests: usize) -> Self {
         self.max_pair_tests = max_pair_tests;
         self
     }
 
-    /// Sets [`Self::max_face_slot`].
+    /// Sets the exclusive upper bound on the face slots considered.
     #[must_use]
     pub fn with_max_face_slot(mut self, max_face_slot: Option<u32>) -> Self {
         self.max_face_slot = max_face_slot;
         self
     }
 
-    /// Sets [`Self::focus_boxes`].
+    /// Sets the boxes whose overlapping pairs get priority.
     #[must_use]
     pub fn with_focus_boxes(mut self, focus_boxes: Vec<Extent3d>) -> Self {
         self.focus_boxes = focus_boxes;
@@ -114,15 +114,29 @@ impl SelfIntersectionProbeOptions {
 #[non_exhaustive]
 pub struct FaceSelfIntersection {
     /// The first face (lower arena index).
-    pub face_a: FaceId,
+    face_a: FaceId,
     /// The second face (higher arena index).
-    pub face_b: FaceId,
+    face_b: FaceId,
     /// A point on the transverse crossing in the B-rep's coordinate frame.
-    pub at: Point3,
+    at: Point3,
+}
+
+impl FaceSelfIntersection {
+    /// The two crossing faces, in ascending arena index order.
+    #[must_use]
+    pub const fn faces(self) -> [FaceId; 2] {
+        [self.face_a, self.face_b]
+    }
+
+    /// A point on the crossing in the B-rep's coordinate frame.
+    #[must_use]
+    pub const fn point(self) -> Point3 {
+        self.at
+    }
 }
 
 /// Loose 3D bounding boxes of `brep`'s faces (up to `max_face_slot` when set), for building
-/// [`SelfIntersectionProbeOptions::focus_boxes`] from the other Boolean operand.
+/// [`SelfIntersectionProbeOptions::with_focus_boxes`] from the other Boolean operand.
 ///
 /// # Errors
 ///

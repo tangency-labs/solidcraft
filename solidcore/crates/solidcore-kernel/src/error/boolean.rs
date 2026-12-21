@@ -272,9 +272,8 @@ pub enum BooleanFailure {
     /// The two entities whose relation is to be removed are not related to each other.
     NotRelatedPair,
     /// An operand of the Boolean self-intersects: two non-adjacent faces of that operand
-    /// (`face_a`, `face_b`) cross transversely in their interiors at `at`. Checked only on
-    /// paths where the Boolean already fails, so valid operands pay nothing. Class
-    /// `invalid_input`; status `SM_ERR`.
+    /// (`face_a`, `face_b`) cross transversely in their interiors at `at`. The crossing is
+    /// evidence attached to a Boolean refusal. Class `invalid_input`, status `SM_ERR`.
     OperandSelfIntersects {
         /// The first crossing face (lower index) of the self-intersecting operand.
         face_a: FaceId,

@@ -1267,9 +1267,8 @@ fn merge_boolean_with_driver_in(
 }
 
 /// On a Boolean refusal path, runs a bounded probe for non-adjacent crossing faces on the
-/// surviving operands (restricted to original face slots so mixed or split faces are never
-/// misread). Returns `OperandSelfIntersects` when a crossing is proved, otherwise `err`
-/// unchanged.
+/// surviving operand faces. Restrict the search to the original face slots. A split can narrow
+/// the trim in one of those slots, so a failed probe on the survivors leaves `err` unchanged.
 fn maybe_operand_self_intersects(
     k: &Kernel,
     err: SolidError,
@@ -1303,7 +1302,9 @@ fn maybe_operand_self_intersects(
         .map(|b| face_boxes(k, b, Some(other_orig_slots), MAX_FOCUS_BOXES))
     {
         Some(Ok(boxes)) => boxes,
-        Some(Err(cancel)) if cancel.is_cancelled() => return cancel,
+        Some(Err(cancel)) if matches!(cancel.root_cause(), SolidError::Cancelled { .. }) => {
+            return cancel;
+        }
         None | Some(Err(_)) => Vec::new(),
     };
     let focus_other = match primary
@@ -1311,7 +1312,9 @@ fn maybe_operand_self_intersects(
         .map(|b| face_boxes(k, b, Some(primary_orig_slots), MAX_FOCUS_BOXES))
     {
         Some(Ok(boxes)) => boxes,
-        Some(Err(cancel)) if cancel.is_cancelled() => return cancel,
+        Some(Err(cancel)) if matches!(cancel.root_cause(), SolidError::Cancelled { .. }) => {
+            return cancel;
+        }
         None | Some(Err(_)) => Vec::new(),
     };
 
@@ -1332,17 +1335,20 @@ fn maybe_operand_self_intersects(
         brep.set_editing_enabled(edit);
         match probed {
             Ok(Some(hit)) => {
+                let [face_a, face_b] = hit.faces();
                 return SolidError::boolean(
                     OP_BOOLEAN,
                     BooleanFailure::OperandSelfIntersects {
-                        face_a: hit.face_a,
-                        face_b: hit.face_b,
+                        face_a,
+                        face_b,
                         in_other,
-                        at: hit.at,
+                        at: hit.point(),
                     },
                 );
             }
-            Err(cancel) if cancel.is_cancelled() => return cancel,
+            Err(cancel) if matches!(cancel.root_cause(), SolidError::Cancelled { .. }) => {
+                return cancel;
+            }
             Ok(None) | Err(_) => {}
         }
     }

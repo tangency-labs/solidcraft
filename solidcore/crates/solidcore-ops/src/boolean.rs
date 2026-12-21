@@ -205,11 +205,10 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
         sized_tolerances(k, &mut ca, &mut cb)?;
         matched_tolerances(k, &mut ca, &mut cb)?;
         let primary_orig_slots = ca
-            .face_list()
-            .iter()
-            .map(|f| f.index().saturating_add(1))
-            .max()
-            .unwrap_or(0);
+            .faces()
+            .ids()
+            .next_back()
+            .map_or(0, |f| f.index().saturating_add(1));
         let witnesses = Witnesses::of(k, &ca, &cb, op, expect)?;
         let res = if op == BooleanOp::Union {
             sm::boolean_union_constrained(k, ca, cb).map(|body| (body, None))
@@ -340,25 +339,27 @@ fn diagnose_exhausted_retry(k: &Kernel, a: &Body, b: &Body, original: SolidError
     const MAX_FOCUS_BOXES: usize = 64;
     for (body, peer, in_other) in [(a, b, false), (b, a, true)] {
         let hit = (|| {
-            let mut operand =
-                read_locked(body, |b| b.clone_standing_for_self_keeping_definitions())?;
+            let mut operand = read_locked(body, |b| b.clone_for_trial_keeping_definitions())?;
             let focus = read_locked(peer, |b| face_boxes(k, b, None, MAX_FOCUS_BOXES))?;
             let options = SelfIntersectionProbeOptions::default().with_focus_boxes(focus);
             find_non_adjacent_crossing(k, &mut operand, &options)
         })();
         match hit {
             Ok(Some(hit)) => {
+                let [face_a, face_b] = hit.faces();
                 return SolidError::boolean(
                     "boolean::api_brep::boolean",
                     BooleanFailure::OperandSelfIntersects {
-                        face_a: hit.face_a,
-                        face_b: hit.face_b,
+                        face_a,
+                        face_b,
                         in_other,
-                        at: hit.at,
+                        at: hit.point(),
                     },
                 );
             }
-            Err(error @ SolidError::Cancelled { .. }) => return error,
+            Err(error) if matches!(error.root_cause(), SolidError::Cancelled { .. }) => {
+                return error;
+            }
             Ok(None) | Err(_) => {}
         }
     }
@@ -464,11 +465,10 @@ fn intersect_pair(
     sized_tolerances(k, &mut a, &mut b)?;
     matched_tolerances(k, &mut a, &mut b)?;
     let primary_orig_slots = a
-        .face_list()
-        .iter()
-        .map(|f| f.index().saturating_add(1))
-        .max()
-        .unwrap_or(0);
+        .faces()
+        .ids()
+        .next_back()
+        .map_or(0, |f| f.index().saturating_add(1));
     let witnesses = Witnesses::of(k, &a, &b, BooleanOp::Intersect, expect)?;
     let res = sm::boolean_with_empty_crossing_diagnostic(k, a, b, operation(BooleanOp::Intersect));
     finish_or_refute_empty(k, res, witnesses, expect, contract, primary_orig_slots)
@@ -518,12 +518,15 @@ fn finish_or_refute_empty(
             Ok(done)
         }
         Err((err @ (Error::NotSolid | Error::NotSolidBecause(..)), mut refused)) => {
-            if let Some(failure) =
-                probe_not_solid_operands(k, &mut refused, primary_orig_slots, &mut witnesses)?
-            {
-                return Err(SolidError::boolean("boolean::api_brep::boolean", failure));
+            match probe_not_solid_operands(k, &mut refused, primary_orig_slots, &mut witnesses) {
+                Ok(Some(failure)) => {
+                    Err(SolidError::boolean("boolean::api_brep::boolean", failure))
+                }
+                Err(cancel) if matches!(cancel.root_cause(), SolidError::Cancelled { .. }) => {
+                    Err(cancel)
+                }
+                Ok(None) | Err(_) => Ok(Done::Refused(err)),
             }
-            Ok(Done::Refused(err))
         }
         Err((err, _)) => Ok(Done::Refused(err)),
     }
@@ -553,11 +556,12 @@ fn probe_not_solid_operands(
         .with_max_face_slot(Some(primary_orig_slots))
         .with_focus_boxes(focus_primary);
     if let Some(hit) = find_non_adjacent_crossing(k, result, &opts)? {
+        let [face_a, face_b] = hit.faces();
         return Ok(Some(BooleanFailure::OperandSelfIntersects {
-            face_a: hit.face_a,
-            face_b: hit.face_b,
+            face_a,
+            face_b,
             in_other: false,
-            at: hit.at,
+            at: hit.point(),
         }));
     }
     // Check any saved copy of the second operand (`Subtract` holds `b` at index 0; `Intersect`
@@ -567,11 +571,12 @@ fn probe_not_solid_operands(
         let opts =
             SelfIntersectionProbeOptions::default().with_max_pair_tests(DEFAULT_MAX_PAIR_TESTS);
         if let Some(hit) = find_non_adjacent_crossing(k, &mut check.against, &opts)? {
+            let [face_a, face_b] = hit.faces();
             return Ok(Some(BooleanFailure::OperandSelfIntersects {
-                face_a: hit.face_a,
-                face_b: hit.face_b,
+                face_a,
+                face_b,
                 in_other,
-                at: hit.at,
+                at: hit.point(),
             }));
         }
     }
@@ -591,7 +596,7 @@ struct WitnessCheck {
 struct Witnesses(Vec<WitnessCheck>);
 
 impl Witnesses {
-    fn of(k: &mut Kernel, a: &Brep, b: &Brep, op: BooleanOp, expect: Expect) -> KernelResult<Self> {
+    fn of(k: &Kernel, a: &Brep, b: &Brep, op: BooleanOp, expect: Expect) -> KernelResult<Self> {
         if !expect.solid() {
             return Ok(Self(Vec::new()));
         }
@@ -604,7 +609,7 @@ impl Witnesses {
         for &(from, against, material) in pairs {
             held.push(WitnessCheck {
                 points: vertices(k, from)?,
-                against: brep_copy(k, against)?,
+                against: against.clone_for_trial_keeping_definitions()?,
                 material,
             });
         }
