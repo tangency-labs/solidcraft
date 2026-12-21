@@ -3135,6 +3135,47 @@ fn project_to_surface_past_the_face_s_edge_goes_on_along_its_surface() {
     assert!(error.contains("past_edge"), "{error}");
 }
 
+/// Past the face's edge, a part of the curve the body itself hides stays hidden (#34823). A wall
+/// x 0..30, z 0..10 with its front at y = 10 and a window x 12..18, z 2..8 through it; an arm of
+/// the same body stands before it at y 4..7 over x 20..30. The line z = 5, x -5..35 at y = 0,
+/// projected along y, meets the wall left of the window (x 0..12) and right of it (x 18..30),
+/// where the arm hides it. Its continuation along the wall's plane would run through the hidden
+/// part, so the part seen stands alone, x 0..12, and is reported as cut. Without the arm the
+/// whole line is given, x -5..35.
+#[test]
+fn project_to_surface_past_the_edge_keeps_a_hidden_part_hidden() {
+    for (arm, want) in [(true, [0.0, 12.0]), (false, [-5.0, 35.0])] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 30, "width": 10, "height": 10, "corner": [0, 10, 0], "body_name": "W"}));
+        let mut add = |operation: &str, corner: [f64; 3], size: [f64; 3]| {
+            run(
+                &mut s,
+                "solid.box",
+                json!({"length": size[0], "width": size[1], "height": size[2], "corner": corner, "operation": operation, "targets": ["W"]}),
+            );
+        };
+        add("cut", [12.0, 5.0, 2.0], [6.0, 20.0, 6.0]);
+        if arm {
+            add("join", [30.0, 4.0, 0.0], [2.0, 16.0, 10.0]);
+            add("join", [20.0, 4.0, 0.0], [10.0, 3.0, 10.0]);
+        }
+        let src = run(&mut s, "sketch.create", json!({"plane": "XZ"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.line", json!({"points": [[-5, -5], [35, -5]], "ids": ["l"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": 60}));
+        let curves = json!([{"sketch": src, "curve": "l"}]);
+        let r = run(&mut s, "sketch.project_to_surface", json!({"curves": curves, "face": [6, 10, 1], "past_edge": true}));
+        assert_eq!(r.get("cut_at_edge").is_some(), arm, "{r}");
+        let st = s.model.state();
+        let sk = &st.sketch(s.active_sketch.unwrap()).unwrap().sketch;
+        assert_eq!(sk.wires.len(), 1, "arm {arm}: {:?}", sk.wires.iter().map(|w| &w.pts).collect::<Vec<_>>());
+        let w = &sk.wires[0].pts;
+        let mut x = [w.first().unwrap().x, w.last().unwrap().x];
+        x.sort_by(f64::total_cmp);
+        assert!((x[0] - want[0]).abs() < 1e-3 && (x[1] - want[1]).abs() < 1e-3, "arm {arm}: {x:?} vs {want:?}");
+    }
+}
+
 /// Project to Surface from a sketch inside the body: a circle drawn on the XZ plane through the
 /// middle of a vertical cylinder lands on the side of the wall that was picked. The projecting
 /// lines cross the wall on both sides; the first hit is counted from the circle, not from outside

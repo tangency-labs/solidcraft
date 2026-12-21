@@ -2253,6 +2253,65 @@ fn a_projection_past_a_round_wall_s_edge_stops_where_the_wall_turns_away() {
     assert!(!p.cut, "a fold is no cut");
 }
 
+/// The parabola y = 100 (x - 6)² from x = 0 to 10 at z = 10 (as a Bézier: (0, 3600), (5, -2400),
+/// (10, 1600)) projected along -z onto the flat sheet x 0..6.5, y 0..100 at z = 0. On the sheet
+/// it runs from x = 5 (y = 100) through its vertex to x = 6.5; its tangent swings from one side
+/// of y to the other within a fiftieth of its length, but a plane never folds, so continued it
+/// goes on to both its ends, (0, 3600) and (10, 1600), and is not cut.
+#[test]
+fn a_sharp_turn_of_the_source_on_a_plane_is_no_fold() {
+    let b = planar_faces(&polygon(&[
+        [0.0, 0.0, 0.0],
+        [6.5, 0.0, 0.0],
+        [6.5, 100.0, 0.0],
+        [0.0, 100.0, 0.0],
+    ]))
+    .unwrap();
+    let (_, order) = b.to_record().unwrap();
+    let seg = [Curve::Nurbs {
+        degree: 2,
+        points: vec![
+            [0.0, 3600.0, 10.0, 1.0],
+            [5.0, -2400.0, 10.0, 1.0],
+            [10.0, 1600.0, 10.0, 1.0],
+        ],
+        knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+    }];
+    let pieces = project_curves_past_face(&b, &order, 0, &seg, [0.0, 0.0, -1.0], 1e-6).unwrap();
+    assert_eq!(pieces.len(), 1, "{pieces:?}");
+    let mut ends = curve_ends(&pieces[0].whole.as_ref().expect("continued").0);
+    ends.sort_by(|p, q| p[0].total_cmp(&q[0]));
+    for (got, want) in ends.iter().zip([[0.0, 3600.0, 0.0], [10.0, 1600.0, 0.0]]) {
+        assert!(
+            got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-5),
+            "{got:?} vs {want:?}"
+        );
+    }
+    assert!(!pieces[0].cut, "it reaches both ends");
+}
+
+/// A line of length 1 (x = 4, y = 5, z 1..2) projected 80 degrees off square onto the flat sheet
+/// 0..10 square at z = 0: a point at height z lands at x = 4 + z tan 80°, so it runs from
+/// x = 9.671 on the sheet to 15.343, 5.671 long, more than five times the line. A plane has no
+/// limit to be cut at.
+#[test]
+fn a_projection_far_off_square_onto_a_plane_reaches_its_end() {
+    let b = planar_faces(&square(0.0, 0.0, 10.0, 0.0)).unwrap();
+    let (_, order) = b.to_record().unwrap();
+    let seg = [line([4.0, 5.0, 1.0], [4.0, 5.0, 2.0])];
+    let (sin, cos) = (80.0 * PI / 180.0).sin_cos();
+    let pieces = project_curves_past_face(&b, &order, 0, &seg, [sin, 0.0, -cos], 1e-6).unwrap();
+    assert_eq!(pieces.len(), 1, "{pieces:?}");
+    let [p, q] = curve_ends(&pieces[0].whole.as_ref().expect("continued").0);
+    let (lo, hi) = (p[0].min(q[0]), p[0].max(q[0]));
+    let tan = sin / cos;
+    assert!(
+        (lo - (4.0 + tan)).abs() < 1e-5 && (hi - (4.0 + 2.0 * tan)).abs() < 1e-5,
+        "{lo} {hi}"
+    );
+    assert!(!pieces[0].cut, "it reaches the line's end");
+}
+
 /// A line at x = 0, y = 40 from z = 5 up to z = 30 projected along -y onto the cone wall from
 /// radius 20 at z = 0 to radius 10 at z = 10 (apex at z = 20) meets it where y = 20 - z. Past the
 /// wall's top it goes on along the cone, but a cone is never continued past its apex: it stops

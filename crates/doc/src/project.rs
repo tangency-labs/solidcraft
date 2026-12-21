@@ -1597,8 +1597,8 @@ fn edge_section(body: &crate::ModelBody, e: usize, plane: &Plane) -> Result<Edge
 ///
 /// With `past_edge` (#34823), each curve that runs past the face's edge is continued on the face's
 /// surface beyond it until the curve ends (`crate::kernel::project_past_face`): the pieces on the
-/// face are judged as without it, and where one is kept, the continuation that holds it stands for
-/// it. The last value says whether a continuation stopped short of its curve's end, where the
+/// face are judged as without it, and where all a continuation holds are
+/// kept, it stands for them. The last value says whether a continuation stopped short of its curve's end, where the
 /// surface could not be continued further (always false without `past_edge`).
 #[allow(clippy::too_many_arguments)]
 fn projected_wires(
@@ -1659,14 +1659,26 @@ fn past_face_wires(
     let mut curves = Vec::new();
     let mut cut = false;
     for piece in crate::kernel::project_past_face(&target.body, at, &ss.plane, segs, toward)? {
+        let made = piece.on_face.len();
         let kept = first_hits(target, face, piece.on_face.into_iter().map(smooth).collect(), toward, &ss.plane)?;
         if kept.is_empty() {
             continue;
         }
-        cut |= piece.cut;
         match piece.whole {
-            Some(whole) => curves.push(smooth(whole)),
-            None => curves.extend(kept),
+            Some(whole) if kept.len() == made => {
+                curves.push(smooth(whole));
+                cut |= piece.cut;
+            }
+            // Something of the body hides a part of the curve from the projection: the parts seen
+            // stand as they are, since the continuation would bring the hidden one back.
+            Some(_) => {
+                curves.extend(kept);
+                cut = true;
+            }
+            None => {
+                curves.extend(kept);
+                cut |= piece.cut;
+            }
         }
     }
     let (wires, exact) = joined_wires(curves, size * 1e-6)?;

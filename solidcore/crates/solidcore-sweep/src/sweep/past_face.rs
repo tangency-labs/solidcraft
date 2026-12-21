@@ -14,7 +14,9 @@
 //! along the source, onto the far side; it stops there. The fold is found on the curve alone:
 //! the projected curve is `P(t) = C(u(t)) + v(t) d` (`C` the source, `d` the direction), so
 //! its tangent square to `d` is `C'(u) u'(t)` made square to `d`, and it reverses exactly where
-//! `u'` changes sign. It is sampled for a reversal between neighbours and bisected.
+//! `u'` changes sign, passing through zero there. It is sampled for a reversal between
+//! neighbours and bisected; a source that itself turns sharply between two samples reverses it
+//! too, but its tangent does not pass through zero, which tells the two apart.
 //!
 //! A continuation that ends neither at the end of the source (its point on the projecting
 //! line through one of the source's ends) nor at a fold was cut by the extension's own limit
@@ -35,7 +37,7 @@ use crate::kernel::Kernel;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::surface::extend::Continuity;
 use crate::surface::side::BoxSide;
-use crate::surface::surface::Surface;
+use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p1::{create_parallel_projection_curves, ParallelProjectionOptions};
 use crate::topology::face::p2 as face_p2;
 use crate::topology::{Brep, FaceId};
@@ -44,10 +46,17 @@ use crate::topology::{Brep, FaceId};
 pub const OP: &str = "sweep::past_face";
 
 /// Samples along a projected curve, looking for the point nearest a piece's middle and for a
-/// fold. A fold reverses the tangent between two neighbours only if the source turns less
-/// than a quarter turn between them; 256 samples hold that for any source turning less than
-/// 64 quarter turns (16 full turns) along its projection.
+/// fold.
 const SAMPLES: usize = 256;
+
+/// The share of a projected curve's tangent left square to the projection at a bracketed
+/// reversal, under which it is a fold: at a fold none is, bracketed to rounding; at a sharp turn
+/// of the source it is the slope the surface has there, over this down to 0.06 degrees off the
+/// projection.
+const FOLD: f64 = 1e-3;
+
+/// The sharp turns of the source followed between two neighbouring samples.
+const TURNS: usize = 16;
 
 /// Golden-section and bisection steps: each narrows the bracket by at least 0.618, so 80
 /// steps take a span of 1 below 1e-16 of it.
@@ -227,7 +236,7 @@ fn continued_projections(
     let Some(surface) = face_p2::surface(b, face)?.cloned() else {
         return Ok(None);
     };
-    let reach = reach(k, curve)?;
+    let reach = reach(k, curve, &surface, dir)?;
     // a reach not past the tolerance (or not a number) has nothing to extend
     if reach.partial_cmp(&tolerance) != Some(core::cmp::Ordering::Greater) {
         return Ok(None);
@@ -276,11 +285,13 @@ fn extended(k: &Kernel, surface: &Surface, reach: f64) -> Result<Option<Surface>
     }
 }
 
-/// How far past the face's box to extend its surface: four times the diagonal of the box of
-/// the source's sampled points. The part of the projection past the face is no longer than the
-/// source times the stretch of its slope on the surface; four covers slopes up to 75 degrees
-/// off square, and steeper ones end at the extension's limit, reported as cut.
-fn reach(k: &Kernel, curve: &Curve) -> Result<f64> {
+/// How far past the face's box to extend its surface: the diagonal of the box of the source's
+/// sampled points, times how far the projection stretches a length onto the surface. Onto a
+/// plane whose unit normal is at angle `a` to `dir` that is at most `1 / cos a`, at any slope
+/// (one tenth more covers the box's sampling). On other surfaces the slope changes along the
+/// curve: four, which covers slopes up to 75 degrees off square, and steeper ones end at the
+/// extension's limit, reported as cut.
+fn reach(k: &Kernel, curve: &Curve, surface: &Surface, dir: Vec3) -> Result<f64> {
     let ivl = curve.natural_interval();
     let mut lo = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
     let mut hi = Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
@@ -289,7 +300,21 @@ fn reach(k: &Kernel, curve: &Curve) -> Result<f64> {
         lo = Vec3::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
         hi = Vec3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
     }
-    Ok(4.0 * (hi - lo).length())
+    let slope = plane_normal(surface).map_or(0.0, |n| 1.1 / n.dot(dir).abs());
+    let stretch = if slope.is_finite() {
+        slope.max(4.0)
+    } else {
+        4.0
+    };
+    Ok(stretch * (hi - lo).length())
+}
+
+/// The unit normal of `surface` where it is a plane.
+fn plane_normal(surface: &Surface) -> Option<Vec3> {
+    match surface.kind() {
+        SurfaceKind::Plane(p) => unit(p.evaluate_normal()),
+        _ => None,
+    }
 }
 
 /// Parameter `i` of `n` equal steps over `ivl`.
@@ -356,9 +381,51 @@ fn nearest_on(k: &Kernel, c: &Curve, p: Point3) -> Result<(f64, f64)> {
 
 /// The tangent of `c` at `t` made square to unit `dir`.
 fn across(k: &Kernel, c: &Curve, t: f64, dir: Vec3) -> Result<Vec3> {
+    Ok(across_of(k, c, t, dir)?.0)
+}
+
+/// [`across`], and the share of the tangent's length it is (0 where the curve has no tangent).
+fn across_of(k: &Kernel, c: &Curve, t: f64, dir: Vec3) -> Result<(Vec3, f64)> {
     let d = c.evaluate(k, t, 1, false, false)?;
     let v = d.get(1).copied().unwrap_or_default();
-    Ok(v - dir * v.dot(dir))
+    let w = v - dir * v.dot(dir);
+    let share = w.length() / v.length();
+    Ok((w, if share.is_finite() { share } else { 0.0 }))
+}
+
+/// Where the tangent of `c` square to `dir` turns back between `a` (`wa` there) and `b`: the last
+/// parameter before it, bisected, and what the turn is.
+fn turn_back(k: &Kernel, c: &Curve, dir: Vec3, a: f64, wa: Vec3, b: f64) -> Result<(f64, Turn)> {
+    let (mut a, mut wa, mut b) = (a, wa, b);
+    for _ in 0..NARROWING {
+        let m = 0.5 * (a + b);
+        let wm = across(k, c, m, dir)?;
+        if wm.dot(wa) > 0.0 {
+            a = m;
+            wa = wm;
+        } else {
+            b = m;
+        }
+    }
+    let ((_, before), (past, after)) = (across_of(k, c, a, dir)?, across_of(k, c, b, dir)?);
+    let turn = if before > FOLD && after > FOLD {
+        Turn::Source {
+            at: b,
+            across: past,
+        }
+    } else {
+        Turn::Fold
+    };
+    Ok((a, turn))
+}
+
+/// What a reversal of the tangent square to the projection is ([`turn_back`]).
+enum Turn {
+    /// The surface turns away: the projection turns back along the source.
+    Fold,
+    /// The source itself turns, and the projection goes on with it from `at`, its tangent there
+    /// square to the projection `across`.
+    Source { at: f64, across: Vec3 },
 }
 
 /// The stretch of `c` round `t` that keeps to one side of its surface seen along `dir`: out to
@@ -377,19 +444,21 @@ fn stretch(k: &Kernel, c: &Curve, t: f64, dir: Vec3) -> Result<Option<(Extent1d,
         for i in 1..=SAMPLES {
             let s = param(Extent1d::from_raw(t, end), i, SAMPLES);
             let w = across(k, c, s, dir)?;
-            if w.dot(prev.1) <= 0.0 {
-                // bisect between the last sample on this side of the fold and the first past it
-                let (mut a, mut wa, mut b) = (prev.0, prev.1, s);
-                for _ in 0..NARROWING {
-                    let m = 0.5 * (a + b);
-                    let wm = across(k, c, m, dir)?;
-                    if wm.dot(wa) > 0.0 {
-                        a = m;
-                        wa = wm;
-                    } else {
-                        b = m;
-                    }
+            // past each sharp turn of the source between the last sample and this one
+            let mut fold = None;
+            for _ in 0..TURNS {
+                if w.dot(prev.1) > 0.0 {
+                    break;
                 }
+                match turn_back(k, c, dir, prev.0, prev.1, s)? {
+                    (a, Turn::Fold) => {
+                        fold = Some(a);
+                        break;
+                    }
+                    (_, Turn::Source { at, across }) => prev = (at, across),
+                }
+            }
+            if let Some(a) = fold {
                 if let (Some(e), Some(f)) = (ends.get_mut(side), folded.get_mut(side)) {
                     *e = a;
                     *f = true;
