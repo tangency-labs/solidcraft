@@ -2013,6 +2013,11 @@ fn do_stitching(
 /// topology of `faces` when given; `None` entries are skipped) within
 /// `xsect_tol_3d`, with spine edges allowed when `allow_spine_edges`.
 ///
+/// Not upstream: each edge the stitch joined covers its UV trims when it ends
+/// ([`eu3::cover_joined_trims`]). The stitch itself covers only the faces without a trim
+/// ([`eu3::cover_joined_faces`]), and [`crate::topology::brep::p5::stitch_and_orient`], whose
+/// orientation rewrites the trims, covers them after it; here no orientation follows.
+///
 /// # Errors
 ///
 /// Those of the face queries and the stitcher; [`SolidError::Unported`] while the
@@ -2026,7 +2031,10 @@ pub fn stitch_faces(
     faces: Option<&[Option<FaceId>]>,
     allow_spine_edges: bool,
 ) -> Result<StitchOutcome> {
-    stitch_faces_with_identity(k, b, xsect_tol_3d, faces, allow_spine_edges, None)
+    let raises = super::p5::StitchRaises::before(b);
+    let outcome = stitch_faces_with_identity(k, b, xsect_tol_3d, faces, allow_spine_edges, None)?;
+    eu3::cover_joined_trims(k, b, &raises.joined(b))?;
+    Ok(outcome)
 }
 
 pub(crate) fn stitch_faces_with_identity(
