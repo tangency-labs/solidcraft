@@ -1043,6 +1043,14 @@ impl PolyRegion {
 /// beside the flat would otherwise run for hours and ask for gigabytes.
 pub const MAX_PERFORATION_HOLES: f64 = 1_000_000.0;
 
+/// The refusal for a field that lays out more holes than [`MAX_PERFORATION_HOLES`].
+pub fn perforation_too_many() -> String {
+    format!(
+        "a perforation with this pitch lays out too many holes for one sheet, which takes {:.0}: give it a wider pitch, or an outline that covers less of the flat",
+        MAX_PERFORATION_HOLES
+    )
+}
+
 /// An upper bound on how many holes the field `p` lays out on the flat `regions`: the rows and
 /// columns of its grid over the flat's bounding box, or the outline's part of it. It counts what
 /// the grid walks, so a hole kept clear of the edges or the cut-outs is counted too.
