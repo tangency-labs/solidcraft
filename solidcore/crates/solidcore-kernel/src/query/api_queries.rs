@@ -1026,13 +1026,16 @@ const AREA_SPACING_ROUNDS: usize = 40;
 
 /// Points on every face of `brep`, about `spacing` apart, each with the area of its face it
 /// stands for (not upstream): each face is opened on its upward use
-/// ([`TrimmedFace`](crate::topology::face::p4::TrimmedFace)), its parameter box cut so that no
-/// piece is longer on the surface than `spacing` either way
-/// ([`TrimmedFace::parameter_lengths`](crate::topology::face::p4::TrimmedFace::parameter_lengths)),
-/// and the middle of each piece inside the trims taken with its area by the midpoint rule
+/// ([`TrimmedFace`](crate::topology::face::p4::TrimmedFace)), its parameter box cut into pieces
+/// about `spacing` long on the surface either way, by the lengths
+/// [`TrimmedFace::parameter_lengths`](crate::topology::face::p4::TrimmedFace::parameter_lengths)
+/// estimates from samples (a sampling choice, not a bound), and the middle of each piece inside
+/// the trims taken with its area by the midpoint rule
 /// ([`TrimmedFace::area_samples`](crate::topology::face::p4::TrimmedFace::area_samples)). Where
 /// that cutting would give more than `max` pieces, the spacing grows until it gives at most
-/// `max` (every face still gets at least one point a span). Every point is the surface's own,
+/// `max`, or until it is as long as the longest face, where each face is one piece. A line
+/// across a face gives one point more than its share for each further span its trims cut it
+/// into, and every face that can be sampled gives at least one point. Every point is the surface's own,
 /// evaluated at its parameters, not a point of a mesh. A face that cannot be opened, cut or
 /// evaluated gives none and is listed in [`AreaSamples::unsampled`].
 ///
@@ -1061,9 +1064,9 @@ pub fn area_samples(k: &Kernel, brep: &mut Brep, spacing: f64, max: usize) -> Re
     for &f in &faces {
         k.check_cancelled(OP)?;
         let measured = match face::upward_faceuse(brep, f)? {
-            Some(fu) => {
-                ignored(TrimmedFace::new(k, brep, f, fu).and_then(|face| face.parameter_lengths()))?
-            }
+            Some(fu) => unsampled_or(
+                TrimmedFace::new(k, brep, f, fu).and_then(|face| face.parameter_lengths()),
+            )?,
             None => None,
         };
         lengths.push(measured);
@@ -1077,13 +1080,23 @@ pub fn area_samples(k: &Kernel, brep: &mut Brep, spacing: f64, max: usize) -> Re
             .sum()
     };
     let most = max as f64;
-    let mut h = spacing;
+    // At a spacing as long as the longest face, every face is one piece: the spacing never needs
+    // to grow past it.
+    let longest = lengths
+        .iter()
+        .flatten()
+        .flatten()
+        .fold(0.0f64, |a, l| a.max(*l));
+    // A face lu by lv long needs at least lu lv / h² pieces: the spacing at which the faces' sum
+    // of those reaches `most` is where the search starts, never below the one asked for.
+    let least: f64 = lengths.iter().flatten().map(|[lu, lv]| lu * lv).sum();
+    let mut h = spacing.max((least / most).sqrt()).min(longest.max(spacing));
     for _ in 0..AREA_SPACING_ROUNDS {
         let n = total(h);
-        if n <= most {
+        if n <= most || h >= longest {
             break;
         }
-        h *= (n / most).sqrt() * 1.02;
+        h = (h * (n / most).sqrt() * 1.02).min(longest);
     }
     let mut points = Vec::new();
     let mut unsampled = Vec::new();
@@ -1092,7 +1105,7 @@ pub fn area_samples(k: &Kernel, brep: &mut Brep, spacing: f64, max: usize) -> Re
         let made = match (measured, face::upward_faceuse(brep, f)?) {
             (Some([lu, lv]), Some(fu)) => {
                 let counts = [pieces(*lu, h) as u32, pieces(*lv, h) as u32];
-                ignored(
+                unsampled_or(
                     TrimmedFace::new(k, brep, f, fu).and_then(|mut face| face.area_samples(counts)),
                 )?
             }
@@ -1110,6 +1123,17 @@ pub fn area_samples(k: &Kernel, brep: &mut Brep, spacing: f64, max: usize) -> Re
         points,
         unsampled,
     })
+}
+
+/// A face's answer for [`area_samples`]: `None` (the face is unsampled) where the kernel cannot
+/// open, cut or evaluate it, its trims among them ([`SolidError::FaceTrimsUnavailable`]); the
+/// errors that are no answer about the face propagate ([`crate::error::native_failure`]):
+/// cancellation, an exhausted budget, an unported step, a port defect, a stale id.
+fn unsampled_or<T>(r: Result<T>) -> Result<Option<T>> {
+    match r {
+        Err(SolidError::FaceTrimsUnavailable { .. }) => Ok(None),
+        r => crate::error::native_failure(r),
+    }
 }
 
 /// The first point of [`material_points`]' probe from `p` along `n` (either way) that lies in a
