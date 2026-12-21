@@ -216,24 +216,29 @@ fn exhausted(limit: &str, allowed: u64) -> String {
     }
 }
 
+/// A capability name, supported version, and the WIT interfaces it grants.
+pub type CapabilityDefinition = (&'static str, (u32, u32), &'static [&'static str]);
+
 /// The capabilities this host serves, as name and `major.minor`. Each is a set of WIT interfaces
 /// a plugin names in its manifest's `capabilities` list. While a major version is 0, a minor
 /// version may break the one before it, so 0.x matches only the same minor.
-pub const CAPABILITIES: &[(&str, (u32, u32))] = &[
-    ("commands", (0, 2)),
-    ("design", (0, 1)),
-    ("dialog", (0, 1)),
-    ("evaluate", (0, 2)),
-    ("folders", (0, 1)),
-    ("formats", (0, 2)),
-    ("forms", (0, 1)),
-    ("host", (0, 1)),
-    ("screen", (0, 1)),
-    ("shaders", (0, 2)),
-    ("storage", (0, 1)),
-    ("themes", (0, 1)),
-    ("ui", (0, 1)),
-    ("user-storage", (0, 1)),
+/// Add each new capability and its interface membership here. Older supported minors
+/// share the same membership; capability versions are independent of WIT package versions.
+pub const CAPABILITIES: &[CapabilityDefinition] = &[
+    ("commands", (0, 2), &["commands", "entry"]),
+    ("design", (0, 1), &["design", "design-state"]),
+    ("dialog", (0, 1), &["dialog-provider"]),
+    ("evaluate", (0, 2), &["evaluate"]),
+    ("folders", (0, 1), &["folders"]),
+    ("formats", (0, 2), &["source", "importer", "formats-provider"]),
+    ("forms", (0, 1), &["forms"]),
+    ("host", (0, 1), &["capabilities", "limits"]),
+    ("screen", (0, 1), &["screen-provider"]),
+    ("shaders", (0, 2), &[]),
+    ("storage", (0, 1), &["storage"]),
+    ("themes", (0, 1), &[]),
+    ("ui", (0, 1), &["ui", "ui-provider", "ui-v2", "ui-provider-v2"]),
+    ("user-storage", (0, 1), &["user-storage"]),
 ];
 /// Older versions of [`CAPABILITIES`] the host still serves: plugins built against
 /// `craft:plugin@0.1.0` ([`WIT_0_1`]) run unchanged.
@@ -258,6 +263,16 @@ pub fn capability_version(text: &str) -> Option<(u32, u32)> {
     }
 }
 
+/// Interfaces granted by a capability, including requests for a newer unsupported minor.
+/// Unknown capabilities grant no interfaces: their spelling cannot authorise arbitrary imports.
+pub fn capability_interfaces(capability: &str) -> &'static [&'static str] {
+    let Some((name, version)) = capability.split_once('@') else { return &[] };
+    if capability_version(version).is_none() {
+        return &[];
+    }
+    CAPABILITIES.iter().find(|(known, _, _)| *known == name).map_or(&[], |(_, _, interfaces)| *interfaces)
+}
+
 /// Checks a manifest's `capabilities` against [`CAPABILITIES`]. `app` names the host in the
 /// refusal ("update SolidCraft or the plugin").
 pub fn check_capabilities(requested: &[String], app: &str) -> Result<()> {
@@ -265,7 +280,7 @@ pub fn check_capabilities(requested: &[String], app: &str) -> Result<()> {
     for capability in requested {
         let (name, (major, minor)) = parse_capability(capability, "capabilities")?;
         let unsupported = |reason: String| HostError::UnsupportedCapability { capability: capability.clone(), reason };
-        let Some((_, (have_major, have_minor))) = CAPABILITIES.iter().find(|(known, _)| *known == name) else {
+        let Some((_, (have_major, have_minor), _)) = CAPABILITIES.iter().find(|(known, _, _)| *known == name) else {
             return Err(unsupported(format!("needs {name} {major}.{minor}, which this version of {app} does not have; update {app} or the plugin")));
         };
         let (have_major, have_minor) = (*have_major, *have_minor);

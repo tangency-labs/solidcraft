@@ -1336,6 +1336,7 @@ fn state<H: PluginHost>(app: H) -> State<H> {
         commands: BTreeMap::new(),
         groups: BTreeSet::new(),
         granted_capabilities: Vec::new(),
+        optional_capabilities: Vec::new(),
         effect: Effect::Edit,
         user_storage: false,
         design_tokens: false,
@@ -3656,4 +3657,70 @@ fn previous_control_interface_without_usage_still_loads_and_runs() {
     let mut app = App::default();
     run(&mut app, &manifest(), &bytes, "make", &json!({})).unwrap();
     assert_eq!((app.value, app.commits), (2, 1));
+}
+
+#[test]
+fn missing_optional_interface_instantiates_and_returns_typed_unsupported() {
+    let mut manifest = manifest();
+    manifest.optional_capabilities = vec!["formats@0.3".into()];
+    let source = include_str!("../fixture.wat")
+        .replace("__PACKAGE__", "craft:plugin")
+        .replace("__VERSION__", "0.2.0")
+        .replace("craft:plugin/commands@", "craft:plugin/formats-provider@");
+    // The canonical result starts with the result discriminant, then plugin-error's
+    // discriminant. Inspect both in the guest, proving this is a typed reply, not a trap.
+    let code = "call $box i32.const 0 i32.load i32.const 1 i32.ne if unreachable end \
+                i32.const 4 i32.load i32.const 7 i32.ne if unreachable end \
+                i32.const 0 i32.const 0 i32.store \
+                i32.const 4 i32.const 1024 i32.store \
+                i32.const 8 i32.const 33 i32.store";
+    let guest = wat::parse_str(source.replace("      call $box\n      call $box\n", code)).unwrap();
+    crate::check_component(&manifest, &guest).unwrap();
+    let mut app = App::default();
+    assert!(run(&mut app, &manifest, &guest, "make", &json!({})).is_ok());
+    assert_eq!(app.value, 0, "the stub has no command authority");
+    manifest.optional_capabilities.clear();
+    assert!(crate::check_component(&manifest, &guest).is_err());
+}
+
+#[test]
+fn supported_optional_interface_keeps_its_real_host_implementation() {
+    let mut manifest = manifest();
+    manifest.capabilities = vec!["commands@0.2".into()];
+    manifest.optional_capabilities = vec!["forms@0.1".into()];
+    let mut app = App { interactive: true, ..Default::default() };
+    assert_eq!(run(&mut app, &manifest, &form_component(), "make", &json!({})).unwrap(), json!({}));
+    assert_eq!(app.forms.len(), 1);
+}
+
+#[test]
+fn differently_named_optional_host_interfaces_are_wired_when_present() {
+    let mut manifest = manifest();
+    manifest.optional_capabilities = vec!["host@0.1".into()];
+    let source = include_str!("../fixture.wat").replace("__PACKAGE__", "craft:plugin").replace("__VERSION__", "0.2.0");
+    let guest = with_capability_query(&source, &["commands@0.1", "host@0.1"]);
+    crate::check_component(&manifest, &guest).unwrap();
+    run(&mut App::default(), &manifest, &guest, "make", &json!({})).unwrap();
+}
+
+#[test]
+fn missing_optional_capability_command_returns_plain_unsupported() {
+    let mut state = state(App::default());
+    state.optional_capabilities = vec!["formats@0.3".into()];
+    assert_eq!(
+        commands::Host::run(&mut state, "formats-provider.export".into(), "{}".into()),
+        Err(PluginError::Unsupported("formats@0.3 is not supported by this app".into()))
+    );
+}
+
+#[test]
+fn frozen_optional_interface_without_unsupported_is_refused() {
+    let mut manifest = manifest();
+    manifest.optional_capabilities = vec!["formats@0.3".into()];
+    let source = include_str!("../fixture.wat")
+        .replace("__PACKAGE__", "craft:plugin")
+        .replace("__VERSION__", "0.1.0")
+        .replace("craft:plugin/commands@", "craft:plugin/formats-provider@")
+        .replace(r#" (case "unsupported" string)"#, "");
+    assert!(crate::check_component(&manifest, &wat::parse_str(source).unwrap()).is_err());
 }

@@ -259,6 +259,7 @@ pub(super) fn call_entry<H: PluginHost + 'static>(
     let clock = std::mem::replace(&mut store.data_mut().clock, false);
     let effect = std::mem::replace(&mut store.data_mut().effect, Effect::Read);
     let described = (|| -> wasmtime::Result<_> {
+        super::link_optional(&mut linker, engine, component, &store.data().optional_capabilities)?;
         let guest = panel_bindings::PanelPlugin::instantiate(&mut *store, component, &linker)?;
         let described = panel_provider!(guest).call_describe(&mut *store)?;
         Ok((guest, described))
@@ -343,6 +344,7 @@ pub(crate) fn describe<H: PluginHost + 'static>(
         commands: BTreeMap::new(),
         groups: BTreeSet::new(),
         granted_capabilities: Vec::new(),
+        optional_capabilities: manifest.optional_capabilities.clone(),
         effect: Effect::Read,
         user_storage: false,
         folders: BTreeMap::new(),
@@ -371,6 +373,7 @@ pub(crate) fn describe<H: PluginHost + 'static>(
             // The component instantiates with its `folders` import bound; describing grants no folder.
             folders::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
             panel_bindings::PanelPlugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
+            super::link_optional(&mut linker, &engine, &component, &store.data().optional_capabilities)?;
             let guest = panel_bindings::PanelPlugin::instantiate(&mut store, &component, &linker)?;
             panel_provider!(guest).call_describe(&mut store)
         })?;
