@@ -30107,7 +30107,7 @@ fn replay_planned(
                     Some(carried_to.as_ref().map_or(raw_dir, |c| crate::apply_vector(c, raw_dir)))
                 }))
                 .unwrap_or(dir);
-                crate::apply_vector(m, base_dir).normalized().ok_or_else(|| DocError::Invalid("hole direction".into()))
+                crate::unit_direction(crate::apply_vector(m, base_dir)).ok_or_else(|| DocError::Invalid("hole direction".into()))
             };
             let mut frame_and_dir = |placement: &PatternPlacement| -> Result<(Mat, Vec3)> {
                 let base = carried_frames
