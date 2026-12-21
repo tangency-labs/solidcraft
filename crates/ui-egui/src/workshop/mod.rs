@@ -112,7 +112,11 @@ pub fn open_link(app: &mut SolveApp, ctx: &egui::Context, text: &str) {
     let seen = sequence_file();
     let (send, done) = std::sync::mpsc::channel();
     let ctx = ctx.clone();
+    #[cfg(not(target_arch = "wasm32"))]
     let floor = browser::lock(&app.workshop.browser.shared).catalog.sequence;
+    // The web build has no Find view and returned above: `available` is false there.
+    #[cfg(target_arch = "wasm32")]
+    let floor = 0;
     let spawned = std::thread::Builder::new().name("workshop-lookup".into()).spawn(move || {
         let app_version = crate::update::parse_version(crate::help::VERSION).unwrap_or_else(|| semver::Version::new(0, 0, 0));
         let _ = send.send(lookup(index::KEYS, &|url: &str| get(url), &link, seen.as_deref(), floor, unix_now(), &app_version));
