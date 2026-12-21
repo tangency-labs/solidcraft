@@ -14,6 +14,10 @@ mod weld_tests {
     #[test]
     fn weld_create_keeps_a_point_s_source_id_and_refuses_it_twice() {
         let mut s = Session::default();
+        // two lapped 1 mm sheets, top face at z 2: a spot needs a part under its point
+        for (name, z) in [("Lower", 0), ("Upper", 1)] {
+            s.execute("solid.box", &json!({"length": 100, "width": 60, "height": 1, "corner": [-10, -30, z], "body_name": name})).unwrap();
+        }
         let spot = |id: &str, system: Option<&str>, x: f64| {
             let mut source = json!({"id": id});
             if let Some(system) = system {
@@ -53,29 +57,32 @@ mod weld_tests {
     }
     #[test]
     fn weld_review_choices_evaluate_and_reject_hostile_values_atomically() {
-        let mut s = Session::default();
+        // the settings weld.create saves (a weld needs picks to be saved: these check the values)
+        let s = Session::default();
+        let settings = |p: Value| crate::cmd::weld::settings_of(&s, &p);
+        let mut saved = Vec::new();
         for groove in solidcraft_doc::weld::GROOVES {
-            s.execute("weld.create", &json!({"weld_type":"butt", "groove":groove, "penetration":"partial", "size":{"h":"1 mm","s":"2 mm"}, "root":"backing_run", "root_gap":"0 mm", "add_fillet":true, "symbol_standard":"iso2553_2019_b"})).unwrap();
-            let settings = &s.doc.welds.last().unwrap().settings;
+            let settings = settings(json!({"weld_type":"butt", "groove":groove, "penetration":"partial", "size":{"h":"1 mm","s":"2 mm"}, "root":"backing_run", "root_gap":"0 mm", "add_fillet":true, "symbol_standard":"iso2553_2019_b"})).unwrap();
             assert_eq!(settings.groove, *groove);
             assert_eq!(settings.size["s"], 2.);
             assert_eq!(settings.root_gap, Some(0.));
             assert!(settings.add_fillet);
+            saved.push(settings);
         }
         for root in solidcraft_doc::weld::ROOTS {
-            s.execute("weld.create", &json!({"weld_type":"butt", "root":root})).unwrap();
-            assert_eq!(s.doc.welds.last().unwrap().settings.root, *root);
+            saved.push(settings(json!({"weld_type":"butt", "root":root})).unwrap());
+            assert_eq!(saved.last().unwrap().root, *root);
         }
-        s.execute("weld.create", &json!({"weld_type":"fillet", "size":{"a":3,"z1":4,"z2":6,"s":5}})).unwrap();
-        assert_eq!(s.doc.welds.last().unwrap().settings.size["z2"], 6.);
+        saved.push(settings(json!({"weld_type":"fillet", "size":{"a":3,"z1":4,"z2":6,"s":5}})).unwrap());
+        assert_eq!(saved.last().unwrap().size["z2"], 6.);
         for mode in ["pitch", "count", "points"] {
-            s.execute("weld.create", &json!({"weld_type":"tack", "tack_mode":mode})).unwrap();
-            assert_eq!(s.doc.welds.last().unwrap().settings.tack_mode, mode);
+            saved.push(settings(json!({"weld_type":"tack", "tack_mode":mode})).unwrap());
+            assert_eq!(saved.last().unwrap().tack_mode, mode);
         }
-        s.execute("weld.create", &json!({"weld_type":"tack","tack_mode":"count","size":{"l":"5 mm","n":"2+3"}})).unwrap();
-        assert_eq!(s.doc.welds.last().unwrap().settings.size["n"], 5.);
-        let back = solidcraft_doc::format::read(&serde_json::to_string(&s.doc).unwrap()).unwrap();
-        assert_eq!(back.welds, s.doc.welds);
+        saved.push(settings(json!({"weld_type":"tack","tack_mode":"count","size":{"l":"5 mm","n":"2+3"}})).unwrap());
+        assert_eq!(saved.last().unwrap().size["n"], 5.);
+        let back: Vec<solidcraft_doc::weld::WeldSettings> = serde_json::from_value(serde_json::to_value(&saved).unwrap()).unwrap();
+        assert_eq!(back, saved, "read back as saved");
         for invalid in [
             json!({"weld_type":"butt","groove":"unknown"}),
             json!({"weld_type":"butt","penetration":"partial"}),
@@ -93,9 +100,7 @@ mod weld_tests {
             json!({"weld_type":"tack","tack_mode":"points","size":{"l":5,"e":40}}),
             json!({"weld_type":"plug","size":{"fill":20}}),
         ] {
-            let before = s.doc.clone();
-            assert!(matches!(s.execute("weld.create", &invalid), Err(EngineError::BadParams { .. })), "{invalid}");
-            assert_eq!(s.doc, before);
+            assert!(matches!(settings(invalid.clone()), Err(EngineError::BadParams { .. })), "{invalid}");
         }
     }
     /// The joints found among every part of the design `JOINTS_DESIGN` names, written for a
@@ -152,7 +157,10 @@ mod weld_tests {
     #[test]
     fn weld_create_is_a_graphic_and_undoable() {
         let mut s = Session::default();
-        let reply = s.execute("weld.create", &json!({"weld_type":"fillet","size":{"a":"0.25 in"}})).unwrap();
+        let first = crate::tests::tee_weld(&mut s, 0, json!({"size":{"a":"0.25 in"}}));
+        let second = crate::tests::tee_weld(&mut s, 1, json!({}));
+        let (features, bodies) = (s.doc.features.len(), s.model.state().bodies.len());
+        let reply = s.execute("weld.create", &first).unwrap();
         assert_eq!(reply["number"], "W1");
         assert_eq!(s.doc.welds.len(), 1);
         assert_eq!(s.doc.welds[0].settings.size["a"], 6.35);
@@ -160,9 +168,8 @@ mod weld_tests {
             s.doc.welds[0].symbol.as_ref().unwrap().arrow_side.as_ref().unwrap().size,
             Some(solidcraft_feature_weld::symbol_drawing::Size::Throat(6.35))
         );
-        assert!(s.doc.features.is_empty());
-        assert!(s.model.state().bodies.is_empty());
-        assert_eq!(s.execute("weld.create", &json!({"weld_type":"spot"})).unwrap()["number"], "W2");
+        assert_eq!((s.doc.features.len(), s.model.state().bodies.len()), (features, bodies), "a graphic: no feature, no body");
+        assert_eq!(s.execute("weld.create", &second).unwrap()["number"], "W2");
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(s.doc.welds.len(), 1);
         s.execute("edit.undo", &json!({})).unwrap();
@@ -215,13 +222,17 @@ mod weld_tests {
     fn weld_all_panel_type_ids_and_delete() {
         let mut s = Session::default();
         for id in solidcraft_doc::weld::TYPES {
-            s.execute("weld.create", &json!({"weld_type":id})).unwrap();
+            crate::cmd::weld::settings_of(&s, &json!({"weld_type":id})).unwrap();
         }
-        assert_eq!(s.doc.welds.len(), solidcraft_doc::weld::TYPES.len());
+        for n in 0..2 {
+            let weld = crate::tests::tee_weld(&mut s, n, json!({}));
+            s.execute("weld.create", &weld).unwrap();
+        }
         let id = s.doc.welds[0].id;
         assert_eq!(s.execute("weld.delete", &json!({"id":id})).unwrap()["deleted"], id);
+        assert_eq!(s.doc.welds.len(), 1);
         s.execute("edit.undo", &json!({})).unwrap();
-        assert_eq!(s.doc.welds.len(), solidcraft_doc::weld::TYPES.len());
+        assert_eq!(s.doc.welds.len(), 2);
         assert_eq!(s.doc.welds[0].id, id);
     }
     #[test]
@@ -229,10 +240,629 @@ mod weld_tests {
         let mut s = Session::default();
         s.execute("solid.box", &json!({"length":10,"width":10,"height":10})).unwrap();
         let body = s.model.state().bodies[0].name.clone();
-        s.execute("weld.create", &json!({"weld_type":"fillet","picks":{"line":[{"edge":[0,0,0],"body":body,"index":0}]}})).unwrap();
+        // A valid index passes the index check; a lone box's edge is then refused by the build.
+        let refused = s.execute("weld.create", &json!({"weld_type":"fillet","picks":{"line":[{"edge":[0,0,0],"body":body,"index":0}]}})).unwrap_err();
+        assert!(!refused.to_string().contains("index does not exist"), "{refused}");
         let before = s.doc.clone();
         assert!(s.execute("weld.create", &json!({"weld_type":"fillet","picks":{"line":[{"edge":[0,0,0],"body":body,"index":999999}]}})).is_err());
         assert_eq!(s.doc, before);
+    }
+    #[test]
+    fn weld_whose_bead_cannot_be_built_is_refused_and_not_saved() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":10,"width":10,"height":10})).unwrap();
+        let body = s.model.state().bodies[0].name.clone();
+        let before = s.doc.clone();
+        // A lone box's outside edge is no joint: there is nothing to weld.
+        let refused = s.execute("weld.create", &json!({"weld_type":"fillet","picks":{"line":[{"edge":[10,10,10],"body":body,"index":0}]}}));
+        assert!(matches!(refused, Err(EngineError::BadParams { .. })), "{refused:?}");
+        assert_eq!(s.doc, before);
+        // A weld with neither picks nor a path would be a symbol only: refused, in words, also as
+        // an edit of a saved weld (18 Dec); nothing saved.
+        for bare in [json!({"weld_type":"fillet"}), json!({"weld_type":"spot","size":{"d":5}})] {
+            let refused = s.execute("weld.create", &bare).unwrap_err().to_string();
+            assert!(refused.contains(crate::cmd::weld::NO_PLACE), "{bare}: {refused}");
+            assert_eq!(s.doc, before, "{bare}");
+        }
+        let weld = crate::tests::tee_weld(&mut s, 1, json!({}));
+        let id = s.execute("weld.create", &weld).unwrap()["id"].as_u64().unwrap();
+        let saved = s.doc.clone();
+        let refused = s.execute("weld.create", &json!({"weld_type":"fillet","size":{"a":5},"replace":id})).unwrap_err().to_string();
+        assert!(refused.contains(crate::cmd::weld::NO_PLACE), "{refused}");
+        assert_eq!(s.doc, saved, "the weld it would replace stays as it was");
+        // a long pick list along the web's side running past its end (part 35, 200 points): the
+        // first point off the face is refused by number, nothing saved (was saved, then "lost")
+        let mut long = crate::tests::tee_weld(&mut s, 2, json!({}));
+        let saved = s.doc.clone();
+        let side = long["picks"]["line"][0].clone();
+        let line = long["picks"]["line"].as_array_mut().unwrap();
+        for k in 0..40 {
+            let mut p = side.clone();
+            p["face"][1] = json!(200.0 + f64::from(k));
+            line.push(p);
+        }
+        let refused = s.execute("weld.create", &long).unwrap_err().to_string();
+        assert!(refused.contains("pick 24 in `line` is not on face"), "{refused}");
+        assert_eq!(s.doc, saved);
+    }
+    /// SY20, SY21 (weld test guide): a weld picked by one edge, as weld.create takes it with no
+    /// name, is saved named, so a move of its part finds it again (it was "lost": "edge 9 is not
+    /// where it was picked"). A weld that does not build any more keeps its last bead drawn (Q24),
+    /// but Convert to Bodies refuses it with why instead of converting that old bead.
+    #[test]
+    fn a_weld_picked_by_an_edge_follows_its_moved_part_and_a_lost_one_is_not_converted() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":200,"width":60,"height":8,"corner":[-100,-30,-8],"operation":"new","body_name":"Plate"})).unwrap();
+        s.execute("solid.box", &json!({"length":100,"width":8,"height":40,"corner":[-50,-4,0],"operation":"new","body_name":"Stem","name":"stem"}))
+            .unwrap();
+        let stem = s.world_state().unwrap().body("Stem").unwrap().body.clone();
+        let (edge, _) = stem.nearest_edge([0.0, -4.0, 0.0].into(), 1e-6).unwrap().unwrap();
+        s.execute("weld.create", &json!({"weld_type":"fillet","size":{"a":4},"picks":{"line":[{"body":"Stem","index":edge,"edge":[0,-4,0]}]}}))
+            .unwrap();
+        let pick = &s.doc.welds[0].settings.picks["line"][0];
+        assert!(pick.name.as_deref().is_some_and(|n| !n.is_empty()), "saved named: {pick:?}");
+        let status = |s: &mut Session| s.execute("weld.status", &json!({})).unwrap()["welds"][0]["status"].as_str().unwrap().to_string();
+
+        // slid 10 mm along the joint: found by its name, built where the stem is now
+        s.execute("solid.move", &json!({"bodies":["Stem"],"translate":[10,0,0]})).unwrap();
+        assert_eq!(status(&mut s), "built");
+        let world = s.world_state().unwrap();
+        let shown = s.with_weld_beads(world.clone());
+        let bead = shown.bodies[world.bodies.len()..].first().map(|b| b.body.exact_bounds().unwrap()).expect("a bead");
+        assert!((bead.min.x - -40.0).abs() < 1e-6 && (bead.max.x - 60.0).abs() < 1e-6, "{bead:?}");
+
+        // made 10 mm higher up, off the plate: its bead is not carried up with it (the pick names
+        // the stem only), the weld says how far apart the parts are, and it is not converted. (An
+        // edit of its box, not a move: the weld ties the plate its bead touches, 18 Dec, so a move
+        // of the stem takes the plate along.)
+        s.execute("timeline.edit", &json!({"feature":"stem","set":{"corner":[-50,-4,10]}})).unwrap();
+        let r = s.execute("weld.status", &json!({})).unwrap();
+        let why = r["welds"][0]["why"].as_str().unwrap_or_default().to_string();
+        assert!(why.contains("10.0 mm apart"), "{r}");
+        let refused = s.execute("weld.to_bodies", &json!({}));
+        assert!(matches!(refused, Err(EngineError::BadParams { .. })), "{refused:?}");
+        assert!(s.doc.weld_bodies.is_empty());
+        // set down again: built
+        s.execute("timeline.edit", &json!({"feature":"stem","set":{"corner":[-50,-4,0]}})).unwrap();
+        assert_eq!(status(&mut s), "built");
+
+        // the plate gone: no weld; its last bead stays drawn, but is not converted
+        s.execute("selection.delete", &json!({"items":[{"type":"body","name":"Plate"}]})).unwrap();
+        assert_ne!(status(&mut s), "built");
+        let refused = s.execute("weld.to_bodies", &json!({}));
+        assert!(matches!(refused, Err(EngineError::BadParams { .. })), "{refused:?}");
+        assert!(s.doc.weld_bodies.is_empty());
+    }
+    /// F11 (19 Dec): a click on a curved edge lands on its drawn line, up to the display chord off
+    /// the exact edge (a fillet round a tube was refused "pick 1 … is not on edge"): taken onto
+    /// the edge and placed; a pick farther off is still refused, nothing saved.
+    #[test]
+    fn a_weld_picked_on_a_curved_edge_off_by_the_drawn_chord_is_placed() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":100,"width":100,"height":8,"corner":[-50,-50,-8],"operation":"new","body_name":"Plate"})).unwrap();
+        // a metre long, as Test_Frame's tubes: a chord of about 1 mm, 20 times what the builder takes as on it
+        s.execute("solid.cylinder", &json!({"base":[0,0,0],"radius":20,"height":1000,"operation":"new"})).unwrap();
+        let world = s.world_state().unwrap();
+        let rod = world.bodies.iter().find(|b| b.name != "Plate").expect("the rod");
+        let (name, chord) = (rod.name.clone(), rod.display_tol());
+        let (c, n) = (30f64.to_radians().det_cos(), 30f64.to_radians().det_sin());
+        let (rim, _) = rod.body.nearest_edge([20.0 * c, 20.0 * n, 0.0].into(), 1e-6).unwrap().unwrap();
+        let weld = |r: f64| json!({"weld_type":"fillet","size":{"a":4},"picks":{"line":[{"body":name,"index":rim,"edge":[r * c, r * n, 0.0]}]}});
+        let before = s.doc.clone();
+        let refused = s.execute("weld.create", &weld(25.0)).unwrap_err().to_string();
+        assert!(refused.contains("is not on edge"), "{refused}");
+        assert_eq!(s.doc, before);
+        s.execute("weld.create", &weld(20.0 + solidcraft_doc::weld_build::TOUCH + chord / 2.0)).unwrap();
+        let pick = &s.doc.welds[0].settings.picks["line"][0];
+        let at = pick.edge.expect("an edge pick");
+        assert!(((at[0] * at[0] + at[1] * at[1]).sqrt() - 20.0).abs() < 1e-6 && at[2].abs() < 1e-6, "on the rim: {at:?}");
+        assert!(pick.name.as_deref().is_some_and(|n| !n.is_empty()), "saved named: {pick:?}");
+    }
+    /// WS1 (weld test guide; Alexander 18 Dec): a weld on a sheet is hidden while the sheet is
+    /// unfolded flat, says so (not "lost"), is not converted to a body then, and is back after the
+    /// refold (weldflathidden).
+    #[test]
+    fn a_weld_on_a_sheet_unfolded_flat_is_hidden_until_it_is_refolded_weldflathidden() {
+        let mut s = Session::default();
+        s.execute("sheet.manage_rules", &json!({"name":"S2","thickness":"2 mm","k_factor":0.5,"bend_radius":"2 mm","active":true})).unwrap();
+        s.execute("sketch.create", &json!({"plane": "XY", "name": "Base"})).unwrap();
+        s.execute("sketch.rectangle.two_point", &json!({"p0": [0, 0], "p1": [120, 90]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("sheet.flange", &json!({"sketch": "Base"})).unwrap();
+        s.execute("sheet.flange", &json!({"edges":[[60,0,2]],"height":"30 mm","angle":"90 deg"})).unwrap();
+        let sheet = s.model.state().bodies[0].name.clone();
+        let pick = solidcraft_doc::weld::WeldPick {
+            point: None,
+            edge: None,
+            face: Some([60.0, 45.0, 2.0]),
+            body: Some(sheet.clone()),
+            index: Some(0),
+            name: None,
+            from_edges: None,
+            source: None,
+        };
+        let mut settings = solidcraft_doc::weld::WeldSettings::default();
+        settings.picks.insert("line".into(), vec![pick]);
+        s.doc_mut().welds.push(solidcraft_doc::weld::WeldRecord {
+            id: 900,
+            number: 1,
+            label: None,
+            settings,
+            symbol: None,
+            symbol_place: None,
+            suppressed: false,
+            symbol_deleted: false,
+        });
+        s.execute("sheet.unfold", &json!({"body": sheet})).unwrap();
+        let r = s.execute("weld.status", &json!({})).unwrap();
+        let why = r["welds"][0]["why"].as_str().unwrap_or_default().to_string();
+        assert!(r["welds"][0]["status"] == "suppressed" && why.contains("unfolded flat"), "{r}");
+        let refused = s.execute("weld.to_bodies", &json!({})).map(|_| ()).unwrap_err().to_string();
+        assert!(refused.contains("unfolded flat"), "{refused}");
+        assert!(s.doc.weld_bodies.is_empty());
+        s.execute("sheet.refold", &json!({"body": sheet})).unwrap();
+        let r = s.execute("weld.status", &json!({})).unwrap();
+        assert!(!r["welds"][0]["why"].as_str().unwrap_or_default().contains("unfolded"), "{r}");
+    }
+    /// A plate and a stem standing on it (x -50..50, foot edge on y = -4), a fillet picked by that
+    /// edge, as weld.create takes it.
+    fn stem_on_plate_welded() -> Session {
+        let mut s = Session::default();
+        s.execute(
+            "solid.box",
+            &json!({"length":200,"width":60,"height":8,"corner":[-100,-30,-8],"operation":"new","name":"plate","body_name":"Plate"}),
+        )
+        .unwrap();
+        s.execute("solid.box", &json!({"length":100,"width":8,"height":40,"corner":[-50,-4,0],"operation":"new","name":"stem","body_name":"Stem"}))
+            .unwrap();
+        let stem = s.world_state().unwrap().body("Stem").unwrap().body.clone();
+        let (edge, _) = stem.nearest_edge([0.0, -4.0, 0.0].into(), 1e-6).unwrap().unwrap();
+        s.execute("weld.create", &json!({"weld_type":"fillet","size":{"a":4},"picks":{"line":[{"body":"Stem","index":edge,"edge":[0,-4,0]}]}}))
+            .unwrap();
+        s
+    }
+    /// The low and high corners of the one bead the design's one weld draws now.
+    fn one_bead(s: &Session) -> ([f64; 3], [f64; 3]) {
+        let world = s.world_state().unwrap();
+        let shown = s.with_weld_beads(world.clone());
+        let [bead] = &shown.bodies[world.bodies.len()..] else { panic!("{} beads", shown.bodies.len() - world.bodies.len()) };
+        let b = bead.body.exact_bounds().unwrap();
+        ([b.min.x, b.min.y, b.min.z], [b.max.x, b.max.y, b.max.z])
+    }
+    /// Item 20 (weld test guide, workflows): ordinary edits no longer lose a weld. Its part renamed:
+    /// the pick follows the new name (all 9 types were "part is gone"); a butt between square plates
+    /// keeps its arrow side when a far edge of a plate is chamfered (the smaller top face was read
+    /// as no side any more, the bottom taken: "outer face 0 is not on the arrow side")
+    /// (weldfollowsedits).
+    #[test]
+    fn a_weld_follows_a_renamed_part_and_a_butt_a_chamfered_plate_weldfollowsedits() {
+        let mut s = stem_on_plate_welded();
+        s.execute("body.rename", &json!({"body":"Stem","name":"Rib"})).unwrap();
+        assert_eq!(s.doc.welds[0].settings.picks["line"][0].body.as_deref(), Some("Rib"));
+        let r = s.execute("weld.status", &json!({})).unwrap();
+        assert_eq!(r["welds"][0]["status"], "built", "{r}");
+
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":200,"width":100,"height":10,"corner":[0,0,0],"operation":"new","body_name":"PlateA"})).unwrap();
+        s.execute("solid.box", &json!({"length":200,"width":100,"height":10,"corner":[0,102,0],"operation":"new","body_name":"PlateB"})).unwrap();
+        let a = s.world_state().unwrap().body("PlateA").unwrap().body.clone();
+        let (_, end) = a.nearest_face([100.0, 100.0, 5.0].into()).unwrap();
+        s.execute("weld.create", &json!({"weld_type":"butt","groove":"v","picks":{"groove":[{"body":"PlateA","index":end,"face":[100,100,5]}]}}))
+            .unwrap();
+        s.execute("solid.chamfer", &json!({"body":"PlateA","edges":[[100,0,10]],"distance":2})).unwrap();
+        let r = s.execute("weld.status", &json!({})).unwrap();
+        assert_eq!(r["welds"][0]["status"], "built", "{r}");
+    }
+    /// BF03 (weld test guide): a butt weld with no groove named takes the groove its plates are
+    /// cut to, as the Weld panel reads it: square plates 6 thick and 6 apart build as a square
+    /// butt (up to 8 mm), not refused at a single-V's 4 mm (buttgrooveread).
+    #[test]
+    fn a_butt_weld_with_no_groove_named_takes_the_square_its_plates_are_cut_to_buttgrooveread() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":97,"width":60,"height":6,"corner":[-100,-30,0],"operation":"new","body_name":"PlateA"})).unwrap();
+        s.execute("solid.box", &json!({"length":97,"width":60,"height":6,"corner":[3,-30,0],"operation":"new","body_name":"PlateB"})).unwrap();
+        let a = s.world_state().unwrap().body("PlateA").unwrap().body.clone();
+        let (_, end) = a.nearest_face([-3.0, 0.0, 3.0].into()).unwrap();
+        s.execute("weld.create", &json!({"weld_type":"butt","picks":{"groove":[{"body":"PlateA","index":end,"face":[-3,0,3]}]}})).unwrap();
+        assert_eq!(s.doc.welds[0].settings.groove, "square");
+        let r = s.execute("weld.status", &json!({})).unwrap();
+        assert_eq!(r["welds"][0]["status"], "built", "{r}");
+        // a V named by hand on the same plates keeps the V's limit
+        let refused =
+            s.execute("weld.create", &json!({"weld_type":"butt","groove":"v","picks":{"groove":[{"body":"PlateA","index":end,"face":[-3,0,3]}]}}));
+        assert!(refused.is_err_and(|e| e.to_string().contains("at most 4.0 mm")), "a V on 6 mm gap is refused at 4 mm");
+        // the Weld panel's kept preview of the square butt is not taken for the V asked at OK: the
+        // groove sets the gap limit, so the V is still refused, and nothing is saved
+        let square = json!({"weld_type":"butt","groove":"square","picks":{"groove":[{"body":"PlateA","index":end,"face":[-3,0,3]}]}});
+        let (settings, world) = s.weld_preview_plan(&square).unwrap().expect("a place");
+        let beads = s.weld_preview(&square).unwrap();
+        assert!(!beads.is_empty());
+        s.keep_weld_preview(settings, &world, beads, Vec::new().into());
+        let before = s.doc.clone();
+        let refused =
+            s.execute("weld.create", &json!({"weld_type":"butt","groove":"v","picks":{"groove":[{"body":"PlateA","index":end,"face":[-3,0,3]}]}}));
+        assert!(refused.is_err_and(|e| e.to_string().contains("at most 4.0 mm")), "the square's preview is not the V's bead");
+        assert_eq!(s.doc, before);
+    }
+    /// WW1 (weld test guide, workflows): one fillet along two stems' feet; one stem deleted, the
+    /// other joint is still built and the weld says which joint went, instead of the whole weld
+    /// lost with no word (weldjointslost).
+    #[test]
+    fn a_weld_keeps_its_other_joints_when_one_part_is_deleted_weldjointslost() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":200,"width":60,"height":8,"corner":[-100,-30,-8],"operation":"new","body_name":"Plate"})).unwrap();
+        s.execute("solid.box", &json!({"length":40,"width":8,"height":40,"corner":[-80,-4,0],"operation":"new","body_name":"Left"})).unwrap();
+        s.execute("solid.box", &json!({"length":40,"width":8,"height":40,"corner":[40,-4,0],"operation":"new","body_name":"Right"})).unwrap();
+        let world = s.world_state().unwrap();
+        let edge = |name: &str, x: f64| world.body(name).unwrap().body.nearest_edge([x, -4.0, 0.0].into(), 1e-6).unwrap().unwrap().0;
+        let picks =
+            json!([{"body":"Left","index":edge("Left", -60.0),"edge":[-60,-4,0]},{"body":"Right","index":edge("Right", 60.0),"edge":[60,-4,0]}]);
+        s.execute("weld.create", &json!({"weld_type":"fillet","size":{"a":4},"picks":{"line":picks}})).unwrap();
+        s.execute("selection.delete", &json!({"items":[{"type":"body","name":"Right"}]})).unwrap();
+        let r = s.execute("weld.status", &json!({})).unwrap();
+        assert_eq!(r["welds"][0]["status"], "built", "{r}");
+        assert!(r["welds"][0]["notes"].as_array().is_some_and(|n| n.iter().any(|n| n["code"] == "joints_lost")), "{r}");
+        let (_, high) = one_bead(&s);
+        assert!(high[0] < 0.0, "only the left stem's joint: {high:?}");
+        assert_eq!(s.doc.welds[0].settings.picks["line"].len(), 2, "the lost joint's pick stays for its part's return");
+    }
+    /// WW6 (weld test guide, workflows): a notch cut through the plate under the bead's end (x 30
+    /// to 50, beside the stem): the fillet is built on the rest of the joint, x -50 to 30, not
+    /// refused whole as "legs up to 0.00 mm fit" (weldnotchend).
+    #[test]
+    fn a_fillet_over_a_notch_under_its_end_is_built_on_the_rest_weldnotchend() {
+        let mut s = stem_on_plate_welded();
+        s.execute("solid.box", &json!({"length":20,"width":26,"height":8,"corner":[30,-30,-8],"operation":"cut","name":"notch"})).unwrap();
+        let r = s.execute("weld.status", &json!({})).unwrap();
+        assert_eq!(r["welds"][0]["status"], "built", "{r}");
+        let (low, high) = one_bead(&s);
+        assert!((low[0] - -50.0).abs() < 1e-3 && (high[0] - 30.0).abs() < 1e-3, "{low:?} {high:?}");
+    }
+    /// SY21 (weld test guide; his ruling, 18 Dec): the plate made 4 mm thicker under the stem, which
+    /// is left sunk into it: the fillet is built where the stem comes out of the plate's new top
+    /// (z 4), the overlap told, not refused as parts "4.0 mm apart" (weldsunkweb).
+    #[test]
+    fn a_fillet_on_a_stem_sunk_into_its_thickened_plate_is_built_at_the_new_top_weldsunkweb() {
+        let mut s = stem_on_plate_welded();
+        s.execute("timeline.edit", &json!({"feature":"plate","set":{"height":12}})).unwrap();
+        let r = s.execute("weld.status", &json!({})).unwrap();
+        assert_eq!(r["welds"][0]["status"], "built", "{r}");
+        let (low, high) = one_bead(&s);
+        assert!((low[2] - 4.0).abs() < 1e-3 && high[1] <= -4.0 + 1e-6, "{low:?} {high:?}");
+    }
+    /// W78: a weld converted to a body: the bead's own shape in the weld's colour, listed with the
+    /// design's bodies; the weld stays and draws no bead of its own beside it. The body keeps the
+    /// process's look until a feature changes its shape. Deleting the body, or undo, brings the
+    /// bead back. A suppressed weld is left out and named; a weld converted twice is refused.
+    #[test]
+    fn a_weld_converted_to_a_body_keeps_its_look_until_it_is_changed() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":100,"width":60,"height":8,"corner":[-50,-30,-8],"operation":"new","body_name":"Plate"})).unwrap();
+        s.execute("solid.box", &json!({"length":100,"width":8,"height":40,"corner":[-50,-4,0],"operation":"new","body_name":"Stem"})).unwrap();
+        let state = s.world_state().unwrap();
+        let face = |name: &str, n: [f64; 3], p: [f64; 3]| {
+            let body = &state.body(name).unwrap().body;
+            let index = (0..body.face_count())
+                .find(|&f| body.face_square_level(f, n.into(), p.into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9))
+                .unwrap();
+            json!({"face":p,"body":name,"index":index})
+        };
+        let line = [face("Plate", [0.0, 0.0, 1.0], [0.0, -20.0, 0.0]), face("Stem", [0.0, -1.0, 0.0], [0.0, -4.0, 20.0])];
+        s.execute("weld.create", &json!({"weld_type":"fillet","process":"135","size":{"a":4},"picks":{"line":line}})).unwrap();
+        let far = [face("Plate", [0.0, 0.0, 1.0], [0.0, 20.0, 0.0]), face("Stem", [0.0, 1.0, 0.0], [0.0, 4.0, 20.0])];
+        s.execute("weld.create", &json!({"weld_type":"fillet","picks":{"line":far}})).unwrap();
+        let (id, other) = (s.doc.welds[0].id, s.doc.welds[1].id);
+        s.execute("weld.suppress", &json!({"ids":[other],"suppressed":true})).unwrap();
+        s.doc_mut().welds[0].settings.bead_colour = Some([200, 30, 30]);
+        let beads = |s: &Session| {
+            let world = s.world_state().unwrap();
+            let bodies = world.bodies.len();
+            s.with_weld_beads(world).bodies.len() - bodies
+        };
+        let volume = s.with_weld_beads(s.world_state().unwrap()).bodies[2].body.volume_at(1e-9).unwrap();
+        assert_eq!(beads(&s), 1);
+
+        let made = s.execute("weld.to_bodies", &json!({})).unwrap();
+        assert_eq!(made["skipped"][0]["id"], other, "{made}");
+        let name = made["converted"][0]["body"].as_str().unwrap().to_string();
+        assert_eq!((s.doc.welds.len(), beads(&s)), (2, 0), "the weld stays, its bead is the body now");
+        assert!(s.converted_welds().contains(&id));
+        let world = s.world_state().unwrap();
+        assert_eq!(world.bodies.len(), 3);
+        let body = &world.body(&name).unwrap().body;
+        assert!((body.volume_at(1e-9).unwrap() - volume).abs() <= 1e-6 * volume);
+        assert_eq!(body.color().map(|c| c.map(|v| (v * 255.0).round() as u8)), Some([200, 30, 30]));
+        assert_eq!(s.weld_bead_looks().get(&name).map(|l| l.1), Some(Some([200, 30, 30])), "its process's look");
+        assert!(s.execute("weld.to_bodies", &json!({"ids":[id]})).is_err(), "it is a body already");
+
+        // a cut through it changes its shape: the look goes, the body and the converted weld stay
+        s.execute("solid.box", &json!({"length":10,"width":60,"height":60,"corner":[-5,-60,-10],"operation":"cut","targets":[name]})).unwrap();
+        assert!(s.world_state().unwrap().body(&name).is_some());
+        assert!(!s.weld_bead_looks().contains_key(&name));
+        assert_eq!(beads(&s), 0);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(s.weld_bead_looks().contains_key(&name));
+
+        // the body deleted: the weld draws its bead again, and converts again
+        s.execute("selection.delete", &json!({"items":[{"type":"body","name":name}]})).unwrap();
+        assert_eq!((s.world_state().unwrap().bodies.len(), beads(&s)), (2, 1));
+        s.execute("weld.to_bodies", &json!({"ids":[id]})).unwrap();
+        assert_eq!((s.world_state().unwrap().bodies.len(), beads(&s)), (3, 0));
+        for _ in 0..3 {
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+        assert_eq!((s.world_state().unwrap().bodies.len(), beads(&s)), (2, 1), "one undo step each");
+        assert!(s.doc.weld_bodies.is_empty());
+    }
+    #[test]
+    fn weld_beads_are_drawn_weld_blue_hidden_by_their_eyes_and_never_bodies() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":100,"width":60,"height":8,"corner":[-50,-30,-8],"operation":"new","body_name":"Plate"})).unwrap();
+        s.execute("solid.box", &json!({"length":100,"width":8,"height":40,"corner":[-50,-4,0],"operation":"new","body_name":"Stem"})).unwrap();
+        let state = s.world_state().unwrap();
+        let face = |name: &str, n: [f64; 3], p: [f64; 3]| {
+            let body = &state.body(name).unwrap().body;
+            let index = (0..body.face_count())
+                .find(|&f| body.face_square_level(f, n.into(), p.into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9))
+                .unwrap();
+            json!({"face":p,"body":name,"index":index})
+        };
+        let line = [face("Plate", [0.0, 0.0, 1.0], [0.0, -20.0, 0.0]), face("Stem", [0.0, -1.0, 0.0], [0.0, -4.0, 20.0])];
+        s.execute("weld.create", &json!({"weld_type":"fillet","size":{"a":4},"picks":{"line":line}})).unwrap();
+        let id = s.doc.welds[0].id;
+        assert_eq!(s.doc.features.len(), 2, "a weld adds no feature");
+        let world = s.world_state().unwrap();
+        assert_eq!(world.bodies.len(), 2, "a bead is no body of the design");
+        let shown = s.with_weld_beads(world.clone());
+        let beads: Vec<_> = shown.bodies.iter().skip(2).collect();
+        assert!(!beads.is_empty(), "the fillet draws its bead: {:?}", s.weld_problem(id));
+        for bead in &beads {
+            assert_eq!(s.weld_of_body(&bead.name), Some(id));
+            let [r, g, b] = solidcraft_doc::weld_process::BLUE.map(|c| f32::from(c) / 255.0);
+            assert_eq!(bead.body.color(), Some([r, g, b]));
+        }
+        assert!(Arc::ptr_eq(&s.with_weld_beads(world.clone()), &shown), "unchanged welds draw the same world");
+        // W68: another colour recolours the beads as they are, with no build; none is weld blue again
+        for (colour, seen) in [(Some([200u8, 30, 30]), [200u8, 30, 30]), (None, solidcraft_doc::weld_process::BLUE)] {
+            s.doc_mut().welds[0].settings.bead_colour = colour;
+            let recoloured = s.with_weld_beads(world.clone());
+            for (bead, was) in recoloured.bodies.iter().skip(2).zip(&beads) {
+                assert_eq!(bead.body.color(), Some(seen.map(|c| f32::from(c) / 255.0)));
+                assert!(bead.body.same_shape(&was.body), "the same bead, not built again");
+            }
+        }
+        // W73: its process's look, for the view; none with the texture off
+        assert!(s.weld_bead_looks().is_empty(), "no process, no look");
+        s.doc_mut().welds[0].settings.process = Some("135".into());
+        let _ = s.with_weld_beads(world.clone());
+        assert_eq!(s.weld_bead_looks().len(), beads.len());
+        s.doc_mut().welds[0].settings.plain_texture = true;
+        let _ = s.with_weld_beads(world.clone());
+        assert!(s.weld_bead_looks().is_empty());
+        s.set_weld_hidden(id, true);
+        assert!(Arc::ptr_eq(&s.with_weld_beads(world.clone()), &world));
+        s.set_weld_hidden(id, false);
+        s.set_welds_folder_hidden(true);
+        assert!(Arc::ptr_eq(&s.with_weld_beads(world.clone()), &world));
+        s.set_welds_folder_hidden(false);
+        assert_eq!(s.with_weld_beads(world).bodies.len(), shown.bodies.len());
+        // The panel's preview builds the same bead and saves nothing; a butt on a T is refused.
+        let before = s.doc.clone();
+        let preview = s.weld_preview(&json!({"weld_type":"fillet","size":{"a":4},"picks":{"line":line}})).unwrap();
+        assert_eq!(preview.len(), beads.len());
+        assert_eq!(s.doc, before);
+        assert!(s.weld_preview(&json!({"weld_type":"butt","picks":{"groove":line}})).is_err());
+        assert!(s.weld_preview(&json!({"weld_type":"fillet"})).unwrap().is_empty(), "no picks: no preview");
+    }
+    #[test]
+    fn moving_a_part_builds_again_only_the_welds_near_it() {
+        let mut s = Session::default();
+        // two T joints 500 mm apart, a fillet in each
+        let tees = [(0.0, "Plate A", "Stem A"), (500.0, "Plate B", "Stem B")];
+        for (x, plate, stem) in tees {
+            s.execute("solid.box", &json!({"length":100,"width":60,"height":8,"corner":[x - 50.0,-30,-8],"operation":"new","body_name":plate}))
+                .unwrap();
+            s.execute("solid.box", &json!({"length":100,"width":8,"height":40,"corner":[x - 50.0,-4,0],"operation":"new","body_name":stem})).unwrap();
+        }
+        let state = s.world_state().unwrap();
+        let face = |name: &str, n: [f64; 3], p: [f64; 3]| {
+            let body = &state.body(name).unwrap().body;
+            let index = (0..body.face_count())
+                .find(|&f| body.face_square_level(f, n.into(), p.into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9))
+                .unwrap();
+            json!({"face":p,"body":name,"index":index})
+        };
+        for (x, plate, stem) in tees {
+            let line = [face(plate, [0.0, 0.0, 1.0], [x, -20.0, 0.0]), face(stem, [0.0, -1.0, 0.0], [x, -4.0, 20.0])];
+            s.execute("weld.create", &json!({"weld_type":"fillet","size":{"a":4},"picks":{"line":line}})).unwrap();
+        }
+        let beads = |s: &Session| {
+            let world = s.world_state().unwrap();
+            let shown = s.with_weld_beads(world.clone());
+            shown.bodies[world.bodies.len()..].to_vec()
+        };
+        let before = beads(&s);
+        assert_eq!(before.len(), 2, "{:?}", before.iter().map(|b| &b.name).collect::<Vec<_>>());
+        s.execute("solid.move", &json!({"bodies":["Stem A"],"translate":[5,0,0]})).unwrap();
+        let after = beads(&s);
+        assert_eq!(after.len(), 2);
+        assert!(!after[0].body.same_shape(&before[0].body), "the weld on the moved stem moves with it (its plate goes too: welded)");
+        assert!(after[1].body.same_shape(&before[1].body), "the weld 500 mm from it is kept as it was");
+    }
+    #[test]
+    fn a_moved_parts_welds_are_carried_and_stop_fitting_past_the_gap_tolerance() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":200,"width":60,"height":8,"corner":[-100,-30,-8],"operation":"new","body_name":"Plate"})).unwrap();
+        s.execute("solid.box", &json!({"length":100,"width":8,"height":40,"corner":[-50,-4,0],"operation":"new","body_name":"Stem"})).unwrap();
+        let state = s.world_state().unwrap();
+        let face = |name: &str, n: [f64; 3], p: [f64; 3]| {
+            let body = &state.body(name).unwrap().body;
+            let index = (0..body.face_count())
+                .find(|&f| body.face_square_level(f, n.into(), p.into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9))
+                .unwrap();
+            json!({"face":p,"body":name,"index":index})
+        };
+        let line = [face("Plate", [0.0, 0.0, 1.0], [0.0, -20.0, 0.0]), face("Stem", [0.0, -1.0, 0.0], [0.0, -4.0, 20.0])];
+        s.execute("weld.create", &json!({"weld_type":"fillet","size":{"a":4},"picks":{"line":line}})).unwrap();
+        let world = s.world_state().unwrap();
+        let _ = s.with_weld_beads(world.clone());
+        let shift = |x: f64, y: f64, z: f64| {
+            let mut m = solidcraft_doc::IDENTITY;
+            m[3] = [x, y, z, 1.0];
+            m
+        };
+        let carried = s.welds_carried_by(&world, &["Stem".to_string()]);
+        assert_eq!(carried.len(), 1, "the stem's fillet goes with it");
+        let weld = &carried[0];
+        assert!(!weld.beads.is_empty());
+        assert!(weld.fits(&solidcraft_doc::IDENTITY), "where it was built");
+        assert!(weld.fits(&shift(10.0, 0.0, 0.0)), "slid along the joint, on the longer plate still");
+        assert!(weld.fits(&shift(0.0, 0.0, 0.2)), "a gap within ISO 5817 level C");
+        assert!(!weld.fits(&shift(0.0, 0.0, 5.0)), "lifted 5 mm off the plate");
+        assert!(weld.fits(&shift(0.0, 10.0, 0.0)), "pushed across the plate, on it still");
+        assert!(!weld.fits(&shift(0.0, 0.0, -3.0)), "pushed 3 mm into the plate");
+        let both = s.welds_carried_by(&world, &["Plate".to_string(), "Stem".to_string()]);
+        assert!(both.len() == 1 && both[0].fits(&shift(0.0, 0.0, 50.0)), "both parts moved: the weld moves whole");
+        s.set_weld_hidden(s.doc.welds[0].id, true);
+        assert!(s.welds_carried_by(&world, &["Stem".to_string()]).is_empty(), "a hidden weld is not drawn");
+    }
+    /// A part whose face changed shape while its vertices stayed (a stem's arc side bent further,
+    /// its ends kept) is no weldment moved as one: its weld's beads are built again, not carried
+    /// over by the identity motion its unchanged vertices give.
+    #[test]
+    fn a_part_whose_face_changed_shape_with_its_vertices_kept_does_not_carry_its_beads() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":200,"width":60,"height":8,"corner":[-100,-30,-8],"operation":"new","body_name":"Plate"})).unwrap();
+        s.execute("sketch.create", &json!({"plane":"XY","name":"Foot"})).unwrap();
+        s.execute("sketch.line", &json!({"points":[[50,0],[50,-4],[-50,-4],[-50,0]]})).unwrap();
+        s.execute("sketch.arc.three_point", &json!({"start":[-50,0],"end":[50,0],"through":[0,5],"id":"a1"})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("solid.extrude", &json!({"distance":40})).unwrap();
+        let stem = s.model.state().bodies.iter().find(|b| b.name != "Plate").expect("the stem").name.clone();
+        let pick = |body: &str| solidcraft_doc::weld::WeldPick {
+            point: None,
+            edge: None,
+            face: Some([0.0, 0.0, 0.0]),
+            body: Some(body.into()),
+            index: Some(0),
+            name: None,
+            from_edges: None,
+            source: None,
+        };
+        let mut settings = solidcraft_doc::weld::WeldSettings::default();
+        settings.picks.insert("line".into(), vec![pick("Plate"), pick(&stem)]);
+        let was = s.world_state().unwrap();
+        s.execute("sketch.edit", &json!({"sketch":"Foot"})).unwrap();
+        s.execute("sketch.delete", &json!({"entities":["a1"]})).unwrap();
+        s.execute("sketch.arc.three_point", &json!({"start":[-50,0],"end":[50,0],"through":[0,12]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let now = s.world_state().unwrap();
+        let (a, b) = (&was.body(&stem).unwrap().body, &now.body(&stem).unwrap().body);
+        assert_eq!((a.vertex_count(), a.face_count()), (b.vertex_count(), b.face_count()), "the same vertices and faces");
+        assert!(solidcraft_doc::weld_beads::carried_motion(&settings, &was, &now).is_none(), "the beads are built again");
+        // the same parts moved as one are carried
+        s.execute("solid.move", &json!({"bodies":["Plate", stem],"translate":[5,0,0]})).unwrap();
+        assert!(solidcraft_doc::weld_beads::carried_motion(&settings, &now, &s.world_state().unwrap()).is_some());
+    }
+    /// Welded parts act as one fixed joint (#24180): moving or aligning one moves the parts welded
+    /// to it in the same feature, and its beads are carried by the move, not built again. A copy
+    /// takes only what it names; a target on a welded part is refused.
+    #[test]
+    fn welded_parts_move_as_one_and_carry_their_beads() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":100,"width":60,"height":8,"corner":[-50,-30,-8],"operation":"new","body_name":"Plate"})).unwrap();
+        s.execute("solid.box", &json!({"length":100,"width":8,"height":40,"corner":[-50,-4,0],"operation":"new","body_name":"Stem"})).unwrap();
+        s.execute("solid.box", &json!({"length":20,"width":20,"height":20,"corner":[200,0,0],"operation":"new","body_name":"Block"})).unwrap();
+        let state = s.world_state().unwrap();
+        let face = |name: &str, n: [f64; 3], p: [f64; 3]| {
+            let body = &state.body(name).unwrap().body;
+            let index = (0..body.face_count())
+                .find(|&f| body.face_square_level(f, n.into(), p.into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9))
+                .unwrap();
+            json!({"face":p,"body":name,"index":index})
+        };
+        let line = [face("Plate", [0.0, 0.0, 1.0], [0.0, -20.0, 0.0]), face("Stem", [0.0, -1.0, 0.0], [0.0, -4.0, 20.0])];
+        s.execute("weld.create", &json!({"weld_type":"fillet","size":{"a":4},"picks":{"line":line}})).unwrap();
+        let beads = |s: &Session| {
+            let world = s.world_state().unwrap();
+            let shown = s.with_weld_beads(world.clone());
+            (world.clone(), shown.bodies[world.bodies.len()..].to_vec())
+        };
+        let min_x = |w: &Arc<solidcraft_doc::ModelState>, name: &str| w.body(name).unwrap().body.exact_bounds().unwrap().min.x;
+        let (was, before) = beads(&s);
+        assert!(!before.is_empty());
+
+        let r = s.execute("solid.move", &json!({"bodies":["Stem"],"translate":[5,0,0]})).unwrap();
+        assert!(r["note"].as_str().is_some_and(|n| n.contains("`Plate` (W1)")), "{r}");
+        let (now, after) = beads(&s);
+        for (name, x) in [("Plate", -45.0), ("Stem", -45.0), ("Block", 200.0)] {
+            assert!((min_x(&now, name) - x).abs() < 1e-9, "{name} at {}", min_x(&now, name));
+        }
+        let m = solidcraft_doc::weld_beads::carried_motion(&s.doc.welds[0].settings, &was, &now).expect("the parts moved as one");
+        assert!(m[3].iter().zip([5.0, 0.0, 0.0, 1.0]).all(|(a, b)| (a - b).abs() < 1e-9), "{m:?}");
+        assert_eq!(after.len(), before.len());
+        for (a, b) in after.iter().zip(&before) {
+            let (a, b) = (a.body.exact_bounds().unwrap(), b.body.exact_bounds().unwrap());
+            assert!((a.min.x - b.min.x - 5.0).abs() < 1e-9 && (a.max.z - b.max.z).abs() < 1e-9, "{a:?} from {b:?}");
+        }
+
+        // A copy takes only what it names.
+        let r = s.execute("solid.move", &json!({"bodies":["Stem"],"translate":[0,0,100],"copy":true})).unwrap();
+        assert!(r["note"].as_str().is_none_or(|n| !n.contains("W1")), "{r}");
+        assert!((min_x(&s.world_state().unwrap(), "Plate") + 45.0).abs() < 1e-9);
+
+        // Aligning the stem onto the block takes the plate along; onto the plate it is refused.
+        let before = s.doc.clone();
+        let err = s.execute("solid.align", &json!({"bodies":["Stem"],"from_face":[5,-4,20],"to_face":[0,-20,0]})).unwrap_err().to_string();
+        assert!(err.contains("`Plate`, which W1 welds"), "{err}");
+        assert_eq!(s.doc, before);
+        let r = s.execute("solid.align", &json!({"bodies":["Stem"],"from_face":[5,-4,20],"to_face":[200,10,10]})).unwrap();
+        assert!(r["note"].as_str().is_some_and(|n| n.contains("`Plate` (W1)")), "{r}");
+    }
+    #[test]
+    fn weld_edit_replaces_the_weld_keeping_its_identity_and_number() {
+        let mut s = Session::default();
+        let first = crate::tests::tee_weld(&mut s, 0, json!({"size":{"a":3}}));
+        s.execute("weld.create", &first).unwrap();
+        let second = crate::tests::tee_weld(&mut s, 1, json!({}));
+        s.execute("weld.create", &second).unwrap();
+        let (id, number) = (s.doc.welds[0].id, s.doc.welds[0].number);
+        let mut edited = first.clone();
+        edited["size"] = json!({"a":5});
+        edited["replace"] = json!(id);
+        let reply = s.execute("weld.create", &edited).unwrap();
+        assert_eq!(reply["id"], id);
+        assert_eq!(reply["number"], format!("W{number}"));
+        assert_eq!(s.doc.welds.len(), 2);
+        assert_eq!(s.doc.welds[0].settings.size["a"], 5.);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc.welds[0].settings.size["a"], 3.);
+        let before = s.doc.clone();
+        edited["replace"] = json!(999_999);
+        assert!(s.execute("weld.create", &edited).is_err());
+        assert_eq!(s.doc, before);
+    }
+    #[test]
+    fn a_background_tab_lets_go_of_its_weld_beads_kernel_forms() {
+        // CodeRabbit on #29046: the beads are not in the model's state, so a tab sent to the
+        // background let go of its parts' kernel forms but kept the beads'. They go too, and come
+        // back when the bead is used again
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":100,"width":100,"height":10,"corner":[0,0,0],"body_name":"Base"})).unwrap();
+        s.execute("solid.box", &json!({"length":100,"width":10,"height":60,"corner":[0,45,10],"operation":"new","body_name":"Stem"})).unwrap();
+        let picks = json!({"line":[{"face":[50,30,10],"body":"Base","index":0},{"face":[50,45,40],"body":"Stem","index":3}]});
+        s.execute("weld.create", &json!({"weld_type":"fillet","size":{"a":"4 mm"},"face":"flat","picks":picks})).unwrap();
+        let bead = s.weld_beads()[0].clone();
+        let volume = bead.body.volume_at(1e-6).unwrap();
+        assert!(bead.body.holds_kernel_form(), "measuring the bead builds its kernel form");
+        let forms = s.release_background_forms();
+        assert!(!forms.is_empty());
+        assert!(!bead.body.holds_kernel_form(), "the bead's kernel form is let go with the tab's");
+        assert!(!s.weld_beads()[0].body.holds_kernel_form());
+        // built again on use, the same bead
+        assert!(s.weld_beads()[0].body.reads_back().is_ok());
+        assert!(s.weld_beads()[0].body.holds_kernel_form(), "using the bead builds its kernel form again");
+        assert!((s.weld_beads()[0].body.volume_at(1e-6).unwrap() - volume).abs() < 1e-9 * volume);
     }
     #[test]
     fn a_built_weld_s_bead_is_drawn_in_a_design_with_components() {
@@ -253,11 +883,11 @@ mod weld_tests {
             s.execute("weld.create", &json!({"weld_type":"fillet","size":{"a":"4 mm"},"face":"flat","picks":picks})).unwrap()["id"].as_u64().unwrap();
         let names = |st: &solidcraft_doc::ModelState| st.bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
         let world = s.world_state().unwrap();
-        assert!(!names(&world).iter().any(|n| n.contains("bead")), "{:?}", names(&world));
+        assert!(!names(&world).iter().any(|n| n.contains("W1")), "{:?}", names(&world));
         let drawn = s.drawn_world_state().unwrap();
-        assert_eq!(names(&drawn), [names(&world), vec!["W1 bead".to_owned()]].concat());
+        assert_eq!(names(&drawn), [names(&world), vec!["W1 fillet 1".to_owned()]].concat());
         // where the builder made it, along the joint between the root's parts
-        let bead = drawn.body("W1 bead").unwrap().mesh().bounds();
+        let bead = drawn.body("W1 fillet 1").unwrap().mesh().bounds();
         let built = s.weld_beads()[0].mesh().bounds();
         assert_eq!((bead.min, bead.max), (built.min, built.max));
         assert!(bead.min.y > 39.0 && bead.max.y <= 45.0 + 1e-6 && bead.min.z >= 10.0 - 1e-6, "{bead:?}");
@@ -297,10 +927,10 @@ mod weld_tests {
         let names: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
         assert_eq!(names, ["Base", "Stem"]);
         let beads = s.weld_beads();
-        assert_eq!(beads.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["W1 bead"]);
+        assert_eq!(beads.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["W1 fillet 1"]);
         // drawn (the viewport, snapshots, MCP screenshots) after the bodies
         let drawn: Vec<String> = s.drawn_world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
-        assert_eq!(drawn, ["Base", "Stem", "W1 bead"]);
+        assert_eq!(drawn, ["Base", "Stem", "W1 fillet 1"]);
         // a flat 4 mm throat: legs of 4√2, a triangle of 16 mm² along the 100 mm joint
         let bead = beads[0].body.volume_at(1e-6).unwrap();
         assert!((bead - 1600.0).abs() < 1.0, "{bead}");
@@ -317,12 +947,99 @@ mod weld_tests {
         s.execute("weld.delete", &json!({"id":id})).unwrap();
         assert!(s.weld_beads().is_empty());
     }
+
+    /// Item 12 (18 Dec): a setting the weld cannot build as asked is refused, naming its key, and
+    /// nothing is saved; the old sharp_mitre turns a fillet's corners mitred.
+    #[test]
+    fn a_setting_the_weld_does_not_build_is_refused_naming_its_key() {
+        let mut s = Session::default();
+        for (n, (extra, key)) in [
+            (json!({"weld_type":"butt","ends":"tapered"}), "`ends`: a butt weld keeps its full throat"),
+            (json!({"weld_type":"butt","last_end":"rounded"}), "`last_end`: a butt weld"),
+            (json!({"weld_type":"surfacing","ends":"rounded"}), "`ends`: a surfacing layer"),
+            (json!({"weld_type":"butt","root":"backing_permanent"}), "`root` backing_permanent: backing strips are not modelled"),
+            (json!({"weld_type":"spot","root":"melt_through"}), "`root` melt_through: a spot or seam weld"),
+            (json!({"weld_type":"seam","root":"melt_through"}), "`root` melt_through: a spot or seam weld"),
+            (json!({"weld_type":"seam","overlap":2}), "`overlap`: a seam weld is given by its width c"),
+            (json!({"weld_type":"plug","blend_toes":true}), "`blend_toes`"),
+            (json!({"weld_type":"fillet","penetration_shown":true}), "`penetration_shown`"),
+            (json!({"weld_type":"spot","sharp_mitre":true}), "`sharp_mitre`"),
+            (json!({"weld_type":"fillet","root_gap":2}), "`root_gap`: a root gap belongs to a butt weld"),
+            (json!({"weld_type":"edge","blend_toes":true}), "`blend_toes`: toes are blended on fillet and butt welds"),
+            (json!({"weld_type":"fillet","overlap":2}), "`overlap`: an overlap is a surfacing layer's"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let weld = crate::tests::tee_weld(&mut s, u32::try_from(n).unwrap(), extra.clone());
+            let before = s.doc.welds.clone();
+            let error = s.execute("weld.create", &weld).unwrap_err().to_string();
+            assert!(error.contains(key), "{extra}: {error}");
+            assert_eq!(s.doc.welds, before);
+        }
+        let mitred = crate::tests::tee_weld(&mut s, 20, json!({"size":{"a":3},"sharp_mitre":true}));
+        assert_eq!(crate::cmd::weld::settings_of(&s, &mitred).unwrap().corners, "mitred");
+        let named = crate::tests::tee_weld(&mut s, 21, json!({"size":{"a":3},"sharp_mitre":true,"corners":"wrapped"}));
+        assert_eq!(crate::cmd::weld::settings_of(&s, &named).unwrap().corners, "wrapped");
+        // a fillet's blended toes build (ISO 2553:2019 Table 3 No. 4): its toes run out 2 mm over
+        // the base and the web
+        let beads = s.weld_beads().len();
+        let blended = crate::tests::tee_weld(&mut s, 22, json!({"size":{"a":3},"face":"convex","blend_toes":true,"overlap":2}));
+        s.execute("weld.create", &blended).unwrap();
+        assert_eq!(s.weld_beads().len(), beads + 1);
+    }
+
+    /// Item 18 (ruling of 18 Dec): a bare weld size is in the design's unit, inches in an inch
+    /// design, saved in mm; a unit typed wins; the defaults stay mm; spans' `_mm` keys stay mm.
+    #[test]
+    fn weld_sizes_are_read_in_the_design_unit() {
+        let mut s = Session::default();
+        s.doc_mut().units = "in".into();
+        let settings = |s: &Session, p: Value| crate::cmd::weld::settings_of(s, &p).unwrap();
+        let fillet = settings(
+            &s,
+            json!({"weld_type":"fillet","size":{"a":0.125,"s":"2 mm"},"overlap":"0.1","spans":{"count":2,"length_mm":50,"pitch_mm":"100"}}),
+        );
+        assert!((fillet.size["a"] - 3.175).abs() < 1e-9 && (fillet.size["s"] - 2.0).abs() < 1e-9, "{:?}", fillet.size);
+        assert!(fillet.overlap.is_some_and(|o| (o - 2.54).abs() < 1e-9), "{:?}", fillet.overlap);
+        let spans = fillet.spans.unwrap();
+        assert!((spans.length_mm - 50.0).abs() < 1e-9 && (spans.pitch_mm - 100.0).abs() < 1e-9);
+        let butt = settings(&s, json!({"weld_type":"butt","root_gap":0.1}));
+        assert!(butt.root_gap.is_some_and(|g| (g - 2.54).abs() < 1e-9) && (butt.size["h"] - 1.0).abs() < 1e-9, "{:?} {:?}", butt.root_gap, butt.size);
+        assert!((settings(&s, json!({"weld_type":"fillet"})).size["a"] - 3.0).abs() < 1e-9);
+    }
 }
 
 // The helpers other modules' tests use: one file, also built by tests/integration.rs.
 #[path = "test_helpers.rs"]
 mod helpers;
 pub(crate) use helpers::*;
+
+/// weld.create's parameters for a fillet on a T joint of its own: a base plate and a web standing
+/// on it, made here `n` x 100 mm along y from the others, the web's +x side and the base's top
+/// picked; `extra` keys are added. A weld needs picks or a path (no symbol-only welds, 18 Dec),
+/// so a test that needs a saved weld places it here.
+pub(crate) fn tee_weld(s: &mut Session, n: u32, extra: Value) -> Value {
+    let (base, web, y) = (format!("Base{n}"), format!("Web{n}"), f64::from(n) * 100.0);
+    let corner = y - 20.0;
+    s.execute("solid.box", &json!({"length":42,"width":40,"height":8,"corner":[-30,corner,0],"operation":"new","body_name":&base})).unwrap();
+    s.execute("solid.box", &json!({"length":8,"width":40,"height":32,"corner":[-4,corner,8],"operation":"new","body_name":&web})).unwrap();
+    let state = s.model.state();
+    // the face hit on the plane `axis` = `at`
+    let hit = |name: &str, from: [f64; 3], dir: [f64; 3], axis: usize, at: f64| {
+        state.body(name).unwrap().body.face_hits_by_ray(from, dir).unwrap().into_iter().find(|h| (h.point[axis] - at).abs() < 1e-6).unwrap()
+    };
+    let side = hit(&web, [20.0, y, 20.0], [-1.0, 0.0, 0.0], 0, 4.0);
+    let top = hit(&base, [8.0, y, 50.0], [0.0, 0.0, -1.0], 2, 8.0);
+    let mut weld = json!({"weld_type":"fillet","picks":{"line":[
+        {"face":side.point,"body":web,"index":side.face},
+        {"face":top.point,"body":base,"index":top.face}
+    ]}});
+    if let (Some(weld), Some(extra)) = (weld.as_object_mut(), extra.as_object()) {
+        weld.extend(extra.clone());
+    }
+    weld
+}
 
 pub(crate) mod mesh_convert;
 
@@ -832,27 +1549,96 @@ fn pieces_of_a_split_body_keep_its_material_and_appearance() {
 }
 
 /// #29302: a cut that splits a body says so in its result, naming each piece with its volume, the
-/// one that keeps the body's name first (the issue's bar and slot: a 600 mm³ offcut and the
-/// 19,000 mm³ part). A cut that splits nothing has no such note.
+/// one that keeps the body's name first: the largest, at either end (the issue's bar and slot, here
+/// notched: the 95 × 20 × 10 − 80 = 18,920 mm³ part and a 3 × 20 × 10 = 600 mm³ offcut). A cut that
+/// splits nothing has no such note.
 #[test]
 fn a_cut_that_splits_a_body_says_so_in_its_result() {
+    for slot_x in [45, -47] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-50, -10, 0], "length": 100, "width": 20, "height": 10, "name": "Bar", "body_name": "Bar"}));
+        let notch =
+            run(&mut s, "solid.box", json!({"corner": [-10, -15, 8], "length": 2, "width": 30, "height": 5, "operation": "cut", "targets": ["Bar"]}));
+        assert!(notch.get("note").is_none(), "a notch splits nothing: {notch}");
+        let r = run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [slot_x, -15, -5], "length": 2, "width": 30, "height": 20, "operation": "cut", "targets": ["Bar"], "name": "Slot"}),
+        );
+        let note = r["note"].as_str().unwrap_or_default().to_string();
+        let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+        assert_eq!(names, ["Bar", "Bar (1)"], "{r}");
+        let mut volume = |name: &str| run(&mut s, "inspect.measure", json!({"bodies": [name]}))["total"]["volume_mm3"].as_f64().unwrap();
+        let (bar, rest) = (volume("Bar"), volume("Bar (1)"));
+        assert!((bar - (19_000.0 - 80.0)).abs() < 1e-6 && (rest - 600.0).abs() < 1e-6, "slot at {slot_x}: {bar} {rest}");
+        assert_eq!(note, "`Bar` was split into 2 bodies: `Bar` (18,920 mm³) and `Bar (1)` (600 mm³).", "{r}");
+    }
+}
+
+/// #29302, the issue's plate: a 20 × 20 × 2 plate with a 2 × 2 × 6 post joined at z 1, cut through
+/// the post by a slab at z 2.5 to 3. The plate's piece (800 + 2 × 2 × 0.5 = 802 mm³) keeps the
+/// name, not the post's top (2 × 2 × 4 = 16 mm³), and the reply and the timeline say so in that
+/// order. The cut saves which piece it gave the name to.
+#[test]
+fn the_largest_piece_of_a_cut_body_keeps_its_name() {
     let mut s = Session::default();
-    run(&mut s, "solid.box", json!({"corner": [-50, -10, 0], "length": 100, "width": 20, "height": 10, "name": "Bar", "body_name": "Bar"}));
-    let notch =
-        run(&mut s, "solid.box", json!({"corner": [-10, -15, 8], "length": 2, "width": 30, "height": 5, "operation": "cut", "targets": ["Bar"]}));
-    assert!(notch.get("note").is_none(), "a notch splits nothing: {notch}");
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 2, "body_name": "Plate", "name": "Plate"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [9, 9, 1], "length": 2, "width": 2, "height": 6, "operation": "join", "targets": ["Plate"], "name": "Post"}),
+    );
     let r = run(
         &mut s,
         "solid.box",
-        json!({"corner": [45, -15, -5], "length": 2, "width": 30, "height": 20, "operation": "cut", "targets": ["Bar"], "name": "Slot"}),
+        json!({"corner": [-5, -5, 2.5], "length": 30, "width": 30, "height": 0.5, "operation": "cut", "targets": ["Plate"], "name": "Slab"}),
     );
-    let note = r["note"].as_str().unwrap_or_default();
-    let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
-    assert_eq!(names, ["Bar", "Bar (1)"], "{r}");
     let mut volume = |name: &str| run(&mut s, "inspect.measure", json!({"bodies": [name]}))["total"]["volume_mm3"].as_f64().unwrap();
-    let (bar, rest) = (volume("Bar"), volume("Bar (1)"));
-    assert!((bar - 600.0).abs() < 1e-6 && (rest - (19_000.0 - 80.0)).abs() < 1e-6, "{bar} {rest}");
-    assert_eq!(note, "`Bar` was split into 2 bodies: `Bar` (600 mm³) and `Bar (1)` (18,920 mm³).", "{r}");
+    let (plate, top) = (volume("Plate"), volume("Plate (1)"));
+    assert!((plate - 802.0).abs() < 1e-6 && (top - 16.0).abs() < 1e-6, "{plate} {top}");
+    assert_eq!(r["note"].as_str(), Some("`Plate` was split into 2 bodies: `Plate` (802 mm³) and `Plate (1)` (16 mm³)."), "{r}");
+    let said = run(&mut s, "timeline.inspect", json!({"feature": "Slab"}))["note"].as_str().unwrap_or_default().to_string();
+    let at = |what: &str| said.find(what).unwrap_or(usize::MAX);
+    assert!(at("`Plate` (802 mm³)") < at("`Plate (1)`") && at("`Plate (1)`") < usize::MAX, "{said:?}");
+    let saved = s.doc.features.iter().find(|f| f.name == "Slab").and_then(|f| f.name_kept_by.clone());
+    assert_eq!(saved.map(|k| k.len()), Some(1), "the cut saves the piece that kept the name");
+}
+
+/// #29302: a component copied with Paste New copies its cut with an empty record, so the copy's
+/// plate keeps its name on its own largest piece (802 mm³, the post's top 16 mm³ is the cut's), as
+/// the original does, and its record names the copy's plate.
+#[test]
+fn a_copied_component_gives_its_cut_bodys_name_to_the_largest_piece() {
+    let mut s = Session::default();
+    let c = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    let cid = c["component"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 2, "body_name": "Plate", "name": "Plate"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [9, 9, 1], "length": 2, "width": 2, "height": 6, "operation": "join", "targets": ["Plate"], "name": "Post"}),
+    );
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [-5, -5, 2.5], "length": 30, "width": 30, "height": 0.5, "operation": "cut", "targets": ["Plate"], "name": "Slab"}),
+    );
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let pn = run(&mut s, "component.paste_new", json!({"component": cid, "translate": [0, -40, 0]}));
+    let copied = pn["component"].as_u64().unwrap();
+    let state = s.model.state();
+    let volumes = |feature: u64| -> Vec<f64> {
+        state.bodies.iter().filter(|b| b.feature == feature).map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).collect()
+    };
+    for component in [cid, copied] {
+        let features: Vec<&solidcraft_doc::Feature> = s.doc.features.iter().filter(|f| f.component == component).collect();
+        let (plate, slab) = (features.first().unwrap(), features.iter().find(|f| solidcraft_doc::names_pieces_by_size(f)).unwrap());
+        let (kept, cut) = (volumes(plate.id), volumes(slab.id));
+        assert!(kept.len() == 1 && (kept[0] - 802.0).abs() < 1e-6, "component {component}: {kept:?}");
+        assert!(cut.len() == 1 && (cut[0] - 16.0).abs() < 1e-6, "component {component}: {cut:?}");
+        let record: Vec<u64> = slab.name_kept_by.iter().flatten().map(|(id, _)| *id).collect();
+        assert_eq!(record, [plate.id], "component {component}");
+    }
 }
 
 /// #29393: an Extrude cut with `keep_removed` keeps the material it takes from the body as a new
@@ -1417,9 +2203,12 @@ fn join_of_a_lobed_disc_pattern_is_not_refused() {
 
 mod barrel_join;
 mod blend_fit;
+mod chamfer_open_rim_saved;
+mod chamfer_two_distance_saved;
 mod component_frames;
 mod curvature_radius;
 mod curved_seam_round;
+mod drafted_off_xy_saved;
 mod flush_join_loft;
 mod gltf_import;
 mod import_component;
@@ -1444,6 +2233,7 @@ mod rounded_loft_face;
 mod sphere_lens;
 mod spiral_join;
 mod step_import_options;
+mod sweep_into_itself;
 mod xz_plane;
 
 /// Plan area a round of radius `r` fills at the concave corner `x` where circles (c1, r1) and
@@ -2745,10 +3535,19 @@ fn an_occurrence_given_a_bodys_name_says_it_is_a_body() {
     assert!(error.ends_with("no occurrence `Nothing`"), "{error}");
 }
 
-/// Common verbs recover the command in the same namespace, without executing an alias.
+/// Common verbs recover the command in the same namespace, and the design file's namespaces
+/// (`doc`, `document`, `file`) the same verb in a sibling one, without executing an alias.
 #[test]
 fn unknown_commands_suggest_equivalent_verbs_in_the_same_namespace() {
-    for (id, candidate) in [("note.create", "notes.add"), ("render.lights.create", "render.cameras.add"), ("create", "add"), (".create", ".add")] {
+    for (id, candidate) in [
+        ("note.create", "notes.add"),
+        ("render.lights.create", "render.cameras.add"),
+        ("create", "add"),
+        (".create", ".add"),
+        ("doc.", "file."),
+        ("doc.save", "file.open"),
+        ("doc.save", "view.save"),
+    ] {
         assert!(!crate::cmd::command_verb_alternative(id, candidate), "{id}: {candidate}");
     }
     let mut s = Session::default();
@@ -2760,6 +3559,12 @@ fn unknown_commands_suggest_equivalent_verbs_in_the_same_namespace() {
         ("parameters.create", "parameters.add"),
         ("render.lights.create", "render.lights.add"),
         ("render.lights.delete", "render.lights.remove"),
+        // The design file's namespaces: the same verb in a sibling namespace comes first.
+        ("doc.save", "file.save"),
+        ("document.save", "file.save"),
+        ("doc.export", "file.export"),
+        ("file.open", "doc.open"),
+        ("file.close", "document.close"),
     ] {
         let error = s.execute(id, &json!({})).unwrap_err();
         assert!(matches!(error, crate::EngineError::UnknownCommand(_)), "{id}: {error}");
@@ -2873,6 +3678,16 @@ fn silhouette_is_an_agent_command_not_a_toolbar_button() {
     let spec = specs.iter().find(|c| c.id == "inspect.silhouette").unwrap();
     assert!(spec.tab.is_empty(), "{} › {}", spec.tab, spec.panel);
     assert!(!spec.undoable);
+}
+
+#[test]
+fn silhouette_stops_when_cancelled() {
+    let mut s = Session::default();
+    silhouette_box(&mut s, "Box", 0.0, 20.0, 30.0);
+    let stop = solidcraft_kernel::Stop::new();
+    stop.stop();
+    let err = stop.within(|| s.execute("inspect.silhouette", &json!({"rows": 60}))).unwrap_err();
+    assert!(matches!(err, crate::EngineError::Cancelled(_)), "{err:?}");
 }
 
 #[test]
@@ -6444,6 +7259,50 @@ fn split_body_pieces_stay_in_the_component_of_the_split_body() {
     // The design's owner sets agree.
     let st = s.model.state();
     assert_eq!(s.doc.body_owners(&st), std::collections::HashSet::from([component]));
+}
+
+/// A design placing more than the placement walk reaches (#34440): the world, and so
+/// `inspect.measure`, has only the bodies of the placements walked, and the reply says the rest
+/// are left out of its count and totals rather than give short totals as the whole design's. Made
+/// with depth, the walk's other limit, which `placements_complete` checks the same way as the
+/// 100,000 placements of the report: a chain of components one inside the next down to the
+/// deepest level the walk places, with the part's occurrence moved into the last of them, whose
+/// children the walk does not expand. Bodies named one by one are measured without the warning.
+#[test]
+fn measuring_an_assembly_past_the_walks_limit_says_bodies_are_left_out() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Base"}));
+    let (component, occurrence) = block_in_component(&mut s);
+    let whole = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(whole["body_count"], 2, "{whole}");
+    assert!((whole["total"]["volume_mm3"].as_f64().unwrap() - 9000.0).abs() < 1e-6, "{whole}");
+    assert!(whole.get("warnings").is_none(), "{whole}");
+    // Levels 0..=64: the occurrence of level k has a path k + 1 long, so the last one's path is
+    // MAX_PLACEMENT_DEPTH + 1 long and the walk places it but nothing inside it.
+    let depth = solidcraft_doc::MAX_PLACEMENT_DEPTH as u64;
+    let doc = s.doc_mut();
+    for level in 0..=depth {
+        let (id, parent) = (1000 + level, if level == 0 { 0 } else { 1000 + level - 1 });
+        doc.components.push(solidcraft_doc::Component { id, name: format!("L{level}"), parent, ..Default::default() });
+        // From JSON, so a field another change adds to occurrences takes its default here.
+        let placed = json!({"id": 5000 + level, "component": id, "parent": parent, "name": format!("L{level}")});
+        doc.occurrences.push(serde_json::from_value(placed).unwrap());
+    }
+    doc.components.iter_mut().filter(|c| c.id == component).for_each(|c| c.parent = 1000 + depth);
+    doc.occurrences.iter_mut().filter(|o| o.id == occurrence).for_each(|o| o.parent = 1000 + depth);
+    assert!(!s.doc.placements_complete());
+    let short = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(short["body_count"], 1, "{short}");
+    assert!((short["total"]["volume_mm3"].as_f64().unwrap() - 8000.0).abs() < 1e-6, "{short}");
+    let said =
+        |reply: &Value| reply["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().unwrap_or_default().contains("100000 placements")));
+    assert!(said(&short), "{short}");
+    for asked in [json!({"count_only": true}), json!({"names_only": true}), json!({"within": {"min": [-100, -100, -100], "max": [100, 100, 100]}})] {
+        let reply = run(&mut s, "inspect.measure", asked.clone());
+        assert!(said(&reply), "{asked}: {reply}");
+    }
+    let named = run(&mut s, "inspect.measure", json!({"bodies": ["Base"]}));
+    assert!(named.get("warnings").is_none(), "{named}");
 }
 
 /// The same for a body moved into a component after it was made.
@@ -10688,6 +11547,71 @@ fn combine_cut_offset_round_edges() {
     assert_eq!(saved["offset_edges"], "round", "{saved}");
 }
 
+/// Regression for #34848: when `solid.combine` cuts with a clearance offset whose grown tool body
+/// fails the kernel validity check, the cut must refuse with a message naming the offset and the
+/// tool body rather than leaving the target unchanged with "the cut removes no material; check
+/// that the tool bodies overlap".
+#[test]
+fn combine_cut_offset_round_invalid_tool_is_refused_naming_offset() {
+    let build = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"diameter": 64, "height": 70, "base": [0, 0, 36], "name": "Ring", "body_name": "Band"}));
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"diameter": 55, "height": 110, "base": [0, 0, 34], "operation": "cut", "targets": ["Band"], "name": "Bore"}),
+        );
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [-40, -7.5, 31], "length": 20, "width": 15, "height": 120, "operation": "intersect", "targets": ["Band"], "name": "Trim"}),
+        );
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "ArmSketch"}));
+        run(
+            &mut s,
+            "sketch.line",
+            json!({"points": [[-28.6264, -36.3648], [1.6885, -30.6], [24, -30.6], [24, -26.6], [1.3115, -26.6], [-29.3736, -32.4352]], "closed": true}),
+        );
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 15, "direction": "symmetric", "operation": "join", "name": "Arm"}));
+        run(&mut s, "solid.box", json!({"corner": [-45, -20, 20], "length": 40, "width": 40, "height": 30, "name": "Target", "body_name": "Target"}));
+        s
+    };
+
+    // Control: without an offset, Band overlaps Target and cuts ~2416 mm^3 cleanly.
+    let mut without_offset = build();
+    run(
+        &mut without_offset,
+        "solid.combine",
+        json!({"target": "Target", "tools": ["Band"], "operation": "cut", "keep_tools": true, "name": "Direct cut"}),
+    );
+    let direct_vol = solidcraft_kernel::measure(&without_offset.model.state().body("Target").unwrap().body).unwrap().volume;
+    assert!(direct_vol < 46_000.0, "Band must overlap Target without offset, got volume {direct_vol}");
+
+    // With a 0.5 mm round offset: either a valid grown tool cuts material from Target, or the
+    // invalid grown tool is refused naming the offset and `Band` (never silently leaving Target
+    // at 48000 mm^3 with "the cut removes no material").
+    let mut s = build();
+    let res = s.execute(
+        "solid.combine",
+        &json!({"target": "Target", "tools": ["Band"], "operation": "cut", "keep_tools": true, "offset": "0.5", "offset_edges": "round", "name": "Clearance cut"}),
+    );
+    match res {
+        Ok(val) => {
+            let vol = solidcraft_kernel::measure(&s.model.state().body("Target").unwrap().body).unwrap().volume;
+            assert!(
+                vol < direct_vol,
+                "if the 0.5 mm round offset cut succeeds it must remove more material than the un-offset cut ({direct_vol:.2}), got {vol:.2} (reply={val})"
+            );
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            assert!(msg.contains("offset") && msg.contains("Band"), "refusal must name the offset and tool body `Band`, got: {msg}");
+            assert!(!msg.contains("removes no material"), "must not blame tool overlap when the grown offset failed: {msg}");
+        }
+    }
+}
+
 /// A 100 × 60 × 10 plate with a 4 mm pilot hole at (`hx`, 20), and a 10 mm pin 30 tall standing far
 /// off at (200, 200). The pin is kept, so a Combine cut with a placement shows where its copy went.
 fn plate_and_far_pin() -> Session {
@@ -11962,6 +12886,279 @@ fn default_extrude_profiles_leave_the_gap_overlapping_loops_enclose() {
     assert!(rel(actual, expected) < 1e-6, "{actual} vs {expected}");
 }
 
+/// The # of strips drawn on the top face of a block whose corner meets a strip's corner: the
+/// face's projected edges end there too, but the gap among the strips is looked for among the
+/// drawn loops alone, so the default pick still leaves it out: the strips, 4 x 12 less the four
+/// 1 x 1 crossings, not the 6 x 6 gap with them (#19963, #33362).
+#[test]
+fn default_extrude_profiles_leave_the_gap_where_a_projected_corner_meets_a_strip() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 3, "corner": [6, 4, 0], "body_name": "Block"}));
+    run(&mut s, "sketch.create", json!({"plane": {"face": [11, 9, 3]}, "name": "Strips", "project_edges": true}));
+    for points in [
+        [[-6, 3], [6, 3], [6, 4], [-6, 4]],
+        [[-6, -4], [6, -4], [6, -3], [-6, -3]],
+        [[-4, -6], [-3, -6], [-3, 6], [-4, 6]],
+        [[3, -6], [4, -6], [4, 6], [3, 6]],
+    ] {
+        run(&mut s, "sketch.line", json!({"points": points, "closed": true}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Strips", "distance": 1, "operation": "new", "body_name": "Grid", "name": "Grid"}));
+    assert_eq!(timeline_errors(&s), Vec::<String>::new());
+    let state = s.model.state();
+    let grid = state.bodies.iter().find(|b| b.name == "Grid").unwrap();
+    let v = solidcraft_kernel::measure(&grid.body).unwrap().volume;
+    assert!(rel(v, 4.0 * 12.0 - 4.0) < 1e-6, "{v}");
+}
+
+/// A closed ellipse 40 x 20 with a round hole 6 across, extruded 5 mm with `profiles` left out,
+/// saves the default pick, not the ellipse's whole boundaries (its loop repeats a curve id,
+/// span by span), so it follows the sketch once the hole is deleted (#33362).
+#[test]
+fn default_extrude_profiles_on_an_ellipse_follow_a_deleted_hole() {
+    let mut s = Session::default();
+    let sk = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Oval"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [20, 0], "minor_radius": 10}));
+    let hole = run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 3}))["curves"].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Oval", "distance": 5, "name": "Disc"}));
+    assert_eq!(saved_profiles(&s, "Disc"), solidcraft_doc::ProfileSel::DrawnMaterial);
+    assert!(rel(volume(&mut s), PI * (200.0 - 9.0) * 5.0) < 1e-6);
+    run(&mut s, "sketch.edit", json!({"sketch": sk}));
+    let items: Vec<_> = hole.as_array().unwrap().iter().map(|id| json!({"type": "sketch_curve", "id": id})).collect();
+    run(&mut s, "selection.delete", json!({"items": items}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(timeline_errors(&s), Vec::<String>::new());
+    assert!(rel(volume(&mut s), PI * 200.0 * 5.0) < 1e-6);
+}
+
+/// The profiles an extrude saves when `profiles` is left out: the feature named `name`'s.
+fn saved_profiles(s: &Session, name: &str) -> solidcraft_doc::ProfileSel {
+    use solidcraft_doc::FeatureKind;
+    match &s.doc.features.iter().find(|f| f.name == name).unwrap().kind {
+        FeatureKind::Extrude { profiles, .. } => profiles.clone(),
+        other => panic!("{name} is not an extrude: {other:?}"),
+    }
+}
+
+/// A square 40 mm across with a round hole 10 mm across in its middle, extruded 5 mm as `Slab`
+/// with `profiles` left out; the ids of the square's four lines.
+fn holed_slab(s: &mut Session) -> (u64, Vec<serde_json::Value>) {
+    let sk = run(s, "sketch.create", json!({"plane": "XY", "name": "Plate"}))["sketch"].as_u64().unwrap();
+    let square = run(s, "sketch.line", json!({"points": [[0, 0], [40, 0], [40, 40], [0, 40]], "closed": true}))["curves"].as_array().unwrap().clone();
+    run(s, "sketch.circle.center", json!({"center": [20, 20], "radius": 5}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"sketch": "Plate", "distance": 5, "name": "Slab"}));
+    (sk, square)
+}
+
+fn timeline_errors(s: &Session) -> Vec<String> {
+    s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| format!("{}: {e}", r.name))).collect()
+}
+
+/// An extrude made with `profiles` left out, from a square with a round hole, saves that default
+/// as a rule worked out again from the sketch (`drawn_material`), not as the square's curve ids.
+/// So it keeps building, hole kept, after the square is deleted and drawn again bigger with new
+/// curves, and so does a cut after it (#33362). Before, the new curves bounded "no profile".
+#[test]
+fn default_extrude_profiles_follow_a_redrawn_outline() {
+    let mut s = Session::default();
+    let (sk, square) = holed_slab(&mut s);
+    assert_eq!(saved_profiles(&s, "Slab"), solidcraft_doc::ProfileSel::DrawnMaterial);
+    run(&mut s, "solid.cylinder", json!({"base": [5, 5, -1], "radius": 1, "height": 10, "operation": "cut", "name": "Pin"}));
+    let hole = std::f64::consts::PI * 25.0;
+    let pin = std::f64::consts::PI * 5.0;
+    let expected = (1600.0 - hole) * 5.0 - pin;
+    let actual = volume(&mut s);
+    assert!(rel(actual, expected) < 1e-6, "{actual} vs {expected}");
+    // Draw the square again, 10 mm wider, with new curves.
+    run(&mut s, "sketch.edit", json!({"sketch": sk}));
+    let items: Vec<_> = square.iter().map(|id| json!({"type": "sketch_curve", "id": id})).collect();
+    run(&mut s, "selection.delete", json!({"items": items}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [50, 0], [50, 40], [0, 40]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(timeline_errors(&s), Vec::<String>::new());
+    let expected = (2000.0 - hole) * 5.0 - pin;
+    let actual = volume(&mut s);
+    assert!(rel(actual, expected) < 1e-6, "redrawn: {actual} vs {expected}");
+    // Saved and opened, the rule stays a rule.
+    let dir = std::env::temp_dir().join(format!("solidcraft-drawn-material-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("slab.json");
+    run(&mut s, "file.save", json!({"path": path.to_string_lossy()}));
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains(r#""drawn_material""#), "the saved design names the rule");
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert_eq!(saved_profiles(&opened, "Slab"), solidcraft_doc::ProfileSel::DrawnMaterial);
+    let actual = volume(&mut opened);
+    assert!(rel(actual, expected) < 1e-6, "reopened: {actual} vs {expected}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The default pick follows a sketch whose outline is changed in part (a side replaced by two
+/// lines, a roof 10 mm high), and fills the outline once its hole is deleted, as an extrude made
+/// then takes every profile (#33362).
+#[test]
+fn default_extrude_profiles_follow_a_replaced_side_and_a_deleted_hole() {
+    let mut s = Session::default();
+    let (sk, square) = holed_slab(&mut s);
+    let hole = std::f64::consts::PI * 25.0;
+    run(&mut s, "sketch.edit", json!({"sketch": sk}));
+    run(&mut s, "selection.delete", json!({"items": [{"type": "sketch_curve", "id": square[2]}]}));
+    run(&mut s, "sketch.line", json!({"points": [[40, 40], [20, 50], [0, 40]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(timeline_errors(&s), Vec::<String>::new());
+    let expected = (1600.0 + 200.0 - hole) * 5.0;
+    let actual = volume(&mut s);
+    assert!(rel(actual, expected) < 1e-6, "roofed: {actual} vs {expected}");
+    run(&mut s, "sketch.edit", json!({"sketch": sk}));
+    let circle = s.doc.sketch(sk).unwrap().curves.iter().find(|c| matches!(c.kind, solidcraft_sketch::CurveKind::Circle { .. })).unwrap().id.clone();
+    run(&mut s, "selection.delete", json!({"items": [{"type": "sketch_curve", "id": circle}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(timeline_errors(&s), Vec::<String>::new());
+    let expected = (1600.0 + 200.0) * 5.0;
+    let actual = volume(&mut s);
+    assert!(rel(actual, expected) < 1e-6, "no hole: {actual} vs {expected}");
+}
+
+/// Where the default is every profile (no loop inside another) it is still saved as `all`, as
+/// older releases read it, and a pick the caller gave is saved as that pick: its curves (#33362).
+#[test]
+fn default_extrude_profiles_stay_all_without_holes_and_picks_stay_picks() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Plain"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [40, 40], [0, 40]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Plain", "distance": 5, "name": "Plain slab"}));
+    assert_eq!(saved_profiles(&s, "Plain slab"), solidcraft_doc::ProfileSel::All);
+    let mut s = Session::default();
+    holed_slab(&mut s);
+    run(&mut s, "solid.extrude", json!({"sketch": "Plate", "distance": 5, "start_offset": 10, "profiles": [{"point": [2, 2]}], "name": "Picked"}));
+    assert!(matches!(saved_profiles(&s, "Picked"), solidcraft_doc::ProfileSel::Curves { .. }), "{:?}", saved_profiles(&s, "Picked"));
+}
+
+/// `{"type": "drawn_material"}` is held only by the features whose default it is, and not by a
+/// thin extrude, whose wall's sides are named by the outline's curves as they are made: given to
+/// a patch, or to a thin extrude, or brought to them by Timeline Edit, it is refused. With the
+/// parameters checked strictly, an extrude and a redefinition take it (#33362).
+#[test]
+fn drawn_material_is_taken_only_where_it_is_the_default() {
+    let mut s = Session { param_check: crate::schema::ParamCheck::Strict, ..Session::default() };
+    holed_slab(&mut s);
+    let given = json!({"type": "drawn_material"});
+    let refused = |r: crate::Result<Value>| r.is_err_and(|e| e.to_string().contains("drawn_material"));
+    let thin = s.execute("solid.extrude", &json!({"sketch": "Plate", "distance": 5, "thin": true, "thickness": 1, "profiles": given}));
+    assert!(refused(thin));
+    assert!(refused(s.execute("surface.patch", &json!({"sketch": "Plate", "profiles": given}))));
+    let extra = s.execute("solid.extrude", &json!({"sketch": "Plate", "distance": 5, "profiles": {"type": "drawn_material", "loops": []}}));
+    assert!(extra.is_err());
+    run(&mut s, "solid.extrude", json!({"sketch": "Plate", "distance": 5, "start_offset": 10, "profiles": given, "name": "Again"}));
+    assert_eq!(saved_profiles(&s, "Again"), solidcraft_doc::ProfileSel::DrawnMaterial);
+    let redefined = json!({"sketch": "Plate", "distance": 6, "start_offset": 10, "profiles": given});
+    run(&mut s, "timeline.redefine", json!({"feature": "Again", "command": "solid.extrude", "params": redefined}));
+    assert_eq!(saved_profiles(&s, "Again"), solidcraft_doc::ProfileSel::DrawnMaterial);
+    // Timeline Edit can't bring it to a patch, or make an extrude that holds it thin.
+    run(&mut s, "surface.patch", json!({"sketch": "Plate", "profiles": [{"point": [2, 2]}], "name": "Skin"}));
+    assert!(refused(s.execute("timeline.edit", &json!({"feature": "Skin", "set": {"profiles": given}}))));
+    let wall = json!({"curves": ["l1"], "thickness": "1", "outline": true});
+    assert!(refused(s.execute("timeline.edit", &json!({"feature": "Slab", "set": {"thin": wall}}))));
+    assert_eq!(saved_profiles(&s, "Slab"), solidcraft_doc::ProfileSel::DrawnMaterial);
+    // Nor hide it in a mixed list, or in the profiles a thin wall along curves leaves unread.
+    let mixed = json!({"type": "mixed", "picks": [given]});
+    assert!(refused(s.execute("timeline.edit", &json!({"feature": "Again", "set": {"profiles": mixed}}))));
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "Plate", "distance": 5, "start_offset": 20, "thin": true, "thickness": 1, "curves": ["l1"], "name": "Fin"}),
+    );
+    assert!(refused(s.execute("timeline.edit", &json!({"feature": "Fin", "set": {"profiles": mixed}}))));
+    assert!(refused(s.execute("timeline.edit", &json!({"feature": "Fin", "set": {"profiles": given}}))));
+}
+
+/// On a face sketch, whose projected edges outline the face around the drawing, the default pick
+/// names the same regions for an editor and a preview (`profile_selection_indices`) as the
+/// feature builds (`select_profiles`): with a hole, the drawn plate less it; once the hole is
+/// deleted, the drawn plate, not the face around it. Also on a face 45 long, whose projected edge
+/// cuts across the plate (not the hole), so no curve list names the plate's pieces: the hole stays
+/// open (#33362).
+#[test]
+fn the_default_pick_names_the_regions_it_builds_on_a_face_sketch() {
+    for length in [60.0, 45.0] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": length, "width": 40, "height": 20}));
+        let face = json!({"face": [length / 2.0, 20, 20]});
+        let sk = run(&mut s, "sketch.create", json!({"plane": face, "name": "Top", "project_edges": true}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 10], "p1": [50, 30]}));
+        let hole = run(&mut s, "sketch.rectangle.two_point", json!({"p0": [20, 15], "p1": [40, 25]}))["created"]["curves"].clone();
+        run(&mut s, "sketch.finish", json!({}));
+        let areas = |s: &Session| {
+            let st = s.model.state();
+            let ss = st.sketch(sk).unwrap();
+            let sel = solidcraft_doc::ProfileSel::DrawnMaterial;
+            let named: f64 = solidcraft_doc::profile_selection_indices(ss, &sel).unwrap().iter().map(|i| ss.profiles[*i].area).sum();
+            let built: f64 = solidcraft_doc::select_profiles(ss, &sel).unwrap().iter().map(|r| r.area()).sum();
+            (named, built)
+        };
+        let (named, built) = areas(&s);
+        assert!((named - 600.0).abs() < 1e-6 && (built - 600.0).abs() < 1e-6, "{length}, with the hole: named {named}, built {built}");
+        run(&mut s, "sketch.edit", json!({"sketch": sk}));
+        let items: Vec<_> = hole.as_array().unwrap().iter().map(|id| json!({"type": "sketch_curve", "id": id})).collect();
+        run(&mut s, "selection.delete", json!({"items": items}));
+        run(&mut s, "sketch.finish", json!({}));
+        let (named, built) = areas(&s);
+        assert!((named - 800.0).abs() < 1e-6 && (built - 800.0).abs() < 1e-6, "{length}, without it: named {named}, built {built}");
+    }
+}
+
+/// A default pick saved on a 60-long face, whose projected edges stay clear of the drawn plate, is
+/// rebuilt once the box is 45 long and its projected edge cuts the plate: the plate's pieces build
+/// with the hole still open (#33362).
+#[test]
+fn the_default_pick_keeps_its_hole_once_a_projected_edge_cuts_the_plate() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 20, "name": "Base"}));
+    let sk = run(&mut s, "sketch.create", json!({"plane": {"face": [30, 20, 20]}, "name": "Top", "project_edges": true}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 10], "p1": [50, 30]}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [20, 15], "p1": [40, 25]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Top", "distance": 5, "name": "Slab"}));
+    assert_eq!(saved_profiles(&s, "Slab"), solidcraft_doc::ProfileSel::DrawnMaterial);
+    assert!(rel(volume(&mut s), 60.0 * 40.0 * 20.0 + 600.0 * 5.0) < 1e-6);
+    run(&mut s, "timeline.edit", json!({"feature": "Base", "set": {"length": "45"}}));
+    assert_eq!(timeline_errors(&s), Vec::<String>::new());
+    let st = s.model.state();
+    let ss = st.sketch(sk).unwrap();
+    let named: f64 =
+        solidcraft_doc::profile_selection_indices(ss, &solidcraft_doc::ProfileSel::DrawnMaterial).unwrap().iter().map(|i| ss.profiles[*i].area).sum();
+    assert!((named - 600.0).abs() < 1e-6, "{named}");
+    assert!(rel(volume(&mut s), 45.0 * 40.0 * 20.0 + 600.0 * 5.0) < 1e-6);
+}
+
+/// A sketch on a face with a hole in it, nothing drawn: the default takes the face, saved as the
+/// face it projects (`linked_faces`), which keeps the face's name on the join, and is left as it
+/// was (#33362).
+#[test]
+fn default_extrude_profiles_on_a_holed_face_keep_the_face_pick() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "body_name": "Block"}));
+    run(&mut s, "solid.cylinder", json!({"base": [20, 20, -1], "radius": 5, "height": 20, "operation": "cut"}));
+    let top = {
+        let world = s.world_state().unwrap();
+        let face = world.body("Block").unwrap().body.faces(0.01).unwrap().into_iter().find(|f| (f.centroid.z - 10.0).abs() < 1e-6).unwrap();
+        json!({"body": "Block", "index": face.index, "face": [2.0, 2.0, 10.0]})
+    };
+    run(&mut s, "sketch.create", json!({"plane": top, "name": "Top"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Top", "distance": 5, "operation": "join", "name": "Riser"}));
+    let saved = saved_profiles(&s, "Riser");
+    assert!(matches!(saved, solidcraft_doc::ProfileSel::LinkedFaces { .. }), "{saved:?}");
+    let expected = (1600.0 - std::f64::consts::PI * 25.0) * 15.0;
+    let actual = volume(&mut s);
+    assert!(rel(actual, expected) < 1e-6, "{actual} vs {expected}");
+}
+
 /// BUG-32: one extrude with two separate profiles joined to a body gives both caps one name;
 /// painting the cap of one profile must leave the other cap alone.
 #[test]
@@ -12086,6 +13283,44 @@ fn a_pick_bounded_by_a_projected_rim_takes_only_that_region() {
     // round rim as a polygon, so the volume is a little under the analytic one.
     let want = (400.0 - PI * 25.0) * 5.0;
     assert!(rel(v, want) < 5e-3, "{v} vs {want}");
+}
+
+/// With `profiles` left out, the hole's projected rim inside the drawn square neither adds to nor
+/// cuts what an extrude takes, as for `"all"` (#15521): the square builds solid over it, and a
+/// drawn hole in the square stays open, whether or not the square's curves name its region
+/// (#33362). A pick of the region around the rim still takes only that region (above).
+#[test]
+fn the_default_pick_is_what_was_drawn_around_a_projected_rim() {
+    for drawn_hole in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Base"}));
+        run(&mut s, "solid.hole", json!({"position": [20, 15, 20], "diameter": 10}));
+        let id = run(&mut s, "sketch.create", json!({"plane": {"face": [20, 5, 20]}}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 5], "p1": [30, 25]}));
+        if drawn_hole {
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [11, 6], "p1": [14, 9]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": id, "distance": 5, "operation": "new", "body_name": "Pad", "name": "Pad"}));
+        let material = if drawn_hole { 400.0 - 9.0 } else { 400.0 };
+        let saved = saved_profiles(&s, "Pad");
+        let expected = if drawn_hole { solidcraft_doc::ProfileSel::DrawnMaterial } else { solidcraft_doc::ProfileSel::All };
+        assert_eq!(saved, expected);
+        let state = s.model.state();
+        let ss = state.sketch(id).unwrap();
+        let built: f64 = solidcraft_doc::select_profiles(ss, &saved).unwrap().iter().map(|r| r.area()).sum();
+        // The default pick names the regions it builds; `All` names every solved profile, the
+        // face's projected outline among them, as it always has.
+        let named: f64 = solidcraft_doc::profile_selection_indices(ss, &solidcraft_doc::ProfileSel::DrawnMaterial)
+            .unwrap()
+            .iter()
+            .map(|i| ss.profiles[*i].area)
+            .sum();
+        assert!((built - material).abs() < 1e-6 && (named - material).abs() < 1e-6, "drawn hole {drawn_hole}: built {built}, named {named}");
+        let pad = state.bodies.iter().find(|b| b.name == "Pad").unwrap();
+        let v = solidcraft_kernel::measure(&pad.body).unwrap().volume;
+        assert!(rel(v, material * 5.0) < 1e-6, "drawn hole {drawn_hole}: {v}");
+    }
 }
 
 /// A circle drawn partly past the edge of the top face its sketch is on: the face's projected
@@ -12359,7 +13594,8 @@ fn params_docs_list_working_parameters() {
 }
 
 /// Every body-creating feature documents the keys `add_feature` reads for all of them (`name`,
-/// `body_name`), and those that take `targets` say so (#271).
+/// `body_name`), and those that take `targets` say so (#271). Every feature command whose contract
+/// takes `body_names` or `all_bodies_touched` names it in its note (`feature_common_doc!`).
 #[test]
 fn feature_params_docs_list_shared_keys() {
     let mut s = Session::default();
@@ -12375,6 +13611,49 @@ fn feature_params_docs_list_shared_keys() {
     for id in with_targets {
         assert!(params(id).contains("targets?"), "{id}: {}", params(id));
     }
+
+    // The options the shared contract types give many feature commands. `participants` is left
+    // out on purpose: the engine writes it itself when a feature is redefined, and a description
+    // would invite programs to set it.
+    const SHARED: [&str; 2] = ["body_names", "all_bodies_touched"];
+    // Only these six families for now; commands of other families that take the same options
+    // (body, mesh, parts…) are not checked yet.
+    const FAMILIES: [&str; 6] = ["solid.", "surface.", "sheet.", "construct.", "frame.", "plastic."];
+    // `key?:` or `key:`, not part of a longer word.
+    let names = |doc: &str, key: &str| {
+        doc.match_indices(key).any(|(i, _)| {
+            let before = doc[..i].chars().next_back();
+            let after = doc[i + key.len()..].chars().next();
+            !before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') && matches!(after, Some('?' | ':'))
+        })
+    };
+    let (mut missing, mut extra) = (Vec::new(), Vec::new());
+    for c in crate::cmd::command_specs() {
+        if !FAMILIES.iter().any(|f| c.id.starts_with(f)) {
+            continue;
+        }
+        let Some(contract) = c.contract else { continue };
+        let keys = contract.allowed_keys();
+        for key in SHARED {
+            if keys.contains(key) && !names(c.params, key) {
+                missing.push(format!("{} ({key})", c.id));
+            }
+        }
+        // The shared text describes `name` and `body_name` too: a note names none of these four
+        // unless the contract takes it.
+        for key in SHARED.iter().chain(&["name", "body_name"]) {
+            if !keys.contains(*key) && names(c.params, key) {
+                extra.push(format!("{} ({key})", c.id));
+            }
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "{} note(s) do not name an option the contract takes (add `feature_common_doc!()`): {}",
+        missing.len(),
+        missing.join(", ")
+    );
+    assert!(extra.is_empty(), "{} note(s) name an option the contract does not take: {}", extra.len(), extra.join(", "));
 }
 
 #[test]
@@ -15028,6 +16307,7 @@ fn setting_a_value_it_already_has_adds_no_undo_step_and_keeps_redo() {
         ("material.assign", json!({"bodies": ["Block"], "material": "Steel"})),
         ("occurrence.ground", json!({"occurrence": "Part:1", "grounded": true})),
         ("body.collision", json!({"body": "Block", "shape": "box"})),
+        ("body.mass", json!({"body": "Block", "include": false})),
         ("component.physical_override", json!({"component": "Part", "mass": 3.0})),
     ];
     // Once to give each its value; the second time changes nothing.
@@ -15047,6 +16327,50 @@ fn setting_a_value_it_already_has_adds_no_undo_step_and_keeps_redo() {
         assert_eq!((s.undo.len(), s.redo.len()), (undo, redo), "{command}");
         assert!(std::sync::Arc::ptr_eq(&s.doc, &doc), "{command}");
     }
+    run(&mut s, "edit.redo", json!({}));
+    assert!(s.doc.params.iter().any(|p| p.name == "later"));
+}
+
+/// The settings and table commands too: given what is already set, they add no undo step.
+#[test]
+fn repeating_a_setting_command_with_the_same_values_adds_no_undo_step() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "10 mm"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [20, 0, 0], "body_name": "Tab"}));
+    let tab = s.doc.features.last().unwrap().name.clone();
+    run(&mut s, "component.create", json!({"name": "Part"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "config.configure", json!({"params": ["w"]}));
+    let rule = json!({"id": "span", "name": "Width range", "condition": {"type": "always"},
+        "effect": {"type": "parameter_range", "parameter": "w", "minimum": "5 mm", "maximum": "100 mm"}});
+    let settings = [
+        ("timeline.suppress", json!({"feature": tab, "suppressed": true})),
+        ("timeline.roll_to", json!({"position": "end"})),
+        ("config.row", json!({"name": "Wide", "values": {"param:w": "20 mm"}})),
+        ("config.rule", json!({"rules": [rule]})),
+        ("config.activate", json!({"row": "Wide"})),
+        ("sheet.manage_rules", json!({"name": "Test", "thickness": "2 mm", "bend_radius": "2 mm", "k_factor": "0.44", "active": true})),
+        ("parameters.import", json!({"text": "name,unit,expression,value,comment,favorite\nlen,mm,3,3,,false\n"})),
+        ("body.print_face", json!({"body": "Block", "point": [5, 5, 10]})),
+        ("contact.enable_sets", json!({"enabled": false})),
+        ("component.rename", json!({"component": "Part", "name": "Part"})),
+    ];
+    // Once to give each its value; the second time changes nothing.
+    for (command, params) in &settings {
+        run(&mut s, command, params.clone());
+    }
+    run(&mut s, "parameters.add", json!({"name": "later", "expression": "1 mm"}));
+    run(&mut s, "edit.undo", json!({}));
+    let (undo, redo, doc) = (s.undo.len(), s.redo.len(), s.doc.clone());
+    let mut steps = Vec::new();
+    for (command, params) in settings {
+        run(&mut s, command, params);
+        if (s.undo.len(), s.redo.len()) != (undo, redo) || !std::sync::Arc::ptr_eq(&s.doc, &doc) {
+            steps.push(command);
+        }
+    }
+    assert!(steps.is_empty(), "these made an undo step with nothing to change: {steps:?}");
     run(&mut s, "edit.redo", json!({}));
     assert!(s.doc.params.iter().any(|p| p.name == "later"));
 }
@@ -15073,4 +16397,64 @@ fn a_face_look_given_again_wins_over_a_later_one_on_the_same_face() {
     run(&mut green, "appearance.assign", json!({"faces": [[5, 5, 10]], "color": "#00ff00"}));
     run(&mut s, "appearance.assign", json!({"faces": [[5, 5, 10]], "color": "#00ff00"}));
     assert_eq!(shown(&s), shown(&green));
+}
+
+/// `tetrahedron-pocket-0.67.1.sc`, saved by SolidCraft 0.67.1: a 20 mm block about the origin
+/// and the regular tetrahedron with corners (3, 3, 3), (3, -3, -3), (-3, 3, -3), (-3, -3, 3)
+/// (edge e = 6 sqrt 2; a 6 mm cube split by four planes), cut from the block by Pocket, a
+/// combine whose clearance is the parameter `gap`, its edges round. Saved at 0 mm (a plain cut,
+/// 8000 - 72). At 1 mm the pocket is the tetrahedron grown by 1, every point within 1 of it,
+/// whose corner balls 0.67.1 built with four edges 1.1 mm off their faces, so the cut was
+/// refused ("an edge tolerance over 1 mm"). Opened here and changed to 1 mm, the block is 8000
+/// less Steiner's V = 72 + 72 sqrt 3 + 3 e th + 4 pi / 3 (th = pi - acos(1/3), the turn across
+/// an edge), its area 2400 plus the pocket's A = 72 sqrt 3 + 6 e th + 4 pi.
+#[test]
+fn a_tetrahedron_pocket_saved_by_0_67_1_grows_its_clearance_to_steiners_body() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/tetrahedron-pocket-0.67.1.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    assert!(rel(volume(&mut s), 8000.0 - 72.0) < 1e-12, "the plain cut as saved");
+    run(&mut s, "parameters.change", json!({"name": "gap", "expression": "1 mm"}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let e = 6.0 * 2f64.sqrt();
+    let th = std::f64::consts::PI - (1.0f64 / 3.0).det_acos();
+    let sq3 = 3f64.sqrt();
+    let want_v = 8000.0 - (72.0 + 72.0 * sq3 + 3.0 * e * th + 4.0 * std::f64::consts::PI / 3.0);
+    let want_a = 2400.0 + 72.0 * sq3 + 6.0 * e * th + 4.0 * std::f64::consts::PI;
+    let m = run(&mut s, "inspect.measure", json!({}));
+    let (v, a) = (m["total"]["volume_mm3"].as_f64().unwrap(), m["total"]["area_mm2"].as_f64().unwrap());
+    assert!(rel(v, want_v) < 1e-9, "V {v} vs {want_v}");
+    assert!(rel(a, want_a) < 1e-8, "A {a} vs {want_a}");
+}
+
+/// `tetrahedron-pocket-gap-0.03-0.67.1.sc`, saved by SolidCraft 0.67.1: the design of
+/// `tetrahedron-pocket-0.67.1.sc` (a 20 mm block, the regular tetrahedron of edge e = 6 sqrt 2
+/// cut from it by Pocket, a combine whose round clearance is the parameter `gap`) saved at
+/// gap 0.03 mm, which 0.67.1 built (its corner balls missed their far sides by 0.03 x 0.27,
+/// inside the tolerance that hid them). The block is 8000 less the tetrahedron grown by
+/// d = 0.03, Steiner's V = 72 + 72 sqrt 3 d + 3 e th d^2 + 4 pi d^3 / 3 (th = pi - acos(1/3)):
+/// shown as saved when opened, and the same after the recheck rebuilds it with the corner
+/// balls that hold their far sides, whatever the recheck says of it.
+#[test]
+fn a_tetrahedron_pocket_saved_by_0_67_1_at_a_small_gap_reopens_at_steiners_volume() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/tetrahedron-pocket-gap-0.03-0.67.1.sc");
+    let d = 0.03;
+    let e = 6.0 * 2f64.sqrt();
+    let th = std::f64::consts::PI - (1.0f64 / 3.0).det_acos();
+    let want = 8000.0 - (72.0 + 72.0 * 3f64.sqrt() * d + 3.0 * e * th * d * d + 4.0 * std::f64::consts::PI * d * d * d / 3.0);
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let saved = volume(&mut s);
+    assert!(rel(saved, want) < 1e-9, "as saved: {saved} vs {want}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{said}: {:?}", s.model.results);
+    let rechecked = volume(&mut s);
+    assert!(rel(rechecked, want) < 1e-9, "after the recheck ({said}): {rechecked} vs {want}");
+    if said.contains("came out differently") {
+        run(&mut s, "edit.undo", json!({}));
+        let rebuilt = volume(&mut s);
+        assert!(rel(rebuilt, want) < 1e-9, "rebuilt here: {rebuilt} vs {want}");
+    }
 }
