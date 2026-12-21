@@ -2080,9 +2080,10 @@ fn emboss_placement_on_a_partial_cylinder_wall() {
 
 /// #34336, the report's own case: a D-shaped bar 20 high, its round side of radius 7.25 over a
 /// 10 chord, so 2 x 7.25 x asin(5 / 7.25) = 11.035 round. A mark from 5 to 15 up, centred on the
-/// tangent line, debosses while narrower than that; a wider one, or one moved past a side edge,
-/// clear of both ends, is refused as running past the side edge with the two widths, not as
-/// crossing a seam or an endcap, and leaves the design as it was.
+/// tangent line, debosses while narrower than that. Sunk, a wider one, or one moved past a side
+/// edge, cuts its cavity where it lies in the bar (#32011); raised, it is refused as running past
+/// the side edge with the two widths, not as crossing a seam or an endcap, and leaves the design
+/// as it was.
 #[test]
 fn emboss_past_the_side_edge_of_a_partial_cylinder_wall_says_so() {
     let d_bar = |x0: f64, x1: f64| {
@@ -2104,11 +2105,39 @@ fn emboss_past_the_side_edge_of_a_partial_cylinder_wall_says_so() {
         run(&mut s, "solid.emboss", deboss.clone());
         assert!(volume(&mut s) < before, "{half}");
     }
+    // The cavity sunk 1 deep: the ring between radii 6.25 and R = 7.25 about x = 14.75 over the
+    // profile's angles w / R, 10 high, less what lies outside the bar. Within the wall's angle
+    // t0 = asin(5 / R) all of the ring is in the bar, ½ (R² − 6.25²) per radian. Past it the ring is
+    // below x = 20, where the bar is |y| ≤ 5: a ray at angle t stays in the bar out to 5 / sin t,
+    // over 6.25 up to t1 = asin(0.8), so each side's angles [a, b] past t0, cut at t1, add
+    // ½ (25 (cot a − cot b) − 6.25² (b − a)).
+    let cut = |x0: f64, x1: f64| {
+        let (r, t0, t1) = (7.25_f64, (5.0_f64 / 7.25).det_asin(), 0.8_f64.det_asin());
+        let (a, b) = (x0 / r, x1 / r);
+        let mut v = 0.5 * (r * r - 6.25 * 6.25) * (b.min(t0) - a.max(-t0));
+        for (lo, hi) in [(a, b), (-b, -a)] {
+            let (lo, hi) = (lo.max(t0), hi.min(t1));
+            if hi > lo {
+                v += 0.5 * (25.0 * (1.0 / lo.det_tan() - 1.0 / hi.det_tan()) - 6.25 * 6.25 * (hi - lo));
+            }
+        }
+        10.0 * v
+    };
+    for (x0, x1, want) in [(-5.6, 5.6, 104.2052), (-6.0, 6.0, 109.4831), (2.0, 10.0, 37.7706)] {
+        assert!((cut(x0, x1) - want).abs() < 1e-4, "{x0}..{x1}: {}", cut(x0, x1));
+        let mut s = d_bar(x0, x1);
+        let before = volume(&mut s);
+        run(&mut s, "solid.emboss", deboss.clone());
+        assert!((before - volume(&mut s) - want).abs() < 1e-3, "{x0}..{x1}: {}", before - volume(&mut s));
+        assert_eq!(s.model.state().bodies.len(), 1, "{x0}..{x1}");
+        assert!(s.model.state().bodies[0].body.validity().is_empty(), "{x0}..{x1}");
+    }
+    let emboss = json!({"sketch": "Mark", "face": [22, 0, 10], "mode": "emboss", "depth": "1"});
     for (x0, x1, fix) in [(-5.6, 5.6, "make the profile narrower"), (-6.0, 6.0, "make the profile narrower"), (2.0, 10.0, "move the profile round")] {
         let mut s = d_bar(x0, x1);
         let saved = s.doc.to_json();
         let before = volume(&mut s);
-        let e = s.execute("solid.emboss", &deboss).unwrap_err().to_string();
+        let e = s.execute("solid.emboss", &emboss).unwrap_err().to_string();
         let wide = format!("it is {:.2} mm wide round the wall, and the wall 11.03 mm", x1 - x0);
         assert!(e.contains("runs past a side edge") && e.contains(&wide) && e.contains(fix), "{x0}..{x1}: {e}");
         assert!(!e.contains("seam or endcap"), "{x0}..{x1}: {e}");

@@ -1002,7 +1002,22 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
             .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), (l, h)| (a.min(l.x), b.max(h.x)));
         // Past the seams the footprint lies on the planes: the wall's own part is centred.
         let (x_lo, x_hi) = if reached.is_empty() { (x_lo, x_hi) } else { (x_lo.max(alo * r), x_hi.min(ahi * r)) };
-        let wall_form = wall_form.map(|w| w.centred(0.5 * (x_lo + x_hi), r));
+        // A sunk profile running past the face's box (#32011) is cut against the wall's bare
+        // cylinder: the face's own form covers only that box, so its footprint takes only lines
+        // along the axis or round the wall, exact on the cylinder whatever that form's arcs.
+        let past_face = opens && selected.nurbs.is_some() && {
+            let (bl, bh) = (Vec2::new(strip_lo - tol, lo - tol), Vec2::new(strip_hi + tol, hi + tol));
+            mapped.iter().flat_map(|m| m.loops()).flat_map(|l| &l.segs).any(|s| !clear_within(*s, bl, bh, tol, &mut 256))
+        };
+        if past_face
+            && !mapped.iter().flat_map(|m| m.loops()).flat_map(|l| &l.segs).all(|s| {
+                let d = s.end() - s.start();
+                matches!(s, Seg2::Line { .. }) && (d.x.abs() <= tol || d.y.abs() <= tol)
+            })
+        {
+            return Err(fail("a sunk profile running past the cylindrical face's edge takes only lines along the axis or round the wall"));
+        }
+        let wall_form = if past_face { None } else { wall_form.map(|w| w.centred(0.5 * (x_lo + x_hi), r)) };
         let cap_form = OnForm {
             delta: 0.0,
             sigma: 1.0,
@@ -1099,23 +1114,14 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
         // Each profile's cavity, from its footprint on the wall's surface down to the floor, cut
         // from the body.
         if opens {
-            // The cavity's lid is on the wall face's own form where the profile keeps within the
-            // face's box (reaching its edges); its form covers only that box, so a profile running
-            // past it takes the wall's cylinder itself, which only exact edges can bound.
+            // The cavity's lid is on the wall face's own form where every profile keeps within the
+            // face's box (reaching its edges); past it, on the wall's cylinder itself (above).
             let bare = AFace { nurbs: None, domain: None, ..selected.clone() };
+            let lid = if past_face { &bare } else { &selected };
             let mut cavities = Vec::with_capacity(swept_pieces.len());
             for (reg, (footprint, range)) in numbered.iter().zip(swept_pieces) {
                 let faces = added.get(range).ok_or_else(|| fail("profile faces"))?;
                 let segs: Vec<Seg2> = reg.loops().flat_map(|l| l.lp.segs.iter().copied()).collect();
-                let within =
-                    segs.iter().all(|s| clear_within(*s, Vec2::new(strip_lo - tol, lo - tol), Vec2::new(strip_hi + tol, hi + tol), tol, &mut 256));
-                let lid = if within || selected.nurbs.is_none() {
-                    &selected
-                } else if segs.iter().all(|s| wall.exact(s)) {
-                    &bare
-                } else {
-                    return Err(fail("a sunk profile running past the cylindrical face's edge takes only lines along the axis or round the wall"));
-                };
                 let cavity = swept(&asm, lid, footprint, faces, raised)?;
                 // A profile inside the face, beside one reaching its edge, is checked as it is
                 // alone: on a partial wall, it must not break through another face.
