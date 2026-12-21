@@ -12874,7 +12874,7 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!(opened.doc.features.iter().all(|f| f.shell_piece_order));
         let fresh = Session::new((*opened.doc).clone());
         let mut scripted = Session::default();
-        scripted.execute("doc.open", &json!({"path": path})).unwrap();
+        let reply = scripted.execute("doc.open", &json!({"path": path})).unwrap().to_string();
         let identity = |s: &Session, name: &str| {
             let state = s.model.state();
             let body = state.bodies.iter().find(|b| b.name == name).unwrap();
@@ -12892,10 +12892,13 @@ Shape { geometry Box { size 2 2 2 } }",
         };
         let said = opened.settle_recheck(true).join(" ");
         assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
-        // Open preserves the release's model; Undo exposes the rebuilt pieces, as the note says.
-        check(&opened, "First", 15.0, 25.0, 1.0);
-        check(&opened, "Second", 0.0, 10.0, 0.5);
-        opened.execute("edit.undo", &json!({})).unwrap();
+        assert!(reply.contains("came out differently") && reply.contains("Undo shows the rebuilt one"), "{reply}");
+        // An open keeps the release's pieces, beside a window or not; Undo shows the rebuilt ones, as the note says.
+        for s in [&mut opened, &mut scripted] {
+            check(s, "First", 15.0, 25.0, 1.0);
+            check(s, "Second", 0.0, 10.0, 0.5);
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
         for (name, low, high, radius) in [("First", 0.0, 10.0, 1.0), ("Second", 15.0, 25.0, 0.5)] {
             check(&opened, name, low, high, radius);
             check(&fresh, name, low, high, radius);
