@@ -1509,7 +1509,9 @@ fn said(n: solidcraft_smlib::trim::ExtendNote, at: Vec3) -> Option<ExtendNote> {
 
 /// Why the edge's offset across the surface was not built, in words: the kernel's own reason
 /// where it gives one (the offset folds over itself, leaves the surface, …). A distance too far
-/// for the offset is said by its typed reason, in the words a refusal of it uses ([`reason`]).
+/// for the offset is said by its typed reason, in [`reason`]'s words: the clause a refusal past
+/// the surface's own bounds ends with ([`too_far`] says the offset's own four in a sentence of
+/// their own, with the distance), which reads inside the note's brackets.
 fn offset_refusal(why: &solidcore_ops::Error) -> String {
     match why {
         solidcore_ops::Error::Refused { reason, .. } => (*reason).to_string(),
