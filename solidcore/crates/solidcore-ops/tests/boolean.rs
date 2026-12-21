@@ -14734,6 +14734,80 @@ fn issue_31831_viviani_cylinder_breakout_near_sphere_pole() {
     );
 }
 
+/// #2963, the comment's ring and symmetric twenty-degree revolve cut.
+/// Integrate pi*(outer^2-inner^2) dy; a linear radius from a to b over h
+/// contributes h*(a*a+a*b+b*b)/3. The tool occupies 1/18 of a revolution.
+#[allow(clippy::disallowed_methods)] // the test's operands and checks, not ops computing geometry
+#[test]
+fn cone_slot_cut_has_no_void_sided_sheet() {
+    fn turned(points: &[[f64; 2]], angle: f64) -> Body {
+        let half = if angle == TAU { 0.0 } else { angle / 2.0 };
+        let point = |p: [f64; 2]| [p[0] * det::cos(half), p[1], p[0] * det::sin(half)];
+        let profile: Vec<_> = points
+            .iter()
+            .zip(points.iter().cycle().skip(1))
+            .map(|(&a, &b)| Curve::Line {
+                start: point(a),
+                end: point(b),
+            })
+            .collect();
+        revolve(&profile, [0.0; 3], [0.0, 1.0, 0.0], angle, true).unwrap()
+    }
+    all_fixes();
+    let square_integral = |a: f64, b: f64, h: f64| h * (a * a + a * b + b * b) / 3.0;
+    let stock = PI
+        * (4.0 * (35.0 * 35.0 - 30.0 * 30.0) + square_integral(35.0, 32.5, 2.5)
+            - 2.5 * 30.0 * 30.0
+            + 3.5 * (32.5 * 32.5 - 30.0 * 30.0));
+    for end in [32.5, 32.49885] {
+        let ring = turned(
+            &[
+                [30.0, 0.0],
+                [35.0, 0.0],
+                [35.0, 4.0],
+                [32.5, 6.5],
+                [32.5, 10.0],
+                [30.0, 10.0],
+            ],
+            TAU,
+        );
+        let tool = turned(
+            &[[32.5, 0.0], [35.0, 0.0], [35.0, 4.0], [end, 6.5]],
+            TAU / 18.0,
+        );
+        let result = boolean(ring, tool, BooleanOp::Subtract).unwrap().unwrap();
+        let removed = PI / 18.0
+            * (4.0 * 35.0 * 35.0 + square_integral(35.0, end, 2.5)
+                - square_integral(32.5, end, 6.5));
+        assert!(result.is_manifold_solid().unwrap());
+        assert_eq!(result.solid_count().unwrap(), 1);
+        assert!(
+            near(volume(&result), stock - removed),
+            "volume {}, expected {}",
+            volume(&result),
+            stock - removed
+        );
+        for point in [[33.75, 5.3, 0.0], [33.75, 5.2, 0.0]] {
+            assert_eq!(
+                result.classify_point(point).unwrap(),
+                PointClass::Outside,
+                "{point:?}"
+            );
+        }
+        // At y=5.25 the stock radius is 33.75. The tool's outer radius is
+        // (35+end)/2: equal for the coincident tool, but 33.749425 for the
+        // perturbed tool. That leaves real stock up to its conical boundary.
+        assert_eq!(
+            result.classify_point([33.75, 5.25, 0.0]).unwrap(),
+            if end == 32.5 {
+                PointClass::Outside
+            } else {
+                PointClass::OnBoundary
+            }
+        );
+    }
+}
+
 /// A circular loft with its tangent tip just off centre cuts a blind pocket into a box.
 /// The loft's wall meets its whole tip row at one vertex. Its radius at height y in [0, 1]
 /// is sqrt(1 - y²), independent of the tip's lateral shift, so it removes 2π/3 mm³.
@@ -15419,6 +15493,82 @@ fn issue_32272_torus_cut_near_seam_meridian_at_scale_1000() {
         failures.len(),
         failures.join("\n")
     );
+}
+
+/// #34101: a cone frustum (`make_cone([0,0,0], 4, 1, 6)`, radius 4 at z = 0 to 1 at z = 6)
+/// and a rod of radius 1 and length 3 lying on it along one ruling (axis parallel to the
+/// ruling through (0, 4, 0), one radius off it), united into two solids touching along the
+/// ruling, then cut by z >= 3 or z >= 2. The ruling split the rod's wall into two faces with
+/// an edge on the cone's face; the split point where the cut's circle crossed that edge was
+/// classified on the rod's edge instead of the cone's face, so neither half of the circle
+/// was imprinted, and the cut removed the whole cone, leaving one solid of 1.354π. The union is
+/// the two volumes added, 42π + 3π = 45π. Below z = 3: the frustum from radius 4 to 2.5,
+/// π·3·(16 + 10 + 6.25)/3 = 32.25π, and the rod below the plane, 1.354101966π (its
+/// circular slices across the axis, each less the segment above the plane, integrated along
+/// its length); below z = 2: π·2·(16 + 12 + 9)/3 = 24.666666667π and 0.258940202π. The
+/// part kept by an intersection is the union less the part below. Each result is two solids
+/// that only touch. The rod turned by -1e-5 about the ruling (crossing the cone's face there
+/// at that angle instead of lying on it) lost the cone too at z >= 2, and has the same
+/// result.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test operands, not ops computing geometry
+fn cone_united_with_tangent_rod_cut_keeps_both_solids() {
+    all_fixes();
+    let inv_sqrt5 = 1.0 / 5.0_f64.sqrt();
+    // the ruling's direction (up the cone), the cone's outward normal there, and their
+    // cross product's partner along x: a right-handed frame x, n, d
+    let d = [0.0, -inv_sqrt5, 2.0 * inv_sqrt5];
+    let n = [0.0, 2.0 * inv_sqrt5, inv_sqrt5];
+    let p0 = [0.0, 4.0 + 1.5 * d[1], 1.5 * d[2]];
+    let union = |turn: f64| {
+        // turned about the ruling by `turn`: x -> x cos + n sin, n -> n cos - x sin
+        let (s, c) = det::sin_cos(turn);
+        let x = [c, s * n[1], s * n[2]];
+        let n = [-s, c * n[1], c * n[2]];
+        let o = [p0[0] + n[0], p0[1] + n[1], p0[2] + n[2]];
+        let cone = make_cone([0.0, 0.0, 0.0], 4.0, 1.0, 6.0).unwrap();
+        let rod = solidcore_ops::make_cylinder([0.0, 0.0, 0.0], 1.0, 3.0).unwrap();
+        rod.transform(&[
+            [x[0], x[1], x[2], 0.0],
+            [n[0], n[1], n[2], 0.0],
+            [d[0], d[1], d[2], 0.0],
+            [o[0], o[1], o[2], 1.0],
+        ])
+        .unwrap();
+        let u = boolean(cone, rod, BooleanOp::Union).unwrap().unwrap();
+        assert!(u.check(CheckLevel::All).unwrap().is_valid(), "turn {turn}");
+        assert!(
+            near(volume(&u), 45.0 * PI),
+            "turn {turn}: union vol={}",
+            volume(&u)
+        );
+        u
+    };
+
+    for turn in [0.0, -1e-5] {
+        for (z_cut, below) in [(3.0, 33.604_101_966 * PI), (2.0, 24.925_606_869 * PI)] {
+            for (op, want) in [
+                (BooleanOp::Subtract, below),
+                (BooleanOp::Intersect, 45.0 * PI - below),
+            ] {
+                let cutter = make_box([-10.0, -10.0, z_cut], [20.0, 20.0, 10.0]).unwrap();
+                let at = format!("turn {turn} z >= {z_cut} {op:?}");
+                let cut = boolean(union(turn), cutter, op)
+                    .unwrap_or_else(|e| panic!("{at}: {e:?}"))
+                    .unwrap();
+                let report = cut.check(CheckLevel::All).unwrap();
+                assert!(report.is_valid(), "{at}: {}", report.text);
+                let v = volume(&cut);
+                assert!(
+                    (v - want).abs() <= 1e-6 * want,
+                    "{at}: vol={} pi, want {} pi",
+                    v / PI,
+                    want / PI
+                );
+                assert_eq!(cut.solid_count().unwrap(), 2, "{at}");
+            }
+        }
+    }
 }
 
 /// #32800: inward Viviani cylinder cut from a sphere at scale 1000 (`R = 10_000`, `r = 5_000`,

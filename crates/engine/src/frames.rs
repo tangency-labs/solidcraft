@@ -251,6 +251,10 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "surface.midsurface" => &[("pairs", Picks), ("exclude", Picks), ("body", Body)],
         // Rebuild Surface refits its faces in their body's own frame, as Offset Faces does.
         "surface.rebuild" => &[("faces", Picks), ("body", Body)],
+        // Edit Face moves its face's points in their body's own frame, as Rebuild Surface does.
+        "surface.edit_face" => &[("face", Pick), ("body", Body)],
+        // Convert to Freeform opens its face's net in that body's frame, as Edit Face reads it.
+        "form.edit_face" => &[("face", Pick), ("body", Body)],
         // A trim cuts its sheet in the sheet's own frame: the points to keep go there (a mutual
         // trim's on the other sheet too: it is cut where the first one is), and so does a cutting
         // plane given by points.
@@ -298,6 +302,8 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "canvas.insert" => &[("plane", HerePlane), ("at", Make)],
         "sketch.project" | "sketch.intersect" | "sketch.include_3d" | "sketch.repair_link" => &[("refs", Here), ("ref", Here)],
         "sketch.project_to_surface" | "sketch.isoparametric_curve" => &[("face", Here), ("direction", HereDir)],
+        // A helix's face and its start and end points (`{point}`; an `{angle}` stays as it is).
+        "sketch.helix" => &[("face", Here), ("start", Here), ("end", Here)],
         "sketch.intersection_curve" => &[("a", Here), ("b", Here)],
         "surface.offset_curve" => &[("face", Here), ("from", Here)],
         // A fastener's `at` picks locate host occurrences and feed joint.create in world

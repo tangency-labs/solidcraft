@@ -151,6 +151,7 @@ use crate::topology::{loopuse, vertex, Brep, EdgeId, EdgeuseId, FaceId, FaceuseI
 
 use super::edgeuse::{CapNotifications, MarkSource, ThreadCylinderSectionCache};
 use super::p2::OffsetNotifications;
+use super::reach::Held;
 
 const OP: &str = "offset::offset_executive::p1";
 
@@ -526,6 +527,12 @@ impl OffsetExecutive {
     /// Approximation tolerance supplied by the geometry creator.
     pub const fn approximation_tol_3d(&self) -> f64 {
         self.approximation_tol_3d
+    }
+
+    /// Sets the approximation tolerance (not upstream): a runaway fit's coarser one
+    /// ([`runaway_fit_tolerance`]), before anything is built.
+    pub fn set_approximation_tol_3d(&mut self, value: f64) {
+        self.approximation_tol_3d = value;
     }
 
     /// Faces copied rather than offset, preserving order and duplicates (`GetShellFaces`).
@@ -1128,7 +1135,8 @@ impl OffsetExecutive {
     /// from the edge to its offset. The wall's margin is raised to the crossing's distance
     /// from the edge and one offset, so that its extension holds the crossing. The rule:
     /// bridge unless the crossing is certified and the open face's other boundary edges
-    /// are clear of it; an edge not decided keeps the bridge. The case is decided here,
+    /// are clear of it, or the walls beyond the edge's ends cut it off there on every such edge
+    /// of the open face; an edge not decided keeps the bridge. The case is decided here,
     /// from the input's geometry, before any edge is built.
     ///
     /// Run once every face has its offset (the walls' offset surfaces are read from the
@@ -1152,8 +1160,29 @@ impl OffsetExecutive {
             return Ok(());
         }
         let tangency = self.tangency_tol_degrees();
+        // a wall's offset surface: its one offset face's
+        let inset = |original: &Brep, wall: FaceId| -> Result<Option<Surface>> {
+            if self.shell_faces.contains(&wall) {
+                return Ok(None);
+            }
+            let (wall_use, wall_mate) = face::faceuses(original, wall)?;
+            let offsets: Vec<FaceId> = [wall_use, wall_mate]
+                .into_iter()
+                .flatten()
+                .flat_map(|fu| self.offset_faces(fu))
+                .collect();
+            let (Some(offset_brep), [offset]) = (self.offset_brep.as_ref(), offsets.as_slice())
+            else {
+                return Ok(None);
+            };
+            Ok(face::surface(offset_brep, *offset)?.cloned())
+        };
         let mut seen: BTreeSet<EdgeId> = BTreeSet::new();
         let mut found: Vec<(EdgeId, FaceId, f64)> = Vec::new();
+        // the crossings held only by the walls beyond the edge's ends, and the open faces with
+        // a crossing not held: such a face's edges are all mated, or all bridged
+        let mut cut_off: Vec<(FaceId, (EdgeId, FaceId, f64))> = Vec::new();
+        let mut unheld: BTreeSet<FaceId> = BTreeSet::new();
         for &open in &self.shell_faces {
             let (primary, mate) = face::faceuses(original, open)?;
             for faceuse in [primary, mate].into_iter().flatten() {
@@ -1177,37 +1206,38 @@ impl OffsetExecutive {
                         )? {
                             continue;
                         }
-                        // the wall's offset surface: its one offset face's
-                        let (wall_use, wall_mate) = face::faceuses(original, wall)?;
-                        let offsets: Vec<FaceId> = [wall_use, wall_mate]
-                            .into_iter()
-                            .flatten()
-                            .flat_map(|fu| self.offset_faces(fu))
-                            .collect();
-                        let (Some(offset_brep), [offset]) =
-                            (self.offset_brep.as_ref(), offsets.as_slice())
-                        else {
-                            continue;
-                        };
-                        let Some(moved) = face::surface(offset_brep, *offset)? else {
+                        let Some(moved) = inset(original, wall)? else {
                             continue;
                         };
                         // an edge whose decision fails is not decided: it keeps the
                         // bridge, and the shell is refused for nothing the bridge needs
-                        let reach =
-                            match super::reach::opening_crossing(kernel, original, open_use, moved)
-                            {
-                                Ok(reach) => reach,
-                                Err(e) if e.is_cancelled() || e.is_unported() => return Err(e),
-                                Err(_) => None,
-                            };
-                        if let Some(reach) = reach {
-                            found.push((e, wall, reach));
+                        let met = match super::reach::opening_crossing(
+                            kernel, original, open_use, &moved, &inset,
+                        ) {
+                            Ok(met) => met,
+                            Err(e) if e.is_cancelled() || e.is_unported() => return Err(e),
+                            Err(_) => None,
+                        };
+                        let Some(met) = met else {
+                            continue;
+                        };
+                        match met.held {
+                            Held::Clear => found.push((e, wall, met.reach)),
+                            Held::CutOff => cut_off.push((open, (e, wall, met.reach))),
+                            Held::No => {
+                                unheld.insert(open);
+                            }
                         }
                     }
                 }
             }
         }
+        found.extend(
+            cut_off
+                .into_iter()
+                .filter(|(open, _)| !unheld.contains(open))
+                .map(|(_, met)| met),
+        );
         if !found.is_empty() {
             // An open face has no reach of its own: it is extended by the largest recorded
             // (`original_extension_margin`). The crossings lie inside the open faces, so they
@@ -1492,8 +1522,21 @@ impl OffsetExecutive {
             };
             // (with "Certify geometry" off the net is sampled, not proved: the shell's and the
             // thicken's sheets are its main cost)
-            let (approximation, bound) =
-                offset_sheet_surface(kernel, offset, approximation_tol_3d, kernel.uncertified())?;
+            // (not upstream) where a fit to the approximation tolerance would need a net far
+            // denser than its base (a file's point precision driving it), fitted instead no
+            // finer than a ten-thousandth of the offset's distance ([`offset_fit_tolerance`])
+            let coarsest = offset_fit_tolerance(
+                approximation_tol_3d,
+                offset.offset_distance(),
+                brep.tolerance(),
+            );
+            let (approximation, bound) = offset_sheet_surface(
+                kernel,
+                offset,
+                approximation_tol_3d,
+                coarsest,
+                kernel.uncertified(),
+            )?;
             // remember face/surface pair, with the net's bound off the exact offset
             fix.push((f, approximation, bound));
         }
@@ -1578,6 +1621,20 @@ impl OffsetExecutive {
                     [Some(face_ref), None, None],
                 ))
             })?;
+            // (not upstream) the face holds its net, within the net's bound of the exact offset:
+            // its tolerance, and its edges' (which lie on the exact offset), cover that bound
+            if bound.is_finite() && bound > brep.face(f)?.tolerance {
+                crate::topology::face::p3::set_tolerance(brep, f, bound, true, true)?;
+            }
+            // a record states no face tolerance of its own, so the body states the coarsest
+            // net's bound (only a net fitted coarser than the body's tolerance raises it), and
+            // every face and its edges at least the body's (the check's Test #6)
+            if bound.is_finite() && bound > brep.tolerance() {
+                brep.set_tolerance(bound);
+                for other in bp1::faces(brep, None)? {
+                    crate::topology::face::p3::set_tolerance(brep, other, bound, true, true)?;
+                }
+            }
             replaced.push(f);
         }
 
@@ -4447,6 +4504,80 @@ fn defect(why: &'static str, status: i32) -> SolidError {
         .into_error()
 }
 
+/// How closely, against the offset distance, [`OffsetExecutive::replace_implicit_offsets`]
+/// fits the net that stands in for an implicit offset ([`offset_fit_tolerance`]).
+pub const OFFSET_FIT_RELATIVE: f64 = 1e-4;
+
+/// The most, in the body's tolerances, [`offset_fit_tolerance`] fits a net to: well inside the
+/// check's limit on an edge's tolerance against the body's (`SmBrep` Test #59, 500 times it),
+/// as the face's edges take the net's bound on top of their own.
+pub const OFFSET_FIT_MOST_BODY_TOLERANCES: f64 = 250.0;
+
+/// The tolerance an implicit offset by `distance` is fitted to, from the executive's
+/// approximation tolerance `asked` and the body's tolerance `body` (not upstream): `asked`, but
+/// never finer than [`OFFSET_FIT_RELATIVE`] of the distance, up to
+/// [`OFFSET_FIT_MOST_BODY_TOLERANCES`] of the body's. A file's stated uncertainty (a STEP
+/// export's 1e-7 mm, a quarter of it here) is a point's precision, not a fit's: the bicubic net
+/// of an imported degree-12 loft's 1.2 mm offset fitted to 2.5e-8 mm took 869 × 515 points and
+/// minutes. The face states the net's bound as its tolerance.
+#[must_use]
+pub fn offset_fit_tolerance(asked: f64, distance: f64, body: f64) -> f64 {
+    let floor = (OFFSET_FIT_RELATIVE * distance.abs()).min(OFFSET_FIT_MOST_BODY_TOLERANCES * body);
+    if floor.is_finite() && floor > asked {
+        floor
+    } else {
+        asked
+    }
+}
+
+/// The coarser approximation tolerance an offset by `distance` of `original`'s faces (all of
+/// them but the `open` ones) is built to, where the offset of one of its spline faces is a
+/// runaway fit at the body's tolerance (not upstream): its sampled net
+/// ([`crate::offset::construction::sheets::offset_fit_runs_away`]) needs more knots than its
+/// budget. Then the whole offset is built to [`offset_fit_tolerance`] (a ten-thousandth of
+/// the distance, up to 250 of the body's tolerances), its result stating that tolerance; `None`
+/// for any other body, which keeps its own.
+///
+/// # Errors
+///
+/// A cancel or an empty fuel tank; those of the face walk.
+pub fn runaway_fit_tolerance(
+    kernel: &Kernel,
+    original: &Brep,
+    distance: f64,
+    open: &[FaceId],
+) -> Result<Option<f64>> {
+    let body = original.tolerance();
+    let coarse = offset_fit_tolerance(body, distance, body);
+    if coarse <= body || coarse.is_nan() {
+        return Ok(None);
+    }
+    for f in crate::topology::brep::p1::faces(original, None)? {
+        if open.contains(&f) {
+            continue;
+        }
+        let Some(surface) = original.face(f)?.surface.as_ref() else {
+            continue;
+        };
+        if !matches!(surface.kind(), SurfaceKind::BSpline(_)) {
+            continue;
+        }
+        let Some(nurb) = crate::topology::brep::p3::with_nurb(kernel, surface)? else {
+            continue;
+        };
+        let Some(base) = nurb.gw_nurb() else {
+            continue;
+        };
+        // at the body's tolerance, the one the build fits the same net to: it takes this one
+        // again ([`crate::offset::construction::sheets::SampledNetMemo`])
+        if crate::offset::construction::sheets::offset_fit_runs_away(kernel, base, distance, body)?
+        {
+            return Ok(Some(coarse));
+        }
+    }
+    Ok(None)
+}
+
 /// The certified B-spline of the implicit offset surface `offset`: a bicubic B-spline within
 /// `tolerance` of the exact offset of its extended (else its own) base at every parameter, in
 /// the base's parametrisation, with the certified bound of that distance
@@ -4468,7 +4599,10 @@ pub fn certified_offset_surface(
     offset: &OffsetSurface,
     tolerance: f64,
 ) -> Result<(Surface, f64)> {
-    offset_sheet_surface(kernel, offset, tolerance, false)
+    // (not upstream) with "Certify geometry" off the net is sampled, as a shell's or a thicken's
+    // sheets are ([`offset_sheet_surface`]): an export of an imported degree-12 loft's offset spent
+    // over a minute proving a net no one asked to be proved
+    offset_sheet_surface(kernel, offset, tolerance, tolerance, kernel.uncertified())
 }
 
 /// [`certified_offset_surface`], or with `sampled` (a shell or a thicken with "Certify geometry"
@@ -4484,6 +4618,7 @@ fn offset_sheet_surface(
     kernel: &Kernel,
     offset: &OffsetSurface,
     tolerance: f64,
+    coarsest: f64,
     sampled: bool,
 ) -> Result<(Surface, f64)> {
     // get SmOffsetSurface base (use extended surface if there is one)
@@ -4501,18 +4636,20 @@ fn offset_sheet_surface(
          surface's own exact definition where it is missing",
     )?;
     let (made, unproved) = if sampled {
-        crate::offset::construction::sheets::sampled_offset(
+        crate::offset::construction::sheets::sampled_offset_within(
             kernel,
             base_nurb,
             offset.offset_distance(),
             tolerance,
+            coarsest,
         )?
     } else {
-        let made = crate::offset::construction::sheets::certified_offset(
+        let made = crate::offset::construction::sheets::certified_offset_within(
             kernel,
             base_nurb,
             offset.offset_distance(),
             tolerance,
+            coarsest,
         )?;
         (made, false)
     };
@@ -8923,6 +9060,84 @@ mod tests {
         assert!(
             !rim_vertex_move_fits(&k, &cyl, side, seam, v, p_far).unwrap(),
             "B-spline neighbour outside tolerance must be refused"
+        );
+    }
+
+    /// "Certify geometry" off, the net standing in for an implicit offset is sampled, as a
+    /// shell's sheets are; on, it is proved. On a degree (12, 4) loft through elliptical
+    /// sections whose two spans join `C1` (multiplicity 11), offset by -1.2 at 1e-4: the
+    /// certified net's bound is proved again from its numbers (`sheet_bound`) within the
+    /// tolerance, and the two nets agree within the sum of their bounds at 41 × 41 points.
+    #[test]
+    fn a_fast_offset_net_is_sampled_and_agrees_with_the_certified_one() {
+        use crate::math::Point2;
+        use crate::nurbs::b_spline_surface::p1::BSplineSurface;
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as Nurb;
+        use solidcore_kernel::math::det::DetMath;
+        let stations = [
+            (-100.0, 300.0, 355.0, 0.0),
+            (250.0, 330.0, 370.0, 20.0),
+            (600.0, 360.0, 400.0, 60.0),
+            (950.0, 320.0, 360.0, 10.0),
+            (1100.0, 290.0, 330.0, 0.0),
+        ];
+        let rows: Vec<Vec<CPoint>> = (0..24)
+            .map(|i| {
+                let th = -std::f64::consts::FRAC_PI_2 + std::f64::consts::PI * f64::from(i) / 23.0;
+                stations
+                    .iter()
+                    .map(|&(x, a, b, c)| {
+                        CPoint::new(x, a * th.det_sin(), b * th.det_cos() + c, 1.0)
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut uk = vec![0.0; 13];
+        uk.extend([0.5; 11]);
+        uk.extend([1.0; 13]);
+        let mut vk = vec![0.0; 5];
+        vk.extend([1.0; 5]);
+        let base = Surface::from(BSplineSurface::from_nurb(
+            Nurb::new(rows, 12, 4, uk, vk).unwrap(),
+            false,
+        ));
+        let (d, tol) = (-1.2, 1e-4);
+        let certified_kernel = Kernel::default();
+        let fast_kernel = Kernel {
+            certify_geometry: false,
+            ..Kernel::default()
+        };
+        let offset = OffsetSurface::new(&certified_kernel, d, base.clone(), true, 0).unwrap();
+        let (certified, certified_bound) =
+            certified_offset_surface(&certified_kernel, &offset, tol).unwrap();
+        let (fast, fast_bound) = certified_offset_surface(&fast_kernel, &offset, tol).unwrap();
+        assert!(
+            certified_bound <= tol && fast_bound <= tol,
+            "{certified_bound} {fast_bound}"
+        );
+        let SurfaceKind::BSpline(net) = certified.kind() else {
+            panic!("the certified sheet is a B-spline net")
+        };
+        let proved =
+            crate::surface::offset_definition::sheet_bound(&certified_kernel, &base, net, d)
+                .unwrap();
+        assert!(
+            proved <= tol,
+            "the certified net proves {proved}, not within {tol}"
+        );
+        let mut gap: f64 = 0.0;
+        for i in 0..=40 {
+            for j in 0..=40 {
+                let uv = Point2::new(f64::from(i) / 40.0, f64::from(j) / 40.0);
+                let a = certified.evaluate_point(&certified_kernel, uv).unwrap();
+                let b = fast.evaluate_point(&fast_kernel, uv).unwrap();
+                gap = gap.max(a.distance(b));
+            }
+        }
+        assert!(
+            gap <= certified_bound + fast_bound + 1e-9,
+            "the nets are {gap} apart"
         );
     }
 }

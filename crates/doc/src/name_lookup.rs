@@ -51,7 +51,7 @@ pub fn legacy_name(name: &str) -> Option<&str> {
 /// Where a stored edge name was found.
 #[derive(Clone, Copy, Debug)]
 pub struct EdgeHit {
-    /// The edge (its index in the body's mesh).
+    /// The edge: its index in the body's edge order (a mesh body's, its mesh's edges).
     pub edge: usize,
     /// A point on the edge: the reference's own point when it lies on it, else the edge's middle.
     pub point: Vec3,
@@ -136,21 +136,20 @@ pub fn locate_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, Str
     if legacy_name(name).is_some() {
         return Err(format!("edge `{name}` was named by a build before format 14"));
     }
-    let m = b.mesh();
+    let lookup = LookupEdges::of(b);
     let edges = naming::edge_name_index(b);
     let faces = naming::names(b);
-    // The edge's middle on its exact curve (the curve the kernel holding the body gives), so an
-    // operation handed this point finds the edge exactly; the middle of the display polyline
-    // stands off a curved edge by up to the mesh's chord. A mesh body's edges are its polylines.
-    let mid = |i: usize| if b.body.is_mesh() { edge_mid(&m, i) } else { solidcraft_kernel::edge_middle(&b.body, i).ok().flatten() };
     // Several edges between the same two faces are numbered by where they lie: not exact.
     let verified = |i: usize| {
-        m.edge_faces.get(i).is_some_and(|fs| fs.iter().all(|f| faces.verified(*f as usize)))
+        lookup.faces_of(i).is_some_and(|fs| fs.iter().all(|f| faces.verified(*f as usize)))
             && edges.names.get(i).is_some_and(|n| strip_edge_number(n).len() == n.len())
     };
     let exact = |i: usize| -> Result<EdgeHit, String> {
-        let on = edge_near(b, &m, i, near);
-        mid(i).map(|p| EdgeHit { edge: i, point: if on { near } else { p }, verified: verified(i), on_point: on }).ok_or_else(|| "edge".into())
+        let on = lookup.near(i, near);
+        lookup
+            .middle(i)
+            .map(|p| EdgeHit { edge: i, point: if on { near } else { p }, verified: verified(i), on_point: on })
+            .ok_or_else(|| "edge".into())
     };
     if let Some(i) = edges.find_exact(name) {
         return exact(i);
@@ -159,7 +158,7 @@ pub fn locate_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, Str
     let wanted = strip_edge_number(name);
     let read = WantedEdge::read(wanted);
     let (mut best, mut loose): (Option<(Match, Vec<usize>)>, bool) = (None, false);
-    for (i, fs) in m.edge_faces.iter().enumerate() {
+    for (i, fs) in lookup.faces().iter().enumerate() {
         let [fa, fb] = fs.as_slice() else { continue };
         let Some(level) = read.matches(&faces, *fa as usize, *fb as usize) else { continue };
         if exactly(level) {
@@ -173,7 +172,7 @@ pub fn locate_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, Str
         if on_point {
             Ok(at_pick(i))
         } else {
-            mid(i).map(|point| EdgeHit { edge: i, point, verified: verified(i), on_point: false }).ok_or_else(|| "edge".into())
+            lookup.middle(i).map(|point| EdgeHit { edge: i, point, verified: verified(i), on_point: false }).ok_or_else(|| "edge".into())
         }
     };
     let numbered = wanted.len() != name.len();
@@ -182,29 +181,29 @@ pub fn locate_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, Str
             return hit;
         }
         if loose {
-            return resuffixed_edge(b, &m, &faces, wanted, near, !numbered)
+            return resuffixed_edge(b, lookup.faces(), &faces, wanted, near, !numbered)
                 .map(resuffixed)
                 .unwrap_or_else(|| Err(format!("edge `{name}` no longer exists")));
         }
-        return renamed_edge(b, &m, &faces, wanted, near).map(at_pick).ok_or_else(|| format!("edge `{name}` no longer exists"));
+        return renamed_edge(b, &faces, wanted, near).map(at_pick).ok_or_else(|| format!("edge `{name}` no longer exists"));
     };
     // When the faces of several numbered edges bound one edge now, every one of their names
     // finds the faces of that edge: taking it for each would put them all on one edge (#13332).
     match cands.as_slice() {
-        [i] if numbered && !edge_near(b, &m, *i, near) => {
+        [i] if numbered && !lookup.near(*i, near) => {
             Err(format!("edge `{name}` was one of several between its faces, and the one left is elsewhere"))
         }
         [i] => exact(*i),
-        _ => resuffixed_edge(b, &m, &faces, wanted, near, false)
+        _ => resuffixed_edge(b, lookup.faces(), &faces, wanted, near, false)
             .map(resuffixed)
-            .or_else(|| numbered.then(|| retied_piece(b, &m, &faces, &edges.names, &cands, wanted, near)).flatten().map(|i| Ok(at_pick(i))))
+            .or_else(|| numbered.then(|| retied_piece(b, &faces, &edges.names, &cands, wanted, near)).flatten().map(|i| Ok(at_pick(i))))
             .unwrap_or_else(|| Err(format!("edge `{name}` is no longer one edge"))),
     }
 }
 
 /// The piece a numbered edge name (`~k`) meant when its number finds no edge, but several edges
 /// still lie between the faces it names exactly (`cands`): the one the reference's point lies
-/// on, clear of its ends (see [`edge_through`]), named `wanted` today but for its own number
+/// on, clear of its ends (see [`exact_edge_through`]), named `wanted` today but for its own number
 /// (`names`, the body's edge names). Such pieces were told apart only by where they
 /// lay, and how many there are depends on how a build splits the curve they share: a counterbore
 /// rim that a build left in fifteen same-named pieces is left in fewer since #22623 merges what a
@@ -215,11 +214,11 @@ pub fn locate_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, Str
 /// faces that only answer to the name's as numbered siblings (`top#2` for a saved `top#1`): the
 /// edge's own number told it apart from that one, and the saved number is not its (#22418). A face
 /// the name writes by a synonym (a standalone sphere's `F1:face:0`) is that face (#25687).
-fn retied_piece(b: &ModelBody, m: &Mesh, faces: &Names, names: &[String], cands: &[usize], wanted: &str, near: Vec3) -> Option<usize> {
+fn retied_piece(b: &ModelBody, faces: &Names, names: &[String], cands: &[usize], wanted: &str, near: Vec3) -> Option<usize> {
     if b.body.is_mesh() || !near.is_finite() {
         return None;
     }
-    edge_through(b, m, near).filter(|i| cands.contains(i) && names.get(*i).is_some_and(|n| same_faces_named(faces, strip_edge_number(n), wanted)))
+    exact_edge_through(b, near).filter(|i| cands.contains(i) && names.get(*i).is_some_and(|n| same_faces_named(faces, strip_edge_number(n), wanted)))
 }
 
 /// Whether edge name `n` (without its number) is the name `wanted` stored, with each face of the
@@ -301,6 +300,11 @@ pub(crate) fn retied_edge(b: &ModelBody, m: &Mesh, name: &str, found: Option<usi
     let j = edge_through(b, m, near).filter(|j| Some(*j) != found)?;
     let names = naming::edge_name_index(b);
     let current = names.names.get(j)?;
+    // Only when the saved name locates no edge (`found` is `None`): a blend whose
+    // old name still finds an edge keeps that edge, so nothing that builds today moves.
+    if found.is_none() && old_numbered_cap_edge(b, name, current, near) {
+        return Some(j);
+    }
     if let Some(current) = without_face_ties(current) {
         // Retied pieces are identified by the exact pick and their unchanged face
         // roles. Their positional numbers need not be verified history names.
@@ -311,6 +315,42 @@ pub(crate) fn retied_edge(b: &ModelBody, m: &Mesh, name: &str, found: Option<usi
     let current = crate::persistent_name::EdgeName::parse(current).ok()?;
     let faces = naming::names(b);
     (current == wanted && m.edge_faces.get(j)?.iter().all(|f| faces.verified(*f as usize))).then_some(j)
+}
+
+/// Older offset cuts called both caps `top#k` and numbered their round wall too.
+/// The ordinal cannot select a cap: only an exact, unique edge at the saved pick can.
+/// Called only for a blend whose saved body has not moved and whose saved name
+/// locates no edge, so a result that builds today never changes.
+fn old_numbered_cap_edge(b: &ModelBody, saved: &str, now: &str, near: Vec3) -> bool {
+    let Some(parts) = numbered_edge_whole_faces(saved) else { return false };
+    let [a, z] = parts.as_slice() else { return false };
+    let (side, cap) = if a.contains(":side:") { (*a, *z) } else { (*z, *a) };
+    let Some(producer) = side.split_once(":side:").map(|(f, _)| f) else { return false };
+    if cap != format!("{producer}:top") || !saved.contains(&format!("{cap}#")) || !saved.contains(&format!("{side}#")) {
+        return false;
+    }
+    let faces = naming::names(b);
+    let whole = |name: &str| {
+        let mut hits = faces.faces.iter().enumerate().filter(|(_, n)| n.as_str() == name);
+        matches!((hits.next(), hits.next()), (Some((i, _)), None) if faces.verified(i))
+    };
+    let bottom = format!("{producer}:bottom");
+    if !whole(side) || !whole(cap) || !whole(&bottom) {
+        return false;
+    }
+    let mut parts = split_top_level_bars(now);
+    parts.sort_unstable();
+    let matches = [cap, bottom.as_str()].iter().any(|end| {
+        let mut wanted = vec![side, *end];
+        wanted.sort_unstable();
+        parts == wanted
+    });
+    let reach = pick_reach(b);
+    matches
+        && (0..b.body.topology().edge_count())
+            .filter(|&i| solidcraft_kernel::edge_distance(&b.body, i, near).ok().flatten().is_some_and(|d| d <= reach))
+            .count()
+            == 1
 }
 
 /// The edge a blend's stored edge name `name` meant when it names two faces of body `b` by their
@@ -745,7 +785,9 @@ pub(crate) fn recover_numbered_projected_edge(b: &ModelBody, name: &str, near: V
     }
     let whole = numbered_edge_whole_faces(name)?;
     if let Some(hit) = locate_edge(b, &whole.join("|"), near).ok().filter(|hit| hit.verified && hit.on_point)
+        // A single obsolete piece must never silently become a whole rim.
         && whole.iter().all(|face| faces_with_stem(b, face).len() == 1)
+        && solidcraft_kernel::edge_distance(&b.body, hit.edge, near).ok().flatten().is_some_and(|d| d <= pick_reach(b))
     {
         return Some(hit);
     }
@@ -773,6 +815,43 @@ pub(crate) fn recover_numbered_projected_edge(b: &ModelBody, name: &str, near: V
     });
     let edge = candidates.next().filter(|_| candidates.next().is_none())?;
     Some(EdgeHit { edge, point: near, verified: false, on_point: true })
+}
+
+/// Both halves of an old cylindrical rim, selected together, may recover the whole
+/// rim. A lone half cannot: its saved operation need not have covered the whole edge.
+/// The neighbour-qualified cap remains exact even when other caps share its stem.
+pub(crate) fn recover_complete_round_rim(b: &ModelBody, name: &str, near: Vec3, names: &[&str]) -> Option<EdgeHit> {
+    let whole = numbered_edge_whole_faces(name)?;
+    let saved = split_top_level_bars(name);
+    if saved.len() != 2 || whole.len() != 2 {
+        return None;
+    }
+    let changed: Vec<usize> = saved.iter().zip(&whole).enumerate().filter_map(|(i, (a, b))| (a != b).then_some(i)).collect();
+    let &[side] = changed.as_slice() else { return None };
+    let cap = *saved.get(1 - side)?;
+    let stem = *whole.get(side)?;
+    let piece = *saved.get(side)?;
+    if piece != format!("{stem}#1") && piece != format!("{stem}#2") {
+        return None;
+    }
+    // This historical construction split cylinders into exactly two halves. Do
+    // not infer the extent of a conical or otherwise split face from two numbers.
+    let &[face] = faces_with_stem(b, whole.get(side)?).as_slice() else { return None };
+    if !matches!(b.body.face_exact(face)?.surface, solidcraft_kernel::api::record::brep::Surface::Cylinder { .. }) {
+        return None;
+    }
+    for number in [1, 2] {
+        let piece = format!("{}#{number}", whole.get(side)?);
+        if !names.iter().any(|n| {
+            let parts = split_top_level_bars(n);
+            parts.len() == 2 && parts.contains(&piece.as_str()) && parts.contains(&cap)
+        }) {
+            return None;
+        }
+    }
+    let hit = locate_edge(b, &whole.join("|"), near).ok().filter(|h| h.verified && h.on_point)?;
+    solidcraft_kernel::edge_distance(&b.body, hit.edge, near).ok().flatten().filter(|d| *d <= pick_reach(b))?;
+    Some(hit)
 }
 
 /// Pre-format-14 round walls were split into numbered halves, including in the
@@ -1088,7 +1167,9 @@ fn recover_numbered_projected_vertex(b: &ModelBody, name: &str, near: Vec3) -> O
         return None;
     }
     let hit = locate_vertex(b, &whole.join("|"), near).ok().filter(|hit| hit.verified && hit.on_point)?;
-    whole.iter().all(|face| faces_with_stem(b, face).len() == 1).then_some(hit)
+    let whole_numbered = whole.iter().all(|face| faces_with_stem(b, face).len() == 1);
+    // `on_point` above checks the exact vertex position against the saved pick.
+    whole_numbered.then_some(hit)
 }
 
 fn parse_vertex_wanted(name: &str) -> (Vec<String>, bool) {
@@ -1285,36 +1366,107 @@ pub fn pick_reach(b: &ModelBody) -> f64 {
     (b.body.size() * 2e-3).max(1e-3)
 }
 
+/// A body's edges as [`locate_edge`] reads them, by their index in the body's edge order: the
+/// faces each separates, whether a point lies on one, and its middle. A B-rep's come from its
+/// exact topology, the one its edge names are built from ([`naming::edge_names_from`]), and its
+/// exact curves, so the answer does not depend on how the display mesh draws them. An imported
+/// mesh body has no exact edges: its edges are its mesh's, whose polylines its names follow.
+struct LookupEdges<'a> {
+    b: &'a ModelBody,
+    /// A mesh body's mesh (`None` for a B-rep).
+    mesh_body: Option<Arc<Mesh>>,
+    /// A B-rep's edge faces ([`LookupEdges::faces`]), read once a name needs them all.
+    brep_faces: std::cell::OnceCell<Vec<Vec<u32>>>,
+}
+
+impl<'a> LookupEdges<'a> {
+    fn of(b: &'a ModelBody) -> Self {
+        LookupEdges { b, mesh_body: mesh_body_edges(b), brep_faces: std::cell::OnceCell::new() }
+    }
+
+    /// The faces edge `i` separates, each once, in the order of the edge's uses; `None` past the
+    /// edges.
+    fn faces_of(&self, i: usize) -> Option<Vec<u32>> {
+        if let Some(m) = &self.mesh_body {
+            return m.edge_faces.get(i).cloned();
+        }
+        let topology = self.b.body.topology();
+        (i < topology.edge_count()).then(|| topology.edge_faces(i).into_iter().filter_map(|f| u32::try_from(f).ok()).collect())
+    }
+
+    /// The faces of every edge, as [`LookupEdges::faces_of`] gives them.
+    fn faces(&self) -> &[Vec<u32>] {
+        if let Some(m) = &self.mesh_body {
+            return &m.edge_faces;
+        }
+        self.brep_faces.get_or_init(|| (0..self.b.body.topology().edge_count()).filter_map(|i| self.faces_of(i)).collect())
+    }
+
+    /// Whether the picked point `near` lies on edge `i`, within a pick's reach ([`pick_reach`]):
+    /// on a B-rep, of its exact curve as [`solidcraft_kernel::edge_distance`] measures it (a
+    /// periodic face's seam or a pole, which it does not measure, is never near); on a mesh body,
+    /// of its polyline. Then a reference keeps it.
+    fn near(&self, i: usize, near: Vec3) -> bool {
+        let reach = pick_reach(self.b);
+        match &self.mesh_body {
+            Some(m) => m.edges.get(i).is_some_and(|e| e.windows(2).any(|w| near.dist_to_segment(w[0], w[1]) < reach)),
+            None => solidcraft_kernel::edge_distance(&self.b.body, i, near).ok().flatten().is_some_and(|d| d < reach),
+        }
+    }
+
+    /// The middle of edge `i`: on a B-rep, the middle of its parameter interval on its exact curve
+    /// (the curve the kernel holding the body gives), so an operation handed this point finds the
+    /// edge exactly; the middle of the display polyline stands off a curved edge by up to the
+    /// mesh's chord. A mesh body's edge, along its polyline.
+    fn middle(&self, i: usize) -> Option<Vec3> {
+        match &self.mesh_body {
+            Some(m) => edge_mid(m, i),
+            None => solidcraft_kernel::edge_middle(&self.b.body, i).ok().flatten(),
+        }
+    }
+}
+
+/// An imported mesh body's mesh, whose edges are the body's edges; `None` for a B-rep.
+fn mesh_body_edges(b: &ModelBody) -> Option<Arc<Mesh>> {
+    b.body.is_mesh().then(|| b.mesh())
+}
+
 /// Whether the picked point `near` lies on edge `i` of body `b` (whose mesh is `m`): then a
 /// reference keeps it.
 fn edge_near(b: &ModelBody, m: &Mesh, i: usize, near: Vec3) -> bool {
     m.edges.get(i).is_some_and(|e| e.windows(2).any(|w| near.dist_to_segment(w[0], w[1]) < pick_reach(b)))
 }
 
-/// The edge of body `b` whose exact curve passes through the picked point `near`, by its index
-/// in the body's mesh `m` (the mesh's edges are the B-rep's, in its order: the edge's faces are
-/// checked too). A point at an end of the edge is on the edges that meet there as well, so it
-/// names none. `None` too for a mesh body, a point that is not finite, or a point a pick's reach
-/// from every edge but a periodic face's seam or a pole.
+/// The edge of body `b` whose exact curve passes through the picked point `near` (see
+/// [`exact_edge_through`]), by its index in the body's mesh `m`: the mesh's edges are the
+/// B-rep's, in its order, and the edge's faces are checked too.
 fn edge_through(b: &ModelBody, m: &Mesh, near: Vec3) -> Option<usize> {
-    let reach = pick_reach(b);
-    let (d, i) = solidcraft_kernel::comb_edge_near(&b.body, near).ok().flatten()?;
-    let topology = b.body.topology();
-    let ends = topology.edge_vertices(i)?;
+    let i = exact_edge_through(b, near)?;
     let sorted = |mut fs: Vec<u32>| {
         fs.sort_unstable();
         fs.dedup();
         fs
     };
-    let same_faces = sorted(topology.edge_uses(i)?.map(|u| u.face).collect()) == sorted(m.edge_faces.get(i)?.clone());
+    let same_faces = sorted(b.body.topology().edge_uses(i)?.map(|u| u.face).collect()) == sorted(m.edge_faces.get(i)?.clone());
+    same_faces.then_some(i)
+}
+
+/// The edge of body `b` whose exact curve passes through the picked point `near`, by its index
+/// in the body's edge order. A point at an end of the edge is on the edges that meet there as
+/// well, so it names none. `None` too for a mesh body, a point that is not finite, or a point a
+/// pick's reach from every edge but a periodic face's seam or a pole.
+fn exact_edge_through(b: &ModelBody, near: Vec3) -> Option<usize> {
+    let reach = pick_reach(b);
+    let (d, i) = solidcraft_kernel::comb_edge_near(&b.body, near).ok().flatten()?;
+    let ends = b.body.topology().edge_vertices(i)?;
     let clear_of_ends = ends.iter().all(|v| b.body.vertex_point(*v as usize).is_some_and(|p| p.dist(near) > reach));
-    (d <= reach && same_faces && clear_of_ends).then_some(i)
+    (d <= reach && clear_of_ends).then_some(i)
 }
 
 /// The edge a stored edge name `wanted` (without its number) meant when no edge's faces answer to
 /// it at all: one of its two faces is still found exactly, the other finds no face although the
 /// feature that named it still made faces of body `b`, and the reference's point `near` lies on an
-/// edge of the face still found, clear of its ends (see [`edge_through`]). Then the point says
+/// edge of the face still found, clear of its ends (see [`exact_edge_through`]). Then the point says
 /// which edge this is: that feature may have named the face differently once (a design saved when
 /// a round wall took the name of a later join's face), and the face may also be gone while the
 /// feature stays (a shorter tab); either way the edge the pick lies on is taken. Not where that
@@ -1325,11 +1477,6 @@ fn edge_through(b: &ModelBody, m: &Mesh, near: Vec3) -> Option<usize> {
 /// Whether feature `fid` that made/modified body `b` is a revolve feature.
 fn feature_is_revolve(b: &ModelBody, fid: u64) -> bool {
     history_feature(b, fid).is_some_and(|f| matches!(f.kind, FeatureKind::Revolve { .. } | FeatureKind::SurfaceRevolve { .. }))
-}
-
-/// Whether feature `fid` that made/modified body `b` is a rib.
-fn feature_is_rib(b: &ModelBody, fid: u64) -> bool {
-    history_feature(b, fid).is_some_and(|f| matches!(f.kind, FeatureKind::Rib { .. }))
 }
 
 /// Whether feature `fid` that made/modified body `b` is a sheet metal feature.
@@ -1355,7 +1502,7 @@ fn history_feature(b: &ModelBody, fid: u64) -> Option<&crate::Feature> {
     None
 }
 
-fn renamed_edge(b: &ModelBody, m: &Mesh, faces: &Names, wanted: &str, near: Vec3) -> Option<usize> {
+fn renamed_edge(b: &ModelBody, faces: &Names, wanted: &str, near: Vec3) -> Option<usize> {
     let count = faces.faces.len();
     let found = |x: &str| {
         let mut hits = (0..count).filter(|f| crate::history_names::matches(faces, *f, x).is_some_and(exactly));
@@ -1387,7 +1534,7 @@ fn renamed_edge(b: &ModelBody, m: &Mesh, faces: &Names, wanted: &str, near: Vec3
         }
     }
     let &[(face, lost_by, lost_name)] = kept.as_slice() else { return None };
-    let edge = edge_through(b, m, near)?;
+    let edge = exact_edge_through(b, near)?;
     let uses: Vec<usize> = b.body.topology().edge_uses(edge)?.map(|u| u.face as usize).collect();
     let made_by = |f: usize| faces.faces.get(f).and_then(|name| crate::persistent_name::made_by(name));
     let bounds_face = uses.contains(&face);
@@ -1485,8 +1632,9 @@ pub fn successor_edge(b: &ModelBody, name: &str, near: Vec3, dir: Vec3, taken: &
 /// or whole again when an unrelated neighbour elsewhere on the face was edited or deleted), or
 /// several faces answer to it (a join over another extrude's footprint names the walls it joins
 /// differently, and can leave two faces of that stem). The candidates are the edges between faces
-/// answering to the name's two faces: each exactly (see [`exactly`]) or, for a face named with its
-/// qualifier, by its stem when:
+/// answering to the name's two faces (`edge_faces` holds each edge's faces, by its index in the
+/// body's edge order): each exactly (see [`exactly`]) or, for a face named with its qualifier, by
+/// its stem when:
 /// - the face is still split into multiple pieces on the body (whether qualified, bare stem, or
 ///   numbered tie),
 /// - the face still carries a qualifier or uniquely matches by neighbour overlap,
@@ -1505,7 +1653,7 @@ pub fn successor_edge(b: &ModelBody, name: &str, near: Vec3, dir: Vec3, taken: &
 /// on none and `allow_moved` is set, a single unique candidate backed by surviving qualifier
 /// context is taken so upstream edits that shift the edge also preserve it. None or several, and
 /// the name finds nothing.
-fn resuffixed_edge(b: &ModelBody, m: &Mesh, faces: &Names, wanted: &str, near: Vec3, allow_moved: bool) -> Option<(usize, bool)> {
+fn resuffixed_edge(b: &ModelBody, edge_faces: &[Vec<u32>], faces: &Names, wanted: &str, near: Vec3, allow_moved: bool) -> Option<(usize, bool)> {
     if b.body.is_mesh() || (!allow_moved && !near.is_finite()) {
         return None;
     }
@@ -1573,7 +1721,7 @@ fn resuffixed_edge(b: &ModelBody, m: &Mesh, faces: &Names, wanted: &str, near: V
         whole_edge_context(status.as_ref()?, x, other_face).map(|supported| (true, supported))
     };
     let mut cands: Vec<(usize, bool)> = Vec::new();
-    for (i, fs) in m.edge_faces.iter().enumerate() {
+    for (i, fs) in edge_faces.iter().enumerate() {
         let [fa, fb] = fs.as_slice() else { continue };
         let mut matched: Option<bool> = None;
         for (k, _) in wanted.match_indices('|') {
@@ -1593,18 +1741,8 @@ fn resuffixed_edge(b: &ModelBody, m: &Mesh, faces: &Names, wanted: &str, near: V
     }
     if near.is_finite() {
         let reach = pick_reach(b);
-        let topology = b.body.topology();
-        let sorted = |mut fs: Vec<u32>| {
-            fs.sort_unstable();
-            fs.dedup();
-            fs
-        };
-        let mut on = cands.iter().copied().filter(|&(i, _)| {
-            // The mesh's edges are the B-rep's, in its order: the edge's faces say it is the same edge.
-            let same =
-                topology.edge_uses(i).zip(m.edge_faces.get(i)).is_some_and(|(uses, fs)| sorted(uses.map(|u| u.face).collect()) == sorted(fs.clone()));
-            same && solidcraft_kernel::edge_distance(&b.body, i, near).ok().flatten().is_some_and(|d| d <= reach)
-        });
+        let mut on =
+            cands.iter().copied().filter(|&(i, _)| solidcraft_kernel::edge_distance(&b.body, i, near).ok().flatten().is_some_and(|d| d <= reach));
         if let Some((first, _)) = on.next() {
             return on.next().is_none().then_some((first, true));
         }
@@ -1827,7 +1965,7 @@ impl FaceHit {
     /// face did not move, or the pick was made on one of its edges); else the face's point nearest
     /// `p`, so a move of any size is followed. A nearest point on an edge of the face (the face
     /// moved off the pick sideways, or shrank) picks the face beside it as well: then the point of
-    /// the face nearest `p` clear of its edges ([`pick_point`](Self::pick_point)). `None` for a mesh
+    /// an exact interior point of the trimmed face. `None` for a mesh
     /// body or when the exact query refuses.
     pub fn exact_pick(&self, st: &ModelState, p: Vec3) -> Option<Vec3> {
         use solidcraft_kernel::{Members, point_closest};
@@ -1842,7 +1980,7 @@ impl FaceHit {
             .filter(|&e| topology.edge_uses(e).is_some_and(|mut uses| uses.any(|u| u.face as usize == self.face)))
             .collect();
         let clear = edges.is_empty() || point_closest(nearest.to, &b.body, Members::Edges(&edges)).ok()??.distance > tolerance;
-        Some(if clear { nearest.to } else { self.pick_point(st, p) })
+        if clear { Some(nearest.to) } else { b.body.point_inside_face(self.face).ok() }
     }
 }
 
@@ -1920,11 +2058,13 @@ fn locate_face_with(st: &ModelState, name: &str, p: Vec3, round: bool) -> Option
     // (each body's names are its own, whichever thread works them out).
     naming::warm_names(st.bodies.iter().filter(|b| !b.body.is_mesh()));
     match locate_in(st.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh()), name, Some(p)) {
+        // A rib's number another face holds now is not the saved face (#33935).
+        Ok(hit) if !hit.on_point => Some(renumbered_rib_face(st, name, p, &hit).unwrap_or(hit)),
         Ok(hit) => Some(hit),
         Err(Miss::Gone) => recover_numbered_face_in(st, name, p, round)
             .or_else(|| replaced_side_line(st, name, p))
             .or_else(|| numbered_sheet_face(st, name, p))
-            .or_else(|| numbered_rib_face(st, name, p))
+            .or_else(|| numbered_rib_face(st, name, p, false))
             .or_else(|| recover_positional_face(st, name, p)),
         Err(Miss::Several) => None,
     }
@@ -2056,37 +2196,97 @@ fn numbered_sphere_parts(names: &Names, parts: &[impl AsRef<str>]) -> Option<Vec
     Some(candidates)
 }
 
-/// The faces of body `b` (named `names`) that rib `fid` made: the ones named after it.
-fn rib_faces<'a>(names: &'a Names, fid: u64) -> impl Iterator<Item = usize> + 'a {
-    let stem = format!("F{fid}:");
-    names.faces.iter().enumerate().filter(move |(_, own)| own.starts_with(stem.as_str())).map(|(face, _)| face)
+/// The features whose faces a face numbered among feature `fid`'s (`F7:face:2`) may be on body
+/// `b`: the rib `fid` itself; or a pattern or mirror `fid` with the ribs it copies, directly or
+/// through further patterns and mirrors. Empty when `fid` reaches no rib.
+fn rib_face_makers(b: &ModelBody, fid: u64) -> Vec<u64> {
+    let mut seen = vec![fid];
+    let mut ribs = Vec::new();
+    let mut next = 0;
+    while let Some(&id) = seen.get(next) {
+        next += 1;
+        match history_feature(b, id).map(|f| &f.kind) {
+            Some(FeatureKind::Rib { .. }) => ribs.push(id),
+            Some(FeatureKind::Pattern { features, .. } | FeatureKind::Mirror { features, .. }) => {
+                for f in features {
+                    if !seen.contains(&f.0) {
+                        seen.push(f.0);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if !ribs.is_empty() && !ribs.contains(&fid) {
+        ribs.push(fid);
+    }
+    ribs
+}
+
+/// The faces of body `b` (named `names`) named after one of the features `makers`, copies of
+/// them included (`F5:end@F6.1`).
+fn rib_faces<'a>(names: &'a Names, makers: &[u64]) -> impl Iterator<Item = usize> + 'a {
+    let stems: Vec<String> = makers.iter().map(|fid| format!("F{fid}:")).collect();
+    names.faces.iter().enumerate().filter(move |(_, own)| stems.iter().any(|stem| own.starts_with(stem.as_str()))).map(|(face, _)| face)
+}
+
+/// The faces of body `b` that a numbered rib name `name` may mean and that the saved point `p`
+/// lies on, each with the point on it. A plain rib's name is read at the reach it always was
+/// ([`on_face`]); a pattern's or mirror's, and every name when `exact`, within
+/// [`saved_point_tolerance`].
+fn rib_faces_at(b: &ModelBody, name: &str, p: Vec3, exact: bool) -> Vec<(usize, Vec3)> {
+    let Some(fid) = numbered_face_feature(name) else { return Vec::new() };
+    if b.body.is_mesh() || !p.is_finite() || b.body.face_count() > MAX_PROJECTION_RECOVERY_FACES {
+        return Vec::new();
+    }
+    let makers = rib_face_makers(b, fid);
+    if makers.is_empty() {
+        return Vec::new();
+    }
+    let exact = exact || makers != [fid];
+    let on = |face| {
+        if exact { Some((face, b.body.point_lies_on_face(face, p, saved_point_tolerance(b)).ok()??)) } else { on_face(b, face, p) }
+    };
+    rib_faces(&naming::names(b), &makers).filter_map(on).collect()
 }
 
 /// A face of a rib saved by its number among the faces the rib made (`F7:face:2`), as builds
-/// before #20622 named every face of a rib. A rib names its faces by role now (its walls by the
-/// curve and the side, its ends as caps), so the stored name names nothing. The stored point still
-/// lies on the face it was: that face, when it is the one face rib `F7` made that the point lies
-/// on. A point on no face of the rib, or on two, finds nothing, as before.
-fn numbered_rib_face(st: &ModelState, name: &str, p: Vec3) -> Option<FaceHit> {
-    let fid = numbered_face_feature(name)?;
-    if !p.is_finite() {
-        return None;
-    }
+/// before #20622 named every face of a rib, or among the faces a pattern or mirror of the rib
+/// made (#33935). The number follows the kernel's face order, so an edit or a kernel change can
+/// leave the stored name naming nothing, or another face. The stored point still lies on the face
+/// it was: that face, when it is the one face of those features ([`rib_face_makers`]) that the
+/// point lies on ([`rib_faces_at`]). A point on none, or on two, finds nothing.
+fn numbered_rib_face(st: &ModelState, name: &str, p: Vec3, exact: bool) -> Option<FaceHit> {
     let mut found: Option<FaceHit> = None;
-    for (bi, b) in st.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh() && b.body.face_count() <= MAX_PROJECTION_RECOVERY_FACES) {
-        if !feature_is_rib(b, fid) {
-            continue;
-        }
-        let names = naming::names(b);
-        for face in rib_faces(&names, fid) {
-            let Some((_, point)) = on_face(b, face, p) else { continue };
+    for (bi, b) in st.bodies.iter().enumerate() {
+        for (face, point) in rib_faces_at(b, name, p, exact) {
             if found.is_some() {
                 return None;
             }
-            found = Some(FaceHit { body: bi, face, point, verified: names.verified(face), on_point: true });
+            found = Some(FaceHit { body: bi, face, point, verified: false, on_point: true });
         }
     }
     found
+}
+
+/// The face that stands for a rib's numbered name whose face `hit` no longer holds the saved
+/// point `p`: the face exactly at the point, when it is of another shape, so the number moved to
+/// another face. `None` keeps `hit`: with no face at the point an edit moved the named face
+/// (a rib's line), and with a face of the same shape there it moved another pattern copy to the
+/// old place (a respaced pattern, as [`locate_in`] reads a numbered piece).
+fn renumbered_rib_face(st: &ModelState, name: &str, p: Vec3, hit: &FaceHit) -> Option<FaceHit> {
+    let found = numbered_rib_face(st, name, p, true)?;
+    let (held, there) = (st.bodies.get(hit.body)?, st.bodies.get(found.body)?);
+    differs_in_shape(held, hit.face, there, found.face).then_some(found)
+}
+
+/// Whether two faces are certainly no rigid copies of each other: surfaces of different kinds,
+/// or different areas.
+fn differs_in_shape(a: &ModelBody, fa: usize, b: &ModelBody, fb: usize) -> bool {
+    let kind = |body: &ModelBody, face| body.body.face_exact(face).map(|f| std::mem::discriminant(&f.surface));
+    let kinds = matches!((kind(a, fa), kind(b, fb)), (Some(x), Some(y)) if x != y);
+    let areas = matches!((a.body.face_area(fa), b.body.face_area(fb)), (Ok(Some(x)), Ok(Some(y))) if (x - y).abs() > 1e-6 * x.max(y));
+    kinds || areas
 }
 
 /// An edge of a rib's face saved by the face's number (`F7:face:2|F3:+z`, see
@@ -2106,14 +2306,19 @@ fn recover_numbered_rib_edge(b: &ModelBody, name: &str, near: Vec3) -> Option<Ed
     let [fa, fb] = parts.as_slice() else { return None };
     let names = naming::names(b);
     let numbers = |fid: u64| names.faces.iter().any(|own| numbered_face_feature(own) == Some(fid));
-    let renamed = |fid: u64| feature_is_rib(b, fid) || (feature_is_sheet(b, fid) && !numbers(fid));
+    let of_rib = |fid: u64| !rib_face_makers(b, fid).is_empty();
+    let renamed = |fid: u64| of_rib(fid) || (feature_is_sheet(b, fid) && !numbers(fid));
     let rib = |part: &str| numbered_face_feature(part).filter(|fid| renamed(*fid) && !names.faces.iter().any(|own| own == part));
     if rib(fa).is_none() && rib(fb).is_none() {
         return None;
     }
     let side = |part: &str| -> Vec<usize> {
         match rib(part) {
-            Some(fid) => rib_faces(&names, fid).collect(),
+            Some(fid) => {
+                let makers = rib_face_makers(b, fid);
+                // A sheet's feature reaches no rib: its own faces stand for the number.
+                rib_faces(&names, if makers.is_empty() { std::slice::from_ref(&fid) } else { &makers }).collect()
+            }
             None => {
                 let exact: Vec<usize> = names.faces.iter().enumerate().filter(|(_, own)| own.as_str() == part).map(|(face, _)| face).collect();
                 let whole = strip_piece(part);
@@ -2125,7 +2330,14 @@ fn recover_numbered_rib_edge(b: &ModelBody, name: &str, near: Vec3) -> Option<Ed
         }
     };
     let (sa, sb) = (side(fa), side(fb));
-    edge_at_saved_pick(b, &sa, &sb, near, pick_reach(b))
+    // A pattern's or mirror's numbers are new to this recovery: their point is exact. A plain
+    // rib's and a sheet's keep the reach they had.
+    let copied = |fid: u64| {
+        let makers = rib_face_makers(b, fid);
+        !makers.is_empty() && makers != [fid]
+    };
+    let reach = if [fa, fb].iter().any(|part| rib(part).is_some_and(copied)) { saved_point_tolerance(b) } else { pick_reach(b) };
+    edge_at_saved_pick(b, &sa, &sb, near, reach)
 }
 
 /// The one B-rep edge between the two sets of faces whose curve passes through the saved pick.
@@ -3271,8 +3483,16 @@ pub(crate) fn locate_projected_face(body: &ModelBody, name: &str, p: Vec3) -> Op
         return None;
     }
     match locate_in(std::iter::once((0, body)), name, Some(p)) {
+        // As [`locate_face`]: a rib's number another face holds now is not the saved face.
+        Ok(hit) if !hit.on_point => Some(match rib_faces_at(body, name, p, true).as_slice() {
+            [(face, point)] if differs_in_shape(body, hit.face, body, *face) => (*face, *point),
+            _ => (hit.face, hit.point),
+        }),
         Ok(hit) => Some((hit.face, hit.point)),
-        Err(Miss::Gone) => recover_numbered_projected_face(body, name, p),
+        Err(Miss::Gone) => recover_numbered_projected_face(body, name, p).or_else(|| match rib_faces_at(body, name, p, false).as_slice() {
+            [one] => Some(*one),
+            _ => None,
+        }),
         Err(Miss::Several) => None,
     }
 }
@@ -3750,6 +3970,82 @@ mod tests {
             arcs += usize::from((polyline.dist(Vec3::ZERO) - 50.0).abs() > 1e-6);
         }
         assert!(arcs >= 2, "the slot's walls should meet the sphere along arcs whose polylines stand inside it: {arcs}");
+    }
+
+    #[test]
+    fn a_saved_point_within_reach_of_the_exact_rim_is_on_the_edge_wherever_the_display_polyline_runs() {
+        use crate::{Document, Model, dir_expr, point_expr};
+        // A flat disc: its top rim is a circle of radius 50 at z = 2, which the display mesh draws
+        // as chords standing inside the circle by up to the display tolerance.
+        let mut doc = Document::default();
+        let disc = FeatureKind::Cylinder {
+            base: point_expr(Vec3::ZERO),
+            axis: dir_expr(Vec3::Z),
+            radius: "50".into(),
+            height: "2".into(),
+            operation: Operation::NewBody,
+            references: Vec::new(),
+        };
+        doc.add_feature(disc, None).unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let st = model.state();
+        let body = &st.bodies[0];
+        let names = edge_name_index(body);
+        let rim = |n: &String| n.contains(":top") && n.contains(":side");
+        let [i] = names.names.iter().enumerate().filter(|(_, n)| rim(n)).map(|(i, _)| i).collect::<Vec<_>>()[..] else {
+            panic!("the top rim should be one edge: {:?}", names.names)
+        };
+        let name = names.names[i].clone();
+        let reach = pick_reach(body);
+        let top = Vec3::new(0., 0., 2.);
+        // The chord of the rim's display polyline that stands furthest inside the circle (by `sag`),
+        // and the outward direction through its middle.
+        let m = body.mesh();
+        let (sag, out) = m.edges[i]
+            .windows(2)
+            .filter_map(|w| {
+                let mid = (w[0] + w[1]) * 0.5 - top;
+                Some((50.0 - mid.len(), mid.normalized()?))
+            })
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .unwrap();
+        // Outward from the circle over that chord's middle by the reach less half the sag: the
+        // nearest point of the circle is straight in, so the point is that far off the exact rim,
+        // within reach, and that far plus the sag off the polyline, past reach.
+        let off = reach - sag / 2.0;
+        let pick = top + out * (50.0 + off);
+        let exact = solidcraft_kernel::edge_distance(&body.body, i, pick).unwrap().unwrap();
+        assert!((exact - off).abs() < 1e-9 && exact < reach, "{exact} off the exact rim, {off} expected, reach {reach}");
+        let polyline = m.edges[i].windows(2).map(|w| pick.dist_to_segment(w[0], w[1])).fold(f64::INFINITY, f64::min);
+        assert!(polyline > reach, "the display polyline should stand past reach ({reach}) from the point: {polyline}");
+        // The name keeps the saved point; a numbered one (the one of several pieces the rim was
+        // once) finds the one edge left between its faces where the point still lies on it.
+        for saved in [name.clone(), format!("{name}~1")] {
+            let hit = locate_edge(body, &saved, pick).unwrap_or_else(|e| panic!("`{saved}`: {e}"));
+            assert_eq!(hit.edge, i, "`{saved}`");
+            assert!(hit.on_point, "`{saved}`: the point is within reach of the exact rim");
+            assert_eq!(hit.point, pick, "`{saved}`");
+        }
+        // Twice the reach out, the point is off the rim however it is measured: the name finds
+        // the rim's exact middle, the numbered one nothing.
+        let far = top + out * (50.0 + 2.0 * reach);
+        let hit = locate_edge(body, &name, far).unwrap();
+        assert!(hit.edge == i && !hit.on_point);
+        assert_eq!(Some(hit.point), solidcraft_kernel::edge_middle(&body.body, i).unwrap());
+        assert!(locate_edge(body, &format!("{name}~1"), far).is_err());
+        // Inward over the same chord by the reach plus half the sag: past reach of the exact rim
+        // (straight out is its nearest point), and the reach less half the sag from the chord,
+        // within reach of the polyline. The exact rim decides: the point is off it.
+        let inside = top + out * (50.0 - reach - sag / 2.0);
+        let exact = solidcraft_kernel::edge_distance(&body.body, i, inside).unwrap().unwrap();
+        assert!((exact - (reach + sag / 2.0)).abs() < 1e-9 && exact > reach, "{exact} off the exact rim, reach {reach}");
+        let polyline = m.edges[i].windows(2).map(|w| inside.dist_to_segment(w[0], w[1])).fold(f64::INFINITY, f64::min);
+        assert!(polyline < reach, "the display polyline should lie within reach ({reach}) of the point: {polyline}");
+        let hit = locate_edge(body, &name, inside).unwrap();
+        assert!(hit.edge == i && !hit.on_point, "`{name}`: the point is past reach of the exact rim");
+        assert_eq!(Some(hit.point), solidcraft_kernel::edge_middle(&body.body, i).unwrap());
+        assert!(locate_edge(body, &format!("{name}~1"), inside).is_err());
     }
 
     fn blend_named_box(old_form_on_body: bool) -> ModelBody {

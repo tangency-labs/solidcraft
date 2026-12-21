@@ -2617,6 +2617,51 @@ impl Body {
         cad_geom::blend_groups::blends_kept_apart(&old, &new, copies, tol)
     }
 
+    /// Exact curves where `plane` cuts a trimmed face. A missed face has no curves.
+    pub fn face_plane_section(&self, face: usize, plane: &solidcore_record::Plane) -> Result<Vec<(Curve, [f64; 2])>> {
+        let form = self.ops_body().ok_or_else(|| KernelError::Invalid("plane section requires an exact body".into()))?;
+        let (body, order) = &*form;
+        let p = plane.origin;
+        let n = plane.normal();
+        guard("plane section", || match solidcore_ops::sweep::face_section(body, order, face, [p.x, p.y, p.z], [n.x, n.y, n.z], self.tolerance()) {
+            Ok(curves) => curves
+                .into_iter()
+                .map(|(curve, interval)| {
+                    let record = curve.to_record().map_err(|e| KernelError::Failed(format!("plane section curve: {e}")))?;
+                    Ok((record.nurbs.unwrap_or(record.curve), interval))
+                })
+                .collect(),
+            Err(solidcore_ops::Error::Empty) => Ok(Vec::new()),
+            Err(e) => Err(KernelError::Failed(format!("plane section: {e}"))),
+        })
+    }
+
+    /// Exact plane sections labelled by record face, retaining shared boundaries per face.
+    pub fn plane_sections(&self, plane: &solidcore_record::Plane) -> Result<Vec<(usize, Curve, [f64; 2])>> {
+        self.selected_plane_sections(plane, &(0..self.face_count()).collect::<Vec<_>>())
+    }
+
+    /// Exact sections of selected record faces, without sectioning unrelated faces.
+    pub fn selected_plane_sections(&self, plane: &solidcore_record::Plane, faces: &[usize]) -> Result<Vec<(usize, Curve, [f64; 2])>> {
+        let form = self.ops_body().ok_or_else(|| KernelError::Invalid("plane section requires an exact body".into()))?;
+        let (body, order) = &*form;
+        let p = plane.origin;
+        let n = plane.normal();
+        guard("plane section", || {
+            match solidcore_ops::sweep::selected_sections(body, order, faces, [p.x, p.y, p.z], [n.x, n.y, n.z], self.tolerance()) {
+                Ok(curves) => curves
+                    .into_iter()
+                    .map(|(face, curve, interval)| {
+                        let record = curve.to_record().map_err(|e| KernelError::Failed(format!("plane section curve: {e}")))?;
+                        Ok((face, record.nurbs.unwrap_or(record.curve), interval))
+                    })
+                    .collect(),
+                Err(solidcore_ops::Error::Empty) => Ok(Vec::new()),
+                Err(e) => Err(KernelError::Failed(format!("plane section: {e}"))),
+            }
+        })
+    }
+
     /// The face holding `p` within the body's modelling tolerance. Distances are to the exact
     /// trimmed faces, including their circular rims, never to display triangles. At a shared
     /// edge the nearest face wins, with record order breaking an exact tie. A point away from
@@ -2778,6 +2823,21 @@ impl Body {
             }
         }
         out
+    }
+
+    /// A point on face `face` of `self` inside its trims, off its boundary: SMLib's internal point
+    /// of the face (`CalculateAnInternalPoint`), for a pick that must fall in the face's own region
+    /// (a profile drawn from the face). A mesh body's face is a facet of its display mesh (the
+    /// mesh [`Body::mesh`] gives, in this body's frame, so a placed copy answers placed): the
+    /// centroid of the facet's largest triangle (`solidcore_tess::facet_inside`). `Err` for
+    /// a face the kernel can't place a point in, or a facet with no triangle.
+    pub fn point_inside_face(&self, face: usize) -> Result<Vec3> {
+        if let Some(m) = &self.mesh {
+            let facet = u32::try_from(face).map_err(|_| KernelError::Invalid("a point inside a face: no such facet".into()))?;
+            return solidcore_tess::facet_inside(&m.to_mesh(), facet)
+                .ok_or_else(|| KernelError::Invalid("a point inside a face: the facet has no triangle".into()));
+        }
+        crate::surface_untrim::face_point(self, face)
     }
 
     /// Certify the two caps of a body built by [`crate::cylinder`]. Its wall stays uncertified.
