@@ -177,6 +177,16 @@ pub struct ButtonSpec {
     pub label: String,
     pub icon: Option<String>,
     pub entry: String,
+    /// Omitted buttons remain enabled; bindings read the panel's data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<BindableBool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum BindableBool {
+    Literal(bool),
+    Binding { bind: String },
 }
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

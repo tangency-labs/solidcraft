@@ -119,6 +119,52 @@ fn parts_touching_at_the_start_stop_it_only_passing_into_each_other() {
     assert!(num(&r["stopped_at"]).abs() < 0.01, "{r}");
 }
 
+fn a_slider_touching_its_wall() -> Session {
+    let mut s = Session::default();
+    block(&mut s, "Wall", [0.0, 0.0, 0.0], [100.0, 100.0, 100.0]);
+    block(&mut s, "Slide", [100.0, 20.0, 20.0], [100.0, 100.0, 100.0]);
+    let at = json!({"occurrence": 0, "point": [0, 0, 0], "z": [1, 0, 0]});
+    run(&mut s, "joint.as_built", json!({"type": "slider", "a": 0, "b": "Slide", "at": at, "name": "Rail"}));
+    s
+}
+
+/// How near two faces of the slider's 100 mm boxes count as touching: a millionth of their
+/// diagonal.
+const SLIDE_TOUCH: f64 = 100.0 * 1.732_050_807_568_877_2 * 1e-6;
+/// How far into the wall the slide can stop. A pose is kept clear only while the lower end of its
+/// depth bracket is within the start's upper end (a touch) and the margin (a touch), and the bracket
+/// is at most an eighth of the tolerance (a touch) wide; the exact intersection may count a layer that
+/// thin as touching.
+const SLIDE_STOP: f64 = 2.125 * SLIDE_TOUCH;
+
+#[test]
+fn a_midpoint_the_depth_bracket_leaves_open_is_decided_by_shared_volume() {
+    let mut s = a_slider_touching_its_wall();
+    // At the flush start the depth bracket is [0, touch]. The two boxes'
+    // depth equals their x overlap. At 3 * touch it definitely grew by more
+    // than touch. Between touch and twice it the bracket does not decide, and
+    // the boxes' shared volume does: the stop is where they meet, within `SLIDE_STOP`.
+    // A `refine` of 1e-6 is below the drive's placement noise, so the bracket of the
+    // last steps is reported as `bisections`, as on main.
+    let params = |refine| json!({"joint": "Rail", "from": 0, "to": -3.0 * SLIDE_TOUCH, "step": 0.001, "refine": refine});
+    let coarse = run(&mut s, "joint.sweep", params(0.001));
+    assert!(by_parts(&coarse["stopped_by"], "Wall:1", "Slide:1"), "{coarse}");
+
+    let fine = run(&mut s, "joint.sweep", params(1e-6));
+    assert!(by_parts(&fine["stopped_by"], "Wall:1", "Slide:1"), "{fine}");
+    let at = num(&fine["stopped_at"]);
+    assert!((-SLIDE_STOP..=0.0).contains(&at), "{fine}");
+}
+
+#[test]
+fn find_limits_stops_a_slider_at_the_wall_it_touches() {
+    let mut s = a_slider_touching_its_wall();
+    let r = run(&mut s, "joint.find_limits", json!({"joint": "Rail", "step": 10, "refine": 1e-6}));
+    let (min, _, min_by, _) = limits(&r);
+    assert!(by_parts(&min_by, "Wall:1", "Slide:1"), "{r}");
+    assert!((-SLIDE_STOP..=0.0).contains(&min), "{r}");
+}
+
 /// A limit stops the door well short of `to`: the samples are still as fine as the motion up to
 /// the limit needs, so a thin plate just inside the limit is met, not stepped over.
 #[test]
@@ -233,6 +279,63 @@ fn an_excluded_pair_is_not_checked_and_pairs_name_their_place() {
             assert_eq!(part["path_ids"].as_array().map(Vec::len), Some(1), "{by}");
         }
     }
+}
+
+/// The door, and a second body in the block's component, a stub met first: its corner (45, 8)
+/// at about 5°, the block's own body at about 18°.
+fn door_with_stub() -> Session {
+    let mut s = door();
+    run(&mut s, "component.activate", json!({"component": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 4, "height": 50, "corner": [40, 8, 0], "body_name": "Stub"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    s
+}
+
+/// A pair of bodies declared intended, for the session (`inspect.interference`'s `exclude_pairs`
+/// with a reason) or saved in the design (`assembly.intended_contact.add`), never stops a sweep
+/// or a limit search and is listed under `intended` with its reason. Only those two bodies are
+/// left out: the block's other body, in the same occurrence, still stops the door (#32248).
+#[test]
+fn a_pair_declared_intended_does_not_stop_a_sweep() {
+    let mut s = door_with_stub();
+    let corner = |x: f64, y: f64| y.det_atan2(x) - (4.0 / x.det_hypot(y)).det_asin();
+    let block_at =
+        [(60.0, 30.0), (80.0, 30.0), (60.0, 50.0), (80.0, 50.0)].iter().map(|(x, y)| corner(*x, *y)).fold(f64::INFINITY, f64::min).to_degrees();
+    let sweep = json!({"joint": "Hinge", "from": 0, "to": 90});
+    // A sweep names the parts (occurrences) that meet: the stub is the block's.
+    let all = run(&mut s, "joint.sweep", sweep.clone());
+    assert!(by_parts(&all["stopped_by"], "Door:1", "Block:1") && num(&all["stopped_at"]) < 10.0, "the stub is met first: {all}");
+    assert!(all.get("intended").is_none(), "nothing declared: {all}");
+    let stopped_by_the_block = |r: &Value, reason: &str| {
+        let at = num(&r["stopped_at"]);
+        assert!((at - block_at).abs() < 0.01 && at <= block_at + 1e-9, "stopped at {at}°, the block is met at {block_at}°: {r}");
+        assert!(by_parts(&r["stopped_by"], "Door:1", "Block:1"), "{r}");
+        assert_eq!(r["intended"].as_array().map(Vec::len), Some(1), "{r}");
+        let declared = &r["intended"][0];
+        assert!([&declared["a"], &declared["b"]].contains(&&json!("Stub")) && declared["reason"] == reason, "{r}");
+        // The two parts are still checked against each other: only the two bodies are left out.
+        assert_eq!(num(&r["pairs"]), num(&all["pairs"]), "{r}");
+    };
+    let limits_by_the_block = |s: &mut Session, reason: &str| {
+        let r = run(s, "joint.find_limits", json!({"joint": "Hinge"}));
+        let (_, hi, _, hi_by) = limits(&r);
+        assert!((hi - block_at).abs() < 0.01 && by_parts(&hi_by, "Door:1", "Block:1"), "max {hi}°, the block is met at {block_at}°: {r}");
+        assert_eq!(r["intended"][0]["reason"], reason, "{r}");
+    };
+
+    // Declared for the session by body, as a check of the overlap would.
+    run(&mut s, "inspect.interference", json!({"exclude_pairs": [["Stub", "Door:1", "a latch that springs back"]]}));
+    stopped_by_the_block(&run(&mut s, "joint.sweep", sweep.clone()), "a latch that springs back");
+    limits_by_the_block(&mut s, "a latch that springs back");
+
+    // Saved in the design: another session reads it too.
+    let mut saved = door_with_stub();
+    run(&mut saved, "assembly.intended_contact.add", json!({"a": "Door:1", "b": "Stub", "reason": "a latch"}));
+    stopped_by_the_block(&run(&mut saved, "joint.sweep", sweep.clone()), "a latch");
+    limits_by_the_block(&mut saved, "a latch");
+    run(&mut saved, "assembly.intended_contact.remove", json!({"a": "Door:1", "b": "Stub"}));
+    let r = run(&mut saved, "joint.sweep", sweep);
+    assert!(num(&r["stopped_at"]) < 10.0 && r.get("intended").is_none(), "removed, the stub stops it again: {r}");
 }
 
 /// Places a 1 mm cube 65 × 65 times, well clear of the parts under test: 4225 placements, more
@@ -654,6 +757,14 @@ fn find_limits_of_a_slider_leaves_a_free_side_open() {
     assert!(v[open].is_null() && v[format!("{open}_by")] == "range", "{r}");
     assert_eq!(v["unit"], "mm");
     assert!(num(&v["range"]) > 60.0, "the parts reach past the wall: {r}");
+    // The slide and the wall declared intended: the wall stops neither side, and both are still
+    // searched over the parts' reach (where a loop or another limit could stop them).
+    run(&mut s, "inspect.interference", json!({"exclude_pairs": [["Slide", "Wall", "a buffer it may press into"]]}));
+    let r = run(&mut s, "joint.find_limits", json!({"joint": "Rail"}));
+    let v = &r["values"][0];
+    assert!(v["min"].is_null() && v["max"].is_null() && v["min_by"] == "range" && v["max_by"] == "range", "{r}");
+    assert!(num(&v["range"]) > 60.0, "searched over the parts' reach: {r}");
+    assert_eq!(r["intended"][0]["reason"], "a buffer it may press into", "{r}");
 }
 
 /// A bolt whose head rests on a block, its shank in the block's hole, on a cylindrical joint.
@@ -772,19 +883,21 @@ fn a_sweep_spends_no_intersection_on_parts_fixed_to_each_other() {
     assert!((num(&alone["stopped_at"]) - at).abs() < 1e-12 && alone["budget_ran_out"].is_null(), "the same stop as with the cap: {alone}");
 }
 
-/// Samples 0.0011 mm apart: the meshes find the slider in at 0.12 mm (the bump's 0.06 and their
-/// 0.06 allowance), after about 110 clear samples. The sweep keeps the earliest and the latest 32,
-/// and the step where it goes in (at 0.060135 mm, about the 55th) is among those let go. That
-/// pair's exact onset is then unknown, the meshes' stop past the bump stands, and the sweep says
-/// `samples` instead of passing it as checked.
+/// Samples 0.0011 mm apart, the step where the slider goes into the bump (at 0.060135 mm, about
+/// the 55th). Its meshes' allowance (0.06) kept main going to about 0.12 mm, past the 32 earliest
+/// and latest samples the exact onset search keeps, and left that onset unknown (`samples`). The
+/// depth bracket of the slider and the bump does not decide there, so their exact shared volume
+/// does, at the step it goes in: the onset is among the kept samples, and the stop is the last
+/// clear pose before the bump with no budget run out.
 #[test]
-fn a_sweep_reports_a_pair_touching_at_the_start_left_unchecked() {
+fn a_sweep_stops_a_pair_touching_at_the_start_at_the_bump_it_meets() {
     let mut s = slider_between_bumps(false);
     let r = swept_into_a_bump(&mut s, 0.0011, json!([]));
     assert_eq!(r["touching_at_start"].as_array().map(Vec::len), Some(1), "{r}");
-    assert!(by_parts(&r["stopped_by"], "Slider:1", "Base:1"), "the meshes' contact: {r}");
-    assert_eq!((r["budget_ran_out"].as_str(), &r["budget_exceeded"]), (Some("samples"), &json!(true)), "{r}");
-    assert!(num(&r["stopped_at"]) > 0.0602, "the meshes' stop, past the bump: {r}");
+    assert!(by_parts(&r["stopped_by"], "Slider:1", "Base:1"), "the proved contact: {r}");
+    assert_eq!((&r["budget_ran_out"], &r["budget_exceeded"]), (&Value::Null, &json!(false)), "{r}");
+    let stop = num(&r["stopped_at"]);
+    assert!((0.0589..=0.06).contains(&stop), "the last checked pose before the bump: {r}");
 }
 
 /// The four-bar's rocker swings between its toggles, where the loop can no longer close (|Q| =

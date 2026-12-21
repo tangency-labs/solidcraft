@@ -1024,7 +1024,7 @@ fn copy_of(body: &kernel::Body) -> Option<kernel::Body> {
     if body.held_body().is_some() {
         return None;
     }
-    kernel::Body::from_record(body.record().clone()).ok().map(|copy| copy.with_unchecked_faces(body.unchecked_faces()))
+    kernel::Body::from_record(body.try_record().ok()?.clone()).ok().map(|copy| copy.with_unchecked_faces(body.unchecked_faces()))
 }
 
 /// The kind's label: the mating body's library profile and the face's role (`I-Beam 200x200x8
