@@ -810,15 +810,22 @@ fn strip_puddles(look: StripLook, p: vec2<f32>, px: f32) -> vec2<f32> {
 fn strip_relief(look: StripLook, p: vec2<f32>, px: f32) -> vec2<f32> {
     let kind = u32(look.a.x + 0.5);
     let runs = look.b.w;
-    if ((kind != 1u && kind != 3u) || runs < 1.5) { return strip_run(look, p, px); }
+    // Use one call to strip_run for both single and multiple passes.
+    let multiple = (kind == 1u || kind == 3u) && runs >= 1.5;
     var one = look;
-    one.half_width = look.half_width / runs;
+    var local = p;
+    if (multiple) {
+        one.half_width = look.half_width / runs;
+        let width = 2.0 * one.half_width;
+        let run = clamp(floor((p.y + look.half_width) / width), 0.0, runs - 1.0);
+        // Each pass starts somewhere else along the weld so the ripples don't line up.
+        local.x += width * strip_hash(vec2<f32>(run, 3.7));
+        local.y = p.y + look.half_width - (run + 0.5) * width;
+    }
+    var made = strip_run(one, local, px);
+    if (!multiple) { return made; }
     let width = 2.0 * one.half_width;
-    let run = clamp(floor((p.y + look.half_width) / width), 0.0, runs - 1.0);
-    let y = p.y + look.half_width - (run + 0.5) * width;
-    // (each starts somewhere else along the weld, or their ripples would line up)
-    var made = strip_run(one, vec2<f32>(p.x + width * strip_hash(vec2<f32>(run, 3.7)), y), px);
-    let side = clamp(abs(y) / one.half_width, 0.0, 1.0);
+    let side = clamp(abs(local.y) / one.half_width, 0.0, 1.0);
     let shown = strip_fade(width, px);
     made.x += 0.22 * one.half_width * (1.0 - side * side) * shown;
     made.y = max(made.y, smoothstep(0.9, 0.99, side) * shown);
@@ -842,6 +849,8 @@ fn strip_run(look: StripLook, p: vec2<f32>, px: f32) -> vec2<f32> {
         if (far > 0.0) { made = mix(made, strip_pattern(look, p, 2.0 * near), fract(far)); }
         made *= strip_fade(8.0 * pitch, px);
     }
+    // Smooth beads need neither scale of noise.
+    if (look.grain == 0.0 && look.swells == 0.0) { return made; }
     let size = min(look.half_width, STRIP_PASS_HALF_WIDTH) * pow(max(look.half_width / STRIP_PASS_HALF_WIDTH, 1.0), STRIP_WIDE_GROWTH);
     let grain = 0.1 * size;
     made.x += look.grain * strip_fade(grain, px) * strip_noise(p / grain);
