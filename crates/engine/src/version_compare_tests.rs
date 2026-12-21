@@ -178,6 +178,24 @@ fn version_compare_two_saved_designs() {
     assert!(err.starts_with("version B"), "{err}");
 }
 
+/// The sample plate, with its holes and rounds, against a thicker one: the exact faces are asked
+/// only where their boxes reach, so this takes seconds, not the minutes asking every face took.
+#[test]
+fn version_compare_the_sample_plate_made_thicker() {
+    let plate = |thickness: &str| {
+        let mut s = Session::default();
+        s.run_script(&crate::sample::script()).unwrap();
+        s.execute("parameters.change", &json!({"name": "thickness", "expression": thickness})).unwrap();
+        file(&s)
+    };
+    let (thin, thick) = (plate("8 mm"), plate("10 mm"));
+    let r = compare_design_bytes(&thin, &thick, None, Duration::from_secs(120)).unwrap();
+    assert_eq!(r.bodies.len(), 1, "{:?}", r.bodies);
+    assert_eq!(r.bodies[0].change, Change::Changed);
+    assert!(r.bodies[0].volume_b.unwrap() > r.bodies[0].volume_a.unwrap(), "{:?}", r.bodies[0]);
+    assert_eq!(compare_design_bytes(&thin, &thin, None, Duration::from_secs(120)).unwrap().bodies[0].change, Change::Unchanged);
+}
+
 #[test]
 fn version_compare_a_design_with_more_than_a_hundred_bodies() {
     // 121 blocks: past what a design file keeps a preview for.

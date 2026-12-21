@@ -172,10 +172,27 @@ fn longest_edge(t: &Tri) -> f64 {
     t[0].dist(t[1]).max(t[1].dist(t[2])).max(t[2].dist(t[0]))
 }
 
+/// One B-rep's exact faces, with each face's box grown by how far a point on it may lie from the box.
+struct Faces<'a> {
+    query: solidcraft_kernel::query::Query<'a>,
+    /// `None` when the kernel gives no face boxes: every face is then asked.
+    boxes: Option<Vec<Aabb3>>,
+}
+
+impl Faces<'_> {
+    /// Whether `p` lies on one of the faces within `tol`, asking only the faces whose box reaches it.
+    fn near(&self, p: Vec3, tol: f64) -> bool {
+        match &self.boxes {
+            Some(boxes) => boxes.iter().enumerate().any(|(f, b)| b.contains(p) && self.query.face_contains(f, p, tol)),
+            None => !self.query.faces_at(p, tol).is_empty(),
+        }
+    }
+}
+
 /// The surface the other version's triangles are measured against.
 enum Surface<'a> {
-    /// A B-rep's exact faces, one query a body of the group, and their box grown by the tolerance.
-    Exact(Vec<solidcraft_kernel::query::Query<'a>>, Aabb3),
+    /// A B-rep's exact faces, one set a body of the group, and their box grown by the tolerance.
+    Exact(Vec<Faces<'a>>, Aabb3),
     /// A mesh body, whose triangles are its surface.
     Mesh(TriangleTree),
 }
@@ -185,14 +202,26 @@ impl<'a> Surface<'a> {
         if body.models.iter().any(|m| m.body.is_mesh()) {
             return Surface::Mesh(tree(&body.tris));
         }
-        let queries = body.models.iter().map(|&m| solidcraft_kernel::query::Query::of(&m.body)).collect();
-        Surface::Exact(queries, body.bbox.inflated(tol))
+        let faces = body
+            .models
+            .iter()
+            .map(|&m| {
+                let query = solidcraft_kernel::query::Query::of(&m.body);
+                // A face takes a point within its vertices' and edges' own tolerances too, which
+                // may lie that far outside its box.
+                let r = query.record();
+                let band = r.vertices.iter().map(|v| v.tolerance).chain(r.edges.iter().map(|e| e.tolerance)).fold(query.tolerance(), f64::max);
+                let boxes = m.body.face_boxes().map(|b| b.into_iter().map(|b| b.inflated(tol + band)).collect());
+                Faces { query, boxes }
+            })
+            .collect();
+        Surface::Exact(faces, body.bbox.inflated(tol))
     }
 
     /// Whether `p` lies within `tol` of the surface.
     fn near(&self, p: Vec3, tol: f64) -> bool {
         match self {
-            Surface::Exact(queries, reach) => reach.contains(p) && queries.iter().any(|q| !q.faces_at(p, tol).is_empty()),
+            Surface::Exact(faces, reach) => reach.contains(p) && faces.iter().any(|f| f.near(p, tol)),
             Surface::Mesh(tree) => matches!(tree.nearest(p), Some((d, _)) if d <= tol),
         }
     }
