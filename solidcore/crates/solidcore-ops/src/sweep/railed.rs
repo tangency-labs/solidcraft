@@ -635,8 +635,7 @@ pub fn chain_frames_outward_ordered(
             toward_point: pt(s.toward_point),
         })
         .collect();
-    crate::session::run_on("chain_frames_outward", &[("body", body)], |k| {
-        let mut b = body.lock();
+    crate::session::read_body("chain_frames_outward", body, |k, b| {
         let list = b.edge_list();
         let mut chain = Vec::new();
         for &i in edges {
@@ -650,7 +649,7 @@ pub fn chain_frames_outward_ordered(
             chain.push(e);
         }
         Ok(
-            match kernel_frames(k, &mut b, &chain, closed, &kernel_stations) {
+            match kernel_frames(k, b, &chain, closed, &kernel_stations) {
                 Ok(frames) => Ok(frames
                     .into_iter()
                     .map(|f| BlendFrame {

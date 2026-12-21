@@ -454,7 +454,7 @@ fn malformed_outward_frame_queries_are_refused() {
 fn chain_frames_outward_leaves_sheet_outward_for_normal_or_zero_chord() {
     use solidcore::sweep::section_blend::{chain_frames_outward, ChainStation};
     let mut k = Kernel::default();
-    let mut b = create_plane(&mut k, Point3::ZERO, 20.0, 20.0).unwrap();
+    let b = create_plane(&mut k, Point3::ZERO, 20.0, 20.0).unwrap();
     let right = pick(&k, &b, [20.0, 10.0, 0.0]);
     for offset in [Vec3::new(0.0, 0.0, 10.0), Vec3::ZERO] {
         let stations: Vec<ChainStation> = (0..5)
@@ -467,7 +467,7 @@ fn chain_frames_outward_leaves_sheet_outward_for_normal_or_zero_chord() {
                 }
             })
             .collect();
-        let frames = chain_frames_outward(&k, &mut b, &[right], false, &stations).unwrap();
+        let frames = chain_frames_outward(&k, &b, &[right], false, &stations).unwrap();
         assert_eq!(frames.len(), 5);
         for f in &frames {
             assert!(near(f.leave, Vec3::X, 1e-12), "{offset:?}: {:?}", f.leave);
@@ -482,7 +482,7 @@ fn chain_frames_outward_leaves_sheet_outward_for_normal_or_zero_chord() {
 fn chain_frames_outward_picks_shared_top_face_across_multi_edge_u_chain() {
     use solidcore::sweep::section_blend::{chain_frames_outward, ChainStation};
     let mut k = Kernel::default();
-    let mut b = create_box(&mut k, Point3::ZERO, 20.0, 20.0, 5.0).unwrap();
+    let b = create_box(&mut k, Point3::ZERO, 20.0, 20.0, 5.0).unwrap();
     let e_bot = pick(&k, &b, [10.0, 0.0, 5.0]);
     let e_right = pick(&k, &b, [20.0, 10.0, 5.0]);
     let e_top = pick(&k, &b, [10.0, 20.0, 5.0]);
@@ -504,7 +504,7 @@ fn chain_frames_outward_picks_shared_top_face_across_multi_edge_u_chain() {
             toward_point: Point3::new(30.0, 20.0, 5.0),
         },
     ];
-    let frames = chain_frames_outward(&k, &mut b, &chain, false, &stations).unwrap();
+    let frames = chain_frames_outward(&k, &b, &chain, false, &stations).unwrap();
     assert_eq!(frames.len(), 3);
     assert!(
         near(frames[0].leave, Vec3::new(0.0, -1.0, 0.0), 1e-12),
@@ -523,11 +523,11 @@ fn chain_frames_outward_picks_shared_top_face_across_multi_edge_u_chain() {
     );
     // Refusals: empty chain, too few stations, out-of-range edge index, non-finite point.
     assert!(matches!(
-        chain_frames_outward(&k, &mut b, &[], false, &stations),
+        chain_frames_outward(&k, &b, &[], false, &stations),
         Err(SolidError::InvalidInput { .. })
     ));
     assert!(matches!(
-        chain_frames_outward(&k, &mut b, &chain, false, &stations[..1]),
+        chain_frames_outward(&k, &b, &chain, false, &stations[..1]),
         Err(SolidError::InvalidInput { .. })
     ));
     let bad_edge = [
@@ -539,7 +539,7 @@ fn chain_frames_outward_picks_shared_top_face_across_multi_edge_u_chain() {
         stations[1],
     ];
     assert!(matches!(
-        chain_frames_outward(&k, &mut b, &chain, false, &bad_edge),
+        chain_frames_outward(&k, &b, &chain, false, &bad_edge),
         Err(SolidError::InvalidInput { .. })
     ));
     let bad_nan = [
@@ -551,7 +551,7 @@ fn chain_frames_outward_picks_shared_top_face_across_multi_edge_u_chain() {
         stations[1],
     ];
     assert!(matches!(
-        chain_frames_outward(&k, &mut b, &chain, false, &bad_nan),
+        chain_frames_outward(&k, &b, &chain, false, &bad_nan),
         Err(SolidError::InvalidInput { .. })
     ));
 }

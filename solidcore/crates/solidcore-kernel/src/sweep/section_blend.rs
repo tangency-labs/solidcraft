@@ -945,12 +945,13 @@ pub struct ChainStation {
 #[allow(clippy::too_many_lines)] // chain face selection and station evaluation in sequence
 pub fn chain_frames_outward(
     k: &crate::kernel::Kernel,
-    b: &mut crate::topology::Brep,
+    b: &crate::topology::Brep,
     chain: &[crate::topology::EdgeId],
     closed: bool,
     stations: &[ChainStation],
 ) -> Result<Vec<SectionFrame>> {
     use crate::geom::tol::{zone_tol_3d, SmallTopoType};
+    use crate::query::brep::LazyBrep;
     use crate::topology::{edge, edgeuse::p1 as eu, face};
     use std::collections::BTreeMap;
 
@@ -971,13 +972,14 @@ pub fn chain_frames_outward(
         }
     }
 
+    let mut lazy = LazyBrep::from(b);
     let mut edge_faces: Vec<Vec<crate::topology::FaceId>> = Vec::new();
     let mut face_chain_count: BTreeMap<crate::topology::FaceId, usize> = BTreeMap::new();
     for &e in chain {
         k.check_cancelled(OP_FRAMES)?;
         let mut faces: Vec<crate::topology::FaceId> = Vec::new();
-        for u in edge::edgeuses(b, e, None, None)? {
-            if let Some(f) = eu::face(b, u)? {
+        for u in edge::edgeuses(lazy.get(), e, None, None)? {
+            if let Some(f) = eu::face(lazy.get(), u)? {
                 if !faces.contains(&f) {
                     faces.push(f);
                 }
@@ -1016,10 +1018,11 @@ pub fn chain_frames_outward(
                 let Ok(dir) = (s.toward_point - s.point).unitize() else {
                     continue;
                 };
-                let Some(near) = crate::query::edge::closest_point(k, b, e, s.point)? else {
+                let Some(near) = crate::query::edge::closest_point(k, lazy.get(), e, s.point)?
+                else {
                     continue;
                 };
-                if let Ok(w) = outward(k, b, e, f, near.parameter) {
+                if let Ok(w) = outward_in(k, &mut lazy, e, f, near.parameter) {
                     sum += w.dot(dir);
                     count += 1;
                 }
@@ -1030,9 +1033,9 @@ pub fn chain_frames_outward(
                     sum / (count as f64)
                 }
             } else {
-                let ivl = edge::interval(b, e)?;
+                let ivl = edge::interval(lazy.get(), e)?;
                 let mid_t = ivl.evaluate(0.5);
-                let curve = edge::evaluation_curve(b, e)?
+                let curve = edge::evaluation_curve(lazy.get(), e)?
                     .ok_or_else(|| frames_invalid("a chain edge without a curve"))?;
                 let p_mid = curve.evaluate_point(k, mid_t)?;
                 let mut nearest: Option<(f64, Point3)> = None;
@@ -1043,7 +1046,7 @@ pub fn chain_frames_outward(
                     }
                 }
                 match nearest.and_then(|(_, tp)| (tp - p_mid).unitize().ok()) {
-                    Some(dir) => outward(k, b, e, f, mid_t)?.dot(dir),
+                    Some(dir) => outward_in(k, &mut lazy, e, f, mid_t)?.dot(dir),
                     None => 0.0,
                 }
             };
@@ -1064,7 +1067,7 @@ pub fn chain_frames_outward(
     }
 
     let zone = zone_tol_3d(k, SmallTopoType::NormalSize);
-    let eval_on = |b: &mut crate::topology::Brep,
+    let eval_on = |lazy: &mut LazyBrep<'_>,
                    e_idx: usize,
                    point: Point3,
                    require_near: bool|
@@ -1075,18 +1078,18 @@ pub fn chain_frames_outward(
         let f = *support_faces
             .get(e_idx)
             .ok_or_else(|| frames_invalid("no face bounds a chain edge"))?;
-        let near = crate::query::edge::closest_point(k, b, e, point)?
+        let near = crate::query::edge::closest_point(k, lazy.get(), e, point)?
             .ok_or_else(|| frames_invalid("a station does not project onto its chain edge"))?;
         if require_near {
-            let reach = edge::tolerance(b, e)? + zone;
+            let reach = edge::tolerance(lazy.get(), e)? + zone;
             if near.distance > reach {
                 return Err(frames_invalid(
                     "a station does not lie on the adjacent edge",
                 ));
             }
         }
-        let w = outward(k, b, e, f, near.parameter)?;
-        let surf = face::p2::surface(b, f)?
+        let w = outward_in(k, lazy, e, f, near.parameter)?;
+        let surf = face::p2::surface(lazy.get(), f)?
             .ok_or_else(|| frames_invalid("the support face has no surface"))?;
         frame_at(k, surf, point, w)
     };
@@ -1095,7 +1098,7 @@ pub fn chain_frames_outward(
     let count = chain.len();
     for s in stations {
         k.check_cancelled(OP_FRAMES)?;
-        match eval_on(b, s.chain_edge, s.point, false) {
+        match eval_on(&mut lazy, s.chain_edge, s.point, false) {
             Ok(frame) => out.push(frame),
             Err(first_err) => {
                 let before = s
@@ -1110,7 +1113,7 @@ pub fn chain_frames_outward(
                     if adj == s.chain_edge {
                         continue;
                     }
-                    if let Ok(frame) = eval_on(b, adj, s.point, true) {
+                    if let Ok(frame) = eval_on(&mut lazy, adj, s.point, true) {
                         fallback = Some(frame);
                         break;
                     }
@@ -1249,16 +1252,36 @@ fn outward(
     f: crate::topology::FaceId,
     t: f64,
 ) -> Result<Vec3> {
+    outward_in(k, &mut b.into(), e, f, t)
+}
+
+/// [`outward`] over a [`crate::query::brep::LazyBrep`], keeping shared callers read-only unless
+/// a trim or face cache lazily needs a private copy.
+fn outward_in(
+    k: &crate::kernel::Kernel,
+    brep: &mut crate::query::brep::LazyBrep<'_>,
+    e: crate::topology::EdgeId,
+    f: crate::topology::FaceId,
+    t: f64,
+) -> Result<Vec3> {
     use crate::topology::{edge, edgeuse};
     let mut found = None;
-    for u in edge::edgeuses(b, e, None, None)? {
-        if edgeuse::p1::face(b, u)? == Some(f) {
+    for u in edge::edgeuses(brep.get(), e, None, None)? {
+        if edgeuse::p1::face(brep.get(), u)? == Some(f) {
             found = Some(u);
             break;
         }
     }
     let u = found.ok_or_else(|| frames_invalid("a chain edge its support face does not use"))?;
-    let into = edgeuse::evaluate_binormal(k, b, u, t, true, &edgeuse::BinormalOptions::default())?;
+    let into = edgeuse::p3::evaluate_binormal_in(
+        k,
+        brep,
+        u,
+        t,
+        true,
+        edgeuse::BinormalOptions::default(),
+    )?
+    .eval;
     Ok(-into.binormal)
 }
 
