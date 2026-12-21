@@ -10,8 +10,28 @@
 //! Deviations: no upstream counterpart.
 
 use super::traced::{fit, nearest_on_span, parameters};
-use super::{add, cross, finite, mul, norm, sub, turn, unit, Motion, Refusal, V};
+use super::{add, cross, dot, finite, mul, norm, sub, turn, unit, Motion, Refusal, V};
 use crate::eval::geometry::Curve;
+use crate::eval::spline::EvalCurve;
+
+/// Samples of a [`Framed`] curve, for its checks and how fast its frame turns.
+const FRAME_SAMPLES: usize = 1024;
+
+/// A rigid motion over the fraction `t` from 0 to 1, as the region a polygon sweeps in its
+/// plane is built from ([`super::planar`]): [`Moves`], or a [`Framed`] curve.
+pub trait Rigid {
+    /// `p` moved by the fraction `t` of the motion.
+    fn at(&self, p: V, t: f64) -> V;
+    /// `p` carried back by the fraction `t`: the point the motion moves onto `p`.
+    fn back(&self, p: V, t: f64) -> V;
+    /// `p` moved by the fraction `t`, and its velocity there (per unit `t`).
+    fn at_with_velocity(&self, p: V, t: f64) -> (V, V);
+    /// A bound on how fast it turns, radians per unit `t`.
+    fn turn_rate(&self) -> f64;
+    /// Whether it keeps every plane square to `n` on itself: every turn about an axis along
+    /// `n`, no move along it.
+    fn keeps_plane(&self, n: V) -> bool;
+}
 
 /// Steps of a [`Moves`] path's first fit.
 const FIRST: usize = 32;
@@ -160,11 +180,207 @@ impl Moves {
     }
 }
 
+impl Rigid for Moves {
+    fn at(&self, p: V, t: f64) -> V {
+        Moves::at(self, p, t)
+    }
+    fn back(&self, p: V, t: f64) -> V {
+        Moves::back(self, p, t)
+    }
+    fn at_with_velocity(&self, p: V, t: f64) -> (V, V) {
+        Moves::at_with_velocity(self, p, t)
+    }
+    /// Each step turns at its own steady rate, so their sum bounds it.
+    fn turn_rate(&self) -> f64 {
+        self.steps
+            .iter()
+            .map(|m| match *m {
+                Motion::Turn { angle, .. } | Motion::Screw { angle, .. } => angle.abs(),
+                Motion::Slide { .. } => 0.0,
+            })
+            .sum()
+    }
+    fn keeps_plane(&self, n: V) -> bool {
+        let along = |a: V| norm(cross(a, n)) <= 1e-12 * norm(a);
+        self.steps.iter().all(|m| match *m {
+            Motion::Slide { by } => dot(by, n).abs() <= 1e-12 * norm(by),
+            Motion::Turn { axis, .. } => along(axis),
+            Motion::Screw { axis, rise, .. } => along(axis) && rise == 0.0,
+        })
+    }
+}
+
+/// A frame carried along a plane curve, the tool drawn in the frame where the curve starts: at
+/// the fraction `t` the frame's origin is the curve's point `c` at that fraction of its
+/// parameter range, its x axis the curve's unit tangent there, its z axis `up` (square to the
+/// curve's plane) and its y axis `up × x`. A point `p` goes to `c(t) + R(φ(t)) (p − c(0))`, `R`
+/// the turn about `up` by the angle `φ` the tangent has turned through since the start; its
+/// velocity is `c′ + φ′ up × (p(t) − c(t))`, `φ′ = (c′ × c″) · up / |c′|²`.
+#[derive(Clone, Debug)]
+pub struct Framed {
+    curve: EvalCurve,
+    range: [f64; 2],
+    up: V,
+    start: V,
+    tangent: V,
+    rate: f64,
+}
+
+impl Framed {
+    /// The frame along the curve of `degree` on `knots` through `points` (each `[x, y, z, w]`,
+    /// its weight `w`), with z axis `up`.
+    ///
+    /// # Errors
+    /// [`Refusal::Motion`] for a curve that is malformed, has a weight not above zero, does not
+    /// lie in a plane square to `up`, or whose tangent vanishes at one of its samples; for an
+    /// `up` of no length.
+    pub fn new(
+        degree: usize,
+        knots: &[f64],
+        points: &[[f64; 4]],
+        up: V,
+    ) -> Result<Framed, Refusal> {
+        let up = unit(up).ok_or(Refusal::Motion)?;
+        if points.len() <= degree || knots.len() != points.len() + degree + 1 {
+            return Err(Refusal::Motion);
+        }
+        if knots.iter().any(|k| !k.is_finite())
+            || points
+                .iter()
+                .any(|p| !p.iter().all(|x| x.is_finite()) || p[3] <= 0.0)
+        {
+            return Err(Refusal::Motion);
+        }
+        let (Some(&r0), Some(&r1)) = (knots.get(degree), knots.get(points.len())) else {
+            return Err(Refusal::Motion);
+        };
+        if r1 <= r0 {
+            return Err(Refusal::Motion);
+        }
+        // in one plane square to `up`: every control point at one height along it
+        let first = points.first().ok_or(Refusal::Motion)?;
+        let base = [first[0], first[1], first[2]];
+        let size = points
+            .iter()
+            .map(|p| norm(sub([p[0], p[1], p[2]], base)))
+            .fold(1.0, f64::max);
+        if points
+            .iter()
+            .any(|p| dot(sub([p[0], p[1], p[2]], base), up).abs() > 1e-9 * size)
+        {
+            return Err(Refusal::Motion);
+        }
+        let ctrl = points
+            .iter()
+            .map(|p| [p[0] * p[3], p[1] * p[3], p[2] * p[3], p[3]])
+            .collect();
+        let curve = EvalCurve::new(degree, knots.to_vec(), ctrl);
+        let mut f = Framed {
+            curve,
+            range: [r0, r1],
+            up,
+            start: [0.0; 3],
+            tangent: [0.0; 3],
+            rate: 0.0,
+        };
+        let (c, d1, _) = f.frame(0.0).ok_or(Refusal::Motion)?;
+        f.start = c;
+        f.tangent = unit(d1).ok_or(Refusal::Motion)?;
+        // the tangent never vanishes, and how fast the frame turns, from samples
+        let mut rate = 0.0f64;
+        let mut longest = 0.0f64;
+        let mut shortest = f64::INFINITY;
+        for k in 0..=FRAME_SAMPLES {
+            #[allow(clippy::cast_precision_loss)]
+            let t = k as f64 / FRAME_SAMPLES as f64;
+            let (_, d1, d2) = f.frame(t).ok_or(Refusal::Motion)?;
+            let l2 = dot(d1, d1);
+            longest = longest.max(l2);
+            shortest = shortest.min(l2);
+            if l2 > 0.0 {
+                rate = rate.max(dot(cross(d1, d2), up).abs() / l2);
+            }
+        }
+        if !shortest.is_finite() || shortest <= 1e-18 * longest || !rate.is_finite() {
+            return Err(Refusal::Motion);
+        }
+        f.rate = rate;
+        Ok(f)
+    }
+
+    /// The curve's point and its first two derivatives per unit `t` at the fraction `t`.
+    fn frame(&self, t: f64) -> Option<(V, V, V)> {
+        let [r0, r1] = self.range;
+        let span = r1 - r0;
+        let d = self.curve.derivatives(r0 + span * t.clamp(0.0, 1.0), 2)?;
+        let v = |k: usize| d.get(k).map(|p| [p.x, p.y, p.z]);
+        Some((v(0)?, mul(v(1)?, span), mul(v(2)?, span * span)))
+    }
+
+    /// The cosine and sine of the angle the tangent `d1` has turned through about `up` since
+    /// the start.
+    fn turned(&self, d1: V) -> Option<(f64, f64)> {
+        let x = unit(d1)?;
+        Some((dot(self.tangent, x), dot(cross(self.tangent, x), self.up)))
+    }
+
+    /// `v` turned about `up` by the angle of cosine `c` and sine `s`.
+    fn rotate(&self, v: V, c: f64, s: f64) -> V {
+        add(
+            add(mul(v, c), mul(cross(self.up, v), s)),
+            mul(self.up, dot(self.up, v) * (1.0 - c)),
+        )
+    }
+}
+
+impl Rigid for Framed {
+    fn at(&self, p: V, t: f64) -> V {
+        let Some((c, d1, _)) = self.frame(t) else {
+            return p;
+        };
+        let Some((cs, sn)) = self.turned(d1) else {
+            return p;
+        };
+        add(c, self.rotate(sub(p, self.start), cs, sn))
+    }
+    fn back(&self, p: V, t: f64) -> V {
+        let Some((c, d1, _)) = self.frame(t) else {
+            return p;
+        };
+        let Some((cs, sn)) = self.turned(d1) else {
+            return p;
+        };
+        add(self.start, self.rotate(sub(p, c), cs, -sn))
+    }
+    fn at_with_velocity(&self, p: V, t: f64) -> (V, V) {
+        let Some((c, d1, d2)) = self.frame(t) else {
+            return (p, [0.0; 3]);
+        };
+        let Some((cs, sn)) = self.turned(d1) else {
+            return (p, [0.0; 3]);
+        };
+        let q = add(c, self.rotate(sub(p, self.start), cs, sn));
+        let l2 = dot(d1, d1);
+        let omega = if l2 > 0.0 {
+            dot(cross(d1, d2), self.up) / l2
+        } else {
+            0.0
+        };
+        (q, add(d1, mul(cross(self.up, sub(q, c)), omega)))
+    }
+    fn turn_rate(&self) -> f64 {
+        self.rate
+    }
+    fn keeps_plane(&self, n: V) -> bool {
+        norm(cross(n, self.up)) <= 1e-12 * norm(n)
+    }
+}
+
 /// The tolerance a body's path under `moves` is fitted to: a ten-millionth of the larger of the
 /// body's size (`radius` about `p`) and how far `p` gets from where it starts (its ends and the
 /// middle of the motion), and at least a ten-millionth.
 #[must_use]
-pub fn tolerance(moves: &Moves, p: V, radius: f64) -> f64 {
+pub fn tolerance(moves: &dyn Rigid, p: V, radius: f64) -> f64 {
     let mut size = radius;
     for t in [0.25, 0.5, 0.75, 1.0] {
         size = size.max(norm(sub(moves.at(p, t), p)));

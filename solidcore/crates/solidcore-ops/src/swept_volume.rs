@@ -1149,13 +1149,68 @@ pub fn swept_volume_moved(body: &Body, moves: &Moves) -> Result<Body> {
         return swept_volume_along_curve(body, &[sweep_curve(&path)?]);
     }
     // a prism moved in the plane of its section: that section's swept region, extruded
+    swept_prism(&record, &moves, unsupported_moved)
+}
+
+/// The swept volume of `body` carried rigidly by a frame along the plane curve `path` from its
+/// start to its end: the frame's origin on the curve, its x axis the curve's tangent, its z axis
+/// `up` (square to the curve's plane), its y axis `up × x`, and `body` drawn where the frame
+/// starts. So the body turns about `up` as the curve turns, as a key or cutter is carried along
+/// a spline (brep-bench's tools carried along a spline).
+///
+/// A prism whose ends are square to `up` (two parallel flat ends, flat sides along their
+/// normal) sweeps its section's region, extruded between its ends, as under
+/// [`swept_volume_moved`]: the region's loops built from its corners' paths and its edges'
+/// envelopes, fitted to a ten-millionth of the motion's size.
+///
+/// # Errors
+/// - [`Error::Unsupported`] with the reason: a body other than such a prism, a curve that is not
+///   a line or NURBS, does not lie in a plane square to `up` or whose tangent vanishes, loops
+///   that do not close;
+/// - those of [`Body::to_record`] and [`crate::prism::extrude_planar_regions`].
+pub fn swept_volume_framed(body: &Body, path: &crate::sweep::Curve, up: [f64; 3]) -> Result<Body> {
+    let (degree, knots, points) = match path {
+        crate::sweep::Curve::Line { start, end } => (
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![
+                [start[0], start[1], start[2], 1.0],
+                [end[0], end[1], end[2], 1.0],
+            ],
+        ),
+        crate::sweep::Curve::Nurbs {
+            degree,
+            points,
+            knots,
+        } => (*degree, knots.clone(), points.clone()),
+        crate::sweep::Curve::Arc { .. } => return Err(unsupported_framed()),
+    };
+    let framed = kernel::moves::Framed::new(degree, &knots, &points, up).map_err(refused)?;
+    let (record, _) = body.to_record()?;
+    swept_prism(&record, &framed, unsupported_framed)
+}
+
+fn unsupported_framed() -> Error {
+    Error::Unsupported(
+        "swept volume carried along a curve: only a prism whose ends are square to the frame's z axis, carried along a line or NURBS in a plane square to it, is swept yet",
+    )
+}
+
+/// The swept volume of the prism `record` moved in the plane of its section by `moves`: the
+/// section's swept region, its loops the kernel's ([`kernel::planar::region_loops_of`]),
+/// extruded between the prism's ends. `unsupported` for a body that is no such prism.
+fn swept_prism(
+    record: &Record,
+    moves: &dyn kernel::moves::Rigid,
+    unsupported: fn() -> Error,
+) -> Result<Body> {
     let mut faces = Vec::with_capacity(record.faces.len());
     for face in &record.faces {
         let Some(Loop::Edges { edges }) = face.loops.first() else {
-            return Err(unsupported_moved());
+            return Err(unsupported());
         };
         if face.loops.len() != 1 {
-            return Err(unsupported_moved());
+            return Err(unsupported());
         }
         let mut corners = Vec::with_capacity(edges.len());
         for oe in edges {
@@ -1172,14 +1227,14 @@ pub fn swept_volume_moved(body: &Body, moves: &Moves) -> Result<Body> {
         }
         faces.push((surface_of(&face.surface)?, corners));
     }
-    let Some((plane, polygon, [low, high])) = kernel::planar::prism_of(&faces, &moves) else {
-        return Err(unsupported_moved());
+    let Some((plane, polygon, [low, high])) = kernel::planar::prism_of(&faces, moves) else {
+        return Err(unsupported());
     };
     let first = polygon.first().copied().ok_or(Error::Exception)?;
     let tolerance =
-        kernel::moves::tolerance(&moves, plane.origin, kernel::planar::reach(&polygon, first));
+        kernel::moves::tolerance(moves, plane.origin, kernel::planar::reach(&polygon, first));
     let (loops, _error) =
-        kernel::planar::region_loops(&moves, plane, &polygon, tolerance).map_err(refused)?;
+        kernel::planar::region_loops_of(moves, plane, &polygon, tolerance).map_err(refused)?;
     let v2 = |p: [f64; 2]| solidcore_record::Vec2 { x: p[0], y: p[1] };
     let loop2 = |lp: &[kernel::planar::Seg]| solidcore_record::Loop2 {
         segs: lp

@@ -18,8 +18,8 @@
 //!
 //! Deviations: no upstream counterpart.
 
-use super::moves::Moves;
-use super::{cross, dot, norm, sub, Motion, Refusal, V};
+use super::moves::{Moves, Rigid};
+use super::{cross, dot, norm, sub, Refusal, V};
 
 /// Below this fraction of its largest, an edge's Jacobians' difference is taken as vanishing.
 const VANISHING: f64 = 1e-9;
@@ -92,20 +92,9 @@ fn dist2(a: P2, b: P2) -> f64 {
     norm([a[0] - b[0], a[1] - b[1], 0.0])
 }
 
-/// Whether `moves` keeps the plane with normal `n` on itself: every turn about an axis along
-/// `n`, every slide square to it, and no screw rises.
-fn keeps_plane(moves: &Moves, n: V) -> bool {
-    let along = |a: V| norm(cross(a, n)) <= 1e-12 * norm(a);
-    moves.steps.iter().all(|m| match *m {
-        Motion::Slide { by } => dot(by, n).abs() <= 1e-12 * norm(by),
-        Motion::Turn { axis, .. } => along(axis),
-        Motion::Screw { axis, rise, .. } => along(axis) && rise == 0.0,
-    })
-}
-
 /// The motion as seen in the plane.
 pub(super) struct Flat<'a> {
-    moves: &'a Moves,
+    moves: &'a dyn Rigid,
     plane: Plane,
 }
 
@@ -277,26 +266,28 @@ pub fn region_loops(
     polygon: &[P2],
     tolerance: f64,
 ) -> Result<(Vec<Vec<Seg>>, f64), Refusal> {
-    let moves = moves.checked()?;
+    region_loops_of(&moves.checked()?, plane, polygon, tolerance)
+}
+
+/// [`region_loops`] under any rigid motion that keeps the plane on itself ([`Rigid`]).
+///
+/// # Errors
+/// As [`region_loops`].
+pub fn region_loops_of(
+    moves: &dyn Rigid,
+    plane: Plane,
+    polygon: &[P2],
+    tolerance: f64,
+) -> Result<(Vec<Vec<Seg>>, f64), Refusal> {
     let n = cross(plane.x, plane.y);
     if polygon.len() < 3 {
         return Err(Refusal::SurfaceKind);
     }
-    if !keeps_plane(&moves, n) {
+    if !moves.keeps_plane(n) {
         return Err(Refusal::Motion);
     }
-    let flat = Flat {
-        moves: &moves,
-        plane,
-    };
-    let turning: f64 = moves
-        .steps
-        .iter()
-        .map(|m| match *m {
-            Motion::Turn { angle, .. } | Motion::Screw { angle, .. } => angle.abs(),
-            Motion::Slide { .. } => 0.0,
-        })
-        .sum();
+    let flat = Flat { moves, plane };
+    let turning = moves.turn_rate();
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // bounded below
     let count =
         ((turning / TURN_PER_INTERVAL).ceil() as usize).clamp(LEAST_INTERVALS, MOST_INTERVALS);
@@ -555,7 +546,7 @@ pub fn reach(polygon: &[P2], from: P2) -> f64 {
 #[must_use]
 pub fn prism_of(
     faces: &[(crate::eval::geometry::Surface, Vec<V>)],
-    moves: &Moves,
+    moves: &dyn Rigid,
 ) -> Option<(Plane, Vec<P2>, [f64; 2])> {
     use crate::eval::geometry::Surface;
     let normal = |s: &Surface| -> Option<(V, V, V)> {
@@ -587,7 +578,7 @@ pub fn prism_of(
     let along = |a: V, b: V| norm(cross(a, b)) <= 1e-9;
     let square = |a: V, b: V| dot(a, b).abs() <= 1e-9;
     let (end, &(origin, x, n)) = planes.iter().enumerate().find(|&(i, &(_, _, n))| {
-        keeps_plane(moves, n)
+        moves.keeps_plane(n)
             && planes
                 .iter()
                 .enumerate()
@@ -610,6 +601,7 @@ pub fn prism_of(
 
 #[cfg(test)]
 mod tests {
+    use super::super::Motion;
     use super::*;
 
     fn loops_area(loops: &[Vec<Seg>]) -> f64 {

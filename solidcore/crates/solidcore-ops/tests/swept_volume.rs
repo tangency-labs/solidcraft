@@ -17,8 +17,8 @@ use solidcore::math::det;
 use solidcore_ops::boolean::{boolean, BooleanOp};
 use solidcore_ops::sweep::{extrude, revolve, Curve, DraftCorner};
 use solidcore_ops::swept_volume::{
-    screw_cut, swept_volume, swept_volume_along, swept_volume_along_curve, swept_volume_moved,
-    Motion, Moves, PathPiece,
+    screw_cut, swept_volume, swept_volume_along, swept_volume_along_curve, swept_volume_framed,
+    swept_volume_moved, Motion, Moves, PathPiece,
 };
 use solidcore_ops::{affine, make_box, make_cylinder, make_sphere, make_torus, Body, Error};
 
@@ -2132,6 +2132,68 @@ fn a_plus_cut_wheel_is_refused_not_built_without_its_hole() {
         matches!(r, Err(Error::Unsupported(why)) if why.contains("does not close")),
         "{:?}",
         r.map(|b| b.volume(1e-9))
+    );
+}
+
+/// A key (the box (−1.5, −0.8, −1.5) to (1.5, 0.8, 2.5)) carried by a frame along a quarter
+/// circle of radius 10 in z = 0, from the origin turning left about (0, 10): the frame turns with
+/// the curve, so the key is turned a quarter turn about the centre. Its section sweeps the region
+/// whose area, by an independent integral over the distance `r` from the centre, is
+/// `∫ r (π/2 + 2 asin(x(r)/r)) dr` from 9.2 to √(1.5² + 10.8²), `x(r) = min(1.5, √(r² − 9.2²))`
+/// (the section at distance `r` spans `2 asin(x(r)/r)` of angle, turned through π/2):
+/// 31.907423249. Its boundary is the arc of the near edge's middle (radius 9.2, a quarter turn),
+/// the far corners' arc (radius √118.89, a quarter turn and twice atan(1.5/10.8)), the trailing
+/// and leading edges (1.6 each) and the near edge's halves where it starts and ends (1.5
+/// each): 40.788313622. Height 4.
+#[test]
+fn a_key_carried_along_an_arc_is_turned_about_its_centre() {
+    let key = make_box([-1.5, -0.8, -1.5], [3.0, 1.6, 4.0]).unwrap();
+    let w = det::sqrt(0.5);
+    let arc = Curve::Nurbs {
+        degree: 2,
+        points: vec![
+            [0.0, 0.0, 0.0, 1.0],
+            [10.0, 0.0, 0.0, w],
+            [10.0, 10.0, 0.0, 1.0],
+        ],
+        knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+    };
+    let swept = swept_volume_framed(&key, &arc, [0.0, 0.0, 1.0]).unwrap();
+    let (area, perimeter) = (31.907_423_249, 40.788_313_622);
+    matches(
+        "key carried along an arc",
+        &swept,
+        4.0 * area,
+        2.0 * area + 4.0 * perimeter,
+    );
+}
+
+/// swept/key-carried-along-a-spline: a block, the box (−6, −6, −8) to (36, 26, 0), less what a
+/// key (the box (−1.5, −0.8, −1.5) to (1.5, 0.8, 2.5), drawn in the frame where the curve
+/// starts) fills as a frame carries it along the cubic Bézier (0, 0, 0), (10, 0, 0), (20, 20, 0),
+/// (30, 20, 0): its x axis the curve's tangent, its z axis up. The key turns about z as the
+/// curve turns, so it moves in the plane of its section: its section's region extruded. The
+/// bench's value is two kernels' agreement.
+#[test]
+fn a_key_carried_along_a_spline() {
+    let block = make_box([-6.0, -6.0, -8.0], [42.0, 32.0, 8.0]).unwrap();
+    let key = make_box([-1.5, -0.8, -1.5], [3.0, 1.6, 4.0]).unwrap();
+    let path = Curve::Nurbs {
+        degree: 3,
+        points: vec![
+            [0.0, 0.0, 0.0, 1.0],
+            [10.0, 0.0, 0.0, 1.0],
+            [20.0, 20.0, 0.0, 1.0],
+            [30.0, 20.0, 0.0, 1.0],
+        ],
+        knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+    };
+    let swept = swept_volume_framed(&key, &path, [0.0, 0.0, 1.0]).unwrap();
+    matches(
+        "key carried along a spline",
+        &cut(block, swept),
+        10_652.879_989_1,
+        3_996.725_031_465,
     );
 }
 
