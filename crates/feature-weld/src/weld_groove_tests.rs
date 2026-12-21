@@ -1260,25 +1260,24 @@ fn a_wall_drifting_past_the_tolerance_is_lofted_end_to_end_with_a_notice() {
     assert!((hi[0] - (top / a.det_cos() + 120.0 * a.det_tan())).abs() < 1e-6 && (hi[2] - 120.0).abs() < 1e-6, "{hi:?}");
 }
 
-/// #35749: a lofted groove is held to the AWS root-opening cap (twice the 8 mm plate, 16 mm) at
-/// both its ends, not only in the middle. The right plate stands 11.5 mm farther off and drifts
-/// 0.04 per mm along the 120: its root is 0.5 + 12 / cos a + 0.04 z from the left one's, 14.91 in
-/// the middle (under the cap) and 17.31 at the far end (past it).
+/// #35749: a lofted groove's ends are measured against the AWS root-opening cap (twice the 8 mm
+/// plate, 16 mm) as its middle is. The right plate stands 11.5 mm farther off and drifts 0.04 per
+/// mm along the 120: its root is 0.5 + 12 / cos a + 0.04 z from the left one's, 14.91 in the middle
+/// (under the cap) and 17.31 at the far end (past it). It still builds, as main built it, with a
+/// warning giving the end's opening and the cap.
 #[test]
-fn a_lofted_groove_whose_end_opens_past_the_cap_is_refused() {
+fn a_lofted_groove_whose_end_opens_past_the_cap_builds_with_a_warning() {
     let a = 0.04_f64.det_atan();
     let ([left, _], [lf, _]) = y_groove();
     let (right, rf) = drafted_right_apart(a, 11.5);
     let middle = 0.5 + 12.0 / a.det_cos() + 60.0 * 0.04;
     assert!(middle < 16.0, "{middle}");
-    match weld(&[left, right], &[lf, rf], &flat()) {
-        Err(GrooveRefusal::RootOpeningPastLimit { opening, limit }) => {
-            let end = 0.5 + 12.0 / a.det_cos() + 120.0 * 0.04;
-            assert!((limit - 16.0).abs() < 1e-9, "{limit}");
-            assert!((opening - end).abs() < 1e-4, "{opening} != {end}");
-        }
-        other => panic!("refused at the far end past the cap, got {:?}", other.map(|w| w.notes())),
-    }
+    let got = weld(&[left, right], &[lf, rf], &flat()).unwrap();
+    let end = 0.5 + 12.0 / a.det_cos() + 120.0 * 0.04;
+    let want = format!("an end section opens {end:.2} mm at the root, past the 16.00 mm");
+    let notes = got.notes();
+    assert!(notes.iter().any(|n| n.warning && n.text.starts_with(&want)), "{want}: {notes:?}");
+    assert_eq!(notes.iter().filter(|n| n.text.starts_with("an end section opens")).count(), 1, "only the far end: {notes:?}");
 }
 
 /// T216: parts turned and moved together give the weld turned and moved with them (the same body
