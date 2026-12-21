@@ -44,6 +44,8 @@ The STEP reader reads its own surfaces of linear extrusion and of revolution, an
 2. Completes faces that cover all of a closed surface:
    - A sphere face bounded only by its pole vertices gets a meridian for its seam.
    - A face bounded only by a slit gets its seams.
+   - A slit beside other bounds that runs from pole to pole along a meridian is the surface's seam, so it is the outer bound, whichever bound the file marks.
+   - Any other slit beside other bounds is left out, since it encloses nothing. On a sphere it first says which side of the other loops the face is, since the slit lies on the face.
 3. Splits edges that pass through a face's pole, and adds seam edges to faces that wind around a periodic surface without one.
 4. Turns round faces' frames so that each face's NURBS form covers it once. A face that goes once round its axis starts at its seam (or, a strip one turn long, at the first of the two rulings it goes round between), on whichever side of it the face's other edges end within the tolerance: the form's seam then lies on the seam edge (`form::extent`).
 5. Gives each edge its label and NURBS form.

@@ -1,0 +1,50 @@
+{
+  "en": {
+    "forms.prototype.result": "Result",
+    "forms.prototype.result_solid": "Solid",
+    "forms.prototype.result_surface": "Surface",
+    "forms.prototype.result_needs_closed": "A solid needs a closed Form: fill its openings, or choose Surface."
+  },
+  "ar": {
+    "forms.prototype.result": "النتيجة",
+    "forms.prototype.result_solid": "صلب",
+    "forms.prototype.result_surface": "سطح",
+    "forms.prototype.result_needs_closed": "يحتاج الجسم الصلب إلى شكل حر مغلق: املأ فتحاته، أو اختر سطح."
+  },
+  "he": {
+    "forms.prototype.result": "תוצאה",
+    "forms.prototype.result_solid": "מוצק",
+    "forms.prototype.result_surface": "משטח",
+    "forms.prototype.result_needs_closed": "מוצק דורש צורה חופשית סגורה: מלא את הפתחים שלה, או בחר משטח."
+  },
+  "ja": {
+    "forms.prototype.result": "結果",
+    "forms.prototype.result_solid": "ソリッド",
+    "forms.prototype.result_surface": "サーフェス",
+    "forms.prototype.result_needs_closed": "ソリッドには閉じたフォームが必要です。開口部を埋めるか、サーフェスを選んでください。"
+  },
+  "vi": {
+    "forms.prototype.result": "Kết quả",
+    "forms.prototype.result_solid": "Khối đặc",
+    "forms.prototype.result_surface": "Bề mặt",
+    "forms.prototype.result_needs_closed": "Khối đặc cần một hình tự do kín: hãy lấp các lỗ hở của nó, hoặc chọn Bề mặt."
+  },
+  "zh": {
+    "forms.prototype.result": "结果",
+    "forms.prototype.result_solid": "实体",
+    "forms.prototype.result_surface": "曲面",
+    "forms.prototype.result_needs_closed": "实体需要封闭的造型：请填补其开口，或选择曲面。"
+  },
+  "de": {
+    "forms.prototype.result": "Ergebnis",
+    "forms.prototype.result_solid": "Volumenkörper",
+    "forms.prototype.result_surface": "Fläche",
+    "forms.prototype.result_needs_closed": "Ein Volumenkörper braucht eine geschlossene Form: Öffnungen füllen oder Fläche wählen."
+  },
+  "es": {
+    "forms.prototype.result": "Resultado",
+    "forms.prototype.result_solid": "Sólido",
+    "forms.prototype.result_surface": "Superficie",
+    "forms.prototype.result_needs_closed": "Un sólido necesita una forma cerrada: rellena sus aberturas o elige Superficie."
+  }
+}
