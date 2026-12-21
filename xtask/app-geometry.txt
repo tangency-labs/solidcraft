@@ -2120,7 +2120,6 @@ crates/sketch/src/wire_solve.rs:lm_with_threshold solve=1
 crates/smlib/src/core/convert.rs:analytic_edge_curve cross=1
 crates/smlib/src/core/convert.rs:classify distance=2
 crates/smlib/src/core/convert.rs:conic_domain_of_nurbs cross=1,dot=4
-crates/smlib/src/core/convert.rs:flat_from_brep components=6
 crates/smlib/src/core/convert.rs:good_frame cross=1
 crates/smlib/src/core/convert.rs:make_edge_curve cross=2
 crates/smlib/src/core/convert.rs:placement cross=1

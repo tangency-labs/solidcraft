@@ -2,7 +2,7 @@
 //! Exact: a decoded body is the encoded one, number for number, for the same producer.
 use crate::{Body, KernelError, Result, guard};
 use cad_geom::det::DetMath;
-use solidcore_record::native::{self as file, Runtime, Saved};
+use solidcore_record::native::{self as file, Runtime, Saved, SavedRef};
 
 mod metadata;
 mod preview;
@@ -43,10 +43,10 @@ pub fn encode_native_body(body: &Body) -> Result<Vec<u8>> {
             return encode_held(body, &stored);
         }
         let runtime = Runtime { size: body.size, coarse_missing: None };
-        let saved = Saved { solid: body.record().clone(), metadata: metadata::encode(body)?, runtime };
+        let metadata = metadata::encode(body)?;
         // The record's own checks: no geometric reconstruction.
-        check(&saved)?;
-        file::encode(&saved).map_err(refused)
+        solidcore_ops::record_check::geometry(body.record()).map_err(invalid)?;
+        file::encode_ref(&SavedRef { solid: body.record(), metadata: &metadata, runtime: &runtime }).map_err(refused)
     })
 }
 
@@ -466,6 +466,33 @@ pub(crate) fn smlib_record_ordered_with(
     Ok((brep, order))
 }
 
+/// [`smlib_record_ordered_with`] together with [`solidcraft_smlib::Brep::to_native_prepared`] in
+/// a single native export pass (computing SMLib's numbering from that same canonical export rather
+/// than exporting twice).
+#[allow(clippy::type_complexity)]
+pub(crate) fn smlib_record_prepared_with(
+    record: &solidcore_record::brep::Brep,
+    enclosing_first: bool,
+) -> Result<(
+    solidcraft_smlib::Brep,
+    Option<solidcraft_smlib::history::Order>,
+    solidcore_record::brep::Brep,
+    solidcraft_smlib::history::Order,
+    Option<solidcraft_smlib::Brep>,
+    solidcraft_smlib::export::Report,
+)> {
+    let _span = solidcraft_profile::span("kernel", "smlib_record_prepared");
+    let brep = if enclosing_first {
+        solidcraft_smlib::Brep::from_record_enclosing_first(record, true)
+    } else {
+        solidcraft_smlib::Brep::from_record(record, true)
+    }
+    .map_err(|e| crate::smlib_error("SMLib", e))?;
+    let (canonical, body_order, prepared, exported) = brep.to_native_prepared().map_err(|e| KernelError::Failed(e.to_string()))?;
+    let smlib_order = numbering_from(record, &canonical, &body_order);
+    Ok((brep, smlib_order, canonical, body_order, prepared, exported))
+}
+
 /// Where SMLib's faces and edges of `brep` (imported from `record`) are in the record's order:
 /// `None` where SMLib's export does not number them as the record does.
 ///
@@ -477,13 +504,7 @@ pub(crate) fn smlib_record_ordered_with(
 /// `record` does, and SMLib's face and edge `i` are the record's `i`.
 fn numbering(record: &solidcore_record::brep::Brep, brep: &solidcraft_smlib::Brep) -> Option<solidcraft_smlib::history::Order> {
     match brep.to_native_ordered() {
-        Ok((back, order)) => {
-            if same_numbering(record, &back) {
-                return Some(order);
-            }
-            let in_smlib_order = in_smlib_order(&back, &order)?;
-            same_numbering(record, &in_smlib_order).then(solidcraft_smlib::history::Order::default)
-        }
+        Ok((back, order)) => numbering_from(record, &back, &order),
         Err(e) => {
             log::debug!(target: "smlib", "no order for an operand: {e}");
             None
@@ -491,15 +512,27 @@ fn numbering(record: &solidcore_record::brep::Brep, brep: &solidcraft_smlib::Bre
     }
 }
 
-/// The canonical record `back` with its faces and edges in SMLib's own order (`order`: where
-/// SMLib's face and edge `i` are in `back`), each loop naming its edges by SMLib's numbers.
-/// `None` where `order` is not a renumbering of `back`'s faces and edges (an edge split into
-/// pieces where solids touch along it is more than one record edge).
-fn in_smlib_order(back: &solidcore_record::brep::Brep, order: &solidcraft_smlib::history::Order) -> Option<solidcore_record::brep::Brep> {
+fn numbering_from(
+    record: &solidcore_record::brep::Brep,
+    back: &solidcore_record::brep::Brep,
+    order: &solidcraft_smlib::history::Order,
+) -> Option<solidcraft_smlib::history::Order> {
+    if same_numbering(record, back) {
+        return Some(order.clone());
+    }
+    same_numbering_reordered(record, back, order).then(solidcraft_smlib::history::Order::default)
+}
+
+/// Whether `back` put back into SMLib's own face and edge order (`order`: where SMLib's face and
+/// edge `i` are in `back`) numbers faces and edges as `record` does, without cloning `back`.
+fn same_numbering_reordered(a: &solidcore_record::brep::Brep, b: &solidcore_record::brep::Brep, order: &solidcraft_smlib::history::Order) -> bool {
     use solidcore_record::brep::Loop;
     let permutation = |to: &[usize], n: usize| -> Option<Vec<usize>> {
         if to.is_empty() {
             return Some((0..n).collect());
+        }
+        if to.len() != n {
+            return None;
         }
         let mut from = vec![usize::MAX; n];
         for (i, &k) in to.iter().enumerate() {
@@ -509,30 +542,80 @@ fn in_smlib_order(back: &solidcore_record::brep::Brep, order: &solidcraft_smlib:
             }
             *slot = i;
         }
-        (to.len() == n).then_some(from)
+        Some(from)
     };
-    if !order.pieces.is_empty() {
-        return None;
+    if !order.pieces.is_empty() || a.faces.len() != b.faces.len() || a.edges.len() != b.edges.len() || a.vertices.len() != b.vertices.len() {
+        return false;
     }
-    // `faces_from[k]`: SMLib's number of `back`'s face k; likewise for edges.
-    let faces_from = permutation(&order.faces, back.faces.len())?;
-    let edges_from = permutation(&order.edges, back.edges.len())?;
-    let mut out = back.clone();
-    for (k, face) in back.faces.iter().enumerate() {
-        let mut face = face.clone();
-        for l in &mut face.loops {
-            if let Loop::Edges { edges } = l {
-                for e in edges.iter_mut() {
-                    e.edge = u32::try_from(*edges_from.get(usize::try_from(e.edge).ok()?)?).ok()?;
-                }
-            }
+    // Validate both permutations; `order.faces[i]` is the canonical index of SMLib's face `i`,
+    // and `edges_from[k]` is SMLib's edge number of canonical edge `k`.
+    if permutation(&order.faces, b.faces.len()).is_none() {
+        return false;
+    }
+    let Some(edges_from) = permutation(&order.edges, b.edges.len()) else {
+        return false;
+    };
+    let mut vertices = vec![None; a.vertices.len()];
+    let mut reverse = vec![None; b.vertices.len()];
+    let mut bind = |x: u32, y: u32| {
+        let (Some(to), Some(from)) = (vertices.get_mut(x as usize), reverse.get_mut(y as usize)) else { return false };
+        if to.is_some_and(|v| v != y) || from.is_some_and(|v| v != x) {
+            return false;
         }
-        *out.faces.get_mut(*faces_from.get(k)?)? = face;
+        *to = Some(y);
+        *from = Some(x);
+        true
+    };
+    for (i, ea) in a.edges.iter().enumerate() {
+        let k = if order.edges.is_empty() { i } else { order.edges[i] };
+        let Some(eb) = b.edges.get(k) else { return false };
+        if !ea.vertices.into_iter().zip(eb.vertices).all(|(x, y)| bind(x, y)) {
+            return false;
+        }
     }
-    for (k, edge) in back.edges.iter().enumerate() {
-        *out.edges.get_mut(*edges_from.get(k)?)? = edge.clone();
+    let mut mapped_y = Vec::new();
+    let loops_alike = a.faces.iter().enumerate().all(|(i, fa)| {
+        let k = if order.faces.is_empty() { i } else { order.faces[i] };
+        let Some(fb) = b.faces.get(k) else { return false };
+        fa.loops.len() == fb.loops.len()
+            && fa.loops.iter().zip(&fb.loops).all(|pair| match pair {
+                (Loop::Edges { edges: x }, Loop::Edges { edges: y }) => {
+                    if x.len() != y.len() {
+                        return false;
+                    }
+                    mapped_y.clear();
+                    for e in y {
+                        let Ok(idx) = usize::try_from(e.edge) else { return false };
+                        let Some(&mapped) = edges_from.get(idx) else { return false };
+                        let Ok(edge) = u32::try_from(mapped) else { return false };
+                        mapped_y.push((edge, e.forward));
+                    }
+                    same_cycle_pairs(x, &mapped_y)
+                }
+                (Loop::Vertex { vertex: x }, Loop::Vertex { vertex: y }) => bind(*x, *y),
+                _ => false,
+            })
+    });
+    let at_same_place = a.vertices.iter().zip(vertices).all(|(x, y)| {
+        let Some(y) = y.and_then(|i| b.vertices.get(i as usize)) else { return false };
+        let d = (0..3).map(|k| (x.point[k] - y.point[k]).det_powi(2)).sum::<f64>().sqrt();
+        d <= x.tolerance + y.tolerance + a.tolerance + b.tolerance
+    });
+    loops_alike && at_same_place
+}
+
+fn same_cycle_pairs(x: &[solidcore_record::brep::OrientedEdge], y: &[(u32, bool)]) -> bool {
+    let n = x.len();
+    if n != y.len() {
+        return false;
     }
-    Some(out)
+    let Some(first) = x.first() else { return true };
+    let at = |k: usize| y.get(k % n);
+    (0..n).filter(|k| at(*k).is_some_and(|&(edge, _)| edge == first.edge)).any(|k| {
+        let ahead = x.iter().enumerate().all(|(i, u)| at(k + i).is_some_and(|&(edge, fwd)| edge == u.edge && fwd == u.forward));
+        let back = x.iter().enumerate().all(|(i, u)| at(k + n - i).is_some_and(|&(edge, fwd)| edge == u.edge && fwd != u.forward));
+        ahead || back
+    })
 }
 
 /// Whether two records number faces and edges alike: the same loops and a
@@ -916,5 +999,33 @@ mod tests {
         body.regularization_protected = true;
         let restored = decode_native_body(&encode_native_body(&body).unwrap()).unwrap();
         equal(&body, &restored);
+    }
+
+    #[test]
+    fn same_numbering_reordered_matches_permuted_record() {
+        let body = crate::box_solid(Vec3::ZERO, Vec3::new(10., 20., 30.)).unwrap();
+        let orig = body.record().clone();
+        let nf = orig.faces.len();
+        let ne = orig.edges.len();
+        // Reverse face and edge indices in `permuted` so `order.faces[i] = nf - 1 - i` and
+        // `order.edges[i] = ne - 1 - i` map `orig` onto `permuted`.
+        let mut permuted = orig.clone();
+        permuted.faces.reverse();
+        permuted.edges.reverse();
+        for f in &mut permuted.faces {
+            for l in &mut f.loops {
+                if let solidcore_record::brep::Loop::Edges { edges } = l {
+                    for u in edges {
+                        u.edge = (ne - 1 - u.edge as usize) as u32;
+                    }
+                }
+            }
+        }
+        let order = solidcraft_smlib::history::Order { faces: (0..nf).rev().collect(), edges: (0..ne).rev().collect(), pieces: Vec::new() };
+        assert!(!same_numbering(&orig, &permuted));
+        assert!(same_numbering_reordered(&orig, &permuted, &order));
+        let mut wrong = order.clone();
+        wrong.edges.swap(0, 1);
+        assert!(!same_numbering_reordered(&orig, &permuted, &wrong));
     }
 }

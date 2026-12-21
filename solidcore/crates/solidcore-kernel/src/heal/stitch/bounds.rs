@@ -174,6 +174,63 @@ pub(crate) fn point_at_curve_lower(p: Point3, curve: &Curve, t: f64) -> Result<f
     norm_lower(difference(point_box(p)?, curve_box(curve, Ivl::from(t))?))
 }
 
+/// Certified lower bound on the distance between `first` at `s` and `second` at `t`.
+pub(crate) fn curve_points_lower(first: &Curve, s: f64, second: &Curve, t: f64) -> Result<f64> {
+    if !(s.is_finite() && t.is_finite()) {
+        return Err(invalid("non-finite curve parameter"));
+    }
+    norm_lower(difference(
+        curve_box(first, Ivl::from(s))?,
+        curve_box(second, Ivl::from(t))?,
+    ))
+}
+
+/// Certified lower bound on the distance from `first` at `s` to every point of `second` over
+/// the parameters between the ends of `range`.
+pub(crate) fn curve_point_to_curve_lower(
+    first: &Curve,
+    s: f64,
+    second: &Curve,
+    range: [f64; 2],
+) -> Result<f64> {
+    if !s.is_finite() {
+        return Err(invalid("non-finite curve parameter"));
+    }
+    norm_lower(difference(
+        curve_box(first, Ivl::from(s))?,
+        curve_box(second, checked_range(range)?)?,
+    ))
+}
+
+/// Certified lower bound on `sup_{s in [0,1]} |first(x(s)) - second(y(s))|` obtained by
+/// enclosing both curves at five correspondence stations (`0.5, 0.25, 0.75, 0.0, 1.0`).
+/// Sound whenever it succeeds: the returned lower bound never exceeds the true supremum
+/// distance (or [`curves`]' upper bound).
+pub(crate) fn curves_lower_sample(
+    first: &Curve,
+    a: [f64; 2],
+    second: &Curve,
+    b: [f64; 2],
+) -> Result<f64> {
+    let ar = checked_range(a)?;
+    let br = checked_range(b)?;
+    let mapped = |range: [f64; 2], s: f64, clip: Ivl| {
+        let si = Ivl::from(s);
+        let x = Ivl::from(range[0]) * (Ivl::from(1.0) - si) + Ivl::from(range[1]) * si;
+        Ivl::new(x.lo.max(clip.lo), x.hi.min(clip.hi))
+    };
+    let mut lower = 0.0_f64;
+    for s in [0.5_f64, 0.25, 0.75, 0.0, 1.0] {
+        let tx = mapped(a, s, ar);
+        let ty = mapped(b, s, br);
+        let d = norm_lower(difference(curve_box(first, tx)?, curve_box(second, ty)?))?;
+        if d.is_finite() {
+            lower = lower.max(d);
+        }
+    }
+    Ok(lower)
+}
+
 /// Upper bound on the positive increase between two stored tolerances.
 pub(super) fn growth(before: f64, after: f64) -> Result<f64> {
     if ![before, after]
@@ -1671,7 +1728,8 @@ fn centred(
     second: &Curve,
     b: [f64; 2],
     br: Ivl,
-) -> Result<f64> {
+    target: Option<(f64, f64)>,
+) -> Result<Screened> {
     let mapped = |range: [f64; 2], s: Ivl, clip: Ivl| {
         let x = Ivl::from(range[0]) * (Ivl::from(1.0) - s) + Ivl::from(range[1]) * s;
         // Clip only the rounding spill of the affine parameter map.
@@ -1680,19 +1738,43 @@ fn centred(
     let da = Ivl::from(a[1]) - Ivl::from(a[0]);
     let db = Ivl::from(b[1]) - Ivl::from(b[0]);
     let (p_curve, q_curve) = (Celled::of(first), Celled::of(second));
-    let cell = |s0: f64, s1: f64| -> Result<(f64, bool)> {
+    let cell = |s0: f64, s1: f64| -> Result<(f64, bool, Option<f64>)> {
         let s = Ivl::new(s0, s1);
         let (x, y) = (mapped(a, s, ar), mapped(b, s, br));
-        let plain = norm(difference(p_curve.enclosure(x)?, q_curve.enclosure(y)?))?;
+        let diff_box = difference(p_curve.enclosure(x)?, q_curve.enclosure(y)?);
+        if let Some((_, reject)) = target {
+            if reject.is_finite() {
+                if let Ok(lb) = norm_lower(diff_box) {
+                    if lb > reject {
+                        return Ok((lb, true, Some(lb)));
+                    }
+                }
+            }
+        }
+        let plain = norm(diff_box)?;
+        if let Some((accept, _)) = target {
+            if plain <= accept {
+                return Ok((plain, true, None));
+            }
+        }
         let at_m = Ivl::from(0.5 * (s0 + s1));
         let rates = (p_curve.rate(x), q_curve.rate(y));
         let (Some((p, sp)), Some((q, sq))) = rates else {
-            return Ok((plain, false));
+            return Ok((plain, false, None));
         };
         let gm = difference(
             p_curve.enclosure(mapped(a, at_m, ar))?,
             q_curve.enclosure(mapped(b, at_m, br))?,
         );
+        if let Some((_, reject)) = target {
+            if reject.is_finite() {
+                if let Ok(lb) = norm_lower(gm) {
+                    if lb > reject {
+                        return Ok((lb, true, Some(lb)));
+                    }
+                }
+            }
+        }
         let ds = s - at_m;
         let slope: Box3 = core::array::from_fn(|i| (axis(p, i) * da - axis(q, i) * db) * ds);
         // P - Q = (E - F) + (P - E) - (Q - F) at s and at m: twice each slack.
@@ -1702,9 +1784,10 @@ fn centred(
         Ok(match (norm(slope), norm(centred)) {
             (Ok(spread), Ok(centred)) => {
                 let bound = plain.min(centred);
-                (bound, spread <= 1.0e-3 * bound)
+                let accepted = target.is_some_and(|(accept, _)| bound <= accept);
+                (bound, accepted || spread <= 1.0e-3 * bound, None)
             }
-            _ => (plain, false),
+            _ => (plain, false, None),
         })
     };
     let mut cells: Vec<(f64, f64)> = (0..CENTRED_CELLS)
@@ -1722,7 +1805,10 @@ fn centred(
         let mut split = Vec::new();
         for (s0, s1) in cells {
             used += 1;
-            let (bound, small) = cell(s0, s1)?;
+            let (bound, small, rejected) = cell(s0, s1)?;
+            if let Some(lb) = rejected {
+                return Ok(Screened::Beyond(lb));
+            }
             let m = 0.5 * (s0 + s1);
             if small || level == CENTRED_DEPTH || !(s0 < m && m < s1) {
                 upper = upper.max(bound);
@@ -1746,11 +1832,99 @@ fn centred(
             break;
         }
     }
-    Ok(upper)
+    Ok(Screened::Upper(upper))
+}
+
+/// What a pair bound with decision thresholds proved ([`curves_screened`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Screened {
+    /// An upper bound on the distance of the pair over the whole range, as [`curves`]'.
+    Upper(f64),
+    /// A certified lower bound past the rejection threshold: the pair is at least this far apart
+    /// somewhere, and may be farther elsewhere. Never a bound on the whole range.
+    Beyond(f64),
+}
+
+/// The upper bound of a pair bound that has no rejection threshold.
+fn upper_only(screened: Screened) -> Result<f64> {
+    match screened {
+        Screened::Upper(upper) => Ok(upper),
+        Screened::Beyond(_) => Err(invalid("a pair bound without a threshold rejected")),
+    }
 }
 
 /// Bounds both directed curve gaps under the stated endpoint correspondence.
 pub(crate) fn curves(first: &Curve, a: [f64; 2], second: &Curve, b: [f64; 2]) -> Result<f64> {
+    upper_only(curves_impl(first, a, second, b, None)?)
+}
+
+/// Like [`curves`], but any cell certified `<= accept_bound` stops refining immediately: still an
+/// upper bound on the whole range, `<= accept_bound` where every cell is.
+pub(crate) fn curves_accepting(
+    first: &Curve,
+    a: [f64; 2],
+    second: &Curve,
+    b: [f64; 2],
+    accept_bound: f64,
+) -> Result<f64> {
+    upper_only(curves_impl(
+        first,
+        a,
+        second,
+        b,
+        Some((accept_bound, f64::INFINITY)),
+    )?)
+}
+
+/// Like [`curves`], but with decision thresholds:
+/// - Any cell certified `<= accept_bound` stops refining immediately (sound upper bound
+///   `<= accept_bound`); set `accept_bound = 0.0` when the caller needs the full tight bound on
+///   accepted pairs.
+/// - Any station or cell whose certified lower bound strictly exceeds `reject_bound` returns
+///   that lower bound immediately as [`Screened::Beyond`] (sound proof that the true supremum
+///   exceeds `reject_bound`, and no bound on it).
+pub(crate) fn curves_screened(
+    first: &Curve,
+    a: [f64; 2],
+    second: &Curve,
+    b: [f64; 2],
+    accept_bound: f64,
+    reject_bound: f64,
+) -> Result<Screened> {
+    if reject_bound.is_finite() {
+        if let Ok(lb) = curves_lower_sample(first, a, second, b) {
+            if lb > reject_bound {
+                return Ok(Screened::Beyond(lb));
+            }
+        }
+    }
+    curves_impl(first, a, second, b, Some((accept_bound, reject_bound)))
+}
+
+/// [`curves_screened`]'s number, the upper bound or the rejection witness alike.
+#[cfg(test)]
+pub(crate) fn curves_within(
+    first: &Curve,
+    a: [f64; 2],
+    second: &Curve,
+    b: [f64; 2],
+    accept_bound: f64,
+    reject_bound: f64,
+) -> Result<f64> {
+    Ok(
+        match curves_screened(first, a, second, b, accept_bound, reject_bound)? {
+            Screened::Upper(d) | Screened::Beyond(d) => d,
+        },
+    )
+}
+
+fn curves_impl(
+    first: &Curve,
+    a: [f64; 2],
+    second: &Curve,
+    b: [f64; 2],
+    target: Option<(f64, f64)>,
+) -> Result<Screened> {
     let ar = checked_range(a)?;
     let br = checked_range(b)?;
     // With a common positive rational basis the difference is a convex combination
@@ -1759,11 +1933,11 @@ pub(crate) fn curves(first: &Curve, a: [f64; 2], second: &Curve, b: [f64; 2]) ->
     if a == b {
         if let (CurveKind::Conic(x), CurveKind::Conic(y)) = (first.kind(), second.kind()) {
             if let Some(bound) = conic_difference(x, y, ar)? {
-                return Ok(bound);
+                return Ok(Screened::Upper(bound));
             }
         }
         if let (CurveKind::Hermite(x), CurveKind::Hermite(y)) = (first.kind(), second.kind()) {
-            return hermite_difference(x, y, ar);
+            return hermite_difference(x, y, ar).map(Screened::Upper);
         }
         let x = rational_base(first)?;
         let y = if x.is_some() {
@@ -1795,7 +1969,55 @@ pub(crate) fn curves(first: &Curve, a: [f64; 2], second: &Curve, b: [f64; 2]) ->
                         }
                     }))?);
                 }
-                return Ok(upper);
+                return Ok(Screened::Upper(upper));
+            }
+            // Local single-span identity: if `[ar.lo, ar.hi]` lies inside one knot span of `x`
+            // and one knot span of `y` with identical degree, identical active `2 * p` knots, and
+            // identical active `p + 1` control points, the two curves coincide identically on `ar`
+            // as far as each takes that span's polynomial there. Inside the span it does; at an
+            // end of `ar` on a knot only where the curve's value there is the polynomial's: a
+            // knot the curve is continuous across (at most `p` copies), or a clamped end of the
+            // spline (its end control point). Past a jump the evaluation may take the next span,
+            // and at an unclamped end the end control point.
+            let p = x.degree();
+            if p == y.degree() && p > 0 {
+                let single_span = |n: &Nurbs| -> Option<usize> {
+                    let u = n.knots();
+                    let count = n.cpts().len();
+                    let k = u
+                        .get(p..count)?
+                        .partition_point(|&kv| kv <= ar.lo)
+                        .saturating_sub(1)
+                        + p;
+                    let k = k.clamp(p, count - 1);
+                    let ka = *u.get(k)?;
+                    let kb = *u.get(k + 1)?;
+                    if !(ka < kb && ka <= ar.lo && ar.hi <= kb) {
+                        return None;
+                    }
+                    let start = ar.lo > ka
+                        || if ka == *u.get(p)? {
+                            u.first() == Some(&ka)
+                        } else {
+                            multiplicity(u, ka) <= p
+                        };
+                    let end = ar.hi < kb
+                        || if kb == *u.get(count)? {
+                            u.last() == Some(&kb)
+                        } else {
+                            multiplicity(u, kb) <= p
+                        };
+                    (start && end).then_some(k)
+                };
+                if let (Some(kx), Some(ky)) = (single_span(x), single_span(y)) {
+                    let xk = x.knots().get(kx + 1 - p..=kx + p);
+                    let yk = y.knots().get(ky + 1 - p..=ky + p);
+                    let xc = x.cpts().get(kx - p..=kx);
+                    let yc = y.cpts().get(ky - p..=ky);
+                    if xk.is_some() && xk == yk && xc.is_some() && xc == yc {
+                        return Ok(Screened::Upper(0.0));
+                    }
+                }
             }
         }
     }
@@ -1808,7 +2030,7 @@ pub(crate) fn curves(first: &Curve, a: [f64; 2], second: &Curve, b: [f64; 2]) ->
         if let (Some(p), Some(q)) = (polynomial(first, a)?, polynomial(second, b)?) {
             let delta: Cubic =
                 core::array::from_fn(|k| difference(coefficient(&p, k), coefficient(&q, k)));
-            return norm(bernstein_hull(&delta)?);
+            return norm(bernstein_hull(&delta)?).map(Screened::Upper);
         }
     }
     // Curves without an affine parameter difference: the mean-value form on bisected cells
@@ -1824,7 +2046,7 @@ pub(crate) fn curves(first: &Curve, a: [f64; 2], second: &Curve, b: [f64; 2]) ->
             )
         })
     {
-        return centred(first, a, ar, second, b, br);
+        return centred(first, a, ar, second, b, br, target);
     }
     // Affine curves attain the maximum norm of their difference at an endpoint.
     // Otherwise enclose every parameter cell, never only its sample stations.
@@ -1863,7 +2085,7 @@ pub(crate) fn curves(first: &Curve, a: [f64; 2], second: &Curve, b: [f64; 2]) ->
             ))?);
         }
     }
-    Ok(upper)
+    Ok(Screened::Upper(upper))
 }
 
 #[cfg(test)]
@@ -3088,6 +3310,166 @@ mod tests {
         assert!(
             bound >= reach - 1e-12,
             "bound {bound:e} does not reach the arc's ends, {reach:e} from the chord's midpoint"
+        );
+    }
+
+    #[test]
+    fn curves_lower_sample_and_single_span_identity_are_sound() {
+        // Two degree-2 B-splines on [0, 3] that share identical active knots [0, 0, 1, 2] and
+        // active control points on [0, 1], while c2_extra has an additional knot at 2.5 (outside
+        // [0, 1]'s support) and different control points on [2, 3].
+        let c1 = spline(
+            vec![
+                CPoint::from_point(Vec3::new(0.0, 0.0, 0.0)),
+                CPoint::from_point(Vec3::new(0.5, 1.0, 0.0)),
+                CPoint::from_point(Vec3::new(1.0, 0.0, 0.0)),
+                CPoint::from_point(Vec3::new(2.0, 0.0, 0.0)),
+                CPoint::from_point(Vec3::new(3.0, 0.0, 0.0)),
+            ],
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 3.0, 3.0],
+        );
+        let c2 = spline(
+            vec![
+                CPoint::from_point(Vec3::new(0.0, 0.0, 0.0)),
+                CPoint::from_point(Vec3::new(0.5, 1.0, 0.0)),
+                CPoint::from_point(Vec3::new(1.0, 0.0, 0.0)),
+                CPoint::from_point(Vec3::new(2.0, 0.0, 0.0)),
+                CPoint::from_point(Vec3::new(3.0, 3.0, 0.0)),
+            ],
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 3.0, 3.0],
+        );
+        let c2_extra = spline(
+            vec![
+                CPoint::from_point(Vec3::new(0.0, 0.0, 0.0)),
+                CPoint::from_point(Vec3::new(0.5, 1.0, 0.0)),
+                CPoint::from_point(Vec3::new(1.0, 0.0, 0.0)),
+                CPoint::from_point(Vec3::new(2.0, 0.0, 0.0)),
+                CPoint::from_point(Vec3::new(2.5, 1.0, 0.0)),
+                CPoint::from_point(Vec3::new(3.0, 3.0, 0.0)),
+            ],
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 2.0, 2.5, 3.0, 3.0, 3.0],
+        );
+        assert_eq!(curves(&c1, [0.0, 1.0], &c2_extra, [0.0, 1.0]).unwrap(), 0.0);
+        // On [2.0, 3.0] the curves diverge: certified lower bound must never exceed upper bound.
+        let lb = curves_lower_sample(&c1, [2.0, 3.0], &c2, [2.0, 3.0]).unwrap();
+        let ub = curves(&c1, [2.0, 3.0], &c2, [2.0, 3.0]).unwrap();
+        assert!(lb > 2.5 && lb <= ub, "lb={lb} ub={ub}");
+        // `curves_within` early-rejects above `reject_bound` and early-accepts below `accept_bound`.
+        let rej = curves_within(&c1, [2.0, 3.0], &c2, [2.0, 3.0], 0.0, 1.0).unwrap();
+        assert!(rej > 1.0 && rej <= ub, "rej={rej} ub={ub}");
+        // Slightly perturbed copy within 1e-6: early accept with budget 1e-3 agrees with exact.
+        let c1_near = spline(
+            vec![
+                CPoint::from_point(Vec3::new(0.0, 1e-6, 0.0)),
+                CPoint::from_point(Vec3::new(0.5, 1.0 + 1e-6, 0.0)),
+                CPoint::from_point(Vec3::new(1.0, 1e-6, 0.0)),
+                CPoint::from_point(Vec3::new(2.0, 1e-6, 0.0)),
+                CPoint::from_point(Vec3::new(3.0, 1e-6, 0.0)),
+            ],
+            2,
+            vec![0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 3.0, 3.0],
+        );
+        let acc = curves_within(&c1, [0.0, 1.0], &c1_near, [0.0, 1.0], 1e-3, 1e-2).unwrap();
+        assert!(acc <= 1e-3, "acc={acc}");
+    }
+
+    /// Two splines sharing one span's knots and control points coincide on a range inside that
+    /// span only where the evaluation takes that span at both ends: at an end on a knot it may
+    /// take the next span (past a jump), or the end control point of a spline that ends there.
+    /// The bound there is at least the gap the evaluation shows; a range ending on a knot the
+    /// splines are continuous across keeps the exact zero.
+    #[test]
+    fn a_shared_span_proves_identity_only_where_it_gives_the_value_at_both_ends() {
+        let k = Kernel::default();
+        let pt = |x: f64| CPoint::from_point(Vec3::new(x, 0.0, 0.0));
+        let gap_at = |x: &Curve, y: &Curve, t: f64| {
+            x.evaluate_point(&k, t)
+                .unwrap()
+                .distance(y.evaluate_point(&k, t).unwrap())
+        };
+        // the second jumps from 0.5 to 2 at a double knot at 0.5, the end of the range
+        let x = spline(
+            vec![pt(0.0), pt(0.5), pt(1.0)],
+            1,
+            vec![0.0, 0.0, 0.5, 1.0, 1.0],
+        );
+        let y = spline(
+            vec![pt(0.0), pt(0.5), pt(2.0), pt(2.5)],
+            1,
+            vec![0.0, 0.0, 0.5, 0.5, 1.0, 1.0],
+        );
+        let gap = gap_at(&x, &y, 0.5);
+        assert!(gap >= 1.5 - 1e-12, "{gap}");
+        let bound = curves(&x, [0.0, 0.5], &y, [0.0, 0.5]).unwrap();
+        assert!(bound >= gap, "{bound} {gap}");
+        // the first ends at 1 (its last control point), the second takes the span past a jump
+        let x = spline(vec![pt(0.0), pt(1.0)], 1, vec![0.0, 0.0, 1.0, 1.0]);
+        let y = spline(
+            vec![pt(0.0), pt(1.0), pt(2.0), pt(3.0)],
+            1,
+            vec![0.0, 0.0, 1.0, 1.0, 2.0, 2.0],
+        );
+        let gap = gap_at(&x, &y, 1.0);
+        assert!(gap >= 1.0 - 1e-12, "{gap}");
+        let bound = curves(&x, [0.0, 1.0], &y, [0.0, 1.0]).unwrap();
+        assert!(bound >= gap, "{bound} {gap}");
+        // continuous across the knot at the end of the range: still exactly zero
+        let y = spline(
+            vec![pt(0.0), pt(1.0), pt(3.0)],
+            1,
+            vec![0.0, 0.0, 1.0, 2.0, 2.0],
+        );
+        assert_eq!(curves(&x, [0.0, 1.0], &y, [0.0, 1.0]).unwrap(), 0.0);
+    }
+
+    /// The direct trim cleanup bounds how far it moves a trim knot window by window: each window
+    /// reads the two splines whole a few times (their checks and their data), as the bound of
+    /// one pair does, and no enclosure at sample stations adds whole reads of both splines to
+    /// every window of a long trim whose cut is local.
+    #[test]
+    fn a_trim_cleanup_reads_each_spline_a_few_times_per_knot_window() {
+        use crate::geom::extent2d::Extent2d;
+        use crate::surface::plane::Plane;
+        use crate::surface::surface::Surface;
+        let k = Kernel::default();
+        let plane = Surface::from(Plane::from_normal(Point3::ZERO, Vec3::new(0.0, 0.0, 1.0)));
+        // A UV polyline on a gentle zigzag whose 100th point is doubled: one piece of no length.
+        let mut points: Vec<CPoint> = (0..200_u32)
+            .map(|i| CPoint {
+                x: 0.001 * f64::from(i),
+                y: 0.0001 * f64::from((i % 20).abs_diff(10)),
+                z: NOZ,
+                w: NOW,
+            })
+            .collect();
+        points.insert(100, points[100]);
+        let m = points.len();
+        let mut knots = vec![0.0, 0.0];
+        knots.extend((1..m - 1).map(|i| i as f64));
+        knots.extend([(m - 1) as f64; 2]);
+        let trim = BSplineCurve::from_nurb(Nurbs::new(points, 1, knots).unwrap(), 2, true);
+        let domain = Extent2d::from_bounds(-1.0, -1.0, 3.0, 1.0);
+        let before = whole_spline_reads();
+        let (cleaned, refused) = crate::heal::tolerance_defects::prepare_direct_trim_cleanup(
+            &k,
+            &trim,
+            &plane,
+            &domain,
+            1.0e-2,
+            [false, false],
+            [false, false],
+        )
+        .unwrap();
+        let reads = whole_spline_reads() - before;
+        assert!(cleaned.is_some(), "the doubled point is cut: {refused:?}");
+        // the knots of the trim and of the cut trim reparameterized onto its interval
+        let windows = 2 * m;
+        assert!(
+            reads <= 8 * windows,
+            "{reads} whole-spline reads over about {windows} windows"
         );
     }
 }

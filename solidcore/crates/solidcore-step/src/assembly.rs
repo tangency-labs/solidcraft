@@ -109,10 +109,32 @@ pub(crate) const VERTEX_GROWTH_RATIO: f64 = 2.0 * solidcore::geom::tol::LARGE_SM
 /// made with; a curve, pcurve or surface that does not evaluate is the record check's to name.
 /// The edges whose gaps these are are named in the body's note already (`raised_edges`).
 fn cover_use_ends(brep: &mut Brep, stated: f64) {
-    let curves: Vec<Option<CurveEval>> = brep.edges.iter().map(|e| CurveEval::new(e.parameters()).ok()).collect();
-    let mut need = vec![0.0f64; brep.vertices.len()];
+    #[cfg(not(target_arch = "wasm32"))]
+    let workers = {
+        let avail = std::thread::available_parallelism().map_or(1, usize::from);
+        let env_cap = std::env::var("RAYON_NUM_THREADS").ok().and_then(|s| s.parse::<usize>().ok()).filter(|&k| k > 0).unwrap_or(4);
+        avail.min(env_cap).min(4)
+    };
+    #[cfg(target_arch = "wasm32")]
+    let workers = 1usize;
+    cover_use_ends_with_workers(brep, stated, workers);
+}
+
+fn cover_use_ends_with_workers(brep: &mut Brep, stated: f64, #[cfg_attr(target_arch = "wasm32", allow(unused_variables))] workers: usize) {
+    let edge_ends: Vec<[Option<Vec3>; 2]> = brep
+        .edges
+        .iter()
+        .map(|e| {
+            let Ok(curve) = CurveEval::new(e.parameters()) else {
+                return [None, None];
+            };
+            [curve.point(e.interval[0]), curve.point(e.interval[1])]
+        })
+        .collect();
+    let n_verts = brep.vertices.len();
+    let mut need = vec![0.0f64; n_verts];
     // Each vertex's distance to the nearest vertex it shares an edge with.
-    let mut apart = vec![f64::INFINITY; brep.vertices.len()];
+    let mut apart = vec![f64::INFINITY; n_verts];
     for e in &brep.edges {
         let [a, b] = e.vertices;
         if a == b {
@@ -126,34 +148,84 @@ fn cover_use_ends(brep: &mut Brep, stated: f64) {
             }
         }
     }
-    for face in &brep.faces {
-        let Ok(surface) = SurfaceEval::new(face.parameters()) else { continue };
-        for l in &face.loops {
-            let Loop::Edges { edges } = l else { continue };
-            for u in edges {
-                let (Some(edge), Some(Some(curve))) = (brep.edges.get(u.edge as usize), curves.get(u.edge as usize)) else { continue };
-                for (t, v) in edge.interval.into_iter().zip(edge.vertices) {
-                    let (Some(x), Some(end)) = (brep.vertices.get(v as usize), curve.point(t)) else { continue };
-                    let p = v3(x.point);
-                    let gap = end.dist(p);
-                    let mut cover = vertex_cover(gap, stated);
-                    if let Some(s) = solidcore_ops::pcurve::eval(&u.pcurve, t).and_then(|q| surface.point(q)) {
-                        let edge_gap = CHECKED_GAP_FACTOR * VERTEX_GAP_MARGIN * s.dist(end);
-                        cover = cover.max(vertex_cover(s.dist(p), stated.max(edge_gap)));
-                        // The least record tolerance the check takes for the gap from the curve's
-                        // end: the kernel's zone is half of it.
-                        let at = solidcore::geom::vector3d::Vec3::new(x.point[0], x.point[1], x.point[2]);
-                        let least = 2.0 * solidcore::geom::tol::vertex_tol_covering_gap(gap, at);
-                        if least <= edge_gap {
-                            cover = cover.max(least);
+    let scan_faces = |faces: &[Face], local_need: &mut [f64]| {
+        for face in faces {
+            let Ok(surface) = SurfaceEval::new(face.parameters()) else { continue };
+            for l in &face.loops {
+                let Loop::Edges { edges } = l else { continue };
+                for u in edges {
+                    let (Some(edge), Some(ends)) = (brep.edges.get(u.edge as usize), edge_ends.get(u.edge as usize)) else { continue };
+                    let kc = solidcore_convert::curve2(&u.pcurve);
+                    for ((t, v), end) in edge.interval.into_iter().zip(edge.vertices).zip(*ends) {
+                        let (Some(x), Some(end)) = (brep.vertices.get(v as usize), end) else { continue };
+                        let p = v3(x.point);
+                        let gap = end.dist(p);
+                        let mut cover = vertex_cover(gap, stated);
+                        if let Some(s) = solidcore::eval::pcurve::eval(&kc, t).and_then(|q| surface.point(q)) {
+                            let edge_gap = CHECKED_GAP_FACTOR * VERTEX_GAP_MARGIN * s.dist(end);
+                            cover = cover.max(vertex_cover(s.dist(p), stated.max(edge_gap)));
+                            // The least record tolerance the check takes for the gap from the curve's
+                            // end: the kernel's zone is half of it.
+                            let at = solidcore::geom::vector3d::Vec3::new(x.point[0], x.point[1], x.point[2]);
+                            let least = 2.0 * solidcore::geom::tol::vertex_tol_covering_gap(gap, at);
+                            if least <= edge_gap {
+                                cover = cover.max(least);
+                            }
                         }
-                    }
-                    if let Some(n) = need.get_mut(v as usize) {
-                        *n = n.max(cover);
+                        if let Some(n) = local_need.get_mut(v as usize) {
+                            *n = n.max(cover);
+                        }
                     }
                 }
             }
         }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if brep.faces.len() >= 16 && workers > 1 {
+            let chunk = brep.faces.len().div_ceil(workers);
+            let mut partials: Vec<Vec<f64>> = Vec::with_capacity(workers);
+            std::thread::scope(|scope| {
+                let mut chunks = brep.faces.chunks(chunk);
+                let first = chunks.next().unwrap_or(&[]);
+                let mut handles = Vec::new();
+                for slice in chunks {
+                    let h = std::thread::Builder::new()
+                        .name("step-cover-ends".to_owned())
+                        .stack_size(8 << 20)
+                        .spawn_scoped(scope, move || {
+                            solidcore::among_workers(|| {
+                                let mut local = vec![0.0f64; n_verts];
+                                scan_faces(slice, &mut local);
+                                local
+                            })
+                        })
+                        .ok();
+                    if let Some(h) = h {
+                        handles.push(h);
+                    } else {
+                        solidcore::among_workers(|| scan_faces(slice, &mut need));
+                    }
+                }
+                solidcore::among_workers(|| scan_faces(first, &mut need));
+                for h in handles {
+                    if let Ok(local) = h.join() {
+                        partials.push(local);
+                    }
+                }
+            });
+            for local in partials {
+                for (dst, src) in need.iter_mut().zip(local) {
+                    *dst = dst.max(src);
+                }
+            }
+        } else {
+            scan_faces(&brep.faces, &mut need);
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        scan_faces(&brep.faces, &mut need);
     }
     let limit = MAX_TOLERANCE.min(VERTEX_GROWTH_RATIO * brep.tolerance);
     for ((x, cover), apart) in brep.vertices.iter_mut().zip(need).zip(apart) {
@@ -473,6 +545,9 @@ pub struct Assembly<'t> {
     /// cylinder (#33823): a file read from STEP is, a record read back keeps its stored surface
     /// ([`Assembly::cones_as_stored`]).
     pub(crate) cone_simplification: bool,
+    /// Set by `face_pcurves` when the face took the trim-builder or wound fallback path
+    /// (used only during speculative parallel `face_pcurves` to track `pcurve_tolerance` sensitivity).
+    used_trim_fallback: bool,
 }
 
 impl<'t> Assembly<'t> {
@@ -506,6 +581,7 @@ impl<'t> Assembly<'t> {
             anchored_edges: HashSet::new(),
             anchor_lines: false,
             cone_simplification: true,
+            used_trim_fallback: false,
         }
     }
 
@@ -923,7 +999,14 @@ impl<'t> Assembly<'t> {
     /// states. Its closed-form pcurve then has its ends put in the box, which the pcurves'
     /// construction asks for; the record's tolerances cover the move as before (`onto_form`,
     /// `raise_edges`).
-    fn measure_edges(&mut self, surface: &BSurface, edge_loops: &[Vec<(u32, bool)>], form_box: Option<[[f64; 2]; 2]>, loop_count: usize) -> R<()> {
+    #[allow(clippy::type_complexity)]
+    fn measure_edges(
+        &mut self,
+        surface: &BSurface,
+        edge_loops: &[Vec<(u32, bool)>],
+        form_box: Option<[[f64; 2]; 2]>,
+        loop_count: usize,
+    ) -> R<Option<Vec<Vec<Option<Curve2>>>>> {
         // Only where the nearest point is in closed form: on a spline the search may settle on
         // another part of the surface, or on its boundary for a point a hair past it, and report a
         // gap the edge does not have (2.9 mm on Poppy Humanoid's leg shells, whose edges lie within
@@ -941,7 +1024,7 @@ impl<'t> Assembly<'t> {
                 | BSurface::Sphere { .. }
                 | BSurface::Torus { .. }
         ) {
-            return Ok(());
+            return Ok(None);
         }
         let on = SurfaceEval::new(surface).map_err(|m| m.to_string())?;
         let starts = crate::kernel::Starts::default();
@@ -1007,7 +1090,7 @@ impl<'t> Assembly<'t> {
                 }
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     /// A face that is a whole polynomial spline patch holds, on each of its four edges, the bound a
@@ -1025,38 +1108,39 @@ impl<'t> Assembly<'t> {
     /// The honest limit: with no `domain` supplied, a face of four uses on the four natural sides
     /// is read as the whole patch, and a sliver face whose trim lies within the proof's cap of a
     /// natural side cannot be told apart from an exporter's rounding.
+    #[allow(clippy::type_complexity)]
     fn measure_boundary_edges(
         &mut self,
         surface: &BSurface,
         edge_loops: &[Vec<(u32, bool)>],
         domain: Option<[[f64; 2]; 2]>,
         loop_count: usize,
-    ) -> R<()> {
+    ) -> R<Option<Vec<Vec<Option<Curve2>>>>> {
         if loop_count != 1 || edge_loops.len() != 1 || !matches!(edge_loops.first().map(Vec::len), Some(3 | 4)) {
-            return Ok(());
+            return Ok(None);
         }
         // A face whose edges the closed forms already take at the tolerance in force is read as it
         // always was, nothing raised: the proof is for the faces they decline.
         let fit = self.pcurve_tolerance();
         let already = pcurve::exact_pcurves(surface, &uses_of(&self.edges, edge_loops, None)?, fit, domain);
         if matches!(&already, Ok(l) if l.iter().flatten().all(Option::is_some)) {
-            return Ok(());
+            return Ok(already.ok());
         }
         // As `exact_pcurves` takes it: within the larger of the face's and the edge's.
         let mut uses = uses_of(&self.edges, edge_loops, None)?;
         for u in uses.iter_mut().flatten() {
             u.tolerance = self.tol.max(u.tolerance);
         }
-        let Some(uses) = uses.first() else { return Ok(()) };
+        let Some(uses) = uses.first() else { return Ok(already.ok()) };
         let gaps = match pcurve::boundary_covers(surface, uses, domain, pcurve::SURFACE_GAP_MARGIN, MAX_TOLERANCE) {
             Ok(Some(gaps)) => gaps,
-            _ => return Ok(()),
+            _ => return Ok(already.ok()),
         };
         let edges: Vec<u32> = uses.iter().map(|u| u.edge).collect();
         for (e, gap) in edges.into_iter().zip(gaps) {
             self.cover_edge(e, gap, pcurve::SURFACE_GAP_MARGIN)?;
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Edge `e`'s tolerance covers `gap` with `margin`: refused if far off.
@@ -1173,11 +1257,12 @@ impl<'t> Assembly<'t> {
                     Some(bound) => (bound, PROVED_GAP_FACTOR),
                     None => {
                         let eval = CurveEval::new(curve).map_err(|m| m.to_string())?;
+                        let kc = solidcore_convert::curve2(c);
                         let mut gap = 0.0f64;
                         for k in 0..=EDGE_GAP_SAMPLES {
                             let t = if k == EDGE_GAP_SAMPLES { t1 } else { t0 + (t1 - t0) * (k as f64 / EDGE_GAP_SAMPLES as f64) };
                             // A point a pcurve or surface lacks is the record check's to name.
-                            let (Some(q), Some(p)) = (solidcore_ops::pcurve::eval(c, t), eval.point(t)) else { continue };
+                            let (Some(q), Some(p)) = (solidcore::eval::pcurve::eval(&kc, t), eval.point(t)) else { continue };
                             if let Some(s) = on.point(q) {
                                 gap = gap.max(s.dist(p));
                             }
@@ -1421,28 +1506,9 @@ impl<'t> Assembly<'t> {
         let mut domains = Vec::with_capacity(self.faces.len());
         let mut turned = vec![false; self.faces.len()];
         let (mut failed, mut first_failure, mut failed_faces) = (0usize, None, Vec::new());
-        for fi in 0..self.faces.len() {
-            let mut read = self.face_pcurves(fi);
-            // A spline face refused while its edges run past its patch is read on the patch
-            // continued to them; where that is refused too, it stays as it was.
-            if read.is_err()
-                && let Some(longer) = self.patch_to_edges(fi)
-                && let Some(face) = self.faces.get_mut(fi)
-            {
-                let given = std::mem::replace(&mut face.surface, longer);
-                match self.face_pcurves(fi) {
-                    Ok(made) => {
-                        self.patches_extended += 1;
-                        read = Ok(made);
-                    }
-                    Err(_) => {
-                        if let Some(face) = self.faces.get_mut(fi) {
-                            face.surface = given;
-                        }
-                    }
-                }
-            }
-            match read {
+        let outcomes = self.run_face_pcurves_parallel();
+        for (fi, outcome) in outcomes.into_iter().enumerate() {
+            match outcome {
                 Ok((pc, domain, flipped, form)) => {
                     face_forms.push(form);
                     if flipped && let Some(t) = turned.get_mut(fi) {
@@ -1660,6 +1726,9 @@ impl<'t> Assembly<'t> {
         // Vertex loops: their vertex's distance from the surface is its tolerance.
         for &f in &face_order {
             let Some(face) = self.faces.get(f as usize) else { continue };
+            if !face.loops.iter().any(|l| matches!(l, Bound::Vertex(_))) {
+                continue;
+            }
             let surface = SurfaceEval::new(&face.surface).map_err(|m| m.to_string())?;
             for l in &face.loops {
                 if let Bound::Vertex(v) = l
@@ -2421,7 +2490,7 @@ impl<'t> Assembly<'t> {
         let wound = extent.is_some_and(crate::kernel::form::winds);
         let mut extended = false;
         // How far each edge lies off this surface, so its closed form is checked at that.
-        self.measure_edges(&label, &edge_loops, box_on_form.filter(|_| !wound), face.loops.len())?;
+        let precomputed_exact = self.measure_edges(&label, &edge_loops, box_on_form.filter(|_| !wound), face.loops.len())?;
         // The producer's own pcurves, on a face with no form of its own, where its bounds are
         // still those they were given on ([`Assembly::add_face_with_pcurves`]).
         let given = match (&form, face_given) {
@@ -2430,7 +2499,10 @@ impl<'t> Assembly<'t> {
         };
         // Closed forms where the geometry has them; the kernel makes the rest (`trims`).
         let fit = self.pcurve_tolerance();
-        let mut exact = pcurve::exact_pcurves(&surface, &uses_of(&self.edges, &edge_loops, None)?, fit, box_on_form).map_err(|e| e.to_string())?;
+        let mut exact = match precomputed_exact {
+            Some(exact) if form.is_none() => exact,
+            _ => pcurve::exact_pcurves(&surface, &uses_of(&self.edges, &edge_loops, None)?, fit, box_on_form).map_err(|e| e.to_string())?,
+        };
         // The producer's pcurve of each use with no closed form, where it gives one.
         let mut took_given = false;
         for ((l, g), es) in exact.iter_mut().zip(given.iter().flatten()).zip(&edge_loops) {
@@ -2451,7 +2523,6 @@ impl<'t> Assembly<'t> {
         // closed form on it, and the kernel's trims are made for an edge off their surface. Its
         // closed form is taken on the face's form not cut short (the same quarter grid, so the
         // same parameters), and put on the range below as the others are ([`onto_form`]).
-        let mut uncut_forms = false;
         if !wound
             && exact.iter().flatten().any(Option::is_none)
             && let (Some(e), Some(_)) = (extent, &form)
@@ -2462,7 +2533,6 @@ impl<'t> Assembly<'t> {
                 for (pc, w) in l.iter_mut().zip(w) {
                     if pc.is_none() && w.is_some() {
                         *pc = w;
-                        uncut_forms = true;
                     }
                 }
             }
@@ -2483,15 +2553,20 @@ impl<'t> Assembly<'t> {
 
         // Without a kernel, a use with neither is refused below with why.
         let missing = exact.iter().flatten().any(Option::is_none);
-        // Closed forms taken on the uncut form, and the producer's pcurves, are given as they
-        // are: made again on the form, they would have none.
+        // Reuse exact pcurves already computed above (including those taken on the uncut form and
+        // producer-supplied pcurves) so `pcurves_within` only closes periodic loops instead of
+        // re-evaluating every closed form.
         let made = match self.trims {
-            _ if (uncut_forms || took_given) && !missing => {
-                Some(exact.iter().map(|l| l.iter().cloned().collect::<Option<Vec<_>>>()).collect::<Option<Vec<_>>>().ok_or("a closed form")?)
+            _ if !missing => {
+                Some(exact.into_iter().map(|l| l.into_iter().collect::<Option<Vec<_>>>()).collect::<Option<Vec<_>>>().ok_or("a closed form")?)
             }
             // A face that winds round its axis is on a form SMLib's trims hop sheets on.
-            _ if wound && missing => Some(self.wound_pcurves(&label, &edge_loops, &exact)?),
+            _ if wound && missing => {
+                self.used_trim_fallback = true;
+                Some(self.wound_pcurves(&label, &edge_loops, &exact)?)
+            }
             Some(trims) if missing => {
+                self.used_trim_fallback = true;
                 let domain = match box_on_form {
                     Some(d) => d,
                     None => match natural_box(&surface) {
@@ -2589,7 +2664,9 @@ impl<'t> Assembly<'t> {
             let mut ends = Vec::with_capacity(l.len());
             for (&(_, forward), c) in l.iter().zip(pc) {
                 let [a, b] = c.interval().ok_or("pcurve interval")?;
-                let (s, e) = (solidcore_ops::pcurve::eval(c, a).ok_or("pcurve start")?, solidcore_ops::pcurve::eval(c, b).ok_or("pcurve end")?);
+                let kc = solidcore_convert::curve2(c);
+                let (s, e) =
+                    (solidcore::eval::pcurve::eval(&kc, a).ok_or("pcurve start")?, solidcore::eval::pcurve::eval(&kc, b).ok_or("pcurve end")?);
                 ends.push(if forward { (s, e) } else { (e, s) });
             }
             for k in 0..ends.len() {
@@ -2880,6 +2957,662 @@ impl<'t> Assembly<'t> {
         extend::extended(&face.surface, need, self.tol)
     }
 
+    /// Runs [`Self::face_pcurves`] for face `fi`, retrying on its polynomial continuation
+    /// ([`Self::patch_to_edges`]) when refused while its edges run past its patch.
+    #[allow(clippy::type_complexity)]
+    fn face_pcurves_with_patch_retry(&mut self, fi: usize) -> R<(Vec<Vec<Curve2>>, [[f64; 2]; 2], bool, Option<BSurface>)> {
+        let mut read = self.face_pcurves(fi);
+        // A spline face refused while its edges run past its patch is read on the patch
+        // continued to them; where that is refused too, it stays as it was.
+        if read.is_err()
+            && let Some(longer) = self.patch_to_edges(fi)
+            && let Some(face) = self.faces.get_mut(fi)
+        {
+            let given = std::mem::replace(&mut face.surface, longer);
+            match self.face_pcurves(fi) {
+                Ok(made) => {
+                    self.patches_extended += 1;
+                    read = Ok(made);
+                }
+                Err(_) => {
+                    if let Some(face) = self.faces.get_mut(fi) {
+                        face.surface = given;
+                    }
+                }
+            }
+        }
+        read
+    }
+
+    /// Collects the global edge and vertex ids referenced by face `fi` (for conflict tracking
+    /// during optimistic parallel `face_pcurves`).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn face_edge_vertex_ids(&self, fi: usize) -> (Vec<u32>, Vec<u32>) {
+        let mut edges = Vec::new();
+        let mut verts = Vec::new();
+        let Some(face) = self.faces.get(fi) else {
+            return (edges, verts);
+        };
+        for l in &face.loops {
+            match l {
+                Bound::Edges(es) => {
+                    for &(e, _) in es {
+                        if !edges.contains(&e) {
+                            edges.push(e);
+                            if let Some(ed) = self.edges.get(e as usize) {
+                                for v in ed.vertices {
+                                    if !verts.contains(&v) {
+                                        verts.push(v);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Bound::Vertex(v) => {
+                    if !verts.contains(v) {
+                        verts.push(*v);
+                    }
+                }
+            }
+        }
+        (edges, verts)
+    }
+
+    /// Runs [`Self::face_pcurves_with_patch_retry`] for a single face `fi` on an isolated
+    /// one-face mini-assembly, returning its full result and state deltas without mutating `self`.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    fn speculate_one_face_pcurves(&self, fi: usize) -> Option<SpeculativeFacePcurves> {
+        self.one_face(fi)?.work_out()
+    }
+
+    /// Face `fi` on its own, with the edges and vertices it uses as they are now.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn one_face(&self, fi: usize) -> Option<OneFace<'t>> {
+        let face = self.faces.get(fi)?;
+        if face.given.is_some() {
+            return None;
+        }
+        let mut edge_to_local: HashMap<u32, u32> = HashMap::new();
+        let mut local_to_edge: Vec<u32> = Vec::new();
+        let mut vert_to_local: HashMap<u32, u32> = HashMap::new();
+        let mut local_to_vert: Vec<u32> = Vec::new();
+
+        let mut mini = Assembly::new(self.tol, self.trims);
+        mini.stated = self.stated;
+        mini.source_bytes = self.source_bytes;
+        mini.anchor_lines = self.anchor_lines;
+        mini.cone_simplification = self.cone_simplification;
+        if self.reseamed.contains(&fi) {
+            mini.reseamed.insert(0);
+        }
+
+        // The copy's vertices and edges are numbered in the order of the body's own: what the
+        // face's work orders by number (the touches its loops are left at, by vertex, of which
+        // the first is noted) then comes out as it does on the body, whichever the loops reach
+        // first.
+        let (mut used_edges, mut used_verts) = self.face_edge_vertex_ids(fi);
+        used_verts.sort_unstable();
+        used_edges.sort_unstable();
+        for gv in used_verts {
+            let lv = u32::try_from(mini.vertices.len()).ok()?;
+            mini.vertices.push(self.vertices.get(gv as usize)?.clone());
+            vert_to_local.insert(gv, lv);
+            local_to_vert.push(gv);
+        }
+        for ge in used_edges {
+            let ed = self.edges.get(ge as usize)?;
+            let [ev0, ev1] = ed.vertices;
+            let le = u32::try_from(mini.edges.len()).ok()?;
+            let mut cloned = ed.clone();
+            cloned.vertices = [*vert_to_local.get(&ev0)?, *vert_to_local.get(&ev1)?];
+            mini.edges.push(cloned);
+            if self.raised_edges.contains(&ge) {
+                mini.raised_edges.insert(le);
+            }
+            edge_to_local.insert(ge, le);
+            local_to_edge.push(ge);
+        }
+
+        let mut local_loops = Vec::with_capacity(face.loops.len());
+        for l in &face.loops {
+            match l {
+                Bound::Edges(es) => {
+                    let mut local_es = Vec::with_capacity(es.len());
+                    for &(ge, fwd) in es {
+                        local_es.push((*edge_to_local.get(&ge)?, fwd));
+                    }
+                    local_loops.push(Bound::Edges(local_es));
+                }
+                Bound::Vertex(gv) => {
+                    local_loops.push(Bound::Vertex(*vert_to_local.get(gv)?));
+                }
+            }
+        }
+
+        let mut local_face = face.clone();
+        local_face.loops = local_loops;
+        mini.faces.push(local_face);
+
+        let mut seen_edges = Vec::new();
+        for &ge in &local_to_edge {
+            let ed = self.edges.get(ge as usize)?;
+            seen_edges.push((ge, ed.tolerance, ed.pcurve_tolerance, ed.interval, self.raised_edges.contains(&ge)));
+        }
+        let mut seen_verts = Vec::new();
+        for &gv in &local_to_vert {
+            let vx = self.vertices.get(gv as usize)?;
+            seen_verts.push((gv, vx.tolerance, vx.point));
+        }
+        let plane = matches!(face.surface, BSurface::Plane { .. } | BSurface::PlaneThrough { .. });
+        Some(OneFace { mini, plane, seen_edges, seen_verts })
+    }
+
+    /// Returns whether `spec` is provably bit-for-bit equivalent to running `face_pcurves_with_patch_retry`
+    /// on the current `self` state.
+    ///
+    /// Either every incident edge and vertex is unchanged since speculation, or the face is a clean
+    /// exact-closed-form plane whose incident edges only experienced monotonic increases in
+    /// `pcurve_tolerance` (within `MAX_TOLERANCE`), which cannot change a plane's closed-form pcurves.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn spec_is_clean(&self, spec: &SpeculativeFacePcurves) -> bool {
+        for &(gv, vtol, vpt) in &spec.seen_verts {
+            let Some(vx) = self.vertices.get(gv as usize) else {
+                return false;
+            };
+            if vx.tolerance != vtol || vx.point != vpt {
+                return false;
+            }
+        }
+        let mut pc_tol_only_changed = false;
+        for &(ge, tol, pc_tol, ivl, raised) in &spec.seen_edges {
+            let Some(ed) = self.edges.get(ge as usize) else {
+                return false;
+            };
+            if ed.tolerance != tol || ed.interval != ivl || self.raised_edges.contains(&ge) != raised {
+                return false;
+            }
+            if ed.pcurve_tolerance != pc_tol {
+                if !spec.plane_exact_ok || !ed.pcurve_tolerance.is_finite() || ed.pcurve_tolerance < pc_tol || ed.pcurve_tolerance > MAX_TOLERANCE {
+                    return false;
+                }
+                pc_tol_only_changed = true;
+            }
+        }
+        let _ = pc_tol_only_changed;
+        true
+    }
+
+    /// For each face, the next face in the order that uses one of its edges or vertices, for each
+    /// of them: a face that comes after all the faces that lead to it comes after every face
+    /// before it that shares an edge or vertex with it.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn faces_after(&self) -> Vec<Vec<usize>> {
+        let mut after: Vec<Vec<usize>> = vec![Vec::new(); self.faces.len()];
+        let mut on_edge: Vec<Option<usize>> = vec![None; self.edges.len()];
+        let mut on_vertex: Vec<Option<usize>> = vec![None; self.vertices.len()];
+        for fi in 0..self.faces.len() {
+            let (edges, verts) = self.face_edge_vertex_ids(fi);
+            let edges = edges.into_iter().filter_map(|e| on_edge.get_mut(e as usize)?.replace(fi));
+            let verts = verts.into_iter().filter_map(|v| on_vertex.get_mut(v as usize)?.replace(fi));
+            for before in edges.chain(verts) {
+                if let Some(list) = after.get_mut(before)
+                    && !list.contains(&fi)
+                {
+                    list.push(fi);
+                }
+            }
+        }
+        after
+    }
+
+    /// Deterministic relative work estimate for face `fi`, used to schedule heavy faces and their
+    /// prerequisite chains before light unrelated faces.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn face_work_weight(&self, fi: usize) -> u64 {
+        let Some(face) = self.faces.get(fi) else {
+            return 0;
+        };
+        let mut edge_weight = 0u64;
+        for l in &face.loops {
+            let Bound::Edges(es) = l else { continue };
+            for &(e, _) in es {
+                let w = match self.edges.get(e as usize).map(|ed| &ed.curve) {
+                    Some(BCurve::Line { .. }) => 2,
+                    Some(BCurve::Circle { .. } | BCurve::Ellipse { .. }) => 16,
+                    Some(BCurve::Spline { knots, .. } | BCurve::RationalSpline { knots, .. }) => 24u64.saturating_add(knots.len() as u64),
+                    Some(BCurve::Polyline { points }) => 4u64.saturating_add(points.len() as u64),
+                    Some(BCurve::SurfaceIntersection { .. }) => 32,
+                    None => 1,
+                };
+                edge_weight = edge_weight.saturating_add(w);
+            }
+        }
+        match &face.surface {
+            BSurface::Plane { .. } | BSurface::PlaneThrough { .. } => edge_weight.saturating_add(4),
+            BSurface::Cylinder { .. } | BSurface::Cone { .. } | BSurface::Sphere { .. } | BSurface::Torus { .. } => {
+                edge_weight.saturating_mul(2).saturating_add(16)
+            }
+            BSurface::Spline { points, .. } => {
+                let net: usize = points.iter().map(Vec::len).fold(0usize, usize::saturating_add);
+                edge_weight.saturating_mul(4).saturating_add(64).saturating_add(net as u64)
+            }
+            BSurface::RationalSpline { homogeneous, .. } => {
+                let net: usize = homogeneous.iter().map(Vec::len).fold(0usize, usize::saturating_add);
+                edge_weight.saturating_mul(4).saturating_add(64).saturating_add(net as u64)
+            }
+            _ => edge_weight.saturating_mul(2).saturating_add(32),
+        }
+    }
+
+    /// Works `faces` out on up to `workers` threads, into `specs`: each once every face of them
+    /// before it that shares an edge or vertex with it ([`Self::faces_after`]) is, on a copy of the
+    /// body that holds what those changed, as the faces one after another would leave it. So a
+    /// face is not worked out on tolerances a neighbour then raises, and again after it. A result
+    /// `specs` has already is kept where that state still bears it out, and a face known not to be
+    /// worked out on its own is left. Ready faces are prioritised by critical-path weight so heavy
+    /// faces and their prerequisite chains start first; an idle thread works out the heaviest face
+    /// still waiting on the copy as it is, and if its predecessors finish without touching its
+    /// edges or vertices while it is still running, that in-flight work is promoted in place rather
+    /// than started again. The copy only says what to work out: [`Self::spec_is_clean`] decides
+    /// what is taken.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn work_out_in_order(&self, faces: &[usize], after: &[Vec<usize>], specs: &mut [WorkedOut], workers: usize) {
+        use std::cmp::Reverse;
+        use std::collections::{BTreeSet, BinaryHeap};
+        use std::sync::{Condvar, Mutex, PoisonError, RwLock};
+
+        /// A waiting face currently being worked out ahead of time by an idle thread.
+        struct AheadFlight {
+            plane: bool,
+            edges: Vec<u32>,
+            verts: Vec<u32>,
+            invalidated: bool,
+            promoted: bool,
+        }
+
+        /// The faces ready to be worked out, the faces each other one waits for, how many are not
+        /// done, what is known of them, and which waiting faces are in flight ahead of time.
+        struct Queue {
+            known: HashMap<usize, Option<SpeculativeFacePcurves>>,
+            ready: BinaryHeap<(u64, Reverse<usize>)>,
+            /// The faces waiting that no thread has worked out ahead yet, ordered by weight.
+            ahead_of_time: BTreeSet<(u64, Reverse<usize>)>,
+            in_flight_ahead: HashMap<usize, AheadFlight>,
+            waits: HashMap<usize, usize>,
+            left: usize,
+        }
+
+        /// Completes face `fi` in `q`: marks invalidated in-flight speculative neighbours, lowers
+        /// `left`, and either promotes a clean in-flight speculative successor or pushes it ready.
+        #[allow(clippy::too_many_arguments)]
+        fn finish_face(
+            q: &mut Queue,
+            fi: usize,
+            after: &[Vec<usize>],
+            weights: &[u64],
+            cp: &[u64],
+            changed_edges: &[(u32, bool)],
+            changed_verts: &[u32],
+            allow_promote: bool,
+        ) {
+            if !changed_edges.is_empty() || !changed_verts.is_empty() {
+                for flight in q.in_flight_ahead.values_mut() {
+                    if !flight.invalidated
+                        && (changed_edges.iter().any(|&(e, hard)| (hard || !flight.plane) && flight.edges.contains(&e))
+                            || changed_verts.iter().any(|v| flight.verts.contains(v)))
+                    {
+                        flight.invalidated = true;
+                    }
+                }
+            }
+            q.left = q.left.saturating_sub(1);
+            for &fj in after.get(fi).into_iter().flatten() {
+                if let Some(n) = q.waits.get_mut(&fj) {
+                    *n = n.saturating_sub(1);
+                    if *n == 0 {
+                        let w = weights.get(fj).copied().unwrap_or(0);
+                        q.ahead_of_time.remove(&(w, Reverse(fj)));
+                        if allow_promote
+                            && let Some(flight) = q.in_flight_ahead.get_mut(&fj)
+                            && !flight.invalidated
+                            && !flight.promoted
+                        {
+                            flight.promoted = true;
+                        } else {
+                            let prio = cp.get(fj).copied().unwrap_or(w);
+                            q.ready.push((prio, Reverse(fj)));
+                        }
+                    }
+                }
+            }
+        }
+
+        /// A face being worked out: done when dropped, also by a panic, so that no thread waits
+        /// for it for ever.
+        struct Working<'q> {
+            fi: usize,
+            after: &'q [Vec<usize>],
+            weights: &'q [u64],
+            cp: &'q [u64],
+            queue: &'q Mutex<Queue>,
+            changed: &'q Condvar,
+            changed_edges: Vec<(u32, bool)>,
+            changed_verts: Vec<u32>,
+            finished: bool,
+        }
+        impl Drop for Working<'_> {
+            fn drop(&mut self) {
+                let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+                finish_face(&mut q, self.fi, self.after, self.weights, self.cp, &self.changed_edges, &self.changed_verts, self.finished);
+                drop(q);
+                self.changed.notify_all();
+            }
+        }
+
+        /// Guard for an in-flight ahead-of-time face: if the worker panics before taking the
+        /// result back, cleans up the entry and unlocks successors if it was promoted meanwhile.
+        struct AheadGuard<'q> {
+            fi: usize,
+            after: &'q [Vec<usize>],
+            weights: &'q [u64],
+            cp: &'q [u64],
+            queue: &'q Mutex<Queue>,
+            changed: &'q Condvar,
+            active: bool,
+        }
+        impl Drop for AheadGuard<'_> {
+            fn drop(&mut self) {
+                if !self.active {
+                    return;
+                }
+                let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+                let promoted = q.in_flight_ahead.remove(&self.fi).is_some_and(|f| f.promoted);
+                if promoted {
+                    finish_face(&mut q, self.fi, self.after, self.weights, self.cp, &[], &[], false);
+                }
+                drop(q);
+                self.changed.notify_all();
+            }
+        }
+
+        let total_faces = self.faces.len();
+        let weights: Vec<u64> = (0..total_faces).map(|fi| self.face_work_weight(fi)).collect();
+        let mut in_set = vec![false; total_faces];
+        for &fi in faces {
+            if let Some(flag) = in_set.get_mut(fi) {
+                *flag = true;
+            }
+        }
+        let mut cp = vec![0u64; total_faces];
+        for fi in (0..total_faces).rev() {
+            if !in_set.get(fi).copied().unwrap_or(false) {
+                continue;
+            }
+            let max_child = after
+                .get(fi)
+                .into_iter()
+                .flatten()
+                .filter(|&&fj| in_set.get(fj).copied().unwrap_or(false))
+                .filter_map(|&fj| cp.get(fj).copied())
+                .max()
+                .unwrap_or(0);
+            if let Some(slot) = cp.get_mut(fi) {
+                *slot = weights.get(fi).copied().unwrap_or(0).saturating_add(max_child);
+            }
+        }
+
+        let mut waits: HashMap<usize, usize> = faces.iter().map(|&fi| (fi, 0)).collect();
+        for fj in faces.iter().filter_map(|&fi| after.get(fi)).flatten() {
+            if let Some(n) = waits.get_mut(fj) {
+                *n += 1;
+            }
+        }
+        let ready = faces.iter().filter(|fi| waits.get(fi) == Some(&0)).map(|&fi| (cp.get(fi).copied().unwrap_or(0), Reverse(fi))).collect();
+        let ahead_of_time =
+            faces.iter().filter(|fi| waits.get(fi) != Some(&0)).map(|&fi| (weights.get(fi).copied().unwrap_or(0), Reverse(fi))).collect();
+        let known = faces.iter().filter_map(|&fi| Some((fi, specs.get_mut(fi)?.take()?))).collect();
+        let mut ahead = self.clone();
+        for spec in specs.iter().flatten().flatten() {
+            ahead.take_updates(spec);
+        }
+        let ahead = RwLock::new(ahead);
+        let (queue, changed) =
+            (Mutex::new(Queue { known, ready, ahead_of_time, in_flight_ahead: HashMap::new(), waits, left: faces.len() }), Condvar::new());
+        let token = solidcore_ops::cancel::current();
+        let (weights_ref, cp_ref) = (&weights[..], &cp[..]);
+        let run_worker = || -> Vec<(usize, Option<SpeculativeFacePcurves>)> {
+            let mut made = Vec::new();
+            let mut work = || {
+                loop {
+                    let mut q = queue.lock().unwrap_or_else(PoisonError::into_inner);
+                    let (fi, known) = loop {
+                        if q.left == 0 || solidcore_ops::cancel::is_cancelled() {
+                            return;
+                        }
+                        if let Some((_, Reverse(fi))) = q.ready.pop() {
+                            let known = q.known.remove(&fi);
+                            break (fi, known);
+                        }
+                        let Some((_, Reverse(fi))) = q.ahead_of_time.pop_last() else {
+                            q = changed.wait(q).unwrap_or_else(PoisonError::into_inner);
+                            continue;
+                        };
+                        if q.known.contains_key(&fi) || q.in_flight_ahead.contains_key(&fi) {
+                            continue;
+                        }
+                        let plane = self.faces.get(fi).is_some_and(|f| matches!(f.surface, BSurface::Plane { .. } | BSurface::PlaneThrough { .. }));
+                        let (edges, verts) = self.face_edge_vertex_ids(fi);
+                        q.in_flight_ahead.insert(fi, AheadFlight { plane, edges, verts, invalidated: false, promoted: false });
+                        let mut guard = AheadGuard { fi, after, weights: weights_ref, cp: cp_ref, queue: &queue, changed: &changed, active: true };
+                        drop(q);
+                        let one = ahead.read().unwrap_or_else(PoisonError::into_inner).one_face(fi);
+                        let spec = one.and_then(OneFace::work_out);
+                        q = queue.lock().unwrap_or_else(PoisonError::into_inner);
+                        let flight = q.in_flight_ahead.remove(&fi);
+                        guard.active = false;
+                        if flight.as_ref().is_some_and(|f| f.promoted) {
+                            break (fi, Some(spec));
+                        }
+                        if let Some(spec) = spec
+                            && q.waits.get(&fi).is_some_and(|&n| n > 0)
+                        {
+                            q.known.entry(fi).or_insert(Some(spec));
+                        }
+                    };
+                    drop(q);
+                    let mut working = Working {
+                        fi,
+                        after,
+                        weights: weights_ref,
+                        cp: cp_ref,
+                        queue: &queue,
+                        changed: &changed,
+                        changed_edges: Vec::new(),
+                        changed_verts: Vec::new(),
+                        finished: false,
+                    };
+                    let spec = {
+                        let body = ahead.read().unwrap_or_else(PoisonError::into_inner);
+                        match known {
+                            Some(Some(spec)) if body.spec_is_clean(&spec) => Ok(Some(spec)),
+                            Some(None) => Ok(None),
+                            _ => Err(body.one_face(fi)),
+                        }
+                    };
+                    let spec = spec.unwrap_or_else(|one| one.and_then(OneFace::work_out));
+                    if let Some(spec) = &spec
+                        && !(spec.edge_updates.is_empty() && spec.vertex_updates.is_empty())
+                    {
+                        let mut body = ahead.write().unwrap_or_else(PoisonError::into_inner);
+                        for &(e, tol, _pc_tol, raised) in &spec.edge_updates {
+                            let hard = body.edges.get(e as usize).is_none_or(|ed| tol > ed.tolerance) || body.raised_edges.contains(&e) != raised;
+                            working.changed_edges.push((e, hard));
+                        }
+                        for &(v, tol) in &spec.vertex_updates {
+                            if body.vertices.get(v as usize).is_none_or(|vx| tol > vx.tolerance) {
+                                working.changed_verts.push(v);
+                            }
+                        }
+                        body.take_updates(spec);
+                    }
+                    working.finished = true;
+                    made.push((fi, spec));
+                }
+            };
+            // The faces are worked out beside each other already: their gap proofs do not share
+            // pieces over the kept kernel pool as well.
+            solidcore::among_workers(|| {
+                if let Some(t) = token.as_ref() {
+                    solidcore_ops::cancel::within(t, work);
+                } else {
+                    work();
+                }
+            });
+            made
+        };
+        let mut made = Vec::new();
+        std::thread::scope(|scope| {
+            let started: Vec<_> = (1..workers.min(faces.len()))
+                .filter_map(|_| std::thread::Builder::new().name("step-pcurves".to_owned()).stack_size(16 << 20).spawn_scoped(scope, run_worker).ok())
+                .collect();
+            made.extend(run_worker());
+            made.extend(started.into_iter().filter_map(|h| h.join().ok()).flatten());
+        });
+        for (fi, spec) in made {
+            if let Some(slot) = specs.get_mut(fi) {
+                *slot = Some(spec);
+            }
+        }
+    }
+
+    /// Computes `face_pcurves` across all faces, on native targets (`>= 8` faces) beside each
+    /// other: each after the faces before it that it shares an edge or vertex with
+    /// ([`Self::work_out_in_order`]), and all taken in ascending face order
+    /// ([`Self::take_in_order`]). Provably preserves exact serial state and output bit-for-bit.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::type_complexity)]
+    fn run_face_pcurves_parallel(&mut self) -> Vec<R<(Vec<Vec<Curve2>>, [[f64; 2]; 2], bool, Option<BSurface>)>> {
+        const MIN_FACES_FOR_PAR: usize = 8;
+        const MOST_WORKERS: usize = 8;
+
+        let n = self.faces.len();
+        let avail = std::thread::available_parallelism().map_or(1, usize::from);
+        let env_cap = std::env::var("RAYON_NUM_THREADS").ok().and_then(|s| s.parse::<usize>().ok()).filter(|&k| k > 0).unwrap_or(MOST_WORKERS);
+        let workers = avail.min(env_cap).min(MOST_WORKERS);
+        // (a token that counts its polls would be counted in another order on several threads)
+        let counted = solidcore_ops::cancel::current().is_some_and(|t| t.counts_polls());
+        if n < MIN_FACES_FOR_PAR || workers <= 1 || counted {
+            return (0..n).map(|fi| self.face_pcurves_with_patch_retry(fi)).collect();
+        }
+
+        let after = self.faces_after();
+        let mut specs: Vec<WorkedOut> = (0..n).map(|_| None).collect();
+        self.work_out_in_order(&(0..n).collect::<Vec<_>>(), &after, &mut specs, workers);
+        self.take_in_order(&after, specs, workers)
+    }
+
+    /// Takes `specs` in ascending face order. A face whose result the state it is taken in does
+    /// not bear out is worked out then, as one after another; where that changes an edge or
+    /// vertex, the faces that follow from it are gone through again, up to `MAX_REDONE` times.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::type_complexity)]
+    fn take_in_order(
+        &mut self,
+        after: &[Vec<usize>],
+        mut specs: Vec<WorkedOut>,
+        workers: usize,
+    ) -> Vec<R<(Vec<Vec<Curve2>>, [[f64; 2]; 2], bool, Option<BSurface>)>> {
+        const MIN_REDONE_FACES: usize = 16;
+        const MAX_REDONE: usize = 4;
+        let n = self.faces.len();
+        let mut redone = 0;
+        let mut outcomes = Vec::new();
+        for fi in 0..n {
+            if let Some(Some(spec)) = specs.get_mut(fi).and_then(Option::take)
+                && self.spec_is_clean(&spec)
+            {
+                outcomes.push(self.commit_spec_face_pcurves(fi, spec));
+                continue;
+            }
+            let before = self.face_state(fi);
+            let edges = self.edges.len();
+            outcomes.push(self.face_pcurves_with_patch_retry(fi));
+            if redone == MAX_REDONE || (self.edges.len() == edges && self.face_state(fi) == before) {
+                continue;
+            }
+            let mut follows: std::collections::BTreeSet<usize> = after.get(fi).into_iter().flatten().copied().collect();
+            let mut next = follows.first().copied();
+            while let Some(fj) = next {
+                follows.extend(after.get(fj).into_iter().flatten());
+                next = follows.range(fj + 1..).next().copied();
+            }
+            if follows.len() >= MIN_REDONE_FACES {
+                redone += 1;
+                self.work_out_in_order(&follows.into_iter().collect::<Vec<_>>(), after, &mut specs, workers);
+            }
+        }
+        outcomes
+    }
+
+    /// What working out face `fi` may change of its edges and vertices.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::type_complexity)]
+    fn face_state(&self, fi: usize) -> (Vec<(u32, f64, f64, [f64; 2], bool)>, Vec<(u32, f64)>) {
+        let (edges, verts) = self.face_edge_vertex_ids(fi);
+        let edges = edges.into_iter().filter_map(|e| {
+            let ed = self.edges.get(e as usize)?;
+            Some((e, ed.tolerance, ed.pcurve_tolerance, ed.interval, self.raised_edges.contains(&e)))
+        });
+        let verts = verts.into_iter().filter_map(|v| Some((v, self.vertices.get(v as usize)?.tolerance)));
+        (edges.collect(), verts.collect())
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[allow(clippy::type_complexity)]
+    fn run_face_pcurves_parallel(&mut self) -> Vec<R<(Vec<Vec<Curve2>>, [[f64; 2]; 2], bool, Option<BSurface>)>> {
+        (0..self.faces.len()).map(|fi| self.face_pcurves_with_patch_retry(fi)).collect()
+    }
+
+    /// Commits a conflict-free speculative face result to `self` in ascending face order.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn commit_spec_face_pcurves(&mut self, fi: usize, spec: SpeculativeFacePcurves) -> R<(Vec<Vec<Curve2>>, [[f64; 2]; 2], bool, Option<BSurface>)> {
+        self.take_updates(&spec);
+        if let Some(slot) = self.faces.get_mut(fi) {
+            *slot = spec.updated_face;
+        }
+        if spec.reseamed {
+            self.reseamed.insert(fi);
+        }
+        self.patches_extended += spec.patches_extended;
+        self.inner_loops_turned += spec.inner_loops_turned;
+        self.sides_in_vertices += spec.sides_in_vertices;
+        self.loops_left_touching.extend(spec.loops_left_touching);
+        self.loops_joined += spec.loops_joined;
+        spec.result
+    }
+
+    /// The edges and vertices a speculative face result raises, raised here.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn take_updates(&mut self, spec: &SpeculativeFacePcurves) {
+        for &(e, tol, pc_tol, raised) in &spec.edge_updates {
+            if let Some(ed) = self.edges.get_mut(e as usize) {
+                ed.tolerance = ed.tolerance.max(tol);
+                ed.pcurve_tolerance = ed.pcurve_tolerance.max(pc_tol);
+            }
+            if raised {
+                self.raised_edges.insert(e);
+            } else {
+                self.raised_edges.remove(&e);
+            }
+        }
+        for &(v, tol) in &spec.vertex_updates {
+            if let Some(vx) = self.vertices.get_mut(v as usize) {
+                vx.tolerance = vx.tolerance.max(tol);
+            }
+        }
+    }
+
     /// Split each spline edge of a face that winds round its axis (a thread's helix, round it
     /// dozens of times) whose pcurve there ([`wound::pcurve`]) would take more control points than
     /// [`WOUND_PCURVE_PART`]: into the fewest parts of at most that many each, at ends of its pieces
@@ -3009,6 +3742,108 @@ impl<'t> Assembly<'t> {
     pub(crate) fn pcurve_tolerance(&self) -> f64 {
         self.tol.min(crate::topology::DEFAULT_TOLERANCE)
     }
+}
+
+/// What is known of a face's result ([`Assembly::work_out_in_order`]): `None` before it is worked
+/// out, `Some(None)` where it is not worked out on its own (the body's edges change with it).
+#[cfg(not(target_arch = "wasm32"))]
+type WorkedOut = Option<Option<SpeculativeFacePcurves>>;
+
+/// One face of a body on its own ([`Assembly::one_face`]): `mini` holds it and the edges and
+/// vertices it uses, numbered in the order of `seen_edges` and `seen_verts`, which hold each one's
+/// number and state in the body.
+#[cfg(not(target_arch = "wasm32"))]
+struct OneFace<'t> {
+    mini: Assembly<'t>,
+    plane: bool,
+    seen_edges: Vec<(u32, f64, f64, [f64; 2], bool)>,
+    seen_verts: Vec<(u32, f64, P3)>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl OneFace<'_> {
+    /// The face's pcurves, and what they change in the body.
+    fn work_out(self) -> Option<SpeculativeFacePcurves> {
+        let Self { mut mini, plane, seen_edges, seen_verts } = self;
+        let result = mini.face_pcurves_with_patch_retry(0);
+
+        // If face_pcurves appended new edges or vertices (e.g. helix splits), fall back serially.
+        if mini.edges.len() != seen_edges.len() || mini.vertices.len() != seen_verts.len() {
+            return None;
+        }
+
+        let mut updated_face = mini.faces.into_iter().next()?;
+        for l in &mut updated_face.loops {
+            match l {
+                Bound::Edges(es) => {
+                    for (le, _) in es.iter_mut() {
+                        *le = seen_edges.get(*le as usize)?.0;
+                    }
+                }
+                Bound::Vertex(lv) => {
+                    *lv = seen_verts.get(*lv as usize)?.0;
+                }
+            }
+        }
+
+        let mut edge_updates = Vec::new();
+        for (le, &(ge, tol, pc_tol, interval, before_raised)) in seen_edges.iter().enumerate() {
+            let after = mini.edges.get(le)?;
+            if after.interval != interval {
+                return None;
+            }
+            let raised = mini.raised_edges.contains(&(u32::try_from(le).ok()?));
+            if after.tolerance != tol || after.pcurve_tolerance != pc_tol || raised != before_raised {
+                edge_updates.push((ge, after.tolerance, after.pcurve_tolerance, raised));
+            }
+        }
+
+        let mut vertex_updates = Vec::new();
+        for (lv, &(gv, tol, point)) in seen_verts.iter().enumerate() {
+            let after = mini.vertices.get(lv)?;
+            if after.point != point {
+                return None;
+            }
+            if after.tolerance != tol {
+                vertex_updates.push((gv, after.tolerance));
+            }
+        }
+
+        let plane_exact_ok = plane && result.is_ok() && !mini.used_trim_fallback && mini.patches_extended == 0 && !mini.reseamed.contains(&0);
+
+        Some(SpeculativeFacePcurves {
+            result,
+            updated_face,
+            seen_edges,
+            seen_verts,
+            plane_exact_ok,
+            edge_updates,
+            vertex_updates,
+            reseamed: mini.reseamed.contains(&0),
+            patches_extended: mini.patches_extended,
+            inner_loops_turned: mini.inner_loops_turned,
+            sides_in_vertices: mini.sides_in_vertices,
+            loops_left_touching: mini.loops_left_touching,
+            loops_joined: mini.loops_joined,
+        })
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct SpeculativeFacePcurves {
+    result: R<(Vec<Vec<Curve2>>, [[f64; 2]; 2], bool, Option<BSurface>)>,
+    updated_face: FaceB,
+    seen_edges: Vec<(u32, f64, f64, [f64; 2], bool)>,
+    seen_verts: Vec<(u32, f64, P3)>,
+    plane_exact_ok: bool,
+    edge_updates: Vec<(u32, f64, f64, bool)>,
+    vertex_updates: Vec<(u32, f64)>,
+    reseamed: bool,
+    patches_extended: usize,
+    inner_loops_turned: usize,
+    sides_in_vertices: usize,
+    loops_left_touching: Vec<(u64, P3)>,
+    loops_joined: usize,
 }
 
 pub(crate) fn unsupported(what: impl std::fmt::Display) -> String {
@@ -3716,7 +4551,8 @@ fn loop_area_pieces(l: &[(u32, bool)], pcs: &[Curve2], scale: f64) -> Option<((f
             edge += value;
             error += e;
         }
-        let (start, end) = ends(c, forward)?;
+        let (p, q) = (solidcore::eval::pcurve::eval(&kc, t0)?, solidcore::eval::pcurve::eval(&kc, t1)?);
+        let (start, end) = if forward { (p, q) } else { (q, p) };
         if let Some(prev) = previous_end {
             twice += cross(prev, start);
         }
@@ -3785,10 +4621,11 @@ fn loop_area_sampled(l: &[(u32, bool)], pcs: &[Curve2], periodic: [bool; 2], ste
     let mut pts: Vec<[f64; 2]> = Vec::new();
     for (&(_, forward), c) in l.iter().zip(pcs) {
         let [a, b] = c.interval()?;
+        let kc = solidcore_convert::curve2(c);
         for k in 0..=steps {
             let s = f64::from(k) / f64::from(steps);
             let t = if forward { a + (b - a) * s } else { b - (b - a) * s };
-            pts.push(solidcore_ops::pcurve::eval(c, t)?);
+            pts.push(solidcore::eval::pcurve::eval(&kc, t)?);
         }
     }
     let (first, last) = (*pts.first()?, *pts.last()?);
@@ -4112,14 +4949,24 @@ pub(crate) fn onto_knots(surface: &BSurface, tolerances: &[Vec<f64>], pcs: &mut 
 pub(crate) fn pcurve_box(pcs: &[Vec<Curve2>]) -> [[f64; 2]; 2] {
     let mut out = [[f64::INFINITY, f64::NEG_INFINITY]; 2];
     for c in pcs.iter().flatten() {
-        let pts: Vec<[f64; 2]> = match c {
-            Curve2::Spline { points, .. } => points.clone(),
-            Curve2::RationalSpline { homogeneous, .. } => homogeneous.iter().filter(|h| h[2] > 0.0).map(|h| [h[0] / h[2], h[1] / h[2]]).collect(),
-        };
-        for p in pts {
+        let mut visit = |p: [f64; 2]| {
             for (o, x) in out.iter_mut().zip(p) {
                 o[0] = o[0].min(x);
                 o[1] = o[1].max(x);
+            }
+        };
+        match c {
+            Curve2::Spline { points, .. } => {
+                for &p in points {
+                    visit(p);
+                }
+            }
+            Curve2::RationalSpline { homogeneous, .. } => {
+                for h in homogeneous {
+                    if h[2] > 0.0 {
+                        visit([h[0] / h[2], h[1] / h[2]]);
+                    }
+                }
             }
         }
     }
@@ -4145,6 +4992,15 @@ pub(crate) fn pcurve_box(pcs: &[Vec<Curve2>]) -> [[f64; 2]; 2] {
 pub(crate) fn onto_seam(surface: &BSurface, edge_loops: &[Vec<(u32, bool)>], pcs: &mut [Vec<Curve2>]) -> usize {
     let Ok(on) = SurfaceEval::new(surface) else { return 0 };
     let domain = on.domain();
+    let has_periodic_range = (0..2).any(|d| {
+        matches!(
+            (domain.period.get(d), domain.range.get(d)),
+            (Some(Some(period)), Some(Some((lo, hi)))) if 1e-9 * period > 0.0 && lo.is_finite() && hi.is_finite()
+        )
+    });
+    if !has_periodic_range {
+        return 0;
+    }
     let mut moved = 0;
     for (l, pc) in edge_loops.iter().zip(pcs.iter_mut()) {
         let n = pc.len();
@@ -4157,7 +5013,8 @@ pub(crate) fn onto_seam(surface: &BSurface, edge_loops: &[Vec<(u32, bool)>], pcs
             .zip(pc.iter())
             .map(|(&(_, forward), c)| {
                 let [a, b] = c.interval()?;
-                let (s, e) = (solidcore_ops::pcurve::eval(c, a)?, solidcore_ops::pcurve::eval(c, b)?);
+                let kc = solidcore_convert::curve2(c);
+                let (s, e) = (solidcore::eval::pcurve::eval(&kc, a)?, solidcore::eval::pcurve::eval(&kc, b)?);
                 Some(if forward { (s, e) } else { (e, s) })
             })
             .collect();
@@ -4238,14 +5095,24 @@ pub(crate) fn face_domain(surface: &BSurface, pcs: &[Vec<Curve2>]) -> R<[[f64; 2
     let mut lo = [f64::INFINITY; 2];
     let mut hi = [f64::NEG_INFINITY; 2];
     for c in pcs.iter().flatten() {
-        let pts: Vec<[f64; 2]> = match c {
-            Curve2::Spline { points, .. } => points.clone(),
-            Curve2::RationalSpline { homogeneous, .. } => homogeneous.iter().filter(|h| h[2] > 0.0).map(|h| [h[0] / h[2], h[1] / h[2]]).collect(),
-        };
-        for p in pts {
+        let mut visit = |p: [f64; 2]| {
             for ((lo, hi), x) in lo.iter_mut().zip(hi.iter_mut()).zip(p) {
                 *lo = lo.min(x);
                 *hi = hi.max(x);
+            }
+        };
+        match c {
+            Curve2::Spline { points, .. } => {
+                for &p in points {
+                    visit(p);
+                }
+            }
+            Curve2::RationalSpline { homogeneous, .. } => {
+                for h in homogeneous {
+                    if h[2] > 0.0 {
+                        visit([h[0] / h[2], h[1] / h[2]]);
+                    }
+                }
             }
         }
     }

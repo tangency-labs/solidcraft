@@ -74,6 +74,85 @@ fn lock(memo: &Mutex<FaceBoxMemo>) -> std::sync::MutexGuard<'_, FaceBoxMemo> {
     memo.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Kernel-only salt for tolerance-independent face geometry digests (such as `FaceMassMemo`,
+/// whose integration never reads entity or body tolerances). `None` when
+/// [`Kernel::memoize_curve_caches`] is off.
+pub(crate) fn geometry_salt(k: &Kernel) -> Option<ContentId> {
+    let kernel = crate::curve::curve::p5::CurveMemoKey::of_kernel(k)?;
+    let mut d = Digest::new();
+    d.tag(0xFB09);
+    kernel.write_debug(k, &mut d);
+    d.f64(k.blend_net_tolerance.get());
+    Some(d.finish())
+}
+
+/// Content digest of a face's geometry and oriented topology without entity/body tolerances:
+/// surface, UV domain, trim flag, faceuse/loopuse/edgeuse orientations, UV trims, edge
+/// curves/intervals, and vertex positions/UV points. Used by `FaceMassMemo` so unchanged faces
+/// reuse their exact mass summands across tolerance-only heals (e.g. `tighten_wide_tolerances`).
+pub(crate) fn face_geometry_digest(b: &Brep, f: FaceId, salt: ContentId) -> Option<ContentId> {
+    let mut d = Digest::new();
+    d.tag(0xF809);
+    d.hashed(&salt);
+
+    let face = b.face(f).ok()?;
+    face.surface.as_ref()?.content(&mut d)?;
+    face.uv_domain.content(&mut d)?;
+    d.hashed(&face.rectangular_trim);
+
+    let fu = crate::topology::face::p2::upward_faceuse(b, f).ok()??;
+    d.hashed(&b.faceuse(fu).ok()?.orientation);
+    let loopuses = eu1::faceuse_loopuses(b, fu, false, None).ok()?;
+    d.usize(loopuses.len());
+    for lu in loopuses {
+        d.hashed(&b.loopuse(lu).ok()?.orientation);
+        let edgeuses = eu1::loopuse_edgeuses(b, lu).ok()?;
+        d.usize(edgeuses.len());
+        if edgeuses.is_empty() {
+            for vu in crate::topology::loopuse::vertexuses(b, lu, None).ok()? {
+                let vu = vu?;
+                hash_vertexuse_geometry(b, vu, &mut d)?;
+            }
+            continue;
+        }
+        for eu in edgeuses {
+            d.hashed(&eu1::orientation(b, eu).ok()?);
+            let (trim, holder) = eu1::uv_trim_curve(b, eu).ok()?;
+            trim.content(&mut d)?;
+            d.bool(holder == Some(eu));
+
+            let e = eu1::edge(b, eu).ok()??;
+            let edge = b.edge(e).ok()?;
+            match edge.curve.as_ref() {
+                Some(curve) => {
+                    d.bool(true);
+                    curve.content(&mut d)?;
+                }
+                None => d.bool(false),
+            }
+            edge.interval.content(&mut d)?;
+
+            let vu = eu1::vertexuse(b, eu).ok()??;
+            hash_vertexuse_geometry(b, vu, &mut d)?;
+        }
+    }
+    Some(d.finish())
+}
+
+fn hash_vertexuse_geometry(
+    b: &Brep,
+    vu: crate::topology::VertexuseId,
+    d: &mut Digest,
+) -> Option<()> {
+    let v = crate::topology::vertexuse::vertex(b, vu).ok()??;
+    let vertex = b.vertex(v).ok()?;
+    vertex.point.content(d)?;
+    let u = b.vertexuse(vu).ok()?;
+    d.f64(u.uv_point.x);
+    d.f64(u.uv_point.y);
+    Some(())
+}
+
 /// Kernel + body salt for face bounding-box digests. `None` when [`Kernel::memoize_curve_caches`]
 /// is off.
 pub(crate) fn salt(k: &Kernel, b: &Brep) -> Option<ContentId> {

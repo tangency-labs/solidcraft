@@ -3254,6 +3254,30 @@ impl Surface {
         }
     }
 
+    /// A plane's (u, v) as distances along its unit axes, an affine image of its NURBS (u, v):
+    /// `[u0, du/du', du/dv', v0, dv/du', dv/dv']`, from [`Self::convert_uv_from_nurbs_to_step`] at
+    /// the NURBS origin and at its two unit steps, scaled by the plane's `uv_scale`. `None` for
+    /// every other kind. What a flat export writes a plane's range and trims through.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::convert_uv_from_nurbs_to_step`], at the first of the three points that
+    /// fails (the later ones are not converted).
+    pub fn plane_step_uv_map(&self, k: &Kernel) -> Result<Option<[f64; 6]>> {
+        let SurfaceKind::Plane(plane) = self.kind() else {
+            return Ok(None);
+        };
+        let scale = plane.uv_scale();
+        let at = |u: f64, v: f64| -> Result<(f64, f64)> {
+            let st = self.convert_uv_from_nurbs_to_step(k, Point2::new(u, v))?;
+            Ok((st.x * scale.x, st.y * scale.y))
+        };
+        let (u0, v0) = at(0.0, 0.0)?;
+        let (u1, v1) = at(1.0, 0.0)?;
+        let (u2, v2) = at(0.0, 1.0)?;
+        Ok(Some([u0, u1 - u0, u2 - u0, v0, v1 - v0, v2 - v0]))
+    }
+
     /// [`Self::convert_uv_from_nurbs_to_step`] with whether the analytic conversion is
     /// exact: `false` where a polar converter could only solve numerically, so its angle
     /// is not a closed form's. The other kinds are their exact base maps.

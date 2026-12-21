@@ -2518,3 +2518,363 @@ fn pcurves_are_not_taken_on_an_edge_whose_line_was_held_again() {
         asm.add_face_with_pcurves(0, plane, vec![Bound::Edges(uses)], Some(0), true, vec![pcurves]).expect_err("pcurves on the old parameters");
     assert!(refused.contains("held from its own start"), "{refused}");
 }
+
+#[test]
+fn parallel_face_pcurves_matches_serial_on_shared_grid() {
+    // 9x9 = 81 faces (>= MIN_FACES_FOR_PAR) sharing interior edges and vertices.
+    const G: usize = 9;
+    let mut asm = Assembly::new(1e-6, None);
+    let mut verts = [[0u32; G + 1]; G + 1];
+    for (i, row) in verts.iter_mut().enumerate() {
+        for (j, slot) in row.iter_mut().enumerate() {
+            *slot = asm.add_vertex([i as f64, j as f64, 0.0]).unwrap();
+        }
+    }
+    let mut h_edges = [[0u32; G]; G + 1];
+    for j in 0..=G {
+        for i in 0..G {
+            let line = BCurve::Line { start: [i as f64, j as f64, 0.0], end: [(i + 1) as f64, j as f64, 0.0] };
+            let (e, along) = asm.add_edge((j * 100 + i) as u64, line, [0.0, 1.0], [verts[i][j], verts[i + 1][j]]).unwrap();
+            assert!(along);
+            h_edges[j][i] = e;
+        }
+    }
+    let mut v_edges = [[0u32; G + 1]; G];
+    for i in 0..=G {
+        for j in 0..G {
+            let line = BCurve::Line { start: [i as f64, j as f64, 0.0], end: [i as f64, (j + 1) as f64, 0.0] };
+            let (e, along) = asm.add_edge((1000 + i * 100 + j) as u64, line, [0.0, 1.0], [verts[i][j], verts[i][j + 1]]).unwrap();
+            assert!(along);
+            v_edges[j][i] = e;
+        }
+    }
+    let plane = BSurface::Plane { origin: [0.0; 3], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] };
+    for j in 0..G {
+        for i in 0..G {
+            let uses = vec![(h_edges[j][i], true), (v_edges[j][i + 1], true), (h_edges[j + 1][i], false), (v_edges[j][i], false)];
+            asm.add_face((j * G + i) as u64, plane.clone(), vec![Bound::Edges(uses)], Some(0), true).unwrap();
+        }
+    }
+    // Compare parallel execution against serial execution bit-for-bit.
+    let mut serial = asm.clone();
+    let serial_out: Vec<_> = (0..serial.faces.len()).map(|fi| serial.face_pcurves_with_patch_retry(fi)).collect();
+    let par_out = asm.run_face_pcurves_parallel();
+    assert_eq!(par_out, serial_out);
+    assert_eq!(asm.raised_edges, serial.raised_edges);
+    assert_eq!(asm.loops_left_touching, serial.loops_left_touching);
+    assert_eq!(asm.patches_extended, serial.patches_extended);
+    for (a, b) in asm.edges.iter().zip(&serial.edges) {
+        assert_eq!(a.tolerance.to_bits(), b.tolerance.to_bits());
+        assert_eq!(a.pcurve_tolerance.to_bits(), b.pcurve_tolerance.to_bits());
+    }
+    for (a, b) in asm.vertices.iter().zip(&serial.vertices) {
+        assert_eq!(a.tolerance.to_bits(), b.tolerance.to_bits());
+    }
+}
+
+#[test]
+fn parallel_face_pcurves_and_cover_ends_match_serial_with_raised_tolerances() {
+    // 9x9 = 81 faces with slight per-face Z offsets so `cover_edge` grows shared edges'
+    // `tolerance` and `pcurve_tolerance`, plus parallel `cover_use_ends`.
+    const G: usize = 9;
+    let mut asm = Assembly::new(1e-6, None);
+    let mut verts = [[0u32; G + 1]; G + 1];
+    for (i, row) in verts.iter_mut().enumerate() {
+        for (j, slot) in row.iter_mut().enumerate() {
+            *slot = asm.add_vertex([i as f64, j as f64, 0.0]).unwrap();
+        }
+    }
+    let mut h_edges = [[0u32; G]; G + 1];
+    for j in 0..=G {
+        for i in 0..G {
+            let line = BCurve::Line { start: [i as f64, j as f64, 0.0], end: [(i + 1) as f64, j as f64, 0.0] };
+            let (e, along) = asm.add_edge((j * 100 + i) as u64, line, [0.0, 1.0], [verts[i][j], verts[i + 1][j]]).unwrap();
+            assert!(along);
+            h_edges[j][i] = e;
+        }
+    }
+    let mut v_edges = [[0u32; G + 1]; G];
+    for i in 0..=G {
+        for j in 0..G {
+            let line = BCurve::Line { start: [i as f64, j as f64, 0.0], end: [i as f64, (j + 1) as f64, 0.0] };
+            let (e, along) = asm.add_edge((1000 + i * 100 + j) as u64, line, [0.0, 1.0], [verts[i][j], verts[i][j + 1]]).unwrap();
+            assert!(along);
+            v_edges[j][i] = e;
+        }
+    }
+    for j in 0..G {
+        for i in 0..G {
+            let dz = 2e-5 * ((i + j) % 3) as f64;
+            let plane = BSurface::Plane { origin: [0.0, 0.0, dz], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] };
+            let uses = vec![(h_edges[j][i], true), (v_edges[j][i + 1], true), (h_edges[j + 1][i], false), (v_edges[j][i], false)];
+            asm.add_face((j * G + i) as u64, plane, vec![Bound::Edges(uses)], Some(0), true).unwrap();
+        }
+    }
+    let given = asm.clone();
+    let mut serial = asm.clone();
+    let serial_out: Vec<_> = (0..serial.faces.len()).map(|fi| serial.face_pcurves_with_patch_retry(fi)).collect();
+    let par_out = asm.run_face_pcurves_parallel();
+    assert_eq!(par_out, serial_out);
+    assert!(!asm.raised_edges.is_empty(), "test must exercise tolerance growth on shared edges");
+    // Each face waits for the neighbours before it, so none is worked out on tolerances they
+    // then raise: every result is taken as it was first made.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let after = given.faces_after();
+        let mut ordered = given.clone();
+        let mut specs: Vec<_> = (0..G * G).map(|_| None).collect();
+        ordered.work_out_in_order(&(0..G * G).collect::<Vec<_>>(), &after, &mut specs, 4);
+        for (fi, spec) in specs.into_iter().enumerate() {
+            let spec = spec.flatten().expect("worked out");
+            assert!(ordered.spec_is_clean(&spec), "face {fi}");
+            assert_eq!(ordered.commit_spec_face_pcurves(fi, spec), serial_out[fi]);
+        }
+        // Gone through again, a result its state still bears out is kept: one marked is the same
+        // one after. Where a neighbour before it raised its edges since, it is worked out afresh.
+        let all: Vec<usize> = (0..G * G).collect();
+        let mut specs: Vec<WorkedOut> = all.iter().map(|_| None).collect();
+        given.work_out_in_order(&all, &after, &mut specs, 4);
+        for spec in specs.iter_mut().flatten().flatten() {
+            spec.loops_joined = 7;
+        }
+        given.work_out_in_order(&all, &after, &mut specs, 4);
+        assert!(specs.iter().flatten().flatten().all(|s| s.loops_joined == 7), "kept");
+        let mut raised = given.clone();
+        for edge in &mut raised.edges {
+            edge.tolerance *= 1.5;
+        }
+        raised.work_out_in_order(&all, &after, &mut specs, 4);
+        assert!(specs.iter().flatten().flatten().all(|s| s.loops_joined == 0), "worked out afresh");
+        // With nothing made ahead each face is worked out in turn, and those after it afresh.
+        let mut redone = given.clone();
+        assert_eq!(redone.take_in_order(&after, (0..G * G).map(|_| None).collect(), 4), serial_out);
+        for made in [&ordered, &redone] {
+            assert_eq!(made.raised_edges, serial.raised_edges);
+            for (a, b) in made.edges.iter().zip(&serial.edges) {
+                assert_eq!((a.tolerance.to_bits(), a.pcurve_tolerance.to_bits()), (b.tolerance.to_bits(), b.pcurve_tolerance.to_bits()));
+            }
+            for (a, b) in made.vertices.iter().zip(&serial.vertices) {
+                assert_eq!(a.tolerance.to_bits(), b.tolerance.to_bits());
+            }
+        }
+    }
+    assert_eq!(asm.raised_edges, serial.raised_edges);
+    assert_eq!(asm.loops_left_touching, serial.loops_left_touching);
+    assert_eq!(asm.patches_extended, serial.patches_extended);
+    for (a, b) in asm.edges.iter().zip(&serial.edges) {
+        assert_eq!(a.tolerance.to_bits(), b.tolerance.to_bits());
+        assert_eq!(a.pcurve_tolerance.to_bits(), b.pcurve_tolerance.to_bits());
+    }
+    for (a, b) in asm.vertices.iter().zip(&serial.vertices) {
+        assert_eq!(a.tolerance.to_bits(), b.tolerance.to_bits());
+    }
+
+    // Also verify parallel `cover_use_ends` matches serial on the resulting >= 16-face BRep.
+    let shell: Vec<(u32, bool)> = (0..asm.faces.len() as u32).map(|f| (f, true)).collect();
+    let solid = asm.finish(0, "grid".into(), vec![shell], Kind::Model).unwrap();
+    let mut brep_par = solid.brep.clone();
+    let mut brep_ser = solid.brep;
+    for v in &mut brep_par.vertices {
+        v.tolerance = 1e-6;
+    }
+    for v in &mut brep_ser.vertices {
+        v.tolerance = 1e-6;
+    }
+    cover_use_ends_with_workers(&mut brep_par, 1e-6, 4);
+    cover_use_ends_with_workers(&mut brep_ser, 1e-6, 1);
+    for (a, b) in brep_par.vertices.iter().zip(&brep_ser.vertices) {
+        assert_eq!(a.tolerance.to_bits(), b.tolerance.to_bits());
+    }
+}
+
+#[test]
+fn parallel_face_pcurves_plane_pctol_only_and_multiwave_match_serial() {
+    // 6x6 grid with stated tol = 1e-3 (> pcurve_tolerance 1e-5) so shared edges raise
+    // `pcurve_tolerance` without raising `tolerance` (exercises `plane_exact_ok`), plus a
+    // second row of faces whose dz exceeds tol/2.5 (raises `tolerance` too).
+    const G: usize = 6;
+    let mut asm = Assembly::new(1e-3, None);
+    let mut verts = [[0u32; G + 1]; G + 1];
+    for (i, row) in verts.iter_mut().enumerate() {
+        for (j, slot) in row.iter_mut().enumerate() {
+            *slot = asm.add_vertex([i as f64, j as f64, 0.0]).unwrap();
+        }
+    }
+    let mut h_edges = [[0u32; G]; G + 1];
+    for j in 0..=G {
+        for i in 0..G {
+            let line = BCurve::Line { start: [i as f64, j as f64, 0.0], end: [(i + 1) as f64, j as f64, 0.0] };
+            let (e, _) = asm.add_edge((j * 100 + i) as u64, line, [0.0, 1.0], [verts[i][j], verts[i + 1][j]]).unwrap();
+            h_edges[j][i] = e;
+        }
+    }
+    let mut v_edges = [[0u32; G + 1]; G];
+    for i in 0..=G {
+        for j in 0..G {
+            let line = BCurve::Line { start: [i as f64, j as f64, 0.0], end: [i as f64, (j + 1) as f64, 0.0] };
+            let (e, _) = asm.add_edge((1000 + i * 100 + j) as u64, line, [0.0, 1.0], [verts[i][j], verts[i][j + 1]]).unwrap();
+            v_edges[j][i] = e;
+        }
+    }
+    for j in 0..G {
+        for i in 0..G {
+            let dz = if j < 3 { 3e-5 * ((i + j) % 3) as f64 } else { 6e-4 * ((i + j) % 2) as f64 };
+            let plane = BSurface::Plane { origin: [0.0, 0.0, dz], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] };
+            let uses = vec![(h_edges[j][i], true), (v_edges[j][i + 1], true), (h_edges[j + 1][i], false), (v_edges[j][i], false)];
+            asm.add_face((j * G + i) as u64, plane, vec![Bound::Edges(uses)], Some(0), true).unwrap();
+        }
+    }
+    let mut serial = asm.clone();
+    let serial_out: Vec<_> = (0..serial.faces.len()).map(|fi| serial.face_pcurves_with_patch_retry(fi)).collect();
+    let par_out = asm.run_face_pcurves_parallel();
+    assert_eq!(par_out, serial_out);
+    assert_eq!(asm.raised_edges, serial.raised_edges);
+    for (a, b) in asm.edges.iter().zip(&serial.edges) {
+        assert_eq!(a.tolerance.to_bits(), b.tolerance.to_bits());
+        assert_eq!(a.pcurve_tolerance.to_bits(), b.pcurve_tolerance.to_bits());
+    }
+    for (a, b) in asm.vertices.iter().zip(&serial.vertices) {
+        assert_eq!(a.tolerance.to_bits(), b.tolerance.to_bits());
+    }
+}
+
+/// A face's loops that touch at two vertices are left as written and the note names the
+/// touching point of the lower vertex: worked out on its own (beside the other faces, on a copy
+/// of its edges and vertices), the face names the same point as worked out in turn, whichever
+/// contact its loops reach first.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_face_worked_out_on_its_own_names_the_touch_its_loops_are_left_at() {
+    let sheet = |right_first: bool| -> R<Assembly<'static>> {
+        let mut asm = Assembly::new(1e-6, None);
+        let (right, left) = if right_first {
+            let r = asm.add_vertex([10.0, 5.0, 0.0])?;
+            (r, asm.add_vertex([0.0, 5.0, 0.0])?)
+        } else {
+            let l = asm.add_vertex([0.0, 5.0, 0.0])?;
+            (asm.add_vertex([10.0, 5.0, 0.0])?, l)
+        };
+        let mut at = |p: [f64; 3]| asm.add_vertex(p);
+        let (c0, c1, c2, c3) = (at([0.0, 0.0, 0.0])?, at([10.0, 0.0, 0.0])?, at([10.0, 10.0, 0.0])?, at([0.0, 10.0, 0.0])?);
+        let (low, high) = (at([5.0, 3.0, 0.0])?, at([5.0, 7.0, 0.0])?);
+        let mut origin = 100;
+        let mut ring = |asm: &mut Assembly<'static>, vs: &[u32]| -> R<Vec<(u32, bool)>> {
+            let mut uses = Vec::new();
+            for k in 0..vs.len() {
+                let (a, z) = (vs[k], vs[(k + 1) % vs.len()]);
+                let (pa, pz) = (asm.vertex_point(a).ok_or("vertex")?, asm.vertex_point(z).ok_or("vertex")?);
+                origin += 1;
+                uses.push(asm.add_edge(origin, BCurve::Line { start: pa, end: pz }, [0.0, 1.0], [a, z])?);
+            }
+            Ok(uses)
+        };
+        // The outer loop counter-clockwise from the left contact, the hole clockwise from the
+        // right one: they touch at both.
+        let outer = ring(&mut asm, &[left, c0, c1, right, c2, c3])?;
+        let hole = ring(&mut asm, &[right, low, left, high])?;
+        let plane = BSurface::Plane { origin: [0.0; 3], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] };
+        asm.add_face(7, plane, vec![Bound::Edges(outer), Bound::Edges(hole)], Some(0), true)?;
+        Ok(asm)
+    };
+    for (right_first, named) in [(true, [10.0, 5.0, 0.0]), (false, [0.0, 5.0, 0.0])] {
+        let asm = sheet(right_first).unwrap();
+        let mut serial = asm.clone();
+        let made = serial.face_pcurves_with_patch_retry(0);
+        assert!(made.is_ok(), "{:?}", made.err());
+        assert_eq!(serial.loops_left_touching, [(7, named)], "right first: {right_first}");
+        let spec = asm.speculate_one_face_pcurves(0).expect("worked out on its own");
+        assert_eq!(spec.loops_left_touching, serial.loops_left_touching, "right first: {right_first}");
+    }
+}
+
+/// Heavy faces (many edges / curved edges) carry higher scheduling weight than simple four-line
+/// faces, and `work_out_in_order` matches serial bit-for-bit across worker counts whether or not
+/// shared edges raise tolerances.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn work_out_in_order_prioritises_heavy_faces_and_matches_serial_across_worker_counts() {
+    const G: usize = 6;
+    let build = |raise_tol: bool| -> Assembly<'static> {
+        let mut asm = Assembly::new(1e-6, None);
+        let mut verts = [[0u32; G + 1]; G + 1];
+        for (i, row) in verts.iter_mut().enumerate() {
+            for (j, slot) in row.iter_mut().enumerate() {
+                *slot = asm.add_vertex([i as f64, j as f64, 0.0]).unwrap();
+            }
+        }
+        let mut h_edges = [[0u32; G]; G + 1];
+        for j in 0..=G {
+            for i in 0..G {
+                let line = BCurve::Line { start: [i as f64, j as f64, 0.0], end: [(i + 1) as f64, j as f64, 0.0] };
+                let (e, _) = asm.add_edge((j * 100 + i) as u64, line, [0.0, 1.0], [verts[i][j], verts[i + 1][j]]).unwrap();
+                h_edges[j][i] = e;
+            }
+        }
+        let mut v_edges = [[0u32; G + 1]; G];
+        for i in 0..=G {
+            for j in 0..G {
+                let line = BCurve::Line { start: [i as f64, j as f64, 0.0], end: [i as f64, (j + 1) as f64, 0.0] };
+                let (e, _) = asm.add_edge((1000 + i * 100 + j) as u64, line, [0.0, 1.0], [verts[i][j], verts[i][j + 1]]).unwrap();
+                v_edges[j][i] = e;
+            }
+        }
+        for j in 0..G {
+            for i in 0..G {
+                let dz = if raise_tol { 2e-5 * ((i + j) % 3) as f64 } else { 0.0 };
+                let plane = BSurface::Plane { origin: [0.0, 0.0, dz], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] };
+                let mut bounds =
+                    vec![Bound::Edges(vec![(h_edges[j][i], true), (v_edges[j][i + 1], true), (h_edges[j + 1][i], false), (v_edges[j][i], false)])];
+                // Make the last two faces carry many circular inner holes so their work weight
+                // dominates and they sit at the end of a dependency chain.
+                if j == G - 1 && i >= G - 2 {
+                    for h in 0..18 {
+                        let cx = i as f64 + 0.1 + 0.15 * (h % 6) as f64;
+                        let cy = j as f64 + 0.2 + 0.25 * (h / 6) as f64;
+                        let r = 0.03;
+                        let hv = asm.add_vertex([cx + r, cy, dz]).unwrap();
+                        let circle =
+                            BCurve::Circle { frame: Frame { origin: [cx, cy, dz], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: r };
+                        let (he, _) = asm.add_edge((5000 + i * 30 + h) as u64, circle, [0.0, std::f64::consts::TAU], [hv, hv]).unwrap();
+                        bounds.push(Bound::Edges(vec![(he, false)]));
+                    }
+                }
+                asm.add_face((j * G + i) as u64, plane, bounds, Some(0), true).unwrap();
+            }
+        }
+        asm
+    };
+    for raise_tol in [false, true] {
+        let base = build(raise_tol);
+        let light_w = base.face_work_weight(0);
+        let heavy_w = base.face_work_weight(G * G - 1);
+        assert!(heavy_w > light_w, "heavy face ({heavy_w}) should outweigh light face ({light_w})");
+        let mut serial = base.clone();
+        let serial_out: Vec<_> = (0..serial.faces.len()).map(|fi| serial.face_pcurves_with_patch_retry(fi)).collect();
+        let after = base.faces_after();
+        for workers in [1usize, 2, 4, 8] {
+            let mut par = base.clone();
+            let mut specs: Vec<WorkedOut> = (0..par.faces.len()).map(|_| None).collect();
+            par.work_out_in_order(&(0..par.faces.len()).collect::<Vec<_>>(), &after, &mut specs, workers);
+            let par_out = par.take_in_order(&after, specs, workers);
+            assert_eq!(par_out, serial_out, "raise_tol={raise_tol} workers={workers}");
+            assert_eq!(par.raised_edges, serial.raised_edges, "raise_tol={raise_tol} workers={workers}");
+            for (a, b) in par.edges.iter().zip(&serial.edges) {
+                assert_eq!((a.tolerance.to_bits(), a.pcurve_tolerance.to_bits()), (b.tolerance.to_bits(), b.pcurve_tolerance.to_bits()));
+            }
+            for (a, b) in par.vertices.iter().zip(&serial.vertices) {
+                assert_eq!(a.tolerance.to_bits(), b.tolerance.to_bits());
+            }
+        }
+    }
+}
+
+#[test]
+fn among_workers_keeps_step_workers_out_of_kernel_beside_pool() {
+    let k = solidcore::Kernel::default();
+    if solidcore::works_alone(&k) {
+        return;
+    }
+    let alone = solidcore::among_workers(|| solidcore::works_alone(&k) && solidcore::work_out_beside(&k, 8, |_, i| i).is_none());
+    assert!(alone);
+    assert!(!solidcore::works_alone(&k));
+}

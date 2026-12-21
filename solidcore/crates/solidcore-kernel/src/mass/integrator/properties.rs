@@ -931,6 +931,9 @@ struct IsoLine<'a> {
     /// whether every iso-u integrand is a polynomial of degree 3 at most in v
     /// ([`polynomial_iso_lines`]), integrated by one 3-point Gauss piece ([`gauss3_integrate`])
     polynomial: bool,
+    /// all v-knot values of `surface`, pre-extracted once per face to avoid per-quadrature-point
+    /// `knots_with_nurb` allocations in [`trim_integrand`]
+    v_knots: &'a [f64],
 }
 
 /// Not upstream (tangency-labs/solidcore#3325): whether every iso-u integrand of a face on
@@ -1007,10 +1010,9 @@ fn trim_integrand(
     scratch: &mut [f64],
     dy: &mut [f64],
 ) -> Result<()> {
-    let pv = trim.evaluate(k, t, 1, true, true)?;
-    let (Some(p0), Some(p1)) = (pv.first().copied(), pv.get(1).copied()) else {
-        return Err(defect(SHORT_EVALUATION));
-    };
+    let mut pv = [Vec3::ZERO; 2];
+    trim.evaluate_into(k, t, true, true, &mut pv)?;
+    let [p0, p1] = pv;
     // a non-finite trim point would bisect to the depth bound and fail as step control
     if !(p0.x.is_finite() && p0.y.is_finite() && p1.x.is_finite()) {
         return Err(SolidError::mass(OP, MassFailure::TrimNotFinite));
@@ -1042,8 +1044,11 @@ fn trim_integrand(
     // often as upstream's Runge-Kutta steps; the 15-point rule, exact to degree 22, a fifth
     // of the evaluations on a sphere at the app's accuracy. A polynomial line of degree 3 at
     // most (a plane's, `polynomial_iso_lines`) one 3-point Gauss piece, exact to degree 5.
-    for v1 in surface_knots_inside(k, iso.surface, SurfParamType::V, lo, hi)?
-        .into_iter()
+    for v1 in iso
+        .v_knots
+        .iter()
+        .copied()
+        .filter(|&v| v > lo && v < hi)
         .chain(core::iter::once(hi))
     {
         if iso.polynomial {
@@ -1233,14 +1238,48 @@ where
     F: FnMut(f64, &mut [f64]) -> Result<()>,
 {
     use crate::mass::integrator::{OP_INTEGRAND, OP_STEP_CONTROL};
-    let mut kronrod = vec![0.0; n];
-    let mut gauss = vec![0.0; n];
-    let mut dy = vec![0.0; n];
-    let mut centre = vec![0.0; n];
-    // the pieces still to integrate, the leftmost last (depth with each)
-    let mut stack = vec![(a, b, 0_u32)];
+    const STACK_N: usize = 32;
+    const STACK_DEPTH: usize = 64;
+    let mut kronrod_s = [0.0_f64; STACK_N];
+    let mut gauss_s = [0.0_f64; STACK_N];
+    let mut dy_s = [0.0_f64; STACK_N];
+    let mut centre_s = [0.0_f64; STACK_N];
+    let mut kronrod_h = Vec::new();
+    let mut gauss_h = Vec::new();
+    let mut dy_h = Vec::new();
+    let mut centre_h = Vec::new();
+    let (kronrod, gauss, dy, centre): (&mut [f64], &mut [f64], &mut [f64], &mut [f64]) =
+        if let (Some(ks), Some(gs), Some(ds), Some(cs)) = (
+            kronrod_s.get_mut(..n),
+            gauss_s.get_mut(..n),
+            dy_s.get_mut(..n),
+            centre_s.get_mut(..n),
+        ) {
+            (ks, gs, ds, cs)
+        } else {
+            kronrod_h.resize(n, 0.0);
+            gauss_h.resize(n, 0.0);
+            dy_h.resize(n, 0.0);
+            centre_h.resize(n, 0.0);
+            (&mut kronrod_h, &mut gauss_h, &mut dy_h, &mut centre_h)
+        };
+    // the pieces still to integrate, the leftmost last (depth with each): max live depth is
+    // `KRONROD_MAX_DEPTH + 1` (49 <= 64), so stack storage covers every call without allocating
+    let mut stack_buf = [(0.0_f64, 0.0_f64, 0_u32); STACK_DEPTH];
+    let mut stack_len = 1_usize;
+    if let Some(slot) = stack_buf.first_mut() {
+        *slot = (a, b, 0_u32);
+    }
+    let mut stack_overflow: Vec<(f64, f64, u32)> = Vec::new();
     let mut pieces = 0_u32;
-    while let Some((lo, hi, depth)) = stack.pop() {
+    while let Some((lo, hi, depth)) = if let Some(item) = stack_overflow.pop() {
+        Some(item)
+    } else if stack_len > 0 {
+        stack_len -= 1;
+        stack_buf.get(stack_len).copied()
+    } else {
+        None
+    } {
         k.check_cancelled(OP)?;
         pieces += 1;
         if pieces > KRONROD_MAX_PIECES {
@@ -1252,7 +1291,7 @@ where
         gauss.fill(0.0);
         // (the centre node first, as the weights' order has it)
         centre.fill(0.0);
-        integrand(mid, &mut centre)?;
+        integrand(mid, centre)?;
         if !centre.iter().all(|v| v.is_finite()) {
             return Err(SolidError::mass(OP_INTEGRAND, MassFailure::Integrand));
         }
@@ -1261,15 +1300,15 @@ where
             let wg = gauss_weights.get(i).copied().unwrap_or(0.0);
             for side in [-1.0, 1.0] {
                 dy.fill(0.0);
-                integrand(mid + side * x * half, &mut dy)?;
+                integrand(mid + side * x * half, dy)?;
                 if !dy.iter().all(|v| v.is_finite()) {
                     return Err(SolidError::mass(OP_INTEGRAND, MassFailure::Integrand));
                 }
                 for (((kv, gv), d), c) in kronrod
                     .iter_mut()
                     .zip(gauss.iter_mut())
-                    .zip(&dy)
-                    .zip(&centre)
+                    .zip(dy.iter())
+                    .zip(centre.iter())
                 {
                     let off = *d - *c;
                     *kv += wk * off;
@@ -1281,7 +1320,7 @@ where
         for (i, ((kv, gv), c)) in kronrod
             .iter_mut()
             .zip(gauss.iter_mut())
-            .zip(&centre)
+            .zip(centre.iter())
             .enumerate()
         {
             // Each rule's weights sum to 2, so the centre value's share is exactly `2 c`:
@@ -1296,14 +1335,22 @@ where
             }
         }
         if accepted {
-            accept(&kronrod);
+            accept(kronrod);
             continue;
         }
         if depth >= KRONROD_MAX_DEPTH || unsteppable(lo, mid) || unsteppable(mid, hi) {
             return Err(SolidError::mass(OP_STEP_CONTROL, MassFailure::StepControl));
         }
-        stack.push((mid, hi, depth + 1));
-        stack.push((lo, mid, depth + 1));
+        for item in [(mid, hi, depth + 1), (lo, mid, depth + 1)] {
+            if stack_overflow.is_empty() && stack_len < STACK_DEPTH {
+                if let Some(slot) = stack_buf.get_mut(stack_len) {
+                    *slot = item;
+                    stack_len += 1;
+                }
+            } else {
+                stack_overflow.push(item);
+            }
+        }
     }
     Ok(())
 }
@@ -1328,28 +1375,43 @@ where
     F: FnMut(f64, &mut [f64]) -> Result<()>,
 {
     use crate::mass::integrator::OP_INTEGRAND;
+    const STACK_N: usize = 32;
     k.check_cancelled(OP)?;
     let (mid, half) = (0.5 * (a + b), 0.5 * (b - a));
     let ([_, _, x, _], [_, _, w, _]) = (KRONROD_NODES, GAUSS_WEIGHTS);
     let n = y.len();
-    let mut centre = vec![0.0; n];
-    let mut sum = vec![0.0; n];
-    let mut dy = vec![0.0; n];
-    integrand(mid, &mut centre)?;
+    let mut centre_s = [0.0_f64; STACK_N];
+    let mut sum_s = [0.0_f64; STACK_N];
+    let mut dy_s = [0.0_f64; STACK_N];
+    let mut centre_h = Vec::new();
+    let mut sum_h = Vec::new();
+    let mut dy_h = Vec::new();
+    let (centre, sum, dy): (&mut [f64], &mut [f64], &mut [f64]) =
+        if let (Some(cs), Some(ss), Some(ds)) =
+            (centre_s.get_mut(..n), sum_s.get_mut(..n), dy_s.get_mut(..n))
+        {
+            (cs, ss, ds)
+        } else {
+            centre_h.resize(n, 0.0);
+            sum_h.resize(n, 0.0);
+            dy_h.resize(n, 0.0);
+            (&mut centre_h, &mut sum_h, &mut dy_h)
+        };
+    integrand(mid, centre)?;
     if !centre.iter().all(|v| v.is_finite()) {
         return Err(SolidError::mass(OP_INTEGRAND, MassFailure::Integrand));
     }
     for side in [-1.0, 1.0] {
         dy.fill(0.0);
-        integrand(mid + side * x * half, &mut dy)?;
+        integrand(mid + side * x * half, dy)?;
         if !dy.iter().all(|v| v.is_finite()) {
             return Err(SolidError::mass(OP_INTEGRAND, MassFailure::Integrand));
         }
-        for ((s, d), c) in sum.iter_mut().zip(&dy).zip(&centre) {
+        for ((s, d), c) in sum.iter_mut().zip(dy.iter()).zip(centre.iter()) {
             *s += w * (*d - *c);
         }
     }
-    for ((total, s), c) in y.iter_mut().zip(&sum).zip(&centre) {
+    for ((total, s), c) in y.iter_mut().zip(sum.iter()).zip(centre.iter()) {
         *total += half * (2.0 * *c + *s);
     }
     Ok(())
@@ -1430,7 +1492,18 @@ pub fn boundary_properties(
     // integrals are short already, and a band's own integral along u would cost more
     // than it saves.
     let mut floors = vec![base_v];
-    let lines = surface_knots_inside(k, surface, SurfParamType::V, base_v, top_v)?;
+    let all_v_knots = surface_knots_inside(
+        k,
+        surface,
+        SurfParamType::V,
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+    )?;
+    let lines: Vec<f64> = all_v_knots
+        .iter()
+        .copied()
+        .filter(|&v| v > base_v && v < top_v)
+        .collect();
     if lines.len() >= MIN_BANDS {
         floors.extend(lines.iter().copied());
     }
@@ -1488,6 +1561,7 @@ pub fn boundary_properties(
         accuracy: accuracy / 10.0,
         scale: &scale,
         polynomial: polynomial_iso_lines(surface, trims, base_v, thickness),
+        v_knots: &all_v_knots,
     };
 
     let bands = Bands {
@@ -2141,11 +2215,10 @@ fn nearest_on_edge(
 ) -> Result<Option<f64>> {
     // (max then min: no panic on an inverted or NaN range)
     let mut t = guess.max(t0).min(t1);
+    let mut e = [Vec3::ZERO; 2];
     for _ in 0..64 {
-        let e = curve.evaluate(k, t, 1, true, false)?;
-        let (Some(&ep), Some(&d1)) = (e.first(), e.get(1)) else {
-            return Err(defect(SHORT_EVALUATION));
-        };
+        curve.evaluate_into(k, t, true, false, &mut e)?;
+        let [ep, d1] = e;
         let df = d1.dot(d1);
         let f = (ep - p).dot(d1);
         // written so a NaN stops the solve
@@ -2538,7 +2611,6 @@ fn gap_closure(
         let [[p, sv], [su, _]] = pv;
         Ok((p, su, sv))
     };
-    let missing = || null_defect(SHORT_EVALUATION);
     // the face integration's error scales: a length per extra dimension
     let length = (10.0 * estimated_area.sqrt())
         .max(face_box(k, b, f)?.min_distance(&Extent3d::from_point(origin)));
@@ -2579,10 +2651,9 @@ fn gap_closure(
                 strip_pieces(k, &pieces, &mut strip, |k, &(lo, hi), accept| {
                     kronrod_parts(k, lo, hi, accuracy, &scale, accept, |t, dy| {
                         k.work_counters.add_mass_closure_evaluation();
-                        let d = trim.evaluate(k, t, 1, true, false)?;
-                        let (Some(&uv), Some(&duv)) = (d.first(), d.get(1)) else {
-                            return Err(missing());
-                        };
+                        let mut d = [Vec3::ZERO; 2];
+                        trim.evaluate_into(k, t, true, false, &mut d)?;
+                        let [uv, duv] = d;
                         let (p, su, sv) = at(k, uv)?;
                         let mut col = [0.0; 13];
                         let zero = Vec3::new(0.0, 0.0, 0.0);
@@ -2677,17 +2748,15 @@ fn gap_closure(
                 |k, &[lo, hi, ta, sa, slope], accept| {
                     kronrod_parts(k, lo, hi, accuracy, &scale, accept, |tau, dy| {
                         k.work_counters.add_mass_closure_evaluation();
-                        let d = trim.evaluate(k, tau, 1, true, false)?;
-                        let (Some(&uv), Some(&duv)) = (d.first(), d.get(1)) else {
-                            return Err(missing());
-                        };
+                        let mut d = [Vec3::ZERO; 2];
+                        trim.evaluate_into(k, tau, true, false, &mut d)?;
+                        let [uv, duv] = d;
                         let (p, su, sv) = at(k, uv)?;
                         let dp = su * duv.x + sv * duv.y;
                         let t = sa + (tau - ta) * slope;
-                        let e = curve.evaluate(k, t, 1, true, false)?;
-                        let (Some(&ep), Some(&de)) = (e.first(), e.get(1)) else {
-                            return Err(missing());
-                        };
+                        let mut e = [Vec3::ZERO; 2];
+                        curve.evaluate_into(k, t, true, false, &mut e)?;
+                        let [ep, de] = e;
                         let mut col = [0.0; 13];
                         ruled_column(p - origin, dp, ep - origin, de * slope, 1.0, &mut col);
                         for (o, c) in dy.iter_mut().zip(col) {
@@ -2814,11 +2883,104 @@ fn record(
 /// One of a face's summands in [`properties_in_box`]'s total, as it is added: all of a face
 /// use's properties, or of a volume-separating one only those [`add_selected`] selects;
 /// with the density its mass is taken at.
-enum Summand {
+#[derive(Clone)]
+pub(crate) enum Summand {
     /// [`add`] of the properties at the density.
     All(PreciseProperties, f64),
     /// [`add_selected`] of the properties at the density, its volume and its area.
     Selected(PreciseProperties, f64, bool, bool),
+}
+
+/// Cap on cached per-face mass-property summands; cleared on overflow so memory stays bounded.
+const MOST_FACE_MASS: usize = 1 << 16;
+
+/// Not upstream: content-keyed memo of per-face mass-property summands (and their exact
+/// [`crate::kernel::Counted`] work deltas), kept in [`crate::kernel::Caches`]' typed memos
+/// and shared across kernels via [`crate::kernel::SharedMemos`]. When an imported body and its
+/// healed copy share thousands of unchanged faces with the same bounding box, each unchanged
+/// face reuses its exact summands bit-for-bit without re-running Kronrod integration or
+/// closure strips.
+#[derive(Default)]
+pub(crate) struct FaceMassMemo {
+    entries: std::collections::HashMap<
+        crate::geom::content::ContentId,
+        (Vec<Summand>, crate::kernel::Counted),
+    >,
+    area_entries: std::collections::HashMap<
+        crate::geom::content::ContentId,
+        (f64, Vec3, crate::kernel::Counted),
+    >,
+}
+
+impl std::fmt::Debug for FaceMassMemo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "FaceMassMemo({} faces)", self.entries.len())
+    }
+}
+
+/// Whether every loop edgeuse on face `f` already holds a UV trim curve, so integrating `f`
+/// performs no lazy trim construction on `b`.
+fn face_trims_present(b: &Brep, f: FaceId) -> bool {
+    use crate::topology::edgeuse::p1 as eu1;
+    let Ok(Some(fu)) = crate::topology::face::p2::upward_faceuse(b, f) else {
+        return false;
+    };
+    let Ok(loopuses) = eu1::faceuse_loopuses(b, fu, false, None) else {
+        return false;
+    };
+    for lu in loopuses {
+        let Ok(edgeuses) = eu1::loopuse_edgeuses(b, lu) else {
+            return false;
+        };
+        for eu in edgeuses {
+            if !matches!(eu1::uv_trim_curve(b, eu), Ok((Some(_), _))) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Content key for [`FaceMassMemo`] covering every input [`face_summands`] reads.
+/// Returns `None` when [`Kernel::memoize_curve_caches`] is off, a trim is missing, or any
+/// geometry lacks a content digest.
+#[allow(clippy::too_many_arguments)]
+fn face_mass_key(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    separating: bool,
+    uses: &[FaceUse],
+    mass: Vec3,
+    accuracy: f64,
+    origin: Point3,
+    estimated: f64,
+) -> Option<crate::geom::content::ContentId> {
+    if !face_trims_present(b, f) {
+        return None;
+    }
+    let face_salt = crate::query::face::bounds_memo::geometry_salt(k)?;
+    let fdigest = crate::query::face::bounds_memo::face_geometry_digest(b, f, face_salt)?;
+    let mut d = crate::geom::content::Digest::new();
+    d.tag(0xFA55);
+    d.hashed(&fdigest);
+    d.bool(separating);
+    d.usize(uses.len());
+    for u in uses {
+        d.hashed(&u.orientation);
+        d.bool(u.volume);
+        d.bool(u.area);
+        d.bool(u.closure);
+    }
+    d.f64(mass.x);
+    d.f64(mass.y);
+    d.f64(mass.z);
+    d.f64(accuracy);
+    d.f64(origin.x);
+    d.f64(origin.y);
+    d.f64(origin.z);
+    d.f64(estimated);
+    Some(d.finish())
 }
 
 impl Summand {
@@ -2931,51 +3093,84 @@ fn face_summands(
     estimated: f64,
 ) -> Result<Vec<Summand>> {
     let (separating, uses) = face_uses(b, f, mass, behavior)?;
-    let mut summands = Vec::new();
-    let mut closure: Option<PreciseProperties> = None;
-    for u in uses {
-        // on the surface continued where the trims leave its domain, as its closure
-        // strips are built (#16735)
-        let delta = face_properties_in(
-            k,
-            b,
-            f,
-            u.orientation,
-            accuracy,
-            origin,
-            estimated,
-            if separating { 0.0 } else { mass.y },
-            PPF_ALL,
-            true,
-        )?;
-        if !separating {
-            summands.push(Summand::All(delta, mass.x));
-            continue;
-        }
-        // Not upstream (WR-535, the fork's tangency-labs/smlib@d2d9586): the faceuse's
-        // volume and mass enter only when it bounds a non void region, its area and area
-        // moments only when the area behaviour selects it: a face between two solid
-        // regions bounds both volumes but is no part of the area
-        summands.push(Summand::Selected(delta, mass.x, u.volume, u.area));
-        // Not upstream (#16735): the strips and corners closing the face onto its edges,
-        // the use's way round as its volume
-        if u.closure {
-            closure = Some(gap_closure(k, b, f, origin, accuracy, estimated)?);
-        }
-        if let (true, Some(c)) = (u.volume, &closure) {
-            let sign = if u.orientation == OrientType::Same {
-                -1.0
-            } else {
-                1.0
-            };
-            let mut c = c.clone();
-            c.volume *= sign;
-            for m in c.moments.iter_mut().skip(4) {
-                *m *= sign;
-            }
-            summands.push(Summand::Selected(c, mass.x, true, false));
+    let memo_key = face_mass_key(
+        k, b, f, separating, &uses, mass, accuracy, origin, estimated,
+    );
+    if let Some(key) = memo_key {
+        let memo = k.caches.typed_memos.get::<FaceMassMemo>();
+        let guard = memo
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((cached, counted)) = guard.entries.get(&key) {
+            k.work_counters.add_counted(counted);
+            return Ok(cached.clone());
         }
     }
+    let saved_counts = memo_key.map(|_| k.work_counters.take_counted());
+    let mut summands = Vec::new();
+    let mut closure: Option<PreciseProperties> = None;
+    let res: Result<()> = (|| {
+        for u in uses {
+            // on the surface continued where the trims leave its domain, as its closure
+            // strips are built (#16735)
+            let delta = face_properties_in(
+                k,
+                b,
+                f,
+                u.orientation,
+                accuracy,
+                origin,
+                estimated,
+                if separating { 0.0 } else { mass.y },
+                PPF_ALL,
+                true,
+            )?;
+            if !separating {
+                summands.push(Summand::All(delta, mass.x));
+                continue;
+            }
+            // Not upstream (WR-535, the fork's tangency-labs/smlib@d2d9586): the faceuse's
+            // volume and mass enter only when it bounds a non void region, its area and area
+            // moments only when the area behaviour selects it: a face between two solid
+            // regions bounds both volumes but is no part of the area
+            summands.push(Summand::Selected(delta, mass.x, u.volume, u.area));
+            // Not upstream (#16735): the strips and corners closing the face onto its edges,
+            // the use's way round as its volume
+            if u.closure {
+                closure = Some(gap_closure(k, b, f, origin, accuracy, estimated)?);
+            }
+            if let (true, Some(c)) = (u.volume, &closure) {
+                let sign = if u.orientation == OrientType::Same {
+                    -1.0
+                } else {
+                    1.0
+                };
+                let mut c = c.clone();
+                c.volume *= sign;
+                for m in c.moments.iter_mut().skip(4) {
+                    *m *= sign;
+                }
+                summands.push(Summand::Selected(c, mass.x, true, false));
+            }
+        }
+        Ok(())
+    })();
+    if let (Some(key), Some(saved)) = (memo_key, saved_counts) {
+        let delta = k.work_counters.take_counted();
+        k.work_counters.add_counted(&saved);
+        k.work_counters.add_counted(&delta);
+        if res.is_ok() {
+            let memo = k.caches.typed_memos.get::<FaceMassMemo>();
+            let mut guard = memo
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.entries.len() >= MOST_FACE_MASS {
+                guard.entries.clear();
+            }
+            guard.entries.insert(key, (summands.clone(), delta));
+        }
+    }
+    res?;
     Ok(summands)
 }
 
@@ -4022,9 +4217,21 @@ pub fn brep_mass_properties_estimated(
     request: &MassPropertyRequest,
     attributes: &PropertyAttributes<'_>,
 ) -> Result<EstimatedMassProperties> {
+    brep_mass_properties_estimated_with_bounds(k, b, accuracy, request, attributes).map(|(m, _)| m)
+}
+
+/// [`brep_mass_properties_estimated`], also returning the exact tight bounding box computed
+/// during the estimate so callers needing both do not recompute `calculate_tight_bounding_box`.
+pub fn brep_mass_properties_estimated_with_bounds(
+    k: &Kernel,
+    b: &mut Brep,
+    accuracy: f64,
+    request: &MassPropertyRequest,
+    attributes: &PropertyAttributes<'_>,
+) -> Result<(EstimatedMassProperties, Extent3d)> {
     let accuracy = estimate_accuracy(accuracy)?;
     no_unsure_region(b)?;
-    estimate(
+    estimate_with_bounds(
         k,
         &mut QueryTopology::Mutable(b.into()),
         accuracy,
@@ -4050,11 +4257,24 @@ pub fn brep_mass_properties_estimated_prepared(
     request: &MassPropertyRequest,
     attributes: &PropertyAttributes<'_>,
 ) -> Result<EstimatedMassProperties> {
+    brep_mass_properties_estimated_prepared_with_bounds(k, b, accuracy, request, attributes)
+        .map(|(m, _)| m)
+}
+
+/// [`brep_mass_properties_estimated_prepared`], also returning the exact tight bounding box
+/// computed during the estimate.
+pub fn brep_mass_properties_estimated_prepared_with_bounds(
+    k: &Kernel,
+    b: &Brep,
+    accuracy: f64,
+    request: &MassPropertyRequest,
+    attributes: &PropertyAttributes<'_>,
+) -> Result<(EstimatedMassProperties, Extent3d)> {
     require_uv_trims(b, None)?;
     require_classification_trees(b)?;
     let accuracy = estimate_accuracy(accuracy)?;
     no_unsure_region(b)?;
-    estimate(
+    estimate_with_bounds(
         k,
         &mut QueryTopology::Prepared(b),
         accuracy,
@@ -4098,6 +4318,18 @@ fn estimate(
     attributes: &PropertyAttributes<'_>,
     may_move: bool,
 ) -> Result<EstimatedMassProperties> {
+    estimate_with_bounds(k, b, accuracy, request, attributes, may_move).map(|(r, _)| r)
+}
+
+/// [`estimate`], also returning the exact tight bounding box computed at the start of the call.
+fn estimate_with_bounds(
+    k: &Kernel,
+    b: &mut QueryTopology<'_>,
+    accuracy: f64,
+    request: &MassPropertyRequest,
+    attributes: &PropertyAttributes<'_>,
+    may_move: bool,
+) -> Result<(EstimatedMassProperties, Extent3d)> {
     let density = request.density;
     valid_api_number(accuracy)?;
     valid_api_number(density)?;
@@ -4135,10 +4367,10 @@ fn estimate(
     };
     let mid = bbox.mid();
     if may_move && far_from_origin(&bbox) && moves_by_itself(b)? {
-        return estimate_moved(k, b, accuracy, request, mid);
+        return Ok((estimate_moved(k, b, accuracy, request, mid)?, bbox));
     }
     if request.area_centroid_without_material && !has_material(b)? {
-        return area_centroid(k, b, accuracy, mid);
+        return Ok((area_centroid(k, b, accuracy, mid)?, bbox));
     }
     let properties = properties_in_box(
         k,
@@ -4233,7 +4465,7 @@ fn estimate(
     if request.moments_about == MomentsAbout::Centroid {
         finite_result(&r)?;
     }
-    Ok(r)
+    Ok((r, bbox))
 }
 
 /// How far, in multiples of its box's longest side, a body's box middle may lie from the
@@ -4427,6 +4659,105 @@ pub fn sheet_face(b: &Brep, f: FaceId) -> Result<bool> {
     })
 }
 
+/// Content key for [`FaceMassMemo::area_entries`] covering every input [`faces_area_about`]
+/// reads for a single face.
+fn face_area_key(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    accuracy: f64,
+    origin: Point3,
+    estimated: f64,
+    flags: u64,
+) -> Option<crate::geom::content::ContentId> {
+    if !face_trims_present(b, f) {
+        return None;
+    }
+    let face_salt = crate::query::face::bounds_memo::geometry_salt(k)?;
+    let fdigest = crate::query::face::bounds_memo::face_geometry_digest(b, f, face_salt)?;
+    let mut d = crate::geom::content::Digest::new();
+    d.tag(0xFA56);
+    d.hashed(&fdigest);
+    d.f64(accuracy);
+    d.f64(origin.x);
+    d.f64(origin.y);
+    d.f64(origin.z);
+    d.f64(estimated);
+    d.u64(flags);
+    Some(d.finish())
+}
+
+/// Integrates one face's `(abs_area, signed_first_moments)` for [`faces_area_about`], hitting
+/// [`FaceMassMemo::area_entries`] when trims are present and geometry is unchanged.
+fn face_area_term(
+    k: &Kernel,
+    b: &mut QueryTopology<'_>,
+    f: FaceId,
+    accuracy: f64,
+    about: AreaAbout,
+    first: bool,
+    flags: u64,
+) -> Result<(f64, Vec3)> {
+    let fbox = face_box(k, b, f)?;
+    let origin = match about {
+        AreaAbout::FaceMiddle => fbox.mid(),
+        AreaAbout::Point(p) => p,
+    };
+    let estimated = area_estimate(&fbox);
+    let memo_key = face_area_key(k, b, f, accuracy, origin, estimated, flags);
+    if let Some(key) = memo_key {
+        let memo = k.caches.typed_memos.get::<FaceMassMemo>();
+        let guard = memo
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(&(a, m, ref counted)) = guard.area_entries.get(&key) {
+            k.work_counters.add_counted(counted);
+            return Ok((a, m));
+        }
+    }
+    let saved_counts = memo_key.map(|_| k.work_counters.take_counted());
+    let res = face_properties_in(
+        k,
+        b,
+        f,
+        OrientType::Same,
+        accuracy,
+        origin,
+        estimated,
+        0.0,
+        flags,
+        false,
+    );
+    let out = res.map(|p| {
+        // |area|, as `SmApiFaceComputeArea` takes it; the first moments flip with it
+        let a = p.area.abs();
+        let m = if first {
+            let sign = if p.area < 0.0 { -1.0 } else { 1.0 };
+            let [first_moments, ..] = p.moments;
+            first_moments * sign
+        } else {
+            Vec3::ZERO
+        };
+        (a, m)
+    });
+    if let (Some(key), Some(saved)) = (memo_key, saved_counts) {
+        let delta = k.work_counters.take_counted();
+        k.work_counters.add_counted(&saved);
+        k.work_counters.add_counted(&delta);
+        if let Ok((a, m)) = out {
+            let memo = k.caches.typed_memos.get::<FaceMassMemo>();
+            let mut guard = memo
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.area_entries.len() >= MOST_FACE_MASS {
+                guard.area_entries.clear();
+            }
+            guard.area_entries.insert(key, (a, m, delta));
+        }
+    }
+    out
+}
+
 /// Every face's area counted once (or only the [`sheet_face`]s), each integrated on its
 /// own about `about` with an area estimate from its loose box, and with `first` the
 /// area's first moments about that point (meant with one point for every face). A trim
@@ -4444,35 +4775,57 @@ fn faces_area_about(
     } else {
         PPF_AREA
     };
-    let mut area = 0.0;
-    let mut sum = Vec3::ZERO;
+    let mut selected = Vec::new();
     for f in faces(b)? {
         if only_sheets && !sheet_face(b, f)? {
             continue;
         }
-        let fbox = face_box(k, b, f)?;
-        let origin = match about {
-            AreaAbout::FaceMiddle => fbox.mid(),
-            AreaAbout::Point(p) => p,
-        };
-        let p = face_properties_in(
-            k,
-            b,
-            f,
-            OrientType::Same,
-            accuracy,
-            origin,
-            area_estimate(&fbox),
-            0.0,
-            flags,
-            false,
-        )?;
-        // |area|, as `SmApiFaceComputeArea` takes it; the first moments flip with it
-        area += p.area.abs();
+        selected.push(f);
+    }
+    // Parallelize independent per-face area integrations when all selected faces already hold
+    // their UV trims (no lazy trim mutations on `b`), accumulating in exact face order.
+    if selected.len() >= FACES_BESIDE
+        && !crate::beside::declines(k)
+        && selected.iter().all(|&f| face_trims_present(b, f))
+    {
+        let read: &Brep = b;
+        if let Some(made) = crate::beside::work_beside_nesting(k, selected.len(), |wk, i| {
+            let Some(&f) = selected.get(i) else {
+                return Err(SolidError::invalid_input(
+                    "mass::integrator::faces_area_about",
+                    "face index out of bounds",
+                ));
+            };
+            face_area_term(
+                wk,
+                &mut QueryTopology::Prepared(read),
+                f,
+                accuracy,
+                about,
+                first,
+                flags,
+            )
+        }) {
+            let mut area = 0.0;
+            let mut sum = Vec3::ZERO;
+            for (res, counted) in made {
+                k.work_counters.add_counted(&counted);
+                let (a, m) = res?;
+                area += a;
+                if first {
+                    sum += m;
+                }
+            }
+            return Ok((area, sum));
+        }
+    }
+    let mut area = 0.0;
+    let mut sum = Vec3::ZERO;
+    for f in selected {
+        let (a, m) = face_area_term(k, b, f, accuracy, about, first, flags)?;
+        area += a;
         if first {
-            let sign = if p.area < 0.0 { -1.0 } else { 1.0 };
-            let [first_moments, ..] = p.moments;
-            sum += first_moments * sign;
+            sum += m;
         }
     }
     Ok((area, sum))
@@ -4926,6 +5279,7 @@ mod tests {
             accuracy: 1e-10,
             scale: &scale,
             polynomial: false,
+            v_knots: &[],
         };
         let trim = Curve::from(crate::curve::line::Line::from_points(
             Point3::new(0.5, f64::NAN, 0.0),
@@ -5882,6 +6236,112 @@ mod tests {
             // the `&mut` form still makes the trim and measures
             estimated(&k, &mut b, &request).unwrap();
             assert_eq!(missing_uv_trim(&b, None).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn estimated_with_bounds_matches_tight_bounding_box() {
+        let mut k = Kernel::default();
+        let store = no_attributes();
+        let attrs = PropertyAttributes {
+            store: &store,
+            key_of: &|_| ObjectKey(0),
+        };
+        let request = MassPropertyRequest::centroidal();
+        for mut b in curved_bodies(&mut k) {
+            let (m, bbox) =
+                brep_mass_properties_estimated_with_bounds(&k, &mut b, 1e-8, &request, &attrs)
+                    .unwrap();
+            let exact = qbrep::calculate_tight_bounding_box(&k, &mut b).unwrap();
+            assert_eq!(bbox.min(), exact.min());
+            assert_eq!(bbox.max(), exact.max());
+            let m2 = brep_mass_properties_estimated(&k, &mut b, 1e-8, &request, &attrs).unwrap();
+            assert_eq!(m, m2);
+        }
+    }
+
+    #[test]
+    fn face_mass_memo_matches_uncached_bit_for_bit() {
+        let mut k1 = Kernel::default();
+        let store = no_attributes();
+        let attrs = PropertyAttributes {
+            store: &store,
+            key_of: &|_| ObjectKey(0),
+        };
+        let request = MassPropertyRequest::centroidal();
+        for mut b in curved_bodies(&mut k1) {
+            let mut b_fresh = b.clone_standing_for_self().unwrap();
+            let uncached =
+                brep_mass_properties_estimated(&k1, &mut b, 1e-8, &request, &attrs).unwrap();
+            // Second run on the same kernel hits `FaceMassMemo` for every face.
+            let cached =
+                brep_mass_properties_estimated(&k1, &mut b, 1e-8, &request, &attrs).unwrap();
+            // Fresh kernel computes without any memo entries.
+            let k2 = Kernel::default();
+            let baseline =
+                brep_mass_properties_estimated(&k2, &mut b_fresh, 1e-8, &request, &attrs).unwrap();
+            assert_eq!(cached.area.to_bits(), uncached.area.to_bits());
+            assert_eq!(cached.volume.to_bits(), uncached.volume.to_bits());
+            assert_eq!(cached.centroid.x.to_bits(), uncached.centroid.x.to_bits());
+            assert_eq!(cached.centroid.y.to_bits(), uncached.centroid.y.to_bits());
+            assert_eq!(cached.centroid.z.to_bits(), uncached.centroid.z.to_bits());
+            assert_eq!(cached.area.to_bits(), baseline.area.to_bits());
+            assert_eq!(cached.volume.to_bits(), baseline.volume.to_bits());
+            assert_eq!(cached, baseline);
+
+            // Also verify parallel + memoized `faces_area_about` matches fresh uncached bits.
+            let area_uncached = brep_area_about(&k1, &mut b, 1e-8, AreaAbout::FaceMiddle).unwrap();
+            let area_cached = brep_area_about(&k1, &mut b, 1e-8, AreaAbout::FaceMiddle).unwrap();
+            let area_fresh =
+                brep_area_about(&k2, &mut b_fresh, 1e-8, AreaAbout::FaceMiddle).unwrap();
+            assert_eq!(area_cached.to_bits(), area_uncached.to_bits());
+            assert_eq!(area_cached.to_bits(), area_fresh.to_bits());
+
+            // Verify tolerance-only changes (as in `tighten_wide_tolerances`) still hit
+            // `FaceMassMemo` and match an uncached fresh kernel bit-for-bit.
+            let mut b_tol = b.clone_standing_for_self().unwrap();
+            let new_tol = b_tol.tolerance() * 0.5;
+            b_tol.set_tolerance(new_tol);
+            for f in b_tol.face_list().to_vec() {
+                if let Ok(fr) = b_tol.face_mut(f) {
+                    fr.tolerance = new_tol;
+                }
+            }
+            for e in b_tol.edge_list().to_vec() {
+                if let Ok(er) = b_tol.edge_mut(e) {
+                    er.tolerance = new_tol;
+                }
+            }
+            let entries_before = k1
+                .caches
+                .typed_memos
+                .get::<FaceMassMemo>()
+                .lock()
+                .unwrap()
+                .entries
+                .len();
+            let cached_tol =
+                brep_mass_properties_estimated(&k1, &mut b_tol, 1e-8, &request, &attrs).unwrap();
+            let entries_after = k1
+                .caches
+                .typed_memos
+                .get::<FaceMassMemo>()
+                .lock()
+                .unwrap()
+                .entries
+                .len();
+            assert_eq!(
+                entries_after, entries_before,
+                "tolerance-only heal must hit FaceMassMemo"
+            );
+            let mut b_tol_fresh = b_tol.clone_standing_for_self().unwrap();
+            let k3 = Kernel::default();
+            let fresh_tol =
+                brep_mass_properties_estimated(&k3, &mut b_tol_fresh, 1e-8, &request, &attrs)
+                    .unwrap();
+            assert_eq!(cached_tol, fresh_tol);
+            assert_eq!(cached_tol.area.to_bits(), baseline.area.to_bits());
+            assert_eq!(cached_tol.volume.to_bits(), baseline.volume.to_bits());
         }
     }
 }

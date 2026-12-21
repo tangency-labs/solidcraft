@@ -39,9 +39,9 @@ fn trims(face: &TrimFace<'_>, sampled: bool) -> Result<Vec<Vec<Curve2>>, String>
     let (record, bare) = sheet(face)?;
     let mut arrays = crate::import::arrays_with_bare_uses(&record, &bare).map_err(|e| e.to_string())?;
     let import = |a: &crate::import::Arrays| crate::Brep::from_arrays(a).map_err(|e| e.to_string());
-    let mut body = import(&arrays)?;
+    let body = import(&arrays)?;
     if cover_gaps(&body, face, &bare, &mut arrays)? {
-        body = import(&arrays)?;
+        crate::core::update_sheet_edge_tolerances(body.core(), &arrays).map_err(|e| e.to_string())?;
     }
     // SMLib's trims are made by dropping each edge onto the surface, and an edge that lies farther
     // off it than its tolerance never drops well enough: each span fails its test again at every

@@ -161,6 +161,15 @@ pub struct Caches {
     /// layer (the offset's sampled nets, `offset::construction::sheets::SampledNetMemo`, which
     /// this base layer cannot name). Clearing it changes no result, only speed.
     pub(crate) layer_memo: Arc<Mutex<Option<Box<dyn std::any::Any + Send>>>>,
+    /// Not upstream: the memos modules above the kernel's base keep here, one per type
+    /// ([`TypedMemos`]), so the base names none of their types (solidcore/layers.toml): the
+    /// certified curve-to-face gap bounds (`query::curve_surface_gap`), reused across healing
+    /// passes and checks, the orientations the 3D walk of a face loop found
+    /// (`geom::check_memo`), and the per-face mass-property summands
+    /// (`mass::integrator::properties`), so unchanged faces between read and healed bodies
+    /// reuse their exact summands bit-for-bit. Shared as [`Self::uv_drop_memo`] is. Off when
+    /// [`Kernel::memoize_curve_caches`] is false; clearing it changes no result.
+    pub(crate) typed_memos: TypedMemos,
     /// Not upstream (#18166): whether a lazily built UV trim raises its edge's tolerance by
     /// the trim's proved distance from the edge (`topology::edgeuse::p3::trim_raise_distance`),
     /// as it does by default, or by upstream's sampled distance, as a file's translation asks
@@ -225,6 +234,7 @@ impl Default for Caches {
             uv_drop_memo: Arc::default(),
             face_box_memo: Arc::default(),
             layer_memo: Arc::default(),
+            typed_memos: TypedMemos::default(),
             prove_lazy_trim_raise: true,
             hold_trim_raise: Cell::new(false),
             refit_raising_trims: Cell::new(false),
@@ -255,13 +265,67 @@ impl Caches {
     }
 }
 
+/// Not upstream: memos of modules above the kernel's base ([`Caches::typed_memos`]), one per
+/// type, each made empty on its first use ([`TypedMemos::get`]). The base so keeps and shares
+/// them without naming their types. A clone holds the same memos: what a kernel holding
+/// either keeps, both read.
+#[derive(Clone, Default)]
+pub(crate) struct TypedMemos(
+    Arc<
+        std::sync::RwLock<
+            std::collections::HashMap<std::any::TypeId, Arc<dyn std::any::Any + Send + Sync>>,
+        >,
+    >,
+);
+
+impl std::fmt::Debug for TypedMemos {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let memos = self
+            .0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        write!(f, "TypedMemos({} memos)", memos.len())
+    }
+}
+
+impl TypedMemos {
+    /// The memo of type `M`, made empty on its first use. A panic elsewhere while the map was
+    /// held left only whole memos in it (each insert is one), so the map is read on.
+    pub(crate) fn get<M: Default + Send + 'static>(&self) -> Arc<Mutex<M>> {
+        let id = std::any::TypeId::of::<Mutex<M>>();
+        let kept = self
+            .0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&id)
+            .cloned();
+        if let Some(Ok(memo)) = kept.map(Arc::downcast::<Mutex<M>>) {
+            return memo;
+        }
+        let mut memos = self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let slot = memos
+            .entry(id)
+            .or_insert_with(|| Arc::new(Mutex::new(M::default())));
+        if let Ok(memo) = Arc::clone(slot).downcast::<Mutex<M>>() {
+            return memo;
+        }
+        // (never: a slot is keyed by its own type; an empty memo changes no result)
+        let memo = Arc::new(Mutex::new(M::default()));
+        *slot = Arc::clone(&memo) as Arc<dyn std::any::Any + Send + Sync>;
+        memo
+    }
+}
+
 /// How many counters [`WorkCounters`] holds.
-const COUNTERS: usize = 84;
+const COUNTERS: usize = 85;
 
 /// Counts taken from a kernel's [`WorkCounters`] ([`WorkCounters::take_counted`]): each
 /// counter that was not zero, by its place in the struct, with its count. Kept per answer
 /// worked out beside the caller (`crate::beside`), so it holds only what that work counted.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Counted(Vec<(u8, u64)>);
 
 /// Counts of the work done by the steps of a boolean, a blend or a tight box whose cost once
@@ -352,6 +416,7 @@ pub struct WorkCounters {
     intersection_trims_carried: Cell<u64>,
     edge_tight_box_solves: Cell<u64>,
     fit_gap_calcs: Cell<u64>,
+    edge_face_gap_samples: Cell<u64>,
     ball_sections: Cell<u64>,
     geometry_owner_visits: Cell<u64>,
     blend_knot_line_checks: Cell<u64>,
@@ -1003,6 +1068,14 @@ impl WorkCounters {
         self.fit_gap_calcs.get()
     }
 
+    /// Largest edge/face gap samples taken anew (not read from the kernel's fit-gap memo), by
+    /// the walk of a check or tolerance update or by its prewarm beside it, so a test can check
+    /// that each is taken once.
+    #[must_use]
+    pub fn edge_face_gap_samples(&self) -> u64 {
+        self.edge_face_gap_samples.get()
+    }
+
     /// Ball sections solved square to a blended edge
     /// (`blend::fillet_executive::session::ball_regular::ball_section_at`), so a test can
     /// check how many the refusals before a blend's construction solve per edge. Not the
@@ -1138,6 +1211,7 @@ impl WorkCounters {
         self.intersection_trims_carried.set(0);
         self.edge_tight_box_solves.set(0);
         self.fit_gap_calcs.set(0);
+        self.edge_face_gap_samples.set(0);
         self.ball_sections.set(0);
         self.geometry_owner_visits.set(0);
         self.blend_knot_line_checks.set(0);
@@ -1189,6 +1263,12 @@ impl WorkCounters {
     pub(crate) fn add_fit_gap_calc(&self) {
         self.fit_gap_calcs
             .set(self.fit_gap_calcs.get().saturating_add(1));
+    }
+
+    /// Counts one largest edge/face gap sample taken anew.
+    pub(crate) fn add_edge_face_gap_sample(&self) {
+        self.edge_face_gap_samples
+            .set(self.edge_face_gap_samples.get().saturating_add(1));
     }
 
     /// Counts one intersection of a blend's section with a face.
@@ -1564,6 +1644,7 @@ impl WorkCounters {
             intersection_trims_carried,
             edge_tight_box_solves,
             fit_gap_calcs,
+            edge_face_gap_samples,
             ball_sections,
             geometry_owner_visits,
             blend_knot_line_checks,
@@ -1650,6 +1731,7 @@ impl WorkCounters {
             intersection_trims_carried,
             edge_tight_box_solves,
             fit_gap_calcs,
+            edge_face_gap_samples,
             ball_sections,
             geometry_owner_visits,
             blend_knot_line_checks,
@@ -2096,7 +2178,8 @@ impl CancelToken {
     /// [`Self::after_polls`], [`Self::with_fuel`], or a proof observer), here or in a token
     /// it was joined with: work polled on several threads at once would count its polls in
     /// another order, so such work runs on one thread.
-    pub(crate) fn counts_polls(&self) -> bool {
+    #[must_use]
+    pub fn counts_polls(&self) -> bool {
         self.polls.is_some()
             || self.proof_observer.is_some()
             || self.also.as_deref().is_some_and(CancelToken::counts_polls)
@@ -2468,6 +2551,7 @@ pub struct SharedMemos {
     fit_gap_memo: Arc<Mutex<crate::topology::edgeuse::p3::FitGapMemo>>,
     uv_drop_memo: Arc<Mutex<crate::topology::edgeuse::p3::UvDropMemo>>,
     face_box_memo: Arc<Mutex<crate::query::face::bounds_memo::FaceBoxMemo>>,
+    typed_memos: TypedMemos,
 }
 
 impl Clone for SharedMemos {
@@ -2481,6 +2565,7 @@ impl Clone for SharedMemos {
             fit_gap_memo: Arc::clone(&self.fit_gap_memo),
             uv_drop_memo: Arc::clone(&self.uv_drop_memo),
             face_box_memo: Arc::clone(&self.face_box_memo),
+            typed_memos: self.typed_memos.clone(),
         }
     }
 }
@@ -2498,6 +2583,7 @@ impl Kernel {
             fit_gap_memo: Arc::clone(&self.caches.fit_gap_memo),
             uv_drop_memo: Arc::clone(&self.caches.uv_drop_memo),
             face_box_memo: Arc::clone(&self.caches.face_box_memo),
+            typed_memos: self.caches.typed_memos.clone(),
         }
     }
 
@@ -2511,6 +2597,7 @@ impl Kernel {
         self.caches.fit_gap_memo = Arc::clone(&memos.fit_gap_memo);
         self.caches.uv_drop_memo = Arc::clone(&memos.uv_drop_memo);
         self.caches.face_box_memo = Arc::clone(&memos.face_box_memo);
+        self.caches.typed_memos = memos.typed_memos.clone();
     }
 
     /// Diagnostic `(entries, hits, misses)` of the per-face tight bounding-box memo (#25037).
@@ -2538,15 +2625,21 @@ impl Kernel {
                 fit_gap_memo: Arc::clone(&k.caches.fit_gap_memo),
                 uv_drop_memo: Arc::clone(&k.caches.uv_drop_memo),
                 face_box_memo: Arc::clone(&k.caches.face_box_memo),
+                // (the offset's sampled nets: a view starts empty, as upstream's)
+                layer_memo: Arc::default(),
+                typed_memos: k.caches.typed_memos.clone(),
                 // (shared with the parent, as the fit gaps: a hit is what working it out gives)
                 curve_analysis: Arc::clone(&k.caches.curve_analysis),
                 prove_lazy_trim_raise: k.caches.prove_lazy_trim_raise,
+                hold_trim_raise: Cell::new(false),
+                refit_raising_trims: Cell::new(false),
                 // (a boolean's workers build trims as the boolean does)
                 refit_loose_trims: Cell::new(k.caches.refit_loose_trims.get()),
+                cover_across_sweeps: Cell::new(false),
+                cover_spline_by_analytic: Cell::new(false),
                 close_trim_proofs_at_largest_gap: Cell::new(
                     k.caches.close_trim_proofs_at_largest_gap.get(),
                 ),
-                ..Caches::default()
             },
             context: context.metadata_copy(),
             upstream_ub_passed: Vec::new(),

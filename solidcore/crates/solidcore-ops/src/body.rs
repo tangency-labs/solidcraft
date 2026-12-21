@@ -459,6 +459,26 @@ impl BodyGuard<'_> {
         }
     }
 
+    /// The B-rep for a measurement that puts back what it writes
+    /// ([`crate::session::measure_body_in_place`], a check run under a local rollback it
+    /// always refuses): handed to `run` as any mutable access hands it out, but the proof, the
+    /// template, the kept ray structure and the edit count stay where the B-rep's stamps
+    /// ([`Brep::write_stamps`]) show it as it came in, as a read leaves them. Where `run` left
+    /// a write or unwound, they are dropped as any mutable access drops them.
+    pub(crate) fn measure<T>(&mut self, run: impl FnOnce(&mut Brep) -> T) -> T {
+        use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+        let held = &mut *self.0;
+        let before = held.brep.write_stamps();
+        let r = catch_unwind(AssertUnwindSafe(|| run(&mut held.brep)));
+        if r.is_err() || held.brep.write_stamps() != before {
+            held.outward = None;
+            held.primitive = None;
+            held.rays = None;
+            held.edits = held.edits.wrapping_add(1);
+        }
+        r.unwrap_or_else(|p| resume_unwind(p))
+    }
+
     /// The B-rep for a ray fire, with the slot of its kept search structure ([`RayCache`]): the
     /// proof and the template dropped, as any mutable access drops them, the kept structure
     /// kept (#24499).
@@ -1274,6 +1294,52 @@ impl Expect {
             valid: false,
             judge: None,
         })
+    }
+
+    /// [`Expect::of_unless_held`] when the caller only wants the `Expect` verdict and discards any
+    /// copied B-rep: checks `is_manifold_solid` and any held outward proof directly on `&Brep`,
+    /// cloning only when `is_outward_solid` must actually be evaluated.
+    ///
+    /// The expectation is of `body` as it was when the caller copied it, `seen` its edit count
+    /// then ([`BodyGuard::edits`]): `None` when the body has been open to change since, so a
+    /// result is never held to the contract of another B-rep than the one it was made from.
+    ///
+    /// # Errors
+    /// As [`Expect::of`].
+    pub(crate) fn of_readonly_unless_held(
+        k: &mut Kernel,
+        body: &Body,
+        proof: Option<&Proof>,
+        seen: u64,
+    ) -> solidcore::Result<Option<Expect>> {
+        let mut copy = {
+            let g = body.lock();
+            if g.edits() != seen {
+                return Ok(None);
+            }
+            if !is_manifold_solid(&g)? {
+                return Ok(Some(Expect {
+                    solid: false,
+                    touching: false,
+                    valid: false,
+                    judge: None,
+                }));
+            }
+            let held_outward = proof
+                .and_then(|p| p.outward.as_ref())
+                .is_some_and(|o| o.holds(k))
+                || g.proof().outward.as_ref().is_some_and(|o| o.holds(k));
+            if held_outward {
+                return Ok(Some(Expect {
+                    solid: true,
+                    touching: false,
+                    valid: false,
+                    judge: None,
+                }));
+            }
+            brep_copy_mapped(k, &g)?.0
+        };
+        Self::of_unless_held(k, &mut copy, proof).map(Some)
     }
 
     /// What a result of an operation on `input` must be under `contract`. [`Contract::Closed`]:
@@ -2558,6 +2624,55 @@ mod tests {
                 hits >= rays.len(),
                 "{name}: {hits} hits of {} rays",
                 rays.len()
+            );
+        }
+    }
+
+    /// A check runs on the body's own B-rep and puts back everything it wrote there, so it
+    /// leaves the body as a read does: the proof and the kept ray structure stay, as do the
+    /// edit count and the stamp, and a result built on a copy taken before the check is still
+    /// installed. Also for a body the check fails.
+    #[test]
+    fn a_check_leaves_what_the_body_holds_beside_its_brep() {
+        let mut k = Kernel::default();
+        let rays = [([3.0, 4.0, 20.0], [0.0, 0.0, -1.0])];
+        for broken in [false, true] {
+            let mut b = united(&mut k);
+            let outward = prove(&mut k, &mut b).unwrap();
+            assert!(outward.is_some());
+            if broken {
+                let e0 = b.edge_list()[0];
+                b.edge_mut(e0).unwrap().tolerance = 1e-9;
+                let v0 = b.vertex_list()[0];
+                b.vertex_mut(v0).unwrap().point.x += 1e-3;
+            }
+            let body = Body::held(b, outward.filter(|_| !broken));
+            let order = body.own_order();
+            // a ray fire drops the proof like any mutable access: put it back beside the rays
+            let proof = body.lock().proof();
+            body.fire_rays(&order, &rays).unwrap();
+            body.lock().keep_proof(proof);
+            assert!(body.keeps_rays());
+            assert_eq!(body.holds_proof(), !broken);
+            let (copy, seen) = body.copy_counted().unwrap();
+            let stamp = body.stamp();
+            let report = body.check(crate::check::CheckLevel::All).unwrap();
+            assert_eq!(report.is_valid(), !broken, "{report:?}");
+            assert_eq!(
+                body.stamp(),
+                stamp,
+                "broken {broken}: the check moved the stamp"
+            );
+            assert!(
+                body.keeps_rays(),
+                "broken {broken}: the check dropped the rays"
+            );
+            assert!(body.kept_rays_fit(), "broken {broken}");
+            assert_eq!(body.holds_proof(), !broken, "broken {broken}: the proof");
+            assert_eq!(body.check(crate::check::CheckLevel::All).unwrap(), report);
+            assert!(
+                body.take_from_unchanged(&copy, seen),
+                "broken {broken}: a check refused the result built on the copy"
             );
         }
     }

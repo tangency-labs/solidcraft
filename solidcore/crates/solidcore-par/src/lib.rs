@@ -46,11 +46,28 @@ fn pool() -> Option<&'static dyn Pool> {
     POOL.get().copied()
 }
 
-/// The cores this process may use (`available_parallelism`, 1 where unknown), asked once.
+/// The cores this process may use (`available_parallelism`, capped by `RAYON_NUM_THREADS` when
+/// set and positive, 1 where unknown), asked once. Respecting `RAYON_NUM_THREADS` prevents
+/// `beside`'s persistent pool from spawning 20+ threads and 20+ thread-local cache/heap arenas
+/// when the caller pins a worker to fewer cores (e.g. 2-4 core engine workers).
 #[cfg(not(target_arch = "wasm32"))]
 fn cores() -> usize {
     static CORES: OnceLock<usize> = OnceLock::new();
-    *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, usize::from))
+    *CORES.get_or_init(|| {
+        let avail = std::thread::available_parallelism().map_or(1, usize::from);
+        let env_cap = std::env::var("RAYON_NUM_THREADS")
+            .ok()
+            .and_then(|s| parse_thread_cap(&s));
+        match env_cap {
+            Some(cap) => avail.min(cap).max(1),
+            None => avail.max(1),
+        }
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_thread_cap(s: &str) -> Option<usize> {
+    s.trim().parse::<usize>().ok().filter(|&n| n > 0)
 }
 
 /// How many copies of a call's work [`run`] runs at once from the current thread: the installed
@@ -254,6 +271,16 @@ mod tests {
         } else {
             here + deep(depth - 1)
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn parse_thread_cap_handles_valid_and_invalid_values() {
+        assert_eq!(parse_thread_cap("4"), Some(4));
+        assert_eq!(parse_thread_cap(" 2 "), Some(2));
+        assert_eq!(parse_thread_cap("0"), None);
+        assert_eq!(parse_thread_cap(""), None);
+        assert_eq!(parse_thread_cap("abc"), None);
     }
 
     #[cfg(not(target_arch = "wasm32"))]

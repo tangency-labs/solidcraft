@@ -435,6 +435,27 @@ pub trait ManifoldIntersector {
         faceuse: FaceuseId,
         original_region: Option<RegionId>,
     ) -> Result<MadeFaceuse>;
+    /// [`Self::make_faceuse`] reusing precomputed read-only surface copies and UV trim checks.
+    #[allow(clippy::too_many_arguments)]
+    fn make_faceuse_precomputed(
+        &mut self,
+        kernels: &mut BooleanKernels<'_>,
+        primary: &mut Brep,
+        other: &mut Brep,
+        attributes: &mut AttributeStore,
+        faceuse: FaceuseId,
+        original_region: Option<RegionId>,
+        _precomputed: Option<&mut crate::boolean::merge::p2::MakeFaceusePrecomputed>,
+    ) -> Result<MadeFaceuse> {
+        self.make_faceuse(
+            kernels,
+            primary,
+            other,
+            attributes,
+            faceuse,
+            original_region,
+        )
+    }
     /// `DeleteFaces(sDelFaces,&sKeepAsWires)`; the wire list is non-null even empty.
     fn delete_faces(
         &mut self,
@@ -2811,6 +2832,7 @@ fn make_other_faces(
     operation: BooleanOperation,
     faces: &Faces,
 ) -> Result<()> {
+    const BATCH: usize = 32;
     let (_, mated_other_edges) = intersector.common_edges(primary, other)?;
     let initial_mated: BTreeSet<EdgeId> = mated_other_edges.into_iter().collect();
     let seeds = outer_disjoint_seeds(other, &faces.other_keep, &initial_mated)?;
@@ -2836,12 +2858,35 @@ fn make_other_faces(
         }
     }
 
+    let copies_faces = matches!(
+        operation,
+        BooleanOperation::Union
+            | BooleanOperation::Intersection
+            | BooleanOperation::Difference
+            | BooleanOperation::PartialMerge
+            | BooleanOperation::Merge
+            | BooleanOperation::ExclusiveOr
+            | BooleanOperation::Slice
+    );
+    let mut precomputed = crate::boolean::merge::p2::MakeFaceusePrecomputed::default();
     let mut copied_faces: BTreeSet<FaceId> = BTreeSet::new();
     let mut region_splits: BTreeMap<RegionId, Vec<(usize, OtherRegionSplit)>> = BTreeMap::new();
     let mut split_epoch = 0usize;
     let mut all_opaque = false;
 
-    for &f in &faces.other_keep {
+    // Bound the lookahead even on a large merge. Move each prepared surface
+    // directly into its destination as the serial merge advances.
+    for (index, &f) in faces.other_keep.iter().enumerate() {
+        if copies_faces && index % BATCH == 0 && !crate::beside::declines(kernels.primary) {
+            let end = (index + BATCH).min(faces.other_keep.len());
+            if let Some(batch) = faces.other_keep.get(index..end) {
+                precomputed = crate::boolean::merge::p2::precompute_other_faces(
+                    kernels.primary,
+                    other,
+                    batch,
+                )?;
+            }
+        }
         let (fu1, fu2) = face::faceuses(other, f)?;
         let [fu1, fu2] = [fu1, fu2].map(|fu| {
             linked(
@@ -2893,17 +2938,16 @@ fn make_other_faces(
         } else {
             bp::regions(primary, None)?.len()
         };
-        let made = if matches!(
-            operation,
-            BooleanOperation::Union
-                | BooleanOperation::Intersection
-                | BooleanOperation::Difference
-                | BooleanOperation::PartialMerge
-                | BooleanOperation::Merge
-                | BooleanOperation::ExclusiveOr
-                | BooleanOperation::Slice
-        ) {
-            intersector.make_faceuse(kernels, primary, other, attributes, fu1, original)?
+        let made = if copies_faces {
+            intersector.make_faceuse_precomputed(
+                kernels,
+                primary,
+                other,
+                attributes,
+                fu1,
+                original,
+                Some(&mut precomputed),
+            )?
         } else {
             MadeFaceuse::default()
         };

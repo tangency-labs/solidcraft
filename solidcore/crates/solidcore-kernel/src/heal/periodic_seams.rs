@@ -232,6 +232,30 @@ impl ToleranceSnapshot {
 
         true
     }
+
+    /// Checks directly on `b` (for topology-preserving in-place candidates) that no
+    /// tolerance grew or became NaN.
+    fn verify_in_place(&self, b: &Brep) -> bool {
+        for &(f, before) in &self.faces {
+            let Ok(rec) = b.face(f) else { return false };
+            if rec.tolerance > before || rec.tolerance.is_nan() {
+                return false;
+            }
+        }
+        for &(e, before) in &self.edges {
+            let Ok(rec) = b.edge(e) else { return false };
+            if rec.tolerance > before || rec.tolerance.is_nan() {
+                return false;
+            }
+        }
+        for &(v, before) in &self.vertices {
+            let Ok(rec) = b.vertex(v) else { return false };
+            if rec.tolerance > before || rec.tolerance.is_nan() {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 /// Repairs periodic-surface seam defects on `b` (`SmFace::Test #36`, `#29`, `#31`, and
@@ -329,16 +353,13 @@ fn heal_seams_of(
     let mut out = PeriodicSeamHealed::default();
     let initial_faces = faces.to_vec();
     let mut classify_cache = CurveOnClassifyCache::default();
-    let mut detect_snap: Option<Brep> = None;
 
     for f in initial_faces {
         k.check_cancelled(OP)?;
         if b.face(f).is_err() || b.face(f)?.surface.is_none() {
             continue;
         }
-        let Some(problem_dirs) =
-            face_seam_problem_dirs(k, b, f, &mut classify_cache, &mut detect_snap)?
-        else {
+        let Some(problem_dirs) = face_seam_problem_dirs(k, b, f, &mut classify_cache)? else {
             continue;
         };
         if !can_edit_surface(b.face(f)?.surface.as_ref()) {
@@ -346,19 +367,9 @@ fn heal_seams_of(
             continue;
         }
 
-        detect_snap = None;
         classify_cache = CurveOnClassifyCache::default();
-        match heal_face_seams(
-            k,
-            b,
-            f,
-            problem_dirs,
-            plans,
-            &mut classify_cache,
-            &mut detect_snap,
-        )? {
+        match heal_face_seams(k, b, f, problem_dirs, plans, &mut classify_cache)? {
             Ok((kind, created)) => {
-                detect_snap = None;
                 classify_cache = CurveOnClassifyCache::default();
                 out.healed_faces.push(HealedSeamFace {
                     face: f,
@@ -381,10 +392,9 @@ fn heal_seams_of(
 /// Returns which periodic direction(s) of `f` have seam or vertex-sector problems, or `None` if clean.
 fn face_seam_problem_dirs(
     k: &Kernel,
-    b: &Brep,
+    b: &mut Brep,
     f: FaceId,
     cache: &mut CurveOnClassifyCache,
-    detect_snap: &mut Option<Brep>,
 ) -> Result<Option<SurfParamType>> {
     let Some(surface) = b.face(f)?.surface.as_ref() else {
         return Ok(None);
@@ -417,7 +427,7 @@ fn face_seam_problem_dirs(
         || has_dir(check.problem.near_miss, SurfParamType::V);
 
     if !(prob_u && prob_v) {
-        let (vu_u, vu_v) = face_vertexuses_missing_seam(k, b, f, detect_snap)?;
+        let (vu_u, vu_v) = face_vertexuses_missing_seam(k, b, f)?;
         prob_u |= vu_u;
         prob_v |= vu_v;
     }
@@ -425,36 +435,35 @@ fn face_seam_problem_dirs(
     Ok(sp_opt(prob_u, prob_v))
 }
 
-fn face_vertexuses_missing_seam(
-    k: &Kernel,
-    b: &Brep,
-    f: FaceId,
-    detect_snap: &mut Option<Brep>,
-) -> Result<(bool, bool)> {
+fn face_vertexuses_missing_seam(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<(bool, bool)> {
     let vus = face_vertexuses(b, f)?;
     if vus.is_empty() {
         return Ok((false, false));
     }
-    let snap = detect_snap.get_or_insert_with(|| b.clone_sharing_surface_caches());
-    let mut points = tvu::UvPoints::default();
-    let mut u = false;
-    let mut v = false;
-    for vu in vus {
-        if let Some(m) = ignored(tvu::is_sector_missing_seam_with(
-            k,
-            snap,
-            vu,
-            true,
-            &mut points,
-        ))? {
-            u |= m.u;
-            v |= m.v;
-            if u && v {
-                break;
+    b.with_local_rollback(
+        |b| {
+            let mut points = tvu::UvPoints::default();
+            let mut u = false;
+            let mut v = false;
+            for vu in vus {
+                if let Some(m) = ignored(tvu::is_sector_missing_seam_with(
+                    k,
+                    b,
+                    vu,
+                    true,
+                    &mut points,
+                ))? {
+                    u |= m.u;
+                    v |= m.v;
+                    if u && v {
+                        break;
+                    }
+                }
             }
-        }
-    }
-    Ok((u, v))
+            Ok((u, v))
+        },
+        |_| false,
+    )
 }
 
 fn face_vertexuses(b: &Brep, f: FaceId) -> Result<Vec<VertexuseId>> {
@@ -528,17 +537,54 @@ fn heal_face_seams(
     problem_dirs: SurfParamType,
     plans: Plans,
     cache: &mut CurveOnClassifyCache,
-    detect_snap: &mut Option<Brep>,
 ) -> Result<std::result::Result<(SeamHealKind, Vec<FaceId>), SeamRefusal>> {
-    let res = b.with_rollback(
-        |b| heal_face_seams_inner(k, b, f, problem_dirs, plans, cache, detect_snap),
-        |res| matches!(res, Ok(Ok(_))),
-    );
+    let res = if problem_dirs == SurfParamType::Both {
+        // Both directions: the first direction's edit is put back when the second refuses, so
+        // observers hear of either only once both are kept.
+        let kept = |res: &Result<_>| matches!(res, Ok(Ok(_)));
+        holding_notifications(
+            k,
+            |k| {
+                if plans == Plans::MoveOnly {
+                    b.with_local_rollback(
+                        |b| heal_face_seams_inner(k, b, f, problem_dirs, plans, cache),
+                        kept,
+                    )
+                } else {
+                    b.with_rollback(
+                        |b| heal_face_seams_inner(k, b, f, problem_dirs, plans, cache),
+                        kept,
+                    )
+                }
+            },
+            kept,
+        )
+    } else {
+        // Single direction: `heal_face_direction` only mutates `b` atomically on a verified win.
+        heal_face_seams_inner(k, b, f, problem_dirs, plans, cache)
+    };
     if matches!(res, Ok(Err(_))) {
-        *detect_snap = None;
         *cache = CurveOnClassifyCache::default();
     }
     res
+}
+
+/// Runs `edit` with the observers of `k`'s context held back
+/// ([`crate::geom::context::Context::open_candidate`]): their calls are delivered in order (or
+/// passed to an enclosing hold) when `keep` says so of the result, and dropped otherwise and
+/// when `edit` unwinds. For an edit made on the live B-rep that a rollback may still take back:
+/// observers must not hear of an edit that did not happen.
+fn holding_notifications<T>(
+    k: &mut Kernel,
+    edit: impl FnOnce(&mut Kernel) -> Result<T>,
+    keep: impl FnOnce(&Result<T>) -> bool,
+) -> Result<T> {
+    use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+    let held = k.context.open_candidate();
+    let out = catch_unwind(AssertUnwindSafe(|| edit(&mut *k)));
+    let kept = matches!(&out, Ok(r) if keep(r));
+    k.context.close_candidate(held, kept);
+    out.unwrap_or_else(|panic| resume_unwind(panic))
 }
 
 fn heal_face_seams_inner(
@@ -548,7 +594,6 @@ fn heal_face_seams_inner(
     problem_dirs: SurfParamType,
     plans: Plans,
     cache: &mut CurveOnClassifyCache,
-    detect_snap: &mut Option<Brep>,
 ) -> Result<std::result::Result<(SeamHealKind, Vec<FaceId>), SeamRefusal>> {
     let mut dirs = Vec::new();
     if has_dir(problem_dirs, SurfParamType::U) {
@@ -562,26 +607,26 @@ fn heal_face_seams_inner(
     let mut created_faces = Vec::new();
     let mut active_faces = vec![f];
 
-    for dir in dirs {
+    for (dir_idx, dir) in dirs.into_iter().enumerate() {
         let mut next_active = Vec::new();
         for &af in &active_faces {
             k.check_cancelled(OP)?;
             if b.face(af).is_err() {
                 continue;
             }
-            let Some(still) = face_seam_problem_dirs(k, b, af, cache, detect_snap)? else {
-                next_active.push(af);
-                continue;
-            };
-            if !has_dir(still, dir) {
-                next_active.push(af);
-                continue;
+            if dir_idx > 0 || af != f {
+                let Some(still) = face_seam_problem_dirs(k, b, af, cache)? else {
+                    next_active.push(af);
+                    continue;
+                };
+                if !has_dir(still, dir) {
+                    next_active.push(af);
+                    continue;
+                }
             }
-            *detect_snap = None;
             *cache = CurveOnClassifyCache::default();
             match heal_face_direction(k, b, af, dir, plans)? {
                 Ok((kind, new_faces)) => {
-                    *detect_snap = None;
                     *cache = CurveOnClassifyCache::default();
                     last_kind = kind;
                     next_active.push(af);
@@ -622,6 +667,62 @@ fn heal_face_direction(
 
     for (kind, step) in plans {
         k.check_cancelled(OP)?;
+        if b.naming() != NamingScheme::Unknown && matches!(&step, PlanStep::ReplaceSurface(_)) {
+            let trial_step = step.clone();
+            // The trial edits the live face and is always put back: observers never hear of it.
+            let trial_res = holding_notifications(
+                k,
+                |k| {
+                    b.with_local_rollback(
+                        |b| {
+                            let apply_res = edit_brep(k, b, |k, b, scope| {
+                                apply_plan_step(k, b, scope.env, f, trial_step)
+                            });
+                            match apply_res {
+                                Ok(_) => {}
+                                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                                Err(e) => return Ok(Err(e.to_string())),
+                            }
+                            if !tol_snap.verify_in_place(b) {
+                                return Ok(Err("tolerance would grow".into()));
+                            }
+                            verify_healed_faces(k, b, &[f], dir, &orig_local)
+                        },
+                        |_| false,
+                    )
+                },
+                |_| false,
+            );
+            match trial_res {
+                Ok(Ok(())) => {
+                    let created = holding_notifications(
+                        k,
+                        |k| {
+                            b.with_local_rollback(
+                                |b| {
+                                    edit_brep(k, b, |k, b, scope| {
+                                        apply_plan_step(k, b, scope.env, f, step)
+                                    })
+                                },
+                                Result::is_ok,
+                            )
+                        },
+                        Result::is_ok,
+                    )?;
+                    b.refresh_cached_topology();
+                    return Ok(Ok((kind, created)));
+                }
+                Ok(Err(why)) => {
+                    last_refusal = SeamRefusal::ValidationFailed(why);
+                    continue;
+                }
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(e) => {
+                    last_refusal = SeamRefusal::ValidationFailed(e.to_string());
+                    continue;
+                }
+            }
+        }
         let (mut cand, map) = brep_copy_mapped(k, b)?;
         let Some(EntityRef::Face(cf)) = map.get_at(Some(EntityRef::Face(f)))? else {
             continue;
@@ -657,11 +758,17 @@ fn heal_face_direction(
         match verify_healed_faces(k, &mut cand, &check_faces, dir, &orig_local) {
             Ok(Ok(())) => {
                 // Candidate passed all checks: apply the exact winning step to `b` atomically.
-                let created = b.with_rollback(
-                    |b| {
-                        edit_brep(k, b, |k, b, scope| {
-                            apply_plan_step(k, b, scope.env, f, step)
-                        })
+                let created = holding_notifications(
+                    k,
+                    |k| {
+                        b.with_rollback(
+                            |b| {
+                                edit_brep(k, b, |k, b, scope| {
+                                    apply_plan_step(k, b, scope.env, f, step)
+                                })
+                            },
+                            Result::is_ok,
+                        )
                     },
                     Result::is_ok,
                 )?;
@@ -835,15 +942,19 @@ fn local_failure_counts(
 
 fn capture_local_baseline(
     k: &mut Kernel,
-    b: &Brep,
+    b: &mut Brep,
     f: FaceId,
 ) -> Result<BTreeMap<FailureKey, usize>> {
-    let (mut snap, map) = brep_copy_mapped(k, b)?;
-    let Some(EntityRef::Face(sf)) = map.get_at(Some(EntityRef::Face(f)))? else {
-        return Ok(BTreeMap::new());
-    };
-    let edges = fp4::edges(&snap, sf, None, false, None)?;
-    local_failure_counts(k, &mut snap, &[sf], &edges)
+    if b.naming() == NamingScheme::Unknown {
+        let (mut snap, map) = brep_copy_mapped(k, b)?;
+        let Some(EntityRef::Face(sf)) = map.get_at(Some(EntityRef::Face(f)))? else {
+            return Ok(BTreeMap::new());
+        };
+        let edges = fp4::edges(&snap, sf, None, false, None)?;
+        return local_failure_counts(k, &mut snap, &[sf], &edges);
+    }
+    let edges = fp4::edges(b, f, None, false, None)?;
+    b.with_local_rollback(|b| local_failure_counts(k, b, &[f], &edges), |_| false)
 }
 
 fn verify_healed_faces(
@@ -2525,14 +2636,8 @@ mod tests {
         })
         .unwrap();
         assert_eq!(
-            face_seam_problem_dirs(
-                &k,
-                &torus,
-                tf,
-                &mut CurveOnClassifyCache::default(),
-                &mut None,
-            )
-            .unwrap(),
+            face_seam_problem_dirs(&k, &mut torus, tf, &mut CurveOnClassifyCache::default(),)
+                .unwrap(),
             Some(SurfParamType::Both)
         );
 
@@ -2563,5 +2668,154 @@ mod tests {
             combined.face_list().len(),
             faces_before + healed.created_faces.len()
         );
+    }
+
+    /// A partial torus whose face needs both seams moved, the V seam beyond repair (its
+    /// B-spline's V seam rows differ by 1e-11): the U repair succeeds and the V repair refuses.
+    /// The B-rep and the torus face.
+    fn torus_whose_v_seam_refuses(k: &mut Kernel) -> (Brep, FaceId) {
+        let mut torus = create_partial_torus(k, Point3::ZERO, 20.0, 5.0, 30.0, 210.0).unwrap();
+        introduce_near_miss_seam(
+            k,
+            &mut torus,
+            SurfParamType::U,
+            30.0_f64.to_radians() - 0.0004,
+            0.02,
+        );
+        introduce_near_miss_seam(k, &mut torus, SurfParamType::V, 0.0005, 0.02);
+        let tf = torus
+            .face_list()
+            .iter()
+            .copied()
+            .find(|&f| {
+                matches!(
+                    torus.face(f).unwrap().surface.as_ref().map(Surface::kind),
+                    Some(SurfaceKind::Torus(_))
+                )
+            })
+            .unwrap();
+        let surf = torus.face(tf).unwrap().surface.clone().unwrap();
+        let SurfaceKind::Torus(mut tor) = surf.into_kind() else {
+            panic!("expected torus");
+        };
+        tor.make_nurb(k).unwrap();
+        let mut bs = tor.base.base().clone();
+        bs.make_nurb().unwrap();
+        if let Ok(nurb) = bs.get_or_create_gw_nurb() {
+            let m = nurb.m();
+            for i in 0..=nurb.n() {
+                if let Ok(pt) = nurb.cpt_mut(i, m) {
+                    pt.z += 1e-11;
+                }
+            }
+        }
+        edit_brep(k, &mut torus, |k, b, scope| {
+            replace_surface_and_trims(k, b, scope.env, tf, Surface::from(bs))
+        })
+        .unwrap();
+        assert_ne!(torus.naming(), NamingScheme::Unknown);
+        assert_eq!(
+            face_seam_problem_dirs(k, &mut torus, tf, &mut CurveOnClassifyCache::default())
+                .unwrap(),
+            Some(SurfParamType::Both)
+        );
+        (torus, tf)
+    }
+
+    /// The face of a two-direction seam move ([`move_seams_of`], edited in place under a local
+    /// rollback) whose U repair succeeds and whose V repair refuses is left as it came in: the
+    /// baseline checks of the U repair, local rollbacks nested in the face's, keep its undo log.
+    #[test]
+    fn a_refused_v_seam_move_leaves_the_u_seam_as_it_was() {
+        let mut k = Kernel::default();
+        let (mut torus, tf) = torus_whose_v_seam_refuses(&mut k);
+        let face = |b: &Brep| {
+            let rec = b.face(tf).unwrap();
+            let trims: Vec<String> = fp4::edges(b, tf, None, false, None)
+                .unwrap()
+                .into_iter()
+                .flat_map(|e| b.edge(e).unwrap().edgeuses.clone())
+                .map(|eu| format!("{:?}", b.edgeuse(eu).unwrap().uv_trim_curve))
+                .collect();
+            // the surface up to its caches (a rolled-back edit leaves those empty, which is not
+            // a change of the face; its notification serial likewise)
+            let surface = format!("{:?}", rec.surface);
+            let shape = surface.split(", cache_slot:").next().unwrap_or_default();
+            format!("{shape} {:?} {trims:?}", rec.tolerance)
+        };
+        let before = face(&torus);
+        let moved = move_seams_of(&mut k, &mut torus, &[tf]).unwrap();
+        assert!(moved.healed_faces.is_empty());
+        assert_eq!(moved.refused_faces.len(), 1);
+        assert_eq!(moved.refused_faces[0].0, tf);
+        assert_eq!(
+            face(&torus),
+            before,
+            "the refused face kept its U seam move"
+        );
+    }
+
+    /// Observers hear of a seam move only once the face's repair is kept: a face whose U repair
+    /// succeeds and whose V repair refuses tells them of no edit (neither the in-place trials'
+    /// nor the U replay's), and a kept move tells them of the face's edit once (the trial's edit,
+    /// put back, is never announced).
+    #[test]
+    fn a_seam_move_notifies_only_the_edit_it_keeps() {
+        use crate::geom::object::NotifyOperation;
+        use crate::topology::brep::p3::topology_ref;
+        use crate::topology::edge::notification_test_support as callbacks;
+        let edits = |events: &std::sync::Arc<std::sync::Mutex<Vec<callbacks::Event>>>| {
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| e.callback == "user")
+                .filter(|e| {
+                    matches!(
+                        e.operation,
+                        NotifyOperation::PreEdit | NotifyOperation::PostEdit
+                    )
+                })
+                .map(|e| (e.operation, e.caller))
+                .collect::<Vec<_>>()
+        };
+
+        let mut k = Kernel::default();
+        let (mut torus, tf) = torus_whose_v_seam_refuses(&mut k);
+        let events = callbacks::install(&mut k.context);
+        let moved = move_seams_of(&mut k, &mut torus, &[tf]).unwrap();
+        assert_eq!(moved.refused_faces.len(), 1);
+        let heard = edits(&events);
+        assert!(heard.is_empty(), "a refused move was announced: {heard:?}");
+
+        let mut k = Kernel::default();
+        let mut cyl =
+            create_partial_cylinder(&mut k, Point3::ZERO, 10.0, 20.0, 15.0, 195.0).unwrap();
+        introduce_near_miss_seam(
+            &mut k,
+            &mut cyl,
+            SurfParamType::U,
+            15.0_f64.to_radians() - 0.0005,
+            0.02,
+        );
+        assert_ne!(cyl.naming(), NamingScheme::Unknown);
+        let events = callbacks::install(&mut k.context);
+        let faces = cyl.face_list().to_vec();
+        let moved = move_seams_of(&mut k, &mut cyl, &faces).unwrap();
+        assert_eq!(moved.healed_faces.len(), 1, "{moved:?}");
+        let face = moved.healed_faces[0].face;
+        let serial = cyl.notify_serial().expect("the move named the B-rep");
+        let face_ref = topology_ref(serial, EntityRef::Face(face));
+        let heard = edits(&events);
+        for operation in [NotifyOperation::PreEdit, NotifyOperation::PostEdit] {
+            let n = heard
+                .iter()
+                .filter(|&&e| e == (operation, face_ref))
+                .count();
+            assert_eq!(
+                n, 1,
+                "{operation:?} of the moved face heard {n} times: {heard:?}"
+            );
+        }
     }
 }

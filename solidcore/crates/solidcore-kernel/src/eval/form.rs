@@ -1001,6 +1001,7 @@ fn extent_raw(
     refused: &mut Option<EvalError>,
 ) -> Option<([f64; 2], [f64; 2])> {
     let eval = SurfaceEval::new(label).ok()?;
+    let project_starts = super::uv::Starts::default();
     let period = eval.domain().period;
     let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
     // The most any loop's angle goes back and forth round the axis: its box's width less its net
@@ -1041,7 +1042,8 @@ fn extent_raw(
             let curve = CurveEval::new(c).ok()?;
             // The point at `t` on the label, a periodic parameter unwrapped next to `near`.
             let at = |t: f64, near: Option<[f64; 2]>| -> Option<[f64; 2]> {
-                let mut q = eval.project(curve.point(t)?, near, f64::INFINITY)?;
+                let mut q =
+                    eval.project_with(&project_starts, curve.point(t)?, near, f64::INFINITY)?;
                 if let Some(p) = near {
                     for d in 0..2 {
                         if let Some(Some(per)) = period.get(d) {

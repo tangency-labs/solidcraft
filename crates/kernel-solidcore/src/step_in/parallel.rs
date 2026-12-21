@@ -406,7 +406,20 @@ pub(super) enum Healed {
 /// when the import already ran it ([`crate::tolerance_heal::heal_given_check`]; `None`: the heal
 /// runs it when it needs it).
 pub(super) fn heal(part: &Part, item: u64, own: Option<&crate::CheckFailure>) -> Healed {
+    // Release any transient `ops` kernel forms created on `part.body` (or on intermediate healed
+    // bodies) during multi-stage healing so read and healed bodies do not keep a second full
+    // `solidcore::Brep` copy alongside their `smlib` form after healing finishes.
+    let part_before_forms = part.body.kernel_forms_snapshot();
+    struct ReleasePartForms<'a>(&'a Body, crate::body::KernelFormMask);
+    impl Drop for ReleasePartForms<'_> {
+        fn drop(&mut self) {
+            self.0.release_kernel_forms_since(self.1);
+        }
+    }
+    let _release_part_forms = ReleasePartForms(&part.body, part_before_forms);
+
     let mut current_body = part.body.clone();
+    let mut current_before_forms = part_before_forms;
     let mut current_origin = part.face_origin.clone();
     let mut current_source: Vec<usize> = (0..part.face_origin.len()).collect();
     let mut summaries = Vec::new();
@@ -421,6 +434,8 @@ pub(super) fn heal(part: &Part, item: u64, own: Option<&crate::CheckFailure>) ->
                 ))));
             };
             summaries.push(heal.summary());
+            current_body.release_kernel_forms_since(current_before_forms);
+            current_before_forms = body.kernel_forms_snapshot();
             current_body = body;
             current_origin = origin;
             current_source = heal.face_source;
@@ -446,6 +461,8 @@ pub(super) fn heal(part: &Part, item: u64, own: Option<&crate::CheckFailure>) ->
                     ))));
                 };
                 summaries.push(cusp.summary());
+                current_body.release_kernel_forms_since(current_before_forms);
+                current_before_forms = body.kernel_forms_snapshot();
                 current_body = body;
                 current_origin = origin;
                 current_source = mapped_source;
@@ -481,6 +498,8 @@ pub(super) fn heal(part: &Part, item: u64, own: Option<&crate::CheckFailure>) ->
                     ))));
                 };
                 summaries.push(seam.summary());
+                current_body.release_kernel_forms_since(current_before_forms);
+                current_before_forms = body.kernel_forms_snapshot();
                 current_body = *body;
                 current_origin = origin;
                 current_source = mapped_source;
@@ -504,6 +523,7 @@ pub(super) fn heal(part: &Part, item: u64, own: Option<&crate::CheckFailure>) ->
         }
     }
 
+    current_body.release_kernel_forms_since(current_before_forms);
     if !any_kept {
         return Healed::NotKept;
     }
@@ -626,8 +646,8 @@ fn renumbered() -> Failure {
 /// The body SMLib makes of `record` as given, and the record's face each of its faces is.
 fn smlib_body(record: &solidcore_record::brep::Brep, enclosing_first: bool) -> std::result::Result<(Body, Vec<usize>, usize), Failure> {
     let failed = |e: KernelError| Failure { read: false, msg: e.to_string().trim_start_matches("the operation failed: ").to_string() };
-    let (brep, smlib_order) = crate::native::smlib_record_ordered_with(record, enclosing_first).map_err(failed)?;
-    let (canonical, body_order, prepared, exported) = brep.to_native_prepared().map_err(|e| failed(KernelError::Failed(e.to_string())))?;
+    let (brep, smlib_order, canonical, body_order, prepared, exported) =
+        crate::native::smlib_record_prepared_with(record, enclosing_first).map_err(failed)?;
     let body = Body::from_smlib_record(canonical).map_err(failed)?;
     if let Some(prepared) = prepared {
         // Kept as the body's SMLib form, as its first use would make it.
