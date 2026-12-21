@@ -14734,6 +14734,80 @@ fn issue_31831_viviani_cylinder_breakout_near_sphere_pole() {
     );
 }
 
+/// #2963, the comment's ring and symmetric twenty-degree revolve cut.
+/// Integrate pi*(outer^2-inner^2) dy; a linear radius from a to b over h
+/// contributes h*(a*a+a*b+b*b)/3. The tool occupies 1/18 of a revolution.
+#[allow(clippy::disallowed_methods)] // the test's operands and checks, not ops computing geometry
+#[test]
+fn cone_slot_cut_has_no_void_sided_sheet() {
+    fn turned(points: &[[f64; 2]], angle: f64) -> Body {
+        let half = if angle == TAU { 0.0 } else { angle / 2.0 };
+        let point = |p: [f64; 2]| [p[0] * det::cos(half), p[1], p[0] * det::sin(half)];
+        let profile: Vec<_> = points
+            .iter()
+            .zip(points.iter().cycle().skip(1))
+            .map(|(&a, &b)| Curve::Line {
+                start: point(a),
+                end: point(b),
+            })
+            .collect();
+        revolve(&profile, [0.0; 3], [0.0, 1.0, 0.0], angle, true).unwrap()
+    }
+    all_fixes();
+    let square_integral = |a: f64, b: f64, h: f64| h * (a * a + a * b + b * b) / 3.0;
+    let stock = PI
+        * (4.0 * (35.0 * 35.0 - 30.0 * 30.0) + square_integral(35.0, 32.5, 2.5)
+            - 2.5 * 30.0 * 30.0
+            + 3.5 * (32.5 * 32.5 - 30.0 * 30.0));
+    for end in [32.5, 32.49885] {
+        let ring = turned(
+            &[
+                [30.0, 0.0],
+                [35.0, 0.0],
+                [35.0, 4.0],
+                [32.5, 6.5],
+                [32.5, 10.0],
+                [30.0, 10.0],
+            ],
+            TAU,
+        );
+        let tool = turned(
+            &[[32.5, 0.0], [35.0, 0.0], [35.0, 4.0], [end, 6.5]],
+            TAU / 18.0,
+        );
+        let result = boolean(ring, tool, BooleanOp::Subtract).unwrap().unwrap();
+        let removed = PI / 18.0
+            * (4.0 * 35.0 * 35.0 + square_integral(35.0, end, 2.5)
+                - square_integral(32.5, end, 6.5));
+        assert!(result.is_manifold_solid().unwrap());
+        assert_eq!(result.solid_count().unwrap(), 1);
+        assert!(
+            near(volume(&result), stock - removed),
+            "volume {}, expected {}",
+            volume(&result),
+            stock - removed
+        );
+        for point in [[33.75, 5.3, 0.0], [33.75, 5.2, 0.0]] {
+            assert_eq!(
+                result.classify_point(point).unwrap(),
+                PointClass::Outside,
+                "{point:?}"
+            );
+        }
+        // At y=5.25 the stock radius is 33.75. The tool's outer radius is
+        // (35+end)/2: equal for the coincident tool, but 33.749425 for the
+        // perturbed tool. That leaves real stock up to its conical boundary.
+        assert_eq!(
+            result.classify_point([33.75, 5.25, 0.0]).unwrap(),
+            if end == 32.5 {
+                PointClass::Outside
+            } else {
+                PointClass::OnBoundary
+            }
+        );
+    }
+}
+
 /// A circular loft with its tangent tip just off centre cuts a blind pocket into a box.
 /// The loft's wall meets its whole tip row at one vertex. Its radius at height y in [0, 1]
 /// is sqrt(1 - y²), independent of the tip's lateral shift, so it removes 2π/3 mm³.
@@ -15954,6 +16028,74 @@ fn a_form_resting_on_a_box_joins_with_trims_that_run_straight_into_its_corner_po
     let report = back.check(CheckLevel::All).unwrap();
     assert!(report.is_valid(), "{}", report.text);
 }
+
+/// A cylinder of `radius` along X from x = -20 to 20 with its axis at height `z`.
+fn x_rod(z: f64, radius: f64) -> Body {
+    let c = solidcore_ops::make_cylinder([0.0, 0.0, 0.0], radius, 40.0).unwrap();
+    c.transform(&[
+        [0.0, 0.0, -1.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0, 0.0],
+        [-20.0, 0.0, z, 1.0],
+    ])
+    .unwrap();
+    c
+}
+
+/// The volume a cylinder along X of radius `rho`, its axis at height `z` and longer than the
+/// sphere, takes from a sphere of radius 10 at the origin: over the cylinder's cross-section
+/// (polar about its axis, `y = r sin t`, `Z = z + r cos t`), the sphere's chord along X,
+/// `2 sqrt(100 - y^2 - Z^2)`. For each `t` the integral over `r` is closed:
+/// `100 - y^2 - Z^2 = C - (r + B / 2)^2` with `B = 2 z cos t`, `C = 100 - z^2 + B^2 / 4`, and
+/// `int 2 r sqrt(C - u^2) dr` (`u = r + B / 2`) is
+/// `-2/3 (C - u^2)^(3/2) - B (u/2 sqrt(C - u^2) + C/2 asin(u / sqrt C))`. The integral over `t` is
+/// the midpoint rule on 20,000 points, which agrees with 200,000 to 1e-12 (the integrand is
+/// periodic).
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn sphere_less_x_cylinder(z: f64, rho: f64) -> f64 {
+    let inner = |t: f64| {
+        let b = 2.0 * z * t.cos();
+        let c = 100.0 - z * z + b * b / 4.0;
+        let f = |r: f64| {
+            let u = r + b / 2.0;
+            let q = (c - u * u).max(0.0);
+            let x = (u / c.sqrt()).clamp(-1.0, 1.0);
+            -2.0 / 3.0 * q.powf(1.5) - b * (u / 2.0 * q.sqrt() + c / 2.0 * x.asin())
+        };
+        f(rho) - f(0.0)
+    };
+    let n = 20_000;
+    let h = TAU / f64::from(n);
+    let removed: f64 = (0..n).map(|i| inner((f64::from(i) + 0.5) * h)).sum::<f64>() * h;
+    4.0 / 3.0 * PI * 1000.0 - removed
+}
+
+/// solidcore#3774: a sphere of radius 10 cut by a cylinder along X whose top line touches the
+/// sphere's pole (axis height z = 6, radius 4; z = 8, radius 2). The two surfaces touch at the
+/// pole, where the intersection's two loops cross along x = +-k y (k = sqrt(10 / rho - 1)). The
+/// trace ran into that point in steps of 5e-7 mm, and the sphere's UV curve ended there at a `u`
+/// other than its branch's: the result check refused the cut (coincident control points, cusps).
+/// Each of the four curves now ends at the pole on one span from its last station clear of it.
+/// The cut builds, passes the full check, keeps its topology (3 faces: the sphere in two pieces
+/// either side of the groove, the groove; 6 edges; 4 vertices) and takes off the volume
+/// [`sphere_less_x_cylinder`] gives. The cuts clear of the pole (z = 6, radius 2) are unchanged.
+#[test]
+fn a_sphere_cut_by_a_cylinder_touching_its_pole_passes_the_check() {
+    all_fixes();
+    for (z, rho, faces) in [(6.0, 4.0, 3), (8.0, 2.0, 3), (6.0, 2.0, 2)] {
+        let ball = make_sphere([0.0, 0.0, 0.0], 10.0).unwrap();
+        let cut = boolean(ball, x_rod(z, rho), BooleanOp::Subtract)
+            .unwrap()
+            .unwrap_or_else(|| panic!("z {z} rho {rho}: nothing left"));
+        let report = cut.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "z {z} rho {rho}: {report}");
+        assert_eq!(cut.counts().unwrap()[0], faces, "z {z} rho {rho}");
+        let want = sphere_less_x_cylinder(z, rho);
+        let got = cut.volume(1e-12).unwrap();
+        assert!(
+            (got - want).abs() < 1e-9 * want,
+            "z {z} rho {rho}: volume {got} vs {want}"
+        );
 
 /// #34616: two round cross holes overlapping by 0.00002 mm at right angles (one along Z, one
 /// along Y) must cut cleanly on a 60 m block—at the origin, turned, moved far from the origin,

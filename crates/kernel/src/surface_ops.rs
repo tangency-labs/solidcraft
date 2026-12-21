@@ -183,6 +183,16 @@ pub fn stitch(bodies: &[&Body], tol: f64) -> Result<Body> {
     crate::held_kernel::reran("stitch", || adapter::stitch(bodies, tol))
 }
 
+/// Sew for the explicit Sew command at its requested gap limit.
+///
+/// # Errors
+/// The kernel's refusal when the bodies cannot be sewn.
+pub fn stitch_at_requested_tolerance(bodies: &[&Body], tol: f64) -> Result<Body> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Loft);
+    checks::stitch(bodies.len())?;
+    crate::held_kernel::reran("stitch", || adapter::surfaces::stitch_at_requested_tolerance(bodies, tol))
+}
+
 /// A planar surface's picked straight edges moved outward by `distance` ([`adapter::extend`]).
 ///
 /// # Errors
@@ -210,7 +220,9 @@ pub fn extend_surface(body: &Body, at: &[Vec3], opts: &adapter::ExtendOptions<'_
 
 /// [`extend_surface`], with what the caller may want to say about the extension
 /// ([`adapter::extend_surface_noted`]: an extension by a distance met at the side's middle only,
-/// where it could not be met all along the edge).
+/// where it could not be met all along the edge; a tangent extension that follows the surface,
+/// bending, where it could not run off flat; one that could not be checked for running back
+/// through the face it extends).
 ///
 /// # Errors
 /// Those of [`extend_surface`].
@@ -394,6 +406,47 @@ mod tests {
         assert!((got_box.min.z - want_box.min.z).abs() < 1e-9 && (want_box.min.z - 5.0).abs() < 0.1, "morph: the block raised 5: {got_box:?}");
         for body in [&held, &held_a, &held_b, &held_block, &held_low, &held_high] {
             assert!(!body.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
+        }
+    }
+}
+
+#[cfg(test)]
+mod requested_tolerance_tests {
+    use super::*;
+
+    /// A lid lifted by `gap` leaves four pairs of rim edges unless the requested
+    /// tolerance spans that gap: closed topology is [6, 12, 8], open is [6, 16, 12].
+    #[test]
+    fn a_lifted_cube_lid_sews_only_within_the_requested_tolerance() {
+        for gap in [1e-5, 2e-5, 5e-5] {
+            let cube = crate::box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap();
+            let points = [
+                Vec3::new(0.5, 0.5, 0.0),
+                Vec3::new(0.5, 0.5, 1.0),
+                Vec3::new(0.5, 0.0, 0.5),
+                Vec3::new(0.5, 1.0, 0.5),
+                Vec3::new(0.0, 0.5, 0.5),
+                Vec3::new(1.0, 0.5, 0.5),
+            ];
+            let faces: Vec<Body> = points
+                .iter()
+                .enumerate()
+                .map(|(i, point)| {
+                    let face = copy_faces(&cube, &[*point]).unwrap();
+                    if i == 1 { crate::transform(&face, Vec3::new(0.0, 0.0, gap), Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 0.0).unwrap() } else { face }
+                })
+                .collect();
+            let refs: Vec<&Body> = faces.iter().collect();
+            for tolerance in [1e-4, 1e-6, 1e-9] {
+                let sewn = stitch_at_requested_tolerance(&refs, tolerance).unwrap();
+                let joins = gap < tolerance;
+                assert_eq!(!sewn.is_surface(), joins, "gap {gap}, tolerance {tolerance}");
+                assert_eq!(
+                    [sewn.face_count(), sewn.edge_count(), sewn.vertex_count()],
+                    if joins { [6, 12, 8] } else { [6, 16, 12] },
+                    "gap {gap}, tolerance {tolerance}"
+                );
+            }
         }
     }
 }
