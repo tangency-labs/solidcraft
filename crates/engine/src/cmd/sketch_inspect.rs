@@ -550,6 +550,10 @@ fn center_of_mass(s: &mut Session, p: &Value) -> Result<Value> {
             skipped.push(SkippedBody { body: b.name.clone(), reason: "it encloses no volume".into() });
             continue;
         }
+        if !s.doc.adds_mass(b.definition_name()) {
+            skipped.push(SkippedBody { body: b.name.clone(), reason: "it is left out of the mass (body.mass)".into() });
+            continue;
+        }
         // Volume and centre alone: the topology counts a full measure adds are not wanted here,
         // and on curved faces counting them can take as long as the integration (#24991). A
         // full measure already worked out is read back.
