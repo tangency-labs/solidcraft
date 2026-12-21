@@ -34,6 +34,30 @@ const MAX_IMAGES: usize = images::MAX_IMAGES;
 
 /// Every image the entries' schemas name, read from the package at `dir`: each relative path
 /// with the icon name it is drawn by. Paths that are not usable are left out.
+/// A PNG picture of a plugin's package for its kit `image` controls: a relative path inside the
+/// package, no link out of it.
+pub(crate) fn package_picture(dir: &Path, rel: &str) -> Option<std::sync::Arc<[u8]>> {
+    let plain = !rel.is_empty()
+        && !rel.starts_with('/')
+        && rel.split('/').all(|part| !part.is_empty() && part != ".." && part != ".")
+        && rel.ends_with(".png");
+    if !plain {
+        return None;
+    }
+    let mut at = dir.to_path_buf();
+    for part in rel.split('/') {
+        at.push(part);
+        if std::fs::symlink_metadata(&at).ok()?.file_type().is_symlink() {
+            return None;
+        }
+    }
+    let meta = std::fs::metadata(&at).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    std::fs::read(&at).ok().map(Into::into)
+}
+
 #[cfg(test)]
 pub(crate) fn load(dir: &Path, plugin_id: &str, entries: &[solidcraft_engine::plugin::Entry]) -> BTreeMap<String, String> {
     load_all(dir, plugin_id, entries, &[], None)

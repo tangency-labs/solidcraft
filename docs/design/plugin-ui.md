@@ -1,5 +1,14 @@
 # Plugin UI from the UI kit
 
+> **Spike, 2026-12-21 (UI version 3):** the hand-written vocabulary below (`controls.rs` markers,
+> per-version schema copies, author types) is replaced by the kit itself. A kit function marked
+> `#[plugin]` is a plugin control; the attribute (`crates/ui-kit-macros`) reads its signature:
+> text and serde-typed parameters are args by name, a `&mut T` is the value (`on_change`), a
+> `FnOnce(&mut Ui)` is `children`, and the function's doc comment is its description. The one
+> schema is generated from those signatures with schemars. Version 2 trees are rewritten into kit
+> calls by `plugin_ui/legacy.rs`, which never grows. Sections below that describe the marker list
+> and per-version schemas are kept for history until the spike is decided.
+
 Status: asked for by the owner on 2026-11-28. This note replaces the hand-written widget list of
 [RFC 0015](../rfcs/0015-plugin-ui-workspaces.md) section 1 with a vocabulary generated from the UI
 kit itself. The rest of RFC 0015 stays: data binding with `set-data`, `repeat` and `update-layout`

@@ -96,8 +96,9 @@ fn validate_node(node: &Value, depth: usize, ids: &mut BTreeSet<String>, nodes: 
     }
     let Some(object) = node.as_object() else { return Err(invalid(FIELD, "each node is an object")) };
     let control = object.get("control").and_then(Value::as_str).unwrap_or_default();
-    if !valid_id(control) {
-        return Err(invalid(FIELD, "each node names its control in lowercase"));
+    // A control is a kit function's name: snake_case, like a prop.
+    if !prop_name(control) {
+        return Err(invalid(FIELD, "each node names its control in lowercase snake_case"));
     }
     let id = object.get("id").and_then(Value::as_str).unwrap_or_default();
     if !valid_id(id) || !ids.insert(id.to_owned()) {
@@ -128,17 +129,23 @@ fn validate_node(node: &Value, depth: usize, ids: &mut BTreeSet<String>, nodes: 
     Ok(())
 }
 
-/// A prop is a flag, a finite number, printable text, or `{"bind": "/path"}` into panel data.
+/// A prop is any JSON the kit function's parameter type reads (the app checks that as it draws):
+/// here only that numbers are finite, text printable, and a `{"bind": "/path"}` a valid path.
 fn validate_value(id: &str, value: &Value) -> Result<()> {
     let ok = match value {
-        Value::Bool(_) => true,
+        Value::Null | Value::Bool(_) => true,
         Value::Number(number) => number.as_f64().is_some_and(f64::is_finite),
         Value::String(text) => printable(text),
-        Value::Object(object) if object.len() == 1 => match object.get("bind") {
+        Value::Object(object) if object.len() == 1 && object.contains_key("bind") => match object.get("bind") {
             Some(Value::String(path)) => return check_path(path),
             _ => false,
         },
-        _ => false,
+        Value::Object(object) => return object.values().try_for_each(|value| validate_value(id, value)),
+        Value::Array(list) => return list.iter().try_for_each(|value| validate_value(id, value)),
     };
-    if ok { Ok(()) } else { Err(invalid("runtime.ui.controls", format!("`{id}`: a prop is a flag, a number, text or {{\"bind\": \"/path\"}}"))) }
+    if ok {
+        Ok(())
+    } else {
+        Err(invalid("runtime.ui.controls", format!("`{id}`: a prop is JSON with finite numbers, printable text, or {{\"bind\": \"/path\"}}")))
+    }
 }

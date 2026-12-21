@@ -12,7 +12,7 @@ mod controls;
 pub use controls::{CONTROLS_SINCE, ControlsSpec, MAX_DEPTH as CONTROLS_MAX_DEPTH, event_prop};
 
 /// 2 adds the `controls` widget: a tree of the app's own UI kit controls.
-pub const UI_VERSION: u32 = 2;
+pub const UI_VERSION: u32 = 3;
 pub const MAX_PANELS: usize = 8;
 pub const MAX_WIDGETS: usize = 512;
 pub const MAX_PANEL_BYTES: usize = 1024 * 1024;

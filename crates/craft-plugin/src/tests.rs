@@ -1179,7 +1179,7 @@ fn a_controls_panel_is_a_bounded_tree_whose_events_name_declared_entries() {
         json!({"control": "button", "label": "Make"}),
         json!({"control": "label", "id": "a", "text": {"bind": "relative"}}),
         json!({"control": "label", "id": "a", "Text": "x"}),
-        json!({"control": "label", "id": "a", "text": ["no", "lists"]}),
+        json!({"control": "label", "id": "a", "text": ["no\u{7}", "bells"]}),
         json!("not a node"),
     ] {
         assert!(parse(&root(refused.clone())).is_err(), "{refused}");
