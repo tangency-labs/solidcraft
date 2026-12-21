@@ -194,9 +194,15 @@ fn an_edge_on_the_second_copy_of_an_assembly_is_found() {
         let a = side([30.0, dy, 10.0], [30.0, dy + 20.0, 10.0], plate_occ);
         let b = side([105.0, dy, 50.0], [105.0, dy + 5.0, 50.0], post_occ);
         s.execute("joint.create", &json!({"type": "rigid", "a": a, "b": b})).unwrap_or_else(|e| panic!("copy at y = {dy}: {e}"));
-        let joint = s.doc.assembly.joints.last().unwrap();
-        (joint.a.clone(), joint.b.clone())
+        let joint = s.doc.assembly.joints.last().unwrap().clone();
+        let st = s.model.state();
+        let world = solidcraft_doc::joints::OriginResolver::new(&s.doc, &st).world(&joint.b).unwrap();
+        (joint, solidcraft_doc::apply_point(&world, cad_values::Vec3::ZERO))
     };
-    // The same picks on the first copy: the second stores the same edges and points of the parts.
-    assert_eq!(format!("{:?}", joined(300.0)), format!("{:?}", joined(0.0)));
+    // The joint acts where the edge was picked: on the second copy at y = 300, and on the first
+    // copy (the control) at y = 0. The origin `b` lies on the picked edge, at its middle.
+    for dy in [300.0, 0.0] {
+        let (joint, at) = joined(dy);
+        assert!(at.dist(cad_values::Vec3::new(105.0, dy, 50.0)) < 1e-6, "copy at y = {dy}: b at {at:?} ({:?})", joint.b);
+    }
 }
