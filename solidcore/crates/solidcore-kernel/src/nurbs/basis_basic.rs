@@ -484,15 +484,41 @@ fn not_done(knot_indices: &[i64], knots: &[Vec<f64>]) -> bool {
 /// write more new knots than it allocated, or would loop forever (an iteration that
 /// matches no knot: `tol <= 0` or NaN knots).
 pub fn compatible_knot_vectors_to_tol(knots: &mut [Vec<f64>], tol: f64) -> Result<Vec<Vec<f64>>> {
-    merge_knot_multiplicities(knots, Some(tol))
+    merge_knot_multiplicities(knots, Some(tol), false)
 }
 
 /// The knots to insert when the distinct values of every knot vector must be kept exactly.
 pub(crate) fn compatible_knot_vectors_exact(knots: &mut [Vec<f64>]) -> Result<Vec<Vec<f64>>> {
-    merge_knot_multiplicities(knots, None)
+    merge_knot_multiplicities(knots, None, false)
 }
 
-fn merge_knot_multiplicities(knots: &mut [Vec<f64>], tol: Option<f64>) -> Result<Vec<Vec<f64>>> {
+/// The knots to insert so that every vector has the union of the distinct knots, except that
+/// knots of different vectors closer than `resolution` are one knot (not upstream, SolidCraft
+/// #15863): those are moved, **in place in `knots`**, to the least of them, so equal knots
+/// keep their bits and no knot moves by `resolution` or more. With `resolution` the knot
+/// resolution of the kernel's B-spline surfaces (`EFF_ZERO_PARAM`, which their knot fix-up
+/// spreads distinct knots apart to), the union has no two distinct knots that fix-up would
+/// move, given vectors that have none themselves. (A vector's own gap below `resolution`
+/// lowers it there, as [`compatible_knot_vectors_to_tol`] does.)
+///
+/// # Errors
+///
+/// As [`compatible_knot_vectors_to_tol`].
+pub(crate) fn compatible_knot_vectors_resolved(
+    knots: &mut [Vec<f64>],
+    resolution: f64,
+) -> Result<Vec<Vec<f64>>> {
+    merge_knot_multiplicities(knots, Some(resolution), true)
+}
+
+/// The merge of [`compatible_knot_vectors_to_tol`] (`tol`, the knots within it moved to their
+/// average), [`compatible_knot_vectors_exact`] (no `tol`) and
+/// [`compatible_knot_vectors_resolved`] (`tol` with `to_least`: moved to the least of them).
+fn merge_knot_multiplicities(
+    knots: &mut [Vec<f64>],
+    tol: Option<f64>,
+    to_least: bool,
+) -> Result<Vec<Vec<f64>>> {
     const OP: &str = "nurbs::basis_basic::compatible_knot_vectors_to_tol";
     if knots.is_empty() {
         return Err(SolidError::InvalidInput {
@@ -578,19 +604,22 @@ fn merge_knot_multiplicities(knots: &mut [Vec<f64>], tol: Option<f64>) -> Result
         }
 
         if let Some(u_tol) = u_tol {
-            // Adjust knots: average the next knots within u_tol of the smallest one.
-            let mut num_ave = 0i64;
-            let mut u_ave = 0.0;
-            for (u, (&ki, &ml)) in knots.iter().zip(knot_indices.iter().zip(mlt.iter())) {
-                if ml > 0 {
-                    let v = rdi(u, ki, OP)?;
-                    if (v - us).abs() < u_tol {
-                        u_ave += v;
-                        num_ave += 1;
+            // Adjust knots: average the next knots within u_tol of the smallest one (or, to
+            // the least, keep the smallest one).
+            if !to_least {
+                let mut num_ave = 0i64;
+                let mut u_ave = 0.0;
+                for (u, (&ki, &ml)) in knots.iter().zip(knot_indices.iter().zip(mlt.iter())) {
+                    if ml > 0 {
+                        let v = rdi(u, ki, OP)?;
+                        if (v - us).abs() < u_tol {
+                            u_ave += v;
+                            num_ave += 1;
+                        }
                     }
                 }
+                us = u_ave / num_ave as f64;
             }
-            us = u_ave / num_ave as f64;
 
             // Move all next knots within u_tol of the average to the average. (Upstream
             // also tests vectors with no match, at index ki = -1 or the previous knot; it
@@ -875,6 +904,47 @@ mod tests {
 
     fn kv(k: &[f64]) -> KnotVector<'_> {
         KnotVector::from_slice(k).unwrap()
+    }
+
+    /// The union at a resolution: knots of different vectors closer than it become the least
+    /// of them (moved in place, no copy inserted), equal knots keep their bits, knots that far
+    /// apart or farther are both kept; the knot fix-up then moves none of the union's knots.
+    #[test]
+    fn the_resolved_union_merges_only_knots_closer_than_the_resolution() {
+        let res = crate::math::EFF_ZERO_PARAM;
+        let ends = |mid: &[f64]| {
+            let mut k = vec![0.0; 4];
+            k.extend_from_slice(mid);
+            k.extend([1.0; 4]);
+            k
+        };
+        let third = 0.1 + 0.2; // 0.30000000000000004, kept bit for bit
+        let mut knots = vec![
+            ends(&[third, 0.5, 0.7]),
+            ends(&[third, 0.5 + 1e-9, 0.7 + 2.0 * res]),
+        ];
+        let insert = compatible_knot_vectors_resolved(&mut knots, res).unwrap();
+        // 0.5 + 1e-9 moved to 0.5; 0.7 and 0.7 + 2 res each inserted into the other
+        assert_eq!(knots[0], ends(&[third, 0.5, 0.7]));
+        assert_eq!(knots[1], ends(&[third, 0.5, 0.7 + 2.0 * res]));
+        assert_eq!(insert, vec![vec![0.7 + 2.0 * res], vec![0.7]]);
+        let mut union = ends(&[third, 0.5, 0.7, 0.7 + 2.0 * res]);
+        let made = union.clone();
+        crate::nurbs::nurbs_crv::fixup_knot_vector(&mut union, res);
+        assert_eq!(
+            union, made,
+            "the knot fix-up moves none of the union's knots"
+        );
+        // the exact union keeps both close knots, which the fix-up then moves
+        let mut exact = vec![ends(&[0.5]), ends(&[0.5 + 1e-9])];
+        assert_eq!(
+            compatible_knot_vectors_exact(&mut exact).unwrap(),
+            vec![vec![0.5 + 1e-9], vec![0.5]]
+        );
+        let mut both = ends(&[0.5, 0.5 + 1e-9]);
+        let kept = both.clone();
+        crate::nurbs::nurbs_crv::fixup_knot_vector(&mut both, res);
+        assert_ne!(both, kept);
     }
 
     #[test]

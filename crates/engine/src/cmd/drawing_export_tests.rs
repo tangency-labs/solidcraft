@@ -263,6 +263,77 @@ fn a_view_with_hidden_lines_exports_dashed() {
     assert!(refused(&mut s, json!({"sheet": ids::encode(sheet), "line_colours": {"ink": [0, 0, 0]}})).contains("ink"));
 }
 
+/// A hole through a slot whose floor leans 2.5 µm over its 6.2 mm width meets it in a long, nearly
+/// straight piece of ellipse. Once the bar is turned and moved, its iso view used to take that piece
+/// for an arc of a circle far off the sheet and refuse the whole sheet ("non-finite or excessive
+/// coordinate", #33502); it is drawn with the rest.
+#[test]
+fn an_iso_view_of_a_hole_meeting_a_slightly_leaning_floor_exports() {
+    let mut s = Session::default();
+    let floor = json!([
+        [-3.10294, 8.3],
+        [3.102941171047, 8.299997522549],
+        [3.102941171047, 13],
+        [4, 13],
+        [4, 15],
+        [15, 15],
+        [15, -15],
+        [-15, -15],
+        [-15, 15],
+        [-4, 15],
+        [-4, 13],
+        [-3.10294, 13]
+    ]);
+    for (command, params) in [
+        ("sketch.create", json!({"plane": "XY", "name": "S1"})),
+        ("sketch.line", json!({"points": floor, "closed": true})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "S1", "profiles": [0], "distance": 580, "direction": "symmetric", "body_name": "B"})),
+        ("sketch.create", json!({"plane": "YZ", "name": "S2"})),
+        ("sketch.circle.center", json!({"center": [0.023, 240], "radius": 10.5})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "S2", "profiles": [0], "distance": 40, "direction": "symmetric", "operation": "cut"})),
+        ("solid.move", json!({"bodies": ["B"], "matrix": [0, 1, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0]})),
+        ("solid.move", json!({"bodies": ["B"], "translate": [1350, 320, 760]})),
+        ("drawing.create", json!({})),
+        ("drawing.view.base", json!({"view": "iso", "scale": "1:5", "position_mm": [200, 150], "sheet": "Sheet 1"})),
+    ] {
+        run(&mut s, command, params);
+    }
+    let reply = run(&mut s, CMD, json!({"sheet": "Sheet 1"}));
+    let statuses: Vec<_> = reply["views"].as_array().unwrap().iter().map(|v| v["status"].clone()).collect();
+    assert_eq!(statuses, [json!("drawn")], "{reply}");
+}
+
+/// #34580: a full section view of a part with a modelled internal thread whose cutting line is
+/// slightly off the thread axis (e.g. 0.1 mm or 0.5 mm over 90 mm, or 1 mm over 200 mm) must
+/// still draw and export instead of failing with "paper scene: non-finite or excessive coordinate".
+#[test]
+fn a_section_view_slightly_off_axis_on_a_modeled_internal_thread_exports() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"diameter": 30, "height": 25, "base": [0, 0, 0], "body_name": "Plug"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 8.5, "height": 27, "base": [0, 0, -1], "operation": "cut", "targets": ["Plug"]}));
+    run(&mut s, "solid.thread", json!({"face": [4.25, 0, 12], "designation": "M10", "modeled": true}));
+    run(&mut s, "drawing.create", json!({}));
+    for (label, pts) in [
+        ("vertical", json!([[0.0, -100.0], [0.0, 100.0]])),
+        ("0.01/90", json!([[0.0, -45.0], [0.01, 45.0]])),
+        ("0.1/90", json!([[0.0, -45.0], [0.1, 45.0]])),
+        ("0.5/90", json!([[0.0, -45.0], [0.5, 45.0]])),
+        ("1/200", json!([[0.0, -100.0], [1.0, 100.0]])),
+        ("2/90", json!([[0.0, -45.0], [2.0, 45.0]])),
+        ("10/90", json!([[0.0, -45.0], [10.0, 45.0]])),
+    ] {
+        let sheet = run(&mut s, "drawing.sheet.add", json!({}))["sheet"].clone();
+        let base = run(&mut s, "drawing.view.base", json!({"sheet": sheet, "view": "front", "scale": "1:1", "position_mm": [110, 150]}));
+        let line = json!({"kind": "full", "points": pts, "arrows": "right"});
+        run(&mut s, "drawing.view.section", json!({"parent": base["view"], "line": line, "place": {"at": [110, 70]}}));
+        let reply = run(&mut s, CMD, json!({"sheet": sheet}));
+        let statuses: Vec<_> = reply["views"].as_array().unwrap().iter().map(|v| v["status"].clone()).collect();
+        assert_eq!(statuses, [json!("drawn"), json!("drawn")], "tilt {label}: {reply}");
+    }
+}
+
 /// An offset section cuts on both parallel legs. The front view's horizontal axis is model X,
 /// and its vertical axis is model Z. The first leg at Z = 5 cuts Low (Z = 0..10), and the second
 /// at Z = 25 cuts High (Z = 20..30). A cut on either plane alone would hatch only one block.
@@ -299,6 +370,37 @@ fn a_sheet_with_an_offset_section_exports_both_cuts() {
         let hatch = hatches.iter().find(|h| h["body"] == body).unwrap();
         assert!(hatch["strokes"].as_u64().is_some_and(|n| n > 0), "{hatch}");
     }
+}
+
+/// A half section exports and is drawn (#13046): the line cuts along Z = 10 to X = 20 and turns up,
+/// so the section looks down on the box's left half cut, hatched, and its right half whole.
+#[test]
+fn a_sheet_with_a_half_section_exports_its_one_cut() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 20, "body_name": "Block"}));
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let front = run(&mut s, "drawing.view.base", json!({"sheet": ids::encode(sheet), "view": "front", "scale": "1:1", "position_mm": [150, 150]}));
+    let section = run(
+        &mut s,
+        "drawing.view.section",
+        json!({
+            "parent": front["view"],
+            "line": {"kind": "half", "points": [[-10, 10], [20, 10], [20, 30]], "arrows": "right"},
+            "place": {"at": [150, 90]},
+        }),
+    );
+    let params = json!({"sheet": ids::encode(sheet)});
+    let exported = run(&mut s, CMD, params.clone());
+    let view = exported["views"].as_array().unwrap().iter().find(|v| v["view"] == section["view"]).unwrap();
+    assert_eq!(view["status"], "drawn", "{view}");
+    assert_eq!(exported["svg"].as_str().unwrap().as_bytes(), scene_svg(&s, sheet).as_slice());
+
+    let scene = run(&mut s, "drawing.scene", params);
+    let view = scene["views"].as_array().unwrap().iter().find(|v| v["view"] == section["view"]).unwrap();
+    let hatches = view["hatches"].as_array().unwrap();
+    assert_eq!(hatches.len(), 1, "{view}");
+    assert!(hatches[0]["body"] == "Block" && hatches[0]["strokes"].as_u64().is_some_and(|n| n > 0), "{view}");
 }
 
 /// An outline edge of a section, in the model: whether it runs level on paper, its midpoint
@@ -384,6 +486,7 @@ fn a_lost_edge_is_excused_by_its_length_against_the_tolerance() {
     assert_eq!(unexcused_losses(&all, &[edge(true, 0.0, 0.0, 0.3)], tol, size), all.to_vec());
 }
 
+#[cfg(feature = "solidcore")]
 /// An offset section of a box is cut exactly, closed with the view saying so, or refused in
 /// words, at every part size and jog, and never drawn as less than it is with nothing said.
 ///
@@ -1719,7 +1822,7 @@ fn failed_sheet_sketches_are_named_before_any_file_is_written() {
     run(&mut s, "sketch.line", json!({"points": [["Inset", "30"], ["Inset + 40", "30"]], "infer": false}));
     run(&mut s, "sketch.finish", json!({}));
     // The stored sketch is admissible, but its source can later become unresolved. Exercise
-    // the exporter guard with that source failure; unsupported centerlines are refused on entry.
+    // the exporter guard with that source failure.
     s.doc_mut().params.iter_mut().find(|param| param.name == "Inset").unwrap().expr = "Missing + 1 mm".into();
     s.drawing("test").unwrap().validate().unwrap();
     let scene = run(&mut s, "drawing.scene", json!({"sheet": ids::encode(sheet)}));
@@ -2193,6 +2296,59 @@ fn a_shaded_view_is_embedded_in_the_pdf() {
     assert_eq!(exported(&mut s, json!({"sheet": ids::encode(sheet), "format": "pdf"})), bytes, "the same bytes twice");
 }
 
+/// The width and height of each image XObject in a PDF (a picture, or its soft mask), in file order.
+fn pdf_image_sizes(bytes: &[u8]) -> Vec<[u32; 2]> {
+    // ASCII only: the dictionaries are, and a stream's bytes are never read.
+    let text: String = bytes.iter().map(|&b| if b.is_ascii() { b as char } else { '?' }).collect();
+    let number = |dict: &str, key: &str| -> u32 {
+        let at = dict.find(key).unwrap_or_else(|| panic!("{key} in {dict}")) + key.len();
+        dict[at..].split_whitespace().next().unwrap().trim_end_matches(|c: char| !c.is_ascii_digit()).parse().unwrap()
+    };
+    text.split(" 0 obj")
+        .skip(1)
+        .filter_map(|object| {
+            let dict = &object[..object.find("stream").unwrap_or(object.len())];
+            dict.contains("/Subtype /Image").then(|| [number(dict, "/Width "), number(dict, "/Height ")])
+        })
+        .collect()
+}
+
+/// A sheet's shaded views are embedded in its PDF at the sheet's own dpi (#34586), not always at
+/// 300. The issue's view: a 50.8 by 25.4 mm front face at 1:1 is a picture exactly 2 by 1 inches,
+/// so its grid ([`solidcraft_geom::paper::Picture::grid`]) is 2 × dpi by dpi pixels. Main passed
+/// `DEFAULT_DPI` (300) for every page, so each export below held a 600 × 300 image. A sheet finer
+/// than a picture is ever drawn (2400 dpi, which the sheet takes) is embedded at that finest,
+/// 1200, as `drawing.view.snapshot` reports it, never refused. Each page of a PDF of several
+/// sheets has its own sheet's.
+#[test]
+fn a_pdfs_shaded_views_are_embedded_at_their_sheets_dpi() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 50.8, "width": 30, "height": 25.4}));
+    run(&mut s, "drawing.create", json!({"name": "Sampling", "template": "iso-a4-part"}));
+    let first = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    let base = |s: &mut Session, sheet: &str, at: [f64; 2]| {
+        let view = json!({"sheet": sheet, "view": "front", "position_mm": at, "scale": "1:1", "visual_style": "shaded"});
+        run(s, "drawing.view.base", view);
+    };
+    base(&mut s, &first, [120.0, 130.0]);
+    for (dpi, pixels) in [(150.0, [300, 150]), (300.0, [600, 300]), (600.0, [1200, 600]), (2400.0, [2400, 1200])] {
+        run(&mut s, "drawing.sheet.set", json!({"sheet": first, "dpi": dpi}));
+        let bytes = exported(&mut s, json!({"sheet": first, "format": "pdf", "stamp": false}));
+        let sizes = pdf_image_sizes(&bytes);
+        assert!(!sizes.is_empty() && sizes.iter().all(|size| *size == pixels), "{dpi} dpi: {sizes:?}, not {pixels:?}");
+    }
+    // Two sheets, each at its own: the 600 dpi sheet's page first, then the 150 dpi sheet's.
+    run(&mut s, "drawing.sheet.set", json!({"sheet": first, "dpi": 600}));
+    let added = run(&mut s, "drawing.sheet.add", json!({"size": {"standard": "a4"}, "orientation": "portrait"}));
+    let second = added["sheet"].as_str().unwrap().to_owned();
+    base(&mut s, &second, [105.0, 150.0]);
+    run(&mut s, "drawing.sheet.set", json!({"sheet": second, "dpi": 150}));
+    let bytes = exported(&mut s, json!({"sheets": [first, second], "format": "pdf", "stamp": false}));
+    let sizes = pdf_image_sizes(&bytes);
+    assert!(sizes.contains(&[1200, 600]) && sizes.contains(&[300, 150]), "{sizes:?}");
+    assert!(sizes.iter().all(|size| [[1200, 600], [300, 150]].contains(size)), "{sizes:?}");
+}
+
 /// A DXF read back: each entity's type, its layer (group 8) and its own weight (group 370), in
 /// file order, and each layer's name, linetype and weight from the LAYER table.
 fn dxf_entities(text: &str) -> (Vec<(String, String, Option<i32>)>, Vec<(String, String, i32)>) {
@@ -2300,6 +2456,27 @@ fn print_is_the_whole_drawings_pdf() {
         let message = s.execute("drawing.print", &p).unwrap_err().to_string();
         assert!(message.contains(why), "{p}: {message}");
     }
+}
+
+/// #31807: a sheet left out of printing (`excluded.print`) is not in Print's PDF, from the command
+/// and from the app's own print; an export still writes every sheet. With every sheet left out,
+/// Print refuses.
+#[test]
+fn print_leaves_out_the_sheets_not_printed() {
+    let (mut s, first, _) = front_and_top();
+    let second = run(&mut s, "drawing.sheet.add", json!({"excluded": {"print": true}}))["sheet"].clone();
+    let folder = Folder::new("drawing-print-excluded");
+    let path = folder.path("Drawing.pdf");
+    let printed = run(&mut s, "drawing.print", json!({"path": path}));
+    assert_eq!(printed["pages"], json!([ids::encode(first)]), "only the printed sheet: {printed}");
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(super::print_pdf(&mut s).unwrap().bytes, bytes, "the app's print: the same bytes");
+    let (exported, _) = export_file(&mut s, json!({"format": "pdf"}));
+    assert_eq!(exported["pages"], json!([ids::encode(first), second]), "an export writes every sheet: {exported}");
+    run(&mut s, "drawing.sheet.set", json!({"sheet": ids::encode(first), "excluded": {"print": true}}));
+    let message = s.execute("drawing.print", &json!({"path": path})).unwrap_err().to_string();
+    assert!(message.contains("every sheet is left out of printing"), "{message}");
+    assert!(super::print_pdf(&mut s).unwrap_err().to_string().contains("every sheet is left out of printing"));
 }
 
 /// What `drawing.check` lists as outside the sheet: for one sheet, or for every sheet.

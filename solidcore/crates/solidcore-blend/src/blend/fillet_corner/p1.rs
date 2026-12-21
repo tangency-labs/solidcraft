@@ -2393,6 +2393,14 @@ impl FilletCorner {
             // their section there is the vertex on both faces, so the position on the
             // other rail's face is the vertex's too (not left unset).
             if pinch {
+                // Not upstream (#31367): every rail end of a pinch is the merged point, the
+                // first corner vertex's own too (the upstream loop above marks only those
+                // it moves): which side's vertex is first is the ring's order, and a trace
+                // ending at an unmarked one runs past the pinch (`c3_trace_start`).
+                pseudo
+                    .fillet_vertexuse_mut(fil_vu)?
+                    .tsect_pnt_mut()
+                    .point_type = IntersectionPointType::Singularity;
                 let other_srf = if rail_index == 0 {
                     SrfIndex::Second
                 } else {
@@ -2936,22 +2944,48 @@ impl FilletCorner {
                 break;
             }
         }
+        // Not upstream (#34108): W is the corner's vertex, where a side edge ends (a notch
+        // between two end faces): the cap is split there, the side edge whole on W's one side
+        if cut.is_none() {
+            for (i, &e) in loop_edges.iter().enumerate() {
+                if env.pseudo.fillet_edge(e)?.edge_type == FilletEdgeType::FilletXSideFace {
+                    continue;
+                }
+                let Some(end) = edge::end_vertex(env.pseudo.brep(), e)? else {
+                    continue;
+                };
+                if env.pseudo.vertex_point(end)?.distance(cap.seam_point) <= tol {
+                    let c = curve_of(e)?;
+                    let t_end = c.natural_interval().max();
+                    cut = Some((i, c, t_end));
+                    break;
+                }
+            }
+        }
         // the seam does not meet the cap's side edges
         let (cut_at, cut_curve, t_w) =
             cut.ok_or_else(|| patch_miss(OP, CornerPatchMiss::SeamPointOffSideEdges))?;
         let ivl = cut_curve.natural_interval();
+        let at_end = t_w >= ivl.max();
         let mut head = cut_curve.copy(env.k)?;
-        head.trim(
-            env.k,
-            &mut Extent1d::from_min_max(ivl.min(), t_w),
-            TrimMode::Notify,
-        )?;
-        let mut tail = cut_curve;
-        tail.trim(
-            env.k,
-            &mut Extent1d::from_min_max(t_w, ivl.max()),
-            TrimMode::Notify,
-        )?;
+        if !at_end {
+            head.trim(
+                env.k,
+                &mut Extent1d::from_min_max(ivl.min(), t_w),
+                TrimMode::Notify,
+            )?;
+        }
+        let tail = if at_end {
+            None
+        } else {
+            let mut tail = cut_curve;
+            tail.trim(
+                env.k,
+                &mut Extent1d::from_min_max(t_w, ivl.max()),
+                TrimMode::Notify,
+            )?;
+            Some(tail)
+        };
         let s_point = env.pseudo.vertex_point(cap.split_vertex)?;
         let w_point = head.evaluate_point(env.k, head.natural_interval().max())?;
         // first part: S, the edges up to the cut, the head, then W back to S; second: S to W,
@@ -2981,7 +3015,8 @@ impl FilletCorner {
         };
         first.push(head.copy(env.k)?);
         first.push(seam_side(w_point, s_point)?);
-        let mut second: Vec<Curve> = vec![seam_side(s_point, w_point)?, tail];
+        let mut second: Vec<Curve> = vec![seam_side(s_point, w_point)?];
+        second.extend(tail);
         second.extend(rest);
         let first_on_end = first_faces.contains(&cap.end_face);
         let (end_part, wall_part) = if first_on_end {

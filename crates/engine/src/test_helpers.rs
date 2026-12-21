@@ -18,6 +18,9 @@ impl Folder {
     pub(crate) fn new(name: &str) -> Folder {
         let dir = solidcraft_io::vfs::temp_dir().join(format!("solidcraft-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        // The folder's real path: macOS's temporary folder is a link (`/var` for `/private/var`), and
+        // the app names a file by its real path, so a test compares against that one.
+        let dir = dir.canonicalize().unwrap_or(dir);
         Folder(dir)
     }
     pub(crate) fn path(&self, file: &str) -> String {
@@ -189,4 +192,35 @@ pub(crate) fn subdivided_box() -> Session {
     mesh.triangles = triangles.into();
     s.refresh();
     s
+}
+
+/// A copy of the saved design `path`, written into `dir`, with each feature's result numbers set to
+/// this build's. A file another build saved is evaluated again on open; this copy opens the way
+/// one this build saved does, so only a salt in a feature's fingerprint rebuilds it. A saved-design
+/// test for a salt opens the file as saved and this copy.
+pub(crate) fn retagged(path: &std::path::Path, dir: &std::path::Path) -> std::path::PathBuf {
+    use std::io::{Read as _, Write as _};
+    let to = dir.join("retagged.sc");
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
+    let mut out = zip::ZipWriter::new(std::fs::File::create(&to).unwrap());
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).unwrap();
+        let name = entry.name().unwrap().to_string();
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).unwrap();
+        if name == "cache/model.json" {
+            let mut cache: Value = serde_json::from_slice(&data).unwrap();
+            for feature in cache["model"]["features"].as_array_mut().unwrap() {
+                for (family, number) in feature["results"].as_object_mut().unwrap() {
+                    let family = solidcraft_kernel::result_versions::Family::named(family).unwrap();
+                    *number = json!(solidcraft_kernel::result_versions::version(family));
+                }
+            }
+            data = serde_json::to_vec(&cache).unwrap();
+        }
+        out.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        out.write_all(&data).unwrap();
+    }
+    out.finish().unwrap();
+    to
 }
