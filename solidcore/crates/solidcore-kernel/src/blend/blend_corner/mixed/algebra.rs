@@ -1763,7 +1763,7 @@ mod tests {
 
     #[test]
     fn union_does_not_panic_on_nan_breaks() {
-        let mut a: Vec<f64> = (0..24).rev().map(|i| i as f64 * 0.1).collect();
+        let mut a: Vec<f64> = (0..24).rev().map(|i| f64::from(i) * 0.1).collect();
         a.insert(12, f64::NAN);
         a.insert(5, f64::NAN);
         let got = union(&a, &[0.5]);
