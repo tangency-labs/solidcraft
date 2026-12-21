@@ -291,12 +291,21 @@ impl Round {
     /// `a` to `b` and the round's section at both.
     #[must_use]
     pub fn reach(&self, b: V3) -> Option<Bounds> {
+        bounds(&self.reach_points(b))
+    }
+
+    /// Points whose convex hull holds the material the round takes away or adds, whatever its
+    /// ends: the edge from `a` to `b` and the round's section at both (its arc lies in the
+    /// triangle of its contacts and the edge's point, where the tangents at the contacts
+    /// cross).
+    #[must_use]
+    pub fn reach_points(&self, b: V3) -> Vec<V3> {
         let mut points = vec![self.a, b];
         for at in [self.a, b] {
             points.push(add(at, self.centre));
             points.extend(self.contact.iter().map(|c| add(at, *c)));
         }
-        bounds(&points)
+        points
     }
 }
 
@@ -318,6 +327,219 @@ pub fn ball_centre(v: V3, faces: [(&Surface, bool); 3], convex: bool, radius: f6
     let h = if convex { -radius } else { radius };
     let sum = add(add(cross(b, c), cross(c, a)), cross(a, b));
     Some(add(v, scale(sum, h / det)))
+}
+
+/// The balls and ridges where four or more convex rounds of one radius meet at a vertex of
+/// planes ([`apex`]).
+#[derive(Clone, Debug)]
+pub struct Apex {
+    /// The balls: each touches the planes it lists.
+    pub balls: Vec<ApexBall>,
+    /// The ridges between the balls.
+    pub ridges: Vec<ApexRidge>,
+}
+
+/// A ball of an [`Apex`].
+#[derive(Clone, Debug)]
+pub struct ApexBall {
+    /// Its centre.
+    pub centre: V3,
+    /// The planes it touches (indices into [`apex`]'s `faces`), ascending.
+    pub faces: Vec<usize>,
+}
+
+/// A ridge of an [`Apex`]: the round of two planes that share no edge, along the line where
+/// they meet, between two balls that touch both.
+#[derive(Clone, Copy, Debug)]
+pub struct ApexRidge {
+    /// Its two planes, `a` and `c` (indices into [`apex`]'s `faces`).
+    pub faces: [usize; 2],
+    /// Its balls at its start and its end (indices into [`Apex::balls`]).
+    pub balls: [usize; 2],
+    /// The ends of its edge: its balls' feet on the line where `a` and `c` meet.
+    pub ends: [V3; 2],
+    /// For `a` and `c`: whether a loop of the face along that edge (from `ends[0]` to
+    /// `ends[1]`) would run forward ([`Side::forward`]), the face lying on the balls' side of
+    /// the line.
+    pub forward: [bool; 2],
+}
+
+/// Where four or more rounds of `radius`, all convex or all concave, meet at the vertex `v` of
+/// the planes `faces` (each with its outward normal's side), the rounds on the pairs `ring`
+/// (each two of the planes, every plane on two of them): the rounded solid near `v` is
+/// `(K ⊖ B) ⊕ B` (convex; concave, the same of the material's complement, which is convex
+/// near `v`), so it is read off the offsets of the planes by `radius` away from the balls'
+/// far side: into the material where the rounds take it away, out of it where they add it. Near `v` they bound a
+/// convex polyhedron whose vertices are the centres of the balls that touch three planes or
+/// more (each a corner of the rounds and ridges there), whose edges between those vertices
+/// are ridges (the lines where two planes' offsets meet that are no round's axis: a ball
+/// rolling along one touches those two planes only, so there the solid is the round of the
+/// line where the planes meet), and whose unbounded edges are the rounds' axes. Those balls
+/// and ridges are the answer: one ball touching every plane where the offsets share a point
+/// (`fillet/octahedron-all-edges`), two balls and a ridge for four planes that do not
+/// (`fillet/rectangular-pyramid-all-edges`), a tree of ridges for more.
+///
+/// The balls are the points where three offsets meet that lie in every other offset, each
+/// listing the planes whose offsets it lies on within `margin` (none past `margin` outside);
+/// the ridges are the pairs of balls on the offsets of two planes that are no round's pair.
+/// `None` where that is not a tree whose every round ends at one ball: three planes nearly
+/// sharing a line, balls closer than `margin` that are not one, a round's axis meeting no
+/// ball or two, a ridge's line meeting more than two balls.
+#[must_use]
+pub fn apex(
+    v: V3,
+    faces: &[(&Surface, bool)],
+    ring: &[[usize; 2]],
+    convex: bool,
+    radius: f64,
+    margin: f64,
+) -> Option<Apex> {
+    let n = faces.len();
+    if n < 4 || ring.len() != n {
+        return None;
+    }
+    // each plane's normal away from the balls: out of the material at a convex vertex, into
+    // it at a concave one
+    let normals: Vec<V3> = faces
+        .iter()
+        .map(|(s, outward)| outward_normal(s, *outward == convex))
+        .collect::<Option<_>>()?;
+    // how far inside the offset of plane `f` (on the balls' side) the point `p` lies
+    let inside =
+        |f: usize, p: V3| -> Option<f64> { Some(-dot(*normals.get(f)?, sub(p, v)) - radius) };
+    let mut balls: Vec<ApexBall> = Vec::new();
+    for i in 0..n {
+        for j in i + 1..n {
+            for k in j + 1..n {
+                let (Some(a), Some(b), Some(c)) = (faces.get(i), faces.get(j), faces.get(k)) else {
+                    return None;
+                };
+                // three planes nearly sharing a line meet nowhere near: no ball of theirs
+                let Some(centre) = ball_centre(v, [*a, *b, *c], convex, radius) else {
+                    continue;
+                };
+                let mut on = Vec::new();
+                let mut out = false;
+                for f in 0..n {
+                    let d = inside(f, centre)?;
+                    if d < -margin {
+                        out = true;
+                        break;
+                    }
+                    if d <= margin {
+                        on.push(f);
+                    }
+                }
+                if out {
+                    continue;
+                }
+                if !(on.contains(&i) && on.contains(&j) && on.contains(&k)) {
+                    return None;
+                }
+                match balls.iter().find(|b| shared(&b.faces, &on) >= 3) {
+                    // the same ball, from another three of its planes
+                    Some(b) if b.faces == on => {}
+                    Some(_) => return None,
+                    None => balls.push(ApexBall { centre, faces: on }),
+                }
+            }
+        }
+    }
+    // every round ends at one ball
+    let is_round = |a: usize, c: usize| ring.iter().any(|p| *p == [a, c] || *p == [c, a]);
+    for &[a, c] in ring {
+        if balls
+            .iter()
+            .filter(|b| b.faces.contains(&a) && b.faces.contains(&c))
+            .count()
+            != 1
+        {
+            return None;
+        }
+    }
+    // the ridges: two balls on the offsets of two planes that are no round's pair
+    let mut ridges: Vec<ApexRidge> = Vec::new();
+    for (u, bu) in balls.iter().enumerate() {
+        for (w, bw) in balls.iter().enumerate().skip(u + 1) {
+            let both: Vec<usize> = bu
+                .faces
+                .iter()
+                .copied()
+                .filter(|f| bw.faces.contains(f))
+                .collect();
+            let &[a, c] = both.as_slice() else {
+                if both.len() > 2 {
+                    return None;
+                }
+                continue;
+            };
+            if is_round(a, c) {
+                return None;
+            }
+            // one ridge on a line: no third ball on it
+            if balls
+                .iter()
+                .filter(|b| b.faces.contains(&a) && b.faces.contains(&c))
+                .count()
+                != 2
+            {
+                return None;
+            }
+            let (na, nc) = (*normals.get(a)?, *normals.get(c)?);
+            let along = cross(na, nc);
+            let l2 = dot(along, along);
+            if !exceeds(l2, 1e-12) {
+                return None;
+            }
+            let foot = |p: V3| add(v, scale(along, dot(sub(p, v), along) / l2));
+            let ends = [foot(bu.centre), foot(bw.centre)];
+            let run = sub(ends[1], ends[0]);
+            let forward = |f: usize| -> Option<bool> {
+                let natural = outward_normal(faces.get(f)?.0, true)?;
+                Some(dot(cross(natural, run), sub(bu.centre, ends[0])) > 0.0)
+            };
+            ridges.push(ApexRidge {
+                faces: [a, c],
+                balls: [u, w],
+                ends,
+                forward: [forward(a)?, forward(c)?],
+            });
+        }
+    }
+    // a tree: one fewer ridge than balls, every ball reached from the first
+    if ridges.len() + 1 != balls.len() {
+        return None;
+    }
+    let mut reached = vec![false; balls.len()];
+    *reached.first_mut()? = true;
+    for _ in 0..balls.len() {
+        for r in &ridges {
+            let [u, w] = r.balls;
+            if *reached.get(u)? || *reached.get(w)? {
+                *reached.get_mut(u)? = true;
+                *reached.get_mut(w)? = true;
+            }
+        }
+    }
+    reached.iter().all(|r| *r).then_some(Apex { balls, ridges })
+}
+
+/// How many of the ascending lists `a` and `b`'s entries they share.
+fn shared(a: &[usize], b: &[usize]) -> usize {
+    a.iter().filter(|x| b.contains(x)).count()
+}
+
+/// Whether every one of `points` lies on one side of the plane `plane`, farther from it than
+/// `margin`: then nothing in the plane comes within `margin` of their convex hull. `false` for
+/// another surface, or no points.
+#[must_use]
+pub fn plane_clear_of(plane: &Surface, points: &[V3], margin: f64) -> bool {
+    let Some(plane) = Plane::of(plane) else {
+        return false;
+    };
+    let side = |p: &V3| dot(plane.normal, sub(*p, plane.origin));
+    !points.is_empty()
+        && (points.iter().all(|p| side(p) < -margin) || points.iter().all(|p| side(p) > margin))
 }
 
 /// Whether two points of a construction of `size` are one point.
@@ -597,11 +819,126 @@ impl CornerFace {
     /// The pcurve on the patch of `arc` (an end arc's rational quadratic, [`arc`]), lying
     /// along one of the patch's sides: that side's (u, v) line run in the arc's own parameter.
     /// Two rational parametrisations of one circular arc with the same ends differ by a linear
+    /// fractional change of parameter fixing them, so on each of the arc's spans (one to a
+    /// square turn, two past it) the pcurve is a rational line, its weights from where the side
+    /// passes the span's middle; over two spans, a rational polyline of degree 1 through the
+    /// side's point at the arc's knot. `None` where the arc is not along a side, or the pcurve
+    /// does not lift onto it.
+    #[must_use]
+    pub fn pcurve(&self, arc: &Curve) -> Option<Curve2> {
+        let Curve::RationalSpline { homogeneous: a, .. } = arc else {
+            return None;
+        };
+        // one span or two, each a rational quadratic
+        let spans = match a.len() {
+            3 => return self.one_span_pcurve(arc),
+            5 => 2,
+            _ => return None,
+        };
+        let span = |i: usize| a.get(2 * i..2 * i + 3);
+        let Surface::RationalSpline {
+            homogeneous: net, ..
+        } = &self.net
+        else {
+            return None;
+        };
+        let (first, last) = (net.first()?, net.last()?);
+        let [[u0, u1], [v0, v1]] = self.domain;
+        let far: Vec<[f64; 4]> = net
+            .iter()
+            .map(|row| row.last().copied())
+            .collect::<Option<_>>()?;
+        // the sides: (control points along it, its (u, v) at the side's parameter 0 and 1)
+        let sides: [Side2; 3] = [
+            (first, [u0, v0], [u0, v1]),
+            (last, [u1, v0], [u1, v1]),
+            (&far, [u0, v1], [u1, v1]),
+        ];
+        let (start, end) = (bezier(span(0)?, 0.0)?, bezier(span(spans - 1)?, 1.0)?);
+        let size = norm(sub(end, start)).max(1.0);
+        for (side, uv0, uv1) in sides {
+            let (s0, s1) = (bezier(side, 0.0)?, bezier(side, 1.0)?);
+            if !((same_point(s0, start, size) && same_point(s1, end, size))
+                || (same_point(s0, end, size) && same_point(s1, start, size)))
+            {
+                continue;
+            }
+            // the side's parameter at a point of the arc, by bisection along the chord
+            let chord = sub(s1, s0);
+            let param = |p: V3| -> Option<f64> {
+                let (mut lo, mut hi) = (0.0f64, 1.0f64);
+                for _ in 0..80 {
+                    let mid = 0.5 * (lo + hi);
+                    if dot(sub(bezier(side, mid)?, p), chord) < 0.0 {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                Some(0.5 * (lo + hi))
+            };
+            // the side's parameter at each span's ends, and each span's linear fractional map
+            let mut at = Vec::new();
+            at.push(if same_point(s0, start, size) {
+                0.0
+            } else {
+                1.0
+            });
+            let mut ratios = Vec::new();
+            for i in 0..spans {
+                let h = span(i)?;
+                let p_end = if i + 1 == spans {
+                    1.0 - *at.first()?
+                } else {
+                    param(bezier(h, 1.0)?)?
+                };
+                let p_start = *at.last()?;
+                let q = (param(bezier(h, 0.5)?)? - p_start) / (p_end - p_start);
+                if !(q > 1e-9 && q < 1.0 - 1e-9) {
+                    return None;
+                }
+                let ratio = q / (1.0 - q);
+                // p(t) = p_start + (p_end - p_start) l t / ((1 - t) + l t)
+                let map =
+                    |t: f64| p_start + (p_end - p_start) * ratio * t / ((1.0 - t) + ratio * t);
+                for t in [0.25, 0.75] {
+                    if !same_point(bezier(side, map(t))?, bezier(h, t)?, size) {
+                        return None;
+                    }
+                }
+                ratios.push(ratio);
+                at.push(p_end);
+            }
+            let uv = |p: f64| {
+                [
+                    uv0[0] + p * (uv1[0] - uv0[0]),
+                    uv0[1] + p * (uv1[1] - uv0[1]),
+                ]
+            };
+            // weights: w0 = 1, each next its span's ratio times the one before
+            let mut w = 1.0;
+            let mut homogeneous = Vec::new();
+            for (i, &p) in at.iter().enumerate() {
+                if i > 0 {
+                    w *= *ratios.get(i - 1)?;
+                }
+                let q = uv(p);
+                homogeneous.push([q[0] * w, q[1] * w, w]);
+            }
+            let knots = vec![0.0, 0.0, 0.5, 1.0, 1.0];
+            return Some(Curve2::RationalSpline { knots, homogeneous });
+        }
+        None
+    }
+
+    /// [`CornerFace::pcurve`] of an arc of one span (a square turn or less), as it always was
+    /// built: the pcurve on the patch of `arc` (an end arc's rational quadratic, [`arc`]), lying
+    /// along one of the patch's sides: that side's (u, v) line run in the arc's own parameter.
+    /// Two rational parametrisations of one circular arc with the same ends differ by a linear
     /// fractional change of parameter fixing them, so the pcurve is a rational line, its
     /// weights from where the side passes the arc's middle. `None` where the arc is not along
     /// a side, or the pcurve does not lift onto it.
-    #[must_use]
-    pub fn pcurve(&self, arc: &Curve) -> Option<Curve2> {
+    fn one_span_pcurve(&self, arc: &Curve) -> Option<Curve2> {
         let Curve::RationalSpline { homogeneous: a, .. } = arc else {
             return None;
         };

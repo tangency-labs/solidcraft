@@ -144,7 +144,7 @@ It is supplied metadata, not verified permission or a publisher signature. URLs 
 fetched. The default `LicenseRef-User-Provided` does not claim that user data is openly
 licensed. No external art/data is bundled in this slice. Catalog provenance/revisions stay
 in the catalog: values are copied into existing `Look`/`UserMaterial` records without a
-persistent catalog-origin/update receipt. Card source records and property conditions
+receipt (a copy from a listed library keeps one: see Copies and receipts). Card source records and property conditions
 belong to the card and are copied exactly. Resource embedding and explicit update
 links remain separate work.
 
@@ -175,6 +175,132 @@ The copied design remains independent after successful assignment, undo/redo and
 reopening. This library has no dependency on the pending render stack and does not change
 the document format. User-visible evidence and actual native/wasm results are recorded in the PR;
 geometry/robustness checks remain separate and no reference baseline is weakened.
+
+## Library folders and places
+
+A library folder holds one `*.sclibrary.json` manifest (format `solidcraft-library-folder/1`:
+`id`, `name`, `provenance`) and one file per entry in `materials/` and `appearances/`. A place is
+where library folders are read from: the built-in library, My Library (the `my_library_folder`
+preference) and the user's places (`library_places`). A place is one library folder (`library`)
+or a folder whose subfolders are library folders (`folder`), named by its whole path on this
+computer or a network share (never a relative path or a device). Libraries are used in that order; a
+library whose id an earlier one has is listed as unavailable, naming the first.
+
+The app scans each place on a thread of its own: at start, when the list changes and on
+`library.places.refresh`. The window never waits for a scan. A library place follows the network
+rules a design's links follow. A scan reads at most:
+
+| What | At most |
+|---|---|
+| The manifest | 16 KiB |
+| One entry file | 256 KiB |
+| Entry files in `materials/`, and again in `appearances/` | 1,024 |
+| One library: the manifest and every entry file together | 4 MiB |
+| Files directly in a library folder (the manifest included), and again its subfolders | 64 |
+| Subfolders of a folder place | 64 |
+| Places in the list, My Library apart | 64 |
+
+A limit reached makes that library or place unavailable, with the reason; nothing is cut short
+quietly.
+
+`library.places.refresh` scans in full. With `changed_only: true` it first lists again each
+folder the last scan listed, with the same limits, and scans only the places where something
+differs: a file's length or time, a file or folder added or gone, or a folder that went missing,
+became unreadable, went over a limit or came back. A place where nothing differs keeps its scan, and
+nothing in it is read. An edit that keeps a file's length and its time isn't seen this way: a drive
+that keeps time in steps (FAT: 2 seconds) can hide an edit made inside one step. A full refresh
+reads it. In the browser, files keep no times, so `changed_only` scans every place.
+
+```json
+{"command":"library.places.add","params":{"path":"/srv/shop-libraries","kind":"folder"}}
+{"command":"library.places.list","params":{}}
+```
+
+`list` answers from what the session holds and reads no files. `add`, `remove`, `set`
+(`read_only`, `at`) and `refresh` check a change and the app applies it; without the app (the
+CLI, a headless MCP server) nothing is saved. A network folder is read-only unless `read_only`
+says otherwise. The place commands are app settings: a plugin can't run them, and the in-app
+Assistant asks before a change.
+
+### Making and changing libraries
+
+```json
+{"command":"library.create","params":{"place":"/srv/shop-libraries","name":"Shop"}}
+{"command":"library.entry.list","params":{"library":"user.shop"}}
+{"command":"library.entry.add","params":{"library":"user.shop","definition":{"kind":"material","value":{"name":"Steel","density_g_cm3":7.85}}}}
+{"command":"library.entry.edit","params":{"entry":"user.shop/material-steel","revision":"<the listed revision>","definition":{"kind":"material","value":{"name":"Steel","density_g_cm3":7.9}}}}
+{"command":"library.entry.copy","params":{"entry":"solidcraft.builtin/material-steel","to":"user.shop"}}
+{"command":"library.entry.remove","params":{"entry":"user.shop/material-steel","revision":"<the listed revision>"}}
+```
+
+`library.create` makes a library in a listed place: in a folder place, a new subfolder named after
+it; in a library place, that folder itself, which must be empty. The kind folders are made first and
+the manifest last, so a write stopped part way leaves a folder a scan skips, never a broken library.
+A new library's id is `user.<name>`, made unique among the libraries listed.
+
+`library.entry.list` gives every entry file of one library, refused ones with why, and each entry's
+id and revision. Like `library.places.list` it reads no files.
+
+`add` and `copy` write a new file under a new id, `<kind>-<name>` made unique in the library, and
+never replace a file. The file's name is only a label, made to work on every system. `copy` takes an
+entry from any library, the built-in one too, and keeps its values and provenance. `edit` and
+`remove` take the revision the caller read: the file is read again first, and a file that holds
+another revision, or is gone, is refused ("list it again"). An edit keeps the entry's id; its
+revision follows the content. `remove` moves the file to the library's own bin,
+`.removed/<kind>/`, which no scan reads; nothing is deleted, and a name already in the bin gets
+` (2)`.
+
+Every write is one file, written whole or not at all, and never follows a link at its name. A write
+is refused in a read-only place, in the built-in library, in an unavailable library, and when it
+would take the library past a limit in the table above. Every path follows the network rules a
+design's links follow. After a write the library is read again, as a scan reads it, so the next
+command sees the write. The writes are in the plugins' "file" group, and the in-app Assistant asks
+before each one.
+
+### Copies and receipts
+
+```json
+{"command":"material.assign","params":{"bodies":["Body1"],"entry":"user.shop/material-steel"}}
+{"command":"appearance.assign","params":{"bodies":["Body1"],"entry":"user.shop/appearance-blue"}}
+{"command":"library.entry.status","params":{}}
+{"command":"library.entry.update","params":{"materials":["Steel"],"looks":["user.shop/appearance-blue"]}}
+```
+
+`material.assign` and `appearance.assign` take `entry`, an entry of a listed library, in place of a
+material name or the look keys. The entry's values are copied into the design in the same undo step,
+with a receipt: the library, the entry, its revision and a hash of the values copied. The design
+owns the copy, so it opens and computes the same without the library. One of the 14 materials
+SolidCraft has always had (Steel, ABS Plastic, ...) is named, never copied. The same entry again
+reuses its copy; another material of that name is refused.
+
+`library.entry.status` lists each copy with a receipt (design materials, then each look once with
+its number of targets) and compares it with its entry as the session holds it now, reading no files:
+`up_to_date`, `changed_here` (edited in the design), `out_of_date` (a newer revision, with
+`changed_here_too`), `entry_missing`, `library_unavailable` (while its place is read or can't be),
+`library_not_listed` or `receipt_damaged`. A rename isn't a change: the values hash leaves names out.
+
+`library.entry.update` replaces copies' values with their entries' current ones in one undo step (or
+`all: true`). A material keeps its name and bodies; every body, face and component showing a look's
+copy gets the new look. A copy changed in the design needs `discard_changes: true`, and a copy that
+can't be compared is refused with the reason; nothing changes then. A design without receipts is
+unchanged, and the last release keeps the receipts it doesn't know and saves them back.
+
+### Starred and recent entries
+
+```json
+{"command":"library.entry.favorite","params":{"entry":"user.shop/material-steel","favorite":true}}
+{"command":"library.entry.picks","params":{}}
+```
+
+The user's picks are the app's, per user and never the design's. `library.entry.favorite` stars an
+entry the session's libraries can use, or takes any star away, and the app keeps it: a material's
+star in `library_favorites` (at most 256), by its id; an appearance's in `render_library_favorites`,
+by its look, as `appearance.favorite` keeps one, so the Appearance panel and the Render library show
+one list. Every entry copied into a design with `entry` goes first in `library_recent` (at most 32).
+`library.entry.picks` lists the starred material entries and the recent ones, each with its state as
+`library.entry.status` words it; one that can't be used now (its place is offline, say) is listed
+with why, never left out or forgotten. `library.entry.list` marks a starred material entry
+`favorite: true`. Without the app (the CLI, a headless MCP server) nothing is kept.
 
 ## Scope
 

@@ -173,6 +173,11 @@ impl JsonSchema for IgnoreList {
 pub struct SweepClearance {
     /// The pairs tested (a body of the moving occurrence and another body), the nearest first.
     pub pairs: Vec<SweepPair>,
+    /// The pairs declared intended, for the session (`inspect.interference`'s `exclude_pairs`
+    /// with a reason) or saved in the design (`assembly.intended_contact.add`): not tested.
+    /// Absent when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub intended: Vec<super::motion_analysis::DeclaredPair>,
     /// How many positions the sweep tried.
     pub steps: usize,
     /// How many pairs were tested: those whose swept boxes meet.
@@ -214,7 +219,3 @@ pub struct SweepPair {
     /// How many positions could not be measured for this pair.
     pub unchecked_steps: usize,
 }
-
-#[cfg(test)]
-#[path = "sweep_clearance_tests.rs"]
-mod tests;

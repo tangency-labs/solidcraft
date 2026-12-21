@@ -175,3 +175,17 @@ fn hidden_bodies_are_out_of_scope() {
     run(&mut s, "browser.visibility", json!({"items": ["Other"], "visible": false}));
     assert_eq!(crate::shown_scope(&s), Some(Vec::new()), "nothing shown");
 }
+
+/// A Join To Object that keeps the body it runs to apart still gets a verdict: its New Body run
+/// leaves that Join-only choice out rather than being refused.
+#[test]
+fn a_join_to_object_with_its_body_apart_gets_a_verdict() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [30, 0, 0], "body_name": "Box"}));
+    sketch(&mut s, 0.0, "Base", &[], &[([0.0, 0.0], [10.0, 10.0])]);
+    let cmds = vec![(
+        "solid.extrude".to_string(),
+        json!({"sketch": "Base", "profiles": [{"point": [5, 5]}], "to": [40, 10, 20], "operation": "join", "to_body_apart": true}),
+    )];
+    assert_eq!(addition(&s, &cmds, false), Some(Addition::Apart));
+}

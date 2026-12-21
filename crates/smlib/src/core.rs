@@ -51,9 +51,9 @@ mod trim_tests;
 
 #[cfg(test)]
 pub(crate) use convert::from_arrays;
-pub(crate) use convert::{from_arrays_with_shell_order, to_arrays, to_arrays_sampled_trims};
+pub(crate) use convert::{from_arrays_with_shell_order, plane_placement, to_arrays, to_arrays_sampled_trims};
 pub(crate) use measure::{
-    area, bounds, check, check_local, check_scoped, check_with, classify_point, classify_points, curve_face_gap_bound, edge_face_distance,
+    area, bounds, check, check_local, check_owned, check_scoped, classify_point, classify_points, curve_face_gap_bound, edge_face_distance,
     face_flat_corners, is_manifold_solid, mass_properties, solid_count,
 };
 
@@ -180,7 +180,7 @@ pub(crate) fn write_kernel_profiles(w: &mut impl std::io::Write) -> std::io::Res
 /// remembers; marks, identities and what is only kept to reuse memory change no answer, and a
 /// kernel holds no position in a random sequence: each sampling call draws from the start of the
 /// seed's. The certificates it finished, kept by the exact content of their inputs
-/// (`recertify_memo`, the curve analyses), are the answers running them again gives, so they
+/// (`certificates`, the curve analyses), are the answers running them again gives, so they
 /// stay. Tolerances and fixes are the same on every kernel.)
 fn start_clean(k: &mut Kernel) {
     *k.blend_station_memo.borrow_mut() = Default::default();
@@ -264,7 +264,7 @@ fn call_on<T: dump::Answer>(
     let r = match caught {
         Ok(Ok(v)) => Ok(v),
         Ok(Err(e)) => {
-            code = Some(crate::failure::FailureCode::of_kernel(call, &e));
+            code = Some(e.failure_code(call));
             Err(Error::Solidcore(format!("{call}: {e}")))
         }
         Err(p) => {
@@ -307,20 +307,13 @@ fn call_on<T: dump::Answer>(
     r
 }
 
-/// A call the capi checks for `SM_SUCCESS`, treating any other status as no answer: an error
-/// that stands for an SMLib status exactly ([`SolidError::sm_status`](solidcore::SolidError::sm_status),
-/// solidcore#1452) is `None`. Every other solidcore error
-/// (unported code, invalid input to an adapter, a missing record...) is not a status the C++
-/// path returns, so it fails the call instead of hiding as a skipped entity. So does a status
-/// error whose cause chain holds a solidcore-side failure or a cancellation
-/// ([`SolidError::is_status_answer`](solidcore::SolidError::is_status_answer)), or a blend
-/// certificate that spent its work budget
-/// ([`SolidError::is_not_certified`](solidcore::SolidError::is_not_certified)), the rule of
-/// solidcore-ops' `session::answer`.
+/// Use the same rule as solidcore-ops for a query that gives no answer.
+/// [`solidcore_ops::error::is_no_answer`] keeps unported calls, cancellations and
+/// exhausted blend certificates visible as errors even when another failure wraps them.
 pub(crate) fn answer<T>(r: std::result::Result<T, solidcore::SolidError>) -> std::result::Result<Option<T>, solidcore::SolidError> {
     match r {
         Ok(v) => Ok(Some(v)),
-        Err(e) if e.is_status_answer() && !std::iter::successors(Some(&e), |e| e.cause()).any(|e| e.is_not_certified()) => Ok(None),
+        Err(e) if solidcore_ops::error::is_no_answer(&e) => Ok(None),
         Err(e) => Err(e),
     }
 }

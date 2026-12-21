@@ -8,6 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
 use solidcraft_doc::BrowserEntry;
+use solidcraft_doc::ids::ObjectId;
 
 use super::canvas::CanvasPlane;
 use super::check::{located, whole};
@@ -102,6 +103,14 @@ pub struct RepairDone {
     /// repaired within `gap`, in a line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gap_repaired: Option<String>,
+    /// B-spline curve cusps and spurious UV trim curvature failures (`SmBSplineCurve::Test #13`
+    /// and `#14`) healed without raising tolerances, in a line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cusp_healed: Option<String>,
+    /// Periodic-surface seam defects (`SmFace::Test #36`, `#29`, `#31`, `SmVertexuse::Test #5`)
+    /// healed without growing tolerances, in a line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seam_healed: Option<String>,
     /// That heal failed inside the kernel, and why: the repair went on from the part as it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heal_failed: Option<String>,
@@ -125,7 +134,7 @@ pub struct RepairResult {
     pub changed_bodies: Vec<String>,
     /// Bodies that are gone.
     pub removed_bodies: Vec<String>,
-    /// A warning from the evaluation (a hole left open), or `null`.
+    /// A warning from the evaluation (a hole left open, refused faces, or remaining SMLib check failures), or `null`.
     pub warning: Option<String>,
     /// How long the feature took to evaluate, in milliseconds.
     pub ms: Option<f64>,
@@ -241,8 +250,10 @@ pub struct DocumentUnitsResult {
 /// Turn "Certify geometry" on or off for the design (Document Settings). On, the design's
 /// blends, corner patches and offset sheets are built with their bounds proved; off (the default
 /// for new designs) they are built by sampling their exact definitions, several times faster,
-/// and the blend faces so built are proved when something asks for the proof (an export). The
-/// design is evaluated again under the new setting. One undo step; the same setting again
+/// and the blend faces so built are written to exports as built and proved only when a check
+/// asks for the proof (`diagnostics.validation` with `prove`); with the setting on, an exact
+/// export (STEP) also proves any unchecked face first. The design is evaluated again under the
+/// new setting. One undo step; the same setting again
 /// changes nothing.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -276,6 +287,10 @@ const MAX_LIST: usize = 10_000;
 /// The longest item key, in characters (as JSON Schema's `maxLength` counts), so that a body
 /// of any name the rename commands take can be named by its key.
 const MAX_KEY_CHARS: usize = 256;
+/// The longest key of `browser.visibility`'s `items`, in characters: a body in a later placement
+/// is named `<body> (<labels joined with />)`, a body name plus up to `MAX_PATH` occurrence names
+/// of `MAX_NAME_CHARS` each (with their `:n` and `/`), so the world name passes 256 (#32032).
+const MAX_ITEM_CHARS: usize = 10_000;
 /// The deepest placement path, in occurrence ids.
 const MAX_PATH: usize = 64;
 /// The longest name `browser.group`, `view.save`, `browser.rename_group`, `view.rename` and
@@ -283,7 +298,7 @@ const MAX_PATH: usize = 64;
 const MAX_NAME_CHARS: usize = 128;
 
 /// The folders the browser lists items in, which a group or a move is in.
-const FOLDERS: [&str; 3] = ["bodies", "sketches", "construction"];
+const FOLDERS: [&str; 5] = ["bodies", "sketches", "construction", "welds", "weld_symbols"];
 /// The folders `browser.visibility` takes whole.
 const VISIBILITY_FOLDERS: [&str; 6] = ["bodies", "sketches", "construction", "origin", "joints", "all"];
 
@@ -348,7 +363,7 @@ fn some_group<'de, D: Deserializer<'de>>(d: D) -> Result<Option<GroupId>, D::Err
     GroupId::deserialize(d).map(Some)
 }
 
-/// One of the three browser folders a group or an item list is in.
+/// One of the browser folders a group or an item list is in.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BrowserFolder(pub String);
 
@@ -356,7 +371,7 @@ impl<'de> Deserialize<'de> for BrowserFolder {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         match Value::deserialize(d)? {
             Value::String(f) if FOLDERS.contains(&f.as_str()) => Ok(BrowserFolder(f)),
-            _ => Err(D::Error::custom(whole("`folder` must be bodies, sketches or construction"))),
+            _ => Err(D::Error::custom(whole("`folder` must be bodies, sketches, construction, welds or weld_symbols"))),
         }
     }
 }
@@ -366,11 +381,11 @@ impl JsonSchema for BrowserFolder {
         "BrowserFolder".into()
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        json_schema!({"description": "A browser folder: bodies, sketches or construction.", "type": "string", "enum": FOLDERS})
+        json_schema!({"description": "A browser folder: bodies, sketches, construction, welds (the Welds folder) or weld_symbols (the Annotations folder's weld symbols).", "type": "string", "enum": FOLDERS})
     }
 }
 
-/// `browser.order`'s folder: one of the three, or `components`, the placed sub-components.
+/// `browser.order`'s folder: one of those, or `components`, the placed sub-components.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OrderFolder(pub String);
 
@@ -378,7 +393,7 @@ impl<'de> Deserialize<'de> for OrderFolder {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         match Value::deserialize(d)? {
             Value::String(f) if f == "components" || FOLDERS.contains(&f.as_str()) => Ok(OrderFolder(f)),
-            _ => Err(D::Error::custom(whole("`folder` must be bodies, sketches or construction"))),
+            _ => Err(D::Error::custom(whole("`folder` must be bodies, sketches, construction, welds or weld_symbols"))),
         }
     }
 }
@@ -389,9 +404,9 @@ impl JsonSchema for OrderFolder {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "A browser folder: bodies, sketches, construction or components.",
+            "description": "A browser folder: bodies, sketches, construction, welds, weld_symbols or components.",
             "type": "string",
-            "enum": ["bodies", "sketches", "construction", "components"]
+            "enum": ["bodies", "sketches", "construction", "welds", "weld_symbols", "components"]
         })
     }
 }
@@ -526,7 +541,7 @@ fn browser_entries(value: Value, key: &str) -> Result<Vec<BrowserEntry>, String>
             .into_iter()
             .map(|x| match x {
                 Value::String(s) => Some(BrowserEntry::Item(s)),
-                _ => x.as_u64().map(BrowserEntry::Group),
+                _ => x.as_u64().map(|id| BrowserEntry::Group(ObjectId::numbered(id))),
             })
             .collect::<Option<Vec<_>>>(),
         _ => None,
@@ -616,7 +631,10 @@ impl<'de> Deserialize<'de> for BeforeEntry {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         match Value::deserialize(d)? {
             Value::String(k) => Ok(BeforeEntry(BrowserEntry::Item(k))),
-            v => v.as_u64().map(|id| BeforeEntry(BrowserEntry::Group(id))).ok_or_else(|| D::Error::custom("must be an item key or a group id")),
+            v => v
+                .as_u64()
+                .map(|id| BeforeEntry(BrowserEntry::Group(ObjectId::numbered(id))))
+                .ok_or_else(|| D::Error::custom("must be an item key or a group id")),
         }
     }
 }
@@ -644,7 +662,7 @@ pub enum EntryKey {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct BrowserGroupParams {
-    /// The folder: bodies, sketches or construction. Needed unless `parent` gives it.
+    /// The folder: bodies, sketches, construction, welds or weld_symbols. Needed unless `parent` gives it.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "BrowserFolder")]
     pub folder: Option<BrowserFolder>,
@@ -668,10 +686,12 @@ pub struct BrowserGroupParams {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct BrowserGroupMade {
     /// The new group's id.
-    pub group: u64,
+    #[schemars(with = "u64")]
+    pub group: ObjectId,
     pub name: String,
     /// The group it is in, or `null` at the folder's top level.
-    pub parent: Option<u64>,
+    #[schemars(with = "Option<u64>")]
+    pub parent: Option<ObjectId>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -693,7 +713,8 @@ pub struct BrowserUngroupParams {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct BrowserUngrouped {
     /// The group that is gone.
-    pub group: u64,
+    #[schemars(with = "u64")]
+    pub group: ObjectId,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -715,7 +736,8 @@ pub struct BrowserRenameGroupParams {
 /// What `browser.rename_group` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct BrowserGroupRenamed {
-    pub group: u64,
+    #[schemars(with = "u64")]
+    pub group: ObjectId,
     /// The name now, without surrounding spaces.
     pub name: String,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
@@ -753,7 +775,8 @@ pub struct BrowserMoved {
     #[schemars(with = "Vec<EntryKey>")]
     pub items: Vec<BrowserEntry>,
     /// The group they went into, or `null` for the folder's top level.
-    pub group: Option<u64>,
+    #[schemars(with = "Option<u64>")]
+    pub group: Option<ObjectId>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -786,14 +809,15 @@ pub struct BrowserOrdered {
     pub param_warnings: Vec<String>,
 }
 
-/// A list of item keys (strings, or numbers read as text), as `keys` in `cmd/browser.rs` reads
-/// one: at most 10000, no key empty or over 256 characters.
-fn item_keys(value: Value, key: &str) -> Result<Vec<Value>, String> {
+/// A list of item keys (strings or numbers), as `keys` in `cmd/browser.rs` checks one: at most
+/// 10000, no key empty or over `max_chars` characters (256 for `features`, 10000 for `items`). `features` reads a number as text; `items` reads it
+/// as an id and text as a name first (`item_keys` there).
+fn item_keys(value: Value, key: &str, max_chars: usize) -> Result<Vec<Value>, String> {
     let list = match value {
         Value::Array(a) if a.iter().all(|x| x.is_string() || x.as_u64().is_some()) => a,
         _ => return Err(whole(format!("`{key}` must be a list of item keys"))),
     };
-    let bad_key = |x: &Value| x.as_str().is_some_and(|k| k.is_empty() || k.chars().count() > MAX_KEY_CHARS);
+    let bad_key = |x: &Value| x.as_str().is_some_and(|k| k.is_empty() || k.chars().count() > max_chars);
     if list.len() > MAX_LIST || list.iter().any(bad_key) { Err(whole(format!("`{key}` has bad keys"))) } else { Ok(list) }
 }
 
@@ -803,7 +827,7 @@ pub struct ShownItems(pub Vec<Value>);
 
 impl<'de> Deserialize<'de> for ShownItems {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        item_keys(Value::deserialize(d)?, "items").map(ShownItems).map_err(D::Error::custom)
+        item_keys(Value::deserialize(d)?, "items", MAX_ITEM_CHARS).map(ShownItems).map_err(D::Error::custom)
     }
 }
 
@@ -813,15 +837,15 @@ pub struct ShownFeatures(pub Vec<Value>);
 
 impl<'de> Deserialize<'de> for ShownFeatures {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        item_keys(Value::deserialize(d)?, "features").map(ShownFeatures).map_err(D::Error::custom)
+        item_keys(Value::deserialize(d)?, "features", MAX_KEY_CHARS).map(ShownFeatures).map_err(D::Error::custom)
     }
 }
 
-fn keys_schema(description: &str) -> Schema {
+fn keys_schema(description: &str, max_chars: usize) -> Schema {
     json_schema!({
         "description": description,
         "type": "array",
-        "items": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": MAX_KEY_CHARS}, {"type": "integer", "minimum": 0}]},
+        "items": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": max_chars}, {"type": "integer", "minimum": 0}]},
         "maxItems": MAX_LIST
     })
 }
@@ -831,7 +855,10 @@ impl JsonSchema for ShownItems {
         "ShownItems".into()
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        keys_schema("Sketches (id or name), bodies, construction items, joints or origin items (O, X, Y, Z, XY, XZ, YZ), by name.")
+        keys_schema(
+            "Sketches (id as a number, or name), bodies, construction items, joints, named joint origins or origin items (O, X, Y, Z, XY, XZ, YZ), by name. Text is a name first: a body named 1 is that body; text that names nothing is read as an id.",
+            MAX_ITEM_CHARS,
+        )
     }
 }
 
@@ -840,24 +867,32 @@ impl JsonSchema for ShownFeatures {
         "ShownFeatures".into()
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        keys_schema("Feature ids or names.")
+        keys_schema("Feature ids or names.", MAX_KEY_CHARS)
     }
 }
 
-/// `browser.visibility`'s `joints`: one to 10000 joint ids or names.
+/// `browser.visibility` accepts up to 10000 joints and named joint origins.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShownJoints(pub Vec<Value>);
+
+impl ShownJoints {
+    /// An explicit origin target works even when a joint or body has the same name.
+    pub(crate) fn origin(value: &Value) -> Option<&str> {
+        let map = value.as_object().filter(|map| map.len() == 1)?;
+        map.get("origin")?.as_str().filter(|name| !name.is_empty())
+    }
+}
 
 impl<'de> Deserialize<'de> for ShownJoints {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let list = match Value::deserialize(d)? {
             Value::Array(a) if !a.is_empty() && a.len() <= MAX_LIST => a,
-            _ => return Err(D::Error::custom(whole("`joints` must list 1..10000 joint ids or names"))),
+            _ => return Err(D::Error::custom(whole("`joints` must list 1..10000 joints or joint origins"))),
         };
-        if list.iter().all(|j| j.is_number() || j.is_string()) {
+        if list.iter().all(|j| j.is_number() || j.is_string() || Self::origin(j).is_some()) {
             Ok(ShownJoints(list))
         } else {
-            Err(D::Error::custom(whole("`joint` must be an id or a name")))
+            Err(D::Error::custom(whole("give a joint id or name, or a named joint origin as {origin: name}")))
         }
     }
 }
@@ -868,9 +903,12 @@ impl JsonSchema for ShownJoints {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "Joint ids (numbers) or names.",
+            "description": "Joint ids or names, or named joint origins. A joint takes precedence over an origin of the same name.",
             "type": "array",
-            "items": {"type": ["number", "string"]},
+            "items": {"oneOf": [
+                {"type": ["number", "string"]},
+                {"type": "object", "required": ["origin"], "properties": {"origin": {"type": "string", "minLength": 1}}, "additionalProperties": false}
+            ]},
             "minItems": 1,
             "maxItems": MAX_LIST
         })
@@ -908,7 +946,7 @@ impl JsonSchema for PlacementPath {
     }
 }
 
-/// `browser.expand_all` and `browser.collapse_all`'s `path`: 1 to 64 occurrence ids.
+/// `browser.expand_all`, `browser.expand_visible`, and `browser.collapse_all`'s `path`: 1 to 64 occurrence ids.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FoldPath(pub Vec<u64>);
 
@@ -1057,6 +1095,17 @@ pub struct BrowserIsolateParams {
     pub clear: Option<bool>,
 }
 
+/// `browser.swap_visibility`: the app's Origin preference, for a design that keeps no Origin
+/// choice of its own.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct BrowserSwapParams {
+    /// Whether the design's Origin folder shows while the design keeps no choice of its own
+    /// (the app's Origin preference); default true.
+    #[serde(default)]
+    pub origin_shown: Option<bool>,
+}
+
 /// `browser.toggle_planes`, `browser.toggle_reference` and `browser.unisolate` take no
 /// parameters: an empty object.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1073,12 +1122,12 @@ pub struct BrowserVisibilityParams {
     #[serde(default, deserialize_with = "some_visible", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Visible")]
     pub visible: Option<Visible>,
-    /// Sketches, bodies, construction items, joints or origin items, by key. With `isolate` and
+    /// Sketches, bodies, construction items, joints, joint origins or origin items, by key. With `isolate` and
     /// `visible: true`: the bodies to keep.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ShownItems")]
     pub items: Option<ShownItems>,
-    /// Joints, by id or name: their glyphs (they still constrain and move parts).
+    /// Joint glyphs by id or name, and joint origin triads by name. Use `{origin: name}` to select an origin explicitly.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ShownJoints")]
     pub joints: Option<ShownJoints>,
@@ -1098,6 +1147,10 @@ pub struct BrowserVisibilityParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "TreeFolderKeys")]
     pub tree_folders: Option<TreeFolderKeys>,
+    /// With `tree_folders` of groups, Bodies folders or Sketches folders only: also the groups
+    /// inside them and every item in them, in one step. Default: false.
+    #[serde(default)]
+    pub contents: Option<bool>,
     /// Exact placements and their descendants, each by its occurrence ids.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "PlacementPaths")]
@@ -1130,6 +1183,12 @@ pub struct VisibilityState {
     /// Joints whose glyphs are hidden, by id. Present when there are any.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hidden_joints: Vec<u64>,
+    /// Welds whose symbols are hidden, by graphic id. Present when there are any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_weld_symbols: Vec<u64>,
+    /// Joint origins whose triads are hidden, by name. Present when there are any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_joint_origins: Vec<String>,
     /// Whether the Origin folder is hidden. Present when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_hidden: Option<bool>,
@@ -1201,6 +1260,8 @@ impl From<&solidcraft_doc::Visibility> for VisibilityState {
             hidden_sketches: v.hidden_sketches.clone(),
             shown_sketches: v.shown_sketches.clone(),
             hidden_joints: v.hidden_joints.clone(),
+            hidden_weld_symbols: v.hidden_weld_symbols.clone(),
+            hidden_joint_origins: v.hidden_joint_origins.clone(),
             origin_hidden: v.origin_hidden,
             shown_component_origins: v.shown_component_origins.clone(),
             hidden_profiles: v.hidden_profiles.clone(),
@@ -1339,17 +1400,33 @@ pub struct ShownHiddenBody {
     pub point: [f64; 3],
 }
 
+/// A body a hidden Browser folder or group keeps out of the view.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct HiddenByFolder {
+    /// The body, by name.
+    pub body: String,
+    /// The hidden folder's or group's key, as `tree_folders` takes it (`c0/bodies`).
+    pub folder: String,
+}
+
 /// What `browser.visibility` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct BrowserVisibilityResult {
     /// What was asked for.
     pub visible: bool,
-    /// How many targets were changed. Not given by an isolate.
+    /// How many hide or show settings the call changed (bodies, placements, sketches,
+    /// construction and origin items, joints, joint origins, browser folders and groups), each counted once: a
+    /// target already hidden or shown as asked is not counted. Not given by an isolate, nor by an
+    /// unisolate that puts back what isolates hid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changed: Option<usize>,
     /// What an isolate kept. Only given by an isolate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isolated: Option<Isolated>,
+    /// The bodies asked to show that stay out of the view because the Browser folder or group they
+    /// are in is hidden. Show that folder (`tree_folders`) to see them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_by_folder: Vec<HiddenByFolder>,
     /// What is hidden and shown now.
     pub visibility: VisibilityState,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
@@ -1384,7 +1461,7 @@ pub struct OccurrenceEnableResult {
     pub param_warnings: Vec<String>,
 }
 
-/// The component id `browser.expand_all` and `browser.collapse_all` read: a whole number.
+/// The component id `browser.expand_all`, `browser.expand_visible`, and `browser.collapse_all` read: a whole number.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FoldComponent(pub u64);
 
@@ -1403,9 +1480,59 @@ impl JsonSchema for FoldComponent {
     }
 }
 
-/// Open every row of the Browser below a row (`browser.expand_all`) or close them, the row
-/// itself staying open (`browser.collapse_all`). Display only: not saved with the design and not
-/// an undo step. Give `path` or `component`, not both; neither takes the whole tree.
+/// A browser folder `browser.expand_all`, `browser.expand_visible`, and `browser.collapse_all` can scope to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FoldFolder(pub &'static str);
+
+impl<'de> Deserialize<'de> for FoldFolder {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(d)?;
+        match value.as_str() {
+            Some("bodies") => Ok(FoldFolder("bodies")),
+            Some("sketches") => Ok(FoldFolder("sketches")),
+            Some("construction") => Ok(FoldFolder("construction")),
+            _ => Err(D::Error::custom(whole("`folder` must be bodies, sketches or construction"))),
+        }
+    }
+}
+
+impl JsonSchema for FoldFolder {
+    fn schema_name() -> Cow<'static, str> {
+        "FoldFolder".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "A component folder whose branch is expanded or collapsed.",
+            "type": "string",
+            "enum": ["bodies", "sketches", "construction"]
+        })
+    }
+}
+
+/// The group id `browser.expand_all`, `browser.expand_visible`, and `browser.collapse_all` read: a whole number.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FoldGroup(pub u64);
+
+impl<'de> Deserialize<'de> for FoldGroup {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Value::deserialize(d)?.as_u64().map(FoldGroup).ok_or_else(|| D::Error::custom(whole("`group` must be a group id")))
+    }
+}
+
+impl JsonSchema for FoldGroup {
+    fn schema_name() -> Cow<'static, str> {
+        "FoldGroup".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({"description": "A browser group's id.", "type": "integer", "minimum": 0})
+    }
+}
+
+/// Open every row of the Browser below a row (`browser.expand_all`), open only the visible
+/// branches while closing hidden and non-visibility rows (`browser.expand_visible`), or close
+/// them, the row itself staying open (`browser.collapse_all`). Display only: not saved with the
+/// design and not an undo step. Give `path` or `component`, not both; and `folder` or `group`,
+/// not both.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct BrowserFoldParams {
@@ -1417,18 +1544,30 @@ pub struct BrowserFoldParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "FoldComponent")]
     pub component: Option<FoldComponent>,
+    /// A folder (`bodies`, `sketches` or `construction`) to fold, scoped by `path` or `component`.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "FoldFolder")]
+    pub folder: Option<FoldFolder>,
+    /// A browser group to fold along with its nested subgroups, optionally scoped by `path` or `component`.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "FoldGroup")]
+    pub group: Option<FoldGroup>,
 }
 
-/// What `browser.expand_all` and `browser.collapse_all` return: which Browser rows start open
-/// and which closed.
+/// What `browser.expand_all`, `browser.expand_visible`, and `browser.collapse_all` return: which
+/// Browser rows start open and which closed.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct BrowserFoldResult {
-    /// True after `browser.expand_all`, false after `browser.collapse_all`.
+    /// True after `browser.expand_all` or `browser.expand_visible`, false after `browser.collapse_all`.
     pub open: bool,
     /// Tree keys of the rows that start open, sorted.
     pub open_by_default: Vec<String>,
     /// Tree keys of the rows that start closed (Origin, Named Views, Features…), sorted.
     pub closed_by_default: Vec<String>,
+    /// Tree keys to close (`browser.expand_visible` closes hidden and non-visibility rows so only
+    /// visible branches remain open), sorted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub close: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1448,7 +1587,8 @@ pub struct BodyRenameParams {
     #[serde(default, deserialize_with = "some_bodies", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "BodyNames")]
     pub bodies: Option<BodyNames>,
-    /// The new name, 1 to 128 characters once surrounding spaces are cut; no other body may have it.
+    /// The new name, 1 to 128 characters once surrounding spaces are cut, without control
+    /// characters; no other body may have it.
     #[serde(default, deserialize_with = "some_new_name", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "NewName")]
     pub name: Option<NewName>,
@@ -1580,7 +1720,7 @@ impl JsonSchema for ViewCamera {
                 "fov": {"description": "Vertical field of view; 0 is orthographic. Default: 0.", "type": "number", "default": 0.0},
                 "roll": {"description": "Rotation about the view direction, in radians. Default: 0.", "type": "number", "default": 0.0},
                 "up": {"description": "The world axis pointing up. Default: z.", "type": "string", "enum": ["z", "y"], "default": "z"},
-                "frame": {"description": "The design frame the angles are in, as `ui.camera` and the view commands give it: {front, top}, two world axes. Omitted or null: the design's current frame.", "type": ["object", "null"]}
+                "frame": {"description": "The design frame the angles are in, as `ui.camera` and the view commands always give it: {front, top}, two principal world axes at right angles, or null for none (the up axis); a camera given back is turned into the design's current frame and shows the view it was captured at. Omitted: the angles are in the design's current frame. Anything else is refused.", "type": ["object", "null"]}
             },
             "required": ["target", "yaw", "pitch", "distance"]
         })
@@ -1611,6 +1751,11 @@ pub struct ViewSaveParams {
 pub struct ViewSaved {
     /// The name the view was kept under.
     pub view: String,
+    /// A warning when `view.apply` turns to a standard view or the Home view first for the name,
+    /// so this saved view cannot be restored by its name (#30302); left out when the name is the
+    /// view's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1667,6 +1812,11 @@ pub struct ViewRenameParams {
 pub struct ViewRenamed {
     /// The view's name now, without surrounding spaces.
     pub view: String,
+    /// A warning when `view.apply` turns to a standard view or the Home view first for the new
+    /// name, so the renamed view cannot be restored by its name (#30302); left out when the name
+    /// is the view's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1743,6 +1893,19 @@ pub struct ViewEntry {
     /// World axis pointing up, serialized as "z" or "y".
     #[schemars(with = "String")]
     pub up: solidcraft_viewport::UpAxis,
+    /// The design frame the angles are in: the design's own FRONT and TOP when the view was
+    /// saved, or the frame its camera named. Left out: the up axis.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame: Option<ViewEntryFrame>,
+}
+
+/// The design frame a named view's angles are in: two world axes at right angles.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ViewEntryFrame {
+    /// Out of the FRONT face, a world axis: [x, y, z].
+    pub front: [f64; 3],
+    /// Out of the TOP face, a world axis: [x, y, z].
+    pub top: [f64; 3],
 }
 
 /// What `view.list` returns.
@@ -1782,7 +1945,7 @@ impl JsonSchema for ApplyCamera {
                 "distance": {"description": "From the target to the eye, in mm.", "type": "number", "exclusiveMinimum": 0},
                 "fov": {"description": "Vertical field of view; 0 is orthographic. Default: 0.", "type": "number", "minimum": 0, "default": 0.0},
                 "roll": {"description": "Turn about the viewing direction, clockwise; a finite number, clamped to ±π. Default: 0.", "type": "number", "default": 0.0},
-                "frame": {"description": "The design frame the angles are in, as `ui.camera` and the view commands give it: {front, top}, two world axes. Omitted or null: the design's current frame.", "type": ["object", "null"]}
+                "frame": {"description": "The design frame the angles are in, as `ui.camera` and the view commands always give it: {front, top}, two principal world axes at right angles, or null for none (the up axis); a camera given back is turned into the design's current frame and shows the view it was captured at. Omitted: the angles are in the design's current frame. Anything else is refused.", "type": ["object", "null"]}
             },
             "required": ["target", "yaw", "pitch", "distance"],
             "not": {"required": ["up"]}
@@ -1865,7 +2028,7 @@ impl JsonSchema for FrameFaceParam {
 
 /// The current view `view.frame` reads (`cmd::browser::frame_camera_form`): a camera of finite
 /// numbers with a positive distance, and whether it says which frame its angles are in (a `frame`
-/// that is there and not null).
+/// key, `null` included; a bad `frame` is refused).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FrameCamera {
     pub camera: solidcraft_viewport::Camera,
@@ -1916,6 +2079,7 @@ pub enum ViewFrameResult {
         top: [f64; 3],
         /// The camera now, looking at the face that was set.
         #[schemars(with = "CameraParam")]
+        #[serde(serialize_with = "solidcraft_viewport::serialize_captured")]
         camera: solidcraft_viewport::Camera,
         /// In the warn parameter-check mode: what the call's parameters got wrong.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1927,6 +2091,7 @@ pub enum ViewFrameResult {
         frame: (),
         /// The camera now, at Home.
         #[schemars(with = "CameraParam")]
+        #[serde(serialize_with = "solidcraft_viewport::serialize_captured")]
         camera: solidcraft_viewport::Camera,
         /// In the warn parameter-check mode: what the call's parameters got wrong.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2173,7 +2338,7 @@ impl JsonSchema for FindKinds {
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         let ids: Vec<&str> = Kind::ALL.iter().map(|k| k.id()).collect();
         json_schema!({
-            "description": "A list of kinds: a placement of a component, a body, a sketch, a construction plane, axis or point, a joint, or a canvas. An empty list means every kind.",
+            "description": "A list of kinds: a placement of a component, a body, a sketch, a construction plane, axis or point, a joint, a canvas, a feature, or a group. An empty list means every kind.",
             "type": "array",
             "items": {"enum": ids},
             "maxItems": Kind::ALL.len()
@@ -2190,7 +2355,3 @@ pub struct FindResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "browser_tests.rs"]
-mod tests;

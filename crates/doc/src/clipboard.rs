@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::persistent_name::{Base, EdgeName, FaceName, FeatureId, Rounds, Suffix};
+use crate::walk::{Ref, Walk};
 use crate::{FeatureKind, PlaneRef};
 
 /// Remap persistent topology tokens without rewriting arbitrary user expressions or labels.
@@ -23,7 +24,8 @@ pub fn remap_topology(name: &str, ids: &BTreeMap<u64, u64>, bodies: &BTreeMap<St
         && edge.faces.len() > 1
         && edge.to_string() == name
     {
-        let faces: Vec<String> = edge.faces.iter().map(|face| remap_topology(&face.to_string(), ids, bodies)).collect();
+        let mut faces: Vec<String> = edge.faces.iter().map(|face| remap_topology(&face.to_string(), ids, bodies)).collect();
+        faces.sort();
         let tie = edge.tie.map(|k| format!("~{k}")).unwrap_or_default();
         return format!("{}{tie}", faces.join("|"));
     }
@@ -121,6 +123,9 @@ pub fn remap_topology_faces(
                         for item in &mut edge.faces {
                             *item = face(item.clone(), ids, bodies, faces, &mut edge_changed)?;
                         }
+                        if edge.faces.len() > 1 {
+                            edge.faces.sort_by_cached_key(ToString::to_string);
+                        }
                         check_edge_tie(edge, edge_changed)?;
                         *changed |= edge_changed;
                     }
@@ -141,7 +146,10 @@ pub fn remap_topology_faces(
                     Suffix::Copy { feature: FeatureId(ids.get(&feature.0).copied().unwrap_or(feature.0)), instance }
                 }
                 Suffix::Piece(q) => {
-                    let around = q.around().iter().cloned().map(|n| face(n, ids, bodies, faces, changed)).collect::<crate::Result<Vec<_>>>()?;
+                    let mut around = q.around().iter().cloned().map(|n| face(n, ids, bodies, faces, changed)).collect::<crate::Result<Vec<_>>>()?;
+                    if around.len() > 1 {
+                        around.sort_by_cached_key(ToString::to_string);
+                    }
                     Suffix::Piece(crate::persistent_name::Qualifier::new(around, q.tie).unwrap_or(q))
                 }
                 other => other,
@@ -175,6 +183,9 @@ pub fn remap_topology_faces(
     for item in &mut edge.faces {
         *item = face(item.clone(), ids, bodies, faces, &mut changed)?;
     }
+    if edge.faces.len() > 1 {
+        edge.faces.sort_by_cached_key(ToString::to_string);
+    }
     check_edge_tie(&edge, changed)?;
     Ok(edge.to_string())
 }
@@ -187,11 +198,16 @@ fn mapped_name(n: &mut String, names: &BTreeMap<String, String>) {
 
 /// Simultaneous generated-parameter substitution: map values may themselves be old keys.
 pub fn clone_expression(source: &str, parameters: &BTreeMap<String, String>) -> String {
+    // Only the names the expression uses: each substitution below is checked against every new
+    // name, so a paste of thousands of inputs would otherwise compare millions of names for each
+    // expression, most of which name nothing.
+    let used = crate::expr::references(source);
+    let parameters: Vec<(&String, &String)> = parameters.iter().filter(|(old, _)| used.contains(old)).collect();
     let mut result = source.to_string();
     let mut temporary = Vec::new();
     for (index, (old, new)) in parameters.iter().enumerate() {
         let mut token = format!("__clone_reference_{index}");
-        while source.contains(&token) || parameters.values().any(|n| n == &token) {
+        while source.contains(&token) || parameters.iter().any(|(_, n)| **n == token) {
             token.push('_');
         }
         result = crate::expr::rename_reference(&result, old, &token);
@@ -237,20 +253,22 @@ fn remap_geo(
     bodies: &BTreeMap<String, String>,
     depth: usize,
     placements: PlacementRemap<'_>,
+    frozen_body_imports: &BTreeMap<String, u64>,
+    frozen_faces: &BTreeMap<String, Option<String>>,
 ) -> crate::Result<()> {
     use crate::construct::GeoRef;
     if depth > 64 {
         return Err(crate::DocError::Invalid("clone plane reference depth exceeded".into()));
     }
     match g {
-        GeoRef::SketchPoint { sketch, .. } | GeoRef::SketchCurve { sketch, .. } => {
+        GeoRef::SketchPoint { sketch, .. } | GeoRef::SketchCurve { sketch, .. } | GeoRef::SketchPlane { sketch } => {
             if let Some(new) = ids.get(sketch) {
                 *sketch = *new;
             }
         }
-        GeoRef::Face { name: Some(n), .. } | GeoRef::Edge { name: Some(n), .. } => *n = remap_topology(n, ids, bodies),
+        GeoRef::Face { name: Some(n), .. } | GeoRef::Edge { name: Some(n), .. } => *n = remap_topology_faces(n, ids, bodies, frozen_faces)?,
         GeoRef::PlacedEdge { path, author_path, name, .. } => {
-            *name = remap_topology(name, ids, bodies);
+            *name = remap_topology_faces(name, ids, bodies, frozen_faces)?;
             // The copy has one placement, so an edge on a sibling placement of the copied
             // component cannot keep its offset from the placement the feature is written in.
             if let PlacementRemap::Clone(Some(p)) = placements {
@@ -272,12 +290,12 @@ fn remap_geo(
         }
         GeoRef::Vertex { edges: Some(names), .. } => {
             for n in names {
-                *n = remap_topology(n, ids, bodies);
+                *n = remap_topology_faces(n, ids, bodies, frozen_faces)?;
             }
         }
-        GeoRef::Plane { plane } => remap_plane(plane, ids, bodies, depth + 1, placements)?,
+        GeoRef::Plane { plane } => remap_plane(plane, ids, bodies, depth + 1, placements, frozen_body_imports, frozen_faces)?,
         GeoRef::Datum { datum } => placements.remap(&mut datum.path, true)?,
-        GeoRef::Snap { of, .. } => remap_geo(of, ids, bodies, depth + 1, placements)?,
+        GeoRef::Snap { of, .. } => remap_geo(of, ids, bodies, depth + 1, placements, frozen_body_imports, frozen_faces)?,
         _ => {}
     }
     Ok(())
@@ -289,41 +307,163 @@ fn remap_plane(
     bodies: &BTreeMap<String, String>,
     depth: usize,
     placements: PlacementRemap<'_>,
+    frozen_body_imports: &BTreeMap<String, u64>,
+    frozen_faces: &BTreeMap<String, Option<String>>,
 ) -> crate::Result<()> {
     if depth > 64 {
         return Err(crate::DocError::Invalid("clone plane reference depth exceeded".into()));
     }
     match p {
         PlaneRef::Datum { datum } => placements.remap(&mut datum.path, true)?,
-        PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } => remap_plane(base, ids, bodies, depth + 1, placements)?,
+        PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } => {
+            remap_plane(base, ids, bodies, depth + 1, placements, frozen_body_imports, frozen_faces)?
+        }
         PlaneRef::ThroughPoint { base, point } => {
-            remap_plane(base, ids, bodies, depth + 1, placements)?;
-            remap_geo(point, ids, bodies, depth + 1, placements)?;
+            remap_plane(base, ids, bodies, depth + 1, placements, frozen_body_imports, frozen_faces)?;
+            remap_geo(point, ids, bodies, depth + 1, placements, frozen_body_imports, frozen_faces)?;
         }
         PlaneRef::AtAngle { base, line, pivot, .. } => {
-            remap_plane(base, ids, bodies, depth + 1, placements)?;
+            remap_plane(base, ids, bodies, depth + 1, placements, frozen_body_imports, frozen_faces)?;
             if let Some(g) = line {
-                remap_geo(g, ids, bodies, depth + 1, placements)?;
+                remap_geo(g, ids, bodies, depth + 1, placements, frozen_body_imports, frozen_faces)?;
             }
             if let Some(g) = pivot {
-                remap_geo(g, ids, bodies, depth + 1, placements)?;
+                remap_geo(g, ids, bodies, depth + 1, placements, frozen_body_imports, frozen_faces)?;
             }
         }
         PlaneRef::Face { name, anchor, .. } => {
-            if let Some(name) = name {
-                *name = remap_topology(name, ids, bodies);
-            }
             if let Some(anchor) = anchor {
-                anchor.remap_target(ids, bodies)?;
+                if let Some(name) = name {
+                    *name = remap_topology(name, ids, bodies);
+                }
+                anchor.remap_target_with_frozen(ids, bodies, frozen_body_imports)?;
+            } else if let Some(name) = name {
+                *name = remap_topology_faces(name, ids, bodies, frozen_faces)?;
             }
         }
         _ => {
             for r in p.refs_mut() {
-                remap_geo(r, ids, bodies, depth + 1, placements)?;
+                remap_geo(r, ids, bodies, depth + 1, placements, frozen_body_imports, frozen_faces)?;
             }
         }
     }
     Ok(())
+}
+
+/// A plane that lies on the features and bodies of a copied component (a canvas's), moved onto
+/// their copies: `ids` maps the feature ids, `bodies` the body names and `parameters` the user
+/// parameters to the copy's. A plane that lies on anything that was not copied is refused, and
+/// left as it was: the copy would otherwise show it where the original does.
+pub fn remap_plane_clone(
+    plane: &mut PlaneRef,
+    ids: &BTreeMap<u64, u64>,
+    bodies: &BTreeMap<String, String>,
+    parameters: &BTreeMap<String, String>,
+    placements: Option<&ClonePlacements<'_>>,
+) -> crate::Result<()> {
+    check_plane_copied(plane, ids, bodies, 0)?;
+    let mut copy = plane.clone();
+    remap_plane(&mut copy, ids, bodies, 0, PlacementRemap::Clone(placements), &BTreeMap::new(), &BTreeMap::new())?;
+    // Construction features and edge bodies are references `remap_plane` leaves to the walk.
+    copy.walk_refs_mut(&mut |r| match r {
+        Ref::Feature(id) => {
+            if let Some(new) = ids.get(&id.0) {
+                *id = crate::FeatureId(*new);
+            }
+        }
+        Ref::Body(name) => {
+            if let Some(new) = bodies.get(name.as_ref()) {
+                *name = crate::BodyName(new.clone());
+            }
+        }
+        Ref::Sketch(_) | Ref::FeatureName(_) => {}
+    });
+    copy.walk_exprs_mut(&mut |(_, e, _, _)| *e = clone_expression(e, parameters).into());
+    *plane = copy;
+    Ok(())
+}
+
+/// The expressions a plane reads (an offset's distance, an angle), for the parameters a copy brings.
+pub fn plane_expressions(plane: &PlaneRef) -> Vec<String> {
+    let mut out = Vec::new();
+    plane.walk_exprs(&mut |(_, e, _, _)| out.push(e.to_string()));
+    out
+}
+
+fn outside_copy() -> crate::DocError {
+    crate::DocError::Invalid("the plane lies on something outside the copy".into())
+}
+
+/// Refuse a plane that names a sketch, feature, body or face the copy does not have.
+fn check_plane_copied(plane: &PlaneRef, ids: &BTreeMap<u64, u64>, bodies: &BTreeMap<String, String>, depth: usize) -> crate::Result<()> {
+    if depth > 64 {
+        return Err(crate::DocError::Invalid("clone plane reference depth exceeded".into()));
+    }
+    match plane {
+        PlaneRef::Construction { feature, .. } if !ids.contains_key(&feature.0) => Err(outside_copy()),
+        PlaneRef::Sketch { sketch } if !ids.contains_key(&sketch.0) => Err(outside_copy()),
+        PlaneRef::Face { anchor: Some(anchor), .. } if !bodies.contains_key(&anchor.target.body) => Err(outside_copy()),
+        PlaneRef::Face { anchor: None, name: Some(name), .. } => check_name_copied(name, ids, bodies),
+        PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } => check_plane_copied(base, ids, bodies, depth + 1),
+        PlaneRef::ThroughPoint { base, point } => {
+            check_plane_copied(base, ids, bodies, depth + 1)?;
+            check_geo_copied(point, ids, bodies, depth + 1)
+        }
+        PlaneRef::AtAngle { base, line, pivot, .. } => {
+            check_plane_copied(base, ids, bodies, depth + 1)?;
+            for g in [line, pivot].into_iter().flatten() {
+                check_geo_copied(g, ids, bodies, depth + 1)?;
+            }
+            Ok(())
+        }
+        other => {
+            for g in other.clone().refs_mut() {
+                check_geo_copied(g, ids, bodies, depth + 1)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn check_geo_copied(g: &crate::construct::GeoRef, ids: &BTreeMap<u64, u64>, bodies: &BTreeMap<String, String>, depth: usize) -> crate::Result<()> {
+    use crate::construct::GeoRef;
+    if depth > 64 {
+        return Err(crate::DocError::Invalid("clone plane reference depth exceeded".into()));
+    }
+    match g {
+        GeoRef::SketchPoint { sketch, .. } | GeoRef::SketchCurve { sketch, .. } | GeoRef::SketchPlane { sketch } if !ids.contains_key(sketch) => {
+            Err(outside_copy())
+        }
+        GeoRef::Axis { feature } | GeoRef::ConstructPoint { feature } if !ids.contains_key(&feature.0) => Err(outside_copy()),
+        GeoRef::Face { name: Some(name), .. } | GeoRef::Edge { name: Some(name), .. } => check_name_copied(name, ids, bodies),
+        GeoRef::PlacedEdge { body, name, .. } => {
+            if !bodies.contains_key(body.as_ref()) {
+                return Err(outside_copy());
+            }
+            check_name_copied(name, ids, bodies)
+        }
+        GeoRef::Vertex { edges: Some(names), .. } => names.iter().try_for_each(|name| check_name_copied(name, ids, bodies)),
+        GeoRef::Plane { plane } => check_plane_copied(plane, ids, bodies, depth + 1),
+        GeoRef::Snap { of, .. } => check_geo_copied(of, ids, bodies, depth + 1),
+        _ => Ok(()),
+    }
+}
+
+/// A face or edge name belongs to the copy when every feature it names, and the body of a body
+/// face, were copied.
+fn check_name_copied(name: &str, ids: &BTreeMap<u64, u64>, bodies: &BTreeMap<String, String>) -> crate::Result<()> {
+    let name = crate::naming::legacy_name(name).unwrap_or(name);
+    if let Some((body, _)) = name.rsplit_once(":face:")
+        && !body.contains('|')
+    {
+        return if bodies.contains_key(body) { Ok(()) } else { Err(outside_copy()) };
+    }
+    let faces = match EdgeName::parse(name) {
+        Ok(edge) => edge.faces,
+        // Text of no known form names nothing that can be checked.
+        Err(_) => return Ok(()),
+    };
+    if faces.iter().flat_map(|face| face.features()).all(|id| ids.contains_key(&id.0)) { Ok(()) } else { Err(outside_copy()) }
 }
 
 /// A plane attached to a face of body `old`, with the body's name `new` in it. `None` for any
@@ -334,7 +474,7 @@ pub(crate) fn renamed_face_plane(plane: &PlaneRef, old: &str, new: &str) -> Opti
     let ids = BTreeMap::from([(anchor.target.origin_feature, anchor.target.origin_feature)]);
     let bodies = BTreeMap::from([(old.to_string(), new.to_string())]);
     let mut plane = plane.clone();
-    remap_plane(&mut plane, &ids, &bodies, 0, PlacementRemap::InPlace).ok()?;
+    remap_plane(&mut plane, &ids, &bodies, 0, PlacementRemap::InPlace, &BTreeMap::new(), &BTreeMap::new()).ok()?;
     Some(plane)
 }
 
@@ -367,13 +507,7 @@ fn remap_occurrence_path(path: &mut Vec<u64>, placements: Option<&ClonePlacement
     Ok(())
 }
 
-pub(crate) fn remap_link(
-    source: &mut solidcraft_sketch::LinkSource,
-    ids: &BTreeMap<u64, u64>,
-    names: &BTreeMap<String, String>,
-    bodies: &BTreeMap<String, String>,
-    depth: usize,
-) {
+pub(crate) fn remap_link(source: &mut solidcraft_sketch::LinkSource, ids: &BTreeMap<u64, u64>, bodies: &BTreeMap<String, String>, depth: usize) {
     use solidcraft_sketch::LinkSource;
     if depth > 64 {
         return;
@@ -384,6 +518,7 @@ pub(crate) fn remap_link(
         | LinkSource::Body { body }
         | LinkSource::Vertex { body, .. }
         | LinkSource::Iso { body, .. }
+        | LinkSource::Helix { body, .. }
         | LinkSource::Spun { body, .. } => mapped_name(body, bodies),
         LinkSource::SketchCurve { sketch, .. } | LinkSource::SketchPoint { sketch, .. } => {
             if let Some(new) = ids.get(sketch) {
@@ -397,16 +532,20 @@ pub(crate) fn remap_link(
             mapped_name(body, bodies);
         }
         LinkSource::Intersection { a, b } => {
-            remap_link(a, ids, names, bodies, depth + 1);
-            remap_link(b, ids, names, bodies, depth + 1);
+            remap_link(a, ids, bodies, depth + 1);
+            remap_link(b, ids, bodies, depth + 1);
         }
         LinkSource::FaceOffset { body, from, .. } => {
             mapped_name(body, bodies);
-            remap_link(from, ids, names, bodies, depth + 1);
+            remap_link(from, ids, bodies, depth + 1);
         }
-        LinkSource::Plane { name } | LinkSource::ConstructionPoint { name } => mapped_name(name, names),
-        // A construction axis, by name (#9324); the origin axes are no feature's.
-        LinkSource::Axis { name } if !matches!(name.as_str(), "X" | "Y" | "Z") => mapped_name(name, names),
+        // A construction point, axis or plane, by id (#28953). Origin axes and planes and a
+        // component origin's datum keys are no feature's.
+        LinkSource::ConstructionPoint { feature } | LinkSource::ConstructionAxis { feature } | LinkSource::ConstructionPlane { feature } => {
+            if let Some(new) = ids.get(feature) {
+                *feature = *new;
+            }
+        }
         _ => {}
     }
 }
@@ -421,7 +560,21 @@ impl crate::Feature {
         parameters: &BTreeMap<String, String>,
         placements: Option<&ClonePlacements<'_>>,
     ) -> crate::Result<()> {
-        self.remap_references(ids, names, bodies, parameters, PlacementRemap::Clone(placements))
+        self.remap_clone_with_frozen(ids, names, bodies, parameters, placements, &BTreeMap::new(), &BTreeMap::new())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn remap_clone_with_frozen(
+        &mut self,
+        ids: &BTreeMap<u64, u64>,
+        names: &BTreeMap<String, String>,
+        bodies: &BTreeMap<String, String>,
+        parameters: &BTreeMap<String, String>,
+        placements: Option<&ClonePlacements<'_>>,
+        frozen_body_imports: &BTreeMap<String, u64>,
+        frozen_faces: &BTreeMap<String, Option<String>>,
+    ) -> crate::Result<()> {
+        self.remap_references(ids, names, bodies, parameters, PlacementRemap::Clone(placements), frozen_body_imports, frozen_faces)
     }
 
     /// Remap references within the current design. Occurrence paths keep
@@ -432,9 +585,10 @@ impl crate::Feature {
         names: &BTreeMap<String, String>,
         bodies: &BTreeMap<String, String>,
     ) -> crate::Result<()> {
-        self.remap_references(ids, names, bodies, &BTreeMap::new(), PlacementRemap::InPlace)
+        self.remap_references(ids, names, bodies, &BTreeMap::new(), PlacementRemap::InPlace, &BTreeMap::new(), &BTreeMap::new())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn remap_references(
         &mut self,
         ids: &BTreeMap<u64, u64>,
@@ -442,8 +596,16 @@ impl crate::Feature {
         bodies: &BTreeMap<String, String>,
         parameters: &BTreeMap<String, String>,
         placements: PlacementRemap<'_>,
+        frozen_body_imports: &BTreeMap<String, u64>,
+        frozen_faces: &BTreeMap<String, Option<String>>,
     ) -> crate::Result<()> {
         use FeatureKind as K;
+        // A revolve To a planar face keeps the face's anchor, as a sketch on that face does.
+        if let K::Revolve { to_ref: Some(crate::ObjectRef(crate::construct::GeoRef::Plane { plane: plane @ PlaneRef::Face { .. } })), .. } =
+            &self.kind
+        {
+            checked_plane(plane, 0)?;
+        }
         match &self.kind {
             K::Sketch { plane, sketch } => {
                 checked_plane(plane, 0)?;
@@ -452,6 +614,11 @@ impl crate::Feature {
                 }
             }
             K::FrameEndCap { ends, .. } => {
+                for end in ends {
+                    checked_plane(&end.plane, 0)?;
+                }
+            }
+            K::FrameEndPlate { ends, .. } => {
                 for end in ends {
                     checked_plane(&end.plane, 0)?;
                 }
@@ -472,17 +639,30 @@ impl crate::Feature {
                     checked_plane(&support.plane, 0)?;
                 }
             }
+            K::FrameJointPlate { joints, .. } => {
+                for joint in joints {
+                    checked_plane(&joint.plane, 0)?;
+                }
+            }
+            K::Split { plane, plane_trim, .. } => {
+                checked_plane(plane, 0)?;
+                if let Some(trim) = plane_trim {
+                    for plane in &trim.planes {
+                        checked_plane(plane, 0)?;
+                    }
+                }
+            }
             K::FramePlate { plane, .. }
             | K::ConstructionPlane { plane }
-            | K::Split { plane, .. }
             | K::SplitFace { plane, .. }
             | K::Mirror { plane, .. }
             | K::SurfaceTrim { plane, .. } => checked_plane(plane, 0)?,
             K::Draft { neutral, .. } => checked_plane(neutral, 0)?,
+            K::PartingDraft { plane, .. } => checked_plane(plane, 0)?,
             K::ReplaceFace { target, .. } => checked_plane(target, 0)?,
             K::SurfaceExtend { up_to: Some(crate::ExtendTo::Plane(plane)), .. } => checked_plane(plane, 0)?,
             K::Thread { up_to: Some(crate::ThreadLimit::Plane(plane)), .. } => checked_plane(plane, 0)?,
-            K::ConstructionAxis { def } => {
+            K::ConstructionAxis { def, .. } => {
                 for r in def.refs() {
                     checked_geo(r, 0)?;
                 }
@@ -497,6 +677,11 @@ impl crate::Feature {
             | K::SurfaceRevolve { axis: crate::AxisRef::Model { geo }, .. }
             | K::Pattern { pattern: crate::PatternKind::Circular { axis_ref: Some(geo), .. }, .. }
             | K::Move { rotate_about: Some(geo), .. } => checked_geo(geo, 0)?,
+            K::Pattern { pattern: crate::PatternKind::Rectangular { reference1, reference2, .. }, .. } => {
+                for end in [reference1, reference2].into_iter().flatten() {
+                    checked_geo(&end.target, 0)?;
+                }
+            }
             K::FrameMember { pairs, .. } => {
                 for p in pairs {
                     checked_geo(&p.a, 0)?;
@@ -506,8 +691,8 @@ impl crate::Feature {
             K::Scale { about: Some(crate::ScaleAbout::Pick { at }), .. } => checked_geo(at, 0)?,
             _ => {}
         }
-        // Feature names are remapped once here; the geometry pass below handles only
-        // sketch ids and topology, so a copy whose new name is also an old key is not remapped twice.
+        // Typed feature references are remapped once here. The geometry pass handles
+        // occurrence paths, topology and sketch IDs embedded in geometry references.
         self.kind.remap_refs(ids, names);
         for n in &mut self.body_names {
             mapped_name(n, bodies);
@@ -519,15 +704,15 @@ impl crate::Feature {
             mapped_name(n, parameters);
         }
         for n in self.face_names.iter_mut().chain(&mut self.edge_names) {
-            *n = remap_topology(n, ids, bodies);
+            *n = remap_topology_faces(n, ids, bodies, frozen_faces)?;
         }
-        for (_, e, _) in self.kind.inputs_mut() {
-            *e = clone_expression(e, parameters).into();
-        }
-        for e in self.kind.placement_exprs_mut() {
-            *e = clone_expression(e, parameters).into();
-        }
+        self.kind.clone_expressions(parameters);
         self.kind.remap_bodies(bodies);
+        if let K::Revolve { to_ref: Some(crate::ObjectRef(crate::construct::GeoRef::Plane { plane: plane @ PlaneRef::Face { .. } })), .. } =
+            &mut self.kind
+        {
+            remap_plane(plane, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?;
+        }
         match &mut self.kind {
             K::Form { definition, .. } => {
                 if let Some(pipe) = &mut definition.pipe {
@@ -541,87 +726,133 @@ impl crate::Feature {
                 }
             }
             K::Sketch { plane, sketch } => {
-                remap_plane(plane, ids, bodies, 0, placements)?;
+                remap_plane(plane, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?;
                 for n in sketch.dimension_params_mut().into_iter().flatten() {
                     mapped_name(n, parameters);
                 }
                 for n in sketch.driven_dimension_params_mut().into_iter().flatten() {
                     mapped_name(n, parameters);
                 }
-                for e in sketch.text_exprs_mut() {
-                    *e = clone_expression(e, parameters);
-                }
-                // An equation curve's variable is its own: a parameter of that name is not renamed in it.
-                for (variable, e) in sketch.equation_exprs_mut() {
-                    let others: BTreeMap<String, String> =
-                        parameters.iter().filter(|(old, _)| old.as_str() != variable).map(|(o, n)| (o.clone(), n.clone())).collect();
-                    *e = clone_expression(e, &others);
+                // A 3D constraint held to a construction plane holds the copy's (#28953); one held
+                // to a face, the copy's face, by its body and its face's name together.
+                for constraint in &mut sketch.wire_constraints {
+                    if let Some(solidcraft_sketch::PlaneOf::Model(plane)) = constraint.kind.plane_mut() {
+                        remap_link(&mut plane.source, ids, bodies, 0);
+                        if let Some(n) = plane.face_name.as_mut() {
+                            *n = remap_topology_faces(n, ids, bodies, frozen_faces)?;
+                        }
+                    }
                 }
                 for link in &mut sketch.links {
-                    remap_link(&mut link.source, ids, names, bodies, 0);
+                    remap_link(&mut link.source, ids, bodies, 0);
                     for pin in &mut link.sketch_placements {
                         if let Some(id) = ids.get(&pin.sketch) {
                             pin.sketch = *id;
                         }
                     }
-                    for n in link.face_name.iter_mut().chain(&mut link.edge_name).chain(&mut link.vertex_name).chain(&mut link.curve_edges) {
-                        *n = remap_topology(n, ids, bodies);
+                    if link.auto_face {
+                        if let Some(n) = link.face_name.as_mut() {
+                            *n = remap_topology(n, ids, bodies);
+                        }
+                    } else if let Some(n) = link.face_name.as_mut() {
+                        *n = remap_topology_faces(n, ids, bodies, frozen_faces)?;
+                    }
+                    for n in link.edge_name.iter_mut().chain(&mut link.vertex_name).chain(&mut link.omit_edges) {
+                        *n = remap_topology_faces(n, ids, bodies, frozen_faces)?;
+                    }
+                    for n in &mut link.curve_edges {
+                        if !n.is_empty() {
+                            *n = remap_topology_faces(n, ids, bodies, frozen_faces).unwrap_or_default();
+                        }
                     }
                 }
             }
             K::FrameEndCap { ends, .. } => {
                 for end in ends {
-                    remap_plane(&mut end.plane, ids, bodies, 0, placements)?;
+                    remap_plane(&mut end.plane, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?;
+                }
+            }
+            K::FrameEndPlate { ends, .. } => {
+                for end in ends {
+                    remap_plane(&mut end.plane, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?;
                 }
             }
             K::FrameTrim { to, .. } => {
                 for target in to {
                     match target {
-                        crate::frame::TrimTarget::Plane { plane } => remap_plane(plane, ids, bodies, 0, placements)?,
+                        crate::frame::TrimTarget::Plane { plane } => {
+                            remap_plane(plane, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?
+                        }
                         crate::frame::TrimTarget::Point { point: r }
                         | crate::frame::TrimTarget::Line { line: r }
-                        | crate::frame::TrimTarget::Surface { surface: r } => remap_geo(&mut r.0, ids, bodies, 0, placements)?,
+                        | crate::frame::TrimTarget::Surface { surface: r } => {
+                            remap_geo(&mut r.0, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?
+                        }
                         crate::frame::TrimTarget::Member { .. } | crate::frame::TrimTarget::Body { .. } => {}
                     }
                 }
             }
             K::FrameGusset { supports, .. } => {
                 for support in supports {
-                    remap_plane(&mut support.plane, ids, bodies, 0, placements)?;
+                    remap_plane(&mut support.plane, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?;
+                }
+            }
+            K::FrameJointPlate { joints, .. } => {
+                for joint in joints {
+                    remap_plane(&mut joint.plane, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?;
+                }
+            }
+            K::Split { plane, plane_trim, .. } => {
+                remap_plane(plane, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?;
+                if let Some(trim) = plane_trim {
+                    for plane in &mut trim.planes {
+                        remap_plane(plane, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?;
+                    }
                 }
             }
             K::FramePlate { plane, .. }
             | K::ConstructionPlane { plane }
-            | K::Split { plane, .. }
             | K::SplitFace { plane, .. }
             | K::Mirror { plane, .. }
-            | K::SurfaceTrim { plane, .. } => remap_plane(plane, ids, bodies, 0, placements)?,
-            K::Draft { neutral, .. } => remap_plane(neutral, ids, bodies, 0, placements)?,
-            K::ReplaceFace { target, .. } => remap_plane(target, ids, bodies, 0, placements)?,
-            K::SurfaceExtend { up_to: Some(crate::ExtendTo::Plane(plane)), .. } => remap_plane(plane, ids, bodies, 0, placements)?,
-            K::Thread { up_to: Some(crate::ThreadLimit::Plane(plane)), .. } => remap_plane(plane, ids, bodies, 0, placements)?,
-            K::ConstructionAxis { def } => {
+            | K::SurfaceTrim { plane, .. } => remap_plane(plane, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?,
+            K::Draft { neutral, .. } => remap_plane(neutral, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?,
+            K::PartingDraft { plane, .. } => remap_plane(plane, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?,
+            K::ReplaceFace { target, .. } => remap_plane(target, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?,
+            K::SurfaceExtend { up_to: Some(crate::ExtendTo::Plane(plane)), .. } => {
+                remap_plane(plane, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?
+            }
+            K::Thread { up_to: Some(crate::ThreadLimit::Plane(plane)), .. } => {
+                remap_plane(plane, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?
+            }
+            K::ConstructionAxis { def, .. } => {
                 for r in def.refs_mut() {
-                    remap_geo(r, ids, bodies, 0, placements)?;
+                    remap_geo(r, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?;
                 }
             }
             K::ConstructionPoint { def } => {
                 for r in def.refs_mut() {
-                    remap_geo(r, ids, bodies, 0, placements)?;
+                    remap_geo(r, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?;
                 }
             }
             K::Revolve { axis: crate::AxisRef::Model { geo }, .. }
             | K::Coil { axis_ref: Some(crate::AxisRef::Model { geo }), .. }
             | K::SurfaceRevolve { axis: crate::AxisRef::Model { geo }, .. }
             | K::Pattern { pattern: crate::PatternKind::Circular { axis_ref: Some(geo), .. }, .. }
-            | K::Move { rotate_about: Some(geo), .. } => remap_geo(geo, ids, bodies, 0, placements)?,
-            K::FrameMember { pairs, .. } => {
-                for p in pairs {
-                    remap_geo(&mut p.a, ids, bodies, 0, placements)?;
-                    remap_geo(&mut p.b, ids, bodies, 0, placements)?;
+            | K::Move { rotate_about: Some(geo), .. } => remap_geo(geo, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?,
+            K::Pattern { pattern: crate::PatternKind::Rectangular { reference1, reference2, .. }, .. } => {
+                for end in [reference1, reference2].into_iter().flatten() {
+                    remap_geo(&mut end.target, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?;
                 }
             }
-            K::Scale { about: Some(crate::ScaleAbout::Pick { at }), .. } => remap_geo(at, ids, bodies, 0, placements)?,
+            K::FrameMember { pairs, .. } => {
+                for p in pairs {
+                    remap_geo(&mut p.a, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?;
+                    remap_geo(&mut p.b, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?;
+                }
+            }
+            K::Scale { about: Some(crate::ScaleAbout::Pick { at }), .. } => {
+                remap_geo(at, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?
+            }
             // An Align frame's joint origin finds its faces and edges by name, as the feature's
             // own face names are found.
             K::Align { from_frame, to_frame, .. } => {
@@ -633,13 +864,30 @@ impl crate::Feature {
                             *sk = mapped;
                         }
                         for n in origin.snap.face_names_mut() {
-                            *n = remap_topology(n, ids, bodies);
+                            *n = remap_topology_faces(n, ids, bodies, frozen_faces)?;
                         }
                     }
                 }
             }
-            K::CapturePosition { moves, joints } => {
+            K::CapturePosition { moves, .. } => {
                 if let PlacementRemap::Clone(Some(clone)) = placements {
+                    // A move's inputs are named in the order of the moves: the names of a move
+                    // left out (a placement outside the copy) go with it.
+                    let mut dropped = Vec::new();
+                    let mut start = 0;
+                    for m in moves.iter() {
+                        let count = K::CapturePosition { moves: vec![m.clone()], joints: Vec::new() }.inputs().len();
+                        if !clone.occurrences.contains_key(&m.occurrence) {
+                            dropped.push(start..start + count);
+                        }
+                        start += count;
+                    }
+                    if !dropped.is_empty() {
+                        let names = std::mem::take(&mut self.param_names);
+                        self.param_names =
+                            names.into_iter().enumerate().filter(|(k, _)| !dropped.iter().any(|r| r.contains(k))).map(|(_, n)| n).collect();
+                    }
+                    moves.retain(|m| clone.occurrences.contains_key(&m.occurrence));
                     for m in moves {
                         if let Some(&mapped) = clone.occurrences.get(&m.occurrence) {
                             m.occurrence = mapped;
@@ -651,13 +899,66 @@ impl crate::Feature {
                         }
                     }
                 }
-                for e in joints.iter_mut().flat_map(|j| j.exprs.iter_mut()).flatten() {
-                    *e = clone_expression(e, parameters);
-                }
             }
             _ => {}
         }
         Ok(())
+    }
+}
+
+impl crate::FeatureKind {
+    /// Rename the parameters its expressions name (`parameters`, old to new, all at once): its
+    /// inputs, placements, a sketch's texts and equations, and a Capture Position's joint values.
+    pub fn clone_expressions(&mut self, parameters: &BTreeMap<String, String>) {
+        if parameters.is_empty() {
+            return;
+        }
+        for (_, e, _) in self.inputs_mut() {
+            *e = clone_expression(e, parameters).into();
+        }
+        for e in self.placement_exprs_mut() {
+            *e = clone_expression(e, parameters).into();
+        }
+        if let Self::Sketch { sketch, .. } = self {
+            for e in sketch.text_exprs_mut() {
+                *e = clone_expression(e, parameters);
+            }
+            // An equation curve's variable is its own: a parameter of that name is not renamed in it.
+            for (variable, e) in sketch.equation_exprs_mut() {
+                let others: BTreeMap<String, String> =
+                    parameters.iter().filter(|(old, _)| old.as_str() != variable).map(|(o, n)| (o.clone(), n.clone())).collect();
+                *e = clone_expression(e, &others);
+            }
+        }
+        if let Self::CapturePosition { joints, .. } = self {
+            for e in joints.iter_mut().flat_map(|j| j.exprs.iter_mut()).flatten() {
+                *e = clone_expression(e, parameters);
+            }
+        }
+    }
+
+    /// Point a pasted feature's picks at what the same paste copied: sketch points, curves and
+    /// planes by the copied sketch's id, faces and edges by their names on the copied bodies, as
+    /// a copy into a new component does. A pick of something the paste left behind stays on it.
+    /// A plane with an exact face attachment and a placed edge are left out: paste maps those
+    /// itself (`AnchorPaste`, a Coil's axis), and a second mapping would carry a copy's name on
+    /// to the copy of a body that had that name (`X` -> `X (2)` -> `X (2)(2)`).
+    pub fn remap_pasted_picks(&mut self, ids: &BTreeMap<u64, u64>, bodies: &BTreeMap<String, String>) -> crate::Result<()> {
+        use crate::feature_geometry::Geo;
+        use crate::walk::Walk;
+        let mut result = Ok(());
+        self.walk_geometry_mut(&mut |g| {
+            if result.is_ok() {
+                result = match g {
+                    Geo::Construct(crate::construct::GeoRef::PlacedEdge { .. }) => Ok(()),
+                    Geo::Plane(p) if crate::face_anchor::plane_face_anchor(p).is_some() => Ok(()),
+                    Geo::Construct(r) => remap_geo(r, ids, bodies, 0, PlacementRemap::InPlace, &BTreeMap::new(), &BTreeMap::new()),
+                    Geo::Plane(p) => remap_plane(p, ids, bodies, 0, PlacementRemap::InPlace, &BTreeMap::new(), &BTreeMap::new()),
+                    _ => Ok(()),
+                };
+            }
+        });
+        result
     }
 }
 
@@ -793,36 +1094,37 @@ mod clone_tests {
             body: "Box".into(),
             path: vec![2],
             author_path: vec![1],
-            at: solidcore_record::Vec3::ZERO,
+            at: cad_values::Vec3::ZERO,
             name: "e".into(),
         };
         let original = edge.clone();
-        remap_geo(&mut edge, &BTreeMap::new(), &BTreeMap::new(), 0, PlacementRemap::InPlace).unwrap();
+        remap_geo(&mut edge, &BTreeMap::new(), &BTreeMap::new(), 0, PlacementRemap::InPlace, &BTreeMap::new(), &BTreeMap::new()).unwrap();
         assert_eq!(edge, original);
-        let error = remap_geo(&mut edge, &BTreeMap::new(), &BTreeMap::new(), 0, PlacementRemap::Clone(Some(&placements))).unwrap_err();
+        let error =
+            remap_geo(&mut edge, &BTreeMap::new(), &BTreeMap::new(), 0, PlacementRemap::Clone(Some(&placements)), &BTreeMap::new(), &BTreeMap::new())
+                .unwrap_err();
         assert!(error.to_string().contains("another placement"), "{error}");
     }
 
     #[test]
-    fn construction_feature_names_are_remapped_only_once_when_copied() {
+    fn construction_feature_ids_are_remapped_only_once_when_copied() {
         use serde_json::json;
 
-        let names = BTreeMap::from([("Old".into(), "New".into()), ("New".into(), "Wrong".into())]);
-        // Construction plane references are keyed by id (#1134): a copy remap moves the id map,
-        // not this one; the axis and point names below are what a rename and a copy rewrite.
+        // Construction references are keyed by id (#1134, #28953): a copy maps each once.
+        let ids = BTreeMap::from([(5, 6), (6, 9)]);
         let origin = json!({"type": "plane", "plane": {"type": "construction", "feature": 7}});
         for kind in [
-            json!({"type": "construction_axis", "def": {"type": "two_points", "a": {"type": "construct_point", "name": "Old"}, "b": {"type": "point", "p": [1, 2, 3]}}}),
-            json!({"type": "construction_point", "def": {"type": "edge_and_plane", "edge": {"type": "axis", "name": "Old"}, "plane": origin}}),
-            json!({"type": "construction_plane", "plane": {"type": "perpendicular", "plane": origin, "line": {"type": "axis", "name": "Old"}}}),
+            json!({"type": "construction_axis", "def": {"type": "two_points", "a": {"type": "construct_point", "feature": 5}, "b": {"type": "point", "p": [1, 2, 3]}}}),
+            json!({"type": "construction_point", "def": {"type": "edge_and_plane", "edge": {"type": "axis", "feature": 5}, "plane": origin}}),
+            json!({"type": "construction_plane", "plane": {"type": "perpendicular", "plane": origin, "line": {"type": "axis", "feature": 5}}}),
         ] {
             let mut value = kind;
             value["id"] = json!(1);
             value["name"] = json!("Copy");
             let mut feature: crate::Feature = serde_json::from_value(value).unwrap();
             let before = serde_json::to_string(&feature).unwrap();
-            feature.remap_clone(&BTreeMap::new(), &names, &BTreeMap::new(), &BTreeMap::new(), None).unwrap();
-            assert_eq!(serde_json::to_string(&feature).unwrap(), before.replace("\"Old\"", "\"New\""));
+            feature.remap_clone(&ids, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), None).unwrap();
+            assert_eq!(serde_json::to_string(&feature).unwrap(), before.replace("\"feature\":5", "\"feature\":6"));
         }
     }
 
@@ -831,21 +1133,39 @@ mod clone_tests {
         let ids = BTreeMap::from([(1, 2), (10, 20)]);
         let bodies = BTreeMap::from([("F1:Housing".into(), "F1:Housing (copy)".into())]);
         assert_eq!(remap_topology("F1:Housing:face:0", &ids, &bodies), "F1:Housing (copy):face:0");
-        assert_eq!(remap_topology("F1:+x|F10:end@F1.2", &ids, &bodies), "F2:+x|F20:end@F2.2");
+        assert_eq!(remap_topology("F10:end@F1.2|F1:+x", &ids, &bodies), "F20:end@F2.2|F2:+x");
         assert_eq!(remap_topology("UserF1:label", &ids, &bodies), "UserF1:label");
     }
     #[test]
     fn an_edge_name_with_a_body_face_maps_every_face() {
         // #13097: a body face on either side of an edge must not stop the other side's
-        // feature or body from being remapped.
+        // feature or body from being remapped; remapped faces stay in canonical sorted order.
         let ids: BTreeMap<u64, u64> = [(2, 20)].into_iter().collect();
-        let bodies: BTreeMap<String, String> =
-            [("Plate".to_string(), "Plate (copy)".to_string()), ("A|B".to_string(), "A|B (copy)".to_string())].into_iter().collect();
-        assert_eq!(remap_topology("Plate:face:3|F2:top", &ids, &bodies), "Plate (copy):face:3|F20:top");
+        let bodies: BTreeMap<String, String> = [
+            ("Plate".to_string(), "Plate (copy)".to_string()),
+            ("A_Plate".to_string(), "Z_Plate".to_string()),
+            ("A|B".to_string(), "A|B (copy)".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(remap_topology("Plate:face:3|F2:top", &ids, &bodies), "F20:top|Plate (copy):face:3");
         assert_eq!(remap_topology("F2:top|Plate:face:3", &ids, &bodies), "F20:top|Plate (copy):face:3");
-        assert_eq!(remap_topology("Plate:face:3|F2:top~1", &ids, &bodies), "Plate (copy):face:3|F20:top~1");
+        assert_eq!(remap_topology("Plate:face:3|F2:top~1", &ids, &bodies), "F20:top|Plate (copy):face:3~1");
+        assert_eq!(remap_topology("A_Plate:face:3|F2:top", &ids, &bodies), "F20:top|Z_Plate:face:3");
         // A body whose name holds a `|` is still one face.
         assert_eq!(remap_topology("A|B:face:0", &ids, &bodies), "A|B (copy):face:0");
+    }
+    #[test]
+    fn remapped_edges_vertices_blends_and_qualifiers_keep_canonical_face_order() {
+        // #25555: when renumbering crosses a digit boundary (F2->F5, F7->F10), text order flips
+        // ("F2" < "F7", but "F10" < "F5"). Every multi-face name must match naming's sorted form.
+        let ids = BTreeMap::from([(2, 5), (7, 10), (8, 11)]);
+        let bodies = BTreeMap::new();
+        assert_eq!(remap_topology("F2:side:l4|F7:+y~2", &ids, &bodies), "F10:+y|F5:side:l4~2");
+        assert_eq!(remap_topology("F2:side:l4|F7:+y|F7:+z~2", &ids, &bodies), "F10:+y|F10:+z|F5:side:l4~2");
+        assert_eq!(remap_topology("F8:blend(F2:side:l4|F7:+y~2)", &ids, &bodies), "F11:blend(F10:+y|F5:side:l4~2)");
+        assert_eq!(remap_topology("F2:top#[F2:side:l4,F7:+y]", &ids, &bodies), "F5:top#[F10:+y,F5:side:l4]");
+        assert_eq!(remap_topology("F8:blend(F2:side:l4|F7:+y~2)|F2:top", &ids, &bodies), "F11:blend(F10:+y|F5:side:l4~2)|F5:top");
     }
     #[test]
     fn frozen_face_references_follow_nested_names_and_later_pieces() {
@@ -857,8 +1177,8 @@ mod clone_tests {
             ("F2:side".into(), None),
         ]);
         for (old, new) in [
-            ("F1:+z|F1:-y", "F8:face:5|F8:face:2"),
-            ("F10:blend(F1:+z|F1:-y)", "F10:blend(F8:face:5|F8:face:2)"),
+            ("F1:+z|F1:-y", "F8:face:2|F8:face:5"),
+            ("F10:blend(F1:+z|F1:-y)", "F10:blend(F8:face:2|F8:face:5)"),
             ("F10:inner(F1:+z)", "F10:inner(F8:face:5)"),
             ("F1:+z#[F11:side,F1:-y]", "F8:face:5#[F11:side,F8:face:2]"),
             ("F11:side#[F1:+z]", "F11:side#[F8:face:5]"),
@@ -872,14 +1192,14 @@ mod clone_tests {
         }
         // Pasting into another design can reuse original ids for unrelated copied features.
         let ids = BTreeMap::from([(11, 1), (8, 12)]);
-        assert_eq!(remap_topology_faces("F11:side|F12:top~2", &ids, &BTreeMap::new(), &faces).unwrap(), "F1:side|F12:top~2");
-        assert_eq!(remap_topology_faces("F1:+z|F11:side", &ids, &BTreeMap::new(), &faces).unwrap(), "F8:face:5|F1:side");
+        assert_eq!(remap_topology_faces("F11:side|F12:top~2", &ids, &BTreeMap::new(), &faces).unwrap(), "F12:top|F1:side~2");
+        assert_eq!(remap_topology_faces("F1:+z|F11:side", &ids, &BTreeMap::new(), &faces).unwrap(), "F1:side|F8:face:5");
         assert_eq!(remap_topology_faces("F1:+z@F11.1", &ids, &BTreeMap::new(), &faces).unwrap(), "F8:face:5@F1.1");
         let bodies = BTreeMap::from([("Body1".into(), "Body1 (copy)".into()), ("F11:Housing".into(), "F11:Housing (copy)".into())]);
         for name in ["F11:Housing:face:0", "Body1:face:0"] {
             assert_eq!(remap_topology_faces(name, &ids, &bodies, &faces).unwrap(), remap_topology(name, &ids, &bodies));
         }
-        assert_eq!(remap_topology_faces("F1:+z|F11:Housing:face:0", &ids, &bodies, &faces).unwrap(), "F8:face:5|F11:Housing (copy):face:0");
+        assert_eq!(remap_topology_faces("F1:+z|F11:Housing:face:0", &ids, &bodies, &faces).unwrap(), "F11:Housing (copy):face:0|F8:face:5");
     }
     #[test]
     fn parameter_remap_is_simultaneous_and_token_scoped() {

@@ -6,7 +6,8 @@
 use solidcore_record::{Vec3, brep};
 
 use crate::hash::BitsMap;
-use crate::mesher::{Purpose, Shape, Sides, plan_at};
+use crate::mesher::{Planar, Purpose, Shape, Sides, plan_at};
+use crate::tolerance::ToleranceRules;
 use crate::{MeshTolerance, PlanStats, RefusedFace, Result, TessError, TessPlan};
 
 /// The smallest angle the mesh path aims for unless asked otherwise (degrees).
@@ -86,6 +87,71 @@ pub fn mesh(
     size: f64,
     size_at: Option<&(dyn Fn(Vec3) -> f64 + Sync)>,
 ) -> Result<(TessPlan, PlanStats)> {
+    mesh_with_planar(b, spec, PlanarFaces::Shaped, size, size_at)
+}
+
+/// How the mesh path ([`mesh_with_planar`]) meshes a face that lies on a plane.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PlanarFaces {
+    /// As every face ([`mesh()`]): seeds a side apart, refinement and shaping to the smallest
+    /// angle.
+    #[default]
+    Shaped,
+    /// As few triangles as the boundary allows (#24520): any triangulation of a flat face's
+    /// boundary is exact, so the face takes no size, no interior points and no shaping, and an
+    /// edge between two flat faces no node past its ends (a box is 12 triangles). A curved
+    /// neighbour still sets the nodes of the edges it shares, so the mesh stays closed. For
+    /// print exports, where the count matters more than the triangles' shape.
+    Compact,
+}
+
+/// How the mesh path ([`mesh_with_planar`]) meshes a face that does not lie on a plane (#25950).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CurvedFaces {
+    /// As [`mesh()`]: refined to the chord and the size asked, then shaped to the smallest angle.
+    #[default]
+    Shaped,
+    /// Refined to the chord and the size asked alone, with no shaping to an angle: no point is
+    /// added for a triangle only because it is sharp, nor a side split because a point would
+    /// stand too near it. Every facet stays within the chord asked of the surface, in far
+    /// fewer triangles on a narrow or long face (a 0.75 mm sheet 900 mm long, bent 60 degrees:
+    /// 934 instead of 4,714). For print exports, where the count matters more than the
+    /// triangles' shape.
+    Chord,
+}
+
+/// How the mesh path meshes each kind of face: those on a plane ([`PlanarFaces`]) and the
+/// curved ones ([`CurvedFaces`]). A [`PlanarFaces`] alone leaves the curved faces shaped.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FaceModes {
+    /// How a face on a plane is meshed.
+    pub planar: PlanarFaces,
+    /// How a curved face is meshed.
+    pub curved: CurvedFaces,
+}
+
+impl From<PlanarFaces> for FaceModes {
+    fn from(planar: PlanarFaces) -> Self {
+        FaceModes {
+            planar,
+            curved: CurvedFaces::Shaped,
+        }
+    }
+}
+
+/// [`mesh()`], with its faces on a plane and its curved faces meshed as `faces` says (a
+/// [`PlanarFaces`] alone: the curved faces shaped).
+///
+/// # Errors
+/// As [`mesh()`].
+pub fn mesh_with_planar(
+    b: &brep::Brep,
+    spec: &MeshSpec,
+    faces: impl Into<FaceModes>,
+    size: f64,
+    size_at: Option<&(dyn Fn(Vec3) -> f64 + Sync)>,
+) -> Result<(TessPlan, PlanStats)> {
+    let FaceModes { planar, curved } = faces.into();
     let positive = |x: f64| x.is_finite() && x > 0.0;
     if !positive(spec.chord) {
         return Err(TessError::Invalid(format!(
@@ -111,6 +177,11 @@ pub fn mesh(
         min_angle: spec.min_angle,
         side: spec.size,
         sides: Sides::Split,
+        planar: match planar {
+            PlanarFaces::Shaped => Planar::Shaped,
+            PlanarFaces::Compact => Planar::Compact,
+        },
+        curved,
         size_at: field
             .as_ref()
             .map(|f| f as &(dyn Fn(solidcore::Vec3) -> f64 + Sync)),
@@ -304,9 +375,9 @@ mod welded_tests {
             ],
         );
         let degenerate = EvalSurface::Plane {
-            origin: K::ZERO,
-            du: K::ZERO,
-            dv: K::ZERO,
+            origin: (K::ZERO).into(),
+            du: (K::ZERO).into(),
+            dv: (K::ZERO).into(),
         };
         let shared_a = Vec3::new(1.0, 0.0, 0.0);
         let shared_b = Vec3::new(0.0, 1.0, 0.0);

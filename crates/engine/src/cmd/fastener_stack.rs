@@ -2,7 +2,7 @@
 //! picks the shortest standard length that reaches the thread, and `inspect.fastener_rationalize`
 //! checks that a longer screw still fits where one is already seated.
 //!
-//! The stack is the kernel's: [`solidcraft_kernel::hole_stacks`] finds the bores that line up
+//! The stack is the kernel's: [`solidcraft_feature_holes::hole_stacks_route::hole_stacks`] finds the bores that line up
 //! through touching bodies (and the holes in no stack, as a stack of one layer) from the exact
 //! faces; this module reads its layers (a seat along the axis, the layers beyond it, the
 //! narrowest bore of each) and does bookkeeping on lengths. What is computed here, and how:
@@ -163,16 +163,20 @@ impl Scene {
         let cmd = "hole stacks";
         let st = s.world_state()?;
         let mut solids = Vec::new();
-        let mut records = Vec::new();
+        let mut bodies = Vec::new();
         for (i, b) in st.bodies.iter().enumerate() {
             if !s.doc.parts.contains_key(&s.doc.model_body_component(b)) {
                 solids.push(i);
-                records.push(b.body.record());
+                bodies.push(&b.body);
             }
         }
-        let o =
-            solidcraft_kernel::api::hole_stacks::Options { touching: TOUCHING, axis_tolerance: AXIS_TOLERANCE, slots: true, diameters: Vec::new() };
-        let out = solidcraft_kernel::hole_stacks(&records, &o).map_err(|e| bad(cmd, e.to_string()))?;
+        let o = solidcraft_feature_holes::hole_stacks_data::Options {
+            touching: TOUCHING,
+            axis_tolerance: AXIS_TOLERANCE,
+            slots: true,
+            diameters: Vec::new(),
+        };
+        let out = solidcraft_feature_holes::hole_stacks_route::hole_stacks(&bodies, &o).map_err(|e| bad(cmd, e.to_string()))?;
         let mut runs = Vec::new();
         for stack in &out.stacks {
             let mut layers: Vec<Layer> =
@@ -185,7 +189,7 @@ impl Scene {
                 runs.push(Run { axis: h.axis, start: h.at, layers: vec![Layer { t0: 0.0, t1: h.depth, d: h.d }] });
             }
         }
-        drop(records);
+        drop(bodies);
         Ok(Self { st, solids, runs })
     }
 

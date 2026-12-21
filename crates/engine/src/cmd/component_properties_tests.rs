@@ -1,6 +1,7 @@
 use crate::Session;
+use cad_geom::det::DetMath;
+use cad_values::{Vec2, Vec3};
 use serde_json::Value;
-use solidcore_record::{Vec2, Vec3};
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 
@@ -191,6 +192,20 @@ fn perforated_panel_expected() -> (f64, f64, [f64; 3]) {
     (volume, area, [(160.0 * 10.0 - removed * 7.0) / volume, (160.0 * 5.0 - removed * 2.0) / volume, 0.4])
 }
 
+/// Center of Mass takes a perforated sheet's holes off too, as Measure and Properties do.
+#[test]
+fn center_of_mass_of_a_perforated_sheet_includes_its_holes() {
+    let mut s = Session::default();
+    perforated_panel(&mut s);
+    let (volume, _, center) = perforated_panel_expected();
+    let r = run(&mut s, "inspect.center_of_mass", json!({}));
+    close(&r["volume"], volume);
+    close(&r["bodies"][0]["volume"], volume);
+    for (axis, want) in center.into_iter().enumerate() {
+        close(&r["center"][axis], want);
+    }
+}
+
 #[test]
 fn perforated_sheet_properties_include_holes_and_their_off_centre_volume_moment() {
     let mut s = Session::default();
@@ -370,7 +385,7 @@ fn perforated_sheet_inertia_removes_analytic_hole_cylinders_and_turns_with_the_s
     let mut expected = [[0.0; 3]; 3];
     let dimensions: [f64; 3] = [20.0, 10.0, 0.8];
     for i in 0..3 {
-        expected[i][i] = 160.0 * (dimensions[(i + 1) % 3].powi(2) + dimensions[(i + 2) % 3].powi(2)) / 12.0;
+        expected[i][i] = 160.0 * (dimensions[(i + 1) % 3].det_powi(2) + dimensions[(i + 2) % 3].det_powi(2)) / 12.0;
     }
     let hole_volume = std::f64::consts::PI * 0.8;
     let own = [hole_volume * (3.0 + 0.64) / 12.0, hole_volume * (3.0 + 0.64) / 12.0, hole_volume / 2.0];
@@ -434,6 +449,7 @@ fn tensor(v: &Value) -> [[f64; 3]; 3] {
     [0, 1, 2].map(|r| [0, 1, 2].map(|c| v[r][c].as_f64().unwrap_or_else(|| panic!("no [{r}][{c}] in {v}"))))
 }
 
+#[cfg(feature = "solidcore")]
 /// A perforation hole that a fold made after its field runs through is bent with the sheet, as a
 /// press brake bends perforated stock: what it takes off is the bend's own map of it. The sheet
 /// weighs as with the same hole cut into its flat and folded with it, which the kernel measures
@@ -496,6 +512,7 @@ fn perforated_sheet_hole_a_later_fold_runs_through_weighs_as_the_same_hole_cut_a
     }
 }
 
+#[cfg(feature = "solidcore")]
 /// The session's first body's volume, centre and inertia at unit density, integrated by SMLib on
 /// its exact faces (at `solidcraft_smlib::MEASURE_ACCURACY`, 1e-8).
 fn exact_mass(s: &Session) -> solidcraft_geom::MassProperties {
@@ -837,6 +854,53 @@ fn user_defined_material_is_edited_renamed_and_deleted() {
     close(&mass(&mut s), 1.2);
 }
 
+/// `opacity` alone makes a design material see-through and keeps the rest of its look: its
+/// colour, or its library appearance. A material without a look, or a PBR look made translucent
+/// without `pbr: null`, is refused with the fix, and the undo restores the look.
+#[test]
+fn user_defined_material_opacity_alone_keeps_its_look() {
+    let mut s = Session::default();
+    let look = |s: &Session, name: &str| s.doc.user_material(name).and_then(|m| m.appearance.clone());
+
+    // A colour: the colour stays, under the material's new name too.
+    run(&mut s, "material.create", json!({"name": "Rubber", "density_g_cm3": 1.5, "color": "#1c1c1c"}));
+    let out = run(&mut s, "material.edit", json!({"material": "Rubber", "opacity": 0.4, "name": "Foot Rubber"}));
+    assert_eq!((out["appearance"]["color"].as_str(), out["appearance"]["opacity"].as_f64()), (Some("#1c1c1c"), Some(0.4)), "{out}");
+    let edited = look(&s, "Foot Rubber").unwrap();
+    assert_eq!((edited.name.as_str(), edited.color, edited.opacity), ("Foot Rubber", [28, 28, 28], 0.4));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(look(&s, "Rubber").map(|l| (l.name, l.opacity)), Some(("Rubber".to_string(), 1.0)));
+
+    // A library appearance: still that appearance, now see-through.
+    run(&mut s, "material.create", json!({"name": "Shell", "density_g_cm3": 1.05, "appearance": "ABS - Red"}));
+    run(&mut s, "material.edit", json!({"material": "Shell", "opacity": 0.5}));
+    let red = solidcraft_doc::appearance::library("ABS - Red").unwrap();
+    assert_eq!(look(&s, "Shell"), Some(solidcraft_doc::appearance::Look { opacity: 0.5, ..red.clone() }));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(look(&s, "Shell"), Some(red));
+
+    // No look yet: the colour its bodies show depends on the theme, so the fix is named.
+    run(&mut s, "material.create", json!({"name": "Walnut", "density_g_cm3": 0.65}));
+    let before = s.doc.clone();
+    for (cmd, p) in [
+        ("material.edit", json!({"material": "Walnut", "opacity": 0.5})),
+        ("material.create", json!({"name": "Mist", "density_g_cm3": 1, "opacity": 0.5})),
+    ] {
+        let refused = s.execute(cmd, &p).unwrap_err().to_string();
+        assert!(refused.contains("give `color` too"), "{cmd}: {refused}");
+        assert!(std::sync::Arc::ptr_eq(&before, &s.doc), "{cmd} changed the design");
+    }
+
+    // An opaque PBR look: translucent only with scalar shading, as with `appearance`.
+    run(&mut s, "material.create", json!({"name": "Frame", "density_g_cm3": 7.85, "appearance": "Steel - Satin PBR"}));
+    let refused = s.execute("material.edit", &json!({"material": "Frame", "opacity": 0.5})).unwrap_err().to_string();
+    assert!(refused.contains("give `pbr: null` too"), "{refused}");
+    run(&mut s, "material.edit", json!({"material": "Frame", "opacity": 1}));
+    run(&mut s, "material.edit", json!({"material": "Frame", "opacity": 0.5, "pbr": null}));
+    let steel = solidcraft_doc::appearance::library("Steel - Satin PBR").unwrap();
+    assert_eq!(look(&s, "Frame"), Some(solidcraft_doc::appearance::Look { opacity: 0.5, pbr: None, ..steel }));
+}
+
 /// #532: names and densities are checked before anything changes.
 #[test]
 fn user_defined_material_refuses_bad_names_and_densities() {
@@ -986,7 +1050,7 @@ fn repeated_placements_reuse_one_measurement_of_their_body() {
 /// the meshes it is taken from) also when the placement turns it off the axes.
 #[test]
 fn a_placed_body_measures_as_its_placed_copy() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     let mut s = Session::default();
     run(&mut s, "solid.cylinder", json!({"diameter": 4, "height": 30}));
     run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 5}));
@@ -1115,6 +1179,158 @@ fn a_body_hides_its_edge_lines_and_the_others_keep_theirs() {
         json!({"body": "Plate", "show": "no"}),
     ] {
         assert!(s.execute("body.edge_lines", &bad).is_err(), "{bad}");
+    }
+}
+
+/// A body left out of the mass (`body.mass`), such as a cable drawn along its route, keeps its
+/// material and look but weighs nothing: the component and the assembly weigh what they did
+/// without it, with the same centre of mass, and Measure gives it 0 g. Saved in the design, kept
+/// across a rename, one undo step; refused without a body or a yes or no.
+#[test]
+fn a_body_left_out_of_the_mass_weighs_nothing() {
+    let mut s = Session::default();
+    let (component, _, _) = box_at(&mut s, "Link", 0.0);
+    let assembly_kg = |s: &mut Session| -> f64 {
+        let r = run(s, "assembly.mass_properties", json!({}));
+        r["occurrences"].as_array().unwrap().iter().filter_map(|o| o["mass"]["mass_kg"].as_f64()).sum()
+    };
+    let without = run(&mut s, "component.properties", json!({"component": component}));
+    let assembly_without = assembly_kg(&mut s);
+    run(&mut s, "solid.box", json!({"length": 40, "width": 2, "height": 2, "corner": [20, 0, 0], "body_name": "Cable", "operation": "new"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Cable"], "material": "Steel"}));
+    let with = run(&mut s, "component.properties", json!({"component": component}));
+    let cable_g = 160.0 * s.doc.density("Cable") / 1000.0;
+    close(&with["total"]["mass_g"], without["total"]["mass_g"].as_f64().unwrap() + cable_g);
+
+    let out = run(&mut s, "body.mass", json!({"body": "Cable", "include": false}));
+    assert_eq!(out, json!({"bodies": ["Cable"], "include": false}));
+    let left_out = run(&mut s, "component.properties", json!({"component": component}));
+    close(&left_out["total"]["mass_g"], without["total"]["mass_g"].as_f64().unwrap());
+    for axis in 0..3 {
+        close(&left_out["total"]["center_of_mass"][axis], without["total"]["center_of_mass"][axis].as_f64().unwrap());
+    }
+    assert!((assembly_kg(&mut s) - assembly_without).abs() < 1e-12, "the assembly weighs what it did without the cable");
+    let measured = run(&mut s, "inspect.measure", json!({"bodies": ["Cable"]}));
+    assert_eq!((measured["bodies"][0]["material"].as_str(), measured["bodies"][0]["mass_g"].as_f64()), (Some("Steel"), Some(0.0)), "{measured}");
+
+    let reopened = solidcraft_doc::format::read(&s.doc.to_json()).unwrap();
+    assert!(!reopened.adds_mass("Cable") && reopened.adds_mass("Cable2"), "saved in the design");
+    run(&mut s, "body.rename", json!({"body": "Cable", "name": "Tendon"}));
+    assert_eq!(s.doc.massless_bodies.iter().collect::<Vec<_>>(), ["Tendon"], "follows the rename");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc.massless_bodies.is_empty(), "one undo counts it again");
+    run(&mut s, "body.mass", json!({"component": component, "include": false}));
+    assert_eq!(s.doc.massless_bodies.len(), 2, "a component sets all its own bodies");
+    run(&mut s, "body.mass", json!({"bodies": ["Cable"], "include": true}));
+    assert!(s.doc.adds_mass("Cable"));
+    let before = s.doc.to_json();
+    for bad in [
+        json!({"include": false}),
+        json!({"body": "Cable"}),
+        json!({"body": "Cable", "include": "no"}),
+        json!({"body": "Nope", "include": false}),
+        json!({"body": "Cable", "bodies": ["Cable"], "include": false}),
+        json!({"bodies": [], "include": false}),
+        json!({"body": 42, "component": component, "include": false}),
+    ] {
+        assert!(s.execute("body.mass", &bad).is_err(), "{bad}");
+    }
+    assert_eq!(s.doc.to_json(), before);
+}
+
+/// A mesh body shows its triangle edges when set to, the other bodies keep their look, and a
+/// solid is refused: it has no triangles of its own. Saved in the design, kept across a rename,
+/// one undo step.
+#[test]
+fn a_mesh_body_shows_its_triangle_edges_when_set_to() {
+    let mut s = crate::tests::mesh_convert::imported_box();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "center": [40, 0, 5], "body_name": "Block", "operation": "new"}));
+    assert!(s.doc.triangle_edge_bodies.is_empty(), "off unless set");
+    let out = run(&mut s, "body.triangle_edges", json!({"body": "Mesh"}));
+    assert_eq!(out, json!({"bodies": ["Mesh"], "show": true}), "show defaults to true");
+    assert_eq!(s.doc.triangle_edge_bodies.iter().collect::<Vec<_>>(), ["Mesh"]);
+    let reopened = solidcraft_doc::format::read(&s.doc.to_json()).unwrap();
+    assert!(reopened.triangle_edge_bodies.contains("Mesh"), "saved in the design");
+    run(&mut s, "body.rename", json!({"body": "Mesh", "name": "Scan"}));
+    assert_eq!(s.doc.triangle_edge_bodies.iter().collect::<Vec<_>>(), ["Scan"], "follows the rename");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc.triangle_edge_bodies.is_empty(), "one undo takes them off again");
+    run(&mut s, "body.triangle_edges", json!({"bodies": ["Mesh"], "show": true}));
+    run(&mut s, "body.triangle_edges", json!({"bodies": ["Mesh"], "show": false}));
+    assert!(s.doc.triangle_edge_bodies.is_empty());
+    let before = s.doc.to_json();
+    for bad in [
+        json!({}),
+        json!({"body": "Nope"}),
+        json!({"body": "Block"}),
+        json!({"bodies": ["Mesh", "Block"]}),
+        json!({"body": "Mesh", "bodies": ["Mesh"]}),
+        json!({"bodies": []}),
+        json!({"body": "Mesh", "show": "no"}),
+    ] {
+        assert!(s.execute("body.triangle_edges", &bad).is_err(), "{bad}");
+    }
+    assert_eq!(s.doc.to_json(), before, "a refused call sets nothing");
+    let refused = s.execute("body.triangle_edges", &json!({"body": "Block"})).unwrap_err().to_string();
+    assert!(refused.contains("not a mesh body"), "{refused}");
+}
+
+/// #32005: `with` measures other placements together with the one asked for: the bodies and
+/// totals cover them all, and `placements` has a row for each with what its bodies add. A frame
+/// 100 × 50 × 20 (100000 mm³), an arm 40 × 40 × 40 (64000 mm³) and, inside the arm, a pin
+/// 10 × 10 × 80 (8000 mm³): the arm's row holds the pin; the frame and the arm together are
+/// 172000 mm³. The arm given twice counts once; the pin with the arm it is inside is refused.
+#[test]
+fn occurrence_properties_measure_several_placements_together_with_a_row_for_each() {
+    let mut s = Session::default();
+    let placed = |s: &mut Session, name: &str, parent: Option<&str>, size: [f64; 3]| {
+        let mut p = json!({"name": name, "grounded": false});
+        if let Some(parent) = parent {
+            p["parent"] = json!(parent);
+        }
+        let occurrence = run(s, "component.create", p)["occurrence"].as_u64().unwrap();
+        run(s, "solid.box", json!({"length": size[0], "width": size[1], "height": size[2], "body_name": name}));
+        run(s, "component.activate", json!({"component": 0}));
+        occurrence
+    };
+    let frame = placed(&mut s, "frame", None, [100.0, 50.0, 20.0]);
+    let arm = placed(&mut s, "arm", None, [40.0, 40.0, 40.0]);
+    let pin = placed(&mut s, "pin", Some("arm"), [10.0, 10.0, 80.0]);
+
+    let alone = run(&mut s, "occurrence.properties", json!({"occurrence": frame}));
+    assert!(alone.get("placements").is_none(), "{alone}");
+    close(&alone["total"]["volume_mm3"], 100_000.0);
+
+    let both = run(&mut s, "occurrence.properties", json!({"occurrence": frame, "with": [[arm], [arm], [frame]]}));
+    close(&both["total"]["volume_mm3"], 172_000.0);
+    assert_eq!(both["body_count"], 3, "{both}");
+    assert!(both["total"]["center_of_mass"].is_array() && both["total"]["inertia_g_mm2"].is_array(), "{both}");
+    let rows = both["placements"].as_array().cloned().unwrap_or_default();
+    assert_eq!(rows.len(), 2, "{both}");
+    assert_eq!((rows[0]["occurrence"].as_u64(), rows[0]["path"].clone(), rows[0]["body_count"].as_u64()), (Some(frame), json!([frame]), Some(1)));
+    assert_eq!((rows[1]["occurrence"].as_u64(), rows[1]["path"].clone(), rows[1]["body_count"].as_u64()), (Some(arm), json!([arm]), Some(2)));
+    assert!(
+        rows[0]["name"].as_str().is_some_and(|n| n.starts_with("frame")) && rows[1]["name"].as_str().is_some_and(|n| n.starts_with("arm")),
+        "{both}"
+    );
+    close(&rows[0]["volume_mm3"], 100_000.0);
+    close(&rows[1]["volume_mm3"], 72_000.0);
+    close(&rows[0]["area_mm2"], 2.0 * (100.0 * 50.0 + 100.0 * 20.0 + 50.0 * 20.0));
+    let mass = |v: &Value| v["mass_g"].as_f64().unwrap_or(f64::NAN);
+    assert!((mass(&rows[0]) + mass(&rows[1]) - mass(&both["total"])).abs() < 1e-6 * mass(&both["total"]), "{both}");
+    assert!(mass(&rows[1]) > 0.0, "{both}");
+
+    for (with, why) in [
+        (json!([[arm, pin]]), "is inside another of the placements measured"),
+        (json!([[arm], [arm, pin]]), "is inside another of the placements measured"),
+        (json!([[frame, pin]]), "`with`:"),
+        (json!("arm"), "`with` must be a list of placements"),
+    ] {
+        let p = json!({"occurrence": if with == json!([[arm, pin]]) { arm } else { frame }, "with": with});
+        let e = s.execute("occurrence.properties", &p).expect_err(&p.to_string()).to_string();
+        assert!(e.contains(why), "{p}: {e}");
     }
 }
 

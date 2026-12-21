@@ -24,6 +24,9 @@
 //!   build for `wasm32-unknown-unknown`); the caller reads the file. The reader is
 //!   [`BrepData::read_from_file`] (unit `topology.brep_data`), which bounds every count it
 //!   reads and the nesting of its polymorphic readers (AGENTS.md section 1).
+//! - **Cavities (not upstream).** After its UV trim curves, a read turns round each inner
+//!   shell of a material region whose faces' volume is proved positive (a cavity the record
+//!   turns inside out, counted as material as read): [`cavity_shells::orient_cavity_shells`].
 //! - **Arena records.** `GlueEdgesGeneral` destroys the deleted edge's stable arena
 //!   record after its last edgeuse pair moves, and the shell it merges away
 //!   (`delete pDelShell`). Other plain `delete`s of edge uses, vertex uses and regions
@@ -155,6 +158,7 @@ use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::face::p2 as qf2;
 use crate::surface::surface::Surface;
 use crate::surface::volume::Volume;
+use crate::topology::brep::cavity_shells;
 use crate::topology::brep::p1;
 use crate::topology::brep::p10::{self, MakeTopologyOptions, TopologyEnv};
 use crate::topology::brep::p2;
@@ -646,6 +650,13 @@ impl qf2::CurveOnClassifyBrep<IntersectObject> for SelfMergeObjects<'_, '_> {
 }
 
 impl MergeIntervalBrep<IntersectObject> for SelfMergeObjects<'_, '_> {
+    fn growth_is_bounded(&self) -> bool {
+        // The merge glues the two edges one self-intersection curve's two UV preimages
+        // make on the face; their distance is the construction's (the offset surface's)
+        // or the data's own approximation of that curve, which neither edge's tolerance
+        // carries. The bound has no δ to compare it with, as for the blend insertion (§8).
+        false
+    }
     fn merge_context(
         &mut self,
         o: IntersectObject,
@@ -782,12 +793,15 @@ fn remove_emptied_region(b: &mut Brep, reg: RegionId) -> Result<()> {
 /// [`Brep::new_with_infinite_region`]), then checks and fixes its UV trim curves, or
 /// rebuilds them with `rebuild_uv_trim_curves`. `env` names the new topology objects and
 /// receives their records and the attributes of the geometry copies (its
-/// `all_attributes` is not used: upstream passes an empty array).
+/// `all_attributes` is not used: upstream passes an empty array). Not upstream: a cavity
+/// whose shell the file turns inside out is then turned round
+/// ([`cavity_shells::orient_cavity_shells`]).
 ///
 /// # Errors
 ///
-/// Those of [`BrepData::read_from_file`] and
-/// [`p10::make_topology_from_data`]; [`SolidError::Unported`]
+/// Those of [`BrepData::read_from_file`],
+/// [`p10::make_topology_from_data`] and [`cavity_shells::orient_cavity_shells`];
+/// [`SolidError::Unported`]
 /// (`sm_CheckAndFixUVTrimCurves`, `RebuildUVTrimCurves`, and the callees of
 /// `MakeTopologyFromData`).
 pub fn read_from_file(
@@ -803,7 +817,8 @@ pub fn read_from_file(
 }
 
 /// [`read_from_file`] after its file is read into `brep_data`: the topology made from it,
-/// then the UV trim curves checked and fixed, or rebuilt with `rebuild_uv_trim_curves_flag`.
+/// then the UV trim curves checked and fixed, or rebuilt with `rebuild_uv_trim_curves_flag`,
+/// then its inside-out cavities turned round ([`cavity_shells::orient_cavity_shells`]).
 ///
 /// # Errors
 ///
@@ -827,7 +842,8 @@ pub fn read_from_data(
     if rebuild_uv_trim_curves_flag {
         rebuild_uv_trim_curves(k, b)?;
     }
-    Ok(())
+    // not upstream: a cavity whose shell the record turns inside out is read as a cavity
+    cavity_shells::orient_cavity_shells(k, b)
 }
 
 // ---- MakeFace -------------------------------------------------------------------------------
@@ -1017,7 +1033,7 @@ fn make_face_transfer_attempt_with_state(
     out.face = attempt.face;
     let result = (|| {
         if let Err(error) = attempt.status {
-            if error.upstream_status().is_some() {
+            if error.is_failed_routine() {
                 out.status = Err(error);
                 return Ok(());
             }
@@ -1637,6 +1653,15 @@ fn make_face_with_curves_transfer_impl(
                     let new_start = *at(&new_points, jj)?;
                     let new_end = *at(&new_points, if jj + 1 == nc { 0 } else { jj + 1 })?;
                     let ci = *at(&to_check, jj)?;
+                    // (not upstream, solidcraft#29698) the targets are the curve's start and
+                    // end in loop order, as the gaps above are read: a curve the loop runs
+                    // against has them at its own end and start
+                    let (new_start, new_end) =
+                        if *at(&orientations, index + jj)? == OrientType::Same {
+                            (new_start, new_end)
+                        } else {
+                            (new_end, new_start)
+                        };
                     let Some(Some(curve)) = s3d.get_mut(ci) else {
                         return Err(null("missing curve"));
                     };

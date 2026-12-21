@@ -100,7 +100,7 @@ use crate::blend::fillet_corner::p3::{ExecutiveErrorObject, FilletCorner};
 use crate::blend::fillet_custom_solver::OffsetSurface;
 use crate::blend::fillet_executive::p3::ErrorInfo;
 use crate::blend::fillet_intersector;
-use crate::blend::fillet_solver::p1::{FilletSolver, FilletSolverOps};
+use crate::blend::fillet_solver::p1::{FilletSolver, FilletSolverOps, FilletSurfaceGenerator};
 use crate::curve::curve::p1::GlobalPointSolveOptions;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::blend::{BlendFailure, FilletSetUp};
@@ -1321,7 +1321,8 @@ impl FilletBrep {
         }
 
         let mut fillet_created = false;
-        let exact_classes = k.fixes.fillet_exact_round_classes;
+        let exact_classes = k.fixes.fillet_exact_round_classes
+            || matches!(solver.solver().fsg, Some(FilletSurfaceGenerator::Conic));
         if exact_classes
             && is_analytic_fillet
             && geom_type != FilletGeomType::TangentRollover
@@ -1339,6 +1340,7 @@ impl FilletBrep {
             let first = tsects
                 .first()
                 .ok_or_else(|| invalid(OP_RECALC, "no rail-end point"))?;
+            let tried = solidcore_kernel::attempts::begin("blend.recalc_exact");
             let blend = crate::blend::fillet_exact::classify_exact_blend(solver, k, target, first)?;
             fillet_created = crate::blend::fillet_exact::calc_exact_fillet_geom(
                 solver,
@@ -1350,6 +1352,11 @@ impl FilletBrep {
                 Some(g),
                 true,
             )?;
+            if fillet_created {
+                tried.built();
+            } else {
+                tried.none("not an exact class: traced");
+            }
         } else if !exact_classes
             && is_analytic_fillet
             && geom_type != FilletGeomType::TangentRollover

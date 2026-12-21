@@ -376,6 +376,7 @@ pub(crate) fn preview_scene(scene: &mut ProductScene, preview: Option<&Preview>)
     };
     let color = crate::dialogs_appearance::parse_color(&preview.look["color"]).ok_or("invalid preview look")?;
     let look = Look {
+        origin: None,
         name: preview.look["name"].as_str().unwrap_or("").into(),
         color,
         opacity: preview.look["opacity"].as_f64().unwrap_or(1.0),
@@ -506,7 +507,7 @@ pub(crate) fn selection_bar(app: &mut SolveApp, ui: &mut egui::Ui, free: egui::R
     for x in [bounds.min.x, bounds.max.x] {
         for y in [bounds.min.y, bounds.max.y] {
             for z in [bounds.min.z, bounds.max.z] {
-                if let Some(p) = proj.to_screen(solidcore_record::Vec3::new(x, y, z)).filter(|p| p.is_finite()) {
+                if let Some(p) = proj.to_screen(cad_values::Vec3::new(x, y, z)).filter(|p| p.is_finite()) {
                     screen.extend_with(p);
                 }
             }

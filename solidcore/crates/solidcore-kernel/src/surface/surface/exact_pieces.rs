@@ -37,6 +37,8 @@ use crate::blend::fillet_section::series::{v_add, v_hull, v_scale, v_sub, V3, VZ
 use crate::blend::fillet_section::station::{as_b_spline, knot, span, Nurbs, Partials};
 use crate::curve::curve::{Curve, CurveKind};
 use crate::curve::ellipse::{Ellipse, EllipseOptions};
+use crate::error::blend::{BlendFailure, SectionProof};
+use crate::error::nurbs::{BSplineFailure, NurbsFailure};
 use crate::error::{Result, SolidError};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::{Extent2d, SS_UMAX, SS_UMIN, SS_VMAX, SS_VMIN};
@@ -625,22 +627,39 @@ fn net_partials(
     out.ok_or_else(|| SolidError::port_invariant(OP, "a box of a UV curve without parts"))
 }
 
-/// Whether `e` is the certificate's own `SM_ERR` (a wide box's non-positive weight): an
-/// [`SolidError::Upstream`], or a typed failure that replaced one (its
-/// [`SolidError::upstream_status`], #13790).
-fn is_certificate_sm_err(e: &SolidError) -> bool {
-    e.upstream_status() == Some(crate::error::SM_ERR)
-        && e.operation() == "blend::fillet_section::certificate"
+/// Whether `e` is [`Nurbs::of`]'s refusal of a surface's net: no NURB
+/// ([`BSplineFailure::NoNurbsForm`]), a degree below one or a weight not positive
+/// ([`BlendFailure::SectionUnsupported`]), or knots and a net that do not agree
+/// ([`BlendFailure::Defect`]). Its other errors (an invalid knot vector) are not.
+fn is_net_refused(e: &SolidError) -> bool {
+    matches!(
+        e.blend_failure(),
+        Some(BlendFailure::SectionUnsupported(_) | BlendFailure::Defect { .. })
+    ) || matches!(
+        e.nurbs_failure(),
+        Some(NurbsFailure::BSpline(BSplineFailure::NoNurbsForm))
+    )
 }
 
-/// Converts only `nurbs_partials_over_piece`'s wide-box non-positive-weight `SM_ERR` into
+/// Whether `e` is the certificate's refusal of a wide box: a face's weights not proved
+/// positive over it ([`SectionProof::FaceWeightPositive`], from the piece enclosures of
+/// [`nurbs_partials_over_piece`] and the offset box's). Their other errors are not.
+fn is_weight_not_proved(e: &SolidError) -> bool {
+    matches!(
+        e.blend_failure(),
+        Some(BlendFailure::SectionNotProved(
+            SectionProof::FaceWeightPositive
+        ))
+    )
+}
+
+/// Converts only `nurbs_partials_over_piece`'s wide-box non-positive-weight refusal into
 /// `Ok(None)` so the caller subdivides the span; all other errors (`PortInvariant`,
-/// `Unsupported`, `Cancelled`, `Unported`) propagate untouched.
+/// `Unsupported`, `SpanOutsideNet`, `Cancelled`, `Unported`) propagate untouched.
 fn partials_or_subdivide(r: Result<Partials<Ivl>>) -> Result<Option<Partials<Ivl>>> {
     match r {
         Ok(p) => Ok(Some(p)),
-        // the status, not the variant: a typed failure that replaced the `Upstream` (#13790)
-        Err(e) if is_certificate_sm_err(&e) => Ok(None),
+        Err(e) if is_weight_not_proved(&e) => Ok(None),
         Err(e) => Err(e),
     }
 }
@@ -1478,7 +1497,7 @@ fn eval_offset_on_net(
     let mono_v = ev.w1.y.lo > 0.0 || ev.w1.y.hi < 0.0;
     let jump_opt = match offset_crossed_knot_jumps(net, d, &pu, &pv, mono_u, mono_v) {
         Ok(j) => Some(j),
-        Err(e) if is_certificate_sm_err(&e) => None,
+        Err(e) if is_weight_not_proved(&e) => None,
         Err(e) => return Err(e),
     };
     let bound = match jump_opt {
@@ -1592,7 +1611,7 @@ fn lift_offset_surface(
     let base_dom = base.natural_uv_domain_with_nurb(k)?;
     let bs_base = exact_nurbs_surface(k, base)?.ok_or_else(unsupported_base)?;
     let base_net = Nurbs::of(&bs_base).map_err(|e| match e {
-        e if e.upstream_status().is_some() => unsupported_base(),
+        e if is_net_refused(&e) => unsupported_base(),
         other => other,
     })?;
     let ext_srf = off
@@ -1608,7 +1627,7 @@ fn lift_offset_surface(
             }
             let bs_ext = exact_nurbs_surface(k, &e_srf)?.ok_or_else(unsupported_base)?;
             let ext_net = Nurbs::of(&bs_ext).map_err(|e| match e {
-                e if e.upstream_status().is_some() => unsupported_base(),
+                e if is_net_refused(&e) => unsupported_base(),
                 other => other,
             })?;
             let ext_dom = e_srf.natural_uv_domain_with_nurb(k)?;
@@ -1884,7 +1903,7 @@ impl LiftSurface {
         };
         let bs = exact_nurbs_surface(k, surface)?.ok_or_else(unsupported_srf)?;
         let net = Nurbs::of(&bs).map_err(|e| match e {
-            e if e.upstream_status().is_some() => unsupported_srf(),
+            e if is_net_refused(&e) => unsupported_srf(),
             other => other,
         })?;
         let dom = surface.natural_uv_domain_with_nurb(k)?;
@@ -1919,6 +1938,137 @@ impl LiftSurface {
     }
 }
 
+/// Distance from a vertex point to a point of a UV trim on its surface,
+/// enclosed by the same lift as [`certified_lift`], on a singleton interval.
+pub(crate) fn point_at_trim(
+    k: &Kernel,
+    point: crate::math::Point3,
+    surface: &Surface,
+    trim: &Curve,
+    t: f64,
+) -> Result<f64> {
+    let uv = LiftCurve::of(trim, t, t, true)?;
+    if let LiftCurve::Nurbs { nc, .. } = &uv {
+        // At a natural end the native evaluator returns its end control point.
+        // A clamped net takes that value there. Decline other end conventions.
+        if nc.u.first() != nc.u.get(nc.p) || nc.u.last() != nc.u.get(nc.n) {
+            return Err(lift_not_certified());
+        }
+    }
+    let [w, _, _] = uv.derivs(Ivl::from(t), 0)?;
+    let lo = Point2::new(w.x.lo, w.y.lo);
+    let hi = Point2::new(w.x.hi, w.y.hi);
+    let surface = LiftSurface::of(k, surface, lo, hi)?;
+    let p = V3 {
+        x: Ivl::from(point.x),
+        y: Ivl::from(point.y),
+        z: Ivl::from(point.z),
+    };
+    Ok(surface
+        .lift_part(&CurveSpanEval {
+            w0: w,
+            w1: VZ,
+            w2: VZ,
+            wm0: w,
+            wm1: VZ,
+            c0: p,
+            c1: VZ,
+            c2: VZ,
+            cm0: p,
+            cm1: VZ,
+            dt: IZ,
+            half_r2: IZ,
+        })?
+        .bound)
+}
+
+/// The parts [`certified_lift`] works out one after another before [`LiftAhead`] works parts
+/// out beside it: most lifts end within them, and there handing parts to the workers costs
+/// more than it saves.
+const LIFT_AHEAD_AFTER: usize = 16;
+
+/// The most parts [`LiftAhead`] works out together: the part needed now and those next on
+/// the stack.
+const LIFT_AHEAD_MOST: usize = 32;
+
+/// Not upstream: the parts [`certified_lift`] reaches next, worked out ahead on worker
+/// threads beside each other ([`crate::beside::work_beside`]). A part's enclosure is a
+/// function of its two ends alone (the curves and the net are read only), so the enclosure a
+/// worker works out is the one the lift would work out itself, bit for bit: the lift takes
+/// them in its own order and decides every close, halving and refusal as before. Parts worked
+/// out ahead that it never reaches (it refuses first) are dropped.
+struct LiftAhead<'k> {
+    k: &'k Kernel,
+    /// Enclosures worked out ahead, by the part's ends' bits.
+    ready: std::collections::HashMap<(u64, u64), Result<LiftPart>>,
+    /// Whether parts are worked out ahead: `None` while the first are worked out one after
+    /// another ([`LiftAhead::serial`] of them so far).
+    on: Option<bool>,
+    serial: usize,
+}
+
+impl<'k> LiftAhead<'k> {
+    fn new(k: &'k Kernel) -> Self {
+        Self {
+            k,
+            ready: std::collections::HashMap::new(),
+            on: crate::beside::declines(k).then_some(false),
+            serial: 0,
+        }
+    }
+
+    /// The enclosure of the part `[a, b]`: worked out ahead, or by `eval` itself. Where it
+    /// was not, the part and those next on `todo` (taken from its end) not yet worked out
+    /// are worked out together first.
+    fn take(
+        &mut self,
+        a: f64,
+        b: f64,
+        todo: &[(f64, f64, usize)],
+        eval: &(impl Fn(f64, f64) -> Result<LiftPart> + Sync),
+    ) -> Result<LiftPart> {
+        let key = |x: f64, y: f64| (x.to_bits(), y.to_bits());
+        if let Some(found) = self.ready.remove(&key(a, b)) {
+            return found;
+        }
+        match self.on {
+            Some(true) => {}
+            Some(false) => return eval(a, b),
+            None if self.serial < LIFT_AHEAD_AFTER => {
+                self.serial += 1;
+                return eval(a, b);
+            }
+            None => self.on = Some(true),
+        }
+        let mut batch = vec![(a, b)];
+        for &(x, y, _) in todo.iter().rev() {
+            if batch.len() >= LIFT_AHEAD_MOST {
+                break;
+            }
+            if !self.ready.contains_key(&key(x, y)) {
+                batch.push((x, y));
+            }
+        }
+        if batch.len() < 2 {
+            return eval(a, b);
+        }
+        let made = crate::beside::work_beside(self.k, batch.len(), |_, j| {
+            let &(x, y) = batch.get(j)?;
+            Some(eval(x, y))
+        });
+        let Some(made) = made else {
+            self.on = Some(false);
+            return eval(a, b);
+        };
+        for (&(x, y), (part, _)) in batch.iter().zip(made) {
+            if let Some(part) = part {
+                self.ready.insert(key(x, y), part);
+            }
+        }
+        self.ready.remove(&key(a, b)).unwrap_or_else(|| eval(a, b))
+    }
+}
+
 /// An upper bound, enclosed in outward-rounded [`Ivl`] arithmetic, on
 /// `sup_{t in ivl} |surface(uv(t)) - curve(t)|` (`docs/definitions-and-certificates.md`
 /// §4.4, §7.5).
@@ -1939,7 +2089,7 @@ impl LiftSurface {
 /// non-finite or negative `tol`, a lift proved farther than `tol` at an endpoint or a
 /// part's middle, or a part still above `tol` after [`LIFT_MAX_DEPTH`] halvings or past
 /// [`LIFT_MAX_PARTS`] parts; [`SolidError::PortInvariant`] for an empty or non-finite
-/// `ivl`; those of the enclosures.
+/// `ivl`; [`SolidError::Cancelled`] when the kernel is cancelled; those of the enclosures.
 pub fn certified_lift(
     k: &Kernel,
     surface: &Surface,
@@ -1948,6 +2098,7 @@ pub fn certified_lift(
     ivl: Extent1d,
     tol: f64,
 ) -> Result<f64> {
+    k.check_cancelled(OP)?;
     let (lo, hi) = (ivl.min(), ivl.max());
     if !(lo.is_finite() && hi.is_finite() && lo < hi) {
         return Err(SolidError::port_invariant(
@@ -2013,12 +2164,16 @@ pub fn certified_lift(
         })
         .collect();
     let (mut parts, mut worst) = (0_usize, 0.0_f64);
+    let mut ahead = LiftAhead::new(k);
     while let Some((a, b, depth)) = todo.pop() {
         parts += 1;
+        if parts % 64 == 0 {
+            k.check_cancelled(OP)?;
+        }
         if parts > LIFT_MAX_PARTS {
             return Err(lift_not_certified());
         }
-        let part = eval_span(a, b)?;
+        let part = ahead.take(a, b, &todo, &eval_span)?;
         if part.bound <= tol {
             worst = worst.max(part.bound);
             continue;
@@ -2040,6 +2195,163 @@ pub fn certified_lift(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Parts worked out ahead ([`LiftAhead`]) are taken as the lift would work each out
+    /// itself, bit for bit, in the lift's own order, while halves are pushed as it goes; on a
+    /// kernel that does not decline, parts are worked out on other threads too.
+    #[test]
+    fn lift_parts_worked_out_ahead_are_the_parts_one_by_one() {
+        use std::collections::HashSet;
+        use std::sync::Mutex;
+        let threads = Mutex::new(HashSet::new());
+        let eval = |a: f64, b: f64| -> Result<LiftPart> {
+            threads.lock().unwrap().insert(std::thread::current().id());
+            // (long enough that the workers take parts)
+            std::thread::sleep(std::time::Duration::from_micros(200));
+            if a.to_bits() == 0.5_f64.to_bits() {
+                return Err(lift_too_far());
+            }
+            Ok(LiftPart {
+                bound: ((a * 7.3 + b * 13.1) * 64.0).fract(),
+                at_middle: b - a,
+            })
+        };
+        let run = |k: &Kernel| {
+            let mut todo: Vec<(f64, f64, usize)> = (0..64)
+                .rev()
+                .map(|i| (f64::from(i) / 64.0, f64::from(i + 1) / 64.0, 0))
+                .collect();
+            let mut ahead = LiftAhead::new(k);
+            let mut taken = Vec::new();
+            while let Some((a, b, depth)) = todo.pop() {
+                let part = ahead.take(a, b, &todo, &eval);
+                let want = eval(a, b);
+                match (&part, &want) {
+                    (Ok(p), Ok(w)) => {
+                        assert_eq!(p.bound.to_bits(), w.bound.to_bits(), "[{a}, {b}]");
+                        assert_eq!(p.at_middle.to_bits(), w.at_middle.to_bits(), "[{a}, {b}]");
+                    }
+                    (Err(p), Err(w)) => assert_eq!(format!("{p:?}"), format!("{w:?}")),
+                    _ => panic!("[{a}, {b}]: {} vs {}", part.is_ok(), want.is_ok()),
+                }
+                taken.push((a.to_bits(), b.to_bits(), part.is_ok()));
+                if depth < 3 && part.as_ref().is_ok_and(|p| p.bound > 0.3) {
+                    let m = 0.5 * (a + b);
+                    todo.push((m, b, depth + 1));
+                    todo.push((a, m, depth + 1));
+                }
+            }
+            taken
+        };
+        let mut alone = Kernel::default();
+        alone.set_cancel_token(crate::kernel::CancelToken::after_polls(u64::MAX));
+        assert!(crate::beside::declines(&alone));
+        let one_by_one = run(&alone);
+        assert!(one_by_one.len() > 64, "{} parts", one_by_one.len());
+        let k = Kernel::default();
+        if crate::beside::declines(&k) {
+            return;
+        }
+        // (again while another test's call holds the kept pool, which leaves a lift's parts
+        // one by one)
+        let mut seen = 0;
+        for _ in 0..100 {
+            threads.lock().unwrap().clear();
+            let worked_ahead = run(&k);
+            assert_eq!(worked_ahead, one_by_one);
+            seen = threads.lock().unwrap().len();
+            if seen > 1 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(seen > 1, "parts worked out on {seen} thread(s)");
+    }
+
+    /// A lift of many parts (a UV curve of 48 spans on a curved net) gives the same bound
+    /// with its parts worked out ahead as one by one, and the same refusal.
+    #[test]
+    fn a_lift_of_many_parts_is_the_same_worked_out_ahead() {
+        use crate::nurbs::crv_basic::Curve as NlCurve;
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+        let spans = 48_u32;
+        let srf = NlSurface::new(
+            vec![
+                vec![
+                    CPoint::new(0.0, 0.0, 0.0, NOW),
+                    CPoint::new(0.0, 1.0, 0.0, NOW),
+                ],
+                vec![
+                    CPoint::new(0.5, 0.0, 0.0, NOW),
+                    CPoint::new(0.5, 1.0, 0.0, NOW),
+                ],
+                vec![
+                    CPoint::new(1.0, 0.0, 0.5, NOW),
+                    CPoint::new(1.0, 1.0, 0.5, NOW),
+                ],
+            ],
+            2,
+            1,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let surface = Surface::from(BSplineSurface::from_nurb(srf, false));
+        // (a degree-1 UV curve along u = v = t at 49 points, and the 3D curve through the
+        // surface's points there, bowed off it by up to `bow`)
+        let knots = |n: u32| -> Vec<f64> {
+            let mut kv = vec![0.0, 0.0];
+            kv.extend((1..n).map(|i| f64::from(i) / f64::from(n)));
+            kv.extend([1.0, 1.0]);
+            kv
+        };
+        let uv_pts: Vec<CPoint> = (0..=spans)
+            .map(|i| {
+                let t = f64::from(i) / f64::from(spans);
+                CPoint::new(t, t, NOZ, NOW)
+            })
+            .collect();
+        let uv = Curve::from(BSplineCurve::from_nurb(
+            NlCurve::new(uv_pts, 1, knots(spans)).unwrap(),
+            2,
+            false,
+        ));
+        let lifted = |bow: f64| -> Curve {
+            let pts: Vec<CPoint> = (0..=spans)
+                .map(|i| {
+                    let t = f64::from(i) / f64::from(spans);
+                    let lift = if i % 2 == 1 { bow } else { 0.0 };
+                    CPoint::new(t, t, 0.5 * t * t + lift, NOW)
+                })
+                .collect();
+            Curve::from(BSplineCurve::from_nurb(
+                NlCurve::new(pts, 1, knots(spans)).unwrap(),
+                3,
+                false,
+            ))
+        };
+        let ivl = Extent1d::from_min_max(0.0, 1.0);
+        let tol = 1e-3;
+        let mut alone = Kernel::default();
+        alone.set_cancel_token(crate::kernel::CancelToken::after_polls(u64::MAX));
+        let k = Kernel::default();
+        for bow in [1e-4, 5e-4, 2e-3] {
+            let c3 = lifted(bow);
+            let one_by_one = certified_lift(&alone, &surface, &uv, &c3, ivl, tol);
+            let worked_ahead = certified_lift(&k, &surface, &uv, &c3, ivl, tol);
+            match (&one_by_one, &worked_ahead) {
+                (Ok(a), Ok(b)) => assert_eq!(a.to_bits(), b.to_bits(), "bow {bow}"),
+                (Err(a), Err(b)) => assert_eq!(format!("{a:?}"), format!("{b:?}"), "bow {bow}"),
+                _ => panic!("bow {bow}: {one_by_one:?} vs {worked_ahead:?}"),
+            }
+            if bow < tol {
+                assert!(one_by_one.is_ok(), "bow {bow}: {one_by_one:?}");
+            } else {
+                assert!(one_by_one.is_err(), "bow {bow}: {one_by_one:?}");
+            }
+        }
+    }
 
     #[test]
     fn a_unit_weight_ruling_stays_on_the_exact_periodic_seam() {
@@ -3017,27 +3329,41 @@ mod tests {
         assert!(certified_lift(&k, &bsp_srf, &uv_extrap, &c3_extrap, ivl, 1e-12).is_ok());
     }
 
-    /// #13790: a typed `SM_ERR` that replaced the certificate's `Upstream` subdivides the
-    /// span as the `Upstream` does.
+    /// The certificate's refusal that subdivides the span is its cause: a face's weights
+    /// not proved positive over a wide box. Another failure the certificate reports with
+    /// the same status (a box without pieces, a defect) passes on.
     #[test]
-    fn certificate_sm_err_reads_the_status_of_a_typed_failure() {
-        use crate::error::replaced_upstream_samples::{native_failures, replaced_upstream};
+    fn certificate_subdivides_on_a_weight_not_proved_positive() {
         let op = "blend::fillet_section::certificate";
-        assert!(is_certificate_sm_err(&SolidError::sm_err(op)));
-        assert!(matches!(
-            partials_or_subdivide(Err(SolidError::sm_err(op))),
-            Ok(None)
-        ));
-        for typed in replaced_upstream(op, crate::error::SM_ERR, None) {
-            assert!(is_certificate_sm_err(&typed), "{typed:?}");
-            assert!(matches!(partials_or_subdivide(Err(typed)), Ok(None)));
+        let weight = SolidError::blend(
+            op,
+            BlendFailure::SectionNotProved(SectionProof::FaceWeightPositive),
+        );
+        assert!(matches!(partials_or_subdivide(Err(weight)), Ok(None)));
+        let defect = crate::blend::fillet_section::certificate::no_part_of_the_box(op);
+        assert!(partials_or_subdivide(Err(defect)).is_err());
+    }
+
+    /// `Nurbs::of`'s refusals of a net are its causes: no NURB, a degree below one or a
+    /// weight not positive, knots and a net that do not agree. A knot vector it cannot
+    /// read (an invalid input) is not one.
+    #[test]
+    fn a_refused_net_is_one_of_nurbs_ofs_causes() {
+        use crate::error::blend::SectionLimit;
+        let op = "blend::fillet_section::station";
+        for refused in [
+            SolidError::b_spline(op, BSplineFailure::NoNurbsForm),
+            SolidError::blend(
+                op,
+                BlendFailure::SectionUnsupported(SectionLimit::DegreeBelowOne),
+            ),
+            SolidError::blend(op, BlendFailure::Defect { why: "a net" }),
+        ] {
+            assert!(is_net_refused(&refused), "{refused:?}");
         }
-        for other in replaced_upstream(op, 1006, None)
-            .into_iter()
-            .chain(native_failures(op, crate::error::SM_ERR))
-        {
-            assert!(!is_certificate_sm_err(&other), "{other:?}");
-            assert!(partials_or_subdivide(Err(other)).is_err());
-        }
+        assert!(!is_net_refused(&SolidError::InvalidInput {
+            operation: op,
+            reason: "a knot vector too short",
+        }));
     }
 }

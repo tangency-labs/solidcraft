@@ -2,8 +2,9 @@
 
 `solid.thread` puts a thread on a cylindrical face: cosmetic (an annotation, `model.threads`
 lists it) or modelled (the groove between the teeth cut into the body along a helix, SMLib's exact
-screw sweep). A tapped `solid.hole` carries the same thread in its wall. This page says what a
-thread is, where its numbers come from, and how its extent, runout and tip are decided.
+screw sweep). A tapped `solid.hole` carries the same thread in its wall, and `model.threads` lists
+a modelled tapped hole's thread as it lists a Thread's. This page says what a thread is, where its
+numbers come from, and how its extent, runout and tip are decided.
 
 Scaling a threaded body with `solid.scale` drops the thread records of the bodies it scales and
 warns whenever the scale moves or resizes the thread beyond the identity tolerance (a factor of 1,
@@ -15,7 +16,7 @@ Scale features, as it did when it was saved.
 ## One model: the thread service
 
 Every thread in a design is read by one service: the kernel's thread catalogue (solidcore's
-`threads` module, `solidcore/crates/solidcore-kernel/src/threads/`, which the app reaches as
+`threads` module, `solidcore/crates/solidcore-threads/src/threads/`, which the app reaches as
 `solidcraft_kernel::threads`). A thread is its **series** and its **designation** as the service
 reads it. There is no other table of sizes, drills, classes or profiles in the app, and no rule of
 its own: every size, drill, tolerance class, limit of size and groove is the service's, worked out
@@ -36,14 +37,14 @@ existed is read into them as it opens: its `form` names the series it meant
 
 ## Series
 
-The series are the catalogue's 30 items, in its five groups:
+The series are the catalogue's 31 items, in its five groups:
 
 | Group | Series |
 |---|---|
 | Metric and unified fastener threads | ISO metric coarse (M), ISO metric fine (M), MJ, UNC, UNF, UNEF, UN constant pitch, UNS special sizes, UNJ |
 | Pipe and sealing threads | NPT, NPTF, NPSM, NPSL, NPSH, BSPP (G), BSPT (R, Rp, Rc), Pg |
 | Power transmission and motion threads | Acme, Stub Acme, Trapezoidal (Tr), Square, Buttress, metric (DIN 513), Buttress, inch (ANSI B1.9) |
-| Speciality and legacy threads | Whitworth BSW, Whitworth BSF, BA, Knuckle (Rd, DIN 405), STI, inch, STI, metric |
+| Speciality and legacy threads | Whitworth BSW, Whitworth BSF, BA, Knuckle (Rd, DIN 405), STI, inch, STI, metric, Camera filter (ISO 1948) |
 | Custom threads | Custom: a thread off the standards' lists ([Custom threads](#custom-threads)) |
 
 A series' **sizes** are the catalogue's threads of it, by major diameter and then from the
@@ -186,7 +187,12 @@ so a hole the thread is not drilled for, wider than the thread's tap drill, is s
 first: the minor diameter at the small end of its standard length (1/2 NPT: 17.473 mm, L2 in; Rc
 1/2: 17.806 mm, 13.2 mm in), as the Hole command drills a tapped hole, so the bore follows the
 cone. A narrower hole stays as it is, and a tapped hole keeps the drill it was made with. A face
-the kernel cannot move to the size (something next to it in the way) is refused, saying why.
+the kernel cannot move to the size (something next to it in the way) is refused, saying why. A
+modelled Thread on more than one face sets each body's faces to size before it cuts that body's
+grooves, those moving the same distance in one face move: holes whose grooves lie apart, and shafts
+whose grooves meet nothing. Each face is set and cut in turn for a thread with chamfered ends, a
+taper thread, a hole narrowed first or threaded to its bottom, a build with validation other than
+each feature, and a group whose shared face move or cut the kernel refuses.
 
 A design saved before modelled threads set their face to the thread's size opens with the shape it
 was saved with: as it opens, its modelled threads (a Thread's, a tapped hole's) are marked
@@ -194,6 +200,49 @@ was saved with: as it opens, its modelled threads (a Thread's, a tapped hole's) 
 drawn, with the basic groove (a hole as wide as the thread filled in to its minor diameter first,
 saying so; a tapped hole cut from its drill). Editing such a thread drops the mark, and it is made
 at the thread's size; a thread made now never has it.
+
+A tapped hole's modelled thread is cut with continuous flanks, as a Thread's is: each flank is one
+face along the thread, not one per half turn. A hole saved before opens with its half-turn faces
+(`half_turn_flanks`, `crates/doc/src/format/pending/tapped-continuous-flanks.rs`), and an edit
+keeps them.
+
+A Thread's modelled groove starts round the axis on the y axis of the frame the face's cylinder was
+built on (`solidcraft_kernel::cylinder_start_at`), and a taper thread's crest cone has its seam
+there too. A cylinder's frame has its x axis where the circle it was made from starts: a Cylinder
+starts its circle a little over a third of a right angle round from its plane's x axis
+(`SEAM_ANGLE`), a sketch circle on its sketch's x axis. The frame is turned back by that angle, so
+the groove starts on the plane's y axis, clear of the seam's edge. This is done on the side of a
+Cylinder and of an extruded sketch circle, whose making the document reads from the face's name
+(`face_seam` in `crates/doc/src/eval_thread.rs`). On any other face, such as an imported or
+revolved one or a hole's wall, the groove starts on the world axes, as a Thread
+saved before does.
+Along the axis the groove starts at the end the frame's own axis starts from. A thread reads every
+cylinder's axis pointing one way, so on a part turned end over end the frame's axis points against
+it (`CylinderStart::reversed`): the groove is then built along the frame's axis, from that end, with
+every end, runout and taper read from there. The frame moves and turns with the part, so a shaft
+threaded and then turned is the same solid as the shaft turned and then threaded, turned about its
+own axis or end over end (#16875). On a cylinder built as a primitive along Z or X, the groove
+starts exactly where threads started before; along Y it starts half a turn round from there. One
+along -Z, -X or -Y is the one along Z, X or Y turned end over end, and so is its thread. A sketch
+circle extruded from XY starts its groove where threads started before too. Offset
+Face moves a flank exactly only when its thread runs along a world axis and its groove starts in a
+world plane (#14683). On a part turned about the thread's axis and then threaded, the groove starts
+off those planes, so Offset Face moves the flank as a spline fitted to its offset and warns that it
+did, as it does for a thread turned after it was cut. A Thread saved before has no `start_on_face`
+and keeps its groove started on the world axes, where the thread's axis crossed with world X (world
+Y for an axis near X) points, from the lower end of the axis as the thread reads it
+(`crates/doc/src/format/pending/thread-start-on-face.rs`); an edit keeps it. A tapped hole's groove
+still starts on the world axes.
+
+A tapped hole with a modelled parallel thread is drilled at the size its thread sets the wall to,
+with its drill point where the tap drill's is, so the thread has no face to move: a second tapped
+hole across the first one is threaded too, where moving its wall to the first hole's radius was
+refused (#28931). The thread is planned on that wall, so a thread down to the drill point ends where
+the wall at size meets the point: a little deeper than the drilled wall did when the size is under
+the drill (M6 drilled 5 mm, at 4.917 mm: (2.5 − 4.917 / 2) / tan 59° = 0.025 mm deeper), a little
+higher when it is over it (M6 6H, at 5.035 mm). A hole saved before opens drilled and then set to
+size, as it was made (`drilled_then_sized`,
+`crates/doc/src/format/pending/hole-tapped-drilled-at-size.rs`), and an edit keeps it.
 
 With no class it cuts the service's **basic groove** of its side: the standard's basic profile
 of that side's member between its crest and its root, in an axial half-plane, with straight
@@ -344,7 +393,7 @@ end: the material outside the cone reaching d_f = d − 2 `chamfer_depth` at the
 last teeth tapering into it. In a hole each is a countersink (at the start, the hole's entry):
 the material inside the cone that opens to the minor diameter plus 2 `chamfer_depth` at the face
 is cut, the first teeth tapering out of it. ISO 4753 bounds a shaft's d_f by the minor diameter; for
-the series whose catalogue entry names ISO 4753 for its tip (ISO metric coarse and fine) a shaft's
+the series whose catalogue entry names ISO 4753 for its tip (ISO metric coarse, ISO metric fine and Camera filter) a shaft's
 default is that bound, the external thread's root diameter d3 = d − 17H/12 of ISO 724's design
 profile (H = √3/2 P, 8.160 for M10), built from the exact profile as the groove is (ISO 724 prints
 it rounded, d − 1.226869 P), which lies below the modelled basic root d1 = d − 5H/4.
@@ -362,7 +411,7 @@ has no groove to measure the depth on, is refused a tip.
 
 - The thread service: solidcore's `threads` module and its family modules, from the federal
   handbooks H28 (1944, 1957, 1969) and FED-STD-H28, the military specifications, the free sample
-  pages of the ISO standards (ISO 68-1, 261, 724, 965, 2306, 2902 to 2904, 7-1, 228-1) and DIN 513;
+  pages of the ISO standards (ISO 68-1, 261, 724, 965, 1948 / JIS B 7111, 2306, 2902 to 2904, 7-1, 228-1) and DIN 513;
   each module names its sources and rules, and its tests regenerate the reference database's
   files.
 - ISO 3508 (thread runouts) and ISO 4753 (ends of parts with external threads) for the runout and

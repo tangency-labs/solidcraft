@@ -57,6 +57,7 @@
 //! | [`definition_box`] | `sm_GnDefPiece`, `sm_GnDefFace`, `sm_GnDefs`, `sm_DefinitionEnclosable`, `sm_GnDefFaceOf`, `sm_DefPieceAt`, `sm_BernTaylorOver`, `sm_DefinitionPartialsNaive`, `sm_DefinitionPartialsOverBox` (c5b6bb7) |
 //! | [`station::feet_on_knots`] | `sm_FeetOnKnots` (c5b6bb7) |
 //! | [`setback_station`] | (not the fork's: the station of a chamfer of setbacks held at every station) |
+//! | [`shared_profile`] | (not the fork's: the station between two supports of one height profile, regular where their normals agree) |
 //!
 //! Deviations:
 //! - **The equal area thumbweight.** Resolved at every station (the fork's 7102bc5), so
@@ -66,6 +67,16 @@
 //! - **The area cells.** `sm_GnAreaCells`' `sHave` and `sI` are one `Option` per cell.
 //!   Its sums off the grid and at points count into the kernel's
 //!   [`crate::surface::procedural_blend::BlendCounts`], so `Over` and `At` take the kernel.
+//!   Not the fork's (#13383): an interval off the grid is widened outward to a power-of-two
+//!   grid matched to its width before it is summed and kept in `sOff` (at most 1.5 times
+//!   as wide, never across w = 1), so nearby intervals share one sum. A sum over the wider
+//!   interval holds I over the asked one, so the enclosures stay proofs, though they can
+//!   be a little wider than the fork's; `sm_GnRowTermsOver`'s interval Newton test for w
+//!   is taken against the interval its derivative was summed over
+//!   ([`tay::GnAreaCells::over_held`]).
+//! - **The varying rows' floor (#13383).** A span whose varying rows' least terms
+//!   ([`certificate`]'s `varying_rows_floor`) are over the target stops at that level, as
+//!   the fork's f916a8d does for fixed rows only; it takes no level a certificate needed.
 //! - **The thumbweight memo (b8ec238).** The fork's `thread_local` memo and scope count
 //!   are the kernel's (`blend_w_memo`, `blend_operation_scopes`), so the solves that read
 //!   them take the kernel; the scope count is a shared atomic, so a fillet session holds
@@ -121,8 +132,10 @@ pub mod recertify;
 pub mod section;
 pub mod series;
 pub mod setback_station;
+pub mod shared_profile;
 pub mod smooth_interior;
 pub mod smooth_interior_plan;
 pub mod station;
 pub mod tay;
 pub mod taylor_model;
+pub mod wall_plane;

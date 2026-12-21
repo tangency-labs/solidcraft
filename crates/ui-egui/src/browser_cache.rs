@@ -43,7 +43,7 @@ impl Row {
 }
 
 pub(super) struct Group {
-    pub id: u64,
+    pub id: solidcraft_engine::doc::ids::ObjectId,
     pub key: String,
     pub label: String,
     /// How many items it holds, groups inside it included.
@@ -76,6 +76,14 @@ impl Group {
             Row::Group(g) => g.any_entry(test),
         })
     }
+
+    /// Does `test` hold for any subgroup inside this group (at any nesting depth)?
+    pub fn any_group(&self, test: &impl Fn(solidcraft_engine::doc::ids::ObjectId) -> bool) -> bool {
+        self.rows.iter().any(|r| match r {
+            Row::Item(_) => false,
+            Row::Group(g) => test(g.id) || g.any_group(test),
+        })
+    }
 }
 
 #[derive(Default)]
@@ -101,10 +109,11 @@ pub(super) struct Cache {
     doc: Weak<Document>,
     model: Weak<ModelState>,
     sketch: Option<u64>,
+    /// The Form feature open in Form mode, whose bodies read "(editing)".
+    form: Option<u64>,
     colors: [Color32; 2],
     /// The interface language the defect tips are worded in.
     language: &'static str,
-    project_link_tools: bool,
     components: BTreeMap<u64, Component>,
     ids: BTreeMap<u64, usize>,
     /// The linked component that keeps an occurrence for its linked design, by the occurrence:
@@ -127,12 +136,13 @@ impl Cache {
         let t = Tokens::get();
         let colors = [t.error, t.sketch_accent];
         let language = solidcraft_ui_text::locale().catalog().id;
-        if std::ptr::eq(self.doc.as_ptr(), Arc::as_ptr(&app.session.doc))
-            && std::ptr::eq(self.model.as_ptr(), Arc::as_ptr(&state))
-            && self.sketch == app.session.active_sketch
+        let form = crate::forms_prototype::editing(app);
+        if self.sketch == app.session.active_sketch
+            && self.form == form
             && self.colors == colors
             && self.language == language
-            && self.project_link_tools == app.ui.project_link_tools
+            && ((std::ptr::eq(self.doc.as_ptr(), Arc::as_ptr(&app.session.doc)) && std::ptr::eq(self.model.as_ptr(), Arc::as_ptr(&state)))
+                || self.follow_body_rename(app, &state))
         {
             // A Save As can move the design to a new file without changing the document;
             // the top row follows the file's name (#7267).
@@ -171,9 +181,39 @@ impl Cache {
         self.doc = Arc::downgrade(&app.session.doc);
         self.model = Arc::downgrade(&state);
         self.sketch = app.session.active_sketch;
+        self.form = form;
         self.colors = colors;
         self.language = language;
-        self.project_link_tools = app.ui.project_link_tools;
+    }
+
+    fn follow_body_rename(&mut self, app: &SolveApp, state: &Arc<ModelState>) -> bool {
+        let Some(change) = app.session.body_name_change().filter(|change| self.sketch.is_none() && change.follows(&self.doc, &self.model)) else {
+            return false;
+        };
+        if let Some(name) = self.root_bodies.iter_mut().find(|name| **name == change.old) {
+            name.clone_from(&change.new);
+        }
+        if change.component == 0 {
+            if let Some(bodies) = self.root.folders.first_mut() {
+                *bodies = None;
+            }
+        } else {
+            for node in self.occurrences.values_mut() {
+                if node.component == change.component
+                    && let Some(bodies) = node.folders.first_mut()
+                {
+                    *bodies = None;
+                }
+                for name in node.hover_bodies.iter_mut().flatten() {
+                    if let Some(new) = change.placed_names.get(name) {
+                        name.clone_from(new);
+                    }
+                }
+            }
+        }
+        self.doc = Arc::downgrade(&app.session.doc);
+        self.model = Arc::downgrade(state);
+        true
     }
 
     fn children(&self, app: &SolveApp, component: u64, path: &[u64], remaining: usize) -> Vec<Vec<u64>> {
@@ -192,6 +232,11 @@ impl Cache {
                 child
             })
             .collect()
+    }
+
+    /// Index of `component` in `app.session.doc.components`, cached once per document snapshot.
+    pub fn component_index(&self, component: u64) -> Option<usize> {
+        self.components.get(&component).and_then(|c| c.definition)
     }
 
     /// The row of the placement at `path`, taken out of the cache for the caller to put back, and

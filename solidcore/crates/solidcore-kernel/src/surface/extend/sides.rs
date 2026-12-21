@@ -19,19 +19,27 @@
 //! Two more rules (owner, 2026-11-04):
 //! - **Unbounded.** A plane's side at `+-INFINITE_PARAMETER` (the kernel's infinite plane) is
 //!   left: the plane has no side there to extend past.
-//! - **Analytic kinds as themselves.** A cone, sphere or torus (or an offset surface of one;
-//!   a plane too for a caller keeping its trims, [`Surface::extended_sides_keeping_parameters`];
-//!   otherwise a plane is widened as a plane) is extended by its own NURBS net continued Natural whatever the continuity asked, the
-//!   source's net and parameters bit for bit, still on its analytic surface (certified):
-//!   round its axis up to a quarter of the turn the source leaves open, along its generator
-//!   never past its apex, pole or full turn, and said so where that caps the distance
-//!   (`analytic`). A surface of revolution is extended along its generator as asked, on its
-//!   B-spline form row by row: its rows are one generator turned and weighted, every
-//!   construction here commutes with both, so the result is the revolution of the generator
-//!   extended; its side round its axis is left. A revolution whose generator is an arc of
-//!   one circle is a torus but for its label: its sides round the axis are extended first,
-//!   as a torus's (`analytic`), and its sides along the generator then as any revolution's,
-//!   along them.
+//! - **Analytic kinds as themselves.** A cone or sphere (or an offset surface of one; a
+//!   plane too for a caller keeping its trims, [`Surface::extended_sides_keeping_parameters`];
+//!   otherwise a plane is widened as a plane) is extended by its own NURBS net continued
+//!   Natural whatever the continuity asked, the source's net and parameters bit for bit, still
+//!   on its analytic surface (certified): round its axis up to a quarter of the turn the source
+//!   leaves open, along its generator never past its apex or pole, and said so where that caps
+//!   the distance (`analytic`). A torus follows the same rule for `Natural` (never past the
+//!   full turn of its tube); for any other continuity (`Ruled`, `Tangent`, `Curvature`), its
+//!   sides round the axis are extended first on its torus as above, and its sides along its
+//!   tube then as asked, matching a surface of revolution whose generator is a circle arc. A
+//!   surface of revolution is extended along its generator as asked, on its B-spline form row
+//!   by row: its rows are one generator turned and weighted, every construction here commutes
+//!   with both, so the result is the revolution of the generator extended; its side round its
+//!   axis is left. A revolution whose generator is an arc of one circle is a torus but for its
+//!   label: its sides round the axis are extended first, as a torus's (`analytic`), and its
+//!   sides along the generator then as any revolution's, along them.
+//!
+//! - **Rows that close.** Natural keeps a B-spline's row on its last span's conic; where a
+//!   side's edge row is proved one ellipse's arc, the side is extended up to a quarter of the
+//!   turn the source leaves open there (the shorter of its two edge rows'), as an analytic's
+//!   round its axis, and said so; one proved a full turn already is closed (solidcore#3481).
 //!
 //! - **Ball patches as themselves.** A ball patch (the sphere's triangle with a pole) is
 //!   extended by its own net continued Natural (the source bit for bit, every point still on
@@ -41,7 +49,7 @@
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
-use super::{Continuity, ExtendRefusal};
+use super::{Continuity, ExtendRefusal, Turn};
 use crate::error::surface::SurfaceFailure;
 use crate::error::{Result, SolidError};
 use crate::geom::extent2d::Extent2d;
@@ -72,8 +80,9 @@ pub enum SideExtension {
     Unbounded,
     /// Left: a revolution's side round its axis (a closed direction).
     AroundAxis,
-    /// Extended less than asked, up to an apex, pole or full turn, or round an axis a quarter
-    /// of the turn left open: the length across it.
+    /// Extended less than asked, up to an apex, pole or full turn, or round an axis (or round
+    /// the ellipse a B-spline's edge rows close on, Natural) a quarter of the turn left open:
+    /// the length across it.
     UpToLimit(Across),
     /// Left: the distance is below the side's resolution, the shortest extension its knot
     /// can carry proved past it (`super::below_resolution`): no extension, the surface as
@@ -176,9 +185,11 @@ impl Surface {
                 return Ok(e);
             }
         }
-        // a cone, sphere or torus (a plane too when keeping) by its own net (`analytic`)
+        // a cone, sphere or Natural torus (a plane too when keeping) by its own net (`analytic`);
+        // a torus asked for another continuity (`Ruled`, `Tangent`, `Curvature`) turns on round
+        // its axis as a torus below and extends along its tube as asked, matching a revolved arc
         if let Some(e) =
-            super::analytic::analytic_extended_sides(k, self, asked, distance, keeping)?
+            super::analytic::analytic_extended_sides(k, self, asked, how, distance, keeping)?
         {
             return Ok(e);
         }
@@ -276,6 +287,12 @@ impl Surface {
             SurfaceKind::ProceduralBlend(pb) if pb.definition_map().2 => [2usize, 3, 0, 1],
             _ => [0, 1, 2, 3],
         };
+        // the direction of the sides being extended (u: true), with the surface as it stood
+        // before the first of them grew (`None`: this one): a blend's bound past each of them
+        // grows from that surface's, which holds over its whole box, and not from the bound
+        // the side before it proved, which grew once already
+        // (`Surface::extended_by_distance_from`)
+        let mut run: Option<(bool, Option<Surface>)> = None;
         for at in side_order {
             let Some(&source_side) = BoxSide::ALL.get(at) else {
                 continue;
@@ -336,7 +353,27 @@ impl Surface {
             } else {
                 Extent2d::from_bounds(face.min().x, dom.min().y, face.max().x, dom.max().y)
             };
-            let Some(grown) = surface.extended_by_distance_at(k, &dom, &at, side, how, distance)?
+            // Natural round a B-spline's edge row that closes on an ellipse: up to a quarter of
+            // the turn the source leaves open there, as an analytic's round its axis, and said
+            // so; a source proved a full turn there already is closed (solidcore#3481)
+            let mut ask = distance;
+            if how == Continuity::Natural {
+                match own.natural_turn_across(k, &face, &face, source_side)? {
+                    Some(Turn::Closed) => {
+                        *done = SideExtension::Closed;
+                        continue;
+                    }
+                    Some(Turn::Across(lower, _)) => ask = ask.min(0.25 * lower),
+                    None => {}
+                }
+            }
+            if run.as_ref().map(|r| r.0) != Some(source_side.is_u()) {
+                run = Some((source_side.is_u(), current.clone()));
+            }
+            let from = run.as_ref().and_then(|r| r.1.as_ref()).unwrap_or(self);
+            let by = own.continuity_at(k, source_side, how)?;
+            let Some(grown) =
+                surface.extended_by_distance_from(k, &dom, &at, side, by, ask, Some(from))?
             else {
                 *done = SideExtension::Unchanged;
                 continue;
@@ -346,7 +383,11 @@ impl Surface {
             }
             source += grown.source;
             extension = extension.max(grown.extension);
-            *done = SideExtension::Extended(grown.across);
+            *done = if ask < distance {
+                SideExtension::UpToLimit(grown.across)
+            } else {
+                SideExtension::Extended(grown.across)
+            };
             current = Some(grown.surface);
         }
         // each side extended is measured again at the face: a side extended after another

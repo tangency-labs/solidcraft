@@ -1,6 +1,6 @@
 use crate::Session;
+use cad_values::Vec3;
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 
@@ -411,6 +411,7 @@ fn angled_attachment_tracks_source_plane_and_reopens() {
         direction_only: false,
         pivot: None,
         through_axis: false,
+        auto_base: false,
     };
     s.refresh();
     let height = s.doc.find_feature("BaseFeature").unwrap().param_names[2].clone();
@@ -520,7 +521,7 @@ fn rounded_enclosure_shell_side_and_floor_attach_through_width_wall_and_reopen()
         assert!(!mesh.contains(Vec3::new(49., 0., 12.)), "USB must remain open after resize/reopen");
         assert!(mesh.contains(Vec3::new(49., 15., 12.)), "adjacent right wall remains solid");
         assert!(mesh.contains(Vec3::new(-49., 0., 12.)), "opposite wall must stay solid");
-        let seed = state.sketch(floor).unwrap().plane.to_world(solidcore_record::Vec2::new(40., 20.)) + Vec3::Z * 6.;
+        let seed = state.sketch(floor).unwrap().plane.to_world(cad_values::Vec2::new(40., 20.)) + Vec3::Z * 6.;
         assert!(mesh.contains(seed), "seed boss starts on current floor");
         for shift in [Vec3::ZERO, Vec3::new(-80., 0., 0.), Vec3::new(0., -40., 0.), Vec3::new(-80., -40., 0.)] {
             assert!(mesh.contains(seed + shift), "each patterned boss must survive resize/reopen at {:?}", seed + shift);
@@ -535,6 +536,7 @@ fn rounded_enclosure_shell_side_and_floor_attach_through_width_wall_and_reopen()
     assert!(s.model.result(floor).unwrap().error.is_some());
 }
 
+#[cfg(feature = "solidcore")]
 #[test]
 fn offset_rectangle_pocket_has_one_logical_outer_wall_and_closed_face_projection() {
     let mut s = Session::default();
@@ -927,6 +929,42 @@ fn a_flat_side_of_a_three_section_loft_takes_a_sketch_and_an_extrude() {
     assert!((added - area).abs() < 1e-6 * area, "{added} vs {area}");
 }
 
+/// #15084: a 100 × 50 rectangle patched as a surface and thickened 5 mm has flat side faces, 5
+/// mm wide, that the thicken made. Pulling one with Extrude (join, 20 mm) was refused, "the
+/// selected planar face no longer exists". Each side face now pulls, on XY and on a plane tilted
+/// and far from the origin as in the report, and adds 20 × its area to the 100 · 50 · 5 slab:
+/// 50 · 5 · 20 = 5000 for an end, 100 · 5 · 20 = 10000 for a long side.
+#[test]
+fn a_side_face_of_a_thickened_surface_takes_an_extrude() {
+    let tilted = json!({"origin": [600, -10, 500], "x_dir": [0, 1, 0], "y_dir": [0.6, 0, 0.8]});
+    // Points on side faces: the end x = 100 on XY; on the tilted plane, the long side v = 0 and
+    // the ends u = 0 and u = 100 (the slab lies 0..5 along the plane's normal (0.8, 0, -0.6)).
+    let cases = [
+        (json!("XY"), json!([100, 25, 2.5]), 5000.0),
+        (tilted.clone(), json!([601.95, -7.562, 498.537]), 10000.0),
+        (tilted.clone(), json!([603.325, -10, 500.475]), 5000.0),
+        (tilted, json!([630.475, 90, 536.675]), 5000.0),
+    ];
+    for (plane, face, added) in cases {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": plane}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [100, 0], [100, 50], [0, 50]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"sketch": 1, "body_name": "Surf"}));
+        run(&mut s, "surface.thicken", json!({"bodies": ["Surf"], "thickness": "5 mm"}));
+        let slab = exact_volume(&s, "Body1");
+        assert!((slab - 25000.0).abs() < 1e-6 * 25000.0, "{face}: slab {slab}");
+        run(
+            &mut s,
+            "solid.extrude",
+            json!({"face": face, "face_body": "Body1", "distance": "20 mm", "direction": "positive", "operation": "join", "targets": ["Body1"]}),
+        );
+        let pulled = exact_volume(&s, "Body1");
+        assert!((pulled - 25000.0 - added).abs() < 1e-6 * 25000.0, "{face}: {pulled}");
+        assert!(timeline_errors(&s).is_empty(), "{face}: {:?}", timeline_errors(&s));
+    }
+}
+
 /// Attaching a sketch to a flat face of a large imported body with many B-spline faces meshed
 /// the whole body twice, at a tenth of the chord the model meshes it at, to find where the point
 /// lies: tens of seconds a click. The capture reads the model's own mesh of the body, which a
@@ -1084,6 +1122,19 @@ fn a_picked_point_names_the_exact_faces_that_hold_it() {
     assert!(body.faces_within(Vec3::new(5.0, 5.0, 12.0), 1e-3).unwrap().is_empty());
     let edge = s.execute("sketch.create", &json!({"plane": {"face": [10, 5, 10], "fixed": true}}));
     assert!(edge.is_err_and(|error| error.to_string().contains("ambiguous")));
+}
+
+/// A face pick no face holds was picked off every face: the refusal says so, with the point,
+/// instead of "the selected planar face no longer exists", which blamed a face that was never
+/// there. The middle of a top face with a hole through it is in the hole.
+#[test]
+fn a_face_pick_off_every_face_says_where_it_is() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Base"}));
+    run(&mut s, "solid.cylinder", json!({"base": [5, 5, 0], "axis": [0, 0, 1], "height": 10, "radius": 2, "operation": "cut"}));
+    let error = s.execute("sketch.create", &json!({"plane": {"face": [5, 5, 10]}})).unwrap_err().to_string();
+    assert!(error.contains("no face of a body is at [5, 5, 10]; pick a point on a flat face"), "{error}");
+    assert!(!error.contains("no longer exists"), "{error}");
 }
 
 /// A face index names a face of the body where the sketch attaches: the index of another face of
@@ -1391,4 +1442,129 @@ fn the_top_of_a_plate_with_two_modeled_threaded_holes_takes_a_sketch() {
     let after = exact_volume(&s, "Plate");
     assert!((after - before - 1.0).abs() < 1e-6, "{before} -> {after}");
     assert!(timeline_errors(&s).is_empty(), "{:?}", timeline_errors(&s));
+}
+
+/// #17638: a disc of radius 20 extruded 30, with a Hole at the centre of its top carrying a
+/// modeled M8 thread (20 deep, or through all). Create Sketch on the top was refused, "this face
+/// can't keep an attachment". It attaches now, and a 1 mm square on it, clear of the hole,
+/// extrudes 1 mm out of it: the body grows by exactly 1 mm³.
+#[test]
+fn the_top_of_a_disc_with_a_modeled_threaded_hole_takes_a_sketch() {
+    for extent in [json!({"depth": 20}), json!({"through_all": true})] {
+        let mut s = Session::default();
+        let disc = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 20}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": disc, "distance": 30, "body_name": "Disc"}));
+        let mut hole = json!({"position": [0, 0, 30], "thread": "M8", "modeled": true});
+        hole.as_object_mut().unwrap().extend(extent.as_object().unwrap().clone());
+        run(&mut s, "solid.hole", hole);
+        assert!(timeline_errors(&s).is_empty(), "{extent}: {:?}", timeline_errors(&s));
+        let before = exact_volume(&s, "Disc");
+        let made = run(&mut s, "sketch.create", json!({"plane": {"face": [12, 0, 30]}, "project_edges": false}));
+        assert_eq!(made["attachment"], json!("exact_face"), "{extent}: {made}");
+        let id = made["sketch"].as_u64().unwrap();
+        let plane = s.model.state().sketch(id).unwrap().plane;
+        let at = [(Vec3::new(12.0, 0.0, 30.0) - plane.origin).dot(plane.x), (Vec3::new(12.0, 0.0, 30.0) - plane.origin).dot(plane.y)];
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [at[0] - 0.5, at[1] - 0.5], "p1": [at[0] + 0.5, at[1] + 0.5]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": id, "distance": 1, "operation": "join", "targets": ["Disc"]}));
+        let after = exact_volume(&s, "Disc");
+        assert!((after - before - 1.0).abs() < 1e-6, "{extent}: {before} -> {after}");
+        assert!(timeline_errors(&s).is_empty(), "{extent}: {:?}", timeline_errors(&s));
+    }
+}
+
+/// Refs #2351: after a boss splits the ring boundary, picks at other azimuths
+/// must still find the same planar annulus (the comment's #4732 construction).
+#[test]
+fn raised_ring_accepts_sketches_around_its_circumference_after_a_boss() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XZ","name":"Profile"}));
+    run(&mut s, "sketch.line", json!({"points":[[0,0],[65,0],[65,-15],[50,-15],[50,-5],[0,-5]],"closed":true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"axis":"Z","body_name":"Body1"}));
+    run(&mut s, "sketch.create", json!({"plane":{"face":[60,0,15]},"name":"OnRing"}));
+    run(&mut s, "sketch.circle.center", json!({"center":[57.5,0],"radius":2}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"OnRing","distance":5,"operation":"join"}));
+    for point in [[-30, 52, 15], [-30, -52, 15], [0, 60, 15], [-60, 0, 15], [0, -60, 15], [60, 0, 15]] {
+        let made = run(&mut s, "sketch.create", json!({"plane":{"face":point}}));
+        assert_eq!(made["attachment"], json!("exact_face"), "{point:?}: {made}");
+        let id = made["sketch"].as_u64().unwrap();
+        let plane = s.model.state().sketch(id).unwrap().plane;
+        assert!((plane.origin.z - 15.0).abs() < 1e-6, "{point:?}: {plane:?}");
+        assert!(plane.normal().dot(Vec3::Z) > 0.999, "{point:?}: {plane:?}");
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    // Disc r65 x 5 + annulus r50..65 x 10 + boss r2 x 5.
+    let expected = std::f64::consts::PI
+        * (cad_geom::det::powi(65.0_f64, 2) * 5.0 + (cad_geom::det::powi(65.0_f64, 2) - cad_geom::det::powi(50.0_f64, 2)) * 10.0 + 4.0 * 5.0);
+    assert!((exact_volume(&s, "Body1") - expected).abs() < 1e-6 * expected);
+    let measured = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(measured["bodies"][0]["closed"], json!(true));
+    assert!(timeline_errors(&s).is_empty());
+}
+
+/// A face pick two flat faces hold names what holds it and the way out, instead of "face point is
+/// ambiguous; pick an exact body and face index", which named neither. The halves of a split both
+/// hold the cut face: the refusal names them, and the pick with `body` and `index` sketches on
+/// one. A point on a box's edge is on two faces of one body: the refusal says to pick inside one.
+#[test]
+fn a_face_pick_two_faces_hold_names_them() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 27, "width": 35, "height": 11, "operation": "new"}));
+    run(&mut s, "solid.split_body", json!({"body": "Body1", "plane": {"origin": [10, 0, 0], "normal": [1, 0, 0]}}));
+    let error = s.execute("sketch.create", &json!({"plane": {"face": [10, 17.5, 5.5]}})).unwrap_err().to_string();
+    assert!(
+        error.contains("the face pick [10, 17.5, 5.5] is ambiguous: it is on a face of Body1")
+            && error.contains("Body1 (1)")
+            && error.contains("`body` and face `index`"),
+        "{error}"
+    );
+    let world = s.world_state().unwrap();
+    let half = world.body("Body1 (1)").unwrap();
+    let cut = half.body.faces(0.01).unwrap().into_iter().find(|face| (face.centroid.x - 10.).abs() < 1e-6).unwrap().index;
+    run(&mut s, "sketch.create", json!({"plane": {"face": [10, 17.5, 5.5], "body": "Body1 (1)", "index": cut}}));
+    let error = s.execute("sketch.create", &json!({"plane": {"face": [27, 0, 5.5]}})).unwrap_err().to_string();
+    assert!(
+        error.contains("the face pick [27, 0, 5.5] is ambiguous: it is on two faces of Body1")
+            && error.contains("where they meet; pick a point inside"),
+        "{error}"
+    );
+}
+
+/// A sketch on an extrude's end face kept its face when the extrude was drafted later: the
+/// certificate it was attached with is made for straight extrudes only, so the draft lost it and
+/// the sketch, its projected outline and everything built on it failed.
+#[test]
+fn a_sketch_on_an_extrudes_end_face_stays_when_the_extrude_gains_a_draft() {
+    let (a, b, h) = (10.0_f64, 6.0_f64, 5.0_f64);
+    let t = 0.176_326_980_708_464_97_f64; // tan 10 degrees
+    // The drafted pad: the section grows by 2 * t each way along the height.
+    let drafted = a * b * h + (a + b) * t * h * h + 4.0 * t * t * h * h * h / 3.0;
+    for project_edges in [true, false] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane":"XY","name":"Outline"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[a,b]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let pad = json!({"sketch":"Outline","distance":h,"name":"Pad","body_name":"Block"});
+        run(&mut s, "solid.extrude", pad.clone());
+        let pick = top_pick(&s, "Block");
+        let id = run(&mut s, "sketch.create", json!({"name":"Badge sketch","plane":pick,"project_edges":project_edges}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0":[1,1],"p1":[3,3]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch":id,"distance":2,"operation":"join","name":"Badge"}));
+        let mut drafted_pad = pad;
+        drafted_pad["taper"] = json!("10 deg");
+        run(&mut s, "timeline.redefine", json!({"feature":"Pad","command":"solid.extrude","params":drafted_pad}));
+        let volume = |s: &Session| solidcraft_kernel::measure(&s.model.state().body("Block").unwrap().body).unwrap().volume;
+        let failing = |s: &Session| s.model.results.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>();
+        assert!(failing(&s).is_empty(), "project_edges {project_edges}: {:?}", failing(&s));
+        assert!((s.model.state().sketch(id).unwrap().plane.origin.z - h).abs() < 1e-6);
+        // The 2 x 2 x 2 badge stands on the drafted pad's top face.
+        assert!((volume(&s) - (drafted + 8.0)).abs() < 1e-6, "project_edges {project_edges}: {} against {}", volume(&s), drafted + 8.0);
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!(failing(&reopened).is_empty(), "reopened: {:?}", failing(&reopened));
+    }
 }

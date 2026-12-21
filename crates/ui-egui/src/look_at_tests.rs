@@ -1,8 +1,8 @@
 //! Look At on a sketch (#3198): it faces the sketch and frames its geometry, not its plane's
 //! origin, so a sketch drawn far from the origin (an imported part placed there) stays in view.
 
+use cad_values::Vec3;
 use serde_json::json;
-use solidcore_record::Vec3;
 use solidcraft_engine::geom::prelude::*;
 
 use crate::scenario::Harness;
@@ -69,6 +69,27 @@ fn look_ats_own_key_faces_the_open_sketch_with_nothing_selected() {
     assert!((h.app.cam.back() - Vec3::new(0.0, 0.0, 1.0)).len() < 1e-6, "a repeat changes nothing: {:?}", h.app.cam.back());
 }
 
+/// With a profile of the open sketch selected, Look At still frames the whole sketch, squared to
+/// the screen; with the sketch finished, its key looks straight at the profile (#33732).
+#[test]
+fn look_ats_own_key_keeps_the_open_sketch_and_faces_a_finished_ones_profile() {
+    let (mut h, id) = far_sketch();
+    crate::keymap::bind(&mut h.app, "view.normal_to", "N", true).unwrap();
+    h.app.session.selection = vec![solidcraft_engine::Sel::Profile { sketch: id, index: 0 }];
+    for open in [true, false] {
+        h.app.session.active_sketch = open.then_some(id);
+        h.app.cam.yaw = 0.7;
+        h.app.cam.pitch = 0.4;
+        crate::keymap::press(&mut h.app, "N", false);
+        h.settle();
+        assert!((h.app.cam.back() - Vec3::new(0.0, 0.0, 1.0)).len() < 1e-6, "open {open}: {:?}", h.app.cam.back());
+        if open {
+            let (right, _, _) = h.app.cam.basis();
+            assert!(right.x.abs() > 0.999, "the open sketch's x to the right: {right:?}");
+        }
+    }
+}
+
 #[test]
 fn an_empty_sketch_keeps_its_planes_origin() {
     let mut h = Harness::new();
@@ -108,7 +129,7 @@ fn the_viewport_menu_looks_at_a_plane_under_the_cursor() {
     let items = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
     let look = items.iter().find(|i| i.id == "ui.lookAt").cloned().expect("a plane's menu has Look At");
     crate::context_menu::run_item(&mut h.app, &look, egui::Pos2::ZERO);
-    let normal = solidcore_record::Plane::named("XZ").unwrap().normal();
+    let normal = cad_values::Plane::named("XZ").unwrap().normal();
     assert!((h.app.cam.back().cross(normal)).len() < 1e-6, "facing the plane along its normal: {:?}", h.app.cam.back());
 }
 

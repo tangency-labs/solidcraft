@@ -149,7 +149,8 @@ use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
 use crate::math::{BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
-use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+use crate::nurbs::b_spline_surface_n_lib::p2::{EvaluateFlags, OrientType};
+use crate::nurbs::knots::Side;
 use crate::profile::profile_scope;
 use crate::query::face::p2::{
     curve_on_classify_mut, face_cache_tree, face_surface_cache, point_classify, BrepCacheFace,
@@ -478,6 +479,203 @@ fn face_classify_uv_line(
         &mut cc,
     )?;
     Ok(cc.intervals().to_vec())
+}
+
+/// Access to a face's exact trim intervals and surface derivatives within one kernel call.
+pub struct TrimmedFace<'a> {
+    kernel: &'a Kernel,
+    brep: &'a mut Brep,
+    face: FaceId,
+    bounds: Extent2d,
+    natural: Extent2d,
+    rectangular: bool,
+    reverse: bool,
+}
+
+/// The position, oriented unit normal and area scale of a face at one parameter.
+pub struct FaceSurfaceSample {
+    /// Position on the surface definition.
+    pub point: Point3,
+    /// Unit normal in the chosen face use's sense.
+    pub normal: Vec3,
+    /// Length of the cross product of the surface derivatives.
+    pub jacobian: f64,
+}
+
+impl<'a> TrimmedFace<'a> {
+    /// Open the face in the supplied use's sense. Making missing UV trims is the only
+    /// preparation needed before measuring. A face needs a finite two-dimensional domain.
+    ///
+    /// # Errors
+    /// Invalid face, face use, or domain, or failure to prepare the trim curves.
+    pub fn new(
+        kernel: &'a Kernel,
+        brep: &'a mut Brep,
+        face: FaceId,
+        outward: crate::topology::FaceuseId,
+    ) -> Result<Self> {
+        let use_ = brep.faceuse(outward)?;
+        if use_.face != Some(face) || use_.orientation == OrientType::Unknown {
+            return Err(null("the face use does not give an oriented face"));
+        }
+        let reverse = use_.orientation == OrientType::Opposite;
+        let natural = super::p2::surface(brep, face)?
+            .ok_or_else(|| null("the face has no surface"))?
+            .natural_uv_domain_with_nurb(kernel)?;
+        let rectangular = super::p2::rectangular_trim(brep, face)? == 1;
+        let bounds = if rectangular {
+            super::p2::uv_domain(brep, face)?
+        } else {
+            super::p1::calculate_uv_domain_from_uv_trim_curves(
+                kernel, brep, face, false, false, false,
+            )?
+            .domain
+        };
+        let lo = bounds.min();
+        let hi = bounds.max();
+        let widths = [hi.x - lo.x, hi.y - lo.y];
+        if !widths.into_iter().all(|w| w.is_finite() && w > 0.0) {
+            return Err(null("the face does not have a finite parameter box"));
+        }
+        Ok(Self {
+            kernel,
+            brep,
+            face,
+            bounds,
+            natural,
+            rectangular,
+            reverse,
+        })
+    }
+
+    /// Parameter ranges in u, v order.
+    pub fn uv_bounds(&self) -> [[f64; 2]; 2] {
+        let lo = self.bounds.min();
+        let hi = self.bounds.max();
+        [[lo.x, hi.x], [lo.y, hi.y]]
+    }
+
+    /// The spans of this iso-u line inside the face, in ascending v order.
+    ///
+    /// # Errors
+    /// Non-finite input or failure to classify the line against the trim curves.
+    pub fn v_spans(&mut self, u: f64) -> Result<Vec<[f64; 2]>> {
+        self.kernel.check_cancelled(OP)?;
+        if !u.is_finite() {
+            return Err(null("non-finite face parameter"));
+        }
+        let [[u0, u1], [v0, v1]] = self.uv_bounds();
+        if !(u0..=u1).contains(&u) {
+            return Ok(Vec::new());
+        }
+        if self.rectangular {
+            return Ok(vec![[v0, v1]]);
+        }
+        let intervals = face_classify_uv_line(
+            self.kernel,
+            self.brep,
+            self.face,
+            Point2::new(u, v0),
+            Point2::new(u, v1),
+            tol::zone_tol3d(self.kernel, tol::USE_DEFAULT),
+        )?;
+        Ok(intervals
+            .iter()
+            .filter(|i| i.mid.point_class() == PointClassType::Face)
+            .filter_map(|i| {
+                let at = |t: f64| v0 + t.clamp(0.0, 1.0) * (v1 - v0);
+                let low = at(i.interval.min());
+                let high = at(i.interval.max());
+                (low < high).then_some([low, high])
+            })
+            .collect())
+    }
+
+    /// Evaluate the surface definition at one parameter. The caller can use the iso-u spans
+    /// or trim curves to choose parameters on the face.
+    ///
+    /// # Errors
+    /// Non-finite input, a degenerate normal, or failure to evaluate the surface.
+    pub fn sample(&self, uv: [f64; 2]) -> Result<FaceSurfaceSample> {
+        if !uv.into_iter().all(f64::is_finite) {
+            return Err(null("non-finite face parameter"));
+        }
+        let [u, v] = uv;
+        let uv = Point2::new(u, v);
+        if !self.natural.contains_point(uv, 0.0) {
+            return Err(null("the parameter is outside the surface domain"));
+        }
+        let surface = super::p2::surface(self.brep, self.face)?
+            .ok_or_else(|| null("the face has no surface"))?;
+        let _exact = crate::surface::procedural_blend::NetScope::exact(self.kernel);
+        let mut derivatives = [Vec3::UNDEF; 4];
+        // The area element needs the derivatives themselves, including zero at a pole.
+        let flags = EvaluateFlags {
+            u_side: Side::Left,
+            v_side: Side::Left,
+            only_upper_half: true,
+            non_zero_tangents: false,
+        };
+        let uv = self.natural.clamp_point(uv);
+        surface.evaluate_into(self.kernel, uv, 1, 1, flags, &mut derivatives)?;
+        let [point, dv, du, _] = derivatives;
+        let area = du.cross(dv);
+        if ![area.x, area.y, area.z].into_iter().all(f64::is_finite) {
+            return Err(null("the area derivatives are not finite"));
+        }
+        let (jacobian, normal) = match area.length_and_unit() {
+            Some((area, normal)) => (area, normal),
+            None => (
+                0.0,
+                crate::query::brep::evaluate_surface_normal(self.kernel, Some(surface), uv)?,
+            ),
+        };
+        let normal = if self.reverse { -normal } else { normal };
+        if ![
+            point.x, point.y, point.z, normal.x, normal.y, normal.z, jacobian,
+        ]
+        .into_iter()
+        .all(f64::is_finite)
+        {
+            return Err(null("the face sample is not finite"));
+        }
+        Ok(FaceSurfaceSample {
+            point,
+            normal,
+            jacobian,
+        })
+    }
+
+    /// UV samples of the face's oriented trims, including every curve endpoint.
+    ///
+    /// # Errors
+    /// Invalid sample count or failure to prepare or evaluate a trim curve.
+    pub fn boundary_samples(&mut self, samples_per_curve: u16) -> Result<Vec<[f64; 2]>> {
+        if !(2..=257).contains(&samples_per_curve) {
+            return Err(null("use 2 to 257 samples per trim curve"));
+        }
+        let boundary = super::p1::create_oriented_trim_boundary(
+            self.kernel,
+            self.brep,
+            self.face,
+            true,
+            true,
+            None,
+            &|entity| crate::topology::brep::p3::topology_ref(0, entity),
+        )?;
+        let mut points = Vec::new();
+        for curve in boundary.curves {
+            self.kernel.check_cancelled(OP)?;
+            let range = curve.natural_interval();
+            for i in 0..samples_per_curve {
+                let fraction = f64::from(i) / f64::from(samples_per_curve - 1);
+                let t = range.min() + fraction * (range.max() - range.min());
+                let p = curve.evaluate_point(self.kernel, t)?;
+                points.push([p.x, p.y]);
+            }
+        }
+        Ok(points)
+    }
 }
 
 /// The class of the UV point `uv` of face `f` (`SmFace::PointClassify(uv, tol, true,
@@ -1193,6 +1391,10 @@ pub fn find_vertex_sector(
 
     // locals for no UVTrimCurve inputs
     let mut checked_poles = false;
+    // (not upstream): preserve the natural UV domain across candidate vertexuses once
+    // fetched alongside `checked_poles`, so later singular vertexuses without UV trim
+    // curves do not evaluate `eu1_uv` against an empty domain.
+    let mut surf_domain = Extent2d::new();
     let mut closure: Option<Closure> = None;
     let mut singularities = SS_NONE;
     let mut vertex_point = Point3::new(0.0, 0.0, 0.0);
@@ -1279,9 +1481,6 @@ pub fn find_vertex_sector(
         } else {
             // just find bIsOnSingularity and bIsOnSeam with 3d checks
             let mut min_pole_dist_sq = BIG_DOUBLE;
-            // `sSurfDomain` is declared in this block upstream: only the pass that fetches
-            // the poles sets it.
-            let mut surf_domain = Extent2d::new();
             let surface = face_surface(b, f)?;
 
             // just once - get pole and vertex positions
@@ -1390,8 +1589,13 @@ pub fn find_vertex_sector(
                 .as_ref()
                 .ok_or_else(|| null("FindVertexSector: closure state"))?;
 
-            // when the face has seams - it's possible to look at the wrong vertexuse
-            if c.closed_u || c.closed_v {
+            // When the face has seams, it is possible to look at a vertexuse on another part
+            // of the seam; skip vertexuses whose edgeuse tangent-binormal plane does not
+            // contain the 3D curve tangent. At a surface singularity such as a cone apex
+            // (`on_singularity`), there is no single tangent plane across azimuths — each
+            // generatrix has its own surface normal — so let `sector_classify_curve_on`
+            // classify the sector via its singularity projection instead.
+            if (c.closed_u || c.closed_v) && !on_singularity {
                 // get associated edgeuse/face plane orientation in the tangent and binormal vectors
                 let bn = eu3::evaluate_binormal(
                     k,
@@ -1408,7 +1612,7 @@ pub fn find_vertex_sector(
                     Ok(pv) => pv,
                     Err(e) if must_propagate(&e) => return Err(e),
                     Err(_) => {
-                        return Err(null("FindVertexSector: curve tangent left uninitialised"))
+                        return Err(null("FindVertexSector: curve tangent left uninitialised"));
                     }
                 };
                 let tangent = pv
@@ -1621,6 +1825,9 @@ where
         object: O,
     ) -> Option<crate::intersect::curve_class::p6::MergeContextWithIdentity<'_, O>> {
         self.inner.merge_context_with_curve_identity(object)
+    }
+    fn growth_is_bounded(&self) -> bool {
+        self.inner.growth_is_bounded()
     }
 }
 
@@ -2927,6 +3134,11 @@ impl<'b, O: LoopObject> BrepSeamObjects<'b, O, &'b mut Brep> {
 /// attribute store or context callbacks), with a split edge's new curve named the
 /// same way.
 impl<O: LoopObject> MergeIntervalBrep<O> for BrepSeamObjects<'_, O, &mut Brep> {
+    fn growth_is_bounded(&self) -> bool {
+        // the seam merge copies the seam the body already carries; on imported data the gap
+        // is the data's own error, and growth is upstream's (§8, imported data)
+        false
+    }
     fn merge_context(&mut self, o: O) -> Option<MergeContext<'_, O>> {
         let target = self.entity(o)?;
         if !matches!(
@@ -3247,6 +3459,128 @@ mod tests {
         .unwrap();
 
         assert_eq!(result.vertexuse, Some(vertexuse));
+    }
+
+    #[test]
+    fn find_vertex_sector_handles_second_generatrix_at_cone_apex_without_uv_curve() -> Result<()> {
+        let mut k = Kernel::default();
+        let mut cone =
+            crate::primitive::api_primitives::create_cone(&mut k, Point3::ZERO, 5.0, 0.0, 25.0)?;
+        cone.set_editing_enabled(true);
+        let cone_face = cone
+            .faces()
+            .ids()
+            .find(|&f| {
+                cone.face(f)
+                    .ok()
+                    .and_then(|fc| fc.surface.as_ref())
+                    .is_some_and(|s| {
+                        matches!(s.kind(), crate::surface::surface::SurfaceKind::Cone(_))
+                    })
+            })
+            .expect("conical face");
+        let apex = cone
+            .vertices()
+            .ids()
+            .find(|&v| {
+                cone.vertex(v)
+                    .is_ok_and(|vt| (vt.point.z - 25.0).abs() < 1e-6)
+            })
+            .expect("cone apex vertex");
+        let p_apex = cone.vertex(apex)?.point;
+        let p_neg = Point3::new(0.0, -3.0, 10.0);
+        let p_pos = Point3::new(0.0, 3.0, 10.0);
+
+        let mut state = crate::topology::brep::p2::ArenaNotifyState::new(&cone);
+        let v_neg = {
+            let mut env = state.env(None);
+            crate::topology::brep::p9::make_vertex_loop(
+                &mut cone,
+                cone_face,
+                p_neg,
+                OrientType::Same,
+                &mut env,
+            )?
+            .1
+        };
+        let v_pos = {
+            let mut env = state.env(None);
+            crate::topology::brep::p9::make_vertex_loop(
+                &mut cone,
+                cone_face,
+                p_pos,
+                OrientType::Same,
+                &mut env,
+            )?
+            .1
+        };
+
+        let l1 = Curve::from(crate::curve::line::Line::create_line_segment(
+            3, p_apex, p_neg, None,
+        )?);
+        let l2 = Curve::from(crate::curve::line::Line::create_line_segment(
+            3, p_apex, p_pos, None,
+        )?);
+        let mut eo1 = crate::topology::brep::p5::EdgeInFace::default();
+        crate::topology::brep::p5::make_edge_in_face(
+            &mut k,
+            &mut cone,
+            true,
+            Some(cone_face),
+            Some(apex),
+            Some(v_neg),
+            l1.clone(),
+            None,
+            l1.natural_interval(),
+            OrientType::Same,
+            1e-5,
+            &mut eo1,
+            None,
+        )?;
+        assert!(eo1.edge.is_some(), "first slit from cone apex must imprint");
+
+        let sector = find_vertex_sector(
+            &k,
+            &mut cone,
+            cone_face,
+            FindVertexSectorArgs {
+                vertex: apex,
+                curve: &l2,
+                uv_curve: None,
+                param_at_vertex: l2.natural_interval().min(),
+                param_ivl_end: l2.natural_interval().max(),
+                orientation: OrientType::Same,
+                zone_tol_3d: 1e-5,
+                validate_sector: false,
+                uv_space_okay: true,
+            },
+        )?;
+        assert!(
+            sector.vertexuse.is_some(),
+            "second generatrix leaving cone apex must find its vertex sector without a UV curve"
+        );
+
+        let mut eo2 = crate::topology::brep::p5::EdgeInFace::default();
+        crate::topology::brep::p5::make_edge_in_face(
+            &mut k,
+            &mut cone,
+            true,
+            Some(cone_face),
+            Some(apex),
+            Some(v_pos),
+            l2.clone(),
+            None,
+            l2.natural_interval(),
+            OrientType::Same,
+            1e-5,
+            &mut eo2,
+            None,
+        )?;
+        assert!(
+            eo2.edge.is_some(),
+            "second slit from cone apex must imprint"
+        );
+        Ok(())
     }
 
     /// A stored edge may miss the 3D meridian while its boundary on the

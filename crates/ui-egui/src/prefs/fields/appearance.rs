@@ -14,6 +14,9 @@ macro_rules! appearance_preferences {
             background_image: String = String::new(), PAGE_APPEARANCE;
             /// Colour vision mode (#778): `off`, `protan`, `deutan` or `tritan`.
             color_vision: solidcraft_theme::ColorVision = solidcraft_theme::ColorVision::Off, PAGE_APPEARANCE;
+            /// How wide the edge under the pointer is drawn, in points (#22042): 2, the default, as
+            /// before; up to 6 to make it easier to see.
+            hover_edge_width: f32 = 2.0, PAGE_APPEARANCE, accept(HOVER_EDGE_WIDTH) => slider("prefs.hover_edge_width", HOVER_EDGE_WIDTH, 0.5, |v| format!("{v:.1} pt"), "prefs:hover_edge_width");
             /// The application bar's logo in the theme's accent instead of the theme's logo colours.
             logo_accent: bool = false, PAGE_APPEARANCE;
             /// `dark`, `light` or `system` (follow the operating system), or a theme file's id: a
@@ -46,6 +49,12 @@ macro_rules! appearance_preferences {
             /// The 3D view's colours: the theme's own, or the Light or Dark theme's whatever the window
             /// uses (#4146).
             viewport_theme: crate::theme::ViewportTheme = crate::theme::ViewportTheme::Theme, PAGE_APPEARANCE;
+            /// The colour of weld beads without one of their own (#24180 W68), or `None` (the
+            /// default) for weld blue.
+            weld_bead_colour: Option<[u8; 3]> = None, PAGE_APPEARANCE;
+            /// Lines across a weld's bead where one section of it ends and the next begins; off, a bead
+            /// shows its outline alone.
+            weld_section_lines: bool = true, PAGE_APPEARANCE;
         }
     };
 }

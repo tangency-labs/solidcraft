@@ -90,6 +90,13 @@ fn arguments_break_the_schema_before_the_tool_runs() {
     assert!(s.tools().calls.is_empty());
     let defs = s.tools().list();
     assert!(check_arguments(&defs, "echo", &json!({"text": "a"})).is_ok());
+    // A misspelt argument names the one it was probably meant to be; a far one only lists them.
+    let refused = |key: &str| check_arguments(&defs, "echo", &json!({"text": "a", key: "a"})).unwrap_err();
+    assert_eq!(refused("txet"), "echo: unknown argument `txet` (did you mean `text`?); its arguments are: text");
+    assert_eq!(refused("Text"), "echo: unknown argument `Text` (did you mean `text`?); its arguments are: text");
+    assert_eq!(refused("tx"), "echo: unknown argument `tx`; its arguments are: text");
+    assert_eq!(refused(""), "echo: unknown argument ``; its arguments are: text");
+    assert!(refused(&"t".repeat(10_000)).ends_with("; its arguments are: text"));
 }
 
 /// Hostile framing: oversized lines, bad UTF-8 and bad JSON are answered and the server goes on.
@@ -164,6 +171,26 @@ fn a_response_we_never_asked_for_is_ignored() {
     assert_eq!(r, json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32600, "message": "message must be an object"}}));
     assert_eq!(s.handle_line("   "), None);
     assert!(s.tools().log.is_empty());
+}
+
+/// A request's id is a string or an integer (MCP: never null). One with any other id is refused
+/// as an invalid request, with a null id as JSON-RPC answers an id it cannot read, and nothing
+/// runs: the client could not tell which request the reply belongs to, nor cancel it.
+#[test]
+fn a_request_whose_id_is_not_a_string_or_an_integer_is_refused_unrun() {
+    let mut s = Server::new(info(), Echo::default());
+    let refused = json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32600, "message": "`id` must be a string or an integer"}});
+    for id in [json!(null), json!(1.5), json!(true), json!({"n": 1}), json!([1])] {
+        let call = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "echo", "arguments": {"text": "hi"}}});
+        assert_eq!(reply(&mut s, &call), Some(refused.clone()), "id {id}");
+        let batch = json!([call, ping(7)]);
+        assert_eq!(reply(&mut s, &batch), Some(json!([refused, {"jsonrpc": "2.0", "id": 7, "result": {}}])), "id {id} in a batch");
+    }
+    assert!(s.tools().calls.is_empty(), "{:?}", s.tools().calls);
+    for id in [json!("a-1"), json!(0), json!(-3), json!(u64::MAX)] {
+        let r = reply(&mut s, &json!({"jsonrpc": "2.0", "id": id, "method": "ping"})).unwrap();
+        assert_eq!(r, json!({"jsonrpc": "2.0", "id": id, "result": {}}));
+    }
 }
 
 /// A version we speak is echoed; one we don't, or none, gets ours.
@@ -617,4 +644,45 @@ fn resource_subscriptions_and_notifications_work_over_stdio() {
     assert_eq!(messages[9]["id"], 8);
     assert_eq!(messages[10], json!({"jsonrpc": "2.0", "method": "notifications/resources/list_changed"}));
     assert_eq!(messages.len(), 11, "{messages:?}");
+}
+
+#[test]
+fn check_arguments_gives_strict_suggestions_for_common_mismatches() {
+    let defs = vec![
+        tool("list_commands", "List", "List", object(json!({}), &[]), Effect::ReadOnly),
+        tool("describe_command", "Describe", "Describe", object(json!({"id": string("id")}), &["id"]), Effect::ReadOnly),
+        tool("execute", "Execute", "Execute", object(json!({"command": string("cmd")}), &["command"]), Effect::Files),
+        tool("measure", "Measure", "Measure", object(json!({"body": string("body")}), &[]), Effect::ReadOnly),
+        tool("inspect_design", "Inspect", "Inspect", object(json!({"bodies": {"type": "boolean"}}), &[]), Effect::ReadOnly),
+    ];
+    let e = check_arguments(&defs, "timeline.edit", &json!({})).unwrap_err();
+    assert!(e.contains("unknown tool `timeline.edit`") && e.contains("execute") && e.contains("\"command\": \"timeline.edit\""), "{e}");
+
+    let e = check_arguments(&defs, "sketch.rectangle.two_point", &json!({})).unwrap_err();
+    assert!(e.contains("\"command\": \"sketch.rectangle.two_point\""), "{e}");
+
+    let e = check_arguments(&defs, "sketch:rectangle:two_point", &json!({})).unwrap_err();
+    assert!(e.contains("\"command\": \"sketch.rectangle.two_point\""), "{e}");
+
+    let e = check_arguments(&defs, "timeline_inspect", &json!({})).unwrap_err();
+    assert!(e.contains("unknown tool `timeline_inspect`") && e.contains("\"command\": \"timeline.inspect\""), "{e}");
+
+    let e = check_arguments(&defs, "timeline_export_script", &json!({})).unwrap_err();
+    assert!(e.contains("\"command\": \"timeline.export_script\""), "{e}");
+
+    // Misspelled real MCP tools suggest the closest tool instead of turning `_` into a fake command id.
+    let e = check_arguments(&defs, "list_command", &json!({})).unwrap_err();
+    assert!(e.contains("did you mean `list_commands`") && !e.contains("list.command"), "{e}");
+
+    let e = check_arguments(&defs, "describe_command", &json!({"command": "solid.box"})).unwrap_err();
+    assert!(e.contains("missing required argument `id`") && e.contains("not `command`"), "{e}");
+
+    let e = check_arguments(&defs, "execute", &json!({"id": "solid.box"})).unwrap_err();
+    assert!(e.contains("missing required argument `command`") && e.contains("not `id`"), "{e}");
+
+    let e = check_arguments(&defs, "measure", &json!({"bodies": true})).unwrap_err();
+    assert!(e.contains("unknown argument `bodies`") && e.contains("measure {}"), "{e}");
+
+    let e = check_arguments(&defs, "inspect_design", &json!({"include": ["bodies"]})).unwrap_err();
+    assert!(e.contains("unknown argument `include`") && e.contains("booleans"), "{e}");
 }

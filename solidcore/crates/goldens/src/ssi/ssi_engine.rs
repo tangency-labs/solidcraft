@@ -1,6 +1,6 @@
-//! The `ssi` engine: the `ssi` crate (`crates/solidcore-ssi-core`, a surface/surface intersection of its
+//! The `ssi` engine: the `patches` module of `solidcore-ssi` (a surface/surface intersection of its
 //! own, not a port of upstream) on one corpus case, as the crate's corpus runner
-//! (`crates/solidcore-ssi-core/src/bin/ssi_corpus_runner`) runs it. Each surface becomes the crate's exact
+//! (`crates/solidcore-ssi/src/bin/ssi_corpus_runner`) runs it. Each surface becomes the crate's exact
 //! patch (`ssi::shapes` for the analytic kinds, the net as given for a NURBS), the pair is
 //! intersected with `ssi::intersect_bodies`, and after the timer stops the curves are
 //! filled in to [`DENSIFY_TURN`] by `ssi::densify`. The curves are written as marched (the
@@ -10,7 +10,7 @@
 
 use std::time::Instant;
 
-use ::solidcore_ssi_core::{densify, intersect_bodies, shapes, Intersection, Options, Patch};
+use ::solidcore_ssi::patches::{densify, intersect_bodies, shapes, Intersection, Options, Patch};
 
 use super::case::{SsiCase, SurfaceSpec};
 use super::raw::{RawCurve, RawOutput, SM_SUCCESS};
