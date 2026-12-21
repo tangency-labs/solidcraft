@@ -6258,6 +6258,7 @@ impl Renderer {
                     pass.set_vertex_buffer(1, d.colors.slice(..));
                     pass.set_index_buffer(d.mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(part.indices.clone(), 0, 0..1);
+                    tally.triangles(part.indices.len() as u32, 1);
                 }
             }
         };
