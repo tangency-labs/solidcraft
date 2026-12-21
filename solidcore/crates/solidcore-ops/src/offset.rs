@@ -337,6 +337,9 @@ fn offset_refused(
         OffsetFailure::Collapses {
             distance, radius, ..
         } => OffsetRefusal::Collapses { distance, radius },
+        OffsetFailure::NarrowerThanWall { distance, .. } => {
+            OffsetRefusal::NarrowerThanWall { distance }
+        }
         OffsetFailure::WallsMeetAcross {
             distance, largest, ..
         } => OffsetRefusal::WallsMeetAcross { distance, largest },

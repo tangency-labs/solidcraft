@@ -1,1 +1,0 @@
-split: a UV point on a side's line past the side's end is no longer on the domain boundary, so a trace that reached such a point can end elsewhere (#33806)
