@@ -316,6 +316,8 @@ fn the_schemas_take_what_the_handlers_take() {
             json!({"face": plate_top(), "holes": [[22, 10]]}),
             json!({"face": {"body": 5, "point": [5, 5, 2]}}),
             json!({"holes": "all"}),
+            // both: the handler refuses them, and the schema takes one of the two
+            json!({"face": plate_top(), "faces": [plate_top()]}),
         ],
     );
     agree(

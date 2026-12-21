@@ -1444,6 +1444,21 @@ struct UntrimAsk {
     shown_pick: bool,
 }
 
+/// An Untrim face's failure `e` with the face named first (`at`), keeping its kind: a refusal
+/// stays a refusal, a failure a failure, and the wrapper's failure keeps its structured cause (the
+/// face named before the step, as a blend names its edge); a stop, a panic and any other error
+/// pass on as they are.
+fn untrim_pick_error(at: &str, e: DocError) -> DocError {
+    use kernel::KernelError as K;
+    match e {
+        DocError::Kernel(K::Invalid(why)) => DocError::Kernel(K::Invalid(format!("{at}: {why}"))),
+        DocError::Kernel(K::Failed(why)) => DocError::Kernel(K::Failed(format!("{at}: {why}"))),
+        DocError::Kernel(K::Wrapper { call, error, note }) => DocError::Kernel(K::Wrapper { call: format!("{at}: {call}"), error, note }),
+        DocError::Invalid(why) => DocError::Invalid(format!("{at}: {}", why.trim_start_matches("Untrim: "))),
+        e => e,
+    }
+}
+
 /// Untrim's faces `picks` (its `face`, then its `additional_faces`, #34052), each untrimmed as
 /// [`UntrimAsk`] says. A surface body's faces are untrimmed where they are when asked, one after
 /// another on the body (each found again by its name, else its point, on the body as untrimmed
@@ -1459,13 +1474,7 @@ fn untrim_faces(doc: &Document, st: &mut ModelState, f: &Feature, picks: &[&Face
         if !several {
             return e;
         }
-        let at = format!("Untrim: the face of `{}` at {}", pick.body, pick.point.0);
-        match e {
-            DocError::Kernel(kernel::KernelError::Invalid(why)) => DocError::Kernel(kernel::KernelError::Invalid(format!("{at}: {why}"))),
-            DocError::Kernel(kernel::KernelError::Failed(why)) => DocError::Kernel(kernel::KernelError::Failed(format!("{at}: {why}"))),
-            DocError::Invalid(why) => DocError::Invalid(format!("{at}: {}", why.trim_start_matches("Untrim: "))),
-            e => e,
-        }
+        untrim_pick_error(&format!("Untrim: the face of `{}` at {}", pick.body, pick.point.0), e)
     };
     let find = |mb: &ModelBody, pick: &FaceAt| -> Result<usize> {
         crate::appearance::face_index_at(mb, pick.point.0)
@@ -1475,6 +1484,9 @@ fn untrim_faces(doc: &Document, st: &mut ModelState, f: &Feature, picks: &[&Face
     // said so (#34053).
     let mut span_only: Vec<FaceAt> = Vec::new();
     let mut again: Vec<&FaceAt> = Vec::new();
+    // A pick whose face an earlier pick's untrim in place merged into its own (#34054): that face
+    // is untrimmed once, said so.
+    let mut merged: Vec<&FaceAt> = Vec::new();
     // The faces an untrim in place left with free edges, by body (#34054): a face sewn into a
     // hole taken away that isn't on the face's surface, or sewn along a boundary rebuilt.
     let mut freed: Vec<(String, Vec<String>)> = Vec::new();
@@ -1550,11 +1562,13 @@ fn untrim_faces(doc: &Document, st: &mut ModelState, f: &Feature, picks: &[&Face
             vec![String::new(); kept.len()]
         };
         let mut current = mb.clone();
+        // the names of the faces untrimmed so far (each keeps its name)
+        let mut done: Vec<String> = Vec::new();
         for (pick, name) in kept.into_iter().zip(names) {
+            let all = crate::naming::face_names(&current);
             let by_name = if name.is_empty() {
                 None
             } else {
-                let all = crate::naming::face_names(&current);
                 let mut on = all.iter().enumerate().filter(|(_, n)| **n == name).map(|(fi, _)| fi);
                 match (on.next(), on.next()) {
                     (Some(fi), None) => Some(fi),
@@ -1565,8 +1579,16 @@ fn untrim_faces(doc: &Document, st: &mut ModelState, f: &Feature, picks: &[&Face
                 Some(fi) => fi,
                 None => find(&current, pick).map_err(|e| named(pick, e))?,
             };
+            // a named face gone from the body, its point now on a face untrimmed before: merged
+            // into that face by its untrim (a face sewn into a hole taken away, on its surface)
+            let gone = !name.is_empty() && !all.contains(&name);
+            if gone && all.get(fi).is_some_and(|n| !n.is_empty() && done.contains(n)) {
+                merged.push(pick);
+                continue;
+            }
             let made = one(&current, fi, pick, true).map_err(|e| named(pick, e))?;
             current = current.remade(made);
+            done.push(name);
         }
         remade.push((*i, current));
     }
@@ -1603,6 +1625,15 @@ fn untrim_faces(doc: &Document, st: &mut ModelState, f: &Feature, picks: &[&Face
     }
     for pick in again {
         append_warning(warning, format!("Untrim: `{}` at {} picks a face already picked: it is untrimmed once.", pick.body, pick.point.0));
+    }
+    for pick in merged {
+        append_warning(
+            warning,
+            format!(
+                "Untrim: `{}` at {} picks a face an earlier pick's untrim merged into its own face: it is untrimmed with that face.",
+                pick.body, pick.point.0
+            ),
+        );
     }
     for (body, faces) in freed {
         let (are, they) = if faces.len() == 1 { ("is", "it was") } else { ("are", "they were") };
@@ -2822,6 +2853,27 @@ fn self_crossing_unchecked(n: &kernel::ExtendNote) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An Untrim face's kernel failure through the solidcore wrapper (an ordinary status failure
+    /// reaches the document so) names the face first like a plain failure, and keeps its status
+    /// and words as data; a stop passes as it is.
+    #[test]
+    fn an_untrim_faces_wrapper_failure_names_the_face_and_keeps_its_cause() {
+        let at = "Untrim: the face of `A` at [2, 2, 0]";
+        let error = kernel::api::CallError { words: "SM_ERR".into(), status: Some(3), offset: None };
+        let wrapped = DocError::Kernel(kernel::KernelError::Wrapper { call: "untrim".into(), error: error.clone(), note: String::new() });
+        match untrim_pick_error(at, wrapped) {
+            DocError::Kernel(kernel::KernelError::Wrapper { call, error: kept, note }) => {
+                assert_eq!(call, format!("{at}: untrim"));
+                assert_eq!((kept, note), (error, String::new()));
+            }
+            e => panic!("{e:?}"),
+        }
+        let failed = untrim_pick_error(at, DocError::Kernel(kernel::KernelError::Failed("no hole".into())));
+        assert_eq!(failed.to_string(), DocError::Kernel(kernel::KernelError::Failed(format!("{at}: no hole"))).to_string());
+        let stop = DocError::Kernel(kernel::KernelError::Stopped("cancelled".into()));
+        assert!(matches!(untrim_pick_error(at, stop), DocError::Kernel(kernel::KernelError::Stopped(w)) if w == "cancelled"));
+    }
 
     /// #34464: an extension the self-crossing check could not be made on is built and said,
     /// without the kernel's reason, after a warning already said; the other note is not taken for it.

@@ -6450,6 +6450,25 @@ mod tests {
         }
     }
 
+    /// #34054 with #34052's several faces: the square picked, then the disc sewn into its hole. The
+    /// square's untrim merges the disc into it (one face of 20 · 20 = 400 mm²), so the disc's pick
+    /// now lies on the face already untrimmed: it is untrimmed once, said so, kept and restored
+    /// outer boundary alike (without the outer boundary, a second untrim of the whole square
+    /// would have found no hole and failed the feature).
+    #[test]
+    fn untrim_in_place_of_a_square_and_the_disc_merged_into_it_untrims_once() {
+        for outer in [false, true] {
+            let mut s = Session::default();
+            sewn_into_the_hole(&mut s, "surface.patch", json!({}));
+            let faces = json!([{"body": "A", "point": [2, 2, 0]}, {"body": "A", "point": [10, 10, 0]}]);
+            let reply = run(&mut s, "surface.untrim", json!({"faces": faces, "in_place": true, "outer": outer}));
+            let said = reply["warning"].as_str().unwrap_or_default();
+            assert!(said.contains("merged into its own face: it is untrimmed with that face"), "{outer}: {reply}");
+            assert!((area(&s, "A") - 400.0).abs() < 1e-9, "{outer}: {}", area(&s, "A"));
+            assert_eq!(s.world_state().unwrap().body("A").unwrap().body.face_count(), 1, "{outer}");
+        }
+    }
+
     /// #34054: a tube (radius 5, 5 high) extruded from the hole's circle and sewn into it is not on
     /// the plane: Untrim in place restores the square (400) and keeps the tube (2π · 5 · 5 = 50π),
     /// its bottom edge free, and says so naming the tube's face and body A.

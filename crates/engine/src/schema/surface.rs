@@ -451,8 +451,13 @@ impl JsonSchema for UntrimOuter {
     }
 }
 
+/// One of `face` and `faces`, not both: the handler refuses both ("give `face` or `faces`, not
+/// both").
 fn face_or_faces_required(schema: &mut Schema) {
-    schema.insert("anyOf".into(), json!([{"required": ["face"]}, {"required": ["faces"]}]));
+    schema.insert(
+        "anyOf".into(),
+        json!([{"required": ["face"], "not": {"required": ["faces"]}}, {"required": ["faces"], "not": {"required": ["face"]}}]),
+    );
 }
 
 /// Remove a face's holes, or restore its outer boundary, as a surface body; the face keeps its
