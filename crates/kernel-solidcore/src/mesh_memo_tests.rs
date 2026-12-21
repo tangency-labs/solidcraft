@@ -135,6 +135,89 @@ fn cylinder_end_at_distinguishes_a_bore_from_a_mesh_body() {
     assert!(crate::cylinder_end_at(&triangles, Vec3::Z * 3.0).is_none());
 }
 
+fn cylinder_walls(body: &Body) -> Vec<(usize, f64)> {
+    (0..body.face_count())
+        .filter_map(|face| match crate::face_surface(body, face) {
+            Some(crate::FaceSurface::Cylinder { radius, .. }) => Some((face, radius)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn cylinder_face_preserves_the_frame_and_side_of_square_rims() {
+    let base = Vec3::new(1.0, 2.0, 3.0);
+    for axis in [Vec3::Z, Vec3::new(-2.0, 3.0, 6.0) / 7.0] {
+        let shaft = cylinder(base, axis, 4.0, 5.0).unwrap();
+        let drill = cylinder(base - axis, axis, 1.0, 7.0).unwrap();
+        let tube = boolean(&shaft, &drill, BoolOp::Cut).unwrap().unwrap().keeping_meshes();
+        // Two caps and two walls, each wall with two closed rims and one seam.
+        let counts = crate::topo::merged_topology(&tube).unwrap();
+        assert_eq!((counts.faces, counts.edges, counts.vertices, tube.record().shells.len()), (4, 6, 4, 1));
+        let walls = cylinder_walls(&tube);
+        assert_eq!(walls.len(), 2);
+        let mesh = tube.mesh(&display_tolerance(tube.size())).unwrap();
+        for (face, radius) in walls {
+            let Some(crate::FaceSurface::Cylinder { origin, axis: native_axis, .. }) = crate::face_surface(&tube, face) else {
+                panic!("face {face} must be a cylinder");
+            };
+            let c = crate::cylinder_face(&tube, &mesh, face).unwrap();
+            assert_eq!(c.axis_point, origin);
+            assert_eq!(c.axis, native_axis);
+            assert!((c.radius - radius).abs() < 1e-12, "{c:?}");
+            assert_eq!(c.internal, radius < 2.0, "{c:?}");
+            let (start, end) = (c.axis_point + c.axis * c.start, c.axis_point + c.axis * c.end);
+            let (bottom, top) = if c.axis.dot(axis) > 0.0 { (start, end) } else { (end, start) };
+            // Both rims are square to the axis. Their axial coordinates are constant everywhere.
+            assert!(bottom.dist(base) < 1e-9 && top.dist(base + axis * 5.0) < 1e-9, "{c:?}");
+        }
+    }
+}
+
+#[test]
+fn cylinder_face_reaches_the_extreme_of_an_oblique_trim() {
+    let shaft = cylinder(Vec3::ZERO, Vec3::Z, 5.0, 20.0).unwrap();
+    let slant = solidcore_record::Plane { origin: Vec3::Z * 10.0, x: Vec3::X, y: Vec3::new(0.0, 2.0, -1.0).normalized().unwrap() };
+    let lower = crate::split_by_plane(&shaft, &slant).unwrap().into_iter().find(|body| body.exact_bounds().unwrap().min.z < 1.0).unwrap();
+    let [(face, _)] = cylinder_walls(&lower)[..] else { panic!("expected one cylindrical wall") };
+    // Tessellate the wall with a square inscribed in the circle at 45 degrees. The top vertices
+    // lie on the true rim but stop at z = 10 + 2.5 / sqrt(2). The true rim z = 10 - y/2
+    // reaches 12.5 at y = -5, between two vertices of the tessellation.
+    let a = 5.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let mut mesh = Mesh::default();
+    for (x, y) in [(a, a), (-a, a), (-a, -a), (a, -a)] {
+        mesh.positions.extend([Vec3::new(x, y, 0.0), Vec3::new(x, y, 10.0 - y / 2.0)]);
+        mesh.normals.extend([Vec3::new(x / 5.0, y / 5.0, 0.0); 2]);
+    }
+    for i in [0, 2, 4, 6] {
+        let next = (i + 2) % 8;
+        mesh.triangles.extend([[i, next, next + 1], [i, next + 1, i + 1]]);
+        mesh.tri_face.extend([u32::try_from(face).unwrap(); 2]);
+    }
+    let c = crate::cylinder_face(&lower, &mesh, face).unwrap();
+    assert!(((c.end - c.start) - 12.5).abs() < 1e-9, "the wall runs {} mm, expected 12.5 mm", c.end - c.start);
+}
+
+#[test]
+fn cylinder_face_reaches_the_peak_of_a_traced_rim() {
+    let shaft = cylinder(Vec3::Z * 2.0, Vec3::Z, 5.0, 28.0).unwrap();
+    let cross = cylinder(Vec3::new(-20.0, 0.0, 10.0), Vec3::X, 10.0, 40.0).unwrap();
+    let cut = boolean(&shaft, &cross, BoolOp::Intersect).unwrap().unwrap();
+    let walls = cylinder_walls(&cut);
+    let [(face, _)] = walls.iter().copied().filter(|(_, radius)| (*radius - 5.0).abs() < 1e-9).collect::<Vec<_>>()[..] else {
+        panic!("expected one shaft wall: {walls:?}");
+    };
+    let mesh = cut.mesh(&display_tolerance(cut.size())).unwrap();
+    let c = crate::cylinder_face(&cut, &mesh, face).unwrap();
+    // On the shaft the crossing cylinder gives z = 10 + sqrt(100 - y²), with a maximum
+    // of 20 at y = 0. Its lower half lies below the shaft's flat bottom at z = 2.
+    let a = (c.axis_point + c.axis * c.start).z;
+    let b = (c.axis_point + c.axis * c.end).z;
+    assert!((a.min(b) - 2.0).abs() < 1e-9, "the wall starts at z = {}", a.min(b));
+    let tol = (cut.size() * 1e-6).max(1e-6);
+    assert!((a.max(b) - 20.0).abs() <= tol, "the wall reaches z = {}, expected 20", a.max(b));
+}
+
 /// A placed copy that shows its original's display is planned as the original, moved: the same
 /// triangles on every face, its points the original's placed (so within the original's chord of
 /// the copy's surfaces), and the original planned once for every copy.
