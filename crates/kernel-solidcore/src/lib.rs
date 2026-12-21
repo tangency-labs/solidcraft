@@ -32,6 +32,7 @@ mod boundary;
 mod boundary_network;
 mod bridge;
 pub mod build;
+pub mod carried_section;
 pub mod checks;
 /// solidcore's fillets and chamfers, made by solidcore: the router's (`crates/kernel`) ask a
 /// registered kernel first.
@@ -52,6 +53,7 @@ pub use build::{
     loft, loft_end_frames, loft_regions, loft_regions_joined, loft_regions_shaped, loft_with_rails, loft_with_rails_joined, loft_with_rails_shaped,
     sweep, sweep_whole_sides, sweep_with,
 };
+pub use carried_section::{PathEnd, sweep_smooth};
 pub use helix::{loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, sweep_helix, sweep_helix_radial};
 /// solidcore's shells, thickened sheets and face moves, made by solidcore: the router's
 /// (`crates/kernel`) ask a registered kernel first.
@@ -576,6 +578,7 @@ pub use point_path::curve_path;
 pub use point_path::edge_line;
 pub use point_path::edge_path;
 pub use point_path::face_section_along;
+pub use point_path::path_segs;
 pub use point_path::piece_points;
 pub use point_path::piece_spans;
 pub use point_path::point_path_points;
