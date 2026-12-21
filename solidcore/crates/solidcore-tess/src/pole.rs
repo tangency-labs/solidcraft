@@ -413,12 +413,21 @@ mod tests {
             ],
             swap: false,
         };
+        let tau = std::f64::consts::TAU;
         let mut face = FacePlan {
             face: 0,
             surface: Some(0),
-            uv: vec![[0.0, 0.0], [0.0, 2.0], [1.0, 0.0], [1.0, 1.0], [1.0, 2.0]],
+            uv: vec![
+                [0.0, 0.0],
+                [0.0, tau],
+                [1.0, 0.0],
+                [1.0, tau / 4.0],
+                [1.0, tau / 2.0],
+                [1.0, 3.0 * tau / 4.0],
+                [1.0, tau],
+            ],
             fixed: vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(-0.0, 0.0, 0.0)],
-            triangles: vec![[0, 2, 3], [0, 3, 4], [1, 4, 2]],
+            triangles: vec![[0, 2, 3], [0, 3, 4], [1, 4, 5], [1, 5, 6]],
             ..Default::default()
         };
         let mut found = turning(&cone, &face, 1e-6);
@@ -426,11 +435,15 @@ mod tests {
         assert_eq!(found, vec![0, 1]);
 
         split_turning(&cone, &mut face, 1e-6);
-        assert_eq!(face.fixed.len(), 3);
-        assert_eq!(face.uv.len(), 6);
-        assert_eq!(face.triangles, vec![[0, 3, 4], [2, 4, 5], [1, 5, 3]]);
+        assert_eq!(face.fixed.len(), 4);
+        assert_eq!(face.uv.len(), 9);
+        assert_eq!(
+            face.triangles,
+            vec![[0, 4, 5], [2, 5, 6], [1, 6, 7], [3, 7, 8]]
+        );
 
-        let pole_ids = [0, 1, 2];
+        let pole_ids = [0, 1, 2, 3];
+        let mut normals = Vec::with_capacity(face.triangles.len());
         for t in &face.triangles {
             let k = t[0];
             let q = face.uv[k as usize];
@@ -441,6 +454,13 @@ mod tests {
                 (limit_n - eval_n).len() <= TURN,
                 "triangle {t:?} pole {k} normal mismatch: eval={eval_n:?}, limit={limit_n:?}"
             );
+            normals.push(eval_n);
         }
+        assert!(
+            (normals[0] - normals[3]).len() > TURN,
+            "seam-adjacent triangles must have distinct normals: {:?} vs {:?}",
+            normals[0],
+            normals[3]
+        );
     }
 }
