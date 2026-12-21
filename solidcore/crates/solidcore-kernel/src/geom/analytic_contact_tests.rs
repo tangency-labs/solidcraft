@@ -81,6 +81,20 @@ fn planes_a_millionth_apart_in_slope_or_offset_are_not_one_plane() {
         Some(Same)
     );
     assert_eq!(plane_plane(Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, z), None);
+    // a NaN normal is outside the window, even where the first cross component is decided
+    let y = v(0.0, 1.0, 0.0);
+    assert_eq!(
+        plane_plane(Vec3::ZERO, v(f64::NAN, 0.0, 1.0), Vec3::ZERO, y),
+        None
+    );
+    assert_eq!(
+        plane_plane(Vec3::ZERO, y, Vec3::ZERO, v(f64::NAN, 0.0, 1.0)),
+        None
+    );
+    assert_eq!(
+        plane_plane(Vec3::ZERO, v(f64::INFINITY, 0.0, 1.0), Vec3::ZERO, y),
+        None
+    );
 }
 
 #[test]

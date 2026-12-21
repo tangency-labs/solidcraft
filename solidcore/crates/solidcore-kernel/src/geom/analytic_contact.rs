@@ -191,10 +191,11 @@ fn plane_sphere_exact(origin: Vec3, normal: Vec3, centre: Vec3, radius: f64) -> 
 
 /// How the planes through `o1` and `o2` with normals `n1` and `n2` (nonzero, any length) meet:
 /// [`Contact::Crossing`], [`Contact::Apart`] (parallel) or [`Contact::Same`]. `None` for a zero
-/// normal or an input outside the window.
+/// normal or an input outside the window (a NaN normal included, which the cross product alone
+/// could call crossing).
 #[must_use]
 pub fn plane_plane(o1: Vec3, n1: Vec3, o2: Vec3, n2: Vec3) -> Option<Contact> {
-    if !(nonzero(n1) && nonzero(n2)) {
+    if !(nonzero(n1) && nonzero(n2) && vec_in_window(n1) && vec_in_window(n2)) {
         return None;
     }
     if !parallel(n1, n2)? {
