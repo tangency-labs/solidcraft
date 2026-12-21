@@ -2257,6 +2257,7 @@ fn join_of_a_lobed_disc_pattern_is_not_refused() {
     assert!(rel(got, want) < 1e-3, "{got} vs {want}");
 }
 
+mod ball_corner_delete_saved;
 mod barrel_join;
 mod blend_fit;
 mod chamfer_open_rim_saved;
@@ -2268,11 +2269,13 @@ mod drafted_off_xy_saved;
 mod flush_join_loft;
 mod gltf_import;
 mod import_component;
+mod join_copies_saved;
 mod kernel_pool;
 mod kicad_import;
 mod large_step_import;
 mod loft_ring;
 mod loft_spacing;
+mod midsurface_blend_pairs_saved;
 mod mirror_placed;
 mod mirror_planes;
 #[cfg(not(target_arch = "wasm32"))]
