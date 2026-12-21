@@ -68,6 +68,37 @@ impl Document {
             && (f.made_component == Some(f.component) || self.links.get(&f.component).is_some_and(|link| link.feature == f.id))
     }
 
+    /// Drop everything the design records by body name for the deleted bodies `gone`: materials,
+    /// appearances, offsets, print faces, plastic rules, collision shapes, edge display and the
+    /// configuration columns, and its place in a body folder or the browser's order. A later body may take one of those names and must start without
+    /// them. The caller leaves out the names a remaining body still holds.
+    pub fn forget_bodies(&mut self, gone: &BTreeSet<String>) {
+        self.body_offsets.retain(|name, _| !gone.contains(name));
+        self.drop_body_records(gone);
+        self.remove_configuration_bodies(gone);
+        let gone_item = |e: &crate::BrowserEntry| e.as_item().is_some_and(|k| gone.contains(k));
+        for g in self.browser_groups.iter_mut().filter(|g| g.folder == "bodies") {
+            g.items.retain(|e| !gone_item(e));
+        }
+        for list in self.browser_order.iter_mut().filter(|(k, _)| k.ends_with("/bodies")).map(|(_, v)| v) {
+            list.retain(|e| !gone_item(e));
+        }
+        self.browser_order.retain(|key, list| !key.ends_with("/bodies") || !list.is_empty());
+    }
+
+    fn drop_body_records(&mut self, gone: &BTreeSet<String>) {
+        self.materials.retain(|name, _| !gone.contains(name));
+        self.file_materials.retain(|name, _| !gone.contains(name));
+        self.appearances.bodies.retain(|name, _| !gone.contains(name));
+        self.appearances.faces.retain(|face| !gone.contains(&face.body));
+        self.collision_shapes.retain(|name, _| !gone.contains(name));
+        self.edgeless_bodies.retain(|name| !gone.contains(name));
+        self.triangle_edge_bodies.retain(|name| !gone.contains(name));
+        self.massless_bodies.retain(|name| !gone.contains(name));
+        self.print_faces.retain(|name, _| !gone.contains(name));
+        self.plastic.assigned.retain(|name, _| !gone.contains(name));
+    }
+
     /// Remove component `root` with every component inside it, the features made in them, their
     /// occurrences, the joints, motion links, joint origins, contact sets, motion keys and
     /// exploded moves that refer to those occurrences, the bodies' component assignments, materials
@@ -186,6 +217,13 @@ impl Document {
 
         let mut bodies: BTreeSet<String> = self.body_components.iter().filter(|(_, c)| inside.contains(*c)).map(|(name, _)| name.clone()).collect();
         self.body_components.retain(|_, c| !inside.contains(c));
+        // A part's images and decals go with it: with the component gone they have no place to show.
+        self.canvases.retain(|c| !removed_components.contains(&c.component));
+        // So do its annotation planes and the notes written on the part or on one of those planes.
+        let gone_planes: BTreeSet<u64> = self.annotations.planes.iter().filter(|p| removed_components.contains(&p.component)).map(|p| p.id).collect();
+        self.annotations.planes.retain(|p| !gone_planes.contains(&p.id));
+        self.annotations.standards.retain(|c, _| !removed_components.contains(c));
+        self.notes.retain(|n| !removed_components.contains(&n.component) && !n.plane.is_some_and(|p| gone_planes.contains(&p)));
         let surviving: BTreeSet<String> =
             self.features.iter().flat_map(|f| f.body_names.iter().cloned()).chain(self.body_components.keys().cloned()).collect();
         {
@@ -201,16 +239,8 @@ impl Document {
             }
         }
         self.body_offsets.retain(|name, _| !bodies.contains(name));
-        let gone = |name: &str| bodies.contains(name) && !surviving.contains(name);
-        self.materials.retain(|name, _| !gone(name));
-        self.file_materials.retain(|name, _| !gone(name));
-        self.appearances.bodies.retain(|name, _| !gone(name));
-        self.appearances.faces.retain(|face| !gone(&face.body));
-        self.collision_shapes.retain(|name, _| !gone(name));
-        self.edgeless_bodies.retain(|name| !gone(name));
-        self.triangle_edge_bodies.retain(|name| !gone(name));
-        self.print_faces.retain(|name, _| !gone(name));
-        self.plastic.assigned.retain(|name, _| !gone(name));
+        bodies.retain(|name| !surviving.contains(name));
+        self.drop_body_records(&bodies);
         // A kept component sat under the tree it was made in: it moves up to the component the
         // removed root sat in, which is left (read before the root goes) — or into the root
         // itself when that one stays.

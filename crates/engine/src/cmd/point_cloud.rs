@@ -3,6 +3,7 @@
 
 use serde_json::Value;
 use solidcraft_doc::Mat;
+use solidcraft_doc::ids::ObjectId;
 use solidcraft_doc::point_cloud::{
     ColorBy, Colors, Complex, Filter, Keep, MAX_COORD, MAX_FILTERS, MAX_NAMES, MAX_POINTS, POINT_SIZE, PointCloud, Points, UNITS, Up, unit_scale,
 };
@@ -258,7 +259,7 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
         if !taken(&base) { base } else { (2..=s.doc.point_clouds.len() + 2).map(|k| format!("{base} ({k})")).find(|n| !taken(n)).unwrap_or(base) }
     });
     let mut cloud = PointCloud {
-        id: 0,
+        id: ObjectId::NIL,
         name: name.clone(),
         file,
         origin: read.origin,
@@ -288,7 +289,7 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
     }
     cloud.check()?;
     let doc = s.doc_mut();
-    let id = doc.allocate_id()?;
+    let id = doc.new_object_id()?;
     cloud.id = id;
     let out = PointCloudInsertResult {
         cloud: id,

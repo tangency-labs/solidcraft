@@ -159,7 +159,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<FeatureResult>)
         .params(
         "line: sketch + curve (a sketch line on a flat face of the sheet; followed when the sketch changes) or points: [[x,y,z], [x,y,z]]; \
-         angle? (default 90 deg); radius? (default: rule); position?: centerline|start|end|mould (where the line sits in the bend, default centerline); \
+         angle? (default 90 deg; at most 180 deg); radius? (default: rule); position?: centerline|start|end|mould (where the line sits in the bend, default centerline; a fold of 180 deg has no mould line); \
          stays?: left|right (the side of the line as drawn that stays, seen from the sheet's surface) or fixed?: [x,y,z] on the sheet, on that side \
          (default: the side with more of the sheet joined to it; decided once, as the fold is made, and kept); flip? (fold the other way); body?",
     ),
@@ -1293,6 +1293,7 @@ fn fold(s: &mut Session, p: &Value) -> Result<Value> {
         flip: bool_(p, "flip").unwrap_or(false),
         fixed: fixed.map(Position),
         stays,
+        side_as_before: false,
         body: body.map(BodyName),
     };
     settle_side(s, &mut kind, cmd)?;
@@ -1795,6 +1796,9 @@ fn rules(s: &mut Session, p: &Value) -> Result<Value> {
     for ((k, slot), kind) in rule.fields_mut().into_iter().zip(kinds) {
         if let Some(e) = expr(p, k) {
             *slot = s.doc.with_design_unit(&e, kind);
+        } else if let Some(given) = p.get(k).filter(|v| !v.is_null() && !v.as_str().is_some_and(|t| t.trim().is_empty())) {
+            // No number or expression (past 1e9, `true`, a list): refused naming it, never left as it was.
+            return Err(bad(cmd, format!("`{k}` {}", expr_problem(Some(given)))));
         }
     }
     let unfold_given = p.get("unfold_method").filter(|v| !v.is_null());
@@ -2895,7 +2899,12 @@ fn export_dxf(s: &mut Session, p: &Value) -> Result<Value> {
         let mut files = Vec::new();
         for (i, (body, text, bends)) in made.iter().enumerate() {
             if let Some(file) = paths.as_ref().and_then(|paths| paths.get(i)) {
-                solidcraft_io::vfs::write(file, text.as_bytes()).map_err(|e| EngineError::Other(format!("{file}: {e}")))?;
+                if let Err(e) = solidcraft_io::vfs::write(file, text.as_bytes()) {
+                    // Files before this one are new, those after it are as they were: say which.
+                    let before = files.iter().filter_map(|f: &DxfFile| f.path.clone()).collect::<Vec<_>>();
+                    let before = if before.is_empty() { "none".to_string() } else { before.join(", ") };
+                    return Err(EngineError::Other(format!("{file}: {e} (the later bodies' files are not written; written before it: {before})")));
+                }
                 files.push(DxfFile { body: body.clone(), path: Some(file.clone()), dxf: None, bends: *bends });
             } else {
                 files.push(DxfFile { body: body.clone(), path: None, dxf: Some(text.clone()), bends: *bends });
