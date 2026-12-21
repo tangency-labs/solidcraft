@@ -38,12 +38,18 @@ jobs:
       - uses: ./.github/actions/merge-main
       - name: Size parallel compiles to the job's memory
         run: scripts/ci/build-jobs.sh
-      # llvm-tools: cargo-xwin uses its llvm-ar as the lib.exe the C build scripts call. clang-cl is
-      # the runner image's clang.
+      # What the build scripts call for this target: clang (cargo-xwin runs it as
+      # clang-cl) and llvm-lib for C code, llvm-rc for the app's icon and version resource.
+      - name: Install clang, llvm-lib and llvm-rc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-18 llvm-18
+          for tool in clang llvm-lib llvm-rc; do test -x "/usr/lib/llvm-18/bin/$tool"; done
+          echo /usr/lib/llvm-18/bin >> "$GITHUB_PATH"
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
           targets: x86_64-pc-windows-msvc
-          components: clippy, llvm-tools
+          components: clippy
       # target/ from main's last build (ci.yml, WARM_TARGET); only main commits it.
       - name: Mount the build directory
         uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
