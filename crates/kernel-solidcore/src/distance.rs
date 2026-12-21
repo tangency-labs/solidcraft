@@ -568,20 +568,27 @@ impl Body {
         let cylinders = |body: &Body, count: usize| {
             (0..count)
                 .map(|i| {
-                    if !matches!(body.record().faces.get(i)?.surface, solidcore_record::brep::Surface::Cylinder { .. }) {
+                    let face = body.record().faces.get(i)?;
+                    if !matches!(face.surface, solidcore_record::brep::Surface::Cylinder { .. }) {
                         return None;
                     }
                     match surface_of(body.record(), i)? {
-                        FaceSurface::Cylinder { origin, axis, radius } => Some((origin, axis, radius)),
+                        FaceSurface::Cylinder { origin, axis, radius } => {
+                            let band = cad_geom::cylinder::trimmed_radius_band(body.record(), i, origin.into(), axis.vec().into(), radius, tol)?;
+                            Some((origin, axis, band))
+                        }
                         _ => None,
                     }
                 })
                 .collect::<Vec<_>>()
         };
         let (cylinders_a, cylinders_b) = (cylinders(self, boxes_a.len()), cylinders(other, boxes_b.len()));
-        let rejects = |cylinder: Option<&Option<(Vec3, UnitVec3, f64)>>, bounds: &Aabb3| {
-            let Some(Some((origin, axis, radius))) = cylinder else { return false };
-            cad_geom::cylinder::box_outside_radius_band((*origin).into(), axis.vec().into(), *radius, bounds.min.into(), bounds.max.into(), tol)
+        let rejects = |cylinder: Option<&Option<(Vec3, UnitVec3, cad_geom::interval::Interval)>>, bounds: &Aabb3| {
+            let Some(Some((origin, axis, band))) = cylinder else { return false };
+            let Some(d) = cad_geom::cylinder::box_axis_distances((*origin).into(), axis.vec().into(), bounds.min.into(), bounds.max.into()) else {
+                return false;
+            };
+            d.hi < band.lo || d.lo > band.hi
         };
         // Only faces with a partner whose box comes within tol can touch: the Euclidean box gap
         // is a lower bound on the exact face gap. Those faces go to one exact solve, which
@@ -757,4 +764,86 @@ fn members<'a>(to: Members<'a>) -> (&'a [usize], &'a [usize]) {
 
 fn failed(e: &solidcore_ops::Error) -> KernelError {
     KernelError::Failed(format!("measure: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use solidcore_record::brep::Surface;
+
+    #[test]
+    fn trimmed_cylinder_radius_band_still_prunes() {
+        let cylinder = crate::cylinder(Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 2.0, 4.0).unwrap();
+        let wall = cylinder.record().faces.iter().position(|f| matches!(f.surface, Surface::Cylinder { .. })).unwrap();
+        let mut record = cylinder.record().clone();
+        record.faces[wall].nurbs = None;
+        for edge in &mut record.edges {
+            edge.nurbs = None;
+        }
+        let band = cad_geom::cylinder::trimmed_radius_band(&record, wall, [0.0; 3], [0.0, 0.0, 1.0], 2.0, 1e-5).unwrap();
+        assert!((band.lo - (2.0 - 1e-5)).abs() < 1e-12);
+        assert!((band.hi - (2.0 + 1e-5)).abs() < 1e-12);
+        let far = cad_geom::cylinder::box_axis_distances([0.0; 3], [0.0, 0.0, 1.0], [-0.1, -0.1, 1.0], [0.1, 0.1, 2.0]).unwrap();
+        assert!(far.hi < band.lo);
+    }
+
+    #[test]
+    fn certified_seam_and_circle_add_nothing_to_radius_band() {
+        use solidcore_record::brep::{Curve, Loop};
+        let cylinder = crate::cylinder(Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 2.0, 4.0).unwrap();
+        let mut record = cylinder.record().clone();
+        let wall = record.faces.iter().position(|f| matches!(f.surface, Surface::Cylinder { .. })).unwrap();
+        record.faces[wall].nurbs = None;
+        let mut line = false;
+        let mut circle = false;
+        for boundary in &record.faces[wall].loops {
+            if let Loop::Edges { edges } = boundary {
+                for usage in edges {
+                    let edge = &mut record.edges[usage.edge as usize];
+                    // Exercise the exact analytic definitions rather than their NURBS forms.
+                    edge.nurbs = None;
+                    line |= matches!(edge.curve, Curve::Line { .. });
+                    circle |= matches!(edge.curve, Curve::Circle { .. });
+                }
+            }
+        }
+        assert!(line && circle);
+        let band = cad_geom::cylinder::trimmed_radius_band(&record, wall, [0.0; 3], [0.0, 0.0, 1.0], 2.0, 0.0).unwrap();
+        assert_eq!(band.lo, 2.0);
+        assert_eq!(band.hi, 2.0);
+    }
+
+    #[test]
+    fn touches_within_keeps_off_cylinder_boundary_contact() {
+        // Keep the exact radius-2 boundary curves, but label their supporting wall radius 1.
+        // The seam at (2, 0, z) touches the box, a full unit outside that radius band.
+        let cylinder = crate::cylinder(Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 2.0, 4.0).unwrap();
+        let wall = cylinder.record().faces.iter().position(|f| matches!(f.surface, Surface::Cylinder { .. })).unwrap();
+        let mut record = crate::surfaces::Parts::of(cylinder.record(), &[(wall, false)]).unwrap().canonical().unwrap().brep;
+        let face = &mut record.faces[0];
+        if let Surface::Cylinder { radius, .. } = &mut face.surface {
+            *radius = 1.0;
+        }
+        face.nurbs = None;
+        let sheet = Body::from_record(record).unwrap();
+        let other = crate::box_solid(Vec3::new(2.0, -0.1, 3.9), Vec3::new(2.1, 0.1, 4.1)).unwrap();
+        let tol = 1e-5;
+        let faces: Vec<_> = (0..other.record().faces.len()).collect();
+        let exact = faces_closest(&sheet, &[0], &other, &faces).unwrap().unwrap();
+        assert!(exact.distance <= tol, "boundary witness: {exact:?}");
+        assert_eq!(sheet.touches_within(&other, tol).unwrap(), Some(true));
+        assert_eq!(other.touches_within(&sheet, tol).unwrap(), Some(true));
+    }
+
+    #[test]
+    fn touches_within_nonunit_cylinder_frame_is_rejected_at_record_entry() {
+        let cylinder = crate::cylinder(Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 1.0, 4.0).unwrap();
+        let mut record = cylinder.record().clone();
+        let face = record.faces.iter_mut().find(|f| matches!(f.surface, Surface::Cylinder { .. })).unwrap();
+        if let Surface::Cylinder { frame, .. } = &mut face.surface {
+            frame.x_axis = [2.0, 0.0, 0.0];
+        }
+        let err = Body::from_record(record).err().expect("a nonunit frame must not enter a distance query");
+        assert!(err.to_string().contains("nonorthonormal frame"), "{err}");
+    }
 }
