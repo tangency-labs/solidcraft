@@ -3793,7 +3793,9 @@ impl Session {
     fn authored_sketches(&self, mut w: solidcraft_doc::ModelState) -> Result<solidcraft_doc::ModelState> {
         // Sketch definitions are displayed once, at the placement currently being authored.
         if self.active_occurrence_path.is_some() && self.active_component != 0 {
-            let first = self.occurrence_placement(&self.doc.first_path(self.active_component)).map(|p| p.world).unwrap_or(solidcraft_doc::IDENTITY);
+            // Where the world state drew them: the component's first placement placed now.
+            let drawn = self.doc.first_placed_path(self.active_component);
+            let first = self.occurrence_placement(&drawn).map(|p| p.world).unwrap_or(solidcraft_doc::IDENTITY);
             let inverse = solidcraft_doc::mat_inverse(&first)
                 .ok_or_else(|| EngineError::Other(format!("the placement of component {} cannot be inverted", self.active_component)))?;
             {
