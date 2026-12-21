@@ -59,7 +59,7 @@ use solidcraft_geom::prelude::*;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use solidcore_record::Vec2;
+use cad_values::Vec2;
 
 use crate::loci::{Locus, Reading, Rel, Span, View, crossing, mag, place, side};
 use crate::union_find::{find, union};
@@ -75,6 +75,14 @@ pub(crate) const MAX_WORK: usize = 20_000_000;
 /// its branch only by continuation: a drag that runs out takes short steps for the rest of the
 /// frame (see [`Budget::exhausted`]).
 pub(crate) const FRAME_WORK: usize = 1_000_000;
+/// Estimated dense arithmetic operations (cursor correction, LM) per unit of a live drag
+/// frame's work ([`Budget::frame`]). The frame's million units are sized for the membership
+/// scans (16 ms, so about 16 ns each), and an operation of a dense product or elimination takes
+/// well under 1 ns: charged one unit each, a frame's dense work ran out after under 1 ms, and a
+/// drag of a sketch with a few hundred unknowns (a circle and a circle on it in a 9x pattern,
+/// #33881) could not finish one correction step in a frame, so it did not move at all. Other
+/// budgets charge one unit an operation, as before.
+const FRAME_DENSE_OPS_PER_UNIT: usize = 16;
 
 /// Work shared by the held solves and feasible cursor correction of one drag frame. Cluster
 /// decomposition charges membership scans; cursor correction reserves estimates of dense
@@ -91,12 +99,14 @@ pub struct Budget {
     /// Whether the numerical solves stop when their allowance is spent (a value edit's), rather
     /// than only being counted (a drag frame's).
     numeric_stops: bool,
+    /// Dense arithmetic operations charged as one unit ([`Budget::try_charge`]).
+    dense_per_unit: usize,
 }
 
 impl Budget {
     /// A budget of `work` units: membership scans or estimated dense arithmetic operations.
     pub fn new(work: usize) -> Budget {
-        Budget { left: work, spent: 0, cut: false, numeric_left: None, numeric_stops: false }
+        Budget { left: work, spent: 0, cut: false, numeric_left: None, numeric_stops: false, dense_per_unit: 1 }
     }
     /// The budget of one solve: about 0.3 s, so a hostile sketch can't stall it.
     pub fn full() -> Budget {
@@ -105,7 +115,7 @@ impl Budget {
     /// The budget of one live drag frame: about 16 ms, and as much again for its numerical
     /// solves ([`Budget::numeric_exhausted`]).
     pub fn frame() -> Budget {
-        Budget { numeric_left: Some(FRAME_WORK), ..Budget::new(FRAME_WORK) }
+        Budget { numeric_left: Some(FRAME_WORK), dense_per_unit: FRAME_DENSE_OPS_PER_UNIT, ..Budget::new(FRAME_WORK) }
     }
     /// The frame's numerical solves have done their share of work: a drag takes no more steps
     /// this frame and goes on in the next.
@@ -149,9 +159,11 @@ impl Budget {
     pub(crate) fn left(&self) -> usize {
         self.left
     }
-    /// Reserve estimated dense arithmetic before starting it. Unlike a decomposition scan,
-    /// a dense operation can be large, so it must not overshoot the remaining work.
-    pub(crate) fn try_charge(&mut self, work: usize) -> bool {
+    /// Reserve `operations` of estimated dense arithmetic (a frame's at
+    /// [`FRAME_DENSE_OPS_PER_UNIT`] a unit) before starting it. Unlike a decomposition scan, a
+    /// dense operation can be large, so it must not overshoot the remaining work.
+    pub(crate) fn try_charge(&mut self, operations: usize) -> bool {
+        let work = operations.div_ceil(self.dense_per_unit.max(1));
         if work > self.left {
             self.cut = true;
             return false;

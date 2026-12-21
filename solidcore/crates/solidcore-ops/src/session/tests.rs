@@ -136,6 +136,49 @@ fn a_kernel_failure_leaves_its_own_words_to_take() {
     assert_eq!(take_failure_detail(), None);
 }
 
+/// solidcraft#29646: a call that types a kernel error into a bare status itself and keeps its
+/// words leaves them to take, as a call failing with the kernel's error does. Words a call kept
+/// are not its detail when it refuses with something else, or with a status typed from another
+/// kernel error last; nor are they a later call's.
+#[test]
+fn a_bare_status_typed_inside_a_call_leaves_the_words_it_kept() {
+    all_fixes();
+    drop(take_failure_detail());
+    let kernel = SolidError::sm_err("the routine");
+    let words = kernel.to_string();
+    let r: Result<Result<()>> = run("keeps", move |_| {
+        keep_words(&kernel);
+        Ok(Err(status(kernel)))
+    });
+    assert!(r.unwrap().unwrap_err().is_generic_kernel_failure());
+    assert_eq!(take_failure_detail(), Some(words));
+
+    // kept, then given up for a refusal of the call's own
+    let r: Result<Result<()>> = run("refuses otherwise", |_| {
+        let kernel = SolidError::sm_err("the routine");
+        keep_words(&kernel);
+        drop(status(kernel));
+        Ok(Err(Error::NoRoom))
+    });
+    assert_eq!(r.unwrap(), Err(Error::NoRoom));
+    assert_eq!(take_failure_detail(), None);
+
+    // kept for one kernel error, the status typed from another
+    let r: Result<Result<()>> = run("another", |_| {
+        keep_words(&SolidError::sm_err("the routine"));
+        Ok(Err(status(SolidError::sm_err("another routine"))))
+    });
+    assert!(r.unwrap().unwrap_err().is_generic_kernel_failure());
+    assert_eq!(take_failure_detail(), None);
+
+    // not kept: the bare status alone, as before
+    let r: Result<Result<()>> = run("bare", |_| {
+        Ok(Err(status(SolidError::sm_err("the routine"))))
+    });
+    assert!(r.unwrap().unwrap_err().is_generic_kernel_failure());
+    assert_eq!(take_failure_detail(), None);
+}
+
 /// A call that fails with a kernel error has the kernel's code: its kind's number and its
 /// operation, on the call; taken once, like the kernel's words.
 #[test]
@@ -150,6 +193,7 @@ fn a_kernel_failure_leaves_its_code_to_take() {
         call: "fails",
         kind: solidcore::error::ErrorKind::InvalidInput.code(),
         operation: "the routine",
+        class: ErrorClass::Unclassed,
     };
     assert_eq!(take_failure_code(), Some(code));
     assert_eq!(take_failure_code(), None, "taken once");
@@ -179,6 +223,7 @@ fn a_refusal_keeps_the_kernel_code_it_came_from() {
             call: "refuses",
             kind: solidcore::error::ErrorKind::InvalidInput.code(),
             operation: "the routine",
+            class: ErrorClass::Unclassed,
         })
     );
     let r: Result<Result<()>> = run("refuses itself", |_| {
@@ -193,6 +238,20 @@ fn a_refusal_keeps_the_kernel_code_it_came_from() {
             call: "refuses itself",
             kind: FailureCode::OPS,
             operation: "NoEffect",
+            class: ErrorClass::Unclassed,
+        })
+    );
+    let r: Result<Result<()>> = run("refuses mesh", |_| {
+        Ok(Err(Error::Mesh("uncertified fitted profile".into())))
+    });
+    assert_eq!(r, Ok(Err(Error::Mesh("uncertified fitted profile".into()))));
+    assert_eq!(
+        take_failure_code(),
+        Some(FailureCode {
+            call: "refuses mesh",
+            kind: FailureCode::OPS,
+            operation: "Mesh",
+            class: ErrorClass::Unclassed,
         })
     );
     let r: Result<()> = run("panics", |_| panic!("on purpose"));
@@ -203,6 +262,7 @@ fn a_refusal_keeps_the_kernel_code_it_came_from() {
             call: "panics",
             kind: FailureCode::OPS,
             operation: "Internal",
+            class: ErrorClass::Unclassed,
         })
     );
     let token = CancelToken::new();
@@ -210,6 +270,77 @@ fn a_refusal_keeps_the_kernel_code_it_came_from() {
     let r: Result<()> = crate::cancel::within(&token, || run("cancelled", |_| Ok(())));
     assert_eq!(r, Err(Error::Cancelled));
     assert_eq!(take_failure_code(), None);
+}
+
+/// A call's code carries the class solidcore gives the kernel error it failed with, read down
+/// its cause chain, whether the call fails with it or its answer refuses with it as ops typed
+/// it: a refusal, a defect, a port failure; a kind solidcore does not class, and a failure ops
+/// decided itself, are unclassed.
+#[test]
+fn a_failure_code_carries_the_kernels_class_of_its_error() {
+    use solidcore::blend::fillet_executive::NoRoomReason;
+    use solidcore::error::blend::BlendFailure;
+    use solidcore::error::{Failure, Reason};
+
+    all_fixes();
+    let _ = take_failure_code();
+    let refusal = || {
+        Failure::new(
+            "test::blend",
+            BlendFailure::NoRoom(NoRoomReason::BallDoesNotFit),
+        )
+        .into_error()
+    };
+    let defect = || Failure::new("test::blend", BlendFailure::StageFailed).into_error();
+    let over = |cause: SolidError| {
+        Failure::new("test::stage", Reason::Failed("a stage failed"))
+            .caused_by(cause)
+            .into_error()
+    };
+    let failing: Vec<(SolidError, ErrorClass)> = vec![
+        (refusal(), ErrorClass::Refusal),
+        (over(refusal()), ErrorClass::Refusal),
+        (defect(), ErrorClass::Defect),
+        (
+            SolidError::unported("test::callee", "test.unit"),
+            ErrorClass::PortFailure,
+        ),
+        (
+            SolidError::port_invariant("test::invariant", "broken"),
+            ErrorClass::PortFailure,
+        ),
+        (SolidError::sm_err("test::status"), ErrorClass::Unclassed),
+        (
+            SolidError::invalid_input("test::input", "bad"),
+            ErrorClass::Unclassed,
+        ),
+    ];
+    for (e, class) in failing {
+        let (kind, operation) = (e.kind().code(), e.operation());
+        let r: Result<()> = run("fails", |_| Err(e.clone()));
+        assert!(r.is_err(), "{e:?}");
+        let code = take_failure_code();
+        assert_eq!(
+            code,
+            Some(FailureCode {
+                call: "fails",
+                kind,
+                operation,
+                class
+            }),
+            "{e:?}"
+        );
+        // the same error, as ops typed it, refused in the call's answer
+        let r: Result<Result<()>> = run("refuses", |_| Ok(Err(status(e.clone()))));
+        assert!(matches!(r, Ok(Err(_))), "{e:?}");
+        assert_eq!(take_failure_code().map(|c| c.class), Some(class), "{e:?}");
+    }
+    let r: Result<Result<()>> = run("refuses itself", |_| Ok(Err(Error::NoEffect)));
+    assert_eq!(r, Ok(Err(Error::NoEffect)));
+    assert_eq!(
+        take_failure_code().map(|c| c.class),
+        Some(ErrorClass::Unclassed)
+    );
 }
 
 /// An attempt a call tries and gives up after its refusal was noted puts the note back: the
@@ -767,6 +898,7 @@ fn a_call_out_of_fuel_part_way_stops_and_leaves_its_body() {
             call: "out of fuel part way",
             kind: solidcore::error::ErrorKind::OutOfFuel.code(),
             operation: "session::tests::loop",
+            class: ErrorClass::Unclassed,
         })
     );
     let r: Result<bool> = run("reads", |k| Ok(k.cancel.is_none()));
@@ -932,4 +1064,29 @@ fn calls_locking_two_bodies_in_opposite_orders_both_finish() {
         "the comparison does not depend on the order"
     );
     assert!(forward.iter().all(|v| v.is_some() && *v == forward[0]));
+}
+
+/// A ring offset counts its ring as it commits it (#27064); the call around it may still not be
+/// kept (refused, cancelled, out of fuel), and its edit then goes. The ring goes with it: a
+/// refused call counts none, a kept one counts its own (from the review of #28584).
+#[test]
+fn a_call_not_kept_takes_back_the_rings_it_counted() {
+    use solidcore::kernel::WorkCounters;
+    let b = make_box([0.0; 3], [1.0; 3]).unwrap();
+    let (r, rings) = counted(WorkCounters::cylinder_rings, || {
+        with_body_proof("on purpose: refused after a ring", &b, |k, _, _, _| {
+            k.work_counters.add_cylinder_ring();
+            Ok(Err::<(), Error>(Error::Argument))
+        })
+    });
+    assert_eq!(r, Ok(Err(Error::Argument)));
+    assert_eq!(rings, 0, "the refused call's ring");
+    let (r, rings) = counted(WorkCounters::cylinder_rings, || {
+        with_body_proof("a ring kept", &b, |k, _, _, _| {
+            k.work_counters.add_cylinder_ring();
+            Ok(())
+        })
+    });
+    assert_eq!(r, Ok(()));
+    assert_eq!(rings, 1, "the kept call's ring");
 }

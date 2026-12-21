@@ -11,9 +11,9 @@
 #        packaging/macos/package.sh --build-only <rust-target>
 #
 # --build-only builds just that target (aarch64-apple-darwin or x86_64-apple-darwin) and stops,
-# so the release workflow can build the two halves of the universal binary on separate runners;
-# a later `--arch universal --skip-build` run joins the binaries it finds under
-# $CARGO_TARGET_DIR/<target>/release/ and packages them.
+# so the release workflow can build each architecture on its own runner; a later
+# `--arch <arch> --skip-build` run (or `--arch universal`, which joins both) packages the binaries it
+# finds under $CARGO_TARGET_DIR/<target>/release/.
 #
 # Signing: with --sign, MACOS_SIGN_IDENTITY (a "Developer ID Application: ..." name or its SHA-1
 # hash, found in the keychain) signs the app, the CLI and the DMG with the hardened runtime and a
@@ -100,7 +100,10 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --arch) ARCH="$2"; shift 2 ;;
     --skip-build) SKIP_BUILD=1; shift ;;
-    --build-only) BUILD_ONLY="$2"; shift 2 ;;
+    --build-only)
+      BUILD_ONLY="${2:-}"
+      if [ -z "$BUILD_ONLY" ]; then echo "--build-only needs a target" >&2; exit 2; fi
+      shift 2 ;;
     --sign) SIGN=1; shift ;;
     -h | --help) sed -n '2,23p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
@@ -137,12 +140,47 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # Keep in sync with LSMinimumSystemVersion in Info.plist.in.
 export MACOSX_DEPLOYMENT_TARGET=11.0
+
+# Link with Xcode's clang itself, not the /usr/bin/cc shim. With thin LTO the app's link line names
+# every crate's codegen units (over 5,000 object files), close to macOS's 1 MiB limit on arguments
+# plus environment. rustc writes the arguments to an @file when its own exec of the linker is too
+# long, and clang does the same for ld, but the shim re-execs clang with the full list and a larger
+# environment and cannot fall back: the 2026-12-09 nightly's x86_64 link failed there with
+# "can't exec clang (errno=Argument list too long)". Same clang, SDK and arguments as through the
+# shim (SDKROOT is what the shim would set), so the binary is the same.
+SDKROOT="${SDKROOT:-$(xcrun --sdk macosx --show-sdk-path)}"
+export SDKROOT
+MACOS_CLANG="$(xcrun --sdk macosx --find clang)"
+export CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER="${CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER:-$MACOS_CLANG}"
+export CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER="${CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER:-$MACOS_CLANG}"
 SHORT_VERSION="${VERSION%%-*}"
 WORK="$CARGO_TARGET_DIR/macos-package"
 APP="$WORK/SolidCraft.app"
 DMG="$DIST/solidcraft-$VERSION-macos-$ARCH.dmg"
 CLI_ZIP="$DIST/solidcraft-cli-$VERSION-macos-$ARCH.zip"
 
+# The architecture name the app's symbol index uses, matching `std::env::consts::ARCH`.
+arch_of() {
+  case "$1" in
+    aarch64-apple-darwin) echo aarch64 ;;
+    x86_64-apple-darwin) echo x86_64 ;;
+    *) echo "unknown target $1" >&2; return 1 ;;
+  esac
+}
+
+# The crash symbol index for one target: the app ships stripped, so this is where its frame names
+# live (docs/crash-reports.md, xtask/src/symbols.rs). Written from the unstripped binary; strip
+# does not move addresses.
+write_symbols() {
+  local target="$1"
+  (cd "$ROOT" && cargo xtask symbols "$CARGO_TARGET_DIR/$target/release/solidcraft" --out "$CARGO_TARGET_DIR/$target/release/solidcraft.sym.gz")
+}
+
+# The package ships stripped, so the line tables the release profile keeps (for Windows' .pdb)
+# would be thrown away here: leave them out. Measured on a clean 16-vCPU build of the app and the
+# CLI: 14m20s with them, 12m41s without, and 2.3 GB instead of 0.6 GB for the unstripped app the
+# linker writes. The crash symbol index reads the symbol table, which stays (docs/crash-reports.md).
+export CARGO_PROFILE_RELEASE_DEBUG="${CARGO_PROFILE_RELEASE_DEBUG:-false}"
 if [ -n "$BUILD_ONLY" ]; then
   case "$BUILD_ONLY" in
     aarch64-apple-darwin | x86_64-apple-darwin) ;;
@@ -150,6 +188,7 @@ if [ -n "$BUILD_ONLY" ]; then
   esac
   echo "==> SolidCraft $VERSION for macOS ($BUILD_ONLY, build only)"
   (cd "$ROOT" && cargo build --release --locked -p solidcraft -p solidcraft-cli -p solidcraft-quicklook --target "$BUILD_ONLY")
+  write_symbols "$BUILD_ONLY"
   exit 0
 fi
 
@@ -158,18 +197,77 @@ if [ "$SKIP_BUILD" = 0 ]; then
   args=()
   for t in "${TARGETS[@]}"; do args+=(--target "$t"); done
   (cd "$ROOT" && cargo build --release --locked -p solidcraft -p solidcraft-cli -p solidcraft-quicklook "${args[@]}")
+  for t in "${TARGETS[@]}"; do write_symbols "$t"; done
 fi
+
+assert_macho_archs() {
+  local bin="$1" arch="$2" want_archs lipo_info have_archs
+  case "$arch" in
+    universal) want_archs="arm64 x86_64" ;;
+    aarch64)   want_archs="arm64" ;;
+    x86_64)    want_archs="x86_64" ;;
+    *) echo "error: unsupported macOS arch for lipo check: $arch" >&2; return 1 ;;
+  esac
+  lipo_info="$(lipo -info "$bin")"
+  echo "$lipo_info"
+  have_archs="$(lipo -archs "$bin" | tr ' ' '\n' | awk 'NF' | sort | paste -sd ' ' -)"
+  if [ "$have_archs" != "$want_archs" ]; then
+    echo "error: $(basename "$bin") architectures mismatch (want: $want_archs, has: $have_archs)" >&2
+    return 1
+  fi
+  if [ "$arch" != universal ] && [[ "$lipo_info" != "Non-fat file:"* ]]; then
+    echo "error: $(basename "$bin") must be a thin Mach-O for $arch, got: $lipo_info" >&2
+    return 1
+  fi
+}
+
+smoke_version() {
+  local bin="$1" host_arch
+  host_arch="$(uname -m)"
+  if [[ "$ARCH" = universal || ( "$ARCH" = aarch64 && "$host_arch" = arm64 ) || ( "$ARCH" = x86_64 && "$host_arch" = x86_64 ) ]]; then
+    "$bin" --version
+  elif [[ "$ARCH" = x86_64 ]] && arch -x86_64 /usr/bin/true 2>/dev/null; then
+    arch -x86_64 "$bin" --version
+  elif [[ "$ARCH" = x86_64 ]]; then
+    warn "macOS: skipped $(basename "$bin") --version (cannot execute $ARCH binary on $host_arch host without Rosetta)"
+  else
+    warn "macOS: skipped $(basename "$bin") --version (cannot execute $ARCH binary on $host_arch host)"
+  fi
+}
+
+MOUNTED_MNT=""
+cleanup_mount() {
+  if [ -n "$MOUNTED_MNT" ]; then
+    hdiutil detach "$MOUNTED_MNT" >/dev/null 2>&1 || true
+    rmdir "$MOUNTED_MNT" 2>/dev/null || true
+    MOUNTED_MNT=""
+  fi
+}
+trap cleanup_mount EXIT
 
 rm -rf "$WORK"
 mkdir -p "$WORK/bin"
 # The Quick Look extensions (apps/solidcraft-quicklook): Finder icons and Space previews of designs.
 EXTENSIONS=(thumbnail preview)
-for bin in solidcraft solidcraft-cli solidcraft-thumbnail-extension solidcraft-preview-extension; do
+for bin in solidcraft solidcraft-cli solidcraft-cli-bundle solidcraft-thumbnail-extension solidcraft-preview-extension; do
   inputs=()
   for t in "${TARGETS[@]}"; do inputs+=("$CARGO_TARGET_DIR/$t/release/$bin"); done
-  lipo -create -output "$WORK/bin/$bin" "${inputs[@]}"
-  lipo -info "$WORK/bin/$bin"
+  # lipo skips a missing input without an error, which would ship a one-architecture universal app.
+  for i in "${inputs[@]}"; do test -s "$i" || { echo "missing $i" >&2; exit 1; }; done
+  if [ "${#inputs[@]}" -eq 1 ]; then
+    cp "${inputs[0]}" "$WORK/bin/$bin"
+  else
+    lipo -create -output "$WORK/bin/$bin" "${inputs[@]}"
+  fi
+  assert_macho_archs "$WORK/bin/$bin" "$ARCH"
 done
+# Both programs ship without their symbol tables, as on Linux (packaging/linux/package.sh): about
+# 104 MB of each architecture for the app, 86 MB for the CLI, which kept its Python wheels over
+# PyPI's 100 MB limit. The app's frame names are in the symbol indexes written above instead
+# (docs/crash-reports.md). Stripped here, before anything is signed, so every copy carries the same
+# signed bytes.
+strip "$WORK/bin/solidcraft" "$WORK/bin/solidcraft-cli"
+codesign --force --sign - --timestamp=none "$WORK/bin/solidcraft-cli" # runnable here (Apple silicon) until signed for good below
 
 # ---- SolidCraft.app ----------------------------------------------------------------------------
 echo "==> assembling $APP"
@@ -177,11 +275,23 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$WORK/bin/solidcraft" "$APP/Contents/MacOS/SolidCraft"
 # solidcraft-cli next to the app, as every other package has it: the agent chat starts it as the
 # agent's MCP server (`solidcraft-cli mcp --connect`) and looks for it beside the running program.
-cp "$WORK/bin/solidcraft-cli" "$APP/Contents/MacOS/solidcraft-cli"
+# It is the launcher (apps/solidcraft-cli/src/bundle_stub.rs), not a second engine: the launcher
+# starts this app's own executable as the CLI (`SolidCraft --cli …`), so the app holds one copy of
+# the engine (about 0.86 GB) instead of two (about 1.36 GB).
+cp "$WORK/bin/solidcraft-cli-bundle" "$APP/Contents/MacOS/solidcraft-cli"
 # Apple-compiled layered icon and older-macOS fallback (regeneration: assets/README.md).
 # Keep compiled resources so packaging also works on runners with older Xcode versions.
 cp "$ROOT/assets/icons/app/macos/exports/Assets.car" "$APP/Contents/Resources/Assets.car"
 cp "$ROOT/assets/icons/app/macos/exports/icon.icns" "$APP/Contents/Resources/SolidCraft.icns"
+# The file types' document icons (CFBundleTypeIconFile and UTTypeIconFile in Info.plist).
+for kind in part:Part assembly:Assembly drawing:Drawing drawing-template:DrawingTemplate; do
+  cp "$ROOT/assets/icons/documents/macos/exports/${kind%%:*}.icns" "$APP/Contents/Resources/${kind#*:}.icns"
+done
+# The crash symbol indexes, one per architecture, beside the stripped app (docs/crash-reports.md).
+if [ "$ARCH" = universal ]; then archs=(aarch64 x86_64); else archs=("$(arch_of "${TARGETS[0]}")"); fi
+for arch in "${archs[@]}"; do
+  cp "$CARGO_TARGET_DIR/${arch}-apple-darwin/release/solidcraft.sym.gz" "$APP/Contents/Resources/SolidCraft-$arch.sym.gz"
+done
 mkdir -p "$APP/Contents/Resources/Licenses"
 copy_docs "$APP/Contents/Resources/Licenses"
 sed -e "s/@VERSION@/$VERSION/g" -e "s/@SHORT_VERSION@/$SHORT_VERSION/g" "$ROOT/assets/platforms/macos/Info.plist.in" >"$APP/Contents/Info.plist"
@@ -248,6 +358,7 @@ rm -f "$DMG"
 # Check the image as a user gets it: mount it and look inside.
 MNT="$(mktemp -d)"
 hdiutil attach -readonly -nobrowse -mountpoint "$MNT" "$DMG"
+MOUNTED_MNT="$MNT"
 ls -la "$MNT" "$MNT/SolidCraft.app/Contents" "$MNT/SolidCraft.app/Contents/MacOS" "$MNT/SolidCraft.app/Contents/Resources"
 test -L "$MNT/Applications" && test "$(readlink "$MNT/Applications")" = /Applications
 # The window's look: Finder layout, background art and the volume icon.
@@ -263,15 +374,20 @@ test -s "$MNT/SolidCraft.app/Contents/Resources/SolidCraft.icns"
 cmp "$ROOT/assets/icons/app/macos/exports/icon.icns" "$MNT/SolidCraft.app/Contents/Resources/SolidCraft.icns"
 cmp "$ROOT/assets/icons/app/macos/exports/Assets.car" "$MNT/SolidCraft.app/Contents/Resources/Assets.car"
 cmp "$ROOT/assets/platforms/macos/README.txt" "$MNT/README.txt"
-case "$ARCH" in universal) WANT=(arm64 x86_64) ;; aarch64) WANT=(arm64) ;; *) WANT=(x86_64) ;; esac
-for arch in "${WANT[@]}"; do
-  lipo "$MNT/SolidCraft.app/Contents/MacOS/SolidCraft" -verify_arch "$arch"
+for app_bin in \
+  "$MNT/SolidCraft.app/Contents/MacOS/SolidCraft" \
+  "$MNT/SolidCraft.app/Contents/MacOS/solidcraft-cli" \
+  "$MNT/SolidCraft.app/Contents/PlugIns/SolidCraftThumbnail.appex/Contents/MacOS/solidcraft-thumbnail-extension" \
+  "$MNT/SolidCraft.app/Contents/PlugIns/SolidCraftPreview.appex/Contents/MacOS/solidcraft-preview-extension"; do
+  assert_macho_archs "$app_bin" "$ARCH"
 done
 test -s "$MNT/SolidCraft.app/Contents/Resources/Licenses/THIRD-PARTY-LICENSES.txt"
 # Not --strict: the mounted HFS volume adds Finder info, which strict verification rejects.
 codesign --verify --deep --verbose=2 "$MNT/SolidCraft.app"
-"$MNT/SolidCraft.app/Contents/MacOS/SolidCraft" --version
+smoke_version "$MNT/SolidCraft.app/Contents/MacOS/SolidCraft"
 hdiutil detach "$MNT"
+rmdir "$MNT" 2>/dev/null || true
+MOUNTED_MNT=""
 
 if [ -n "$SIGN_IDENTITY" ]; then
   sign_code "$DMG"
@@ -286,8 +402,11 @@ if [ "$NOTARIZE" = 1 ]; then
   spctl -a -t open --context context:primary-signature -vv "$DMG"
   MNT="$(mktemp -d)"
   hdiutil attach -readonly -nobrowse -mountpoint "$MNT" "$DMG"
+  MOUNTED_MNT="$MNT"
   spctl --assess --type execute --verbose=4 "$MNT/SolidCraft.app"
   hdiutil detach "$MNT"
+  rmdir "$MNT" 2>/dev/null || true
+  MOUNTED_MNT=""
 fi
 
 # ---- CLI ---------------------------------------------------------------------------------------
@@ -295,6 +414,7 @@ echo "==> building $CLI_ZIP"
 CLI_DIR="$WORK/solidcraft-cli-$VERSION-macos-$ARCH"
 mkdir -p "$CLI_DIR"
 cp "$WORK/bin/solidcraft-cli" "$CLI_DIR/"
+assert_macho_archs "$CLI_DIR/solidcraft-cli" "$ARCH"
 sign_code "$CLI_DIR/solidcraft-cli" "$MACOS_BUNDLE_ID.cli" "$SCRIPT_DIR/cli-entitlements.plist"
 copy_docs "$CLI_DIR"
 rm -f "$CLI_ZIP"
@@ -305,6 +425,6 @@ if [ "$NOTARIZE" = 1 ]; then
   notarize "$CLI_ZIP"
 fi
 
-"$WORK/bin/solidcraft-cli" --version
+smoke_version "$CLI_DIR/solidcraft-cli"
 echo "==> done"
 ls -lh "$DMG" "$CLI_ZIP"

@@ -64,6 +64,7 @@ use solidcore::SolidError;
 use crate::case::{CaseContext, CaseSource};
 use crate::runner::default_cases;
 use crate::{Case, HarnessError, Output, Rng, UnitDiff};
+use solidcore::math::det;
 
 /// The record of an op undefined upstream (not run).
 const REJECTED: f64 = -2.0;
@@ -1480,7 +1481,7 @@ fn gen_iso(rng: &mut Rng, k: &Kernel) -> Option<Inputs> {
             if r < 1.0e-6 * s {
                 return None;
             }
-            let a0 = pa[1].atan2(pa[0]);
+            let a0 = det::atan2(pa[1], pa[0]);
             let span = pick(rng, &[0.5, 1.0, 3.0, 6.0], 1.0);
             CurveIn::Circle {
                 c: [0.0, 0.0, pa[2]],
@@ -1910,6 +1911,31 @@ mod wr455_trim {
     /// somewhere has a support holding one). Likewise in `v`. The net's coordinates are
     /// divided by their weights (one rounding), the box's sides and diagonal take four more,
     /// the quotients and products four more: `gamma(16)` covers them and is applied once.
+    /// `now` against main's `was`, value for value: equal to the bit except at `moved`, where
+    /// they may differ by up to `bound`; returns the largest of those differences. The values
+    /// at `moved` are UV coordinates of the drop's pieces on a surface of revolution, which
+    /// tangency-labs/solidcraft#31931 moved: it reads an angle near the start of its polar
+    /// circle's span (or on a span under 0.1 rad) as that span's NURB parameter by a half-angle
+    /// form instead of a quadratic whose `cos(a) - 1` and `1 - cos(theta)` terms cancel. Both
+    /// forms are the same function in exact arithmetic; the quadratic's cancellation leaves an
+    /// error of about `2^-53 / a^2` relative in its root, so the earlier values carried it and
+    /// the new ones do not. Each caller bounds the 3D move these UV differences make, through
+    /// the net's partials ([`net_lipschitz`]), against the drop's tolerance.
+    fn equal_but_moved(now: &[f64], was: &[f64], moved: &[usize], bound: f64, what: &str) -> f64 {
+        assert_eq!(now.len(), was.len(), "{what}: length");
+        let mut most = 0.0_f64;
+        for (i, (a, b)) in now.iter().zip(was).enumerate() {
+            if moved.contains(&i) {
+                let d = (a - b).abs();
+                assert!(d <= bound, "{what}: value {i} moved {d:e}, past {bound:e}");
+                most = most.max(d);
+            } else {
+                assert_eq!(a.to_bits(), b.to_bits(), "{what}: value {i}: {a} vs {b}");
+            }
+        }
+        most
+    }
+
     fn net_lipschitz(net: &NurbSurface) -> (f64, f64) {
         let w = |c: &CPoint| if c.w == NOW { 1.0 } else { c.w };
         let cpts: Vec<CPoint> = net.cpts().into_iter().flatten().collect();
@@ -1925,7 +1951,7 @@ mod wr455_trim {
                 hi[a] = hi[a].max(x / wc);
             }
         }
-        let diag = (0..3).map(|a| (hi[a] - lo[a]).powi(2)).sum::<f64>().sqrt();
+        let diag = (0..3).map(|a| det::powi(hi[a] - lo[a], 2)).sum::<f64>().sqrt();
         let h_min = |knots: &[f64]| {
             knots
                 .windows(2)
@@ -2000,7 +2026,11 @@ mod wr455_trim {
     /// and it is at most 1.8e-6 long: a touch of the boundary at the curve's end, of no length at
     /// that tolerance, which the drop reports as no piece wherever the contact lies within
     /// `EFF_ZERO_SQRT / 100` of the end. Every other value of the record is main's, exactly
-    /// (PROVEN). Class: equal at tolerance; main's piece is a point set the new row lacks, but one
+    /// (PROVEN), but six V coordinates: the two lines' (each level in V) and the B-spline's
+    /// first two control points', which tangency-labs/solidcraft#31931's exact polar-to-NURB
+    /// reading of the torus's profile arc moves by 1.4e-13 to 3.4e-12 ([`equal_but_moved`]);
+    /// in 3D at most `|S_v|` times that, asserted under 1e-9 against the tolerance 9.43e-3.
+    /// Class: equal at tolerance; main's piece is a point set the new row lacks, but one
     /// shorter than the tolerance and on the boundary within it.
     #[test]
     fn wr455_trim0041_end_touch_is_one_contact() {
@@ -2025,7 +2055,15 @@ mod wr455_trim {
         let mut want = main.get(..40).unwrap().to_vec();
         want.extend_from_slice(main.get(58..).unwrap());
         want[3] = 3.0;
-        assert_eq!(r.rec, want, "trim0041: only the sliver is gone");
+        // only the sliver is gone, and #31931 moved six V coordinates
+        let dv = equal_but_moved(&r.rec, &want, &[8, 12, 26, 30, 44, 48], 4e-12, "trim0041");
+        let SurfaceKind::SurfOfRevolution(rev) = r.surface.kind() else {
+            panic!("a surface of revolution");
+        };
+        let (_, lv) = net_lipschitz(rev.base().gw_nurb().expect("the revolution's NURB"));
+        let moved_3d = lv * dv * (1.0 + gamma(4));
+        eprintln!("trim0041: V moved {dv:e}; |S_v| <= {lv:e}; 3D within {moved_3d:e}");
+        assert!(moved_3d < 1e-9 && moved_3d < r.tol, "{moved_3d}");
     }
 
     /// trim0248, a four-segment line near a torus over `t in [-1, 9]`, tolerance 1e-3: main's
@@ -2041,7 +2079,10 @@ mod wr455_trim {
     /// main's line lies within its own extent of main's B-spline's end, and the surface's partials
     /// are bounded over its whole net (`net_lipschitz`): every point of either row's curves is
     /// within `delta` (2.33e-4, asserted below 2.5e-4) in 3D of a point of the other's, against the
-    /// tolerance 1e-3. The two lines between are main's, exactly. The header's largest drop and
+    /// tolerance 1e-3. The two lines between are main's, exactly, but for their V (each is level
+    /// in V), which tangency-labs/solidcraft#31931's exact polar-to-NURB reading of the torus's
+    /// profile arc moves by 5.1e-13 and 1.0e-12 ([`equal_but_moved`]): in 3D at most `|S_v|`
+    /// times that, asserted under 1e-9. The header's largest drop and
     /// deviation are sampled measures of the drop (not certified): 0.0217914 and 9.9117e-4, both
     /// within 3e-8 of main's. Class: equal at tolerance.
     #[test]
@@ -2082,7 +2123,14 @@ mod wr455_trim {
         assert_eq!(main.get(16..18).unwrap(), [-1.0, old_start[0]]);
         assert_eq!(main.get(74..76).unwrap(), [old_end[0], 9.0]);
         assert_eq!(r.rec.get(..4).unwrap()[3], 3.0);
-        assert_eq!(r.rec.get(4..40).unwrap(), main.get(22..58).unwrap(), "the two lines");
+        // the two lines are main's, but for their V (each is level in V), which #31931 moved
+        let lines_dv = equal_but_moved(
+            r.rec.get(4..40).unwrap(),
+            main.get(22..58).unwrap(),
+            &[4, 8, 22, 26],
+            1.1e-12,
+            "the two lines",
+        );
         for (now, was) in [(r.rec[1], main[1]), (r.rec[2], main[2])] {
             assert!((now - was).abs() <= 3e-8, "{now} vs {was}");
         }
@@ -2138,5 +2186,8 @@ mod wr455_trim {
             r.tol
         );
         assert!(delta <= 2.5e-4 && delta < r.tol, "{delta}");
+        let lines_3d = lv * lines_dv * (1.0 + gamma(4));
+        eprintln!("trim0248: the lines V moved {lines_dv:e}; 3D within {lines_3d:e}");
+        assert!(lines_3d < 1e-9, "{lines_3d}");
     }
 }

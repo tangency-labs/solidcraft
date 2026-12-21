@@ -1,0 +1,755 @@
+//! A blend refused on its edges or corners, as data ([`BlendRefusal`], carried by
+//! [`crate::SolidError::BlendRefused`]), and the queries the refusals rest on: the tangent
+//! chain of edges ([`tangent_chain`], [`chains_among`]), the edge a blended edge runs on into
+//! ([`continuation`]), a round too small to change the part or to build ([`round_too_small`]),
+//! a variable round of a closed edge whose law ends at another radius ([`law_ends_apart`])
+//! or has a corner where the edge closes ([`law_corner_where_it_closes`])
+//! and a chamfer's or weld bead's setback below the body's resolution
+//! ([`setback_below_resolution`]).
+//!
+//! Not upstream (solidcore's). The chain follows the blend corner's own test of an edge
+//! running on tangentially at a vertex ([`continuing_edges`], the fork's
+//! `EndAtSmoothVertex`), and an edge has a blend where it has a blend edge use
+//! ([`edge::blend_edgeuse_or_why`]). No recursion.
+
+use crate::blend::blend_corner::end::continuing_edges;
+use crate::blend::fillet_executive::p1::{is_radius_supported, SUPPORTED_TOLERANCES};
+use crate::blend::fillet_standard_solver::p1::{FilletLaw, FilletLawKind};
+use crate::error::blend::BlendFailure;
+use crate::math::det;
+use crate::math::{rad_to_deg, Point3, Vec3, EFF_ZERO, EFF_ZERO_SQRT, PI};
+use crate::nurbs::b_spline_curve_n_lib::TrimMode;
+use crate::surface::implicit::Implicit;
+use crate::surface::recognise::analytic_of;
+use crate::surface::surface::p4::NoObject;
+use crate::surface::surface::p5::DropPointOptions;
+use crate::surface::surface::Surface;
+use crate::topology::edgeuse::p1 as eu1;
+use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
+use crate::topology::{edge, face, vertex, Brep, EdgeId, EdgeuseId, FaceId, VertexId};
+use crate::{EntityRef, Kernel, Result, SolidError};
+
+pub use crate::error::blend::{BlendRefusal, SetbackTooLongWhy, SetbackTooShortWhy};
+pub use crate::topology::edge::NotBlendable;
+
+const OP: &str = "blend::blend_refusal";
+
+/// The stations along an edge (fractions of its interval) where [`round_too_small`] takes
+/// the faces' turn: [`crate::topology::edgeuse::p2::is_tangent_sector`]'s, the kernel's
+/// tangency test of an edge.
+const STATIONS: [f64; 5] = [0.34, 0.78, 0.55, 0.12, 0.93];
+
+/// The edge uses round `vertex`, one per manifold edge there (its primary edge use).
+fn edgeuses_round(b: &Brep, vertex: VertexId) -> Result<Vec<EdgeuseId>> {
+    let mut out = Vec::new();
+    for e in vertex::edges(b, vertex, None)? {
+        if !edge::is_manifold(b, e)? {
+            continue;
+        }
+        if let Some(eu) = edge::primary_edgeuse(b, e)? {
+            out.push(eu);
+        }
+    }
+    Ok(out)
+}
+
+/// The edges `e` runs on into, tangentially and of its convexity, at each of its vertices
+/// (each with the vertex), within `tangency` radians; none for an edge without a blend
+/// edge use. `run_out`: leave out an edge a blend of `e` run on would run out of the part
+/// along, as the End does ([`continuing_edges`]); a tangent chain keeps it.
+fn runs_on_into(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    tangency: f64,
+    run_out: bool,
+) -> Result<Vec<(VertexId, EdgeId)>> {
+    let mut out = Vec::new();
+    let Some(fil_eu) = edge::blend_edgeuse(k, b, e)? else {
+        return Ok(out);
+    };
+    let start = edge::start_vertex(b, e)?;
+    let end = edge::end_vertex(b, e)?.filter(|&v| Some(v) != start); // a closed edge's one
+    for v in [start, end].into_iter().flatten() {
+        let round = edgeuses_round(b, v)?;
+        let found = continuing_edges(
+            k,
+            b,
+            v,
+            fil_eu,
+            &round,
+            rad_to_deg(tangency),
+            &[],
+            false,
+            run_out,
+        )?;
+        out.extend(found.into_iter().map(|f| (v, f)));
+    }
+    Ok(out)
+}
+
+/// Which tangent chain among `edges` each of them is on: one number per edge, the same for
+/// two edges exactly when a run of edges of `edges` joins them, each running on into the next
+/// at a vertex as in [`tangent_chain`] (an edge not in `edges` joins nothing). A closed
+/// rim's arcs are one chain.
+///
+/// # Errors
+/// Those of [`edge::blend_edgeuse`] and [`continuing_edges`].
+pub fn chains_among(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    tangency: f64,
+) -> Result<Vec<usize>> {
+    let mut chains: Vec<usize> = (0..edges.len()).collect();
+    let mut ends = Vec::new();
+    for &e in edges {
+        ends.push([edge::start_vertex(b, e)?, edge::end_vertex(b, e)?]);
+    }
+    for (i, &e) in edges.iter().enumerate() {
+        // only an edge sharing a vertex with another of them can run on into it
+        let meets = |(j, other): (usize, &[Option<VertexId>; 2])| {
+            let mine = ends.get(i).into_iter().flatten().flatten();
+            j != i && mine.into_iter().any(|v| other.contains(&Some(*v)))
+        };
+        if !ends.iter().enumerate().any(meets) {
+            continue;
+        }
+        for (_, f) in runs_on_into(k, b, e, tangency, false)? {
+            let Some(j) = edges.iter().position(|&x| x == f) else {
+                continue;
+            };
+            if let (Some(&keep), Some(&gone)) = (chains.get(i), chains.get(j)) {
+                for c in &mut chains {
+                    if *c == gone {
+                        *c = keep;
+                    }
+                }
+            }
+        }
+    }
+    Ok(chains)
+}
+
+/// The tangent chain of `edges`: `edges` (each once, in order), then every edge with a
+/// blend that one of them runs on into tangentially at a vertex, and so on until no more
+/// do. An edge runs on into another where the blend corner would end a blend of it
+/// there at a smooth vertex ([`continuing_edges`]): the other edge runs on along one of its
+/// faces, leaves the vertex opposite to it within `tangency` radians, has the same
+/// convexity (a round cannot pass from one side of the faces to the other), and its faces
+/// do not meet tangentially at the vertex. Whether a blend run on past the vertex would run
+/// out of the part (#2656) is the End's question, not the chain's. An edge without a blend
+/// edge use (a smooth edge, a lamina edge) ends the chain.
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for a tangency not finite or not in `(0, pi / 2)`; those of
+/// [`edge::blend_edgeuse`] and [`continuing_edges`].
+pub fn tangent_chain(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    tangency: f64,
+) -> Result<Vec<EdgeId>> {
+    if !(tangency > 0.0 && tangency < 0.5 * PI) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "a tangency angle between 0 and a right angle",
+        ));
+    }
+    let mut chain: Vec<EdgeId> = Vec::new();
+    for &e in edges {
+        b.edge(e)?;
+        if !chain.contains(&e) {
+            chain.push(e);
+        }
+    }
+    let mut next = 0;
+    while let Some(&e) = chain.get(next) {
+        next += 1;
+        for (_, f) in runs_on_into(k, b, e, tangency, false)? {
+            if !chain.contains(&f) && edge::blend_edgeuse(k, b, f)?.is_some() {
+                chain.push(f);
+            }
+        }
+    }
+    Ok(chain)
+}
+
+/// The first edge not in `edges` that one of them runs on into, as [`tangent_chain`] takes
+/// the next edge: the blended edge, the vertex and the edge it runs on into.
+///
+/// # Errors
+/// Those of [`tangent_chain`].
+pub fn continuation(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    tangency: f64,
+) -> Result<Option<(EdgeId, VertexId, EdgeId)>> {
+    for &e in edges {
+        for (v, f) in runs_on_into(k, b, e, tangency, true)? {
+            if !edges.contains(&f) && edge::blend_edgeuse(k, b, f)?.is_some() {
+                return Ok(Some((e, v, f)));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The first edge not in `blended` that `e` runs on into at its vertex `v`, as
+/// [`tangent_chain`] takes the next edge.
+///
+/// # Errors
+/// Those of [`tangent_chain`].
+pub fn continuation_at(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    v: VertexId,
+    tangency: f64,
+    blended: &[EdgeId],
+) -> Result<Option<EdgeId>> {
+    for (w, f) in runs_on_into(k, b, e, tangency, true)? {
+        if w == v && !blended.contains(&f) && edge::blend_edgeuse(k, b, f)?.is_some() {
+            return Ok(Some(f));
+        }
+    }
+    Ok(None)
+}
+
+/// Not upstream: [`continuation`] as [`tangent_chain`] takes the next edge, a run-on that would
+/// run out of the part kept (the End's question, which [`continuation`] asks): the first of
+/// `edges` that runs on at a vertex into an edge with a blend not among them, the edge a
+/// tangent chain of `edges` would blend with them there: the blended edge, the vertex and that
+/// edge.
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for a tangency not finite or not in `(0, pi / 2)`, as
+/// [`tangent_chain`]; those of its walk.
+pub fn chain_continuation(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    tangency: f64,
+) -> Result<Option<(EdgeId, VertexId, EdgeId)>> {
+    if !(tangency > 0.0 && tangency < 0.5 * PI) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "a tangency angle between 0 and a right angle",
+        ));
+    }
+    for &e in edges {
+        for (v, f) in runs_on_into(k, b, e, tangency, false)? {
+            if !edges.contains(&f) && edge::blend_edgeuse(k, b, f)?.is_some() {
+                return Ok(Some((e, v, f)));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Trimmed rational B-spline control polygon of `e` over its edge interval, returned only when
+/// every weight is strictly positive so the convex-hull property certifies that every point of
+/// `e` lies in `conv(pts)`.
+fn edge_control_polygon(k: &Kernel, b: &Brep, e: EdgeId, tol: f64) -> Result<Option<Vec<Point3>>> {
+    let Some(mut curve) = edge::curve(b, e)?.cloned() else {
+        return Ok(None);
+    };
+    let ivl = edge::interval(b, e)?;
+    let nat = curve.natural_interval();
+    if ivl.min() > nat.min() + EFF_ZERO || ivl.max() < nat.max() - EFF_ZERO {
+        let mut trim_ivl = ivl;
+        curve.trim_with_zone_tol(k, &mut trim_ivl, TrimMode::Silent, tol)?;
+    }
+    let Some(bs) = curve.bspline_part(k)? else {
+        return Ok(None);
+    };
+    let (pts, weights) = bs.control_polygon()?;
+    if pts.is_empty() || !weights.iter().all(|&w| w > 0.0 && w.is_finite()) {
+        return Ok(None);
+    }
+    Ok(Some(pts))
+}
+
+/// Whether the convex hull of `pts` (and therefore every point of a positive-weight rational
+/// B-spline curve with control polygon `pts`) is certified to lie within distance `r` of
+/// `wall_surface` (with model tolerance `tol`), without fixed-count sampling (#33398).
+///
+/// - For a plane, signed distance is affine so `max_i |n · (P_i - o)|` is exact on `conv(pts)`.
+/// - For a cylinder, cone, or sphere, signed outer distance `g(p)` is convex so `max_i g(P_i)`
+///   bounds `sup_{p ∈ conv(pts)} g(p)` from above, and `g(c) - ρ · sec(α)` bounds it from below
+///   where `B(c, ρ)` encloses `pts`.
+/// - For a torus or general surface, the enclosing ball `B(c, ρ)` certifies `dist(p, S) <= d(c, S) + ρ`.
+fn hull_within_wall_band(
+    k: &Kernel,
+    pts: &[Point3],
+    wall_surface: &Surface,
+    r: f64,
+    tol: f64,
+) -> Result<bool> {
+    let Some(&first) = pts.first() else {
+        return Ok(false);
+    };
+    let (mut lo, mut hi) = (first, first);
+    for &p in pts {
+        lo = Vec3::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
+        hi = Vec3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
+    }
+    let centre = (lo + hi) * 0.5;
+    let rho = pts
+        .iter()
+        .map(|&p| centre.distance(p))
+        .fold(0.0_f64, f64::max);
+    if let Some(rec) = analytic_of(k, wall_surface, tol)? {
+        let limit = r + if rec.exact { tol } else { 2.0 * tol };
+        return Ok(match rec.implicit {
+            Implicit::Plane { origin, normal } => {
+                pts.iter().all(|&p| (p - origin).dot(normal).abs() <= limit)
+            }
+            Implicit::Cone {
+                origin,
+                axis,
+                radius,
+                tan_angle,
+            } => {
+                let inv_sec = (1.0 + tan_angle * tan_angle).sqrt();
+                let signed_outer = |p: Point3| -> f64 {
+                    let v = p - origin;
+                    let h = v.dot(axis);
+                    let perp = (v - axis * h).length();
+                    perp - (radius + tan_angle * h)
+                };
+                let max_outer = pts
+                    .iter()
+                    .map(|&p| signed_outer(p))
+                    .fold(f64::NEG_INFINITY, f64::max);
+                let min_outer_lb = signed_outer(centre) - rho * inv_sec;
+                max_outer <= limit * inv_sec && min_outer_lb >= -limit * inv_sec
+            }
+            Implicit::Sphere {
+                centre: s_centre,
+                radius,
+            } => {
+                let max_outer = pts
+                    .iter()
+                    .map(|&p| p.distance(s_centre) - radius)
+                    .fold(f64::NEG_INFINITY, f64::max);
+                let min_outer_lb = centre.distance(s_centre) - radius - rho;
+                max_outer <= limit && min_outer_lb >= -limit
+            }
+            Implicit::Torus { .. } => rec.implicit.distance(centre) + rho <= limit,
+        });
+    }
+    let natural = wall_surface.natural_uv_domain_with_nurb(k)?;
+    let dropped =
+        wall_surface.drop_point::<NoObject>(k, centre, &natural, &DropPointOptions::default())?;
+    if !dropped.success {
+        return Ok(false);
+    }
+    let foot = wall_surface.evaluate_point(k, dropped.result_uv)?;
+    Ok(centre.distance(foot) + rho <= r + tol)
+}
+
+/// Unique face of `e` other than `shared` (returning `None` if `e` does not have exactly two
+/// distinct incident faces including `shared`).
+fn other_face_of_edge(b: &Brep, e: EdgeId, shared: FaceId) -> Result<Option<FaceId>> {
+    let faces = edge::faces(b, e, None)?;
+    if faces.len() != 2 || !faces.contains(&shared) {
+        return Ok(None);
+    }
+    Ok(faces.into_iter().find(|&f| f != shared))
+}
+
+/// Unpicked edges that tangentially bridge two distinct picked edges of `edges` at matching
+/// radii `radii`, where both picked edges' blends run out past their vertices into the bridge
+/// (`run_on_leaves_the_part`) and the entire bridge curve (certified via its positive-weight
+/// rational B-spline control polygon) lies within both arriving rounds' wall bands so the two
+/// rounds geometrically swallow it (#33398).
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for a tangency not finite or not in `(0, pi / 2)` or mismatched
+/// `edges`/`radii` lengths; those of [`edge::blend_edgeuse`], [`runs_on_into`], face/curve
+/// queries, and surface recognition.
+pub fn swallowed_tangent_bridges(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    radii: &[f64],
+    tangency: f64,
+) -> Result<Vec<(EdgeId, f64)>> {
+    struct Arrival {
+        vertex: VertexId,
+        edge: EdgeId,
+        radius: f64,
+    }
+    if !(tangency > 0.0 && tangency < 0.5 * PI) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "a tangency angle between 0 and a right angle",
+        ));
+    }
+    if edges.len() != radii.len() {
+        return Err(SolidError::invalid_input(
+            OP,
+            "one radius for each picked edge",
+        ));
+    }
+    let tol = b.tolerance();
+    let mut arrivals: Vec<(EdgeId, Vec<Arrival>)> = Vec::new();
+    for (&e, &r) in edges.iter().zip(radii.iter()) {
+        if !(r > 0.0 && r.is_finite()) {
+            continue;
+        }
+        let all = runs_on_into(k, b, e, tangency, false)?;
+        if all.is_empty() {
+            continue;
+        }
+        let capped = runs_on_into(k, b, e, tangency, true)?;
+        for (v, cand) in all {
+            if edges.contains(&cand) || capped.iter().any(|&(cv, cf)| cv == v && cf == cand) {
+                continue;
+            }
+            if edge::blend_edgeuse(k, b, cand)?.is_none() {
+                continue;
+            }
+            if let Some((_, list)) = arrivals.iter_mut().find(|(id, _)| *id == cand) {
+                if !list.iter().any(|a| a.vertex == v && a.edge == e) {
+                    list.push(Arrival {
+                        vertex: v,
+                        edge: e,
+                        radius: r,
+                    });
+                }
+            } else {
+                arrivals.push((
+                    cand,
+                    vec![Arrival {
+                        vertex: v,
+                        edge: e,
+                        radius: r,
+                    }],
+                ));
+            }
+        }
+    }
+    let mut bridges = Vec::new();
+    for (cand, list) in arrivals {
+        let (Some(sv), Some(ev)) = (edge::start_vertex(b, cand)?, edge::end_vertex(b, cand)?)
+        else {
+            continue;
+        };
+        if sv == ev {
+            continue;
+        }
+        let a0 = list.iter().find(|a| a.vertex == sv);
+        let a1 = list.iter().find(|a| a.vertex == ev);
+        let (Some(a0), Some(a1)) = (a0, a1) else {
+            continue;
+        };
+        if a0.edge == a1.edge || (a0.radius - a1.radius).abs() > tol {
+            continue;
+        }
+        let f_cand = edge::faces(b, cand, None)?;
+        let f_e0 = edge::faces(b, a0.edge, None)?;
+        let f_e1 = edge::faces(b, a1.edge, None)?;
+        let Some(&f_common) = f_cand.iter().find(|f| f_e0.contains(f) && f_e1.contains(f)) else {
+            continue;
+        };
+        let (Some(f_wall_0), Some(f_wall_1)) = (
+            other_face_of_edge(b, a0.edge, f_common)?,
+            other_face_of_edge(b, a1.edge, f_common)?,
+        ) else {
+            continue;
+        };
+        let (Some(s_wall_0), Some(s_wall_1)) = (
+            face::p2::surface(b, f_wall_0)?.cloned(),
+            face::p2::surface(b, f_wall_1)?.cloned(),
+        ) else {
+            continue;
+        };
+        let Some(pts) = edge_control_polygon(k, b, cand, tol)? else {
+            continue;
+        };
+        if hull_within_wall_band(k, &pts, &s_wall_0, a0.radius, tol)?
+            && hull_within_wall_band(k, &pts, &s_wall_1, a1.radius, tol)?
+        {
+            bridges.push((cand, a0.radius));
+        }
+    }
+    Ok(bridges)
+}
+
+/// [`BlendRefusal::RoundTooSmall`] for a circular round of `radius` on `e`, or `None` where
+/// it changes the part and the kernel builds it. Across an edge whose faces' normals turn
+/// by `turn`, a round of radius r lies `r (sec(turn / 2) - 1)` inside the sharp edge at its
+/// middle, the farthest it moves the part; below the edge's tolerance (at least the body's)
+/// the round is the edge itself to the model's accuracy. Its width across the faces, the
+/// chord `2 r sin(turn / 2)` between its edges, must be one the blend takes
+/// ([`is_radius_supported`]: eight times the body's tolerance, raised by one part in a
+/// million, as a chord of exactly that fails at some turns); a narrower round fails in the
+/// kernel, untyped or with no faces made. The turns are taken at the kernel's stations along
+/// the edge (those of its tangency test). The chord is taken at the least of them, where the
+/// round is narrowest. How far the round reaches is taken at the greatest (#31046): a round
+/// changes the part wherever it reaches past the tolerance, so on an edge whose crease fades
+/// to tangent (where two rounds meet) a round that stands well off the crease at its sharp
+/// end is not refused for lying on the edge where the crease fades. The refusal names the
+/// least turn. An edge whose faces turn by no more than the blend's tangency angle somewhere
+/// ([`edge::blend_edgeuse`]'s) is left to the blend, as is an edge without a blend edge use.
+///
+/// Its queries build the UV trim curves `e`'s edge uses lack and refit the edge's tolerance
+/// to them, so a caller that must leave a body as it is passes a copy (the session does).
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for a radius not finite and positive, or an edge use without
+/// a radial partner; those of [`edge::blend_edgeuse`] and the binormal evaluations.
+pub fn round_too_small(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    radius: f64,
+) -> Result<Option<BlendRefusal>> {
+    if !(radius.is_finite() && radius > 0.0) {
+        return Err(SolidError::invalid_input(OP, "a finite positive radius"));
+    }
+    let Some(eu) = edge::blend_edgeuse(k, b, e)? else {
+        return Ok(None);
+    };
+    let other = eu1::radial(b, eu)?
+        .ok_or_else(|| SolidError::invalid_input(OP, "a blend edge use without its radial"))?;
+    let interval = b.edge(e)?.interval;
+    let options = BinormalOptions::default();
+    let (mut turn, mut widest) = (PI, 0.0_f64);
+    for s in STATIONS {
+        let t = interval.evaluate(s);
+        let n0 = evaluate_binormal(k, b, eu, t, false, &options)?.face_normal;
+        let n1 = evaluate_binormal(k, b, other, t, false, &options)?.face_normal;
+        let here = n0.angle_between(n1)?;
+        if here < turn {
+            turn = here;
+        }
+        widest = widest.max(here);
+    }
+    // the blend's tangency angle: faces within it are tangent ([`edge::blend_edgeuse`])
+    let tangent = PI / 180.0 * (90.0 - edge::CREASE_ANGLE);
+    let reach = 1.0 / det::cos(0.5 * widest.max(turn)) - 1.0;
+    if turn <= tangent || !(reach.is_finite() && reach > 0.0) {
+        return Ok(None);
+    }
+    let tolerance = b.edge(e)?.tolerance.max(b.tolerance());
+    // the round's width across its faces, the chord between its two edges
+    let chord = 2.0 * det::sin(0.5 * turn);
+    let narrowest = SUPPORTED_TOLERANCES * b.tolerance() / chord * (1.0 + EFF_ZERO_SQRT);
+    if radius * reach >= tolerance && radius >= narrowest {
+        return Ok(None);
+    }
+    Ok(Some(BlendRefusal::RoundTooSmall {
+        edge: e,
+        turn,
+        tolerance,
+        smallest_radius: (tolerance / reach).max(narrowest),
+    }))
+}
+
+/// [`BlendRefusal::LawEndsApart`] for a variable round of `e` by `law`, or `None` where `e` is
+/// not closed or the law's two end balls are not shown apart by the body's intersection
+/// tolerance.
+///
+/// A closed edge's two ends are one vertex, so a variable round of it ends there twice: with a
+/// ball of the law's radius at the edge's start and with one of its radius at the edge's end.
+/// A closed blend meeting itself shares one section where its two balls are one within the
+/// body's intersection tolerance (the Join of `docs/generic-blend.md` §3.2, the gap
+/// [`crate::blend::blend_corner::join_within_xsect_tolerance_deg`] holds below it). Past that
+/// tolerance the vertex needs two radii at once, and no round has them.
+///
+/// The two balls are compared by a lower bound on how far apart their centres stand, so a law
+/// whose balls are one is never refused. Both balls touch the same face at the vertex, each
+/// centre its own radius off that face, and a point's distance to a face changes no faster than
+/// the point moves: the centres stand at least `|r0 - r1|` apart, whatever the angle between
+/// the faces. The bound is shrunk by the rounding of the two radii and their difference,
+/// sixteen `eps` of the larger radius (eight of each, without the sum's overflow), before it is
+/// compared with the tolerance. A law whose radii are not finite is left to the trace's own
+/// refusals.
+///
+/// # Errors
+/// Those of [`edge::is_closed`] and of the law's evaluation at the edge's ends.
+pub fn law_ends_apart(
+    k: &Kernel,
+    b: &Brep,
+    e: EdgeId,
+    law: &FilletLaw,
+) -> Result<Option<BlendRefusal>> {
+    if !edge::is_closed(b, e)? {
+        return Ok(None);
+    }
+    let interval = b.edge(e)?.interval;
+    let mut law = law.clone();
+    let start_radius = law.fillet_radius(interval.min(), &interval, false)?;
+    let end_radius = law.fillet_radius(interval.max(), &interval, false)?;
+    if !(start_radius.is_finite() && end_radius.is_finite()) {
+        return Ok(None);
+    }
+    let rounding = 16.0 * f64::EPSILON * start_radius.abs().max(end_radius.abs());
+    let apart = (start_radius - end_radius).abs() - rounding;
+    let tolerance = vertex::corner::xsect_tol_3d_of_brep(k, b);
+    Ok((apart >= tolerance).then_some(BlendRefusal::LawEndsApart {
+        edge: e,
+        start_radius,
+        end_radius,
+        tolerance,
+    }))
+}
+
+/// [`BlendRefusal::LawCornerWhereItCloses`] for a variable round of `e` by `law`, or `None`
+/// where `e` is not closed, the law is not a B-spline law (a linear law has one slope
+/// throughout), or its slopes at the edge's two ends are one (#24765).
+///
+/// A closed edge's start and end are one vertex, and the round has one ball there. Each end
+/// of the round is that ball's touch circle, tilted along the edge by the law's slope there
+/// (the envelope's `<p - c, c'> = -r r'`): where the slopes differ, the two ends are two
+/// circles of the ball, as at a corner of the law inside an edge, where the round is built as
+/// two pieces meeting on the ball (`blend::law_corners`). A round closing on itself is joined
+/// at its vertex in one section (the closed Join), so it has no such corner: where the two
+/// circles nearly coincide the join still builds, and where they do not the round can fail
+/// later, at the law's corners or its trim. So this refuses nothing by itself: it tells that
+/// the law has the corner (`solidcore_ops`' variable round gives it, with the failure as its
+/// cause, in place of a failure with no reason of its own).
+///
+/// The slopes are taken along the edge's length: the law's derivative at the edge map's two
+/// ends (from inside it), times the map's scale, times the edge's interval over its arc
+/// length, as the round reads the law along the edge's arc length (T-5031). A law with corners
+/// inside the edge, which the round reads in the edge's parameter, and an edge whose length
+/// cannot be measured take the law's slope over the edge curve's speed at each end. They differ as
+/// [`FilletLaw::corner_parameters`] tells a corner inside the edge: by more than `EFF_ZERO`
+/// of one plus their sizes, the same test, so a law smooth where the edge closes (a law
+/// rising and falling back with zero slope at both ends) never has this corner, and one that
+/// turns there has it as a turn inside the edge is taken for a corner.
+///
+/// # Errors
+/// Those of [`edge::is_closed`], of the edge's curve and of the evaluations.
+pub fn law_corner_where_it_closes(
+    k: &Kernel,
+    b: &Brep,
+    e: EdgeId,
+    law: &FilletLaw,
+) -> Result<Option<BlendRefusal>> {
+    if !edge::is_closed(b, e)? {
+        return Ok(None);
+    }
+    let FilletLawKind::BSpline { law_curve, .. } = &law.kind else {
+        return Ok(None);
+    };
+    let interval = b.edge(e)?.interval;
+    let map = law.edge_map;
+    let Some(curve) = edge::curve(b, e)? else {
+        return Ok(None); // an edge without a curve: the preparation refuses it
+    };
+    if !(interval.length() > 0.0 && map.length() > 0.0) {
+        return Ok(None); // the law's own evaluation refuses it
+    }
+    let scale = map.length() / interval.length();
+    // a law with corners inside the edge runs in the edge's parameter
+    // (`FilletLaw::along_arc_length`)
+    let length = if law.corner_parameters(&interval, false)?.is_empty() {
+        match curve.length(k, &interval, 1.0e-9 * (1.0 + interval.length())) {
+            Ok(l) => Some(l).filter(|l| *l > 0.0 && l.is_finite()),
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    // the law's slope along the edge's length at edge parameter `t`, law parameter `at`,
+    // from inside the edge
+    let slope = |t: f64, at: f64, from_left: bool| -> Result<f64> {
+        let law_d = law_curve.evaluate(at, 1, from_left, false)?;
+        let edge_d = curve.evaluate(k, t, 1, from_left, false)?;
+        let (Some(law_d), Some(edge_d)) = (law_d.get(1), edge_d.get(1)) else {
+            return Ok(f64::NAN);
+        };
+        // (T-5031) the law runs along the edge's arc length: its slope along the length is
+        // the same multiple of its own slope at both ends (`length` the edge's arc length);
+        // an edge with no length or no speed takes its speed at the end, as before
+        Ok(match length {
+            Some(l) => law_d.x * scale * interval.length() / l,
+            None => law_d.x * scale / edge_d.length(),
+        })
+    };
+    let start_slope = slope(interval.min(), map.min(), false)?;
+    let end_slope = slope(interval.max(), map.max(), true)?;
+    // (a NaN, from an edge with no speed at an end, is no corner shown: the trace's own
+    // refusals take that edge)
+    let turns =
+        (start_slope - end_slope).abs() > EFF_ZERO * (1.0 + start_slope.abs() + end_slope.abs());
+    Ok(turns.then_some(BlendRefusal::LawCornerWhereItCloses {
+        edge: e,
+        start_slope,
+        end_slope,
+    }))
+}
+
+/// [`BlendFailure::SizeBelowResolution`] of `op` at edge `id` for the first of `setbacks`
+/// below the smallest size a fillet builds on a body of `tolerance`
+/// ([`is_radius_supported`]: eight times the tolerance; NaN fails too): a setback is how far
+/// a rail or a toe lies from the edge along its face, whether it was given as a distance or
+/// computed from an angle or a chord, and one that small puts it on the edge within
+/// tolerance, a sliver. Shared by the chamfer's preparation and the weld bead (#21004,
+/// #21138), so a size refused by one is refused alike by the other.
+///
+/// # Errors
+///
+/// That refusal (class `InvalidInput`, status `SM_ERR_INVALID_INPUT`), naming the setback
+/// and the tolerance.
+#[track_caller]
+pub fn setback_below_resolution(
+    op: &'static str,
+    id: EdgeId,
+    setbacks: [f64; 2],
+    tolerance: f64,
+) -> Result<()> {
+    match setbacks
+        .into_iter()
+        .find(|&s| !is_radius_supported(s, tolerance))
+    {
+        None => Ok(()),
+        Some(size) => Err(SolidError::blend_at(
+            op,
+            BlendFailure::SizeBelowResolution { size, tolerance },
+            EntityRef::Edge(id),
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::surface::plane::Plane;
+
+    #[test]
+    fn hull_within_wall_band_rejects_interior_excursion_even_when_ends_and_mid_fit() {
+        let k = Kernel::new(&crate::kernel::KernelOptions::default());
+        // Plane y = 0, round radius r = 5.0.
+        let plane = Surface::from(Plane::from_normal(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        ));
+        // Control points whose endpoints and midpoint stay at y <= 1, while one interior control
+        // point leaves the r = 5 band (y = 8 > 5): must be rejected.
+        let excursion = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(1.0, 8.0, 0.0),
+            Point3::new(2.0, 0.5, 0.0),
+            Point3::new(3.0, 0.0, 0.0),
+        ];
+        assert!(!hull_within_wall_band(&k, &excursion, &plane, 5.0, 1e-5).unwrap());
+
+        // Control polygon entirely within y <= 3.3 <= 5.0: accepted.
+        let contained = [
+            Point3::new(0.0, 3.3, 0.0),
+            Point3::new(2.0, 0.0, 0.0),
+            Point3::new(5.5, 0.0, 0.0),
+        ];
+        assert!(hull_within_wall_band(&k, &contained, &plane, 5.0, 1e-5).unwrap());
+        // Same polygon at r = 2.0 (< 3.3): rejected.
+        assert!(!hull_within_wall_band(&k, &contained, &plane, 2.0, 1e-5).unwrap());
+    }
+}

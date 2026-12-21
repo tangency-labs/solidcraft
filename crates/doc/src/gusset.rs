@@ -3,9 +3,11 @@ use std::collections::BTreeMap;
 
 use crate::expr::{Kind, Value};
 use crate::{DocError, Document, Expr, Feature, FeatureKind, ModelState, PlaneRef, Result};
+use cad_values::Plane;
 use serde::{Deserialize, Serialize};
-use solidcore_record::Plane;
-use solidcraft_kernel::services::frame_gusset as geometry;
+use solidcraft_feature_frames::frame_data::{self as geometry, SupportData};
+use solidcraft_feature_frames::frames_api::GussetFailure;
+use solidcraft_kernel::KernelError;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 #[serde(deny_unknown_fields)]
@@ -54,7 +56,7 @@ const MAX_LOOPS: usize = 4096;
 const MAX_PIECES: usize = 65536;
 
 /// Resolve the certified support and reconstruct its finite material from trimmed face loops.
-fn face(doc: &Document, st: &ModelState, f: &Feature, support: &Support) -> Result<geometry::Support> {
+fn face(doc: &Document, st: &ModelState, f: &Feature, support: &Support) -> Result<SupportData> {
     let PlaneRef::Face { anchor: Some(anchor), .. } = &support.plane else { return Err(invalid("gusset support must be an attached face")) };
     if member(doc, st, &support.plane)? != support.member {
         return Err(invalid("gusset support's member identity changed"));
@@ -68,24 +70,27 @@ fn face(doc: &Document, st: &ModelState, f: &Feature, support: &Support) -> Resu
     let to_author = anchor.source_to_author(doc, f.component, body)?;
     let to_source = crate::mat_inverse(&to_author).ok_or_else(|| invalid("gusset support placement is not invertible"))?;
     let tolerance = body.body.planar_edges_tolerance().clamp(1e-9, 1e-3);
-    let record = body.body.record();
+    let topology = body.body.topology();
     let mut source: Option<Plane> = None;
     let mut faces = Vec::new();
     for index in indices {
         let face_plane = body.body.planar_face(index).ok_or_else(|| invalid("gusset support face must be planar"))?;
-        let face_plane = geometry::support_plane(source.as_ref(), &face_plane, body.body.size(), tolerance).map_err(geometry_error)?;
+        let face_plane = solidcraft_feature_frames::frames_route::gusset_support_plane(source.as_ref(), &face_plane, body.body.size(), tolerance)
+            .map_err(geometry_error)?;
         source = Some(face_plane);
-        let face = record.faces.get(index).ok_or_else(|| invalid("gusset support face disappeared"))?;
-        if face.loops.len() > MAX_LOOPS {
+        let face_loops = topology.face_loops(index).ok_or_else(|| invalid("gusset support face disappeared"))?;
+        if face_loops.len() > MAX_LOOPS {
             return Err(invalid("gusset support face has too many loops"));
         }
         let mut loops = Vec::new();
-        for l in &face.loops {
+        // One budget for the big spline nets of all the face's loops.
+        let mut nets = solidcraft_kernel::projection::NET_WORK;
+        for l in &face_loops {
             // A vertex loop (a pole) bounds no area.
-            let solidcore_record::brep::Loop::Edges { edges } = l else { continue };
-            let ids: Vec<usize> = edges.iter().map(|e| e.edge as usize).collect();
+            let solidcraft_kernel::api::topology::TopoLoop::Edges(edges) = l else { continue };
+            let ids: Vec<usize> = edges.iter().map(|&(edge, _)| edge as usize).collect();
             let mut segs = Vec::new();
-            for pieces in body.body.planar_edges(&face_plane, &ids) {
+            for pieces in body.body.planar_edges_within(&face_plane, &ids, &mut nets) {
                 let pieces = pieces.ok_or_else(|| invalid("gusset support face has an edge that can't be read exactly"))?;
                 for piece in pieces {
                     let crate::kernel::PlanarPiece::Seg(seg) = piece else {
@@ -102,13 +107,15 @@ fn face(doc: &Document, st: &ModelState, f: &Feature, support: &Support) -> Resu
         faces.push(loops);
     }
     let source = source.ok_or_else(|| invalid("gusset support has no material"))?;
-    geometry::support(&geometry::SupportFrames { plane, source, to_source, to_author, tolerance }, &faces).map_err(geometry_error)
+    solidcraft_feature_frames::frames_route::gusset_support(&geometry::SupportFrames { plane, source, to_source, to_author, tolerance }, &faces)
+        .map_err(geometry_error)
 }
 
 /// Bound geometry inputs; signed offsets share the size limit but need no positive minimum.
-fn length(v: f64, positive: bool) -> Result<f64> {
+/// `refusal` says so for the feature.
+pub(crate) fn length(v: f64, positive: bool, refusal: &str) -> Result<f64> {
     if !v.is_finite() || v.abs() > 1e6 || (positive && v < 0.01) {
-        return Err(invalid("gusset sizes must be 0.01…1e6 mm; offsets must be finite and within 1e6 mm"));
+        return Err(invalid(refusal));
     }
     Ok(v)
 }
@@ -123,7 +130,8 @@ pub(crate) fn evaluate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featu
         return Err(invalid("select two different support faces"));
     }
     let (a, b) = (face(doc, st, f, a)?, face(doc, st, f, b)?);
-    let value = |e: &Expr, positive| length(crate::eval::val(vals, e, Kind::Length)?, positive);
+    let refusal = "gusset sizes must be 0.01…1e6 mm; offsets must be finite and within 1e6 mm";
+    let value = |e: &Expr, positive| length(crate::eval::val(vals, e, Kind::Length)?, positive, refusal);
     let dimensions = geometry::Dimensions {
         leg1: value(leg1, true)?,
         leg2: value(leg2, true)?,
@@ -137,7 +145,7 @@ pub(crate) fn evaluate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featu
         Placement::Positive => geometry::Placement::Positive,
         Placement::Negative => geometry::Placement::Negative,
     };
-    let prepared = geometry::prepare([&a, &b], dimensions, placement).map_err(geometry_error)?;
+    let prepared = solidcraft_feature_frames::frames_route::gusset_prepare([&a, &b], dimensions, placement).map_err(geometry_error)?;
     let mut bodies = solidcraft_kernel::extrude(&prepared.plane, &[prepared.profile], prepared.start, prepared.end)?;
     let body = bodies.pop().filter(|_| bodies.is_empty()).ok_or_else(|| invalid("gusset must be one solid"))?;
     let name = gusset_name(st, f);
@@ -145,17 +153,11 @@ pub(crate) fn evaluate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featu
     Ok(())
 }
 
-fn geometry_error(error: solidcraft_kernel::services::Error) -> DocError {
+/// The kernel's refusal in its words, or its error as the application's.
+fn geometry_error(error: GussetFailure<KernelError>) -> DocError {
     match error {
-        solidcraft_kernel::services::Error::Refused { reason, .. } | solidcraft_kernel::services::Error::Unsupported(reason) => invalid(reason),
-        solidcraft_kernel::services::Error::Argument | solidcraft_kernel::services::Error::Profile(_) => {
-            solidcraft_kernel::KernelError::Invalid(error.to_string()).into()
-        }
-        solidcraft_kernel::services::Error::Internal(message) => solidcraft_kernel::KernelError::Internal(message).into(),
-        error @ solidcraft_kernel::services::Error::Invariant { defect: true, .. } => {
-            solidcraft_kernel::KernelError::Internal(error.to_string()).into()
-        }
-        other => solidcraft_kernel::KernelError::Failed(other.to_string()).into(),
+        GussetFailure::Refused(reason) => invalid(reason),
+        GussetFailure::Kernel(e) => e.into(),
     }
 }
 
@@ -164,11 +166,12 @@ fn gusset_name(st: &mut ModelState, f: &Feature) -> String {
     if f.body_names.first().is_some_and(|n| !n.is_empty()) {
         return crate::eval::new_name(st, f, 0);
     }
-    let base = "Gusset";
-    // Not a name the design keeps for a suppressed feature or a rename (#4302, #4957).
+    free_name(st, |i| if i == 1 { "Gusset".into() } else { format!("Gusset ({i})") })
+}
+
+/// The first of `name(1)`, `name(2)`… no body has and the design doesn't keep for a suppressed
+/// feature or a rename (#4302, #4957).
+pub(crate) fn free_name(st: &ModelState, name: impl Fn(usize) -> String) -> String {
     let tries = st.bodies.len() + st.reserved_body_names.len() + 2;
-    (1..=tries)
-        .map(|i| if i == 1 { base.to_string() } else { format!("{base} ({i})") })
-        .find(|n| st.body(n).is_none() && !st.reserved_body_names.contains(n))
-        .unwrap_or_else(|| base.to_string())
+    (1..=tries).map(&name).find(|n| st.body(n).is_none() && !st.reserved_body_names.contains(n)).unwrap_or_else(|| name(1))
 }

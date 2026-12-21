@@ -2,16 +2,16 @@
 //! D6 clips hatch centre-lines and dot centres; explicit physical pen width
 //! paints lines and filled circular dots. No zero becomes a degenerate stroke.
 
-use solidcore_record::{Seg2, Vec2};
+use cad_values::{Seg2, Vec2};
 use solidcraft_doc::drawing::{Drawing, FillPaint, ResolvedSketchFill};
 use solidcraft_doc::ids;
 use solidcraft_geom::paper::{GridItem, Group, Item, MAX_RECORDS, ObjectKind, Piece, Scene};
-use solidcraft_kernel::services::profile::Mark;
+use solidcraft_kernel::hatch::Mark;
 
 use crate::Result;
 
 fn dot_item(at: Vec2, width: f64) -> std::result::Result<Item, String> {
-    let region = solidcraft_kernel::services::profile::dot_region(at, width)
+    let region = solidcraft_kernel::hatch::dot_region(at, width)
         .ok_or_else(|| "pen width cannot represent a finite positive filled disk at the dot centre".to_string())?;
     let item = Item::Fill { region };
     let scene = Scene::new(Vec2::new(1.0, 1.0), vec![Group { object: 1, kind: ObjectKind::Fill, items: vec![item.clone()] }]);
@@ -67,7 +67,13 @@ pub fn paper_group(drawing: &Drawing, resolved: &ResolvedSketchFill) -> Result<G
         FillPaint::Solid => group.items.push(Item::Fill { region: resolved.region.clone() }),
         FillPaint::Hatch { pattern, pen_width_mm } => {
             let pattern = drawing.hatch_pattern(*pattern).ok_or_else(|| error("pattern snapshot does not exist".into()))?;
-            let marks = pattern.pattern.marks(&resolved.region).map_err(|e| error(e.to_string()))?;
+            // The hatcher takes a boundary of straight sides or of circles, not both: one that mixes
+            // them (a rectangle with a round hole) is followed by straight sides, as a section's is.
+            let mut segs = resolved.region.loops().flat_map(|ring| &ring.segs);
+            let first_is_line = segs.next().is_some_and(|seg| matches!(seg, Seg2::Line { .. }));
+            let mixed = segs.any(|seg| matches!(seg, Seg2::Line { .. }) != first_is_line);
+            let followed = mixed.then(|| crate::drawing_view::polygonal(&resolved.region));
+            let marks = pattern.pattern.marks(followed.as_ref().unwrap_or(&resolved.region)).map_err(|e| error(e.to_string()))?;
             // Count the complete result before growing paper item storage. D6's
             // 40,000-mark cap does not by itself bound four-record filled dots.
             let records = marks.iter().try_fold(1usize, |count, mark| {

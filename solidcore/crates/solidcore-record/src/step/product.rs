@@ -256,8 +256,12 @@ pub enum Transformation {
     /// `rep_2`'s units).
     ///
     /// `item_1` is always the item of `rep_1` and `item_2` that of `rep_2`. A file that lists
-    /// `transform_item_1` in `rep_2`'s items and `transform_item_2` in `rep_1`'s (a
-    /// non-conformant writing some exporters use) has its two items swapped on reading.
+    /// `transform_item_1` in `rep_2`'s items alone, or `transform_item_2` in `rep_1`'s alone (a
+    /// non-conformant writing some exporters use), has its two items swapped on reading, unless
+    /// the other item is listed alone on the same side. A side's items are those its
+    /// representation and the representations plainly linked to it (relationships without a
+    /// transformation) list. An item both sides list (one identity placement shared by every
+    /// representation) says nothing either way.
     Items {
         /// The entity id.
         entity: u64,
@@ -471,6 +475,52 @@ fn link_params(e: &Entity) -> Option<(Option<&Param>, Option<&Param>, Option<&Pa
     }
 }
 
+/// For each representation (index into `representations`), a representative of its group:
+/// representations joined by relationships without a transformation (a part's shape
+/// representation and the B-rep representation it links to) describe one shape, so an item one
+/// of them lists is listed by the whole group. Relationships that cannot be read are left out
+/// here; reading them reports why. Linear in the relationships (union-find with path halving).
+fn plain_link_groups(
+    ex: &Exchange,
+    link_ids: &[u64],
+    rep_index: &BTreeMap<u64, usize>,
+    count: usize,
+) -> Vec<usize> {
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        loop {
+            let Some(&p) = parent.get(i) else { return i };
+            if p == i {
+                return i;
+            }
+            let grand = parent.get(p).copied().unwrap_or(p);
+            if let Some(slot) = parent.get_mut(i) {
+                *slot = grand;
+            }
+            i = grand;
+        }
+    }
+    let mut parent: Vec<usize> = (0..count).collect();
+    for &id in link_ids {
+        let Some((r1, r2, None)) = ex.get(id).and_then(link_params) else {
+            continue;
+        };
+        let index = |p: Option<&Param>| {
+            p.and_then(Param::as_ref_id)
+                .and_then(|r| rep_index.get(&r).copied())
+        };
+        let (Some(a), Some(b)) = (index(r1), index(r2)) else {
+            continue;
+        };
+        let (a, b) = (root(&mut parent, a), root(&mut parent, b));
+        if a != b
+            && let Some(slot) = parent.get_mut(a)
+        {
+            *slot = b;
+        }
+    }
+    (0..count).map(|i| root(&mut parent, i)).collect()
+}
+
 /// An optional direction of an operator: `$` or `*` is none.
 fn optional_direction(reader: &Reader<'_>, p: Option<&Param>, what: &str) -> R<Option<P3>> {
     match p {
@@ -492,6 +542,33 @@ fn optional_scale(p: Option<&Param>, what: &str) -> R<Option<f64>> {
     }
 }
 
+/// The attributes of a `CARTESIAN_TRANSFORMATION_OPERATOR_3D` (or `_NON_UNIFORM`) from `axis1`
+/// on: `axis1, axis2, local_origin, scale, axis3` (then `scale2, scale3`).
+///
+/// Writers put one, two or three labels before them. The operator inherits a name from
+/// `representation_item` and a name and an optional description from
+/// `functionally_defined_transformation` (ISO 10303-43). Most files write a name and the
+/// description (`'','',#1,...`); some write the name only (`'',#1,...`), and some all three
+/// (`'','','',#1,...`, as cadmpeg writes them). The second parameter says which: a reference is
+/// `axis1`, anything else the description. When it is unset (`$` or `*`), the count says: the
+/// form without the description has one parameter fewer. A form one parameter longer whose third
+/// parameter is not a reference either has all three labels.
+pub fn operator_attributes(e: &Entity) -> &[Param] {
+    let p = e.params();
+    let with_description = if e.name().ends_with("NON_UNIFORM") {
+        9
+    } else {
+        7
+    };
+    let labels = match p.get(1) {
+        Some(Param::Ref(_)) => 1,
+        Some(Param::Null | Param::Derived) if p.len() + 1 == with_description => 1,
+        _ if p.len() == with_description + 1 && !matches!(p.get(2), Some(Param::Ref(_))) => 3,
+        _ => 2,
+    };
+    p.get(labels..).unwrap_or_default()
+}
+
 /// A placement or a transformation operator, in `units`.
 fn frame(ex: &Exchange, id: u64, units: Units) -> R<Frame> {
     let e = entity(ex, id)?;
@@ -499,21 +576,21 @@ fn frame(ex: &Exchange, id: u64, units: Units) -> R<Frame> {
     match e.name() {
         "CARTESIAN_TRANSFORMATION_OPERATOR_3D"
         | "CARTESIAN_TRANSFORMATION_OPERATOR_3D_NON_UNIFORM" => {
-            let p = e.params();
+            let p = operator_attributes(e);
             let non_uniform = e.name().ends_with("NON_UNIFORM");
             Ok(Frame::Operator(Operator {
-                axis1: optional_direction(&reader, p.get(2), "operator axis1")?,
-                axis2: optional_direction(&reader, p.get(3), "operator axis2")?,
-                origin: reader.point(reference(p.get(4), "operator origin")?)?,
-                scale: optional_scale(p.get(5), "operator scale")?,
-                axis3: optional_direction(&reader, p.get(6), "operator axis3")?,
+                axis1: optional_direction(&reader, p.first(), "operator axis1")?,
+                axis2: optional_direction(&reader, p.get(1), "operator axis2")?,
+                origin: reader.point(reference(p.get(2), "operator origin")?)?,
+                scale: optional_scale(p.get(3), "operator scale")?,
+                axis3: optional_direction(&reader, p.get(4), "operator axis3")?,
                 scale2: if non_uniform {
-                    optional_scale(p.get(7), "operator scale2")?
+                    optional_scale(p.get(5), "operator scale2")?
                 } else {
                     None
                 },
                 scale3: if non_uniform {
-                    optional_scale(p.get(8), "operator scale3")?
+                    optional_scale(p.get(6), "operator scale3")?
                 } else {
                     None
                 },
@@ -911,6 +988,16 @@ pub fn read(ex: &Exchange) -> R<ProductStructure> {
             .get(r)
             .map_or_else(Units::default, |r| r.units.units)
     };
+    // Which groups of plainly linked representations list each item, to tell whose a
+    // transformation's items are (as the kernel's reader does with a representation's closure).
+    let group = plain_link_groups(ex, &link_ids, &rep_index, out.representations.len());
+    let group_of = |r: usize| group.get(r).copied().unwrap_or(r);
+    let mut listed: BTreeMap<u64, BTreeSet<usize>> = BTreeMap::new();
+    for (r, representation) in out.representations.iter().enumerate() {
+        for item in &representation.items {
+            listed.entry(item.entity).or_default().insert(group_of(r));
+        }
+    }
     let mut links: BTreeMap<u64, usize> = BTreeMap::new();
     for id in link_ids {
         let e = entity(ex, id)?;
@@ -942,14 +1029,24 @@ pub fn read(ex: &Exchange) -> R<ProductStructure> {
             let written_1 = reference(p.get(2), "transform item 1")?;
             let written_2 = reference(p.get(3), "transform item 2")?;
             // Some exporters write the items the other way round from the representations
-            // (`transform_item_1` listed in `rep_2`); where the items live decides.
+            // (`transform_item_1` listed in `rep_2`); where the items live decides, counting
+            // what the representations plainly linked to each side list. Only an item one side
+            // lists alone says whose it is: HOOPS Exchange (Onshape's exports) lists one
+            // identity placement in every representation, and a file may list both items in
+            // the assembly, which is the usual order.
             let holds = |r: usize, item: u64| {
-                out.representations
-                    .get(r)
-                    .is_some_and(|r| r.items.iter().any(|i| i.entity == item))
+                listed
+                    .get(&item)
+                    .is_some_and(|groups| groups.contains(&group_of(r)))
             };
-            let swapped = (holds(rep_2, written_1) && !holds(rep_1, written_1))
-                || (holds(rep_1, written_2) && !holds(rep_2, written_2));
+            let only = |item: u64| match (holds(rep_1, item), holds(rep_2, item)) {
+                (true, false) => Some(1),
+                (false, true) => Some(2),
+                _ => None,
+            };
+            let (side_1, side_2) = (only(written_1), only(written_2));
+            let swapped = (side_1 == Some(2) && side_2 != Some(2))
+                || (side_2 == Some(1) && side_1 != Some(1));
             let (item_1, item_2) = if swapped {
                 (written_2, written_1)
             } else {

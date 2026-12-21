@@ -13,6 +13,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use solidcraft_engine::doc::TimelineGroup;
+use solidcraft_engine::doc::ids::ObjectId;
 
 use super::{TimelineItem, group_path, sketches_key};
 use crate::SolveApp;
@@ -22,7 +23,7 @@ use crate::timeline::{TimelineKind, icon_of};
 /// A feature as its row draws it: id, name, icon, suppressed, type name and kind.
 pub(super) type FeatureInfo = (u64, String, &'static str, bool, &'static str, TimelineKind);
 
-/// What a plan was built from, including the projection display preference. The design changes
+/// What a plan was built from. The design changes
 /// through commands, which count the session's revision up; the marker and the counts guard
 /// edits made in place without one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,8 +34,9 @@ struct PlanKey {
     marker: Option<usize>,
     features: usize,
     groups: usize,
-    project_link_tools: bool,
     under_feature: bool,
+    show_hidden: bool,
+    sketch_contents: bool,
 }
 
 impl PlanKey {
@@ -47,8 +49,9 @@ impl PlanKey {
             marker: doc.marker,
             features: doc.features.len(),
             groups: doc.timeline_groups.len(),
-            project_link_tools: app.ui.project_link_tools,
             under_feature,
+            show_hidden: app.tree.history_show_hidden,
+            sketch_contents: app.preferences.history_sketch_contents,
         }
     }
 }
@@ -57,13 +60,13 @@ impl PlanKey {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Folds {
     /// Folders closed by the person, by id.
-    closed: HashSet<u64>,
+    closed: HashSet<ObjectId>,
     /// Features whose listed sketches are shown.
     open_hosts: BTreeSet<u64>,
 }
 
 impl Folds {
-    pub(super) fn is_closed(&self, group: u64) -> bool {
+    pub(super) fn is_closed(&self, group: ObjectId) -> bool {
         self.closed.contains(&group)
     }
 }
@@ -72,16 +75,22 @@ pub(super) struct RowPlan {
     key: PlanKey,
     pub features: Vec<FeatureInfo>,
     pub groups: Vec<TimelineGroup>,
+    /// By timeline position: whether the feature's component has its history hidden (#10393, #22211).
+    pub hidden: Vec<bool>,
+    /// By folder index: whether the folder is hidden because all its features are hidden and it
+    /// holds no joints (own or nested).
+    pub hidden_groups: Vec<bool>,
     /// The rows to draw (`drawn_rows`).
     pub rows: HistoryRows,
     /// Each feature id's first timeline position.
     index_of: HashMap<u64, usize>,
     /// The folder each feature is in (`group_for`), by timeline position.
-    pub group_of: Vec<Option<u64>>,
-    /// Whether the sketch at each timeline position has patterns or projections to fold.
+    pub group_of: Vec<Option<ObjectId>>,
+    /// Whether the sketch at each timeline position has patterns or groups to fold, or
+    /// projections with "Show sketch contents" on.
     pub has_patterns: Vec<bool>,
     /// The first folder with each id: the one `groups.iter().find` would give.
-    by_id: HashMap<u64, usize>,
+    by_id: HashMap<ObjectId, usize>,
     /// By folder index: its nesting depth.
     pub depth: Vec<usize>,
     /// By folder index: the position of its first own or nested feature.
@@ -102,7 +111,7 @@ pub(super) struct RowPlan {
     /// By folder index: its own and nested folders' joints.
     pub joints: Vec<Vec<u64>>,
     /// Each folder and parent id, with its fold key in `history_folds`.
-    fold_keys: Vec<(u64, String)>,
+    fold_keys: Vec<(ObjectId, String)>,
     /// Features with sketches listed under them, and their fold keys.
     host_keys: Vec<(u64, String)>,
 }
@@ -137,9 +146,22 @@ impl RowPlan {
                 )
             })
             .collect();
+        let hides = !app.tree.history_show_hidden && doc.components.iter().any(|c| c.history_hidden);
+        let hidden: Vec<bool> = doc.features.iter().map(|feature| hides && doc.component_history_hidden(feature.component)).collect();
         let groups = doc.timeline_groups.clone();
         let rows = if under_feature {
-            let listed: Vec<HistoryFeature> = doc.features.iter().map(HistoryFeature::of).collect();
+            let listed: Vec<HistoryFeature> = doc
+                .features
+                .iter()
+                .enumerate()
+                .map(|(index, feature)| {
+                    if hidden.get(index).copied().unwrap_or(false) {
+                        HistoryFeature { id: feature.id, sketch: false, inputs: Vec::new() }
+                    } else {
+                        HistoryFeature::of(feature)
+                    }
+                })
+                .collect();
             crate::history_rows::rows(&listed, &groups, doc.marker, true)
         } else {
             let sketch = |feature: &solidcraft_engine::doc::Feature| matches!(feature.kind, solidcraft_engine::doc::FeatureKind::Sketch { .. });
@@ -151,7 +173,7 @@ impl RowPlan {
         }
         let mut by_id = HashMap::with_capacity(groups.len());
         let mut member_of = HashMap::new();
-        let mut children: HashMap<u64, Vec<usize>> = HashMap::new();
+        let mut children: HashMap<ObjectId, Vec<usize>> = HashMap::new();
         for (index, group) in groups.iter().enumerate() {
             by_id.entry(group.id).or_insert(index);
             for feature in &group.features {
@@ -161,20 +183,22 @@ impl RowPlan {
                 children.entry(parent).or_default().push(index);
             }
         }
-        let group_of: Vec<Option<u64>> = features.iter().map(|feature| member_of.get(&feature.0).copied()).collect();
+        let group_of: Vec<Option<ObjectId>> = features.iter().map(|feature| member_of.get(&feature.0).copied()).collect();
         // `doc.sketch(id)` reads the first feature with the id.
+        let links = app.preferences.history_sketch_contents;
         let has_patterns = features
             .iter()
             .map(|feature| {
                 index_of.get(&feature.0).and_then(|index| doc.features.get(*index)).is_some_and(
-                    |feature| matches!(&feature.kind, solidcraft_engine::doc::FeatureKind::Sketch { sketch, .. } if !sketch.patterns.is_empty() || (app.ui.project_link_tools && sketch.links.iter().any(crate::sketch_link_tree::listed))),
+                    |feature| matches!(&feature.kind, solidcraft_engine::doc::FeatureKind::Sketch { sketch, .. } if !sketch.patterns.is_empty() || !sketch.groups.is_empty() || (links && sketch.links.iter().any(crate::sketch_link_tree::listed))),
                 )
             })
             .collect();
         // A parent that is no folder (any more) is still looked up by its key, as before.
-        let fold_ids: BTreeSet<u64> = groups.iter().flat_map(|group| [Some(group.id), group.parent]).flatten().collect();
+        let fold_ids: BTreeSet<ObjectId> = groups.iter().flat_map(|group| [Some(group.id), group.parent]).flatten().collect();
         let mut plan = Self {
             key: PlanKey::of(app, under_feature),
+            hidden_groups: Vec::new(),
             index_of,
             group_of,
             has_patterns,
@@ -189,7 +213,13 @@ impl RowPlan {
             contents: Vec::new(),
             joints: Vec::new(),
             fold_keys: fold_ids.into_iter().map(|id| (id, format!("{}{id}", crate::timeline_folders::KEY))).collect(),
-            host_keys: rows.rows.iter().filter(|row| !row.listed.is_empty()).map(|row| (row.feature, sketches_key(row.feature))).collect(),
+            host_keys: rows
+                .rows
+                .iter()
+                .filter(|row| !hidden.get(row.index).copied().unwrap_or(false) && !row.listed.is_empty())
+                .map(|row| (row.feature, sketches_key(row.feature)))
+                .collect(),
+            hidden,
             features,
             groups,
             rows,
@@ -198,11 +228,17 @@ impl RowPlan {
         plan
     }
 
+    /// Whether the feature at timeline position `index` is hidden by its component's `history_hidden`
+    /// flag (#10393, #22211).
+    pub(super) fn is_hidden(&self, index: usize) -> bool {
+        self.hidden.get(index).copied().unwrap_or(false)
+    }
+
     /// The folders' depths, extents, header places and contents.
-    fn place_folders(&mut self, children: &HashMap<u64, Vec<usize>>) {
+    fn place_folders(&mut self, children: &HashMap<ObjectId, Vec<usize>>) {
         let groups = &self.groups;
         let n = self.features.len();
-        let ids: Vec<u64> = groups.iter().map(|group| group.id).collect();
+        let ids: Vec<ObjectId> = groups.iter().map(|group| group.id).collect();
         self.depth = ids.iter().map(|id| self.depth_of(*id)).collect();
         let mut first = HashMap::new();
         let mut last = HashMap::new();
@@ -226,38 +262,21 @@ impl RowPlan {
                 None
             })
             .collect();
-        let paths: Vec<Vec<u64>> = ids.iter().map(|id| group_path(groups, *id)).collect();
-        for (index, position) in self.position.iter().enumerate() {
-            if let Some(slot) = position.and_then(|position| self.starting.get_mut(position)) {
-                slot.push(index);
-            }
-        }
-        for starting in &mut self.starting {
-            starting.sort_by(|a, b| paths.get(*a).cmp(&paths.get(*b)));
-        }
-        for (index, id) in ids.iter().enumerate() {
-            if let Some(slot) = last.get(id).copied().flatten().and_then(|last| self.ending.get_mut(last)) {
-                slot.push(index);
-            }
-        }
-        for ending in &mut self.ending {
-            ending.sort_by_key(|index| std::cmp::Reverse(self.depth.get(*index).copied()));
-        }
-        let mut trailing: Vec<usize> = (0..groups.len()).collect();
-        let place = |at: usize| (self.position.get(at).copied().flatten().unwrap_or(usize::MAX), paths.get(at));
-        trailing.sort_by(|a, b| place(*a).cmp(&place(*b)));
-        self.trailing = trailing;
+        let paths: Vec<Vec<ObjectId>> = ids.iter().map(|id| group_path(groups, *id)).collect();
         // A folder holds its own features and those of the folders nested in it, as
         // `group_is_descendant` decides (a broken chain of parents counts as inside everything).
-        let ancestors: HashMap<u64, Option<HashSet<u64>>> = ids.iter().map(|id| (*id, self.ancestors(*id))).collect();
-        let inside = |group: u64, root: u64| group == root || ancestors.get(&group).is_some_and(|up| up.as_ref().is_none_or(|up| up.contains(&root)));
+        let ancestors: HashMap<ObjectId, Option<HashSet<ObjectId>>> = ids.iter().map(|id| (*id, self.ancestors(*id))).collect();
+        let inside = |group: ObjectId, root: ObjectId| {
+            group == root || ancestors.get(&group).is_some_and(|up| up.as_ref().is_none_or(|up| up.contains(&root)))
+        };
         self.contents = ids
             .iter()
             .map(|root| {
                 self.group_of
                     .iter()
+                    .enumerate()
                     .zip(&self.features)
-                    .filter(|(group, _)| group.is_some_and(|group| inside(group, *root)))
+                    .filter(|((index, group), _)| !self.is_hidden(*index) && group.is_some_and(|group| inside(group, *root)))
                     .map(|(_, feature)| feature.0)
                     .collect()
             })
@@ -266,16 +285,54 @@ impl RowPlan {
             .iter()
             .map(|root| groups.iter().filter(|candidate| inside(candidate.id, *root)).flat_map(|group| group.joints.iter().copied()).collect())
             .collect();
+        // A folder that holds features in the design, all of them hidden, and no joints is left out
+        // of the vertical History, matching the bottom bar (#10393, #22211). An empty folder with
+        // no features at all stays visible.
+        self.hidden_groups = ids
+            .iter()
+            .enumerate()
+            .map(|(at, root)| {
+                self.first.get(at).copied().flatten().is_none()
+                    && self.joints.get(at).is_none_or(Vec::is_empty)
+                    && self.group_of.iter().any(|group| group.is_some_and(|group| inside(group, *root)))
+            })
+            .collect();
+        for (index, position) in self.position.iter().enumerate() {
+            if self.hidden_groups.get(index).copied().unwrap_or(false) {
+                continue;
+            }
+            if let Some(slot) = position.and_then(|position| self.starting.get_mut(position)) {
+                slot.push(index);
+            }
+        }
+        for starting in &mut self.starting {
+            starting.sort_by(|a, b| paths.get(*a).cmp(&paths.get(*b)));
+        }
+        for (index, id) in ids.iter().enumerate() {
+            if self.hidden_groups.get(index).copied().unwrap_or(false) {
+                continue;
+            }
+            if let Some(slot) = last.get(id).copied().flatten().and_then(|last| self.ending.get_mut(last)) {
+                slot.push(index);
+            }
+        }
+        for ending in &mut self.ending {
+            ending.sort_by_key(|index| std::cmp::Reverse(self.depth.get(*index).copied()));
+        }
+        let mut trailing: Vec<usize> = (0..groups.len()).filter(|index| !self.hidden_groups.get(*index).copied().unwrap_or(false)).collect();
+        let place = |at: usize| (self.position.get(at).copied().flatten().unwrap_or(usize::MAX), paths.get(at));
+        trailing.sort_by(|a, b| place(*a).cmp(&place(*b)));
+        self.trailing = trailing;
     }
 
     /// The first and last timeline positions of `id`'s own and nested features.
     fn extent(
         &self,
-        id: u64,
-        children: &HashMap<u64, Vec<usize>>,
-        first: &mut HashMap<u64, Option<usize>>,
-        last: &mut HashMap<u64, Option<usize>>,
-        visiting: &mut HashSet<u64>,
+        id: ObjectId,
+        children: &HashMap<ObjectId, Vec<usize>>,
+        first: &mut HashMap<ObjectId, Option<usize>>,
+        last: &mut HashMap<ObjectId, Option<usize>>,
+        visiting: &mut HashSet<ObjectId>,
     ) -> (Option<usize>, Option<usize>) {
         if let (Some(a), Some(b)) = (first.get(&id), last.get(&id)) {
             return (*a, *b);
@@ -289,7 +346,8 @@ impl RowPlan {
             last.insert(id, None);
             return (None, None);
         };
-        let direct: Vec<usize> = group.features.iter().filter_map(|feature| self.index_of.get(feature).copied()).collect();
+        let direct: Vec<usize> =
+            group.features.iter().filter_map(|feature| self.index_of.get(feature).copied()).filter(|index| !self.is_hidden(*index)).collect();
         let (mut low, mut high) = (direct.iter().copied().min(), direct.iter().copied().max());
         for child in children.get(&id).into_iter().flatten() {
             let Some(child) = self.groups.get(*child).map(|child| child.id) else { continue };
@@ -303,12 +361,12 @@ impl RowPlan {
         (low, high)
     }
 
-    fn parent_of(&self, id: u64) -> Option<u64> {
+    fn parent_of(&self, id: ObjectId) -> Option<ObjectId> {
         self.by_id.get(&id).and_then(|index| self.groups.get(*index)).and_then(|group| group.parent)
     }
 
     /// The depth of the first folder with `id` (`group_depth`).
-    pub(super) fn depth_of(&self, id: u64) -> usize {
+    pub(super) fn depth_of(&self, id: ObjectId) -> usize {
         let mut depth = 0;
         let mut current = self.parent_of(id);
         while let Some(parent) = current {
@@ -322,7 +380,7 @@ impl RowPlan {
     }
 
     /// The folders above `id`; `None` when its chain of parents never ends.
-    fn ancestors(&self, id: u64) -> Option<HashSet<u64>> {
+    fn ancestors(&self, id: ObjectId) -> Option<HashSet<ObjectId>> {
         let mut found = HashSet::new();
         let mut current = self.parent_of(id);
         let mut steps = 0usize;
@@ -338,12 +396,12 @@ impl RowPlan {
     }
 
     /// Whether `id` and every folder around it are open (`group_is_open`).
-    pub(super) fn is_open(&self, folds: &Folds, id: u64) -> bool {
+    pub(super) fn is_open(&self, folds: &Folds, id: ObjectId) -> bool {
         !folds.is_closed(id) && self.ancestors_open(folds, id)
     }
 
     /// Whether every folder around `id` is open (`group_ancestors_are_open`).
-    pub(super) fn ancestors_open(&self, folds: &Folds, id: u64) -> bool {
+    pub(super) fn ancestors_open(&self, folds: &Folds, id: ObjectId) -> bool {
         let mut current = self.parent_of(id);
         let mut steps = 0usize;
         while let Some(group) = current {
@@ -399,6 +457,9 @@ impl RowPlan {
                     order.push(TimelineItem::Group(group.id));
                 }
             }
+            if self.is_hidden(index) {
+                continue;
+            }
             // A listed sketch follows the feature built from it.
             let Some(row) = self.rows.row_at(index) else { continue };
             if self.group_of.get(index).copied().flatten().is_none_or(|group| self.is_open(folds, group)) {
@@ -427,8 +488,10 @@ impl RowPlan {
         let mut by_id: Vec<_> = self.by_id.iter().collect();
         by_id.sort();
         format!(
-            "{features:?}\n{:?}\n{:?}\n{index_of:?}\n{:?}\n{:?}\n{by_id:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}",
+            "{features:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{index_of:?}\n{:?}\n{:?}\n{by_id:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}",
             self.groups,
+            self.hidden,
+            self.hidden_groups,
             self.rows,
             self.group_of,
             self.has_patterns,

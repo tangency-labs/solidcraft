@@ -346,6 +346,10 @@ pub struct ValidationParams {
     /// already there stand until their features are computed again (`timeline.compute_all`).
     #[serde(default, deserialize_with = "validation_mode")]
     pub mode: Option<ValidationMode>,
+    /// Check the bodies now: the faces built with Certify Geometry off are proved first, and the
+    /// reply says what the proofs gave (`proved`). Default false.
+    #[serde(default)]
+    pub prove: bool,
 }
 
 /// The reply of `diagnostics.validation`.
@@ -355,6 +359,42 @@ pub struct ValidationReply {
     pub mode: ValidationMode,
     /// The mode before this call.
     pub previous: ValidationMode,
+    /// With `prove`: what proving the faces built with Certify Geometry off gave.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proved: Option<FacesProved>,
+    /// With `prove`: each body two of whose faces cross (an edge runs through the inside of a
+    /// face), the first such edge found in each.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crossings: Option<Vec<BodyCrossing>>,
+}
+
+/// A body two of whose faces cross: an edge of it runs through the inside of one of its faces.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct BodyCrossing {
+    /// The body, by name.
+    pub body: String,
+    /// The edge's index in the body (`None` where the body's record does not name it).
+    pub edge: Option<usize>,
+    /// The face's index in the body (`None` where the body's record does not name it).
+    pub face: Option<usize>,
+    /// A point where the edge passes through the face, in mm.
+    pub at: [f64; 3],
+}
+
+/// What proving the faces built with Certify Geometry off gave, over every body of the design.
+#[derive(Debug, Default, Serialize, JsonSchema)]
+pub struct FacesProved {
+    /// The bodies that had such faces.
+    pub bodies: usize,
+    /// Faces proved within the bounds they were built with.
+    pub proved: usize,
+    /// Faces proved within looser bounds than they were built with.
+    pub checked: usize,
+    /// Faces not proved: kept as built, still unchecked.
+    pub unchecked: usize,
+    /// Each body with a face not proved, by name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_proved: Vec<String>,
 }
 
 /// Tests that switch the process-wide profiler on, off or reset it run one at a time.
@@ -396,8 +436,9 @@ pub struct ReportIssueParams {
     /// Attach a screenshot of the window. Default: true.
     #[serde(default)]
     pub screenshot: Option<bool>,
-    /// Ask to attach the design file. Default: false. Only the person can agree to it, in the
-    /// report dialog.
+    /// Ask to attach the design file. Default: the person's saved choice (the report dialog's model
+    /// box as they left it). Only the person can agree to it: by that saved choice, or in the
+    /// report dialog, which asking for it opens when they have not.
     #[serde(default)]
     pub design: Option<bool>,
     /// Ask to attach the latest crash report. Default: false. Only the person can agree to it.

@@ -12,7 +12,8 @@ mod binary;
 
 // 01/02 were development-only prototypes; independent metadata records start at 03; 04 stores
 // procedural intersections and placed revolutions exactly, and the measured runtime values; 05
-// nests geometry schema 4 (regions, unbounded geometry, pcurves, canonical order).
+// nests geometry schema 4 or 5 (regions, unbounded geometry, pcurves, canonical order; the
+// record carries its own version, and 5 adds the offset definitions).
 /// The file's first eight bytes.
 pub const MAGIC: &[u8; 8] = b"SCBREP05";
 // A body's own limits. A design's cache holds many bodies within the container's budgets, and
@@ -60,16 +61,20 @@ pub struct Runtime {
     pub coarse_missing: Option<(f64, u64)>,
 }
 
-/// `saved` as a file: [`check`]ed, then written as it serializes.
+/// `saved` as a file: [`check_built`], then written as it serializes. The record is the body
+/// the kernel holds, so the caps that bound a record from outside the kernel do not refuse it
+/// here: a file past [`MAX_ITEMS`](crate::brep::MAX_ITEMS) items is read back when its bytes
+/// pay for them ([`decode`]).
 pub fn encode(saved: &Saved) -> Result<Vec<u8>> {
-    check(saved)?;
+    check_built(saved)?;
     let mut out = MAGIC.to_vec();
     binary::write_serialized(saved, &mut out)?;
     Ok(out)
 }
 
 /// A file's body, from bounded untrusted bytes: its size, header, values and structure checked
-/// ([`check_value`], [`check`]) before anything walks it.
+/// ([`check_value`], [`check_file`]: the item cap raised as far as the file's bytes pay for)
+/// before anything walks it.
 pub fn decode(bytes: &[u8]) -> Result<Saved> {
     if bytes.len() > MAX_BYTES || bytes.get(..8) != Some(MAGIC.as_slice()) {
         return Err(invalid("version or size"));
@@ -82,7 +87,7 @@ pub fn decode(bytes: &[u8]) -> Result<Saved> {
     }
     check_value(&value)?;
     let saved: Saved = serde_json::from_value(value).map_err(invalid)?;
-    check(&saved)?;
+    check_file(&saved, bytes.len() as u64)?;
     Ok(saved)
 }
 
@@ -102,6 +107,26 @@ pub fn write_value(value: &Value, out: &mut Vec<u8>) -> Result<()> {
 /// runtime values, including a nonnegative runtime size.
 pub fn check(saved: &Saved) -> Result<()> {
     saved.solid.validate().map_err(invalid)?;
+    check_metadata(saved)
+}
+
+/// [`check`] of a body the kernel built ([`Brep::validate_built`]: every check but the caps
+/// that bound a record from outside the kernel).
+pub fn check_built(saved: &Saved) -> Result<()> {
+    saved.solid.validate_built().map_err(invalid)?;
+    check_metadata(saved)
+}
+
+/// [`check`] of a body read from a file of `file_bytes` ([`Brep::validate_file`]: the item cap
+/// raised as far as the file's bytes pay for, up to
+/// [`ITEM_LIMIT_CEILING`](crate::brep::ITEM_LIMIT_CEILING)).
+pub fn check_file(saved: &Saved, file_bytes: u64) -> Result<()> {
+    saved.solid.validate_file(file_bytes).map_err(invalid)?;
+    check_metadata(saved)
+}
+
+/// The metadata's agreement with the record and its finite values, and the runtime values.
+fn check_metadata(saved: &Saved) -> Result<()> {
     let (faces, edges) = (saved.solid.faces.len(), saved.solid.edges.len());
     let size = saved.runtime.size;
     let coarse_missing = saved.runtime.coarse_missing;
@@ -241,7 +266,7 @@ fn source_finite(mut source: &envelope::FaceSource) -> bool {
 
 // The binary reader bounds allocation before deserialization. Geometry semantics
 // are checked by the independent schema validator, not by backend serde internals.
-/// A value's nesting, string sizes, numbers and array sizes within the file's budgets.
+/// A value's nesting, string sizes, numbers and collection sizes within the file's budgets.
 pub fn check_value(v: &Value) -> Result<()> {
     value_within(v, 0)
 }
@@ -266,7 +291,13 @@ fn value_within(v: &Value, depth: usize) -> Result<()> {
             }
         }
         Value::Object(o) => {
-            for x in o.values() {
+            if o.len() > MAX_ITEMS {
+                return Err(invalid("object budget"));
+            }
+            for (key, x) in o {
+                if key.len() > 1 << 20 {
+                    return Err(invalid("string budget"));
+                }
                 value_within(x, depth + 1)?;
             }
         }
@@ -812,6 +843,26 @@ mod tests {
             decode(&bytes).err().map(|e| e.to_string()),
             Some("native B-rep: runtime values".into())
         );
+    }
+
+    #[test]
+    fn object_keys_obey_the_same_string_budget_when_written_and_read() {
+        for n in [1 << 20, (1 << 20) + 1] {
+            let mut map = Map::new();
+            map.insert("k".repeat(n), Value::Null);
+            let v = Value::Object(map);
+            let mut bytes = Vec::new();
+            if n == 1 << 20 {
+                check_value(&v).unwrap();
+                binary::write_serialized(&v, &mut bytes).unwrap();
+                let mut input = bytes.as_slice();
+                assert_eq!(read_value(&mut input, &mut 2).unwrap(), v);
+                assert!(input.is_empty());
+            } else {
+                assert!(check_value(&v).is_err());
+                assert!(binary::write_serialized(&v, &mut bytes).is_err());
+            }
+        }
     }
 
     #[test]

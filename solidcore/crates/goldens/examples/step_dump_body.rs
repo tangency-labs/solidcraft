@@ -10,13 +10,14 @@ fn main() {
         std::process::exit(2);
     };
     let bytes = std::fs::read(path).unwrap_or_default();
-    let model = match step_export::import(&bytes, &step_export::Limits::default()) {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!("parse error: {e}");
-            std::process::exit(1);
-        }
-    };
+    let model =
+        match solidcore_step_export::import(&bytes, &solidcore_step_export::Limits::default()) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("parse error: {e}");
+                std::process::exit(1);
+            }
+        };
     let Some(body) = index
         .parse::<usize>()
         .ok()

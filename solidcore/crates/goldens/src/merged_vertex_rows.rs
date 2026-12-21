@@ -20,7 +20,13 @@
 //!    plus 16 ulps (the sizing's four roundings up by 4 ulps each). Then the row is
 //!    rebuilt with every entry holding a `new` replaced by its `old` and encoded as the
 //!    golden encodes it: it must equal main's row exactly (every block's sum, absolute sum
-//!    and weighted sum), so no other entry moved and the `old` values are main's.
+//!    and weighted sum), so no other entry moved and the `old` values are main's. Three
+//!    rows ([`NOT_REBUILT`]) are not rebuilt: other values of theirs differ from main's too.
+//!
+//! 2. Pole rows ([`POLE_ROWS`]): since tangency-labs/solidcraft#30436 a vertex merged on a
+//!    surface pole stays on the pole, and its tolerance is the neighbourhood around the
+//!    pole, `max(zv, zs + gap)`, not the end cover of rows 1
+//!    (`pole_rows_keep_the_vertex_on_its_pole`).
 //!
 //! The `topology.face_p1` `MoveSeam` rows this change once moved no longer split a seam
 //! (tangency-labs/solidcraft#21381) and do not move.
@@ -43,29 +49,21 @@ type ToleranceRow = (&'static str, &'static str, &'static [(f64, f64)]);
 
 /// The vertex tolerance moves: (unit, case, [(old, new)]), each `new` the value the row
 /// now records, `old` main's.
-const TOLERANCE_ROWS: [ToleranceRow; 8] = [
+const TOLERANCE_ROWS: [ToleranceRow; 6] = [
     (
         "boolean.topology_intersector_p3",
         "gen0012",
         &[
-            (6.404311934977263, 12.803875079777875),
-            (7.142616126087225, 14.280483461997958),
+            (6.404311934977263, 12.803875079777878),
+            (7.142616126087225, 14.280483461997921),
         ],
     ),
     (
         "boolean.topology_intersector_p3",
         "gen0017",
         &[
-            (6.4043119349772235, 12.803875079777951),
+            (6.4043119349772235, 12.803875079777916),
             (7.071073311865475, 14.14212662373102),
-        ],
-    ),
-    (
-        "boolean.topology_intersector_p3",
-        "gen0115",
-        &[
-            (2.523574537176181, 5.047129074352894),
-            (3.5143882263587067, 7.028756452717949),
         ],
     ),
     (
@@ -75,11 +73,6 @@ const TOLERANCE_ROWS: [ToleranceRow; 8] = [
             (5.000055, 10.000090000000071),
             (5.000055, 10.00009000000009),
         ],
-    ),
-    (
-        "boolean.topology_intersector_p3",
-        "gen0187",
-        &[(5.0009999999999994, 10.00000000000054)],
     ),
     (
         "boolean.topology_intersector_p3",
@@ -100,6 +93,29 @@ const TOLERANCE_ROWS: [ToleranceRow; 8] = [
         &[(0.6090170443749475, 1.0180340887499457)],
     ),
 ];
+
+/// The rows whose merged vertices lie on a surface pole (tangency-labs/solidcraft#31075):
+/// (unit, case, [`old`]), each `old` main's midpoint-merged tolerance.
+const POLE_ROWS: [(&str, &str, &[f64]); 2] = [
+    (
+        "boolean.topology_intersector_p3",
+        "gen0115",
+        &[2.523574537176181, 3.5143882263587067],
+    ),
+    (
+        "boolean.topology_intersector_p3",
+        "gen0187",
+        &[5.0009999999999994],
+    ),
+];
+
+/// The zone tolerances `boolean.topology_intersector_p3`'s generator gives a case (its `tol`).
+const GENERATED_TOLS: [f64; 5] = [1e-7, 1e-6, 1e-5, 1e-4, 1e-3];
+
+/// The `boolean.topology_intersector_p3` rows whose other values also differ from main's
+/// row (main's was run on main's code, before the old-main replay was retired): their moved
+/// tolerances are certified as sized, but the row is not rebuilt to main's.
+const NOT_REBUILT: [&str; 3] = ["gen0012", "gen0017", "gen0165"];
 
 /// One edge end: (vertex index, vertex tolerance, the evaluated end's distance to the
 /// vertex `d`, the certified bound `d + √3·E`, `None` without an error bound).
@@ -133,10 +149,8 @@ fn body(b: &Brep) -> Body {
     Body { ends }
 }
 
-/// Runs `case` of `unit`: its output and each body the runner observes. With `mains`, a row
-/// whose raw values the WR-450 choices move (`wr450_rows::BELOW_COMPARATOR`) runs with main's
-/// choices, so the tolerances listed are main's run's to the bit; without, as is.
-fn run(unit: &str, case: &str, mains: bool) -> (Output, Vec<Body>) {
+/// Runs `case` of `unit`: its output and each body the runner observes.
+fn run(unit: &str, case: &str) -> (Output, Vec<Body>) {
     let u = crate::registry()
         .into_iter()
         .find(|u| u.id() == unit)
@@ -144,18 +158,11 @@ fn run(unit: &str, case: &str, mains: bool) -> (Output, Vec<Body>) {
     let c = regression_case(u.as_ref(), case);
     let bodies: Rc<RefCell<Vec<Body>>> = Rc::default();
     let into = Rc::clone(&bodies);
-    let go = || {
-        crate::trim_hook::with_hook(
-            Box::new(move |b: &mut Brep| into.borrow_mut().push(body(b))),
-            || u.run_rust(&c),
-        )
-    };
-    let out = if mains {
-        crate::wr450_rows::with_mains_choices_for(unit, case, go)
-    } else {
-        go()
-    };
-    let out = out.unwrap_or_else(|e| panic!("{case}: {e:?}"));
+    let out = crate::trim_hook::with_hook(
+        Box::new(move |b: &mut Brep| into.borrow_mut().push(body(b))),
+        || u.run_rust(&c),
+    )
+    .unwrap_or_else(|e| panic!("{case}: {e:?}"));
     assert!(
         out.error.is_none() && out.deferred.is_none(),
         "{case}: {:?} {:?}",
@@ -192,11 +199,11 @@ fn assert_rebuilds_base(
             *x = edit(key, i, *x);
         }
     }
-    let now = crate::golden::encode(case, out);
+    let now = crate::golden_format1::encode(case, out);
     let base = base_row(unit, case);
     assert_ne!(now, base, "{unit} {case}: the row did not move");
     assert_eq!(
-        crate::golden::encode(case, &old),
+        crate::golden_format1::encode(case, &old),
         base,
         "{unit} {case}: the row with the moved values put back is not main's"
     );
@@ -208,8 +215,9 @@ fn assert_rebuilds_base(
 /// sized vertex lay past half its tolerance.
 #[test]
 fn issue_21340_merged_vertices_cover_their_edge_ends() {
-    for (unit, case, _) in TOLERANCE_ROWS {
-        let (_, bodies) = run(unit, case, false);
+    let rows = TOLERANCE_ROWS.iter().map(|(u, c, _)| (*u, *c));
+    for (unit, case) in rows.chain(POLE_ROWS.iter().map(|(u, c, _)| (*u, *c))) {
+        let (_, bodies) = run(unit, case);
         assert!(!bodies.is_empty(), "{case}: no body observed");
         for body in &bodies {
             for (v, tol, d, _) in &body.ends {
@@ -263,25 +271,67 @@ fn assert_sized(case: &str, bodies: &[Body], moves: &[(f64, f64)], is: impl Fn(f
 
 /// Rows 1: each moved tolerance is forced (the old one failed the end test), covers its
 /// vertex's farthest end, and is at most twice that end's certified bound plus 16 ulps; and
-/// the row with each new tolerance put back to its old one is main's row. A row the WR-450
-/// choices move in the last digits (`wr450_rows::BELOW_COMPARATOR`) is checked twice: with
-/// main's choices against the listed values to the bit (and the row rebuild), and as is
-/// against the vertices it sizes within the goldens' comparator of them.
+/// the row with each new tolerance put back to its old one is main's row, except for the
+/// rows of [`NOT_REBUILT`].
 #[test]
 fn moved_vertex_tolerances_are_twice_the_certified_farthest_end() {
     for (unit, case, moves) in TOLERANCE_ROWS {
-        let (out, bodies) = run(unit, case, true);
+        let (out, bodies) = run(unit, case);
         assert_sized(case, &bodies, moves, |tol, new| {
             tol.to_bits() == new.to_bits()
         });
-        if crate::wr450_rows::below_comparator(unit, case) {
-            let (_, bodies) = run(unit, case, false);
-            assert_sized(case, &bodies, moves, |tol, new| {
-                (tol - new).abs() <= 1e-9 * tol.abs().max(new.abs())
-            });
+        if NOT_REBUILT.contains(&case) {
+            continue;
         }
         assert_rebuilds_base(unit, case, &out, |_, _, x| {
             moves
+                .iter()
+                .find(|(_, new)| new.to_bits() == x.to_bits())
+                .map_or(x, |&(old, _)| old)
+        });
+    }
+}
+
+/// Rows 2 (tangency-labs/solidcraft#30436, #31075): a merged vertex on a surface pole stays on
+/// the pole. Main's `merge_vertex_neighborhood` put the vertex between the two points, `gap`
+/// apart, the vertex's with zone tolerance `zv` and the source point's with `zs`, so main's
+/// tolerance is `old = (zs + gap + zv) / 2`. On the pole the centre stays at the vertex, and
+/// the ball that holds the source point's neighbourhood has radius `zs + gap = 2·old − zv`
+/// (`intersect::point_class`'s pole branch). `zv` is one of the generator's tolerances
+/// ([`GENERATED_TOLS`]), so each such vertex holds `2·old − zv` for one of them to 16 ulps, its
+/// edge ends lie on it (within their certified error), and the row with each such tolerance
+/// put back to `old` is main's row.
+#[test]
+fn pole_rows_keep_the_vertex_on_its_pole() {
+    let near = |x: f64, y: f64| (x - y).abs() <= 16.0 * f64::EPSILON * y;
+    for (unit, case, olds) in POLE_ROWS {
+        let (out, bodies) = run(unit, case);
+        assert!(!bodies.is_empty(), "{case}: no body observed");
+        let mut moved: Vec<(f64, f64)> = Vec::new();
+        for &old in olds {
+            let mut seen = 0;
+            for body in &bodies {
+                for &(v, tol, d, bound) in &body.ends {
+                    if !GENERATED_TOLS.iter().any(|zv| near(tol, 2.0 * old - zv)) {
+                        continue;
+                    }
+                    seen += 1;
+                    assert!(
+                        d <= bound.unwrap_or(0.0),
+                        "{case} v{v}: an end {d} off the pole vertex"
+                    );
+                    if !moved.iter().any(|m| m.1.to_bits() == tol.to_bits()) {
+                        moved.push((old, tol));
+                    }
+                }
+            }
+            assert!(
+                seen > 0,
+                "{case}: no pole vertex with tolerance 2·{old} − zv"
+            );
+        }
+        assert_rebuilds_base(unit, case, &out, |_, _, x| {
+            moved
                 .iter()
                 .find(|(_, new)| new.to_bits() == x.to_bits())
                 .map_or(x, |&(old, _)| old)

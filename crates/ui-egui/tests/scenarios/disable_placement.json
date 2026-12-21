@@ -1,0 +1,17 @@
+[
+  {"note":"#23999: right-click a placed part, Disable: it is drawn see-through and a click on its face goes through to the part behind it; Enable puts it back."},
+  {"call":"engine.execute","params":{"command":"solid.box","params":{"length":10,"width":10,"height":10}}},
+  {"call":"engine.execute","params":{"command":"component.create","params":{"name":"Plate","grounded":false}}},
+  {"call":"engine.execute","params":{"command":"solid.box","params":{"length":8,"width":8,"height":2,"corner":[6,1,10]}}},
+  {"call":"engine.execute","params":{"command":"component.activate","params":{"component":0}}},
+  {"expect":{"query":{"command":"view.pick","params":{"rays":[{"origin":[8,5,50],"dir":[0,0,-1]}]},"path":["hits",0,"point",2],"value":12}}},
+  {"call":"ui.menu","params":{"x":300,"y":300,"target":{"type":"occurrence","path":[3]}}},
+  {"call":"ui.menuPick","params":{"item":"Disable"}},
+  {"expect":{"query":{"command":"view.pick","params":{"rays":[{"origin":[8,5,50],"dir":[0,0,-1]}]},"path":["hits",0,"point",2],"value":10}}},
+  {"expect":{"query":{"command":"view.pick","params":{"rays":[{"origin":[12,5,50],"dir":[0,0,-1]}]},"path":["hits",0,"point",2],"value":12}}},
+  {"shot":"disabled_plate"},
+  {"call":"ui.menu","params":{"x":300,"y":300,"target":{"type":"occurrence","path":[3]}}},
+  {"call":"ui.menuPick","params":{"item":"Enable"}},
+  {"expect":{"query":{"command":"view.pick","params":{"rays":[{"origin":[8,5,50],"dir":[0,0,-1]}]},"path":["hits",0,"point",2],"value":12}}},
+  {"shot":"enabled_plate"}
+]

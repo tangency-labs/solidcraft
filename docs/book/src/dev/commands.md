@@ -38,7 +38,7 @@ file pickers or permission dialogs. The commands expose input and output schemas
 |---|---|---|
 | `plugin.install` | `{path, replace?, dry_run?, approve?: {command_groups, folders: [{name, path, read, write}], memory_mib?}}` | `{id, name, version, description, capabilities, permissions, limits?, host_limits, commands, entries, entry_points, themes?, replaces?, installed, folder}` |
 | `plugin.list` | `{}` | `{plugins: [{manifest, commands, disabled}]}` |
-| `plugin.remove` | `{id}` | `{id, removed: true}` |
+| `plugin.remove` | `{id, remove_user_data: false}` | `{id, removed: true}` |
 | `plugin.grants` | `{}` | `{grants: [{id, status, package_hash, command_groups, folders, memory_mib?, input_folder?}]}` |
 | `plugin.revoke` | `{id}` | `{id, revoked}` |
 
@@ -71,7 +71,7 @@ File, Help and ribbon clicks resolve a namespaced entry against that
 list and call `plugin_menu::open_entry(app, p, e)`, as the Plugins menu does. The shared dialog draws
 the entry's `input_schema`, checks its enabled state and grants, and submits through the existing
 worker path. Unknown menu names draw no host rows; every entry remains in the Plugins menu.
-Unknown ribbon names use the Plugins ribbon tab. Opening a dialog never executes an entry.
+Unknown ribbon names draw no extra button. Opening a dialog never executes an entry.
 Execution still requires explicit approval and the package identity checked by `plugin.run`.
 
 See [Plugins](../../../plugins.md) for placement, package limits and integration contracts, and

@@ -8,59 +8,7 @@ use solidcore::eval::outline::pieces as k;
 use solidcore_convert::{record_vec2, vec2};
 use solidcore_record::Vec2;
 
-/// One piece of a planar outline (the kernel's [`k::Piece`], on the record's vectors).
-#[derive(Clone, Debug, PartialEq)]
-pub enum Piece {
-    /// A point.
-    Point(Vec2),
-    /// A line from the first point to the second.
-    Line(Vec2, Vec2),
-    /// A circle: its centre and radius.
-    Circle(Vec2, f64),
-    /// A counter-clockwise arc about `c` from `a` to `b`.
-    Arc {
-        /// Its centre.
-        c: Vec2,
-        /// Its start.
-        a: Vec2,
-        /// Its end.
-        b: Vec2,
-    },
-    /// A rational quadratic conic from `a` to `b` with control `apex` and shape `rho`.
-    Conic {
-        /// Its start.
-        a: Vec2,
-        /// Its middle control point.
-        apex: Vec2,
-        /// Its end.
-        b: Vec2,
-        /// Its shape: the middle weight `w` over `1 + w`.
-        rho: f64,
-    },
-    /// A full ellipse: its centre, the end of its major axis and its minor radius.
-    Ellipse {
-        /// Its centre.
-        c: Vec2,
-        /// The end of its major axis.
-        major: Vec2,
-        /// Its minor radius.
-        minor: f64,
-    },
-    /// A spline through (`control` false) or over (`control`) its points, with its own knots and
-    /// weights where it has them.
-    Spline {
-        /// Its points.
-        pts: Vec<Vec2>,
-        /// The points are control points.
-        control: bool,
-        /// Its degree.
-        degree: u8,
-        /// It closes on itself.
-        periodic: bool,
-        /// Its knots and weights, where they are not uniform.
-        nurbs: Option<(Vec<f64>, Vec<f64>)>,
-    },
-}
+pub use solidcore_record::projection::OutlinePiece as Piece;
 
 fn to_kernel(p: Piece) -> k::Piece {
     match p {
@@ -188,8 +136,22 @@ pub fn meet_at_shared_ends(geom: Vec<Piece>, gap: f64) -> Vec<Piece> {
     all_from_kernel(pieces)
 }
 
+/// The pieces with each conic that is an arc of a circle as that arc, and arcs of one circle that
+/// follow each other joined, a whole turn into the circle ([`k::round_conics`]).
+#[must_use]
+pub fn round_conics(geom: Vec<Piece>) -> Vec<Piece> {
+    all_from_kernel(k::round_conics(all_to_kernel(geom)))
+}
+
 /// The pieces with those that coincide within `tol` drawn once ([`k::drop_coincident`]).
 #[must_use]
 pub fn drop_coincident(geom: Vec<Piece>, tol: f64) -> Vec<Piece> {
     all_from_kernel(k::drop_coincident(all_to_kernel(geom), tol))
+}
+
+/// Indexes of the straight pieces whose ends lie strictly inside two different other pieces
+/// ([`k::interior_line_indexes`]). `None` when nothing is removed.
+#[must_use]
+pub fn interior_line_indexes(geom: &[Piece], tol: f64) -> Option<Vec<usize>> {
+    k::interior_line_indexes(&all_to_kernel(geom.to_vec()), tol)
 }

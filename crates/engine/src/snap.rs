@@ -12,12 +12,11 @@
 //! outward normal and the edge, so a tool can keep the point by name and turn a frame to the face.
 
 use serde::Serialize;
-use solidcore_record::Vec3;
-use solidcore_record::brep::{Brep, Curve, Loop};
 use solidcraft_geom::UnitVec3;
-use solidcraft_geom::brep::eval::CurveEval;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::{Body, EdgeCircle};
+use solidcraft_kernel::api::record::Vec3;
+use solidcraft_kernel::api::topology::TopoLoop;
+use solidcraft_kernel::{Body, EdgeCircle, EdgeCurveKind};
 
 use crate::cmd::Shape;
 use crate::{Sel, Session};
@@ -160,7 +159,21 @@ fn edge_points(s: &Session, sel: &Sel) -> Vec<(Vec3, SnapKind)> {
             v.extend(along(&pts, 0.5).map(|p| (p, SnapKind::Middle)));
         }
     }
+    // Where one piece of an edge runs on into the next is no vertex, and no end (#18508).
+    let joins = running_on_points(s, sel);
+    v.retain(|(p, kind)| *kind != SnapKind::End || !joins.iter().any(|q| q.dist(*p) <= SAME_PLACE * (1.0 + p.len())));
     v
+}
+
+/// Where a picked edge's body runs one piece of an edge on into the next
+/// ([`solidcraft_kernel::running_on_vertices`]), as its display edges' ends there.
+fn running_on_points(s: &Session, sel: &Sel) -> Vec<Vec3> {
+    let Sel::Edge { body, .. } = sel else { return Vec::new() };
+    let Ok(st) = s.world_state() else { return Vec::new() };
+    let Some(b) = st.body(body) else { return Vec::new() };
+    let (m, ends) = (b.mesh(), b.running_on());
+    let both = |(i, e): (usize, &Vec<Vec3>)| [(ends.at(i, 0), e.first().copied()), (ends.at(i, 1), e.last().copied())];
+    m.edges.iter().enumerate().flat_map(both).filter_map(|(on, p)| p.filter(|_| on)).collect()
 }
 
 /// The polyline of a picked edge joined with the neighbouring edges that continue it on the
@@ -235,7 +248,7 @@ fn face_points(s: &Session, sel: &Sel) -> Vec<Found> {
     let verts: Vec<Vec3> = tris.iter().flat_map(|t| t.iter().copied()).collect();
     let on = SnapSource { face: Some(*point), ..SnapSource::default() };
     let tagged = |points: Vec<(Vec3, SnapKind)>| -> Vec<Found> { points.into_iter().map(|(at, kind)| (at, kind, on.clone())).collect() };
-    match solidcraft_kernel::face_surface(&b.body, *index) {
+    match crate::cmd::face_surface_of(b, *index) {
         Some(solidcraft_kernel::FaceSurface::Sphere { center, .. } | solidcraft_kernel::FaceSurface::Torus { center, .. }) => {
             return tagged(vec![(center, SnapKind::Centre)]);
         }
@@ -254,37 +267,37 @@ fn face_points(s: &Session, sel: &Sel) -> Vec<Found> {
     }
 }
 
-/// A flat face's outline from the exact record: every corner (where one edge ends and another
+/// A flat face's outline from the body's exact edges: every corner (where one edge ends and another
 /// begins, but not where a round edge runs on into the next piece of its circle, nor on a closed
 /// circle's seam), the middle of every straight edge and the centre of every round edge, holes
 /// included. Each comes with a point inside the edge it belongs to, which finds that edge again.
 fn outline_points(body: &Body, face: usize) -> Vec<(Vec3, SnapKind, Vec3)> {
-    let record = body.record();
-    let Some(f) = record.faces.get(face) else { return Vec::new() };
+    let topology = body.topology();
+    let Some(loops) = topology.face_loops(face) else { return Vec::new() };
     let tol = (body.size() * 1e-7).max(1e-9) * 100.0;
     let mut out = Vec::new();
     let mut left = MAX_OUTLINE_EDGES;
-    for l in &f.loops {
-        let Loop::Edges { edges } = l else { continue };
+    for l in &loops {
+        let TopoLoop::Edges(edges) = l else { continue };
         let edges = &edges[..edges.len().min(left)];
         left -= edges.len();
-        let circles: Vec<Option<EdgeCircle>> = edges.iter().map(|oe| solidcraft_kernel::edge_circle(body, oe.edge as usize)).collect();
-        for (i, oe) in edges.iter().enumerate() {
-            let Some(e) = record.edges.get(oe.edge as usize) else { continue };
-            let Some(c) = CurveEval::new(e.parameters()).ok() else { continue };
-            let [t0, t1] = e.interval;
+        let circles: Vec<Option<EdgeCircle>> = edges.iter().map(|&(e, _)| solidcraft_kernel::edge_circle(body, e as usize)).collect();
+        for (i, &(edge, forward)) in edges.iter().enumerate() {
+            let Some(ends) = topology.edge_vertices(edge as usize) else { continue };
+            let Some(c) = body.edge_curve(edge as usize) else { continue };
+            let [t0, t1] = c.interval();
             let Some(inside) = c.point((t0 + t1) * 0.5) else { continue };
-            match (circles.get(i).and_then(Option::as_ref), &e.curve) {
-                (Some(circle), _) => out.push((circle.center, SnapKind::Centre, inside)),
-                (None, Curve::Line { .. }) => {
+            match circles.get(i).and_then(Option::as_ref) {
+                Some(circle) => out.push((circle.center, SnapKind::Centre, inside)),
+                None if matches!(c.kind(), EdgeCurveKind::Line) => {
                     if let (Some(a), Some(b)) = (c.point(t0), c.point(t1)) {
                         out.push((a.lerp(b, 0.5), SnapKind::Middle, inside));
                     }
                 }
-                _ => {}
+                None => {}
             }
             // The corner this edge starts from in the loop.
-            if e.vertices[0] == e.vertices[1] {
+            if ends[0] == ends[1] {
                 continue;
             }
             let previous = i.checked_sub(1).unwrap_or(edges.len().saturating_sub(1));
@@ -292,8 +305,8 @@ fn outline_points(body: &Body, face: usize) -> Vec<(Vec3, SnapKind, Vec3)> {
                 (Some(a), Some(b)) if previous != i => same_circle(a, b, tol),
                 _ => false,
             };
-            let start = if oe.forward { e.vertices[0] } else { e.vertices[1] };
-            if let (false, Some(p)) = (runs_on, vertex(record, start)) {
+            let start = if forward { ends[0] } else { ends[1] };
+            if let (false, Some(p)) = (runs_on, body.vertex_point(start as usize).filter(|p| p.is_finite())) {
                 out.push((p, SnapKind::End, inside));
             }
         }
@@ -307,11 +320,6 @@ fn outline_points(body: &Body, face: usize) -> Vec<(Vec3, SnapKind, Vec3)> {
 /// Whether two round edges lie on one circle: one circle the kernel split into pieces.
 fn same_circle(a: &EdgeCircle, b: &EdgeCircle, tol: f64) -> bool {
     a.center.dist(b.center) <= tol && (a.radius - b.radius).abs() <= tol && a.axis.dot(b.axis).abs() >= 1.0 - 1e-9
-}
-
-/// Vertex `i`'s point.
-fn vertex(record: &Brep, i: u32) -> Option<Vec3> {
-    record.vertices.get(i as usize).map(|v| Vec3::from(v.point)).filter(|p| p.is_finite())
 }
 
 /// A round face's two end centres (lower along `axis` first), each with the axis pointing out of

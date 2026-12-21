@@ -10,12 +10,15 @@
 //! Where no sum of angles can make a turn, the turns so far go into the move made so far and the
 //! angle starts over (`bake_turn`).
 
+use crate::dialogs::tool_body::{ToolBody, render};
 use crate::selection::SelectionExt as _;
-use crate::ui_kit::{choice_row, expr_row};
+use crate::tool_form::Field;
+use cad_geom::det::DetMath;
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
+use solidcraft_engine::doc::joints::{self, JointKind};
 use solidcraft_engine::doc::{Mat, apply_point, apply_vector, is_identity, mat_inverse, mat_mul, rigid};
 use solidcraft_engine::geom::Aabb3;
 use solidcraft_engine::geom::prelude::*;
@@ -23,7 +26,7 @@ use solidcraft_engine::geom::prelude::*;
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
 use crate::gizmo::{self, Change, Drag};
-use crate::selection::{AXIS_PICKS, BODIES, EDGES, FACES, ORIGIN, SNAP_POINTS, SelInput, VERTICES};
+use crate::selection::{AXIS_PICKS, BODIES, CONSTRUCTION_POINTS, EDGES, EXTERNAL_POINTS, FACES, ORIGIN, SNAP_POINTS, SelInput, VERTICES};
 
 pub const TYPES: [&str; 5] = ["Free Move", "Translate", "Rotate", "Point to Point", "Point to Position"];
 pub const FREE: usize = 0;
@@ -32,6 +35,8 @@ pub const ROTATE: usize = 2;
 pub const POINT_TO_POINT: usize = 3;
 pub const POINT_TO_POSITION: usize = 4;
 const POINTS: crate::selection::Accept = VERTICES | FACES | EDGES | ORIGIN | SNAP_POINTS;
+/// The From, To and Point inputs also take sketch points (2D and 3D) and construction points (#14473).
+pub(crate) const PLACEMENT_POINTS: crate::selection::Accept = POINTS | crate::selection::POINTS | EXTERNAL_POINTS | CONSTRUCTION_POINTS;
 
 /// What Move/Copy moves, one kind at a time (the Object row). More kinds can follow these.
 pub const OBJECTS: [&str; 2] = ["Components", "Bodies"];
@@ -47,15 +52,21 @@ pub fn kind(mode: usize, doc: &solidcraft_engine::doc::Document) -> Kind {
 
 /// The selection inputs of a move type (what moves first: bodies or components, see [`object`]).
 pub fn inputs(mode: usize) -> Vec<SelInput> {
-    let mut v = vec![SelInput::new("Selection", BODIES, true)];
+    let mut v = vec![SelInput::new("Selection", crate::selection::BODY_OR_FEATURE, true)];
     match mode {
         FREE => v.push(SelInput::new("Pivot", POINTS, false)),
-        ROTATE => v.push(SelInput::new("Axis", AXIS_PICKS, false)),
-        POINT_TO_POINT => {
-            v.push(SelInput::new("From", POINTS, false));
-            v.push(SelInput::new("To", POINTS, false));
+        ROTATE => {
+            v.push(SelInput::new("Axis", AXIS_PICKS, false));
+            // Optional: the axis then runs through this point, as the axis of a circle runs
+            // through its centre. Without it the axis stays where it was picked.
+            v.push(SelInput::new("Pivot", PLACEMENT_POINTS, false));
         }
-        POINT_TO_POSITION => v.push(SelInput::new("Point", POINTS, false)),
+        POINT_TO_POINT => {
+            v.push(SelInput::new("From", PLACEMENT_POINTS, false));
+            // Several To points make a copy at each (#22900), several on one face too.
+            v.push(SelInput::new("To", PLACEMENT_POINTS, true).places());
+        }
+        POINT_TO_POSITION => v.push(SelInput::new("Point", PLACEMENT_POINTS, false)),
         _ => {}
     }
     v
@@ -63,34 +74,55 @@ pub fn inputs(mode: usize) -> Vec<SelInput> {
 
 /// The Object row (above Selection). Object follows what is picked, and choosing it turns the
 /// picks into that kind ([`switch_object`]). An edited Move feature moves bodies alone.
-pub fn object_row(app: &SolveApp, d: &mut Dialog, ui: &mut egui::Ui) {
+pub fn object_row(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
     if !matches!(d.kind, Kind::Move { .. }) || d.editing.is_some() {
         return;
     }
     one_kind(app, d);
     let current = object(d);
     let mut o = current;
-    choice_row(ui, "Object", "move_object", &mut o, &OBJECTS);
+    render(host, [Field::choice("move_object", "Object", &mut o, &OBJECTS)]);
     if o != current {
         switch_object(app, d, o);
     }
 }
 
 /// The Move Type row (below Selection, above the type's own picks). Switching keeps the picks and
-/// the move made so far (`chain`), and starts the new type's values at zero.
-pub fn type_row(app: &SolveApp, d: &mut Dialog, ui: &mut egui::Ui) {
+/// the move made so far (`chain`), and starts the new type's values at zero, except the X, Y
+/// and Z Distance Translate and an unturned Free Move share, which stay as typed. Constrained
+/// components lock Move Type to Free Move so joint-frame handles stay active.
+pub fn type_row(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
+    let move_constraint = constraint(app, d);
+    if matches!(move_constraint, MoveConstraint::SingleJoint(_))
+        && let Kind::Move { mode, .. } = d.kind
+        && mode != FREE
+    {
+        switch_type(app, d, FREE);
+    }
     let Kind::Move { mode, .. } = d.kind else { return };
+    let enabled = matches!(move_constraint, MoveConstraint::Free);
     let mut m = mode;
-    choice_row(ui, "Move Type", "move_type", &mut m, &TYPES);
-    if m != mode {
+    render(host, [Field::choice("move_type", "Move Type", &mut m, &TYPES).enabled(enabled)]);
+    if enabled && m != mode {
         switch_type(app, d, m);
     }
 }
 
 /// Change the Move Type to `m`, keeping the move made so far.
 fn switch_type(app: &SolveApp, d: &mut Dialog, m: usize) {
+    // Free Move without a turn is a translation, as Translate is: its X, Y and Z go on as typed,
+    // so a parameter they name still drives the move. Folded into `chain` they would be numbers.
+    // Translate to Free Move the same: Free Move's X, Y and Z Distance are the same offset, so
+    // they keep what was typed instead of going to zero (owner, 2026-12-17). A turn made after
+    // goes about the bodies as they stood, then the offset, as in Free Move from the start.
+    let carried = match (m, &d.kind) {
+        (TRANSLATE, _) => unturned_free_translation(app, d),
+        (FREE, Kind::Move { mode: TRANSLATE, x, y, z, .. }) => Some([x.clone(), y.clone(), z.clone()]),
+        _ => None,
+    };
     // A type whose picks are missing or whose values don't evaluate adds nothing.
-    if let Ok(Step::Made(p)) = step(app, d)
+    if carried.is_none()
+        && let Ok(Step::Made(p)) = step(app, d)
         && let Ok(made) = transform(app, &p)
     {
         let total = chain(d).map_or(made, |c| mat_mul(&made, &c));
@@ -98,15 +130,27 @@ fn switch_type(app: &SolveApp, d: &mut Dialog, m: usize) {
     }
     let bodies = d.inputs.first().map(|i| i.items.clone()).unwrap_or_default();
     d.kind = kind(m, &app.session.doc);
+    if let (Some([cx, cy, cz]), Kind::Move { x, y, z, .. }) = (carried, &mut d.kind) {
+        (*x, *y, *z) = (cx, cy, cz);
+    }
     d.inputs = inputs(m);
     if let Some(i) = d.inputs.first_mut() {
         i.items = bodies;
     }
     // A kept turn (`axis`, `angle`, `origin`) is in `chain` now; keeping it would turn twice.
-    for key in ["pivot", "origin", "order", "axis", "angle", "about"] {
+    for key in ["pivot", "origin", "order", "axis", "angle", "about", "pivot_x", "pivot_y", "pivot_z", PIVOT_SAVED] {
         d.extra.remove(key);
     }
     d.active = if bodies_empty(d) { 0 } else { 1.min(d.inputs.len() - 1) };
+}
+
+/// Free Move's X, Y and Z as typed, when it turns nothing: no angle that is or could become
+/// (a parameter) other than zero, and no turn kept from an edited move.
+fn unturned_free_translation(app: &SolveApp, d: &Dialog) -> Option<[String; 3]> {
+    let Kind::Move { mode: FREE, x, y, z, rx, ry, rz, .. } = &d.kind else { return None };
+    let still = |a: &String| solidcraft_engine::doc::expr::references(a).is_empty() && ang(app, a).is_ok_and(|v| v.abs() <= 1e-12);
+    let kept_turn = ["axis", "angle"].iter().any(|k| d.extra.contains_key(*k));
+    ([rx, ry, rz].into_iter().all(still) && !kept_turn).then(|| [x.clone(), y.clone(), z.clone()])
 }
 
 /// What the dialog moves ([`OBJECTS`]): an edited Move feature moves bodies.
@@ -130,7 +174,7 @@ fn one_kind(app: &SolveApp, d: &mut Dialog) {
     let unset = !d.extra.contains_key("object");
     let picks = items(d, 0);
     let components = picks.iter().any(|s| matches!(s, Sel::Occurrence { .. }));
-    let bodies = picks.iter().any(|s| matches!(s, Sel::Body { .. }));
+    let bodies = picks.iter().any(|s| matches!(s, Sel::Body { .. } | Sel::Feature { .. }));
     match (components, bodies) {
         (true, false) => set_object(d, OBJECT_COMPONENTS),
         (false, true) => set_object(d, OBJECT_BODIES),
@@ -186,6 +230,7 @@ pub(crate) fn admit(s: &solidcraft_engine::Session, d: &mut Dialog, sel: Sel) ->
             Some(Sel::Occurrence { path })
         }
         Sel::Body { name } if components => crate::dialogs::occurrence_path_of_body(s, &name).map(|path| Sel::Occurrence { path }),
+        Sel::Feature { .. } if components => None,
         other => Some(other),
     }
 }
@@ -232,6 +277,13 @@ fn to_bodies(app: &SolveApp, d: &mut Dialog) {
     let Some(input) = d.inputs.first_mut() else { return };
     let mut out: Vec<Sel> = Vec::new();
     for s in &input.items {
+        if let Sel::Feature { id } = s {
+            let feat = Sel::Feature { id: *id };
+            if !out.contains(&feat) {
+                out.push(feat);
+            }
+            continue;
+        }
         let names = match s {
             Sel::Body { name } => vec![name.clone()],
             Sel::Occurrence { path } => app.session.occurrence_bodies(path, true).unwrap_or_default(),
@@ -329,9 +381,16 @@ fn on_moved(moved: &[String], s: &Sel) -> bool {
 /// (the bodies its placement shows, as a Browser row lists them).
 fn bodies_of(app: &SolveApp, d: &Dialog) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
+    let st = match d.editing {
+        Some((eid, _)) => app.session.model.state_before(eid),
+        None => crate::open_meshing::session_world(&app.session),
+    };
     for sel in items(d, 0) {
         let names = match sel {
             Sel::Body { name } => vec![name.clone()],
+            Sel::Feature { id } if app.session.doc.feature(*id).is_some_and(|f| !f.suppressed) => {
+                st.feature_body_names(*id).into_iter().map(str::to_string).collect()
+            }
             Sel::Occurrence { path } => app.session.occurrence_bodies(path, true).unwrap_or_default(),
             _ => Vec::new(),
         };
@@ -411,6 +470,12 @@ pub(crate) fn add_body_click(app: &mut SolveApp, hits: &[crate::viewport::Hit], 
 
 /// Whether Capture All Positions is ticked (it is at first): OK captures every component move
 /// still pending, these and any made before, as the Capture Position command does.
+/// Point to Point with more than one To point, which copies the selection to each (#22900). An
+/// edited Move feature is one move, and a pasted design is moved, not copied.
+pub(crate) fn several_destinations(d: &Dialog) -> bool {
+    matches!(d.kind, Kind::Move { mode: POINT_TO_POINT, .. }) && d.editing.is_none() && !pasted(d) && items(d, 2).len() > 1
+}
+
 fn captures(d: &Dialog) -> bool {
     d.extra.get("capture").and_then(Value::as_bool).unwrap_or(true)
 }
@@ -449,38 +514,423 @@ pub(crate) fn placement_paths(picks: &[Sel], copy: bool, editing: bool) -> Vec<V
 }
 
 /// The row-major 3x4 matrix `occurrence.move` takes for the rigid move `m`.
-fn matrix_rows(m: &Mat) -> Vec<f64> {
+pub(crate) fn matrix_rows(m: &Mat) -> Vec<f64> {
     (0..3).flat_map(|r| (0..4).map(move |c| m[c][r])).collect()
 }
 
-/// What OK runs. Each component picked without Create Copy moves by its placement: captured
-/// when Capture All Positions is ticked, which then captures the other pending moves too, and
-/// pending when it is not. The bodies picked (or, with Create Copy, the bodies and components)
-/// move by solid.move. Empty when only components are picked, nothing moved them and nothing is
-/// left to capture: OK then just closes.
-pub fn commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, String> {
-    let p = params(app, d)?;
+/// Whether a JSON string or array of strings references any user/model parameter.
+fn has_param_ref(v: &Value) -> bool {
+    match v {
+        Value::String(s) => !solidcraft_engine::doc::expr::references(s).is_empty(),
+        Value::Array(items) => items.iter().any(has_param_ref),
+        _ => false,
+    }
+}
+
+fn check_no_inline_defs(d: &Dialog) -> Result<(), String> {
+    let Kind::Move { mode, x, y, z, rx, ry, rz, angle } = &d.kind else { return Ok(()) };
+    let fields: &[(&str, &str)] = match *mode {
+        FREE => &[("X Distance", x), ("Y Distance", y), ("Z Distance", z), ("X Angle", rx), ("Y Angle", ry), ("Z Angle", rz)],
+        TRANSLATE => &[("X Distance", x), ("Y Distance", y), ("Z Distance", z)],
+        ROTATE => &[("Angle", angle)],
+        POINT_TO_POSITION => &[("X", x), ("Y", y), ("Z", z)],
+        _ => &[],
+    };
+    for (label, text) in fields {
+        crate::length_input::no_definition(text, label)?;
+    }
+    Ok(())
+}
+
+/// Constraint data for a component constrained by a single joint directly to a fixed part.
+#[derive(Clone, Debug)]
+pub(crate) struct SingleJointConstraint {
+    pub(crate) joint_id: u64,
+    pub(crate) kind: JointKind,
+    /// True when the picked occurrence is the joint's B side (positive delta adds to joint values).
+    pub(crate) as_b: bool,
+    /// World-space joint axes `[X, Y, Z]` (unit, right-handed).
+    pub(crate) frame: [Vec3; 3],
+    /// World-space rotation pivot (B's current joint origin in world coordinates).
+    pub(crate) pivot: Vec3,
+    /// Joint DOF index for each free translation axis `[X, Y, Z]` of `frame`.
+    pub(crate) free_translate: [Option<usize>; 3],
+    /// Joint DOF index for each free rotation axis `[X, Y, Z]` of `frame`.
+    pub(crate) free_rotate: [Option<usize>; 3],
+    /// Stored joint values (mm / rad) before this dialog's move.
+    pub(crate) base_values: Vec<f64>,
+    /// Optional `(min, max)` limits (mm / rad) per joint DOF.
+    pub(crate) limits: Vec<Option<(f64, f64)>>,
+    /// Human-readable explanation of which joint constrains the part and which directions are free.
+    pub(crate) reason: String,
+}
+
+/// How joints, grounding, or rigid groups constrain the picked components in Move/Copy.
+#[derive(Clone, Debug)]
+pub(crate) enum MoveConstraint {
+    /// Free to translate and rotate in all 6 DOFs (or moving bodies / copying).
+    Free,
+    /// Fully constrained (0 DOF): cannot move at all.
+    FullyConstrained { reason: String },
+    /// Constrained by a single joint directly to a fixed part: moves only along that joint's free
+    /// axes and updates the joint via `joint.drive` instead of `occurrence.move`.
+    SingleJoint(Box<SingleJointConstraint>),
+    /// Partially constrained by a multi-joint chain, closed loop, or multi-axis orientation joint.
+    ComplexConstrained { reason: String },
+}
+
+#[derive(Clone)]
+struct ConstraintCache {
+    doc_ptr: usize,
+    revision: u64,
+    places: Vec<Vec<u64>>,
+    result: MoveConstraint,
+}
+
+thread_local! {
+    static CONSTRAINT_CACHE: std::cell::RefCell<Option<ConstraintCache>> = const { std::cell::RefCell::new(None) };
+}
+
+impl MoveConstraint {
+    /// Notice shown in the Move/Copy dialog explaining why movement is restricted, if any.
+    pub(crate) fn note(&self) -> Option<&str> {
+        match self {
+            MoveConstraint::Free => None,
+            MoveConstraint::FullyConstrained { reason } | MoveConstraint::ComplexConstrained { reason } => Some(reason),
+            MoveConstraint::SingleJoint(j) => Some(&j.reason),
+        }
+    }
+
+    /// Whether the user can edit any move value (false when fully constrained or complex-constrained).
+    pub(crate) fn allows_values(&self) -> bool {
+        matches!(self, MoveConstraint::Free | MoveConstraint::SingleJoint(_))
+    }
+}
+
+/// Clamp a delta along a single joint's DOF `dof_idx` to its stored limits (if any).
+fn clamp_single_joint_delta(base_values: &[f64], limits: &[Option<(f64, f64)>], as_b: bool, dof_idx: usize, delta: f64) -> f64 {
+    if let Some((lo, hi)) = limits.get(dof_idx).copied().flatten() {
+        let sign = if as_b { 1.0 } else { -1.0 };
+        let base = base_values.get(dof_idx).copied().unwrap_or(0.0);
+        let target = (base + sign * delta).clamp(lo.min(hi), lo.max(hi));
+        sign * (target - base)
+    } else {
+        delta
+    }
+}
+
+/// How the picked components are constrained by grounding, rigid groups, or joints.
+/// Cached per `(doc pointer, session revision, picked placements)` so `joints::solve` runs at
+/// most once per edit/selection instead of multiple times per frame.
+pub(crate) fn constraint(app: &SolveApp, d: &Dialog) -> MoveConstraint {
     let places = placements(d);
+    if places.is_empty() {
+        return MoveConstraint::Free;
+    }
+    let doc_ptr = std::sync::Arc::as_ptr(&app.session.doc) as usize;
+    let revision = app.session.revision;
+    if let Some(cached) = CONSTRAINT_CACHE
+        .with(|c| c.borrow().as_ref().filter(|e| e.doc_ptr == doc_ptr && e.revision == revision && e.places == places).map(|e| e.result.clone()))
+    {
+        return cached;
+    }
+    let result = compute_constraint(app, &places);
+    CONSTRAINT_CACHE.with(|c| {
+        *c.borrow_mut() = Some(ConstraintCache { doc_ptr, revision, places, result: result.clone() });
+    });
+    result
+}
+
+fn compute_constraint(app: &SolveApp, places: &[Vec<u64>]) -> MoveConstraint {
+    let s = &app.session;
+    let mut blocked: Vec<(&[u64], u64, String)> = Vec::new();
+    for path in places {
+        let Some(&occ_id) = path.last() else { continue };
+        // Move/Copy places a component on purpose, so a grounded one moves and stays grounded
+        // (`move_grounded`). Grounding stops drags and joints, not this dialog. A design's
+        // first component is grounded when it is made, so without this it could never move here.
+        if is_grounded(app, occ_id) && s.held_by_rigid_group(occ_id).is_none() {
+            continue;
+        }
+        if let Err(err) = s.drag_group(path) {
+            blocked.push((path.as_slice(), occ_id, err.to_string()));
+        }
+    }
+    if blocked.is_empty() {
+        return MoveConstraint::Free;
+    }
+
+    let doc = &s.doc;
+    let st = s.model.state();
+
+    // Grounded or held in a rigid group: always fully constrained (0 DOF).
+    for &(_, occ_id, ref why) in &blocked {
+        let grounded = doc.occurrences.iter().any(|o| o.id == occ_id && o.grounded);
+        if grounded || s.held_by_rigid_group(occ_id).is_some() {
+            return MoveConstraint::FullyConstrained {
+                reason: solidcraft_ui_text::format("dialog.move_constraint_fixed", &[("reason", why.as_str())]),
+            };
+        }
+    }
+
+    let sol = joints::solve(doc, &st);
+    for &(_, occ_id, ref why) in &blocked {
+        let dof = sol.dof.get(&occ_id).copied().unwrap_or(6);
+        if dof == 0 {
+            return MoveConstraint::FullyConstrained {
+                reason: solidcraft_ui_text::format("dialog.move_constraint_zero_dof", &[("reason", why.as_str())]),
+            };
+        }
+    }
+
+    // Single picked occurrence constrained directly by one joint to a fixed (0-DOF) occurrence:
+    // map its free axes directly onto the triad and dialog fields.
+    if places.len() == 1
+        && let Some(&(_, occ_id, _)) = blocked.first()
+        && let Some(single) = single_joint_constraint(doc, &st, &sol, occ_id)
+    {
+        return single;
+    }
+
+    let summary_occ = blocked.first().map(|&(_, id, _)| id).unwrap_or(0);
+    let dof = sol.dof.get(&summary_occ).copied().unwrap_or(1);
+    let joint_names: Vec<&str> = doc
+        .assembly
+        .joints
+        .iter()
+        .filter(|j| !j.suppressed && (j.a.occurrence == summary_occ || j.b.occurrence == summary_occ))
+        .map(|j| j.name.as_str())
+        .collect();
+    let by = if joint_names.is_empty() {
+        solidcraft_ui_text::tr_by_id("dialog.move_constraint_joints_fallback").to_string()
+    } else {
+        joint_names.join(", ")
+    };
+    let dof_str = dof.to_string();
+    MoveConstraint::ComplexConstrained { reason: solidcraft_ui_text::format("dialog.move_constraint_complex", &[("dof", &dof_str), ("joints", &by)]) }
+}
+
+fn single_joint_constraint(
+    doc: &solidcraft_engine::doc::Document,
+    st: &solidcraft_engine::doc::ModelState,
+    sol: &joints::Solution,
+    occ_id: u64,
+) -> Option<MoveConstraint> {
+    let active: Vec<&joints::Joint> =
+        doc.assembly.joints.iter().filter(|j| !j.suppressed && (j.a.occurrence == occ_id || j.b.occurrence == occ_id)).collect();
+    if active.len() != 1 {
+        return None;
+    }
+    let j = *active.first()?;
+    let (as_b, other) = if j.b.occurrence == occ_id { (true, j.a.occurrence) } else { (false, j.b.occurrence) };
+    let other_fixed = other == 0 || sol.fixed.contains(&other) || sol.dof.get(&other) == Some(&0);
+    if !other_fixed {
+        return None;
+    }
+    // If a motion link drives any DOF of this joint, defer to Drive Joint / viewport drag.
+    if doc.assembly.links.iter().any(|l| l.b == j.id) {
+        return None;
+    }
+    if !as_b && !matches!(j.kind, JointKind::Slider | JointKind::Revolute | JointKind::Cylindrical) {
+        return None;
+    }
+    let (free_translate, free_rotate, msg_key): ([Option<usize>; 3], [Option<usize>; 3], &str) = match j.kind {
+        JointKind::Slider => ([None, None, Some(0)], [None, None, None], "dialog.move_constraint_slider"),
+        JointKind::Revolute => ([None, None, None], [None, None, Some(0)], "dialog.move_constraint_revolute"),
+        JointKind::Cylindrical => ([None, None, Some(1)], [None, None, Some(0)], "dialog.move_constraint_cylindrical"),
+        JointKind::PinSlot => ([Some(1), None, None], [None, None, Some(0)], "dialog.move_constraint_pin_slot"),
+        JointKind::Planar => ([Some(0), Some(1), None], [None, None, Some(2)], "dialog.move_constraint_planar"),
+        JointKind::Parallel => ([Some(0), Some(1), Some(2)], [None, None, Some(3)], "dialog.move_constraint_parallel"),
+        _ => return None,
+    };
+
+    let fa_local = j.offset_frame_a(joints::resolve_origin(doc, st, &j.a).ok()?);
+    let world_a = joints::occurrence_world(doc, j.a.occurrence);
+    let fa_world = mat_mul(&world_a, &fa_local);
+    let unit_col = |col: usize| -> Option<Vec3> {
+        let v = Vec3::new(fa_world[col][0], fa_world[col][1], fa_world[col][2]);
+        let l = v.len();
+        (l > 1e-12).then(|| v * (1.0 / l))
+    };
+    let fx = unit_col(0)?;
+    let fy = unit_col(1)?;
+    let fz = unit_col(2)?;
+    let origin_a = Vec3::new(fa_world[3][0], fa_world[3][1], fa_world[3][2]);
+
+    let dof_count = j.kind.dofs().len();
+    let mut base_values = j.values.clone();
+    base_values.resize(dof_count, 0.0);
+    let mut limits = j.limits.clone();
+    limits.resize(dof_count, None);
+    let base_t = Vec3::new(
+        free_translate[0].and_then(|i| base_values.get(i).copied()).unwrap_or(0.0),
+        free_translate[1].and_then(|i| base_values.get(i).copied()).unwrap_or(0.0),
+        free_translate[2].and_then(|i| base_values.get(i).copied()).unwrap_or(0.0),
+    );
+    let pivot = origin_a + fx * base_t.x + fy * base_t.y + fz * base_t.z;
+    let reason = solidcraft_ui_text::format(msg_key, &[("joint", j.name.as_str())]);
+
+    Some(MoveConstraint::SingleJoint(Box::new(SingleJointConstraint {
+        joint_id: j.id,
+        kind: j.kind,
+        as_b,
+        frame: [fx, fy, fz],
+        pivot,
+        free_translate,
+        free_rotate,
+        base_values,
+        limits,
+        reason,
+    })))
+}
+
+/// Whether the open Move/Copy dialog allows editing values (used by the canvas value box).
+pub(crate) fn can_edit_values(app: &SolveApp, d: &Dialog) -> bool {
+    constraint(app, d).allows_values()
+}
+
+/// Delta translation (mm, in joint frame) and rotation (rad, about joint axes) for a `SingleJoint`,
+/// clamped to the joint's limits so preview and commands agree.
+fn single_joint_deltas(app: &SolveApp, d: &Dialog, j: &SingleJointConstraint) -> Result<([f64; 3], [f64; 3]), String> {
+    let Kind::Move { mode, x, y, z, rx, ry, rz, .. } = &d.kind else { return Err("not a move".into()) };
+    if !matches!(*mode, FREE | TRANSLATE) {
+        return Ok(([0.0; 3], [0.0; 3]));
+    }
+    let clamp_t = |i: usize, text: &str| -> Result<f64, String> {
+        let Some(idx) = j.free_translate[i] else { return Ok(0.0) };
+        Ok(clamp_single_joint_delta(&j.base_values, &j.limits, j.as_b, idx, len(app, text)?))
+    };
+    let clamp_r = |i: usize, text: &str| -> Result<f64, String> {
+        let Some(idx) = j.free_rotate[i] else { return Ok(0.0) };
+        Ok(clamp_single_joint_delta(&j.base_values, &j.limits, j.as_b, idx, ang(app, text)?))
+    };
+    let dt = [clamp_t(0, x)?, clamp_t(1, y)?, clamp_t(2, z)?];
+    let dr = if *mode == FREE { [clamp_r(0, rx)?, clamp_r(1, ry)?, clamp_r(2, rz)?] } else { [0.0; 3] };
+    Ok((dt, dr))
+}
+
+/// World rigid transform corresponding to the current dialog deltas for a `SingleJoint`.
+fn single_joint_world_transform(app: &SolveApp, d: &Dialog, j: &SingleJointConstraint) -> Option<Mat> {
+    let (dt, dr) = single_joint_deltas(app, d, j).ok()?;
+    let world_t = j.frame[0] * dt[0] + j.frame[1] * dt[1] + j.frame[2] * dt[2];
+    let angle = dr[2];
+    Some(rigid(world_t, j.pivot, j.frame[2], angle))
+}
+
+/// What OK runs. Each component picked without Create Copy moves by its placement (or drives its
+/// single constraining joint): when Capture All Positions is ticked, the moved occurrences and any
+/// other pending moves or driven joints are captured into a single `CapturePosition` timeline
+/// feature (and coalesced into one Undo step by `adopt_dialog`); when it is not ticked, the moves
+/// stay pending until Capture Position. Fully constrained components produce no move. The bodies
+/// picked (or, with Create Copy, the bodies and components) move by solid.move. Empty when only
+/// components are picked, nothing moved them and nothing is left to capture: OK then just closes.
+pub fn commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, String> {
+    if several_destinations(d) {
+        // One copy at each To point, each moved from From to it; the original stays (#22900).
+        let mut out = Vec::new();
+        for to in items(d, 2) {
+            let mut one = d.clone();
+            one.extra.insert("copy".into(), json!(true));
+            if let Some(input) = one.inputs.get_mut(2) {
+                input.items = vec![to.clone()];
+            }
+            out.extend(commands(app, &one)?);
+        }
+        return Ok(out);
+    }
+    let places = placements(d);
+    let (bodies, components) = targets(app, d);
+    if !places.is_empty() || (bodies.is_empty() && !components.is_empty()) {
+        check_no_inline_defs(d)?;
+    }
+    let move_constraint = constraint(app, d);
+    match &move_constraint {
+        MoveConstraint::FullyConstrained { .. } | MoveConstraint::ComplexConstrained { .. } => {
+            return Ok(Vec::new());
+        }
+        MoveConstraint::SingleJoint(j) => {
+            let (dt, dr) = single_joint_deltas(app, d, j)?;
+            let sign = if j.as_b { 1.0 } else { -1.0 };
+            let mut next = j.base_values.clone();
+            next.resize(j.kind.dofs().len(), 0.0);
+            let mut changed = false;
+            for i in 0..3 {
+                if let Some(idx) = j.free_translate[i]
+                    && dt[i].abs() > 1e-12
+                    && let Some(slot) = next.get_mut(idx)
+                {
+                    *slot += sign * dt[i];
+                    changed = true;
+                }
+                if let Some(idx) = j.free_rotate[i]
+                    && dr[i].abs() > 1e-12
+                    && let Some(slot) = next.get_mut(idx)
+                {
+                    *slot += sign * dr[i];
+                    changed = true;
+                }
+            }
+            let mut out = Vec::new();
+            if changed {
+                let values: Vec<Value> = next.iter().enumerate().map(|(i, v)| json!(if j.kind.is_angle(i) { v.to_degrees() } else { *v })).collect();
+                out.push(("joint.drive".to_string(), json!({ "joint": j.joint_id, "values": values })));
+            }
+            if captures(d) && (changed || !app.session.pending_moves.is_empty()) {
+                out.push(("component.capture_position".to_string(), json!({})));
+            }
+            let bodies = items(d, 0).body_names();
+            if !bodies.is_empty()
+                && let Some(m) = single_joint_world_transform(app, d, j)
+                && !is_identity(&m)
+            {
+                out.push(("solid.move".to_string(), with_transform(json!({ "bodies": bodies }), &m)));
+            }
+            return Ok(out);
+        }
+        MoveConstraint::Free => {}
+    }
+
+    let p = params(app, d)?;
     let mut out = Vec::new();
     if !places.is_empty() {
         let m = transform(app, &p)?;
         let capture = captures(d);
-        // Captured by the move itself, so one Undo takes it back to where it was. Capturing it
-        // afterwards would leave Undo with it pending where it was moved to.
+        let chained = chain(d).is_some();
+        let has_expr = !chained && ["translate", "origin", "angle"].into_iter().filter_map(|k| p.get(k)).any(has_param_ref);
         let mut moved = Vec::new();
-        if !is_identity(&m) {
-            let matrix = matrix_rows(&m);
-            for path in &places {
+        if !is_identity(&m) || has_expr {
+            let matrix = chained.then(|| matrix_rows(&m));
+            let expanded = expanded_placements(app, &places);
+            for path in &expanded {
                 let Some(&occurrence) = path.last() else { continue };
                 moved.push(occurrence);
-                out.push((
-                    "occurrence.move".to_string(),
-                    json!({ "occurrence": occurrence, "path": path, "space": "world", "matrix": matrix, "tolerance": 1e-6, "capture": capture }),
-                ));
+                let mut cmd_params = json!({
+                    "occurrence": occurrence,
+                    "path": path,
+                    "space": "world",
+                    "capture": false,
+                });
+                if is_grounded(app, occurrence) {
+                    cmd_params["move_grounded"] = json!(true);
+                }
+                if let Some(ref matrix) = matrix {
+                    cmd_params["matrix"] = json!(matrix);
+                    cmd_params["tolerance"] = json!(1e-6);
+                } else if let Some(obj) = cmd_params.as_object_mut() {
+                    // MoveKeys uses #[schemars(deny_unknown_fields)]: never forward solid.move-only keys
+                    // ("about", "bodies", "occurrences", "copy").
+                    for k in ["translate", "origin", "axis", "angle"] {
+                        if let Some(v) = p.get(k) {
+                            obj.insert(k.to_string(), v.clone());
+                        }
+                    }
+                }
+                out.push(("occurrence.move".to_string(), cmd_params));
             }
         }
-        // Capture All Positions: the components moved before, and not captured, too.
-        if capture && app.session.pending_moves.keys().any(|id| !moved.contains(id)) {
+        // Capture All Positions: record moved components and any pre-existing pending moves/joints
+        // into one editable CapturePosition timeline feature.
+        if capture && (!moved.is_empty() || !app.session.uncaptured_moves().is_empty() || app.session.uncaptured_joint_count() > 0) {
             out.push(("component.capture_position".to_string(), json!({})));
         }
     }
@@ -491,15 +941,66 @@ pub fn commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, Stri
     Ok(out)
 }
 
+/// Whether the occurrence `id` is grounded.
+fn is_grounded(app: &SolveApp, id: u64) -> bool {
+    app.session.doc.occurrences.iter().any(|o| o.id == id && o.grounded)
+}
+
+/// Expand floating joint chains so moving or previewing any member carries its free connected group.
+/// A grounded component carries the parts joined to it the same way (`carried_group`), so the
+/// preview and a move left for Capture Position take them along, not only the captured result.
+fn expanded_placements(app: &SolveApp, places: &[Vec<u64>]) -> Vec<Vec<u64>> {
+    let mut expanded: Vec<Vec<u64>> = Vec::new();
+    for path in places {
+        let group = app.session.carried_group(path).unwrap_or_else(|_| vec![path.clone()]);
+        for member in group {
+            if let Some(&occ) = member.last()
+                && !expanded.iter().any(|p| p.last() == Some(&occ))
+            {
+                expanded.push(member);
+            }
+        }
+    }
+    expanded
+}
+
 /// What the preview draws. The components that move by their placement are drawn as their
 /// bodies moved, which is where the placement move will put them: one solid.move of every moved
 /// body, which the fast move preview draws (`move_preview`) without evaluating the design. What
 /// is hidden is left out of the preview (it still moves on OK), so hiding a body or a component
 /// while it moves hides it; with everything hidden there is nothing to preview.
 pub(crate) fn preview(app: &SolveApp, d: &Dialog, cmds: &mut Vec<(String, Value)>) {
-    if !placements(d).is_empty() {
-        let Some(m) = params(app, d).ok().and_then(|p| transform(app, &p).ok()) else { return };
-        *cmds = vec![("solid.move".to_string(), with_transform(json!({ "bodies": bodies_of(app, d) }), &m))];
+    let places = placements(d);
+    if !places.is_empty() {
+        match constraint(app, d) {
+            MoveConstraint::FullyConstrained { .. } | MoveConstraint::ComplexConstrained { .. } => {
+                cmds.clear();
+                return;
+            }
+            MoveConstraint::SingleJoint(j) => {
+                let Some(m) = single_joint_world_transform(app, d, &j) else {
+                    cmds.clear();
+                    return;
+                };
+                if is_identity(&m) {
+                    cmds.clear();
+                    return;
+                }
+                *cmds = vec![("solid.move".to_string(), with_transform(json!({ "bodies": bodies_of(app, d) }), &m))];
+            }
+            MoveConstraint::Free => {
+                let Some(m) = params(app, d).ok().and_then(|p| transform(app, &p).ok()) else { return };
+                let mut bodies = bodies_of(app, d);
+                for path in expanded_placements(app, &places) {
+                    for name in app.session.occurrence_bodies(&path, true).unwrap_or_default() {
+                        if !bodies.contains(&name) {
+                            bodies.push(name);
+                        }
+                    }
+                }
+                *cmds = vec![("solid.move".to_string(), with_transform(json!({ "bodies": bodies }), &m))];
+            }
+        }
     }
     for (id, p) in cmds.iter_mut() {
         if id != "solid.move" {
@@ -525,7 +1026,8 @@ pub(crate) fn preview(app: &SolveApp, d: &Dialog, cmds: &mut Vec<(String, Value)
 /// The picked components whose positions are pending (moved, not captured yet): Revert Position
 /// puts just these back.
 pub(crate) fn revertible(app: &SolveApp, d: &Dialog) -> Vec<u64> {
-    placements(d).iter().filter_map(|path| path.last().copied()).filter(|id| app.session.pending_moves.contains_key(id)).collect()
+    let uncaptured = app.session.uncaptured_moves();
+    placements(d).iter().filter_map(|path| path.last().copied()).filter(|id| uncaptured.contains_key(id)).collect()
 }
 
 /// Whether OK has nothing to run (see [`commands`]).
@@ -533,26 +1035,31 @@ pub(crate) fn nothing_to_run(app: &SolveApp, d: &Dialog) -> bool {
     matches!(d.kind, Kind::Move { .. }) && commands(app, d).is_ok_and(|c| c.is_empty())
 }
 
-/// Move/Copy opened on one component (from its Browser menu, the ribbon with it selected, or a
-/// pasted design: `pasted`, which offers no Create Copy), which then moves by its placement.
+/// Move/Copy opened on a single placement, including a newly pasted design.
 pub(crate) fn open_on_occurrence(app: &mut SolveApp, path: Vec<u64>, pasted: bool) {
-    if path.is_empty() {
+    open_on_occurrences(app, vec![path], pasted);
+}
+
+/// Open Move/Copy on the specified placements. The dialog owns their selection while it is open.
+pub(crate) fn open_on_occurrences(app: &mut SolveApp, paths: Vec<Vec<u64>>, pasted: bool) {
+    if paths.is_empty() || paths.iter().any(Vec::is_empty) {
         return;
     }
     crate::dialogs::cancel(app);
     app.tool = None;
     let Some(mut d) = crate::dialogs::Dialog::for_command(app, "solid.move") else { return };
     if let Some(input) = d.inputs.first_mut() {
-        input.items = vec![Sel::Occurrence { path }];
+        input.items = paths.into_iter().map(|path| Sel::Occurrence { path }).collect();
     }
-    // Selection has the focus, as when the dialog opens from the ribbon.
     d.active = 0;
     if pasted {
         d.extra.insert("pasted".into(), json!(true));
         d.extra.remove("copy");
+        let _ = app.session.execute("select.clear", &json!({}));
+    } else {
+        d.take_preselection(&mut app.session);
     }
     set_object(&mut d, OBJECT_COMPONENTS);
-    let _ = app.session.execute("select.clear", &json!({}));
     app.dialog = Some(d);
 }
 
@@ -586,7 +1093,19 @@ fn targets(app: &SolveApp, d: &Dialog) -> (Vec<String>, Vec<Vec<u64>>) {
         if d.editing.is_none() {
             return (items(d, 0).body_names(), Vec::new());
         }
-        return (bodies_of(app, d), Vec::new());
+        // Keep explicit `Sel::Body` picks and expand `Sel::Occurrence` (if any), without expanding
+        // `Sel::Feature` into static body names — dynamic features stay in `body_features`.
+        let mut out = items(d, 0).body_names();
+        for sel in items(d, 0) {
+            if let Sel::Occurrence { path } = sel {
+                for name in app.session.occurrence_bodies(path, true).unwrap_or_default() {
+                    if !out.contains(&name) {
+                        out.push(name);
+                    }
+                }
+            }
+        }
+        return (out, Vec::new());
     }
     let components = items(d, 0)
         .iter()
@@ -598,11 +1117,15 @@ fn targets(app: &SolveApp, d: &Dialog) -> (Vec<String>, Vec<Vec<u64>>) {
     (items(d, 0).body_names(), components)
 }
 
-/// The solid.move parameters that name what the move moves (`bodies`, and `occurrences` when
-/// there are components to copy).
+/// The solid.move parameters that name what the move moves (`bodies`, `body_features`, and
+/// `occurrences` when there are components to copy).
 fn targets_json(app: &SolveApp, d: &Dialog) -> Value {
     let (bodies, components) = targets(app, d);
+    let body_features = crate::dialogs::sel_feature_ids(items(d, 0));
     let mut p = json!({ "bodies": bodies });
+    if !body_features.is_empty() {
+        p["body_features"] = json!(body_features);
+    }
     if !components.is_empty() {
         p["occurrences"] = json!(components);
     }
@@ -619,25 +1142,39 @@ fn carried(d: &Dialog, moved: bool, p: Vec3) -> Vec3 {
 }
 
 /// The value rows after the inputs; true when Enter was pressed in one.
-pub fn rows(ui: &mut egui::Ui, k: &mut Kind) -> bool {
+/// Constrained dimensions are shown disabled with a notice explaining why.
+pub(crate) fn rows(host: &mut impl ToolBody, k: &mut Kind, move_constraint: &MoveConstraint) -> bool {
     let Kind::Move { mode, x, y, z, rx, ry, rz, angle } = k else { return false };
+    if let Some(note) = move_constraint.note() {
+        host.show([Field::content("move_constraint", crate::tool_form::Content::Note(note))]);
+    }
+    let (t_on, r_on, all_on) = match move_constraint {
+        MoveConstraint::Free => ([true; 3], [true; 3], true),
+        MoveConstraint::SingleJoint(j) => (j.free_translate.map(|o| o.is_some()), j.free_rotate.map(|o| o.is_some()), true),
+        MoveConstraint::FullyConstrained { .. } | MoveConstraint::ComplexConstrained { .. } => ([false; 3], [false; 3], false),
+    };
     let mut enter = false;
+    let mut gated_row = |enabled: bool, id: &str, label: &str, value: &mut String| {
+        if render(host, [Field::expr(id, label, value, "").enabled(enabled)]) && enabled {
+            enter = true;
+        }
+    };
     match *mode {
         FREE | TRANSLATE => {
-            enter |= expr_row(ui, "X Distance", x);
-            enter |= expr_row(ui, "Y Distance", y);
-            enter |= expr_row(ui, "Z Distance", z);
+            gated_row(t_on[0], "x_distance", "X Distance", x);
+            gated_row(t_on[1], "y_distance", "Y Distance", y);
+            gated_row(t_on[2], "z_distance", "Z Distance", z);
             if *mode == FREE {
-                enter |= expr_row(ui, "X Angle", rx);
-                enter |= expr_row(ui, "Y Angle", ry);
-                enter |= expr_row(ui, "Z Angle", rz);
+                gated_row(r_on[0], "x_angle", "X Angle", rx);
+                gated_row(r_on[1], "y_angle", "Y Angle", ry);
+                gated_row(r_on[2], "z_angle", "Z Angle", rz);
             }
         }
-        ROTATE => enter |= expr_row(ui, "Angle", angle),
+        ROTATE => gated_row(all_on && r_on.iter().any(|&b| b), "angle", "Angle", angle),
         POINT_TO_POSITION => {
-            enter |= expr_row(ui, "X", x);
-            enter |= expr_row(ui, "Y", y);
-            enter |= expr_row(ui, "Z", z);
+            gated_row(t_on[0], "x", "X", x);
+            gated_row(t_on[1], "y", "Y", y);
+            gated_row(t_on[2], "z", "Z", z);
         }
         _ => {}
     }
@@ -662,6 +1199,31 @@ fn sel_point(app: &SolveApp, d: &Dialog, s: Option<&Sel>) -> Option<Vec3> {
             Some(crate::dialogs::edge_circle_in(&st, body, *index).map_or(*point, |(c, ..)| carried(d, on_moved(&bodies_of(app, d), s), c)))
         }
         Sel::Vertex { point, .. } | Sel::Face { point, .. } => Some(*point),
+        // A sketch point on another copy of its part, where that copy stands.
+        Sel::PlacedSketchPoint { sketch, id, path } => {
+            crate::open_meshing::session_world(&app.session).placed_sketch_point(*sketch, path, id).map(|(at, _)| at)
+        }
+        Sel::SketchPoint { .. } | Sel::ExternalSketchPoint { .. } => {
+            let (sketch, point) = match s {
+                Sel::ExternalSketchPoint { sketch, id } => (*sketch, id.as_str()),
+                Sel::SketchPoint { id } => {
+                    let (sketch, point) = id.split_once(':')?;
+                    (sketch.parse().ok()?, point)
+                }
+                _ => return None,
+            };
+            let state = crate::open_meshing::session_world(&app.session);
+            solidcraft_engine::doc::construct::sketch_point_position(&state, sketch, point)
+        }
+        // A component's origin is no construction feature: its key names the placement (#32392).
+        // The origin of a component being moved goes with the move made so far.
+        Sel::ConstructionPoint { name, feature: None } if app.session.origin_point(name).is_some() => {
+            let moved = solidcraft_engine::origins::datum(name).is_some_and(|o| placements(d).iter().any(|m| o.path.starts_with(m)));
+            app.session.origin_point(name).map(|p| carried(d, moved, p))
+        }
+        Sel::ConstructionPoint { name, feature } => solidcraft_engine::view::construction_points(&app.session)
+            .into_iter()
+            .find_map(|(f, candidate, point)| feature.map_or(candidate == *name, |id| f == id).then_some(point)),
         _ => None,
     }
 }
@@ -708,6 +1270,12 @@ fn pivot(app: &SolveApp, d: &Dialog) -> Option<Vec3> {
     if let Some(p) = sel_point(app, d, items(d, 1).first()) {
         return Some(p);
     }
+    if let Ok(Some((p, _))) = rotate_pivot(app, d) {
+        return Some(p);
+    }
+    if saved_pivot_cleared(d) {
+        return bodies_center(app, d);
+    }
     if let Some(a) = d.extra.get("pivot").and_then(|v| serde_json::from_value::<[f64; 3]>(v.clone()).ok()) {
         return Some(Vec3::new(a[0], a[1], a[2]));
     }
@@ -734,7 +1302,7 @@ fn turn_on_centre(app: &SolveApp, d: &mut Dialog) {
     }
     let (Some(at), Some(centre)) = (moved_centre(app, d), bodies_center(app, d)) else { return };
     let t = at - centre;
-    for key in ["pivot", "origin"] {
+    for key in ["pivot", "origin", "pivot_x", "pivot_y", "pivot_z", PIVOT_SAVED] {
         d.extra.remove(key);
     }
     if let Kind::Move { x, y, z, .. } = &mut d.kind {
@@ -753,13 +1321,13 @@ fn length(app: &SolveApp, v: f64) -> String {
 }
 
 fn len(app: &SolveApp, s: &str) -> Result<f64, String> {
-    crate::length_input::eval(&app.session.doc, s, ValueKind::Length)
+    crate::length_input::eval_or_zero(&app.session.doc, s, ValueKind::Length)
         .map_err(|e| e.to_string())
         .and_then(|v| if v.is_finite() { Ok(v) } else { Err("not a number".into()) })
 }
 
 fn ang(app: &SolveApp, s: &str) -> Result<f64, String> {
-    crate::length_input::eval(&app.session.doc, s, ValueKind::Angle)
+    crate::length_input::eval_or_zero(&app.session.doc, s, ValueKind::Angle)
         .map_err(|e| e.to_string())
         .and_then(|v| if v.is_finite() { Ok(v) } else { Err("not a number".into()) })
 }
@@ -797,7 +1365,9 @@ fn bake_turn(app: &SolveApp, d: &mut Dialog) {
     }
 }
 
-fn deg(v: f64) -> String {
+/// An angle in radians as the text a dialog field shows: degrees to four decimals, trailing
+/// zeros dropped, so a snapped ring turn reads "30 deg" rather than "29.999999999999996 deg".
+pub(crate) fn deg(v: f64) -> String {
     let s = format!("{:.4}", v.to_degrees());
     let s = s.trim_end_matches('0').trim_end_matches('.');
     format!("{} deg", if s == "-0" || s.is_empty() { "0" } else { s })
@@ -817,8 +1387,87 @@ pub fn params(app: &SolveApp, d: &Dialog) -> Result<Value, String> {
     };
     if d.extra.get("copy").and_then(Value::as_bool).unwrap_or(false) {
         p["copy"] = json!(true);
+    } else {
+        let keep = keeps_axes(app, d);
+        let bodies = names(&p);
+        let body_features = feature_ids(&p);
+        // An edited Move keeps the lists it was saved with while its bodies are unchanged: the
+        // constructions it leaves behind whatever the option says, and those it carries while
+        // the option stays as it was, so confirming it as it is replays the same constructions.
+        let saved = d.extra.get("saved_axes").filter(|s| {
+            s.get("bodies").is_some_and(|b| *b == json!(bodies))
+                && s.get("body_features").map_or(body_features.is_empty(), |bf| *bf == json!(body_features))
+        });
+        let list = |key: &str| saved.and_then(|s| s.get(key)).filter(|l| l.as_array().is_some_and(|a| !a.is_empty())).cloned();
+        if let Some(leave) = list("leave") {
+            p["leave"] = leave;
+        }
+        let same_option = saved.is_some_and(|s| s.get("keep").and_then(Value::as_bool) == Some(keep));
+        if same_option {
+            if let Some(carry) = list("carry") {
+                p["carry"] = carry;
+            }
+        } else if keep {
+            let all_bodies = bodies_of(app, d);
+            let through = axes_through(app, d.editing.map(|(id, _)| id), &all_bodies);
+            if !through.is_empty() {
+                p["carry"] = json!(through);
+            }
+        }
     }
     Ok(p)
+}
+
+/// The body names a solid.move parameter set lists.
+fn names(p: &Value) -> Vec<String> {
+    p.get("bodies").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
+}
+
+/// The feature ids a solid.move parameter set lists.
+fn feature_ids(p: &Value) -> Vec<u64> {
+    p.get("body_features").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).collect()
+}
+
+/// Whether Keep Axes With Body is ticked. It starts unticked, so an ordinary Move moves what it
+/// always did.
+pub(crate) fn keeps_axes(_app: &SolveApp, d: &Dialog) -> bool {
+    d.extra.get("keep_axes").and_then(Value::as_bool).unwrap_or(false)
+}
+
+/// The construction axes held only by fixed points (a Center Pole) whose line runs through one
+/// of `bodies`, by feature id: Keep Axes With Body takes them along. Axes built on the bodies go
+/// with them anyway (#10127), and one that also reads a body, a plane or a sketch stays. Tested
+/// where the placed model puts the bodies before this Move: for an edited Move, the model
+/// before it, so a pole the bodies are moved away from is still found.
+pub(crate) fn axes_through(app: &SolveApp, editing: Option<u64>, bodies: &[String]) -> Vec<u64> {
+    let world = match editing {
+        Some(id) => {
+            std::sync::Arc::new(solidcraft_engine::doc::world_state(&app.session.doc, &app.session.model.state_before(id)).unwrap_or_default())
+        }
+        None => crate::open_meshing::session_world(&app.session),
+    };
+    let boxes: Vec<_> = bodies.iter().filter_map(|n| world.body(n).map(|b| b.mesh().bounds())).collect();
+    let mut through = Vec::new();
+    for c in &world.construct {
+        let solidcraft_engine::doc::construct::ConstructGeom::Axis { origin, dir } = c.geom else { continue };
+        if fixed_points_axis(app, c.feature)
+            && !through.contains(&c.feature)
+            && boxes.iter().any(|b| solidcraft_kernel::line_meets_box(b, origin, dir))
+        {
+            through.push(c.feature);
+        }
+    }
+    through
+}
+
+/// Whether the construction axis `feature` is drawn through two fixed points (or the origin), so
+/// nothing a Move does takes it along unless it is carried.
+fn fixed_points_axis(app: &SolveApp, feature: u64) -> bool {
+    use solidcraft_engine::doc::construct::{AxisDef, GeoRef};
+    let fixed = |g: &GeoRef| matches!(g, GeoRef::Point { .. } | GeoRef::Origin);
+    app.session.doc.feature(feature).is_some_and(
+        |f| matches!(&f.kind, solidcraft_engine::doc::FeatureKind::ConstructionAxis { def: AxisDef::TwoPoints { a, b }, .. } if fixed(a) && fixed(b)),
+    )
 }
 
 /// The current type's move, or what it still needs picked.
@@ -873,38 +1522,60 @@ fn with_transform(mut p: Value, m: &Mat) -> Value {
 fn step(app: &SolveApp, d: &Dialog) -> Result<Step, String> {
     let Kind::Move { mode, x, y, z, rx, ry, rz, angle } = &d.kind else { return Err("not a move".into()) };
     let (bodies, components) = targets(app, d);
-    if bodies.is_empty() && components.is_empty() && placements(d).is_empty() {
+    if bodies.is_empty() && components.is_empty() && placements(d).is_empty() && crate::dialogs::sel_feature_ids(items(d, 0)).is_empty() {
         return Err("select bodies first".into());
     }
     let need_point = |i: usize, what: &str| sel_point(app, d, items(d, i).first()).ok_or(format!("select {what} first"));
     let num = |t: Vec3| json!([mm(t.x), mm(t.y), mm(t.z)]);
+    // Picked points already use millimetres. Keep their precision and tell the dialog's
+    // parameter conversion which unit these distances use.
+    let point_delta = |t: Vec3| json!(<[f64; 3]>::from(t).map(|distance| format!("{distance} mm")));
     let mut p = targets_json(app, d);
+    let axis_len = |s: &str| crate::length_input::or_zero(&app.session.doc, s, ValueKind::Length);
+    let axis_ang = |s: &str| crate::length_input::or_zero(&app.session.doc, s, ValueKind::Angle);
     match *mode {
-        TRANSLATE => p["translate"] = json!([x, y, z]),
+        TRANSLATE => p["translate"] = json!([axis_len(x), axis_len(y), axis_len(z)]),
         FREE => {
             let a = [ang(app, rx)?, ang(app, ry)?, ang(app, rz)?];
             let turned: Vec<usize> = (0..3).filter(|i| a[*i].abs() > 1e-12).collect();
-            if turned.is_empty() {
-                p["translate"] = json!([x, y, z]);
+            let zero_param: Vec<usize> =
+                (0..3).filter(|i| a[*i].abs() <= 1e-12 && !solidcraft_engine::doc::expr::references([rx, ry, rz][*i]).is_empty()).collect();
+            if turned.is_empty() && zero_param.is_empty() {
+                p["translate"] = json!([axis_len(x), axis_len(y), axis_len(z)]);
                 // A rotation kept from an edited move about another axis.
                 for k in ["axis", "angle", "origin"] {
                     if let Some(v) = d.extra.get(k) {
                         p[k] = v.clone();
                     }
                 }
+            } else if !zero_param.is_empty() && turned.len() + zero_param.len() > 1 {
+                return Err(if turned.is_empty() {
+                    "cannot combine multiple zero-valued angle expressions into a single axis-angle move".into()
+                } else {
+                    "cannot combine a non-zero angle with a zero-valued angle expression into a single axis-angle move".into()
+                });
             } else {
                 let piv = pivot(app, d).ok_or("select bodies first")?;
                 let r = gizmo::turn_of(a, order(d));
                 let (axis, th) = gizmo::axis_angle(&r);
-                p["origin"] = if items(d, 1).is_empty() { d.extra.get("origin").cloned().unwrap_or_else(|| num(piv)) } else { num(piv) };
-                p["translate"] = json!([x, y, z]);
-                match turned.as_slice() {
+                p["origin"] = if items(d, 1).is_empty() && !saved_pivot_cleared(d) {
+                    rotate_pivot(app, d)?.map(|(_, origin)| origin).or_else(|| d.extra.get("origin").cloned()).unwrap_or_else(|| num(piv))
+                } else {
+                    num(piv)
+                };
+                p["translate"] = json!([axis_len(x), axis_len(y), axis_len(z)]);
+                let single = match turned.as_slice() {
+                    [i] => Some(*i),
+                    [] => zero_param.first().copied(),
+                    _ => None,
+                };
+                match single {
                     // A single turn keeps its angle expression and pivot independently.
-                    [i] => {
-                        p["axis"] = json!([[1, 0, 0], [0, 1, 0], [0, 0, 1]][*i]);
-                        p["angle"] = json!([rx, ry, rz][*i]);
+                    Some(i) => {
+                        p["axis"] = json!([[1, 0, 0], [0, 1, 0], [0, 0, 1]][i]);
+                        p["angle"] = json!(axis_ang([rx, ry, rz][i]));
                     }
-                    _ => {
+                    None => {
                         p["axis"] = json!([axis.x, axis.y, axis.z]);
                         p["angle"] = json!(deg(th));
                     }
@@ -928,11 +1599,19 @@ fn step(app: &SolveApp, d: &Dialog) -> Result<Step, String> {
                 p["axis"] = json!([a.x, a.y, a.z]);
             }
             ang(app, angle)?;
-            p["angle"] = json!(angle);
+            p["angle"] = json!(axis_ang(angle));
             // A body's edge or round face is kept as a reference, so the turn follows it when an
             // earlier step moves the body (#17974).
             if let Some(about) = items(d, 1).first().and_then(turn_about) {
                 p["about"] = about;
+            }
+            // A pivot sends the same direction through that point. The edge or face reference
+            // would work the origin out again, so it goes.
+            if let Some((_, origin)) = rotate_pivot(app, d)? {
+                p["origin"] = origin;
+                if let Some(o) = p.as_object_mut() {
+                    o.remove("about");
+                }
             }
         }
         POINT_TO_POINT => {
@@ -940,7 +1619,7 @@ fn step(app: &SolveApp, d: &Dialog) -> Result<Step, String> {
                 (Ok(from), Ok(to)) => (from, to),
                 (Err(e), _) | (_, Err(e)) => return Ok(Step::Needs(e)),
             };
-            p["translate"] = num(to - from);
+            p["translate"] = point_delta(to - from);
         }
         _ => {
             let from = match need_point(1, "the point to move") {
@@ -948,14 +1627,136 @@ fn step(app: &SolveApp, d: &Dialog) -> Result<Step, String> {
                 Err(e) => return Ok(Step::Needs(e)),
             };
             let at = Vec3::new(len(app, x)?, len(app, y)?, len(app, z)?);
-            p["translate"] = num(at - from);
+            p["translate"] = point_delta(at - from);
         }
     }
     Ok(Step::Made(p))
 }
 
+/// The point the turn goes through when one is given: in Rotate the picked Pivot, else the typed
+/// Pivot X, Y and Z (a blank one is 0, all blank is none). An edited turn's Pivot X, Y and Z show
+/// its saved point, in Free Move too. The point and the origin to send, typed expressions kept
+/// as typed, a bare number read in the design's unit.
+fn rotate_pivot(app: &SolveApp, d: &Dialog) -> Result<Option<(Vec3, Value)>, String> {
+    let Kind::Move { mode, .. } = d.kind else { return Ok(None) };
+    let saved = d.extra.get(PIVOT_SAVED);
+    match mode {
+        ROTATE => {
+            if let Some(p) = sel_point(app, d, items(d, 2).first()) {
+                return Ok(Some((p, json!([mm(p.x), mm(p.y), mm(p.z)]))));
+            }
+            // Another axis runs where it is, not through the point the edit filled in.
+            if saved_pivot_dropped(&d.inputs, &d.extra) {
+                return Ok(None);
+            }
+        }
+        // Free Move has its own Pivot pick, which comes first.
+        FREE if saved.is_some() && items(d, 1).is_empty() => {}
+        _ => return Ok(None),
+    }
+    let typed = typed_pivot(&d.extra);
+    if typed.iter().all(String::is_empty) {
+        return Ok(None);
+    }
+    // Fields left as the edit filled them send the stored origin itself.
+    if saved == Some(&json!(typed))
+        && let Some(origin) = d.extra.get("origin")
+        && let Ok([x, y, z]) = serde_json::from_value::<[String; 3]>(origin.clone())
+    {
+        let at = |e: &str| app.session.doc.eval(e, ValueKind::Length).map_err(|e| e.to_string());
+        return Ok(Some((Vec3::new(at(&x)?, at(&y)?, at(&z)?), origin.clone())));
+    }
+    let text = typed.map(|t| crate::length_input::expression(&app.session.doc, if t.is_empty() { "0 mm" } else { &t }, ValueKind::Length));
+    let p = Vec3::new(len(app, &text[0])?, len(app, &text[1])?, len(app, &text[2])?);
+    Ok(Some((p, json!(text))))
+}
+
+fn typed_pivot(extra: &serde_json::Map<String, Value>) -> [String; 3] {
+    PIVOT_KEYS.map(|k| extra.get(k).and_then(Value::as_str).map(str::trim).unwrap_or("").to_string())
+}
+
+/// Whether an axis was picked over an edited turn's own while Pivot X, Y and Z still show what
+/// the edit filled in, which then says nothing about the new axis.
+fn saved_pivot_dropped(inputs: &[SelInput], extra: &serde_json::Map<String, Value>) -> bool {
+    !crate::selection::items(inputs, 1).is_empty() && extra.get(PIVOT_SAVED) == Some(&json!(typed_pivot(extra)))
+}
+
+/// Whether an edited Free Move turn's Pivot X, Y and Z were all cleared: it then turns about the
+/// bodies' centre.
+fn saved_pivot_cleared(d: &Dialog) -> bool {
+    matches!(d.kind, Kind::Move { mode: FREE, .. })
+        && items(d, 1).is_empty()
+        && d.extra.contains_key(PIVOT_SAVED)
+        && typed_pivot(&d.extra).iter().all(String::is_empty)
+}
+
+/// Whether a Pivot other than the saved one is given: picked, or typed over what an edit filled in.
+fn pivot_changed(inputs: &[SelInput], extra: &serde_json::Map<String, Value>) -> bool {
+    let typed = typed_pivot(extra);
+    !crate::selection::items(inputs, 2).is_empty() || (typed.iter().any(|t| !t.is_empty()) && extra.get(PIVOT_SAVED) != Some(&json!(typed)))
+}
+
+/// Puts an edited turn's saved point into Pivot X, Y and Z. A turn about an edge or face has no
+/// point of its own, and Rotate leaves a turn about the origin blank, so that another axis
+/// picked then runs where it is.
+fn show_saved_pivot(doc: &solidcraft_engine::doc::Document, d: &mut Dialog, origin: [String; 3], mode: usize) {
+    let texts = origin.map(|e| crate::length_input::stored(doc, &e));
+    if mode == ROTATE && texts.iter().all(|t| doc.eval(t, ValueKind::Length).is_ok_and(|v| v.abs() < 1e-12)) {
+        return;
+    }
+    for (key, text) in PIVOT_KEYS.into_iter().zip(&texts) {
+        d.extra.insert(key.into(), json!(text));
+    }
+    d.extra.insert(PIVOT_SAVED.into(), json!(texts));
+}
+
+/// `extra` keys of the typed pivot.
+const PIVOT_KEYS: [&str; 3] = ["pivot_x", "pivot_y", "pivot_z"];
+/// `extra` key of what an edit filled Pivot X, Y and Z with.
+const PIVOT_SAVED: &str = "pivot_saved";
+
+/// Rotate's typed Pivot X, Y and Z, under its Angle (empty: no pivot typed), and an edited Free
+/// Move turn's. Returns true when Enter was pressed in one.
+pub fn pivot_rows(host: &mut impl ToolBody, k: &Kind, inputs: &[SelInput], extra: &mut serde_json::Map<String, Value>) -> bool {
+    let shown = match k {
+        Kind::Move { mode: ROTATE, .. } => true,
+        Kind::Move { mode: FREE, .. } => extra.contains_key(PIVOT_SAVED),
+        _ => false,
+    };
+    if !shown {
+        return false;
+    }
+    // The filled-in point goes with the axis it belonged to.
+    if matches!(k, Kind::Move { mode: ROTATE, .. }) && saved_pivot_dropped(inputs, extra) {
+        for key in PIVOT_KEYS.into_iter().chain([PIVOT_SAVED]) {
+            extra.remove(key);
+        }
+    }
+    let mut enter = false;
+    for (key, label) in PIVOT_KEYS.into_iter().zip(["Pivot X", "Pivot Y", "Pivot Z"]) {
+        let mut text = extra.get(key).and_then(Value::as_str).unwrap_or("").to_string();
+        if render(host, [Field::expr(key, label, &mut text, "").with_quantity(solidcraft_ui_intent::form::Quantity::Length)]) {
+            enter = true;
+        }
+        if extra.get(key).and_then(Value::as_str).unwrap_or("") != text {
+            if text.is_empty() {
+                extra.remove(key);
+            } else {
+                extra.insert(key.into(), json!(text));
+            }
+        }
+    }
+    enter
+}
+
+/// Rotate's Pivot pick (input `index`) is optional: after the axis the Axis stays active, and a
+/// right-click runs OK, as without it.
+pub(crate) fn optional_pivot(k: &Kind, index: usize) -> bool {
+    index == 2 && matches!(k, Kind::Move { mode: ROTATE, .. })
+}
+
 /// An axis line: origin axes and sketch lines, a straight or circular body edge, or a cylinder,
-/// cone or torus face (`dialogs::axis_of`), or a straight edge of a body where it was modelled;
+/// cone or torus face (`dialogs::picked_axis`), or a straight edge of a body where it was modelled;
 /// on a moved body, where the earlier types' move puts it.
 fn axis_line(app: &SolveApp, d: &Dialog, s: &Sel) -> Option<(Vec3, Vec3)> {
     let (o, a) = modelled_axis(app, s)?;
@@ -975,7 +1776,7 @@ fn turn_about(s: &Sel) -> Option<Value> {
 }
 
 fn modelled_axis(app: &SolveApp, s: &Sel) -> Option<(Vec3, Vec3)> {
-    if let Some(a) = crate::dialogs::axis_of(app, s) {
+    if let Some(a) = crate::dialogs::picked_axis(app, s) {
         return Some(a);
     }
     let Sel::Edge { body, index, .. } = s else { return None };
@@ -1005,29 +1806,88 @@ fn kept_axis_line(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
     Some((Vec3::new(len(app, &ox).ok()?, len(app, &oy).ok()?, len(app, &oz).ok()?), Vec3::new(ax, ay, az)))
 }
 
+/// What an edited turn keeping its own axis says: with another Pivot it no longer runs where it
+/// was, nor follows its edge or face.
+fn kept_axis_message(inputs: &[SelInput], extra: &serde_json::Map<String, Value>) -> Option<&'static str> {
+    kept_axis(inputs, extra)?;
+    Some(if pivot_changed(inputs, extra) {
+        "dialog.move_kept_direction"
+    } else if extra.contains_key("about") {
+        "dialog.move_kept_edge"
+    } else {
+        "dialog.move_kept_axis"
+    })
+}
+
 /// Under Rotate's Angle row, while an edited turn keeps its own axis: says so (#17560).
-pub fn kept_axis_note(ui: &mut egui::Ui, inputs: &[SelInput], extra: &serde_json::Map<String, Value>) {
-    if kept_axis(inputs, extra).is_some() {
-        let key = if extra.contains_key("about") { "dialog.move_kept_edge" } else { "dialog.move_kept_axis" };
-        let text = solidcraft_ui_text::tr(key);
-        ui.add(egui::Label::new(egui::RichText::new(text).color(solidcraft_theme::Tokens::get().text_dim)).wrap());
+/// The parts welded to the bodies moved, which move with them as one (#24180, `solid.move`
+/// takes them along), as a note naming them; none for a copy or where nothing is welded to them.
+pub fn welded_note(host: &mut impl ToolBody, app: &SolveApp, d: &Dialog) {
+    if app.session.doc.welds.is_empty() || copies(d) {
+        return;
+    }
+    let world = crate::open_meshing::session_world(&app.session);
+    let welded: Vec<String> =
+        app.session.doc.welded_to(&bodies_of(app, d)).into_iter().filter(|(b, _)| world.body(b).is_some()).map(|(b, _)| b).collect();
+    if !welded.is_empty() {
+        let text = solidcraft_ui_text::format("dialog.move_welded", &[("parts", &welded.join(", "))]);
+        render(host, [crate::tool_form::Field::hint("move_welded", &text)]);
+    }
+}
+
+pub fn kept_axis_note(host: &mut impl ToolBody, inputs: &[SelInput], extra: &serde_json::Map<String, Value>) {
+    if let Some(key) = kept_axis_message(inputs, extra) {
+        let text = solidcraft_ui_text::tr_by_id(key);
+        render(host, [crate::tool_form::Field::hint("kept_axis", text)]);
     }
 }
 
 /// Where the triad sits: the pivot carried by the move so far, on the bodies for an edited
-/// move's kept turn (Free Move and Translate only).
+/// move's kept turn (Free Move and Translate only). Constrained components hide locked handles
+/// (or the entire triad when fully constrained) and align to their joint's axes.
 pub fn triad(app: &SolveApp, d: &Dialog) -> Option<gizmo::Triad> {
     let Kind::Move { mode, x, y, z, .. } = &d.kind else { return None };
     if !matches!(*mode, FREE | TRANSLATE) || bodies_empty(d) {
         return None;
     }
-    let t = Vec3::new(len(app, x).unwrap_or(0.0), len(app, y).unwrap_or(0.0), len(app, z).unwrap_or(0.0));
-    let on_body = if kept_turn(d) { moved_centre(app, d) } else { None };
-    let center = match on_body {
-        Some(at) => at,
-        None => pivot(app, d)? + t,
-    };
-    Some(gizmo::Triad::world(center, true, *mode == FREE))
+    match constraint(app, d) {
+        MoveConstraint::FullyConstrained { .. } | MoveConstraint::ComplexConstrained { .. } => None,
+        MoveConstraint::SingleJoint(j) => {
+            let axes = j.free_translate.map(|o| o.is_some());
+            let rings = j.free_rotate.map(|o| o.is_some());
+            let translate = axes.iter().any(|&b| b);
+            let rotate = *mode == FREE && rings.iter().any(|&b| b);
+            if !translate && !rotate {
+                return None;
+            }
+            let clamp_t = |i: usize, text: &str| {
+                j.free_translate[i]
+                    .map(|idx| clamp_single_joint_delta(&j.base_values, &j.limits, j.as_b, idx, len(app, text).unwrap_or(0.0)))
+                    .unwrap_or(0.0)
+            };
+            let dt = [clamp_t(0, x), clamp_t(1, y), clamp_t(2, z)];
+            let world_t = j.frame[0] * dt[0] + j.frame[1] * dt[1] + j.frame[2] * dt[2];
+            let base = if !translate {
+                // Pure rotation: put the ring on the joint axis, level with the bodies' centre.
+                let c = bodies_center(app, d).unwrap_or(j.pivot);
+                let delta = c - j.pivot;
+                let along = delta.x * j.frame[2].x + delta.y * j.frame[2].y + delta.z * j.frame[2].z;
+                j.pivot + j.frame[2] * along
+            } else {
+                pivot(app, d).unwrap_or(j.pivot)
+            };
+            Some(gizmo::Triad { center: base + world_t, translate, rotate, frame: j.frame, axes, rings })
+        }
+        MoveConstraint::Free => {
+            let t = Vec3::new(len(app, x).unwrap_or(0.0), len(app, y).unwrap_or(0.0), len(app, z).unwrap_or(0.0));
+            let on_body = if kept_turn(d) { moved_centre(app, d) } else { None };
+            let center = match on_body {
+                Some(at) => at,
+                None => pivot(app, d)? + t,
+            };
+            Some(gizmo::Triad::world(center, true, *mode == FREE))
+        }
+    }
 }
 
 /// Rotate's ring lies on the selected axis, level with the picked bodies' centre.
@@ -1040,58 +1900,73 @@ pub(crate) fn rotation_axis(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> 
         Some(s) => axis_line(app, d, s)?,
         None => kept_axis_line(app, d)?,
     };
+    let origin = rotate_pivot(app, d).ok().flatten().map_or(origin, |(p, _)| p);
     let axis = axis.normalized()?;
     Some((origin + axis * (centre - origin).dot(axis), axis))
 }
 
 /// Apply a triad drag to the dialog's values (added to the values when the drag began).
 /// Which value the canvas box shows and types into, for the types that translate: X, Y or Z
-/// (0 to 2), or, in Free Move, the angle about X, Y or Z (3 to 5). Kept in `extra` as
-/// `value_field`; X at first.
+/// (0 to 2), or the angle about X, Y or Z (3 to 5). Kept in `extra` as `value_field`; X at
+/// first. Move/Copy of sketch geometry uses it too: X, Y, Z in a 3D sketch, and its Angle,
+/// which turns about the sketch's normal (5).
 pub fn value_field(d: &Dialog) -> usize {
-    let Kind::Move { mode, .. } = &d.kind else { return 0 };
-    let n = fields(*mode);
-    d.extra.get("value_field").and_then(Value::as_u64).map_or(0, |f| f as usize).min(n.saturating_sub(1))
+    let fields = fields(d);
+    let f = d.extra.get("value_field").and_then(Value::as_u64).map_or(0, |f| f as usize);
+    if fields.contains(&f) { f } else { fields[0] }
 }
 
-/// How many values the box can show for a move type (see [`value_field`]).
-fn fields(mode: usize) -> usize {
-    match mode {
-        FREE => 6,
-        TRANSLATE | POINT_TO_POSITION => 3,
-        _ => 1,
+/// The values the box can show, in Tab order (see [`value_field`]).
+fn fields(d: &Dialog) -> &'static [usize] {
+    match &d.kind {
+        Kind::Move { mode: FREE, .. } => &[0, 1, 2, 3, 4, 5],
+        Kind::Move { mode: TRANSLATE | POINT_TO_POSITION, .. } => &[0, 1, 2],
+        Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { .. }) if crate::sketch_move_ui::enabled(&d.extra) => &[0, 1, 2, 3, 4, 5],
+        Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { three_d: true, .. }) => &[0, 1, 2, 5],
+        Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { .. }) => &[0, 1, 5],
+        _ => &[0],
     }
 }
 
 /// Show the next (`step` 1) or previous (`step` -1) value in the box, round the type's values.
 pub fn step_value_field(d: &mut Dialog, step: i64) {
-    let Kind::Move { mode, .. } = &d.kind else { return };
-    let n = fields(*mode) as i64;
-    let next = (value_field(d) as i64 + step).rem_euclid(n.max(1));
+    let fields = fields(d);
+    let at = fields.iter().position(|f| *f == value_field(d)).unwrap_or(0) as i64;
+    let next = fields[(at + step).rem_euclid(fields.len() as i64) as usize];
     d.extra.insert("value_field".into(), json!(next));
 }
 
 /// Show the value `handle` drives in the box: the distance along an arrow, the angle of a ring
 /// (#4776). A plane square or the ball moves along two or three axes and leaves it as it is.
-pub fn show_handle_value(d: &mut Dialog, handle: crate::gizmo::Handle) {
-    let field = match handle {
-        crate::gizmo::Handle::Axis(i) => Some(i.min(2)),
-        crate::gizmo::Handle::Ring(i) => Some(3 + i.min(2)),
-        _ => None,
-    };
-    if let (Some(f), Kind::Move { mode, .. }) = (field, &d.kind)
-        && f < fields(*mode)
-    {
-        d.extra.insert("value_field".into(), json!(f));
-    }
+/// Whether the box now shows the handle's value.
+pub fn show_handle_value(d: &mut Dialog, handle: crate::gizmo::Handle) -> bool {
+    let Some(field) = handle_value_field(d, handle) else { return false };
+    d.extra.insert("value_field".into(), json!(field));
+    true
 }
 
-pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag) {
+/// The value `handle` drives on its own, as [`value_field`] numbers them, if the type has it: the
+/// distance along an arrow, the angle of a ring. A plane square or the ball drives none.
+pub fn handle_value_field(d: &Dialog, handle: crate::gizmo::Handle) -> Option<usize> {
+    let field = match handle {
+        crate::gizmo::Handle::Axis(i) => i.min(2),
+        crate::gizmo::Handle::Ring(i) => 3 + i.min(2),
+        _ => return None,
+    };
+    fields(d).contains(&field).then_some(field)
+}
+
+pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag, grid_ctx: solidcraft_engine::view::GridDrawContext) {
+    let move_constraint = constraint(app, d);
+    if !move_constraint.allows_values() {
+        return;
+    }
     show_handle_value(d, g.handle);
     let snapshot = |d: &mut Dialog| {
         let Kind::Move { x, y, z, rx, ry, rz, .. } = &d.kind else { return };
         let v = [len(app, x), len(app, y), len(app, z), ang(app, rx), ang(app, ry), ang(app, rz)].map(|r| r.unwrap_or(0.0));
         d.extra.insert("drag0".into(), json!(v));
+        d.extra.insert("drag0_fields".into(), json!([x, y, z]));
     };
     if g.started || !d.extra.contains_key("drag0") {
         snapshot(d);
@@ -1102,22 +1977,73 @@ pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag) {
         && angle != 0.0
         && !d.extra.contains_key("ring_set")
     {
-        turn_on_centre(app, d);
-        settle_ring(app, d, axis);
+        if matches!(move_constraint, MoveConstraint::Free) {
+            turn_on_centre(app, d);
+            settle_ring(app, d, axis);
+        }
         d.extra.insert("ring_set".into(), json!(true));
         snapshot(d);
     }
     // Once the ring has turned, a drag back to where it started is a real zero.
     let turning = d.extra.contains_key("ring_set");
     let v0: [f64; 6] = d.extra.get("drag0").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
-    let Kind::Move { x, y, z, rx, ry, rz, .. } = &mut d.kind else { return };
-    match g.change {
-        Change::Translate(t) => {
-            *x = crate::length_input::model(&app.session.doc, v0[0] + t.x);
-            *y = crate::length_input::model(&app.session.doc, v0[1] + t.y);
-            *z = crate::length_input::model(&app.session.doc, v0[2] + t.z);
+    let f0: Option<[String; 3]> = d.extra.get("drag0_fields").and_then(|v| serde_json::from_value(v.clone()).ok());
+    let fmt_drag = |mm: f64| {
+        if crate::tool_modifiers::manipulator_free() {
+            crate::length_input::model(&app.session.doc, mm)
+        } else {
+            crate::canvas::format_len_triad_drag(
+                &app.session.doc,
+                mm,
+                crate::canvas::snap_step(app.cam.half_height(), grid_ctx),
+                app.preferences.length_decimals,
+            )
         }
-        Change::Rotate { axis, angle } => {
+    };
+    let Kind::Move { x, y, z, rx, ry, rz, .. } = &mut d.kind else { return };
+    match (g.change, &move_constraint) {
+        (Change::Translate(t), MoveConstraint::SingleJoint(j)) => {
+            let proj = |axis: Vec3| t.x * axis.x + t.y * axis.y + t.z * axis.z;
+            for (i, (slot, free)) in [x, y, z].into_iter().zip(j.free_translate).enumerate() {
+                let Some(idx) = free else { continue };
+                let delta = proj(j.frame[i]);
+                if !crate::canvas::handle_moves_axis(g.handle, i) || delta == 0.0 {
+                    if let Some(orig) = f0.as_ref().map(|f| &f[i])
+                        && slot != orig
+                    {
+                        slot.clone_from(orig);
+                    }
+                    continue;
+                }
+                let requested = v0[i] + delta;
+                let clamped = clamp_single_joint_delta(&j.base_values, &j.limits, j.as_b, idx, requested);
+                *slot = if clamped != requested { crate::length_input::model(&app.session.doc, clamped) } else { fmt_drag(clamped) };
+            }
+        }
+        (Change::Rotate { axis, angle }, MoveConstraint::SingleJoint(j)) => {
+            let i = axis.min(2);
+            if let Some(idx) = j.free_rotate[i]
+                && let Some(slot) = [rx, ry, rz].into_iter().nth(i)
+                && turning
+            {
+                let d_val = clamp_single_joint_delta(&j.base_values, &j.limits, j.as_b, idx, gizmo::within_turn(v0[3 + i] + angle));
+                *slot = deg(d_val);
+            }
+        }
+        (Change::Translate(t), _) => {
+            for (i, (slot, delta)) in [x, y, z].into_iter().zip([t.x, t.y, t.z]).enumerate() {
+                if !crate::canvas::handle_moves_axis(g.handle, i) || delta == 0.0 {
+                    if let Some(orig) = f0.as_ref().map(|f| &f[i])
+                        && slot != orig
+                    {
+                        slot.clone_from(orig);
+                    }
+                } else {
+                    *slot = fmt_drag(v0[i] + delta);
+                }
+            }
+        }
+        (Change::Rotate { axis, angle }, _) => {
             let i = axis.min(2);
             if let Some(slot) = [rx, ry, rz].into_iter().nth(i)
                 && turning
@@ -1127,7 +2053,7 @@ pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag) {
         }
     }
     if g.done {
-        for key in ["drag0", "ring_set"] {
+        for key in ["drag0", "drag0_fields", "ring_set"] {
             d.extra.remove(key);
         }
     }
@@ -1151,12 +2077,12 @@ pub(crate) fn euler_from_axis_angle(axis: Vec3, angle: f64) -> (f64, f64, f64) {
     let axis = axis.normalized().unwrap_or(Vec3::Z);
     let m = gizmo::rotation(axis, angle);
     // R = Rz(rz) * Ry(ry) * Rx(rx): row 2 is (-sin ry, cos ry sin rx, cos ry cos rx).
-    let ry = (-m[2][0]).clamp(-1.0, 1.0).asin();
+    let ry = (-m[2][0]).clamp(-1.0, 1.0).det_asin();
     if m[2][1].abs() + m[2][2].abs() < 1e-9 {
         // Half a turn about X or Y: only rx + rz shows; keep rz at zero.
-        ((-m[1][2]).atan2(m[1][1]), ry, 0.0)
+        ((-m[1][2]).det_atan2(m[1][1]), ry, 0.0)
     } else {
-        (m[2][1].atan2(m[2][2]), ry, m[1][0].atan2(m[0][0]))
+        (m[2][1].det_atan2(m[2][2]), ry, m[1][0].det_atan2(m[0][0]))
     }
 }
 
@@ -1169,7 +2095,22 @@ pub fn for_feature(
     feature: &solidcraft_engine::doc::FeatureKind,
     frame: &solidcraft_engine::doc::Mat,
 ) {
-    let solidcraft_engine::doc::FeatureKind::Move { bodies, translate, rotate_axis, rotate_about, origin, angle, copy, .. } = feature else { return };
+    let solidcraft_engine::doc::FeatureKind::Move {
+        bodies,
+        body_features,
+        translate,
+        rotate_axis,
+        rotate_about,
+        origin,
+        angle,
+        copy,
+        carry,
+        leave,
+        ..
+    } = feature
+    else {
+        return;
+    };
     let mut translate = translate.clone();
     let mut origin = origin.clone();
     let mut axis = rotate_axis.map(Vec3::from).unwrap_or(Vec3::Z);
@@ -1187,9 +2128,20 @@ pub fn for_feature(
         .iter()
         .all(|e| solidcraft_engine::doc::expr::references(e).is_empty() && doc.eval(e, ValueKind::Length).is_ok_and(|v| v.abs() < 1e-12));
     // The edge or face a turn was picked about (#17974), kept as saved. In a placed component the
-    // dialog works in world space while the reference stays as saved, so it is not carried there.
-    let about = rotate_about.as_ref().filter(|_| solidcraft_engine::doc::is_identity(frame)).and_then(|g| serde_json::to_value(g).ok());
-    let mode = if angle.is_some() && (world.is_none() || about.is_some()) && still { ROTATE } else { FREE };
+    // dialog shows the pivot and axis in world space while the reference stays as saved: the
+    // command finds it in the component's own frame, as it saved it.
+    let about = rotate_about.as_ref().and_then(|g| serde_json::to_value(g).ok());
+    // The point an edited turn goes through, for Pivot X, Y and Z.
+    let saved_pivot = origin.clone().filter(|_| angle.is_some() && about.is_none()).map(|o| o.map(String::from));
+    // A move that only translates reopens in Translate, whichever type made it: the move keeps no
+    // type, and Free Move would show the same values beside angles it doesn't have.
+    let mode = if angle.is_some() && (world.is_none() || about.is_some()) && still {
+        ROTATE
+    } else if angle.is_none() && origin.is_none() {
+        TRANSLATE
+    } else {
+        FREE
+    };
     let [x, y, z] = translate.map(String::from);
     let mut k = kind(mode, doc);
     if let (Some(a), Kind::Move { angle: ka, .. }) = (angle, &mut k)
@@ -1236,12 +2188,27 @@ pub fn for_feature(
     }
     d.kind = k;
     d.inputs = inputs(mode);
+    if let Some(origin) = saved_pivot {
+        show_saved_pivot(doc, d, origin, mode);
+    }
     if let Some(inp) = d.inputs.first_mut() {
-        inp.items = bodies.iter().map(|n| Sel::Body { name: n.to_string() }).collect();
+        inp.items = crate::dialogs::body_and_feature_sels(bodies, body_features);
     }
     if *copy {
         d.extra.insert("copy".into(), json!(true));
     }
+    // The lists it was saved with, kept until the bodies or the option change.
+    d.extra.insert("keep_axes".into(), json!(!carry.is_empty()));
+    d.extra.insert(
+        "saved_axes".into(),
+        json!({
+            "keep": !carry.is_empty(),
+            "bodies": bodies.iter().map(|b| b.to_string()).collect::<Vec<_>>(),
+            "body_features": body_features.iter().map(|id| id.0).collect::<Vec<_>>(),
+            "carry": carry,
+            "leave": leave,
+        }),
+    );
 }
 
 #[cfg(test)]

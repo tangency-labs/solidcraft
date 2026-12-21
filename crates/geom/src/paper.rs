@@ -13,12 +13,13 @@
 //!   angles are radians, anticlockwise. A line's width is its width on paper, centred on its path.
 //! - Paint goes on in order: the groups in turn, then the items of each group in turn, each over
 //!   what is already there.
-//! - A stroke has butt caps and miter joins with a miter limit of 4 (a join sharper than about 29°
-//!   is bevelled). A closed stroke joins at its start instead of having two caps. A fill is
-//!   painted even-odd, so a hole is a hole whichever way its loop runs.
+//! - A stroke has round caps and round joins, so lines that meet at a corner close it whatever
+//!   their angle, and a sharp turn has no spike. A closed stroke joins at its start instead of
+//!   having two caps. A fill is painted even-odd, so a hole is a hole whichever way its loop runs.
 //! - A dashed stroke's pattern ([`Dashes`]) runs along its whole path, round a closed one, in
 //!   paper millimetres: a dashed line looks the same at any view scale. Each dash has the
-//!   stroke's caps and joins.
+//!   stroke's caps and joins, and its length includes its caps: a writer strokes the pattern
+//!   [`Dashes::under_round_caps`] gives.
 //! - Each group says which object on the sheet drew it, by an id, and what kind of object that is.
 //!   The id is opaque here: it names one object within the sheet, and several groups may come from
 //!   the same object. DXF and PDF put a group on the layer its kind names ([`ObjectKind::layer`]).
@@ -64,7 +65,7 @@ use std::f64::consts::FRAC_PI_2;
 
 use crate::pixel_grid::{GridWindow, PixelGrid, PixelGridError};
 use crate::{Aabb2, EPS};
-use solidcore_record::{Region2, Seg2, Vec2};
+use cad_values::{Region2, Seg2, Vec2};
 
 pub mod annotate;
 pub mod clip;
@@ -121,13 +122,7 @@ impl Group {
     /// The records the group counts toward [`MAX_RECORDS`]: itself, each item, each stroke's pieces,
     /// and each loop of a fill with its pieces. Saturates rather than overflows.
     pub fn records(&self) -> usize {
-        let item = |item: &Item| match item {
-            Item::Stroke { path, .. } => path.len(),
-            Item::Fill { region } => region.loops().fold(0usize, |n, l| n.saturating_add(1).saturating_add(l.segs.len())),
-            Item::Text(run) => run.records(),
-            Item::Picture(_) => 0,
-        };
-        self.items.iter().fold(1usize, |n, i| n.saturating_add(1).saturating_add(item(i)))
+        self.items.iter().fold(1usize, |n, item| n.saturating_add(item.records()))
     }
 }
 
@@ -168,6 +163,15 @@ pub enum ObjectKind {
     Sketch,
     /// A drawing-owned sketch fill, solid or expanded hatch marks.
     Fill,
+    /// A placed symbol's strokes and fills.
+    PlacedSymbol,
+    /// A GD&T feature control frame, with its leader to what it controls.
+    FeatureFrame,
+    /// A GD&T datum feature: its boxed letters, with the leader to its filled triangle.
+    DatumFeature,
+    /// An export's provenance stamp: the line naming the design version it was made from, drawn
+    /// only into an exported file, never on the sheet page.
+    Provenance,
 }
 
 impl ObjectKind {
@@ -191,6 +195,10 @@ impl ObjectKind {
             ObjectKind::RevisionTag => "REVISION_TAG",
             ObjectKind::Sketch => "SKETCH",
             ObjectKind::Fill => "FILL",
+            ObjectKind::PlacedSymbol => "PLACED_SYMBOL",
+            ObjectKind::FeatureFrame => "FEATURE_FRAME",
+            ObjectKind::DatumFeature => "DATUM_FEATURE",
+            ObjectKind::Provenance => "PROVENANCE",
         }
     }
 
@@ -204,15 +212,21 @@ impl ObjectKind {
             ObjectKind::SheetBorder | ObjectKind::DrawingBorder => 0,
             ObjectKind::SheetImage => 1,
             ObjectKind::View => 2,
-            ObjectKind::Dimension | ObjectKind::CentreMark | ObjectKind::CentreLine | ObjectKind::ViewLabel | ObjectKind::Balloon => 3,
+            ObjectKind::Dimension
+            | ObjectKind::CentreMark
+            | ObjectKind::CentreLine
+            | ObjectKind::ViewLabel
+            | ObjectKind::Balloon
+            | ObjectKind::FeatureFrame
+            | ObjectKind::DatumFeature => 3,
             ObjectKind::Note => match of {
                 DrawnFor::View => 3,
                 DrawnFor::Sheet => 5,
             },
             ObjectKind::PartsList | ObjectKind::RevisionTable => 4,
             ObjectKind::Fill => 4,
-            ObjectKind::Sketch | ObjectKind::RevisionTag => 5,
-            ObjectKind::TitleBlock => 6,
+            ObjectKind::Sketch | ObjectKind::PlacedSymbol | ObjectKind::RevisionTag => 5,
+            ObjectKind::TitleBlock | ObjectKind::Provenance => 6,
         }
     }
 }
@@ -246,6 +260,18 @@ pub enum Item {
     Picture(Picture),
 }
 
+impl Item {
+    fn records(&self) -> usize {
+        let content = match self {
+            Self::Stroke { path, .. } => path.len(),
+            Self::Fill { region } => region.loops().fold(0usize, |n, l| n.saturating_add(1).saturating_add(l.segs.len())),
+            Self::Text(run) => run.records(),
+            Self::Picture(_) => 0,
+        };
+        content.saturating_add(1)
+    }
+}
+
 /// A picture on the sheet: its pixels, named by `source`, drawn into `rect` over what is already
 /// there, `opacity` times as strongly as their own alpha says.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -257,6 +283,9 @@ pub struct Picture {
     pub rect: Aabb2,
     /// Above 0, up to 1 (as its pixels are).
     pub opacity: f64,
+    /// What its pixels are cut to in place of its object's clip, as a detail view's window cuts them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip: Option<Clip>,
 }
 
 impl Picture {
@@ -328,6 +357,29 @@ impl Dashes {
         let length: f64 = path.iter().map(Seg2::length).sum();
         require(length / period * (n / 2) as f64 <= MAX_DASHES, "a dashed line needs at most 1,000,000 dashes")
     }
+
+    /// The pattern to stroke with round caps `width_mm` wide so that each dash, caps included,
+    /// covers the length this pattern gives it. Each dash is a width shorter and keeps its middle;
+    /// a dash no longer than the width becomes 0 long, a dot one width across. The gaps grow by
+    /// what their dashes lose, so the pattern's length stays the same.
+    pub fn under_round_caps(&self, width_mm: f64) -> Dashes {
+        let n = self.lengths_mm.len();
+        if n < 2 || !n.is_multiple_of(2) {
+            return self.clone();
+        }
+        let width = if width_mm.is_finite() { width_mm.max(0.0) } else { 0.0 };
+        // What each dash (an even index) loses; a gap loses nothing.
+        let cut = |i: usize| if i.is_multiple_of(2) { self.lengths_mm.get(i).map_or(0.0, |l| l.min(width).max(0.0)) } else { 0.0 };
+        let lengths_mm: Vec<f64> = (0..n)
+            .zip(&self.lengths_mm)
+            .map(|(i, l)| if i.is_multiple_of(2) { l - cut(i) } else { l + (cut(i - 1) + cut((i + 1) % n)) / 2.0 })
+            .collect();
+        let period: f64 = lengths_mm.iter().sum();
+        // The first dash now starts half its cut later along the line.
+        let phase_mm = if period > 0.0 { (self.phase_mm - cut(0) / 2.0).rem_euclid(period) } else { 0.0 };
+        // rem_euclid can round up to the period itself, which a pattern's phase never reaches.
+        Dashes { lengths_mm, phase_mm: if phase_mm < period { phase_mm } else { 0.0 } }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -340,12 +392,17 @@ fn require(condition: bool, message: &'static str) -> Result<()> {
     if condition { Ok(()) } else { Err(Invalid(message)) }
 }
 
+const RECORD_LIMIT: Invalid = Invalid("more than 100,000 groups, items, loops and pieces");
+
 struct Budget(usize);
 impl Budget {
     fn add(&mut self, n: usize) -> Result<()> {
-        const MESSAGE: &str = "more than 100,000 groups, items, loops and pieces";
-        self.0 = self.0.checked_add(n).ok_or(Invalid(MESSAGE))?;
-        require(self.0 <= MAX_RECORDS, MESSAGE)
+        self.0 = self.0.checked_add(n).filter(|&total| total <= MAX_RECORDS).ok_or(RECORD_LIMIT)?;
+        Ok(())
+    }
+
+    fn remaining(&self) -> usize {
+        MAX_RECORDS - self.0
     }
 }
 
@@ -422,12 +479,20 @@ impl Scene {
             return Ok(Prepared { scene: Cow::Borrowed(self), clips: BTreeMap::new() });
         }
         let clips: BTreeMap<u64, Clip> = self.clips.iter().copied().collect();
+        let mut budget = Budget(0);
+        for font in &self.fonts {
+            budget.add(font.records())?;
+        }
         let mut groups = Vec::with_capacity(self.groups.len());
         for group in &self.groups {
-            match clips.get(&group.object) {
-                Some(clip) => groups.push(clip::clipped(group, clip)?),
-                None => groups.push(group.clone()),
-            }
+            let group = match clips.get(&group.object) {
+                Some(clip) => clip::clipped_in(group, clip, Some(&mut budget))?,
+                None => {
+                    budget.add(group.records())?;
+                    group.clone()
+                }
+            };
+            groups.push(group);
         }
         let cut = Scene { size_mm: self.size_mm, groups, fonts: self.fonts.clone(), clips: Vec::new() };
         cut.validate()?;
@@ -468,7 +533,7 @@ impl Scene {
                     }
                 }
                 Item::Text(_) => {}
-                Item::Picture(Picture { rect, opacity, .. }) => {
+                Item::Picture(Picture { rect, opacity, clip, .. }) => {
                     let within = |v: f64| v.abs() <= MAX_COORDINATE_MM;
                     let corners = [rect.min.x, rect.min.y, rect.max.x, rect.max.y];
                     require(
@@ -476,6 +541,7 @@ impl Scene {
                         "a picture's rectangle is within 1e5 mm and above 0 on each side",
                     )?;
                     require(*opacity > 0.0 && *opacity <= 1.0, "a picture's opacity is above 0 and at most 1")?;
+                    clip.iter().try_for_each(Clip::check)?;
                 }
             }
         }

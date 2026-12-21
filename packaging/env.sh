@@ -61,6 +61,10 @@ make_icons() {
   for s in 16 24 32 48 64 128 256 512; do
     mkdir -p "$out/hicolor/${s}x${s}/apps"
     cp "$ROOT/assets/icons/app/linux/exports/hicolor/${s}x${s}/apps/$APP_ID.png" "$out/hicolor/${s}x${s}/apps/$APP_ID.png" || return
+    # The file types' document icons, named in the shared-mime-info file (Part, Assembly, Drawing,
+    # Drawing Template). Their names start with the app id, so the Flatpak exports them too.
+    mkdir -p "$out/hicolor/${s}x${s}/mimetypes"
+    cp "$ROOT/assets/icons/documents/linux/exports/hicolor/${s}x${s}/mimetypes/"*.png "$out/hicolor/${s}x${s}/mimetypes/" || return
   done
   cp "$ROOT/assets/icons/app/windows/exports/solidcraft.ico" "$out/solidcraft.ico"
 }

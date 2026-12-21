@@ -4,6 +4,7 @@
 //! one kernel going into operations on another, through the evaluation cache, undo and redo.
 
 use super::*;
+use solidcraft_derive::json;
 
 /// A hole, a round and a chamfer, each building on the last.
 fn features() -> Vec<(&'static str, Value)> {
@@ -19,6 +20,7 @@ fn join() -> (&'static str, Value) {
     ("solid.box", json!({"corner": [25, 10, 20], "length": 10, "width": 10, "height": 5, "operation": "join"}))
 }
 
+#[cfg(feature = "solidcore")]
 /// Everything a design built, exactly: each body's name, whole B-rep record and triangle count.
 fn built(s: &Session) -> Vec<String> {
     let st = s.model.state();
@@ -44,6 +46,7 @@ fn assert_same(what: &str, a: &[String], b: &[String]) {
     assert!(a == b, "{what}: the design built differently");
 }
 
+#[cfg(feature = "solidcore")]
 #[test]
 fn a_design_rebuilds_the_same_on_any_kernel() {
     let f = features();
@@ -63,6 +66,7 @@ fn a_design_rebuilds_the_same_on_any_kernel() {
     assert_same("a kernel that did much before", &first, &built(&design(&f)));
 }
 
+#[cfg(feature = "solidcore")]
 /// A curvature round, whose procedural blends take their serials from the kernel: one body made
 /// on each of two kernels, the serials of neither mistaken for the other's in the kernel that
 /// solves stations for both.
@@ -84,6 +88,7 @@ fn a_procedural_blend_builds_the_same_on_any_kernel() {
     assert_eq!(v(&mut first).to_bits(), beside.to_bits(), "one measured right after the other on one kernel");
 }
 
+#[cfg(feature = "solidcore")]
 /// A modeled thread, a screw sweep and its boolean, on a short hole.
 #[test]
 fn a_thread_builds_the_same_on_any_kernel() {
@@ -98,6 +103,7 @@ fn a_thread_builds_the_same_on_any_kernel() {
     drop(held);
 }
 
+#[cfg(feature = "solidcore")]
 /// Bodies from the evaluation cache and the undo stack go on into operations on another kernel:
 /// the join's boolean takes a body the held kernel made, undo restores it, redo brings back the
 /// join's, and each is what the whole design built in one go on a single kernel gives.
@@ -133,6 +139,7 @@ fn bodies_from_another_kernel_go_on_through_the_cache_undo_and_redo() {
     assert_same("a further join", &built(&design(&more)), &built(&s));
 }
 
+#[cfg(feature = "solidcore")]
 /// A design rebuilt while other work keeps kernels of the pool busy on other threads builds what
 /// it builds alone, whichever kernels its calls happen to get.
 #[test]

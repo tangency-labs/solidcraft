@@ -18,6 +18,17 @@ pub const SEMIBOLD_FAMILY: &str = "ui-semibold";
 /// Name of the bold (700) interface family, and of its face in a host's definitions.
 pub const BOLD_FAMILY: &str = "ui-bold";
 
+/// The family a font installed by name at run time is laid out in (a weld symbol's lettering in
+/// one of the computer's fonts), named `installed:<name>` in the host's definitions.
+pub fn installed_family(name: &str) -> FontFamily {
+    FontFamily::Name(installed_entry(name).into())
+}
+
+/// The definitions entry of the installed font `name`: its face and its family ([`installed_family`]).
+pub fn installed_entry(name: &str) -> String {
+    format!("installed:{name}")
+}
+
 fn medium_family() -> FontFamily {
     FontFamily::Name(MEDIUM_FAMILY.into())
 }
@@ -121,6 +132,12 @@ pub const ARABIC_FALLBACK: &str = "arabic_fallback";
 /// Name of the Georgian fallback entry in [`egui::FontDefinitions`], placed before Hack: egui's
 /// built-in faces have no Asomtavruli or Mtavruli, and only Hack's monospace Mkhedruli.
 pub const GEORGIAN_FALLBACK: &str = "georgian_fallback";
+
+pub const LAO_FALLBACK: &str = "lao_fallback";
+
+/// Name of the Devanagari fallback entry in [`egui::FontDefinitions`], placed first among script
+/// fallbacks for Hindi (`hi`).
+pub const DEVANAGARI_FALLBACK: &str = "devanagari_fallback";
 
 /// egui's built-in monospace face, also the last fallback of every sans family (#2955).
 pub const SYMBOL_FALLBACK: &str = "Hack";
@@ -272,12 +289,74 @@ impl CjkFontLoader {
 /// Thai, Hebrew, Arabic and Georgian come last whatever the language: no other face draws them. Arabic
 /// goes first for `ar` instead: a CJK font such as Arial Unicode also has Arabic letters, without
 /// the shaping data that joins them.
-pub fn fallback_order(language: &str) -> [&'static str; 7] {
+pub fn fallback_order(language: &str) -> [&'static str; 9] {
     match language {
-        "zh" | "zh-TW" => [CHINESE_FALLBACK, CJK_FALLBACK, HANGUL_FALLBACK, THAI_FALLBACK, HEBREW_FALLBACK, ARABIC_FALLBACK, GEORGIAN_FALLBACK],
-        "ko" => [HANGUL_FALLBACK, CJK_FALLBACK, CHINESE_FALLBACK, THAI_FALLBACK, HEBREW_FALLBACK, ARABIC_FALLBACK, GEORGIAN_FALLBACK],
-        "ar" => [ARABIC_FALLBACK, CJK_FALLBACK, CHINESE_FALLBACK, HANGUL_FALLBACK, THAI_FALLBACK, HEBREW_FALLBACK, GEORGIAN_FALLBACK],
-        _ => [CJK_FALLBACK, CHINESE_FALLBACK, HANGUL_FALLBACK, THAI_FALLBACK, HEBREW_FALLBACK, ARABIC_FALLBACK, GEORGIAN_FALLBACK],
+        "zh" | "zh-TW" => [
+            CHINESE_FALLBACK,
+            CJK_FALLBACK,
+            HANGUL_FALLBACK,
+            THAI_FALLBACK,
+            HEBREW_FALLBACK,
+            ARABIC_FALLBACK,
+            GEORGIAN_FALLBACK,
+            LAO_FALLBACK,
+            DEVANAGARI_FALLBACK,
+        ],
+        "ko" => [
+            HANGUL_FALLBACK,
+            CJK_FALLBACK,
+            CHINESE_FALLBACK,
+            THAI_FALLBACK,
+            HEBREW_FALLBACK,
+            ARABIC_FALLBACK,
+            GEORGIAN_FALLBACK,
+            LAO_FALLBACK,
+            DEVANAGARI_FALLBACK,
+        ],
+        "ar" => [
+            ARABIC_FALLBACK,
+            CJK_FALLBACK,
+            CHINESE_FALLBACK,
+            HANGUL_FALLBACK,
+            THAI_FALLBACK,
+            HEBREW_FALLBACK,
+            GEORGIAN_FALLBACK,
+            LAO_FALLBACK,
+            DEVANAGARI_FALLBACK,
+        ],
+        "lo" => [
+            LAO_FALLBACK,
+            CJK_FALLBACK,
+            CHINESE_FALLBACK,
+            HANGUL_FALLBACK,
+            THAI_FALLBACK,
+            HEBREW_FALLBACK,
+            ARABIC_FALLBACK,
+            GEORGIAN_FALLBACK,
+            DEVANAGARI_FALLBACK,
+        ],
+        "hi" => [
+            DEVANAGARI_FALLBACK,
+            CJK_FALLBACK,
+            CHINESE_FALLBACK,
+            HANGUL_FALLBACK,
+            THAI_FALLBACK,
+            HEBREW_FALLBACK,
+            ARABIC_FALLBACK,
+            GEORGIAN_FALLBACK,
+            LAO_FALLBACK,
+        ],
+        _ => [
+            CJK_FALLBACK,
+            CHINESE_FALLBACK,
+            HANGUL_FALLBACK,
+            THAI_FALLBACK,
+            HEBREW_FALLBACK,
+            ARABIC_FALLBACK,
+            GEORGIAN_FALLBACK,
+            LAO_FALLBACK,
+            DEVANAGARI_FALLBACK,
+        ],
     }
 }
 

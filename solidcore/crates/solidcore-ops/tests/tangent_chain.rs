@@ -1,4 +1,5 @@
-//! `blend::tangent_chain` and `tangent::tangent_face_chain_ordered` (#3141), on record order.
+//! `blend::tangent_chain`, `tangent::tangent_face_chain_ordered` (#3141),
+//! `tangent::edges_smooth_ordered` and `tangent::curve_chain_ordered`, on record order.
 //!
 //! A stadium prism: two straight walls and two half-cylinders, 4 high. Its top outline is
 //! four edges each running on tangentially into the next, so a pick of one top edge chains
@@ -21,8 +22,11 @@
 
 use solidcore_ops::blend::tangent_chain;
 use solidcore_ops::boolean::{boolean, BooleanOp};
+use solidcore_ops::pick::{edge_end, EdgeEnd};
 use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
-use solidcore_ops::tangent::tangent_face_chain_ordered;
+use solidcore_ops::tangent::{
+    curve_chain_ordered, edges_smooth_ordered, tangent_face_chain_ordered,
+};
 use solidcore_ops::{make_box, Body};
 use solidcore_record::brep::{Brep as Record, Surface};
 use std::f64::consts::{FRAC_PI_2, PI};
@@ -350,4 +354,346 @@ fn a_chain_stops_where_it_would_turn_over() {
     }
     let front = edge(&r, [-20.0, -5.0, 10.0], [20.0, -5.0, 10.0]);
     assert!(!chain.members.contains(&front), "{chain:?}");
+}
+
+/// Curve chains (`curve_chain_ordered`): the stadium's top outline is one chain as a blend's
+/// is, and a box's edge chains alone.
+#[test]
+fn a_curve_chain_follows_the_stadium_s_top_outline() {
+    let b = stadium();
+    let (r, order) = b.to_record().unwrap();
+    let front = edge(&r, [0.0, 0.0, H], [20.0, 0.0, H]);
+    let chain = curve_chain_ordered(&b, &order, &[front], ANGLE).unwrap();
+    assert_eq!(chain.members.len(), 4, "{chain:?}");
+    assert_eq!(chain.members[0], front);
+    assert!(chain.members.iter().all(|&e| on_top(&r, e)), "{chain:?}");
+    let square = make_box([0.0; 3], [10.0, 6.0, H]).unwrap();
+    let (r, order) = square.to_record().unwrap();
+    let front = edge(&r, [0.0, 0.0, H], [10.0, 0.0, H]);
+    let chain = curve_chain_ordered(&square, &order, &[front], ANGLE).unwrap();
+    assert_eq!(chain.members, vec![front]);
+}
+
+/// A curve chain does not care for the faces: the sheet stadium's one-face top edges chain
+/// (a blend's chain does not, `a_sheet_s_one_face_edges_do_not_join`), and so does the
+/// overhanging boss's whole base outline, concave and convex (a blend's chain stops where it
+/// would turn over, `a_chain_stops_where_it_would_turn_over`).
+#[test]
+fn a_curve_chain_runs_on_where_a_blend_s_chain_stops() {
+    let sheet = extrude(
+        &stadium_profile(),
+        [0.0, 0.0, 1.0],
+        H,
+        0.0,
+        DraftCorner::default(),
+        false,
+    )
+    .unwrap();
+    let (r, order) = sheet.to_record().unwrap();
+    let front = edge(&r, [0.0, 0.0, H], [20.0, 0.0, H]);
+    let chain = curve_chain_ordered(&sheet, &order, &[front], ANGLE).unwrap();
+    assert_eq!(chain.members.len(), 4, "{chain:?}");
+    assert!(chain.members.iter().all(|&e| on_top(&r, e)), "{chain:?}");
+
+    let base = make_box([-40.0, 0.0, 0.0], [80.0, 40.0, 10.0]).unwrap();
+    let b = boolean(base, stadium_boss(), BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let (r, order) = b.to_record().unwrap();
+    let back = edge(&r, [20.0, 5.0, 10.0], [-20.0, 5.0, 10.0]);
+    let front = edge(&r, [-20.0, -5.0, 10.0], [20.0, -5.0, 10.0]);
+    let chain = curve_chain_ordered(&b, &order, &[back], ANGLE).unwrap();
+    assert!(chain.members.contains(&front), "{chain:?}");
+    for &e in &chain.members {
+        for v in r.edges[e].vertices {
+            let q = r.vertices[v as usize].point;
+            assert!((q[2] - 10.0).abs() < 1e-9, "{e}: {q:?}");
+        }
+    }
+}
+
+/// Hostile picks are refused, never a panic: none, an index past the edges, a bad angle.
+#[test]
+fn a_curve_chain_refuses_bad_picks() {
+    let b = stadium();
+    let (_, order) = b.to_record().unwrap();
+    assert!(curve_chain_ordered(&b, &order, &[], ANGLE).is_err());
+    assert!(curve_chain_ordered(&b, &order, &[usize::MAX], ANGLE).is_err());
+    assert!(curve_chain_ordered(&b, &order, &[0], f64::NAN).is_err());
+    assert!(curve_chain_ordered(&b, &order, &[0], 2.0).is_err());
+}
+
+/// The 140 plate with the boss, as the union leaves it: under `Contract::Closed` the boolean
+/// gives some faces no UV trims, and each of the boss's top rim edges (the four at z = 20) has
+/// a use with no pcurve (#3347). With no record order (so no `to_record`, which builds every trim) a
+/// pick of the boss's back top straight chains that whole rim, as
+/// `one_pick_follows_the_boss_rim_at_any_part_size` finds on the body with its trims; its base
+/// outline at z = 10, wholly on the plate and concave all round, chains its four edges too. The
+/// walk builds the trims it reads from the exact geometry instead of refusing an edge use with
+/// no pcurve.
+#[test]
+fn a_chain_on_a_body_without_uv_trims_builds_them() {
+    use solidcore::topology::trimming_tools::face_uv_curves_present;
+    let b = plate_with_stadium(140.0);
+    let lacking = {
+        let g = b.kernel();
+        g.face_list()
+            .iter()
+            .filter(|&&f| !face_uv_curves_present(&g, f).unwrap())
+            .count()
+    };
+    assert!(lacking > 0, "the union gave every face its trims");
+    for z in [20.0, 10.0] {
+        let mut rim = solidcore_ops::pick::edges(
+            &b,
+            &[
+                [0.0, 5.0, z],
+                [0.0, -5.0, z],
+                [25.0, 0.0, z],
+                [-25.0, 0.0, z],
+            ],
+            1e-6,
+        )
+        .unwrap()
+        .unwrap();
+        let chain = tangent_chain(&b, None, &rim[..1], &[], ANGLE).unwrap();
+        assert!(chain.undecided.is_empty(), "z {z}: {chain:?}");
+        let mut members = chain.members.clone();
+        members.sort_unstable();
+        rim.sort_unstable();
+        assert_eq!(members, rim, "z {z}: {chain:?}");
+    }
+}
+
+/// A stadium's vertical edges, where a wall runs on into a half-cylinder, are smooth; its top
+/// edges and a box's edges, square, are not; an index past the order or an angle not between 0
+/// and a right angle is refused.
+#[test]
+fn edges_smooth_reads_each_edge_as_the_chains_do() {
+    let b = stadium();
+    let (r, order) = b.to_record().unwrap();
+    let side = edge(&r, [0.0, 0.0, 0.0], [0.0, 0.0, H]);
+    let top = edge(&r, [0.0, 0.0, H], [20.0, 0.0, H]);
+    assert_eq!(
+        edges_smooth_ordered(&b, &order, &[side, top], ANGLE).unwrap(),
+        [Some(true), Some(false)]
+    );
+    assert_eq!(edges_smooth_ordered(&b, &order, &[], ANGLE).unwrap(), []);
+    let boxed = make_box([0.0; 3], [10.0, 6.0, H]).unwrap();
+    let (rb, ob) = boxed.to_record().unwrap();
+    let front = edge(&rb, [0.0, 0.0, H], [10.0, 0.0, H]);
+    assert_eq!(
+        edges_smooth_ordered(&boxed, &ob, &[front], ANGLE).unwrap(),
+        [Some(false)]
+    );
+    assert!(edges_smooth_ordered(&boxed, &ob, &[rb.edges.len()], ANGLE).is_err());
+    for angle in [0.0, FRAC_PI_2, f64::NAN] {
+        assert!(
+            edges_smooth_ordered(&boxed, &ob, &[front], angle).is_err(),
+            "{angle}"
+        );
+    }
+}
+
+/// A pick on a stadium's vertical edge at [0, 0, H/2], where the wall y = 0 runs on into the
+/// half-cylinder about [0, 5]: swept along y neither face is run along, and they meet smoothly
+/// there, one surface, so it is no edge pick; swept along x the wall is run along and the
+/// cylinder, the one face left, ends the sweep. A guard on the smoothness test, not on the
+/// flat-only rule it replaced (which gave the same answers here): a plane and a curved face
+/// that both can end the sweep are Both only where they meet at an angle, never where one
+/// runs on into the other.
+#[test]
+fn an_edge_pick_where_a_wall_runs_on_into_a_cylinder_is_one_surface() {
+    let b = stadium();
+    let (r, _) = b.to_record().unwrap();
+    let side = edge(&r, [0.0, 0.0, 0.0], [0.0, 0.0, H]);
+    let p = [0.0, 0.0, H / 2.0];
+    assert_eq!(
+        edge_end(&r, p, [0.0, 1.0, 0.0], 0.5).unwrap(),
+        EdgeEnd::NotEdge
+    );
+    let cylinder = r.edges[side]
+        .uses
+        .iter()
+        .map(|u| u.face as usize)
+        .find(|&f| {
+            !matches!(
+                r.faces[f].surface,
+                Surface::Plane { .. } | Surface::PlaneThrough { .. }
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        edge_end(&r, p, [1.0, 0.0, 0.0], 0.5).unwrap(),
+        EdgeEnd::Face(cylinder)
+    );
+}
+
+/// Regression test for #31128: after two chained fillets on a revolved quarter ring,
+/// walking the tangent chain from a smooth fillet-boundary edge visits the adjacent
+/// procedural-blend boundary edge. `tangent_all_along` must stay within a few thousand
+/// points rather than burning the full million-point budget per span.
+#[test]
+fn issue_31128_smooth_edge_after_three_fillets_is_fast() {
+    use solidcore_ops::blend::{blend, tangent_chain_with, Blend, Corners};
+    use solidcore_ops::pick;
+    use solidcore_ops::session;
+    use solidcore_ops::sweep::revolve;
+    use solidcore_ops::{ChainAngles, Error};
+
+    struct ResetFixes;
+    impl Drop for ResetFixes {
+        fn drop(&mut self) {
+            let _ = session::set_thread_fixes([]);
+        }
+    }
+    session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
+    let _reset = ResetFixes;
+
+    let rect = [
+        Curve::Line {
+            start: [0.0, 0.0, 0.0],
+            end: [30.0, 0.0, 0.0],
+        },
+        Curve::Line {
+            start: [30.0, 0.0, 0.0],
+            end: [30.0, 0.0, -22.5],
+        },
+        Curve::Line {
+            start: [30.0, 0.0, -22.5],
+            end: [0.0, 0.0, -22.5],
+        },
+        Curve::Line {
+            start: [0.0, 0.0, -22.5],
+            end: [0.0, 0.0, 0.0],
+        },
+    ];
+    let angles = ChainAngles {
+        join: 2.0 * PI / 180.0,
+        smooth: ANGLE,
+        stop_where_creases_close: true,
+    };
+
+    let body = revolve(&rect, [0.0; 3], [0.0, 0.0, 1.0], FRAC_PI_2, true).unwrap();
+    let e1 = pick::edges(&body, &[[30.0, 0.0, -11.25], [0.0, 15.0, 0.0]], 1e-3)
+        .unwrap()
+        .unwrap();
+    let c1 = tangent_chain_with(&body, None, &e1, &[], angles).unwrap();
+    let _ = blend(
+        &body,
+        Blend::Round,
+        &c1.members,
+        &[2.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+
+    let e2 = pick::edges(
+        &body,
+        &[
+            [0.5862764066541326, 29.99427031008284, -0.5853167112798332],
+            [29.392330196971766, 0.6372297122734142, 0.0],
+        ],
+        1e-2,
+    )
+    .unwrap()
+    .unwrap();
+    let c2 = tangent_chain_with(&body, None, &e2, &[], angles).unwrap();
+    let _ = blend(
+        &body,
+        Blend::Round,
+        &c2.members,
+        &[1.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+
+    let target = pick::edges(&body, &[[0.0, 28.98275349237887, -12.25]], 1e-2)
+        .unwrap()
+        .unwrap();
+
+    // Walking the tangent chain from the smooth edge must not join any crease and must keep
+    // the proof on the adjacent procedural-blend edge well within a few thousand points
+    // (before this fix it evaluated > 1,000,000 points and took ~2 minutes in CI profile).
+    let chain = tangent_chain_with(&body, None, &target, &[], angles).unwrap();
+    assert_eq!(chain.members, target, "{chain:?}");
+
+    let err = blend(
+        &body,
+        Blend::Round,
+        &chain.members,
+        &[1.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::EdgeNotBlendable {
+                reason: solidcore_ops::Unblendable::Smooth,
+                ..
+            }
+        ),
+        "expected smooth-edge refusal, got {err:?}"
+    );
+
+    let mut to_check: Vec<usize> = target
+        .iter()
+        .chain(chain.members.iter())
+        .chain(chain.undecided.iter())
+        .copied()
+        .collect();
+    to_check.sort_unstable();
+    to_check.dedup();
+    session::with_body("issue_31128_counts", &body, |k, b| {
+        let edges = b.edge_list().to_vec();
+        let mut checked_blend_edge = false;
+        for idx in to_check {
+            let e = edges[idx];
+            if solidcore::topology::edge::faces(b, e, None)?
+                .into_iter()
+                .any(|f| {
+                    b.face(f)
+                        .ok()
+                        .and_then(|fr| fr.surface.as_ref())
+                        .is_some_and(|s| {
+                            matches!(
+                                s.kind(),
+                                solidcore::surface::surface::SurfaceKind::ProceduralBlend(_)
+                            )
+                        })
+                })
+            {
+                checked_blend_edge = true;
+            }
+            for eu in solidcore::topology::edge::edgeuses(b, e, None, None)? {
+                if solidcore::topology::edgeuse::p1::face(b, eu)?.is_some()
+                    && solidcore::topology::edgeuse::p1::uv_trim_curve(b, eu)?
+                        .0
+                        .is_none()
+                {
+                    solidcore::topology::edgeuse::p3::get_or_create_uv_trim_curve(
+                        k, b, eu, false, false, true,
+                    )?
+                    .status?;
+                }
+            }
+            let mut counts = solidcore::query::tangent_edge::Counts::default();
+            let _ = solidcore::query::tangent_edge::decide(k, b, e, ANGLE, &mut counts)?;
+            assert!(
+                counts.points() < 10_000,
+                "edge[{idx}] evaluated {} points (expected < 10_000)",
+                counts.points()
+            );
+        }
+        assert!(
+            checked_blend_edge,
+            "expected at least one procedural-blend boundary edge in checked set"
+        );
+        Ok(())
+    })
+    .unwrap();
 }

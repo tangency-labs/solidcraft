@@ -187,13 +187,12 @@ impl NewerFile {
         if let Some(kept) = &self.kept {
             apply(kept, value, &TOP, &mut put);
         }
-        let mut lost = put.named.lines("field or element", "fields or elements");
         if let Some(top) = value.as_object_mut() {
             for section in &self.sections {
                 if top.get(&section.key) == section.empty.as_ref() {
                     top.insert(section.key.clone(), section.value.clone());
                 } else {
-                    lost.push(format!("section `{}`, replaced by what was edited here", section.key));
+                    put.named.add(format_args!("section `{}`, replaced by what was edited here", section.key));
                 }
             }
             // The names in each list that elements go back into, made the first time and grown with
@@ -214,11 +213,12 @@ impl NewerFile {
                     _ => false,
                 };
                 if !back {
-                    lost.push(format!("`{key}` element {}, replaced by what was made here", name.and_then(Value::as_str).unwrap_or("unnamed")));
+                    put.named
+                        .add(format_args!("`{key}` element {}, replaced by what was made here", name.and_then(Value::as_str).unwrap_or("unnamed")));
                 }
             }
         }
-        lost
+        put.named.lines("field or element", "fields or elements")
     }
 }
 

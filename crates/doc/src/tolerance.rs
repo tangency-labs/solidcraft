@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::display_units::{DecimalMarker, MAX_DECIMALS, NumberFormat, Shown, format_number, format_value, grouped_digits};
+use crate::display_units::{MAX_DECIMALS, NumberFormat, Shown, format_number, format_value, grouped_digits};
 use crate::{DocError, Result, expr};
 
 /// The largest deviation a tolerance or a general tolerance may give, in internal units.
@@ -34,10 +34,14 @@ pub enum TolerancePresentation {
     Limits,
 }
 
+/// A dimension's role and its frame. Auxiliary and exact roles refuse tolerances.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
+    /// A regular, unframed dimension.
     Normal,
+    /// An auxiliary dimension, shown in parentheses.
     Auxiliary,
+    /// An exact dimension, shown in a box.
     Exact,
 }
 
@@ -134,52 +138,8 @@ impl Tolerance {
     }
 }
 
-fn valid_fit(class: &str) -> bool {
-    // The longest accepted code is two ASCII letters and a two-digit grade.
-    // Refuse hostile strings before allocating or scanning their contents.
-    if class.len() > 4 {
-        return false;
-    }
-    let code = class.trim_end_matches(|c: char| c.is_ascii_digit());
-    let grade = class.get(code.len()..).unwrap_or_default();
-    let upper = code.to_ascii_uppercase();
-    let uniform_case = code == upper || code == code.to_ascii_lowercase();
-    uniform_case
-        && matches!(
-            upper.as_str(),
-            "A" | "B"
-                | "C"
-                | "CD"
-                | "D"
-                | "E"
-                | "EF"
-                | "F"
-                | "FG"
-                | "G"
-                | "H"
-                | "J"
-                | "JS"
-                | "K"
-                | "M"
-                | "N"
-                | "P"
-                | "R"
-                | "S"
-                | "T"
-                | "U"
-                | "V"
-                | "X"
-                | "Y"
-                | "Z"
-                | "ZA"
-                | "ZB"
-                | "ZC"
-        )
-        && matches!(
-            grade,
-            "01" | "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11" | "12" | "13" | "14" | "15" | "16" | "17" | "18"
-        )
-}
+/// Whether `class` is an ISO 286 fit code; the one check sketches and drawings share.
+pub use solidcraft_sketch::tolerance::valid_fit;
 
 /// The unrounded measurement and semantic annotations of one dimension.
 #[derive(Clone, Debug, PartialEq)]
@@ -199,9 +159,11 @@ pub struct DimensionValue {
 pub struct DimensionStyle {
     pub unit: String,
     pub number: NumberFormat,
+    /// Decimal places of the displayed unit; for degree/minute angles, places of a minute.
     pub decimals: u8,
-    /// Maximum precision of both stacked values. Trailing-zero suppression removes
-    /// only shared zeros, so their decimal places match (except an unsigned zero deviation).
+    /// Maximum precision of both stacked values, in the displayed unit (minutes for
+    /// degree/minute angles). Trailing-zero suppression removes only shared zeros,
+    /// so their decimal places match (except an unsigned zero deviation).
     pub tolerance_decimals: u8,
     pub repeat: Repeat,
 }
@@ -264,6 +226,14 @@ impl DimensionText {
 }
 
 /// Format a dimension without changing its value or dropping incompatible annotations.
+///
+/// # Errors
+///
+/// Returns [`DocError::Invalid`] for non-finite or out-of-range display values, a precision
+/// over eight places, a count outside 1 to 10,000, an incompatible role and tolerance,
+/// an invalid tolerance or fit code, or an unknown or wrong-kind unit. When limits are
+/// displayed, they are computed from the unrounded nominal and deviations and must also
+/// fit the number formatter's display range.
 pub fn format_dimension(value: &DimensionValue, style: &DimensionStyle) -> Result<DimensionText> {
     if !value.nominal.is_finite() {
         return Err(DocError::Invalid("dimension nominal must be finite".into()));
@@ -356,14 +326,17 @@ fn dimension_deviation(deviation: f64, kind: expr::Kind, style: &DimensionStyle)
     Ok(shown)
 }
 
+/// Format upper and lower limit values with shared decimal precision in `style`'s units.
+pub(crate) fn format_limits_pair(upper: f64, lower: f64, kind: expr::Kind, style: &DimensionStyle) -> Result<(String, String)> {
+    let (upper, lower) = dimension_pair(upper, lower, kind, style)?;
+    Ok((upper.text, lower.text))
+}
+
 /// Pad already-rounded fractions to their shared precision without rounding again.
 fn dimension_pair(upper: f64, lower: f64, kind: expr::Kind, style: &DimensionStyle) -> Result<(Shown, Shown)> {
     let mut upper = format_value(upper, kind, &style.unit, style.tolerance_decimals, &style.number)?;
     let mut lower = format_value(lower, kind, &style.unit, style.tolerance_decimals, &style.number)?;
-    let marker = match style.number.marker {
-        DecimalMarker::Point => '.',
-        DecimalMarker::Comma => ',',
-    };
+    let marker = style.number.marker.char();
     let places = |text: &str| text.split_once(marker).map_or(0, |(_, fraction)| fraction.chars().filter(char::is_ascii_digit).count());
     let precision = places(&upper.text).max(places(&lower.text));
     for shown in [&mut upper, &mut lower] {

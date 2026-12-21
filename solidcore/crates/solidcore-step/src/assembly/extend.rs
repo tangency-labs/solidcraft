@@ -15,10 +15,11 @@
 //! two boundaries meet: a trim past that range wraps round instead), or where a weight of the
 //! continued patch would not be positive.
 
+use solidcore::math::det;
 use solidcore_record::brep::Surface as BSurface;
 
 /// The farthest a patch is continued past an end, as a share of that end's span.
-pub(crate) const MAX_EXTENSION: f64 = 0.05;
+pub(crate) const MAX_EXTENSION: f64 = 0.1;
 
 /// One direction's control lines: each line runs along that direction, one per index across.
 pub(super) type Lines = Vec<Vec<[f64; 4]>>;
@@ -40,6 +41,44 @@ pub(crate) fn extended(surface: &BSurface, need: [[f64; 2]; 2], tol: f64) -> Opt
     }
     let (u_knots, v_knots) = (u.unwrap_or_else(|| u_knots.clone()), v.unwrap_or_else(|| v_knots.clone()));
     from_grid(rational, u_knots, v_knots, rows)
+}
+
+/// `surface` continued past each of its four ends as far as [`MAX_EXTENSION`] allows, where a
+/// face's edges that run off it are looked for; an end [`extended`] refuses stays. `None` where
+/// no end can be continued.
+pub(super) fn widest(surface: &BSurface, tol: f64) -> Option<BSurface> {
+    // Short of the limit by more than rounding, so the limit's own test takes it.
+    let reach = MAX_EXTENSION * (1.0 - 1e-9);
+    let mut wide: Option<BSurface> = None;
+    for (d, high) in [(0, false), (0, true), (1, false), (1, true)] {
+        // Each end's span is taken on the patch as given.
+        let (_, u_knots, v_knots, points) = grid(surface)?;
+        let counts = [points.len(), points.first()?.len()];
+        let mut need = [[0.0; 2]; 2];
+        let mut span = 0.0;
+        for (k, (knots, n)) in [u_knots, v_knots].into_iter().zip(counts).enumerate() {
+            let p = knots.len().checked_sub(n)?.checked_sub(1)?;
+            *need.get_mut(k)? = [*knots.get(p)?, *knots.get(n)?];
+            if k == d {
+                span = if high { *knots.get(n)? - *knots.get(n.checked_sub(1)?)? } else { *knots.get(p + 1)? - *knots.get(p)? };
+            }
+        }
+        let on = wide.as_ref().unwrap_or(surface);
+        let (_, u_knots, v_knots, _) = grid(on)?;
+        for (range, knots) in need.iter_mut().zip([u_knots, v_knots]) {
+            *range = [*knots.first()?, *knots.last()?];
+        }
+        let range = need.get_mut(d)?;
+        if high {
+            range[1] += reach * span;
+        } else {
+            range[0] -= reach * span;
+        }
+        if let Some(longer) = extended(on, need, tol) {
+            wide = Some(longer);
+        }
+    }
+    wide
 }
 
 /// A spline surface's knots and its control grid in homogeneous coordinates (`[i][j]`, i along
@@ -123,7 +162,7 @@ pub(super) fn closes(lines: &Lines, tol: f64) -> Option<bool> {
     for l in lines {
         let (s, e) = (l.first()?, l.last()?);
         let (a, b) = (euclid(s), euclid(e));
-        let d = ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
+        let d = (det::powi(a[0] - b[0], 2) + det::powi(a[1] - b[1], 2) + det::powi(a[2] - b[2], 2)).sqrt();
         if !(d <= tol) {
             return Some(false);
         }

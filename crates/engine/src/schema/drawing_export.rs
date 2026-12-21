@@ -3,6 +3,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::drawing_check::Finding;
 use super::drawing_scene::{
     SheetAnnotationFailure, SheetSceneBalloon, SheetSceneDimension, SheetSceneFill, SheetSceneNote, SheetSceneSketch, SheetSceneTable, SheetSceneView,
 };
@@ -29,6 +30,9 @@ pub struct ExportParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub path: Option<String>,
+    /// With a path, refuse an existing destination when true (false when not given).
+    #[serde(default)]
+    pub new_file: bool,
     /// PNG only: its resolution in dots per inch, 25 to 2400 (the sheet's own when not given).
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "f64")]
@@ -41,6 +45,26 @@ pub struct ExportParams {
     /// PNG is rgb.
     #[serde(default)]
     pub paper: ExportPaper,
+    /// How the lines are coloured on white paper (all black when not given; `kinds` for each kind
+    /// in its own colour). A blue paper, a grey or black and white PNG and a DXF are one ink either
+    /// way.
+    #[serde(default)]
+    pub lines: ExportLines,
+    /// Your own colours for kinds of line, used when `lines` is kinds; each kind not given keeps
+    /// SolidCraft's.
+    #[serde(default)]
+    pub line_colours: LineColours,
+    /// PDF only: how its text is written (text when not given).
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "ExportText")]
+    pub text: Option<ExportText>,
+    /// PDF, SVG and PNG: draw a small provenance line in the sheet's bottom left corner (the
+    /// design's name, the drawing revision, a short design ID and provenance hash, and the signer
+    /// when the saved design is signed) and, in a PDF or SVG, carry the full values as metadata,
+    /// for `file.verify_export`. Default: true for a PDF, false for an SVG or PNG; refused for DXF.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub stamp: Option<bool>,
 }
 
 /// Print the whole open drawing: its PDF, written to a file or returned.
@@ -52,6 +76,14 @@ pub struct PrintParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub path: Option<String>,
+    /// How the lines are coloured (all black when not given; `kinds` for each kind in its own
+    /// colour).
+    #[serde(default)]
+    pub lines: ExportLines,
+    /// Your own colours for kinds of line, used when `lines` is kinds; each kind not given keeps
+    /// SolidCraft's.
+    #[serde(default)]
+    pub line_colours: LineColours,
 }
 
 /// [`sheet_ref`], for a key that may be absent (`null` is refused).
@@ -125,6 +157,27 @@ impl From<ExportColour> for solidcraft_io::paper::PngColour {
     }
 }
 
+/// How a sheet PDF carries its text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportText {
+    /// Real text in an embedded font, with a map back to Unicode: it looks as outlines do, and a
+    /// viewer selects, searches and copies it.
+    #[default]
+    Text,
+    /// Glyph outlines only, as earlier versions wrote: the file holds no text.
+    Outlines,
+}
+
+impl From<ExportText> for solidcraft_io::paper::PdfText {
+    fn from(text: ExportText) -> Self {
+        match text {
+            ExportText::Text => Self::Text,
+            ExportText::Outlines => Self::Outlines,
+        }
+    }
+}
+
 /// The paper a sheet is exported on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -145,6 +198,54 @@ impl From<ExportPaper> for Option<solidcraft_io::paper::PaperColour> {
             ExportPaper::Blueprint => Some(solidcraft_io::paper::PaperColour::Blueprint),
             ExportPaper::PrussianBlue => Some(solidcraft_io::paper::PaperColour::PrussianBlue),
         }
+    }
+}
+
+/// How a sheet file colours its lines on white paper.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportLines {
+    /// Hidden lines, centre lines, dimension lines and annotation text each in their own colour.
+    Kinds,
+    /// Every line in black: the default, as a drawing is printed.
+    #[default]
+    Black,
+}
+
+impl ExportLines {
+    /// The writers' lines: each kind in SolidCraft's colour or the one `chosen` for it, or black.
+    pub fn with(self, chosen: LineColours) -> solidcraft_io::paper::Lines {
+        match self {
+            ExportLines::Kinds => solidcraft_io::paper::Lines::Kinds(solidcraft_io::paper::SheetLines::LIGHT.with(chosen.all())),
+            ExportLines::Black => solidcraft_io::paper::Lines::Black,
+        }
+    }
+}
+
+/// A person's own colour for each kind of line on white paper, as opaque sRGB bytes; a kind not
+/// given keeps SolidCraft's (hidden magenta, centre red, dimension lines green, their words blue).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct LineColours {
+    /// Hidden lines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden: Option<[u8; 3]>,
+    /// Centre lines and other chain lines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub centre: Option<[u8; 3]>,
+    /// Dimension, extension and leader lines and arrowheads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<[u8; 3]>,
+    /// The words and numbers of dimensions, notes and balloons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<[u8; 3]>,
+}
+
+impl LineColours {
+    /// Hidden, centre, line and text, in `SheetLines::all`'s order.
+    pub fn all(self) -> [Option<[u8; 3]>; 4] {
+        [self.hidden, self.centre, self.line, self.text]
     }
 }
 
@@ -195,6 +296,10 @@ pub struct ExportResult {
     /// Centre annotations omitted and why, as `drawing.scene` reports them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub annotation_failures: Vec<SheetAnnotationFailure>,
+    /// What lies outside the sheets written, as `drawing.check` lists it (`outside_sheet`): the
+    /// file is written all the same. In page order, then by the record each names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outside_sheet: Vec<Finding>,
     /// Each balloon of a view on the sheet, as `drawing.scene` reports it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub balloons: Vec<SheetSceneBalloon>,
@@ -208,6 +313,12 @@ pub struct ExportResult {
     pub sketches: Vec<SheetSceneSketch>,
     /// Each fill and its boundary/expansion status, as drawing.scene reports it.
     pub fills: Vec<SheetSceneFill>,
+    /// The provenance stamp the file carries, when it is stamped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stamp: Option<super::export_stamp::StampReport>,
+    /// Why a stamp that was asked for is not in the file: the file is written all the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stamp_note: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

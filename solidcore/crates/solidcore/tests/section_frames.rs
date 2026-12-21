@@ -8,12 +8,14 @@
     clippy::indexing_slicing
 )]
 
+use solidcore::math::det;
 use solidcore::math::{Point2, Point3, Vec3};
 use solidcore::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use solidcore::primitive::api_primitives::{create_box, create_cylinder, create_plane};
 use solidcore::query::api_queries::{edge_closest_point, surface_closest_point};
 use solidcore::sweep::section_blend::{
-    open_section_turns, point_frames, section_frames, section_frames_outward, FrameOptions,
+    open_section_turns, point_frames, section_frames, section_frames_outward, section_positions,
+    FrameOptions,
 };
 use solidcore::topology::{Brep, EdgeId};
 use solidcore::{Kernel, SolidError};
@@ -94,7 +96,7 @@ fn a_blend_reads_the_curvature_and_its_change_on_the_outgoing_span() {
             assert!(f.p.x.abs() < 1e-10 && f.p.z.abs() < 1e-10, "{:?}", f.p);
             assert!((f.bend.z - 1.0).abs() < 1e-9, "{:?}", f.bend);
             assert!(
-                (f.bend_change.z - 6.0 * leave.x.powi(3)).abs() < 1e-9,
+                (f.bend_change.z - 6.0 * det::powi(leave.x, 3)).abs() < 1e-9,
                 "{:?}",
                 f.bend_change
             );
@@ -145,7 +147,7 @@ fn a_cylinder_rim_left_down_its_wall_is_straight() {
     let frames = section_frames(&k, &b, &[rim], Vec3::new(0.0, 0.0, -1.0), &opts(9)).unwrap();
     assert_eq!(frames.len(), 9);
     for f in &frames {
-        assert!((f.p.z - 10.0).abs() <= 1e-9 && (f.p.x.hypot(f.p.y) - 5.0).abs() <= 1e-9);
+        assert!((f.p.z - 10.0).abs() <= 1e-9 && (det::hypot(f.p.x, f.p.y) - 5.0).abs() <= 1e-9);
         assert!(
             near(f.leave, Vec3::new(0.0, 0.0, -1.0), 1e-12),
             "{:?}",
@@ -409,7 +411,7 @@ fn a_cylinder_rim_left_outward_up_its_wall_is_straight() {
     let frames = section_frames_outward(&k, &mut b, &[rim], Vec3::Z, 9).unwrap();
     assert_eq!(frames.len(), 9);
     for f in &frames {
-        assert!((f.p.z - 10.0).abs() <= 1e-9 && (f.p.x.hypot(f.p.y) - 5.0).abs() <= 1e-9);
+        assert!((f.p.z - 10.0).abs() <= 1e-9 && (det::hypot(f.p.x, f.p.y) - 5.0).abs() <= 1e-9);
         assert!(near(f.leave, Vec3::Z, 1e-9), "{:?}", f.leave);
         assert!(f.bend.length() <= 1e-9, "{:?}", f.bend);
         assert!(f.bend_change.length() <= 1e-9, "{:?}", f.bend_change);
@@ -543,6 +545,100 @@ fn malformed_point_chains_are_refused() {
     invalid(
         point_frames(&[Point3::ZERO, Point3::ZERO], Vec3::Z, 5),
         "a chain of no length",
+    );
+}
+
+/// A section held by position alone takes the stations `section_frames` reads, point for point,
+/// leaves along the unit of `leave` and bends nowhere, and reads no face: along a sheet's normal,
+/// where `section_frames` has no plane to leave in, the stations are still returned.
+#[test]
+fn section_positions_take_the_frames_stations_and_read_no_face() {
+    use solidcore::nurbs::math::{CPoint, NOW};
+    use solidcore::nurbs::srf_basic::Surface as Net;
+
+    let mut k = Kernel::default();
+    let b = create_cylinder(&mut k, Point3::ZERO, 5.0, 10.0).unwrap();
+    let rim = pick(&k, &b, [0.0, 5.0, 10.0]);
+    let down = Vec3::new(0.0, 0.0, -1.0);
+    let frames = section_frames(&k, &b, &[rim], down, &opts(9)).unwrap();
+    let held = section_positions(&k, &b, &[rim], Vec3::new(0.0, 0.0, -5.0), 9).unwrap();
+    assert_eq!(held.len(), 9);
+    for (h, f) in held.iter().zip(&frames) {
+        assert_eq!(h.p, f.p);
+        assert_eq!(h.leave, down);
+        assert_eq!((h.bend, h.bend_change), (Vec3::ZERO, Vec3::ZERO));
+    }
+
+    // the sheet z = x^2 + x^3, as in the curvature test; its edge at x = 0, left along its normal
+    let rows = [
+        (-2.0, -4.0),
+        (-4.0 / 3.0, 4.0 / 3.0),
+        (-2.0 / 3.0, 0.0),
+        (0.0, 0.0),
+        (1.0 / 3.0, 0.0),
+        (2.0 / 3.0, 1.0 / 3.0),
+        (1.0, 2.0),
+    ]
+    .into_iter()
+    .map(|(x, z)| [-1.0, 1.0].map(|y| CPoint::new(x, y, z, NOW)).to_vec())
+    .collect();
+    let net = Net::new(
+        rows,
+        3,
+        1,
+        vec![-1.0, -1.0, -1.0, -1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        vec![-1.0, -1.0, 1.0, 1.0],
+    )
+    .unwrap();
+    let (sheet, edge) = positive_u_sheet(&mut k, net);
+    assert!(section_frames(&k, &sheet, &[edge], Vec3::Z, &opts(5)).is_err());
+    let held = section_positions(&k, &sheet, &[edge], Vec3::Z, 5).unwrap();
+    assert_eq!(held.len(), 5);
+    for (i, h) in held.iter().enumerate() {
+        assert!(h.p.x.abs() < 1e-10 && h.p.z.abs() < 1e-10, "{:?}", h.p);
+        assert!((h.p.y - (-1.0 + 0.5 * i as f64)).abs() < 1e-9, "{:?}", h.p);
+        assert_eq!(h.leave, Vec3::Z);
+        assert_eq!((h.bend, h.bend_change), (Vec3::ZERO, Vec3::ZERO));
+    }
+}
+
+/// The refusals a section held by position names: its station count, a `leave` not finite or of
+/// no length, and a chain that is empty or does not join.
+#[test]
+fn malformed_position_queries_are_refused() {
+    let mut k = Kernel::default();
+    let b = create_box(&mut k, Point3::ZERO, 20.0, 10.0, 5.0).unwrap();
+    let top_front = pick(&k, &b, [10.0, 0.0, 5.0]);
+    let bottom_back = pick(&k, &b, [10.0, 10.0, 0.0]);
+    let invalid = |r: solidcore::Result<Vec<_>>, why: &str| match r {
+        Err(SolidError::InvalidInput { reason, .. }) => {
+            assert!(reason.starts_with(why), "{reason:?} is not {why:?}");
+        }
+        other => panic!("{other:?}: expected {why:?}"),
+    };
+    for count in [1, 258] {
+        invalid(
+            section_positions(&k, &b, &[top_front], Vec3::Y, count),
+            "a section's frames take 2 to 257 stations",
+        );
+    }
+    for bad in [
+        Vec3::new(f64::NAN, 0.0, 1.0),
+        Vec3::new(f64::INFINITY, 0.0, 0.0),
+    ] {
+        invalid(
+            section_positions(&k, &b, &[top_front], bad, 5),
+            "a leave direction that is not finite",
+        );
+    }
+    invalid(
+        section_positions(&k, &b, &[top_front], Vec3::ZERO, 5),
+        "a leave direction of no length",
+    );
+    invalid(section_positions(&k, &b, &[], Vec3::Y, 5), "an empty chain");
+    invalid(
+        section_positions(&k, &b, &[top_front, bottom_back], Vec3::Y, 5),
+        "a chain whose edges do not join end to start",
     );
 }
 

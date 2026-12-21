@@ -993,6 +993,19 @@ fn place(
     reservations: &Reservations<'_>,
     new_column_width: Option<f32>,
 ) -> PanelResult<()> {
+    place_remembered(layout, id, destination, reservations, new_column_width, false)
+}
+
+/// `remembered`: a new section takes the instance's placement memory (column, collapse,
+/// weight) even under a fresh identity, as a reopened panel does.
+fn place_remembered(
+    layout: &mut Layout,
+    id: &InstanceId,
+    destination: Destination,
+    reservations: &Reservations<'_>,
+    new_column_width: Option<f32>,
+    remembered: bool,
+) -> PanelResult<()> {
     match destination {
         Destination::NewSection { section, index, mut location, mut size } => {
             fresh_section(layout, id, &section)?;
@@ -1028,7 +1041,7 @@ fn place(
             let memory = layout
                 .instance(id)
                 .ok()
-                .filter(|p| p.memory.section == section && p.memory.location.zone() == location.zone())
+                .filter(|p| (remembered || p.memory.section == section) && p.memory.location.zone() == location.zone())
                 .map(|p| p.memory.clone());
             let zone = location.zone();
             let mut created_column = false;
@@ -1164,17 +1177,81 @@ fn place(
     Ok(())
 }
 
-fn reopen_destination(layout: &Layout, p: &PanelInstance) -> Destination {
-    if let Ok(s) = layout.section(&p.memory.section) {
-        Destination::JoinTab { section: s.id.clone(), index: p.memory.tab_index.min(s.tabs.len()) }
-    } else {
-        Destination::NewSection {
-            section: p.memory.section.clone(),
-            index: p.memory.section_index.min(layout.sections.len()),
-            location: p.memory.location.clone(),
-            size: p.memory.size,
+/// A closed panel rejoins its remembered group. That group may have moved since, keeping its
+/// identity, to a zone this panel may not occupy: the panel then opens alone at its own
+/// remembered location, which validation keeps in an allowed zone, and keeps its remembered
+/// column under the new identity.
+fn reopen_destination(layout: &Layout, registry: &PanelRegistry, reservations: &Reservations<'_>, p: &PanelInstance) -> PanelResult<Destination> {
+    let section = match layout.section(&p.memory.section) {
+        Ok(s) if registry.get(&p.kind)?.allowed_zones.contains(&s.location.zone()) => {
+            return Ok(Destination::JoinTab { section: s.id.clone(), index: p.memory.tab_index.min(s.tabs.len()) });
         }
+        Ok(_) => next_section_id_with_reservations(layout, reservations.sections)?,
+        Err(_) => p.memory.section.clone(),
+    };
+    Ok(Destination::NewSection {
+        section,
+        index: p.memory.section_index.min(layout.sections.len()),
+        location: p.memory.location.clone(),
+        size: p.memory.size,
+    })
+}
+
+/// A pinned panel was closed while other panels took the outer places beside its zone. Where the
+/// remembered place would break the pin, it opens in a section ahead of the zone's others, in an
+/// outer column of its own: the returned column is that one, to remember in place of the old. It
+/// keeps its remembered section identity when free, which callers that then collapse or activate
+/// that section rely on.
+fn pin_outermost(
+    layout: &Layout,
+    registry: &PanelRegistry,
+    reservations: &Reservations<'_>,
+    p: &PanelInstance,
+    destination: Destination,
+) -> PanelResult<(Destination, Option<ColumnId>)> {
+    if registry.get(&p.kind)?.edge_rule != EdgeRule::PinOuter {
+        return Ok((destination, None));
     }
+    let location = match &destination {
+        Destination::JoinTab { section, .. } => layout.section(section)?.location.clone(),
+        Destination::NewSection { location, .. } => location.clone(),
+        Destination::Relative { .. } => return Ok((destination, None)),
+    };
+    let zone = location.zone();
+    if !matches!(zone, Zone::Left | Zone::Right) {
+        return Ok((destination, None));
+    }
+    let Some(first) = layout.sections.iter().position(|s| s.location.zone() == zone) else {
+        return Ok((destination, None));
+    };
+    let first_column = layout.columns.iter().find(|c| c.zone == zone && layout.sections.iter().any(|s| s.column.as_ref() == Some(&c.id)));
+    let outermost =
+        |section: &Section| layout.sections[first].id == section.id && first_column.is_none_or(|c| section.column.as_ref() == Some(&c.id));
+    let section = match &destination {
+        Destination::JoinTab { section, .. } if outermost(layout.section(section)?) => return Ok((destination, None)),
+        // The remembered place keeps the pin: in the zone's first column, or in its own column
+        // restored ahead of it. An own column left empty counts when it stands ahead already.
+        Destination::NewSection { index, .. }
+            if *index <= first
+                && p.memory.column.as_ref().is_some_and(|own| {
+                    let at = |id: &ColumnId| layout.columns.iter().position(|c| c.id == *id);
+                    let empty = !layout.sections.iter().any(|s| s.column.as_ref() == Some(own));
+                    match at(own) {
+                        Some(own_at) => first_column.is_some_and(|c| c.id == *own || (empty && at(&c.id).is_some_and(|f| own_at < f))),
+                        None => p.memory.column_index == 0,
+                    }
+                }) =>
+        {
+            return Ok((destination, None));
+        }
+        Destination::NewSection { section, .. } => section.clone(),
+        _ => next_section_id_with_reservations(layout, reservations.sections)?,
+    };
+    let column = match &p.memory.column {
+        Some(own) if layout.column(own).is_err() => own.clone(),
+        _ => next_column_id_with_reservations(layout, reservations.columns)?,
+    };
+    Ok((Destination::NewSection { section, index: first, location, size: p.memory.size }, Some(column)))
 }
 
 fn inherited_extent_preference(source: Zone, target: Zone, preferred_extent: Option<f32>, extent_priority: u16) -> (Option<f32>, u16) {
@@ -1234,10 +1311,24 @@ fn apply(
                 }
                 let p = existing.clone();
                 let restore_collapsed = destination.is_none() && layout.section(&p.memory.section).is_err();
-                let mut destination = destination.unwrap_or_else(|| reopen_destination(layout, &p));
+                let remembered = destination.is_none();
+                let mut destination = match destination {
+                    Some(destination) => destination,
+                    None => reopen_destination(layout, registry, reservations, &p)?,
+                };
+                if remembered {
+                    let (placed, own_column) = pin_outermost(layout, registry, reservations, &p, destination)?;
+                    destination = placed;
+                    if let Some(column) = own_column
+                        && let Some(entry) = layout.instances.iter_mut().find(|p| p.id == instance)
+                    {
+                        entry.memory.column = Some(column);
+                        entry.memory.column_index = 0;
+                    }
+                }
                 inherit_native_preference(&mut destination, p.memory.location.zone(), p.memory.preferred_extent, p.memory.extent_priority)?;
                 let created = !matches!(&destination, Destination::JoinTab { .. });
-                place(layout, &instance, destination, reservations, None)?;
+                place_remembered(layout, &instance, destination, reservations, None, remembered)?;
                 if created {
                     let section = layout.containing(&instance)?.id.clone();
                     let section = section_mut(layout, &section)?;
@@ -1359,9 +1450,9 @@ fn apply(
             context.require_available(&instance)?;
             let p = layout.instance(&instance)?.clone();
             if !p.requested_open {
-                let mut destination = reopen_destination(layout, &p);
+                let mut destination = reopen_destination(layout, registry, reservations, &p)?;
                 inherit_native_preference(&mut destination, p.memory.location.zone(), p.memory.preferred_extent, p.memory.extent_priority)?;
-                place(layout, &instance, destination, reservations, None)?;
+                place_remembered(layout, &instance, destination, reservations, None, true)?;
                 if let Some(entry) = layout.instances.iter_mut().find(|p| p.id == instance) {
                     entry.requested_open = true;
                 }
@@ -1428,6 +1519,8 @@ fn apply(
             if !height.is_finite() || height <= 0.0 || height > MAX_LOGICAL || height < min || height > max {
                 return Err(error(Rule::Bounds, "Bottom height outside common row bounds"));
             }
+            // A height in a gap between the admitted ones snaps to the nearer.
+            let height = resolve_bottom_height(&bottom_height_ranges(layout, registry, shown)?, height).unwrap_or(height);
             let members: BTreeSet<_> = layout.sections.iter().filter(|s| shown(s)).flat_map(|s| s.tabs.iter().cloned()).collect();
             for target in layout.sections.iter_mut().filter(|s| shown(s)) {
                 target.size.height = height;
@@ -1682,10 +1775,16 @@ fn apply(
 
 fn normalize_fixed_bottom_rows(layout: &mut Layout, registry: &PanelRegistry) -> PanelResult<()> {
     let mut fixed = Vec::new();
+    let mut open = Vec::new();
     for section in layout.sections.iter().filter(|section| section.location.zone() == Zone::Bottom) {
         let mut declared = false;
         for instance in &section.tabs {
-            declared |= registry.get(&layout.instance(instance)?.kind)?.fixed_bottom_height.is_some();
+            let spec = registry.get(&layout.instance(instance)?.kind)?;
+            declared |= spec.fixed_bottom_height.is_some();
+            if spec.bottom_always_open {
+                // Arriving from another zone, the card starts at its smallest height.
+                open.push((section.id.clone(), layout.instance(instance)?.memory.location.zone() != Zone::Bottom));
+            }
         }
         if declared {
             let (min, _) = tab_bounds(layout, registry, section)?;
@@ -1697,6 +1796,15 @@ fn normalize_fixed_bottom_rows(layout: &mut Layout, registry: &PanelRegistry) ->
         section.size.height = height;
         section.collapsed = false;
     }
+    for (id, arrived) in open {
+        let smallest = bottom_height_ranges(layout, registry, |s| s.id == id)?.first().map(|range| range.0);
+        let section = section_mut(layout, &id)?;
+        section.collapsed = false;
+        if let Some(height) = smallest.filter(|_| arrived) {
+            section.size.height = height;
+        }
+    }
+    normalize_bottom_heights(layout, registry)?;
     Ok(())
 }
 

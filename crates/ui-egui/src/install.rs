@@ -47,13 +47,18 @@ pub struct InstallApp {
     pub prompt: Box<dyn Fn()>,
 }
 
-/// Safari's steps for this browser, from its `navigator.userAgent`, `navigator.vendor` and
-/// `navigator.maxTouchPoints`; None: not Safari, or a Safari that can't install web apps.
-/// Other iOS browsers are WebKit too (vendor Apple) but have no `Version/` and name themselves.
-pub fn safari_steps(user_agent: &str, vendor: &str, touch_points: i32) -> Option<Steps> {
+/// Whether the browser is Safari, from its `navigator.userAgent` and `navigator.vendor`. Other
+/// iOS browsers are WebKit too (vendor Apple) but name themselves.
+pub fn is_safari(user_agent: &str, vendor: &str) -> bool {
     let other = ["CriOS/", "FxiOS/", "EdgiOS/", "OPiOS/", "OPT/"];
-    let safari = vendor.starts_with("Apple") && user_agent.contains("Safari/") && !other.iter().any(|o| user_agent.contains(o));
-    if !safari {
+    vendor.starts_with("Apple") && user_agent.contains("Safari/") && !other.iter().any(|o| user_agent.contains(o))
+}
+
+/// Safari's steps for this browser, from its `navigator.userAgent`, `navigator.vendor` and
+/// `navigator.maxTouchPoints`; None: not Safari ([`is_safari`]), or a Safari that can't install
+/// web apps. Other iOS browsers have no `Version/`.
+pub fn safari_steps(user_agent: &str, vendor: &str, touch_points: i32) -> Option<Steps> {
+    if !is_safari(user_agent, vendor) {
         return None;
     }
     let version = user_agent.split("Version/").nth(1)?;
@@ -88,14 +93,14 @@ pub fn start(app: &mut SolveApp, offer: Offer) {
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(steps) = app.install_steps else { return };
     let (lines, after) = steps.messages();
-    let (closed, action) = ui_kit::Window::new(egui::Id::unique("sc_install_steps"), "web", solidcraft_ui_text::tr("install.title"))
-        .actions("", solidcraft_ui_text::tr("install.done"), None)
+    let (closed, action) = ui_kit::Window::new(egui::Id::unique("sc_install_steps"), "web", tr!("install.title"))
+        .actions("", tr!("install.done"), None)
         .show(ctx, true, |ui| {
-            ui_kit::text(ui, solidcraft_ui_text::tr("install.steps_intro"), ui_kit::Text::Report("intro", false));
+            ui_kit::text(ui, tr!("install.steps_intro"), ui_kit::Text::Report("intro", false));
             for (i, id) in lines.iter().enumerate() {
-                ui_kit::text(ui, &format!("{}. {}", i + 1, solidcraft_ui_text::tr(id)), ui_kit::Text::Report(&format!("step:{i}"), false));
+                ui_kit::text(ui, &format!("{}. {}", i + 1, solidcraft_ui_text::tr_by_id(id)), ui_kit::Text::Report(&format!("step:{i}"), false));
             }
-            ui_kit::text(ui, solidcraft_ui_text::tr(after), ui_kit::Text::Note("after"));
+            ui_kit::text(ui, solidcraft_ui_text::tr_by_id(after), ui_kit::Text::Note("after"));
         });
     if closed || action != ui_kit::Action::None {
         app.install_steps = None;
@@ -123,7 +128,7 @@ mod tests {
     fn file_menu_item(h: &mut Harness) -> bool {
         h.ctx.data_mut(|d| d.insert_temp(egui::Id::unique("sc_file_menu"), true));
         h.frames(2);
-        h.widget(solidcraft_ui_text::tr(ITEM)).is_some()
+        h.widget(solidcraft_ui_text::tr_by_id(ITEM)).is_some()
     }
 
     #[test]
@@ -138,7 +143,7 @@ mod tests {
 
         offer.set(Some(Offer::Prompt));
         assert!(file_menu_item(&mut h), "offered: File has Install app…");
-        assert_eq!(h.step(&json!({ "widget": solidcraft_ui_text::tr(ITEM) })), Ok(()));
+        assert_eq!(h.step(&json!({ "widget": solidcraft_ui_text::tr_by_id(ITEM) })), Ok(()));
         assert_eq!(prompts.get(), 1, "a click shows the browser's prompt");
         assert_eq!(h.app.install_steps, None, "no steps window for a browser with a prompt");
 
@@ -152,7 +157,7 @@ mod tests {
         host(&mut h, Rc::new(Cell::new(Some(Offer::Prompt))), Rc::new(Cell::new(0)));
         h.frames(2);
         assert!(handle_at("titlebar:install").is_none());
-        assert!(h.widget(solidcraft_ui_text::tr(ITEM)).is_none(), "only in the File menu");
+        assert!(h.widget(solidcraft_ui_text::tr_by_id(ITEM)).is_none(), "only in the File menu");
     }
 
     #[test]
@@ -163,11 +168,11 @@ mod tests {
         h.frames(3);
         host(&mut h, Rc::new(Cell::new(Some(Offer::Steps(Steps::Dock)))), prompts.clone());
         assert!(file_menu_item(&mut h));
-        assert_eq!(h.step(&json!({ "widget": solidcraft_ui_text::tr(ITEM) })), Ok(()));
+        assert_eq!(h.step(&json!({ "widget": solidcraft_ui_text::tr_by_id(ITEM) })), Ok(()));
         assert_eq!(h.app.install_steps, Some(Steps::Dock), "a click opens the steps");
         assert_eq!(prompts.get(), 0, "Safari has no prompt");
         h.frames(2);
-        assert_eq!(h.step(&json!({ "widget": solidcraft_ui_text::tr("install.done") })), Ok(()));
+        assert_eq!(h.step(&json!({ "widget": solidcraft_ui_text::tr_by_id("install.done") })), Ok(()));
         assert_eq!(h.app.install_steps, None, "Done closes the steps");
     }
 
@@ -189,6 +194,7 @@ mod tests {
         assert_eq!(safari_steps(&mac("18.5"), APPLE, 0), Some(Steps::Dock));
         assert_eq!(safari_steps(&mac("17.0"), APPLE, 0), Some(Steps::Dock));
         assert_eq!(safari_steps(&mac("16.6"), APPLE, 0), None, "Add to Dock came with Safari 17");
+        assert!(is_safari(&mac("16.6"), APPLE), "still Safari, for the two-finger twist");
         let chrome_ios = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/138.0.7204.156 Mobile/15E148 Safari/604.1";
         assert_eq!(safari_steps(chrome_ios, APPLE, 5), None, "Chrome on iOS isn't Safari");
         let chrome = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36";

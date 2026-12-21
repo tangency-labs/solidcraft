@@ -4,6 +4,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use super::*;
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 const SPANDREL: f64 = 1.0 - PI / 4.0;
@@ -40,14 +41,14 @@ fn rects(parts: &[(f64, f64, f64, f64)]) -> (f64, f64, f64, f64, f64) {
         .iter()
         .map(|&(x0, y0, x1, y1)| {
             let (b, h) = (x1 - x0, y1 - y0);
-            b * h * h * h / 12.0 + b * h * ((y0 + y1) / 2.0 - cy).powi(2)
+            b * h * h * h / 12.0 + b * h * ((y0 + y1) / 2.0 - cy).det_powi(2)
         })
         .sum();
     let iyy = parts
         .iter()
         .map(|&(x0, y0, x1, y1)| {
             let (b, h) = (x1 - x0, y1 - y0);
-            h * b * b * b / 12.0 + b * h * ((x0 + x1) / 2.0 - cx).powi(2)
+            h * b * b * b / 12.0 + b * h * ((x0 + x1) / 2.0 - cx).det_powi(2)
         })
         .sum();
     (a, cx, cy, ixx, iyy)
@@ -80,27 +81,27 @@ fn rounded_bar_loses_four_spandrels() {
     // Fully rounded: a 20 × 20 bar with radius 10 is a circle.
     let s = sec(&profile(serde_json::json!({"kind": "bar", "width": 20, "height": 20, "corner_radius": 10})));
     close(s.area, PI * 100.0, "fully rounded area");
-    close(s.ixx, PI * 10f64.powi(4) / 4.0, "fully rounded Ixx");
+    close(s.ixx, PI * 10f64.det_powi(4) / 4.0, "fully rounded Ixx");
 }
 
 #[test]
 fn round_bar_and_tube() {
     let s = sec(&Profile::RoundBar { diameter: 20.0 });
     close(s.area, PI * 100.0, "bar area");
-    close(s.ixx, PI * 20f64.powi(4) / 64.0, "bar Ixx = π d⁴ / 64");
+    close(s.ixx, PI * 20f64.det_powi(4) / 64.0, "bar Ixx = π d⁴ / 64");
     close(s.iyy, s.ixx, "bar Iyy");
     let s = sec(&Profile::RoundTube { diameter: 42.4, wall: 3.2 });
     let d = 42.4 - 6.4;
-    close(s.area, PI / 4.0 * (42.4f64.powi(2) - d * d), "tube area");
-    close(s.ixx, PI / 64.0 * (42.4f64.powi(4) - d.powi(4)), "tube Ixx = π (D⁴ − d⁴) / 64");
+    close(s.area, PI / 4.0 * (42.4f64.det_powi(2) - d * d), "tube area");
+    close(s.ixx, PI / 64.0 * (42.4f64.det_powi(4) - d.det_powi(4)), "tube Ixx = π (D⁴ − d⁴) / 64");
 }
 
 #[test]
 fn rect_tube_sharp_and_rounded() {
     let s = sec(&profile(serde_json::json!({"kind": "rect_tube", "width": 60, "height": 40, "wall": 3, "outer_radius": 0})));
     close(s.area, 60.0 * 40.0 - 54.0 * 34.0, "sharp area");
-    close(s.ixx, (60.0 * 40f64.powi(3) - 54.0 * 34f64.powi(3)) / 12.0, "sharp Ixx");
-    close(s.iyy, (40.0 * 60f64.powi(3) - 34.0 * 54f64.powi(3)) / 12.0, "sharp Iyy");
+    close(s.ixx, (60.0 * 40f64.det_powi(3) - 54.0 * 34f64.det_powi(3)) / 12.0, "sharp Ixx");
+    close(s.iyy, (40.0 * 60f64.det_powi(3) - 34.0 * 54f64.det_powi(3)) / 12.0, "sharp Iyy");
     // Defaults: outer radius 2 t = 6, inner radius 3.
     let p = profile(serde_json::json!({"kind": "rect_tube", "width": 40, "height": 40, "wall": 3}));
     assert_eq!(p.filled(), Profile::RectTube { width: 40.0, height: 40.0, wall: 3.0, outer_radius: Some(6.0), inner_radius: Some(3.0) });
@@ -127,7 +128,7 @@ fn angle_root_adds_and_toes_remove_spandrels() {
     let p = profile(serde_json::json!({"kind": "angle", "width": a, "height": b, "thickness": t}));
     let s = sec(&p);
     // Defaults: root radius t, toe radius t / 2.
-    close(s.area, t * (a + b - t) + SPANDREL * t * t - 2.0 * SPANDREL * (t / 2.0).powi(2), "area");
+    close(s.area, t * (a + b - t) + SPANDREL * t * t - 2.0 * SPANDREL * (t / 2.0).det_powi(2), "area");
     // An equal angle is symmetric about its diagonal.
     close(s.centroid[0], s.centroid[1], "centroid on the diagonal");
     close(s.ixx, s.iyy, "Ixx = Iyy");
@@ -145,8 +146,8 @@ fn channel_and_i_beam_sharp_match_rectangles() {
     let (h, b, tw, tf) = (100.0, 50.0, 4.5, 7.0);
     let s = sec(&profile(serde_json::json!({"kind": "i_beam", "height": h, "width": b, "web": tw, "flange": tf, "root_radius": 0})));
     close(s.area, 2.0 * b * tf + (h - 2.0 * tf) * tw, "I area");
-    close(s.ixx, (b * h.powi(3) - (b - tw) * (h - 2.0 * tf).powi(3)) / 12.0, "I Ixx");
-    close(s.iyy, (2.0 * tf * b.powi(3) + (h - 2.0 * tf) * tw.powi(3)) / 12.0, "I Iyy");
+    close(s.ixx, (b * h.det_powi(3) - (b - tw) * (h - 2.0 * tf).det_powi(3)) / 12.0, "I Ixx");
+    close(s.iyy, (2.0 * tf * b.det_powi(3) + (h - 2.0 * tf) * tw.det_powi(3)) / 12.0, "I Iyy");
 }
 
 #[test]
@@ -267,7 +268,7 @@ fn placing_moves_the_anchor_onto_the_point() {
 fn member_axes_are_square_to_the_line_and_keep_up() {
     for d in [Vec3::X, Vec3::new(0.0, -3.0, 0.0), Vec3::new(1.0, 2.0, 3.0), Vec3::Z, Vec3::new(0.0, 0.0, -2.0), Vec3::new(1e-12, 0.0, 1.0)] {
         for angle in [0.0, 0.3, -PI / 2.0] {
-            let (x, y) = member_axes(d, angle).unwrap();
+            let (x, y) = member_axes(d, angle, UpAxis::Z).unwrap();
             let n = d.normalized().unwrap();
             close(x.len(), 1.0, "|x|");
             close(y.len(), 1.0, "|y|");
@@ -276,17 +277,52 @@ fn member_axes_are_square_to_the_line_and_keep_up() {
         }
     }
     // Unturned: a horizontal member's y is world up; a vertical one's x is world X.
-    let (_, y) = member_axes(Vec3::new(1.0, 1.0, 0.0), 0.0).unwrap();
+    let (_, y) = member_axes(Vec3::new(1.0, 1.0, 0.0), 0.0, UpAxis::Z).unwrap();
     close(y.dist(Vec3::Z), 0.0, "horizontal y");
-    let (x, _) = member_axes(Vec3::Z, 0.0).unwrap();
+    let (x, _) = member_axes(Vec3::Z, 0.0, UpAxis::Z).unwrap();
     close(x.dist(Vec3::X), 0.0, "vertical x");
-    let (x, _) = member_axes(Vec3::new(0.0, 0.0, -1.0), 0.0).unwrap();
+    let (x, _) = member_axes(Vec3::new(0.0, 0.0, -1.0), 0.0, UpAxis::Z).unwrap();
     close(x.dist(Vec3::X), 0.0, "downward x");
     // A quarter turn takes x to where y was.
-    let (_, y0) = member_axes(Vec3::X, 0.0).unwrap();
-    let (x1, _) = member_axes(Vec3::X, PI / 2.0).unwrap();
+    let (_, y0) = member_axes(Vec3::X, 0.0, UpAxis::Z).unwrap();
+    let (x1, _) = member_axes(Vec3::X, PI / 2.0, UpAxis::Z).unwrap();
     close(x1.dist(y0), 0.0, "quarter turn");
-    assert!(member_axes(Vec3::ZERO, 0.0).is_none());
+    assert!(member_axes(Vec3::ZERO, 0.0, UpAxis::Z).is_none());
+}
+
+/// A part drawn with Y up (as parts read from other CAD often are) gives its members `up: Y`: a
+/// horizontal member's y is world Y with no `angle`, and a line along Y is the vertical one, its x
+/// world X, while a line along Z is horizontal. Every other up is square and right-handed too.
+#[test]
+fn member_axes_follow_the_up_axis() {
+    let (x, y) = member_axes(Vec3::X, 0.0, UpAxis::Y).unwrap();
+    close(y.dist(Vec3::Y), 0.0, "along X: y up");
+    close(x.dist(-Vec3::Z), 0.0, "along X: x = y × d");
+    let (x, y) = member_axes(Vec3::new(0.0, 0.0, -1.0), 0.0, UpAxis::Y).unwrap();
+    close(y.dist(Vec3::Y), 0.0, "along -Z: y up");
+    close(x.dist(-Vec3::X), 0.0, "along -Z: x = y × d");
+    let (x, y) = member_axes(Vec3::Y, 0.0, UpAxis::Y).unwrap();
+    close(x.dist(Vec3::X), 0.0, "post along Y: x is world X");
+    close(y.dist(-Vec3::Z), 0.0, "post along Y: y = d × x");
+    // Z up is the default: the same axes as before the setting existed.
+    assert_eq!(UpAxis::default(), UpAxis::Z);
+    for up in [UpAxis::X, UpAxis::NegX, UpAxis::Y, UpAxis::NegY, UpAxis::Z, UpAxis::NegZ] {
+        for d in [Vec3::X, Vec3::Y, Vec3::Z, Vec3::new(1.0, 2.0, 3.0), Vec3::new(0.0, -1.0, 1e-12)] {
+            let (x, y) = member_axes(d, 0.4, up).unwrap();
+            close(x.dot(y), 0.0, "x ⟂ y");
+            close(x.cross(y).dist(d.normalized().unwrap()), 0.0, "x × y runs along the line");
+        }
+        // Unturned, a line square to up has its y exactly up.
+        let flat = up.across().cross(up.up());
+        let (_, y) = member_axes(flat, 0.0, up).unwrap();
+        close(y.dist(up.up()), 0.0, "square to up: y up");
+    }
+    // Spelled as a design saves it.
+    let names: Vec<String> = [UpAxis::X, UpAxis::NegX, UpAxis::Y, UpAxis::NegY, UpAxis::Z, UpAxis::NegZ]
+        .iter()
+        .map(|u| serde_json::to_value(u).unwrap().as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(names, UP_AXES);
 }
 
 #[test]
@@ -364,6 +400,28 @@ fn default_radii_shrink_to_fit_thick_sections() {
     );
 }
 
+#[test]
+fn default_radii_too_small_to_round_leave_sharp_corners() {
+    // Each leaves under 0.01 mm of room for a default radius: that radius is a sharp corner, as a
+    // rect tube's default inner radius is, not a radius the profile then refuses.
+    for (j, sharp) in [
+        (serde_json::json!({"kind": "i_beam", "height": 40, "width": 50, "web": 6, "flange": 19.995}), "root"),
+        (serde_json::json!({"kind": "channel", "height": 100, "width": 10, "web": 9.995, "flange": 10}), "root"),
+        (serde_json::json!({"kind": "angle", "width": 50, "height": 2.505, "thickness": 2.5}), "root and toe"),
+        (serde_json::json!({"kind": "angle", "width": 50, "height": 10.005, "thickness": 10, "root_radius": 0}), "toe"),
+    ] {
+        let p = profile(j.clone());
+        let s = p.region().map(|r| section(&r)).unwrap_or_else(|e| panic!("{j}: {e}"));
+        assert!(s.area > 0.0, "{j}");
+        let radii = match p.filled() {
+            Profile::IBeam { root_radius, .. } | Profile::Channel { root_radius, .. } => vec![root_radius],
+            Profile::Angle { root_radius, toe_radius, .. } => vec![root_radius, toe_radius],
+            other => panic!("{other:?}"),
+        };
+        assert!(radii.iter().all(|r| *r == Some(0.0)), "{j}: the {sharp} is sharp, {radii:?}");
+    }
+}
+
 /// The 600 × 400 rectangle `a b c d` (corner points `p0`… from the origin round), a line `e`
 /// standing on `a`'s middle (a T, no corner) and a free point `m` on `d`'s middle, as an
 /// evaluated design: (its state, the sketch's id).
@@ -378,7 +436,7 @@ fn corner_sketch() -> (std::sync::Arc<crate::ModelState>, u64) {
         sk.add_line_pts(p[a], p[b], Some(id)).unwrap();
     }
     let mut doc = crate::Document::default();
-    let plane = crate::PlaneRef::Custom { plane: solidcore_record::Plane::XY };
+    let plane = crate::PlaneRef::Custom { plane: cad_values::Plane::XY };
     let id = doc.add_feature(crate::FeatureKind::Sketch { plane, sketch: sk }, Some("Frame")).unwrap();
     let mut model = crate::Model::new();
     model.evaluate(&doc);
@@ -489,15 +547,15 @@ fn descriptions_round_to_a_tenth_of_a_micron() {
 #[test]
 fn a_line_a_hair_off_vertical_is_vertical() {
     // Rounding noise must not turn a post a quarter turn (#4003 review).
-    let (x0, _) = member_axes(Vec3::Z, 0.0).unwrap();
+    let (x0, _) = member_axes(Vec3::Z, 0.0, UpAxis::Z).unwrap();
     for lean in [1e-8, -1e-8, 1e-12] {
-        let (x, _) = member_axes(Vec3::new(lean, 0.0, 1.0), 0.0).unwrap();
+        let (x, _) = member_axes(Vec3::new(lean, 0.0, 1.0), 0.0, UpAxis::Z).unwrap();
         close(x.dist(x0), 0.0, "near-vertical x");
-        let (x, _) = member_axes(Vec3::new(0.0, lean, 1.0), 0.0).unwrap();
+        let (x, _) = member_axes(Vec3::new(0.0, lean, 1.0), 0.0, UpAxis::Z).unwrap();
         close(x.dist(x0), 0.0, "near-vertical x");
     }
     // A lean you can see is a lean: its y tips toward up.
-    let (_, y) = member_axes(Vec3::new(1e-3, 0.0, 1.0), 0.0).unwrap();
+    let (_, y) = member_axes(Vec3::new(1e-3, 0.0, 1.0), 0.0, UpAxis::Z).unwrap();
     assert!(y.z > 0.0 && y.x < 0.0, "{y:?}");
 }
 
@@ -572,7 +630,7 @@ fn end_caps_close_open_sections_with_the_outside_of_the_profile() {
     // The outside of the profile, rounds and chamfers included: a 40 x 40 extrusion with r 3
     // corners but a 2 x 2 chamfer at the bottom left, and a 6 wide, 5 deep slot in each side,
     // gets the rounded, chamfered square with the slots closed: 1600 - 3 r² (1 - π/4) - 2.
-    use solidcore_record::{Loop2, Seg2, Vec2};
+    use cad_values::{Loop2, Seg2, Vec2};
     use std::f64::consts::{FRAC_PI_2, PI};
     let (h, r, w, dp) = (20.0, 3.0, 3.0, 5.0);
     let v = Vec2::new;
@@ -619,8 +677,8 @@ fn a_taper_flange_channel_keeps_its_area_and_moves_material_to_the_web() {
         serde_json::json!({"kind": "channel", "height": h, "width": b, "web": tw, "flange": tf, "root_radius": 0, "flange_slope": slope}),
     ));
     close(s.area, h * tw + 2.0 * (b - tw) * tf, "area");
-    let (t, xm) = (slope.to_radians().tan(), (tw + b) / 2.0);
-    let flange_moment = tf * (b * b - tw * tw) / 2.0 + t * (xm * (b * b - tw * tw) / 2.0 - (b.powi(3) - tw.powi(3)) / 3.0);
+    let (t, xm) = (slope.to_radians().det_tan(), (tw + b) / 2.0);
+    let flange_moment = tf * (b * b - tw * tw) / 2.0 + t * (xm * (b * b - tw * tw) / 2.0 - (b.det_powi(3) - tw.det_powi(3)) / 3.0);
     let cx = (h * tw * tw / 2.0 + 2.0 * flange_moment) / s.area;
     close(s.centroid[0], cx - b / 2.0, "centroid x, nearer the web than a parallel flange's");
     close(s.centroid[1], 0.0, "centroid y");
@@ -675,7 +733,7 @@ fn a_rect_tube_takes_its_inner_radius_apart_from_the_outer() {
     // BS EN 10210-2 corners: 1.5 t outside, 1.0 t inside.
     let (w, t) = (100.0, 5.0);
     let s = sec(&profile(serde_json::json!({"kind": "rect_tube", "width": w, "height": w, "wall": t, "outer_radius": 7.5, "inner_radius": 5})));
-    close(s.area, (w * w - 4.0 * SPANDREL * 56.25) - ((w - 2.0 * t).powi(2) - 4.0 * SPANDREL * 25.0), "area");
+    close(s.area, (w * w - 4.0 * SPANDREL * 56.25) - ((w - 2.0 * t).det_powi(2) - 4.0 * SPANDREL * 25.0), "area");
     for (j, why) in [
         (serde_json::json!({"kind": "rect_tube", "width": 40, "height": 40, "wall": 3, "inner_radius": 18}), "inner_radius"),
         (serde_json::json!({"kind": "rect_tube", "width": 40, "height": 40, "wall": 3, "inner_radius": -2}), "inner_radius"),
@@ -787,4 +845,404 @@ fn mounting_plate_regions_have_exact_areas_and_hole_centres() {
     .unwrap();
     close(r.area(), PI * (3600. - 6. * 25.), "six-hole round plate area");
     assert_eq!(r.holes.len(), 6);
+}
+
+#[test]
+fn a_tapered_flange_changes_by_half_its_length_times_the_slope_tangent() {
+    // No slope: the given thickness at both ends.
+    assert_eq!(tapered_flange_ends(80.0, 14.0, 0.0), (14.0, 14.0));
+    // 45 degrees over an 80 mm inside length: 40 mm thinner at the toe, 40 mm thicker at the root.
+    let (toe, root) = tapered_flange_ends(80.0, 50.0, 45.0);
+    assert!((toe - 10.0).abs() < 1e-12 && (root - 90.0).abs() < 1e-12, "{toe} {root}");
+    // A 5 degree taper flange channel (203 x 89, web 8.9, flange 14.2): the ends are the mean
+    // thickness less and plus 40.05 tan 5°, and they average back to it.
+    let (toe, root) = tapered_flange_ends(89.0 - 8.9, 14.2, 5.0);
+    let change = 40.05 * 5.0_f64.to_radians().det_tan();
+    assert!((toe - (14.2 - change)).abs() < 1e-12 && (root - (14.2 + change)).abs() < 1e-12);
+    assert!(((toe + root) / 2.0 - 14.2).abs() < 1e-12);
+    // A non-finite input gives a non-finite answer, never a panic.
+    assert!(tapered_flange_ends(f64::NAN, 1.0, 5.0).0.is_nan());
+}
+
+/// A frame sketch line: its id and ends.
+type FrameLine = (&'static str, (f64, f64), (f64, f64));
+
+/// SHS `size` from the library.
+fn shs(size: &str) -> serde_json::Value {
+    serde_json::json!({"source": "library", "profile": {"size": size}})
+}
+
+/// A design of Frame Members with Auto corners, each a profile, a sketch's origin plane and its
+/// lines, then a Joint Plate on the top face (facing +z, the highest) of `joint`'s first line's
+/// body joining `joint`'s lines in order, reach 260, t 10, straight edges, no holes, changed by
+/// `extra`. Evaluated: the design, the model and the joint plate's id.
+fn joint_design(
+    members: &[(serde_json::Value, &str, Vec<FrameLine>)],
+    joint: &[&str],
+    extra: serde_json::Value,
+) -> (crate::Document, crate::Model, u64) {
+    let mut doc = crate::Document::new("joint");
+    let mut feature_of = std::collections::BTreeMap::new();
+    for (profile, plane, lines) in members {
+        let mut sk = solidcraft_sketch::Sketch::new();
+        for &(id, a, b) in lines {
+            let a = sk.add_point(Vec2::new(a.0, a.1), None).unwrap();
+            let b = sk.add_point(Vec2::new(b.0, b.1), None).unwrap();
+            sk.add_line_pts(a, b, Some(id)).unwrap();
+        }
+        let s = doc.add_feature(crate::FeatureKind::Sketch { plane: crate::PlaneRef::Origin { name: (*plane).into() }, sketch: sk }, None).unwrap();
+        let member = serde_json::json!({"type": "frame_member", "path_sketch": s, "profile": profile, "corner": "auto"});
+        let m = doc.add_feature(serde_json::from_value(member).unwrap(), None).unwrap();
+        feature_of.extend(lines.iter().map(|l| (l.0, m)));
+    }
+    let mut model = crate::Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    let st = model.state();
+    let body = st.bodies.iter().find(|b| b.frame_member_line.as_deref() == Some(joint[0])).unwrap();
+    let (index, top) = (0..body.body.face_count())
+        .filter_map(|i| Some((i, body.body.face_plane(i)?)))
+        .filter(|(_, p)| p.normal().z > 1.0 - 1e-9)
+        .max_by(|a, b| a.1.origin.z.total_cmp(&b.1.origin.z))
+        .unwrap();
+    let anchor = doc.capture_face_anchor(body, index, &top, &[], 0, &[]).unwrap();
+    let plane = crate::PlaneRef::Face { plane: top, at: top.origin, name: None, anchor: Some(Box::new(anchor)), centred: false };
+    let members: Vec<_> = joint.iter().map(|line| serde_json::json!({"member": {"feature": feature_of[line], "line": line}})).collect();
+    let mut p = serde_json::json!({"type": "frame_joint_plate",
+        "joints": [{"plane": plane, "members": members}],
+        "reach": "260", "edges": "straight", "thickness": "10", "sides": "one", "cutback": "0", "setback": "0",
+        "lines": "none", "pattern": "opposite", "hole_diameter": "22", "edge_distance": "30", "pitch": "60", "gauge": "60",
+        "end_clearance": "30"});
+    for (k, v) in extra.as_object().into_iter().flatten() {
+        p[k] = v.clone();
+    }
+    let id = doc.add_feature(serde_json::from_value(p).unwrap(), None).unwrap();
+    model.evaluate(&doc);
+    (doc, model, id)
+}
+
+/// The K joint of Joint Plate (#21885), as a design: on XY a chord `chord` (−500,0)→(500,0) and
+/// braces `b1` from `b1` to (300,300) and `b2` (0,0)→(−300,300), as one Frame Member in SHS
+/// 100×100×5 with Auto corners; or, with `braces` (a profile and an origin plane), the chord alone
+/// and the braces drawn on that plane as a Frame Member of that profile. Then a Joint Plate on
+/// the chord's top face (z = 50) joining all three, reach 260, t 10, straight edges, no holes,
+/// changed by `extra` ([`joint_design`]).
+fn k_joint(braces: Option<(serde_json::Value, &str)>, b1: (f64, f64), extra: serde_json::Value) -> (crate::Document, crate::Model, u64) {
+    let chord = ("chord", (-500.0, 0.0), (500.0, 0.0));
+    let brace_lines = vec![("b1", b1, (300.0, 300.0)), ("b2", (0.0, 0.0), (-300.0, 300.0))];
+    let members = match braces {
+        None => vec![(shs("SHS 100x100x5"), "XY", [vec![chord], brace_lines].concat())],
+        Some((profile, plane)) => vec![(shs("SHS 100x100x5"), "XY", vec![chord]), (profile, plane, brace_lines)],
+    };
+    joint_design(&members, &["chord", "b1", "b2"], extra)
+}
+
+/// The error feature `id`'s evaluation gave, or "".
+fn error_of(model: &crate::Model, id: u64) -> String {
+    model.results.iter().find(|r| r.id == id).and_then(|r| r.error.clone()).unwrap_or_default()
+}
+
+/// The joint plate's bodies: (name, volume, exact bounds), in the order it made them.
+fn joint_plate_bodies(model: &crate::Model, id: u64) -> Vec<(String, f64, solidcraft_geom::Aabb3)> {
+    let error = model.results.iter().find(|r| r.id == id).and_then(|r| r.error.clone());
+    assert!(error.is_none(), "{error:?}");
+    let st = model.state();
+    st.bodies
+        .iter()
+        .filter(|b| b.feature == id)
+        .map(|b| (b.name.clone(), solidcraft_kernel::measure_mass(&b.body).unwrap().volume, b.body.exact_bounds().unwrap()))
+        .collect()
+}
+
+/// The plate stage 2's K joint gets: the area feature-frames' `k_joint_one_plate` works out, 10 thick,
+/// on the picked (top) side of the chord.
+#[test]
+fn joint_plate_k_plate_volume() {
+    let (_, model, id) = k_joint(None, (0.0, 0.0), serde_json::json!({}));
+    let bodies = joint_plate_bodies(&model, id);
+    let [(name, volume, bounds)] = bodies.as_slice() else { panic!("one plate: {bodies:?}") };
+    assert_eq!(name, "Joint plate");
+    let want = 103792.8066 * 10.0;
+    assert!((volume - want).abs() <= 1e-3 * want, "{volume} vs {want}");
+    assert!((bounds.min.z - 50.0).abs() < 1e-6 && (bounds.max.z - 60.0).abs() < 1e-6, "{bounds:?}");
+}
+
+#[test]
+fn joint_plate_holes_cut_the_plate() {
+    let (_, model, id) = k_joint(None, (0.0, 0.0), serde_json::json!({"lines": "one"}));
+    let bodies = joint_plate_bodies(&model, id);
+    let [(_, volume, _)] = bodies.as_slice() else { panic!("one plate: {bodies:?}") };
+    let want = (103792.8066 - 12.0 * PI * 121.0) * 10.0;
+    assert!((volume - want).abs() <= 1e-3 * want, "{volume} vs {want}");
+}
+
+#[test]
+fn joint_plate_packers_for_smaller_braces() {
+    let shs80 = serde_json::json!({"source": "library", "profile": {"size": "SHS 80x80x5"}});
+    let (doc, model, id) = k_joint(Some((shs80, "XY")), (0.0, 0.0), serde_json::json!({}));
+    let bodies = joint_plate_bodies(&model, id);
+    let names: Vec<&str> = bodies.iter().map(|b| b.0.as_str()).collect();
+    assert_eq!(names, ["Joint plate", "Joint plate packer 1", "Joint plate packer 2"]);
+    for (name, _, bounds) in &bodies[1..] {
+        assert!((bounds.max.z - bounds.min.z - 10.0).abs() < 1e-6, "{name}: {bounds:?}");
+    }
+    // The checks name them, and nothing else.
+    let f = doc.feature(id).unwrap();
+    let checks = crate::joint_plate::checks(&doc, &doc.evaluation_values(), f, &model.state_before(id)).unwrap();
+    let texts: Vec<_> = checks.iter().map(|c| (c.level, c.text.as_str())).collect();
+    let info = crate::joint_plate::Level::Info;
+    assert_eq!(texts, [(info, "Packer 10 mm under b1"), (info, "Packer 10 mm under b2")]);
+}
+
+#[test]
+fn a_joint_that_no_longer_meets_fails_by_name() {
+    // Off the chord, and on its own line through J but stopping short of it.
+    for b1 in [(0.0, 5.0), (100.0, 100.0)] {
+        let (_, model, id) = k_joint(None, b1, serde_json::json!({}));
+        let error = model.results.iter().find(|r| r.id == id).and_then(|r| r.error.clone()).unwrap_or_default();
+        assert!(error.contains("joint of chord, b1, b2 doesn't meet at one point: "), "{b1:?}: {error}");
+        // Why, in the layout's words: off the chord the lines miss J; on its line, b1 stops short.
+        let why = if b1.0 == 0.0 { "members must meet at one point" } else { "a member doesn't reach the joint" };
+        assert!(error.ends_with(why), "{b1:?}: {error}");
+        assert!(model.results.iter().filter(|r| r.id != id).all(|r| r.error.is_none()), "{:?}", model.results);
+    }
+}
+
+/// The checks of the K joint with `extra` settings, as (level, text).
+fn k_joint_checks(extra: serde_json::Value) -> Vec<(crate::joint_plate::Level, String)> {
+    let (doc, model, id) = k_joint(None, (0.0, 0.0), extra);
+    let f = doc.feature(id).unwrap();
+    let checks = crate::joint_plate::checks(&doc, &doc.evaluation_values(), f, &model.state_before(id)).unwrap();
+    checks.into_iter().map(|c| (c.level, c.text)).collect()
+}
+
+/// Fitted reaches come from the holes alone: the typed reach, even one shorter than the members
+/// are wide, changes nothing.
+#[test]
+fn joint_plate_fitted_reaches_ignore_the_typed_reach() {
+    let built: Vec<_> = ["260", "400", "50"]
+        .iter()
+        .map(|reach| {
+            let (_, model, id) = k_joint(None, (0.0, 0.0), serde_json::json!({"lines": "one", "fit_holes": 2, "reach": reach}));
+            let bodies = joint_plate_bodies(&model, id);
+            (bodies.len(), bodies.iter().map(|b| b.1).sum::<f64>())
+        })
+        .collect();
+    assert_eq!(built[0].0, 1, "{built:?}");
+    for (count, volume) in &built[1..] {
+        assert_eq!(*count, built[0].0);
+        assert!((volume - built[0].1).abs() <= 1e-9 * built[0].1, "{built:?}");
+    }
+    // Sixty holes at a 60 mm pitch don't fit within 1500 mm on any member.
+    let checks = k_joint_checks(serde_json::json!({"lines": "one", "fit_holes": 60}));
+    let warn = crate::joint_plate::Level::Warn;
+    for line in ["chord", "b1", "b2"] {
+        let want = (warn, format!("Can't fit 60 holes on {line} within 1500 mm"));
+        assert!(checks.contains(&want), "{want:?} in {checks:?}");
+    }
+}
+
+/// Both sides: the near plate on the picked face, the far one under the lowest bottom, and the
+/// 80 mm braces packed on both sides, near first.
+#[test]
+fn joint_plate_both_sides_plates_and_packs_both() {
+    let shs80 = serde_json::json!({"source": "library", "profile": {"size": "SHS 80x80x5"}});
+    let (_, model, id) = k_joint(Some((shs80, "XY")), (0.0, 0.0), serde_json::json!({"sides": "both"}));
+    let bodies = joint_plate_bodies(&model, id);
+    let got: Vec<(&str, f64, f64)> = bodies.iter().map(|(n, _, b)| (n.as_str(), b.min.z, b.max.z)).collect();
+    let want = [
+        ("Joint plate", 50.0, 60.0),
+        ("Joint plate (2)", -60.0, -50.0),
+        ("Joint plate packer 1", 40.0, 50.0),
+        ("Joint plate packer 2", 40.0, 50.0),
+        ("Joint plate packer 3", -50.0, -40.0),
+        ("Joint plate packer 4", -50.0, -40.0),
+    ];
+    assert_eq!(got.len(), want.len(), "{got:?}");
+    for (g, w) in got.iter().zip(want) {
+        assert!(g.0 == w.0 && (g.1 - w.1).abs() < 1e-6 && (g.2 - w.2).abs() < 1e-6, "{got:?}");
+    }
+}
+
+/// What the outline changed is a warning, in the words solidcore's notes are given.
+#[test]
+fn joint_plate_checks_warn_of_an_arc_refused_and_a_cutback_limited() {
+    let warn = crate::joint_plate::Level::Warn;
+    // The K joint's corners all sit on one circle; a longer first brace takes its corners off it.
+    let (mut doc, model, id) = k_joint(None, (0.0, 0.0), serde_json::json!({"edges": "arc"}));
+    let Some(crate::FeatureKind::FrameJointPlate { joints, .. }) = doc.feature_mut(id).map(|f| &mut f.kind) else { panic!("a joint plate") };
+    joints[0].members[1].reach = Some("400".into());
+    let f = doc.feature(id).unwrap();
+    let checks = crate::joint_plate::checks(&doc, &doc.evaluation_values(), f, &model.state_before(id)).unwrap();
+    let arc = crate::joint_plate::Check { level: warn, text: "Arc refused: the corners don't sit on one circle; straight edges used".into() };
+    assert!(checks.contains(&arc), "{checks:?}");
+    let limited = (warn, "Corner cut-back limited by a short edge".to_string());
+    assert!(k_joint_checks(serde_json::json!({"cutback": "200"})).contains(&limited));
+}
+
+#[test]
+fn round_and_tilted_members_are_refused() {
+    let error = |model: &crate::Model, id: u64| model.results.iter().find(|r| r.id == id).and_then(|r| r.error.clone()).unwrap_or_default();
+    let chs = serde_json::json!({"source": "library", "profile": {"kind": "round_tube", "diameter": "80", "wall": "5"}});
+    let (_, model, id) = k_joint(Some((chs, "XY")), (0.0, 0.0), serde_json::json!({}));
+    let e = error(&model, id);
+    assert!(e.contains("not supported yet: a joint plate takes rectangular hollow sections"), "{e}");
+    let shs = serde_json::json!({"source": "library", "profile": {"size": "SHS 100x100x5"}});
+    let (_, model, id) = k_joint(Some((shs, "XZ")), (0.0, 0.0), serde_json::json!({}));
+    let e = error(&model, id);
+    assert!(e.contains("not supported yet: a member must lie parallel to the plate"), "{e}");
+}
+
+/// A tube turned about its axis has bounds wider than the tube: refused, not a wrong plate. A
+/// quarter turn of a square tube is square again.
+#[test]
+fn joint_plate_refuses_a_member_turned_about_its_axis() {
+    for (angle, refused) in [("45 deg", true), ("3 deg", true), ("90 deg", false)] {
+        let (mut doc, _, id) = k_joint(Some((shs("SHS 100x100x5"), "XY")), (0.0, 0.0), serde_json::json!({}));
+        let braces = doc.features.iter().filter(|f| matches!(f.kind, crate::FeatureKind::FrameMember { .. })).nth(1).unwrap().id;
+        let Some(crate::FeatureKind::FrameMember { angle: a, .. }) = doc.feature_mut(braces).map(|f| &mut f.kind) else { panic!("a member") };
+        *a = Some(angle.into());
+        let mut model = crate::Model::new();
+        model.evaluate(&doc);
+        assert!(error_of(&model, braces).is_empty(), "{angle}: {}", error_of(&model, braces));
+        let e = error_of(&model, id);
+        assert_eq!(e.contains("not supported yet: a member turned off square to the plate"), refused, "{angle}: {e}");
+        assert_eq!(e.is_empty(), !refused, "{angle}: {e}");
+    }
+}
+
+/// Deleting the member the face was picked on fails the joint plate by its joint, not by the
+/// face's body, and a feature after it still builds.
+#[test]
+fn a_joint_whose_picked_member_is_deleted_fails_by_name() {
+    // A spare line first, so the chord's body name goes with it.
+    let chords = vec![("spare", (-500.0, 1000.0), (500.0, 1000.0)), ("chord", (-500.0, 0.0), (500.0, 0.0))];
+    let braces = vec![("b1", (0.0, 0.0), (300.0, 300.0)), ("b2", (0.0, 0.0), (-300.0, 300.0))];
+    let members = [(shs("SHS 100x100x5"), "XY", chords), (shs("SHS 100x100x5"), "XY", braces)];
+    let (mut doc, _, id) = joint_design(&members, &["chord", "b1", "b2"], serde_json::json!({}));
+    let box_ = serde_json::json!({"type": "box", "corner": [0, 0, 500], "length": "10", "width": "10", "height": "10"});
+    let later = doc.add_feature(serde_json::from_value(box_).unwrap(), None).unwrap();
+    let sketch = doc.features.iter().find(|f| matches!(f.kind, crate::FeatureKind::Sketch { .. })).unwrap().id;
+    let Some(crate::FeatureKind::Sketch { sketch, .. }) = doc.feature_mut(sketch).map(|f| &mut f.kind) else { panic!("a sketch") };
+    let chord = sketch.curve_index("chord").unwrap();
+    sketch.remove_curves(&[chord]);
+    let mut model = crate::Model::new();
+    model.evaluate(&doc);
+    let e = error_of(&model, id);
+    assert!(e.contains("joint of chord, b1, b2 doesn't meet at one point"), "{e}");
+    assert!(model.results.iter().filter(|r| r.id != id).all(|r| r.error.is_none()), "{:?}", model.results);
+    assert!(model.state().bodies.iter().any(|b| b.feature == later));
+}
+
+/// A packer renamed (its stored name) keeps the name when a rebuild keeps the body count.
+#[test]
+fn a_renamed_packer_keeps_its_name_over_a_rebuild() {
+    let (mut doc, model, id) = k_joint(Some((shs("SHS 80x80x5"), "XY")), (0.0, 0.0), serde_json::json!({}));
+    // The slot of the second body built, the first packer: the far plate's, before it, is empty.
+    let left_out = model.state().pattern_left_out.get(&id).cloned().unwrap();
+    let slot = (0..).filter(|k| !left_out.contains(k)).nth(1).unwrap();
+    assert!(slot > 1, "{left_out:?}");
+    let f = doc.feature_mut(id).unwrap();
+    f.body_names = vec![String::new(); slot];
+    f.body_names.push("Left packer".into());
+    let crate::FeatureKind::FrameJointPlate { thickness, .. } = &mut f.kind else { panic!("a joint plate") };
+    *thickness = "12".into();
+    let mut model = crate::Model::new();
+    model.evaluate(&doc);
+    let bodies = joint_plate_bodies(&model, id);
+    let names: Vec<&str> = bodies.iter().map(|b| b.0.as_str()).collect();
+    assert_eq!(names, ["Joint plate", "Left packer", "Joint plate packer 1"]);
+    let (_, _, plate) = &bodies[0];
+    assert!((plate.max.z - plate.min.z - 12.0).abs() < 1e-6, "{plate:?}");
+    let (_, _, packer) = &bodies[1];
+    assert!((packer.min.z - 40.0).abs() < 1e-6 && (packer.max.z - 50.0).abs() < 1e-6, "{packer:?}");
+}
+
+/// Braces 0.3 mm shallower than the chord get no packer, on either side: each gap is reported.
+#[test]
+fn joint_plate_checks_report_gaps_too_thin_for_a_packer() {
+    let tube = serde_json::json!({"source": "library", "profile": {"kind": "rect_tube", "width": "100", "height": "99.4", "wall": "5"}});
+    let (doc, model, id) = k_joint(Some((tube, "XY")), (0.0, 0.0), serde_json::json!({"sides": "both"}));
+    assert_eq!(joint_plate_bodies(&model, id).len(), 2);
+    let f = doc.feature(id).unwrap();
+    let checks = crate::joint_plate::checks(&doc, &doc.evaluation_values(), f, &model.state_before(id)).unwrap();
+    let texts: Vec<_> = checks.iter().map(|c| (c.level, c.text.as_str())).collect();
+    let info = crate::joint_plate::Level::Info;
+    let want = [
+        (info, "Gap 0.3 mm under b1: no packer"),
+        (info, "Gap 0.3 mm under b2: no packer"),
+        (info, "Gap 0.3 mm over the far plate at b1: no packer"),
+        (info, "Gap 0.3 mm over the far plate at b2: no packer"),
+    ];
+    assert_eq!(texts, want);
+}
+
+/// A chord whose packer the through brace cuts in two: one check line a side, though it is two
+/// slabs, and the far one says where it sits.
+#[test]
+fn joint_plate_checks_name_each_packer_once() {
+    let braces = vec![("b1", (-300.0, -300.0), (300.0, 300.0)), ("b2", (0.0, 0.0), (-300.0, 300.0))];
+    let members = [(shs("SHS 80x80x5"), "XY", vec![("chord", (-500.0, 0.0), (500.0, 0.0))]), (shs("SHS 100x100x5"), "XY", braces)];
+    let (doc, model, id) = joint_design(&members, &["chord", "b1", "b2"], serde_json::json!({"sides": "both"}));
+    let bodies = joint_plate_bodies(&model, id);
+    assert!(bodies.len() >= 2 + 4, "two plates and the chord's packer in two each side: {bodies:?}");
+    let f = doc.feature(id).unwrap();
+    let checks = crate::joint_plate::checks(&doc, &doc.evaluation_values(), f, &model.state_before(id)).unwrap();
+    let texts: Vec<_> = checks.iter().map(|c| (c.level, c.text.as_str())).collect();
+    let info = crate::joint_plate::Level::Info;
+    assert_eq!(texts, [(info, "Packer 10 mm under chord"), (info, "Packer 10 mm over the far plate at chord")]);
+}
+
+/// A T: a chord in SHS 100 and a branch in SHS 80 along y from J. The plate is the triangle
+/// (−260, −50), (260, −50), (0, 260) (the chord's corners on the open side, the branch's on its
+/// axis); the branch's packer is its 80 mm band above the chord (y = 50) up to the triangle's
+/// sides, 10 mm thick: 2 × (210 × 40 − (310 / 260) × 40² / 2) × 10 mm³.
+#[test]
+fn joint_plate_packer_volume_is_analytic() {
+    let members = [
+        (shs("SHS 100x100x5"), "XY", vec![("chord", (-500.0, 0.0), (500.0, 0.0))]),
+        (shs("SHS 80x80x5"), "XY", vec![("b", (0.0, 0.0), (0.0, 300.0))]),
+    ];
+    let (_, model, id) = joint_design(&members, &["chord", "b"], serde_json::json!({}));
+    let bodies = joint_plate_bodies(&model, id);
+    let [(_, plate, _), (_, packer, _)] = bodies.as_slice() else { panic!("a plate and a packer: {bodies:?}") };
+    let want = 0.5 * 520.0 * 310.0 * 10.0;
+    assert!((plate - want).abs() <= 1e-9 * want, "{plate} vs {want}");
+    let want = 2.0 * (210.0 * 40.0 - (310.0 / 260.0) * 40.0 * 40.0 / 2.0) * 10.0;
+    assert!((packer - want).abs() <= 1e-9 * want, "{packer} vs {want}");
+}
+
+/// The usual truss sketch: the chord drawn as two segments node to node. Two branches along the
+/// chord lay out the plate a through chord gets.
+#[test]
+fn joint_plate_on_a_chord_of_two_segments() {
+    let lines = vec![
+        ("c1", (-500.0, 0.0), (0.0, 0.0)),
+        ("c2", (0.0, 0.0), (500.0, 0.0)),
+        ("b1", (0.0, 0.0), (300.0, 300.0)),
+        ("b2", (0.0, 0.0), (-300.0, 300.0)),
+    ];
+    let (_, model, id) = joint_design(&[(shs("SHS 100x100x5"), "XY", lines)], &["c1", "c2", "b1", "b2"], serde_json::json!({}));
+    let bodies = joint_plate_bodies(&model, id);
+    let [(name, volume, _)] = bodies.as_slice() else { panic!("one plate: {bodies:?}") };
+    assert_eq!(name, "Joint plate");
+    let want = 103792.8066 * 10.0;
+    assert!((volume - want).abs() <= 1e-3 * want, "{volume} vs {want}");
+}
+
+/// Hole lines that miss a member's flat face (a 70 mm gauge on an 80 mm flat) give it no hole:
+/// the checks say so; with no hole lines asked for, they don't.
+#[test]
+fn joint_plate_checks_name_a_member_without_holes() {
+    let (doc, model, id) = k_joint(None, (0.0, 0.0), serde_json::json!({"lines": "two", "gauge": "70"}));
+    let f = doc.feature(id).unwrap();
+    let checks = crate::joint_plate::checks(&doc, &doc.evaluation_values(), f, &model.state_before(id)).unwrap();
+    let bare: Vec<&str> = checks.iter().filter(|c| c.text.starts_with("No holes fit on ")).map(|c| c.text.as_str()).collect();
+    assert_eq!(bare.len(), 3, "{checks:?}");
+    assert!(checks.iter().filter(|c| c.text.starts_with("No holes fit on ")).all(|c| c.level == crate::joint_plate::Level::Warn), "{checks:?}");
+    assert!(bare[0].starts_with("No holes fit on chord: "), "{bare:?}");
+    let (doc, model, id) = k_joint(None, (0.0, 0.0), serde_json::json!({"gauge": "70"}));
+    let f = doc.feature(id).unwrap();
+    let checks = crate::joint_plate::checks(&doc, &doc.evaluation_values(), f, &model.state_before(id)).unwrap();
+    assert!(!checks.iter().any(|c| c.text.starts_with("No holes fit")), "{checks:?}");
 }

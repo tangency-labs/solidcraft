@@ -16,17 +16,55 @@
 //! its row's [`ROWS`] hash. Not to the bit: main's own run of some of these rows already
 //! sits a few ulps off its committed line, in the mass properties and in one geometry block
 //! (inside the same comparator, so its golden file keeps the older bits; seen on
-//! `source-box-union-edge0` and `sweep5-ext_w_hole-e15-r1.0`, where this branch with main's
-//! counts put back is main's run to the bit), and last bits may differ between machines.
+//! `source-box-union-edge0`, where this branch with main's counts put back is main's run
+//! to the bit), and last bits may differ between machines.
 //! The four `sphere_diff_3cylinders` rows are not here: they keep a sphere patch boundary
 //! main merged (`units::blend_fillet_executive_p3::end_to_end`, `round_definition_rows`).
+//! Nor are the ten rows the offset surface's extension from its base moves (#21288, WR-458):
+//! main's line before WR-459 cannot be rebuilt from them any more. Each is certified on its
+//! own by `units::blend_fillet_executive_p3::wr458_certificates`, one test per row.
+//! One line is not main's to the comparator in its mass properties:
+//! `issue_2176_tabbed_plate_disc_wall_r0_5`'s carries the mass properties of the fixed planar
+//! rule (`mass::integrator::properties`, tangency-labs/solidcore#3325), which moves its
+//! near-zero centroid and product terms past the comparator by rounding (at most 1.9e-11
+//! absolute, its moments being about 1e6); `certify::trim_tolerance` checks those three values
+//! (`mass_properties` 3, 10 and 11) against their certified enclosure.
+//! Six lines are not main's to the comparator in their geometry:
+//! `corner3x2-union-inset-side-step-edges1-18-r1`, `corner3x2-union-overhang-corner-edges6-13-r1`
+//! and the `stubs3-union-` rows `inset-side-step-edges16-22-r1`, `inset-side-step-edges17-22-r1`,
+//! `overhang-corner-edges14-22-r1` and `overhang-corner-edges15-22-r1` carry the values of an
+//! ellipse point's angle read at its nearest point (`curve::ellipse::p2::foot_angle`,
+//! tangency-labs/solidcraft#24194). Each fillet corner trims a cone/plane section at its points at
+//! 45 and 135 degrees, whose angles that moves by 1 to 8 ulp (both values within the points' own
+//! rounding of the exact angle), and the result follows by 1e-9 to 1.5e-8 relative in the mass and
+//! the geometry blocks, with one topology hash (`edges6-13`). The values are a Linux run's, as this
+//! unit's last bits differ between machines; the rows' trim-count checks stay.
+//! The two `issue_2176_tabbed_plate` lines carry the polar circle that spans its surface of
+//! revolution's sweep interval (`surface::surf_of_revolution::p1`, #18461): `disc_wall`'s
+//! centroid x and products 10 and 11, zero by the plate's mirror symmetry, move by rounding
+//! (8e-18, 4.7e-14 and 7.9e-13 absolute), and `corner_arc` lists the same edges in another
+//! order: the round's contact arc on the top face (edge 24) comes 19th, its uses from the top
+//! face first, with the same geometry, so only the topology hash and the weighted sum of
+//! geometry block 1 move. Linux values; the trim-count checks stay.
+//! Nine lines carry the platform-independent maths of `cad_geom::det` (libm and det's own
+//! `atan2`, tangency-labs/solidcraft#28481): the five `corner3x2-union-` rows, the two
+//! `stubs3-union-` rows and both `issue_2176_tabbed_plate` rows. Their inputs move by an ulp or
+//! a few, and their mass and geometry blocks follow by at most 6.4e-8 relative.
+//! `corner_arc`'s geometry block 1 keeps its sum and absolute sum to the bit and moves only its
+//! index-weighted sum, so it lists the same geometry in another order again. Statuses and trim
+//! counts are main's. Each line is that branch's run, and the hashes come from those lines.
+//! `disc_wall`'s line then carries tangency-labs/solidcraft#31931's exact polar-to-NURB reading of
+//! a short arc span (the plate's disc is a surface of revolution): its three mass properties that
+//! are zero by the plate's mirror symmetry (`mass_properties` 3, 10 and 11) move by rounding,
+//! 3.4e-17, 2.0e-13 and 3.0e-12 absolute against moments of about 1e6 (each under one ulp of the
+//! largest moment, 2.3e-10), and nothing else in the line moves past the comparator.
 
 use std::collections::BTreeMap;
 
 use serde_json::Value;
 
 use crate::case::{repo_root, CaseContext};
-use crate::golden::{diff, encode};
+use crate::golden_format1::{diff, encode};
 use crate::output::Output;
 use crate::rng::fnv1a64;
 use crate::UnitDiff;
@@ -50,21 +88,8 @@ type Row = (&'static str, u64, &'static [(usize, u8, u8)]);
 /// is main's to the bit (the unit's golden file).
 const ROWS: &[Row] = &[
     (
-        "corner3x2-union-inset-side-step-edges1-14-r1",
-        0x25f4_35fb_38a2_8eb2,
-        &[
-            (16, 2, 0),
-            (18, 2, 1),
-            (19, 2, 0),
-            (20, 2, 0),
-            (24, 2, 1),
-            (25, 2, 1),
-            (29, 2, 1),
-        ],
-    ),
-    (
         "corner3x2-union-inset-side-step-edges1-18-r1",
-        0x6f92_2edf_9e0f_e43b,
+        0xcf59_6b2d_bfe2_7c63,
         &[
             (17, 2, 0),
             (19, 2, 1),
@@ -72,20 +97,6 @@ const ROWS: &[Row] = &[
             (21, 2, 0),
             (25, 2, 1),
             (26, 2, 1),
-            (29, 2, 1),
-        ],
-    ),
-    (
-        "corner3x2-union-inset-side-step-edges12-13-r1",
-        0xaa43_86f6_c321_d641,
-        &[
-            (18, 2, 0),
-            (19, 2, 1),
-            (20, 2, 1),
-            (21, 2, 1),
-            (22, 2, 1),
-            (23, 2, 0),
-            (24, 2, 0),
             (29, 2, 1),
         ],
     ),
@@ -117,7 +128,7 @@ const ROWS: &[Row] = &[
     ),
     (
         "corner3x2-union-inset-side-step-edges14-27-r1",
-        0x5654_23c8_2981_d8b0,
+        0xd818_2ef2_cb0f_51eb,
         &[
             (5, 2, 1),
             (10, 2, 1),
@@ -132,7 +143,7 @@ const ROWS: &[Row] = &[
     ),
     (
         "corner3x2-union-inset-side-step-edges15-19-r1",
-        0x5fe2_f945_57cc_4392,
+        0x3b6f_31c5_cc0a_dab2,
         &[
             (17, 2, 1),
             (20, 2, 0),
@@ -158,7 +169,7 @@ const ROWS: &[Row] = &[
     ),
     (
         "corner3x2-union-overhang-corner-edges6-12-r1",
-        0xa8a9_81ce_86cd_c0d6,
+        0xba91_7ae9_4523_cdd2,
         &[
             (10, 2, 1),
             (15, 2, 1),
@@ -175,7 +186,7 @@ const ROWS: &[Row] = &[
     ),
     (
         "corner3x2-union-overhang-corner-edges6-13-r1",
-        0x9335_50c3_f546_cf36,
+        0x18ab_f8d4_ce5b_ae0d,
         &[
             (11, 2, 1),
             (12, 2, 1),
@@ -209,12 +220,12 @@ const ROWS: &[Row] = &[
     ),
     (
         "issue_2176_tabbed_plate_corner_arc_r0_5",
-        0x8709_bb82_003d_7825,
+        0x0635_18ad_e798_beb3,
         &[(0, 2, 1), (2, 2, 1), (8, 2, 1), (9, 2, 1)],
     ),
     (
         "issue_2176_tabbed_plate_disc_wall_r0_5",
-        0xf1ee_c3aa_024d_b6a2,
+        0xb6f2_38d9_fef6_3ac8,
         &[
             (1, 2, 1),
             (2, 2, 1),
@@ -225,23 +236,6 @@ const ROWS: &[Row] = &[
             (12, 2, 1),
             (16, 2, 1),
         ],
-    ),
-    (
-        "issue_2176_tabbed_plate_tab_side_r0_5",
-        0x9231_648c_58ea_8229,
-        &[
-            (0, 2, 0),
-            (1, 2, 1),
-            (2, 2, 1),
-            (5, 2, 1),
-            (8, 2, 1),
-            (9, 2, 1),
-        ],
-    ),
-    (
-        "issue_2176_tabbed_plate_tab_top_r0_5",
-        0xc0b7_4d8b_8be8_c078,
-        &[(0, 2, 1), (2, 2, 1), (4, 2, 1), (7, 2, 1)],
     ),
     (
         "source-box-union-edge0",
@@ -698,53 +692,6 @@ const ROWS: &[Row] = &[
         ],
     ),
     (
-        "stubs3-union-inset-side-step-edges13-17-r1",
-        0x226d_112f_0a2b_4af5,
-        &[
-            (18, 2, 0),
-            (19, 2, 0),
-            (20, 2, 0),
-            (21, 2, 0),
-            (22, 2, 0),
-            (23, 2, 0),
-            (24, 2, 0),
-            (26, 2, 1),
-            (27, 2, 1),
-        ],
-    ),
-    (
-        "stubs3-union-inset-side-step-edges14-15-r1",
-        0xcdab_f75e_a696_99fd,
-        &[
-            (5, 2, 1),
-            (10, 2, 1),
-            (11, 2, 1),
-            (12, 2, 1),
-            (15, 2, 0),
-            (17, 2, 0),
-            (18, 2, 0),
-            (19, 2, 0),
-            (20, 2, 0),
-            (24, 2, 0),
-            (27, 2, 1),
-        ],
-    ),
-    (
-        "stubs3-union-inset-side-step-edges14-18-r1",
-        0x16cc_48dc_bae5_b9a1,
-        &[
-            (17, 2, 0),
-            (18, 2, 1),
-            (19, 2, 1),
-            (20, 2, 0),
-            (21, 2, 0),
-            (24, 2, 0),
-            (25, 2, 0),
-            (26, 2, 1),
-            (27, 2, 1),
-        ],
-    ),
-    (
         "stubs3-union-inset-side-step-edges16-17-r1",
         0x976f_eb11_b30c_c41b,
         &[
@@ -776,7 +723,7 @@ const ROWS: &[Row] = &[
     ),
     (
         "stubs3-union-inset-side-step-edges16-22-r1",
-        0xc7eb_df52_c8bc_a55a,
+        0x80eb_0027_962c_a1eb,
         &[
             (14, 2, 1),
             (19, 2, 1),
@@ -789,7 +736,7 @@ const ROWS: &[Row] = &[
     ),
     (
         "stubs3-union-inset-side-step-edges17-22-r1",
-        0x1759_6e07_6aaf_92d3,
+        0xe1d0_8dec_0679_df33,
         &[(13, 2, 1), (21, 2, 1), (22, 2, 1), (23, 2, 1), (24, 2, 0)],
     ),
     (
@@ -813,30 +760,8 @@ const ROWS: &[Row] = &[
         ],
     ),
     (
-        "stubs3-union-overhang-corner-edges14-15-r1",
-        0x0b09_895a_9670_05f9,
-        &[
-            (2, 2, 1),
-            (3, 2, 1),
-            (6, 2, 0),
-            (7, 2, 1),
-            (8, 2, 1),
-            (9, 2, 1),
-            (10, 2, 1),
-            (12, 2, 1),
-            (13, 2, 1),
-            (15, 2, 0),
-            (16, 2, 0),
-            (20, 2, 1),
-            (21, 2, 0),
-            (23, 2, 1),
-            (26, 2, 1),
-            (27, 2, 1),
-        ],
-    ),
-    (
         "stubs3-union-overhang-corner-edges14-22-r1",
-        0x0155_be22_fd13_ba6c,
+        0xa7fa_f295_5ec3_26a8,
         &[
             (2, 2, 1),
             (3, 2, 1),
@@ -853,7 +778,7 @@ const ROWS: &[Row] = &[
     ),
     (
         "stubs3-union-overhang-corner-edges15-22-r1",
-        0x457c_e9ef_23c9_42e9,
+        0x6a0b_8e9a_01cc_81cf,
         &[
             (6, 2, 1),
             (7, 2, 1),
@@ -869,25 +794,8 @@ const ROWS: &[Row] = &[
         ],
     ),
     (
-        "stubs3-union-overhang-front-edges14-15-r1",
-        0x9209_0a97_712c_59e7,
-        &[
-            (6, 2, 1),
-            (7, 2, 1),
-            (8, 2, 1),
-            (9, 2, 1),
-            (12, 2, 1),
-            (14, 2, 1),
-            (15, 2, 0),
-            (20, 2, 1),
-            (22, 2, 1),
-            (24, 2, 1),
-            (26, 2, 1),
-        ],
-    ),
-    (
         "stubs3-union-overhang-front-edges14-22-r1",
-        0xc4ac_73f5_afb5_5ed1,
+        0x8365_2826_1af8_caa1,
         &[
             (6, 2, 1),
             (7, 2, 1),
@@ -918,24 +826,6 @@ const ROWS: &[Row] = &[
             (21, 2, 1),
             (24, 2, 1),
             (26, 2, 1),
-        ],
-    ),
-    (
-        "sweep5-ext_w_hole-e15-r1.0",
-        0xd910_493a_e6c1_810c,
-        &[
-            (0, 2, 1),
-            (1, 2, 1),
-            (2, 2, 1),
-            (3, 2, 1),
-            (5, 2, 1),
-            (7, 2, 1),
-            (9, 2, 1),
-            (11, 2, 1),
-            (13, 2, 1),
-            (16, 2, 1),
-            (17, 2, 1),
-            (18, 2, 1),
         ],
     ),
     (
@@ -1042,18 +932,4 @@ fn main_lines() -> BTreeMap<String, (String, Value)> {
             (name, (raw.to_string(), line))
         })
         .collect()
-}
-
-/// Prints the hash of each [`ROWS`] row's committed line: run on main's golden file.
-#[test]
-#[ignore = "makes ROWS' hashes from main's golden file"]
-fn record() {
-    let golden = crate::golden::read(&crate::golden::default_dir(), UNIT).unwrap();
-    for &(name, _, _) in ROWS {
-        let line = golden.get(name).unwrap_or_else(|| panic!("no line {name}"));
-        println!(
-            "{name} {:#x}",
-            fnv1a64(&serde_json::to_string(line).unwrap())
-        );
-    }
 }

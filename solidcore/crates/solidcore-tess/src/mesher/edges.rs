@@ -9,6 +9,7 @@ use crate::vec::VecExt as _;
 
 use super::size::{Rules, SizeAt};
 use crate::{Result, TessError};
+use solidcore::math::det;
 
 /// How near, as a fraction of its segment's parameter length, a node put in on an edge may lie to
 /// another shaping request before it is that node ([`insert_at`]). Crossing events are
@@ -60,7 +61,11 @@ pub(crate) fn sample_edge_sized(b: &brep::Brep, ei: usize, rules: &Rules, h: f64
     let edge = b.edges.get(ei).ok_or_else(|| fail("no such edge".into()))?;
     let vertex = |k: usize| {
         let v = edge.vertices.get(k).and_then(|&v| b.vertices.get(v as usize)).ok_or_else(|| fail("no such vertex".into()))?;
-        Ok::<Vec3, TessError>(Vec3::new(v.point[0], v.point[1], v.point[2]))
+        let point = Vec3::new(v.point[0], v.point[1], v.point[2]);
+        if !point.is_finite() {
+            return Err(fail("non-finite vertex".into()));
+        }
+        Ok(point)
     };
     let (front, back) = (vertex(0)?, vertex(1)?);
     let [t0, t1] = edge.interval;
@@ -68,6 +73,9 @@ pub(crate) fn sample_edge_sized(b: &brep::Brep, ei: usize, rules: &Rules, h: f64
         return Err(fail(format!("interval [{t0}, {t1}]")));
     }
     if matches!(edge.curve, Curve::Line { .. }) {
+        if h == f64::INFINITY && size_at.is_none() {
+            return Ok(Nodes { points: vec![front, back], params: vec![t0, t1], ..Nodes::default() });
+        }
         // Evenly, as few segments as keep each at most `h`. The ends are the vertices' own
         // points: `front + (back − front) · 1` is not `back` to the last bit, and the face that
         // runs the edge backwards starts its loop with that node, where the face running it
@@ -192,6 +200,41 @@ pub(crate) fn bisect_at(
     }
     let capped = capped.map(|(c, _, x)| (c, worst_sag, x));
     Ok(Nodes { points: out.iter().map(|p| p.1).collect(), params: out.iter().map(|p| p.0).collect(), snapped: Vec::new(), capped })
+}
+
+/// Merge exact bounded display parameters once per native edge, preserving its
+/// existing canonical endpoints and contact metadata. These are not snapped
+/// contacts and never borrow another edge's point.
+pub(crate) fn insert_parameters(b: &brep::Brep, ei: usize, nodes: &mut Nodes, parameters: &[f64]) -> Result<()> {
+    let fail = |why: &str| TessError::Failed(format!("not supported yet: guided tessellation: edge {ei}: {why}"));
+    let edge = b.edges.get(ei).ok_or_else(|| fail("missing edge"))?;
+    let [low, high] = edge.interval;
+    if nodes.points.len() != nodes.params.len()
+        || parameters.len() > MAX_EDGE_NODES
+        || parameters.iter().any(|t| !t.is_finite() || *t < low || *t > high)
+    {
+        return Err(fail("invalid bounded parameter stations"));
+    }
+    let mut extra = parameters.to_vec();
+    extra.sort_by(f64::total_cmp);
+    extra.dedup();
+    extra.retain(|t| nodes.params.binary_search_by(|p| p.total_cmp(t)).is_err());
+    let count = nodes.params.len().checked_add(extra.len()).ok_or_else(|| fail("node count overflow"))?;
+    if count > MAX_EDGE_NODES {
+        return Err(fail("edge node budget exhausted"));
+    }
+    let curve = kernel::curve(edge.parameters()).map_err(|error| fail(&error.to_string()))?;
+    let curve = CurveEval::new(&curve).map_err(|error| fail(&error.to_string()))?;
+    let mut all: Vec<_> = nodes.params.iter().copied().zip(nodes.points.iter().copied()).collect();
+    all.try_reserve(extra.len()).map_err(|_| fail("edge allocation refused"))?;
+    for parameter in extra {
+        let point = curve.point(parameter).filter(|point| point.is_finite()).ok_or_else(|| fail("curve station does not evaluate"))?;
+        all.push((parameter, point));
+    }
+    all.sort_by(|a, b| a.0.total_cmp(&b.0));
+    nodes.params = all.iter().map(|&(parameter, _)| parameter).collect();
+    nodes.points = all.into_iter().map(|(_, point)| point).collect();
+    Ok(())
 }
 
 /// Edge `ei`'s nodes with each of its segments `segs` (counted from its start) halved at the
@@ -354,7 +397,7 @@ pub(crate) fn turn(a: Vec3, b: Vec3) -> f64 {
     if !(la > 0.0 && lb > 0.0) {
         return 0.0;
     }
-    (a.dot(b) / (la * lb)).clamp(-1.0, 1.0).acos()
+    det::acos((a.dot(b) / (la * lb)).clamp(-1.0, 1.0))
 }
 
 #[cfg(test)]
@@ -376,11 +419,30 @@ mod tests {
     }
 
     #[test]
+    fn a_line_with_no_side_limit_keeps_both_finite_vertices() {
+        let mut b = crate::fixtures::fixture("cylinder_r10_h5");
+        let edge = b.edges.iter().position(|e| matches!(e.curve, Curve::Line { .. })).unwrap();
+        let [a, z] = b.edges[edge].vertices.map(|i| i as usize);
+        let want = [[-1e200, 0.0, 0.0], [1e200, 0.0, 0.0]];
+        b.vertices[a].point = want[0];
+        b.vertices[z].point = want[1];
+        let tol = crate::MeshTolerance::chord(0.01);
+        assert_eq!(crate::edge_curve_points(&b, edge, tol, 0.0).unwrap(), want);
+
+        b.vertices[z].point[0] = f64::INFINITY;
+        assert!(crate::edge_curve_points(&b, edge, tol, 0.0).is_err());
+    }
+
+    #[test]
     fn circle_edges_are_within_tolerance_and_end_on_vertices() {
         let cyl = crate::fixtures::fixture("cylinder_r10_h5");
         for tol in [0.1, 0.01, 0.001] {
             for (ei, e) in cyl.edges.iter().enumerate() {
-                let pts = sample(&cyl, ei, &Rules { tol, max_len: f64::INFINITY, turn: None }, f64::INFINITY).points;
+                let pts: Vec<_> = crate::edge_curve_points(&cyl, ei, crate::MeshTolerance::chord(tol), 0.0)
+                    .unwrap()
+                    .into_iter()
+                    .map(|[x, y, z]| Vec3::new(x, y, z))
+                    .collect();
                 assert!(pts.len() >= 2);
                 let [front, back] = ends(&cyl, ei);
                 assert_eq!(pts.first().copied(), Some(front));
@@ -450,7 +512,7 @@ mod tests {
                 for (t, p) in n.params.iter().zip(&n.points) {
                     let Some(q) = solidcore_convert::curve2(&oe.pcurve).eval(*t) else { panic!("pcurve at {t}") };
                     let q = map.to_eval(q);
-                    let Some((at, _, _)) = s.derivs(q[0], q[1]) else { panic!("evaluates") };
+                    let Some((at, _, _)) = s.derivs(q[0], q[1]).map(crate::vec::k3) else { panic!("evaluates") };
                     assert!(at.dist(*p) < 1e-6 + e.tolerance, "{at:?} vs {p:?}");
                     checked += 1;
                 }

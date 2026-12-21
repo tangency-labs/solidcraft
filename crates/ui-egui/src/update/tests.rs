@@ -42,7 +42,7 @@ fn probe(os: &str, release: bool, env: &[(&str, &str)], exe: &str, files: &[&str
     let files: Vec<PathBuf> = files.iter().map(PathBuf::from).collect();
     let get = |k: &str| env.get(k).cloned();
     let exists = |p: &Path| files.iter().any(|f| f == p);
-    detect(&Probe { os, release_build: release, env: &get, exe: Some(PathBuf::from(exe)), exists: &exists, msi_dir: None })
+    detect(&Probe { os, release_build: release, env: &get, exe: Some(PathBuf::from(exe)), exists: &exists, msi_dir: None, msi_user_dir: None })
 }
 
 #[test]
@@ -67,7 +67,17 @@ fn install_kinds_are_told_apart() {
     );
     // An empty variable doesn't count.
     assert_eq!(probe("linux", true, &[("APPIMAGE", "")], "/opt/sc/bin/solidcraft", &[]), InstallKind::LinuxTarball);
-    assert_eq!(probe("linux", true, &[], "/usr/bin/solidcraft", &["/var/lib/dpkg/info/solidcraft.list", "/var/lib/rpm"]), InstallKind::Deb);
+    assert_eq!(
+        probe("linux", true, &[], "/usr/bin/solidcraft", &["/var/lib/dpkg/info/solidcraft.list", "/var/lib/rpm"]),
+        InstallKind::Deb { repo: false }
+    );
+    // The apt repository's source, in either format: apt updates it.
+    for source in ["/etc/apt/sources.list.d/solidcraft.list", "/etc/apt/sources.list.d/solidcraft.sources"] {
+        assert_eq!(
+            probe("linux", true, &[], "/usr/bin/solidcraft", &["/var/lib/dpkg/info/solidcraft.list", source]),
+            InstallKind::Deb { repo: true }
+        );
+    }
     assert_eq!(probe("linux", true, &[], "/usr/bin/solidcraft", &["/var/lib/rpm"]), InstallKind::Rpm);
     assert_eq!(probe("linux", true, &[], "/usr/bin/solidcraft", &["/usr/lib/sysimage/rpm"]), InstallKind::Rpm);
     assert_eq!(probe("linux", true, &[], "/usr/bin/solidcraft", &[]), InstallKind::Other);
@@ -103,7 +113,7 @@ fn portable_windows_layout_is_recognised() {
     let get = |k: &str| (k == "ProgramFiles").then(|| "C:\\Program Files".to_string());
     let exists = |p: &Path| p == Path::new("/portable/solidcraft-cli.exe");
     assert_eq!(
-        detect(&Probe { os: "windows", release_build: true, env: &get, exe: Some(exe), exists: &exists, msi_dir: None }),
+        detect(&Probe { os: "windows", release_build: true, env: &get, exe: Some(exe), exists: &exists, msi_dir: None, msi_user_dir: None }),
         InstallKind::WindowsPortable
     );
 }
@@ -121,7 +131,15 @@ fn an_msi_install_outside_program_files_is_recognised() {
     // solidcraft-cli.exe is beside it.
     let exists = |_: &Path| true;
     let kind = |msi_dir: Option<&str>| {
-        detect(&Probe { os: "windows", release_build: true, env: &get, exe: Some(exe.clone()), exists: &exists, msi_dir: msi_dir.map(PathBuf::from) })
+        detect(&Probe {
+            os: "windows",
+            release_build: true,
+            env: &get,
+            exe: Some(exe.clone()),
+            exists: &exists,
+            msi_dir: msi_dir.map(PathBuf::from),
+            msi_user_dir: None,
+        })
     };
     // The installer records [INSTALLFOLDER], which ends in a backslash; Windows paths ignore case.
     assert_eq!(kind(Some(r"D:\Program Files\SolidCraft\")), InstallKind::WindowsMsi);
@@ -130,6 +148,40 @@ fn an_msi_install_outside_program_files_is_recognised() {
     assert_eq!(kind(None), InstallKind::WindowsPortable);
     assert_eq!(kind(Some("")), InstallKind::WindowsPortable);
     assert_eq!(kind(Some(r"D:\Program Files\SolidCraft2\")), InstallKind::WindowsPortable, "a folder whose name only starts the same");
+}
+
+/// A "just for me" MSI install (`%LocalAppData%\Programs\SolidCraft`, recorded under HKCU) is
+/// updated by the MSI in the per-user context, not swapped like the portable zip beside which it
+/// looks the same; an all-users record of the same folder wins.
+#[test]
+fn per_user_msi_install_is_told_apart() {
+    let exe = PathBuf::from(r"C:\Users\a b\AppData\Local\Programs\SolidCraft\solidcraft.exe");
+    let get = |k: &str| match k {
+        "ProgramFiles" | "ProgramW6432" => Some(r"C:\Program Files".to_string()),
+        "LOCALAPPDATA" => Some(r"C:\Users\a b\AppData\Local".to_string()),
+        _ => None,
+    };
+    let exists = |_: &Path| true;
+    let kind = |machine: Option<&str>, user: Option<&str>| {
+        detect(&Probe {
+            os: "windows",
+            release_build: true,
+            env: &get,
+            exe: Some(exe.clone()),
+            exists: &exists,
+            msi_dir: machine.map(PathBuf::from),
+            msi_user_dir: user.map(PathBuf::from),
+        })
+    };
+    let here = r"c:\users\a b\appdata\local\programs\solidcraft\";
+    assert_eq!(kind(None, Some(here)), InstallKind::WindowsMsiPerUser);
+    assert_eq!(kind(Some(r"C:\Program Files\SolidCraft\"), Some(here)), InstallKind::WindowsMsiPerUser, "an all-users install elsewhere");
+    assert_eq!(kind(Some(here), Some(here)), InstallKind::WindowsMsi);
+    // One recorded folder inside the other: the deeper one is the install.
+    assert_eq!(kind(Some(r"C:\Users\a b\AppData\Local\Programs\"), Some(here)), InstallKind::WindowsMsiPerUser);
+    assert_eq!(kind(Some(here), Some(r"C:\Users\a b\AppData\Local\Programs")), InstallKind::WindowsMsi);
+    assert_eq!(kind(None, None), InstallKind::WindowsPortable);
+    assert_eq!(asset_name(&InstallKind::WindowsMsiPerUser, "x86_64", "0.51.0").as_deref(), Some("solidcraft-windows-x64.msi"));
 }
 
 /// The assets of v0.10.0, as published.
@@ -148,7 +200,9 @@ fn release() -> Release {
         "solidcraft-linux-x86_64.flatpak",
         "solidcraft-linux-x86_64.rpm",
         "solidcraft-linux-x86_64.snap",
+        "solidcraft-macos-aarch64.dmg",
         "solidcraft-macos-universal.dmg",
+        "solidcraft-macos-x86_64.dmg",
         "solidcraft-windows-arm64-portable.zip",
         "solidcraft-windows-arm64.msi",
         "solidcraft-windows-x64-portable.zip",
@@ -168,23 +222,35 @@ fn release() -> Release {
 }
 
 #[test]
+fn a_lone_exe_falls_back_to_the_raw_exe_when_a_release_has_no_portable_zip() {
+    let mut r = release();
+    r.assets.retain(|a| !a.name.ends_with("-portable.zip"));
+    let name = |arch: &str| r.asset_for(&InstallKind::WindowsExe, arch).map(|a| a.name.clone());
+    assert_eq!(name("x86_64").as_deref(), Some("SolidCraft-0.10.0-windows-x64.exe"));
+    // Only x64 ever had the raw .exe.
+    assert_eq!(name("aarch64"), None);
+}
+
+#[test]
 fn each_installation_gets_its_own_file() {
     let r = release();
     let name = |k: InstallKind, arch: &str| r.asset_for(&k, arch).map(|a| a.name.clone());
     assert_eq!(name(InstallKind::AppImage("/a".into()), "x86_64").as_deref(), Some("solidcraft-linux-x86_64.AppImage"));
     assert_eq!(name(InstallKind::AppImage("/a".into()), "aarch64").as_deref(), Some("solidcraft-linux-aarch64.AppImage"));
-    assert_eq!(name(InstallKind::Deb, "x86_64").as_deref(), Some("solidcraft-linux-x86_64.deb"));
+    assert_eq!(name(InstallKind::Deb { repo: false }, "x86_64").as_deref(), Some("solidcraft-linux-x86_64.deb"));
     assert_eq!(name(InstallKind::Rpm, "x86_64").as_deref(), Some("solidcraft-linux-x86_64.rpm"));
     assert_eq!(name(InstallKind::LinuxTarball, "aarch64").as_deref(), Some("solidcraft-0.10.0-linux-aarch64.tar.gz"));
     assert_eq!(name(InstallKind::WindowsMsi, "x86_64").as_deref(), Some("solidcraft-windows-x64.msi"));
     assert_eq!(name(InstallKind::WindowsMsi, "aarch64").as_deref(), Some("solidcraft-windows-arm64.msi"));
     assert_eq!(name(InstallKind::WindowsMsi, "x86").as_deref(), Some("solidcraft-windows-x86.msi"));
     assert_eq!(name(InstallKind::WindowsPortable, "x86_64").as_deref(), Some("solidcraft-windows-x64-portable.zip"));
-    assert_eq!(name(InstallKind::WindowsExe, "x86_64").as_deref(), Some("SolidCraft-0.10.0-windows-x64.exe"));
+    // The lone .exe updates from the portable zip (the same app, compressed).
+    assert_eq!(name(InstallKind::WindowsExe, "x86_64").as_deref(), Some("solidcraft-windows-x64-portable.zip"));
     assert_eq!(name(InstallKind::WindowsExe, "aarch64").as_deref(), Some("solidcraft-windows-arm64-portable.zip"));
-    assert_eq!(name(InstallKind::MacApp("/A.app".into()), "aarch64").as_deref(), Some("solidcraft-macos-universal.dmg"));
+    assert_eq!(name(InstallKind::MacApp("/A.app".into()), "aarch64").as_deref(), Some("solidcraft-macos-aarch64.dmg"));
+    assert_eq!(name(InstallKind::MacApp("/A.app".into()), "x86_64").as_deref(), Some("solidcraft-macos-x86_64.dmg"));
     assert_eq!(name(InstallKind::Other, "x86_64"), None);
-    assert_eq!(name(InstallKind::Deb, "riscv64"), None);
+    assert_eq!(name(InstallKind::Deb { repo: false }, "riscv64"), None);
     // Download: the file, or the page when there is none or a package manager updates it.
     assert_eq!(
         r.download_url(&InstallKind::WindowsMsi, "x86_64"),
@@ -203,16 +269,20 @@ fn each_installation_gets_its_own_file() {
     );
     assert_eq!(InstallKind::Flatpak(APP_ID.into()).update_command(None).as_deref(), Some("flatpak update io.tangencylabs.solidcraft"));
     assert_eq!(
-        InstallKind::Deb.update_command(Some("solidcraft-linux-x86_64.deb")).as_deref(),
+        InstallKind::Deb { repo: false }.update_command(Some("solidcraft-linux-x86_64.deb")).as_deref(),
         Some("sudo apt install ./solidcraft-linux-x86_64.deb")
     );
+    // From the apt repository: apt updates it, and Download opens the release page.
+    let repo = InstallKind::Deb { repo: true };
+    assert_eq!(repo.update_command(Some("solidcraft-linux-x86_64.deb")).as_deref(), Some("sudo apt update && sudo apt upgrade"));
+    assert_eq!(r.download_url(&repo, "x86_64"), r.page);
     assert_eq!(InstallKind::WindowsMsi.update_command(None), None);
 }
 
 #[test]
 fn release_answers_are_checked() {
     let r = release();
-    assert_eq!((r.tag.as_str(), r.version(), r.assets.len()), ("v0.10.0", "0.10.0", 20));
+    assert_eq!((r.tag.as_str(), r.version(), r.assets.len()), ("v0.10.0", "0.10.0", 22));
     let bad = |v: Value| Release::parse(v.to_string().as_bytes()).is_err();
     assert!(bad(json!({"tag_name": "v0.11.0-rc.1", "prerelease": true})));
     assert!(bad(json!({"tag_name": "v0.11.0", "draft": true})));
@@ -271,6 +341,62 @@ fn every_launch_checks_and_the_open_app_checks_daily() {
     assert!(!m.due(now + 60.0, false));
     assert!(m.due(now + RETRY_AFTER_FAILURE_S, false));
     assert!(m.due(now + 60.0, true));
+}
+
+#[test]
+fn the_policy_interval_sets_the_hours_between_automatic_checks() {
+    let now = 1_800_000_000.0;
+    // Unset, and every value outside 1 to 168, is today's day.
+    assert_eq!(check_interval_s(None), CHECK_INTERVAL_S);
+    assert_eq!(check_interval_s(Some(24)), CHECK_INTERVAL_S);
+    for bad in [0, 169, u32::MAX] {
+        assert_eq!(check_interval_s(Some(bad)), CHECK_INTERVAL_S, "{bad}");
+    }
+    assert_eq!(check_interval_s(Some(1)), 3600.0);
+    assert_eq!(check_interval_s(Some(168)), 168.0 * 3600.0);
+    // A policy of 6 hours: the next check is six hours after a success, the start still checks.
+    let six = check_interval_s(Some(6));
+    let mut m = Memo::default();
+    m.checked_every(now, &Ok(release()), six);
+    assert_eq!(m.next_check, now + 6.0 * 3600.0);
+    assert!(!m.due_every(now + 5.0 * 3600.0, false, six));
+    assert!(m.due_every(now + 6.0 * 3600.0, false, six));
+    assert!(m.due_every(now + 60.0, true, six), "the check at start stays");
+    // Unset: exactly the day that checked() and due() always used.
+    let mut unset = Memo::default();
+    unset.checked_every(now, &Ok(release()), check_interval_s(None));
+    let mut plain = Memo::default();
+    plain.checked(now, &Ok(release()));
+    assert_eq!(unset.next_check, plain.next_check);
+    assert!(!unset.due_every(now + CHECK_INTERVAL_S - 1.0, false, check_interval_s(None)));
+    assert!(unset.due_every(now + CHECK_INTERVAL_S, false, check_interval_s(None)));
+    // A failure retries after an hour and a rate limit waits as GitHub says, whatever the interval.
+    let week = check_interval_s(Some(168));
+    m.checked_every(now, &Err(FetchError::Failed("offline".into())), week);
+    assert_eq!(m.next_check, now + RETRY_AFTER_FAILURE_S);
+    m.checked_every(now, &Err(FetchError::RateLimited { retry_after_s: 1800 }), week);
+    assert_eq!(m.next_check, now + 1800.0);
+    assert!(!m.due_every(now + 1700.0, true, week), "the rate limit holds at launch");
+    // A next check further off than the interval (an earlier run's day, then a policy of 2 hours) is due.
+    let mut old = Memo { next_check: now + CHECK_INTERVAL_S, ..Memo::default() };
+    assert!(old.due_every(now, false, check_interval_s(Some(2))));
+    old.next_check = now + 3600.0;
+    assert!(!old.due_every(now, false, check_interval_s(Some(2))));
+}
+
+#[test]
+fn the_policy_interval_reaches_the_scheduler_in_the_app() {
+    let dir = scratch();
+    let (feed, _version) = next_release_feed(&dir.0);
+    let mut h = crate::scenario::Harness::new();
+    h.app.policy = crate::policy::Policy::from_json(r#"{"UpdateCheckInterval": 6}"#);
+    h.app.updater.feed = Some(feed);
+    let now = unix_now();
+    h.frame();
+    assert_eq!(h.app.updater.status, Status::Checking, "the launch checks at once");
+    wait_for_check(&mut h);
+    let next = h.app.preferences.update.next_check;
+    assert!(next > now + 6.0 * 3600.0 - 60.0 && next < now + 6.0 * 3600.0 + 600.0, "six hours later, not a day");
 }
 
 #[test]
@@ -448,7 +574,7 @@ fn a_setting_under_policy_shows_the_organizations_value_and_cannot_be_changed() 
         let reply = h.call("ui.prefs", json!({"open":"General"}));
         assert_eq!(
             reply["result"]["policy"],
-            json!({"locked": ["check_updates"], "check_updates": on, "settings": {"check_updates": on}}),
+            json!({"locked": ["check_updates"], "check_updates": on, "settings": {"check_updates": on}, "off": []}),
             "{reply}"
         );
         assert_eq!(reply["result"]["check_updates"], json!(!on), "the stored preference is reported as stored");
@@ -505,7 +631,7 @@ fn help_menu_checks_with_automatic_checks_off_and_offers_installation() {
     assert!(h.app.preferences.update.skipped.is_empty());
     assert_eq!(h.app.preferences.update.remind_after, 0.0);
     assert!(h.widget(&format!("SolidCraft {version} is available")).is_some());
-    assert!(h.widget("Download and open").is_some(), "the macOS installation is offered immediately");
+    assert!(h.widget("Download and verify").is_some(), "the macOS download is offered immediately");
     assert!(h.app.updater.job.is_none());
 }
 
@@ -537,7 +663,7 @@ fn help_check_shows_progress_and_up_to_date_then_closes() {
     h.frames(2);
     assert_eq!(h.app.updater.status, Status::UpToDate);
     assert!(h.widget("SolidCraft is up to date.").is_some());
-    assert!(h.widget("Download").is_none() && h.widget("Update now").is_none());
+    assert!(h.widget("Download in web browser").is_none() && h.widget("Update now").is_none());
     let [x, y] = h.widget("Close").unwrap();
     h.call("ui.click", json!({"x": x, "y": y}));
     assert!(!h.app.updater.open);
@@ -609,6 +735,70 @@ fn closing_a_manual_check_does_not_reopen_it_when_an_update_arrives() {
     h.frames(2);
     assert!(!h.app.updater.open);
     assert!(offered(&h.app).is_some(), "the update remains available from the title bar");
+}
+
+/// #30323: the window rests in every state of the updater. A download's progress draws it once a
+/// second, not ten times: one frame of the software renderer can take every core of an old
+/// processor for most of a second.
+#[test]
+fn the_updater_lets_the_window_rest() {
+    let dir = scratch();
+    let dmg = dir.0.join("SolidCraft.dmg");
+    std::fs::write(&dmg, b"dmg").unwrap();
+    let mut h = windows_update_offer("- Faster rebuilds.\n");
+    let progress = Arc::new(install::Progress::default());
+    progress.total.store(141_000_704, std::sync::atomic::Ordering::Relaxed);
+    let (_job, rx) = std::sync::mpsc::channel();
+    let (_check, checked) = std::sync::mpsc::channel();
+    let mut report = Vec::new();
+    for page in ["home", "design"] {
+        h.app.home.open = page == "home";
+        if page == "design" {
+            h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        }
+        let restart = install::Outcome::Restart("solidcraft".into());
+        let installer = install::Outcome::Installer("msiexec".into(), Vec::new());
+        for (state, open, installed, status) in [
+            ("offered", false, None, Status::Idle),
+            ("offer", true, None, Status::Idle),
+            ("failed", true, Some(Err("offline".to_string())), Status::Idle),
+            ("restart", true, Some(Ok(restart)), Status::Idle),
+            ("installer", true, Some(Ok(installer)), Status::Idle),
+            ("disk image", true, Some(Ok(install::Outcome::DmgReady(dmg.clone()))), Status::Idle),
+            ("checking", true, None, Status::Checking),
+            ("check failed", true, None, Status::Failed("offline".into())),
+        ] {
+            h.app.updater.open = open;
+            h.app.updater.installed = installed;
+            h.app.updater.status = status;
+            h.frames_at_rest(30.0, 0.0);
+            report.push((page, state, h.frames_at_rest(10.0, 0.0)));
+        }
+        h.app.updater.status = Status::Idle;
+    }
+    h.app.updater.installed = None;
+    h.app.updater.rx = Some((checked, false));
+    h.app.updater.status = Status::Checking;
+    h.frames_at_rest(30.0, 0.0);
+    report.push(("design", "check running", h.frames_at_rest(10.0, 0.0)));
+    h.app.updater.rx = None;
+    h.app.updater.status = Status::Idle;
+    h.app.updater.job = Some((rx, progress.clone()));
+    h.app.updater.open = false;
+    h.frames_at_rest(30.0, 0.0);
+    report.push(("design", "downloading, window closed", h.frames_at_rest(10.0, 0.0)));
+    h.app.updater.open = true;
+    h.frames_at_rest(30.0, 0.0);
+    let downloading = h.frames_at_rest(10.0, 0.0);
+    println!("frames in 10 s at rest: {report:?}, downloading {downloading}");
+    for (page, state, drawn) in report {
+        assert!(drawn <= 4, "{page}, {state}: {drawn} frames in 10 s at rest");
+    }
+    assert!((8..=12).contains(&downloading), "downloading: {downloading} frames in 10 s");
+    // The progress still comes in by itself.
+    progress.done.store(74 << 20, std::sync::atomic::Ordering::Relaxed);
+    h.frames_at_rest(1.5, 0.0);
+    assert!(h.widget("Downloading and verifying… 74.0 of 134.5 MB").is_some());
 }
 
 #[test]
@@ -810,6 +1000,46 @@ fn the_pill_shortens_in_a_narrow_title_bar() {
     assert!(shortened, "the long label gives way in a narrow bar");
 }
 
+/// Update, Donate and Discord are one kind of chip: the same height in both panel layouts, never
+/// crossing each other or Report a bug, at a wide and at narrow window widths.
+#[test]
+fn the_update_chip_matches_the_link_chips_in_both_layouts() {
+    let dir = scratch();
+    let (feed, _) = next_release_feed(&dir.0);
+    let mut h = crate::scenario::Harness::new();
+    h.app.updater.feed = Some(feed);
+    h.frame();
+    wait_for_check(&mut h);
+    let mut seen = Vec::new();
+    for layout in ["floating", "docked"] {
+        h.call("ui.set", json!({"layout": layout}));
+        for width in [1920.0, 1280.0, 1024.0, 900.0] {
+            h.call("ui.resize", json!({"width": width, "height": 720}));
+            h.frames(3);
+            let chips: Vec<_> = ["titlebar:update", "titlebar:kofi", "titlebar:discord", "titlebar:report"]
+                .into_iter()
+                .filter_map(|name| crate::scenario::rect_of(name).map(|r| (name, r)))
+                .collect();
+            assert!(chips.iter().any(|(n, _)| *n == "titlebar:update"), "{layout} {width}: Update is on the bar");
+            if width == 1920.0 {
+                for name in ["titlebar:kofi", "titlebar:discord"] {
+                    assert!(chips.iter().any(|(n, _)| *n == name), "{layout} {width}: {name} is on the bar");
+                }
+            }
+            for (name, r) in &chips {
+                assert_eq!(r.height(), solidcraft_ui_kit::app_bar::PILL_HEIGHT, "{layout} {width}: {name} {r:?}");
+                for (other, o) in &chips {
+                    assert!(name == other || !r.intersects(*o), "{layout} {width}: {name} {r:?} crosses {other} {o:?}");
+                }
+            }
+            seen.push((width as u32, chips));
+        }
+    }
+    // The bar draws the chips the same way in either panel layout.
+    let (floating, docked) = seen.split_at(4);
+    assert_eq!(floating, docked);
+}
+
 #[test]
 fn the_memo_survives_with_the_preferences() {
     let mut p = crate::prefs::Prefs::default();
@@ -855,6 +1085,20 @@ fn release_notes_read_as_markdown() {
         ))
     );
     assert_eq!(b.get(5), Some(&Block::Paragraph(vec![Span::Text("See https://example.com/x.".into())])));
+    assert_eq!(
+        parse_markdown("<details>\n<summary>Install</summary>\n\nText\n\n</details>"),
+        vec![Block::Heading(vec![Span::Text("Install".into())]), Block::Paragraph(vec![Span::Text("Text".into())])]
+    );
+    assert_eq!(
+        parse_markdown("Before\n<details>\n<summary> **Install** </summary>  \n- Text\n</details>\n## Changes\nAfter"),
+        vec![
+            Block::Paragraph(vec![Span::Text("Before".into())]),
+            Block::Heading(vec![Span::Strong("Install".into())]),
+            Block::Item(0, vec![Span::Text("Text".into())]),
+            Block::Heading(vec![Span::Text("Changes".into())]),
+            Block::Paragraph(vec![Span::Text("After".into())]),
+        ]
+    );
     // Unclosed markers and odd input show as written, without panicking.
     for s in ["**open", "`tick", "[a](b", "[a]", "#", "- ", "é**", "https://github.com/", "**[x](y)**"] {
         let _ = parse_markdown(s);
@@ -975,7 +1219,7 @@ fn unavailable_preferences_show_disabled_update_controls_and_real_values() {
                     assert_eq!(controls[0].1.toggled(), Some(if checked { Toggled::True } else { Toggled::False }));
                 }
             }
-            let reason = solidcraft_ui_text::tr("update.check_unavailable");
+            let reason = solidcraft_ui_text::tr_by_id("update.check_unavailable");
             assert_eq!(tree.nodes.iter().filter(|(_, node)| node.role() == Role::Label && node.value() == Some(reason)).count(), 1);
             let texts: Vec<_> = h
                 .shapes
@@ -985,12 +1229,9 @@ fn unavailable_preferences_show_disabled_update_controls_and_real_values() {
             assert!(texts.contains(&reason), "{kind:?}: the unavailable reason is painted");
             assert!(h.widget("Up to date").is_none(), "unavailability is not a successful check");
             let note = match &kind {
-                InstallKind::Web => solidcraft_ui_text::tr("update.prefs_web").to_string(),
-                InstallKind::Flatpak(id) => solidcraft_ui_text::format(
-                    "update.prefs_flatpak",
-                    &[("version", current_version()), ("command", &format!("flatpak update {id}"))],
-                ),
-                _ => solidcraft_ui_text::format("update.prefs_dev", &[("version", current_version())]),
+                InstallKind::Web => solidcraft_ui_text::tr_by_id("update.prefs_web").to_string(),
+                InstallKind::Flatpak(id) => tr!("update.prefs_flatpak", version = current_version(), command = &format!("flatpak update {id}")),
+                _ => tr!("update.prefs_dev", version = current_version()),
             };
             assert!(
                 tree.nodes.iter().any(|(_, node)| node.role() == Role::Button && node.label() == Some(note.as_str()) && !node.is_disabled()),
@@ -1035,7 +1276,7 @@ fn general_updates_show_real_status_and_time_and_check_now_uses_the_existing_fee
             assert_eq!(controls[0].1.toggled(), Some(egui::accesskit::Toggled::False));
         }
     }
-    let checked = solidcraft_ui_text::format("prefs.general.last_check", &[("time", &solidcraft_engine::crash::utc(1_700_000_000))]);
+    let checked = tr!("prefs.general.last_check", time = &solidcraft_engine::crash::utc(1_700_000_000));
     assert!(h.widget(&checked).is_some(), "the persisted check time is shown");
     let button = crate::scenario::rect_of("prefs:check_now").unwrap();
     h.step(&json!({"click":[button.center().x, button.center().y]})).unwrap();
@@ -1167,7 +1408,7 @@ fn a_managed_install_points_to_its_manager_instead_of_updating_itself() {
     let (mut h, _dir) = open_update_window(Some("ArtCraft Launcher"));
     assert_eq!(install_method(&mut h.app), None, "no AppImage self-replace");
     assert!(h.widget("Update available: update SolidCraft in ArtCraft Launcher").is_some());
-    for gone in ["Update now", "Download", "Open release page"] {
+    for gone in ["Update now", "Download in web browser", "Open release page"] {
         assert!(h.widget(gone).is_none(), "{gone} is not offered");
     }
     assert!(h.widget("Skip this version").is_some() && h.widget("Remind me later").is_some());
@@ -1181,7 +1422,9 @@ fn an_unmanaged_install_updates_itself_as_before() {
     let (mut h, _dir) = open_update_window(None);
     assert_eq!(install_method(&mut h.app), Some(install::Method::AppImage("/home/me/SolidCraft.AppImage".into())));
     assert!(h.widget("Update now").is_some());
-    assert!(h.widget("Download").is_some());
+    // Next to the one-click update, the other button only opens the file's link in the web browser,
+    // and its label says so (#22585).
+    assert!(h.widget("Download in web browser").is_some());
     assert!(h.widget("Update available: update SolidCraft in ArtCraft Launcher").is_none());
 }
 
@@ -1329,6 +1572,111 @@ fn graphics_restart_uses_normal_quit_and_keeps_the_saved_tab_paths() {
     assert!(!take_graphics_restart(&mut h.app));
 }
 
+/// A verified macOS disk image never opens while the old app is still running. Quit and
+/// update goes through the normal Save / Discard / Cancel flow; after cancelling, the same
+/// verified image can be used again without downloading it (#18844).
+#[test]
+fn verified_macos_update_waits_for_quit_and_retries_after_cancel() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.preferences.check_updates = false;
+    h.app.preferences.save_prompt_one_at_a_time = true;
+    h.app.updater.started = true;
+    h.app.updater.kind = Some(InstallKind::MacApp("/Applications/SolidCraft.app".into()));
+    h.app.updater.managed = Some(None);
+    h.app.updater.release = Some(release());
+    h.app.updater.open = true;
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+    assert!(h.app.session.is_dirty());
+
+    let staging = scratch();
+    let dmg = staging.0.join("SolidCraft update '0.45'.dmg");
+    std::fs::write(&dmg, b"test image already verified by the download job").unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.updater.job = Some((rx, Arc::new(install::Progress::default())));
+    tx.send(Ok(install::Outcome::DmgReady(dmg.clone()))).unwrap();
+    poll_install(&mut h.app);
+    assert_eq!(h.app.updater.installed, Some(Ok(install::Outcome::DmgReady(dmg.clone()))));
+    assert!(h.app.updater.launch.is_none() && !h.app.quit_requested, "downloading and verifying must not open Finder or quit");
+    h.frames(3);
+    assert!(h.widget("Quit and update").is_some(), "a separate, deliberate quit action is offered");
+    assert!(h.widget("1. Choose Quit and update, then save any unsaved designs when prompted.").is_some());
+    assert!(h.widget("2. In Finder, drag SolidCraft to Applications, replacing the previous version.").is_some());
+
+    let button = h.widget("Quit and update").unwrap();
+    h.call("ui.click", json!({"x":button[0],"y":button[1]}));
+    assert!(!h.app.quit_requested);
+    assert!(h.app.docs.quitting.is_some(), "dirty designs must get a save prompt");
+    let helper = install::open_dmg_after_exit(&dmg, std::process::id());
+    assert_eq!(h.app.updater.launch, Some(helper.clone()));
+    assert!(!take_graphics_restart(&mut h.app), "opening the DMG must not restart the app");
+
+    crate::documents::control(&mut h.app, &json!({"answer":"cancel"}));
+    tick(&mut h.app, &h.ctx);
+    assert!(h.app.docs.quitting.is_none() && !h.app.quit_requested);
+    assert!(take_launch(&mut h.app).is_none(), "Cancel must suppress Finder launch");
+    assert!(h.app.session.is_dirty(), "Cancel must preserve edits");
+    assert_eq!(h.app.updater.installed, Some(Ok(install::Outcome::DmgReady(dmg.clone()))), "the verified image remains ready");
+    h.frames(2);
+    assert!(h.widget("Quit and update").is_some(), "the user can retry without a download");
+
+    h.app.session.mark_saved();
+    quit_and_open_dmg(&mut h.app);
+    assert!(h.app.quit_requested, "a clean design can quit normally");
+    assert_eq!(take_launch(&mut h.app), Some(helper));
+    assert!(take_launch(&mut h.app).is_none(), "the DMG is only opened once");
+}
+
+/// A later release check must not replace the version/notes shown beside a prepared
+/// DMG, even when a newer release is found (#18844).
+#[test]
+fn prepared_dmg_keeps_release_details_during_subsequent_checks() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.preferences.check_updates = false;
+    let mut prepared = release();
+    prepared.notes = "The prepared disk image".into();
+    let tag = prepared.tag.clone();
+    let notes = prepared.notes.clone();
+    h.app.updater.release = Some(prepared);
+    h.app.updater.installed = Some(Ok(install::Outcome::DmgReady(PathBuf::from("/tmp/prepared-image.dmg"))));
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.updater.rx = Some((rx, false));
+    let mut newer = release();
+    newer.tag = "v999.0.0".into();
+    newer.notes = "A different disk image".into();
+    tx.send(Ok(newer)).unwrap();
+    poll(&mut h.app);
+
+    assert_eq!(h.app.updater.release.as_ref().map(|r| r.tag.as_str()), Some(tag.as_str()));
+    assert_eq!(h.app.updater.release.as_ref().map(|r| r.notes.as_str()), Some(notes.as_str()));
+    assert!(matches!(h.app.updater.installed, Some(Ok(install::Outcome::DmgReady(_)))));
+}
+
+/// When another app instance removes a staged DMG, neither the window nor the
+/// direct Quit and update action may promise an unusable installer.
+#[test]
+fn missing_prepared_dmg_returns_to_offer_without_quitting() {
+    let staging = scratch();
+    let missing = staging.0.join("already-removed.dmg");
+    let mut h = crate::scenario::Harness::new();
+    h.app.preferences.check_updates = false;
+    h.app.updater.started = true;
+    h.app.updater.open = true;
+    h.app.updater.release = Some(release());
+    h.app.updater.installed = Some(Ok(install::Outcome::DmgReady(missing.clone())));
+    quit_and_open_dmg(&mut h.app);
+    assert!(h.app.updater.installed.is_none());
+    assert!(h.app.updater.launch.is_none() && !h.app.quit_requested);
+
+    // A separate check before drawing the Update window catches a removal
+    // between a completed download and the next frame.
+    h.app.updater.installed = Some(Ok(install::Outcome::DmgReady(missing)));
+    h.frames(2);
+    assert!(h.app.updater.installed.is_none());
+    assert!(h.widget("Quit and update").is_none());
+    assert!(h.app.updater.launch.is_none() && !h.app.quit_requested);
+}
+
 #[test]
 fn an_installer_completing_during_graphics_restart_owns_the_pending_launch() {
     let mut h = crate::scenario::Harness::new();
@@ -1362,4 +1710,537 @@ fn graphics_restart_without_a_native_host_never_closes_the_app() {
     assert!(!h.app.quit_requested && h.app.docs.quitting.is_none());
     assert!(take_launch(&mut h.app).is_none());
     assert!(!take_graphics_restart(&mut h.app));
+}
+
+const FEED: &str = "https://updates.example.org/solidcraft/latest.json";
+
+/// The least a feed has to say: a tag, the checksum list and one package, on the organization's server.
+fn feed_json(with_sums: bool) -> Vec<u8> {
+    let mut assets = vec![
+        json!({"name": "solidcraft-linux-x86_64.AppImage", "browser_download_url": "https://updates.example.org/solidcraft/1.2.3/solidcraft-linux-x86_64.AppImage", "size": 3}),
+    ];
+    if with_sums {
+        assets.push(json!({"name": "SHA256SUMS.txt", "browser_download_url": "https://updates.example.org/solidcraft/1.2.3/SHA256SUMS.txt"}));
+    }
+    json!({"tag_name": "v1.2.3", "prerelease": false, "draft": false, "assets": assets}).to_string().into_bytes()
+}
+
+/// A network that records what it was asked and answers `feed` at [`FEED`] and `github` at GitHub.
+fn fetcher(feed: Result<Vec<u8>, FetchError>, github: Vec<u8>, asked: Arc<std::sync::Mutex<Vec<String>>>) -> HttpGet {
+    Arc::new(move |url: &str| {
+        asked.lock().unwrap().push(url.to_string());
+        match url {
+            FEED => feed.clone(),
+            LATEST_API => Ok(github.clone()),
+            other => Err(FetchError::Failed(format!("unexpected {other}"))),
+        }
+    })
+}
+
+#[test]
+fn a_feed_answers_with_the_least_github_does_and_its_packages_may_live_on_its_own_server() {
+    let r = Release::parse_feed(&feed_json(true)).unwrap();
+    assert_eq!((r.tag.as_str(), r.version(), r.assets.len()), ("v1.2.3", "1.2.3", 2));
+    assert!(r.assets.iter().all(|a| a.url.starts_with("https://updates.example.org/")));
+    assert_eq!(r.page, RELEASES_PAGE, "no page given: the releases page");
+    // GitHub's own parser still takes only GitHub's links.
+    assert!(Release::parse(&feed_json(true)).unwrap().assets.is_empty());
+    // Not https, or not a release: refused.
+    let http =
+        json!({"tag_name": "v1.2.3", "assets": [{"name": "SHA256SUMS.txt", "browser_download_url": "http://updates.example.org/SHA256SUMS.txt"}]});
+    assert!(Release::parse_feed(http.to_string().as_bytes()).is_err(), "an http asset is dropped, leaving no checksum list");
+    assert!(Release::parse_feed(json!({"tag_name": "v1.2.3", "prerelease": true}).to_string().as_bytes()).is_err());
+    assert!(Release::parse_feed(json!({"tag_name": "v1.2.3", "draft": true}).to_string().as_bytes()).is_err());
+    assert!(Release::parse_feed(b"<html>").is_err());
+}
+
+#[test]
+fn a_feed_without_the_checksum_list_or_any_assets_is_a_failed_feed() {
+    assert!(Release::parse_feed(&feed_json(false)).is_err());
+    assert!(Release::parse_feed(br#"{"tag_name":"v1.2.3"}"#).is_err());
+    assert!(Release::parse_feed(br#"{"tag_name":"v1.2.3","assets":[]}"#).is_err());
+}
+
+#[test]
+fn a_feed_may_spell_https_in_any_case() {
+    let upper = String::from_utf8(feed_json(true)).unwrap().replace("https://", "HTTPS://");
+    let r = Release::parse_feed(upper.as_bytes()).unwrap();
+    assert!(r.from_feed && r.assets.iter().all(|a| a.url.starts_with("HTTPS://")), "{r:?}");
+    let github = br#"{"tag_name":"v1.2.3","assets":[{"name":"a","browser_download_url":"HTTPS://example.org/a"}]}"#;
+    assert!(Release::parse(github).unwrap().assets.is_empty(), "GitHub's allowlist is unchanged");
+}
+
+#[test]
+fn the_check_asks_the_feed_and_never_github_while_the_feed_works() {
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let get = fetcher(Ok(feed_json(true)), br#"{"tag_name":"v9.9.9","assets":[]}"#.to_vec(), asked.clone());
+    let r = fetch_latest(None, Some(&get), Some(FEED)).unwrap();
+    assert_eq!(r.tag, "v1.2.3");
+    assert_eq!(*asked.lock().unwrap(), [FEED]);
+}
+
+#[test]
+fn without_a_feed_the_check_asks_github_exactly_as_before() {
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let get = fetcher(Ok(feed_json(true)), br#"{"tag_name":"v9.9.9","assets":[]}"#.to_vec(), asked.clone());
+    assert_eq!(fetch_latest(None, Some(&get), None).unwrap().tag, "v9.9.9");
+    assert_eq!(*asked.lock().unwrap(), [LATEST_API]);
+}
+
+#[test]
+fn a_failed_feed_fails_the_check_and_github_is_never_asked() {
+    for (case, feed) in [
+        ("network error", Err(FetchError::Failed("no route".into()))),
+        ("not 200", Err(FetchError::Failed("HTTP 503".into()))),
+        ("rate limited", Err(FetchError::RateLimited { retry_after_s: 60 })),
+        ("unparsable", Ok(b"<html>not json</html>".to_vec())),
+        ("not a version", Ok(br#"{"tag_name":"latest","assets":[]}"#.to_vec())),
+        ("no assets", Ok(br#"{"tag_name":"v1.2.3"}"#.to_vec())),
+        ("no checksum list", Ok(feed_json(false))),
+    ] {
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let get = fetcher(feed, br#"{"tag_name":"v9.9.9","assets":[]}"#.to_vec(), asked.clone());
+        assert!(fetch_latest(None, Some(&get), Some(FEED)).is_err(), "{case}: the feed's failure is reported");
+        assert_eq!(*asked.lock().unwrap(), [FEED], "{case}: GitHub is never asked");
+    }
+}
+
+#[test]
+fn the_test_feed_file_wins_over_the_policy_feed() {
+    let dir = scratch();
+    let file = dir.0.join("feed.json");
+    std::fs::write(&file, br#"{"tag_name":"v3.0.0","assets":[]}"#).unwrap();
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let get = fetcher(Ok(feed_json(true)), Vec::new(), asked.clone());
+    assert_eq!(fetch_latest(Some(&file), Some(&get), Some(FEED)).unwrap().tag, "v3.0.0");
+    assert!(asked.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_check_started_by_the_app_reads_the_policy_feed() {
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut h = crate::scenario::Harness::new();
+    h.app.services.http_get = Some(fetcher(Ok(feed_json(true)), Vec::new(), asked.clone()));
+    h.app.policy = crate::policy::Policy::from_json(&format!(r#"{{"UpdateFeedUrl": "{FEED}"}}"#));
+    assert_eq!(h.app.policy.update_feed_url(), Some(FEED));
+    let ctx = egui::Context::default();
+    start(&mut h.app, &ctx, true);
+    wait_for_check(&mut h);
+    assert_eq!(*asked.lock().unwrap(), [FEED]);
+    assert_eq!(h.app.updater.release.as_ref().map(|r| r.tag.as_str()), Some("v1.2.3"));
+}
+
+/// Every build but the Mac App Store one keeps the updater (`STORE_BUILD`, issue #26091).
+#[test]
+fn every_other_build_keeps_the_updater() {
+    assert!(crate::help::listed("updates"));
+    let dir = scratch();
+    let (feed, version) = next_release_feed(&dir.0);
+    let mut h = crate::scenario::Harness::new();
+    h.app.updater.feed = Some(feed);
+    assert!(available(&mut h.app));
+    assert!(crate::help::available(&h.app, "updates"));
+    h.frame();
+    wait_for_check(&mut h);
+    assert_eq!(h.app.updater.release.as_ref().map(|r| r.version().to_string()), Some(version));
+    let ctx = h.ctx.clone();
+    check_now(&mut h.app, &ctx);
+    assert!(h.app.updater.open, "Check now shows the update window");
+}
+
+#[test]
+fn update_max_version_caps_offers_and_ignores_invalid_policy() {
+    let mut h = crate::scenario::Harness::new();
+    let current = parse_version(current_version()).unwrap();
+    let cap = semver::Version::new(current.major + 1, 0, 0);
+    let below = semver::Version::new(current.major, current.minor + 1, 0);
+    let above = semver::Version::new(cap.major + 1, 0, 0);
+    for (policy, tag, expected) in [
+        (cap.to_string(), below.to_string(), true),
+        (cap.to_string(), cap.to_string(), true),
+        (cap.to_string(), above.to_string(), false),
+        ("invalid".into(), above.to_string(), true),
+        ("0.0.1".into(), "0.0.1".into(), false),
+    ] {
+        h.app.policy = crate::policy::Policy::from_json(&json!({"UpdateMaxVersion": policy}).to_string());
+        for from_feed in [false, true] {
+            let mut release = Release::parse(json!({"tag_name": tag, "assets": []}).to_string().as_bytes()).unwrap();
+            release.from_feed = from_feed;
+            h.app.updater.release = Some(release);
+            assert_eq!(offered(&h.app).is_some(), expected, "policy={policy}, tag={tag}, feed={from_feed}");
+        }
+    }
+}
+
+#[test]
+fn update_max_version_fetches_approved_tag_only_for_github() {
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let calls = asked.clone();
+    let get: HttpGet = Arc::new(move |url| {
+        calls.lock().unwrap().push(url.to_string());
+        let tag = if url == LATEST_API { "v9.0.0" } else { "v2.0.0" };
+        Ok(json!({"tag_name": tag, "assets": []}).to_string().into_bytes())
+    });
+    let cap = semver::Version::new(2, 0, 0);
+    assert_eq!(fetch_approved(None, Some(&get), None, Some(&cap)).unwrap().tag, "v2.0.0");
+    assert_eq!(asked.lock().unwrap().len(), 2);
+    let get = fetcher(Ok(feed_json(true)), Vec::new(), asked.clone());
+    let release = fetch_approved(None, Some(&get), Some(FEED), Some(&semver::Version::new(0, 0, 1))).unwrap();
+    assert!(!approved(&release, Some(&semver::Version::new(0, 0, 1))));
+    assert_eq!(asked.lock().unwrap().last().unwrap(), FEED);
+}
+
+#[test]
+fn update_max_version_bar_paints_approval_notice() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.preferences.check_updates = false;
+    h.app.policy = crate::policy::Policy::from_json(r#"{"UpdateMaxVersion":"2.0.0"}"#);
+    let mut latest = release();
+    latest.tag = "v9.0.0".into();
+    h.app.updater.release = Some(latest);
+    h.call("ui.resize", json!({"width": 2200, "height": 900}));
+    h.frames(3);
+    let notice = tr!("update.approved_up_to", version = "2.0.0");
+    assert!(crate::scenario::rect_of("titlebar:update").is_some());
+    assert!(h.shapes.iter().any(|shape| matches!(&shape.shape,
+        egui::Shape::Text(text) if text.galley.job.text == notice)));
+}
+
+#[test]
+fn update_max_version_check_keeps_status_alongside_approval() {
+    let cases: [fn() -> (Status, String); 3] = [
+        || (Status::Checking, tr!("update.checking").to_string()),
+        || (Status::UpToDate, tr!("update.up_to_date").to_string()),
+        || (Status::Failed("rate limited".into()), tr!("update.failed", error = "rate limited")),
+    ];
+    for case in cases {
+        let mut h = crate::scenario::Harness::new();
+        // The harness installs the message catalog. Resolve expectations afterwards,
+        // just as the status renderer does, rather than retaining pre-install keys.
+        let (status, expected) = case();
+        h.app.preferences.check_updates = false;
+        h.app.policy = crate::policy::Policy::from_json(r#"{"UpdateMaxVersion":"2.0.0"}"#);
+        h.app.services.http_get = Some(Arc::new(|_| Err(FetchError::Failed("unused".into()))));
+        let mut latest = release();
+        latest.tag = "v9.0.0".into();
+        h.app.updater.release = Some(latest);
+        h.app.updater.feed = Some(PathBuf::from("unused-feed"));
+        let failed = matches!(&status, Status::Failed(_));
+        h.app.updater.status = status;
+        assert_eq!(check_status_message(&mut h.app), (expected.clone(), failed));
+        h.app.updater.open = true;
+        h.frames(3);
+        for label in [expected, tr!("update.approved_up_to", version = "2.0.0")] {
+            assert!(
+                h.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Text(text) if text.galley.job.text == label)),
+                "missing {label}"
+            );
+        }
+    }
+}
+
+#[test]
+fn update_max_version_poll_replaces_unapproved_cached_release() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.policy = crate::policy::Policy::from_json(r#"{"UpdateMaxVersion":"2.0.0"}"#);
+    let mut latest = release();
+    latest.tag = "v9.0.0".into();
+    h.app.updater.release = Some(latest);
+    let mut approved = release();
+    approved.tag = "v2.0.0".into();
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.updater.rx = Some((rx, false));
+    tx.send(Ok(approved)).unwrap();
+    poll(&mut h.app);
+    assert_eq!(offered(&h.app).unwrap().tag, "v2.0.0");
+}
+
+// ---- other SolidCraft programs at the hand-off (#33082, #30745, #22835) -----------------------
+
+fn process(pid: u32, parent: Option<u32>, exe: &str, args: &[&str], name: &str) -> solidcraft_io::processes::Process {
+    solidcraft_io::processes::Process {
+        pid,
+        parent,
+        exe: Some(PathBuf::from(exe)),
+        args: args.iter().map(std::ffi::OsString::from).collect(),
+        name: name.into(),
+    }
+}
+
+/// What a Windows machine with the reports' setup lists: this window (watched by its crash
+/// supervisor), two MCP servers that Claude started (launcher + app each), one from Codex, another
+/// window, and programs that are not ours or not from this installation.
+fn windows_machine() -> Vec<solidcraft_io::processes::Process> {
+    let app = r"C:\Program Files\SolidCraft\solidcraft.exe";
+    let cli = r"C:\Program Files\SolidCraft\solidcraft-cli.exe";
+    vec![
+        process(1, None, r"C:\Windows\explorer.exe", &["explorer.exe"], "explorer.exe"),
+        // This window and the supervisor that started it.
+        process(10, Some(1), app, &[app], "solidcraft.exe"),
+        process(11, Some(10), app, &[app], "solidcraft.exe"),
+        process(12, Some(11), app, &[app, "--gpu-probe", "dx12"], "solidcraft.exe"),
+        // Claude's two servers and Codex's one.
+        process(20, Some(1), r"C:\Users\u\AppData\Local\AnthropicClaude\claude.exe", &["claude.exe"], "claude.exe"),
+        process(21, Some(20), cli, &[cli, "mcp"], "solidcraft-cli.exe"),
+        process(22, Some(21), app, &[app, "--cli", "mcp"], "solidcraft.exe"),
+        process(23, Some(20), cli, &[cli, "mcp"], "solidcraft-cli.exe"),
+        process(24, Some(23), app, &[app, "--cli", "mcp"], "solidcraft.exe"),
+        process(30, Some(1), r"C:\Users\u\AppData\Local\codex\codex.exe", &["codex.exe"], "codex.exe"),
+        process(31, Some(30), cli, &[cli, "mcp"], "solidcraft-cli.exe"),
+        process(32, Some(31), app, &[app, "--cli", "mcp"], "solidcraft.exe"),
+        // Another window, with its supervisor.
+        process(40, Some(1), app, &[app, "--new-instance"], "solidcraft.exe"),
+        process(41, Some(40), app, &[app, "--new-instance"], "solidcraft.exe"),
+        // Not ours: another program with a similar name, and a SolidCraft from another folder.
+        process(50, Some(1), r"C:\Program Files\SolidCraftTools\solidcraft.exe", &["x", "--cli"], "solidcraft.exe"),
+        process(51, Some(1), r"D:\Portable\SolidCraft\solidcraft.exe", &["x", "--cli", "mcp"], "solidcraft.exe"),
+        process(52, Some(1), r"C:\Program Files\SolidCraft\uninstall-helper.exe", &["x"], "uninstall-helper.exe"),
+    ]
+}
+
+#[test]
+fn the_update_finds_the_mcp_servers_ai_apps_left_running_and_other_windows_but_not_itself() {
+    crate::i18n::install();
+    use others::Role::*;
+    let found = others::find(&windows_machine(), 11, Path::new(r"C:\Program Files\SolidCraft"));
+    let mut summary: Vec<_> = found.iter().map(|o| (o.pid, o.role, o.counted, o.launcher, o.started_by.as_deref())).collect();
+    summary.sort_by_key(|s| s.0);
+    assert_eq!(
+        summary,
+        vec![
+            (21, Background, true, true, Some("claude")),
+            (22, Background, false, false, None),
+            (23, Background, true, true, Some("claude")),
+            (24, Background, false, false, None),
+            (31, Background, true, true, Some("codex")),
+            (32, Background, false, false, None),
+            (40, Window, false, false, None),
+            (41, Window, true, false, None),
+        ],
+        "this window (11), its supervisor (10) and its graphics test (12) are never counted"
+    );
+    assert_eq!(others::describe(&found), "3 MCP servers (started by claude, codex), 1 SolidCraft window");
+}
+
+#[test]
+fn a_macos_bundle_counts_the_cli_the_app_runs_as_an_mcp_server() {
+    crate::i18n::install();
+    // On macOS the launcher replaces itself with the app (`SolidCraft --cli mcp`), so Activity
+    // Monitor shows it as SolidCraft (#22835).
+    let app = "/Applications/SolidCraft.app/Contents/MacOS/SolidCraft";
+    let list = vec![
+        process(5, Some(1), app, &[app], "SolidCraft"),
+        process(6, Some(5), app, &[app, "--crash-watch"], "SolidCraft"),
+        process(7, Some(1), "/usr/local/bin/claude", &["claude"], "claude"),
+        process(8, Some(7), app, &["/usr/local/bin/solidcraft-cli", "--cli", "mcp"], "SolidCraft"),
+        process(9, Some(1), "/Applications/SolidCraft Old.app/Contents/MacOS/SolidCraft", &["x", "--cli", "mcp"], "SolidCraft"),
+    ];
+    let found = others::find(&list, 5, Path::new("/Applications/SolidCraft.app"));
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!((found[0].pid, found[0].role, found[0].counted), (8, others::Role::Background, true));
+    assert_eq!(others::describe(&found), "1 MCP server (started by claude)");
+    assert_eq!(others::installation(&install::Method::Dmg, Path::new(app)), Some(PathBuf::from("/Applications/SolidCraft.app")));
+    assert_eq!(others::installation(&install::Method::AppImage("/x.AppImage".into()), Path::new("/tmp/.mount_x/usr/bin/solidcraft")), None);
+}
+
+/// A fake system for [`others::close`]: who was asked, who was ended, who still runs.
+struct FakeSystem {
+    running: std::cell::RefCell<Vec<u32>>,
+    log: std::cell::RefCell<Vec<String>>,
+    /// Programs that end when asked; the others ignore it (an old CLI, a window that keeps a prompt).
+    answers: Vec<u32>,
+    /// Programs that can't be asked at all.
+    unaskable: Vec<u32>,
+}
+
+impl FakeSystem {
+    fn close(&self, others: &[others::Other], windows: bool) -> Vec<u32> {
+        self.close_asking(others, windows, true)
+    }
+
+    fn close_asking(&self, others: &[others::Other], windows: bool, ask_windows: bool) -> Vec<u32> {
+        let ask = |pid: u32| {
+            self.log.borrow_mut().push(format!("ask {pid}"));
+            if self.unaskable.contains(&pid) {
+                return false;
+            }
+            if self.answers.contains(&pid) {
+                self.running.borrow_mut().retain(|p| *p != pid);
+            }
+            true
+        };
+        let end = |pid: u32| {
+            self.log.borrow_mut().push(format!("end {pid}"));
+            self.running.borrow_mut().retain(|p| *p != pid);
+            true
+        };
+        let running = |pid: u32| self.running.borrow().contains(&pid);
+        // Waiting takes no time: the fake clock jumps past every grace period.
+        let sleep = |_: std::time::Duration| {};
+        let how = others::Ending { ask: &ask, end: &end, running: &running, sleep: &sleep };
+        let left = others::close_asking(others, windows, ask_windows, &how);
+        left.iter().map(|o| o.pid).collect()
+    }
+}
+
+#[test]
+fn mcp_servers_are_asked_to_close_then_ended_but_a_window_is_never_ended() {
+    let found = others::find(&windows_machine(), 11, Path::new(r"C:\Program Files\SolidCraft"));
+    let all: Vec<u32> = found.iter().map(|o| o.pid).collect();
+    // Claude's servers answer the request; Codex's (an older CLI) can't be asked. The other
+    // window keeps a save prompt open.
+    let fake = FakeSystem { running: std::cell::RefCell::new(all.clone()), log: Default::default(), answers: vec![22, 24], unaskable: vec![32] };
+    // The launchers end with their apps; here they don't, so they are ended after the grace.
+    let left = fake.close(&found, false);
+    assert_eq!(left, vec![40, 41], "only the window stays: the user decides about it");
+    let log = fake.log.borrow().clone();
+    assert!(log.contains(&"ask 22".into()) && log.contains(&"ask 24".into()) && log.contains(&"ask 32".into()));
+    assert!(log.contains(&"end 32".into()), "a server that can't be asked is ended: {log:?}");
+    if cfg!(windows) {
+        assert!(!log.iter().any(|l| l == "ask 21" || l == "ask 23" || l == "ask 31"), "launchers have nothing to ask: {log:?}");
+    }
+    assert!(!log.iter().any(|l| l.ends_with(" 40") || l.ends_with(" 41")), "windows are not touched before the user says so: {log:?}");
+
+    // Close them and update, where windows are asked (Windows: the close button's request): the
+    // window is asked, never ended; it keeps its prompt open.
+    fake.log.borrow_mut().clear();
+    let left = fake.close(&found, true);
+    assert_eq!(left, vec![40, 41]);
+    let log = fake.log.borrow().clone();
+    assert!(log.contains(&"ask 41".into()), "{log:?}");
+    assert!(!log.contains(&"ask 40".into()), "the window is asked, not the copy that watches it: {log:?}");
+    assert!(!log.iter().any(|l| l.starts_with("end 4")), "a window is never ended: {log:?}");
+}
+
+/// On macOS and Linux a window answers SIGTERM by quitting without asking about unsaved designs
+/// (system_quit.rs), so the update never signals one: with the windows included it ends the MCP
+/// servers as always, sends nothing to the window, and waits for the user to close it. A window
+/// closed within the wait lets the update go on; one still open is what is left.
+#[test]
+fn on_unix_a_window_is_never_signalled_and_the_update_waits_for_the_user_to_close_it() {
+    assert_eq!(others::ASKS_WINDOWS, !cfg!(unix));
+    let found = others::find(&windows_machine(), 11, Path::new(r"C:\Program Files\SolidCraft"));
+    let all: Vec<u32> = found.iter().map(|o| o.pid).collect();
+    let fake = FakeSystem { running: std::cell::RefCell::new(all.clone()), log: Default::default(), answers: vec![22, 24], unaskable: vec![32] };
+    let left = fake.close_asking(&found, true, false);
+    assert_eq!(left, vec![40, 41], "the window stays until the user closes it");
+    let log = fake.log.borrow().clone();
+    assert!(!log.iter().any(|l| l.ends_with(" 40") || l.ends_with(" 41")), "a window is never signalled: {log:?}");
+    assert!(log.contains(&"ask 22".into()) && log.contains(&"end 32".into()), "the MCP servers are still closed: {log:?}");
+
+    // The user closes the window while the update waits: nothing is left, and still nothing was
+    // sent to it.
+    let user = FakeSystem { running: std::cell::RefCell::new(all), log: Default::default(), answers: vec![22, 24], unaskable: vec![32] };
+    let waited = std::cell::Cell::new(0u32);
+    let ask = |pid: u32| {
+        user.log.borrow_mut().push(format!("ask {pid}"));
+        if user.answers.contains(&pid) {
+            user.running.borrow_mut().retain(|p| *p != pid);
+        }
+        !user.unaskable.contains(&pid)
+    };
+    let end = |pid: u32| {
+        user.log.borrow_mut().push(format!("end {pid}"));
+        user.running.borrow_mut().retain(|p| *p != pid);
+        true
+    };
+    let running = |pid: u32| user.running.borrow().contains(&pid);
+    // Ten seconds into the wait, the user closes the window (and the copy that watches it).
+    let sleep = |step: std::time::Duration| {
+        waited.set(waited.get() + u32::try_from(step.as_millis()).unwrap_or(u32::MAX));
+        if waited.get() >= 10_000 {
+            user.running.borrow_mut().retain(|p| *p != 40 && *p != 41);
+        }
+    };
+    let how = others::Ending { ask: &ask, end: &end, running: &running, sleep: &sleep };
+    assert!(others::close_asking(&found, true, false, &how).is_empty());
+    let log = user.log.borrow().clone();
+    assert!(!log.iter().any(|l| l.ends_with(" 40") || l.ends_with(" 41")), "{log:?}");
+}
+
+/// Real programs that look like SolidCraft's: copies of `sleep` named `solidcraft-cli` (a CLI,
+/// as an MCP client starts it) and `solidcraft` (a window), in a folder that stands for the
+/// installation. The update finds both, closes the CLI and leaves the window running.
+#[cfg(unix)]
+#[test]
+fn a_running_mcp_server_holding_the_installation_is_closed_and_a_window_is_left_alone() {
+    let install = scratch();
+    let sleep = ["/bin/sleep", "/usr/bin/sleep"].into_iter().find(|p| Path::new(p).exists()).unwrap();
+    for name in ["solidcraft-cli", "solidcraft"] {
+        std::fs::copy(sleep, install.0.join(name)).unwrap();
+    }
+    struct Kill(std::process::Child);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut server = Kill(std::process::Command::new(install.0.join("solidcraft-cli")).arg("600").spawn().unwrap());
+    let window = Kill(std::process::Command::new(install.0.join("solidcraft")).arg("601").spawn().unwrap());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let found = loop {
+        let found = others::find(&solidcraft_io::processes::list(), std::process::id(), &install.0);
+        if found.len() >= 2 || std::time::Instant::now() > deadline {
+            break found;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let role = |pid: u32| found.iter().find(|o| o.pid == pid).map(|o| o.role);
+    assert_eq!(role(server.0.id()), Some(others::Role::Background), "{found:?}");
+    assert_eq!(role(window.0.id()), Some(others::Role::Window), "{found:?}");
+    let left = others::close(&found, false, &others::system());
+    assert_eq!(left.iter().map(|o| o.pid).collect::<Vec<_>>(), vec![window.0.id()]);
+    let status = server.0.wait().unwrap();
+    use std::os::unix::process::ExitStatusExt as _;
+    assert_eq!(status.signal(), Some(15), "asked with SIGTERM, not killed: {status:?}");
+}
+
+/// The Update window names what still runs, and Close them and update goes on with the update.
+#[test]
+fn a_blocked_update_names_what_runs_and_close_them_and_update_goes_on() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.preferences.check_updates = false;
+    h.app.updater.started = true;
+    h.app.updater.managed = Some(None);
+    h.app.updater.release = Some(release());
+    h.app.updater.open = true;
+    let installer = (PathBuf::from("msiexec"), vec!["/i".to_string()]);
+    h.app.updater.installed = Some(Ok(install::Outcome::Installer(installer.0.clone(), installer.1.clone())));
+    h.app.updater.pending = Some(installer.clone());
+    h.app.updater.blocked = others::find(&windows_machine(), 11, Path::new(r"C:\Program Files\SolidCraft"))
+        .into_iter()
+        .filter(|o| o.role == others::Role::Window)
+        .collect();
+    h.frames(3);
+    assert!(h.app.updater.launch.is_none() && !h.app.quit_requested, "a blocked update does not quit");
+    // Where windows are asked (Windows), the button asks them; on macOS and Linux the user
+    // closes them, and the button waits for that.
+    let (message, label) = if others::ASKS_WINDOWS {
+        (
+            "Still running from this installation: 1 SolidCraft window. The update can't replace SolidCraft while they run. Close them and update asks them to close; a SolidCraft window asks about unsaved designs first.",
+            "Close them and update",
+        )
+    } else {
+        (
+            "Still running from this installation: 1 SolidCraft window. The update can't replace SolidCraft while they run. Close those SolidCraft windows yourself, so each can ask about its unsaved designs; Update when they're closed ends the MCP servers and waits up to a minute for the windows.",
+            "Update when they're closed",
+        )
+    };
+    assert!(h.widget(message).is_some(), "{message}");
+    let button = h.widget(label).unwrap();
+    h.call("ui.click", json!({"x":button[0],"y":button[1]}));
+    // The test program is no installer-replaced installation (see others::installation), so the
+    // hand-off goes on without waiting; a frame or two at most.
+    for _ in 0..50 {
+        if h.app.updater.launch.is_some() {
+            break;
+        }
+        h.frames(1);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(h.app.updater.blocked.is_empty());
+    assert_eq!(take_launch(&mut h.app), Some(installer));
+    assert!(h.app.quit_requested);
 }

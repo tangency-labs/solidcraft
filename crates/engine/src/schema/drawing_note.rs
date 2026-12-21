@@ -10,7 +10,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use solidcraft_geom::cell::{Content, HAlign, Part, Source};
 
-use super::drawing_dimension::{CandidateResult, CornerParam, EdgeParam};
+use super::drawing_dimension::{ArrowResult, CandidateResult, CornerParam, EdgeParam};
 use super::drawing_sheet::sheet_ref;
 use super::drawing_view::ViewIdParam;
 
@@ -126,6 +126,11 @@ pub struct AddParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "f64")]
     pub cap_mm: Option<f64>,
+    /// The width its lines wrap to on paper, in millimetres: 1 to 5000. A line longer than that breaks
+    /// between words; a word wider stands on a line of its own. None: each line is as long as its text.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "f64")]
+    pub wrap_mm: Option<f64>,
     /// Which end of its text sits at its place: `left` (the default: the note starts where it is placed), `centre` or `right`.
     /// Each line of a note with several stands the same way: starting at the place for `left`, centred on it for `centre`, ending at it for `right`.
     #[serde(default, deserialize_with = "align", skip_serializing_if = "Option::is_none")]
@@ -134,6 +139,10 @@ pub struct AddParams {
     /// More leaders, for a note on a view: 16 leaders in all, its anchor's included.
     #[serde(default)]
     pub branches: Vec<BranchParam>,
+    /// Where an edge anchor's leader ends on the edge: `middle` (the default) or `picked`, the
+    /// edge's `point`. Branches end on their edges' middles.
+    #[serde(default)]
+    pub at_edge: super::drawing_balloon::AtEdge,
 }
 
 /// What `drawing.note.inspect` takes.
@@ -169,6 +178,10 @@ pub struct NoteSet {
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<f64>")]
     pub cap_mm: Option<Option<f64>>,
+    /// The width its lines wrap to, or `null` for lines as long as its text.
+    #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<f64>")]
+    pub wrap_mm: Option<Option<f64>>,
     /// Which end of its text sits at its place: `left`, `centre` or `right`.
     #[serde(default, deserialize_with = "align", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "align_schema")]
@@ -187,6 +200,20 @@ pub struct BranchesSet {
     pub remove: Vec<usize>,
     /// Branches added after those that stay.
     pub add: Vec<BranchParam>,
+}
+
+/// What `drawing.note.delete` takes.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct DeleteParams {
+    pub note: NoteIdParam,
+}
+
+/// What `drawing.note.delete` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DeleteResult {
+    pub note: String,
 }
 
 /// What `drawing.note.edit` returns.
@@ -230,6 +257,12 @@ pub struct NoteResult {
     /// Each field it reads, in order, as its sheet reads it now.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fields: Vec<FieldResult>,
+    /// Where it sits on its sheet now, the model read as it is now; none when it isn't drawn.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layout: Option<NoteLayoutResult>,
+    /// Why it has no layout, or no box for its text or a leader, when `status` doesn't already say it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layout_why: Option<String>,
     /// What to know about it: a view edited since to leave out what its leader points at, or its
     /// text running off the paper.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -237,6 +270,22 @@ pub struct NoteResult {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// Where a note's parts sit on its sheet, in paper millimetres from the sheet's lower-left corner (the
+/// frame of `drawing.scene`), as the sheet draws them.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct NoteLayoutResult {
+    /// Each leader found, in order (its anchor's first, then its branches'): from its arrow's tip
+    /// through its elbow to its end by the text, its landing included, before the arrowhead stops its
+    /// line at its base.
+    pub leaders: Vec<Vec<[f64; 2]>>,
+    /// Each leader's arrowhead, in the same order.
+    pub arrows: Vec<ArrowResult>,
+    /// Its set text's box (its lines' height and measured width): start and end along its foot, then
+    /// end and start along its top. None when its text can't be set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_box: Option<[[f64; 2]; 4]>,
 }
 
 /// One branch of a note, as the model has it now.
@@ -256,10 +305,10 @@ pub struct BranchResult {
     pub candidates: Vec<CandidateResult>,
 }
 
-/// One field a note reads.
+/// One field a note, or a placed symbol's text, reads.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct FieldResult {
-    /// `component`, `drawing`, `sheet` or `revision`.
+    /// `component`, `drawing`, `sheet`, `revision`, or `prompt` for a placed symbol's.
     #[schemars(with = "String")]
     pub source: Source,
     pub key: String,

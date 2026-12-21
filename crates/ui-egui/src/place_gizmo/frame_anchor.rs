@@ -20,12 +20,13 @@
 //! no option. The handles are published as `frame_anchor:<anchor>`, `frame_anchor:position`,
 //! `frame_anchor:arrow_a`, `frame_anchor:arrow_b` and `frame_anchor:rotate` for `ui.handles`.
 
+use cad_geom::det::DetMath;
 use std::cell::RefCell;
 use std::sync::{Arc, Weak};
 
+use cad_values::{Vec2, Vec3};
 use egui::{Pos2, vec2};
 use serde_json::Value;
-use solidcore_record::{Vec2, Vec3};
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::frame::{Anchor, SectionView};
 use solidcraft_engine::doc::{Document, ModelState};
@@ -85,10 +86,10 @@ const FINE_TURN_STEP_DEG: f64 = 1.0;
 /// Sections kept laid out: the view's (with `locate`) and the dialog's (without), and a few more.
 const CACHED: usize = 4;
 /// The tooltips.
-const DOT_TIP: &str = "ui.frame_hot_point_tip";
-const MARKER_TIP: &str = "ui.frame_locate_tip";
+const DOT_TIP: solidcraft_ui_text::Msg = msg!("ui.frame_hot_point_tip");
+const MARKER_TIP: solidcraft_ui_text::Msg = msg!("ui.frame_locate_tip");
 const ARROW_TIPS: [&str; 2] = ["ui.frame_arrow_a_tip", "ui.frame_arrow_b_tip"];
-const ROTATE_TIP: &str = "ui.frame_rotate_tip";
+const ROTATE_TIP: solidcraft_ui_text::Msg = msg!("ui.frame_rotate_tip");
 /// The arrows' letters, as in the dialog's Offset A and Offset B, and their handles' names.
 const ARROW_LETTERS: [&str; 2] = ["A", "B"];
 const ARROW_HANDLES: [&str; 2] = ["frame_anchor:arrow_a", "frame_anchor:arrow_b"];
@@ -237,14 +238,14 @@ fn finite3(p: Vec3) -> bool {
 /// How far apart two section points are (mm), as the kernel measures it; none for a coordinate
 /// that is not finite or a distance that overflows.
 fn apart(a: Vec2, b: Vec2) -> Option<f64> {
-    solidcraft_kernel::services::point_distance([a.x, a.y, 0.0], [b.x, b.y, 0.0]).ok().map(|d| d.value)
+    solidcraft_kernel::points::point_distance([a.x, a.y, 0.0], [b.x, b.y, 0.0]).ok().map(|d| d.value)
 }
 
 /// How far apart two screen points are (pixels), as the kernel measures it; infinite where it
 /// refuses them, so such a point is never the nearest nor within reach.
 fn px_apart(a: Pos2, b: Pos2) -> f64 {
     let lift = |p: Pos2| [f64::from(p.x), f64::from(p.y), 0.0];
-    solidcraft_kernel::services::point_distance(lift(a), lift(b)).map_or(f64::INFINITY, |d| d.value)
+    solidcraft_kernel::points::point_distance(lift(a), lift(b)).map_or(f64::INFINITY, |d| d.value)
 }
 
 /// The angle (radians, in (−π, π], counter-clockwise from the section's x axis) of section
@@ -252,7 +253,7 @@ fn px_apart(a: Pos2, b: Pos2) -> f64 {
 /// None where `p` is on `at` or not finite.
 fn angle_about(at: Vec2, p: Vec2) -> Option<f64> {
     let (dx, dy) = (p.x - at.x, p.y - at.y);
-    let turn = solidcraft_kernel::services::joint_turn::joint_turn([1.0, 0.0], [dx, dy]).ok()?;
+    let turn = solidcraft_kernel::planar::joint_turn([1.0, 0.0], [dx, dy]).ok()?;
     Some(if dy < 0.0 { -turn } else { turn })
 }
 
@@ -262,8 +263,7 @@ fn angle_about(at: Vec2, p: Vec2) -> Option<f64> {
 /// of its uses ([`on_plane`] and the edge-on test) take either sign alike. None for a line with no
 /// length.
 fn plane_normal(view: &SectionView) -> Option<Vec3> {
-    let len =
-        solidcraft_kernel::services::point_distance([view.start.x, view.start.y, view.start.z], [view.end.x, view.end.y, view.end.z]).ok()?.value;
+    let len = solidcraft_kernel::points::point_distance([view.start.x, view.start.y, view.start.z], [view.end.x, view.end.y, view.end.z]).ok()?.value;
     (len.is_finite() && len > 0.0).then(|| (view.end - view.start) * (1.0 / len)).filter(|n| finite3(*n))
 }
 
@@ -421,7 +421,7 @@ impl Moved {
     const NONE: Moved = Moved { turn: 0.0, shift: [0.0, 0.0] };
 
     fn apply(&self, at: Vec2, p: Vec2) -> Vec2 {
-        let (c, s) = (self.turn.cos(), self.turn.sin());
+        let (c, s) = (self.turn.det_cos(), self.turn.det_sin());
         let (dx, dy) = (p.x - at.x, p.y - at.y);
         Vec2::new(at.x + dx * c - dy * s + self.shift[0], at.y + dx * s + dy * c + self.shift[1])
     }
@@ -494,7 +494,7 @@ fn turn_of(sh: &Shown, proj: &Proj) -> Option<Turn> {
 /// out from the circle and `t_px` along it (screen points), as [`ring`] takes it.
 fn arc_point(view: &SectionView, proj: &Proj, arc: Turn, a: f64, r_px: f32, t_px: f32) -> Option<Pos2> {
     let (r, t) = (arc.radius + f64::from(r_px) * arc.per_px, f64::from(t_px) * arc.per_px);
-    let (c, s) = (a.cos(), a.sin());
+    let (c, s) = (a.det_cos(), a.det_sin());
     proj.to_screen(view.world(Vec2::new(view.at.x + r * c - t * s, view.at.y + r * s + t * c)))
 }
 
@@ -535,7 +535,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painte
     let at_rest = on_screen(&sh, proj, Moved::NONE);
     // Seen edge-on, a pointer on the section's plane is centimetres a pixel: nothing takes a press.
     let ray = proj.ray(start).1;
-    let live = solidcraft_kernel::services::affine::distance_along([0.0; 3], [n.x, n.y, n.z], [ray.x, ray.y, ray.z]).abs() >= 0.05;
+    let live = solidcraft_kernel::affine::distance_along([0.0; 3], [n.x, n.y, n.z], [ray.x, ray.y, ray.z]).abs() >= 0.05;
     // Too small on screen, the dots, arrows and arc would sit on one another: none of them.
     let handles = live && at_rest.across >= MIN_ACROSS;
     let dots: Vec<(Dot, Pos2)> = if handles { at_rest.dots.clone() } else { Vec::new() };
@@ -608,11 +608,11 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painte
             }
             Target::Arrow(i) => {
                 if let (Some(slot), Some(id), Some(Some(a))) = (arrow_hits.get_mut(i), arrow_ids.get(i), arrows.get(i)) {
-                    *slot = Some(ui.interact(arrow_area(a), *id, egui::Sense::drag()));
+                    *slot = Some(motion::handle(ui, arrow_area(a), *id, egui::Sense::drag()));
                 }
             }
-            Target::Rotate => rotate = Some(ui.interact(press_area(at), rotate_id, egui::Sense::drag())),
-            Target::Marker => marker = Some(ui.interact(press_area(at), marker_id, egui::Sense::drag())),
+            Target::Rotate => rotate = Some(motion::handle(ui, press_area(at), rotate_id, egui::Sense::drag())),
+            Target::Marker => marker = Some(motion::handle(ui, press_area(at), marker_id, egui::Sense::drag())),
         }
     }
     if marker.iter().chain(arrow_hits.iter().flatten()).chain(rotate.iter()).any(egui::Response::dragged) {
@@ -814,7 +814,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painte
         crate::scenario::publish_handle(handle, a.grip);
         DRAWN.with(|h| h.borrow_mut().push(a.grip));
         if hovered && !dragging {
-            r.clone().backing_on_hover_text(app.tr(tip));
+            r.clone().backing_on_hover_text(app.tr_by_id(tip));
         }
         if hovered || dragging {
             ctx.set_cursor_icon(if dragging { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Move });

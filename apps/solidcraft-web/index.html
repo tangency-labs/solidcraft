@@ -5,6 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
   <title>SolidCraft</title>
   <meta name="description" content="Open-source parametric CAD built in Rust. Desktop, browser, and MCP for AI agents.">
+  <meta name="robots" content="noindex">
+  <link rel="canonical" href="https://solidcraft.io/">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="SolidCraft">
   <meta property="og:title" content="SolidCraft: try it in your browser">
@@ -19,7 +21,9 @@
   <meta name="twitter:description" content="Open-source parametric CAD built in Rust. Desktop, browser, and MCP for AI agents.">
   <meta name="twitter:image" content="https://docs.solidcraft.io/og.png">
   <meta name="twitter:image:alt" content="SolidCraft: open-source parametric CAD built in Rust">
-  <link data-trunk rel="rust" data-bin="solidcraft-web" data-wasm-opt="z" data-weak-refs />
+  <link data-trunk rel="rust" data-bin="solidcraft-web" data-cargo-profile-release="web-release" data-wasm-opt="z" data-weak-refs />
+  <!-- The Forms compute worker runs the app's own wasm (src/compute_worker.rs). -->
+  <link data-trunk rel="copy-file" href="compute-worker.js" />
   <link data-trunk rel="copy-file" href="../../assets/fonts/biz-udp-gothic/BIZUDPGothic-Regular.ttf" data-target-path="fonts" />
   <link data-trunk rel="copy-file" href="../../assets/fonts/biz-udp-gothic/OFL.txt" data-target-path="fonts" />
   <link data-trunk rel="copy-file" href="../../assets/fonts/craft-ui-sc/CraftUI-SC.otf" data-target-path="fonts" />
@@ -38,9 +42,15 @@
   <link data-trunk rel="copy-file" href="../../assets/fonts/noto-sans-tc/NotoSansTC-Regular.otf" data-target-path="fonts/noto-sans-tc" />
   <link data-trunk rel="copy-file" href="../../assets/fonts/noto-sans-tc/OFL.txt" data-target-path="fonts/noto-sans-tc" />
   <link data-trunk rel="css" href="../../assets/styles/web/loading.css" />
-  <link data-trunk rel="copy-file" href="../../assets/styles/web/loading-logo.svg" />
+  <link data-trunk rel="copy-file" href="../../assets/branding/logo/solidcraft-mark.svg" />
   <!-- Installable as an app (manifest.webmanifest); the icons are the Linux exports of the app mark. -->
   <meta name="theme-color" content="#343840">
+  <meta name="color-scheme" content="dark light">
+  <script>
+    // The loading screen opens in the app's tone: the one it last used here (src/main.rs keeps
+    // it), else the app's default, dark.
+    try { if (localStorage.getItem("solidcraft.loading-tone") === "light") document.documentElement.dataset.tone = "light"; } catch {}
+  </script>
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" type="image/png" sizes="32x32" href="icons/32x32/io.tangencylabs.solidcraft.png">
   <link rel="apple-touch-icon" href="icons/256x256/io.tangencylabs.solidcraft.png">
@@ -52,16 +62,102 @@
 </head>
 <body>
   <canvas id="solidcraft_canvas"></canvas>
-  <div id="solidcraft_loading" role="status"><img src="loading-logo.svg" alt=""><span class="sr-only">Loading SolidCraft&hellip;</span></div>
+  <div id="solidcraft_loading">
+    <img src="solidcraft-mark.svg" alt="SolidCraft" width="160" height="183">
+    <div id="solidcraft_progress" role="progressbar" aria-label="Loading SolidCraft" aria-valuemin="0" aria-valuemax="100"><div></div></div>
+    <p id="solidcraft_progress_text" role="status">Loading&hellip;</p>
+  </div>
   <script>
     // Offline use and updates (sw.js; written into release builds by `cargo xtask web-offline`).
     if ("serviceWorker" in navigator) {
-      addEventListener("load", () => navigator.serviceWorker.register("sw.js").catch(() => {}));
+      // A first visit keeps its own download of the app's wasm for the worker, which keeps what its
+      // build's cache already holds (sw.js `keep()`), so the app isn't downloaded twice when the
+      // browser's HTTP cache can't hold it. Only bytes with the SHA-256 that build.json lists go into
+      // that build's cache; on any error the worker downloads them itself.
+      const fetchFirst = window.fetch, keeping = [];
+      const keepForWorker = async (response) => {
+        const base = new URL("./", location.href), file = response.url.slice(base.href.length);
+        const [build, body] = await Promise.all([fetchFirst("build.json", { cache: "no-store" }).then((r) => r.json()), response.arrayBuffer()]);
+        const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", body));
+        const sha256 = Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("");
+        if (!response.url.startsWith(base.href) || !build.files.some((f) => f.file === file && f.sha256 === sha256)) return;
+        const cache = await caches.open(`solidcraft-app ${base.pathname} ${build.version}`);
+        await cache.put(response.url, new Response(body, { headers: response.headers }));
+      };
+      if (!navigator.serviceWorker.controller) {
+        window.fetch = (...args) => {
+          const response = fetchFirst(...args);
+          keeping.push(response.then((r) => r.ok && r.url.endsWith(".wasm") && keepForWorker(r.clone())).catch(() => {}));
+          return response;
+        };
+      }
+      addEventListener("load", () => {
+        window.fetch = fetchFirst;
+        Promise.all(keeping).then(() => navigator.serviceWorker.register("sw.js")).catch(() => {});
+      });
     }
     // Install as an app: the browser's offer can come before the app runs, so it is kept here for
     // the app's File ▸ Install app… item (src/install.rs). Installed, the browser makes no more offers.
     addEventListener("beforeinstallprompt", (e) => { e.preventDefault(); window.solidcraftInstall = e; });
     addEventListener("appinstalled", () => { window.solidcraftInstall = null; });
+  </script>
+  <script>
+    // The loading screen's numbers: the bytes of the app's wasm as they arrive, counted from the
+    // response the app itself compiles (src/main.rs removes the screen after the first frame). The
+    // size is build.json's: Content-Length is the compressed size when the server compresses, and
+    // the kept copy in the browser's storage keeps those headers. Without either, it shows MB only.
+    // This script comes after the worker registration's, so its fetch sees the network's response.
+    (() => {
+      const bar = document.getElementById("solidcraft_progress"), text = document.getElementById("solidcraft_progress_text");
+      if (!bar || !text || typeof TransformStream !== "function") return;
+      const inner = window.fetch, mb = (n) => (n / 1e6).toFixed(1);
+      let size = 0, total = 0, done = false, drawn = false, failed = false;
+      const draw = () => {
+        drawn = false;
+        if (!text.isConnected || failed) return;
+        const known = total > 0 && size <= total, percent = done ? 100 : known ? Math.floor((size / total) * 100) : 0;
+        bar.classList.toggle("unknown", !known && !done);
+        bar.firstElementChild.style.width = `${percent}%`;
+        bar.setAttribute("aria-valuenow", String(percent));
+        text.textContent = done ? "Starting\u2026" : known ? `Loading ${mb(size)} / ${mb(total)} MB (${percent}%)` : `Loading ${mb(size)} MB`;
+      };
+      const show = () => { if (!drawn) { drawn = true; requestAnimationFrame(draw); } };
+      window.fetch = (...args) => {
+        const url = String(args[0] instanceof Request ? args[0].url : args[0]);
+        if (!/_bg\.wasm$/.test(new URL(url, location.href).pathname)) return inner(...args);
+        window.fetch = inner;
+        const file = new URL(url, location.href).href.slice(new URL("./", location.href).href.length);
+        inner("build.json").then((r) => r.ok ? r.json() : null).then((build) => {
+          const listed = build && Array.isArray(build.files) && build.files.find((f) => f.file === file);
+          if (listed && listed.size > 0) { total = listed.size; show(); }
+        }).catch(() => {});
+        return inner(...args).then((response) => {
+          if (!response.ok || !response.body) return response;
+          const length = Number(response.headers.get("Content-Length"));
+          if (!total && !response.headers.get("Content-Encoding") && length > 0) total = length;
+          const count = new TransformStream({
+            transform(chunk, controller) { size += chunk.byteLength; show(); controller.enqueue(chunk); },
+            flush() { done = true; show(); },
+          });
+          show();
+          const headers = new Headers(response.headers);
+          headers.delete("Content-Length");
+          headers.delete("Content-Encoding");
+          const { status, statusText } = response;
+          return new Response(response.body.pipeThrough(count), { status, statusText, headers });
+        });
+      };
+      // A download or start that fails before the app runs says so (the app reports its own).
+      const fail = (error) => {
+        if (window.wasmBindings || !text.isConnected || failed) return;
+        failed = true;
+        bar.hidden = true;
+        const why = String(error && error.message ? error.message : error).replace(/\.+$/, "");
+        text.textContent = `SolidCraft failed to start: ${why}. Reload the page to try again.`;
+      };
+      addEventListener("error", (e) => fail(e.error || e.message));
+      addEventListener("unhandledrejection", (e) => fail(e.reason));
+    })();
   </script>
 </body>
 </html>

@@ -404,7 +404,7 @@ fn switching_from_a_sketch_to_a_feature_restores_partial_markers_and_sketch_chan
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(h.app.dialog.is_some());
-        h.app.session.selection = vec![solidcraft_engine::Sel::Axis { name: "X".into() }];
+        h.app.session.selection = vec![solidcraft_engine::Sel::Axis { name: "X".into(), feature: None }];
         *h.app.session.model.cache.lock().unwrap() = Default::default();
         let window = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
         solidcraft_engine::doc::progress::watch(window.clone(), || crate::dialogs::cancel(&mut h.app));
@@ -413,7 +413,7 @@ fn switching_from_a_sketch_to_a_feature_restores_partial_markers_and_sketch_chan
         assert_eq!(h.app.session.model.state().bodies.len(), bodies);
         assert_eq!(h.app.session.doc.sketch(sketches[0]).unwrap(), &changed);
         assert_eq!((h.app.session.undo.len(), h.app.session.redo.len()), history);
-        assert_eq!(h.app.session.selection, vec![solidcraft_engine::Sel::Axis { name: "X".into() }]);
+        assert_eq!(h.app.session.selection, vec![solidcraft_engine::Sel::Axis { name: "X".into(), feature: None }]);
     }
 }
 
@@ -524,7 +524,7 @@ fn switching_from_a_sketch_to_a_feature_preserves_the_marker_through_cancel_and_
                 crate::dialogs::cancel(&mut h.app);
             }
             _ => {
-                let other = solidcraft_engine::Session::new(Default::default());
+                let other = solidcraft_engine_app::session_new(Default::default());
                 crate::documents::open_tab(&mut h.app, other).unwrap();
                 if next == "tab" {
                     h.frames(10);
@@ -553,6 +553,16 @@ fn switching_from_a_sketch_to_a_feature_defers_a_new_command_until_restoration()
     assert_eq!(marker(&h), None);
     assert_eq!(h.app.dialog.as_ref().unwrap().editing, None);
     let undo = h.app.session.undo.len();
+    // Wait for the box's preview and its automatic operation, as a person does: the window's
+    // height changes while the preview computes, and again when the operation turns to Join
+    // (Target Bodies come with it), and a click aimed at OK a frame earlier can miss it.
+    for _ in 0..3000 {
+        if !h.app.preview.busy && h.app.applying.is_none() && !h.app.dialog.as_ref().is_some_and(|d| d.op_auto.pending) {
+            break;
+        }
+        h.frames(1);
+        std::thread::sleep(Duration::from_millis(10));
+    }
     h.frames(2);
     h.step(&json!({"click":{"handle":"dialog:OK"}})).unwrap();
     for _ in 0..500 {
@@ -566,6 +576,22 @@ fn switching_from_a_sketch_to_a_feature_defers_a_new_command_until_restoration()
     assert_eq!(marker(&h), None);
     assert_eq!(h.app.session.doc.features.len(), count + 1);
     assert_eq!(h.app.session.undo.len(), undo + 1);
+}
+
+#[test]
+fn starting_forms_waits_for_the_sketch_to_restore_its_history() {
+    let (mut h, sketches) = sketches_with_later_bodies();
+    h.app.edit_sketch(sketches[0]);
+    until_settled(&mut h);
+    assert_eq!(h.app.session.active_sketch, Some(sketches[0]));
+    assert!(marker(&h).is_some());
+    h.app.start("form.prototype.create");
+    assert!(h.app.session.forms_prototype.is_none(), "the Form waits for the sketch to finish");
+    assert_eq!(h.app.start_after_roll.as_ref().map(|(id, _)| id.as_str()), Some("form.prototype.create"));
+    until_settled(&mut h);
+    assert!(h.app.session.active_sketch.is_none());
+    assert!(h.app.session.forms_prototype.is_some());
+    assert_eq!(marker(&h), None);
 }
 
 #[test]
@@ -1000,7 +1026,7 @@ fn an_agent_batch_computes_off_the_window_thread() {
 #[test]
 fn an_agent_export_runs_on_a_copy() {
     let (mut h, tx) = agent_harness();
-    let dir = std::env::temp_dir().join(format!("sc-agent-export-{}", std::process::id()));
+    let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("sc-agent-export-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("part.stl").to_string_lossy().to_string();
     let export = ask(&tx, "engine.execute", json!({"command": "file.export", "params": {"path": path}}));
@@ -1009,6 +1035,98 @@ fn an_agent_export_runs_on_a_copy() {
     assert!(std::fs::metadata(&path).is_ok_and(|m| m.len() > 0), "written");
     assert!(h.app.session.log.iter().any(|l| l.contains("Export")), "echoed as when it runs here: {:?}", h.app.session.log);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_agent_cope_computes_ahead_and_its_template_export_reads_a_copy() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    for (name, points, diameter) in [("Rail", json!([[0, 0], [200, 0]]), 40), ("Mate", json!([[0, -150], [0, 150]]), 60)] {
+        let sketch = format!("{name} path");
+        for (command, params) in [
+            ("sketch.create", json!({"plane":"XY", "name":sketch})),
+            ("sketch.line", json!({"points":points, "ids":["l1"], "infer":false})),
+            ("sketch.finish", json!({})),
+            ("frame.member", json!({"sketch":sketch, "profile":{"kind":"round_tube", "diameter":diameter, "wall":2}, "body_name":name})),
+        ] {
+            h.app.run(command, params).unwrap();
+        }
+    }
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.preferences.agent_off_thread = true;
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.control_rx = Some(rx);
+    let before = h.app.session.doc.clone();
+    let undo = h.app.session.undo.len();
+    let cope = ask(&tx, "engine.execute", json!({"command":"frame.cope", "params":{"member":"Rail", "tools":["Mate"], "end":"start"}}));
+    let view = ask(&tx, "ui.inspect", json!({}));
+    h.frames(1);
+    assert!(view.try_recv().is_ok_and(|r| r["ok"] == true), "the window answers meanwhile");
+    // The worker may already have finished; while it computes, the design is untouched.
+    if h.app.agent_computing().is_some() {
+        assert!(std::sync::Arc::ptr_eq(&before, &h.app.session.doc));
+    }
+    let reply = reply_to(&mut h, &cope);
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(h.app.session.doc.features.len(), before.features.len() + 1);
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    assert_eq!(h.app.session.model.last_recomputed, 0, "the window reuses the computed cut");
+
+    let treated = h.app.session.doc.clone();
+    let undo = h.app.session.undo.len();
+    let path = h.dir.join("rail-start.dxf");
+    let export = ask(
+        &tx,
+        "engine.execute",
+        json!({"command":"frame.export_cope_dxf", "params":{"member":"Rail", "end":"start", "tolerance":0.05, "path":path}}),
+    );
+    let view = ask(&tx, "ui.inspect", json!({}));
+    h.frames(1);
+    // The worker may already have finished; while it reads its copy, no design change waits on it.
+    if !h.app.control_answering.is_empty() {
+        assert!(h.app.agent_computing().is_none(), "export holds no design-change slot");
+    }
+    assert!(view.try_recv().is_ok_and(|r| r["ok"] == true));
+    let reply = reply_to(&mut h, &export);
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert!(path.is_file());
+    assert!(std::sync::Arc::ptr_eq(&treated, &h.app.session.doc));
+    assert_eq!(h.app.session.undo.len(), undo);
+}
+
+/// An agent's `parts.insert` is computed ahead on a copy like its other design changes: building
+/// the part and finding the holes it is seated on took the window thread minutes on a large
+/// assembly. The part is the one the command makes when it runs here, as one undo step.
+#[test]
+fn an_agent_part_insert_computes_ahead() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 30, "height": 10})).unwrap();
+    for x in [15, 45] {
+        h.app.run("solid.hole", json!({"position": [x, 15, 10], "diameter": 6.4})).unwrap();
+    }
+    let params = json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20, "at": [[18.2, 15, 10], [48.2, 15, 10]]});
+    let mut here = h.app.session.scratch();
+    let expected = here.execute("parts.insert", &params).unwrap();
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.preferences.agent_off_thread = true;
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.control_rx = Some(rx);
+    let before = h.app.session.doc.clone();
+    let undo = h.app.session.undo.len();
+    let insert = ask(&tx, "engine.execute", json!({"command": "parts.insert", "params": params}));
+    let view = ask(&tx, "ui.inspect", json!({}));
+    h.frames(1);
+    assert!(view.try_recv().is_ok_and(|r| r["ok"] == true), "the window answers meanwhile");
+    // The worker may already have finished; while it computes, the design is untouched.
+    if h.app.agent_computing().is_some() {
+        assert!(std::sync::Arc::ptr_eq(&before, &h.app.session.doc));
+    }
+    let reply = reply_to(&mut h, &insert);
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(expected["joints"].as_array().map(Vec::len), Some(2), "{expected}");
+    assert_eq!(h.app.session.doc.to_json(), here.doc.to_json());
+    assert_eq!(h.app.session.undo.len(), undo + 1);
 }
 
 /// #4604: measuring the whole design (an inspection measures every body) reads a copy off the
@@ -1123,6 +1241,7 @@ fn a_clearance_check_reads_a_copy_off_the_window_thread() {
     let untimed = |mut v: serde_json::Value| {
         if let Some(o) = v.as_object_mut() {
             o.remove("ms");
+            o.remove("elapsed_ms");
         }
         v
     };
@@ -1139,6 +1258,98 @@ fn a_clearance_check_reads_a_copy_off_the_window_thread() {
     let r = reply_to(&mut h, &interference);
     assert_eq!(untimed(r["result"].clone()), interference_here, "{r}");
     assert!(h.app.control_answering.is_empty());
+}
+
+/// A parameter sweep rebuilds the design once per value, and a machinability check compares every
+/// face of a body with the others: both read a copy, with the answers they give here.
+#[test]
+fn a_parameter_sweep_and_a_machinability_check_read_a_copy_off_the_window_thread() {
+    let (mut h, tx) = agent_harness();
+    h.app.preferences.agent_off_thread = false;
+    h.app.run("parameters.add", json!({"name": "tall", "expression": "5 mm"})).unwrap();
+    h.app
+        .run("solid.box", json!({"corner": [100, 0, 0], "length": 10, "width": 10, "height": "tall", "operation": "new", "body_name": "Tall"}))
+        .unwrap();
+    // The answers but their timing.
+    fn untimed(v: &mut serde_json::Value) {
+        match v {
+            serde_json::Value::Object(o) => {
+                for key in ["ms", "elapsed_ms", "slowest_ms"] {
+                    o.remove(key);
+                }
+                o.values_mut().for_each(untimed);
+            }
+            serde_json::Value::Array(list) => list.iter_mut().for_each(untimed),
+            _ => {}
+        }
+    }
+    let asked = [("inspect.parameter_sweep", json!({"parameter": "tall", "values": [4, "8 mm", 0]})), ("inspect.machinability", json!({}))];
+    let doc = h.app.session.doc.clone();
+    let mut here: Vec<_> = asked.iter().map(|(id, p)| h.app.run(id, p.clone()).unwrap()).collect();
+    here.iter_mut().for_each(untimed);
+    let replies: Vec<_> = asked.iter().map(|(id, p)| ask(&tx, "engine.execute", json!({"command": id, "params": p}))).collect();
+    h.frames(1);
+    assert_eq!(h.app.control_answering.len(), 2, "both read a copy");
+    for (reply, here) in replies.iter().zip(&here) {
+        let r = reply_to(&mut h, reply);
+        let mut there = r["result"].clone();
+        untimed(&mut there);
+        assert_eq!(&there, here, "{r}");
+    }
+    assert!(h.app.control_answering.is_empty());
+    assert!(std::sync::Arc::ptr_eq(&h.app.session.doc, &doc), "the design is left as it was");
+}
+
+/// Prints how long the window draws nothing while an agent sweeps a parameter of a plate with
+/// many holes, and while it checks the plate's machinability: the longest frame until the reply.
+/// Run with `--ignored --nocapture` in a `profiling` build.
+#[test]
+#[ignore = "a measure, not a check"]
+fn bench_the_window_during_an_agents_sweep() {
+    for n in [6, 12] {
+        let (mut h, tx) = agent_harness();
+        let size = 10 * n + 10;
+        h.app.run("parameters.add", json!({"name": "tall", "expression": "5 mm"})).unwrap();
+        h.app
+            .run(
+                "solid.box",
+                json!({"corner": [100, 0, 0], "length": size, "width": size, "height": "tall", "operation": "new", "body_name": "Plate"}),
+            )
+            .unwrap();
+        h.app
+            .run("solid.cylinder", json!({"base": [110, 10, -5], "axis": [0, 0, 1], "radius": 2, "height": 20, "operation": "cut", "name": "Bore"}))
+            .unwrap();
+        h.app
+            .run(
+                "solid.pattern.rectangular",
+                json!({"features": ["Bore"], "dir1": [1, 0, 0], "count1": n, "spacing1": 10, "dir2": [0, 1, 0], "count2": n, "spacing2": 10}),
+            )
+            .unwrap();
+        h.frames(3);
+        for (id, p) in
+            [("inspect.parameter_sweep", json!({"parameter": "tall", "from": 4, "to": 8, "steps": 10})), ("inspect.machinability", json!({}))]
+        {
+            let reply = ask(&tx, "engine.execute", json!({"command": id, "params": p}));
+            let asked = std::time::Instant::now();
+            let mut longest = Duration::ZERO;
+            let answer = loop {
+                let frame = std::time::Instant::now();
+                h.frames(1);
+                longest = longest.max(frame.elapsed());
+                if let Ok(v) = reply.try_recv() {
+                    break v;
+                }
+                std::thread::yield_now();
+            };
+            assert_eq!(answer["ok"], true, "{answer}");
+            println!(
+                "SWEEP holes={} {id} longest_frame_ms={:.1} answered_ms={:.1}",
+                n * n,
+                longest.as_secs_f64() * 1e3,
+                asked.elapsed().as_secs_f64() * 1e3
+            );
+        }
+    }
 }
 
 /// With the preference off (Preferences > AI, the default) an agent's design change runs on the
@@ -1235,6 +1446,250 @@ fn the_window_thread_run_reuses_what_was_computed_ahead() {
     }
 }
 
+/// A block, a boss and a hole all placed by the parameter `len` (60 mm), driven over the control
+/// channel with every design change computed ahead: a change of `len` evaluates every feature.
+fn len_driven() -> (Harness, std::sync::mpsc::Sender<crate::ControlRequest>) {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("parameters.add", json!({"name": "len", "expression": "60 mm"})).unwrap();
+    for (id, p) in [
+        ("solid.box", json!({"length": "len", "width": 20, "height": 10})),
+        ("solid.box", json!({"corner": ["len / 2", 5, 10], "length": 10, "width": 10, "height": 5, "operation": "join"})),
+        ("solid.cylinder", json!({"base": ["len / 2 + 5", 10, -1], "axis": [0, 0, 1], "radius": 2, "height": 20, "operation": "cut"})),
+    ] {
+        h.app.run(id, p).unwrap();
+    }
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.preferences.agent_off_thread = true;
+    h.app.ui.agent_cursor.show = false;
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.control_rx = Some(rx);
+    h.frames(2);
+    (h, tx)
+}
+
+/// An agent's `edit.restore_checkpoint`, sent alone or as a batch's last step, is computed ahead
+/// as an undo is: the copy takes the checkpoint and evaluates the design it goes back to, and the
+/// run on the window thread finds it all, even once the evaluation cache dropped it. The window
+/// thread evaluated the whole design again, and froze for seconds on a large one. The reply (but
+/// for how many features the window thread recomputed or took from the cache), the design and the
+/// history are those of the same request run at once on the window thread.
+#[test]
+fn a_checkpoint_restored_by_an_agent_is_computed_ahead() {
+    // A reply without its times (`ms`, `*_ms`) and without the counts of features the window
+    // thread recomputed or took from the cache (`recomputed`, `restored` of the batch's
+    // `parameters.change`): computed ahead, the window recomputes none, which is the point. The
+    // restore's own `restored` (true) stays.
+    fn comparable(v: &mut serde_json::Value) {
+        match v {
+            serde_json::Value::Object(o) => {
+                o.retain(|k, v| k != "ms" && !k.ends_with("_ms") && !(matches!(k.as_str(), "recomputed" | "restored") && v.is_u64()));
+                o.values_mut().for_each(comparable);
+            }
+            serde_json::Value::Array(list) => list.iter_mut().for_each(comparable),
+            _ => {}
+        }
+    }
+    let restore = |checkpoint: u64| json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": checkpoint}});
+    for batch in [false, true] {
+        let request = |checkpoint: u64| {
+            if batch {
+                let change = json!({"command": "parameters.change", "params": {"name": "len", "expression": "80 mm"}});
+                ("engine.batch", json!({"commands": [change, {"command": "inspect.measure", "params": {}}, restore(checkpoint)]}))
+            } else {
+                ("engine.execute", restore(checkpoint))
+            }
+        };
+        let mut seen = Vec::new();
+        for ahead in [true, false] {
+            let (mut h, tx) = len_driven();
+            let checkpoint = h.app.run("edit.checkpoint", json!({})).unwrap()["checkpoint"].as_u64().unwrap();
+            h.app.run("parameters.change", json!({"name": "len", "expression": "70 mm"})).unwrap();
+            // The same request run at once on the window thread.
+            h.app.preferences.agent_off_thread = ahead;
+            // Nothing of the design it goes back to is left in the cache.
+            *h.app.session.model.cache.lock().unwrap() = Default::default();
+            let doc = h.app.session.doc.clone();
+            let recomputed = h.app.session.model.recomputed;
+            let (method, params) = request(checkpoint);
+            let reply = ask(&tx, method, params);
+            let mut r = if ahead {
+                h.frames(1);
+                assert!(h.app.control_job.is_some(), "batch {batch}: computed ahead");
+                assert!(std::sync::Arc::ptr_eq(&doc, &h.app.session.doc), "batch {batch}: nothing applied while it computes");
+                let mut answered = None;
+                for _ in 0..500 {
+                    // The cache drops everything the evaluation ahead puts there.
+                    *h.app.session.model.cache.lock().unwrap() = Default::default();
+                    h.frames(1);
+                    if let Ok(v) = reply.try_recv() {
+                        answered = Some(v);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let r = answered.expect("answered");
+                assert_eq!(h.app.session.model.recomputed, recomputed, "batch {batch}: nothing computed again on the window thread");
+                r
+            } else {
+                reply_to(&mut h, &reply)
+            };
+            assert_eq!(r["ok"], true, "batch {batch}: {r}");
+            let v = volume(&mut h);
+            let want = 60.0 * 200.0 + 500.0 - std::f64::consts::PI * 4.0 * 15.0;
+            assert!((v - want).abs() < 1.0, "batch {batch}: the design at the checkpoint: {v}");
+            comparable(&mut r);
+            seen.push((r, h.app.session.doc.clone(), h.app.session.undo.len()));
+        }
+        let ((beside, doc, history), (here, twin, twin_history)) = (&seen[0], &seen[1]);
+        assert_eq!(beside, here, "batch {batch}: the same reply");
+        assert!(**doc == **twin, "batch {batch}: the same design");
+        assert_eq!(history, twin_history, "batch {batch}: the same history");
+    }
+}
+
+/// What an agent's `engine.batch` came to on the design [`len_driven`] makes, after a checkpoint
+/// the agent took earlier (`request` is given its id): the reply, without its times and the counts
+/// of features recomputed or taken from the cache, the volume, the design and the history, and
+/// how many features the window thread evaluated running it. `ahead`: the batch is computed ahead
+/// beside the window, and the window thread runs it once the evaluation cache has dropped all of
+/// that; otherwise it runs at once on the window thread.
+fn agent_batch(
+    ahead: bool,
+    request: impl Fn(u64) -> serde_json::Value,
+) -> (serde_json::Value, f64, std::sync::Arc<solidcraft_engine::doc::Document>, usize, usize) {
+    fn comparable(v: &mut serde_json::Value) {
+        match v {
+            serde_json::Value::Object(o) => {
+                o.retain(|k, v| k != "ms" && !k.ends_with("_ms") && !(matches!(k.as_str(), "recomputed" | "restored") && v.is_u64()));
+                o.values_mut().for_each(comparable);
+            }
+            serde_json::Value::Array(list) => list.iter_mut().for_each(comparable),
+            _ => {}
+        }
+    }
+    let (mut h, _tx) = len_driven();
+    h.app.preferences.agent_off_thread = ahead;
+    let checkpoint = h.app.run("edit.checkpoint", json!({})).unwrap()["checkpoint"].as_u64().unwrap();
+    let (req, reply) = crate::ControlRequest::new("engine.batch", request(checkpoint));
+    assert!(req.ticket.take());
+    let doc = h.app.session.doc.clone();
+    let left = h.app.offload_control_into(&h.ctx, req, crate::control_job::JobTarget::App);
+    let recomputed = if ahead {
+        assert!(left.is_none(), "the batch leaves the window thread");
+        assert!(std::sync::Arc::ptr_eq(&doc, &h.app.session.doc), "nothing applied while it computes");
+        h.app.wait_control_job_for_test();
+        // The evaluation cache dropped all the copy computed and the design before the batch: the
+        // window thread finds only what the copy kept.
+        *h.app.session.model.cache.lock().unwrap() = Default::default();
+        let recomputed = h.app.session.model.recomputed;
+        h.app.poll_control_jobs(&h.ctx);
+        h.app.session.model.recomputed - recomputed
+    } else {
+        h.app.run_control(&h.ctx, left.expect("runs at once"));
+        0
+    };
+    let mut r = reply.try_recv().expect("answered");
+    comparable(&mut r);
+    let v = volume(&mut h);
+    (r, v, h.app.session.doc.clone(), h.app.session.undo.len(), recomputed)
+}
+
+/// The volume of the design [`len_driven`] makes with `len` at `len` mm.
+fn len_driven_volume(len: f64) -> f64 {
+    len * 200.0 + 500.0 - std::f64::consts::PI * 4.0 * 15.0
+}
+
+/// #32460: a batch with `rollback` (the default) whose last step fails goes back to the checkpoint
+/// it took before its first step. That restore is computed ahead with the rest: the copy takes the
+/// same checkpoint and goes back to it when the step fails there, so the window thread finds the
+/// design before the batch evaluated and evaluates no feature. It evaluated the whole design again
+/// there, and froze for seconds on a large one. The reply, the design and the history are those of
+/// the batch run at once on the window thread.
+#[test]
+fn a_batch_rolled_back_after_a_failing_step_is_computed_ahead() {
+    let request = |_: u64| {
+        json!({"commands": [
+            {"command": "parameters.change", "params": {"name": "len", "expression": "80 mm"}},
+            {"command": "inspect.measure", "params": {}},
+            {"command": "solid.fillet", "params": {"edges": ["no-such-edge"], "radius": 2}},
+        ]})
+    };
+    let (beside, volume, doc, history, recomputed) = agent_batch(true, request);
+    assert_eq!(beside["ok"], true, "{beside}");
+    assert_eq!(beside["result"]["failed"]["index"], 2, "{beside}");
+    assert_eq!(beside["result"]["rolled_back"], true, "{beside}");
+    assert!((volume - len_driven_volume(60.0)).abs() < 1.0, "the design before the batch: {volume}");
+    assert_eq!(recomputed, 0, "the window thread evaluated no feature");
+    let (here, _, twin, twin_history, _) = agent_batch(false, request);
+    assert_eq!(beside, here, "the same reply");
+    assert!(*doc == *twin, "the same design");
+    assert_eq!(history, twin_history, "the same history");
+}
+
+/// #32460: a batch that takes a checkpoint in a step and goes back to it in a later step has that
+/// restore, and every step after it, computed ahead: the copy takes the batch's own checkpoint
+/// first, then the step's, so the step's gets the id it gets on the window, and the restore finds
+/// it there. The restore failed on the copy, which ended what it computed ahead, and the window
+/// thread evaluated the whole design again for the restore and for each step after it. The reply,
+/// the design and the history are those of the batch run at once on the window thread.
+#[test]
+fn a_checkpoint_taken_and_restored_in_one_batch_is_computed_ahead() {
+    // The batch's own checkpoint (`rollback`) comes after the agent's, then its step's.
+    let request = |earlier: u64| {
+        let len = |expression: &str| json!({"command": "parameters.change", "params": {"name": "len", "expression": expression}});
+        json!({"commands": [
+            {"command": "edit.checkpoint", "params": {}},
+            len("80 mm"),
+            {"command": "inspect.measure", "params": {}},
+            {"command": "edit.restore_checkpoint", "params": {"checkpoint": earlier + 2}},
+            len("70 mm"),
+        ]})
+    };
+    let (beside, volume, doc, history, recomputed) = agent_batch(true, request);
+    assert_eq!(beside["ok"], true, "{beside}");
+    assert_eq!(beside["result"]["completed"], 5, "{beside}");
+    assert_eq!(beside["result"]["results"][3]["restored"], true, "{beside}");
+    assert!((volume - len_driven_volume(70.0)).abs() < 1.0, "the last change on the design at the checkpoint: {volume}");
+    assert_eq!(recomputed, 0, "the window thread evaluated no feature");
+    let (here, _, twin, twin_history, _) = agent_batch(false, request);
+    assert_eq!(beside, here, "the same reply");
+    assert!(*doc == *twin, "the same design");
+    assert_eq!(history, twin_history, "the same history");
+}
+
+/// #32460: a batch that starts with readings answered on a copy of their own, a checkpoint taken
+/// among them, then goes back to that checkpoint in a later step has the restore computed ahead
+/// too: the copy that computes the steps after the readings takes a checkpoint for each one they
+/// took, so the restore finds it there. That copy only moved its next checkpoint id past them: the
+/// restore failed on it, which ended what it computed ahead, and the window thread evaluated the
+/// steps after it. The reply, the design and the history are those of the batch run at once on the
+/// window thread.
+#[test]
+fn a_checkpoint_taken_among_the_first_readings_and_restored_is_computed_ahead() {
+    // The batch's own checkpoint (`rollback`) comes after the agent's, then its step's.
+    let request = |earlier: u64| {
+        let len = |expression: &str| json!({"command": "parameters.change", "params": {"name": "len", "expression": expression}});
+        json!({"commands": [
+            {"command": "inspect.clearance", "params": {}},
+            {"command": "edit.checkpoint", "params": {}},
+            len("80 mm"),
+            {"command": "edit.restore_checkpoint", "params": {"checkpoint": earlier + 2}},
+            len("70 mm"),
+        ]})
+    };
+    let (beside, volume, doc, history, recomputed) = agent_batch(true, request);
+    assert_eq!(beside["ok"], true, "{beside}");
+    assert_eq!(beside["result"]["completed"], 5, "{beside}");
+    assert_eq!(beside["result"]["results"][3]["restored"], true, "{beside}");
+    assert!((volume - len_driven_volume(70.0)).abs() < 1.0, "the last change on the design at the checkpoint: {volume}");
+    assert_eq!(recomputed, 0, "the window thread evaluated no feature");
+    let (here, _, twin, twin_history, _) = agent_batch(false, request);
+    assert_eq!(beside, here, "the same reply");
+    assert!(*doc == *twin, "the same design");
+    assert_eq!(history, twin_history, "the same history");
+}
+
 fn feature_ids(h: &Harness) -> Vec<u64> {
     h.app.session.doc.features.iter().map(|f| f.id).collect()
 }
@@ -1286,6 +1741,9 @@ fn delete_on_the_selection_checks_off_the_window_thread() {
 fn a_confirmed_delete_runs_with_what_its_check_kept() {
     let mut h = Harness::new();
     h.app.home.open = false;
+    // Include a structural deletion: sketch-only deletes defer later failures to Finish Sketch.
+    let spare = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
     let sk = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
     let side = h.app.run("sketch.line", json!({"points": [[0, 0], [40, 0], [30, 20], [10, 20]], "closed": true})).unwrap()["curves"][0]
         .as_str()
@@ -1296,10 +1754,10 @@ fn a_confirmed_delete_runs_with_what_its_check_kept() {
     for i in 0..3 {
         h.app.run("solid.cylinder", json!({"base": [12 + 6 * i, 8, -1], "radius": 1, "height": 10, "operation": "cut"})).unwrap();
     }
-    h.app.run("timeline.roll_to", json!({"position": 1})).unwrap();
+    h.app.run("timeline.roll_to", json!({"position": 2})).unwrap();
     h.app.run("sketch.edit", json!({"sketch": sk})).unwrap();
     h.app.apply_off_thread = Some(Duration::ZERO);
-    crate::delete::request(&mut h.app, json!({"items": [{"type": "sketch_curve", "id": side}]}));
+    crate::delete::request(&mut h.app, json!({"items": [{"type": "sketch_curve", "id": side}, {"type": "feature", "id": spare}]}));
     assert!(h.app.computing_since().is_some(), "checking");
     until_settled(&mut h);
     let pending = h.app.menu.confirm.clone().expect("what the delete breaks after the marker is confirmed first");
@@ -1310,6 +1768,7 @@ fn a_confirmed_delete_runs_with_what_its_check_kept() {
     assert!(crate::delete::confirm(&mut h.app, true));
     let curves = |h: &Harness| h.app.session.model.state().sketch(sk).map(|s| s.sketch.curves.len()).unwrap_or(0);
     assert_eq!(curves(&h), 3, "deleted");
+    assert!(h.app.session.doc.feature(spare).is_none(), "the structural item is deleted too");
     assert_eq!(kept.len(), built, "the delete built nothing the check had not kept");
 }
 
@@ -1481,7 +1940,7 @@ fn a_batch_the_cursor_acts_out_computes_nothing_on_the_window_thread() {
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn plugin_package_for_worker_test(tag: &str) -> std::path::PathBuf {
-    let root = std::env::temp_dir().join(format!("solidcraft-plugin-worker-{}-{tag}", std::process::id()));
+    let root = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-plugin-worker-{}-{tag}", std::process::id()));
     let dir = root.join("sample");
     std::fs::create_dir_all(&dir).unwrap();
     let (package, version) = solidcraft_engine::plugin::API.rsplit_once('@').unwrap();
@@ -1499,7 +1958,7 @@ fn plugin_package_for_worker_test(tag: &str) -> std::path::PathBuf {
 
 #[test]
 fn design_notifications_coalesce_a_burst_and_preserve_the_latest_token() {
-    let mut session = solidcraft_engine::Session::default();
+    let mut session = solidcraft_engine_app::session();
     let mut events = crate::plugin_events::State::default();
     let initial = session.design_token();
     events.observe(Some(initial), 0.0);
@@ -1546,7 +2005,7 @@ fn linked_file_notifications_retry_and_deliver_without_a_design_edit() {
         },
     );
     let source = root.join("part.sc");
-    let mut part = solidcraft_engine::Session::default();
+    let mut part = solidcraft_engine_app::session();
     part.execute("solid.box", &json!({"length":2,"width":3,"height":4})).unwrap();
     part.execute("file.save", &json!({"path":source})).unwrap();
     let inserted = h.app.session.execute("component.insert_design", &json!({"path":source,"name":"Bracket"})).unwrap();
@@ -1629,6 +2088,33 @@ fn design_notifications_retry_a_failed_worker_spawn_after_the_interval() {
     assert!(app.plugins.events.take_due(0.209).is_none());
     assert_eq!(app.plugins.events.take_due(0.211), Some(Some(token)));
     assert!(app.plugins.events.take_due(1.0).is_none(), "the failed spawn retains one invalidation");
+}
+
+/// The web has no worker threads: the notification runs on the window's frame and is delivered,
+/// rather than failing to spawn and retrying every tenth of a second, which kept the window
+/// repainting at rest.
+#[test]
+fn design_notifications_without_threads_are_delivered_and_come_to_rest() {
+    let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    let ctx = egui::Context::default();
+    crate::plugin_events::observe(&mut app);
+    let token = app.session.design_token();
+    app.now = 0.11;
+    crate::plugin_events::tick_on(&mut app, &ctx, false);
+    assert!(app.plugins.events.take_due(0.11).is_none(), "the notification left the queue");
+    app.now = 0.12;
+    crate::plugin_events::tick_on(&mut app, &ctx, false);
+    assert!(app.plugins.events.take_due(10.0).is_none(), "the answer was taken, nothing to retry");
+    for step in 1..=20 {
+        app.now = 0.12 + f64::from(step) * 0.05;
+        crate::plugin_events::tick_on(&mut app, &ctx, false);
+        assert!(app.plugins.events.take_due(10.0).is_none(), "nothing comes due again at rest ({step})");
+    }
+    assert_eq!(app.session.design_token(), token);
+    app.run("document.metadata.set", json!({"key":"description","value":"An edit"})).unwrap();
+    app.now = 2.0;
+    crate::plugin_events::observe(&mut app);
+    assert_eq!(app.plugins.events.take_due(2.11), Some(Some(app.session.design_token())), "a later edit still notifies");
 }
 
 #[test]
@@ -1726,7 +2212,7 @@ fn design_notifications_observe_undo_redo_document_switch_and_close() {
         events.observe(Some(app.session.design_token()), time);
         assert_eq!(events.take_due(time + 0.11), Some(Some(app.session.design_token())), "{command}");
     }
-    crate::documents::open_tab(&mut app, solidcraft_engine::Session::default()).unwrap();
+    crate::documents::open_tab(&mut app, solidcraft_engine_app::session()).unwrap();
     events.observe(Some(app.session.design_token()), 4.0);
     assert_eq!(events.take_due(4.11), Some(Some(app.session.design_token())));
     let active = app.docs.active;
@@ -1843,6 +2329,55 @@ fn design_notifications_run_on_the_command_worker_and_return_panel_data() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// A listener's time limit is the wall clock in the app, so a busy machine counts against it. In
+/// these tests the harness stops that clock, and the stopped clock goes with the call to the
+/// worker that runs it: the worker's session reads it, and a listener with a 1 ms limit returns its
+/// panel data however busy the machine is.
+#[test]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn a_busy_machine_cannot_stop_a_test_listener_on_the_command_worker() {
+    let mut h = Harness::new();
+    let root = plugin_package_for_worker_test("busy-machine");
+    let dir = root.join("sample");
+    let (package, version) = solidcraft_engine::plugin::API.rsplit_once('@').unwrap();
+    let wat = include_str!("plugin_fixture.wat").replace("PLUGIN_PACKAGE", package).replace("PLUGIN_VERSION", version).replace(
+        "i32.const 0\n    )\n    (data",
+        "i32.const 4 local.get 2 i32.store i32.const 8 local.get 3 i32.store i32.const 0\n    )\n    (data",
+    );
+    std::fs::write(dir.join("plugin.wasm"), wat::parse_str(wat).unwrap()).unwrap();
+    std::fs::write(
+        dir.join("plugin.json"),
+        json!({
+            "id":"sample","name":"Worker sample","version":"1","capabilities":["commands@0.1","design@0.1"],
+            "runtime":{"module":"plugin.wasm","entries":[{"name":"refresh","effect":"read"}],"commands":[],
+                "listeners":[{"entry":"refresh","on":["design.changed"]}],"limits":{"fuel":1000000,"memory_mib":16,"deadline_ms":1}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let inspected = h.app.session.execute("plugin.inspect", &json!({"path":dir})).unwrap();
+    h.app.session.plugin_state.grants.insert(
+        "sample".into(),
+        solidcraft_engine::plugin::Grants { package_hash: Some(inspected["approval"].as_str().unwrap().into()), ..Default::default() },
+    );
+    h.app.preferences.plugin_grants.clone_from(&h.app.session.plugin_state.grants);
+    h.app.now = 1.0;
+    crate::plugin_events::observe(&mut h.app);
+    h.app.now = 1.11;
+    let mut worker_clock_stopped = None;
+    crate::plugin_events::tick_with_spawner_for_test(&mut h.app, &h.ctx, |scratch, _| {
+        worker_clock_stopped = Some(scratch.plugin_state.time_limit_clock_stopped());
+        None
+    });
+    assert_eq!(worker_clock_stopped, Some(true), "the listener's worker reads the harness's stopped clock");
+    h.app.now = 1.22;
+    crate::plugin_events::tick(&mut h.app, &h.ctx);
+    crate::plugin_events::drain(&mut h.app).unwrap();
+    assert!(h.app.session.plugin_state.listener_failures.is_empty(), "{:?}", h.app.session.plugin_state.listener_failures);
+    assert_eq!(h.app.session.plugin_state.listener_data.get("sample.refresh"), Some(&json!({"design":h.app.session.design_token()})));
+    let _ = std::fs::remove_dir_all(root);
+}
+
 #[test]
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn plugin_execution_is_off_thread_even_with_agent_off_thread_disabled() {
@@ -1861,7 +2396,7 @@ fn plugin_execution_is_off_thread_even_with_agent_off_thread_disabled() {
     assert_eq!(h.app.session.plugin_state.packages.get("sample"), Some(&path), "async inspection registers namespaced entries");
     assert_eq!(
         h.app.run("PLUGIN.RUN", json!({"path":path,"approval":inspected["approval"],"entry":"make"})).unwrap_err(),
-        h.app.tr("ui.plugin_standalone")
+        h.app.tr_by_id("ui.plugin_standalone")
     );
     let (release, gate) = std::sync::mpsc::channel();
     h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
@@ -1961,6 +2496,33 @@ fn a_plugin_result_is_discarded_after_design_or_selection_changes() {
     }
 }
 
+/// #30451: a run that the worker refuses because the design moved on before it started answers
+/// `stale_revision` and leaves the plugin's last recorded failure as it was.
+#[test]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn a_plugin_run_the_worker_refuses_as_stale_keeps_the_last_failure() {
+    let (mut h, tx) = agent_harness();
+    let root = plugin_package_for_worker_test("stale-at-worker");
+    let manifest_path = root.join("sample/plugin.json");
+    let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+    manifest["capabilities"] = json!(["commands@0.1", "design@0.1"]);
+    std::fs::write(manifest_path, manifest.to_string()).unwrap();
+    let path = root.join("sample").to_string_lossy().into_owned();
+    let inspected = h.app.run("plugin.inspect", json!({"path":path})).unwrap();
+    let expected = h.app.session.design_token();
+    // The design moves on before the run is asked for: the worker's copy refuses it.
+    h.app.run("solid.box", json!({"length":2,"width":2,"height":2,"corner":[100,100,100]})).unwrap();
+    h.app.session.plugin_state.run_failures.record("sample", "make", "an earlier trap");
+    let earlier = h.app.session.plugin_state.run_failures.get("sample").cloned();
+    let params = json!({"path":path,"approval":inspected["approval"],"entry":"make","expected_design":expected});
+    let reply = reply_to(&mut h, &ask(&tx, "engine.execute", json!({"command":"plugin.run","params":params})));
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert_eq!(reply["kind"], "stale_revision", "{reply}");
+    assert_eq!(reply["expected"], json!(expected), "{reply}");
+    assert_eq!(h.app.session.plugin_state.run_failures.get("sample").cloned(), earlier, "a stale refusal is not a failed run");
+    let _ = std::fs::remove_dir_all(root);
+}
+
 #[test]
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn cancelling_a_plugin_worker_answers_stopped_without_adopting_its_result() {
@@ -2017,7 +2579,7 @@ fn plugin_commands_in_batches_and_scripts_are_refused_before_an_earlier_edit() {
             );
             let key = if command.eq_ignore_ascii_case("plugin.run") { "ui.plugin_standalone" } else { "ui.plugin_management_standalone" };
             assert_eq!(reply["ok"], false, "{method}: {reply}");
-            assert_eq!(reply["error"], h.app.tr(key), "{method}: {reply}");
+            assert_eq!(reply["error"], h.app.tr_by_id(key), "{method}: {reply}");
             assert_eq!(h.app.session.doc.to_json(), before, "{method}: {command}");
             assert!(h.app.session.undo.is_empty());
             assert_eq!(std::fs::read_to_string(package.join("keep.txt")).unwrap(), "removal must never reach this folder");
@@ -2038,7 +2600,7 @@ fn plugin_preflight_checks_namespaced_calls_after_ten_thousand_steps() {
     steps[0] = json!({"command":"solid.box","params":{"length":2,"width":3,"height":4}});
     steps.push(json!({"command":"sample.make","params":{"approval":inspected["approval"]}}));
     let (reply, _) = h.call_queued("engine.script", json!({"commands":steps}));
-    assert_eq!(reply["error"], h.app.tr("ui.plugin_standalone"), "{reply}");
+    assert_eq!(reply["error"], h.app.tr_by_id("ui.plugin_standalone"), "{reply}");
     assert_eq!(h.app.session.doc.to_json(), before);
     assert!(h.app.session.undo.is_empty());
     let _ = std::fs::remove_dir_all(root);
@@ -2058,7 +2620,7 @@ fn plugin_inspections_reject_another_session_and_older_results() {
         assert_eq!(h.app.control_answering.len(), 1);
         h.app.apply_gate = None;
         let newer_root = if context == "tab" {
-            crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
+            crate::documents::open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
             None
         } else {
             let newer_root = plugin_package_for_worker_test(&format!("inspect-new-{context}"));
@@ -2073,7 +2635,7 @@ fn plugin_inspections_reject_another_session_and_older_results() {
         release.send(()).unwrap();
         let reply = reply_to(&mut h, &first);
         assert_eq!(reply["ok"], false, "{reply}");
-        assert_eq!(reply["error"], h.app.tr("ui.plugin_context_changed"));
+        assert_eq!(reply["error"], h.app.tr_by_id("ui.plugin_context_changed"));
         if let Some(newer_root) = newer_root {
             assert_eq!(h.app.session.plugin_state.packages["sample"], newer_root.join("sample").to_string_lossy());
             let _ = std::fs::remove_dir_all(newer_root);
@@ -2146,7 +2708,7 @@ fn stopping_a_plugin_at_the_window_warns_about_possible_file_writes() {
 
 #[test]
 fn cancelled_plugin_display_warmup_leaves_parallel_body_meshes_cold() {
-    let mut session = solidcraft_engine::Session::default();
+    let mut session = solidcraft_engine_app::session();
     for i in 0..17 {
         session.execute("solid.box", &json!({"length":1,"width":1,"height":1,"corner":[i*3,0,0]})).unwrap();
     }
@@ -2183,20 +2745,27 @@ fn accepted_plugin_sketch_exits_clear_the_window_tool() {
             "(func $open i32.const 2048 i32.const 11 i32.const 3072 i32.const {} i32.const 0 call $run)\n    (func $execute",
             open_args.len()
         );
-        let wat = include_str!("../../engine/src/plugin/fixture.wat")
-            .replace("__PACKAGE__", package)
-            .replace("__VERSION__", version)
-            .replace("call $box\n      call $box", "call $open\n      call $box")
-            .replacen("(func $execute (;3;)", &format!("{open} (;3;)"), 1)
-            .replace("file.export", "sketch.edit")
-            .replacen("    (@producers", &format!("    (data (i32.const 3072) \"{}\")\n    (@producers", open_args.replace('"', r"\22")), 1)
-            .replace(
-                "i32.const 9\n      i32.const 1024\n      i32.const 33",
-                &format!("i32.const {}\n      i32.const 1024\n      i32.const 2", command.len()),
-            )
-            .replace("solid.box", command)
-            .replace(r#"{\22length\22:2,\22width\22:3,\22height\22:4}"#, "{}");
-        std::fs::write(path.join("plugin.wasm"), wat::parse_str(wat).unwrap()).unwrap();
+        let fixture = include_str!("../../engine/src/plugin/fixture.wat").replace("\r\n", "\n");
+        let component = |source: &str| {
+            let wat = source
+                .replace("\r\n", "\n")
+                .replace("__PACKAGE__", package)
+                .replace("__VERSION__", version)
+                .replace("call $box\n      call $box", "call $open\n      call $box")
+                .replacen("(func $execute (;3;)", &format!("{open} (;3;)"), 1)
+                .replace("file.export", "sketch.edit")
+                .replacen("    (@producers", &format!("    (data (i32.const 3072) \"{}\")\n    (@producers", open_args.replace('"', r"\22")), 1)
+                .replace(
+                    "i32.const 9\n      i32.const 1024\n      i32.const 33",
+                    &format!("i32.const {}\n      i32.const 1024\n      i32.const 2", command.len()),
+                )
+                .replace("solid.box", command)
+                .replace(r#"{\22length\22:2,\22width\22:3,\22height\22:4}"#, "{}");
+            wat::parse_str(wat).unwrap()
+        };
+        let wasm = component(&fixture);
+        assert_eq!(component(&fixture.replace('\n', "\r\n")), wasm, "fixture line endings must not change the invoked command");
+        std::fs::write(path.join("plugin.wasm"), wasm).unwrap();
         let mut manifest: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path.join("plugin.json")).unwrap()).unwrap();
         manifest["runtime"]["commands"] = json!(["sketch.edit", command]);
         std::fs::write(path.join("plugin.json"), manifest.to_string()).unwrap();
@@ -2331,6 +2900,348 @@ fn the_summary_row_stays_above_the_waiting_rows_when_one_unfolds() {
     let live: Vec<_> = shown.iter().filter(|r| r.0.starts_with("agent:held:") && r.0 != "agent:held:more" && r.2).collect();
     let places: Vec<_> = live.iter().map(|r| r.1.split('.').next().unwrap().to_string()).collect();
     assert_eq!(places, (1..=MAX_WAITING_SHOWN).map(|n| n.to_string()).collect::<Vec<_>>(), "in queue order: {shown:?}");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn form_validation_harness(prepared: bool) -> (Harness, std::sync::Arc<solidcraft_engine::forms_prototype::validation::Input>) {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.session.execute("form.prototype.create", &json!({"primitive":"face","dimensions":[8,8,1],"segments":[1,1,1],"levels":0})).unwrap();
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.preferences.agent_off_thread = false;
+    let input = std::sync::Arc::new(solidcraft_engine::forms_prototype::validation::Input::capture(&h.app.session).unwrap());
+    if prepared {
+        crate::forms_prototype::install_validation_input_for_test(&mut h.app, input.clone());
+    }
+    (h, input)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn request_form_validation(h: &mut Harness, method: &str, params: serde_json::Value) -> std::sync::mpsc::Receiver<serde_json::Value> {
+    let (req, reply) = crate::ControlRequest::new(method, params);
+    assert!(h.app.offload_control(&egui::Context::default(), req).is_none());
+    reply
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn form_cad_control_reads_pin_the_prepared_input_without_waiting_or_mutating_later_edits() {
+    let (mut h, input) = form_validation_harness(true);
+    let expected =
+        serde_json::to_value(input.check(&solidcraft_engine::schema::forms_prototype::Validate { tolerance: Some(0.01) }).unwrap()).unwrap();
+    h.app.apply_off_thread = Some(Duration::from_secs(10));
+    let reply = request_form_validation(
+        &mut h,
+        "engine.execute",
+        json!({"command":"form.prototype.validate","params":{"tolerance":0.01},"param_check":"strict"}),
+    );
+    assert_eq!(h.app.control_answering.len(), 1, "the special read never consumes within_wait, even if already completed");
+    assert!(h.app.control_form_validation.is_empty());
+    let p = h.app.session.forms_prototype.as_ref().unwrap().control_positions()[0];
+    h.app.session.execute("form.prototype.set_vertices", &json!({"vertices":[0],"positions":[[p.x,p.y,p.z+1.0]]})).unwrap();
+    let edited = solidcraft_engine::recovery::capture_bytes(&h.app.session).unwrap();
+    h.app.finish_control_answers_for_test().unwrap();
+    let answer = reply.recv().unwrap();
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert_eq!(answer["param_check"], "strict");
+    assert_eq!(answer["result"], expected, "an immutable old read is allowed to finish after a later edit");
+    assert_eq!(solidcraft_engine::recovery::capture_bytes(&h.app.session).unwrap(), edited);
+    assert_eq!(h.app.session.param_check, solidcraft_engine::schema::ParamCheck::Off);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn form_cad_control_waiting_preparation_refuses_changed_sources_documents_and_producer_errors() {
+    for case in 0..3 {
+        let (mut h, input) = form_validation_harness(false);
+        let reply =
+            request_form_validation(&mut h, "command", json!({"id":"form.prototype.validate","params":{"tolerance":0.01},"param_check":"warn"}));
+        assert_eq!(h.app.control_form_validation.len(), 1);
+        assert!(h.app.control_answering.is_empty());
+        match case {
+            0 => {
+                let p = h.app.session.forms_prototype.as_ref().unwrap().control_positions()[0];
+                h.app.session.execute("form.prototype.set_vertices", &json!({"vertices":[0],"positions":[[p.x,p.y,p.z+1.0]]})).unwrap();
+            }
+            1 => {
+                h.app.session = solidcraft_engine_app::session();
+                h.app
+                    .session
+                    .execute("form.prototype.create", &json!({"primitive":"face","dimensions":[8,8,1],"segments":[1,1,1],"levels":0}))
+                    .unwrap();
+            }
+            _ => {}
+        }
+        let stamp = solidcraft_engine::forms_prototype::validation::Stamp::current(&h.app.session).unwrap();
+        let before = solidcraft_engine::recovery::capture_bytes(&h.app.session).unwrap();
+        h.app.advance_form_validation_for_test(Some(&stamp), Some(&input), (case == 2).then_some("producer stopped"));
+        let answer = reply.recv().unwrap();
+        assert_eq!(answer["ok"], false, "case {case}: {answer}");
+        assert_eq!(answer["param_check"], "warn");
+        assert!(answer["error"].as_str().unwrap().contains(if case == 2 { "producer stopped" } else { "source changed" }));
+        assert!(h.app.control_form_validation.is_empty());
+        assert!(h.app.control_answering.is_empty());
+        assert_eq!(solidcraft_engine::recovery::capture_bytes(&h.app.session).unwrap(), before);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn form_cad_control_waiting_for_slots_keeps_the_original_ready_arc_and_ui_requests_answer() {
+    let (mut h, input) = form_validation_harness(true);
+    let expected =
+        serde_json::to_value(input.check(&solidcraft_engine::schema::forms_prototype::Validate { tolerance: Some(0.01) }).unwrap()).unwrap();
+    let held: Vec<_> = (0..4).map(|_| h.app.hold_form_answer_for_test(None)).collect();
+    let count = std::sync::Arc::strong_count(&input);
+    let reply = request_form_validation(&mut h, "engine.execute", json!({"command":"form.prototype.validate","params":{"tolerance":0.01}}));
+    assert_eq!(h.app.control_answering.len(), 4);
+    assert_eq!(h.app.control_form_validation.len(), 1);
+    assert!(std::sync::Arc::strong_count(&input) > count, "the awaiting read owns its prepared source");
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.control_rx = Some(rx);
+    let inspect = ask(&tx, "ui.inspect", json!({}));
+    h.frames(1);
+    assert_eq!(inspect.try_recv().unwrap()["ok"], true, "inspection answers while all answer slots are held");
+    assert_eq!(h.app.control_form_validation.len(), 1);
+    h.app.session.execute("form.prototype.close", &json!({})).unwrap();
+    let after = solidcraft_engine::recovery::capture_bytes(&h.app.session).unwrap();
+    for (done, _) in held {
+        done.send(Some(json!({"ok":true}))).unwrap();
+    }
+    h.app.finish_control_answers_for_test().unwrap();
+    h.app.advance_form_validation_for_test(None, None, None);
+    assert_eq!(h.app.control_answering.len(), 1, "a captured read does not retarget or refuse a later document");
+    h.app.finish_control_answers_for_test().unwrap();
+    let answer = reply.recv().unwrap();
+    assert_eq!(answer["result"], expected);
+    assert!(answer.get("param_check").is_none());
+    assert_eq!(solidcraft_engine::recovery::capture_bytes(&h.app.session).unwrap(), after);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn form_cad_control_awaiting_queue_is_bounded_and_cancelled_chats_never_launch() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let (mut h, input) = form_validation_harness(true);
+    let held: Vec<_> = (0..4).map(|_| h.app.hold_form_answer_for_test(None)).collect();
+    let turn = Arc::new(AtomicBool::new(true));
+    let mut replies = Vec::new();
+    for _ in 0..256 {
+        let (mut req, reply) = crate::ControlRequest::new("engine.execute", json!({"command":"form.prototype.validate","params":{}}));
+        req.chat_turn = Some(turn.clone());
+        assert!(h.app.offload_control(&egui::Context::default(), req).is_none());
+        replies.push(reply);
+    }
+    let overflow = request_form_validation(&mut h, "command", json!({"command":"form.prototype.validate","params":{},"param_check":"strict"}));
+    let answer = overflow.recv().unwrap();
+    assert_eq!(answer["ok"], false);
+    assert_eq!(answer["param_check"], "strict");
+    assert!(answer["error"].as_str().unwrap().contains("maximum 256"));
+    assert_eq!(h.app.control_form_validation.len(), 256);
+    assert_eq!(h.app.control_answering.len(), 4);
+    turn.store(false, Ordering::Relaxed);
+    let stamp = solidcraft_engine::forms_prototype::validation::Stamp::current(&h.app.session).unwrap();
+    h.app.advance_form_validation_for_test(Some(&stamp), Some(&input), None);
+    assert!(h.app.control_form_validation.is_empty());
+    for reply in replies {
+        assert_eq!(reply.recv().unwrap(), crate::control::cancelled_chat_response());
+    }
+    assert_eq!(h.app.control_answering.len(), 4, "none of the dropped chat reads starts a worker");
+    for (done, _) in held {
+        done.send(Some(json!({"ok":true}))).unwrap();
+    }
+    h.app.finish_control_answers_for_test().unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn form_cad_control_ticket_cancellation_drops_a_waiting_read() {
+    let (mut h, input) = form_validation_harness(true);
+    let held: Vec<_> = (0..4).map(|_| h.app.hold_form_answer_for_test(None)).collect();
+    let (req, reply) = crate::ControlRequest::new("engine.execute", json!({"command":"form.prototype.validate","params":{}}));
+    let ticket = req.ticket.clone();
+    assert!(h.app.offload_control(&egui::Context::default(), req).is_none());
+    assert_eq!(h.app.control_form_validation.len(), 1);
+
+    assert_eq!(ticket.cancel(), crate::control_job::Cancel::Stopped { writes_file: false });
+    let stamp = solidcraft_engine::forms_prototype::validation::Stamp::current(&h.app.session).unwrap();
+    h.app.advance_form_validation_for_test(Some(&stamp), Some(&input), None);
+    assert!(h.app.control_form_validation.is_empty());
+    assert_eq!(h.app.control_answering.len(), 4);
+    let cancelled = reply.try_recv().unwrap();
+    assert_eq!(cancelled["stopped"], true);
+    assert!(!cancelled["error"].as_str().unwrap().contains("file"));
+
+    for (done, _) in held {
+        done.send(Some(json!({"ok":true}))).unwrap();
+    }
+    h.app.finish_control_answers_for_test().unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn cancelled_form_cad_control_workers_drain_before_releasing_their_answer_slots() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let (mut h, _) = form_validation_harness(true);
+    let turn = Arc::new(AtomicBool::new(true));
+    let held: Vec<_> = (0..4).map(|_| h.app.hold_form_answer_for_test(Some(turn.clone()))).collect();
+    turn.store(false, Ordering::Relaxed);
+    let ctx = egui::Context::default();
+    h.app.poll_control_jobs(&ctx);
+    for (_, reply) in &held {
+        assert_eq!(reply.recv().unwrap(), crate::control::cancelled_chat_response());
+    }
+    h.app.poll_control_jobs(&ctx);
+    for (_, reply) in &held {
+        assert!(reply.try_recv().is_err(), "a chat cancellation is answered once");
+    }
+    assert_eq!(h.app.control_answering.len(), 4, "cancelled CPU jobs still own the four slots");
+    let reply = request_form_validation(&mut h, "engine.execute", json!({"command":"form.prototype.validate","params":{"tolerance":0.01}}));
+    assert_eq!(h.app.control_form_validation.len(), 1);
+    for (done, _) in held {
+        done.send(Some(json!({"ok":true}))).unwrap();
+    }
+    h.app.poll_control_jobs(&ctx);
+    assert!(h.app.control_form_validation.is_empty());
+    assert_eq!(h.app.control_answering.len(), 1);
+    h.app.finish_control_answers_for_test().unwrap();
+    assert_eq!(reply.recv().unwrap()["ok"], true);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn form_cad_control_spawn_failure_and_scope_metadata_errors_never_run_synchronously() {
+    let (mut h, _) = form_validation_harness(true);
+    let held: Vec<_> = (0..4).map(|_| h.app.hold_form_answer_for_test(None)).collect();
+    let before = solidcraft_engine::recovery::capture_bytes(&h.app.session).unwrap();
+    let root = h.dir.to_string_lossy().into_owned();
+    let reply = request_form_validation(
+        &mut h,
+        "command",
+        json!({"command":"form.prototype.validate","params":{},"allow_paths":[root],"param_check":"warn"}),
+    );
+    for (done, _) in held {
+        done.send(Some(json!({"ok":true}))).unwrap();
+    }
+    h.app.finish_control_answers_for_test().unwrap();
+    let scope = h.app.fail_form_validation_spawn_for_test().unwrap().unwrap();
+    assert!(scope.check(&root).is_ok(), "the original validated folder scope reaches the launcher");
+    let answer = reply.recv().unwrap();
+    assert_eq!(answer["ok"], false);
+    assert_eq!(answer["param_check"], "warn");
+    assert!(answer["error"].as_str().unwrap().contains("could not start"));
+    assert!(h.app.control_answering.is_empty());
+    assert!(h.app.control_form_validation.is_empty());
+    for (params, text) in [
+        (json!({"command":"form.prototype.validate","params":{},"allow_paths":false,"param_check":"strict"}), "allow_paths"),
+        (json!({"command":"form.prototype.validate","params":{},"allow_paths":false,"param_check":"loud"}), "param_check"),
+    ] {
+        let reply = request_form_validation(&mut h, "engine.execute", params).recv().unwrap();
+        assert_eq!(reply["ok"], false);
+        assert!(reply["error"].as_str().unwrap().contains(text));
+        assert!(reply.get("param_check").is_none(), "metadata errors match control::handle before dispatch_checked");
+    }
+    assert_eq!(solidcraft_engine::recovery::capture_bytes(&h.app.session).unwrap(), before);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn form_cad_control_checks_keep_canonical_schema_levels_and_headless_compatibility() {
+    use solidcraft_engine::schema::ParamCheck;
+    for (level, params) in [
+        (ParamCheck::Strict, json!({"tolerance":0.01})),
+        (ParamCheck::Strict, json!({"tolerence":0.01})),
+        (ParamCheck::Warn, json!({"tolerence":0.01})),
+        (ParamCheck::Off, json!({"tolerance":"invalid"})),
+    ] {
+        let (mut h, _) = form_validation_harness(true);
+        h.app.session.param_check = level;
+        let canonical = h.app.session.execute("form.prototype.validate", &params);
+        let before = solidcraft_engine::recovery::capture_bytes(&h.app.session).unwrap();
+        let reply = request_form_validation(
+            &mut h,
+            "engine.execute",
+            json!({"command":"form.prototype.validate","params":params,"param_check":level.name()}),
+        );
+        h.app.finish_control_answers_for_test().unwrap();
+        let answer = reply.recv().unwrap();
+        assert_eq!(answer["param_check"], level.name());
+        match canonical {
+            Ok(result) => {
+                assert_eq!(answer["ok"], true);
+                assert_eq!(answer["result"], result);
+            }
+            Err(error) => {
+                assert_eq!(answer["ok"], false);
+                assert_eq!(answer["error"], error.to_string());
+            }
+        }
+        assert_eq!(h.app.session.param_check, level);
+        assert_eq!(solidcraft_engine::recovery::capture_bytes(&h.app.session).unwrap(), before);
+    }
+    let (mut h, _) = form_validation_harness(false);
+    h.app.apply_off_thread = None;
+    let (req, reply) = crate::ControlRequest::new("engine.execute", json!({"command":"form.prototype.validate","params":{"tolerance":0.01}}));
+    let req = h.app.offload_control(&egui::Context::default(), req).expect("headless callers keep the existing direct execution path");
+    h.app.run_control(&egui::Context::default(), req);
+    assert_eq!(reply.recv().unwrap()["ok"], true);
+    assert!(h.app.control_form_validation.is_empty());
+    assert!(h.app.control_answering.is_empty());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn form_cad_control_honours_the_scoped_host_check_once_and_restores_effective_parameters() {
+    use solidcraft_engine::schema::ParamCheck;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    for panic in [false, true] {
+        let (mut h, _) = form_validation_harness(true);
+        let root = h.dir.to_string_lossy().into_owned();
+        let folder = root.clone();
+        let uid = h.app.session.uid;
+        let source = h.app.session.forms_prototype.as_ref().unwrap().source_revision();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let called = calls.clone();
+        h.app.session.set_command_check(Some(Arc::new(move |id, params, session| {
+            called.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(id, "form.prototype.validate");
+            assert_eq!(params, &json!({"tolerance":0.01}));
+            assert_eq!(session.uid, uid);
+            assert_eq!(session.forms_prototype.as_ref().unwrap().source_revision(), source);
+            assert_eq!(session.param_check, ParamCheck::Strict);
+            assert!(solidcraft_engine::io::vfs::current_scope().unwrap().check(&folder).is_ok());
+            if panic {
+                panic!("deliberate host query check panic");
+            }
+            Err("host policy refused this CAD check".into())
+        })));
+        let before = solidcraft_engine::recovery::capture_bytes(&h.app.session).unwrap();
+        let answer = request_form_validation(
+            &mut h,
+            "engine.execute",
+            json!({"command":"form.prototype.validate","params":{"tolerance":0.01},"allow_paths":[root],"param_check":"strict"}),
+        )
+        .recv()
+        .unwrap();
+        assert_eq!(answer["ok"], false);
+        assert_eq!(answer["param_check"], "strict");
+        assert!(answer["error"].as_str().unwrap().contains(if panic { "host's command check failed" } else { "host policy refused" }));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(h.app.session.param_check, ParamCheck::Off);
+        assert!(h.app.control_answering.is_empty());
+        assert!(h.app.control_form_validation.is_empty());
+        assert!(solidcraft_engine::io::vfs::current_scope().is_none());
+        assert_eq!(solidcraft_engine::recovery::capture_bytes(&h.app.session).unwrap(), before);
+    }
 }
 
 /// A plugin run is a row of the operations panel named for the plugin and its entry, and its X
@@ -2519,4 +3430,158 @@ fn an_interference_check_of_a_motion_study_is_read_on_a_copy() {
     let hits = r["result"]["collisions"].as_array().cloned().unwrap_or_default();
     assert_eq!(hits.len(), 1, "{r}");
     assert_eq!((&hits[0]["a"], &hits[0]["first_step"]), (&json!("A:1"), &json!(11.0)), "{r}");
+}
+
+/// #20484: `drawing.view.snapshot`, an automatic drawing's `drawing.scene`, and `drawing.export`
+/// run on a copy off the window thread so large-assembly hidden-line projection does not block the
+/// control channel; `ui.*` answers meanwhile and the replies match running on the window thread.
+#[test]
+fn drawing_snapshot_scene_and_export_answer_on_a_copy_without_blocking_control() {
+    let (mut h, tx) = agent_harness();
+    h.app.run("drawing.create", json!({})).unwrap();
+    h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": [150, 150]})).unwrap();
+
+    let untimed_stats = |mut v: serde_json::Value| {
+        if let Some(stats) = v.pointer_mut("/stats").and_then(serde_json::Value::as_object_mut) {
+            for k in ["prepare_ms", "projection_ms", "occlusion_ms"] {
+                stats.remove(k);
+            }
+        }
+        if let Some(views) = v.pointer_mut("/views").and_then(serde_json::Value::as_array_mut) {
+            for view in views {
+                if let Some(stats) = view.pointer_mut("/stats").and_then(serde_json::Value::as_object_mut) {
+                    for k in ["prepare_ms", "projection_ms", "occlusion_ms"] {
+                        stats.remove(k);
+                    }
+                }
+            }
+        }
+        v
+    };
+
+    let snapshot_here = untimed_stats(h.app.run("drawing.view.snapshot", json!({"view": "front"})).unwrap());
+    let scene_here = untimed_stats(h.app.run("drawing.scene", json!({"sheet": "Sheet 1"})).unwrap());
+    let export_here = untimed_stats(h.app.run("drawing.export", json!({"sheet": "Sheet 1", "format": "svg"})).unwrap());
+
+    let snapshot = ask(&tx, "engine.execute", json!({"command": "drawing.view.snapshot", "params": {"view": "front"}}));
+    let scene = ask(&tx, "engine.execute", json!({"command": "drawing.scene", "params": {"sheet": "Sheet 1"}}));
+    let export = ask(&tx, "engine.execute", json!({"command": "drawing.export", "params": {"sheet": "Sheet 1", "format": "svg"}}));
+    let view = ask(&tx, "ui.inspect", json!({}));
+    h.frames(1);
+    assert!(view.try_recv().is_ok_and(|v| v["ok"] == true), "ui.* answered while drawing commands ran");
+    // `drawing.view.snapshot` and `drawing.scene` run on copies in `control_answering`;
+    // `drawing.export` is dispatched off-thread through `file_load`.
+    assert_eq!(h.app.control_answering.len(), 2, "snapshot and scene answered on copies");
+
+    let r = reply_to(&mut h, &snapshot);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(untimed_stats(r["result"].clone()), snapshot_here);
+    let r = reply_to(&mut h, &scene);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(untimed_stats(r["result"].clone()), scene_here);
+    let r = reply_to(&mut h, &export);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(untimed_stats(r["result"].clone()), export_here);
+    assert!(h.app.control_answering.is_empty());
+}
+
+#[test]
+fn design_notifications_coalesce_changes_during_a_running_listener() {
+    let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    let ctx = egui::Context::default();
+    crate::plugin_events::observe(&mut app);
+    app.now = 0.11;
+    let (send, done) = std::sync::mpsc::channel();
+    let mut reply = None;
+    crate::plugin_events::tick_with_spawner_for_test(&mut app, &ctx, |scratch, _| {
+        assert_eq!(scratch.plugin_state.listener_open_plugins, Some(Default::default()));
+        reply = Some(scratch.plugin_state);
+        Some(done)
+    });
+    for index in 0..3 {
+        app.now = 0.12 + f64::from(index) * 0.01;
+        app.run("document.metadata.set", json!({"key":"description","value":format!("Change {index}")})).unwrap();
+    }
+    app.now = 0.3;
+    crate::plugin_events::tick_with_spawner_for_test(&mut app, &ctx, |_, _| {
+        panic!("an active listener must not spawn another call");
+    });
+    send.send(reply.unwrap()).unwrap();
+    let latest = app.session.design_token();
+    let (send, done) = std::sync::mpsc::channel();
+    crate::plugin_events::tick_with_spawner_for_test(&mut app, &ctx, |scratch, token| {
+        assert_eq!(token, Some(latest));
+        send.send(scratch.plugin_state).unwrap();
+        Some(done)
+    });
+    crate::plugin_events::drain(&mut app).unwrap();
+    app.now = 1.0;
+    crate::plugin_events::tick_with_spawner_for_test(&mut app, &ctx, |_, _| {
+        panic!("the coalesced follow-up must drain the entire burst");
+    });
+}
+
+#[test]
+fn listener_panel_adoption_budgets_the_panels_still_open_at_completion() {
+    use solidcraft_engine::plugin::{PanelPackage, ui};
+    fn package(panels: usize) -> PanelPackage {
+        let mut data = std::collections::BTreeMap::new();
+        for index in 0..panels {
+            let mut panel = ui::PanelData::default();
+            panel.set_data(&[ui::Datum { path: "/text".into(), value: ui::UiValue::Text("x".repeat(900 * 1024)) }]).unwrap();
+            // Leave updates pending: those bytes count before the next rendering frame.
+            data.insert(format!("panel{index}"), panel);
+        }
+        PanelPackage {
+            name: "Budget test".into(),
+            approval: "approved".into(),
+            declarations: ui::Declarations::default(),
+            data,
+            visible: Default::default(),
+            visibility_revision: Default::default(),
+        }
+    }
+    let mut h = Harness::new();
+    for (id, count) in [("a", 8), ("b", 8), ("c", 1)] {
+        h.app.session.plugin_state.panels.insert(id.into(), package(count));
+        h.app
+            .preferences
+            .plugin_grants
+            .insert(id.into(), solidcraft_engine::plugin::Grants { package_hash: Some("approved".into()), ..Default::default() });
+    }
+    let mut result = h.app.session.plugin_state.clone();
+    result.grants = h.app.preferences.plugin_grants.clone();
+    result.panels.insert("a".into(), package(1));
+    result.panels.insert("c".into(), package(8));
+    let all_open = ["a", "b", "c"].into_iter().map(String::from).collect();
+    let candidate = crate::plugin_events::panel_candidate(&h.app, &result, &all_open).unwrap();
+    assert_eq!(candidate.plugin_state.panels, result.panels, "all-open results are adopted unchanged");
+    let before = h.app.session.plugin_state.panels.clone();
+    let remaining = ["b", "c"].into_iter().map(String::from).collect();
+    assert!(crate::plugin_events::panel_candidate(&h.app, &result, &remaining).is_none(), "keeping A's live data would exceed 16 MiB");
+    assert_eq!(h.app.session.plugin_state.panels, before, "rejected candidates publish nothing");
+    // A worker retried with A closed must keep its eight live panels in its budget.
+    result.panels = before.clone();
+    let candidate = crate::plugin_events::panel_candidate(&h.app, &result, &remaining).unwrap();
+    assert_eq!(candidate.plugin_state.panels, before);
+}
+
+/// An agent's `timeline.compute_all` builds the design again from nothing beside the window, and
+/// the run on the window thread takes what that rebuild made: it builds nothing again (the whole
+/// rebuild ran on the window, frozen for seconds, minutes on a large assembly).
+#[test]
+fn compute_all_is_built_beside_the_window_and_not_again_on_it() {
+    let mut direct = block_boss_hole();
+    let want = direct.app.run("timeline.compute_all", json!({})).unwrap();
+    let (mut h, tx) = agent_harness();
+    h.frames(2);
+    let rebuild = ask(&tx, "engine.execute", json!({"command": "timeline.compute_all", "params": {}}));
+    let r = reply_to(&mut h, &rebuild);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(h.app.session.model.recomputed, 0, "nothing built again on the window thread");
+    for key in ["features", "errors"] {
+        assert_eq!(r["result"][key], want[key], "{key}: {r}");
+    }
+    assert_eq!(want["features"], 3, "{want}");
+    assert!((volume(&mut h) - volume(&mut direct)).abs() < 1e-6, "the same design");
 }

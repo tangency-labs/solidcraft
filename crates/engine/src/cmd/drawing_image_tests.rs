@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use serde_json::json;
+use solidcraft_derive::json;
 use solidcraft_geom::paper::MAX_IMAGE_PIXELS;
 use solidcraft_io::vfs::{self, PathScope};
 
@@ -292,11 +292,11 @@ fn a_logo_goes_with_its_block() {
 fn a_logo_travels_in_a_template_file() {
     let bytes = png(16, 16);
     let (dir, file) = on_disk("logo-template", &bytes);
-    let template = dir.join("mine.scdwg").to_string_lossy().into_owned();
+    let template = dir.join("mine.scdwgt").to_string_lossy().into_owned();
     let (mut s, _) = titled();
     s.execute(LOGO, &json!({"cell": "legal_owner", "file": file})).unwrap();
-    // A template is one .scdwg file, its logo a part of it. Asked for as .json, as templates were,
-    // it goes beside that name as .scdwg, and the reply names the file written and the one asked for.
+    // A template is one .scdwgt file, its logo a part of it. Asked for as .json, as templates were,
+    // it goes beside that name as .scdwgt, and the reply names the file written and the one asked for.
     let json = dir.join("mine.json").to_string_lossy().into_owned();
     let saved = s.execute("drawing.template.save", &json!({"path": json})).unwrap();
     assert_eq!((saved["path"].as_str(), saved["renamed_from"].as_str()), (Some(template.as_str()), Some(json.as_str())), "{saved}");
@@ -336,5 +336,128 @@ fn a_logo_travels_in_a_template_file() {
     s.execute("drawing.close", &json!({})).unwrap();
     s.execute("drawing.create", &json!({"template": old})).unwrap();
     assert_eq!(shows(&s), bytes, "the older .json template");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A photo stored turned, with an EXIF orientation, replies the size it shows at, as every viewer
+/// shows it (#19106): quarter turns, mirrored or not, swap its sides; a half turn and none don't.
+#[test]
+fn a_turned_photo_replies_its_shown_size() {
+    let (mut s, sheet) = drawing();
+    for (turn, as_png, pixels) in [(6, false, [16, 32]), (5, false, [16, 32]), (8, true, [16, 32]), (3, false, [32, 16]), (1, true, [32, 16])] {
+        let (dir, file) = on_disk(&format!("turned-{turn}-{as_png}"), &crate::drawing_pictures::tests::photo(turn, as_png));
+        let reply = s.execute(ADD, &json!({"sheet": sheet, "file": file, "rect_mm": RECT})).unwrap();
+        assert_eq!(reply["pixels"], json!(pixels), "orientation {turn}: {reply}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// #19105: a placement, not the underlying shared image file, is a selectable object.
+/// Delete respects the sheet and keeps bytes that another placement still uses.
+#[test]
+fn placed_images_can_be_selected_and_deleted_with_shared_commands() {
+    let (dir, file) = on_disk("selected", &png(32, 32));
+    let (mut s, first) = drawing();
+    s.execute("drawing.sheet.add", &json!({"name":"Other"})).unwrap();
+    let second = ids::encode(s.drawing("test").unwrap().sheets[1].id);
+    let add = |s: &mut Session, sheet: &str| s.execute(ADD, &json!({"sheet":sheet,"file":file,"rect_mm":RECT})).unwrap()["image"].clone();
+    let a = add(&mut s, &first);
+    let b = add(&mut s, &second);
+    let drawing = ids::encode(s.open_drawing.unwrap());
+    let item = |image: &Value| json!({"type":"drawing","drawing":drawing,"object":image});
+    let before = s.doc.clone();
+    let selected = s.execute("select.set", &json!({"items":[item(&a)]})).unwrap();
+    assert_eq!(selected["selected"], 1);
+    assert!(std::sync::Arc::ptr_eq(&before, &s.doc));
+    s.execute("select.all", &json!({"sheet":first})).unwrap();
+    let id_a = ids::decode(a.as_str().unwrap()).unwrap();
+    let id_b = ids::decode(b.as_str().unwrap()).unwrap();
+    // Keep the existing Select All behavior: placed images require explicit selection.
+    assert!(!s.selection.iter().any(|sel| matches!(sel, crate::Sel::Drawing { object, .. } if *object == id_a)));
+    assert!(!s.selection.iter().any(|sel| matches!(sel, crate::Sel::Drawing { object, .. } if *object == id_b)));
+    assert!(std::sync::Arc::ptr_eq(&before, &s.doc));
+    s.execute("select.set", &json!({"items":[item(&a)]})).unwrap();
+    assert!(s.selection.iter().any(|sel| matches!(sel, crate::Sel::Drawing { object, .. } if *object == id_a)));
+    let dry = s.execute("selection.delete", &json!({"items":[item(&a)],"dry_run":true})).unwrap();
+    assert_eq!(dry["images"], json!([a]));
+    assert!(std::sync::Arc::ptr_eq(&before, &s.doc));
+    let gone = s.execute("selection.delete", &json!({"items":[item(&a)]})).unwrap();
+    assert_eq!(gone["images"], json!([a]));
+    let left = s.drawing("test").unwrap();
+    assert!(!left.has_object(id_a) && left.has_object(id_b));
+    assert_eq!((left.sheet_images.len(), left.images.len()), (1, 1));
+    s.execute("selection.delete", &json!({"items":[item(&b)]})).unwrap();
+    assert!(s.drawing("test").unwrap().images.is_empty());
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.drawing("test").unwrap().has_object(id_b));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.drawing("test").unwrap().has_object(id_a));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Explicit shared selection deletes a table and an image together. Its balloon survives,
+/// shared bytes stay on the other sheet, and one Undo/Redo restores the complete drawing.
+#[test]
+fn a_table_and_an_image_delete_together_with_one_undo_step() {
+    let bytes = png(32, 32);
+    let (dir, file) = on_disk("table-and-image-shared-delete", &bytes);
+    let (mut s, _, _, balloon, drawing) = crate::cmd::delete::sheet_objects();
+    let first = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    let table = s.execute("drawing.table.add", &json!({"sheet": first, "kind": "parts_list"})).unwrap()["table"].clone();
+    let table_id = ids::decode(table.as_str().unwrap()).unwrap();
+    s.execute("drawing.balloon.edit", &json!({"balloon": ids::encode(balloon), "set": {"parts_list": table}})).unwrap();
+    s.execute("drawing.sheet.add", &json!({"name": "Other"})).unwrap();
+    let second = ids::encode(s.drawing("test").unwrap().sheets[1].id);
+    let add = |s: &mut Session, sheet: &str| s.execute(ADD, &json!({"sheet": sheet, "file": file, "rect_mm": RECT})).unwrap()["image"].clone();
+    let a = add(&mut s, &first);
+    let b = add(&mut s, &second);
+    let a_id = ids::decode(a.as_str().unwrap()).unwrap();
+    let b_id = ids::decode(b.as_str().unwrap()).unwrap();
+    let before = s.drawing("test").unwrap().clone();
+    assert_eq!((before.tables.len(), before.sheet_images.len(), before.images.len()), (1, 2, 1));
+    assert_eq!(before.balloons.by_id(balloon).unwrap().parts_list, Some(table_id));
+    let kept = before.sheet_images.by_id(b_id).unwrap();
+    let asset = kept.image;
+    assert_eq!(before.sheet_images.by_id(a_id).unwrap().image, asset);
+    assert_eq!(before.images.by_id(asset).unwrap().data.to_vec(), bytes);
+
+    // Choose explicit IDs: this integration check does not decide the Select All default.
+    let item = |object: &Value| json!({"type": "drawing", "drawing": ids::encode(drawing), "object": object});
+    let items = json!([item(&table), item(&a)]);
+    s.execute("select.set", &json!({"items": items})).unwrap();
+    assert_eq!(s.selection.len(), 2);
+    let (doc, selection, undo, redo) = (s.doc.clone(), s.selection.clone(), s.undo.len(), s.redo.len());
+    let dry = s.execute("selection.delete", &json!({"items": items, "dry_run": true})).unwrap();
+    assert_eq!(dry["tables"], json!([table]));
+    assert_eq!(dry["images"], json!([a]));
+    assert!(Arc::ptr_eq(&doc, &s.doc));
+    assert_eq!(s.selection, selection);
+    assert_eq!((s.undo.len(), s.redo.len()), (undo, redo));
+
+    let deleted = s.execute("selection.delete", &json!({"items": items})).unwrap();
+    assert_eq!(deleted, dry);
+    assert!(s.selection.is_empty());
+    assert_eq!(s.undo.len(), undo + 1);
+    assert_eq!(s.undo.last().unwrap().part, Some(drawing));
+    assert!(s.redo.is_empty());
+    let after = s.drawing("test").unwrap().clone();
+    assert!(after.tables.by_id(table_id).is_none());
+    assert!(after.sheet_images.by_id(a_id).is_none());
+    assert_eq!(after.sheet_images.by_id(b_id).unwrap(), kept);
+    assert_eq!((after.sheet_images.len(), after.images.len()), (1, 1));
+    assert_eq!(after.images, before.images);
+    assert_eq!(after.balloons.by_id(balloon).unwrap().parts_list, None);
+    assert_eq!(after.views, before.views);
+    assert_eq!(after.dimensions, before.dimensions);
+    after.validate().unwrap();
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.drawing("test").unwrap(), &before);
+    assert_eq!(s.undo.len(), undo);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.drawing("test").unwrap(), &after);
+    assert_eq!(s.undo.len(), undo + 1);
+    assert!(s.redo.is_empty());
+    assert!(s.selection.is_empty());
     std::fs::remove_dir_all(dir).unwrap();
 }
