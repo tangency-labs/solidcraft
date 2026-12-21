@@ -1759,6 +1759,15 @@ pub fn boundary_patch(_boundaries: &[Boundary], _crown: f64, _samples: usize) ->
     refused("boundary patch")
 }
 
+/// The one-face sheet of a planar loop with its middle raised by `crown` times the loop's size
+/// along the loop plane's normal, the sheet's edges kept.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn crown_loop_sheet(_sheet: &Body, _crown: f64) -> Result<Body> {
+    refused("crown loop sheet")
+}
+
 /// A blend surface through `sections`, in order, that leaves the first and the last of them with
 /// the continuity their frames ask for.
 ///
