@@ -1869,3 +1869,45 @@ fn a_kept_freeform_face_leaves_a_drafted_body_refused_as_drafted_before() {
     assert!(listed(&r, "kept_taper").iter().any(|n| n.contains(":side")), "{r}");
     assert!(listed(&r, "drafted").is_empty(), "{r}");
 }
+
+/// #35612 (QA, 12-21): a 40 × 30 × 10 box whose bottom lies 0.01 µm below the parting plane (XY)
+/// stands on it, as one lying exactly on it does: the cut would leave nothing on the lower side
+/// (a sliver under the kernel's tolerance), and was refused as "left nothing on one side". Both
+/// build, to the same volume.
+#[test]
+fn a_box_a_sliver_below_the_parting_plane_stands_on_it() {
+    let mut volumes = Vec::new();
+    for z in [0.0, -1e-5] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "corner": [0, 0, z], "body_name": "B"}));
+        let r = run(&mut s, "solid.parting_draft", json!({"plane": "XY", "angle": 1}));
+        assert_eq!(listed(&r, "drafted").len(), 4, "{z}: {r}");
+        volumes.push(measure(&mut s).0);
+    }
+    // (the sliver itself is 0.012 mm³ of about 12,100)
+    assert!((volumes[0] - volumes[1]).abs() < 1e-5 * volumes[0], "{volumes:?}");
+}
+
+/// #35612 (QA, 12-21): a tube bent a quarter turn (a Ø24 circle revolved 90° about z at 40 mm)
+/// parted on XY through its middle is cut along its core circle: natural draft, as a cylinder
+/// cut through its axis has. It is left alone and its flat ends drafted, where it was refused as
+/// a round that can't follow. A whole ring of it has no wall to draft, and says so, not that it
+/// was drafted before.
+#[test]
+fn a_bent_tube_parted_through_its_middle_has_natural_draft() {
+    let ring = |angle: &str| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Tube"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [40, 0], "radius": 12}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.revolve", json!({"sketch": "Tube", "axis": "Z", "angle": angle, "body_name": "B", "name": "Revolve1"}));
+        s
+    };
+    let mut s = ring("90 deg");
+    let r = run(&mut s, "solid.parting_draft", json!({"plane": "XY", "angle": 1}));
+    assert!(listed(&r, "natural_draft").iter().any(|n| n.starts_with("F2:side")), "{r}");
+    assert_eq!(listed(&r, "drafted").len(), 2, "the two flat ends: {r}");
+    let mut s = ring("360 deg");
+    let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1})).expect_err("refused").to_string();
+    assert!(e.contains("no walls to draft") && !e.contains("drafted before"), "{e}");
+}

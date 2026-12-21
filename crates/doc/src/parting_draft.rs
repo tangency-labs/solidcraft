@@ -1218,8 +1218,33 @@ pub(crate) fn evaluate(
     let input = mb.traced();
 
     // A flat-back pattern: the plane lies on a face; the whole body is drafted away from it.
-    if lo >= -on_plane || hi <= on_plane {
-        let side = if hi > on_plane { 1.0 } else { -1.0 };
+    let mut flat = (lo >= -on_plane || hi <= on_plane).then(|| if hi > on_plane { 1.0 } else { -1.0 });
+    let mut halves = None;
+    if flat.is_none() {
+        let cut = |positive: bool| -> Result<Option<Traced>> { half(&input, &pl, positive) };
+        // The two cuts are independent too: made at the same time.
+        let mut cuts = kernel::map_on_threads(&[true, false], 2, |positive| carried(|| cut(*positive))).into_iter();
+        // a cut that panicked is the kernel's fault, not a refusal of the design
+        let mut next_cut = || {
+            cuts.next()
+                .flatten()
+                .map_or_else(|| Err(DocError::Kernel(kernel::KernelError::Internal("cutting the body at the parting plane panicked".into()))), landed)
+        };
+
+        // A side the cut leaves nothing of holds only a sliver thinner than the kernel's
+        // tolerance (a plane a few hundredths of a micrometre into a flat face, a part tilted by a
+        // rounding): the body stands on the plane, as when it lies exactly on it (#35612 QA).
+        flat = match (next_cut()?, next_cut()?) {
+            (Some(pos), Some(neg)) => {
+                halves = Some((pos, neg));
+                None
+            }
+            (Some(_), None) => Some(1.0),
+            (None, Some(_)) => Some(-1.0),
+            (None, None) => return Err(DocError::Invalid("the parting plane left nothing on one side".into())),
+        };
+    }
+    if let Some(side) = flat {
         let sorted = side_of(&input.body, side, &kept_input)?;
         if !sorted.refused.is_empty() {
             return Err(refusal_error(doc, &mb, &sorted.refused, a, &mb_facts));
@@ -1236,18 +1261,9 @@ pub(crate) fn evaluate(
         return Ok(());
     }
 
-    let cut = |positive: bool| -> Result<Traced> {
-        half(&input, &pl, positive)?.ok_or_else(|| DocError::Invalid("the parting plane left nothing on one side".into()))
+    let Some((pos_cut, neg_cut)) = halves else {
+        return Err(DocError::Kernel(kernel::KernelError::Internal("Parting Draft: no halves and no flat back".into())));
     };
-    // The two cuts are independent too: made at the same time.
-    let mut cuts = kernel::map_on_threads(&[true, false], 2, |positive| carried(|| cut(*positive))).into_iter();
-    // a cut that panicked is the kernel's fault, not a refusal of the design
-    let mut next_cut = || {
-        cuts.next()
-            .flatten()
-            .map_or_else(|| Err(DocError::Kernel(kernel::KernelError::Internal("cutting the body at the parting plane panicked".into()))), landed)
-    };
-    let (pos_cut, neg_cut) = (next_cut()?, next_cut()?);
     // Each side's refusals, as faces of the body before the feature (a face the plane cuts is
     // named once, the worse of its two sides).
     let (pos_sorted, neg_sorted) = (side_of(&pos_cut.body, 1.0, &kept_on(&pos_cut))?, side_of(&neg_cut.body, -1.0, &kept_on(&neg_cut))?);
