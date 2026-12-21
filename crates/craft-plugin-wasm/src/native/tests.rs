@@ -2757,8 +2757,9 @@ fn the_optional_folder_interface_links_and_reads_only_host_approved_roots() {
     assert!(matches!(run(&mut app, &manifest, &component, "make", &json!({})), Err(HostError::PermissionDenied { .. })));
     manifest.optional_capabilities = vec!["folders@0.1".into()];
     assert_eq!(run(&mut app, &manifest, &component, "make", &json!({})).unwrap(), json!({}));
+    // A version this host lacks answers `unsupported`, even with the folder approved.
     manifest.optional_capabilities = vec!["folders@0.2".into()];
-    assert!(matches!(run(&mut app, &manifest, &component, "make", &json!({})), Err(HostError::PermissionDenied { .. })));
+    assert!(matches!(run(&mut app, &manifest, &component, "make", &json!({})), Err(HostError::Unsupported { .. })));
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -3013,9 +3014,14 @@ fn file_aware_hooks_read_optional_user_settings_without_publishing_or_writing() 
     let (app, result) = crate::update_fields(app, &manifest, &storage_importer_dialog_component(USER_SET), "convert", &json!({}), &request);
     assert_eq!(result.unwrap_err(), craft_plugin::read_entry_refusal("user-storage.set"));
     assert_eq!(app.user_data, original);
+    // A version this host lacks answers `unsupported` (variant 7), and the hook carries on.
     manifest.optional_capabilities = vec!["user-storage@0.2".into()];
-    let (_, result) = crate::update_fields(app, &manifest, &component, "convert", &json!({}), &request);
-    assert!(matches!(result, Err(HostError::PermissionDenied { .. })));
+    let unsupported = "i32.const 512 i32.const 5 i32.const 128 call $get
+        i32.const 128 i32.load i32.const 1 i32.ne if unreachable end
+        i32.const 132 i32.load i32.const 7 i32.ne if unreachable end";
+    let (app, result) = crate::update_fields(app, &manifest, &storage_importer_dialog_component(unsupported), "convert", &json!({}), &request);
+    assert_eq!(result.unwrap(), json!({"fields":{}}));
+    assert_eq!(app.user_data, original);
     std::fs::remove_dir_all(root).unwrap();
 }
 
