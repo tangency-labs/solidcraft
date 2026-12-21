@@ -847,7 +847,7 @@ pub fn interpolate_rail_stations(
                     column.push([q.x, q.y, q.z, w]);
                 }
                 let xyz: Vec<[f64; 3]> = column.iter().map(|p| [p[0], p[1], p[2]]).collect();
-                let at = rail_vector_hermite(us, &xyz, local, t)
+                let at = rail_vector_hermite(us, &xyz, &plains, local, t)
                     .ok_or_else(|| invalid("a rail station's control point"))?;
                 let ws: Vec<f64> = column.iter().map(|p| p[3]).collect();
                 let w = rail_hermite(us, &ws, local, t)
@@ -864,7 +864,13 @@ pub fn interpolate_rail_stations(
 }
 
 /// Vector Hermite: every component uses the same coefficients of the section points.
-fn rail_vector_hermite(us: &[f64], ys: &[[f64; 3]], i: usize, t: f64) -> Option<[f64; 3]> {
+fn rail_vector_hermite(
+    us: &[f64],
+    ys: &[[f64; 3]],
+    plains: &[Plain],
+    i: usize,
+    t: f64,
+) -> Option<[f64; 3]> {
     let secant = |a: usize| -> Option<[f64; 3]> {
         let (p, q) = (ys.get(a)?, ys.get(a + 1)?);
         let h = us.get(a + 1)? - us.get(a)?;
@@ -878,16 +884,31 @@ fn rail_vector_hermite(us: &[f64], ys: &[[f64; 3]], i: usize, t: f64) -> Option<
             return secant(s - 1);
         }
         let (dl, dr) = (secant(s - 1)?, secant(s)?);
-        if dl == dr {
-            return Some(dl);
-        }
-        let dot = |a: [f64; 3], b: [f64; 3]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
-        let (ll, lr) = (det::sqrt(dot(dl, dl)), det::sqrt(dot(dr, dr)));
-        if ll == 0.0 || lr == 0.0 || dot(dl, dr) < 0.0 {
-            return Some([0.0; 3]);
-        }
+        // One metric for the entire control polygon: pointwise limiting breaks the
+        // linear tangent constraints at rational curves' internal knots. The polygon
+        // secant lengths are rotation invariant and give every point the same blend.
+        let (left, at, right) = (plains.get(s - 1)?, plains.get(s)?, plains.get(s + 1)?);
         let hl = us.get(s)? - us.get(s - 1)?;
         let hr = us.get(s + 1)? - us.get(s)?;
+        let mut ll = 0.0;
+        let mut lr = 0.0;
+        let mut dot = 0.0;
+        let mut same = true;
+        for ((p, q), r) in left.points.iter().zip(&at.points).zip(&right.points) {
+            let a = (*q - *p) / hl;
+            let b = (*r - *q) / hr;
+            ll += a.dot(a);
+            lr += b.dot(b);
+            dot += a.dot(b);
+            same &= a == b;
+        }
+        if same {
+            return Some(dl);
+        }
+        let (ll, lr) = (det::sqrt(ll), det::sqrt(lr));
+        if ll == 0.0 || lr == 0.0 || dot < 0.0 {
+            return Some([0.0; 3]);
+        }
         let (w1, w2) = (2.0 * hr + hl, hr + 2.0 * hl);
         // Harmonic speed times the weighted average of the two unit directions.
         let denominator = w1 / ll + w2 / lr;
@@ -934,8 +955,6 @@ fn rail_hermite(us: &[f64], ys: &[f64], i: usize, t: f64) -> Option<f64> {
         if dl * dr <= 0.0 {
             return Some(0.0);
         }
-        let hl = us.get(s)? - us.get(s - 1)?;
-        let hr = us.get(s + 1)? - us.get(s)?;
         let (w1, w2) = (2.0 * hr + hl, hr + 2.0 * hl);
         Some((w1 + w2) / (w1 / dl + w2 / dr))
     };
@@ -2771,6 +2790,34 @@ mod tests {
                 }
                 assert!((m[2] - 100.0).abs() < 1e-9);
                 assert!(((a[2] - m[2]) / h - expected_z).abs() < 1e-3);
+            }
+        }
+    }
+
+    /// A common blend must preserve a linear control-polygon constraint even
+    /// when its points have different secant lengths (as at ellipse quadrant joins).
+    #[test]
+    fn rail_stations_preserve_control_polygon_tangent_constraints() {
+        let sections: Vec<Vec<SectionCurve>> = [(0.0, 1.0), (10.0, 3.0), (30.0, 2.0)]
+            .into_iter()
+            .map(|(z, scale)| {
+                vec![SectionCurve {
+                    degree: 2,
+                    knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                    points: vec![
+                        [0.0, 0.0, z, 1.0],
+                        [scale, 0.0, z, 1.0],
+                        [2.0 * scale, 0.0, z, 1.0],
+                    ],
+                }]
+            })
+            .collect();
+        for step in 0..=100 {
+            let v = f64::from(step) / 100.0;
+            let station = interpolate_rail_stations(&sections, &[0.0, 0.5, 1.0], v).unwrap();
+            let points = &station[0].points;
+            for c in 0..3 {
+                assert!((points[0][c] + points[2][c] - 2.0 * points[1][c]).abs() < 1e-12);
             }
         }
     }
