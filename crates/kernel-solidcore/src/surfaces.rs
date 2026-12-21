@@ -5244,7 +5244,9 @@ mod tests {
         let kept = open.history().unwrap();
         assert!(kept.faces.iter().all(|f| f.change == Change::Kept));
         let t = tube.record();
-        let on_axis = |r: &Brep, e: &b::Edge| e.vertices.iter().all(|&v| v3(r.vertices[v as usize].point).x.abs() < 1e-9 && v3(r.vertices[v as usize].point).y.abs() < 1e-9);
+        let on_axis = |r: &Brep, e: &b::Edge| {
+            e.vertices.iter().all(|&v| v3(r.vertices[v as usize].point).x.abs() < 1e-9 && v3(r.vertices[v as usize].point).y.abs() < 1e-9)
+        };
         let axis = t.edges.iter().position(|e| on_axis(t, e)).unwrap();
         let from: Vec<&[EdgeOrigin]> = (0..r.edges.len()).filter(|&i| on_axis(r, &r.edges[i])).map(|i| kept.edges[i].origins.as_slice()).collect();
         assert_eq!(from, vec![[EdgeOrigin::Edge { operand: 0, edge: axis }].as_slice(); 2]);
