@@ -119,36 +119,11 @@ pub fn design_notifications(session: &mut Session, design: Option<DesignToken>, 
             }
             invoked = true;
             std::sync::Arc::make_mut(&mut session.plugin_state.listener_data).remove(&format!("{id}.{}", listener.entry));
-            let mut scratch = session.scratch();
-            scratch.plugin_state.listener_data = Default::default();
-            scratch.plugin_state.listener_design = Some(design.clone());
-            let mut manifest = package.manifest.clone();
-            let Some(runtime) = manifest.runtime.as_mut() else { continue };
-            // These independent budgets never borrow time/fuel from the action that notified us.
-            runtime.limits.fuel = runtime.limits.fuel.min(FIXED_ENTRY_FUEL);
-            runtime.limits.memory_mib = runtime.limits.memory_mib.min(16);
-            runtime.limits.deadline_ms = runtime.limits.deadline_ms.min(100);
-            runtime.limits.stack_kib = Some(runtime.limits.stack_kib.unwrap_or(512).min(512));
-            runtime.permissions.files.clear();
-            runtime.permissions.command_groups.clear();
-            if let Some(entry) = runtime.entries.iter_mut().find(|entry| entry.name == listener.entry) {
-                // The host supplies the event envelope, independently of user entry inputs.
-                entry.input_schema = json!({"type":"object"});
-            }
             let mut event = json!({"design":design});
             if include_links {
                 event["links"] = json!(links);
             }
-            let invocation = Package {
-                requested_limits: package.requested_limits.clone(),
-                manifest,
-                approval: package.approval.clone(),
-                component: package.component.clone(),
-            };
-            let named = messages::named_fixed_budget(&package.manifest.name, invocation.requested_limits.clone());
-            let result = run_package(&mut scratch, invocation, &listener.entry, &event, None, false)
-                .map_err(named)
-                .and_then(|reply| publish_listener(session, &scratch, &id, &listener.entry, reply.result).map_err(EngineError::from));
+            let result = invoke_listener(session, &package, &id, &listener.entry, design.clone(), &event);
             match result {
                 Ok(()) => {
                     if let Some(failures) = session.plugin_state.listener_entry_failures.get_mut(&id) {
@@ -229,4 +204,137 @@ fn publish_listener(session: &mut Session, scratch: &Session, plugin: &str, entr
         current.data.clone_from(&after.data);
     }
     Ok(())
+}
+
+fn invoke_listener(session: &mut Session, package: &Package, id: &str, entry: &str, design: Option<DesignToken>, event: &Value) -> Result<()> {
+    let mut scratch = session.scratch();
+    scratch.plugin_state.listener_data = Default::default();
+    scratch.plugin_state.listener_design = Some(design);
+    let mut manifest = package.manifest.clone();
+    let runtime = manifest.runtime.as_mut().ok_or_else(|| error("no executable runtime"))?;
+    // These independent budgets never borrow time/fuel from the action that notified us.
+    runtime.limits.fuel = runtime.limits.fuel.min(FIXED_ENTRY_FUEL);
+    runtime.limits.memory_mib = runtime.limits.memory_mib.min(16);
+    runtime.limits.deadline_ms = runtime.limits.deadline_ms.min(100);
+    runtime.limits.stack_kib = Some(runtime.limits.stack_kib.unwrap_or(512).min(512));
+    runtime.permissions.files.clear();
+    runtime.permissions.command_groups.clear();
+    if let Some(entry) = runtime.entries.iter_mut().find(|declared| declared.name == entry) {
+        // The host supplies the event envelope, independently of user entry inputs.
+        entry.input_schema = json!({"type":"object"});
+    }
+    let invocation = Package {
+        requested_limits: package.requested_limits.clone(),
+        manifest,
+        approval: package.approval.clone(),
+        component: package.component.clone(),
+    };
+    let named = messages::named_fixed_budget(&package.manifest.name, invocation.requested_limits.clone());
+    run_package(&mut scratch, invocation, entry, event, None, false)
+        .map_err(named)
+        .and_then(|reply| publish_listener(session, &scratch, id, entry, reply.result).map_err(EngineError::from))
+}
+
+pub(super) fn register_timer(session: &mut Session, ms: u64, entry: &str, repeating: bool) -> craft_plugin::Result<()> {
+    if ms < 250 {
+        return Err(HostError::InvalidInput { field: "timer.ms".into(), reason: "timers need at least 250 ms".into() });
+    }
+    if session.plugin_state.listener_design.is_some() {
+        return Err(HostError::PermissionDenied { permission: "scheduling timers from a listener".into() });
+    }
+    let id = session.plugin_state.ui_caller.clone().ok_or_else(|| HostError::PermissionDenied { permission: "timer needs an open panel".into() })?;
+    if !session.plugin_state.timer_open_plugins.as_ref().is_some_and(|open| open.contains(&id)) {
+        return Err(HostError::PermissionDenied { permission: "timer needs an open panel".into() });
+    }
+    let package =
+        session.plugin_state.panels.get(&id).ok_or_else(|| HostError::PermissionDenied { permission: "timer needs a panel plugin".into() })?;
+    if session.plugin_state.timers.iter().filter(|timer| timer.plugin == id).count() >= 8 {
+        return Err(HostError::LimitExceeded { limit: "at most 8 timers per plugin".into() });
+    }
+    let due_ms = session
+        .plugin_state
+        .timer_now_ms
+        .checked_add(ms)
+        .ok_or_else(|| HostError::InvalidInput { field: "timer.ms".into(), reason: "timer delay is too large".into() })?;
+    session.plugin_state.timers.push(PanelTimer {
+        plugin: id,
+        entry: entry.into(),
+        approval: package.approval.clone(),
+        due_ms,
+        interval_ms: repeating.then_some(ms),
+    });
+    Ok(())
+}
+
+/// Closing the last panel or stopping/replacing a plugin revokes its timers immediately.
+pub fn prune_panel_timers(session: &mut Session) {
+    session.plugin_state.timers.retain(|timer| {
+        !session.disabled_plugins.contains(&timer.plugin)
+            && session.plugin_state.timer_open_plugins.as_ref().is_some_and(|open| open.contains(&timer.plugin))
+            && session.plugin_state.panels.get(&timer.plugin).is_some_and(|package| package.approval == timer.approval)
+            && session.plugin_state.grants.get(&timer.plugin).and_then(|grant| grant.package_hash.as_deref()) == Some(timer.approval.as_str())
+    });
+}
+
+/// Deliver each due timer once, skipping missed intervals rather than building a queue.
+pub fn timer_notifications(session: &mut Session, now_ms: u64) {
+    session.plugin_state.refresh_stored();
+    prune_panel_timers(session);
+    session.plugin_state.timer_now_ms = now_ms;
+    let due = advance_panel_timers(session, now_ms);
+    for timer in due {
+        let result = (|| {
+            let folder = import::package_folders(session)
+                .into_iter()
+                .find(|(id, _)| id == &timer.plugin)
+                .map(|(_, folder)| folder)
+                .ok_or_else(|| error("timer plugin is no longer installed"))?;
+            let package = with_installed(session, &folder, || read_package(&folder))?;
+            if package.approval != timer.approval {
+                return Err(error("timer plugin needs re-approval"));
+            }
+            let entry = package.manifest.runtime.as_ref().and_then(|rt| rt.entries.iter().find(|e| e.name == timer.entry));
+            if !entry.is_some_and(|e| e.effect == craft_plugin::Effect::Read) {
+                return Err(error("timer needs a declared read entry"));
+            }
+            let design = Some(session.design_token());
+            invoke_listener(session, &package, &timer.plugin, &timer.entry, design.clone(), &json!({"design":design}))
+        })();
+        match result {
+            Ok(()) => {
+                if let Some(failures) = session.plugin_state.listener_entry_failures.get_mut(&timer.plugin) {
+                    failures.remove(&timer.entry);
+                    if failures.is_empty() {
+                        session.plugin_state.listener_failures.remove(&timer.plugin);
+                    }
+                }
+            }
+            Err(error) => {
+                session
+                    .plugin_state
+                    .listener_entry_failures
+                    .entry(timer.plugin.clone())
+                    .or_default()
+                    .insert(timer.entry, error.to_string().chars().take(4096).collect());
+                retain_failure(session, timer.plugin, error);
+            }
+        }
+    }
+}
+
+/// Consume due slots once dispatch starts; missed intervals are skipped.
+pub fn advance_panel_timers(session: &mut Session, now_ms: u64) -> Vec<PanelTimer> {
+    let due: Vec<_> = session.plugin_state.timers.iter().filter(|timer| timer.due_ms <= now_ms).cloned().collect();
+    session.plugin_state.timers.retain_mut(|timer| {
+        if timer.due_ms > now_ms {
+            return true;
+        }
+        if let Some(next) = timer.interval_ms.and_then(|ms| now_ms.checked_add(ms)) {
+            timer.due_ms = next;
+            true
+        } else {
+            false
+        }
+    });
+    due
 }

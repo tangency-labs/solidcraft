@@ -3585,3 +3585,24 @@ fn compute_all_is_built_beside_the_window_and_not_again_on_it() {
     assert_eq!(want["features"], 3, "{want}");
     assert!((volume(&mut h) - volume(&mut direct)).abs() < 1e-6, "the same design");
 }
+
+#[test]
+fn panel_timers_are_cancelled_before_dispatch_when_the_panel_is_closed() {
+    let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    let ctx = egui::Context::default();
+    crate::plugin_events::observe(&mut app);
+    app.plugins.events.take_due(0.11);
+    app.session.plugin_state.timers.push(solidcraft_engine::plugin::PanelTimer {
+        plugin: "closed".into(),
+        entry: "refresh".into(),
+        approval: "approved".into(),
+        due_ms: 250,
+        interval_ms: Some(250),
+    });
+    app.now = 1.0;
+    crate::plugin_events::tick_with_spawner_for_test(&mut app, &ctx, |_, _| {
+        panic!("a closed panel cannot dispatch a timer");
+    });
+    assert!(app.session.plugin_state.timers.is_empty());
+    assert_eq!(app.session.plugin_state.timer_now_ms, 1000);
+}

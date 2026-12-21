@@ -14,6 +14,7 @@ struct Job {
     notification: Notification,
     link_snapshot: Arc<BTreeMap<u64, LinkChange>>,
     panels: BTreeMap<String, solidcraft_engine::plugin::PanelPackage>,
+    timers: Vec<solidcraft_engine::plugin::PanelTimer>,
     done: mpsc::Receiver<AppState>,
 }
 
@@ -123,10 +124,15 @@ fn panel_data(app: &mut SolveApp, data: Arc<BTreeMap<String, serde_json::Value>>
 
 /// A closed dock must not keep a plugin listener running in the background.
 fn open_plugins(app: &SolveApp) -> std::collections::BTreeSet<String> {
-    let mut open = std::collections::BTreeSet::new();
+    let mut open = open_panels(app);
     if let Some(plugin) = crate::plugin_workspaces::active_plugin(app) {
         open.insert(plugin.to_owned());
     }
+    open
+}
+
+fn open_panels(app: &SolveApp) -> std::collections::BTreeSet<String> {
+    let mut open = std::collections::BTreeSet::new();
     if let Some(integration) = &app.panel_runtime {
         for panel in app.session.plugin_panels() {
             if crate::plugin_workspaces::panel_allowed(app, &panel.plugin, &panel.panel.id)
@@ -164,7 +170,7 @@ fn completed(app: &mut SolveApp, job: Job, mut state: AppState) {
     // A panel action can change transient data without changing the design token.
     // Re-run against that state rather than overwrite it or exceed the worker's
     // retained-data budget by combining independently checked snapshots.
-    if job.panels != app.session.plugin_state.panels {
+    if job.panels != app.session.plugin_state.panels || job.timers != app.session.plugin_state.timers {
         app.plugins.events.retry(job.notification, app.now);
         return;
     }
@@ -239,7 +245,11 @@ pub(crate) fn tick_on(app: &mut SolveApp, ctx: &egui::Context, threads: bool) {
     tick_with_spawner(app, ctx, |mut scratch, notification| {
         let run = move || {
             let links: Vec<_> = notification.links.into_values().collect();
-            solidcraft_engine::plugin::design_notifications(&mut scratch, notification.token, notification.design_changed, &links);
+            if notification.design_changed || !links.is_empty() {
+                solidcraft_engine::plugin::design_notifications(&mut scratch, notification.token, notification.design_changed, &links);
+            }
+            let now_ms = scratch.plugin_state.timer_now_ms;
+            solidcraft_engine::plugin::timer_notifications(&mut scratch, now_ms);
             scratch.plugin_state
         };
         // Without worker threads (the web) the listeners run here, on the window's frame. A
@@ -282,6 +292,10 @@ fn tick_with_spawner(
     {
         crate::plugins::sync_policy(app);
     }
+    app.session.plugin_state.timer_now_ms = (app.now * 1000.0).max(0.0) as u64;
+    app.session.plugin_state.listener_open_plugins = Some(open_plugins(app));
+    app.session.plugin_state.timer_open_plugins = Some(open_panels(app));
+    solidcraft_engine::plugin::prune_panel_timers(&mut app.session);
     if let Some(job) = app.plugins.events.job.take() {
         match job.done.try_recv() {
             Ok(state) => completed(app, job, state),
@@ -299,7 +313,13 @@ fn tick_with_spawner(
     if app.applying.is_none() && app.deferred.is_none() && app.control_job.is_none() && !app.file_load.busy() {
         observe(app);
         if app.plugins.events.job.is_none()
-            && let Some(notification) = app.plugins.events.take_notification(app.now)
+            && let Some(notification) = app.plugins.events.take_notification(app.now).or_else(|| {
+                app.session.plugin_state.timers.iter().any(|timer| timer.due_ms <= app.session.plugin_state.timer_now_ms).then(|| Notification {
+                    token: Some(app.session.design_token()),
+                    design_changed: false,
+                    links: BTreeMap::new(),
+                })
+            })
         {
             // The worker replaces outputs only for invoked listeners and prunes caches of
             // packages without current approval. Other event subscriptions keep their data.
@@ -307,11 +327,16 @@ fn tick_with_spawner(
             scratch.plugin_state.listener_open_plugins = Some(open_plugins(app));
             let retry = notification.clone();
             if let Some(done) = spawn(scratch, notification) {
+                // Consume the dispatch independently of its output: a stale result or a
+                // disconnected worker must never make a one-shot entry run twice.
+                let now_ms = app.session.plugin_state.timer_now_ms;
+                let _ = solidcraft_engine::plugin::advance_panel_timers(&mut app.session, now_ms);
                 app.plugins.events.job = Some(Job {
                     uid: app.session.uid,
                     notification: retry,
                     link_snapshot: app.session.plugin_state.link_changes.clone(),
                     panels: app.session.plugin_state.panels.clone(),
+                    timers: app.session.plugin_state.timers.clone(),
                     done,
                 });
             } else {
@@ -319,7 +344,7 @@ fn tick_with_spawner(
             }
         }
     }
-    if app.plugins.events.pending.is_some() || app.plugins.events.job.is_some() {
+    if app.plugins.events.pending.is_some() || app.plugins.events.job.is_some() || !app.session.plugin_state.timers.is_empty() {
         ctx.request_repaint_after(std::time::Duration::from_millis(50));
     }
 }
