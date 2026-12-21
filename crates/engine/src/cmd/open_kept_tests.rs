@@ -231,13 +231,15 @@ fn a_design_saved_with_a_hole_to_a_point_near_a_face_keeps_its_saved_hole_and_sa
     crate::wait_for_kept_designs();
 }
 
-/// #6307: `double-mirror-hole-before-6307.sc`, written by the 0.67.1 release CLI (a 60 x 60 x 20
+/// #6307: `double-mirror-hole-before-6307.sc`, written by the 0.69.0 release CLI (a 60 x 60 x 20
 /// Block, a Ø4 x 6 Hole at (10, 10), the Hole mirrored across YZ, then the Hole and that Mirror
-/// mirrored across YZ again). That release drilled each copy's hole from the floor of the other's
-/// bore: two 12 mm holes, 72000 - 96 pi. This build makes them 6 mm (72000 - 48 pi). Only the salt
-/// in the Mirrors' fingerprints has them evaluated again: the design is shown as saved at first,
-/// the rebuild beside the window says Block came out differently and keeps it as saved, and Undo
-/// shows the rebuilt one.
+/// mirrored across YZ again). That release drilled each copy from the floor of the other's bore:
+/// two 12 mm holes, 72000 - 96 pi (CLI measurement). This build makes them 6 mm, 72000 - 48 pi
+/// (geometry). This build's kernel result numbers are higher than that release's, so the file is
+/// evaluated again whatever the salt says; the salt, for a design saved by a build with the same
+/// numbers, is checked by the doc test
+/// `a_mirror_or_pattern_that_replays_a_hole_is_salted_and_one_of_a_box_cut_is_not`. The window shows
+/// the file as saved, says Block came out differently, and Undo shows the rebuilt one.
 #[test]
 fn a_design_saved_with_the_double_mirror_of_a_hole_says_it_came_out_differently() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/double-mirror-hole-before-6307.sc");
