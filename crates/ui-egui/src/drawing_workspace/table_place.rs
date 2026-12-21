@@ -1,5 +1,4 @@
-//! Placing a table on a sheet (#32740): the outline of the parts list or revision table to come
-//! follows the pointer, hung from it by its corner toward the nearest corner of the drawing border's
+//! Placing a parts list on a sheet (#32740): the outline of the table to come follows the pointer, hung from it by its corner toward the nearest corner of the drawing border's
 //! inside (its top left in the upper left of the sheet), and snaps by the rule a dragged table snaps by,
 //! to the same lines ([`crate::drawing_sheet_page::table_snap_lines`]). A click adds the table there,
 //! one `drawing.table.add` and so one undo step; Esc adds nothing. Flush in a corner of the drawing
@@ -30,7 +29,6 @@ use crate::{SolveApp, drawing_sheet_page::OnScreen};
 /// What placing a table works from, made once for the sheet it starts on.
 pub(crate) struct Placing {
     sheet: u64,
-    parts_list: bool,
     /// The new table's size, from the engine's own layout of it.
     size: Vec2,
     /// The drawing border's inside, which anchors a table flush in one of its corners.
@@ -47,13 +45,13 @@ thread_local! {
 impl Placing {
     /// None while the table's words wait for a font, or when the drawing refuses the table (a click
     /// then says why, as `drawing.table.add` does).
-    fn new(app: &SolveApp, drawing: &Drawing, sheet: u64, objects: &[SheetObject], parts_list: bool) -> Option<Placing> {
-        let size = solidcraft_engine::cmd::drawing_table_new_size(&app.session, sheet, parts_list).ok().flatten()?;
+    fn new(app: &SolveApp, drawing: &Drawing, sheet: u64, objects: &[SheetObject]) -> Option<Placing> {
+        let size = solidcraft_engine::cmd::drawing_table_new_size(&app.session, sheet).ok().flatten()?;
         #[cfg(test)]
         MADE.with(|made| made.set(made.get() + 1));
         let space = drawing.sheets.iter().find(|record| record.id == sheet).and_then(|record| record.drawing_space().ok());
         let lines = crate::drawing_sheet_page::table_snap_lines(drawing, sheet, objects, None);
-        Some(Placing { sheet, parts_list, size, space, lines })
+        Some(Placing { sheet, size, space, lines })
     }
 
     /// The table's outline hung from `point`, moved onto the lines within `band`, and where it is
@@ -102,11 +100,10 @@ pub(crate) fn on_sheet(
     point: Vec2,
     band: f64,
     clicked: bool,
-    parts_list: bool,
 ) {
-    let current = app.drawing_workspace.table_placing.as_ref().is_some_and(|p| p.sheet == sheet && p.parts_list == parts_list);
+    let current = app.drawing_workspace.table_placing.as_ref().is_some_and(|p| p.sheet == sheet);
     if !current {
-        app.drawing_workspace.table_placing = Placing::new(app, drawing, sheet, objects, parts_list);
+        app.drawing_workspace.table_placing = Placing::new(app, drawing, sheet, objects);
     }
     let shown = app.drawing_workspace.table_placing.as_ref().map(|placing| placing.snapped(point, band));
     if let Some((outline, place, snapped)) = shown {
@@ -119,12 +116,11 @@ pub(crate) fn on_sheet(
     if !clicked {
         return;
     }
-    let kind = if parts_list { "parts_list" } else { "revision" };
     let place = shown.map_or(Place::At([point.x, point.y]), |(_, place, _)| place);
-    match app.run("drawing.table.add", json!({"sheet": ids::encode(sheet), "kind": kind, "set": {"place": place}})) {
+    match app.run("drawing.table.add", json!({"sheet": ids::encode(sheet), "kind": "parts_list", "set": {"place": place}})) {
         Ok(reply) => match reply["table"].as_str().and_then(ids::decode) {
-            Some(id) if parts_list => super::edit_object(app, "parts_list", id),
-            _ => {
+            Some(id) => super::edit_object(app, "parts_list", id),
+            None => {
                 close_panel(app);
             }
         },

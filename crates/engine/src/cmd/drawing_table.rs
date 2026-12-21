@@ -304,14 +304,14 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
-/// The size a new parts list (`parts_list`) or revision table on `sheet` of the open drawing would have, as
+/// The size a new parts list on `sheet` of the open drawing would have, as
 /// `drawing.table.add` makes it with nothing `set`: its first columns and the rows it would read, laid out
 /// in the drawing's font. The placing tool sizes the outline it snaps by this, once when it starts (#32740).
 /// None while a word's font is still being looked for: the tool asks again on a later frame.
-pub fn new_size(s: &Session, sheet: u64, parts_list: bool) -> Result<Option<Vec2>> {
+pub fn new_size(s: &Session, sheet: u64) -> Result<Option<Vec2>> {
     let d = s.drawing(ADD)?.clone();
     let on = d.sheets.iter().find(|one| one.id == sheet).ok_or_else(|| bad(ADD, format!("the drawing has no sheet {}", ids::encode(sheet))))?;
-    let kind = if parts_list { Kind::PartsList(new_list(s, &d, sheet)?) } else { Kind::Revision };
+    let kind = Kind::PartsList(new_list(s, &d, sheet)?);
     // Not saved, so it needs no id of its own.
     let table = SheetTable { id: 0, sheet, table: kind.default_table(), place: kind.default_place(), kind };
     match place(s, &d, &table, drawing_space(on), &PaperFonts::new(&d.font, &d.language, false)) {

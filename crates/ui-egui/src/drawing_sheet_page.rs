@@ -898,23 +898,10 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     }
     // Read before the tool runs, as the note's: the click that places a table (and opens a list's
     // panel) isn't the sheet's own click too.
-    let placing_table = if owns_tools { crate::drawing_workspace::placing_table(app) } else { None };
-    if let Some(parts_list) = placing_table
-        && let Some(point) = on_paper
-    {
+    let placing_table = owns_tools && crate::drawing_workspace::placing_parts_list(app);
+    if placing_table && let Some(point) = on_paper {
         let band = TABLE_SNAP_BAND / at.scale;
-        crate::drawing_workspace::table_place::on_sheet(
-            app,
-            &placement_painter,
-            at,
-            &drawing,
-            &view.objects,
-            sheet,
-            point,
-            band,
-            response.clicked(),
-            parts_list,
-        );
+        crate::drawing_workspace::table_place::on_sheet(app, &placement_painter, at, &drawing, &view.objects, sheet, point, band, response.clicked());
     }
     // A GD&T tool picks what it controls, then places it; an open editor draws its changes.
     let gdt_open = owns_tools && crate::drawing_workspace::gdt_open(app);
@@ -986,7 +973,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         || placing_section
         || placing_break
         || placing_note
-        || placing_table.is_some()
+        || placing_table
         || placing_dimension
         || placing_balloon
         || placing_image

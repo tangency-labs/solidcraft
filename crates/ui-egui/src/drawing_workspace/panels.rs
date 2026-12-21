@@ -38,8 +38,6 @@ pub(super) enum Tool {
     /// A datum feature: the tool, or the editor of a placed one.
     Datum(Option<u64>),
     PartsList(Option<u64>),
-    /// Placing a revision table ([super::table_place]).
-    RevisionTable,
     Balloon(Option<u64>),
     RevisionTag(Option<u64>),
     /// The card of a placed symbol.
@@ -74,15 +72,7 @@ impl Tool {
     /// The placed object whose options these are, if they are one's.
     pub(super) fn object(self) -> Option<u64> {
         match self {
-            Self::Base
-            | Self::Projected
-            | Self::CentreMark
-            | Self::CentreLine
-            | Self::Image
-            | Self::Export
-            | Self::Section
-            | Self::Break
-            | Self::RevisionTable => None,
+            Self::Base | Self::Projected | Self::CentreMark | Self::CentreLine | Self::Image | Self::Export | Self::Section | Self::Break => None,
             Self::Edit(object)
             | Self::Dimension(object)
             | Self::Note(object)
@@ -107,7 +97,6 @@ impl Tool {
             "drawing.gdt" => Some(Self::Gdt(None)),
             "drawing.datum" => Some(Self::Datum(None)),
             "drawing.parts_list" => Some(Self::PartsList(None)),
-            "drawing.revision_table" => Some(Self::RevisionTable),
             "drawing.balloon" => Some(Self::Balloon(None)),
             "drawing.revision.tag.add.planned" => Some(Self::RevisionTag(None)),
             "drawing.centre_mark" => Some(Self::CentreMark),
@@ -131,7 +120,6 @@ impl Tool {
             Self::Gdt(_) => tr!("ui.drawing_gdt.frame_title"),
             Self::Datum(_) => tr!("ui.drawing_gdt.datum_title"),
             Self::PartsList(_) => tr!("ui.drawing_panel.parts_list"),
-            Self::RevisionTable => tr!("ui.drawing_browser_revision_table"),
             Self::Balloon(_) => tr!("ui.drawing_panel.balloon"),
             Self::RevisionTag(_) => tr!("ui.drawing_panel.revision_tag"),
             Self::PlacedSymbol(_) => tr!("ui.drawing_panel.placed_symbol"),
@@ -222,7 +210,6 @@ pub(super) fn tool_body(app: &SolveApp, ui: &mut egui::Ui, tool: Tool) {
         | Tool::CentreLine
         | Tool::Image
         | Tool::PartsList(_)
-        | Tool::RevisionTable
         | Tool::Export
         | Tool::Detail(_)
         | Tool::Section
