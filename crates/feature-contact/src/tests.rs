@@ -915,6 +915,27 @@ fn what_is_not_the_whole_wall_of_a_hole_across_is_not_read() {
     }
 }
 
+/// Which side of a hole's wall its material is on is asked only of a part whose outline is read
+/// otherwise, as each answer takes a time that grows with the size of the part. A plate 200 x 200 x 5
+/// with round holes through it from top to bottom, each at its own x and y, has them across along x and
+/// along y: with 3 it is read both ways and asks it once for each hole and way, with 40 or 80 the holes
+/// end at more levels than are read and it asks it of none, so the count does not grow with the holes.
+#[test]
+fn a_part_with_many_holes_asks_the_side_of_their_walls_only_where_it_is_read() {
+    let drilled = |n: u32| {
+        let at = |k: u32| 10.0 + 180.0 * (f64::from(k) + 0.5) / f64::from(n);
+        let holes = (0..n).map(|k| Loop2::circle(Vec2::new(at(k), at((k * 7 + 3) % n)), 1.0)).collect();
+        plate(rect(0.0, 0.0, 200.0, 200.0), holes, 0.0, 5.0)
+    };
+    for (n, asked, read) in [(3, 6, 3), (40, 0, 1), (80, 0, 1)] {
+        let part = drilled(n);
+        SIDES_ASKED.with(|c| c.set(0));
+        let outlines = outlines(&part);
+        assert_eq!((SIDES_ASKED.with(std::cell::Cell::get), outlines.len()), (asked, read), "{n} holes");
+        assert!(flat_along_z(&part), "{n} holes");
+    }
+}
+
 /// Parts with holes across and plain ones against each other at scattered placements, either way up:
 /// wherever the outlines decide, the solids say the same, and they decide most.
 #[test]
