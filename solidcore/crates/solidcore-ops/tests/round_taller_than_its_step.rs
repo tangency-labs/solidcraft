@@ -141,28 +141,29 @@ fn a_round_that_fits_its_step_is_tangent_to_both_faces() {
     }
 }
 
-/// Asked to roll past, as fillets saved before #30466 are, it stays refused.
+/// Asked to roll past, as fillets saved before #30466 are, it is built as main builds it since
+/// #34863: tangent to the top and to the side carried on, trimmed by the floor carried on under
+/// the step, not kept at the foot. The section it takes is the keep-the-foot corner,
+/// [`section`] (`r s - S(s)` with `s` = [`reach`]), and the strip `(r - s) h` between the floor's
+/// plane and the top from there to the side carried on: `step_round_taken(r, h, false)` in
+/// `blend_room.rs`, along the step's 60. The side is swallowed, so the body keeps its 8 faces.
 #[test]
-fn rolling_past_the_foot_of_a_step_is_still_refused() {
+fn rolling_past_the_foot_of_a_step_builds_as_main_does() {
     all_fixes();
     let b = step();
+    let before = volume(&b);
     let rolling = BlendOptions {
         edge_overflow: EdgeOverflow::RollPast,
         ..BlendOptions::default()
     };
+    let r = 7.0;
     let e = edge_at(&b, [30.0, 30.0, 25.0]);
-    let refused = blend_with(
-        &b,
-        Blend::Round,
-        &[e],
-        &[7.0],
-        &[],
-        Corners::Filled,
-        rolling,
-    )
-    .expect_err("a round of 7 rolling past a step 5 high");
-    assert!(
-        format!("{refused:?}").contains("RunsIntoMaterial"),
-        "{refused:?}"
-    );
+    blend_with(&b, Blend::Round, &[e], &[r], &[], Corners::Filled, rolling)
+        .unwrap_or_else(|e| panic!("a round of 7 rolling past a step 5 high: {e}"));
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report}");
+    let want = before - 60.0 * (section(r, H) + (r - reach(r, H)) * H);
+    let v = volume(&b);
+    assert!((v - want).abs() <= 1e-9 * want, "{v} against {want}");
+    assert_eq!(b.counts().unwrap()[0], 8, "faces");
 }
