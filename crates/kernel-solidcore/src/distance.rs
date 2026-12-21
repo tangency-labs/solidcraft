@@ -19,7 +19,7 @@ use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::Vec3;
 use solidcore_record::brep::Curve;
 use solidcraft_geom::mesh_distance::{MeshClosest, TriangleSet};
-use solidcraft_geom::{Aabb3, Mesh};
+use solidcraft_geom::{Aabb3, Mesh, UnitVec3};
 
 use crate::api::BackendError;
 use crate::api::body_values::Penetration;
@@ -552,7 +552,8 @@ pub fn faces_closest(a: &Body, faces: &[usize], b: &Body, to: &[usize]) -> Resul
 
 impl Body {
     /// Whether any pair of exact trimmed faces lies within `tol`.
-    /// Face boxes reject faces with no partner within `tol`; the faces left are solved in one
+    /// Face boxes and analytic cylinder radius bands reject faces with no possible partner
+    /// within `tol`; the faces left are solved in one
     /// exact closest-face query. `None` means bounds are unavailable and the caller must use
     /// the full exact closest-face query.
     ///
@@ -563,13 +564,32 @@ impl Body {
             return Ok(None);
         }
         let (Some(boxes_a), Some(boxes_b)) = (self.face_boxes(), other.face_boxes()) else { return Ok(None) };
+        // Only explicit analytic cylinders participate: no fitted spline or blend surface.
+        let cylinders = |body: &Body, count: usize| {
+            (0..count)
+                .map(|i| {
+                    if !matches!(body.record().faces.get(i)?.surface, solidcore_record::brep::Surface::Cylinder { .. }) {
+                        return None;
+                    }
+                    match surface_of(body.record(), i)? {
+                        FaceSurface::Cylinder { origin, axis, radius } => Some((origin, axis, radius)),
+                        _ => None,
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        let (cylinders_a, cylinders_b) = (cylinders(self, boxes_a.len()), cylinders(other, boxes_b.len()));
+        let rejects = |cylinder: Option<&Option<(Vec3, UnitVec3, f64)>>, bounds: &Aabb3| {
+            let Some(Some((origin, axis, radius))) = cylinder else { return false };
+            cad_geom::cylinder::box_outside_radius_band((*origin).into(), axis.vec().into(), *radius, bounds.min.into(), bounds.max.into(), tol)
+        };
         // Only faces with a partner whose box comes within tol can touch: the Euclidean box gap
         // is a lower bound on the exact face gap. Those faces go to one exact solve, which
         // copies both bodies once and searches the selections together.
         let (mut near_a, mut near_b) = (vec![false; boxes_a.len()], vec![false; boxes_b.len()]);
         for (a, ba) in boxes_a.iter().enumerate() {
             for (b, bb) in boxes_b.iter().enumerate() {
-                if ba.distance_to_box(bb) <= tol {
+                if ba.distance_to_box(bb) <= tol && !rejects(cylinders_a.get(a), bb) && !rejects(cylinders_b.get(b), ba) {
                     if let Some(x) = near_a.get_mut(a) {
                         *x = true;
                     }

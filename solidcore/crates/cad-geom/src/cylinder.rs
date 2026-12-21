@@ -3,6 +3,73 @@
 use crate::det::DetMath;
 use crate::vector::{add, cross, dot, length_squared, scaled, sub};
 
+/// Enclose distances from the line `origin + t axis` over an axis-aligned box.
+/// Every operation rounds outward. Component dependencies may widen the enclosure,
+/// especially for tilted axes; it is a bound, not a closest-point solve.
+/// Invalid inputs, a zero axis, and arithmetic overflow return `None`.
+#[must_use]
+pub fn box_axis_distances(
+    origin: [f64; 3],
+    axis: [f64; 3],
+    lo: [f64; 3],
+    hi: [f64; 3],
+) -> Option<crate::interval::Interval> {
+    use crate::interval::Interval as I;
+    let mut v = [I::ZERO; 3];
+    for (((out, low), high), o) in v.iter_mut().zip(lo).zip(hi).zip(origin) {
+        if !low.is_finite() || !high.is_finite() || low > high || !o.is_finite() {
+            return None;
+        }
+        *out = I { lo: low, hi: high }.sub(I::point(o));
+    }
+    if axis.iter().any(|a| !a.is_finite()) {
+        return None;
+    }
+    let [x, y, z] = v;
+    let [a, b, c] = axis.map(I::point);
+    let cross = [
+        y.mul(c).sub(z.mul(b)),
+        z.mul(a).sub(x.mul(c)),
+        x.mul(b).sub(y.mul(a)),
+    ];
+    let norm = |v: [I; 3]| {
+        let sum = v.into_iter().fold(I::ZERO, |sum, x| sum.add(x.square()));
+        I {
+            lo: sum.lo.max(0.0),
+            hi: sum.hi,
+        }
+        .sqrt()
+    };
+    let denominator = norm([a, b, c]);
+    if denominator.lo <= 0.0 {
+        return None;
+    }
+    let distance = norm(cross).div(denominator);
+    distance.is_finite().then_some(distance)
+}
+
+/// Prove that a box cannot come within `tol` of an infinite cylinder's surface.
+/// Only a strict separation from the outward-rounded radius band rejects it.
+#[must_use]
+pub fn box_outside_radius_band(
+    origin: [f64; 3],
+    axis: [f64; 3],
+    radius: f64,
+    lo: [f64; 3],
+    hi: [f64; 3],
+    tol: f64,
+) -> bool {
+    use crate::interval::Interval as I;
+    if !radius.is_finite() || radius <= 0.0 || !tol.is_finite() || tol < 0.0 {
+        return false;
+    }
+    let Some(d) = box_axis_distances(origin, axis, lo, hi) else {
+        return false;
+    };
+    let band = I::point(radius).add(I { lo: -tol, hi: tol });
+    d.hi < band.lo || d.lo > band.hi
+}
+
 /// A point of the generator in the unit radial direction `way`, and the normal of the plane
 /// through that generator and the cylinder axis. `axis` and `way` are in the same frame.
 #[must_use]
@@ -191,6 +258,61 @@ mod tests {
     use super::*;
 
     const Z: [f64; 3] = [0.0, 0.0, 1.0];
+
+    #[test]
+    fn radius_band_boxes_straddling_inside_and_outside() {
+        // About z, [3,4] x [0,0] has radial range [3,4].
+        let d = box_axis_distances([0.0; 3], Z, [3.0, 0.0, -8.0], [4.0, 0.0, 9.0]).unwrap();
+        assert!(d.lo <= 3.0 && d.lo > 2.9999999999999);
+        assert!(d.hi >= 4.0 && d.hi < 4.0000000000001);
+        for (lo, hi, rejected) in [
+            ([3.0, 0.0, -8.0], [4.0, 0.0, 9.0], false),
+            ([-1.0; 3], [1.0; 3], true), // maximum sqrt(2), inside radius 3.5
+            ([5.0, 0.0, 0.0], [6.0, 1.0, 1.0], true),
+        ] {
+            assert_eq!(
+                box_outside_radius_band([0.0; 3], Z, 3.5, lo, hi, 0.1),
+                rejected
+            );
+        }
+        // Equality at either edge of the tolerance band must survive.
+        for x in [3.0, 4.0] {
+            assert!(!box_outside_radius_band(
+                [0.0; 3],
+                Z,
+                3.5,
+                [x, 0.0, 0.0],
+                [x, 0.0, 0.0],
+                0.5
+            ));
+        }
+    }
+
+    #[test]
+    fn tilted_axis_box_distance_encloses_hand_derived_range() {
+        // The line (t,t,0); points (x,0,0), 2 <= x <= 4, have distance x/sqrt(2).
+        let d = box_axis_distances([0.0; 3], [1.0, 1.0, 0.0], [2.0, 0.0, 0.0], [4.0, 0.0, 0.0])
+            .unwrap();
+        assert!(d.lo <= 2.0_f64.sqrt() && d.lo > 2.0_f64.sqrt() - 1e-12);
+        assert!(d.hi >= 8.0_f64.sqrt() && d.hi < 8.0_f64.sqrt() + 1e-12);
+        assert!(box_outside_radius_band(
+            [0.0; 3],
+            [1.0, 1.0, 0.0],
+            4.0,
+            [2.0, 0.0, 0.0],
+            [4.0, 0.0, 0.0],
+            0.1
+        ));
+    }
+
+    #[test]
+    fn radius_band_uncertain_inputs_never_reject() {
+        for axis in [[0.0; 3], [f64::NAN; 3], [f64::MAX; 3]] {
+            assert!(!box_outside_radius_band(
+                [0.0; 3], axis, 4.0, [0.0; 3], [1.0; 3], 0.1
+            ));
+        }
+    }
 
     #[test]
     fn a_point_beside_the_wall_lands_on_it_and_a_rim_pick_moves_in() {
