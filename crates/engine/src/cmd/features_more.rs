@@ -710,10 +710,6 @@ fn replace_face(s: &mut Session, p: &Value) -> Result<Value> {
     let picked = super::face::faces_body(s, p, refs, &faces);
     for f in &faces {
         if super::face::face_normal_in(s, *f, picked.lookup()).is_none() {
-            if super::face::no_face_at(s, *f, picked.lookup()) {
-                let on = picked.lookup().map_or_else(|| "a body".to_string(), |b| format!("`{b}`"));
-                return Err(bad(cmd, format!("no face of {on} at {f}")));
-            }
             return Err(bad(cmd, "not supported yet: replacing a face that is not planar"));
         }
     }
