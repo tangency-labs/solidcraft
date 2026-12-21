@@ -19558,3 +19558,49 @@ fn a_capsule_notched_at_its_rim_keeps_the_rim_bridged() {
         );
     }
 }
+
+/// A 50 × 25 × 10 box with a cylinder of radius `r` and height 15 joined under it, axis at
+/// (`ax`, `ay`) on z = −15..0. `turn` matches SolidCraft's `solid.cylinder` seam.
+fn box_with_cylinder_under(ax: f64, ay: f64, r: f64, turn: bool) -> Body {
+    let blk = make_box([0.0, 0.0, 0.0], [50.0, 25.0, 10.0]).unwrap();
+    let cyl = if turn {
+        turned_cylinder([ax, ay, -15.0], r, 15.0)
+    } else {
+        make_cylinder([ax, ay, -15.0], r, 15.0).unwrap()
+    };
+    crate::boolean::boolean(blk, cyl, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap()
+}
+
+/// solidcraft#35747: a box 50 × 25 × 10 with a cylinder r 10, 15 tall, joined under it with
+/// its axis on the side x = 50 at y = 20, so the cylinder wraps the corner (50, 25). Shell
+/// 1 mm with the top open was refused: the vertex cap at that wrap was a second copy of the
+/// side's offset plane on the same generator as the side and the cylinder (a spine), so the
+/// inset was no manifold solid. The same cylinder centred on that side, missing the corner,
+/// already shells. The part before the shell is the box plus the whole cylinder (they meet
+/// in a face).
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_box_with_a_cylinder_joined_around_a_corner_shells() {
+    all_fixes();
+    let outer = 50.0 * 25.0 * 10.0 + PI * 100.0 * 15.0;
+    for (label, ay) in [("centred on the side", 12.5), ("around the corner", 20.0)] {
+        let b = box_with_cylinder_under(50.0, ay, 10.0, true);
+        assert!(rel(volume(&b), outer) < 1e-9, "{label}: {}", volume(&b));
+        assert!(b.is_manifold_solid().unwrap(), "{label} input");
+        let o = order(&b);
+        let top = face(&b, &o, |bx| {
+            (bx.min().z - 10.0).abs() < 1e-9 && (bx.max().z - 10.0).abs() < 1e-9
+        });
+        shell(&b, &o, &[top], -1.0).unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert!(b.is_manifold_solid().unwrap(), "{label}");
+        assert_eq!(
+            b.check(crate::CheckLevel::All).unwrap().failures,
+            0,
+            "{label}"
+        );
+        let got = volume(&b);
+        assert!(got > 0.0 && got < outer, "{label}: shelled volume {got}");
+    }
+}
