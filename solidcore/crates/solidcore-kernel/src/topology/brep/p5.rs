@@ -3443,7 +3443,25 @@ pub(crate) fn stitch_and_orient_one_solid(
     identity: Option<crate::query::brep::BrepIdentity<'_>>,
     outside: FaceuseId,
 ) -> Result<()> {
-    stitch_and_orient_searching(k, b, options, identity, Some(outside), true)
+    stitch_and_orient_searching(k, b, options, identity, Some((outside, false)), true)
+}
+
+/// [`stitch_and_orient_one_solid`] whose stitch's end also keeps the infinite region the glue
+/// that closes the solid's shell made, the half `outside` is in, where that glue left two
+/// regions ([`crate::heal::stitch::p1::Stitch::outside_kept`]): no ray at all. Not upstream; the
+/// caller answers for the premise, as for [`stitch_and_orient_one_solid`].
+///
+/// # Errors
+///
+/// Those of [`stitch_and_orient`].
+pub fn stitch_and_orient_one_solid_kept(
+    k: &mut Kernel,
+    b: &mut Brep,
+    options: &StitchAndOrientOptions,
+    identity: Option<crate::query::brep::BrepIdentity<'_>>,
+    outside: FaceuseId,
+) -> Result<()> {
+    stitch_and_orient_searching(k, b, options, identity, Some((outside, true)), true)
 }
 
 /// Not upstream (#18166): the edge tolerances of a B-rep before [`stitch_and_orient`]'s
@@ -3588,7 +3606,7 @@ fn stitch_and_orient_searching(
     b: &mut Brep,
     options: &StitchAndOrientOptions,
     identity: Option<crate::query::brep::BrepIdentity<'_>>,
-    outside: Option<FaceuseId>,
+    outside: Option<(FaceuseId, bool)>,
     second_pass: bool,
 ) -> Result<()> {
     k.check_cancelled(OP)?;
@@ -3732,9 +3750,9 @@ fn stitch_faces(
     allow_spine: bool,
     lamina: &mut usize,
     identity: Option<crate::query::brep::BrepIdentity<'_>>,
-    outside: Option<FaceuseId>,
+    outside: Option<(FaceuseId, bool)>,
 ) -> Result<()> {
-    let out = if let Some(outside) = outside {
+    let out = if let Some((outside, kept)) = outside {
         crate::topology::brep::p4::stitch_one_solid_with_identity(
             k,
             b,
@@ -3742,6 +3760,7 @@ fn stitch_faces(
             allow_spine,
             identity,
             outside,
+            kept,
         )?
     } else {
         crate::topology::brep::p4::stitch_faces_with_identity(

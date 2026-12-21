@@ -1072,7 +1072,12 @@ impl Stitch<'_> {
         // when asked - find and set the infinite region by classifying a ray from a
         // point outside the Brep
         let regions = bp1::regions(b, None)?.len();
-        if self.do_region_nesting && regions > 1 {
+        // Not upstream: a caller that knows the solid's outside (`outside`) and asks for it to
+        // stand (`outside_kept`) has its infinite region made by the glue that closed the shell,
+        // the half that face use is in; with the two regions that glue leaves (the solid's and
+        // the infinite one) there is nothing for a ray to find.
+        let kept = self.outside_kept && self.outside.is_some() && regions == 2;
+        if self.do_region_nesting && regions > 1 && !kept {
             // Not upstream (WR-21540, as WR-569 for `stitch_into_solid`): each closed shell
             // the glue closed split off a new region, solid, and upstream only finds the
             // infinite region, so the region inside a shell nested in another (a cavity)

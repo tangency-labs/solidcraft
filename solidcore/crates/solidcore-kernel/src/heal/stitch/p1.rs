@@ -1031,6 +1031,10 @@ pub struct Stitch<'c> {
     /// ray fired ([`InfiniteHalf::Of`]); the stitch's end searches as ever
     /// (`do_region_nesting`). Not upstream, whose closing glue searches for the half.
     pub(crate) outside: Option<FaceuseId>,
+    /// With `outside`, the stitch's end keeps the infinite region the closing glue made where
+    /// the glue left two regions, the solid's and the infinite one, instead of searching for it
+    /// again with a ray (`do_region_nesting`). Not upstream. The caller answers for `outside`.
+    pub(crate) outside_kept: bool,
     /// Validate pointers after stitching in validating builds (`m_bValidateResult`).
     pub validate_result: bool,
     /// Don't signal an error and quit when two edges fail to glue
@@ -1129,6 +1133,7 @@ impl core::fmt::Debug for Stitch<'_> {
             .field("stitch_tol_3d", &self.tol_3d)
             .field("do_region_nesting", &self.do_region_nesting)
             .field("outside", &self.outside)
+            .field("outside_kept", &self.outside_kept)
             .field("validate_result", &self.validate_result)
             .field("ignore_problems", &self.ignore_problems)
             .field("fast_edge_compare", &self.fast_edge_compare)
@@ -1437,6 +1442,7 @@ impl<'c> Stitch<'c> {
             tol_3d: stitch_tol_3d,
             do_region_nesting,
             outside: None,
+            outside_kept: false,
             validate_result,
             ignore_problems: false,
             fast_edge_compare: false,

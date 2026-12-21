@@ -2094,7 +2094,8 @@ pub fn stitch_faces_at_requested_tolerance(
 
 /// [`stitch_faces_with_identity`] of every face of a B-rep that holds one solid's faces
 /// and nothing else, of which `outside` is a face use on the solid's outside: the glue
-/// that closes the shell fires no ray ([`crate::heal::stitch::p1::Stitch::outside`]).
+/// that closes the shell fires no ray ([`crate::heal::stitch::p1::Stitch::outside`]); with
+/// `kept`, nor does the stitch's end ([`crate::heal::stitch::p1::Stitch::outside_kept`]).
 pub(crate) fn stitch_one_solid_with_identity(
     k: &mut Kernel,
     b: &mut Brep,
@@ -2102,6 +2103,7 @@ pub(crate) fn stitch_one_solid_with_identity(
     allow_spine_edges: bool,
     identity: Option<crate::query::brep::BrepIdentity<'_>>,
     outside: FaceuseId,
+    kept: bool,
 ) -> Result<StitchOutcome> {
     let mut callback = DefaultStitchCallback::new();
     stitch_faces_configured(
@@ -2113,7 +2115,7 @@ pub(crate) fn stitch_one_solid_with_identity(
         identity,
         None,
         &mut callback,
-        Some(outside),
+        Some((outside, kept)),
         false,
         false,
     )
@@ -2218,7 +2220,7 @@ fn stitch_faces_configured<'a, C: StitchCallback>(
     identity: Option<crate::query::brep::BrepIdentity<'a>>,
     mut edits: Option<&'a mut dyn crate::heal::stitch::p1::StitchEditContext>,
     callback: &mut C,
-    outside: Option<FaceuseId>,
+    outside: Option<(FaceuseId, bool)>,
     per_entity_candidate_split: bool,
     strict_tolerance: bool,
 ) -> Result<StitchOutcome> {
@@ -2228,7 +2230,8 @@ fn stitch_faces_configured<'a, C: StitchCallback>(
 
     // construct Stitch manager using the caller's keep/delete logic for glue pairs
     let mut stitch = Stitch::new(callback, xsect_tol_3d, true, true);
-    stitch.outside = outside;
+    stitch.outside = outside.map(|(f, _)| f);
+    stitch.outside_kept = outside.is_some_and(|(_, kept)| kept);
     stitch.query_identity = identity;
     stitch.edits = edits
         .as_mut()
