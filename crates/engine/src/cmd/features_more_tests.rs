@@ -7206,6 +7206,70 @@ fn draft_accepts_slot_walls_from_near_semicircular_sketch_arcs() {
     assert!(b.validity().is_empty(), "{:?}", b.validity());
 }
 
+/// #7794: every side wall of an extruded outline of four conic arcs joined tangent drafted
+/// 5 deg about the mid-height plane (each wall a B-spline net beside the next, tangent to it
+/// along their shared edge, as the outline of a text glyph is). The conics run between the
+/// midpoints of a square's sides, 10 from its centre, with the square's corners as apexes and
+/// rho 1/2, so each is a parabola: the region between its chord and arc is 2/3 of the triangle
+/// of the chord and the apex, 50, and the outline's area 200 + 4 (100 / 3) = 1000 / 3.
+/// A wall section at height z lies at the distance d = -t (z - 1.5) from the outline, t =
+/// tan 5 deg, and the offset of a smooth closed outline (every join tangent, total turn 2 pi)
+/// by d has the area A0 + P d + pi d^2. The volume is the integral of that over the height:
+/// the first-order term cancels on the neutral plane, leaving 3 A0 + pi t^2 3^3 / 12.
+#[test]
+fn a_draft_on_every_wall_of_a_tangent_conic_outline_changes_the_volume_by_its_second_order_term() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Glyph"}));
+    let arcs = [([10, 0], [10, 10], [0, 10]), ([0, 10], [-10, 10], [-10, 0]), ([-10, 0], [-10, -10], [0, -10]), ([0, -10], [10, -10], [10, 0])];
+    for (start, apex, end) in arcs {
+        run(&mut s, "sketch.conic", json!({"start": start, "apex": apex, "end": end, "rho": 0.5, "connect": false}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Glyph", "distance": 3, "operation": "new", "body_name": "Glyph"}));
+    let area = 1000.0 / 3.0;
+    assert!((body_volume(&s, "Glyph") - 3.0 * area).abs() < 1e-5 * 3.0 * area, "{}", body_volume(&s, "Glyph"));
+    let faces = json!([[7.5, 7.5, 1.5], [-7.5, 7.5, 1.5], [-7.5, -7.5, 1.5], [7.5, -7.5, 1.5]]);
+    run(&mut s, "solid.draft", json!({"body": "Glyph", "faces": faces, "angle": "5 deg", "neutral": {"origin": [0, 0, 1.5], "normal": [0, 0, 1]}}));
+    let t = 5.0_f64.to_radians().det_tan();
+    let want = 3.0 * area + std::f64::consts::PI * t * t * 27.0 / 12.0;
+    let vol = body_volume(&s, "Glyph");
+    assert!((vol - want).abs() < 5e-3, "got {vol}, want {want}");
+    let state = s.model.state();
+    let b = &state.body("Glyph").unwrap().body;
+    assert_eq!([b.shell_count(), b.face_count()], [1, 6]);
+    assert!(b.validity().is_empty(), "{:?}", b.validity());
+}
+
+/// #7794: two drafted B-spline walls that cross at sharp corners, as the tip of a glyph's tail:
+/// the parabolas from (-10, 0) to (10, 0) with apexes (0, 10) and (0, -10), extruded 3 and
+/// drafted 5 deg about mid height. The two turn pi between them and the two corners pi/2
+/// each. A section at height z is the outline offset by d = -t (z - 1.5), t = tan 5 deg, whose
+/// area is A0 + P d + c d^2: a smooth piece of total turn phi adds phi d^2 / 2 and a corner of
+/// turn a adds d^2 tan(a / 2), so c = pi/2 + 2 tan(pi/4). The first-order term cancels over the
+/// height, and the volume is 3 A0 + 9/4 c t^2 to fourth order in t, with A0 = 2 (2/3) 100.
+#[test]
+fn a_draft_on_two_conic_walls_crossing_at_corners_changes_the_volume_by_its_second_order_term() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Lens"}));
+    for (start, apex, end) in [([-10, 0], [0, 10], [10, 0]), ([10, 0], [0, -10], [-10, 0])] {
+        run(&mut s, "sketch.conic", json!({"start": start, "apex": apex, "end": end, "rho": 0.5, "connect": false}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Lens", "distance": 3, "operation": "new", "body_name": "Lens"}));
+    let area = 400.0 / 3.0;
+    assert!((body_volume(&s, "Lens") - 3.0 * area).abs() < 1e-5 * 3.0 * area, "{}", body_volume(&s, "Lens"));
+    let faces = json!([[0, 5, 1.5], [0, -5, 1.5]]);
+    run(&mut s, "solid.draft", json!({"body": "Lens", "faces": faces, "angle": "5 deg", "neutral": {"origin": [0, 0, 1.5], "normal": [0, 0, 1]}}));
+    let t = 5.0_f64.to_radians().det_tan();
+    let want = 3.0 * area + 2.25 * (0.5 * std::f64::consts::PI + 2.0) * t * t;
+    let vol = body_volume(&s, "Lens");
+    assert!((vol - want).abs() < 5e-3, "got {vol}, want {want}");
+    let state = s.model.state();
+    let b = &state.body("Lens").unwrap().body;
+    assert_eq!([b.shell_count(), b.face_count()], [1, 4]);
+    assert!(b.validity().is_empty(), "{:?}", b.validity());
+}
+
 /// #26102: a bracket with a base, end wall, triangular gusset, and R 4 root rounds where the
 /// gusset meets the base and wall must draft 1.5° about `XY` (both with only the base root
 /// round and with both root rounds, matching the exact `#26102` script).
