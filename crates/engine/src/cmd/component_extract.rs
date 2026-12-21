@@ -2825,6 +2825,108 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A part whose `w` drives the width of its 10 x w x 5 box, with rows Default 20, Small (its
+    /// cell reads `narrow`, 10 mm, a parameter nothing but the table names) and Large 40 mm.
+    fn save_configured_part(path: &Path) {
+        let mut part = Session::default();
+        run(&mut part, "parameters.add", json!({"name": "w", "expression": "20 mm"}));
+        run(&mut part, "parameters.add", json!({"name": "narrow", "expression": "10 mm"}));
+        run(&mut part, "solid.box", json!({"length": 10, "width": "w", "height": 5, "body_name": "Plate"}));
+        run(&mut part, "config.configure", json!({"params": ["w"]}));
+        run(&mut part, "config.row", json!({"name": "Small", "values": {"param:w": "narrow"}}));
+        run(&mut part, "config.row", json!({"name": "Large", "values": {"param:w": "40 mm"}}));
+        run(&mut part, "file.save", json!({"path": path}));
+    }
+
+    fn row_names(s: &Session) -> Vec<&str> {
+        s.doc.configs.rows.iter().map(|r| r.name.as_str()).collect()
+    }
+
+    /// Insert the part's Large row into `s` and break the link, in one undo step.
+    fn break_configured_link(s: &mut Session, file: &Path) -> Value {
+        let comp = run(s, "component.insert_design", json!({"path": file, "configuration": "Large"}))["component"].as_u64().unwrap();
+        let undo = s.undo.len();
+        let out = run(s, "component.break_link", json!({"component": comp}));
+        assert_eq!((&out["history"], &out["warnings"]), (&json!(true), &json!([])), "{out}");
+        assert_eq!(s.undo.len(), undo + 1, "one undo step");
+        out
+    }
+
+    /// #36025: Break Link brought the linked design's history in and left its configurations
+    /// behind without a word.
+    #[test]
+    fn break_link_brings_the_configuration_table_in() {
+        let dir = folder("break-configurations");
+        let file = dir.join("plate.sc");
+        save_configured_part(&file);
+        let mut s = Session::default();
+        let out = break_configured_link(&mut s, &file);
+        assert_eq!(out["notices"], json!([]), "{out}");
+        assert_eq!(row_names(&s), ["Default", "Small", "Large"]);
+        assert_eq!(s.doc.configs.active.as_deref(), Some("Large"));
+        assert_eq!(s.doc.configs.columns, [solidcraft_doc::config::Column::Param("w".into())]);
+        assert!((total_volume(&s) - 2000.0).abs() < 1e-6, "{}", total_volume(&s));
+        run(&mut s, "config.activate", json!({"row": "Small"}));
+        assert!((total_volume(&s) - 500.0).abs() < 1e-6, "{}", total_volume(&s));
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.doc.configs.is_empty(), "undo takes the table back too");
+        assert_eq!(s.doc.links.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #36025: the columns and cells follow the parameters that came in under new names.
+    #[test]
+    fn break_link_points_the_configuration_table_at_renamed_parameters() {
+        let dir = folder("break-configurations-renamed");
+        let file = dir.join("plate.sc");
+        save_configured_part(&file);
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "w", "expression": "7 mm"}));
+        run(&mut s, "parameters.add", json!({"name": "narrow", "expression": "3 mm"}));
+        break_configured_link(&mut s, &file);
+        assert_eq!(s.doc.configs.columns, [solidcraft_doc::config::Column::Param("w_2".into())]);
+        assert!((total_volume(&s) - 2000.0).abs() < 1e-6, "{}", total_volume(&s));
+        run(&mut s, "config.activate", json!({"row": "Small"}));
+        assert!((total_volume(&s) - 500.0).abs() < 1e-6, "{}", total_volume(&s));
+        assert_eq!(s.doc.params.iter().find(|p| p.name == "w").map(|p| p.expr.as_str()), Some("7 mm"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #36025: a design with a configuration table keeps it, and is told which rows stayed behind.
+    #[test]
+    fn break_link_into_a_design_with_configurations_names_the_rows_left_behind() {
+        let dir = folder("break-configurations-own");
+        let file = dir.join("plate.sc");
+        save_configured_part(&file);
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "d", "expression": "3 mm"}));
+        run(&mut s, "config.configure", json!({"params": ["d"]}));
+        let table = s.doc.configs.clone();
+        let out = break_configured_link(&mut s, &file);
+        assert_eq!(s.doc.configs, table);
+        let notices = out["notices"].to_string();
+        assert!(notices.contains("Default, Small, Large"), "{out}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.configs, table);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn break_link_of_a_design_without_configurations_makes_no_table() {
+        let dir = folder("break-no-configurations");
+        let file = dir.join("plate.sc");
+        save_part(&file, "20 mm");
+        let mut s = Session::default();
+        let comp = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
+        let undo = s.undo.len();
+        let out = run(&mut s, "component.break_link", json!({"component": comp}));
+        assert_eq!((&out["history"], &out["notices"]), (&json!(true), &json!([])), "{out}");
+        assert_eq!(s.undo.len(), undo + 1, "one undo step");
+        assert!(s.doc.configs.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// #33452: a user parameter of the linked design that only places a sketch point (no feature
     /// input and no dimension reads it) was not brought in, so the copied sketch could not place
     /// its point and the component kept bare bodies. It comes in with the history, under a new
