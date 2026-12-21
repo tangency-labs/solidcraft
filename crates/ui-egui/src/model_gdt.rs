@@ -984,6 +984,8 @@ mod tests {
         let Some(DialogKind::ModelGdt(k)) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("the plane dimension tool opens") };
         let mut k = (**k).clone();
         assert_eq!(k.what, What::Dimension);
+        let title = crate::dialogs::report_title(h.app.dialog.as_ref().unwrap());
+        assert_eq!(title, "Dimension", "an issue report names the tool in words, not by its message id (#35651)");
         let mut inputs = h.app.dialog.as_ref().unwrap().inputs.clone();
         assert!(commands(&h.app, &k, &inputs).is_err(), "nothing measured yet");
         inputs[0].items = vec![Sel::Edge { body: "Box".into(), index: 0, point: Vec3::new(40.0, 0.0, 30.0) }];
