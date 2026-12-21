@@ -18,6 +18,17 @@ pub const SEMIBOLD_FAMILY: &str = "ui-semibold";
 /// Name of the bold (700) interface family, and of its face in a host's definitions.
 pub const BOLD_FAMILY: &str = "ui-bold";
 
+/// The family a font installed by name at run time is laid out in (a weld symbol's lettering in
+/// one of the computer's fonts), named `installed:<name>` in the host's definitions.
+pub fn installed_family(name: &str) -> FontFamily {
+    FontFamily::Name(installed_entry(name).into())
+}
+
+/// The definitions entry of the installed font `name`: its face and its family ([`installed_family`]).
+pub fn installed_entry(name: &str) -> String {
+    format!("installed:{name}")
+}
+
 fn medium_family() -> FontFamily {
     FontFamily::Name(MEDIUM_FAMILY.into())
 }
