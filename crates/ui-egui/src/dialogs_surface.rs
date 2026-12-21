@@ -170,9 +170,10 @@ crate::dialog_descriptor::dialog_descriptors! {
                 crown: [f64; 2],
                 adapt_guide: bool,
                 guide_alignment: Option<[bool; 2]>,
-                /// Each rail row's continuity and tangent strength (kept from the feature) where the
-                /// row is a chain of a surface's edges: an edge guide (#7830). Indexed by rail row.
-                guide_orders: Vec<(Continuity, Option<String>)>,
+                /// Each rail row's continuity, tangent strength (kept from the feature) and whether
+                /// the loft stops there, where the row is a chain of a surface's edges: an edge
+                /// guide (#7830). Indexed by rail row.
+                guide_orders: Vec<(Continuity, Option<String>, bool)>,
             },
             /// `continuity`: each end's, [from, to]; `bulge`: how
             /// full each end leaves (0 is the plain bridge); `stitch`: sew the blend onto both bodies.
@@ -935,10 +936,12 @@ pub(crate) fn rows(
                     }
                     let row = k - 1;
                     if guide_orders.len() <= row {
-                        guide_orders.resize(row + 1, (Continuity::G0, None));
+                        guide_orders.resize(row + 1, (Continuity::G0, None, false));
                     }
                     let label = tr!("ui.surface_loft_guide_continuity", n = &k.to_string()).to_string();
                     continuity_row(host, &label, &format!("sl_guide{row}_cont"), &mut guide_orders[row].0, &edge_guide_orders());
+                    let stop = tr!("ui.surface_loft_guide_relimit", n = &k.to_string()).to_string();
+                    render(host, [Field::toggle(&format!("sl_guide{row}_relimit"), &stop, &mut guide_orders[row].2)]);
                 }
             }
             let [from, to] = continuity;
@@ -1568,12 +1571,15 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                 }
                 let (body, edges) = body_and_edges(sels)?;
                 let mut guide = json!({"body": body, "edges": edges});
-                let (g, strength) = guide_orders.get(row).cloned().unwrap_or((Continuity::G0, None));
+                let (g, strength, relimit) = guide_orders.get(row).cloned().unwrap_or((Continuity::G0, None, false));
                 if g != Continuity::G0 {
                     guide["continuity"] = json!(g.as_str());
                     if let Some(strength) = strength {
                         guide["strength"] = json!(strength);
                     }
+                }
+                if relimit {
+                    guide["relimit"] = json!(true);
                 }
                 edge_guides.push(guide);
             }
@@ -2276,10 +2282,10 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             let paths = centerline.as_ref().map(std::slice::from_ref).unwrap_or(rails.as_slice());
             // The edge guides (#7830) take the rail rows after the sketch rails', each with its
             // continuity and tangent strength.
-            let mut guide_orders = vec![(Continuity::G0, None); paths.len()];
+            let mut guide_orders = vec![(Continuity::G0, None, false); paths.len()];
             let mut guide_rows = Vec::with_capacity(edge_guides.len());
             for g in edge_guides {
-                guide_orders.push((g.continuity, g.strength.as_ref().map(|e| e.as_str().to_string())));
+                guide_orders.push((g.continuity, g.strength.as_ref().map(|e| e.as_str().to_string()), g.relimit));
                 guide_rows.push(g.edges.iter().filter_map(|p| crate::dialogs::edge_sel_on(&app.session, Some(&g.body), p.0)).collect::<Vec<Sel>>());
             }
             let fill = std::iter::once(picked).chain(crate::dialogs_sweep::rail_sels(paths, s.active_sketch)).chain(guide_rows).collect();

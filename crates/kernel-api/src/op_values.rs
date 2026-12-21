@@ -1055,6 +1055,9 @@ pub enum CurveSource<'a, B> {
     Path(&'a crate::PointPath),
     /// Original guide segments, preserving their derivatives.
     ExactPath(&'a crate::PointPath),
+    /// Exact record curves, each over its interval in the curve's direction: a section cut where
+    /// it crosses a guide that stops a loft (#7830).
+    Pieces(Vec<(crate::record::brep::Curve, [f64; 2])>),
     /// A chain of a body's edges, each picked by a point on it. A pick takes the whole edge the
     /// user sees, every piece a seam cuts it into (`edge_chain`).
     Edges { body: &'a B, at: Vec<Vec3> },
