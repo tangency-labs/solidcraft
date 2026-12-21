@@ -310,6 +310,9 @@ fn span_of(len: usize, at: &impl Fn(usize) -> Option<f64>, p: usize, n: usize, u
         return None;
     }
     let (lo, hi) = (at(p)?, at(n)?);
+    if !(lo.is_finite() && hi.is_finite() && lo <= hi) {
+        return None;
+    }
     let slack = DOMAIN_ROUNDING * f64::EPSILON * lo.abs().max(hi.abs()).max(1.0);
     if u < lo - slack || u > hi + slack {
         return None;
@@ -1174,7 +1177,11 @@ impl<const N: usize> CurveN<N> {
         if n <= p || self.knots.len() != n + p + 1 || !t.is_finite() {
             return None;
         }
-        let t = t.clamp(*self.knots.get(p)?, *self.knots.get(n)?);
+        let (lo, hi) = (*self.knots.get(p)?, *self.knots.get(n)?);
+        if !(lo.is_finite() && hi.is_finite() && lo <= hi) {
+            return None;
+        }
+        let t = t.clamp(lo, hi);
         let span = crate::span_of(&self.knots, p, n, t);
         let b = crate::basis_ders(&self.knots, span, p, t)?;
         let (mut x, mut dx) = ([0.0; N], [0.0; N]);
@@ -1344,5 +1351,28 @@ mod curve_n_tests {
                 assert!(dv.dist(fv) <= 1e-4 * (1.0 + dv.len()), "dv at ({u}, {v}): {dv:?} vs {fv:?}");
             }
         }
+    }
+
+    #[test]
+    fn hostile_curve_n_and_span_of_bounds_return_none_without_panicking() {
+        for knots in [
+            vec![0.0, f64::NAN, 1.0, 1.0],
+            vec![0.0, 0.0, f64::NAN, 1.0],
+            vec![0.0, 1.0, 0.0, 1.0],
+        ] {
+            let c = CurveN {
+                degree: 1,
+                knots,
+                ctrl: vec![[0.0; 3], [1.0; 3]],
+            };
+            assert_eq!(c.eval(0.5), None);
+        }
+        let nan_knots = [0.0, f64::NAN, 1.0, 1.0];
+        assert_eq!(span_of(nan_knots.len(), &|i| nan_knots.get(i).copied(), 1, 2, 0.5), None);
+        let slightly_inverted = [0.0, 1.0, 1.0 - f64::EPSILON, 1.0];
+        assert_eq!(
+            span_of(slightly_inverted.len(), &|i| slightly_inverted.get(i).copied(), 1, 2, 1.0),
+            None
+        );
     }
 }
