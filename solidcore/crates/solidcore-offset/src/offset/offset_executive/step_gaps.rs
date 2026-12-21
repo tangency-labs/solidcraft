@@ -221,12 +221,13 @@ fn ends_within(b: &Brep, o: EdgeId, p: Point3, r: f64) -> Result<bool> {
 /// tolerance may grow to `r`. A vertex is cleared by [`curve_clears`] (a proof by boxes); an
 /// edge not sharing a vertex with `e` by [`curves_apart`] (the two curves' certified boxes,
 /// halved until every pair lies apart by more than `r` and the edge's tolerance). An edge whose
-/// proof fails is not cleared: the raise is then not made and the edge keeps its curve. Edges
-/// at `e`'s ends meet it at a vertex whose ball is proved clear separately. As in
+/// proof fails is not cleared: the raise is then not made and the edge keeps its curve. As in
 /// [`ball_is_clear`], only what the raise newly reaches refuses it: a vertex within an end's
 /// tolerance plus its own (the offset faces' copies of that end) or within `e`'s own tolerance
-/// plus its own (already on `e`, as the copies of `e` the offset faces hold until they are
-/// merged) is left out, and so is an edge with such a vertex.
+/// plus its own of `e`'s stored curve (already on `e`, as the copies of `e` the offset faces
+/// hold until they are merged) is left out, and so is an edge with such a vertex; the stored
+/// curve, not the new one, says what `e` already reached (#34749 review). Edges at `e`'s ends
+/// meet it at a vertex whose ball is proved clear separately.
 ///
 /// Pinned by `a_raised_edges_tube_that_reaches_another_edge_is_not_clear` and, through the
 /// shell, `shells_of_a_loft_with_nearly_tangent_sides_build_at_every_wall` (engine): without the
@@ -251,14 +252,23 @@ fn tube_is_clear(
         end_zones.push((x.point, x.tolerance));
     }
     let before = b.edge(e)?.tolerance;
-    // `w` is an end of `e` or one of its copies, or already lies on `e` (within its tolerance)
+    let stored = b.edge(e)?.curve.clone();
+    let stored_ivl = b.edge(e)?.interval;
+    // `w` is an end of `e` or one of its copies, or already lies on `e` as stored (within its
+    // tolerance): what the new curve reaches past that is checked below
     let at_an_end = |w: VertexId| -> Result<bool> {
         let x = b.vertex(w)?;
+        let on_stored = match stored.as_ref() {
+            Some(c) => {
+                curve_clears(kernel, c, &stored_ivl, x.point, before + x.tolerance)? == Some(false)
+            }
+            None => false,
+        };
         Ok(ends.contains(&w)
             || end_zones
                 .iter()
                 .any(|(q, t)| x.point.distance(*q) <= t + x.tolerance)
-            || curve_clears(kernel, curve, ivl, x.point, before + x.tolerance)? == Some(false))
+            || on_stored)
     };
     for &w in b.vertex_list() {
         if at_an_end(w)? {
@@ -5923,6 +5933,56 @@ mod tests {
         let ivl = b.edge(e).unwrap().interval;
         assert!(tube_is_clear(&kernel, &b, e, &curve, &ivl, 9.9).unwrap());
         assert!(!tube_is_clear(&kernel, &b, e, &curve, &ivl, 10.5).unwrap());
+    }
+
+    /// (#34749 review) What a raised edge already reached is read on its stored curve, not on
+    /// the new one: on a 10 mm box the bottom front edge, stored straight from (0, 0, 0) to
+    /// (10, 0, 0), is given a new curve bent up through the corner (0, 0, 10). That corner lies
+    /// on the new curve but 10 mm off the stored one, so it is newly reached and the 1 mm tube
+    /// is not clear. Taken on the new curve, the corner and the edges at it were left out as
+    /// already on the edge, and the tube passed while it runs along the box's left front edge.
+    #[test]
+    fn a_raised_edges_tube_reads_its_old_reach_on_the_stored_curve() {
+        use crate::primitive::api_primitives::create_box;
+
+        let mut kernel = Kernel::default();
+        let b = create_box(&mut kernel, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let e = b
+            .edge_list()
+            .iter()
+            .copied()
+            .find(|&e| {
+                let c = b.edge(e).unwrap();
+                let curve = c.curve.as_ref().unwrap();
+                let mid = curve
+                    .evaluate_point(&kernel, c.interval.evaluate(0.5))
+                    .unwrap();
+                mid.distance(Point3::new(5.0, 0.0, 0.0)) < 1e-9
+            })
+            .unwrap();
+        let stored = b.edge(e).unwrap().curve.clone().unwrap();
+        let ivl = b.edge(e).unwrap().interval;
+        let (from, to) = (
+            stored.evaluate_point(&kernel, ivl.min()).unwrap(),
+            stored.evaluate_point(&kernel, ivl.max()).unwrap(),
+        );
+        let bent = Curve::from(spline(
+            &[
+                [from.x, from.y, from.z],
+                [0.0, 0.0, 10.0],
+                [to.x, to.y, to.z],
+            ],
+            1,
+            &[
+                ivl.min(),
+                ivl.min(),
+                ivl.evaluate(0.5),
+                ivl.max(),
+                ivl.max(),
+            ],
+        ));
+        assert!(tube_is_clear(&kernel, &b, e, &stored, &ivl, 1.0).unwrap());
+        assert!(!tube_is_clear(&kernel, &b, e, &bent, &ivl, 1.0).unwrap());
     }
 
     /// (#34749 review) An edge clears a ball only by a proof: the quadratic arc through
