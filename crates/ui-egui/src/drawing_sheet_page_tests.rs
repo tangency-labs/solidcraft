@@ -10165,14 +10165,15 @@ fn the_section_menu_flips_it() {
 }
 
 /// Presses `handle` of `object` selected alone, moves it, drops the drag each way (Esc, an undo,
-/// another selection, the pan tool) and lets go: `kept` reads the same and nothing was sent.
+/// another selection, the pan tool) and lets go: `kept` reads the same and nothing was sent, the
+/// whole document included. Then the same drag let go as usual moves it in one undo step.
 fn drop_each_way(h: &mut Harness, object: u64, handle: &str, kept: &dyn Fn(&Harness) -> String) {
     let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
     for way in ["escape", "undo", "selection", "pan"] {
         let note = h.app.run("drawing.note.add", json!({"anchor": {"sheet": "Sheet 1"}, "at": [300, 230], "content": "N"})).unwrap();
         settle(h);
         select_only(h, object);
-        let (before, undo) = (kept(h), h.app.session.undo.len());
+        let (before, undo, document) = (kept(h), h.app.session.undo.len(), h.app.session.doc.to_json());
         let from = crate::scenario::handle_at(handle).unwrap_or_else(|| panic!("{handle} is shown"));
         h.frame_with(vec![egui::Event::PointerMoved(from), button(from, true)]);
         let to = from + egui::vec2(30.0, -20.0);
@@ -10195,15 +10196,42 @@ fn drop_each_way(h: &mut Harness, object: u64, handle: &str, kept: &dyn Fn(&Harn
         assert_eq!(kept(h), before, "{handle}, {way}: as it was");
         let expected = if way == "undo" { undo - 1 } else { undo };
         assert_eq!(h.app.session.undo.len(), expected, "{handle}, {way}: nothing sent: {note}");
+        // The undo took the note back; nothing else changed anything.
+        assert!(way == "undo" || h.app.session.doc.to_json() == document, "{handle}, {way}: the document as it was");
     }
+    select_only(h, object);
+    let (before, undo) = (kept(h), h.app.session.undo.len());
+    let from = crate::scenario::handle_at(handle).unwrap_or_else(|| panic!("{handle} is shown again"));
+    let by = egui::vec2(30.0, -20.0);
+    drag_in_frames(h, from, by, 6);
+    release(h, from + by);
+    settle(h);
+    assert_ne!(kept(h), before, "{handle}: the next drag moves it");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "{handle}: in one undo step");
 }
 
-/// A detail's region is on the shared grips (#32740): it drops its drag on Esc, an undo, another
-/// selection and the pan tool, and letting go then sends nothing.
+/// Every set on the shared grips (#32740), a detail's region, a cutting line, a placed symbol and a
+/// centre mark's arms, drops its drag on Esc, an undo, another selection and the pan tool: letting go
+/// then sends nothing, and the next drag works.
 #[test]
 fn each_grip_set_cancels_on_undo_selection_and_navigation() {
     let (mut h, front) = plate_sheet();
     let detail = selected_detail(&mut h, &front, json!({"circle": {"centre": [140, 180], "radius": 10}}));
     let region = move |h: &Harness| format!("{:?}", h.app.session.drawing("drawing.inspect").unwrap().view(detail).map(|view| &view.kind));
     drop_each_way(&mut h, detail, "detail_region_radius", &region);
+
+    let (mut h, _, section) = plate_section(full_line());
+    drop_each_way(&mut h, section, "cut_end_1", &move |h| format!("{:?}", section_kept(h, section)));
+
+    let (mut h, _) = plate_sheet();
+    let symbol = placed_symbol(&mut h, false, json!({}));
+    drop_each_way(&mut h, symbol, "symbol_turn", &move |h| format!("{:?}", placement(h, symbol)));
+
+    let (mut h, front) = holed_plate_dimensioning();
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(2);
+    let mark = h.app.run("drawing.center_mark.add", json!({"view": front, "edge": [56, 0, 10], "overshoot_mm": 2.0})).unwrap()["mark"].clone();
+    let mark = solidcraft_engine::doc::ids::decode(mark.as_str().unwrap()).unwrap();
+    let arms = move |h: &Harness| format!("{:?}", h.app.session.drawing("drawing.inspect").unwrap().centre_mark(mark));
+    drop_each_way(&mut h, mark, "centre_end_+x", &arms);
 }
