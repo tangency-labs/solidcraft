@@ -5,7 +5,7 @@ use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_doc::{Mat, apply_point};
-use solidcraft_geom::{Aabb3, Bvh, Mesh, MeshGeom};
+use solidcraft_geom::{Aabb3, Bvh, Mesh, MeshGeom, Vec3Geom as _};
 use solidcraft_kernel::api::record::Vec3;
 
 use super::{
@@ -1254,6 +1254,36 @@ fn gap_bits(r: Result<Vec<Gap>>) -> Result<Vec<GapBits>> {
 
 fn meshes_placed() -> usize {
     PLACED.with(Cell::get)
+}
+
+#[test]
+fn curved_pair_gap_uses_the_solid_boundaries_at_the_cutoff() {
+    let mut s = Session::default();
+    for (name, center) in [("A", [0, 0, 0]), ("B", [15, 20, 0])] {
+        part(&mut s, name, &[("solid.sphere", json!({"radius": 10, "center": center}))]);
+    }
+    run(&mut s, "contact.create", json!({"occurrences": ["A", "B"]}));
+    let geometry = ContactGeometry::new(&s).unwrap();
+    assert_eq!(geometry.bodies.len(), 2);
+    for cached in &geometry.bodies {
+        assert_eq!(cached.body.face_count(), 1);
+        assert_eq!(cached.body.edge_count(), 1);
+        assert_eq!(cached.body.vertex_count(), 2);
+        assert_eq!(cached.body.shell_count(), 1);
+    }
+
+    // The centres are 25 mm apart by the 15-20-25 right triangle.
+    // The two radii leave 5 mm along the line of centres.
+    let gap = 5.0;
+    let margin = 1e-5;
+    let measured = geometry.gaps(&s, f64::INFINITY, &mut 0, usize::MAX).unwrap();
+    assert_eq!(measured.len(), 1);
+    assert!((measured[0].mm - gap).abs() <= margin, "distance {}", measured[0].mm);
+    assert!((measured[0].at.0.dist(measured[0].at.1) - gap).abs() <= margin);
+    let below = geometry.gaps(&s, gap - margin, &mut 0, usize::MAX).unwrap();
+    assert!(below.is_empty(), "the gap is outside the lower cutoff");
+    let above = geometry.gaps(&s, gap + margin, &mut 0, usize::MAX).unwrap();
+    assert_eq!(above.len(), 1, "the gap is inside the upper cutoff");
 }
 
 /// Random drives, cutoffs and budgets: the gaps, their errors and their work are those of placing
