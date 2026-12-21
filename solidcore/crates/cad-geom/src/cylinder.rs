@@ -144,18 +144,14 @@ pub fn trimmed_radius_band(
     }
     let mut band = I::point(radius);
     let point = |p| box_axis_distances(origin, axis, p, p);
-    let mut include = |d: I, tolerance: f64| {
-        // A certified on-cylinder boundary adds nothing. The record tolerance
-        // defines that certificate, independently of the caller's contact tolerance.
-        if d.lo < radius - tolerance || d.hi > radius + tolerance {
-            band = band.hull(d);
-        }
-    };
+    // Every boundary counts where it lies, however far its own tolerance lets it stray from the
+    // cylinder: the exact solve measures edges and vertices there too.
+    let mut include = |d: I| band = band.hull(d);
     for boundary in &face.loops {
         match boundary {
             Loop::Vertex { vertex } => {
                 let v = record.vertices.get(*vertex as usize)?;
-                include(point(v.point)?, v.tolerance);
+                include(point(v.point)?);
             }
             Loop::Edges { edges } => {
                 for usage in edges {
@@ -193,10 +189,10 @@ pub fn trimmed_radius_band(
                             curve_box_axis_distances(origin, axis, lo, hi)?
                         }
                     };
-                    include(d, edge.tolerance);
+                    include(d);
                     for id in edge.vertices {
                         let vertex = record.vertices.get(id as usize)?;
-                        include(point(vertex.point)?, vertex.tolerance);
+                        include(point(vertex.point)?);
                     }
                 }
             }
