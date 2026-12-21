@@ -2909,9 +2909,14 @@ fn distance_to_loop(loop_: &Loop2, p: Vec2) -> Option<f64> {
 
 /// A closed polyline through the loop's points (curves drawn as lines).
 fn loop_to_pline(loop_: &Loop2) -> Option<cavalier_contours::polyline::Polyline<f64>> {
+    loop_to_pline_within(loop_, CURVE_TOLERANCE)
+}
+
+/// [`loop_to_pline`], its curves drawn within `tolerance` of the loop.
+fn loop_to_pline_within(loop_: &Loop2, tolerance: f64) -> Option<cavalier_contours::polyline::Polyline<f64>> {
     use cavalier_contours::polyline::{PlineSource, PlineSourceMut, Polyline};
     let mut pl = Polyline::<f64>::new_closed();
-    for point in loop_.polyline(CURVE_TOLERANCE) {
+    for point in loop_.polyline(tolerance) {
         pl.add(point.x, point.y, 0.0);
     }
     (pl.vertex_count() >= 3).then_some(pl)
@@ -4278,16 +4283,30 @@ fn copper_meshes(board: &KicadBoard, thickness: f64, mode: KicadCopper, warnings
     // Modelled copper also lines every plated pad hole that is drilled, as it does a via's: a hole
     // the import leaves out has no drill by now (see `keep_holes`), and an unplated one has no
     // copper on its wall. A hole that reaches the board's edge or a cutout (a castellated pad) is
-    // open on one side, where a whole tube would hang out of the board: it has no barrel.
+    // open on one side: its barrel is the part of the tube on the board, the half-barrel that
+    // lines the notch.
     if mode == KicadCopper::Mesh {
+        let mut outlines: Option<Vec<Loop2>> = None;
         for footprint in &board.footprints {
             let transform = footprint_world(footprint);
             for drill in footprint.pads.iter().filter_map(|pad| pad_drill(&transform, pad)).filter(|drill| drill.plated) {
-                if reaches_an_outline(&board.outlines, &drill) {
+                if !reaches_an_outline(&board.outlines, &drill) {
+                    let Some(region) = barrel_region(&drill) else { continue };
+                    add(&mut pad_barrels, &|p| p.add_region(&region, 0.0, thickness));
                     continue;
                 }
-                let Some(region) = barrel_region(&drill) else { continue };
-                add(&mut pad_barrels, &|p| p.add_region(&region, 0.0, thickness));
+                let loops = outlines.get_or_insert_with(|| outline_loops(board).unwrap_or_default());
+                match edge_barrel_regions(loops, &drill) {
+                    Some(regions) => {
+                        for region in &regions {
+                            add(&mut pad_barrels, &|p| p.add_region(region, 0.0, thickness));
+                        }
+                    }
+                    None => warnings.push(format!(
+                        "the barrel of the plated hole at ({:.3}, {:.3}) mm, on the board's edge, could not be cut along it: it is left out",
+                        drill.center[0], -drill.center[1]
+                    )),
+                }
             }
         }
     }
@@ -4654,6 +4673,14 @@ fn via_region(center: [f64; 2], radius: f64, hole: f64) -> Option<Region2> {
 /// None for a drill that cannot be read, or one no wider than twice the wall, which the plating
 /// would fill.
 fn barrel_region(drill: &KicadDrill) -> Option<Region2> {
+    let (outer, opening) = barrel_loops(drill, 0.0)?;
+    Some(Region2 { outer, holes: vec![opening.reversed()] })
+}
+
+/// The two outlines of a plated hole's barrel, as in [`barrel_region`]: the drill's, and the
+/// opening one wall in. `turn` turns both about the drill's centre (radians), as [`notch_loop`]
+/// does when a cut along the board's edge fails.
+fn barrel_loops(drill: &KicadDrill, turn: f64) -> Option<(Loop2, Loop2)> {
     let size = [drill.size[0].abs(), drill.size[1].abs()];
     let walls = 2.0 * PLATING_THICKNESS;
     let readable = drill.center.iter().chain(&size).all(|value| value.is_finite()) && drill.angle.is_finite();
@@ -4663,12 +4690,75 @@ fn barrel_region(drill: &KicadDrill) -> Option<Region2> {
     let center = Vec2::new(drill.center[0], drill.center[1]);
     let outline = |size: [f64; 2]| {
         if (size[0] - size[1]).abs() <= 1e-6 {
-            Loop2::circle_from(center, size[0] * 0.5, 0.0)
+            Loop2::circle_from(center, size[0] * 0.5, turn)
         } else {
-            slot_loop(center, size[0], size[1], drill.angle)
+            slot_loop(center, size[0], size[1], drill.angle + turn)
         }
     };
-    Some(Region2 { outer: outline(size), holes: vec![outline([size[0] - walls, size[1] - walls]).reversed()] })
+    Some((outline(size), outline([size[0] - walls, size[1] - walls])))
+}
+
+/// The barrel of a plated hole that reaches the board's edge or a cutout (a castellated pad): the
+/// part of the tube on the board, which lines the notch the hole leaves in the edge. Each outline
+/// the drill crosses keeps its board side (inside an outer edge, outside a cutout), and the
+/// plating's opening is taken out of what is left. Empty when none of the tube is on the board;
+/// None when the cut fails, after the turns [`notch_loop`] tries for a vertex lying exactly on an
+/// edge, or when it leaves a shape a region cannot hold.
+fn edge_barrel_regions(loops: &[Loop2], drill: &KicadDrill) -> Option<Vec<Region2>> {
+    use cavalier_contours::polyline::{BooleanOp, BooleanResultInfo, PlineSource, PlineSourceMut, Polyline};
+    // The tube's sides are drawn well within its wall, which the board's usual curve tolerance
+    // (0.02 mm) would nearly close up.
+    let oriented = |loop_: &Loop2| {
+        let mut pl = loop_to_pline_within(loop_, PLATING_THICKNESS * 0.1)?;
+        if pl.area() < 0.0 {
+            pl.invert_direction_mut();
+        }
+        Some(pl)
+    };
+    // An outline is an outer edge at an even depth (inside no other outline, or inside a cutout's
+    // own island) and a cutout at an odd one, as `regions_from_loops` reads them.
+    let depth = |i: usize| -> usize {
+        let Some(point) = loops.get(i).and_then(|l| l.polyline(CURVE_TOLERANCE).first().copied()) else { return 0 };
+        loops.iter().enumerate().filter(|(j, other)| *j != i && other.contains(point)).count()
+    };
+    'turns: for turn in [0.0_f64, 0.001, -0.0023, 0.0057] {
+        let (outer, opening) = barrel_loops(drill, turn)?;
+        let points = outer.polyline(CURVE_TOLERANCE);
+        let mut pieces: Vec<Polyline<f64>> = vec![oriented(&outer)?];
+        for (i, edge) in loops.iter().enumerate() {
+            // Only an outline the drill crosses, with its outline on both sides of it.
+            if !(points.iter().any(|p| edge.contains(*p)) && points.iter().any(|p| !edge.contains(*p))) {
+                continue;
+            }
+            let cut = oriented(edge)?;
+            let op = if depth(i) % 2 == 0 { BooleanOp::And } else { BooleanOp::Not };
+            let mut kept = Vec::new();
+            for piece in &pieces {
+                let result = piece.boolean(&cut, op);
+                if matches!(result.result_info, BooleanResultInfo::InvalidInput) || !result.neg_plines.is_empty() {
+                    continue 'turns;
+                }
+                kept.extend(result.pos_plines.into_iter().map(|r| r.pline));
+            }
+            pieces = kept;
+        }
+        let opening = oriented(&opening)?;
+        let mut regions = Vec::new();
+        for piece in &pieces {
+            let result = piece.boolean(&opening, BooleanOp::Not);
+            if matches!(result.result_info, BooleanResultInfo::InvalidInput) {
+                continue 'turns;
+            }
+            let holes: Vec<Loop2> = result.neg_plines.iter().filter_map(|r| pline_to_loop(&r.pline)).map(|h| h.reversed()).collect();
+            match (result.pos_plines.as_slice(), holes.is_empty()) {
+                ([only], false) => regions.push(Region2 { outer: pline_to_loop(&only.pline)?, holes }),
+                (all, true) => regions.extend(all.iter().filter_map(|r| pline_to_loop(&r.pline)).map(|outer| Region2 { outer, holes: Vec::new() })),
+                _ => return None,
+            }
+        }
+        return Some(regions);
+    }
+    None
 }
 
 /// The outline of a pad's drill in the footprint frame (a circle, or a slot for an oblong drill).

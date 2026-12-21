@@ -1939,22 +1939,68 @@ fn a_plated_slot_has_a_stadium_barrel() {
 fn only_drilled_plated_pad_holes_have_a_barrel() {
     let all = import_copper(HOLES, KicadHoles::All, KicadCopper::Mesh);
     let points = pad_barrel_points(&all);
-    // The pin at x = 10 (drill 1) and the mounting hole at x = 22 (drill 3.2), both on y = −5.
+    // The pin at x = 10 (drill 1) and the mounting hole at x = 22 (drill 3.2), both on y = −5,
+    // and the board's half of the castellated pin's at x = 27 on the edge.
     let ((x0, x1), (y0, y1)) = (span(&points, 0), span(&points, 1));
-    assert!((x0 - 9.5).abs() < 5e-3 && (x1 - 23.6).abs() < 1e-6, "X {x0} to {x1}");
+    assert!((x0 - 9.5).abs() < 5e-3 && (x1 - 27.5).abs() < 1e-6, "X {x0} to {x1}");
     // A circle is drawn as chords from its point on +X, so its other sides may fall just short.
-    assert!((y0 + 6.6).abs() < 5e-3 && (y1 + 3.4).abs() < 5e-3, "Y {y0} to {y1}");
+    assert!((y0 + 10.0).abs() < 1e-6 && (y1 + 3.4).abs() < 5e-3, "Y {y0} to {y1}");
     // Nothing about the unplated peg at x = 15, drill 1.5.
     assert!(!points.iter().any(|p| (p[0] - 15.0).abs() < 1.0), "the unplated hole has no barrel");
     let ring = |r: f64| std::f64::consts::PI * (r * r - (r - 0.025) * (r - 0.025)) * 1.6;
-    let (volume, want) = (layer_area(&all, "Copper pad barrels", 1.0), ring(0.5) + ring(1.6));
+    let (volume, want) = (layer_area(&all, "Copper pad barrels", 1.0), ring(0.5) + ring(1.6) + ring(0.5) / 2.0);
     assert!((volume - want).abs() < want * 0.01, "{volume} vs {want}");
     // Only the holes that are drilled: with the mounting holes alone the pin is whole copper, and
-    // with no holes there is nothing to line (the castellated one, always cut, has no barrel).
+    // with no holes only the castellated half-hole, always cut since it shapes the board, is lined.
     let mounting = import_copper(HOLES, KicadHoles::Mounting, KicadCopper::Mesh);
     let (x0, x1) = span(&pad_barrel_points(&mounting), 0);
-    assert!((x0 - 20.4).abs() < 5e-3 && (x1 - 23.6).abs() < 1e-6, "X {x0} to {x1}");
-    assert!(pad_barrel_points(&import_copper(HOLES, KicadHoles::None, KicadCopper::Mesh)).is_empty());
+    assert!((x0 - 20.4).abs() < 5e-3 && (x1 - 27.5).abs() < 1e-6, "X {x0} to {x1}");
+    let none = pad_barrel_points(&import_copper(HOLES, KicadHoles::None, KicadCopper::Mesh));
+    let (x0, x1) = span(&none, 0);
+    assert!((x0 - 26.5).abs() < 5e-3 && (x1 - 27.5).abs() < 1e-6, "X {x0} to {x1}");
+}
+
+/// A castellated pad's hole, cut in half by the board's edge, has the half of its barrel on the
+/// board: the tube lining the notch, from the front face to the back one, and nothing past the
+/// edge. A hole across the edge of a cutout keeps the side outside the cutout.
+#[test]
+fn a_castellated_hole_has_the_boards_half_of_its_barrel() {
+    let source = r#"(kicad_pcb (general (thickness 1.6))
+      (gr_rect (start 0 0) (end 30 10) (layer "Edge.Cuts"))
+      (gr_rect (start 12 3) (end 18 7) (layer "Edge.Cuts"))
+      (footprint "Connector:Castellated" (layer "F.Cu") (at 5 10)
+        (pad "1" thru_hole circle (at 0 0) (size 1.6 1.6) (drill 1) (layers "*.Cu" "*.Mask")))
+      (footprint "Connector:Slot" (layer "F.Cu") (at 25 0)
+        (pad "1" thru_hole oval (at 0 0) (size 1.6 3) (drill oval 1 2.4) (layers "*.Cu" "*.Mask")))
+      (footprint "Connector:Cutout" (layer "F.Cu") (at 12 5)
+        (pad "1" thru_hole circle (at 0 0) (size 1.6 1.6) (drill 1) (layers "*.Cu" "*.Mask"))))"#;
+    let imported = import_copper(source, KicadHoles::All, KicadCopper::Mesh);
+    let points = pad_barrel_points(&imported);
+    let near = |x: f64, y: f64| -> Vec<[f64; 3]> { points.iter().copied().filter(|p| (p[0] - x).abs() < 1.5 && (p[1] - y).abs() < 1.5).collect() };
+    // The edge pin at (5, 10): the board is KiCad's y < 10, SolidCraft's y > −10.
+    let edge = near(5.0, -10.0);
+    assert!(!edge.is_empty(), "the castellated hole has a barrel");
+    let ((y0, y1), (z0, z1)) = (span(&edge, 1), span(&edge, 2));
+    assert!((y0 + 10.0).abs() < 1e-6 && (y1 + 9.5).abs() < 5e-3, "Y {y0} to {y1}");
+    assert!(z0.abs() < 1e-9 && (z1 - 1.6).abs() < 1e-9, "Z {z0} to {z1}");
+    // The slot at (25, 0), its long side across the top edge: the board's half, down to y = −1.2.
+    let slot = near(25.0, 0.0);
+    let (y0, y1) = span(&slot, 1);
+    assert!((y0 + 1.2).abs() < 5e-3 && y1.abs() < 1e-6, "slot Y {y0} to {y1}");
+    // The pin at (12, 5) on the cutout's left edge keeps the board's side, x < 12.
+    let cutout = near(12.0, -5.0);
+    let (x0, x1) = span(&cutout, 0);
+    assert!((x0 - 11.5).abs() < 5e-3 && (x1 - 12.0).abs() < 1e-6, "cutout X {x0} to {x1}");
+    // Half a ring each, 1.6 mm tall.
+    let ring = |r: f64| std::f64::consts::PI * (r * r - (r - 0.025) * (r - 0.025)) * 1.6;
+    let slot_ring = |w: f64, h: f64| {
+        let t = 0.025;
+        let stadium = |w: f64, h: f64| std::f64::consts::PI * w * w / 4.0 + w * (h - w);
+        (stadium(w, h) - stadium(w - 2.0 * t, h - 2.0 * t)) * 1.6
+    };
+    let (volume, want) = (layer_area(&imported, "Copper pad barrels", 1.0), ring(0.5) / 2.0 + ring(0.5) / 2.0 + slot_ring(1.0, 2.4) / 2.0);
+    assert!((volume - want).abs() < want * 0.01, "{volume} vs {want}");
+    assert!(!imported.feature.warnings.iter().any(|w| w.contains("barrel")), "{:?}", imported.feature.warnings);
 }
 
 #[test]
