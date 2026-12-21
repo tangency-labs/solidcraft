@@ -6046,8 +6046,13 @@ fn blend_on_body_inner(
         && !has_swept
         && back.is_empty()
         && corners == Corners::Filled
-        && may_cross_seams(k, b, &picked, each)?
-    {
+        // the probe only decides whether the last try is worth arming: any error of it but a
+        // cancellation is "no seam", so it never fails a round main builds
+        && match may_cross_seams(k, b, &picked, each) {
+            Ok(may) => may,
+            Err(e) if e.is_cancelled() => return Err(e),
+            Err(_) => false,
+        } {
         if split_state == SeamSplit::Armed {
             b.snapshot().ok()
         } else {
