@@ -826,11 +826,12 @@ fn a_spline_guide_rail_builds_when_a_section_meets_it_between_fit_points() {
     {
         let mut s = crate::session();
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rail"}));
-        // Rail runs from x = -10 through (0, 0) (section 1) to (6, 4) (missing section 2 at y = 0).
-        // Its end (6, 4) is ~7.2 mm from section 1, closer than its start (-10, 0) at 10 mm,
-        // so the reversed direction is tried first and fails on section 1 unless the error picks
-        // the orientation that matched more sections.
-        run(&mut s, "sketch.line", json!({"points": [[-10, 0], [0, 0], [6, 4]], "ids": ["l1", "l2"]}));
+        // Rail runs from x = -10 through (0, 0) (section 1) to (6, 4) (missing section 2 at
+        // y = 0) and back across x = 0 at (0, 4) to (-1, 4). Its end (-1, 4) is ~1 mm from
+        // section 1's plane, closer than its start (-10, 0) at 10 mm, so the reversed direction
+        // is tried first and crosses section 1 off-outline at (0, 4) (failing section 1), while
+        // the forward direction passes section 1 at (0, 0) and fails section 2.
+        run(&mut s, "sketch.line", json!({"points": [[-10, 0], [0, 0], [6, 4], [-1, 4]], "ids": ["l1", "l2", "l3"]}));
         run(&mut s, "sketch.finish", json!({}));
 
         run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "S1"}));
@@ -842,7 +843,10 @@ fn a_spline_guide_rail_builds_when_a_section_meets_it_between_fit_points() {
         run(&mut s, "sketch.finish", json!({}));
 
         let err = s
-            .execute("solid.loft", &json!({"sections": [{"sketch": "S1"}, {"sketch": "S2"}], "rails": [{"sketch": "Rail", "curves": ["l1", "l2"]}]}))
+            .execute(
+                "solid.loft",
+                &json!({"sections": [{"sketch": "S1"}, {"sketch": "S2"}], "rails": [{"sketch": "Rail", "curves": ["l1", "l2", "l3"]}]}),
+            )
             .unwrap_err()
             .to_string();
         assert!(err.contains("section 2"), "expected section 2 refusal, got: {err}");

@@ -535,12 +535,25 @@ impl PathSpan {
                 let Some(b) = self.space_bezier() else {
                     return Vec::new();
                 };
-                let coeffs: Vec<f64> = b
-                    .ctrl()
+                let ctrl = b.ctrl();
+                let w_scale = ctrl.iter().fold(0.0_f64, |m, h| m.max(h.w.abs()));
+                if !(w_scale > 0.0 && w_scale.is_finite()) {
+                    return Vec::new();
+                }
+                let coeffs: Vec<f64> = ctrl
                     .iter()
-                    .map(|h| dot(h.xyz() - origin * h.w))
+                    .map(|h| dot(h.xyz() - origin * h.w) / w_scale)
                     .collect();
-                bernstein_interior_roots(&coeffs)
+                let max_coord = ctrl.iter().fold(1.0_f64, |m, h| {
+                    let p = h.xyz() / w_scale;
+                    m.max(p.x.abs()).max(p.y.abs()).max(p.z.abs())
+                });
+                let max_coeff = coeffs.iter().fold(0.0_f64, |m, &c| m.max(c.abs()));
+                if !(max_coeff > 1e-12 * max_coord && max_coeff.is_finite()) {
+                    return Vec::new();
+                }
+                let normalized: Vec<f64> = coeffs.iter().map(|&c| c / max_coeff).collect();
+                bernstein_interior_roots(&normalized)
             }
         }
     }
@@ -645,14 +658,56 @@ impl PathSpan {
             };
         }
         let steps = steps.max(1);
+        let unit_planes: Vec<(Vec3, Vec3)> = planes
+            .iter()
+            .filter_map(|&(o, n)| unit3(n).map(|u| (o, u)))
+            .collect();
+        let min_plane_dist = |t: f64| -> f64 {
+            let Some(p) = self.point_at(t) else {
+                return f64::INFINITY;
+            };
+            unit_planes
+                .iter()
+                .map(|&(o, n)| {
+                    let d = p - o;
+                    (d.x * n.x + d.y * n.y + d.z * n.z).abs()
+                })
+                .fold(f64::INFINITY, f64::min)
+        };
         let mut params = Vec::with_capacity(steps + crossings.len());
+        let mut drop_crossing = vec![false; crossings.len()];
         for i in 1..steps {
             let t = i as f64 / steps as f64;
-            if crossings.iter().all(|&c| (t - c).abs() > 1e-6) {
+            let mut has_near = false;
+            let mut uniform_better = true;
+            let mut dt_cache: Option<f64> = None;
+            for &c in &crossings {
+                if (t - c).abs() <= 1e-6 {
+                    has_near = true;
+                    let dt = *dt_cache.get_or_insert_with(|| min_plane_dist(t));
+                    let dc = min_plane_dist(c);
+                    if dt > dc || (dt > 0.0 && dt == dc) {
+                        uniform_better = false;
+                        break;
+                    }
+                }
+            }
+            if !has_near {
                 params.push(t);
+            } else if uniform_better {
+                params.push(t);
+                for (c, drop) in crossings.iter().zip(&mut drop_crossing) {
+                    if (t - *c).abs() <= 1e-6 {
+                        *drop = true;
+                    }
+                }
             }
         }
-        params.extend(crossings);
+        for (&c, &drop) in crossings.iter().zip(&drop_crossing) {
+            if !drop {
+                params.push(c);
+            }
+        }
         params.sort_by(f64::total_cmp);
         params.push(1.0);
         params
@@ -741,7 +796,7 @@ fn bernstein_interior_roots(coeffs: &[f64]) -> Vec<f64> {
         return Vec::new();
     }
     let scale = coeffs.iter().fold(0.0_f64, |m, &c| m.max(c.abs()));
-    if scale <= 1e-12 || !scale.is_finite() {
+    if !(scale > 0.0 && scale.is_finite()) {
         return Vec::new();
     }
     let mut roots = Vec::new();
@@ -796,6 +851,13 @@ fn bernstein_interior_roots(coeffs: &[f64]) -> Vec<f64> {
         subdivisions += 1;
         let mid = 0.5 * (lo + hi);
         let (left, right) = split_bernstein_mid(&c);
+        if mid > 1e-12
+            && mid < 1.0 - 1e-12
+            && left.last().is_some_and(|&v| v == 0.0)
+            && eval_bernstein(coeffs, mid) == 0.0
+        {
+            roots.push(mid);
+        }
         stack.push((right, mid, hi, depth + 1));
         stack.push((left, lo, mid, depth + 1));
     }
@@ -1369,6 +1431,52 @@ mod tests {
         assert_eq!(s_ts.len(), 3, "{s_ts:?}");
         for t in s_ts {
             assert!(s_curve.point_at(t).unwrap().y.abs() < 1e-12);
+        }
+
+        // Quadratic tangent to y = 0 at t = 0.5: must retain the exact y == 0.0 sample rather
+        // than replacing it with a nearby off-plane approximation.
+        let tangent_quad = PathSpan::Bezier(
+            SpaceBezier::new(&[
+                HPoint::weighted(Vec3::new(0.0, 1.0, 0.0), 1.0),
+                HPoint::weighted(Vec3::new(5.0, -1.0, 0.0), 1.0),
+                HPoint::weighted(Vec3::new(10.0, 1.0, 0.0), 1.0),
+            ])
+            .unwrap(),
+        );
+        let tangent_pts = tangent_quad.points_after_start_at_planes(1e-2, &[(Vec3::ZERO, Vec3::Y)]);
+        assert!(
+            tangent_pts.iter().any(|p| p.y == 0.0),
+            "tangent quadratic must keep exact y == 0.0 sample: {tangent_pts:?}"
+        );
+
+        // Homogeneous scaling invariance: multiplying every homogeneous control point by 1e-13
+        // represents the same cubic curve and must still find both interior y = 0 crossings.
+        let unscaled = PathSpan::Bezier(
+            SpaceBezier::cubic([
+                Vec3::new(0.0, 1.0, 0.0),
+                Vec3::new(3.0, -1.0, 0.0),
+                Vec3::new(7.0, -1.0, 0.0),
+                Vec3::new(10.0, 1.0, 0.0),
+            ])
+            .unwrap(),
+        );
+        let scaled_factor = 1e-13;
+        let scaled_ctrl: Vec<HPoint> = [
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(3.0, -1.0, 0.0),
+            Vec3::new(7.0, -1.0, 0.0),
+            Vec3::new(10.0, 1.0, 0.0),
+        ]
+        .into_iter()
+        .map(|p| HPoint::weighted(p, scaled_factor))
+        .collect();
+        let scaled = PathSpan::Bezier(SpaceBezier::new(&scaled_ctrl).unwrap());
+        let ts_unscaled = unscaled.plane_crossings(Vec3::ZERO, Vec3::Y);
+        let ts_scaled = scaled.plane_crossings(Vec3::ZERO, Vec3::Y);
+        assert_eq!(ts_unscaled.len(), 2, "{ts_unscaled:?}");
+        assert_eq!(ts_scaled.len(), 2, "{ts_scaled:?}");
+        for (a, b) in ts_unscaled.iter().zip(&ts_scaled) {
+            assert!((a - b).abs() < 1e-11, "{ts_unscaled:?} vs {ts_scaled:?}");
         }
     }
 }
