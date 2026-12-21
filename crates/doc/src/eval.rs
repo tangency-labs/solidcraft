@@ -12221,6 +12221,11 @@ impl Model {
                     if let Some(&k) = self.component_keys.get(&f.id) {
                         component_keys.insert(f.id, k);
                     }
+                    // A full walk charges each whole state against the one before it, so a reused
+                    // row's state, charged by the pass that built it, is the last one charged: the
+                    // tail this pass saves starts the next resume's charges there, not at the empty
+                    // model, which charged the reused bodies again (#34422 review).
+                    let charged_here = resumed_at == 0 && !old.skipped && old.error.is_none();
                     if moved.is_empty() {
                         if !old.skipped {
                             state = old.state.clone();
@@ -12231,6 +12236,9 @@ impl Model {
                             state = with_moved(&old.state, &moved);
                         }
                         out.push(FeatureResult { state: state.clone(), ..old.clone() });
+                    }
+                    if charged_here {
+                        charged_base = state.clone();
                     }
                     if !old.skipped
                         && old.error.is_none()
