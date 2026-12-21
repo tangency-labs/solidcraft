@@ -143,6 +143,7 @@ fn the_command_icon_and_option_pictures_are_drawn_where_the_command_is() {
         approval: String::new(),
         disabled: false,
         groups: Default::default(),
+        folder_requests: Vec::new(),
         entries: vec![seat.clone()],
         ribbon_groups: Vec::new(),
         panel_entries: Default::default(),

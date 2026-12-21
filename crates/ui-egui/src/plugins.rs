@@ -1196,7 +1196,7 @@ fn folder_grants(app: &mut SolveApp, ui: &mut egui::Ui, plugin: &Plugin) {
             .filter(|g| g.package_hash.as_deref() == Some(plugin.approval.as_str()))
             .and_then(|g| g.folders.iter().find(|g| g.name == request.name));
         let current = stored.map(|g| g.folder.display().to_string()).unwrap_or_default();
-        let key = egui::Id::new(("plugin_folder_edit", &plugin.id, &plugin.approval, &request.name, &current));
+        let key = egui::Id::unique(("plugin_folder_edit", &plugin.id, &plugin.approval, &request.name, &current));
         let mut path = ui.ctx().data_mut(|data| data.get_temp::<String>(key)).unwrap_or_else(|| current.clone());
         let access = solidcraft_ui_text::tr_by_id(match (request.read, request.write) {
             (true, true) => "prefs.plugin_folder_read_write",
