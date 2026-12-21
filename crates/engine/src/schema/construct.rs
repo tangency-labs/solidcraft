@@ -127,10 +127,15 @@ pub struct PointCenterParams {
 pub struct PointEdgePlaneParams {
     /// The line: a straight edge, a sketch line, X, Y, Z or a construction axis (a circular edge
     /// or a cylinder, cone or torus face gives its axis), not parallel to the plane. Or a curve (a
-    /// sketch arc, circle or spline, or another curved model edge) that meets the plane at one point.
+    /// circular edge whose axis is parallel to the plane, a sketch arc, circle or spline, or another
+    /// curved model edge) that meets the plane at one or two points.
     pub edge: GeoRefParam,
     /// The plane or planar face.
     pub plane: GeoRefParam,
+    /// Where the curve meets the plane at two points: take the other one. Default: false.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub other_side: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: ConstructionCommon,
 }
