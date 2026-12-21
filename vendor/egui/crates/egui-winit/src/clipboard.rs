@@ -5,10 +5,7 @@ use raw_window_handle::RawDisplayHandle;
 /// If the "clipboard" feature is off, or we cannot connect to the OS clipboard,
 /// then a fallback clipboard that just works within the same app is used instead.
 pub struct Clipboard {
-    #[cfg(all(
-        not(any(target_os = "android", target_os = "ios")),
-        feature = "arboard",
-    ))]
+    #[cfg(all(not(any(target_os = "android", target_os = "ios")), feature = "arboard",))]
     arboard: Option<arboard::Clipboard>,
 
     #[cfg(all(
@@ -65,6 +62,10 @@ impl Clipboard {
         expect(clippy::needless_pass_by_ref_mut, clippy::unnecessary_wraps)
     )]
     pub fn get(&mut self) -> Option<String> {
+        #[cfg(target_os = "ios")]
+        {
+            return winit::platform::ios::clipboard::text();
+        }
         #[cfg(all(
             any(
                 target_os = "linux",
@@ -87,10 +88,7 @@ impl Clipboard {
             }
         }
 
-        #[cfg(all(
-            not(any(target_os = "android", target_os = "ios")),
-            feature = "arboard",
-        ))]
+        #[cfg(all(not(any(target_os = "android", target_os = "ios")), feature = "arboard",))]
         if let Some(clipboard) = &mut self.arboard {
             return match clipboard.get_text() {
                 Ok(text) => Some(text),
@@ -107,10 +105,15 @@ impl Clipboard {
             };
         }
 
+        #[cfg(not(target_os = "ios"))]
         Some(self.clipboard.clone())
     }
 
     pub fn set_text(&mut self, text: String) {
+        #[cfg(target_os = "ios")]
+        if let Err(error) = winit::platform::ios::clipboard::set_text(&text) {
+            log::error!("UIKit copy/cut error: {error}");
+        }
         #[cfg(all(
             any(
                 target_os = "linux",
@@ -126,10 +129,7 @@ impl Clipboard {
             return;
         }
 
-        #[cfg(all(
-            not(any(target_os = "android", target_os = "ios")),
-            feature = "arboard",
-        ))]
+        #[cfg(all(not(any(target_os = "android", target_os = "ios")), feature = "arboard",))]
         if let Some(clipboard) = &mut self.arboard {
             if let Err(err) = clipboard.set_text(text) {
                 log::error!("arboard copy/cut error: {err}");
@@ -150,10 +150,18 @@ impl Clipboard {
         expect(clippy::needless_pass_by_ref_mut, clippy::unused_self)
     )]
     pub fn get_image(&mut self) -> Option<egui::ColorImage> {
-        #[cfg(all(
-            not(any(target_os = "android", target_os = "ios")),
-            feature = "arboard",
-        ))]
+        #[cfg(target_os = "ios")]
+        {
+            let png = winit::platform::ios::clipboard::image_png()?;
+            let image = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
+                .ok()?
+                .into_rgba8();
+            return Some(egui::ColorImage::from_rgba_unmultiplied(
+                [image.width() as usize, image.height() as usize],
+                image.as_raw(),
+            ));
+        }
+        #[cfg(all(not(any(target_os = "android", target_os = "ios")), feature = "arboard",))]
         if let Some(clipboard) = &mut self.arboard {
             return match clipboard.get_image() {
                 Ok(image) => Some(color_image_from_arboard(&image)),
@@ -169,6 +177,7 @@ impl Clipboard {
             };
         }
 
+        #[cfg(not(target_os = "ios"))]
         None
     }
 
@@ -177,10 +186,36 @@ impl Clipboard {
         expect(clippy::needless_pass_by_ref_mut, clippy::unused_self)
     )]
     pub fn set_image(&mut self, image: &egui::ColorImage) {
-        #[cfg(all(
-            not(any(target_os = "android", target_os = "ios")),
-            feature = "arboard",
-        ))]
+        #[cfg(target_os = "ios")]
+        {
+            use image::ImageEncoder as _;
+            let [width, height] = image.size;
+            if width == 0
+                || height == 0
+                || width > 16_384
+                || height > 16_384
+                || width
+                    .checked_mul(height)
+                    .is_none_or(|n| n > 16_777_216 || n != image.pixels.len())
+            {
+                log::error!("UIKit clipboard image dimensions exceed the limit");
+                return;
+            }
+            let bytes: Vec<u8> =
+                image.pixels.iter().flat_map(|pixel| pixel.to_srgba_unmultiplied()).collect();
+            let mut png = Vec::new();
+            if let Err(error) = image::codecs::png::PngEncoder::new(&mut png).write_image(
+                &bytes,
+                width as u32,
+                height as u32,
+                image::ExtendedColorType::Rgba8,
+            ) {
+                log::error!("UIKit image encoding failed: {error}");
+            } else if let Err(error) = winit::platform::ios::clipboard::set_image_png(png) {
+                log::error!("UIKit copy image failed: {error}");
+            }
+        }
+        #[cfg(all(not(any(target_os = "android", target_os = "ios")), feature = "arboard",))]
         if let Some(clipboard) = &mut self.arboard {
             if let Err(err) = clipboard.set_image(arboard_from_color_image(image)) {
                 log::error!("arboard copy/cut error: {err}");
@@ -189,6 +224,7 @@ impl Clipboard {
             return;
         }
 
+        #[cfg(not(target_os = "ios"))]
         log::error!(
             "Copying images is not supported. Enable the 'clipboard' feature of `egui-winit` to enable it."
         );
@@ -289,44 +325,25 @@ cfg_select! {
 ///
 /// Pulled out as its own pure function (rather than inlined in the two `match`es above) so it
 /// can be unit-tested without touching the real OS clipboard, which CI can't rely on.
-#[cfg(all(
-    not(any(target_os = "android", target_os = "ios")),
-    feature = "arboard",
-))]
+#[cfg(all(not(any(target_os = "android", target_os = "ios")), feature = "arboard",))]
 fn is_expected_content_absence(err: &arboard::Error) -> bool {
     matches!(err, arboard::Error::ContentNotAvailable)
 }
 
-#[cfg(all(
-    not(any(target_os = "android", target_os = "ios")),
-    feature = "arboard",
-))]
+#[cfg(all(not(any(target_os = "android", target_os = "ios")), feature = "arboard",))]
 fn color_image_from_arboard(image: &arboard::ImageData<'_>) -> egui::ColorImage {
     egui::ColorImage::from_rgba_unmultiplied([image.width, image.height], &image.bytes)
 }
 
 /// arboard expects unmultiplied alpha, but [`egui::Color32`] is premultiplied.
-#[cfg(all(
-    not(any(target_os = "android", target_os = "ios")),
-    feature = "arboard",
-))]
+#[cfg(all(not(any(target_os = "android", target_os = "ios")), feature = "arboard",))]
 fn arboard_from_color_image(image: &egui::ColorImage) -> arboard::ImageData<'static> {
-    let bytes: Vec<u8> = image
-        .pixels
-        .iter()
-        .flat_map(|color| color.to_srgba_unmultiplied())
-        .collect();
-    arboard::ImageData {
-        width: image.width(),
-        height: image.height(),
-        bytes: bytes.into(),
-    }
+    let bytes: Vec<u8> =
+        image.pixels.iter().flat_map(|color| color.to_srgba_unmultiplied()).collect();
+    arboard::ImageData { width: image.width(), height: image.height(), bytes: bytes.into() }
 }
 
-#[cfg(all(
-    not(any(target_os = "android", target_os = "ios")),
-    feature = "arboard",
-))]
+#[cfg(all(not(any(target_os = "android", target_os = "ios")), feature = "arboard",))]
 fn init_arboard() -> Option<arboard::Clipboard> {
     profiling::function_scope!();
 
@@ -375,10 +392,7 @@ unsafe fn init_smithay_clipboard(
     }
 }
 
-#[cfg(all(
-    not(any(target_os = "android", target_os = "ios")),
-    feature = "arboard",
-))]
+#[cfg(all(not(any(target_os = "android", target_os = "ios")), feature = "arboard",))]
 #[cfg(test)]
 mod tests {
     use super::{arboard_from_color_image, color_image_from_arboard, is_expected_content_absence};
@@ -390,19 +404,11 @@ mod tests {
     /// and must still be logged.
     #[test]
     fn only_content_not_available_is_treated_as_expected() {
-        assert!(is_expected_content_absence(
-            &arboard::Error::ContentNotAvailable
-        ));
+        assert!(is_expected_content_absence(&arboard::Error::ContentNotAvailable));
 
-        assert!(!is_expected_content_absence(
-            &arboard::Error::ClipboardNotSupported
-        ));
-        assert!(!is_expected_content_absence(
-            &arboard::Error::ClipboardOccupied
-        ));
-        assert!(!is_expected_content_absence(
-            &arboard::Error::ConversionFailure
-        ));
+        assert!(!is_expected_content_absence(&arboard::Error::ClipboardNotSupported));
+        assert!(!is_expected_content_absence(&arboard::Error::ClipboardOccupied));
+        assert!(!is_expected_content_absence(&arboard::Error::ConversionFailure));
         assert!(!is_expected_content_absence(&arboard::Error::Unknown {
             description: "anything".to_owned(),
         }));
@@ -419,10 +425,7 @@ mod tests {
         };
         let color_image = color_image_from_arboard(&image);
         assert_eq!(color_image.size, [2, 1]);
-        assert_eq!(
-            color_image.pixels[0],
-            egui::Color32::from_rgba_unmultiplied(255, 0, 0, 255)
-        );
+        assert_eq!(color_image.pixels[0], egui::Color32::from_rgba_unmultiplied(255, 0, 0, 255));
         assert_eq!(
             color_image.pixels[1],
             egui::Color32::from_rgba_unmultiplied(255, 255, 255, 128)
@@ -441,9 +444,6 @@ mod tests {
         );
         let image = arboard_from_color_image(&color_image);
         assert_eq!([image.width, image.height], [3, 1]);
-        assert_eq!(
-            &*image.bytes,
-            &[255, 0, 0, 255, 255, 255, 255, 128, 0, 0, 0, 0]
-        );
+        assert_eq!(&*image.bytes, &[255, 0, 0, 255, 255, 255, 255, 128, 0, 0, 0, 0]);
     }
 }

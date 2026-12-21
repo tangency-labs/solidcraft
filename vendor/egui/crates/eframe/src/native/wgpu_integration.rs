@@ -298,20 +298,28 @@ impl<'app> WgpuWinitApp<'app> {
 
         {
             let event_loop_proxy = Arc::clone(&self.repaint_proxy);
+            #[cfg(target_os = "ios")]
+            let root_window_id = window.id();
 
             egui_ctx.set_request_repaint_callback(move |info| {
                 log::trace!("request_repaint_callback: {info:?}");
                 let when = Instant::now() + info.delay;
                 let cumulative_pass_nr = info.current_cumulative_pass_nr;
 
-                event_loop_proxy
-                    .lock()
-                    .send_event(UserEvent::RequestRepaint {
-                        when,
-                        cumulative_pass_nr,
-                        viewport_id: info.viewport_id,
-                    })
-                    .ok();
+                #[cfg(target_os = "ios")]
+                let event = UserEvent::RequestRepaintForWindow {
+                    window_id: root_window_id,
+                    when,
+                    cumulative_pass_nr,
+                    viewport_id: info.viewport_id,
+                };
+                #[cfg(not(target_os = "ios"))]
+                let event = UserEvent::RequestRepaint {
+                    when,
+                    cumulative_pass_nr,
+                    viewport_id: info.viewport_id,
+                };
+                event_loop_proxy.lock().send_event(event).ok();
             });
         }
 
@@ -1016,7 +1024,9 @@ impl WgpuWinitRunning<'_> {
                 let physical_size = viewport_id
                     .and_then(|id| shared.viewports.get(&id))
                     .and_then(|viewport| viewport.window.as_ref())
-                    .map_or(*physical_size, |window| window.inner_size());
+                    .map_or(*physical_size, |window| {
+                        egui_wgpu::winit::surface_size_in_pixels(window)
+                    });
 
                 // Resize with 0 width and height is used by winit to signal a minimize event on Windows.
                 // See: https://github.com/rust-windowing/winit/issues/208
@@ -1151,7 +1161,10 @@ impl Viewport {
         let viewport_id = self.ids.this;
 
         let owner = if viewport_id != ViewportId::ROOT
-            && self.builder.native_owner.is_some_and(|id| id != viewport_id)
+            && self
+                .builder
+                .native_owner
+                .is_some_and(|id| id != viewport_id)
         {
             // Keep this viewport pending until we can create it with its owner.
             let Some(owner) = native_owner else {
@@ -1499,5 +1512,526 @@ fn initialize_or_update_viewport<'a>(
 
             entry.into_mut()
         }
+    }
+}
+
+/// A UIKit scene is an independent application instance, not a deferred viewport whose callback
+/// shares another App's document/input state. The process still has exactly one winit event loop.
+#[cfg(target_os = "ios")]
+pub(super) struct IosSceneApps {
+    repaint_proxy: Arc<Mutex<EventLoopProxy<UserEvent>>>,
+    app_name: String,
+    native_options: NativeOptions,
+    factory: crate::IosSceneAppCreator,
+    scenes: std::collections::BTreeMap<String, IosSceneApp>,
+    failed_scenes: std::collections::BTreeMap<String, FailedScene>,
+}
+
+#[cfg(target_os = "ios")]
+struct IosSceneApp {
+    app: WgpuWinitApp<'static>,
+    lifecycle: IosSceneLifecycle,
+    close_requested: bool,
+}
+
+#[cfg(target_os = "ios")]
+impl IosSceneApps {
+    pub(super) fn new(
+        event_loop: &EventLoop<UserEvent>,
+        app_name: &str,
+        native_options: NativeOptions,
+        factory: crate::IosSceneAppCreator,
+    ) -> Self {
+        Self {
+            repaint_proxy: Arc::new(Mutex::new(event_loop.create_proxy())),
+            app_name: app_name.to_owned(),
+            native_options,
+            factory,
+            scenes: Default::default(),
+            failed_scenes: Default::default(),
+        }
+    }
+
+    fn synchronize(&mut self, event_loop: &ActiveEventLoop) -> crate::Result<()> {
+        use winit::platform::ios::{
+            SceneEventKind, connected_scene_sessions, scene_storage_key, take_scene_events,
+            with_scene_session,
+        };
+        let mut events = take_scene_events();
+        let connected = connected_scene_sessions();
+        self.failed_scenes.retain(|id, _| connected.contains(id));
+        // Process failures before the app lookup. Drop stale events up to the fresh
+        // activation, including when a disconnect and reconnect share one batch.
+        events.retain(|event| {
+            let Some(failure) = self.failed_scenes.get_mut(&event.session_id) else {
+                return true;
+            };
+            match event.kind {
+                SceneEventKind::Disconnected | SceneEventKind::Discarded => {
+                    self.failed_scenes.remove(&event.session_id);
+                    return false;
+                }
+                SceneEventKind::CloseFailed => failure.close_failed(),
+                SceneEventKind::Active => failure.activated(),
+                _ => {}
+            }
+            matches!(failure, FailedScene::Ready)
+        });
+        for id in connected {
+            if self.scenes.contains_key(&id) {
+                continue;
+            }
+            let retry = if let Some(failure) = self.failed_scenes.get_mut(&id) {
+                if !failure.take_retry() {
+                    continue;
+                }
+                true
+            } else {
+                false
+            };
+            let mut options = self.native_options.clone();
+            options.ios_scene_app_creator = None;
+            if let Some(path) = &self.native_options.persistence_path {
+                options.persistence_path = path.parent().map(|directory| {
+                    directory
+                        .join("scenes")
+                        .join(scene_storage_key(&id))
+                        .join("app.ron")
+                });
+            }
+            let factory = Arc::clone(&self.factory);
+            let creator_id = id.clone();
+            let mut app = WgpuWinitApp {
+                repaint_proxy: Arc::clone(&self.repaint_proxy),
+                app_name: self.app_name.clone(),
+                native_options: options,
+                app_creator: Some(Box::new(move |cc| factory(&creator_id, cc))),
+                running: None,
+                egui_ctx: None,
+            };
+            let result = match with_scene_session(&id, || app.resumed(event_loop)) {
+                Ok(result) => result,
+                Err(error) => {
+                    if self.scenes.is_empty() && !retry {
+                        return Err(error);
+                    }
+                    // Keep already-running scenes alive; close the failed scene instead of
+                    // tearing down the entire process.
+                    log::error!("Scene {id} failed to start: {error}");
+                    if !retry {
+                        let mut failure = FailedScene::Closing;
+                        if let Err(error) = winit::platform::ios::request_close_scene(&id) {
+                            log::error!("Could not close failed scene {id}: {error}");
+                            failure.close_failed();
+                        }
+                        self.failed_scenes.insert(id.clone(), failure);
+                    }
+                    continue;
+                }
+            };
+            if let EventResult::RepaintNow(window) | EventResult::RepaintNext(window) = result {
+                if let Some(window) = app.window(window) {
+                    window.request_redraw();
+                }
+            }
+            let mut lifecycle = IosSceneLifecycle::default();
+            if retry {
+                self.failed_scenes.remove(&id);
+                // The original Connected notification was consumed before an app existed.
+                lifecycle.apply(crate::IosSceneEvent::Connected);
+                with_scene_session(&id, || {
+                    if let Some(running) = app.running.as_mut() {
+                        running.app.on_scene_event(crate::IosSceneEvent::Connected);
+                    }
+                });
+            }
+            self.scenes.insert(id, IosSceneApp { app, lifecycle, close_requested: false });
+        }
+        for event in events {
+            let Some(scene) = self.scenes.get_mut(&event.session_id) else {
+                continue;
+            };
+            if event.kind == SceneEventKind::CloseFailed {
+                scene.close_requested = false;
+                if let Some(running) = scene.app.running.as_mut() {
+                    running.integration.clear_close_request();
+                }
+                continue;
+            }
+            let kind = match event.kind {
+                SceneEventKind::Connected => crate::IosSceneEvent::Connected,
+                SceneEventKind::Active => {
+                    if let Some(ctx) = scene.app.egui_ctx() {
+                        ctx.request_repaint();
+                    }
+                    crate::IosSceneEvent::Active
+                }
+                SceneEventKind::Inactive => crate::IosSceneEvent::Inactive,
+                SceneEventKind::Background => crate::IosSceneEvent::Background,
+                SceneEventKind::Disconnected => crate::IosSceneEvent::Disconnected,
+                SceneEventKind::Discarded => crate::IosSceneEvent::Discarded,
+                SceneEventKind::CloseFailed => continue,
+            };
+            scene.lifecycle.apply(kind);
+            with_scene_session(&event.session_id, || {
+                if let Some(running) = scene.app.running.as_mut() {
+                    running.app.on_scene_event(kind);
+                }
+                if matches!(
+                    kind,
+                    crate::IosSceneEvent::Background | crate::IosSceneEvent::Disconnected
+                ) {
+                    scene.app.save();
+                }
+            });
+            if kind == crate::IosSceneEvent::Discarded {
+                // Temporary disconnection never calls on_exit or deletes recovery state.
+                if let Some(mut scene) = self.scenes.remove(&event.session_id) {
+                    scene.app.save_and_destroy();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn owner(&self, window: WindowId) -> Option<(&str, &IosSceneApp)> {
+        self.scenes
+            .iter()
+            .find(|(_, scene)| scene.app.window(window).is_some())
+            .map(|(id, scene)| (id.as_str(), scene))
+    }
+
+    fn finish_event(id: &str, scene: &mut IosSceneApp, result: EventResult) -> EventResult {
+        if matches!(result, EventResult::CloseRequested | EventResult::Exit) {
+            if !scene.close_requested {
+                match winit::platform::ios::request_close_scene(id) {
+                    Ok(()) => scene.close_requested = true,
+                    Err(error) => {
+                        log::error!("Could not close scene: {error}");
+                        scene.close_requested = false;
+                        if let Some(running) = scene.app.running.as_mut() {
+                            running.integration.clear_close_request();
+                        }
+                    }
+                }
+            }
+            // Closing one document window must never stop the shared process event loop.
+            EventResult::Wait
+        } else {
+            result
+        }
+    }
+
+    fn install_renderer(scene: &IosSceneApp) {
+        if let Some(running) = &scene.app.running {
+            let shared = Rc::downgrade(&running.shared);
+            let beginning = running.integration.beginning;
+            // This eframe callback is thread-local, so switch it with the owning app/context.
+            egui::Context::set_immediate_viewport_renderer(move |_, viewport| {
+                if let Some(shared) = shared.upgrade() {
+                    render_immediate_viewport(beginning, &shared, viewport);
+                }
+            });
+        }
+    }
+}
+
+#[cfg(target_os = "ios")]
+impl WinitApp for IosSceneApps {
+    fn egui_ctx(&self) -> Option<&egui::Context> {
+        if self.scenes.len() == 1 {
+            self.scenes.values().next().and_then(|scene| scene.app.egui_ctx())
+        } else {
+            // Multiple scenes each own an independent context; require an owner-scoped lookup.
+            None
+        }
+    }
+    fn egui_ctx_for_window(&self, window: WindowId) -> Option<&egui::Context> {
+        self.owner(window)
+            .and_then(|(_, scene)| scene.app.egui_ctx())
+    }
+    fn window(&self, window: WindowId) -> Option<Arc<Window>> {
+        self.owner(window)
+            .and_then(|(_, scene)| scene.app.window(window))
+    }
+    fn window_id_from_viewport_id(&self, id: ViewportId) -> Option<WindowId> {
+        let mut matches = self
+            .scenes
+            .values()
+            .filter_map(|scene| scene.app.window_id_from_viewport_id(id));
+        let first = matches.next()?;
+        if matches.next().is_some() {
+            // Ambiguous across multiple independent scenes (e.g. ViewportId::ROOT); callers must
+            // use owner-scoped RequestRepaintForWindow / RunLogicNowForWindow events.
+            log::debug!("Ignoring ambiguous unscoped viewport lookup for {id:?} across {} scenes", self.scenes.len());
+            return None;
+        }
+        Some(first)
+    }
+    fn window_id_from_viewport_in_window(
+        &self,
+        window: WindowId,
+        id: ViewportId,
+    ) -> Option<WindowId> {
+        self.owner(window)
+            .and_then(|(_, scene)| scene.app.window_id_from_viewport_id(id))
+    }
+    fn save(&mut self) {
+        for scene in self.scenes.values_mut() {
+            scene.app.save();
+        }
+    }
+    fn save_and_destroy(&mut self) {
+        for scene in self.scenes.values_mut() {
+            scene.app.save_and_destroy();
+        }
+        self.scenes.clear();
+    }
+    fn run_ui_and_paint(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window: WindowId,
+        mode: PassMode,
+    ) -> crate::Result<EventResult> {
+        self.synchronize(event_loop)?;
+        let Some((id, scene)) = self
+            .scenes
+            .iter_mut()
+            .find(|(_, scene)| scene.app.window(window).is_some())
+        else {
+            return Ok(EventResult::Wait);
+        };
+        Self::install_renderer(scene);
+        let result = winit::platform::ios::with_scene_session(id, || {
+            if !scene.lifecycle.can_present() {
+                // A detached/background UIWindow must not acquire or present a Metal drawable.
+                // Logic-only passes still collect completed asynchronous checkpoints.
+                if let Some(running) = scene.app.running.as_mut() {
+                    running.run_ui_and_paint(window, event_loop, PassMode::LogicOnly)
+                } else {
+                    Ok(EventResult::Wait)
+                }
+            } else {
+                scene.app.run_ui_and_paint(event_loop, window, mode)
+            }
+        })?;
+        Ok(Self::finish_event(id, scene, result))
+    }
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) -> crate::Result<EventResult> {
+        self.synchronize(event_loop)?;
+        for scene in self.scenes.values() {
+            if scene.lifecycle.can_present() {
+                if let Some(id) = scene.app.window_id_from_viewport_id(ViewportId::ROOT) {
+                    if let Some(window) = scene.app.window(id) {
+                        window.request_redraw();
+                    }
+                }
+            }
+        }
+        Ok(EventResult::Wait)
+    }
+    fn suspended(&mut self, event_loop: &ActiveEventLoop) -> crate::Result<EventResult> {
+        self.synchronize(event_loop)?;
+        Ok(EventResult::Save)
+    }
+    fn device_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        device: winit::event::DeviceId,
+        event: winit::event::DeviceEvent,
+    ) -> crate::Result<EventResult> {
+        self.synchronize(event_loop)?;
+        for (id, scene) in &mut self.scenes {
+            let focused = scene
+                .app
+                .window_id_from_viewport_id(ViewportId::ROOT)
+                .and_then(|id| scene.app.window(id))
+                .is_some_and(|window| window.has_focus());
+            if scene.lifecycle.can_present() && focused {
+                let result = winit::platform::ios::with_scene_session(id, || {
+                    scene.app.device_event(event_loop, device, event)
+                })?;
+                return Ok(Self::finish_event(id, scene, result));
+            }
+        }
+        Ok(EventResult::Wait)
+    }
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window: WindowId,
+        event: winit::event::WindowEvent,
+    ) -> crate::Result<EventResult> {
+        self.synchronize(event_loop)?;
+        let Some((id, scene)) = self
+            .scenes
+            .iter_mut()
+            .find(|(_, scene)| scene.app.window(window).is_some())
+        else {
+            return Ok(EventResult::Wait);
+        };
+        let result = winit::platform::ios::with_scene_session(id, || {
+            if scene.lifecycle.connected {
+                scene.app.window_event(event_loop, window, event)
+            } else if let Some(running) = scene.app.running.as_mut() {
+                Ok(running.on_window_event(window, &event))
+            } else {
+                Ok(EventResult::Wait)
+            }
+        })?;
+        Ok(Self::finish_event(id, scene, result))
+    }
+    #[cfg(feature = "accesskit")]
+    fn on_accesskit_event(&mut self, event: accesskit_winit::Event) -> crate::Result<EventResult> {
+        let Some((id, scene)) = self
+            .scenes
+            .iter_mut()
+            .find(|(_, scene)| scene.app.window(event.window_id).is_some())
+        else {
+            return Ok(EventResult::Wait);
+        };
+        let result = scene.app.on_accesskit_event(event)?;
+        Ok(Self::finish_event(id, scene, result))
+    }
+}
+
+// A rejected close permits one fresh activation to restart the failed session.
+// Redraws and repeated close callbacks never drive a startup loop.
+#[cfg(any(target_os = "ios", test))]
+enum FailedScene {
+    Closing,
+    RetryOnActivation,
+    Ready,
+    Retried,
+}
+
+#[cfg(any(target_os = "ios", test))]
+impl FailedScene {
+    fn close_failed(&mut self) {
+        if matches!(self, Self::Closing) {
+            *self = Self::RetryOnActivation;
+        }
+    }
+
+    fn activated(&mut self) {
+        if matches!(self, Self::RetryOnActivation) {
+            *self = Self::Ready;
+        }
+    }
+
+    fn take_retry(&mut self) -> bool {
+        if matches!(self, Self::Ready) {
+            *self = Self::Retried;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+// Keep the presentability decision separate from process-wide Resumed/Suspended. In Stage
+// Manager one scene can enter the background while another is still drawing and accepting input.
+#[cfg(any(target_os = "ios", test))]
+#[derive(Default)]
+struct IosSceneLifecycle {
+    connected: bool,
+    foreground: bool,
+    discarded: bool,
+}
+
+#[cfg(any(target_os = "ios", test))]
+impl IosSceneLifecycle {
+    fn apply(&mut self, event: crate::IosSceneEvent) {
+        use crate::IosSceneEvent;
+        match event {
+            IosSceneEvent::Connected => self.connected = true,
+            IosSceneEvent::Active => self.foreground = true,
+            IosSceneEvent::Inactive => {} // Inactive scenes may still be visible side by side.
+            IosSceneEvent::Background => self.foreground = false,
+            IosSceneEvent::Disconnected => {
+                self.connected = false;
+                self.foreground = false;
+            }
+            IosSceneEvent::Discarded => {
+                self.connected = false;
+                self.foreground = false;
+                self.discarded = true;
+            }
+        }
+    }
+
+    fn can_present(&self) -> bool {
+        self.connected && self.foreground && !self.discarded
+    }
+}
+
+#[cfg(test)]
+mod ios_scene_tests {
+    use super::{FailedScene, IosSceneLifecycle};
+    use crate::IosSceneEvent::*;
+
+    #[test]
+    fn rejected_close_only_retries_the_failed_window_on_one_fresh_activation() {
+        let mut failed = FailedScene::Closing;
+        failed.activated();
+        assert!(!failed.take_retry(), "an activation before rejection is stale");
+        failed.close_failed();
+        failed.close_failed();
+        assert!(!failed.take_retry(), "a redraw alone must not retry");
+        failed.activated();
+        assert!(failed.take_retry());
+        assert!(!failed.take_retry(), "the retry has already been consumed");
+        failed.close_failed();
+        failed.activated();
+        assert!(!failed.take_retry(), "a late callback cannot rearm a failed retry");
+    }
+
+    #[test]
+    fn backgrounding_one_scene_does_not_suspend_another() {
+        let mut first = IosSceneLifecycle::default();
+        let mut second = IosSceneLifecycle::default();
+        for scene in [&mut first, &mut second] {
+            scene.apply(Connected);
+            assert!(
+                !scene.can_present(),
+                "a newly connected scene has not activated yet"
+            );
+            scene.apply(Active);
+        }
+        first.apply(Inactive);
+        assert!(
+            first.can_present(),
+            "inactive side-by-side windows are still visible"
+        );
+        first.apply(Background);
+        assert!(
+            !first.can_present(),
+            "background windows cannot present Metal drawables"
+        );
+        assert!(
+            second.can_present(),
+            "the other scene remains independently interactive"
+        );
+    }
+
+    #[test]
+    fn disconnected_session_can_reconnect_but_discarded_session_cannot() {
+        let mut scene = IosSceneLifecycle::default();
+        for event in [Connected, Active, Inactive, Background, Disconnected] {
+            scene.apply(event);
+        }
+        assert!(!scene.discarded, "disconnection is not user close");
+        assert!(!scene.can_present());
+        scene.apply(Connected);
+        assert!(
+            !scene.can_present(),
+            "wait for activation and valid safe-area insets"
+        );
+        scene.apply(Active);
+        assert!(scene.can_present());
+        scene.apply(Discarded);
+        assert!(scene.discarded);
+        scene.apply(Active); // A queued stale activation cannot resurrect a closed runtime.
+        assert!(!scene.can_present());
     }
 }

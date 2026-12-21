@@ -1,0 +1,26 @@
+{
+  "ar": {
+    "ui.ipad_review_sidecars_unavailable": "تعليقات المراجعة غير متاحة على iPad بعد: لا ينقل الاستيراد والتصدير عبر تطبيق الملفات ملف .markups.json المصاحب."
+  },
+  "de": {
+    "ui.ipad_review_sidecars_unavailable": "Review-Anmerkungen sind auf dem iPad noch nicht verfügbar: Beim Import und Export über die Dateien-App wird die zugehörige .markups.json-Datei nicht übertragen."
+  },
+  "en": {
+    "ui.ipad_review_sidecars_unavailable": "Review markups are not available on iPad yet: Files import and export do not transfer the companion .markups.json file"
+  },
+  "he": {
+    "ui.ipad_review_sidecars_unavailable": "סימוני סקירה עדיין אינם זמינים ב-iPad: ייבוא וייצוא דרך היישום קבצים אינם מעבירים את קובץ .markups.json הנלווה."
+  },
+  "ja": {
+    "ui.ipad_review_sidecars_unavailable": "iPad ではまだレビューの注釈を利用できません。「ファイル」経由の読み込みと書き出しでは、付属の .markups.json ファイルは転送されません。"
+  },
+  "ko": {
+    "ui.ipad_review_sidecars_unavailable": "iPad에서는 아직 검토 주석을 사용할 수 없습니다. 파일 앱으로 가져오거나 내보낼 때 함께 필요한 .markups.json 파일은 전송되지 않습니다."
+  },
+  "vi": {
+    "ui.ipad_review_sidecars_unavailable": "iPad chưa hỗ trợ chú thích đánh giá: thao tác nhập và xuất qua ứng dụng Tệp không chuyển tệp .markups.json đi kèm."
+  },
+  "zh": {
+    "ui.ipad_review_sidecars_unavailable": "iPad 暂不支持审阅批注：通过“文件”应用导入和导出时，不会传输配套的 .markups.json 文件。"
+  }
+}

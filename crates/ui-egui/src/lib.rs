@@ -757,6 +757,8 @@ pub struct Services {
     pub agent_http: Option<agent_chat::backend::HttpFn>,
     /// Optional streaming (SSE) HTTP for API agents; when `None`, falls back to `agent_http`.
     pub agent_http_stream: Option<agent_chat::backend::HttpStreamFn>,
+    /// Optional in-process tool server, supplied by a host that cannot launch the desktop bridge.
+    pub agent_mcp: Option<agent_chat::backend::McpFactory>,
     /// Show the designs the browser keeps for itself; None: the host has no such store.
     pub browser_files: Option<Box<dyn Fn()>>,
     /// The page runs in Safari, the one browser that reports a two-finger twist (Preferences
@@ -802,6 +804,16 @@ pub struct Services {
     pub open_path: Option<Box<dyn Fn(&str) -> Result<(), String>>>,
     /// A browser persists prepared design bytes and acknowledges them after the write ends.
     pub persist_design: Option<save_job::PersistDesign>,
+    /// Publish an interactively selected, completely written local file through the host.
+    /// None from the callback means this path needs no provider operation. Success is acknowledged
+    /// only when the provider finishes; cancellation/error must leave the design unsaved.
+    pub finish_saved_file: Option<save_job::FinishSavedFile>,
+    /// Present the platform share sheet for an already fully written local snapshot.
+    pub share_file: Option<Box<dyn Fn(&str) -> std::sync::mpsc::Receiver<Result<(), String>>>>,
+    /// Read a bounded system image only for an explicit Paste Picture action.
+    pub clipboard_image_png: Option<Box<dyn Fn() -> Option<Vec<u8>>>>,
+    /// Ask UIKit for another independent scene/window.
+    pub new_window: Option<Box<dyn Fn() -> Result<(), String>>>,
     /// Open a dialog for one file of a kind (its name, its extensions): on macOS a dialog allows
     /// only the types it names, so the agent chat's files need a dialog of their own. `None`: the
     /// Open dialog.
@@ -1073,6 +1085,7 @@ pub struct SolveApp {
     /// [`also_export`]).
     also_exports: Vec<also_export::Running>,
     host_saves: Vec<save_job::HostSaving>,
+    pending_exports: Vec<save_job::Published>,
     host_save_left_dirty: std::collections::HashSet<u64>,
     /// A signature check running on a worker (see [`verify_job`]).
     verifying: Option<verify_job::Verifying>,
@@ -1283,6 +1296,8 @@ pub struct SolveApp {
     pub link_folders_held: Vec<(u64, u64)>,
     /// Designs left by crashed apps, offered for recovery.
     pub recoverable: Vec<solidcraft_engine::recovery::Entry>,
+    /// Original folders for recoverable documents from another native window/session.
+    pub(crate) recovery_sources: std::collections::BTreeMap<String, std::path::PathBuf>,
     /// The recovery folder holding this launch's reopen-guard marker (#5064); `None` when
     /// there is no recovery folder. A reopened design that finishes opening is taken off it.
     pub reopen_guard_dir: Option<std::path::PathBuf>,
@@ -1490,7 +1505,8 @@ pub struct SolveApp {
     pub(crate) pen_offer: pen_offer::State,
     /// The one-time question to make a smooth-scrolling mouse wheel zoom (`wheel_hint`).
     pub wheel_hint: wheel_hint::State,
-    pub file_load: file_load::FileLoad,
+    /// Boxed to keep about 48 KiB of file-load state off the iPad's limited startup stack.
+    pub file_load: Box<file_load::FileLoad>,
     /// An opened design's bodies still being meshed, off the UI thread.
     pub(crate) open_meshing: Option<open_meshing::Meshing>,
     /// A design is being put in the window and will be meshed after it: framing it uses outlines.
@@ -1652,6 +1668,7 @@ impl SolveApp {
             saving: None,
             also_exports: Vec::new(),
             host_saves: Vec::new(),
+            pending_exports: Vec::new(),
             host_save_left_dirty: Default::default(),
             verifying: None,
             thickness_measuring: None,
@@ -1752,6 +1769,7 @@ impl SolveApp {
             link_folders_prompt: Vec::new(),
             link_folders_held: Vec::new(),
             recoverable: Vec::new(),
+            recovery_sources: Default::default(),
             reopen_guard_dir: None,
             recovery_discard_all: false,
             quick_measure: Default::default(),
@@ -1854,7 +1872,7 @@ impl SolveApp {
             space_mouse: Default::default(),
             pen_offer: Default::default(),
             wheel_hint: Default::default(),
-            file_load: file_load::FileLoad::default(),
+            file_load: Default::default(),
             open_meshing: None,
             open_meshing_next: false,
             frame_watch: Default::default(),
@@ -2431,7 +2449,12 @@ impl SolveApp {
         if id == "document.list" {
             return documents::command(self, id, &params);
         }
-        if self.file_load_holds() || self.file_picker.is_some() || self.saving.is_some() || edit_in_place::saving_finish_host(self) {
+        if self.file_load_holds()
+            || self.file_picker.is_some()
+            || self.saving.is_some()
+            || !self.pending_exports.is_empty()
+            || edit_in_place::saving_finish_host(self)
+        {
             return Err("a file operation is in progress".into());
         }
         if self.session.forms_prototype.is_some() {
@@ -3147,6 +3170,13 @@ impl SolveApp {
     /// What follows a command's run, whether it ran here or on a worker (a save): its echo,
     /// the status line when it failed, what opening and saving update, and the toolbar tab.
     pub(crate) fn finish_command(&mut self, id: &str, r: &Result<Value, String>) {
+        if save_job::publish_command(self, id, r) {
+            return;
+        }
+        self.finish_command_now(id, r);
+    }
+
+    fn finish_command_now(&mut self, id: &str, r: &Result<Value, String>) {
         self.finish_command_inner(id, r, true);
     }
 
@@ -3616,7 +3646,7 @@ impl SolveApp {
         }
         timeline::stop_playback(self);
         // A file is loading: the design waits for it.
-        if self.file_load_holds() || self.file_picker.is_some() {
+        if self.file_load_holds() || self.file_picker.is_some() || !self.pending_exports.is_empty() {
             return;
         }
         if id == "file.save_all" {
