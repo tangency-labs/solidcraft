@@ -2180,6 +2180,7 @@ fn finish_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usiz
             last_capture_state: entry.last_capture_state.clone(),
             visibility: entry.visibility.clone(),
             part: None,
+            numbers: Vec::new(),
             section,
             evaluated: None,
         });
@@ -2681,7 +2682,8 @@ fn rect_rounded(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let half = 0.5 * (a.x - b.x).abs().min((a.y - b.y).abs());
     if half > 1e-9 && r >= half - 1e-9 {
-        return Err(bad(cmd, format!("the radius must be less than half the shorter side ({half:.3} mm)")));
+        let shown = super::sketch_modify::length_shown(&s.doc, half, || format!("{half:.3} mm"));
+        return Err(bad(cmd, format!("the radius must be less than half the shorter side ({shown})")));
     }
     let mut rect = p.clone();
     if let Some(o) = rect.as_object_mut() {
