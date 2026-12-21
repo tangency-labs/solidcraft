@@ -197,6 +197,7 @@ mod kit_gallery_tests;
 #[cfg(test)]
 mod kit_host_tests;
 mod length_input;
+mod library_picks;
 mod library_places;
 #[cfg(test)]
 mod library_places_tests;
@@ -2685,6 +2686,9 @@ impl SolveApp {
             r => r,
         };
         if let Ok(v) = &r {
+            if id == "drawing.close" {
+                sheet_views::command_closed(self, v);
+            }
             sheet_views::command_opened(self, id, v);
             brush_3d::forget_picks(self);
             if matches!(id, "face.delete" | "timeline.redefine")
@@ -3072,6 +3076,11 @@ impl SolveApp {
             // A library write read its library again: the app keeps that.
             Ok(v) if library_places::writes(id) => {
                 library_places::adopt(self);
+                Ok(v)
+            }
+            // And the user's library picks: a star, and a copy of a library entry.
+            Ok(v) if library_picks::takes(id) => {
+                library_picks::command(self, id, &v);
                 Ok(v)
             }
             // The view navigator is the app's too.
@@ -3516,6 +3525,14 @@ impl SolveApp {
         }
         if id == "browser.opacity" {
             opacity_menu::ask_for_selection(self);
+            return;
+        }
+        // Swap Shown and Hidden judges the Origin by what the view shows, which the Origin
+        // preference decides while the design keeps no choice of its own.
+        if id == "browser.swap_visibility" {
+            if let Err(why) = self.run(id, json!({"origin_shown": self.origin_shown()})) {
+                self.set_status(why, true);
+            }
             return;
         }
         // Started by its key or from command search, it shows the hidden body under the cursor
@@ -4325,7 +4342,10 @@ impl SolveApp {
             return;
         }
         if id == "form.prototype.create" {
-            if let Err(error) = self.run(id, json!({})) {
+            // One Form mode with two doors: the Model tab starts a solid Form, the Surface tab a
+            // surface Form. The Form's card switches it after.
+            let result = if self.ui.tab == "SURFACE" { "surface" } else { "solid" };
+            if let Err(error) = self.run(id, json!({"result": result})) {
                 self.set_status(error, true);
             }
             return;
@@ -5060,6 +5080,13 @@ impl SolveApp {
     /// at 0% that the open dialog takes its source from is drawn so too.
     #[inline]
     pub(crate) fn display_opacity(&self, name: &str) -> f64 {
+        // the open Weld panel's preview bead: a ghost; a ghost corner on it fainter still
+        if crate::dialogs_weld::is_ghost(self, name) {
+            return crate::dialogs_weld::GHOST_OPACITY;
+        }
+        if crate::dialogs_weld::is_preview(self, name) {
+            return crate::dialogs_weld::PREVIEW_OPACITY;
+        }
         if self.session.visibility.opacity.is_empty() || render_workspace::active(self) {
             return 1.0;
         }
@@ -6213,6 +6240,11 @@ impl SolveApp {
         open_meshing::tick(self, ctx);
         stand_up::tick(self, ctx);
         open_meshing::refresh(self, ctx.input(|i| i.time));
+        // weld beads being built off the window thread: look again soon, to draw them when ready
+        if self.session.weld_beads_building() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(60));
+        }
+        dialogs_weld::tell_news(self);
         // Routing survives a layout re-pass, but never the next input frame. The legacy
         // policy retains its original per-pass cancellation flag behavior.
         if fresh_input {
@@ -6229,6 +6261,7 @@ impl SolveApp {
         }
         prefs::apply(self, ctx);
         library_places::sync(self, ctx);
+        library_picks::sync(self);
         control_switch::tick(self, ctx.input(|i| i.time), Some(ctx));
         self.apply_look(ctx);
         self.publish_tab_accent(ctx);

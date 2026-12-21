@@ -29338,6 +29338,170 @@ fn issue_31695_boss_foot_runs_out_over_round_disc_rim() {
     );
 }
 
+/// Rounds `edge` of `b` at `r` and requires the refusal of a round that would lose the hole or
+/// boss inside its band ([`Error::BandFeatureLost`], solidcraft#33635-#33637): the kind, its
+/// rim's middle within 1e-6 of `at`, and `b` left as it was.
+fn refused_for_losing(b: &Body, edge: usize, r: f64, kind: blend::BandFeatureKind, at: [f64; 3]) {
+    let before = b.volume(1e-10).unwrap();
+    match blend(b, Blend::Round, &[edge], &[r], &[], Corners::Filled) {
+        Err(Error::BandFeatureLost { kind: k, at: p }) => {
+            assert_eq!(k, kind);
+            let d = (0..3).map(|i| (p[i] - at[i]).powi(2)).sum::<f64>().sqrt();
+            assert!(d < 1e-6, "{p:?} {at:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(b.volume(1e-10).unwrap().to_bits(), before.to_bits());
+}
+
+/// The block of SCX's concave-band cases: 40 x 30 x 20 with a 40 x 10 x 10 step on it.
+fn stepped_block() -> Body {
+    solidcore_ops::boolean::boolean(
+        make_box([0.0; 3], [40.0, 30.0, 20.0]).unwrap(),
+        make_box([0.0, 0.0, 20.0], [40.0, 10.0, 10.0]).unwrap(),
+        solidcore_ops::BooleanOp::Union,
+    )
+    .unwrap()
+    .unwrap()
+}
+
+/// A hole kept inside a rim's round band (SCX `kept-hole-in-rim-band-loses-void`,
+/// solidcraft#33635): a cylinder of radius 20 and height 10 with a hole of radius 0.5 at radius
+/// 18.5 down to z 8, its top rim rounded 3. The round's band on the top runs in to radius 17,
+/// so the hole's rim lies in it. The round made lost the hole's void below the round
+/// (12331.79, the rounded cylinder alone): refused, naming the hole at its rim's middle.
+#[test]
+fn a_round_that_would_lose_a_hole_in_its_band_is_refused() {
+    all_fixes();
+    let b = solidcore_ops::boolean::boolean(
+        make_cylinder([0.0; 3], 20.0, 10.0).unwrap(),
+        make_cylinder([18.5, 0.0, 8.0], 0.5, 5.0).unwrap(),
+        solidcore_ops::BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let rim = edge_at(&b, [-20.0, 0.0, 10.0]);
+    refused_for_losing(
+        &b,
+        rim,
+        3.0,
+        blend::BandFeatureKind::Hole,
+        [18.5, 0.0, 10.0],
+    );
+}
+
+/// A boss inside a concave round's band (SCX `concave-band-boss-lost`, solidcraft#33636): a boss
+/// of radius 0.5, height 2 at (20, 12) on the low top of [`stepped_block`], the step's foot
+/// rounded 3 (its band on the low top runs out to y 13). The round made dropped the boss:
+/// refused, naming the boss.
+#[test]
+fn a_concave_round_that_would_lose_a_boss_in_its_band_is_refused() {
+    all_fixes();
+    let b = solidcore_ops::boolean::boolean(
+        stepped_block(),
+        make_cylinder([20.0, 12.0, 20.0], 0.5, 2.0).unwrap(),
+        solidcore_ops::BooleanOp::Union,
+    )
+    .unwrap()
+    .unwrap();
+    let foot = edge_at(&b, [5.0, 10.0, 20.0]);
+    refused_for_losing(
+        &b,
+        foot,
+        3.0,
+        blend::BandFeatureKind::Boss,
+        [20.0, 12.0, 20.0],
+    );
+}
+
+/// A hole whose mouth a concave round covers (SCX `concave-fill-hole-filled`,
+/// solidcraft#33637): a hole of radius 0.5 at (20, 12) down to z 18 in the low top of
+/// [`stepped_block`], the step's foot rounded 3. The round made filled the hole, its 2 mm
+/// below the old top too: refused, naming the hole. (Whether to build the sealed void is the
+/// owner's call.)
+#[test]
+fn a_concave_round_that_would_fill_a_hole_in_its_band_is_refused() {
+    all_fixes();
+    let b = solidcore_ops::boolean::boolean(
+        stepped_block(),
+        make_cylinder([20.0, 12.0, 18.0], 0.5, 5.0).unwrap(),
+        solidcore_ops::BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let foot = edge_at(&b, [5.0, 10.0, 20.0]);
+    refused_for_losing(
+        &b,
+        foot,
+        3.0,
+        blend::BandFeatureKind::Hole,
+        [20.0, 12.0, 20.0],
+    );
+}
+
+/// A radial hole drilled into a cylinder's side inside its top rim's round band (#33618's
+/// body before its draft): a cylinder of radius 20 and height 60 with a hole of radius 0.5
+/// along x from (10, 0, 59) out through the side, the top rim rounded 2 (its band on the side
+/// runs down to z 58). The round made dropped the hole: refused, naming the hole where its rim
+/// is on the side (the middle of its rim's sampled points: the rim crosses the side's seam, so
+/// it is two edges, and their samples are not spread evenly round it, within 0.1 of z 59).
+#[test]
+fn a_round_that_would_lose_a_radial_hole_in_its_band_is_refused() {
+    all_fixes();
+    let drill = make_cylinder([0.0; 3], 0.5, 20.0).unwrap();
+    // z onto x, then to the hole's start
+    drill
+        .transform(&[
+            [0.0, 0.0, -1.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [10.0, 0.0, 59.0, 1.0],
+        ])
+        .unwrap();
+    let b = solidcore_ops::boolean::boolean(
+        make_cylinder([0.0; 3], 20.0, 60.0).unwrap(),
+        drill,
+        solidcore_ops::BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let rim = edge_at(&b, [0.0, -20.0, 60.0]);
+    let before = b.volume(1e-10).unwrap();
+    match blend(&b, Blend::Round, &[rim], &[2.0], &[], Corners::Filled) {
+        Err(Error::BandFeatureLost {
+            kind: blend::BandFeatureKind::Hole,
+            at,
+        }) => assert!(
+            at[0] > 19.9 && at[1].abs() < 1e-6 && (at[2] - 59.0).abs() < 0.1,
+            "{at:?}"
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(b.volume(1e-10).unwrap().to_bits(), before.to_bits());
+}
+
+/// A hole away from a round's band is left to the round as before: a cylinder of radius 20 and
+/// height 10 with a hole of radius 0.5 at radius 10 down to z 8, its top rim rounded 3, the
+/// hole's whole void kept: `4000 pi`, less the spandrel `(1 - pi/4) 9` turned at `20 - c`
+/// (Pappus, `c = (10 - 3 pi) / (3 (4 - pi)) 3`), less `pi 0.25 2`.
+#[test]
+fn a_round_beside_a_hole_out_of_its_band_keeps_the_hole_whole() {
+    all_fixes();
+    let b = solidcore_ops::boolean::boolean(
+        make_cylinder([0.0; 3], 20.0, 10.0).unwrap(),
+        make_cylinder([10.0, 0.0, 8.0], 0.5, 5.0).unwrap(),
+        solidcore_ops::BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let rim = edge_at(&b, [-20.0, 0.0, 10.0]);
+    blend(&b, Blend::Round, &[rim], &[3.0], &[], Corners::Filled).unwrap();
+    let (a, c) = spandrel(3.0);
+    let want = 4000.0 * PI - 2.0 * PI * (20.0 - c) * a - PI * 0.25 * 2.0;
+    let v = b.volume(1e-10).unwrap();
+    assert!(rel(v, want) < 1e-9, "{v} {want}");
+}
+
 /// #33398: equal-radius flange-foot fillet across prior hub-to-bar corner blends
 /// (NIST MBE PMI CTC-05 geometry: R = 11 in flange, R = 6 in hub, 5.5 in cross-bar,
 /// all rounds R = 0.25 in = 6.35 mm).
@@ -30513,6 +30677,38 @@ fn a_cavity_walls_foot_rounded_past_a_pocket_touching_it_runs_on_across_the_pock
         let (got, want) = (volume(&b) - before, added(r));
         assert!(rel(got, want) < 1e-9, "r {r}: {got} vs {want}");
     }
+}
+
+/// A hole inside a rim round's band that the round keeps: a cylinder of radius 20 and height 10
+/// with a hole of radius 0.5 at radius 17.2 down to z 8, its top rim rounded 3 (the band runs in
+/// to radius 17, so the hole's rim reaches into it). The round leaves the hole's void below its
+/// face, so the island's probe stays in the void and the round is built: the hole is still there
+/// (a point in it is outside the part), and the part is smaller than the rounded cylinder by
+/// most of the hole: at least the part of it under z 9.5 (`pi 0.25 1.5`), at most all of it
+/// (`pi 0.25 2`).
+#[test]
+fn a_round_that_keeps_a_hole_in_its_band_is_built() {
+    all_fixes();
+    let b = solidcore_ops::boolean::boolean(
+        make_cylinder([0.0; 3], 20.0, 10.0).unwrap(),
+        make_cylinder([17.2, 0.0, 8.0], 0.5, 5.0).unwrap(),
+        solidcore_ops::BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let rim = edge_at(&b, [-20.0, 0.0, 10.0]);
+    blend(&b, Blend::Round, &[rim], &[3.0], &[], Corners::Filled).unwrap();
+    assert_eq!(
+        b.classify_point([17.2, 0.0, 8.5]).unwrap(),
+        solidcore_ops::PointClass::Outside
+    );
+    let (a, c) = spandrel(3.0);
+    let rounded = 4000.0 * PI - 2.0 * PI * (20.0 - c) * a;
+    let lost = rounded - b.volume(1e-10).unwrap();
+    assert!(
+        lost > PI * 0.25 * 1.5 && lost < PI * 0.25 * 2.0 + 1e-9,
+        "{lost}"
+    );
 }
 
 /// A ball of radius `r` about the origin with everything above z = `top` cut away: a hemisphere
