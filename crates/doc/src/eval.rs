@@ -22194,9 +22194,8 @@ fn feature_tools_with_constructor(
             // To Next: each profile region runs on until it first meets a solid body's material,
             // or, where it starts inside it, until it leaves it.
             if extent.to_next {
-                let curved_from = from_face.is_some_and(|(bi, fi)| {
-                    tst.bodies.get(bi).is_some_and(|t| !matches!(kernel::face_surface(&t.body, fi), Some(kernel::FaceSurface::Plane { .. }) | None))
-                });
+                let curved_from =
+                    from_face.is_some_and(|(bi, fi)| tst.bodies.get(bi).is_some_and(|t| to_next_refuses_from(kernel::face_surface(&t.body, fi))));
                 let start = from + extent.start_offset.as_deref().map(|e| val(vals, e, Kind::Length)).transpose()?.unwrap_or(0.0);
                 let toward = if extent.direction == crate::Direction::Negative { -1.0 } else { 1.0 };
                 let ends = ToNextEnds { slanted_from: slanted_from.is_some() || curved_from, tapered, thin: thin.is_some() };
@@ -32512,6 +32511,19 @@ struct ToNextEnds {
     slanted_from: bool,
     tapered: bool,
     thin: bool,
+}
+
+/// Whether To Next refuses a From Object face with this surface as slanted or curved: any
+/// analytic surface but a plane. A lemon, a torus whose ring radius is negative (a turned
+/// barrel's side, #34092), had no analytic surface before it was read as a torus, so To Next
+/// started at the level where it meets the profiles' middle; it still does, and a design saved
+/// with one builds as it did. Only the sign of the ring radius is read here.
+fn to_next_refuses_from(surface: Option<kernel::FaceSurface>) -> bool {
+    match surface {
+        None | Some(kernel::FaceSurface::Plane { .. }) => false,
+        Some(kernel::FaceSurface::Torus { major, .. }) => major >= 0.0,
+        Some(_) => true,
+    }
 }
 
 /// The bodies a To Next runs into, by their place in `st`: every solid body, as a surface
