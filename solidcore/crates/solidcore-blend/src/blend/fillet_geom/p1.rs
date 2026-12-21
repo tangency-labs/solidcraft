@@ -254,7 +254,7 @@ use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::CPoint;
-use crate::surface::surface::p1::make_surface_cache;
+use crate::surface::surface::p1::{cache_tolerances, make_surface_cache};
 use crate::surface::surface::p2::PointIntersection;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
@@ -2872,9 +2872,16 @@ pub fn surface_drop_point<O: SolutionObject>(
     approx_tol: f64,
 ) -> Result<Option<SolutionArray<O>>> {
     // the untrimmed surface cache the solves below use (point testing is off below);
-    // a surface whose cache cannot be built (its Bezier decomposition fails, UB-166's
+    // during a Boolean or filleting operation match the deferred tree build instead
+    // of building and discarding a subdivision tree before the point solves; a
+    // surface whose cache cannot be built (its Bezier decomposition fails, UB-166's
     // u direction) is a null pointer here
-    if let Err(e) = make_surface_cache(k, surface, handle) {
+    let cache_ok = if k.context.doing_boolean() {
+        cache_tolerances(k, surface).map(|_| ())
+    } else {
+        make_surface_cache(k, surface, handle).map(|_| ())
+    };
+    if let Err(e) = cache_ok {
         return Err(if e.is_unported_or_cancelled() {
             e
         } else {

@@ -1,1 +1,0 @@
-split: use untrimmed surface caches and point-test-off drops on face-owned surfaces in untrimmed kernel and blend solvers

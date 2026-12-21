@@ -94,7 +94,7 @@ use crate::math::{Point3, Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQ, EFF_ZERO_SQRT
 use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
-use crate::surface::surface::p1::make_surface_cache;
+use crate::surface::surface::p1::{cache_tolerances, make_surface_cache};
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::Surface;
 use crate::topology::edgeuse::{p1 as eu, p2 as edgeuse_p2};
@@ -218,8 +218,15 @@ pub fn find_fillet_tsect_pnt_in(
         None => surf2.natural_uv_domain_with_nurb(k)?,
     };
     for s in [surf1, surf2] {
-        // untrimmed surface cache + NER (point testing is off for the drops below)
-        if let Err(e) = make_surface_cache(k, s, None::<NoObject>) {
+        // untrimmed surface cache + NER (point testing is off for the drops below);
+        // during a Boolean or filleting operation match the deferred tree build
+        // instead of building and discarding a subdivision tree before the drops
+        let cache_ok = if k.context.doing_boolean() {
+            cache_tolerances(k, s).map(|_| ())
+        } else {
+            make_surface_cache(k, s, None::<NoObject>).map(|_| ())
+        };
+        if let Err(e) = cache_ok {
             return Err(if e.is_unported_or_cancelled() {
                 e
             } else {
