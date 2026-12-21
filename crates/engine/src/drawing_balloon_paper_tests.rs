@@ -80,6 +80,25 @@ fn a_balloon_is_a_circle_round_its_number_with_a_leader_to_its_arrow() {
     assert!((run.origin.x + run.reach() * 0.5 - 60.0).abs() < 1e-9, "centred across: {:?}", run.origin);
 }
 
+#[test]
+fn balloon_layout_changes_the_first_tip_to_clear_the_second_leader() {
+    let place = |x, y, u, v| Placement::from_paper(&drawn(&balloon([u, v]), Some("1"), Some(Vec2::new(x, y)))).unwrap();
+    // The two diagonals meet at (20, 20). Moving the first tip to (0, 10)
+    // leaves it vertical and the nearest point of the second leader at least 5 mm away.
+    let diagonal = place(40.0, 0.0, 0.0, 40.0);
+    let vertical = place(0.0, 10.0, 0.0, 40.0);
+    let other = place(0.0, 0.0, 40.0, 40.0);
+    let rows = [vec![diagonal, vertical], vec![other]];
+    assert_eq!(choose_placements(&rows, &[], 100), Some(vec![1, 0]));
+    assert_eq!(choose_placements(&rows[..1], &[other], 100), Some(vec![1]));
+    assert_eq!(choose_placements(&[vec![diagonal], vec![other]], &[], 100), None);
+    assert_eq!(choose_placements(&rows, &[], 2), None);
+    assert_eq!(choose_placements(&[], &[], 0), Some(vec![]));
+    assert_eq!(choose_placements(&[vec![vertical], vec![]], &[], 100), None);
+    let through_circle = place(-10.0, 40.0, 30.0, 40.0);
+    assert_eq!(choose_placements(&[vec![through_circle]], &[vertical], 100), None);
+}
+
 /// A number too wide for the least circle gets a larger one, a gap clear of its corners.
 #[test]
 fn a_wide_number_gets_a_wider_circle() {

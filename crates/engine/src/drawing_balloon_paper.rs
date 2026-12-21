@@ -197,6 +197,71 @@ fn spread(targets: &[f64], pitch: f64, between: Option<(f64, f64)>) -> Vec<f64> 
     let held = |y: f64| between.map_or(y, |(lowest, highest)| y.min(highest - last).max(lowest));
     blocks.iter().flat_map(|&(mean, count)| std::iter::repeat_n(mean, count)).enumerate().map(|(k, y)| held(y) + k as f64 * pitch).collect()
 }
+/// A candidate on the sheet. The leader ends at the rim, as it does in the exported group.
+/// All candidates and existing balloons must be expressed in the same paper frame.
+#[derive(Clone, Copy, Debug)]
+pub struct Placement {
+    tip: Vec2,
+    rim: Vec2,
+    centre: Vec2,
+    radius: f64,
+}
+
+impl Placement {
+    /// Use the same lettering and leader as the drawing, including a wide item's larger circle.
+    pub fn from_paper(on: &OnPaper) -> Option<Self> {
+        if on.why.is_some() || on.pending || on.group.kind != ObjectKind::Balloon {
+            return None;
+        }
+        let [(LineRole::Leader, points)] = on.layout.lines.as_slice() else { return None };
+        let &[tip, rim] = points.as_slice() else { return None };
+        let Item::Stroke { path, closed: true, .. } = on.group.items.first()? else { return None };
+        let solidcraft_kernel::api::record::Seg2::Arc { center, radius, .. } = path.first()? else { return None };
+        Some(Self { tip, rim, centre: *center, radius: *radius })
+    }
+
+    fn clear_of(&self, other: &Self) -> bool {
+        use cad_geom::profile::segment_distance;
+        let misses = |a: &Self, b: &Self| segment_distance(a.tip, a.rim, b.centre, b.centre) > b.radius;
+        self.centre.dist(other.centre) > self.radius + other.radius
+            && segment_distance(self.tip, self.rim, other.tip, other.rim) > 0.0
+            && misses(self, other)
+            && misses(other, self)
+    }
+}
+
+/// Choose a complete set of placements, one per row in the caller's preference order.
+/// Backtrack over tip and slot together. Exhaustion or a bounded search ending early
+/// yields no placements, so the caller never receives a partial edit.
+pub fn choose_placements(rows: &[Vec<Placement>], existing: &[Placement], mut budget: usize) -> Option<Vec<usize>> {
+    let mut selected: Vec<(usize, &Placement)> = Vec::new();
+    let mut next = 0;
+    while let Some(row) = rows.get(selected.len()) {
+        let mut found = None;
+        for (index, candidate) in row.iter().enumerate().skip(next) {
+            budget = budget.checked_sub(1)?;
+            let mut clear = true;
+            for other in existing.iter().chain(selected.iter().map(|&(_, placement)| placement)) {
+                budget = budget.checked_sub(1)?;
+                if !candidate.clear_of(other) {
+                    clear = false;
+                    break;
+                }
+            }
+            if clear {
+                found = Some((index, candidate));
+                break;
+            }
+        }
+        if let Some(index) = found {
+            selected.push(index);
+            next = 0;
+        } else {
+            next = selected.pop()?.0 + 1;
+        }
+    }
+    Some(selected.into_iter().map(|(index, _)| index).collect())
+}
 
 #[cfg(test)]
 #[path = "drawing_balloon_paper_tests.rs"]
