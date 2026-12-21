@@ -1164,6 +1164,34 @@ fn a_box_end_past_its_full_round_reduces_to_the_full_round() {
     assert!((got - want).abs() < 1e-6 * want, "{got} vs {want}");
 }
 
+/// SolidCraft 0.69.0 saved the slotted plate from solidcore#3750 with a 0.1 mm fillet on the
+/// top face's rim, using `timeline.add` and `solidcraft-cli run --allow-errors --save`. The fillet
+/// was refused where the rim meets the rounded wall foot. The file keeps the plate before that
+/// fillet. Opening it reports the difference and keeps the saved plate. Undo shows the new fillet.
+#[test]
+fn a_slot_mouth_round_saved_by_0_69_0_says_it_came_out_differently() {
+    let saved_volume = 279974.2429869067;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/slot-mouth-round-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path.to_string_lossy(), "reuse_import": false}));
+    assert!((volume(&mut opened) - saved_volume).abs() < 1e-6, "shown as 0.69.0 saved it");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("ski_holder came out differently"), "{said}");
+    assert!((volume(&mut opened) - saved_volume).abs() < 1e-6, "kept as saved");
+
+    run(&mut opened, "edit.undo", json!({}));
+    let round = opened.model.results.iter().find(|r| r.name == "Slot mouth round").expect("the saved fillet");
+    assert!(!round.skipped && round.error.is_none() && round.warning.is_none(), "{:?} {:?}", round.error, round.warning);
+    let before = opened.model.results.iter().find(|r| r.name == "Fillet6").expect("the preceding fillet");
+    let plate = &before.state.body("ski_holder").expect("the plate before the slot-mouth round").body;
+    let state = opened.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let rounded = &state.body("ski_holder").expect("the plate after the slot-mouth round").body;
+    assert_eq!(rounded.shell_count(), 1);
+    assert!(rounded.is_manifold_solid().unwrap());
+    assert!(rounded.face_count() > plate.face_count(), "the round adds faces");
+}
+
 /// The design of `cut-corner-top-round-reduce-0.67.1.sc`: a 20 cube whose front-right upright
 /// edge is chamfered 0.5, its top front, chamfer and right edges then rounded 2 with fit reduce.
 fn cut_corner_top_round(s: &mut Session) {
