@@ -4067,6 +4067,10 @@ impl Cache {
             updated: source.updated.clone(),
             serial: source.serial,
             kept: self.kept.copy_of(open),
+            // The inputs the sketches and fills above were solved from, so the copy compares the same
+            // `Arc`s and does not call an unchanged one out of date.
+            source: source.source.clone(),
+            context: source.context.clone(),
             ..Cache::default()
         }
     }
