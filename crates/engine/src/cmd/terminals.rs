@@ -57,7 +57,11 @@ fn terminals(s: &mut Session, p: &Value) -> Result<Value> {
     let face = |t: &solidcraft_kernel::Terminal| TerminalFace { face: t.face, center: t.point, normal: t.normal, area_mm2: t.area };
     let mut bodies = Vec::new();
     let mut unchecked = Vec::new();
-    for b in world.bodies.iter().filter(|b| named.as_ref().is_none_or(|n| n.contains(&b.name))) {
+    // by default every solid body; a surface body only when named
+    for b in world.bodies.iter().filter(|b| match &named {
+        Some(n) => n.contains(&b.name),
+        None => !b.body.is_surface(),
+    }) {
         if b.body.is_mesh() {
             unchecked.push(TerminalsUnchecked { body: b.name.clone(), reason: "a mesh body has no exact faces".into() });
             continue;

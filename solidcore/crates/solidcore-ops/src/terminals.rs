@@ -9,8 +9,10 @@
 //!   cut into it (a socket's or a pocket's floor).
 //!
 //! Only faces no larger than a given area count: a block's end is bounded by convex edges too,
-//! and the area keeps the part's own faces out. A face whose edges are mixed, or one of whose
-//! edges cannot be read, is neither. Faces that share an edge with a coplanar neighbour (a pad
+//! and the area keeps the part's own faces out. A face whose edges are mixed, one of whose edges
+//! is tangent to its neighbour (a pocket's floor rounded into its walls, a pad's top rounded
+//! into its sides: the edge alone does not say which), or one of whose edges cannot be read, is
+//! neither, and only that face is left out. Faces that share an edge with a coplanar neighbour (a pad
 //! joined flush to its trace) are one face of the record, larger than a pad, which is the known
 //! limit of the reading (features that interact, Han, Pratt and Regli, 2000).
 //!
@@ -19,7 +21,7 @@
 use solidcore_record::brep::{Brep as Record, Loop, Surface};
 
 use crate::body::Body;
-use crate::edge_convexity::{convex_at_middle, face_sides};
+use crate::edge_convexity::{edge_middle, face_sides, senses_at_middle, EdgeSense};
 use crate::{Error, Result};
 
 /// The relative accuracy a face's area is measured to.
@@ -66,7 +68,9 @@ pub fn terminals(
         return Err(Error::Argument);
     }
     let sides = face_sides(record);
-    let mut out = Vec::new();
+    // every plane face's boundary read first, so the kernel answers all their normals at once
+    let mut faces = Vec::new();
+    let mut middles = Vec::new();
     for (i, face) in record.faces.iter().enumerate() {
         if !matches!(
             face.surface,
@@ -75,7 +79,7 @@ pub fn terminals(
         {
             continue;
         }
-        let mut senses = Vec::new();
+        let start = middles.len();
         let mut unread = false;
         for edge_use in face.loops.iter().flat_map(|l| match l {
             Loop::Edges { edges } => edges.as_slice(),
@@ -85,19 +89,28 @@ pub fn terminals(
                 .edges
                 .get(edge_use.edge as usize)
                 .ok_or(Error::Exception)?;
-            match convex_at_middle(body, record, order, &sides, edge)? {
-                Some(convex) => senses.push(convex),
+            match edge_middle(record, &sides, edge)? {
+                Some(m) => middles.push(m),
                 None => unread = true,
             }
         }
-        let kind = match (unread, senses.first()) {
-            (false, Some(&first)) if senses.iter().all(|&s| s == first) => {
-                if first {
-                    TerminalKind::Tip
-                } else {
-                    TerminalKind::Floor
-                }
-            }
+        if unread {
+            middles.truncate(start);
+        } else {
+            faces.push((i, start..middles.len()));
+        }
+    }
+    let senses = senses_at_middle(body, order, &middles)?;
+    let mut out = Vec::new();
+    for (i, edges) in faces {
+        let senses = senses.get(edges).ok_or(Error::Exception)?;
+        // a face with an edge whose sense is unread, or tangent, is neither
+        let kind = match senses.first() {
+            Some(&Some(first)) if senses.iter().all(|&s| s == Some(first)) => match first {
+                EdgeSense::Convex => TerminalKind::Tip,
+                EdgeSense::Concave => TerminalKind::Floor,
+                EdgeSense::Tangent => continue,
+            },
             _ => continue,
         };
         let area = body.face_area(order, i, AREA_ACCURACY)?;

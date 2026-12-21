@@ -9,6 +9,7 @@
     clippy::disallowed_methods
 )] // test
 
+use crate::blend::{blend, Blend, Corners};
 use crate::boolean::boolean;
 use crate::terminals::{terminals, Terminal, TerminalKind};
 use crate::{make_box, make_cylinder, session, Body, BooleanOp, Error};
@@ -40,6 +41,23 @@ fn board() -> Body {
 fn terminals_of(body: &Body, max_area: f64) -> crate::Result<Vec<Terminal>> {
     let (record, order) = body.to_record()?;
     terminals(body, &record, &order, max_area)
+}
+
+/// The index of the edge of `b` through `p`.
+fn edge_through(b: &Body, p: [f64; 3]) -> usize {
+    let k = solidcore::Kernel::default();
+    let brep = b.lock();
+    let q = solidcore::Vec3::new(p[0], p[1], p[2]);
+    brep.edge_list()
+        .iter()
+        .position(|&e| {
+            solidcore::query::api_queries::edge_closest_point(&k, &brep, e, q)
+                .unwrap()
+                .closest
+                .distance
+                < 1e-6
+        })
+        .unwrap()
 }
 
 fn near(a: f64, b: f64, tol: f64) -> bool {
@@ -128,4 +146,27 @@ fn a_bad_area_limit_is_refused() {
             "{bad}"
         );
     }
+}
+
+/// A round socket of radius 1, 2 deep, in a 10 x 10 x 3 block: its floor (z = 1, area pi) is
+/// bounded by one concave edge, a floor. Rounded into its wall (radius 0.3), the floor's edge is
+/// tangent to the round, which a pad's top rounded into its sides would be too, so the floor is
+/// neither tip nor floor; read as convex, as tangent edges are for the swept volume, it was a tip.
+#[test]
+fn a_socket_floor_rounded_into_its_wall_is_not_a_tip() {
+    fixes();
+    let block = make_box([0.0; 3], [10.0, 10.0, 3.0]).unwrap();
+    let b = subtract(block, make_cylinder([5.0, 5.0, 1.0], 1.0, 3.0).unwrap());
+    let found = terminals_of(&b, 25.0).unwrap();
+    let floor = at(&found, [4.0, 6.0], [4.0, 6.0], 1.0);
+    assert_eq!(floor.kind, TerminalKind::Floor, "{found:?}");
+    assert!(near(floor.area, std::f64::consts::PI, 1e-6), "{floor:?}");
+
+    let rim = edge_through(&b, [4.0, 5.0, 1.0]);
+    blend(&b, Blend::Round, &[rim], &[0.3], &[], Corners::Filled).unwrap();
+    let found = terminals_of(&b, 25.0).unwrap();
+    assert!(
+        found.iter().all(|t| !near(t.point[2], 1.0, 1e-6)),
+        "the rounded floor is listed: {found:?}"
+    );
 }

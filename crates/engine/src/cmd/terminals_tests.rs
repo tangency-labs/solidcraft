@@ -96,3 +96,20 @@ fn terminals_reads_the_bodies_named_and_refuses_bad_calls() {
     }
     assert_eq!(s.doc, before);
 }
+
+/// A surface body is no solid: an open tube of diameter 3 would read as a round band within the
+/// 5 mm limit, so by default only the solid bodies are read; named, it is read as it is.
+#[test]
+fn terminals_reads_surface_bodies_only_when_named() {
+    let mut s = board();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Tube sketch"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [100, 0], "radius": 1.5}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "Tube sketch", "distance": 3, "body_name": "Tube"}));
+    assert!(s.model.state().body("Tube").is_some_and(|b| b.body.is_surface()));
+    let r = run(&mut s, "inspect.terminals", json!({}));
+    let names: Vec<&Value> = r["bodies"].as_array().unwrap().iter().map(|b| &b["body"]).collect();
+    assert_eq!(names, [&json!("Board")], "{r}");
+    assert!(r["unchecked"].as_array().unwrap().is_empty(), "{r}");
+    run(&mut s, "inspect.terminals", json!({"bodies": ["Tube"]}));
+}
