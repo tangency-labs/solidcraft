@@ -6654,3 +6654,27 @@ fn convert_blend_switches_fillet_and_chamfer_in_place_preserving_picks_expressio
     assert_eq!(s.doc.marker, Some(1), "history marker stays where the user put it");
     assert!(matches!(&s.doc.feature(blend_id).unwrap().kind, FeatureKind::Chamfer { .. }));
 }
+
+/// A chamfer's second size is a `distance2` or an `angle`, as `solid.chamfer` takes it ("give
+/// `distance2` or `angle`, not both"). Edit Feature by command used to take an `angle` for a chamfer
+/// that already had a `distance2`, build the distance chamfer and say nothing about the angle. On a
+/// 20 x 10 x 10 block, a chamfer of 2 and 1 takes 2 x 1 / 2 x 20 = 20 mm³; of 2 at 60°, 2 x 2 tan 60° / 2 x 20 = 40 √3 mm³.
+#[test]
+fn editing_a_chamfers_angle_beside_its_second_distance_is_refused_not_ignored() {
+    let volume = |s: &Session| solidcraft_kernel::measure(&s.model.state().bodies[0].body).unwrap().volume;
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Block"}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[10, 0, 10]], "distance": 2, "distance2": 1, "name": "Ch"}));
+    let before = volume(&s);
+    assert!((before - 1980.0).abs() < 1e-6, "{before}");
+    let error = s.execute("timeline.edit", &json!({"feature": "Ch", "set": {"angle": "60 deg"}})).unwrap_err().to_string();
+    assert!(error.contains("`distance2` or an `angle`, not both"), "{error}");
+    assert!((volume(&s) - before).abs() < 1e-6, "a refused edit changes nothing: {}", volume(&s));
+    // Giving the one that is left out as null switches the chamfer to the angle.
+    run(&mut s, "timeline.edit", json!({"feature": "Ch", "set": {"distance2": null, "angle": "60 deg"}}));
+    let angled = 2000.0 - 40.0 * 3f64.sqrt();
+    assert!((volume(&s) - angled).abs() < 1e-6, "{} vs {angled}", volume(&s));
+    // And both at once in one edit is refused the same way.
+    let error = s.execute("timeline.edit", &json!({"feature": "Ch", "set": {"distance2": "1"}})).unwrap_err().to_string();
+    assert!(error.contains("not both"), "{error}");
+}
