@@ -1532,16 +1532,21 @@ impl SurfaceIntersector<'_> {
             Ok(self.is_point_on_curve(k, p, &out.curves_3d, None)?
                 || self.is_point_on_curve(k, p, core::slice::from_ref(&result), None)?)
         };
-        let mut starts = Vec::with_capacity(self.start_points.len());
+        let mut starts = Vec::new();
+        starts
+            .try_reserve_exact(self.start_points.len())
+            .map_err(|_| {
+                SolidError::invalid_input(OP_FBSP, "cannot allocate the retained start points")
+            })?;
         for &id in self.start_points() {
             if !on_output(self.point(id)?.crv_pos())? {
                 starts.push(id);
             }
         }
         let mut kept = Vec::with_capacity(work.edge_crossings.len());
-        for p in core::mem::take(&mut work.edge_crossings) {
+        for p in &work.edge_crossings {
             if !on_output(p.crv_pos())? {
-                kept.push(p);
+                kept.push(p.clone());
             }
         }
 
@@ -4538,7 +4543,8 @@ fn boundary_projection<O: Copy + PartialEq>(
     side: usize,
     tol: f64,
 ) -> Result<Option<(Curve, f64)>> {
-    use crate::intersect::surface_drop_lib::p3::{projection_gap, trace_gap};
+    use crate::intersect::surface_drop_lib::p3::trace_gap;
+    use crate::surface::surface::exact_pieces::certified_boundary_lift;
     let mut trace_cache = match cache {
         Some(c) if c.surface_handle().is_some() => {
             let object = SolveObject::Surface(surface.natural_uv_domain_with_nurb(k)?);
@@ -4567,11 +4573,22 @@ fn boundary_projection<O: Copy + PartialEq>(
     let Some(uv) = r.uv_curves.into_iter().nth(index) else {
         return Ok(None);
     };
-    let mut gap =
-        projection_gap(r.max_drop_to_surf, r.max_approx_dev).ok_or_else(refused_boundary_fit)?;
-    if gap > tol {
-        gap = trace_gap(k, surface, curve, domain, &uv, tol)?.ok_or_else(refused_boundary_fit)?;
+    // The reported normal and lateral maxima are sampled. Even when
+    // both are small the lift can peak between checks. Enclose the
+    // emitted trace at the model parameters. Lines, conics and other
+    // trims without a cubic enclosure need the general lift proof.
+    if !r.max_drop_to_surf.is_finite() || !r.max_approx_dev.is_finite() {
+        return Err(refused_boundary_fit());
     }
+    let gap = match trace_gap(k, surface, curve, domain, &uv, tol)? {
+        Some(gap) => gap,
+        None => match certified_boundary_lift(k, surface, &uv, curve, tol) {
+            Ok(bound) if bound.is_finite() && bound <= tol => bound,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(SolidError::Unsupported { .. }) | Ok(_) => return Err(refused_boundary_fit()),
+            Err(e) => return Err(e),
+        },
+    };
     Ok(Some((uv, gap)))
 }
 
@@ -5440,6 +5457,116 @@ mod tests {
             }
             net.reverse();
         }
+    }
+
+    #[test]
+    fn a_boundary_projection_needs_a_net_of_the_actual_round() {
+        use crate::surface::surface::exact_pieces::{certified_boundary_lift, certified_lift};
+        // The construction starts with a unit square as a placeholder
+        // for the radius-two round. Its bottom edge lies exactly on
+        // that square. The stated bound alone would admit the edge.
+        let (k, blend) = crate::surface::extend::test_support::round_blend(1, false);
+        let tol = 2. * blend.bound();
+        let uv = Curve::from(
+            BSplineCurve::create_line_segment(2, Vec3::new(0., 0., 0.), Vec3::new(1., 0., 0.))
+                .unwrap(),
+        );
+        let edge = line([0.; 3], [1., 0., 0.]);
+        let net = Surface::from(blend.net().clone_exact());
+        let gap = certified_lift(&k, &net, &uv, &edge, uv.natural_interval(), tol).unwrap();
+        assert!(gap + blend.bound() < tol);
+        let round = Surface::from(blend);
+        assert!(certified_boundary_lift(&k, &round, &uv, &edge, tol).is_err());
+    }
+
+    #[test]
+    fn a_boundary_drop_charges_the_blend_net_bound() {
+        use crate::surface::procedural_blend::NetScope;
+        let (k, mut blend) = crate::surface::extend::test_support::round_blend(1, true);
+        let domain = blend.net().natural_uv_domain();
+        let bound = blend.bound();
+        let tol = 1e-5;
+        let iso = blend
+            .net()
+            .create_iso_parametric_curve(&k, SurfParamType::V, domain.min().y, Default::default())
+            .unwrap();
+        let edge = Curve::from(iso.curve);
+        let drop = |s: &Surface| boundary_projection::<()>(&k, s, None, &domain, &edge, 0, tol);
+        let round = Surface::from(blend.clone());
+        for use_net in [false, true] {
+            let _scope = use_net.then(|| NetScope::within(&k, tol));
+            let (uv, gap) = drop(&round).unwrap().unwrap();
+            assert!(
+                gap >= bound && gap <= tol,
+                "{gap} for a net with bound {bound}"
+            );
+            let _exact = NetScope::exact(&k);
+            let range = uv.natural_interval();
+            for t in [range.min(), 0.5 * (range.min() + range.max()), range.max()] {
+                let p = uv.evaluate_point(&k, t).unwrap();
+                let lift = round.evaluate_point(&k, Point2::new(p.x, p.y)).unwrap();
+                assert!(lift.distance(edge.evaluate_point(&k, t).unwrap()) <= gap);
+            }
+        }
+        // A sampled estimate cannot stand in for the certificate.
+        blend.mark_uncertified();
+        let err = drop(&Surface::from(blend)).unwrap_err();
+        assert_eq!(
+            err.intersect_failure(),
+            Some(&IntersectFailure::BoundaryFixRefused)
+        );
+    }
+
+    #[test]
+    fn a_boundary_projection_covers_the_peak_between_its_checks() {
+        let k = Kernel::default();
+        let domain = Extent2d::from_bounds(0., 0., 1., 1.);
+        let sheet = plane([0.; 3], [1., 0., 0.], [0., 1., 0.]);
+        let tol = 1. / 65_536.;
+        let a = 1. / 65_536. - 9. / 64.;
+        for height in [1., 0.99] {
+            let poles = [1., 1. + a / 3., 1.25 + 2. * a / 3., 0.75 + a]
+                .into_iter()
+                .zip([0., 1. / 3., 2. / 3., 1.])
+                .map(|(z, t)| CPoint::new(0.25 + 0.5 * t, 0.25, height * z * tol, NOW))
+                .collect::<Vec<_>>();
+            let knots = [0., 0., 0., 0., 1., 1., 1., 1.];
+            let c = Curve::from(BSplineCurve::from_data(3, 3, 7, 3, &poles, &knots).unwrap());
+            let peak = c.evaluate_point(&k, 0.375).unwrap().z;
+            let ans = boundary_projection::<()>(&k, &sheet, None, &domain, &c, 0, tol);
+            if height == 1. {
+                assert!(peak > tol);
+                match ans {
+                    Ok(None) => {}
+                    Ok(Some((_, gap))) => panic!("reported gap {gap} below the actual {peak}"),
+                    Err(e) => assert_eq!(
+                        e.intersect_failure(),
+                        Some(&IntersectFailure::BoundaryFixRefused)
+                    ),
+                }
+            } else {
+                let (_, gap) = ans.unwrap().unwrap();
+                assert!(peak <= gap && gap <= tol, "{peak} {gap}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_boundary_proof_must_cover_the_outer_knots() {
+        use crate::intersect::surface_drop_lib::p3::trace_gap;
+        let k = Kernel::default();
+        let domain = Extent2d::from_bounds(0., 0., 1., 1.);
+        let sheet = plane([0.; 3], [1., 0., 0.], [0., 1., 0.]);
+        let edge = line([0., 0.25, 0.], [1., 0.25, 0.]);
+        let knots = vec![0., 0.25, 0.25, 0.25, 0.75, 0.75, 0.75, 1.];
+        let poles = [0.25, 5. / 12., 7. / 12., 0.75].map(|x| CPoint::new(x, 0.25, 0., NOW));
+        let raw = NurbCurve::new(poles.to_vec(), 3, knots).unwrap();
+        let uv = Curve::from(BSplineCurve::from_nurb(raw, 2, true));
+        assert_eq!(uv.natural_interval(), edge.natural_interval());
+        assert_eq!(uv.evaluate_point(&k, 0.).unwrap().x, 0.25);
+        assert!(trace_gap(&k, &sheet, &edge, &domain, &uv, 1e-6)
+            .unwrap()
+            .is_none());
     }
 
     #[test]

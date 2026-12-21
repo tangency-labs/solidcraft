@@ -58,6 +58,7 @@ use crate::blend::fillet_solver::p5::{edge_bounds_material, is_concave_edge};
 use crate::blend::fillet_tangent_rollover::{tangent_rollover_supports, Rollover};
 use crate::curve::curve::Curve;
 use crate::error::blend::{BlendFailure, SolverFailure};
+use crate::error::topology::TopologyFailure;
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER};
 use crate::geom::extent2d::Extent2d;
 use crate::geom::tol::ANG_TOL_RAD;
@@ -557,7 +558,10 @@ impl FilletSession<'_> {
         let ends = self.rounds_ends(&ids)?;
         let mut grids = Vec::new();
         let mut unbuilt = Vec::new();
-        let mut proposals = Vec::with_capacity(ids.len());
+        let mut proposals = Vec::new();
+        proposals
+            .try_reserve_exact(ids.len())
+            .map_err(|_| SolidError::topology(OP, TopologyFailure::AllocationFailed))?;
         // each round's closed-form decision, made once on the faces as they are before any
         // round rolls (rolling changes a solver's offset surfaces, not the body): the round's
         // own where it is lone or apart, and for the others' apart test, where a decision

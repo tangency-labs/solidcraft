@@ -1062,7 +1062,7 @@ pub fn fix_boundary_curves(
     uv_tol_x: f64,
     uv_tol_y: f64,
 ) -> Result<bool> {
-    use super::boundary_moves::{polygon_inside, valid_repair};
+    use super::boundary_moves::{copy_polygon, polygon_inside, valid_repair};
     if ctrl_poly.len() < 4 {
         return Ok(false);
     }
@@ -1073,7 +1073,7 @@ pub fn fix_boundary_curves(
             return Ok(edit.changed);
         }
     }
-    ctrl_poly.copy_from_slice(&traced);
+    copy_polygon(ctrl_poly, &traced)?;
     if polygon_inside(None, &traced, uv_domain)? {
         return Ok(false);
     }
