@@ -131,6 +131,8 @@ mod offset_history;
 mod offset_split_step;
 #[path = "../offset_surface.rs"]
 mod offset_surface;
+#[path = "../offset_turned_top_tangent_boss.rs"]
+mod offset_turned_top_tangent_boss;
 #[path = "../pick.rs"]
 mod pick;
 #[path = "../pie_slices_off_centre_arc.rs"]
