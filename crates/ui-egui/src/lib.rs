@@ -545,6 +545,7 @@ use solidcraft_ui_intent as ui_intent;
 pub use solidcraft_ui_kit as ui_kit;
 #[cfg(test)]
 mod ui_kit_guard_tests;
+pub(crate) mod undo_merge;
 pub mod update;
 #[cfg(feature = "usage-stats")]
 pub mod usage_stats;

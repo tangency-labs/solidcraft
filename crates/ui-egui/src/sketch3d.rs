@@ -743,7 +743,7 @@ pub fn finish(app: &mut SolveApp) -> bool {
 /// held by one call, so a chain adds at most three steps to merge, however long it is, and a
 /// full history never drops the step that made the line before the merge.
 fn make_line(app: &mut SolveApp, pts: &[Vec3]) {
-    let (doc, mark) = (app.session.doc.clone(), crate::agent_chat::UndoMark::of(&app.session.undo));
+    let (doc, mark) = (app.session.doc.clone(), crate::undo_merge::UndoMark::of(&app.session.undo));
     let q: Vec<Value> = pts.iter().map(|p| json!([p.x, p.y, p.z])).collect();
     let made = match app.run(LINE3D, json!({ "points": q })) {
         Ok(made) => made,
@@ -770,7 +770,7 @@ fn make_line(app: &mut SolveApp, pts: &[Vec3]) {
         report(app, r);
     }
     if held {
-        crate::agent_chat::merge_undo(&mut app.session.undo, &doc, &mark, crate::command_label(LINE3D));
+        crate::undo_merge::merge_undo(&mut app.session.undo, &doc, &mark, crate::command_label(LINE3D));
     }
 }
 
