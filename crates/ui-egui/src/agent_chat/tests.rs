@@ -12934,3 +12934,127 @@ fn persistence_unsaved_bucket_survives_autosaver_drop_and_close_suppresses_recre
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn persistence_debounced_save_skips_transcript_during_streaming_and_writes_only_draft() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-chat-debounce-draft-{}-{}", std::process::id(), store::new_conversation_id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store_dir = dir.join("store");
+    let design_path = dir.join("stream.sc").to_string_lossy().into_owned();
+
+    let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    app.agent_chat.store_root = Some(store_dir.clone());
+    app.session.path = Some(design_path.clone());
+    app.agent_chat.push(Item::User {
+        text: "Initial prompt".into(),
+        image: false,
+        pictures: Vec::new(),
+        context: Context::default(),
+        files: Vec::new(),
+        quotes: Vec::new(),
+    });
+    persist_active_now(&mut app);
+
+    let key = store::StoreKey::design(&design_path).expect("key");
+    let active_dir = key.dir(&store_dir).join("active");
+    let transcript_path = active_dir.join("transcript.jsonl");
+    let transcript_before = std::fs::read(&transcript_path).unwrap();
+
+    // Simulate an active streaming turn pushing incremental events.
+    let now = crate::now_ms();
+    app.agent_chat.turn = Some(Turn {
+        active: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        target_tab: None,
+        start: Revision::of(&app.session.doc),
+        start_undo: UndoMark::revision(&app.session.undo),
+        feature_changes: (app.session.document_id.clone(), HashMap::new()),
+        changes: 0,
+        requests: 0,
+        limit_told: false,
+        refusals: HashMap::new(),
+        label: "Initial prompt".into(),
+        tools_available: false,
+        tool_called: false,
+        replied: false,
+        edit_requested: false,
+        began: now,
+        heard: now,
+        current_stage: None,
+    });
+    app.agent_chat.push(Item::Agent { thought: false, text: "Streaming chunk...".into() });
+    assert!(app.agent_chat.persist_dirty);
+    app.agent_chat.last_persisted_at = Some(crate::now_ms() - 5_000.0);
+
+    // Debounced poll during streaming with unchanged draft must not rewrite transcript.jsonl.
+    persist_active_debounced(&mut app);
+    assert!(app.agent_chat.persist_dirty, "streaming debounced poll must defer full transcript write");
+    assert_eq!(std::fs::read(&transcript_path).unwrap(), transcript_before);
+
+    // Typing a draft during streaming updates draft.json only and still leaves transcript.jsonl alone.
+    app.agent_chat.input = "follow-up draft while streaming".into();
+    app.agent_chat.last_persisted_at = Some(crate::now_ms() - 5_000.0);
+    persist_active_debounced(&mut app);
+    assert!(app.agent_chat.persist_dirty, "draft-only save must keep transcript dirty until turn end");
+    assert_eq!(std::fs::read(&transcript_path).unwrap(), transcript_before);
+    let store = store::Store::new(store_dir.clone());
+    let loaded = store.load_active(&key).unwrap().unwrap();
+    assert_eq!(loaded.draft.input, "follow-up draft while streaming");
+    assert_eq!(loaded.items.len(), 1, "streaming item not written until turn ends");
+
+    // Ending the turn and flushing writes the completed transcript once.
+    app.agent_chat.turn = None;
+    persist_active_now(&mut app);
+    assert!(!app.agent_chat.persist_dirty);
+    let loaded = store.load_active(&key).unwrap().unwrap();
+    assert_eq!(loaded.items.len(), 2);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn persistence_failed_save_backs_off_instead_of_retrying_every_frame() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-chat-fail-backoff-{}-{}", std::process::id(), store::new_conversation_id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // A regular file in place of the store root makes directory creation fail deterministically on every OS.
+    let blocked_root = dir.join("not-a-dir");
+    std::fs::write(&blocked_root, b"blocked").unwrap();
+    let design_path = dir.join("blocked.sc").to_string_lossy().into_owned();
+
+    let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    app.agent_chat.store_root = Some(blocked_root.clone());
+    app.session.path = Some(design_path.clone());
+    app.agent_chat.push(Item::User {
+        text: "Prompt on unwritable disk".into(),
+        image: false,
+        pictures: Vec::new(),
+        context: Context::default(),
+        files: Vec::new(),
+        quotes: Vec::new(),
+    });
+
+    persist_active_debounced(&mut app);
+    assert_eq!(app.agent_chat.persist_failures, 1);
+    assert!(app.agent_chat.last_persisted_at.is_some());
+    assert_eq!(persist_backoff_ms(&app.agent_chat), 3_000.0);
+
+    // Subsequent frame inside the backoff window must not retry.
+    persist_active_debounced(&mut app);
+    assert_eq!(app.agent_chat.persist_failures, 1, "must not retry on every frame after failure");
+
+    // Once the backoff window elapses, a second failure doubles the backoff.
+    app.agent_chat.last_persisted_at = Some(crate::now_ms() - 4_000.0);
+    persist_active_debounced(&mut app);
+    assert_eq!(app.agent_chat.persist_failures, 2);
+    assert_eq!(persist_backoff_ms(&app.agent_chat), 6_000.0);
+
+    // Restoring a writable store lets the next retry succeed and resets backoff to zero.
+    std::fs::remove_file(&blocked_root).unwrap();
+    app.agent_chat.last_persisted_at = Some(crate::now_ms() - 7_000.0);
+    persist_active_debounced(&mut app);
+    assert_eq!(app.agent_chat.persist_failures, 0);
+    assert!(!app.agent_chat.persist_dirty);
+    assert_eq!(persist_backoff_ms(&app.agent_chat), PERSIST_DEBOUNCE_MS);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

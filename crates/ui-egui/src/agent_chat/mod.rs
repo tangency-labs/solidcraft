@@ -841,9 +841,12 @@ pub struct AgentChat {
     /// Conversation state changed since the last write to disk.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) persist_dirty: bool,
-    /// Last wall-clock time (`crate::now_ms`) this conversation was flushed to disk.
+    /// Last wall-clock time (`crate::now_ms`) this conversation attempted a save to disk.
     #[cfg(not(target_arch = "wasm32"))]
     last_persisted_at: Option<f64>,
+    /// Consecutive failed persistence attempts; backs off debounced retries instead of retrying every frame.
+    #[cfg(not(target_arch = "wasm32"))]
+    persist_failures: u32,
     /// Last persisted draft fingerprint so typing in the input box schedules a debounced save.
     #[cfg(not(target_arch = "wasm32"))]
     persisted_draft_hash: u64,
@@ -3256,6 +3259,10 @@ fn submit(
         quotes: quotes.clone(),
     });
     app.agent_chat.chips_version += 1;
+    // Persist the user's prompt once at turn start so mid-turn streaming never needs to rewrite
+    // the full transcript every 1.5 s while still keeping the sent prompt safe on disk.
+    #[cfg(not(target_arch = "wasm32"))]
+    persist_active_now(app);
     // The message's place in the conversation: its picture is kept there when it is taken.
     let at = app.agent_chat.items.len().checked_sub(1);
     // The agent gets the quoted text as blockquotes and the selection as text after the message;
@@ -3416,6 +3423,7 @@ fn new_chat_inner(app: &mut SolveApp, archive_existing: bool) {
         chat.conv_id = store::new_conversation_id();
         chat.conv_created_at = store::unix_ms_now();
         chat.persist_dirty = false;
+        chat.persist_failures = 0;
         chat.restored_from_store = false;
         chat.saved_session_id = None;
         chat.saved_session_agent_id = None;
@@ -6088,6 +6096,28 @@ fn draft_hash(chat: &AgentChat) -> u64 {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn snapshot_draft(chat: &AgentChat) -> store::StoredDraft {
+    let pending_messages: Vec<store::StoredPending> = chat
+        .pending
+        .iter()
+        .map(|p| store::StoredPending {
+            text: p.text.clone(),
+            image: p.image,
+            context: store::StoredContext::from_context(&p.context),
+            quotes: p.quotes.iter().map(store::StoredQuotePill::from).collect(),
+        })
+        .collect();
+    store::StoredDraft {
+        input: chat.input.clone(),
+        attach_view: chat.attach_view,
+        attach_selection: chat.attach_selection.0,
+        quotes: chat.quotes.iter().map(store::StoredQuotePill::from).collect(),
+        pending_texts: Vec::new(),
+        pending_messages,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn snapshot_chat(chat: &AgentChat) -> store::ConversationSnapshot {
     let now = store::unix_ms_now();
     let id = if chat.conv_id.is_empty() { store::new_conversation_id() } else { chat.conv_id.clone() };
@@ -6102,24 +6132,7 @@ fn snapshot_chat(chat: &AgentChat) -> store::ConversationSnapshot {
         }
     }
     let agent_id = chat.agent_id.clone().or_else(|| (!chat.running_id.is_empty()).then(|| chat.running_id.clone()));
-    let pending_messages: Vec<store::StoredPending> = chat
-        .pending
-        .iter()
-        .map(|p| store::StoredPending {
-            text: p.text.clone(),
-            image: p.image,
-            context: store::StoredContext::from_context(&p.context),
-            quotes: p.quotes.iter().map(store::StoredQuotePill::from).collect(),
-        })
-        .collect();
-    let draft = store::StoredDraft {
-        input: chat.input.clone(),
-        attach_view: chat.attach_view,
-        attach_selection: chat.attach_selection.0,
-        quotes: chat.quotes.iter().map(store::StoredQuotePill::from).collect(),
-        pending_texts: Vec::new(),
-        pending_messages,
-    };
+    let draft = snapshot_draft(chat);
     store::ConversationSnapshot {
         id,
         created_at,
@@ -6209,8 +6222,76 @@ fn apply_loaded_chat(chat: &mut AgentChat, loaded: store::LoadedConversation) {
     chat.has_saved_on_disk = chat_has_persistable_content(chat);
     chat.discarding_for_close = false;
     chat.persist_dirty = false;
+    chat.persist_failures = 0;
     chat.last_persisted_at = Some(crate::now_ms());
     chat.persisted_draft_hash = draft_hash(chat);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn persist_backoff_ms(chat: &AgentChat) -> f64 {
+    let shift = chat.persist_failures.min(5);
+    PERSIST_DEBOUNCE_MS * f64::from(1u32 << shift)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn record_persist_failure(chat: &mut AgentChat) {
+    chat.last_persisted_at = Some(crate::now_ms());
+    chat.persist_failures = chat.persist_failures.saturating_add(1);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn record_persist_success(chat: &mut AgentChat, cur_draft: u64, clear_transcript_dirty: bool) {
+    if clear_transcript_dirty {
+        chat.persist_dirty = false;
+    }
+    chat.last_persisted_at = Some(crate::now_ms());
+    chat.persist_failures = 0;
+    chat.persisted_draft_hash = cur_draft;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn persist_draft_only(store: &store::Store, key: &store::StoreKey, chat: &mut AgentChat) -> Result<(), String> {
+    if chat.discarding_for_close {
+        return Ok(());
+    }
+    let cur_draft = draft_hash(chat);
+    if cur_draft == chat.persisted_draft_hash {
+        return Ok(());
+    }
+    if !chat_has_persistable_content(chat) {
+        if chat.has_saved_on_disk {
+            let expected_id = (!chat.conv_id.is_empty()).then_some(chat.conv_id.as_str());
+            if let Err(e) = store.clear_active_draft(key, expected_id) {
+                log::warn!("agent_chat store: clear draft failed: {e}");
+                record_persist_failure(chat);
+                return Err(e);
+            }
+            chat.has_saved_on_disk = false;
+            record_persist_success(chat, cur_draft, true);
+        }
+        return Ok(());
+    }
+    if chat.has_saved_on_disk {
+        let draft = snapshot_draft(chat);
+        match store.save_active_draft_only(key, &chat.conv_id, &draft) {
+            Ok(true) => {
+                record_persist_success(chat, cur_draft, false);
+                return Ok(());
+            }
+            Ok(false) => {}
+            Err(e) => {
+                log::warn!("agent_chat store: draft save failed: {e}");
+                record_persist_failure(chat);
+                return Err(e);
+            }
+        }
+    }
+    // Initial draft-only folder (no `active/` on disk yet): if a turn is streaming, wait for turn
+    // end / close instead of rewriting a live transcript on the UI timer.
+    if chat.has_active_turn() {
+        return Ok(());
+    }
+    persist_chat(store, key, chat)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -6229,14 +6310,30 @@ fn persist_chat(store: &store::Store, key: &store::StoreKey, chat: &mut AgentCha
             let expected_id = (!chat.conv_id.is_empty()).then_some(chat.conv_id.as_str());
             if let Err(e) = store.clear_active_draft(key, expected_id) {
                 log::warn!("agent_chat store: clear draft failed: {e}");
+                record_persist_failure(chat);
                 return Err(e);
             }
             chat.has_saved_on_disk = false;
-            chat.persist_dirty = false;
-            chat.last_persisted_at = Some(crate::now_ms());
-            chat.persisted_draft_hash = cur_draft;
+            record_persist_success(chat, cur_draft, true);
         }
         return Ok(());
+    }
+    // If only the composer draft changed on an already-saved conversation, update `draft.json`
+    // in place instead of re-encoding the transcript and rewriting assets.
+    if chat.has_saved_on_disk && !chat.persist_dirty {
+        let draft = snapshot_draft(chat);
+        match store.save_active_draft_only(key, &chat.conv_id, &draft) {
+            Ok(true) => {
+                record_persist_success(chat, cur_draft, false);
+                return Ok(());
+            }
+            Ok(false) => {}
+            Err(e) => {
+                log::warn!("agent_chat store: draft save failed: {e}");
+                record_persist_failure(chat);
+                return Err(e);
+            }
+        }
     }
     if chat.conv_id.is_empty() {
         chat.conv_id = store::new_conversation_id();
@@ -6245,12 +6342,11 @@ fn persist_chat(store: &store::Store, key: &store::StoreKey, chat: &mut AgentCha
     let snapshot = snapshot_chat(chat);
     if let Err(e) = store.save_active(key, &snapshot) {
         log::warn!("agent_chat store: save failed: {e}");
+        record_persist_failure(chat);
         return Err(e);
     }
     chat.has_saved_on_disk = true;
-    chat.persist_dirty = false;
-    chat.last_persisted_at = Some(crate::now_ms());
-    chat.persisted_draft_hash = cur_draft;
+    record_persist_success(chat, cur_draft, true);
     Ok(())
 }
 
@@ -6260,16 +6356,22 @@ fn persist_background_debounced(app: &mut SolveApp) {
     let now = crate::now_ms();
     for slot in app.docs.background_mut() {
         let cur_draft = draft_hash(&slot.agent_chat);
-        let dirty = slot.agent_chat.persist_dirty || cur_draft != slot.agent_chat.persisted_draft_hash;
-        if !dirty {
+        let draft_dirty = cur_draft != slot.agent_chat.persisted_draft_hash;
+        let needs_full = !slot.agent_chat.has_active_turn() && slot.agent_chat.persist_dirty;
+        if !draft_dirty && !needs_full {
             continue;
         }
-        if slot.agent_chat.last_persisted_at.is_some_and(|last| now - last < PERSIST_DEBOUNCE_MS) {
+        let wait_ms = persist_backoff_ms(&slot.agent_chat);
+        if slot.agent_chat.last_persisted_at.is_some_and(|last| now - last < wait_ms) {
             continue;
         }
         let allocate = chat_has_persistable_content(&slot.agent_chat);
         if let Some(key) = store_key_for_slot_mut(&store, slot, allocate) {
-            let _ = persist_chat(&store, &key, &mut slot.agent_chat);
+            if needs_full {
+                let _ = persist_chat(&store, &key, &mut slot.agent_chat);
+            } else {
+                let _ = persist_draft_only(&store, &key, &mut slot.agent_chat);
+            }
         }
     }
 }
@@ -6286,17 +6388,25 @@ pub(crate) fn persist_active_now(app: &mut SolveApp) {
 fn persist_active_debounced(app: &mut SolveApp) {
     let Some(store) = store_for(app) else { return };
     let cur_draft_hash = draft_hash(&app.agent_chat);
-    let dirty = app.agent_chat.persist_dirty || cur_draft_hash != app.agent_chat.persisted_draft_hash;
-    if !dirty {
+    let draft_dirty = cur_draft_hash != app.agent_chat.persisted_draft_hash;
+    // Never rewrite the full transcript on the 1.5 s UI timer while a turn is actively streaming;
+    // the transcript is persisted when the turn starts, ends, or the tab switches/closes.
+    let needs_full = !app.agent_chat.has_active_turn() && app.agent_chat.persist_dirty;
+    if !draft_dirty && !needs_full {
         return;
     }
     let now = crate::now_ms();
-    if app.agent_chat.last_persisted_at.is_some_and(|last| now - last < PERSIST_DEBOUNCE_MS) {
+    let wait_ms = persist_backoff_ms(&app.agent_chat);
+    if app.agent_chat.last_persisted_at.is_some_and(|last| now - last < wait_ms) {
         return;
     }
     let allocate = chat_has_persistable_content(&app.agent_chat);
     let Some(key) = store_key_for_active_mut(&store, app, allocate) else { return };
-    let _ = persist_chat(&store, &key, &mut app.agent_chat);
+    if needs_full {
+        let _ = persist_chat(&store, &key, &mut app.agent_chat);
+    } else {
+        let _ = persist_draft_only(&store, &key, &mut app.agent_chat);
+    }
 }
 
 /// Flush one conversation explicitly using a known path / unsaved recovery id (used by `recovery_ui::close`
