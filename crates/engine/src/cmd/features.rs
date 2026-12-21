@@ -1791,17 +1791,9 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
         .into_iter()
         .flatten()
         .reduce(|a, b| format!("{a}; {b}"));
-    // A join that split pieces touching along an edge or at a point into bodies of their own says
-    // so, with the edit that makes them one body instead.
-    let notice = r.as_ref().and_then(|r| r.state.kept_separate(id)).map(|kept| FeatureNotice {
-        message: kept.notice().to_string(),
-        contact: kept.id().to_string(),
-        action: NoticeAction {
-            label: "Make one body".into(),
-            command: "timeline.edit".into(),
-            params: json!({"feature": id, "set": {"touching": "one_body"}}),
-        },
-    });
+    // A join that split pieces touching along an edge, along a line or at a point into bodies of
+    // their own says so, with the edit that makes them one body instead.
+    let notice = r.as_ref().and_then(|r| r.state.kept_separate(id)).map(|kept| kept_separate_notice(id, kept));
     let owned = |names: Vec<&str>| names.into_iter().map(str::to_string).collect();
     // A new fillet or chamfer says which edge each pick took and how far off the pick was, and
     // warns of a pick that is not on its edge: a point written for an edge an earlier feature
@@ -1834,6 +1826,20 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
         picks,
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+}
+
+/// The notice for a join feature `id` that kept touching bodies separate, with the edit that
+/// makes them one body instead.
+pub(crate) fn kept_separate_notice(id: u64, kept: solidcraft_doc::KeptSeparate) -> FeatureNotice {
+    FeatureNotice {
+        message: kept.notice().to_string(),
+        contact: kept.id().to_string(),
+        action: NoticeAction {
+            label: "Make one body".into(),
+            command: "timeline.edit".into(),
+            params: json!({"feature": id, "set": {"touching": "one_body"}}),
+        },
+    }
 }
 
 /// The edge each edge pick of fillet or chamfer `id` took in the model before it, with the
@@ -8135,7 +8141,18 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             Expr::new(format!("{d} mm"))
         }
         (None, Some(tapped), None) => Expr::new(format!("{} mm", tapped.tap_drill().map_err(|e| bad(cmd, e))?)),
-        (None, None, None) => return Err(bad(cmd, "needs `diameter`, `thread` (a tapped hole) or `clearance` (a bolt size)")),
+        (None, None, None) => {
+            // Nothing to size the hole by. A value given for one of the three but of no usable kind
+            // (`true`, a list, `6` for `M6`) is named, rather than said to be missing.
+            let of_no_kind = |v: &Value| !matches!(v, Value::Null | Value::String(_));
+            if p.get("diameter").is_some_and(of_no_kind) {
+                return Err(bad(cmd, format!("`diameter` {}", expr_problem(p.get("diameter")))));
+            }
+            if let Some(key) = ["thread", "clearance"].into_iter().find(|k| p.get(k).is_some_and(of_no_kind)) {
+                return Err(bad(cmd, format!("`{key}` must be text, such as \"M6\"")));
+            }
+            return Err(bad(cmd, "needs `diameter`, `thread` (a tapped hole) or `clearance` (a bolt size)"));
+        }
     };
     // A bare diameter is in the design's unit, as the hole keeps it: the drill is checked at that size.
     let diameter: Expr = s.doc.with_design_unit(&diameter, Kind::Length).into();
