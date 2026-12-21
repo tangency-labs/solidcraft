@@ -14340,7 +14340,7 @@ mod tests {
                 true,
             )
         };
-        let (exact, grouped) = (surface(0.5), surface(0.5 + 2.0_f64.powi(-45)));
+        let (exact, grouped) = (surface(0.5), surface(0.5 + 1.0 / 35_184_372_088_832.0));
         let stored = |s: &BSplineSurface| s.gw_nurb().map(|n| n.u_knots().to_vec());
         assert_ne!(stored(&exact), stored(&grouped));
         assert_eq!(Nurbs::of(&exact).unwrap(), Nurbs::of(&grouped).unwrap());
@@ -14391,8 +14391,14 @@ mod tests {
         let k = Kernel::default();
         let proved = bound(&k, &exact);
         assert_eq!(proved.1, 0, "the end-row proof bisected");
-        assert!(alone.1 > 0, "the grouped surface was proved without bisection");
-        assert!(alone.0.is_some_and(|bits| f64::from_bits(bits) >= gap), "{alone:?}");
+        assert!(
+            alone.1 > 0,
+            "the grouped surface was proved without bisection"
+        );
+        assert!(
+            alone.0.is_some_and(|bits| f64::from_bits(bits) >= gap),
+            "{alone:?}"
+        );
         assert_eq!(
             bound(&k, &grouped),
             alone,
