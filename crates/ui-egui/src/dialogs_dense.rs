@@ -85,6 +85,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
             crate::dialogs_surface::Surf::Revolve { .. } => "surface.revolve",
             crate::dialogs_surface::Surf::Sweep(_) => "surface.sweep",
             crate::dialogs_surface::Surf::OffsetCurve(_) => "surface.offset_curve",
+            crate::dialogs_surface::Surf::Helix(_) => "sketch.helix",
             crate::dialogs_surface::Surf::Midsurface(_) => "surface.midsurface",
             crate::dialogs_surface::Surf::Loft { .. } => "surface.loft",
             crate::dialogs_surface::Surf::Blend { .. } => "surface.blend",
@@ -125,6 +126,8 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::FramePlate(_) => Some("frame.plate"),
         Kind::CapturePosition(_) => Some("component.capture_position"),
         Kind::Pulley(_) => Some("pulley.insert"),
+        Kind::Tspline(_) => Some("surface.tspline"),
+        Kind::TsplineEdit(_) => Some("surface.tspline"),
         Kind::Generator(_) => Some("generator.insert"),
         Kind::Note(_) => Some(crate::model_notes::ADD),
         Kind::ModelGdt(k) => k.dialog_command(),
@@ -2003,6 +2006,11 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         return false;
     }
     let mut enter = false;
+    if super::shows_other_side(app, d)
+        && let Kind::Construct { other_side: Some(other_side), .. } = &mut d.kind
+    {
+        return render(host, [Field::toggle("other_side", "Other side", other_side)]);
+    }
     let scale_was_per_axis = matches!(d.kind, Kind::Scale { per_axis: true, .. });
     if let Some(fields) = super::tool_definitions::fields(d) {
         let mut enter = render(host, fields);
@@ -2156,9 +2164,10 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             }
             // The whole surface body cuts with more surface bodies, picked several at once (#13303),
             // as does a surface body picked whole as the tool.
-            let body_tool = d.inputs.get(1).and_then(|inp| inp.items.first()).is_some_and(|sel| matches!(sel, Sel::Body { .. }));
+            let body_tool =
+                d.inputs.get(1).and_then(|inp| inp.items.first()).is_some_and(|sel| matches!(sel, Sel::Body { .. } | Sel::Feature { .. }));
             let bodies = (face_tool && *sheet == 2) || body_tool;
-            d.mode_drafts.pick(&mut d.inputs, &mut d.active, SPLIT_TOOL_BODIES, BODIES, bodies);
+            d.mode_drafts.pick(&mut d.inputs, &mut d.active, SPLIT_TOOL_BODIES, selection::BODY_OR_FEATURE, bodies);
             if let Some(inp) = d.inputs.iter_mut().find(|inp| inp.label == SPLIT_TOOL_BODIES) {
                 inp.multi = true;
             }
@@ -2329,7 +2338,9 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         }
         k @ Kind::Move { .. } => {
             enter |= crate::dialogs_move::rows(host, k, &move_constraint);
+            enter |= crate::dialogs_move::pivot_rows(host, &d.kind, &d.inputs, &mut d.extra);
             crate::dialogs_move::kept_axis_note(host, &d.inputs, &d.extra);
+            crate::dialogs_move::welded_note(host, app, d);
             if shared {
                 render(
                     host,
@@ -2536,6 +2547,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::EndPlate(k) => enter |= crate::dialogs_end_plate::rows(app, host, k, &mut d.inputs, &mut d.extra, &mut d.drag_undo),
         Kind::Dogbone(k) => enter |= crate::dialogs_dogbone::rows(app, host, k, &mut d.extra),
         Kind::Pulley(k) => enter |= crate::dialogs_pulley::rows(app, host, k),
+        Kind::Tspline(k) => enter |= crate::dialogs_tspline::rows(app, host, k),
         Kind::Generator(k) => enter |= crate::dialogs_generator::rows(app, host, k),
         Kind::Note(k) => enter |= crate::model_notes::rows(app, host, k, &d.inputs),
         Kind::ModelGdt(k) => enter |= crate::model_gdt::rows(app, host, k, &d.inputs),
