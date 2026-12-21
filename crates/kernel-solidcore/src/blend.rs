@@ -2224,8 +2224,8 @@ mod tests {
     /// the first round found that cylinder again from its NURBS form, three points of each iso
     /// circle 1e5 from the origin, so its radius came back a few units in the last place of those
     /// coordinates off (4.99999999998545) and the rail a tiny arc, or past the axis, which the
-    /// round refused, offering 4.999943 mm. The cylinder found now takes the radius its label
-    /// names wherever that label is it and its form proves it, at any distance from the origin.
+    /// round refused, offering 4.999943 mm. The round now reads a rail within the rounding of
+    /// those coordinates of the axis as the point it is (solidcore's `rail_below_resolution`).
     #[test]
     fn equal_radius_corner_rounds_build_far_from_the_origin() {
         use std::f64::consts::{FRAC_1_SQRT_2, PI};

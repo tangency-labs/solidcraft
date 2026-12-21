@@ -1733,6 +1733,84 @@ fn issue_32352_equal_radius_corner_rounds_far_from_origin() {
     );
 }
 
+/// #35336: a block's uprights rounded a few units in the last place of its coordinates off 5
+/// (as a round's cylinder read back from its NURBS form far from the origin comes back), then
+/// its top edges 5. Each top round's rail on the top closes to the upright's axis to within that
+/// rounding, on either side of it, and builds as a point there, at (30000, -60000, 15000) and
+/// (100000, -200000, 50000), with the crown's volume. A rail past the axis by more than the
+/// rounding (uprights 5 - 1e-6) is still refused, as before.
+#[test]
+fn an_equal_round_whose_rail_closes_within_the_rounding_far_from_the_origin_builds() {
+    use std::f64::consts::{FRAC_1_SQRT_2, PI};
+    all_fixes();
+    let (a, b, c, r) = (60.0, 40.0, 25.0, 5.0);
+    let crown = (a * b - (4.0 - PI) * r * r) * (c - r)
+        + (a - 2.0 * r) * (b - 2.0 * r) * r
+        + (a + b - 4.0 * r) * 0.5 * PI * r * r
+        + 2.0 * PI / 3.0 * r * r * r;
+    // uprights `upright`, then the eight top edges `r`
+    let round = |[x, y, z]: [f64; 3], upright: f64| -> Result<Body> {
+        let body = make_box([x, y, z], [a, b, c]).unwrap();
+        let uprights = [
+            [x, y, z + 0.5 * c],
+            [x + a, y, z + 0.5 * c],
+            [x, y + b, z + 0.5 * c],
+            [x + a, y + b, z + 0.5 * c],
+        ];
+        let u_edges = pick::edges(&body, &uprights, 1e-3 * r).unwrap().unwrap();
+        blend(
+            &body,
+            Blend::Round,
+            &u_edges,
+            &[upright; 4],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let k = upright * (1.0 - FRAC_1_SQRT_2);
+        let tops = [
+            [x + 0.5 * a, y, z + c],
+            [x + 0.5 * a, y + b, z + c],
+            [x, y + 0.5 * b, z + c],
+            [x + a, y + 0.5 * b, z + c],
+            [x + k, y + k, z + c],
+            [x + a - k, y + k, z + c],
+            [x + k, y + b - k, z + c],
+            [x + a - k, y + b - k, z + c],
+        ];
+        let t_edges = pick::edges(&body, &tops, 1e-3 * r).unwrap().unwrap();
+        blend(&body, Blend::Round, &t_edges, &[r; 8], &[], Corners::Filled)?;
+        Ok(body)
+    };
+    // two units in the last place of 2.2e5, either side of the ball's radius
+    let ulps = 2.910_383_045_673_370_4e-11; // 2^-35
+    for o in [
+        [30_000.0, -60_000.0, 15_000.0],
+        [100_000.0, -200_000.0, 50_000.0],
+    ] {
+        for upright in [r - ulps, r - 0.5 * ulps, r + 0.5 * ulps, r + ulps] {
+            let body = round(o, upright)
+                .unwrap_or_else(|e| panic!("uprights {upright:.17} at {o:?}: {e:?}"));
+            let report = body.check(CheckLevel::All).unwrap();
+            assert!(
+                report.is_valid(),
+                "uprights {upright:.17} at {o:?}: {}",
+                report.text
+            );
+            let got = body.volume(1e-7).unwrap();
+            assert!(
+                (got - crown).abs() < 1e-6 * crown,
+                "uprights {upright:.17} at {o:?}: volume {got}, expected {crown}"
+            );
+        }
+        let upright = r - 1e-6;
+        assert!(
+            round(o, upright).is_err(),
+            "uprights {upright} at {o:?}: a rail past the axis built"
+        );
+    }
+}
+
 /// Issue #33211: rounding the eight top edges of a 0.6 x 0.4 x 0.25 block to a radius larger
 /// than its 0.05 upright corner rounds (`r_top = 0.0505, 0.051, 0.06, 0.1`) builds a valid
 /// tight-corner solid at every translation from the origin out to `(100000, -200000, 50000)`,

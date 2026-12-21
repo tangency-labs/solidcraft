@@ -1730,6 +1730,14 @@ fn meridian_line(
     }
 }
 
+/// How far, in units of the unit roundoff times the largest coordinate of a coaxial
+/// round's edge, a face's radius may lie from the one it was made with
+/// ([`rail_below_resolution`]): a cylinder worked back out of a quarter circle's NURBS form
+/// 2.2e5 from the origin came back 1.5e-11 and 5.8e-11 (about `u` times the coordinates)
+/// off (#35336); 1024 leaves room for arcs a few times shorter and is still 5e-8 there, and
+/// 1.4e-11 60 from the origin: no modelling size.
+const PLACEMENT_ROUNDING_ULPS: f64 = 1024.0;
+
 /// The foot of `m` on a meridian line (its direction a unit vector).
 fn foot_on(line: ([f64; 2], [f64; 2]), m: [f64; 2]) -> [f64; 2] {
     let ([px, py], [dx, dy]) = line;
@@ -1753,8 +1761,11 @@ fn foot_on(line: ([f64; 2], [f64; 2]), m: [f64; 2]) -> [f64; 2] {
 /// `r_i(t) = R_e + t (r_i - R_e) / d` for the solver's radius `d`, and the rail closes
 /// to a point at `t0 = -R_e / g` (`g` that slope) and leaves the resolution at
 /// `r_i(t) = 2 tol R_e / C_e`. A rail at a point to rounding (`|r_i| <= EFF_ZERO (1 +
-/// R_e)`: the ball's centre on the axis, a chamfer as wide as the round it runs round)
-/// is not refused: it builds as the cone's apex. Nor is the rail of a round of circular
+/// R_e) + PLACEMENT_ROUNDING_ULPS u S`, `u` the unit roundoff and `S` the largest
+/// coordinate of the edge's ends, middle and the axis point: the ball's centre on the
+/// axis, a chamfer as wide as the round it runs round, an equal round meeting a cylinder
+/// whose radius carries the rounding of coordinates far from the origin) is not refused:
+/// it builds as the cone's apex. Nor is the rail of a round of circular
 /// section whose ends the part's own tolerance `t_p` makes one vertex (`C_e |r_i| / R_e <=
 /// 2 t_p`) and which the generator puts on the axis (`|r_i| < tol`): it builds as that point,
 /// the ball's pole (#31946). A rail on the far side of the axis from
@@ -1881,7 +1892,16 @@ pub fn rail_below_resolution(
         return Ok(None);
     };
 
-    let point_zero = EFF_ZERO * (1.0 + edge_radius);
+    // `r` is a face's radius less the ball's, and a face's radius is known only to the
+    // rounding of the world coordinates it was placed or found in: a round's cylinder read
+    // back from its NURBS form 2.2e5 from the origin came back up to 5.8e-11 off the radius it
+    // was written with (two units in the last place of those coordinates), so an equal round's
+    // rail there was a 1e-11 arc or past the axis and refused (#35336). Below that rounding
+    // the sign and length of `r` are not resolved: the rail is a point.
+    let size = [start, mid, end, axis_point]
+        .iter()
+        .fold(0.0_f64, |m, p| m.max(p.max_dimension()));
+    let point_zero = EFF_ZERO * (1.0 + edge_radius) + PLACEMENT_ROUNDING_ULPS * f64::EPSILON * size;
     let mut worst: Option<RailBelowResolution> = None;
     for face in [face_a, face_b] {
         let r = foot_on(face, centre)[0];
