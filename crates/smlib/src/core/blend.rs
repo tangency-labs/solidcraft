@@ -480,6 +480,7 @@ fn blend_call(
             crate::Overflow::KeepEdges => solidcore_ops::EdgeOverflow::KeepEdges,
             crate::Overflow::RollPast => solidcore_ops::EdgeOverflow::RollPast,
         },
+        paired_riser: crate::paired_riser(),
         ..solidcore_ops::BlendOptions::default()
     };
     let corners_made = match open {

@@ -394,7 +394,7 @@ fn a_blend_of_an_input_its_caller_checked_builds_the_same_without_checking_it() 
 /// A 0.5 mm riser below a tread from x = 11.03 to 12: the ordinary workflow refuses unit rounds.
 /// The coupled pair's tread contact, 13-sqrt(7)/2 = 11.677, lies on that tread.
 #[test]
-fn paired_riser_is_installed_only_after_the_ordinary_workflow_refuses() {
+fn a_paired_riser_is_built_only_where_it_is_asked_for() {
     use solidcore::eval::Frame;
     use solidcore::math::Point2;
     use solidcore::prism::extrude::extrude_region;
@@ -459,19 +459,15 @@ fn paired_riser_is_installed_only_after_the_ordinary_workflow_refuses() {
         },
     );
     assert!(matches!(invalid, Err(Error::Argument)), "{invalid:?}");
-    // This is the entire ordinary workflow, including its attempts in turns.
-    // The coupled construction is outside it, in blend_impl_tried.
-    let ordinary = blend_impl_in(
+    // The ordinary blend refuses by itself: the pair is never its answer.
+    let ordinary = blend_with(
         &body,
-        None,
         Blend::Round,
         &picks,
         &[1.0],
         &[],
-        &[],
         Corners::Filled,
         options,
-        InTurn::No,
     );
     assert!(
         ordinary.is_err(),
@@ -484,7 +480,10 @@ fn paired_riser_is_installed_only_after_the_ordinary_workflow_refuses() {
         &[1.0],
         &[],
         Corners::Filled,
-        options,
+        BlendOptions {
+            paired_riser: true,
+            ..options
+        },
     );
     assert!(coupled.is_ok(), "{coupled:?}");
 }

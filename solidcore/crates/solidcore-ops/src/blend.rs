@@ -424,6 +424,12 @@ pub struct BlendOptions {
     /// changed (a second pass, an end piece), checks its own input. `false` (the default):
     /// the input is checked.
     pub input_checked: bool,
+    /// Build only a pair of equal rounds that consumes the riser between their treads
+    /// (`docs/generic-blend.md`), and refuse anything else with [`Error::NoRoom`]. The pair
+    /// places a round elsewhere than the ordinary blend does, so a caller asks for it only once
+    /// every ordinary way it has, its own retries included, has refused. `false` (the default):
+    /// the ordinary blend.
+    pub paired_riser: bool,
 }
 
 /// What a lone constant round bigger than a face beside its edge does at that face's far
@@ -3327,6 +3333,18 @@ fn blend_impl_tried(
         input_checked: false,
         ..options
     };
+    if options.paired_riser {
+        let round = one_radius(kind, sizes)
+            && corners == Corners::Filled
+            && setbacks.is_empty()
+            && edge_turns.is_empty()
+            && !any_swept(options.turn, edge_turns);
+        return if round {
+            paired_riser(body, order, edges, sizes, options)
+        } else {
+            Err(Error::NoRoom)
+        };
+    }
     // a constant round over a hole or boss inside its band: refused where it would lose it
     // ([`band_features`], solidcraft#33635-#33637)
     let over = if kind == Blend::Round
@@ -3368,39 +3386,6 @@ fn blend_impl_tried(
                 InTurn::No,
             )
         }),
-    };
-    // Preserve every successful ordinary workflow, including its turns and band checks.
-    // The coupled section is available only once that whole workflow has refused.
-    let made = match made {
-        Err(refused)
-            if one_radius(kind, sizes)
-                && corners == Corners::Filled
-                && setbacks.is_empty()
-                && edge_turns.is_empty()
-                && !any_swept(options.turn, edge_turns)
-                && (refused.is_generic_kernel_failure()
-                    || matches!(
-                        refused,
-                        Error::NoRoom
-                            | Error::TooLarge { .. }
-                            | Error::BlendFailed { .. }
-                            | Error::CornerUnsupported { .. }
-                            | Error::BandFeatureLost { .. }
-                    )) =>
-        {
-            let note = crate::session::note();
-            match consumed_riser_after_refusal(body, order, edges, sizes, options) {
-                Ok(made) => Ok(made),
-                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
-                    Err(e)
-                }
-                Err(_) => {
-                    crate::session::note_back(note);
-                    Err(refused)
-                }
-            }
-        }
-        other => other,
     };
     let made = match made {
         // a round of one radius whose corner could not be built: refused as too large, naming
@@ -4308,15 +4293,15 @@ fn blend_impl_in(
     }
 }
 
-/// The paired section is used only after every ordinary route has refused.
-fn consumed_riser_after_refusal(
+/// The rounds of [`BlendOptions::paired_riser`].
+fn paired_riser(
     body: &Body,
     order: Option<&crate::Order>,
     edges: &[usize],
     radii: &[f64],
     options: BlendOptions,
 ) -> Result<Blended> {
-    with_body("consumed_riser", body, |k, b| {
+    with_body("paired_riser", body, |k, b| {
         with_made_faces(k, b, |k, b| {
             let Some(picked) = asked_edges_on(b, order, edges) else {
                 return Ok(Err(Error::Argument));

@@ -267,7 +267,8 @@ pub(crate) fn fillet_turning(body: &Body, edges: &[Vec3], radius: f64, turn: Fil
 /// face on ([`concave_overflow_round`]), and the round of a closed loop of edges round a boss's
 /// foot by carrying the foot's face on ([`concave_loop_round`]). Where SMLib refuses several
 /// edges together, the picks whose round carries a face on are rounded one at a time, after the
-/// others ([`lone_rounds_in_turn`]). Where none of that applies, SMLib's error.
+/// others ([`lone_rounds_in_turn`]). Last, two rounds that use up the riser between their treads
+/// are built as a pair ([`paired_riser_rounds`]). Where none of that applies, SMLib's error.
 pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
     let _span = solidcraft_profile::span("kernel", "fillet");
     body.require_brep("fillet")?;
@@ -281,12 +282,34 @@ pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
             if crate::watch::cancelled() {
                 return Err(crate::watch::cancelled_error("fillet"));
             }
-            or_refused(e, || attempts::run_opt("app.fillet.lone_rounds_in_turn", || lone_rounds_in_turn(body, edges, radius, turn)))
+            or_refused(e, || match attempts::run_opt("app.fillet.lone_rounds_in_turn", || lone_rounds_in_turn(body, edges, radius, turn))? {
+                Some(built) => Ok(Some(built)),
+                None => attempts::run_opt("app.fillet.paired_riser", || paired_riser_rounds(body, edges, radius, turn)),
+            })
         }
         out => out,
     };
     op.end(&out);
     out
+}
+
+/// Two equal rounds on the edges of a step that use up its riser and meet along one edge
+/// ([`solidcore_ops::BlendOptions::paired_riser`]). The pair places a round elsewhere than the
+/// rounds made one at a time do, so [`fillet_removing`] asks for it only after all of those have
+/// failed. `Ok(None)` where the picks are no such step.
+fn paired_riser_rounds(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<Option<(Body, Vec<Vec3>)>> {
+    if cancelled() {
+        return Err(crate::watch::cancelled_error("fillet"));
+    }
+    let made = {
+        let _pair = solidcraft_smlib::paired_riser_scope();
+        crate::blend_smlib::fillet_removing(body, edges, radius, turn)
+    };
+    match made.and_then(|(b, gone)| Ok((closed(body, b)?, gone))) {
+        Ok(built) => Ok(Some(built)),
+        Err(_) if cancelled() => Err(crate::watch::cancelled_error("fillet")),
+        Err(_) => Ok(None),
+    }
 }
 
 /// [`fillet_removing`] in one go: SMLib's rounds of `edges`, or where it refuses them, the round

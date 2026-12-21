@@ -113,6 +113,36 @@ pub fn overflow() -> Overflow {
     OVERFLOW.with(std::cell::Cell::get)
 }
 
+thread_local! {
+    static PAIRED_RISER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// This thread's blends build only a pair of rounds that consumes a riser
+/// ([`solidcore_ops::BlendOptions::paired_riser`]) until it is dropped ([`paired_riser_scope`]).
+#[must_use = "only a paired riser is built while the scope is kept"]
+#[derive(Debug)]
+pub struct PairedRiserScope {
+    before: bool,
+}
+
+impl Drop for PairedRiserScope {
+    fn drop(&mut self) {
+        PAIRED_RISER.with(|p| p.set(self.before));
+    }
+}
+
+/// This thread's blends build only a pair of rounds that consumes a riser until the returned
+/// scope is dropped.
+pub fn paired_riser_scope() -> PairedRiserScope {
+    PairedRiserScope { before: PAIRED_RISER.with(|p| p.replace(true)) }
+}
+
+/// Whether a [`PairedRiserScope`] is held on this thread.
+#[must_use]
+pub fn paired_riser() -> bool {
+    PAIRED_RISER.with(std::cell::Cell::get)
+}
+
 /// How two rounds turn where they meet at a sharp side edge on a face they share (the rounds along
 /// a boss's base, at its upright edges): the turn of [`Brep::blend_dropping`]'s rounds.
 /// [`Turn::Swept`] is for [`Blend::Round`] only.

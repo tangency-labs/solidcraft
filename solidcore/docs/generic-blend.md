@@ -584,7 +584,8 @@ its ordinary contact with the tread and original riser; the convex centre is pla
 intersecting its tread offset with the circle of radius 2r about the concave centre.
 Their meeting line may lie off the original riser. Their tread contacts must remain within the original tread extents;
 otherwise the ordinary refusal stands. `FilletSession::consume_riser` owns the section
-trace and installation; ops calls it on a fresh session after the ordinary workflow refuses.
+trace and installation. Ops calls it only for `BlendOptions::paired_riser`, which the app sets
+once its own retries (rounds made one at a time, a flat face carried on) have refused too.
 Unequal radii, curved runs, nonuniform
 extrusions and solutions that meet a hole retain the existing refusal. With curved treads the
 rails can instead coincide: concentric radii 11 and 12.5, joined by the line x = 47/16,
