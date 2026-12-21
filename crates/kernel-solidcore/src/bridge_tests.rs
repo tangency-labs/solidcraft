@@ -521,3 +521,157 @@ fn the_solid_of_two_cylinders_joined_by_a_blend_shells() {
     let grown = crate::offset_solid(&solid, 3.0, false).unwrap_or_else(|e| panic!("outward: {e}"));
     assert_eq!((grown.face_count(), grown.edge_count(), grown.vertex_count()), (5, 7, 4), "outward");
 }
+
+/// A planar sheet `[0, 20] x [0, 20]` lying in `z = height`.
+fn flat_square_sheet(height: f64) -> Body {
+    let points = [Vec3::new(0.0, 0.0, height), Vec3::new(20.0, 0.0, height), Vec3::new(0.0, 20.0, height), Vec3::new(20.0, 20.0, height)];
+    let knots = [vec![0.0, 0.0, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]];
+    crate::surfaces::tensor_sheet(&NurbsSurface::new([1, 1], knots, &points, &[1.0; 4]).unwrap()).unwrap()
+}
+
+/// A planar annular sector in `z = height` between radii `r_in` and `r_out`, sweeping `[-2π/3, 2π/3]`
+/// (240° about the origin, built from three exact 80° rational quadratic circular arcs).
+fn annular_c_sheet(r_in: f64, r_out: f64, height: f64) -> Body {
+    let start = -2.0 * std::f64::consts::FRAC_PI_3;
+    let span = 4.0 * std::f64::consts::FRAC_PI_3 / 3.0;
+    let half = 0.5 * span;
+    let w_mid = half.det_cos();
+    let mut arc_xy = Vec::new();
+    let mut arc_w = Vec::new();
+    for seg in 0..3 {
+        let a0 = start + f64::from(seg) * span;
+        let a1 = a0 + span;
+        let am = a0 + half;
+        if seg == 0 {
+            arc_xy.push((a0.det_cos(), a0.det_sin()));
+            arc_w.push(1.0);
+        }
+        arc_xy.push((am.det_cos() / w_mid, am.det_sin() / w_mid));
+        arc_w.push(w_mid);
+        arc_xy.push((a1.det_cos(), a1.det_sin()));
+        arc_w.push(1.0);
+    }
+    let mut points = Vec::new();
+    let mut weights = Vec::new();
+    for r in [r_in, r_out] {
+        for (&(cx, cy), &w) in arc_xy.iter().zip(&arc_w) {
+            points.push(Vec3::new(r * cx, r * cy, height));
+            weights.push(w);
+        }
+    }
+    let knots_u = vec![0.0, 0.0, 0.0, 1.0 / 3.0, 1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0, 1.0, 1.0, 1.0];
+    let knots_v = vec![0.0, 0.0, 1.0, 1.0];
+    crate::surfaces::tensor_sheet(&NurbsSurface::new([2, 1], [knots_u, knots_v], &points, &weights).unwrap()).unwrap()
+}
+
+/// Issue #35702: two parallel horizontal planar sheets offset purely along their normal (`z = 0`
+/// and `z = 10`) have `mid_b - mid_a ∥ n`, yet each sheet's `x = 20` boundary has an unambiguous
+/// outward direction `(+1, 0, 0)`. Blending them without `align` must succeed and produce the
+/// exact cubic C-blend leaving both sheets outward along `+x`.
+#[test]
+fn a_blend_between_parallel_offset_sheets_leaves_each_outward() {
+    let low = flat_square_sheet(0.0);
+    let high = flat_square_sheet(10.0);
+    let (made, gap) = blend_between(
+        &low,
+        &[Vec3::new(20.0, 10.0, 0.0)],
+        &high,
+        &[Vec3::new(20.0, 10.0, 10.0)],
+        [Continuity::G1; 2],
+        [0.0, 0.0],
+        None,
+        None,
+        9,
+        false,
+    )
+    .unwrap();
+    assert!(gap < 1e-9, "straight rims stay on the sheets: {gap}");
+    // Exact cubic Bézier cross-section in (x, z): (20, 0), (20 + 10/9, 0), (20 + 10/9, 10), (20, 10).
+    let control = [(20.0, 0.0), (20.0 + 10.0 / 9.0, 0.0), (20.0 + 10.0 / 9.0, 10.0), (20.0, 10.0)];
+    let bezier = |t: f64| {
+        let w = [(1.0 - t).det_powi(3), 3.0 * t * (1.0 - t).det_powi(2), 3.0 * t * t * (1.0 - t), t.det_powi(3)];
+        control.iter().zip(w).fold((0.0, 0.0), |(x, z), ((cx, cz), w)| (x + cx * w, z + cz * w))
+    };
+    let across = 11;
+    for row in sample_grid(&made, 9, across).unwrap() {
+        for (j, p) in row.iter().enumerate() {
+            let (x, z) = bezier(j as f64 / (across - 1) as f64);
+            assert!((p.x - x).abs() < 1e-9 && (p.z - z).abs() < 1e-9, "at v = {j}/{}: {p:?} vs ({x}, {z})", across - 1);
+        }
+    }
+    let (sewn, _) = blend_between(
+        &low,
+        &[Vec3::new(20.0, 10.0, 0.0)],
+        &high,
+        &[Vec3::new(20.0, 10.0, 10.0)],
+        [Continuity::G1; 2],
+        [0.0, 0.0],
+        None,
+        None,
+        9,
+        true,
+    )
+    .unwrap();
+    assert_eq!(sewn.face_count(), 3);
+}
+
+/// Issue #35702: two 240° C-shaped annular sheets whose local outward boundary normal turns 120°
+/// past `mid_b - mid_a` on both ends. Every station must leave strictly outward from its sheet
+/// (radially outward from the inner sheet, radially inward from the outer sheet) with no sign flip.
+#[test]
+fn a_blend_between_curved_c_chains_leaves_outward_without_flipping() {
+    let inner = annular_c_sheet(5.0, 10.0, 0.0);
+    let outer = annular_c_sheet(15.0, 20.0, 5.0);
+    for orders in [[Continuity::G1; 2], [Continuity::G2; 2]] {
+        let (made, gap) =
+            blend_between(&inner, &[Vec3::new(10.0, 0.0, 0.0)], &outer, &[Vec3::new(15.0, 0.0, 5.0)], orders, [0.0, 0.0], None, None, 33, false)
+                .unwrap();
+        assert!(gap < 1e-3, "{orders:?}: boundary stays on the arcs: {gap}");
+        let (surf, [[u0, u1], [v0, v1]]) = the_face(&made).unwrap();
+        for i in 0..=32 {
+            let u = u0 + (u1 - u0) * f64::from(i) / 32.0;
+            for (label, v) in [("start", v0), ("end", v1)] {
+                let (p, _, sv) = surf.derivs(u, v).unwrap();
+                let radial = Vec3::new(p.x, p.y, 0.0).normalized().unwrap();
+                let dir = sv.normalized().unwrap();
+                assert!(
+                    dir.dot(radial) > 0.999 && dir.z.abs() < 1e-4,
+                    "{orders:?} {label} at u={u:.3}, p={p:?}: tangent {dir:?} flipped relative to radial {radial:?}"
+                );
+            }
+        }
+        for row in sample_grid(&made, 33, 9).unwrap() {
+            for p in row {
+                let r = p.x.det_hypot(p.y);
+                assert!((10.0 - 1e-2..=15.0 + 1e-2).contains(&r), "{orders:?}: blend folded outside [10, 15]: r={r} at {p:?}");
+            }
+        }
+    }
+}
+
+/// Issue #35702: two concentric closed planar rings in the same plane (`z = 0`) share the exact
+/// same centroid (`mid_a == mid_b == (0, 0, 0)`), yet each rim has a well-defined radial outward
+/// direction. Blending without `align` must build the flat annulus between them.
+#[test]
+fn a_blend_between_concentric_planar_rings_builds_the_annulus() {
+    let inner_cyl = cylinder(Vec3::new(0.0, 0.0, -5.0), Vec3::Z, 10.0, 5.0).unwrap();
+    let (inner_discs, _) = crate::surfaces::unstitch(&inner_cyl, &[Vec3::new(0.0, 0.0, 0.0)]).unwrap();
+    let inner_disc = &inner_discs[0];
+    let outer_cyl = cylinder(Vec3::new(0.0, 0.0, -5.0), Vec3::Z, 20.0, 5.0).unwrap();
+    let hole_cyl = cylinder(Vec3::new(0.0, 0.0, -10.0), Vec3::Z, 15.0, 20.0).unwrap();
+    let outer_tube = crate::boolean(&outer_cyl, &hole_cyl, crate::BoolOp::Cut).unwrap().unwrap();
+    let (outer_rings, _) = crate::surfaces::unstitch(&outer_tube, &[Vec3::new(17.5, 0.0, 0.0)]).unwrap();
+    let outer_ring = &outer_rings[0];
+    let ring_picks = |r: f64| -> Vec<Vec3> {
+        (0..8).map(|k| f64::from(k) * std::f64::consts::FRAC_PI_4 + 0.1).map(|a| Vec3::new(r * a.det_cos(), r * a.det_sin(), 0.0)).collect()
+    };
+    let (made, gap) =
+        blend_between(inner_disc, &ring_picks(10.0), outer_ring, &ring_picks(15.0), [Continuity::G1; 2], [0.0, 0.0], None, None, 65, false).unwrap();
+    assert!(gap < 1e-4, "annulus boundary stays on the rims: {gap}");
+    for row in sample_grid(&made, 33, 9).unwrap() {
+        for p in row {
+            let r = p.x.det_hypot(p.y);
+            assert!(p.z.abs() < 1e-6 && (10.0 - 1e-3..=15.0 + 1e-3).contains(&r), "off the flat annulus at {p:?} (r={r})");
+        }
+    }
+}
