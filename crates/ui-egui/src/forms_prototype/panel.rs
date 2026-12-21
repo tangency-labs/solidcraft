@@ -169,7 +169,9 @@ fn more_options(app: &mut SolveApp, ui: &mut egui::Ui, profile: bool, pipe: bool
     if !profile {
         section(app, ui, "forms.prototype.symmetry_pivot", false, controls::symmetry);
     }
-    if !profile && !pipe && !imported {
+    // Edit Face keeps the face's net: no primitive to pick.
+    let edit_face = app.session.forms_prototype.as_ref().is_some_and(|f| f.edit_face.is_some());
+    if !profile && !pipe && !imported && !edit_face {
         section(app, ui, "forms.prototype.primitive_section", false, primitive);
         section(app, ui, "forms.prototype.parameters", false, controls::parameters);
     }

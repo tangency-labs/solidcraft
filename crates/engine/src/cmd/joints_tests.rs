@@ -7684,6 +7684,70 @@ fn joint_edit_keep_in_place_rigid_preserves_poses_while_default_moves() {
 }
 
 #[test]
+fn joint_edit_with_new_faces_warns_when_it_keeps_flip() {
+    let stack = |flip: bool| {
+        let mut s = two_cubes();
+        run(&mut s, "joint.create", json!({"type": "rigid", "name": "Stack", "flip": flip, "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}}));
+        s
+    };
+    // A's +X face and B's -X face, wherever B now is.
+    let edit = |s: &mut Session, flip: Option<bool>| {
+        let b_side = place(s, "B", Vec3::new(20.0, 5.0, 5.0));
+        let mut req =
+            json!({"joint": "Stack", "a": {"occurrence": "A", "face": [10, 5, 5]}, "b": {"occurrence": "B", "face": [b_side.x, b_side.y, b_side.z]}});
+        if let Some(f) = flip {
+            req["flip"] = json!(f);
+        }
+        run(s, "joint.edit", req)
+    };
+
+    // New faces a and b, flip left out: the kept flip: true is named, and kept.
+    let mut s = stack(true);
+    let r = edit(&mut s, None);
+    let warnings = r["warnings"].as_array().cloned().unwrap_or_default();
+    assert!(
+        warnings.len() == 1 && warnings[0].as_str().is_some_and(|w| w.starts_with("Stack:") && w.contains("flip: true") && w.contains("flip: false")),
+        "{r}"
+    );
+    assert!(s.doc.assembly.joints[0].flip, "the edit keeps the joint's flip");
+
+    // The flip given, either way: nothing to say.
+    for flip in [true, false] {
+        let mut s = stack(true);
+        let r = edit(&mut s, Some(flip));
+        assert!(r.get("warnings").is_none(), "{r}");
+        assert_eq!(s.doc.assembly.joints[0].flip, flip);
+    }
+    // A kept flip: false is joint.create's default: nothing to say.
+    let mut s = stack(false);
+    let r = edit(&mut s, None);
+    assert!(r.get("warnings").is_none(), "{r}");
+    // Only the offset, or only side b, changes: the flip still fits the faces it was set for.
+    let mut s = stack(true);
+    let r = run(&mut s, "joint.edit", json!({"joint": "Stack", "offset": 2}));
+    assert!(r.get("warnings").is_none(), "{r}");
+    let b_top = place(&s, "B", Vec3::new(25.0, 5.0, 10.0));
+    let r = run(&mut s, "joint.edit", json!({"joint": "Stack", "b": {"occurrence": "B", "face": [b_top.x, b_top.y, b_top.z]}}));
+    assert!(r.get("warnings").is_none(), "{r}");
+    // Alignment-only edits keep the saved faces and do not warn about kept flip.
+    let mut s = stack(true);
+    let r = run(
+        &mut s,
+        "joint.edit",
+        json!({
+            "joint": "Stack",
+            "a_alignment": {"reference": {"type": "origin_axis", "axis": "X"}},
+            "b_alignment": {"reference": {"type": "origin_axis", "axis": "X"}}
+        }),
+    );
+    assert!(r.get("warnings").is_none(), "{r}");
+    assert!(s.doc.assembly.joints[0].flip, "the edit keeps the joint's flip");
+    // The output schema describes the warnings.
+    let schema = crate::schema::output_schema_for::<crate::schema::joints::EditJointResult>().as_value().to_string();
+    assert!(schema.contains("\"warnings\""), "{schema}");
+}
+
+#[test]
 fn joint_edit_keep_in_place_revolute_slider_cylindrical_preserve_poses_and_drive() {
     // Revolute driven to 35 deg, then re-pointed along its axis.
     {
