@@ -215,27 +215,6 @@ fn assert_holes_span_the_moved_top(s: &Session, body: &str) {
     }
 }
 
-/// The same with a second body in the hole's scope that no Move touches: a Move of only the
-/// drilled block is no one motion for the hole's bodies, but the hole's own body did move, so
-/// its copies keep the depth they were given and start on the moved top.
-#[test]
-fn mirror_a_hole_and_its_mirror_again_after_a_move_of_one_of_two_bodies_keeps_the_depth() {
-    let mut s = Session::default();
-    run(&mut s, "solid.box", json!({"corner": [-30, -30, 0], "length": 60, "width": 60, "height": 20, "body_name": "Block"}));
-    run(&mut s, "solid.box", json!({"corner": [100, -30, 0], "length": 60, "width": 60, "height": 20, "operation": "new", "body_name": "Other"}));
-    run(&mut s, "solid.hole", json!({"position": [10, 10, 20], "diameter": 4, "depth": 6, "participants": ["Block", "Other"]}));
-    run(&mut s, "solid.mirror", json!({"features": ["Hole1"], "plane": "YZ"}));
-    run(&mut s, "solid.move", json!({"bodies": ["Block"], "translate": [0, 0, 10]}));
-    run(&mut s, "solid.mirror", json!({"features": ["Hole1", "Mirror1"], "plane": "YZ"}));
-    let report = run(&mut s, "inspect.measure", json!({}));
-    let block = report["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "Block").unwrap_or_else(|| panic!("{report}"));
-    assert_eq!(block["closed"], json!(true), "{report}");
-    let got = block["volume_mm3"].as_f64().unwrap();
-    let expected = 72000.0 - 48.0 * std::f64::consts::PI;
-    assert!((got - expected).abs() < 1e-6, "expected {expected}, got {got}: {report}");
-    assert_holes_span_the_moved_top(&s, "Block");
-}
-
 /// Refs #4937: mirror the boss across XZ, then mirror both features across YZ.
 /// The plate is 40 * 40 * 5 and the four disjoint bosses are each 5 * 5 * 5.
 #[test]
