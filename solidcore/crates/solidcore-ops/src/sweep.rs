@@ -4336,6 +4336,51 @@ mod tests {
     use super::*;
     use solidcore_record::profile::Seg2;
 
+    #[test]
+    fn a_spline_path_is_not_certified_in_the_controlled_sweep() {
+        let path = [controlled::Piece::Spline {
+            degree: 2,
+            points: vec![
+                [0.0, 0.0, 0.0, 1.0],
+                [1.0, 1.0, 0.0, 1.0],
+                [2.0, 0.0, 0.0, 1.0],
+            ],
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        }];
+        let result = controlled::sweep_controlled(
+            &[],
+            [0.0, 0.0, 1.0],
+            &path,
+            &controlled::ControlledSweep::default(),
+        );
+        assert!(matches!(result, Err(Error::Unsupported(why))
+            if why == "a spline path: not certified in the controlled sweep"));
+    }
+
+    #[test]
+    fn a_polynomial_centerline_keeps_its_polynomial_derivative() {
+        use solidcore::sweep::stations::Piece as KernelPiece;
+
+        let piece = controlled::Piece::Spline {
+            degree: 3,
+            points: vec![
+                [0.0, 0.0, 0.0, 1.0],
+                [1.0, 1.0, 0.0, 1.0],
+                [2.0, 1.0, 0.0, 1.0],
+                [3.0, 0.0, 0.0, 1.0],
+            ],
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        };
+        let KernelPiece::Spline(curve) = controlled::kernel_piece(&piece).unwrap() else {
+            panic!("a spline must remain a spline");
+        };
+        assert!(!curve.is_rational());
+        let derivative = curve.rat_first_deriv().unwrap();
+        // Differentiating a polynomial cubic gives a polynomial quadratic.
+        assert!(!derivative.is_rational());
+        assert_eq!(derivative.degree(), 2);
+    }
+
     /// The end clearance test refuses only a crossing it finds. A disc of radius 1 leaning 60
     /// degrees, swept open along a path that comes back past its start 1.1 below it (up 10, a
     /// half turn of radius 5, down 6.1, a quarter turn of radius 5, back 15): its start rim
@@ -4691,6 +4736,28 @@ mod tests {
         let body = loft(&[lower, upper], 1, true).expect("loft");
         assert_eq!(body.counts().expect("counts"), [6, 12, 8]);
         assert!((body.volume(1.0e-3).expect("volume") - 96.0).abs() < 1.0e-6);
+    }
+
+    /// A spline beside the axis (its plane misses it), revolved a whole turn, is a valid band
+    /// whatever its knots start at: with parameter 0 inside them, the revolution's frame faces
+    /// the point there and not the profile's start, from which its angles are measured.
+    #[test]
+    fn a_profile_beside_the_axis_revolves_whatever_its_knots() {
+        for start in [0.0, -1.0] {
+            let profile = [Curve::Nurbs {
+                degree: 3,
+                points: vec![
+                    [2.0, -3.0, -3.0, 1.0],
+                    [2.0, -1.0, -1.0, 1.0],
+                    [2.5, 1.0, 1.0, 1.0],
+                    [2.0, 3.0, 3.0, 1.0],
+                ],
+                knots: vec![start, start, start, start, 1.0, 1.0, 1.0, 1.0],
+            }];
+            let band = revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, false).unwrap();
+            let report = band.check(crate::CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "knots from {start}: {report}");
+        }
     }
 
     /// A whole circle touching the revolve axis must not depend on the position of its seam.
