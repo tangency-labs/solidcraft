@@ -1544,12 +1544,17 @@ fn auto_balloon_saved_sheet_keeps_the_same_tips_and_export() {
     let tips = |s: &mut Session| added.iter().map(|a| tip(s, a)).collect::<Vec<_>>();
     let before = tips(&mut s);
     let export = |s: &mut Session| run(s, "drawing.export", json!({"sheet": sheet, "format": "svg"}));
+    // The title block reads the file name. Compare two exports of the same named file.
+    let dir = crate::tests::Folder::new("auto-balloon-export");
+    let path = dir.path("assembly.solidcraft");
+    run(&mut s, "file.save", json!({"path":path}));
     let rendered = export(&mut s);
     assert!(rendered["svg"].as_str().is_some_and(|svg| svg.contains("<svg")));
-    let mut reopened = crate::drawing_scene::tests::reopened(&mut s, drawing, "placed.solidcraft");
+    let mut reopened = Session::default();
+    run(&mut reopened, "doc.open", json!({"path":path}));
+    run(&mut reopened, "drawing.open", json!({"drawing":ids::encode(drawing)}));
     assert_eq!(before, tips(&mut reopened));
     assert_eq!(rendered["svg"], export(&mut reopened)["svg"]);
-    let dir = crate::tests::Folder::new("auto-balloon-pdf");
     let path = dir.path("assembly.pdf");
     run(&mut reopened, "drawing.export", json!({"sheet": sheet, "format":"pdf", "path":path}));
     assert!(std::fs::read(path).unwrap().starts_with(b"%PDF-"));
