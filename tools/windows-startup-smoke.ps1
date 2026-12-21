@@ -1,7 +1,7 @@
 # Start the Windows app under different graphics settings and check each one gets its window up,
 # draws a frame and quits cleanly, with no crash report. The CI runner has no GPU: Automatic starts
 # D3D12 alone on Windows (no Vulkan or OpenGL driver is loaded), so the default cases run on WARP
-# like the D3D12 ones. The cases run on our own window runner (the default) unless they name eframe's.
+# like the D3D12 ones.
 #
 # Usage: tools/windows-startup-smoke.ps1 -Exe target\ci\solidcraft.exe
 param([Parameter(Mandatory = $true)][string]$Exe)
@@ -9,7 +9,7 @@ $ErrorActionPreference = 'Stop'
 
 $cases = @(
     @{ Name = 'default (Automatic: D3D12 alone)'; Graphics = $null; Env = @{}; Args = @(); Expect = 'graphics: Dx12' },
-    # The default again, after a warm start, on our own window runner.
+    # The default again, after a warm start.
     @{ Name = 'default, warm'; Graphics = $null; Env = @{}; Args = @(); Expect = 'runs on its own runner' },
     @{ Name = 'saved 8x anti-aliasing'; Graphics = '{"msaa":8}'; Env = @{}; Args = @(); Expect = '(requested 8x)' },
     @{ Name = 'saved 2x, backend preference dx12'; Graphics = '{"msaa":2,"backend":"dx12"}'; Env = @{}; Args = @(); Expect = '(requested 2x)' },
@@ -20,9 +20,10 @@ $cases = @(
     # the software renderer, and no crash report is written for the child.
     @{ Name = 'start-up test crashes'; Graphics = $null; Env = @{ SOLIDCRAFT_GPU_PROBE = 'always'; SOLIDCRAFT_GPU_PROBE_FAKE = 'crash' }; Args = @(); Expect = 'start-up test failed' },
     @{ Name = 'start-up test hangs'; Graphics = $null; Env = @{ SOLIDCRAFT_GPU_PROBE = 'always'; SOLIDCRAFT_GPU_PROBE_FAKE = 'hang'; SOLIDCRAFT_GPU_PROBE_TIMEOUT_MS = '2000' }; Args = @(); Expect = 'start-up test failed' },
-    # eframe's window runner, the escape hatch from our own (the default, which the cases above run).
-    @{ Name = 'eframe window runner'; Graphics = $null; Env = @{ SOLIDCRAFT_WINDOW_RUNNER = 'eframe' }; Args = @(); Expect = 'SolidCraft graphics: ' },
-    # The device lost three times on our own runner (the default): each time a new one draws, the
+    # Safe mode and the software renderer run on our own window runner too.
+    @{ Name = 'safe mode, own runner'; Graphics = $null; Env = @{}; Args = @('--safe-mode'); Expect = 'runs on its own runner' },
+    @{ Name = 'software renderer'; Graphics = $null; Env = @{ SOLIDCRAFT_RENDERER = 'cpu' }; Args = @(); Expect = 'runs on its own runner' },
+    # The device lost three times: each time a new one draws, the
     # design is unchanged, and the session ends on the software renderer (WARP here).
     @{ Name = 'device lost three times'; Graphics = $null; Env = @{}; Args = @(); Expect = 'making a new one'; Lose = 3 }
 )
@@ -33,7 +34,7 @@ foreach ($case in $cases) {
     $port += 1
     $root = Join-Path $env:RUNNER_TEMP ("smoke-" + $port)
     Remove-Item -Recurse -Force $root -ErrorAction SilentlyContinue
-    # eframe asks Windows for the roaming folder (not %APPDATA%), so the settings go in the
+    # The app asks Windows for the roaming folder (not %APPDATA%), so the settings go in the
     # runner's real one, emptied for each case.
     $settings = Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'SolidCraft\data'
     Remove-Item -Recurse -Force $settings -ErrorAction SilentlyContinue
