@@ -172,6 +172,7 @@ pub(crate) fn load_prefs(app: &mut SolveApp, v: &Value) {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+    use solidcraft_engine::doc::ids::ObjectId;
 
     use super::{DESIGNS_MAX, Folds, Remembered};
     use crate::SolveApp;
@@ -266,17 +267,18 @@ mod tests {
         let mut next = new_app();
         next.load_prefs(&prefs.to_string());
         assert_eq!(next.tree.collapsed.iter().collect::<Vec<_>>(), ["c0/bodies", "timeline_group:8"], "the browser's and the folder's");
-        assert!(!crate::timeline_folders::is_open(&next, 8, true), "folded as before");
-        assert!(crate::timeline_folders::is_open(&next, 9, true), "another folder shows open");
+        let (eight, nine) = (ObjectId::numbered(8), ObjectId::numbered(9));
+        assert!(!crate::timeline_folders::is_open(&next, eight, true), "folded as before");
+        assert!(crate::timeline_folders::is_open(&next, nine, true), "another folder shows open");
         assert!(super::is_open(&next, "timeline_joints:8", true), "a folder's joints no longer fold for all designs");
         open(&mut next, &first);
-        assert!(!crate::timeline_folders::is_open(&next, 8, true), "in a design opened afterwards too");
-        crate::timeline_folders::set_open(&mut next, 8, true);
-        assert!(crate::timeline_folders::is_open(&next, 8, false), "opened in the first design");
+        assert!(!crate::timeline_folders::is_open(&next, eight, true), "in a design opened afterwards too");
+        crate::timeline_folders::set_open(&mut next, eight, true);
+        assert!(crate::timeline_folders::is_open(&next, eight, false), "opened in the first design");
         open(&mut next, &second);
-        assert!(!crate::timeline_folders::is_open(&next, 8, true), "still folded in the second");
+        assert!(!crate::timeline_folders::is_open(&next, eight, true), "still folded in the second");
         open(&mut next, &first);
-        assert!(crate::timeline_folders::is_open(&next, 8, false), "and open in the first again");
+        assert!(crate::timeline_folders::is_open(&next, eight, false), "and open in the first again");
         let _ = std::fs::remove_dir_all(dir);
     }
 

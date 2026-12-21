@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import threading
+from contextlib import suppress
 from typing import Any, Sequence
 
 from . import _download
@@ -127,10 +128,16 @@ class Client:
         )
         self._next = 0
         self._lock = threading.Lock()
-        init = self._rpc("initialize", {"protocolVersion": PROTOCOL, "capabilities": {}, "clientInfo": {"name": "solidcraft-python", "version": "0"}})
-        self.server_version: str = init.get("serverInfo", {}).get("version", "")
-        self.instructions: str = init.get("instructions", "")
-        self._send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        try:
+            init = self._rpc("initialize", {"protocolVersion": PROTOCOL, "capabilities": {}, "clientInfo": {"name": "solidcraft-python", "version": "0"}})
+            self.server_version: str = init.get("serverInfo", {}).get("version", "")
+            self.instructions: str = init.get("instructions", "")
+            self._send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        except BaseException:
+            # There is no Session yet to release the server. Keep the original handshake error.
+            with suppress(OSError):
+                self.close()
+            raise
 
     def _send(self, msg: dict) -> None:
         if self._p.stdin is None:
@@ -176,10 +183,17 @@ class Client:
         return list(self._rpc("tools/list", {}).get("tools", []))
 
     def close(self) -> None:
-        if self._p.poll() is None:
-            try:
-                if self._p.stdin:
-                    self._p.stdin.close()
-                self._p.wait(timeout=10)
-            except (OSError, subprocess.TimeoutExpired):
-                self._p.kill()
+        # A server that has already exited still leaves both ends of our pipes open.
+        if self._p.stdin is not None:
+            with suppress(OSError):
+                self._p.stdin.close()
+        try:
+            if self._p.poll() is None:
+                try:
+                    self._p.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    self._p.kill()
+                    self._p.wait()
+        finally:
+            if self._p.stdout is not None:
+                self._p.stdout.close()

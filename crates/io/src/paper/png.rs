@@ -31,7 +31,7 @@ use std::io::Write;
 use std::ops::RangeInclusive;
 
 use cad_values::Vec2;
-use solidcraft_geom::paper::{Clip, GridDashes, GridItem, GridPath, GridReport, Picture, Pictures, Prepared};
+use solidcraft_geom::paper::{Clip, Dashes, GridDashes, GridItem, GridPath, GridReport, Picture, Pictures, Prepared};
 use solidcraft_geom::pixel_grid::{GridWindow, MAX_SIDE_PX, PixelGrid, PixelGridError};
 use tiny_skia::{Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, PremultipliedColorU8, Stroke, StrokeDash, Transform};
 
@@ -130,18 +130,14 @@ fn write(scene: &Prepared, options: PngOptions, lines: Lines, pictures: &dyn Pic
                     let mut builder = PathBuilder::new();
                     sheet.trace(&mut builder, path)?;
                     let Some(mut line) = builder.finish() else { continue };
+                    let width = (*width as f64 * px) as f32;
+                    let painted_width = if colour == PngColour::BlackWhite { width.max(1.0) } else { width };
                     if let Some(dashes) = dashes {
-                        let Some(dashed) = sheet.dash(&line, dashes)? else { continue };
+                        let extra_cap_mm = f64::from(painted_width - width) * 25.4 / dpi;
+                        let Some(dashed) = sheet.dash(&line, dashes, extra_cap_mm)? else { continue };
                         line = dashed;
                     }
-                    let width = (*width as f64 * px) as f32;
-                    let stroke = Stroke {
-                        width: if colour == PngColour::BlackWhite { width.max(1.0) } else { width },
-                        miter_limit: 4.0,
-                        line_cap: LineCap::Round,
-                        line_join: LineJoin::Round,
-                        dash: None,
-                    };
+                    let stroke = Stroke { width: painted_width, miter_limit: 4.0, line_cap: LineCap::Round, line_join: LineJoin::Round, dash: None };
                     // A line under a pixel wide is drawn as tiny-skia's hairline, its coverage scaled by its
                     // width: its outline would fall between the rows the rasteriser samples and vanish.
                     let thin = colour != PngColour::BlackWhite && width < 1.0;
@@ -464,9 +460,21 @@ impl Sheet {
     /// `line` cut into its dashes, the pattern scaled to pixels, or `None` when all of it falls in
     /// a gap, which only a line no longer than the pattern can. tiny-skia gives the same answer
     /// when it gives up past a million dashes, so a longer line without dashes is refused.
-    fn dash(&mut self, line: &Path, dashes: &GridDashes) -> Result<Option<Path>> {
+    fn dash(&mut self, line: &Path, dashes: &GridDashes, extra_cap_mm: f64) -> Result<Option<Path>> {
         let px = |steps: i64| (steps as f64 * self.px) as f32;
-        let pattern = StrokeDash::new(dashes.lengths.iter().map(|l| px(*l)).collect(), px(dashes.phase));
+        let pattern = if extra_cap_mm > 0.0 {
+            // The grid already compensates the nominal pen. Black-and-white's one-pixel
+            // floor adds only this remaining width: the dash cuts, adjacent gap growth
+            // and half-cut phase shifts compose, including a dash that becomes a dot.
+            let mm = NANOMETRES.per_mm();
+            let adjusted =
+                Dashes { lengths_mm: dashes.lengths.iter().map(|length| *length as f64 / mm).collect(), phase_mm: dashes.phase as f64 / mm }
+                    .under_round_caps(extra_cap_mm);
+            let px = |length| (length * mm * self.px) as f32;
+            StrokeDash::new(adjusted.lengths_mm.into_iter().map(px).collect(), px(adjusted.phase_mm))
+        } else {
+            StrokeDash::new(dashes.lengths.iter().map(|l| px(*l)).collect(), px(dashes.phase))
+        };
         if let Some(dashed) = pattern.and_then(|pattern| line.dash(&pattern, 1.0)) {
             self.count(dashed.len())?;
             return Ok(Some(dashed));

@@ -93,7 +93,7 @@ pub struct ChamferDefinition {
     /// The angle between the supports at the edge, inside the wedge the chamfer cuts
     /// across, `0 < wedge < pi`.
     pub wedge: f64,
-    /// The two offsets follow the local wedge to preserve an equal setback on the supports.
+    /// The two offsets follow the local wedge to preserve the setbacks on the supports.
     stationwise: bool,
 }
 
@@ -168,30 +168,69 @@ impl ChamferDefinition {
                 "a chamfer's sizes are finite and positive, its angle less than pi less the wedge's",
             ));
         }
-        if self.stationwise && !matches!(self.size, ChamferSize::Distances([a, b]) if a == b) {
+        if self.stationwise && !matches!(self.size, ChamferSize::Distances(_)) {
             return Err(SolidError::invalid_input(
                 OP,
-                "a local wedge needs equal positive setbacks",
+                "a local wedge needs two positive setbacks",
             ));
         }
         Ok(())
     }
 
-    /// Hold the same setback in the tangent planes at every pair of support feet.
-    /// The stored wedge describes the reference section for reporting the sizes.
+    /// Hold the setbacks in the tangent planes at every pair of support feet (the first
+    /// along support 1, the second along support 2). The stored wedge describes the reference
+    /// section for reporting the sizes.
     pub fn at_every_station(mut self) -> Result<Self> {
         self.stationwise = true;
         self.validate()?;
         Ok(self)
     }
 
-    /// The setback that fixes the rolling radius at each station, if specified.
+    /// The setback that fixes the rolling radius at each station, if specified and the same
+    /// on both supports.
     #[must_use]
     pub fn constant_setback(self) -> Option<f64> {
         match self.size {
-            ChamferSize::Distances([d, _]) if self.stationwise => Some(d),
+            ChamferSize::Distances([a, b]) if self.stationwise && a == b => Some(a),
             _ => None,
         }
+    }
+
+    /// The setbacks held at each station (along supports 1 and 2), if specified: equal ones as
+    /// [`Self::constant_setback`], or two that differ.
+    #[must_use]
+    pub fn station_setbacks(self) -> Option<[f64; 2]> {
+        match self.size {
+            ChamferSize::Distances(d) if self.stationwise => Some(d),
+            _ => None,
+        }
+    }
+
+    /// The offsets of the setbacks `[d1, d2]` (along supports 1 and 2) at a station whose
+    /// inward unit normals have the dot `p`, and their derivatives with respect to `p`. The
+    /// normals' angle is the supplement of the tangent planes' wedge `w` (`cos w = -p`,
+    /// `sin w = sqrt(1 - p^2)`), and [`Self::of_offsets`] inverted gives
+    /// `r1 = (d2 + p d1) / sqrt(1 - p^2)`, `r2 = (d1 + p d2) / sqrt(1 - p^2)`, so
+    /// `dr1/dp = r2 / (1 - p^2)` and `dr2/dp = r1 / (1 - p^2)`. Equal setbacks give
+    /// `r = d tan(w / 2)` on both.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` where the normals are parallel (`|p| >= 1`: the tangent planes meet
+    /// in no line, or are one plane) or an offset is not positive.
+    pub fn station_offsets(setbacks: [f64; 2], p: f64) -> Result<([f64; 2], [f64; 2])> {
+        let [d1, d2] = setbacks;
+        let q = 1.0 - p * p;
+        let s = q.sqrt();
+        let r = [(d2 + p * d1) / s, (d1 + p * d2) / s];
+        let dr = [r[1] / q, r[0] / q];
+        if !(q > 0.0 && r.iter().chain(&dr).all(|v| v.is_finite()) && r[0] > 0.0 && r[1] > 0.0) {
+            return Err(SolidError::invalid_input(
+                OP,
+                "a station's setbacks have positive offsets only where its tangent planes meet in a line",
+            ));
+        }
+        Ok((r, dr))
     }
 
     /// The sizes of the chamfer of `offsets` at `wedge`: its two setbacks.

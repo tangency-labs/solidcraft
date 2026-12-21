@@ -176,6 +176,7 @@ use crate::surface::surface::p2::{
     scale_step_angular_derivatives, Surface, SurfaceIntersection, SurfaceKind, TsectCurveType,
     SPHERE_TYPE,
 };
+use crate::surface::torus::Torus;
 use crate::topology::database_io::{DatabaseReader, FileType, InputStream};
 
 const OP_NEW: &str = "surface::sphere::Sphere::new";
@@ -486,6 +487,82 @@ impl Sphere {
             &|s, k, uv| convert_uv_from_nurbs_to_step(s, k, uv),
             &|s, k, p, t| Ok(iso_curve(s, shape, k, p, t, None, false)?.curve),
         )
+    }
+
+    /// Not upstream: the sphere of a support's own numbers (its placement and radius) on its
+    /// NURBS form `form`, parametrised as the form is, with nothing fitted to the form: its
+    /// conventions are read about the support's axis as a torus's are ([`Torus::conventions_on`],
+    /// a sphere being the torus of major radius 0), and the latitudes of its meridian's ends
+    /// about its own centre. The recogniser fits both circles of a patch to three points each,
+    /// good only to their rounding over the square of the arc: a patch of 1.1 by 1.6 degrees of a
+    /// sphere of radius 35.6 came back 1e-11 to 8e-11 off its centre (#31382).
+    ///
+    /// The result is not proved here (`AnalyticSupport::build` does), nor the frame turned: the
+    /// first meridian is taken to be the one on the placement's x axis. `None` where the form
+    /// gives no reading.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::Unported`], cancellation and a spent work budget from the reading; those of
+    /// the meridian, its circle and the sweep converter.
+    pub(crate) fn of_support(
+        k: &Kernel,
+        placement: Axis2Placement,
+        radius: f64,
+        form: &BSplineSurface,
+    ) -> Result<Option<Self>> {
+        let read = match Torus::conventions_on(k, &placement, 0.0, radius, form) {
+            Ok(Some(read)) => read,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Ok(None) | Err(_) => return Ok(None),
+        };
+        let domain = form.natural_uv_domain();
+        let (across, at) = if read.swap_uv {
+            (SurfParamType::V, domain.v_min())
+        } else {
+            (SurfParamType::U, domain.u_min())
+        };
+        let generator = form
+            .create_iso_parametric_curve(k, across, at, IsoCurveOptions::default())?
+            .curve;
+        let (centre, x, z) = (placement.origin(), placement.x_axis(), placement.z_axis());
+        // (a pole's rounding can fall past the axis)
+        let latitude = |t: f64| -> Result<f64> {
+            let out = generator.evaluate_point(t)? - centre;
+            Ok((det::atan2(out.dot(z), out.dot(x)) * 180.0 / PI).clamp(-90.0, 90.0))
+        };
+        let interval = generator.natural_interval();
+        let (start, end) = (latitude(interval.min())?, latitude(interval.max())?);
+        let circle = Ellipse::new_circle(
+            k,
+            centre,
+            x,
+            z,
+            Extent1d::from_min_max(min2(start, end), max2(start, end)),
+            radius,
+            &EllipseOptions {
+                dim: 3,
+                nurb: Some(&generator),
+                inside_out: read.inside_out,
+            },
+        )?;
+        let tube = circle.step_interval();
+        let mut base = SurfOfRevolution::empty();
+        base.planar_generator = true;
+        base.position = placement;
+        base.anal_uv_domain =
+            Extent2d::from_bounds(read.sweep.min(), tube.min(), read.sweep.max(), tube.max());
+        base.swap_uv = read.swap_uv;
+        base.gen_curve = Some(Curve::from(circle));
+        base.base = form.copy();
+        let mut sphere = Self {
+            base,
+            radius,
+            inside_out: read.inside_out,
+        };
+        sphere.rebuild_polar_converter(k)?;
+        sphere.sync_domain_with_converters();
+        Ok(Some(sphere))
     }
 
     /// `RebuildPolarConverter` with the sphere's iso circles.
@@ -3020,6 +3097,14 @@ impl Sphere {
             notify,
         ))?;
 
+        // (not in the fork, #32859) the move set up the generator circle's polar conversion
+        // again from its moved NURB, which re-derives the circle's interval; far from the
+        // origin the points are rounded at the size of their distance from it, and the
+        // interval comes out up to 6e-8 degrees off the sphere's, which stayed as it was.
+        // A move changes no angle: keep the STEP domain aligned with the finalized polar
+        // and generator curves, as the sphere made from a NURB does.
+        self.sync_domain_with_converters();
+
         // all done
         Ok(())
     }
@@ -3552,6 +3637,66 @@ mod tests {
         }
     }
 
+    /// #31382: a patch of a degree or two of a sphere, its form read with the sphere's own
+    /// numbers in a frame that starts elsewhere, is that sphere exactly and evaluates as the
+    /// form, whichever way the form runs; a label off the form gives none.
+    #[test]
+    fn a_short_patch_takes_its_label() {
+        let k = Kernel::default();
+        let frame = Axis2Placement::new(Vec3::new(0.0, 0.0, 12.5), Vec3::X, Vec3::Y);
+        let label = |radius| crate::surface::implicit::AnalyticSupport::Sphere {
+            placement: frame,
+            radius,
+        };
+        let patch = Extent2d::from_bounds(36.5, -18.2, 37.6, -16.6);
+        for (swap_uv, inside_out) in [(false, false), (false, true), (true, false), (true, true)] {
+            let at = format!("swap {swap_uv}, inside out {inside_out}");
+            let options = SphereOptions {
+                swap_uv,
+                inside_out,
+                circle_nurb: None,
+            };
+            let (o, x, y) = (frame.origin(), frame.x_axis(), frame.y_axis());
+            let mut made = Sphere::new(&k, o, x, y, patch, 35.6, options).unwrap();
+            made.make_nurb(&k).unwrap();
+            let form = made.base.base.copy();
+            let read = label(35.6)
+                .build_unless_found_stands(&k, &form, None)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{at}: no sphere"));
+            let SurfaceKind::Sphere(sphere) = read.kind() else {
+                panic!("{at}: another kind");
+            };
+            assert_eq!(
+                (sphere.radius(), sphere.base().position().origin()),
+                (35.6, o)
+            );
+            assert_eq!(
+                (sphere.base().swap_uv(), sphere.inside_out()),
+                (swap_uv, inside_out)
+            );
+            let d = form.natural_uv_domain();
+            for (a, b) in [(0.0, 0.4567), (0.4567, 0.7654), (0.9, 0.1)] {
+                let uv = d.evaluate(a, b);
+                let step = sphere.convert_uv_from_nurbs_to_step(&k, uv).unwrap();
+                let off =
+                    sphere.evaluate_step_point(step).unwrap() - form.evaluate_point(uv).unwrap();
+                assert!(
+                    off.length() < 64.0 * f64::EPSILON * 35.6,
+                    "{at}: {:e} off",
+                    off.length()
+                );
+            }
+            assert!(
+                label(35.601)
+                    .build_unless_found_stands(&k, &form, None)
+                    .unwrap()
+                    .is_none(),
+                "{at}: a sphere off the form"
+            );
+        }
+    }
+
     #[test]
     fn rejects_degenerate_radii() {
         let k = Kernel::default();
@@ -3810,6 +3955,82 @@ mod tests {
                 valid && failed.is_empty(),
                 "{center:?} r={radius}: {failed:?}"
             );
+        }
+    }
+
+    /// A sphere far from the origin, offset there and then moved, keeps its STEP V interval
+    /// and its generator circle's the same, and passes `SmSurfOfRevolution::Test #2` and
+    /// `SmSphere::Test #1` (#32859). The move recomputes the generator's interval from its
+    /// NURB, whose points are rounded at the size of their distance from the origin; the
+    /// sphere's own interval was left as it was, so the two parted by up to 6e-8 degrees
+    /// against the tests' 9e-11.
+    #[test]
+    fn a_far_sphere_offset_and_moved_keeps_its_generator_interval() {
+        use crate::geom::assert_array::{AssertArray, ObjectKey};
+
+        let k = Kernel::default();
+        let center = Point3::new(100_000.0, -200_000.0, 50_000.0);
+        let placement =
+            Axis2Placement::new(center, Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        // the lower half of a ball's skin, recognized from its NURB as a revolve's is
+        let mut half = Sphere::create_canonical(&k, &placement, 0.2).expect("sphere");
+        let pole = half
+            .convert_uv_from_step_to_nurbs(&k, Point2::new(0.0, -90.0))
+            .unwrap();
+        let rim = half
+            .convert_uv_from_step_to_nurbs(&k, Point2::new(360.0, 0.0))
+            .unwrap();
+        let lower = Extent2d::from_bounds(
+            pole.x.min(rim.x),
+            pole.y.min(rim.y),
+            pole.x.max(rim.x),
+            pole.y.max(rim.y),
+        );
+        half.trim_with_domain(&k, &lower).expect("trim");
+        let nurbs = BSplineSurface::from_gw_nurb(half.base().base().gw_nurb().unwrap());
+        let ball = Sphere::is_nurb_surface_sphere(&k, &nurbs, 1.0)
+            .unwrap()
+            .expect("a sphere");
+        let offset = ball
+            .create_offset_surface(&k, 0.03, 1e-6)
+            .expect("offset")
+            .expect("an offset sphere");
+        let mut moves = Vec::new();
+        let mut back = Axis2Placement::IDENTITY;
+        back.translate(Vec3::new(-100_000.0, 200_000.0, -50_000.0));
+        moves.push(back);
+        let mut turn = Axis2Placement::IDENTITY;
+        turn.rotate_about_axis_at_point(0.5, center, Vec3::new(0.0, 0.0, 1.0));
+        moves.push(turn);
+        let mut along = Axis2Placement::IDENTITY;
+        along.translate(Vec3::new(0.125, -0.25, 0.375));
+        moves.push(along);
+        for (i, mv) in moves.iter().enumerate() {
+            let mut surface = Surface::from(offset.clone());
+            surface.transform(&k, mv, None).expect("move");
+            let SurfaceKind::Sphere(moved) = surface.kind() else {
+                panic!("move {i}: still a sphere");
+            };
+            let Some(CurveKind::Ellipse(gen_circle)) = moved.base().gen_curve().map(Curve::kind)
+            else {
+                panic!("move {i}: generator circle");
+            };
+            assert_eq!(
+                moved.step_uv_domain().v_interval(),
+                gen_circle.step_interval(),
+                "move {i}"
+            );
+            // (the control net's own tests are not this case's: only the parameterization)
+            let mut reports = AssertArray::new();
+            let _ = surface
+                .assert_valid(&k, Some(&mut reports), 2, ObjectKey(1))
+                .unwrap();
+            let failed: Vec<_> = reports
+                .reports()
+                .iter()
+                .filter(|r| !r.ok && r.name == "Parameterization")
+                .collect();
+            assert!(failed.is_empty(), "move {i}: {failed:?}");
         }
     }
 }

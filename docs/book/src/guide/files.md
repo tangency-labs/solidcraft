@@ -87,12 +87,22 @@ body's colour and each face's own colour, but without the bodies' names, and IGE
 named and in its colour, as cadmpeg's IGES writer writes no assemblies. The reply's warnings say what
 the file leaves out.
 
+To let another CAD program pick each body as a separate part, call `file.export_step` with
+`{"path": "parts.step", "structure": "products"}`. Each placed body becomes a product with
+the body's name and colour, directly under one assembly. Add `"bodies": ["Alpha", "Gamma"]`
+to include only those bodies. This also works for designs with no components, which normally
+export as a single product. For face names or semantic PMI, omit `structure` and use a flat export.
+
 To export a [sketch](sketching.md) with real circles, arcs, and lines, right-click the sketch
 in the **Browser** and choose **Export DXF…** (`sketch.export_dxf`). These become DXF
 `CIRCLE`, `ARC`, and `LINE` entities; a rectangle is four `LINE` entities. Other curves, such as
 splines, are written as short straight `LINE` segments, and construction curves are left out.
 A sketch with nothing else to write is not saved: the export says so instead of making an
 empty file.
+To export one flat face of a body, for laser cutting for example, right-click the face in the
+canvas and choose **Export Face as DXF…** (`file.export_face_dxf`). The file holds the face's
+outline and its holes at real size in millimetres, seen from outside the body, and no sketch is
+added to the design. Curved faces, surface bodies and mesh bodies do not offer it.
 **File → Export Current View as DXF…** instead writes a projected drawing made of straight
 segments, so circles and arcs become segmented curves. See
 [view DXF export](https://github.com/tangency-labs/solidcraft/blob/main/docs/view-dxf.md)
@@ -310,9 +320,22 @@ Scripts and agents use `file.apps` (the apps you added, and whether each program
 milliseconds). The optional `name` sets the file name without extension, with the same validation
 as Send to Slicer. Design copies still add a fresh `-v<N>`; `copy_to` uses the design name instead.
 They can start only an app you added: there is no command that adds a program, and a
-program path is refused as `target`. The reply carries the `command` that was started with its
-real values, and with `wait` the app's `exit_code`. An agent's request asks first and shows the
-command the app would start.
+program path is refused as `target`. An agent's request asks first and shows the command the app
+would start. The reply can include the full `command` even if the program failed to start.
+
+For example, if you added an STL checker called **Plate check**, select the bodies and call
+`file.send_to_app` with `{"target":"Plate check","format":"stl","wait":3000}`. SolidCraft waits up
+to three seconds. The default is `0` (return immediately) and the most you can ask for is `10000` ms.
+
+Check `app_error` first. It reports a failure to start, a non-zero exit code or a program stopped
+without an exit code. If the wait runs out, SolidCraft leaves the program running and omits
+`exited` and `exit_code`.
+
+These fields describe the process SolidCraft started. If you selected the checker executable
+itself and it returns zero on success, proceed only with `exited: true` and `exit_code: 0`.
+On macOS, selecting an `.app` bundle starts `open -a`. Its exit code tells you whether the
+launcher succeeded. The checker may still be running. Read the result for this export from
+the checker or select its executable directly.
 
 Closed meshes can be rebuilt as solids with the `mesh.convert` command (command palette,
 scripts and the control channel): a mesh with a constant cross-section as analytic planar and

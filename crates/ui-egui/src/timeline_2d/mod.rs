@@ -359,7 +359,7 @@ mod tests {
                 }),
             )
             .unwrap();
-        let gid = res["group"].as_u64().unwrap();
+        let gid = solidcraft_engine::doc::ids::ObjectId::from_json(&res["group"]).unwrap();
 
         let mut d = crate::dialogs::Dialog::rename_group(gid, "Group 1");
         assert_eq!(crate::dialogs::report_title(&d), "RENAME GROUP");
@@ -370,7 +370,7 @@ mod tests {
         let cmds = crate::dialogs::apply_commands(&h.app, &d).unwrap();
         assert_eq!(cmds.len(), 1);
         assert_eq!(cmds[0].0, "timeline.rename_group");
-        assert_eq!(cmds[0].1["group"], gid);
+        assert_eq!(cmds[0].1["group"], json!(gid));
         assert_eq!(cmds[0].1["name"], "Custom Assembly");
 
         h.app.dialog = Some(d);
@@ -402,7 +402,7 @@ mod tests {
                 }),
             )
             .unwrap();
-        let gid = res["group"].as_u64().unwrap();
+        let gid = solidcraft_engine::doc::ids::ObjectId::from_json(&res["group"]).unwrap();
 
         // Simulate folder deletion with confirmation dialog (ConfirmDelete with group id attached)
         let contents = crate::timeline_left::folder_features(&h.app, &[gid]);

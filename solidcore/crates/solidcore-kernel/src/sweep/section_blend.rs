@@ -1063,8 +1063,9 @@ struct Run {
     backwards: bool,
 }
 
-/// An edge chain walked for its frames ([`walk_chain`]).
-struct Walk {
+/// An edge chain walked for its frames: what [`walk_chain`] returns, and what
+/// [`Walk::station_points`] reads.
+pub struct Walk {
     runs: Vec<Run>,
     /// The faces bounding every edge of the chain.
     faces: Vec<crate::topology::FaceId>,
@@ -1080,7 +1081,7 @@ struct Walk {
 /// # Errors
 /// `InvalidInput` for a chain that is empty or does not join end to start, or an edge without
 /// a curve; those of the topology and the evaluation.
-fn walk_chain(
+pub fn walk_chain(
     k: &crate::kernel::Kernel,
     b: &crate::topology::Brep,
     chain: &[crate::topology::EdgeId],
@@ -1243,6 +1244,19 @@ impl Walk {
             });
         }
         Ok(out)
+    }
+
+    /// The points of `count` stations at even arc length along the chain, its ends included:
+    /// the stations [`section_frames`] reads its frames at.
+    ///
+    /// # Errors
+    /// `InvalidInput` for a count outside [`MIN_STATIONS`] ..= [`MAX_STATIONS`]; those of the
+    /// lengths and evaluations.
+    pub fn station_points(&self, k: &crate::kernel::Kernel, count: usize) -> Result<Vec<Point3>> {
+        if !(MIN_STATIONS..=MAX_STATIONS).contains(&count) {
+            return Err(frames_invalid("a section's frames take 2 to 257 stations"));
+        }
+        Ok(self.stations(k, count)?.into_iter().map(|s| s.p).collect())
     }
 }
 

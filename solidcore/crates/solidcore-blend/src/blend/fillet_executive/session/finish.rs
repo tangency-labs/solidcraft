@@ -30,7 +30,8 @@
 //! tangency-labs/solidcore#423).
 //! `do_filleting` ends with the fork's `SplitFilletFacesAtRadiusCorners`, which the fork
 //! runs in `DoFillet` only, so a session driven step by step splits a round at its radius
-//! law's corners too.
+//! law's corners too. Then (not upstream) the end ribs noted with a knee are cut there
+//! (`end_rib_knees`).
 //! A failing `CreateFilletBrep` (or one that makes no faces) that noted no error notes
 //! `SM_FILERR_EDGE_PROBLEM` with what failed, and the caller's error info gets it (not
 //! upstream, #11360: upstream leaves code 0 and the default comment there).
@@ -57,6 +58,10 @@ use crate::surface::procedural_blend::NetScope;
 use crate::topology::brep::{p1, p3};
 use crate::topology::{Brep, BrepId, EdgeId};
 use std::collections::BTreeSet;
+
+/// (#29989) the session's lists of bands that cross past their ends, meet at free ends and
+/// run on along rails.
+type BandLists = (Vec<EdgeId>, Vec<EdgeId>, Vec<EdgeId>);
 
 mod separate_ends;
 pub(crate) use separate_ends::OP as SEPARATE_ENDS_OP;
@@ -1077,6 +1082,9 @@ impl FilletSession<'_> {
         k: &mut Kernel,
         error_out: Option<&mut ErrorInfo<FilletObject>>,
     ) -> (Result<()>, Result<()>) {
+        // (not upstream, #29989) the session's band lists as the filleting finds them: put
+        // back with a held rail refusal (`FilletExecutive::rail_retry`) if it is returned
+        let lists = self.band_lists();
         let status = self.do_filleting_unlogged(k, error_out);
         // The fork's SplitFilletFacesAtRadiusCorners (6eecf04): a fillet surface turns where
         // its radius has a corner; the face is split there into faces that are smooth, with
@@ -1085,6 +1093,12 @@ impl FilletSession<'_> {
             self.split_fillet_faces_at_radius_corners(k)
         } else {
             Ok(())
+        };
+        // (not upstream) an end rib that leaves its tangent end through a knee too sharp
+        // for one edge is cut at the knee's end, exactly (`end_rib_knees`)
+        let split = match (&status, split) {
+            (Ok(()), Ok(())) => self.cut_end_ribs_at_knees(k),
+            (_, split) => split,
         };
         // (not upstream, WR-661) an open result kept in place of the orientation's
         // failure must be valid once finished
@@ -1097,11 +1111,87 @@ impl FilletSession<'_> {
             }
             (status, _) => status,
         };
+        // (not upstream, #29989) a rail refusal the creation held back while the blend was
+        // built fitted at the part's tolerance: returned as it was made, with the lists as
+        // they were, unless the result built and passes the level-2 check as the caller
+        // gets it (stitched and oriented, every blend evaluated as its definition); a stop
+        // the caller asked for is no answer on the size, and is returned as it is
+        let stopped = |r: &Result<()>| r.as_ref().is_err_and(SolidError::is_cancelled);
+        let status = match self.executive.rail_retry.take() {
+            Some(held) if !stopped(&status) && !stopped(&split) => {
+                // the held rail's refit, its check timed: `built` where it stands
+                let tried = solidcore_kernel::attempts::begin("blend.rail_refit_check");
+                let valid = if status.is_ok() && split.is_ok() {
+                    self.stitched_copy_is_valid(k)
+                } else {
+                    Ok(false)
+                };
+                match &valid {
+                    Ok(true) => tried.built(),
+                    other => tried.failed(other),
+                }
+                match valid {
+                    Ok(true) => status,
+                    Ok(false) => {
+                        let (crossing, meeting, run_ons) = lists;
+                        self.objects.bands_crossing_past_ends = crossing;
+                        self.objects.bands_meeting_at_free_ends = meeting;
+                        self.objects.run_ons_along_rails = run_ons;
+                        self.executive.refuse_held_rail(held)
+                    }
+                    Err(stop) => Err(stop),
+                }
+            }
+            _ => status,
+        };
         // (not upstream) the blend face log is read after the split, whose faces replace
         // the round's
         let logged = self.take_blend_faces(k, status.is_ok() && split.is_ok());
         let unmarked = self.remove_target_face_marks();
         (status, split.and(logged).and(unmarked))
+    }
+
+    /// (#29989) whether a copy of the target, stitched and oriented as the callers of the
+    /// fillet do next, passes the level-2 check with every blend evaluated as its definition
+    /// (the kernel's default, outside the fillet's [`NetScope`]), which the copy keeps; a copy
+    /// that cannot be made or stitched does not.
+    ///
+    /// # Errors
+    /// A stop the caller asked for ([`SolidError::is_cancelled`]).
+    fn stitched_copy_is_valid(&mut self, k: &mut Kernel) -> Result<bool> {
+        let checked = self
+            .objects
+            .target
+            .clone_standing_for_self_keeping_definitions()
+            .and_then(|mut copy| {
+                crate::topology::brep::p5::stitch_and_orient(
+                    k,
+                    &mut copy,
+                    &crate::topology::brep::p5::StitchAndOrientOptions::default(),
+                )?;
+                NetScope::within_mut(k, 0.0, |k| {
+                    crate::topology::brep::validation::check_brep(
+                        k,
+                        &mut copy,
+                        crate::topology::brep::validation::CheckLevel::Level2,
+                    )
+                })
+            });
+        match checked {
+            Ok(check) => Ok(check.lines().is_empty()),
+            Err(e) if e.is_cancelled() => Err(e),
+            Err(_) => Ok(false),
+        }
+    }
+
+    /// (#29989) the session's lists of bands that cross past their ends, meet at free ends
+    /// and run on along rails, as they are now.
+    fn band_lists(&self) -> BandLists {
+        (
+            self.objects.bands_crossing_past_ends.clone(),
+            self.objects.bands_meeting_at_free_ends.clone(),
+            self.objects.run_ons_along_rails.clone(),
+        )
     }
 
     /// WR-459 (#17169): marks each face of the target, as filleting starts, with
