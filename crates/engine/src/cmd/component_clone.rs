@@ -42,6 +42,26 @@ fn boundary_distance(body: &Body, point: Vec3, class: PointClass) -> Result<Opti
     Ok(closest_boundary(body, point)?.map(|closest| closest.distance))
 }
 
+/// A local face, edge or vertex tolerance can classify a point as on the boundary even when
+/// its distance exceeds the copy tolerance. Compare both bodies at the boundary itself.
+fn boundary_sides_match(on: &Body, other: &Body, point: Vec3, reach: f64) -> Result<bool> {
+    let Some(on_point) = closest_boundary(on, point)?.map(|closest| closest.to) else { return Ok(false) };
+    let Some(closest) = closest_boundary(other, on_point)? else { return Ok(false) };
+    if !closest.distance.is_finite() || closest.distance > reach {
+        return Ok(false);
+    }
+    let mut transition = false;
+    // Include the diagonals so a box corner can enter stock even where its axes graze faces.
+    for direction in [Vec3::X, Vec3::Y, Vec3::Z, Vec3::new(1., 1., 1.), Vec3::new(1., 1., -1.), Vec3::new(1., -1., 1.), Vec3::new(1., -1., -1.)] {
+        let sides = on.material_sides_at(on_point, direction)?;
+        if sides != other.material_sides_at(closest.to, direction)? {
+            return Ok(false);
+        }
+        transition |= sides.negative != sides.positive;
+    }
+    Ok(transition)
+}
+
 fn material_probes_match(a: &Body, b: &Body, points: &[Vec3], reach: f64) -> Result<bool> {
     if !reach.is_finite() || reach <= 0. || !(4. * reach).is_finite() {
         return Ok(false);
@@ -50,6 +70,13 @@ fn material_probes_match(a: &Body, b: &Body, points: &[Vec3], reach: f64) -> Res
     let classes_b = b.classify_points(points)?;
     for ((&point, class_a), class_b) in points.iter().zip(classes_a).zip(classes_b) {
         if class_a == class_b {
+            continue;
+        }
+        if !a.is_mesh() && !b.is_mesh() && (class_a == PointClass::OnBoundary || class_b == PointClass::OnBoundary) {
+            let (on, other) = if class_a == PointClass::OnBoundary { (a, b) } else { (b, a) };
+            if !boundary_sides_match(on, other, point, reach)? {
+                return Ok(false);
+            }
             continue;
         }
         if !boundary_distance(a, point, class_a)?.is_some_and(|distance| distance <= reach)

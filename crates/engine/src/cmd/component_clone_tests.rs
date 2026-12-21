@@ -723,6 +723,20 @@ fn copy_boundary_distance_reads_the_round_wall() {
 }
 
 #[test]
+fn copy_boundary_match_allows_different_vertex_tolerances() {
+    use cad_values::Vec3;
+    use solidcraft_kernel::PointClass;
+    let a = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 10., 10.)).unwrap();
+    let mut record = a.try_record().unwrap().clone();
+    record.vertices.iter_mut().find(|vertex| vertex.point == [0.; 3]).unwrap().tolerance = 1e-4;
+    let b = solidcraft_kernel::Body::from_record(record).unwrap();
+    let p = Vec3::new(2.5e-5, 5e-5, 5e-5);
+    assert_eq!(a.classify_point(p).unwrap(), PointClass::Inside);
+    assert_eq!(b.classify_point(p).unwrap(), PointClass::OnBoundary);
+    assert!(super::material_probes_match(&a, &b, &[p], a.tolerance() + b.tolerance()).unwrap());
+}
+
+#[test]
 fn boundary_material_proof_requires_resolvable_stock_and_void() {
     use cad_values::Vec3;
     let a = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 10., 10.)).unwrap();
