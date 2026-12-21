@@ -4617,6 +4617,12 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // lone panel rebuild once, with the features after them (the chain includes `prev`).
         "sheet-equal-halves-31750".hash(&mut h);
     }
+    if matches!(f.kind, FeatureKind::SheetContour { .. }) {
+        // Saved contour flanges predating an arc drawn between two lines, short of `ROLL_FROM`
+        // thicknesses inside, bending at the rule's radius rather than rolling (#34077) rebuild
+        // once, with the features after them, so a design that comes out differently says so.
+        "sheet-contour-drawn-bend-34077".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::SurfaceExtend { up_to: Some(crate::ExtendTo::Body(_) | crate::ExtendTo::Face(_)), .. })
         && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty())
     {

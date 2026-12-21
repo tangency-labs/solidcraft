@@ -4700,6 +4700,54 @@ fn pushed(plane: &Plane, seg: &Seg2, id: &str, width: f64, flip: bool, (z0, z1):
     }
 }
 
+/// A contour flange's surfaces `segs` (each drawn on the sketch curve beside it in `curves`) with
+/// each bend drawn in taken out: an arc between two lines, running on into both (within
+/// `SMOOTH`), whose inside radius is short of `ROLL_FROM` of the rule's thickness `t`. Those two
+/// lines run on to where they meet, the bend's virtual sharp, as Convert bends a cylinder
+/// modelled between two planes, and the arc and its curve go (#34077). Its material lies on the
+/// right of the travel, or the left when `flip`, so the arc's inside is the drawn arc where the
+/// material lies outside it, and the thickness in from it where the material lies inside (as
+/// `pushed` reads it). Any other arc stays, a roll that keeps its radius. Also each arc taken
+/// out: its sketch curve and its inside radius.
+#[allow(clippy::type_complexity)]
+fn drawn_bends(segs: &[Seg2], curves: &[(String, String)], t: f64, flip: bool) -> (Vec<Seg2>, Vec<(String, String)>, Vec<(String, f64)>) {
+    let turn = |u: Vec2, v: Vec2| u.cross(v).abs().det_atan2(u.dot(v));
+    let mut out: Vec<Seg2> = Vec::with_capacity(segs.len());
+    let mut kept = Vec::with_capacity(segs.len());
+    let mut drawn = Vec::new();
+    // Where the line after an arc taken out starts: the virtual sharp.
+    let mut from: Option<Vec2> = None;
+    for (i, (seg, curve)) in segs.iter().zip(curves).enumerate() {
+        let seg = match (*seg, from.take()) {
+            (Seg2::Line { b, .. }, Some(a)) => Seg2::Line { a, b },
+            (seg, _) => seg,
+        };
+        if let Seg2::Arc { radius, sweep, .. } = seg
+            && let (Some(Seg2::Line { a: p, b: q }), Some(Seg2::Line { a: r, b: s })) = (out.last().copied(), segs.get(i + 1).copied())
+        {
+            let inside = if (sweep < 0.0) != flip { radius - t } else { radius };
+            let runs_on = turn(q - p, seg.start_tangent()) <= SMOOTH && turn(seg.end_tangent(), s - r) <= SMOOTH;
+            if runs_on
+                && inside >= 0.0
+                && inside < ROLL_FROM * t
+                && let Some(sharp) = cad_geom::plate_layout::lines_meet(q, q - p, r, s - r)
+                && (sharp - q).dot(q - p) > 0.0
+                && (r - sharp).dot(s - r) > 0.0
+            {
+                if let Some(last) = out.last_mut() {
+                    *last = Seg2::Line { a: p, b: sharp };
+                }
+                from = Some(sharp);
+                drawn.push((curve.0.clone(), inside));
+                continue;
+            }
+        }
+        out.push(seg);
+        kept.push(curve.clone());
+    }
+    (out, kept, drawn)
+}
+
 /// The surfaces of a contour flange's profile `segs` drawn `depth` into the material from the
 /// face the surfaces are (see [`SurfaceSheet::contour`]), through the kernel's
 /// [`solidcraft_feature_sheet_metal::offset_contour`]: each line shifted, each arc's radius changed, end to
@@ -4931,7 +4979,10 @@ impl SurfaceSheet {
     /// the left when `flip`), `width` along the plane's normal. Each piece of the profile is a
     /// panel on its own surface (see `pushed`): a line's a plane, a circular arc's a roll that
     /// keeps the arc's own radius; a piece on any other curve is refused, as a free-form panel's
-    /// flat has no closed form (#15743). Where two pieces meet, the sheet runs on across a seam
+    /// flat has no closed form (#15743). An arc between two lines whose inside radius is short of
+    /// `ROLL_FROM` thicknesses is no panel but a bend drawn in: the lines run on to their virtual
+    /// sharp, which bends as any other (see `drawn_bends`), and the notes returned say so, one for
+    /// each such arc. Where two pieces meet, the sheet runs on across a seam
     /// where their ways there are one, within `SMOOTH` as Convert reads a body's faces; anywhere
     /// else it bends at the rule's radius, the corner its virtual sharp. Its other edges, the
     /// profile's two long edges and its two ends, are free. And its folded body, built as every
@@ -4960,7 +5011,7 @@ impl SurfaceSheet {
         flip: bool,
         feature: u64,
         curves: &[(String, String)],
-    ) -> Result<(SurfaceSheet, Body)> {
+    ) -> Result<(SurfaceSheet, Body, Vec<String>)> {
         if segs.is_empty() {
             return err("a contour flange needs an open profile");
         }
@@ -4989,6 +5040,12 @@ impl SurfaceSheet {
             return err("the contour flange's profile lies outside the sheet's thickness");
         }
         let segs = &*offset_profile(segs, depth, rule.thickness, flip)?;
+        // An arc drawn between two lines, short of `ROLL_FROM` thicknesses inside, is a bend drawn
+        // in (#34077): the lines run on to their virtual sharp and bend there at the rule's radius,
+        // as Convert bends a cylinder modelled between two planes, so a contour comes out as its
+        // walls converted would. Any other arc is a roll that keeps its radius.
+        let (segs, curves, drawn_in) = drawn_bends(segs, curves, rule.thickness, flip);
+        let (segs, curves) = (&*segs, &*curves);
         // A symmetric flange runs `width` each way across the plane: from a plane a width back.
         let back = Plane { origin: plane.origin - plane.normal() * width, x: plane.x, y: plane.y };
         let (plane, width) = if symmetric { (&back, width * 2.0) } else { (plane, width) };
@@ -5048,7 +5105,17 @@ impl SurfaceSheet {
             panels.push(Panel { name, surface: piece.surface, region: piece.region });
             places.push(Some(piece.place));
         }
-        Self::made(body, rule_name, rule, panels, places, joints, Vec::new(), recipes)
+        let (sheet, solid) = Self::made(body, rule_name, rule, panels, places, joints, Vec::new(), recipes)?;
+        let notes = drawn_in
+            .iter()
+            .map(|(id, inside)| {
+                format!(
+                    "the arc `{id}`, inside R {inside:.3}, is a bend drawn in: it bends at R {:.3}, as the contour's sharp corners do; draw the corner sharp",
+                    rule.bend_radius
+                )
+            })
+            .collect();
+        Ok((sheet, solid, notes))
     }
 
     /// A sheet of `panels`, each where `places` puts it, joined by `joints`, under the rule, and
