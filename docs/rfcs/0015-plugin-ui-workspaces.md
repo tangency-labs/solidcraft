@@ -787,11 +787,12 @@ when the user hasn't opened it.
 ### 4a. Controls panels from a compiled plugin
 
 [Amendment 2](#amendment-2-the-widget-vocabulary-comes-from-the-ui-kit) and
-[#23968](https://github.com/tangency-labs/solidcraft/pull/23968) gave panels the UI kit's controls,
-with `set-controls` to replace a tree. A compiled component still can't declare a `controls` panel
-through the WIT, and the host compares each run's `describe` with the manifest, so a component can
-only use the older widget list. The fix is a `controls` case in the WIT panel kind and the same
-checks the JSON form already gets. Related: [#35181](https://github.com/tangency-labs/solidcraft/issues/35181)
+[#23968](https://github.com/tangency-labs/solidcraft/pull/23968) gave panels the UI kit's controls.
+A compiled component still can't declare a `controls` panel through the WIT, and the host compares
+each run's `describe` with the manifest, so a component can only use the older widget list. Two
+pieces are needed: a `controls` case in the WIT panel kind, with the same checks the JSON form
+already gets, and the `set-controls` call that replaces a panel's tree at run time. The design note
+describes `set-controls`, but it is not in the WIT yet and the prototype left it out. Related: [#35181](https://github.com/tangency-labs/solidcraft/issues/35181)
 (controls built from data at run time) and [#27001](https://github.com/tangency-labs/solidcraft/issues/27001).
 
 ### 4b. Text and pictures in a panel
@@ -834,6 +835,13 @@ A lesson should start in its own new tab, so the user's work is never touched. T
 `designs` command group. Proposed: a narrower `design.new_tab` that opens an empty design (or a
 design from the plugin's own package) in a new tab, with the plugin's name in the tab's title. It
 can't open, read or close any other tab.
+
+Opening the tab isn't enough on its own, because each plugin run gets the session that is active
+when the call starts, and the user may switch tabs mid-lesson. So `design.new_tab` returns a handle
+to the practice tab, and the plugin's panel is bound to it. While the panel is bound, its entries
+and listeners run against that tab's session, whichever tab is in front. An edit entry finds no
+other design to change, and if the practice tab is closed, the panel's edit entries are refused
+with a plain message.
 
 ### 4g. Plugins in the web build
 
