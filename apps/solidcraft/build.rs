@@ -3,6 +3,8 @@
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let icon = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/icons/app/windows/exports/solidcraft-executable.ico");
     println!("cargo:rerun-if-changed={}", icon.display());
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("solidcraft.exe.manifest");
+    println!("cargo:rerun-if-changed={}", manifest.display());
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
     if std::env::var("CARGO_CFG_TARGET_OS")? != "windows" {
@@ -23,9 +25,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").ok_or("missing OUT_DIR")?);
     let copy = out.join("solidcraft.ico");
     std::fs::copy(icon, &copy)?;
+    let manifest_copy = out.join("solidcraft.exe.manifest");
+    std::fs::copy(manifest, &manifest_copy)?;
     let rc = out.join("solidcraft.rc");
     let icon_line = format!("1 ICON \"{}\"\n", copy.display().to_string().replace('\\', "/"));
-    std::fs::write(&rc, format!("{icon_line}{}", version_resource(&std::env::var("CARGO_PKG_VERSION")?)))?;
+    // Resource type 24 is RT_MANIFEST, and 1 the id Windows reads for a program: it picks the
+    // process heap (why: solidcraft.exe.manifest).
+    let manifest_line = format!("1 24 \"{}\"\n", manifest_copy.display().to_string().replace('\\', "/"));
+    std::fs::write(&rc, format!("{icon_line}{manifest_line}{}", version_resource(&std::env::var("CARGO_PKG_VERSION")?)))?;
     embed_resource::compile_for(&rc, ["solidcraft"], embed_resource::NONE).manifest_required()?;
     Ok(())
 }
