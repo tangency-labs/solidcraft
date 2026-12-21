@@ -206,7 +206,13 @@ pub fn pasting_bodies(app: &SolveApp) -> bool {
 /// [`paste_into`], then what was pasted into `group` of the component's `folder`: a group's menu
 /// pastes into the group (the pasted bodies, which a body paste leaves selected, or the pasted
 /// sketches).
-pub fn paste_into_group(app: &mut SolveApp, at: Option<Pos2>, into: Option<(u64, Vec<u64>)>, group: Option<u64>, folder: &str) -> bool {
+pub fn paste_into_group(
+    app: &mut SolveApp,
+    at: Option<Pos2>,
+    into: Option<(u64, Vec<u64>)>,
+    group: Option<solidcraft_engine::doc::ids::ObjectId>,
+    folder: &str,
+) -> bool {
     let (Some(group), Some((component, path))) = (group, into.clone()) else { return paste_into(app, at, false, into) };
     if folder == "sketches" && pasting_features(app) {
         let Ok(out) = paste_features(app, component, path) else { return false };
@@ -820,6 +826,85 @@ fn paste_placements(app: &mut SolveApp, new_copy: bool, (active, base): (u64, Ve
     true
 }
 
+/// Which of the window's Edit actions would do something now, for a menu bar that greys the rest.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EditMenu {
+    pub cut: bool,
+    pub copy: bool,
+    pub paste: bool,
+    /// Paste would take text from the clipboard, when it holds some (a text field has the keyboard).
+    pub paste_text: bool,
+    pub select_all: bool,
+}
+
+/// What Cut, Copy, Paste and Select All would act on now: the text field with the keyboard (its
+/// selection), a table with it (which takes them all), selected label text, or the design (as the
+/// global shortcuts handle them). Another widget with the keyboard (a button) takes none of them.
+pub fn edit_menu(app: &SolveApp, ctx: &egui::Context) -> EditMenu {
+    if app.file_picker_busy() || app.file_load_holds() {
+        return EditMenu::default();
+    }
+    if let Some(id) = ctx.memory(|m| m.focused()) {
+        if let Some(state) = egui::text_edit::TextEditState::load(ctx, id) {
+            let selected = state.cursor.char_range().is_some_and(|r| !r.is_empty());
+            return EditMenu { cut: selected, copy: selected, paste: false, paste_text: true, select_all: true };
+        }
+        if crate::ui_kit::grid_has_keyboard(ctx) {
+            return EditMenu { cut: true, copy: true, paste: false, paste_text: true, select_all: true };
+        }
+        return EditMenu::default();
+    }
+    let design = crate::toolbar::design_clipboard(app);
+    EditMenu {
+        cut: design && can_cut(app),
+        copy: labels_selected(ctx) || (design && something_to_copy(app)),
+        paste: design && can_paste(app),
+        paste_text: false,
+        select_all: crate::toolbar::design_shown(app),
+    }
+}
+
+/// An Edit menu item chosen with the mouse (the macOS menu bar's).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuEdit {
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
+}
+
+/// Does what an Edit menu item says, as its key does, with no key press made up where there is
+/// another way: Cut, Copy and Paste are egui's requests for them (the window then sends its Cut,
+/// Copy and Paste events, with the clipboard's text, which a text field, a table, selected label
+/// text and the design all take); Undo, Redo and Select All run the design's own actions, whatever
+/// keys they are on. A widget with the keyboard (a text field, a table) takes Undo, Redo and
+/// Select All only as its shortcut keys, as egui has no event for them, so it gets those.
+pub fn menu_edit(app: &mut SolveApp, ctx: &egui::Context, raw: &mut egui::RawInput, edit: MenuEdit) {
+    let shortcut = |key: egui::Key, shift: bool| {
+        let modifiers = egui::Modifiers { command: true, mac_cmd: cfg!(target_os = "macos"), shift, ..Default::default() };
+        [true, false].map(|pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers })
+    };
+    let widget = ctx.egui_wants_keyboard_input();
+    match edit {
+        MenuEdit::Cut => ctx.send_viewport_cmd_to(raw.viewport_id, egui::ViewportCommand::RequestCut),
+        MenuEdit::Copy => ctx.send_viewport_cmd_to(raw.viewport_id, egui::ViewportCommand::RequestCopy),
+        MenuEdit::Paste => ctx.send_viewport_cmd_to(raw.viewport_id, egui::ViewportCommand::RequestPaste),
+        MenuEdit::Undo if widget => raw.events.extend(shortcut(egui::Key::Z, false)),
+        MenuEdit::Redo if widget => raw.events.extend(shortcut(egui::Key::Z, true)),
+        MenuEdit::SelectAll if widget => raw.events.extend(shortcut(egui::Key::A, false)),
+        MenuEdit::Undo => crate::toolbar::FileAction::Undo.run(app),
+        MenuEdit::Redo => crate::toolbar::FileAction::Redo.run(app),
+        MenuEdit::SelectAll => app.start("select.all"),
+    }
+}
+
+/// Is label text selected (in a message, say)? Copy copies it, not the design's selection (#32953).
+fn labels_selected(ctx: &egui::Context) -> bool {
+    ctx.plugin::<egui::text_selection::LabelSelectionState>().lock().has_selection()
+}
+
 /// How long after a middle release a plain Paste still counts as the browser's PRIMARY paste.
 const MIDDLE_PASTE_WINDOW: f64 = 0.3;
 
@@ -830,6 +915,9 @@ const MIDDLE_PASTE_WINDOW: f64 = 0.3;
 pub fn handle(app: &mut SolveApp, ctx: &egui::Context) -> Vec<usize> {
     let release_id = egui::Id::unique("edit_clipboard_middle_release");
     let last_release = ctx.data(|d| d.get_temp::<f64>(release_id));
+    // Text highlighted in a menu or panel label is copied by egui itself from the Copy event,
+    // so a copy then must not be taken for a copy of the model (#32953).
+    let label_selected = labels_selected(ctx);
     let (copies, cuts, pastes, shift, pointer, release, escape_reset_at) = ctx.input_mut(|i| {
         let mut copies = 0;
         let mut cuts = 0;
@@ -854,6 +942,12 @@ pub fn handle(app: &mut SolveApp, ctx: &egui::Context) -> Vec<usize> {
             last_release
         };
         let keep = |e: &egui::Event| match e {
+            egui::Event::Copy if label_selected => true,
+            egui::Event::Key { key: egui::Key::C, pressed: true, modifiers, .. }
+                if label_selected && modifiers.command && !modifiers.shift && !modifiers.alt =>
+            {
+                true
+            }
             egui::Event::Copy | egui::Event::Cut => false,
             egui::Event::Paste(_) if !middle_navigation => false,
             egui::Event::Key { key: egui::Key::C | egui::Key::X, pressed: true, modifiers, .. }
@@ -868,6 +962,12 @@ pub fn handle(app: &mut SolveApp, ctx: &egui::Context) -> Vec<usize> {
         let mut escape_reset_at = Vec::new();
         for e in &i.events {
             let handled = match e {
+                egui::Event::Copy if label_selected => false,
+                egui::Event::Key { key: egui::Key::C, pressed: true, modifiers, .. }
+                    if label_selected && modifiers.command && !modifiers.shift && !modifiers.alt =>
+                {
+                    false
+                }
                 egui::Event::Copy => {
                     copies += 1;
                     true

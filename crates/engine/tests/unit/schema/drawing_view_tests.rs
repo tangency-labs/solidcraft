@@ -59,8 +59,8 @@ fn schemas_and_the_key_check_agree() {
 }
 
 /// `drawing.view.edit` changes what a saved view sets itself, field for field, and its direction,
-/// place and link, so the edit and the record keep one list of a view's settings. The subtrees a
-/// view draws (`occurrences`) are its `source`, as `drawing.view.snapshot` takes them.
+/// place, link and cutting line, so the edit and the record keep one list of a view's settings.
+/// The subtrees a view draws (`occurrences`) are its `source`, as `drawing.view.snapshot` takes them.
 #[test]
 fn the_edit_contract_lists_a_saved_views_settings() {
     let all = solidcraft_doc::drawing_view::ViewOverrides {
@@ -83,10 +83,24 @@ fn the_edit_contract_lists_a_saved_views_settings() {
     let named = |key: &String| if key == "occurrences" { "source".to_string() } else { key.clone() };
     let mut theirs: Vec<String> = own.as_object().map(|o| o.keys().map(named).collect()).unwrap_or_default();
     // And the view's label, its turn and its axonometry (#13044), which aren't settings a child follows,
-    // a detail view's region and border (#25423), and the view's own name (#24734).
+    // a section view's line (#13046), a detail view's region and border (#25423), and the view's own name (#24734).
     theirs.extend(
-        ["axonometry", "border", "boundary", "boundary_mm", "label", "linked", "name", "place", "reference_shown_percent", "rotation", "view"]
-            .map(String::from),
+        [
+            "align",
+            "axonometry",
+            "border",
+            "boundary",
+            "boundary_mm",
+            "label",
+            "line",
+            "linked",
+            "name",
+            "place",
+            "reference_shown_percent",
+            "rotation",
+            "view",
+        ]
+        .map(String::from),
     );
     theirs.sort();
     let schema = input_schema_for::<ViewSet>();
@@ -215,4 +229,32 @@ fn exact_sheet_segments_do_not_broaden_projected_view_paths() {
     assert!(!accepts(&sheet, &bezier), "all serialized control slots are required: {bezier}");
     assert!(!accepts(&sheet, &json!({"type": "cubic", "p0": [0,0], "p1": [0,1], "p2": [1,1]})));
     assert!(!accepts(&sheet, &json!({"type": "conic", "a": [0,0], "apex": [0,1], "b": [1,0], "w": 0})));
+}
+
+/// The same strict alignment input is accepted on create and edit; no arbitrary-edge reference
+/// or persistent rule can accidentally deserialize as this resolve-once request.
+#[test]
+fn flat_alignment_contracts_accept_only_the_current_selection_forms() {
+    use super::{FlatAlignment, FlatParams};
+    let schema = input_schema_for::<FlatAlignment>();
+    for value in [json!("longest_edge"), json!({"bend":1,"to":"horizontal"}), json!({"bend":2,"to":"vertical"})] {
+        assert!(conforms(schema.as_value(), schema.as_value(), &value), "{value}");
+        assert!(serde_json::from_value::<FlatParams>(json!({"sheet":"Sheet 1","align":value})).is_ok());
+        assert!(serde_json::from_value::<ViewSet>(json!({"align":value})).is_ok());
+    }
+    for value in [
+        Value::Null,
+        json!("blank_axes"),
+        json!({}),
+        json!({"bend":-1,"to":"horizontal"}),
+        json!({"bend":1.5,"to":"horizontal"}),
+        json!({"bend":1}),
+        json!({"bend":1,"to":"diagonal"}),
+        json!({"bend":1,"to":"horizontal","persistent":true}),
+        json!({"edge":1,"to":"horizontal"}),
+    ] {
+        assert!(serde_json::from_value::<FlatParams>(json!({"sheet":"Sheet 1","align":value})).is_err(), "{value}");
+        assert!(serde_json::from_value::<ViewSet>(json!({"align":value})).is_err(), "{value}");
+        assert!(!conforms(schema.as_value(), schema.as_value(), &value), "{value}");
+    }
 }

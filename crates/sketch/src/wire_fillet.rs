@@ -58,7 +58,10 @@ fn own_points(kind: &mut WireConstraintKind) -> Vec<&mut WirePoint> {
         | WireConstraintKind::Collinear { .. }
         | WireConstraintKind::Equal { .. }
         | WireConstraintKind::Tangent { .. }
+        | WireConstraintKind::TangentCurve { .. }
+        | WireConstraintKind::TangentToPlane { .. }
         | WireConstraintKind::ParallelToPlane { .. }
+        | WireConstraintKind::PerpendicularToPlane { .. }
         | WireConstraintKind::PlaneAngle { .. } => Vec::new(),
     }
 }
@@ -114,6 +117,11 @@ impl Sketch {
             match &c.kind {
                 WireConstraintKind::Tangent { line, arc, line_end, .. } if (line == a && *line_end == ia) || (line == b && *line_end == ib) => {
                     return Err(bad(format!("`{line}` is already tangent to the arc `{arc}` at that end: there is no corner to round")));
+                }
+                WireConstraintKind::TangentCurve { curve, end, .. }
+                    if (curve == a && end.is_some_and(|e| e == ia)) || (curve == b && end.is_some_and(|e| e == ib)) =>
+                {
+                    return Err(bad(format!("`{curve}` is already tangent at that end: there is no corner to round")));
                 }
                 WireConstraintKind::Equal { a: x, b: y, arcs: false } if [a, b].contains(&x.as_str()) != [a, b].contains(&y.as_str()) => {
                     let (line, other) = if [a, b].contains(&x.as_str()) { (x, y) } else { (y, x) };

@@ -217,11 +217,20 @@ pub fn face_split_if_on_face(tool: &Body, target: &Body, face: usize, near: Vec3
     solidcraft_kernel_solidcore::face_split_if_on_face(tool, target, face, near, plane, start, far)
 }
 
-/// [`solidcraft_kernel_solidcore::untrim`], marking the Split operation's family used.
+/// [`solidcraft_kernel_solidcore::untrim`], marking the Split operation's family used. Asked
+/// first of the kernel holding the body (the face named by its id), adopted over `[body]`; else
+/// solidcore's.
 #[allow(clippy::too_many_arguments)]
 pub fn untrim(body: &Body, face: usize, holes: UntrimHoles, outer: bool, in_place: bool) -> Result<Body> {
+    let ask = |k: &dyn solidcraft_kernel_api::HeldKernel, h: &dyn solidcraft_kernel_api::HeldBody| {
+        let id = *solidcraft_kernel_solidcore::adopt::face_ids(body, k.backend().0, &[face])?.first()?;
+        k.untrim(h, id, holes, outer, in_place)
+    };
+    if let Some(made) = crate::modelling::held_as(body, OpKind::Split, ask, |made| solidcraft_kernel_solidcore::adopt::made_from(made, body)) {
+        return made;
+    }
     let _ = which(OpKind::Split);
-    solidcraft_kernel_solidcore::untrim(body, face, holes, outer, in_place)
+    crate::held_kernel::reran(OpKind::Split.name(), || solidcraft_kernel_solidcore::untrim(body, face, holes, outer, in_place))
 }
 
 /// [`solidcraft_kernel_solidcore::stitch_split`], marking the Split operation's family used.
@@ -330,10 +339,13 @@ pub fn fair_faces(body: &Body, faces: &[usize], opts: &FairOptions) -> Result<(B
     solidcraft_kernel_solidcore::fair_faces(body, faces, opts)
 }
 
-/// [`solidcraft_kernel_solidcore::match_surface`], marking the OffsetFaces operation's family used.
+/// [`solidcraft_kernel_solidcore::match_surface`], marking the OffsetFaces operation's family used,
+/// and the split family's too: a match cuts the face's holes again with Surface Trim's
+/// dropped-curve cut (#34058), so a change to that cut must rebuild a saved match as well.
 #[allow(clippy::too_many_arguments)]
 pub fn match_surface(body: &Body, faces: &[Vec3], target: &Body, target_pick: &[Vec3], order: Continuity) -> Result<Body> {
     let _ = which(OpKind::OffsetFaces);
+    crate::result_versions::mark_family(crate::result_versions::Family::Split);
     solidcraft_kernel_solidcore::match_surface(body, faces, target, target_pick, order)
 }
 

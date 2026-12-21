@@ -1,5 +1,6 @@
 //! STEP export regressions found by round-tripping the robustness designs: a body the app built
 //! must export, and read back as the same solid.
+#![cfg(feature = "solidcore")]
 
 use serde_json::{Value, json};
 use solidcraft_engine::Session;
@@ -17,18 +18,27 @@ fn run(s: &mut Session, script: Value) {
     }
 }
 
-/// The design's one body exports, and reads back closed with the same volume and area.
+/// The design's one body exports, and reads back closed with the same volume and area, with no
+/// notes.
 fn round_trips(s: &Session) {
+    let notes = round_trip_notes(s);
+    assert!(notes.is_empty(), "{notes:?}");
+}
+
+/// The design's one body exports, and reads back as one closed body with the same volume and
+/// area: the read-back's notes.
+fn round_trip_notes(s: &Session) -> Vec<String> {
     let st = s.model.state();
     assert_eq!(st.bodies.len(), 1);
     let body = &st.bodies[0].body;
     let text = step_export(&[body], "test").unwrap_or_else(|e| panic!("export: {e}"));
     let imp = step_import(&text).unwrap_or_else(|e| panic!("import: {e}"));
     assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
-    assert!(imp.bodies[0].closed && imp.warnings.is_empty(), "{:?}", imp.warnings);
+    assert!(imp.bodies[0].closed, "{:?}", imp.warnings);
     let (a, b) = (measure(body).unwrap(), measure(&imp.bodies[0].body).unwrap());
     assert!((a.volume - b.volume).abs() < 1e-3 * a.volume, "volume {} -> {}", a.volume, b.volume);
     assert!((a.area - b.area).abs() < 1e-3 * a.area, "area {} -> {}", a.area, b.area);
+    imp.warnings
 }
 
 /// A cylinder of radius 10 and height 100 at x = 50, mirrored in the YZ plane, the source
@@ -86,6 +96,8 @@ fn shelled_revolve_with_a_sphere_cut_exports() {
             {"command":"solid.shell","params":{"faces":[[-2.7554552980815448e-15,-15.0,-2.5000000000000004]],"thickness":1.0}}
         ]),
     );
+    // With #32903 fixed the shell's edges lie on their faces within the tolerance the body
+    // states, so the read-back has no notes (main expected one, for an edge 8.4e-5 mm off).
     round_trips(&s);
 }
 

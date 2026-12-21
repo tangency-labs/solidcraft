@@ -55,7 +55,7 @@ Four toggle tiles, then a chip row.
 
 | Label | Control | Edits | Default | Hover | Figure | Notes |
 |---|---|---|---|---|---|---|
-| Cosmetic thread markings | Checkbox | `Prefs.cosmetic_threads` | `false` | none | none | |
+| Show process texture on weld beads | Checkbox | `Prefs.process_textures` | `true` | none | none | |
 | Halo under sketch curves | Checkbox | `Prefs.sketch_halo` | `false` | none | none | |
 | Fade sketches of other components | Checkbox | `Prefs.fade_other_component_sketches` | `true` | `prefs.fade_other_component_sketches_help` | none | With a component active, its sketches stay lit and other components' sketches fade, as their bodies do. |
 | Show hidden edges of selected bodies | Checkbox | `Prefs.show_selected_hidden_edges` | `false` | `prefs.show_selected_hidden_edges_help` | none | Dims a selected whole body's hidden edges through the model. |

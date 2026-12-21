@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 use solidcraft_doc::DEFAULT_MATERIAL;
 use solidcraft_doc::config::{Column, MAX_COLUMNS, RowKey, RuleEffect, RuleTrace};
+use solidcraft_doc::ids::ObjectId;
 
 use super::CommandSpec;
 use crate::params::{bad, bool_, str_, string_list};
@@ -96,19 +97,19 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("ordered typed rules, rows and active state"),
 ];
 
-fn folder_id(s: &Session, value: &Value, cmd: &str) -> Result<u64> {
-    if let Some(id) = value.as_u64() {
+fn folder_id(s: &Session, value: &Value, cmd: &str) -> Result<ObjectId> {
+    if let Some(id) = value.as_u64().map(ObjectId::numbered) {
         return s.doc.timeline_group(id).map(|_| id).ok_or_else(|| bad(cmd, format!("no timeline folder {id}")));
     }
     let Some(name) = value.as_str().filter(|n| !n.is_empty()) else {
         return Err(bad(cmd, "folder name or ID required"));
     };
-    let matches: Vec<u64> = s.doc.timeline_groups.iter().filter(|g| g.name == name).map(|g| g.id).collect();
+    let matches: Vec<ObjectId> = s.doc.timeline_groups.iter().filter(|g| g.name == name).map(|g| g.id).collect();
     match matches.as_slice() {
         [] => Err(bad(cmd, format!("no timeline folder `{name}`"))),
         [id] => Ok(*id),
         many => {
-            let ids = many.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+            let ids = many.iter().map(ObjectId::to_string).collect::<Vec<_>>().join(", ");
             Err(bad(cmd, format!("several timeline folders are named `{name}` (ids: {ids}); give the folder id")))
         }
     }
@@ -459,6 +460,20 @@ fn row(s: &mut Session, p: &Value) -> Result<Value> {
         let i = idx.ok_or_else(|| bad(cmd, format!("no row `{name}`")))?;
         if s.doc.configs.rows.len() == 1 && !s.doc.configs.rules.is_empty() {
             return Err(bad(cmd, "delete rules before deleting the last configuration row"));
+        }
+        // A study that switches to this row would take a row of the same name made later.
+        let keyed: Vec<&str> =
+            s.doc.assembly.studies.iter().filter(|m| m.configs.iter().any(|k| k.config == name)).map(|m| m.name.as_str()).collect();
+        if !keyed.is_empty() {
+            return Err(bad(
+                cmd,
+                format!(
+                    "motion {} {} switch to `{name}`: change {} first",
+                    if keyed.len() == 1 { "study" } else { "studies" },
+                    keyed.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", "),
+                    if keyed.len() == 1 { "it" } else { "them" }
+                ),
+            ));
         }
         let t = &mut s.doc_mut().configs;
         let removed = t.rows.remove(i);
@@ -2005,6 +2020,22 @@ mod tests {
         assert!(err.contains("no body `KB (K:9)`"), "{err}");
     }
 
+    /// A row a motion study switches to is not deleted: a row made later under its name would be switched to.
+    #[test]
+    fn a_row_a_motion_study_switches_to_is_not_deleted() {
+        let mut s = Session::default();
+        run(&mut s, "config.row", json!({"name": "Closed"}));
+        run(&mut s, "config.row", json!({"name": "Open"}));
+        run(&mut s, "motion.study", json!({"name": "S", "steps": 10, "configs": [{"step": 0, "config": "Closed"}, {"step": 5, "config": "Open"}]}));
+        let e = s.execute("config.row", &json!({"name": "Open", "delete": true})).unwrap_err().to_string();
+        assert!(e.contains("motion study `S`") && e.contains("`Open`"), "{e}");
+        assert_eq!(s.doc.configs.rows.len(), 2);
+        let study = s.doc.assembly.studies[0].id;
+        run(&mut s, "motion.study", json!({"study": study, "configs": [{"step": 0, "config": "Closed"}]}));
+        run(&mut s, "config.row", json!({"name": "Open", "delete": true}));
+        assert_eq!(s.doc.configs.rows.len(), 1);
+    }
+
     fn run(s: &mut Session, id: &str, p: Value) -> Value {
         match s.execute(id, &p) {
             Ok(v) => v,
@@ -3501,7 +3532,7 @@ mod tests {
         run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "name": "B1"}));
         run(&mut s, "solid.box", json!({"corner": [20, 0, 0], "length": 10, "width": 10, "height": 10, "name": "B2"}));
         let f1 = run(&mut s, "timeline.group", json!({"name": "F1", "features": ["B1"]}))["group"].as_u64().unwrap();
-        let f2 = run(&mut s, "timeline.group", json!({"name": "F2", "features": ["B2"]}))["group"].as_u64().unwrap();
+        let f2 = super::ObjectId::from_json(&run(&mut s, "timeline.group", json!({"name": "F2", "features": ["B2"]}))["group"]).unwrap();
         run(&mut s, "config.configure", json!({"folders": [f1, f2]}));
         run(&mut s, "config.row", json!({"name": "R2", "values": {"F1": true, "F2": false}}));
 

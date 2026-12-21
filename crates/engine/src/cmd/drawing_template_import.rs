@@ -18,7 +18,7 @@ use serde_json::Value;
 use solidcraft_doc::drawing::note::{Anchor, CAP_MM, MAX_NOTES, Note};
 use solidcraft_doc::drawing::{self, Owner, SheetSketch, template};
 use solidcraft_doc::metadata;
-use solidcraft_geom::cell::{Content, Format, HAlign, Part, Source};
+use solidcraft_geom::cell::{Content, Format, HAlign, MAX_TEXT_BYTES, Part, Source};
 use solidcraft_geom::drawing_sheet::{Orientation, PaperSize, Sheet, SheetSize};
 use solidcraft_geom::title_block::{self, CellKind};
 use solidcraft_io::Geom2;
@@ -35,8 +35,6 @@ const IMPORT: &str = "drawing.template.import";
 const IMPORT_CONTRACT: TypedContract<ImportParams> = TypedContract::new();
 /// The most bytes of a path the command takes.
 const MAX_PATH_BYTES: usize = 4096;
-/// The most characters of one text the import keeps.
-const MAX_TEXT_CHARS: usize = 500;
 /// How close two ends must be to become one point, in millimetres.
 const JOIN_MM: f64 = 1e-6;
 /// Where an imported template's ids come from, so one file always gives the same template.
@@ -80,8 +78,10 @@ fn import(_s: &mut Session, p: &Value) -> Result<Value> {
         bad(IMPORT, format!("{}: the SVG gives its page no width and height or viewBox, so there is no sheet size to take", request.file))
     })?;
     let page = high - low;
-    let (geometry, fields) = solidcraft_io::read_svg_with_fields(&text).map_err(|e| bad(IMPORT, format!("{}: {e}", request.file)))?;
-    let imported = convert(&geometry, &fields, low)?;
+    let (geometry, fields, unread) = solidcraft_io::read_svg_with_fields(&text).map_err(|e| bad(IMPORT, format!("{}: {e}", request.file)))?;
+    let mut imported = convert(&geometry, &fields, low)?;
+    // The reader keeps a text's first run only: the characters after it are listed, not lost unsaid.
+    imported.skipped.extend(std::iter::repeat_n("text after its first run", unread));
     let (paper, standard) = paper(page);
     let size_mm = paper.size_mm().map_err(|e| bad(IMPORT, e.to_string()))?;
     let (curves, texts) = (imported.sketch.curves.len(), imported.notes.len());
@@ -256,9 +256,15 @@ fn convert(geometry: &[Geom2], fields: &[(usize, String)], low: Vec2) -> Result<
         match g {
             Geom2::Point(_) => skipped.push("point"),
             Geom2::Text { text, at, height, angle } => {
-                let text: String = text.chars().filter(|c| !c.is_control()).take(MAX_TEXT_CHARS).collect();
-                if text.trim().is_empty() {
+                let text: String = text.chars().filter(|c| !c.is_control()).collect();
+                let field = names.get(&i).map(|name| (*name).clone());
+                // A blank field is kept when it fills in from the drawing: a title block cell's or a property's.
+                let fills_in = field.as_deref().is_some_and(|name| cell_named(name).is_some() || property_named(name).is_some());
+                if text.trim().is_empty() && !fills_in {
                     skipped.push("empty text");
+                } else if text.len() > MAX_TEXT_BYTES {
+                    // Longer than a note may hold: skipped whole, never cut short.
+                    skipped.push("text over 4096 bytes");
                 } else if !CAP_MM.contains(height) {
                     skipped.push("text too small or large to print");
                 } else if angle.det_sin().abs() > 1e-6 || angle.det_cos() < 0.0 {
@@ -269,7 +275,7 @@ fn convert(geometry: &[Geom2], fields: &[(usize, String)], low: Vec2) -> Result<
                 } else {
                     // A note's place is level with the middle of its capitals, the file's is on the baseline.
                     let at = *at - low + Vec2::new(0.0, height / 2.0);
-                    notes.push(Words { at, cap_mm: *height, text, field: names.get(&i).map(|name| (*name).clone()) });
+                    notes.push(Words { at, cap_mm: *height, text, field });
                 }
             }
             line => lines.push(line.clone()),
