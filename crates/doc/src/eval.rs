@@ -40299,17 +40299,8 @@ mod named_face_lookup_tests {
             let sketch = solidcraft_sketch::Sketch::new();
             let id = doc.add_feature(FeatureKind::Sketch { plane: plane.clone(), sketch: sketch.clone() }, Some("Attached")).unwrap();
             let mut warning = None;
-            eval_sketch(
-                &doc,
-                &BTreeMap::new(),
-                doc.feature(id).unwrap(),
-                &plane,
-                &sketch,
-                &mut st,
-                &mut warning,
-                crate::project::LostNames::Fail,
-            )
-            .unwrap();
+            eval_sketch(&doc, &BTreeMap::new(), doc.feature(id).unwrap(), &plane, &sketch, &mut st, &mut warning, crate::project::LostNames::Fail)
+                .unwrap();
             assert_eq!(st.sketch(id).unwrap().plane, picked);
             assert_eq!(warning, None);
         }
