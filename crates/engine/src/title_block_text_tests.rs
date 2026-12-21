@@ -823,7 +823,7 @@ fn paper_cell_runs_on(s: &Session, sheet_idx: usize, name: &str) -> String {
     let anchor = Vec2::new(value_box.center().x, value_box.center().y - text.cap_mm / 2.0);
     runs(s, sheet.id)
         .into_iter()
-        .filter(|r| match text.align {
+        .filter(|r| match text.align.on_paper(false) {
             // The run's own width: a value too wide for its box is set smaller, so its width isn't the cell's cap's.
             solidcraft_geom::cell::HAlign::Centre => {
                 let own = r.glyphs.last().map_or(0.0, |g| g.x + g.advance);
@@ -997,7 +997,7 @@ fn a_box_narrower_than_the_ellipsis_draws_nothing_and_notes_it() {
     };
     let value_box = Aabb2 { min: Vec2::new(10.0, 10.0), max: Vec2::new(10.2, 14.0) };
     let mut notes = Vec::new();
-    let (lines, _) = value_lines(text, value_box, &fonts, "WWWWW", &mut notes).unwrap();
+    let (lines, _) = value_lines(text, value_box, &fonts, "WWWWW", false, &mut notes).unwrap();
     assert!(lines.lines.iter().all(|(t, _)| t.is_empty()), "{:?}", lines.lines);
     assert!(notes.contains(&Note::Fit(Warning::Width)) && notes.contains(&Note::Fit(Warning::Clipped)), "{notes:?}");
 }
@@ -1170,4 +1170,67 @@ fn a_label_too_wide_for_its_cell_stays_inside_it() {
         }
         assert_eq!(notes(&mut s, name), said, "{name}");
     }
+}
+
+/// Where the run `text` ends: its origin plus its width at `cap_mm`.
+fn end_of(runs: &[TextRun], text: &str, cap_mm: f64) -> f64 {
+    find(runs, text).origin.x + width(text, cap_mm)
+}
+
+/// In an Arabic or a Hebrew drawing the built-in block's words sit at their start, the right (#22084):
+/// each label ends at its cell's right padding, and a word value ends at its value box's right side.
+/// The numbers keep their side: the date of issue still starts at the left and the sheet stays
+/// centred. In English, and in a drawing with no direction of its own, the words start at the left
+/// as before. Only the side moves: the cells' boxes are where they were.
+#[test]
+fn an_arabic_or_hebrew_drawings_words_start_at_the_right_and_its_numbers_keep_their_side() {
+    crate::paper_words::install_test_catalogs();
+    let (mut s, sheet) = drawing();
+    typed(&mut s, json!({"title": "Bracket", "date_of_issue": "2026-12-21", "created_by": "C. W."}));
+    let boxes = |s: &Session| ["title", "date_of_issue", "sheet", "created_by"].map(|name| placed(s, name));
+    let english = boxes(&s);
+    for language in ["ar", "he-IL", "en", "qps-ploc"] {
+        run(&mut s, "drawing.set", json!({"language": language}));
+        let drawn = runs(&s, sheet);
+        let [title, date, sheet_cell, created] = boxes(&s);
+        assert_eq!([&title, &date, &sheet_cell, &created].map(|c| c.rect), english.each_ref().map(|c| c.rect), "{language}: the boxes stay");
+        let title_text = PaperText::built_in("drawing.paper.cell.title");
+        let label = crate::paper_words::resolve(language, &title_text);
+        let (at, b) = (title.label_at.unwrap(), title.value_box);
+        if solidcraft_geom::cell::right_to_left(language) {
+            assert!((end_of(&drawn, &label, 2.5) - b.max.x).abs() < 1e-9, "{language}: the label ends at the right");
+            assert!((end_of(&drawn, "Bracket", 5.0) - b.max.x).abs() < 1e-9, "{language}: the title ends at the right");
+            assert!((end_of(&drawn, "C. W.", 3.5) - created.value_box.max.x).abs() < 1e-9, "{language}: a name ends at the right");
+        } else {
+            near(find(&drawn, &label).origin, at);
+            assert!((find(&drawn, "Bracket").origin.x - b.min.x).abs() < 1e-9, "{language}: the title starts at the left");
+            assert!((find(&drawn, "C. W.").origin.x - created.value_box.min.x).abs() < 1e-9, "{language}");
+        }
+        assert!((find(&drawn, "2026-12-21").origin.x - date.value_box.min.x).abs() < 1e-9, "{language}: the date keeps the left");
+        let one = find(&drawn, "1/1");
+        assert!((one.origin.x + width("1/1", 3.5) / 2.0 - sheet_cell.value_box.center().x).abs() < 1e-9, "{language}: the sheet keeps the middle");
+    }
+}
+
+/// A block saved before starts (#22084), its labels with no side and its words at the left, opens as
+/// saved in an Arabic drawing: every label and value where it was in English. It saves back as it
+/// was read, and it is still the built-in block.
+#[test]
+fn a_block_saved_before_starts_keeps_its_words_at_the_left_in_arabic() {
+    crate::paper_words::install_test_catalogs();
+    let (mut s, sheet) = drawing();
+    let english = crate::paper_words::in_english(&solidcraft_geom::title_block::default_block());
+    let old = serde_json::to_string(&english).unwrap();
+    assert!(!old.contains("start") && !old.contains("\"end\""), "a block saved before starts: {old}");
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": serde_json::from_str::<Value>(&old).unwrap()}));
+    typed(&mut s, json!({"title": "Bracket"}));
+    let before = runs(&s, sheet);
+    run(&mut s, "drawing.set", json!({"language": "ar"}));
+    let after = runs(&s, sheet);
+    let language = placed(&s, "language").rect;
+    let others = |runs: Vec<TextRun>| runs.into_iter().filter(|r| !language.contains(r.origin)).collect::<Vec<_>>();
+    assert_eq!(others(after), others(before), "every run where it was");
+    let saved = s.drawing("test").unwrap().sheets[0].title_block.clone().unwrap();
+    assert_eq!(serde_json::to_string(&saved).unwrap(), old);
+    assert_eq!(crate::paper_words::in_english(&solidcraft_geom::title_block::default_block()), crate::paper_words::in_english(&saved));
 }

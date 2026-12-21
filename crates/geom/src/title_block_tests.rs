@@ -3,7 +3,7 @@ use serde_json::json;
 
 use super::*;
 use crate::bspline::tests::Lcg;
-use crate::cell::{DESCENDER_OF_CAP, Format, PADDING_MM, Part, Source, Warning, place_lines};
+use crate::cell::{CellAlign, DESCENDER_OF_CAP, Format, HAlign, PADDING_MM, Part, Source, Warning, place_lines};
 use crate::drawing_sheet::{DrawingBorderProfile, Orientation, PaperSize, Sheet, SheetSize};
 use crate::paper::{Item, ObjectKind};
 
@@ -15,7 +15,7 @@ fn field(source: Source, key: &str) -> Part {
     Part::Field { source, key: key.to_string(), format: Format::default() }
 }
 
-fn text(cap_mm: f64, align: HAlign, fit: Fit, parts: Vec<Part>) -> CellKind {
+fn text(cap_mm: f64, align: CellAlign, fit: Fit, parts: Vec<Part>) -> CellKind {
     CellKind::Text(TextCell { content: Content(parts), cap_mm, align, fit, image: None, mass_unit: None })
 }
 
@@ -88,28 +88,35 @@ fn the_compact_block_is_the_old_built_in_block() {
     let sheet = vec![field(Source::Sheet, "number"), Part::Text("/".into()), field(Source::Sheet, "count")];
     // Each cell as `default_block` wrote it before the row came in: name, rectangle, label, the text
     // it reads (none: empty), its cap height and its alignment.
-    let old: [(&str, [f64; 4], &str, Option<Vec<Part>>, f64, HAlign); 12] = [
-        ("title", [-180.0, 0.0, -68.0, 14.0], "Title", Some(vec![field(Source::Component, "name")]), 5.0, HAlign::Left),
-        ("identification_number", [-68.0, 0.0, 0.0, 14.0], "Identification number", Some(vec![field(Source::Drawing, "number")]), 5.0, HAlign::Left),
-        ("created_by", [-180.0, 14.0, -121.0, 24.0], "Created by", Some(vec![field(Source::Revision, "designer")]), 3.5, HAlign::Left),
-        ("approved_by", [-121.0, 14.0, -62.0, 24.0], "Approved by", Some(vec![field(Source::Revision, "checker")]), 3.5, HAlign::Left),
-        ("date_of_issue", [-62.0, 14.0, -30.0, 24.0], "Date of issue", Some(vec![field(Source::Revision, "date")]), 3.5, HAlign::Left),
-        ("sheet", [-30.0, 14.0, 0.0, 24.0], "Sheet", Some(sheet), 3.5, HAlign::Centre),
-        ("material", [-180.0, 24.0, -100.0, 34.0], "Material", Some(vec![field(Source::Component, "material")]), 3.5, HAlign::Left),
+    let old: [(&str, [f64; 4], &str, Option<Vec<Part>>, f64, CellAlign); 12] = [
+        ("title", [-180.0, 0.0, -68.0, 14.0], "Title", Some(vec![field(Source::Component, "name")]), 5.0, CellAlign::Start),
+        (
+            "identification_number",
+            [-68.0, 0.0, 0.0, 14.0],
+            "Identification number",
+            Some(vec![field(Source::Drawing, "number")]),
+            5.0,
+            CellAlign::Left,
+        ),
+        ("created_by", [-180.0, 14.0, -121.0, 24.0], "Created by", Some(vec![field(Source::Revision, "designer")]), 3.5, CellAlign::Start),
+        ("approved_by", [-121.0, 14.0, -62.0, 24.0], "Approved by", Some(vec![field(Source::Revision, "checker")]), 3.5, CellAlign::Start),
+        ("date_of_issue", [-62.0, 14.0, -30.0, 24.0], "Date of issue", Some(vec![field(Source::Revision, "date")]), 3.5, CellAlign::Left),
+        ("sheet", [-30.0, 14.0, 0.0, 24.0], "Sheet", Some(sheet), 3.5, CellAlign::Centre),
+        ("material", [-180.0, 24.0, -100.0, 34.0], "Material", Some(vec![field(Source::Component, "material")]), 3.5, CellAlign::Start),
         // The part's `finish` key, which shows a free property of that name when the part has no finish
         // of its own, so a design from before shows the same text (#20114).
-        ("finish", [-100.0, 24.0, -30.0, 34.0], "Finish", Some(vec![field(Source::Component, "finish")]), 3.5, HAlign::Left),
-        ("mass", [-30.0, 24.0, 0.0, 34.0], "Mass", Some(vec![field(Source::Component, "mass")]), 3.5, HAlign::Centre),
-        ("legal_owner", [-180.0, 34.0, -100.0, 49.0], "Legal owner", Some(vec![field(Source::Drawing, "organization")]), 3.5, HAlign::Left),
-        ("general_tolerances", [-100.0, 34.0, -30.0, 49.0], "General tolerances", Some(Vec::new()), 2.5, HAlign::Left),
-        ("projection", [-30.0, 34.0, 0.0, 49.0], "Projection", None, 0.0, HAlign::Left),
+        ("finish", [-100.0, 24.0, -30.0, 34.0], "Finish", Some(vec![field(Source::Component, "finish")]), 3.5, CellAlign::Start),
+        ("mass", [-30.0, 24.0, 0.0, 34.0], "Mass", Some(vec![field(Source::Component, "mass")]), 3.5, CellAlign::Centre),
+        ("legal_owner", [-180.0, 34.0, -100.0, 49.0], "Legal owner", Some(vec![field(Source::Drawing, "organization")]), 3.5, CellAlign::Start),
+        ("general_tolerances", [-100.0, 34.0, -30.0, 49.0], "General tolerances", Some(Vec::new()), 2.5, CellAlign::Start),
+        ("projection", [-30.0, 34.0, 0.0, 49.0], "Projection", None, 0.0, CellAlign::Left),
     ];
     assert_eq!((compact.size_mm, compact.outline_line_mm, compact.cell_line_mm, compact.cells.len()), (Vec2::new(180.0, 49.0), 0.7, 0.35, 12));
     for (cell, (name, rect_mm, label, content, cap_mm, align)) in compact.cells.iter().zip(old) {
         assert_eq!((cell.name.as_str(), cell.rect_mm), (name, rect_mm));
         // Its label is the built-in message named after it, which prints `label` in English.
         let built_in = PaperText::built_in(&format!("drawing.paper.cell.{name}"));
-        assert_eq!(cell.label, Some(Label { text: built_in, cap_mm: 2.5 }), "{name}: {label}");
+        assert_eq!(cell.label, Some(Label { text: built_in, cap_mm: 2.5, align: CellAlign::Start }), "{name}: {label}");
         match (&cell.kind, content) {
             (CellKind::Text(text), Some(content)) => assert_eq!((&text.content.0, text.cap_mm, text.align), (&content, cap_mm, align), "{name}"),
             (CellKind::ProjectionSymbol, None) => {}
@@ -342,7 +349,7 @@ fn the_wrapped_cells_hold_the_lines_the_plan_gives_them() {
         let i = block.cells.iter().position(|c| c.name == name).unwrap();
         let text = text_of(&block.cells[i]);
         let pitch = text.cap_mm * 2355.0 / 1409.0;
-        let place = |n| place_lines(layout.cells[i].value_box, n, text.cap_mm, pitch, text.align, text.fit.wrap).unwrap();
+        let place = |n| place_lines(layout.cells[i].value_box, n, text.cap_mm, pitch, text.align.on_paper(false), text.fit.wrap).unwrap();
         // From the value box's top, 54.325 mm up the sheet: under the 0.7 mm outline's inner edge.
         let (at, warning) = place(lines);
         assert!(at.dist(Vec2::new(layout.cells[i].value_box.min.x, 54.325 - text.cap_mm)) < 1e-9 && warning.is_none(), "{name}: {at:?}");
@@ -360,9 +367,12 @@ fn hostile_definitions_are_refused() {
     };
     let named = |name: &'static str| move |b: &mut TitleBlock| b.cells[0].name = name.into();
     let at = |rect_mm: [f64; 4]| move |b: &mut TitleBlock| b.cells[0].rect_mm = rect_mm;
-    let label_cap = |cap_mm: f64| move |b: &mut TitleBlock| b.cells[0].label = Some(Label { text: PaperText::typed("Title"), cap_mm });
-    let label_text = |text: String| move |b: &mut TitleBlock| b.cells[0].label = Some(Label { text: PaperText::typed(text.clone()), cap_mm: 2.5 });
-    let value_cap = |cap_mm: f64| move |b: &mut TitleBlock| b.cells[0].kind = text(cap_mm, HAlign::Left, Fit::default(), vec![]);
+    let label_cap =
+        |cap_mm: f64| move |b: &mut TitleBlock| b.cells[0].label = Some(Label { text: PaperText::typed("Title"), cap_mm, align: CellAlign::Left });
+    let label_text = |text: String| {
+        move |b: &mut TitleBlock| b.cells[0].label = Some(Label { text: PaperText::typed(text.clone()), cap_mm: 2.5, align: CellAlign::Left })
+    };
+    let value_cap = |cap_mm: f64| move |b: &mut TitleBlock| b.cells[0].kind = text(cap_mm, CellAlign::Left, Fit::default(), vec![]);
     let mut cases: Vec<(TitleBlock, &str)> = Vec::new();
     for side in [0.999, 1000.001, 0.0, -180.0, f64::NAN, f64::INFINITY] {
         cases.push((with(&|b| b.size_mm.x = side), "each side of a title block is 1 to 1000 mm"));
@@ -406,23 +416,26 @@ fn hostile_definitions_are_refused() {
     // A label saved as a built-in message whose id no message could have.
     let message = "a built-in message's id is lowercase letters, digits, underscores and dots, at most 128 in all";
     for id in ["".to_string(), "Drawing.paper.cell.title".into(), "drawing paper".into(), "1.cell".into(), "a".repeat(129)] {
-        cases.push((with(&|b| b.cells[0].label = Some(Label { text: PaperText::built_in(&id), cap_mm: 2.5 })), message));
+        cases.push((with(&|b| b.cells[0].label = Some(Label { text: PaperText::built_in(&id), cap_mm: 2.5, align: CellAlign::Left })), message));
     }
     // A 14 mm cell under a 12 mm label, a 2 mm wide cell, a symbol under a label filling its cell:
     // the projection cell is 14.65 mm high inside its lines (a cell line above it, no longer the outline), so a label of
     // 11.65 leaves no room. Above a 5.4 mm label its value box is less than the smallest symbol's 6.25 mm, and the cell
     // 16.275 mm wide holds a box less than its 13.75 mm.
     let symbol = "a projection symbol's cell has room for its smallest size, 13.75 x 6.25 mm";
-    cases.push((with(&|b| b.cells[11].label = Some(Label { text: PaperText::typed("Projection"), cap_mm: 5.4 + 1e-9 })), symbol));
+    cases.push((
+        with(&|b| b.cells[11].label = Some(Label { text: PaperText::typed("Projection"), cap_mm: 5.4 + 1e-9, align: CellAlign::Left })),
+        symbol,
+    ));
     cases.push((with(&|b| b.cells[11].rect_mm[0] = -16.275 + 1e-9), symbol));
     cases.push((with(&label_cap(12.0)), "a cell has room for its value below its label"));
     cases.push((
-        with(&|b| b.cells[11].label = Some(Label { text: PaperText::typed("Projection"), cap_mm: 11.65 + 1e-9 })),
+        with(&|b| b.cells[11].label = Some(Label { text: PaperText::typed("Projection"), cap_mm: 11.65 + 1e-9, align: CellAlign::Left })),
         "a cell has room for its value below its label",
     ));
     cases.push((with(&at([-180.0, 0.0, -178.0, 14.0])), "a cell has room for its value below its label"));
     cases.push((
-        with(&|b| b.cells[11].label = Some(Label { text: PaperText::typed("Projection"), cap_mm: 17.0 })),
+        with(&|b| b.cells[11].label = Some(Label { text: PaperText::typed("Projection"), cap_mm: 17.0, align: CellAlign::Left })),
         "a cell has room for its value below its label",
     ));
     // The title's value box is 7.975 mm high inside its lines. A line filling it has its descenders
@@ -434,24 +447,24 @@ fn hostile_definitions_are_refused() {
     }
     // The cell content's own rule, under this module's name.
     cases.push((
-        with(&|b| b.cells[0].kind = text(5.0, HAlign::Left, Fit::default(), vec![Part::Text(String::new()); 65])),
+        with(&|b| b.cells[0].kind = text(5.0, CellAlign::Left, Fit::default(), vec![Part::Text(String::new()); 65])),
         "a cell has at most 64 parts",
     ));
     let control = vec![Part::Text("a\u{0}".into())];
     cases.push((
-        with(&|b| b.cells[0].kind = text(5.0, HAlign::Left, Fit::default(), control.clone())),
+        with(&|b| b.cells[0].kind = text(5.0, CellAlign::Left, Fit::default(), control.clone())),
         "a cell's text has no control character but a line break",
     ));
     // A sheet table's row source, which a title block doesn't have, even beside other parts.
     let row = vec![field(Source::Component, "name"), Part::Text(" ".into()), field(Source::Row, "item")];
-    cases.push((with(&|b| b.cells[0].kind = text(5.0, HAlign::Left, Fit::default(), row.clone())), "a title block's cells have no row to read"));
+    cases.push((with(&|b| b.cells[0].kind = text(5.0, CellAlign::Left, Fit::default(), row.clone())), "a title block's cells have no row to read"));
     // A unit on a field, which a title block would drop.
     let mut grams = field(Source::Component, "mass");
     if let Part::Field { format, .. } = &mut grams {
         format.unit = Some("g".into());
     }
     cases.push((
-        with(&|b| b.cells[0].kind = text(5.0, HAlign::Left, Fit::default(), vec![grams.clone()])),
+        with(&|b| b.cells[0].kind = text(5.0, CellAlign::Left, Fit::default(), vec![grams.clone()])),
         "a title block's field is shown as its source gives it",
     ));
     let many = |n: usize| {
@@ -459,7 +472,7 @@ fn hostile_definitions_are_refused() {
             name: format!("c{i}"),
             rect_mm: [-10.0 * (i + 1) as f64, 0.0, -10.0 * i as f64, 10.0],
             label: None,
-            kind: text(1.0, HAlign::Left, Fit::default(), vec![]),
+            kind: text(1.0, CellAlign::Left, Fit::default(), vec![]),
         };
         TitleBlock { size_mm: Vec2::new(1000.0, 10.0), outline_line_mm: 0.7, cell_line_mm: 0.35, cells: (0..n).map(cell).collect() }
     };
@@ -480,9 +493,9 @@ fn hostile_definitions_are_refused() {
         with(&named("title_2")),
         with(&named(longest)),
         with(&value_cap(title_most - 1e-6)),
-        with(&|b| b.cells[11].label = Some(Label { text: PaperText::typed("Projection"), cap_mm: 4.125 - 1e-9 })),
+        with(&|b| b.cells[11].label = Some(Label { text: PaperText::typed("Projection"), cap_mm: 4.125 - 1e-9, align: CellAlign::Left })),
         with(&|b| b.cells[11].rect_mm[0] = -17.925 - 1e-9),
-        with(&|b| b.cells[11].label = Some(Label { text: PaperText::typed("Projection"), cap_mm: 5.4 - 1e-9 })),
+        with(&|b| b.cells[11].label = Some(Label { text: PaperText::typed("Projection"), cap_mm: 5.4 - 1e-9, align: CellAlign::Left })),
         with(&|b| b.cells[11].rect_mm[0] = -16.275 - 1e-9),
         with(&label_text("a".repeat(4096))),
         with(&|b| b.cells[0].label = None),
@@ -503,7 +516,7 @@ fn a_block_round_trips_through_json_and_unknown_fields_are_refused() {
         json!({
             "name": "sheet",
             "rect_mm": [-30.0, 14.0, 0.0, 24.0],
-            "label": {"text": {"message": "drawing.paper.cell.sheet"}, "cap_mm": 2.5},
+            "label": {"text": {"message": "drawing.paper.cell.sheet"}, "cap_mm": 2.5, "align": "start"},
             "kind": {"text": {
                 "content": [
                     {"field": {"source": "sheet", "key": "number", "format": {"unit": null, "decimals": null}}},
@@ -526,7 +539,7 @@ fn a_block_round_trips_through_json_and_unknown_fields_are_refused() {
     }
     plain["cells"][0].as_object_mut().unwrap().remove("label");
     let plain = read(plain).unwrap();
-    assert_eq!((plain.cells[0].label.clone(), text_of(&plain.cells[0]).align, text_of(&plain.cells[0]).fit), (None, HAlign::Left, Fit::default()));
+    assert_eq!((plain.cells[0].label.clone(), text_of(&plain.cells[0]).align, text_of(&plain.cells[0]).fit), (None, CellAlign::Left, Fit::default()));
     for at in ["", "/cells/0", "/cells/0/label", "/cells/0/kind/text", "/cells/0/kind/text/fit"] {
         let mut v = value.clone();
         v.pointer_mut(at).unwrap()["scale"] = json!(1);
@@ -585,7 +598,7 @@ fn fuzzed_definitions_never_panic_and_an_accepted_one_lays_out_inside_its_outlin
                         text.cap_mm += n;
                     }
                 }
-                4 => cell.label = Some(Label { text: PaperText::typed("x"), cap_mm: n }),
+                4 => cell.label = Some(Label { text: PaperText::typed("x"), cap_mm: n, align: CellAlign::Left }),
                 k => cell.rect_mm[(k + i) % 4] += n,
             }
         }
@@ -614,7 +627,7 @@ fn fuzzed_definitions_never_panic_and_an_accepted_one_lays_out_inside_its_outlin
             }
             match &cell.kind {
                 CellKind::Text(text) => {
-                    let (_, warning) = place_lines(placed.value_box, 1, text.cap_mm, text.cap_mm * 1.6, text.align, false).unwrap();
+                    let (_, warning) = place_lines(placed.value_box, 1, text.cap_mm, text.cap_mm * 1.6, text.align.on_paper(false), false).unwrap();
                     assert_eq!((warning, placed.symbol_mm), (None, None), "{}", cell.name);
                 }
                 CellKind::ProjectionSymbol => assert_eq!(placed.symbol_mm, symbol_size(room), "{room:?}"),
@@ -779,7 +792,7 @@ fn the_built_in_blocks_projection_cell_holds_the_3_5_mm_symbol() {
 fn a_cell_with_the_old_smallest_room_still_holds_a_symbol() {
     // The built-in block's projection cell cut to 17.925 mm wide under a 4.3 mm label.
     let mut block = default_block();
-    block.cells[11].label = Some(Label { text: PaperText::typed("Projection"), cap_mm: 4.3 });
+    block.cells[11].label = Some(Label { text: PaperText::typed("Projection"), cap_mm: 4.3, align: CellAlign::Left });
     block.cells[11].rect_mm[0] = -17.925;
     block.validate().unwrap();
     let layout = block.layout(&iso(PaperSize::A3, Orientation::Landscape)).unwrap();

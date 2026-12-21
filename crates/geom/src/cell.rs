@@ -124,6 +124,61 @@ pub enum HAlign {
     Right,
 }
 
+/// Where a title block cell's or a table column's lines, or a cell's label, sit across their box as
+/// saved: a side of the paper, or the side the drawing's words start or end on (#22084), which
+/// [`CellAlign::on_paper`] turns into a side of the paper by the drawing's language. Words start at
+/// the left in a left-to-right language and at the right in Arabic or Hebrew; numbers keep a side
+/// of their own. Left when not given, as before there was a start.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CellAlign {
+    #[default]
+    Left,
+    Centre,
+    Right,
+    Start,
+    End,
+}
+
+impl CellAlign {
+    /// The side of the paper it sits on in a drawing whose words run right to left or not: the one
+    /// rule for every cell, column and label. A start is the left in a left-to-right drawing and the
+    /// right in a right-to-left one, an end the other side; a side of the paper stays.
+    pub fn on_paper(self, right_to_left: bool) -> HAlign {
+        match (self, right_to_left) {
+            (Self::Left, _) | (Self::Start, false) | (Self::End, true) => HAlign::Left,
+            (Self::Centre, _) => HAlign::Centre,
+            (Self::Right, _) | (Self::Start, true) | (Self::End, false) => HAlign::Right,
+        }
+    }
+
+    /// Left, saved as nothing where a field may leave it out.
+    pub fn is_left(&self) -> bool {
+        *self == Self::Left
+    }
+}
+
+/// A side of the paper, saved as that side.
+impl From<HAlign> for CellAlign {
+    fn from(side: HAlign) -> Self {
+        match side {
+            HAlign::Left => Self::Left,
+            HAlign::Centre => Self::Centre,
+            HAlign::Right => Self::Right,
+        }
+    }
+}
+
+/// Whether a drawing in `language`, a BCP 47 tag, writes its words right to left: Arabic, Hebrew
+/// and the other languages written in those scripts or Thaana, by the tag's language subtag in any
+/// case (`ar-EG`, `HE`, and `iw`, Hebrew's older code). Anything else, an empty or unknown tag
+/// included, runs left to right.
+pub fn right_to_left(language: &str) -> bool {
+    const RIGHT_TO_LEFT: &[&str] = &["ar", "arc", "ckb", "dv", "fa", "he", "iw", "ps", "sd", "ug", "ur", "yi", "syr"];
+    let base = language.split(['-', '_']).next().unwrap_or_default();
+    RIGHT_TO_LEFT.iter().any(|tag| base.eq_ignore_ascii_case(tag))
+}
+
 /// The projection a drawing's views use, first or third angle (ISO 5456-2): the value of
 /// `drawing.projection`, which the views and the title block's symbol both read. Third angle when
 /// nothing chooses (a template or a preference may).

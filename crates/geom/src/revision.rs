@@ -25,7 +25,7 @@ use std::collections::{BTreeSet, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::cell::{self, Content, HAlign, PaperText, Part, Source, check_label, check_text};
+use crate::cell::{self, CellAlign, Content, PaperText, Part, Source, check_label, check_text};
 use crate::drawing_view::is_paper_coordinate;
 use crate::table::{self, Column, Heading, RowKind, Table};
 
@@ -427,7 +427,8 @@ pub fn table() -> Table {
         heading: PaperText::typed(f.heading()),
         content: Content(vec![Part::Field { source: Source::Row, key: f.key().to_string(), format: cell::Format::default() }]),
         width_mm: None,
-        align: HAlign::Left,
+        // Words at their start side (#22084), the revision and the date at the left.
+        align: if matches!(f, Field::Description | Field::Designer | Field::Checker) { CellAlign::Start } else { CellAlign::Left },
         printed: true,
     };
     Table {

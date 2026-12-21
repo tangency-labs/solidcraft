@@ -99,7 +99,8 @@ pub(crate) fn place(s: &Session, d: &Drawing, record: &SheetTable, space: Aabb2,
     let table = &record.table;
     let words = Words::default();
     let measure = |text: &str, cap_mm: f64| words.width(lettering, text, cap_mm);
-    let laid = |corner| table.layout(&rows, corner, &measure, &|heading| crate::paper_words::resolve(&d.language, heading));
+    let right_to_left = solidcraft_geom::cell::right_to_left(&d.language);
+    let laid = |corner| table.layout_in(&rows, corner, &measure, &|heading| crate::paper_words::resolve(&d.language, heading), right_to_left);
     let sized = laid(Vec2::ZERO).map_err(|e| Unplaced::Failed(e.to_string()))?;
     let corner = corner_of(record.place, table.heading, sized.outline.size(), space);
     let layout = laid(corner).map_err(|e| Unplaced::Failed(e.to_string()))?;

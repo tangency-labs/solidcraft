@@ -390,7 +390,7 @@ fn a_tables_words_stand_where_their_cells_say() {
     let table = id_of(&run(&mut s, ADD, json!({"sheet": ids::encode(sheet), "kind": "parts_list"})));
     let mut words = 0;
     for (align, along) in [(HAlign::Left, 0.0), (HAlign::Centre, 0.5), (HAlign::Right, 1.0)] {
-        put_table(&mut s, table, |record| record.table.columns.iter_mut().for_each(|column| column.align = align));
+        put_table(&mut s, table, |record| record.table.columns.iter_mut().for_each(|column| column.align = align.into()));
         let d = s.drawing("test").unwrap().clone();
         let scene = crate::drawing_scene::build(&s, &d, sheet).unwrap().scene;
         let lettering = PaperFonts::new(&d.font, &d.language, true);

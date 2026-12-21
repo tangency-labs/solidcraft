@@ -14,7 +14,7 @@
 //! listed by id.
 
 use serde::{Deserialize, Serialize};
-use solidcraft_geom::cell::{Content, Format, HAlign, PaperText, Part, Source};
+use solidcraft_geom::cell::{CellAlign, Content, Format, PaperText, Part, Source};
 use solidcraft_geom::drawing_view::is_paper_coordinate;
 use solidcraft_geom::paper::MAX_SIDE_MM;
 use solidcraft_geom::table::{self, BALLOONED, Column, Filter, Heading, Table};
@@ -253,20 +253,20 @@ impl Kind {
     pub fn default_table(&self) -> Table {
         let columns = match self {
             Kind::PartsList(_) => vec![
-                column("item", HAlign::Centre),
-                column("quantity", HAlign::Centre),
-                column("name", HAlign::Left),
-                column("description", HAlign::Left),
-                column("material", HAlign::Left),
-                column("mass", HAlign::Right),
-                Column { printed: false, ..column(BALLOONED, HAlign::Centre) },
+                column("item", CellAlign::Centre),
+                column("quantity", CellAlign::Centre),
+                column("name", CellAlign::Start),
+                column("description", CellAlign::Start),
+                column("material", CellAlign::Start),
+                column("mass", CellAlign::Right),
+                Column { printed: false, ..column(BALLOONED, CellAlign::Centre) },
             ],
             Kind::Revision => vec![
-                column("revision", HAlign::Centre),
-                column("description", HAlign::Left),
-                column("designer", HAlign::Left),
-                column("checker", HAlign::Left),
-                column("date", HAlign::Left),
+                column("revision", CellAlign::Centre),
+                column("description", CellAlign::Start),
+                column("designer", CellAlign::Start),
+                column("checker", CellAlign::Start),
+                column("date", CellAlign::Left),
             ],
         };
         Table {
@@ -292,7 +292,7 @@ impl Kind {
     }
 }
 
-fn column(key: &str, align: HAlign) -> Column {
+fn column(key: &str, align: CellAlign) -> Column {
     let content = Content(vec![Part::Field { source: Source::Row, key: key.into(), format: Format::default() }]);
     let heading = PaperText::built_in(&format!("drawing.paper.heading.{key}"));
     Column { name: key.into(), heading, content, width_mm: None, align, printed: true }

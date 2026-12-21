@@ -21,7 +21,7 @@ use solidcraft_doc::Document;
 use solidcraft_doc::bom::{Mass, Tree};
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::fields::{Component, Documented, SHEET_METAL, SheetBody, SheetMetal, Values};
-use solidcraft_geom::cell::{Content, HAlign, Part, Source, Warning, place_lines};
+use solidcraft_geom::cell::{Content, HAlign, Part, Source, Warning, place_lines, right_to_left};
 use solidcraft_geom::drawing_sheet::{LabelAlign, SheetLayout};
 use solidcraft_geom::paper::text::{Font, TextRun};
 use solidcraft_geom::title_block::{CellKind, MassUnit, TextCell, TitleBlock, TitleBlockLayout};
@@ -268,9 +268,11 @@ fn format_mass(grams: f64, unit: MassUnit) -> String {
 
 /// `block`'s labels, built-in ones in the drawing's `language` ([`crate::paper_words`]), and its text
 /// cells' values as `shown` gives them, measured in the drawing's lettering (`fonts`) where `layout`
-/// places them.
+/// places them. A label or a value at its start or end side sits by the language's direction
+/// (#22084): at the right in Arabic or Hebrew.
 pub fn lay(block: &TitleBlock, layout: &TitleBlockLayout, fonts: &PaperFonts, shown: &[CellText], language: &str) -> Laid {
     let mut out = Laid::default();
+    let right_to_left = right_to_left(language);
     for (cell, placed) in block.cells.iter().zip(&layout.cells) {
         let mut notes = Vec::new();
         let label = cell.label.as_ref().zip(placed.label_at);
@@ -278,10 +280,17 @@ pub fn lay(block: &TitleBlock, layout: &TitleBlockLayout, fonts: &PaperFonts, sh
         let width = placed.value_box.size().x;
         let label = label.map(|(label, at)| {
             let text = crate::paper_words::resolve(language, &label.text);
-            label_lines(&text, label.cap_mm, width, fonts, &mut notes).map(|lines| (lines, at))
+            // The layout's place is a left label's start: a centred or a right one is across that width.
+            let side = label.align.on_paper(right_to_left);
+            let across = match side {
+                HAlign::Left => 0.0,
+                HAlign::Centre => width / 2.0,
+                HAlign::Right => width,
+            };
+            label_lines(&text, label.cap_mm, width, side, fonts, &mut notes).map(|lines| (lines, at + Vec2::new(across, 0.0)))
         });
         let value = match (&cell.kind, shown.iter().find(|shown| shown.name == cell.name)) {
-            (CellKind::Text(text), Some(value)) => Some(value_lines(text, placed.value_box, fonts, &value.text, &mut notes)),
+            (CellKind::Text(text), Some(value)) => Some(value_lines(text, placed.value_box, fonts, &value.text, right_to_left, &mut notes)),
             _ => None,
         };
         for text in [label, value].into_iter().flatten() {
@@ -318,15 +327,19 @@ fn least_cap(cap_mm: f64) -> f64 {
 /// they fit the box ([`broken_to_fit`]); otherwise it is clipped to the box with [`ELLIPSIS`], so
 /// no ink reaches past the box (its first baseline stays where the cell's own size puts it). A
 /// value set smaller or clipped is added to `notes` as [`Warning::Width`], and a clipped one as
-/// [`Warning::Clipped`] too. What else doesn't fit is added to `notes`.
-fn value_lines(text: &TextCell, value_box: Aabb2, fonts: &PaperFonts, value: &str, notes: &mut Vec<Note>) -> Result<(PaperLines, Vec2), SketchError> {
+/// [`Warning::Clipped`] too. What else doesn't fit is added to `notes`. A value at its start or end
+/// side sits by the drawing's direction, `right_to_left`.
+pub(crate) fn value_lines(
+    text: &TextCell,
+    value_box: Aabb2,
+    fonts: &PaperFonts,
+    value: &str,
+    right_to_left: bool,
+    notes: &mut Vec<Note>,
+) -> Result<(PaperLines, Vec2), SketchError> {
     let width = value_box.size().x;
-    let align = match text.align {
-        HAlign::Left => TextAlign::Left,
-        HAlign::Centre => TextAlign::Center,
-        HAlign::Right => TextAlign::Right,
-    };
-    let style = TextStyle { align, ..TextStyle::default() };
+    let side = text.align.on_paper(right_to_left);
+    let style = TextStyle { align: text_align(side), ..TextStyle::default() };
     let wrap = text.fit.wrap.then_some(width);
     let mut cap = text.cap_mm;
     let mut lines = fonts.lines(value, cap, wrap, &style)?;
@@ -336,7 +349,7 @@ fn value_lines(text: &TextCell, value_box: Aabb2, fonts: &PaperFonts, value: &st
         lines = fonts.lines(value, cap, wrap, &style)?;
         if widest(&lines) > width + EPS
             && !text.fit.wrap
-            && let Some((broken, broken_cap, at)) = broken_to_fit(text, value_box, fonts, value, &style)?
+            && let Some((broken, broken_cap, at)) = broken_to_fit(text, value_box, fonts, value, side, &style)?
         {
             if broken_cap < text.cap_mm - EPS {
                 notes.push(Note::Fit(Warning::Width));
@@ -349,10 +362,19 @@ fn value_lines(text: &TextCell, value_box: Aabb2, fonts: &PaperFonts, value: &st
             notes.push(Note::Fit(Warning::Clipped));
         }
     }
-    let (at, height) = place_lines(value_box, lines.lines.len(), text.cap_mm, lines.pitch, text.align, text.fit.wrap)
-        .map_err(|e| SketchError::Invalid(e.to_string()))?;
+    let (at, height) =
+        place_lines(value_box, lines.lines.len(), text.cap_mm, lines.pitch, side, text.fit.wrap).map_err(|e| SketchError::Invalid(e.to_string()))?;
     notes.extend(height.map(Note::Fit));
     Ok((lines, at))
+}
+
+/// How lines stand on `side`'s anchor: from it at the left, round it in the middle, up to it at the right.
+fn text_align(side: HAlign) -> TextAlign {
+    match side {
+        HAlign::Left => TextAlign::Left,
+        HAlign::Centre => TextAlign::Center,
+        HAlign::Right => TextAlign::Right,
+    }
 }
 
 /// The widest of `lines`, in millimetres.
@@ -392,8 +414,8 @@ fn clipped(text: &str, cap: f64, wrap: Option<f64>, width: f64, fonts: &PaperFon
 /// set smaller down to [`least_cap`], and past that clipped with [`ELLIPSIS`], so no ink reaches
 /// past the cell. Either is added to `notes` as [`Warning::Width`], a clipped one as
 /// [`Warning::Clipped`] too.
-fn label_lines(text: &str, cap_mm: f64, width: f64, fonts: &PaperFonts, notes: &mut Vec<Note>) -> Result<PaperLines, SketchError> {
-    let style = TextStyle::default();
+fn label_lines(text: &str, cap_mm: f64, width: f64, side: HAlign, fonts: &PaperFonts, notes: &mut Vec<Note>) -> Result<PaperLines, SketchError> {
+    let style = TextStyle { align: text_align(side), ..TextStyle::default() };
     let mut lines = fonts.lines(text, cap_mm, None, &style)?;
     if widest(&lines) > width + EPS {
         notes.push(Note::Fit(Warning::Width));
@@ -419,6 +441,7 @@ fn broken_to_fit(
     value_box: Aabb2,
     fonts: &PaperFonts,
     value: &str,
+    side: HAlign,
     style: &TextStyle,
 ) -> Result<Option<(PaperLines, f64, Vec2)>, SketchError> {
     let width = value_box.size().x;
@@ -429,7 +452,7 @@ fn broken_to_fit(
         let lines = fonts.lines(value, cap, Some(width), style)?;
         if lines.lines.iter().all(|(_, w)| *w <= width + EPS) {
             let (at, height) =
-                place_lines(value_box, lines.lines.len(), cap, lines.pitch, text.align, true).map_err(|e| SketchError::Invalid(e.to_string()))?;
+                place_lines(value_box, lines.lines.len(), cap, lines.pitch, side, true).map_err(|e| SketchError::Invalid(e.to_string()))?;
             if height.is_none() {
                 return Ok(Some((lines, cap, at)));
             }

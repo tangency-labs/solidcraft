@@ -386,3 +386,37 @@ fn the_tables_cap_holds() {
     d.tables.reverse();
     assert!(d.validate().unwrap_err().to_string().contains("by id"));
 }
+
+/// A new parts list's and revision table's word columns sit at their start (#22084), so they read
+/// from the right in Arabic or Hebrew; their number columns keep their side of the paper: the item,
+/// the quantity and the revision in the middle, the mass at the right and the date at the left.
+#[test]
+fn the_built_in_tables_start_their_words_and_keep_their_numbers_side() {
+    use solidcraft_geom::cell::CellAlign::{Centre, Left, Right, Start};
+    let sides = |kind: Kind| kind.default_table().columns.into_iter().map(|c| (c.name, c.align)).collect::<Vec<_>>();
+    let named = |list: &[(&str, solidcraft_geom::cell::CellAlign)]| list.iter().map(|(n, a)| (n.to_string(), *a)).collect::<Vec<_>>();
+    assert_eq!(
+        sides(Kind::PartsList(PartsList {
+            of: SheetComponent { source: 1, component: 0 },
+            view: View::default(),
+            group: Group::default(),
+            fold: false,
+            purchased_contents: false,
+            mass: MassFormat::default(),
+            hardware: false,
+        })),
+        named(&[
+            ("item", Centre),
+            ("quantity", Centre),
+            ("name", Start),
+            ("description", Start),
+            ("material", Start),
+            ("mass", Right),
+            (BALLOONED, Centre)
+        ])
+    );
+    assert_eq!(
+        sides(Kind::Revision),
+        named(&[("revision", Centre), ("description", Start), ("designer", Start), ("checker", Start), ("date", Left)])
+    );
+}

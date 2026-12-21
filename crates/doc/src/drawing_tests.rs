@@ -468,7 +468,7 @@ fn full_block() -> TitleBlock {
         let value = TextCell {
             content: Content(vec![Part::Text("-".into())]),
             cap_mm: 2.5,
-            align: HAlign::Left,
+            align: HAlign::Left.into(),
             fit: Fit::default(),
             image: None,
             mass_unit: None,
@@ -2542,7 +2542,11 @@ fn a_drawing_saved_with_the_old_smallest_symbol_cell_opens() {
     let mut block = solidcraft_geom::title_block::default_block();
     let cell = &mut block.cells[11];
     assert_eq!(cell.name, "projection");
-    cell.label = Some(solidcraft_geom::title_block::Label { text: solidcraft_geom::cell::PaperText::typed("Projection"), cap_mm: 4.125 });
+    cell.label = Some(solidcraft_geom::title_block::Label {
+        text: solidcraft_geom::cell::PaperText::typed("Projection"),
+        cap_mm: 4.125,
+        align: Default::default(),
+    });
     cell.rect_mm[0] = -17.925;
     Arc::make_mut(&mut d.sheets[0]).title_block = Some(block);
     let read = Drawing::from_json(&d.to_json().unwrap()).unwrap();

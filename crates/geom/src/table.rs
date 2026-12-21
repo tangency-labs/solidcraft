@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::Aabb2;
-use crate::cell::{self, Content, HAlign, PADDING_MM, PaperText, Part, Source, Warning, check_text, is_snake_case};
+use crate::cell::{self, CellAlign, Content, HAlign, PADDING_MM, PaperText, Part, Source, Warning, check_text, is_snake_case};
 use crate::paper::{Group, Item, MAX_COORDINATE_MM, MAX_LINE_MM, MAX_SIDE_MM, ObjectKind};
 use cad_values::{Loop2, Seg2, Vec2};
 
@@ -89,8 +89,10 @@ pub struct Column {
     /// None: as wide as its widest line.
     #[serde(default)]
     pub width_mm: Option<f64>,
+    /// Where its heading and its cells sit across their boxes: words at the start side in the
+    /// built-in tables (#22084), numbers at a side of the paper; left when not given.
     #[serde(default)]
-    pub align: HAlign,
+    pub align: CellAlign,
     /// On paper. Saved only when it isn't.
     #[serde(default = "yes", skip_serializing_if = "is_yes")]
     pub printed: bool,
@@ -313,13 +315,28 @@ impl Table {
     /// The table with the right end of its heading's outer edge at `corner` (its top right with the
     /// heading at the top, its bottom right with the heading at the bottom), showing the rows the
     /// filter lets through. `measure(text, cap_mm)` is the width of one line of text, and
-    /// `words(heading)` what a heading prints: a built-in one in the drawing's language.
+    /// `words(heading)` what a heading prints: a built-in one in the drawing's language. A column
+    /// at its start or end sits at the left, as in a left-to-right drawing: a drawing's own table is
+    /// laid out by [`Table::layout_in`], which knows its direction.
     pub fn layout(
         &self,
         rows: &[Row],
         corner: Vec2,
         measure: &dyn Fn(&str, f64) -> f64,
         words: &dyn Fn(&PaperText) -> Cow<'_, str>,
+    ) -> Result<TableLayout> {
+        self.layout_in(rows, corner, measure, words, false)
+    }
+
+    /// [`Table::layout`] in a drawing whose words run right to left or not (#22084): a column at its
+    /// start or end sits by `right_to_left` ([`CellAlign::on_paper`]).
+    pub fn layout_in(
+        &self,
+        rows: &[Row],
+        corner: Vec2,
+        measure: &dyn Fn(&str, f64) -> f64,
+        words: &dyn Fn(&PaperText) -> Cow<'_, str>,
+        right_to_left: bool,
     ) -> Result<TableLayout> {
         let mut budget = self.check()?;
         require(rows.len() <= MAX_ROWS, "a table lists at most 10,000 rows")?;
@@ -406,21 +423,16 @@ impl Table {
             let (above, below) = (half(place == 0), half(place == last));
             let mut cells = Vec::with_capacity(columns.len());
             for (i, column) in columns.iter().enumerate() {
+                let align = column.align.on_paper(right_to_left);
                 let ((x0, x1), (left, right)) = (edges.get(i).copied().unwrap_or_default(), insets.get(i).copied().unwrap_or_default());
                 let cell_rect = Aabb2 { min: Vec2::new(outline.min.x + x0, rect.min.y), max: Vec2::new(outline.min.x + x1, rect.max.y) };
                 let inside = Aabb2 { min: cell_rect.min + Vec2::new(left, below), max: cell_rect.max - Vec2::new(right, above) };
                 let (texts, too_wide) = wrapped.get_mut(r).and_then(|cells| cells.get_mut(i)).map(std::mem::take).unwrap_or_default();
                 let (at, height) =
-                    cell::place_lines(cell::value_box(inside, None), texts.len(), self.cap_mm, pitch, column.align, false).map_err(cell_rule)?;
+                    cell::place_lines(cell::value_box(inside, None), texts.len(), self.cap_mm, pitch, align, false).map_err(cell_rule)?;
                 let lines = texts.into_iter().enumerate().map(|(k, text)| Line { at: at - Vec2::new(0.0, k as f64 * pitch), text }).collect();
                 let replaced = r.checked_sub(1).and_then(|s| shown.get(s)).and_then(|(_, cells)| cells.get(i)).and_then(|c| c.replaced.clone());
-                cells.push(CellLayout {
-                    rect: cell_rect,
-                    lines,
-                    align: column.align,
-                    replaced,
-                    warning: if too_wide { Some(Warning::Width) } else { height },
-                });
+                cells.push(CellLayout { rect: cell_rect, lines, align, replaced, warning: if too_wide { Some(Warning::Width) } else { height } });
             }
             let key = r.checked_sub(1).and_then(|s| shown.get(s)).map(|(row, _)| row.key.clone());
             if let Some(slot) = placed.get_mut(r) {

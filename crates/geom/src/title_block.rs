@@ -21,7 +21,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::Aabb2;
-use crate::cell::{self, Content, Fit, Format, HAlign, PaperText, Part, Source, is_snake_case};
+use crate::cell::{self, CellAlign, Content, Fit, Format, PaperText, Part, Source, is_snake_case};
 use crate::drawing_sheet::SheetLayout;
 use crate::paper::{Group, Item, MAX_LINE_MM, ObjectKind};
 use cad_values::{Loop2, Seg2, Vec2};
@@ -62,13 +62,18 @@ pub struct Cell {
     pub kind: CellKind,
 }
 
-/// A cell's label, such as "Created by": one line at its top left.
+/// A cell's label, such as "Created by": one line at its top, at the side its alignment gives.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Label {
     /// Typed, or a built-in message: `drawing.paper.cell.<the cell's name>` in the built-in blocks.
     pub text: PaperText,
     pub cap_mm: f64,
+    /// Where it sits across the cell: the start side in the built-in blocks (#22084), so it reads
+    /// from the right in Arabic or Hebrew. Left when not given, as every label sat before, and saved
+    /// only when it isn't.
+    #[serde(default, skip_serializing_if = "CellAlign::is_left")]
+    pub align: CellAlign,
 }
 
 /// What a cell's value is. Externally tagged (`{"text": {...}}`, `"projection_symbol"`), as serde
@@ -94,14 +99,15 @@ pub enum MassUnit {
 }
 
 /// A text value: its content, its cap height, where its lines sit across the value box (left when
-/// not given) and what it should fit (nothing when not given).
+/// not given; words at their start side in the built-in blocks, #22084) and what it should fit
+/// (nothing when not given).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TextCell {
     pub content: Content,
     pub cap_mm: f64,
     #[serde(default)]
-    pub align: HAlign,
+    pub align: CellAlign,
     #[serde(default)]
     pub fit: Fit,
     /// The drawing's image file shown in place of the text: a logo (ISO 7200: a name or a logo).
@@ -183,7 +189,10 @@ fn symbol_size(room: Vec2) -> Option<f64> {
 /// after its cell (`drawing.paper.cell.legal_owner`, "Legal owner" in English), so it prints in the
 /// drawing's language.
 pub fn default_block() -> TitleBlock {
-    use HAlign::{Centre, Left};
+    // Words start at the drawing's start side (#22084); the numbers and the codes keep a side of the
+    // paper: the drawing's number, the date, the sheet, the mass, the scale, the language, the
+    // revision and the units.
+    use CellAlign::{Centre, Left, Start};
     use Source::{Component, Drawing, Revision, Sheet};
     let field = |source, key: &str| Part::Field { source, key: key.into(), format: Format::default() };
     let text = |cap_mm, align, fit, parts| CellKind::Text(TextCell { content: Content(parts), cap_mm, align, fit, image: None, mass_unit: None });
@@ -192,27 +201,27 @@ pub fn default_block() -> TitleBlock {
     let title = Fit { max_chars: Some(25), wide_max_chars: Some(30), wrap: false };
     let sheet = vec![field(Source::Sheet, "number"), Part::Text("/".into()), field(Source::Sheet, "count")];
     let cells = [
-        ("title", [-180.0, 0.0, -68.0, 14.0], text(5.0, Left, title, vec![field(Component, "name")])),
+        ("title", [-180.0, 0.0, -68.0, 14.0], text(5.0, Start, title, vec![field(Component, "name")])),
         ("identification_number", [-68.0, 0.0, 0.0, 14.0], text(5.0, Left, most(16), vec![field(Drawing, "number")])),
-        ("created_by", [-180.0, 14.0, -121.0, 24.0], text(3.5, Left, most(20), vec![field(Revision, "designer")])),
-        ("approved_by", [-121.0, 14.0, -62.0, 24.0], text(3.5, Left, most(20), vec![field(Revision, "checker")])),
+        ("created_by", [-180.0, 14.0, -121.0, 24.0], text(3.5, Start, most(20), vec![field(Revision, "designer")])),
+        ("approved_by", [-121.0, 14.0, -62.0, 24.0], text(3.5, Start, most(20), vec![field(Revision, "checker")])),
         ("date_of_issue", [-62.0, 14.0, -30.0, 24.0], text(3.5, Left, most(10), vec![field(Revision, "date")])),
         ("sheet", [-30.0, 14.0, 0.0, 24.0], text(3.5, Centre, most(9), sheet)),
-        ("material", [-180.0, 24.0, -100.0, 34.0], text(3.5, Left, whole, vec![field(Component, "material")])),
-        ("finish", [-100.0, 24.0, -30.0, 34.0], text(3.5, Left, whole, vec![field(Component, "finish")])),
+        ("material", [-180.0, 24.0, -100.0, 34.0], text(3.5, Start, whole, vec![field(Component, "material")])),
+        ("finish", [-100.0, 24.0, -30.0, 34.0], text(3.5, Start, whole, vec![field(Component, "finish")])),
         ("mass", [-30.0, 24.0, 0.0, 34.0], text(3.5, Centre, whole, vec![field(Component, "mass")])),
-        ("legal_owner", [-180.0, 34.0, -100.0, 49.0], text(3.5, Left, wrap, vec![field(Drawing, "organization")])),
-        ("general_tolerances", [-100.0, 34.0, -30.0, 49.0], text(2.5, Left, wrap, Vec::new())),
+        ("legal_owner", [-180.0, 34.0, -100.0, 49.0], text(3.5, Start, wrap, vec![field(Drawing, "organization")])),
+        ("general_tolerances", [-100.0, 34.0, -30.0, 49.0], text(2.5, Start, wrap, Vec::new())),
         ("projection", [-30.0, 34.0, 0.0, 49.0], CellKind::ProjectionSymbol),
         ("scale", [-180.0, 49.0, -158.0, 61.0], text(3.5, Centre, most(9), vec![field(Sheet, "scale")])),
-        ("document_type", [-158.0, 49.0, -116.0, 61.0], text(3.5, Left, most(24), Vec::new())),
-        ("document_status", [-116.0, 49.0, -86.0, 61.0], text(3.5, Left, most(16), Vec::new())),
+        ("document_type", [-158.0, 49.0, -116.0, 61.0], text(3.5, Start, most(24), Vec::new())),
+        ("document_status", [-116.0, 49.0, -86.0, 61.0], text(3.5, Start, most(16), Vec::new())),
         ("language", [-86.0, 49.0, -68.0, 61.0], text(3.5, Centre, most(5), vec![field(Drawing, "language")])),
         ("revision", [-68.0, 49.0, -48.0, 61.0], text(3.5, Centre, most(6), vec![field(Revision, "revision")])),
         ("units", [-48.0, 49.0, -22.0, 61.0], text(3.5, Centre, most(8), vec![field(Drawing, "units")])),
-        ("department", [-22.0, 49.0, 0.0, 61.0], text(3.5, Left, most(11), Vec::new())),
+        ("department", [-22.0, 49.0, 0.0, 61.0], text(3.5, Start, most(11), Vec::new())),
     ];
-    let label = |name: &str| Some(Label { text: PaperText::built_in(&format!("drawing.paper.cell.{name}")), cap_mm: 2.5 });
+    let label = |name: &str| Some(Label { text: PaperText::built_in(&format!("drawing.paper.cell.{name}")), cap_mm: 2.5, align: Start });
     let cells = cells.into_iter().map(|(name, rect_mm, kind)| Cell { name: name.into(), rect_mm, label: label(name), kind }).collect();
     TitleBlock { size_mm: Vec2::new(180.0, 61.0), outline_line_mm: 0.7, cell_line_mm: 0.35, cells }
 }
@@ -262,7 +271,8 @@ impl TitleBlock {
             require(room.x > 0.0 && room.y > 0.0, "a cell has room for its value below its label")?;
             let symbol_mm = match &cell.kind {
                 CellKind::Text(text) => {
-                    let one_line = cell::place_lines(value_box, 1, text.cap_mm, text.cap_mm, text.align, false);
+                    // Whether a line fits doesn't hang on the side it sits on, so either direction checks it.
+                    let one_line = cell::place_lines(value_box, 1, text.cap_mm, text.cap_mm, text.align.on_paper(false), false);
                     require(matches!(one_line, Ok((_, None))), "a value's cap height is above 0 and one line of it fits its value box")?;
                     None
                 }

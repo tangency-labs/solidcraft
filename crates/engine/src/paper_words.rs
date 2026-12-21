@@ -22,8 +22,8 @@
 
 use std::borrow::Cow;
 
-use solidcraft_geom::cell::PaperText;
-use solidcraft_geom::title_block::TitleBlock;
+use solidcraft_geom::cell::{CellAlign, PaperText};
+use solidcraft_geom::title_block::{CellKind, TitleBlock};
 
 /// The built-in paper messages and their English text: the labels of the built-in title blocks
 /// (`drawing.paper.cell.<cell>`), the headings of a new table (`drawing.paper.heading.<column>`), the
@@ -135,12 +135,21 @@ pub fn given_name<'t>(language: &str, text: &'t str) -> Cow<'t, str> {
     default_name(text, |id| translated(language, id)).map_or(Cow::Borrowed(text), Cow::Owned)
 }
 
-/// `block` as it prints in English, each label typed: two blocks that print the same in English are
-/// the same block, whichever of them types its labels and whichever names built-in messages.
+/// `block` as it prints in English, each label typed and each start or end at the side English puts
+/// it (#22084): two blocks that print the same in English are the same block, whichever of them
+/// types its labels and whichever names built-in messages, and whichever saves its words at their
+/// start and whichever at the left, as a block saved before starts did.
 pub fn in_english(block: &TitleBlock) -> TitleBlock {
+    let in_english = |align: CellAlign| CellAlign::from(align.on_paper(false));
     let mut english = block.clone();
-    for label in english.cells.iter_mut().filter_map(|cell| cell.label.as_mut()) {
-        label.text = PaperText::typed(resolve("en", &label.text));
+    for cell in &mut english.cells {
+        if let Some(label) = cell.label.as_mut() {
+            label.text = PaperText::typed(resolve("en", &label.text));
+            label.align = in_english(label.align);
+        }
+        if let CellKind::Text(text) = &mut cell.kind {
+            text.align = in_english(text.align);
+        }
     }
     english
 }

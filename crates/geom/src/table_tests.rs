@@ -19,7 +19,7 @@ fn field(key: &str) -> Content {
 }
 
 fn column(name: &str, heading: &str, align: HAlign) -> Column {
-    Column { name: name.into(), heading: PaperText::typed(heading), content: field(name), width_mm: None, align, printed: true }
+    Column { name: name.into(), heading: PaperText::typed(heading), content: field(name), width_mm: None, align: align.into(), printed: true }
 }
 
 /// Item, part number and quantity: 2.5 mm text, a 0.7 mm outline and 0.35 mm lines between cells.
@@ -567,4 +567,29 @@ fn a_table_at_its_limits_is_a_valid_paper_group() {
 /// An A3 landscape sheet with these groups.
 fn sheet(groups: Vec<Group>) -> crate::paper::Scene {
     crate::paper::Scene::new(Vec2::new(420.0, 297.0), groups)
+}
+
+/// A column at its start or end (#22084) sits by the drawing's direction: a start at the left in a
+/// left-to-right drawing and at the right in a right-to-left one, heading and cells alike, and an
+/// end the other way round. A column at a side of the paper keeps it, and no cell's box moves.
+/// Laid out with no direction, a start is the left.
+#[test]
+fn a_start_column_sits_at_the_left_or_the_right_by_the_drawings_direction() {
+    let mut table = table();
+    table.columns[1].align = CellAlign::Start;
+    table.columns.push(Column { align: CellAlign::End, ..column("note", "Note", HAlign::Left) });
+    let corner = Vec2::new(400.0, 280.0);
+    let ltr = table.layout_in(&rows(), corner, &fixed, &words, false).unwrap();
+    let rtl = table.layout_in(&rows(), corner, &fixed, &words, true).unwrap();
+    assert_eq!(table.layout(&rows(), corner, &fixed, &words).unwrap(), ltr, "no direction: left to right");
+    for (a, b) in ltr.rows.iter().zip(&rtl.rows) {
+        let sides = |row: &RowLayout| row.cells.iter().map(|cell| cell.align).collect::<Vec<_>>();
+        assert_eq!(sides(a), [HAlign::Centre, HAlign::Left, HAlign::Right, HAlign::Right]);
+        assert_eq!(sides(b), [HAlign::Centre, HAlign::Right, HAlign::Right, HAlign::Left]);
+        assert_eq!(a.cells.iter().map(|c| c.rect).collect::<Vec<_>>(), b.cells.iter().map(|c| c.rect).collect::<Vec<_>>());
+        let (start_l, start_r) = (&a.cells[1], &b.cells[1]);
+        if let (Some(l), Some(r)) = (start_l.lines.first(), start_r.lines.first()) {
+            assert!(l.at.x < start_l.rect.center().x && r.at.x > start_r.rect.center().x, "{l:?} {r:?}");
+        }
+    }
 }

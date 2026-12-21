@@ -375,3 +375,41 @@ fn fuzzed_content_texts_and_boxes_never_panic_and_follow_the_rules() {
     assert!(accepted > 500, "{accepted}");
     assert_eq!(combinations.len(), 6 * 3 * 2, "every lines, alignment and wrapping together");
 }
+
+/// A start or an end (#22084) is a side of the paper by the drawing's direction: a start the left in
+/// a left-to-right drawing and the right in a right-to-left one, an end the other. A side of the
+/// paper stays in both. Saved by name, left when not given, and nothing else reads.
+#[test]
+fn a_start_or_an_end_is_a_side_of_the_paper_by_the_writing_direction() {
+    use CellAlign::{Centre, End, Left, Right, Start};
+    for (saved, ltr, rtl) in [
+        (Start, HAlign::Left, HAlign::Right),
+        (End, HAlign::Right, HAlign::Left),
+        (Left, HAlign::Left, HAlign::Left),
+        (Centre, HAlign::Centre, HAlign::Centre),
+        (Right, HAlign::Right, HAlign::Right),
+    ] {
+        assert_eq!((saved.on_paper(false), saved.on_paper(true)), (ltr, rtl), "{saved:?}");
+    }
+    for (saved, name) in [(Left, "left"), (Centre, "centre"), (Right, "right"), (Start, "start"), (End, "end")] {
+        assert_eq!(serde_json::to_value(saved).unwrap(), json!(name));
+        assert_eq!(serde_json::from_value::<CellAlign>(json!(name)).unwrap(), saved);
+    }
+    assert_eq!(CellAlign::default(), Left);
+    for hostile in [json!("center"), json!("Start"), json!(""), json!(1), json!(null)] {
+        assert!(serde_json::from_value::<CellAlign>(hostile.clone()).is_err(), "{hostile}");
+    }
+}
+
+/// Arabic, Hebrew and the other languages in their scripts run right to left by the tag's language
+/// subtag in any case, with a region or a script after it; any other tag, an empty one or one that
+/// only starts with the same letters runs left to right.
+#[test]
+fn a_language_runs_right_to_left_by_its_language_subtag() {
+    for tag in ["ar", "ar-EG", "AR", "he", "he-IL", "iw", "fa-IR", "ur", "yi", "ckb", "ar_SA", "ps-Arab-AF"] {
+        assert!(right_to_left(tag), "{tag}");
+    }
+    for tag in ["en", "en-GB", "fr-CA", "de", "ja", "zh-TW", "ru", "arn", "hea", "", "-", "a", "qps-ploc", "e\u{301}n"] {
+        assert!(!right_to_left(tag), "{tag}");
+    }
+}
