@@ -19,10 +19,21 @@ use crate::tool_form::{Content, Field};
 pub struct Gen {
     /// The installed packages, read once when the dialog first draws.
     pub packages: Option<Vec<installed::Installed>>,
+    fingerprint: Option<Vec<(std::path::PathBuf, Option<std::time::SystemTime>)>>,
+    /// When the installed folders were last walked for changes: at most once a second, so the
+    /// walk stays off most frames even with a large library installed.
+    checked: Option<web_time::Instant>,
     /// Which of them is chosen.
     pub package: usize,
     /// The ordering code as typed.
     pub code: String,
+    /// The last code prefix-matched against installed packages, so typing a new code switches to
+    /// the matching generator without overriding a manual selection made for the same code.
+    matched_code: String,
+    /// The packages `matched_code` can mean, and how many were installed when it was read:
+    /// finding them can run the packages' scripts, so not on every frame.
+    matches: Vec<usize>,
+    matched_among: usize,
     /// What the code meant, for the (package, code) it was read for.
     reading: Option<(usize, String, Result<Resolved, Refusal>)>,
 }
@@ -68,29 +79,73 @@ fn options(kind: &FieldKind) -> Option<Vec<String>> {
     }
 }
 
+/// How often an open dialog looks for libraries installed, updated or removed meanwhile.
+const FINGERPRINT_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+
 pub fn rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Gen) -> bool {
+    let now = web_time::Instant::now();
+    if k.checked.is_none_or(|at| now.duration_since(at) >= FINGERPRINT_EVERY) {
+        k.checked = Some(now);
+        let fingerprint = installed::fingerprint();
+        if k.fingerprint.as_ref().is_some_and(|old| old != &fingerprint) {
+            k.packages = None;
+            k.reading = None;
+            k.package = 0;
+            k.matched_code.clear();
+        }
+        k.fingerprint = Some(fingerprint);
+    }
     let packages = k.packages.get_or_insert_with(|| installed::list().0);
     if packages.is_empty() {
         let folder = installed::dir().map(|d| d.display().to_string()).unwrap_or_default();
-        host.show([Field::hint("generator_none", &tr!(app, "ui.generator.none", folder = &folder))]);
+        host.show([Field::hint("generator_none", &tr!(app, "ui.generator.parts_library", folder = &folder))]);
         return false;
     }
-    k.package = k.package.min(packages.len().saturating_sub(1));
-    let names: Vec<&str> = packages.iter().map(|p| p.package.name.as_str()).collect();
-    host.show([Field::choice("generator_package", tr!(app, "ui.generator.generator"), &mut k.package, &names)]);
+    let trimmed = k.code.trim().to_string();
+    if trimmed.is_empty() {
+        k.matched_code.clear();
+        k.matches.clear();
+    } else if k.code != k.matched_code || k.matched_among != packages.len() {
+        k.matched_code = k.code.clone();
+        k.matched_among = packages.len();
+        k.matches = installed::matching_indices(packages, &trimmed);
+        match k.matches.as_slice() {
+            [only] => k.package = *only,
+            [first, ..] if !k.matches.contains(&k.package) => k.package = *first,
+            _ => {}
+        }
+    }
+    let matches = k.matches.clone();
+    if matches.len() > 1 {
+        let names: Vec<&str> = matches.iter().map(|&i| packages[i].package.name.as_str()).collect();
+        let mut local = matches.iter().position(|&i| i == k.package).unwrap_or(0);
+        host.show([Field::hint("generator_multiple_matches", tr!(app, "ui.generator.multiple_matches"))]);
+        host.show([Field::choice("generator_package", tr!(app, "ui.generator.generator"), &mut local, &names)]);
+        if let Some(&picked) = matches.get(local) {
+            k.package = picked;
+        }
+    } else {
+        k.package = k.package.min(packages.len().saturating_sub(1));
+        let names: Vec<&str> = packages.iter().map(|p| p.package.name.as_str()).collect();
+        host.show([Field::choice("generator_package", tr!(app, "ui.generator.generator"), &mut k.package, &names)]);
+    }
     let Some(chosen) = packages.get(k.package) else { return false };
     let g: &Package = &chosen.package;
     if !g.description.is_empty() {
         host.show([Field::content("generator_description", Content::Note(&g.description))]);
     }
     let enter = host.show([Field::text("generator_code", tr!(app, "ui.generator.code"), &mut k.code, tr!(app, "ui.generator.code_hint"))]);
+    if trimmed.is_empty() {
+        host.show([Field::hint("generator_type_a_code", tr!(app, "ui.generator.type_a_code"))]);
+        return enter;
+    }
+    if matches.is_empty() {
+        host.show([Field::error_status("generator_no_match", &tr!(app, "ui.generator.no_match", code = &trimmed))]);
+        return enter;
+    }
     let stale = !matches!(&k.reading, Some((i, c, _)) if *i == k.package && *c == k.code);
     if stale {
         k.reading = Some((k.package, k.code.clone(), g.parse(&k.code)));
-    }
-    if k.code.trim().is_empty() {
-        host.show([Field::hint("generator_type_a_code", tr!(app, "ui.generator.type_a_code"))]);
-        return enter;
     }
     match k.reading.as_ref().map(|r| &r.2) {
         Some(Ok(r)) => {
@@ -159,11 +214,18 @@ pub fn rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Gen) -> bool {
 }
 
 pub fn commands(app: &SolveApp, k: &Gen) -> Result<Vec<(String, Json)>, String> {
-    let Some(chosen) = k.packages.as_ref().and_then(|l| l.get(k.package)) else { return Err(tr!(app, "ui.generator.pick").into()) };
+    let Some(packages) = k.packages.as_ref().filter(|l| !l.is_empty()) else { return Err(tr!(app, "ui.generator.pick").into()) };
     let code = k.code.trim();
     if code.is_empty() {
         return Err(tr!(app, "ui.generator.type_a_code").into());
     }
+    let matches =
+        if k.matched_code == k.code && k.matched_among == packages.len() { k.matches.clone() } else { installed::matching_indices(packages, code) };
+    if matches.is_empty() {
+        return Err(tr!(app, "ui.generator.no_match", code = code));
+    }
+    let idx = if (k.matched_code == k.code && k.package < packages.len()) || matches.contains(&k.package) { k.package } else { matches[0] };
+    let chosen = &packages[idx];
     chosen.package.parse(code).map_err(|r| r.message)?;
     Ok(vec![("generator.insert".into(), json!({"generator": chosen.path.to_string_lossy(), "code": code}))])
 }

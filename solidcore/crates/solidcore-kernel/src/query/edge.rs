@@ -717,11 +717,19 @@ pub fn radial_sector_classify_between(
     other_brep: Option<&mut Brep>,
     classify_eu: EdgeuseId,
 ) -> Result<RadialSectorClass> {
-    sector_classify(
+    let point = edge_point(
         k,
         brep,
         edge,
         normalized_param,
+        other_brep.as_deref(),
+        classify_eu,
+    )?;
+    sector_classify(
+        k,
+        brep,
+        edge,
+        point,
         sector_eu,
         other_brep,
         classify_eu,
@@ -752,11 +760,19 @@ pub fn radial_sector_classify_at_edge(
     other_brep: Option<&mut Brep>,
     classify_eu: EdgeuseId,
 ) -> Result<Option<RadialSectorClass>> {
-    sector_classify(
+    let point = edge_point(
         k,
         brep,
         edge,
         normalized_param,
+        other_brep.as_deref(),
+        classify_eu,
+    )?;
+    sector_classify(
+        k,
+        brep,
+        edge,
+        point,
         sector_eu,
         other_brep,
         classify_eu,
@@ -766,6 +782,7 @@ pub fn radial_sector_classify_at_edge(
 
 /// A point of an edge the sector classifications read at, with where the classified edge
 /// passes it: the parameters on both edges and the sum of their tolerances.
+#[derive(Clone, Copy)]
 struct EdgePoint {
     start_point: Point3,
     this_param: f64,
@@ -849,14 +866,34 @@ fn edge_point(
     })
 }
 
-/// Not upstream (#20838): the side of a lamina edge's face that the face of `classify_eu`
-/// leaves the edge on, read from the binormals at the edge. A lamina edge has one sector, the
-/// whole turn round the edge from one side of its face to the other, so
-/// [`radial_sector_classify`] puts every face inside it and the sector tells no side of the
-/// face. `Some(true)` on the side the face use of `lamina_eu` faces, `Some(false)` on its
-/// mate's, and `None` where the classified face leaves the edge within 10 degrees of the
-/// lamina face (lying back on it, or running on past its edge), which the binormals at the
-/// edge do not decide.
+/// The use of this wall on the material side of a manifold edge. An open sheet
+/// has void on both sides, so there is no material sector to divide.
+fn material_use(b: &Brep, wall: EdgeuseId) -> Result<Option<(EdgeId, EdgeuseId)>> {
+    let Some(edge) = eu1::edge(b, wall)? else {
+        return Ok(None);
+    };
+    if !crate::topology::edge::is_manifold(b, edge)? {
+        return Ok(None);
+    }
+    for eu in [Some(wall), eu1::mate(b, wall)?].into_iter().flatten() {
+        let Some(fu) = eu1::faceuse(b, eu)? else {
+            continue;
+        };
+        if let Some(region) = eu1::faceuse_region(b, fu)? {
+            if b.region(region)?.is_void() == 0 {
+                return Ok(Some((edge, eu)));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The side of a lamina edge's face that the wall of `classify_eu` borders.
+/// A lamina edge has a single sector spanning the whole turn. Where the sheet
+/// enters a solid, read the sector in the other direction, placing the sheet
+/// between the solid's walls. Else read which half-space the wall leaves into
+/// (#20838). `Some(true)` on the side the face use of `lamina_eu` faces,
+/// `Some(false)` on its mate's, and `None` if the half-space test is inconclusive.
 ///
 /// # Errors
 ///
@@ -875,7 +912,7 @@ pub fn lamina_side_classify_at_edge(
         start_point,
         this_param,
         other_param,
-        ..
+        tolerance,
     } = edge_point(
         k,
         brep,
@@ -884,6 +921,7 @@ pub fn lamina_side_classify_at_edge(
         Some(&*other_brep),
         classify_eu,
     )?;
+    let material = material_use(other_brep, classify_eu)?;
     let mut s1 = StepOffVectors::default();
     let mut s3 = StepOffVectors::default();
     let off1 = stepped_off(evaluate_binormal_step_off(
@@ -899,7 +937,7 @@ pub fn lamina_side_classify_at_edge(
     let off3 = stepped_off(evaluate_binormal_step_off(
         k,
         other_brep,
-        classify_eu,
+        material.map_or(classify_eu, |(_, wall)| wall),
         other_param,
         0.0,
         &mut s3,
@@ -911,6 +949,32 @@ pub fn lamina_side_classify_at_edge(
             OP_RADIAL,
             QueryFailure::SteppedOffOnFirstStep,
         ));
+    }
+    // A cut divides the material sector in two. Its bounding edge uses run in
+    // opposite directions. On the side the lamina use faces, the wall's material
+    // use runs against the lamina use, as radial partners do. This order holds
+    // even when one part spans more than half a turn and both walls leave on
+    // the same side of the sheet's extended plane (#32150).
+    if let Some((solid_edge, wall)) = material {
+        let point = EdgePoint {
+            start_point,
+            this_param: other_param,
+            other_param: this_param,
+            tolerance,
+        };
+        let sector = sector_classify(
+            k,
+            other_brep,
+            solid_edge,
+            point,
+            wall,
+            Some(brep),
+            lamina_eu,
+            true,
+        )?;
+        if sector == Some(RadialSectorClass::Inside) {
+            return Ok(Some(s1.tangent.dot(s3.tangent) < 0.0));
+        }
     }
     // the side the lamina edge use's face use faces, and the classified face's binormal in
     // the plane square to the edge, as `sector_classify` takes them
@@ -977,7 +1041,7 @@ fn sector_classify(
     k: &Kernel,
     brep: &mut Brep,
     edge: EdgeId,
-    normalized_param: f64,
+    point: EdgePoint,
     sector_eu: EdgeuseId,
     mut other_brep: Option<&mut Brep>,
     classify_eu: EdgeuseId,
@@ -992,14 +1056,7 @@ fn sector_classify(
         this_param,
         other_param,
         tolerance,
-    } = edge_point(
-        k,
-        brep,
-        edge,
-        normalized_param,
-        other_brep.as_deref(),
-        classify_eu,
-    )?;
+    } = point;
 
     // locals for geometric classification
     let mut done = false;

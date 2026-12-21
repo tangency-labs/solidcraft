@@ -1190,6 +1190,7 @@ fn memory_policy_scales_concurrency_chunks_and_refuses_below_headroom_floor() {
     assert!(err.contains("not enough available memory") && err.contains("42 of 200 pairs remaining"), "{err}");
 }
 
+#[cfg(feature = "solidcore")]
 /// Placed component occurrences checked by `inspect.clearance` share their definition's display
 /// mesh (never caching deep-cloned moved meshes on each occurrence), keep lazy B-rep records
 /// unmaterialized for bodies pruned before exact checks, and release transient SMLib/ops kernel
@@ -1285,6 +1286,7 @@ fn chunked_clearance_across_many_close_pairs_matches_exact_results() {
     assert!((f(&r["nearest"]["M2"][0]["distance_mm"]) - 1.0).abs() < 1e-6, "{r}");
 }
 
+#[cfg(feature = "solidcore")]
 /// Under severe host memory pressure, `inspect.clearance` returns a structured error instead of
 /// proceeding into an allocation abort, leaving the session intact for subsequent calls.
 #[test]
@@ -2381,6 +2383,37 @@ fn nearest_lists_bench() {
             println!("| {name}: {what} | {before} | {after} | {:.1}x |", before as f64 / after.max(1) as f64);
         }
     }
+}
+
+/// #31908: the checked boolean misreads one operand order of a pair (it hands back a shared part
+/// bigger than either body). `inspect.clearance` tries the other order, which reads the pair
+/// right, instead of leaving the pair not checked.
+#[test]
+fn clearance_tries_the_other_order_after_a_misread() {
+    let mut s = Session::default();
+    cube(&mut s, "A", 10.0, [0.0, 0.0, 0.0]);
+    cube(&mut s, "B", 10.0, [5.0, 0.0, 0.0]);
+    let st = s.world_state().unwrap();
+    let (a, b) = (st.body("A").unwrap(), st.body("B").unwrap());
+    let (ma, mb) = (a.mesh(), b.mesh());
+    let sa = solidcraft_kernel::DistanceShape::new(&a.body, &ma, a.display_tol());
+    let sb = solidcraft_kernel::DistanceShape::new(&b.body, &mb, b.display_tol());
+    let calls = Cell::new(0usize);
+    // (A, B) gives a 1 000 000 mm³ part for two 1 000 mm³ cubes; (B, A) runs the real boolean.
+    let boolean = |x: &solidcraft_kernel::Body, y: &solidcraft_kernel::Body| {
+        calls.set(calls.get() + 1);
+        if std::ptr::eq(x, &a.body) {
+            solidcraft_kernel::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(100.0, 100.0, 100.0)).map(Some)
+        } else {
+            super::run_intersect(x, y)
+        }
+    };
+    let mut out = super::PairResult::default();
+    super::intersect_pair_with(boolean, (0, &a.body, &sa), (1, &b.body, &sb), 0.01, 1e-6, false, &[], &mut out);
+    assert_eq!(calls.get(), 2, "the other order must be tried after the misread");
+    assert_eq!(out.unchecked, None);
+    let volume = out.overlap.map(|o| o.0);
+    assert!(volume.is_some_and(|v| (v - 500.0).abs() < 1e-3), "the 5 x 10 x 10 mm shared part: {volume:?}");
 }
 
 /// A bushing (bore 4, flange on top) and a pin seated in it line to line, its head on the flange,

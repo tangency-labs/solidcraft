@@ -1,7 +1,7 @@
 //! World rays against many bodies at once (`view.pick` with `rays`, #24499): where each ray first
 //! meets each body, decided on the bodies' exact faces, edges and vertices ([`Body::fire_ray`]),
-//! never on a mesh. A body a ray cannot meet is left out by its exact box
-//! ([`Body::ray_bounds_entry`], measured once and kept with the body); where only the nearest
+//! never on a mesh. A body a ray cannot meet is left out by its box (the exact one when measured,
+//! else the loose one, [`Body::ray_bounds_entry`], kept with the body); where only the nearest
 //! hit counts, a ray is fired at its bodies nearest box first and never at a body whose box
 //! starts beyond the nearest hit it has. A body's rays are fired together ([`Body::fire_rays`]:
 //! the search structure of its solidcore form and the record's faces a hit reads are kept with
@@ -17,14 +17,8 @@ use crate::{Body, KernelError, RayPick, Result};
 /// Most threads one call spreads its bodies over.
 const THREADS: usize = 16;
 
-/// One body's answer to one ray of [`fire_rays_at`].
-#[derive(Clone, Debug, PartialEq)]
-pub struct BodyRayHit {
-    /// The body's index in the bodies given.
-    pub body: usize,
-    /// Where the ray first meets it ([`Body::fire_ray`]), or the error firing at it failed with.
-    pub hit: Result<RayPick>,
-}
+/// One body's answer to one ray of [`fire_rays_at`]: kernel-api's value.
+pub use solidcraft_kernel_api::body_values::BodyRayHit;
 
 /// For each of `rays` (`(origin, dir)`), in order, the bodies of `bodies` it meets, each with its
 /// exact hit ([`Body::fire_ray`]) or the error firing at it failed with, in the order of
@@ -37,12 +31,12 @@ pub struct BodyRayHit {
 /// distance, is still listed, so the nearest hit and the first body at a tie are the ones the
 /// whole list gives; bodies behind it may be left out, with their hits and their errors.
 pub fn fire_rays_at(bodies: &[&Body], rays: &[(Vec3, Vec3)], nearest: bool) -> Vec<Vec<BodyRayHit>> {
-    // Each body's exact box, measured once and kept with the body: those not measured yet, side
-    // by side (on a large assembly's first pick, most of the call's time).
-    let cold: Vec<&Body> = bodies.iter().copied().filter(|b| !b.has_cached_bounds()).collect();
+    // Each body's box (`Body::ray_box`: the exact one when measured, else the loose one), worked
+    // out once and kept with the body: those not known yet, side by side.
+    let cold: Vec<&Body> = bodies.iter().copied().filter(|b| !b.has_ray_box()).collect();
     if cold.len() > 1 {
         crate::par::for_each_on_threads(&cold, THREADS, |b| {
-            let _ = b.exact_bounds();
+            let _ = b.ray_box();
         });
     }
     // Each ray's bodies whose boxes it enters, nearest entry first (in the bodies' order at a tie).

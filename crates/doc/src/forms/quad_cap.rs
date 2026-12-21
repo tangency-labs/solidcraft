@@ -439,6 +439,8 @@ mod tests {
         assert!(quad_cap([&bottom, &right, &top, &left]).is_err(), "hostile homogeneous data is refused");
     }
 
+    // Names solidcore's own piece limit (`services`), which the stub kernel has no twin of.
+    #[cfg(feature = "solidcore")]
     #[test]
     fn quad_cap_adapter_keeps_source_pieces_intact_on_success_and_refusal() {
         use solidcraft_geom::bspline::CurveN;
