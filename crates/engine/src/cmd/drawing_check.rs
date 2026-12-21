@@ -46,7 +46,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CHECK, "Check Drawing",
     .doc_only()
     .contract(&CONTRACT)
     .output(output_schema_for::<CheckResult>)
-    .params("sheet?: id or name (default: every sheet) → {sheet?, findings: [{kind, sheet, object: {kind: view|sketch|fill|dimension|centre_line|centre_mark|balloon|note|symbol|table|image|title_block|view_label|revision_tag|feature_frame|datum_feature, id}, cell?, field?, item?, why}], counts: [{kind, count}], coverage: [{feature, name, state, by?: [{kind: dimension|note, id}], why?}], coverage_counts: [{state, count}], records: [{sheet, records, limit, views: [{view, records}]}]}: what makes the drawing wrong or incomplete, in sheet order, then by the record each names. kind is one of a closed list: lost, ambiguous, unmeasurable, suppressed, failed (a dimension, balloon, note or placed symbol whose reference isn't found as one thing, can't be measured, or depends on a suppressed or failed feature; failed is also a view, centre annotation, feature control frame or datum feature that can't be drawn, or a refused sheet note; an automatic centre mark failure names its view), overridden (a dimension whose text is typed over its value, or a title block cell whose typed text hides a value), out_of_date (a view, a dimension, balloon or note on a view, or a sketch or fill on the sheet, that a deferred drawing shows as it last was), nothing_shown (a view with nothing to measure), empty_field (a title block field with no value, as source.key; a revision field only once the drawing has a revision row; a cell whose typed text fills it is none; or a placed symbol's, each once, a prompt it doesn't answer as prompt.key), not_ballooned (a row of a parts list on the sheet that no balloon points at, by item), unnumbered_balloon (a balloon with competing parts lists or no readable row in its list), hidden_balloon_part (the view excludes the numbered part), outside_sheet (a view or an automatically placed view label outside the drawing space or over the title block; other objects off the paper), overlapping_views (a view whose boundary shares paper area with another view on the same sheet, or a dimension drawn over another view than its own, its lines passing inside that view's boundary or its texts sharing area with it; why lists the other views' ids in numeric order; edge and corner contact is allowed), missing_datum (a feature control frame naming a datum letter no datum feature has), invalid_frame (a frame whose grammar the drawing's GD&T standard or its pick refuses), duplicate_datum (a datum feature whose letters another has too); a frame or datum feature's lost or ambiguous reference is lost or ambiguous as a dimension's is. coverage lists each feature of the design in timeline order, apart from the findings: covered (a dimension or note points at a face it made: an edge covers the latest feature among the faces it separates, a corner the latest among its edges' faces, a pattern's copy the pattern; by lists them), not_covered (a view draws a face it made, named from exact history, and nothing points at it), unknown (the faces a view draws of it aren't named from exact history), not_applicable (it is suppressed or rolled back, only reference parts draw it, or no view draws a face it made: a sketch, a plane). Coverage says a dimension or a note points at a feature, not that it is fully dimensioned. With sheet, the findings and the coverage are of that sheet only, and sheet echoes its id. The sheet is read as an export reads it: a deferred drawing is checked as it shows the model, with what it shows as it last was listed. Read-only: nothing is drawn or saved, and the same drawing always gives the same answer.")];
+    .params("sheet?: id or name (default: every sheet) → {sheet?, findings: [{kind, sheet, object: {kind: view|sketch|fill|dimension|centre_line|centre_mark|balloon|note|symbol|table|image|title_block|view_label|revision_tag|feature_frame|datum_feature, id}, cell?, field?, item?, why}], counts: [{kind, count}], coverage: [{feature, name, state, by?: [{kind: dimension|note, id}], why?}], coverage_counts: [{state, count}], records: [{sheet, records, limit, views: [{view, records}]}]}: what makes the drawing wrong or incomplete, in sheet order, then by the record each names. kind is one of a closed list: lost, ambiguous, unmeasurable, suppressed, failed (a dimension, balloon, note or placed symbol whose reference isn't found as one thing, can't be measured, or depends on a suppressed or failed feature; failed is also a view, centre annotation, feature control frame or datum feature that can't be drawn, or a refused sheet note; an automatic centre mark failure names its view), overridden (a dimension whose text is typed over its value, or a title block cell whose typed text hides a value), out_of_date (a view, a dimension, balloon or note on a view, or a sketch or fill on the sheet, that a deferred drawing shows as it last was), nothing_shown (a view with nothing to measure), empty_field (a title block field with no value, as source.key; a revision field only once the drawing has a revision row; a cell whose typed text fills it is none; or a placed symbol's, each once, a prompt it doesn't answer as prompt.key), not_ballooned (a row of a parts list on the sheet that no balloon points at, by item), unnumbered_balloon (a balloon with competing parts lists or no readable row in its list), hidden_balloon_part (the view excludes the numbered part), duplicate_balloon (the same occurrence, view and parts-list row), detached_balloon (a manual tip away from its association), occluded_balloon (another face hides the attachment), outside_sheet (a view or an automatically placed view label outside the drawing space or over the title block; other objects off the paper), overlapping_views (a view whose boundary shares paper area with another view on the same sheet, or a dimension drawn over another view than its own, its lines passing inside that view's boundary or its texts sharing area with it; why lists the other views' ids in numeric order; edge and corner contact is allowed), missing_datum (a feature control frame naming a datum letter no datum feature has), invalid_frame (a frame whose grammar the drawing's GD&T standard or its pick refuses), duplicate_datum (a datum feature whose letters another has too); a frame or datum feature's lost or ambiguous reference is lost or ambiguous as a dimension's is. coverage lists each feature of the design in timeline order, apart from the findings: covered (a dimension or note points at a face it made: an edge covers the latest feature among the faces it separates, a corner the latest among its edges' faces, a pattern's copy the pattern; by lists them), not_covered (a view draws a face it made, named from exact history, and nothing points at it), unknown (the faces a view draws of it aren't named from exact history), not_applicable (it is suppressed or rolled back, only reference parts draw it, or no view draws a face it made: a sketch, a plane). Coverage says a dimension or a note points at a feature, not that it is fully dimensioned. With sheet, the findings and the coverage are of that sheet only, and sheet echoes its id. The sheet is read as an export reads it: a deferred drawing is checked as it shows the model, with what it shows as it last was listed. Read-only: nothing is drawn or saved, and the same drawing always gives the same answer.")];
 
 fn check(s: &mut Session, p: &Value) -> Result<Value> {
     let request: CheckParams = crate::schema::read(CHECK, p)?;
@@ -120,12 +120,23 @@ fn on_sheet(d: &Drawing, sheet: u64, shown: SheetScene) -> Result<Vec<Finding>> 
     out.extend(shown.tables.iter().filter_map(|table| table_finding(sheet, table)));
     // Use the row the sheet actually reads. A drawing without a parts list may still be in progress.
     let stale: HashSet<_> = shown.out_of_date.iter().copied().collect();
+    let mut identified = BTreeMap::new();
     for balloon in &shown.balloons {
         if !matches!(balloon.status, Status::Ok) || stale.contains(&(balloon.balloon, ObjectKind::Balloon)) {
             continue;
         }
         if matches!(&balloon.row, solidcraft_doc::drawing::balloon::RowRead::NoList(choices) if choices.is_empty()) {
             continue;
+        }
+        if let solidcraft_doc::drawing::balloon::RowRead::Item { list, item } = &balloon.row
+            && let Some(record) = d.balloons.by_id(balloon.balloon)
+        {
+            let key = (balloon.view, *list, item, record.occurrence());
+            let first = identified.entry(key).or_insert(balloon.balloon);
+            if *first != balloon.balloon {
+                let why = format!("balloon {} already identifies this occurrence as item {item} in this view", ids::encode(*first));
+                out.push(finding(FindingKind::DuplicateBalloon, sheet, object(CheckedKind::Balloon, balloon.balloon), why));
+            }
         }
         if let Some(why) = crate::drawing_scene::row_why(&balloon.row) {
             out.push(finding(FindingKind::UnnumberedBalloon, sheet, object(CheckedKind::Balloon, balloon.balloon), why));
@@ -369,6 +380,8 @@ fn references(s: &Session, d: &Drawing, sheets: &[u64], held: &HashSet<(u64, Obj
     let read_placed = sessions.read_on(d, &wanted(&placed), solidcraft_doc::Document::resolve_placements).map_err(|e| bad(CHECK, e.to_string()))?;
     let mut out = Vec::new();
     let mut views = BTreeMap::new();
+    let mut models = BTreeMap::new();
+    let mut frames = BTreeMap::new();
     for (&(id, view, sheet), resolved) in balloons.iter().zip(read_balloons) {
         let target = object(CheckedKind::Balloon, id);
         if !matches!(resolved.status, Status::Ok) {
@@ -377,10 +390,44 @@ fn references(s: &Session, d: &Drawing, sheets: &[u64], held: &HashSet<(u64, Obj
         }
         let Some(balloon) = d.balloons.by_id(id) else { continue };
         let drawn = views.entry(view).or_insert_with(|| crate::drawing_view::drawn_view(s, d, view).ok());
-        if let Some(view) = drawn.as_ref()
-            && crate::drawing_view::left_out(view, balloon.occurrence(), &balloon.edge.body).is_some()
-        {
+        let Some(drawn) = drawn.as_ref() else { continue };
+        if crate::drawing_view::left_out(drawn, balloon.occurrence(), &balloon.edge.body).is_some() {
             out.push(finding(FindingKind::HiddenBalloonPart, sheet, target, "the view leaves out the part this balloon points at".into()));
+            continue;
+        }
+        let Some(point) = resolved.point else { continue };
+        if let Some(tip) = balloon.tip {
+            let frame = frames.entry(view).or_insert_with(|| {
+                let on = crate::drawing_view::on_sheet_from(&mut sessions, d, view, CHECK).ok()?;
+                crate::drawing_view::view_frame(drawn, &on.extents.model, Vec2::ZERO, CHECK).ok()
+            });
+            if frame.as_ref().is_some_and(|f| f.to_paper(point).dist(Vec2::from(tip)) > EPS) {
+                out.push(finding(
+                    FindingKind::DetachedBalloon,
+                    sheet,
+                    target.clone(),
+                    "the manual leader tip differs from its saved attachment".into(),
+                ));
+            }
+        }
+        // A section removes material. Testing against the uncut body would falsely hide its edges.
+        if drawn.cut.is_some() || drawn.flat.is_some() {
+            continue;
+        }
+        let shown =
+            models.entry(view).or_insert_with(|| crate::drawing_view::shown_by(&mut sessions, drawn).ok().map(|all| all.of_view(drawn).into_owned()));
+        let Some(set) = shown else { continue };
+        let normal = drawn.basis.normal();
+        for placed in &set.bodies {
+            let Some(body) = set.body(placed) else { continue };
+            if body.body.is_mesh() {
+                continue;
+            }
+            let start = point + normal * (2.0 * body.body.ray_tolerance().max(EPS));
+            if body.body.fire_ray(start, normal).is_ok_and(|hit| hit.is_some()) {
+                out.push(finding(FindingKind::OccludedBalloon, sheet, target, "the leader ends behind a face in this view".into()));
+                break;
+            }
         }
     }
     // A note's anchor stands as a reference does; each branch that doesn't is a finding of its own, by

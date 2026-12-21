@@ -43,6 +43,12 @@ pub enum FindingKind {
     UnnumberedBalloon,
     /// The view excludes the part this balloon identifies.
     HiddenBalloonPart,
+    /// The same occurrence is called out twice in this view and list.
+    DuplicateBalloon,
+    /// The leader's manual end no longer agrees with the associative tip.
+    DetachedBalloon,
+    /// A face lies between the attachment and the viewer.
+    OccludedBalloon,
     /// A view outside its sheet's drawing space or over its title block, or another object off the
     /// paper.
     OutsideSheet,
@@ -71,6 +77,9 @@ impl FindingKind {
         FindingKind::NotBallooned,
         FindingKind::UnnumberedBalloon,
         FindingKind::HiddenBalloonPart,
+        FindingKind::DuplicateBalloon,
+        FindingKind::DetachedBalloon,
+        FindingKind::OccludedBalloon,
         FindingKind::OutsideSheet,
         FindingKind::OverlappingViews,
         FindingKind::MissingDatum,

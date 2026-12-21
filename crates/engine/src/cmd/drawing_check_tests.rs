@@ -1463,3 +1463,19 @@ fn unnumbered_balloon_with_two_lists_clears_when_one_is_named() {
     run(&mut s, "drawing.balloon.edit", json!({"balloon": balloon, "set": {"parts_list": table}}));
     assert!(missing(&mut s).is_empty());
 }
+
+#[test]
+fn redundant_balloon_and_detached_tip_are_reported_once_and_clear_on_undo() {
+    let (mut s, view, _, at) = assembly();
+    let params = json!({"view": view, "edge": {"point": [5,0,0], "path": [at]}, "at": [30,20]});
+    run(&mut s, "drawing.balloon.add", params.clone());
+    let other = run(&mut s, "drawing.balloon.add", params)["balloon"].clone();
+    run(&mut s, "drawing.balloon.edit", json!({"balloon": other, "set": {"tip": [100,100]}}));
+    let reply = checked(&mut s, json!({}));
+    assert_eq!(of_kind(&reply, "duplicate_balloon").len(), 1);
+    assert_eq!(of_kind(&reply, "detached_balloon"), [named("balloon", &other)]);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(of_kind(&checked(&mut s, json!({})), "detached_balloon").is_empty());
+    run(&mut s, "edit.undo", json!({}));
+    assert!(of_kind(&checked(&mut s, json!({})), "duplicate_balloon").is_empty());
+}
