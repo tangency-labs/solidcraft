@@ -2213,9 +2213,11 @@ fn holders(sk: &SurfaceSheet, p: usize) -> Vec<Vec2> {
 
 /// A crossing cut's shadow is what it takes in the flat. A wall that lands exactly on a panel's
 /// face merges with it, so the shadow includes that panel even though the panel is still there
-/// (#34075). Drop the material both of the panel's faces still show. A bend the shadow squared
-/// through is not a panel face, and stays. A panel the shadow only shares an edge with is left
-/// alone: cutting it out would rewrite the shadow's loops.
+/// (#34075). Where both faces still show a piece of the shadow thicker than the sheet, that piece
+/// is the panel, and it goes. A bore along the panel is only a thin band past either face, no
+/// wider than the sheet is thick, and that band stays. A bend the shadow squared through is not a
+/// panel face, and stays. A panel the shadow only shares an edge with is left alone: cutting it
+/// out would rewrite the shadow's loops.
 #[allow(clippy::too_many_arguments)]
 fn without_surviving_panels(
     sk: &SurfaceSheet,
@@ -2249,9 +2251,16 @@ fn without_surviving_panels(
         }
         let flat: Vec<Region2> = seen.iter().map(|r| place.region(r)).collect();
         let overlap = planar_regions_boolean(through, &flat, BoolOp::Intersect, tol).map_err(|e| e.to_string())?;
-        if area(&overlap) > slack {
-            keep.extend(flat);
+        if area(&overlap) <= slack {
+            continue;
         }
+        // Both faces still show this. A bore's shadow runs past either face in a band no wider
+        // than the sheet. For a long band, twice the area over the perimeter is that width.
+        // A panel swallowed whole is wider than the sheet, and comes out of the shadow.
+        if 2.0 * area(&overlap) <= t * perimeter(&overlap).max(1.0) {
+            continue;
+        }
+        keep.extend(flat);
     }
     if keep.is_empty() {
         return Ok(through.to_vec());
