@@ -1291,8 +1291,8 @@ pub struct CircularPatternParams {
     #[schemars(with = "PointOrId")]
     pub center: Option<PointOrId>,
     /// How many, the original included: a whole number from 1 to 500 (1 keeps the original alone,
-    /// with no copy) or a unitless expression from 2 to 500 (kept as an expression). Left out
-    /// only with `pattern`.
+    /// with no copy) or a unitless expression that works out to a whole number from 2 to 500 (kept
+    /// as an expression). Left out only with `pattern`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "count_schema")]
     pub count: Option<Value>,

@@ -1399,9 +1399,13 @@ fn circular_count_of_one_keeps_the_original_alone_and_an_expression_needs_two() 
     let back = run(&mut s, "sketch.pattern.circular", json!({"pattern":one["pattern"],"count":1}));
     assert!(ids(&back["curves"]).is_empty(), "{back}");
     assert_eq!(sketch(&s).curves.len(), 1);
-    for (count, message) in
-        [(json!(0), "from 1 to 500"), (json!(501), "from 1 to 500"), (json!("1"), "from 2 to 500"), (json!("1 + 0"), "from 2 to 500")]
-    {
+    for (count, message) in [
+        (json!(0), "from 1 to 500"),
+        (json!(501), "from 1 to 500"),
+        (json!("1"), "from 2 to 500"),
+        (json!("1 + 0"), "from 2 to 500"),
+        (json!("3.5"), "from 2 to 500"),
+    ] {
         let e = s.execute("sketch.pattern.circular", &json!({"entities":["seed"],"center":[0,0],"count":count})).unwrap_err().to_string();
         assert!(e.contains(message), "{count}: {e}");
     }
