@@ -8476,6 +8476,157 @@ fn a_plate_with_round_corners_thickens_to_its_prism() {
     }
 }
 
+/// A flat blank of six rectangles in the plane y = 0, sewn into one open sheet 680 by 530: a
+/// 400 x 230 panel, a 280 x 230 panel beside it and four flanges 150 deep, with a slot `w` wide
+/// between the two flanges on each side, centred on x = -200. A flange's edge on a panel ends
+/// `w / 2` short of the panels' corner, so the sew splits the panel's edge there; it sews at
+/// 0.254, or at `w / 4` when that is less, so that it does not glue those ends to the corner.
+fn slotted_blank(w: f64) -> Body {
+    use crate::sweep::{planar_faces, Curve};
+
+    let patch = |x0: f64, x1: f64, z0: f64, z1: f64| {
+        let c = [[x0, 0.0, z0], [x1, 0.0, z0], [x1, 0.0, z1], [x0, 0.0, z1]];
+        let sides: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: c[i],
+                end: c[(i + 1) % 4],
+            })
+            .collect();
+        planar_faces(&sides).unwrap()
+    };
+    let (a, b) = (-200.0 - 0.5 * w, -200.0 + 0.5 * w);
+    let patches = [
+        patch(-200.0, 200.0, -115.0, 115.0),
+        patch(-480.0, -200.0, -115.0, 115.0),
+        patch(-480.0, a, -265.0, -115.0),
+        patch(b, 200.0, -265.0, -115.0),
+        patch(-480.0, a, 115.0, 265.0),
+        patch(b, 200.0, 115.0, 265.0),
+    ];
+    let refs: Vec<&Body> = patches.iter().collect();
+    let sewn = crate::stitch::sew(&refs, f64::min(0.254, 0.25 * w)).unwrap();
+    assert!(!sewn.closed);
+    sewn.body
+}
+
+/// The y component (1 or -1) of the front normal of [`slotted_blank`], read at the first
+/// panel's middle.
+fn blank_front(blank: &Body) -> f64 {
+    let order = crate::measure::tests::kernel_order(blank);
+    let faces = blank.counts().unwrap()[0];
+    let normals: Vec<[f64; 3]> = (0..faces)
+        .filter_map(|f| blank.face_normal_at_point(&order, f, [0.0; 3]).unwrap())
+        .map(|n| n.value)
+        .collect();
+    assert_eq!(normals.len(), 1);
+    assert_eq!(normals[0][1].abs(), 1.0, "{normals:?}");
+    normals[0][1]
+}
+
+/// Checks that `body` is [`slotted_blank`] of slots `w` made one closed solid from y = `low` to
+/// y = `high`: one lump (one region besides the outside, each with one shell), of the blank's
+/// area times the thickness, with the slots open through it.
+fn assert_slotted_plate(body: &Body, w: f64, [low, high]: [f64; 2], what: &str) {
+    use crate::measure::PointClass::{Inside, Outside};
+    use solidcore::topology::brep::p1;
+
+    assert!(body.is_manifold_solid().unwrap(), "{what}");
+    {
+        let b = body.lock();
+        let regions = p1::regions(&b, None).unwrap().len();
+        let shells = b.shells().ids().count();
+        assert_eq!((regions, shells), (2, 2), "{what}: regions and shells");
+    }
+    // the blank's bounding rectangle less its two slots
+    let want = (680.0 * 530.0 - 2.0 * (w * 150.0)) * (high - low);
+    let got = volume(body);
+    assert!(rel(got, want) < 1e-9, "{what}: {got} against {want}");
+    let (from, to) = body.bounds().unwrap();
+    assert!(
+        (from[1] - low).abs() < 1e-9 && (to[1] - high).abs() < 1e-9,
+        "{what}: y from {} to {}, not {low} to {high}",
+        from[1],
+        to[1]
+    );
+    // halfway through the plate: inside a panel, outside in the middle of each slot
+    let y = 0.5 * (low + high);
+    for (at, want) in [
+        ([0.0, y, 0.0], Inside),
+        ([-200.0, y, -190.0], Outside),
+        ([-200.0, y, 190.0], Outside),
+    ] {
+        assert_eq!(body.classify_point(at).unwrap(), want, "{what}: at {at:?}");
+    }
+}
+
+/// [`slotted_blank`] with slots 2, 1 and 0.5 wide, thickened by 3, -3, 5 and 10, and by 3
+/// symmetrically, is one closed solid with its slots open ([`assert_slotted_plate`]): on the
+/// blank's front for a positive thickness, behind it for a negative one, half each way when
+/// symmetric.
+///
+/// The thickened sheet's merged offset is open along the blank's rim until the blank is merged
+/// in, so upstream's widening of its stitch welded the walls of each slot together, and the
+/// thicken was refused as not a closed solid.
+#[test]
+fn a_sewn_blank_thickens_with_its_narrow_slots_open() {
+    all_fixes();
+    for w in [2.0, 1.0, 0.5] {
+        for (t, symmetric) in [
+            (3.0, false),
+            (-3.0, false),
+            (5.0, false),
+            (10.0, false),
+            (3.0, true),
+        ] {
+            let what = format!("slots {w} wide, by {t}, symmetric {symmetric}");
+            let body = slotted_blank(w);
+            let end = t * blank_front(&body);
+            thicken(&body, t, symmetric).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            let ends = if symmetric {
+                [-0.5 * t, 0.5 * t]
+            } else {
+                [end.min(0.0), end.max(0.0)]
+            };
+            assert_slotted_plate(&body, w, ends, &what);
+        }
+    }
+}
+
+/// [`a_sewn_blank_thickens_with_its_narrow_slots_open`] with the kernel's rounded offset
+/// (`extend_convex_edges` off), which [`thicken`] does not ask for: that path widened the stitch
+/// of its merged offset too.
+#[test]
+fn a_sewn_blank_thickens_with_its_narrow_slots_open_by_the_rounded_offset() {
+    use solidcore::offset::offset_executive::p2::{shell_brep_simple, OffsetOptions, ShellOptions};
+
+    all_fixes();
+    for w in [2.0, 1.0, 0.5] {
+        for t in [3.0, -3.0] {
+            let what = format!("slots {w} wide, by {t}, rounded");
+            let body = slotted_blank(w);
+            let end = t * blank_front(&body);
+            session::with_body("SmApiShellBrepFull", &body, |k, b| {
+                let options = ShellOptions {
+                    offset: OffsetOptions {
+                        distance: t,
+                        extend_convex_edges: false,
+                        merge_results: true,
+                    },
+                    create_offset_solid: true,
+                    merge_sheet_side_walls: true,
+                };
+                match shell_brep_simple(k, b, options, &[]) {
+                    Ok(made) => super::replace_closed(k, b, made, crate::body::Expect::SOLID),
+                    Err(e) => Ok(Err(super::status(e, &super::in_list(b)))),
+                }
+            })
+            .and_then(|r| r)
+            .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            assert_slotted_plate(&body, w, [end.min(0.0), end.max(0.0)], &what);
+        }
+    }
+}
+
 /// tangency-labs/solidcraft#32027: [`super::sheet_turns_sharply`] pairs an edge's uses as the
 /// construction does (a manifold edge has four uses: two faces, two sides each). What is left of
 /// the block: its top and a side meet at a right angle; the top alone, or the top and the bottom

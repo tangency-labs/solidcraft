@@ -1,0 +1,1 @@
+offset: the merged offset of a thickened sheet with a rim is stitched once and no longer widened, so a sewn sheet whose narrow slots the widening welded shut thickens with them open instead of being refused as not a closed solid
