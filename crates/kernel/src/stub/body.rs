@@ -385,6 +385,13 @@ impl Body {
         unanswered("Body::nearest_face", None)
     }
 
+    /// [`Body::nearest_face`]'s distance for each of `points`: infinite (counted) in the stub
+    /// build, as the solidcore build's where none is answered.
+    #[must_use]
+    pub fn nearest_distances(&self, points: &[Vec3]) -> Vec<f64> {
+        unanswered("Body::nearest_distances", vec![f64::INFINITY; points.len()])
+    }
+
     /// The face's plane, when it is planar; none (counted) in the stub build.
     #[must_use]
     pub fn face_plane(&self, _index: usize) -> Option<Plane> {
@@ -1279,6 +1286,11 @@ impl Body {
         unanswered("Body::face_boxes", None)
     }
 
+    /// No exact face boxes are available without a kernel.
+    pub fn touches_within(&self, _other: &Body, _tol: f64) -> Result<Option<bool>> {
+        unanswered("Body::touches_within", Ok(None))
+    }
+
     /// Which faces' boxes lie within `tol` of `p`: none in the stub build.
     #[must_use]
     pub fn faces_near(&self, _p: Vec3, _tol: f64) -> Option<Vec<bool>> {
@@ -1329,6 +1341,14 @@ impl Body {
     /// Always, in the stub build: it measures no face.
     pub fn face_within(&self, _p: Vec3, _reach: f64) -> Result<Option<usize>> {
         refused("the face within reach of a point")
+    }
+
+    /// Whether each of `points` has a face within `reach`.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it measures no face.
+    pub fn points_within_faces(&self, _points: &[Vec3], _reach: f64) -> Result<Vec<bool>> {
+        refused("the faces within reach of points")
     }
 
     /// The direction from edge `edge` into face `face`.
@@ -1447,6 +1467,26 @@ impl Body {
         _tol: f64,
     ) -> Result<Vec<solidcraft_kernel_api::op_values::OpenStretch>> {
         refused("open stretches")
+    }
+
+    /// Exact plane sections labelled by record face.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no faces of its own.
+    pub fn plane_sections(&self, _plane: &Plane) -> Result<Vec<(usize, solidcraft_kernel_api::record::brep::Curve, [f64; 2])>> {
+        refused("plane sections")
+    }
+
+    /// Exact plane sections of the listed record faces only.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no faces of its own.
+    pub fn selected_plane_sections(
+        &self,
+        _plane: &Plane,
+        _faces: &[usize],
+    ) -> Result<Vec<(usize, solidcraft_kernel_api::record::brep::Curve, [f64; 2])>> {
+        refused("plane sections")
     }
 
     /// The nearest points of face `face` of this body and face `other_face` of `other` held to
