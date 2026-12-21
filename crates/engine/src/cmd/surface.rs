@@ -4,7 +4,7 @@
 use serde_json::Value;
 use solidcraft_doc::{
     BlendSide, EdgeContinuity, Expr, ExtendMode, ExtendTo, FaceAt, FeatureKind, FilletTrim, PatchContinuity, PlaneRef, ProfileSel, RuledCorners,
-    RuledMode, TrimCurves, expr::Kind,
+    RuledMode, SurfaceFilletType, TrimCurves, expr::Kind,
 };
 use solidcraft_doc::{BodyName, SketchId};
 use solidcraft_doc::{Dir, FacePick, Position};
@@ -1217,7 +1217,17 @@ fn surface_fillet(s: &mut Session, p: &Value) -> Result<Value> {
     let radius = required_expr(p, "radius", cmd, "`radius` is required")?;
     check_expr(s, &radius, Kind::Length, cmd, "radius")?;
     let trim = trim_param(p, cmd)?;
-    add_feature(s, p, FeatureKind::SurfaceFillet { a, b, radius, trim, extend: optional_flag(p, "extend", false, cmd)? })
+    let section = match p.get("type") {
+        None | Some(Value::Null) => SurfaceFilletType::Constant,
+        Some(Value::String(t)) => match t.to_ascii_lowercase().as_str() {
+            "constant" => SurfaceFilletType::Constant,
+            "chord" => SurfaceFilletType::Chord,
+            "curvature" | "g2" => SurfaceFilletType::Curvature,
+            _ => return Err(bad(cmd, "`type` must be constant, chord or curvature")),
+        },
+        Some(_) => return Err(bad(cmd, "`type` must be constant, chord or curvature")),
+    };
+    add_feature(s, p, FeatureKind::SurfaceFillet { a, b, radius, trim, extend: optional_flag(p, "extend", false, cmd)?, section })
 }
 
 fn ruled(s: &mut Session, p: &Value) -> Result<Value> {
@@ -2471,6 +2481,51 @@ mod tests {
         let b = &st.body("Box").unwrap().body;
         assert!(!b.is_surface() && b.face_count() == 6, "{}", b.face_count());
         assert!((volume(s, "Box") - 2000.0).abs() < 1e-9 && (area(s, "Box") - 1000.0).abs() < 1e-9, "{} {}", volume(s, "Box"), area(s, "Box"));
+    }
+
+    /// Surface Fillet's cross-sections (#32435) on the sheet standing square on the box's top
+    /// (x = 0, y 0..10). A round turning through t = 90 degrees with chord c has radius
+    /// c / (2 sin(t / 2)) = c / sqrt 2, so a chord of 2 sqrt 2 is the radius-2 round of
+    /// `surface_fillet_rounds_a_sheet_standing_on_a_solid_face`: 80 + 10 pi, reaching x = 2. A
+    /// curvature-continuous round of 2 meets both where the circular one does (2 from the seam),
+    /// so the sheet keeps 10 x 8 = 80 and the round reaches x = 2; its section runs between
+    /// (2, 0) and (0, 2), so it is longer than their chord 2 sqrt 2 and shorter than the two
+    /// legs through the corner, 4: its area lies between 10 * 2 sqrt 2 and 10 * 4. Both keep their
+    /// type through saving and opening; an unknown type is refused.
+    #[test]
+    fn surface_fillet_takes_a_chord_or_curvature_continuous_section() {
+        let sheet_at = json!({"body": "S", "point": [0, 5, 6]});
+        let top_at = json!({"body": "Box", "point": [5, 5, 0]});
+        let r2 = 2f64.sqrt();
+        let reach = |s: &Session, case: &str| {
+            let bb = bbox(s, "S");
+            assert!(
+                bb.min.x.abs() < 1e-6 && (bb.max.x - 2.0).abs() < 1e-6 && bb.min.z.abs() < 1e-6 && (bb.max.z - 10.0).abs() < 1e-6,
+                "{case}: {bb:?}"
+            );
+            box_unchanged(s);
+        };
+        let mut s = box_and_standing_sheet(-5.0);
+        run(&mut s, "surface.fillet", json!({"a": sheet_at, "b": top_at, "radius": 2.0 * r2, "type": "chord"}));
+        let want = 80.0 + 10.0 * std::f64::consts::PI;
+        for s in [&s, &Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap())] {
+            assert!((area(s, "S") - want).abs() < 1e-3, "chord: {} vs {want}", area(s, "S"));
+            reach(s, "chord");
+        }
+        let mut s = box_and_standing_sheet(-5.0);
+        run(&mut s, "surface.fillet", json!({"a": sheet_at, "b": top_at, "radius": 2, "type": "G2"}));
+        let saved = s.doc.to_json();
+        assert!(saved.contains("\"section\": \"curvature\"") || saved.contains("\"section\":\"curvature\""), "saved as curvature");
+        for s in [&s, &Session::new(solidcraft_doc::Document::from_json(&saved).unwrap())] {
+            let round = area(s, "S") - 80.0;
+            assert!(round > 10.0 * 2.0 * r2 + 1e-3 && round < 40.0 - 1e-3, "curvature: round of {round}");
+            reach(s, "curvature");
+        }
+        let e = box_and_standing_sheet(-5.0)
+            .execute("surface.fillet", &json!({"a": sheet_at, "b": top_at, "radius": 2, "type": "elliptic"}))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("constant, chord or curvature"), "{e}");
     }
 
     /// Surface Fillet between a surface and a solid's face (#769): the sheet standing on the box's
