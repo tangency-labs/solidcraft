@@ -137,7 +137,7 @@ fn a_surface_loft_with_a_connector_edited_to_a_centerline_builds() {
     h.app
         .run(
             "surface.loft",
-            json!({"sections": [{"sketch": "Start"}, {"sketch": "End"}], "name": "Duct",
+            json!({"sections": [{"sketch": "Start", "profiles": [0]}, {"sketch": "End", "profiles": [0]}], "name": "Duct",
                 "connectors": [[{"curve": "c", "at": 0.25}, {"curve": "c", "at": 0.25}]]}),
         )
         .unwrap();
@@ -153,14 +153,6 @@ fn a_surface_loft_with_a_connector_edited_to_a_centerline_builds() {
     d.inputs[1].items = vec![Sel::SketchCurve { id: "bend".into(), sketch: Some(path) }];
     let Kind::Surface(Surf::Loft { rail_type, .. }) = &mut d.kind else { panic!("{:?}", d.kind) };
     *rail_type = 1;
-    h.frames(2);
-    let d = h.app.dialog.as_ref().unwrap();
-    let cmds = crate::dialogs::preview_commands(&h.app, d);
-    h.step(&json!({"key":"Enter"})).unwrap();
-    h.frames(2);
-    let d = h.app.dialog.as_ref();
-    panic!("DEBUG cmds={cmds:?} after_enter_open={} err={:?} inputs={:?} kind={:?}", d.is_some(), d.and_then(|d| d.error.clone()), d.map(|d| d.inputs.iter().map(|i| i.items.clone()).collect::<Vec<_>>()), d.map(|d| &d.kind));
-    #[allow(unreachable_code)]
     ok(&mut h);
     assert_eq!(stored(&h), (Some(SweepRail { sketch: SketchId(path), curves: vec!["bend".into()] }), 0));
     // The walls of the quarter torus (by Pappus `2 pi 5 * pi 20 / 2 = 100 pi^2`, to the loft's

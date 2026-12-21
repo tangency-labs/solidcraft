@@ -227,6 +227,36 @@ fn a_surface_loft_centerline_with_what_it_cannot_take_is_refused() {
     assert_eq!(s.doc.features.len(), before);
 }
 
+/// A file edited by hand can hold both a centerline and a connector, which the command refuses.
+/// Such a loft is refused when it is built too, saying which to remove, not built without the
+/// connector.
+#[test]
+fn a_saved_surface_loft_with_a_centerline_and_a_connector_is_not_built_without_the_connector() {
+    fn add_centerline(v: &mut Value, line: &Value) -> usize {
+        match v {
+            Value::Object(o) => {
+                let here = usize::from(o.contains_key("connectors"));
+                if here == 1 {
+                    o.insert("centerline".into(), line.clone());
+                }
+                here + o.values_mut().map(|v| add_centerline(v, line)).sum::<usize>()
+            }
+            Value::Array(a) => a.iter_mut().map(|v| add_centerline(v, line)).sum(),
+            _ => 0,
+        }
+    }
+    let mut s = setup();
+    surface_loft(&mut s, ["Start", "End"], "Duct", json!({"connectors": [[{"curve": "c", "at": 0.25}, {"curve": "c", "at": 0.25}]]})).unwrap();
+    let path = s.doc.find_feature("Path").unwrap().id;
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    assert_eq!(add_centerline(&mut saved, &json!({"sketch": path, "curves": ["quarter"]})), 1);
+    let reopened = crate::session_new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    let state = reopened.world_state().unwrap();
+    let said: Vec<&str> = state.results.iter().filter_map(|r| r.error.as_deref()).collect();
+    let said = said.join("; ");
+    assert!(said.contains("takes no connectors"), "{said}");
+}
+
 /// The quarter circle drawn instead as a 3D arc in a 3D sketch (`Space`), through the same three
 /// points: the surface loft follows the arc itself, as it follows the planar `quarter`, so its
 /// walls are the same quarter torus walls, `100 pi^2`, and agree with the planar centerline's to
