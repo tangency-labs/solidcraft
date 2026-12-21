@@ -298,17 +298,16 @@ fn create_face_in_region_from_surface_impl(
             // bounds enclose only an exactly evaluated trim (`TrimPair::of`); a UV line's
             // rounding is carried to its surface on a plane alone (`line_trim_data`), so
             // there the line itself stays.
-            uv_curves.push(match surface.kind() {
-                SurfaceKind::Plane(_) => Curve::from(uv),
-                _ => {
-                    let mut spline = uv.base_with_nurb()?.into_owned();
-                    let net = spline.get_or_create_gw_nurb()?;
-                    for (cp, corner) in net.cpts_mut().iter_mut().zip(at(&natural.uv_ends, ii)?) {
-                        (cp.x, cp.y) = (corner.x, corner.y);
-                    }
-                    Curve::from(spline)
-                }
-            });
+            if matches!(surface.kind(), SurfaceKind::Plane(_)) {
+                uv_curves.push(Curve::from(uv));
+                continue;
+            }
+            let mut spline = uv.base_with_nurb()?.into_owned();
+            let net = spline.get_or_create_gw_nurb()?;
+            for (cp, corner) in net.cpts_mut().iter_mut().zip(at(&natural.uv_ends, ii)?) {
+                (cp.x, cp.y) = (corner.x, corner.y);
+            }
+            uv_curves.push(Curve::from(spline));
         }
 
         // the old algorithm (sbUseOldAlgorithm is a constexpr TRUE)
