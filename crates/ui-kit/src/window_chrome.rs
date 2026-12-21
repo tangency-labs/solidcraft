@@ -486,6 +486,9 @@ const BUTTONS: [PointerButton; 3] = [PointerButton::Primary, PointerButton::Seco
 /// Either way the stale press is let go first, away from where it was pressed so it is no click.
 fn release_lost_presses(ctx: &egui::Context, raw: &mut egui::RawInput, pen_touches: &[egui::TouchId]) {
     let window = raw.screen_rect.unwrap_or_else(|| ctx.viewport_rect());
+    // In the window as the platform counts it: its right and bottom edges are already outside
+    // (winit's client rect, so a pointer at x = width has left).
+    let inside = |p: Pos2| p.x >= window.left() && p.x < window.right() && p.y >= window.top() && p.y < window.bottom();
     let mut held: Vec<PointerButton> = BUTTONS.into_iter().filter(|b| ctx.input(|i| i.pointer.button_down(*b))).collect();
     let mut left_holding = ctx.data(|d| d.get_temp::<bool>(left_holding_id())).unwrap_or(false);
     let (last, modifiers) = ctx.input(|i| (i.pointer.latest_pos().or(i.pointer.interact_pos()).unwrap_or(Pos2::ZERO), i.modifiers));
@@ -502,9 +505,9 @@ fn release_lost_presses(ctx: &egui::Context, raw: &mut egui::RawInput, pen_touch
             // Only a pointer last seen inside: one already reported outside is followed by the
             // platform, whose leave can come twice (Windows sends it on the way out and again
             // from its leave notice, after the motion outside, #35589).
-            egui::Event::PointerGone => left_holding = !held.is_empty() && window.contains(at),
+            egui::Event::PointerGone => left_holding = !held.is_empty() && inside(at),
             egui::Event::PointerMoved(p) => {
-                if left_holding && !held.is_empty() && window.contains(*p) {
+                if left_holding && !held.is_empty() && inside(*p) {
                     release_all(&mut held, at, &mut events);
                 }
                 left_holding = false;
@@ -1616,6 +1619,14 @@ mod tests {
             |_| {},
         );
         assert!(!h.ctx.input(|i| i.pointer.primary_down()));
+        // Out by the right edge: the first point outside is x = 400 in a window 400 wide, which
+        // is not back in.
+        let mut h = Hooked::new();
+        h.frame(h.press(pos2(390.0, 60.0), Default::default()), true, |_| {});
+        assert!(!released(&h.frame(vec![Event::PointerGone, Event::PointerMoved(pos2(400.0, 60.0))], true, |_| {})), "on the edge is outside");
+        h.frame(vec![Event::PointerGone], true, |_| {});
+        assert!(!released(&h.frame(vec![Event::PointerMoved(pos2(380.0, 60.0))], true, |_| {})));
+        assert!(h.ctx.input(|i| i.pointer.primary_down()));
     }
 
     #[test]
