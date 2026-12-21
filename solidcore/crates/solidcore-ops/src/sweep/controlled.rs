@@ -41,8 +41,17 @@ pub const MIN_PARALLEL_CROSSING: f64 = 0.087_266_462_599_716_47;
 pub const MIN_DIRECTION_ACROSS: f64 = 1e-3;
 
 /// One piece of a controlled sweep's path.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Piece {
+    /// An exact rational B-spline; points are Euclidean coordinates and positive weights.
+    Spline {
+        /// Polynomial degree.
+        degree: usize,
+        /// Control points (x, y, z, weight).
+        points: Vec<[f64; 4]>,
+        /// Expanded knot vector.
+        knots: Vec<f64>,
+    },
     /// From `a` to `b`.
     Line {
         /// Its start.
@@ -146,8 +155,38 @@ pub(super) fn p3(v: Vec3) -> [f64; 3] {
     [v.x, v.y, v.z]
 }
 
-pub(super) fn kernel_piece(p: &Piece) -> KPiece {
-    match *p {
+pub(super) fn kernel_piece(p: &Piece) -> solidcore::Result<KPiece> {
+    Ok(match *p {
+        Piece::Spline {
+            degree,
+            ref points,
+            ref knots,
+        } => {
+            use solidcore::nurbs::{crv_basic::Curve, math::CPoint};
+            if points
+                .iter()
+                .any(|p| !p.iter().all(|v| v.is_finite()) || p.get(3).is_none_or(|w| *w <= 0.0))
+            {
+                return Err(solidcore::SolidError::invalid_input(
+                    "sweep::stations",
+                    "a spline centerline with non-positive weights or non-finite coordinates",
+                ));
+            }
+            // Match the curve-list conversion: unit weights describe a polynomial,
+            // rather than a rational curve with a constant denominator. Keeping it
+            // polynomial avoids cancellation in its rational derivative construction.
+            let polynomial = points.iter().all(|p| p.get(3) == Some(&1.0));
+            let mut control = Vec::new();
+            for &[x, y, z, w] in points {
+                let point = Vec3::new(x, y, z);
+                control.push(if polynomial {
+                    CPoint::from_point(point)
+                } else {
+                    CPoint::weighted(point, w)
+                });
+            }
+            KPiece::Spline(Curve::new(control, degree, knots.clone())?)
+        }
         Piece::Line { a, b } => KPiece::Line { a: v3(a), b: v3(b) },
         Piece::Arc {
             centre,
@@ -173,7 +212,7 @@ pub(super) fn kernel_piece(p: &Piece) -> KPiece {
             angle,
             rise,
         },
-    }
+    })
 }
 
 /// The body's record index of each of `ids`.
@@ -205,6 +244,14 @@ pub fn sweep_controlled(
 ) -> Result<(Body, SweptFaces)> {
     if path.is_empty() || laws.rails.len() > 2 {
         return Err(Error::Argument);
+    }
+    if path
+        .iter()
+        .any(|piece| matches!(piece, Piece::Spline { .. }))
+    {
+        return Err(Error::Unsupported(
+            "a spline path: not certified in the controlled sweep",
+        ));
     }
     let made = run(
         "sweep_controlled",
@@ -260,7 +307,10 @@ fn build(
         rails.push(c.clone());
     }
     let kpath = Path {
-        pieces: path.iter().map(kernel_piece).collect(),
+        pieces: path
+            .iter()
+            .map(kernel_piece)
+            .collect::<solidcore::Result<_>>()?,
     };
     if !kpath.corner_fractions()?.is_empty() {
         return Ok(Err(Error::Unsupported(

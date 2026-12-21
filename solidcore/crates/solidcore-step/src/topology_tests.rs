@@ -2723,7 +2723,7 @@ fn a_band_on_a_spline_closed_in_both_parameters_keeps_its_face() {
             }
         }
     }
-    let (surface, _) = crate::write::topology::surface(&form).unwrap();
+    let (surface, _) = crate::write::topology::surface(&form, 0.0).unwrap();
     let mut writer = Writer::new();
     let id = GeomWriter::new(&mut writer).surface(&surface);
     let w = W { s: writer.data(), n: writer.len() as u64 };
