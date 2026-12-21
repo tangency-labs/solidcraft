@@ -243,8 +243,10 @@ pub(super) fn align(s: &mut Session, p: &Value) -> Result<Value> {
     // Placements inside a component placed more than once move in every placement of it: the
     // command still runs (as occurrence.move does), and says so for the dialog's warning.
     let shared: Vec<&Vec<u64>> = paths.iter().filter(|path| s.occurrence_shared(path)).collect();
+    // An alignment that moves nothing still commits a placement a `capture: false` alignment left pending.
+    let commits_pending = capture && updates.iter().any(|(id, _, _)| s.pending_moves.contains_key(id));
     if capture {
-        if world_move != IDENTITY || updates.iter().any(|(id, _, _)| s.pending_moves.contains_key(id)) {
+        if world_move != IDENTITY || commits_pending {
             for (id, next, _) in updates {
                 s.clear_pending_move(id);
                 if let Some(x) = s.doc_mut().occurrences.iter_mut().find(|x| x.id == id) {
@@ -268,7 +270,7 @@ pub(super) fn align(s: &mut Session, p: &Value) -> Result<Value> {
     // Joints that hold a placement to something fixed put it back when the design is solved: say
     // so, as `occurrence.move` does, instead of answering with a move that did not happen.
     let mut put_back = Vec::new();
-    if capture && world_move != IDENTITY {
+    if capture && (world_move != IDENTITY || commits_pending) {
         for (id, next) in placed {
             let held = after_joints(s, &json!({}), id, next, cmd);
             if held.reverted
