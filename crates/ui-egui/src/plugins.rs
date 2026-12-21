@@ -377,6 +377,9 @@ pub(crate) fn inventory_reads(dir: &Path) -> usize {
 
 /// Installed and inspected packages share one reader across Preferences, menus and ribbon slots.
 pub(crate) fn inventory<'a>(dir: Option<&Path>, inspected: impl Iterator<Item = &'a String>) -> (Vec<Plugin>, Vec<Skipped>) {
+    if !solidcraft_engine::plugin::available() {
+        return (Vec::new(), Vec::new());
+    }
     #[cfg(test)]
     if let Some(dir) = dir {
         *INVENTORY_READS.lock().unwrap().entry(dir.to_path_buf()).or_default() += 1;
@@ -918,6 +921,9 @@ fn resource_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
 
 /// Whether an installed plugin is offered. Unknown ids are on; an id in `disabled_plugins` is off.
 pub fn enabled(app: &SolveApp, id: &str) -> bool {
+    if !solidcraft_engine::plugin::available() {
+        return false;
+    }
     !app.preferences.disabled_plugins.contains(id)
 }
 
@@ -941,6 +947,13 @@ pub fn page(app: &mut SolveApp, ui: &mut egui::Ui) {
 pub(crate) fn page_in_dir(app: &mut SolveApp, ui: &mut egui::Ui, dir: Option<&Path>) {
     crate::ui_kit::settings_page(ui, |ui| {
         crate::ui_kit::settings_heading(ui, tr!("ui.plugins"), tr!("prefs.plugins_intro"));
+        if !solidcraft_engine::plugin::available() {
+            #[cfg(target_os = "android")]
+            ui.label(tr!("android.plugins.disabled"));
+            #[cfg(not(target_os = "android"))]
+            ui.label(tr!("ui.plugins_ipad_beta_disabled"));
+            return;
+        }
         let Some(dir) = dir else {
             ui.label(tr!("ui.plugins_desktop"));
             return;
