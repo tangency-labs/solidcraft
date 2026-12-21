@@ -9,7 +9,7 @@
 }
 ```
 
-The reply's `pmi` says how many datums, tolerances and dimensions were written and lists each datum, frame or dimension that was not, with the reason. Nothing is dropped without a line in `not_written`.
+The reply's `pmi` says how many datums, tolerances and dimensions were written and lists each datum, frame or dimension that was not, with the reason. Notes are not written (they are personal documentation, not PMI); `not_written` has one line saying how many the design has, such as `1 note: notes are not written to STEP`. Nothing is dropped without a line in `not_written`.
 
 What is written:
 
