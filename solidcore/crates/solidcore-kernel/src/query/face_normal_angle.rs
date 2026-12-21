@@ -8,6 +8,7 @@
 //! |---------------------------|--------------------------------------------------------|
 //! | [`normal_angle_interval`] | plane, cylinder, cone, sphere, ring torus, ball patch  |
 //! |                           | B-spline net, extrusion of a B-spline generator        |
+//! | [`normal_angle_past`]     | B-spline net, extrusion of a B-spline generator        |
 //!
 //! **Closed forms** (plane, cylinder, cone, sphere, ring torus; a ball patch by its sphere,
 //! where its net is certified on it). The ball that holds the face's proved box (for a ball
@@ -69,18 +70,28 @@
 //! against a pull direction, a notice naming how far a face tilts; thresholds and words are
 //! the caller's.
 //!
+//! **Past an angle** ([`normal_angle_past`]): whether the outward normal turns more than an
+//! angle from the direction anywhere on the face, with a point of it where it does, from the
+//! same nets. Each piece compares `N . d` with `cos(angle) |N|` rather than bounding `N` in a
+//! cone, so a face that runs along the direction somewhere (a wall along a pull, its normals
+//! square to it) is proved within a quarter turn, which the interval's cones can't prove
+//! (they reach past it by up to their half angle). For a caller that must tell a face that
+//! leans back past a threshold from one the interval merely can't clear.
+//!
 //! Deviations: not a port.
 
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::native_failure;
 use crate::geom::certified::{above, cross_length, dot, next_down, next_up};
+use crate::geom::extent2d::Extent2d;
 use crate::geom::extent3d::Extent3d;
+use crate::intersect::point_class::PointClassType;
 use crate::math::det;
 use crate::nurbs::b_spline_surface::p1::BSplineSurfaceForm;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::math::{gamma, NOW};
 use crate::nurbs::srf_basic::Surface as NlSurface;
-use crate::query::api_queries::face_normal_at_uv;
+use crate::query::api_queries::{face_classify_uv, face_normal_at_uv};
 use crate::query::brep as qbrep;
 use crate::query::face::p1::proved_uv_box;
 use crate::query::normal::UnitVector;
@@ -88,14 +99,14 @@ use crate::surface::cone::Cone;
 use crate::surface::implicit::Implicit;
 use crate::surface::recognise::{analytic_of, Recognised};
 use crate::surface::surf_of_extrusion::SurfOfExtrusion;
-use crate::surface::surface::fold_certificate::NetNormals;
+use crate::surface::surface::fold_certificate::{NetNormals, NetPast};
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::Surface;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::face::p2 as fp2;
 use crate::topology::face::p4 as fp4;
 use crate::topology::FaceuseId;
-use crate::{Brep, FaceId, Kernel, Point2, Result, SolidError, Vec3};
+use crate::{Brep, FaceId, Kernel, Point2, Point3, Result, SolidError, Vec3};
 use core::f64::consts::{FRAC_PI_2, PI};
 
 /// A proved interval `[lo, hi]` (radians, within `0..=pi`) of the angle between `direction`
@@ -845,6 +856,23 @@ fn net_interval(
     surface: &Surface,
     d: Vec3,
 ) -> Result<Option<[f64; 2]>> {
+    let Some((normals, domain, reversed)) = net_sense(k, b, f, fu, surface)? else {
+        return Ok(None);
+    };
+    normals.interval(k, &domain, reversed, d)
+}
+
+/// The normals of face `f`'s exact control net (module docs), the face's proved UV box, and
+/// whether its use `fu` turns them against the net's `Du x Dv`; `None` where the net is not
+/// read so (a fitted net, a kept sweep, no proved box, no form, no point that decides the
+/// sense).
+fn net_sense(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    fu: FaceuseId,
+    surface: &Surface,
+) -> Result<Option<(NetNormals, Extent2d, bool)>> {
     if surface.net_is_fitted() || surface.kept_sweep().is_some() {
         return Ok(None);
     }
@@ -892,10 +920,118 @@ fn net_interval(
             continue;
         };
         if let Some(reversed) = normals.reversed_at(k, &domain, uv, n.value)? {
-            return normals.interval(k, &domain, reversed, d);
+            return Ok(Some((normals, domain, reversed)));
         }
     }
     Ok(None)
+}
+
+/// What [`normal_angle_past`] finds about a face.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NormalPast {
+    /// The outward normal turns more than the angle from the direction at `point`, a point
+    /// of the face (its surface at `uv`), and everywhere on a piece of the face's surface
+    /// about it.
+    Somewhere {
+        /// The point's surface parameters.
+        uv: Point2,
+        /// The point.
+        point: Point3,
+    },
+    /// Nowhere on the face does it.
+    Nowhere,
+}
+
+/// Whether the outward normal of face `f` (the sense of its use `fu`) turns more than `angle`
+/// (radians, within `0..=pi`) from `direction` anywhere on the face, with a point of the face
+/// where it does; `None` where neither is proved.
+///
+/// Read from the face's exact control net, for a B-spline face or an extrusion of a B-spline
+/// generator, the nets [`normal_angle_interval`] reads (module docs). The net's normal `N` is
+/// compared piece by piece with `cos(angle) |N|`, through `N . direction` itself rather than
+/// a cone about each piece's normal (`NetNormals::past`), so a face that runs exactly along a
+/// direction somewhere (a wall along a pull) is proved within a quarter turn of it, where
+/// the interval's cones reach past it by up to their half angle. `Nowhere` holds over the
+/// face's whole proved UV box, which holds the face. `Somewhere`'s point is the centre of a
+/// piece whose every normal turns past the angle, classified inside the face against its
+/// trim by the face's own UV classification (`face_classify_uv`, decisively inside, not on
+/// an edge); the classification is the kernel's, within its tolerances.
+///
+/// `None` for another surface kind (an analytic one: its closed-form interval is already
+/// tight), any net [`normal_angle_interval`] proves nothing for, a direction of no length,
+/// an angle outside `0..=pi`, a piece left undecided at the last split (the face's normals
+/// reaching the angle exactly, or a pole), past the work bound, or a construction the kernel
+/// refuses on the way. Thresholds and words are the caller's.
+///
+/// # Errors
+///
+/// Cancellation and the errors [`native_failure`] passes on (an unported call, the port's
+/// invariants, a dangling id); a refused construction is `None`.
+pub fn normal_angle_past(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    fu: FaceuseId,
+    direction: Vec3,
+    angle: f64,
+) -> Result<Option<NormalPast>> {
+    Ok(native_failure(past(k, b, f, fu, direction, angle))?.flatten())
+}
+
+/// [`normal_angle_past`], a construction's refusal as an error.
+fn past(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    fu: FaceuseId,
+    direction: Vec3,
+    angle: f64,
+) -> Result<Option<NormalPast>> {
+    let len = direction.length();
+    if !(len.is_finite() && above(len, 0.0)) {
+        return Ok(None);
+    }
+    let d = direction / len;
+    let use_ = b.faceuse(fu)?;
+    if use_.face != Some(f) || use_.orientation == OrientType::Unknown {
+        return Ok(None);
+    }
+    let sense = {
+        let Some(surface) = fp2::surface(b, f)? else {
+            return Ok(None);
+        };
+        if !matches!(
+            surface.kind(),
+            SurfaceKind::BSpline(_) | SurfaceKind::SurfOfExtrusion(_)
+        ) {
+            return Ok(None);
+        }
+        net_sense(k, b, f, fu, surface)?
+    };
+    let Some((normals, domain, reversed)) = sense else {
+        return Ok(None);
+    };
+    let found = normals.past(k, &domain, reversed, d, angle, &mut |uv| {
+        match face_classify_uv(k, b, f, uv) {
+            Ok(PointClassType::Face) => Ok(true),
+            Err(e) if e.is_cancelled() => Err(e),
+            // on an edge, outside, or not decided: not taken
+            _ => Ok(false),
+        }
+    })?;
+    Ok(match found {
+        NetPast::Nowhere => Some(NormalPast::Nowhere),
+        NetPast::Unknown => None,
+        NetPast::Somewhere(uv) => {
+            let Some(surface) = fp2::surface(b, f)? else {
+                return Ok(None);
+            };
+            Some(NormalPast::Somewhere {
+                uv,
+                point: surface.evaluate_point(k, uv)?,
+            })
+        }
+    })
 }
 
 /// The normals of the extrusion `e`'s own net, in the face's UV parameters (swapped or not),
@@ -1483,5 +1619,239 @@ mod tests {
         for fu in [one.unwrap(), other.unwrap()] {
             assert_eq!(normal_angle_interval(&k, &b, f, fu, up).unwrap(), None);
         }
+    }
+
+    /// A B-spline sheet on `surface` over the parameter box `bx` (a face on part of the
+    /// surface), and that face.
+    fn sheet_over(k: &mut Kernel, surface: Surface, bx: &Extent2d) -> (Brep, FaceId) {
+        let mut b = crate::topology::brep::p3::new_brep(
+            k,
+            crate::geom::tol::USE_DEFAULT,
+            crate::geom::tol::USE_DEFAULT,
+        )
+        .unwrap();
+        b.set_tolerance(1e-6);
+        let f = crate::topology::brep::sheet::face_on(k, &mut b, surface, bx).unwrap();
+        b.refresh_cached_topology();
+        (b, f)
+    }
+
+    /// `0.01°`, the threshold the tests below ask about, in radians.
+    const HUNDREDTH: f64 = 0.01 * PI / 180.0;
+
+    /// [`normal_angle_past`] of face `f`'s use `fu` from `d` past `angle`; a point it gives is
+    /// checked: on the face's surface at its `uv`, and its outward normal there turns past
+    /// `angle` from `d`.
+    fn past_checked(
+        k: &Kernel,
+        b: &mut Brep,
+        f: FaceId,
+        fu: FaceuseId,
+        d: Vec3,
+        angle: f64,
+    ) -> Option<NormalPast> {
+        let found = normal_angle_past(k, b, f, fu, d, angle).unwrap();
+        if let Some(NormalPast::Somewhere { uv, point }) = found {
+            let surface = fp2::surface(b, f).unwrap().unwrap();
+            let at = surface.evaluate_point(k, uv).unwrap();
+            assert!(
+                point.distance(at) < 1e-12,
+                "{point:?} is not the surface at {uv:?}"
+            );
+            let n = outward_at(k, b, f, uv, fu).unwrap().unwrap();
+            let a = angle_between(n.value, d);
+            assert!(
+                a > angle,
+                "the witness at {uv:?} turns {a}, not past {angle}"
+            );
+        }
+        found
+    }
+
+    /// The angle between `n` and `d`, of any lengths.
+    fn angle_between(n: Vec3, d: Vec3) -> f64 {
+        det::atan2(n.cross(d).length(), n.dot(d))
+    }
+
+    /// A wall along `+x` swept along a cubic in the `yz` plane (the line from `x = 0` to
+    /// `x = 10` moved along the curve: Model C's line faces, #35612): every normal is square to
+    /// `x`, exactly. The cubic's normals turn, so the interval's cones reach past a quarter
+    /// turn by their half angle (up to 1.15°), past `0.01°`; `normal_angle_past` proves no
+    /// normal past `90.01°`, in both senses, and finds one past `89°` (all are).
+    fn swept_wall() -> Surface {
+        let curve = [[0.0, 0.0], [0.0, 20.0], [10.0, 35.0], [10.0, 60.0]];
+        let rows = [0.0, 10.0]
+            .iter()
+            .map(|&x| {
+                curve
+                    .iter()
+                    .map(|&[y, z]| CPoint::new(x, y, z, NOW))
+                    .collect()
+            })
+            .collect();
+        let net = NlSurface::new(
+            rows,
+            1,
+            3,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        )
+        .unwrap();
+        Surface::from(BSplineSurface::from_nurb(net, false))
+    }
+
+    #[test]
+    fn a_wall_along_a_direction_is_proved_within_a_quarter_turn_where_its_interval_reaches_past() {
+        let mut k = Kernel::default();
+        let x = Vec3::new(1.0, 0.0, 0.0);
+        let (mut b, f) = sheet_on(&mut k, swept_wall(), 1e-6).unwrap();
+        let (one, other) = fp2::faceuses(&b, f).unwrap();
+        for fu in [one.unwrap(), other.unwrap()] {
+            let [_, hi] = normal_angle_interval(&k, &b, f, fu, x).unwrap().unwrap();
+            assert!(hi > FRAC_PI_2 + HUNDREDTH, "the interval reaches only {hi}");
+            assert_eq!(
+                past_checked(&k, &mut b, f, fu, x, FRAC_PI_2 + HUNDREDTH),
+                Some(NormalPast::Nowhere)
+            );
+            assert!(matches!(
+                past_checked(&k, &mut b, f, fu, x, 89.0_f64.to_radians()),
+                Some(NormalPast::Somewhere { .. })
+            ));
+        }
+    }
+
+    /// The paraboloid's half `x <= 0` (a face on part of its net, #35612's loft at its parting
+    /// line): from `+x` its normals `(-2 x, -2 y, 1)` turn up to a quarter turn exactly, on the
+    /// edge `x = 0`, and lean away elsewhere. In the sense whose normals rise along `+z`, nothing
+    /// is past `90.01°` (the interval reaches past it), and something is past `88°`, beside the
+    /// edge; in the other sense the normals lean back, so a point is past `90.01°`. The rest of
+    /// the surface, `x > 0`, which leans back in the first sense, is not the face's.
+    #[test]
+    fn a_face_square_to_a_direction_only_along_its_edge_leans_back_nowhere() {
+        let mut k = Kernel::default();
+        let x = Vec3::new(1.0, 0.0, 0.0);
+        let half = Extent2d::from_bounds(0.0, 0.0, 0.5, 1.0);
+        let (mut b, f) = sheet_over(&mut k, paraboloid(0.25), &half);
+        let (one, other) = fp2::faceuses(&b, f).unwrap();
+        for fu in [one.unwrap(), other.unwrap()] {
+            let rising = outward_at(&k, &b, f, Point2::new(0.25, 0.5), fu)
+                .unwrap()
+                .unwrap()
+                .value
+                .z
+                > 0.0;
+            let past = past_checked(&k, &mut b, f, fu, x, FRAC_PI_2 + HUNDREDTH);
+            if rising {
+                let [_, hi] = normal_angle_interval(&k, &b, f, fu, x).unwrap().unwrap();
+                assert!(hi > FRAC_PI_2 + HUNDREDTH, "the interval reaches only {hi}");
+                assert_eq!(past, Some(NormalPast::Nowhere));
+                assert!(matches!(
+                    past_checked(&k, &mut b, f, fu, x, 88.0_f64.to_radians()),
+                    Some(NormalPast::Somewhere { .. })
+                ));
+            } else {
+                assert!(
+                    matches!(past, Some(NormalPast::Somewhere { .. })),
+                    "{past:?}"
+                );
+            }
+        }
+    }
+
+    /// A flat net (the square `[0, 10]^2` of `z = 0`, normal `+z` in the sense the net's `Du x
+    /// Dv` gives) and a direction turned `lean` past a quarter turn from `+z`.
+    fn flat_and_leaning(lean: f64) -> (Surface, Vec3) {
+        let rows = [0.0, 10.0]
+            .iter()
+            .map(|&x| {
+                [0.0, 10.0]
+                    .iter()
+                    .map(|&y| CPoint::new(x, y, 0.0, NOW))
+                    .collect()
+            })
+            .collect();
+        let knots = vec![0.0, 0.0, 1.0, 1.0];
+        let net = NlSurface::new(rows, 1, 1, knots.clone(), knots).unwrap();
+        let d = Vec3::new(det::cos(lean), 0.0, -det::sin(lean));
+        (Surface::from(BSplineSurface::from_nurb(net, false)), d)
+    }
+
+    /// The sense of face `f` whose outward normal is `+z` at the middle of its box.
+    fn up_use(k: &Kernel, b: &Brep, f: FaceId) -> FaceuseId {
+        let (one, other) = fp2::faceuses(b, f).unwrap();
+        [one.unwrap(), other.unwrap()]
+            .into_iter()
+            .find(|&fu| {
+                outward_at(k, b, f, Point2::new(0.5, 0.5), fu)
+                    .unwrap()
+                    .is_some_and(|n| n.value.z > 0.5)
+            })
+            .unwrap()
+    }
+
+    /// A face leaning back `0.02°` and `0.011°` past square to a direction is past `0.01°`
+    /// (with a point), and nowhere past `0.03°` or `0.012°`; one at exactly `0.01°` is never
+    /// proved past it (the tie can't be proved either way: a caller reads it as not past).
+    #[test]
+    fn a_face_leaning_back_past_a_hundredth_of_a_degree_has_a_point_that_does_and_a_tie_has_none() {
+        let mut k = Kernel::default();
+        for (lean, beyond) in [(0.02, 0.03), (0.011, 0.012)] {
+            let (surface, d) = flat_and_leaning(lean * PI / 180.0);
+            let (mut b, f) = sheet_on(&mut k, surface, 1e-6).unwrap();
+            let fu = up_use(&k, &b, f);
+            assert!(
+                matches!(
+                    past_checked(&k, &mut b, f, fu, d, FRAC_PI_2 + HUNDREDTH),
+                    Some(NormalPast::Somewhere { .. })
+                ),
+                "{lean}° isn't past 0.01°"
+            );
+            assert_eq!(
+                past_checked(&k, &mut b, f, fu, d, FRAC_PI_2 + beyond * PI / 180.0),
+                Some(NormalPast::Nowhere),
+                "{lean}° is past {beyond}°"
+            );
+        }
+        let (surface, d) = flat_and_leaning(HUNDREDTH);
+        let (mut b, f) = sheet_on(&mut k, surface, 1e-6).unwrap();
+        let fu = up_use(&k, &b, f);
+        let tie = past_checked(&k, &mut b, f, fu, d, FRAC_PI_2 + HUNDREDTH);
+        assert!(
+            !matches!(tie, Some(NormalPast::Somewhere { .. })),
+            "{tie:?}"
+        );
+    }
+
+    /// An analytic surface is not read (its interval is already tight), a direction of no
+    /// length or an angle past a half turn proves nothing, and a cancel stops the search.
+    #[test]
+    fn past_an_angle_reads_only_nets_and_stops_on_a_cancel() {
+        let mut k = Kernel::default();
+        let sphere = Sphere::create_canonical(
+            &k,
+            &Axis2Placement::new(Point3::ZERO, Vec3::X, Vec3::Y),
+            5.0,
+        )
+        .unwrap();
+        let (mut b, f) = sheet_on(&mut k, Surface::from(sphere), 1e-6).unwrap();
+        let (one, _) = fp2::faceuses(&b, f).unwrap();
+        let x = Vec3::new(1.0, 0.0, 0.0);
+        assert_eq!(
+            normal_angle_past(&k, &mut b, f, one.unwrap(), x, 1.0).unwrap(),
+            None
+        );
+        let (mut b, f) = sheet_on(&mut k, swept_wall(), 1e-6).unwrap();
+        let (one, _) = fp2::faceuses(&b, f).unwrap();
+        let fu = one.unwrap();
+        assert_eq!(
+            normal_angle_past(&k, &mut b, f, fu, Vec3::ZERO, 1.0).unwrap(),
+            None
+        );
+        assert_eq!(normal_angle_past(&k, &mut b, f, fu, x, 4.0).unwrap(), None);
+        let token = crate::kernel::CancelToken::new();
+        token.cancel();
+        k.set_cancel_token(token);
+        let e = normal_angle_past(&k, &mut b, f, fu, x, FRAC_PI_2).unwrap_err();
+        assert!(e.is_cancelled(), "{e:?}");
     }
 }

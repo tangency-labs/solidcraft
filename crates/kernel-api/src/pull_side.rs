@@ -113,3 +113,22 @@ pub struct FaceFacts {
     /// full-round end, not a corner round.
     pub full_round: bool,
 }
+
+/// Whether a face's outward normal turns more than an angle from a pull's direction anywhere
+/// on it, as a kernel proves it ([`crate::Measures::normals_past`]): for telling a face that
+/// truly leans back past a threshold from one whose proved range of normals
+/// ([`FaceFacts::normals`]) only reaches past it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NormalsPast {
+    /// It does at `point`, a point of the face, and on a piece of the face about it.
+    Somewhere {
+        /// The point.
+        point: Vec3,
+    },
+    /// Nowhere on the face.
+    Nowhere,
+    /// Neither is proved: a surface the kernel doesn't read this way (an analytic one, whose
+    /// range of normals is already tight), normals that reach the angle exactly, its work
+    /// bound.
+    Unknown,
+}
