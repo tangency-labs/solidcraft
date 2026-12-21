@@ -31,8 +31,9 @@ impl Wake {
 
     /// Run the app's logic pass now, so a request just sent is served without waiting for a GUI
     /// frame: a window the compositor has stopped giving frames to (off-screen, another
-    /// workspace) would otherwise answer each request once per second (#743).
-    fn run_logic_now(&self) {
+    /// workspace) would otherwise answer each request once per second (#743). A stop signal wakes
+    /// the window the same way (`system_quit`, #35638).
+    pub(crate) fn run_logic_now(&self) {
         let waker = self.waker.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         if let Some(waker) = waker {
             waker();
