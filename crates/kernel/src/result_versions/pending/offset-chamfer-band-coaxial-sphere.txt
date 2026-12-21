@@ -1,1 +1,0 @@
-offset: eliminate collapsed rim chamfer bands beside coaxial spheres (#32442)

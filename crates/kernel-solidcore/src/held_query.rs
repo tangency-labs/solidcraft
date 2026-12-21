@@ -223,6 +223,52 @@ impl<'a> HeldQuery<'a> {
         self.ask("cylinder axial extent", None, |q| q.cylinder_axial_extent(id, tolerance))
     }
 
+    /// Exact point on face `f`'s parameter surface at `uv`.
+    #[must_use]
+    pub fn face_point(&self, f: usize, uv: [f64; 2]) -> Option<Vec3> {
+        let id = self.face_id(f)?;
+        self.ask("face point", None, |q| q.face_point(id, uv)).map(vec3)
+    }
+
+    /// Nearest point on the body's analytic faces strictly inside the ball about `center` of
+    /// radius `radius`, and the untested non-analytic faces whose enclosing boxes may enter it.
+    #[must_use]
+    pub fn closest_in_ball_known(&self, center: Vec3, radius: f64, accept: f64) -> (Option<(f64, usize, Vec3)>, Vec<usize>) {
+        let (closest, untested) = self.ask("closest in ball", (None, vec![u64::MAX]), |q| q.closest_in_ball_known(arr(center), radius, accept));
+        let mut untested: Vec<usize> = untested.into_iter().map(|id| self.face_index(id).unwrap_or(self.faces)).collect();
+        let closest = match closest {
+            Some((d, id, p)) => match self.face_index(id) {
+                Some(f) => Some((d, f, vec3(p))),
+                None => {
+                    untested.push(self.faces);
+                    None
+                }
+            },
+            None => None,
+        };
+        (closest, untested)
+    }
+
+    /// Parameter spans `[t_lo, t_hi]` along manifold edges whose adjacent faces meet convexly by
+    /// more than `min_angle_rad` radians.
+    #[must_use]
+    pub fn sharp_convex_edges(&self, min_angle_rad: f64, accept: f64) -> Vec<(usize, [f64; 2])> {
+        self.ask("sharp convex edges", Vec::new(), |q| q.sharp_convex_edges(min_angle_rad, accept))
+            .into_iter()
+            .filter_map(|(id, span)| Some((self.edge_index(id)?, span)))
+            .collect()
+    }
+
+    /// Whether `p` lies within `margin` mm of any edge span `(edge, [t_lo, t_hi])` in `edges`.
+    #[must_use]
+    pub fn point_near_edges(&self, edges: &[(usize, [f64; 2])], p: Vec3, margin: f64) -> bool {
+        let mapped: Vec<(u64, [f64; 2])> = edges.iter().filter_map(|&(e, span)| Some((self.edge_id(e)?, span))).collect();
+        if mapped.is_empty() {
+            return false;
+        }
+        self.ask("point near edges", false, |q| q.point_near_edges(&mapped, arr(p), margin))
+    }
+
     /// The meetings in the body's faces, nearest first, up to the first with a face its topology
     /// does not have; that one as past the body's faces.
     fn hits(&self, hits: Vec<(f64, u64, [f64; 3])>) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
@@ -292,6 +338,18 @@ mod tests {
         }
         fn cylinder_axial_extent(&self, _: u64, _: f64) -> Option<AxialExtent> {
             None
+        }
+        fn face_point(&self, _: u64, _: [f64; 2]) -> Option<[f64; 3]> {
+            None
+        }
+        fn closest_in_ball_known(&self, _: [f64; 3], _: f64, _: f64) -> (Option<(f64, u64, [f64; 3])>, Vec<u64>) {
+            (None, Vec::new())
+        }
+        fn sharp_convex_edges(&self, _: f64, _: f64) -> Vec<(u64, [f64; 2])> {
+            Vec::new()
+        }
+        fn point_near_edges(&self, _: &[(u64, [f64; 2])], _: [f64; 3], _: f64) -> bool {
+            false
         }
     }
 

@@ -410,7 +410,6 @@ fn sheet_drilled_holes_keep_their_names_after_a_point_is_deleted() {
         run(&mut s, "sketch.finish", json!({}));
         let mut hole = json!({"sketch": "DrillPoints", "points": ["p1", "p2", "p3"], "diameter": diameter});
         if let Some(depth) = depth {
-            hole["extent"] = json!("blind");
             hole["depth"] = json!(depth);
         }
         run(&mut s, "solid.hole", hole);

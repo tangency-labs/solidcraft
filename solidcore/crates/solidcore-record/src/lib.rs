@@ -30,7 +30,8 @@ pub mod brep {
     pub use cad_values::brep::*;
     pub mod envelope;
 }
-pub mod curve_query;
+/// Curve queries' answers: plain data in `cad-values`, under the record's path.
+pub use cad_values::curve_query;
 // A sheet metal part's surfaces are SolidCraft's saved-model wire format, carried over as it is:
 // each type says what it is, and its fields are the names it says.
 #[allow(missing_docs)]
@@ -41,9 +42,11 @@ pub mod plane;
 // is and its fields are the names in its formula.
 #[allow(missing_docs)]
 pub mod profile;
-pub mod projection;
+/// Planar projections and outlines: plain data in `cad-values`, under the record's path.
+pub use cad_values::projection;
 pub mod step;
-pub mod threads;
+/// Screw threads of the catalogue as data: plain data in `cad-values`, under the record's path.
+pub use cad_values::threads;
 pub mod vec;
 
 pub use accuracy::CurveAccuracy;
