@@ -555,6 +555,41 @@ fn joint_value_unsettled_design_still_edits_and_the_reader_shows_the_reason() {
     }
 }
 
+/// A count that changes in an unsettled design leaves the Component Pattern and its copies in
+/// step: the way back to the placements of before keeps the copies the Pattern now lists.
+#[test]
+fn joint_value_unsettled_design_keeps_component_pattern_copies_in_step() {
+    let mut s = pier_on_the_rocker();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "parameters.add", json!({"name": "n", "expression": "5", "unit": ""}));
+    let seed = run(&mut s, "component.create", json!({"name": "Peg"}))["occurrence"].as_u64().expect("the seed's id");
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [300, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"components": ["Peg"], "dir1": [0, 0, 1], "count1": "n", "spacing1": 20}));
+    s.joint_unsettled_now = true;
+    run(&mut s, "joint.edit", json!({"joint": "Rocker", "a": {"occurrence": "Ground", "face": [40, 0, 0]}}));
+    for n in [3, 5, 2] {
+        run(&mut s, "parameters.change", json!({"name": "n", "expression": n.to_string()}));
+        assert!(s.joint_unsettled_now, "the design is still unsettled");
+        let peg = s.doc.components.iter().find(|c| c.name == "Peg").map(|c| c.id).expect("the Peg component");
+        let mut placed: Vec<u64> = s.doc.occurrences.iter().filter(|o| o.component == peg && o.id != seed).map(|o| o.id).collect();
+        let mut listed: Vec<u64> = s
+            .doc
+            .features
+            .iter()
+            .filter_map(|f| match &f.kind {
+                solidcraft_doc::FeatureKind::Pattern { occurrences, .. } => Some(occurrences.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        placed.sort_unstable();
+        listed.sort_unstable();
+        assert_eq!(placed.len(), n - 1, "count {n}: the seed and its copies");
+        assert_eq!(placed, listed, "count {n}: every copy is one the Pattern lists");
+    }
+}
+
 /// A release that finds the design unsettled fails, and the history, the ids and the design go
 /// back to where the drag started.
 #[test]

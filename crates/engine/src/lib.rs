@@ -4448,8 +4448,10 @@ impl Session {
             // change then (a feature that moves what a joint sits on would never settle). One
             // solve more than the evaluations, to see that.
             let mut value_evaluated = false;
-            // The values and placements this refresh began with, for a design that never settles.
-            let started = evaluated_for.clone();
+            // The values and placements the solves begin with, for a design that never settles.
+            // Taken after the component patterns placed their copies: a count that changed has
+            // changed the Pattern's own list too, which the way back leaves as it is.
+            let started = named_values.then(|| self.doc.clone());
             let rounds = if named_values { 4 } else { 3 };
             for round in 0..rounds {
                 let before = self.doc.clone();
@@ -4472,6 +4474,8 @@ impl Session {
                     evaluated_after_solve = false;
                     break;
                 }
+                // Parts still move after three evaluations: this solve's placements are kept and the
+                // model is not evaluated for them again.
                 if round == 3 {
                     break;
                 }
@@ -4684,7 +4688,7 @@ impl Session {
             .collect::<std::collections::BTreeSet<u64>>()
             .into_iter()
             .collect();
-        // The design goes back to the values and placements this refresh began with, and the
+        // The design goes back to the values and placements the solves began with, and the
         // model is built for them: model and design agree, and a design that stays unsettled
         // does not creep one solve further with each refresh.
         // (Not when the command is refused and puts its design back anyway.)
