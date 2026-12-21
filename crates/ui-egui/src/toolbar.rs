@@ -347,7 +347,7 @@ pub fn app_bar(app: &mut SolveApp, ui: &mut egui::Ui) {
             };
             let measure = |text: &str| app_bar::chip_width(ui.ctx(), Some(text));
             let offers = app_bar::Offers {
-                update: crate::update::offered(app).map(|release| measure(&tr!("update.button_version", version = release.version()))),
+                update: crate::update::pill_text(app).map(|text| measure(&text)),
                 managed: app.policy.managed_by().map(|label| measure(&label)),
             };
             let card_shapes = customizing.then(|| [ui.painter().add(egui::Shape::Noop), ui.painter().add(egui::Shape::Noop)]);
@@ -487,13 +487,12 @@ pub fn app_bar(app: &mut SolveApp, ui: &mut egui::Ui) {
 
 /// Reserved slots keep the tab minimum in the layout, so their labels need no second tab allowance.
 fn draw_bar_offers(app: &mut SolveApp, ui: &mut egui::Ui, out: &app_bar::BarOut) -> (Option<Rect>, Option<Rect>) {
-    let update = crate::update::offered(app).map(|r| r.version().to_string()).and_then(|version| {
-        let full = tr!("update.button_version", version = &version);
+    let update = crate::update::pill_text(app).and_then(|full| {
         let labels = [full.as_str(), tr!("update.button")];
         let (rect, response) = app_bar::paint_motion(ui, "offered", out.offer, |ui| {
             offer_pill(ui, out.offer, out.offer_labeled, &labels, 0.0, "update", "titlebar:update", false)
         })?;
-        if response.backing_on_hover_text(tr!("update.available", version = &version)).clicked() {
+        if response.backing_on_hover_text(&full).clicked() {
             run_overflow_control(app, "offered");
         }
         Some(rect)
@@ -1053,6 +1052,17 @@ fn sheet_tool(app: &SolveApp, on_sheet: bool, key: &str) -> Option<&'static str>
         return None;
     }
     crate::keymap::commands_for(app, key).into_iter().find_map(crate::drawing_workspace::counterpart)
+}
+
+/// Whether an open drawing takes the keys (its selection keys and its own history), not the design
+/// behind it.
+fn drawing_keys(app: &SolveApp) -> bool {
+    crate::drawing_workspace::active(app) && app.bom.is_none() && app.design_properties.is_none() && !crate::dialogs_sheet::flat_active(app)
+}
+
+/// Whether Cut, Copy and Paste act on the design: it is on screen and no drawing takes the keys.
+pub fn design_clipboard(app: &SolveApp) -> bool {
+    design_shown(app) && !drawing_keys(app)
 }
 
 /// Whether the design is on screen: viewport/menu editing stays disabled behind File.
@@ -3650,8 +3660,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     // drawing takes the shared selection keys (Escape, Delete, Select All) on its own objects,
     // and undo and redo step through that drawing's own history only, so Ctrl+Z and Ctrl+Y pass.
     // Explicit source editors retain their existing shortcuts while open.
-    let drawing =
-        crate::drawing_workspace::active(app) && app.bom.is_none() && app.design_properties.is_none() && !crate::dialogs_sheet::flat_active(app);
+    let drawing = drawing_keys(app);
     let shown = design_shown(app) && !drawing;
     let drawing_history = drawing && design_shown(app) && app.session.open_drawing.is_some();
     let clipboard_resets = if shown {
@@ -3949,9 +3958,11 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     app.last_escape = None;
                 } else if crate::viewport_status::enabled(app) && crate::viewport_status::escape(app, repeat) {
                     app.last_escape = None;
-                } else if app.session.has_selection() || app.session.active_sketch.is_none() {
+                } else if app.session.has_selection() || app.tree.selected_weld.is_some() || app.session.active_sketch.is_none() {
                     crate::edit_clipboard::drop_cut(app);
                     app.tree.picked_joints.clear();
+                    // A weld selected by its bead or its row in the Welds folder lets go too.
+                    app.tree.selected_weld = None;
                     app.viewport.edit_dimensions = None;
                     app.viewport.edit_feature = None;
                     let _ = app.run("select.clear", json!({}));
