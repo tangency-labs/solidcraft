@@ -7890,7 +7890,7 @@ fn unknown_drawing_view_label_lists_at_most_eight_candidates() {
     }
     s.doc_mut().put_drawing(Arc::new(d));
     let why = s.execute(INSPECT, &json!({"view": "Missing"})).unwrap_err().to_string();
-    assert!(why.contains("unknown") && why.contains("Missing") && why.contains("Front"), "{why}");
+    assert!(why.contains("the drawing has no view Missing") && why.contains("Front"), "{why}");
     assert_eq!(why.matches("Front (").count(), 8, "{why}");
 }
 
