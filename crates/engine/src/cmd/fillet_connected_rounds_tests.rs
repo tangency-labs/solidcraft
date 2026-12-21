@@ -1133,6 +1133,101 @@ fn bench_fillet_edge_index_counts() {
     }
 }
 
+/// #29970: the command-built bore rim coincides with the round's entire inner rail.
+/// The axial section integral removes 100.53881526421513 from 15278.4*pi.
+#[test]
+fn cone_rim_round_lands_on_bore_rim() {
+    for foot_order in [0, 1, 2] {
+        for diameter in [24.4, 20.0, 24.39, 24.4001, 24.41] {
+            if foot_order != 0 && ![24.39, 24.4, 24.41].contains(&diameter) {
+                continue;
+            }
+            let mut s = Session::default();
+            run(&mut s, "solid.cylinder", json!({"radius":40.0,"height":8.0,"base":[0.0,0.0,0.0],"axis":[0,0,1],"operation":"new","body_name":"A"}));
+            run(
+                &mut s,
+                "solid.cone",
+                json!({"radius":20.0,"top_radius":14.6,"height":24.0,"base":[0.0,0.0,8.0],"axis":[0,0,1],"operation":"join","targets":["A"]}),
+            );
+            run(
+                &mut s,
+                "solid.hole",
+                json!({"position":[0.0,0.0,32.0],"direction":[0.0,0.0,-1.0],"diameter":diameter,"targets":["A"],"type":"simple"}),
+            );
+            let foot = json!({"edges":[[12.0,16.0,8.0]],"radius":4.0,"body":"A"});
+            if foot_order == 1 {
+                run(&mut s, "solid.fillet", foot.clone());
+            }
+            run(&mut s, "solid.fillet", json!({"edges":[[8.76,11.68,32.0]],"radius":3.0,"body":"A"}));
+            if foot_order == 2 {
+                run(&mut s, "solid.fillet", foot);
+            }
+            let measured = run(&mut s, "inspect.measure", json!({}));
+            assert_eq!(measured["body_count"], 1);
+            assert_eq!(s.model.state().body("A").unwrap().body.try_record().unwrap().shells.len(), 1);
+            let actual = valid_volume(&mut s, "A");
+            // The disjoint foot round adds the integral of
+            // pi*((23.2-sqrt(16-t²))²-(19.1-0.225*t)²), t=-4..-36/41.
+            let foot_added = if foot_order == 0 { 0.0 } else { 258.666374826613 };
+            let expected = 47897.97038334205 + foot_added - std::f64::consts::PI * 32.0 * ((diameter / 2.0).det_powi(2) - 12.2_f64.det_powi(2));
+            eprintln!("diameter={diameter}, foot_order={foot_order}: volume={actual}");
+            assert!((actual - expected).abs() / expected < 1e-9, "{diameter}: {actual}");
+        }
+    }
+}
+
+/// Replay #29970, including both orders of the boss's top and foot rounds.
+#[test]
+fn issue29970_command_rounds_in_reversed_foot_order() {
+    // +Z is the issue's exact command construction. Also build down -Z, with
+    // the bore drilled up +Z, to exercise the opposite axial orientation.
+    for axis in [1.0, -1.0] {
+        for foot_order in [0, 1, 2] {
+            let mut s = Session::default();
+            run(
+                &mut s,
+                "solid.cylinder",
+                json!({"radius":40.0,"height":8.0,"base":[0.0,0.0,0.0],"axis":[0,0,axis],"operation":"new","body_name":"A"}),
+            );
+            run(
+                &mut s,
+                "solid.cone",
+                json!({"radius":20.0,"top_radius":14.6,"height":24.0,"base":[0.0,0.0,8.0*axis],"axis":[0,0,axis],"operation":"join","targets":["A"]}),
+            );
+            run(
+                &mut s,
+                "solid.hole",
+                json!({"position":[0.0,0.0,32.0*axis],"direction":[0.0,0.0,-axis],"diameter":24.4,"targets":["A"],"type":"simple"}),
+            );
+            let foot = json!({"edges":[[12.0,16.0,8.0*axis]],"radius":4.0,"body":"A"});
+            if foot_order == 1 {
+                run(&mut s, "solid.fillet", foot.clone());
+            }
+            run(&mut s, "solid.fillet", json!({"edges":[[8.76,11.68,32.0*axis]],"radius":3.0,"body":"A"}));
+            if foot_order == 2 {
+                run(&mut s, "solid.fillet", foot);
+            }
+            let measured = run(&mut s, "inspect.measure", json!({"bodies":["A"]}));
+            assert_eq!(measured["body_count"], 1, "axis={axis}, foot_order={foot_order}");
+            assert_eq!(measured["bodies"][0]["closed"], true, "axis={axis}, foot_order={foot_order}");
+            assert_eq!(s.model.state().body("A").unwrap().body.try_record().unwrap().shells.len(), 1);
+            let actual = valid_volume(&mut s, "A");
+            // Before rounding: pi*(40²*8 + 24*(20²+20*14.6+14.6²)/3
+            // - 12.2²*32) = 15278.4*pi. The top rolling circle has centre
+            // (r,z)=(12.2,29) and radius 3. With t=z-29 it removes
+            // integral(pi*((15.275-0.225*t)²-(12.2+sqrt(9-t²))²),
+            // t=27/41..3) = 100.53881526421513 mm³.
+            // The foot circle has centre (23.2,12), radius 4, and adds
+            // integral(pi*((23.2-sqrt(16-t²))²-(19.1-0.225*t)²),
+            // t=-4..-36/41) = 258.666374826613 mm³. The two rounds have
+            // disjoint axial supports, so reversing their order preserves V.
+            // Reversing the axis also preserves these section integrals.
+            let expected = 15278.4 * std::f64::consts::PI - 100.53881526421513 + if foot_order == 0 { 0.0 } else { 258.666374826613 };
+            assert!((actual - expected).abs() / expected < 1e-9, "axis={axis}, foot_order={foot_order}: {actual} versus {expected}");
+        }
+    }
+}
+
 /// A 0.5 mm round with the tangent chain on, on the rim where a flat cut meets a revolved collar
 /// whose outside steps out through a concave arc, a 30° cone line and a convex arc. The cut's
 /// slanted flat runs all but parallel to the cone line, so the chain runs over all three faces;

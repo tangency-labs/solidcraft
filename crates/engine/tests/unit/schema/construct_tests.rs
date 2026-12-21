@@ -22,7 +22,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<PointTwoEdgesParams>(), &["a", "b", "name", "participants"]);
     assert_keys(input_schema_for::<PointThreePlanesParams>(), &["a", "b", "c", "name", "participants"]);
     assert_keys(input_schema_for::<PointCenterParams>(), &["name", "of", "participants"]);
-    assert_keys(input_schema_for::<PointEdgePlaneParams>(), &["edge", "name", "participants", "plane"]);
+    assert_keys(input_schema_for::<PointEdgePlaneParams>(), &["edge", "name", "other_side", "participants", "plane"]);
     assert_keys(input_schema_for::<PointAlongPathParams>(), &["chain", "name", "participants", "path", "t"]);
     assert_keys(input_schema_for::<PointAverageParams>(), &["name", "participants", "points"]);
     assert_keys(input_schema_for::<MidplaneParams>(), &["a", "b", "name", "participants", "reverse"]);
