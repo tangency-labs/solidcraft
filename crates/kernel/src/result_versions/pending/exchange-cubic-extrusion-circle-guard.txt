@@ -1,1 +1,0 @@
-exchange: a non-quadratic extruded spline row that agrees with a cylinder at the face grid but leaves its circle at a per-span station keeps its spline representation
