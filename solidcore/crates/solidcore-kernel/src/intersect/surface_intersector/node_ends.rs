@@ -29,7 +29,7 @@
 //! Upstream: none.
 
 use crate::curve::curve::{Curve, CurveKind};
-use crate::error::{ignored, Result};
+use crate::error::Result;
 use crate::geom::assert_array::ObjectKey;
 use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::{Point3, Vec3};
@@ -44,6 +44,32 @@ const CRAWL_SHARE: f64 = 1e-3;
 
 /// The points along the new span at which [`end_at_nodes`] measures it.
 const SAMPLES: usize = 16;
+
+/// `r` with every error but a cancellation as `None`: this step is a cleanup of curves the
+/// trace has already made, so whatever stops it (an unported evaluation, a preparation a
+/// read-only solve asks for, any status) leaves those curves as they are, and only a stop the
+/// caller asked for goes on up.
+///
+/// # Errors
+///
+/// A cancellation ([`crate::error::SolidError::is_cancelled`]).
+fn soft<T>(r: Result<T>) -> Result<Option<T>> {
+    match r {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if e.is_cancelled() => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
+/// A check's answer, where it could not run (for any cause but cancellation) `false`: not
+/// verified.
+///
+/// # Errors
+///
+/// A cancellation.
+fn verified(r: Result<bool>) -> Result<bool> {
+    Ok(soft(r)?.unwrap_or(false))
+}
 
 /// A piecewise cubic Bézier curve as the trace writes it (degree 3, every inner knot held three
 /// times, the ends four): its unique knots and its control points (`3 n + 1` for `n` spans).
@@ -219,7 +245,7 @@ fn branch_end(
     uv_station: Point3,
     same: f64,
 ) -> Result<(Point3, Option<usize>)> {
-    let Some(at) = ignored(srf.evaluate_point(k, Point2::new(uv_end.x, uv_end.y)))? else {
+    let Some(at) = soft(srf.evaluate_point(k, Point2::new(uv_end.x, uv_end.y)))? else {
         return Ok((uv_end, None));
     };
     // a change of the parameter `axis` at the end: to the station's, or a step where that is the
@@ -237,7 +263,7 @@ fn branch_end(
         } else {
             Point2::new(uv_end.x, probe(uv_end.y, uv_station.y))
         };
-        if let Some(p) = ignored(srf.evaluate_point(k, moved))? {
+        if let Some(p) = soft(srf.evaluate_point(k, moved))? {
             if p.distance(at) <= same {
                 let to = if axis == 0 {
                     Point3::new(uv_station.x, uv_end.y, 0.0)
@@ -251,12 +277,13 @@ fn branch_end(
     Ok((uv_end, None))
 }
 
-/// Whether the check passes `c` (on `surface` for a UV curve); a check that fails to run passes.
+/// Whether the check passes `c` (on `surface` for a UV curve); a check that cannot run for any
+/// cause but cancellation does not verify it ([`verified`]), so it does not pass.
 fn passes(k: &Kernel, c: &Curve, surface: Option<&Surface>) -> Result<bool> {
     let CurveKind::BSpline(b) = c.kind() else {
         return Ok(true);
     };
-    Ok(ignored(b.assert_valid_on(k, None, true, ObjectKey(0), surface))?.unwrap_or(true))
+    verified(b.assert_valid_on(k, None, true, ObjectKey(0), surface))
 }
 
 /// What [`end_at_nodes`] makes of one end of crossing curve `ii`: its three curves with the new
@@ -330,8 +357,8 @@ fn new_end(
         let a = u1n.evaluate_point(k, t)?;
         let b = u2n.evaluate_point(k, t)?;
         let (Some(sa), Some(sb)) = (
-            ignored(srf1.evaluate_point(k, Point2::new(a.x, a.y)))?,
-            ignored(srf2.evaluate_point(k, Point2::new(b.x, b.y)))?,
+            soft(srf1.evaluate_point(k, Point2::new(a.x, a.y)))?,
+            soft(srf2.evaluate_point(k, Point2::new(b.x, b.y)))?,
         ) else {
             return Ok(None);
         };
@@ -349,11 +376,11 @@ fn new_end(
 /// See the module docs: each crossing curve's ends at a node, their crawl replaced by one span
 /// where that holds within `tol_3d` and passes the check. `deviations` grow to what the new
 /// spans were measured at, where larger. A curve whose new end fails to build or measure for any
-/// cause but cancellation stays as traced: this step never fails an intersection.
+/// cause but cancellation stays as traced ([`soft`]): this step never fails an intersection.
 ///
 /// # Errors
 ///
-/// The unported and cancelled statuses of the evaluations and checks.
+/// A cancellation.
 #[allow(clippy::too_many_arguments)] // the intersector's curve arrays
 pub(crate) fn end_at_nodes(
     k: &Kernel,
@@ -384,8 +411,8 @@ pub(crate) fn end_at_nodes(
         }
         let ivl = c.natural_interval();
         if let (Some(a), Some(b)) = (
-            ignored(c.evaluate_point(k, ivl.min()))?,
-            ignored(c.evaluate_point(k, ivl.max()))?,
+            soft(c.evaluate_point(k, ivl.min()))?,
+            soft(c.evaluate_point(k, ivl.max()))?,
         ) {
             ends.push((i, a));
             ends.push((i, b));
@@ -402,11 +429,17 @@ pub(crate) fn end_at_nodes(
             else {
                 continue;
             };
-            let made = match new_end(k, srf1, srf2, tol_3d, (c3, u1, u2), &ends, ii, start) {
-                Ok(made) => made,
-                Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                Err(_) => None,
-            };
+            let made = soft(new_end(
+                k,
+                srf1,
+                srf2,
+                tol_3d,
+                (c3, u1, u2),
+                &ends,
+                ii,
+                start,
+            ))?
+            .flatten();
             let Some((c3n, u1n, u2n, worst)) = made else {
                 continue;
             };
@@ -424,4 +457,50 @@ pub(crate) fn end_at_nodes(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::SolidError;
+
+    /// #35763 review: the cleanup gives way on every error but a cancellation. An unported
+    /// evaluation, a preparation a read-only solve asks for, or any other status leaves the
+    /// traced curves (`None`), so the step never fails an intersection main completed; a
+    /// cancellation (or a spent work budget) still goes up.
+    #[test]
+    fn the_node_end_step_gives_way_on_every_error_but_a_cancellation() {
+        let unported = SolidError::Unported {
+            upstream: "SmCurve::Evaluate",
+            unit: "geom.curve",
+        };
+        let preparation = SolidError::PreparationRequired {
+            operation: "a read-only solve",
+        };
+        let invalid = SolidError::invalid_input("intersect::node_ends", "a bad curve");
+        for e in [unported, preparation, invalid] {
+            let what = e.to_string();
+            assert!(matches!(soft::<u8>(Err(e)), Ok(None)), "{what}");
+        }
+        assert!(matches!(soft(Ok(7_u8)), Ok(Some(7))));
+        assert!(soft::<u8>(Err(SolidError::cancelled("a stop"))).is_err());
+    }
+
+    /// #35763 review: a check that cannot run does not verify a curve, so the new curve is not
+    /// taken on it (`false`); a check that ran gives its own answer, and a cancellation goes up.
+    #[test]
+    fn a_check_that_cannot_run_does_not_pass_a_curve() {
+        let unported = SolidError::Unported {
+            upstream: "SmBSplineCurve::AssertValid",
+            unit: "nurbs.b_spline_curve",
+        };
+        assert!(!verified(Err(unported)).unwrap());
+        assert!(!verified(Err(SolidError::PreparationRequired {
+            operation: "a check"
+        }))
+        .unwrap());
+        assert!(verified(Ok(true)).unwrap());
+        assert!(!verified(Ok(false)).unwrap());
+        assert!(verified(Err(SolidError::cancelled("a stop"))).is_err());
+    }
 }
