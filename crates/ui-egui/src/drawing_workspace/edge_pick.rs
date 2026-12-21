@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use solidcraft_engine::cmd::DrawingOutline;
 use solidcraft_engine::{
     doc::drawing::{
-        dimension::{EdgePick, RoundFace},
+        dimension::{EdgePick, ModelEdge, RoundFace},
         flat_ref::FlatRef,
     },
     drawing_dimension_paper::Turn,
@@ -159,6 +159,13 @@ impl Picked {
         app.session.doc.edge_is_round(&app.session.model, &pick, &self.path)
     }
 
+    /// The edge as a drawing's record names it, found on the model now: `None` when it isn't found
+    /// as one edge.
+    pub(super) fn reference(&self, app: &SolveApp) -> Option<ModelEdge> {
+        let pick = EdgePick::Index { body: self.body.clone(), index: self.index() };
+        app.session.doc.edge_reference(&app.session.model, &pick, &self.path).ok()
+    }
+
     /// Its shape on the view's own axes, before the view's turn on the sheet: what
     /// `drawing.dimension.add` reads a dimension's direction on (#27445). [`Picked::shape`] is for
     /// painting on the sheet.
@@ -236,11 +243,14 @@ pub(super) fn pick(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64) -> Re
 }
 
 /// Says on the status line that the view under `point` is still being drawn, when it is: after a
-/// click there that picked nothing.
-pub(super) fn say_if_waiting(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64) {
-    if matches!(drawing_scene::view_waiting_at(&mut app.session, sheet, point, band), Ok(Some(_))) {
+/// click there that picked nothing. Whether it said so: when not, the caller may say why nothing
+/// was picked.
+pub(super) fn say_if_waiting(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64) -> bool {
+    let waiting = matches!(drawing_scene::view_waiting_at(&mut app.session, sheet, point, band), Ok(Some(_)));
+    if waiting {
         app.set_status(tr!("ui.drawing_tool_view_waiting"), false);
     }
+    waiting
 }
 
 /// [`pick`], and on a flat pattern view, which draws no model lines, a place of its body's flat
