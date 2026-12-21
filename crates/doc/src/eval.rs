@@ -33449,9 +33449,10 @@ fn face_plane(st: &ModelState, picked: &Plane, at: Vec3, name: Option<&str>) -> 
                 && st.bodies.iter().filter(|b| !b.body.is_mesh()).any(|b| {
                     let rounding = (b.body.size() * 1e-6).max(1e-6);
                     crate::name_lookup::faces_at_saved_point(b, at).into_iter().any(|(index, _)| {
-                        b.body
-                            .planar_face(index)
-                            .is_some_and(|plane| plane.normal().dot(n) > 1.0 - 1e-9 && (plane.origin.dot(n) - picked.origin.dot(n)).abs() <= rounding)
+                        b.body.planar_face(index).is_some_and(|plane| {
+                            cad_geom::plane_geom::normals_aligned(plane.normal(), n, 1e-9)
+                                && (plane.origin.dot(n) - picked.origin.dot(n)).abs() <= rounding
+                        })
                     })
                 });
             if !same_plane {
@@ -33503,7 +33504,7 @@ fn face_plane(st: &ModelState, picked: &Plane, at: Vec3, name: Option<&str>) -> 
         }
         for index in 0..b.body.face_count() {
             let Some(plane) = b.body.planar_face(index) else { continue };
-            if plane.normal().dot(n) < 1.0 - 1e-6 {
+            if !cad_geom::plane_geom::normals_aligned(plane.normal(), n, 1e-6) {
                 continue;
             }
             let Some(closest) = b.body.closest_to_point(&[index], &[], at.into())? else { continue };
