@@ -621,6 +621,15 @@ pub(super) fn mm(v: f64) -> String {
     if t == "-0" { "0".to_string() } else { t.to_string() }
 }
 
+/// A length in millimetres for a message, with its unit, in the design's own length unit: `25.4`
+/// reads `1 in` in an inch design. A millimetre design reads as [`mm`] does, `25.4 mm`.
+pub(super) fn design_mm(doc: &solidcraft_doc::Document, v: f64) -> String {
+    match doc.design_length(v) {
+        (unit, text) if unit != "mm" => text,
+        _ => format!("{} mm", mm(v)),
+    }
+}
+
 fn at(p: Vec2) -> String {
     format!("({}, {})", mm(p.x), mm(p.y))
 }

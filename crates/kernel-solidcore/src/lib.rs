@@ -67,7 +67,8 @@ pub use prism::extrude_planar_regions;
 /// solidcore's splits and trims, made by solidcore: the router's (`crates/kernel`) ask a
 /// registered kernel first.
 pub use splitface::{
-    split_body, split_body_by_faces, split_body_by_sheet_where_it_cuts, split_faces, split_faces_where_crossed, split_faces_with_map,
+    split_body, split_body_by_faces, split_body_by_sheet_where_it_cuts, split_body_not_continued, split_faces, split_faces_where_crossed,
+    split_faces_with_map,
 };
 pub use surface_trim::trim_keep;
 pub use surfaces::thicken;
