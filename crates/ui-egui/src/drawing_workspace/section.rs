@@ -143,7 +143,22 @@ pub(crate) fn follow_sheet(app: &mut SolveApp, sheet: u64) {
 /// straight stroke, so take its two extremes, never the bounding box of a curve.
 fn straight_ends(path: &[Seg2]) -> Option<[Vec2; 2]> {
     let super::edge_pick::Shape::Straight([a, b]) = super::edge_pick::shape_of(path) else { return None };
-    (a.is_finite() && b.is_finite() && a.dist(b) >= LEAST_MM).then_some([a, b])
+    let length = a.dist(b);
+    (length.is_finite() && length >= LEAST_MM).then_some([a, b])
+}
+
+/// Compare only straight strokes long enough for a cut. Cull distant items before
+/// classifying their paths, without letting a nearer curve narrow the search.
+fn nearest_straight(items: &[Item], point: Vec2, mut band: f64) -> Option<([Vec2; 2], f64)> {
+    let mut best = None;
+    for item in items {
+        let Item::Stroke { path, .. } = item else { continue };
+        let Some((_, distance)) = drawing_scene::nearest_stroke(std::slice::from_ref(item), point, band) else { continue };
+        let Some(ends) = straight_ends(path) else { continue };
+        band = distance;
+        best = Some((ends, distance));
+    }
+    best
 }
 
 /// A model stroke (including a displayed hidden edge), sketch or centre annotation.
@@ -159,9 +174,10 @@ fn existing_line(app: &mut SolveApp, sheet: u64, parent: Option<u64>, point: Vec
     let mut near = band;
     if let Some(hit) = drawing_scene::line_shown_at(&mut app.session, sheet, point, band).ok()?
         && accepts(hit.view)
+        && let Some(ends) = straight_ends(&hit.path)
     {
         near = hit.distance_mm;
-        best = straight_ends(&hit.path).map(|ends| (hit.view, ends));
+        best = Some((hit.view, ends));
     }
     let drawing = app.session.drawing("drawing.inspect").ok()?;
     for group in &shown.scene.groups {
@@ -169,7 +185,7 @@ fn existing_line(app: &mut SolveApp, sheet: u64, parent: Option<u64>, point: Vec
         if !matches!(group.kind, ObjectKind::Sketch | ObjectKind::CentreLine | ObjectKind::CentreMark) {
             continue;
         }
-        let Some((index, distance)) = drawing_scene::nearest_stroke(&group.items, point, near) else { continue };
+        let Some((ends, distance)) = nearest_straight(&group.items, point, near) else { continue };
         let owner = match group.kind {
             ObjectKind::Sketch => {
                 let Some(sketch) = drawing.sheet_sketch(id).filter(|s| !s.format) else { continue };
@@ -184,11 +200,9 @@ fn existing_line(app: &mut SolveApp, sheet: u64, parent: Option<u64>, point: Vec
             ObjectKind::CentreMark => Some(drawing.centre_marks.by_id(id).map_or(id, |mark| mark.view)),
             _ => continue,
         };
-        if let Some(owner) = owner.filter(|&owner| accepts(owner) && drawing.view(owner).is_some_and(|view| view.sheet == sheet))
-            && let Some(Item::Stroke { path, .. }) = group.items.get(index)
-        {
+        if let Some(owner) = owner.filter(|&owner| accepts(owner) && drawing.view(owner).is_some_and(|view| view.sheet == sheet)) {
             near = distance;
-            best = straight_ends(path).map(|ends| (owner, ends));
+            best = Some((owner, ends));
         }
     }
     best
@@ -204,7 +218,8 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
                 let band = HOVER_BAND / super::edge_pick::at_scale(at);
                 if let Some((view, [mut a, mut b])) = existing_line(app, sheet, draft.parent, point, band) {
                     // On a half section the end nearest the click is the turn.
-                    if draft.half && point.dist(a) < point.dist(b) {
+                    // Prefer the original second end on a tie.
+                    if draft.half && cad_geom::dimension::nearest_within([b.into(), a.into()], point.into(), f64::MAX) == Some(1) {
                         std::mem::swap(&mut a, &mut b);
                     }
                     preview(painter, at, SectionKind::Full, &[a, b], None);
@@ -469,6 +484,24 @@ mod tests {
         h.app.run("drawing.view.edit", json!({"view": made["view"], "set":{"visual_style":"visible"}})).unwrap();
         assert!(settle(&mut h).is_none());
         assert!(existing_line(&mut h.app, sheet, None, point, 0.25).is_none());
+    }
+
+    #[test]
+    fn a_short_sketch_stroke_cannot_hide_a_projected_edge_or_a_line_in_the_same_sketch() {
+        let (mut h, sheet, front, _) = front_view();
+        h.app.run("drawing.sketch.create", json!({"owner": ids::encode(sheet)})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[149.95,145.15],[150.05,145.15]], "infer": false})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[120,145.4],[180,145.4]], "infer": false})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        // At half scale the block's lower edge runs 50 mm along y = 145.
+        let point = Vec2::new(150.0, 145.15);
+        assert!(drawing_scene::line_at(&mut h.app.session, sheet, point, 0.3).unwrap().is_some());
+        for (y, expected_y, length) in [(145.15, 145.0, 50.0), (145.24, 145.4, 60.0)] {
+            let (owner, [a, b]) = existing_line(&mut h.app, sheet, Some(front), Vec2::new(150.0, y), 0.3).unwrap();
+            assert_eq!(owner, front);
+            assert!((a.y - expected_y).abs() < 1e-6 && (b.y - expected_y).abs() < 1e-6, "{y}: {a:?} {b:?}");
+            assert!((a.dist(b) - length).abs() < 1e-6);
+        }
     }
 
     #[test]
