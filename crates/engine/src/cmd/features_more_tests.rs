@@ -8392,6 +8392,32 @@ fn an_oloid_patch_ruled_between_two_arcs_with_tangent_end_rulings_builds() {
     assert!(refused.is_empty(), "{}", refused.join("\n"));
 }
 
+/// Saved by the 0.69.0 CLI with --allow-errors after Surface Loft failed with FlatCorner
+/// (#30146). With no connectors the two 120-degree arcs are paired at equal angles from
+/// their starts. This gives one face, unlike the multiple faces of the connected loft below.
+/// In units of R, A(s) = (cos(t) - 1/2, 0, sin(t)), B(s) = (cos(s) + 1/2, sin(s), 0),
+/// t = s + pi/3. For P = (1-u)A + uB, integrating |(B-A) x dP/ds| over 0 <= u <= 1,
+/// 0 <= s <= 2pi/3 gives 2745.06 mm² at R = 30 mm (midpoint rule, 500 by 500).
+#[cfg(feature = "solidcore")]
+#[test]
+fn opening_the_oloid_patch_refused_by_0_69_0_builds_one_sheet() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/oloid-patch-0.69.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    for result in &s.model.results {
+        assert!(result.error.is_none(), "{:?}", result.error);
+    }
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let patch = state.body("Patch").unwrap();
+    assert!(patch.is_surface() && !patch.is_closed_sheet());
+    assert_eq!(patch.body.face_count(), 1);
+    assert_eq!(patch.body.unmeshed_faces(), 0);
+    let area = solidcraft_kernel::measure(&patch.body).unwrap().area;
+    let expected = 2745.06;
+    assert!((area - expected).abs() < 1e-3 * expected, "area {area} vs {expected}");
+}
+
 /// The whole oloid of #30146 (R = 30): its patch lofted between the two arcs with connectors on
 /// exact rulings, mirrored across XZ and XY, and the four stitched. The result is one closed
 /// solid with the oloid's volume, 3.0524184684 R^3 (Dirnböck and Stachel), and area, 4 pi R^2.

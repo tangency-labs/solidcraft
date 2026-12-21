@@ -124,10 +124,21 @@ fn side_trims(k: &Kernel, b: &mut Brep, surface: &Surface, uses: &[EdgeuseId]) -
         let interval = trim.natural_interval();
         let start = trim.evaluate_point(k, interval.min())?;
         let end = trim.evaluate_point(k, interval.max())?;
-        let (_, _, start_u, start_v) =
-            surface.is_on_boundary(k, &bx, Point2::new(start.x, start.y), None)?;
-        let (_, _, end_u, end_v) =
-            surface.is_on_boundary(k, &bx, Point2::new(end.x, end.y), None)?;
+        // is_on_boundary passes through Extent1d::is_value_on_boundary's *other*
+        // end. Snap to the end hit, or the trim lands on the opposite side.
+        let hit = |p: Point3| -> Result<_> {
+            let (_, _, other_u, other_v) =
+                surface.is_on_boundary(k, &bx, Point2::new(p.x, p.y), None)?;
+            let side = |other: Option<f64>, lo, hi| {
+                other.map(|opposite| if opposite == lo { hi } else { lo })
+            };
+            Ok((
+                side(other_u, bx.u_min(), bx.u_max()),
+                side(other_v, bx.v_min(), bx.v_max()),
+            ))
+        };
+        let (start_u, start_v) = hit(start)?;
+        let (end_u, end_v) = hit(end)?;
         // the boundary values are the box's own, so one side is the same value at both ends
         let along_side =
             (start_u.is_some() && start_u == end_u) || (start_v.is_some() && start_v == end_v);
