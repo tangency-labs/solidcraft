@@ -559,12 +559,12 @@ fn box_corner_rounded(
 
 /// Rounds of 2, 3 and 4 at a box corner: the rule's setbacks, max(1.5 r, crossing + r / 4),
 /// are 4.5, 4.75 and 6, and their fill is convex only from 1.056 times them (`certified_scale`'s
-/// own test). The box's edges there are 4.8, 5.2 and 6.6 long: each holds the rule's setback and
-/// none has room to grow one, a quarter radius kept free. No setback is certified: refused at
-/// the corner's vertex, naming none.
+/// own test, which also holds them there and finds no scale). The box's edges are 5, 5.5 and 7
+/// long, so less the quarter radius kept free they are exactly the rule's setbacks: each fits
+/// and none can grow. No setback is certified: refused at the corner's vertex, naming none.
 #[test]
 fn a_box_corner_with_no_room_for_a_convex_fill_is_refused_at_its_vertex() {
-    let (result, fit, v) = box_corner_rounded([4.8, 5.2, 6.6], [2.0, 3.0, 4.0], None);
+    let (result, fit, v) = box_corner_rounded([5.0, 5.5, 7.0], [2.0, 3.0, 4.0], None);
     let err = result.unwrap_err();
     assert_eq!(err.sm_status(), Some(SM_ERR));
     assert_eq!(fit, 0.0);
