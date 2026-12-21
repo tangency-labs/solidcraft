@@ -849,6 +849,8 @@ fn strip_run(look: StripLook, p: vec2<f32>, px: f32) -> vec2<f32> {
         if (far > 0.0) { made = mix(made, strip_pattern(look, p, 2.0 * near), fract(far)); }
         made *= strip_fade(8.0 * pitch, px);
     }
+    // Smooth beads need neither scale of noise.
+    if (look.grain == 0.0 && look.swells == 0.0) { return made; }
     let size = min(look.half_width, STRIP_PASS_HALF_WIDTH) * pow(max(look.half_width / STRIP_PASS_HALF_WIDTH, 1.0), STRIP_WIDE_GROWTH);
     let grain = 0.1 * size;
     made.x += look.grain * strip_fade(grain, px) * strip_noise(p / grain);
@@ -887,18 +889,8 @@ fn textured(i: TOut, front: bool) -> TOut {
     let p = vec2<f32>(i.strip.x, i.strip.y * look.half_width);
     let px = max(max(abs(sx.x), abs(sy.x)), max(abs(sx.y), abs(sy.y)) * look.half_width);
     let e = max(0.35 * px, 0.004 * look.half_width);
-    // Sample the same relief at the centre, one step along and one step across.
-    // Keep one call site for the shader compiler to inline.
-    var here = vec2<f32>(0.0);
-    var next = vec2<f32>(0.0);
-    for (var k = 0; k < 3; k++) {
-        let step_p = vec2<f32>(select(0.0, e, k == 1), select(0.0, e, k == 2));
-        let relief = strip_relief(look, p + step_p, px);
-        if (k == 0) { here = relief; }
-        else if (k == 1) { next.x = relief.x; }
-        else { next.y = relief.x; }
-    }
-    let slope = next - here.x;
+    let here = strip_relief(look, p, px);
+    let slope = vec2<f32>(strip_relief(look, p + vec2<f32>(e, 0.0), px).x, strip_relief(look, p + vec2<f32>(0.0, e), px).x) - here.x;
     var tilt = STRIP_BUMP * (along * slope.x + across * slope.y) / e;
     tilt = tilt / max(length(tilt), 1.0);
     o.n = normalize(n - tilt);
