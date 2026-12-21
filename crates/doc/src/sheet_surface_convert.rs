@@ -4711,7 +4711,6 @@ fn pushed(plane: &Plane, seg: &Seg2, id: &str, width: f64, flip: bool, (z0, z1):
 /// out: its sketch curve and its inside radius.
 #[allow(clippy::type_complexity)]
 fn drawn_bends(segs: &[Seg2], curves: &[(String, String)], t: f64, flip: bool) -> (Vec<Seg2>, Vec<(String, String)>, Vec<(String, f64)>) {
-    let turn = |u: Vec2, v: Vec2| u.cross(v).abs().det_atan2(u.dot(v));
     let mut out: Vec<Seg2> = Vec::with_capacity(segs.len());
     let mut kept = Vec::with_capacity(segs.len());
     let mut drawn = Vec::new();
@@ -4723,19 +4722,14 @@ fn drawn_bends(segs: &[Seg2], curves: &[(String, String)], t: f64, flip: bool) -
             (seg, _) => seg,
         };
         if let Seg2::Arc { radius, sweep, .. } = seg
-            && let (Some(Seg2::Line { a: p, b: q }), Some(Seg2::Line { a: r, b: s })) = (out.last().copied(), segs.get(i + 1).copied())
+            && let (Some(&before @ Seg2::Line { a, .. }), Some(after)) = (out.last(), segs.get(i + 1))
         {
             let inside = if (sweep < 0.0) != flip { radius - t } else { radius };
-            let runs_on = turn(q - p, seg.start_tangent()) <= SMOOTH && turn(seg.end_tangent(), s - r) <= SMOOTH;
-            if runs_on
-                && inside >= 0.0
-                && inside < ROLL_FROM * t
-                && let Some(sharp) = cad_geom::plate_layout::lines_meet(q, q - p, r, s - r)
-                && (sharp - q).dot(q - p) > 0.0
-                && (r - sharp).dot(s - r) > 0.0
+            if (0.0..ROLL_FROM * t).contains(&inside)
+                && let Some(sharp) = cad_geom::loop_corner::round_sharp(&before, &seg, after, SMOOTH)
             {
                 if let Some(last) = out.last_mut() {
-                    *last = Seg2::Line { a: p, b: sharp };
+                    *last = Seg2::Line { a, b: sharp };
                 }
                 from = Some(sharp);
                 drawn.push((curve.0.clone(), inside));
