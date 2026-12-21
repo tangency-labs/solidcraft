@@ -4,7 +4,8 @@
 //! else solidcore runs it.
 //!
 //! Faces taken out or away: [`copy_faces`], [`unstitch`], [`remove_faces`], [`reverse_faces`].
-//! Faces added or grown: [`patch_edges`], [`patch_edges_on_face`], [`extend`], [`blend_between`].
+//! Faces added or grown: [`patch_edges`], [`patch_edges_on_face`], [`extend`],
+//! [`extend_surface`], [`extend_surface_growing_target`], [`blend_between`].
 //! Bodies joined or reshaped: [`stitch`], [`morph_surface`].
 
 use std::sync::Arc;
@@ -13,8 +14,8 @@ use solidcraft_kernel_api::record::Vec3;
 use solidcraft_kernel_api::{BackendError, HeldBody, HeldKernel};
 
 use crate::{Body, Continuity, Result};
+use solidcraft_kernel_api::op_values::MorphOptions;
 use solidcraft_kernel_solidcore as adapter;
-use solidcraft_kernel_solidcore::services::morph::MorphOptions;
 use solidcraft_kernel_solidcore::{adopt, checks};
 
 /// What the kernel interface gives back for one body made.
@@ -58,6 +59,7 @@ fn held_one(
 /// # Errors
 /// The run was cancelled, or the kernel's refusal (a face out of range, a map it cannot make).
 pub fn morph_surface(target: &Body, base: &Body, base_face: usize, control: &Body, control_face: usize, options: &MorphOptions) -> Result<Body> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::OffsetFaces);
     if adapter::watch::cancelled() {
         return Err(adapter::watch::cancelled_error("morph"));
     }
@@ -85,6 +87,7 @@ pub fn morph_surface(target: &Body, base: &Body, base_face: usize, control: &Bod
 /// # Errors
 /// The kernel's refusal (no loop picked, one it cannot fill).
 pub fn patch_edges(body: &Body, at: &[Vec3]) -> Result<Body> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Loft);
     if let Some(made) = held_one(body, "patch", || checks::patch_edges(at), |k, h| k.patch_edges(h, at)) {
         return made;
     }
@@ -97,6 +100,7 @@ pub fn patch_edges(body: &Body, at: &[Vec3]) -> Result<Body> {
 /// # Errors
 /// The kernel's refusal (picks or a tolerance out of range, a rim not on the face).
 pub fn patch_edges_on_face(body: &Body, at: &[Vec3], support: &Body, face: usize, tolerance: f64) -> Result<Body> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Loft);
     let bodies = [body, support];
     let ask = |k: &dyn HeldKernel, held: &[&dyn HeldBody]| {
         let ids = adopt::face_ids(support, k.backend().0, &[face])?;
@@ -110,11 +114,24 @@ pub fn patch_edges_on_face(body: &Body, at: &[Vec3], support: &Body, face: usize
     crate::held_kernel::reran("supported cap", || adapter::patch_edges_on_face(body, at, support, face, tolerance))
 }
 
+/// A body's faces as a surface body: a closed solid becomes a closed surface, the same faces,
+/// edges and vertices with nothing inside ([`adapter::as_surface`]).
+///
+/// # Errors
+/// The kernel's refusal (a mesh body).
+pub fn as_surface(body: &Body) -> Result<Body> {
+    if let Some(made) = held_one(body, "as surface", || Ok(()), |k, h| k.as_surface(h)) {
+        return made;
+    }
+    crate::held_kernel::reran("as surface", || adapter::as_surface(body))
+}
+
 /// Faces of a body, picked by points on them, copied out as a surface body ([`adapter::copy_faces`]).
 ///
 /// # Errors
 /// The kernel's refusal (no faces picked).
 pub fn copy_faces(body: &Body, at: &[Vec3]) -> Result<Body> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Loft);
     if let Some(made) = held_one(body, "copy faces", || checks::copy_faces(at), |k, h| k.copy_faces(h, at)) {
         return made;
     }
@@ -127,6 +144,7 @@ pub fn copy_faces(body: &Body, at: &[Vec3]) -> Result<Body> {
 /// # Errors
 /// The kernel's refusal (a body of one face).
 pub fn unstitch(body: &Body, at: &[Vec3]) -> Result<(Vec<Body>, Option<Body>)> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Split);
     let ask = |k: &dyn HeldKernel, held: &[&dyn HeldBody]| k.unstitch(*held.first()?, at);
     let adopt = |(pieces, rest): (Vec<Arc<dyn HeldBody>>, Option<Arc<dyn HeldBody>>)| {
         Ok((adopt::pieces(pieces, body)?, rest.map(|m| adopt::made_from(m, body)).transpose()?))
@@ -142,6 +160,7 @@ pub fn unstitch(body: &Body, at: &[Vec3]) -> Result<(Vec<Body>, Option<Body>)> {
 /// # Errors
 /// The kernel's refusal (a solid, whose faces face out).
 pub fn reverse_faces(body: &Body, at: &[Vec3]) -> Result<Body> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Loft);
     let check = || checks::reverse_faces(body.is_surface());
     if let Some(made) = held_one(body, "reverse normal", check, |k, h| k.reverse_faces(h, at)) {
         return made;
@@ -155,6 +174,7 @@ pub fn reverse_faces(body: &Body, at: &[Vec3]) -> Result<Body> {
 /// # Errors
 /// The kernel's refusal (no faces given, or every face).
 pub fn remove_faces(body: &Body, faces: &[usize]) -> Result<Body> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::OffsetFaces);
     let ask = |k: &dyn HeldKernel, h: &dyn HeldBody| k.remove_faces(h, &adopt::face_ids(body, k.backend().0, faces)?);
     if let Some(made) = held_one(body, "delete face", || checks::remove_faces(faces), ask) {
         return made;
@@ -167,6 +187,7 @@ pub fn remove_faces(body: &Body, faces: &[usize]) -> Result<Body> {
 /// # Errors
 /// The kernel's refusal (no bodies, or ones it cannot sew).
 pub fn stitch(bodies: &[&Body], tol: f64) -> Result<Body> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Loft);
     checks::stitch(bodies.len())?;
     if let Some(made) = held_as(bodies, "stitch", || Ok(()), |k, held| k.stitch(held, tol), |made| adopt::made_of(made, bodies)) {
         return made;
@@ -174,15 +195,64 @@ pub fn stitch(bodies: &[&Body], tol: f64) -> Result<Body> {
     crate::held_kernel::reran("stitch", || adapter::stitch(bodies, tol))
 }
 
+/// Sew for the explicit Sew command at its requested gap limit.
+///
+/// # Errors
+/// The kernel's refusal when the bodies cannot be sewn.
+pub fn stitch_at_requested_tolerance(bodies: &[&Body], tol: f64) -> Result<Body> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Loft);
+    checks::stitch(bodies.len())?;
+    crate::held_kernel::reran("stitch", || adapter::surfaces::stitch_at_requested_tolerance(bodies, tol))
+}
+
 /// A planar surface's picked straight edges moved outward by `distance` ([`adapter::extend`]).
 ///
 /// # Errors
 /// The kernel's refusal (a distance not positive, a surface it cannot extend).
 pub fn extend(body: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Extrude);
     if let Some(made) = held_one(body, "extend", || checks::extend(distance), |k, h| k.extend_edges(h, at, distance)) {
         return made;
     }
     crate::held_kernel::reran("extend", || adapter::extend(body, at, distance))
+}
+
+/// The boundary edges of `body` picked by points on them, extended as `opts` says
+/// ([`adapter::extend_surface`]). Its results are numbered with the offset family
+/// ([`crate::result_versions::Family::Offset`]): a saved result keeps that family's number in its
+/// tag, so a change to what it makes (one `offset-` file in `result_versions/pending/`) rebuilds
+/// saved Surface Extend and Midsurface features once.
+///
+/// # Errors
+/// The kernel's refusal (no edge at a point, an extension it cannot make).
+pub fn extend_surface(body: &Body, at: &[Vec3], opts: &adapter::ExtendOptions<'_>) -> Result<Body> {
+    crate::result_versions::mark_family(crate::result_versions::Family::Offset);
+    adapter::extend_surface(body, at, opts)
+}
+
+/// [`extend_surface`] up to a body whose faces it stops on grow to meet it where it would miss
+/// them ([`adapter::extend_surface_growing_target`]), with the target grown, when it was. Of the
+/// offset family as [`extend_surface`] is: the crate root's re-export of the adapter's function
+/// marked no family, so a saved Surface Extend that grew its target named no offset number.
+///
+/// # Errors
+/// The kernel's refusal, as [`extend_surface`]'s.
+pub fn extend_surface_growing_target(body: &Body, at: &[Vec3], opts: &adapter::ExtendOptions<'_>) -> Result<(Body, Option<Body>)> {
+    crate::result_versions::mark_family(crate::result_versions::Family::Offset);
+    adapter::extend_surface_growing_target(body, at, opts)
+}
+
+/// [`extend_surface`], with what the caller may want to say about the extension
+/// ([`adapter::extend_surface_noted`]: an extension by a distance met at the side's middle only,
+/// where it could not be met all along the edge; a tangent extension that follows the surface,
+/// bending, where it could not run off flat; one that could not be checked for running back
+/// through the face it extends).
+///
+/// # Errors
+/// Those of [`extend_surface`].
+pub fn extend_surface_noted(body: &Body, at: &[Vec3], opts: &adapter::ExtendOptions<'_>) -> Result<(Body, Vec<crate::ExtendNote>)> {
+    crate::result_versions::mark_family(crate::result_versions::Family::Offset);
+    adapter::extend_surface_noted(body, at, opts)
 }
 
 /// A blend surface between edge chains of two bodies, sewn to them when `stitch` says, with the
@@ -203,6 +273,7 @@ pub fn blend_between(
     samples: usize,
     stitch: bool,
 ) -> Result<(Body, f64)> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Loft);
     let bodies = [a, b];
     let orders_held = orders.map(|o| u8::try_from(o.order()).unwrap_or(u8::MAX));
     let ask = |k: &dyn HeldKernel, held: &[&dyn HeldBody]| {
@@ -359,6 +430,47 @@ mod tests {
         assert!((got_box.min.z - want_box.min.z).abs() < 1e-9 && (want_box.min.z - 5.0).abs() < 0.1, "morph: the block raised 5: {got_box:?}");
         for body in [&held, &held_a, &held_b, &held_block, &held_low, &held_high] {
             assert!(!body.held_record_reads().is_some_and(|(made, _)| made), "{:?}", crate::record_reads().sites);
+        }
+    }
+}
+
+#[cfg(test)]
+mod requested_tolerance_tests {
+    use super::*;
+
+    /// A lid lifted by `gap` leaves four pairs of rim edges unless the requested
+    /// tolerance spans that gap: closed topology is [6, 12, 8], open is [6, 16, 12].
+    #[test]
+    fn a_lifted_cube_lid_sews_only_within_the_requested_tolerance() {
+        for gap in [1e-5, 2e-5, 5e-5] {
+            let cube = crate::box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap();
+            let points = [
+                Vec3::new(0.5, 0.5, 0.0),
+                Vec3::new(0.5, 0.5, 1.0),
+                Vec3::new(0.5, 0.0, 0.5),
+                Vec3::new(0.5, 1.0, 0.5),
+                Vec3::new(0.0, 0.5, 0.5),
+                Vec3::new(1.0, 0.5, 0.5),
+            ];
+            let faces: Vec<Body> = points
+                .iter()
+                .enumerate()
+                .map(|(i, point)| {
+                    let face = copy_faces(&cube, &[*point]).unwrap();
+                    if i == 1 { crate::transform(&face, Vec3::new(0.0, 0.0, gap), Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 0.0).unwrap() } else { face }
+                })
+                .collect();
+            let refs: Vec<&Body> = faces.iter().collect();
+            for tolerance in [1e-4, 1e-6, 1e-9] {
+                let sewn = stitch_at_requested_tolerance(&refs, tolerance).unwrap();
+                let joins = gap < tolerance;
+                assert_eq!(!sewn.is_surface(), joins, "gap {gap}, tolerance {tolerance}");
+                assert_eq!(
+                    [sewn.face_count(), sewn.edge_count(), sewn.vertex_count()],
+                    if joins { [6, 12, 8] } else { [6, 16, 12] },
+                    "gap {gap}, tolerance {tolerance}"
+                );
+            }
         }
     }
 }

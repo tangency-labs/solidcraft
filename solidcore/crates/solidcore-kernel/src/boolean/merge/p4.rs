@@ -63,7 +63,8 @@
 //! the other operand by a hair past the contact tolerance, its distance from that wall proved
 //! within the intersection tolerance (`crate::boolean::wall_strips`), takes the class of the
 //! material just inside that wall (`strip_region`), at a common edge before the radial sector
-//! and among the remaining faces before the edge points (docs/booleans.md §6).
+//! and among the remaining faces before the edge points (docs/booleans.md §6). So does the band
+//! between the two circles a cone and a ball centred on its axis cross in (#29896).
 //! Own design, not upstream: in step 6 a region that a deleted face joins to another, neither
 //! with merge data (no face of the other body was copied into them, as when a union fills a
 //! void exactly), takes the class a deleted face has on both sides ([`deleted_face_sides`]);
@@ -268,6 +269,10 @@ pub trait ManifoldIntersector {
     fn mapped_vertices(&self) -> Result<Vec<VertexId>>;
     /// `GetCommonEdges`, in primary B-rep list order, paired with other mates.
     fn common_edges(&self, primary: &Brep, other: &Brep) -> Result<(Vec<EdgeId>, Vec<EdgeId>)>;
+    /// Not upstream: the 3D tolerance the face pairs were intersected at
+    /// (`m_dThisApproxTol3d`), which the joined screw wall backstop
+    /// (`boolean::screw_edge_run`) asks the closed-form section at.
+    fn approx_tol_3d(&self) -> f64;
     /// `GetCommonVertices`, in primary B-rep list order.
     fn common_vertices(
         &self,
@@ -334,6 +339,9 @@ pub trait ManifoldIntersector {
         let _ = required_void;
         self.find_region_of_other_face(k, primary, other, faceuse)
     }
+    /// Record whether the intersection loop closed across common vertices so wrong-void
+    /// region recovery does not override an open-loop face before its refusal runs (#23570).
+    fn set_intersection_loop_closed(&mut self, _closed: bool) {}
     /// `PropagateOtherSrcRegionAttribs`: adapter target is `merge_p1` with source lookups
     /// and the contexts' notification handlers. Its ordinary status is ignored.
     fn propagate_regions(
@@ -912,7 +920,13 @@ fn cone_box_gap(
 /// trimmed extent, not only on its surface. The classification builds the face's UV trim
 /// curves, so it runs on a scratch copy of `b`. A point the classification cannot place
 /// counts as outside.
-fn points_in_face(k: &Kernel, b: &Brep, f: FaceId, points: &[Vec3], tol: f64) -> Result<bool> {
+pub(crate) fn points_in_face(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    points: &[Vec3],
+    tol: f64,
+) -> Result<bool> {
     use crate::intersect::point_class::PointClassification;
     use crate::query::face::p1::{point_3d_classify, Point3dClassifyOptions};
     let mut scratch = b.clone_sharing_surface_caches();
@@ -1262,6 +1276,7 @@ fn mark_common(
             break;
         }
     }
+    intersector.set_intersection_loop_closed(state.intersection_loop_closed);
     Ok(())
 }
 
@@ -1535,7 +1550,10 @@ fn classify_edge_faces(
             "an edge use that is not a shell edge use has no face, though only shell edge \
              uses lie outside a face",
         )?;
-        if source_marks.is_marked(source_k, Entity::Face(source_face), mark) {
+        let source_marked = source_marks.is_marked(source_k, Entity::Face(source_face), mark);
+        if source_marked
+            && (operation != BooleanOperation::Difference || state.intersection_loop_closed)
+        {
             continue;
         }
         // Not upstream (#18235): a strip of a wall crossing a parallel wall of the other
@@ -1562,6 +1580,9 @@ fn classify_edge_faces(
             )?
         };
         if let Some(r) = strip {
+            if source_marked {
+                continue;
+            }
             let (source, source_marks, source_k, opposite) = if reverse {
                 (&*other, &mut state.other_marks, kernels.other(), &*primary)
             } else {
@@ -1624,8 +1645,65 @@ fn classify_edge_faces(
             ))?
         };
         let Some(sector) = sector else {
+            // A missing sector alone does not prove that a union or a closed cut
+            // is invalid. Only an open difference needs this early cut refusal.
+            if operation != BooleanOperation::Difference || state.intersection_loop_closed {
+                continue;
+            }
+            // No radial sector can classify this contact. Keep the named screw-wall
+            // refusal here, after the strip classification, rather than refusing
+            // contacts whose non-coincident sectors build a valid cut.
+            let (partner_b, partner_edge) = if reverse {
+                (&*primary, edge_id)
+            } else {
+                (&*other, other_edge)
+            };
+            for partner_use in edge::edgeuses(partner_b, partner_edge, None, None)? {
+                if let Some(partner_face) = eu::face(partner_b, partner_use)? {
+                    if reverse
+                        && p1::faces_coincide(
+                            kernels.primary,
+                            primary,
+                            partner_face,
+                            other,
+                            source_face,
+                        )?
+                    {
+                        crate::boolean::screw_edge_run::refuse_coincident_screw_wall(
+                            kernels.primary,
+                            primary,
+                            partner_face,
+                            other,
+                            source_face,
+                            intersector.approx_tol_3d(),
+                        )?;
+                    } else if !reverse
+                        && p1::faces_coincide(
+                            kernels.primary,
+                            primary,
+                            source_face,
+                            other,
+                            partner_face,
+                        )?
+                    {
+                        crate::boolean::screw_edge_run::refuse_coincident_screw_wall(
+                            kernels.primary,
+                            primary,
+                            source_face,
+                            other,
+                            partner_face,
+                            intersector.approx_tol_3d(),
+                        )?;
+                    }
+                }
+            }
             continue;
         };
+        // A flood mark does not prove that every contact has a radial sector.
+        // Check missing sectors above even for faces classified at another edge.
+        if source_marked {
+            continue;
+        }
         if let Some(found) = sector.coincident_faceuse {
             let source_fu = linked(
                 eu::faceuse(if reverse { other } else { primary }, edgeuse)?,
@@ -1663,6 +1741,16 @@ fn classify_edge_faces(
             {
                 continue;
             }
+            // Not upstream: a screw-swept wall past half a turn read as coincident with a face on
+            // an analytic surface is refused (`boolean::screw_edge_run`)
+            crate::boolean::screw_edge_run::refuse_coincident_screw_wall(
+                kernels.primary,
+                primary,
+                pf,
+                other,
+                of,
+                intersector.approx_tol_3d(),
+            )?;
             let first_equal = void(primary, pf_regions.0)? == void(other, of_regions.0)?;
             let second_equal = void(primary, pf_regions.1)? == void(other, of_regions.1)?;
             let same_side = first_equal && second_equal;
@@ -1781,9 +1869,9 @@ fn classify_edge_faces(
             // the edge from one side of the sheet to the other, so the body's faces on both
             // sides of the edge are found in it and the orientation of its face use tells no
             // side: both got the class of that face use, and neither part of a body cut
-            // through was closed. There the side is the one the face leaves the edge on
-            // (`lamina_side_at_edge`), read below for a flood set that holds the body's faces
-            // on one side of the edge only (`on_one_side`).
+            // through was closed. Read which side borders this wall in the body's
+            // material sector (`lamina_side_at_edge`), for a flood set that holds the
+            // body's faces on one side of the edge only (`on_one_side`).
             let lamina_side = if !reverse
                 && operation == BooleanOperation::Slice
                 && eu::edge_is_lamina(other, other_edge)?
@@ -1852,11 +1940,8 @@ fn classify_edge_faces(
                          sector walks only the edge uses of faces",
                     )?,
                 )? == OrientType::Same;
-                // Two cases have no side of the sheet to read and keep upstream's reading,
-                // so their results are what they were: a face that leaves the lamina edge
-                // within 10 degrees of the sheet (it lies back on the sheet or runs on in its
-                // plane past the edge), and a flood set holding the body's faces on both
-                // sides of the edge (the sheet touches the body there and parts nothing).
+                // Keep the sector's own reading when no side was resolved or the
+                // flood reaches both walls (a touch that parts nothing).
                 let faced = match lamina_side {
                     Some(faced) if on_one_side(source, &edgeuses, &collected)? => faced,
                     _ => true,
@@ -2202,7 +2287,8 @@ fn witness(
 /// it crosses by a hair past the contact tolerance, its distance from that wall proved within
 /// the tolerance ([`strip_witness`], docs/booleans.md §6), the region of `opposite` it lies in:
 /// the region of the point just inside that wall, classified with the boundary solve. `None`
-/// where `f` is no such strip, or the point finds no region.
+/// where `f` is no such strip, or the point finds no region. A band between the two circles a
+/// cone and a ball centred on its axis cross in is read the same way (#29896).
 ///
 /// # Errors
 ///
@@ -3182,6 +3268,37 @@ fn delete_stale_caches(primary: &mut Brep) -> Result<()> {
     crate::topology::brep::p2::delete_stale_caches::<()>(primary, &mut BTreeMap::new())
 }
 
+/// A non-separating cone patch in the outside region is removable only when its
+/// interior lies in open void after omitting the patch. Imprinting has already
+/// split faces at boundary crossings, so this class applies to the whole patch.
+/// The exact trimmed-surface query checks the remaining boundary too: an on-face,
+/// edge or vertex answer is not proof of void on both sides. No offset is needed.
+fn void_sided_cone(k: &mut Kernel, b: &mut Brep, f: FaceId) -> Result<bool> {
+    use crate::surface::implicit::{AnalyticSupport, Implicit};
+    let cone = b.face(f)?.surface.as_ref().and_then(AnalyticSupport::of);
+    if !matches!(cone.map(|s| s.implicit()), Some(Implicit::Cone { tan_angle, .. }) if tan_angle != 0.0)
+    {
+        return Ok(false);
+    }
+    let sides = face::face_side_regions(b, f)?;
+    let Some(infinite) = b.infinite_region() else {
+        return Ok(false);
+    };
+    if sides != [Some(infinite), Some(infinite)] || void(b, infinite)? != 1 {
+        return Ok(false);
+    }
+    let point = face::calculate_an_internal_point(k, b, f)?;
+    let (mut without, map) = crate::topology::brep::p3::brep_copy_mapped(k, b)?;
+    let Some(EntityRef::Face(copy)) = map.get_at(Some(EntityRef::Face(f)))? else {
+        return Ok(false);
+    };
+    crate::topology::brep::p5::remove_faces(k, &mut without, true, &[copy])?;
+    let query = BrepQuery::of_brep(&without);
+    let pc = query.point_3d_classify(k, &mut without, point, 0.0, true)?;
+    Ok(pc.point_class() == PointClassType::Region
+        && pc.object() == without.infinite_region().map(EntityRef::Region))
+}
+
 // true means imprint-only or imprint/classify: preserve normal topology and exit.
 fn editing_stages(
     kernels: &mut BooleanKernels<'_>,
@@ -3196,6 +3313,10 @@ fn editing_stages(
     lock: &MarkLock,
     faces: &mut Faces,
 ) -> Result<bool> {
+    // Mixed solid/sheet booleans deliberately retain lower-dimensional faces.
+    // Record the operand contract before selection and deletion change topology.
+    let solid_operands = crate::topology::brep::p2::is_manifold_solid(primary)?
+        && crate::topology::brep::p2::is_manifold_solid(other)?;
     let marks = (lock.mark_type1(), lock.mark_type2());
     let mut settled = false;
     for _ in 0..10 {
@@ -3305,6 +3426,23 @@ fn editing_stages(
         label_classification(state, intersector, faces, attributes)?;
         return Ok(true);
     }
+    // A difference has no union-leak refusal to give priority to. Once a
+    // classified face has a proved witness across the open cut, copying the
+    // other faces cannot repair it: it can only try to insert inconsistent
+    // radial uses before the deferred refusal below is reached.
+    if operation == BooleanOperation::Difference {
+        if let Some(conflict) = open_loop {
+            return Err(SolidError::boolean(
+                OP,
+                BooleanFailure::LoopLeftOpenAcrossCut {
+                    face: conflict.face,
+                    edge: conflict.edge,
+                    in_other: conflict.in_other,
+                    result_empty: faces.keep.is_empty() && faces.other_keep.is_empty(),
+                },
+            ));
+        }
+    }
     let mut keep_wires = Vec::new();
     if !options.cookie_cutter && operation != BooleanOperation::PartialMerge {
         intersector.process_wires(
@@ -3394,8 +3532,50 @@ fn editing_stages(
             None,
         )?;
     }
+    // Not upstream (tangency-labs/solidcraft#33520): the regions the merge left untouched (no
+    // merge data, joined to none) are the first operand's own, whose flags are right; the
+    // nesting's alternation below is wrong for a body of more than one solid region (a solid
+    // region inside another, their shared faces bounding material on both sides), so their
+    // flags are kept.
+    let untouched: Vec<(RegionId, i32)> = bp::regions(primary, None)?
+        .into_iter()
+        .filter(|&r| {
+            merge_data(
+                attributes,
+                intersector.object_key(false, MergeEntity::Region(r)),
+            )
+            .is_none()
+                && !joined.contains(&r)
+                && primary.infinite_region() != Some(r)
+        })
+        .map(|r| Ok((r, void(primary, r)?)))
+        .collect::<Result<_>>()?;
     put_outer_shells_first(kernels, primary, operation)?;
+    for (r, flag) in untouched {
+        primary.region_mut(r)?.set_is_void(flag);
+    }
     intersector.propagate_regions(kernels, primary, other, attributes, operation)?;
+    // #2963: remove only an extraneous cone sheet in an otherwise solid result.
+    // Region flags alone are provisional during extrusion and cannot prove this.
+    if solid_operands
+        && matches!(
+            operation,
+            BooleanOperation::Union | BooleanOperation::Difference | BooleanOperation::Intersection
+        )
+        && bp::regions(primary, None)?
+            .into_iter()
+            .any(|r| primary.region(r).is_ok_and(|r| r.is_void() == 0))
+    {
+        let mut sheets = Vec::new();
+        for f in bp::faces(primary, None)? {
+            if ignored(void_sided_cone(kernels.primary, primary, f))? == Some(true) {
+                sheets.push(f);
+            }
+        }
+        if !sheets.is_empty() {
+            intersector.delete_faces(kernels, primary, attributes, &sheets, Some(&keep_wires))?;
+        }
+    }
     if options.boolean_post_process
         && matches!(
             operation,

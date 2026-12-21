@@ -10,7 +10,8 @@
 //!
 //! A profile is kept, exported and imported as one `solidcraft-profile/1` document. Every
 //! document is checked by [`sanitize`] first: unknown keys are dropped, sizes are capped, and a
-//! preference this version can't read is left out. Applying one sets each preference through
+//! preference this version can't read is left out. A document without shortcuts, favourites or a
+//! toolbar leaves the user's own as they are. Applying one sets each preference through
 //! [`prefs::set`], so it is checked again and has the same effects as a change in Preferences;
 //! one that is refused there (an interface font this computer lacks) keeps its current value.
 //! Saved theme option maps are restored intact, retaining stale entries for fallback notices.
@@ -48,7 +49,9 @@ const PROFILE_KEYS: &[&str] = &[
     "arcball_orbit",
     "arcball_sensitivity",
     "browser_bodies_folders",
+    "browser_color_tabs",
     "browser_eye_left",
+    "browser_indent_guides",
     "browser_scroll_wheel",
     "center_arc_follows_cursor",
     "color_vision",
@@ -76,6 +79,7 @@ const PROFILE_KEYS: &[&str] = &[
     "keyboard_profile",
     "language",
     "layout",
+    "level_key",
     "line_drag_draws_one",
     "line_hover_tangent_arc",
     "live_panel_drag_preview",
@@ -92,6 +96,7 @@ const PROFILE_KEYS: &[&str] = &[
     "nav_bridge_port",
     "navigation_bar",
     "navigator_fit",
+    "navigator_position",
     "navigator_style",
     "navigator_turn_around",
     "orbit_around",
@@ -134,6 +139,7 @@ const PROFILE_KEYS: &[&str] = &[
     "sketch_recent_snap",
     "sketch_snap_to_visible_grid",
     "sketch_state_icons",
+    "sketch_state_marks",
     "sketch_tab_always",
     "sketch_tracking_guides",
     "sketch_tracking_points",
@@ -267,7 +273,10 @@ fn set_name(doc: &mut Value, name: &str) {
 pub fn capture(app: &SolveApp, name: &str) -> Value {
     let all = serde_json::to_value(&app.preferences).unwrap_or_default();
     let preferences: Map<String, Value> = keys().filter_map(|key| Some((key.to_string(), all.get(key)?.clone()))).collect();
-    let themes: Vec<Value> = app.preferences.custom_themes.iter().filter(|t| t.id == app.preferences.theme).map(theme_document).collect();
+    // The imported themes in use: the picked one, or Day and Night while following the system.
+    let p = &app.preferences;
+    let used = |id: &str| id == p.theme || (p.theme == "system" && (id == p.theme_day || id == p.theme_night));
+    let themes: Vec<Value> = p.custom_themes.iter().filter(|t| used(&t.id)).map(theme_document).collect();
     let mut doc = json!({
         "format": FORMAT,
         "name": name,
@@ -337,19 +346,29 @@ pub fn sanitize(v: &Value) -> Result<Value, String> {
         }
     }
     let text = |v: &Value| v.as_str().filter(|s| !s.is_empty() && s.chars().count() <= MAX_ID).map(str::to_string);
-    let shortcuts: Map<String, Value> = o
-        .get("shortcuts")
-        .and_then(Value::as_object)
-        .into_iter()
-        .flatten()
-        .filter(|(id, _)| id.chars().count() <= MAX_ID)
-        .filter_map(|(id, keys)| Some((id.clone(), shortcut_keys(id, keys)?)))
-        .take(MAX_SHORTCUTS)
-        .collect();
-    let favourites: Vec<String> = o.get("favourites").and_then(Value::as_array).into_iter().flatten().filter_map(text).take(MAX_FAVOURITES).collect();
-    let mut toolbar = crate::toolbar_custom::ToolbarCustom::default();
+    // The shortcuts, the S box favourites and the toolbar go in only when the file has them, so
+    // applying a profile that carries a few settings (a shared view navigator, say) leaves the
+    // user's own as they are, as a profile without a navigator body leaves the body.
+    let mut sections = Map::new();
+    if let Some(s) = o.get("shortcuts") {
+        let shortcuts: Map<String, Value> = s
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(id, _)| id.chars().count() <= MAX_ID)
+            .filter_map(|(id, keys)| Some((id.clone(), shortcut_keys(id, keys)?)))
+            .take(MAX_SHORTCUTS)
+            .collect();
+        sections.insert("shortcuts".into(), Value::Object(shortcuts));
+    }
+    if let Some(f) = o.get("favourites") {
+        let favourites: Vec<String> = f.as_array().into_iter().flatten().filter_map(text).take(MAX_FAVOURITES).collect();
+        sections.insert("favourites".into(), json!(favourites));
+    }
     if let Some(t) = o.get("toolbar") {
+        let mut toolbar = crate::toolbar_custom::ToolbarCustom::default();
         toolbar.load(t);
+        sections.insert("toolbar".into(), toolbar.prefs());
     }
     let mut themes = Vec::new();
     for t in o.get("themes").and_then(Value::as_array).into_iter().flatten().take(MAX_THEMES) {
@@ -367,11 +386,11 @@ pub fn sanitize(v: &Value) -> Result<Value, String> {
         "format": FORMAT,
         "name": name,
         "preferences": preferences,
-        "shortcuts": shortcuts,
-        "favourites": favourites,
-        "toolbar": toolbar.prefs(),
         "themes": themes,
     });
+    if let Some(d) = doc.as_object_mut() {
+        d.extend(sections);
+    }
     if let Some(settings) = o.get("view_navigator").map(crate::view_gizmo::checked_profile_settings)
         && let Some(d) = doc.as_object_mut()
     {
@@ -422,8 +441,10 @@ fn apply(app: &mut SolveApp, doc: &Value) -> Vec<String> {
     // theme and its option maps together: applying `theme` first and then replacing the
     // saved maps would otherwise discard the old card's selected contrast.
     let mut preferences = doc.get("preferences").and_then(Value::as_object).cloned().unwrap_or_default();
-    if let Some(id) = preferences.get("theme").and_then(Value::as_str).and_then(|id| theme_ids.get(id)).cloned() {
-        preferences.insert("theme".into(), json!(id));
+    for key in ["theme", "theme_day", "theme_night"] {
+        if let Some(id) = preferences.get(key).and_then(Value::as_str).and_then(|id| theme_ids.get(id)).cloned() {
+            preferences.insert(key.into(), json!(id));
+        }
     }
     if let Some(options) = preferences.get("theme_options").and_then(Value::as_object) {
         let remapped: Map<String, Value> = options.iter().map(|(id, values)| (theme_ids.get(id).unwrap_or(id).clone(), values.clone())).collect();

@@ -9,11 +9,16 @@
 use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
-use super::trim::{extend_sheet, untrim_face};
+use super::trim::{extend_sheet_measured, untrim_face};
 use super::{Body, area, counts, make_box, make_cylinder, to_arrays};
 use crate::export::native;
-use crate::trim::Continuation;
-use crate::{BooleanOp, Error};
+use crate::trim::{Continuation, Measure};
+use crate::{BooleanOp, Error, Result};
+
+/// The sheet extended all along its edge, the note left out: what `Brep::extend_sheet` asks.
+fn extend_sheet(sheet: &Body, point: [f64; 3], tol: f64, distance: f64, how: Continuation) -> Result<Body> {
+    extend_sheet_measured(sheet, point, tol, distance, how, Measure::AllAlong).map(|(b, _)| b)
+}
 
 const TOL: f64 = 0.01;
 /// A point on the top face, away from the hole.
@@ -301,8 +306,23 @@ fn a_sub_resolution_extension_is_not_reported_as_a_changed_sheet() {
     let sheet = Sheet::Square.core();
     let was = native(&to_arrays(&sheet).unwrap()).unwrap().0;
     for how in [Continuation::Natural, Continuation::Tangent, Continuation::Curvature] {
-        assert_eq!(extend_sheet(&sheet, [10.0, 5.0, 0.0], TOL, 1e-14, how).err(), Some(Error::NotExact));
+        assert_eq!(extend_sheet(&sheet, [10.0, 5.0, 0.0], TOL, 1e-14, how).err(), Some(Error::NoEffect));
         assert_eq!(native(&to_arrays(&sheet).unwrap()).unwrap().0, was);
+    }
+}
+
+/// The quarter cylinder continued round its axis past its full turn (the rest of the turn is
+/// 15 pi = 47.12 long, short of 50): too far, carried with the kernel's reason and the longest
+/// distance that works when it names one (never past the rest of the turn), not folded into
+/// `NotExact` (#32273: a search for a length shortens it).
+#[test]
+fn an_extension_past_a_full_turn_is_too_far_with_its_reason() {
+    use solidcore_ops::extend::ExtendRefusal;
+    match extend_sheet(&Sheet::QuarterCylinder.core(), [10.0, 0.0, 5.0], TOL, 50.0, Continuation::Natural) {
+        Err(Error::ExtendTooFar { why: ExtendRefusal::OverATurn, largest }) => {
+            assert!(largest.is_none_or(|l| l > 0.0 && l <= 15.0 * PI * (1.0 + 1e-9)), "{largest:?}");
+        }
+        other => panic!("{:?}", other.err()),
     }
 }
 
@@ -318,7 +338,8 @@ fn hostile_extend_arguments_are_refused() {
         assert_eq!(extend_sheet(&s, p, TOL, t, Continuation::Natural).err(), Some(Error::Argument), "distance {t}");
     }
     let cube = make_box([0.0; 3], [10.0; 3]).unwrap();
-    assert_eq!(extend_sheet(&cube, p, TOL, 5.0, Continuation::Natural).err(), Some(Error::Unsupported));
+    // solidcore-ops' reason is carried, not dropped (#30989)
+    assert_eq!(extend_sheet(&cube, p, TOL, 5.0, Continuation::Natural).err(), Some(Error::Unported("plane faces that do not merge into one")));
 }
 
 /// A plane face that is not its plane's whole box, a 20 mm square with a 3 mm hole, grows its trim

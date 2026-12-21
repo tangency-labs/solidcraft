@@ -247,13 +247,25 @@ impl SlicerMenu {
     }
 }
 
+/// Whether `id` opens this dialog: Save Mesh, or one of the commands that send the bodies to a
+/// program.
+pub(crate) fn opens(id: &str) -> bool {
+    sends(id).is_some()
+}
+
+/// Whether `id` sends the bodies to a program (Send to Slicer, Open in EasyPrint, Send to App) or
+/// only saves them (Save Mesh); `None` for a command that does not open this dialog.
+fn sends(id: &str) -> Option<bool> {
+    match id {
+        "file.save_mesh" => Some(false),
+        "file.send_to_slicer" | "file.open_in_easyprint" | "file.send_to_app" => Some(true),
+        _ => None,
+    }
+}
+
 /// The dialog for `file.save_mesh` or `file.send_to_slicer`, with the choices of last time.
 pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
-    let open = match id {
-        "file.save_mesh" => false,
-        "file.send_to_slicer" | "file.open_in_easyprint" | "file.send_to_app" => true,
-        _ => return None,
-    };
+    let open = sends(id)?;
     let apps_on = id == "file.send_to_app";
     let p = &app.preferences;
     let format = FORMATS.iter().position(|f| f.1 == p.save_mesh_format).unwrap_or(0);
@@ -619,7 +631,8 @@ fn prepare_menu(app: &mut SolveApp, k: &mut SaveMesh) {
 
 /// Register installed slicer icons for desktop catalogue rows.
 pub(crate) fn prepare_images(ctx: &egui::Context, app: &mut SolveApp, k: &mut SaveMesh) {
-    if !k.open {
+    // Add app uses the same picker. Leave its answer for the app form.
+    if !k.open || k.app.on {
         return;
     }
     prepare_menu(app, k);
@@ -1330,6 +1343,26 @@ mod tests {
 
         assert!(h.app.file_load.idle());
         assert_eq!(std::fs::read(out).unwrap(), b"existing file");
+    }
+
+    /// #31430: Save Mesh and the Send to commands only write the bodies out, so the ribbon stays
+    /// on the tab they were started from, while the window is open and after it closes.
+    #[test]
+    fn the_mesh_dialog_opens_without_moving_the_ribbon_tab() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        app.run("solid.box", json!({"length": 20, "width": 10, "height": 5})).unwrap();
+        app.services.pick_program = Some(Box::new(|_| Box::pin(async { None })));
+        for id in ["file.send_to_slicer", "file.save_mesh"] {
+            for tab in ["MODEL", "SURFACE", "VIEW"] {
+                app.ui.tab = tab.into();
+                app.start(id);
+                assert!(matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::SaveMesh(_))), "{id} opens its window");
+                assert_eq!(app.ui.tab, tab, "{id} leaves the ribbon on {tab}");
+                crate::dialogs::cancel(&mut app);
+                assert!(app.dialog.is_none());
+                assert_eq!(app.ui.tab, tab, "closing {id} leaves the ribbon on {tab}");
+            }
+        }
     }
 
     #[test]
@@ -2260,6 +2293,26 @@ mod tests {
             copy_overwrite: false,
             app: AppMode { on: true, format: format.into(), adding: None },
         }
+    }
+
+    #[test]
+    fn add_app_keeps_the_picked_program_out_of_the_slicer_list() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 20, "width": 10, "height": 5})).unwrap();
+        h.app.services.pick_program = Some(Box::new(|_| Box::pin(async { None })));
+        h.app.start("file.send_to_app");
+        h.settle();
+
+        let Kind::SaveMesh(k) = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("expected Send to App") };
+        k.app.adding = Some(AddApp::default());
+        // The native picker leaves its answer here for the next desktop frame.
+        let program = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+        h.app.slicer_menu.picked = Some(program.clone());
+        h.settle();
+
+        let Kind::SaveMesh(k) = &h.app.dialog.as_ref().unwrap().kind else { panic!("expected Send to App") };
+        assert_eq!(k.app.adding.as_ref().unwrap().program, program);
+        assert!(h.app.preferences.custom_slicers.is_empty());
     }
 
     #[test]

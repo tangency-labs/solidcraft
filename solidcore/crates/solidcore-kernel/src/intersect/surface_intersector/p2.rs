@@ -573,19 +573,34 @@ impl SurfaceIntersector<'_> {
             };
 
             // load Surface eval matrix into the point
-            let m = match self.surface(s).evaluate(k, uv, 2, 2, flags) {
-                Ok(m) => m,
-                Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                Err(e) => {
-                    // upstream evaluates into the point's matrix before the zero
-                    // tangent replacement fails: those exact derivatives stay
-                    if let Ok(raw) = self.surface(s).evaluate(k, uv, 2, 2, exact) {
-                        copy_upper_half(point.srf_eval_matrix_mut(s), &raw, 2);
+            let mut fast = [[Vec3::ZERO; 3]; 3];
+            if let Ok(true) = self
+                .surface(s)
+                .second_partials_fast_into(k, uv, u_side, v_side, true, &mut fast)
+            {
+                let dst = point.srf_eval_matrix_mut(s);
+                for (i, (drow, frow)) in dst.iter_mut().zip(&fast).enumerate() {
+                    for (j, (d, f)) in drow.iter_mut().zip(frow).enumerate() {
+                        if i + j <= 2 {
+                            *d = *f;
+                        }
                     }
-                    return Err(e);
                 }
-            };
-            copy_upper_half(point.srf_eval_matrix_mut(s), &m, 2);
+            } else {
+                let m = match self.surface(s).evaluate(k, uv, 2, 2, flags) {
+                    Ok(m) => m,
+                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                    Err(e) => {
+                        // upstream evaluates into the point's matrix before the zero
+                        // tangent replacement fails: those exact derivatives stay
+                        if let Ok(raw) = self.surface(s).evaluate(k, uv, 2, 2, exact) {
+                            copy_upper_half(point.srf_eval_matrix_mut(s), &raw, 2);
+                        }
+                        return Err(e);
+                    }
+                };
+                copy_upper_half(point.srf_eval_matrix_mut(s), &m, 2);
+            }
 
             // store a unitized surface normal
             let mut norm = point.srf_du(s).cross(point.srf_dv(s));
@@ -1047,6 +1062,12 @@ impl SurfaceIntersector<'_> {
         // points coincide, and their tangents are not the surfaces' crossing direction): the
         // run becomes one span when that span passes the trace's accuracy test.
         let (pnts, run_deviation, run_angle, dropped) = self.collapse_end_runs(k, pnts)?;
+        // Not upstream (#30534): any remaining Hermite span whose four Bezier control points
+        // all lie within `SmBSplineCurve::Test #15`'s internal-pole tolerance (`ZONE_TOL_3D / 10`)
+        // would fail `Bad Repeated CPts` on the resulting B-spline. Merge each such sub-pole span
+        // into its neighbour when the merged span still passes `span_keeps_accuracy`.
+        let (pnts, pole_deviation, pole_angle, pole_dropped) = self.collapse_pole_spans(k, pnts)?;
+        let dropped = dropped + pole_dropped;
         let Some(first) = pnts.first() else {
             return Ok(());
         };
@@ -1060,8 +1081,8 @@ impl SurfaceIntersector<'_> {
         ];
 
         // init curve statistics
-        let mut max_deviation = first.deviation.max(run_deviation);
-        let mut max_angle = first.tangent_plane_angle_rad.max(run_angle);
+        let mut max_deviation = first.deviation.max(run_deviation).max(pole_deviation);
+        let mut max_angle = first.tangent_plane_angle_rad.max(run_angle).max(pole_angle);
         let mut curve_type = if first.point_type == IntersectionPointType::TangentCurve {
             TsectCurveType::Tangent
         } else {
@@ -1289,6 +1310,73 @@ impl SurfaceIntersector<'_> {
         Ok((kept, deviation, angle, dropped))
     }
 
+    /// Not upstream (#30534): drops interior trace points bounding any cubic Hermite span whose
+    /// four Bezier control points all lie within `SmBSplineCurve::Test #15`'s internal-pole
+    /// tolerance (`ZONE_TOL_3D / 10`), whenever merging the sub-pole span into an adjacent span
+    /// passes [`Self::run_span_keeps_accuracy`]. Endpoints and C0 corner marks (`#18488`) are
+    /// never dropped, and traces with no sub-pole span are returned unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Cancellation and unported operations from [`SurfaceIntersector::span_keeps_accuracy`].
+    fn collapse_pole_spans(
+        &self,
+        k: &Kernel,
+        mut pnts: Vec<TsectPnt>,
+    ) -> Result<(Vec<TsectPnt>, f64, f64, usize)> {
+        let pole_tol = crate::geom::tol::ZONE_TOL_3D / 10.0;
+        let (mut deviation, mut angle, mut dropped) = (0.0_f64, 0.0_f64, 0usize);
+
+        while pnts.len() >= 3 {
+            k.check_cancelled(OP_FLUSH)?;
+            let mut drop_idx: Option<usize> = None;
+            let last_idx = pnts.len() - 1;
+            for i in 0..last_idx {
+                let (Some(a), Some(b)) = (pnts.get(i), pnts.get(i + 1)) else {
+                    break;
+                };
+                if b.corner || !span_is_internal_pole(a, b, pole_tol) {
+                    continue;
+                }
+                // Prefer dropping the interior end of this sub-pole span that merges cleanly
+                // into its neighbour without dropping either trace endpoint or either side of a
+                // C0 corner mark (`#18488`).
+                if i > 0 && !a.corner {
+                    if let Some(prev) = pnts.get(i - 1) {
+                        if self.run_span_keeps_accuracy(k, prev, b)? {
+                            drop_idx = Some(i);
+                            break;
+                        }
+                    }
+                }
+                if i + 1 < last_idx {
+                    if let Some(next) = pnts.get(i + 2) {
+                        if !next.corner && self.run_span_keeps_accuracy(k, a, next)? {
+                            drop_idx = Some(i + 1);
+                            break;
+                        }
+                    }
+                }
+            }
+            let Some(idx) = drop_idx else {
+                break;
+            };
+            if let Some(removed) = pnts.get(idx) {
+                deviation = deviation.max(removed.deviation);
+                angle = angle.max(removed.tangent_plane_angle_rad);
+            }
+            let mut next_pnts = Vec::new();
+            for (i, p) in pnts.into_iter().enumerate() {
+                if i != idx {
+                    next_pnts.push(p);
+                }
+            }
+            pnts = next_pnts;
+            dropped += 1;
+        }
+        Ok((pnts, deviation, angle, dropped))
+    }
+
     /// [`SurfaceIntersector::span_keeps_accuracy`] for a run: an error other than cancellation or
     /// an unported operation (the test can't be evaluated) is "does not pass", so the run stays.
     fn run_span_keeps_accuracy(&self, k: &Kernel, a: &TsectPnt, b: &TsectPnt) -> Result<bool> {
@@ -1298,7 +1386,24 @@ impl SurfaceIntersector<'_> {
             Ok(pass) => Ok(pass),
         }
     }
+}
 
+/// Whether the cubic Hermite span from `a` to `b` produces four Bezier control points that
+/// all lie within `pole_tol` of `p1` (the exact condition checked by
+/// `BSplineCurve::has_internal_pole` / `SmBSplineCurve::Test #15 Bad Repeated CPts`).
+fn span_is_internal_pole(a: &TsectPnt, b: &TsectPnt, pole_tol: f64) -> bool {
+    let scale = b.curve_parameter - a.curve_parameter;
+    if !scale.is_finite() {
+        return false;
+    }
+    let p1 = a.crv_pos();
+    let p4 = b.crv_pos();
+    let p2 = p1 + a.crv_deriv() * (scale / 3.0);
+    let p3 = p4 - b.crv_deriv() * (scale / 3.0);
+    p1.closer_than(pole_tol, p2) && p1.closer_than(pole_tol, p3) && p1.closer_than(pole_tol, p4)
+}
+
+impl SurfaceIntersector<'_> {
     /// The point values at the offset surface / offset surface / plane intersection
     /// for the fillet edge parameter `parameter` (`ComputeLawPointValues`): the plane
     /// through the edge curve point with the curve tangent (or the interpolated
@@ -2608,6 +2713,44 @@ mod tests {
         let (knots, mults) = out.curves_3d[0].knots(k, None).unwrap();
         assert_eq!(knots, vec![0.0, 0.5, 1.0]);
         assert_eq!(mults, vec![4, 3, 4]);
+    }
+
+    /// #30534: a crossing trace whose final spans shrink below `SmBSplineCurve::Test #15`'s
+    /// internal-pole tolerance (`ZONE_TOL_3D / 10 = 1e-6`) collapses those sub-pole spans so
+    /// the flushed B-spline has no `Bad Repeated CPts`, while keeping normal crossing spans.
+    #[test]
+    fn a_crossing_sub_pole_span_is_collapsed_to_avoid_repeated_cpts() {
+        let k = &Kernel::default();
+        let (a, b) = two_planes();
+        let d = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let mut si = SurfaceIntersector::new(k, &a, &d, &b, &d, false).unwrap();
+        trace_along_x(
+            k,
+            &mut si,
+            &[
+                0.0,
+                0.5,
+                1.0 - 5.0e-6,
+                1.0 - 1.5e-6,
+                1.0 - 3.0e-7,
+                1.0 - 7.0e-8,
+                1.0,
+            ],
+            false,
+        );
+        let mut out = TsectCurves::default();
+        si.flush_curve(k, &mut out).unwrap();
+        assert_eq!(out.curves_3d.len(), 1);
+        let crate::curve::curve::CurveKind::BSpline(bs) = out.curves_3d[0].kind() else {
+            panic!("expected BSplineCurve");
+        };
+        let pole_tol = crate::geom::tol::ZONE_TOL_3D / 10.0;
+        assert!(
+            !bs.has_internal_pole(k, pole_tol).unwrap(),
+            "flushed curve must not retain sub-pole spans"
+        );
+        let (knots, _) = out.curves_3d[0].knots(k, None).unwrap();
+        assert_eq!(knots, vec![0.0, 0.5, 1.0 - 5.0e-6, 1.0 - 1.5e-6, 1.0]);
     }
 
     #[test]

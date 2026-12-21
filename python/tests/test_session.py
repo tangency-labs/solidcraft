@@ -7,7 +7,9 @@ import os
 import subprocess
 import sys
 import time
+from io import StringIO
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -20,6 +22,40 @@ from solidcraft._mcp import Client
 def d():
     with sc.headless() as s:
         yield s
+
+
+def client_process(monkeypatch, response):
+    process = Mock(stdin=StringIO(), stdout=StringIO(response + "\n"))
+    process.poll.return_value = None
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: process)
+    return process
+
+
+def test_client_releases_the_process_when_initialization_fails(monkeypatch):
+    process = client_process(monkeypatch, '{"id":1,"error":{"message":"initialization refused"}}')
+    with pytest.raises(sc.SolidCraftError, match="initialization refused"):
+        Client([], cli="solidcraft-cli")
+    assert process.stdin.closed and process.stdout.closed
+    process.wait.assert_called_once()
+
+
+@pytest.mark.parametrize("exit_code", [None, 0])
+def test_client_closes_both_pipes_even_if_the_server_already_exited(monkeypatch, exit_code):
+    process = client_process(monkeypatch, '{"id":1,"result":{}}')
+    client = Client([], cli="solidcraft-cli")
+    process.poll.return_value = exit_code
+    client.close()
+    assert process.stdin.closed and process.stdout.closed
+    process.kill.assert_not_called()
+
+
+def test_client_waits_for_a_server_it_had_to_kill(monkeypatch):
+    process = client_process(monkeypatch, '{"id":1,"result":{}}')
+    process.wait.side_effect = [subprocess.TimeoutExpired("solidcraft-cli", 10), -1]
+    Client([], cli="solidcraft-cli").close()
+    process.kill.assert_called_once()
+    assert process.wait.call_count == 2
+    assert process.stdin.closed and process.stdout.closed
 
 
 def test_every_mcp_tool_has_a_method():
@@ -58,6 +94,19 @@ def test_mistakes_fail_where_they_were_written(d):
         d.cmd.solid.box(length=float("nan"), width=1, height=1)
     with pytest.raises(sc.SolidCraftError, match="no_such"):
         d.call("solid.no_such_command")
+
+
+def test_connect_passes_the_allowed_folders_on(monkeypatch):
+    seen = []
+    monkeypatch.setattr(sc._session, "Client", lambda args, cli=None: seen.append(args))
+    monkeypatch.setattr(sc._session, "Session", lambda client, report=False: None)
+    sc.connect("127.0.0.1:1", allow_paths=["/a", "/b"], extra_args=["--compact"])
+    assert seen == [["--connect", "127.0.0.1:1", "--allow-path", "/a", "--allow-path", "/b", "--compact"]]
+
+
+def test_describe_gives_a_commands_schemas(d):
+    about = d.describe("solid.hole")
+    assert about["id"] == "solid.hole" and "input" in about, about
 
 
 def test_changes_are_relative_to_the_mark(d):

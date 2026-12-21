@@ -1,8 +1,8 @@
 # Design configurations
 
 The configuration table stores named design variants. Add parameter, feature suppression,
-physical material, body appearance, component appearance, and semantic face appearance columns
-with `config.configure` or `config.column`.
+occurrence suppression, physical material, body appearance, component appearance, and semantic
+face appearance columns with `config.configure` or `config.column`.
 The desktop Configuration Table's **Add Column** menu offers the same targets. Material and
 appearance cells have a **Library** picker; their text fields also accept exact saved values.
 
@@ -49,6 +49,35 @@ An invalid value leaves the table and undo history unchanged; accepted text keep
 
 Body style columns target body names. Assignments remain stored when a row suppresses the
 feature that produces that body, and become visible when it returns.
+
+## Suppress one occurrence
+
+An occurrence column leaves one placement of a component out of a configuration. The other
+occurrences of that component stay, and the component itself is unchanged. Add it from
+**Add Column** (**Suppress occurrence …**) or by the occurrence's id, which `component.list`
+gives:
+
+```json
+{"command":"config.configure","params":{"occurrences":[12]}}
+{"command":"config.row","params":{"name":"Without the spare","values":{"suppress_occurrence:12":true}}}
+{"command":"config.activate","params":{"row":"Without the spare"}}
+```
+
+While a row suppresses an occurrence, the model, the mass properties and the bill of materials
+leave it out, with what it holds and the joints on it; a design that links this one gets the
+same. The occurrence stays in the design, so activating a row that has it unsuppressed brings it
+back with its joints. An occurrence has no suppression switch of its own: deleting the column
+(`config.column` with `occurrence` and `delete: true`) places the occurrence again, and deleting
+the occurrence removes its column.
+
+A component's sketches are drawn at its first occurrence, with a copy on each other one, and its
+construction planes, axes and points are shown there. While a row suppresses that first
+occurrence, the first one still placed takes its part. The same holds
+for the active component: when a row suppresses the occurrence it is edited at, the component
+stays active and is edited at its first occurrence still placed, so a point given in world
+coordinates is that point where this occurrence shows the component. When a row suppresses every
+occurrence of the active component, world coordinates are taken at its first occurrence as the
+design has it, and what is made shows there once a row places it again.
 
 ## Link several configurations from one file
 
@@ -159,8 +188,11 @@ body that requires re-export still fails explicitly because that exporter cannot
 certify the source-to-output face mapping.
 
 Activation evaluates all row parameter expressions together, so column order does not create
-temporary dependency cycles. Preview and activation reject new or changed geometry errors
-without changing the design. An identical existing error remains visible. A saved row cannot
+temporary dependency cycles. Preview and activation always go ahead, so a configuration can be
+opened and fixed whatever fails in it: features that fail, sketches that can't be solved or
+would be squeezed (they keep their last shape), joints it breaks and face colours it can't
+place are reported (see below). `refuse_failures: true` refuses such a row instead, without
+changing the design. A saved row cannot
 recreate a deleted parameter: remove its configuration references before deleting it. Deleting
 a feature removes its input and suppression columns and any rules referring to that feature.
 
@@ -176,6 +208,18 @@ to build compound conditions with nested controls, **Add condition**, and **Remo
 skipped rules. Driven and restricted values identify the rule responsible. It leaves the
 current geometry, active row, and undo history unchanged. **Apply** or **Activate** publishes
 the validated variant as one undoable action.
+
+A configuration whose features or sketches fail to rebuild can still be activated, so it can
+be opened and fixed: the failing features are marked in the Browser, and lines under the
+configuration's **Activate** button name them (hover a line for each message): × for features
+that fail, joints it breaks and face colours it can't place, × for features built with a
+warning, ! for sketches that couldn't be solved and kept their last shape. The lines stay,
+after switching to another configuration too, until that configuration rebuilds without
+problems: when it is activated or previewed again, or with **Rebuild All** in the
+configurations' column heading, which rebuilds every configuration without changing the design
+(`config.rebuild_all`). `config.table` lists each row's `failures`, `warnings` and `sketches`
+(`<name>: <message>` each; a list that is empty is left out). They belong to the session and
+are not saved.
 
 Rules execute in list order. Each condition sees earlier drives; restrictions from matched
 rules all apply to the final values. A range includes its endpoints. Allowed values compare

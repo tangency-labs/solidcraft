@@ -16,7 +16,7 @@
 //! an `up` sent with the import would skip that offer: asking it before the file is read, without
 //! seeing it, would ask the same question twice in two ways.
 //!
-//! A KiCad board is asked here too: the components, the copper, the silkscreen, the board's colour
+//! A KiCad board is asked here too: the components, copper, solder mask, silkscreen, board colour
 //! and thickness (starting at the board's own, read from its file) and whether the board is a solid
 //! or a mesh. A board always asks, whatever the preference says: it had its own window before the
 //! preference existed, and turning the preference off must not take its choices away. A board
@@ -415,8 +415,12 @@ mod tests {
             assert!(v.fields.iter().all(|f| f.param != "split_to_files"), "{path}: split is STEP only");
             assert!(v.fields.iter().all(|f| f.param != "structure"), "{path}: structure is STEP split only");
         }
-        let board = Values::for_path("b.kicad_pcb", &["components", "copper", "silkscreen", "holes", "color"], &none).unwrap();
-        assert_eq!(board.fields.iter().map(|f| f.param).collect::<Vec<_>>(), ["thickness", "representation"], "`skip` leaves options out");
+        let board = Values::for_path("b.kicad_pcb", &["components", "copper", "silkscreen", "holes", "color", "solder_mask"], &none).unwrap();
+        assert_eq!(
+            board.fields.iter().map(|f| f.param).collect::<Vec<_>>(),
+            ["thickness", "component_bodies", "representation"],
+            "`skip` leaves options out"
+        );
     }
 
     /// Every label and choice the dialog shows is in the catalogs, so it is translated.
@@ -620,8 +624,9 @@ mod tests {
         path
     }
 
-    /// Opened from the window, a STEP file shows its options at their defaults; Cancel reads
-    /// nothing; a changed choice reaches the command; a control-channel open never asks.
+    /// Opened from the window, a STEP file shows its options at their defaults (the body names
+    /// at the command's own, Automatic); Cancel reads nothing; a changed choice reaches the
+    /// command, the solid's own name too; a control-channel open never asks.
     #[test]
     fn a_step_file_opened_from_the_window_asks_and_passes_the_choice_on() {
         let path = step_file("open");
@@ -632,7 +637,7 @@ mod tests {
         let ask = h.app.import_options.clone().expect("the options are asked");
         assert_eq!(ask.values.fields[0].value, Choice::Choice(0), "the table's default");
         assert!(h.widget("Body names").is_some(), "the option's row is drawn");
-        assert!(h.widget("The solid's own name").is_some(), "the default choice is shown");
+        assert!(h.widget("Automatic").is_some(), "the default choice is shown");
         assert!(crate::scenario::handle_at("import_options:ok").is_some());
 
         // Cancel imports nothing.
@@ -663,6 +668,22 @@ mod tests {
         // The file's solid is `Body1` in a product named after the file: named after the part.
         let names: Vec<String> = h.app.session.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
         assert_eq!(names, ["open"], "the chosen names did not reach the import");
+
+        // The solid's own name is a choice of its own, not the default: it is sent, and the
+        // body keeps the solid's placeholder name, where Automatic gives the part's.
+        h.app.open_chosen_file(&p);
+        h.frames(2);
+        h.step(&json!({"click": {"handle": "import_options:names"}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click": {"handle": "dialog:Body names:The solid's own name"}})).unwrap();
+        h.frames(2);
+        let held = h.app.import_options.clone().expect("still open");
+        assert_eq!(Value::Object(request(&h.app, &held).options), json!({"names": "solid"}));
+        h.step(&json!({"click": {"handle": "import_options:ok"}})).unwrap();
+        h.settle();
+        assert!(h.app.import_options.is_none());
+        let names: Vec<String> = h.app.session.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+        assert_eq!(names, ["Body1"], "the solid's own name did not reach the import");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -814,7 +835,9 @@ mod tests {
                 ("holes", Choice::Choice(1)),
                 ("color", Choice::Color([13, 84, 46])),
                 ("thickness", Choice::Number(2.2)),
+                ("component_bodies", Choice::Choice(0)),
                 ("representation", Choice::Choice(0)),
+                ("solder_mask", Choice::Choice(0)),
             ],
             "every option the old window had, the holes, and the board as a solid or a mesh"
         );
@@ -835,6 +858,8 @@ mod tests {
             Choice::Choice(3),
             Choice::Color([1, 2, 3]),
             Choice::Number(2.4),
+            Choice::Choice(0),
+            Choice::Choice(1),
             Choice::Choice(1),
         ];
         for (field, value) in v.fields.iter_mut().zip(changes) {
@@ -842,7 +867,7 @@ mod tests {
         }
         assert_eq!(
             Value::Object(v.params()),
-            json!({"components": false, "copper": "mesh", "silkscreen": false, "holes": "all", "color": "#010203", "thickness": 2.4, "representation": "mesh"})
+            json!({"components": false, "copper": "mesh", "silkscreen": false, "holes": "all", "color": "#010203", "thickness": 2.4, "representation": "mesh", "solder_mask": "mesh"})
         );
         // The copper back at the overlay it started at is not sent again.
         v.fields[1].value = Choice::Choice(1);
@@ -929,7 +954,7 @@ mod tests {
             })
             .expect("the copper row drew its label");
         assert!(drawn.contains("pads)") && !drawn.contains('…'), "the copper label is cut short: {drawn:?}");
-        for handle in ["components", "copper", "silkscreen", "holes", "color", "thickness", "representation"] {
+        for handle in ["components", "copper", "silkscreen", "holes", "color", "thickness", "representation", "solder_mask"] {
             assert!(crate::scenario::handle_at(&format!("import_options:{handle}")).is_some(), "no `{handle}` row");
         }
         assert_eq!(h.app.import_options.as_ref().unwrap().values.fields[5].value, Choice::Number(2.2), "the board's thickness");

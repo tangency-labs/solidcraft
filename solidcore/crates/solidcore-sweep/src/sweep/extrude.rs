@@ -14,13 +14,13 @@ use crate::error::{Result, SolidError};
 use crate::geom::certified::{dot, unit, unit_error, Bounded};
 use crate::geom::vector3d::Vec3;
 use crate::kernel::Kernel;
-use crate::sweep::api_brep::{create_linear_sweep, create_taper_extrude_with_corner, TaperExtrude};
+use crate::sweep::api_brep::{create_linear_sweep, create_taper_extrude_along, TaperExtrude};
 
 /// The operation name of every refusal of [`extrude`]'s own checks.
 pub const OP: &str = "sweep::extrude::extrude";
 
 /// A draft: its angle (degrees; the sign picks the side, as
-/// [`create_taper_extrude_with_corner`] takes it) and its corner rule.
+/// [`create_taper_extrude_with_corner`](crate::sweep::api_brep::create_taper_extrude_with_corner) takes it) and its corner rule.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Draft {
     /// The angle in degrees.
@@ -54,7 +54,7 @@ pub struct ExtrudeTolerances {
 /// `InvalidInput` (operation [`OP`]) for a direction without a usable length, a
 /// distance not finite and positive, a drafted profile not proved one closed loop in
 /// the plane square to the direction, or one whose normal is not proved along it; those of [`create_linear_sweep`],
-/// [`compute_crvs_normal`] and [`create_taper_extrude_with_corner`].
+/// [`compute_crvs_normal`] and [`create_taper_extrude_along`].
 pub fn extrude(
     k: &mut Kernel,
     curves: &[Curve],
@@ -109,14 +109,17 @@ pub fn extrude(
             "the profile's normal is not along the direction",
         ));
     }
-    let height = if along.value > 0.0 {
-        distance
+    let (height, side) = if along.value > 0.0 {
+        (distance, dir)
     } else {
-        -distance
+        (-distance, -dir)
     };
-    create_taper_extrude_with_corner(
+    // The direction is the extrusion's normal, given (#29562): worked out from the curves,
+    // upstream's snaps one within about 11.5° of ±Z to ±Z.
+    create_taper_extrude_along(
         k,
         &refs,
+        side,
         height,
         draft.angle_deg,
         if cap { 3 } else { 0 },
@@ -167,6 +170,99 @@ mod tests {
         let (lo, hi) = bounds(&k, &b);
         assert!((lo - Point3::ZERO).length() < 1e-9);
         assert!((hi - Point3::new(2.0, 2.0, 3.0)).length() < 1e-9);
+    }
+
+    /// #29562: a 2 × 2 square on a plane tilted 8° about x (its y axis (0, cos 8°, sin 8°),
+    /// its normal (0, -sin 8°, cos 8°), within the 11.5° upstream snaps to Z) drafted 1° in
+    /// (a positive draft leans inward) over 10 along that normal. Its top lies 10 along the
+    /// normal, its sides 10 tan 1° = 0.175 in: from y 0 to 2 cos 8° at the bottom, the top's
+    /// near side lies at y -10 sin 8° + 0.175 cos 8° = -1.219, the lowest y, and its far
+    /// side at z 10 cos 8° + (2 - 0.175) sin 8° = 10.157, the highest z. Snapped to Z it
+    /// rose straight up: its lowest y 0 at the bottom, its highest z 10 + 2 sin 8°. The
+    /// tilts either side of the snap's edge, and none, rise the same way.
+    #[test]
+    fn a_draft_on_a_slightly_tilted_plane_rises_along_its_normal() {
+        let mut k = Kernel::default();
+        let draft = Draft {
+            angle_deg: 1.0,
+            corner: OffsetCornerType::LinearExtension,
+        };
+        let g = 10.0 * det::tan(1f64.to_radians());
+        for degrees in [8.0_f64, 0.0, 11.0, 12.0, 20.0] {
+            let (s, c) = (
+                det::sin(degrees.to_radians()),
+                det::cos(degrees.to_radians()),
+            );
+            let at = |x: f64, y: f64| Point3::new(x, y * c, y * s);
+            let p = [at(0.0, 0.0), at(2.0, 0.0), at(2.0, 2.0), at(0.0, 2.0)];
+            let curves: Vec<Curve> = (0..4)
+                .map(|i| {
+                    Curve::from(Line::create_line_segment(3, p[i], p[(i + 1) % 4], None).unwrap())
+                })
+                .collect();
+            let TaperExtrude::Solid(b) = extrude(
+                &mut k,
+                &curves,
+                Vec3::new(0.0, -s, c),
+                10.0,
+                Some(draft),
+                true,
+                &TOL,
+            )
+            .unwrap() else {
+                panic!("{degrees}°: refused")
+            };
+            assert!(is_manifold_solid(&b).unwrap(), "{degrees}°");
+            let (lo, hi) = bounds(&k, &b);
+            let (y, z) = ((-10.0 * s + g * c).min(0.0), 10.0 * c + (2.0 - g) * s);
+            assert!(
+                (lo.y - y).abs() < 1e-6,
+                "{degrees}°: y {} against {y}",
+                lo.y
+            );
+            assert!(
+                (hi.z - z).abs() < 1e-6,
+                "{degrees}°: z {} against {z}",
+                hi.z
+            );
+        }
+    }
+
+    /// The normal given to [`create_taper_extrude_along`] is refused when it is not finite,
+    /// never snapped to ±Z: (0, 0, ∞) is no normal.
+    #[test]
+    fn a_taper_along_a_normal_that_is_not_finite_is_refused() {
+        let mut k = Kernel::default();
+        let p = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(2.0, 0.0, 0.0),
+            Point3::new(2.0, 2.0, 0.0),
+            Point3::new(0.0, 2.0, 0.0),
+        ];
+        let curves: Vec<Curve> = (0..4)
+            .map(|i| Curve::from(Line::create_line_segment(3, p[i], p[(i + 1) % 4], None).unwrap()))
+            .collect();
+        let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
+        for normal in [
+            Vec3::new(0.0, 0.0, f64::INFINITY),
+            Vec3::new(0.0, 0.0, f64::NEG_INFINITY),
+            Vec3::new(f64::NAN, 0.0, 1.0),
+        ] {
+            let got = create_taper_extrude_along(
+                &mut k,
+                &refs,
+                normal,
+                10.0,
+                1.0,
+                3,
+                OffsetCornerType::LinearExtension,
+            );
+            assert!(
+                matches!(got, Err(SolidError::InvalidInput { .. })),
+                "{normal:?}: {:?}",
+                got.map(|_| ())
+            );
+        }
     }
 
     #[test]
@@ -442,5 +538,134 @@ mod tests {
                 "{height}: {v} vs {exact}"
             );
         }
+    }
+
+    /// #30493: an `a` × `b` rectangle with corners of radius `r`, centred on `o` in the plane of
+    /// the unit, square `u` and `v`, run counterclockwise about `u` × `v`: four lines and four
+    /// quarter circles.
+    fn rounded_rectangle_on(
+        k: &Kernel,
+        o: Point3,
+        u: Vec3,
+        v: Vec3,
+        (a, b, r): (f64, f64, f64),
+    ) -> Vec<Curve> {
+        use crate::curve::arc::ArcDefinition;
+        use crate::curve::path::PathPiece;
+        use std::f64::consts::FRAC_PI_2;
+        let at = |x: f64, y: f64| o + u * x + v * y;
+        let line =
+            |p: Point3, q: Point3| Curve::from(Line::create_line_segment(3, p, q, None).unwrap());
+        let arc = |cx: f64, cy: f64, quarter: f64| {
+            let d = ArcDefinition {
+                centre: at(cx, cy),
+                axis: u.cross(v),
+                reference: u,
+                radius: r,
+                start: quarter * FRAC_PI_2,
+                end: (quarter + 1.0) * FRAC_PI_2,
+            };
+            PathPiece::of_arc(k, &d).unwrap().curve().clone()
+        };
+        let (x, y) = (a / 2.0, b / 2.0);
+        vec![
+            line(at(-x + r, -y), at(x - r, -y)),
+            arc(x - r, -y + r, -1.0),
+            line(at(x, -y + r), at(x, y - r)),
+            arc(x - r, y - r, 0.0),
+            line(at(x - r, y), at(-x + r, y)),
+            arc(-x + r, y - r, 1.0),
+            line(at(-x, y - r), at(-x, -y + r)),
+            arc(-x + r, -y + r, 2.0),
+        ]
+    }
+
+    /// #30493: an 80 × 60 rectangle with R6 corners drafted 2° over 30 along its normal, out
+    /// (a negative draft) and in, on XY and on planes turned 1e-6, 1e-4, 1e-2 and 0.7 rad
+    /// about x and about (1, 2, 3), moved off the origin. Its section `t` along the normal is
+    /// the rectangle grown by `s = g t` (`g = ∓tan 2°`), so its area is
+    /// `(a + 2s)(b + 2s) - (4 - π)(r + s)²`, and the volume over the height `h`:
+    /// `ab h + (a + b) g h² + 4/3 g² h³ - (4 - π)(r² h + r g h² + g² h³/3)`.
+    /// Its walls are four planes and four cones on every plane, two caps besides: off XY the
+    /// taper extrusion fitted B-splines to them, whose seams failed the check (vertex gaps of
+    /// 8.4e-5 against 2e-5 from 1e-4 rad off).
+    #[test]
+    fn a_draft_off_xy_keeps_plane_and_cone_walls_and_the_closed_form_volume() {
+        use crate::mass::integrator::properties::brep_volume_default;
+        use crate::surface::surface::SurfaceKind;
+        use crate::topology::brep::validation::{check_brep, CheckLevel};
+        let (a, b, r, h) = (80.0, 60.0, 6.0, 30.0);
+        let turned = |axis: Vec3, angle: f64| {
+            // Rodrigues: x and y turned `angle` about the unit `axis`.
+            let n = axis / axis.length();
+            let (s, c) = (det::sin(angle), det::cos(angle));
+            let turn = |p: Vec3| p * c + n.cross(p) * s + n * (n.dot(p) * (1.0 - c));
+            (turn(Vec3::X), turn(Vec3::Y))
+        };
+        let mut planes = vec![(Point3::ZERO, Vec3::X, Vec3::Y)];
+        for axis in [Vec3::X, Vec3::new(1.0, 2.0, 3.0)] {
+            for eps in [1e-6, 1e-4, 1e-2, 0.7] {
+                let (u, v) = turned(axis, eps);
+                planes.push((Point3::new(5.0, -3.0, 2.0), u, v));
+            }
+        }
+        let mut wrong = Vec::new();
+        for angle_deg in [-2.0_f64, 2.0] {
+            let g = -det::tan(angle_deg.to_radians());
+            let exact = a * b * h + (a + b) * g * h * h + 4.0 / 3.0 * g * g * h * h * h
+                - (4.0 - std::f64::consts::PI)
+                    * (r * r * h + r * g * h * h + g * g * h * h * h / 3.0);
+            let draft = Draft {
+                angle_deg,
+                corner: OffsetCornerType::CurveExtension,
+            };
+            for &(o, u, v) in &planes {
+                let mut k = Kernel::default();
+                let curves = rounded_rectangle_on(&k, o, u, v, (a, b, r));
+                let n = u.cross(v);
+                let what = format!("{angle_deg}° on x {u:?}, y {v:?}");
+                let mut body = match extrude(&mut k, &curves, n, h, Some(draft), true, &TOL) {
+                    Ok(TaperExtrude::Solid(body)) => body,
+                    other => {
+                        wrong.push(format!("{what}: {:?}", other.map(|_| ())));
+                        continue;
+                    }
+                };
+                let faces = crate::topology::brep::p1::faces(&body, None).unwrap();
+                let (mut planes_n, mut cones, mut others) = (0, 0, 0);
+                for f in faces {
+                    match crate::topology::face::p2::surface(&body, f)
+                        .unwrap()
+                        .map(crate::surface::surface::Surface::kind)
+                    {
+                        Some(SurfaceKind::Plane(_)) => planes_n += 1,
+                        Some(SurfaceKind::Cone(_)) => cones += 1,
+                        _ => others += 1,
+                    }
+                }
+                if (planes_n, cones, others) != (6, 4, 0) {
+                    wrong.push(format!(
+                        "{what}: {planes_n} planes, {cones} cones, {others} others"
+                    ));
+                }
+                let check = check_brep(&mut k, &mut body, CheckLevel::Level2).unwrap();
+                if !check.is_valid() {
+                    wrong.push(format!("{what}: {:?}", check.lines()));
+                }
+                let got = brep_volume_default(&k, &mut body, 1e-9).unwrap();
+                if (got - exact).abs() > 1e-7 * exact {
+                    wrong.push(format!("{what}: volume {got} against {exact}"));
+                }
+                // It stands on the sketch plane and ends h along its normal.
+                for e in crate::topology::brep::p1::vertices(&body, None).unwrap() {
+                    let p = crate::topology::vertex::point(&body, e).unwrap();
+                    let along = (p - o).dot(n);
+                    if !(along.abs() < 1e-6 || (along - h).abs() < 1e-6) {
+                        wrong.push(format!("{what}: a vertex {along} along the normal"));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }

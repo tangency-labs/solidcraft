@@ -50,6 +50,119 @@ pub fn encode_native_body(body: &Body) -> Result<Vec<u8>> {
     })
 }
 
+/// What [`encode_native_body`] writes a body from, held weakly, so a cache of encoded bodies
+/// keyed by it hits only for a body that encodes to the very same bytes (#28222). It is built
+/// here, beside the encoder, from every field the encoder reads: the body's form (record, lazy
+/// move, another kernel's body or mesh), size, colour, paint, split lines, face sources,
+/// history and kept boundaries. A field the encoder starts to read joins it here
+/// (`an_encoded_identity_misses_when_anything_the_encoder_reads_changes`).
+///
+/// It holds weak references only, so it keeps no body alive; and while it lives, no allocation it
+/// names can be reused for another value, and none can be changed in place (`Arc::get_mut` and
+/// `Arc::make_mut` move a value out from under a weak reference), so a pointer it matches is the
+/// value it saw.
+#[derive(Clone, Debug)]
+pub struct EncodedIdentity {
+    body: crate::WeakBodyIdentity,
+    size: u64,
+    /// The colour's bits: the encoder writes the sign of a zero, which `==` does not tell.
+    color: Option<[u32; 3]>,
+    paint: Option<std::sync::Weak<crate::Paint>>,
+    splits: Option<std::sync::Weak<Vec<Vec<solidcore_record::Vec3>>>>,
+    face_sources: Option<std::sync::Weak<Vec<Option<crate::FaceSource>>>>,
+    history: Option<std::sync::Weak<crate::history::History>>,
+    bucket: usize,
+}
+
+/// Whether `weak` names the very allocation `strong` is, or both are absent: an equal value
+/// elsewhere is not enough, as `==` does not tell the sign of a zero the encoder writes.
+fn same_allocation<T>(weak: &Option<std::sync::Weak<T>>, strong: &Option<std::sync::Arc<T>>) -> bool {
+    match (weak, strong) {
+        (Some(a), Some(b)) => std::ptr::eq(a.as_ptr(), std::sync::Arc::as_ptr(b)),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+impl EncodedIdentity {
+    /// Whether `body` encodes to the bytes the body this identity came from encoded to.
+    #[must_use]
+    pub fn matches(&self, body: &Body) -> bool {
+        self.body.matches(body)
+            && self.size == body.size.to_bits()
+            && self.color == body.color.map(|c| c.map(f32::to_bits))
+            && same_allocation(&self.paint, &body.paint)
+            && same_allocation(&self.splits, &body.splits)
+            && same_allocation(&self.face_sources, &body.face_sources)
+            && same_allocation(&self.history, &body.history)
+    }
+
+    /// Whether the body this identity came from is still alive anywhere: an identity whose body
+    /// is gone can match no body again.
+    #[must_use]
+    pub fn is_alive(&self) -> bool {
+        self.body.is_alive()
+    }
+
+    /// A key to file the identity under: the body's [`Body::solid_id`] when it was taken. A body
+    /// it matches mostly has the same one; one that has another (a lazy move made since) is only
+    /// a miss, and encoded again.
+    #[must_use]
+    pub fn bucket(&self) -> usize {
+        self.bucket
+    }
+}
+
+/// The [`EncodedIdentity`] of `body`.
+#[must_use]
+pub fn encoded_identity(body: &Body) -> EncodedIdentity {
+    // Every field of a body, named: a field added to `Body` stops this compiling until it is
+    // sorted into what the encoder writes (into the identity) or what it never reads (below).
+    let Body {
+        // Written: [`Body::weak_identity`] holds these.
+        record: _,
+        mesh: _,
+        regularization_protected: _,
+        // Written: held here, by bits or by allocation (the body's identity compares them by
+        // value, which does not tell the sign of a zero).
+        color: _,
+        paint: _,
+        splits: _,
+        face_sources: _,
+        size: _,
+        history: _,
+        // Never read by the encoder: worked out from the record, kept for display or for
+        // answers, or not saved in the model cache.
+        placing: _,
+        smlib: _,
+        ops: _,
+        outline: _,
+        volume: _,
+        mass: _,
+        bounds: _,
+        ray_kept: _,
+        ray_faces: _,
+        faces_measured: _,
+        import_note: _,
+        material: _,
+        display_of: _,
+        meshes: _,
+        unchecked: _,
+        rounds: _,
+        known: _,
+    } = body;
+    EncodedIdentity {
+        body: body.weak_identity(),
+        size: body.size.to_bits(),
+        color: body.color.map(|c| c.map(f32::to_bits)),
+        paint: body.paint.as_ref().map(std::sync::Arc::downgrade),
+        splits: body.splits.as_ref().map(std::sync::Arc::downgrade),
+        face_sources: body.face_sources.as_ref().map(std::sync::Arc::downgrade),
+        history: body.history.as_ref().map(std::sync::Arc::downgrade),
+        bucket: body.solid_id(),
+    }
+}
+
 /// The first eight bytes of a body another kernel holds, stored in that kernel's own form
 /// ([`encode_held`]).
 pub(crate) const HELD_MAGIC: &[u8; 8] = b"SCHELD01";
@@ -225,11 +338,13 @@ pub fn body_from_smlib(brep: &solidcraft_smlib::Brep) -> Result<Body> {
 /// edge order ([`crate::history`]).
 pub(crate) fn body_from_smlib_ordered(brep: &solidcraft_smlib::Brep) -> Result<(Body, Option<solidcraft_smlib::history::Order>)> {
     let _span = solidcraft_profile::span("kernel", "body_from_smlib_ordered");
-    let (record, order) = brep.to_native_ordered().map_err(|e| KernelError::Failed(e.to_string()))?;
+    let (record, order) = solidcraft_profile::scope("kernel", "smlib_to_native_ordered", || brep.to_native_ordered())
+        .map_err(|e| KernelError::Failed(e.to_string()))?;
     // The faces built fast, or carried from an operand built fast, as the kernel reports them.
     let fast =
         if crate::rigor::results_may_be_unchecked() { brep.unchecked_faces(&order).map_err(|e| crate::smlib_error("SMLib", e))? } else { Vec::new() };
-    Ok((Body::from_smlib_record_unchecked(record, fast)?, Some(order)))
+    let body = solidcraft_profile::scope("kernel", "body_from_smlib_record", || Body::from_smlib_record_unchecked(record, fast))?;
+    Ok((body, Some(order)))
 }
 
 /// With healing off, a complete trusted import (or its copy) keeps the record's
@@ -243,8 +358,20 @@ fn complete_record_import(record: &solidcore_record::brep::Brep, brep: &solidcra
 /// that order with the healer off, and SmApiBrepCopy walks and appends those same lists.
 /// A complete copy therefore has identity numbering, including when a canonical *export*
 /// would visit edges in another order. Exporting just to number it builds missing UV trims.
+/// For a caller that may edit what it reads. An operation that only tags the body
+/// ([`solidcraft_smlib::Brep::tagged`], itself a copy) tags its kept form
+/// ([`smlib_operand_ordered`]) rather than copying it twice.
 pub(crate) fn smlib_body_ordered(body: &Body) -> Result<(solidcraft_smlib::Brep, Option<solidcraft_smlib::history::Order>)> {
-    let brep = smlib_body(body)?;
+    number_smlib_copy(body, smlib_body(body)?)
+}
+
+/// Number round shaft stock for an operation that needs its original cylinder.
+pub(crate) fn smlib_round_shaft_copy_ordered(body: &Body) -> Result<Option<(solidcraft_smlib::Brep, Option<solidcraft_smlib::history::Order>)>> {
+    let shaft = body.smlib_import_round_shaft().map_err(|e| crate::smlib_error("SMLib", e))?;
+    shaft.map(|brep| number_smlib_copy(body, brep)).transpose()
+}
+
+fn number_smlib_copy(body: &Body, brep: solidcraft_smlib::Brep) -> Result<(solidcraft_smlib::Brep, Option<solidcraft_smlib::history::Order>)> {
     let record = body.kernel_record();
     if complete_record_import(record, &brep) {
         return Ok((brep, Some(solidcraft_smlib::history::Order::default())));
@@ -254,8 +381,9 @@ pub(crate) fn smlib_body_ordered(body: &Body) -> Result<(solidcraft_smlib::Brep,
     Ok((brep.try_clone().map_err(|e| crate::smlib_error("SMLib", e))?, numbering(record, &brep)))
 }
 
-/// The shared trusted import for an ordinary boolean, with its record numbering.
-/// [`solidcraft_smlib::Brep::boolean_tagged`] reads the operand to make the tagged copy it
+/// The shared trusted import for an ordinary boolean, or any operation run on a tagged copy,
+/// with its record numbering. [`solidcraft_smlib::Brep::boolean_tagged`] and
+/// [`solidcraft_smlib::Brep::tagged`] read the operand to make the tagged copy the operation
 /// consumes (solidcore#3359). An export or a failed-boolean check can edit its argument:
 /// run either on a disposable copy, including the numbering fallback for an incomplete import.
 pub(crate) fn smlib_operand_ordered(body: &Body) -> Result<(std::sync::Arc<solidcraft_smlib::Brep>, Option<solidcraft_smlib::history::Order>)> {
@@ -267,6 +395,14 @@ pub(crate) fn smlib_operand_ordered(body: &Body) -> Result<(std::sync::Arc<solid
 /// rather than copying it ([`Body::smlib_to_consume`]).
 pub(crate) fn smlib_operand_to_consume(body: &Body) -> Result<(std::sync::Arc<solidcraft_smlib::Brep>, Option<solidcraft_smlib::history::Order>)> {
     operand_ordered(body, body.smlib_to_consume()?)
+}
+
+/// A disposable operand for a screw cut, numbered against the original stock record.
+pub(crate) fn smlib_screw_cut_operand(
+    body: &Body,
+) -> Result<Option<(std::sync::Arc<solidcraft_smlib::Brep>, Option<solidcraft_smlib::history::Order>)>> {
+    let shaft = body.smlib_import_round_shaft().map_err(|e| crate::smlib_error("SMLib", e))?;
+    shaft.map(|brep| operand_ordered(body, std::sync::Arc::new(brep))).transpose()
 }
 
 fn operand_ordered(
@@ -484,6 +620,57 @@ mod tests {
     use solidcore_record::Vec3;
     use solidcraft_geom::prelude::*;
     use std::sync::Arc;
+
+    #[test]
+    fn an_encoded_identity_misses_when_anything_the_encoder_reads_changes() {
+        let body = crate::box_solid(Vec3::ZERO, Vec3::new(4.0, 3.0, 2.0)).unwrap();
+        let id = encoded_identity(&body);
+        let copy = body.clone();
+        assert!(id.matches(&copy), "a clone encodes to the same bytes");
+        assert_eq!(encode_native_body(&body).unwrap(), encode_native_body(&copy).unwrap());
+        assert_eq!(id.bucket(), copy.solid_id());
+        let history = <crate::history::History as crate::history::BodyHistory>::identity(&body);
+        let faces = body.face_count();
+        let changes: Vec<(&str, Body)> = vec![
+            ("another record", crate::box_solid(Vec3::ZERO, Vec3::new(4.0, 3.0, 2.0)).unwrap()),
+            ("size", Body { size: body.size * 2.0, ..body.clone() }),
+            ("colour", body.clone().with_color(Some([0.2, 0.4, 0.6]))),
+            (
+                "paint",
+                body.clone().with_paint(Some(crate::Paint {
+                    opacity: 0.5,
+                    faces: vec![crate::FacePaint { face: 0, color: [1.0, 0.0, 0.0], opacity: 0.8, name: None }],
+                    name: None,
+                    layer: None,
+                })),
+            ),
+            ("split lines", Body { splits: Some(Arc::new(vec![vec![Vec3::ZERO, Vec3::new(4.0, 0.0, 0.0)]])), ..body.clone() }),
+            ("face sources", Body { face_sources: Some(Arc::new(vec![None; faces])), ..body.clone() }),
+            ("kept boundaries", Body { regularization_protected: !body.regularization_protected, ..body.clone() }),
+            ("history", Body { history: Some(Arc::new(history.clone())), ..body.clone() }),
+        ];
+        for (what, changed) in &changes {
+            assert!(!id.matches(changed), "a body whose {what} changed must not take the old bytes");
+        }
+        // The sign of a zero is written, so it is told apart, either way round.
+        let black = body.clone().with_color(Some([0.0, 0.0, 0.0]));
+        let minus = black.clone().with_color(Some([-0.0, 0.0, 0.0]));
+        assert!(!encoded_identity(&black).matches(&minus));
+        assert!(!encoded_identity(&minus).matches(&black));
+        assert_ne!(encode_native_body(&black).unwrap(), encode_native_body(&minus).unwrap());
+        // Equal split lines in another allocation are another identity too (only encoded again).
+        let lines = || Some(Arc::new(vec![vec![Vec3::ZERO, Vec3::new(4.0, 0.0, 0.0)]]));
+        let split = Body { splits: lines(), ..body.clone() };
+        assert!(!encoded_identity(&split).matches(&Body { splits: lines(), ..body.clone() }));
+        // The same history, made again: another allocation, so another identity.
+        let with_history = Body { history: Some(Arc::new(history.clone())), ..body.clone() };
+        let again = Body { history: Some(Arc::new(history)), ..body.clone() };
+        assert!(encoded_identity(&with_history).matches(&with_history.clone()));
+        assert!(!encoded_identity(&with_history).matches(&again));
+        // Once every holder of the body is gone, the identity matches nothing.
+        drop((body, copy, changes, with_history, again, black, minus, split));
+        assert!(!id.is_alive());
+    }
 
     #[test]
     fn face_edge_numbering_verifies_vertex_permutations_without_geometric_matching() {

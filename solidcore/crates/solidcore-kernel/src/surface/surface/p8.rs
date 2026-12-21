@@ -845,12 +845,32 @@ impl Surface {
         max_continuity: ContinuityType,
         at_continuity: bool,
     ) -> Result<(Vec<f64>, Vec<f64>)> {
+        self.find_knots_by_max_continuity_within(k, max_continuity, at_continuity, None)
+    }
+
+    /// [`Surface::find_knots_by_max_continuity`] with, for `Some(angle_deg)`, the continuities
+    /// read with tangents that differ by no more than `angle_deg` degrees taken as one
+    /// ([`Surface::calculate_continuities_within`]); `None` is upstream's half a degree.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Surface::find_knots_by_max_continuity`].
+    pub(crate) fn find_knots_by_max_continuity_within(
+        &self,
+        k: &Kernel,
+        max_continuity: ContinuityType,
+        at_continuity: bool,
+        angle_deg: Option<f64>,
+    ) -> Result<(Vec<f64>, Vec<f64>)> {
         let mut found = [Vec::new(), Vec::new()];
         for (dir, out) in [SurfParamType::U, SurfParamType::V]
             .into_iter()
             .zip(found.iter_mut())
         {
-            let (_, continuities) = self.calculate_continuities(k, dir)?;
+            let (_, continuities) = match angle_deg {
+                Some(angle) => self.calculate_continuities_within(k, dir, angle, &mut None)?,
+                None => self.calculate_continuities(k, dir)?,
+            };
             let (knots, _) = self.knots_with_nurb(k, dir, None)?;
             // note: can't say knots.len() - 1
             let mut i = 1;
@@ -1070,12 +1090,54 @@ impl Surface {
             return Ok(res);
         }
 
+        // Not upstream (#4547): certified exact B-spline/B-spline algebraic identity
+        // (`X1 W2 - X2 W1 == 0` proved over exact `ExactRat` arithmetic across an explicit affine
+        // map covering the overlap; guarded on exact B-spline definitions, never fitted nets).
+        // Tolerance proximity is kept strictly separate from exact identity (`base_coincidence_check`
+        // falls through to upstream's distance + normal + curvature checks for non-identical pairs).
+        k.check_cancelled(OP_COINC)?;
+        if let (SurfaceKind::BSpline(a), SurfaceKind::BSpline(b)) = (self.kind(), other.kind()) {
+            if crate::surface::bspline_coincide::is_exact_bspline_definition(self)
+                && crate::surface::bspline_coincide::is_exact_bspline_definition(other)
+            {
+                if let (Some(na), Some(nb)) = (a.gw_nurb(), b.gw_nurb()) {
+                    if crate::surface::bspline_coincide::certify_nurbs_full_coincidence_cancellable(
+                        na,
+                        nb,
+                        whole_surface,
+                        &|| k.is_cancelled(),
+                    ) == Some(true)
+                    {
+                        res.are_coincident = true;
+                        // Only the whole-surface result carries a measured maximum.
+                        // Keep the overlap-mode sentinel: face intersection uses it
+                        // to distinguish a coincidence result without that measurement.
+                        if whole_surface {
+                            res.max_distance = 0.0;
+                        }
+                        return Ok(res);
+                    }
+                }
+            }
+        }
+        // A cancelled exact check answers "not certified"; report the cancellation instead.
+        k.check_cancelled(OP_COINC)?;
+
         if whole_surface {
             return self.whole_surface_coincidence(k, other, &domain0, &domain1, tol_3d, res);
         }
 
         if cone_and_torus_are_distinct(self, other) {
             return Ok(res);
+        }
+
+        if let (SurfaceKind::Torus(a), SurfaceKind::Torus(b)) = (self.kind(), other.kind()) {
+            if a.base.planar_generator
+                && b.base.planar_generator
+                && self.same_analytic_surface(other, tol_3d, &bbox0.union(&bbox1)) == Some(false)
+            {
+                return Ok(res);
+            }
         }
 
         // Now we're looking for any partial overlap.
@@ -5561,6 +5623,67 @@ mod tests {
         }
     }
 
+    #[test]
+    fn linked_tori_with_matching_second_order_contact_are_distinct() {
+        use crate::surface::torus::{Torus, TorusOptions};
+
+        let k = Kernel::default();
+        let mut torus_a = Torus::new(
+            &k,
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            Extent2d::from_bounds(0.0, 0.0, 360.0, 360.0),
+            30.0,
+            15.0,
+            TorusOptions::default(),
+        )
+        .unwrap();
+        torus_a.make_nurb(&k).unwrap();
+        let torus_a = Surface::from(torus_a);
+
+        // Second torus about Y through (30, 0, 0): at (15, 0, 0) both surfaces share the
+        // tangent plane and principal curvatures (-1/15 in XY, +1/15 in XZ) with opposite
+        // normals, yet their axes are perpendicular.
+        let mut torus_b = Torus::new(
+            &k,
+            Vec3::new(30.0, 0.0, 0.0),
+            Vec3::X,
+            -Vec3::Z,
+            Extent2d::from_bounds(0.0, 0.0, 360.0, 360.0),
+            30.0,
+            15.0,
+            TorusOptions::default(),
+        )
+        .unwrap();
+        torus_b.make_nurb(&k).unwrap();
+        let torus_b = Surface::from(torus_b);
+
+        for (a, b) in [(&torus_a, &torus_b), (&torus_b, &torus_a)] {
+            let result = a.base_coincidence_check(&k, b, 1e-5, false).unwrap();
+            assert!(!result.are_coincident, "{result:?}");
+        }
+
+        // Control: an overlapping patch on the same torus still reports coincidence.
+        let mut patch = Torus::new(
+            &k,
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            Extent2d::from_bounds(45.0, 30.0, 180.0, 210.0),
+            30.0,
+            15.0,
+            TorusOptions::default(),
+        )
+        .unwrap();
+        patch.make_nurb(&k).unwrap();
+        let patch = Surface::from(patch);
+        for (a, b) in [(&torus_a, &patch), (&patch, &torus_a)] {
+            let result = a.base_coincidence_check(&k, b, 1e-5, false).unwrap();
+            assert!(result.are_coincident, "{result:?}");
+        }
+    }
+
     /// The control of the case above: the same saddle with its parameters swapped (the
     /// corners given in the other order) is one surface with the first, and the overlap
     /// check, which compares the shapes in the first surface's directions, still finds it.
@@ -6068,20 +6191,30 @@ mod tests {
         }
     }
 
-    /// Two overlapping bilinear patches in the same plane, the second one shifted.
+    /// Two non-coincident bilinear patches with overlapping bounding boxes so
+    /// `base_coincidence_check(..., false)` reaches `boundary_curves` and populates
+    /// both surfaces' boundary memos (exact coincident B-spline pairs return earlier
+    /// without building boundary curves).
     fn overlapping_pair() -> (Surface, Surface) {
-        let patch = |x: f64| {
-            Surface::from(
-                BSplineSurface::create_bilinear_surface(
-                    Vec3::new(x, 0.0, 0.0),
-                    Vec3::new(x + 2.0, 0.0, 0.0),
-                    Vec3::new(x, 3.0, 0.0),
-                    Vec3::new(x + 2.0, 3.0, 0.0),
-                )
-                .unwrap(),
+        let a = Surface::from(
+            BSplineSurface::create_bilinear_surface(
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(2.0, 0.0, 0.0),
+                Vec3::new(0.0, 3.0, 0.0),
+                Vec3::new(2.0, 3.0, 0.0),
             )
-        };
-        (patch(0.0), patch(1.0))
+            .unwrap(),
+        );
+        let b = Surface::from(
+            BSplineSurface::create_bilinear_surface(
+                Vec3::new(1.0, 0.0, -0.5),
+                Vec3::new(3.0, 0.0, 0.5),
+                Vec3::new(1.0, 3.0, -0.5),
+                Vec3::new(3.0, 3.0, 0.5),
+            )
+            .unwrap(),
+        );
+        (a, b)
     }
 
     #[test]

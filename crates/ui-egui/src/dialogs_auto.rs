@@ -18,6 +18,7 @@ use crate::SolveApp;
 use crate::dialogs::tool_body::{ToolBody, render};
 use crate::tool_form::Field;
 use crate::viewport::Hit;
+use serde_json::Value;
 use solidcraft_engine::cmd::CommandSpec;
 use solidcraft_engine::{Sel, Session};
 
@@ -41,9 +42,48 @@ pub(crate) struct Auto {
     /// The method asked for in the window's Type row (#17274), which stands until another is
     /// asked for: more picks choose again within that method, never away from it.
     asked: Option<&'static str>,
+    /// An Edit Feature form's saved references, each with the pick that shows it (#30164): a
+    /// pick keeps its reference in whichever method's row takes it, so a component origin or a
+    /// named vertex stays what it was rather than becoming the point under its chip.
+    saved: Vec<(Sel, Value)>,
+    /// The values of each method the window was and left (owner, 2026-12-17: a mode switch
+    /// keeps what was typed): Offset -> Angle -> Offset finds the Offset distance typed.
+    kept: KeptMethods,
+}
+
+/// Each method's window values, by its command, as it was left for another.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct KeptMethods(Vec<(&'static str, Kind, serde_json::Map<String, Value>)>);
+
+impl KeptMethods {
+    fn get(&self, method: &str) -> Option<(&Kind, &serde_json::Map<String, Value>)> {
+        self.0.iter().find(|(id, ..)| *id == method).map(|(_, kind, extra)| (kind, extra))
+    }
+
+    /// `w`'s values, kept for its method when the window leaves it.
+    fn keep(&mut self, w: &Dialog) {
+        let Some(method) = w.command() else { return };
+        if !matches!(w.kind, Kind::ConstructAuto { .. }) {
+            self.0.retain(|(id, ..)| *id != method);
+            self.0.push((method, w.kind.clone(), w.extra.clone()));
+        }
+    }
+}
+
+/// Kept values are what the methods were left with; which methods have some tells two apart
+/// (the Kind itself has no equality).
+impl PartialEq for KeptMethods {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.len() == other.0.len() && self.0.iter().zip(&other.0).all(|(a, b)| a.0 == b.0 && a.2 == b.2)
+    }
 }
 
 impl Auto {
+    /// Whether a method was asked for in the Type row, rather than Automatic.
+    pub(super) fn method_asked(&self) -> bool {
+        self.asked.is_some()
+    }
+
     /// A click: a new reference is added (the oldest goes past [`MAX`]); one picked already is
     /// taken out.
     pub(super) fn toggle(&mut self, sel: Sel) {
@@ -97,7 +137,14 @@ pub(super) fn set_automatic(app: &SolveApp, d: &mut Dialog) {
 
 /// Choose again for `asked`: `dirty` carries the picks over whole, as a click does.
 fn ask(app: &SolveApp, d: &mut Dialog, asked: Option<&'static str>) {
+    // An Edit Feature form's rows hold its picks: the method asked for takes them from there,
+    // with their saved references.
+    let rows = d.editing.is_some().then(|| carried(d));
     let Some(a) = &mut d.auto else { return };
+    if let Some((picks, saved)) = rows {
+        a.picks = picks;
+        a.saved = saved;
+    }
     a.asked = asked;
     a.dirty = true;
     sync(app, d);
@@ -135,9 +182,96 @@ pub(super) fn start(app: &SolveApp, tool: &str) -> Option<Dialog> {
     Some(choose(app, tool, picks, None))
 }
 
+/// A construction plane's, axis's or point's Edit Feature form gets its tool's Type row
+/// (#30164): another method there makes the same feature that method's plane, axis or point, so
+/// what is built on it stays. The form's own method is the one asked for, so picks changed in
+/// its rows keep it. Any other feature's form is left as it is.
+pub(super) fn for_edit(d: &mut Dialog) {
+    let Some(method) = d.command() else { return };
+    let Some((tool, _)) = method.rsplit_once('.') else { return };
+    if !solidcraft_engine::cmd::is_construct_tool(tool) || !solidcraft_engine::cmd::construct_methods(tool).iter().any(|m| m.id == method) {
+        return;
+    }
+    let picks = d.items();
+    let saved = carried(d).1;
+    d.auto = Some(Auto { tool, placed: picks.clone(), picks, dirty: false, asked: Some(method), saved, kept: KeptMethods::default() });
+}
+
+/// What an Edit Feature form's rows carry to another method: each pick, and the saved references
+/// of those that have one. A fixed point or a fixed plane refers to nothing, so it is left
+/// behind: another method's rows start without it (#30164).
+fn carried(d: &Dialog) -> (Vec<Sel>, Vec<(Sel, Value)>) {
+    let mut picks = Vec::new();
+    let mut saved = Vec::new();
+    for (i, input) in d.inputs.iter().enumerate() {
+        let key = super::stored_input_reference_key(d, i);
+        let mut rows = match key {
+            Some(key) if input.multi => super::saved_rows(d, key),
+            _ => Vec::new(),
+        };
+        for sel in &input.items {
+            let reference = if input.multi {
+                rows.iter().position(|(shown, _)| shown == sel).map(|row| rows.remove(row).1)
+            } else {
+                key.and_then(|key| d.extra.get(key)).cloned()
+            };
+            if reference.as_ref().is_some_and(fixed) {
+                continue;
+            }
+            picks.push(sel.clone());
+            if let Some(reference) = reference {
+                saved.push((sel.clone(), reference));
+            }
+        }
+    }
+    (picks, saved)
+}
+
+/// Whether a saved reference is a fixed point or plane: a place, not a reference to anything.
+fn fixed(reference: &Value) -> bool {
+    use solidcraft_engine::doc::{PlaneRef, construct::GeoRef};
+    match serde_json::from_value::<GeoRef>(reference.clone()) {
+        Ok(GeoRef::Point { .. } | GeoRef::Plane { plane: PlaneRef::Custom { .. } }) => true,
+        Ok(_) => false,
+        // A fixed plane saved as its frame (`refill_plane_input`).
+        Err(_) => reference.get("x_dir").is_some(),
+    }
+}
+
+/// Give each row of `d` that holds one of `saved`'s picks that pick's saved reference, as Edit
+/// Feature filled the rows of the method the feature was made with.
+fn keep_saved(d: &mut Dialog, saved: &[(Sel, Value)]) {
+    for i in 0..d.inputs.len() {
+        let Some(key) = super::stored_input_reference_key(d, i) else { continue };
+        let Some(input) = d.inputs.get(i) else { continue };
+        let multi = input.multi;
+        for sel in input.items.clone() {
+            let Some((_, reference)) = saved.iter().find(|(shown, _)| *shown == sel) else { continue };
+            if !multi {
+                d.extra.insert(key.into(), reference.clone());
+                continue;
+            }
+            let Ok(shown) = serde_json::to_value(&sel) else { continue };
+            for (k, value) in [(key.to_string(), reference.clone()), (super::saved_rows_key(key), shown)] {
+                match d.extra.get_mut(&k) {
+                    Some(Value::Array(list)) => list.push(value),
+                    _ => {
+                        d.extra.insert(k, Value::Array(vec![value]));
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Choose again once the picks changed: a click, or the inputs edited in the form.
 pub(super) fn sync(app: &SolveApp, d: &mut Dialog) {
     let Some(a) = &d.auto else { return };
+    // An Edit Feature form with a method chosen keeps its rows, with what they saved, until its
+    // Type row asks for another (#30164). With Automatic, the picks choose again.
+    if d.editing.is_some() && a.asked.is_some() && !a.dirty {
+        return;
+    }
     let items = d.items();
     if !a.dirty && items == a.placed {
         return;
@@ -193,11 +327,15 @@ fn place(s: &Session, d: &mut Dialog, picks: &[Sel], good: &dyn Fn(&Dialog) -> b
 fn for_method(app: &SolveApp, spec: &CommandSpec, picks: &[Sel], was: Option<&Dialog>, good: &dyn Fn(&Dialog) -> bool) -> Option<Dialog> {
     let mut d = Dialog::for_command(app, spec.id)?;
     if let Some(w) = was
-        && w.auto.is_some()
-        && w.command() == Some(spec.id)
+        && let Some(a) = &w.auto
     {
-        d.kind = w.kind.clone();
-        d.extra = w.extra.clone();
+        if w.command() == Some(spec.id) {
+            d.kind = w.kind.clone();
+            d.extra = w.extra.clone();
+        } else if let Some((kind, extra)) = a.kept.get(spec.id) {
+            d.kind = kind.clone();
+            d.extra = extra.clone();
+        }
     }
     for inp in &mut d.inputs {
         inp.items.clear();
@@ -212,6 +350,7 @@ fn for_method(app: &SolveApp, spec: &CommandSpec, picks: &[Sel], was: Option<&Di
 fn choose(app: &SolveApp, tool: &'static str, picks: Vec<Sel>, was: Option<&Dialog>) -> Dialog {
     let s = &app.session;
     let asked = was.and_then(|w| w.auto.as_ref()).and_then(|a| a.asked);
+    let saved = was.and_then(|w| w.auto.as_ref()).map(|a| a.saved.clone()).unwrap_or_default();
     let methods = solidcraft_engine::cmd::construct_methods(tool);
     let mut chosen = None;
     // A method asked for in the Type row comes before the one the picks would choose, and keeps
@@ -253,13 +392,30 @@ fn choose(app: &SolveApp, tool: &'static str, picks: Vec<Sel>, was: Option<&Dial
     });
     if let Some(w) = was {
         d.collapsed = w.collapsed;
+        d.preselection = w.preselection.clone();
         d.preview_enabled = w.preview_enabled;
         // The same window, chosen again for its picks: it stays where it was dragged.
         d.opened = w.opened;
+        // An Edit Feature form stays the edit of its feature, with its name, whatever method
+        // it changes to (#30164).
+        d.editing = w.editing;
+        if let Some(name) = w.extra.get("feature_edit_name") {
+            d.extra.insert("feature_edit_name".into(), name.clone());
+        }
+        // Reverse stays ticked whichever method the picks or the Type row choose.
+        d.reverse = w.reverse;
+    }
+    // A method the window was not before: its rows that hold a saved pick send its reference.
+    if was.is_some_and(|w| w.command() != d.command()) {
+        keep_saved(&mut d, &saved);
     }
     d.advance();
     d.focus = true;
-    d.auto = Some(Auto { tool, placed: d.items(), picks, dirty: false, asked });
+    let mut kept = was.and_then(|w| w.auto.as_ref()).map(|a| a.kept.clone()).unwrap_or_default();
+    if let Some(w) = was.filter(|w| w.command() != d.command()) {
+        kept.keep(w);
+    }
+    d.auto = Some(Auto { tool, placed: d.items(), picks, dirty: false, asked, saved, kept });
     d
 }
 

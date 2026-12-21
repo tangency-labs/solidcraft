@@ -1,7 +1,7 @@
 //! Original light and dark palette values.
 use crate::{IconColors, Tokens};
 use egui::Color32;
-use solidcraft_color::{AnalysisColors, KernelKindColors};
+use solidcraft_color::{AnalysisColors, KernelKindColors, SheetLines};
 
 /// The primary (`active-3`) strokes, light then dark, that the tokens share with SolidCraft's icon artwork
 /// (`crates/color/inputs/palette.toml`, including its colour vision variants). The look crate's icon tests hold them equal.
@@ -19,6 +19,13 @@ use icon_strokes as strokes;
 
 const fn icon_primary(rgb: [u8; 3]) -> Color32 {
     Color32::from_rgb(rgb[0], rgb[1], rgb[2])
+}
+
+/// A drawing sheet's line colours as tokens, in `PaperLine` order. A note's words take the dimension
+/// text's colour and its leader the dimension lines' (option 1 on #18989), so its slot is the text's.
+const fn sheet_lines(lines: SheetLines) -> [Color32; 5] {
+    let [hidden, centre, line, text] = lines.all();
+    [icon_primary(hidden), icon_primary(centre), icon_primary(line), icon_primary(text), icon_primary(text)]
 }
 impl Tokens {
     pub const fn light() -> Tokens {
@@ -173,6 +180,7 @@ impl Tokens {
             timeline: Color32::from_rgb(232, 235, 240),
             hover: Color32::from_rgb(226, 234, 246),
             sel_face: Color32::from_rgb(76, 127, 203),
+            sel_face_kept: Color32::from_rgb(60, 170, 90),
             sel_edge: Color32::from_rgb(0, 127, 255),
             sel_edge_rim: Color32::from_rgb(127, 191, 255),
             hover_edge: Color32::from_rgb(0, 0, 0),
@@ -184,6 +192,7 @@ impl Tokens {
             sel_profile_edge: Color32::from_rgb(47, 109, 198),
             hover_profile: Color32::from_rgba_unmultiplied_const(75, 129, 253, 48),
             hover_profile_edge: Color32::from_rgb(75, 129, 253),
+            weld_lit: Color32::from_rgba_unmultiplied_const(255, 214, 10, 150),
             sel_vertex: Color32::from_rgb(70, 110, 170),
             origin_plane: Color32::from_rgba_unmultiplied_const(249, 184, 134, 94),
             origin_plane_edge: Color32::from_rgba_unmultiplied_const(214, 140, 84, 200),
@@ -301,6 +310,7 @@ impl Tokens {
             sketch_construction: Color32::from_rgb(230, 130, 40),
             sketch_centerline: Color32::from_rgb(200, 110, 60),
             sketch_group: Color32::from_rgb(0, 80, 95),
+            end_plate_mating: Color32::from_rgb(106, 69, 194),
             bend_up: Color32::from_rgb(30, 140, 50),
             bend_down: Color32::from_rgb(200, 90, 20),
             // The sheet colours of #4894 (22 and 30 Oct) and the drawing UI design's paper presets
@@ -314,24 +324,13 @@ impl Tokens {
             paper_dark: Color32::from_rgb(0x2B, 0x2F, 0x36),
             paper_dark_ink: Color32::from_rgb(0xD9, 0xDD, 0xE3),
             // Hidden, centre, dimension, dimension text and note (`PaperLine`) on a white and a
-            // dark sheet (#18989): teal, red, violet, a deeper or lighter violet, and rose. Every
-            // pair, the ink too, stays apart (CIEDE2000 10 or more) for normal vision and each
-            // colour vision simulation (`colour_vision_tests`), so no mode changes them. The white
-            // set is the print colours too; a blueprint sheet keeps its one white ink.
-            paper_lines: [
-                Color32::from_rgb(0x17, 0x9C, 0x97),
-                Color32::from_rgb(0xFC, 0x34, 0x1C),
-                Color32::from_rgb(0x9A, 0x65, 0xEE),
-                Color32::from_rgb(0x41, 0x10, 0xB2),
-                Color32::from_rgb(0x97, 0x40, 0x60),
-            ],
-            paper_dark_lines: [
-                Color32::from_rgb(0x1D, 0xAD, 0xA4),
-                Color32::from_rgb(0xF8, 0x18, 0x2C),
-                Color32::from_rgb(0x99, 0x70, 0xD9),
-                Color32::from_rgb(0xE6, 0xAE, 0xE9),
-                Color32::from_rgb(0xFF, 0x7B, 0xB0),
-            ],
+            // dark sheet (#18989), as the paper writers draw them (`solidcraft_color::SheetLines`):
+            // magenta, red, green, blue, and the note in the dimension text's blue. Every pair, the
+            // ink too, stays apart (CIEDE2000 10 or more) for normal vision and each colour vision
+            // simulation (`colour_vision_tests`), so no mode changes them. The white set is the
+            // print colours too; a blueprint sheet keeps its one white ink.
+            paper_lines: sheet_lines(SheetLines::LIGHT),
+            paper_dark_lines: sheet_lines(SheetLines::DARK),
             interference: Color32::from_rgb(235, 45, 40),
             comb_envelope: Color32::from_rgb(130, 40, 175),
             comb_teeth: Color32::from_rgb(215, 105, 0),
@@ -487,6 +486,7 @@ impl Tokens {
         t.sketch_point = Color32::from_rgb(232, 234, 238);
         t.sketch_locked = Color32::from_rgb(96, 204, 116);
         t.sketch_group = Color32::from_rgb(0, 210, 255);
+        t.end_plate_mating = Color32::from_rgb(173, 146, 240);
         // Sketch dimensions: Light's lavender, lightened for the dark view (driven: a dimmer
         // grey-violet), apart from the blue and white curves for every colour vision mode (#7861).
         t.dimension = Color32::from_rgb(174, 162, 199);
@@ -540,6 +540,8 @@ impl Tokens {
         t.axis_x = Color32::from_rgb(200, 40, 40);
         t.axis_y = Color32::from_rgb(120, 210, 80);
         t.preview_sketch = Color32::from_rgb(80, 185, 145);
+        // Keep undrafted's faces: green merges with the cut preview's red for a red-green loss.
+        t.sel_face_kept = Color32::from_rgb(25, 95, 45);
         t.analysis.draft = [positive, [0.95, 0.90, 0.60], negative];
         t.analysis.access = [positive, negative];
         t.analysis.hatch = true;
@@ -582,6 +584,9 @@ impl Tokens {
         // Green and blue status lights merge for tritan vision; use rose for working.
         t.agent_busy = Color32::from_rgb(232, 150, 190);
         t.preview_sketch = Color32::from_rgb(125, 180, 105);
+        // Keep undrafted's faces: the green merges with the selection and preview blues for a
+        // blue-yellow loss; a dark green stands apart by lightness.
+        t.sel_face_kept = Color32::from_rgb(25, 95, 45);
         t.glyph_text = icon_primary(strokes::CONSTRAINT_BLUE_YELLOW[dark as usize]);
         t.construction_geom = icon_primary(strokes::CONSTRUCTION_BLUE_YELLOW[dark as usize]);
         // Conflicting sketch geometry (#7244) apart from the lost links and the construction and

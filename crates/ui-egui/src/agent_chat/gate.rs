@@ -32,11 +32,12 @@ pub enum Verdict {
 /// Code, Codex and the like, driving the app over MCP) already reads and writes the user's files,
 /// runs code and reaches the network itself, so the gate asks it nothing about files, plugins or
 /// uploads: asking would protect nothing. It is asked only before undoing the user's own work
-/// from before its turn. A model behind an endpoint has no tools but the app's: it is asked about
-/// every file, plugin run and upload, and about any text that reads as a path, so a prompt in a
-/// design or a page can't reach the user's files through the app. Unknown agents are taken to be
-/// endpoints. Malformed requests (parameters that are not named fields, a batch without steps)
-/// are refused for every agent.
+/// from before its turn, or throwing away a design's unsaved changes (`document.close` with
+/// `discard`), which no file of its own brings back. A model behind an endpoint has no tools but
+/// the app's: it is asked about every file, plugin run and upload, and about any text that reads
+/// as a path, so a prompt in a design or a page can't reach the user's files through the app.
+/// Unknown agents are taken to be endpoints. Malformed requests (parameters that are not named
+/// fields, a batch without steps) are refused for every agent.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Reach {
     /// The app's tools are its only way to files.
@@ -54,6 +55,9 @@ const METHODS: &[&str] = &[
     "document.selection",
     // Read only: the design's id and revision, which the agent's tools poll to see changes.
     "document.revision",
+    // Read only: the same id and revision, then a line each time the design changes, so the
+    // agent's tools need not poll (#29607).
+    "control.subscribe",
     "engine.execute",
     "engine.batch",
     "ui.view",
@@ -135,9 +139,25 @@ fn propagate_writes(params: &Value) -> bool {
     !matches!(params.get("dry_run"), None | Some(Value::Null) | Some(Value::Bool(true)))
 }
 
+/// What "Always allow" remembers for `document.close` that throws away unsaved changes: not the
+/// key of a plain close, so an answer given for closing a saved design never covers it.
+const CLOSE_DISCARD_KEY: &str = "document.close (discard)";
+
+/// Whether `document.close` with `params` may throw away unsaved changes: any `discard` but
+/// none, null or false (one of another type is refused by the engine).
+fn close_discards(params: &Value) -> bool {
+    !matches!(params.get("discard"), None | Some(Value::Null) | Some(Value::Bool(false)))
+}
+
 /// The key "Always allow" remembers for the command `id` (registered) run with `params`.
 fn approval_key(id: &str, params: &Value) -> String {
-    if id == "assembly.propagate" && propagate_writes(params) { PROPAGATE_WRITE_KEY.into() } else { id.into() }
+    if id == "assembly.propagate" && propagate_writes(params) {
+        PROPAGATE_WRITE_KEY.into()
+    } else if id == "document.close" && close_discards(params) {
+        CLOSE_DISCARD_KEY.into()
+    } else {
+        id.into()
+    }
 }
 
 /// Parameter names that are a file in some commands and geometry in others (`path`: a sweep's or
@@ -224,6 +244,8 @@ fn reads_only(id: &str) -> bool {
                 | "plugin.check"
                 | "plugin.tools"
                 | "doc.info"
+                | "library.entry.status"
+                | "library.entry.picks"
                 | "motion.load_case"
         )
 }
@@ -397,6 +419,10 @@ pub fn command_as(id: &str, params: &Value, undo_left: usize, reach: Reach) -> V
     if id == "edit.undo" && undo_left == 0 {
         return Verdict::Ask(format!("{id} (a step from before this message)"));
     }
+    // So does closing a design and throwing away its unsaved changes, whoever the agent is.
+    if id == "document.close" && close_discards(params) {
+        return Verdict::Ask(format!("{id}: close the design and throw away its unsaved changes"));
+    }
     // An agent program has the machine already: files, plugins and uploads are no question.
     if reach == Reach::OwnFiles {
         return Verdict::Run { change: !reads_only(id) };
@@ -410,7 +436,11 @@ pub fn command_as(id: &str, params: &Value, undo_left: usize, reach: Reach) -> V
         return Verdict::Ask(tr!("ui.plugin_run_consent", entry = &entry, path = &path));
     }
     // Files, and commands that replace, reload, or close the active design.
-    let file_command = id.starts_with("file.") || id.starts_with("doc.") || matches!(id, "render.export" | "render.start" | "document.close");
+    // A library write changes files though it names none (only an id).
+    let file_command = id.starts_with("file.")
+        || id.starts_with("doc.")
+        || matches!(id, "render.export" | "render.start" | "document.close")
+        || crate::library_places::writes(id);
     // The question says which program a send to a slicer would start.
     // An app is named by its `target`: the user added it, and the question says which one starts.
     let with_slicer = |question: String| {
@@ -438,6 +468,10 @@ pub fn command_as(id: &str, params: &Value, undo_left: usize, reach: Reach) -> V
     // The model leaves the machine: the user is asked, whatever the agent says about consent.
     if id == "file.open_in_easyprint" {
         return Verdict::Ask(format!("{id}, upload the model to Printables' servers (EasyPrint)"));
+    }
+    // A library write says which library and entry it changes, as a file command names its file.
+    if let Some(what) = crate::library_places::write_names(id, params) {
+        return Verdict::Ask(format!("{id}: {what}"));
     }
     // A real propagation saves every design above `path` under `root`: always a question, whatever
     // the paths look like (a relative `root` is still a folder on disk). A dry run writes nothing
@@ -981,6 +1015,58 @@ mod tests {
         assert_eq!(own, Verdict::Run { change: false });
     }
 
+    /// A change to a library place names its folder, so it asks first; listing only reads, and
+    /// rescanning every place runs.
+    #[test]
+    fn library_place_changes_ask() {
+        for (id, p) in [
+            ("library.places.add", json!({"path": "/srv/lib", "kind": "library"})),
+            ("library.places.remove", json!({"path": "/srv/lib"})),
+            ("library.places.set", json!({"path": "/srv/lib", "read_only": true})),
+            ("library.places.refresh", json!({"path": "/srv/lib"})),
+        ] {
+            assert!(matches!(exec(id, p.clone()), Verdict::Ask(a) if a.contains("/srv/lib")), "{id} {p}");
+        }
+        assert_eq!(exec("library.places.list", json!({})), Verdict::Run { change: false });
+        assert_eq!(exec("library.places.refresh", json!({})), Verdict::Run { change: true });
+    }
+
+    /// A library write changes files though it names only ids, so each asks first, and its
+    /// question says what it changes; listing a library's entries only reads.
+    #[test]
+    fn library_writes_ask() {
+        let steel = json!({"kind": "material", "value": {"name": "Steel"}});
+        let long = format!("Steel\u{7}{}", "x".repeat(300));
+        for (id, p, question) in [
+            ("library.create", json!({"place": "/srv/lib", "name": "Shop"}), "library.create: /srv/lib, Shop"),
+            ("library.entry.add", json!({"library": "user.shop", "definition": steel}), "library.entry.add: user.shop, Steel"),
+            ("library.entry.add", json!({"library": "user.shop", "definition": {}}), "library.entry.add: user.shop"),
+            (
+                "library.entry.edit",
+                json!({"entry": "user.shop/material-steel", "revision": "0", "definition": steel}),
+                "library.entry.edit: user.shop/material-steel, Steel",
+            ),
+            ("library.entry.remove", json!({"entry": "user.shop/material-steel", "revision": "0"}), "library.entry.remove: user.shop/material-steel"),
+            (
+                "library.entry.copy",
+                json!({"entry": "solidcraft.builtin/material-steel", "to": "user.shop"}),
+                "library.entry.copy: solidcraft.builtin/material-steel, user.shop",
+            ),
+        ] {
+            assert_eq!(exec(id, p.clone()), Verdict::Ask(question.into()), "{id} {p}");
+        }
+        // A hostile name is shown without its control characters and cut at 200 characters.
+        let Verdict::Ask(question) = exec("library.create", json!({"place": "/srv/lib", "name": long})) else { panic!("a write asks") };
+        assert_eq!(question, format!("library.create: /srv/lib, Steel{}", "x".repeat(195)));
+        // Nothing named: the command alone, as before.
+        assert_eq!(exec("library.entry.remove", json!({})), Verdict::Ask("library.entry.remove".into()));
+        assert_eq!(exec("library.entry.list", json!({"library": "user.shop"})), Verdict::Run { change: false });
+        // Comparing the design's copies with their entries, and updating them, write no library.
+        assert_eq!(exec("library.entry.status", json!({})), Verdict::Run { change: false });
+        assert_eq!(exec("library.entry.picks", json!({})), Verdict::Run { change: false });
+        assert_eq!(exec("library.entry.update", json!({"all": true})), Verdict::Run { change: true });
+    }
+
     /// Every registered `file.*` and `doc.*` command asks, so a new one cannot slip through by
     /// name (the read-only ones, `reads_only`, are the listed exceptions).
     #[test]
@@ -1022,6 +1108,18 @@ mod tests {
         // How a host page keeps the design (#8517) is not the agent's.
         for m in ["document.export", "document.import", "document.saved"] {
             assert!(matches!(request(m, &json!({}), 0), Verdict::Refuse(_)), "{m}");
+        }
+    }
+
+    /// #29607: the agent's tools watch the design over `control.subscribe`; it reads only, with
+    /// either reach, and its params are named fields like every other request's.
+    #[test]
+    fn the_agents_tools_may_subscribe_to_design_changes() {
+        for reach in [Reach::AppOnly, Reach::OwnFiles] {
+            for params in [json!({}), json!({"changes": true}), Value::Null] {
+                assert_eq!(request_as("control.subscribe", &params, 0, reach), Verdict::Run { change: false }, "{params}");
+            }
+            assert!(matches!(request_as("control.subscribe", &json!([true]), 0, reach), Verdict::Refuse(_)));
         }
     }
 
@@ -1363,5 +1461,31 @@ mod tests {
         }
         // The command itself is judged the same way whatever was remembered.
         assert!(matches!(request("engine.execute", &real, 0), Verdict::Ask(_)));
+    }
+
+    /// Closing a design and throwing away its unsaved changes asks every agent, an agent program
+    /// too, alone or as a batch step, under a key of its own: "Always allow" for a plain close
+    /// never covers it. A plain close is judged as before.
+    #[test]
+    fn closing_with_discard_asks_every_agent_under_its_own_key() {
+        solidcraft_engine_app::install();
+        let close = |p: Value| json!({"command": "document.close", "params": p});
+        for reach in [Reach::AppOnly, Reach::OwnFiles] {
+            for p in [json!({"discard": true}), json!({"document_id": "a", "discard": true}), json!({"discard": "yes"})] {
+                let verdict = request_as("engine.execute", &close(p.clone()), 5, reach);
+                assert!(matches!(verdict, Verdict::Ask(ref a) if a.contains("throw away")), "{reach:?} {p}: {verdict:?}");
+                assert_eq!(asking_keys_as("engine.execute", &close(p.clone()), 5, reach), [CLOSE_DISCARD_KEY], "{reach:?} {p}");
+            }
+            let batch = json!({"commands": [{"command": "solid.box"}, close(json!({"discard": true}))]});
+            assert!(matches!(request_as("engine.batch", &batch, 5, reach), Verdict::Ask(_)), "{reach:?}");
+            assert_eq!(asking_keys_as("engine.batch", &batch, 5, reach), [CLOSE_DISCARD_KEY], "{reach:?}");
+        }
+        for p in [json!({}), json!({"discard": false}), json!({"discard": null})] {
+            assert_eq!(tool_key("engine.execute", &close(p.clone())), "document.close", "{p}");
+            assert!(matches!(request("engine.execute", &close(p.clone()), 5), Verdict::Ask(_)), "{p}");
+            assert_eq!(request_as("engine.execute", &close(p.clone()), 5, Reach::OwnFiles), Verdict::Run { change: true }, "{p}");
+        }
+        let spelled = json!({"id": " DOCUMENT.CLOSE ", "params": {"discard": true}});
+        assert_eq!(tool_key("engine.execute", &spelled), CLOSE_DISCARD_KEY);
     }
 }
