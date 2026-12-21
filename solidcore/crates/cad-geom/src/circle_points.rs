@@ -370,7 +370,8 @@ mod tests {
             let centre = rng.point(1e4);
             let size = rng.wide();
             let rim = centre + rng.point(size);
-            let way = rng.point(rng.wide());
+            let wide = rng.wide();
+            let way = rng.point(wide);
             let radius = centre.dist(rim);
             match sides_along(centre, rim, way) {
                 Some([back, on]) => {

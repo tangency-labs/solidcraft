@@ -884,7 +884,8 @@ mod off_unrolled_chord_tests {
             let back = turned_quarters(turned, centre, (4 - quarters % 4) % 4);
             assert!(back.dist(p) <= tol, "case {case}: four quarter turns");
 
-            let (a, b, by) = (rng.point(size), rng.point(size), rng.point(rng.wide()));
+            let wide = rng.wide();
+            let (a, b, by) = (rng.point(size), rng.point(size), rng.point(wide));
             match split_along(by, a, b) {
                 Some((along, across)) => {
                     let tol = 1e-9 * (1.0 + by.len());
@@ -902,14 +903,15 @@ mod off_unrolled_chord_tests {
                 None => assert!((b - a).normalized().is_none(), "case {case}: no split"),
             }
 
-            let (from, to) = (centre + rng.point(size), centre + rng.point(rng.wide()));
+            let wide = rng.wide();
+            let (from, to) = (centre + rng.point(size), centre + rng.point(wide));
             match scale_and_turn_about(centre, from, to) {
                 Some((stretch, turn)) => {
                     assert!(
                         turn.abs() <= std::f64::consts::PI + 1e-12,
                         "case {case}: turn {turn}"
                     );
-                    let (sin, cos) = crate::det::sin_cos(turn);
+                    let (sin, cos) = det::sin_cos(turn);
                     let d = from - centre;
                     let landed =
                         centre + Vec2::new(d.x * cos - d.y * sin, d.x * sin + d.y * cos) * stretch;

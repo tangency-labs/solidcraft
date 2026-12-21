@@ -153,11 +153,12 @@ mod tests {
                 .collect();
             let (point_radius, path_radius) = (rng.range(0.0, spread), rng.range(0.0, spread));
             let got = paper_snap(pointer, &points, &paths, point_radius, path_radius);
-            let tol = 1e-9 * (1.0 + pointer.len() + spread);
+            let dist = |a: Vec2, b: Vec2| (a.x - b.x).hypot(a.y - b.y);
+            let tol = 1e-9 * (1.0 + pointer.x.hypot(pointer.y) + spread);
             if let Some(i) = got.point {
                 assert_eq!(got.at, points[i], "case {case}: on the point it took");
                 assert!(
-                    points[i].dist(pointer) <= point_radius + tol,
+                    dist(points[i], pointer) <= point_radius + tol,
                     "case {case}: point in reach"
                 );
                 continue;
