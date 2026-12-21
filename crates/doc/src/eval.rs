@@ -20192,8 +20192,11 @@ fn with_references(
     let carry = both.as_ref();
     // A feature that names the bodies it cuts (a Hole's, a Cylinder's or Cone's targets) measures
     // its references on one of them (#34880 review).
+    // A part scope is that part's bodies (#34880 review): a pattern's or mirror's copy reads the
+    // source feature as stored, with its marker.
+    let named = scope_bodies(st, &f.participants);
     let scope: &[String] =
-        if matches!(f.kind, FeatureKind::Hole { .. } | FeatureKind::Cylinder { .. } | FeatureKind::Cone { .. }) { &f.participants } else { &[] };
+        if matches!(f.kind, FeatureKind::Hole { .. } | FeatureKind::Cylinder { .. } | FeatureKind::Cone { .. }) { &named } else { &[] };
     // A reference circle (#18047): the centre is its centre, moved by the offset.
     if let [r] = references
         && let Some(o) = &r.circle
@@ -34400,12 +34403,24 @@ fn keep_edges_forced_to_fail() -> bool {
 /// feature's participants as body names (the feature itself, and a pattern's or mirror's copies
 /// of it) reads them through here.
 pub(crate) fn effective_participants<'a>(st: &ModelState, f: &'a Feature) -> std::borrow::Cow<'a, [String]> {
-    match f.part_scope() {
+    scope_bodies(st, &f.participants)
+}
+
+/// The body names `names` stands for in `st`, as [`effective_participants`] reads a feature's:
+/// a part scope (`*component:<id>`) is every body of that component there now (the marker itself
+/// when it has none), any other list is as it is. For a command that reads a feature's names
+/// before the feature exists (#34880 review: a Cylinder's origin reference measured on its part).
+pub fn scope_bodies<'a>(st: &ModelState, names: &'a [String]) -> std::borrow::Cow<'a, [String]> {
+    let component = match names {
+        [one] => one.strip_prefix(crate::PART_SCOPE).and_then(|c| c.parse::<u64>().ok()),
+        _ => None,
+    };
+    match component {
         Some(component) => {
-            let names: Vec<String> = st.bodies.iter().filter(|b| !b.envelope && b.component == component).map(|b| b.name.clone()).collect();
-            if names.is_empty() { std::borrow::Cow::Borrowed(&f.participants) } else { std::borrow::Cow::Owned(names) }
+            let found: Vec<String> = st.bodies.iter().filter(|b| !b.envelope && b.component == component).map(|b| b.name.clone()).collect();
+            if found.is_empty() { std::borrow::Cow::Borrowed(names) } else { std::borrow::Cow::Owned(found) }
         }
-        None => std::borrow::Cow::Borrowed(&f.participants),
+        None => std::borrow::Cow::Borrowed(names),
     }
 }
 

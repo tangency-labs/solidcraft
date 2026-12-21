@@ -8515,6 +8515,9 @@ fn runout_param(s: &Session, p: &Value, cmd: &str, key: &str) -> Result<Option<s
 /// given points, and cross.
 fn referenced_centre(s: &Session, cmd: &str, references: &[solidcraft_doc::HoleReference], at: Vec3, dir: Vec3, scope: &[String]) -> Result<Vec3> {
     let st = s.model.state();
+    // a part scope is that part's bodies, as evaluation reads it (#34880 review)
+    let scope = solidcraft_doc::scope_bodies(&st, scope);
+    let scope: &[String] = &scope;
     // A reference circle (#18047): on its centre, moved by the offset.
     if let [r] = references
         && let Some(o) = &r.circle

@@ -1546,6 +1546,31 @@ fn a_bad_cone_reference_is_refused() {
     }
     assert!(panicked.is_empty(), "solid.cone panicked:\n{}", panicked.join("\n"));
 }
+/// #34880 review: a Cylinder scoped to a part (`*component:<id>`, as a cut from a part's face is
+/// stored) takes its origin reference on that part's bodies, when made and when a pattern copies
+/// it. A (20 × 40 × 10) is a top-level body and B (50 × 40 × 10) the one body of part P, both at
+/// the origin, their tops level. A cylinder joined to P from (10, 8) with the origin offset
+/// (30, 20) stands on B at (30, 20), and a pattern 10 mm along +y puts its copy at (30, 30). With
+/// the marker taken as a body name, no body matched it, and the cylinder was refused.
+#[test]
+fn a_part_scoped_cylinders_origin_reference_measures_on_the_part() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "A"}));
+    let p = run(&mut s, "component.create", json!({"name": "P"}));
+    run(&mut s, "solid.box", json!({"length": 50, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "B"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let scope = format!("*component:{}", p["component"].as_u64().unwrap());
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"name": "C", "base": [10, 8, 10], "axis": [0, 0, 1], "radius": 2, "height": 4, "operation": "join", "participants": [scope], "references": [{"origin": true, "offset": [30, 20]}]}),
+    );
+    assert!(solid_at(&s, Vec3::new(30.0, 20.0, 12.0)), "the cylinder stands on B at (30, 20)");
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["C"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 10, "name": "PC"}));
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(solid_at(&s, Vec3::new(30.0, 30.0, 12.0)), "the pattern's copy stands on B at (30, 30)");
+}
 
 /// #34880 review: `timeline.edit` can't merge a base of formulas into a cylinder placed by
 /// references, as `solid.cylinder` refuses that pair when it is made. Before the check the edit
