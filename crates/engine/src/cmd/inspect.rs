@@ -12,8 +12,8 @@ use solidcraft_sketch::CurveKind;
 use super::CommandSpec;
 use crate::params::{bad, bool_, str_, string_list, vec3};
 use crate::schema::inspect::{
-    BodiesDetail, ClassifiedPoint, ClassifyPointsParams, ClassifyPointsResult, DocumentBodies, GeometryDefect, MEASURE_ITEMS_NO_PAGING,
-    TimelineDetail, TimelineFolder, TimelineRow, read_limit, read_offset,
+    BodiesDetail, BodyDistance, ClassifiedPoint, ClassifyPointsParams, ClassifyPointsResult, DistanceToBodyParams, DistanceToBodyResult,
+    DocumentBodies, GeometryDefect, MEASURE_ITEMS_NO_PAGING, TimelineDetail, TimelineFolder, TimelineRow, read_limit, read_offset,
 };
 use crate::schema::inspect::{
     BodyCount, BodyFailure, BodyFeaturesParams, BodyFigures, BodyListParams, BodyMeasurement, BodyName, BodyNames, BodyOutcome, BoundingBox,
@@ -30,6 +30,7 @@ use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
 const CLASSIFY_POINTS_CONTRACT: TypedContract<ClassifyPointsParams> = TypedContract::new();
+const DISTANCE_TO_BODY_CONTRACT: TypedContract<DistanceToBodyParams> = TypedContract::new();
 const COLORED_COMPONENTS_CONTRACT: TypedContract<ColoredComponentsParams> = TypedContract::new();
 const SURFACE_TYPES_CONTRACT: TypedContract<SurfaceTypesParams> = TypedContract::new();
 const FACE_KERNEL_INFO_CONTRACT: TypedContract<FaceKernelInfoParams> = TypedContract::new();
@@ -62,9 +63,20 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<ClassifyPointsResult>)
         .params(
             "body: name; points: 1–256 world-space [x,y,z] in mm; face?: face name or point on a face → results in input order: \
-             {class: inside|outside|on}; on also gives face (persistent name) and normal (outward unit vector). Exact trimmed geometry at the body's \
-             modelling tolerance; mesh bodies refused. At shared edges/vertices, face selects the normal, otherwise the first containing face \
-             in model.faces order",
+             {class: inside|outside|on}. Boundary results include face (persistent name) and normal (outward unit vector). Exact trimmed geometry. \
+             In a face interior the gap may reach the sum of the body and face tolerances (0.00002 mm if each is 0.00001 mm). \
+             At a vertex the sum of the body and vertex tolerances applies per axis. At shared edges/vertices, face selects the normal, \
+             otherwise the first containing face in model.faces order. Mesh bodies refused",
+        ),
+    CommandSpec::new("inspect.distance_to_body", "Distance to Body", crate::checked!("inspect.distance_to_body", distance_to_body))
+        .icon("inspect")
+        .noundo().read_only()
+        .contract(&DISTANCE_TO_BODY_CONTRACT)
+        .output(output_schema_for::<DistanceToBodyResult>)
+        .params(
+            "body: name of a closed exact body; points: 1–256 world-space [x,y,z] in mm → results in input order: \
+             {distance_mm (negative inside material, zero on the boundary at modelling tolerance, positive outside), \
+             closest (world-space point on the trimmed surface), face (persistent name from model.faces)}",
         ),
     CommandSpec::new("inspect.face_kernel_info", "Face Kernel Info", crate::checked!("inspect.face_kernel_info", face_kernel_info))
         .icon("inspect")
@@ -918,6 +930,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
                 let (error, warning) = (r.and_then(|r| r.error.clone()), r.and_then(|r| r.warning.clone()));
                 let error_code = r.and_then(|r| r.error_code.as_ref()).map(Into::into);
                 let note = r.and_then(solidcraft_doc::FeatureResult::info_note);
+                let notice = r.and_then(|r| r.state.kept_separate(f.id)).map(|k| super::features::kept_separate_notice(f.id, k));
                 if timeline_detail == TimelineDetail::Summary {
                     return TimelineRow::Summary(TimelineSummary {
                         id: f.id,
@@ -927,6 +940,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
                         error_code,
                         warning,
                         note,
+                        notice,
                         suppressed: f.suppressed.then_some(true),
                         rolled_back: (i >= marker).then_some(true),
                     });
@@ -941,6 +955,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
                     error_code,
                     warning,
                     note,
+                    notice,
                     ms: r.map(|r| r.ms),
                 })
             })
@@ -1141,6 +1156,49 @@ fn classify_points(s: &mut Session, p: &Value) -> Result<Value> {
     reply(cmd, ClassifyPointsResult { body: b.name.clone(), results, param_warnings: Vec::new() })
 }
 
+fn distance_to_body(s: &mut Session, p: &Value) -> Result<Value> {
+    use solidcraft_kernel::{Members, PointClass, point_closest};
+
+    let cmd = "inspect.distance_to_body";
+    let args: DistanceToBodyParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    if args.body.is_empty() || args.body.len() > 512 {
+        return Err(bad(cmd, "`body` must be a name of 1 to 512 bytes"));
+    }
+    let st = s.world_state()?;
+    let b = st.body(&args.body).ok_or_else(|| bad(cmd, format!("no body `{}`", args.body)))?;
+    let body = &b.body;
+    if body.is_mesh() || !encloses_volume(body) || body.face_count() == 0 {
+        return Err(bad(cmd, "signed distance requires a closed exact body with faces"));
+    }
+    let points: Vec<Vec3> = args.points.iter().map(|p| p.0).collect();
+    let classes = body.classify_points(&points)?;
+    if classes.len() != points.len() {
+        return Err(EngineError::Other(format!("{cmd}: point classification gave the wrong number of answers")));
+    }
+    // Measure against the boundary even in material, where distance to the solid itself is zero.
+    let faces: Vec<usize> = (0..body.face_count()).collect();
+    let names = solidcraft_doc::naming::face_names(b);
+    let mut results = Vec::with_capacity(points.len());
+    for (point, class) in points.into_iter().zip(classes) {
+        let hit = point_closest(point, body, Members::Faces(&faces))?
+            .filter(|hit| hit.exact && hit.distance.is_finite() && hit.distance >= 0.0 && hit.to.is_finite())
+            .ok_or_else(|| bad(cmd, "could not measure an exact distance to the body"))?;
+        let face = body
+            .face_at_point(hit.to)?
+            .and_then(|index| names.get(index))
+            .filter(|name| !name.is_empty())
+            .cloned()
+            .ok_or_else(|| bad(cmd, "could not identify a named face at the closest point"))?;
+        let distance_mm = match class {
+            PointClass::Inside => -hit.distance,
+            PointClass::Outside => hit.distance,
+            PointClass::OnBoundary => 0.0,
+        };
+        results.push(BodyDistance { distance_mm, closest: hit.to.into(), face });
+    }
+    reply(cmd, DistanceToBodyResult { body: b.name.clone(), results, param_warnings: Vec::new() })
+}
+
 fn model_faces(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.world_state()?;
     let b = body_of(&st, p, "model.faces")?;
@@ -1219,8 +1277,10 @@ fn surface_fields(kind: FaceSurfaceKind) -> SurfaceFields {
         FaceSurfaceKind::Analytic(FaceSurface::Sphere { center, radius }) => {
             SurfaceFields { sphere: Some(FaceSphere { center: center.into(), radius }), ..only(SurfaceType::Sphere) }
         }
+        // A lemon's ring radius is negative in the kernel (#34092); the reply's is more than 0, its
+        // tube then wider than its ring.
         FaceSurfaceKind::Analytic(FaceSurface::Torus { center, axis, major, minor }) => SurfaceFields {
-            torus: Some(FaceTorus { center: center.into(), axis: Vec3::from(axis).into(), major, minor }),
+            torus: Some(FaceTorus { center: center.into(), axis: Vec3::from(axis).into(), major: major.abs(), minor }),
             ..only(SurfaceType::Torus)
         },
         FaceSurfaceKind::Spline => only(SurfaceType::Spline),

@@ -640,7 +640,7 @@ fn move_and_hole_recall_rebuild_the_inputs_of_the_remembered_mode() {
     remember(&mut h.app, &rotate);
     let recalled = Dialog::for_command(&h.app, "solid.move").unwrap();
     let labels: Vec<&str> = recalled.inputs.iter().map(|i| i.label).collect();
-    assert!(labels.contains(&"Axis") && !labels.contains(&"Pivot"), "{labels:?}");
+    assert_eq!(labels, ["Selection", "Axis", "Pivot"], "Rotate's own inputs: its Pivot is the optional one");
 
     let mut hole = Dialog::for_command(&h.app, "solid.hole").unwrap();
     if let Kind::Hole { opts, .. } = &mut hole.kind {
@@ -1360,6 +1360,54 @@ fn rectangular_pattern_takes_features_from_every_history_layout() {
         let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
         assert_eq!(commands[0].1["features"], json!(["Cylinder1"]), "{dock}: the command receives the chosen feature");
     }
+}
+
+/// #32080: Object Type Faces in Rectangular Pattern sends the picked faces and their body, Path
+/// offers no Faces, and Edit Feature shows the picks again.
+#[test]
+fn a_rectangular_pattern_takes_picked_faces_and_edits_them() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 120, "width": 120, "height": 10, "center": [0, 0, 5], "body_name": "Plate"})).unwrap();
+    h.app.run("solid.cylinder", json!({"base": [40, 0, 6], "radius": 3, "height": 4, "operation": "cut"})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    h.app.start("solid.pattern.rectangular");
+    h.frames(4);
+    mirror_object_type(&mut h, "Faces");
+    let d = h.app.dialog.as_mut().unwrap();
+    assert_eq!(d.inputs[0].label, "Faces");
+    assert!(d.pattern_reference_input(0).is_none());
+    let wall = crate::dialogs::face_sel(&h.app.session, Vec3::new(43.0, 0.0, 8.0)).unwrap();
+    d.inputs[0].items = vec![wall];
+    d.inputs[1].items = vec![Sel::Axis { name: "Y".into(), feature: None }];
+    let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(commands[0].1["body"], json!("Plate"), "{commands:?}");
+    assert_eq!(commands[0].1["faces"].as_array().map(Vec::len), Some(1), "{commands:?}");
+    assert!(commands[0].1.get("bodies").is_none(), "{commands:?}");
+    for (command, params) in commands {
+        h.app.run(&command, params).unwrap();
+    }
+    let id = h.app.session.doc.features.last().unwrap().id;
+    h.app.dialog = None;
+    h.app.edit_feature(id);
+    h.frames(4);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(d.pattern_uses_faces());
+    assert_eq!(d.inputs[0].items.len(), 1, "{:?}", d.inputs[0].items);
+    let commands = apply_commands(&h.app, d).unwrap();
+    assert_eq!(commands.last().and_then(|(_, p)| p["params"]["faces"].as_array()).map(Vec::len), Some(1), "{commands:?}");
+    for (command, params) in commands {
+        h.app.run(&command, params).unwrap();
+    }
+
+    h.app.dialog = None;
+    h.app.start("solid.pattern.rectangular");
+    h.frames(4);
+    mirror_object_type(&mut h, "Faces");
+    h.step(&json!({"click": {"handle": "dialog:Type"}})).unwrap();
+    h.step(&json!({"click": {"handle": "dialog:Type:Path"}})).unwrap();
+    h.frames(4);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs[0].label, "Objects", "a path pattern copies no faces");
 }
 
 /// #13170: with the History in the Browser, a click on one of its feature rows goes to the open
@@ -3450,6 +3498,23 @@ fn transform_face_accepts_a_curved_display_pick_and_disables_ok_for_invalid_fiel
         h.frames(3);
         assert_eq!(scenario::count_of("dialog:ok:enabled"), Some(0.0), "{invalid}");
     }
+}
+
+/// #33734: a face of a mesh body in the Transform Face dialog gets a message that names the body
+/// and Convert Mesh, not one that asks for another point.
+#[test]
+fn transform_face_on_a_mesh_body_names_convert_mesh() {
+    let mut h = crate::preselect_tests::mesh_conversion_harness();
+    h.app.start("solid.transform_face");
+    h.frames(3);
+    let point = Vec3::new(5.0, 10.0, 30.0);
+    let d = h.app.dialog.as_mut().unwrap();
+    d.pick(&h.app.session, Sel::Face { body: "Mesh".into(), index: 0, point });
+    h.frames(3);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs[0].items.len(), 1, "the dialog takes the mesh face that was clicked");
+    assert_eq!(apply_commands(&h.app, d).unwrap_err(), "Mesh is a mesh body. Use Convert Mesh to make it a solid first.");
+    assert_eq!(scenario::count_of("dialog:ok:enabled"), Some(0.0));
 }
 
 #[test]

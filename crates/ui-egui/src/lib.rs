@@ -2583,11 +2583,7 @@ impl SolveApp {
         selected_before: Vec<solidcraft_engine::Sel>,
         r: Result<Value, String>,
     ) -> Result<Value, String> {
-        // An Undo offered by the last toast is stale once another command changed the design.
-        if self.status_undo && revision != self.session.revision {
-            self.status_undo = false;
-            self.status = None;
-        }
+        self.drop_stale_undo(revision);
         let done = self.command_completed_with_params(id, Some(params), r);
         if done.is_ok()
             && id == "view.navigate"
@@ -2631,6 +2627,15 @@ impl SolveApp {
             }
         }
         done
+    }
+
+    /// An Undo offered by the last toast is stale once another command changed the design, which
+    /// stood at `revision` before it.
+    pub(crate) fn drop_stale_undo(&mut self, revision: u64) {
+        if self.status_undo && revision != self.session.revision {
+            self.status_undo = false;
+            self.status = None;
+        }
     }
 
     /// Host effects shared by directly executed and already evaluated commands.
@@ -2724,7 +2729,14 @@ impl SolveApp {
             forms_prototype::command_completed(self, id);
             if matches!(
                 id,
-                "form.prototype.create" | "form.edit" | "form.repair" | "form.surface" | "form.pipe" | "form.blend.import" | "form.edit_face"
+                "form.prototype.create"
+                    | "form.edit"
+                    | "form.repair"
+                    | "form.surface"
+                    | "form.pipe"
+                    | "form.extrude"
+                    | "form.blend.import"
+                    | "form.edit_face"
             ) {
                 forms_prototype::opened(self);
             }
@@ -4327,8 +4339,8 @@ impl SolveApp {
         {
             self.last_command = Some((spec.id.to_string(), spec.label.to_string()));
         }
-        if matches!(id, "form.pipe" | "form.surface") {
-            forms_prototype::start_source(self, id == "form.pipe");
+        if matches!(id, "form.pipe" | "form.extrude" | "form.surface") {
+            forms_prototype::start_source(self, id);
             return;
         }
         if id == "form.edit_face" {
@@ -4585,7 +4597,7 @@ impl SolveApp {
 
     /// Does starting `id` open a tool or a dialog?
     pub(crate) fn interactive(&self, id: &str) -> bool {
-        matches!(id, "form.prototype.create" | "form.pipe" | "form.surface")
+        matches!(id, "form.prototype.create" | "form.pipe" | "form.extrude" | "form.surface")
             || tools::Tool::for_command(id).is_some()
             || dialogs::Dialog::for_command(self, id).is_some()
     }
@@ -6187,6 +6199,7 @@ impl SolveApp {
     pub fn logic(&mut self, ctx: &egui::Context) {
         // The frame starts first: a frame stuck anywhere in its logic is written down (#32464).
         frame_watch::begin(self);
+        prefs::level_key::track(self, ctx);
         let fresh_input = take_fresh_pass_input(ctx);
         self.control_click.enabled = ctx.os() == egui::os::OperatingSystem::Mac;
         pattern_skip::update(self, ctx);
@@ -6362,6 +6375,8 @@ impl SolveApp {
 
     /// Input for another viewport of the same app. Shared jobs are serviced by the root window.
     pub(crate) fn view_window_logic(&mut self, ctx: &egui::Context) {
+        // The Keep level key is read in the window that has the keyboard (#29141).
+        prefs::level_key::track(self, ctx);
         let fresh_input = take_fresh_pass_input(ctx);
         let _language = solidcraft_ui_text::scope(&self.preferences.language);
         self.now = ctx.input(|i| i.time);

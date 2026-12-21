@@ -639,6 +639,9 @@ pub struct ViewportState {
     /// Set when a mouse orbit drag starts: whether the `roll_key` was held, so the drag rolls the
     /// view about the line of sight until it ends (#22691). None between drags.
     pub(crate) orbit_roll: Option<bool>,
+    /// Each frame of a mouse orbit drag: whether the `level_key` is held now, so a free orbit
+    /// turns about the world's up axis and keeps the horizon level while it is (#29141).
+    pub(crate) orbit_level: bool,
     pub build_ms: f64,
     /// Adaptive supersampling (#1288) and ambient occlusion while moving (#7165): the view drawn
     /// last (its view-projection and pixels) and since when it has held still (app time, s).
@@ -7334,7 +7337,10 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         let visible = solidcraft_engine::view::SketchPointVisibility::new(&ss.sketch);
         if dialog_accepts_3d_curve_points(app) && !ss.sketch.view.hide_points {
             for wire in ss.sketch.wires.iter().filter(|w| w.ink_diameter.is_none()) {
-                if wire_nodes || (move_points && wire.fit.len() == 1) {
+                if wire_nodes
+                    || (Some(sid) == app.session.active_sketch && active_tool.is_none_or(|t| crate::tools::takes_drawn_3d_point(t.cmd)))
+                    || (move_points && wire.fit.len() == 1)
+                {
                     for (index, at) in wire.fit.iter().enumerate() {
                         if let Some(sp) = proj.to_screen(*at) {
                             let dd = sp.distance(pos) - if crate::sketch_view::active_sketch(app) == Some(sid) { 2.0 } else { 0.0 };
@@ -13420,7 +13426,11 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 let group_glyph = sketch_group_glyph_at(app, p, cand.as_ref().map(|c| &c.0));
                 if crate::sketch_text_handles::over(app, &proj, p) || crate::plane_resize::over(app, &proj, p) {
                     // A text's resize or rotation handle, or a plane's: it stays selected.
-                } else if !crate::sketch3d::click(app, &proj, p) {
+                } else if !crate::sketch3d::click(app, &proj, p)
+                    // A drawn point retains its movement controls and also takes the shared
+                    // selection path, just as a planar point does.
+                    || matches!(cand.as_ref().map(|c| &c.0), Some(Hit::SketchPoint3d { .. }))
+                {
                     match annotation {
                         Some(sel) => select(app, Some(sel), add || pen_select, allow_toggle || pen_select),
                         // A group's glyph selects its members, as its Browser row does.
@@ -14083,6 +14093,11 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 // Captured handle motion is handled below, including the release frame.
             } else if crate::joint_drag::active(app) {
                 crate::joint_drag::to(app, &proj, p);
+                // A frame that stopped short of the pointer on its contact checks: the next goes on
+                // at once, with the pointer where it is.
+                if crate::joint_drag::behind(app) {
+                    ui.ctx().request_repaint();
+                }
                 // The rest of the frame (its overlays) reads the world shown: from the drag's
                 // first frame on, the one it began on, not the frame's placed again.
                 joint_motions::follow(app);
@@ -15614,6 +15629,8 @@ fn hover_highlight(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
                         crate::tools::paint_sketch_path(part, mode, phase, painter, proj, Stroke::new(3.0, col));
                     }
                 }
+            } else if let Some(w) = st.sketch(*sketch).and_then(|ss| ss.sketch.wire_index(id).and_then(|i| ss.sketch.wires.get(i))) {
+                crate::tools::paint_sketch_path(&w.pts, 0, 0.0, painter, proj, Stroke::new(3.0, col));
             }
         }
         Some(Hit::SketchMidpoint { sketch, at, .. }) => {
@@ -16007,6 +16024,14 @@ fn overlays(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         }
     }
     for item in &app.session.selection {
+        if let Sel::SketchPoint { id } = item
+            && let Some(sid) = app.session.active_sketch
+            && let Some(ss) = st.sketch(sid)
+            && let Some(point) = crate::sketch_tools::selected_wire_point(&ss.sketch, sid, id).and_then(|p| ss.sketch.wire_point_at(&p))
+            && let Some(pos) = proj.to_screen(point)
+        {
+            crate::tools::highlight_point(painter, pos);
+        }
         if let Sel::ExternalSketchPoint { sketch, id } = item
             && let Some(ss) = st.sketch(*sketch)
             && let Some(point) = ss.sketch.resolve_point(id).and_then(|i| ss.sketch.point(i))

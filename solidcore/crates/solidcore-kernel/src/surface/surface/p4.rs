@@ -2208,15 +2208,32 @@ pub fn classify_curve_surface_xsect_point_with(
         only_upper_half: true,
         non_zero_tangents: false, // exact tangent values
     };
-    let m = surface.evaluate(k, current_uv, 2, 2, flags)?;
     let mut pvv = [[Vec3::UNDEF; 3]; 3];
-    for (i, row) in pvv.iter_mut().enumerate() {
-        for (j, slot) in row.iter_mut().enumerate() {
-            if i + j <= 2 {
-                *slot =
-                    m.get(i).and_then(|r| r.get(j)).copied().ok_or_else(|| {
+    let mut fast = [[Vec3::ZERO; 3]; 3];
+    if surface.second_partials_fast_into(
+        k,
+        current_uv,
+        flags.u_side,
+        flags.v_side,
+        false,
+        &mut fast,
+    )? {
+        for (i, (row, fast_row)) in pvv.iter_mut().zip(&fast).enumerate() {
+            for (j, (slot, value)) in row.iter_mut().zip(fast_row).enumerate() {
+                if i + j <= 2 {
+                    *slot = *value;
+                }
+            }
+        }
+    } else {
+        let m = surface.evaluate(k, current_uv, 2, 2, flags)?;
+        for (i, row) in pvv.iter_mut().enumerate() {
+            for (j, slot) in row.iter_mut().enumerate() {
+                if i + j <= 2 {
+                    *slot = m.get(i).and_then(|r| r.get(j)).copied().ok_or_else(|| {
                         SolidError::invalid_input(OP_CLASSIFY, "short evaluation")
                     })?;
+                }
             }
         }
     }
