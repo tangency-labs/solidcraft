@@ -88,6 +88,50 @@ fn conversion_keeps_the_mesh_when_not_replacing() {
     assert!(!s.doc.to_json().contains("keep_mesh"));
 }
 
+/// A solid added beside a kept mesh shows where the mesh does: the mesh's placement is carried
+/// into it, warm, after reopening and after the mesh is moved again; a placement of the solid's
+/// own wins.
+#[test]
+fn conversion_beside_a_placed_mesh_keeps_its_placement() {
+    let path = std::env::temp_dir().join(format!("solidcraft-convert-placed-{}.stl", std::process::id()));
+    let mut source = subdivided_box();
+    run(&mut source, "file.save_mesh", json!({"path": path}));
+    let mut s = Session::default();
+    run(&mut s, "file.insert_mesh", json!({"path": path, "name": "Scan"}));
+    let mesh = s.model.state().bodies[0].name.clone();
+    let place = |s: &mut Session, name: &str, x: f64| {
+        s.doc_mut().body_offsets.insert(name.to_string(), solidcraft_doc::rigid(Vec3::new(x, 3.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0));
+        s.refresh();
+    };
+    place(&mut s, &mesh, 7.0);
+    let bounds = |s: &Session, name: &str| {
+        let world = s.world_state().unwrap();
+        world.bodies.iter().find(|b| b.definition_name() == name).unwrap().mesh().bounds()
+    };
+    let origin = bounds(&s, &mesh).min.x - 7.0;
+    run(&mut s, "mesh.convert", json!({"body": mesh, "replace_source": false}));
+    let solid = s.model.state().bodies.iter().find(|b| b.name != mesh).unwrap().name.clone();
+    // `dx`: how far the solid is expected to sit along x from the mesh.
+    let check = |s: &Session, mesh_x: f64, dx: f64| {
+        let (m, b) = (bounds(s, &mesh), bounds(s, &solid));
+        assert!((m.min.x - mesh_x).abs() < 1e-6, "mesh at {m:?}");
+        for (a, b) in [(m.min, b.min), (m.max, b.max)] {
+            assert!((a.x + dx - b.x).abs() < 1e-6, "mesh {a:?}, solid {b:?}");
+            assert!((a.y - b.y).abs() < 1e-6 && (a.z - b.z).abs() < 1e-6, "mesh {a:?}, solid {b:?}");
+        }
+    };
+    check(&s, origin + 7.0, 0.0);
+    check(&Session::new(Document::from_json(&s.doc.to_json()).unwrap()), origin + 7.0, 0.0);
+    // A warm evaluation follows the mesh when it is moved again.
+    place(&mut s, &mesh, 9.0);
+    check(&s, origin + 9.0, 0.0);
+    // A placement of the solid's own wins, rather than being composed with the mesh's.
+    place(&mut s, &solid, 20.0);
+    check(&s, origin + 9.0, 11.0);
+    check(&Session::new(Document::from_json(&s.doc.to_json()).unwrap()), origin + 9.0, 11.0);
+    std::fs::remove_file(path).unwrap();
+}
+
 #[test]
 fn reduction_rejects_invalid_and_unreachable_requests_atomically() {
     let mut s = subdivided_box();
