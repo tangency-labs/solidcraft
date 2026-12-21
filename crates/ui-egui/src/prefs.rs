@@ -2174,6 +2174,8 @@ impl Snapshot {
         // Saved thread sizes are saved from the Thread and Hole dialogs, not this one: Cancel
         // keeps a size saved while it was open.
         let thread_sizes = std::mem::take(&mut app.preferences.thread_sizes);
+        // The Drawn name Add Drawing Revision remembers is written outside the dialog: Cancel keeps it.
+        let revision_drawn_last = std::mem::take(&mut app.preferences.revision_drawn_last);
         let library_favorites = std::mem::take(&mut app.preferences.library_favorites);
         let library_recent = std::mem::take(&mut app.preferences.library_recent);
         app.preferences = self.prefs;
@@ -2185,6 +2187,7 @@ impl Snapshot {
         app.preferences.library_places = library_places;
         app.preferences.my_library_folder = my_library_folder;
         app.preferences.thread_sizes = thread_sizes;
+        app.preferences.revision_drawn_last = revision_drawn_last;
         app.preferences.library_favorites = library_favorites;
         app.preferences.library_recent = library_recent;
         app.plugin_themes.signature = None;
@@ -2267,6 +2270,7 @@ impl Snapshot {
             held.library_places.clone_from(&app.preferences.library_places);
             held.my_library_folder.clone_from(&app.preferences.my_library_folder);
             held.thread_sizes.clone_from(&app.preferences.thread_sizes);
+            held.revision_drawn_last.clone_from(&app.preferences.revision_drawn_last);
             held.library_favorites.clone_from(&app.preferences.library_favorites);
             held.library_recent.clone_from(&app.preferences.library_recent);
             held == app.preferences
@@ -2313,6 +2317,7 @@ pub(crate) fn held_overlay(app: &SolveApp) -> Option<serde_json::Map<String, ser
     prefs.library_places.clone_from(&app.preferences.library_places);
     prefs.my_library_folder.clone_from(&app.preferences.my_library_folder);
     prefs.thread_sizes.clone_from(&app.preferences.thread_sizes);
+    prefs.revision_drawn_last.clone_from(&app.preferences.revision_drawn_last);
     prefs.library_favorites.clone_from(&app.preferences.library_favorites);
     prefs.library_recent.clone_from(&app.preferences.library_recent);
     let mut shortcut_box = app.sbox.prefs();
@@ -3564,8 +3569,11 @@ fn space_mouse_section(app: &mut SolveApp, ui: &mut egui::Ui) {
 /// A device's own app on this computer driving the view (the navigation bridge): on or off, its
 /// port, and whether an app is connected. Part of the 3D mouse Advanced section.
 fn nav_bridge(app: &mut SolveApp, ui: &mut egui::Ui) {
-    let (label, tip, port) =
-        (tr!(app, "ui.nav_bridge").to_owned(), tr!(app, "ui.nav_bridge_tip").to_owned(), tr!(app, "ui.nav_bridge_port").to_owned());
+    let (label, tip, port) = (
+        tr!(app, "ui.nav_bridge").to_owned(),
+        format!("{} {}", tr!(app, "ui.nav_bridge_tip"), tr!(app, "ui.nav_bridge_tip_state")),
+        tr!(app, "ui.nav_bridge_port").to_owned(),
+    );
     let status = match (&app.space_mouse.bridge, app.preferences.nav_bridge_enabled) {
         (_, false) => None,
         (Some(name), true) => Some((format!("{} · {name}", tr!(app, "ui.nav_bridge_connected")), false)),
@@ -6393,6 +6401,21 @@ mod tests {
             h.call("ui.prefs", json!({"button": button}));
             assert_eq!(h.app.preferences.library_open, button == "ok");
         }
+    }
+
+    /// The Drawn name Add Drawing Revision remembers is written outside Preferences: one written
+    /// while Preferences is open stays when it is cancelled, and a save while it is open writes it.
+    #[test]
+    fn cancel_keeps_the_drawn_name_remembered_while_preferences_is_open() {
+        use serde_json::json;
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.prefs", json!({"open": "Layout"}));
+        h.frames(2);
+        h.app.preferences.revision_drawn_last = "R. Brown".into();
+        let held = super::held_overlay(&h.app).expect("Preferences is open");
+        assert_eq!(held["preferences"]["revision_drawn_last"], json!("R. Brown"), "a save while it is open writes the name");
+        h.call("ui.prefs", json!({"button": "cancel"}));
+        assert_eq!(h.app.preferences.revision_drawn_last, "R. Brown");
     }
 
     #[test]
