@@ -100,8 +100,10 @@ use solidcore::topology::topology_traverser::Marks;
 use solidcore::topology::{edge, vertex, EdgeId, FaceId, VertexId};
 use solidcore::{Brep, EntityRef, Kernel, SolidError, Vec3};
 
-use crate::body::{finish, finish_under, Body, Contract, Expect, FinishJudge, Proof};
-use crate::error::status;
+use crate::body::{
+    finish, finish_under, judged_between_calls, Body, Contract, Expect, FinishJudge, Proof,
+};
+use crate::error::{reads_alike, status};
 use crate::session::{answer, measure_body, read_body, with_body};
 use crate::tangent::Chain;
 use crate::{Error, FitKind, Result, RoomReason, Unblendable};
@@ -3460,7 +3462,18 @@ fn blend_impl_tried(
     // grid point next under the estimate: that check can refuse a knife-edge just under the
     // bound (a corner piece thinner than about 1e-4) where the next grid size passes it. Three
     // blends more for a refusal at most, never a search.
-    let mut sizes_tried: Vec<f64> = under_the_bound.into_iter().chain([estimate]).collect();
+    // A size that reads as the size asked to six decimals, which is how an application words it
+    // ("5" for 4.9999999), would offer the size just refused: it is not named, and where neither
+    // is any other the grid point next under the size asked is built instead.
+    let is_smaller = |size: &f64| *size < asked && !reads_alike(*size, asked);
+    let mut sizes_tried: Vec<f64> = under_the_bound
+        .into_iter()
+        .chain([estimate])
+        .filter(is_smaller)
+        .collect();
+    if sizes_tried.is_empty() {
+        sizes_tried.extend(candidate_under(asked, asked, 0.0).filter(is_smaller));
+    }
     let mut kept_refused = false;
     let mut next = 0;
     while let Some(&size) = sizes_tried.get(next) {
@@ -3495,11 +3508,13 @@ fn blend_impl_tried(
             // (`BlendOptions::judge`), its verdict on this build decides too. The blend itself
             // takes a judge's pass and leaves a fail to the level-2 check, so a size whose
             // build the caller's own check refuses would otherwise be named (#31451: 4.999943
-            // offered, then refused by the application's check)
+            // offered, then refused by the application's check). It is asked apart from this
+            // thread, as the blend asks it: its own calls would take the refusal's code.
             Ok(_) => {
-                let kept_fails = options
-                    .judge
-                    .is_some_and(|judge| (judge.0)(copy) == Some(false));
+                let kept_fails = match options.judge {
+                    Some(judge) => judged_between_calls(copy, judge)? == Some(false),
+                    None => false,
+                };
                 if !kept_fails {
                     return Err(too_large(size, true));
                 }

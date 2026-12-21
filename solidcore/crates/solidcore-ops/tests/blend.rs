@@ -742,6 +742,56 @@ fn a_finish_judge_runs_as_the_blend_runs_and_never_refuses_a_valid_result() {
     assert_eq!(b.counts().unwrap()[0], 6, "the body as it was");
 }
 
+/// tangency-labs/solidcraft#31451: a refused round's size is judged as the caller keeps its build,
+/// and the refusal is the blend's still. A wall 30 x 2 x 10, both its top edges rounded 1.5: the
+/// two rounds overlap on the 2 wide top, where each has 1 by hand: the size named builds and is
+/// under the 1.5 asked (the kernel names 1 to within the part's tolerance). A judge that takes
+/// this thread's failure code, and one that panics, leave the code of the kernel's refusal, and
+/// cannot say, so the size that builds is named.
+#[test]
+fn a_judge_of_the_size_named_leaves_the_refusal_as_it_was() {
+    use solidcore_ops::body::FinishJudge;
+    use solidcore_ops::session::take_failure_code;
+    use solidcore_ops::FailureCode;
+
+    #[allow(clippy::needless_pass_by_value, clippy::unnecessary_wraps)]
+    fn takes_the_code(_: Body) -> Option<bool> {
+        let _ = take_failure_code();
+        None
+    }
+    #[allow(clippy::needless_pass_by_value, clippy::unnecessary_wraps)]
+    fn panics(_: Body) -> Option<bool> {
+        panic!("a judge that panics")
+    }
+    for judge in [takes_the_code as fn(Body) -> Option<bool>, panics] {
+        let wall = make_box([0.0; 3], [30.0, 2.0, 10.0]).unwrap();
+        let top = solidcore_ops::pick::edges(&wall, &[[15.0, 0.0, 10.0], [15.0, 2.0, 10.0]], 1e-3)
+            .unwrap()
+            .unwrap();
+        let options = BlendOptions {
+            judge: Some(FinishJudge(judge)),
+            ..BlendOptions::default()
+        };
+        let _ = take_failure_code();
+        let refused = blend_with(
+            &wall,
+            Blend::Round,
+            &top,
+            &[1.5; 2],
+            &[],
+            Corners::Filled,
+            options,
+        )
+        .unwrap_err();
+        let code = take_failure_code().unwrap();
+        assert_ne!(code.kind, FailureCode::OPS, "the kernel's refusal: {code}");
+        let Error::TooLarge { size, builds, .. } = refused else {
+            panic!("{refused:?}")
+        };
+        assert!(builds && size > 0.0 && size < 1.5, "{size}, {builds}");
+    }
+}
+
 #[test]
 fn unequal_upright_and_bottom_rounds_close_all_four_corners() {
     use solidcore_ops::continuity::ContinuityTolerances;
