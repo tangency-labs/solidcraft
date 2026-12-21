@@ -686,6 +686,10 @@ fn evaluate_1st_derivatives(
     Ok((du, dv))
 }
 
+fn surface_derivative_limit(point: Vec3) -> f64 {
+    crate::surface::surface::p2::derivative_limit(point)
+}
+
 /// `SmCurve::LocalCurveIntersect(domain, other, other_domain, tol, guess, other_guess,
 /// ..)`: whether an intersection was found and its parameter on `rail` (the status is
 /// ignored upstream: a failure is no intersection; `Unported` is propagated).
@@ -1728,7 +1732,7 @@ impl BSplineSurface {
             .map_err(SolidError::nurbs_routine(OP))?;
         let [[p, sv], [su, _]] = sd;
         if non_zero_tangents {
-            let deriv_lim = crate::surface::surface::p2::derivative_limit(p);
+            let deriv_lim = surface_derivative_limit(p);
             if su.length() < deriv_lim || sv.length() < deriv_lim {
                 let m = self.evaluate(uv, 1, 1, flags)?;
                 let at = |i: usize, j: usize| {
@@ -1801,7 +1805,7 @@ impl BSplineSurface {
             .map_err(SolidError::nurbs_routine(OP))?;
         if non_zero_tangents {
             let [[p, sv, _], [su, _, _], [_, _, _]] = *out;
-            let deriv_lim = crate::surface::surface::p2::derivative_limit(p);
+            let deriv_lim = surface_derivative_limit(p);
             if su.length() < deriv_lim || sv.length() < deriv_lim {
                 let m = self.evaluate(uv, 2, 2, flags)?;
                 return copy_from(&m, out);
@@ -1980,7 +1984,7 @@ impl BSplineSurface {
             let orig_du_len = orig_du.length();
             let orig_dv_len = orig_dv.length();
 
-            let deriv_lim = crate::surface::surface::p2::derivative_limit(orig_pnt);
+            let deriv_lim = surface_derivative_limit(orig_pnt);
 
             // test
             let zero_du = orig_du_len < deriv_lim;
