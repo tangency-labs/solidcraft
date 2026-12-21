@@ -10092,6 +10092,10 @@ mod tests {
                     Err(e) if !e.to_string().contains("`Box` is a solid") => wrong.push(format!("{form} (inch: {inch}): {e}")),
                     Err(_) => {}
                 }
+                // A refusal leaves no feature behind: counted before the cleanup below undoes any.
+                if s.doc.features.len() != features {
+                    wrong.push(format!("{form} (inch: {inch}): left {} feature(s) in the design", s.doc.features.len().abs_diff(features)));
+                }
                 while s.doc.features.len() > features {
                     run(&mut s, "edit.undo", json!({}));
                 }
