@@ -1783,3 +1783,38 @@ fn a_freeform_face_that_has_the_angle_is_kept_as_it_is() {
     let (after, ..) = measure(&mut s);
     assert!((after - (block + loft)).abs() < 1e-3 * after, "{after} against {}, {before} before", block + loft);
 }
+
+/// A loft alone, between ellipses 30 × 20 at z = 0 and (30 + `w`) × (20 + `w`) at z = 40: a body
+/// whose only side is one freeform face, with two flat ends ([`block_and_loft`] without the
+/// block). Parted on XY it stands on the plane (a flat back).
+fn loft_alone(w: f64) -> Session {
+    let mut s = Session::default();
+    for (name, z, a, b) in [("Low", 0.0, 30.0, 20.0), ("High", 40.0, 30.0 + w, 20.0 + w)] {
+        run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [a, 0], "minor_radius": b}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Low"}, {"sketch": "High"}], "name": "Loft1", "body_name": "Part"}));
+    s
+}
+
+/// #35612 (QA, 12-21): a body whose only side is freeform has no wall to draft, but its face is
+/// judged as on a body with walls, not refused up front as one "drafted before": narrowing 3° at
+/// 2° it's kept as it is (nothing to draft, the body unchanged); as a 0° wall it's a freeform face
+/// with too little draft; leaning back 0.02° it's an undercut.
+#[test]
+fn a_body_whose_only_side_is_freeform_is_judged_not_refused_up_front() {
+    let mut s = loft_alone(-40.0 * t(3.0));
+    let (before, ..) = measure(&mut s);
+    let r = run(&mut s, "solid.parting_draft", json!({"plane": "XY", "angle": 2}));
+    assert!(listed(&r, "kept_taper").iter().any(|n| n.starts_with("F3:side")), "{r}");
+    assert!(listed(&r, "drafted").is_empty(), "{r}");
+    let (after, ..) = measure(&mut s);
+    assert!((after - before).abs() < 1e-6 * before, "{after} against {before}");
+    let mut s = loft_alone(0.0);
+    let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 2})).expect_err("refused").to_string();
+    assert!(e.contains("freeform face") && !e.contains("drafted before"), "{e}");
+    let mut s = loft_alone(40.0 * t(0.02));
+    let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 2})).expect_err("refused").to_string();
+    assert!(e.contains("undercut") && !e.contains("drafted before"), "{e}");
+}

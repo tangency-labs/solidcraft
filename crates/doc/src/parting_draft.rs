@@ -1140,7 +1140,11 @@ pub(crate) fn evaluate(
     // and for naming its faces in a refusal.
     let pull = |side: f64| Pull { origin: pl.origin, direction: n * side, on_plane };
     let mb_facts = kernel::pull_side_facts(&mb.body, &pull(1.0))?;
-    if !mb_facts.iter().any(|f| f.lie == Lie::Along) {
+    // A freeform face (a loft's, a sweep's or a Form's side) is judged with the others, side by
+    // side, even with no wall to draft beside it (#35612): it may have the angle already, have
+    // too little, or lean back, and the refusal below would say none of that.
+    let freeform = mb_facts.iter().any(|f| f.shape == Shape::Other && matches!(f.lie, Lie::Other | Lie::RoundAcross));
+    if !mb_facts.iter().any(|f| f.lie == Lie::Along) && !freeform {
         // A body drafted before has no planes left along the normal: say so rather than that
         // it has nothing that could be drafted.
         let leaning = mb_facts.iter().any(|f| matches!(f.lie, Lie::Other | Lie::RoundAcross));
