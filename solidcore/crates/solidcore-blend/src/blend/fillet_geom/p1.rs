@@ -1460,6 +1460,20 @@ pub struct FilletBrep {
     geoms: Vec<FilletGeom>,
     /// `m_bEditingEnabled`.
     editing_enabled: bool,
+    /// Not upstream: the knees of the end ribs built at tangent ends
+    /// ([`FilletBrep::note_end_rib_knee`]).
+    end_rib_knees: Vec<EndRibKnee>,
+}
+
+/// Not upstream: the knee of a round's end rib at a tangent end its end surface crosses at
+/// a small angle (`tangent_end_rib::TangentEndRib::knee`), as points of the rib, which the
+/// result's edge along the rib is found by once the fillet faces are in the target.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EndRibKnee {
+    /// The rib's tangent end.
+    pub tangent_end: Point3,
+    /// The rib's point where the knee ends.
+    pub at: Point3,
 }
 
 impl Default for FilletBrep {
@@ -1487,7 +1501,18 @@ impl FilletBrep {
             vertexuses: BTreeMap::new(),
             geoms: Vec::new(),
             editing_enabled: true,
+            end_rib_knees: Vec::new(),
         }
+    }
+
+    /// Not upstream: notes the knee of an end rib just built ([`EndRibKnee`]).
+    pub fn note_end_rib_knee(&mut self, knee: EndRibKnee) {
+        self.end_rib_knees.push(knee);
+    }
+
+    /// Not upstream: the knees noted ([`FilletBrep::note_end_rib_knee`]), taken out.
+    pub fn take_end_rib_knees(&mut self) -> Vec<EndRibKnee> {
+        std::mem::take(&mut self.end_rib_knees)
     }
 
     /// `m_bEditingEnabled`.
@@ -3301,8 +3326,16 @@ pub(crate) fn classify_face_point_in(
         return Ok(2);
     }
 
-    // If both succeeded, check gaps.
-    if success1 {
+    // SmTol::GetZoneTol3d(pOrigFace): the face's tolerance returned as an SmZoneTol3d,
+    // used for both faces
+    let tol = zone_tol3d(k, face2::tolerance(brep, orig_face)?);
+
+    // If both succeeded, check gaps. (not upstream: only a gap past the tolerance says the
+    // point is off a face. Below it the point lies on both surfaces, and the ratio of two
+    // gaps of rounding size says nothing: a point on the new face's boundary, dropped
+    // there within a trimmed domain that ends 1e-11 short of it, went to the other face,
+    // and its rail with it, #25836.)
+    if success1 && gap1.max(gap2) > tol {
         if gap2 > 0.0 && gap1 > gap2 * 20.0 {
             return Ok(2);
         }
@@ -3313,9 +3346,6 @@ pub(crate) fn classify_face_point_in(
 
     // If we're still here, we'll have to do the more expensive point-in-Face test.
     let guess_uv = if success1 { Some(uv1) } else { None };
-    // SmTol::GetZoneTol3d(pOrigFace): the face's tolerance returned as an SmZoneTol3d,
-    // used for both faces
-    let tol = zone_tol3d(k, face2::tolerance(brep, orig_face)?);
     let (class1, stat1) = point_3d_classify(
         k, brep, orig_face, pos, tol, true, guess_uv, false, None, true,
     )?;

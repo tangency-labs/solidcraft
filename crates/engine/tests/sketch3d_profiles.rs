@@ -107,3 +107,73 @@ fn a_missing_3d_profile_index_is_refused() {
     let err = s.execute("surface.patch", &json!({ "sketch": "S", "profiles_3d": [9] })).unwrap_err();
     assert!(err.to_string().contains("profile"), "{err}");
 }
+
+/// The one body's area and its kernel edge count.
+fn patched(s: &mut Session) -> (f64, u64) {
+    let m = run(s, "inspect.measure", json!({}));
+    let body = &m["bodies"][0];
+    (body["area_mm2"].as_f64().unwrap(), body["kernel"]["edges"].as_u64().unwrap())
+}
+
+/// A circle of radius 10 drawn as two exact 3D arcs was patched as the polygon of the arcs'
+/// display samples, 224 straight edges and 314.1181 mm² (#32991): the loop takes the arcs
+/// themselves, and the patch is the disc, 100π, bounded by the two arcs.
+#[test]
+fn a_circle_of_two_3d_arcs_patches_as_the_exact_disc() {
+    let disc = 100.0 * std::f64::consts::PI;
+    let mut s = crate::session();
+    run(&mut s, "sketch.create3d", json!({ "name": "A" }));
+    run(&mut s, "sketch.arc3d", json!({ "start": [10, 0, 0], "through": [0, 10, 0], "end": [-10, 0, 0] }));
+    run(&mut s, "sketch.arc3d", json!({ "start": [-10, 0, 0], "through": [0, -10, 0], "end": [10, 0, 0] }));
+    run(&mut s, "sketch.finish", json!({}));
+    let si = run(&mut s, "sketch.inspect", json!({ "sketch": "A" }));
+    let p3 = si["profiles_3d"].as_array().unwrap();
+    assert_eq!(p3.len(), 1, "{si}");
+    assert!((p3[0]["area_mm2"].as_f64().unwrap() - disc).abs() < 1e-9, "{si}");
+    run(&mut s, "surface.patch", json!({ "sketch": "A", "profiles_3d": [0], "body_name": "P" }));
+    let (area, edges) = patched(&mut s);
+    assert!((area - disc).abs() < 1e-9, "{area}");
+    assert_eq!(edges, 2, "the two arcs");
+}
+
+/// An exact arc closed by a 3D line, in a plane that is not the sketch's, drawn either way
+/// round and either way up: the half disc, 50π, bounded by the arc and the line.
+#[test]
+fn a_3d_arc_closed_by_a_line_patches_as_the_exact_half_disc() {
+    let half = 50.0 * std::f64::consts::PI;
+    // The arc from one end over `top` to the other, in the plane through the x axis and `top`.
+    for (from, top) in [(10.0, [0.0, 0.0, 10.0]), (-10.0, [0.0, 0.0, 10.0]), (10.0, [0.0, 6.0, -8.0]), (-10.0, [0.0, 6.0, -8.0])] {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create3d", json!({ "name": "H" }));
+        run(&mut s, "sketch.arc3d", json!({ "start": [from, 0, 0], "through": top, "end": [-from, 0, 0] }));
+        run(&mut s, "sketch.line3d", json!({ "points": [[-from, 0, 0], [from, 0, 0]] }));
+        run(&mut s, "sketch.finish", json!({}));
+        let si = run(&mut s, "sketch.inspect", json!({ "sketch": "H" }));
+        assert_eq!(si["profiles_3d"].as_array().unwrap().len(), 1, "from {from} over {top:?}: {si}");
+        run(&mut s, "surface.patch", json!({ "sketch": "H", "profiles_3d": [0] }));
+        let (area, edges) = patched(&mut s);
+        assert!((area - half).abs() < 1e-9, "from {from} over {top:?}: {area}");
+        assert_eq!(edges, 2, "from {from} over {top:?}: the arc and the line");
+    }
+}
+
+/// `arc-loop-patch-0.64.0.sc` was saved by the SolidCraft 0.64.0 release CLI from the two-arc
+/// circle above, patched as the polygon of the arcs' samples (#32991). Opened now, the rebuild
+/// says the patch came out differently and keeps it as saved; Undo shows it rebuilt, the disc.
+#[test]
+fn a_3d_arc_loop_patched_by_0_64_0_says_it_came_out_differently() {
+    let disc = 100.0 * std::f64::consts::PI;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/arc-loop-patch-0.64.0.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut opened, "doc.open", json!({ "path": path }));
+    let (saved, edges) = patched(&mut opened);
+    assert!((saved - 314.118_070_289_732).abs() < 1e-6 && edges == 224, "shown as 0.64.0 saved it at first: {saved}, {edges} edges");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("P came out differently"), "{said}");
+    let (kept, edges) = patched(&mut opened);
+    assert!((kept - saved).abs() < 1e-9 && edges == 224, "kept as saved: {kept}, {edges} edges");
+    run(&mut opened, "edit.undo", json!({}));
+    let (rebuilt, edges) = patched(&mut opened);
+    assert!((rebuilt - disc).abs() < 1e-9 && edges == 2, "{rebuilt}, {edges} edges");
+}
