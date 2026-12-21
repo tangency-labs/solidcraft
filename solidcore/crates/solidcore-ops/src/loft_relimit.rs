@@ -25,7 +25,7 @@ const MIN_POINTS_ON_WALL: usize = 2;
 const FIRST_STEPS: usize = 8;
 
 /// A section is read by steps half as long while a wall holds too few of its points, up to this
-/// many points of one section.
+/// many steps along a piece, and points of one section.
 const MAX_SECTION_POINTS: usize = 1 << 16;
 
 /// How far a section's line may stray from one parameter value, as a fraction of the wall's
@@ -158,9 +158,10 @@ fn wall_lines(sheet: &Brep, sample: &dyn Fn(usize) -> SectionPoints) -> Result<V
             return Ok(all);
         }
         let finer = steps.saturating_mul(2);
-        if sections
-            .iter()
-            .any(|s| s.len().saturating_mul(2) > MAX_SECTION_POINTS)
+        if finer > MAX_SECTION_POINTS
+            || sections
+                .iter()
+                .any(|s| s.len().saturating_mul(2) > MAX_SECTION_POINTS)
         {
             return Err(Error::Unsupported(
                 "a section that does not lie on a loft wall along one line of its surface",
