@@ -271,7 +271,7 @@ fn importer_icons_reach_ribbon_buttons_menus_and_dialogs_with_the_command_fallba
     }
     assert_eq!(ribbon_buttons(&h.app).iter().map(|b| b.icon.as_str()).collect::<Vec<_>>(), expected);
     let plugin_rows = rows(&h.app);
-    let menu_node = &plugin_rows[3];
+    let menu_node = &plugin_rows[4];
     assert!(!menu_node.children.is_empty(), "one submenu for these importer entries");
     let sub = &menu_node.children;
     let menu_icons: Vec<_> = sub.iter().map(|item| &*item.icon).collect();

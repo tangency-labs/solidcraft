@@ -11,8 +11,6 @@
 
 use std::path::{Path, PathBuf};
 
-use solidcraft_ui_text::tr;
-
 use crate::{SolveApp, ui_kit};
 
 /// Where `solidcraft://` links go, as far as the registry says.
@@ -70,7 +68,7 @@ pub fn program(command: &str) -> Option<PathBuf> {
         Some(rest) => rest.split_once('"')?.0,
         None => command.split_whitespace().next()?,
     };
-    (!exe.is_empty()).then(|| PathBuf::from(exe))
+    (!exe.is_empty() && !exe.contains('"')).then(|| PathBuf::from(exe))
 }
 
 /// How two program paths compare: Windows paths (a drive or a backslash) ignore case, the slash
@@ -227,7 +225,7 @@ impl Links {
 pub(crate) fn prefs_section(app: &mut SolveApp, ui: &mut egui::Ui) {
     if !app.workshop.links.registry.supported() {
         ui_kit::settings_section(ui, "workshop_links", tr!(app, "workshop.links_title"), |ui| {
-            ui_kit::settings_inline_note(ui, &tr!("workshop.links_package"));
+            ui_kit::settings_inline_note(ui, tr!("workshop.links_package"));
         });
         return;
     }
