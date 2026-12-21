@@ -1421,6 +1421,7 @@ fn loft_with_rails_by(sections: &[(Plane, Loop2)], joins: LoftJoins, rails: &[Ve
                 loft_shape::leaves(shape, first != 0)?,
                 loft_shape::ends(shape, first != 0)?,
                 !shape.connectors.is_empty(),
+                shape.align_circle_seams,
             )
         } else {
             crate::smlib_sweeps::loft(&pieces, first)
@@ -1582,7 +1583,16 @@ fn loft_regions_by(sections: &[(Plane, Region2)], joins: LoftJoins, shape: &Loft
         return Err(KernelError::Invalid("matching loft sections would create too many segments".into()));
     }
     let ends = loft_shape::ends(shape, reversed)?;
-    smlib_loft_regions_by(&outlines, &planes, &numbered, reversed, false, joins, (loft_shape::leaves(shape, reversed)?, ends))
+    smlib_loft_regions_by(
+        &outlines,
+        &planes,
+        &numbered,
+        reversed,
+        false,
+        joins,
+        (loft_shape::leaves(shape, reversed)?, ends),
+        shape.align_circle_seams,
+    )
 }
 
 /// [`loft_regions`] through SMLib's skin, which lofts a section's loops (its outline, then its
@@ -1592,7 +1602,8 @@ fn loft_regions_by(sections: &[(Plane, Region2)], joins: LoftJoins, shape: &Loft
 /// Every loop is re-split ([`resplit_numbered_loops`]) when `resplit`; `joins` as [`LoftJoins`]
 /// says. The matched loops can have more segments than [`MAX_SEGS`] a section, or than the smlib wrapper's
 /// `MAX_CURVES` in all, where the re-split ones (the largest section's count of each loop) do not: those are
-/// re-split. `leaves` are the ends as the loft is built ([`LoftShape`]).
+/// re-split. `leaves` are the ends as the loft is built ([`LoftShape`]); `align_circle_seams` as
+/// [`LoftShape::align_circle_seams`] says.
 #[allow(clippy::too_many_arguments)]
 fn smlib_loft_regions_by(
     outlines: &[(Plane, NumberedLoop)],
@@ -1602,6 +1613,7 @@ fn smlib_loft_regions_by(
     resplit: bool,
     joins: LoftJoins,
     (leaves, ends): ([solidcore_ops::sweep::LoftLeave; 2], [solidcore_ops::sweep::LoftEnd; 2]),
+    align_circle_seams: bool,
 ) -> Result<Body> {
     let mut sections: Vec<(Plane, Vec<crate::smlib_sweeps::Piece>)> =
         loft_pieces_of(&loft_numbered_runs(outlines, reversed, resplit, joins, Pins::default())?);
@@ -1631,11 +1643,11 @@ fn smlib_loft_regions_by(
         && (sections.iter().any(|(_, pieces)| pieces.len() > MAX_SEGS)
             || sections.iter().map(|(_, pieces)| pieces.len()).sum::<usize>() > solidcraft_smlib::sweeps::MAX_CURVES)
     {
-        return smlib_loft_regions_by(outlines, planes, numbered, reversed, true, joins, (leaves, ends));
+        return smlib_loft_regions_by(outlines, planes, numbered, reversed, true, joins, (leaves, ends), align_circle_seams);
     }
     let first = if reversed { sections.len().saturating_sub(1) } else { 0 };
     if joins.is_some() {
-        crate::smlib_sweeps::loft_joined(&sections, first, leaves, ends, false)
+        crate::smlib_sweeps::loft_joined(&sections, first, leaves, ends, false, align_circle_seams)
     } else {
         crate::smlib_sweeps::loft(&sections, first)
     }

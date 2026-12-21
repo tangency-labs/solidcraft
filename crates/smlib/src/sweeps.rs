@@ -229,13 +229,23 @@ impl Brep {
     /// A loft (skin) through `sections` (at least two closed loops), `degree` (1 ruled, 2 or 3)
     /// across them.
     pub fn loft(sections: &[Vec<Curve>], degree: u32, cap: bool) -> Result<Brep> {
-        let r = core::sweep::loft(sections, degree, cap).map(Brep::made_core);
-        trace::made(
-            "loft",
-            &[],
-            &r,
-            || json!({"sections": sections.iter().map(|s| trace::curves(s)).collect::<Vec<_>>(), "degree": degree, "cap": cap}),
-        );
+        Self::loft_with(sections, degree, cap, true)
+    }
+
+    /// [`Brep::loft`], a full circle after a full circle started at the angle the circle before
+    /// starts at when `align_circle_seams` (as [`Brep::loft`]), or where it was drawn from when
+    /// not: a ruled loft between circles drawn a quarter turn apart is then a hyperboloid
+    /// (solidcore-ops' `LoftOptions`).
+    pub fn loft_with(sections: &[Vec<Curve>], degree: u32, cap: bool, align_circle_seams: bool) -> Result<Brep> {
+        let r = core::sweep::loft_with(sections, degree, cap, align_circle_seams).map(Brep::made_core);
+        trace::made("loft", &[], &r, || {
+            let sections = sections.iter().map(|s| trace::curves(s)).collect::<Vec<_>>();
+            if align_circle_seams {
+                json!({"sections": sections, "degree": degree, "cap": cap})
+            } else {
+                json!({"sections": sections, "degree": degree, "cap": cap, "align_circle_seams": false})
+            }
+        });
         r
     }
 
