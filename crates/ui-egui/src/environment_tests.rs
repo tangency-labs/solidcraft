@@ -153,6 +153,7 @@ fn a_form_opens_form_mode_and_finish_makes_a_solid() {
     for id in [
         "form.surface",
         "form.pipe",
+        "form.extrude",
         "form.prototype.insert_edge",
         "form.prototype.weld",
         "form.prototype.validate",

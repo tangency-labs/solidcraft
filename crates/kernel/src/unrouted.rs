@@ -114,6 +114,12 @@ pub fn boundary_patch(boundaries: &[Boundary], crown: f64, samples: usize) -> Re
     solidcraft_kernel_solidcore::boundary_patch(boundaries, crown, samples)
 }
 
+/// [`solidcraft_kernel_solidcore::crown_loop_sheet`], marking the Loft operation's family used.
+pub fn crown_loop_sheet(sheet: &Body, crown: f64) -> Result<Body> {
+    let _ = which(OpKind::Loft);
+    solidcraft_kernel_solidcore::crown_loop_sheet(sheet, crown)
+}
+
 /// [`solidcraft_kernel_solidcore::boundary_surface`], marking the Loft operation's family used.
 #[allow(clippy::too_many_arguments)]
 pub fn boundary_surface(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<Body> {
@@ -161,6 +167,13 @@ pub fn extrude_sheet_tapered(
 pub fn sweep_helix_mesh(plane: &Plane, polygon: &[Vec2], axis_origin: Vec3, axis: Vec3, pitch: f64, turns: f64, stations: usize) -> Result<Mesh> {
     let _ = which(OpKind::Sweep);
     solidcraft_kernel_solidcore::sweep_helix_mesh(plane, polygon, axis_origin, axis, pitch, turns, stations)
+}
+
+/// [`solidcraft_kernel_solidcore::split_body_not_continued`]: why Split Body by a face leaves the
+/// body whole where the face's surface ends inside it and can't be continued past that edge.
+pub fn split_body_not_continued(body: &Body, sheet: &Body, face: usize) -> Result<Option<String>> {
+    let _ = which(OpKind::Split);
+    solidcraft_kernel_solidcore::split_body_not_continued(body, sheet, face)
 }
 
 /// [`solidcraft_kernel_solidcore::split_sheet_where_it_cuts`], marking the Split operation's family used.

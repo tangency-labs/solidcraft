@@ -79,7 +79,9 @@ use solidcore::blend::fillet_section::section::GN_THUMBWEIGHT_EQUAL_AREA;
 use solidcore::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
 use solidcore::blend::fillet_solver::p5::is_concave_edge;
 use solidcore::blend::fit_search::candidate_under;
-use solidcore::blend::pinched_wall::{plan as pinched_wall_plan, PinchedWall};
+use solidcore::blend::pinched_wall::{
+    plan as pinched_wall_plan, plan_run_on as run_on_step_plan, PinchedWall,
+};
 use solidcore::blend::round_room::rounds_cross;
 use solidcore::blend::seam_pieces::{
     chain_off_short_seam_pieces, short_seam_piece_faces, swept_walls, with_swept_walls,
@@ -1344,6 +1346,10 @@ struct ConcaveTrim {
     met_a_turn: std::cell::Cell<bool>,
     /// Lone rounds keep the far edges of faces they are bigger than ([`EdgeOverflow`]).
     keep_edges: bool,
+    /// Its sessions build an End across a notch split along the notch's line
+    /// ([`FilletSession::set_split_ends_at_notches`], #34108): only a round's second try
+    /// ([`SplitEnds`]).
+    split_ends_at_notches: bool,
 }
 
 impl ConcaveTrim {
@@ -1376,12 +1382,19 @@ impl ConcaveTrim {
             auto_turn_asked: std::cell::Cell::new(false),
             met_a_turn: std::cell::Cell::new(false),
             keep_edges: true,
+            split_ends_at_notches: false,
         }
     }
 
     /// This trim, its rounds keeping edges as `overflow` says.
     fn overflowing(mut self, overflow: EdgeOverflow) -> Self {
         self.keep_edges = overflow == EdgeOverflow::KeepEdges;
+        self
+    }
+
+    /// This trim, its sessions splitting an End at a notch as `split` says.
+    fn splitting(mut self, split: SplitEnds) -> Self {
+        self.split_ends_at_notches = split == SplitEnds::AtNotches;
         self
     }
 
@@ -1793,6 +1806,9 @@ fn pass_on(
         let mut s = FilletSession::new(k, b)?;
         // read as the corners are made: a lone round's rims (#30466)
         s.set_keep_edges(p.trim.keep_edges);
+        // read as the corners are made: an End split at a notch, only on a round's second try
+        // (#34108, [`SplitEnds`])
+        s.set_split_ends_at_notches(p.trim.split_ends_at_notches);
         // read as the chamfers are prepared
         s.set_chamfers_as_before(CHAMFERS_AS_BEFORE.with(std::cell::Cell::get));
         // read as the corners are made
@@ -3343,6 +3359,7 @@ fn blend_impl_tried(
                 corners,
                 options,
                 InTurn::No,
+                SplitEnds::No,
             )
         })
     };
@@ -3685,6 +3702,17 @@ enum InTurn {
     Yes,
 }
 
+/// (not upstream, tangency-labs/solidcraft#34108) Whether a blend's fillet sessions build an
+/// End across a notch split along the notch's line, each part of its cap on its own face
+/// ([`FilletSession::set_split_ends_at_notches`]). [`blend_impl_in`] asks it only of a round's
+/// second try, after the first left a body whose pointer check failed; every blend inside that
+/// try (its turns, its pieces) is asked it too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SplitEnds {
+    No,
+    AtNotches,
+}
+
 /// [`blend_impl`], `in_turn` saying whether it builds a turn of [`crossing_in_turns`].
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn blend_impl_in(
@@ -3698,6 +3726,7 @@ fn blend_impl_in(
     corners: Corners,
     options: BlendOptions,
     in_turn: InTurn,
+    split: SplitEnds,
 ) -> Result<Blended> {
     let turn = options.turn;
     let one_size = sizes.len() == 1;
@@ -3739,6 +3768,7 @@ fn blend_impl_in(
             edges,
             each: &each,
             edge_turns,
+            split,
         };
         if let Some(made) = crate::attempts::run_opt("ops.blend.turned_over_in_turns", || {
             turned_over_in_turns(body, asked, options)
@@ -3796,6 +3826,7 @@ fn blend_impl_in(
             edges,
             each: &each,
             edge_turns,
+            split,
         };
         if let Some(made) = crate::attempts::run_opt("ops.blend.touching_faces_first", || {
             touching_faces_first(body, asked, options)
@@ -3901,6 +3932,7 @@ fn blend_impl_in(
             &mut crossing,
             &auto_turn_asked,
             &met_a_turn,
+            split,
         )
     });
     // MitreFirst: the blend with every turn mitred ([`pass_on`] reads it as the mitre); where
@@ -3939,6 +3971,7 @@ fn blend_impl_in(
                     &mut crossing,
                     &auto_turn_asked,
                     &met_a_turn,
+                    split,
                 )
             }) {
                 Ok(made) => Ok(made),
@@ -4021,6 +4054,7 @@ fn blend_impl_in(
                     &mut crossing,
                     &std::cell::Cell::new(false),
                     &std::cell::Cell::new(false),
+                    split,
                 );
                 tried.end(&session);
                 match session {
@@ -4042,6 +4076,41 @@ fn blend_impl_in(
         other => other,
     };
     let blended = match blended {
+        // (not upstream, tangency-labs/solidcraft#34108) a round the kernel built without a
+        // valid body (its pointer check failing): built again with an End across a notch split
+        // along the notch's line, each part of its cap on its own face. Only here, so that a
+        // round the first construction builds keeps its result.
+        Err(refused @ Error::NotSolidBecause(crate::SolidTest::PointersInvalid))
+            if kind == Blend::Round && split == SplitEnds::No =>
+        {
+            let note = crate::session::note();
+            let again = blend_impl_in(
+                body,
+                order,
+                kind,
+                edges,
+                sizes,
+                edge_turns,
+                setbacks,
+                corners,
+                options,
+                in_turn,
+                SplitEnds::AtNotches,
+            );
+            match again {
+                Ok(made) => return Ok(made),
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                    return Err(e)
+                }
+                Err(_) => {
+                    crate::session::note_back(note);
+                    Err(refused)
+                }
+            }
+        }
+        other => other,
+    };
+    let blended = match blended {
         // (not upstream, #27832) rounds refused for a vertex no corner kind builds, where their
         // chain passes a vertex at which its side wall has no height: the rounds either side
         // of the vertex in turns, each ending there on the face that stands in its way
@@ -4057,6 +4126,7 @@ fn blend_impl_in(
                 edges,
                 each: &each,
                 edge_turns,
+                split,
             };
             match crate::attempts::run_opt("ops.blend.pinched_wall_in_turns", || {
                 pinched_wall_in_turns(body, asked, options)
@@ -4104,6 +4174,7 @@ fn blend_impl_in(
                 &each,
                 options,
                 leaning_only,
+                split,
             ) {
                 Ok(Some(made)) => {
                     return Ok(Blended {
@@ -4210,6 +4281,7 @@ fn blend_impl_in(
                     edges,
                     each: &each,
                     edge_turns,
+                    split,
                 };
                 match crate::attempts::run_opt("ops.blend.crossing_in_turns", || {
                     crossing_in_turns(body, asked, kind, options, &crossing)
@@ -4246,7 +4318,7 @@ fn blend_impl_in(
                 // stands, with that note
                 let note = crate::session::note();
                 match crate::attempts::run_opt("ops.blend.round_past_opening", || {
-                    past_opening::round_past_opening(body, order, edges, &each, options)
+                    past_opening::round_past_opening(body, order, edges, &each, options, split)
                 }) {
                     Ok(Some(made)) => {
                         return Ok(Blended {
@@ -4278,6 +4350,7 @@ fn blend_impl_in(
                     edges,
                     each: &each,
                     edge_turns,
+                    split,
                 };
                 match crate::attempts::run_opt("ops.blend.full_round_in_turns", || {
                     full_round_in_turns(body, asked, options)
@@ -4310,6 +4383,7 @@ fn blend_impl_in(
                 edges,
                 each: &each,
                 edge_turns,
+                split,
             };
             match crate::attempts::run_opt("ops.blend.curved_rim_in_passes", || {
                 curved_rim_in_passes(body, asked, options)
@@ -4333,6 +4407,8 @@ struct Asked<'a> {
     edges: &'a [usize],
     each: &'a [f64],
     edge_turns: &'a [EdgeTurn],
+    /// The ends split at notches, as the blend asked ([`SplitEnds`]).
+    split: SplitEnds,
 }
 
 /// The attribute id of the faces a turn of [`crossing_in_turns`] made, below [`PICKED_ID`] and
@@ -4380,6 +4456,7 @@ fn crossing_in_turns(
         edges,
         each,
         edge_turns,
+        split,
     } = asked;
     let Some(places) = native_places(body, order, edges)? else {
         return Ok(None);
@@ -4452,6 +4529,7 @@ fn crossing_in_turns(
                 each,
                 edge_turns,
                 options,
+                split,
             },
             caps: None,
             whole: kind == Blend::Chamfer,
@@ -4510,6 +4588,7 @@ fn touching_faces_first(
         edges,
         each,
         edge_turns,
+        split,
     } = asked;
     let stop = |e: &Error| matches!(e, Error::Cancelled | Error::OutOfFuel { .. });
     let Some(places) = native_places(body, order, edges)? else {
@@ -4707,6 +4786,7 @@ fn touching_faces_first(
         Corners::Filled,
         options,
         InTurn::Yes,
+        split,
     )?;
     // the marks off; the faces the rounds made and the cylinders', by index
     let made = with_body("blend_touching_faces", &out, |_, b| {
@@ -4779,6 +4859,7 @@ fn pinched_wall_in_turns(
         edges,
         each,
         edge_turns,
+        split,
     } = asked;
     let Some(places) = native_places(body, order, edges)? else {
         return Ok(None);
@@ -4790,16 +4871,26 @@ fn pinched_wall_in_turns(
         let Some(picked) = picked else {
             return Ok(Ok::<_, Error>(None));
         };
-        Ok(Ok(pinched_wall_plan(k, b, &picked, TURN_OVER_ANGLE)?))
+        // (tangency-labs/solidcore#3314) else a chain whose edges run on into each other at a
+        // vertex where their rounds would meet in a step: the same two turns, split there
+        if let Some(plan) = pinched_wall_plan(k, b, &picked, TURN_OVER_ANGLE)? {
+            return Ok(Ok(Some((plan, false))));
+        }
+        Ok(Ok(
+            run_on_step_plan(k, b, &picked, each, TURN_OVER_ANGLE)?.map(|plan| (plan, true))
+        ))
     });
-    let Some(PinchedWall { pinches, turn_of }) = planned?? else {
+    let Some((PinchedWall { pinches, turn_of }, run_on)) = planned?? else {
         return Ok(None);
     };
     let Some(first) = pinches.first() else {
         return Ok(None);
     };
     let turn_of: Vec<Option<usize>> = turn_of.into_iter().map(Some).collect();
-    for sequence in [[0, 1], [1, 0]] {
+    // a run-on's order is the plan's, decided from the geometry (turn 0 first); a pinched
+    // wall's turns are tried in the plan's order, then the other way round
+    let sequences: &[[usize; 2]] = if run_on { &[[0, 1]] } else { &[[0, 1], [1, 0]] };
+    for &sequence in sequences {
         let turned = Turned {
             places: &places,
             turn_of: &turn_of,
@@ -4808,6 +4899,7 @@ fn pinched_wall_in_turns(
                 each,
                 edge_turns,
                 options,
+                split,
             },
             caps: None,
             whole: false,
@@ -4856,6 +4948,7 @@ fn pinched_wall_in_turns(
             Corners::Filled,
             options,
             InTurn::Yes,
+            split,
         ) {
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
             Err(e @ Error::TooLarge { size, .. }) => {
@@ -4875,13 +4968,17 @@ fn pinched_wall_in_turns(
     if no_room {
         return Ok(Some(Err(Error::NoRoom)));
     }
+    let why = if run_on {
+        "the rounded edges run on into each other here, where their rounds would meet in a \
+         step, and the rounds either side of it, each ending there, could not be built one \
+         after the other"
+    } else {
+        "the face beside the rounded edges has no height at this point (its parts either \
+         side only touch there), and the rounds either side of it, each ending there, \
+         could not be built one after the other"
+    };
     Ok(Some(Err(Error::CornerUnsupported {
-        why: Some(
-            "the face beside the rounded edges has no height at this point (its parts either \
-             side only touch there), and the rounds either side of it, each ending there, \
-             could not be built one after the other"
-                .into(),
-        ),
+        why: Some(why.into()),
         at: Some([first.at.x, first.at.y, first.at.z]),
     })))
 }
@@ -4950,6 +5047,7 @@ fn turned_over_in_turns(
         edges,
         each,
         edge_turns,
+        split,
     } = asked;
     let Some(second) = turned_over_second(body, order, edges)? else {
         return Ok(None);
@@ -4968,6 +5066,7 @@ fn turned_over_in_turns(
             each,
             edge_turns,
             options,
+            split,
         },
         caps: None,
         whole: false,
@@ -5121,6 +5220,7 @@ enum TurnBuild<'a> {
         each: &'a [f64],
         edge_turns: &'a [EdgeTurn],
         options: BlendOptions,
+        split: SplitEnds,
     },
     /// [`chamfer_sides`]' chamfer: `distance` along each asked edge's first face (by its place
     /// in the body's native face list in `along`), `second` on the other, under `contract`.
@@ -5321,6 +5421,7 @@ fn in_turns(
                 each: _,
                 edge_turns: _,
                 options,
+                split,
             } => blend_impl_in(
                 &out,
                 None,
@@ -5332,6 +5433,7 @@ fn in_turns(
                 Corners::Filled,
                 options,
                 InTurn::Yes,
+                split,
             )
             .map(|made| made.made),
         };
@@ -5437,6 +5539,7 @@ fn full_round_in_turns(
         edges,
         each,
         edge_turns,
+        split,
     } = asked;
     let Some(&radius) = each.first() else {
         return Ok(None);
@@ -5477,6 +5580,7 @@ fn full_round_in_turns(
             each,
             edge_turns,
             options,
+            split,
         },
         caps: Some(radius),
         whole: false,
@@ -5510,6 +5614,7 @@ fn blend_session(
     crossing: &mut Vec<[usize; 2]>,
     auto_turn_asked: &std::cell::Cell<bool>,
     met_a_turn: &std::cell::Cell<bool>,
+    split: SplitEnds,
 ) -> Result<Blended> {
     let run = |crossing: &mut Vec<[usize; 2]>, trim: &ConcaveTrim| {
         let ran = with_body("blend", body, |k, b| {
@@ -5537,7 +5642,7 @@ fn blend_session(
     if overflow == EdgeOverflow::KeepEdges {
         EDGES_KEPT.with(|n| n.set(n.get().wrapping_add(1)));
     }
-    let trim = ConcaveTrim::on().overflowing(overflow);
+    let trim = ConcaveTrim::on().overflowing(overflow).splitting(split);
     let tried = crate::attempts::begin("ops.session.run");
     let first = run(crossing, &trim);
     tried.end(&first);
@@ -5549,7 +5654,12 @@ fn blend_session(
         Err(e) if trim.taken.get() && !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) => {
             crossing.clear();
             crate::attempts::run("ops.session.untrimmed_retry", || {
-                run(crossing, &ConcaveTrim::with(false).overflowing(overflow))
+                run(
+                    crossing,
+                    &ConcaveTrim::with(false)
+                        .overflowing(overflow)
+                        .splitting(split),
+                )
             })
         }
         other => other,
@@ -5644,6 +5754,7 @@ fn curved_rim_in_passes(
         edges,
         each,
         edge_turns,
+        split: _,
     } = asked;
     let failed = crate::session::failed_so_far();
     let applies = measure_body("curved_rim_plan", body, |k, b| {

@@ -1848,6 +1848,114 @@ fn every_other_build_keeps_the_updater() {
     assert!(h.app.updater.open, "Check now shows the update window");
 }
 
+#[test]
+fn update_max_version_caps_offers_and_ignores_invalid_policy() {
+    let mut h = crate::scenario::Harness::new();
+    let current = parse_version(current_version()).unwrap();
+    let cap = semver::Version::new(current.major + 1, 0, 0);
+    let below = semver::Version::new(current.major, current.minor + 1, 0);
+    let above = semver::Version::new(cap.major + 1, 0, 0);
+    for (policy, tag, expected) in [
+        (cap.to_string(), below.to_string(), true),
+        (cap.to_string(), cap.to_string(), true),
+        (cap.to_string(), above.to_string(), false),
+        ("invalid".into(), above.to_string(), true),
+        ("0.0.1".into(), "0.0.1".into(), false),
+    ] {
+        h.app.policy = crate::policy::Policy::from_json(&json!({"UpdateMaxVersion": policy}).to_string());
+        for from_feed in [false, true] {
+            let mut release = Release::parse(json!({"tag_name": tag, "assets": []}).to_string().as_bytes()).unwrap();
+            release.from_feed = from_feed;
+            h.app.updater.release = Some(release);
+            assert_eq!(offered(&h.app).is_some(), expected, "policy={policy}, tag={tag}, feed={from_feed}");
+        }
+    }
+}
+
+#[test]
+fn update_max_version_fetches_approved_tag_only_for_github() {
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let calls = asked.clone();
+    let get: HttpGet = Arc::new(move |url| {
+        calls.lock().unwrap().push(url.to_string());
+        let tag = if url == LATEST_API { "v9.0.0" } else { "v2.0.0" };
+        Ok(json!({"tag_name": tag, "assets": []}).to_string().into_bytes())
+    });
+    let cap = semver::Version::new(2, 0, 0);
+    assert_eq!(fetch_approved(None, Some(&get), None, Some(&cap)).unwrap().tag, "v2.0.0");
+    assert_eq!(asked.lock().unwrap().len(), 2);
+    let get = fetcher(Ok(feed_json(true)), Vec::new(), asked.clone());
+    let release = fetch_approved(None, Some(&get), Some(FEED), Some(&semver::Version::new(0, 0, 1))).unwrap();
+    assert!(!approved(&release, Some(&semver::Version::new(0, 0, 1))));
+    assert_eq!(asked.lock().unwrap().last().unwrap(), FEED);
+}
+
+#[test]
+fn update_max_version_bar_paints_approval_notice() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.preferences.check_updates = false;
+    h.app.policy = crate::policy::Policy::from_json(r#"{"UpdateMaxVersion":"2.0.0"}"#);
+    let mut latest = release();
+    latest.tag = "v9.0.0".into();
+    h.app.updater.release = Some(latest);
+    h.call("ui.resize", json!({"width": 2200, "height": 900}));
+    h.frames(3);
+    let notice = tr!("update.approved_up_to", version = "2.0.0");
+    assert!(crate::scenario::rect_of("titlebar:update").is_some());
+    assert!(h.shapes.iter().any(|shape| matches!(&shape.shape,
+        egui::Shape::Text(text) if text.galley.job.text == notice)));
+}
+
+#[test]
+fn update_max_version_check_keeps_status_alongside_approval() {
+    let cases: [fn() -> (Status, String); 3] = [
+        || (Status::Checking, tr!("update.checking").to_string()),
+        || (Status::UpToDate, tr!("update.up_to_date").to_string()),
+        || (Status::Failed("rate limited".into()), tr!("update.failed", error = "rate limited")),
+    ];
+    for case in cases {
+        let mut h = crate::scenario::Harness::new();
+        // The harness installs the message catalog. Resolve expectations afterwards,
+        // just as the status renderer does, rather than retaining pre-install keys.
+        let (status, expected) = case();
+        h.app.preferences.check_updates = false;
+        h.app.policy = crate::policy::Policy::from_json(r#"{"UpdateMaxVersion":"2.0.0"}"#);
+        h.app.services.http_get = Some(Arc::new(|_| Err(FetchError::Failed("unused".into()))));
+        let mut latest = release();
+        latest.tag = "v9.0.0".into();
+        h.app.updater.release = Some(latest);
+        h.app.updater.feed = Some(PathBuf::from("unused-feed"));
+        let failed = matches!(&status, Status::Failed(_));
+        h.app.updater.status = status;
+        assert_eq!(check_status_message(&mut h.app), (expected.clone(), failed));
+        h.app.updater.open = true;
+        h.frames(3);
+        for label in [expected, tr!("update.approved_up_to", version = "2.0.0")] {
+            assert!(
+                h.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Text(text) if text.galley.job.text == label)),
+                "missing {label}"
+            );
+        }
+    }
+}
+
+#[test]
+fn update_max_version_poll_replaces_unapproved_cached_release() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.policy = crate::policy::Policy::from_json(r#"{"UpdateMaxVersion":"2.0.0"}"#);
+    let mut latest = release();
+    latest.tag = "v9.0.0".into();
+    h.app.updater.release = Some(latest);
+    let mut approved = release();
+    approved.tag = "v2.0.0".into();
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.updater.rx = Some((rx, false));
+    tx.send(Ok(approved)).unwrap();
+    poll(&mut h.app);
+    assert_eq!(offered(&h.app).unwrap().tag, "v2.0.0");
+}
+
 // ---- other SolidCraft programs at the hand-off (#33082, #30745, #22835) -----------------------
 
 fn process(pid: u32, parent: Option<u32>, exe: &str, args: &[&str], name: &str) -> solidcraft_io::processes::Process {
