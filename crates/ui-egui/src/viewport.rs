@@ -5272,6 +5272,24 @@ fn visible_derivative_count(curve: &solidcraft_engine::sketch::Curve, row: usize
     max_order.saturating_sub(hidden).min(row_handles.len())
 }
 
+fn osculating_circle_is_manipulatable(curve: &solidcraft_engine::sketch::Curve, row: usize) -> bool {
+    visible_derivative_count(curve, row) >= 2
+}
+
+fn osculating_circle_color(curve: &solidcraft_engine::sketch::Curve, row: usize, color: Color32) -> Color32 {
+    if osculating_circle_is_manipulatable(curve, row) { color } else { color.gamma_multiply(0.5) }
+}
+
+fn osculating_circle_fit_points(curve: &solidcraft_engine::sketch::Curve) -> Vec<usize> {
+    let CurveKind::Spline { pts, degree, control: false, periodic: false, .. } = &curve.kind else { return Vec::new() };
+    let supported = match degree {
+        3 => curve.is_polynomial_fit_point_spline() && curve.spline_differentiability() >= 2,
+        5 | 7 | 9 => true,
+        _ => false,
+    };
+    if supported { (0..pts.len()).collect() } else { Vec::new() }
+}
+
 fn selected_spline_tangent_handles(sk: &solidcraft_engine::sketch::Sketch, selection: &[Sel]) -> std::collections::HashSet<usize> {
     let (selected, _) = selected_spline_handles(sk, selection);
     spline_tangent_handle_indices(sk, &selected)
@@ -5310,6 +5328,21 @@ fn selected_spline_higher_derivative_handles(sk: &solidcraft_engine::sketch::Ske
             _ => Vec::new(),
         })
         .collect()
+}
+
+fn stored_spline_tangent_guide_is_visible(sk: &solidcraft_engine::sketch::Sketch, guide: usize) -> bool {
+    let Some(helper) = sk.curves.get(guide) else { return false };
+    let Some(parent_id) = helper.spline_handle_of.as_deref() else { return false };
+    let Some(parent_index) = sk.curve_index(parent_id) else { return false };
+    let Some(parent) = sk.curves.get(parent_index) else { return false };
+    let (CurveKind::Spline { pts, handles, .. }, CurveKind::Line { a, b }) = (&parent.kind, &helper.kind) else { return false };
+    let Some(row) = pts.iter().enumerate().find_map(|(row, fit)| {
+        let handle = *handles.get(row)?.first()?;
+        ((*fit == *a && handle == *b) || (*fit == *b && handle == *a)).then_some(row)
+    }) else {
+        return false;
+    };
+    visible_derivative_count(parent, row) > 0
 }
 
 /// Derivative handles use a long dash and two short ticks; higher orders shorten the pattern.
@@ -5821,7 +5854,7 @@ fn alt_spline_target_at(app: &SolveApp, proj: &Proj, at: Pos2) -> Option<AltSpli
             }
             if distance < 6.0 && closest_circle.as_ref().is_none_or(|best| distance < best.0) {
                 let curve_data = ss.sketch.curves.get(curve)?;
-                if visible_derivative_count(curve_data, fit_point) >= 2 {
+                if osculating_circle_is_manipulatable(curve_data, fit_point) {
                     closest_circle = Some((distance, AltSplineTarget::Circle { curve: id.clone(), fit_point }));
                 }
             }
@@ -8200,6 +8233,9 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         let selected_splines = if active { shown_splines.clone() } else { selected_spline_handles(&ss.sketch, &s.selection).0 };
         let shown = solidcraft_engine::view::sketch_curves_visible(&ss.sketch);
         for (i, c) in ss.sketch.curves.iter().enumerate() {
+            if c.spline_handle_of.is_some() && !stored_spline_tangent_guide_is_visible(&ss.sketch, i) {
+                continue;
+            }
             let selected_handle = c.spline_handle_of.as_ref().is_some_and(|parent| selected_splines.contains(parent));
             let shown_tangent_guide = active && c.spline_handle_of.as_deref().is_some_and(|parent| shown_splines.contains(parent));
             if !shown.get(i).copied().unwrap_or(false) && !selected_handle && !shown_tangent_guide {
@@ -16757,39 +16793,16 @@ fn overlays(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
             curves.insert(index);
         }
         for index in curves {
-            if let Some(curve) = sk.curves.get(index)
-                && let CurveKind::Spline { pts, .. } = &curve.kind
-            {
-                match curve.kind {
-                    CurveKind::Spline { control: false, degree: 3, periodic: false, .. }
-                        if curve.is_polynomial_fit_point_spline() && curve.spline_differentiability() >= 2 =>
-                    {
-                        circles.extend((0..pts.len()).map(|fit_point| (index, fit_point)));
-                    }
-                    CurveKind::Spline { control: false, degree: 5 | 7 | 9, periodic: false, .. } => {
-                        circles.extend(
-                            (0..pts.len()).filter(|fit_point| visible_derivative_count(curve, *fit_point) >= 2).map(|fit_point| (index, fit_point)),
-                        );
-                    }
-                    _ => {}
-                }
+            if let Some(curve) = sk.curves.get(index) {
+                circles.extend(osculating_circle_fit_points(curve).into_iter().map(|fit_point| (index, fit_point)));
             }
         }
     }
     if let Some((dragged, ..)) = &app.viewport.point_drag {
         for (index, curve) in sk.curves.iter().enumerate() {
-            let supports_circles = match curve.kind {
-                CurveKind::Spline { control: false, degree: 3, periodic: false, .. } => {
-                    curve.is_polynomial_fit_point_spline() && curve.spline_differentiability() >= 2
-                }
-                CurveKind::Spline { control: false, degree: 5 | 7 | 9, periodic: false, .. } => true,
-                _ => false,
-            };
-            if !supports_circles {
-                continue;
-            }
             let CurveKind::Spline { handles, .. } = &curve.kind else { continue };
-            for (fit_point, row) in handles.iter().enumerate() {
+            for fit_point in osculating_circle_fit_points(curve) {
+                let Some(row) = handles.get(fit_point) else { continue };
                 if row.iter().any(|point| sk.points.get(*point).is_some_and(|p| p.id == *dragged)) && !circles.contains(&(index, fit_point)) {
                     circles.push((index, fit_point));
                 }
@@ -16804,13 +16817,21 @@ fn overlays(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
             }
             let all = by_curve.entry(index).or_insert_with(|| sk.spline_osculating_circles(index).unwrap_or_default());
             let Some((center, radius)) = all.get(fit_point).copied().flatten() else { continue };
+            let Some(curve) = sk.curves.get(index) else { continue };
             let mut path = Vec::with_capacity(97);
             for step in 0..=96 {
                 let angle = std::f64::consts::TAU * step as f64 / 96.0;
                 let point = center + Vec2::new(angle.det_cos(), angle.det_sin()) * radius;
                 path.push(proj.to_screen(ss.plane.to_world(point)));
             }
-            paint_spline_derivative_dash(painter, &path, t.comb_envelope, spline_guide_clip, &mut spline_dash_budget, &mut spline_dash_segments);
+            paint_spline_derivative_dash(
+                painter,
+                &path,
+                osculating_circle_color(curve, fit_point, t.comb_envelope),
+                spline_guide_clip,
+                &mut spline_dash_budget,
+                &mut spline_dash_segments,
+            );
         }
     }
     // The markers are drawn straight onto the view: its side's colours (#4146). The sketch status
@@ -19286,6 +19307,88 @@ mod tests {
         for index in visible {
             assert!(!normal.takes(&sketch.points[index]));
         }
+    }
+
+    #[test]
+    fn solver_owned_spline_derivatives_are_not_alt_drag_targets() {
+        let mut session = solidcraft_engine::Session::default();
+        session.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        let drawn = session.execute("sketch.spline.fit_point_5", &json!({"points": [[-14., 2.], [0., 12.], [13., -5.]]})).unwrap();
+        let curve = drawn["curves"][0].as_str().unwrap().to_string();
+        session.execute("sketch.spline.change_differentiability", &json!({"curves": [curve.clone()], "differentiability": 4})).unwrap();
+        session.execute("sketch.spline.handles", &json!({"curve": curve.clone()})).unwrap();
+        let sid = session.active_sketch.unwrap();
+        let (hidden_handles, tangent_guide, tangent_arm_midpoint) = {
+            let sketch = session.doc.sketch(sid).unwrap();
+            let curve_index = sketch.curve_index(&curve).unwrap();
+            let CurveKind::Spline { pts, handles, .. } = &sketch.curves[curve_index].kind else { panic!("fit spline") };
+            assert_eq!(visible_derivative_count(&sketch.curves[curve_index], 1), 0);
+            let hidden = handles[1]
+                .iter()
+                .enumerate()
+                .map(|(order, handle)| (order + 1, sketch.points[*handle].id.clone(), sketch.point(*handle).unwrap()))
+                .collect::<Vec<_>>();
+            let tangent = handles[1][0];
+            let guide_index = sketch
+                .curves
+                .iter()
+                .position(|helper| {
+                    helper.spline_handle_of.as_deref() == Some(curve.as_str())
+                        && matches!(&helper.kind, CurveKind::Line { a, b } if (*a == pts[1] && *b == tangent) || (*a == tangent && *b == pts[1]))
+                })
+                .unwrap();
+            let guide = sketch.curves[guide_index].id.clone();
+            let (a, b) = solidcraft_engine::view::spline_handle_display_line(sketch, guide_index).unwrap();
+            (hidden, guide, (a + b) * 0.5)
+        };
+        assert_eq!(hidden_handles.len(), 2);
+
+        let mut app = SolveApp::new(session, crate::Services::default());
+        app.fit_view();
+        app.set_origin_shown(false);
+        app.session.selection = vec![Sel::SketchCurve { id: curve.clone(), sketch: None }];
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        let proj = projection(&app, rect);
+        for (order, handle_id, handle) in hidden_handles {
+            let pointer = proj.to_screen(Vec3::new(handle.x, handle.y, 0.0)).unwrap();
+            let target = alt_spline_target_at(&app, &proj, pointer);
+            let directly_manipulates_hidden_handle = match target.as_ref() {
+                Some(AltSplineTarget::Tangent { curve: target_curve, fit_point, .. })
+                | Some(AltSplineTarget::Derivative { curve: target_curve, fit_point, .. }) => target_curve == &curve && *fit_point == 1,
+                Some(AltSplineTarget::Circle { curve: target_curve, fit_point }) => target_curve == &curve && *fit_point == 1,
+                _ => false,
+            };
+            assert!(!directly_manipulates_hidden_handle, "hidden derivative order {order} was an Alt-drag target");
+            assert!(
+                !pick(&app, &proj, pointer).iter().any(|hit| matches!(hit, Hit::SketchPoint { id, .. } if id == &handle_id)),
+                "hidden derivative order {order} was an ordinary point target"
+            );
+        }
+        let tangent_arm = proj.to_screen(Vec3::new(tangent_arm_midpoint.x, tangent_arm_midpoint.y, 0.0)).unwrap();
+        assert!(
+            !pick(&app, &proj, tangent_arm).iter().any(|hit| matches!(hit, Hit::SketchCurve { id, .. } if id == &tangent_guide)),
+            "the hidden tangent guide arm was an ordinary curve target"
+        );
+    }
+
+    #[test]
+    fn non_manipulatable_osculating_circles_are_half_opaque() {
+        let mut session = solidcraft_engine::Session::default();
+        session.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        let drawn = session.execute("sketch.spline.fit_point_5", &json!({"points": [[-12., 0.], [0., 10.], [12., 0.]]})).unwrap();
+        let curve_id = drawn["curves"][0].as_str().unwrap();
+        session.execute("sketch.spline.change_differentiability", &json!({"curves": [curve_id], "differentiability": 3})).unwrap();
+        let sketch = session.doc.sketch(session.active_sketch.unwrap()).unwrap();
+        let curve_index = sketch.curve_index(curve_id).unwrap();
+        let curve = &sketch.curves[curve_index];
+        assert_eq!(visible_derivative_count(curve, 1), 1, "the interior fit point owns only its tangent");
+        assert!(osculating_circle_fit_points(curve).contains(&1), "the circle remains visible at the interior fit point");
+        assert!(sketch.spline_osculating_circles(curve_index).unwrap()[1].is_some(), "the fixture has a finite osculating circle");
+
+        let opaque = Color32::WHITE;
+        assert_eq!(osculating_circle_color(curve, 0, opaque), opaque, "two user-owned derivatives allow circle manipulation");
+        let faint = osculating_circle_color(curve, 1, opaque);
+        assert_eq!(faint.a(), 128, "a visible but non-manipulatable circle has 50% opacity");
     }
 
     #[test]
