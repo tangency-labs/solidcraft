@@ -828,6 +828,10 @@ pub(crate) fn structure(result: &mut Value) {
 }
 
 impl Tools for Agent {
+    fn holds_work(&mut self) -> bool {
+        self.backend.holds_work()
+    }
+
     fn instructions(&self) -> String {
         let effective = self.options.or(self.app_options.unwrap_or_default());
         let instructions = instructions_for(effective);

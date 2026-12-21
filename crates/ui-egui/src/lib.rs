@@ -6804,6 +6804,8 @@ impl SolveApp {
                 dialogs::show(self, ui.ctx());
             }
             insert_design_options::show(self, ui.ctx());
+            // The quit waits for its answer, clean view or not.
+            update::at_quit::show(self, ui.ctx());
             return;
         }
         if !self.embedded && !self.embed_editor {

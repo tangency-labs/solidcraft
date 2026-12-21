@@ -66,9 +66,11 @@ So when you quit the last SolidCraft window:
   time Finder needs one;
 - when an update is waiting (SolidCraft has found a newer version, including for a copy the
   ArtCraft Launcher manages, or one is ready to install), the MCP servers waiting for their next
-  call are ended too. AI apps start them again when they next need them. A program at work (an
-  MCP server answering a call, or a command-line run) is never stopped without asking: the window
-  asks whether to **End them and quit** or **Leave them running**;
+  call are asked to stop, and each one stops only if it still has nothing to lose. AI apps start
+  them again when they next need them. A program at work is never stopped without asking: an MCP
+  server answering a call, or holding a design it hasn't saved or a render still running; a
+  command-line run; or an MCP server serving over `--http`, which no AI app starts again. The
+  window asks whether to **End them and quit** or **Leave them running**;
 - without a known update, the MCP servers are left to the AI apps that use them.
 
 Nothing is ended while another SolidCraft window is open, when the system shuts down, or for a

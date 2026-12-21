@@ -122,6 +122,8 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     }
     match &app.updater.at_quit.step {
         Step::Waiting if looks(app) => start_looking(app),
+        // A quit without prompts arrived while the question was open: nobody answers it.
+        Step::Asking(_) if app.updater.at_quit.unattended => answer(app, Answer::Leave),
         Step::Looking(rx, since) => {
             let found = match rx.try_recv() {
                 Ok(found) => found,
@@ -192,12 +194,18 @@ fn end(app: &mut SolveApp, programs: Vec<others::Other>, all: bool) {
         return;
     }
     log::info!("quit: ending {}", others::describe(&programs));
-    app.updater.at_quit.ending = crate::worker::spawn_or_run("quit-end-others", move || {
-        let still = others::close(&programs, all, &others::system());
-        if !still.is_empty() {
-            log::warn!("quit: still running from this installation: {}", others::describe(&still));
-        }
-    });
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        app.updater.at_quit.ending = crate::worker::spawn_or_run("quit-end-others", move || {
+            let still = others::close(&programs, all, &others::system());
+            if !still.is_empty() {
+                log::info!("quit: still running from this installation: {}", others::describe(&still));
+            }
+        });
+    }
+    // The browser app has no other programs to end ([`looks`] never starts there).
+    #[cfg(target_arch = "wasm32")]
+    let _ = (programs, all);
 }
 
 /// What the user answered about the programs at work.

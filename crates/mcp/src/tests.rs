@@ -99,6 +99,20 @@ fn headless_catalogue_atomic_batch_failure_keeps_presets_and_layout_and_session_
     assert!(solidcraft_engine_app::session().run_script(&json!({"commands":[{"command":"layout.get"}]})).is_err());
 }
 
+/// A headless server holds work while its design has changes not saved, and not before or after:
+/// quitting the app may ask it to stop only when it holds none (solidcraft_io::at_work).
+#[test]
+fn a_headless_server_holds_work_while_its_design_is_not_saved() {
+    use crate::Backend;
+    let dir = tempfile::tempdir_in(solidcraft_engine::io::vfs::temp_dir()).unwrap();
+    let mut h = Headless::new(solidcraft_engine_app::session());
+    assert!(!h.holds_work(), "a new design holds nothing");
+    h.call("engine.execute", json!({"command": "parameters.add", "params": {"name": "width", "expression": "12 mm"}})).unwrap();
+    assert!(h.holds_work(), "a change not saved");
+    h.call("engine.execute", json!({"command": "file.save", "params": {"path": dir.path().join("Plate.sc")}})).unwrap();
+    assert!(!h.holds_work(), "saved");
+}
+
 /// A headless server's own design, named in `document` by its file's path, is found whichever way
 /// the path is spelled for that file: with `.` in it, and on Windows with `/` for `\` or in other
 /// letter case, as the desktop app finds an open tab by path.

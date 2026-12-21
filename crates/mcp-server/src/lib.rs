@@ -45,6 +45,8 @@ pub use server::progress_token;
 pub use server::read_message;
 pub use server::requests_in_progress;
 pub use server::response;
+pub use server::servers_holding_work;
+pub use server::stop_when_idle;
 
 #[cfg(test)]
 mod tests;

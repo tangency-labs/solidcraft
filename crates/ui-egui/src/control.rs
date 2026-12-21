@@ -2413,9 +2413,6 @@ fn render_model(session: &solidcraft_engine::Session, cam: &Camera, mut scene: s
 
 /// `app.quit {force?}`: quit, asking about unsaved designs unless forced.
 fn app_quit(app: &mut SolveApp, ctx: &egui::Context, q: params::Quit) -> Outcome {
-    // Without prompts, the programs still at work from this installation aren't asked about
-    // either: they are left running (update::at_quit).
-    app.updater.at_quit.unattended = !q.ask;
     if !q.ask
         && let Err(e) = crate::documents::check_quit_without_prompt(app, q.force)
     {
@@ -2434,6 +2431,12 @@ fn app_quit(app: &mut SolveApp, ctx: &egui::Context, q: params::Quit) -> Outcome
         app.quit_requested = true;
     } else {
         crate::documents::request_quit(app);
+    }
+    // A quit without prompts doesn't ask about the programs still at work from this installation
+    // either, even one already asking: they are left running (update::at_quit). Only a quit
+    // that is going ahead says so; a refused one leaves the next quit's question as it was.
+    if app.quit_requested {
+        app.updater.at_quit.unattended = !q.ask;
     }
     if app.ready_to_quit() {
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);

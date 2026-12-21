@@ -193,6 +193,12 @@ pub trait Tools {
         let _ = uri;
         None
     }
+    /// Whether ending this process now would lose work: a design with changes not saved, a
+    /// render still running. Asked after each message; a server holding work is not stopped
+    /// unasked ([`stop_when_idle`]). Default: nothing is held.
+    fn holds_work(&mut self) -> bool {
+        false
+    }
     /// Whether this app supports `resources/subscribe` and `resources/unsubscribe`
     /// (`capabilities.resources.subscribe`).
     fn resource_subscribe(&self) -> bool {
@@ -259,30 +265,61 @@ pub struct Info {
     pub max_line: usize,
 }
 
-/// The messages this process's servers are answering now, all servers together: what
-/// [`requests_in_progress`] reads.
-static ANSWERING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// What this process's servers are doing, all servers together: the messages they are
+/// answering, how many hold work a stop would lose (a design not saved, a render running), and
+/// whether the process has agreed to stop ([`stop_when_idle`]). One lock for all three, so a
+/// call can't start between the check and the stop.
+struct Gate {
+    answering: usize,
+    holding: usize,
+    stopping: bool,
+}
+
+static GATE: std::sync::Mutex<Gate> = std::sync::Mutex::new(Gate { answering: 0, holding: 0, stopping: false });
+
+fn gate() -> std::sync::MutexGuard<'static, Gate> {
+    GATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// How many messages this process's MCP servers are answering at this moment: 0 while they wait
 /// for the next one. `solidcraft-cli mcp` reports it, so that the app, quitting or updating, can
 /// tell a server at work from one that only waits (`solidcraft_io::at_work`).
 pub fn requests_in_progress() -> usize {
-    ANSWERING.load(std::sync::atomic::Ordering::Relaxed)
+    gate().answering
 }
 
-/// Counts one message in [`ANSWERING`] while it lives.
+/// How many of this process's servers hold work that ending the process would lose
+/// ([`Tools::holds_work`]), as of their last message.
+pub fn servers_holding_work() -> usize {
+    gate().holding
+}
+
+/// Agree to stop if no server is answering a message or holds work: true, and from then on the
+/// process is to end (the caller ends it). False, and nothing changes, when one is at work. The
+/// check and the agreement are one step, so a message that arrives just after it isn't half
+/// answered: it is not answered at all, as when the client's own server ends.
+pub fn stop_when_idle() -> bool {
+    let mut gate = gate();
+    if gate.answering == 0 && gate.holding == 0 {
+        gate.stopping = true;
+    }
+    gate.stopping
+}
+
+/// Counts one message in [`Gate::answering`] while it lives.
 struct Answering;
 
 impl Answering {
     fn start() -> Self {
-        ANSWERING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        gate().answering += 1;
         Answering
     }
 }
 
 impl Drop for Answering {
     fn drop(&mut self) {
-        ANSWERING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        let mut gate = gate();
+        gate.answering = gate.answering.saturating_sub(1);
     }
 }
 
@@ -293,6 +330,17 @@ pub struct Server<T: Tools> {
     initialized: bool,
     notifier: Option<Arc<dyn Fn(Value) + Send + Sync>>,
     on_cancel: Option<Box<dyn FnMut(&Value, Option<&str>) + Send>>,
+    /// Counted in [`Gate::holding`]: its tools held work after the last message.
+    holds_work: bool,
+}
+
+impl<T: Tools> Drop for Server<T> {
+    fn drop(&mut self) {
+        if self.holds_work {
+            let mut gate = gate();
+            gate.holding = gate.holding.saturating_sub(1);
+        }
+    }
 }
 
 pub(crate) fn error(id: Value, code: i64, message: impl Into<String>) -> Value {
@@ -373,7 +421,7 @@ fn require_uri(params: &Value) -> Result<&str, (i64, String)> {
 
 impl<T: Tools> Server<T> {
     pub fn new(info: Info, tools: T) -> Self {
-        Self { info, tools, initialized: false, notifier: None, on_cancel: None }
+        Self { info, tools, initialized: false, notifier: None, on_cancel: None, holds_work: false }
     }
     /// Install a thread-safe sink for server-to-client notifications (`notifications/progress`).
     pub fn with_notifier(mut self, emit: Arc<dyn Fn(Value) + Send + Sync>) -> Self {
@@ -482,6 +530,23 @@ impl<T: Tools> Server<T> {
 
     pub fn handle(&mut self, msg: Value) -> Option<Value> {
         let _answering = Answering::start();
+        let reply = self.answer(msg);
+        // Before the message stops counting: what it left behind is known by then.
+        self.note_work();
+        reply
+    }
+
+    /// Count this server in [`Gate::holding`] while its tools hold work.
+    fn note_work(&mut self) {
+        let holds = self.tools.holds_work();
+        if holds != self.holds_work {
+            let mut gate = gate();
+            gate.holding = if holds { gate.holding + 1 } else { gate.holding.saturating_sub(1) };
+            self.holds_work = holds;
+        }
+    }
+
+    fn answer(&mut self, msg: Value) -> Option<Value> {
         let Value::Object(o) = &msg else { return Some(error(Value::Null, INVALID_REQUEST, "message must be an object")) };
         let id = o.get("id").cloned();
         let Some(method) = o.get("method").and_then(Value::as_str) else {

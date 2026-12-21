@@ -1976,7 +1976,7 @@ fn started(pid: u32) -> u64 {
 
 /// The reports of servers `pids` waiting for their next call (solidcraft_io::at_work).
 fn idle(pids: &[u32]) -> Vec<solidcraft_io::at_work::Report> {
-    pids.iter().map(|&pid| solidcraft_io::at_work::Report { pid, started: started(pid), calls: 0 }).collect()
+    pids.iter().map(|&pid| solidcraft_io::at_work::Report { pid, started: started(pid), calls: 0, holds_work: false }).collect()
 }
 
 /// The MCP servers of [`windows_machine`] all waiting for a call: the apps the launchers started
@@ -2069,14 +2069,17 @@ struct FakeSystem {
     answers: Vec<u32>,
     /// Programs that can't be asked at all.
     unaskable: Vec<u32>,
+    /// Idle servers that stop when asked to (the others have started a call or hold work since);
+    /// a launcher stops with the app it started.
+    stops: Vec<u32>,
 }
 
 impl FakeSystem {
-    fn close(&self, others: &[others::Other], windows: bool) -> Vec<u32> {
+    fn close(&self, others: &[others::Other], windows: bool) -> Vec<others::Other> {
         self.close_asking(others, windows, true)
     }
 
-    fn close_asking(&self, others: &[others::Other], windows: bool, ask_windows: bool) -> Vec<u32> {
+    fn close_asking(&self, others: &[others::Other], windows: bool, ask_windows: bool) -> Vec<others::Other> {
         let ask = |pid: u32| {
             self.log.borrow_mut().push(format!("ask {pid}"));
             if self.unaskable.contains(&pid) {
@@ -2092,40 +2095,50 @@ impl FakeSystem {
             self.running.borrow_mut().retain(|p| *p != pid);
             true
         };
+        let stop = |pid: u32| {
+            self.log.borrow_mut().push(format!("stop {pid}"));
+            if self.stops.contains(&pid) {
+                self.running.borrow_mut().retain(|p| *p != pid);
+            }
+            true
+        };
         let running = |pid: u32| self.running.borrow().contains(&pid);
         // Waiting takes no time: the fake clock jumps past every grace period.
         let sleep = |_: std::time::Duration| {};
-        let how = others::Ending { ask: &ask, end: &end, running: &running, sleep: &sleep };
-        let left = others::close_asking(others, windows, ask_windows, &how);
-        left.iter().map(|o| o.pid).collect()
+        let how = others::Ending { stop: &stop, ask: &ask, end: &end, running: &running, sleep: &sleep };
+        others::close_asking(others, windows, ask_windows, &how)
     }
 }
 
 #[test]
-fn mcp_servers_are_asked_to_close_then_ended_but_a_window_is_never_ended() {
+fn idle_mcp_servers_are_asked_to_stop_and_a_window_is_never_ended() {
     let found = others::find(&windows_machine(), 11, Path::new(r"C:\Program Files\SolidCraft"), &windows_idle());
     let all: Vec<u32> = found.iter().map(|o| o.pid).collect();
-    // Claude's servers answer the request; Codex's (an older CLI) can't be asked. The other
-    // window keeps a save prompt open.
-    let fake = FakeSystem { running: std::cell::RefCell::new(all.clone()), log: Default::default(), answers: vec![22, 24], unaskable: vec![32] };
-    // The launchers end with their apps; here they don't, so they are ended after the grace.
+    // Claude's servers (and their launchers) stop when asked; Codex's has started a call since
+    // its report, so it refuses. The other window keeps a save prompt open.
+    let fake = FakeSystem {
+        running: std::cell::RefCell::new(all.clone()),
+        log: Default::default(),
+        answers: vec![22, 24, 31, 32],
+        unaskable: vec![],
+        stops: vec![21, 22, 23, 24],
+    };
     let left = fake.close(&found, false);
-    assert_eq!(left, vec![40, 41], "only the window stays: the user decides about it");
+    assert_eq!(left.iter().map(|o| o.pid).collect::<Vec<_>>(), vec![31, 32, 40, 41], "the server that refused, and the window");
     let log = fake.log.borrow().clone();
-    assert!(log.contains(&"ask 22".into()) && log.contains(&"ask 24".into()) && log.contains(&"ask 32".into()));
-    assert!(log.contains(&"end 32".into()), "a server that can't be asked is ended: {log:?}");
-    if cfg!(windows) {
-        assert!(!log.iter().any(|l| l == "ask 21" || l == "ask 23" || l == "ask 31"), "launchers have nothing to ask: {log:?}");
-    }
+    assert!(["stop 22", "stop 24", "stop 32"].iter().all(|l| log.contains(&l.to_string())), "{log:?}");
+    assert!(!log.iter().any(|l| l.starts_with("ask 3") || l.starts_with("end 3")), "a server that refused is never signalled: {log:?}");
+    assert!(left.iter().filter(|o| o.role == others::Role::Background).all(|o| o.busy), "it is at work now: {left:?}");
     assert!(!log.iter().any(|l| l.ends_with(" 40") || l.ends_with(" 41")), "windows are not touched before the user says so: {log:?}");
 
     // Close them and update, where windows are asked (Windows: the close button's request): the
-    // window is asked, never ended; it keeps its prompt open.
+    // server at work is asked and then ended; the window is asked, never ended, and keeps its
+    // prompt open.
     fake.log.borrow_mut().clear();
-    let left = fake.close(&found, true);
-    assert_eq!(left, vec![40, 41]);
+    let left = fake.close(&left, true);
+    assert_eq!(left.iter().map(|o| o.pid).collect::<Vec<_>>(), vec![40, 41]);
     let log = fake.log.borrow().clone();
-    assert!(log.contains(&"ask 41".into()), "{log:?}");
+    assert!(log.contains(&"ask 32".into()) && log.contains(&"ask 41".into()), "{log:?}");
     assert!(!log.contains(&"ask 40".into()), "the window is asked, not the copy that watches it: {log:?}");
     assert!(!log.iter().any(|l| l.starts_with("end 4")), "a window is never ended: {log:?}");
 }
@@ -2139,8 +2152,14 @@ fn on_unix_a_window_is_never_signalled_and_the_update_waits_for_the_user_to_clos
     assert_eq!(others::ASKS_WINDOWS, !cfg!(unix));
     let found = others::find(&windows_machine(), 11, Path::new(r"C:\Program Files\SolidCraft"), &windows_idle());
     let all: Vec<u32> = found.iter().map(|o| o.pid).collect();
-    let fake = FakeSystem { running: std::cell::RefCell::new(all.clone()), log: Default::default(), answers: vec![22, 24], unaskable: vec![32] };
-    let left = fake.close_asking(&found, true, false);
+    let fake = FakeSystem {
+        running: std::cell::RefCell::new(all.clone()),
+        log: Default::default(),
+        answers: vec![22, 24],
+        unaskable: vec![32],
+        stops: Vec::new(),
+    };
+    let left: Vec<u32> = fake.close_asking(&found, true, false).iter().map(|o| o.pid).collect();
     assert_eq!(left, vec![40, 41], "the window stays until the user closes it");
     let log = fake.log.borrow().clone();
     assert!(!log.iter().any(|l| l.ends_with(" 40") || l.ends_with(" 41")), "a window is never signalled: {log:?}");
@@ -2148,7 +2167,8 @@ fn on_unix_a_window_is_never_signalled_and_the_update_waits_for_the_user_to_clos
 
     // The user closes the window while the update waits: nothing is left, and still nothing was
     // sent to it.
-    let user = FakeSystem { running: std::cell::RefCell::new(all), log: Default::default(), answers: vec![22, 24], unaskable: vec![32] };
+    let user =
+        FakeSystem { running: std::cell::RefCell::new(all), log: Default::default(), answers: vec![22, 24], unaskable: vec![32], stops: Vec::new() };
     let waited = std::cell::Cell::new(0u32);
     let ask = |pid: u32| {
         user.log.borrow_mut().push(format!("ask {pid}"));
@@ -2170,7 +2190,8 @@ fn on_unix_a_window_is_never_signalled_and_the_update_waits_for_the_user_to_clos
             user.running.borrow_mut().retain(|p| *p != 40 && *p != 41);
         }
     };
-    let how = others::Ending { ask: &ask, end: &end, running: &running, sleep: &sleep };
+    let stop = |_: u32| true;
+    let how = others::Ending { stop: &stop, ask: &ask, end: &end, running: &running, sleep: &sleep };
     assert!(others::close_asking(&found, true, false, &how).is_empty());
     let log = user.log.borrow().clone();
     assert!(!log.iter().any(|l| l.ends_with(" 40") || l.ends_with(" 41")), "{log:?}");
@@ -2178,10 +2199,11 @@ fn on_unix_a_window_is_never_signalled_and_the_update_waits_for_the_user_to_clos
 
 /// Real programs that look like SolidCraft's: copies of `sleep` named `solidcraft-cli` (a CLI,
 /// as an MCP client starts it) and `solidcraft` (a window), in a folder that stands for the
-/// installation. The update finds both, closes the CLI and leaves the window running.
+/// installation. The update finds both; the CLI, which says nothing of its work, is at work: left
+/// alone unasked, and asked to end with SIGTERM once the user says so. The window is left running.
 #[cfg(unix)]
 #[test]
-fn a_running_mcp_server_holding_the_installation_is_closed_and_a_window_is_left_alone() {
+fn a_command_line_run_holding_the_installation_is_ended_only_once_the_user_says_so() {
     let install = scratch();
     let sleep = ["/bin/sleep", "/usr/bin/sleep"].into_iter().find(|p| Path::new(p).exists()).unwrap();
     for name in ["solidcraft-cli", "solidcraft"] {
@@ -2198,14 +2220,8 @@ fn a_running_mcp_server_holding_the_installation_is_closed_and_a_window_is_left_
     let window = Kill(std::process::Command::new(install.0.join("solidcraft")).arg("601").spawn().unwrap());
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let found = loop {
-        let list = solidcraft_io::processes::list();
-        // The server waits for a call, as its report says.
-        let reports: Vec<_> = list
-            .iter()
-            .filter(|p| p.pid == server.0.id())
-            .map(|p| solidcraft_io::at_work::Report { pid: p.pid, started: p.started, calls: 0 })
-            .collect();
-        let found = others::find(&list, std::process::id(), &install.0, &reports);
+        // The server says nothing (no report): it is at work.
+        let found = others::find(&solidcraft_io::processes::list(), std::process::id(), &install.0, &[]);
         if found.len() >= 2 || std::time::Instant::now() > deadline {
             break found;
         }
@@ -2214,8 +2230,13 @@ fn a_running_mcp_server_holding_the_installation_is_closed_and_a_window_is_left_
     let role = |pid: u32| found.iter().find(|o| o.pid == pid).map(|o| o.role);
     assert_eq!(role(server.0.id()), Some(others::Role::Background), "{found:?}");
     assert_eq!(role(window.0.id()), Some(others::Role::Window), "{found:?}");
+    assert!(found.iter().any(|o| o.pid == server.0.id() && o.busy));
+    // Unasked, a program at work is left alone.
     let left = others::close(&found, false, &others::system());
-    assert_eq!(left.iter().map(|o| o.pid).collect::<Vec<_>>(), vec![window.0.id()]);
+    assert!(left.iter().any(|o| o.pid == server.0.id()) && left.iter().any(|o| o.pid == window.0.id()), "{left:?}");
+    // The user said to end it (the window aside, which the user closes on Unix).
+    let servers: Vec<_> = found.iter().filter(|o| o.role == others::Role::Background).cloned().collect();
+    assert!(others::close(&servers, true, &others::system()).is_empty());
     let status = server.0.wait().unwrap();
     use std::os::unix::process::ExitStatusExt as _;
     assert_eq!(status.signal(), Some(15), "asked with SIGTERM, not killed: {status:?}");
@@ -2304,8 +2325,8 @@ fn mac_machine() -> Vec<solidcraft_io::processes::Process> {
 /// Claude's server is answering a call; Cursor's waits.
 fn mac_reports() -> Vec<solidcraft_io::at_work::Report> {
     vec![
-        solidcraft_io::at_work::Report { pid: 8, started: started(8), calls: 1 },
-        solidcraft_io::at_work::Report { pid: 10, started: started(10), calls: 0 },
+        solidcraft_io::at_work::Report { pid: 8, started: started(8), calls: 1, holds_work: false },
+        solidcraft_io::at_work::Report { pid: 10, started: started(10), calls: 0, holds_work: false },
     ]
 }
 
@@ -2340,11 +2361,11 @@ fn servers_answering_calls_and_command_line_runs_are_at_work_and_quick_look_is_f
     let found = others::find(&orphan, 5, Path::new("/Applications/SolidCraft.app"), &[]);
     assert_eq!(others::describe(&found), "1 SolidCraft program at work");
     // A report left by an earlier program with the same id says nothing about this one.
-    let reused = vec![solidcraft_io::at_work::Report { pid: 10, started: started(10) - 60, calls: 0 }];
+    let reused = vec![solidcraft_io::at_work::Report { pid: 10, started: started(10) - 60, calls: 0, holds_work: false }];
     let found = others::find(&mac_machine(), 5, Path::new("/Applications/SolidCraft.app"), &reused);
     assert!(found.iter().find(|o| o.pid == 10).is_some_and(|o| o.busy));
     // On Windows the launcher is at work when the app it started is.
-    let reports = vec![solidcraft_io::at_work::Report { pid: 22, started: started(22), calls: 2 }];
+    let reports = vec![solidcraft_io::at_work::Report { pid: 22, started: started(22), calls: 2, holds_work: false }];
     let found = others::find(&windows_machine(), 11, Path::new(r"C:\Program Files\SolidCraft"), &reports);
     let busy = |pid: u32| found.iter().find(|o| o.pid == pid).map(|o| o.busy);
     assert_eq!((busy(21), busy(22)), (Some(true), Some(true)));
@@ -2354,12 +2375,18 @@ fn servers_answering_calls_and_command_line_runs_are_at_work_and_quick_look_is_f
 fn programs_at_work_are_ended_only_when_the_user_says_so() {
     let found = others::find(&mac_machine(), 5, Path::new("/Applications/SolidCraft.app"), &mac_reports());
     let all: Vec<u32> = found.iter().map(|o| o.pid).collect();
-    let fake = FakeSystem { running: std::cell::RefCell::new(all.clone()), log: Default::default(), answers: all.clone(), unaskable: vec![] };
-    let left = fake.close(&found, false);
+    let fake = FakeSystem {
+        running: std::cell::RefCell::new(all.clone()),
+        log: Default::default(),
+        answers: all.clone(),
+        unaskable: vec![],
+        stops: vec![10],
+    };
+    let left: Vec<u32> = fake.close(&found, false).iter().map(|o| o.pid).collect();
     assert_eq!(left, vec![8, 12], "the server answering a call and the run go on");
     let log = fake.log.borrow().clone();
     assert!(!log.iter().any(|l| l.ends_with(" 8") || l.ends_with(" 12")), "nothing was sent to them: {log:?}");
-    assert!(["ask 10", "ask 13", "ask 14"].iter().all(|a| log.contains(&a.to_string())), "{log:?}");
+    assert!(["stop 10", "ask 13", "ask 14"].iter().all(|a| log.contains(&a.to_string())), "{log:?}");
     // Close them and update.
     assert!(fake.close(&found, true).is_empty());
     let log = fake.log.borrow().clone();
@@ -2461,4 +2488,45 @@ fn a_quit_with_nothing_at_work_or_without_prompts_asks_nothing() {
     at_quit::set_root(&mut app, Some(PathBuf::from("/Applications/SolidCraft.app")));
     app.quit_requested = true;
     assert!(at_quit::settled(&app));
+}
+
+/// The question shows in a clean view too: the quit waits for its answer.
+#[test]
+fn the_quit_question_shows_in_a_clean_view() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("tab.window.clean", json!({"on": true})).unwrap();
+    assert!(crate::view_windows::is_clean(&h.app));
+    at_quit::set_root(&mut h.app, Some(PathBuf::from("/Applications/SolidCraft.app")));
+    h.app.docs.quit_chosen = true;
+    h.app.quit_requested = true;
+    at_quit::decide(&mut h.app, Some(others::AtQuit { end: Vec::new(), ask: vec![nobody(u32::MAX - 10)] }));
+    h.frames(3);
+    let at = h.widget("Leave them running").expect("the question is shown in the clean view");
+    h.call("ui.click", json!({"x": at[0], "y": at[1]}));
+    h.frames(2);
+    assert!(h.app.ready_to_quit());
+}
+
+/// `app.quit {ask: false}`: refused for an unsaved design, it leaves the next quit's question as
+/// it was; accepted while the question is open, it answers Leave them running.
+#[test]
+fn a_quit_without_prompts_leaves_programs_at_work_only_when_it_goes_ahead() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("parameters.add", json!({"name": "width", "expression": "12 mm"})).unwrap();
+    let refused = h.call("app.quit", json!({"ask": false}));
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert!(!h.app.updater.at_quit.unattended, "a refused quit changes nothing");
+
+    let mut h = crate::scenario::Harness::new();
+    at_quit::set_root(&mut h.app, Some(PathBuf::from("/Applications/SolidCraft.app")));
+    h.app.docs.quit_chosen = true;
+    h.app.quit_requested = true;
+    at_quit::decide(&mut h.app, Some(others::AtQuit { end: Vec::new(), ask: vec![nobody(u32::MAX - 11)] }));
+    h.frames(2);
+    assert!(at_quit::asking(&h.app));
+    assert_eq!(h.call("app.quit", json!({"ask": false, "force": true}))["result"]["quitting"], true);
+    h.frames(2);
+    assert!(!at_quit::asking(&h.app) && h.app.ready_to_quit(), "nobody answers: the programs are left running");
+    assert!(at_quit::take_ending(&mut h.app).is_none());
 }

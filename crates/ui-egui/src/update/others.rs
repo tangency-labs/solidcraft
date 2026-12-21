@@ -129,7 +129,7 @@ pub fn find(list: &[Process], me: u32, root: &Path, reports: &[Report]) -> Vec<O
         }
     };
     // Waiting for its next call, by its own report; a program without one is at work.
-    let waits = |p: &Process| reports.iter().any(|r| r.of(p) && r.calls == 0);
+    let waits = |p: &Process| reports.iter().any(|r| r.of(p) && r.idle());
     let found: Vec<(&Process, Role)> = list.iter().filter(|p| !mine.contains(&p.pid)).filter_map(|p| Some((p, role(p)?))).collect();
     let role_of = |pid: Option<u32>| pid.and_then(|pid| found.iter().find(|(p, _)| p.pid == pid).map(|(_, r)| *r));
     found
@@ -167,6 +167,8 @@ fn client_name(name: &str) -> String {
 
 /// What the update does about the other programs it found.
 pub struct Ending<'a> {
+    /// Ask a server that reads as idle to stop if it still is (solidcraft_io::at_work::request_stop).
+    pub stop: &'a dyn Fn(u32) -> bool,
     pub ask: &'a dyn Fn(u32) -> bool,
     pub end: &'a dyn Fn(u32) -> bool,
     pub running: &'a dyn Fn(u32) -> bool,
@@ -185,9 +187,11 @@ pub const WINDOW_GRACE: Duration = Duration::from_secs(60);
 /// there the user closes the windows, and the update only waits for them.
 pub const ASKS_WINDOWS: bool = !cfg!(unix);
 
-/// Close `others`: the Quick Look extensions and the MCP servers waiting for a call always (asked,
-/// then ended after [`BACKGROUND_GRACE`]); with `all`, the background programs at work the same
-/// way, and the other windows: asked where [`ASKS_WINDOWS`], never ended, and waited for up to
+/// Close `others`: the Quick Look extensions always (asked, then ended after [`BACKGROUND_GRACE`]);
+/// the MCP servers that read as idle are asked to stop if they still are, and never ended: one
+/// that has started a call or holds work since goes on, and is returned as at work. With `all`
+/// (the user said so), the background programs at work are asked and ended like the extensions,
+/// and the other windows are asked where [`ASKS_WINDOWS`], never ended, and waited for up to
 /// [`WINDOW_GRACE`]. Returns the ones still running.
 pub fn close(others: &[Other], all: bool, how: &Ending) -> Vec<Other> {
     close_asking(others, all, ASKS_WINDOWS, how)
@@ -196,12 +200,17 @@ pub fn close(others: &[Other], all: bool, how: &Ending) -> Vec<Other> {
 /// [`close`], asking the windows only when `ask_windows` (the tests take both ways).
 pub fn close_asking(others: &[Other], all: bool, ask_windows: bool, how: &Ending) -> Vec<Other> {
     let windows = all;
+    // Idle servers decide themselves, at the moment they are asked (solidcraft_io::at_work).
+    let stopping: Vec<&Other> = others.iter().filter(|o| o.role == Role::Background && !o.busy && !all).collect();
+    for o in &stopping {
+        (how.stop)(o.pid);
+    }
     // A window is asked through the app itself, not the copy that watches it for crashes, which
     // ends after it.
     let asked: Vec<&Other> = others
         .iter()
         .filter(|o| match o.role {
-            Role::Background => all || !o.busy,
+            Role::Background => all,
             Role::QuickLook => true,
             Role::Window => windows && ask_windows && o.counted,
         })
@@ -225,7 +234,9 @@ pub fn close_asking(others: &[Other], all: bool, ask_windows: bool, how: &Ending
         }
     };
     let background: Vec<u32> = asked.iter().filter(|o| o.role != Role::Window).map(|o| o.pid).collect();
-    wait(&background, BACKGROUND_GRACE);
+    let all_background: Vec<u32> = background.iter().copied().chain(stopping.iter().map(|o| o.pid)).collect();
+    wait(&all_background, BACKGROUND_GRACE);
+    // Only what the user agreed to, and what holds nothing, is ended after the grace.
     let mut stuck = 0;
     for &pid in &background {
         if (how.running)(pid) {
@@ -241,12 +252,24 @@ pub fn close_asking(others: &[Other], all: bool, ask_windows: bool, how: &Ending
         let open: Vec<u32> = others.iter().filter(|o| o.role == Role::Window && o.counted).map(|o| o.pid).collect();
         wait(&open, WINDOW_GRACE);
     }
-    others.iter().filter(|o| (how.running)(o.pid)).cloned().collect()
+    others
+        .iter()
+        .filter(|o| (how.running)(o.pid))
+        .map(|o| {
+            let mut o = o.clone();
+            // An idle server that didn't stop had a call or work by then.
+            if stopping.iter().any(|s| s.pid == o.pid) {
+                o.busy = true;
+            }
+            o
+        })
+        .collect()
 }
 
 /// The system's own process calls.
 pub fn system() -> Ending<'static> {
     Ending {
+        stop: &solidcraft_engine::io::at_work::request_stop,
         ask: &solidcraft_engine::io::processes::ask_to_end,
         end: &solidcraft_engine::io::processes::end,
         running: &solidcraft_engine::io::processes::running,
