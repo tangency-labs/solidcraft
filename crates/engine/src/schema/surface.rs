@@ -275,8 +275,25 @@ pub struct OffsetParams {
     /// true. False makes a solid of it, as features saved before it keep.
     #[serde(default)]
     pub stays_surface: Option<bool>,
+    /// How picked faces that turn sharply across an edge they share move. "extended" (the
+    /// default): as one sheet, each extended until the offsets meet or trimmed where they cross,
+    /// joined exactly (the tolerance plays no part there); faces it cannot join move apart, with
+    /// a warning naming them. "apart": each face on its own, so they
+    /// come apart there, as features saved before it build.
+    #[serde(default)]
+    pub corners: Option<OffsetCornersParam>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
+}
+
+/// Surface Offset's `corners`.
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OffsetCornersParam {
+    /// Faces across a sharp edge move as one sheet, extended or trimmed to meet.
+    Extended,
+    /// Each face moves on its own; across a sharp edge they come apart.
+    Apart,
 }
 
 /// Untrim's `face`: `{body, point}`, a point on a face of a body, read as the handler reads it,
