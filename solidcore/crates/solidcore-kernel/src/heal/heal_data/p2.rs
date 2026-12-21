@@ -4234,8 +4234,18 @@ pub(in crate::heal) fn certified_edge_face_gap_capped(
             Some(SurfaceKind::ProceduralBlend(pb)) => pb.bound(),
             _ => 0.0,
         };
-        // (a bound that is a sum with the net's is taken as it is)
-        let cap = if net_off == 0.0 { cap } else { None };
+        // (a bound that is a sum with the net's is taken as it is; otherwise raise the cap to any
+        // larger face gap already proved on this edge since only the maximum across faces matters)
+        let cap = if net_off == 0.0 {
+            match (cap, most) {
+                (Some(c), Some(m)) => Some(c.max(m)),
+                (Some(c), None) => Some(c),
+                (None, Some(m)) => Some(m),
+                (None, None) => None,
+            }
+        } else {
+            None
+        };
         let Some(g) =
             curve_face_gap_bound_capped(k, b, f, spline, [range.min(), range.max()], floor, cap)?
         else {

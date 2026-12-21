@@ -159,7 +159,11 @@ type Written<T = ()> = std::result::Result<T, WriteError>;
 /// Refused: nesting past 48, a string over 1 MiB, an array of more than [`MAX_ITEMS`], a float
 /// over 1e12 in size, more than [`MAX_VALUES`] values, more than [`MAX_BYTES`] in `out`.
 pub(super) fn write_serialized<T: Serialize + ?Sized>(value: &T, out: &mut Vec<u8>) -> Result<()> {
-    let mut w = Writer { out, values: 0 };
+    let mut w = Writer {
+        out,
+        scratch: Vec::new(),
+        values: 0,
+    };
     value
         .serialize(Ser {
             w: &mut w,
@@ -170,6 +174,7 @@ pub(super) fn write_serialized<T: Serialize + ?Sized>(value: &T, out: &mut Vec<u
 
 struct Writer<'a> {
     out: &'a mut Vec<u8>,
+    scratch: Vec<u8>,
     values: usize,
 }
 
@@ -328,13 +333,13 @@ pub(super) struct Object<'w, 'a> {
     w: &'w mut Writer<'a>,
     depth: usize,
     at: usize,
-    entries: Vec<(String, usize)>,
+    entries: Vec<(std::borrow::Cow<'static, str>, usize)>,
     /// The key of the entry whose value comes next.
-    key: Option<String>,
+    key: Option<std::borrow::Cow<'static, str>>,
 }
 
 impl Object<'_, '_> {
-    fn key(&mut self, key: String) -> Written {
+    fn key(&mut self, key: std::borrow::Cow<'static, str>) -> Written {
         if self.entries.len() >= MAX_ITEMS {
             return Err(refuse("object budget"));
         }
@@ -354,30 +359,36 @@ impl Object<'_, '_> {
         self.entries.push((key, self.w.out.len()));
         Ok(())
     }
-    fn entry<T: Serialize + ?Sized>(&mut self, key: &str, value: &T) -> Written {
-        self.key(key.to_owned())?;
+    fn entry<T: Serialize + ?Sized>(&mut self, key: &'static str, value: &T) -> Written {
+        self.key(std::borrow::Cow::Borrowed(key))?;
         self.value(value)
     }
     fn close(self) -> Written {
         let Object { w, at, entries, .. } = self;
         let first = at + 4;
-        if !entries.windows(2).all(|p| matches!(p, [a, b] if a.0 < b.0)) {
+        if !entries
+            .windows(2)
+            .all(|p| matches!(p, [a, b] if a.0.as_ref() < b.0.as_ref()))
+        {
             // In key order, as a JSON object (a map by key) holds them. A key twice would keep
             // only its last value there; no record repeats one.
             let mut spans: Vec<(&str, usize, usize)> = Vec::with_capacity(entries.len());
             let mut start = first;
             for (key, end) in &entries {
-                spans.push((key.as_str(), start, *end));
+                spans.push((key.as_ref(), start, *end));
                 start = *end;
             }
             spans.sort_by(|a, b| a.0.cmp(b.0));
             if spans.windows(2).any(|p| matches!(p, [a, b] if a.0 == b.0)) {
                 return Err(refuse("duplicate key"));
             }
-            let written = w.out.split_off(first);
+            let tail = w.out.get(first..).ok_or_else(|| refuse("object"))?;
+            w.scratch.clear();
+            w.scratch.extend_from_slice(tail);
+            w.out.truncate(first);
             for (_, start, end) in spans {
                 w.out.extend_from_slice(
-                    written
+                    w.scratch
                         .get(start - first..end - first)
                         .ok_or_else(|| refuse("object"))?,
                 );
@@ -709,7 +720,7 @@ impl serde::ser::SerializeMap for Object<'_, '_> {
     type Error = WriteError;
     fn serialize_key<T: Serialize + ?Sized>(&mut self, key: &T) -> Written {
         let key = key.serialize(Key)?;
-        self.key(key)
+        self.key(std::borrow::Cow::Owned(key))
     }
     fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Written {
         self.value(value)

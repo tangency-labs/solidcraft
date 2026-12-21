@@ -1994,6 +1994,15 @@ impl Body {
         }
     }
 
+    /// The body's already-materialized SMLib form, if kept, without building one.
+    #[cfg(test)]
+    pub(crate) fn smlib_kept(&self) -> Option<std::sync::Arc<solidcraft_smlib::Brep>> {
+        if let Some(own) = self.own() {
+            return own.smlib_kept();
+        }
+        self.smlib.get()
+    }
+
     /// [`Body::smlib`] for an operation that consumes the form: the form the body keeps, when it
     /// keeps one, else one made from the record now and not kept, so that the operation may take
     /// it over rather than copy it. Made as [`Body::smlib`] makes it, so it is the same form; a
