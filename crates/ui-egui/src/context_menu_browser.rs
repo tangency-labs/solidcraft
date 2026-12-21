@@ -186,7 +186,12 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
             let bodies = bodies.to_vec();
             app.pick_save(&format!("{name}.step"), &formats, move |app, path| {
                 let Some(path) = path else { return };
-                let mut params = json!({"bodies": bodies, "path": path, "hierarchy": app.preferences.glb_export_hierarchy});
+                let mut params = json!({
+                    "bodies": bodies,
+                    "path": path,
+                    "hierarchy": app.preferences.glb_export_hierarchy,
+                    "instance_suffix": app.preferences.step_export_instance_suffix,
+                });
                 crate::toolbar::with_export_writer(app, &path, &mut params);
                 // Written on the file worker, as File › Export is.
                 crate::file_load::export(app, &path, params, false);
@@ -208,9 +213,14 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 app.edit_sketch(id);
             }
         }
+        "ui.editSketchInPlace" => {
+            if let Some(id) = id_of(p, "sketch") {
+                app.open_sketch(id, None, None, crate::SketchOpen::InPlace);
+            }
+        }
         "ui.enterBrush3d" => {
             if let Some(id) = id_of(p, "sketch") {
-                app.open_sketch(id, None, None, false);
+                app.open_sketch(id, None, None, crate::SketchOpen::KeepView);
                 if app.session.active_sketch == Some(id) {
                     app.start(crate::brush_3d::COMMAND);
                 }
@@ -228,7 +238,11 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 replace_sketch_from_file(app, id, at);
             }
         }
-        "ui.editDimensions" => app.viewport.edit_dimensions = id_of(p, "sketch"),
+        "ui.editDimensions" => {
+            app.viewport.edit_dimensions = id_of(p, "sketch");
+            app.viewport.edit_feature = id_of(p, "feature");
+            crate::feature_dims::cancel();
+        }
         "ui.activate" => {
             if id_of(p, "component").is_some() {
                 let _ = app.run("component.activate", p.clone());
@@ -258,14 +272,16 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
         }
         "ui.moveOccurrence" => {
             if let Some(o) = id_of(p, "occurrence") {
-                if crate::joint_handles::begin(app, o) {
-                    return true;
-                }
-                // Move/Copy on the component: it moves by its placement, at the placement named.
                 let path: Vec<u64> =
                     p.get("path").and_then(Value::as_array).map(|p| p.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
                 let path = if path.last() == Some(&o) { path } else { crate::dialogs_move::first_path(app, o) };
-                crate::dialogs_move::open_on_occurrence(app, path, false);
+                let paths = crate::browser::selected_occurrence_paths(app, &path);
+                if paths.len() > 1 {
+                    crate::joint_handles::close(app);
+                } else if crate::joint_handles::begin(app, o) {
+                    return true;
+                }
+                crate::dialogs_move::open_on_occurrences(app, paths, false);
             }
         }
         "ui.canvasVisible" | "ui.canvasLocked" => {
@@ -304,8 +320,11 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
             }
         }
         "ui.editFeature" => {
+            // `at`: the point of a fillet's or chamfer's face right-clicked in the view, which the
+            // arrow and value box open beside (#32697).
+            let at = p.get("at").and_then(|v| serde_json::from_value::<[f64; 3]>(v.clone()).ok()).map(|[x, y, z]| cad_values::Vec3::new(x, y, z));
             if let Some(f) = id_of(p, "feature") {
-                app.edit_feature(f);
+                app.edit_feature_at(f, at);
             }
         }
         "ui.appearance" => {
@@ -362,12 +381,12 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
             }
         }
         "ui.editPointCloud" => {
-            if let Some(c) = id_of(p, "cloud") {
+            if let Some(c) = p.get("cloud").and_then(ObjectId::from_json) {
                 app.tree.cloud_panel = Some(crate::browser::CloudPanel::new(app, c));
             }
         }
         "scan.align" if item.params.is_some() => {
-            if let Some(c) = id_of(p, "cloud") {
+            if let Some(c) = p.get("cloud").and_then(ObjectId::from_json) {
                 app.dialog = Some(crate::dialogs_scan_align::start_for_cloud(&app.session, c));
             } else {
                 app.start("scan.align");

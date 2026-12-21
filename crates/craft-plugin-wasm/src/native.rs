@@ -80,6 +80,7 @@ fn link_host_query<H: PluginHost + 'static>(linker: &mut Linker<State<H>>, grant
     Ok(())
 }
 include!(concat!(env!("OUT_DIR"), "/panels.rs"));
+include!(concat!(env!("OUT_DIR"), "/panels_v2.rs"));
 include!(concat!(env!("OUT_DIR"), "/exporter.rs"));
 
 /// An exporter reads the design through commands and reports progress as it goes. An import the
@@ -243,15 +244,17 @@ fn stopped_clock<H: PluginHost>(host: &H) -> Option<Instant> {
 /// A duration budget avoids overflowing an Instant for large user-approved deadlines.
 struct GuestDeadline {
     remaining: Duration,
+    budget_ms: u64,
     running_since: Option<Instant>,
 }
 impl GuestDeadline {
     fn new(milliseconds: u64) -> Self {
-        Self { remaining: Duration::from_millis(milliseconds), running_since: None }
+        Self { remaining: Duration::from_millis(milliseconds), budget_ms: milliseconds, running_since: None }
     }
     /// The budget that is left until `end`: a dialog's source reads and guest hook share one deadline.
     fn until(end: Instant) -> Self {
-        Self { remaining: end.saturating_duration_since(Instant::now()), running_since: None }
+        let remaining = end.saturating_duration_since(Instant::now());
+        Self { remaining, budget_ms: u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX), running_since: None }
     }
     fn transition(&mut self, hook: CallHook, now: Instant) {
         if hook.entering_host() {
@@ -261,6 +264,9 @@ impl GuestDeadline {
         } else {
             self.running_since.get_or_insert(now);
         }
+    }
+    fn running_ms(&self) -> u64 {
+        u64::try_from(Duration::from_millis(self.budget_ms).saturating_sub(self.remaining).as_millis()).unwrap_or(u64::MAX)
     }
     fn expired(&self, now: Instant) -> bool {
         self.running_since.map_or(Duration::ZERO, |started| now.saturating_duration_since(started)) >= self.remaining
@@ -297,6 +303,8 @@ struct State<H> {
     forms: bool,
     limits: MemoryLimits,
     execution_limits: Limits,
+    /// Snapshot of Wasmtime fuel at the latest guest-to-host boundary.
+    fuel_remaining: u64,
     failed: Option<HostError>,
     calls: u64,
     max_calls: u64,
@@ -436,7 +444,12 @@ impl<H: PluginHost> commands::Host for State<H> {
             return Err(self.fail(HostError::PermissionDenied { permission: format!("edit command {command} from read entry") }));
         }
         let args = serde_json::from_str(&args).map_err(|e| self.fail(HostError::InvalidInput { field: command.clone(), reason: e.to_string() }))?;
-        let result = self.host.run_command(&command, &args).map_err(|e| self.fail(e))?;
+        // A command's own error is an answer the entry can act on, as from a script; the host
+        // left the design as it was (#25682). A refused permission, a limit or a cancel fails the run.
+        let result = self.host.run_command(&command, &args).map_err(|e| match e {
+            HostError::CommandFailed { .. } => wit_error(e),
+            e => self.fail(e),
+        })?;
         let text = serde_json::to_string(&result).map_err(|e| self.fail(trap(e.to_string())))?;
         if text.len() > MAX_JSON_BYTES {
             // The refusal names the command and both sizes: the plugin author can only make the
@@ -544,6 +557,16 @@ impl<H: PluginHost> log::Host for State<H> {
     }
 }
 impl<H: PluginHost> control::Host for State<H> {
+    fn usage(&mut self) -> control::RunUsage {
+        control::RunUsage {
+            fuel_used: self.execution_limits.fuel.saturating_sub(self.fuel_remaining),
+            fuel_limit: self.execution_limits.fuel,
+            host_calls_used: self.calls,
+            host_calls_limit: self.max_calls,
+            elapsed_ms: self.deadline.running_ms(),
+            deadline_ms: self.deadline.budget_ms,
+        }
+    }
     fn progress(&mut self, fraction: f32, message: String) {
         if self.check().is_err() {
             return;
@@ -1310,6 +1333,7 @@ fn execute<H: PluginHost + 'static>(
         deadline: GuestDeadline::new(deadline_ms),
         stopped_at,
         execution_limits: Limits::default(),
+        fuel_remaining: 0,
         limits: store_limits(limits, 10_000),
         import: None,
         panels: runtime.ui.clone(),
@@ -1334,7 +1358,11 @@ fn execute<H: PluginHost + 'static>(
                 } else if runtime.is_exporter() {
                     exporter_bindings::ExporterPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)?;
                 } else if ui::enabled(runtime) {
-                    panel_bindings::PanelPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)?;
+                    if panel_v2(&engine, &component) {
+                        panel_v2_bindings::PanelPluginV2::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)?;
+                    } else {
+                        panel_bindings::PanelPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)?;
+                    }
                 } else {
                     // Command hooks may also import design-state or forms; the hook-only WIT world stays unchanged.
                     bindings::CommandPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)?;
@@ -1342,7 +1370,13 @@ fn execute<H: PluginHost + 'static>(
                 let guest = dialog_bindings::DialogPlugin::instantiate(&mut store, &component, &linker)?;
                 Ok(guest.craft_plugin_dialog_provider().call_update_fields(&mut store, &entry.name, &params)?.map_err(host_error))
             }
-            Wit::Current if ui::enabled(runtime) => ui::call_entry(&engine, &mut store, &component, runtime, &entry.name, &params, event),
+            Wit::Current if ui::enabled(runtime) => {
+                if panel_v2(&engine, &component) {
+                    ui_v2::call_entry(&engine, &mut store, &component, runtime, &entry.name, &params, event)
+                } else {
+                    ui::call_entry(&engine, &mut store, &component, runtime, &entry.name, &params, event)
+                }
+            }
             Wit::Current => {
                 let mut linker = Linker::new(&engine);
                 link_host_query(&mut linker, &store.data().granted_capabilities)?;
@@ -1381,7 +1415,6 @@ fn execute<H: PluginHost + 'static>(
                 limits.fuel
             );
             let state = store.data_mut();
-            let running = Duration::from_millis(deadline_ms).saturating_sub(state.deadline.remaining);
             let usage = craft_plugin::RunUsage {
                 fuel_consumed,
                 fuel_limit: limits.fuel,
@@ -1389,7 +1422,7 @@ fn execute<H: PluginHost + 'static>(
                 host_calls_limit: state.max_calls,
                 memory_peak_bytes: u64::try_from(state.limits.peak_bytes).unwrap_or(u64::MAX),
                 memory_limit_bytes: u64::try_from(limits.memory_mib).unwrap_or(u64::MAX).saturating_mul(1024 * 1024),
-                running_ms: u64::try_from(running.as_millis()).unwrap_or(u64::MAX),
+                running_ms: state.deadline.running_ms(),
                 deadline_ms,
             };
             state.host.run_usage(usage);
@@ -1458,6 +1491,10 @@ fn prepare_store<H: PluginHost + 'static>(store: &mut Store<State<H>>, limits: &
     store.set_fuel(limits.fuel).map_err(|e| trap(e.to_string()))?;
     store.set_epoch_deadline(1);
     store.call_hook(|mut context, hook| {
+        if hook.entering_host() {
+            let remaining = context.get_fuel()?;
+            context.data_mut().fuel_remaining = remaining;
+        }
         let now = context.data().now();
         context.data_mut().deadline.transition(hook, now);
         Ok(())
@@ -1628,7 +1665,11 @@ pub(super) fn check_component(manifest: &Manifest, bytes: &[u8], options: Runtim
         } else if ui::enabled(runtime)
             || manifest.capabilities.iter().any(|capability| capability.split_once('@').is_some_and(|(name, _)| name == "ui"))
         {
-            panel_bindings::PanelPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(link)?;
+            if panel_v2(&engine, &component) {
+                panel_v2_bindings::PanelPluginV2::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(link)?;
+            } else {
+                panel_bindings::PanelPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(link)?;
+            }
         } else {
             bindings::CommandPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(link)?;
         }
@@ -1650,8 +1691,16 @@ pub(super) fn check_component(manifest: &Manifest, bytes: &[u8], options: Runtim
         exporter_bindings::ExporterPluginPre::new(linker.instantiate_pre(&component).map_err(link)?).map_err(link)?;
     } else if ui::enabled(runtime) || manifest.capabilities.iter().any(|capability| capability.split_once('@').is_some_and(|(name, _)| name == "ui"))
     {
-        panel_bindings::PanelPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(link)?;
-        panel_bindings::PanelPluginPre::new(linker.instantiate_pre(&component).map_err(link)?).map_err(link)?;
+        if panel_v2(&engine, &component) {
+            panel_v2_bindings::PanelPluginV2::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(link)?;
+        } else {
+            panel_bindings::PanelPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(link)?;
+        }
+        if panel_v2(&engine, &component) {
+            panel_v2_bindings::PanelPluginV2Pre::new(linker.instantiate_pre(&component).map_err(link)?).map_err(link)?;
+        } else {
+            panel_bindings::PanelPluginPre::new(linker.instantiate_pre(&component).map_err(link)?).map_err(link)?;
+        }
     } else {
         bindings::CommandPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).map_err(link)?;
         bindings::CommandPluginPre::new(linker.instantiate_pre(&component).map_err(link)?).map_err(link)?;
@@ -2256,6 +2305,7 @@ fn run_import_or_dialog<H: PluginHost + 'static>(
         stopped_at,
         // A large converter has a large indirect-call table.
         execution_limits: Limits::default(),
+        fuel_remaining: 0,
         limits: store_limits(limits, 1_000_000),
         import: Some(import),
         panels: None,
@@ -2418,6 +2468,7 @@ pub(super) fn run_export<H: PluginHost + 'static>(
         deadline: GuestDeadline::new(limits.deadline_ms),
         stopped_at,
         execution_limits: Limits::default(),
+        fuel_remaining: 0,
         limits: store_limits(limits, 1_000_000),
         import: None,
         panels: None,
@@ -2462,4 +2513,39 @@ pub(crate) mod screen;
 #[cfg(test)]
 mod tests;
 pub(crate) mod ui;
+mod ui_v2 {
+    include!(concat!(env!("OUT_DIR"), "/ui_v2.rs"));
+}
+
+fn panel_v2(engine: &Engine, component: &Component) -> bool {
+    let package = craft_plugin::API.split_once('@').map(|(package, _)| package).unwrap_or(craft_plugin::API);
+    component.component_type().exports(engine).any(|(name, _)| name.starts_with(&format!("{package}/ui-provider-v2@")))
+}
+
+pub(crate) fn ui_describe<H: PluginHost + 'static>(
+    host: H,
+    manifest: &Manifest,
+    bytes: &[u8],
+    options: RuntimeOptions,
+) -> (H, Result<craft_plugin::ui::Declarations>) {
+    let prepared = (|| {
+        let runtime = manifest.runtime.as_ref().ok_or_else(|| component_error("no executable runtime"))?;
+        runtime.validate()?;
+        ui::validate_manifest(manifest, runtime)?;
+        if bytes.len() > runtime.max_component_bytes() {
+            return Err(limit("component size"));
+        }
+        if host.is_cancelled() {
+            return Err(HostError::Cancelled);
+        }
+        let (engine, component) = compile(bytes, stack_bytes(&runtime.limits, options, false)?)?;
+        Ok(panel_v2(&engine, &component))
+    })();
+    let v2 = match prepared {
+        Ok(v2) => v2,
+        Err(error) => return (host, Err(error)),
+    };
+    if v2 { ui_v2::describe(host, manifest, bytes, options) } else { ui::describe(host, manifest, bytes, options) }
+}
+
 mod v0_1;
