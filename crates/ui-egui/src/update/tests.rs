@@ -2330,6 +2330,15 @@ fn servers_answering_calls_and_command_line_runs_are_at_work_and_quick_look_is_f
         others::describe(&found),
         "1 MCP server (started by Cursor), 2 SolidCraft programs at work (started by Claude, zsh), 2 Quick Look extensions"
     );
+    // A run whose terminal closed belongs to the system now, which started nothing.
+    let app = "/Applications/SolidCraft.app/Contents/MacOS/SolidCraft";
+    let orphan = vec![
+        process(5, Some(1), app, &[app], "SolidCraft"),
+        process(1, None, "/sbin/launchd", &["launchd"], "launchd"),
+        process(30, Some(1), app, &[app, "--cli", "run", "part.json"], "SolidCraft"),
+    ];
+    let found = others::find(&orphan, 5, Path::new("/Applications/SolidCraft.app"), &[]);
+    assert_eq!(others::describe(&found), "1 SolidCraft program at work");
     // A report left by an earlier program with the same id says nothing about this one.
     let reused = vec![solidcraft_io::at_work::Report { pid: 10, started: started(10) - 60, calls: 0 }];
     let found = others::find(&mac_machine(), 5, Path::new("/Applications/SolidCraft.app"), &reused);

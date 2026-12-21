@@ -145,7 +145,7 @@ pub fn find(list: &[Process], me: u32, root: &Path, reports: &[Report]) -> Vec<O
             let started_by = (role == Role::Background && counted)
                 .then(|| p.parent.and_then(by_pid).map(|parent| client_name(&parent.name)))
                 .flatten()
-                .filter(|n| !n.is_empty());
+                .filter(|n| !n.is_empty() && !SYSTEM_PARENTS.contains(&n.as_str()));
             // A launcher waits for the app it started (Windows), which is the one that reports.
             let app = found.iter().find(|(c, r)| *r == Role::Background && c.parent == Some(p.pid)).map(|(c, _)| *c);
             let busy = role == Role::Background && !waits(app.unwrap_or(p));
@@ -153,6 +153,10 @@ pub fn find(list: &[Process], me: u32, root: &Path, reports: &[Report]) -> Vec<O
         })
         .collect()
 }
+
+/// The system's own process, which takes over a program whose parent ended: no one people would
+/// know as having started it.
+const SYSTEM_PARENTS: [&str; 3] = ["systemd", "init", "launchd"];
 
 /// A program's name as people know it: `Claude.exe` is Claude.
 fn client_name(name: &str) -> String {
