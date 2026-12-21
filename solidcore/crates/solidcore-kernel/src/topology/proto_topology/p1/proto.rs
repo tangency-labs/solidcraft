@@ -9,10 +9,11 @@
 use crate::curve::curve::p2::Curve;
 use crate::error::{ignore_status, ignored, EntityRef, Result, SolidError};
 use crate::geom::attribute::ObjectKey;
+use crate::geom::certified::next_up;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::solution_array::{ObjectKind, SolutionObject};
-use crate::geom::tol::{within_coincidence_tol, xsect_tol3d, zone_tol3d};
+use crate::geom::tol::{within_coincidence_tol, xsect_tol3d, zone_tol3d, GAP_REMEASURE_ULPS};
 use crate::intersect::curve_class::{src_zone_tol_3d_of, CurveClassification, CurveInterval};
 use crate::intersect::point_class::{
     object_zone_tol_3d, ClassGeometry, ClassObject, ClassObjectKind, PointClassType,
@@ -2722,6 +2723,10 @@ pub struct ProtoTopologyManager<O> {
     /// Not upstream: tighter of the two operand B-reps' tolerances, for bounding the
     /// vertex tolerance that `same_contact` combining may introduce (`Test #82`).
     min_brep_tol: f64,
+    /// Not upstream (#33616): how many crossings classified onto a vertex of each B-rep were
+    /// left without a proto vertex because the two vertices lie farther apart than their
+    /// intersection tolerance (`find_or_create_proto_vertex_crossing`).
+    pub(crate) apart_vertex_crossings: usize,
     /// `m_dCaptureDistance`.
     capture_distance: f64,
     /// `m_sPVs`.
@@ -2986,6 +2991,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             ti,
             tol,
             min_brep_tol: min2(b1.tolerance(), b2.tolerance()),
+            apart_vertex_crossings: 0,
             capture_distance,
             pvs: Vec::new(),
             pes: Vec::new(),
@@ -3991,7 +3997,9 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     }
 
     /// The B-rep `which` vertex at `pv` connected to the source of the edge
-    /// definition `ed` and closest to its start (or end) (`GetFinalVertex`).
+    /// definition `ed` and closest to its start (or end) (`GetFinalVertex`). Not upstream
+    /// (#34101): among vertices that are the same point to rounding, the one whose
+    /// definition is also on the edge's other source.
     ///
     /// # Errors
     ///
@@ -4011,21 +4019,56 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             return Ok(None);
         }
 
-        let mut ret_val = None;
-        let mut max_dist = BIG_DOUBLE;
-
         let d = self.ed(ed)?;
         let brep_topo_ed = d.src_topo(which);
+        let other_topo_ed = d.src_topo(3 - which);
         let ed_pos = d.end_position(k, geometry, at_start)?;
 
+        // (vertex, distance to the edge's end, whether the definition's vertex on the other
+        // B-rep is connected to the edge's other source)
+        let mut candidates = Vec::new();
         for &vd in vds {
             let Some(vtx) = self.vd(vd)?.final_vertex(which) else {
                 continue;
             };
             if are_connected(geometry, brep_topo_ed, Some(vtx))? {
                 let dist = ed_pos.distance(geometry.vertex_point(vtx)?);
-                if dist < max_dist {
-                    max_dist = dist;
+                let other_side = match self.vd(vd)?.final_vertex(3 - which) {
+                    Some(other) => are_connected(geometry, other_topo_ed, Some(other))?,
+                    None => false,
+                };
+                candidates.push((vtx, dist, other_side));
+            }
+        }
+
+        let mut ret_val = None;
+        let mut max_dist = BIG_DOUBLE;
+        let mut ret_other_side = false;
+        for &(vtx, dist, other_side) in &candidates {
+            if dist < max_dist {
+                max_dist = dist;
+                ret_val = Some(vtx);
+                ret_other_side = other_side;
+            }
+        }
+
+        // Not upstream (#34101): two definitions at one proto vertex (two shells of one
+        // B-rep touching there) can each put a vertex on this side's face at the same point,
+        // so the nearest is decided by rounding alone. Among vertices the same point to
+        // rounding (`GAP_REMEASURE_ULPS` units in the last place of the largest coordinate),
+        // the edge's own end is the one whose definition's vertex on the other B-rep is on the
+        // edge's other source; vertices farther apart are still chosen by distance.
+        if let (Some(nearest), false) = (ret_val, ret_other_side) {
+            let at = geometry.vertex_point(nearest)?;
+            let size = at.x.abs().max(at.y.abs()).max(at.z.abs());
+            let same_point = GAP_REMEASURE_ULPS * (next_up(size) - size);
+            let mut best = BIG_DOUBLE;
+            for &(vtx, dist, other_side) in &candidates {
+                if other_side
+                    && dist < best
+                    && at.distance(geometry.vertex_point(vtx)?) <= same_point
+                {
+                    best = dist;
                     ret_val = Some(vtx);
                 }
             }

@@ -1,0 +1,1 @@
+split: Surface Trim and Mutual Trim with extension (and Surface Fillet and Chamfer that extend to meet) extend a surface up to the other as Surface Extend up to a target now does, built first a little past the target and lengthened or shortened from there, so a saved trim can come out at a different length or build where it refused (#32273)

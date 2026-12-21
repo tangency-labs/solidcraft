@@ -318,6 +318,68 @@ pub enum NetEdit {
     },
 }
 
+/// An offset field over a face's normalised `[0, 1] x [0, 1]` parameter box (Edit Face,
+/// [`ControlNets::field_face`]): a B-spline displacement kept apart from the surface it was made
+/// on, so it can be added to that face again after the face changed upstream. `vectors` holds
+/// `count[0] * count[1]` displacements, row by row (the u index first); `knots` are the u and v
+/// knots on `[0, 1]`. A side whose rows are zero (one row for G0, two for G1, three for G2) keeps
+/// its edge, and the continuity across it to that order.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct FaceField {
+    pub degree: [usize; 2],
+    pub count: [usize; 2],
+    pub knots: [Vec<f64>; 2],
+    pub vectors: Vec<[f64; 3]>,
+}
+
+impl FaceField {
+    /// Whether the field moves nothing.
+    pub fn is_zero(&self) -> bool {
+        self.vectors.iter().all(|v| v.iter().all(|c| *c == 0.0))
+    }
+
+    /// The displacement of net point `(i, j)`, `None` past the net.
+    pub fn vector(&self, i: usize, j: usize) -> Option<[f64; 3]> {
+        if i >= self.count[0] || j >= self.count[1] {
+            return None;
+        }
+        self.vectors.get(i.checked_mul(self.count[1])?.checked_add(j)?).copied()
+    }
+}
+
+/// What an Edit Face keeps still along one side of a face's box ([`ControlNets::face_field`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FieldLock {
+    /// The side moves with the edit.
+    #[default]
+    Free,
+    /// The side's edge stays where it is (its row of points does not move).
+    G0,
+    /// The side's edge and the tangent across it stay (two rows do not move).
+    G1,
+    /// The side's edge, tangent and curvature across it stay (three rows do not move).
+    G2,
+}
+
+/// The locks on a face's four sides: `u_min` the side at the first u knot (net row 0), `u_max`
+/// the last row, `v_min` the first column, `v_max` the last column.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FieldLocks {
+    pub u_min: FieldLock,
+    pub u_max: FieldLock,
+    pub v_min: FieldLock,
+    pub v_max: FieldLock,
+}
+
+/// One control point moved by an Edit Face: its `(u, v)` index in the face's net and the
+/// displacement, in the body's units.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PointMove {
+    pub at: [usize; 2],
+    pub by: [f64; 3],
+}
+
 /// One face's edit: its index in the body's record and the edit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FaceEdit {
@@ -482,6 +544,11 @@ pub enum NetEditRefused {
     /// where not even G0 was met at a station: the faces would come apart there.
     #[error("edge {edge} would go from G{before} to {} (normals {angle_before_deg:.3}° apart before, {angle_after_deg:.3}° after)", reached(*.after))]
     ContinuityLost { edge: usize, before: u8, after: Option<u8>, angle_before_deg: f64, angle_after_deg: f64 },
+    /// An offset field ([`ControlNets::field_face`]) moves a side of face `face`, whose control net
+    /// is no longer the one the field was made on (its point counts differ), so the points of that
+    /// side that move cannot be named. Make the edit again on the face as it is now.
+    #[error("face {face}'s control net changed since its edit was made, and the edit moves one of its sides")]
+    NetChanged { face: usize },
     /// The fit would sample more points, or its certified bound cut the surfaces into more patch
     /// points, than the kernel takes, for one face or for the whole edit.
     #[error("the fit or its certificate would take {samples} points, more than the {max} it takes")]
@@ -515,6 +582,7 @@ impl NetEditRefused {
             NetEditRefused::CornerHeld { .. } => "corner_held",
             NetEditRefused::SideSplit { .. } => "side_split",
             NetEditRefused::ContinuityLost { .. } => "continuity_lost",
+            NetEditRefused::NetChanged { .. } => "net_changed",
             NetEditRefused::TooManySamples { .. } => "too_many_samples",
             NetEditRefused::Argument(_) => "argument",
             NetEditRefused::Unsupported => "unsupported",
@@ -533,6 +601,17 @@ pub trait ControlNets: Backend {
     /// [`NetRefused`]: no such face, a face not on a B-spline surface of its own, a net of more
     /// than `max_points` points, a body with no exact faces, a surface the kernel does not read.
     fn face_net(&self, body: &Self::Form, face: usize, max_points: usize) -> Result<FaceNet, NetRefused>;
+
+    /// The control net an Edit Face moves on face `face` of `body` ([`ControlNets::face_field`]):
+    /// a B-spline face's own, as [`ControlNets::face_net`] reads it, or, since Edit Face is asked
+    /// for, an analytic face's exact NURBS form over the face, which the edit then keeps
+    /// (`same_sense` `None`). A kernel that edits B-spline faces only reads their nets.
+    ///
+    /// # Errors
+    /// As [`ControlNets::face_net`]; an analytic face with no exact NURBS form over it by its kind.
+    fn edit_net(&self, body: &Self::Form, face: usize, max_points: usize) -> Result<FaceNet, NetRefused> {
+        self.face_net(body, face, max_points)
+    }
 
     /// The findings on the control net of the B-spline surface face `face` of `body` lies on:
     /// nearly coincident control points, uneven crease runs, and the knots that can be removed
@@ -557,6 +636,37 @@ pub trait ControlNets: Backend {
     /// neither taken, held nor shared, a lost continuity, an argument out of range.
     fn edit_nets(&self, body: &Self::Form, edits: &[FaceEdit], limits: &EditLimits) -> Result<(Self::Form, NetEdited), NetEditRefused> {
         let _ = (body, edits, limits);
+        Err(NetEditRefused::Unsupported)
+    }
+
+    /// `body` with face `face` (its index in the body's record) displaced in place by `field`
+    /// over the face's own parameter box (Edit Face): the same faces, edges, vertices and loops in
+    /// the same order. The face must be on a B-spline surface of its own and be that surface's
+    /// whole box; an analytic face is refused (not supported yet). A side the field does not move
+    /// keeps its edge exactly; a side it moves is followed by the face across it.
+    ///
+    /// A kernel without field edits refuses ([`NetEditRefused::Unsupported`]).
+    ///
+    /// # Errors
+    /// [`NetEditRefused`]: a face the edit does not take, a field that does not fit its knots, a
+    /// moved side the faces across it cannot follow.
+    fn field_face(&self, body: &Self::Form, face: usize, field: &FaceField) -> Result<Self::Form, NetEditRefused> {
+        let _ = (body, face, field);
+        Err(NetEditRefused::Unsupported)
+    }
+
+    /// The offset field of face `face` of `body` (its index in the body's record) with the control
+    /// points `moves` names moved and every other point still: the field an Edit Face keeps,
+    /// over the face's normalised parameter box, at the face's own degrees and knots. A point
+    /// `locks` holds may not move.
+    ///
+    /// A kernel without field edits refuses ([`NetEditRefused::Unsupported`]).
+    ///
+    /// # Errors
+    /// [`NetEditRefused`]: a face the edit does not take, a move outside the net, not finite, or
+    /// held by a lock.
+    fn face_field(&self, body: &Self::Form, face: usize, moves: &[PointMove], locks: FieldLocks) -> Result<FaceField, NetEditRefused> {
+        let _ = (body, face, moves, locks);
         Err(NetEditRefused::Unsupported)
     }
 }
@@ -615,6 +725,7 @@ mod tests {
             NetEditRefused::Rational { face: 0 },
             NetEditRefused::PastTolerance { face: 0, bound: 0.5 },
             NetEditRefused::SpansDiffer { edge: 1, faces: [0, 2] },
+            NetEditRefused::NetChanged { face: 4 },
             NetEditRefused::HeldEdge { edge: 1, neighbour: 3 },
             NetEditRefused::CornerHeld { edge: 1, faces: [0, 2] },
             NetEditRefused::SideSplit { face: 0, edge: 1 },
