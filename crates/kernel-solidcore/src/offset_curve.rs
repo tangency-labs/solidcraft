@@ -69,16 +69,24 @@ struct Region<'a> {
     faces: Vec<usize>,
     /// Each of `faces`' trims, read for points on it.
     on: &'a [OnFace<'a>],
+    /// How far off its surface a point may lie and still be on a face of the region
+    /// ([`on_face_reading`]).
+    near: f64,
     /// The SMLib form the offset across the joined faces reads; none where the face is alone.
     ops: Option<crate::body::OpsForm>,
 }
 
 impl Region<'_> {
     /// Whether `p` lies on face `f` of the region within its trims, off its surface by up to
-    /// `tolerance` too: the kernel fits each leg of a geodesic across the faces within the
+    /// [`Self::near`] too: the kernel fits each leg of a geodesic across the faces within the
     /// offset's tolerance, so a leg's sample lies that near its face, not on it.
-    fn holds(&self, f: usize, p: Vec3, tolerance: f64) -> bool {
-        self.faces.iter().position(|&g| g == f).and_then(|i| self.on.get(i)).is_some_and(|o| o.inside_near(p, tolerance))
+    fn holds(&self, f: usize, p: Vec3) -> bool {
+        self.faces.iter().position(|&g| g == f).and_then(|i| self.on.get(i)).is_some_and(|o| o.inside_near(p, self.near))
+    }
+
+    /// Whether `p` lies on one of the region's faces ([`Self::holds`]).
+    fn holds_any(&self, p: Vec3) -> bool {
+        self.on.iter().any(|o| o.inside_near(p, self.near))
     }
 
     /// `s` over `range` offset `distance` within `tolerance` on its face's own sheet: main's
@@ -105,7 +113,7 @@ impl Region<'_> {
         let Some(form) = &self.ops else { return self.alone(s, range, distance, probe.unwrap_or(tolerance)) };
         let (ops, order) = &**form;
         // a geodesic over a face's trims (a hole) leaves it
-        let on_face = |f: usize, p: [f64; 3]| self.holds(f, Vec3::from(p), tolerance);
+        let on_face = |f: usize, p: [f64; 3]| self.holds(f, Vec3::from(p));
         match solidcore_ops::tangent::across::offset_across_faces(
             ops,
             order,
@@ -189,7 +197,8 @@ pub fn offset_on_face_to(
         trims.push(FaceTrims::new(body, face)?);
     }
     let ons: Vec<OnFace<'_>> = trims.iter().map(|t| OnFace { trims: t, accept, eps: t.widths(size * 1e-6 + 1e-7) }).collect();
-    let region = Region { body, ops: if alone { None } else { form.clone() }, faces: if alone { vec![face] } else { faces }, on: &ons };
+    let near = on_face_reading(alone, tolerance, size);
+    let region = Region { body, ops: if alone { None } else { form.clone() }, faces: if alone { vec![face] } else { faces }, on: &ons, near };
     let on_face = |f: usize| region.faces.iter().position(|&g| g == f).and_then(|i| ons.get(i));
     let on = on_face(face).ok_or_else(|| KernelError::Failed("offset curve: the face's trims".into()))?;
     let sheet = crate::surfaces::face_sheet(body, face)?;
@@ -247,12 +256,11 @@ pub fn offset_on_face_to(
             }
             let mut out = Vec::new();
             for (curve, range) in curves {
-                check_on_faces(&ons, curve, *range, tolerance)?;
+                check_on_faces(&region, curve, *range)?;
                 // each part on the face it lies on (the picked face first): a curve that runs on
                 // across a smooth edge (an offset curve's own wire) is offset from each face
                 for (i, f) in region.faces.iter().copied().enumerate() {
-                    let first =
-                        |p: Vec3| ons.get(i).is_some_and(|o| o.inside_near(p, tolerance)) && !ons.iter().take(i).any(|o| o.inside_near(p, tolerance));
+                    let first = |p: Vec3| ons.get(i).is_some_and(|o| o.inside_near(p, near)) && !ons.iter().take(i).any(|o| o.inside_near(p, near));
                     let (runs, _) = cut(&first, curve, *range)?;
                     for run in runs {
                         // a part of a curve that runs on across a smooth edge (a part on a
@@ -278,8 +286,9 @@ pub fn offset_on_face_to(
             out
         }
     };
-    // the offset is fitted within `tolerance` of the surface: a point that near a face is on it
-    let inside = |p: Vec3| ons.iter().any(|o| o.inside_near(p, tolerance));
+    // on a smooth region the offset is fitted within `tolerance` of the surface: a point that
+    // near a face (capped, `on_face_reading`) is on it; on a face alone, main's reading
+    let inside = |p: Vec3| region.holds_any(p);
     let mut out = FaceOffset { curves: Vec::new(), deviation: 0.0, clipped: false, edge_at, stopped_at: Vec::new() };
     for s in sources {
         let made = match region.offset(&s, s.range, distance, tolerance, None) {
@@ -560,9 +569,21 @@ impl OnFace<'_> {
     }
 }
 
-/// Refused unless the curve lies on one of the faces (`ons`) at every sample, off its surface by
-/// up to `tolerance` too (a fitted curve, an offset curve's own, lies within its tolerance of it).
-fn check_on_faces(ons: &[OnFace<'_>], curve: &brep::Curve, [a, b]: [f64; 2], tolerance: f64) -> Result<()> {
+/// How far off a face's surface a point may lie and still be read as on it, past the face's own
+/// `accept` (a millionth of the body's size): nothing more on a face `alone`, which is main's
+/// reading exactly, so a face with no smooth neighbour gives main's offset. On a smooth region,
+/// the offset's `tolerance`, since each leg of a geodesic across the faces (and an offset
+/// curve's own wire read back as a source) is fitted within it; capped at a thousandth of the
+/// body's `size`, the face's step for reading sides, so a large tolerance (1 mm, say) does not
+/// read a curve that misses the face by that much as on it.
+fn on_face_reading(alone: bool, tolerance: f64, size: f64) -> f64 {
+    if alone { 0.0 } else { tolerance.min(size * 1e-3) }
+}
+
+/// Refused unless the curve lies on one of the region's faces at every sample
+/// ([`Region::holds_any`]: on a smooth region off its surface by up to the capped tolerance too,
+/// as a fitted curve, an offset curve's own, lies within its tolerance of it).
+fn check_on_faces(region: &Region<'_>, curve: &brep::Curve, [a, b]: [f64; 2]) -> Result<()> {
     let c = ExactCurve::read(curve).map_err(|e| KernelError::Invalid(format!("offset curve: {e}")))?;
     if !(a.is_finite() && b.is_finite() && b > a) {
         return Err(KernelError::Invalid("offset curve: the curve's interval is empty".into()));
@@ -571,7 +592,7 @@ fn check_on_faces(ons: &[OnFace<'_>], curve: &brep::Curve, [a, b]: [f64; 2], tol
         let p = c
             .point(a + (b - a) * k as f64 / SAMPLES as f64)
             .ok_or_else(|| KernelError::Failed("offset curve: the curve does not evaluate".into()))?;
-        if !ons.iter().any(|o| o.inside_near(p, tolerance)) {
+        if !region.holds_any(p) {
             return Err(KernelError::Invalid(format!("offset curve: the curve is not on the face (at {:.4}, {:.4}, {:.4})", p.x, p.y, p.z)));
         }
     }
@@ -619,22 +640,38 @@ mod region_tests {
     use super::*;
     use solidcore_record::{Plane, Seg2, Vec2};
 
-    /// The plane y = 0 (x in [0, 20], z in [0, 10]) extruded 10 up from the line (0, 0)-(20, 0).
-    /// A leg's sample is fitted within the offset's tolerance of its face, so the region holds a
-    /// point 1e-3 off the plane at the tolerance 1e-2 (the default's order), past the face's own
-    /// 1e-6-of-its-size reading (about 2.2e-5 here); at the tolerance 1e-4 it does not.
+    /// The plane y = 0 (x in [0, 20], z in [0, 10]) extruded 10 up from the line (0, 0)-(20, 0),
+    /// whose size (its box's diagonal) is √(20² + 10²) = 22.36. A leg's sample is fitted within the
+    /// offset's tolerance of its face, so a smooth region holds a point 1e-3 off the plane at the
+    /// tolerance 1e-2 (the default's order), past the face's own 1e-6-of-its-size reading (about
+    /// 2.2e-5 here); at the tolerance 1e-4 it does not. At the tolerance 1 the reading is capped at
+    /// a thousandth of the size, 0.0224: the point 1e-3 off is held and one 1 mm off is not. A face
+    /// alone reads as main did, the face's own 2.2e-5 at any tolerance.
     #[test]
-    fn a_region_holds_a_point_off_its_face_within_the_offsets_tolerance() {
+    fn a_region_holds_a_point_off_its_face_within_the_offsets_capped_tolerance() {
         let body = crate::extrude_sheet(&Plane::XY, &[vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(20.0, 0.0) }]], 0.0, 10.0).unwrap();
         let size = body.size().max(1e-9);
+        assert!((size - 500f64.sqrt()).abs() < 1e-9, "{size}");
         let trims = FaceTrims::new(&body, 0).unwrap();
         let ons = [OnFace { trims: &trims, accept: size * 1e-6 + 1e-6, eps: trims.widths(size * 1e-6 + 1e-7) }];
-        let region = Region { body: &body, faces: vec![0], on: &ons, ops: None };
+        let region =
+            |alone: bool, tolerance: f64| Region { body: &body, faces: vec![0], on: &ons, ops: None, near: on_face_reading(alone, tolerance, size) };
         let off = Vec3::new(10.0, 1e-3, 5.0);
+        let miss = Vec3::new(10.0, 1.0, 5.0);
         assert!(!ons[0].inside(off));
-        assert!(region.holds(0, off, 1e-2));
-        assert!(!region.holds(0, off, 1e-4));
+        assert!(region(false, 1e-2).holds(0, off));
+        assert!(!region(false, 1e-4).holds(0, off));
+        assert!((on_face_reading(false, 1.0, size) - size * 1e-3).abs() < 1e-15);
+        assert!(region(false, 1.0).holds(0, off));
+        assert!(!region(false, 1.0).holds(0, miss));
+        assert!(!region(false, 1.0).holds_any(miss));
+        // a face alone: main's reading at any tolerance
+        for tolerance in [1e-4, 1e-2, 1.0] {
+            assert_eq!(on_face_reading(true, tolerance, size), 0.0);
+            assert!(!region(true, tolerance).holds(0, off));
+            assert!(region(true, tolerance).holds(0, Vec3::new(10.0, 0.0, 5.0)));
+        }
         // outside the trims at any tolerance
-        assert!(!region.holds(0, Vec3::new(25.0, 0.0, 5.0), 1e-2));
+        assert!(!region(false, 1e-2).holds(0, Vec3::new(25.0, 0.0, 5.0)));
     }
 }
