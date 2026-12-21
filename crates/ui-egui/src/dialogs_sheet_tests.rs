@@ -12,6 +12,10 @@ fn corner_join_ui_distinguishes_miter_from_butt_and_overlap() {
     assert_eq!(corner_kind(1, ""), CornerJoinKind::FullOverlap);
     assert_eq!(corner_kind(1, "1 mm"), CornerJoinKind::PartialOverlap);
     assert_eq!(corner_kind(2, ""), CornerJoinKind::Miter);
+    // A new corner card or Corner Join window starts on Miter, the cut a corner got before
+    // Butt and Miter were separate kinds.
+    assert_eq!(corner_kind(corner_kind_index(CornerJoinKind::default()), ""), CornerJoinKind::Miter);
+    assert_eq!(corner_kind(usize::MAX, ""), CornerJoinKind::Miter);
     assert_eq!(corner_icons(false), &CORNER_ICONS);
     assert_eq!(corner_icons(true), &FLIPPED_CORNER_ICONS);
     assert_ne!(corner_icon(0, false), corner_icon(2, false));

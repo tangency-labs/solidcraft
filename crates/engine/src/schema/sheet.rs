@@ -66,7 +66,7 @@ pub struct CornerJoinParams {
     pub covering: SheetRimName,
     /// The central edge name of the covered flange.
     pub covered: SheetRimName,
-    /// Butt by default, including an explicit null; Miter cuts both panels along the diagonal.
+    /// Miter by default, including an explicit null: both panels are cut along the diagonal.
     #[serde(default)]
     pub kind: Option<CornerJoinType>,
     /// Partial overlap's distance. Ignored by Butt, Miter and Full Overlap.
@@ -90,7 +90,7 @@ pub struct FlangeCornerParams {
     pub covering: SheetRimName,
     /// The source rim of the covered flange.
     pub covered: SheetRimName,
-    /// Butt by default, including an explicit null; Miter cuts both panels along the diagonal.
+    /// Miter by default, including an explicit null: both panels are cut along the diagonal.
     #[serde(default)]
     pub kind: Option<CornerJoinType>,
     /// Partial overlap's distance. Ignored by Butt, Miter and Full Overlap.
