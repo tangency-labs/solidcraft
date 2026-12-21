@@ -8752,6 +8752,14 @@ fn placement_on_grid(m: &Mat) -> impl Iterator<Item = f64> + '_ {
     })
 }
 
+/// Where body `b`, in a component placed at `component`, is placed relative to the reading frame
+/// `inverse`, multiplied out as the cache key does ([`hash_placed_bodies`]): a refusal that
+/// tests this placement on the key's grid sees exactly what the key sees (#35407).
+pub(crate) fn keyed_placement(doc: &Document, inverse: &Mat, component: &Mat, b: &ModelBody) -> Mat {
+    let world = doc.model_body_offset(b).map(|offset| crate::mat_mul(component, offset)).unwrap_or(*component);
+    crate::mat_mul(inverse, &world)
+}
+
 /// Whether placement `m` reads as no placement at all on [`hash_placement`]'s grid: where a
 /// result is kept or refused by whether a body is placed apart, the answer follows what the
 /// cache key sees, so a move too small to change the key never changes the answer (#35407).
@@ -10546,8 +10554,7 @@ fn hash_placed_bodies(
             Some(b) => {
                 let component = component_of(b);
                 let m = *frames.entry(component).or_insert_with(|| doc.component_transform(component));
-                let world = doc.model_body_offset(b).map(|offset| crate::mat_mul(&m, offset)).unwrap_or(m);
-                hash_placement(&crate::mat_mul(inverse, &world), h);
+                hash_placement(&keyed_placement(doc, inverse, &m, b), h);
             }
             None => u8::MAX.hash(h),
         }

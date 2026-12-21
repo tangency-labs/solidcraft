@@ -500,15 +500,11 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             // What is kept in the frame of the feature's component is taken from there into the
             // frame of body `b`, so the design reads it where it was given. The matrix that does
             // it; none where the two frames are one.
-            // Where body `b` is placed in the feature's component's frame.
-            let placed_in_feature = |b: &ModelBody| -> Result<crate::Mat> {
+            let from_feature = |b: &ModelBody| -> Result<Option<crate::Mat>> {
                 let frame = doc.component_transform(f.component);
                 let inverse =
                     crate::mat_inverse(&frame).ok_or_else(|| DocError::Invalid(format!("component {}'s frame cannot be inverted", f.component)))?;
-                Ok(crate::eval::body_frame_in(doc, f.component, &frame, &inverse, &[], b))
-            };
-            let from_feature = |b: &ModelBody| -> Result<Option<crate::Mat>> {
-                let placed = placed_in_feature(b)?;
+                let placed = crate::eval::body_frame_in(doc, f.component, &frame, &inverse, &[], b);
                 if crate::is_identity(&placed) {
                     return Ok(None);
                 }
@@ -627,8 +623,12 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             if notes.contains(&kernel::ExtendNote::StandsAlone) {
                 // Placed apart as the evaluation cache sees it: a move too small to change the
                 // cache key keeps the strip as a rebuild from scratch would.
-                // The placement itself, as the key hashes it (its inverse rounds differently).
-                if !crate::eval::placement_reads_as_identity(&placed_in_feature(&mb)?) {
+                // The placement itself, multiplied out and rounded as the key does it.
+                let frame = doc.component_transform(f.component);
+                let inverse =
+                    crate::mat_inverse(&frame).ok_or_else(|| DocError::Invalid(format!("component {}'s frame cannot be inverted", f.component)))?;
+                let component = doc.component_transform(doc.model_body_component(&mb));
+                if !crate::eval::placement_reads_as_identity(&crate::eval::keyed_placement(doc, &inverse, &component, &mb)) {
                     return Err(DocError::Invalid(
                         "not supported yet: a law strip off edges between two faces of a body placed apart from this feature's component".into(),
                     ));

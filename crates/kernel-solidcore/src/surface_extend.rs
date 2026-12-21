@@ -2796,8 +2796,7 @@ fn reference_face(body: &Body, record: &brep::Brep, edges: &BTreeSet<usize>, fac
 /// pieces the surface's own faces lie in, and a strip alone has none.
 fn law_between(body: &Body, at: &[Vec3], record: &brep::Brep, edges: &BTreeSet<usize>, opts: &ExtendOptions) -> Result<Body> {
     match opts.limit {
-        ExtendLimit::Distance(d) => off_the_body(body, at, opts.angle, opts.face, d)?,
-        ExtendLimit::UpTo(_) => off_the_body(body, at, opts.angle, opts.face, f64::INFINITY)?,
+        ExtendLimit::Distance(_) | ExtendLimit::UpTo(_) => off_the_body(body, at, opts.angle, opts.face)?,
         _ => {}
     }
     match opts.limit {
@@ -2821,6 +2820,10 @@ fn law_between(body: &Body, at: &[Vec3], record: &brep::Brep, edges: &BTreeSet<u
 /// at most.
 const PROBE_REACH: f64 = 0.05;
 
+/// How many tolerances a probe's reach is kept above ([`off_the_body`]), so the point inside it
+/// is clear of the edge it leaves.
+const PROBE_CLEARANCE: f64 = 8.0;
+
 /// How many times [`off_the_body`] halves a probe that does not build (one folding sooner, on a
 /// tightly curved edge) before it leaves the question to the strip itself.
 const PROBE_HALVINGS: usize = 8;
@@ -2829,22 +2832,24 @@ const PROBE_HALVINGS: usize = 8;
 /// the body itself: an angle that turns it onto the other face beside its edges (the top face
 /// the reference and -90° on a box's top edge lays it on the side face below). Such a strip is a
 /// copy of that face, not an extension, and its stop up to a target could not tell its far edge
-/// from the body's ([`keeps_far_edge`] skips edges that end on the body). A short strip, no
-/// longer than `length` (the strip asked for), is built and a point inside each of its faces
-/// asked whether it lies on the body. A probe that does not build is halved: one that never
-/// builds proves nothing, and the strip asked for answers for itself.
-fn off_the_body(body: &Body, at: &[Vec3], angle: f64, face: Option<Vec3>, length: f64) -> Result<()> {
-    let mut reach = length.min(body.size().max(1e-6) * PROBE_REACH);
+/// from the body's ([`keeps_far_edge`] skips edges that end on the body). A short strip, its
+/// own length whatever the strip asked for (a strip shorter than the tolerance would find its
+/// edge's faces beside every point of it), is built and a point inside each of its faces asked
+/// whether it lies on the body. A probe that does not build (it folds sooner, on a tightly
+/// curved edge) is halved while its inside stays clear of its edge by more than the tolerance:
+/// one that never builds proves nothing, and the strip asked for answers for itself.
+fn off_the_body(body: &Body, at: &[Vec3], angle: f64, face: Option<Vec3>) -> Result<()> {
+    let mut reach = body.size().max(1e-6) * PROBE_REACH;
+    let tol = far_tolerance(body.size(), reach);
     let mut built = law_strip(body, at, angle, reach, face);
     for _ in 0..PROBE_HALVINGS {
-        if built.is_ok() {
+        if built.is_ok() || reach / 2.0 < PROBE_CLEARANCE * tol {
             break;
         }
         reach /= 2.0;
         built = law_strip(body, at, angle, reach, face);
     }
     let Ok(probe) = built else { return Ok(()) };
-    let tol = far_tolerance(body.size(), reach);
     for f in 0..probe.face_count() {
         if body.face_at(probe.point_inside_face(f)?, tol).is_some() {
             return Err(KernelError::Invalid(
@@ -4917,17 +4922,11 @@ mod tests {
         ExtendOptions { face, ..law(angle_deg, limit) }
     }
 
-    /// The issue's case 1: the box's top back edge (y = z = 20), the top face the reference, 30°,
-    /// 10 mm. The strip leaves the edge away from the top face (+y) turned 30° toward its normal
-    /// (+z): the plane rectangle 20 × 10 = 200 mm², its far corners at x = 0 and 20,
-    /// y = 20 + 10 cos 30°, z = 20 + 10 sin 30° = 25. It is the strip alone (one face), said so,
-    /// and the box is not part of it. With the back face (y = 20) the reference instead, the strip
-    /// leaves away from it (+z) turned toward its normal (+y): the corners at y = 20 + 10 sin 30° =
-    /// 25, z = 20 + 10 cos 30°.
     /// The top face the reference and -90° on the box's top back edge (y = z = 20) lays the strip
     /// down the back face (y = 20): refused by a distance and up to a plane (z = 14 + 0.4x) alike,
     /// whose stop could not tell the strip's far edge from the box's. +90° stands it up off the
-    /// box (the back face continued, 20 × 10 = 200 mm²).
+    /// box (the back face continued, 20 × 10 = 200 mm²); a strip off it shorter than the tolerance
+    /// (0.0003 tangent off the top, 20 × 0.0003 = 0.006 mm²) is not taken for one on the box.
     #[test]
     fn a_law_strip_along_a_face_of_its_own_body_refused() {
         let b = cube20();
@@ -4941,6 +4940,9 @@ mod tests {
         let (out, _) = extend_surface_noted(&b, &at, &law_from(90.0, ExtendLimit::Distance(10.0), top)).unwrap();
         assert!(rel(area(&out), 200.0) < 1e-9, "{}", area(&out));
         assert!(has_vertex(&out, Vec3::new(0.0, 20.0, 30.0), 1e-6));
+        // A strip shorter than the tolerance, tangent off the top: 20 × 0.0003 = 0.006, not refused.
+        let (out, _) = extend_surface_noted(&b, &at, &law_from(0.0, ExtendLimit::Distance(3e-4), top)).unwrap();
+        assert!(rel(area(&out), 0.006) < 1e-6, "{}", area(&out));
     }
 
     /// A tall thin cylinder (radius 1, 1000 tall), its top rim, the wall the reference, -60°: the
@@ -4963,6 +4965,13 @@ mod tests {
         assert!(rel(area(&out), want) < 1e-6, "{} vs {want}", area(&out));
     }
 
+    /// The issue's case 1: the box's top back edge (y = z = 20), the top face the reference, 30°,
+    /// 10 mm. The strip leaves the edge away from the top face (+y) turned 30° toward its normal
+    /// (+z): the plane rectangle 20 × 10 = 200 mm², its far corners at x = 0 and 20,
+    /// y = 20 + 10 cos 30°, z = 20 + 10 sin 30° = 25. It is the strip alone (one face), said so,
+    /// and the box is not part of it. With the back face (y = 20) the reference instead, the strip
+    /// leaves away from it (+z) turned toward its normal (+y): the corners at y = 20 + 10 sin 30° =
+    /// 25, z = 20 + 10 cos 30°.
     #[test]
     fn a_law_strip_off_a_solids_edge_stands_alone() {
         let b = cube20();
