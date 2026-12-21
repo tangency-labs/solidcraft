@@ -2573,10 +2573,11 @@ fn outward_normal(
     Ok(Some((at, if same { normal } else { normal * -1.0 })))
 }
 
-/// On the private source of an open shell, take off a convex round whose two walls
+/// On the private source of an open shell, take off convex rounds whose two walls
 /// move inward together and leave a positive radius too small for a fillet (#30027).
-/// The walls then meet on their sharp edge. The outer operand keeps the entire round.
-/// Zero and negative radii belong to the offset's own collapse test.
+/// Also remove an entire collapsed rim when it rides onto another collapsing round:
+/// remove the outermost chain first so the offset can then mate across the lower
+/// rounds. The outer operand keeps the original faces in both cases.
 pub(super) fn sharpen_inside_rounds(
     k: &mut Kernel,
     b: &mut Brep,
@@ -2586,10 +2587,14 @@ pub(super) fn sharpen_inside_rounds(
     if open.is_empty() {
         return Ok(false);
     }
+    let faces = crate::topology::brep::p1::faces(b, None)?;
+    let collapsed_rim = collapsed_round_rim(k, b, &faces, open, wall)?;
     let mut rounds = Vec::new();
-    for f in crate::topology::brep::p1::faces(b, None)? {
+    for f in faces {
         k.check_cancelled(OP)?;
-        if !open.contains(&f) && small_inside_round(k, b, f, open, wall)? {
+        if collapsed_rim.contains(&f)
+            || (!open.contains(&f) && inside_round_supports(k, b, f, open, wall, false)?.is_some())
+        {
             rounds.push(f);
         }
     }
@@ -2644,20 +2649,90 @@ pub(super) fn sharpen_inside_rounds(
     Ok(true)
 }
 
+/// Find whole planar rims made of collapsing round sections. At least one section
+/// must ride on a collapsing support. A strip whose other support survives is
+/// already handled by mating its rails in the offset executive.
+fn collapsed_round_rim(
+    k: &Kernel,
+    b: &mut Brep,
+    faces: &[FaceId],
+    open: &[FaceId],
+    wall: f64,
+) -> Result<Vec<FaceId>> {
+    use std::collections::BTreeMap;
+
+    let mut rounds = BTreeMap::new();
+    for &f in faces {
+        k.check_cancelled(OP)?;
+        if !open.contains(&f) {
+            if let Some(supports) = inside_round_supports(k, b, f, open, wall, true)? {
+                rounds.insert(f, supports);
+            }
+        }
+    }
+    if !rounds
+        .values()
+        .flatten()
+        .any(|support| rounds.contains_key(support))
+    {
+        return Ok(Vec::new());
+    }
+    let mut rims = Vec::new();
+    for &cap in faces {
+        k.check_cancelled(OP)?;
+        if open.contains(&cap)
+            || !crate::topology::face::p2::surface(b, cap)?
+                .is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_)))
+            || crate::topology::face::p2::loops(b, cap, false, None)?.len() != 1
+        {
+            continue;
+        }
+        let edges = face_edges(b, cap)?;
+        let ring = edges
+            .iter()
+            .map(|&e| face_across(b, e, cap))
+            .collect::<Result<Vec<_>>>()?;
+        let mut members = Vec::new();
+        let mut rides_on_round = false;
+        for neighbour in ring.into_iter().flatten() {
+            let Some(&[a, z]) = rounds.get(&neighbour) else {
+                break;
+            };
+            let other = if a == cap {
+                z
+            } else if z == cap {
+                a
+            } else {
+                break;
+            };
+            if members.contains(&neighbour) {
+                break;
+            }
+            rides_on_round |= rounds.contains_key(&other);
+            members.push(neighbour);
+        }
+        if rides_on_round && members.len() == edges.len() {
+            rims.extend(members);
+        }
+    }
+    Ok(rims)
+}
+
 /// Read the radius from the cylinder or the exact rolling-ball definition. The
 /// radius alone cannot distinguish a fillet from a boss, a hole or a half round.
-fn small_inside_round(
+fn inside_round_supports(
     k: &Kernel,
     b: &mut Brep,
     f: FaceId,
     open: &[FaceId],
     wall: f64,
-) -> Result<bool> {
+    collapsed: bool,
+) -> Result<Option<[FaceId; 2]>> {
     use crate::blend::fillet_section::interval::Ivl;
     use crate::surface::procedural_blend::{exact::ExactClass, BlendRef};
 
     let Some(s) = crate::topology::face::p2::surface(b, f)? else {
-        return Ok(false);
+        return Ok(None);
     };
     let (radius, straight_spine) = match (s.procedural_blend(), s.kind()) {
         (Some(BlendRef::Exact { round, .. }), _)
@@ -2667,20 +2742,19 @@ fn small_inside_round(
             (round.radius(), round.class() == ExactClass::Line)
         }
         (None, SurfaceKind::Cone(c)) if c.is_cylinder() => (c.base_radius(), true),
-        _ => return Ok(false),
+        _ => return Ok(None),
     };
     let tol = b.tolerance();
     let residual = Ivl::from(radius) - Ivl::from(wall);
-    let resolved = tol.is_finite()
-        && tol > 0.0
-        && wall >= 2.0 * tol
-        && residual.is_positive()
-        && residual.is_finite();
-    if !resolved
-        || is_radius_supported(residual.hi, tol)
+    let removes_round = if collapsed {
+        residual.hi <= 0.0
+    } else {
+        residual.is_positive() && !is_radius_supported(residual.hi, tol)
+    };
+    if !(tol.is_finite() && tol > 0.0 && wall >= 2.0 * tol && residual.is_finite() && removes_round)
         || !inside_round_turn_fits(k, s, radius, tol)?
     {
-        return Ok(false);
+        return Ok(None);
     }
     let id = identify_fillet(
         k,
@@ -2695,36 +2769,36 @@ fn small_inside_round(
         },
     )?;
     let ([first], [last]) = (id.rail_edges_min.as_slice(), id.rail_edges_max.as_slice()) else {
-        return Ok(false);
+        return Ok(None);
     };
     if !id.is_fillet || first == last {
-        return Ok(false);
+        return Ok(None);
     }
     let [Some(a), Some(z)] = [face_across(b, *first, f)?, face_across(b, *last, f)?] else {
-        return Ok(false);
+        return Ok(None);
     };
     if a == z || open.contains(&a) || open.contains(&z) {
-        return Ok(false);
+        return Ok(None);
     }
     // The reach proof uses straight supports in the section. A line spine
     // needs planar walls. In the exact circle class the same section turns
     // about the common axis, so a revolved line is also a straight support.
     for wall_face in [a, z] {
         let Some(support) = crate::topology::face::p2::surface(b, wall_face)? else {
-            return Ok(false);
+            return Ok(None);
         };
         match support.kind() {
             SurfaceKind::Plane(_) => {}
             SurfaceKind::Cone(_) if !straight_spine => {}
-            _ => return Ok(false),
+            _ => return Ok(None),
         }
     }
     let Recognised::Blend(round, bulge) = OffsetFacesExecutive::recognised(k, b, f, &id, tol)?
     else {
-        return Ok(false);
+        return Ok(None);
     };
     let Some(outer) = crate::topology::face::p2::outer_faceuse(b, f)? else {
-        return Ok(false);
+        return Ok(None);
     };
     let with_surface = b.faceuse(outer)?.orientation == OrientType::Same;
     if !bulge.is_finite()
@@ -2732,12 +2806,12 @@ fn small_inside_round(
         || (bulge > 0.0) != with_surface
         || round.solver != FilletSolverType::ConstRadius
     {
-        return Ok(false);
+        return Ok(None);
     }
     if !round.size.is_finite() || (round.size - radius).abs() > tol {
-        return Ok(false);
+        return Ok(None);
     }
-    Ok(true)
+    Ok(Some([a, z]))
 }
 
 /// Bound the section's turn from its analytic chart. For a turn a the
