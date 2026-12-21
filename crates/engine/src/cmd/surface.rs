@@ -2620,6 +2620,54 @@ mod tests {
         assert!((area(&s, "S") - 150.0).abs() < 1e-9);
     }
 
+    /// A seam across two faces of a solid (#32434): the standing sheet of `box_and_standing_sheet`
+    /// (x = 0, y 0..10, z -5..10) on the box's top, split in two at y = 5. The seam runs from
+    /// y = 0 to 10 across both halves, so both are taken: the round is a quarter cylinder of
+    /// radius 2 along all 10 mm of it, area pi / 2 * 2 * 10 = 10 pi (one face: the rounds of
+    /// flush faces are joined, as across a sheet's), and the sheet keeps 10 x 8 above it, as on a
+    /// top of one face. The box is not changed.
+    #[test]
+    fn surface_fillet_to_a_solid_rounds_a_seam_across_two_faces() {
+        let mut s = box_and_standing_sheet(-5.0);
+        run(&mut s, "solid.split_face", json!({"body": "Box", "faces": [[5, 2, 0]], "plane": {"origin": [0, 5, 0], "normal": [0, 1, 0]}}));
+        assert_eq!(s.world_state().unwrap().body("Box").unwrap().body.face_count(), 7);
+        run(&mut s, "surface.fillet", json!({"a": {"body": "S", "point": [0, 5, 6]}, "b": {"body": "Box", "point": [5, 2, 0]}, "radius": 2}));
+        let want = 80.0 + 10.0 * std::f64::consts::PI;
+        let check = |s: &Session| {
+            assert!((area(s, "S") - want).abs() < 1e-3, "{} vs {want}", area(s, "S"));
+            assert_eq!(s.world_state().unwrap().body("S").unwrap().body.face_count(), 2, "the sheet and the round");
+            let bb = bbox(s, "S");
+            assert!(bb.min.x.abs() < 1e-6 && (bb.max.x - 2.0).abs() < 1e-6 && bb.min.z.abs() < 1e-6 && (bb.max.z - 10.0).abs() < 1e-6, "{bb:?}");
+            assert!((volume(s, "Box") - 2000.0).abs() < 1e-9, "the box is not changed");
+        };
+        check(&s);
+        check(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()));
+    }
+
+    /// A sheet through a solid, its seam a closed ring across four faces (#32434): the box x
+    /// -10..10, y -5..5, z -10..0 and the sheet y = 0, x -15..15, z -15..5 (XZ sketches have v
+    /// along -z), crossing the top, the bottom and both ends. The rounds (radius r = 2) sit on the
+    /// y > 0 side, outside the box, and meet in mitres at its four edges: two equal cylinders
+    /// whose axes meet, so each mitre lies on the plane halving the right angle outside the edge.
+    /// A point of a round at height h = r (1 - cos t) off its face (t the angle round its arc)
+    /// runs on past each end of its seam by h, so a round along a seam of length L has area
+    /// int_0^(pi/2) r (L + 2 r (1 - cos t)) dt = r L pi / 2 + r^2 (pi - 2); the four seams (20,
+    /// 20, 10, 10) give 30 pi r + 4 r^2 (pi - 2) = 76 pi - 32. The sheet keeps what lies outside
+    /// the box grown by r (x -12..12, z -12..2): 600 - 24 * 14 = 264. The box is not changed.
+    #[test]
+    fn surface_fillet_rounds_a_ring_seam_round_a_solid() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [-10, -5, -10], "body_name": "Box"}));
+        sheet(&mut s, "XZ", "Ring", [-15.0, -5.0], [15.0, 15.0]);
+        run(&mut s, "surface.fillet", json!({"a": {"body": "Ring", "point": [0, 0, 4]}, "b": {"body": "Box", "point": [0, 3.5, 0]}, "radius": 2}));
+        let pi = std::f64::consts::PI;
+        let want = 264.0 + 76.0 * pi - 32.0;
+        assert!((area(&s, "Ring") - want).abs() < 1e-3, "{} vs {want}", area(&s, "Ring"));
+        let bb = bbox(&s, "Ring");
+        assert!(bb.min.y.abs() < 1e-6 && (bb.max.y - 2.0).abs() < 1e-6, "the rounds on the y > 0 side: {bb:?}");
+        assert!((volume(&s, "Box") - 2000.0).abs() < 1e-9, "the box is not changed");
+    }
+
     /// An arch standing on a box's top (#24347): a half-round wall of radius 5 round the y axis
     /// (XZ sketches have u along x and v along -z: its sketch arc runs through (0, -5)), across
     /// the whole top (y -5..5) and standing on the top's two edges at x = ±5 (the box is 10 x 10

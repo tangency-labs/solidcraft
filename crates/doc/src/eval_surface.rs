@@ -2147,6 +2147,12 @@ fn one_reference_along_each_seam(sewn: &kernel::Body, seams: &[Vec<Vec3>], flip:
 /// rounded as between two surfaces. The solid is not changed. With `trim` both or first (alike
 /// for this pair: the solid is never cut) the surface's body is the cut-back surface sewn to every
 /// round; with `none` the surface is as it was and each round alone is a new surface body.
+///
+/// Where that face alone does not build (the seam runs on across an edge of the face onto
+/// others), every face of the solid the seam runs across is taken instead
+/// ([`kernel::faces_crossed_from`]: the picked face and the faces the surface cuts joined to it),
+/// and the round runs across them as it does across a surface's faces, meeting in a mitre where
+/// the seam turns at a sharp edge of the solid. What builds from the one face is never changed.
 fn round_to_solid_face(
     doc: &Document,
     st: &mut ModelState,
@@ -2176,8 +2182,38 @@ fn round_to_solid_face(
         kernel::copy_faces(&solid_shown.body, &[solid.point.0])?
     };
     let face = Traced::step(face, &[&solid_shown]);
-    let (ts, tf) = kernel::mutual_trim(&sb.body, &face.body, kernel::TrimKeep::Side(sheet.point.0), kernel::TrimKeep::Side(solid.point.0), extend)?;
-    let (ts, tf) = (Traced::step(ts, &[&sb.traced()]), Traced::step(tf, &[&face]));
+    let one_face = match round_to_faces(st, f, i, &sb, sheet, solid, &face, trim, extend, round) {
+        Ok(()) => return Ok(()),
+        Err(e) => e,
+    };
+    if kernel::watch::cancelled() || solid_shown.body.face_count() < 2 {
+        return Err(one_face);
+    }
+    // The faces the seam runs across, when it runs on past the picked face's edges; else the
+    // refusal of the one face stands.
+    let Some(faces) = kernel::faces_crossed_from(&solid_shown.body, &sb.body, solid.point.0)? else { return Err(one_face) };
+    let faces = Traced::step(faces, &[&solid_shown]);
+    round_to_faces(st, f, i, &sb, sheet, solid, &faces, trim, extend, round)
+}
+
+/// [`round_to_solid_face`] with `faces` (copied out of the solid, the face at `solid`'s point
+/// among them) as the second surface: the surface body at `i` (`sb`, picked at `sheet`) and the
+/// faces cut each other, are sewn and rounded, and the result is written to `st` (nothing is
+/// written where it is refused).
+fn round_to_faces(
+    st: &mut ModelState,
+    f: &Feature,
+    i: usize,
+    sb: &ModelBody,
+    sheet: &FaceAt,
+    solid: &FaceAt,
+    faces: &Traced,
+    trim: FilletTrim,
+    extend: bool,
+    round: SeamBlend<'_>,
+) -> Result<()> {
+    let (ts, tf) = kernel::mutual_trim(&sb.body, &faces.body, kernel::TrimKeep::Side(sheet.point.0), kernel::TrimKeep::Side(solid.point.0), extend)?;
+    let (ts, tf) = (Traced::step(ts, &[&sb.traced()]), Traced::step(tf, &[faces]));
     // Sewn along whole edges, every cut edge is sewn to the other's along all its length. A
     // surface narrower or wider than the face leaves part of the longer cut edge free (the
     // stitch split it where the other's ends lie), where the round would have to end partway
@@ -2201,7 +2237,7 @@ fn round_to_solid_face(
     let blends: Vec<Traced> = blends.into_iter().map(|b| rounded.then(b)).collect();
     let joined = sewn_to_rounds(&piece, &blends)?;
     if let Some(slot) = st.bodies.get_mut(i) {
-        *slot = ModelBody::traced_new(sb.name, joined, sb.feature);
+        *slot = ModelBody::traced_new(sb.name.clone(), joined, sb.feature);
     }
     Ok(())
 }
