@@ -3794,10 +3794,7 @@ mod tests {
     fn unstitch_an_l_along_its_shared_edge_as_along_its_faces() {
         let l = || {
             let mut s = Session::default();
-            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
-            run(&mut s, "sketch.line", json!({"points": [[0, 20], [0, 0], [30, 0]]}));
-            run(&mut s, "sketch.finish", json!({}));
-            run(&mut s, "surface.extrude", json!({"sketch": "S", "distance": 20, "body_name": "L"}));
+            polyline_wall(&mut s, "L", &[[0.0, 20.0], [0.0, 0.0], [30.0, 0.0]], 0.0, 20.0);
             s
         };
         let areas = |s: &Session| {

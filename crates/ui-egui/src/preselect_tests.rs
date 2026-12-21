@@ -3422,8 +3422,11 @@ fn unstitch_edges_survive_edit_feature_in_a_moved_part() {
     assert!(matches!(&feature.kind, solidcraft_engine::doc::FeatureKind::Unstitch { edges, .. } if edges.len() == 1));
     let d = crate::dialogs::for_feature(&app, feature.id, None).unwrap();
     let (command, params) = apply_commands(&app, &d).unwrap().remove(0);
-    let shown: Vec<f64> = params["edges"][0].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
-    assert!(shown.iter().zip([20.0, 30.0, 50.0]).all(|(a, b)| (a - b).abs() < 1e-9), "{params}");
+    assert_eq!((command.as_str(), &params["command"]), ("timeline.redefine", &json!("surface.unstitch")), "{params}");
+    let p = &params["params"];
+    let shown: Vec<f64> = p["edges"][0].as_array().unwrap_or_else(|| panic!("{params}")).iter().filter_map(serde_json::Value::as_f64).collect();
+    assert!(shown.len() == 3 && shown.iter().zip([20.0, 30.0, 50.0]).all(|(a, b)| (a - b).abs() < 1e-9), "{params}");
+    assert!(p.get("edges_body").is_none(), "{params}");
     app.session.execute(&command, &params).unwrap();
     assert_eq!(app.session.doc.feature(feature.id).unwrap().kind, feature.kind);
 }
