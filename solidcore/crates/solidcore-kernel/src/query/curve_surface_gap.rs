@@ -233,8 +233,11 @@ impl PairEvaluation {
 /// kept under in the kernel's certificates ([`crate::geom::certificates::Proof::TrimImageGap`]):
 /// the digest of every bit the bound reads (the pair's data, the bound's parameters, how the
 /// parameters correspond, and the evaluation's flags or digests; the net by its digest,
-/// [`TrimPair::net_digest`]). `None` for a net carrying a cone apex, a failed fallible
-/// reservation, or a kernel that keeps no memo.
+/// [`TrimPair::net_digest`]). `end_row` is whether the surface may take the end-row proof
+/// ([`trim_on_exact_end_row`]): the net is the one [`Nurbs::of`] gives, with nearby knots
+/// grouped, so two surfaces whose stored knots group alike share it, and only the one stored
+/// with the net's own knots takes that proof. `None` for a net carrying a cone apex, a failed
+/// fallible reservation, or a kernel that keeps no memo.
 #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
 fn trim_bound_key(
     k: &Kernel,
@@ -249,6 +252,7 @@ fn trim_bound_key(
     any_within_enough: bool,
     leap: bool,
     verdict: bool,
+    end_row: bool,
     evaluation: PairEvaluation,
 ) -> Option<crate::geom::content::ContentId> {
     if pair.net.ends.apex.is_some() {
@@ -283,7 +287,8 @@ fn trim_bound_key(
         | (u64::from(correspondence == Correspondence::SameParameter) << 6)
         | (eval_flags << 7)
         | (u64::from(leap) << 12)
-        | (u64::from(verdict) << 13);
+        | (u64::from(verdict) << 13)
+        | (u64::from(end_row) << 14);
     bits.extend([
         r0.to_bits(),
         r1.to_bits(),
@@ -8377,6 +8382,20 @@ fn bound_trim_pair(
     // every trim of every earlier hole: a countersink's cone rims were bisected on both moves
     // of each later boolean, and every other trim's structured bound was worked out again.
     // A bound read back runs no bisection and counts none.)
+    // A sweep's boundary row may have the edge's own parameter and simple interior knots.
+    // Use the same proof near the origin for the stitch's leaping cover and the capped
+    // verdict queries. Keep the existing fitted answer for uncapped callers that compare
+    // the sizes of bounds within the cutoff, such as ranking a refitted trim. Whether the
+    // surface may take that proof is worked out before the memo is read and is part of its
+    // key: a surface whose stored knots [`Nurbs::of`] groups shares its net with the one
+    // stored with the grouped knots, and does not read back that surface's end-row proof.
+    let far = fitted && any_within_enough && (net.far_from_origin || curve_is_far_from_origin(cn));
+    let end_row = enough.is_finite()
+        && fitted
+        && any_within_enough
+        && !far
+        && (leap || verdict || enough == over)
+        && trim_on_exact_end_row(k, surface, wn, &net.net)?;
     let memo_key = if k.memoize_curve_caches {
         PairEvaluation::of(surface, curve, uv).and_then(|evaluation| {
             trim_bound_key(
@@ -8392,6 +8411,7 @@ fn bound_trim_pair(
                 any_within_enough,
                 leap,
                 verdict,
+                end_row,
                 evaluation,
             )
         })
@@ -8432,18 +8452,8 @@ fn bound_trim_pair(
         // covers end rows/columns of higher-degree nets such as ball patches and spheres as
         // well as sub-interval lines; only used when the caller treats all bounds <= `enough`
         // identically so exact bound values for other callers stay bit-for-bit unchanged.)
-        // A sweep's boundary row may have the edge's own parameter and simple interior knots.
-        // Use the same proof near the origin for the stitch's leaping cover and the capped
-        // verdict queries. Keep the existing fitted answer for uncapped callers that compare
-        // the sizes of bounds within the cutoff, such as ranking a refitted trim.
-        let far =
-            fitted && any_within_enough && (net.far_from_origin || curve_is_far_from_origin(cn));
-        let cover_end_row = fitted
-            && any_within_enough
-            && !far
-            && (leap || verdict || enough == over)
-            && structured.is_none()
-            && trim_on_exact_end_row(k, surface, wn, &net.net)?;
+        // (the end row's proof where `end_row` above allows it)
+        let cover_end_row = end_row && structured.is_none();
         if far || cover_end_row {
             if cover_end_row {
                 k.check_cancelled(OP)?;
