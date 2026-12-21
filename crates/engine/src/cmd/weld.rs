@@ -4,7 +4,11 @@ use super::CommandSpec;
 use super::remove_history::{FrozenPayload, try_freeze_native};
 use crate::params::{bad, req_expr};
 use crate::schema::weld::{
-    WeldBodyMade, WeldCreateParams, WeldCreated, WeldDeleteParams, WeldDeleted, WeldDesignStandard, WeldDesignStandardParams, WeldEditParams, WeldEdited, WeldExecutionClass, WeldExecutionClassParams, WeldNotConverted, WeldSequence, WeldSequenceParams, WeldSequenceStep, WeldSizeMeasured, WeldSizeUpToParams, WeldStatusEntry, WeldStatusKind, WeldStatusNote, WeldStatusParams, WeldStatuses, WeldSuppressParams, WeldSuppressed, WeldSymbolDeleteParams, WeldSymbolDeleted, WeldSymbolLookParams, WeldSymbolLooked, WeldSymbolPlaceParams, WeldSymbolPlaced, WeldSymbolVisibility, WeldSymbolVisibilityParams, WeldToBodiesParams, WeldsToBodies,
+    WeldBodyMade, WeldCreateParams, WeldCreated, WeldDeleteParams, WeldDeleted, WeldDesignStandard, WeldDesignStandardParams, WeldEditParams,
+    WeldEdited, WeldExecutionClass, WeldExecutionClassParams, WeldNotConverted, WeldSequence, WeldSequenceParams, WeldSequenceStep, WeldSizeMeasured,
+    WeldSizeUpToParams, WeldStatusEntry, WeldStatusKind, WeldStatusNote, WeldStatusParams, WeldStatuses, WeldSuppressParams, WeldSuppressed,
+    WeldSymbolDeleteParams, WeldSymbolDeleted, WeldSymbolLookParams, WeldSymbolLooked, WeldSymbolPlaceParams, WeldSymbolPlaced, WeldSymbolVisibility,
+    WeldSymbolVisibilityParams, WeldToBodiesParams, WeldsToBodies,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
