@@ -1549,14 +1549,21 @@ mod imp {
             .fold(f64::MIN, f64::max)
     }
 
+    #[derive(Clone, Copy)]
+    enum AxisReach {
+        Touch,
+        Cross,
+    }
+
     /// Which segments of `route` are bends the profile on `plane`, carried along the route turning
     /// with it, reaches past the centre of: arcs whose axis the section crosses. SMLib sweeps an
     /// arc as a turn about its axis, and a section across that axis makes a body that passes
     /// through itself; a section that only touches the axis (a tube as wide as its bend) it sweeps
     /// whole. The section's place at each arc is exact past lines and arcs ([`carried_along`]);
     /// past another curve it is unknown, and an arc there counts as reached when the profile
-    /// reaches further than its radius from the route's start in any direction.
-    fn bends_reached(plane: &Plane, pieces: &[Piece], route: &[crate::PathSeg], touching: bool) -> Vec<bool> {
+    /// reaches further than its radius from the route's start in any direction. Axis contact
+    /// alone must be proved in the carried frame before switching a spline route to arcs.
+    fn bends_reached(plane: &Plane, pieces: &[Piece], route: &[crate::PathSeg], comparison: AxisReach) -> Vec<bool> {
         let start = route.first().map(crate::PathSeg::start).unwrap_or(plane.origin);
         let reach = pieces
             .iter()
@@ -1570,13 +1577,19 @@ mod imp {
                 let reached = match *s {
                     crate::PathSeg::Arc { a, center, .. } => {
                         let radius = a.dist(center);
-                        let tol = 1e-9 * (1.0 + radius) * if touching { -1.0 } else { 1.0 };
+                        let tol = 1e-9 * (1.0 + radius);
+                        let reached = |reach| match comparison {
+                            AxisReach::Touch => reach >= radius - tol,
+                            AxisReach::Cross => reach > radius + tol,
+                        };
                         match ((center - a).normalized(), carried_along(route, along)) {
                             (Some(u), Some(m)) => {
                                 let pl = placed(plane, &m);
-                                reach_along(pl.origin, pl.x, pl.y, pieces, a, u) > radius + tol
+                                reached(reach_along(pl.origin, pl.x, pl.y, pieces, a, u))
                             }
-                            _ => reach > radius + tol,
+                            // An unknown frame cannot prove axis contact. Keep the original
+                            // route; main's crossing test remains conservative.
+                            _ => matches!(comparison, AxisReach::Cross) && reached(reach),
                         }
                     }
                     _ => false,
@@ -1670,9 +1683,61 @@ mod imp {
         // Keep the original spline pieces unless the profile reaches a circular
         // bend's axis. Recognising every path changes seams and saved face names.
         let circular: Vec<_> = route.iter().map(|s| crate::point_path::circular_bend(s).unwrap_or(*s)).collect();
-        let touches = if translate { Vec::new() } else { bends_reached(plane, pieces, &circular, true) };
-        let route = if touches.iter().any(|r| *r) { circular.as_slice() } else { route };
-        let reached = if translate { Vec::new() } else { bends_reached(plane, pieces, route, false) };
+        let touches = if translate { Vec::new() } else { bends_reached(plane, pieces, &circular, AxisReach::Touch) };
+        if touches.iter().any(|r| *r) {
+            match swept_classified(plane, pieces, &circular, translate) {
+                Err(KernelError::Stopped(reason)) => return Err(KernelError::Stopped(reason)),
+                Err(_) => {} // Every route main could build still gets its original attempt.
+                result => return result,
+            }
+        }
+        swept_classified(plane, pieces, route, translate)
+    }
+
+    /// A long offset away from the axis must not select the recognised circle, even
+    /// after a straight spline, where the carried frame is unknown.
+    #[test]
+    fn sweep_profile_far_from_axis_after_line_keeps_main_route() {
+        use solidcore_record::brep::Curve as RecordCurve;
+        let w = cad_geom::det::sqrt(0.5);
+        let bend = crate::point_path::curve_path(
+            &RecordCurve::RationalSpline {
+                knots: vec![0., 0., 0., 1., 1., 1.],
+                homogeneous: vec![[1., 0., 0., 1.], [w, w, 0., w], [0., 1., 0., 1.]],
+            },
+            [0., 1.],
+        )
+        .unwrap();
+        let a = Vec3::new(1., -5., 0.);
+        let b = Vec3::new(1., 0., 0.);
+        let spline_line = crate::point_path::curve_path(
+            &RecordCurve::Spline { knots: vec![0., 0., 0., 1., 1., 1.], points: vec![[1., -5., 0.], [1., -2.5, 0.], [1., 0., 0.]] },
+            [0., 1.],
+        )
+        .unwrap();
+        let plane = Plane::new(a, Vec3::new(1., 0., 0.), Vec3::new(0., 0., 1.)).unwrap();
+        let profile = Loop2::polygon(&[Vec2::new(2., 0.), Vec2::new(3., 0.), Vec2::new(3., 1.), Vec2::new(2., 1.)]);
+        let pieces: Vec<_> =
+            profile.segs.iter().map(|s| Piece { seg: *s, numbers: Vec::new(), drawn: *s, joins_previous: false }).collect();
+        for lead in [vec![crate::PathSeg::Line { a, b }], spline_line] {
+            let mut route = lead;
+            route.extend_from_slice(&bend);
+            let circular: Vec<_> = route.iter().map(|s| crate::point_path::circular_bend(s).unwrap_or(*s)).collect();
+            assert!(!bends_reached(&plane, &pieces, &circular, AxisReach::Touch).iter().any(|r| *r));
+            let (main, _) = swept_classified(&plane, &pieces, &route, false).unwrap();
+            let (now, _) = swept_run(&plane, &pieces, &route, false).unwrap();
+            assert_eq!(main.counts().unwrap(), now.counts().unwrap());
+            let volume = main.volume(1e-9).unwrap();
+            assert!((now.volume(1e-9).unwrap() - volume).abs() < 1e-7);
+            // Equal volumes alone would miss material moving to the other side of the axis.
+            let shared = combined(&main, &now, solidcraft_smlib::BooleanOp::Intersect, "same sweep").unwrap();
+            assert!((shared.volume(1e-9).unwrap() - volume).abs() < 1e-7);
+        }
+    }
+
+    /// Main's construction on the supplied route, including its strict axis-crossing test.
+    fn swept_classified(plane: &Plane, pieces: &[Piece], route: &[crate::PathSeg], translate: bool) -> Result<(Brep, [Affine; 3])> {
+        let reached = if translate { Vec::new() } else { bends_reached(plane, pieces, route, AxisReach::Cross) };
         if !reached.iter().any(|r| *r) {
             return swept(plane, pieces, route, translate);
         }

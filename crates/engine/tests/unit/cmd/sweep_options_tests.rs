@@ -999,6 +999,35 @@ fn sweep_profile_touching_round_centre_cuts() {
     assert!((got - want).abs() < 1e-5, "volume {got}, expected {want}");
 }
 
+/// The issue's 1.9 mm square stays short of the axis and keeps main's body (Pappus).
+#[test]
+fn sweep_profile_short_of_round_centre_keeps_main_body() {
+    let mut s = crate::session();
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 100, "width": 100, "height": 20,
+        "corner": [0, 0, 0], "operation": "new", "body_name": "Base"}),
+    );
+    run(&mut s, "solid.fillet", json!({"edges": [[100, 0, 10]], "radius": 2, "body": "Base"}));
+    run(&mut s, "sketch.create", json!({"plane": "YZ"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 18.1], "p1": [1.9, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.sweep",
+        json!({"sketch": 3, "profiles": [0], "operation": "cut",
+        "path_body": "Base", "path_edges": [[50, 0, 20], [99.414, 0.586, 20], [100, 50, 20]],
+        "exact_regions": true, "all_bodies_touched": true}),
+    );
+    // Base = 200000 - 80 + 20*pi. Two 98*1.9*1.9 bars are removed.
+    // Pappus: the bend's area 1.9² travels a quarter circle at centroid radius
+    // 2 - 1.9/2 = 1.05, removing 1.9² * 1.05 * pi/2.
+    let want = 200_000.0 - 80.0 + 20.0 * PI - 2.0 * 98.0 * 1.9 * 1.9 - 1.9 * 1.9 * 1.05 * PI / 2.0;
+    let got = only_volume(&s);
+    assert!((got - want).abs() < 1e-5, "volume {got}, expected {want}");
+}
+
 #[test]
 fn sweep_profile_past_round_centre_makes_union() {
     let mut s = crate::session();

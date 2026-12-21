@@ -1,1 +1,1 @@
-boolean: cuts and joins using swept tools retain circular picked-edge paths (#32362)
+boolean: cuts and joins with sweeps touching a circular bend axis may change (#32362)

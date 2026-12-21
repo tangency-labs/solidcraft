@@ -1,1 +1,1 @@
-make: sweeps, pipes and welds retain circular picked-edge paths (#32362)
+make: sweeps touching a circular bend axis use recognised arcs when they build (#32362)

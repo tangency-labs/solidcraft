@@ -63,3 +63,58 @@ fn a_sweep_into_itself_saved_by_0_67_1_is_kept_and_its_refusal_said_when_opened(
     assert!(refused(&s), "{:?}", error_of(&s, "Lean"));
     assert_eq!(run(&mut s, "inspect.measure", json!({}))["body_count"], json!(0), "the rebuild makes no tube");
 }
+
+/// A hand-written 0.69.0 document with the reported picked-edge cut. That release refused
+/// the touching sweep (status 1001), leaving the filleted base. Reconstruct that saved failure
+/// from the pre-sweep state, rather than borrowing a reporter's file or inventing an old solid.
+/// The cache is synthetic; its body is exactly the unchanged base that the failed feature left.
+#[test]
+fn a_sweep_touching_a_round_saved_by_0_69_0_says_it_came_out_differently() {
+    use std::io::{Read as _, Write as _};
+
+    let doc = solidcraft_doc::Document::from_json(include_str!("fixtures/sweep-touching-round-centre-0.69.0.sc")).unwrap();
+    let mut fresh = Session::new(doc);
+    let want = 199_136.0 + 18.0 * std::f64::consts::PI;
+    assert!((volume(&mut fresh) - want).abs() < 1e-5, "filleted base less the two straight prisms and quarter cylinder");
+    assert_eq!(error_of(&fresh, "Sweep1"), None);
+    let mut saved = fresh.model.saved(&fresh.doc).unwrap();
+    // The failed sweep keeps the preceding sketch's state: no cut was applied in 0.69.0.
+    let before = saved.records["features"][2]["state"].clone();
+    let sweep = &mut saved.records["features"][3];
+    sweep["state"] = before;
+    sweep["errored"] = json!(true);
+    sweep["error"] = json!("SMLib failed (status 1001)");
+    sweep.as_object_mut().unwrap().remove("results");
+    let bytes = solidcraft_io::write_design_container_with_cache(&fresh.doc, solidcraft_io::DesignCompression::Fast, None, Some(&saved)).unwrap();
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).unwrap();
+        let name = entry.name().unwrap().to_string();
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).unwrap();
+        if name == "cache/model.json" {
+            let mut manifest: Value = serde_json::from_slice(&data).unwrap();
+            manifest["app"] = json!("0.69.0");
+            manifest["evaluation"] = json!(format!("{}/x86_64-linux", "0".repeat(64)));
+            manifest["build"] = json!(format!("{}/x86_64-linux", "0".repeat(40)));
+            data = serde_json::to_vec(&manifest).unwrap();
+        }
+        zip.start_file(name, zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated)).unwrap();
+        zip.write_all(&data).unwrap();
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sweep-touching-round-centre-0.69.0.sc");
+    std::fs::write(&path, zip.finish().unwrap().into_inner()).unwrap();
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("the saved failure can be adopted"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let old = 199_920.0 + 20.0 * std::f64::consts::PI;
+    assert_eq!(opened.model.recomputed, 0, "the saved failure is shown first");
+    assert!((volume(&mut opened) - old).abs() < 1e-5, "the uncut filleted base");
+    assert!(error_of(&opened, "Sweep1").is_some());
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Base") && said.contains("came out differently"), "{said}");
+    assert_eq!(error_of(&opened, "Sweep1"), None, "the rebuilt sweep succeeds");
+    run(&mut opened, "edit.undo", json!({}));
+    assert!((volume(&mut opened) - want).abs() < 1e-5, "Undo shows the rebuilt cut");
+}

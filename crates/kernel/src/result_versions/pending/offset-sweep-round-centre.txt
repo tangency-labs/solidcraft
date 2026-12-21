@@ -1,1 +1,1 @@
-offset: offsets following swept cuts and joins retain circular picked-edge paths (#32362)
+offset: offset results downstream of sweeps touching a circular bend axis may change (#32362)
