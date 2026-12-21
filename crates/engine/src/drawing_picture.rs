@@ -15,12 +15,12 @@
 //! provider ([`crate::drawing_scene::step`]) and kept with their view's lines. The files and the page
 //! find a view's pictures by one rule ([`view_pictures`]) and draw each the one way ([`PictureRows`]).
 
-use std::cell::{Cell, OnceCell};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use cad_values::Vec2;
-use solidcraft_doc::drawing::Drawing;
+use solidcraft_doc::drawing::{Drawing, Updates};
 use solidcraft_doc::{ModelState, ids};
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::drawing_view::ViewFrame;
@@ -31,7 +31,8 @@ use solidcraft_render::job::{
 };
 use solidcraft_render::{ProductScene, VisualStyle};
 
-use crate::drawing_view::{DrawnView, Shown, ShownSet, Styles, Unmeasured};
+use crate::drawing_scene::SheetScene;
+use crate::drawing_view::{Shown, ShownSet, Styles};
 use crate::params::bad;
 use crate::{Result, Session};
 
@@ -126,53 +127,37 @@ fn ortho(frame: &ViewFrame) -> OrthoFrame {
     OrthoFrame { basis, scale: frame.scale().factor(), shift: frame.to_paper(basis.origin) }
 }
 
+/// The view-local frame and styles that drew the lines, together with a
+/// section's actual cut. A held drawing can differ from the live model.
+#[derive(Clone, Debug)]
+pub(crate) struct PictureSource {
+    pub(crate) view: u64,
+    pub(crate) frame: ViewFrame,
+    pub(crate) styles: Styles,
+    pub(crate) section: Option<Arc<ModelState>>,
+}
+
 /// One picture of a view: how it is placed, and the bodies it draws.
 #[derive(Clone, Debug)]
 pub(crate) struct ViewPicture {
-    /// A section uses its cut state rather than the sheet's uncut product.
-    pub(crate) section: Option<Arc<ProductScene>>,
     pub(crate) view: u64,
     pub(crate) frame: OrthoFrame,
     /// The bodies it draws ([`drawn_bodies`]).
     pub(crate) bodies: Vec<(usize, BodyRole)>,
 }
 
-/// The pictures of one view, bottom first. The page keeps the cut and frame
-/// that supplied its lines. A writer measures its own view in sheet coordinates.
-pub(crate) fn view_pictures(
-    s: &Session,
-    shown: &std::result::Result<ShownSet, Unmeasured>,
-    id: u64,
-    view: &DrawnView,
-    centre: Vec2,
-    retained: Option<(&ModelState, &[Shown], &ViewFrame)>,
-) -> Result<Vec<(u64, ViewPicture)>> {
-    let styles = Styles::from(&view.view);
-    if !(styles.display.is_shaded() || styles.reference.is_shaded())
-        || view.flat.is_some()
-        || view.breaks.is_some()
-        || crate::drawing_view::not_cut_yet(view).is_some()
-        || crate::drawing_view::not_drawable_apart(view).is_some()
-    {
-        return Ok(Vec::new());
-    }
-    let measured;
-    let (state, bodies, frame) = if let Some((state, bodies, frame)) = retained {
-        (state, bodies, ortho(frame))
-    } else {
-        let Ok((chosen, extents)) = crate::drawing_view::measured(shown, view) else { return Ok(Vec::new()) };
-        let frame = ortho(&crate::drawing_view::view_frame(view, &extents.model, centre, CMD)?);
-        measured = chosen;
-        (measured.state.as_ref(), measured.bodies.as_slice(), frame)
-    };
-    let pictures = body_parts(bodies, styles);
+/// The pictures of one view, bottom first. The page draws them centred
+/// on the view. The writer adds the same translation as the sheet's lines.
+pub(crate) fn view_pictures(from: &PictureSource, bodies: &[Shown], centre: Vec2) -> Vec<(u64, ViewPicture)> {
+    let mut frame = ortho(&from.frame);
+    frame.shift += centre;
+    let pictures = body_parts(bodies, from.styles);
     let count = pictures.len();
-    let section = if view.cut.is_some() && count > 0 { Some(Arc::new(crate::product_scene::extract_state(s, state, |_| true)?)) } else { None };
     let picture = |(i, parts): (usize, Vec<Part>)| {
-        let bodies = drawn_bodies(bodies, parts, styles);
-        (source(id, i, count), ViewPicture { view: id, frame, bodies, section: section.clone() })
+        let bodies = drawn_bodies(bodies, parts, from.styles);
+        (source(from.view, i, count), ViewPicture { view: from.view, frame, bodies })
     };
-    Ok(pictures.into_iter().enumerate().map(picture).collect())
+    pictures.into_iter().enumerate().map(picture).collect()
 }
 
 /// What is said of a view whose shaded pictures cost more than `max_pixel_tests` pixel tests in all.
@@ -253,13 +238,21 @@ impl PictureRows {
     }
 }
 
+/// A writer extracts a product once per model state, on the first request
+/// for pixels, sharing it across bands and views of the same state.
+struct PictureScene {
+    world: Arc<ModelState>,
+    original: Option<Arc<ModelState>>,
+    scene: OnceLock<std::result::Result<ProductScene, String>>,
+}
+
 /// The pixels of the shaded views' pictures on one sheet, for the writers.
 pub struct ViewPictures<'a> {
     session: &'a Session,
     /// Each picture, by its source.
     pictures: BTreeMap<u64, ViewPicture>,
-    /// Every body the design places, read the first time a writer asks.
-    scene: OnceCell<std::result::Result<ProductScene, String>>,
+    /// The product that drew each view's lines, by view id.
+    scenes: BTreeMap<u64, Arc<PictureScene>>,
     /// The pixel tests each view's requests have counted: a writer asks for a picture a band at a
     /// time, and this is what bounds the whole view.
     spent: BTreeMap<u64, Cell<u64>>,
@@ -267,20 +260,49 @@ pub struct ViewPictures<'a> {
 }
 
 impl<'a> ViewPictures<'a> {
-    /// The pictures of the views on sheet `sheet` of `d`, each placed as its lines are. With nothing
-    /// to show, a view is a placeholder and has none.
+    /// The pictures of a sheet read on its own. Export already has its sheet
+    /// and passes it directly to [`Self::for_scene`].
     pub fn new(s: &'a Session, d: &Drawing, sheet: u64) -> Result<ViewPictures<'a>> {
-        let (mut pictures, mut spent) = (BTreeMap::new(), BTreeMap::new());
-        let shown = crate::drawing_view::shown(s);
-        for (id, view, centre) in crate::drawing_scene::views_on(s, d, sheet)? {
-            for (source, picture) in view_pictures(s, &shown, id, &view, centre, None)? {
+        let built = if d.updates == Updates::Deferred {
+            crate::drawing_scene::as_shown(&mut s.scratch_as_shown(), d, sheet)?
+        } else {
+            crate::drawing_scene::build(s, d, sheet)?
+        };
+        Self::for_scene(s, d, &built)
+    }
+
+    /// Only use the accepted view's frame, styles, body choices and cut.
+    /// Measuring again can replace a held or cancelled cut with a different one.
+    pub(crate) fn for_scene(s: &'a Session, d: &Drawing, built: &SheetScene) -> Result<ViewPictures<'a>> {
+        let (mut pictures, mut spent, mut scenes) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+        let mut whole: Option<Arc<PictureScene>> = None;
+        for (from, state, bodies) in built.picture_sources() {
+            let id = from.view;
+            let centre = d.view_centre(id).map_err(|e| bad(CMD, e.to_string()))?;
+            let make = |world: &Arc<ModelState>, original| Arc::new(PictureScene { world: world.clone(), original, scene: OnceLock::new() });
+            let scene = if let Some(cut) = &from.section {
+                make(cut, Some(state.clone()))
+            } else {
+                if whole.as_ref().is_some_and(|last| !Arc::ptr_eq(&last.world, state)) {
+                    whole = None;
+                }
+                whole.get_or_insert_with(|| make(state, None)).clone()
+            };
+            if scene.world.bodies.is_empty() {
+                return Err(bad(
+                    CMD,
+                    format!("view {}: its shaded model was released on close. Run drawing.update before exporting", ids::encode(id)),
+                ));
+            }
+            scenes.insert(id, scene);
+            for (source, picture) in view_pictures(from, bodies, centre) {
                 spent.entry(id).or_default();
                 if pictures.insert(source, picture).is_some() {
                     return Err(bad(CMD, format!("view {}: its picture's number is another's", ids::encode(id))));
                 }
             }
         }
-        Ok(ViewPictures { session: s, pictures, scene: OnceCell::new(), spent, max_pixel_tests: MAX_PICTURE_PIXEL_TESTS })
+        Ok(ViewPictures { session: s, pictures, scenes, spent, max_pixel_tests: MAX_PICTURE_PIXEL_TESTS })
     }
 
     /// Whether `source` is one of these pictures.
@@ -299,11 +321,10 @@ impl Pictures for ViewPictures<'_> {
     fn rows(&self, source: u64, grid: &PixelGrid, window: GridWindow) -> std::result::Result<Vec<u8>, String> {
         let picture = self.pictures.get(&source).ok_or_else(|| format!("no pixels for picture {source}"))?;
         let named = |why: String| format!("view {}: {why}", ids::encode(picture.view));
-        let extract = || crate::product_scene::extract_where(self.session, |_| true).map_err(|e| e.to_string());
-        let whole = match picture.section.as_deref() {
-            Some(cut) => cut,
-            None => self.scene.get_or_init(extract).as_ref().map_err(|why| named(why.clone()))?,
-        };
+        let scene = self.scenes.get(&picture.view).ok_or_else(|| named("no model for its picture".into()))?;
+        let extract =
+            || crate::product_scene::extract_state(self.session, &scene.world, scene.original.as_deref(), |_| true).map_err(|e| e.to_string());
+        let whole = scene.scene.get_or_init(extract).as_ref().map_err(|why| named(why.clone()))?;
         let mut rows = PictureRows::new(whole, picture, grid, window).map_err(named)?;
         let spent = self.spent.get(&picture.view).ok_or_else(|| named("no count for its view".into()))?;
         spent.set(spent.get().saturating_add(rows.pixel_tests()));

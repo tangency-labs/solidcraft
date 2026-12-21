@@ -47,7 +47,18 @@ impl Kept {
     /// Its sketches and fills, which hold no world state, are the caller's to add.
     pub(super) fn closing(mut views: BTreeMap<u64, Entry>, mut dimensions: BTreeMap<u64, DimensionEntry>) -> Kept {
         let gone: Arc<ModelState> = Arc::default();
-        views.values_mut().for_each(|view| view.state = gone.clone());
+        for view in views.values_mut() {
+            view.state = gone.clone();
+            // Keep the last lines and pixels for a held drawing, but release the
+            // cut too. A source-key match cannot revive it: redraw both together.
+            if let Some(owners) = &mut view.drawn.owners
+                && owners.picture.as_ref().is_some_and(|source| source.section.is_some())
+                && let Some(source) = &mut Arc::make_mut(owners).picture
+            {
+                source.section = Some(gone.clone());
+                view.shows = None;
+            }
+        }
         dimensions.values_mut().for_each(|dimension| dimension.state = gone.clone());
         Kept { views, dimensions, ..Kept::default() }
     }

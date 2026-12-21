@@ -160,6 +160,22 @@ impl<'a> SheetPictures<'a> {
     pub fn new(s: &'a Session, d: &'a Drawing, sheet: u64) -> Result<SheetPictures<'a>, String> {
         let images = Provider::new(d, sheet)?;
         let views = ViewPictures::new(s, d, sheet).map_err(|e| e.to_string())?;
+        Self::combine(images, views)
+    }
+
+    /// Use the same accepted sheet for both linework and pixels.
+    pub(crate) fn for_scene(
+        s: &'a Session,
+        d: &'a Drawing,
+        sheet: u64,
+        built: &crate::drawing_scene::SheetScene,
+    ) -> Result<SheetPictures<'a>, String> {
+        let images = Provider::new(d, sheet)?;
+        let views = ViewPictures::for_scene(s, d, built).map_err(|e| e.to_string())?;
+        Self::combine(images, views)
+    }
+
+    fn combine(images: Provider<'a>, views: ViewPictures<'a>) -> Result<SheetPictures<'a>, String> {
         if let Some(id) = images.places.keys().find(|id| views.has(**id)) {
             return Err(format!("image {}: its number is a view's picture's", ids::encode(*id)));
         }

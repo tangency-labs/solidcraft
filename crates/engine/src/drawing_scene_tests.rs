@@ -1140,7 +1140,7 @@ fn a_view_the_sheet_refuses_names_the_line() {
     let items = vec![stroke(line([0.0, 0.0], [10.0, 0.0])), stroke(line([0.0, 0.0], [99_990.0, 0.0]))];
     let shown = Shown { index: 0, path: Vec::new(), body: "Block".into(), reference: false };
     let owners = Owners {
-        section_state: None,
+        picture: None,
         bodies: vec![shown],
         items: vec![Some((0, Source::Edge { edge: 2, tangent: false })), Some((0, Source::Edge { edge: 5, tangent: false }))],
     };
@@ -9539,6 +9539,117 @@ fn a_shaded_section_uses_cut_pixels_and_inherits_its_parent_style() {
         let export = solidcraft_geom::paper::Pictures::rows(&pictures, cut, &grid, all).unwrap();
         assert!(rows == export.as_slice(), "{style}: the page and the writer differ");
     }
+}
+
+/// The top face was picked at x=5. Both cuts remove that point and leave
+/// the original top only to the right of x=50. The cap keeps the body colour.
+#[test]
+fn a_shaded_section_keeps_the_colour_of_a_face_picked_in_the_removed_half() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 20, "body_name": "Block"}));
+    run(&mut s, "appearance.assign", json!({"bodies": ["Block"], "color": "#2575d6"}));
+    run(&mut s, "appearance.assign", json!({"faces": [[5, 25, 20]], "color": "#e56d28"}));
+    run(&mut s, "drawing.create", json!({}));
+    let p = json!({"sheet": "Sheet 1", "view": "front", "scale": "1:2", "position_mm": [150, 200], "visual_style": "unlit_visible"});
+    let parent = run(&mut s, "drawing.view.base", p)["view"].clone();
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let mut cuts = Vec::new();
+    for (kind, points, x) in
+        [("half", json!([[-10, 10], [50, 10], [50, 30]]), 120), ("offset", json!([[-10, 10], [50, 10], [50, 30], [110, 30]]), 260)]
+    {
+        let line = json!({"kind": kind, "points": points, "arrows": "right"});
+        let made = run(&mut s, "drawing.view.section", json!({"parent": parent, "line": line, "place": {"at": [x, 80]}}));
+        cuts.push((kind, ids::decode(made["view"].as_str().unwrap()).unwrap()));
+    }
+    let page = settled(&mut s, sheet);
+    let export = run(&mut s, "drawing.export", json!({"sheet": ids::encode(sheet), "format": "svg"}));
+    for (kind, cut) in cuts {
+        let picture = picture_of(&page, cut);
+        let pixels = picture.rows.as_deref().unwrap();
+        let width = picture.grid.width as usize;
+        let at = |x| {
+            let i = (picture.grid.height as usize / 2 * width + x) * 4;
+            &pixels[i..i + 4]
+        };
+        let samples = [at(width / 4), at(3 * width / 4)];
+        assert!(samples.iter().any(|p| *p == [229, 109, 40, 255]), "{kind} lost its painted top: {samples:?}");
+        assert!(samples.iter().any(|p| *p == [37, 117, 214, 255]), "{kind} painted its cap: {samples:?}");
+        let png = shaded_svg_image(&export, cut);
+        let image = image::load_from_memory(&png).unwrap().into_rgba8();
+        assert_eq!(image.dimensions(), (picture.grid.width, picture.grid.height));
+        assert!(image.as_raw().as_slice() == pixels, "{kind} on the page and in the SVG");
+    }
+}
+
+/// The PNG a writer embedded under this view's lines.
+fn shaded_svg_image(export: &Value, view: u64) -> Vec<u8> {
+    let marker = format!("<g data-object=\"{view}\" data-kind=\"view\">");
+    let group = export["svg"].as_str().unwrap().split_once(&marker).unwrap().1.split_once("</g>").unwrap().0;
+    let image = group.split_once("data:image/png;base64,").unwrap().1.split_once('"').unwrap().0;
+    solidcraft_doc::canvas::base64_decode(image).unwrap()
+}
+
+fn shaded_section() -> (Session, u64, u64) {
+    let (mut s, sheet, front) = shaded_front([180.0, 200.0]);
+    let line = json!({"kind": "full", "points": [[-5, 10], [135, 10]], "arrows": "right"});
+    let made = run(&mut s, "drawing.view.section", json!({"parent": ids::encode(front), "line": line, "place": {"at": [180, 80]}}));
+    let cut = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(cut), "set": {"visual_style": "shaded_visible"}}));
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"visual_style": "visible"}}));
+    run(&mut s, "drawing.set", json!({"updates": "deferred"}));
+    (s, sheet, cut)
+}
+
+/// The accepted section is 120 mm long. The checkpoint restores a shorter
+/// model while the drawing stays open. Its new cut must wait for update.
+#[test]
+fn a_deferred_shaded_section_exports_the_cut_that_supplied_its_lines() {
+    let (mut s, sheet, cut) = shaded_section();
+    let checkpoint = run(&mut s, "edit.checkpoint", json!({}))["checkpoint"].clone();
+    let block = s.doc.features[0].id;
+    in_the_model(&mut s, "timeline.edit", json!({"feature": block.to_string(), "set": {"length": 120}}));
+    run(&mut s, "drawing.update", json!({}));
+    settled(&mut s, sheet);
+    let svg = json!({"sheet": ids::encode(sheet), "format": "svg"});
+    let accepted = shaded_svg_image(&run(&mut s, "drawing.export", svg.clone()), cut);
+    run(&mut s, "edit.restore_checkpoint", json!({"checkpoint": checkpoint}));
+    assert!(settled(&mut s, sheet).stale.contains(&cut));
+    let mut copy = s.scratch_as_shown();
+    for source in [&mut copy, &mut s] {
+        let held = run(source, "drawing.export", svg.clone());
+        assert!(shaded_svg_image(&held, cut) == accepted, "the held lines and pixels belong to the same cut");
+    }
+    run(&mut s, "drawing.update", json!({}));
+    let updated = run(&mut s, "drawing.export", svg);
+    assert!(shaded_svg_image(&updated, cut) != accepted, "the updated section follows the shorter model");
+}
+
+/// Closing drops all cut geometry. Held lines remain exportable as DXF, but
+/// drawing their pixels requires a fresh cut even with the very same model.
+#[test]
+fn closing_a_shaded_section_releases_its_cut_and_requires_a_redraw_for_pixels() {
+    let (mut s, sheet, cut) = shaded_section();
+    let drawing = ids::encode(s.open_drawing.unwrap());
+    run(&mut s, "drawing.update", json!({}));
+    let before = settled(&mut s, sheet);
+    let last = picture_of(&before, cut).rows.clone().unwrap();
+    let owners = s.drawing_scenes.views[&cut].drawn.owners.as_ref().unwrap();
+    let state = Arc::downgrade(owners.picture.as_ref().unwrap().section.as_ref().unwrap());
+    run(&mut s, "drawing.close", json!({}));
+    assert!(state.upgrade().is_none(), "the closed drawing must release its section model");
+    run(&mut s, "drawing.open", json!({"drawing": drawing}));
+    let held = extract(&mut s, sheet).unwrap();
+    assert!(held.stale.contains(&cut) && picture_of(&held, cut).stale);
+    let svg = json!({"sheet": ids::encode(sheet), "format": "svg"});
+    let why = s.execute("drawing.export", &svg).unwrap_err().to_string();
+    assert!(why.contains("drawing.update"), "{why}");
+    let dxf = run(&mut s, "drawing.export", json!({"sheet": ids::encode(sheet), "format": "dxf"}));
+    assert_eq!(dxf["report"]["pictures_left_out"], 1);
+    run(&mut s, "drawing.update", json!({}));
+    let current = settled(&mut s, sheet);
+    let picture = picture_of(&current, cut);
+    assert!(!picture.stale && picture.rows.as_deref() == Some(last.as_ref()));
+    assert!(!shaded_svg_image(&run(&mut s, "drawing.export", svg), cut).is_empty());
 }
 
 /// A saved cut that keeps nothing still has no picture, on the page or in an export.
