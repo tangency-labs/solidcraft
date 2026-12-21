@@ -418,13 +418,41 @@ pub fn create_faces_from_surface(
     continuity: ContinuityType,
     fenv: &mut FaceBuildEnv<'_, '_>,
 ) -> Result<Vec<FaceId>> {
+    create_faces_from_surface_within(k, b, surface, uv_domain, continuity, None, &[], fenv)
+}
+
+/// Not upstream: [`create_faces_from_surface`] with, for `Some(angle_deg)`, the surface's
+/// tangent directions at the given section `vertices` in V taken as one only where they
+/// differ by no more than `angle_deg` degrees. Other knots retain the ordinary continuity
+/// rule, including every knot in U (across sections).
+///
+/// # Errors
+///
+/// Those of [`create_faces_from_surface`].
+pub fn create_faces_from_surface_within(
+    k: &mut Kernel,
+    b: &mut Brep,
+    surface: Option<Surface>,
+    uv_domain: &Extent2d,
+    continuity: ContinuityType,
+    angle_deg: Option<f64>,
+    vertices: &[f64],
+    fenv: &mut FaceBuildEnv<'_, '_>,
+) -> Result<Vec<FaceId>> {
     let _ = uv_domain; // SM_REF1(crUVDomain)
     let surface = surface.ok_or_else(|| failure(TopologyFailure::NoSurfaceGiven))?;
     let mut new_faces = Vec::new();
 
     with_editing(b, |b| {
         // find surface knots where continuity is less than or equal to the given one
-        let (u_knots, v_knots) = surface.find_knots_by_max_continuity(k, continuity, false)?;
+        let (u_knots, mut v_knots) = surface.find_knots_by_max_continuity(k, continuity, false)?;
+        if !vertices.is_empty() {
+            let (_, corners) =
+                surface.find_knots_by_max_continuity_within(k, continuity, false, angle_deg)?;
+            v_knots.extend(corners.into_iter().filter(|v| vertices.contains(v)));
+            v_knots.sort_by(f64::total_cmp);
+            v_knots.dedup();
+        }
 
         let mut splitted: Vec<Surface> = Vec::new();
         if u_knots.is_empty() {

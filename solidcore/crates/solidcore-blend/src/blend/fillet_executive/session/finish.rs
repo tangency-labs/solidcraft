@@ -30,7 +30,8 @@
 //! tangency-labs/solidcore#423).
 //! `do_filleting` ends with the fork's `SplitFilletFacesAtRadiusCorners`, which the fork
 //! runs in `DoFillet` only, so a session driven step by step splits a round at its radius
-//! law's corners too.
+//! law's corners too. Then (not upstream) the end ribs noted with a knee are cut there
+//! (`end_rib_knees`).
 //! A failing `CreateFilletBrep` (or one that makes no faces) that noted no error notes
 //! `SM_FILERR_EDGE_PROBLEM` with what failed, and the caller's error info gets it (not
 //! upstream, #11360: upstream leaves code 0 and the default comment there).
@@ -1093,6 +1094,12 @@ impl FilletSession<'_> {
         } else {
             Ok(())
         };
+        // (not upstream) an end rib that leaves its tangent end through a knee too sharp
+        // for one edge is cut at the knee's end, exactly (`end_rib_knees`)
+        let split = match (&status, split) {
+            (Ok(()), Ok(())) => self.cut_end_ribs_at_knees(k),
+            (_, split) => split,
+        };
         // (not upstream, WR-661) an open result kept in place of the orientation's
         // failure must be valid once finished
         let status = match (status, &split) {
@@ -1112,11 +1119,17 @@ impl FilletSession<'_> {
         let stopped = |r: &Result<()>| r.as_ref().is_err_and(SolidError::is_cancelled);
         let status = match self.executive.rail_retry.take() {
             Some(held) if !stopped(&status) && !stopped(&split) => {
+                // the held rail's refit, its check timed: `built` where it stands
+                let tried = solidcore_kernel::attempts::begin("blend.rail_refit_check");
                 let valid = if status.is_ok() && split.is_ok() {
                     self.stitched_copy_is_valid(k)
                 } else {
                     Ok(false)
                 };
+                match &valid {
+                    Ok(true) => tried.built(),
+                    other => tried.failed(other),
+                }
                 match valid {
                     Ok(true) => status,
                     Ok(false) => {
