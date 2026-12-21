@@ -1,8 +1,8 @@
 {
   "eu": {
-    "Pivot X": "X ardatza (pibota)",
-    "Pivot Y": "Y ardatza (pibota)",
-    "Pivot Z": "Z ardatza (pibota)",
+    "Pivot X": "Pibotaren X koordenatua",
+    "Pivot Y": "Pibotaren Y koordenatua",
+    "Pivot Z": "Pibotaren Z koordenatua",
     "cmd.inspect.distance_to_body": "Gorputzerako distantzia",
     "dialog.move_kept_direction": "Gordetako norabidearen inguruan biratzen du, pibotetik igaroz, beste ardatz bat hautatu arte.",
     "gear.preview_too_large": "Diseinu edo aurrebista hau handiegia da nabigatzailerako. Hala ere, engranajearen ezarpenak aplika ditzakezu.",
