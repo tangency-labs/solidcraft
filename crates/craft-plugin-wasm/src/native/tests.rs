@@ -3707,10 +3707,8 @@ fn differently_named_optional_host_interfaces_are_wired_when_present() {
 fn missing_optional_capability_command_returns_plain_unsupported() {
     let mut state = state(App::default());
     state.optional_capabilities = vec!["formats@0.3".into()];
-    assert_eq!(
-        commands::Host::run(&mut state, "formats-provider.export".into(), "{}".into()),
-        Err(PluginError::Unsupported("formats@0.3 is not supported by this app".into()))
-    );
+    let result = commands::Host::run(&mut state, "formats-provider.export".into(), "{}".into());
+    assert!(matches!(&result, Err(PluginError::Unsupported(reason)) if reason == "formats@0.3 is not supported by this app"), "{result:?}");
 }
 
 #[test]
