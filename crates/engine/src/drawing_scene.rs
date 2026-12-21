@@ -1955,7 +1955,14 @@ fn wall_outlines(
             .map(|(plane, edge)| {
                 let project = |p| frame.basis().to_local(plane.to_world(p));
                 let seg = frame.seg_to_paper(&edge.mapped(project, ArcMap::rigid(project)));
-                Item::Stroke { path: vec![seg], closed: false, width_mm: visible_width, pattern: None }
+                let path = if crate::drawing_view::paper_arc_fits(&seg) {
+                    vec![seg]
+                } else {
+                    let mut chords = Vec::new();
+                    crate::drawing_view::flatten_paper_arc(seg, request.chord_mm, &mut chords);
+                    chords
+                };
+                Item::Stroke { path, closed: false, width_mm: visible_width, pattern: None }
             })
             .collect());
     }

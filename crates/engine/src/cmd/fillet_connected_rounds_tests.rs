@@ -1461,3 +1461,34 @@ fn projected_edge_picks_keep_two_body_cursor_ghost_window() {
         assert_eq!(picks.points[1], Vec3::new(100.8, -100.0, 50.0));
     }
 }
+
+/// Fixes #34471: a mitre split leaves a 3.46 degree strip of an R10 slot end that runs on
+/// tangentially into a plane, and an R4 or R5 round on the edge between the mitre and the strip
+/// failed with status 1001 (R0.5 to R3.5 built). The ball touches the mitre and the plane past
+/// the strip at every radius, so the strip is used up. The kept piece's volume is the 2D
+/// derivation in the issue (the section's area by Green's theorem, less the area between the
+/// corner and the ball, times the 10 mm depth): R4 4465.291 mm^3, R5 4422.723 mm^3, rounded to
+/// the thousandth.
+#[test]
+fn a_round_past_a_mitred_slot_end_strip_rolls_onto_the_plane_beyond() {
+    for (radius, expected) in [(4.0, 4465.291), (5.0, 4422.723)] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 105, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Tab"}));
+        run(&mut s, "sketch.line", json!({"points": [[70.0, 10.0], [70, -10], [36.904746, -10.00142], [51.339746, 15.0]]}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [60.0, 10.0], "start": [70.0, 10.0], "end": [51.339746, 15.0]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Tab", "distance": 10, "body_name": "Tab", "name": "Tab"}));
+        run(
+            &mut s,
+            "solid.split_body",
+            json!({"body": "Tab", "plane": {"origin": [51.657752, 100, 15.514244], "normal": [0.76903, 0, 0.63922]}, "keep_name_at": [50, 100, 0]}),
+        );
+        run(
+            &mut s,
+            "solid.fillet",
+            json!({"edges": [[51.657752, 100, 15.514244]], "radius": radius, "tangent_chain": true, "body": "Tab", "name": "Fillet"}),
+        );
+        let got = valid_volume(&mut s, "Tab");
+        assert!((got - expected).abs() < 5e-3, "R{radius}: {got} mm^3, expected {expected}");
+    }
+}

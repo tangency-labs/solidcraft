@@ -2610,6 +2610,52 @@ impl Body {
         Ok(crossing.then_some(on_a))
     }
 
+    /// Where sheet face `a` crosses face `b`, read on `a`'s own surface with no imprint and no
+    /// split (for where those refuse): `surface` is `a`'s record surface, sampled over the
+    /// parameter box `domain` on a `grid` x `grid` grid ([`cad_geom::sheet_crossing`]). A sample
+    /// is inside `a` within `tolerance` ([`Body::point_on_face`]); it is measured against `b`'s
+    /// nearest point where that point is clear of `b`'s body's record edges `b_edges` by `clear`
+    /// (a nearest point on an edge has no side). It is a crossing where the normals are apart by
+    /// more than the angle whose cosine is `max_cos`. The point of `b` at each crossing.
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for a `grid` under 2 or over 257, a box or tolerances that are not
+    /// finite, a tolerance that is not positive or a cosine outside 0 to 1; those of the
+    /// queries it makes, a stop among them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn crossings_on_grid(
+        a: FaceIn<'_>,
+        surface: &solidcore_record::brep::Surface,
+        domain: [[f64; 2]; 2],
+        b: FaceIn<'_>,
+        b_edges: &[usize],
+        clear: f64,
+        tolerance: f64,
+        max_cos: f64,
+        grid: usize,
+    ) -> Result<Vec<[f64; 3]>> {
+        let [[u0, u1], [v0, v1]] = domain;
+        let finite = [u0, u1, v0, v1, clear, tolerance]
+            .iter()
+            .all(|x| x.is_finite());
+        let cosine = max_cos.is_finite() && (0.0..=1.0).contains(&max_cos);
+        if !((2..=257).contains(&grid) && finite && tolerance > 0.0 && cosine) {
+            return Err(Error::Argument);
+        }
+        let Ok(surf) = crate::eval_surface::ExactSurface::new(surface) else {
+            return Ok(Vec::new());
+        };
+        let mut read = GridRead {
+            surf,
+            a,
+            b,
+            b_edges,
+            clear,
+            tolerance,
+        };
+        cad_geom::sheet_crossing::crossings_on_grid(&mut read, domain, grid, tolerance, max_cos)
+    }
+
     /// [`Body::faces_cross_at`] at the middle of record edge `edge` of `a`'s body, an edge that
     /// bounds face `a` (a curve where `a` was cut along face `b`, by an imprint or a split): `a`'s
     /// normal there is read along the edge's own trim curve on `a`
@@ -4293,6 +4339,54 @@ fn first_places<T: Copy + Eq + std::hash::Hash>(list: &[T]) -> std::collections:
 
 /// The unit normal of face `f` at `p` ([`Body::face_normal_at_point`]), `None` off the face and
 /// where the face has none there (a pole, an apex, no side that faces out).
+/// The queries [`Body::crossings_on_grid`] answers for [`cad_geom::sheet_crossing`].
+struct GridRead<'a> {
+    surf: crate::eval_surface::ExactSurface,
+    a: FaceIn<'a>,
+    b: FaceIn<'a>,
+    b_edges: &'a [usize],
+    clear: f64,
+    tolerance: f64,
+}
+
+impl cad_geom::sheet_crossing::SheetQueries for GridRead<'_> {
+    type Error = Error;
+
+    fn point(&self, uv: [f64; 2]) -> Option<[f64; 3]> {
+        self.surf.point(uv).map(|p| [p.x, p.y, p.z])
+    }
+
+    fn partials(&self, [u, v]: [f64; 2]) -> Option<([f64; 3], [f64; 3])> {
+        self.surf
+            .derivs(u, v)
+            .map(|(_, du, dv)| ([du.x, du.y, du.z], [dv.x, dv.y, dv.z]))
+    }
+
+    fn inside(&mut self, p: [f64; 3]) -> Result<bool> {
+        Ok(self
+            .a
+            .body
+            .point_on_face(self.a.order, self.a.face, p, self.tolerance)?
+            .is_some())
+    }
+
+    fn nearest(&mut self, p: [f64; 3]) -> Result<cad_geom::sheet_crossing::Nearest> {
+        let b = self.b;
+        let Some(near) = b.body.closest_to_point(b.order, &[b.face], &[], p)? else {
+            return Ok(None);
+        };
+        let c = near.to;
+        let clear = self.clear;
+        if b.body
+            .closest_to_point(b.order, &[], self.b_edges, c)?
+            .is_none_or(|e| e.distance <= clear)
+        {
+            return Ok(None);
+        }
+        Ok(normal_or_none(b, c)?.map(|n| (c, n)))
+    }
+}
+
 fn normal_or_none(f: FaceIn<'_>, p: [f64; 3]) -> Result<Option<[f64; 3]>> {
     match f.body.face_normal_at_point(f.order, f.face, p) {
         Ok(n) => Ok(n.map(|n| n.value)),
