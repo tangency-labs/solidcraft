@@ -235,6 +235,31 @@ fn a_sample_outside_the_trim_box_takes_no_snap() {
     assert!(near(p, PROJECTED), "{p:?}");
 }
 
+/// With the Point Cloud Slab on (#8809), a sample further from the sketch plane than its
+/// distance is not drawn and can't take the snap; once the slab reaches it, it is and does. The
+/// sample lies 7 above the plane: a slab of 5 leaves it out, one of 8 keeps it. With no sketch
+/// open there is no slab.
+#[test]
+fn a_sample_outside_the_sketch_plane_slab_is_hidden_and_takes_no_snap() {
+    let slabbed = |mm: f64| {
+        let (mut h, proj, at) = fixture(true, true);
+        h.app.preferences.sketch_point_cloud_slab = true;
+        h.app.preferences.sketch_point_cloud_slab_mm = mm;
+        let slab = crate::point_clouds::sketch_slab(&h.app);
+        let hidden = crate::point_clouds::outside_slab(&h.app.session.doc.point_clouds[0], 0, slab.as_ref());
+        let (p, _) = crate::viewport::sketch_point_at(&h.app, &proj, at).unwrap();
+        (h, slab.map(|(_, half)| half), hidden, near(p, PROJECTED))
+    };
+    let (_, half, hidden, snapped) = slabbed(5.0);
+    assert_eq!(half, Some(5.0));
+    assert!(hidden && !snapped, "5 either side leaves out a sample 7 off the plane");
+    assert_eq!(crate::sketch_tools::cloud_snap(), None);
+    let (mut h, _, hidden, snapped) = slabbed(8.0);
+    assert!(!hidden && snapped, "8 either side keeps it");
+    h.app.session.active_sketch = None;
+    assert_eq!(crate::point_clouds::sketch_slab(&h.app).map(|(_, half)| half), None, "no sketch, no slab");
+}
+
 /// A sample a section cuts away can't take the snap (#14352).
 #[test]
 fn a_sample_the_section_cuts_away_takes_no_snap() {

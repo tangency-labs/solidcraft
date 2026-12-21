@@ -1007,13 +1007,17 @@ pub fn refine_snap(
     // those out of reach on screen. No snap argument: the point keeps plain coordinates and is
     // never tied to the cloud, so moving, reloading or deleting the cloud leaves it in place.
     // The snap is for drawing: the Dimension tool and paste don't take it.
+    let slab = crate::point_clouds::sketch_slab(app).map(|(_, half)| half);
     if locked.is_none()
         && !mid_only
         && app.preferences.sketch_snap_to_point_clouds
         && !NO_CLOUD_SNAP.with(Cell::get)
         && !app.tool.as_ref().is_some_and(|t| t.kind == Kind::Dimension)
         && let Some(projection) = hits.iter().find_map(|h| match h {
-            Hit::PointCloudPoint { point, .. } => solidcraft_engine::point_cloud_pick::project_onto_sketch(*point, plane),
+            // With the Point Cloud Slab on (#8809), only the samples it shows take the snap.
+            Hit::PointCloudPoint { point, .. } => {
+                solidcraft_engine::point_cloud_pick::project_onto_sketch(*point, plane).filter(|p| slab.is_none_or(|half| p.off_plane.abs() <= half))
+            }
             _ => None,
         })
     {

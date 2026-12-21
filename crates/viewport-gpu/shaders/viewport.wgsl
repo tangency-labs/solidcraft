@@ -1966,6 +1966,7 @@ struct Cloud {
     style: vec4<f32>,               // x: colour (0 own, 1 ramp, 2 palette), y: dot size (px), z, w: ramp range
     filters: array<vec4<f32>, 4>,   // x: kind (0 off, 1 range y…z, 2 whole values y + i for the bits i of w)
     trim: array<vec4<f32>, 3>,      // the trim box: rows mapping a design point to the box's -1…1 (all zero: none)
+    slab: vec4<f32>,                // the sketch-plane slab: the row mapping a design point to its height over the half width (all zero: none)
 };
 @group(1) @binding(3) var<uniform> cloud: Cloud;
 
@@ -2175,8 +2176,10 @@ fn cloud_palette(v: f32) -> vec3<f32> {
 }
 
 
-/// Whether the design point `p` lies outside the cloud's trim box.
+/// Whether the design point `p` lies outside the cloud's trim box or its sketch-plane slab. An
+/// all-zero slab row maps every point to 0, so no slab keeps them all.
 fn cloud_trimmed(p: vec3<f32>) -> bool {
+    if (abs(dot(cloud.slab.xyz, p) + cloud.slab.w) > 1.0) { return true; }
     if (dot(cloud.trim[0].xyz, cloud.trim[0].xyz) == 0.0) { return false; }
     for (var k = 0u; k < 3u; k++) {
         if (abs(dot(cloud.trim[k].xyz, p) + cloud.trim[k].w) > 1.0) { return true; }

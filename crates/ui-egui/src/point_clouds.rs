@@ -239,7 +239,7 @@ fn style(ctx: &egui::Context, c: &PointCloud, playing: impl Fn(usize) -> Option<
     }
     let range = color_range(ctx, &c).unwrap_or([0.0, 1.0]).map(|v| v as f32);
     let trim = c.trim.map(|t| trim_rows(&c.trim_room(t), &c.transform));
-    CloudStyle { mode, range, filters, point_size: c.point_size as f32, trim }
+    CloudStyle { mode, range, filters, point_size: c.point_size as f32, trim, slab: None }
 }
 
 /// The rows of the map from the design to the box `t`'s own coordinates, which run from -1 to 1
@@ -268,9 +268,30 @@ pub(crate) fn forget() {
     RECORDS.with_borrow_mut(HashMap::clear);
 }
 
+/// The slab every shown cloud is cut to while a plane sketch is edited with the Sketch
+/// Palette's Point Cloud Slab on (#8809): the sketch plane and how far either side of it points
+/// are kept, mm. `None` with no plane sketch open, the slab off or its distance not a positive
+/// length.
+pub(crate) fn sketch_slab(app: &SolveApp) -> Option<(cad_values::Plane, f64)> {
+    let half = app.preferences.sketch_point_cloud_slab_mm;
+    if !app.preferences.sketch_point_cloud_slab || !(half.is_finite() && half > 0.0) {
+        return None;
+    }
+    let id = app.session.active_sketch?;
+    let state = crate::open_meshing::session_world(&app.session);
+    let ss = state.sketch(id)?;
+    (!ss.sketch.view.three_d).then_some((ss.plane, half))
+}
+
+/// Whether the sketch slab `slab` ([`sketch_slab`]) leaves point `i` of `c` out.
+pub(crate) fn outside_slab(c: &PointCloud, i: usize, slab: Option<&(cad_values::Plane, f64)>) -> bool {
+    slab.is_some_and(|(plane, half)| solidcraft_engine::point_cloud_pick::project_cloud_point(c, i, plane).is_none_or(|p| p.off_plane.abs() > *half))
+}
+
 /// The shown point clouds as the GPU draws them.
 pub fn gpu_clouds(app: &SolveApp, ctx: &egui::Context) -> Vec<GpuCloud> {
     let doc = &app.session.doc;
+    let slab = sketch_slab(app).and_then(|(plane, half)| cad_geom::plane_geom::slab_row(&plane, half)).map(|row| row.map(|v| v as f32));
     EXTENTS.with(|e| e.borrow_mut().retain(|id, _| doc.point_clouds.iter().any(|c| c.id == *id)));
     RECORDS.with(|m| {
         let mut m = m.borrow_mut();
@@ -297,7 +318,8 @@ pub fn gpu_clouds(app: &SolveApp, ctx: &egui::Context) -> Vec<GpuCloud> {
                     }
                 };
                 let playing = |k: usize| app.tree.cloud_panel.as_ref().and_then(|p| p.playing(c.id, k));
-                GpuCloud { id: c.id.bits(), version, dots, segments, triangles, style: style(ctx, c, playing) }
+                let style = CloudStyle { slab, ..style(ctx, c, playing) };
+                GpuCloud { id: c.id.bits(), version, dots, segments, triangles, style }
             })
             .collect()
     })
@@ -314,6 +336,7 @@ pub fn show(app: &SolveApp, painter: &Painter, proj: &Proj) {
         return;
     }
     let stride = total.div_ceil(MAX_CPU_POINTS).max(1);
+    let slab = sketch_slab(app);
     let mut shapes = Vec::new();
     for raw_c in clouds {
         let previewed = crate::dialogs_scan_align::preview_cloud_transform(app, raw_c.id).map(|next| {
@@ -326,7 +349,7 @@ pub fn show(app: &SolveApp, painter: &Painter, proj: &Proj) {
         let r = (c.point_size as f32 / painter.ctx().pixels_per_point() * 0.5).max(0.5);
         let shade = c.shade(color_range(painter.ctx(), c));
         for i in (0..c.len()).step_by(stride) {
-            if c.trimmed_away(i) {
+            if c.trimmed_away(i) || outside_slab(c, i, slab.as_ref()) {
                 continue;
             }
             let Some(p) = c.world_point(i) else { continue };

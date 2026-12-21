@@ -195,7 +195,7 @@ says how far the sample lies off the sketch plane: the point is a projection, no
 on the plane.
 
 - **What can snap.** Only samples the view shows: a hidden cloud, a sample a filter hides, a
-  sample outside the trim box and a sample a section cuts away take no snap. A sample behind a body is hidden by it. A sample takes
+  sample outside the trim box or the point cloud slab and a sample a section cuts away take no snap. A sample behind a body is hidden by it. A sample takes
   the snap within a few pixels of the cursor, as a point cloud is picked. Of several samples in one
   cloud, those on the front surface count, a back wall behind them does not; of those, the nearest
   to the cursor wins, then the nearest to the eye, then the lower point index. Between two clouds,
@@ -210,6 +210,24 @@ on the plane.
   Nothing records which sample it came from. Moving the cloud, changing its units or up axis,
   reloading it or deleting it leaves the sketch as it is. Undo, redo, saving and opening keep the
   point where it was placed. To follow a moved scan, trace it again.
+
+### Point cloud slab
+
+A scan traced in a sketch is usually one profile of it, and the rest of the cloud is in the way.
+Turn on **Point cloud slab** in the Sketch Palette, under Snap, while a plane sketch is open in a
+design with a point cloud (or `ui.prefs` `sketch_point_cloud_slab`), and every shown cloud shows
+only its points within **Either side** of the sketch plane (`sketch_point_cloud_slab_mm`, 0.5 mm
+to start with, 0.01 mm to 1 m): the scan's cross-section where the sketch cuts it (#8809). It is
+off by default and kept for the next sketch, with its distance; a 3D sketch has no plane and
+doesn't offer it. Leaving the sketch shows the clouds whole again.
+
+- Only the points the slab shows take Snap to point clouds, so a trace lands on the profile and
+  not on the scan in front of it or behind it.
+- Like a filter, the slab changes only what is drawn while the sketch is open: the points the
+  design holds stay, and the cloud's trim box, filters and colour range are as they were. The
+  points are drawn where they are, up to the slab's distance off the plane, not flattened onto it.
+- `view.pick` and a click outside the sketch tools still find every shown point: the slab is a
+  view setting of the app, which the engine and scripts don't see.
 
 Scripts and agents get the projection without the UI: `view.pick` with `sketch` (a sketch id)
 gives each point-cloud hit `sketch_point`, where it projects onto that sketch in sketch
