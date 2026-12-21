@@ -2822,3 +2822,17 @@ fn panel_icons_collect_svg_paths_and_allow_up_to_package_path_limit() {
         ]
     );
 }
+
+#[test]
+fn controls_capability_patch_spelling_requires_ui_and_declarations() {
+    for capability in ["ui-controls@0.1", "ui-controls@0.1.0"] {
+        let mut value = manifest();
+        value["capabilities"] = json!(["commands@0.1", capability]);
+        assert!(parse(&value).unwrap_err().to_string().contains("requires ui@0.1"));
+        value["capabilities"] = json!(["commands@0.1", "ui@0.1", capability]);
+        assert!(parse(&value).unwrap_err().to_string().contains("static panel declarations"));
+        let mut value = panel_manifest();
+        value["capabilities"] = json!(["commands@0.2", "ui@0.1", capability]);
+        assert!(parse(&value).is_ok());
+    }
+}

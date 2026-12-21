@@ -861,13 +861,14 @@ pub struct PanelUpdates {
     /// The package approval the hook ran against; updates for another approval are dropped.
     pub approval: String,
     pub data: BTreeMap<String, ui::PanelData>,
+    pub controls: BTreeMap<String, ui::ControlsSpec>,
     /// Panels the hook asked to show or hide.
     pub visible: BTreeMap<String, bool>,
 }
 
 impl PanelUpdates {
     pub fn is_empty(&self) -> bool {
-        self.data.is_empty() && self.visible.is_empty()
+        self.data.is_empty() && self.visible.is_empty() && self.controls.is_empty()
     }
 }
 
@@ -935,6 +936,7 @@ pub fn run_workspace_hook(
         let result = run_package(&mut scratch, package, &entry, &params, None, true)?;
         let mut updates = PanelUpdates { plugin: plugin.clone(), approval, ..Default::default() };
         if let Some(after) = scratch.plugin_state.panels.get(&plugin) {
+            collect_controls_updates(before.as_ref(), after, &mut updates);
             for (id, data) in &after.data {
                 if before.as_ref().and_then(|b| b.data.get(id)).unwrap_or(&ui::PanelData::default()) != data {
                     updates.data.insert(id.clone(), data.clone());
@@ -957,10 +959,35 @@ pub fn run_workspace_hook(
     result.map_err(messages::named_fixed_budget(&name, requested_limits))
 }
 
+fn collect_controls_updates(before: Option<&panels::PanelPackage>, after: &panels::PanelPackage, updates: &mut PanelUpdates) {
+    for panel in &after.declarations.panels {
+        for node in &panel.layout.nodes {
+            if let ui::Widget::Controls(tree) = &node.widget {
+                let previous = before.and_then(|package| package.declarations.panel(&panel.id)).and_then(|panel| {
+                    panel.layout.nodes.iter().find_map(|node| match &node.widget {
+                        ui::Widget::Controls(tree) => Some(tree),
+                        _ => None,
+                    })
+                });
+                if previous != Some(tree) {
+                    updates.controls.insert(panel.id.clone(), tree.clone());
+                }
+            }
+        }
+    }
+}
+
 /// Apply the panel changes a workspace hook made, to the live session. Only the plugin's own
 /// panels change, and only when the package is the one the hook ran against.
 pub fn adopt_panel_updates(session: &mut Session, updates: PanelUpdates) {
     let Some(package) = session.plugin_state.panels.get_mut(&updates.plugin).filter(|package| package.approval == updates.approval) else { return };
+    for (id, tree) in updates.controls {
+        if let Some(panel) = package.declarations.panels.iter_mut().find(|panel| panel.id == id)
+            && let Some(node) = panel.layout.nodes.iter_mut().find(|node| matches!(node.widget, ui::Widget::Controls(_)))
+        {
+            node.widget = ui::Widget::Controls(tree);
+        }
+    }
     for (id, data) in updates.data {
         if let Some(slot) = package.data.get_mut(&id) {
             *slot = data;
@@ -1069,7 +1096,10 @@ fn run_package(
         let file_read_folders = approved_file_folders(&approved, &rt.permissions.files, false);
         let file_folders = approved_file_folders(&approved, &rt.permissions.files, true);
         let host = SolidCraftHost { file_folders, file_read_folders, ..host };
-        let event = panels::event_for(&package.manifest, entry, ui_event)?;
+        let event = match host.session.plugin_state.panels.get(&package.manifest.id) {
+            Some(panel) => panels::event_for_declarations(&package.manifest, &panel.declarations, entry, ui_event)?,
+            None => panels::event_for(&package.manifest, entry, ui_event)?,
+        };
         let (host, result) = match event {
             Some(event) => craft_plugin_wasm::run_ui_event(host, &package.manifest, &package.component, entry, params, &event),
             None => craft_plugin_wasm::run(host, &package.manifest, &package.component, entry, params),
@@ -1506,6 +1536,15 @@ impl PluginHost for SolidCraftHost {
     }
     fn ui_set_data(&mut self, panel: &str, updates: &[ui::Datum]) -> craft_plugin::Result<()> {
         panels::set_data(self.transaction.as_mut(), panel, updates)
+    }
+    fn ui_set_controls(&mut self, panel: &str, controls: &ui::ControlsSpec, runtime: &RuntimeManifest) -> craft_plugin::Result<()> {
+        if self.session.plugin_state.listener_design.is_some() {
+            return Err(HostError::PermissionDenied { permission: "ui.set-controls from listener".into() });
+        }
+        panels::set_controls(self.transaction.as_mut(), panel, controls, runtime)
+    }
+    fn ui_controls(&self, panel: &str) -> Option<ui::ControlsSpec> {
+        panels::controls(self.transaction.as_ref().unwrap_or(&self.session), panel)
     }
     fn ui_clear_data(&mut self, panel: &str) -> craft_plugin::Result<()> {
         if self.session.plugin_state.listener_design.is_some() {

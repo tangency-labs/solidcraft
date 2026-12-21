@@ -483,6 +483,23 @@ impl Declarations {
         icons
     }
 
+    /// Replace the panel's single controls tree only after validating the whole candidate.
+    pub fn set_controls(&mut self, panel: &str, controls: ControlsSpec, runtime: &RuntimeManifest) -> Result<()> {
+        controls.validate(runtime)?;
+        let mut candidate = self.clone();
+        let target = candidate.panels.iter_mut().find(|target| target.id == panel).ok_or_else(|| invalid("ui.panel", "unknown panel"))?;
+        let node = target
+            .layout
+            .nodes
+            .iter_mut()
+            .find(|node| matches!(node.widget, Widget::Controls(_)))
+            .ok_or_else(|| invalid("ui.panel", "set-controls requires a controls panel"))?;
+        node.widget = Widget::Controls(controls);
+        candidate.validate(runtime)?;
+        *self = candidate;
+        Ok(())
+    }
+
     pub fn validate(&self, runtime: &RuntimeManifest) -> Result<()> {
         check_bytes(self, "ui.declarations: at most 1 MiB")?;
         if self.panels.len() > MAX_PANELS {

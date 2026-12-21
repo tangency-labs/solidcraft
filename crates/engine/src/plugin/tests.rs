@@ -9310,3 +9310,74 @@ fn a_plugin_screen_follows_its_body_through_a_rename() {
     let on = s.doc.plugin_screen(&world, "arcade").unwrap().unwrap();
     assert_eq!(on.body.name, "Case");
 }
+
+#[test]
+fn controls_replacement_is_transactional_and_routes_events_from_the_retained_tree() {
+    let mut manifest = panel_manifest();
+    manifest["capabilities"] = json!(["commands@0.2", "ui@0.1", "ui-controls@0.1"]);
+    manifest["runtime"]["ui"]["ui_version"] = json!(2);
+    manifest["runtime"]["ui"]["panels"][0]["layout"]["nodes"][0]["widget"] = json!({"controls":{"root":{
+        "control":"button", "id":"old", "label":"Make", "on_press":"make"
+    }}});
+    let parsed = parse_manifest(manifest.to_string().as_bytes(), "sample").unwrap();
+    let runtime = parsed.runtime.as_ref().unwrap();
+    let mut host = panel_host();
+    host.session.plugin_state.panels.get_mut("sample").unwrap().declarations = runtime.ui.clone().unwrap();
+    let tree = ui::ControlsSpec {
+        root: json!({"control":"column", "id":"root", "children":[
+            {"control":"label", "id":"heading", "text":"Ready", "role":"heading"},
+            {"control":"slider", "id":"depth", "label":"Depth", "min":0, "max":10, "value":2, "on_change":"make"},
+            {"control":"button", "id":"new", "label":"Make", "on_press":"make"}
+        ]}),
+    };
+    assert!(host.ui_set_controls("jobs", &tree, runtime).is_err());
+    host.begin_transaction().unwrap();
+    host.ui_set_controls("jobs", &tree, runtime).unwrap();
+    assert_eq!(host.ui_controls("jobs"), Some(tree.clone()));
+    host.rollback_transaction().unwrap();
+    assert_ne!(host.ui_controls("jobs"), Some(tree.clone()));
+    host.begin_transaction().unwrap();
+    host.ui_set_controls("jobs", &tree, runtime).unwrap();
+    let invalid = ui::ControlsSpec { root: json!({"control":"button", "id":"bad", "on_press":"undeclared"}) };
+    assert!(host.ui_set_controls("jobs", &invalid, runtime).is_err());
+    assert_eq!(host.ui_controls("jobs"), Some(tree.clone()));
+    host.commit_transaction().unwrap();
+    assert_eq!(host.ui_controls("jobs"), Some(tree));
+    let live = &host.session.plugin_state.panels["sample"].declarations;
+    for (path, kind) in [("new", ui::EventKind::Press), ("depth", ui::EventKind::Change)] {
+        let event = ui::UiEvent { panel: "jobs".into(), event: kind, path: path.into(), row: None, value: Some(ui::UiValue::Number(3.0)) };
+        assert!(panels::event_for_declarations(&parsed, live, "make", Some(&event)).is_ok());
+    }
+    let old = ui::UiEvent { panel: "jobs".into(), event: ui::EventKind::Press, path: "old".into(), row: None, value: None };
+    assert!(panels::event_for_declarations(&parsed, live, "make", Some(&old)).is_err());
+}
+
+#[test]
+fn workspace_controls_updates_collect_and_adopt_with_data_under_approval() {
+    let mut host = panel_host();
+    let before = host.session.plugin_state.panels["sample"].clone();
+    let mut after = before.clone();
+    let tree = ui::ControlsSpec { root: json!({"control":"label","id":"ready","text":"Ready"}) };
+    after.declarations.panels[0].layout.nodes[0].widget = ui::Widget::Controls(tree.clone());
+    host.session.plugin_state.panels.get_mut("sample").unwrap().declarations.panels[0].layout.nodes[0].widget =
+        ui::Widget::Controls(ui::ControlsSpec { root: json!({"control":"label","id":"old","text":"Old"}) });
+    let mut updates = PanelUpdates { plugin: "sample".into(), approval: before.approval.clone(), ..Default::default() };
+    collect_controls_updates(Some(&before), &after, &mut updates);
+    assert!(!updates.is_empty());
+    assert_eq!(updates.controls.get("jobs"), Some(&tree));
+    let mut data = ui::PanelData::default();
+    data.set_data(&[ui::Datum { path: "/state".into(), value: ui::UiValue::Text("ready".into()) }]).unwrap();
+    updates.data.insert("jobs".into(), data);
+    let mut stale = updates.clone();
+    stale.approval.push_str("-stale");
+    let original = host.session.plugin_state.panels["sample"].clone();
+    adopt_panel_updates(&mut host.session, stale);
+    assert_eq!(host.session.plugin_state.panels["sample"], original);
+    adopt_panel_updates(&mut host.session, updates);
+    assert_eq!(host.ui_controls("jobs"), Some(tree));
+    host.session.merge_plugin_panel_data();
+    assert_eq!(host.session.plugin_state.panels["sample"].data["jobs"].get("/state"), Some(&ui::UiValue::Text("ready".into())));
+    let mut unchanged = PanelUpdates::default();
+    collect_controls_updates(Some(&after), &after, &mut unchanged);
+    assert!(unchanged.is_empty());
+}

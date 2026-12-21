@@ -78,7 +78,7 @@ sending a tree at run time, has no recursive types, so it is flat, and generic: 
 data, so the WIT never changes when a control is added.
 
 ```wit
-interface ui {
+interface ui-v3 {
   variant prop-value {
     flag(bool),
     number(f64),
@@ -100,6 +100,13 @@ interface ui {
   set-controls: func(panel: string, tree: control-tree) -> result<_, plugin-error>;
 }
 ```
+
+The implemented compiled form is additive: `ui-controls@0.1` requires `ui@0.1` and uses
+`ui-v3`, `ui-provider-v3`, and `panel-plugin-v3` in `craft:plugin@0.2.0`. Existing `ui` and
+`ui-v2` interfaces stay frozen. The initial `controls(control-tree)` widget must match its
+manifest JSON declaration, with `ui_version: 2`. `set-controls` replaces the sole controls tree
+in a panel, under the same transaction as its data updates. Subsequent events resolve against
+the replacement. See [compiled controls](../plugins.md#panels-from-the-ui-kits-own-controls-preview).
 
 There are no list-valued props. Where a control needs several items (a choice's options, tabs),
 they are child nodes (`option`, `tab`), which keeps every form a plain tree.
@@ -346,9 +353,9 @@ Stacked on this note, behind the plugin-panel path:
   tree.
 - An example plugin panel draws from a tree and receives the events, in a test.
 
-Not in the prototype: `repeat`, the WIT form and `set-controls`, the shared headless validator
-crate, units on sliders, the v1 translation, and the dialog migration. They follow once the note is
-merged.
+The compiled WIT form and `set-controls` are available through `ui-controls@0.1` as described
+above. Still outside the prototype: `repeat`, the shared headless validator crate, units on
+sliders, the v1 translation, and the dialog migration.
 
 ## Later
 

@@ -126,8 +126,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         .replace("::ui as panel_ui", "::ui_v2 as panel_v2_ui")
         .replace("macro_rules! panel_provider", "macro_rules! panel_v2_provider")
         .replace("_ui_provider()", "_ui_provider_v2()");
+    let panel_v3 = panel_v2
+        .replace("panel_v2", "panel_v3")
+        .replace("panel-plugin-v2", "panel-plugin-v3")
+        .replace("::ui_v2", "::ui_v3")
+        .replace("_ui_provider_v2", "_ui_provider_v3");
+    fs::write(PathBuf::from(env::var("OUT_DIR")?).join("panels_v3.rs"), panel_v3)?;
     fs::write(PathBuf::from(env::var("OUT_DIR")?).join("panels_v2.rs"), panel_v2)?;
-    // Both panel ABIs use one adapter implementation; only the new ABI carries enabled.
+    // The panel ABIs share an adapter; v2 adds availability, and v3 adds controls.
     println!("cargo:rerun-if-changed=src/native/ui.rs");
     let adapter = fs::read_to_string("src/native/ui.rs")?
         .replace("//!", "//")
@@ -141,6 +147,30 @@ fn main() -> Result<(), Box<dyn Error>> {
     let start = adapter.find("pub(super) fn enabled").ok_or("missing UI helpers")?;
     let end = adapter.find("fn value(").ok_or("missing UI conversion")?;
     let adapter = format!("{}use super::ui::{{enabled, validate_manifest}};\n{}", &adapter[..start], &adapter[end..]);
+    let adapter_v3 = adapter
+        .replace("panel_v2", "panel_v3")
+        .replace("PanelPluginV2", "PanelPluginV3")
+        .replace(
+            "fn set_data(&mut self",
+            r#"fn set_controls(&mut self, panel: String, tree: wit::ControlTree) -> std::result::Result<(), PluginError> {
+            self.panel_v3(&panel)?;
+            let tree = control_tree(tree).map_err(|error| self.fail(error))?;
+            let runtime = self.ui_runtime.clone().ok_or_else(|| self.fail(component_error("no active panel runtime")))?;
+            let mut candidate = self.panels.clone().ok_or_else(|| self.fail(component_error("no panel declarations")))?;
+            candidate.set_controls(&panel, tree.clone(), &runtime).map_err(|error| self.fail(error))?;
+            self.host.ui_set_controls(&panel, &tree, &runtime).map_err(|error| self.fail(error))?;
+            self.panels = Some(candidate);
+            Ok(())
+        }
+        fn set_data(&mut self"#,
+        )
+        .replace(
+            "wit::Widget::Group(children)",
+            "wit::Widget::Controls(tree) => model::Widget::Controls(control_tree(tree)?),\n        wit::Widget::Group(children)",
+        );
+    let extra = fs::read_to_string("src/native/ui_controls.rs")?;
+    println!("cargo:rerun-if-changed=src/native/ui_controls.rs");
+    fs::write(PathBuf::from(env::var("OUT_DIR")?).join("ui_v3.rs"), format!("{adapter_v3}\n{extra}"))?;
     fs::write(PathBuf::from(env::var("OUT_DIR")?).join("ui_v2.rs"), adapter)?;
     fs::write(PathBuf::from(env::var("OUT_DIR")?).join("panels.rs"), panel)?;
     // Keep the shipped 0.1 WIT frozen. Only the optional export world is additive, generated

@@ -267,6 +267,9 @@ pub(crate) fn permission_lines(plugin: &Value) -> Vec<String> {
     if !themes.is_empty() {
         lines.push(tr!("plugin_install.themes", names = &themes.join(", ")));
     }
+    if list(plugin.get("capabilities")).iter().any(|capability| capability == "ui-controls@0.1") {
+        lines.push(tr!("plugin_install.controls_capability").to_string());
+    }
     // Review every declaration, including capabilities a newer host might grant.
     let granted = list(plugin.get("granted_capabilities"));
     for capability in list(plugin.get("optional_capabilities")) {
@@ -651,6 +654,15 @@ mod tests {
                 "Refresh after design changes (refresh); cannot edit, write files or start jobs"
             ]
         );
+    }
+
+    #[test]
+    fn plugin_install_review_names_required_controls_capability() {
+        crate::i18n::install();
+        let _language = solidcraft_ui_text::scope("en");
+        let plugin = json!({"capabilities":["commands@0.2", "ui@0.1", "ui-controls@0.1"]});
+        assert_eq!(permission_lines(&plugin), ["Native controls panels (ui-controls@0.1)"]);
+        assert!(permission_lines(&json!({"capabilities":["commands@0.2", "ui@0.1"]})).is_empty());
     }
 
     #[test]
