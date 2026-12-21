@@ -284,12 +284,15 @@ required cavity width. For a sealed shell the width is the body's zone tolerance
 used for distinct vertices. The meeting-wall check uses the same width for a closed shell.
 The constructed cavity is still checked by the shell operation.
 A cavity two zone tolerances thick has side faces that thin. When the implicit offsets are
-replaced, every surface is shrunk to its face (`topology/brep/p4.rs`, `shrink_geometry`); a
-plane trimmed that thin would have its two opposite boundary lines within their intersection
+replaced, `shrink_geometry` (`topology/brep/p4.rs`) tries to trim each surface to its face.
+A plane trimmed that thin would have its two opposite boundary lines within their intersection
 tolerance, which `SmSurface` test #6 refuses as a closure without a seam. Where the untrimmed
-plane passes that test, the plane keeps its own bounds in that direction
-(`keep_plane_strip_boundaries_apart`), so the cavity does not depend on whether the trimmed width
-rounds to just over or just under the tolerance at the block's placement.
+plane passes that test, it keeps its own bounds in the short direction and the cavity survives
+even where the trimmed width rounds below the tolerance. A cylinder or cone can have the same
+problem along its straight generator. Test #15 of `SmSurfOfRevolution` compares the generator's
+length with the intersection tolerance. When trimming would make a valid generator degenerate
+by that rule, `keep_shrink_bounds` keeps the original generator interval. The face's trims still
+bound the cavity between its caps.
 An open shell, face offset, or inward thickening of a closed sheet uses ten zone tolerances.
 The search starts from 5 × 5 samples per face. It first steps inward by the wall plus the
 required width. Then it climbs away from the nearest offset face, halving a step that fails to
