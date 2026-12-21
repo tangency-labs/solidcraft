@@ -2863,7 +2863,7 @@ fn trim_editor_keeps_the_further_sheets_points_in_a_moved_part() {
         let before = areas(&mut h);
         assert!(quarters(before), "new trim: turned {turned}, nudged {nudged}: {before:?}");
         h.app.edit_feature(id);
-        let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_or_else(|e| panic!("turned {turned}, nudged {nudged}: {e}"));
         crate::dialogs::roll_marker(&mut h.app, None).unwrap();
         for (name, sent) in commands {
             h.app.run(&name, sent.clone()).unwrap_or_else(|e| panic!("turned {turned}, nudged {nudged}: {name} {sent}: {e:?}"));
