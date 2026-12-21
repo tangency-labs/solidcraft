@@ -251,6 +251,9 @@ pub struct KicadBoard {
     /// The copper layers whose foil thickness (mm) the board's stackup gives, by layer name
     /// (`F.Cu`, `In1.Cu`, …, `B.Cu`). A copper layer it does not give is 0.035 mm (1 oz).
     pub copper_thicknesses: Vec<(String, f64)>,
+    /// The copper layers whose stackup row gives a thickness that cannot be used (unreadable, or
+    /// outside 0.001 to 1 mm), so they keep the default: modelled copper says so in a warning.
+    pub unread_copper_thicknesses: Vec<String>,
     /// The board's surface finish, as its stackup names it (`copper_finish`, such as `ENIG`).
     pub copper_finish: Option<String>,
     pub color: [f32; 3],
@@ -582,6 +585,7 @@ pub fn parse_kicad_board_with(bytes: &[u8], file: &str, options: KicadOptions) -
         embedded_files: Vec::new(),
         inner_layers: Vec::new(),
         copper_thicknesses: Vec::new(),
+        unread_copper_thicknesses: Vec::new(),
         copper_finish: None,
         color,
         warnings: Vec::new(),
@@ -759,7 +763,7 @@ pub fn parse_kicad_board_with(bytes: &[u8], file: &str, options: KicadOptions) -
     }
     collect_embedded_files(&root, &mut board.embedded_files, &mut board.warnings);
     board.inner_layers = inner_layer_depths(&root, &board);
-    (board.copper_thicknesses, board.copper_finish) = stackup_copper(&root);
+    (board.copper_thicknesses, board.unread_copper_thicknesses, board.copper_finish) = stackup_copper(&root);
     expand_text_variables(&mut board, &root);
     Ok(board)
 }
@@ -839,23 +843,33 @@ const COPPER_THICKNESS_RANGE: std::ops::RangeInclusive<f64> = 0.001..=1.0;
 /// The copper layers' thicknesses and the surface finish the board's stackup gives (see
 /// [`KicadBoard::copper_thicknesses`] and [`KicadBoard::copper_finish`]). A copper row whose
 /// thickness is missing, unreadable or out of range is left out, so its layer keeps the default.
-fn stackup_copper(root: &Expr<'_>) -> (Vec<(String, f64)>, Option<String>) {
-    let Some(stackup) = field(root, "setup").and_then(|setup| field(setup, "stackup")) else { return (Vec::new(), None) };
+fn stackup_copper(root: &Expr<'_>) -> (Vec<(String, f64)>, Vec<String>, Option<String>) {
+    let Some(stackup) = field(root, "setup").and_then(|setup| field(setup, "stackup")) else { return (Vec::new(), Vec::new(), None) };
     // By the layer each row names (`In1.Cu` and `In01.Cu` are one layer), so the table holds at
     // most one row per copper layer; the first usable row for a layer wins.
     let mut copper: BTreeMap<CopperLayer, (String, f64)> = BTreeMap::new();
+    // A layer whose only rows give a thickness that cannot be used; a row the file leaves without
+    // one is the default and not reported.
+    let mut unread: BTreeMap<CopperLayer, String> = BTreeMap::new();
     for layer in children(stackup).iter().filter(|e| head(e) == Some("layer")) {
         let Some((name, id)) = children(layer).get(1).and_then(atom).and_then(|name| Some((name, copper_layer(name)?))) else { continue };
         if copper.contains_key(&id) {
             continue;
         }
-        let thickness = field(layer, "thickness").and_then(|e| numbers_but(e, 1, "locked").ok()).and_then(|n| n.first().copied());
-        if let Some(thickness) = thickness.filter(|t| COPPER_THICKNESS_RANGE.contains(t)) {
-            copper.insert(id, (name.to_string(), thickness));
+        let Some(given) = field(layer, "thickness") else { continue };
+        let thickness = numbers_but(given, 1, "locked").ok().and_then(|n| n.first().copied());
+        match thickness.filter(|t| COPPER_THICKNESS_RANGE.contains(t)) {
+            Some(thickness) => {
+                unread.remove(&id);
+                copper.insert(id, (name.to_string(), thickness));
+            }
+            None => {
+                unread.entry(id).or_insert_with(|| name.to_string());
+            }
         }
     }
     let finish = field(stackup, "copper_finish").and_then(|e| children(e).get(1)).and_then(atom).map(str::to_string);
-    (copper.into_values().collect(), finish)
+    (copper.into_values().collect(), unread.into_values().collect(), finish)
 }
 
 /// The foil thickness (mm) of one copper layer of `board`: its stackup's, else 1 oz.
@@ -4405,9 +4419,15 @@ fn copper_meshes(board: &KicadBoard, thickness: f64, mode: KicadCopper, warnings
             out.push((plate, format!("Copper In{n}.Cu"), COPPER_COLOR));
         }
     }
+    if mode == KicadCopper::Mesh && !board.unread_copper_thicknesses.is_empty() {
+        warnings.push(format!(
+            "the stackup gives {} a copper thickness that cannot be used, so it is 0.035 mm",
+            board.unread_copper_thicknesses.join(", ")
+        ));
+    }
     if inner_skipped.get() {
         warnings.push(if thin {
-            "the inner copper layers are left out: the board is thinner than the copper".into()
+            "the inner copper layers are left out: they do not fit in the board's thickness, one beside the next".into()
         } else {
             "the inner copper layers are left out: they come in only with copper modelled".into()
         });
