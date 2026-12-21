@@ -1715,27 +1715,24 @@ fn a_newer_dimension_role_is_set_aside_and_kept() {
     assert_eq!(file(&opened)["dimensions"], future["dimensions"], "the dimension goes back as it was");
 }
 
-/// A drawing from before the text template (format 2) that names a change this build doesn't know
-/// opens as a newer drawing, and the template step doubles the braces of a dimension it sets aside,
-/// so that record keeps no original text; saved and reopened, it holds the saved text. Both are the
-/// same drawing: a kept record is its value, its text only how it is written. With main's own steps
-/// alone, the reopened drawing used to compare unequal to the one saved.
+/// A newer drawing (one naming a change this build doesn't know) from before extension lines started
+/// past an edge: the extension step marks a dimension it sets aside, so that record keeps no
+/// original text; saved and reopened, it holds the saved text and the step doesn't run again. Both
+/// are the same drawing: a kept record is its value, its text only how it is written.
 #[test]
-fn a_set_aside_record_an_upgrade_rewrote_reads_back_the_same() {
+fn a_set_aside_dimension_the_extension_step_marked_reads_back_the_same() {
     let (d, [linear, _, _]) = measured();
     let mut older = file(&d);
-    let held = dim(&mut older, &ids::encode(linear));
-    held["role"] = json!("future_role");
-    held["override_text"] = json!("{x}");
-    older["format"] = json!(DRAWING.format_string(2));
-    older["format_pending"] = json!(["not-a-change-anyone-made"]);
+    dim(&mut older, &ids::encode(linear))["role"] = json!("future_role");
+    let mut pending: Vec<String> = DRAWING.pending_names().into_iter().filter(|name| name != "dimension-extension-from-point").collect();
+    pending.push("not-a-change-anyone-made".into());
+    older["format_pending"] = json!(pending);
     let opened = Drawing::from_json(&older.to_string()).unwrap();
     assert!(opened.newer_file.is_some() && opened.dimension(linear).is_none(), "set aside");
     let saved = opened.to_json().unwrap();
-    assert_eq!(dim(&mut serde_json::from_str::<Value>(&saved).unwrap(), &ids::encode(linear))["override_text"], json!("{{x}}"), "rewritten");
+    assert_eq!(dim(&mut serde_json::from_str::<Value>(&saved).unwrap(), &ids::encode(linear))["extension_from_point"], json!(true), "marked");
     assert_eq!(Drawing::from_json(&saved).unwrap(), opened);
 }
-
 /// A line-intersection point (`ModelPoint::Intersection`) saves as `{"intersection": {"a", "b"}}`,
 /// round-trips cleanly alongside existing body points, exposes both underlying references/paths,
 /// and enforces validation and unknown-field rules on both lines.
