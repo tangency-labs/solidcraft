@@ -824,11 +824,25 @@ mod tests {
         // Rounding the square up before dividing, then the quotient up, gave back about the
         // rounded quotient itself, at times below num / den^2 (#35678): it fails each of these.
         // The bound must clear the rounded quotient by more than its rounding.
-        for (num, den) in [(1.0, 3.0), (2.0, 0.1), (5.0, 7.0), (0.3, 1e-3), (1e3, 0.7), (1.0, 1.0), (65.16278134254907, 78.87444788003997)] {
+        for (num, den) in [
+            (1.0, 3.0),
+            (2.0, 0.1),
+            (5.0, 7.0),
+            (0.3, 1e-3),
+            (1e3, 0.7),
+            (1.0, 1.0),
+            (65.16278134254907, 78.87444788003997),
+        ] {
             let quotient = num / (den * den);
             let bound = over_square(num, den);
-            assert!(bound >= quotient * (1.0 + f64::EPSILON), "{num} / {den}^2: {bound} vs {quotient}");
-            assert!(bound <= quotient * (1.0 + 8.0 * f64::EPSILON), "{num} / {den}^2: {bound} vs {quotient}");
+            assert!(
+                bound >= quotient * (1.0 + f64::EPSILON),
+                "{num} / {den}^2: {bound} vs {quotient}"
+            );
+            assert!(
+                bound <= quotient * (1.0 + 8.0 * f64::EPSILON),
+                "{num} / {den}^2: {bound} vs {quotient}"
+            );
         }
         for x in [1.0, 0.1, 3.0, 1e-300, 1e300] {
             assert!(down(x, 2) < x);
