@@ -9,9 +9,9 @@ use solidcraft_kernel_api::ControlNets;
 use solidcraft_kernel_api::OpKind;
 
 pub use solidcraft_kernel_api::nets::{
-    Continuity, ConvertRefused, CreaseRun, EdgeEdit, EdgeEdited, EditLimits, FaceConverted, FaceEdit, FaceEdited, FaceField, FaceNet, FieldLock, FieldLocks, GapLaw, GapOutlier,
-    GapTrend, KnotCheck, KnotSkip, MAX_NET_POINTS, NearPair, NetCheck, NetDirection, NetEdit, NetEditRefused, NetEdited, NetRefused, NetShape,
-    PointMove, RemovedKnot, RunGap,
+    Continuity, ConvertRefused, CreaseRun, EdgeEdit, EdgeEdited, EditLimits, FaceConverted, FaceEdit, FaceEdited, FaceField, FaceNet, FieldLock,
+    FieldLocks, GapLaw, GapOutlier, GapTrend, KnotCheck, KnotSkip, MAX_NET_POINTS, NearPair, NetCheck, NetDirection, NetEdit, NetEditRefused,
+    NetEdited, NetRefused, NetShape, PointMove, RemovedKnot, RunGap,
 };
 
 use crate::{Which, which};
