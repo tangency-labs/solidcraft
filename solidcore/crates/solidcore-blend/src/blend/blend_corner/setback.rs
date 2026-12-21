@@ -3953,8 +3953,9 @@ fn finish_setback_fill(
             let mut best = None;
             let mut best_off = BIG_DOUBLE;
             for m in 0..n {
-                for ee in 0..2 {
-                    if fill.face.get((m + ee) % n).copied() != Some(f) {
+                let next = if m + 1 == n { 0 } else { m + 1 };
+                for (ee, face_index) in [m, next].into_iter().enumerate() {
+                    if fill.face.get(face_index).copied() != Some(f) {
                         continue;
                     }
                     let patch = fill.patches.get(m).ok_or_else(shape)?;
