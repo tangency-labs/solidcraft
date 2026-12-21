@@ -582,6 +582,8 @@ fn device_lost_report(reason: &str, recovered: bool) -> Option<String> {
 /// The startup steps that are the graphics coming up (egui-wgpu's and the app's): a run that died
 /// in one died in the graphics driver, as far as anyone can tell.
 pub const GRAPHICS_STEPS: &[&str] = &[
+    // The app's own step around eframe making the window, its surface, adapter and device.
+    "window",
     "graphics instance",
     "window surface",
     "adapter request",
