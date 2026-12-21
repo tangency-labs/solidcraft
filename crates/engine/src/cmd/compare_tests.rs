@@ -552,6 +552,28 @@ fn a_closed_rod_compared_at_the_finest_tolerance_has_no_warning() {
     assert_eq!(r["warnings"], json!([]), "{r}");
 }
 
+/// The rod of `a_closed_rod_compared_at_the_finest_tolerance_has_no_warning` and its copy turned
+/// 7.5° about the rod's own axis are the same solid: the turn maps the wall (a cylinder about
+/// that axis) and both ends (discs centred on it) onto themselves, so every point of either
+/// surface lies on the other, at distance 0, and the comparison at the finest tolerance
+/// (0.001 mm) finds no region. Two meshes of the rod say otherwise: the kernel meshes no finer
+/// than a millionth of the rod's size (5 µm, against the 0.25 µm asked for), and with the copy's
+/// triangles turned against the rod's, a corner of one lies up to the sagitta of the wall's
+/// polygon (a few µm, more than the tolerance) outside the other's flat triangles.
+#[test]
+fn a_rod_and_its_copy_turned_about_its_own_axis_are_identical() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 0.5, "height": 5000, "axis": "Z", "body_name": "Rod"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Rod"], "translate": [0, 0, 0], "copy": true}));
+    run(&mut s, "solid.move", json!({"bodies": ["Rod (2)"], "axis": [0, 0, 1], "angle": "7.5 deg"}));
+    let r = run(&mut s, "inspect.compare", json!({"a": "Rod", "b": "Rod (2)", "tolerance": 0.001}));
+    assert!(regions(&r).is_empty(), "{r}");
+    assert_eq!((r["only_in_a"]["regions"].as_i64(), r["only_in_b"]["regions"].as_i64()), (Some(0), Some(0)), "{r}");
+    assert_eq!(r["identical"], true, "{r}");
+    assert!(f(&r["deviation"]["max_mm"]) <= 0.001, "{}", r["deviation"]);
+    assert!(f(&r["difference"]["volume_mm3"]).abs() <= 1e-9 * std::f64::consts::PI * 0.25 * 5000.0, "{}", r["difference"]);
+}
+
 /// A body whose comparison mesh leaves faces out (as a mesher that cannot mesh them does) is
 /// read without them: a warning names it and how many faces, in words for one. The two boxes'
 /// meshes, made as `inspect.compare` makes them, hold all six faces each and give no warning;
