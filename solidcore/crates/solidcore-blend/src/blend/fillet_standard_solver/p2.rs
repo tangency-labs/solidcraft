@@ -126,9 +126,9 @@ use crate::blend::fillet_solver::p4::IntersectorSolver;
 use crate::blend::fillet_standard_solver::p1::SolverRails;
 use crate::blend::fillet_standard_solver::p1::{
     constant_radius_is_kind_of, BoundaryTrimmingType, CircularCrossSectionFsg, ConstantDistanceFs,
-    ConstantRadiusFs, CurveBasedFs, DistanceInitialValues, FilletLaw, FilletSolverType,
-    JacobianSurfaces, SurfaceSurfaceFs, VariableRadiusFs, CONSTANT_RADIUS_ASSISTED_FS_TYPE,
-    CURVE_BASED_FS_TYPE, FIRST_PARTIALS,
+    ConstantRadiusFs, CurveBasedFs, DistanceInitialValues, FilletLaw, FilletLawKind,
+    FilletSolverType, JacobianSurfaces, SurfaceSurfaceFs, VariableRadiusFs,
+    CONSTANT_RADIUS_ASSISTED_FS_TYPE, CURVE_BASED_FS_TYPE, FIRST_PARTIALS,
 };
 use crate::blend::law_corners::{ArcApproximation, LawCornerPieces};
 use crate::curve::curve::p1::GlobalPointSolveOptions;
@@ -1586,22 +1586,187 @@ impl ConstantDistanceFs {
 /// `if (m_pOriginal->GetDegree() > 1)`: `SE(m_pOriginal->Length(m_vLawInterval,
 /// dThisApproxTol3d * 10, dEdgeArcLength))` (a failure leaves `0.0`) and
 /// `rFilletLaw.SetEdgeArcLength(dEdgeArcLength)`.
+///
+/// Not upstream (T-5031): the law is then taken to run along the curve's arc length
+/// ([`FilletLaw::along_arc_length`]), so a law linear from one radius to another is linear
+/// along the edge's length on every curve, not only where its parameter runs with its length
+/// (a line, which keeps the law as it is). A law of one radius (a linear law with equal ends,
+/// a B-spline law whose control radii are one) reads the same everywhere and is kept. Only an
+/// edge's law is taken so (`reverse` its orientation); a law over a centre curve (`None`, a
+/// corner's) keeps the curve's parameter.
 fn set_law_arc_length(
     k: &Kernel,
     curve: &Curve,
     interval: &Extent1d,
     approx_tol_3d: f64,
     law: &mut FilletLaw,
+    reverse: Option<bool>,
 ) -> Result<()> {
     if curve.degree()? > 1 {
         let accuracy = approx_tol_3d * 10.0;
         let edge_arc_length = ignored(curve.length(k, interval, accuracy))?.unwrap_or(0.0);
         law.edge_arc_length = edge_arc_length;
     }
+    let constant = match &law.kind {
+        FilletLawKind::Linear {
+            start_radius,
+            end_radius,
+        } => start_radius == end_radius,
+        FilletLawKind::BSpline { law_curve, .. } => law_curve
+            .control_points()
+            .ok()
+            .and_then(|cps| {
+                cps.first().map(|first| {
+                    cps.iter()
+                        .all(|c| c.x == first.x && c.w.to_bits() == first.w.to_bits())
+                })
+            })
+            .unwrap_or(false),
+        FilletLawKind::Base => true,
+    };
+    if let (false, Some(reverse)) = (constant, reverse) {
+        if let Some(along) = law.along_arc_length(k, curve, interval, reverse, LAW_RUN_ON)? {
+            *law = along;
+        }
+    }
     Ok(())
 }
 
+/// How far past each end of its edge, as a share of the edge's interval, the law of
+/// [`set_law_arc_length`] follows the curve's continuation: as far as the trace's run-on
+/// reaches (the solver's extension factor, at most a half).
+const LAW_RUN_ON: f64 = 0.5;
+
+/// The number of spans [`VariableRadiusFs::cap_run_on`] measures the edge's turn over.
+const TURN_SPANS: usize = 64;
+
+/// The turn (radians) above which [`VariableRadiusFs::cap_run_on`] takes an edge as curved.
+const TURN_TOL: f64 = 1.0e-9;
+
+/// How much of the way to a radius of 0 a falling law runs on past a curved edge's end
+/// ([`VariableRadiusFs::cap_run_on`]).
+const LAW_RUN_ON_SHARE: f64 = 0.9;
+
 impl VariableRadiusFs {
+    /// Not upstream: caps how far the trace's base surface domains run on past their own
+    /// (the solver's extension factor, upstream's 0.5 of each domain's size) where a variable
+    /// round would run on past what it can use.
+    ///
+    /// The run-on past the edge's ends reads the law continued past them
+    /// ([`FilletLaw::evaluate`]), and its stations' law parameters are their feet on the edge's
+    /// curve continued past its ends. Upstream's half of the face's size is no measure of
+    /// either, and on a curved edge it can run the trace onto itself: the rim of a half
+    /// cylinder, a half turn, takes a quarter turn of run-on at each end, so the two run-ons
+    /// meet behind the cylinder, where a point's foot on the continued edge is either one's, and
+    /// a law that grows along the rim reads two radii there (1 and about 3 for a round of 1 to
+    /// 2): the trace's sections across that seam are not one round's, and the solve between
+    /// them fails (`CrossSectionPointNotFound`, "Fillet Surface Computation Failure"). So for
+    /// an edge whose tangent turns through `theta` (less than a full turn) the factor is at
+    /// most a quarter of the turn left, `2 pi - theta`, over `theta`: the share of the edge
+    /// that turns half of the way to where its two continuations meet (an arc's own
+    /// continuation turns on as it does, and a run-on of `(2 pi - theta) / 2` at each end
+    /// closes the circle). The turn is the sum of the angles between its tangents at
+    /// [`TURN_SPANS`] + 1 points evenly spaced in its parameter, each taken as the atan2 of
+    /// its sine and cosine, so a straight edge in any direction turns by a rounding.
+    ///
+    /// On such a curved edge a law that falls toward an end runs on past it, along the
+    /// curve, toward a radius of 0, where the balls shrink to nothing and the trace's
+    /// sections fail (the rim's round of 0.5 to 3, run on a quarter turn past its 0.5 end,
+    /// reaches 0.025 and fails; held to a tenth of the end's radius it builds, to the
+    /// rolling ball's volume). So there the factor is also at most the share of the edge's
+    /// parameter that takes the law from its radius `r` at that end to a tenth of it
+    /// ([`LAW_RUN_ON_SHARE`] `r / |r'|`, `r'` the law's slope in the edge's parameter). A
+    /// straight edge keeps its run-on whatever its law: there the run-on past a falling end
+    /// runs to a radius of 0 and below and the round builds whatever its continuation does
+    /// out there, which the end faces trim away, as before (a steep law, 2 to 50, builds so).
+    ///
+    /// A closed edge (its ends one point) keeps the factor: its faces run on round it as
+    /// periodic ones.
+    ///
+    /// Across the edge the trace's reach is the session's (`extend_trace_to_its_rails`,
+    /// which takes the larger of it and the factor's), so a round wider than its faces is
+    /// still traced to its rails.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::Unported`] and a cancellation from the edge curve's or the law's
+    /// evaluation (a failed evaluation otherwise caps nothing).
+    pub fn cap_run_on(&mut self, k: &Kernel) -> Result<()> {
+        let ivl = self.law_interval;
+        let length = ivl.max() - ivl.min();
+        if !(length > 0.0 && length.is_finite()) {
+            return Ok(());
+        }
+        let Some(curve) = self.curve_based.original.as_ref() else {
+            return Ok(());
+        };
+        let tol = self.curve_based.solver.approx_tol_3d;
+        // a closed edge (a whole rim) runs on as its periodic faces do: nothing to cap
+        let ends = (
+            curve.evaluate_point(k, ivl.min()),
+            curve.evaluate_point(k, ivl.max()),
+        );
+        match ends {
+            (Ok(a), Ok(b)) if a.distance(b) > tol => {}
+            (Err(e), _) | (_, Err(e)) if e.is_unported_or_cancelled() => return Err(e),
+            _ => return Ok(()),
+        }
+        let mut factor = self.curve_based.solver.extension_factor();
+        // the edge's turn
+        {
+            let mut turn = 0.0;
+            let mut last: Option<Vec3> = None;
+            for i in 0..=TURN_SPANS {
+                let t = ivl.evaluate(i as f64 / TURN_SPANS as f64);
+                let derivs = match curve.evaluate(k, t, 1, true, true) {
+                    Ok(derivs) => derivs,
+                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                    // a curve with no evaluation of its own (a composite) is not measured
+                    Err(_) => {
+                        turn = f64::NAN;
+                        break;
+                    }
+                };
+                let Some(tangent) = derivs.get(1).and_then(|d| d.unitize().ok()) else {
+                    continue;
+                };
+                if let Some(prev) = last {
+                    // (the angle by its sine and cosine: acos of a dot a rounding under 1
+                    // reads a straight edge as turning by 1e-8 a span)
+                    turn += det::atan2(prev.cross(tangent).length(), prev.dot(tangent));
+                }
+                last = Some(tangent);
+            }
+            let left = 2.0 * PI - turn;
+            if turn > 0.0 && left > 0.0 {
+                let room = left / (4.0 * turn);
+                if room < factor {
+                    factor = room;
+                }
+            }
+            // a turning edge's law: from each end where it falls outward, as far as a tenth
+            // of the end's radius
+            if turn > TURN_TOL {
+                for (t, outward) in [(ivl.min(), -1.0), (ivl.max(), 1.0)] {
+                    let [r, slope, _] = match self.law.evaluate(t, &ivl, self.law_orientation) {
+                        Ok(values) => values,
+                        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                        // a law with no value there caps nothing
+                        Err(_) => continue,
+                    };
+                    if slope * outward < 0.0 && r.abs() > tol {
+                        let room = LAW_RUN_ON_SHARE * r.abs() / slope.abs() / length;
+                        if room < factor {
+                            factor = room;
+                        }
+                    }
+                }
+            }
+        }
+        self.curve_based.solver.set_extension_factor(factor);
+        Ok(())
+    }
+
     /// `SmVariableRadiusFS(crContext, dThisApproxTol3d, dAngleTolerance,
     /// dTangencyTolerance, dDistance, pEdgeuse, rFilletLaw, bLawOrientation)`: the edge
     /// use and its radial, the edge curve as original curve and its interval as law
@@ -1652,7 +1817,14 @@ impl VariableRadiusFs {
             .curve
             .clone()
             .ok_or_else(|| SolidError::invalid_input(OP, "edge without curve"))?;
-        set_law_arc_length(k, &original, &law_interval, approx_tol_3d, &mut law)?;
+        set_law_arc_length(
+            k,
+            &original,
+            &law_interval,
+            approx_tol_3d,
+            &mut law,
+            Some(law_orientation),
+        )?;
         curve_based.original = Some(original);
 
         if k.fixes.fillet_knife_edge_rounds {
@@ -1794,7 +1966,15 @@ impl VariableRadiusFs {
         )?;
         curve_based.solver.edgeuses = [None, None];
         let law_interval = center_curve.natural_interval();
-        set_law_arc_length(k, &center_curve, &law_interval, approx_tol_3d, &mut law)?;
+        // (a law over a centre curve, a corner's, keeps its parameter)
+        set_law_arc_length(
+            k,
+            &center_curve,
+            &law_interval,
+            approx_tol_3d,
+            &mut law,
+            None,
+        )?;
         curve_based.original = Some(center_curve);
         curve_based.solver.orientations = orientations;
 
@@ -5232,7 +5412,7 @@ mod tests {
             .unwrap()
             .into();
         let ivl = Extent1d::from_min_max(0.0, 360.0);
-        let e = edge_support(&k, &curve, ivl, [Vec3::Z, Vec3::X], 0.0, 10.0)
+        let e = edge_support(&k, &curve, ivl, [Vec3::Z, Vec3::X], 0.0, 10.0, 1e-9)
             .unwrap()
             .unwrap();
         let base = &e.surface;

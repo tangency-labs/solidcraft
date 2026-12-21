@@ -673,6 +673,7 @@ pub(crate) fn owns_pointer(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
     crate::joint_handles::owns_pointer(app, proj, p)
         || app.dialog.as_ref().and_then(|d| crate::dialogs_move::triad(app, d)).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
         || app.dialog.as_ref().and_then(|d| crate::dialogs::section_triad(app, d)).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
+        || app.dialog.as_ref().and_then(|d| crate::tspline_edit::triad(app, d)).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
         || app
             .dialog
             .as_ref()
@@ -700,6 +701,9 @@ pub(crate) fn owns_pointer(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
         || app.dialog.as_ref().is_some_and(|d| matches!(&d.kind, Kind::Measure { labels, .. } if labels.contains(p)))
         || app.dialog.as_ref().is_some_and(|d| crate::loft_handles::owns_pointer(d, p))
         || app.dialog.as_ref().and_then(|d| d.path_plane_grip).is_some_and(|grip| grip.contains(p))
+        || app.dialog.as_ref().is_some_and(|d| matches!(&d.kind, Kind::Weld(state) if state.extent_grips.iter().any(|grip| grip.contains(p))))
+        || weld_section_at(app, proj, p)
+        || weld_corner_at(app, proj, p)
         || app.quick_measure.details().is_some() && app.quick_measure.labels.contains(p)
 }
 
@@ -739,6 +743,11 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
     own_box_drag(ui.ctx(), d.opened);
     if matches!(d.kind, Kind::Assembly(_)) {
         crate::dialogs_assembly::overlay(app, painter, proj, &mut d);
+        app.dialog = Some(d);
+        return;
+    }
+    if matches!(d.kind, Kind::TsplineEdit(_)) {
+        crate::tspline_edit::canvas(app, ui, painter, proj, &mut d);
         app.dialog = Some(d);
         return;
     }
@@ -953,6 +962,9 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
             painter.galley(rect.min + vec2(4.0, 4.0), galley, tk.text);
         }
     }
+    weld_extent_arrows(app, ui, painter, proj, &mut d);
+    weld_sections_view(app, ui, painter, proj, &mut d);
+    weld_corners_view(ui, painter, proj, &mut d);
     if let Some((base, dir)) = anchor(app, &d)
         && let Some(bs) = proj.to_screen(base)
     {
@@ -2122,8 +2134,16 @@ pub(crate) fn boxes_shown(ctx: &egui::Context) -> bool {
 /// Whether the command's value box takes the keyboard this frame: as the window opens, and after
 /// a pick. Without boxes in the view, it is left for the command window's value field (#9479).
 /// Only the window that shows the command has value boxes (see [`ToolWindow`]). A required pick
-/// still missing keeps the keyboard from every value box (#25925).
+/// still missing keeps the keyboard from every value box (#25925). While the pointer is still
+/// pressing or letting go (the double-click on a face that opened the window to edit it), the box
+/// waits for it to be idle: the click being handled would take the keyboard straight back, and the
+/// value would open unselected (T-7754).
 fn take_focus(ctx: &egui::Context, d: &mut Dialog) -> bool {
+    let pointer_busy = ctx.input(|i| i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released());
+    if d.focus && pointer_busy {
+        ctx.request_repaint();
+        return false;
+    }
     boxes_shown(ctx) && TOOL_WINDOW.get() && !d.awaits_required_pick() && std::mem::take(&mut d.focus)
 }
 
@@ -3058,6 +3078,427 @@ fn drag_arrow_looked(
     let line = ArrowLine { base, bs, n, l, signed, clear_px, look, max: None, head_on_value, give_way: None, base_dot: false };
     let t = Tokens::get();
     drag_arrow_to(doc, ui, painter, proj, line, id, half_height, grid_ctx, &[], decimals, value, [t.manipulator, t.accent]).map(|(ts, _, _)| ts)
+}
+
+/// The Weld panel's From/To arrows (6a), along the straight run its preview's builder told, from
+/// the end the start is measured from. The first ends where the weld starts and drags its start
+/// (its head on the value, so at 0 it stands before the run's end, not over the second arrow);
+/// the second, in the second arrow colour, runs on from there and drags its length.
+fn weld_extent_arrows(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialog) {
+    let Kind::Weld(state) = &mut d.kind else { return };
+    // either arrow held: the preview is lit while it is dragged (W87)
+    let held = |name: &str| ui.ctx().is_being_dragged(egui::Id::unique(name));
+    state.arrow_dragged = held("sc_weld_extent_start") || held("sc_weld_extent_length");
+    let p = &mut state.panel;
+    state.extent_grips.clear();
+    if p.extent && p.extent_built() && p.section_picked.is_none() && !p.path_course.is_empty() {
+        state.extent_grips = weld_extent_on_path(app, ui, painter, proj, p);
+        return;
+    }
+    // a length picked on its own (6d) has its own arrows instead
+    let Some([a, b]) = p.path_run.filter(|_| p.extent && p.extent_built() && p.section_picked.is_none()) else { return };
+    let (a, b) = (Vec3::new(a[0], a[1], a[2]), Vec3::new(b[0], b[1], b[2]));
+    let Some(n) = (b - a).normalized() else { return };
+    let Some(bs) = proj.to_screen(a) else { return };
+    let doc = &app.session.doc;
+    let (half_height, decimals, grid_ctx) = (app.cam.half_height(), app.preferences.length_decimals, grid_draw_context(app, proj));
+    // an empty start is the run's end, as the panel saves it
+    let length_of =
+        |v: &str| crate::length_input::eval(doc, if v.trim().is_empty() { "0" } else { v }, ValueKind::Length).ok().filter(|v| v.is_finite());
+    if let Some(start) = length_of(&p.extent_start) {
+        let id = egui::Id::unique("sc_weld_extent_start");
+        drag_arrow_looked(
+            doc,
+            ui,
+            painter,
+            proj,
+            (a, bs, n),
+            (start, true, 0.0, true),
+            id,
+            (half_height, decimals, grid_ctx),
+            ArrowLook::Plain,
+            &mut p.extent_start,
+        );
+        // the weld starts on its path: a drag back past the run's end stops there
+        if length_of(&p.extent_start).is_some_and(|v| v < 0.0) {
+            p.extent_start = "0".into();
+        }
+    }
+    let base = a + n * length_of(&p.extent_start).unwrap_or(0.0).max(0.0);
+    if let (Some(length), Some(ls)) = (length_of(&p.extent_length), proj.to_screen(base)) {
+        let line = ArrowLine {
+            base,
+            bs: ls,
+            n,
+            l: length,
+            signed: false,
+            clear_px: 0.0,
+            look: ArrowLook::Plain,
+            max: None,
+            head_on_value: false,
+            give_way: None,
+            base_dot: false,
+        };
+        let id = egui::Id::unique("sc_weld_extent_length");
+        drag_arrow_to(doc, ui, painter, proj, line, id, half_height, grid_ctx, &[], decimals, &mut p.extent_length, second_inks());
+    }
+}
+
+/// How near (px) the pointer takes a corner of the Weld panel's preview (pg2 W2).
+const CORNER_REACH: f32 = 9.0;
+
+/// The box round a corner of the Weld panel's preview on screen that takes the pointer.
+fn corner_box(at: Pos2) -> egui::Rect {
+    egui::Rect::from_center_size(at, vec2(2.0 * CORNER_REACH, 2.0 * CORNER_REACH))
+}
+
+/// The corners of the Weld panel's preview on screen: each one's place in the list and point.
+fn weld_corner_points(p: &crate::weld_panel::WeldPanelState, proj: &Proj) -> Vec<(usize, Pos2)> {
+    p.preview_corners.iter().enumerate().filter_map(|(k, c)| Some((k, proj.to_screen(Vec3::new(c.0[0], c.0[1], c.0[2]))?))).collect()
+}
+
+/// Is `p` on the handle of a corner of the open Weld panel's preview that a click turns?
+fn weld_corner_at(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
+    let Some(Kind::Weld(state)) = app.dialog.as_ref().map(|d| &d.kind) else { return false };
+    let corners = &state.panel.preview_corners;
+    weld_corner_points(&state.panel, proj).iter().any(|&(k, at)| corners.get(k).is_some_and(|c| c.2) && corner_box(at).contains(p))
+}
+
+/// The ghost corners of the Weld panel's preview (pg2 W2, decided 13 Dec): at each outside corner
+/// that turns either way, the shape a click gives drawn see-through white with its edges dashed,
+/// and a round handle; a click turns the corner so, saved with the weld. A corner that turns one
+/// way only has no handle: the pointer over it says why.
+fn weld_corners_view(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialog) {
+    let Kind::Weld(state) = &mut d.kind else { return };
+    if state.panel.preview_corners.is_empty() {
+        return;
+    }
+    let t = Tokens::get();
+    for line in crate::dialogs_weld::ghost_edges(state) {
+        let points: Vec<Pos2> = line.iter().filter_map(|q| proj.to_screen(Vec3::new(q[0], q[1], q[2]))).collect();
+        // a line partly behind the camera is left out, not drawn short
+        if points.len() == line.len() {
+            painter.extend(egui::Shape::dashed_line(&points, Stroke::new(1.5, t.text), 4.0, 3.0));
+        }
+    }
+    let p = &mut state.panel;
+    let hover = ui.input(|i| i.pointer.hover_pos()).filter(|_| ui.ctx().dragged_id().is_none());
+    let mut told = None;
+    for (k, at) in weld_corner_points(p, proj) {
+        let Some(&(point, now, swaps)) = p.preview_corners.get(k) else { continue };
+        let over = hover.is_some_and(|h| corner_box(at).contains(h));
+        if !swaps {
+            if over {
+                told = Some((at, tr!("ui.weld.corner.only_wrapped").to_string()));
+            }
+            continue;
+        }
+        let r = crate::motion::handle(ui, corner_box(at), egui::Id::unique("sc_weld_corner").with(k), egui::Sense::click());
+        if r.clicked() {
+            p.turn_corner(point, now);
+        }
+        painter.circle(at, 6.0, t.panel, Stroke::new(1.5, if over { t.accent } else { t.text }));
+        if over {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            let next = match p.corner_next(now) {
+                "mitred" => tr!("ui.weld.corner.to_mitred"),
+                "rounded" => tr!("ui.weld.corner.to_rounded"),
+                _ => tr!("ui.weld.corner.to_wrapped"),
+            };
+            told = Some((at, next.to_string()));
+        }
+    }
+    if let Some((at, text)) = told {
+        let galley = painter.layout_no_wrap(text, egui::FontId::proportional(t.font_small), t.text);
+        let rect = egui::Rect::from_min_size(at + vec2(18.0, -18.0 - galley.size().y), galley.size()).expand(4.0);
+        painter.rect_filled(rect, 4.0, t.panel);
+        painter.galley(rect.min + vec2(4.0, 4.0), galley, t.text);
+    }
+}
+
+/// The From/To arrows ([`weld_extent_arrows`]) on a sketch path that turns (T79): each has its head on the path, where the
+/// weld starts and where it ends, and points along the path there. A drag moves it to the path's
+/// point nearest the pointer, in the view's round steps unless the manipulators run free; the end
+/// stops at the path's. Returns where their heads are.
+fn weld_extent_on_path(
+    app: &SolveApp,
+    ui: &mut egui::Ui,
+    painter: &egui::Painter,
+    proj: &Proj,
+    p: &mut crate::weld_panel::WeldPanelState,
+) -> Vec<egui::Rect> {
+    let Some(total) = p.path_course.last().map(|(s, _)| *s).filter(|s| *s > 0.0) else { return Vec::new() };
+    // points off screen (behind the eye) keep their place, so no segment bridges them
+    let screen: Vec<(f64, Option<Pos2>)> =
+        p.path_course.iter().map(|(s, q)| (*s, proj.to_screen(Vec3::new(q[0], q[1], q[2])).filter(|q| q.x.is_finite() && q.y.is_finite()))).collect();
+    let doc = &app.session.doc;
+    let (step, decimals) = (snap_step(app.cam.half_height(), grid_draw_context(app, proj)), app.preferences.length_decimals);
+    // an empty start is the path's start, as the panel saves it
+    let length_of =
+        |v: &str| crate::length_input::eval(doc, if v.trim().is_empty() { "0" } else { v }, ValueKind::Length).ok().filter(|v| v.is_finite());
+    let mut grips = Vec::new();
+    // an arrow with its head `at` mm along: how far along a drag takes it, and whether it runs free
+    let mut arrow = |name: &str, at: f64, [rest, hot]: [Color32; 2]| -> Option<(f64, bool)> {
+        let at = at.clamp(0.0, total);
+        let head = path_point_at(&screen, at).filter(|q| proj.rect.contains(*q))?;
+        let near = total / 128.0;
+        let way = (path_point_at(&screen, at + near)? - path_point_at(&screen, at - near)?).normalized();
+        // a path seen end on has no direction on screen
+        let way = if way == egui::Vec2::ZERO { vec2(1.0, 0.0) } else { way };
+        let grip = egui::Rect::from_center_size(head, vec2(ARROW_TIP, ARROW_TIP));
+        let r = crate::motion::handle(ui, grip, egui::Id::unique(name), egui::Sense::DRAG);
+        crate::scenario::publish_handle(name, head);
+        grips.push(grip);
+        let lit = r.hovered() || r.dragged();
+        let colour = if lit { hot } else { rest };
+        arrow_wide(painter, head - way * 40.0, head, colour, 2.0);
+        if lit {
+            painter.circle_stroke(head, 8.0, Stroke::new(1.5, colour));
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+        }
+        if !r.dragged() {
+            return None;
+        }
+        // a drag, not a click: its release picks nothing
+        crate::tool_modifiers::set_manipulator_dragging(true);
+        // a press that has not moved keeps what was typed
+        let pointer = r.interact_pointer_pos().filter(|_| ui.input(|i| i.pointer.total_drag_delta()).is_some_and(|d| d != egui::Vec2::ZERO))?;
+        let to = path_drag_to(&screen, at, total / 4.0, pointer)?;
+        let free = crate::tool_modifiers::manipulator_free();
+        // the path's very end is taken exactly
+        Some((if free || total - to < step / 2.0 { to } else { ((to / step).round() * step).min(total) }, free))
+    };
+    let worded = |v: f64, free: bool| if free { format_len(doc, v) } else { format_len_drag(doc, v, step, decimals) };
+    let t = Tokens::get();
+    if let Some(start) = length_of(&p.extent_start)
+        && let Some((to, free)) = arrow("sc_weld_extent_start", start, [t.manipulator, t.accent])
+    {
+        // something of the path is left to weld
+        p.extent_start = worded(to.min(total - step).max(0.0), free);
+    }
+    let start = length_of(&p.extent_start).unwrap_or(0.0).max(0.0);
+    if let Some(length) = length_of(&p.extent_length)
+        && let Some((to, free)) = arrow("sc_weld_extent_length", start + length, second_inks())
+    {
+        p.extent_length = worded((to - start).max(if free { 1e-3 } else { step }), free);
+    }
+    grips
+}
+
+/// How far along the screen path `screen` the pointer drags an arrow now `at`: the path's nearest
+/// point, of the part within `reach` of it. Where a closed path's ends meet, or a path passes
+/// itself, the arrow then goes on along its own stretch and does not jump to the other.
+fn path_drag_to(screen: &[(f64, Option<Pos2>)], at: f64, reach: f64, pointer: Pos2) -> Option<f64> {
+    let near: Vec<(f64, Option<Pos2>)> = screen.iter().copied().filter(|(s, _)| (s - at).abs() <= reach).collect();
+    path_position_near(&near, pointer)
+}
+
+/// How near (px) the pointer lights up and picks a length of a weld's intermittent row (6d).
+const SECTION_REACH: f32 = 8.0;
+/// How near (px) a run of the row a click still counts as on the weld: its arrows and the
+/// checkboxes above its lengths.
+const RUN_REACH: f32 = 28.0;
+
+/// A length of the Weld panel's intermittent row on screen (6d): (other side, number), its ends,
+/// its own start and length where set, and whether it is left out.
+type SectionLine = ((bool, u32), Pos2, Pos2, bool);
+
+/// The [`SectionLine`]s of the Weld panel's row, both sides'.
+fn weld_section_lines(p: &crate::weld_panel::WeldPanelState, proj: &Proj) -> Vec<SectionLine> {
+    p.section_runs
+        .iter()
+        .flat_map(|(_, row)| row.iter())
+        .filter_map(|s| {
+            let edit = p.sections.iter().find(|e| e.number == s.number && e.other_side == s.other_side);
+            let skip = edit.map_or(s.skip, |e| e.skip);
+            let point = |q: [f64; 3]| proj.to_screen(Vec3::new(q[0], q[1], q[2]));
+            // where the preview laid it (over corners too, #24180 W10); moved by its own start or
+            // length along the run (shortcut: a straight run; upgrade when a row over corners
+            // shows its edits)
+            if edit.is_none_or(|e| e.start.is_none() && e.length.is_none()) {
+                return Some(((s.other_side, s.number), point(s.ends[0])?, point(s.ends[1])?, skip));
+            }
+            let span = p.section_span(s.other_side, s.number)?;
+            let [a, b] = span.run.map(|q| Vec3::new(q[0], q[1], q[2]));
+            let n = (b - a).normalized()?;
+            Some(((s.other_side, s.number), proj.to_screen(a + n * span.start)?, proj.to_screen(a + n * (span.start + span.length))?, skip))
+        })
+        .collect()
+}
+
+/// The Instances to skip checkbox of the length from `a` to `b` on screen: above its centre.
+fn section_checkbox(a: Pos2, b: Pos2) -> egui::Rect {
+    egui::Rect::from_center_size(a.lerp(b, 0.5) - vec2(0.0, 18.0), vec2(14.0, 14.0))
+}
+
+/// Is `p` on a length of the open Weld panel's intermittent row, or on its checkbox?
+fn weld_section_at(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
+    let Some(Kind::Weld(state)) = app.dialog.as_ref().map(|d| &d.kind) else { return false };
+    let skipping = state.panel.skipping;
+    weld_section_lines(&state.panel, proj)
+        .iter()
+        .any(|&(_, a, b, _)| to_segment(p, a, b) <= SECTION_REACH || (skipping && section_checkbox(a, b).contains(p)))
+}
+
+/// The lengths of the Weld panel's intermittent row in the view (6d). The beads are one body per
+/// pair of end shapes, not one per length, so a length shows as a line along its joint: the one
+/// under the pointer lights up with "Section n of N · length", and a click picks it. The picked
+/// one has two drag arrows like From/To's, its start from the run's first end and its length,
+/// which stop at its neighbours and set its own start and length. A length left out is a faint
+/// line; while the Instances to skip field is active, a checkbox above each length's centre
+/// leaves it out.
+fn weld_sections_view(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialog) {
+    let Kind::Weld(state) = &mut d.kind else { return };
+    // a length's arrows held light the preview too (W87), after the From/To arrows' ([`weld_extent_arrows`])
+    let held = |name: &str| ui.ctx().is_being_dragged(egui::Id::unique(name));
+    state.arrow_dragged |= held("sc_weld_section_start") || held("sc_weld_section_length");
+    let p = &mut state.panel;
+    if p.section_runs.is_empty() {
+        return;
+    }
+    let doc = &app.session.doc;
+    let t = Tokens::get();
+    let lines = weld_section_lines(p, proj);
+    // nothing lights up while a handle is dragged, or over a placement handle
+    let hover = ui.input(|i| i.pointer.hover_pos()).filter(|h| ui.ctx().dragged_id().is_none() && !crate::place_gizmo::drawn_at(*h));
+    let under = hover.and_then(|h| {
+        lines
+            .iter()
+            .map(|l| (to_segment(h, l.1, l.2), l.0))
+            .filter(|(gap, key)| *gap <= SECTION_REACH && Some(*key) != p.section_picked)
+            .min_by(|x, y| x.0.total_cmp(&y.0))
+            .map(|(_, key)| key)
+    });
+    for &(key, a, b, skip) in &lines {
+        let (col, width) = if p.section_picked == Some(key) {
+            (t.accent, 4.0)
+        } else if under == Some(key) {
+            (t.accent, 5.0)
+        } else if skip {
+            (t.text.gamma_multiply(0.35), 1.5)
+        } else {
+            continue;
+        };
+        painter.line_segment([a, b], Stroke::new(width, col));
+    }
+    if let (Some(h), Some(key)) = (hover, under) {
+        // a click on the picked one goes to its arrows, so it takes none
+        let r = crate::motion::handle(
+            ui,
+            egui::Rect::from_center_size(h, vec2(2.0 * SECTION_REACH, 2.0 * SECTION_REACH)),
+            egui::Id::unique("sc_weld_section"),
+            egui::Sense::click(),
+        );
+        // a tack or a spot has no start or length of its own to drag (pg2-4)
+        let instances = p.instances_built();
+        if r.clicked() && !instances {
+            p.section_picked = Some(key);
+        }
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        if let Some(span) = p.section_span(key.0, key.1) {
+            let text = match p.weld_type {
+                crate::weld_panel::WeldType::Tack => format!("Tack {} of {}", key.1, span.of),
+                crate::weld_panel::WeldType::Spot => format!("Spot {} of {}", key.1, span.of),
+                _ => format!("Section {} of {} · {}", key.1, span.of, format_len(doc, span.length)),
+            };
+            let galley = painter.layout_no_wrap(text, egui::FontId::proportional(t.font_small), t.text);
+            let rect = egui::Rect::from_min_size(h + vec2(18.0, -18.0 - galley.size().y), galley.size()).expand(4.0);
+            painter.rect_filled(rect, 4.0, t.panel);
+            painter.galley(rect.min + vec2(4.0, 4.0), galley, t.text);
+        }
+    }
+    // a click in the view off the weld (on no other length, nor along its runs, where the
+    // arrows and checkboxes stand): back to the whole row.
+    // shortcut: "off" is by screen distance to the runs, not by what the click hits; upgrade
+    // if a drag arrow's value box ever stands farther out
+    let clicked = ui.input(|i| i.pointer.primary_clicked().then(|| i.pointer.interact_pos()).flatten());
+    if let Some(c) = clicked.filter(|c| ui.ctx().layer_id_at(*c) == Some(ui.layer_id()) && ui.clip_rect().contains(*c))
+        && (p.section_picked.is_some() || p.skipping)
+        && under.is_none()
+        && !p.section_runs.iter().any(|(run, _)| {
+            let [a, b] = run.map(|q| proj.to_screen(Vec3::new(q[0], q[1], q[2])));
+            a.zip(b).is_none_or(|(a, b)| to_segment(c, a, b) <= RUN_REACH)
+        })
+    {
+        (p.section_picked, p.skipping) = (None, false);
+    }
+    if p.skipping {
+        for &(key, a, b, skip) in &lines {
+            let rect = section_checkbox(a, b);
+            let label = tr!("ui.weld.skip_instance", number = &key.1.to_string());
+            let mut ticked = skip;
+            ui.push_id(("sc_weld_section_skip", key), |ui| crate::ui_kit::checkbox_at(ui, rect, &label, &mut ticked));
+            if ticked != skip {
+                p.section_mut(key.0, key.1).skip = ticked;
+            }
+        }
+    }
+    let Some((side, number)) = p.section_picked else { return };
+    let Some(span) = p.section_span(side, number) else { return };
+    let [a, b] = span.run.map(|q| Vec3::new(q[0], q[1], q[2]));
+    let (Some(n), Some(bs)) = ((b - a).normalized(), proj.to_screen(a)) else { return };
+    let (half_height, decimals, grid_ctx) = (app.cam.half_height(), app.preferences.length_decimals, grid_draw_context(app, proj));
+    let [low, high] = span.room;
+    let length_of = |v: &str| crate::length_input::eval(doc, v, ValueKind::Length).ok().filter(|v| v.is_finite());
+    // the start, from the run's first end: its length kept, it stops at its neighbours
+    let mut start = format_len(doc, span.start);
+    let shown = start.clone();
+    let id = egui::Id::unique("sc_weld_section_start");
+    drag_arrow_looked(
+        doc,
+        ui,
+        painter,
+        proj,
+        (a, bs, n),
+        (span.start, true, 0.0, true),
+        id,
+        (half_height, decimals, grid_ctx),
+        ArrowLook::Plain,
+        &mut start,
+    );
+    if start != shown
+        && let Some(v) = length_of(&start)
+    {
+        p.section_mut(side, number).start = Some(v.clamp(low, (high - span.length).max(low)));
+    }
+    // the length, on from the start: it stops at the next one
+    let begin = p.section_span(side, number).map_or(span.start, |s| s.start);
+    let base = a + n * begin;
+    let Some(ls) = proj.to_screen(base) else { return };
+    let mut length = format_len(doc, span.length);
+    let shown = length.clone();
+    let line = ArrowLine {
+        base,
+        bs: ls,
+        n,
+        l: span.length,
+        signed: false,
+        clear_px: 0.0,
+        look: ArrowLook::Plain,
+        max: Some(high - begin),
+        head_on_value: false,
+        give_way: None,
+        base_dot: false,
+    };
+    drag_arrow_to(
+        doc,
+        ui,
+        painter,
+        proj,
+        line,
+        egui::Id::unique("sc_weld_section_length"),
+        half_height,
+        grid_ctx,
+        &[],
+        decimals,
+        &mut length,
+        second_inks(),
+    );
+    if length != shown
+        && let Some(v) = length_of(&length)
+    {
+        p.section_mut(side, number).length = Some(v.min(high - begin));
+    }
 }
 
 /// Where a drag arrow stands: from `base` (on screen `bs`) along `n`, showing `l`; `signed` lets
@@ -5687,6 +6128,13 @@ mod tests {
         // A sample on screen is its own point, though the one before it is hidden.
         assert_eq!(path_point_at(&hidden, 1.0), Some(egui::pos2(100.0, 100.0)));
         assert_eq!(path_position_near(&hidden, egui::pos2(50.0, -20.0)), None);
+        // A weld's From/To arrow on a closed square, 400 round, stays on its own side of the seam:
+        // at the path's end it does not jump to the start under the same pointer, and back.
+        let corners = [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0), (0.0, 0.0)];
+        let square: Vec<(f64, Option<Pos2>)> = corners.iter().enumerate().map(|(k, (x, y))| (100.0 * k as f64, Some(egui::pos2(*x, *y)))).collect();
+        let seam = egui::pos2(0.0, 0.0);
+        assert_eq!(path_drag_to(&square, 390.0, 100.0, seam), Some(400.0));
+        assert_eq!(path_drag_to(&square, 10.0, 100.0, seam), Some(0.0));
     }
 }
 

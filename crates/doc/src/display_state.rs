@@ -69,6 +69,7 @@ impl VisibilitySnapshot {
             shown_sketches,
             hidden_joints,
             hidden_joint_origins,
+            hidden_weld_symbols,
             origin_hidden,
             shown_component_origins,
             hidden_profiles,
@@ -86,6 +87,7 @@ impl VisibilitySnapshot {
             && same_entries(shown_sketches, &visibility.shown_sketches)
             && same_entries(hidden_joints, &visibility.hidden_joints)
             && same_entries(hidden_joint_origins, &visibility.hidden_joint_origins)
+            && same_entries(hidden_weld_symbols, &visibility.hidden_weld_symbols)
             && *origin_hidden == visibility.origin_hidden
             && same_entries(shown_component_origins, &visibility.shown_component_origins)
             && same_entries(hidden_profiles, &visibility.hidden_profiles)

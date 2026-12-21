@@ -20,6 +20,7 @@
 //! [`Config`] (kept with the preferences, edited in [`editor`]) holds the person's own list for
 //! any of them: how many tools and in which place, clockwise from the top.
 
+use crate::ui_kit::BackingTooltipExt as _;
 use crate::ui_kit::{Container, Surface};
 use cad_geom::det::DetMath;
 use std::collections::BTreeMap;
@@ -609,7 +610,8 @@ pub(crate) fn nav_rows(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
                 ui,
                 solidcraft_ui_text::tr_label("Ring of tools on the right button"),
                 &mut app.preferences.mouse_gestures.enabled,
-            );
+            )
+            .backing_on_hover_text(solidcraft_ui_text::tr_by_id("prefs.mouse_gestures_tip"));
             let customize = crate::ui_kit::button(ui, solidcraft_ui_text::tr_label("Customize…"), crate::ui_kit::Button::Normal);
             crate::scenario::publish_handle("gestures:customize", customize.rect.center());
             if customize.clicked() {
