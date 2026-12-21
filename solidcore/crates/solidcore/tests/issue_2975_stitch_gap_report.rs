@@ -804,20 +804,22 @@ fn a_planar_conic_disc_in_a_holed_face_reports_its_gap() {
 /// `stitch_tol`. The edges carry the zone `edge_zone`, the faces 0.002 and the vertices 0.006.
 /// Returns the body and the number of edges the stitch sewed.
 fn lifted_sheets(k: &mut Kernel, gap: f64, stitch_tol: f64, edge_zone: f64) -> (Brep, usize) {
-    lifted_sheets_beside(k, gap, stitch_tol, edge_zone, None)
+    lifted_sheets_beside(k, gap, stitch_tol, edge_zone, None, false)
 }
 
-/// [`lifted_sheets`] with a third, separate unit square whose low corner is `beside`.
+/// [`lifted_sheets`] with a third, separate unit square whose low corner is `beside`, and sewn
+/// at `stitch_tol` as a hard limit where `requested`.
 fn lifted_sheets_beside(
     k: &mut Kernel,
     gap: f64,
     stitch_tol: f64,
     edge_zone: f64,
     beside: Option<(f64, f64)>,
+    requested: bool,
 ) -> (Brep, usize) {
     use solidcore::geom::axis2_placement::Axis2Placement;
     use solidcore::heal::gap::{EdgeEdgeGap, EdgeFaceGap, VertexEdgeGap, VertexFaceGap};
-    use solidcore::topology::brep::p4::stitch_faces;
+    use solidcore::topology::brep::p4::{stitch_faces, stitch_faces_at_requested_tolerance};
 
     let mut b = new_brep(k, USE_DEFAULT, USE_DEFAULT).unwrap();
     add_square(k, &mut b, 0.0, 0.0);
@@ -867,8 +869,12 @@ fn lifted_sheets_beside(
         data.vertex_edge_gap = VertexEdgeGap::default();
         data.vertex_face_gap = VertexFaceGap::default();
     }
-    let sewed = stitch_faces(k, &mut b, stitch_tol, None, false)
-        .map_or(0, |outcome| outcome.stitched_edges);
+    let stitched = if requested {
+        stitch_faces_at_requested_tolerance(k, &mut b, stitch_tol, false)
+    } else {
+        stitch_faces(k, &mut b, stitch_tol, None, false)
+    };
+    let sewed = stitched.map_or(0, |outcome| outcome.stitched_edges);
     b.refresh_cached_topology();
     // the third face comes after the stitch, so nothing sews it
     if let Some((x, y)) = beside {
@@ -921,6 +927,42 @@ fn a_stitch_sews_a_gap_within_its_tolerance_and_leaves_a_larger_one() {
     assert!(!report.is_valid());
 }
 
+/// The faces keep their natural sides as UV trims, which stay on the plane under the lifted
+/// curves. Either bare stitch leaves the sewn edge covering both trims, by their proved
+/// distance over the whole edge.
+#[test]
+fn a_bare_stitch_covers_the_trims_of_the_edge_it_sews() {
+    use solidcore::topology::edgeuse::p3::raised_trim_bound;
+
+    let mut k = Kernel::default();
+    let gap = 0.008;
+    for requested in [false, true] {
+        let (b, sewed) = lifted_sheets_beside(&mut k, gap, 0.01, 0.005, None, requested);
+        assert_eq!(sewed, 1, "requested {requested}");
+        let mut trims = 0;
+        for (eu, data) in b.edgeuses().iter() {
+            let edge = b.edge(data.edge.unwrap()).unwrap();
+            let (Some(trim), 4) = (data.uv_trim_curve.as_ref(), edge.edgeuses.len()) else {
+                continue;
+            };
+            let bound = raised_trim_bound(&k, &b, eu, trim, edge.tolerance, false)
+                .unwrap()
+                .expect("a line trim on a plane is bounded");
+            assert!(
+                (bound - gap).abs() < 1e-9,
+                "requested {requested}: {bound:e}"
+            );
+            assert!(
+                bound <= edge.tolerance,
+                "requested {requested}: {bound:e} against {:e}",
+                edge.tolerance
+            );
+            trims += 1;
+        }
+        assert_eq!(trims, 2, "requested {requested}");
+    }
+}
+
 /// A gap inside the sum of the incident local zones (here the 0.02 edge zone) is sewn without
 /// growing any zone. The rule for every body still refuses it (a vertex gap past half the vertex
 /// tolerance); the stitch's scope takes it where nothing else lies in the vertex's ball; and the
@@ -964,8 +1006,14 @@ fn the_edge_tube_proof_finds_a_face_inside_the_tube_and_clears_one_far_away() {
 
     let mut k = Kernel::default();
     for (distance, reaches) in [(0.5, false), (0.01, true)] {
-        let (mut b, sewed) =
-            lifted_sheets_beside(&mut k, 0.004, 1e-4, 0.02, Some((1.0, 1.0 + distance)));
+        let (mut b, sewed) = lifted_sheets_beside(
+            &mut k,
+            0.004,
+            1e-4,
+            0.02,
+            Some((1.0, 1.0 + distance)),
+            false,
+        );
         assert_eq!(sewed, 1, "distance {distance}");
         let mut any = false;
         for e in b.edge_list().to_vec() {
