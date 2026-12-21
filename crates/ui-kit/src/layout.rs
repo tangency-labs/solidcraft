@@ -363,6 +363,19 @@ pub fn text_row(ui: &mut Ui, label: &str, value: &mut String, hint: &str) -> (bo
     row(ui, label, |ui| super::text_field(ui, value, hint))
 }
 
+/// Labelled [`super::date_field`]: a date typed, or picked from the calendar under it. Returns the
+/// day picked this frame. Tokens: `row, field`; the calendar's.
+pub fn date_row(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut String,
+    key: &str,
+    selected: Option<crate::calendar::Day>,
+    today: crate::calendar::Day,
+) -> Option<crate::calendar::Day> {
+    row(ui, label, |ui| super::date_field(ui, value, key, selected, today))
+}
+
 /// Indexed choice row with the caller's unchanged dropdown ID. Tokens: `row, dropdown`.
 pub fn choice_row(ui: &mut Ui, label: &str, id: &str, selected: &mut usize, options: &[&str]) -> Response {
     row(ui, label, |ui| super::dropdown(ui, id, selected, options))
@@ -1009,6 +1022,53 @@ pub fn list_row_inked(ui: &mut Ui, key: &str, text: &str, ink: egui::Color32) ->
     let label = egui::Rect::from_min_max(rect.min, egui::pos2((remove.left() - t.space_8).max(rect.left()), rect.bottom()));
     let elided = crate::text::paint_text_elided(ui, label, text, egui::FontId::proportional(t.font_label), ink, false);
     let row = if elided { row.backing_on_hover_text(text) } else { row };
+    let response = ui.push_id(key, |ui| super::icon_button_at(ui, remove, "close", "Remove")).inner;
+    solidcraft_ui_registry::publish_rect(&format!("dialog:list:{key}"), rect);
+    solidcraft_ui_registry::publish_handle(&format!("dialog:list:{key}:remove"), remove.center());
+    response.union(row)
+}
+
+/// [`list_row_inked`] for an item that carries structured secondary detail (such as a picked
+/// feature's body count or a missing-body status). Shows `text · detail` on one line when it fits,
+/// and breaks `detail` onto an indented continuation line linked with a subtle branch connector
+/// when narrow, with the full combined text on hover.
+/// Tokens: `control_height, space_8, space_12, font_label, form_ink, text_dim; icon-button tokens`.
+pub fn list_row_with_detail(ui: &mut Ui, key: &str, text: &str, detail: &str, ink: egui::Color32) -> Response {
+    let t = Tokens::get();
+    let font = egui::FontId::proportional(t.font_label);
+    let width = dimension(ui.available_width());
+    let text_width = (width - row_height() - t.space_8).max(1.0);
+    let combined = format!("{text} · {detail}");
+    if ui.painter().layout_no_wrap(combined.clone(), font.clone(), ink).rect.width() <= text_width {
+        return list_row_inked(ui, key, &combined, ink);
+    }
+    let indent = t.space_12 + 2.0;
+    let sub_width = (text_width - indent).max(1.0);
+    let head_galley = ui.painter().layout(text.to_owned(), font.clone(), ink, text_width);
+    let tail_galley = ui.painter().layout(detail.to_owned(), font, ink, sub_width);
+    let head_h = head_galley.rect.height();
+    let tail_h = tail_galley.rect.height();
+    let gap = 2.0_f32;
+    let content_h = head_h + gap + tail_h;
+    let height = row_height().max(content_h + t.space_8);
+    let (rect, row) = ui.allocate_exact_size(vec2(width, height), egui::Sense::hover());
+    let remove = egui::Rect::from_min_max(
+        egui::pos2((rect.right() - row_height()).max(rect.left()), rect.top()),
+        egui::pos2(rect.right(), rect.top() + row_height()),
+    );
+    let y0 = rect.top() + ((height - content_h) * 0.5).max(t.space_8 * 0.5);
+    ui.painter().galley(egui::pos2(rect.left(), y0), head_galley, ink);
+    let sub_y = y0 + head_h + gap;
+    let first_line_h = tail_galley.rows.first().map_or(tail_h, |r| r.height());
+    ui.painter().galley(egui::pos2(rect.left() + indent, sub_y), tail_galley, ink);
+    let branch_color = if ink == t.form_ink { t.text_dim } else { ink.gamma_multiply(0.75) };
+    let stroke = egui::Stroke::new(1.0, branch_color);
+    let x_stem = rect.left() + 4.0;
+    let y_top = y0 + head_h - 1.0;
+    let y_mid = sub_y + first_line_h * 0.5;
+    ui.painter().vline(x_stem, y_top..=y_mid, stroke);
+    ui.painter().hline(x_stem..=(rect.left() + indent - 3.0), y_mid, stroke);
+    let row = row.backing_on_hover_text(combined);
     let response = ui.push_id(key, |ui| super::icon_button_at(ui, remove, "close", "Remove")).inner;
     solidcraft_ui_registry::publish_rect(&format!("dialog:list:{key}"), rect);
     solidcraft_ui_registry::publish_handle(&format!("dialog:list:{key}:remove"), remove.center());

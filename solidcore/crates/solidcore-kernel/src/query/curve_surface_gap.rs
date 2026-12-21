@@ -233,8 +233,11 @@ impl PairEvaluation {
 /// kept under in the kernel's certificates ([`crate::geom::certificates::Proof::TrimImageGap`]):
 /// the digest of every bit the bound reads (the pair's data, the bound's parameters, how the
 /// parameters correspond, and the evaluation's flags or digests; the net by its digest,
-/// [`TrimPair::net_digest`]). `None` for a net carrying a cone apex, a failed fallible
-/// reservation, or a kernel that keeps no memo.
+/// [`TrimPair::net_digest`]). `end_row` is whether the surface may take the end-row proof
+/// ([`trim_on_exact_end_row`]): the net is the one [`Nurbs::of`] gives, with nearby knots
+/// grouped, so two surfaces whose stored knots group alike share it, and only the one stored
+/// with the net's own knots takes that proof. `None` for a net carrying a cone apex, a failed
+/// fallible reservation, or a kernel that keeps no memo.
 #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
 fn trim_bound_key(
     k: &Kernel,
@@ -249,6 +252,7 @@ fn trim_bound_key(
     any_within_enough: bool,
     leap: bool,
     verdict: bool,
+    end_row: bool,
     evaluation: PairEvaluation,
 ) -> Option<crate::geom::content::ContentId> {
     if pair.net.ends.apex.is_some() {
@@ -283,7 +287,8 @@ fn trim_bound_key(
         | (u64::from(correspondence == Correspondence::SameParameter) << 6)
         | (eval_flags << 7)
         | (u64::from(leap) << 12)
-        | (u64::from(verdict) << 13);
+        | (u64::from(verdict) << 13)
+        | (u64::from(end_row) << 14);
     bits.extend([
         r0.to_bits(),
         r1.to_bits(),
@@ -406,12 +411,27 @@ fn curve_derivs_for_gap(cn: &NurbsCurve, s: Ivl, ld: usize) -> Result<Vec<V3<Ivl
 /// ([`MiddleMemo`]): the seam bound encloses many boxes about one middle (a piece's gap, its
 /// foot bound, its cones and its children's ends), and an enclosure through the memo is the
 /// one computed afresh, bit for bit.
-pub(crate) struct NetSurface {
+///
+/// With `def` (#20432, [`NetSurface::of_definition_offset`]) the surface is the offset of a
+/// blend that evaluates by its definition: the base's partials come from the definition
+/// ([`DefinitionBase`]), and `net` is the blend's net, which only names the pieces and seeds
+/// the definition's stations.
+pub(crate) struct NetSurface<'d> {
     net: Nurbs,
     ends: EndContinuation,
     offset: Option<Ivl>,
     far_from_origin: bool,
     memo: Box<MiddleMemo>,
+    def: Option<Box<DefinitionBase<'d>>>,
+}
+
+/// Not upstream (#20432): a blend's definition as the base of an offset [`NetSurface`]: the
+/// kernel its stations are solved on and the face it is enclosed through
+/// ([`crate::blend::fillet_section::definition_box::GnDefFace`], which keeps the stations it
+/// solves).
+pub(crate) struct DefinitionBase<'d> {
+    k: &'d Kernel,
+    face: RefCell<crate::blend::fillet_section::definition_box::GnDefFace<'d>>,
 }
 
 /// Not upstream: a [`NetSurface`]'s data for [`Ahead`]'s workers, without its memo (which
@@ -434,7 +454,7 @@ struct NetSeed {
 #[cfg(not(target_arch = "wasm32"))]
 std::thread_local! {
     /// The net a worker built last ([`NetCopies::with`]), by its seed's number.
-    static WORKER_NET: Cell<Option<(u64, NetSurface)>> =
+    static WORKER_NET: Cell<Option<(u64, NetSurface<'static>)>> =
         const { Cell::new(None) };
 }
 
@@ -445,10 +465,14 @@ impl NetCopies {
         }
     }
 
-    /// Takes `net`'s data for the workers.
-    fn prime(&self, net: &NetSurface) {
+    /// Takes `net`'s data for the workers; none for a surface enclosed from a blend's definition
+    /// (its stations are solved on the caller's kernel), whose pieces stay on the caller's thread.
+    fn prime(&self, net: &NetSurface<'_>) {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(0);
+        if net.def.is_some() {
+            return;
+        }
         let _ = self.seed.get_or_init(|| NetSeed {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             net: net.net.clone(),
@@ -460,7 +484,7 @@ impl NetCopies {
 
     /// `f` on this worker's net; `None` before [`NetCopies::prime`] (and in the browser
     /// build, which has no workers).
-    fn with<T>(&self, f: impl FnOnce(&NetSurface) -> T) -> Option<T> {
+    fn with<T>(&self, f: impl FnOnce(&NetSurface<'_>) -> T) -> Option<T> {
         #[cfg(target_arch = "wasm32")]
         {
             let _ = f;
@@ -477,6 +501,7 @@ impl NetCopies {
                     offset: seed.offset,
                     far_from_origin: seed.far_from_origin,
                     memo: Box::default(),
+                    def: None,
                 },
             };
             let answer = f(&net);
@@ -486,7 +511,7 @@ impl NetCopies {
     }
 }
 
-impl NetSurface {
+impl<'d> NetSurface<'d> {
     /// The net of `surface`, or `None` when it has none (an offset, a step surface, a surface
     /// in a volume, a curve-bounded one) or its net's parameters are not the surface's: the
     /// net and the surface must give one point at the parameters `probe`.
@@ -529,6 +554,7 @@ impl NetSurface {
             offset: None,
             far_from_origin,
             memo: Box::default(),
+            def: None,
         }
         .probed(k, surface, probe)
     }
@@ -585,8 +611,126 @@ impl NetSurface {
             offset: Some(Ivl::from(d)),
             far_from_origin,
             memo: Box::default(),
+            def: None,
         }
         .probed(k, surface, probe)
+    }
+
+    /// Not upstream (#20432): the offset `Q = S + d (S_u x S_v) / |S_u x S_v|` of a blend `S`
+    /// that evaluates by its definition, for the bisection of [`curve_surface_gap_bound_within`]:
+    /// a chamfer's chord or a ball's circle between NURBS faces
+    /// ([`crate::blend::fillet_section::definition_box::definition_enclosable_chord_or_arc`]).
+    /// [`Self::of_exact`] refuses such an offset, its base having no exact net: the blend's net
+    /// only approximates its definition, by a bound on positions that says nothing of its
+    /// normals, which the offset's points move with. Here the base's partials are the
+    /// definition's own, enclosed over each box
+    /// ([`crate::blend::fillet_section::definition_box::definition_partials_naive`]), so the
+    /// enclosure is of the surface the offset evaluates. `None` for any other surface, for an
+    /// offset that may evaluate otherwise than by that formula (as [`Self::of_exact`]), for a
+    /// blend whose net answers its evaluations on `k` (a [`crate::surface::procedural_blend::NetScope`]
+    /// at or past its bound: the surface is then the net's offset, not the definition's), and
+    /// where the net and the surface disagree at `probe`.
+    ///
+    /// The definition is enclosed only inside its blend's net's domain, never continued past it,
+    /// and to the first order across the boxes a bound takes ([`Self::partials`]).
+    pub(crate) fn of_definition_offset(
+        k: &'d Kernel,
+        surface: &'d Surface,
+        probe: &[Point2],
+    ) -> Result<Option<Self>> {
+        use crate::blend::fillet_section::definition_box::{
+            definition_enclosable_chord_or_arc, gn_chord_or_arc_face_of,
+        };
+        use crate::surface::surface::SurfaceKind;
+
+        let SurfaceKind::OffsetSurface(off) = surface.kind() else {
+            return Ok(None);
+        };
+        let base = off.base_surface();
+        let SurfaceKind::ProceduralBlend(blend) = base.kind() else {
+            return Ok(None);
+        };
+        if off.allow_extension()
+            || off.with_extended_base_surface(|e| e.is_some())
+            || blend.net_answers(k)
+            || !definition_enclosable_chord_or_arc(base)
+        {
+            return Ok(None);
+        }
+        let d = off.offset_distance();
+        if !d.is_finite() || d == 0.0 {
+            return Ok(None);
+        }
+        let face = match gn_chord_or_arc_face_of(k, base) {
+            Ok(face) => face,
+            Err(e) if e.is_cancelled() => return Err(e),
+            Err(_) => return Ok(None),
+        };
+        let Ok(net) = Nurbs::of(blend.net()) else {
+            return Ok(None);
+        };
+        let far_from_origin = is_far_from_origin(&net);
+        Self {
+            net,
+            ends: EndContinuation::default(),
+            offset: Some(Ivl::from(d)),
+            far_from_origin,
+            memo: Box::default(),
+            def: Some(Box::new(DefinitionBase {
+                k,
+                face: RefCell::new(face),
+            })),
+        }
+        .probed(k, surface, probe)
+    }
+
+    /// The offset's partials up to order `lk` over the box `[a0, a1] x [b0, b1]` from the
+    /// definition's up to `lk + 1` ([`offset_of_base`]), with the base's, as
+    /// [`offset_and_base_partials_over_piece`] gives a net's; `(ku, kv)` the blend's net's piece
+    /// whose middle station seeds the definition's feet. Any failure but a cancellation is a
+    /// refusal of the box (`Unsupported`), which a bisection takes as a box to cut, never as a
+    /// failure of the bound's caller.
+    #[allow(clippy::too_many_arguments)]
+    fn definition_offset_partials(
+        &self,
+        def: &DefinitionBase<'_>,
+        ku: usize,
+        kv: usize,
+        a0: f64,
+        a1: f64,
+        b0: f64,
+        b1: f64,
+        lk: usize,
+    ) -> Result<(Partials<Ivl>, Partials<Ivl>)> {
+        use crate::blend::fillet_section::definition_box::definition_partials_naive;
+        use crate::blend::fillet_section::offset_box::offset_of_base;
+        let refused = || SolidError::Unsupported {
+            operation: OP,
+            reason: "an offset's box its blend's definition does not enclose",
+        };
+        let Some(d) = self.offset else {
+            return Err(refused());
+        };
+        let Ok(mut face) = def.face.try_borrow_mut() else {
+            return Err(refused());
+        };
+        let b = match definition_partials_naive(
+            def.k,
+            &mut face,
+            &self.net,
+            ku,
+            kv,
+            a0,
+            a1,
+            b0,
+            b1,
+            lk + 1,
+        ) {
+            Ok(b) => b,
+            Err(e) if e.is_cancelled() => return Err(e),
+            Err(_) => return Err(refused()),
+        };
+        Ok((offset_of_base(&b, d, lk), b))
     }
 
     /// `self` where its point and `surface`'s agree at every parameter of `probe` (to `1e-9`
@@ -638,6 +782,7 @@ impl NetSurface {
                 offset: None,
                 far_from_origin,
                 memo: Box::default(),
+                def: None,
             },
             slack,
         ))
@@ -761,9 +906,15 @@ impl NetSurface {
         let v = match self.offset {
             None => nurbs_partials(n, ku, kv, uv.x, uv.y, 0).at(0, 0),
             Some(d) => {
-                let (q, _) =
-                    offset_and_base_partials_over_piece(n, d, ku, kv, uv.x, uv.x, uv.y, uv.y, 0)
-                        .ok()?;
+                let (q, _) = match &self.def {
+                    Some(def) => self
+                        .definition_offset_partials(def, ku, kv, uv.x, uv.x, uv.y, uv.y, 0)
+                        .ok()?,
+                    None => {
+                        offset_and_base_partials_over_piece(n, d, ku, kv, uv.x, uv.x, uv.y, uv.y, 0)
+                            .ok()?
+                    }
+                };
                 let q = q.at(0, 0);
                 V3 {
                     x: 0.5 * (q.x.lo + q.x.hi),
@@ -821,6 +972,25 @@ impl NetSurface {
                 Some(&*self.memo),
             );
         };
+        if let Some(def) = &self.def {
+            // (the definition's partials are of `S` itself, not of `S - about`: the point is
+            // moved after, and the pole test reads it as it is)
+            let (mut q, s) = self.definition_offset_partials(def, ku, kv, a0, a1, b0, b1, lk)?;
+            Self::clear_of_poles(&s, s.at(0, 0))?;
+            if let Some(o) = about {
+                let p = q.at(0, 0);
+                q.set(
+                    0,
+                    0,
+                    V3 {
+                        x: p.x - Ivl::from(o[0]),
+                        y: p.y - Ivl::from(o[1]),
+                        z: p.z - Ivl::from(o[2]),
+                    },
+                );
+            }
+            return Ok(q);
+        }
         let (q, s) =
             offset_and_base_partials_over_piece_shifted(n, d, ku, kv, a0, a1, b0, b1, lk, shift)?;
         let p = match about {
@@ -834,6 +1004,15 @@ impl NetSurface {
             }
             None => s.at(0, 0),
         };
+        Self::clear_of_poles(&s, p)?;
+        Ok(q)
+    }
+
+    /// Refuses an offset's box where the base's first partials `S_u`, `S_v` (in `s`, the base
+    /// at `p`) are not proved larger than a thousand times the size below which the offset
+    /// surface's evaluation steps off them as a pole, or their cross product than a thousand
+    /// times `EFF_ZERO` ([`Self::piece_partials`]).
+    fn clear_of_poles(s: &Partials<Ivl>, p: V3<Ivl>) -> Result<()> {
         let size = Ivl::from(p.x.mag().max(p.y.mag()).max(p.z.mag()));
         let pole = (Ivl::from(1.0) + size) * Ivl::from(10.0 * crate::math::EFF_ZERO * 1.0e3);
         let clear = |v: V3<Ivl>| norm_lower(v).is_some_and(|l| l > pole.hi);
@@ -852,7 +1031,7 @@ impl NetSurface {
                 reason: "an offset's box where its base's first partials may be a pole's",
             });
         }
-        Ok(q)
+        Ok(())
     }
 
     /// The surface's partials up to order `lk` over the box `w[0]` sweeps, with the slack the
@@ -951,6 +1130,39 @@ impl NetSurface {
         // need the net's one higher. Point values (`lk` 0) need none: the hull of each
         // piece's values encloses the surface's however its pieces meet)
         let lift = usize::from(self.offset.is_some() && lk >= 1);
+        // (#20432) An offset of a blend's definition is enclosed from the definition over each
+        // part: the blend's net's knot lines are not the surface's and cut the box only into
+        // parts. The definition is as smooth as its faces and its leader, so a bound that
+        // needs the surface C^1 across the box (the second-order term) is refused for it, and
+        // the first-order (Lipschitz) form needs the offset continuous, so its base C^1:
+        // the faces' knot lines are refused below C^2 by the definition's enclosure itself
+        // (`FEET_BOX_CONTINUITY`, for the base's second partials), and the leader's here
+        // below C^2, the definition being one order less smooth in `s` than its leader.
+        if let Some(def) = &self.def {
+            if lk >= 1 && continuity >= 1 {
+                return Err(refused(
+                    "a definition's box takes only the first-order bound",
+                ));
+            }
+            if lk >= 1 {
+                let Ok(face) = def.face.try_borrow() else {
+                    return Err(refused("a definition's face in use"));
+                };
+                let smooth = crate::blend::fillet_section::definition_box::leader_continuous_over(
+                    &face,
+                    n,
+                    [w0.x.lo, w0.x.hi, w0.y.lo, w0.y.hi],
+                    2,
+                )
+                .unwrap_or(false);
+                if !smooth {
+                    return Err(refused(
+                        "a definition's box across its leader's knot below C^2",
+                    ));
+                }
+            }
+        }
+        let by_definition = self.def.is_some();
         let dir = |knots: &[f64],
                    p: usize,
                    count: usize,
@@ -977,7 +1189,7 @@ impl NetSurface {
             let (a, b) = (lo.max(d0), hi.min(d1));
             let mut line_over = 0.0_f64;
             let mut past = None;
-            let need = continuity + lift;
+            let need = if by_definition { 0 } else { continuity + lift };
             if a <= b {
                 match knot_cuts(knots, p, count, a, b, need) {
                     Ok(cuts) => out.extend(cuts),
@@ -1016,7 +1228,13 @@ impl NetSurface {
             // (`past_one_low_line`), where the line is below the continuity asked for.
             // (A box's lower end on a knot line is already the next span's: its part starts
             // there.)
-            if self.offset.is_some() && a < b && b == hi && hi < d1 && knots.contains(&hi) {
+            if self.offset.is_some()
+                && !by_definition
+                && a < b
+                && b == hi
+                && hi < d1
+                && knots.contains(&hi)
+            {
                 let next = span(knots, p, count, hi);
                 if let Some(&(_, _, last)) = out.last().filter(|c| c.2 != next) {
                     if lift == 0 {
@@ -1045,6 +1263,10 @@ impl NetSurface {
         let (vs, over_v, past_v) = dir(&n.v, n.q, n.nv, w0.y.lo, w0.y.hi, self.ends.v)?;
         if past_u.is_some() && past_v.is_some() {
             return Err(refused("a box past knot lines in both directions"));
+        }
+        // (a definition is not continued past its blend's net, and has no parts past a line)
+        if by_definition && (over_u > 0.0 || over_v > 0.0 || past_u.is_some() || past_v.is_some()) {
+            return Err(refused("a definition's box past its net's end"));
         }
         let mut out: Option<Partials<Ivl>> = None;
         for &(a0, a1, ku) in &us {
@@ -3935,6 +4157,11 @@ fn bisection_residual(
     window: Option<[[f64; 2]; 2]>,
 ) -> Result<Option<f64>> {
     use crate::surface::surface::SurfaceKind;
+    // (#20432: an offset enclosed from its blend's definition, which the offset evaluates by
+    // ([`NetSurface::of_definition_offset`]), is enclosed as the surface itself)
+    if net.def.is_some() {
+        return Ok(Some(0.0));
+    }
     Ok(match (net.offset, surface.kind()) {
         (None, _) => return net_to_surface_bound_within(k, surface, &net.net, window),
         (Some(_), SurfaceKind::OffsetSurface(off)) => {
@@ -4410,6 +4637,41 @@ fn iso_row_gap_bound(
     worst.is_finite().then_some(worst)
 }
 
+/// A degree-one trim on an end row of a net with its original knots.
+/// `Nurbs::of` can group nearby knots. A row proof uses the stored basis, so that grouped
+/// net cannot stand in for the surface even if their probe points nearly agree.
+fn trim_on_exact_end_row(
+    k: &Kernel,
+    surface: &Surface,
+    wn: &NurbsCurve,
+    net: &Nurbs,
+) -> Result<bool> {
+    let [u0, v0, _, w0, u1, v1, _, w1] = wn.pw.as_slice() else {
+        return Ok(false);
+    };
+    let at_end = |a: &f64, b: &f64, knots: &[f64]| {
+        a == b && (knots.first() == Some(a) || knots.last() == Some(a))
+    };
+    let on_end =
+        wn.p == 1 && *w0 == 1.0 && *w1 == 1.0 && (at_end(v0, v1, &net.v) || at_end(u0, u1, &net.u));
+    if !on_end {
+        return Ok(false);
+    }
+    // (an error making the stored spline is no reason to fail the bound: the pair goes on to
+    // the existing bisection as on main, and only a cancellation passes up)
+    let spline = match crate::surface::surface::exact_pieces::exact_nurbs_surface(k, surface) {
+        Ok(spline) => spline,
+        Err(e) if e.is_cancelled() => return Err(e),
+        Err(_) => return Ok(false),
+    };
+    Ok(spline
+        .as_deref()
+        .and_then(|surface| surface.gw_nurb())
+        .is_some_and(|stored| {
+            stored.u_knots() == net.u.as_slice() && stored.v_knots() == net.v.as_slice()
+        }))
+}
+
 /// An upper bound on the speed `|r'|` of the polynomial B-spline with the control points `row`
 /// (every weight 1) of degree `p` over the knots `k`, whatever the knots' multiplicities, for
 /// [`iso_row_gap_bound`]: `r'` is the B-spline of degree `p - 1` with the control points
@@ -4789,18 +5051,28 @@ fn composed_trim_gap_bound(
         return Ok(None);
     };
     let [curve, trim] = &chains;
+    let [lo, hi] = range;
+    let same_ends = curve.first() == trim.first() && curve.last() == trim.last();
     let mut breaks: Vec<f64> = curve.iter().chain(trim).copied().collect();
+    if !same_ends {
+        breaks.push(lo);
+        breaks.push(hi);
+    }
     breaks.sort_by(f64::total_cmp);
     breaks.dedup();
-    let [lo, hi] = range;
     let mut worst = 0.0_f64;
     let mut any = false;
     for ends in breaks.windows(2) {
         let &[a, b] = ends else {
             return Ok(None);
         };
-        // (only the spans that meet `range`)
-        if !(a < hi && lo < b) {
+        // (for equal outer domains, keep the existing spans meeting `range`; for unequal domains
+        // that both cover `range`, evaluate only the clipped spans inside `[lo, hi]`)
+        if same_ends {
+            if !(a < hi && lo < b) {
+                continue;
+            }
+        } else if !(lo <= a && b <= hi) {
             continue;
         }
         k.check_cancelled(OP)?;
@@ -4817,8 +5089,8 @@ fn composed_trim_gap_bound(
 type BreakpointPair = [Vec<f64>; 2];
 
 /// The structure [`composed_trim_gap_bound`] asks of its data: the curve's breakpoints and
-/// the trim's, over the same range, and the net's distinct knots in `u` and `v`, or `None`
-/// where it does not apply.
+/// the trim's, sharing endpoints or both covering `[lo, hi]`, and the net's distinct knots in
+/// `u` and `v`, or `None` where it does not apply.
 fn composed_inputs(
     cn: &NurbsCurve,
     wn: &NurbsCurve,
@@ -4845,7 +5117,11 @@ fn composed_inputs(
         return None;
     }
     let (curve, trim) = (distinct_knots(&cn.u), distinct_knots(&wn.u));
-    if curve.first() != trim.first() || curve.last() != trim.last() {
+    let covers =
+        |b: &[f64]| matches!((b.first(), b.last()), (Some(&d0), Some(&d1)) if d0 <= lo && hi <= d1);
+    if (curve.first() != trim.first() || curve.last() != trim.last())
+        && !(covers(&curve) && covers(&trim))
+    {
         return None;
     }
     let positive = |pw: &[f64]| {
@@ -5114,6 +5390,7 @@ fn past_end_slack(tw: &[[Ivl; 3]], net: &Nurbs, [ku, kv]: &[Vec<f64>; 2]) -> Opt
         offset: None,
         far_from_origin: is_far_from_origin(net),
         memo: Box::default(),
+        def: None,
     };
     let w = V3 {
         x: u,
@@ -5606,7 +5883,11 @@ fn bisected_surface_gap_bound(
     // through that net, as [`point_face_gap_bound`] bounds a point against it
     let net = match NetSurface::of(k, surface, &feet)? {
         Some(net) => Some(net),
-        None if exact_offset => NetSurface::of_exact(k, surface, &feet)?,
+        None if exact_offset => match NetSurface::of_exact(k, surface, &feet)? {
+            Some(net) => Some(net),
+            // (#20432) an offset of a chamfer or a round evaluated by its definition
+            None => NetSurface::of_definition_offset(k, surface, &feet)?,
+        },
         None => None,
     };
     let Some(net) = net else {
@@ -5936,7 +6217,7 @@ pub(crate) fn correspondence(
     domain: &crate::geom::extent2d::Extent2d,
     curve: &BSplineCurve,
     range: [f64; 2],
-) -> Result<Option<(NetSurface, BSplineCurve)>> {
+) -> Result<Option<(NetSurface<'static>, BSplineCurve)>> {
     let Some((params, uvs)) = correspondence_samples(k, surface, domain, curve, range)? else {
         return Ok(None);
     };
@@ -6115,17 +6396,15 @@ pub(crate) enum PieceTarget<'a> {
 /// The NURBS data a curve evaluates over `[lo, hi]`, with the error bound of its points
 /// against the curve's own: the B-spline a B-spline, ellipse, circle, hyperbola or parabola
 /// evaluates (no error: it is that B-spline), and for a line the segment between its two
-/// computed end points, each within `e` per coordinate of the line's (so every point of the
-/// line over `[lo, hi]`, a convex combination of the exact ends, is within `sqrt(3) e <= 2 e`
-/// of the segment's point at that parameter). `None` for other kinds, a NURB that is not
+/// computed end points, within the bound of [`Line::segment_gap_over`] of the line at equal
+/// parameters. `None` for other kinds, a NURB that is not
 /// well formed, and a range outside the curve's domain.
 fn piece_nurbs(curve: &Curve, [lo, hi]: [f64; 2]) -> Option<(NurbsCurve, f64)> {
     use crate::curve::curve::p2::CurveKind;
     let (cn, err) = match curve.kind() {
         CurveKind::Line(l) => {
-            let [(p0, e0), (p1, e1)] =
-                l.segment_over(&crate::geom::extent1d::Extent1d::from_min_max(lo, hi))?;
-            let err = 2.0 * e0.max(e1);
+            let ([p0, p1], err) =
+                l.segment_gap_over(&crate::geom::extent1d::Extent1d::from_min_max(lo, hi))?;
             (
                 NurbsCurve {
                     p: 1,
@@ -6158,7 +6437,7 @@ fn interior_knots(cn: &NurbsCurve, lo: f64, hi: f64) -> Vec<f64> {
 /// curve parameter and the error bound of its points.
 enum Prepared {
     Point(V3<Ivl>),
-    Surface(NetSurface, [Point2; 2]),
+    Surface(NetSurface<'static>, [Point2; 2]),
     Curve(NurbsCurve, [f64; 2]),
 }
 
@@ -7143,7 +7422,7 @@ struct TrimPair {
     cn: NurbsCurve,
     c_slack: f64,
     wn: NurbsCurve,
-    net: NetSurface,
+    net: NetSurface<'static>,
     /// The digest of `net`'s net ([`net_digest`]), kept on the surface the net is read from
     /// ([`Surface::exact_net_digest`]); `None` for a kernel that keeps no memo.
     net_digest: Option<crate::geom::content::ContentId>,
@@ -7244,6 +7523,10 @@ impl TrimPair {
     /// within its slack of its data and the surface within `residual` of the net, so the moved
     /// pair's bisection, which adds its slack `2 g >= δc + δs + slack` and `residual`, bounds
     /// this pair's gap. This is [`moved_pair_data`]'s argument, with the move a translation.
+    /// For a fitted pair the bisection bounds `|c'(t) - n'(w(ψ(t)))|` over a correspondence `ψ`
+    /// it fits on the moved data; the inequality holds at `w(ψ(t))` as at `w(t)` (the trim
+    /// and its basis are this pair's), and the gap as sets is at most the distance under any
+    /// correspondence, so the moved pair's bound bounds this pair's gap as sets too.
     ///
     /// The grid makes the moved pair's data the same, bit for bit, for each translated copy of
     /// one pair: a translation rounds each control point by an ulp, far below `g`, so the
@@ -7336,11 +7619,48 @@ impl TrimPair {
                 offset: None,
                 far_from_origin,
                 memo: Box::default(),
+                def: None,
             },
             net_digest,
             grid_residual: Some(residual),
         })
     }
+}
+
+/// The surface and curve of a pair moved onto the grid ([`TrimPair::on_grid`]): its net and
+/// its curve data as a B-spline surface and curve, for the correspondence a fitted pair's
+/// bisection takes ([`reparametrisation`]); `None` where the data make none.
+fn grid_geometry(pair: &TrimPair) -> Option<(Surface, Curve)> {
+    use crate::nurbs::b_spline_surface::BSplineSurface;
+    use crate::nurbs::crv_basic::Curve as NurbCurve;
+    use crate::nurbs::math::CPoint;
+    use crate::nurbs::srf_basic::Surface as NurbSurface;
+    let point = |q: &[f64]| match *q {
+        [x, y, z, w] => Some(CPoint::new(x, y, z, w)),
+        _ => None,
+    };
+    let net = &pair.net.net;
+    let mut rows = Vec::new();
+    for i in 0..net.nu {
+        let mut row = Vec::new();
+        for j in 0..net.nv {
+            let at = i.checked_mul(net.nv)?.checked_add(j)?.checked_mul(4)?;
+            row.push(point(net.pw.get(at..at.checked_add(4)?)?)?);
+        }
+        rows.push(row);
+    }
+    let surface = NurbSurface::new(rows, net.p, net.q, net.u.clone(), net.v.clone()).ok()?;
+    let cn = &pair.cn;
+    let points = cn
+        .pw
+        .chunks_exact(4)
+        .map(point)
+        .collect::<Option<Vec<_>>>()?;
+    let curve = NurbCurve::new(points, cn.p, cn.u.clone()).ok()?;
+    Some((
+        Surface::from(BSplineSurface::from_nurb(surface, false)),
+        Curve::from(BSplineCurve::from_nurb(curve, 3, false)),
+    ))
 }
 
 /// Not upstream (#29348): the grid step [`TrimPair::on_grid`] rounds a pair onto for a bound
@@ -7544,7 +7864,7 @@ impl MovedTrimPair {
             any_within_enough,
             false,
             true,
-            false,
+            true,
             &self.before,
         )
     }
@@ -8068,6 +8388,20 @@ fn bound_trim_pair(
     // every trim of every earlier hole: a countersink's cone rims were bisected on both moves
     // of each later boolean, and every other trim's structured bound was worked out again.
     // A bound read back runs no bisection and counts none.)
+    // A sweep's boundary row may have the edge's own parameter and simple interior knots.
+    // Use the same proof near the origin for the stitch's leaping cover and the capped
+    // verdict queries. Keep the existing fitted answer for uncapped callers that compare
+    // the sizes of bounds within the cutoff, such as ranking a refitted trim. Whether the
+    // surface may take that proof is worked out before the memo is read and is part of its
+    // key: a surface whose stored knots [`Nurbs::of`] groups shares its net with the one
+    // stored with the grouped knots, and does not read back that surface's end-row proof.
+    let far = fitted && any_within_enough && (net.far_from_origin || curve_is_far_from_origin(cn));
+    let end_row = enough.is_finite()
+        && fitted
+        && any_within_enough
+        && !far
+        && (leap || verdict || enough == over)
+        && trim_on_exact_end_row(k, surface, wn, &net.net)?;
     let memo_key = if k.memoize_curve_caches {
         PairEvaluation::of(surface, curve, uv).and_then(|evaluation| {
             trim_bound_key(
@@ -8083,6 +8417,7 @@ fn bound_trim_pair(
                 any_within_enough,
                 leap,
                 verdict,
+                end_row,
                 evaluation,
             )
         })
@@ -8123,12 +8458,26 @@ fn bound_trim_pair(
         // covers end rows/columns of higher-degree nets such as ball patches and spheres as
         // well as sub-interval lines; only used when the caller treats all bounds <= `enough`
         // identically so exact bound values for other callers stay bit-for-bit unchanged.)
-        if fitted && any_within_enough && (net.far_from_origin || curve_is_far_from_origin(cn)) {
-            if let Some(bound) =
-                structured_pair_bound(k, cn, c_slack, wn, net, range, true, || {
-                    Ok(Some(to_surface))
-                })?
-            {
+        // (the end row's proof where `end_row` above allows it)
+        let cover_end_row = end_row && structured.is_none();
+        if far || cover_end_row {
+            if cover_end_row {
+                k.check_cancelled(OP)?;
+            }
+            // (main takes this bound near the origin only for the end row, and an error there
+            // goes on to the row piece's bound and the bisection as on main; a cancellation,
+            // and every error of the far-from-origin bound main already took, passes up)
+            let bound = match structured_pair_bound(k, cn, c_slack, wn, net, range, true, || {
+                Ok(Some(to_surface))
+            }) {
+                Ok(bound) => bound,
+                Err(e) if cover_end_row && !e.is_cancelled() => None,
+                Err(e) => return Err(e),
+            };
+            if cover_end_row {
+                k.check_cancelled(OP)?;
+            }
+            if let Some(bound) = bound {
                 if meets(bound) {
                     return finish(memo_key, TrimBoundOutcome::Proved(bound));
                 }
@@ -8162,8 +8511,12 @@ fn bound_trim_pair(
     // proof back from the moved pair's key. A Join of a moved copy proves each trim the copy
     // carries, and each copy's exact bits are new. The moved pair's bound is taken where it
     // is within `enough` and `over`; elsewhere this pair is bisected as before. Both depend
-    // only on this pair's data.)
-    if !fitted && enough.is_finite() {
+    // only on this pair's data. A fitted pair is moved the same way: the moved pair's
+    // bisection bounds `|c'(t) - n'(w(ψ(t)))|` for the correspondence `ψ` it fits, and any
+    // correspondence bounds the gap as sets, so the same `ψ` with [`TrimPair::on_grid`]'s
+    // pointwise argument bounds this pair's. A screw sweep's turns are translated copies whose
+    // flank trims the stitch fits, and each turn bisected its own: a fine thread's 21 turns.)
+    if enough.is_finite() {
         if let Some(moved) = pair.on_grid(enough, to_surface) {
             let outcome = bound_trim_pair(
                 k,
@@ -8290,7 +8643,17 @@ fn bound_trim_pair(
     }
     let psi = if fitted {
         let knots: Vec<f64> = cn.u.iter().chain(wn.u.iter()).copied().collect();
-        let Some(psi) = reparametrisation(k, surface, curve, uv, range, &knots, floor)? else {
+        // (a pair moved onto the grid fits its correspondence on its own data, so the bound
+        // depends on the moved pair alone, as its memo key does: each translated copy then has
+        // the bound the first copy proved, kept or not)
+        let found = match pair.grid_residual.map(|_| grid_geometry(pair)) {
+            Some(Some((moved_surface, moved_curve))) => {
+                reparametrisation(k, &moved_surface, &moved_curve, uv, range, &knots, floor)?
+            }
+            Some(None) => None,
+            None => reparametrisation(k, surface, curve, uv, range, &knots, floor)?,
+        };
+        let Some(psi) = found else {
             return finish(memo_key, TrimBoundOutcome::Unproved);
         };
         psi
@@ -12385,6 +12748,7 @@ mod tests {
             offset: None,
             far_from_origin: is_far_from_origin(net),
             memo: Box::default(),
+            def: None,
         };
         let mid = |v: V3<Ivl>| crate::math::Vec3::new(v.x.mid(), v.y.mid(), v.z.mid());
         let mut worst = 0.0_f64;
@@ -12818,6 +13182,112 @@ mod tests {
         let short = chain(&[0.0, 0.9], &[trim_at(0.0, 0.0), trim_at(0.9, 0.0)]);
         let g = composed_trim_gap_bound(&k, &curve, &short, &plane, range).unwrap();
         assert_eq!(g, None);
+    }
+
+    #[test]
+    fn composed_trim_gap_bound_covers_unequal_domains_over_shared_range() {
+        let k = Kernel::default();
+        let chain = |ts: &[f64], pts: &[[f64; 4]]| {
+            let mut u = vec![ts[0]];
+            u.extend_from_slice(ts);
+            u.push(ts[ts.len() - 1]);
+            let mut pw = Vec::with_capacity(4 * pts.len());
+            for p in pts {
+                pw.extend_from_slice(p);
+            }
+            NurbsCurve {
+                p: 1,
+                n: pts.len(),
+                u,
+                pw,
+            }
+        };
+        let plane = Nurbs {
+            p: 1,
+            q: 1,
+            nu: 2,
+            nv: 2,
+            u: vec![0.0, 0.0, 10.0, 10.0],
+            v: vec![0.0, 0.0, 10.0, 10.0],
+            pw: vec![
+                0.0, 0.0, 0.0, 1.0, //
+                0.0, 10.0, 0.0, 1.0, //
+                0.0, 0.0, 10.0, 1.0, //
+                0.0, 10.0, 10.0, 1.0, //
+            ],
+        };
+        // Multi-span chains with unequal outer endpoints crossing interior knots, plus a
+        // range `[0.15, 0.85]` strictly inside both spans.
+        let z_of = |t: f64| 1.0 + 4.0 * t;
+        let curve = chain(
+            &[0.0, 0.5, 1.0],
+            &[
+                [0.0, 1.5, z_of(0.0), 1.0], // 0.5 away from trim's v=1.0 outside range
+                [0.0, 1.0, z_of(0.5), 1.0],
+                [0.0, 1.0, z_of(1.0), 1.0],
+            ],
+        );
+        let trim_exact = chain(
+            &[0.1, 0.4, 0.9],
+            &[0.1, 0.4, 0.9].map(|t| [z_of(t), 1.0, 0.0, 1.0]),
+        );
+        let sub = [0.15, 0.85];
+        let g = composed_trim_gap_bound(&k, &curve, &trim_exact, &plane, sub)
+            .unwrap()
+            .expect("both chains cover [0.15, 0.85]");
+        let seen = sampled_data_gap(&curve, &trim_exact, &plane, sub, 500);
+        // At t = 0.15 the curve's linear y interpolates 1.5 -> 1.0 across [0, 0.5]:
+        // y(0.15) = 1.35, so the gap over [0.15, 0.85] is 0.35 (not 0.5 from t = 0).
+        assert!(
+            g >= seen && (0.35 - 1e-9..=0.35 + 1e-9).contains(&g),
+            "{g:e} against {seen:e}"
+        );
+        // Reject when either chain fails to cover the requested range.
+        assert_eq!(
+            composed_trim_gap_bound(&k, &curve, &trim_exact, &plane, [0.05, 0.85]).unwrap(),
+            None
+        );
+        assert_eq!(
+            composed_trim_gap_bound(&k, &curve, &trim_exact, &plane, [0.15, 0.95]).unwrap(),
+            None
+        );
+
+        // Partial rational quadratic quarter-circle arc on [0, 1], with its UV trim clipped
+        // to [0, 0.7] and exact endpoints matching on `plane` (z = u, y = v).
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let arc_pts = [
+            [0.0, 1.0, 2.0, 1.0],
+            [0.0, 2.0 * w, 2.0 * w, w],
+            [0.0, 2.0, 1.0, 1.0],
+        ];
+        let arc = NurbsCurve {
+            p: 2,
+            n: 3,
+            u: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            pw: arc_pts.iter().flatten().copied().collect(),
+        };
+        let s = 0.7;
+        let lerp = |a: [f64; 4], b: [f64; 4]| [0, 1, 2, 3].map(|i| (1.0 - s) * a[i] + s * b[i]);
+        let q0 = arc_pts[0];
+        let q1 = lerp(arc_pts[0], arc_pts[1]);
+        let r1 = lerp(arc_pts[1], arc_pts[2]);
+        let q2 = lerp(q1, r1);
+        let to_uv = |p: [f64; 4]| [p[2], p[1], 0.0, p[3]];
+        let trim_arc = NurbsCurve {
+            p: 2,
+            n: 3,
+            u: vec![0.0, 0.0, 0.0, s, s, s],
+            pw: [to_uv(q0), to_uv(q1), to_uv(q2)]
+                .iter()
+                .flatten()
+                .copied()
+                .collect(),
+        };
+        let ga = composed_trim_gap_bound(&k, &arc, &trim_arc, &plane, [0.0, s])
+            .unwrap()
+            .expect("clipped rational arc should be bounded");
+        let seen_a = sampled_data_gap(&arc, &trim_arc, &plane, [0.0, s], 500);
+        assert!(ga >= seen_a && ga <= 1e-12, "{ga:e} against {seen_a:e}");
     }
 
     /// #20373: the extrudes' other side trims run against the side's `u` (from its end to an
@@ -13406,6 +13876,98 @@ mod tests {
         }
     }
 
+    /// A translated copy of a fitted trim pair (a trim that runs along its edge on a
+    /// correspondence of its own, as the stitch fits one) reads back the bound proved for the
+    /// pair, with no bisection of its own, as a same-parameter pair's copy does (#29348). The
+    /// pair is the one above, bounded as a fitted pair: its copies moved by `(0.1, 46.3, -7.7)`
+    /// and by `(0, 46, 0)` are bounded at the first bound bit for bit, on a fresh kernel and on
+    /// one that keeps no memo alike, and a rail a hundredth off the row is still turned away.
+    #[test]
+    fn a_translated_copy_of_a_fitted_trim_reads_back_its_proof_without_bisecting() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+        let (_, _, row, u) = loft_wall([0.25, 0.625]);
+        let pair = |t: [f64; 3], lift: f64| {
+            let net: Vec<Vec<CPoint>> = row
+                .iter()
+                .map(|p| {
+                    (0..3)
+                        .map(|j| {
+                            let (dy, dz) = (f64::from(j), f64::from(j * j));
+                            CPoint::new(p.x + t[0], p.y + dy + t[1], p.z + dz + t[2], 1.0)
+                        })
+                        .collect()
+                })
+                .collect();
+            let s =
+                NurbSurface::new(net, 3, 2, u.clone(), vec![3.0, 3.0, 3.0, 5.0, 5.0, 5.0]).unwrap();
+            let s = Surface::from(BSplineSurface::from_nurb(s, false));
+            let top: Vec<CPoint> = row
+                .iter()
+                .map(|p| CPoint::new(p.x + t[0], p.y + 2.0 + t[1], p.z + 4.0 + lift + t[2], 1.0))
+                .collect();
+            (s, cubic(top, u.clone()))
+        };
+        let drifting = uv_segment([0.0, 5.0], [1.0, 5.0 - 1e-9]);
+        let gate = |k: &Kernel, s: &Surface, rail: &Curve| {
+            trim_image_gap_bound_within(
+                k,
+                s,
+                rail,
+                &drifting,
+                [0.0, 1.0],
+                1e-8,
+                [1e-5, 1e-5],
+                Some(MAX_PIECES),
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let k = Kernel::default();
+        let (s, rail) = pair([0.0; 3], 0.0);
+        let before = k.work_counters.fitted_trim_bisections();
+        let first = gate(&k, &s, &rail);
+        assert!(
+            k.work_counters.fitted_trim_bisections() > before,
+            "the pair was proved without a bisection ({first:e}): the test proves nothing"
+        );
+        assert!(first <= 1e-5, "{first:e}");
+        for t in [[0.1, 46.3, -7.7], [0.0, 46.0, 0.0]] {
+            let (s, rail) = pair(t, 0.0);
+            let before = k.work_counters.fitted_trim_bisections();
+            let copy = gate(&k, &s, &rail);
+            assert_eq!(
+                k.work_counters.fitted_trim_bisections(),
+                before,
+                "the copy moved by {t:?} was bisected ({copy:e})"
+            );
+            assert_eq!(
+                copy.to_bits(),
+                first.to_bits(),
+                "{t:?}: {copy:e} against {first:e}"
+            );
+            assert_eq!(
+                gate(&Kernel::default(), &s, &rail).to_bits(),
+                copy.to_bits()
+            );
+            // (and on a kernel that keeps no memo: the memo changes the work, not the bound)
+            let unkept = Kernel {
+                memoize_curve_caches: false,
+                ..Kernel::default()
+            };
+            assert_eq!(
+                gate(&unkept, &s, &rail).to_bits(),
+                copy.to_bits(),
+                "{t:?} with no memo"
+            );
+        }
+        // (a rail a hundredth above the row is that far from the surface on every copy)
+        for t in [[0.0; 3], [0.1, 46.3, -7.7]] {
+            let (s, rail) = pair(t, 1e-2);
+            assert!(gate(&k, &s, &rail) > 1e-5, "{t:?}");
+        }
+    }
+
     /// #22273: a circle split into pieces, as a boolean splits a cylinder's end circle where it
     /// meets the other operand, keeps the structure of the piece of its cylinder's end row each
     /// piece lies on, not of the whole row. Each piece's trim, the iso line along its piece of
@@ -13667,6 +14229,194 @@ mod tests {
         assert!(sampled > 1e-5, "{sampled:e}");
         let g = bound(&slid);
         assert!(g >= sampled, "{g:e} under the sampled {sampled:e}");
+    }
+
+    #[test]
+    fn a_sweep_end_row_proves_the_trim_image_gap_without_bisection() {
+        assert_sweep_end_row_proof(5);
+        assert_sweep_end_row_proof(1);
+    }
+
+    fn assert_sweep_end_row_proof(transverse_degree: usize) {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+
+        let k = Kernel::default();
+        let range = [0.0, 1.0];
+        let tol = 1e-5;
+        let gap = 1.0 / 1_048_576.0;
+        let row = [
+            (0.0, 0.0),
+            (0.125, 0.5),
+            (0.5, 0.75),
+            (0.875, 0.5),
+            (1.0, 0.0),
+        ];
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0];
+        let net = row
+            .iter()
+            .map(|&(x, z)| {
+                (0..=transverse_degree)
+                    .map(|i| {
+                        let y = i as f64 / transverse_degree as f64;
+                        CPoint::new(x, y, z + y * y, 1.0)
+                    })
+                    .collect()
+            })
+            .collect();
+        let order = transverse_degree + 1;
+        let transverse_knots = [vec![0.0; order], vec![1.0; order]].concat();
+        let surface = Surface::from(BSplineSurface::from_nurb(
+            NurbSurface::new(net, 3, transverse_degree, knots.clone(), transverse_knots).unwrap(),
+            false,
+        ));
+        // At v = 0 the row has the edge's own basis. The edge is its translation by
+        // (0, gap, 0), so the gap is exactly gap at equal parameters and as sets.
+        let edge = Curve::from(BSplineCurve::from_nurb(
+            NurbCurve::new(
+                row.map(|(x, z)| CPoint::new(x, gap, z, 1.0)).to_vec(),
+                3,
+                knots,
+            )
+            .unwrap(),
+            3,
+            false,
+        ));
+        let trim = Curve::from(BSplineCurve::from_nurb(
+            NurbCurve::new(
+                vec![
+                    CPoint::new(0.0, 0.0, 0.0, 1.0),
+                    CPoint::new(1.0, 0.0, 0.0, 1.0),
+                ],
+                1,
+                vec![0.0, 0.0, 1.0, 1.0],
+            )
+            .unwrap(),
+            2,
+            false,
+        ));
+        // The first stitch cover uses the edge tolerance as its target and can leap over
+        // the finer bisection. It can still prove a trim whose gap is above that target.
+        let bound = trim_image_gap_bound_within_any(
+            &k,
+            &surface,
+            &edge,
+            &trim,
+            range,
+            1e-8,
+            [tol, f64::INFINITY],
+            None,
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(k.work_counters.fitted_trim_bisections(), 0);
+        assert!((gap..=gap + 1e-12).contains(&bound), "{bound:e}");
+    }
+
+    /// #35880 review: two surfaces with one control net whose stored `u` knots differ by
+    /// `2^-45` at a double interior knot. Both borrow their NURB, so `from_nurb` keeps the
+    /// knots as given (an owned NURB has close knots made equal). [`Nurbs::of`] groups knots
+    /// within the scaled zero, so both give the same net, but only `exact`, stored with the
+    /// net's own knots, may use
+    /// the end-row proof ([`trim_on_exact_end_row`]). `grouped` alone is bisected. Asked after
+    /// `exact`, it gets the bound it gets on a fresh kernel, bit for bit, and runs the same
+    /// bisections.
+    #[test]
+    fn a_grouped_net_does_not_read_back_its_twins_end_row_proof() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+
+        let range = [0.0, 1.0];
+        let gap = 1.0 / 1_048_576.0;
+        let row = [
+            (0.0, 0.0),
+            (0.125, 0.5),
+            (0.375, 0.75),
+            (0.625, 0.75),
+            (0.875, 0.5),
+            (1.0, 0.0),
+        ];
+        let knots = |second: f64| vec![0.0, 0.0, 0.0, 0.0, 0.5, second, 1.0, 1.0, 1.0, 1.0];
+        let surface = |second: f64| {
+            let net = row
+                .iter()
+                .map(|&(x, z)| {
+                    [0.0, 1.0]
+                        .iter()
+                        .map(|&y| CPoint::new(x, y, z + y * y, 1.0))
+                        .collect()
+                })
+                .collect();
+            BSplineSurface::from_nurb(
+                NurbSurface::new(net, 3, 1, knots(second), vec![0.0, 0.0, 1.0, 1.0]).unwrap(),
+                true,
+            )
+        };
+        let (exact, grouped) = (surface(0.5), surface(0.5 + 1.0 / 35_184_372_088_832.0));
+        let stored = |s: &BSplineSurface| s.gw_nurb().map(|n| n.u_knots().to_vec());
+        assert_ne!(stored(&exact), stored(&grouped));
+        assert_eq!(Nurbs::of(&exact).unwrap(), Nurbs::of(&grouped).unwrap());
+        let (exact, grouped) = (Surface::from(exact), Surface::from(grouped));
+        let edge = Curve::from(BSplineCurve::from_nurb(
+            NurbCurve::new(
+                row.map(|(x, z)| CPoint::new(x, gap, z, 1.0)).to_vec(),
+                3,
+                knots(0.5),
+            )
+            .unwrap(),
+            3,
+            false,
+        ));
+        let trim = Curve::from(BSplineCurve::from_nurb(
+            NurbCurve::new(
+                vec![
+                    CPoint::new(0.0, 0.0, 0.0, 1.0),
+                    CPoint::new(1.0, 0.0, 0.0, 1.0),
+                ],
+                1,
+                vec![0.0, 0.0, 1.0, 1.0],
+            )
+            .unwrap(),
+            2,
+            false,
+        ));
+        let bound = |k: &Kernel, surface: &Surface| {
+            let before = k.work_counters.fitted_trim_bisections();
+            let bound = trim_image_gap_bound_within_any(
+                k,
+                surface,
+                &edge,
+                &trim,
+                range,
+                1e-8,
+                [1e-5, f64::INFINITY],
+                None,
+                true,
+            )
+            .unwrap();
+            (
+                bound.map(f64::to_bits),
+                k.work_counters.fitted_trim_bisections() - before,
+            )
+        };
+        let alone = bound(&Kernel::default(), &grouped);
+        let k = Kernel::default();
+        let proved = bound(&k, &exact);
+        assert_eq!(proved.1, 0, "the end-row proof bisected");
+        assert!(
+            alone.1 > 0,
+            "the grouped surface was proved without bisection"
+        );
+        assert!(
+            alone.0.is_some_and(|bits| f64::from_bits(bits) >= gap),
+            "{alone:?}"
+        );
+        assert_eq!(
+            bound(&k, &grouped),
+            alone,
+            "the grouped net read back the twin's proof"
+        );
     }
 
     #[test]
@@ -15106,6 +15856,75 @@ mod tests {
         assert!(past > 5 && within > 5, "{past} past, {within} within");
         assert_eq!(pieces[1], 0, "pieces before {}", pieces[0]);
         assert!(pieces[0] > 0);
+    }
+
+    #[test]
+    fn bound_before_past_over_returns_exceeds_without_bisecting() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::math::Vec3;
+        use crate::nurbs::b_spline_surface::SurfParamType;
+        use crate::surface::sphere::Sphere;
+
+        let k = Kernel::default();
+        let place = Axis2Placement::new(Point3::new(0.0, 0.0, 0.0), Vec3::X, Vec3::Y);
+        let sphere = Sphere::create_canonical(&k, &place, 4.0).unwrap();
+        let curve = sphere
+            .create_iso_parametric_curve(&k, SurfParamType::V, 0.5, None, true)
+            .unwrap()
+            .curve;
+        let surface = Surface::from(sphere);
+        let points = [[0.0, 0.5], [0.5, 0.5 + 1e-4], [1.0, 0.5]];
+        let uv = Curve::from(
+            BSplineCurve::from_data(
+                2,
+                2,
+                5,
+                2,
+                &points.map(|[u, v]| CPoint::new(u, v, 0.0, NOW)),
+                &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            )
+            .unwrap(),
+        );
+        let id = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let moved = moved_pair_data(
+            &k,
+            (&surface, &curve, &uv),
+            (&surface, &curve, &uv),
+            [0.0, 1.0],
+            id,
+        )
+        .unwrap()
+        .expect("sphere iso trim yields moved pair");
+        // Strictly past `over = 1e-7`: early-exits with `ExceedsOver` and zero bisection pieces.
+        let k_past = Kernel::default();
+        let out = moved
+            .bound_before(
+                &k_past,
+                &surface,
+                &curve,
+                &uv,
+                1e-9,
+                [1e-7, 1e-7],
+                Some(128),
+                true,
+            )
+            .unwrap();
+        assert_eq!(out, TrimBoundOutcome::ExceedsOver);
+        assert_eq!(k_past.work_counters.move_trim_bisection_pieces(), 0);
+        // Well within `over = 1e-2`: still matches `trim_image_gap_bound_within_any`.
+        let k_in = Kernel::default();
+        let within = moved
+            .bound_before(&k_in, &surface, &curve, &uv, 1e-9, [1e-2, 1e-2], None, true)
+            .unwrap();
+        assert!(
+            matches!(within, TrimBoundOutcome::Proved(b) if b <= 1e-2),
+            "{within:?}"
+        );
     }
 
     /// [`gap_shown_past`] polls the kernel's cancel token before each parameter it looks at, and

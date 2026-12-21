@@ -875,6 +875,9 @@ fn a_round_origin_saved_without_an_end_takes_the_end_it_took_before() {
         for (name, want) in [("High", high), ("Low", Some(low))] {
             let Some((o, z)) = want else { continue };
             let got = origin_frame(&s, name);
+            // Exact rims determine the end, but evaluating the axis and applying
+            // the frame can round its coordinates. Keep the original geometric
+            // comparison rather than requiring bitwise equality to integer inputs.
             assert!(got.is_some_and(|(go, gz)| near(go, o) && near(gz, z)), "T = {t}, {name}: {got:?}, expected {o:?} {z:?}");
         }
     }
@@ -1696,6 +1699,27 @@ fn between_faces_on_a_prisms_ends_sits_at_their_centre() {
     assert!(near(Vec3::new(m[3][0], m[3][1], m[3][2]), Vec3::new(314.0, 12.0, 2.0)), "{m:?}");
 }
 
+/// A long prism whose far end leans 8e-10 rad off parallel to the near one, as an imported
+/// part's can, still offers its ends' centre: recognising the ends keeps the angular window it
+/// had. Center itself takes the walls as parallel within 1e-9 (`construct::midway`), but over
+/// the bar's 50 m that lean moves the far end 4e-5 mm, past the 1e-5 length tolerance the
+/// kernel now pairs a flat wall by, so the ends were no longer recognised.
+#[test]
+fn between_faces_on_a_slightly_leaning_prisms_ends_sits_at_their_centre() {
+    let mut s = slot();
+    run(&mut s, "component.create", json!({"name": "Bar"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+    // 1000 wide: the far end runs 1000 * 8e-10 = 8e-7 further out at its top.
+    let lean = 1000.0 * 8e-10;
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [50000, 0], [50000.0 + lean, 1000], [0, 1000]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Profile", "distance": 10}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let origin =
+        s.joint_origin_for_alignment(&json!({"occurrence": "Bar:1", "faces": [[0, 500, 5], [50000.0 + lean / 2.0, 500, 5]]})).expect("origin");
+    assert!(matches!(origin.snap, Snap::BetweenFaces { snap: Some(_), .. }), "{:?}", origin.snap);
+}
+
 /// What the rule does not take is refused, with the design left as it was.
 #[test]
 fn center_rule_refuses_what_it_does_not_take() {
@@ -1957,4 +1981,62 @@ fn a_circle_picked_on_the_rim_with_z_is_the_holes_centre_and_follows_it() {
         }
         assert!(near(place(&s, "Pin", Vec3::new(100.0, 20.0, 0.0)), Vec3::new(hx, 20.0, 10.0)), "HX {hx}: the pin sits on the hole");
     }
+}
+
+/// A plate grounded in the design and a block mated to the plate's top face.
+fn mated_plate_and_block() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 100, "width": 100, "height": 10, "corner": [0, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [30, 40, 50]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let plate = occ(&s, "Plate");
+    run(&mut s, "occurrence.ground", json!({"occurrence": plate, "grounded": true}));
+    let mate = json!({"type": "mate", "a": {"occurrence": "Plate", "face": [5, 5, 10]}, "b": {"occurrence": "Block", "face": [31, 41, 50]}});
+    run(&mut s, "assembly.constraint.create", mate);
+    s
+}
+
+/// Deleting the feature that made a face a mate holds leaves the mate in the design, unable to
+/// solve. `timeline.delete` and `selection.delete` (also as a dry run) name it, as they name the
+/// features left failing; a delete that breaks no mate says nothing about mates.
+#[test]
+fn deleting_the_feature_behind_a_mates_face_names_the_mate_left_failing() {
+    let mut s = mated_plate_and_block();
+    let plate_box = s.doc.find_feature("Box1").unwrap().id;
+    let block_box = s.doc.find_feature("Box2").unwrap().id;
+    let name = |r: &Value, key: &str| r[key].as_array().map(|a| a.iter().map(|j| j["name"].as_str().unwrap().to_string()).collect::<Vec<_>>());
+
+    let dry = run(&mut s, "selection.delete", json!({"items": [{"type": "feature", "id": plate_box}], "dry_run": true}));
+    assert_eq!(dry["would_fail_joints"], json!(["Mate1"]), "{dry}");
+    let done = run(&mut s, "selection.delete", json!({"items": [{"type": "feature", "id": plate_box}]}));
+    assert_eq!(done["would_fail_joints"], json!(["Mate1"]), "{done}");
+    run(&mut s, "edit.undo", json!({}));
+
+    let r = run(&mut s, "timeline.delete", json!({"feature": plate_box}));
+    assert_eq!(name(&r, "failing_joints"), Some(vec!["Mate1".to_string()]), "{r}");
+    assert!(r["failing_joints"][0]["why"].as_str().is_some_and(|w| w.contains("no longer exists")), "{r}");
+    // The reply says what `joint.solve` says, and the mate is still there.
+    let solved = run(&mut s, "joint.solve", json!({"quiet": true}));
+    assert_eq!(solved["errors"][0]["name"], "Mate1", "{solved}");
+    assert_eq!(s.doc.assembly.joints.len(), 1);
+    // A mate that already failed is not named again by the next delete.
+    let again = run(&mut s, "timeline.delete", json!({"feature": block_box}));
+    assert!(again.get("failing_joints").is_none(), "{again}");
+}
+
+/// A delete that leaves every mate working names none.
+#[test]
+fn a_delete_that_breaks_no_mate_names_none() {
+    let mut s = mated_plate_and_block();
+    run(&mut s, "component.activate", json!({"component": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [200, 200, 200], "operation": "new", "body_name": "Spare"}));
+    let spare = s.doc.find_feature("Box3").unwrap().id;
+    let r = run(&mut s, "timeline.delete", json!({"feature": spare}));
+    assert!(r.get("failing_joints").is_none(), "{r}");
+    run(&mut s, "edit.undo", json!({}));
+    let r = run(&mut s, "selection.delete", json!({"items": [{"type": "feature", "id": spare}]}));
+    assert!(r.get("would_fail_joints").is_none(), "{r}");
 }

@@ -2770,6 +2770,23 @@ fn a_screen_frame_is_at_most_the_declared_size_with_four_bytes_a_pixel() {
 }
 
 #[test]
+fn panel_toolbar_enabled_flags_validate_and_round_trip() {
+    for enabled in [json!(true), json!(false), json!({"bind": "/picked"}), json!({"bind": "bad"})] {
+        let mut value = panel_manifest();
+        value["runtime"]["ui"]["panels"][0]["layout"]["nodes"][0]["widget"] =
+            json!({"toolbar": [{"label": "Make", "entry": "make", "enabled": enabled}]});
+        let parsed = parse(&value).unwrap();
+        let ui = parsed.runtime.unwrap().ui.unwrap();
+        let encoded = serde_json::to_value(&ui).unwrap();
+        assert_eq!(encoded["panels"][0]["layout"]["nodes"][0]["widget"]["toolbar"][0]["enabled"], enabled);
+        assert_eq!(serde_json::from_value::<ui::Declarations>(encoded).unwrap(), ui);
+    }
+    let old = parse(&panel_manifest()).unwrap().runtime.unwrap().ui.unwrap();
+    let encoded = serde_json::to_value(old).unwrap();
+    assert!(encoded["panels"][0]["layout"]["nodes"][0]["widget"]["button"].get("enabled").is_none());
+}
+
+#[test]
 fn panel_icons_collect_svg_paths_and_allow_up_to_package_path_limit() {
     let long_svg = format!("icons/{}.svg", "a".repeat(118));
     assert_eq!(long_svg.len(), 128);
@@ -2804,4 +2821,43 @@ fn panel_icons_collect_svg_paths_and_allow_up_to_package_path_limit() {
             ("runtime.ui.panels.ops.layout.nodes.2.widget.button.icon".into(), long_svg),
         ]
     );
+}
+
+#[test]
+fn entry_review_metadata_is_optional_bounded_and_round_trips() {
+    let mut value = manifest();
+    let legacy = parse(&value).unwrap().runtime.unwrap().entries.remove(0);
+    assert!(legacy.title.is_none());
+    assert!(legacy.description.is_none());
+    for (field, cap) in [("title", 80), ("description", 240)] {
+        value["runtime"]["entries"] = json!([{"name":"make"}]);
+        value["runtime"]["entries"][0][field] = json!("é".repeat(cap));
+        let entry = parse(&value).unwrap().runtime.unwrap().entries.remove(0);
+        let encoded = serde_json::to_value(&entry).unwrap();
+        assert_eq!(encoded[field], "é".repeat(cap));
+        let decoded: Entry = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.title, entry.title);
+        assert_eq!(decoded.description, entry.description);
+        for bad in ["a".repeat(cap + 1), "bad\u{0000}text".into(), "bad\ntext".into()] {
+            value["runtime"]["entries"][0][field] = json!(bad);
+            assert!(parse(&value).is_err(), "{field}");
+        }
+    }
+    value["runtime"]["entries"] = json!([{"name":"make","title":"  Make a part  ","description":" Summary "}]);
+    let entry = parse(&value).unwrap().runtime.unwrap().entries.remove(0);
+    assert_eq!(entry.title.as_deref(), Some("Make a part"));
+    assert_eq!(entry.description.as_deref(), Some("Summary"));
+    value["runtime"]["entries"][0]["title"] = json!("   ");
+    assert!(parse(&value).is_err());
+    // Only invisible characters: the review would show a blank label instead of the id.
+    for invisible in ["\u{200B}", "\u{200D}\u{FEFF}", "\u{00AD}\u{2060}", "\u{3164}"] {
+        value["runtime"]["entries"][0]["title"] = json!(invisible);
+        assert!(parse(&value).is_err(), "{invisible:?} has no visible text");
+    }
+    value["runtime"]["entries"][0]["title"] = json!("\u{200B}Make");
+    assert!(parse(&value).is_ok(), "an invisible character beside visible text is kept");
+    let schema = schemars::schema_for!(Manifest).to_value();
+    let declared = &schema["$defs"]["DeclaredEntry"]["properties"];
+    assert!(declared.get("title").is_some());
+    assert!(declared.get("description").is_some());
 }

@@ -138,6 +138,27 @@ fn a_feature_name_two_features_share_marks_neither() {
     assert_eq!(m["anchor"]["feature"], b, "{m}");
 }
 
+/// A markup on a feature or a component is listed under its name now, not the one it had when it
+/// was marked, also once the feature is deleted.
+#[test]
+fn a_markup_names_a_renamed_feature_or_component_by_its_name_now() {
+    let (mut s, _dir) = session("renamed-names");
+    let part = run(&mut s, "component.create", json!({"name": "Old part"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "name": "Boss"}));
+    let occurrence = s.doc.occurrences[0].id;
+    run(&mut s, "markup.add", json!({"occurrence": [occurrence], "text": "part"}));
+    run(&mut s, "markup.add", json!({"feature": "Boss", "text": "feature"}));
+    run(&mut s, "component.rename", json!({"component": part["component"], "name": "Bracket"}));
+    run(&mut s, "timeline.rename", json!({"feature": "Boss", "name": "Nub"}));
+    let names = |s: &mut Session| listed(s).iter().map(|m| m["anchor"]["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(names(&mut s), [s.doc.occurrences[0].name.clone(), "Nub".to_string()]);
+    assert!(s.doc.occurrences[0].name.starts_with("Bracket"));
+
+    run(&mut s, "timeline.delete", json!({"feature": "Nub"}));
+    assert_eq!(names(&mut s)[1], "Nub");
+    assert_eq!(listed(&mut s)[1]["found"]["why"], json!("the feature `Nub` was deleted"));
+}
+
 #[test]
 fn an_edge_named_without_a_point_is_marked_at_a_point_on_it() {
     let (mut s, _dir) = session("edge-point");
