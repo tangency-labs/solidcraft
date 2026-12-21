@@ -79,7 +79,9 @@ use solidcore::blend::fillet_section::section::GN_THUMBWEIGHT_EQUAL_AREA;
 use solidcore::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
 use solidcore::blend::fillet_solver::p5::is_concave_edge;
 use solidcore::blend::fit_search::candidate_under;
-use solidcore::blend::pinched_wall::{plan as pinched_wall_plan, PinchedWall};
+use solidcore::blend::pinched_wall::{
+    plan as pinched_wall_plan, plan_run_on as run_on_step_plan, PinchedWall,
+};
 use solidcore::blend::round_room::rounds_cross;
 use solidcore::blend::seam_pieces::{chain_off_short_seam_pieces, short_seam_piece_faces};
 use solidcore::blend::touching_faces::{plan as touching_plan, round_face, TouchingRound};
@@ -4821,16 +4823,26 @@ fn pinched_wall_in_turns(
         let Some(picked) = picked else {
             return Ok(Ok::<_, Error>(None));
         };
-        Ok(Ok(pinched_wall_plan(k, b, &picked, TURN_OVER_ANGLE)?))
+        // (tangency-labs/solidcore#3314) else a chain whose edges run on into each other at a
+        // vertex where their rounds would meet in a step: the same two turns, split there
+        if let Some(plan) = pinched_wall_plan(k, b, &picked, TURN_OVER_ANGLE)? {
+            return Ok(Ok(Some((plan, false))));
+        }
+        Ok(Ok(
+            run_on_step_plan(k, b, &picked, each, TURN_OVER_ANGLE)?.map(|plan| (plan, true))
+        ))
     });
-    let Some(PinchedWall { pinches, turn_of }) = planned?? else {
+    let Some((PinchedWall { pinches, turn_of }, run_on)) = planned?? else {
         return Ok(None);
     };
     let Some(first) = pinches.first() else {
         return Ok(None);
     };
     let turn_of: Vec<Option<usize>> = turn_of.into_iter().map(Some).collect();
-    for sequence in [[0, 1], [1, 0]] {
+    // a run-on's order is the plan's, decided from the geometry (turn 0 first); a pinched
+    // wall's turns are tried in the plan's order, then the other way round
+    let sequences: &[[usize; 2]] = if run_on { &[[0, 1]] } else { &[[0, 1], [1, 0]] };
+    for &sequence in sequences {
         let turned = Turned {
             places: &places,
             turn_of: &turn_of,
@@ -4908,13 +4920,17 @@ fn pinched_wall_in_turns(
     if no_room {
         return Ok(Some(Err(Error::NoRoom)));
     }
+    let why = if run_on {
+        "the rounded edges run on into each other here, where their rounds would meet in a \
+         step, and the rounds either side of it, each ending there, could not be built one \
+         after the other"
+    } else {
+        "the face beside the rounded edges has no height at this point (its parts either \
+         side only touch there), and the rounds either side of it, each ending there, \
+         could not be built one after the other"
+    };
     Ok(Some(Err(Error::CornerUnsupported {
-        why: Some(
-            "the face beside the rounded edges has no height at this point (its parts either \
-             side only touch there), and the rounds either side of it, each ending there, \
-             could not be built one after the other"
-                .into(),
-        ),
+        why: Some(why.into()),
         at: Some([first.at.x, first.at.y, first.at.z]),
     })))
 }
