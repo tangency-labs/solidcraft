@@ -77,6 +77,10 @@ pub struct Refs {
     /// finds each edge by its name, not by the point saved for it, which a parameter change may
     /// have moved off the edge (#34880 review).
     kept_names: Vec<String>,
+    /// What decided the drill when `kept_at` was found ([`drill_input`]): a direction edit with
+    /// the placement and the design unchanged changes the face and frame the references are
+    /// measured on, so the marker is placed again (#34880 review).
+    kept_drill: String,
 }
 
 #[cfg(test)]
@@ -273,6 +277,16 @@ fn edges(d: &Dialog) -> [Option<Vec3>; 2] {
             _ => None,
         })
     })
+}
+
+/// What decides the drill's direction ([`direction`]): a primitive's face normal and the
+/// dialog's direction input, as text, so an edit of either is seen without finding the face.
+fn drill_input(d: &Dialog) -> String {
+    let normal = match &d.kind {
+        Kind::Primitive { at: Some((_, n)), .. } => format!("{n:?}"),
+        _ => String::new(),
+    };
+    format!("{normal}|{:?}", d.extra.get("direction"))
 }
 
 /// The way the hole drills at `at`: as it was made (editing), else into the face there. A
@@ -749,12 +763,13 @@ fn kept_names(refs: &Refs, n: usize) -> Vec<String> {
 
 fn keep_up(s: &Session, d: &mut Dialog) {
     let Some(p) = place(d) else { return };
+    let drill = drill_input(d);
     let Some(refs) = refs(d) else { return };
     if d.editing.is_none() || refs.kept.is_empty() {
         return;
     }
     let unmoved = refs.kept_at.is_some_and(|q| (q - p).length() <= 1e-9);
-    if unmoved && refs.kept_revision == Some(s.revision) {
+    if unmoved && refs.kept_revision == Some(s.revision) && refs.kept_drill == drill {
         return;
     }
     let Some(dir) = direction(s, d, p) else { return };
@@ -772,6 +787,7 @@ fn keep_up(s: &Session, d: &mut Dialog) {
             refs.kept = kept;
             refs.kept_at = now.or(Some(p));
             refs.kept_revision = now.map(|_| s.revision);
+            refs.kept_drill = drill;
         }
         return;
     }
@@ -797,6 +813,7 @@ fn keep_up(s: &Session, d: &mut Dialog) {
         refs.kept = kept;
         refs.kept_at = Some(p);
         refs.kept_revision = Some(s.revision);
+        refs.kept_drill = drill;
     }
 }
 
@@ -858,10 +875,12 @@ pub(crate) fn restore(s: &Session, d: &mut Dialog, component: u64, references: &
         if let Some(p) = now {
             set_place(d, p);
         }
+        let drill = drill_input(d);
         if let Some(refs) = refs_mut(d) {
             refs.kept = kept;
             refs.kept_at = now.or(at);
             refs.kept_revision = now.map(|_| s.revision);
+            refs.kept_drill = drill;
             refs.kept_names = names.to_vec();
         }
         return;
