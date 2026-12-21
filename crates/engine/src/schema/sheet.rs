@@ -54,7 +54,7 @@ impl JsonSchema for CornerJoinType {
         "CornerJoinType".into()
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        json_schema!({"type": "string", "enum": ["butt", "partial_overlap", "full_overlap"]})
+        json_schema!({"type": "string", "enum": ["butt", "miter", "partial_overlap", "full_overlap"]})
     }
 }
 
@@ -66,10 +66,10 @@ pub struct CornerJoinParams {
     pub covering: SheetRimName,
     /// The central edge name of the covered flange.
     pub covered: SheetRimName,
-    /// Butt by default, including an explicit null.
+    /// Butt by default, including an explicit null; Miter cuts both panels along the diagonal.
     #[serde(default)]
     pub kind: Option<CornerJoinType>,
-    /// Partial overlap's distance. Ignored by Butt and Full Overlap.
+    /// Partial overlap's distance. Ignored by Butt, Miter and Full Overlap.
     #[serde(default)]
     pub overlap: Option<LengthExpr>,
     /// Clearance between the flanges. Default: the sheet rule's gap.
@@ -90,10 +90,10 @@ pub struct FlangeCornerParams {
     pub covering: SheetRimName,
     /// The source rim of the covered flange.
     pub covered: SheetRimName,
-    /// Butt by default, including an explicit null.
+    /// Butt by default, including an explicit null; Miter cuts both panels along the diagonal.
     #[serde(default)]
     pub kind: Option<CornerJoinType>,
-    /// Partial overlap's distance. Ignored by Butt and Full Overlap.
+    /// Partial overlap's distance. Ignored by Butt, Miter and Full Overlap.
     #[serde(default)]
     pub overlap: Option<LengthExpr>,
     /// Clearance between the flanges. Default: the sheet rule's gap.
@@ -939,15 +939,15 @@ pub struct FoldParams {
     /// The fold line: a line of `sketch`, by id. Required unless `points` is given; ignored then.
     #[serde(default)]
     pub curve: Option<String>,
-    /// The bend angle. Default: 90 deg.
+    /// The bend angle: more than 0 and at most 180 deg. Default: 90 deg.
     #[serde(default)]
     pub angle: Option<AngleExpr>,
     /// The inner bend radius. Default: the sheet's rule's.
     #[serde(default)]
     pub radius: Option<LengthExpr>,
     /// Where the line sits in the bend zone: its centre (centerline), its start or end, from the
-    /// side that stays, or the mould line (mould: where the outer faces meet). Default:
-    /// centerline.
+    /// side that stays, or the mould line (mould: where the outer faces meet; a fold of 180 deg has
+    /// none). Default: centerline.
     #[serde(default)]
     pub position: Option<FoldPosition>,
     /// A point on the side that stays, on the sheet. The fold is made with the side it lies on,

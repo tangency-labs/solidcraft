@@ -18,6 +18,7 @@ use solidcraft_doc::drawing::view::{Beside, DetailBoundary, Diagonal, QuarterTur
 use solidcraft_doc::drawing_view::{HiddenBody, MAX_JOINT_VALUES, MAX_POSE_JOINTS, Shows, TangentEdges, ViewDirection, ViewSettings};
 use solidcraft_geom::drawing_sheet::{Orientation, PaperSize, SheetSize};
 use solidcraft_geom::drawing_view::{NamedView, ProjectedSide, Scale};
+use solidcraft_geom::paper::annotate::EndStyle;
 use solidcraft_geom::paper::line::LineGroup;
 use solidcraft_geom::paper::{MAX_DASH_MM, ObjectKind};
 use solidcraft_geom::section::CurveAccuracy;
@@ -287,6 +288,33 @@ impl JsonSchema for LineGroupParam {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({"description": "An ISO 128 line group, by its wide line in millimetres.", "type": "string", "enum": LineGroup::NAMES})
+    }
+}
+
+/// How dimension lines and leaders end, by name. Every command that takes one refuses anything
+/// else in these words, after the key.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EndStyleParam(pub EndStyle);
+
+impl<'de> Deserialize<'de> for EndStyleParam {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        serde_json::from_value(Value::deserialize(d)?).map(EndStyleParam).map_err(|_| {
+            let (last, rest) = EndStyle::NAMES.split_last().map_or(("", &[][..]), |(last, rest)| (*last, rest));
+            serde::de::Error::custom(format!("must be one of {} or {last}", rest.join(", ")))
+        })
+    }
+}
+
+impl JsonSchema for EndStyleParam {
+    fn schema_name() -> Cow<'static, str> {
+        "EndStyle".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "How dimension lines and leaders end: a filled, closed or open arrowhead, an oblique stroke, a dot, an open circle or none.",
+            "type": "string",
+            "enum": EndStyle::NAMES
+        })
     }
 }
 
@@ -593,8 +621,9 @@ pub struct EditParams {
 }
 
 /// The settings `drawing.view.edit` changes, each only when given. For those that can follow
-/// the view's parent, `null` means follow it (a base view's scale can't: it has no parent; a base
-/// view's line group follows its sheet's, then its drawing's).
+/// the view's parent, `null` means follow it (a base
+/// or flat pattern view's scale follows its sheet's, and can't when the sheet has none; a base view's
+/// line group follows its sheet's, then its drawing's).
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
@@ -1128,8 +1157,9 @@ pub struct BaseParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ViewParam")]
     pub view: Option<ViewParam>,
-    /// Its scale (when not given, the largest preset at which it keeps the room two rows of dimensions
-    /// take to the sheet's drawing border and title block, or 1:1 with nothing to measure); saved either way.
+    /// Its scale. When not given, it follows the sheet's scale if the sheet has one; else it is the
+    /// largest preset at which it keeps the room two rows of dimensions take to the sheet's drawing
+    /// border and title block, or 1:1 with nothing to measure, and is saved.
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ScaleParam")]
     pub scale: Option<ScaleParam>,
@@ -1573,6 +1603,9 @@ pub struct CreateResult {
     /// It, when its boundary leaves the sheet's drawing space; it isn't moved back in.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outside: Vec<OutsideResult>,
+    /// A projected view lined up on the other side of its parent than the one asked for.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }

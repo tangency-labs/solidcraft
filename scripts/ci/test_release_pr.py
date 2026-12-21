@@ -129,11 +129,59 @@ class ReleasePrTest(unittest.TestCase):
             self.r.check(self.base, head, "release-0.6.0")
 
     def test_no_version_change_is_not_a_release(self):
-        self.r.git("checkout", "-q", "-b", "release-0.5.0", self.base)
+        # Same version and no fold: an ordinary edit on a release-looking branch. The base has pending
+        # files, so the replayed fold moves them and the README edit is what fails the match.
+        self.r.git("checkout", "-q", "-b", "release-0.5.0-notes", self.base)
         self.r.write("README.md", "Release 0.5.0\n")
         head = self.r.commit("Release 0.5.0: version bump and format fold")
-        with self.assertRaisesRegex(release_pr.NotRelease, "stays"):
-            self.r.check(self.base, head, "release-0.5.0")
+        with self.assertRaisesRegex(release_pr.NotRelease, "README.md|new-thing.rs"):
+            self.r.check(self.base, head, "release-0.5.0-notes")
+
+    def test_same_version_with_nothing_pending_is_not_a_release(self):
+        r = self.r
+        r.git("checkout", "-q", "-b", "release-0.5.0-folded", self.base)
+        subprocess.run(["bash", "scripts/fold-format-pending.sh"], cwd=self.tmp, capture_output=True, check=True)
+        r.write("crates/doc/src/document.rs", "/// see `format/v4/new-thing.rs`\n")
+        folded = r.commit("fold")
+        r.write("README.md", "hello again\n")
+        head = r.commit("nothing left to fold")
+        with self.assertRaisesRegex(release_pr.NotRelease, "nothing pending"):
+            self.r.check(folded, head, "release-0.5.0-folded")
+
+    def fold_only(self, branch="release-0.5.0-welds-fold", extra=None):
+        r = self.r
+        r.git("checkout", "-q", "-b", branch, self.base)
+        subprocess.run(["bash", "scripts/fold-format-pending.sh"], cwd=self.tmp, capture_output=True, check=True)
+        r.write("crates/doc/src/document.rs", "/// see `format/v4/new-thing.rs`\n")
+        for path, text in (extra or {}).items():
+            r.write(path, text)
+        return r.commit("Release 0.5.0: fold the pending changes")
+
+    def test_fold_only_release_passes(self):
+        head = self.fold_only()
+        self.assertEqual(self.r.check(self.base, head, "release-0.5.0-welds-fold"), "0.5.0")
+        self.assertEqual(self.r.check(self.base, head), "0.5.0")
+
+    def test_fold_only_needs_a_named_release_branch(self):
+        head = self.fold_only()
+        for branch in ("release-0.5.0", "release-0.4.0-welds-fold", "fold-welds"):
+            with self.assertRaisesRegex(release_pr.NotRelease, "branch"):
+                self.r.check(self.base, head, branch)
+
+    def test_fold_only_with_extra_code_is_refused(self):
+        head = self.fold_only(extra={"crates/doc/src/format/v4/new-thing.rs": "// new\nfn evil() {}\n"})
+        with self.assertRaisesRegex(release_pr.NotRelease, "new-thing.rs"):
+            self.r.check(self.base, head, "release-0.5.0-welds-fold")
+
+    def test_fold_only_with_a_lock_change_is_refused(self):
+        head = self.fold_only(extra={"Cargo.lock": LOCK.replace('version = "0.5.0"', 'version = "0.5.1"')})
+        with self.assertRaisesRegex(release_pr.NotRelease, "Cargo.lock"):
+            self.r.check(self.base, head, "release-0.5.0-welds-fold")
+
+    def test_bump_branch_with_a_suffix_is_refused(self):
+        head = self.release()
+        with self.assertRaisesRegex(release_pr.NotRelease, "branch"):
+            self.r.check(self.base, head, "release-0.6.0-extra")
 
     def test_bump_lock_leaves_registry_packages(self):
         out = release_pr.bump_lock(LOCK, "0.5.0", "0.6.0")

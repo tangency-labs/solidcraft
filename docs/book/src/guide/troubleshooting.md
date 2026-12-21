@@ -278,10 +278,11 @@ A successful Vulkan window does not guarantee that every GPU supports the path t
 If shader setup or a device capability still fails, Render reports that reason.
 The API switch does not reduce shader compiler memory use.
 
-With OpenGL on Windows, the window has the Windows title bar above SolidCraft's application bar
-instead of using the application bar as its title bar. Some OpenGL drivers (older Intel HD and
-UHD graphics) otherwise show the picture a title bar's height lower than the window, so clicks
-land above what they point at.
+With OpenGL on Windows, SolidCraft presents the OpenGL surface inside a borderless child window
+so the application bar stays the window's title bar without older Intel drivers shifting the
+picture down by a system title bar's height. If the eframe runner is used
+(`SOLIDCRAFT_WINDOW_RUNNER=eframe`) or the child surface cannot be created, the window falls back
+to the Windows title bar above SolidCraft's application bar.
 
 ## SolidCraft restarted, saying the graphics device was reset
 

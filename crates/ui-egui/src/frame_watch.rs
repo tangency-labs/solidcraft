@@ -160,17 +160,59 @@ pub(crate) fn request_begins(app: &SolveApp, req: &crate::control::ControlReques
     #[cfg(not(target_arch = "wasm32"))]
     {
         let watcher = app.frame_watch.watcher.as_ref()?;
-        let mut label: String = req.method.chars().take(80).collect();
-        if let Some(command) = req.params.get("command").and_then(serde_json::Value::as_str) {
-            label.push(' ');
-            label.extend(command.chars().take(120));
-        }
-        Some(watcher.live.at().request.replace(label))
+        Some(watcher.live.at().request.replace(request_label(req)))
     }
     #[cfg(target_arch = "wasm32")]
     {
         let _ = (app, req);
         None
+    }
+}
+
+/// How a frame stuck in control request `req` names it: its method and command.
+#[cfg(not(target_arch = "wasm32"))]
+fn request_label(req: &crate::control::ControlRequest) -> String {
+    let mut label: String = req.method.chars().take(80).collect();
+    if let Some(command) = req.params.get("command").and_then(serde_json::Value::as_str) {
+        label.push(' ');
+        label.extend(command.chars().take(120));
+    }
+    label
+}
+
+/// A control request for a background tab runs on the window thread until this is dropped: a
+/// frame stuck in it names it as [`request_begins`] names the shown tab's, saying where it runs.
+#[must_use]
+pub(crate) struct BackgroundRequest {
+    /// The watcher's state, and what ran before (`None`: no watcher).
+    #[cfg(not(target_arch = "wasm32"))]
+    was: Option<(std::sync::Arc<stuck::Live>, Option<String>)>,
+}
+
+/// A control request for a background tab starts on the window thread ([`BackgroundRequest`]).
+/// Takes the app's watch alone, for callers that hold the rest of the app.
+pub(crate) fn background_request(watch: &Watch, req: &crate::control::ControlRequest) -> BackgroundRequest {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let was = watch.watcher.as_ref().map(|watcher| {
+            let label = format!("{} on a background tab", request_label(req));
+            (std::sync::Arc::clone(&watcher.live), watcher.live.at().request.replace(label))
+        });
+        BackgroundRequest { was }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (watch, req);
+        BackgroundRequest {}
+    }
+}
+
+impl Drop for BackgroundRequest {
+    fn drop(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some((live, was)) = self.was.take() {
+            live.at().request = was;
+        }
     }
 }
 

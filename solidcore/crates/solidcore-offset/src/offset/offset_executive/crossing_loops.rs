@@ -466,12 +466,23 @@ fn cut_at_crossings_refusing_touch(
                 Vec::new()
             };
             for solution in solutions.as_slice() {
-                // a single touch at a shared vertex is the loop's own corner; a run along
-                // from it still goes on to the refusal below
-                if !shared.is_empty() && solution.solution_type == SolutionType::SingleValue {
-                    let e_a = edge_of(b, *at(edgeuses, aa)?)?;
-                    let p = edge_curve(b, e_a)?.evaluate_point(kernel, solution.start.param(0)?)?;
-                    if shared.iter().any(|v| p.distance(*v) <= tol_3d) {
+                // a single touch at a shared vertex is the loop's own corner, found as a
+                // point or as a run no longer than the tolerance about it; a run along from
+                // it still goes on to the refusal below
+                if !shared.is_empty() {
+                    let curve = edge_curve(b, edge_of(b, *at(edgeuses, aa)?)?)?;
+                    let mut reach = vec![curve.evaluate_point(kernel, solution.start.param(0)?)?];
+                    if solution.solution_type != SolutionType::SingleValue {
+                        // (its middle too: two closed edges that run along one another
+                        // all the way start and end at their vertex)
+                        let (t0, t1) = (solution.start.param(0)?, solution.end.param(0)?);
+                        reach.push(curve.evaluate_point(kernel, 0.5 * (t0 + t1))?);
+                        reach.push(curve.evaluate_point(kernel, t1)?);
+                    }
+                    if shared
+                        .iter()
+                        .any(|v| reach.iter().all(|p| p.distance(*v) <= tol_3d))
+                    {
                         continue;
                     }
                 }
@@ -3487,26 +3498,53 @@ impl OffsetExecutive {
         }
         // right of the direction of travel
         let (nu, nv) = (dv / len, -du / len);
-        let p = surface.evaluate_point(kernel, m)?;
-        let h = 1.0e-6 * (1.0 + m.x.abs().max(m.y.abs()));
-        let q = surface.evaluate_point(kernel, Point2::new(m.x + h * nu, m.y + h * nv))?;
-        let per_uv = p.distance(q) / h;
-        if !(per_uv.is_finite() && per_uv > 0.0) {
-            return Ok(None);
-        }
-        let step = reach / per_uv;
-        let (su, sv) = (nu * step, nv * step);
         let start = uv_at(a)?;
         let end = uv_at(z)?;
-        let lift = |p: Point2| Point3::new(p.x + su, p.y + sv, 0.0);
-        let flat = |p: Point2| Point3::new(p.x, p.y, 0.0);
-
         let mut along = uv.copy(kernel)?;
         along.trim(
             kernel,
             &mut Extent1d::from_min_max(lo, hi),
             TrimMode::Notify,
         )?;
+        // Cap the UV step to `surface`'s actual extended natural domain so the lifted
+        // strip edges never exit the surface's evaluation domain (for example on a small-
+        // radius cylinder whose circumferential extension stops before a full turn), where
+        // out-of-bounds clamping would stall curve approximation into a kinked spline.
+        let mut along_uv = crate::geom::extent2d::Extent2d::from_point(start);
+        along_uv.add_point(m);
+        along_uv.add_point(end);
+        let box_req = crate::nurbs::b_spline_curve::p2::BoundingBoxRequest {
+            normal: true,
+            ..Default::default()
+        };
+        if let Some(trim_box) = along
+            .calculate_bounding_box(kernel, &along.natural_interval(), box_req, true)?
+            .normal
+        {
+            let tb = crate::geom::extent2d::Extent2d::from_extent3d(&trim_box);
+            along_uv.add_point(tb.min());
+            along_uv.add_point(tb.max());
+        }
+        let nat = surface.natural_uv_domain_with_nurb(kernel)?;
+        let Some(max_step) = capped_strip_step(&along_uv, &nat, nu, nv) else {
+            return Ok(None);
+        };
+        let p = surface.evaluate_point(kernel, m)?;
+        let h = (1.0e-6 * (1.0 + m.x.abs().max(m.y.abs()))).min(0.5 * max_step);
+        let q = surface.evaluate_point(kernel, Point2::new(m.x + h * nu, m.y + h * nv))?;
+        let per_uv = p.distance(q) / h;
+        if !(per_uv.is_finite() && per_uv > 0.0) {
+            return Ok(None);
+        }
+        let raw_step = reach / per_uv;
+        if !(raw_step.is_finite() && raw_step > 0.0) {
+            return Ok(None);
+        }
+        let step = raw_step.min(max_step);
+        let (su, sv) = (nu * step, nv * step);
+        let lift = |p: Point2| Point3::new(p.x + su, p.y + sv, 0.0);
+        let flat = |p: Point2| Point3::new(p.x, p.y, 0.0);
+
         let mut beyond = along.copy(kernel)?;
         beyond.transform(
             kernel,
@@ -3536,8 +3574,12 @@ impl OffsetExecutive {
             (OrientType::Same, OrientType::Opposite)
         };
         let mut uv_domain = b.face(wf)?.uv_domain;
-        for p in [start, end] {
-            uv_domain.add_point(Point2::new(p.x + su, p.y + sv));
+        for p in [start, end, along_uv.min(), along_uv.max()] {
+            let shifted = Point2::new(
+                (p.x + su).max(nat.min().x).min(nat.max().x),
+                (p.y + sv).max(nat.min().y).min(nat.max().y),
+            );
+            uv_domain.add_point(shifted);
         }
         // the new sides on the surface (the stretch keeps its edge's curve)
         let tol = self.approximation_tol_3d();
@@ -3739,6 +3781,38 @@ impl OffsetExecutive {
     }
 }
 
+/// Largest positive UV step along `(nu, nv)` for which shifting `along_uv` by `(nu * step, nv * step)`
+/// stays inside `nat` after accounting for floating-point rounding at each finite domain bound.
+/// Returns `None` when the direction is non-finite or no positive step fits inside `nat`.
+fn capped_strip_step(
+    along_uv: &crate::geom::extent2d::Extent2d,
+    nat: &crate::geom::extent2d::Extent2d,
+    nu: f64,
+    nv: f64,
+) -> Option<f64> {
+    if !(nu.is_finite() && nv.is_finite() && (nu != 0.0 || nv != 0.0)) {
+        return None;
+    }
+    let eps = crate::nurbs::math::gamma(8);
+    let pad = |bound: f64, coord: f64| eps * (1.0 + bound.abs().max(coord.abs()));
+    let mut max_step = f64::INFINITY;
+    if nu > 0.0 {
+        let hi = nat.max().x - pad(nat.max().x, along_uv.max().x);
+        max_step = max_step.min((hi - along_uv.max().x) / nu);
+    } else if nu < 0.0 {
+        let lo = nat.min().x + pad(nat.min().x, along_uv.min().x);
+        max_step = max_step.min((along_uv.min().x - lo) / (-nu));
+    }
+    if nv > 0.0 {
+        let hi = nat.max().y - pad(nat.max().y, along_uv.max().y);
+        max_step = max_step.min((hi - along_uv.max().y) / nv);
+    } else if nv < 0.0 {
+        let lo = nat.min().y + pad(nat.min().y, along_uv.min().y);
+        max_step = max_step.min((along_uv.min().y - lo) / (-nv));
+    }
+    (max_step > 0.0).then_some(max_step)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3933,5 +4007,39 @@ mod tests {
                 &mut notifications,
             )
             .is_err());
+    }
+
+    #[test]
+    fn capped_strip_step_stays_inside_natural_domain_with_rounding() {
+        use crate::geom::extent2d::Extent2d;
+
+        // Plane-like huge domain does not clamp an ordinary strip step.
+        let plane_nat = Extent2d::from_bounds(-1.0e100, -1.0e100, 1.0e100, 1.0e100);
+        let along = Extent2d::from_bounds(0.0, 0.0, 1.0, 0.0);
+        let plane_cap = capped_strip_step(&along, &plane_nat, 0.0, -1.0).unwrap();
+        assert!(plane_cap > 1.0e50, "plane_cap={plane_cap}");
+
+        // Cylinder-like bounded domain caps the step cleanly inside [-0.75, 1.75].
+        let cyl_nat = Extent2d::from_bounds(-0.75, -2.0, 1.75, 12.0);
+        let cyl_along = Extent2d::from_bounds(0.0, 0.0, 0.0, 8.0);
+        let cyl_cap = capped_strip_step(&cyl_along, &cyl_nat, -1.0, 0.0).unwrap();
+        assert!(cyl_cap > 0.74 && cyl_cap <= 0.75, "cyl_cap={cyl_cap}");
+        assert!(cyl_along.min().x - cyl_cap >= cyl_nat.min().x);
+
+        // Large UV coordinates still stay strictly inside `nat` after rounding.
+        let large_nat = Extent2d::from_bounds(1.0e6, 0.0, 1.0e6 + 0.5, 10.0);
+        let large_along = Extent2d::from_bounds(1.0e6 + 0.5, 0.0, 1.0e6 + 0.5, 5.0);
+        let large_cap = capped_strip_step(&large_along, &large_nat, -1.0, 0.0).unwrap();
+        assert!(large_cap > 0.49 && large_cap < 0.5, "large_cap={large_cap}");
+        assert!(large_along.min().x - large_cap >= large_nat.min().x);
+
+        // Already on or beyond the domain boundary returns None.
+        let at_edge = Extent2d::from_bounds(-0.75, 0.0, -0.75, 8.0);
+        assert_eq!(capped_strip_step(&at_edge, &cyl_nat, -1.0, 0.0), None);
+        let past_edge = Extent2d::from_bounds(-0.8, 0.0, -0.8, 8.0);
+        assert_eq!(capped_strip_step(&past_edge, &cyl_nat, -1.0, 0.0), None);
+
+        // Non-finite direction returns None.
+        assert_eq!(capped_strip_step(&cyl_along, &cyl_nat, f64::NAN, 0.0), None);
     }
 }
