@@ -775,7 +775,7 @@ A guided panel walks someone through a task beside the model: a lesson for a new
 own setup steps, a checklist that waits for the user to do each step and then moves on. It is a
 docked panel plugin (section 1, amendment 2) that reads the design and the view, points at what to
 do next, and reacts when the user has done it. Most of that works today. This amendment lists only
-what such a plugin still can't do, as ten separate additive capabilities. Each follows amendment
+what such a plugin still can't do, as eleven separate additive capabilities. Each follows amendment
 1's [rules for every new capability](#rules-for-every-new-capability): nothing that loads today
 changes, a host without the capability refuses it with the existing message, and each one is shown
 on the install confirmation.
@@ -877,6 +877,22 @@ at run time and fall back (plain labels instead of a paragraph, no marker, no ti
 confirmation shows only the optional capabilities this host actually grants. Required capabilities
 keep today's refusal. This is how any plugin adopts a new host feature without dropping older
 releases, not just a guided panel.
+
+### 4k. Plugin app data
+
+A lesson has to remember where each learner got to, across days, whichever design is open. Today a
+plugin's memory is fresh on every call, and `storage@0.1` keeps data inside one design, so it
+survives only if that design is saved. Proposed: `app-data@0.1`, a small key-value store per
+plugin, outside any design, like a web page's local storage:
+- At most 1 MiB per plugin, with keys and values capped and checked.
+- No prompt beyond the install confirmation, which names it.
+- Removed with the plugin when it is uninstalled, and shown with a Clear action on the plugin's
+  card in Preferences › Plugins.
+- On desktop it lives in the app's profile folder, and in the web build in the browser's storage for
+  the app's own origin.
+
+It holds nothing the plugin couldn't already keep in a design, and it never leaves the machine. A
+plugin may offer export and import of its data through a folder the user grants (`files`).
 
 ### Open work this leans on
 
