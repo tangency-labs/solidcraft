@@ -1397,10 +1397,17 @@ pub(super) fn occurrence_path(s: &Session, p: &Value, id: u64, cmd: &str) -> Res
         path
     };
     if path.last() != Some(&id) {
-        return Err(bad(cmd, "path and occurrence disagree"));
+        return Err(path_disagrees(cmd, &path));
     }
     s.occurrence_placement(&path).map_err(|e| bad(cmd, e.to_string()))?;
     Ok(path)
+}
+
+/// The refusal of a `path` that does not end at the `occurrence` given with it: it says which
+/// occurrence the path ends at, the one `occurrence` must name.
+pub(crate) fn path_disagrees(cmd: &str, path: &[u64]) -> EngineError {
+    let last = path.last().map(|id| format!(" (here {id})")).unwrap_or_default();
+    bad(cmd, format!("path and occurrence disagree: `occurrence` is the last entry of `path`{last}"))
 }
 
 fn raw_point_exprs(p: &Value, key: &str, fallback: Vec3) -> [Expr; 3] {
@@ -1972,7 +1979,7 @@ fn capture(s: &mut Session, p: &Value) -> Result<Value> {
             }
             if let Some(ref path) = m.path {
                 if path.0.last() != Some(&m.occurrence) {
-                    return Err(bad(cmd, "path and occurrence disagree"));
+                    return Err(path_disagrees(cmd, &path.0));
                 }
                 s.occurrence_placement(&path.0).map_err(|e| bad(cmd, e.to_string()))?;
             }
