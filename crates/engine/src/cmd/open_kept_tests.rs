@@ -231,50 +231,35 @@ fn a_design_saved_with_a_hole_to_a_point_near_a_face_keeps_its_saved_hole_and_sa
     crate::wait_for_kept_designs();
 }
 
-/// #33713: a design a release saved with an M5 thread, its ends chamfered 1 mm (`cone_tip`), on a
-/// hole with a 10 mm 90 degree countersink holds a body with a ring ledge below the countersink.
-/// A file a release saved opens through the another-build path, which rebuilds every feature
-/// whatever fingerprints it holds: the window shows the saved body at first, says it came out
-/// differently, and Undo shows the rebuilt body, without the ledge. (The thread's fingerprint
-/// salt is checked in the doc crate, where fingerprints are compared.)
+/// #33713: `thread-on-countersink-before-33713.sc`, written by the 0.67.1 release CLI (a 20 x 20 x
+/// 12 Block "B", a Hole 5 mm across with a 10 mm 90 degree countersink at (10, 10), an M5 Thread
+/// on its bore with ends chamfered 1 mm and `cone_tip`). That release cut the chamfered ends with
+/// a ring ledge below the countersink: its body measures 4492.7875, 6.14 less than the 4498.9307
+/// of the Hole alone (the Block less the 5 mm bore and the countersink cone, worked out from the
+/// geometry; the CLI measures the Hole alone the same). This build cuts the ends without the
+/// ledge. The thread's fingerprint carries a salt for it, so a design saved before is evaluated
+/// again: shown as saved at first, the rebuild beside the window says B came out differently and
+/// keeps it as saved, and Undo shows the rebuilt body, with no ledge (its radius is the bore's
+/// 2.5 mm at 2.55 mm below the top). The salt's key is checked in the doc crate.
 #[test]
 fn a_thread_on_a_countersunk_hole_saved_by_the_last_release_says_it_came_out_differently() {
-    let dir = tempfile::tempdir().unwrap();
-    let thread = |cone_tip: bool| {
-        let mut s = Session::default();
-        s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 12, "body_name": "B"})).unwrap();
-        let hole = json!({"position": [10, 10, 12], "diameter": 5, "type": "countersink", "cs_diameter": 10, "cs_angle": 90});
-        s.execute("solid.hole", &hole).unwrap();
-        let thread = json!({"face": [12.5, 10, 6], "designation": "M5", "chamfer_depth": 1, "tip": "both", "cone_tip": cone_tip, "modeled": false});
-        s.execute("solid.thread", &thread).unwrap();
-        s
-    };
-    let this_build = thread(true);
-    // A body with a ring ledge below the countersink, as the release left one (here cut the old
-    // way, by a thread without `cone_tip`, a stand-in for the release's own body).
-    let older = thread(false);
-    let (kept, made) = (volumes(&older)[0].1, volumes(&this_build)[0].1);
-    assert!((kept - made).abs() > 1e-3, "the ledge is in the saved body only: {kept} against {made}");
-    let top = cad_values::Vec3::new(10.0, 10.0, 12.0);
-    let down = cad_values::Vec3::new(0.0, 0.0, -1.0);
-    for r in crate::thread_tests::end_radii(&older, top, down, 2.55, true, 9.0) {
-        assert!((r - 3.017).abs() < 4e-3, "the saved body has the ledge: radius {r} at 2.55 mm depth");
-    }
-    for r in crate::thread_tests::end_radii(&this_build, top, down, 2.55, true, 9.0) {
-        assert!((r - 2.5).abs() < 4e-3, "the rebuilt body has none: radius {r} at 2.55 mm depth");
-    }
-
-    let mut saved = this_build.model.saved(&this_build.doc).unwrap();
-    saved.bodies = older.model.saved(&older.doc).unwrap().bodies;
-    let path = with_stale_model(dir.path(), "thread-on-countersink.sc", &this_build.doc, &saved);
-
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/thread-on-countersink-before-33713.sc");
+    let hole_alone = 4498.9307;
     let mut window = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     window.execute("doc.open", &json!({"path": path})).unwrap();
-    assert!((volumes(&window)[0].1 - kept).abs() < 1e-6, "shown as saved, with the ledge");
+    let saved = volumes(&window)[0].1;
+    assert!((saved - 4492.7875).abs() < 1e-3, "shown as saved, with the ledge: {saved}");
+    assert!(hole_alone - saved > 6.0, "the saved body has cut more than the Hole alone: {saved}");
     let said = window.settle_recheck(true).join(" ");
     assert!(said.contains("B came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
-    assert!((volumes(&window)[0].1 - kept).abs() < 1e-6, "kept as saved");
+    assert!((volumes(&window)[0].1 - saved).abs() < 1e-6, "kept as saved");
     window.execute("edit.undo", &json!({})).unwrap();
-    assert!((volumes(&window)[0].1 - made).abs() < 1e-6, "Undo shows the rebuilt body, without the ledge");
+    let rebuilt = volumes(&window)[0].1;
+    assert!(rebuilt - saved > 1e-3, "Undo shows the rebuilt body, without the ledge: {rebuilt}");
+    let top = cad_values::Vec3::new(10.0, 10.0, 12.0);
+    let down = cad_values::Vec3::new(0.0, 0.0, -1.0);
+    for r in crate::thread_tests::end_radii(&window, top, down, 2.55, true, 9.0) {
+        assert!((r - 2.5).abs() < 4e-3, "the rebuilt body has no ledge: radius {r} at 2.55 mm depth");
+    }
     crate::wait_for_kept_designs();
 }

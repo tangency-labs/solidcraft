@@ -5993,9 +5993,8 @@ fn thread_has_cone_tips(f: &Feature) -> bool {
 }
 
 /// The salt a Thread with `cone_tip` and chamfered ends adds to its fingerprint (a saved model's
-/// old fingerprint is the new one XOR this; a test of a saved design reads it).
-#[doc(hidden)]
-pub fn thread_cone_tip_salt() -> u64 {
+/// old fingerprint is the new one XOR this; a test in this crate reads it).
+fn thread_cone_tip_salt() -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     "thread-cone-tip-countersink-33713".hash(&mut h);
     h.finish()

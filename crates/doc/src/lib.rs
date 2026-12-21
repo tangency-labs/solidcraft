@@ -334,8 +334,6 @@ pub use eval::tab_slot::TabSlotReport;
 pub use eval::tab_slot::offset_plate_text as tab_slot_offset_plate_text;
 pub use eval::tangent_face_chain;
 pub use eval::thin_wall_paths;
-#[doc(hidden)]
-pub use eval::thread_cone_tip_salt;
 pub use eval::through_all_distance;
 pub use eval::through_all_kept_distance;
 pub use eval::through_all_side;
