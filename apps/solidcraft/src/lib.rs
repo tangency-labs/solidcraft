@@ -3173,16 +3173,9 @@ fn continue_textures(a: &mut App, ctx: &egui::Context) {
     a.texture_job = None;
 }
 
-/// The calling thread gives way to the window's: a compile beside the window never slows its
-/// frames. Windows only (FXC's compile is the long one); elsewhere it keeps its priority.
-fn behind_the_window() {
-    #[cfg(target_os = "windows")]
-    {
-        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST};
-        // SAFETY: the pseudo handle of the calling thread, always valid; a failure leaves the priority.
-        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST) };
-    }
-}
+/// The calling thread keeps its normal priority: lowering it needs an `unsafe` call this crate
+/// does not allow, and with FXC the long texture compile no longer runs beside the window.
+fn behind_the_window() {}
 
 /// The viewport's pipelines, compiled beside the window, in use.
 fn gpu_ready(a: &mut App, gpu: &GpuSetup, built: solidcraft_ui_egui::WgpuBuilt) {
