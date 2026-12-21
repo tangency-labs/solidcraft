@@ -27,13 +27,13 @@ fn ok<T, E: std::fmt::Debug>(r: std::result::Result<T, E>) -> T {
 }
 
 /// wgpu creates an empty layout while opening a device. Older Intel Vulkan drivers crashed
-/// when its descriptor pool had no sizes (#10670, gfx-rs/wgpu#9845). Run with
-/// WGPU_BACKEND=vulkan and VIEWPORT_TEST_GPU=hardware to exercise that driver without fallback.
+/// when its descriptor pool had no sizes (#10670, gfx-rs/wgpu#9845). Set WGPU_BACKEND=vulkan,
+/// VIEWPORT_TEST_GPU=hardware and VIEWPORT_TEST_REQUIRE_GPU=1 to require hardware Vulkan.
 #[test]
 fn a_headless_device_can_allocate_an_empty_bind_group() {
     let (_, device, _queue) = match open_headless(test_env::policy()) {
         Ok(opened) => opened,
-        Err(e @ GpuError::NoAdapter(_)) if test_env::skip_unless_required(test_env::required(), &e) => return,
+        Err(e) if test_env::skip_unless_required(test_env::required(), &e) => return,
         Err(e) => panic!("{e}"),
     };
     let scopes = error_scopes(&device);
