@@ -74,9 +74,9 @@ use crate::blend::fillet_geom::p1::{
     FilletEdgeType, FilletErrorType, FilletGeomId, FilletSurfaceStorage,
 };
 use crate::blend::fillet_overflow::{
-    continued_cone_covering, creases, creases_with_surface, edge_curve, edge_on_continued_wall,
-    edge_on_surface, extend, in_material, make_extension_face, plane_of, ContinuedWall,
-    ExtendOutcome, Extension, Rail,
+    continued_cone_covering, creases, creases_with_surface, edge_curve,
+    edge_on_continued_wall_in_sector, edge_on_surface, extend, in_material, make_extension_face,
+    plane_of, ContinuedWall, ExtendOutcome, Extension, Rail,
 };
 use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::curve::curve::{Curve, CurveKind};
@@ -165,6 +165,51 @@ fn takes_off_past_the_sheet<'a>(
         }
     }
     Ok(false)
+}
+
+/// Whether a split sheet piece `p` (with internal point `inner`) lies strictly beyond a
+/// continued wall `wall`. When `inner` falls inside `wall`'s angular sector and within `tol`
+/// of the surface (for example in a thin wedge pinched against a tangent seam), the tie is
+/// resolved from the piece's own boundary vertices and edge midpoints.
+fn piece_beyond_continued_wall(
+    k: &Kernel,
+    sheet: &Brep,
+    p: FaceId,
+    inner: Point3,
+    wall: &ContinuedWall,
+    tol: f64,
+) -> Result<bool> {
+    if !wall.in_angular_sector(inner, tol) {
+        return Ok(false);
+    }
+    let d = wall.signed_outward_distance(inner);
+    if d > tol {
+        return Ok(true);
+    }
+    if d < -tol {
+        return Ok(false);
+    }
+    let mut has_beyond = false;
+    let mut has_inside = false;
+    for e in face::p4::edges(sheet, p, None, false, None)? {
+        let Some(c) = edge::curve(sheet, e)? else {
+            continue;
+        };
+        let ivl = edge::interval(sheet, e)?;
+        for frac in [0.0, 0.5, 1.0] {
+            let q = c.evaluate_point(k, ivl.evaluate(frac))?;
+            if !wall.in_angular_sector(q, tol) {
+                continue;
+            }
+            let qd = wall.signed_outward_distance(q);
+            if qd > tol {
+                has_beyond = true;
+            } else if qd < -tol {
+                has_inside = true;
+            }
+        }
+    }
+    Ok(has_beyond && !has_inside)
 }
 
 /// A step the executive's own construction guarantees, failed ([`BlendFailure::Defect`],
@@ -2930,7 +2975,7 @@ impl FilletSession<'_> {
                 let mut beyond_cliff = false;
                 for (&wall, geom) in &cliffs {
                     beyond_cliff = match *geom {
-                        Some(geom) => geom.signed_outward_distance(inner) > tol,
+                        Some(geom) => piece_beyond_continued_wall(k, &sheet, p, inner, &geom, tol)?,
                         None => {
                             outward_face_side(k, self.objects.target, wall, inner, tol)?
                                 == Some(crate::query::continuity::FaceSide::Front)
@@ -3038,7 +3083,7 @@ impl FilletSession<'_> {
             let mut on = Vec::new();
             for &f in &target_faces {
                 let on_wall = match continued_wall_geoms.get(&f) {
-                    Some(wall) => edge_on_continued_wall(k, &sheet, e, wall, on_tol)?,
+                    Some(wall) => edge_on_continued_wall_in_sector(k, &sheet, e, wall, on_tol)?,
                     None => edge_on_surface(k, &sheet, e, self.objects.target, f, on_tol)?,
                 };
                 if on_wall {

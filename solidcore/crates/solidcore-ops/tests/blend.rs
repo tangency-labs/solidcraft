@@ -33235,3 +33235,80 @@ fn a_cancel_during_the_chamfer_through_a_bore_stands() {
     assert_eq!(token.polls(), Some(m + 1), "polled after the cancel");
     assert_eq!(volume(&b), before, "cancelled, yet changed");
 }
+
+/// Concave round on a straight plane-cylinder intersection edge whose web-side rail runs past
+/// the straight end-face side edge onto a partial tangent cylindrical wall (`R = 50`).
+///
+/// The base is a cylinder of radius 40 about +Z (`z` in `0..80`) united with a web (`x` in
+/// `20..40`, `y` in `0..90`, `z` in `0..80`) whose front-top edge `(z = 0, y = 90)` is rounded
+/// `R = 50`, placing the tangent seam between the `z = 0` plane and the `R = 50` quarter-cylinder
+/// at `y = 40`. The concave edge lies at `(x = 20, y = sqrt(1200) = 34.641, z in 0..80)`: above
+/// `r = 10/3 = 3.333... mm`, the web-side rail `y(r) = sqrt(1200 + 120 r)` passes `y = 40` and
+/// crosses the convex rim into the `R = 50` quarter-cylinder.
+///
+/// The exact added volume for radius `r` is the integral over `x in [x_t, 20]` of
+/// `F(y_top(x)) - F(y_bot(x))`, where `x_c = 20 - r`, `y_c = sqrt((40 + r)^2 - x_c^2)`,
+/// `x_t = 40 x_c / (40 + r)`, `y_bot(x) = sqrt(40^2 - x^2)`, `y_top(x) = y_c - sqrt(r^2 - (x - x_c)^2)`,
+/// and `F(y) = integral_0^y z_len(u) du` with `z_len(u) = 80` for `u <= 40` and
+/// `z_len(u) = 30 + sqrt(50^2 - (u - 40)^2)` for `u > 40`.
+#[test]
+fn concave_plane_cylinder_round_overflows_past_end_onto_partial_tangent_cylinder() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+
+    let cyl = make_cylinder([0.0, 0.0, 0.0], 40.0, 80.0).unwrap();
+    let web = make_box([20.0, 0.0, 0.0], [20.0, 90.0, 80.0]).unwrap();
+    let front_top = edge_at(&web, [30.0, 90.0, 0.0]);
+    blend(
+        &web,
+        Blend::Round,
+        &[front_top],
+        &[50.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let base = boolean(cyl, web, BooleanOp::Union).unwrap().unwrap();
+    let base_vol = volume(&base);
+
+    let z_antideriv = |y: f64| -> f64 {
+        if y <= 40.0 {
+            80.0 * y
+        } else {
+            let t = y - 40.0;
+            80.0 * 40.0 + 30.0 * t + 0.5 * t * (2500.0 - t * t).sqrt() + 1250.0 * (t / 50.0).asin()
+        }
+    };
+    let expected_added = |r: f64| -> f64 {
+        let xc = 20.0 - r;
+        let yc = ((40.0 + r) * (40.0 + r) - xc * xc).sqrt();
+        let xt = 40.0 * xc / (40.0 + r);
+        let n = 40_000_usize;
+        let dx = (20.0 - xt) / (n as f64);
+        let mut sum = 0.0;
+        for i in 0..n {
+            let x = xt + (i as f64 + 0.5) * dx;
+            let y_bot = (1600.0 - x * x).max(0.0).sqrt();
+            let y_top = yc - (r * r - (x - xc) * (x - xc)).max(0.0).sqrt();
+            sum += (z_antideriv(y_top) - z_antideriv(y_bot)) * dx;
+        }
+        sum
+    };
+
+    for r in [3.0, 4.0, 5.0, 10.0, 15.0, 25.0, 30.0] {
+        let b = base.copy().unwrap();
+        let e = edge_at(&b, [20.0, 1200.0_f64.sqrt(), 40.0]);
+        blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+            .unwrap_or_else(|err| panic!("concave round R={r} failed: {err:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "R={r} check failed: {report:?}");
+        let got = volume(&b);
+        let want = base_vol + expected_added(r);
+        assert!(
+            (got - want).abs() < 1e-2,
+            "R={r} volume {got:.4} differs from exact integral {want:.4} by {:.6}",
+            got - want
+        );
+    }
+}
