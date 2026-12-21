@@ -466,7 +466,13 @@ pub fn untrim_face_noted(
             // and the faces sewn to what the merged faces brought (their holes' edges)
             for (g, edges) in sharing_faces(&w, f)? {
                 match sharing.iter_mut().find(|(x, _)| *x == g) {
-                    Some((_, had)) => had.extend(edges.into_iter().filter(|e| !had.contains(e))),
+                    Some((_, had)) => {
+                        for e in edges {
+                            if !had.contains(&e) {
+                                had.push(e);
+                            }
+                        }
+                    }
                     None => sharing.push((g, edges)),
                 }
             }
