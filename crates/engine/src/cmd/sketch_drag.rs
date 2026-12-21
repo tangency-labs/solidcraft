@@ -169,9 +169,35 @@ pub(super) fn drag_entity(
     }) {
         return (Dragged::default(), Left::Solved);
     }
-    let Some((path, hold, n, short)) = prepare(sk, e, with, fixed, from, to) else {
+    let Some((mut path, hold, n, short)) = prepare(sk, e, with, fixed, from, to) else {
         return (Dragged::default(), Left::Unsolved);
     };
+    // A fit-point drag carries its editable derivative handles with it. They follow the cursor
+    // as part of the path, but remain free in the solve so their own constraints can adjust them
+    // without preventing the fit point from moving. This also keeps natural handles from being
+    // recomputed at a new angle and turned handles from staying behind. Dragging a handle directly
+    // (including with Alt in the UI) still plans only that handle.
+    if let Ent::Point(q) = e
+        && let Path::Slide { pts, .. } = &mut path
+    {
+        let locked = sk.locked_points();
+        for curve in &sk.curves {
+            let CurveKind::Spline { pts: fit_points, control: false, handles, .. } = &curve.kind else { continue };
+            for (fit_point, row) in fit_points.iter().zip(handles) {
+                if *fit_point != q {
+                    continue;
+                }
+                for &handle in row {
+                    if locked.get(handle).copied().unwrap_or(true) || pts.iter().any(|(point, _)| *point == handle) {
+                        continue;
+                    }
+                    if let Some(at) = sk.point(handle) {
+                        pts.push((handle, at));
+                    }
+                }
+            }
+        }
+    }
     // Splines whose tangent handles nobody turned stay the natural curve through their moved fit
     // points: their handles follow each step. Dragging a handle itself turns it.
     let natural: Vec<usize> = {

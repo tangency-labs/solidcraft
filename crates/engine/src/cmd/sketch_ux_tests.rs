@@ -5,7 +5,7 @@ use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
-use solidcraft_sketch::{DimFrame, Sketch, dim_frame, dim_layout};
+use solidcraft_sketch::{CurveKind, DimFrame, Sketch, dim_frame, dim_layout};
 
 use crate::Session;
 
@@ -862,6 +862,180 @@ fn dragging_a_line_slides_it_and_an_end_keeps_the_other_end() {
     drag(&mut s, "l1.end", [45.0, 30.0], [50.0, 0.0]);
     assert!(pt(&s, "l1.end").dist(v(50.0, 0.0)) < 1e-9);
     assert!(pt(&s, "l1.start").dist(v(15.0, 20.0)) < 1e-9);
+}
+
+#[test]
+fn dragging_a_fit_point_translates_its_tangent_handle_without_turning_it() {
+    for turn_handle_first in [false, true] {
+        let mut s = new_sketch();
+        let spline = run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [10, 8], [20, 0]]}))["curves"][0].as_str().unwrap().to_string();
+        let handles = run(&mut s, "sketch.spline.handles", json!({"curve": spline}));
+        let fit_point = {
+            let sk = sketch(&s);
+            let curve = &sk.curves[sk.curve_index(&spline).unwrap()];
+            let CurveKind::Spline { pts, .. } = &curve.kind else { panic!("expected a fit-point spline") };
+            sk.points[pts[1]].id.clone()
+        };
+        let tangent = handles["handles"][1].as_str().unwrap().to_string();
+        if turn_handle_first {
+            let at = pt(&s, &tangent);
+            run(&mut s, "sketch.move_point", json!({"point": tangent, "to": [at.x - 2.0, at.y + 5.0]}));
+        }
+
+        let fit_before = pt(&s, &fit_point);
+        let handle_before = pt(&s, &tangent);
+        let delta = v(4.0, -3.0);
+        drag(&mut s, &fit_point, [fit_before.x, fit_before.y], [(fit_before + delta).x, (fit_before + delta).y]);
+        let fit_after = pt(&s, &fit_point);
+        let handle_after = pt(&s, &tangent);
+        assert!(fit_after.dist(fit_before + delta) < 1e-8, "fit point did not follow the cursor: {fit_after:?}");
+        assert!(
+            (handle_after - fit_after).dist(handle_before - fit_before) < 1e-8,
+            "the tangent handle rotated or stayed behind (turned first: {turn_handle_first}): fit {fit_after:?}, handle {handle_after:?}"
+        );
+    }
+}
+
+#[test]
+fn dragging_a_fit_point_does_not_hold_a_constrained_tangent_handle() {
+    let mut s = new_sketch();
+    let spline = run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [10, 8], [20, 0]]}))["curves"][0].as_str().unwrap().to_string();
+    let handles = run(&mut s, "sketch.spline.handles", json!({"curve": spline}));
+    let (fit_point, tangent) = {
+        let sk = sketch(&s);
+        let curve = &sk.curves[sk.curve_index(&spline).unwrap()];
+        let CurveKind::Spline { pts, .. } = &curve.kind else { panic!("expected a fit-point spline") };
+        (sk.points[pts[1]].id.clone(), handles["handles"][1].as_str().unwrap().to_string())
+    };
+    let tangent_at = pt(&s, &tangent);
+    let line = run(
+        &mut s,
+        "sketch.line",
+        json!({"points": [[tangent_at.x - 20.0, tangent_at.y], [tangent_at.x + 20.0, tangent_at.y]], "connect": false}),
+    )["curves"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    run(&mut s, "sketch.constraint.fix", json!({"entity": line}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": tangent, "b": line}));
+
+    let fit_before = pt(&s, &fit_point);
+    let tangent_before = pt(&s, &tangent);
+    let target = fit_before + v(0.0, 4.0);
+    drag(&mut s, &fit_point, [fit_before.x, fit_before.y], [target.x, target.y]);
+    let fit_after = pt(&s, &fit_point);
+    let tangent_after = pt(&s, &tangent);
+    assert!(fit_after.dist(target) < 1e-8, "the constrained handle blocked fit-point movement: {fit_after:?}");
+    assert!((tangent_after.y - tangent_before.y).abs() < 1e-8, "the tangent tip must remain on its fixed line: {tangent_after:?}");
+}
+
+#[test]
+fn polynomial_spline_vertex_drags_only_move_free_derivatives_at_that_vertex() {
+    for custom_tangent in [false, true] {
+        for (degree, differentiability, interior_tangent_is_solver_owned) in [
+            (3, 1, false),
+            (3, 2, true),
+            (5, 2, false),
+            (5, 3, false),
+            (5, 4, true),
+            (7, 3, false),
+            (7, 4, false),
+            (7, 5, false),
+            (7, 6, true),
+            (9, 4, false),
+            (9, 5, false),
+            (9, 6, false),
+            (9, 7, false),
+            (9, 8, true),
+        ] {
+            let mut s = new_sketch();
+            let spline = run(&mut s, "sketch.spline.fit_point_5", json!({"points": [[1., 2.], [9., 11.], [24., -3.]]}))["curves"][0]
+                .as_str()
+                .unwrap()
+                .to_string();
+            if degree != 5 {
+                run(&mut s, "sketch.spline.change_degree", json!({"curves": [spline.clone()], "degree": degree}));
+            }
+            run(&mut s, "sketch.spline.change_differentiability", json!({"curves": [spline.clone()], "differentiability": differentiability}));
+            run(&mut s, "sketch.spline.handles", json!({"curve": spline}));
+
+            if custom_tangent {
+                let setup = sketch(&s);
+                let curve = setup.curve_index(&spline).unwrap();
+                let CurveKind::Spline { handles, .. } = &setup.curves[curve].kind else { panic!("expected a polynomial fit-point spline") };
+                let handle = *handles.last().unwrap().first().unwrap();
+                let at = setup.point(handle).unwrap();
+                let id = setup.points[handle].id.clone();
+                run(&mut s, "sketch.move_point", json!({"point": id, "to": [at.x + 2.0, at.y + 3.0]}));
+                assert!(
+                    !sketch(&s).natural_handle_splines().contains(&curve),
+                    "degree {degree}, C{differentiability}: setup should turn a tangent handle"
+                );
+            }
+
+            let before = sketch(&s);
+            let curve = before.curve_index(&spline).unwrap();
+            let CurveKind::Spline { pts: fit_points, handles, degree: actual_degree, .. } = &before.curves[curve].kind else {
+                panic!("expected a polynomial fit-point spline")
+            };
+            assert_eq!(*actual_degree, degree);
+            assert_eq!(before.curves[curve].spline_differentiability(), differentiability);
+            let fit_points = fit_points.clone();
+            let handles = handles.clone();
+            let solver_owned = before.solver_owned_derivative_points();
+            let interior_tangent = handles[1][0];
+            assert_eq!(
+                solver_owned.contains(&interior_tangent),
+                interior_tangent_is_solver_owned,
+                "degree {degree}, C{differentiability}, custom tangent {custom_tangent}"
+            );
+
+            let fit_id = before.points[fit_points[0]].id.clone();
+            let from = before.point(fit_points[0]).unwrap();
+            let target = from + v(0.0, 4.0);
+            drag(&mut s, &fit_id, [from.x, from.y], [target.x, target.y]);
+            let after = sketch(&s);
+            assert!(
+                after.point(fit_points[0]).unwrap().dist(target) < 1e-7,
+                "degree {degree}, C{differentiability}, custom tangent {custom_tangent}: fit point did not move"
+            );
+
+            for (index, (fit, row)) in fit_points.iter().zip(&handles).enumerate() {
+                let before_fit = before.point(*fit).unwrap();
+                let after_fit = after.point(*fit).unwrap();
+                for &handle in row {
+                    if solver_owned.contains(&handle) {
+                        continue;
+                    }
+                    let before_vector = before.point(handle).unwrap() - before_fit;
+                    let after_vector = after.point(handle).unwrap() - after_fit;
+                    assert!(
+                        after_vector.dist(before_vector) < 1e-7,
+                        "degree {degree}, C{differentiability}, custom tangent {custom_tangent}: editable derivative {handle} at fit point {index} changed from {before_vector:?} to {after_vector:?}"
+                    );
+                }
+            }
+            if interior_tangent_is_solver_owned {
+                assert!(
+                    after.point(interior_tangent).unwrap().dist(before.point(interior_tangent).unwrap()) > 1e-7,
+                    "degree {degree}, C{differentiability}, custom tangent {custom_tangent}: solver-owned interior tangent did not respond to the moved endpoint"
+                );
+            }
+            let changed_solver_owned_derivative = fit_points
+                .iter()
+                .zip(&handles)
+                .skip(1)
+                .take(fit_points.len().saturating_sub(2))
+                .flat_map(|(_, row)| row.iter())
+                .filter(|handle| solver_owned.contains(handle))
+                .any(|&handle| after.point(handle).unwrap().dist(before.point(handle).unwrap()) > 1e-7);
+            assert_eq!(
+                changed_solver_owned_derivative,
+                usize::from(differentiability) > usize::from(degree.saturating_sub(1)) / 2,
+                "degree {degree}, C{differentiability}, custom tangent {custom_tangent}: continuity-owned derivatives should update exactly when present"
+            );
+        }
+    }
 }
 
 #[test]
