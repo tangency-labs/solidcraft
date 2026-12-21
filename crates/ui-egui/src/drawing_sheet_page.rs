@@ -1008,8 +1008,9 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         if placing {
             // A set being placed goes where its preview is first, as Enter places it (#33833); refused, the
             // tool stays with its picks and the status bar says why.
-            let refused =
-                placing_set.is_some() && crate::drawing_workspace::dimension_set::place_preview(app) && app.drawing_workspace.dimension_set.is_some();
+            let refused = placing_set.is_some()
+                && crate::drawing_workspace::dimension_set::place_preview(app)
+                && crate::drawing_workspace::dimension_set::has_picks(app);
             if !refused {
                 crate::drawing_workspace::close_panel(app);
             }

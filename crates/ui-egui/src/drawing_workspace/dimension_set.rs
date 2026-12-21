@@ -133,6 +133,11 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
 }
 
+/// Whether the tool has picked something for the set it is making.
+pub(crate) fn has_picks(app: &SolveApp) -> bool {
+    app.drawing_workspace.dimension_set.as_ref().is_some_and(|draft| !draft.points.is_empty())
+}
+
 /// Drops the tool's picks, keeping the tool: the first Esc. Whether there were any.
 pub(crate) fn clear_picks(app: &mut SolveApp) -> bool {
     app.drawing_workspace.dimension_set.take().is_some_and(|draft| !draft.points.is_empty())
