@@ -771,14 +771,18 @@ impl Session {
     /// Where component `component`'s first placement is shown: the design's own
     /// ([`solidcraft_doc::Document::component_transform`]) with a joint drag's shown frame over it
     /// ([`Session::drag_moves`]), so what is drawn in the component's frame (its construction
-    /// geometry) follows the part while it is dragged.
+    /// geometry) follows the part while it is dragged. While the active configuration suppresses
+    /// that placement, the first one placed now
+    /// ([`solidcraft_doc::Document::first_placed_path`]): the world has the component's
+    /// construction geometry there, and a feature that reads it finds it there.
     pub fn shown_component_transform(&self, component: u64) -> Mat {
         let moves = self.drag_moves();
-        if moves.is_empty() {
+        let path = self.doc.first_placed_path(component);
+        if moves.is_empty() && path == self.doc.first_path(component) {
             return self.doc.component_transform(component);
         }
         let mut world = IDENTITY;
-        for id in self.doc.first_path(component) {
+        for id in path {
             let Some(o) = self.doc.occurrences.iter().find(|o| o.id == id) else { return self.doc.component_transform(component) };
             world = mat_mul(&world, moves.get(&id).unwrap_or(&o.transform));
         }
@@ -1183,7 +1187,10 @@ impl Session {
         out
     }
 
-    /// Selected authoring placement, or the compatible first-placement frame.
+    /// Selected authoring placement, or the compatible first-placement frame: that of the
+    /// component's first placement that is placed now
+    /// ([`solidcraft_doc::Document::first_placed_path`]), which is where its sketches are drawn
+    /// while the active configuration suppresses its first placement.
     pub fn active_component_frame(&self) -> Mat {
         if let Some(path) = &self.active_occurrence_path
             && let Ok(p) = self.occurrence_placement(path)
@@ -1191,16 +1198,48 @@ impl Session {
         {
             return p.world;
         }
-        let path = self.doc.first_path(self.active_component);
-        self.occurrence_placement(&path).map(|p| p.world).unwrap_or(IDENTITY)
+        let path = self.doc.first_placed_path(self.active_component);
+        match self.occurrence_placement(&path) {
+            Ok(p) => p.world,
+            Err(_) => self.suppressed_placement_frame(&path),
+        }
+    }
+
+    /// The frame of the active component while the active configuration suppresses every
+    /// placement of it: that of its first placement `path` as the design has it, so what is made
+    /// meanwhile from world coordinates stands where it was asked once a row places the component
+    /// again. The identity for a path that places nothing for any other reason.
+    fn suppressed_placement_frame(&self, path: &[u64]) -> Mat {
+        let inactive = self.doc.inactive_pattern_occurrences();
+        if !path.iter().any(|id| inactive.contains(id)) {
+            return IDENTITY;
+        }
+        let stored = self.placed_document().stored_path_placement(path);
+        stored.filter(|(component, m)| *component == self.active_component && m.iter().flatten().all(|x| x.is_finite())).map_or(IDENTITY, |(_, m)| m)
+    }
+
+    /// Names the placement the active component is edited at while none is chosen and its first
+    /// placement is not placed (the active configuration suppresses it): its first placement that
+    /// is placed now, as [`Self::active_path`] gives it. A row that suppresses the placement being
+    /// edited so leaves the edit in the component, as a deleted placement does, and every reader
+    /// that takes "none chosen" as the design's first placement reads the one that is shown.
+    /// Nothing changes while the first placement is placed, or while none is.
+    pub(crate) fn settle_active_placement(&mut self) {
+        if self.active_component == 0 || self.active_occurrence_path.is_some() {
+            return;
+        }
+        let placed = self.doc.first_placed_path(self.active_component);
+        if placed != self.doc.first_path(self.active_component) {
+            self.active_occurrence_path = Some(placed);
+        }
     }
 
     /// The active component's placement as occurrence ids from the top: the one it was activated
-    /// at while that still leads to it, else its first. Empty for the design.
+    /// at while that still leads to it, else its first that is placed now. Empty for the design.
     pub fn active_path(&self) -> Vec<u64> {
         match &self.active_occurrence_path {
             Some(path) if self.doc.path_placement(path).is_some_and(|(component, _)| component == self.active_component) => path.clone(),
-            _ => self.doc.first_path(self.active_component),
+            _ => self.doc.first_placed_path(self.active_component),
         }
     }
 
@@ -1407,12 +1446,13 @@ impl Session {
     }
 
     /// The placement a sketch or construction feature is drawn at: the active one while its
-    /// component is being edited, else the component's first (empty for the design's own).
+    /// component is being edited, else the component's first that is placed now, where the world
+    /// state has it (empty for the design's own).
     pub fn feature_path(&self, component: u64) -> Vec<u64> {
         match &self.active_occurrence_path {
             _ if component == 0 => Vec::new(),
             Some(p) if self.active_component == component => p.clone(),
-            _ => self.doc.first_path(component),
+            _ => self.doc.first_placed_path(component),
         }
     }
 
@@ -1851,6 +1891,7 @@ impl Session {
         if self.active_occurrence_path.as_ref().is_some_and(|p| self.occurrence_placement(p).map_or(true, |p| p.component != self.active_component)) {
             self.active_occurrence_path = None;
         }
+        self.settle_active_placement();
         let selection = std::mem::take(&mut self.selection);
         self.selection = selection.into_iter().filter(|s| !matches!(s, Sel::Occurrence {path} if self.occurrence_placement(path).is_err())).collect();
         // A selected body that is gone cannot be deleted, measured or shown: drop it, so a
