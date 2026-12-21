@@ -2629,9 +2629,469 @@ fn section_quadric_boundary_meets(
     Ok(upper.is_finite().then_some((upper, lower)))
 }
 
+/// A boundary row's degree, borrowed knots and homogeneous control points.
+type RowPolygon<'a> = (usize, &'a [f64], Vec<[f64; 4]>);
+
+impl Net {
+    /// The boundary row of `side` (`BoxSide::ALL` order) as its degree, its knots and its
+    /// homogeneous control points, in the order of the row's own parameter.
+    fn row_polygon(&self, side: usize) -> Option<RowPolygon<'_>> {
+        let (nu, nv) = (self.cn.nu, self.cn.nv);
+        let at = |i: usize, j: usize| -> Option<[f64; 4]> {
+            let k = i.checked_mul(nv)?.checked_add(j)?.checked_mul(4)?;
+            match *self.cn.pw.get(k..k.checked_add(4)?)? {
+                [x, y, z, w] => Some([x, y, z, w]),
+                _ => None,
+            }
+        };
+        let (last_u, last_v) = (nu.checked_sub(1)?, nv.checked_sub(1)?);
+        let (degree, knots, points): (usize, &[f64], Vec<Option<[f64; 4]>>) = match side {
+            0 => (
+                self.cn.q,
+                self.cn.v.as_slice(),
+                (0..nv).map(|j| at(0, j)).collect(),
+            ),
+            1 => (
+                self.cn.q,
+                self.cn.v.as_slice(),
+                (0..nv).map(|j| at(last_u, j)).collect(),
+            ),
+            2 => (
+                self.cn.p,
+                self.cn.u.as_slice(),
+                (0..nu).map(|i| at(i, 0)).collect(),
+            ),
+            3 => (
+                self.cn.p,
+                self.cn.u.as_slice(),
+                (0..nu).map(|i| at(i, last_v)).collect(),
+            ),
+            _ => return None,
+        };
+        let points = points.into_iter().collect::<Option<Vec<_>>>()?;
+        (!points.is_empty()).then_some((degree, knots, points))
+    }
+
+    /// Boundary rows with identical rational definitions, including their continuation.
+    /// Identity proves zero spatial gap on both surfaces even beyond the stored interval.
+    /// None for offsets, whose boundary is not the stored control row.
+    pub(super) fn shared_rows(&self, other: &Self, tolerance: f64) -> Vec<usize> {
+        if self.offset.is_some()
+            || other.offset.is_some()
+            || !(tolerance.is_finite() && tolerance > 0.0)
+        {
+            return Vec::new();
+        }
+        (0..4)
+            .filter(|&a| {
+                let Some((da, ka, pa)) = self.row_polygon(a) else {
+                    return false;
+                };
+                (0..4).any(|b| {
+                    let Some((db, kb, pb)) = other.row_polygon(b) else {
+                        return false;
+                    };
+                    da == db
+                        && ka.len() == kb.len()
+                        && pa.len() == pb.len()
+                        && [false, true].into_iter().any(|reversed| {
+                            same_row((ka, pa.as_slice()), (kb, pb.as_slice()), reversed)
+                        })
+                })
+            })
+            .collect()
+    }
+}
+
+/// Whether the rows `(knots, homogeneous points)` are identically one curve, the
+/// second taken `reversed` or not ([`Net::shared_rows`]).
+// Identity is required here, including on the polynomial continuation beyond the
+// stored knot interval. A tolerance-sized gap on that interval need not stay small
+// at a cap crossing. Identical homogeneous coefficients prove zero spatial gap
+// without subtracting or rounding Euclidean points.
+#[allow(clippy::float_cmp)] // equality of the stored definition, not proximity
+fn same_row(
+    (ka, pa): (&[f64], &[[f64; 4]]),
+    (kb, pb): (&[f64], &[[f64; 4]]),
+    reversed: bool,
+) -> bool {
+    if ka.len() != kb.len() || pa.len() != pb.len() || pa.is_empty() {
+        return false;
+    }
+    let knots_match = if reversed {
+        // Reversal on [0, 1]. For binary floats in that interval, x + y = 1
+        // is exact only when the subtraction below is exact (Sterbenz).
+        ka.iter().zip(kb.iter().rev()).all(|(&x, &y)| {
+            x.is_finite()
+                && y.is_finite()
+                && (0.0..=1.0).contains(&x)
+                && (0.0..=1.0).contains(&y)
+                && ((x >= 0.5 && 1.0 - x == y) || (y >= 0.5 && 1.0 - y == x))
+        })
+    } else {
+        ka == kb && ka.iter().all(|x| x.is_finite())
+    };
+    knots_match
+        && pa.iter().enumerate().all(|(i, a)| {
+            let b = if reversed {
+                pb.get(pb.len() - 1 - i)
+            } else {
+                pb.get(i)
+            };
+            a[3] > 0.0 && a.iter().all(|x| x.is_finite()) && b == Some(a)
+        })
+}
+
+/// Where the net's boundary row `side` meets the normal sections of a piece of an edge: the
+/// planes through the edge point `p(t)` across its tangent `τ(t)` (`over` the piece, `mid`
+/// its middle as point enclosures, `h` the range of `t − t_m`). Certified upper and lower
+/// bounds on the distance from `p(t)` of the row's crossing of the section, proved in
+/// every section of the piece, or `None`. The row is where a net meets a face that stays
+/// tangent to it along the row (another net it shares the row with, [`Net::shared_rows`]),
+/// where the two-parameter system of a transverse meeting is singular.
+///
+/// The crossing solves `g(s; t) = (R(s) − p(t)) · τ(t) = 0` along the row `R`; as in
+/// [`section_quadric_meets`] the root's first-order motion along the edge `s = −g′⁻¹ ∂g/∂t` is
+/// taken out and the unknown is `δ` in `s = s̃ + ρ (t − t_m) + δ`, proved for every `t` of the
+/// piece in one box by Krawczyk's operator, the point as built ([`Net::jet_as_built`]).
+///
+/// # Errors
+///
+/// A cancel.
+fn section_row_meets(
+    net: &Net,
+    side: usize,
+    over: &Moving,
+    mid: &Moving,
+    h: Ivl,
+) -> Result<Option<(f64, f64)>> {
+    let Some((fixed, along_u, (r0, r1))) = net.row(side) else {
+        return Ok(None);
+    };
+    let (mp, mt) = (middle(mid.p), middle(mid.t));
+    let fixed_ivl = Ivl::from(fixed);
+    let eval_at = |s: f64| -> Result<Option<(Vec3, Vec3)>> {
+        let (u, v) = if along_u { (s, fixed) } else { (fixed, s) };
+        Ok(net
+            .at(u, v)?
+            .map(|(x, su, sv)| (x, if along_u { su } else { sv })))
+    };
+    let jet_at = |s: Ivl, near: Vec3| -> Result<Option<(I3, I3)>> {
+        let (u, v) = if along_u {
+            (s, fixed_ivl)
+        } else {
+            (fixed_ivl, s)
+        };
+        Ok(net
+            .jet_near(u, v, near)?
+            .map(|j| (j.p, if along_u { j.su } else { j.sv })))
+    };
+    let at = |y: [f64; 1]| -> Result<Linearised<1>> {
+        let [s] = y;
+        let Some((x, ds)) = eval_at(s)? else {
+            return Ok(None);
+        };
+        Ok(Some(([(x - mp).dot(mt)], [[mt.dot(ds)]])))
+    };
+    let inverse = |j: &[[f64; 1]; 1]| {
+        let [[a]] = *j;
+        (a.is_finite() && a != 0.0).then(|| [[1.0 / a]])
+    };
+    // Newton's start: the row's point nearest the section, on a grid along it (a guess only)
+    let mut start: Option<(f64, f64)> = None;
+    for i in 0..=GUESS_GRID {
+        let s = r0 + (r1 - r0) * f64::from(i) / f64::from(GUESS_GRID);
+        if let Some(([g], _)) = at([s])? {
+            let g = g.abs();
+            if g.is_finite() && start.is_none_or(|(b, _)| g < b) {
+                start = Some((g, s));
+            }
+        }
+    }
+    let Some((_, s_start)) = start else {
+        return Ok(None);
+    };
+    let Some([s_root]) = newton([s_start], &at, &inverse)? else {
+        return Ok(None);
+    };
+    let Some((x, _)) = eval_at(s_root)? else {
+        return Ok(None);
+    };
+    let Some((_, j)) = at([s_root])? else {
+        return Ok(None);
+    };
+    let Some(c) = inverse(&j) else {
+        return Ok(None);
+    };
+    let f_t = (x - mp).dot(middle(mid.t_rate)) - mt.dot(middle(mid.p_rate));
+    let [[c00]] = c;
+    let rate = -c00 * f_t;
+    if !rate.is_finite() {
+        return Ok(None);
+    }
+    let rs = Ivl::from(rate);
+    let s0 = Ivl::from(s_root);
+    let bs = s0 + rs * h;
+    let (Some((p_root, _)), Some((p_over, ds_over))) = (jet_at(s0, x)?, jet_at(bs, x)?) else {
+        return Ok(None);
+    };
+    let moves = scale(ds_over, rs);
+    let f_mid = dot(mid.t, sub(p_root, mid.p));
+    let f_rate = dot(over.t_rate, sub(p_over, over.p)) + dot(over.t, sub(moves, over.p_rate));
+    let at_zero = [f_mid + f_rate * h];
+    let value = |_: [Ivl; 1]| -> Result<Option<[Ivl; 1]>> { Ok(Some(at_zero)) };
+    let jacobian = |y: [Ivl; 1]| -> Result<Option<[[Ivl; 1]; 1]>> {
+        let [ds] = y;
+        let Some((_, deriv)) = jet_at(bs + ds, x)? else {
+            return Ok(None);
+        };
+        Ok(Some([[dot(over.t, deriv)]]))
+    };
+    let Some([ds]) = krawczyk([0.0], c, &value, &jacobian)? else {
+        return Ok(None);
+    };
+    let fs = bs + ds;
+    let built = if along_u {
+        net.jet_as_built(fs, fixed_ivl, x)?
+    } else {
+        net.jet_as_built(fixed_ivl, fs, x)?
+    };
+    if built.is_none() {
+        return Ok(None);
+    }
+    let Some((_, ds_hull)) = jet_at(fs.hull(s0), x)? else {
+        return Ok(None);
+    };
+    let along = sub(scale(ds_hull, rs), over.p_rate);
+    let off = add(add(sub(p_root, mid.p), scale(along, h)), scale(ds_hull, ds));
+    let upper = round_up(length_bound(off) + net.tolerance);
+    let least = sub(p_root, mid.p).map(Ivl::mig);
+    let lower = sqrt(least.iter().map(|v| v * v).sum::<f64>());
+    Ok(upper.is_finite().then_some((upper, lower)))
+}
+
+/// Where the nets `a` and `b` meet in the normal sections of a piece of an edge
+/// ([`section_quadric_meets`]'s set-up): certified upper and lower bounds on the distance
+/// from the edge point of the nearest meeting proved in every section of the piece, or
+/// `None`.
+///
+/// Two meetings are looked for. Where the nets cross, [`section_nets_cross`]. Where they
+/// share a boundary row ([`Net::shared_rows`]), the row ([`section_row_meets`]): the new
+/// surfaces of two tangent faces touch along it, and the transverse system's Jacobian is
+/// singular there. Walls sharing a row at one join may cross at another, so the nearest
+/// proved is taken.
+///
+/// # Errors
+///
+/// A cancel.
+pub(super) fn section_nets_meet(
+    a: &Net,
+    b: &Net,
+    over: &Moving,
+    mid: &Moving,
+    h: Ivl,
+    guess: &Cell<Option<[f64; 2]>>,
+) -> Result<Option<(f64, f64, bool)>> {
+    let mut best =
+        section_nets_cross(a, b, over, mid, h, guess)?.map(|(upper, lower)| (upper, lower, true));
+    for side in a.shared_rows(b, a.tolerance.max(b.tolerance)) {
+        if let Some((upper, lower)) = section_row_meets(a, side, over, mid, h)? {
+            if best.is_none_or(|b| upper < b.0) {
+                best = Some((upper, lower, false));
+            }
+        }
+    }
+    Ok(best)
+}
+
+/// Where the nets `a` and `b` cross in the normal sections of a piece of an edge. The meeting
+/// solves `F(y; t) = (A(u_a, v_a) − B(u_b, v_b), τ · (A − p)) = 0` in the four parameters,
+/// proved for every section of the piece by Krawczyk's operator with the root's first-order
+/// motion along the edge taken out, as for a quadric: `ỹ` Newton's root at `t_m`, `C` the
+/// inverse of `F′` there, `s = −C ∂F/∂t` with `∂F/∂t = (0, 0, 0, τ′ · (A − p) − τ · p′)`, and
+/// `y = ỹ + s (t − t_m) + δ`. Both points are as built ([`Net::jet_as_built`]). `guess`
+/// carries `a`'s parameters of the edge point from piece to piece.
+///
+/// # Errors
+///
+/// A cancel.
+#[allow(clippy::too_many_lines)] // the moving root's set-up, its proof and its distance
+fn section_nets_cross(
+    a: &Net,
+    b: &Net,
+    over: &Moving,
+    mid: &Moving,
+    h: Ivl,
+    guess: &Cell<Option<[f64; 2]>>,
+) -> Result<Option<(f64, f64)>> {
+    let (mp, mt) = (middle(mid.p), middle(mid.t));
+    let at = |y: [f64; 4]| -> Result<Linearised<4>> {
+        let [ua, va, ub, vb] = y;
+        let (Some((pa, au, av)), Some((pb, bu, bv))) = (a.at(ua, va)?, b.at(ub, vb)?) else {
+            return Ok(None);
+        };
+        let d = pa - pb;
+        let col =
+            |s: Vec3, on_section: bool| [s.x, s.y, s.z, if on_section { mt.dot(s) } else { 0.0 }];
+        let minus = |s: Vec3| col(Vec3::new(-s.x, -s.y, -s.z), false);
+        Ok(Some((
+            [d.x, d.y, d.z, (pa - mp).dot(mt)],
+            [col(au, true), col(av, true), minus(bu), minus(bv)],
+        )))
+    };
+    let Some([ua0, va0]) = a.foot(mp, guess.get())? else {
+        return Ok(None);
+    };
+    guess.set(Some([ua0, va0]));
+    let Some([ub0, vb0]) = b.foot(mp, None)? else {
+        return Ok(None);
+    };
+    let Some(root) = newton([ua0, va0, ub0, vb0], &at, &inverse_of_columns4)? else {
+        return Ok(None);
+    };
+    let [ua, va, ..] = root;
+    let Some((pa, _, _)) = a.at(ua, va)? else {
+        return Ok(None);
+    };
+    let Some((_, j)) = at(root)? else {
+        return Ok(None);
+    };
+    let Some(c) = inverse_of_columns4(&j) else {
+        return Ok(None);
+    };
+    // the root's rate along the edge, `s = −C ∂F/∂t` (a choice of centre only)
+    let f_t = (pa - mp).dot(middle(mid.t_rate)) - mt.dot(middle(mid.p_rate));
+    let rate = [
+        -c[0][3] * f_t,
+        -c[1][3] * f_t,
+        -c[2][3] * f_t,
+        -c[3][3] * f_t,
+    ];
+    if !rate.iter().all(|r| r.is_finite()) {
+        return Ok(None);
+    }
+    let [ra, rb, rc, rd] = rate.map(Ivl::from);
+    let [a_u0, a_v0, b_u0, b_v0] = root.map(Ivl::from);
+    let (a_ub, a_vb, b_ub, b_vb) = (a_u0 + ra * h, a_v0 + rb * h, b_u0 + rc * h, b_v0 + rd * h);
+    let (Some(a_root), Some(b_root), Some(a_box), Some(b_box)) = (
+        a.jet_near(a_u0, a_v0, mp)?,
+        b.jet_near(b_u0, b_v0, mp)?,
+        a.jet_near(a_ub, a_vb, mp)?,
+        b.jet_near(b_ub, b_vb, mp)?,
+    ) else {
+        return Ok(None);
+    };
+    let moves_a = add(scale(a_box.su, ra), scale(a_box.sv, rb));
+    let moves_b = add(scale(b_box.su, rc), scale(b_box.sv, rd));
+    let gap = sub(a_root.p, b_root.p);
+    let gap_rate = sub(moves_a, moves_b);
+    let section = dot(mid.t, sub(a_root.p, mid.p));
+    let section_rate =
+        dot(over.t_rate, sub(a_box.p, over.p)) + dot(over.t, sub(moves_a, over.p_rate));
+    let at_zero = [
+        gap[0] + gap_rate[0] * h,
+        gap[1] + gap_rate[1] * h,
+        gap[2] + gap_rate[2] * h,
+        section + section_rate * h,
+    ];
+    let value = |_: [Ivl; 4]| -> Result<Option<[Ivl; 4]>> { Ok(Some(at_zero)) };
+    let jacobian = |y: [Ivl; 4]| -> Result<Option<[[Ivl; 4]; 4]>> {
+        let [da, db, dc, dd] = y;
+        let (Some(ja), Some(jb)) = (
+            a.jet_near(a_ub + da, a_vb + db, mp)?,
+            b.jet_near(b_ub + dc, b_vb + dd, mp)?,
+        ) else {
+            return Ok(None);
+        };
+        let zero = Ivl::from(0.0);
+        let minus = Ivl::from(-1.0);
+        let col = |s: I3, on_section: Ivl| [s[0], s[1], s[2], on_section];
+        Ok(Some([
+            col(ja.su, dot(over.t, ja.su)),
+            col(ja.sv, dot(over.t, ja.sv)),
+            col(scale(jb.su, minus), zero),
+            col(scale(jb.sv, minus), zero),
+        ]))
+    };
+    let Some([da, db, dc, dd]) = krawczyk([0.0; 4], c, &value, &jacobian)? else {
+        return Ok(None);
+    };
+    let (fa_u, fa_v, fb_u, fb_v) = (a_ub + da, a_vb + db, b_ub + dc, b_vb + dd);
+    if a.jet_as_built(fa_u, fa_v, mp)?.is_none() || b.jet_as_built(fb_u, fb_v, mp)?.is_none() {
+        return Ok(None);
+    }
+    // the partials over the hull of the root and the proved box
+    let Some(hull) = a.jet_near(fa_u.hull(a_u0), fa_v.hull(a_v0), mp)? else {
+        return Ok(None);
+    };
+    let along = sub(add(scale(hull.su, ra), scale(hull.sv, rb)), over.p_rate);
+    let off = add(
+        add(sub(a_root.p, mid.p), scale(along, h)),
+        add(scale(hull.su, da), scale(hull.sv, db)),
+    );
+    let upper = round_up(length_bound(off));
+    let least = sub(a_root.p, mid.p).map(Ivl::mig);
+    let lower = sqrt(least.iter().map(|x| x * x).sum::<f64>());
+    Ok(upper.is_finite().then_some((upper, lower)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_rows_reject_weight_changes_at_large_model_scale() {
+        let knots = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let a = [
+            [-1e6, 0.0, 0.0, 1.0],
+            [0.0, 1e6, 0.0, 1.0],
+            [1e6, 0.0, 0.0, 1.0],
+        ];
+        let mut b = a;
+        // 2^-30, a weight change far below the tolerance.
+        let w = 1.0 + 1.0 / 1_073_741_824.0;
+        b[1] = [0.0, 1e6 * w, 0.0, w];
+        assert!(!same_row((&knots, &a), (&knots, &b), false));
+        assert!(same_row((&knots, &a), (&knots, &a), false));
+    }
+
+    #[test]
+    fn shared_rows_reject_rulings_that_diverge_at_an_extended_cap() {
+        let knots = [0.0, 0.0, 1.0, 1.0];
+        let a = [[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0]];
+        let b = [[0.0, 0.0, 0.0, 1.0], [0.0, 0.75e-6, 1.0, 1.0]];
+        assert!(!same_row((&knots, &a), (&knots, &b), false));
+        let reversed = [a[1], a[0]];
+        assert!(same_row((&knots, &a), (&knots, &reversed), true));
+    }
+
+    #[test]
+    // The plane x=2 is tangent to the cylindrical spline wall; moving it to x=1
+    // makes the new wall cross it, so the executive must mate rather than extend.
+    fn transverse_net_meeting_marks_the_edge_for_mating() {
+        use super::super::{net_pair_piece, Dv, PieceBound};
+        let k = Kernel::default();
+        let a = net(&k, &quarter_cylinder());
+        let b = net(&k, &plane_net_at_x(1.0));
+        let p = [1.0, 1.5, 1.5].map(Ivl::from);
+        let section = Moving {
+            p,
+            p_rate: [Ivl::from(0.0); 3],
+            t: [0.0, 0.0, 1.0].map(Ivl::from),
+            t_rate: [Ivl::from(0.0); 3],
+        };
+        let hit = section_nets_meet(&a, &b, &section, &section, Ivl::from(0.0), &Cell::new(None))
+            .unwrap()
+            .unwrap();
+        assert!(hit.2, "a transverse intersection must select mating");
+        assert!(hit.0 >= 3.0_f64.sqrt() - 1.5);
+        let edge = (
+            Dv::constant(Vec3::new(1.0, 1.5, 1.5)),
+            Dv::constant(Vec3::Z),
+        );
+        let piece = net_pair_piece(edge, edge, Ivl::from(0.0), &a, &b, &Cell::new(None)).unwrap();
+        assert!(matches!(piece, PieceBound::Value { crosses: true, .. }));
+    }
 
     /// A bilinear net over three rows in u and two in v whose middle row is at height
     /// `middle`: a plane at 0, a crease in u at its knot otherwise (degree 1: the knot of

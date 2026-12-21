@@ -1,6 +1,6 @@
-//! How far a point lies from a triangle mesh, for measuring a level's error: a box hierarchy over
-//! the original triangles and the closest point of a triangle. Display only and private to
-//! [`super`]: a level's error says how coarse it is drawn, never anything a model depends on.
+//! How far a point lies from a triangle mesh: a box hierarchy over the triangles and the closest
+//! point of a triangle. Display only: a level's error says how coarse it is drawn, and
+//! [`MeshDistance`] serves previews; neither decides anything a model depends on.
 
 use std::cmp::Ordering;
 
@@ -42,6 +42,16 @@ impl Aabb3 {
             min: self.min.min(o.min),
             max: self.max.max(o.max),
         }
+    }
+    /// How far `p` lies outside the box (0 inside).
+    pub(super) fn gap(&self, p: Vec3) -> f64 {
+        let d = |v: f64, lo: f64, hi: f64| (lo - v).max(v - hi).max(0.0);
+        Vec3::new(
+            d(p.x, self.min.x, self.max.x),
+            d(p.y, self.min.y, self.max.y),
+            d(p.z, self.min.z, self.max.z),
+        )
+        .len()
     }
     fn center(&self) -> Vec3 {
         if self.is_empty() {
@@ -180,6 +190,54 @@ impl Bvh {
                 stack.push(node.first as usize);
             }
         }
+    }
+}
+
+/// How far points lie from a triangle mesh, for previews (a dragged part's welds turning red
+/// when they no longer meet the parts they join): never a model decision.
+#[derive(Clone, Debug, Default)]
+pub struct MeshDistance {
+    positions: Vec<Vec3>,
+    triangles: Vec<[u32; 3]>,
+    bvh: Bvh,
+}
+
+impl MeshDistance {
+    /// Over the triangles of `mesh`.
+    pub fn new(mesh: &cad_mesh::Mesh) -> MeshDistance {
+        let boxes: Vec<Aabb3> = mesh
+            .triangles
+            .iter()
+            .map(|t| {
+                let mut b = Aabb3::EMPTY;
+                t.iter()
+                    .filter_map(|&i| mesh.positions.get(i as usize))
+                    .for_each(|p| b.add(*p));
+                b
+            })
+            .collect();
+        MeshDistance {
+            positions: mesh.positions.clone(),
+            triangles: mesh.triangles.clone(),
+            bvh: Bvh::new(&boxes),
+        }
+    }
+
+    /// How far `p` lies from the mesh; infinite for a mesh with no triangle.
+    pub fn measure(&self, p: Vec3) -> f64 {
+        let at = |i: u32| self.positions.get(i as usize).copied();
+        let best = std::cell::Cell::new(f64::INFINITY);
+        self.bvh.visit(
+            |b| b.gap(p) < best.get(),
+            |t| {
+                if let Some(&[a, b, c]) = self.triangles.get(t as usize)
+                    && let (Some(a), Some(b), Some(c)) = (at(a), at(b), at(c))
+                {
+                    best.set(best.get().min(closest_on_triangle(p, a, b, c).dist(p)));
+                }
+            },
+        );
+        best.get()
     }
 }
 

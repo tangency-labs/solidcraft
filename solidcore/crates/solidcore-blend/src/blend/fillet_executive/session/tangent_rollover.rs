@@ -551,7 +551,7 @@ impl FilletSession<'_> {
                     SM_ERR,
                 )
             })?;
-            let (surface, fan, rolled) =
+            let (surface, fan, rolled, _) =
                 onto_edge_roll(k, &*self.objects.target, &inputs, rail, rollover)?.ok_or_else(
                     || {
                         defect(
@@ -1353,7 +1353,7 @@ fn onto_edge_roll(
     inputs: &Inputs,
     rail: usize,
     rollover: Rollover,
-) -> Result<Option<(Surface, FanParameter, Rollover)>> {
+) -> Result<Option<(Surface, FanParameter, Rollover, bool)>> {
     let Some(support) = edge_pipe_support(k, target, inputs, rail, rollover)? else {
         return Ok(None);
     };
@@ -1361,6 +1361,7 @@ fn onto_edge_roll(
         return Ok(None);
     };
     let opposite_normals = support.offset * offset < 0.0;
+    let swept = support.swept();
     Ok(Some((
         support.surface,
         support.fan,
@@ -1368,6 +1369,7 @@ fn onto_edge_roll(
             opposite_normals,
             ..rollover
         },
+        swept,
     )))
 }
 
@@ -1389,6 +1391,35 @@ fn void_faceuse(target: &Brep, face: FaceId) -> Result<Option<FaceuseId>> {
         }
     }
     Ok(None)
+}
+
+/// The outward unit normal of `face` at the point of its surface nearest `point`, on the side of
+/// its void region; `None` where the face has no surface, the drop fails or no use of it faces
+/// a void.
+///
+/// # Errors
+/// Those of the drop, the topology queries and the normal's evaluation.
+fn outward_normal_near(
+    k: &Kernel,
+    target: &Brep,
+    face: FaceId,
+    point: Point3,
+) -> Result<Option<Vec3>> {
+    let Some(surface) = crate::topology::face::p2::surface(target, face)? else {
+        return Ok(None);
+    };
+    let domain = surface.natural_uv_domain_with_nurb(k)?;
+    let dropped =
+        surface.drop_point::<NoObject>(k, point, &domain, &DropPointOptions::default())?;
+    if !dropped.success {
+        return Ok(None);
+    }
+    let Some(away) = void_faceuse(target, face)? else {
+        return Ok(None);
+    };
+    Ok(Some(
+        face_normal_at_uv(k, target, face, dropped.result_uv, away)?.value,
+    ))
 }
 
 /// The pipe about `rollover.edge` as `rail`'s support: its fan runs from the faces' outward
@@ -1413,25 +1444,47 @@ fn edge_pipe_support(
     };
     let mut normals = [Vec3::UNDEF; 2];
     for (normal, face) in normals.iter_mut().zip([rolled_off, rollover.face]) {
-        let Some(surface) = crate::topology::face::p2::surface(target, face)? else {
+        let Some(n) = outward_normal_near(k, target, face, middle)? else {
             return Ok(None);
         };
-        let domain = surface.natural_uv_domain_with_nurb(k)?;
-        let dropped =
-            surface.drop_point::<NoObject>(k, middle, &domain, &DropPointOptions::default())?;
-        if !dropped.success {
-            return Ok(None);
-        }
-        let Some(away) = void_faceuse(target, face)? else {
-            return Ok(None);
-        };
-        *normal = face_normal_at_uv(k, target, face, dropped.result_uv, away)?.value;
+        *normal = n;
     }
-    let Some(support) = edge_support(k, &curve, ivl, normals, at, offset.abs())? else {
+    // a pipe swept about a curve that is neither a line nor a circle is asked to lie within a
+    // hundredth of the body's tolerance of the exact one ([`PIPE_FIT`])
+    let fit = target.tolerance() * PIPE_FIT;
+    let Some(support) = edge_support(k, &curve, ivl, normals, at, offset.abs(), fit)? else {
         return Ok(None);
     };
+    // a swept pipe is not clipped where it folds, as a torus is: the tube of the ball's radius
+    // over the faces' outward fan is proved regular all along the edge, or it is no support.
+    // The proof runs on a standing copy, as the trial that first builds this support does, so
+    // the trial and the roll it decides take the same answer.
+    if support.swept() {
+        let mut copy = target.clone_standing_for_self()?;
+        let Some(eu) = crate::topology::edgeuse::p1::primary_edgeuse(&copy, rollover.edge)? else {
+            return Ok(None);
+        };
+        let regular = probe(crate::query::tangent_edge::tube_regularity(
+            k,
+            &mut copy,
+            eu,
+            offset.abs(),
+            true,
+        ))?;
+        if regular != Some(crate::query::tangent_edge::TubeRegularity::Regular) {
+            return Ok(None);
+        }
+    }
     Ok(Some(support))
 }
+
+/// The share of the body's tolerance the sweep is asked to keep a pipe about a sharp edge's
+/// curve within the exact pipe ([`edge_support`]): a hundredth, so the rail traced on it is
+/// left nearly all of the bound [`rail_on_edge`] checks it on the edge by (the solver's fit and
+/// twice the edge's zone, each at least the body's tolerance). It is the sweep's asked fit, not
+/// a proved one: the rail is checked on the edge after the trace, and each section's ball in
+/// the faces' own fan ([`carried_rolled`]).
+const PIPE_FIT: f64 = 0.01;
 
 /// Whether the direction `to` lies in the fan between the unit normals `n0` and `n1`, each
 /// at least `tol` radians from it.
@@ -1460,15 +1513,16 @@ fn carried_rolled(
     sides: &Sides,
     rollovers: [Option<Rollover>; 2],
 ) -> Result<bool> {
-    // each rolled side's fan surface and its v range, for an edge the ball rolls onto
-    let mut fans: [Option<(Surface, FanParameter, f64, f64)>; 2] = [None, None];
+    // each rolled side's fan, for an edge the ball rolls onto
+    let mut fans: [Option<RolledFan>; 2] = [None, None];
     let mut rollovers = rollovers;
     for (rail, rollover) in rollovers.iter_mut().enumerate() {
         let Some(rollover) = rollover else {
             continue;
         };
         if rollover.onto_edge {
-            let Some((surface, axis, rolled)) = onto_edge_roll(k, target, inputs, rail, *rollover)?
+            let Some((surface, axis, rolled, swept)) =
+                onto_edge_roll(k, target, inputs, rail, *rollover)?
             else {
                 return Ok(false);
             };
@@ -1480,7 +1534,7 @@ fn carried_rolled(
                 FanParameter::V => (domain.min().y, domain.max().y),
             };
             if let Some(slot) = fans.get_mut(rail) {
-                *slot = Some((surface, axis, lo, hi));
+                *slot = Some((surface, axis, lo, hi, swept));
             }
             continue;
         }
@@ -1533,7 +1587,8 @@ fn carried_rolled(
             if rollover.onto_edge {
                 // the ball lies in the fan: its direction from the contact is between the
                 // fan's end normals, each at least `fan_margin` from it
-                let Some((fan_surface, axis, lo, hi)) = fans.get(rail).and_then(Option::as_ref)
+                let Some((fan_surface, axis, lo, hi, swept)) =
+                    fans.get(rail).and_then(Option::as_ref)
                 else {
                     return Ok(false);
                 };
@@ -1569,12 +1624,29 @@ fn carried_rolled(
                         at_hi.y = *hi;
                     }
                 }
-                let n0 = pipe.evaluate_normal(k, at_lo, KnotSide::Left, KnotSide::Left)?;
-                let n1 = pipe.evaluate_normal(k, at_hi, KnotSide::Left, KnotSide::Left)?;
                 let Some(slot) = solver.base().surface(rail)? else {
                     return Ok(false);
                 };
                 let contact = slot.surface.surface.base_point_extending_for_call(k, uv)?;
+                // a swept pipe's fan is the faces' at the edge's middle carried along it, so
+                // the ball is held to the faces' own normals at its contact instead; a torus's
+                // or a cylinder's fan is the faces' all along
+                let (n0, n1) = if *swept {
+                    let n0 = match inputs.faces.get(rail) {
+                        Some(&rolled_off) => outward_normal_near(k, target, rolled_off, contact)?,
+                        None => None,
+                    };
+                    let n1 = outward_normal_near(k, target, rollover.face, contact)?;
+                    let (Some(n0), Some(n1)) = (n0, n1) else {
+                        return Ok(false);
+                    };
+                    (n0, n1)
+                } else {
+                    (
+                        pipe.evaluate_normal(k, at_lo, KnotSide::Left, KnotSide::Left)?,
+                        pipe.evaluate_normal(k, at_hi, KnotSide::Left, KnotSide::Left)?,
+                    )
+                };
                 let centre =
                     crate::blend::fillet_solver::p2::eval_offset(k, solver.base_mut(), rail, uv)?;
                 if !in_fan(centre - contact, n0, n1, fan_margin)? {
@@ -1610,6 +1682,11 @@ fn carried_rolled(
     }
     Ok(true)
 }
+
+/// A side rolled onto an edge, as [`carried_rolled`] tests its balls: the edge's support, the
+/// parameter that runs over its fan and that parameter's range, and whether the support is
+/// swept about a curve that is neither a line nor a circle ([`EdgeSupport::swept`]).
+type RolledFan = (Surface, FanParameter, f64, f64, bool);
 
 /// The most boxes [`nurb_offset_unfolded`] encloses for one face.
 const FOLD_BOXES: usize = 131_072;

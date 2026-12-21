@@ -461,6 +461,20 @@ fn row(s: &mut Session, p: &Value) -> Result<Value> {
         if s.doc.configs.rows.len() == 1 && !s.doc.configs.rules.is_empty() {
             return Err(bad(cmd, "delete rules before deleting the last configuration row"));
         }
+        // A study that switches to this row would take a row of the same name made later.
+        let keyed: Vec<&str> =
+            s.doc.assembly.studies.iter().filter(|m| m.configs.iter().any(|k| k.config == name)).map(|m| m.name.as_str()).collect();
+        if !keyed.is_empty() {
+            return Err(bad(
+                cmd,
+                format!(
+                    "motion {} {} switch to `{name}`: change {} first",
+                    if keyed.len() == 1 { "study" } else { "studies" },
+                    keyed.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", "),
+                    if keyed.len() == 1 { "it" } else { "them" }
+                ),
+            ));
+        }
         let t = &mut s.doc_mut().configs;
         let removed = t.rows.remove(i);
         std::sync::Arc::make_mut(&mut t.row_identities).remove(&removed.id);
@@ -2004,6 +2018,22 @@ mod tests {
         assert!(s.doc.configs.columns.contains(&super::Column::Material("KB".into())), "{:?}", s.doc.configs.columns);
         let err = s.execute("config.column", &json!({"material": "KB (K:9)"})).unwrap_err().to_string();
         assert!(err.contains("no body `KB (K:9)`"), "{err}");
+    }
+
+    /// A row a motion study switches to is not deleted: a row made later under its name would be switched to.
+    #[test]
+    fn a_row_a_motion_study_switches_to_is_not_deleted() {
+        let mut s = Session::default();
+        run(&mut s, "config.row", json!({"name": "Closed"}));
+        run(&mut s, "config.row", json!({"name": "Open"}));
+        run(&mut s, "motion.study", json!({"name": "S", "steps": 10, "configs": [{"step": 0, "config": "Closed"}, {"step": 5, "config": "Open"}]}));
+        let e = s.execute("config.row", &json!({"name": "Open", "delete": true})).unwrap_err().to_string();
+        assert!(e.contains("motion study `S`") && e.contains("`Open`"), "{e}");
+        assert_eq!(s.doc.configs.rows.len(), 2);
+        let study = s.doc.assembly.studies[0].id;
+        run(&mut s, "motion.study", json!({"study": study, "configs": [{"step": 0, "config": "Closed"}]}));
+        run(&mut s, "config.row", json!({"name": "Open", "delete": true}));
+        assert_eq!(s.doc.configs.rows.len(), 1);
     }
 
     fn run(s: &mut Session, id: &str, p: Value) -> Value {

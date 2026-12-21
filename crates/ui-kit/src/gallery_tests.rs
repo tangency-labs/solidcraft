@@ -2047,7 +2047,7 @@ pub const ELEMENTS: &[Element] = &[
     }),
     element!("segmented_icons", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, s| {
         row(ui, "Gallery", |ui| {
-            segmented_icons(ui, &mut s.selected, &[IconSegment { key: "normal", icon: "normal", tip: "Normal".into() }], &[]);
+            segmented_icons(ui, &mut s.selected, &[IconSegment { key: "normal", icon: "normal", tip: "Normal".into(), enabled: true }], &[]);
         });
     }),
     element!("checkbox", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, s| {

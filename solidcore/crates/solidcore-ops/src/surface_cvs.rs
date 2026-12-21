@@ -55,7 +55,8 @@ pub use edit::{
     edit_faces, EdgeEdited, EdgeKind, EditLimits, EditRefusal, EditReport, FaceEdited, FaceRebuild,
     NetShape, EDIT_MAX_SAMPLES,
 };
-pub use field::field_face;
+pub use field::{field_face, field_of_moves, offset_field};
+pub use solidcore::nurbs::offset_field::{Lock as FieldLock, Locks as FieldLocks, OffsetField};
 
 /// The most sample points a rebuild fits (rows times columns).
 pub const REBUILD_MAX_SAMPLES: usize = 1 << 20;
@@ -293,6 +294,32 @@ pub fn face_surface_net(
     max_points: usize,
 ) -> std::result::Result<FaceNet, NetRefusal> {
     face_spline(body, face, max_points).map(|(read, _)| read)
+}
+
+/// The control net Edit Face moves on face `face` of `body` ([`field::field_of_moves`]): a
+/// B-spline face's own, as [`face_surface_net`] reads it, or an analytic face's (a plane,
+/// cylinder, cone, sphere or torus) exact NURBS form over the face, as [`face_net`] converts it,
+/// which the edit then keeps. Edit Face is asked for by the user: the kernel never converts a face
+/// on its own. An analytic face's net has no sense of its own to the face (`same_sense` `None`).
+/// At most `max_points` points are read.
+///
+/// # Errors
+/// As [`face_surface_net`]; an analytic face with no exact NURBS form over it (a face with
+/// holes, a blend or sweep by its definition) as [`NetRefusal::NotSpline`] by its kind.
+pub fn face_edit_net(
+    body: &Brep,
+    face: usize,
+    max_points: usize,
+) -> std::result::Result<FaceNet, NetRefusal> {
+    match face_surface_net(body, face, max_points) {
+        Err(NetRefusal::NotSpline { kind }) => {
+            let sheet = face_sheet(body, face).map_err(|_| NetRefusal::NotSpline { kind })?;
+            let mut read = face_surface_net(&sheet, 0, max_points)?;
+            read.same_sense = None;
+            Ok(read)
+        }
+        read => read,
+    }
 }
 
 /// The face record `face` of `body` and the knots and net of the B-spline surface of its own it

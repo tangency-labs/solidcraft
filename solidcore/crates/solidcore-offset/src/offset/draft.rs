@@ -421,6 +421,27 @@ pub fn draft_surface(
             };
             let mut tilted = surf.copy(k)?;
             tilted.clear_definition();
+            let face_dom = b.face(f)?.uv_domain;
+            let nat = tilted.natural_uv_domain_with_nurb(k)?;
+            let valid = |d: crate::geom::extent2d::Extent2d| {
+                d.u_min().is_finite()
+                    && d.u_max().is_finite()
+                    && d.v_min().is_finite()
+                    && d.v_max().is_finite()
+                    && d.u_min() <= d.u_max()
+                    && d.v_min() <= d.v_max()
+            };
+            if valid(face_dom) && valid(nat) {
+                let expanded = crate::geom::extent2d::Extent2d::from_bounds(
+                    nat.u_min().min(face_dom.u_min()),
+                    nat.v_min().min(face_dom.v_min()),
+                    nat.u_max().max(face_dom.u_max()),
+                    nat.v_max().max(face_dom.v_max()),
+                );
+                if expanded != nat {
+                    tilted.adjust_step_uv_domain(k, &expanded)?;
+                }
+            }
             let mut turn = Axis2Placement::IDENTITY;
             turn.rotate_about_axis_at_point(d.turn, d.hinge, d.axis);
             tilted.transform(k, &turn, None)?;

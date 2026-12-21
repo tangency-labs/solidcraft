@@ -99,6 +99,27 @@ fn section_by_a_construction_plane() {
     assert!(s.execute("inspect.section", &json!({"plane": "Nope"})).is_err());
 }
 
+/// A section plane's reply (the plane made and the list of planes) reads plain zeros for the
+/// axes the plane does not lie along, for a named plane, a flipped one and an `{origin, normal}` one.
+#[test]
+fn section_plane_replies_have_no_negative_zero() {
+    let mut s = Session::default();
+    let mut signed = Vec::new();
+    for plane in [json!({"plane": "XZ", "at": 3}), json!({"plane": "XY", "flip": true}), json!({"plane": "YZ", "flip": true})] {
+        let r = run(&mut s, "inspect.section", plane.clone());
+        for (path, v) in [("section.normal", &r["section"]["normal"]), ("planes[0].normal", &r["planes"][0]["normal"])] {
+            for c in v.as_array().unwrap() {
+                let x = c.as_f64().unwrap();
+                if x == 0.0 && x.is_sign_negative() {
+                    signed.push(format!("{plane} {path}: {v}"));
+                    break;
+                }
+            }
+        }
+    }
+    assert!(signed.is_empty(), "negative zero in a section reply: {signed:?}");
+}
+
 /// Refs #6206: mirror both a revolve and its rectangular pattern, rather than substituting
 /// two unrelated extrudes. Each annular cylinder has volume π(4² − 2²) × 4 = 48π.
 #[test]

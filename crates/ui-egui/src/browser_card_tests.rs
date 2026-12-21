@@ -2832,6 +2832,12 @@ fn component_rows_carry_the_identification_colour() {
     let [r, g, b] = h.app.session.doc.component_identification_color(component);
     assert_eq!(bar(&h), Some(Color32::from_rgb(r, g, b)), "Component Colors marks every component");
     assert_eq!(component_colour_bar(&h.app, 0), None, "still not the design row");
+    // Colour-tab descendants reuse the component's active identification colour (#27671).
+    h.app.preferences.browser_color_tabs = true;
+    let mut cache = cache::Cache::default();
+    cache.prepare(&h.app);
+    assert_eq!(component_tab_color(&h.app, &cache, component), Some(Color32::from_rgb(r, g, b)), "descendant colour tab matches Component Colors");
+    h.app.preferences.browser_color_tabs = false;
     h.app.run("inspect.colored_components", json!({"enabled": false})).unwrap();
     assert_eq!(bar(&h), None);
     // A colour of its own marks the row whatever the switch says, so the mark follows the colour.
@@ -3410,6 +3416,39 @@ fn the_browser_menu_folds_and_opens_the_whole_tree() {
     assert!(crate::browser::is_open(&h.app, "c0/bodies", false), "opened");
 }
 
+#[test]
+fn the_browser_menu_expand_visible_opens_visible_and_closes_hidden_and_metadata_rows() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 2, "width": 3, "height": 4})).unwrap();
+    let vis_occ = h.app.run("component.create", json!({"name": "VisiblePart"})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 2, "width": 2, "height": 2})).unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    let hid_occ = h.app.run("component.create", json!({"name": "HiddenPart"})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    h.app.run("browser.visibility", json!({"paths": [[hid_occ]], "visible": false})).unwrap();
+    h.app.preferences.hide_origin = crate::prefs::OriginDisplay::Automatic;
+    h.frames(3);
+
+    // Expand All opens everything, including metadata folders, Origin, and hidden placement.
+    crate::browser::menu_action(&mut h.app, "expand-all").unwrap();
+    assert!(crate::browser::is_open(&h.app, "docsettings", false));
+    assert!(crate::browser::is_open(&h.app, "namedviews", false));
+    assert!(crate::browser::is_open(&h.app, "origin", false));
+    assert!(crate::browser::is_open(&h.app, "c0/features", false));
+    assert!(crate::browser::is_open(&h.app, &format!("o:{hid_occ}"), false));
+
+    // Expand All Visible keeps visible branches open and collapses hidden/metadata/automatic-hidden Origin rows.
+    crate::browser::menu_action(&mut h.app, "expand-visible").unwrap();
+    assert!(crate::browser::is_open(&h.app, "c0/bodies", false));
+    assert!(crate::browser::is_open(&h.app, &format!("o:{vis_occ}"), false));
+    assert!(crate::browser::is_open(&h.app, &format!("o:{vis_occ}/bodies"), false));
+    assert!(!crate::browser::is_open(&h.app, "docsettings", false));
+    assert!(!crate::browser::is_open(&h.app, "namedviews", false));
+    assert!(!crate::browser::is_open(&h.app, "origin", false), "Automatic Origin is hidden once a body exists");
+    assert!(!crate::browser::is_open(&h.app, "c0/features", false));
+    assert!(!crate::browser::is_open(&h.app, &format!("o:{hid_occ}"), false));
+}
+
 /// #26235: right-clicking a folder or group offers Expand Below / Collapse Below scoped to that
 /// branch, and Expand All / Collapse All run from default or rebound keyboard shortcuts without
 /// cancelling active tools.
@@ -3431,17 +3470,24 @@ fn folder_and_group_menus_fold_their_branch_and_shortcuts_fold_the_tree() {
     let folder_menu = crate::browser::folder_items(&h.app, 0, "bodies", "c0");
     let collapse_folder = folder_menu.iter().find(|i| i.id == "browser.collapse_all").expect("folder Collapse Below");
     let expand_folder = folder_menu.iter().find(|i| i.id == "browser.expand_all").expect("folder Expand Below");
+    let expand_vis_folder = folder_menu.iter().find(|i| i.id == "browser.expand_visible").expect("folder Expand Visible Below");
     crate::context_menu::run_item(&mut h.app, collapse_folder, egui::Pos2::ZERO);
     assert!(crate::browser::is_open(&h.app, "c0/bodies", true), "folder itself stays open");
     assert!(!crate::browser::is_open(&h.app, &outer_key, true) && !crate::browser::is_open(&h.app, &inner_key, true));
     assert!(crate::browser::is_open(&h.app, &sk_key, true), "other folder's group is untouched");
     crate::context_menu::run_item(&mut h.app, expand_folder, egui::Pos2::ZERO);
     assert!(crate::browser::is_open(&h.app, &outer_key, false) && crate::browser::is_open(&h.app, &inner_key, false));
+    h.app.run("browser.visibility", json!({"tree_folders": [&inner_key], "visible": false})).unwrap();
+    crate::context_menu::run_item(&mut h.app, expand_vis_folder, egui::Pos2::ZERO);
+    assert!(crate::browser::is_open(&h.app, &outer_key, false));
+    assert!(!crate::browser::is_open(&h.app, &inner_key, false), "hidden subgroup collapses on Expand Visible Below");
+    h.app.run("browser.visibility", json!({"tree_folders": [&inner_key], "visible": true})).unwrap();
 
     // Group right-click menu: Collapse Below folds nested subgroups while keeping the clicked group open.
     let group_menu = crate::browser::group_items(&h.app, outer, "c0");
     let collapse_group = group_menu.iter().find(|i| i.id == "browser.collapse_all").expect("group Collapse Below");
     let expand_group = group_menu.iter().find(|i| i.id == "browser.expand_all").expect("group Expand Below");
+    assert!(group_menu.iter().any(|i| i.id == "browser.expand_visible"), "group Expand Visible Below");
     crate::context_menu::run_item(&mut h.app, collapse_group, egui::Pos2::ZERO);
     assert!(crate::browser::is_open(&h.app, &outer_key, true), "clicked group stays open");
     assert!(!crate::browser::is_open(&h.app, &inner_key, true), "nested subgroup collapses");

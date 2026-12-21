@@ -576,6 +576,40 @@ fn one_run_on_column_finds_the_nearest_overhang_across_bodies() {
 }
 
 #[test]
+fn face_decisions_use_the_cylinder_instead_of_its_display_facets() {
+    let body = kernel::cylinder(Vec3::ZERO, Vec3::Z, 5.0, 20.0).unwrap();
+    let mut state = ModelState::default();
+    let p = Vec3::new(10.0, 0.0, 10.0);
+    for chord in [1.0, 0.01] {
+        let b = ModelBody::new("Cylinder".into(), body.clone(), 0);
+        b.mesh.set(Arc::new(body.mesh(&kernel::MeshTolerance::chord(chord)).unwrap())).unwrap();
+        state.bodies = vec![b];
+        // The point is at radius 10; the cylinder radius is 5, so the wall is exactly 5 away.
+        // Both caps are 10 away. At the seam, the inscribed facets have normals tilted
+        // away from X by half their angular span. Changing the chord changes those
+        // normals, whereas the exact closest point (5, 0, 10) always has normal X.
+        let near = faces_near(&state, p, 5.0, &[]);
+        assert_eq!(near.len(), 1);
+        // Both are worked out in floating point at sizes of about 20: 1e-12 is far above their
+        // rounding and far below the tilt of a display facet (about 0.6 rad at chord 1).
+        assert!((near[0].0 - 5.0).abs() < 1e-12, "{}", near[0].0);
+        assert!(near[0].3.dist(Vec3::X) < 1e-12, "{:?}", near[0].3);
+        let b = &state.bodies[0];
+        // Analytically sqrt(5² + 0²) - 5 = 0. The closest-point surface
+        // evaluation and subtraction are floating point, so bit-exact zero is
+        // not required. Allow 16 machine epsilons at the largest coordinate
+        // scale (20 mm): 7.11e-14 mm, far below the pick tolerance.
+        let (distance, face) = nearest_object_face(b, Vec3::new(5.0, 0.0, 10.0), None).unwrap();
+        assert_eq!(face, near[0].2 as usize);
+        assert!((0.0..=16.0 * f64::EPSILON * 20.0).contains(&distance), "distance {distance}");
+        // Starting on the top cap, the ray passes that cap and reaches the bottom
+        // exactly 20 below it, even when solid ray firing refuses the boundary start.
+        let hit = ray_face(b, Vec3::new(0.0, 0.0, 20.0), -Vec3::Z).unwrap();
+        assert!((hit.0 - 20.0).abs() < 1e-12, "{}", hit.0);
+    }
+}
+
+#[test]
 fn hole_reference_frame_ignores_display_tessellation() {
     let mut doc = Document::new("exact reference frame");
     doc.add_feature(feature(serde_json::json!({"type": "box", "corner": [0, 0, 0], "length": "20", "width": "16", "height": "10"})), Some("Plate"))

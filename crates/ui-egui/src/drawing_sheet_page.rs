@@ -317,6 +317,9 @@ pub struct Page {
     /// The object under the pointer on the last frame, as the selection names it: what a
     /// right-click's menu is about.
     hover: Option<solidcraft_engine::Sel>,
+    /// The parts list under the pointer on the last frame. A table is not one of the selection's
+    /// objects, so a right-click's menu finds it here ([`parts_list_under`]).
+    parts_list: Option<u64>,
     /// The sheet the last frame drew and where its paper was on screen: a right-click's menu finds
     /// the model line under the pointer with it ([`line_under`]).
     drawn_at: Option<(u64, OnScreen)>,
@@ -343,6 +346,7 @@ impl Default for Page {
             pictures: PictureTextures::default(),
             view_tools: Default::default(),
             hover: None,
+            parts_list: None,
             drawn_at: None,
             shown: None,
             line_width: LineWidthDisplay::Paper,
@@ -488,6 +492,7 @@ pub(crate) fn select_sheet(app: &mut SolveApp, sheet: u64) {
         page.pictures = PictureTextures::default();
         page.view_tools = Default::default();
         page.hover = None;
+        page.parts_list = None;
         page.drawn_at = None;
         page.shown = None;
     }
@@ -496,6 +501,11 @@ pub(crate) fn select_sheet(app: &mut SolveApp, sheet: u64) {
 /// The object of the open drawing under the pointer on the last frame, as the selection names it.
 pub(crate) fn hovered(app: &SolveApp) -> Option<solidcraft_engine::Sel> {
     app.drawing_workspace.page.hover.clone()
+}
+
+/// The parts list under the pointer on the last frame: a right-click's menu offers Renumber for it.
+pub(crate) fn parts_list_under(app: &SolveApp) -> Option<u64> {
+    app.drawing_workspace.page.parts_list
 }
 
 /// The model line under screen point `at` on the sheet the last frame drew, within the band the
@@ -989,6 +999,10 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     let hovered_object = hovered_balloon_tip.map(|(id, _)| id).or_else(|| hit.map(|hit| hit.object));
     app.drawing_workspace.page.hover =
         hovered_object.filter(|object| drawing.has_object(*object)).map(|object| solidcraft_engine::Sel::Drawing { drawing: drawing.id, object });
+    // The parts list under the pointer, for its menu's Renumber: only while it is what the hover is,
+    // not a balloon's tip drawn over it.
+    app.drawing_workspace.page.parts_list =
+        hit.filter(|hit| hit.kind == ObjectKind::PartsList && hovered_object == Some(hit.object)).map(|hit| hit.object);
     app.drawing_workspace.page.drawn_at = Some((sheet, at));
     // A right-click, as in the model and a sketch: it finishes the tool in hand, keeping its work as
     // the card's Finish does, or else opens the menu on what is under the pointer.
@@ -1415,6 +1429,10 @@ pub(crate) struct Marks {
     /// What a sheet drag moves, kept the same way ([`Marks::paint_dragged`]): the frames after the
     /// first move the same meshes as far as the drag has gone (#30731).
     dragged: std::sync::Mutex<Option<KeptInk>>,
+    /// The groups of a sheet drag that go another way than [`Marks::dragged`]'s, kept the same way, one
+    /// each: a view in the drag goes by its line-up's rule, and what sits on it with it, so a drag of
+    /// a view and a note keeps both groups' meshes (#30731).
+    dragged_more: std::sync::Mutex<Vec<Option<KeptInk>>>,
     /// What is hovered or selected, drawn again in the accent and kept the same way
     /// ([`Marks::paint_lit`]): stroked once for the objects lit, then shown again each frame, so a
     /// selected table isn't stroked again every frame of a drag (#30733).
@@ -1737,6 +1755,7 @@ impl Marks {
             error: None,
             ink: Default::default(),
             dragged: Default::default(),
+            dragged_more: Default::default(),
             lit: Default::default(),
             lit_before: Default::default(),
         };
@@ -2068,13 +2087,54 @@ impl Marks {
         labels: &[u64],
         accent: Color32,
     ) {
+        self.paint_dragged_group(painter, at, visible, ppp, pictures, objects, owners, labels, accent, 0);
+    }
+
+    /// [`Self::paint_dragged`] for one of a drag's groups, `slot`: each group keeps its own meshes,
+    /// the first in [`Marks::dragged`], so groups going different ways don't make each other's again
+    /// every frame.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn paint_dragged_group(
+        &self,
+        painter: &egui::Painter,
+        at: &OnScreen,
+        visible: Aabb2,
+        ppp: f32,
+        pictures: &PictureTextures,
+        objects: &[SheetObject],
+        owners: &[u64],
+        labels: &[u64],
+        accent: Color32,
+        slot: usize,
+    ) {
         let only = Only { owners, labels };
+        let paint = |kept: &mut Option<KeptInk>| self.paint_kept(kept, painter, at, visible, [accent; 5], ppp, Some(only), true, KeptAs::Picture);
         // Pictures are painted from their textures in their place among the marks, as the sheet's are.
-        let Some(mut kept) = (!self.pictured(Some(only))).then(|| self.dragged.lock().ok()).flatten() else {
+        let kept = !self.pictured(Some(only))
+            && match slot.checked_sub(1) {
+                None => self.dragged.lock().map(|mut kept| paint(&mut kept)).is_ok(),
+                Some(index) => self
+                    .dragged_more
+                    .lock()
+                    .map(|mut more| {
+                        if more.len() <= index {
+                            more.resize_with(index + 1, || None);
+                        }
+                        more.get_mut(index).map(paint)
+                    })
+                    .is_ok_and(|painted| painted.is_some()),
+            };
+        if !kept {
             self.paint_some(painter, at, visible, [accent; 5], ppp, pictures, objects, Some(only), true);
-            return;
-        };
-        self.paint_kept(&mut kept, painter, at, visible, [accent; 5], ppp, Some(only), true, KeptAs::Picture);
+        }
+    }
+
+    /// Lets go of the meshes of a sheet drag's groups past its first `groups`: a drag with fewer
+    /// groups than the last one doesn't hold the others' meshes.
+    pub(crate) fn keep_dragged_groups(&self, groups: usize) {
+        if let Ok(mut more) = self.dragged_more.lock() {
+            more.truncate(groups.saturating_sub(1));
+        }
     }
 
     /// Every mark, or with `only` the marks of those objects, each in its role's colour of `colours`
@@ -2330,9 +2390,9 @@ fn picture_of<'a>(meshes: impl IntoIterator<Item = &'a egui::Mesh>, origin: [i32
     picture_counted(meshes, origin, size, ppp).0
 }
 
-/// [`picture_of`], and how many pixel centres it tested. Each triangle is walked row by row between
-/// its edges, not over its whole box, so a long diagonal line costs about its length, not its
-/// width times its height (#30733).
+/// [`picture_of`], and how many pixel centres it tested. Which pixels each triangle covers, and its
+/// corners' weights there, are [`cad_geom::raster::cover_triangle`]'s: a long diagonal line costs
+/// about its length, not its width times its height (#30733).
 fn picture_counted<'a>(meshes: impl IntoIterator<Item = &'a egui::Mesh>, origin: [i32; 2], size: [usize; 2], ppp: f32) -> (Vec<Color32>, usize) {
     let [width, height] = size;
     let mut tested = 0usize;
@@ -2342,63 +2402,19 @@ fn picture_counted<'a>(meshes: impl IntoIterator<Item = &'a egui::Mesh>, origin:
     }
     let place = |v: &egui::epaint::Vertex| [v.pos.x * ppp - origin[0] as f32, v.pos.y * ppp - origin[1] as f32];
     let rgba = |c: Color32| [c.r(), c.g(), c.b(), c.a()].map(f32::from);
-    // Positive inside a triangle whose corners run so the area is positive.
-    let edge = |p0: [f32; 2], p1: [f32; 2], p: [f32; 2]| (p1[0] - p0[0]) * (p[1] - p0[1]) - (p1[1] - p0[1]) * (p[0] - p0[0]);
-    // A centre on the edge from p0 to p1 counts when the triangle lies below it (a top edge) or to
-    // its right (a left edge), screen y pointing down.
-    let counts = |w: f32, p0: [f32; 2], p1: [f32; 2]| w > 0.0 || (w == 0.0 && (p1[1] < p0[1] || (p1[1] == p0[1] && p1[0] > p0[0])));
     for mesh in meshes {
         for &[i, j, k] in mesh.indices.as_chunks::<3>().0 {
             let corner = |n: u32| mesh.vertices.get(n as usize);
             let (Some(a), Some(b), Some(c)) = (corner(i), corner(j), corner(k)) else { continue };
-            let (a, mut b, mut c) = ((place(a), rgba(a.color)), (place(b), rgba(b.color)), (place(c), rgba(c.color)));
-            let mut area = edge(a.0, b.0, c.0);
-            if !area.is_finite() || area == 0.0 {
-                continue;
-            }
-            if area < 0.0 {
-                std::mem::swap(&mut b, &mut c);
-                area = -area;
-            }
-            // The pixels whose centres lie in the triangle's box.
-            let range = |lo: f32, hi: f32, n: usize| ((lo - 0.5).ceil().max(0.0) as usize, ((hi - 0.5).floor() + 1.0).clamp(0.0, n as f32) as usize);
-            let (x0, x1) = range(a.0[0].min(b.0[0]).min(c.0[0]), a.0[0].max(b.0[0]).max(c.0[0]), width);
-            let (y0, y1) = range(a.0[1].min(b.0[1]).min(c.0[1]), a.0[1].max(b.0[1]).max(c.0[1]), height);
-            for y in y0..y1 {
-                let cy = y as f32 + 0.5;
-                // Where this row's centres can lie inside each edge: w(x) = k + d x, kept where it is
-                // not negative, a pixel wider each way for rounding. The exact test below decides.
-                let (mut lo, mut hi) = (f32::NEG_INFINITY, f32::INFINITY);
-                for (p0, p1) in [(b.0, c.0), (c.0, a.0), (a.0, b.0)] {
-                    let d = -(p1[1] - p0[1]);
-                    let k = (p1[0] - p0[0]) * (cy - p0[1]) + (p1[1] - p0[1]) * p0[0];
-                    if d > 0.0 {
-                        lo = lo.max(-k / d);
-                    } else if d < 0.0 {
-                        hi = hi.min(-k / d);
-                    } else if k < 0.0 {
-                        hi = f32::NEG_INFINITY;
-                    }
-                }
-                if lo > hi {
-                    continue;
-                }
-                let first = ((lo - 0.5).floor() - 1.0).max(x0 as f32) as usize;
-                let last = ((hi - 0.5).ceil() + 2.0).clamp(0.0, x1 as f32) as usize;
-                for x in first..last {
-                    tested += 1;
-                    let p = [x as f32 + 0.5, cy];
-                    let (wa, wb, wc) = (edge(b.0, c.0, p), edge(c.0, a.0, p), edge(a.0, b.0, p));
-                    if !(counts(wa, b.0, c.0) && counts(wb, c.0, a.0) && counts(wc, a.0, b.0)) {
-                        continue;
-                    }
-                    let src: [f32; 4] = std::array::from_fn(|i| (wa * a.1[i] + wb * b.1[i] + wc * c.1[i]) / area / 255.0);
-                    let Some(pixel) = pixels.get_mut(y * width + x) else { continue };
-                    let dst = rgba(*pixel);
-                    let out: [u8; 4] = std::array::from_fn(|i| ((src[i] + dst[i] / 255.0 * (1.0 - src[3])) * 255.0).round().clamp(0.0, 255.0) as u8);
-                    *pixel = Color32::from_rgba_premultiplied(out[0], out[1], out[2], out[3]);
-                }
-            }
+            let colours = [rgba(a.color), rgba(b.color), rgba(c.color)];
+            tested += cad_geom::raster::cover_triangle([place(a), place(b), place(c)], width, height, |x, y, [wa, wb, wc], area| {
+                // The corners' premultiplied colours mixed by their weights, laid "over" the pixel.
+                let src: [f32; 4] = std::array::from_fn(|i| (wa * colours[0][i] + wb * colours[1][i] + wc * colours[2][i]) / area / 255.0);
+                let Some(pixel) = pixels.get_mut(y * width + x) else { return };
+                let dst = rgba(*pixel);
+                let out: [u8; 4] = std::array::from_fn(|i| ((src[i] + dst[i] / 255.0 * (1.0 - src[3])) * 255.0).round().clamp(0.0, 255.0) as u8);
+                *pixel = Color32::from_rgba_premultiplied(out[0], out[1], out[2], out[3]);
+            });
         }
     }
     (pixels, tested)

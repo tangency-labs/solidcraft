@@ -577,3 +577,19 @@ fn an_origin_on_a_tooth_outline_point_is_not_moved_to_another_outline() {
     run(&mut s, "gear.edit", json!({"component": g["component"], "face_width": 12}));
     assert_ne!(snap(&s), before);
 }
+
+/// The reply names the component the gear made as the design holds it: a name is trimmed, and a
+/// blank one is numbered like any new component.
+#[test]
+fn the_reply_names_the_gears_component_as_the_design_holds_it() {
+    let mut s = crate::session();
+    let padded = run(&mut s, "gear.insert", json!({"module": 2, "teeth": 20, "face_width": 10, "name": "  Drive  "}));
+    assert_eq!(padded["name"], json!("Drive"), "{padded}");
+    let blank = run(&mut s, "gear.insert", json!({"module": 2, "teeth": 20, "face_width": 10, "name": "   "}));
+    let held = s.doc.components.iter().find(|c| Some(c.id) == blank["component"].as_u64()).map(|c| c.name.clone());
+    assert_eq!(blank["name"].as_str(), held.as_deref(), "{blank}");
+    assert_ne!(blank["name"], json!("   "), "{blank}");
+    // The name the reply gives finds the gear again.
+    let found = run(&mut s, "component.activate", json!({"component": padded["name"]}));
+    assert_eq!(found["active"], padded["component"], "{found}");
+}

@@ -1390,6 +1390,21 @@ fn auto_removes_the_entry() {
     assert!(s.doc.collision_shapes.is_empty());
 }
 
+/// A link whose only body is left out of the mass (`body.mass`: a cable drawn along its route)
+/// still draws it and collides with it, but carries the export's token mass, as a link with no
+/// closed body does, and no warning; the other link weighs what it did.
+#[test]
+fn a_link_holding_only_a_body_left_out_of_the_mass_gets_the_token_mass() {
+    let mut s = two_cubes();
+    let a = inertial_of(&package(&s), "A").mass;
+    run(&mut s, "body.mass", json!({"component": "B", "include": false}));
+    let p = package(&s);
+    assert_eq!(inertial_of(&p, "B").mass, 1e-6, "{}", p.xml);
+    assert_eq!(inertial_of(&p, "A").mass, a);
+    assert!(matches!(collisions_of(&p, "B"), [CollisionGeom::Mesh { file, .. }] if file == "t-B.stl"), "{}", p.xml);
+    assert!(!p.warnings.iter().any(|w| w.contains("mass")), "{:?}", p.warnings);
+}
+
 #[test]
 fn body_collision_refuses_bad_requests() {
     let mut s = Session::default();

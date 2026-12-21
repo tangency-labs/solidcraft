@@ -550,6 +550,47 @@ pub fn faces_closest(a: &Body, faces: &[usize], b: &Body, to: &[usize]) -> Resul
     Ok(Some(BodyDistance { distance: c.distance, from: Vec3::from(c.from), to: Vec3::from(c.to), exact: true }))
 }
 
+impl Body {
+    /// Whether any pair of exact trimmed faces lies within `tol`.
+    /// Face boxes reject faces with no partner within `tol`; the faces left are solved in one
+    /// exact closest-face query. `None` means bounds are unavailable and the caller must use
+    /// the full exact closest-face query.
+    ///
+    /// # Errors
+    /// Returns an error when the exact closest-face solve fails.
+    pub fn touches_within(&self, other: &Body, tol: f64) -> Result<Option<bool>> {
+        if !tol.is_finite() || tol < 0.0 {
+            return Ok(None);
+        }
+        let (Some(boxes_a), Some(boxes_b)) = (self.face_boxes(), other.face_boxes()) else { return Ok(None) };
+        // Only faces with a partner whose box comes within tol can touch: the Euclidean box gap
+        // is a lower bound on the exact face gap. Those faces go to one exact solve, which
+        // copies both bodies once and searches the selections together.
+        let (mut near_a, mut near_b) = (vec![false; boxes_a.len()], vec![false; boxes_b.len()]);
+        for (a, ba) in boxes_a.iter().enumerate() {
+            for (b, bb) in boxes_b.iter().enumerate() {
+                if ba.distance_to_box(bb) <= tol {
+                    if let Some(x) = near_a.get_mut(a) {
+                        *x = true;
+                    }
+                    if let Some(x) = near_b.get_mut(b) {
+                        *x = true;
+                    }
+                }
+            }
+        }
+        let faces_a: Vec<usize> = near_a.iter().enumerate().filter_map(|(i, &n)| n.then_some(i)).collect();
+        let faces_b: Vec<usize> = near_b.iter().enumerate().filter_map(|(i, &n)| n.then_some(i)).collect();
+        if faces_a.is_empty() || faces_b.is_empty() {
+            return Ok(Some(false));
+        }
+        let (Some(form_a), Some(form_b)) = (exact_body(self)?, exact_body(other)?) else { return Ok(None) };
+        let ((ops_a, order_a), (ops_b, order_b)) = (&*form_a, &*form_b);
+        let closest = ops_a.closest_faces(order_a, &faces_a, ops_b, order_b, &faces_b).map_err(|e| failed(&e))?;
+        Ok(Some(closest.distance <= tol))
+    }
+}
+
 /// The closest points of `p` and the faces or edges `to` of `b`, as [`edges_closest`] measures
 /// them; `from` is `p`. `None` for a mesh body.
 ///

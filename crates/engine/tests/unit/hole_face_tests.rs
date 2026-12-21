@@ -3749,3 +3749,34 @@ fn a_hole_picked_on_a_concave_bore_facet_snaps_onto_the_face_and_drills() {
         .to_string();
     assert!(out.contains("is not on a face of a body"), "{out}");
 }
+
+/// A hole typed onto a partial revolve's round wall drills along the wall's normal, also where the
+/// point lies in the plane of the revolve's end face. A turn of 270 deg ends in the plane x = 0, and
+/// (0, 2, 5) is the middle of the outer wall there; a turn of 300 deg ends in the plane at 300 deg,
+/// which holds the wall's point at 120 deg. The point was taken for "on that flat face", and the hole
+/// drilled sideways along its normal and cut half what it cuts anywhere else on the wall.
+#[test]
+fn a_hole_typed_where_a_partial_revolves_wall_meets_its_end_planes_drills_into_the_wall() {
+    let removed = |angle: &str, at: [f64; 3], direction: Option<[f64; 3]>| -> f64 {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [2, 0], "p1": [5, 4]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.revolve", json!({"sketch": "Profile", "axis": "Y", "angle": angle, "operation": "new", "body_name": "Ring"}));
+        let before = volume(&mut s);
+        let mut hole = json!({"position": at, "diameter": 1.2, "depth": 1, "name": "Hole"});
+        if let Some(d) = direction {
+            hole["direction"] = json!(d);
+        }
+        run(&mut s, "solid.hole", hole);
+        before - volume(&mut s)
+    };
+    for (angle, deg) in [("270 deg", 90.0_f64), ("300 deg", 120.0)] {
+        let (c, sn) = (deg.to_radians().det_cos(), deg.to_radians().det_sin());
+        let at = [5.0 * c, 2.0, 5.0 * sn];
+        let into_wall = removed(angle, at, Some([-c, 0.0, -sn]));
+        let typed = removed(angle, at, None);
+        assert!(into_wall > 1.1, "{angle}: the reference hole removes {into_wall} mm3");
+        assert!((typed - into_wall).abs() < 1e-6, "{angle}: a hole typed at {at:?} removes {typed} mm3, along the wall's normal {into_wall} mm3");
+    }
+}

@@ -895,7 +895,7 @@ fn file_material(doc: &mut solidcraft_doc::Document, m: &solidcraft_kernel::File
     } else {
         (1..=solidcraft_doc::MAX_USER_MATERIALS + 1).map(|k| format!("{name} (imported {k})")).find(|n| doc.material_name(n).is_none())?
     };
-    doc.user_materials.push(solidcraft_doc::UserMaterial { name: new.clone(), density, appearance: None, physical_card: None });
+    doc.user_materials.push(solidcraft_doc::UserMaterial { name: new.clone(), density, appearance: None, physical_card: None, origin: None });
     Some(new)
 }
 

@@ -41,7 +41,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(MOVE, "Move on Sheet", 
          view its centre (a view lined up with its parent moves along the line only, and the views lined up with it follow); what sits on \
          a view asked for goes with it, once, and a thing asked for on a view that only followed still ends by_mm from where it was; a dimension its text, as drawing.dimension.edit's text_to_mm drags it; an anchored table \
          keeps its anchor. What can't move stays and says why in not_moved: a centre mark, line or pitch circle sits on what it marks, a sheet sketch \
-         or fill moves by editing its sketch, a chain's or a set's texts sit on its members. One undo step for them all, none when \
+         or fill moves by editing its sketch, a chain's or a set's texts sit on its members, a note of the sheet's format stays as its template placed it. One undo step for them all, none when \
          nothing moves; no model is evaluated.",
     )];
 
@@ -128,6 +128,11 @@ fn move_objects(s: &mut Session, p: &Value) -> Result<Value> {
                 },
             }
         } else if let Some(note) = original.notes.by_id(id) {
+            // Part of its sheet's format, as drawing.note.edit refuses to move it (#34775).
+            if note.format {
+                stays(id, "it is part of its sheet's format: apply another template to change it");
+                continue;
+            }
             way(note.anchor.view()).is_none_or(|way| nudge(&mut d.notes, original.notes.index_of(id), |n| n.at = shifted(n.at, way)))
         } else if let Some(balloon) = original.balloons.by_id(id) {
             way(Some(balloon.view)).is_none_or(|way| nudge(&mut d.balloons, original.balloons.index_of(id), |b| b.at = shifted(b.at, way)))

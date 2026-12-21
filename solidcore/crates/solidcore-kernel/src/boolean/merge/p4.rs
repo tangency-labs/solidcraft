@@ -3205,6 +3205,37 @@ fn delete_stale_caches(primary: &mut Brep) -> Result<()> {
     crate::topology::brep::p2::delete_stale_caches::<()>(primary, &mut BTreeMap::new())
 }
 
+/// A non-separating cone patch in the outside region is removable only when its
+/// interior lies in open void after omitting the patch. Imprinting has already
+/// split faces at boundary crossings, so this class applies to the whole patch.
+/// The exact trimmed-surface query checks the remaining boundary too: an on-face,
+/// edge or vertex answer is not proof of void on both sides. No offset is needed.
+fn void_sided_cone(k: &mut Kernel, b: &mut Brep, f: FaceId) -> Result<bool> {
+    use crate::surface::implicit::{AnalyticSupport, Implicit};
+    let cone = b.face(f)?.surface.as_ref().and_then(AnalyticSupport::of);
+    if !matches!(cone.map(|s| s.implicit()), Some(Implicit::Cone { tan_angle, .. }) if tan_angle != 0.0)
+    {
+        return Ok(false);
+    }
+    let sides = face::face_side_regions(b, f)?;
+    let Some(infinite) = b.infinite_region() else {
+        return Ok(false);
+    };
+    if sides != [Some(infinite), Some(infinite)] || void(b, infinite)? != 1 {
+        return Ok(false);
+    }
+    let point = face::calculate_an_internal_point(k, b, f)?;
+    let (mut without, map) = crate::topology::brep::p3::brep_copy_mapped(k, b)?;
+    let Some(EntityRef::Face(copy)) = map.get_at(Some(EntityRef::Face(f)))? else {
+        return Ok(false);
+    };
+    crate::topology::brep::p5::remove_faces(k, &mut without, true, &[copy])?;
+    let query = BrepQuery::of_brep(&without);
+    let pc = query.point_3d_classify(k, &mut without, point, 0.0, true)?;
+    Ok(pc.point_class() == PointClassType::Region
+        && pc.object() == without.infinite_region().map(EntityRef::Region))
+}
+
 // true means imprint-only or imprint/classify: preserve normal topology and exit.
 fn editing_stages(
     kernels: &mut BooleanKernels<'_>,
@@ -3219,6 +3250,10 @@ fn editing_stages(
     lock: &MarkLock,
     faces: &mut Faces,
 ) -> Result<bool> {
+    // Mixed solid/sheet booleans deliberately retain lower-dimensional faces.
+    // Record the operand contract before selection and deletion change topology.
+    let solid_operands = crate::topology::brep::p2::is_manifold_solid(primary)?
+        && crate::topology::brep::p2::is_manifold_solid(other)?;
     let marks = (lock.mark_type1(), lock.mark_type2());
     let mut settled = false;
     for _ in 0..10 {
@@ -3419,6 +3454,27 @@ fn editing_stages(
     }
     put_outer_shells_first(kernels, primary, operation)?;
     intersector.propagate_regions(kernels, primary, other, attributes, operation)?;
+    // #2963: remove only an extraneous cone sheet in an otherwise solid result.
+    // Region flags alone are provisional during extrusion and cannot prove this.
+    if solid_operands
+        && matches!(
+            operation,
+            BooleanOperation::Union | BooleanOperation::Difference | BooleanOperation::Intersection
+        )
+        && bp::regions(primary, None)?
+            .into_iter()
+            .any(|r| primary.region(r).is_ok_and(|r| r.is_void() == 0))
+    {
+        let mut sheets = Vec::new();
+        for f in bp::faces(primary, None)? {
+            if ignored(void_sided_cone(kernels.primary, primary, f))? == Some(true) {
+                sheets.push(f);
+            }
+        }
+        if !sheets.is_empty() {
+            intersector.delete_faces(kernels, primary, attributes, &sheets, Some(&keep_wires))?;
+        }
+    }
     if options.boolean_post_process
         && matches!(
             operation,

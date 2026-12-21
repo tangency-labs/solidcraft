@@ -416,6 +416,78 @@ fn public_drawing_open_effect_keeps_the_legacy_sheet_view_preference() {
     assert!(h.app.session.open_drawing.is_some());
 }
 
+/// #31548: `drawing.close` takes the drawing's Sheet views with it, so its focused tab cannot
+/// bind the closed drawing open again and leave Drawing's undo refusing the model's steps.
+/// New drawing… still keeps them: its setup page shows in place of the focused Sheet.
+#[test]
+fn public_drawing_close_takes_its_sheet_views_and_leaves_the_models_undo_alone() {
+    use solidcraft_engine::doc::ids;
+    use solidcraft_views::ViewKind;
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":5})).unwrap();
+    h.app.run("drawing.create", json!({})).unwrap();
+    h.frames(3);
+    let drawing_id = h.app.session.drawing("drawing.inspect").unwrap().id;
+    let sheet_id = h.app.session.drawing("drawing.inspect").unwrap().sheets[0].id;
+    let subject = crate::sheet_views::subject(drawing_id, sheet_id);
+    assert_eq!(h.app.session.open_drawing, Some(drawing_id));
+    assert!(h.app.docs.views.views().iter().any(|view| view.kind == ViewKind::Sheet && view.subject.as_deref() == Some(subject.as_str())));
+
+    let reply = h.app.run("drawing.close", json!({})).unwrap();
+    assert_eq!(reply["closed"].as_str(), Some(ids::encode(drawing_id).as_str()), "the close names the drawing");
+    assert_eq!(h.app.session.open_drawing, None, "the drawing is closed");
+    assert!(
+        !h.app.docs.views.views().iter().any(|view| view.subject.as_deref() == Some(subject.as_str())),
+        "the closed drawing's Sheet view is gone"
+    );
+
+    // The model's steps are undoable again, as they are headless and with the tab closed by hand.
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":20})).unwrap();
+    h.app.run("edit.undo", json!({})).unwrap_or_else(|error| panic!("the model's undo must run after the close: {error}"));
+
+    // A second close has no drawing to close: it answers null and keeps the views.
+    assert_eq!(h.app.run("drawing.close", json!({})).unwrap()["closed"], Value::Null);
+}
+
+/// #31733: New drawing… on a drawing, then that drawing opened again by the `drawing.open`
+/// command and closed: the close takes its Sheet views, as any close does, and the model's undo
+/// runs. New drawing…'s mark of the drawing it left went with the open.
+#[test]
+fn a_drawing_opened_by_command_after_new_drawing_closes_fully() {
+    use solidcraft_engine::doc::ids;
+    use solidcraft_views::ViewKind;
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":5})).unwrap();
+    h.app.run("drawing.create", json!({})).unwrap();
+    h.frames(3);
+    let drawing_id = h.app.session.drawing("drawing.inspect").unwrap().id;
+    let sheet_id = h.app.session.drawing("drawing.inspect").unwrap().sheets[0].id;
+    let subject = crate::sheet_views::subject(drawing_id, sheet_id);
+
+    crate::drawing_workspace::new_drawing(&mut h.app);
+    h.frames(2);
+    assert_eq!(h.app.session.open_drawing, None, "New drawing… closes the drawing for its setup page");
+    assert_eq!(h.app.drawing_workspace.return_to, Some(drawing_id));
+
+    h.app.run("drawing.open", json!({"drawing": ids::encode(drawing_id)})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.session.open_drawing, Some(drawing_id));
+    assert_eq!(h.app.drawing_workspace.return_to, None, "the open ends the setup page's way back");
+
+    h.app.run("drawing.close", json!({})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.session.open_drawing, None, "the drawing is closed");
+    assert!(
+        !h.app.docs.views.views().iter().any(|view| view.kind == ViewKind::Sheet && view.subject.as_deref() == Some(subject.as_str())),
+        "the closed drawing's Sheet view is gone"
+    );
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":20})).unwrap();
+    h.app.run("edit.undo", json!({})).unwrap_or_else(|error| panic!("the model's undo must run after the close: {error}"));
+    assert_eq!(h.app.run("drawing.close", json!({})).unwrap()["closed"], Value::Null, "a second close has nothing to close");
+}
+
 #[test]
 fn narrow_sheet_detail_keeps_view_outlines_but_omits_hatch_groups() {
     let stroke = Item::Stroke { path: vec![Seg2::Line { a: Vec2::ZERO, b: Vec2::new(20.0, 10.0) }], closed: false, width_mm: 0.25, pattern: None };
@@ -3822,6 +3894,183 @@ fn a_placed_drag_moves_nothing_until_release_then_moves_once() {
     }
 }
 
+/// A selection with a view in it is shown where the move on release puts it, and nothing moves
+/// before (#30731). Moving a view also moves the views lined up with it and what sits on it, and a
+/// view lined up with its parent keeps to its free axis. On the last frame of the drag, each thing
+/// the preview shows goes as far as the release then moves it: the front view with a note (the right
+/// view follows it up and down, the front view's dimension goes with it), and the right view with a
+/// note (along its free axis only, the front view and its dimension staying).
+#[test]
+fn a_drag_of_a_view_and_a_note_shows_each_thing_where_the_move_puts_it() {
+    use solidcraft_engine::doc::drawing::Drawing;
+    let (mut h, front) = plate_sheet();
+    let front = solidcraft_engine::doc::ids::decode(&front).unwrap();
+    let decode = |v: &Value| solidcraft_engine::doc::ids::decode(v["note"].as_str().unwrap()).unwrap();
+    let note = decode(&h.app.run("drawing.note.add", json!({"anchor": {"sheet": "Sheet 1"}, "at": [300, 230], "content": "DEBURR"})).unwrap());
+    let drawn = |h: &Harness| -> Drawing { (**h.app.session.drawing("drawing.inspect").unwrap()).clone() };
+    let d = drawn(&h);
+    let (right, dimension, sheet) = (d.views.iter().map(|v| v.id).find(|&id| id != front).unwrap(), d.dimensions[0].id, d.sheets[0].id);
+    for (what, view) in [("front and note", front), ("right and note", right)] {
+        let before = drawn(&h);
+        h.app.session.selection = vec![Sel::Drawing { drawing: before.id, object: view }, Sel::Drawing { drawing: before.id, object: note }];
+        let from = screen_of(&mut h, note);
+        let undo = h.app.session.undo.len();
+        let by = egui::vec2(60.0, -40.0);
+        drag_in_frames(&mut h, from, by, 30);
+        let (items, way, _) = crate::dim_view::preview().unwrap_or_else(|| panic!("{what}: the drag shows where it goes"));
+        assert_eq!(h.app.session.undo.len(), undo, "{what}: nothing moved before the pointer lets go");
+        let owners: Vec<u64> =
+            items.iter().filter_map(|(item, _)| if let crate::dim_view::Dragged::Drawing(id) = item { Some(*id) } else { None }).collect();
+        let objects = drawing_scene::extract(&mut h.app.session, sheet).unwrap().objects;
+        let shown = view_tools::preview_moves(&before, &objects, &owners, way);
+        let shift = |object: u64| shown.iter().find(|(_, group)| group.contains(&object)).map(|(went, _)| *went);
+        release(&mut h, from + by);
+        assert_eq!(h.app.session.undo.len(), undo + 1, "{what}: one undo step");
+        let after = drawn(&h);
+        let went = |v: u64| Some(after.view_centre(v).unwrap() - before.view_centre(v).unwrap()).filter(|moved| *moved != Vec2::ZERO);
+        let near = |a: Option<Vec2>, b: Option<Vec2>| match (a, b) {
+            (Some(a), Some(b)) => a.dist(b) < 1e-9,
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        for v in [front, right] {
+            assert!(near(shift(v), went(v)), "{what}: view {v} shown going {:?}, moved {:?}", shift(v), went(v));
+        }
+        assert!(near(shift(dimension), went(front)), "{what}: the front view's dimension goes with it: {:?}", shift(dimension));
+        let note_went = Vec2::from(after.notes.by_id(note).unwrap().at) - Vec2::from(before.notes.by_id(note).unwrap().at);
+        assert!(near(shift(note), Some(note_went)), "{what}: the note shown going {:?}, moved {note_went:?}", shift(note));
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.frames(30);
+    }
+}
+
+/// A view's sketch goes as its view goes in a drag's preview (#30731), though no object of it is on
+/// the sheet: the front view and a note dragged, the right view lined up with the front view follows
+/// it up and down, and the right view's sketch, with no strokes yet, goes the same way as the right view.
+#[test]
+fn a_sketch_on_a_view_that_follows_a_dragged_view_goes_with_it() {
+    let (mut h, front) = plate_sheet();
+    let decode = solidcraft_engine::doc::ids::decode;
+    let front = decode(&front).unwrap();
+    let note = h.app.run("drawing.note.add", json!({"anchor": {"sheet": "Sheet 1"}, "at": [300, 230], "content": "DEBURR"})).unwrap();
+    let note = decode(note["note"].as_str().unwrap()).unwrap();
+    let right = h.app.session.drawing("drawing.inspect").unwrap().views.iter().map(|v| v.id).find(|&id| id != front).unwrap();
+    let made = h.app.run("drawing.sketch.create", json!({"owner": solidcraft_engine::doc::ids::encode(right)})).unwrap();
+    let sketch = decode(made["sketch"].as_str().unwrap()).unwrap();
+    let d = (**h.app.session.drawing("drawing.inspect").unwrap()).clone();
+    // The sheet's objects, as the drag passes them: a view that only follows is found among them.
+    let objects = drawing_scene::extract(&mut h.app.session, d.sheets[0].id).unwrap().objects;
+    let shown = view_tools::preview_moves(&d, &objects, &[front, note], Vec2::new(30.0, -20.0));
+    let shift = |object: u64| shown.iter().find(|(_, group)| group.contains(&object)).map(|(went, _)| *went);
+    let followed = shift(right).expect("the right view follows the front view");
+    assert_eq!(followed.x, 0.0, "the right view keeps to its free axis: {followed:?}");
+    assert_eq!(shift(sketch), Some(followed), "the right view's sketch goes with it");
+}
+
+/// A centre mark is never moved by itself, so a drag's preview shows it only as its view goes
+/// (#30731), as the release moves it. With the right view and the front view's centre mark dragged,
+/// the front view stays and so does its mark; with the front view and its mark, the mark goes with
+/// the front view.
+#[test]
+fn a_dragged_centre_mark_is_shown_going_only_as_its_view_goes() {
+    let (mut h, front) = holed_plate_dimensioning();
+    let front = solidcraft_engine::doc::ids::decode(&front).unwrap();
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.centre_mark"));
+    h.frames(4);
+    click_paper(&mut h, 143.0, 180.0);
+    let d = (**h.app.session.drawing("drawing.inspect").unwrap()).clone();
+    let mark = d.centre_marks.first().expect("the hole's edge is marked").id;
+    let right = d.views.iter().map(|v| v.id).find(|&id| id != front).unwrap();
+    let way = Vec2::new(30.0, -20.0);
+    let shift = |shown: &[(Vec2, Vec<u64>)], object: u64| shown.iter().find(|(_, group)| group.contains(&object)).map(|(went, _)| *went);
+    let shown = view_tools::preview_moves(&d, &[], &[right, mark], way);
+    assert_eq!(shift(&shown, front), None, "the front view isn't moved");
+    assert_eq!(shift(&shown, mark), None, "nor its centre mark, dragged or not");
+    let shown = view_tools::preview_moves(&d, &[], &[front, mark], way);
+    assert_eq!(shift(&shown, mark), shift(&shown, front), "the mark goes with the front view");
+    assert!(shift(&shown, mark).is_some());
+}
+
+/// A balloon on a view that keeps to its free axis is shown as that view goes, and so is its arrow
+/// (#30731): with the right view and its balloon dragged across and down, the right view goes only
+/// down, and the arrow's head goes with the balloon and its tip with the view, not the whole way.
+#[test]
+fn a_balloon_arrow_is_shown_as_far_as_its_balloon_and_view_go() {
+    let (mut h, part) = ballooned_plate();
+    let encode = solidcraft_engine::doc::ids::encode;
+    let front = h.app.session.drawing("drawing.inspect").unwrap().views[0].id;
+    h.app.run("drawing.view.projected", json!({"parent": encode(front), "side": "right"})).unwrap();
+    let right = h.app.session.drawing("drawing.inspect").unwrap().views.iter().map(|v| v.id).find(|&id| id != front).unwrap();
+    let params = json!({"view": encode(right), "edge": {"point": [100, 40, 0], "path": [part]}, "at": [-40, -30]});
+    let added = h.app.run("drawing.balloon.add", params).unwrap();
+    let balloon = solidcraft_engine::doc::ids::decode(added["balloon"].as_str().unwrap()).unwrap();
+    let d = (**h.app.session.drawing("drawing.inspect").unwrap()).clone();
+    let way = Vec2::new(30.0, -20.0);
+    let shown = view_tools::preview_moves(&d, &[], &[right, balloon], way);
+    let went = shown.iter().find(|(_, group)| group.contains(&right)).map(|(went, _)| *went).unwrap();
+    assert_ne!(went, way, "the right view keeps to its free axis");
+    let tip = Vec2::new(200.0, 150.0);
+    let head = d.view_centre(right).unwrap() + Vec2::from(d.balloons.by_id(balloon).unwrap().at);
+    assert_eq!(view_tools::balloon_arrow(&d, &shown, balloon, tip), Some([tip + went, head + went]));
+}
+
+/// A selection with a view in it, dragged, runs nothing until the pointer lets go (#30731). No frame
+/// of the drag runs a command or makes the sheet again, and each group it shows (the note dragged
+/// with the view; the front view with its dimension; the right view lined up with it) keeps the
+/// meshes it made once, moved each frame. The release is the one move, one undo step, and the sheet
+/// is made again. Work counted, not timed.
+#[test]
+fn a_view_drag_runs_nothing_and_makes_nothing_again_until_release() {
+    let (mut h, front) = plate_sheet();
+    let front = solidcraft_engine::doc::ids::decode(&front).unwrap();
+    let decode = |v: &Value| solidcraft_engine::doc::ids::decode(v["note"].as_str().unwrap()).unwrap();
+    let dragged = decode(&h.app.run("drawing.note.add", json!({"anchor": {"sheet": "Sheet 1"}, "at": [300, 230], "content": "MOVED"})).unwrap());
+    settle(&mut h);
+    let generation = |h: &Harness| h.app.drawing_workspace.page.marks.as_ref().unwrap().generation;
+    // Each group's meshes by the address of its first: the same address frame after frame is the same
+    // meshes, made once and moved.
+    let kept = |h: &Harness| -> Vec<Option<usize>> {
+        let marks = h.app.drawing_workspace.page.marks.as_ref().unwrap();
+        let first = |ink: &Option<KeptInk>| {
+            ink.as_ref()?
+                .meshes
+                .iter()
+                .find_map(|shape| if let egui::Shape::Mesh(mesh) = shape { Some(std::sync::Arc::as_ptr(mesh) as usize) } else { None })
+        };
+        std::iter::once(first(&marks.dragged.lock().unwrap())).chain(marks.dragged_more.lock().unwrap().iter().map(first)).collect()
+    };
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap().id;
+    h.app.session.selection = vec![Sel::Drawing { drawing, object: front }, Sel::Drawing { drawing, object: dragged }];
+    let (from, by) = (screen_of(&mut h, dragged), egui::vec2(60.0, -40.0));
+    let (original, revision, undo, was) = (h.app.session.doc.to_json(), h.app.session.revision, h.app.session.undo.len(), generation(&h));
+    let press = egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE };
+    h.frame_with(vec![egui::Event::PointerMoved(from), press]);
+    let at = |k: usize| from + by * (k as f32 / 30.0);
+    for k in 1..=5 {
+        h.frame_with(vec![egui::Event::PointerMoved(at(k))]);
+    }
+    let first = kept(&h);
+    assert!(first.len() == 3 && first.iter().all(Option::is_some), "three groups shown, each tessellated: {first:?}");
+    for k in 6..=30 {
+        h.frame_with(vec![egui::Event::PointerMoved(at(k))]);
+        assert!(crate::dim_view::preview().is_some(), "frame {k}: the drag shows where it goes");
+        assert_eq!((h.app.session.revision, h.app.session.undo.len()), (revision, undo), "frame {k}: no command ran");
+        assert_eq!(generation(&h), was, "frame {k}: the sheet wasn't made again");
+        assert_eq!(kept(&h), first, "frame {k}: each group shows the meshes it made once");
+    }
+    assert_eq!(h.app.session.doc.to_json(), original, "nothing moved before the pointer lets go");
+    release(&mut h, at(30));
+    assert_eq!(h.app.session.undo.len(), undo + 1, "the release is the one move, one undo step");
+    settle(&mut h);
+    assert_ne!(generation(&h), was, "and the sheet is made again for it");
+}
+/// Which meshes a sheet drag shows, by the address of its first: the same address frame after frame
+/// is the same meshes, made once and moved.
+fn dragged_mesh(h: &Harness) -> Option<usize> {
+    let marks = h.app.drawing_workspace.page.marks.as_ref()?;
+    let ink = marks.dragged.lock().ok()?;
+    ink.as_ref()?.meshes.iter().find_map(|shape| if let egui::Shape::Mesh(mesh) = shape { Some(std::sync::Arc::as_ptr(mesh) as usize) } else { None })
+}
+
 /// Every kind of table drags the one way (#30731): shown where it goes, its marks tessellated once
 /// and moved, and one move on release. Nothing in the drag asks a table's kind, so a new kind gets
 /// the same drag with no code of its own; `added_as` names each kind, and a kind it doesn't name
@@ -3851,9 +4100,14 @@ fn every_table_kind_drags_as_a_placed_preview_with_its_marks_tessellated_once() 
         drag_in_frames(&mut h, from, by, 30);
         assert!(crate::dim_view::preview().is_some(), "{name}: the drag shows where it goes");
         assert_eq!(h.app.session.doc.to_json(), original, "{name}: nothing has moved before the pointer lets go");
-        let marks = h.app.drawing_workspace.page.marks.as_ref().unwrap();
-        let tessellated = marks.dragged.lock().unwrap().as_ref().is_some_and(|ink| !ink.meshes.is_empty());
-        assert!(tessellated, "{name}: its marks were tessellated once and are moved each frame");
+        let kept = dragged_mesh(&h);
+        assert!(kept.is_some(), "{name}: its marks were tessellated");
+        // The pointer keeps moving, so nothing rests: each frame shows the same meshes moved.
+        for k in 1..=10 {
+            h.frame_with(vec![egui::Event::PointerMoved(from + by + egui::vec2(k as f32, 0.0))]);
+            assert_eq!(dragged_mesh(&h), kept, "{name}: frame {k} reuses the meshes made once");
+        }
+        let by = by + egui::vec2(10.0, 0.0);
         release(&mut h, from + by);
         assert_eq!(h.app.session.undo.len(), undo + 1, "{name}: one command, one undo step");
         assert_ne!(h.app.session.doc.to_json(), original, "{name}: it moved on release");
@@ -7152,6 +7406,29 @@ fn parts_list_panel_press_in_hardware_box_changes_the_list_at_once() {
     assert!(hardware(&h, id), "Cancel keeps the tick");
 }
 
+/// The card's Renumber numbers its list again, as the list's own menu does: the gaps close, in one
+/// undo step, and the card stays open (#3874).
+#[test]
+fn parts_list_panel_renumber_closes_the_gaps_in_one_step() {
+    let mut h = assembly_sheet();
+    let id = list_with_panel(&mut h);
+    h.app.session.model_focus = true;
+    h.app.run("assembly.bom.item.set", json!({"levels": "flat", "row": "2", "item": 7})).unwrap();
+    h.app.session.model_focus = false;
+    h.frames(3);
+    let items = |h: &mut Harness| -> Vec<Value> {
+        let bom = h.app.run("assembly.bom", json!({"levels": "flat"})).unwrap();
+        bom["rows"].as_array().unwrap().iter().map(|row| row["item"].clone()).collect()
+    };
+    assert_eq!(items(&mut h), [json!(1), json!(7)], "a gap to close");
+    let steps = h.app.session.undo.len();
+    h.step(&json!({"click": {"handle": "drawing:parts_list:renumber"}})).unwrap();
+    h.frames(3);
+    assert_eq!(items(&mut h), [json!(1), json!(2)], "numbered again with no gap");
+    assert_eq!(h.app.session.undo.len(), steps + 1, "in one undo step");
+    assert!(table_of(&h, id).id == id && crate::scenario::handle_at("drawing:parts_list:row_height").is_some(), "the card stays open");
+}
+
 /// A row height or width that isn't a size the list can have, or no column shown, is refused
 /// before anything is sent: the list and the undo steps stay as they were.
 #[test]
@@ -7579,6 +7856,100 @@ fn menu_labels(h: &Harness) -> Vec<String> {
         .flatten()
         .filter_map(|item| item["label"].as_str().map(str::to_owned))
         .collect()
+}
+
+/// A right-click on a parts list opens the list's menu, with Renumber first (#22861): it numbers
+/// that list's view again, closing a gap in the order shown, in one undo step of the drawing. A
+/// table is not one of the selection's objects, so the row goes by the list under the pointer, and
+/// a second list on the sheet leaves the ribbon's Renumber no single list to take.
+#[test]
+fn right_click_on_a_parts_list_renumbers_it() {
+    let mut h = Harness::new();
+    h.app.preferences.workspace_follows_view = false;
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1400, "height": 900}));
+    for (name, x) in [("Alpha", 0), ("Beta", 20), ("Gamma", 40)] {
+        h.app.run("component.create", json!({"name": name})).unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "body_name": name})).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    }
+    crate::workspace::enter(&mut h.app, "drawing").unwrap();
+    h.app.run("drawing.create", json!({})).unwrap();
+    // The list right-clicked sits in the middle of the sheet, clear of the panels over its edges.
+    let table = h.app.run("drawing.table.add", json!({"sheet": "Sheet 1", "kind": "parts_list", "set": {"place": {"at": [200.0, 150.0]}}})).unwrap();
+    let table = solidcraft_engine::doc::ids::decode(table["table"].as_str().unwrap()).unwrap();
+    h.app.run("drawing.table.add", json!({"sheet": "Sheet 1", "kind": "parts_list"})).unwrap();
+    h.app.session.model_focus = true;
+    h.app.run("assembly.bom.item.set", json!({"levels": "flat", "row": "2", "item": 7})).unwrap();
+    h.app.session.model_focus = false;
+    let items = |h: &mut Harness| -> Vec<Value> {
+        let bom = h.app.run("assembly.bom", json!({"levels": "flat"})).unwrap();
+        bom["rows"].as_array().unwrap().iter().map(|row| row["item"].clone()).collect()
+    };
+    assert_eq!(items(&mut h), [json!(1), json!(3), json!(7)], "a gap to close");
+    settle(&mut h);
+    let sheet = crate::drawing_sheet_page::active_sheet(&h.app).unwrap();
+    let objects = drawing_scene::extract(&mut h.app.session, sheet).unwrap().objects;
+    let list = objects.iter().find(|one| one.object == table && one.kind == ObjectKind::PartsList).expect("the list is drawn");
+    // An assembly's drawing starts on A2, so the list's centre goes to the screen through the page's
+    // own camera, not `on_screen`'s A3 sheet.
+    let at = (list.bounds_mm.min + list.bounds_mm.max) * 0.5;
+    let point = OnScreen::of(&h.app.drawing_workspace.page.cam, h.app.viewport.rect.unwrap()).screen(at);
+    assert!(!crate::shell::covered(&h.app, point), "the list is in view at {point:?}");
+    h.step(&json!({"click": [point.x, point.y], "button": "right"})).unwrap();
+    h.frames(3);
+    assert_eq!(crate::context_menu::describe(&h.app)["open"], true, "a menu opens on the list");
+    let rows = menu_labels(&h);
+    assert_eq!(rows.first().map(String::as_str), Some("Renumber"), "the list's menu: {rows:?}");
+    assert!(!rows.iter().any(|row| row == "Delete"), "a table is not selected, so nothing to delete: {rows:?}");
+    let steps = h.app.session.undo.len();
+    crate::context_menu::pick(&mut h.app, "Renumber").unwrap();
+    assert_eq!(items(&mut h), [json!(1), json!(2), json!(3)], "closed in the order shown");
+    assert_eq!(h.app.session.undo.len(), steps + 1, "in one undo step");
+}
+
+/// Renumber from a parts list's own menu says in the status line why it was refused: the menu runs
+/// it as it runs any command, and a command that fails puts its reason there (#3874).
+/// Here a file makes the list name a linked design while its menu is open.
+#[test]
+fn right_click_renumber_on_a_refused_list_says_why() {
+    let mut h = Harness::new();
+    h.app.preferences.workspace_follows_view = false;
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1400, "height": 900}));
+    for (name, x) in [("Alpha", 0), ("Beta", 20)] {
+        h.app.run("component.create", json!({"name": name})).unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "body_name": name})).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    }
+    crate::workspace::enter(&mut h.app, "drawing").unwrap();
+    h.app.run("drawing.create", json!({})).unwrap();
+    let table = h.app.run("drawing.table.add", json!({"sheet": "Sheet 1", "kind": "parts_list", "set": {"place": {"at": [200.0, 150.0]}}})).unwrap();
+    let table = solidcraft_engine::doc::ids::decode(table["table"].as_str().unwrap()).unwrap();
+    settle(&mut h);
+    let sheet = crate::drawing_sheet_page::active_sheet(&h.app).unwrap();
+    let objects = drawing_scene::extract(&mut h.app.session, sheet).unwrap().objects;
+    let list = objects.iter().find(|one| one.object == table && one.kind == ObjectKind::PartsList).expect("the list is drawn");
+    let at = (list.bounds_mm.min + list.bounds_mm.max) * 0.5;
+    let point = OnScreen::of(&h.app.drawing_workspace.page.cam, h.app.viewport.rect.unwrap()).screen(at);
+    assert!(!crate::shell::covered(&h.app, point), "the list is in view at {point:?}");
+    h.step(&json!({"click": [point.x, point.y], "button": "right"})).unwrap();
+    h.frames(3);
+    assert_eq!(menu_labels(&h).first().map(String::as_str), Some("Renumber"), "the list's menu");
+
+    let mut d = (**h.app.session.drawing("drawing.inspect").unwrap()).clone();
+    let linked = d.sources.iter().map(|source| source.id).max().unwrap() + 1;
+    d.sources.push(solidcraft_engine::doc::drawing::Source { id: linked, path: Some("plate.solidcraft".into()) });
+    let index = d.tables.index_of(table).unwrap();
+    if let solidcraft_engine::doc::drawing::table::Kind::PartsList(list) = &mut Arc::make_mut(&mut d.tables[index]).kind {
+        list.of.source = linked;
+    }
+    h.app.session.doc_mut().put_drawing(Arc::new(d));
+    let steps = h.app.session.undo.len();
+    crate::context_menu::pick(&mut h.app, "Renumber").unwrap();
+    let status = h.app.status.as_ref().map(|(text, _, error)| (text.clone(), *error));
+    assert!(status.as_ref().is_some_and(|(text, error)| *error && text.contains("linked design")), "the refusal is shown: {status:?}");
+    assert_eq!(h.app.session.undo.len(), steps, "and nothing changed");
 }
 
 /// A right-click on a model line of a view offers Hide in This View (#22107): it leaves the line's

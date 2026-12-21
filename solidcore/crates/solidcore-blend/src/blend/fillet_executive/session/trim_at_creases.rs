@@ -304,7 +304,7 @@ fn delete(k: &mut Kernel, b: &mut Brep, env: &mut NotifyEnv<'_>, f: FaceId) -> R
 
 /// The drop of `point` onto `curve` over `interval`: `Some(parameter, distance)` when it
 /// succeeds.
-fn drop_on(
+pub(super) fn drop_on(
     k: &Kernel,
     curve: &Curve,
     interval: &crate::geom::extent1d::Extent1d,

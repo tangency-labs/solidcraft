@@ -516,6 +516,12 @@ across the side at its middle is the distance. That length is measured, not esti
 its truncation and rounding parts. The solve stops when the enclosure is within
 max(1e-9 d, its own width) of d, with the truncation part at most 1e-9 d and the rounding part at
 most 1e-6 d. `Extended::extension` is the extension's own certified bound against its construction.
+Where it is the smaller, `Ruled` counts each leg coordinate ρH_n − H_(n−1) at its own rounding,
+carried out to the extension's end, rather than at its terms' size: the product's fused remainder, with the difference exact by Sterbenz's lemma (or
+one more rounding of the leg), and ρ's own rounding (the division's residual over w_n) times
+|H_n|. Bounding the leg by its terms' size instead held a short rational arc far from the origin to
+the part's size times p e / h: the shell's 1e-4 offset round 17000 out, ruled 3000, came to
+4.9·10⁻³ against the 3·10⁻³ allowed (5.0·10⁻⁴ at its own and ρ's rounding), and was refused as `NotExact`.
 
 An extension that cannot be made exactly is refused with `SolidError::ExtendRefused` and an
 `ExtendRefusal`, naming a distance that works: `WeightVanishes` (a weight would not be positive),
@@ -615,7 +621,9 @@ A reviewer checks each of these on a change that touches a definition, a net or 
    constant radius or one linear radius span. The linear law requires an exact NURBS form for
    both supports and proof on the support pieces its feet reach. The law defines the span
    outside its ends only when continuation is enabled. For a constant-radius Gⁿ section with a
-   fixed thumbweight, one rational form in t takes the feet's jets to the section. The net's
+   fixed thumbweight, one rational form in t takes the feet's jets to the section. At the equal
+   area thumbweight the form follows w(s), which is enclosed from the feet as the certificate
+   encloses it, so the form's rows become series in s. The net's
    longitudinal domain must map onto the leader, and the feet and trims must stay in the
    supported domains. A round whose definition cannot be enclosed at a point or along a trim
    is read on B. The sign of a body's volume (the solid test and

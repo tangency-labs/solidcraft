@@ -90,7 +90,7 @@ pub fn point_path_points(path: &PointPath) -> Vec<Vec3> {
 /// The path as segments: each spline span exactly ([`PathSeg::Bezier`]), each polyline as the
 /// lines between its points, starting where the piece before it ended (as
 /// [`point_path_points`] chains them).
-pub(crate) fn path_segs(path: &PointPath) -> Result<Vec<PathSeg>> {
+pub fn path_segs(path: &PointPath) -> Result<Vec<PathSeg>> {
     Ok(path_segs_by_piece(path)?.into_iter().map(|(s, _)| s).collect())
 }
 

@@ -692,10 +692,20 @@ const INSIDE_ROUNDS_30027: [f64; 11] = [1e-6, 2e-6, 5e-6, 1e-5, 1.5e-5, 2e-5, 3e
 /// round kept or closed to the sharp corner, which differ by at most (1 - π/4)·d²·54 (1.2e-7 mm³
 /// at d = 1e-4); SMLib's volume at relative accuracy 1e-8 (2e-4 mm³ here) with a bound of 1e-7 of
 /// the volume (2e-3 mm³) takes both. The block's topology and radii are checked separately.
-fn shell_30027<E: std::fmt::Display>(tag: &str, rounded: std::result::Result<Body, E>, open: Vec3, wall: f64, want: f64, failures: &mut Vec<String>) {
+fn shell_30027<E: std::fmt::Display>(
+    tag: &str,
+    rounded: std::result::Result<Body, E>,
+    open: Vec3,
+    wall: f64,
+    want: f64,
+    failures: &mut Vec<String>,
+) -> Option<Body> {
     let body = match rounded {
         Ok(body) => body,
-        Err(e) => return failures.push(format!("{tag}: round failed: {e}")),
+        Err(e) => {
+            failures.push(format!("{tag}: round failed: {e}"));
+            return None;
+        }
     };
     match shell(&body, &[open], wall) {
         Ok(shelled) => {
@@ -709,11 +719,13 @@ fn shell_30027<E: std::fmt::Display>(tag: &str, rounded: std::result::Result<Bod
                     failures.push(format!("{tag}: vol={got:.9} vs want={want:.9}"));
                 } else {
                     println!("{tag}: built {got:.9}");
+                    return Some(shelled);
                 }
             }
         }
         Err(e) => failures.push(format!("{tag}: shell failed: {e}")),
     }
+    None
 }
 
 /// Issue #30027 (its own script): a 60 x 40 x 25 block with one top edge rounded 3 + d, hollowed
@@ -758,48 +770,147 @@ fn issue_30027_shell_keeps_the_outside_round_and_resolves_the_inside() {
     }
 }
 
+/// The crown of #30027 at scale `s`: a 60s x 40s x 25s block, its uprights rounded 8s, the loop
+/// around its top rounded rho, open at the bottom, wall t. What a round rb takes off the top loop
+/// of a rounded rectangle (l x w, corners rc) is (1 - π/4)·rb² along the straight edges and the
+/// ring of revolution at each corner.
+fn crown_30027(s: f64, rho: f64, t: f64) -> f64 {
+    let k = 1.0 - 0.25 * PI;
+    let loop_round = |l: f64, w: f64, rc: f64, rb: f64| {
+        k * rb * rb * (2.0 * (l - 2.0 * rc) + 2.0 * (w - 2.0 * rc)) + PI * rb * rb * ((2.0 - 0.5 * PI) * rc - (5.0 / 3.0 - 0.5 * PI) * rb)
+    };
+    let (a, b, c, rc) = (60.0 * s, 40.0 * s, 25.0 * s, 8.0 * s);
+    let outer = (a * b - (4.0 - PI) * rc * rc) * c - loop_round(a, b, rc, rho);
+    let inner = ((a - 2.0 * t) * (b - 2.0 * t) - (4.0 - PI) * (rc - t) * (rc - t)) * (c - t) - loop_round(a - 2.0 * t, b - 2.0 * t, rc - t, rho - t);
+    outer - inner
+}
+
+/// A cylinder (radius, height) with its bottom rim rounded rho: the ring the round takes off,
+/// revolved, has area (1 - π/4)·rho² and moment rho³·(5/6 - π/4) from the side.
+fn cup_30027(radius: f64, h: f64, rho: f64) -> f64 {
+    let k = 1.0 - 0.25 * PI;
+    PI * radius * radius * h - 2.0 * PI * (radius * k * rho * rho - rho * rho * rho * (5.0 / 6.0 - 0.25 * PI))
+}
+
+/// A frustum (r0 at z = 0, r1 at z = h) with its top rim rounded rho.
+fn frustum_30027(r0: f64, r1: f64, h: f64, rho: f64) -> f64 {
+    let theta = ((r0 - r1) / h).det_atan();
+    let (sin_t, cos_t) = (theta.det_sin(), theta.det_cos());
+    let rc = r1 - rho * (1.0 - sin_t) / cos_t;
+    let zc = h - rho;
+    let rt = rc + rho * cos_t;
+    let zt = zc + rho * sin_t;
+    let i1 = 1.0 - sin_t;
+    let i2 = 0.5 * (0.5 * PI - theta - sin_t * cos_t);
+    let i3 = 2.0 / 3.0 - sin_t + sin_t * sin_t * sin_t / 3.0;
+    PI * zt / 3.0 * (r0 * r0 + r0 * rt + rt * rt) + PI * rho * (rc * rc * i1 + 2.0 * rc * rho * i2 + rho * rho * i3)
+}
+
+/// The cone cap of #30027 at scale `s`: the frustum r0 = 30s, r1 = 21s, h = 40s with its top rim
+/// rounded 2s + d, hollowed to walls 2s with the bottom open, so the inside round is d.
+fn cone_cap_30027(s: f64, d: f64) -> f64 {
+    let (r0, r1, hc, tc) = (30.0 * s, 21.0 * s, 40.0 * s, 2.0 * s);
+    let theta = ((r0 - r1) / hc).det_atan();
+    frustum_30027(r0, r1, hc, tc + d) - frustum_30027(r0 - tc / theta.det_cos(), r1 - tc * (1.0 - theta.det_sin()) / theta.det_cos(), hc - tc, d)
+}
+
+/// Issue #30027 at scale 1000 (cads-last-stand `chain.crown.1c0765824e`, `chain.cup.49e6540ea9`,
+/// `chain.cone_cap.a46637de78`): the crown, cup and cone cap 1000 times as large, each round
+/// 1e-4 larger than the wall, so the cavity keeps an inside round of radius 1e-4 on a part tens of
+/// metres across. The crown is a 60000 x 40000 x 25000 block with its uprights rounded 8000 and the
+/// loop around its top 3000.0001, hollowed to walls 3000 with the bottom open.
+///
+/// The kept round shows in the topology (faces, edges, vertices, shells). The cup and the cone cap
+/// have three faces outside (wall, round, end), three inside and the rim: 7 faces, 6 circles and 4
+/// seams (10 edges), a vertex on each circle (6); sharp inside, 6 faces. The crown has 17 faces
+/// outside (top, 4 straight rounds and 4 corner rounds, 4 uprights, 4 sides), 17 inside and the
+/// rim: 35 faces; on each side five loops of 8 edges (the top's, between the straight and corner
+/// rounds, under the rounds, the uprights' 8 vertical edges, the rim's), 80 edges, and three
+/// loops of 8 vertices, 48; sharp inside, 27 faces. The kept round's faces are its kind of
+/// radius 1e-4: the cup's and the cone cap's one torus, the crown's four corner tori and four
+/// straight rounds, each a cylinder or the spline the kernel holds it as.
+#[test]
+fn issue_30027_shell_parts_at_scale_1000_with_a_round_a_hair_larger_than_the_wall() {
+    let (crown, cup, cone_cap) = (
+        crown_30027(1000.0, 3000.0001, 3000.0),
+        cup_30027(20_000.0, 30_000.0, 3000.0001) - cup_30027(17_000.0, 27_000.0, 1e-4),
+        cone_cap_30027(1000.0, 1e-4),
+    );
+    // The corpus's exact volumes.
+    assert!((crown - 18_355_048_041_416.333).abs() < 1e-1, "{crown}");
+    assert!((cup - 12_950_687_402_551.517).abs() < 1e-1, "{cup}");
+    assert!((cone_cap - 14_855_092_364_045.781).abs() < 1e-1, "{cone_cap}");
+    let mut failures = Vec::new();
+    let cylinder_body = cylinder(Vec3::ZERO, Vec3::Z, 20_000.0, 30_000.0).unwrap();
+    let rounded = fillet(&cylinder_body, &[Vec3::new(12_000.0, 16_000.0, 0.0)], 3000.0001);
+    let keeps = |tag: &str, shelled: Option<Body>, want: (usize, usize, usize, usize), rounds: (usize, usize), failures: &mut Vec<String>| {
+        if let Some(b) = shelled {
+            let got = (b.face_count(), b.edge_count(), b.vertex_count(), b.shell_count());
+            if got != want {
+                failures.push(format!("{tag}: topology {got:?}, want {want:?} with the inside round kept"));
+            }
+            // (tori of minor radius 1e-4, cylinders of radius 1e-4 or splines)
+            let near = |r: f64| (r - 1e-4).abs() <= 1e-10;
+            let mut found = (0, 0);
+            for i in 0..b.face_count() {
+                match face_surface(&b, i) {
+                    Some(FaceSurface::Torus { minor, .. }) if near(minor) => found.0 += 1,
+                    Some(FaceSurface::Cylinder { radius, .. }) if near(radius) => found.1 += 1,
+                    None => found.1 += 1,
+                    _ => {}
+                }
+            }
+            if found != rounds {
+                failures.push(format!("{tag}: inside round faces {found:?}, want {rounds:?}"));
+            }
+        }
+    };
+    let shelled = shell_30027("cup at scale 1000, d=1e-4", rounded, Vec3::new(0.0, 0.0, 30_000.0), 3000.0, cup, &mut failures);
+    keeps("cup at scale 1000", shelled, (7, 10, 6, 1), (1, 0), &mut failures);
+    let region = Region2 {
+        outer: Loop2::polygon(&[Vec2::ZERO, Vec2::new(30_000.0, 0.0), Vec2::new(21_000.0, 40_000.0), Vec2::new(0.0, 40_000.0)]),
+        holes: vec![],
+    };
+    let frustum_body = revolve(&Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap(), &[region], Vec2::ZERO, Vec2::Y, 2.0 * PI).unwrap().pop().unwrap();
+    let rounded = fillet(&frustum_body, &[Vec3::new(12_600.0, 16_800.0, 40_000.0)], 2000.0001);
+    let shelled = shell_30027("cone_cap at scale 1000, d=1e-4", rounded, Vec3::ZERO, 2000.0, cone_cap, &mut failures);
+    keeps("cone_cap at scale 1000", shelled, (7, 10, 6, 1), (1, 0), &mut failures);
+    let block = box_solid(Vec3::ZERO, Vec3::new(60_000.0, 40_000.0, 25_000.0)).unwrap();
+    let uprights = [
+        Vec3::new(0.0, 0.0, 12_500.0),
+        Vec3::new(60_000.0, 0.0, 12_500.0),
+        Vec3::new(0.0, 40_000.0, 12_500.0),
+        Vec3::new(60_000.0, 40_000.0, 12_500.0),
+    ];
+    let tops = [
+        Vec3::new(30_000.0, 0.0, 25_000.0),
+        Vec3::new(30_000.0, 40_000.0, 25_000.0),
+        Vec3::new(0.0, 20_000.0, 25_000.0),
+        Vec3::new(60_000.0, 20_000.0, 25_000.0),
+        Vec3::new(3_200.0, 1_600.0, 25_000.0),
+        Vec3::new(3_200.0, 38_400.0, 25_000.0),
+        Vec3::new(56_800.0, 1_600.0, 25_000.0),
+        Vec3::new(56_800.0, 38_400.0, 25_000.0),
+    ];
+    let rounded = fillet(&fillet(&block, &uprights, 8_000.0).unwrap(), &tops, 3000.0001);
+    let shelled = shell_30027("crown at scale 1000, d=1e-4", rounded, Vec3::new(30_000.0, 20_000.0, 0.0), 3_000.0, crown, &mut failures);
+    keeps("crown at scale 1000", shelled, (35, 80, 48, 1), (4, 4), &mut failures);
+    assert!(failures.is_empty(), "#30027 at scale 1000, {} of 3 refused or wrong:\n{}", failures.len(), failures.join("\n"));
+}
+
 /// Issue #30027's corpus parts (cads-last-stand `chain.tray`, `chain.cup`, `chain.cone_cap`,
 /// `chain.crown` with the round `eps` over the wall), shelled with the inside round of radius d.
 /// Each closed form is checked against the corpus's exact volume at d = 2e-5 (the tray's less
 /// the hole of radius 5 the corpus drills afterwards).
 #[test]
 fn issue_30027_shell_corpus_parts_with_a_round_a_hair_larger_than_the_wall() {
-    let k = 1.0 - 0.25 * PI;
     // A 60 x 40 x 25 block with its four upright edges rounded r, open at the top, wall t.
     let tray =
         |r: f64, t: f64| (2400.0 - (4.0 - PI) * r * r) * 25.0 - ((60.0 - 2.0 * t) * (40.0 - 2.0 * t) - (4.0 - PI) * (r - t) * (r - t)) * (25.0 - t);
-    // A cylinder (radius, height) with its bottom rim rounded rho: the ring the round takes off,
-    // revolved, has area (1 - π/4)·rho² and moment rho³·(5/6 - π/4) from the side.
-    let cup =
-        |radius: f64, h: f64, rho: f64| PI * radius * radius * h - 2.0 * PI * (radius * k * rho * rho - rho * rho * rho * (5.0 / 6.0 - 0.25 * PI));
-    // A frustum (r0 at z = 0, r1 at z = h) with its top rim rounded rho.
-    let frustum = |r0: f64, r1: f64, h: f64, rho: f64| {
-        let theta = ((r0 - r1) / h).det_atan();
-        let (sin_t, cos_t) = (theta.det_sin(), theta.det_cos());
-        let rc = r1 - rho * (1.0 - sin_t) / cos_t;
-        let zc = h - rho;
-        let rt = rc + rho * cos_t;
-        let zt = zc + rho * sin_t;
-        let i1 = 1.0 - sin_t;
-        let i2 = 0.5 * (0.5 * PI - theta - sin_t * cos_t);
-        let i3 = 2.0 / 3.0 - sin_t + sin_t * sin_t * sin_t / 3.0;
-        PI * zt / 3.0 * (r0 * r0 + r0 * rt + rt * rt) + PI * rho * (rc * rc * i1 + 2.0 * rc * rho * i2 + rho * rho * i3)
-    };
-    // What a round rb takes off the top loop of a rounded rectangle (l x w, corners rc).
-    let loop_round = |l: f64, w: f64, rc: f64, rb: f64| {
-        k * rb * rb * (2.0 * (l - 2.0 * rc) + 2.0 * (w - 2.0 * rc)) + PI * rb * rb * ((2.0 - 0.5 * PI) * rc - (5.0 / 3.0 - 0.5 * PI) * rb)
-    };
-    // A 60 x 40 x 25 block, uprights rounded 8, the top loop rho, open at the bottom, wall t.
-    let crown = |rho: f64, t: f64| {
-        let outer = (2400.0 - (4.0 - PI) * 64.0) * 25.0 - loop_round(60.0, 40.0, 8.0, rho);
-        let inner = ((60.0 - 2.0 * t) * (40.0 - 2.0 * t) - (4.0 - PI) * (8.0 - t) * (8.0 - t)) * (25.0 - t)
-            - loop_round(60.0 - 2.0 * t, 40.0 - 2.0 * t, 8.0 - t, rho - t);
-        outer - inner
-    };
+    let cup = cup_30027;
+    let crown = |rho: f64, t: f64| crown_30027(1.0, rho, t);
     let (r0, r1, hc, tc) = (30.0_f64, 21.0_f64, 40.0_f64, 2.0_f64);
-    let theta = ((r0 - r1) / hc).det_atan();
-    let cone_cap =
-        |d: f64| frustum(r0, r1, hc, tc + d) - frustum(r0 - tc / theta.det_cos(), r1 - tc * (1.0 - theta.det_sin()) / theta.det_cos(), hc - tc, d);
+    let cone_cap = |d: f64| cone_cap_30027(1.0, d);
     // The corpus's exact volumes at d = 2e-5.
     assert!((tray(3.00002, 3.0) - 75.0 * PI - 19_179.236_322_815_4).abs() < 1e-8);
     assert!((cup(20.0, 30.0, 3.00002) - cup(17.0, 27.0, 2e-5) - 12_950.684_344_439_123).abs() < 1e-8);

@@ -344,6 +344,27 @@ fn a_conversion_without_bends_still_picks_its_first_face() {
     }
 }
 
+/// An Edit Face's displacements are vectors in its body's frame: moved into a turned frame, they
+/// turn with it as its face pick moves, and the frame's shift does not move them.
+#[test]
+fn an_edit_faces_displacements_turn_with_its_frame() {
+    let v = serde_json::json!({"type": "edit_face", "body": "B", "face": [1.0, 2.0, 3.0],
+        "field": {"degree": {"u": 1, "v": 1}, "count": {"u": 2, "v": 2}, "knots": {"u": [0.0, 0.0, 1.0, 1.0], "v": [0.0, 0.0, 1.0, 1.0]},
+            "vectors": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 2.0, 0.0]]},
+        "made_on": {"degree": {"u": 1, "v": 1}, "count": {"u": 2, "v": 2}}});
+    let mut kind: FeatureKind = serde_json::from_value(v).unwrap();
+    // A quarter turn about X (y to z, z to -y), shifted by (5, 6, 7).
+    let quarter = [[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, -1.0, 0.0, 0.0], [5.0, 6.0, 7.0, 1.0]];
+    kind.transform_geometry(&quarter);
+    let FeatureKind::EditFace { face, field, .. } = &kind else { panic!("not an Edit Face") };
+    let want = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 2.0]];
+    for (got, want) in field.vectors.iter().zip(want) {
+        assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-12), "{got:?}, want {want:?}");
+    }
+    let pick = [face.0.x, face.0.y, face.0.z];
+    assert!(pick.iter().zip([6.0, 3.0, 9.0]).all(|(g, w)| (g - w).abs() < 1e-12), "the pick moves with the frame: {pick:?}");
+}
+
 /// A Morph's projection direction is a direction of the model: moved into a turned frame (a
 /// component placed turned, or made while one is active), it turns with the bodies it projects,
 /// and the frame's shift does not move it. A mirror reverses it across the mirror plane.

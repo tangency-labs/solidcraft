@@ -853,7 +853,7 @@ pub fn coaxial(a: &BlendQuadric, b: &BlendQuadric, tol: f64, reach: f64) -> Opti
     let point_b = matches!(b.kind, Q::Sphere | Q::Point);
     let axis_a = matches!(a.kind, Q::Cylinder | Q::Cone | Q::Line | Q::Torus);
     let axis_b = matches!(b.kind, Q::Cylinder | Q::Cone | Q::Line | Q::Torus);
-    let ang_tol = tol / reach.max(tol);
+    let ang_tol = crate::geom::tol::lean_sine(reach, tol);
 
     if point_a && point_b {
         let d = b.point - a.point;
@@ -1165,7 +1165,7 @@ pub fn classify_blend_spine(centre: Point3, tol: f64, blend: &mut ExactBlend) {
         return;
     }
 
-    let ang_tol = tol / reach.max(tol);
+    let ang_tol = crate::geom::tol::lean_sine(reach, tol);
     let (ea, eb) = (a.kind, b.kind);
 
     // two planes: a line

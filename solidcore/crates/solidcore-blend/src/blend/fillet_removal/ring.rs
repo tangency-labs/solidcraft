@@ -151,6 +151,22 @@ pub struct RingFilletRemoval {
     apex: Option<[f64; 2]>,
     /// Not upstream: the neighbour the chamfer's removal takes whole ([`consumed_band`]).
     consumed: Option<Consumed>,
+    /// Not upstream (T-7756): a fillet's rail split in two, each piece from one of two
+    /// vertices to the other: the piece other than `rails[i]`, and the vertex
+    /// ([`SplitRail::join`]) that has no edge besides the pieces and the fillet's seam.
+    /// Its other vertex is `vertices[i]`, where the tangent face's seam may meet the rail.
+    /// Once the fillet has gone the pieces are joined at `join` into one closed edge.
+    splits: [Option<SplitRail>; 2],
+}
+
+/// Not upstream (T-7756): the second piece of a rail split in two and the vertex the two
+/// pieces are joined at ([`RingFilletRemoval::splits`]). A tangent face whose seam an
+/// earlier edit moved (a pipe's wall rebuilt by a fillet at its other end) meets the ring
+/// at a vertex of its own, away from the ring's seam.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SplitRail {
+    piece: EdgeId,
+    join: VertexId,
 }
 
 /// Not upstream: a ring chamfer's neighbour `band` whose far rail `far` lies on the apex
@@ -821,6 +837,18 @@ fn edge_faces(b: &Brep, e: EdgeId) -> Result<Vec<FaceId>> {
     edge::faces(b, e, None)
 }
 
+/// Not upstream (T-7756): the vertices `[p, q]` of a rail split in two, `a` running from
+/// `p` to `q` and `piece` from `q` back to `p`; `None` for edges that are no such pair.
+fn split_pair(b: &Brep, a: EdgeId, piece: EdgeId) -> Result<Option<[VertexId; 2]>> {
+    let ends = |e: EdgeId| -> Result<Option<(VertexId, VertexId)>> {
+        Ok(edge::start_vertex(b, e)?.zip(edge::end_vertex(b, e)?))
+    };
+    match (ends(a)?, ends(piece)?) {
+        (Some((p, q)), Some((q1, p1))) if p != q && p1 == p && q1 == q => Ok(Some([p, q])),
+        _ => Ok(None),
+    }
+}
+
 /// `SM_DEG2RAD`.
 fn deg_to_rad(deg: f64) -> f64 {
     deg * (PI / 180.0)
@@ -1060,6 +1088,7 @@ impl RingFilletRemoval {
             axis: None,
             apex: None,
             consumed: None,
+            splits: [None; 2],
         }
     }
 
@@ -1116,23 +1145,47 @@ impl RingFilletRemoval {
         };
         let edges = crate::topology::face::p4::edges(b, face, None, false, None)?;
         let (mut rails, mut seams) = (0u32, 0u32);
+        // Not upstream (T-7756): open tangent edges, each with the face across it.
+        let mut pieces: Vec<(EdgeId, FaceId)> = Vec::new();
         for e in edges {
             let faces = edge_faces(b, e)?;
             if faces.len() == 1 && faces.first() == Some(&face) {
                 seams += 1;
                 continue;
             }
-            if edge::is_closed(b, e)?
-                && edge::is_manifold(b, e)?
+            if edge::is_manifold(b, e)?
                 && match kind {
                     RingRails::Tangent(tol) => edge::is_tangent_edge(k, b, e, tol, false)?,
                     RingRails::Chamfer => !edge::is_tangent_edge(k, b, e, TANGENCY_TOL_DEG, false)?,
                 }
             {
-                rails += 1;
-                continue;
+                if edge::is_closed(b, e)? {
+                    rails += 1;
+                    continue;
+                }
+                if matches!(kind, RingRails::Tangent(_)) {
+                    if let Some(&across) = faces.iter().find(|&&f| f != face) {
+                        pieces.push((e, across));
+                        continue;
+                    }
+                }
             }
             return Ok(false);
+        }
+        // A rail split in two: two open edges against one face, each from the other's end
+        // to its start.
+        while let Some((a, across)) = pieces.pop() {
+            let Some(at) = pieces.iter().position(|&(_, f)| f == across) else {
+                return Ok(false);
+            };
+            let Some(&(piece, _)) = pieces.get(at) else {
+                return Ok(false);
+            };
+            pieces.retain(|&(e, _)| e != piece);
+            if split_pair(b, a, piece)?.is_none() {
+                return Ok(false);
+            }
+            rails += 1;
         }
         Ok(rails == 2 && seams <= 1)
     }
@@ -1149,17 +1202,22 @@ impl RingFilletRemoval {
     /// of [`Brep::snapshot`].
     pub fn remove_face(&mut self, k: &mut Kernel, b: &mut Brep) -> Result<()> {
         let chamfer = self.kind == RingRails::Chamfer;
-        let mut edit = |k: &mut Kernel, b: &mut Brep| {
-            self.plan(k, b)?;
-            self.do_removal(k, b)
-        };
         if chamfer {
             k.check_cancelled(OP)?;
             // Collecting the topology can make UV trims before we know whether the
             // supports need opening. Include those writes in the transaction.
-            commit_ring_removal(k, b, edit)
+            return commit_ring_removal(k, b, |k, b| {
+                self.plan(k, b)?;
+                self.do_removal(k, b)
+            });
+        }
+        self.plan(k, b)?;
+        if self.splits.iter().any(Option::is_some) {
+            // Not upstream (T-7756): a split rail is joined after the fillet has gone, so a
+            // join that fails leaves the input as it was.
+            commit_ring_removal(k, b, |k, b| self.do_removal(k, b))
         } else {
-            edit(k, b)
+            self.do_removal(k, b)
         }
     }
 
@@ -1484,6 +1542,8 @@ impl RingFilletRemoval {
 
         let edges = crate::topology::face::p4::edges(b, fil_face, None, false, None)?;
         let mut rail = 0usize;
+        // Not upstream (T-7756): the second piece of a split rail, by its tangent face.
+        let mut second: Vec<(EdgeId, FaceId)> = Vec::new();
         for e in edges {
             let faces = edge_faces(b, e)?;
             if faces.len() == 1 && faces.first() == Some(&fil_face) {
@@ -1493,16 +1553,55 @@ impl RingFilletRemoval {
             let [f0, f1] = faces.as_slice() else {
                 return Err(refused(R::EdgeNotBetweenTwoFaces));
             };
+            let other = if *f0 == fil_face { *f1 } else { *f0 };
+            if !edge::is_closed(b, e)?
+                && self.tan_faces.iter().take(rail).any(|&f| f == Some(other))
+            {
+                second.push((e, other));
+                continue;
+            }
             if rail > 1 {
                 return Err(refused(R::MoreThanTwoRails));
             }
-            let other = if *f0 == fil_face { *f1 } else { *f0 };
             *self.rails.get_mut(rail).ok_or_else(|| null("rail index"))? = Some(e);
             *self
                 .tan_faces
                 .get_mut(rail)
                 .ok_or_else(|| null("rail index"))? = Some(other);
             rail += 1;
+        }
+        for (piece, across) in second {
+            let ii = (0..rail)
+                .find(|&ii| self.tan_faces.get(ii).copied().flatten() == Some(across))
+                .ok_or_else(|| defect("a rail's second piece is across a rail's face"))?;
+            let ends = split_pair(b, self.rail(ii)?, piece)?;
+            let (Some(ends), None) = (ends, self.splits.get(ii).copied().flatten()) else {
+                return Err(refused(R::NotARing));
+            };
+            // The vertex joined is the one without another edge than the pieces and the
+            // fillet's seam; the other keeps the rail's place.
+            let only_ring = |v: VertexId| -> Result<bool> {
+                for e in vertex::edges(b, v, None)? {
+                    if e != self.rail(ii)? && e != piece && Some(e) != self.seam {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            };
+            let [p, q] = ends;
+            let (join, keep) = if only_ring(p)? {
+                (p, q)
+            } else if only_ring(q)? {
+                (q, p)
+            } else {
+                return Err(refused(R::RailVertexHasOtherEdges));
+            };
+            *self.splits.get_mut(ii).ok_or_else(|| null("rail index"))? =
+                Some(SplitRail { piece, join });
+            *self
+                .vertices
+                .get_mut(ii)
+                .ok_or_else(|| null("rail index"))? = Some(keep);
         }
         if rail != 2
             || self.tan_faces[0] == self.tan_faces[1]
@@ -1517,6 +1616,9 @@ impl RingFilletRemoval {
                 Some(s) if s.is_kind_of(BSplineSurface::TYPE)? => {}
                 _ => return Err(refused(R::TangentFaceNotBSpline)),
             }
+            if self.splits.get(ii).copied().flatten().is_some() {
+                continue;
+            }
             let rail = self.rail(ii)?;
             let v = edge_vertex(edge::start_vertex(b, rail)?, rail)?;
             *self
@@ -1529,13 +1631,22 @@ impl RingFilletRemoval {
             self.chamfer_apex(k, b)?;
         }
 
-        // The fillet's seam joins the two rails' vertices.
+        // The fillet's seam joins the two rails' vertices (or, on a split rail, either of
+        // its two).
         if let Some(seam) = self.seam {
             let v0 = edge::start_vertex(b, seam)?;
             let v1 = edge::other_vertex(b, seam, v0)?;
-            if !((v0 == self.vertices[0] && v1 == self.vertices[1])
-                || (v0 == self.vertices[1] && v1 == self.vertices[0]))
-            {
+            let on = |v: Option<VertexId>, ii: usize| {
+                v.is_some()
+                    && (v == self.vertices.get(ii).copied().flatten()
+                        || self
+                            .splits
+                            .get(ii)
+                            .copied()
+                            .flatten()
+                            .is_some_and(|s| Some(s.join) == v))
+            };
+            if !((on(v0, 0) && on(v1, 1)) || (on(v0, 1) && on(v1, 0))) {
                 return Err(refused(R::SeamDoesNotJoinRails));
             }
         }
@@ -1545,8 +1656,9 @@ impl RingFilletRemoval {
         for ii in 0..2 {
             let v = self.vertex(ii)?;
             let (rail, tan_face) = (self.rail(ii)?, self.tan_face(ii)?);
+            let piece = self.splits.get(ii).copied().flatten().map(|s| s.piece);
             for e in vertex::edges(b, v, None)? {
-                if e == rail || Some(e) == self.seam {
+                if e == rail || Some(e) == self.seam || Some(e) == piece {
                     continue;
                 }
                 let faces = edge_faces(b, e)?;
@@ -2157,6 +2269,35 @@ impl RingFilletRemoval {
         Ok(())
     }
 
+    /// Not upstream (T-7756): with the fillet gone, each split rail's pieces meet alone at
+    /// their join vertex; they become one closed edge there, the rail.
+    fn join_split_rails(&mut self, k: &mut Kernel, b: &mut Brep) -> Result<()> {
+        for ii in 0..2 {
+            let Some(split) = self.splits.get_mut(ii).and_then(Option::take) else {
+                continue;
+            };
+            let rail = self.rail(ii)?;
+            crate::topology::brep::p5::remove_topological_joins_between_curves(
+                k,
+                b,
+                &[split.join],
+            )?;
+            b.refresh_cached_topology();
+            let joined = [rail, split.piece]
+                .into_iter()
+                .filter(|&e| b.edge(e).is_ok())
+                .collect::<Vec<_>>();
+            let [joined] = joined.as_slice() else {
+                return Err(stopped(RemovalStop::SplitRailNotJoined));
+            };
+            if b.vertex(split.join).is_ok() || !edge::is_closed(b, *joined)? {
+                return Err(stopped(RemovalStop::SplitRailNotJoined));
+            }
+            *self.rails.get_mut(ii).ok_or_else(|| null("rail index"))? = Some(*joined);
+        }
+        Ok(())
+    }
+
     /// `DoRemoval`: the fillet goes, its rails become the sharp edge.
     #[allow(clippy::too_many_lines)]
     fn do_removal(&mut self, k: &mut Kernel, b: &mut Brep) -> Result<()> {
@@ -2192,6 +2333,7 @@ impl RingFilletRemoval {
             )
         })?;
         self.seam = None;
+        self.join_split_rails(k, b)?;
         if let Some((face, cylinder)) = self.continued_cylinder.take() {
             install_extended_surface(k, b, face, *cylinder)?;
         }
@@ -2247,14 +2389,45 @@ impl RingFilletRemoval {
 
         let survive_edge = self.rail(0)?;
         let delete_edge = self.rail(1)?;
-        let tangent = |b: &Brep, e: EdgeId| -> Result<Vec3> {
-            let c = edge_curve(b, e)?;
-            // (SmCurve's default: non-zero tangents)
-            let pv = c.evaluate(k, edge::interval(b, e)?.evaluate(0.5), 1, true, true)?;
-            pv.get(1).copied().ok_or_else(|| null("short evaluation"))
+        // (SmCurve's default: non-zero tangents)
+        let pv = {
+            let c = edge_curve(b, survive_edge)?;
+            c.evaluate(
+                k,
+                edge::interval(b, survive_edge)?.evaluate(0.5),
+                1,
+                true,
+                true,
+            )?
         };
-        let pv0 = tangent(b, survive_edge)?;
-        let pv1 = tangent(b, delete_edge)?;
+        let [mid0, pv0, ..] = pv.as_slice() else {
+            return Err(null("short evaluation"));
+        };
+        let pv0 = *pv0;
+        // Not upstream (T-7756): rail 1's tangent across from rail 0's middle, not at its
+        // own middle. A rail joined from two pieces starts where they met, away from the
+        // other rail's start, and the rails' middles are then a quarter turn or more apart.
+        // A drop that fails keeps the tangent at rail 1's own middle, as before, so it
+        // never stops a removal on its own.
+        let pv1 = {
+            let c = edge_curve(b, delete_edge)?;
+            let ivl = edge::interval(b, delete_edge)?;
+            let at = c
+                .drop_point(
+                    k,
+                    &ivl,
+                    *mid0,
+                    None,
+                    self.tol_3d,
+                    None,
+                    SolverOperation::Minimize,
+                )
+                .ok()
+                .filter(|d| d.success)
+                .map_or_else(|| ivl.evaluate(0.5), |d| d.parameter);
+            let pv = c.evaluate(k, at, 1, true, true)?;
+            pv.get(1).copied().ok_or_else(|| null("short evaluation"))?
+        };
         let orient = if pv0.dot(pv1) > 0.0 {
             OrientType::Same
         } else {

@@ -170,6 +170,21 @@ fn offset_side(signed: f64) -> f64 {
     if signed < 0.0 { -1.0 } else { 1.0 }
 }
 
+/// What a typed length or offset comes to in millimetres, as the dimension that then holds it reads
+/// it: its parameter is in the design's unit, so in an inch design `2 * 3` is 6 in, as `6` is. Read
+/// as anything else, the line is drawn at one size and the solve moves it to the other.
+fn typed_length(doc: &solidcraft_doc::Document, e: &str, paper: bool) -> solidcraft_doc::Result<f64> {
+    use solidcraft_doc::expr;
+    if paper || !expr::references(e).is_empty() {
+        return super::sketch::drawn_value(doc, e, expr::Kind::Length, paper);
+    }
+    let unit = expr::length_unit_or_mm(&doc.units);
+    let scale = expr::unit_info(unit).map_or(1.0, |(_, scale)| scale);
+    let defaults = expr::Defaults::for_unit(unit, scale);
+    let none = |name: &str| Err(solidcraft_doc::DocError::Expr(format!("unknown parameter `{name}`")));
+    expr::eval_with_defaults(e, &none, defaults)?.to_kind_in(expr::Kind::Length, defaults)
+}
+
 /// The typed offset as its driving parameter and the length in millimetres. `name = expression`
 /// defines the user parameter `name`, the same way a dimension does.
 fn typed_offset(doc: &mut solidcraft_doc::Document, p: &Value, mode: &str, paper: bool) -> Result<Option<(String, f64)>> {
@@ -187,7 +202,7 @@ fn typed_offset(doc: &mut solidcraft_doc::Document, p: &Value, mode: &str, paper
         None => (None, raw.as_str()),
     };
     let rhs = doc.with_design_unit(rhs, solidcraft_doc::expr::Kind::Length);
-    let mm = super::sketch::drawn_value(doc, &rhs, solidcraft_doc::expr::Kind::Length, paper).map_err(|e| bad(CMD, format!("offset: {e}")))?;
+    let mm = typed_length(doc, &rhs, paper).map_err(|e| bad(CMD, format!("offset: {e}")))?;
     if !mm.is_finite() || mm <= 1e-9 || mm >= 1e9 {
         return Err(bad(CMD, "offset must be positive and within the model's size limits"));
     }
@@ -407,8 +422,7 @@ fn run(s: &mut Session, p: &Value, default_mode: &str) -> Result<Value> {
             Some(_) => {
                 let e = expr(&p, "length").ok_or_else(|| bad(CMD, "`length` must be a length or expression"))?;
                 let e = doc.with_design_unit(e.as_str(), solidcraft_doc::expr::Kind::Length);
-                let value =
-                    super::sketch::drawn_value(doc, &e, solidcraft_doc::expr::Kind::Length, paper).map_err(|e| bad(CMD, format!("length: {e}")))?;
+                let value = typed_length(doc, &e, paper).map_err(|e| bad(CMD, format!("length: {e}")))?;
                 if !(value > 1e-9 && value < 1e8) {
                     return Err(bad(CMD, "length must be positive"));
                 }

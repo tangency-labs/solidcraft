@@ -438,6 +438,14 @@ pub enum Error {
         /// A pair of points, one on each boundary, is this far apart.
         upper: f64,
     },
+    /// A round would lose a hole or a boss standing inside its band (`blend::band_features`):
+    /// the kernel does not keep it yet, so the round is refused rather than drop it.
+    BandFeatureLost {
+        /// A hole or a boss.
+        kind: crate::blend::BandFeatureKind,
+        /// The middle of its rim on the face the round rolls on.
+        at: [f64; 3],
+    },
     /// The application cancelled the call.
     Cancelled,
     /// The call spent the fuel it was given ([`crate::fuel`]): a deterministic budget of
@@ -753,6 +761,7 @@ impl Error {
             Error::Exception => "Exception",
             Error::Invariant { .. } => "Invariant",
             Error::ContactUndecided { .. } => "ContactUndecided",
+            Error::BandFeatureLost { .. } => "BandFeatureLost",
             Error::Cancelled => "Cancelled",
             Error::OutOfFuel { .. } => "OutOfFuel",
             Error::DefinitionNotCertified { .. } => "DefinitionNotCertified",
@@ -939,6 +948,7 @@ impl Error {
                 // resolution (a collapse) or only near one width (walls meeting across, which
                 // build again past it); a smaller draft angle
                 OffsetRefusal::Collapses { .. }
+                | OffsetRefusal::NarrowerThanWall { .. }
                 | OffsetRefusal::WallsMeetAcross { .. }
                 | OffsetRefusal::SheetFaceVanishes { .. }
                 | OffsetRefusal::SheetOffsetEmpty { .. }
@@ -987,6 +997,7 @@ impl Error {
             | Error::RailPastTolerance { .. }
             | Error::Exception
             | Error::ContactUndecided { .. }
+            | Error::BandFeatureLost { .. }
             | Error::Cancelled
             | Error::DefinitionNotCertified { .. }
             | Error::Reentered
@@ -1058,6 +1069,12 @@ pub enum OffsetRefusal {
         distance: f64,
         /// The radius of curvature the face attains on the displaced side.
         radius: f64,
+    },
+    /// (solidcore#3772) The face is a plane narrower than the wall: its offset by `distance`
+    /// closes up before it is built, and the faces beside it could not be mated across it.
+    NarrowerThanWall {
+        /// The offset distance asked for (signed).
+        distance: f64,
     },
     /// The wall reaches half the width between two opposite planar faces (a square boss inset
     /// by half its width): the material between them has no offset left. `largest` is half
@@ -1288,13 +1305,22 @@ impl std::fmt::Display for OffsetRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             OffsetRefusal::NotCertified { distance } => {
-                write!(f, "its offset by {distance} is not proved regular")
+                write!(
+                    f,
+                    "its offset by {distance} is neither proved regular nor proved to fold; no largest wall is certified"
+                )
             }
             OffsetRefusal::Collapses { distance, radius } => write!(
                 f,
                 "its offset by {} collapses (a radius of curvature {})",
                 Length(*distance),
                 Length(*radius)
+            ),
+            OffsetRefusal::NarrowerThanWall { distance } => write!(
+                f,
+                "the face is narrower than the wall: its offset by {} closes up, and the \
+                 faces beside it could not be made to meet across it",
+                Length(*distance)
             ),
             OffsetRefusal::WallsMeetAcross { largest, .. } => write!(
                 f,
@@ -1371,7 +1397,7 @@ impl std::fmt::Display for OffsetRefusal {
             OffsetRefusal::LoopGapUncertified => {
                 write!(
                     f,
-                    "a gap in its offset's loops cannot be bridged within tolerance"
+                    "a bridge across a gap in its offset's loops is not certified within tolerance; no largest wall is certified"
                 )
             }
             OffsetRefusal::SideMissesFace {
@@ -2016,6 +2042,16 @@ impl std::fmt::Display for Error {
                 f,
                 "contact with body {other} is undecided: the boundary distance is in [{lower}, {upper}]"
             ),
+            Error::BandFeatureLost { kind, at: [x, y, z] } => {
+                let what = match kind {
+                    crate::blend::BandFeatureKind::Hole => "hole",
+                    crate::blend::BandFeatureKind::Boss => "boss",
+                };
+                write!(
+                    f,
+                    "the round would remove the {what} inside its band at ({x}, {y}, {z}), which it cannot keep yet: round it smaller, or make the {what} after the round"
+                )
+            }
             Error::Cancelled => write!(f, "cancelled"),
             Error::OutOfFuel { op, spent, limit } => write!(
                 f,
@@ -3055,6 +3091,26 @@ mod no_answer_tests {
 mod remedy_tests {
     use super::*;
     use solidcore::error::ErrorKind;
+
+    /// #8509: failure to certify is not a proof of a geometric wall limit.
+    #[test]
+    fn an_uncertified_offset_does_not_claim_a_largest_wall() {
+        for (why, cause) in [
+            (
+                OffsetRefusal::NotCertified { distance: -0.5 },
+                "its offset by -0.5 is neither proved regular nor proved to fold",
+            ),
+            (
+                OffsetRefusal::LoopGapUncertified,
+                "a bridge across a gap in its offset's loops is not certified within tolerance",
+            ),
+        ] {
+            assert_eq!(
+                why.to_string(),
+                format!("{cause}; no largest wall is certified")
+            );
+        }
+    }
 
     /// A resize to `size`, which meets the refusing check itself.
     fn closed(size: f64, measure: FitMeasure, bound: Bound, edge: Option<usize>) -> Remedy {

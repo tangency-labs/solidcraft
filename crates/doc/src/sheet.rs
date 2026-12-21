@@ -856,8 +856,8 @@ pub fn loop_lies_on(lp: &Loop2, curves: &[Seg2]) -> bool {
 /// holds it: a cut of many holes beside a long text tests each hole against the few curves near
 /// it, not against every curve of the text.
 pub fn letters_among(regions: &[Region2], curves: &[Seg2], max: usize) -> Vec<Region2> {
-    // A curve's box is read off its polyline within a thousandth: grown well past that and the
-    // loop's own tolerance, no curve a point of the region lies on is left out.
+    // A curve's box is its own, to round-off: grown well past that and the loop's own
+    // tolerance, no curve a point of the region lies on is left out.
     let boxes: Vec<Aabb2> = curves.iter().map(|c| c.bounds().inflated(0.01)).collect();
     regions
         .iter()
@@ -916,6 +916,15 @@ impl Letters {
 /// (#29495), so the refusal says so instead of reading as a fault of the command.
 pub fn not_sheet_metal(body: &str) -> String {
     format!("`{body}` is not a sheet metal body; a solid of even thickness becomes one with Recognize Sheet Metal (sheet.recognize)")
+}
+
+/// Why Refold is refused with no unfolded sheet to fold back: it only folds back a sheet that
+/// Unfold laid flat, and this design has none, so the refusal says what Refold is for and what
+/// bends an edge instead (#34334) — someone who wants to bend an edge can take Refold for the
+/// bending tool, the more so where the command's translated title reads as "bend again".
+pub fn no_unfolded_sheet() -> String {
+    "Refold folds back a sheet that Unfold laid flat, and this design has none: to bend an edge, start a sheet with Flange, then add an edge flange"
+        .into()
 }
 
 pub fn sheet_face_name(body: &str, face: &str) -> String {
@@ -996,7 +1005,9 @@ fn sheet_edge_names_in(st: &crate::ModelState, pts: &[Vec3], allowed: impl Fn(&c
                 .iter()
                 .filter(|s| !s.unfolded && allowed(s))
                 .find_map(|s| {
-                    s.free_edge_at(*p).ok().flatten()?;
+                    // A free edge of the outline, or one a cut across a joint left inside a
+                    // panel, which the flange takes into the outline (#25042).
+                    (matches!(s.free_edge_at(*p), Ok(Some(_))) || s.clone().take_cuts_into_panel_at(*p).is_some()).then_some(())?;
                     let b = st.body(&s.body)?;
                     crate::naming::edge_names_at(b, std::slice::from_ref(p)).into_iter().next().filter(|n| !n.is_empty())
                 })

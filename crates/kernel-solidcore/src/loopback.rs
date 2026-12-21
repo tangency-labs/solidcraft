@@ -441,6 +441,10 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         Self::held(crate::held_kernel::bypassed(|| crate::loft_sheet_with_rails(sections, rails, fit)))
     }
 
+    fn as_surface(&self, body: &dyn HeldBody) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::as_surface(Self::own(body)?))
+    }
+
     fn copy_faces(&self, body: &dyn HeldBody, at: &[solidcore_record::Vec3]) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         Self::held(crate::copy_faces(Self::own(body)?, at))
     }

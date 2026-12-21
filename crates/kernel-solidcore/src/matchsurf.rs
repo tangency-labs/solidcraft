@@ -15,6 +15,12 @@
 //! The order a match may ask for is read off the target the same way: a chain that several faces
 //! of the target meet, with shapes that part company, is a seam the target itself does not hold
 //! beyond that order, and no surface can be told to carry a condition the target has not got.
+//!
+//! The face's holes are kept: the rebuilt surface is cut along each inner loop of the face,
+//! dropped square onto it ([`keep_holes`]). A hole that would not come out a hole of the rebuilt
+//! face is refused with the reason, never left out. So is a trim of a side the match rebuilds
+//! between its two ends (a notch cut into it, [`keep_side_trims`]): it is cut again where it was
+//! when the rebuilt side still runs through its ends, and refused otherwise.
 
 use cad_geom::det::DetMath;
 use solidcore_ops::eval_curve::ExactCurve;
@@ -22,6 +28,7 @@ use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self as b};
 use solidcraft_geom::prelude::*;
+use solidcraft_smlib::sweeps::Curve;
 
 use crate::body::Body;
 use crate::bridge::{self, Continuity, Frame};
@@ -64,8 +71,10 @@ const SUPPLY_BEND_REL: f64 = 1e-1;
 /// target's own shape along it up to `order` — position, tangent, curvature vector, and the
 /// change of that curvature vector along the direction the match leaves in. The boundary
 /// opposite keeps its place and the original surface's own frame, and the middle is shaped to
-/// stay as close to the original surface as the conditions allow. Its history is over
-/// `[body, target]`: the face is the body's face, modified; its edges are new.
+/// stay as close to the original surface as the conditions allow, and the face's holes and the
+/// trims of its two other sides are cut in it where they were ([`keep_holes`],
+/// [`keep_side_trims`]). Its history is over `[body, target]`: the face is the body's face,
+/// modified; its edges are new.
 pub fn match_surface(body: &Body, faces: &[Vec3], target: &Body, target_pick: &[Vec3], order: Continuity) -> Result<Body> {
     body.require_brep("match")?;
     target.require_brep("match")?;
@@ -134,12 +143,333 @@ pub fn match_surface(body: &Body, faces: &[Vec3], target: &Body, target_pick: &[
     };
     let kept = crate::surfaces::Parts::of(made_record, &[(0, turn)])?.canonical()?;
     let sheet = crate::surfaces::surface_body(&kept.brep)?;
+    // The face's holes are part of the design, not of the boundary a match rebuilds: each is
+    // carried onto the rebuilt surface, cut where it was (#34058). So is a notch cut into a side
+    // the match rebuilds between its two ends (#34302), its ends read against the rebuilt surface
+    // over its whole box, before anything is cut from it.
+    let trims = side_trims(record, face, &original, near, &far_edges, body.size() * 1e-6 + 1e-9);
+    let rebuilt = if trims.is_empty() { None } else { Some(Patch::of(sheet.record(), 0)?) };
+    let sheet = keep_holes(record, face, &far_edges, sheet, mid_far)?;
+    let sheet = match rebuilt {
+        Some(rebuilt) => keep_side_trims(record, &trims, &rebuilt, sheet, mid_far)?,
+        None => sheet,
+    };
     let history = History {
         operands: 2,
         faces: vec![crate::record::from_face(0, face, Change::Modified)],
         edges: (0..sheet.edge_count()).map(|_| EdgeProv { faces: vec![0], origins: Vec::new() }).collect(),
     };
     sheet.with_history(history, &[body, target])
+}
+
+/// `sheet`, the rebuilt face, with the holes of face `face` of `record` carried onto it: every
+/// edge loop of the face but its outer one (the loop that holds `far_edges`, the boundary a match
+/// keeps) is dropped square onto the rebuilt surface, each point to its foot there, and the
+/// surface is cut along those loops, keeping the region at `outside` (a point of the kept far
+/// boundary, which no hole touches: a loop that touched the outer boundary would be part of it).
+/// A hole is a feature placed in space, and a match moves the surface as little as its
+/// conditions allow, so a hole stays where it was and keeps its size where the surface stays
+/// near the original — what cutting it again after the match gives.
+///
+/// A face without holes gives `sheet` back as it is. A hole that does not come out a hole of the
+/// rebuilt face — it crosses the rebuilt boundary (the moved side pulled in over it), lands off
+/// the surface, or runs into another hole — is refused with that reason, never dropped.
+fn keep_holes(record: &b::Brep, face: usize, far_edges: &Chain, sheet: Body, outside: Vec3) -> Result<Body> {
+    let f = record.faces.get(face).ok_or_else(|| KernelError::Invalid(format!("no face {face}")))?;
+    let holds_far = |edges: &[b::OrientedEdge]| edges.iter().any(|u| far_edges.iter().any(|(e, _)| *e == u.edge as usize));
+    let holes = f
+        .loops
+        .iter()
+        .filter_map(|l| match l {
+            b::Loop::Edges { edges } if !holds_far(edges.as_slice()) => Some(edges),
+            _ => None,
+        })
+        .map(|edges| loop_curves(record, edges, "the face's holes"))
+        .collect::<Result<Vec<_>>>()?;
+    if holes.is_empty() {
+        return Ok(sheet);
+    }
+    let cut = crate::surface_trim::trim_dropped_curves("match", &sheet, &holes, &[outside], hole_refusal)?;
+    let r = cut.record();
+    let edge_loops = |f: &b::Face| f.loops.iter().filter(|l| matches!(l, b::Loop::Edges { .. })).count();
+    match r.faces.as_slice() {
+        [one] if edge_loops(one) == holes.len() + 1 => Ok(cut),
+        _ => Err(holes_do_not_fit()),
+    }
+}
+
+/// The refusal of a hole a match cannot keep, with the reason: every such refusal reads "a hole
+/// of the face does not fit on the matched surface", then why.
+fn hole_does_not_fit(why: &str) -> KernelError {
+    does_not_fit("a hole of the face", why)
+}
+
+/// The refusal of a part of the face a match cannot keep (`what`: a hole, a trim along a side),
+/// with the reason: "… does not fit on the matched surface", then why, then what to do.
+fn does_not_fit(what: &str, why: &str) -> KernelError {
+    KernelError::Invalid(format!(
+        "{what} does not fit on the matched surface: {why}. Remove it with Untrim before the match, or cut it again after it"
+    ))
+}
+
+/// The runs of the outer loop of face `face` of `record` that trim a side the match rebuilds
+/// between its two ends: `patch` is the face read as a tensor patch, `near` the side that moves
+/// (so its opposite is the side kept, `far_edges` that side's edges, the two others the sides
+/// rebuilt between them).
+///
+/// The outer loop (the one that holds `far_edges`) is split into runs: maximal chains of edges
+/// whose middle lies on no side of the face's parameter rectangle, at modelling tolerance
+/// ([`sides_at`]: the middle's foot on the surface within `reach` of a side, `reach` twice the
+/// larger of the edge's own tolerance and `tol`, the body's accuracy; an edge is held within its
+/// tolerance of the face's boundary, so its middle is within that of a side and its foot within
+/// twice that; a notch shallower than that is no notch at that tolerance). A run starts and ends on that
+/// rectangle's boundary, and is read by the sides its two ends lie on alone. Both ends on the
+/// same lateral side and neither at a corner (on the moved or the kept side too): the run cuts
+/// into that side between the two ends (a notch, a bite), the region it cuts off lies along that
+/// side alone, and the run is returned, its edges as the loop runs them. Any other run belongs
+/// to the boundary the match replaces or rebuilds, as before: an end on the moved side (a notch
+/// in the moved side, a slanted or curved moved side, a corner cut at its end: the target takes
+/// its place), the two ends on different sides, or an end on the kept side (where a lateral side
+/// the match rebuilds starts: a tapered sheet's slanted side, a corner cut there). An edge that
+/// cannot be read is read as along a side, so it starts no run (main's path: [`side_edges`]
+/// skips it the same way).
+fn side_trims(record: &b::Brep, face: usize, patch: &Patch, near: Side, far_edges: &Chain, tol: f64) -> Vec<Vec<b::OrientedEdge>> {
+    let Some(f) = record.faces.get(face) else { return Vec::new() };
+    let holds_far = |edges: &[b::OrientedEdge]| edges.iter().any(|u| far_edges.iter().any(|(e, _)| *e == u.edge as usize));
+    let Some(outer) = f.loops.iter().find_map(|l| match l {
+        b::Loop::Edges { edges } if holds_far(edges.as_slice()) => Some(edges.as_slice()),
+        _ => None,
+    }) else {
+        return Vec::new();
+    };
+    // How near a side an edge's points must drop to be on it.
+    let reach = |u: &b::OrientedEdge| 2.0 * record.edges.get(u.edge as usize).map_or(tol, |e| e.tolerance.max(tol));
+    // The sides a point of edge use `u` drops onto.
+    let sides_of = |p: Vec3, u: &b::OrientedEdge| match patch.parameters(p) {
+        Some(uv) => sides_at(patch, uv, reach(u)),
+        None => Vec::new(),
+    };
+    // Whether an edge runs along a side: its middle on one.
+    let along_a_side = |u: &b::OrientedEdge| {
+        let Some(e) = record.edges.get(u.edge as usize) else { return true };
+        let Ok(c) = ExactCurve::read(e.parameters()) else { return true };
+        let Some(mid) = c.point(0.5 * (e.interval[0] + e.interval[1])) else { return true };
+        !sides_of(mid, u).is_empty()
+    };
+    let along: Vec<bool> = outer.iter().map(along_a_side).collect();
+    // Start just after an edge along a side (the loop holds the kept side's), so no run is split
+    // where the loop closes.
+    let Some(first) = along.iter().position(|a| *a) else {
+        return Vec::new();
+    };
+    let ends = [near, near.opposite()];
+    let lateral: Vec<Side> = Side::ALL.into_iter().filter(|s| !ends.contains(s)).collect();
+    // A point of edge use `u` on lateral side `s`, between its corners.
+    let inside_on = |p: Vec3, u: &b::OrientedEdge, s: Side| {
+        let sides = sides_of(p, u);
+        sides.contains(&s) && !ends.iter().any(|o| sides.contains(o))
+    };
+    let mut out = Vec::new();
+    let mut run: Vec<b::OrientedEdge> = Vec::new();
+    for k in 1..=outer.len() {
+        let i = (first + k) % outer.len();
+        let (Some(u), Some(&is_side)) = (outer.get(i), along.get(i)) else { continue };
+        if !is_side {
+            run.push(u.clone());
+            continue;
+        }
+        let done = std::mem::take(&mut run);
+        let cuts_a_lateral_side = match (run_ends(record, &done), done.first(), done.last()) {
+            (Ok(Some([a, z])), Some(head), Some(tail)) => lateral.iter().any(|s| inside_on(a, head, *s) && inside_on(z, tail, *s)),
+            _ => false,
+        };
+        if cuts_a_lateral_side {
+            out.push(done);
+        }
+    }
+    out
+}
+
+/// The two ends of a run of edge uses of `record`: where its first starts and its last ends.
+fn run_ends(record: &b::Brep, run: &[b::OrientedEdge]) -> Result<Option<[Vec3; 2]>> {
+    let (Some(head), Some(tail)) = (run.first(), run.last()) else { return Ok(None) };
+    let ([a, _], [_, z]) = (use_ends(record, head)?, use_ends(record, tail)?);
+    Ok(Some([a, z]))
+}
+
+/// The two ends of edge use `u` of `record`, in the order the loop runs it.
+fn use_ends(record: &b::Brep, u: &b::OrientedEdge) -> Result<[Vec3; 2]> {
+    let e = record.edges.get(u.edge as usize).ok_or_else(|| KernelError::Invalid("an edge reference".into()))?;
+    let c = ExactCurve::read(e.parameters()).map_err(|err| KernelError::Failed(format!("match: {err}")))?;
+    let [t0, t1] = e.interval;
+    let (a, z) = if u.forward { (t0, t1) } else { (t1, t0) };
+    match (c.point(a), c.point(z)) {
+        (Some(a), Some(z)) => Ok([a, z]),
+        _ => Err(KernelError::Failed("match: an edge has no point at its end".into())),
+    }
+}
+
+/// `sheet`, the rebuilt face with its holes (`rebuilt`: its surface over the whole box, before
+/// any cut), cut again along each of `trims` (runs of edges of `record`, [`side_trims`]): each
+/// run dropped square onto the rebuilt surface, each point to its foot there, as a hole is
+/// ([`keep_holes`]), and the surface cut along it, keeping the region at `outside` (a point of
+/// the kept far boundary, which no such run touches). A trim is a feature placed in space beside
+/// the side it is cut into, so it is kept where that side still runs through both its ends: each
+/// end's foot on the rebuilt surface is a true foot (the end lies off it along its normal, not
+/// beyond its boundary) and lies on the same lateral side of the rebuilt surface (one that holds
+/// neither the kept boundary nor the target's), between its corners, all within the cut's
+/// tolerance.
+/// Where the rebuilt side has moved at an end, the trim has no place on the matched surface and
+/// is refused with that reason, never dropped; so is one that runs into a hole or another trim
+/// once dropped (the face would not keep its loops). No trims gives `sheet` back as it is.
+fn keep_side_trims(record: &b::Brep, trims: &[Vec<b::OrientedEdge>], rebuilt: &Patch, sheet: Body, outside: Vec3) -> Result<Body> {
+    if trims.is_empty() {
+        return Ok(sheet);
+    }
+    let tol = crate::smlib_sweeps::curve_tolerance(&sheet);
+    // The rebuilt surface's own sides: the kept one is the side through `outside`, the moved one
+    // opposite it, and the two others are the lateral sides the trims must land on.
+    let mut kept: Option<(f64, Side)> = None;
+    for s in Side::ALL {
+        let d = rebuilt.at(s, 0.5)?.dist(outside);
+        if kept.is_none_or(|(b, _)| d < b) {
+            kept = Some((d, s));
+        }
+    }
+    let Some((_, kept)) = kept else {
+        return Err(KernelError::Failed("match: the rebuilt surface has no sides".into()));
+    };
+    let ends = [kept, kept.opposite()];
+    for run in trims {
+        let Some([a, z]) = run_ends(record, run)? else { continue };
+        let (at_a, at_z) = (foot_sides(rebuilt, a, tol), foot_sides(rebuilt, z, tol));
+        let between = |sides: &[Side], s: Side| sides.contains(&s) && !ends.iter().any(|o| sides.contains(o));
+        if !Side::ALL.into_iter().filter(|s| !ends.contains(s)).any(|s| between(&at_a, s) && between(&at_z, s)) {
+            return Err(side_trim_does_not_fit("the rebuilt side no longer runs through its ends"));
+        }
+    }
+    let chains = trims.iter().map(|run| loop_curves(record, run, "the trims along the face's sides")).collect::<Result<Vec<_>>>()?;
+    let edge_loops = |f: &b::Face| f.loops.iter().filter(|l| matches!(l, b::Loop::Edges { .. })).count();
+    let loops = match sheet.record().faces.as_slice() {
+        [one] => edge_loops(one),
+        _ => return Err(KernelError::Failed("match: the rebuilt surface is not one face".into())),
+    };
+    let cut = crate::surface_trim::trim_dropped_curves("match", &sheet, &chains, &[outside], side_trim_refusal)?;
+    match cut.record().faces.as_slice() {
+        [one] if edge_loops(one) == loops => Ok(cut),
+        _ => Err(side_trims_run_into()),
+    }
+}
+
+/// The sides of `made` (a surface over its whole parameter box) that `p` drops onto: none
+/// unless the point its projection lands on is a true foot (solidcore's `is_foot`: p off the
+/// surface along the normal there, sideways within `tol`; a point beyond the box projects onto
+/// its boundary with a sideways offset), else [`sides_at`] that point within `tol` (two at a
+/// corner, none inside).
+fn foot_sides(made: &Patch, p: Vec3, tol: f64) -> Vec<Side> {
+    let Some(uv) = made.parameters(p) else { return Vec::new() };
+    if made.surface.is_foot(uv, p, tol) != Some(true) {
+        return Vec::new();
+    }
+    sides_at(made, uv, tol)
+}
+
+/// The sides of `patch`'s parameter rectangle the surface point at `uv` lies on, in space: each
+/// side whose point at `uv`'s own parameter along it is within `reach` of it.
+fn sides_at(patch: &Patch, uv: [f64; 2], reach: f64) -> Vec<Side> {
+    let Some(q) = patch.surface.point(uv) else { return Vec::new() };
+    Side::ALL
+        .into_iter()
+        .filter(|s| {
+            let (fixed, _) = s.fixed_and_along(patch.ranges[0], patch.ranges[1]);
+            let on = if s.is_u() { [fixed, uv[1]] } else { [uv[0], fixed] };
+            patch.surface.point(on).is_some_and(|e| e.dist(q) <= reach)
+        })
+        .collect()
+}
+
+/// The refusal of a trim along a side that a match cannot keep, with the reason.
+fn side_trim_does_not_fit(why: &str) -> KernelError {
+    does_not_fit("a trim along a side of the face", why)
+}
+
+/// The refusal of trims along the sides that do not come out trims of the rebuilt face: once
+/// dropped, one runs into a hole of the face or into another.
+fn side_trims_run_into() -> KernelError {
+    side_trim_does_not_fit("dropped onto it, it runs into a hole of the face or another trim")
+}
+
+/// A refusal of the cut that carries the trims along the sides, in the match's words (as
+/// [`hole_refusal`] words the holes').
+fn side_trim_refusal(e: solidcraft_smlib::Error) -> KernelError {
+    match e {
+        solidcraft_smlib::Error::Refused(solidcore_ops::Error::CurveDoesNotCut) => {
+            side_trim_does_not_fit("dropped onto it, it no longer runs from the surface's boundary back to it")
+        }
+        solidcraft_smlib::Error::Refused(solidcore_ops::Error::Unsupported(why)) => side_trim_does_not_fit(why),
+        e => crate::smlib_error("SMLib match: keeping the trims along the face's sides", e),
+    }
+}
+
+/// The refusal of a hole that does not come out a hole of the rebuilt face: it crosses the
+/// rebuilt boundary or runs into another hole.
+fn holes_do_not_fit() -> KernelError {
+    hole_does_not_fit("dropped onto it, it crosses the surface's boundary or another hole")
+}
+
+/// A refusal of the cut that carries the holes, in the match's words: a hole that does not cut
+/// the rebuilt surface into a region of its own, and solidcore's own reason for one it cannot
+/// drop (a curve that lands on no face: a hole lying, in part or whole, beyond the rebuilt face).
+fn hole_refusal(e: solidcraft_smlib::Error) -> KernelError {
+    match e {
+        solidcraft_smlib::Error::Refused(solidcore_ops::Error::CurveDoesNotCut) => holes_do_not_fit(),
+        solidcraft_smlib::Error::Refused(solidcore_ops::Error::Unsupported(why)) => hole_does_not_fit(why),
+        e => crate::smlib_error("SMLib match: keeping the face's holes", e),
+    }
+}
+
+/// An edge loop (or a run of one) of `record` as SMLib curves running head to tail along it, one
+/// curve for each edge (`what` names them in the refusal of too many), exactly over its interval ([`crate::smlib_sweeps::edge_curve`]), so the cut gives the
+/// hole back with the edges it had (an edge given as its pieces would come back as one edge a
+/// piece); turned round where the loop runs against the edge. A traced intersection curve is read
+/// along its leader, the curve its record holds within the edge's own tolerance of it, on the
+/// same parameter.
+fn loop_curves(record: &b::Brep, edges: &[b::OrientedEdge], what: &str) -> Result<Vec<Curve>> {
+    let mut out = Vec::new();
+    for u in edges {
+        let e = record.edges.get(u.edge as usize).ok_or_else(|| KernelError::Invalid("an edge reference".into()))?;
+        let c = match e.parameters() {
+            b::Curve::SurfaceIntersection { leader, .. } => leader.as_ref(),
+            c => c,
+        };
+        let curve = crate::smlib_sweeps::edge_curve(c, e.interval)?;
+        out.push(if u.forward { curve } else { reversed(curve) });
+        if out.len() > crate::splitface::MAX_SEGMENTS {
+            return Err(KernelError::Invalid(format!(
+                "not supported yet: {what} have more than {} edges for a match to cut again",
+                crate::splitface::MAX_SEGMENTS
+            )));
+        }
+    }
+    Ok(out)
+}
+
+/// `c` run the other way: a line's ends swapped, a NURBS's points in reverse on its knots
+/// reversed by solidcore (`fit_projection::reversed_metadata`: the knot domain reflected, every
+/// spacing kept exactly), an arc about the opposite axis.
+fn reversed(c: Curve) -> Curve {
+    match c {
+        Curve::Line { start, end } => Curve::Line { start: end, end: start },
+        Curve::Nurbs { degree, points, knots } => {
+            let weights: Vec<f64> = points.iter().map(|p| p[3]).collect();
+            let (knots, _) = solidcore_ops::fit_projection::reversed_metadata(&knots, &weights);
+            Curve::Nurbs { degree, points: points.into_iter().rev().collect(), knots }
+        }
+        // The same points about the opposite axis are at the opposite angles.
+        Curve::Arc { center, axis, reference, radius, start, end } => {
+            Curve::Arc { center, axis: axis.map(|a| -a), reference, radius, start: -end, end: -start }
+        }
+    }
 }
 
 /// How well the rebuilt surface `made` meets `target` along the chain picked by `target_pick`:

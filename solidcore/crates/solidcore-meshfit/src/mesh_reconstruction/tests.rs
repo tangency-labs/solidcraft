@@ -2621,3 +2621,369 @@ fn a_needle_folded_onto_its_neighbours_side_is_refused_as_facets() {
         assert_volume(&mut k, &mut { result.body }, 1000., 1e-6);
     }
 }
+
+/// Regression for #34774: a planar group of coplanar triangles whose boundary loops share a single
+/// vertex (outer loop touching a hole, or two holes touching each other) must be split into valid
+/// non-sharing faces so `faceted::build` succeeds with the exact mesh volume instead of failing
+/// validation with "Connected Face Loops: Face Loops must not share a Vertex".
+#[test]
+fn faceted_rebuilt_planar_face_splits_loops_sharing_a_vertex() {
+    let build_sheared_prism = |top_pts: &[(f64, f64)],
+                               bot_pts: &[(f64, f64)],
+                               top_tris: &[[usize; 3]],
+                               bot_tris: &[[usize; 3]],
+                               walls: &[(usize, usize, usize, usize)],
+                               h: f64,
+                               walls_first: bool|
+     -> (Vec<Vec3>, Vec<[u32; 3]>) {
+        let nb = bot_pts.len();
+        let mut positions = Vec::new();
+        for &(x, y) in bot_pts {
+            positions.push(Vec3::new(x, y, 0.0));
+        }
+        for &(x, y) in top_pts {
+            positions.push(Vec3::new(x, y, h));
+        }
+        let mut triangles = Vec::new();
+        for &[a, b, c] in bot_tris {
+            triangles.push([a as u32, c as u32, b as u32]);
+        }
+        let push_walls = |tris: &mut Vec<[u32; 3]>| {
+            for &(b0, b1, t0, t1) in walls {
+                tris.push([b0 as u32, b1 as u32, (nb + t1) as u32]);
+                tris.push([b0 as u32, (nb + t1) as u32, (nb + t0) as u32]);
+            }
+        };
+        let push_top = |tris: &mut Vec<[u32; 3]>| {
+            for &[a, b, c] in top_tris {
+                tris.push([(nb + a) as u32, (nb + b) as u32, (nb + c) as u32]);
+            }
+        };
+        if walls_first {
+            push_walls(&mut triangles);
+            push_top(&mut triangles);
+        } else {
+            push_top(&mut triangles);
+            push_walls(&mut triangles);
+        }
+        (positions, triangles)
+    };
+
+    // Case 1a: outer touches hole at (0, 0, 4) with outgoing neighbours indexed before incoming
+    // ones, so `face_loops` emits two distinct loops sharing vertex (0, 0, 4) and validation fails
+    // with "Connected Face Loops: Face Loops must not share a Vertex" (#34774).
+    // Square [0, 10] x [0, 10] minus diamond (0,0)-(5,2)-(7,7)-(2,5) (area = 21) -> vol = 79 * 4 = 316.
+    let c1a_top_pts = [
+        (0.0, 0.0),   // 0 (shared by outer and hole on z = 4)
+        (10.0, 0.0),  // 1 (outer outgoing: 0 -> 1)
+        (2.0, 5.0),   // 2 (hole outgoing:  0 -> 2)
+        (10.0, 10.0), // 3
+        (0.0, 10.0),  // 4 (outer incoming: 4 -> 0)
+        (7.0, 7.0),   // 5
+        (5.0, 2.0),   // 6 (hole incoming:  6 -> 0)
+    ];
+    let c1a_top_tris = [
+        [0, 1, 6],
+        [1, 3, 6],
+        [3, 5, 6],
+        [3, 4, 5],
+        [4, 2, 5],
+        [4, 0, 2],
+    ];
+    let c1_bot_pts = [
+        (0.0, 0.0),   // 0 (outer only on z = 0)
+        (10.0, 0.0),  // 1
+        (10.0, 10.0), // 2
+        (0.0, 10.0),  // 3
+        (6.0, 3.0),   // 4 (hole)
+        (8.0, 8.0),   // 5 (hole)
+        (3.0, 6.0),   // 6 (hole)
+        (1.0, 1.0),   // 7 (hole bottom-left, separated from outer (0, 0) by sqrt(2) mm)
+    ];
+    let c1_bot_tris = [
+        [0, 1, 7],
+        [1, 4, 7],
+        [1, 2, 4],
+        [2, 5, 4],
+        [2, 3, 5],
+        [3, 6, 5],
+        [3, 7, 6],
+        [3, 0, 7],
+    ];
+    let c1a_walls = [
+        // Put the two walls leaving t0 (0->1 outer, 0->2 hole) first so `weld` indexes t0, t1, t2
+        // before t4 and t6, making `face_loops` emit two separate loops sharing t0 (#34774).
+        (0, 1, 0, 1),
+        (7, 6, 0, 2),
+        (1, 2, 1, 3),
+        (2, 3, 3, 4),
+        (3, 0, 4, 0),
+        (6, 5, 2, 5),
+        (5, 4, 5, 6),
+        (4, 7, 6, 0),
+    ];
+
+    // Case 1b: same geometry as 1a with incoming hole vertex indexed before outgoing hole vertex,
+    // so `face_loops` previously double-traced the outer loop across the shared vertex.
+    let c1b_top_pts = [
+        (0.0, 0.0),   // 0 (shared by outer and hole on z = 4)
+        (10.0, 0.0),  // 1
+        (10.0, 10.0), // 2
+        (0.0, 10.0),  // 3
+        (5.0, 2.0),   // 4
+        (7.0, 7.0),   // 5
+        (2.0, 5.0),   // 6
+    ];
+    let c1b_top_tris = [
+        [0, 1, 4],
+        [1, 2, 4],
+        [2, 5, 4],
+        [2, 3, 5],
+        [3, 6, 5],
+        [3, 0, 6],
+    ];
+    let c1b_walls = [
+        (0, 1, 0, 1),
+        (1, 2, 1, 2),
+        (2, 3, 2, 3),
+        (3, 0, 3, 0),
+        (7, 6, 0, 6),
+        (6, 5, 6, 5),
+        (5, 4, 5, 4),
+        (4, 7, 4, 0),
+    ];
+
+    // Case 2: outer [0, 12] x [0, 10] with two diamond holes separated at z = 0 ((5.5, 5) and
+    // (6.5, 5)) that meet at the single vertex (6, 5, 4) on z = 4, with outgoing hole neighbours
+    // indexed before incoming ones so `face_loops` emits two hole loops sharing (6, 5, 4).
+    // Volume = (120 - 16) * 4 = 416.
+    let c2_top_pts = [
+        (6.0, 5.0),   // 0 (shared by both holes on z = 4)
+        (4.0, 3.0),   // 1 (left hole outgoing:  0 -> 1)
+        (8.0, 7.0),   // 2 (right hole outgoing: 0 -> 2)
+        (0.0, 0.0),   // 3
+        (6.0, 0.0),   // 4
+        (12.0, 0.0),  // 5
+        (12.0, 10.0), // 6
+        (6.0, 10.0),  // 7
+        (0.0, 10.0),  // 8
+        (2.0, 5.0),   // 9
+        (4.0, 7.0),   // 10 (left hole incoming:  10 -> 0)
+        (8.0, 3.0),   // 11 (right hole incoming: 11 -> 0)
+        (10.0, 5.0),  // 12
+    ];
+    let c2_top_tris = [
+        [3, 4, 1],
+        [4, 0, 1],
+        [4, 11, 0],
+        [4, 5, 11],
+        [3, 1, 9],
+        [3, 9, 8],
+        [8, 9, 10],
+        [8, 10, 7],
+        [7, 10, 0],
+        [7, 0, 2],
+        [7, 2, 6],
+        [5, 12, 11],
+        [5, 6, 12],
+        [6, 2, 12],
+    ];
+    let c2_bot_pts = [
+        (5.5, 5.0),   // 0  left hole right
+        (0.0, 0.0),   // 1
+        (6.0, 0.0),   // 2
+        (12.0, 0.0),  // 3
+        (12.0, 10.0), // 4
+        (6.0, 10.0),  // 5
+        (0.0, 10.0),  // 6
+        (1.5, 5.0),   // 7  left hole left
+        (3.5, 3.0),   // 8  left hole bottom
+        (3.5, 7.0),   // 9  left hole top
+        (8.5, 3.0),   // 10 right hole bottom
+        (10.5, 5.0),  // 11 right hole right
+        (8.5, 7.0),   // 12 right hole top
+        (6.5, 5.0),   // 13 right hole left (1 mm away from vertex 0)
+    ];
+    let c2_bot_tris = [
+        [1, 2, 8],
+        [2, 0, 8],
+        [2, 13, 0],
+        [2, 10, 13],
+        [2, 3, 10],
+        [1, 8, 7],
+        [1, 7, 6],
+        [6, 7, 9],
+        [6, 9, 5],
+        [5, 9, 0],
+        [5, 0, 13],
+        [5, 13, 12],
+        [5, 12, 4],
+        [3, 11, 10],
+        [3, 4, 11],
+        [4, 12, 11],
+    ];
+    let c2_walls = [
+        // Put the two hole walls leaving t0 (0->1 left hole, 0->2 right hole) first so `weld`
+        // indexes t0, t1, t2 before incoming hole vertices, making `face_loops` emit two hole
+        // loops sharing t0.
+        (0, 8, 0, 1),
+        (13, 12, 0, 2),
+        (1, 2, 3, 4),
+        (2, 3, 4, 5),
+        (3, 4, 5, 6),
+        (4, 5, 6, 7),
+        (5, 6, 7, 8),
+        (6, 1, 8, 3),
+        (8, 7, 1, 9),
+        (7, 9, 9, 10),
+        (9, 0, 10, 0),
+        (10, 13, 11, 0),
+        (12, 11, 2, 12),
+        (11, 10, 12, 11),
+    ];
+
+    // Case 3: three-way pinch — outer [0, 12] x [0, 12] plus TWO triangular holes all touching at
+    // the single vertex (0, 0, 4) (boundary out-degree 3 on z = 4), separated on z = 0 so the 3D
+    // mesh stays 2-manifold.
+    // Hole A on z = 4: (0,0)-(8,1)-(6,4) -> area = 0.5 * |8*4 - 1*6| = 13.
+    // Hole B on z = 4: (0,0)-(4,6)-(1,8) -> area = 0.5 * |4*8 - 6*1| = 13.
+    // Both holes are sheared uniformly by (+1, +1) (A) and (+0.5, +1.5) (B) on z = 0 -> same cross-
+    // sectional area 144 - 26 = 118 at every z, so exact volume = 118 * 4 = 472.
+    let c3_top_pts = [
+        (0.0, 0.0),   // 0 (shared by outer, hole A, and hole B on z = 4)
+        (12.0, 0.0),  // 1
+        (12.0, 12.0), // 2
+        (0.0, 12.0),  // 3
+        (8.0, 1.0),   // 4 hole A right
+        (6.0, 4.0),   // 5 hole A top
+        (4.0, 6.0),   // 6 hole B right
+        (1.0, 8.0),   // 7 hole B top
+    ];
+    let c3_top_tris = [
+        [0, 1, 4],
+        [1, 2, 4],
+        [2, 5, 4],
+        [2, 6, 5],
+        [0, 5, 6],
+        [2, 3, 6],
+        [3, 7, 6],
+        [3, 0, 7],
+    ];
+    let c3_bot_pts = [
+        (0.0, 0.0),   // 0
+        (12.0, 0.0),  // 1
+        (12.0, 12.0), // 2
+        (0.0, 12.0),  // 3
+        (9.0, 2.0),   // 4 hole A right  (+1, +1)
+        (7.0, 5.0),   // 5 hole A top    (+1, +1)
+        (4.5, 7.5),   // 6 hole B right  (+0.5, +1.5)
+        (1.5, 9.5),   // 7 hole B top    (+0.5, +1.5)
+        (1.0, 1.0),   // 8 hole A corner (+1, +1)
+        (0.5, 1.5),   // 9 hole B corner (+0.5, +1.5)
+    ];
+    let c3_bot_tris = [
+        [0, 1, 8],
+        [1, 4, 8],
+        [1, 2, 4],
+        [2, 5, 4],
+        [2, 6, 5],
+        [8, 5, 6],
+        [8, 6, 9],
+        [0, 8, 9],
+        [2, 3, 6],
+        [3, 7, 6],
+        [3, 9, 7],
+        [3, 0, 9],
+    ];
+    let c3_walls = [
+        // Put the three walls leaving t0 first so `weld` indexes all three outgoing neighbours first.
+        (0, 1, 0, 1),
+        (8, 5, 0, 5),
+        (9, 7, 0, 7),
+        (1, 2, 1, 2),
+        (2, 3, 2, 3),
+        (3, 0, 3, 0),
+        (5, 4, 5, 4),
+        (4, 8, 4, 0),
+        (7, 6, 7, 6),
+        (6, 9, 6, 0),
+    ];
+
+    for (name, (positions, triangles), want_vol) in [
+        (
+            "outer touches hole (two loops share vertex)",
+            build_sheared_prism(
+                &c1a_top_pts,
+                &c1_bot_pts,
+                &c1a_top_tris,
+                &c1_bot_tris,
+                &c1a_walls,
+                4.0,
+                true,
+            ),
+            316.0,
+        ),
+        (
+            "outer touches hole (incoming first)",
+            build_sheared_prism(
+                &c1b_top_pts,
+                &c1_bot_pts,
+                &c1b_top_tris,
+                &c1_bot_tris,
+                &c1b_walls,
+                4.0,
+                false,
+            ),
+            316.0,
+        ),
+        (
+            "two holes touch (two hole loops share vertex)",
+            build_sheared_prism(
+                &c2_top_pts,
+                &c2_bot_pts,
+                &c2_top_tris,
+                &c2_bot_tris,
+                &c2_walls,
+                4.0,
+                true,
+            ),
+            416.0,
+        ),
+        (
+            "three loops touch at one vertex (outer + two holes)",
+            build_sheared_prism(
+                &c3_top_pts,
+                &c3_bot_pts,
+                &c3_top_tris,
+                &c3_bot_tris,
+                &c3_walls,
+                4.0,
+                true,
+            ),
+            472.0,
+        ),
+    ] {
+        let mut dir_uses = std::collections::BTreeSet::new();
+        for &[a, b, c] in &triangles {
+            for (u, v) in [(a, b), (b, c), (c, a)] {
+                assert!(
+                    dir_uses.insert((u, v)),
+                    "{name}: duplicate directed edge ({u}, {v})"
+                );
+            }
+        }
+        assert!(
+            dir_uses.iter().all(|&(u, v)| dir_uses.contains(&(v, u))),
+            "{name}: non-manifold directed edges"
+        );
+        let welded = weld(&positions, &triangles, 0.05).unwrap();
+        let mut k = Kernel::default();
+        let mut body = faceted::build(&mut k, &welded)
+            .unwrap_or_else(|e| panic!("{name}: faceted::build failed: {e:?}"));
+        assert_volume(&mut k, &mut body, want_vol, 1e-6);
+        let result = reconstruct(&mut k, &positions, &triangles, 0.05)
+            .unwrap_or_else(|e| panic!("{name}: reconstruct failed: {e:?}"));
+        assert_eq!(result.kind, ReconstructionKind::Faceted, "{name}");
+        assert_volume(&mut k, &mut { result.body }, want_vol, 1e-6);
+    }
+}

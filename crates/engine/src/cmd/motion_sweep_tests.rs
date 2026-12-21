@@ -281,6 +281,63 @@ fn an_excluded_pair_is_not_checked_and_pairs_name_their_place() {
     }
 }
 
+/// The door, and a second body in the block's component, a stub met first: its corner (45, 8)
+/// at about 5°, the block's own body at about 18°.
+fn door_with_stub() -> Session {
+    let mut s = door();
+    run(&mut s, "component.activate", json!({"component": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 4, "height": 50, "corner": [40, 8, 0], "body_name": "Stub"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    s
+}
+
+/// A pair of bodies declared intended, for the session (`inspect.interference`'s `exclude_pairs`
+/// with a reason) or saved in the design (`assembly.intended_contact.add`), never stops a sweep
+/// or a limit search and is listed under `intended` with its reason. Only those two bodies are
+/// left out: the block's other body, in the same occurrence, still stops the door (#32248).
+#[test]
+fn a_pair_declared_intended_does_not_stop_a_sweep() {
+    let mut s = door_with_stub();
+    let corner = |x: f64, y: f64| y.det_atan2(x) - (4.0 / x.det_hypot(y)).det_asin();
+    let block_at =
+        [(60.0, 30.0), (80.0, 30.0), (60.0, 50.0), (80.0, 50.0)].iter().map(|(x, y)| corner(*x, *y)).fold(f64::INFINITY, f64::min).to_degrees();
+    let sweep = json!({"joint": "Hinge", "from": 0, "to": 90});
+    // A sweep names the parts (occurrences) that meet: the stub is the block's.
+    let all = run(&mut s, "joint.sweep", sweep.clone());
+    assert!(by_parts(&all["stopped_by"], "Door:1", "Block:1") && num(&all["stopped_at"]) < 10.0, "the stub is met first: {all}");
+    assert!(all.get("intended").is_none(), "nothing declared: {all}");
+    let stopped_by_the_block = |r: &Value, reason: &str| {
+        let at = num(&r["stopped_at"]);
+        assert!((at - block_at).abs() < 0.01 && at <= block_at + 1e-9, "stopped at {at}°, the block is met at {block_at}°: {r}");
+        assert!(by_parts(&r["stopped_by"], "Door:1", "Block:1"), "{r}");
+        assert_eq!(r["intended"].as_array().map(Vec::len), Some(1), "{r}");
+        let declared = &r["intended"][0];
+        assert!([&declared["a"], &declared["b"]].contains(&&json!("Stub")) && declared["reason"] == reason, "{r}");
+        // The two parts are still checked against each other: only the two bodies are left out.
+        assert_eq!(num(&r["pairs"]), num(&all["pairs"]), "{r}");
+    };
+    let limits_by_the_block = |s: &mut Session, reason: &str| {
+        let r = run(s, "joint.find_limits", json!({"joint": "Hinge"}));
+        let (_, hi, _, hi_by) = limits(&r);
+        assert!((hi - block_at).abs() < 0.01 && by_parts(&hi_by, "Door:1", "Block:1"), "max {hi}°, the block is met at {block_at}°: {r}");
+        assert_eq!(r["intended"][0]["reason"], reason, "{r}");
+    };
+
+    // Declared for the session by body, as a check of the overlap would.
+    run(&mut s, "inspect.interference", json!({"exclude_pairs": [["Stub", "Door:1", "a latch that springs back"]]}));
+    stopped_by_the_block(&run(&mut s, "joint.sweep", sweep.clone()), "a latch that springs back");
+    limits_by_the_block(&mut s, "a latch that springs back");
+
+    // Saved in the design: another session reads it too.
+    let mut saved = door_with_stub();
+    run(&mut saved, "assembly.intended_contact.add", json!({"a": "Door:1", "b": "Stub", "reason": "a latch"}));
+    stopped_by_the_block(&run(&mut saved, "joint.sweep", sweep.clone()), "a latch");
+    limits_by_the_block(&mut saved, "a latch");
+    run(&mut saved, "assembly.intended_contact.remove", json!({"a": "Door:1", "b": "Stub"}));
+    let r = run(&mut saved, "joint.sweep", sweep);
+    assert!(num(&r["stopped_at"]) < 10.0 && r.get("intended").is_none(), "removed, the stub stops it again: {r}");
+}
+
 /// Places a 1 mm cube 65 × 65 times, well clear of the parts under test: 4225 placements, more
 /// than the 4096 a contact sweep or route check may walk.
 fn place_many_pegs(s: &mut Session) {
@@ -700,6 +757,14 @@ fn find_limits_of_a_slider_leaves_a_free_side_open() {
     assert!(v[open].is_null() && v[format!("{open}_by")] == "range", "{r}");
     assert_eq!(v["unit"], "mm");
     assert!(num(&v["range"]) > 60.0, "the parts reach past the wall: {r}");
+    // The slide and the wall declared intended: the wall stops neither side, and both are still
+    // searched over the parts' reach (where a loop or another limit could stop them).
+    run(&mut s, "inspect.interference", json!({"exclude_pairs": [["Slide", "Wall", "a buffer it may press into"]]}));
+    let r = run(&mut s, "joint.find_limits", json!({"joint": "Rail"}));
+    let v = &r["values"][0];
+    assert!(v["min"].is_null() && v["max"].is_null() && v["min_by"] == "range" && v["max_by"] == "range", "{r}");
+    assert!(num(&v["range"]) > 60.0, "searched over the parts' reach: {r}");
+    assert_eq!(r["intended"][0]["reason"], "a buffer it may press into", "{r}");
 }
 
 /// A bolt whose head rests on a block, its shank in the block's hole, on a cylindrical joint.

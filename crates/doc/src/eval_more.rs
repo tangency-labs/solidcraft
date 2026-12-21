@@ -1202,15 +1202,20 @@ fn surface_edge_pick(st: &ModelState, sk: &crate::SurfaceSheet, name: Option<&St
 /// said. The middle is read only where the body's edge of that index passes through the point the
 /// name found (the mesh's edges are the B-rep's, in its order).
 fn named_free_edge(st: &ModelState, sk: &crate::SurfaceSheet, name: &str, near: Vec3) -> Option<crate::sheet_surface_features::FreeEdge> {
+    let (mid, at) = named_edge_at(st, sk, name, near)?;
+    mid.and_then(|mid| sk.free_edge_at(mid).ok().flatten()).or_else(|| sk.free_edge_at(at).ok().flatten())
+}
+
+/// Where the model's edge name `name` finds the edge of sheet `sk`'s body nearest `near` (see
+/// [`named_free_edge`]): the edge's middle, where the body's edge of that index passes through
+/// the point the name found, and that point.
+fn named_edge_at(st: &ModelState, sk: &crate::SurfaceSheet, name: &str, near: Vec3) -> Option<(Option<Vec3>, Vec3)> {
     let body = st.body(&sk.body)?;
     let hit = crate::naming::locate_edge(body, name, near).ok()?;
     let reach = crate::name_lookup::pick_reach(body);
     let on_it = solidcraft_kernel::edge_distance(&body.body, hit.edge, hit.point).ok().flatten().is_some_and(|d| d <= reach);
-    on_it
-        .then(|| solidcraft_kernel::edge_middle(&body.body, hit.edge).ok().flatten())
-        .flatten()
-        .and_then(|mid| sk.free_edge_at(mid).ok().flatten())
-        .or_else(|| sk.free_edge_at(hit.point).ok().flatten())
+    let mid = on_it.then(|| solidcraft_kernel::edge_middle(&body.body, hit.edge).ok().flatten()).flatten();
+    Some((mid, hit.point))
 }
 
 /// Rebuild a sheet body's solid from its model.
@@ -1238,6 +1243,26 @@ fn convert_rule(rv: &crate::sheet::RuleValues) -> crate::ConvertRule {
         relief_depth: rv.relief_depth,
         bend_relief: rv.bend_relief_shape,
     }
+}
+
+/// The model's names for the faces of the body Convert reads, by their places in it: `mb`, or
+/// `plain`, `mb` with its threaded holes made plain, and the lineage of its faces from `mb`'s. A
+/// face of `plain` is named as the face of `mb` it was; one the plain holes made, by `plain`'s
+/// own name for it.
+fn converted_face_names(mb: &ModelBody, plain: Option<&(ModelBody, crate::lineage::Lineage)>) -> Vec<String> {
+    use solidcraft_kernel::history::FaceOrigin;
+    let names = crate::naming::face_names(mb);
+    let Some((plain, lineage)) = plain else { return names.to_vec() };
+    let own = crate::naming::face_names(plain);
+    (0..plain.body.face_count())
+        .map(|i| {
+            let was = lineage.history.faces.get(i).and_then(|prov| match prov.origins.as_slice() {
+                [FaceOrigin::Face { face, .. }] => names.get(*face).cloned(),
+                _ => None,
+            });
+            was.or_else(|| own.get(i).cloned()).unwrap_or_default()
+        })
+        .collect()
 }
 
 /// Converts the body `body` to sheet metal from its surfaces (#6748), its `faces` as Convert or
@@ -1282,7 +1307,8 @@ fn convert_to_sheet(
         },
         None => mb.name.clone(),
     };
-    let (sheet, solid) = crate::SurfaceSheet::converted(&sheet_name, &r.name, &conversion, f.id)?;
+    let names = converted_face_names(&mb, plain.as_ref());
+    let (sheet, solid) = crate::SurfaceSheet::converted(&sheet_name, &r.name, &conversion, f.id, &names)?;
     // Recognizing, a shell's or a plate's recesses are the sheet's, from either face: read where
     // the body has its own thickness, and kept, each as deep from its face, at the rule's.
     // Converting, the body has none of its own: only the engravings the user picked are kept,
@@ -1422,13 +1448,58 @@ fn surface_sheet_at(
         .or_else(|| st.surface_sheets.iter().position(|s| within(s) && !matches!(s.free_edge_at(p), Ok(None))))
 }
 
+/// The salt an edge flange on a sheet with a cut across a joint adds to its fingerprint (see
+/// `edge_flange_on_cut_sheet`; a saved model's old fingerprint is the new one XOR this, and a
+/// test of a saved design reads it).
+#[doc(hidden)]
+pub fn edge_flange_cut_salt() -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash("edge-flange-cut-across-joint-25042", &mut h);
+    std::hash::Hasher::finish(&h)
+}
+
+/// Whether `f` is an edge flange (a Flange on picked edges) and a sheet of the model as it stands
+/// before it, `st`, holds a cut across a joint ([`crate::develop::Cut`]). Such a flange takes an
+/// edge that cut left inside a panel (#25042), where a pick near that edge's end took the panel's
+/// outline before, so its fingerprint is salted ([`edge_flange_cut_salt`]) and a saved one
+/// rebuilds once. Every edge flange on such a model is salted (over-salting only costs one
+/// rebuild); one on a model without keeps the key it had.
+pub(super) fn edge_flange_on_cut_sheet(f: &Feature, st: &ModelState) -> bool {
+    matches!(&f.kind, FeatureKind::SheetFlange { edges, .. } if !edges.is_empty()) && st.surface_sheets.iter().any(|s| !s.sheet.cuts.is_empty())
+}
+
+/// The sheet made from surfaces an edge flange `f` takes its first edge, at `pick`, on: the one
+/// [`surface_sheet_at`] finds, else the one [`cut_edge_sheet_at`] finds.
+fn flange_sheet_at(doc: &Document, st: &ModelState, body: &Option<crate::BodyName>, f: &Feature, pick: Option<Vec3>) -> Option<usize> {
+    surface_sheet_at(doc, st, body, f.edge_names.first().map(String::as_str), pick, f.component)
+        .or_else(|| cut_edge_sheet_at(doc, st, body, pick, f.component))
+}
+
+/// The sheet made from surfaces an edge flange takes the edge at `pick` on where no free edge of
+/// any sheet's outlines lies there (see [`surface_sheet_at`]): the one with an edge there that a
+/// cut across a joint left inside a panel, which the flange makes one of the panel's outline
+/// first (see [`crate::SurfaceSheet::take_cuts_into_panel_at`], #25042). Owned by `owner` as
+/// `surface_sheet_at` reads it.
+fn cut_edge_sheet_at(doc: &Document, st: &ModelState, body: &Option<crate::BodyName>, pick: Option<Vec3>, owner: u64) -> Option<usize> {
+    if body.is_some() {
+        return None;
+    }
+    let p = pick?;
+    let at = |s: &crate::SurfaceSheet| s.clone().take_cuts_into_panel_at(p).is_some();
+    st.surface_sheets
+        .iter()
+        .position(|s| sheet_in_exact_component(doc, st, s, owner) && at(s))
+        .or_else(|| st.surface_sheets.iter().position(|s| sheet_within_component(doc, st, s, owner) && at(s)))
+}
+
 /// The sheet made from surfaces an edge flange on `edges` works on: the one [`surface_sheet_at`]
-/// finds at its first pick; else, where no body is named and the first edge is split into
-/// segments, the one with a curved edge at that pick, so that the split is refused for what it
-/// is (a curved edge is no free edge, by which `surface_sheet_at` finds a sheet).
+/// finds at its first pick, or [`cut_edge_sheet_at`]; else, where no body is named and the first
+/// edge is split into segments, the one with a curved edge at that pick, so that the split is
+/// refused for what it is (a curved edge is no free edge, by which `surface_sheet_at` finds a
+/// sheet).
 fn surface_flange_sheet(doc: &Document, st: &ModelState, body: &Option<crate::BodyName>, f: &Feature, edges: &[crate::FlangeEdge]) -> Option<usize> {
     let first = edges.first();
-    surface_sheet_at(doc, st, body, f.edge_names.first().map(String::as_str), first.map(|e| e.point.0), f.component).or_else(|| {
+    flange_sheet_at(doc, st, body, f, first.map(|e| e.point.0)).or_else(|| {
         let p = first.filter(|e| body.is_none() && !e.segments.is_empty())?.point.0;
         st.surface_sheets
             .iter()
@@ -1660,7 +1731,9 @@ pub(super) fn replay_sheet_fold(
     st: &mut ModelState,
     sources: Option<&SourceStates>,
 ) -> Result<()> {
-    let FeatureKind::SheetFold { sketch, curve, a, b, angle, radius, position, flip, fixed, stays, body } = &src.kind else { return Ok(()) };
+    let FeatureKind::SheetFold { sketch, curve, a, b, angle, radius, position, flip, fixed, stays, side_as_before, body } = &src.kind else {
+        return Ok(());
+    };
     let ang = val(vals, angle, Kind::Angle)?;
     let run = match st.fold_runs.get(&src.id).cloned() {
         Some(run) => run,
@@ -1682,7 +1755,7 @@ pub(super) fn replay_sheet_fold(
                     let sheet_comp = before.body(&sk.body).map(|b| doc.model_body_component(b)).unwrap_or(src.component);
                     let m = relative_transform(doc, src.component, sheet_comp).unwrap_or(crate::IDENTITY);
                     let fixed_sheet = fixed.map(|p| apply_point(&m, p.0));
-                    sk.fold_side(a0, b0, ang, rr0, position, *flip, fixed_sheet)?
+                    sk.fold_side(a0, b0, ang, rr0, position, *flip, fixed_sheet, *side_as_before)?
                 }
             };
             let markers = sk.fold_markers(a0, b0, ang, rr0, *flip, resolved_stays)?;
@@ -1748,7 +1821,8 @@ impl Document {
     /// `component`. `None` where the build finds no sheet either (it says why).
     pub fn flange_sheet_rule(&self, st: &ModelState, body: Option<&str>, edges: &[crate::FlangeEdge], component: u64) -> Option<String> {
         let body = body.map(|b| crate::BodyName(b.to_owned()));
-        let at = surface_sheet_at(self, st, &body, None, edges.first().map(|e| e.point.0), component)?;
+        let pick = edges.first().map(|e| e.point.0);
+        let at = surface_sheet_at(self, st, &body, None, pick, component).or_else(|| cut_edge_sheet_at(self, st, &body, pick, component))?;
         st.surface_sheets.get(at).map(|sheet| sheet.rule.clone())
     }
 
@@ -1775,7 +1849,9 @@ impl Document {
         if let FeatureKind::SheetJog { .. } = kind {
             return self.jog_side_at(st, kind, component);
         }
-        let FeatureKind::SheetFold { sketch, curve, a, b, angle, radius, position, flip, fixed, body, .. } = kind else { return Ok(None) };
+        let FeatureKind::SheetFold { sketch, curve, a, b, angle, radius, position, flip, fixed, side_as_before, body, .. } = kind else {
+            return Ok(None);
+        };
         let Some((i, a, b)) = surface_fold_sheet(self, st, body, sketch, curve, a, b, component) else { return Ok(None) };
         let Some(sk) = st.surface_sheets.get(i).filter(|sk| !sk.unfolded) else { return Ok(None) };
         let vals = self.evaluation_values();
@@ -1787,7 +1863,7 @@ impl Document {
         let sheet_comp = st.body(&sk.body).map(|b| self.model_body_component(b)).unwrap_or(component);
         let m = relative_transform(self, component, sheet_comp).unwrap_or(crate::IDENTITY);
         let fixed_sheet = fixed.map(|p| apply_point(&m, p.0));
-        sk.fold_side(a, b, ang, rr, position, *flip, fixed_sheet).map(Some)
+        sk.fold_side(a, b, ang, rr, position, *flip, fixed_sheet, *side_as_before).map(Some)
     }
 
     /// Whether a fold's or a jog's `fixed` point touches no material of the sheet made from
@@ -1846,8 +1922,13 @@ impl Document {
             let (FeatureKind::SheetFold { stays: None, .. } | FeatureKind::SheetJog { stays: None, .. }) = &f.kind else { continue };
             let Ok(Some(side)) = self.fold_side_at(&model.state_before(f.id), &f.kind, f.component) else { continue };
             let doc = out.get_or_insert_with(|| self.clone());
-            if let Some(FeatureKind::SheetFold { stays, .. } | FeatureKind::SheetJog { stays, .. }) = doc.feature_mut(f.id).map(|x| &mut x.kind) {
-                *stays = Some(side);
+            match doc.feature_mut(f.id).map(|x| &mut x.kind) {
+                Some(FeatureKind::SheetFold { stays, side_as_before, .. }) => {
+                    *stays = Some(side);
+                    *side_as_before = false;
+                }
+                Some(FeatureKind::SheetJog { stays, .. }) => *stays = Some(side),
+                _ => {}
             }
         }
         out
@@ -2089,7 +2170,7 @@ pub(super) fn sheet_eval(
             // The sheet with a free edge at the first pick; else, for an edge split into
             // segments, the one with a curved edge there, where the split is refused for what it
             // is (see `surface_flange_sheet`).
-            let at_free = surface_sheet_at(doc, st, body, f.edge_names.first().map(String::as_str), edges.first().map(|e| e.point.0), f.component);
+            let at_free = flange_sheet_at(doc, st, body, f, edges.first().map(|e| e.point.0));
             let i = at_free.or_else(|| surface_flange_sheet(doc, st, body, f, edges)).ok_or_else(|| DocError::Invalid("sheet".into()))?;
             let (h, a) = (val(vals, height, Kind::Length)?, val(vals, angle, Kind::Angle)?);
             let sk = st.surface_sheets.get(i).ok_or_else(|| DocError::Invalid("sheet".into()))?;
@@ -2137,8 +2218,15 @@ pub(super) fn sheet_eval(
                 };
                 runs_of.push(segment_runs(k, e, vals, (height, angle, *flip), &least)?);
             }
-            // Every edge is found on the sheet as it was before any of them.
+            // Every edge is found on the sheet as it was before any of them. An edge that a cut
+            // across a joint left inside a panel is first made one of the panel's outline (#25042),
+            // where its name finds it now, as `surface_edge_pick` reads it.
             let mut sk = sk.clone();
+            let mut took = Vec::new();
+            for (k, e) in edges.iter().enumerate() {
+                let named = f.edge_names.get(k).filter(|n| !n.is_empty()).and_then(|n| named_edge_at(st, &sk, n, e.point.0));
+                took.extend(sk.take_cuts_into_panel_at(named.map_or(e.point.0, |(mid, at)| mid.unwrap_or(at))));
+            }
             let before = sk.clone();
             let mut picks = Vec::with_capacity(edges.len());
             for (k, (e, runs)) in edges.iter().zip(runs_of).enumerate() {
@@ -2320,6 +2408,8 @@ pub(super) fn sheet_eval(
             }
             let made: Vec<usize> = made.into_iter().flatten().collect();
             sk.clear_of_neighbours(&made)?;
+            // The cuts those edges were left by don't take the flanges on them.
+            sk.give_back_cuts(&before, &took)?;
             tag_panels(&mut sk, Some(&before), n0, f.id, PanelsBy::Bends(&[], offset.abs()));
             // The profile's holes are its panel's: their walls are named after the profile's
             // curves, as a cut's are (see `SurfaceSheet::name_hole`), under the flange and the key
@@ -2515,7 +2605,7 @@ pub(super) fn sheet_eval(
             rebuild_surface_sheet(st, i)
         }
         FeatureKind::SheetHem { edges, body, .. } => Err(no_free_edge(doc, st, body, edges.first().map(|p| p.0), f.component)),
-        FeatureKind::SheetFold { sketch, curve, a, b, angle, radius, position, flip, fixed, stays, body }
+        FeatureKind::SheetFold { sketch, curve, a, b, angle, radius, position, flip, fixed, stays, side_as_before, body }
             if surface_fold_sheet(doc, st, body, sketch, curve, a, b, f.component).is_some() =>
         {
             let (i, a, b) = surface_fold_sheet(doc, st, body, sketch, curve, a, b, f.component).ok_or_else(|| DocError::Invalid("sheet".into()))?;
@@ -2537,7 +2627,7 @@ pub(super) fn sheet_eval(
                     let sheet_comp = st.body(&sk.body).map(|b| doc.model_body_component(b)).unwrap_or(f.component);
                     let m = relative_transform(doc, f.component, sheet_comp).unwrap_or(crate::IDENTITY);
                     let fixed_sheet = fixed.map(|p| apply_point(&m, p.0));
-                    sk.fold_side(a, b, ang, rr, position, *flip, fixed_sheet)?
+                    sk.fold_side(a, b, ang, rr, position, *flip, fixed_sheet, *side_as_before)?
                 }
             };
             let markers = sk.fold_markers(a, b, ang, rr, *flip, stays)?;
@@ -2765,7 +2855,7 @@ pub(super) fn sheet_eval(
         FeatureKind::SheetUnfold { body, refold, fixed } => {
             let i = surface_sheet_for(st, body, |s| s.unfolded == *refold).ok_or_else(|| match body {
                 Some(_) => no_sheet(body),
-                None => DocError::Invalid(if *refold { "no unfolded sheet to refold".into() } else { "no sheet metal body to unfold".into() }),
+                None => DocError::Invalid(if *refold { sheet::no_unfolded_sheet() } else { "no sheet metal body to unfold".into() }),
             })?;
             if let Some(sk) = st.surface_sheets.get_mut(i) {
                 // The panel at `fixed` stays where it is: the flat lies in its plane from now on.
@@ -3496,8 +3586,9 @@ const MAX_CONE_SIZE: f64 = 1e7;
 
 /// A cone or truncated cone (#5641): the base circle of `radius` centred on `base`, the top circle
 /// of `top_radius` `height` along `axis` (a negative height goes the other way). A top radius of
-/// 0 (or below a micrometre) makes a full cone ending in an apex. Built, as the torus is, by
-/// revolving its half section, a trapezoid (a triangle for a full cone) with an edge on the axis.
+/// 0 (or below a micrometre) makes a full cone ending in an apex; so does a base radius of 0, the
+/// apex then at the base (#34610). Built, as the torus is, by revolving its half section, a
+/// trapezoid (a triangle for a full cone) with an edge on the axis.
 /// Its faces are named `bottom`, `side` and `top` ([`crate::lineage::cone_roles`]).
 pub(super) fn cone(base: Vec3, axis: Vec3, radius: f64, top_radius: f64, height: f64) -> Result<Traced> {
     let in_range = |v: f64| v.is_finite() && v.abs() <= MAX_CONE_SIZE;
@@ -3507,7 +3598,8 @@ pub(super) fn cone(base: Vec3, axis: Vec3, radius: f64, top_radius: f64, height:
     if !(in_range(radius) && in_range(top_radius) && in_range(height)) {
         return Err(DocError::Invalid(format!("cone sizes must be finite and within {MAX_CONE_SIZE} mm")));
     }
-    if !(radius > 1e-6) {
+    // Either end may be the apex (#34610); a cone with no radius at either end is no solid.
+    if radius < 0.0 || !(radius.max(top_radius) > 1e-6) {
         return Err(DocError::Invalid("the cone's radius must be positive".into()));
     }
     if top_radius < 0.0 {
@@ -3518,6 +3610,10 @@ pub(super) fn cone(base: Vec3, axis: Vec3, radius: f64, top_radius: f64, height:
     }
     let dir = axis.normalized().ok_or_else(|| DocError::Invalid("the cone's axis has no direction".into()))?;
     let (dir, h) = if height < 0.0 { (-dir, -height) } else { (dir, height) };
+    // A base radius of 0 (or below a micrometre) puts the apex at the base: the same cone turned
+    // over, built from its top circle back down the axis, its flat face named `top`.
+    let flipped = !(radius > 1e-6);
+    let (base, dir, radius, top_radius) = if flipped { (base + dir * h, -dir, top_radius, 0.0) } else { (base, dir, radius, top_radius) };
     // The half section in the XZ plane, the axis along +Z through the origin, revolved there
     // (where an apex on the axis comes out exact; built in a slanted frame directly, its side
     // surface measured too large) and then moved into place.
@@ -3534,7 +3630,14 @@ pub(super) fn cone(base: Vec3, axis: Vec3, radius: f64, top_radius: f64, height:
         _ => return Err(DocError::Invalid("the cone could not be built".into())),
     };
     // Read off the revolve's own history; moving the body keeps its faces' order.
-    let roles = crate::lineage::cone_roles(&body);
+    let mut roles = crate::lineage::cone_roles(&body);
+    if flipped {
+        for role in roles.iter_mut().flatten().flatten() {
+            if *role == "bottom" {
+                *role = "top".to_string();
+            }
+        }
+    }
     if (dir - Vec3::Z).len() < 1e-12 && base.len() == 0.0 {
         return Ok(Traced::made(body, roles));
     }
@@ -3919,7 +4022,7 @@ pub(super) fn plastic_eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &F
                 let i = st.bodies.iter().position(|b| b.name == target).ok_or_else(|| DocError::Invalid("boss body".into()))?;
                 let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("boss body".into())) };
                 let mut warn = None;
-                let edges: Vec<Vec3> = resolve_edges(&mb.body, &root, &[], false, &mut warn)?.into_iter().map(|(_, p)| p).collect();
+                let edges: Vec<Vec3> = resolve_edges(&mb.body, &root, &[], false, &mut warn, &mut Vec::new())?.into_iter().map(|(_, p)| p).collect();
                 let nb = mb.traced().then(kernel::fillet(&mb.body, &edges, rf)?);
                 if let Some(slot) = st.bodies.get_mut(i) {
                     *slot = mb.remade(nb);

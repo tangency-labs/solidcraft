@@ -1896,3 +1896,22 @@ fn a_hole_on_a_mesh_body_is_refused_naming_convert_mesh() {
     let error = s.execute("solid.hole", &json!({"diameter": "4 mm", "depth": "5 mm", "position": [5, 10, 30]})).unwrap_err().to_string();
     assert!(error.contains("`Mesh` is a mesh body") && error.contains("Convert Mesh"), "{error}");
 }
+
+/// #33734: Transform Face on a mesh body names it and Convert Mesh, with the body given or not,
+/// rather than blame the picked point. A pick that misses a solid's faces still says so.
+#[test]
+fn transform_face_on_a_mesh_body_is_refused_naming_convert_mesh() {
+    let mut s = imported_box();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [50, 0, 0], "operation": "new", "body_name": "Block"}));
+    let before = s.doc.to_json();
+    let mut refusal = |params: Value| s.execute("solid.transform_face", &params).unwrap_err().to_string();
+    for params in [json!({"body": "Mesh", "face": [5, 10, 30], "translate": [0, 0, 5]}), json!({"face": [5, 10, 30], "translate": [0, 0, 5]})] {
+        let error = refusal(params);
+        assert!(error.contains("`Mesh` is a mesh body, which has no faces; use Convert Mesh to make it a solid first"), "{error}");
+    }
+    let error = refusal(json!({"body": "Block", "face": [5, 10, 30], "translate": [0, 0, 5]}));
+    assert!(error.contains("the picked point is not on a face of `Block`"), "{error}");
+    let error = refusal(json!({"face": [200, 0, 0], "translate": [0, 0, 5]}));
+    assert!(error.contains("the picked point is not on a body face"), "{error}");
+    assert_eq!(s.doc.to_json(), before);
+}

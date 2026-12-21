@@ -4461,6 +4461,129 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Which earlier logs a start deletes (`log_file::files_to_drop`, on every system): of those
+    /// no window holds, the oldest until `KEEP` are left; a held log is never deleted and counts
+    /// for nothing, so the newest log is never the one to go for a held old one.
+    #[test]
+    fn ticket_report_log_to_delete_is_the_oldest_not_held() {
+        use crate::log_file::{Kept, files_to_drop};
+        let (u, h) = (Kept { size: 1, held: false }, Kept { size: 1, held: true });
+        // The log being moved first, then the earlier ones, newest first.
+        assert_eq!(files_to_drop(&[u, u, u, u, u, u], 5, 100), vec![5], "six not held: the oldest");
+        assert_eq!(files_to_drop(&[u, u, u, u, u, h], 5, 100), Vec::<usize>::new(), "five not held and one held: none");
+        assert_eq!(files_to_drop(&[u, u, u, u, u, u, h], 5, 100), vec![5], "six not held: the oldest of them, not the held one");
+        assert_eq!(files_to_drop(&[u, u, h, h, h, h], 5, 100), Vec::<usize>::new(), "the newest earlier log stays beside four held ones");
+        assert_eq!(files_to_drop(&[u, h, h, h, h, h], 5, 100), Vec::<usize>::new(), "all held: all stay");
+        assert_eq!(files_to_drop(&[u, u, u, u, u, u, h, u], 5, 100), vec![7, 5], "two over");
+        // Size: past the room the older ones have, the oldest not held go; a held one counts for nothing.
+        let big = |size: u64, held: bool| Kept { size, held };
+        let sized = [big(9, false), big(5, false), big(5, false), big(5, true), big(5, false)];
+        assert_eq!(files_to_drop(&sized, 5, 11), vec![4], "10 fit, the next 5 do not; the held one is not counted");
+        assert_eq!(files_to_drop(&sized, 5, 100), Vec::<usize>::new());
+    }
+
+    /// A start moves the log of a window still running (it goes on writing to the moved file, one
+    /// file for each window) and never deletes an earlier log a window still has open: held logs
+    /// are not counted among those kept (`log_file::rotate`).
+    #[test]
+    fn ticket_report_log_of_a_running_window_is_kept() {
+        use crate::log_file::{FILE, KEEP, PREVIOUS, open_for_run, previous_name, rotate};
+        let dir = temp_dir("log-held");
+        std::fs::create_dir_all(&dir).unwrap();
+        let read = |name: String| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
+        let exists = |n: usize| dir.join(previous_name(n)).exists();
+        // A window writes to the log; a start moves it, and the window goes on writing to it.
+        let mut window = open_for_run(&dir.join(FILE)).unwrap();
+        std::io::Write::write_all(&mut window, b"window\n").unwrap();
+        rotate(&dir);
+        std::io::Write::write_all(&mut window, b"more\n").unwrap();
+        assert!(!dir.join(FILE).exists());
+        assert_eq!(read(PREVIOUS.to_string()), "window\nmore\n");
+        // Two more earlier logs than are kept, the fifth held by a window (and the first still by
+        // the first window): the oldest not held goes, the held one stays.
+        for n in 2..=KEEP + 2 {
+            std::fs::write(dir.join(previous_name(n)), format!("log {n}\n")).unwrap();
+        }
+        let oldest = open_for_run(&dir.join(previous_name(KEEP))).unwrap();
+        std::fs::write(dir.join(FILE), "now\n").unwrap();
+        rotate(&dir);
+        assert_eq!(read(PREVIOUS.to_string()), "now\n");
+        assert_eq!(read(previous_name(2)), "window\nmore\n");
+        assert_eq!(
+            [3, 4, 5, 6, 7].map(|n| read(previous_name(n))),
+            ["log 2\n", "log 3\n", "log 4\n", "log 5\n", "log 6\n"],
+            "`log 7` went, the held `log 5` stayed"
+        );
+        assert!(!exists(8));
+        // Every earlier log but the newest held: none is deleted.
+        let held: Vec<_> = (2..=7).filter_map(|n| open_for_run(&dir.join(previous_name(n))).ok()).collect();
+        std::fs::write(dir.join(FILE), "again\n").unwrap();
+        rotate(&dir);
+        assert_eq!(read(PREVIOUS.to_string()), "again\n");
+        assert_eq!(read(previous_name(8)), "log 6\n", "all {} kept", held.len());
+        // Once the windows are gone the oldest are deleted again.
+        drop((window, oldest, held));
+        std::fs::write(dir.join(FILE), "last\n").unwrap();
+        rotate(&dir);
+        assert_eq!((1..=10).filter(|n| exists(*n)).count(), KEEP);
+        // Logs left under temporary names by a start that stopped are older than those still in
+        // place: they go back after them, in their own order.
+        for n in 3..=KEEP {
+            std::fs::remove_file(dir.join(previous_name(n))).unwrap();
+        }
+        std::fs::write(dir.join(previous_name(2)), "in place\n").unwrap();
+        std::fs::write(dir.join("solidcraft.rotating.1.log"), "stray 1\n").unwrap();
+        std::fs::write(dir.join("solidcraft.rotating.2.log"), "stray 2\n").unwrap();
+        std::fs::write(dir.join(FILE), "next\n").unwrap();
+        rotate(&dir);
+        assert_eq!([1, 2, 3, 4, 5].map(|n| read(previous_name(n))), ["next\n", "last\n", "in place\n", "stray 1\n", "stray 2\n"]);
+        assert!(![1, 2].iter().any(|k| dir.join(format!("solidcraft.rotating.{k}.log")).exists()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// However many windows hold their logs, the next start still finds each of them, and so does
+    /// the report of a crashed run.
+    #[test]
+    fn ticket_report_log_of_the_fortieth_window_is_found() {
+        use crate::log_file::{FILE, open_for_run, previous_name, rotate, run_header, run_tail_in};
+        let dir = temp_dir("log-forty");
+        std::fs::create_dir_all(&dir).unwrap();
+        let start = "2026-11-27T10:00:00Z";
+        let mut windows = Vec::new();
+        for pid in 1..=40u32 {
+            rotate(&dir);
+            let mut log = open_for_run(&dir.join(FILE)).unwrap();
+            std::io::Write::write_all(&mut log, format!("{}\nwindow {pid}\n", run_header(pid, start)).as_bytes()).unwrap();
+            windows.push(log);
+        }
+        assert!(dir.join(previous_name(39)).exists(), "the first window's log");
+        for pid in [1, 20, 40] {
+            assert_eq!(run_tail_in(&dir, pid, start, 10, 1000), Some(vec![format!("window {pid}")]));
+        }
+        // Once they are closed, the next start deletes them down to the usual number.
+        drop(windows);
+        rotate(&dir);
+        assert_eq!((1..=60).filter(|n| dir.join(previous_name(*n)).exists()).count(), crate::log_file::KEEP);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two starts at once: the second does not get the lock while the first holds it, and goes on
+    /// without it (a window always has a log); once it is let go, the next start gets it.
+    #[test]
+    fn ticket_report_log_starts_take_turns() {
+        use crate::log_file::RotateLock;
+        use std::time::Duration;
+        let dir = temp_dir("log-lock");
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = RotateLock::take_within(&dir, Duration::from_millis(100));
+        assert!(first.held());
+        let second = RotateLock::take_within(&dir, Duration::from_millis(60));
+        assert!(!second.held(), "the lock is held by the first");
+        drop(first);
+        assert!(RotateLock::take_within(&dir, Duration::from_millis(100)).held());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A crash report's log is the crashed run's own, found by the run it names, even after more
     /// starts: not this run's, nor the run before's.
     #[test]

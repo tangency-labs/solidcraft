@@ -46,16 +46,19 @@ crate::dialog_descriptor::dialog_descriptors! {
         // other (Each Other, #31078), no distance either. An extension back to the surface's own
         // bounds shows as Distance (its `up_to` kept as stored).
         // `mode`: how the surface goes on past its edges: 0 natural (the default, not sent), 1
-        // tangent (G1), 2 curvature (G2), as the Continuity row shows them, or 3 a law extension
-        // (Type: Law), which leaves the edges at `angle` to the surface (#22415). The angle is
-        // sent with a law extension only: the command refuses it with any other mode.
+        // tangent (G1, flat), 2 curvature (G2), as the Continuity row shows them, 3 a law
+        // extension (Type: Angle), which leaves the edges at `angle` to the surface (#22415), or 4
+        // a perpendicular one (Type: Perpendicular): a law extension at a right angle, toward the
+        // side the face's normal points to, or the other side with `flip`. The angle is sent with
+        // a law extension only: the command refuses it with any other mode.
         Extend("surface.extend", "EXTEND", [("Edges", EDGES, true)],
             FeatureKind::SurfaceExtend { distance, up_to, mode, angle, .. }) {
             distance: String = "10 mm".into() => distance.to_string(),
             to_object: bool = false => matches!(up_to, Some(ExtendTo::Plane(_) | ExtendTo::Face(_) | ExtendTo::Body(_))),
             each_other: bool = false => matches!(up_to, Some(ExtendTo::EachOther)),
-            mode: usize = 0 => extend_mode_index(*mode),
+            mode: usize = 0 => extend_mode_index(*mode, angle.as_ref().map(ToString::to_string).as_deref()),
             angle: String = EXTEND_ANGLE.into() => angle.as_ref().map_or_else(|| EXTEND_ANGLE.to_string(), ToString::to_string),
+            flip: bool = false => angle.as_ref().is_some_and(|a| a.to_string().trim() == EXTEND_RIGHT_ANGLES[1]),
         } => {
             let mut p = if *to_object || *each_other { json!({}) } else { json!({"distance": distance}) };
             if let Some(word) = EXTEND_MODES.get(*mode).filter(|_| *mode > 0) {
@@ -63,6 +66,9 @@ crate::dialog_descriptor::dialog_descriptors! {
             }
             if *mode == EXTEND_LAW {
                 p["angle"] = json!(angle);
+            } else if *mode == EXTEND_PERPENDICULAR {
+                p["mode"] = json!("law");
+                p["angle"] = json!(EXTEND_RIGHT_ANGLES[usize::from(*flip)]);
             }
             p
         };
@@ -484,13 +490,20 @@ pub(crate) fn extend_dropped_by_distance(v: &Value) -> bool {
 }
 
 /// Extend's `mode` words by the dialog's index: natural, then tangent (G1) and curvature (G2), the
-/// Continuity row's levels, then law, which the Type row's Law chooses.
+/// Continuity row's levels, then law, which the Type row's Angle chooses. Perpendicular
+/// ([`EXTEND_PERPENDICULAR`]) is sent as law at a right angle.
 const EXTEND_MODES: [&str; 4] = ["natural", "tangent", "curvature", "law"];
 pub(crate) const EXTEND_LAW: usize = 3;
+/// The dialog's index for a perpendicular extension: a law extension at a right angle.
+pub(crate) const EXTEND_PERPENDICULAR: usize = 4;
 
-/// Extend's Type row: the surface goes on (as the Continuity row says), or a strip leaves the
-/// edges at an angle (law, #22415).
-const EXTEND_TYPES: [&str; 2] = ["ui.extend_continue", "ui.extend_law"];
+/// A perpendicular extension's angle: toward the side the face's normal points to, or (Flip) the
+/// other side.
+const EXTEND_RIGHT_ANGLES: [&str; 2] = ["90 deg", "-90 deg"];
+
+/// Extend's Type row: the surface goes on (as the Continuity row says), a strip stands square
+/// to the surface along the edges, or a strip leaves the edges at an angle (law, #22415).
+const EXTEND_TYPES: [&str; 3] = ["ui.extend_continue", "ui.extend_perpendicular", "ui.angle"];
 
 /// A law extension's angle when none is given: tangent to the surface, the command's default.
 const EXTEND_ANGLE: &str = "0 deg";
@@ -501,13 +514,15 @@ fn extend_levels(saved: Option<usize>) -> Levels {
     offered_keeping(Construction::Extend, saved)
 }
 
-/// A stored extension's mode as an index into [`EXTEND_MODES`].
-fn extend_mode_index(mode: solidcraft_engine::doc::ExtendMode) -> usize {
+/// A stored extension's mode as an index into [`EXTEND_MODES`]: a law extension at the right
+/// angle the dialog writes (`angle`) is [`EXTEND_PERPENDICULAR`].
+fn extend_mode_index(mode: solidcraft_engine::doc::ExtendMode, angle: Option<&str>) -> usize {
     use solidcraft_engine::doc::ExtendMode;
     match mode {
         ExtendMode::Natural => 0,
         ExtendMode::Tangent => 1,
         ExtendMode::Curvature => 2,
+        ExtendMode::Law if angle.is_some_and(|a| EXTEND_RIGHT_ANGLES.contains(&a.trim())) => EXTEND_PERPENDICULAR,
         ExtendMode::Law => EXTEND_LAW,
     }
 }
@@ -713,7 +728,7 @@ pub(crate) fn rows(
                 [Field::choice("th_op", "Operation", operation, &crate::dialogs_new_component::LABELS).reveals(&[crate::dialogs::targets::TARGETS])],
             );
         }
-        Surf::Extend { distance, to_object, each_other, mode, angle } => {
+        Surf::Extend { distance, to_object, each_other, mode, angle, flip } => {
             let mut extent = if *each_other { 2 } else { usize::from(*to_object) };
             render(host, [Field::choice("sx_ext", "Extent Type", &mut extent, &EXTENTS).reveals(&[EXTEND_TO])]);
             *to_object = extent == 1;
@@ -723,15 +738,23 @@ pub(crate) fn rows(
             if extent == 0 {
                 enter |= render(host, [Field::expr("distance", "Distance", distance, "")]);
             }
-            // Type: the surface goes on, as the Continuity row says, or a law strip leaves the edges
-            // at the Angle. Each shows its own row.
-            let mut kind = usize::from(*mode == EXTEND_LAW);
+            // Type: the surface goes on, as the Continuity row says, a strip stands square to the
+            // surface (Flip: on the other side), or a law strip leaves the edges at the Angle. Each
+            // shows its own row.
+            let mut kind = match *mode {
+                EXTEND_PERPENDICULAR => 1,
+                EXTEND_LAW => 2,
+                _ => 0,
+            };
             render(host, [Field::choice("sx_type", "Type", &mut kind, &EXTEND_TYPES).with_help(tr!("ui.extend_type_tip"))]);
             if kind == 1 {
+                *mode = EXTEND_PERPENDICULAR;
+                render(host, [Field::toggle("sx_flip", "Flip", flip)]);
+            } else if kind == 2 {
                 *mode = EXTEND_LAW;
                 enter |= render(host, [Field::expr("angle", "Angle", angle, "")]);
             } else {
-                if *mode == EXTEND_LAW {
+                if *mode >= EXTEND_LAW {
                     *mode = 0;
                 }
                 // The shared continuity picker, with Natural (the surface itself) first.
@@ -2626,6 +2649,20 @@ mod tests {
         assert_eq!(offered_keeping(Construction::Extend, None), Levels::new(1, 2), "Tangent and Curvature beside Natural");
         assert_eq!(offered_keeping(Construction::LoftEnds, None), Levels::new(0, 3), "a loft's ends, Position to Curvature change");
         assert_eq!(offered_keeping(Construction::LoftEnds, Some(4)), Levels::new(0, 4));
+    }
+
+    /// A saved law extension at the right angle the window writes reopens as Perpendicular, either
+    /// side; any other angle (or a parameter) reopens as Angle.
+    #[test]
+    fn a_law_extension_at_a_right_angle_reopens_as_perpendicular() {
+        use solidcraft_engine::doc::ExtendMode;
+        for a in ["90 deg", " -90 deg "] {
+            assert_eq!(extend_mode_index(ExtendMode::Law, Some(a)), EXTEND_PERPENDICULAR, "{a}");
+        }
+        for a in [None, Some("30 deg"), Some("A"), Some("89 deg")] {
+            assert_eq!(extend_mode_index(ExtendMode::Law, a), EXTEND_LAW, "{a:?}");
+        }
+        assert_eq!(extend_mode_index(ExtendMode::Tangent, Some("90 deg")), 1);
     }
 
     #[test]

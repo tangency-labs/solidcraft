@@ -266,6 +266,76 @@ fn a_slide_poses_as_before() {
     assert_eq!(after, before, "{o:?}");
 }
 
+/// A `direction` sweep of an occurrence held by a joint is refused before boxes or position 0 are
+/// measured (#32749): 1 trial pose instead of posing and measuring position 0 first.
+#[test]
+fn a_slide_on_a_joint_held_occurrence_refuses_before_measuring_position_zero() {
+    let mut rigid = three_blocks();
+    let (a, b_rigid) = (occurrence(&rigid, "A"), occurrence(&rigid, "B"));
+    run(
+        &mut rigid,
+        "joint.create",
+        json!({"type": "rigid", "a": {"occurrence": a, "point": [10, 5, 5]}, "b": {"occurrence": b_rigid, "point": [20, 5, 5]}, "name": "Bolt"}),
+    );
+    let mut slid = slider();
+    let b_slid = occurrence(&slid, "B");
+    let mut turned = hinge();
+    let b_turned = occurrence(&turned, "B");
+    for (label, s, b, dir) in [
+        ("rigid", &mut rigid, b_rigid, json!([-1, 0, 0])),
+        ("slider", &mut slid, b_slid, json!([-1, 0, 0])),
+        ("hinge", &mut turned, b_turned, json!([0, 0, 1])),
+    ] {
+        let p = json!({"occurrence": b, "direction": dir, "from": 0, "to": 50, "step": 10});
+        let (o, before, after) = parity(s, &p, false);
+        let err = o.as_ref().expect_err(label);
+        assert!(err.contains("joints hold the occurrence in place"), "{label}: {err}");
+        assert_eq!(after, 1, "{label}: refused on the single trial pose, before position 0");
+        assert_eq!(before, 2, "{label}: reference posed position 0 and measured it before failing at step 1");
+    }
+    // Even with `against: []` (0 pairs to measure), refusal happens before boxes/culling.
+    for from in [0, 10] {
+        let p = json!({"occurrence": b_slid, "direction": [-1, 0, 0], "from": from, "to": 30, "step": 10, "against": []});
+        let (o, count, _) = counted(&mut slid, &p, super::sweep_clearance);
+        let err = o.expect_err("held occurrence must be refused even with empty against");
+        assert!(err.contains("joints hold the occurrence in place"), "{err}");
+        assert_eq!(count, 1, "from={from}: one trial pose");
+    }
+    // A sweep whose only position is 0 moves nothing and still succeeds.
+    let p_zero = json!({"occurrence": b_slid, "direction": [-1, 0, 0], "from": 0, "to": 0, "step": 1});
+    let (o, before, after) = parity(&mut slid, &p_zero, false);
+    assert_eq!(steps(&o), 1, "{o:?}");
+    assert_eq!(after, before, "{o:?}");
+}
+
+/// On a free occurrence, the trial pose is kept and reused for its position: bit-identical output
+/// and no extra pose across different `from`/`to` ranges.
+#[test]
+fn a_free_slide_reuses_the_checked_pose_for_bit_identical_results() {
+    let mut s = three_blocks();
+    let b = occurrence(&s, "B");
+    for (i, p) in [
+        json!({"occurrence": b, "direction": [-1, 0, 0], "from": 0, "to": 30, "step": 5}),
+        json!({"occurrence": b, "direction": [-1, 0, 0], "from": 5, "to": 30, "step": 5}),
+        json!({"occurrence": b, "direction": [-1, 0, 0], "from": -10, "to": 20, "step": 10}),
+        json!({"occurrence": b, "direction": [-1, 0, 0], "from": 0, "to": 0, "step": 1}),
+        json!({"occurrence": b, "direction": [-1, 0, 0], "from": 0, "to": 30, "step": 5, "contact_tolerance": 0.5}),
+        json!({"occurrence": b, "direction": [-1, 0, 0], "from": 0, "to": 30, "step": 5, "ignore_after_contact": ["BA"]}),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (o, before, after) = parity(&mut s, p, !i.is_multiple_of(2));
+        assert!(o.is_ok(), "{p}: {o:?}");
+        assert_eq!(after, before, "{p}: no extra pose");
+    }
+    // When `ignore_after_contact` freezes every pair at position 0, the kept trial copy is dropped
+    // cleanly and the reply still matches the reference to the bit.
+    let p_early = json!({"occurrence": b, "direction": [0, 1, 0], "from": 0, "to": 20, "step": 5, "clearance": 12, "ignore_after_contact": ["BA"]});
+    let (o, _before, _after) = parity(&mut s, &p_early, false);
+    assert!(o.is_ok(), "{o:?}");
+}
+
 /// A hinge turned through `BA` and back out.
 #[test]
 fn a_hinge_sweep_matches_the_reference() {
@@ -489,12 +559,14 @@ fn a_held_occurrence_slide_is_still_refused_when_all_positions_are_pruned() {
     let b = occurrence(&s, "B");
     // At x = 0 (`pose` does not translate), BB is 10 mm from BA (within clearance 12, tested).
     // At x = 100, BB's shifted box is 110 mm away (> max(12, 10)), so every pair is pruned;
-    // the slide must still pose x = 100 and refuse because the revolute joint holds B.
+    // the slide must still pose x = 100 and refuse because the revolute joint holds B: on its
+    // single trial pose, before position 0 is measured (#32749).
     let p = json!({"occurrence": b, "direction": [1, 0, 0], "from": 0, "to": 100, "step": 100, "clearance": 12, "against": ["BA"]});
     let (o, before_poses, after_poses) = parity(&mut s, &p, false);
     let err = o.expect_err("held occurrence slide must be refused");
     assert!(err.contains("joints hold the occurrence"), "unexpected error: {err}");
-    assert_eq!(after_poses, before_poses);
+    assert_eq!(after_poses, 1, "refused on the single trial pose");
+    assert_eq!(before_poses, 2, "the reference posed position 0 before failing at x = 100");
 }
 
 /// Seeded random sweeps across both `Motion::Slide` and `Motion::Joint` (revolute) with multiple

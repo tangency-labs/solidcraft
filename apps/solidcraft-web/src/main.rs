@@ -807,6 +807,8 @@ mod web {
             if self.files.ready.get() && !self.recents_synced {
                 self.recents_synced = true;
                 self.sync_recents();
+                // The start page may have drawn before the storage loaded, and kept "missing".
+                self.app.home.recheck_recent();
             }
             if !self.files.ready.get() || !self.files.incoming.borrow().is_empty() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));

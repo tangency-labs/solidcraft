@@ -430,6 +430,7 @@ pub const OPENAI_PRESETS: &[ApiPreset] = &[
     ApiPreset { name: "Atlas Cloud", base_url: "https://api.atlascloud.ai/v1" },
     ApiPreset { name: "Atlara", base_url: "https://api.atlara.ai/v1" },
     ApiPreset { name: "bf16.ai", base_url: "https://api.bf16.ai/v1" },
+    ApiPreset { name: "Hopscotch", base_url: "https://api.hopscotchlabs.ai/v1" },
     // AI/ML API lists image, video and speech models too; the picker keeps the chat ones (#20006).
     ApiPreset { name: "AI/ML API", base_url: "https://api.aimlapi.com/v1" },
     ApiPreset { name: "OpenRouter", base_url: "https://openrouter.ai/api/v1" },
@@ -633,6 +634,11 @@ mod tests {
         );
         assert!(presets(Protocol::OpenAi).iter().any(|p| p.name == "Atlara" && p.base_url == "https://api.atlara.ai/v1" && key_safe_for(p.base_url)));
         assert!(presets(Protocol::OpenAi).iter().any(|p| p.name == "bf16.ai" && p.base_url == "https://api.bf16.ai/v1" && key_safe_for(p.base_url)));
+        assert!(
+            presets(Protocol::OpenAi)
+                .iter()
+                .any(|p| p.name == "Hopscotch" && p.base_url == "https://api.hopscotchlabs.ai/v1" && key_safe_for(p.base_url))
+        );
         // #11816: Google's OpenAI-compatible endpoint, with the key sent only over HTTPS.
         assert!(presets(Protocol::OpenAi).iter().any(|p| p.name == "Google Gemini"
             && p.base_url == "https://generativelanguage.googleapis.com/v1beta/openai"

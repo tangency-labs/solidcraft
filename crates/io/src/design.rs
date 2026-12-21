@@ -4520,6 +4520,38 @@ mod tests {
     }
 
     #[test]
+    fn a_second_save_encodes_only_the_bodies_changed_since_the_first() -> Result<()> {
+        use cad_values::Vec3;
+
+        let encoded = |model: &solidcraft_doc::SavedModel| -> Result<(usize, Vec<u8>, Vec<u8>)> {
+            let before = native_cache::ENCODED_UNIQUE.with(std::cell::Cell::get);
+            let (manifest, payload) = native_cache::encode_model(model, b"{}", usize::MAX)?;
+            Ok((native_cache::ENCODED_UNIQUE.with(std::cell::Cell::get) - before, manifest, payload))
+        };
+        let a = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0))?;
+        let b = solidcraft_kernel::box_solid(Vec3::new(20.0, 0.0, 0.0), Vec3::new(30.0, 5.0, 5.0))?;
+        let model = saved_model(vec![a.clone(), b.clone()]);
+        let (first, manifest, payload) = encoded(&model)?;
+        assert_eq!(first, 2);
+        let (second, manifest_again, payload_again) = encoded(&model)?;
+        assert_eq!(second, 0, "a save of unchanged bodies encodes none of them again");
+        assert_eq!((manifest_again, payload_again), (manifest.clone(), payload.clone()), "and writes the same bytes");
+
+        // One body recoloured: only it is encoded again.
+        let recoloured = saved_model(vec![a.clone(), b.clone().with_color(Some([0.2, 0.4, 0.6]))]);
+        let (third, _, payload_recoloured) = encoded(&recoloured)?;
+        assert_eq!(third, 1);
+        assert_ne!(payload_recoloured, payload);
+
+        // The cache keeps the last save only: `b` as it was is encoded again, and the bytes are
+        // those of a save that kept nothing.
+        let (fourth, manifest_back, payload_back) = encoded(&model)?;
+        assert_eq!(fourth, 1);
+        assert_eq!((manifest_back, payload_back), (manifest, payload));
+        Ok(())
+    }
+
+    #[test]
     fn native_cache_prededup_encodes_unique_bodies_once_and_preserves_metadata() -> Result<()> {
         use cad_values::Vec3;
         use solidcraft_kernel::{DisplayShare, FacePaint, Paint};

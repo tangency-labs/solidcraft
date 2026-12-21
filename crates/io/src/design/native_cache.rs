@@ -583,14 +583,21 @@ impl Encoded {
                 body_to_unique.push(u);
             }
         }
+        // A body the last save encoded, unchanged since ([`LastEncoded`]), takes those bytes:
+        // they were checked to decode to it then.
+        let kept: Vec<Option<std::sync::Arc<[u8]>>> = LastEncoded::bytes_for(&unique_bodies);
         #[cfg(test)]
-        ENCODED_UNIQUE.with(|n| n.set(n.get() + unique_bodies.len()));
+        ENCODED_UNIQUE.with(|n| n.set(n.get() + kept.iter().filter(|k| k.is_none()).count()));
+        let work: Vec<(&solidcraft_kernel::Body, Option<std::sync::Arc<[u8]>>)> = unique_bodies.iter().copied().zip(kept).collect();
         // A body is kept only when it decodes to itself: one the codec gave back with other
         // topology (two loose vertices more on a pattern copy cut by an extrude) would open as
         // another body. Then no state that holds it is kept (a state lists all of its bodies, so
         // it cannot be kept without one), and opening the design evaluates those again; when
         // the final state holds it, nothing is kept ([`encode_model_with_budget`]).
-        let encoded = solidcraft_kernel::map_on_threads(&unique_bodies, 16, |b| {
+        let encoded = solidcraft_kernel::map_on_threads(&work, 16, |(b, kept)| {
+            if let Some(bytes) = kept {
+                return Ok(bytes.to_vec());
+            }
             if b.is_mesh() {
                 let Some(bytes) = encode_mesh_body(b) else {
                     return Err("mesh body could not be encoded".into());
@@ -614,6 +621,7 @@ impl Encoded {
             }
             Ok(bytes)
         });
+        LastEncoded::keep(&unique_bodies, &encoded);
         let mut slices = Vec::new();
         let mut by_digest = std::collections::HashMap::new();
         let mut unique_slices = Vec::with_capacity(encoded.len());
@@ -832,6 +840,71 @@ fn standing(manifest: &Value, document: &[u8]) -> Option<CacheStanding> {
     let ours =
         is("evaluation", &evaluation()) && source_trusted(env!("SOLIDCRAFT_EVALUATION_SOURCE"), cfg!(any(test, feature = "trust-unknown-source")));
     Some(if ours { CacheStanding::Current } else { CacheStanding::Stale })
+}
+
+/// The native bodies the last save encoded, by [`solidcraft_kernel::EncodedIdentity`] (#28222):
+/// the next save takes the bytes of a body unchanged since instead of encoding it and decoding it
+/// back again. Only the last save's bodies are kept, at most [`LAST_ENCODED_BYTES`] of them, and a
+/// save replaces them all, so a body no longer saved is let go at the next save.
+struct LastEncoded;
+
+/// The most bytes [`LastEncoded`] keeps.
+const LAST_ENCODED_BYTES: usize = 256 << 20;
+
+type LastEncodedMap = std::collections::HashMap<usize, Vec<(solidcraft_kernel::EncodedIdentity, std::sync::Arc<[u8]>)>>;
+
+#[cfg(not(test))]
+static LAST_ENCODED: std::sync::Mutex<Option<LastEncodedMap>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+thread_local! {
+    /// [`LAST_ENCODED`] of this test's thread: tests run side by side, and one's saves must not
+    /// change what another's encode.
+    static LAST_ENCODED: std::sync::Mutex<Option<LastEncodedMap>> = const { std::sync::Mutex::new(None) };
+}
+
+/// `f` on the kept bodies; `None` when their lock was poisoned (nothing is kept then).
+fn with_last_encoded<R>(f: impl FnOnce(&mut Option<LastEncodedMap>) -> R) -> Option<R> {
+    #[cfg(not(test))]
+    return LAST_ENCODED.lock().ok().map(|mut last| f(&mut last));
+    #[cfg(test)]
+    return LAST_ENCODED.with(|last| last.lock().ok().map(|mut last| f(&mut last)));
+}
+
+impl LastEncoded {
+    /// For each body, the bytes the last save encoded it to, when it is unchanged since.
+    fn bytes_for(bodies: &[&solidcraft_kernel::Body]) -> Vec<Option<std::sync::Arc<[u8]>>> {
+        with_last_encoded(|last| last.as_ref().map(|last| Self::find(last, bodies))).flatten().unwrap_or_else(|| vec![None; bodies.len()])
+    }
+
+    fn find(last: &LastEncodedMap, bodies: &[&solidcraft_kernel::Body]) -> Vec<Option<std::sync::Arc<[u8]>>> {
+        bodies
+            .iter()
+            .map(|b| {
+                if b.is_mesh() {
+                    return None;
+                }
+                let bucket = last.get(&b.solid_id())?;
+                bucket.iter().find(|(id, _)| id.matches(b)).map(|(_, bytes)| bytes.clone())
+            })
+            .collect()
+    }
+
+    /// Keep what this save encoded, for the next save, in place of what the last one did.
+    fn keep(bodies: &[&solidcraft_kernel::Body], encoded: &[Option<std::result::Result<Vec<u8>, String>>]) {
+        let mut map = LastEncodedMap::new();
+        let mut total = 0usize;
+        for (b, res) in bodies.iter().zip(encoded) {
+            let Some(Ok(bytes)) = res else { continue };
+            if b.is_mesh() || total.saturating_add(bytes.len()) > LAST_ENCODED_BYTES {
+                continue;
+            }
+            total = total.saturating_add(bytes.len());
+            let id = solidcraft_kernel::encoded_identity(b);
+            map.entry(id.bucket()).or_default().push((id, std::sync::Arc::from(bytes.as_slice())));
+        }
+        with_last_encoded(|last| *last = Some(map));
+    }
 }
 
 #[cfg(test)]

@@ -237,6 +237,25 @@ impl Document {
         }
         Ok(())
     }
+    /// The cap a straight extrude certified, as a history-name target, once an edit has drafted
+    /// that extrude (a thin wall's cap and any other producer are not read this way): the cap
+    /// closing the same end, by the end's name without its loop. `None` for any other target and
+    /// while the extrude is straight, which the certificate answers itself.
+    fn drafted_cap_target(&self, target: &ConfigFaceTarget) -> Option<ConfigFaceTarget> {
+        let Some(super::FaceCertificate::ExtrudeCap { sketch, .. }) = &target.certificate else { return None };
+        let feature = self.feature(target.origin_feature)?;
+        let FeatureKind::Extrude {
+            sketch: producer_sketch, extent, operation: crate::Operation::NewBody | crate::Operation::Join, thin: None, ..
+        } = &feature.kind
+        else {
+            return None;
+        };
+        if sketch != producer_sketch || untapered(extent) {
+            return None;
+        }
+        let name = crate::history_names::cap_end_name(&target.name).into_owned();
+        Some(ConfigFaceTarget { name, certificate: Some(super::FaceCertificate::Lineage), ..target.clone() })
+    }
     /// A face target for messages: its role on its feature where the certificate tells it, else
     /// its name, and its body (`the top cap of E1 on `Body1``).
     pub(crate) fn describe_face_target(&self, target: &ConfigFaceTarget) -> String {
@@ -258,6 +277,16 @@ impl Document {
 
     /// Verify the current named pieces describe one surface, not ambiguous generated roles.
     pub fn configuration_face_indices(&self, body: &crate::ModelBody, target: &ConfigFaceTarget) -> Result<Vec<usize>> {
+        // A cap certified while its extrude was straight: an edit that drafts the extrude later
+        // leaves no certified cap (only straight extrudes are certified), but the cap keeps the
+        // name of the end it closes. The one face that name finds is the cap.
+        if let Some(by_end) = self.drafted_cap_target(target) {
+            let found = self.configuration_face_indices(body, &by_end)?;
+            return match found.as_slice() {
+                [_] => Ok(found),
+                _ => Err(DocError::Invalid(format!("{} no longer exists", self.describe_face_target(target)))),
+            };
+        }
         self.certify_config_face(target)?;
         if body.body.is_mesh() || body.definition_name() != target.body {
             return Err(DocError::Invalid("configured face definition does not match".into()));

@@ -732,6 +732,17 @@ fn copying_a_view_copies_its_pitch_circle() {
     assert_eq!(run(&mut s, CIRCLE_INSPECT, json!({"circle": original["circle"]}))["status"], "ok");
 }
 
+/// A pitch circle keeps its holes when their body is renamed, as a centre mark does.
+#[test]
+fn renaming_the_body_keeps_its_pitch_circle() {
+    let (mut s, view, rims) = plate(&bolt_circle(3, 15.0));
+    let circle = run(&mut s, CIRCLE_ADD, circle_params(view, &rims))["circle"].clone();
+    crate::drawing_scene::tests::in_the_model(&mut s, "body.rename", json!({"body": "Plate", "name": "Base"}));
+    let renamed = run(&mut s, CIRCLE_INSPECT, json!({"circle": circle}));
+    assert_eq!(renamed["status"], "ok", "{renamed}");
+    assert!(renamed["record"]["holes"].as_array().unwrap().iter().all(|hole| hole["body"] == "Base"), "{renamed}");
+}
+
 const FROM_HOLES: &str = "drawing.center_marks.from_holes";
 
 /// Adding, inspecting and making pitch circles read the model, so a stale one is brought up to date

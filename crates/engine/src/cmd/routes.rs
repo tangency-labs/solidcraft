@@ -40,8 +40,9 @@ pub(super) const EDIT_DOC: &str = "route: id|name; anchors?: [{occurrence, point
 
 pub(super) const BODY_DOC: &str = "route: id|name (a route with its od, or a ribbon section); name?, body_name? → the Cable \
 feature: the route's cable swept where the parts are placed, rebuilt as joints move them. A route with lengths lays the shape \
-route.check solves; one without, its anchors with their rounded corners. A ribbon sweeps its rectangle, its face turned as \
-its anchors hold it. Top assembly only";
+route.check solves; one without, its anchors with their rounded corners; corner_radius? (mm, a route without lengths) also \
+rounds every corner it leaves sharp, for the body only, smaller where that does not fit (named in the warning). A ribbon \
+sweeps its rectangle, its face turned as its anchors hold it. Top assembly only";
 pub(super) const DELETE_DOC: &str = "route: id|name → route (the deleted id). One undo step";
 pub(super) const ACCEPT_DOC: &str = "route: id|name (a route with its lengths) → route, name, spans, length_mm: the cable's \
 solved shape where the parts are placed now, kept on the route as the installation the user accepted. Route Check's pose chain \
@@ -597,6 +598,20 @@ pub(super) fn body(s: &mut Session, p: &Value) -> Result<Value> {
     if route.section.is_none() && !route.od.is_some_and(|d| d.is_finite() && d > 0.0) {
         return Err(bad(cmd, format!("route `{}` has no outside diameter: give it one with route.edit od", route.name)));
     }
-    let kind = solidcraft_doc::FeatureKind::CableBody { route: route.id };
+    if let Some(r) = params.corner_radius {
+        if !(r.is_finite() && r > 0.0) {
+            return Err(bad(cmd, "`corner_radius` must be a radius above 0 mm"));
+        }
+        if route.lengths.is_some() {
+            return Err(bad(
+                cmd,
+                format!(
+                    "route `{}` holds its cable's lengths, so its body is the cable's solved shape: `corner_radius` rounds only a route without lengths",
+                    route.name
+                ),
+            ));
+        }
+    }
+    let kind = solidcraft_doc::FeatureKind::CableBody { route: route.id, corner_radius: params.corner_radius };
     super::super::features::add_feature(s, p, kind)
 }

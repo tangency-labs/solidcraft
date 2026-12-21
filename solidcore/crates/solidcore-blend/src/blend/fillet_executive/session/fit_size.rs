@@ -3436,7 +3436,7 @@ mod tests {
             .into();
         let ivl = Extent1d::from_min_max(0.0, 360.0);
         // Fan from +radial (cylinder wall) to +Z (top cap): [0 deg, 90 deg].
-        let sup = edge_support(&k, &circle, ivl, [Vec3::X, Vec3::Z], 0.0, 50.0)
+        let sup = edge_support(&k, &circle, ivl, [Vec3::X, Vec3::Z], 0.0, 50.0, 1e-9)
             .unwrap()
             .unwrap();
         assert_eq!(sup.fan, FanParameter::V);
@@ -3519,7 +3519,7 @@ mod tests {
         let line: Curve =
             Line::from_points(Point3::new(0.0, 0.0, 0.0), Point3::new(0.0, 0.0, 20.0), 3).into();
         let ivl = line.natural_interval();
-        let sup = edge_support(&k, &line, ivl, [Vec3::X, Vec3::Y], ivl.min(), 10.0)
+        let sup = edge_support(&k, &line, ivl, [Vec3::X, Vec3::Y], ivl.min(), 10.0, 1e-9)
             .unwrap()
             .unwrap();
         assert_eq!(sup.fan, FanParameter::U);

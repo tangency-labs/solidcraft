@@ -607,7 +607,7 @@ fn parity(stride: usize) {
         // differs is pinned above, and the rest must be identical or within rounding.
         assert_eq!(
             (t.bodies - t.identical - t.rounding_only, t.rounding_only),
-            (pinned.len(), 44), // 37 with fillets/15437's block; 38 with the drafted peg re-exported for #22151 (report-drafted-peg-front-and-concave-rounds-together-r2), both within rounding; 41 with the cabin block of #26766's last slice, whose 3, 5 and 8 mm cases each hold it (shell/26766-shell-cabin-block-with-two-rear-rounds-*); 44 with three of #32020's plates with a chamfered ball pocket (fillets/32020-*: y-minus, y-plus, beside-seam), each within 4.5e-16
+            (pinned.len(), 74), // 37 with fillets/15437's block; 38 with the drafted peg re-exported for #22151 (report-drafted-peg-front-and-concave-rounds-together-r2), both within rounding; 41 with the cabin block of #26766's last slice, whose 3, 5 and 8 mm cases each hold it (shell/26766-shell-cabin-block-with-two-rear-rounds-*); 44 with three of #32020's plates with a chamfered ball pocket (fillets/32020-*: y-minus, y-plus, beside-seam), each within 4.5e-16; 74 with #29970's twelve cone-rim cases (fillets/29970-cone-rim-bore-*), whose 30 bodies all come back within rounding
             "bodies that differ, bodies within rounding"
         );
         // the largest rounding difference, relative (#3137: 4.885e-16)

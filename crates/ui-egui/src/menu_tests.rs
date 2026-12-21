@@ -1249,6 +1249,7 @@ fn expand_and_collapse_all_open_the_browser_tree_from_the_design_menu() {
     let n = app.session.undo.len();
     let root = Target::Component { id: 0 };
     assert!(context_menu::entries(&app, &root).iter().any(|i| i.label == "Expand All" && i.id == "browser.expand_all"));
+    assert!(context_menu::entries(&app, &root).iter().any(|i| i.label == "Expand All Visible" && i.id == "browser.expand_visible"));
     act(&mut app, &root, "Collapse All");
     assert!(app.tree.collapsed.contains("c0/bodies"), "{:?}", app.tree.collapsed);
     assert!(!app.tree.collapsed.contains("c0"), "the design row stays open: {:?}", app.tree.collapsed);
@@ -1256,6 +1257,11 @@ fn expand_and_collapse_all_open_the_browser_tree_from_the_design_menu() {
     act(&mut app, &root, "Expand All");
     assert!(!app.tree.collapsed.contains("c0/bodies"), "{:?}", app.tree.collapsed);
     assert!(app.tree.expanded.contains("origin") && app.tree.expanded.contains("c0/features"), "{:?}", app.tree.expanded);
+    assert_eq!(app.session.undo.len(), n);
+
+    act(&mut app, &root, "Expand All Visible");
+    assert!(!app.tree.collapsed.contains("c0/bodies"), "{:?}", app.tree.collapsed);
+    assert!(app.tree.collapsed.contains("docsettings") && app.tree.collapsed.contains("namedviews") && app.tree.collapsed.contains("c0/features"));
     assert_eq!(app.session.undo.len(), n);
 
     let created = app.run("component.create", json!({"name": "Part"})).unwrap();
@@ -1268,6 +1274,11 @@ fn expand_and_collapse_all_open_the_browser_tree_from_the_design_menu() {
     assert!(!app.tree.collapsed.contains("c0/bodies"), "a placement's collapse leaves the rest of the tree: {:?}", app.tree.collapsed);
     act(&mut app, &Target::Occurrence { path: path.clone() }, "Expand Below");
     assert!(!app.tree.collapsed.contains(&format!("o:{occ}/{child}")), "{:?}", app.tree.collapsed);
+
+    app.run("browser.visibility", json!({"paths": [[occ, child]], "visible": false})).unwrap();
+    act(&mut app, &Target::Occurrence { path: path.clone() }, "Expand Visible Below");
+    assert!(!app.tree.collapsed.contains(&format!("o:{occ}")), "{:?}", app.tree.collapsed);
+    assert!(app.tree.collapsed.contains(&format!("o:{occ}/{child}")), "hidden child placement collapses: {:?}", app.tree.collapsed);
 
     // #11866: Collapse All on a nested placement rolls up the whole tree, every placement at every
     // level, as it does from the design row; the design row stays open.
@@ -2065,6 +2076,22 @@ fn v_toggles_what_is_selected() {
     context_menu::toggle_visibility(&mut app);
     assert_eq!(app.session.visibility.hidden_bodies, vec![b]);
     assert_eq!(find(&context_menu::items(&app, &Target::Body { name: body(&app) }), "Show/Hide").shortcut, "V");
+}
+
+/// A body clicked in the view is what V hides, not a component picked in the browser before
+/// the click: the design row stays picked after activating it, and V hid the whole assembly
+/// (#34383).
+#[test]
+fn v_after_a_click_in_the_view_hides_only_the_clicked_body() {
+    let mut app = sample_app();
+    app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "operation": "new"})).unwrap();
+    let clicked = app.session.model.state().bodies.last().unwrap().name.clone();
+    assert!(app.session.model.state().bodies.len() > 1, "the design has other bodies");
+    app.tree.picked_components = vec![0];
+    crate::viewport::select(&mut app, Some(solidcraft_engine::Sel::Body { name: clicked.clone() }), false, false);
+    assert!(app.tree.picked_components.is_empty(), "the click lets go of the picked component");
+    context_menu::toggle_visibility(&mut app);
+    assert_eq!(app.session.visibility.hidden_bodies, vec![clicked]);
 }
 
 /// V pressed with a browser menu open runs that menu's Show/Hide, as its row says, on the row
@@ -3083,6 +3110,8 @@ fn every_context_target_has_identified_icon_rows_including_submenus() {
         Target::Canvas { id: ObjectId::numbered(1) },
         Target::Section { plane: 1 },
         Target::Analysis,
+        Target::Weld { id: 1 },
+        Target::WeldSymbol { id: 1 },
         Target::Folder { component: 0, folder: "bodies".into(), scope: "c0".into() },
         Target::Timeline { feature },
     ] {
@@ -3100,6 +3129,71 @@ fn every_context_target_has_identified_icon_rows_including_submenus() {
         check(&rows);
     }
     check(&context_menu::radial_items(&app));
+}
+
+/// W87: Ctrl clicks pick several welds; the menu of one of them suppresses, hides and deletes them
+/// all in one step each, a symbol's menu deletes the symbols only (Add Symbol brings them back),
+/// and a menu on a weld outside the picks acts on it alone.
+#[test]
+fn a_weld_menu_acts_on_every_picked_weld() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    let ids: Vec<u64> = (0..3).map(|n| crate::dialogs_weld::tests::tee_weld(&mut app, n)).collect();
+    // the menu is built before it runs: `run_item` needs the app mutably
+    let run = |app: &mut SolveApp, target: Target, label: &str| {
+        let item = find(&context_menu::items(app, &target), label);
+        context_menu::run_item(app, &item, pos2(0.0, 0.0));
+    };
+    crate::browser::pick_weld(&mut app, ids[0], false);
+    crate::browser::pick_weld(&mut app, ids[2], true);
+    assert_eq!(crate::browser::selected_welds(&app), [ids[0], ids[2]]);
+    let flags = |app: &SolveApp| app.session.doc.welds.iter().map(|w| (w.suppressed, w.symbol_deleted)).collect::<Vec<_>>();
+    run(&mut app, Target::Weld { id: ids[2] }, "Suppress");
+    assert_eq!(flags(&app), [(true, false), (false, false), (true, false)]);
+    run(&mut app, Target::Weld { id: ids[0] }, "Unsuppress");
+    run(&mut app, Target::Weld { id: ids[0] }, "Show/Hide");
+    assert!(app.session.weld_hidden(ids[0]) && !app.session.weld_hidden(ids[1]) && app.session.weld_hidden(ids[2]));
+    run(&mut app, Target::WeldSymbol { id: ids[2] }, "Delete");
+    assert_eq!(flags(&app), [(false, true), (false, false), (false, true)], "the symbols go, the welds stay");
+    run(&mut app, Target::Weld { id: ids[0] }, &crate::i18n::tr_dyn("ui.weld.add_symbol"));
+    assert_eq!(flags(&app), [(false, false); 3]);
+    run(&mut app, Target::Weld { id: ids[1] }, "Delete");
+    assert_eq!(app.session.doc.welds.iter().map(|w| w.id).collect::<Vec<_>>(), [ids[0], ids[2]], "only the weld the menu was opened on");
+}
+
+/// W41: New Group on picked welds groups them in the Welds folder, a symbol's menu groups the
+/// symbols apart; a weld group's menu has no Show/Hide (its eye is its welds'); the folder's menu
+/// lists the welds by type and size and back, and a weld's kind reads "Fillet a4".
+#[test]
+fn picked_welds_go_into_a_new_group_and_the_folder_lists_them_by_kind() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    let ids: Vec<u64> = (0..3).map(|n| crate::dialogs_weld::tests::tee_weld(&mut app, n)).collect();
+    let run = |app: &mut SolveApp, target: Target, label: &str| {
+        let item = find(&context_menu::items(app, &target), label);
+        context_menu::run_item(app, &item, pos2(0.0, 0.0));
+    };
+    crate::browser::pick_weld(&mut app, ids[0], false);
+    crate::browser::pick_weld(&mut app, ids[2], true);
+    run(&mut app, Target::Weld { id: ids[0] }, "New Group");
+    run(&mut app, Target::WeldSymbol { id: ids[1] }, "New Group");
+    let groups: Vec<(&str, Vec<String>)> =
+        app.session.doc.browser_groups.iter().map(|g| (g.folder.as_str(), g.item_keys().map(str::to_string).collect())).collect();
+    assert_eq!(groups, [("welds", vec![ids[0].to_string(), ids[2].to_string()]), ("weld_symbols", vec![ids[1].to_string()])]);
+    let group = Target::Group { id: app.session.doc.browser_groups[0].id, scope: "c0".into() };
+    assert!(context_menu::items(&app, &group).iter().all(|i| i.id != "ui.folderVisible"), "a weld group shows by its eye");
+    assert_eq!(context_menu::check_target(&app, &group), Ok(()));
+    let folder = Target::Folder { component: 0, folder: "welds".into(), scope: "c0".into() };
+    assert_eq!(context_menu::check_target(&app, &folder), Ok(()));
+    run(&mut app, folder.clone(), "Group by Type and Size");
+    assert!(app.tree.weld_kind_folders.contains("welds") && !app.tree.weld_kind_folders.contains("weld_symbols"));
+    run(&mut app, folder, "Group by Type and Size");
+    assert!(app.tree.weld_kind_folders.is_empty());
+    let mut w = app.session.doc.welds[0].clone();
+    let fillet = crate::i18n::tr_dyn("ui.weld.type.fillet");
+    w.settings.size.clear();
+    assert_eq!(crate::browser::weld_kind_label(&w), fillet);
+    w.settings.size.insert("a".into(), 4.0);
+    w.settings.size.insert("z".into(), 5.7);
+    assert_eq!(crate::browser::weld_kind_label(&w), format!("{fillet} a4"));
 }
 
 #[test]

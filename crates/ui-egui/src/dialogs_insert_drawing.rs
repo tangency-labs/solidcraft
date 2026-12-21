@@ -90,6 +90,9 @@ pub struct Place {
     /// The drawing comes in as one group (`sketch.insert_svg`'s `group`): its curves keep their
     /// shape about an origin at the placed point, its axis along the angle.
     pub group: bool,
+    /// The file was dropped on the window, not picked: while it is placed, another drop is refused
+    /// (`SolveApp::drop_paths`). It stays with the window when the design's work is put aside.
+    pub(crate) dropped: bool,
 }
 
 impl Place {
@@ -120,6 +123,8 @@ pub struct InsertRead {
     /// The sketch being edited and the design the picker ran in: the window opens only for them.
     sketch: Option<u64>,
     session: u64,
+    /// The file was dropped on the window (see [`Place::dropped`]).
+    pub(crate) dropped: bool,
 }
 
 impl InsertRead {
@@ -128,6 +133,19 @@ impl InsertRead {
     pub fn cancel(&mut self) {
         self.cancelled = true;
         self.progress.cancel();
+    }
+}
+
+/// The file a drop is placing, while it is read for its placement window or placed in the window
+/// shown: another drop is refused meanwhile (`SolveApp::drop_paths`). A read cancelled from the
+/// operations panel opens no window, so it refuses nothing while its worker finishes.
+pub(crate) fn dropped_placing(app: &SolveApp) -> Option<&str> {
+    if let Some(read) = app.insert_read.as_ref().filter(|read| read.dropped && !read.cancelled) {
+        return Some(&read.path);
+    }
+    match app.dialog.as_ref().map(|d| &d.kind) {
+        Some(Kind::InsertDrawing(p)) if p.dropped => Some(&p.path),
+        _ => None,
     }
 }
 
@@ -152,6 +170,7 @@ pub(crate) fn start_open(app: &mut SolveApp, path: String) {
 }
 
 fn start_read(app: &mut SolveApp, command: &str, path: String, destination: Destination) {
+    let dropped = app.starting_drop;
     #[cfg(not(target_arch = "wasm32"))]
     {
         let mut copy = app.session.scratch();
@@ -188,11 +207,12 @@ fn start_read(app: &mut SolveApp, command: &str, path: String, destination: Dest
                 progress,
                 sketch,
                 session,
+                dropped,
             });
             return;
         }
     }
-    read_here(app, command, path, destination);
+    read_here(app, command, path, destination, dropped);
 }
 
 /// Takes up a read that finished: opens the window on the file's size, or drops the answer when
@@ -232,26 +252,26 @@ pub fn tick(app: &mut SolveApp) {
         }
     }
     let bounds = job.ok();
-    open_with_bounds(app, &read.command, read.path, read.destination, bounds.as_ref());
+    open_with_bounds(app, &read.command, read.path, read.destination, bounds.as_ref(), read.dropped);
 }
 
 #[cfg(test)]
 fn open(app: &mut SolveApp, command: &str, path: String) {
-    read_here(app, command, path, Destination::Insert);
+    read_here(app, command, path, Destination::Insert, false);
 }
 
 /// Open the placement for `path` after reading it synchronously when no worker is available.
-fn read_here(app: &mut SolveApp, command: &str, path: String, destination: Destination) {
+fn read_here(app: &mut SolveApp, command: &str, path: String, destination: Destination, dropped: bool) {
     let bounds = app
         .session
         .execute("sketch.drawing_bounds", &json!({"path": path, "format": if command.ends_with("dxf") { "dxf" } else { "svg" }, "fit": true}))
         .ok();
-    open_with_bounds(app, command, path, destination, bounds.as_ref());
+    open_with_bounds(app, command, path, destination, bounds.as_ref(), dropped);
 }
 
 /// The placement window for `path`, with what `sketch.drawing_bounds` answered (`None`: the file
 /// could not be read, and the window opens without a size).
-fn open_with_bounds(app: &mut SolveApp, command: &str, path: String, destination: Destination, bounds: Option<&Value>) {
+fn open_with_bounds(app: &mut SolveApp, command: &str, path: String, destination: Destination, bounds: Option<&Value>, dropped: bool) {
     let (natural, middle, _edges, auto_value) = measured(bounds);
     // Auto is on when the drawing needs simplifying to fit: the engine's smallest distance that
     // does (measured on the drawing, so it means the same at any scale).
@@ -278,6 +298,7 @@ fn open_with_bounds(app: &mut SolveApp, command: &str, path: String, destination
         },
         group: false,
         three_d: false,
+        dropped,
     };
     if matches!(destination, Destination::Open { .. }) {
         app.home.open = false;
@@ -711,6 +732,7 @@ mod tests {
             simplify: 0.0,
             group: false,
             three_d: false,
+            dropped: false,
             auto: false,
             auto_value: None,
         };
@@ -759,6 +781,7 @@ mod tests {
             simplify: 0.0,
             group: false,
             three_d: false,
+            dropped: false,
             auto: false,
             auto_value: None,
         };
@@ -1236,6 +1259,7 @@ mod tests {
             align: Align::Middle,
             group: false,
             three_d: false,
+            dropped: false,
         };
         assert!(commands(&svg).unwrap()[0].1.get("dpi").is_none(), "96 dpi is what the command does without one");
         assert_eq!(commands(&Place { dpi: 72.0, ..svg.clone() }).unwrap()[0].1["dpi"], json!(72.0));
@@ -1303,6 +1327,7 @@ mod tests {
             simplify: 0.0,
             group: false,
             three_d: false,
+            dropped: false,
         };
         assert!(commands(&bad).is_err());
         h.step(&json!({"key": "Escape"})).unwrap();

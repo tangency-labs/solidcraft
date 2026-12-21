@@ -720,6 +720,23 @@ fn failing_shell(suppressed: bool) -> Value {
     json!({"feature": {"type": "shell", "name": "Thin", "faces": [[5, 5, 10]], "thickness": "6 mm", "suppressed": suppressed}})
 }
 
+/// A `sketch.edit` for a sketch that is not there first closes the open sketch, as it does from a
+/// script, then fails. The plugin's run goes on and keeps that exit (#25682).
+#[test]
+fn a_failed_sketch_edit_keeps_the_exit_of_the_sketch_it_closed() {
+    let mut session = Session::default();
+    session.execute("sketch.create", &json!({"plane": "XY", "name": "Base"})).unwrap();
+    let base = session.active_sketch.unwrap();
+    let mut host = design_host(session);
+    host.begin_transaction().unwrap();
+    let refused = host.run_command("sketch.edit", &json!({"sketch": "Nope"}));
+    assert!(matches!(&refused, Err(HostError::CommandFailed { .. })), "{refused:?}");
+    assert_eq!(host.transaction.as_ref().unwrap().active_sketch, None, "the sketch stays closed");
+    assert_eq!(host.sketch_exits, vec![Some(base)]);
+    host.commit_transaction().unwrap();
+    assert_eq!(host.session.active_sketch, None);
+}
+
 /// A run whose only change is which component is active or which drawing is open keeps it.
 #[test]
 fn a_transaction_that_only_activates_or_opens_something_keeps_it() {
@@ -1268,7 +1285,7 @@ fn read_only_folder_allows_step_insert_but_refuses_file_writes() {
     assert!(inserted.is_ok(), "read-only insert should work: {inserted:?}");
     let output = read.join("forbidden.sc");
     let write = host.run_command("file.save_as", &json!({"path":output}));
-    assert!(matches!(&write, Err(HostError::CommandFailed { .. })), "the same grant cannot save files: {write:?}");
+    assert!(matches!(&write, Err(HostError::PermissionDenied { .. })), "the same grant cannot save files: {write:?}");
     assert!(!output.exists(), "no file was written under a read-only grant");
     let output = read.join("forbidden.stl");
     assert!(host.run_command("file.export_stl", &json!({"path":output})).is_err(), "export also requires write authority");
@@ -1324,7 +1341,7 @@ fn read_only_grant_refuses_step_split_to_files() {
     ] {
         let refused = host.run_command("file.insert_step", &split);
         assert!(
-            matches!(&refused, Err(HostError::CommandFailed { reason, .. }) if reason.contains(&format!("needs write access to {input_shown}"))),
+            matches!(&refused, Err(HostError::PermissionDenied { permission }) if permission.contains(&format!("needs write access to {input_shown}"))),
             "{split}: {refused:?}"
         );
     }
@@ -1388,12 +1405,123 @@ fn file_commands_name_files_in_granted_folders_by_the_grants_name() {
         for path in ["grant:outbox/nul.step", "grant:outbox/part.step:stream"] {
             let refused = host.run_command("file.export_step", &json!({"path": path}));
             assert!(
-                matches!(&refused, Err(HostError::CommandFailed { reason, .. }) if reason.contains("not allowed for this agent")),
+                matches!(&refused, Err(HostError::PermissionDenied { permission }) if permission.contains("not allowed for this agent")),
                 "{path}: {refused:?}"
             );
         }
     }
     assert!(!input.join("copy.step").exists() && !root.join("copy.step").exists());
+    host.rollback_transaction().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// #33495: drawing template, image, logo, export and print commands accept `grant:<name>/<path>`
+/// inside granted folders under the `file` group, with read-only grants serving readers and
+/// read-write grants required for writes, while `drawing.create` with no file template still
+/// works without the `file` group.
+#[test]
+fn drawing_file_commands_use_granted_folders_with_read_and_write_scopes() {
+    let root = solidcraft_io::vfs::temp_dir().join(format!("sc-plugin-drawing-grants-{}", std::process::id()));
+    let (outbox, shop) = (root.join("outbox"), root.join("shop"));
+    std::fs::create_dir_all(&outbox).unwrap();
+    std::fs::create_dir_all(&shop).unwrap();
+    let svg = concat!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="210mm" height="297mm" viewBox="0 0 210 297">"#,
+        r#"<rect x="10" y="10" width="190" height="277" fill="none" stroke="black"/></svg>"#,
+    );
+    std::fs::write(shop.join("titleblock.svg"), svg).unwrap();
+    std::fs::write(shop.join("logo.png"), crate::drawing_pictures::tests::red_blue()).unwrap();
+
+    // Without the `file` group, `drawing.create` with no file template still succeeds, while
+    // passing a template file is refused.
+    let mut no_file = SolidCraftHost {
+        session: Session::default(),
+        transaction: None,
+        sketch_exits: Vec::new(),
+        view: None,
+        groups: BTreeSet::new(),
+        file_folders: Vec::new(),
+        file_read_folders: Vec::new(),
+        evaluation: None,
+        forms: Vec::new(),
+        form_source: None,
+        input_folders: Vec::new(),
+        messages: Vec::new(),
+        usage: None,
+        user_data: None,
+    };
+    no_file.begin_transaction().unwrap();
+    s_box(&mut no_file);
+    let no_file_created = no_file.run_command("drawing.create", &json!({})).unwrap();
+    let no_file_sheet = no_file_created["sheets"][0]["id"].as_str().unwrap().to_owned();
+    let inline_svg = no_file.run_command("drawing.export", &json!({"sheet": no_file_sheet, "format": "svg"})).unwrap();
+    assert!(inline_svg.get("svg").and_then(Value::as_str).is_some(), "inline SVG export works without `file`: {inline_svg}");
+    let denied_export = no_file.run_command("drawing.export", &json!({"sheet": no_file_sheet, "format": "svg", "path": "grant:outbox/no.svg"}));
+    assert!(matches!(&denied_export, Err(HostError::PermissionDenied { permission }) if permission.contains("`file`")), "{denied_export:?}");
+    no_file.run_command("drawing.template.apply", &json!({"template": "iso-a3-part"})).unwrap();
+    let clear_logo = no_file.run_command("drawing.title_block.logo", &json!({"cell": "title", "file": null}));
+    assert!(!matches!(&clear_logo, Err(HostError::PermissionDenied { .. })), "clearing a logo needs no `file`: {clear_logo:?}");
+    let denied_logo = no_file.run_command("drawing.title_block.logo", &json!({"cell": "title", "file": "grant:shop/logo.png"}));
+    assert!(matches!(&denied_logo, Err(HostError::PermissionDenied { permission }) if permission.contains("`file`")), "{denied_logo:?}");
+    let denied = no_file.run_command("drawing.create", &json!({"template": "grant:shop/custom.scdwgt"}));
+    assert!(matches!(&denied, Err(HostError::PermissionDenied { permission }) if permission.contains("`file`")), "{denied:?}");
+    no_file.rollback_transaction().unwrap();
+
+    let mut host = SolidCraftHost {
+        session: Session::default(),
+        transaction: None,
+        sketch_exits: Vec::new(),
+        view: None,
+        groups: BTreeSet::from(["file".into()]),
+        file_folders: vec![outbox.clone()],
+        file_read_folders: vec![outbox.clone(), shop.clone()],
+        evaluation: None,
+        forms: Vec::new(),
+        form_source: None,
+        input_folders: Vec::new(),
+        messages: Vec::new(),
+        usage: None,
+        user_data: None,
+    };
+    host.session.plugin_state.file_grants = vec![
+        FileGrant { name: "outbox".into(), folder: outbox.clone(), read: true, write: true },
+        FileGrant { name: "shop".into(), folder: shop.clone(), read: true, write: false },
+    ];
+    host.begin_transaction().unwrap();
+    s_box(&mut host);
+
+    // Import SVG from read-only `shop` into writable `outbox` (and refuse writing back to `shop`).
+    let ro_write = host.run_command("drawing.template.import", &json!({"file": "grant:shop/titleblock.svg", "path": "grant:shop/bad.scdwg"}));
+    assert!(ro_write.is_err() && !shop.join("bad.scdwg").exists(), "read-only folder must not accept writes: {ro_write:?}");
+    let imported =
+        host.run_command("drawing.template.import", &json!({"file": "grant:shop/titleblock.svg", "path": "grant:outbox/imported.scdwg"})).unwrap();
+    let imported_path = std::path::PathBuf::from(imported["path"].as_str().unwrap());
+    assert!(imported_path.is_file());
+    let imported_name = imported_path.file_name().unwrap().to_string_lossy().into_owned();
+    std::fs::copy(&imported_path, shop.join(&imported_name)).unwrap();
+
+    // Start a drawing from the imported template in read-only `shop`, then save a template to `outbox`.
+    let created = host.run_command("drawing.create", &json!({"template": format!("grant:shop/{imported_name}")})).unwrap();
+    let sheet = created["sheets"][0]["id"].as_str().unwrap().to_owned();
+    let saved = host.run_command("drawing.template.save", &json!({"path": "grant:outbox/saved.scdwgt"})).unwrap();
+    assert!(outbox.join("saved.scdwgt").is_file(), "{saved}");
+    assert!(host.run_command("drawing.template.save", &json!({"path": "grant:shop/denied.scdwgt"})).is_err());
+
+    // Apply a template, place an image and a title-block logo from read-only `shop`.
+    host.run_command("drawing.template.apply", &json!({"template": "iso-a3-part"})).unwrap();
+    host.run_command("drawing.image.add", &json!({"sheet": sheet, "file": "grant:shop/logo.png", "rect_mm": [10, 10, 40, 30]})).unwrap();
+    host.run_command("drawing.title_block.logo", &json!({"cell": "title", "file": "grant:shop/logo.png"})).unwrap();
+    std::fs::copy(outbox.join("saved.scdwgt"), shop.join("saved.scdwgt")).unwrap();
+    host.run_command("drawing.template.apply", &json!({"template": "grant:shop/saved.scdwgt"})).unwrap();
+
+    // Export and print into writable `outbox`, refusing writes into read-only `shop`.
+    host.run_command("drawing.export", &json!({"sheet": sheet, "format": "svg", "path": "grant:outbox/sheet.svg"})).unwrap();
+    assert!(outbox.join("sheet.svg").is_file());
+    host.run_command("drawing.print", &json!({"path": "grant:outbox/sheet.pdf"})).unwrap();
+    assert!(outbox.join("sheet.pdf").is_file());
+    assert!(host.run_command("drawing.export", &json!({"sheet": sheet, "format": "svg", "path": "grant:shop/no.svg"})).is_err());
+    assert!(host.run_command("drawing.print", &json!({"path": "grant:shop/no.pdf"})).is_err());
+
     host.rollback_transaction().unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -1444,7 +1572,7 @@ fn link_commands_read_designs_in_granted_folders_by_the_grants_name() {
     assert_eq!(relinked["path"], json!(lib.join("other.sc").to_string_lossy()), "{relinked}");
 
     let outside = host.run_command("component.relink", &json!({"component":"Part","path":root.join("outside.sc")}));
-    assert!(matches!(&outside, Err(HostError::CommandFailed { .. })), "a design outside the folders is refused: {outside:?}");
+    assert!(matches!(&outside, Err(HostError::PermissionDenied { .. })), "a design outside the folders is refused: {outside:?}");
     let links = host.run_command("component.links", &json!({})).unwrap();
     assert_eq!(links["links"][0]["file"], json!(lib.join("other.sc").to_string_lossy()), "the refused relink changed nothing: {links}");
 
@@ -1569,7 +1697,7 @@ fn a_sensitive_command_is_refused_unless_granted_and_a_granted_file_command_sees
     save(&mut host, &granted.join("a.sc")).unwrap();
     assert!(granted.join("a.sc").is_file());
     let outside = save(&mut host, &root.join("outside.sc")).unwrap_err();
-    assert!(matches!(outside, HostError::CommandFailed { .. }), "{outside}");
+    assert!(matches!(outside, HostError::PermissionDenied { .. }), "{outside}");
     assert!(!root.join("outside.sc").exists());
     std::fs::remove_dir_all(&root).unwrap();
 }
@@ -1984,6 +2112,95 @@ mod native {
         let refused = f.run(&mut s).unwrap_err().to_string();
         assert!(refused.contains("`Thin`"), "{refused}");
         assert_eq!(s.doc.to_json(), before, "a refused run changes nothing");
+    }
+
+    /// What a failed command is for the plugin that ran it (#25682): only its own error is
+    /// `command_failed`, which the plugin gets back; the others end the run.
+    #[test]
+    fn a_failed_commands_error_keeps_the_hosts_refusals() {
+        let denied = HostError::PermissionDenied { permission: "storage of plugin other".into() };
+        let error = |e: EngineError, refused_path: bool| command_error("storage.get", e, refused_path);
+        assert_eq!(error(EngineError::Plugin(denied.clone()), false), denied, "a typed host refusal stays");
+        assert!(matches!(error(EngineError::Refused { cmd: "solid.box".into(), reason: "no".into() }, false), HostError::PermissionDenied { .. }));
+        assert_eq!(error(EngineError::Cancelled("solid.box".into()), false), HostError::Cancelled);
+        assert!(matches!(error(EngineError::Other("outside".into()), true), HostError::PermissionDenied { .. }), "a refused path");
+        let own = error(EngineError::BadParams { cmd: "model.faces".into(), msg: "no body `Nope`".into() }, false);
+        assert!(matches!(own, HostError::CommandFailed { .. }), "{own:?}");
+        let nested = HostError::CommandFailed { command: "model.faces".into(), reason: "no body".into() };
+        assert!(matches!(error(EngineError::Plugin(nested), false), HostError::CommandFailed { .. }));
+    }
+
+    /// A command that refuses its own input comes back to the plugin as an error, and the run
+    /// goes on and commits (#25682): a read (`model.faces` for a body that is not there) and an
+    /// edit that is undone (a shell too thick for its box), each followed by the plugin's box.
+    #[test]
+    fn a_plugin_run_goes_on_after_a_command_refuses_its_input() {
+        let f = Fixture::new("call $box");
+        let mut m = manifest();
+        m["runtime"]["commands"] = json!(["solid.box", "solid.shell", "model.faces"]);
+        std::fs::write(f.0.join("sample/plugin.json"), m.to_string()).unwrap();
+        let shell = r#"{"body":"S","faces":[[20,15,10]],"thickness":20,"name":"Sh"}"#;
+        for (command, args) in [("model.faces", r#"{"body":"Nope"}"#), ("solid.shell", shell)] {
+            let refused = format!("i32.const 2048 i32.const {} i32.const 2560 i32.const {} i32.const 0 call $run", command.len(), args.len());
+            let segments = format!("(data (i32.const 2048) \"{command}\") (data (i32.const 2560) \"{}\")", args.replace('"', r"\22"));
+            let source = component_template()
+                .replace("      call $box\n      call $box\n", &format!("      {refused}\n      call $box\n"))
+                .replace("(data (;2;) (i32.const 2048) \"file.export\")", &segments);
+            std::fs::write(f.0.join("sample/plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+            let mut s = Session::default();
+            s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 10, "body_name": "S"})).unwrap();
+            let run = f.run(&mut s).unwrap_or_else(|e| panic!("{command}: {e}"));
+            assert_eq!(s.doc.features.len(), 2, "{command}: the box S and the plugin's box: {run}");
+            assert!(s.doc.find_feature("Sh").is_none(), "{command}: the refused shell left nothing behind");
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{command}");
+        }
+    }
+
+    /// A plugin granted `plugin` runs an installed plugin by name (`plugin.run` with `named`).
+    /// When that run is refused a permission (a folder it was not granted, a write from a read
+    /// entry), the refusal ends the calling plugin's run too, even though the caller handles the
+    /// error and goes on to make its box (#25682).
+    #[test]
+    fn a_named_run_refused_a_permission_ends_the_run_of_the_plugin_that_called_it() {
+        let f = Fixture::new("call $box");
+        let mut s = Session::default();
+        let mut inner = manifest();
+        inner["id"] = json!("inner");
+        inner["runtime"]["permissions"] = json!({"files":[{"name":"project","read":true,"write":true}]});
+        let mut read_entry = inner.clone();
+        read_entry["runtime"]["entries"] = json!([{"name":"make","effect":"read","input_schema":{"type":"object"}}]);
+        let folder = json!({"folders":[{"name":"project","path":f.0,"read":true,"write":true}]});
+        for (inner, approve, refusal) in [(inner, json!({}), "files.write:project"), (read_entry, folder, "write-file")] {
+            let mut outer = manifest();
+            outer["runtime"]["commands"] = json!(["solid.box", "plugin.run"]);
+            outer["runtime"]["permissions"] = json!({"command_groups":["plugin"]});
+            std::fs::write(f.0.join("sample/plugin.json"), outer.to_string()).unwrap();
+            f.install(&mut s, json!({}));
+            let package = f.0.join("inner.zip");
+            let bytes =
+                solidcraft_io::safe_zip::write(&[("plugin.json", &serde_json::to_vec(&inner).unwrap()), ("plugin.wasm", &file_component(true))]);
+            std::fs::write(&package, bytes.unwrap()).unwrap();
+            s.execute("plugin.install", &json!({"path":package,"replace":true,"approve":approve})).unwrap();
+            let installed = s.plugin_state.packages["inner"].clone();
+            let approval = read_package(&installed).unwrap().approval;
+            // The caller ignores what its plugin.run returns and makes its box.
+            let args = json!({"path":installed,"approval":approval,"entry":"make","named":true}).to_string();
+            let call = format!("i32.const 2048 i32.const 10 i32.const 2560 i32.const {} i32.const 0 call $run", args.len());
+            let segments =
+                format!("(data (i32.const 2048) \"plugin.run\") (data (i32.const 2560) \"{}\")", args.replace('\\', r"\5c").replace('"', r"\22"));
+            let source = component_template()
+                .replace("      call $box\n      call $box\n", &format!("      {call}\n      call $box\n"))
+                .replace("(data (;2;) (i32.const 2048) \"file.export\")", &segments);
+            std::fs::write(f.0.join("sample/plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+            f.install(&mut s, json!({"command_groups":["plugin"]}));
+            let error = f.run(&mut s).unwrap_err();
+            assert!(
+                matches!(error.host_error(), Some(HostError::PermissionDenied { permission }) if permission.contains(refusal)),
+                "{refusal}: {error}"
+            );
+            assert!(s.doc.features.is_empty(), "{refusal}: the caller's box was not kept");
+            assert!(!f.0.join("secret.txt").exists(), "{refusal}");
+        }
     }
 
     #[test]
@@ -5319,6 +5536,7 @@ fn command_effects_are_explicit_and_independent_of_undo() {
         "document.inspect",
         "timeline.inspect",
         "inspect.classify_points",
+        "inspect.distance_to_body",
         "inspect.measure",
         "sketch.inspect",
         "sketch.solve",
@@ -5335,6 +5553,8 @@ fn command_effects_are_explicit_and_independent_of_undo() {
         "motion.list",
         "note.list",
         "parameters.list",
+        // Reading the selection changes nothing (#34835).
+        "selection.get",
     ] {
         assert_eq!(catalog.iter().find(|c| c.name == command).unwrap().effect, Effect::Read, "{command}");
     }
@@ -5348,6 +5568,8 @@ fn command_effects_are_explicit_and_independent_of_undo() {
     assert_eq!(queried["results"][0]["class"], "inside");
     assert_eq!(queried["results"][1]["class"], "on");
     assert_eq!(queried["results"][1]["normal"], json!([-1., 0., 0.]));
+    let distances = host.run_command("inspect.distance_to_body", &json!({"body":"Block", "points":[[0.5,1,1]]})).unwrap();
+    assert_eq!(distances["results"][0]["distance_mm"], -0.5);
     host.commit_transaction().unwrap();
     assert_eq!(host.session.doc, before);
     // A test-only command: its id goes through a variable so the icon audit, which reads command ids
@@ -5846,6 +6068,78 @@ mod importers {
             }
         }
         assert!(s.doc.links.is_empty(), "undo took back the insert");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// #32000: selecting an importer's file again allows Update Links to read
+    /// that file in this session, even if the insertion only adds a placement.
+    #[test]
+    fn reusing_an_importer_link_remembers_only_the_selected_file() {
+        let (mut s, root) = installed("reuse-consent", &[("smp", &["smp"], false)]);
+        let file = put(&root, "bracket.smp", &sized_design(10.0));
+        let other = put(&root, "other.smp", &sized_design(20.0));
+        let insert = "component.insert_design";
+        let comp = s.execute(insert, &json!({"path": file})).unwrap()["component"].as_u64().unwrap();
+        let sibling = s.execute(insert, &json!({"path": other})).unwrap()["component"].as_u64().unwrap();
+        // As after reopening the design, neither file has been selected in this session.
+        s.plugin_state.linked_files.clear();
+        assert!(s.execute(insert, &json!({"path": file, "reuse": true, "parent": comp})).is_err());
+        assert!(s.plugin_state.linked_files.is_empty(), "a refused placement grants nothing");
+        let alternate = root.join("files/Bracket.smp");
+        for path in [std::path::Path::new(&file), alternate.as_path()] {
+            if !path.exists() {
+                continue; // Only case-insensitive file systems accept both spellings.
+            }
+            s.plugin_state.linked_files.clear();
+            let reused = s.execute(insert, &json!({"path": path, "reuse": true})).unwrap();
+            assert_eq!(reused["component"], comp, "{reused}");
+            assert_eq!(s.plugin_state.linked_files.len(), 1);
+            s.execute("component.update_links", &json!({"component": comp})).unwrap();
+        }
+        std::fs::write(&file, sized_design(30.0)).unwrap();
+        let updated = s.execute("component.update_links", &json!({"component": comp})).unwrap();
+        assert_eq!(updated["updated"].as_array().map(Vec::len), Some(1), "{updated}");
+        let refused = s.execute("component.update_links", &json!({"component": sibling})).unwrap_err().to_string();
+        assert!(refused.contains("outside the design's folder"), "{refused}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// An Insert Design refused once it has run (a virtual component holds nothing, which is
+    /// checked after the command) leaves Update Links no permission for the file it named, whether
+    /// it reused a link or read the file for a new one; what was allowed before stays allowed.
+    #[test]
+    fn an_insert_refused_after_it_ran_allows_update_links_nothing() {
+        let (mut s, root) = installed("refused-consent", &[("smp", &["smp"], false)]);
+        let file = put(&root, "bracket.smp", &sized_design(10.0));
+        let other = put(&root, "other.smp", &sized_design(20.0));
+        let insert = "component.insert_design";
+        let comp = s.execute(insert, &json!({"path": file})).unwrap()["component"].as_u64().unwrap();
+        s.execute("component.create", &json!({"name": "Tape", "virtual": true})).unwrap();
+        // As after reopening the design, no file has been selected in this session.
+        s.plugin_state.linked_files.clear();
+        let design = s.doc.to_json();
+        let mut granted = Vec::new();
+        for refused in [json!({"path": file, "reuse": true, "parent": "Tape"}), json!({"path": other, "parent": "Tape"})] {
+            let why = s.execute(insert, &refused).unwrap_err().to_string();
+            assert!(why.contains("virtual component"), "{refused}: {why}");
+            assert_eq!(s.doc.to_json(), design, "{refused}");
+            granted.push(std::mem::take(&mut s.plugin_state.linked_files).len());
+        }
+        assert_eq!(granted, [0, 0], "files allowed by the refused reuse and by the refused new link");
+        std::fs::write(&file, sized_design(30.0)).unwrap();
+        for refused in [json!({"path": file, "reuse": true, "parent": "Tape"}), json!({"path": other, "parent": "Tape"})] {
+            s.execute(insert, &refused).unwrap_err();
+            let again = s.execute("component.update_links", &json!({"component": comp})).unwrap_err().to_string();
+            assert!(again.contains("outside the design's folder"), "{refused}: {again}");
+        }
+        // A file selected by an insert that went through stays allowed when a later one is refused.
+        s.execute(insert, &json!({"path": file, "reuse": true})).unwrap();
+        let allowed = s.plugin_state.linked_files.clone();
+        assert_eq!(allowed.len(), 1);
+        s.execute(insert, &json!({"path": other, "parent": "Tape"})).unwrap_err();
+        assert_eq!(s.plugin_state.linked_files, allowed);
+        let updated = s.execute("component.update_links", &json!({"component": comp})).unwrap();
+        assert_eq!(updated["updated"].as_array().map(Vec::len), Some(1), "{updated}");
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -8999,4 +9293,20 @@ fn a_plugin_screen_face_follows_edits_reports_when_gone_and_clears() {
     assert_eq!((run["plugin"].clone(), run["action"].clone()), (json!("arcade"), json!("play")), "the app carries out the checked request");
     assert!(s.execute("plugin.screen_run", &json!({"plugin":"arcade","action":"rewind"})).is_err());
     assert!(s.execute("plugin.screen_run", &json!({"plugin":"Arcade!","action":"stop"})).is_err());
+}
+
+/// A live screen follows its body through a rename: the screen is still set, on the renamed body,
+/// and a body later given the old name is not drawn on in its place.
+#[test]
+fn a_plugin_screen_follows_its_body_through_a_rename() {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length":40,"width":20,"height":30,"corner":[0,0,0],"body_name":"Cabinet"})).unwrap();
+    s.execute("plugin.screen", &json!({"plugin":"arcade","body":"Cabinet","point":[20, 0, 15]})).unwrap();
+    s.execute("body.rename", &json!({"body":"Cabinet","name":"Case"})).unwrap();
+    let screen = s.execute("plugin.screens", &json!({})).unwrap()["screens"][0].clone();
+    assert_eq!((screen["body"].clone(), screen["status"].clone()), (json!("Case"), json!("set")), "{screen}");
+    s.execute("solid.box", &json!({"length":40,"width":20,"height":30,"corner":[100,0,0],"body_name":"Cabinet"})).unwrap();
+    let world = s.world_state().unwrap();
+    let on = s.doc.plugin_screen(&world, "arcade").unwrap().unwrap();
+    assert_eq!(on.body.name, "Case");
 }

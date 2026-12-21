@@ -1668,6 +1668,179 @@ fn a_half_sphere_cap_centred_on_its_spheres_seam_keeps_its_sense() {
     }
 }
 
+/// What a file of [`vase`] gets wrong.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VaseFault {
+    None,
+    /// The curved face's bound, its orientation the other way.
+    Loop,
+    /// The curved face's `same_sense`.
+    Sense,
+    /// The bound of the flat at angle 0, its orientation the other way.
+    Flat,
+    /// Every face's bound, its orientation the other way.
+    Loops,
+}
+
+/// The faces of half a vase: the cubic Bézier (0, −10), (10, −10), (10, 10), (0, 10) in (radius,
+/// height), which touches the z axis at both ends, turned by `width` radians from angle 0, and
+/// the two flats between it and the axis. Its volume is ½ width ∫ r² dz = 2700 / 7 · width.
+fn vase(w: &mut W, width: f64, fault: VaseFault) -> Vec<u64> {
+    let (z, x) = ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let (low, high) = ([0.0, 0.0, -10.0], [0.0, 0.0, 10.0]);
+    let (vl, vh) = (w.vertex(low), w.vertex(high));
+    let profile = |w: &mut W, angle: f64| {
+        let (sin, cos) = det::sin_cos(angle);
+        let points: Vec<u64> = [(0.0, -10.0), (10.0, -10.0), (10.0, 10.0), (0.0, 10.0)].iter().map(|&(r, h)| w.pt([r * cos, r * sin, h])).collect();
+        w.add(format!("B_SPLINE_CURVE_WITH_KNOTS('',3,({}),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.)", list(&points)))
+    };
+    let first = profile(w, 0.0);
+    let last = profile(w, width);
+    let first_edge = w.add(format!("EDGE_CURVE('',#{vl},#{vh},#{first},.T.)"));
+    let last_edge = w.add(format!("EDGE_CURVE('',#{vl},#{vh},#{last},.T.)"));
+    let axis_edge = w.line_edge((vl, low), (vh, high), true, 1.0);
+    // The revolution's natural normal, about +z with the profile running up, points outward.
+    let (o, d) = (w.pt([0.0; 3]), w.dir(z));
+    let about = w.add(format!("AXIS1_PLACEMENT('',#{o},#{d})"));
+    let surface = w.add(format!("SURFACE_OF_REVOLUTION('',#{first},#{about})"));
+    let uses = [w.oe(last_edge, true), w.oe(first_edge, false)];
+    let bound = w.bound(&uses, true, !matches!(fault, VaseFault::Loop | VaseFault::Loops));
+    let curved = w.face(&[bound], surface, fault != VaseFault::Sense);
+    let (sin, cos) = det::sin_cos(width);
+    let flat = |w: &mut W, normal: V, x: V, uses: [(u64, bool); 2], right: bool| {
+        let plane = w.plane([0.0; 3], normal, x);
+        let uses = uses.map(|(e, way)| w.oe(e, way));
+        let bound = w.bound(&uses, true, right);
+        w.face(&[bound], plane, true)
+    };
+    let start = flat(w, [0.0, -1.0, 0.0], x, [(first_edge, true), (axis_edge, false)], !matches!(fault, VaseFault::Flat | VaseFault::Loops));
+    let end = flat(w, [-sin, cos, 0.0], [cos, sin, 0.0], [(axis_edge, true), (last_edge, false)], fault != VaseFault::Loops);
+    vec![curved, start, end]
+}
+
+/// [`vase`] as a solid of its own, read: its volume, SMLib's check and the reader's notes.
+fn vase_read(width: f64, fault: VaseFault) -> (f64, bool, Vec<String>) {
+    let mut w = W::default();
+    let faces = vase(&mut w, width, fault);
+    let shell = closed_shell(&mut w, &faces);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('vase',#{shell})"));
+    let s = one_solid(&w.file(&[solid]));
+    let (volume, report) = volume_and_check(&s);
+    (volume, report.is_valid(), s.notes)
+}
+
+/// #33963: a spline that touches the axis at both ends, turned by more than half a turn, was read
+/// as the rest of the turn (4.7 rad as 1.58 rad, 610.66 mm³ for 1812.86), the curved face's loop
+/// closed the nearest way round past each pole and the face then turned over. The flats beside
+/// the face settle that its loop is right, so it is as wide as the loop says. Half a turn, just
+/// under it and just over it read the same way, with nothing turned over.
+#[test]
+fn a_spline_between_two_poles_turned_past_half_a_turn_keeps_its_width() {
+    for width in [0.2, 1.2, 3.0, PI - 1e-3, PI, PI + 1e-3, 3.2, 4.7, 6.2] {
+        let (volume, valid, notes) = vase_read(width, VaseFault::None);
+        let expected = 2700.0 / 7.0 * width;
+        assert!((volume - expected).abs() < 1e-8 * expected, "{width}: {volume}, {expected} expected");
+        assert!(valid, "{width}");
+        assert!(!notes.iter().any(|n| n.contains("turned")), "{width}: {notes:?}");
+    }
+}
+
+/// The narrow half vase whose curved face has its loop, or its `same_sense`, written the wrong way
+/// round is still repaired. The first runs the shared edges the way the flats do, which no closed
+/// shell does; the second has its normal towards the axis although the flats lie between it and
+/// the axis. Either face alone looks like the wide one of a right file.
+#[test]
+fn a_narrow_face_between_two_poles_written_the_wrong_way_round_is_still_turned_over() {
+    for width in [0.2, 1.2, 3.0] {
+        for fault in [VaseFault::Loop, VaseFault::Sense] {
+            let (volume, valid, notes) = vase_read(width, fault);
+            let expected = 2700.0 / 7.0 * width;
+            assert!((volume - expected).abs() < 1e-8 * expected, "{width}, {fault:?}: {volume}, {expected} expected");
+            assert!(valid, "{width}, {fault:?}");
+            assert!(notes.iter().any(|n| n.contains("1 faces turned over")), "{width}, {fault:?}: {notes:?}");
+        }
+    }
+}
+
+/// In a file with every loop the wrong way round the faces agree with each other, so their
+/// directions alone would settle the curved face as the rest of the turn. The flats' own loops
+/// run clockwise, so they settle nothing: all three faces are turned over, the curved one too.
+#[test]
+fn flats_whose_own_loops_are_wrong_settle_no_face_between_two_poles() {
+    let mut w = W::default();
+    let faces = vase(&mut w, 1.2, VaseFault::Loops);
+    let shell = closed_shell(&mut w, &faces);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('vase',#{shell})"));
+    let s = one_solid(&w.file(&[solid]));
+    assert!(s.notes.iter().any(|n| n.contains("3 faces turned over")), "{:?}", s.notes);
+}
+
+/// Where the flats beside the face disagree (one has its own loop the wrong way round) nothing
+/// settles the face's side, and it is read the nearest way round, as a face with no neighbour is.
+#[test]
+fn a_face_between_two_poles_whose_neighbours_disagree_is_read_the_nearest_way_round() {
+    let (narrow, valid, _) = vase_read(1.2, VaseFault::Flat);
+    assert!((narrow - 2700.0 / 7.0 * 1.2).abs() < 1e-5 && valid, "{narrow}");
+    let (wide, ..) = vase_read(4.7, VaseFault::Flat);
+    assert!((wide.abs() - 2700.0 / 7.0 * (TAU - 4.7)).abs() < 1e-5, "{wide}");
+}
+
+/// The cavity of a block is a shell of its own, which a file may write facing either way (#3730),
+/// with an `ORIENTED_CLOSED_SHELL` of either orientation: a half vase wider than half a turn is
+/// as wide as a cavity as it is as a body.
+#[test]
+fn a_cavity_between_two_poles_turned_past_half_a_turn_keeps_its_width() {
+    for width in [1.2, 4.7] {
+        for orientation in [true, false] {
+            let mut w = W::default();
+            let block = box_faces(&mut w, [-20.0; 3], [20.0; 3], BoxStyle::default(), &mut |_, _| Vec::new());
+            let outer = closed_shell(&mut w, &block);
+            let faces = vase(&mut w, width, VaseFault::None);
+            let inner = closed_shell(&mut w, &faces);
+            let void = w.add(format!("ORIENTED_CLOSED_SHELL('',*,#{inner},{})", b(orientation)));
+            let solid = w.add(format!("BREP_WITH_VOIDS('',#{outer},(#{void}))"));
+            let (volume, report) = volume_and_check(&one_solid(&w.file(&[solid])));
+            let expected = 64000.0 - 2700.0 / 7.0 * width;
+            assert!((volume - expected).abs() < 1e-5, "{width}, {orientation}: {volume}, {expected} expected");
+            assert!(report.is_valid(), "{width}, {orientation}: {report}");
+        }
+    }
+}
+
+/// A whole vase whose curved side is two faces, 4.7 rad and the rest of the turn: each is the
+/// other's neighbour on both its edges, and settles it.
+#[test]
+fn two_faces_between_the_same_poles_that_share_a_turn_keep_their_widths() {
+    let mut w = W::default();
+    let (low, high) = (w.vertex([0.0, 0.0, -10.0]), w.vertex([0.0, 0.0, 10.0]));
+    let mut curves = Vec::new();
+    for angle in [0.0, 4.7] {
+        let (sin, cos) = det::sin_cos(angle);
+        let points: Vec<u64> = [(0.0, -10.0), (10.0, -10.0), (10.0, 10.0), (0.0, 10.0)].iter().map(|&(r, h)| w.pt([r * cos, r * sin, h])).collect();
+        curves.push(w.add(format!("B_SPLINE_CURVE_WITH_KNOTS('',3,({}),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,1.),.UNSPECIFIED.)", list(&points))));
+    }
+    let edges: Vec<u64> = curves.iter().map(|c| w.add(format!("EDGE_CURVE('',#{low},#{high},#{c},.T.)"))).collect();
+    let (o, d) = (w.pt([0.0; 3]), w.dir([0.0, 0.0, 1.0]));
+    let about = w.add(format!("AXIS1_PLACEMENT('',#{o},#{d})"));
+    let surface = w.add(format!("SURFACE_OF_REVOLUTION('',#{},#{about})", curves[0]));
+    let faces: Vec<u64> = [(edges[1], edges[0]), (edges[0], edges[1])]
+        .iter()
+        .map(|&(up, down)| {
+            let uses = [w.oe(up, true), w.oe(down, false)];
+            let bound = w.bound(&uses, true, true);
+            w.face(&[bound], surface, true)
+        })
+        .collect();
+    let shell = closed_shell(&mut w, &faces);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('vase',#{shell})"));
+    let s = one_solid(&w.file(&[solid]));
+    let (volume, report) = volume_and_check(&s);
+    let expected = 2700.0 / 7.0 * TAU;
+    assert!((volume - expected).abs() < 1e-5, "{volume}, {expected} expected");
+    assert!(report.is_valid(), "{report}");
+    assert!(!s.notes.iter().any(|n| n.contains("turned")), "{:?}", s.notes);
+}
+
 /// An edge from vertex `va` counterclockwise about +z to vertex `vb` on the circle of radius `r`
 /// round the z axis at height `z`.
 fn arc_about_z(w: &mut W, (va, vb): (u64, u64), r: f64, z: f64) -> u64 {
@@ -4604,7 +4777,7 @@ fn a_closed_edge_on_a_spline_that_runs_on_past_a_full_turn_is_the_turn_between_i
     assert!(map_edge(&nine, [0.0, 2.0, 0.0], [0.0, 2.0, 0.0], true, true, true, tol).unwrap_err().contains("closed edge on an open curve"));
 }
 
-use std::f64::consts::{FRAC_PI_2, PI};
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 /// The file's solids: `cube` with `edit` applied to its text.
 fn edited(edit: impl Fn(&str) -> String) -> Solids {
@@ -10076,6 +10249,165 @@ fn a_trimmed_torus_sector_across_its_seam_imports_closed() {
     let expected = 2.0 * angle * major * minor * (PI + 2.0) + PI * minor * minor;
     let area = body.area(1e-7).unwrap();
     assert!((area - expected).abs() < 1e-6 * expected, "{area} versus {expected}");
+}
+
+/// #32903: a shelled 270-degree revolve with a sphere cut exported to STEP and imported back
+/// through the kernel trim dropper must keep every edge's pcurve within the edge's tolerance
+/// on every face it bounds (edge 23 on the spherical face used to drift 8.4e-5 mm off its
+/// 3D curve at t ~= 0.478 while its tolerance was 3.9e-5 mm).
+#[test]
+fn shelled_revolve_with_sphere_cut_step_round_trip_pcurves_stay_within_edge_tolerance() {
+    use solidcore::kernel::Kernel;
+    use solidcore_ops::Body;
+    use solidcore_ops::boolean::{BooleanOp, boolean};
+    use solidcore_ops::offset::shell;
+    use solidcore_ops::pcurve::{TrimFace, Trims};
+    use solidcore_ops::pick;
+    use solidcore_ops::sweep::{Curve, revolve};
+    use solidcore_record::brep::{self as b, EdgeUseRef, Loop, OrientedEdge, OrientedFace, Region, Shell, Vertex};
+
+    struct KernelTrims;
+    impl Trims for KernelTrims {
+        fn trims(&self, face: &TrimFace<'_>) -> Result<Vec<Vec<Curve2>>, String> {
+            let mut edges: Vec<b::Edge> = face
+                .edges
+                .iter()
+                .map(|e| b::Edge {
+                    curve: e.curve.clone(),
+                    nurbs: e.nurbs.cloned(),
+                    interval: e.interval,
+                    vertices: e.vertices,
+                    tolerance: e.tolerance,
+                    uses: Vec::new(),
+                })
+                .collect();
+            let mut bare = Vec::new();
+            let mut loops = Vec::new();
+            for (li, l) in face.loops.iter().enumerate() {
+                let mut uses = Vec::new();
+                for (p, u) in l.iter().enumerate() {
+                    edges[u.edge as usize].uses.push(EdgeUseRef { face: 0, r#loop: li as u32, position: p as u32, upper: !u.forward });
+                    let pcurve = match &u.pcurve {
+                        Some(pc) => pc.clone(),
+                        None => {
+                            bare.push((0u32, li as u32, p as u32));
+                            Curve2::Spline {
+                                knots: vec![edges[u.edge as usize].interval[0]; 2]
+                                    .into_iter()
+                                    .chain(vec![edges[u.edge as usize].interval[1]; 2])
+                                    .collect(),
+                                points: vec![[0.0; 2]; 2],
+                            }
+                        }
+                    };
+                    uses.push(OrientedEdge { edge: u.edge, forward: u.forward, pcurve });
+                }
+                loops.push(Loop::Edges { edges: uses });
+            }
+            let vertices = face.vertices.iter().map(|&point| Vertex { point, tolerance: face.tolerance }).collect();
+            let record = b::Brep {
+                version: b::VERSION,
+                tolerance: face.tolerance,
+                regions: vec![Region { shells: vec![0], void: false }],
+                shells: vec![Shell::Faces { faces: vec![OrientedFace { face: 0, forward: true }], wires: Vec::new() }],
+                faces: vec![b::Face { surface: face.surface.clone(), nurbs: face.nurbs.cloned(), domain: face.domain, loops }],
+                edges,
+                vertices,
+            };
+            let mut k = Kernel::default();
+            let (mut brep, order_in) =
+                solidcore_convert::brep::to_kernel_with_bare_uses(&mut k, &record, true, &bare).map_err(|e| format!("{e:?}"))?;
+            let (out, order_out) = k.with_sampled_trim_raise(|k| solidcore_convert::brep::to_record(k, &mut brep)).map_err(|e| format!("{e:?}"))?;
+            let made = &out.faces[0];
+            let made_uses: Vec<&OrientedEdge> = made
+                .loops
+                .iter()
+                .flat_map(|l| match l {
+                    Loop::Edges { edges } => edges.as_slice(),
+                    Loop::Vertex { .. } => &[],
+                })
+                .collect();
+            let edge_of = |u: u32| order_out.edges.iter().position(|&id| id == order_in.edges[u as usize]).unwrap();
+            let ours = face.loops.iter().flatten();
+            let once = ours.clone().find(|u| ours.clone().filter(|v| v.edge == u.edge).count() == 1).unwrap();
+            let at = edge_of(once.edge);
+            let reversed = made_uses.iter().find(|m| m.edge as usize == at).unwrap().forward != once.forward;
+            let mut result = Vec::new();
+            for l in &face.loops {
+                let mut pcs = Vec::new();
+                for u in l {
+                    let e = edge_of(u.edge);
+                    let found = made_uses.iter().find(|m| m.edge as usize == e && m.forward == (u.forward != reversed)).unwrap();
+                    pcs.push(found.pcurve.clone());
+                }
+                result.push(pcs);
+            }
+            Ok(result)
+        }
+    }
+
+    let pts = [[5.0, 0.0, 0.0], [25.0, 0.0, 0.0], [25.0, 0.0, -5.0], [5.0, 0.0, -5.0]];
+    let loop_curves: Vec<Curve> = (0..4).map(|i| Curve::Line { start: pts[i], end: pts[(i + 1) % 4] }).collect();
+    let rev = revolve(&loop_curves, [0.0; 3], [0.0, 0.0, 1.0], 1.5 * PI, true).unwrap();
+    let (rev_rec, _) = rev.to_record().unwrap();
+    let (rev, _) = Body::from_record(&rev_rec, true).unwrap();
+    let sphere = solidcore_ops::make_sphere([-2.5, 5.0, -2.5], 10.0).unwrap();
+    let (sph_rec, _) = sphere.to_record().unwrap();
+    let (sphere, _) = Body::from_record(&sph_rec, true).unwrap();
+    let cut = boolean(rev, sphere, BooleanOp::Subtract).unwrap().unwrap();
+    let (cut_rec, _) = cut.to_record().unwrap();
+    let (cut, _) = Body::from_record(&cut_rec, true).unwrap();
+    let open = pick::faces(&cut, &[[0.0, -15.0, -2.5]], 1e-2).unwrap().unwrap();
+    let order = cut.own_order();
+    shell(&cut, &order, &open, -1.0).unwrap();
+    let (rec, _) = cut.to_record().unwrap();
+
+    let body = crate::write::product::ExportBody {
+        name: "shelled".into(),
+        record: &rec,
+        color: None,
+        faces: Vec::new(),
+        layer: String::new(),
+        material: None,
+    };
+    let text = crate::write::product::bodies(vec![body], &crate::write::product::Header::default()).unwrap();
+    let ex = p21::parse(&text).unwrap();
+    let imported = read_solids_with(&ex, &KernelTrims);
+    assert!(imported.failures.is_empty(), "{:?}", imported.failures);
+    assert_eq!(imported.solids.len(), 1);
+    let back = &imported.solids[0].brep;
+
+    for (ei, e) in back.edges.iter().enumerate() {
+        let curve = solidcore_ops::eval_curve::ExactCurve::read(e.nurbs.as_ref().unwrap_or(&e.curve)).unwrap();
+        let [t0, t1] = e.interval;
+        for u in &e.uses {
+            let f = &back.faces[u.face as usize];
+            let surf = SurfaceEval::new(f.nurbs.as_ref().unwrap_or(&f.surface)).unwrap();
+            let Loop::Edges { edges } = &f.loops[u.r#loop as usize] else { continue };
+            let used = &edges[u.position as usize];
+            let mut smax = 0.0_f64;
+            let mut worst_frac = 0.0_f64;
+            for i in 0..=2000 {
+                let frac = i as f64 / 2000.0;
+                let t = t0 + (t1 - t0) * frac;
+                if let (Some(p), Some(uv)) = (curve.point(t), solidcore_ops::pcurve::eval(&used.pcurve, t))
+                    && let Some(ps) = surf.point(uv)
+                {
+                    let d = p.dist(ps);
+                    if d > smax {
+                        smax = d;
+                        worst_frac = frac;
+                    }
+                }
+            }
+            assert!(
+                smax <= e.tolerance,
+                "edge {ei} on face {}: pcurve gap {smax:.4e} at frac {worst_frac:.3} exceeds edge tolerance {:.4e}",
+                u.face,
+                e.tolerance,
+            );
+        }
+    }
 }
 
 /// STEP `RECTANGULAR_TRIMMED_SURFACE` flips its basis normal iff `usense != vsense`

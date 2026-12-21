@@ -722,7 +722,7 @@ fn collect_point_prereqs(def: &PointDef, prereqs: &mut BTreeSet<u64>, name_to_id
         PointDef::At { point } | PointDef::Center { of: point } | PointDef::AlongPath { path: point, .. } => {
             collect_geo_prereqs(point, prereqs, name_to_id, body_producers);
         }
-        PointDef::TwoEdges { a, b } | PointDef::EdgeAndPlane { edge: a, plane: b } => {
+        PointDef::TwoEdges { a, b } | PointDef::EdgeAndPlane { edge: a, plane: b, .. } => {
             collect_geo_prereqs(a, prereqs, name_to_id, body_producers);
             collect_geo_prereqs(b, prereqs, name_to_id, body_producers);
         }

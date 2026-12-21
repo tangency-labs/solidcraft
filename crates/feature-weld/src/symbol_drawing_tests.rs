@@ -4,7 +4,40 @@ use solidcraft_geom::paper::{Group, ObjectKind, Scene};
 use solidcraft_math::prelude::*;
 
 fn fillet(size: f64) -> WeldSide {
-    WeldSide { kind: Kind::Fillet, size: Some(Size::Leg(size)), length_mm: Some(50.0), intermittent: None, contour: None }
+    WeldSide {
+        kind: Kind::Fillet,
+        size: Some(Size::Leg(size)),
+        length_mm: Some(50.0),
+        intermittent: None,
+        contour: None,
+        gap_mm: None,
+        angle_deg: None,
+    }
+}
+
+/// A groove's root gap inside its sign, on one side of the line only, and its included angle
+/// outside it on both (ISO 2553:2019 6.2, 6.3): a double V of 50 and 60 degrees, 2 apart. A
+/// gap of nothing is left off, and neither is taken by a fillet.
+#[test]
+fn a_groove_sign_carries_its_root_gap_and_included_angles() {
+    let v = WeldSide { kind: Kind::SingleVButt, size: None, length_mm: None, ..fillet(5.0) };
+    let mut n = Weld { arrow_side: Some(v.clone()), other_side: Some(v), all_round: false, field: false, tail: None };
+    n.mark_groove(Some(2.04), [Some(50.0), Some(60.0)]);
+    for c in [Convention::Iso2553_2019B, Convention::AwsA2_4_2020] {
+        let d = draw(&n, c);
+        assert_eq!(label(&d, TextRole::Gap(Side::Arrow)).text, "2");
+        assert!(!d.text.iter().any(|t| t.role == TextRole::Gap(Side::Other)), "on one side only");
+        let (arrow, other) = (label(&d, TextRole::Angle(Side::Arrow)), label(&d, TextRole::Angle(Side::Other)));
+        assert_eq!((arrow.text.as_str(), other.text.as_str()), ("50°", "60°"));
+        assert!(arrow.baseline.y < label(&d, TextRole::Gap(Side::Arrow)).baseline.y && other.baseline.y > 0.0, "outside the sign");
+    }
+    assert!(n.text().unwrap().contains("root gap=2 mm, included angle=50 degrees"));
+    n.mark_groove(Some(0.0), [None, None]);
+    assert!(n.arrow_side.as_ref().is_some_and(|s| s.gap_mm.is_none() && s.angle_deg.is_none()));
+    let mut f = Weld { arrow_side: Some(fillet(5.0)), other_side: None, all_round: false, field: false, tail: None };
+    f.mark_groove(Some(2.0), [Some(50.0), None]);
+    assert_eq!(f.arrow_side, Some(fillet(5.0)), "a fillet has no groove");
+    assert!(WeldSide { gap_mm: Some(2.0), ..fillet(5.0) }.validate().is_err());
 }
 
 fn note() -> Weld {
@@ -124,7 +157,7 @@ fn verified_iso_intermittent_count_is_optional() {
 fn verified_iso_identification_has_equal_reference_extent() {
     for pos in [IdentificationLine::Above, IdentificationLine::Below] {
         let d = draw(&note(), a(pos));
-        let y = if pos == IdentificationLine::Above { 7.0 } else { -7.0 };
+        let y = if pos == IdentificationLine::Above { IDENTIFICATION_GAP * 3.5 } else { -IDENTIFICATION_GAP * 3.5 };
         let dashes: Vec<_> = reference_strokes(&d).into_iter().filter(|(a, b)| a.y == y && b.y == y).collect();
         assert_eq!(dashes.first().unwrap().0.x, 0.0);
         assert_eq!(dashes.last().unwrap().1.x, d.reference_length_mm);
@@ -139,7 +172,7 @@ fn fillet_on_identification_line_keeps_a_complete_base() {
     let h = Style::default().height_mm;
     for pos in [IdentificationLine::Above, IdentificationLine::Below] {
         let d = draw(&n, a(pos));
-        let y = if pos == IdentificationLine::Above { 2.0 * h } else { -2.0 * h };
+        let y = if pos == IdentificationLine::Above { IDENTIFICATION_GAP * h } else { -IDENTIFICATION_GAP * h };
         let size = label(&d, TextRole::Size(Side::Other));
         let x = size.baseline.x + size.width_mm + h;
         let mut spans: Vec<_> = lines(&d).into_iter().filter(|(a, b)| a.y == y && b.y == y).map(|(a, b)| (a.x.min(b.x), a.x.max(b.x))).collect();
@@ -187,7 +220,7 @@ fn verified_iso_deep_throat_needs_nominal_dimension() {
 fn verified_aws_reference_proportions_are_not_iso_proportions() {
     for (kind, width, height) in [(Kind::Fillet, 5.0, 5.0), (Kind::SquareButt, 3.0, 6.0), (Kind::SingleVButt, 10.0, 5.0)] {
         let n = Weld {
-            arrow_side: Some(WeldSide { kind, size: None, length_mm: None, intermittent: None, contour: None }),
+            arrow_side: Some(WeldSide { kind, size: None, length_mm: None, ..fillet(5.0) }),
             other_side: None,
             all_round: false,
             field: false,
@@ -380,8 +413,8 @@ fn iso_a_side_meaning_follows_line_identity_in_both_positions() {
         assert_eq!(arrow.text, "z5");
         assert_eq!(other.text, "z7");
         assert!(sign * arrow.baseline.y < 0.0);
-        assert!(sign * other.baseline.y > 2.0 * h);
-        assert!(reference_strokes(drawing).iter().any(|(a, b)| a.y == sign * 2.0 * h && b.y == a.y));
+        assert!(sign * other.baseline.y > IDENTIFICATION_GAP * h);
+        assert!(reference_strokes(drawing).iter().any(|(a, b)| a.y == sign * (IDENTIFICATION_GAP * h) && b.y == a.y));
     }
     assert_eq!(n.arrow_side.unwrap().size, Some(Size::Leg(5.0)));
 }
@@ -433,7 +466,8 @@ fn size_prefixes_are_not_silently_converted_to_aws_legs() {
     n.arrow_side.as_mut().unwrap().kind = Kind::SingleVButt;
     n.arrow_side.as_mut().unwrap().size = Some(Size::ButtPenetration(5.0));
     assert_eq!(label(&draw(&n, Convention::Iso2553_2019B), TextRole::Size(Side::Arrow)).text, "5");
-    assert!(n.draw(Convention::AwsA2_4_2020, Style::default(), number, metric).is_err());
+    // AWS A2.4 writes a groove weld's size in parentheses
+    assert_eq!(label(&draw(&n, Convention::AwsA2_4_2020), TextRole::Size(Side::Arrow)).text, "(5)");
 }
 
 #[test]
@@ -578,7 +612,8 @@ fn actual_text_metrics_reserve_space_without_touching_the_symbol_or_tail() {
     assert!(d.items.len() < 500);
     let d = n.draw(a(IdentificationLine::Above), Style { height_mm: 1.0, width_mm: 0.1 }, number, |_, _| 1000.0).unwrap();
     assert!(d.items.len() < 500);
-    let dashes: Vec<_> = reference_strokes(&d).into_iter().filter(|(a, b)| a.y == 2.0 && b.y == 2.0).collect();
+    // (lettering 1 mm high: the dashed line the gap itself over the continuous one)
+    let dashes: Vec<_> = reference_strokes(&d).into_iter().filter(|(a, b)| a.y == IDENTIFICATION_GAP && b.y == IDENTIFICATION_GAP).collect();
     assert_eq!(dashes.first().unwrap().0.x, 0.0);
     assert_eq!(dashes.last().unwrap().1.x, d.reference_length_mm);
     assert_eq!(dashes.len(), 1, "one patterned reference carrier");
@@ -675,7 +710,7 @@ fn identification_line_uses_one_balanced_pattern_at_paper_sizes() {
             let patterned: Vec<_> = d.items.iter().filter(|item| matches!(item, Item::Stroke { pattern: Some(_), .. })).collect();
             assert_eq!(patterned.len(), 1);
             let Item::Stroke { path, closed, pattern: Some(pattern), .. } = patterned[0] else { panic!("expected a patterned identification line") };
-            let y = if pos == IdentificationLine::Above { 2.0 * h } else { -2.0 * h };
+            let y = if pos == IdentificationLine::Above { IDENTIFICATION_GAP * h } else { -IDENTIFICATION_GAP * h };
             assert_eq!(path, &[line(0.0, y, 7.0 * h, y)]);
             assert!(!closed);
             assert!((pattern.lengths_mm[0] - 1.2 * h).abs() < 1e-12);
@@ -690,8 +725,8 @@ fn identification_line_uses_one_balanced_pattern_at_paper_sizes() {
     else {
         panic!("expected a patterned identification line")
     };
-    assert_eq!(path[0].start(), Vec2::new(0.3, 2.0));
-    assert_eq!(path[0].end(), Vec2::new(7.0, 2.0));
+    assert_eq!(path[0].start(), Vec2::new(0.3, IDENTIFICATION_GAP));
+    assert_eq!(path[0].end(), Vec2::new(7.0, IDENTIFICATION_GAP));
     assert!((pattern.lengths_mm[0] - 1.2).abs() < 1e-12);
     assert!((pattern.lengths_mm[1] - 0.3).abs() < 1e-12);
     assert!((pattern.phase_mm - 0.25).abs() < 1e-12);
@@ -709,4 +744,230 @@ fn single_line_and_tail_only_notes_do_not_gain_a_pattern() {
     n.other_side = None;
     n.tail = Some("WPS-12".into());
     unpatterned(draw(&n, a(IdentificationLine::Above)));
+}
+
+const EVERY_KIND: [Kind; 21] = [
+    Kind::Fillet,
+    Kind::SquareButt,
+    Kind::SingleVButt,
+    Kind::SingleBevelButt,
+    Kind::VBroadRootButt,
+    Kind::BevelBroadRootButt,
+    Kind::SingleUButt,
+    Kind::SingleJButt,
+    Kind::FlareVButt,
+    Kind::FlareBevelButt,
+    Kind::Edge,
+    Kind::Plug,
+    Kind::Spot,
+    Kind::ResistanceSpot,
+    Kind::Seam,
+    Kind::ResistanceSeam,
+    Kind::Stake,
+    Kind::Stud,
+    Kind::Surfacing,
+    Kind::BackingRun,
+    Kind::BackingStrip,
+];
+
+/// ISO 2553:2019 Table 1 No. 22: a stake weld is a narrow triangle standing on its point on the
+/// reference line; 5.13 and Table 6 No. 5.3: its size d, the width at the faying surface, to its
+/// left. A seam's symbol turns into it, its width replaced by d; a fillet is kept.
+#[test]
+fn a_stake_weld_stands_on_its_point_sized_at_the_faying_surface() {
+    let seam = WeldSide { kind: Kind::Seam, size: Some(Size::Nominal(2.4)), length_mm: None, ..fillet(5.0) };
+    let n = Weld { arrow_side: Some(seam), other_side: Some(fillet(5.0)), all_round: false, field: false, tail: None };
+    let bare = n.clone().as_stake(None).arrow_side.unwrap();
+    assert_eq!((bare.kind, bare.size), (Kind::Stake, None), "no width yet: no size");
+    let n = n.as_stake(Some(1.62));
+    let stake = n.arrow_side.clone().unwrap();
+    assert_eq!((stake.kind, stake.size), (Kind::Stake, Some(Size::Nominal(1.62))));
+    assert_eq!(n.other_side.as_ref().unwrap().kind, Kind::Fillet);
+    let one = Weld { other_side: None, ..n };
+    let d = draw(&one, Convention::Iso2553_2019B);
+    let triangle: Vec<(Vec2, Vec2)> = d
+        .items
+        .iter()
+        .find_map(|item| match item {
+            Item::Stroke { path, closed: true, .. } if path.len() == 3 => {
+                Some(path.iter().filter_map(|s| if let Seg2::Line { a, b } = s { Some((*a, *b)) } else { None }).collect())
+            }
+            _ => None,
+        })
+        .unwrap();
+    // the point sits on the reference line; the base, across from it, is half as wide as it stands high
+    let point = triangle[0].1;
+    assert!(reference_strokes(&d).iter().any(|(a, _)| (a.y - point.y).abs() < 1e-9), "{triangle:?}");
+    let (base_a, base_b) = triangle[2];
+    assert!((base_a.y - base_b.y).abs() < 1e-9, "{triangle:?}");
+    assert!(((base_a.y - point.y).abs() - 2.0 * (base_a.x - base_b.x).abs()).abs() < 1e-9, "{triangle:?}");
+    assert!(d.text.iter().any(|t| t.text == "1.62"), "{:?}", d.text.iter().map(|t| &t.text).collect::<Vec<_>>());
+    // AWS A2.4:2012 has no stake weld symbol: the seam's circle, no triangle
+    let aws = draw(&one, Convention::AwsA2_4_2020);
+    assert!(!aws.items.iter().any(|item| matches!(item, Item::Stroke { path, closed: true, .. } if path.len() == 3)));
+    assert!(aws.items.iter().any(|item| matches!(item, Item::Stroke { path, .. } if matches!(path.as_slice(), [Seg2::Arc { .. }]))));
+}
+
+#[test]
+fn every_kind_draws_on_either_side_in_every_convention() {
+    for kind in EVERY_KIND {
+        let side = WeldSide { kind, size: None, length_mm: None, ..fillet(5.0) };
+        for (arrow, other) in [(true, false), (false, true), (true, true)] {
+            let n =
+                Weld { arrow_side: arrow.then(|| side.clone()), other_side: other.then(|| side.clone()), all_round: false, field: false, tail: None };
+            for c in [a(IdentificationLine::Above), a(IdentificationLine::Below), Convention::Iso2553_2019B, Convention::AwsA2_4_2020] {
+                let d = draw(&n, c);
+                // the reference line and at least one stroke of the symbol itself
+                assert!(d.items.len() >= 2, "{kind:?} in {c:?}");
+                let dashed = d.items.iter().any(|item| matches!(item, Item::Stroke { pattern: Some(_), .. }));
+                // only ISO system A names a side by its dashed line, and only for a one-sided weld
+                // that has a side: a weld between the sheets sits on the middle of the line
+                let expected = matches!(c, Convention::Iso2553_2019A { .. }) && arrow != other && !kind.is_centred();
+                assert_eq!(dashed, expected, "{kind:?} in {c:?}");
+            }
+        }
+    }
+}
+
+/// #24180 W11: a flare-V is two quarter rounds, a flare bevel an upright and one quarter round,
+/// each round centred on the line and curving away from the root (ISO 2553:2019 Table 1 No. 8 and 9,
+/// AWS A2.4:2012 Figure 1); on both sides, mirrored across the line (ISO 2553:2019 Table 6 No. 1.6,
+/// AWS A2.4:2012 Figure 22 (E)).
+#[test]
+fn flare_grooves_are_quarter_rounds_curving_away_from_the_root() {
+    for (kind, rounds) in [(Kind::FlareVButt, 2), (Kind::FlareBevelButt, 1)] {
+        let side = WeldSide { kind, size: Some(Size::ButtPenetration(4.0)), length_mm: None, ..fillet(5.0) };
+        let n = Weld { arrow_side: Some(side.clone()), other_side: Some(side), all_round: false, field: false, tail: None };
+        for c in [Convention::Iso2553_2019B, Convention::AwsA2_4_2020] {
+            let d = draw(&n, c);
+            let arcs: Vec<_> = d
+                .items
+                .iter()
+                .flat_map(|i| match i {
+                    Item::Stroke { path, .. } => path.as_slice(),
+                    _ => &[],
+                })
+                .filter_map(|s| match *s {
+                    Seg2::Arc { center, radius, start, sweep } => Some((center, radius, start, sweep)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(arcs.len(), 2 * rounds, "{kind:?} in {c:?}");
+            // each round's foot on the line, its top a radius off it above the centre: (foot x, top)
+            let ends: Vec<(f64, Vec2)> = arcs
+                .iter()
+                .map(|&(center, radius, start, sweep)| {
+                    assert!(center.y.abs() < 1e-12 && (sweep.abs() - std::f64::consts::FRAC_PI_2).abs() < 1e-12, "{kind:?} in {c:?}");
+                    let at = |t: f64| Vec2::new(center.x + radius * t.det_cos(), center.y + radius * t.det_sin());
+                    let (a, b) = (at(start), at(start + sweep));
+                    let (foot, top) = if a.y.abs() < 1e-9 { (a, b) } else { (b, a) };
+                    assert!(foot.y.abs() < 1e-9 && (top.y.abs() - radius).abs() < 1e-9 && (top.x - center.x).abs() < 1e-9, "{kind:?} in {c:?}");
+                    (foot.x, top)
+                })
+                .collect();
+            for below in [false, true] {
+                let side: Vec<_> = ends.iter().filter(|(_, top)| (top.y < 0.0) == below).collect();
+                assert_eq!(side.len(), rounds, "one shape each side: {kind:?} in {c:?}");
+                // the root: between a flare-V's feet, or a flare bevel's upright on this side
+                let root = if rounds == 2 {
+                    (side[0].0 + side[1].0) / 2.0
+                } else {
+                    lines(&d).iter().find(|(a, b)| a.x == b.x && ((a.y + b.y) < 0.0) == below).map(|(a, _)| a.x).unwrap()
+                };
+                for (foot, top) in side {
+                    assert!((top.x - root).abs() > (foot - root).abs() + 1e-9, "curving away from the root: {kind:?} in {c:?}");
+                }
+            }
+            assert_eq!(label(&d, TextRole::Size(Side::Arrow)).text, if c == Convention::AwsA2_4_2020 { "(4)" } else { "4" });
+        }
+    }
+}
+
+#[test]
+fn a_weld_between_the_sheets_straddles_the_reference_line() {
+    for kind in [Kind::ResistanceSpot, Kind::ResistanceSeam] {
+        let side = WeldSide { kind, size: Some(Size::Nominal(6.0)), length_mm: None, ..fillet(5.0) };
+        let n = Weld { arrow_side: Some(side), other_side: None, all_round: false, field: false, tail: None };
+        let d = draw(&n, Convention::Iso2553_2019B);
+        let circle = d
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Item::Stroke { path, .. } => match path.as_slice() {
+                    [Seg2::Arc { center, .. }] => Some(*center),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .unwrap();
+        assert!(circle.y.abs() < 1e-12, "{kind:?}");
+        assert_eq!(label(&d, TextRole::Size(Side::Arrow)).text, "6");
+    }
+}
+
+/// Spots in series are a count and a spacing centre to centre, n (e), with no length (ISO
+/// 2553:2019 5.8, Table 6 No. 5.1); AWS A2.4's form is not drawn, and a length is refused.
+#[test]
+fn spots_in_series_are_written_n_e() {
+    for kind in [Kind::ResistanceSpot, Kind::Spot] {
+        let side = WeldSide {
+            kind,
+            size: Some(Size::Nominal(6.0)),
+            length_mm: None,
+            intermittent: Some(Intermittent { count: Some(5), pitch_mm: 25.0 }),
+            contour: None,
+            gap_mm: None,
+            angle_deg: None,
+        };
+        let n = Weld { arrow_side: Some(side), other_side: None, all_round: false, field: false, tail: None };
+        let d = draw(&n, a(IdentificationLine::Below));
+        assert_eq!(label(&d, TextRole::Length(Side::Arrow)).text, "5 (25)", "{kind:?}");
+        assert!(n.draw(Convention::AwsA2_4_2020, Style::default(), number, metric).is_err());
+        let mut long = n.clone();
+        long.arrow_side.as_mut().unwrap().length_mm = Some(10.0);
+        assert!(long.validate().is_err(), "{kind:?}");
+    }
+}
+
+#[test]
+fn unequal_legs_and_plain_sizes_are_written_per_convention() {
+    let mut n = note();
+    n.arrow_side.as_mut().unwrap().size = Some(Size::UnequalLegs { first_mm: 6.0, second_mm: 8.0 });
+    assert_eq!(label(&draw(&n, Convention::Iso2553_2019B), TextRole::Size(Side::Arrow)).text, "z6\u{d7}8");
+    assert_eq!(label(&draw(&n, Convention::AwsA2_4_2020), TextRole::Size(Side::Arrow)).text, "(6\u{d7}8)");
+    assert!(n.text().unwrap().contains("second leg=8 mm"));
+    // a size's meaning stays with its kind
+    for kind in EVERY_KIND {
+        let nominal = WeldSide { kind, size: Some(Size::Nominal(5.0)), length_mm: None, ..fillet(5.0) };
+        assert_eq!(nominal.validate().is_ok(), kind.takes_nominal(), "{kind:?}");
+        let depth = WeldSide { kind, size: Some(Size::ButtPenetration(5.0)), length_mm: None, ..fillet(5.0) };
+        assert_eq!(depth.validate().is_ok(), kind.is_butt(), "{kind:?}");
+    }
+}
+
+#[test]
+fn toes_blended_is_iso_s_sign_and_aws_s_convex_mark() {
+    let mut n = note();
+    n.arrow_side.as_mut().unwrap().contour = Some(Contour::ToesBlended);
+    let radii = |d: &Drawing| -> Vec<f64> {
+        d.items
+            .iter()
+            .flat_map(|i| match i {
+                Item::Stroke { path, .. } => path.as_slice(),
+                _ => &[],
+            })
+            .filter_map(|p| match p {
+                Seg2::Arc { radius, .. } => Some(*radius),
+                _ => None,
+            })
+            .collect()
+    };
+    let near = |got: Vec<f64>, want: &[f64]| got.len() == want.len() && got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-9);
+    // ISO 2553:2019 Table 3 No. 4: two cups, a quarter of g = 3.5 round, and no convex arc
+    let iso = radii(&draw(&n, Convention::Iso2553_2019B));
+    assert!(near(iso.clone(), &[0.875, 0.875]), "{iso:?}");
+    // AWS A2.4 has no such sign: the convex face's mark, 1.5 g = 7.5 round
+    let aws = radii(&draw(&n, Convention::AwsA2_4_2020));
+    assert!(near(aws.clone(), &[7.5]), "{aws:?}");
+    assert!(n.text().unwrap().contains("toes blended smoothly"));
 }

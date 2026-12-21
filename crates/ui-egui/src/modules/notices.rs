@@ -175,6 +175,10 @@ impl Notices {
                 n.dismiss();
             });
         }
+        // weld beads built off the window thread after a change: the welds drawn meanwhile are the old ones
+        if app.computing_since().is_none() && app.session.weld_beads_building() {
+            add(&format!("welds_rebuilding:{}", app.session.uid), message("ui.weld.beads_rebuilding"), Persistent, &|_| {});
+        }
         for (window, event) in app.sketch_notices.entries(app.session.uid) {
             let text = Text::Msg { id: MessageId("sketch_finish.finished".into()), args: [("name".into(), Arg::Text(event.name.clone()))].into() };
             add(&crate::sketch_notice::key(app.session.uid, window, event), text, Lifetime::Timed { ms: crate::notice_host::STATUS_MS }, &|n| {

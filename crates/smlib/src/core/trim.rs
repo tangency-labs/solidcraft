@@ -144,6 +144,7 @@ pub(crate) fn extend_sheet_measured(
         Continuation::Natural => solidcore_ops::extend::Continuation::Natural,
         Continuation::Tangent => solidcore_ops::extend::Continuation::Tangent,
         Continuation::Curvature => solidcore_ops::extend::Continuation::Curvature,
+        Continuation::Ruled => solidcore_ops::extend::Continuation::Ruled,
     };
     ops_as(CALL, &[("sheet", sheet)], extend_error, || solidcore_ops::extend::extend_sheet_measured(sheet, &order, edge, distance, how, measure))
 }
@@ -180,6 +181,7 @@ pub(crate) fn extend_distances_at_corners(sheet: &Body, points: &[[f64; 3]], tol
         Continuation::Natural => solidcore_ops::extend::Continuation::Natural,
         Continuation::Tangent => solidcore_ops::extend::Continuation::Tangent,
         Continuation::Curvature => solidcore_ops::extend::Continuation::Curvature,
+        Continuation::Ruled => solidcore_ops::extend::Continuation::Ruled,
     };
     ops_as(CALL, &[("sheet", sheet)], corner_error, || solidcore_ops::extend::extend_distances_at_corners(sheet, &order, &edges, distance, how))
 }

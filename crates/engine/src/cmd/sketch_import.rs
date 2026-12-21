@@ -12,7 +12,7 @@ use solidcraft_sketch::{Analysis, ConstraintKind, CurveKind, GroupScale, LinkKin
 use super::CommandSpec;
 use super::sketch::{Left, edit_solved, ids_of};
 use super::sketch_store;
-use crate::params::{bad, bool_, num, opt_vec2, str_};
+use crate::params::{bad, bool_, num, num_any, opt_vec2, str_};
 use crate::schema::sketch_import::{
     AirfoilInserted, DrawingBoundsParams, DrawingBoundsResult, DrawingBox, DrawingInserted, DxfExported, ExportDxfParams, ExportDxfResult,
     ExportSvgParams, ExportSvgResult, InsertAirfoilParams, InsertDxfParams, InsertSvgParams, InsertedGroup, SketchSolve, SvgExported,
@@ -342,7 +342,8 @@ fn read_drawing(p: &Value, cmd: &str, svg: bool) -> Result<Drawing> {
     let text = source_text(p, cmd, svg)?;
     let dpi = dpi_of(p, cmd, svg)?;
     let (geom, warnings) = if svg {
-        solidcraft_io::read_svg_drawing_at(&text, dpi).map(|d| (d.geometry, d.warnings.iter().map(ToString::to_string).collect()))
+        solidcraft_io::read_svg_drawing_at(&text, dpi)
+            .map(|d| (d.geometry, d.warnings.iter().map(ToString::to_string).chain(d.left_out.warnings()).collect()))
     } else {
         solidcraft_io::read_dxf(&text).map(|g| (g, Vec::new()))
     }
@@ -551,7 +552,7 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
         if group {
             return Err(bad(cmd, "`group` does not apply with `three_d`: the 3D lines come in ungrouped"));
         }
-        if num(p, "simplify").is_some_and(|d| d != 0.0) {
+        if num_any(p, "simplify").is_some_and(|d| d != 0.0) {
             return Err(bad(cmd, "`simplify` does not apply with `three_d`: every segment comes in as drawn"));
         }
         let text = source_text(p, cmd, false)?;
@@ -591,7 +592,7 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
         };
         // Placed in millimetres first, so `flatten` is the distance in the sketch, not in the file.
         solidcraft_io::place_entities(&mut geom3, pivot, k, angle, [off.x, off.y]);
-        let flatten = num(p, "flatten").filter(|t| t.is_finite() && *t > 0.0).unwrap_or(0.0);
+        let flatten = num_any(p, "flatten").filter(|t| t.is_finite() && *t > 0.0).unwrap_or(0.0);
         let (flattened, left) = solidcraft_io::flatten_closed_loops(&mut geom3, flatten);
         let by_layer = bool_(p, "by_layer").unwrap_or(true);
         let mut reply = super::sketch_3d::insert_drawing_3d(s, p, cmd, &geom3, by_layer)?;
@@ -671,13 +672,13 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
         let r = (super::find_command("sketch.create").ok_or_else(|| bad(cmd, "sketch.create"))?.run)(s, &cp)?;
         created = r.get("sketch").and_then(Value::as_u64);
     }
-    let tol = num(p, "tolerance").filter(|t| t.is_finite() && *t > 0.0).unwrap_or(1e-4).clamp(1e-9, 10.0);
+    let tol = num_any(p, "tolerance").filter(|t| t.is_finite() && *t > 0.0).unwrap_or(1e-4).clamp(1e-9, 10.0);
     let f = placement(pivot, Vec2::new(k, k), angle, off);
     // `simplify` is measured on the drawing as it is drawn, so it means the same at any size
     // factor: the preview, imported at scale 1, then simplifies exactly as the confirmed command
     // does. It is never more than a hundredth of the drawing's own span, so a drawing cannot be
     // simplified away altogether.
-    let simplify = num(p, "simplify").filter(|s| *s > 0.0).map(|s| s.clamp(0.0, MAX_SIMPLIFY_MM)).unwrap_or(0.0);
+    let simplify = num_any(p, "simplify").filter(|s| *s > 0.0).map(|s| s.clamp(0.0, MAX_SIMPLIFY_MM)).unwrap_or(0.0);
     let geom = if simplify > 0.0 {
         let tol_file = simplify.min(drawing_span * 0.01);
         let (simplified, complete) = simplify_lines(&geom, tol_file, tol / k);
@@ -909,7 +910,7 @@ fn insert_airfoil(s: &mut Session, p: &Value) -> Result<Value> {
         None => None,
         Some(v) => Some(v.as_str().and_then(AirfoilFormat::parse).ok_or_else(|| bad(cmd, "`format` must be \"selig\" or \"lednicer\""))?),
     };
-    let tol = num(p, "tolerance").filter(|t| t.is_finite() && *t > 0.0).unwrap_or(1e-4).clamp(1e-9, 10.0);
+    let tol = num_any(p, "tolerance").filter(|t| t.is_finite() && *t > 0.0).unwrap_or(1e-4).clamp(1e-9, 10.0);
     let off = opt_vec2(cmd, p, "at")?.unwrap_or(Vec2::ZERO);
     let airfoil = solidcraft_io::read_airfoil(&text, format).map_err(|e| airfoil_error(p, e.to_string()))?;
     if airfoil.points.len() > solidcraft_sketch::MAX_SPLINE_POINTS {
@@ -1446,6 +1447,24 @@ mod tests {
     use solidcraft_io::Geom2;
 
     use crate::Session;
+
+    /// A `simplify` of 1e9 or more is brought inside its range, as 1000 is, not read as left out:
+    /// two lines that meet end to end come in as one, and with `three_d` it is refused.
+    #[test]
+    fn a_huge_simplify_is_brought_inside_its_range_not_read_as_left_out() {
+        let dxf = "0\nSECTION\n2\nENTITIES\n0\nLINE\n10\n0\n20\n0\n11\n5\n21\n0.01\n0\nLINE\n10\n5\n20\n0.01\n11\n10\n21\n0\n0\nENDSEC\n0\nEOF\n";
+        let curves = |p: serde_json::Value| Session::default().execute("sketch.insert_dxf", &p).unwrap()["curves"].as_u64();
+        assert_eq!(curves(json!({"text": dxf})), Some(2));
+        for huge in [json!(1000), json!(1e9), json!(1e12), json!(1e300)] {
+            assert_eq!(curves(json!({"text": dxf, "simplify": huge})), Some(1), "simplify {huge}");
+        }
+        assert_eq!(curves(json!({"text": dxf, "simplify": -1e12})), Some(2));
+        for huge in [json!(1e9), json!(1e12), json!(-1e12)] {
+            let e =
+                Session::default().execute("sketch.insert_dxf", &json!({"text": dxf, "three_d": true, "simplify": huge})).unwrap_err().to_string();
+            assert!(e.contains("`simplify` does not apply with `three_d`"), "simplify {huge}: {e}");
+        }
+    }
 
     #[test]
     fn a_dxf_that_leaves_the_plane_comes_in_as_a_3d_sketch_when_asked() {
@@ -2598,6 +2617,33 @@ EOF
         let r = s.execute("sketch.insert_svg", &json!({"text": only, "group": true})).unwrap();
         assert!(r.get("group").is_none(), "{r}");
         assert!(r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("no curves to make a group")), "{r}");
+    }
+
+    /// What an SVG holds that is not outlines is named in the reply, with a count, instead of
+    /// vanishing: pictures, `use` of another file, `use` of an id the file lacks. Pictures in
+    /// `defs` are not drawn where they are defined, so only the one a `use` draws is counted: two
+    /// drawn in place and one by `use` make three.
+    #[test]
+    fn an_svg_says_which_pictures_and_references_it_left_out() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="40mm" height="40mm" viewBox="0 0 40 40">
+            <defs><image id="d" width="4" height="4" xlink:href="data:image/png;base64,iVBORw0KGgo="/></defs>
+            <path d="M0 0 H40 V40 H0 Z"/>
+            <image x="1" y="1" width="4" height="4" xlink:href="logo.png"/>
+            <image x="9" y="1" width="4" height="4" xlink:href="data:image/png;base64,iVBORw0KGgo="/>
+            <use xlink:href="parts.svg#bolt"/><use href="#nothing"/><use href="#d"/></svg>"##;
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        let r = s.execute("sketch.insert_svg", &json!({"text": svg})).unwrap();
+        assert_eq!(r["curves"], 4, "{r}");
+        let words: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).collect();
+        assert!(words.iter().any(|w| w.starts_with("3 <image> picture(s)")), "{words:?}");
+        assert!(words.iter().any(|w| w.starts_with("1 <use> element(s) point into another file")), "{words:?}");
+        assert!(words.iter().any(|w| w.starts_with("1 <use> element(s) point at an id the file does not hold")), "{words:?}");
+        // A file of outlines alone says nothing.
+        let plain = r#"<svg xmlns="http://www.w3.org/2000/svg" width="40mm" height="40mm" viewBox="0 0 40 40"><path d="M0 0 H40 V40 H0 Z"/></svg>"#;
+        s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        let r = s.execute("sketch.insert_svg", &json!({"text": plain})).unwrap();
+        assert!(r.get("warnings").is_none(), "{r}");
     }
 
     /// `group` must be true or false: anything else is refused before the drawing is read, and

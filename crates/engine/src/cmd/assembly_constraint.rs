@@ -334,5 +334,5 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`offset` must be finite"));
     }
     j.constraint = Some(c);
-    add_joint(s, j, &q)
+    add_joint(s, j, &q, cmd)
 }

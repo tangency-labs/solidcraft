@@ -151,6 +151,7 @@ use crate::topology::{loopuse, vertex, Brep, EdgeId, EdgeuseId, FaceId, FaceuseI
 
 use super::edgeuse::{CapNotifications, MarkSource, ThreadCylinderSectionCache};
 use super::p2::OffsetNotifications;
+use super::reach::Held;
 
 const OP: &str = "offset::offset_executive::p1";
 
@@ -1134,7 +1135,8 @@ impl OffsetExecutive {
     /// from the edge to its offset. The wall's margin is raised to the crossing's distance
     /// from the edge and one offset, so that its extension holds the crossing. The rule:
     /// bridge unless the crossing is certified and the open face's other boundary edges
-    /// are clear of it; an edge not decided keeps the bridge. The case is decided here,
+    /// are clear of it, or the walls beyond the edge's ends cut it off there on every such edge
+    /// of the open face; an edge not decided keeps the bridge. The case is decided here,
     /// from the input's geometry, before any edge is built.
     ///
     /// Run once every face has its offset (the walls' offset surfaces are read from the
@@ -1158,8 +1160,29 @@ impl OffsetExecutive {
             return Ok(());
         }
         let tangency = self.tangency_tol_degrees();
+        // a wall's offset surface: its one offset face's
+        let inset = |original: &Brep, wall: FaceId| -> Result<Option<Surface>> {
+            if self.shell_faces.contains(&wall) {
+                return Ok(None);
+            }
+            let (wall_use, wall_mate) = face::faceuses(original, wall)?;
+            let offsets: Vec<FaceId> = [wall_use, wall_mate]
+                .into_iter()
+                .flatten()
+                .flat_map(|fu| self.offset_faces(fu))
+                .collect();
+            let (Some(offset_brep), [offset]) = (self.offset_brep.as_ref(), offsets.as_slice())
+            else {
+                return Ok(None);
+            };
+            Ok(face::surface(offset_brep, *offset)?.cloned())
+        };
         let mut seen: BTreeSet<EdgeId> = BTreeSet::new();
         let mut found: Vec<(EdgeId, FaceId, f64)> = Vec::new();
+        // the crossings held only by the walls beyond the edge's ends, and the open faces with
+        // a crossing not held: such a face's edges are all mated, or all bridged
+        let mut cut_off: Vec<(FaceId, (EdgeId, FaceId, f64))> = Vec::new();
+        let mut unheld: BTreeSet<FaceId> = BTreeSet::new();
         for &open in &self.shell_faces {
             let (primary, mate) = face::faceuses(original, open)?;
             for faceuse in [primary, mate].into_iter().flatten() {
@@ -1183,37 +1206,38 @@ impl OffsetExecutive {
                         )? {
                             continue;
                         }
-                        // the wall's offset surface: its one offset face's
-                        let (wall_use, wall_mate) = face::faceuses(original, wall)?;
-                        let offsets: Vec<FaceId> = [wall_use, wall_mate]
-                            .into_iter()
-                            .flatten()
-                            .flat_map(|fu| self.offset_faces(fu))
-                            .collect();
-                        let (Some(offset_brep), [offset]) =
-                            (self.offset_brep.as_ref(), offsets.as_slice())
-                        else {
-                            continue;
-                        };
-                        let Some(moved) = face::surface(offset_brep, *offset)? else {
+                        let Some(moved) = inset(original, wall)? else {
                             continue;
                         };
                         // an edge whose decision fails is not decided: it keeps the
                         // bridge, and the shell is refused for nothing the bridge needs
-                        let reach =
-                            match super::reach::opening_crossing(kernel, original, open_use, moved)
-                            {
-                                Ok(reach) => reach,
-                                Err(e) if e.is_cancelled() || e.is_unported() => return Err(e),
-                                Err(_) => None,
-                            };
-                        if let Some(reach) = reach {
-                            found.push((e, wall, reach));
+                        let met = match super::reach::opening_crossing(
+                            kernel, original, open_use, &moved, &inset,
+                        ) {
+                            Ok(met) => met,
+                            Err(e) if e.is_cancelled() || e.is_unported() => return Err(e),
+                            Err(_) => None,
+                        };
+                        let Some(met) = met else {
+                            continue;
+                        };
+                        match met.held {
+                            Held::Clear => found.push((e, wall, met.reach)),
+                            Held::CutOff => cut_off.push((open, (e, wall, met.reach))),
+                            Held::No => {
+                                unheld.insert(open);
+                            }
                         }
                     }
                 }
             }
         }
+        found.extend(
+            cut_off
+                .into_iter()
+                .filter(|(open, _)| !unheld.contains(open))
+                .map(|(_, met)| met),
+        );
         if !found.is_empty() {
             // An open face has no reach of its own: it is extended by the largest recorded
             // (`original_extension_margin`). The crossings lie inside the open faces, so they

@@ -619,6 +619,23 @@ the two vertices the model has; q ≥ k keeps a ∝ s^(k/2) at P. Every point of
 is certified as that rib is, against E moved by λ(t) n at the section t; a standoff past what the
 model allows is refused as before (`blend::fillet_geom::tangent_end_rib::Standoff`).
 
+**A tangent end crossed at a small angle.** T is taken as tangent within the corner's angle
+tolerance, so E may cross F along T at a small angle θ where it would touch it. Where E turns away
+from the blend there, E stands off F by θ a + ½ Δκ a², and the round's end curve is the branch
+through P of the hyperbola θ a + ½ Δκ a² = c s²: a = A (√(1 + (s/s₀)²) − 1), with A = θ/Δκ and
+s₀ = θ/√(2 c Δκ). It leaves P along the section, not along the node's branch, and turns onto that
+branch (its asymptote, which passes A behind P) within the knee s₀, on the radius r θ at P; as
+θ → 0 it is the tangent end's straight branch. The end is still built from P outward, in the round's
+own t = s, with its stations refined where the fit is off the curve: the knee is shorter than any
+uniform spacing as θ → 0. This holds on analytic walls as on free-form ones. Against the whole end
+curve the knee is a sharp turn, and the model check reads it as a kink where r θ falls below its
+scale for the edge, a ten-thousandth of the curve's size. There the end rib's edge is cut where the
+knee ends, at s₀: two edges on the one curve, each read at its own size, the geometry and every
+tolerance as they were; a rib that passes as one edge stays one edge
+(`blend::fillet_executive::session::end_rib_knees`). Where E turns into the blend instead, the
+branch through P runs outside the round, and the end curve starts where the rail crosses E a second
+time, 2A before P: that end is not built from P, and is refused.
+
 **A tangent end on a wall held as two faces.** The face across the seam T may reach the rail's
 other side edge only through a second face of the same wall: a cylinder cut at the level of the
 face it stands on, or built in layers as two cylinders that agree within the model's tolerance.

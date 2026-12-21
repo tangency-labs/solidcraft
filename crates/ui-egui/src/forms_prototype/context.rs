@@ -562,7 +562,6 @@ mod tests {
     #[test]
     fn independent_form_can_be_isolated_and_detached_from_the_panel() {
         let mut h = crate::scenario::Harness::new();
-        h.app.preferences.forms_compact_editor = true;
         h.app.home.open = false;
         h.app.run("solid.box", json!({"length":10,"width":10,"height":2,"body_name":"Support","operation":"new"})).unwrap();
         h.frames(3);
@@ -574,7 +573,24 @@ mod tests {
         h.frames(5);
         // Form mode is a contextual environment that keeps the ribbon (#33306, #33352), so its search box stays.
         assert!(h.ctx.data(|data| data.get_temp::<egui::Rect>(search)).is_some());
+        // The card's rows move when a Form background job (the context, the CAD preview) lands, so
+        // a click waits until the button has stayed put for a few frames with nothing pending.
         let click = |h: &mut crate::scenario::Harness, handle: &str| {
+            let mut still = 0;
+            for _ in 0..500 {
+                let before = crate::scenario::handle_at(handle);
+                h.frames(1);
+                let quiet = !busy(&h.app) && !live_cad::busy(&h.app) && !combine_preview::busy(&h.app) && !curves::busy(&h.app);
+                if before.is_some() && crate::scenario::handle_at(handle) == before && quiet {
+                    still += 1;
+                    if still == 3 {
+                        break;
+                    }
+                } else {
+                    still = 0;
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
             let p = crate::scenario::handle_at(handle).unwrap();
             h.call("ui.click", json!({"x":p.x,"y":p.y}));
             h.frames(3);

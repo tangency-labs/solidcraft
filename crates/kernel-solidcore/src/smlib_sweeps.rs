@@ -79,10 +79,10 @@ pub(crate) struct Draft {
 }
 
 pub(crate) use imp::{
-    body_from_record, curve, curve_tolerance, cylinder, extrude, extrude_drafted_with_holes, extrusion_sources, face_section, loft, loft_centerline,
-    loft_curves, loft_joined, loft_joined_end_frames, loft_many_rails, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails,
-    nearest_on_chain, path_curve, project_onto_face, rail_curves, railed_skin, revolve, screw, screw_holds_axis, screw_radial, sheet_curves,
-    skin_sections, sphere, sweep, sweep_controlled, torus,
+    body_from_record, curve, curve_tolerance, cylinder, edge_curve, extrude, extrude_drafted_with_holes, extrusion_sources, face_section, loft,
+    loft_centerline, loft_curves, loft_joined, loft_joined_end_frames, loft_many_rails, loft_to_point, loft_to_point_tangent,
+    loft_to_point_with_rails, nearest_on_chain, path_curve, project_onto_face, rail_curves, railed_skin, revolve, screw, screw_holds_axis,
+    screw_radial, sheet_curves, skin_sections, sphere, sweep, sweep_controlled, torus,
 };
 #[cfg(feature = "backend-occt")]
 pub(crate) use imp::{
@@ -1152,6 +1152,26 @@ mod imp {
             roles(&body, plane, end.as_ref(), &edges, &inside, false)?
         };
         with_history(body, &roles, &walls)
+    }
+
+    /// Record curve `c` over `interval` as ONE SMLib curve, exactly: its path pieces
+    /// ([`crate::point_path::curve_path`]: a line, a circle's arc, a polyline's lines, an
+    /// ellipse's or a spline's rational Bézier spans), each as SMLib's curve ([`path_curve`]), and
+    /// several joined as the one B-spline they are ([`joined`]; a line as the degree-1 Bézier it
+    /// is). One edge in, one curve out: a cut along it makes one edge, as the edge was, where its
+    /// pieces would make one edge each (a circle read back as its four quarter spans, #34058).
+    pub(crate) fn edge_curve(c: &solidcore_record::brep::Curve, interval: [f64; 2]) -> Result<Curve> {
+        let pieces = crate::point_path::curve_path(c, interval)?.iter().map(path_curve).collect::<Result<Vec<_>>>()?;
+        if pieces.len() == 1 {
+            return pieces.into_iter().next().ok_or_else(|| KernelError::Invalid("an edge with no curve".into()));
+        }
+        let bezier = |c: Curve| match c {
+            Curve::Line { start: [ax, ay, az], end: [bx, by, bz] } => {
+                Curve::Nurbs { degree: 1, points: vec![[ax, ay, az, 1.0], [bx, by, bz, 1.0]], knots: vec![0.0, 0.0, 1.0, 1.0] }
+            }
+            c => c,
+        };
+        joined(pieces.into_iter().map(bezier).collect())
     }
 
     /// A path segment as SMLib's curve, exactly.

@@ -1,0 +1,54 @@
+{
+  "en": {
+    "prefs.browser_color_tabs": "Show color tabs",
+    "prefs.browser_color_tabs_note": "Draw a colored vertical tab beside each Browser item, shared by each component and its nested rows.",
+    "prefs.browser_indent_guides": "Show indent guide lines",
+    "prefs.browser_indent_guides_note": "Draw faint vertical guide lines along nested Browser rows under each parent's fold arrow."
+  },
+  "en-GB": {
+    "prefs.browser_color_tabs": "Show colour tabs",
+    "prefs.browser_color_tabs_note": "Draw a coloured vertical tab beside each Browser item, shared by each component and its nested rows."
+  },
+  "ar": {
+    "prefs.browser_color_tabs": "إظهار شرائط الألوان",
+    "prefs.browser_color_tabs_note": "رسم شريط عمودي ملون بجانب كل عنصر في المستعرض يشترك فيه كل مكوّن وصفوفه المتداخلة.",
+    "prefs.browser_indent_guides": "إظهار خطوط إرشاد المسافة البادئة",
+    "prefs.browser_indent_guides_note": "رسم خطوط عمودية خافتة بمحاذاة صفوف المستعرض المتداخلة أسفل سهم الطي لكل عنصر أب."
+  },
+  "de": {
+    "prefs.browser_color_tabs": "Farbstreifen anzeigen",
+    "prefs.browser_color_tabs_note": "Zeichnet einen farbigen senkrechten Streifen neben jedem Browser-Eintrag, den jede Komponente und ihre untergeordneten Zeilen teilen.",
+    "prefs.browser_indent_guides": "Einzugslinien anzeigen",
+    "prefs.browser_indent_guides_note": "Zeichnet dezente senkrechte Hilfslinien entlang verschachtelter Browser-Zeilen unter dem Aufklapppfeil jedes übergeordneten Elements."
+  },
+  "he": {
+    "prefs.browser_color_tabs": "הצג פסי צבע",
+    "prefs.browser_color_tabs_note": "מצייר פס אנכי צבעוני לצד כל פריט בעץ התכן, המשותף לכל רכיב ולשורות המקוננות שלו.",
+    "prefs.browser_indent_guides": "הצג קווי הנחיה להזחה",
+    "prefs.browser_indent_guides_note": "מצייר קווים אנכיים עדינים לאורך שורות מקוננות בעץ התכן מתחת לחץ הקיפול של כל הורה."
+  },
+  "ja": {
+    "prefs.browser_color_tabs": "カラータブを表示",
+    "prefs.browser_color_tabs_note": "ブラウザーの各項目の横に縦のカラータブを表示し、コンポーネントとその子行で同じ色を共有します。",
+    "prefs.browser_indent_guides": "インデントガイド線を表示",
+    "prefs.browser_indent_guides_note": "親の折りたたみ矢印の下から、入れ子になったブラウザー行に沿って薄い縦のガイド線を描画します。"
+  },
+  "ko": {
+    "prefs.browser_color_tabs": "색상 탭 표시",
+    "prefs.browser_color_tabs_note": "각 브라우저 항목 옆에 세로 색상 탭을 표시하여 컴포넌트와 그 하위 행이 같은 색상을 공유하도록 합니다.",
+    "prefs.browser_indent_guides": "들여쓰기 안내선 표시",
+    "prefs.browser_indent_guides_note": "각 상위 항목의 접기 화살표 아래로 중첩된 브라우저 행을 따라 옅은 세로 안내선을 그립니다."
+  },
+  "vi": {
+    "prefs.browser_color_tabs": "Hiển thị thanh màu",
+    "prefs.browser_color_tabs_note": "Vẽ một thanh dọc có màu bên cạnh mỗi mục trong Trình duyệt, dùng chung cho từng thành phần và các hàng con của nó.",
+    "prefs.browser_indent_guides": "Hiển thị đường dẫn thụt lề",
+    "prefs.browser_indent_guides_note": "Vẽ các đường dọc mờ dọc theo các hàng lồng nhau trong Trình duyệt ngay dưới mũi tên thu gọn của mục cha."
+  },
+  "zh": {
+    "prefs.browser_color_tabs": "显示颜色标签条",
+    "prefs.browser_color_tabs_note": "在每个浏览器项目旁绘制竖直颜色标签条，同一组件及其嵌套子行共享相同颜色。",
+    "prefs.browser_indent_guides": "显示缩进参考线",
+    "prefs.browser_indent_guides_note": "在每个父项折叠箭头下方，沿嵌套的浏览器行绘制浅色竖直参考线。"
+  }
+}

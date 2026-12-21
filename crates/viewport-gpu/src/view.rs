@@ -130,6 +130,23 @@ pub struct Material {
     pub turn: Option<[[f32; 3]; 2]>,
     /// The face is a sphere about `turn`'s point: its grooves are rings of latitude about the axis.
     pub sphere: bool,
+    /// A texture that follows a long face: its pattern in numbers (`strip_look` in
+    /// `viewport.wgsl`), drawn where the triangles carry their places on the face
+    /// ([`strip_value`]). It takes the rows of a PBR finish, so an entry has one or the other.
+    pub strip: Option<[f32; 12]>,
+}
+
+/// Steps a millimetre along a face is cut into in [`strip_value`].
+const STRIP_STEPS: f32 = 64.0;
+
+/// A corner's place on a long face as the word its vertex carries ([`TRI_VALUE_AT`]): `along` it
+/// in millimetres (21 bits, to 32 m) and `across` it, -1 to 1 (11 bits). `viewport.wgsl` reads it
+/// back (`strip_at`) where the corner's palette entry has a [`Material::strip`].
+pub fn strip_value([along, across]: [f32; 2]) -> u32 {
+    let s = (along * STRIP_STEPS).round().clamp(0.0, 2_097_151.0) as u32;
+    // at most 2046, so the word is never all ones ([`NO_VALUE`])
+    let x = ((across.clamp(-1.0, 1.0) + 1.0) * 1023.0).round() as u32;
+    s << 11 | x
 }
 
 /// Texel rows a palette row of materials takes in the material texture ([`Material::texels`]).
@@ -148,12 +165,17 @@ impl Material {
             two_sided: false,
             turn: None,
             sphere: false,
+            strip: None,
         }
     }
 
     /// Its texels in the material texture: base and flag, the optical parameters, then the turn
-    /// axis's point (w 1 when there is one) and direction.
+    /// axis's point (w 1 when there is one) and direction. With a strip's pattern: flag -1, then
+    /// the pattern's twelve numbers.
     fn texels(&self) -> [[f32; 4]; MATERIAL_TEXEL_ROWS as usize] {
+        if let Some([a, b, c, d, e, f, g, h, i, j, k, l]) = self.strip {
+            return [[0.0, 0.0, 0.0, -1.0], [a, b, c, d], [e, f, g, h], [i, j, k, l]];
+        }
         let [at, along] = self.turn.unwrap_or_default();
         [
             [self.base[0], self.base[1], self.base[2], if self.pbr { 1.0 } else { 0.0 }],
@@ -1351,6 +1373,11 @@ impl BlockBuilder {
         self.triangle_words(p, n, values.map(f32::to_bits), c, class);
     }
 
+    /// [`BlockBuilder::triangle`] with its corners' places on a long face ([`strip_value`]).
+    pub fn triangle_strip(&mut self, p: [[f32; 3]; 3], n: [[f32; 3]; 3], places: [u32; 3], c: PaletteIndex, class: TriClass) {
+        self.triangle_words(p, n, places, c, class);
+    }
+
     fn triangle_words(&mut self, p: [[f32; 3]; 3], n: [[f32; 3]; 3], values: [u32; 3], c: PaletteIndex, class: TriClass) {
         let at = u32::try_from(self.vertices.len() / TRI_SIZE).unwrap_or(u32::MAX);
         let mut record = [0u8; 3 * TRI_SIZE];
@@ -1458,6 +1485,10 @@ impl GpuScene {
     /// [`GpuScene::tri`] with a value ([`TRI_VALUE_AT`]), for a mesh coloured by its values.
     pub fn tri_value(&mut self, p: [f32; 3], n: [f32; 3], c: PaletteIndex, value: f32) {
         push_tri(&mut self.tris, p, n, c, value.to_bits());
+    }
+    /// [`GpuScene::tri`] with its place on a long face ([`strip_value`]).
+    pub fn tri_strip(&mut self, p: [f32; 3], n: [f32; 3], c: PaletteIndex, place: u32) {
+        push_tri(&mut self.tris, p, n, c, place);
     }
     /// [`GpuScene::open_tri`] with a value.
     pub fn open_tri_value(&mut self, p: [f32; 3], n: [f32; 3], c: PaletteIndex, value: f32) {
@@ -4323,10 +4354,11 @@ impl Renderer {
                     },
                     count: None,
                 },
-                // The palette's PBR materials (read with `textureLoad`, never filtered).
+                // The palette's PBR materials (read with `textureLoad`, never filtered); a strip's
+                // pattern is read per fragment.
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
-                    visibility: wgpu::ShaderStages::VERTEX,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: false },
                         view_dimension: wgpu::TextureViewDimension::D2,
@@ -7177,10 +7209,8 @@ mod tests {
         use super::*;
         let mut palette = Palette::with_stable(vec![[10, 20, 30, 255]]);
         // The finish entry 0 already has: the face's own finish is another one.
-        let held =
-            Material { base: [0.1, 0.1, 0.1], metallic: 0.0, roughness: 0.5, ior: 1.5, pbr: true, two_sided: false, turn: None, sphere: false };
-        let finish =
-            Material { base: [0.2, 0.3, 0.4], metallic: 1.0, roughness: 0.1, ior: 1.5, pbr: true, two_sided: false, turn: None, sphere: false };
+        let held = Material { base: [0.1, 0.1, 0.1], metallic: 0.0, roughness: 0.5, ior: 1.5, pbr: true, ..Material::default() };
+        let finish = Material { base: [0.2, 0.3, 0.4], metallic: 1.0, roughness: 0.1, ior: 1.5, pbr: true, ..Material::default() };
         palette.set_material(PaletteIndex(0), held);
         let before = palette.materials()[0];
         assert_ne!(before, finish, "the test writes another finish");
@@ -8965,8 +8995,7 @@ mod glass_tests {
             let mut b = BlockBuilder::default();
             // In z = 0, its normal away from the eye at +Z.
             b.triangle([[-20.0, -20.0, 0.0], [20.0, -20.0, 0.0], [0.0, 20.0, 0.0]], [[0.0, 0.0, -1.0]; 3], PaletteIndex(0), TriClass::Pbr);
-            let material =
-                Material { base: [0.6, 0.6, 0.6], metallic: 0.0, roughness: 0.6, ior: 1.5, pbr: true, two_sided, turn: None, sphere: false };
+            let material = Material { base: [0.6, 0.6, 0.6], metallic: 0.0, roughness: 0.6, ior: 1.5, pbr: true, two_sided, ..Material::default() };
             GpuScene {
                 palette: Arc::new(Palette::with_stable(vec![[150, 150, 150, 255]]).with_materials(vec![material])),
                 blocks: vec![SceneBlock { key: 3, bytes: b.freeze() }],
@@ -9000,6 +9029,69 @@ mod glass_tests {
         assert_eq!([3, 4, 5].map(|k| word(k, TRI_VALUE_AT)), [NO_VALUE; 3]);
     }
 
+    /// A long face's place along and across it goes to the vertex and back, and never reads as no
+    /// value.
+    #[test]
+    fn a_strip_place_survives_its_packing() {
+        for [along, across] in [[0.0, -1.0], [12.5, 0.0], [31_999.0, 1.0], [1e9, 7.0]] {
+            let word = strip_value([along, across]);
+            assert_ne!(word, NO_VALUE);
+            let (s, x) = ((word >> 11) as f32 / STRIP_STEPS, (word & 2047) as f32 / 1023.0 - 1.0);
+            assert!((s - along.min(2_097_151.0 / STRIP_STEPS)).abs() <= 1.0 / STRIP_STEPS, "{along}: {s}");
+            assert!((x - across.min(1.0)).abs() < 1e-3, "{across}: {x}");
+        }
+    }
+
+    /// W73: a face with a strip's pattern draws it: darker on a ripple's stop line, in its bands'
+    /// colour with bands; a triangle without places is drawn plain. Skipped without a GPU.
+    #[test]
+    fn a_strip_s_pattern_is_drawn_where_the_triangles_carry_their_places() {
+        let scene = |strip: Option<[f32; 12]>, places: bool| {
+            let p = [[-20.0, -20.0, 0.0], [20.0, -20.0, 0.0], [0.0, 20.0, 0.0]];
+            let mut b = BlockBuilder::default();
+            if places {
+                // the middle of the picture at 98.4 mm, 0.92 of the way through a 20 mm ripple
+                let at = [78.4, 118.4, 98.4].map(|s| strip_value([s, 0.0]));
+                b.triangle_strip(p, [[0.0, 0.0, 1.0]; 3], at, PaletteIndex(0), TriClass::Opaque);
+            } else {
+                b.triangle(p, [[0.0, 0.0, 1.0]; 3], PaletteIndex(0), TriClass::Opaque);
+            }
+            let material = Material { strip, ..Default::default() };
+            GpuScene {
+                palette: Arc::new(Palette::with_stable(vec![[47, 111, 191, 255]]).with_materials(vec![material])),
+                blocks: vec![SceneBlock { key: 3, bytes: b.freeze() }],
+                ..GpuScene::default()
+            }
+        };
+        let Some(plain) = middle_pixel(scene(None, false), false) else {
+            eprintln!("skipping: no GPU adapter");
+            return;
+        };
+        let pixel = |strip: [f32; 12], places: bool| middle_pixel(scene(Some(strip), places), false).unwrap_or_default();
+        let ripple = [1.0, 20.0, 0.0, 0.0, 0.0, 3.0, 1.0, 0.0, 0.0, 0.0, 0.35, 10.0];
+        let line = pixel(ripple, true);
+        assert!(line[2] + 20 < plain[2], "the stop line is darker: {line:?}, plain {plain:?}");
+        let red = 0xE0_20_20 as f32;
+        let bands = [7.0, red, red, red, red, red, red, red, 0.0, 0.0, 0.35, 10.0];
+        let banded = pixel(bands, true);
+        assert!(banded[0] > banded[2], "the middle takes the bands' colour: {banded:?}");
+        assert_eq!(pixel(bands, false), plain, "no places, no pattern");
+        // see-through and highlighted faces (a ghost preview, a lit bead) show it too
+        let lit = |places: bool| {
+            let mut sc = GpuScene::default();
+            let palette = Arc::make_mut(&mut sc.palette);
+            let slot = palette.own_entry([255, 214, 10, 150]).unwrap();
+            palette.set_material(slot, Material { strip: Some(ripple), ..Default::default() });
+            for (p, s) in [([-20.0, -20.0, 0.0], 78.4), ([20.0, -20.0, 0.0], 118.4), ([0.0, 20.0, 0.0], 98.4)] {
+                let place = if places { strip_value([s, 0.0]) } else { NO_VALUE };
+                sc.tri_strip(p, [0.0, 0.0, 1.0], slot, place);
+            }
+            middle_pixel(sc, false).unwrap_or_default()
+        };
+        let (with, without) = (lit(true), lit(false));
+        assert!(with[0] + 20 < without[0], "the stop line shows through: {with:?}, without {without:?}");
+    }
+
     /// A product scene whose PBR material changes (the same blocks, another material table)
     /// uploads the changed material rows and no geometry.
     #[test]
@@ -9023,6 +9115,7 @@ mod glass_tests {
             two_sided: false,
             turn: None,
             sphere: false,
+            strip: None,
         };
         let scene = |m: Material| GpuScene {
             palette: Arc::new(Palette::with_stable(vec![[180, 120, 70, 255]]).with_materials(vec![m])),

@@ -217,6 +217,11 @@ pub fn sdf_model(doc: &Document, definitions: &ModelState, world: &ModelState, o
         // The exact definition is weighed and moved where it is placed, as for URDF. Materials are
         // assigned to the definition, which every occurrence of its component shares.
         let (definition, at) = placed_from(definitions, b);
+        if !doc.adds_mass(b.definition_name()) {
+            // Left out of the mass (`body.mass`): drawn, and colliding as its mesh says.
+            out.bodies += 1;
+            continue;
+        }
         match crate::urdf::weigh_body(definitions, definition, &at, doc.density(b.definition_name())) {
             Ok(Some(mass)) => {
                 masses.push(mass);

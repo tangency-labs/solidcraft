@@ -60,6 +60,7 @@ use solidcraft_feature_sheet_metal::{
     Anchor, Bend, Corner, CornerRelief, Cut, Datum, Development, Fold, Joint, JointKind, Lap, Panel, Query, Relief, Rigid2, Rigid3, Rip, Sheet,
     Surface, Tail, ZoneEnds, curve_through, develop, fold, tear_slit,
 };
+use solidcraft_feature_sheet_metal::{DevelopError, JointRefusal, joint_words};
 use solidcraft_kernel::api::record::brep::Loop as Bounds;
 use solidcraft_kernel::api::record::brep::history::FaceOrigin;
 use solidcraft_kernel::{Body, FaceSurface, face_surface};
@@ -2942,7 +2943,32 @@ fn read_surfaces(
             }
         }
     }
-    let development = develop(&model, &made_anchors(&model, &places)).map_err(|e| DocError::Invalid(e.to_string()))?;
+    // A joint or panel the layout refuses is named by where it is on the body and by its faces,
+    // never by its index in the sheet (#33844).
+    let faces_of = |panels: &[usize]| -> Vec<String> {
+        panels.iter().filter_map(|i| order.get(*i)).filter_map(|f| face_names.get(*f)).map(|n| format!("`{n}`")).collect()
+    };
+    let development = develop(&model, &made_anchors(&model, &places)).map_err(|e| {
+        DocError::Invalid(match e {
+            DevelopError::Joint(j, why) => {
+                // A rip may part a panel from itself: its face is named once.
+                let mut panels: Vec<usize> = model.joints.get(j).map(|x| vec![x.a.panel, x.b.panel]).unwrap_or_default();
+                panels.dedup();
+                let point = edges.get(j).map(|p| at(*p)).or_else(|| {
+                    let f = panels.first().and_then(|i| order.get(*i))?;
+                    face_point(&q, *f).map(at)
+                });
+                refused_joint_words(point.as_deref(), &faces_of(&panels), why)
+            }
+            DevelopError::Panel(i, words) => {
+                let point = order.get(i).and_then(|f| face_point(&q, *f)).map_or_else(String::new, |p| format!(" at {}", at(p)));
+                let names = faces_of(&[i]).join(", ");
+                let names = if names.is_empty() { names } else { format!(" ({names})") };
+                format!("the panel from the face{point}{names}: {words}; skip that face to leave it out of the sheet")
+            }
+            e => e.to_string(),
+        })
+    })?;
     // A ring that closes lies flat as a tree of panels does (see `ring_closes`); one that doesn't
     // needs a rip.
     let open: Vec<_> = development.loops.iter().filter(|m| !ring_closes(m.distance, m.angle, tol)).collect();
@@ -3855,6 +3881,37 @@ fn highest<const N: usize>(keys: Vec<[f64; N]>, slack: impl Fn(usize, f64) -> f6
     left.last().map(|(at, _)| *at)
 }
 
+/// A refused joint in a user's terms (#33844): the edge at `point` (the middle of the body's
+/// edge the joint was read from) between `faces`, what is wrong, and what to change. A rip is an
+/// edge the sheet is cut open along; a bend or seam is laid out across its edge.
+fn refused_joint_words(point: Option<&str>, faces: &[String], why: JointRefusal) -> String {
+    let faces = match faces {
+        [] => String::new(),
+        [one] => format!(" on {one}"),
+        [rest @ .., last] => format!(" between {} and {last}", rest.join(", ")),
+    };
+    let edge = match point {
+        Some(p) => format!("the edge at {p}{faces}"),
+        None if !faces.is_empty() => format!("the edge{faces}"),
+        None => "an edge of the sheet".to_string(),
+    };
+    let rip = matches!(
+        why,
+        JointRefusal::RipPoints
+            | JointRefusal::RipNotFinite
+            | JointRefusal::RipLap
+            | JointRefusal::RipOffSurface
+            | JointRefusal::RipOffOutline
+            | JointRefusal::RipAgainstOutline
+    );
+    let (what, todo) = if rip {
+        ("can't be cut open", "pick it as a bend, or skip one of the faces beside it")
+    } else {
+        ("can't be laid flat", "skip one of the faces beside it")
+    };
+    format!("{edge} {what}: {}. To convert the body, {todo}", joint_words(why))
+}
+
 /// A point of face `f`: halfway along the first edge of its outer loop.
 fn face_point(q: &Query, f: usize) -> Option<Vec3> {
     let loops = q.face_loops(f)?;
@@ -4418,7 +4475,10 @@ pub enum PanelMade {
     /// the order the pieces start along its line: its faces are pieces of `from`'s, whose chart it
     /// keeps.
     Fold { feature: u64, from: String, place: usize },
-    /// A panel Convert made from face `face` of the body it converted.
+    /// A panel Convert made from face `face` of the body it converted: the face's place in that
+    /// body as the conversion read it, which names the panel's faces after that face's while it
+    /// converts. The panel's key holds the face's name, never this place (see
+    /// [`SurfaceSheet::converted`]).
     Converted { feature: u64, face: usize },
 }
 
@@ -4751,13 +4811,19 @@ impl SurfaceSheet {
     }
 
     /// A converted body's sheet as the model keeps it, for the body `body` under the rule `rule`,
-    /// and its folded solid. `feature` is the Convert: each panel's key is its and the face of the
-    /// body the panel was (see [`PanelMade::Converted`]).
-    pub fn converted(body: &str, rule: &str, c: &SurfaceConversion, feature: u64) -> Result<(SurfaceSheet, Body)> {
+    /// and its folded solid. `feature` is the Convert, and `names` the model's names for the faces
+    /// of the body it converted, by their places in it: each panel's key is the Convert's and the
+    /// name of the face the panel was (`F2/F1:+z`), never the face's place in the body, which an
+    /// edit before the Convert can change (#7990; see [`PanelMade::Converted`]).
+    pub fn converted(body: &str, rule: &str, c: &SurfaceConversion, feature: u64, names: &[String]) -> Result<(SurfaceSheet, Body)> {
         let mut recipes = Vec::with_capacity(c.sheet.panels.len());
         let mut keyed = c.sheet.clone();
         for (panel, face) in keyed.panels.iter_mut().zip(&c.faces) {
-            panel.name = format!("F{feature}/face{face}");
+            let name = names
+                .get(*face)
+                .filter(|n| !n.is_empty())
+                .ok_or_else(|| DocError::Invalid(format!("a face of `{body}` has no name to key its panel by")))?;
+            panel.name = format!("F{feature}/{name}");
             recipes.push((panel.name.clone(), PanelMade::Converted { feature, face: *face }));
         }
         // The flat lies where the conversion's development laid it out (see `made_flat`).
@@ -5960,6 +6026,36 @@ impl SurfaceSheet {
 
 #[cfg(test)]
 mod tests {
+    /// A convert refused at a joint names the edge by its point and faces and says what to do,
+    /// never the joint's index in the sheet (#33844: "joint 69: a rip's edge runs against its
+    /// panel's outline").
+    #[test]
+    fn a_refused_joint_is_named_by_its_edge_and_faces() {
+        use solidcraft_feature_sheet_metal::{DevelopError, JointRefusal};
+        let old = DevelopError::Joint(69, JointRefusal::RipAgainstOutline).to_string();
+        assert_eq!(old, "joint 69: a rip's edge runs against its panel's outline");
+        let said = super::refused_joint_words(
+            Some("(100.000, 0.000, 20.000)"),
+            &["`F1:end`".to_string(), "`F2:side`".to_string()],
+            JointRefusal::RipAgainstOutline,
+        );
+        assert_eq!(
+            said,
+            "the edge at (100.000, 0.000, 20.000) between `F1:end` and `F2:side` can't be cut open: a rip's edge runs against its \
+             panel's outline. To convert the body, pick it as a bend, or skip one of the faces beside it"
+        );
+        assert!(!said.contains("joint"), "{said}");
+        let bend = super::refused_joint_words(Some("(1.000, 2.000, 3.000)"), &[], JointRefusal::BendRange);
+        assert!(
+            bend.starts_with("the edge at (1.000, 2.000, 3.000) can't be laid flat: ") && bend.ends_with("skip one of the faces beside it"),
+            "{bend}"
+        );
+        let nowhere = super::refused_joint_words(None, &[], JointRefusal::RipOffOutline);
+        let one = super::refused_joint_words(None, &["`F3`".to_string()], JointRefusal::RipOffOutline);
+        assert!(one.starts_with("the edge on `F3` can't be cut open"), "{one}");
+        assert!(nowhere.starts_with("an edge of the sheet can't be cut open"), "{nowhere}");
+    }
+
     #[test]
     fn the_highest_key_is_the_same_in_any_order() {
         // Each is within the slack of its neighbour on the first value, the ends are not.
@@ -6106,7 +6202,8 @@ mod tests {
             let pick = Vec3::new(45.0 * mid.det_cos(), 45.0 * mid.det_sin(), 20.0);
             let conv = convert_surfaces(&mb, &|_| Ok(rule), &[], SheetFaces::Sheet { face: Some(pick), skip: &[] }, &[], false, &IDENTITY)
                 .unwrap_or_else(|e| panic!("convert_surfaces {deg}°: {e}"));
-            let (sheet, solid) = SurfaceSheet::converted("Cone", "T1", &conv, 1).unwrap_or_else(|e| panic!("converted {deg}°: {e}"));
+            let (sheet, solid) =
+                SurfaceSheet::converted("Cone", "T1", &conv, 1, &crate::naming::face_names(&mb)).unwrap_or_else(|e| panic!("converted {deg}°: {e}"));
             assert!(solid.validity().is_empty(), "{deg}°: {:?}", solid.validity());
             let vol = solidcraft_kernel::measure(&solid).unwrap().volume;
             let expected = 50.0 * 44.6 * rad;
@@ -6134,8 +6231,8 @@ mod tests {
             let mb = ModelBody::new("ConeSheet".into(), surface, 2);
             let conv = convert_surfaces(&mb, &|_| Ok(rule), &[], SheetFaces::AllBut(&[]), &[], outward, &IDENTITY)
                 .unwrap_or_else(|e| panic!("convert sheet {deg}° outward={outward}: {e}"));
-            let (sheet, solid) =
-                SurfaceSheet::converted("ConeSheet", "T1", &conv, 2).unwrap_or_else(|e| panic!("converted sheet {deg}° outward={outward}: {e}"));
+            let (sheet, solid) = SurfaceSheet::converted("ConeSheet", "T1", &conv, 2, &crate::naming::face_names(&mb))
+                .unwrap_or_else(|e| panic!("converted sheet {deg}° outward={outward}: {e}"));
             assert!(solid.validity().is_empty(), "sheet {deg}° outward={outward}: {:?}", solid.validity());
             assert_eq!(sheet.regions.len(), 1, "sheet {deg}° outward={outward}: expected 1 flat region");
         }
@@ -6201,7 +6298,7 @@ mod tests {
         assert!((recognized.thickness - 2.0).abs() < 1e-9);
         assert_eq!(recognized.sheet.panels.len(), 2);
         assert_eq!(recognized.sheet.joints.len(), 1);
-        let (rec_sheet, rec_solid) = SurfaceSheet::converted("Bracket", "T1", &recognized, 1).unwrap();
+        let (rec_sheet, rec_solid) = SurfaceSheet::converted("Bracket", "T1", &recognized, 1, &crate::naming::face_names(&mb)).unwrap();
         assert!(rec_solid.validity().is_empty(), "{:?}", rec_solid.validity());
         assert_eq!(rec_sheet.regions.len(), 1);
         assert_eq!(rec_sheet.regions[0].holes.len(), 6);
@@ -6217,7 +6314,7 @@ mod tests {
         let converted = convert_surfaces(&mb, &|_| Ok(rule), &bend_pick, SheetFaces::Picked(&picked_faces), &[], false, &IDENTITY).unwrap();
         assert_eq!(converted.sheet.panels.len(), 2);
         assert_eq!(converted.sheet.joints.len(), 1);
-        let (conv_sheet, conv_solid) = SurfaceSheet::converted("Bracket", "T1", &converted, 2).unwrap();
+        let (conv_sheet, conv_solid) = SurfaceSheet::converted("Bracket", "T1", &converted, 2, &crate::naming::face_names(&mb)).unwrap();
         assert!(conv_solid.validity().is_empty(), "{:?}", conv_solid.validity());
         assert_eq!(conv_sheet.regions.len(), 1);
         assert_eq!(conv_sheet.regions[0].holes.len(), 6);

@@ -63,8 +63,6 @@ macro_rules! design_preferences {
             exports_folder: String = String::new(), PAGE_DESIGN;
             /// Fit tolerance for new interactive Forms; saved features retain their tolerance.
             forms_cad_tolerance: f64 = 0.05, PAGE_DESIGN, accept(0.000001..=1.0);
-            /// Focus the Form editor on sculpting controls and the active insertion tool.
-            forms_compact_editor: bool = false, PAGE_DESIGN => check_tr("prefs.forms_compact_editor");
             /// Show submitted Form transforms and their request status beside the viewport.
             forms_drag_feedback: bool = true, PAGE_DESIGN => check_tr("prefs.forms_drag_feedback");
             /// Use qualified native CAD faces for Form clicks on desktop.

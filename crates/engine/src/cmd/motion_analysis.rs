@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 use solidcraft_doc::motion::MotionStudy;
 use solidcraft_doc::{Document, FeatureKind, apply_point};
 
-use super::contact_sweep::{ContactGeometry, MemberKey};
+use super::contact_sweep::{ContactGeometry, MemberKey, TOO_FINELY_MESHED};
 use super::{drive_with_contact, joint_id, keyed, occurrences_with_root, path_world, study_index, traced_point, values_at};
 use crate::cmd::joints::{active_joint_values, occurrence_id};
 use crate::params::{bad, bool_, num};
@@ -405,6 +405,8 @@ pub(super) fn checked_pairs(s: &Session, p: &Value, cmd: &str) -> Result<Contact
         (None, false) => everything(),
     };
     let mut geometry = ContactGeometry::of_sets(s, &sets).map_err(|e| match e {
+        // Already says what to change on the body it names.
+        EngineError::BadParams { msg, .. } if msg.contains(TOO_FINELY_MESHED) => bad(cmd, msg),
         EngineError::BadParams { msg, .. } => bad(cmd, format!("{msg} (check fewer parts: list the `occurrences`)")),
         e => e,
     })?;
@@ -473,7 +475,7 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
 /// the time is looked at before each sample, so the last one may run past it (#7855).
 /// Leaves out of `geometry` the pairs of bodies declared intended in `s` (for the session, or saved
 /// in the design, #32248), and returns them as the reply lists them.
-fn set_aside_intended(s: &Session, geometry: &mut ContactGeometry) -> Vec<DeclaredPair> {
+pub(super) fn set_aside_intended(s: &Session, geometry: &mut ContactGeometry) -> Vec<DeclaredPair> {
     let declared = crate::cmd::interference::Declared::new(s);
     let st = s.model.state();
     let world = |name: &str, path: &[u64]| {

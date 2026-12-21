@@ -308,6 +308,11 @@ pub(crate) const DIAMETER_SIGN: &str = "Ø";
 /// model annotations and drawing dimensions share (RFC 0025, §4.3), saved as drawings always saved it.
 pub use solidcraft_sketch::DimensionTolerance;
 
+/// What a dimension is beside its value (#23559): a normal one, an auxiliary (reference) one, its
+/// text in parentheses, or an exact (basic) one, its text in a box; the one type sketch dimensions
+/// use. Auxiliary and exact dimensions take no tolerance.
+pub use solidcraft_sketch::DimensionRole;
+
 /// One dimension of a drawing.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -339,6 +344,9 @@ pub struct Dimension {
     /// Tolerance or ISO 286 fit code on this dimension.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tolerance: Option<DimensionTolerance>,
+    /// Normal, auxiliary (in parentheses) or exact (boxed); a chain or a set is always normal.
+    #[serde(default, skip_serializing_if = "DimensionRole::is_normal")]
+    pub role: DimensionRole,
     /// What it last read (model millimetres, or radians for an angle), as of the last save.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_good: Option<f64>,
@@ -571,6 +579,7 @@ impl Drawing {
                 let instead = || "a chain shows its members' numbers, never a text instead".into();
                 require(d.override_text.is_none(), instead)?;
                 require(d.tolerance.is_none(), || "a chain shows its members' numbers, never a tolerance".into())?;
+                require(d.role.is_normal(), || "a chain's members are normal dimensions, never auxiliary or exact".into())?;
             }
             DimensionKind::Baseline { origin, targets, direction } | DimensionKind::Ordinate { origin, targets, direction } => {
                 d.kind.set().map_or(Ok(()), |set| check_set_targets(set, targets.len()))?;
@@ -579,6 +588,7 @@ impl Drawing {
                 let instead = || "a set shows each target's number, never a text instead".into();
                 require(d.override_text.is_none(), instead)?;
                 require(d.tolerance.is_none(), || "a set shows each target's number, never a tolerance".into())?;
+                require(d.role.is_normal(), || "a set's numbers are normal dimensions, never auxiliary or exact".into())?;
             }
             DimensionKind::Cylinder { face } | DimensionKind::Sphere { face } | DimensionKind::Cone { face } | DimensionKind::Torus { face } => {
                 check_face(face)?
@@ -637,9 +647,7 @@ impl Drawing {
         require(d.from_model.as_ref().is_none_or(name_fits), || {
             format!("the model dimension it shows is named in 1 to {MAX_MODEL_NAME_BYTES} bytes, without control characters")
         })?;
-        if let Some(tolerance) = &d.tolerance {
-            tolerance.validate(d.kind.is_angle()).map_err(DocError::Invalid)?;
-        }
+        solidcraft_sketch::tolerance::check_annotation(d.role, d.tolerance.as_ref(), None, d.kind.is_angle()).map_err(DocError::Invalid)?;
         match &d.override_text {
             Some(text) => {
                 require(!text.is_empty() && text.len() <= MAX_TEXT_BYTES, || {
@@ -2096,7 +2104,7 @@ impl<'a> Lookup<'a> {
         let (text, tolerance, warnings) = resolve_display(d, measured, label, number.as_deref(), units, format);
         Resolved {
             status,
-            text,
+            text: text.map(|text| in_role(d.role, text)),
             number,
             label,
             tolerance,
@@ -3285,6 +3293,15 @@ fn split_single_value_template(text: &str) -> Option<(String, String)> {
             .collect()
     };
     Some((collect(&pieces[..pos]), collect(&pieces[pos + 1..])))
+}
+
+/// `text` as a dimension in `role` shows it: an auxiliary one in parentheses (ISO 129-1); an exact
+/// one's box is drawn round it on paper.
+pub fn in_role(role: DimensionRole, text: String) -> String {
+    match role {
+        DimensionRole::Auxiliary => format!("({text})"),
+        DimensionRole::Normal | DimensionRole::Exact => text,
+    }
 }
 
 /// Formats `d`'s displayed text, optional structured ISO 129-1 tolerance layout, and any warnings

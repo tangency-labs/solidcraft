@@ -1456,6 +1456,33 @@ fn rail_end_guesses(
         .chain(defaults.iter().skip(skip).copied())
 }
 
+/// The rail's point of `tsect`, the section where geometry `g`'s rail `rail_index` ends, on the
+/// rail's base surface.
+///
+/// Not upstream (WR-630; the fork's tangency-labs/smlib@3f22e97): on the base surface
+/// continued, as the solve found it (over the surface's extended domain). Clamped to the
+/// surface's own domain, a rail meeting a side edge's line just past the edge's end (a cliff
+/// overflow) was placed on the edge's end vertex instead.
+///
+/// # Errors
+///
+/// Without the rail's offset surface; those of the evaluation.
+fn rail_surface_point(
+    fb: &FilletBrep,
+    k: &Kernel,
+    solvers: &RailSolvers<'_>,
+    g: FilletGeomId,
+    rail_index: usize,
+    tsect: &TsectPnt,
+) -> Result<Point3> {
+    let uv = tsect.uv_pos(srf(rail_index, OP_RAIL_EU)?);
+    let base = solvers
+        .offset_surface(fb, g, rail_index)?
+        .ok_or_else(|| missing_set_up(OP_RAIL_EU, FilletSetUp::RailOffsetSurface))?
+        .base_surface();
+    with_out_of_bounds_enabled_in_place(base, || base.evaluate_point(k, uv))
+}
+
 /// Where the rolling ball in the normal section at the vertex touches one support.
 /// The end topology also needs this point to size a continuation along a tangent seam.
 pub(crate) fn corner_section_contact(
@@ -4415,16 +4442,32 @@ impl FilletBrep {
             // vertex stays as any pass takes it.
             // Not upstream (#23834): nor is one found there where the end face runs on
             // tangentially past that far end into a face H (a rib's side into the fillet at its
-            // foot): it is looked for on the edge between the rail's face and H (below).
+            // foot): it is looked for on the edge between the rail's face and H (below). A
+            // side edge with no line to continue on holds the solve at that far end, which it
+            // takes within its tolerance: a rail that misses the end by more than the corner's
+            // runs past it there too.
             if found && !is_closed {
                 let slack = EFF_ZERO * (1.0 + ivl.length());
                 let far_is_max = edge::start_vertex(target, side_edge)? == cp_vertex;
-                let past_far = if far_is_max {
-                    edgeuse_parameter > ivl.max() + slack
+                let (past_far, at_far) = if far_is_max {
+                    (
+                        edgeuse_parameter > ivl.max() + slack,
+                        edgeuse_parameter >= ivl.max() - slack,
+                    )
                 } else {
-                    edgeuse_parameter < ivl.min() - slack
+                    (
+                        edgeuse_parameter < ivl.min() - slack,
+                        edgeuse_parameter <= ivl.min() + slack,
+                    )
                 };
-                if past_far {
+                let misses_far = !past_far && at_far && {
+                    let on_rail = rail_surface_point(self, k, solvers, g1, rail_index, &tsect1)?;
+                    let end = edge::curve(target, side_edge)?
+                        .ok_or_else(|| edge_without_curve(OP, side_edge))?
+                        .evaluate_point(k, if far_is_max { ivl.max() } else { ivl.min() })?;
+                    on_rail.distance(end) > corners.corner(corner)?.approx_tol_3d
+                };
+                if past_far || misses_far {
                     let far = if far_is_max {
                         edge::end_vertex(target, side_edge)?
                     } else {
@@ -4444,7 +4487,7 @@ impl FilletBrep {
                         }
                         _ => false,
                     };
-                    if corners.corner(corner)?.roll_over || runs_on {
+                    if (past_far && corners.corner(corner)?.roll_over) || runs_on {
                         found = false;
                     }
                 }
@@ -4570,17 +4613,7 @@ impl FilletBrep {
             }
 
             // force solution to lie on SideEdge->Curve: the rail/base surface point
-            let uv = tsect1.uv_pos(srf(rail_index, OP)?);
-            let base = solvers
-                .offset_surface(self, g1, rail_index)?
-                .ok_or_else(|| missing_set_up(OP, FilletSetUp::RailOffsetSurface))?
-                .base_surface();
-            // Not upstream (WR-630;
-            // the fork's tangency-labs/smlib@3f22e97): on the base surface continued, as
-            // the solve found it (over the surface's extended domain). Clamped to the
-            // surface's own domain, a rail meeting a side edge's line just past the
-            // edge's end (a cliff overflow) was placed on the edge's end vertex instead.
-            let pnt = with_out_of_bounds_enabled_in_place(base, || base.evaluate_point(k, uv))?;
+            let pnt = rail_surface_point(self, k, solvers, g1, rail_index, &tsect1)?;
 
             // project it onto the side edge's curve
             let side_e =

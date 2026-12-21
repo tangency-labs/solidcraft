@@ -646,9 +646,25 @@ fn piece_segs(piece: &PlanarPiece, exact: bool) -> Option<Vec<Seg2>> {
     }
 }
 
-/// `region` through the paper map `map`.
+/// `region` through the paper map `map`, flattening any arc whose centre or radius lies past the
+/// paper scene's coordinate bound into chords (#34580).
 fn similar(region: &Region2, map: &Similarity2) -> Region2 {
-    let ring = |l: &Loop2| Loop2 { segs: l.segs.iter().map(|s| s.similar(map)).collect() };
+    let ring = |l: &Loop2| Loop2 {
+        segs: l
+            .segs
+            .iter()
+            .flat_map(|s| {
+                let s = s.similar(map);
+                if super::lines::paper_arc_fits(&s) {
+                    vec![s]
+                } else {
+                    let mut chords = Vec::new();
+                    super::lines::flatten_paper_arc(s, OUTLINE_MM, &mut chords);
+                    chords
+                }
+            })
+            .collect(),
+    };
     Region2 { outer: ring(&region.outer), holes: region.holes.iter().map(ring).collect() }
 }
 

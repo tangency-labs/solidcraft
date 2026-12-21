@@ -2845,3 +2845,45 @@ mod threads {
         assert!(!plain_of(&s, "Tube"), "thin threaded tube");
     }
 }
+
+/// A converted sheet's panels are keyed by the model's names for the faces they were, never by
+/// the faces' places in the body (#7990): Convert's panel from the top of the box `F1` is
+/// `F3/F1:+z` with the hole `F2` drilled through the box before it, and still `F3/F1:+z` with the
+/// hole suppressed, which gives the box other faces.
+#[test]
+fn a_converted_sheets_panel_keeps_its_key_when_the_body_before_changes_its_faces() {
+    let mut s = Session::default();
+    rule(&mut s, "T", 2.0, 0.44, 2.0, 0.5);
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 2, "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [50, 30, 2], "diameter": 4, "name": "Drill"}));
+    run(&mut s, "sheet.convert", json!({"body": "Plate", "face": [20, 20, 2], "name": "Convert"}));
+    let keys = |s: &Session| -> Vec<String> {
+        s.model.state().surface_sheets.iter().flat_map(|sk| sk.sheet.panels.iter().map(|p| p.name.clone())).collect()
+    };
+    assert_eq!(keys(&s), ["F3/F1:+z"]);
+    run(&mut s, "timeline.suppress", json!({"feature": "Drill", "suppressed": true}));
+    assert_eq!(keys(&s), ["F3/F1:+z"]);
+}
+
+/// `sheet-converted-keys-0.66.0.sc`, saved by 0.66.0: the box `F1` converted by `F2` from its top
+/// face, the flange `F3` on its front edge, and a hole cut from a sketch on the sheet's top face.
+/// 0.66.0 keyed the converted panel by the face's place in the box (`F2/face0`). Opened, as saved
+/// and with its results at this build's numbers (where only the salt rebuilds it), the sheet
+/// rebuilds with the key the face's name gives (`F2/F1:+z`), and the flange's panel is keyed on
+/// it. The model names the sheet's faces, and not from its keys, so the sketch stays on its face,
+/// the hole where it was and the body the same, 15285.929 mm³, and nothing is said.
+#[test]
+fn a_converted_sheet_saved_by_0_66_0_rebuilds_with_its_panels_keyed_by_face_name() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-converted-keys-0.66.0.sc");
+    let dir = tempfile::tempdir().unwrap();
+    for file in [path.clone(), crate::tests::retagged(&path, dir.path())] {
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": file.to_string_lossy()}));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(!said.contains("came out differently") && !said.contains("attach"), "{file:?}: {said:?}");
+        let keys: Vec<String> = s.model.state().surface_sheets.iter().flat_map(|sk| sk.sheet.panels.iter().map(|p| p.name.clone())).collect();
+        assert_eq!(keys.first().map(String::as_str), Some("F2/F1:+z"), "{file:?}: {keys:?}");
+        assert!(keys.len() == 2 && keys.iter().skip(1).all(|k| k.starts_with("F3/F2/F1:+z/")), "{file:?}: {keys:?}");
+        assert!((volume(&mut s) - 15285.929).abs() < 0.01, "{file:?}: {}", volume(&mut s));
+    }
+}

@@ -40,6 +40,10 @@ kernel. I want high cohesion and low coupling:
   (`solidcore-numerics`, `solidcore-geom`, `solidcore-nurbs`) and `cad-values` (§3). A CI check
   enforces it (`xtask/kernel-coupling.txt`, checked by `cargo xtask layers`). The list only
   shrinks: when you remove uses, `cargo xtask layers --kernel-coupling-shrink` updates it.
+  Kernel work kept inside an open maths crate is still the kernel's: T-splines
+  (`solidcore_nurbs::tspline`) are reached through `solidcraft_kernel::tspline`, kernel-api's
+  `TSplines` family, so another kernel can answer or refuse them. `cargo xtask layers` fails on an
+  app crate naming such a module (`xtask/src/kernel_modules.rs`).
 - **All geometry maths goes in solidcore,** in every app crate, feature crates included. App code
   calls a kernel operation through `kernel-api`, or a maths function in one of solidcore's open
   crates; it does not write its own.

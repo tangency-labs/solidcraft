@@ -2961,8 +2961,16 @@ fn sampled_trim_raise_distance(
         Ok(lowered_covers_rounding(b, e, need, zone)?
             && sampled_other_trims_gap(k, b, eu)?.is_some_and(|gap| 2.0 * gap <= zone))
     };
+    let record_limit = crate::curve::from_parameters::MAX_TOLERANCE;
+    let record_zone_limit = crate::curve::from_parameters::zone_tolerance(record_limit);
     let distance = if seen > upstream {
-        if !within_edge_tolerance_limit(b, need) {
+        // (a raise the B-rep check refuses, or one that takes a recordable edge past what the
+        // record holds, is never taken on a sample: the proof decides, which keeps upstream's
+        // raise where it does not enclose the trim, as midway through an offset where a trim
+        // already lies on the moved face and its edge's curve does not yet)
+        if !within_edge_tolerance_limit(b, need)
+            || (tol <= record_zone_limit && need > record_zone_limit)
+        {
             return Ok(None);
         }
         seen
@@ -2971,8 +2979,6 @@ fn sampled_trim_raise_distance(
     } else {
         upstream
     };
-    let record_limit = crate::curve::from_parameters::MAX_TOLERANCE;
-    let record_zone_limit = crate::curve::from_parameters::zone_tolerance(record_limit);
     if tol > record_zone_limit || 2.0 * distance <= record_zone_limit {
         return Ok(Some(distance));
     }
@@ -6476,12 +6482,58 @@ mod tests {
         );
     }
 
+    /// "Certify geometry" off: a raise the sample would take past the record's 1 mm limit
+    /// (twice the sampled gap past its zone limit, on an edge within it) is left to the proof,
+    /// which keeps upstream's raise where it does not enclose the trim. (NIST `ctc_01`'s face 0
+    /// offset by 2 mm: trims already on the moved face, 2 mm from their edges' curves, which
+    /// the offset moves later, raised the edges to 4 mm and the body could not be read back.)
+    #[test]
+    fn with_certify_off_a_raise_past_the_record_s_limit_is_left_to_the_proof() {
+        let (mut k, mut b, edges) = sphere_edges(Point3::new(0.0, 0.0, 0.0));
+        // a body tolerance of 1e-2 lets the B-rep check take raises up to 10, past the record's
+        // zone limit of 0.5
+        crate::topology::brep::p2::set_tolerance(&k, &mut b, 1e-2, true, true).unwrap();
+        let (e, eu, trim) = edges.first().cloned().expect("a sphere edge");
+        let tol = b.edge(e).unwrap().tolerance;
+        let zone_limit = crate::curve::from_parameters::zone_tolerance(
+            crate::curve::from_parameters::MAX_TOLERANCE,
+        );
+        assert!(tol <= zone_limit);
+        // (the smallest shift `2^i 1e-10` along u that leaves the trim more than half the zone
+        // limit away: twice that is past it, and within the check's limit)
+        let shifted = std::iter::successors(Some(1e-10_f64), |du| Some(2.0 * du))
+            .take(60)
+            .map(|du| {
+                let mut moved = trim.clone_for_evaluation().unwrap();
+                let mut p = Axis2Placement::IDENTITY;
+                p.translate(Vec3::new(du, 0.0, 0.0));
+                moved.transform(&k, &p, None).unwrap();
+                moved
+            })
+            .find(|moved| {
+                super::sampled_trim_gap(&k, &b, eu, moved)
+                    .unwrap()
+                    .is_some_and(|seen| 2.0 * seen > zone_limit)
+            })
+            .expect("a shift past half the record's zone limit");
+        let seen = super::sampled_trim_gap(&k, &b, eu, &shifted)
+            .unwrap()
+            .unwrap();
+        assert!(within_edge_tolerance_limit(&b, 2.0 * seen));
+        let proved = trim_raise_distance(&k, &mut b, eu, &shifted, 0.6 * tol).unwrap();
+        k.certify_geometry = false;
+        let raise = trim_raise_distance(&k, &mut b, eu, &shifted, 0.6 * tol).unwrap();
+        assert_eq!(
+            raise, proved,
+            "raised by {raise:e} where the proof raises by {proved:e} (seen {seen:e})"
+        );
+    }
+
     /// "Certify geometry" off: a trim whose image runs along its edge's curve but stops short of
     /// the curve's end (its parameters stretched over the edge's interval) is seen on the curve
     /// all along and off it only at that end. It raises the edge as the proof does, not by twice
     /// the end gap: the sampled raise is left to the proof there. (NIST `ctc_01`'s face 0 offset by
-    /// 2 mm raised sixteen edges to 4 mm this way, mid-offset, where the proof keeps upstream's
-    /// raise, and the body came back with an edge past the record's 1 mm.)
+    /// 2 mm raised edges by such slips, mid-offset, where the proof keeps upstream's raise.)
     #[test]
     fn with_certify_off_a_trim_short_of_its_edge_s_end_is_raised_as_the_proof_raises_it() {
         let (mut k, mut b, edges) = sphere_edges(Point3::new(0.0, 0.0, 0.0));

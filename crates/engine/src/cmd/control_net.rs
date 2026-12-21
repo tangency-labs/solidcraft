@@ -40,7 +40,8 @@ pub static COMMANDS: &[CommandSpec] = &[
              periodic {u,v}, domain {u,v: [start, end]}, control_points[i][j] (i the u index, j the v index; mm), \
              weights (laid out as control_points; null unless rational), ties ([[i,j]…] groups of points that are one \
              point) and editable {ok, reason?: trimmed|periodic|unclamped}. A face on a plane, an analytic surface, a \
-             blend or a sweep has no control net and is refused, naming its surface",
+             blend or a sweep has no control net and is refused, naming its surface; edit?: true reads the net \
+             surface.edit_face moves instead, an analytic face's exact NURBS form (same_sense null)",
         ),
     CommandSpec::new("inspect.control_net_check", "Check Control Net", crate::checked!("inspect.control_net_check", check_net))
         .icon("spline_cv")
@@ -275,7 +276,8 @@ fn read_net(s: &mut Session, p: &Value) -> Result<Value> {
                 .ok_or_else(|| bad(cmd, format!("`{}` has no body of its own to read in its component's frame", b.name)))?
         }
     };
-    let net = crate::kernel::nets::face_net(&read_from.body, index, MAX_NET_POINTS).map_err(|r| refused(cmd, &r))?;
+    let read = if p.get("edit").and_then(Value::as_bool) == Some(true) { crate::kernel::nets::edit_net } else { crate::kernel::nets::face_net };
+    let net = read(&read_from.body, index, MAX_NET_POINTS).map_err(|r| refused(cmd, &r))?;
     let reply = net_reply(b.name.clone(), index, face_name(b, index), frame, net);
     serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
 }

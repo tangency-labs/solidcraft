@@ -69,6 +69,8 @@ pub struct Remote {
 struct OptionalCapabilities {
     plugin_tools: bool,
     body_labels: bool,
+    /// `ui.render` takes `isolate`, `hide` and `opacity` for that one picture.
+    picture_shown: bool,
 }
 
 /// Whether `method` with `params` is a lightweight metadata/status read-only query that may run on
@@ -198,6 +200,11 @@ impl Remote {
         if body_labels && !self.optional_capabilities()?.body_labels {
             return Err(CallError::Refused(super::BODY_LABELS_NOT_ADVERTISED.into()));
         }
+        // An older app ignores them and would draw what the design shows.
+        let picture_shown = method == "ui.render" && solidcraft_engine::view::picture_shown_asked(&params);
+        if picture_shown && !self.optional_capabilities()?.picture_shown {
+            return Err(CallError::Refused(super::PICTURE_SHOWN_NOT_ADVERTISED.into()));
+        }
         let read_timeout = (method == "assistant.wait").then(|| {
             let wait_ms = params.get("timeout_ms").and_then(Value::as_u64).unwrap_or(DEFAULT_ASSISTANT_WAIT_MS).min(MAX_ASSISTANT_WAIT_MS);
             Duration::from_millis(wait_ms.saturating_add(ASSISTANT_WAIT_MARGIN_MS))
@@ -220,7 +227,8 @@ impl Remote {
             read_only,
             params: Self::scoped(params),
         };
-        let reply = if body_labels {
+        // Sent on the connection whose app said it takes them, never on a new one to another app.
+        let reply = if body_labels || picture_shown {
             self.conn.exchange_on_current(request, retry_busy)?
         } else {
             self.conn.exchange_with_timeout(request, retry_busy, read_timeout)?
@@ -380,6 +388,9 @@ impl Remote {
             Ok(c) => OptionalCapabilities {
                 plugin_tools: c["plugin_tools"] == true,
                 body_labels: c["screenshot_labels"].as_array().is_some_and(|labels| labels.iter().any(|label| label == "bodies")),
+                picture_shown: c["screenshot_shown"]
+                    .as_array()
+                    .is_some_and(|keys| solidcraft_engine::view::PICTURE_SHOWN_KEYS.iter().all(|k| keys.iter().any(|key| key == k))),
             },
             Err(CallError::Refused(e)) if e.starts_with("unknown method") => OptionalCapabilities::default(),
             Err(e) => return Err(e),

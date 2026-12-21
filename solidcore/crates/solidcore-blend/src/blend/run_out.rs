@@ -24,6 +24,12 @@
 //! it, the prisms cut together from the part as it was ([`RunOut::cut_together`]): the mitre of
 //! the chain's blends is the union of what their prisms take off.
 //!
+//! [`plan_past_narrow_side`] plans a convex round wider than a flat face beside its edge whose
+//! far edge is concave (the side of a low step, the face beyond it the floor the step stands
+//! on): the round keeps that far edge, the ball touching it and tangent to the edge's other face
+//! ([`RunOutSection::PastSide`] ending at the far edge), or with the far edge rolled past, is
+//! trimmed at its crease with the floor's plane carried on under the step.
+//!
 //! A concave edge's fill ends where the faces at the edge's ends, carried on, close it. Where
 //! those faces are extrusions along one of the edge's faces' normals (a section extruded, its
 //! coves split between a block and an upright on it among them), the part within a slab just
@@ -86,6 +92,30 @@ pub enum RunOutSection {
         /// Behind the second face at `t1`, behind both faces at the edge, and behind the first
         /// face at `t0`.
         behind: [[f64; 2]; 3],
+    },
+    /// A round's section past a narrow face beside its edge ([`plan_past_narrow_side`]): the arc
+    /// of `radius` about `centre` from `start` through `sweep` (radians), then the lines through
+    /// the first `lines` points of `then`, back to the arc's start. The loop holds the corner
+    /// of the edge, runs along the face it keeps to the arc's start, along the arc to where it
+    /// ends on the far edge or the floor's plane (and on along that plane to the far edge), and
+    /// closes through the air behind the faces: no line of it lies on a face of the part but
+    /// that crease.
+    PastSide {
+        /// The arc's centre.
+        centre: [f64; 2],
+        /// The arc's radius.
+        radius: f64,
+        /// The angle of the arc's start about the centre.
+        start: f64,
+        /// The arc's turn.
+        sweep: f64,
+        /// The arc's end, where the first line starts.
+        end: [f64; 2],
+        /// The points the loop runs through after the arc's end, in order; the last joins the
+        /// arc's start.
+        then: [[f64; 2]; 5],
+        /// How many of `then` the loop runs through.
+        lines: usize,
     },
 }
 
@@ -172,6 +202,8 @@ impl RunOut {
         let second = match self.section {
             RunOutSection::Triangle(corners) => corners[2],
             RunOutSection::Round { t1, .. } => t1,
+            // only convex edges are planned past a narrow side
+            RunOutSection::PastSide { .. } => return Vec::new(),
         };
         let Some((_, t2)) = (self.x * second[0] + self.y * second[1]).length_and_unit() else {
             return Vec::new();
@@ -466,6 +498,409 @@ fn chains(wedges: &[StraightWedge]) -> Vec<usize> {
         }
     }
     chain
+}
+
+/// The run-outs of convex constant rounds `edges` (radii `each`) each wider than a flat face
+/// beside it whose far edge is concave: `None` where that is not the case.
+///
+/// A step `h` high stands on a floor; its top edge rounded `r > h` would put the round's
+/// contact line on the step's side `t` down from the edge, under the floor. The executives
+/// refuse that ("the blend runs off a face into the material"). Two rounds answer it, as the
+/// blend's [`EdgeOverflow`](crate) asks for a round wider than its wall:
+///
+/// - `keep_edges`: the ball touches the far edge (the step's foot) and stays tangent to the
+///   edge's other face (the step's top), so the round ends on the foot and the foot stays where
+///   it is. Its centre lies `r` in from the kept face, `r` from the foot's line.
+/// - otherwise the round rolls past the foot on the side carried on, tangent to both faces as
+///   if the side went on, and is trimmed at its crease with the floor's plane carried on under
+///   the step: the side is swallowed, and the floor runs on from the foot to the crease.
+///
+/// Either way the round takes off only what lies within the wedge of the edge's two faces on
+/// the air side of the floor's plane (no cut into the floor). A plan is made only where every
+/// edge is straight between flat faces and convex ([`straight_wedge`]); exactly one of its faces
+/// is narrower than the round's band, and that face's far side is one straight concave edge
+/// parallel to the edge spanning it, between flat faces ([`straight_wedge`] again); the edge's
+/// other face holds the round's contact line ([`holds_contact_line`]); the ball through the far
+/// edge leaves the narrow face only there (`keep_edges`), or the arc meets the floor's plane
+/// before the narrow face's line; and no two edges' sections come near each other.
+///
+/// # Errors
+/// The kernel's errors from the wedges, the topology walks and the bounding box.
+pub fn plan_past_narrow_side(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    each: &[f64],
+    keep_edges: bool,
+) -> Result<Option<Vec<RunOut>>> {
+    if edges.is_empty() || edges.len() != each.len() {
+        return Ok(None);
+    }
+    let size = calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?
+        .size()
+        .length();
+    if !(size > 0.0 && size.is_finite()) {
+        return Ok(None);
+    }
+    let tolerance = (size * 1e-9).max(1e-9);
+    let mut wedges = Vec::new();
+    let mut plans: Vec<RunOut> = Vec::new();
+    for (&e, &r) in edges.iter().zip(each) {
+        let Some(w) = straight_wedge(k, b, e, tolerance)? else {
+            return Ok(None);
+        };
+        if w.concave {
+            return Ok(None);
+        }
+        let Some(round) = one(&w, RunOutKind::Round, r, size, tolerance) else {
+            return Ok(None);
+        };
+        let Some(p) = past_narrow_side(k, b, &w, &round, r, keep_edges, tolerance)? else {
+            return Ok(None);
+        };
+        wedges.push(w);
+        plans.push(p);
+    }
+    for (i, (a, pa)) in wedges.iter().zip(&plans).enumerate() {
+        for (c, pc) in wedges.iter().zip(&plans).skip(i + 1) {
+            let apart = line_distance(a.start, a.along, c.start, c.along);
+            if apart <= 2.0 * (pa.reach + pc.reach) + tolerance {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(plans))
+}
+
+/// The far side of the flat face `f` of `w` (into it along `into`): its one edge other than
+/// `w`'s that is straight, parallel to `w`'s, at the greatest distance `width` in along `into`,
+/// spanning `w`'s edge along its line, and its wedge ([`straight_wedge`]). `None` where there
+/// is no such edge, or more than one at that distance.
+fn far_side(
+    k: &Kernel,
+    b: &mut Brep,
+    w: &StraightWedge,
+    f: FaceId,
+    into: Vec3,
+    tolerance: f64,
+) -> Result<Option<(StraightWedge, f64)>> {
+    let length = (w.end - w.start).length();
+    let mut far: Option<(StraightWedge, f64)> = None;
+    let mut ties = 0usize;
+    let mut deepest = 0.0_f64;
+    for o in face_edges(b, f)? {
+        if o == w.edge {
+            continue;
+        }
+        // every vertex of the face: the farthest one names the far side
+        for v in [edge::start_vertex(b, o)?, edge::end_vertex(b, o)?]
+            .into_iter()
+            .flatten()
+        {
+            deepest = deepest.max((vertex::point(b, v)? - w.start).dot(into));
+        }
+        let Some(ow) = straight_wedge(k, b, o, tolerance)? else {
+            continue;
+        };
+        if ow.along.cross(w.along).length() > ONE_PRISM_ANGLE.max(tolerance / length) {
+            continue;
+        }
+        let width = (ow.start - w.start).dot(into);
+        if width <= tolerance || width.is_nan() {
+            continue;
+        }
+        // spanning the edge: the far edge's ends, along the edge's line, at or past its ends
+        let [s0, s1] = [ow.start, ow.end].map(|p| (p - w.start).dot(w.along));
+        let (lo, hi) = (s0.min(s1), s0.max(s1));
+        if lo > tolerance || hi < length - tolerance {
+            continue;
+        }
+        match &far {
+            Some((_, at)) if (width - at).abs() <= tolerance => ties += 1,
+            Some((_, at)) if width < *at => {}
+            _ => {
+                far = Some((ow, width));
+                ties = 0;
+            }
+        }
+    }
+    Ok(match far {
+        Some((ow, width)) if ties == 0 && width >= deepest - tolerance => Some((ow, width)),
+        _ => None,
+    })
+}
+
+/// [`plan_past_narrow_side`] for one edge `w` rounded `r` (`round` its plain run-out, for the
+/// frame, the reach and the prism's extent).
+fn past_narrow_side(
+    k: &Kernel,
+    b: &mut Brep,
+    w: &StraightWedge,
+    round: &RunOut,
+    r: f64,
+    keep_edges: bool,
+    tolerance: f64,
+) -> Result<Option<RunOut>> {
+    let RunOutSection::Round {
+        centre,
+        start: round_start,
+        sweep: round_sweep,
+        ..
+    } = round.section
+    else {
+        return Ok(None);
+    };
+    let t = round.reach;
+    // the narrow face: the one whose far side is nearer than the reach
+    let mut narrow = None;
+    for (i, (&face, &into)) in w.faces.iter().zip(&w.into).enumerate() {
+        let Some((ow, width)) = far_side(k, b, w, face, into, tolerance)? else {
+            continue;
+        };
+        if width < t - tolerance {
+            if narrow.is_some() {
+                return Ok(None);
+            }
+            narrow = Some((i, ow, width));
+        }
+    }
+    let Some((n, far, width)) = narrow else {
+        return Ok(None);
+    };
+    // the narrow face's and the kept face's of a pair, by `n`
+    let split = |pair: [Vec3; 2]| if n == 0 { pair } else { [pair[1], pair[0]] };
+    let [narrow_face, kept_face] = if n == 0 {
+        w.faces
+    } else {
+        [w.faces[1], w.faces[0]]
+    };
+    let [[f_in3, a_in3], [f_out3, a_out3]] = [split(w.into), split(w.normals)];
+    if !far.concave {
+        return Ok(None);
+    }
+    // the far edge's faces: the narrow face and the floor
+    let g_out3 = match far.faces {
+        [f, _] if f == narrow_face => far.normals[1],
+        [_, f] if f == narrow_face => far.normals[0],
+        _ => return Ok(None),
+    };
+    // the frame's coordinates of a direction
+    let dir = |v: Vec3| [v.dot(round.x), v.dot(round.y)];
+    let a_in = dir(a_in3);
+    let a_out = dir(a_out3);
+    let f_in = dir(f_in3);
+    let f_out = dir(f_out3);
+    let g_out = dir(g_out3);
+    let foot = [f_in[0] * width, f_in[1] * width];
+    let sub = |p: [f64; 2], q: [f64; 2]| [p[0] - q[0], p[1] - q[1]];
+    let dot = |p: [f64; 2], q: [f64; 2]| p[0] * q[0] + p[1] * q[1];
+    let len = |p: [f64; 2]| dot(p, p).sqrt();
+    let angle = |p: [f64; 2], c: [f64; 2]| det::atan2(p[1] - c[1], p[0] - c[0]);
+    // the arc: centre, start on the kept face, and where it ends
+    let (centre, t0, end, contact) = if keep_edges {
+        // the centre r in from the kept face, r from the foot: s along the kept face with
+        // (s - foot.a)^2 + (r - depth)^2 = r^2, depth the foot's depth under the kept face
+        let fa = dot(foot, a_in);
+        let depth = -dot(foot, a_out);
+        let under = r * r - (r - depth) * (r - depth);
+        if !(depth > tolerance && under > 0.0) {
+            return Ok(None);
+        }
+        let s = fa + under.sqrt();
+        let t0 = [a_in[0] * s, a_in[1] * s];
+        let c = [t0[0] - a_out[0] * r, t0[1] - a_out[1] * r];
+        // the circle meets the narrow face's line at the foot and at `other` (the product of
+        // the two distances along the line is |c|^2 - r^2): the ball leaves the face only at
+        // the foot where the other is not between the edge and the foot
+        let other = (dot(c, c) - r * r) / width;
+        if other > tolerance && other < width - tolerance {
+            return Ok(None);
+        }
+        (c, t0, foot, s)
+    } else {
+        // the plain round, trimmed where its arc first crosses the floor's plane from the kept
+        // face's contact point
+        let t0 = [a_in[0] * t, a_in[1] * t];
+        let side = |p: [f64; 2]| dot(sub(p, foot), g_out);
+        if side(t0) <= tolerance || side(t0).is_nan() {
+            return Ok(None);
+        }
+        // the line foot + u g_t, g_t along the floor's line; points with |p - c| = r
+        let g_t = [-g_out[1], g_out[0]];
+        let rel = sub(foot, centre);
+        let (bq, cq) = (dot(rel, g_t), dot(rel, rel) - r * r);
+        let disc = bq * bq - cq;
+        if disc <= 0.0 || disc.is_nan() {
+            return Ok(None);
+        }
+        // the plain arc runs from the first face's contact point through `round_sweep`: from
+        // t0 it turns the same way towards the narrow face's (the other way when the kept face
+        // is the second), and is trimmed at its first crossing of the floor's line on that way
+        let first = (t0[0] - t).abs() <= tolerance * 1e3 && t0[1].abs() <= tolerance * 1e3;
+        let (start, toward) = if first {
+            (round_start, round_sweep)
+        } else {
+            (round_start + round_sweep, -round_sweep)
+        };
+        let mut best: Option<([f64; 2], f64)> = None;
+        for u in [-bq - disc.sqrt(), -bq + disc.sqrt()] {
+            let q = [foot[0] + g_t[0] * u, foot[1] + g_t[1] * u];
+            let mut turn = angle(q, centre) - start;
+            // the turn from t0 to q taken the arc's way, within one turn
+            while turn * toward < 0.0 {
+                turn += std::f64::consts::TAU * toward.signum();
+            }
+            if turn.abs() >= toward.abs() {
+                continue;
+            }
+            if best.is_none_or(|(_, bt)| turn.abs() < bt.abs()) {
+                best = Some((q, turn));
+            }
+        }
+        let Some((q, _)) = best else {
+            return Ok(None);
+        };
+        (centre, t0, q, t)
+    };
+    // the kept face holds the contact line
+    let length = (w.end - w.start).length();
+    let inset = contact.min(length * 0.5);
+    if !holds_contact_line(
+        k,
+        b,
+        w,
+        kept_face,
+        a_in3,
+        [inset, length - inset],
+        contact,
+        tolerance,
+    )? {
+        return Ok(None);
+    }
+    let start = angle(t0, centre);
+    let mut sweep = angle(end, centre) - start;
+    if sweep > std::f64::consts::PI {
+        sweep -= std::f64::consts::TAU;
+    } else if sweep < -std::f64::consts::PI {
+        sweep += std::f64::consts::TAU;
+    }
+    // the arc bulges towards the edge's corner: its middle nearer the corner than its chord's
+    let mid_angle = start + sweep * 0.5;
+    let mid = [
+        centre[0] + r * det::cos(mid_angle),
+        centre[1] + r * det::sin(mid_angle),
+    ];
+    let chord_mid = [(t0[0] + end[0]) * 0.5, (t0[1] + end[1]) * 0.5];
+    if len(mid) >= len(chord_mid) || len(mid).is_nan() {
+        return Ok(None);
+    }
+    // the loop after the arc: on along the floor's plane to the foot (rolled past), out into
+    // the air past the foot, behind both faces at the edge, behind the kept face at t0
+    let h = t * 0.1;
+    let unit = |p: [f64; 2]| {
+        let l = len(p);
+        [p[0] / l, p[1] / l]
+    };
+    let air = {
+        let d = unit([f_out[0] + g_out[0], f_out[1] + g_out[1]]);
+        [foot[0] + d[0] * h, foot[1] + d[1] * h]
+    };
+    let behind_edge = {
+        let d = unit([a_out[0] + f_out[0], a_out[1] + f_out[1]]);
+        [d[0] * h * 2.0, d[1] * h * 2.0]
+    };
+    let behind_t0 = [t0[0] + a_out[0] * h, t0[1] + a_out[1] * h];
+    let mut then = [[0.0; 2]; 5];
+    let mut lines = 0;
+    for p in (!keep_edges)
+        .then_some(foot)
+        .into_iter()
+        .chain([air, behind_edge, behind_t0, t0])
+    {
+        if let Some(slot) = then.get_mut(lines) {
+            *slot = p;
+            lines += 1;
+        }
+    }
+    // counterclockwise in the frame: where the loop's points (the arc by its ends and middle)
+    // turn clockwise, it is run backwards
+    let mut section = RunOutSection::PastSide {
+        centre,
+        radius: r,
+        start,
+        sweep,
+        end,
+        then,
+        lines,
+    };
+    let mut ring = vec![t0, mid, end];
+    ring.extend(then.iter().take(lines).copied());
+    let twice_area: f64 = ring
+        .iter()
+        .zip(ring.iter().cycle().skip(1))
+        .map(|(p, q)| p[0] * q[1] - q[0] * p[1])
+        .sum();
+    if twice_area < 0.0 {
+        section = reversed(section);
+    }
+    // a point within the section: halfway from the arc's middle to the edge's corner
+    let inside2 = [mid[0] * 0.5, mid[1] * 0.5];
+    let to3 = |p: [f64; 2]| round.origin + round.x * p[0] + round.y * p[1];
+    let half = length * 0.5;
+    let along = round.x.cross(round.y);
+    Ok(Some(RunOut {
+        section,
+        inside: to3(inside2) + along * half,
+        face_point: to3(mid) + along * half,
+        reach: t.max(width),
+        ..*round
+    }))
+}
+
+/// `section` run the other way round ([`RunOutSection::PastSide`] only; others unchanged).
+fn reversed(section: RunOutSection) -> RunOutSection {
+    let RunOutSection::PastSide {
+        centre,
+        radius,
+        start,
+        sweep,
+        end,
+        then,
+        lines,
+    } = section
+    else {
+        return section;
+    };
+    // the loop's points in order: the arc's start, its end (where the first line starts), then
+    // the lines' points, the last the arc's start again; run backwards the arc runs from its end
+    // to its start, and the lines from there back through the points to its end
+    let arc_start = then.get(lines.wrapping_sub(1)).copied().unwrap_or_else(|| {
+        [
+            centre[0] + radius * det::cos(start),
+            centre[1] + radius * det::sin(start),
+        ]
+    });
+    let mut pts = vec![end];
+    pts.extend(then.iter().take(lines).copied());
+    // pts: end, p1, ..., pn (= the arc's start); backwards: arc from end to start, then the
+    // lines from the arc's start back through p(n-1), ..., p1, end
+    let mut back = [[0.0; 2]; 5];
+    let mut n = 0;
+    for p in pts.iter().rev().skip(1) {
+        if let Some(slot) = back.get_mut(n) {
+            *slot = *p;
+            n += 1;
+        }
+    }
+    RunOutSection::PastSide {
+        centre,
+        radius,
+        start: start + sweep,
+        sweep: -sweep,
+        end: arc_start,
+        then: back,
+        lines: n,
+    }
 }
 
 /// [`plan`], or with `narrow_only` [`plan_past_narrow_ends`].

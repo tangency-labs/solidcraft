@@ -1859,6 +1859,7 @@ fn heal(gap: Gap, rec: &Brep, del: &BTreeSet<usize>, size: f64, body: &Body) -> 
     }
     let fallback = del.first().copied().unwrap_or(0);
     fill_on_planes(&mut asm, &planes, size * 1e-6, &mut history, &closed_by, fallback)?;
+    hold_end_vertices(&mut asm);
     history.sort_by_key(|(fi, _)| *fi);
     let finished = asm.finish().map_err(|e| {
         log::debug!("delete_faces assembly finish failed: {e}");
@@ -1867,6 +1868,20 @@ fn heal(gap: Gap, rec: &Brep, del: &BTreeSet<usize>, size: f64, body: &Body) -> 
     let healed = crate::assemble::body_with_history(finished, &asm, body, history.into_iter().map(|(_, h)| h).collect())?;
     let walls = neighbours.iter().all(|f| planes.contains_key(f)).then_some(&planes);
     Ok(confirm_planar_heal(body, rec, del, walls, healed))
+}
+
+/// Give each edge the heal made (a stretched edge, a closing edge) the tolerance of its end
+/// vertices where theirs is the looser: the record's tolerance model, as a patch's
+/// (`fill::hold_gap`). A kept vertex of faces that meet within their tolerance, not exactly (a
+/// part joined 2e-5 mm off a box's side, its vertices and edges holding that gap, #34472), lies
+/// off the planes beside it by up to that gap; an edge the heal draws from it starts there, and
+/// at the assembly's tolerance alone it would not lie on those planes (its pcurve refused, the
+/// gap left open). An edge never holds more than its vertices do, so it takes theirs.
+fn hold_end_vertices(asm: &mut Assembly) {
+    let Assembly { edges, vertices, .. } = asm;
+    for e in edges.iter_mut().filter(|e| e.source.is_none()) {
+        e.tolerance = e.vertices.iter().filter_map(|v| vertices.get(*v as usize)).map(|v| v.tolerance).fold(e.tolerance, f64::max);
+    }
 }
 
 /// Where gap vertex `v` (at `p`) of planar neighbour `f` goes when it ends a free straight edge

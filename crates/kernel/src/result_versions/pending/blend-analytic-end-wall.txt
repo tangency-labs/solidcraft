@@ -1,0 +1,1 @@
+blend: Fillet ends continue analytic end walls as themselves rather than mirroring their spline boundary spans.

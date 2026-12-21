@@ -2630,6 +2630,26 @@ pub fn face_normal_at_point(
     face_normal_at_uv(k, brep, f, uv, faceuse).map(Some)
 }
 
+/// Whether unit normals `n` and `m`, two faces' at one point, are apart by more than the
+/// angle whose cosine is `max_cos`, either way round: |n · m| < `max_cos`, so the faces pass
+/// through each other there rather than touch or lie on one another. Cosines are compared; no
+/// angle is taken.
+#[must_use]
+pub fn normals_cross(n: Vec3, m: Vec3, max_cos: f64) -> bool {
+    n.dot(m).abs() < max_cos
+}
+
+/// The least side of face `face`'s reach box ([`face_reach_box`]): a measure of the face that a
+/// long side does not raise (a tall narrow face's width, not its height).
+///
+/// # Errors
+///
+/// Those of [`face_reach_box`].
+pub fn face_reach_box_least_side(k: &Kernel, brep: &Brep, face: FaceId) -> Result<f64> {
+    let x = face_reach_box(k, brep, face)?;
+    Ok(crate::math::min3(x.x_length(), x.y_length(), x.z_length()))
+}
+
 /// Surface parameters of `point` on trimmed face `f` within `tolerance`, or `None`
 /// off the face. Shares [`face_normal_at_point`]'s membership test so a caller can
 /// establish membership before choosing a material-side face use.
@@ -3092,6 +3112,35 @@ mod tests {
     use crate::nurbs::crv_basic::Curve as NlCurve;
     use crate::nurbs::math::CPoint;
     use crate::nurbs::srf_basic::Surface as NlSurface;
+
+    /// [`normals_cross`]: at right angles, and 2° apart either way round (2° and 178°), they
+    /// cross past 1° (cos 1° = 0.99984769515639); the same or opposite normals, and 0.5° apart,
+    /// do not.
+    /// [`face_reach_box_least_side`]: each face of the 1 × 2 × 3 block is flat across its plane,
+    /// so its least side is the tolerance its reach box is grown by, far under the block's
+    /// sides.
+    #[test]
+    fn normals_cross_past_the_angle_and_a_face_box_s_least_side_is_its_thinnest() {
+        let cos = 0.999_847_695_156_391;
+        let (x, z) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+        // (sin, 0, cos) of 2°, 178° and 0.5° from +Z.
+        let two = Vec3::new(0.034_899_496_702_500_97, 0.0, 0.999_390_827_019_095_8);
+        let back = Vec3::new(0.034_899_496_702_500_97, 0.0, -0.999_390_827_019_095_8);
+        let half = Vec3::new(0.008_726_535_498_373_935, 0.0, 0.999_961_923_064_171_3);
+        assert!(normals_cross(x, z, cos));
+        assert!(normals_cross(z, two, cos));
+        assert!(normals_cross(z, back, cos));
+        assert!(!normals_cross(z, z, cos));
+        assert!(!normals_cross(z, Vec3::new(0.0, 0.0, -1.0), cos));
+        assert!(!normals_cross(z, half, cos));
+        let mut k = Kernel::default();
+        let b = crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 1.0, 2.0, 3.0)
+            .unwrap();
+        for f in get_faces(&b).unwrap() {
+            let least = face_reach_box_least_side(&k, &b, f).unwrap();
+            assert!((0.0..0.01).contains(&least), "face {f:?}: {least}");
+        }
+    }
 
     /// Opposite faces of a 1 × 2 × 3 block are 3 apart. Adjacent faces meet on their
     /// shared boundary; reversing the selected sets preserves the distance and ownership.

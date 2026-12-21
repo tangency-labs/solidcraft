@@ -3699,16 +3699,43 @@ pub fn compute_uv_vectors(tsect: &mut TsectPnt) -> Result<()> {
             .ok_or_else(|| invalid("surface index out of range"))?;
         let du = pv[1][0];
         let dv = pv[0][1];
-        let dropped = drop_vectors(du, dv, &[tsect.curve_pv[1]])?;
-        let v = dropped
-            .first()
-            .copied()
-            .ok_or_else(|| invalid("short drop result"))?;
+        let v = match along_the_only_partial(du, dv, tsect.curve_pv[1]) {
+            Some(v) => v,
+            None => drop_vectors(du, dv, &[tsect.curve_pv[1]])?
+                .first()
+                .copied()
+                .ok_or_else(|| invalid("short drop result"))?,
+        };
         if let Some(uvp) = tsect.uv_curve_pv.get_mut(j) {
             uvp[1] = v;
         }
     }
     Ok(())
+}
+
+/// Not upstream (T-7758): the UV tangent of `t` at a point where one of the surface's
+/// partials vanishes and the other does not, as on a boundary that collapses to a point (the
+/// end of a chamfer that pinches out where its faces meet tangentially, a degenerate corner):
+/// there every UV along the collapsed partial is the same 3D point, and `t` moves along the
+/// other partial alone. `smsurf_DropVectors` gives the zero vector there (its tangents must
+/// both be nonzero), so the trace's finite differences from such a corner step nowhere on
+/// that surface, the stepped-off normals stay parallel and the round is not traced. `None`
+/// where both partials or neither vanish (`smsurf_DropVectors`'s own cases).
+///
+/// A partial counts as vanished where it is zero or below `COLLAPSED` of the other: a boundary
+/// collapsed only to within its spline's fit (|Sv| ~ 1e-10 against |Su| ~ 1 at the pinched end
+/// of a chamfer) reads a rate along it of ~1e10 per unit step, which throws the step off the
+/// domain.
+fn along_the_only_partial(du: Vec3, dv: Vec3, t: Vec3) -> Option<Vec2> {
+    /// The ratio of the partials' lengths below which the shorter one has collapsed.
+    const COLLAPSED: f64 = 1.0e-8;
+    let (lu, lv) = (du.length_squared(), dv.length_squared());
+    let gone = |l: f64, other: f64| l < EFF_ZERO_SQ || l < COLLAPSED * COLLAPSED * other;
+    match (gone(lu, lv), gone(lv, lu)) {
+        (false, true) => Some(Vec2::new(t.dot(du) / lu, 0.0)),
+        (true, false) => Some(Vec2::new(0.0, t.dot(dv) / lv)),
+        _ => None,
+    }
 }
 
 /// `SmTol::GetAngTolRad(const SmFilletSolver*)`: the solver's angle tolerance, the

@@ -917,6 +917,7 @@ fn corner_fields<'a>(
             selected: kind,
             labels: &["ui.surface_corner_butt", "ui.surface_corner_overlap"],
             icons,
+            off: None,
             leading: can_swap.then_some(solidcraft_ui_intent::form::IconAction {
                 icon: "swap",
                 label: "ui.surface_corner_swap",

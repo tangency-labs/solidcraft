@@ -6798,6 +6798,72 @@ fn fillet_releases_an_offset_with_an_arc() {
     assert!((source - 8.0).abs() < 1e-7 && ((source - output).abs() - 2.0).abs() < 1e-7, "{source} {output}");
 }
 
+/// #34674: an outline with rounded corners, offset inward by more than its corner radius, has
+/// sharp corners: the rounds are used up (retired roles of the offset's topology). Such an offset
+/// of a smooth convex outline keeps a topology, and `release_corner_offsets` released only
+/// offsets without one, so `refuse_offset_corner` refused a fillet on those corners ("is an
+/// offset, and its corners follow its source curves") and Break was the only way round it. The
+/// fillet now releases it like any other offset: each line stays parallel to its source at the
+/// offset's distance and follows the distance parameter, and the round sits in the corner.
+#[test]
+fn fillet_releases_the_sharp_corner_of_a_rounded_outlines_inset() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+    run(&mut s, "sketch.fillet", json!({"points": ["l1.start", "l1.end", "l2.end", "l3.end"], "radius": "1 mm"}));
+    let chain: Vec<String> = sketch(&s).curves.iter().map(|c| c.id.clone()).collect();
+    // 3 mm inside a 40 × 30 mm outline with 1 mm rounds: the lines y = 3, x = 37, y = 27 and
+    // x = 3, meeting at sharp corners.
+    let offset = run(&mut s, "sketch.offset", json!({"curves": chain, "distance": "3 mm", "side": [20, 15]}));
+    let distance = offset["param"].as_str().unwrap().to_string();
+    let out = ids(&offset["curves"]);
+    let sk = sketch(&s);
+    assert_eq!(out.len(), 4, "{offset}");
+    let topology = sk.offsets.last().and_then(|o| o.topology.as_ref()).expect("a rounded outline's offset keeps a topology");
+    assert_eq!(topology.roles.iter().filter(|role| role.retired).count(), 4, "the inset uses up every round");
+    let line = |s: &Session, id: &str| {
+        let sk = sketch(s);
+        match sk.shape(sk.curve_index(id).unwrap()).unwrap() {
+            Shape::Line { a, b } => (a, b),
+            other => panic!("{id}: {other:?}"),
+        }
+    };
+    // The bottom line (y = 3) and the left one (x = 3), which meet at (3, 3).
+    let find = |s: &Session, horizontal: bool, at: f64| {
+        out.iter()
+            .find(|id| {
+                let (a, b) = line(s, id);
+                if horizontal { (a.y - at).abs() < 1e-7 && (b.y - at).abs() < 1e-7 } else { (a.x - at).abs() < 1e-7 && (b.x - at).abs() < 1e-7 }
+            })
+            .unwrap_or_else(|| panic!("an offset line at {at}"))
+            .clone()
+    };
+    let (bottom, left) = (find(&s, true, 3.0), find(&s, false, 3.0));
+
+    let f = run(&mut s, "sketch.fillet", json!({"a": bottom, "b": left, "radius": "2 mm"}));
+    assert_eq!(f["sketch"]["solved"], json!(true), "{f}");
+    let mut released = ids(&f["offset_released"]);
+    released.sort();
+    let mut expected = out.clone();
+    expected.sort();
+    assert_eq!(released, expected, "{f}");
+    let sk = sketch(&s);
+    assert!(sk.offsets.is_empty(), "the offset association is released");
+    let arc = sk.curve_index(&ids(&f["curves"])[0]).unwrap();
+    let CurveKind::Arc { c, .. } = sk.curves[arc].kind else { panic!("a round") };
+    assert!((sk.radius(arc).unwrap() - 2.0).abs() < 1e-7);
+    // The round is tangent to y = 3 and x = 3 inside the corner, so its centre is at (5, 5).
+    assert!(sk.point(c).unwrap().dist(Vec2::new(5.0, 5.0)) < 1e-6, "{:?}", sk.point(c));
+    // The released lines follow the distance: at 4 mm they are y = 4 and x = 4.
+    for d in [3.0, 4.0] {
+        if d == 4.0 {
+            run(&mut s, "parameters.change", json!({"name": distance, "expression": "4 mm"}));
+        }
+        let ((b0, b1), (l0, l1)) = (line(&s, &bottom), line(&s, &left));
+        assert!((b0.y - d).abs() < 1e-7 && (b1.y - d).abs() < 1e-7, "{bottom} at {d}: {b0:?} {b1:?}");
+        assert!((l0.x - d).abs() < 1e-7 && (l1.x - d).abs() < 1e-7, "{left} at {d}: {l0:?} {l1:?}");
+    }
+}
+
 /// #4681: a fillet radius typed as `=name` (a leading equals sign, as in a spreadsheet) is the
 /// expression after the sign, so it can follow a parameter.
 #[test]

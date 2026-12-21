@@ -99,6 +99,47 @@ fn a_modelled_thread_keeps_the_through_hole_and_its_group() {
     assert!(close(&h["diameter"], 6.0) && h.get("thread").is_none(), "{h}");
 }
 
+/// `within` keeps the holes whose entry point is in a box and the groups count
+/// those only; without it the reply is as it was. A malformed box is refused, never ignored.
+#[test]
+fn within_keeps_the_holes_entered_in_a_box() {
+    let mut s = crate::session();
+    plate(&mut s);
+    run(&mut s, "solid.hole", json!({"position": [10, 20, 10], "diameter": 6}));
+    run(&mut s, "solid.hole", json!({"position": [30, 20, 10], "diameter": 6}));
+    run(&mut s, "solid.hole", json!({"position": [50, 20, 10], "diameter": 4}));
+    let all = run(&mut s, "inspect.holes", json!({}));
+    assert_eq!(holes(&all).len(), 3, "{all}");
+    assert!(all.get("outside_within").is_none(), "{all}");
+
+    // x from 5 to 35: the first two; the z range is wide.
+    let r = run(&mut s, "inspect.holes", json!({"within": {"min": [5, 0, 0], "max": [35, 40, 20]}}));
+    assert_eq!(holes(&r).len(), 2, "{r}");
+    assert!(holes(&r).iter().all(|h| close(&h["diameter"], 6.0)), "{r}");
+    assert_eq!(r["outside_within"], 1, "{r}");
+    let groups = r["groups"].as_array().cloned().unwrap_or_default();
+    assert_eq!(groups.len(), 1, "the 4 mm hole's group is gone: {r}");
+    assert_eq!((groups[0]["quantity"].as_u64(), groups[0]["holes"].as_array().map(Vec::len)), (Some(2), Some(2)), "{r}");
+    // Each kept hole is the one the unfiltered call gave.
+    for h in holes(&r) {
+        assert!(holes(&all).contains(&h), "{h}");
+    }
+    // A box that holds none lists none.
+    let none = run(&mut s, "inspect.holes", json!({"within": {"min": [100, 0, 0], "max": [110, 10, 10]}}));
+    assert!(holes(&none).is_empty() && none["groups"] == json!([]) && none["outside_within"] == 3, "{none}");
+    // The entry is on the top face, z = 10: a box under it keeps none.
+    let below = run(&mut s, "inspect.holes", json!({"within": {"min": [0, 0, 0], "max": [60, 40, 9]}}));
+    assert!(holes(&below).is_empty(), "{below}");
+    for bad in [
+        json!({"within": {"min": [0, 0, 0]}}),
+        json!({"within": {"min": [9, 0, 0], "max": [1, 5, 5]}}),
+        json!({"within": [0, 0, 0]}),
+        json!({"within": null}),
+    ] {
+        assert!(s.execute("inspect.holes", &bad).is_err(), "{bad}");
+    }
+}
+
 #[test]
 fn a_modelled_thread_with_half_turn_faces_groups_two_separate_holes() {
     let mut s = crate::session();

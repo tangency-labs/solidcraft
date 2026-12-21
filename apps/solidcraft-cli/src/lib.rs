@@ -539,7 +539,7 @@ fn run_command(args: &[String]) -> Result<(), String> {
         Some("skill") => cmd_skill(&args[1..]),
         Some("recipe") => args.get(1).ok_or_else(usage).and_then(|p| {
             let v = read_json(p)?;
-            recipe::to_script(&v).map(|s| println!("{}", pretty(&s)))
+            recipe::to_script(&v).and_then(|s| print_line(&pretty(&s)))
         }),
         #[cfg(feature = "solidcore")]
         Some("oracle") => oracle::run(&args[1..]),
@@ -1164,10 +1164,19 @@ fn print_json(v: &Value, file: Option<&str>) -> Result<(), String> {
             text.push('\n');
             std::fs::write(file, text).map_err(|e| format!("{file}: {e}"))
         }
-        None => {
-            println!("{}", pretty(v));
-            Ok(())
-        }
+        None => print_line(&pretty(v)),
+    }
+}
+
+/// `text` and a newline on stdout. A reader that stops early (`| head`) is not a failure, but any
+/// other failed write is one (a full disk): an error, never the panic `println!` makes.
+pub(crate) fn print_line(text: &str) -> Result<(), String> {
+    use std::io::Write as _;
+    let mut out = std::io::stdout().lock();
+    match out.write_all(text.as_bytes()).and_then(|()| out.write_all(b"\n")).and_then(|()| out.flush()) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(e) => Err(format!("stdout: {e}")),
     }
 }
 
@@ -1944,7 +1953,7 @@ fn cmd_script(args: &[String]) -> Result<(), String> {
     }
     match out {
         Some(out) => solidcraft_engine::note!("{out}: {} steps", r["steps"]),
-        None => println!("{}", pretty(&r["script"])),
+        None => print_line(&pretty(&r["script"]))?,
     }
     Ok(())
 }
@@ -2025,17 +2034,14 @@ fn cmd_gpu(args: &[String]) -> Result<(), String> {
     let chosen = s.chosen.and_then(|i| s.adapters.get(i)).cloned();
     // The tier pictures land on: a hardware GPU, a software adapter, or the CPU rasterizer.
     let renderer = s.lands_on.map(|l| l.renderer());
-    println!(
-        "{}",
-        pretty(&json!({
-            "policy": policy.name(),
-            "backends": s.backends,
-            "adapters": s.adapters,
-            "chosen": chosen,
-            "lands_on": s.lands_on,
-            "renderer": renderer,
-        }))
-    );
+    print_line(&pretty(&json!({
+        "policy": policy.name(),
+        "backends": s.backends,
+        "adapters": s.adapters,
+        "chosen": chosen,
+        "lands_on": s.lands_on,
+        "renderer": renderer,
+    })))?;
     match s.lands_on {
         Some(solidcraft_viewport_gpu::select::Landing::Cpu) => {
             solidcraft_engine::note!("warning: {}", solidcraft_engine::capture::CPU_WARNING);
@@ -2198,8 +2204,7 @@ fn cmd_snapshot(args: &[String]) -> Result<(), String> {
         solidcraft_engine::note!("warning: {w}");
         reply["warning"] = json!(w);
     }
-    println!("{}", pretty(&reply));
-    Ok(())
+    print_line(&pretty(&reply))
 }
 
 /// The app icon: the SolidCraft logo, drawn in code on a transparent background
@@ -2215,8 +2220,7 @@ fn cmd_icon(args: &[String]) -> Result<(), String> {
         icon_png(size)?
     };
     std::fs::write(out, &bytes).map_err(|e| format!("{out}: {e}"))?;
-    println!("{}", pretty(&json!({"path": out, "bytes": bytes.len()})));
-    Ok(())
+    print_line(&pretty(&json!({"path": out, "bytes": bytes.len()})))
 }
 
 fn icon_png(size: usize) -> Result<Vec<u8>, String> {
@@ -2299,8 +2303,7 @@ fn cmd_exec(args: &[String]) -> Result<(), String> {
         let reply = s.execute("file.save_as", &json!({"path": path})).map_err(|e| e.to_string())?;
         print_file_warnings(path, &reply);
     }
-    println!("{}", pretty(&v));
-    Ok(())
+    print_line(&pretty(&v))
 }
 
 /// `mcp setup`: add the server to each installed AI client, with the path that runs this CLI
@@ -2313,7 +2316,7 @@ fn cmd_mcp_setup(args: &[String]) -> Result<(), String> {
     let exe = setup::lasting_cli(&cli).ok_or(setup::NO_LASTING_CLI)?;
     let (lines, ok) = setup::setup(args, &setup::Env::from_process(), &exe)?;
     for l in lines {
-        println!("{l}");
+        print_line(&l)?;
     }
     if ok { Ok(()) } else { Err("mcp setup: some clients could not be configured".into()) }
 }

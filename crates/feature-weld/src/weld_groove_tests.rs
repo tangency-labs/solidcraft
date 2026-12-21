@@ -516,7 +516,7 @@ fn bounds(b: &Body) -> ([f64; 3], [f64; 3]) {
 }
 
 fn flat() -> FillOptions {
-    FillOptions { face: Contour::Flat, second_face: None, depth: None }
+    FillOptions { run_out: None, face: Contour::Flat, second_face: None, depth: None }
 }
 
 fn weld(parts: &[Body; 2], faces: &[Vec<usize>; 2], options: &FillOptions) -> Result<GrooveWeld> {
@@ -542,15 +542,35 @@ fn a_y_groove_is_filled_flat_along_the_whole_joint() {
     assert_eq!(after, before);
 }
 
+/// "Weld Bead Geometry" p35 (not a standard): a V groove 6 deep, a 2 root opening, each wall 30°
+/// from the depth: A = g h + h² tan β = 32.785 mm², filled flat over 120, the root opening kept at
+/// its real width (p15).
+#[test]
+fn a_v_groove_s_fill_is_g_h_plus_h_squared_tan_beta() {
+    let t = 30.0_f64.to_radians().det_tan();
+    let top = 1.0 + 6.0 * t;
+    let left = plate(&[(-40.0, 0.0), (-40.0, -6.0), (-1.0, -6.0), (-top, 0.0)]);
+    let right = plate(&[(top, 0.0), (1.0, -6.0), (40.0, -6.0), (40.0, 0.0)]);
+    let (lf, rf) = (facing(&left, unit(1.0, t)), facing(&right, unit(-1.0, t)));
+    assert_eq!((lf.len(), rf.len()), (1, 1), "{lf:?} {rf:?}");
+    let got = weld(&[left, right], &[lf, rf], &flat()).unwrap();
+    let area = 2.0 * 6.0 + 36.0 * t;
+    assert!((area - 32.785).abs() < 1e-3, "{area}");
+    let volume = got.body.volume_at(1e-9).unwrap();
+    assert!((volume - 120.0 * area).abs() <= 1e-6 * volume, "{volume} != {}", 120.0 * area);
+    let (lo, hi) = bounds(&got.body);
+    assert!((lo[0] + top).abs() < 1e-6 && (hi[0] - top).abs() < 1e-6, "the mouth 8.928 wide: {lo:?} {hi:?}");
+}
+
 #[test]
 fn a_fill_the_groove_cannot_take_is_refused_with_the_size_that_builds() {
     let (parts, faces) = y_groove();
-    let deep = FillOptions { face: Contour::Concave { depth: 50.0 }, ..flat() };
+    let deep = FillOptions { run_out: None, face: Contour::Concave { depth: 50.0 }, ..flat() };
     let got = weld(&parts, &faces, &deep).unwrap_err();
     let GrooveRefusal::Fill { fit: Some(fit), .. } = got else {
         panic!("not a fill refusal with a fit: {got:?}");
     };
-    let fits = FillOptions { face: Contour::Concave { depth: fit }, ..flat() };
+    let fits = FillOptions { run_out: None, face: Contour::Concave { depth: fit }, ..flat() };
     assert!(weld(&parts, &faces, &fits).is_ok());
 }
 
@@ -736,7 +756,7 @@ fn a_pick_off_the_chain_is_refused_naming_it() {
 #[test]
 fn a_concave_face_below_the_plate_surface_is_a_warning_in_weld_words() {
     let (parts, faces) = y_groove();
-    let got = weld(&parts, &faces, &FillOptions { face: Contour::Concave { depth: 0.5 }, ..flat() }).unwrap();
+    let got = weld(&parts, &faces, &FillOptions { run_out: None, face: Contour::Concave { depth: 0.5 }, ..flat() }).unwrap();
     let notes = got.notes();
     let warning = notes.iter().find(|n| n.warning).unwrap_or_else(|| panic!("no warning: {notes:?}"));
     assert!(warning.text.contains("ISO 6520-1 no. 511") && warning.text.contains("ISO 5817"), "{warning:?}");
@@ -746,7 +766,7 @@ fn a_concave_face_below_the_plate_surface_is_a_warning_in_weld_words() {
 #[test]
 fn a_depth_past_the_root_is_full_penetration() {
     let (parts, faces) = y_groove();
-    let got = weld(&parts, &faces, &FillOptions { depth: Some(20.0), ..flat() }).unwrap();
+    let got = weld(&parts, &faces, &FillOptions { run_out: None, depth: Some(20.0), ..flat() }).unwrap();
     let notes = got.notes();
     assert!(notes.iter().any(|n| !n.warning && n.text.contains("full penetration")), "{notes:?}");
 }
@@ -754,7 +774,7 @@ fn a_depth_past_the_root_is_full_penetration() {
 #[test]
 fn a_fill_refusal_says_what_is_wrong_in_weld_words_and_the_size_that_builds() {
     let (parts, faces) = y_groove();
-    let got = weld(&parts, &faces, &FillOptions { face: Contour::Concave { depth: 50.0 }, ..flat() }).unwrap_err();
+    let got = weld(&parts, &faces, &FillOptions { run_out: None, face: Contour::Concave { depth: 50.0 }, ..flat() }).unwrap_err();
     let text = got.to_string();
     assert!(text.starts_with("the groove cannot be filled as asked: a concave weld face 50.00 mm deep"), "{text}");
     assert!(text.ends_with("mm builds"), "{text}");
@@ -804,7 +824,7 @@ fn i_groove_with(right: Body) -> ([Body; 2], [Vec<usize>; 2]) {
 #[test]
 fn a_concave_root_side_face_is_root_concavity_not_an_incompletely_filled_groove() {
     let (parts, faces) = y_groove();
-    let through = FillOptions { face: Contour::Flat, second_face: Some(Contour::Concave { depth: 0.3 }), depth: Some(20.0) };
+    let through = FillOptions { run_out: None, face: Contour::Flat, second_face: Some(Contour::Concave { depth: 0.3 }), depth: Some(20.0) };
     let notes = weld(&parts, &faces, &through).unwrap().notes();
     let root = notes.iter().find(|n| n.text.contains("root-side weld face dips")).unwrap_or_else(|| panic!("no root-side note: {notes:?}"));
     assert!(root.warning && root.text.contains("root concavity (ISO 6520-1 no. 515)"), "{root:?}");
@@ -1091,11 +1111,11 @@ fn plates_not_level_are_filled_toe_to_toe_with_a_notice_past_iso_5817_level_b() 
     }
     let (parts, faces) = y_groove_dropped(2.0);
     // s = 4 from the lower plate's surface, 2 below the left one's
-    let partial = FillOptions { depth: Some(4.0), ..flat() };
+    let partial = FillOptions { run_out: None, depth: Some(4.0), ..flat() };
     let (lo, _) = bounds(&weld(&parts, &faces, &partial).unwrap().body);
     assert!((lo[1] + 6.0).abs() < 1e-6, "{lo:?}");
     // blended toes on plates at two levels (T142, #23749): built, over the flat face and the upper toe
-    let blended = FillOptions { face: Contour::ConvexBlended { height: 1.0, overlap: 2.0 }, ..flat() };
+    let blended = FillOptions { run_out: None, face: Contour::ConvexBlended { height: 1.0, overlap: 2.0 }, ..flat() };
     let got = weld(&parts, &faces, &blended).unwrap();
     let flush = weld(&parts, &faces, &flat()).unwrap();
     let (volume, flat_volume) = (got.body.volume_at(1e-9).unwrap(), flush.body.volume_at(1e-9).unwrap());
@@ -1117,8 +1137,9 @@ fn plates_of_different_thickness_get_no_misalignment_notice() {
 
 /// T202, Q214: square ends touching with a step between them are no groove. The arrow side's mark
 /// lies on each plate's own surface and climbs the step at 45° (its section the two strips, 6 wide
-/// in all, and the triangle the slope adds, step² / 2); no seam under the plates, whose undersides
-/// step too; a notice past level B (0.6 mm on 6 mm plates).
+/// in all, and the triangle the slope adds, step² / 2); the seam under the plates, whose undersides
+/// step the other way, likewise (item 24: it was dropped with no word); a notice past level B
+/// (0.6 mm on 6 mm plates).
 #[test]
 fn square_ends_touching_with_a_step_are_no_groove_their_mark_following_it() {
     for (step, notice) in [(-0.4, false), (0.4, false), (-1.0, true)] {
@@ -1129,14 +1150,21 @@ fn square_ends_touching_with_a_step_are_no_groove_their_mark_following_it() {
         let GrooveRefusal::NoGroove(no) = got else {
             panic!("{step}: not NoGroove: {got:?}");
         };
-        assert!((no.arrow.step - step).abs() < 1e-9 && (no.arrow.thickness - 6.0).abs() < 1e-9 && no.other.is_none(), "{no:?}");
-        let mark = no.mark(&no.arrow, no.arrow.mark_width(), MARK_HEIGHT).unwrap();
-        let volume = mark.volume_at(1e-9).unwrap();
+        assert!((no.arrow.step - step).abs() < 1e-9 && (no.arrow.thickness - 6.0).abs() < 1e-9, "{no:?}");
+        let under = no.other.unwrap_or_else(|| panic!("{step}: no seam under the plates: {no:?}"));
+        assert!((under.step + step).abs() < 1e-9 && (under.at.y + 6.0).abs() < 1e-9, "{under:?}");
         let want = 120.0 * (6.0 * MARK_HEIGHT + step * step / 2.0);
-        assert!((volume - want).abs() <= 1e-6 * want, "{step}: {volume} != {want}");
+        let mark = no.mark(&no.arrow, no.arrow.mark_width(), MARK_HEIGHT).unwrap();
+        let below = no.mark(&under, under.mark_width(), MARK_HEIGHT).unwrap();
+        for m in [&mark, &below] {
+            let volume = m.volume_at(1e-9).unwrap();
+            assert!((volume - want).abs() <= 1e-6 * want, "{step}: {volume} != {want}");
+        }
         let (lo, hi) = bounds(&mark);
         assert!((lo[0] + 3.0).abs() < 1e-6 && (hi[0] - 3.0).abs() < 1e-6, "{step}: {lo:?} {hi:?}");
         assert!((lo[1] - step.min(0.0)).abs() < 1e-6 && (hi[1] - (step.max(0.0) + MARK_HEIGHT)).abs() < 1e-6, "{step}: {lo:?} {hi:?}");
+        let (lo, hi) = bounds(&below);
+        assert!((lo[1] - (step.min(0.0) - 6.0 - MARK_HEIGHT)).abs() < 1e-6 && (hi[1] - (step.max(0.0) - 6.0)).abs() < 1e-6, "{step}: {lo:?} {hi:?}");
         let offset = offset_notes(&no.notes);
         assert_eq!(offset.len(), usize::from(notice), "{step}: {:?}", no.notes);
         if let Some(note) = offset.first() {
@@ -1302,7 +1330,7 @@ fn a_backing_strip_not_under_the_root_is_refused() {
         assert_eq!(got, GrooveRefusal::BackingNotUnderRoot { face });
     }
     let backing = Backing { part: &wide.0, face: wide.1 };
-    let deep = FillOptions { depth: Some(4.0), ..flat() };
+    let deep = FillOptions { run_out: None, depth: Some(4.0), ..flat() };
     assert!(matches!(on_backing(&parts, &faces, backing, &deep), Err(GrooveRefusal::Invalid(_))));
     assert!(matches!(on_backing(&parts, &faces, Backing { face: 999, ..backing }, &flat()), Err(GrooveRefusal::Invalid(_))));
 }

@@ -958,6 +958,40 @@ fn a_node_within_reach_beside_a_pole_keeps_its_own_parameter() {
     }
 }
 
+#[test]
+fn consecutive_nodes_on_the_same_pole_line_do_not_cross() {
+    let s = cusp_patch();
+    let face = poles::Face::new(s.clone(), 0.0);
+    let rules = size::Rules::new(3.6e-3, 18.0, None);
+    let (h, _) = size::face_size(&s, &uv::domain(&s), &rules);
+    let half = std::f64::consts::FRAC_PI_2;
+    let reach = 3.6e-3;
+    for (u0, u1) in [(0.0, 0.0), (0.01, 0.01 + 2.0 * f64::EPSILON), (0.01, 0.02)] {
+        let uv = vec![
+            [u0, 0.0],
+            [half, 0.0],
+            [half, CUSP_V],
+            [u1, CUSP_V],
+        ];
+        let pts = uv
+            .iter()
+            .map(|q| s.derivs(q[0], q[1]).map(crate::vec::k3).expect("evaluates").0)
+            .collect();
+        let l = seam::Loop { uv, pts };
+        let Ok(p) = super::polygons(&face, std::slice::from_ref(&l), &rules, h, reach) else {
+            panic!("({u0:e}, {u1:e}): polygons failed");
+        };
+        let (area, crossing) = area_and_crossing(&p.uvs);
+        let want_area = (half - u0 + half - u1) * CUSP_V;
+        assert!(!crossing, "({u0:e}, {u1:e}): polygon crosses itself: {:?}", p.uvs);
+        assert!(
+            (area - want_area).abs() < 1e-9,
+            "({u0:e}, {u1:e}): twice area {area}, expected {want_area}"
+        );
+        assert_eq!(p.uvs.len(), 4, "({u0:e}, {u1:e}): unexpected split: {:?}", p.uvs);
+    }
+}
+
 /// tangency-labs/solidcraft#19628: the face of [`cusp_loop`] is planned on the mesh path, the
 /// run of the node beside the pole and the pole's copies fanned as one cap. It was refused
 /// with "a pole's cap cannot be fanned in (u, v)". Its triangles all turn one way in (u, v) and

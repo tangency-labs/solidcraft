@@ -411,7 +411,10 @@ impl Reading {
         self.axes = values.into();
     }
 
-    /// A new value of all six axes, arrived at `now` ([`Reading::record`]).
+    /// A new value of all six axes, arrived at `now` ([`Reading::record`]). Only the spacenavd, smed
+    /// and 3Dconnexion driver paths send all six together; Windows reads per axis, so there it
+    /// would be dead code (#34814).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn record_all(&mut self, axes: Axes, now: Instant) {
         let values: [i16; 6] = axes.into();
         for (axis, value) in values.into_iter().enumerate() {

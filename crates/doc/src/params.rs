@@ -1078,10 +1078,11 @@ impl Document {
         out
     }
 
-    /// Import user parameters (CSV with a header, or JSON `[{name, expression, unit?, comment?}]`):
-    /// existing ones are updated, new ones added, all checked before anything changes.
+    /// Import user parameters (CSV with a header, or JSON `[{name, expression, unit?, comment?,
+    /// favorite?}]`): existing ones are updated, new ones added, all checked before anything
+    /// changes. A `favorite` column or field, which export writes, sets or clears the favourite mark.
     pub fn import_params(&mut self, text: &str) -> Result<Vec<String>> {
-        let rows: Vec<(String, String, Option<String>, Option<String>)> = if text.trim_start().starts_with('[') {
+        let rows: Vec<ImportRow> = if text.trim_start().starts_with('[') {
             let v: serde_json::Value = serde_json::from_str(text).map_err(|e| DocError::Invalid(format!("parameters JSON: {e}")))?;
             v.as_array()
                 .ok_or_else(|| DocError::Invalid("parameters JSON must be a list".into()))?
@@ -1093,25 +1094,36 @@ impl Document {
                         s("expression").or_else(|| s("value")).unwrap_or_default(),
                         s("unit"),
                         s("comment"),
+                        match r.get("favorite") {
+                            None | Some(serde_json::Value::Null) => None,
+                            Some(serde_json::Value::Bool(b)) => Some(*b),
+                            Some(other) => Some(favorite_mark(other.as_str().unwrap_or_default())?),
+                        },
                     ))
                 })
                 .collect::<Result<_>>()?
         } else {
             let mut records = split_csv(text.strip_prefix('\u{feff}').unwrap_or(text), '\n');
-            let header = csv_fields(records.next().unwrap_or_default())?;
+            let header_line = records.next().unwrap_or_default();
+            let separator = crate::csv::separator(header_line);
+            let header = csv_fields(header_line, separator)?;
             let col = |n: &str| header.iter().position(|h| h.trim().eq_ignore_ascii_case(n));
             let (Some(ni), Some(ei)) = (col("name"), col("expression").or(col("value"))) else {
                 return Err(DocError::Invalid("the CSV needs `name` and `expression` columns".into()));
             };
-            let (ui, ci) = (col("unit"), col("comment"));
+            let (ui, ci, fi) = (col("unit"), col("comment"), col("favorite"));
             records
                 .filter(|record| !record.trim().is_empty())
                 .take(MAX_PARAMS + 1)
                 .map(|record| {
-                    let c = csv_fields(record)?;
+                    let c = csv_fields(record, separator)?;
                     let get = |i: Option<usize>| i.and_then(|i| c.get(i)).map(|s| s.trim().to_string());
                     let comment = ci.and_then(|i| c.get(i)).cloned();
-                    Ok((get(Some(ni)).unwrap_or_default(), get(Some(ei)).unwrap_or_default(), get(ui), comment))
+                    let favorite = match get(fi).filter(|mark| !mark.is_empty()) {
+                        Some(mark) => Some(favorite_mark(&mark)?),
+                        None => None,
+                    };
+                    Ok((get(Some(ni)).unwrap_or_default(), get(Some(ei)).unwrap_or_default(), get(ui), comment, favorite))
                 })
                 .collect::<Result<_>>()?
         };
@@ -1121,7 +1133,7 @@ impl Document {
         let mut row_by_name: BTreeMap<&str, usize> = BTreeMap::new();
         let mut previous_row = vec![None; rows.len()];
         let mut text_rows = vec![false; rows.len()];
-        for (index, (name, expression, unit, _)) in rows.iter().enumerate() {
+        for (index, (name, expression, unit, ..)) in rows.iter().enumerate() {
             // Validate before reference extraction, which caches expressions independently
             // of the document transaction.
             if expression.len() > 4096 {
@@ -1141,8 +1153,13 @@ impl Document {
         let mut next = self.clone();
         let (mut vals, _) = next.param_values();
         for index in ordered_rows {
-            let (n, e, u, c) = &rows[index];
+            let (n, e, u, c, _) = &rows[index];
             next.import_row(n, e, u.as_deref(), c.as_deref(), &mut vals)?;
+        }
+        for (name, .., favorite) in &rows {
+            if let Some(on) = favorite {
+                next.set_favorite(name.trim(), *on)?;
+            }
         }
         let numeric_order: BTreeMap<String, usize> =
             self.params.iter().map(|p| p.name.clone()).chain(rows.iter().map(|(n, ..)| n.clone())).enumerate().fold(
@@ -3003,6 +3020,18 @@ impl Document {
     }
 }
 
+/// One row of an imported parameter table: name, expression, unit, comment, favourite mark.
+type ImportRow = (String, String, Option<String>, Option<String>, Option<bool>);
+
+/// The `favorite` cell export writes: `true` or `false`.
+fn favorite_mark(text: &str) -> Result<bool> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        other => Err(DocError::Invalid(format!("`favorite` must be true or false, not `{other}`"))),
+    }
+}
+
 /// Split records or fields only outside quotes. A doubled quote toggles twice
 /// before the next separator, leaving it inside the same field.
 fn split_csv(text: &str, separator: char) -> impl Iterator<Item = &str> {
@@ -3015,8 +3044,8 @@ fn split_csv(text: &str, separator: char) -> impl Iterator<Item = &str> {
     })
 }
 
-fn csv_fields(record: &str) -> Result<Vec<String>> {
-    split_csv(record, ',')
+fn csv_fields(record: &str, separator: char) -> Result<Vec<String>> {
+    split_csv(record, separator)
         .map(|raw| {
             // `unguard` takes off the `'` an export put before a value a spreadsheet would run.
             let field = raw.trim();

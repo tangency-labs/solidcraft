@@ -7,7 +7,8 @@
 //! negative component along the setup beyond rounding) and, for a plane or a cylinder, a ray
 //! from a point inside the face, set a hair off it, along the setup meets no face of the body
 //! (nothing shades it). The stock's underside, a plane square to the setup at the lowest level
-//! of the body, counts as reached. Other surfaces are not judged. The shadow test is skipped
+//! of the body, counts as reached. Other surfaces are not judged: they are neither reached nor
+//! undercuts, and [`Report::unjudged`] lists them with their surface kind. The shadow test is skipped
 //! for a body whose faces squared times its setups pass [`MAX_RAY_WORK`] (the report says so:
 //! [`Report::shadows`]); the faces are then judged by orientation alone.
 //!
@@ -123,6 +124,19 @@ pub struct Undercut {
     pub at: Vec3,
 }
 
+/// A face the reach test did not judge, so it is neither reached nor an undercut: its surface is
+/// not a plane or a cylinder, or it has no shell side or boundary to read.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Unjudged {
+    /// The record face.
+    pub face: usize,
+    /// The kind of its surface (`plane`, `cylinder`, `cone`, `sphere`, `torus`, `spline`,
+    /// `revolution`, `blend` or `sweep`).
+    pub surface: &'static str,
+    /// A point on the face's boundary, near its middle (none for a face with no boundary).
+    pub at: Option<Vec3>,
+}
+
 /// Two opposite parallel planar faces with material between them, closer than the limit.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ThinWall {
@@ -168,6 +182,8 @@ pub struct Report {
     pub corners: Vec<Corner>,
     /// The faces no setup reaches.
     pub undercuts: Vec<Undercut>,
+    /// The faces that were not judged for reach, so none of them is an undercut here.
+    pub unjudged: Vec<Unjudged>,
     /// The walls under the limit.
     pub thin_walls: Vec<ThinWall>,
     /// The planar wall-to-wall air gaps up to the gap limit along a reachable setup.
@@ -260,6 +276,7 @@ pub fn analyse(query: &Query, setups: &[Vec3], min_wall: f64, max_gap: f64) -> R
         rounds: rounds(record, &forward, &bounds, &units, &reach),
         corners: corners(record, &forward, &units, &reach),
         undercuts: undercuts(&reach, &bounds),
+        unjudged: unjudged(record, &reach, &bounds),
         thin_walls,
         thin_walls_checked,
         gaps,
@@ -587,6 +604,34 @@ fn undercuts(reach: &[Option<Row>], bounds: &[Vec<Vec3>]) -> Vec<Undercut> {
         }
     }
     out
+}
+
+/// The faces `reachability` left without a row: not judged, so no setup reaches them and none
+/// names them an undercut.
+fn unjudged(record: &Brep, reach: &[Option<Row>], bounds: &[Vec<Vec3>]) -> Vec<Unjudged> {
+    let mut out = Vec::new();
+    for (f, (row, face)) in reach.iter().zip(&record.faces).enumerate() {
+        if row.is_none() {
+            let points = bounds.get(f).map_or(&[][..], Vec::as_slice);
+            out.push(Unjudged { face: f, surface: surface_kind(&face.surface), at: representative(points) });
+        }
+    }
+    out
+}
+
+/// The name of a surface's kind, for a reply.
+fn surface_kind(surface: &Surface) -> &'static str {
+    match surface {
+        Surface::Plane { .. } | Surface::PlaneThrough { .. } => "plane",
+        Surface::Cylinder { .. } => "cylinder",
+        Surface::Cone { .. } => "cone",
+        Surface::Sphere { .. } | Surface::BallPatch { .. } => "sphere",
+        Surface::Torus { .. } => "torus",
+        Surface::Spline { .. } | Surface::RationalSpline { .. } => "spline",
+        Surface::PlacedRevolution { .. } => "revolution",
+        Surface::Blend { .. } => "blend",
+        Surface::Sweep { .. } => "sweep",
+    }
 }
 
 /// Two unit vectors square to `n` and to each other.

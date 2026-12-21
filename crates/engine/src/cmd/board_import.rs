@@ -229,7 +229,19 @@ fn insert_gerber(s: &mut Session, p: &Value) -> Result<Value> {
             outline_path = Some(found.name.as_str());
         }
         if drill_paths.is_empty() && drill_texts.is_empty() && p.get("drills").is_none_or(Value::is_null) {
-            drill_paths = set.files.iter().filter(|f| f.role == SetRole::Drill).take(MAX_DRILL_FILES).map(|f| f.name.clone()).collect();
+            let found: Vec<&str> = set.files.iter().filter(|f| f.role == SetRole::Drill).map(|f| f.name.as_str()).collect();
+            if found.len() > MAX_DRILL_FILES {
+                let shown: Vec<&str> = found[MAX_DRILL_FILES..].iter().take(3).copied().collect();
+                let more = found.len() - MAX_DRILL_FILES - shown.len();
+                let tail = if more > 0 { format!(" and {more} more") } else { String::new() };
+                warnings.push(format!(
+                    "{}: {} drill files were found; only the first {MAX_DRILL_FILES} were read, so the holes of {}{tail} are missing",
+                    set.source,
+                    found.len(),
+                    shown.join(", ")
+                ));
+            }
+            drill_paths = found.into_iter().take(MAX_DRILL_FILES).map(str::to_string).collect();
         }
         if layer_sources.is_empty() && p.get("layers").is_none_or(Value::is_null) && p.get("layers_text").is_none_or(Value::is_null) {
             layer_sources = board_layers::ROLES
