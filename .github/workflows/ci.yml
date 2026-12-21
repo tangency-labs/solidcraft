@@ -618,9 +618,11 @@ jobs:
           # on its release-<version> branch, with a tree that is exactly its merge base plus the version
           # bump and the format fold (scripts/ci/release_pr.py replays them; a title proves nothing). Its
           # merge batch runs alone and runs the full suite before it lands, so here only the repository
-          # checks run, and `Release version PR` marks the head for the merge tooling.
+          # checks run, and `Release version PR` marks the head for the merge tooling. A fold-only release
+          # PR (the version already on main, a late fold into it) is the same on a release-<version>-<what>
+          # branch; release_pr.py proves it folds something and nothing else.
           if [ "$EVENT_NAME" = pull_request ] && [ "$HEAD_REPO" = "$REPO" ] && [ "$PR_AUTHOR" = "$RELEASE_AUTHOR" ] \
-            && [[ "$HEAD_REF" =~ ^release-[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
+            && [[ "$HEAD_REF" =~ ^release-[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?(-[a-z0-9][a-z0-9.-]*)?$ ]]; then
             release_pr=$(python3 -I scripts/ci/release_pr.py --base "$BASE_SHA" --head "$HEAD_SHA" --branch "$HEAD_REF" | sed -n 's/^release=//p')
             if [ -n "$release_pr" ]; then
               echo "Release $release_pr version PR: repository checks only; its merge batch runs the full suite."
