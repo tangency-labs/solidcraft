@@ -13,8 +13,9 @@
 //! Two curves may lie along each other over a stretch: corners at one distance from the centre
 //! of a whole turn trace one circle. Each is then cut where the other's ends lie on it, so their
 //! pieces along each other end together and one of them is kept; no crossings are looked for
-//! between them. A piece kept as boundary that no loop takes, longer than a few joining
-//! tolerances, means a loop that did not close: the region is refused, not built without it.
+//! between them. Pieces kept as boundary that no loop takes, joined end to end into a chain
+//! longer than [`LOST`] joining tolerances, mean a loop that did not close: the region is
+//! refused, not built without it.
 //!
 //! Upstream: none (not in SMLib).
 //!
@@ -622,12 +623,104 @@ pub(super) fn loops(
             out.push(lp);
         }
     }
-    // a piece kept as boundary that no loop takes is short where a side was judged wrongly near
-    // a tangential join; a longer one belongs to a loop that did not close (a hole), and the
-    // region without it would be wrong: none
-    let lost = kept
+    let left: Vec<[P2; 4]> = kept
         .iter()
         .zip(&in_loop)
-        .any(|(c, &l)| !l && len2(sub2(c[3], c[0])) > LOST * eps);
-    (!lost).then_some(out)
+        .filter_map(|(c, &l)| (!l).then_some(*c))
+        .collect();
+    (!lost(&left, eps)).then_some(out)
+}
+
+/// Whether the kept pieces no loop takes hold a loop that did not close. A lone piece no loop
+/// takes is short where a side was judged wrongly near a tangential join; pieces that join end
+/// to end into a chain longer than [`LOST`] joining tolerances belong to a loop that did not
+/// close (a hole), and the region without it would be wrong. The chain is measured whole, so a
+/// small hole whose pieces are each shorter than that is not dropped.
+fn lost(left: &[[P2; 4]], eps: f64) -> bool {
+    let near = |a: P2, b: P2| len2(sub2(a, b)) <= 10.0 * eps;
+    // a piece's length: its arc's, by chords between eight points along it
+    let length = |c: &[P2; 4]| {
+        (0..8_i32)
+            .map(|k| {
+                let (u0, u1) = (f64::from(k) / 8.0, f64::from(k + 1) / 8.0);
+                len2(sub2(eval(c, u1), eval(c, u0)))
+            })
+            .sum::<f64>()
+    };
+    // chains: pieces joined where an end of one is near an end of another, either way round
+    // (a side judged wrongly may have kept a piece reversed), each chain named by its root
+    let n = left.len();
+    let mut up: Vec<usize> = (0..n).collect();
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let (Some(a), Some(b)) = (left.get(i), left.get(j)) else {
+                continue;
+            };
+            if [a[0], a[3]].iter().any(|&p| near(p, b[0]) || near(p, b[3])) {
+                let (ri, rj) = (root(&up, i), root(&up, j));
+                if let Some(r) = up.get_mut(ri) {
+                    *r = rj;
+                }
+            }
+        }
+    }
+    let mut total = vec![0.0f64; n];
+    for (k, c) in left.iter().enumerate() {
+        if let Some(t) = total.get_mut(root(&up, k)) {
+            *t += length(c);
+        }
+    }
+    total.iter().any(|&t| t > LOST * eps)
+}
+
+/// The root of `k`'s chain: `up` followed until it points at itself.
+fn root(up: &[usize], mut k: usize) -> usize {
+    while let Some(&u) = up.get(k) {
+        if u == k {
+            break;
+        }
+        k = u;
+    }
+    k
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(a: P2, b: P2) -> [P2; 4] {
+        cubic(&Seg::Line(a, b))
+    }
+
+    /// A small hole whose loop did not close, one of its four sides cut out: each side left is
+    /// shorter than [`LOST`] joining tolerances (so no one piece shows it), but the three join
+    /// end to end into a chain longer than that, and the region is refused.
+    #[test]
+    fn a_small_hole_that_did_not_close_is_lost() {
+        let eps = 1e-5;
+        let side = 0.6 * LOST * eps;
+        let [a, b, c, d] = [[0.0, 0.0], [side, 0.0], [side, side], [0.0, side]];
+        // clockwise, as a hole runs; the side from d to a cut out
+        let left = [line(a, d), line(d, c), line(c, b)];
+        assert!(left.iter().all(|p| len2(sub2(p[3], p[0])) <= LOST * eps));
+        assert!(lost(&left, eps));
+        // one piece reversed (a side judged wrongly) still joins the chain
+        let turned = [line(a, d), line(c, d), line(c, b)];
+        assert!(lost(&turned, eps));
+    }
+
+    /// Lone short pieces apart from each other (sides judged wrongly near tangential joins)
+    /// are not a lost loop.
+    #[test]
+    fn lone_short_pieces_are_not_lost() {
+        let eps = 1e-5;
+        let side = 0.6 * LOST * eps;
+        let left = [
+            line([0.0, 0.0], [side, 0.0]),
+            line([1.0, 0.0], [1.0, side]),
+            line([0.0, 1.0], [side, 1.0]),
+        ];
+        assert!(!lost(&left, eps));
+        assert!(!lost(&[], eps));
+    }
 }
