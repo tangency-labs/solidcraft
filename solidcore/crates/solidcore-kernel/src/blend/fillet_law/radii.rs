@@ -111,47 +111,9 @@ impl FilletLaw {
         let Some(path) = chain_path(b, edges, start)? else {
             return Ok(None);
         };
-        // each edge's share of the chain, in the chain's order: its parameter interval as the
-        // smooth sequence joins it (`CreateSmoothEdgeSequence`), stretched so the joined
-        // curve's speed agrees where two edges meet, so the law is one function of the
-        // joined curve's parameter and as smooth along it as its own curve
-        let mut lengths = Vec::new();
-        let (mut stretch, mut exit_speed) = (1.0, None);
-        for &(i, reversed) in &path {
-            let Some(&e) = edges.get(i) else {
-                return Ok(None);
-            };
-            let curve =
-                b.edge(e)?.curve.as_ref().ok_or_else(|| {
-                    SolidError::invalid_input(OP_CHAIN, "an edge without a curve")
-                })?;
-            let interval = topo_edge::interval(b, e)?;
-            let length = curve.length(k, &interval, EFF_ZERO)?;
-            if !(length.is_finite() && length > k.tolerances.zone_tol_3d) {
-                return Ok(None);
-            }
-            let speed = |t: f64| -> Result<f64> {
-                Ok(curve
-                    .evaluate(k, t, 1, false, true)?
-                    .get(1)
-                    .copied()
-                    .map_or(0.0, Vec3::length))
-            };
-            let (lo, hi) = (speed(interval.min())?, speed(interval.max())?);
-            let (entry, exit) = if reversed { (hi, lo) } else { (lo, hi) };
-            if !(entry.is_finite() && exit.is_finite() && entry > EFF_ZERO && exit > EFF_ZERO) {
-                return Ok(None);
-            }
-            if let Some(before) = exit_speed {
-                stretch *= entry / before;
-            }
-            exit_speed = Some(exit);
-            let share = interval.length() * stretch;
-            if !(share.is_finite() && share > 0.0) {
-                return Ok(None);
-            }
-            lengths.push(share);
-        }
+        let Some(lengths) = chain_shares(k, b, edges, &path)? else {
+            return Ok(None);
+        };
         let total: f64 = lengths.iter().sum();
         if !(total.is_finite() && total > 0.0) {
             return Err(SolidError::invalid_input(
@@ -180,6 +142,61 @@ impl FilletLaw {
     }
 }
 
+/// Each edge's share of the chain `path` (of `edges`, as [`chain_path`] gives it), in the
+/// chain's order: its parameter interval as the smooth sequence joins it, stretched so the
+/// joined curve's speed agrees where two edges meet ([`FilletLaw::chain_of_radii`]). `None`
+/// for an edge no longer than the zone tolerance or one that stops at an end.
+pub(super) fn chain_shares(
+    k: &Kernel,
+    b: &Brep,
+    edges: &[EdgeId],
+    path: &[(usize, bool)],
+) -> Result<Option<Vec<f64>>> {
+    // each edge's share of the chain, in the chain's order: its parameter interval as the
+    // smooth sequence joins it (`CreateSmoothEdgeSequence`), stretched so the joined
+    // curve's speed agrees where two edges meet, so the law is one function of the
+    // joined curve's parameter and as smooth along it as its own curve
+    let mut lengths = Vec::new();
+    let (mut stretch, mut exit_speed) = (1.0, None);
+    for &(i, reversed) in path {
+        let Some(&e) = edges.get(i) else {
+            return Ok(None);
+        };
+        let curve = b
+            .edge(e)?
+            .curve
+            .as_ref()
+            .ok_or_else(|| SolidError::invalid_input(OP_CHAIN, "an edge without a curve"))?;
+        let interval = topo_edge::interval(b, e)?;
+        let length = curve.length(k, &interval, EFF_ZERO)?;
+        if !(length.is_finite() && length > k.tolerances.zone_tol_3d) {
+            return Ok(None);
+        }
+        let speed = |t: f64| -> Result<f64> {
+            Ok(curve
+                .evaluate(k, t, 1, false, true)?
+                .get(1)
+                .copied()
+                .map_or(0.0, Vec3::length))
+        };
+        let (lo, hi) = (speed(interval.min())?, speed(interval.max())?);
+        let (entry, exit) = if reversed { (hi, lo) } else { (lo, hi) };
+        if !(entry.is_finite() && exit.is_finite() && entry > EFF_ZERO && exit > EFF_ZERO) {
+            return Ok(None);
+        }
+        if let Some(before) = exit_speed {
+            stretch *= entry / before;
+        }
+        exit_speed = Some(exit);
+        let share = interval.length() * stretch;
+        if !(share.is_finite() && share > 0.0) {
+            return Ok(None);
+        }
+        lengths.push(share);
+    }
+    Ok(Some(lengths))
+}
+
 /// Normalization and mirroring must both preserve a positive parameter width.
 fn chain_law_map(from: f64, to: f64, reversed: bool) -> Result<Extent1d> {
     let (lo, hi) = if reversed {
@@ -199,7 +216,11 @@ fn chain_law_map(from: f64, to: f64, reversed: bool) -> Result<Extent1d> {
 /// The edges of `edges` (of `b`) as one open chain from its end nearest `start`: each edge's
 /// index in `edges` and whether its curve runs back along the chain (from its end vertex).
 /// `None` for edges that are not one open chain.
-fn chain_path(b: &Brep, edges: &[EdgeId], start: Vec3) -> Result<Option<Vec<(usize, bool)>>> {
+pub(super) fn chain_path(
+    b: &Brep,
+    edges: &[EdgeId],
+    start: Vec3,
+) -> Result<Option<Vec<(usize, bool)>>> {
     let mut ends = Vec::new();
     for (n, &e) in edges.iter().enumerate() {
         if edges.get(..n).is_some_and(|before| before.contains(&e)) {

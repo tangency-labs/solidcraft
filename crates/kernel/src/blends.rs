@@ -176,6 +176,21 @@ pub fn fillet_variable_spline_chain(body: &Body, edges: &[Vec3], start: Vec3, sp
     }
 }
 
+/// Round a chain of edges between the same two faces with the rolling ball whose contact with one
+/// of them follows the hold line `hold`, a polyline on or near that face from one end of the chain
+/// to the other: the radius varies along the chain so that the round meets that face along the
+/// line.
+///
+/// # Errors
+/// A hold line no round follows (it touches the other face, turns back along the chain or stops
+/// short of an end), refused with why; those of [`fillet_variable_spline_chain`].
+pub fn fillet_hold_line(body: &Body, edges: &[Vec3], hold: &[Vec3]) -> Result<Body> {
+    let op = OpKind::Fillet;
+    match which(op) {
+        Which::Solidcore => crate::held_kernel::reran(op.name(), || adapter::fillet_hold_line_chain(body, edges, hold)),
+    }
+}
+
 /// [`crate::fillet`] of `radius`, each edge whose round is too large for its faces tapered to
 /// fit instead, with the taper each edge took (`None`: the constant round).
 ///

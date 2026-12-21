@@ -9914,6 +9914,12 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
             frame = st.and_then(|st| st.body(&a.body)).map(|b| body_world(doc, b));
             reads.placed_body(st, &a.body);
             reads.placed_body(st, &b.body);
+            // A hold line's curves are read from their sketches.
+            if let FeatureKind::SurfaceFillet { hold: Some(line), .. } = &f.kind {
+                for sketch in line.sketches() {
+                    read_mapped_sketch(&mut reads, sketch.0);
+                }
+            }
         }
         // A Stitch sews each body where it is shown from its first body's frame.
         FeatureKind::Stitch { bodies, body_features, form_seam: None, .. } => {

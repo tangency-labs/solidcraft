@@ -342,7 +342,22 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             warn_empty_cut(st, f, *operation, "a body", warning, |st| apply_traced(doc, st, f, tools, *operation, &resolved_targets))
         }
-        FeatureKind::SurfaceFillet { a, b, radius, trim, extend } => {
+        FeatureKind::SurfaceFillet { a, b, trim, extend, hold: Some(line), .. } => {
+            // The hold line, in the feature's frame, as the points the round meets `a` along.
+            let line = super::rail_polylines(doc, st, std::slice::from_ref(line), f.component, a.point.0)?.into_iter().next().unwrap_or_default();
+            if line.len() < 2 {
+                return Err(DocError::Invalid("Surface Fillet: the hold line needs its curves".into()));
+            }
+            let round = |body: &kernel::Body, seams: &[Vec<Vec3>]| match seams {
+                [seam] => Ok(kernel::fillet_hold_line(body, seam, &line)?),
+                _ => Err(DocError::Invalid(format!(
+                    "Surface Fillet: a hold line rounds one seam, and these surfaces meet along {}: trim them so they meet along one",
+                    seams.len()
+                ))),
+            };
+            round_seam(doc, st, f, [a, b], *trim, *extend, &round)
+        }
+        FeatureKind::SurfaceFillet { a, b, radius, trim, extend, hold: None } => {
             let r = val(vals, radius, Kind::Length)?;
             if !(r.is_finite() && r > 0.0) {
                 return Err(DocError::Invalid("Surface Fillet: the radius must be positive".into()));

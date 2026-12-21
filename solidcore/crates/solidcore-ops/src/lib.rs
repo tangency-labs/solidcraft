@@ -206,6 +206,7 @@ pub use blend::fillet_variable_ordered;
 pub use blend::fillet_variable_ordered_with;
 pub use blend::fillet_variable_with;
 pub use blend::fit_step;
+pub use blend::hold_line_radii;
 pub use blend::largest_that_fits;
 pub use blend::plane_face_survives;
 pub use blend::rolled_off_other_face;

@@ -16,9 +16,11 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::crv_fit::p1::ParamMethod;
 
 mod arc_length;
+mod hold_line;
 mod radii;
 
 pub use arc_length::ArcLengthMap;
+pub use hold_line::{HoldRefusal, HOLD_END_SLACK, HOLD_SAMPLES};
 
 /// Why an evaluation asked for one derivative has it: it returns the point and the
 /// derivative.

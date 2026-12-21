@@ -95,6 +95,22 @@ pub fn fillet_variable_spline_chain(body: &Body, edges: &[Vec3], start: Vec3, sp
     Ok(made)
 }
 
+/// Round the edges at `edges`, one tangent chain between the same two faces, with the rolling
+/// ball whose contact with one of them follows the hold line `hold` (points on or near that
+/// face, from one end of the chain to the other): the radius at each point of the line is the
+/// ball's that touches that face there and the other face too, and the round is
+/// [`fillet_variable_spline_chain`] with the smooth law through those radii. A hold line no law
+/// follows (it touches the other face, turns back along the chain or stops short of an end) is
+/// refused with why.
+pub fn fillet_hold_line_chain(body: &Body, edges: &[Vec3], hold: &[Vec3]) -> Result<Body> {
+    let _span = solidcraft_profile::span("kernel", "fillet_hold_line_chain");
+    body.require_brep("fillet")?;
+    let start = *hold.first().ok_or_else(|| KernelError::Invalid("a hold line needs its points".into()))?;
+    let law = crate::blend_smlib::hold_line_radii(body, edges, start, hold)?;
+    let spline = RadiusSpline::of_points(&law, true)?;
+    fillet_variable_spline_chain(body, edges, start, &spline)
+}
+
 /// A straight edge between two planar faces as the variable blend sees it: the body's record,
 /// the frame at the edge, and its ends (start first).
 struct EdgeSetup {

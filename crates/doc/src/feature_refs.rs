@@ -81,6 +81,7 @@ impl FeatureKind {
                     entries(line.sketch, &mut line.curves);
                 }
             }
+            FeatureKind::SurfaceFillet { hold: Some(line), .. } => entries(line.sketch, &mut line.curves),
             FeatureKind::Sweep { path_sketch, path, rails: r, .. } => {
                 entries(*path_sketch, path);
                 rails(r);

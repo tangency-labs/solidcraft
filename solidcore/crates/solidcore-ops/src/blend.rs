@@ -9062,6 +9062,51 @@ pub fn fillet_variable_chain_from_section(
     })
 }
 
+/// The (position, radius) points of the rolling-ball law along the chain `edges` (indices into
+/// the body's native edge list, one open chain between the same two faces, 0 at its end nearest
+/// `start`) whose round touches the face the hold line `hold` lies on along that line: the
+/// kernel's [`FilletLaw::hold_line_radii`], in order of position from 0 to 1, for the law of
+/// [`fillet_variable_chain_from`]. Each point of `hold` is taken to the nearest point of its face.
+///
+/// # Errors
+/// [`Error::Argument`] for no edges, an edge index out of range or named twice, or a point that
+/// is not finite; [`Error::Unsupported`] naming why for a hold line no law follows (edges not
+/// one open chain between two faces, a line touching the other face, turning back along the
+/// chain or stopping short of an end of it, a ball that finds no radius); the kernel's refusals
+/// of the closest points and the edges' curves.
+pub fn hold_line_radii(
+    body: &Body,
+    edges: &[usize],
+    start: [f64; 3],
+    hold: &[[f64; 3]],
+) -> Result<Vec<(f64, f64)>> {
+    let finite = |p: &[f64; 3]| p.iter().all(|x| x.is_finite());
+    if edges.is_empty() || !finite(&start) || hold.len() < 2 || !hold.iter().all(finite) {
+        return Err(Error::Argument);
+    }
+    read_body("hold_line_radii", body, |k, b| {
+        let list = b.edge_list();
+        let mut ids = Vec::new();
+        for &i in edges {
+            let Some(&e) = list.get(i) else {
+                return Ok(Err(Error::Argument));
+            };
+            if ids.contains(&e) {
+                return Ok(Err(Error::Argument));
+            }
+            ids.push(e);
+        }
+        let pts: Vec<Vec3> = hold.iter().map(|&[x, y, z]| Vec3::new(x, y, z)).collect();
+        let [x, y, z] = start;
+        Ok(
+            match FilletLaw::hold_line_radii(k, b, &ids, Vec3::new(x, y, z), &pts)? {
+                Ok(law) => Ok(law),
+                Err(why) => Err(Error::Unsupported(why)),
+            },
+        )
+    })?
+}
+
 #[derive(Clone, Copy)]
 enum VariableStart {
     Vertex(usize),

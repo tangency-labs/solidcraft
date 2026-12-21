@@ -134,6 +134,13 @@ pub(crate) fn fillet_variable_chain(body: &Body, edges: &[Vec3], start: Vec3, sp
     imp::variable_chain(body, edges, start, spline)
 }
 
+/// The (position, radius) points of the rolling-ball law along the chain at `edges`, 0 at its
+/// end nearest `start`, whose round touches the face the hold line `hold` lies on along that
+/// line ([`crate::fillet_hold_line_chain`]).
+pub(crate) fn hold_line_radii(body: &Body, edges: &[Vec3], start: Vec3, hold: &[Vec3]) -> Result<Vec<(f64, f64)>> {
+    imp::hold_line_radii(body, edges, start, hold)
+}
+
 /// How a pick near no edge is refused ([`picked_edges`]): the start of its message, for a caller
 /// that takes that miss as "not on this body" ([`crate::bead::edge_near`]).
 pub(crate) const NO_EDGE_NEAR: &str = "no edge near the pick";
@@ -706,6 +713,29 @@ mod imp {
         run(body, "variable fillet", &picked.edges, |b, edge_ids| match edge_ids {
             Some(edge_ids) => b.fillet_variable_chain_edges(edge_ids, [start.x, start.y, start.z], spline.degree, &spline.knots, &spline.radii),
             None => b.fillet_variable_chain(&picked.points, tol, [start.x, start.y, start.z], spline.degree, &spline.knots, &spline.radii),
+        })
+    }
+
+    pub(super) fn hold_line_radii(body: &Body, edges: &[Vec3], start: Vec3, hold: &[Vec3]) -> Result<Vec<(f64, f64)>> {
+        body.require_brep("fillet")?;
+        if !start.is_finite() || hold.iter().any(|p| !p.is_finite()) {
+            return Err(KernelError::Invalid("a hold line's points must be finite".into()));
+        }
+        let picked = resolve(body, edges)?;
+        let tol = pick_tolerance(body);
+        guard("hold line", || {
+            let (sb, order) = smlib_operand_ordered(body)?;
+            let edge_ids = smlib_edges_for_blend(&picked.edges, order.as_ref());
+            let at = [start.x, start.y, start.z];
+            let line: Vec<[f64; 3]> = hold.iter().map(|p| [p.x, p.y, p.z]).collect();
+            let law = match edge_ids {
+                Some(ids) => sb.hold_line_radii_edges(&ids, at, &line),
+                None => sb.hold_line_radii(&picked.points, tol, at, &line),
+            };
+            law.map_err(|e| match e {
+                SmError::Unported(why) => KernelError::Invalid(format!("the hold line gives no round: {why}")),
+                e => failed("hold line", "law", e),
+            })
         })
     }
 
