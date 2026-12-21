@@ -2730,14 +2730,17 @@ fn redistribute_inner_loops(
     // loop lifts to a disk ([`new_face_outer_box`]), the region a loop bounds lies within the
     // loop's box, so an inner loop sampled outside the box of the new face's outer loop
     // is not in the new face and stays: only when every edge has a box.
-    let new_outer_box = new_face_outer_box(k, b, face, new_face, missing_new)?;
     // Not upstream (#12063): the same holds for the face that keeps the original record.
     // Each inner loop lies in one of the two faces (the cut runs between the loops, not
     // through them), so a loop sampled outside the box of this face's outer loop is in
     // the new face and moves without being classified. Where the cut takes a small piece
     // off a face holding many loops, the new face is often the large rest: its box holds
     // every loop, and every loop moves, each classified, at every cut.
-    let kept_outer_box = new_face_outer_box(k, b, new_face, face, missing_original)?;
+    // Both boxes are taken at the first inner loop to place: a cut that leaves the face no
+    // other loop (each piece a face is built of, its loop closing on the face's natural
+    // domain) reads neither. They only read the B-rep, and nothing before the first loop
+    // writes it, so they are the boxes the face had here.
+    let mut boxes = None;
 
     // Not upstream (#12063): the C++ starts the scan over after each move. Whether a loop
     // moves is decided from its own sample point against the two faces' outer loops (both
@@ -2758,6 +2761,16 @@ fn redistribute_inner_loops(
                 "inner loop has null vertex",
             )?;
             (b.vertex(v)?.point, b.vertex(v)?.tolerance)
+        };
+        let (new_outer_box, kept_outer_box) = if let Some(both) = boxes {
+            both
+        } else {
+            let both = (
+                new_face_outer_box(k, b, face, new_face, missing_new)?,
+                new_face_outer_box(k, b, new_face, face, missing_original)?,
+            );
+            boxes = Some(both);
+            both
         };
         // (WR-527) no move - the test point is outside the new face's outer loop
         // box, even at the retry tolerance below

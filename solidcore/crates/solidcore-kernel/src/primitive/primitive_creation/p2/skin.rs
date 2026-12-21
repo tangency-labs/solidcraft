@@ -39,7 +39,7 @@ use crate::primitive::primitive_creation::p3::skin_sources::{
 };
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::Surface;
-use crate::sweep::skin_ends::SkinEnd;
+use crate::sweep::skin_ends::{SkinEnd, SkinStarts};
 use crate::sweep::topology_sweep::access::FaceRef;
 use crate::topology::{BrepId, FaceId};
 
@@ -156,7 +156,7 @@ impl PrimitiveCreation {
             [start_faces, side_faces, end_faces],
             transferred,
             [SkinEnd::Free; 2],
-            false,
+            SkinStarts::default(),
             None,
         )
     }
@@ -196,7 +196,7 @@ impl PrimitiveCreation {
             [start_faces, side_faces, end_faces],
             transferred,
             [SkinEnd::Free; 2],
-            false,
+            SkinStarts::default(),
             Some(trace),
         )
     }
@@ -211,9 +211,9 @@ impl PrimitiveCreation {
     ///
     /// Those of [`PrimitiveCreation::create_skin_primitive`]; for a [`SkinEnd::Square`] end,
     /// `InvalidInput` for profiles that are not closed planar loops and for an end with no
-    /// side to leave to ([`crate::sweep::skin_ends::end_tangents_of`]). With `matched` each
-    /// closed profile's start is kept as given
-    /// ([`PrimitiveCreation::create_skin_from_faces_traced`]).
+    /// side to leave to ([`crate::sweep::skin_ends::end_tangents_of`]). `starts` says where each
+    /// closed profile starts ([`SkinStarts`]; with `starts.matched` each is kept as given,
+    /// [`PrimitiveCreation::create_skin_from_faces_traced`]).
     #[allow(clippy::too_many_arguments)] // upstream's arguments, the ends and the trace
     pub fn create_skin_primitive_with_ends(
         &mut self,
@@ -227,7 +227,7 @@ impl PrimitiveCreation {
         [start_faces, side_faces, end_faces]: [&mut Vec<FaceId>; 3],
         transferred: &mut Vec<bool>,
         ends: [SkinEnd; 2],
-        matched: bool,
+        starts: SkinStarts,
         trace: Option<&mut SkinTrace>,
     ) -> Result<()> {
         skin_primitive_internal(
@@ -242,7 +242,7 @@ impl PrimitiveCreation {
             [start_faces, side_faces, end_faces],
             transferred,
             ends,
-            matched,
+            starts,
             trace,
         )
     }
@@ -261,7 +261,7 @@ fn skin_primitive_internal(
     [start_faces, side_faces, end_faces]: [&mut Vec<FaceId>; 3],
     transferred: &mut Vec<bool>,
     ends: [SkinEnd; 2],
-    matched: bool,
+    starts: SkinStarts,
     trace: Option<&mut SkinTrace>,
 ) -> Result<()> {
     // empty entity maps
@@ -311,7 +311,7 @@ fn skin_primitive_internal(
             [start_faces, side_faces, end_faces],
             transferred,
             ends,
-            matched,
+            starts,
             trace,
         );
         a.delete_brep(scratch);
@@ -336,7 +336,7 @@ fn skin_with_scratch(
     [start_faces, side_faces, end_faces]: [&mut Vec<FaceId>; 3],
     transferred: &mut [bool],
     ends: [SkinEnd; 2],
-    matched: bool,
+    starts: SkinStarts,
     trace: Option<&mut SkinTrace>,
 ) -> Result<()> {
     // Loop provenance is needed for wall construction even without a sources request.
@@ -520,7 +520,7 @@ fn skin_with_scratch(
         approx_tol,
         degree,
         ends,
-        matched,
+        starts,
         side_faces,
         trace.as_deref_mut(),
     )?;
