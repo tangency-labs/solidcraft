@@ -219,7 +219,9 @@ pub fn helix_phases(
         let v = sub(p, axis_point);
         let h = dot(v, axis);
         let off = sub(v, scaled(axis, h));
-        if !(length_squared(off) > 0.0) {
+        // On the axis (or not a number): no angle.
+        let across = length_squared(off);
+        if across.is_nan() || across <= 0.0 {
             return None;
         }
         let a = angle_near(off, radial, tangent, near);

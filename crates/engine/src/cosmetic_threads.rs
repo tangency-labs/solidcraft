@@ -96,7 +96,8 @@ pub fn segments_with_budget(body: &ModelBody, mesh: &Mesh, threads: &[ThreadInfo
         let spacing = t.pitch.max((length + 2.0 * tilt) / bands);
         // Each stroke is a helix that rises this many band spacings a turn: a whole number, so
         // a stroke goes on across the seam at the half turn, and close to the slope of 0.18 the
-        // marking has always had. It is schematic: the thread's own lead is far too fine to read.
+        // marking has always had (steeper only where one spacing a turn is already more). It is
+        // schematic: the thread's own lead and starts are far too fine to read at this density.
         // `spacing` is at least 2 tilt / 32, so this is at most about 101.
         let turns = (std::f64::consts::TAU * tilt / spacing).round().clamp(1.0, 128.0);
         // A right-hand thread rises as it turns anticlockwise about its axis, as a modelled one
