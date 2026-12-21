@@ -1,5 +1,6 @@
 use super::*;
 use crate::{scenario::Harness, ui_kit::LayoutMode};
+use solidcraft_engine::doc::ids::ObjectId;
 
 use crate::ui_kit::toast::{
     self, Action as ToastKind, Lead as ToastLead, action_spots as toast_action_spots, action_spots_trailing as toast_action_spots_trailing,
@@ -1103,6 +1104,65 @@ fn toast_card_uses_shell_tokens_wraps_and_rejects_hostile_rects() {
                     .any(|s| matches!(&s.shape, Shape::Circle(c) if c.radius == 3.0 && c.fill == if error { t.error } else { t.text }))
             );
         }
+    }
+}
+
+/// A 3D line's end picked for a constraint is ringed where it stands in the world, as a planar
+/// sketch point is.
+#[test]
+fn a_3d_point_picked_for_a_constraint_is_ringed() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.options", json!({"sketch_3d":true})).unwrap();
+    let line = h.app.run("sketch.line3d", json!({"points":[[0, 5, 3],[8, 6, 7]]})).unwrap()["curves"][0].as_str().unwrap().to_string();
+    h.call("ui.view", json!({"view":"home"}));
+    h.settle();
+    let proj = display_proj(&h.app);
+    for cmd in ["sketch.constraint.coincident", "sketch.constraint.perpendicular"] {
+        let mut tool = crate::tools::Tool::for_command(cmd).unwrap();
+        tool.picks = vec![format!("{line}@1")];
+        let at = proj.to_screen(Vec3::new(8.0, 6.0, 7.0)).unwrap();
+        let output = draw(&h.ctx, |ui| crate::tools::preview(&h.app, &tool, ui.painter(), &proj));
+        assert!(
+            output.shapes.iter().any(|s| matches!(&s.shape, Shape::Circle(c) if c.radius == 6.0 && c.center.distance(at) < 0.5)),
+            "{cmd}: the picked 3D point has no ring"
+        );
+    }
+}
+
+#[test]
+fn a_3d_point_picked_by_click_for_a_constraint_is_ringed() {
+    for cmd in ["sketch.constraint.coincident", "sketch.constraint.perpendicular"] {
+        let mut h = Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.options", json!({"sketch_3d":true})).unwrap();
+        let line = h.app.run("sketch.line3d", json!({"points":[[0,5,3],[8,6,7]]})).unwrap()["curves"][0].as_str().unwrap().to_string();
+        h.call("ui.view", json!({"view":"home"}));
+        h.app.start(cmd);
+        h.settle();
+        let proj = display_proj(&h.app);
+        // Away from the ends Perpendicular still takes the line itself.
+        if cmd == "sketch.constraint.perpendicular" {
+            let middle = proj.to_screen(Vec3::new(4.0, 5.5, 5.0)).unwrap();
+            h.step(&json!({"move":[middle.x,middle.y]})).unwrap();
+            h.step(&json!({"click":[middle.x,middle.y]})).unwrap();
+            assert_eq!(h.app.tool.as_ref().unwrap().picks, vec![line.clone()]);
+            h.app.tool.as_mut().unwrap().picks.clear();
+            h.settle();
+        }
+        let at = proj.to_screen(Vec3::new(0.0, 5.0, 3.0)).unwrap();
+        h.step(&json!({"move":[at.x,at.y]})).unwrap();
+        h.step(&json!({"click":[at.x,at.y]})).unwrap();
+        h.step(&json!({"move":[at.x + 60.0,at.y + 60.0]})).unwrap();
+        let tool = h.app.tool.as_ref().unwrap();
+        assert_eq!(tool.picks, vec![format!("{line}@0")], "{cmd}");
+        let proj = display_proj(&h.app);
+        let at = proj.to_screen(Vec3::new(0.0, 5.0, 3.0)).unwrap();
+        let output = draw(&h.ctx, |ui| crate::tools::preview(&h.app, tool, ui.painter(), &proj));
+        assert!(
+            output.shapes.iter().any(|s| matches!(&s.shape, Shape::Circle(c) if c.radius == 6.0 && c.center.distance(at) < 0.5)),
+            "{cmd}: clicked endpoint has no ring"
+        );
     }
 }
 
@@ -3480,7 +3540,7 @@ fn a_long_note_wraps_inside_its_box() {
 }
 
 /// The notes on the design, as `note.list` reads them back: (id, anchor, text, hidden).
-fn listed_notes(h: &mut Harness) -> Vec<(u64, [f64; 3], String, bool)> {
+fn listed_notes(h: &mut Harness) -> Vec<(ObjectId, [f64; 3], String, bool)> {
     let list = h.app.session.execute("note.list", &json!({})).unwrap();
     list["notes"]
         .as_array()
@@ -3488,7 +3548,12 @@ fn listed_notes(h: &mut Harness) -> Vec<(u64, [f64; 3], String, bool)> {
         .flatten()
         .map(|n| {
             let a = |i: usize| n["anchor"][i].as_f64().unwrap_or(f64::NAN);
-            (n["id"].as_u64().unwrap_or(0), [a(0), a(1), a(2)], n["text"].as_str().unwrap_or("").to_string(), n["hidden"].as_bool().unwrap_or(false))
+            (
+                ObjectId::from_json(&n["id"]).unwrap_or(ObjectId::numbered(0)),
+                [a(0), a(1), a(2)],
+                n["text"].as_str().unwrap_or("").to_string(),
+                n["hidden"].as_bool().unwrap_or(false),
+            )
         })
         .collect()
 }

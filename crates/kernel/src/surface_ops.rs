@@ -114,6 +114,18 @@ pub fn patch_edges_on_face(body: &Body, at: &[Vec3], support: &Body, face: usize
     crate::held_kernel::reran("supported cap", || adapter::patch_edges_on_face(body, at, support, face, tolerance))
 }
 
+/// A body's faces as a surface body: a closed solid becomes a closed surface, the same faces,
+/// edges and vertices with nothing inside ([`adapter::as_surface`]).
+///
+/// # Errors
+/// The kernel's refusal (a mesh body).
+pub fn as_surface(body: &Body) -> Result<Body> {
+    if let Some(made) = held_one(body, "as surface", || Ok(()), |k, h| k.as_surface(h)) {
+        return made;
+    }
+    crate::held_kernel::reran("as surface", || adapter::as_surface(body))
+}
+
 /// Faces of a body, picked by points on them, copied out as a surface body ([`adapter::copy_faces`]).
 ///
 /// # Errors
