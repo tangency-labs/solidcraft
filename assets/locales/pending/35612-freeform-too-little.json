@@ -1,0 +1,34 @@
+{
+  "en": {
+    "refused_faces.freeform_less": "Freeform faces with too little draft",
+    "refused_faces.freeform_less_advice": "Parting Draft can't tilt a freeform face. Shape it with draft in its own feature, or keep it undrafted."
+  },
+  "de": {
+    "refused_faces.freeform_less": "Freiformflächen mit zu wenig Formschräge",
+    "refused_faces.freeform_less_advice": "Formschräge an Trennebene kann eine Freiformfläche nicht neigen. Formen Sie sie mit Formschräge in ihrem eigenen Feature, oder lassen Sie sie ohne Formschräge."
+  },
+  "ja": {
+    "refused_faces.freeform_less": "抜き勾配が足りない自由曲面",
+    "refused_faces.freeform_less_advice": "パーティング抜き勾配は自由曲面を傾けられません。その面を作るフィーチャーで抜き勾配を付けるか、抜き勾配を付けずに残してください。"
+  },
+  "zh": {
+    "refused_faces.freeform_less": "拔模不足的自由曲面",
+    "refused_faces.freeform_less_advice": "分型面拔模无法倾斜自由曲面。请在创建它的特征中为其加上拔模，或保持它不拔模。"
+  },
+  "ko": {
+    "refused_faces.freeform_less": "구배가 부족한 자유 곡면",
+    "refused_faces.freeform_less_advice": "파팅 구배는 자유 곡면을 기울일 수 없습니다. 해당 면을 만드는 피처에서 구배를 주거나, 구배 없이 유지하세요."
+  },
+  "vi": {
+    "refused_faces.freeform_less": "Mặt tự do có góc thoát quá nhỏ",
+    "refused_faces.freeform_less_advice": "Góc thoát theo mặt phân khuôn không thể nghiêng mặt tự do. Hãy tạo góc thoát cho mặt đó trong chính tính năng tạo ra nó, hoặc giữ nó không vát góc thoát."
+  },
+  "ar": {
+    "refused_faces.freeform_less": "أوجه حرة الشكل بسحب غير كافٍ",
+    "refused_faces.freeform_less_advice": "لا يمكن لسحب من مستوى الفصل إمالة وجه حر الشكل. شكّله بسحب في الميزة التي تصنعه، أو أبقِه دون سحب."
+  },
+  "he": {
+    "refused_faces.freeform_less": "פאות חופשיות עם שיפוע שליפה קטן מדי",
+    "refused_faces.freeform_less_advice": "שיפוע ממישור חלוקה לא יכול להטות פאה חופשית. עצבו אותה עם שיפוע בתכונה שיוצרת אותה, או השאירו אותה ללא שיפוע."
+  }
+}

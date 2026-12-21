@@ -495,6 +495,9 @@ pub enum RefusedWhy {
     DraftedLess,
     /// A wall almost square to the pull, but not exactly.
     NearlySquare,
+    /// A freeform face (a spline: a loft's, a sweep's or a Form's side) with less than the angle
+    /// somewhere: Parting Draft tilts only planes, cylinders and cones.
+    FreeformLess,
     /// A round with less than the angle somewhere that can't follow the drafted walls.
     TooLittle,
     /// Its draft can't be checked (a surface the kernel can't bound).

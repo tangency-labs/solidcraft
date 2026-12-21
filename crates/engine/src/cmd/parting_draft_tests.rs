@@ -1654,3 +1654,125 @@ fn rounds_that_can_t_follow_are_listed_with_each_part_of_their_advice() {
     let group = group_of(&e, RefusedWhy::TooLittle);
     assert_eq!((group.move_before.clone(), group.draw_square.clone(), group.cannot_follow.clone()), (Vec::new(), vec!["Plate".to_string()], None));
 }
+
+/// An 80 × 60 × 10 block under the plane z = 0 and a loft on it up to z = 40, between ellipses
+/// 30 × 20 and (30 + `w`) × (20 + `w`) (#35612): the loft's side, one freeform face, widens
+/// away from the plane for `w` > 0 (leaning back toward it, by atan(w / 40) at the ends of the
+/// ellipses' axes and at least 0.98 of that between them) and narrows for `w` < 0. The block's
+/// sides are walls along the pull, so the body isn't one with nothing to draft.
+fn block_and_loft(w: f64) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 60, "height": 10, "center": [0, 0, -5], "body_name": "Part"}));
+    for (name, z, a, b) in [("Low", 0.0, 30.0, 20.0), ("High", 40.0, 30.0 + w, 20.0 + w)] {
+        run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [a, 0], "minor_radius": b}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Low"}, {"sketch": "High"}], "operation": "join", "name": "Loft1"}));
+    s
+}
+
+/// The loft's side widening by `lean` degrees ([`block_and_loft`]).
+fn block_and_loft_leaning_back(lean: f64) -> Session {
+    block_and_loft(40.0 * t(lean))
+}
+
+/// What a freeform face with less than the angle is refused with: its own reason, never an
+/// undercut, and the advice for it, listed under its own heading.
+fn assert_refused_as_freeform(s: &mut Session, params: Value, feature: &str) {
+    use solidcraft_doc::RefusedWhy;
+    let e = s.execute("solid.parting_draft", &params).expect_err("refused");
+    let words = e.to_string();
+    assert!(
+        words.contains("freeform face")
+            && words.contains(feature)
+            && words.contains("Parting Draft can't tilt freeform faces: shape them with draft in their own feature, or keep them undrafted")
+            && !words.contains("undercut"),
+        "{words}"
+    );
+    let refused = e.refused_faces().expect("listed");
+    assert!(refused.groups.iter().any(|g| g.why == RefusedWhy::FreeformLess && !g.faces.is_empty()), "{refused:?}");
+    assert!(refused.groups.iter().all(|g| g.why != RefusedWhy::Undercut), "{refused:?}");
+}
+
+/// #35612: the issue's loft between ellipses 30 × 20 at x = 0 and 20 × 12 at x = 100, parted on
+/// XZ. Its side is square to the pull only on the parting line and leans away everywhere else,
+/// but the range the kernel proves for a freeform face's normals reached past a quarter turn
+/// by about a degree there, so it was refused as an undercut. A point of it has less than the
+/// angle (the parting line, 0°), so it's refused as a freeform face with too little draft.
+#[test]
+fn a_loft_square_to_the_pull_only_at_the_parting_line_is_not_an_undercut() {
+    let mut s = Session::default();
+    for (name, x, a, b) in [("S0", 0.0, 30.0, 20.0), ("S1", 100.0, 20.0, 12.0)] {
+        run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [x, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}}));
+        run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [a, 0], "minor_radius": b}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "solid.loft", json!({"sections": [{"sketch": "S0"}, {"sketch": "S1"}], "name": "Loft1"}));
+    assert_refused_as_freeform(&mut s, json!({"plane": "XZ", "angle": "2 deg"}), "Loft1");
+}
+
+/// A freeform wall along the pull everywhere (a loft between equal ellipses) and a sweep's walls
+/// (a 12 × 4 profile swept along a curve in the YZ plane, its sides from lines along x: every
+/// normal square to x, as in Model C's column): 0° walls, refused as freeform faces with too
+/// little draft, not as undercuts.
+#[test]
+fn freeform_walls_along_the_pull_are_refused_as_too_little_draft_not_undercuts() {
+    let mut s = block_and_loft(0.0);
+    assert_refused_as_freeform(&mut s, json!({"plane": "XY", "angle": 2}), "Loft1");
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"name": "Prof", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+    run(&mut s, "sketch.line", json!({"points": [[-6, -2], [6, -2], [6, 2], [-6, 2], [-6, -2]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"name": "Path", "plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}}));
+    let wire = run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [0, 20], [10, 35], [10, 60]]}))["curves"][0]
+        .as_str()
+        .expect("the path")
+        .to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.sweep",
+        json!({"sketch": "Prof", "path_sketch": "Path", "path": [wire], "operation": "new", "body_name": "Col", "name": "Sweep1"}),
+    );
+    assert_refused_as_freeform(&mut s, json!({"plane": "YZ", "angle": 1}), "Sweep1");
+}
+
+/// A freeform face that truly leans back toward the parting plane by more than 0.01° (by
+/// 0.0196° to 0.02°, and by 0.0108° to 0.011°) is an undercut: a point of it is proved to.
+#[test]
+fn a_freeform_face_leaning_back_past_a_hundredth_of_a_degree_is_an_undercut() {
+    for lean in [0.02, 0.011] {
+        let mut s = block_and_loft_leaning_back(lean);
+        let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 2})).expect_err("refused").to_string();
+        assert!(e.contains("undercut") && e.contains("Loft1") && e.contains("keep them undrafted, or check the parting plane"), "{lean}°: {e}");
+    }
+}
+
+/// A freeform face leaning back by at most exactly 0.01° (0.0098° to 0.01°) is on the undercut
+/// threshold, not past it: refused as a freeform face with too little draft.
+#[test]
+fn a_freeform_face_leaning_back_a_hundredth_of_a_degree_is_not_an_undercut() {
+    let mut s = block_and_loft_leaning_back(0.01);
+    assert_refused_as_freeform(&mut s, json!({"plane": "XY", "angle": 2}), "Loft1");
+}
+
+/// A freeform face that already has the angle everywhere (the loft narrowing 2.94° to 3°, drafted
+/// at 2°) is kept as it is, listed as keeping its taper, and the block's sides are drafted
+/// (Shrink: at h below the plane each side is h · tan 2° in). It was refused before (#35612:
+/// the bound on its normals reached about a degree past them). The volume is the drafted block's
+/// and the loft's, π a b integrated over its height, a and b falling linearly.
+#[test]
+fn a_freeform_face_that_has_the_angle_is_kept_as_it_is() {
+    let w = -40.0 * t(3.0);
+    let mut s = block_and_loft(w);
+    let (before, ..) = measure(&mut s);
+    let r = run(&mut s, "solid.parting_draft", json!({"plane": "XY", "angle": 2, "method": "shrink"}));
+    assert!(listed(&r, "kept_taper").iter().any(|n| n.starts_with("F4:side")), "{r}");
+    assert_eq!(listed(&r, "drafted").len(), 4, "{r}");
+    let g = t(2.0);
+    let block = integrate(|h| (80.0 - 2.0 * h * g) * (60.0 - 2.0 * h * g), 0.0, 10.0);
+    let loft = integrate(|z| std::f64::consts::PI * (30.0 + w * z / 40.0) * (20.0 + w * z / 40.0), 0.0, 40.0);
+    let (after, ..) = measure(&mut s);
+    assert!((after - (block + loft)).abs() < 1e-3 * after, "{after} against {}, {before} before", block + loft);
+}

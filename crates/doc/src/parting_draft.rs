@@ -37,7 +37,7 @@ use serde::Serialize;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::{Plane, Vec3};
 use solidcraft_kernel::history::{FaceOrigin, History};
-use solidcraft_kernel::pull_side::{Catch, FaceFacts, Lie, Pull, Shape};
+use solidcraft_kernel::pull_side::{Catch, FaceFacts, Lie, NormalsPast, Pull, Shape};
 use solidcraft_kernel::{self as kernel};
 
 use crate::expr::{Kind, Value};
@@ -88,6 +88,10 @@ enum Why {
     /// A plane within the undercut threshold of square to the pull but not exactly: a draft
     /// takes only walls exactly along the pull.
     NearlySquare,
+    /// A freeform face (a spline: a loft's, a sweep's or a Form's side) with less than the
+    /// draft angle somewhere, proved at a point of it: Parting Draft tilts only planes,
+    /// cylinders and cones.
+    Freeform,
     /// It has less than the draft angle somewhere and can't follow the drafted walls.
     TooLittle,
     /// Its draft can't be proved (a surface the kernel can't bound).
@@ -159,6 +163,60 @@ fn rides_drafted_planes(facts: &[FaceFacts], i: usize, angle: f64, hi: Option<f6
     planes.len() >= 2
 }
 
+/// What the kernel proves (`kernel::normals_past`) about the freeform faces of one side `body`
+/// (`facts`, its faces' facts against `pull`) whose proved range of normals can't settle their
+/// draft at `angle`: not kept (`kept`), a spline caught by nothing, with a range that doesn't
+/// show the angle everywhere. Those whose range reaches past the undercut threshold are asked
+/// whether a point of them leans back past it; the rest of them, whether a point has less than
+/// the angle. By face; `None` for a face not asked about (and an empty list when none is).
+///
+/// # Errors
+/// The kernel's, as [`kernel::normals_past`] gives them (a cancel among them).
+fn freeform_proofs(body: &kernel::Body, facts: &[FaceFacts], pull: &Pull, angle: f64, kept: &BTreeSet<usize>) -> Result<Vec<Option<Proved>>> {
+    use std::f64::consts::FRAC_PI_2;
+    let hi = |i: usize| facts.get(i).and_then(|f| f.normals).map(|[_, hi]| hi);
+    let asked: Vec<usize> = facts
+        .iter()
+        .enumerate()
+        .filter(|&(i, f)| {
+            !kept.contains(&i)
+                && matches!(f.lie, Lie::RoundAcross | Lie::Other)
+                && f.shape == Shape::Other
+                && f.catch == Catch::Free
+                && hi(i).is_some_and(|hi| !has_angle(hi, angle))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if asked.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut proved: Vec<Option<Proved>> = vec![None; facts.len()];
+    let back: Vec<usize> = asked.iter().copied().filter(|&i| hi(i).is_some_and(|hi| hi > FRAC_PI_2 + UNDERCUT_SLACK)).collect();
+    let mut leaning = BTreeSet::new();
+    if !back.is_empty() {
+        for (&i, found) in back.iter().zip(kernel::normals_past(body, &back, pull, FRAC_PI_2 + UNDERCUT_SLACK)?) {
+            if matches!(found, NormalsPast::Somewhere { .. }) {
+                leaning.insert(i);
+                if let Some(slot) = proved.get_mut(i) {
+                    *slot = Some(Proved { leans_back: true, short: NormalsPast::Unknown });
+                }
+            }
+        }
+    }
+    let rest: Vec<usize> = asked.into_iter().filter(|i| !leaning.contains(i)).collect();
+    if !rest.is_empty() {
+        // past the quarter turn less the angle is less than the angle; the slack as `has_angle`
+        // has it, and never a quarter turn itself (an upright face never has the angle)
+        let short_of = (FRAC_PI_2 - angle + DRAFT_SLACK).min(FRAC_PI_2 - 2.0 * DRAFT_SLACK);
+        for (&i, short) in rest.iter().zip(kernel::normals_past(body, &rest, pull, short_of)?) {
+            if let Some(slot) = proved.get_mut(i) {
+                *slot = Some(Proved { leans_back: false, short });
+            }
+        }
+    }
+    Ok(proved)
+}
+
 /// How the draft treats each face of one side of the body (`facts`, its faces' facts against
 /// the pull on that side), drafted at `angle` (radians), `kept` its faces kept exactly as drawn.
 ///
@@ -167,7 +225,32 @@ fn rides_drafted_planes(facts: &[FaceFacts], i: usize, angle: f64, hi: Option<f6
 /// plane across the pull that hangs over material; and any face that is neither a wall, left
 /// alone nor cut through its axis, unless it already has the angle's draft everywhere (a
 /// tapered plane, a cone, a dome) or is a round riding drafted planes.
+// (the unit tests' entry: no freeform face proved)
+#[cfg(test)]
 fn sort_side(facts: &[FaceFacts], angle: f64, kept: &BTreeSet<usize>) -> Sorted {
+    sort_side_with(facts, angle, kept, &[])
+}
+
+/// What the kernel proves about a freeform face whose proved range of normals can't settle its
+/// draft ([`freeform_proofs`]): whether a point of it leans back past the undercut threshold
+/// (0.01°), and, if not, whether a point of it has less than the draft angle.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Proved {
+    /// A point of it leans back toward the parting plane by more than [`UNDERCUT_SLACK`].
+    leans_back: bool,
+    /// Whether its normals turn past the draft angle's quarter turn less the angle anywhere (a
+    /// point with less than the angle): `Nowhere` is a face that has the angle everywhere.
+    short: NormalsPast,
+}
+
+/// [`sort_side`] with what the kernel proves about some freeform faces (`proved`, by face, `None`
+/// for a face not asked about): an undercut only where a point of the face leans back past
+/// 0.01° (#35612: the range of a freeform face's normals is a bound, which reaches past the
+/// quarter turn by up to about a degree where the face is square to the pull, a 0° wall, so it
+/// can't prove one); else refused as a freeform face with too little draft where a point has
+/// less than the angle, not refused where none has, and "can't be checked" where neither is
+/// proved.
+fn sort_side_with(facts: &[FaceFacts], angle: f64, kept: &BTreeSet<usize>, proved: &[Option<Proved>]) -> Sorted {
     use std::f64::consts::FRAC_PI_2;
     let lie = |i: usize| facts.get(i).map_or(Lie::Other, |f| f.lie);
     let wall = |i: usize| lie(i) == Lie::Along && !kept.contains(&i);
@@ -210,6 +293,16 @@ fn sort_side(facts: &[FaceFacts], angle: f64, kept: &BTreeSet<usize>) -> Sorted 
                 }
             }
             Lie::RoundAcross | Lie::Other => {
+                if let Some(p) = proved.get(i).copied().flatten() {
+                    match (p.leans_back, p.short) {
+                        (true, _) => refused.push((i, Why::Undercut)),
+                        // it has the angle everywhere: kept as it is, as a tapered plane is
+                        (false, NormalsPast::Nowhere) => {}
+                        (false, NormalsPast::Somewhere { .. }) => refused.push((i, Why::Freeform)),
+                        (false, NormalsPast::Unknown) => refused.push((i, Why::Unproved)),
+                    }
+                    continue;
+                }
                 let why = if hi.is_some_and(|hi| has_angle(hi, angle)) || rides_drafted_planes(facts, i, angle, hi) {
                     continue;
                 } else if rides_drafted_planes(facts, i, LEANS_AWAY, hi) {
@@ -406,6 +499,7 @@ fn advice(doc: &Document, mb: &ModelBody, why: Why, faces: &[(String, bool)], an
         Why::HoleAcross => "keep them undrafted".into(),
         Why::DraftedLess => format!("give them at least {} where they're made: their sketch or an earlier draft", degrees(angle)),
         Why::NearlySquare => "make them exactly along the pull where they're made".into(),
+        Why::Freeform => "Parting Draft can't tilt freeform faces: shape them with draft in their own feature, or keep them undrafted".into(),
         Why::TooLittle => rounds_words(&rounds_advice(doc, mb, faces)),
         // Faces of later rounds (a Fillet's) that can't be checked get the advice the rounds'
         // other faces get.
@@ -419,7 +513,8 @@ fn advice(doc: &Document, mb: &ModelBody, why: Why, faces: &[(String, bool)], an
 }
 
 /// The reasons a face is refused, in the order a refusal lists them.
-const WHYS: [Why; 7] = [Why::Undercut, Why::KeptTangent, Why::HoleAcross, Why::DraftedLess, Why::NearlySquare, Why::TooLittle, Why::Unproved];
+const WHYS: [Why; 8] =
+    [Why::Undercut, Why::KeptTangent, Why::HoleAcross, Why::DraftedLess, Why::NearlySquare, Why::Freeform, Why::TooLittle, Why::Unproved];
 
 /// The refusal of faces `refused` of `mb` (faces of the body before the feature): its words are
 /// [`refusal_message`]'s, and it carries the faces, grouped by why, for the dialog to list and
@@ -565,6 +660,7 @@ fn refused_why(why: Why) -> crate::RefusedWhy {
         Why::HoleAcross => crate::RefusedWhy::HoleAcross,
         Why::DraftedLess => crate::RefusedWhy::DraftedLess,
         Why::NearlySquare => crate::RefusedWhy::NearlySquare,
+        Why::Freeform => crate::RefusedWhy::FreeformLess,
         Why::TooLittle => crate::RefusedWhy::TooLittle,
         Why::Unproved => crate::RefusedWhy::Unproved,
     }
@@ -616,6 +712,13 @@ fn refusal_message(doc: &Document, mb: &ModelBody, refused: &[(usize, Why)], ang
                     "already leans away, but by less than the angle"
                 } else {
                     "already lean away, but by less than the angle"
+                }
+            }
+            Why::Freeform => {
+                if one {
+                    "is a freeform face with less than the draft angle"
+                } else {
+                    "are freeform faces with less than the draft angle"
                 }
             }
             Why::TooLittle => {
@@ -1037,7 +1140,9 @@ pub(crate) fn evaluate(
     // How solidcore's sorting treats each face of one side `body` (pulled along `side` × `n`),
     // `kept` its faces kept as drawn.
     let side_of = |body: &kernel::Body, side: f64, kept: &BTreeSet<usize>| -> Result<Sorted> {
-        Ok(sort_side(&kernel::pull_side_facts(body, &pull(side))?, a, kept))
+        let facts = kernel::pull_side_facts(body, &pull(side))?;
+        let proved = freeform_proofs(body, &facts, &pull(side), a, kept)?;
+        Ok(sort_side_with(&facts, a, kept, &proved))
     };
     // The walls of `cut` that `done` (its faces' treatment) drafts: not kept as drawn (Keep
     // undrafted), and not a cone that already leans away by the angle (it keeps its taper).
