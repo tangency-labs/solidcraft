@@ -12407,14 +12407,18 @@ impl Model {
                     }
                     continue;
                 }
+                // Whether the state comes from the shared cache, whose bytes were charged when it was
+                // stored: an unchecked build or a kept result is held under its own budget.
                 if !self.no_cache
-                    && let Some(c) = self
+                    && let Some((c, shared_hit)) = self
                         .cache
                         .lock()
                         .ok()
-                        .and_then(|mut m| m.state(key.whole).or_else(|| checked_build(&mut m, &key, f, ctx, validation)))
-                        .or_else(|| kept.and_then(|k| k.get(key.whole)))
-                        .filter(|c| c.error.is_some() || legacy_current(eval_doc, f, &state, &c.state))
+                        .and_then(|mut m| {
+                            m.state(key.whole).map(|c| (c, true)).or_else(|| checked_build(&mut m, &key, f, ctx, validation).map(|c| (c, false)))
+                        })
+                        .or_else(|| kept.and_then(|k| k.get(key.whole)).map(|c| (c, false)))
+                        .filter(|(c, _)| c.error.is_some() || legacy_current(eval_doc, f, &state, &c.state))
                 {
                     if let Some(k) = kept {
                         k.put(key.whole, &c, c.state.added_bytes(&state));
@@ -12436,6 +12440,12 @@ impl Model {
                         reuse = true;
                     }
                     let ok = c.error.is_none();
+                    // a whole state the shared cache holds is charged: the next checkpoint charges
+                    // only what is added after it (#34422 review)
+                    let charged_here = shared_hit && ok;
+                    if charged_here {
+                        charged_base = state.clone();
+                    }
                     component_keys.insert(f.id, key.reached);
                     // Not kept in the cached result: its notes follow the sketches as they are now.
                     let warning = if ok { with_retained_notes(doc, c.warning, f, &state) } else { c.warning };
@@ -12459,7 +12469,7 @@ impl Model {
                         state: state.clone(),
                         unchecked: c.unchecked,
                         unretried: false,
-                        charged: false,
+                        charged: charged_here,
                     });
                     if ok && let (Some(s), Some(before_cache)) = (stepper.as_mut(), before_cache.as_ref()) {
                         s.advance(&mut resolved_joints, vals, f, before_cache, &state);
@@ -13095,13 +13105,10 @@ impl Model {
                     // walk from an earlier state builds at most that many features again, instead
                     // of every command copying and measuring every body for the cache.
                     let cache_whole = !replayed && (resumed_at == 0 || i % RESUMED_CHECKPOINT == RESUMED_CHECKPOINT - 1);
-                    let bytes = if cache_whole && resumed_at > 0 {
-                        state.added_bytes(&charged_base)
-                    } else if cache_whole {
-                        state.added_bytes(&before)
-                    } else {
-                        0
-                    };
+                    // Against the last state charged, in a full walk too: one that reused rows a
+                    // resumed pass built between checkpoints has their bodies after it (#34422
+                    // review). With no such row it is the state before this feature.
+                    let bytes = if cache_whole { state.added_bytes(&charged_base) } else { 0 };
                     let kept_bytes = if self.kept.0.is_some() { state.added_bytes(&before) } else { 0 };
                     if cache_whole {
                         charged_base = state.clone();

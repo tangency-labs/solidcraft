@@ -2291,7 +2291,7 @@ impl Model {
                 if !pose_only(f)
                     && let Some(cache) = pass1_cache.as_mut()
                 {
-                    let reached = cache_adopted_result(
+                    let (reached, stored) = cache_adopted_result(
                         cache,
                         eval_doc,
                         &vals,
@@ -2305,6 +2305,9 @@ impl Model {
                         &component_digests,
                         &feature_components,
                     );
+                    // charged to the cache that becomes the model's; cleared below when it does not
+                    // (#34422 review)
+                    result.charged = stored;
                     pass1_component_keys.insert(f.id, reached);
                 }
                 // An errored feature leaves `before` unchanged, so `exact` stays intact for
@@ -2382,6 +2385,13 @@ impl Model {
         // stale model goes into the cache as what these inputs give.
         model.stamped_records = model.stamps_hold(doc).then(|| doc.body_components.clone());
         let stale = model.stamped_records.is_none();
+        // The adopted rows were charged to the first pass's cache: when it is not the model's, no
+        // row's state is held there (#34422 review).
+        if skip_unkept_eval || unkept > 0 || posed || stale {
+            for r in &mut model.results {
+                r.charged = false;
+            }
+        }
         if skip_unkept_eval {
             drop(pass1_cache);
             log::info!(
@@ -2428,6 +2438,7 @@ impl Model {
             let mut cache_stepper = super::CaptureStepper::new(doc, &vals);
             let mut cache_joints = std::collections::BTreeMap::new();
             // A stale model's results are not what these inputs give: none goes into the cache.
+            let mut stored_rows = Vec::new();
             if let (false, Ok(mut cache)) = (stale, model.cache.lock()) {
                 for (i, (f, r)) in doc.features.iter().zip(&model.results).enumerate().filter(|(_, (_, r))| !r.skipped && r.error.is_none()) {
                     if let Some(s) = cache_stepper.as_mut() {
@@ -2437,7 +2448,7 @@ impl Model {
                     // A pose-only feature's fingerprint leaves its pose out, so its saved result may be
                     // from another pose than `doc`'s: it is no result for `doc`'s key (#12139).
                     if !pose_only(f) {
-                        let reached = cache_adopted_result(
+                        let (reached, stored) = cache_adopted_result(
                             &mut cache,
                             eval_doc,
                             &vals,
@@ -2451,6 +2462,9 @@ impl Model {
                             &component_digests,
                             &feature_components,
                         );
+                        if stored {
+                            stored_rows.push(i);
+                        }
                         model.component_keys.insert(f.id, reached);
                     }
                     let prev_state = before;
@@ -2461,6 +2475,11 @@ impl Model {
                     {
                         s.advance(&mut cache_joints, &vals, f, &prev_state, &before);
                     }
+                }
+            }
+            for i in stored_rows {
+                if let Some(r) = model.results.get_mut(i) {
+                    r.charged = true;
                 }
             }
         } else if let Some(cache) = pass1_cache.filter(|_| !stale) {
@@ -2702,7 +2721,7 @@ fn cache_adopted_result(
     constructions: &[usize],
     component_digests: &super::ComponentDigests,
     feature_components: &super::FeatureComponents,
-) -> u64 {
+) -> (u64, bool) {
     // The pass's one map of the timeline: a set built for each feature mapped the whole timeline
     // again for every feature that read a body, so adopting a large design cost its features
     // squared.
@@ -2722,7 +2741,7 @@ fn cache_adopted_result(
     // A failing feature taken from the file is no result to store: its key is where it was
     // evaluated, and an evaluation finds it in the model's results.
     if r.error.is_some() {
-        return key.reached;
+        return (key.reached, false);
     }
     let whole = CachedEval {
         error: None,
@@ -2756,7 +2775,7 @@ fn cache_adopted_result(
         }
     }
     cache.states.put(key.whole, whole, r.state.retained_bytes(), r.ms);
-    key.reached
+    (key.reached, true)
 }
 
 /// Whether `doc` has an in-place Move whose record a later Mirror or Pattern of features reads
