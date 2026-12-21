@@ -290,6 +290,7 @@ pub use kicad_in::KicadModelFile;
 pub use kicad_in::KicadOptions;
 pub use kicad_in::KicadPad;
 pub use kicad_in::KicadRepresentation;
+pub use kicad_in::KicadSolderMask;
 pub use kicad_in::KicadStroke;
 pub use kicad_in::KicadText;
 pub use kicad_in::KicadVia;

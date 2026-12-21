@@ -9905,10 +9905,13 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
         }
         // A mutual trim, and a fillet or chamfer of two surfaces, cut the second body where it is
         // shown from the first.
-        FeatureKind::SurfaceTrim { body, with: Some(with), .. } => {
+        FeatureKind::SurfaceTrim { body, with: Some(with), with_more, .. } => {
             frame = st.and_then(|st| st.body(body)).map(|b| body_world(doc, b));
             reads.placed_body(st, body);
             reads.placed_body(st, with);
+            for other in with_more {
+                reads.placed_body(st, other);
+            }
         }
         FeatureKind::SurfaceFillet { a, b, .. } | FeatureKind::SurfaceChamfer { a, b, .. } => {
             frame = st.and_then(|st| st.body(&a.body)).map(|b| body_world(doc, b));
@@ -10023,6 +10026,15 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                 reads.body(doc, st, body);
             }
         }
+        // A pattern of picked faces moves its copies into the frame of the body the faces are on
+        // (`eval_pattern_faces::evaluate`): moving that body's component, or the pattern's own,
+        // relative to the other builds it again. With no body named it takes the one nearest the
+        // faces, so every body's placement is read.
+        FeatureKind::Pattern { faces, faces_body, .. } if !faces.is_empty() => match (st, faces_body) {
+            (_, Some(name)) => reads.placed_body(st, name),
+            (Some(st), None) => reads.bodies.extend(st.bodies.iter().map(|b| b.name.clone())),
+            (None, None) => reads.all = true,
+        },
         // A pattern of bodies copies them along its directions or about its axis in its own
         // component's frame, so it follows where each body it copies is placed relative to that
         // frame: copies of a root block, patterned in a component, move with the component.
@@ -14661,6 +14673,7 @@ fn takes_material(doc: &Document, f: &Feature, depth: usize) -> bool {
         | FeatureKind::Thicken { operation, .. }
         | FeatureKind::SurfaceNetwork { operation, .. }
         | FeatureKind::Combine { operation, .. } => matches!(operation, Operation::Cut | Operation::Intersect),
+        FeatureKind::Pattern { faces, .. } if !faces.is_empty() => true,
         FeatureKind::Pattern { features, bodies, .. } | FeatureKind::Mirror { features, bodies, .. } if bodies.is_empty() => {
             depth < MAX_NESTING && features.iter().filter_map(|id| doc.feature(id.0)).any(|g| !g.suppressed && takes_material(doc, g, depth + 1))
         }
@@ -17162,7 +17175,9 @@ type NearFace = (f64, usize, u32, Vec3);
 fn face_through(st: &ModelState, p: Vec3, (d, body, f, facet): NearFace) -> (f64, Vec3, Option<f64>, bool) {
     #[cfg(test)]
     cost_tests::count(|c| c.surfaces += 1);
-    let exact = st.bodies.get(body).and_then(|b| kernel::face_surface(&b.body, f as usize));
+    // A lemon (a turned barrel's side, #34092) is read by its facet, as before it was read as a
+    // torus: a hole placed on it drills the way it did then.
+    let exact = st.bodies.get(body).and_then(|b| kernel::face_surface(&b.body, f as usize).filter(|s| !s.is_lemon()));
     let curved = !matches!(exact, Some(kernel::FaceSurface::Plane { .. }));
     let (exact, off) = match exact {
         Some(kernel::FaceSurface::Plane { normal, point }) => (Some(*normal), Some((p - point).dot(normal).abs())),
@@ -17178,7 +17193,8 @@ fn face_through(st: &ModelState, p: Vec3, (d, body, f, facet): NearFace) -> (f64
             let out = (v - axis * v.dot(axis)).normalized();
             (out.and_then(|u| (u * half_angle.det_cos() - axis * half_angle.det_sin()).normalized()), None)
         }
-        // Away from the nearest point of the ring the tube goes round.
+        // Away from the point of the ring the tube goes round there: across the axis on a lemon,
+        // whose ring radius is negative (a turned barrel's side, #34092).
         Some(kernel::FaceSurface::Torus { center, axis, major, minor }) => {
             let v = p - center;
             let ring = (v - axis * v.dot(axis)).normalized().map(|u| center + u * major);
@@ -22329,9 +22345,8 @@ fn feature_tools_with_constructor(
             // To Next: each profile region runs on until it first meets a solid body's material,
             // or, where it starts inside it, until it leaves it.
             if extent.to_next {
-                let curved_from = from_face.is_some_and(|(bi, fi)| {
-                    tst.bodies.get(bi).is_some_and(|t| !matches!(kernel::face_surface(&t.body, fi), Some(kernel::FaceSurface::Plane { .. }) | None))
-                });
+                let curved_from =
+                    from_face.is_some_and(|(bi, fi)| tst.bodies.get(bi).is_some_and(|t| to_next_refuses_from(kernel::face_surface(&t.body, fi))));
                 let start = from + extent.start_offset.as_deref().map(|e| val(vals, e, Kind::Length)).transpose()?.unwrap_or(0.0);
                 let toward = if extent.direction == crate::Direction::Negative { -1.0 } else { 1.0 };
                 let ends = ToNextEnds { slanted_from: slanted_from.is_some() || curved_from, tapered, thin: thin.is_some() };
@@ -22366,16 +22381,18 @@ fn feature_tools_with_constructor(
                 tapered,
                 two_sided: extent.distance2.is_some(),
             };
+            // A lemon (a turned barrel's side, #34092) had no analytic surface before it was read
+            // as a torus: it starts at the level as then, without this warning.
             let curved_from = from_face.filter(|&(bi, fi)| {
                 tst.bodies.get(bi).is_some_and(|target| {
                     matches!(
                         kernel::face_surface(&target.body, fi),
                         Some(
-                            kernel::FaceSurface::Cylinder { .. }
+                            s @ (kernel::FaceSurface::Cylinder { .. }
                                 | kernel::FaceSurface::Cone { .. }
                                 | kernel::FaceSurface::Sphere { .. }
-                                | kernel::FaceSurface::Torus { .. }
-                        )
+                                | kernel::FaceSurface::Torus { .. })
+                        ) if !s.is_lemon()
                     )
                 })
             });
@@ -22989,7 +23006,8 @@ fn feature_tools_with_constructor(
                 // The To face's surface carried on past its edges can lie farther along than the
                 // target does: the tool runs out to where it meets the profile's footprint.
                 if extent.extend_to_face {
-                    let surface = to_face.and_then(|(_, face)| kernel::face_surface(&tb.body, face));
+                    // A lemon (a turned barrel's side, #34092) is refused, as before it was read as a torus.
+                    let surface = to_face.and_then(|(_, face)| kernel::face_surface(&tb.body, face).filter(|s| !s.is_lemon()));
                     let Some(surface) = surface else {
                         return Err(DocError::Invalid(
                             "not supported yet: extending a To face that is not a plane, cylinder, cone, sphere or torus".into(),
@@ -24108,7 +24126,10 @@ fn pipe_region(vals: &BTreeMap<String, Value>, r: f64, wall: &Option<crate::Expr
     let holes = match wall {
         Some(w) => {
             let wt = val(vals, w, Kind::Length)?;
-            if !(wt > 0.0 && wt < r) {
+            if !(wt > 0.0) {
+                return Err(DocError::Invalid("the wall must be a positive thickness (leave `wall` out for a solid pipe)".into()));
+            }
+            if wt >= r {
                 return Err(DocError::Invalid("the wall must be thinner than the radius".into()));
             }
             vec![Loop2::circle(Vec2::ZERO, r - wt).reversed()]
@@ -27546,12 +27567,14 @@ fn new_surface_faces(old: &Body, new: &Body) -> Vec<bool> {
     let bounds = |b: &Body| b.exact_bounds().unwrap_or_else(|_| b.outline_bounds());
     let region = bounds(old).union(&bounds(new));
     let same = |a: &S, b: &S| kernel::same_surface(a, b, tol, &region);
-    let olds: Vec<Option<S>> = (0..old.face_count()).map(|fi| kernel::face_surface(old, fi)).collect();
+    // A lemon (a turned barrel's side, #34092) counts as one with no analytic surface, as before
+    // it was read as a torus.
+    let olds: Vec<Option<S>> = (0..old.face_count()).map(|fi| kernel::face_surface(old, fi).filter(|s| !s.is_lemon())).collect();
     // A face with no analytic surface is compared by the exact surfaces, the old body's asked
     // only then (a body another kernel holds gives both itself).
     let old_exacts: std::cell::OnceCell<Vec<kernel::FaceExact>> = std::cell::OnceCell::new();
     (0..new.face_count())
-        .map(|fi| match kernel::face_surface(new, fi) {
+        .map(|fi| match kernel::face_surface(new, fi).filter(|s| !s.is_lemon()) {
             Some(surface) => !olds.iter().any(|o| o.as_ref().is_some_and(|o| same(o, &surface))),
             None => {
                 let old_exacts = old_exacts.get_or_init(|| (0..old.face_count()).filter_map(|f| old.face_exact(f)).collect());
@@ -28538,6 +28561,12 @@ fn copy_plan<'a>(
                 continue;
             }
             let src = source_feature(doc, *id)?;
+            if matches!(&src.kind, FeatureKind::Pattern { faces, .. } if !faces.is_empty()) {
+                return Err(DocError::Invalid(format!(
+                    "{} is a pattern of faces, which cannot be copied again yet: pattern the same faces with the second layout",
+                    src.name
+                )));
+            }
             // The Moves made on its bodies after `src` and before the pattern or mirror that
             // copies it (`within`): a copy is first carried the way they carried `src`'s result.
             // A source that copies its bodies as they are now needs no carry; nested under an
@@ -29190,6 +29219,8 @@ fn replayed_face_owner(st: &ModelState, copies: &[(usize, usize)], at: Vec3) -> 
     hit.ok_or_else(|| DocError::Invalid(format!("no copied body contains the face at {at}")))
 }
 
+#[path = "eval_pattern_faces.rs"]
+mod pattern_faces;
 #[path = "eval_pattern_markers.rs"]
 mod pattern_markers;
 #[path = "eval_pattern_members.rs"]
@@ -32678,6 +32709,15 @@ struct ToNextEnds {
     thin: bool,
 }
 
+/// Whether To Next refuses a From Object face with this surface as slanted or curved: any
+/// analytic surface but a plane. A lemon, a torus whose ring radius is negative (a turned
+/// barrel's side, #34092), had no analytic surface before it was read as a torus, so To Next
+/// started at the level where it meets the profiles' middle; it still does, and a design saved
+/// with one builds as it did ([`kernel::FaceSurface::is_lemon`], which Emboss asks too).
+fn to_next_refuses_from(surface: Option<kernel::FaceSurface>) -> bool {
+    surface.is_some_and(|s| !s.is_lemon() && !matches!(s, kernel::FaceSurface::Plane { .. }))
+}
+
 /// The bodies a To Next runs into, by their place in `st`: every solid body, as a surface
 /// extrude To Next takes. A component's envelope only stands in for its contents and a mesh body
 /// has no faces to end on: neither stops anything.
@@ -33137,7 +33177,9 @@ fn offset_sheet(target: &ModelBody, face: usize, near: Vec3, travel: Vec3, offse
     let sheet = kernel::offset_surface(&target.body, &[face], offset, tol).map_err(|e| refused(&e))?;
     // Where the sheet landed, along the travel from the pick (the point of its exact surface
     // nearest the pick): past the face when positive.
-    let side = kernel::face_surface(&sheet, 0).and_then(|s| s.nearest(near)).map(|q| (q - near).dot(dir));
+    // A lemon (a turned barrel's side, #34092) keeps the sheet as built, as before it was read as
+    // a torus.
+    let side = kernel::face_surface(&sheet, 0).filter(|s| !s.is_lemon()).and_then(|s| s.nearest(near)).map(|q| (q - near).dot(dir));
     match side {
         Some(side) if side * offset < 0.0 => kernel::offset_surface(&target.body, &[face], -offset, tol).map_err(|e| refused(&e)),
         _ => Ok(sheet),
@@ -33210,14 +33252,15 @@ pub fn same_extrude_from_face(doc: &Document, st: &ModelState, a: &Feature, b: &
         let name = f.face_names.get(usize::from(to_named)).filter(|_| from_named).map(String::as_str);
         let (bi, fi) = object_face(&tst, name, p.0, None)?;
         let body = tst.bodies.get(bi)?;
+        // Not a lemon (a turned barrel's side, #34092), as in the extrude's own `curved_from`.
         matches!(
             kernel::face_surface(&body.body, fi),
             Some(
-                kernel::FaceSurface::Cylinder { .. }
+                s @ (kernel::FaceSurface::Cylinder { .. }
                     | kernel::FaceSurface::Cone { .. }
                     | kernel::FaceSurface::Sphere { .. }
-                    | kernel::FaceSurface::Torus { .. }
-            )
+                    | kernel::FaceSurface::Torus { .. })
+            ) if !s.is_lemon()
         )
         .then_some((bi, fi))
     };
@@ -35761,7 +35804,7 @@ fn eval_feature_kind(
             finish_split(doc, st, f, &mb, i, parts)?;
             Ok(())
         }
-        FeatureKind::Pattern { features, pattern, bodies, placements, join, body_name_template, body_name_start, .. } => {
+        FeatureKind::Pattern { features, pattern, bodies, placements, join, body_name_template, body_name_start, faces, faces_body, .. } => {
             let is_comp_pattern = doc.validate_component_pattern(f.id)?;
             if body_name_template.is_some() && (is_comp_pattern || *join) {
                 return Err(DocError::Invalid("body_name_template requires separate body copies (join: false)".into()));
@@ -35775,6 +35818,9 @@ fn eval_feature_kind(
                 return Ok(());
             }
             let mats = own_copies(doc, vals, st, f)?;
+            if !faces.is_empty() {
+                return pattern_faces::evaluate(doc, f, st, faces, faces_body, &mats, warning);
+            }
             warn_inactive_pattern_skips(doc, st, f, warning)?;
             let before = st.bodies.len();
             if bodies.is_empty() {

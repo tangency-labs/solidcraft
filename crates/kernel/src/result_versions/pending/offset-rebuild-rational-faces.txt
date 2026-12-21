@@ -1,0 +1,1 @@
+offset: Rebuild Surface refits a face on a rational surface to a non-rational net within the kernel's certified bound where it refused the face, so designs saved with that refusal rebuild it on open (#34063)
