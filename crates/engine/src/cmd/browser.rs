@@ -200,7 +200,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          contents?: bool (with tree_folders of groups, Bodies folders or Sketches folders only, such as c0/g7, c0/bodies or o:4/sketches: also the groups inside them and every item in them, in one step); \
          or paths?: [[occurrence ids]] (exact placements and descendants), isolate?: bool (with paths or items of bodies, and visible:true: everything else is hidden, other placements as placements); \
          or unisolate?: bool (with visible:true and no target: put back what the isolates since the last unisolate hid, or with none in effect show every body and placement, as folder:bodies does; sketches, construction items and joints stay as they are). \
-         A sketch a feature uses is not drawn: the sketch of solid.extrude, solid.revolve, solid.cell_grid, sheet.tab or sheet.bead, \
+         A sketch a feature uses is not drawn: the sketch of solid.extrude, solid.revolve, solid.cell_grid, solid.living_hinge, sheet.tab or sheet.bead, \
          of solid.hole at sketch points (not single:true), of sheet.flange as a base or contour flange or as its profile, or of sheet.perforate's outline. \
          A hidden component, Sketches folder or group hides every sketch in it, used or not. \
          Otherwise the sketch just before the history marker is drawn anyway, unless it was hidden with items. \
