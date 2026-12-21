@@ -989,7 +989,8 @@ fn a_thin_section_across_a_spline_round_fills_and_exports() {
     let reply = run(&mut s, "drawing.scene", json!({"sheet": "Sheet 1"}));
     let view = reply["views"].as_array().unwrap().iter().find(|v| v["view"] == section["view"]).unwrap();
     assert_eq!(view["status"], "drawn", "{view}");
-    assert_eq!(view["hatches"][0]["filled"], true, "{view}");
+    let lines = !cfg!(target_arch = "wasm32") && std::env::var("SOLIDCRAFT_THIN_SECTION_HATCH").as_deref() == Ok("1");
+    assert_eq!(view["hatches"][0]["filled"], !lines, "{view}");
 
     let sheet = s.drawing("test").unwrap().sheets[0].id;
     let id = ids::decode(section["view"].as_str().unwrap()).unwrap();
@@ -1003,11 +1004,27 @@ fn a_thin_section_across_a_spline_round_fills_and_exports() {
             _ => None,
         })
         .collect();
-    assert_eq!(fills.len(), 1);
     // The cut is a 1 mm tall rectangle ending where y = 37 meets the r = 10 round centered at (90, 30).
     let expected_area = 90.0 + 51.0_f64.sqrt();
-    let area = fills[0].area();
-    assert!((area - expected_area).abs() < 1e-4, "filled area {area} mm², expected {expected_area} mm²");
+    let area = if lines {
+        use crate::drawing_view::{drawn_view, hatches, measured, shown, view_frame};
+
+        assert!(fills.is_empty());
+        assert!(view["hatches"][0]["strokes"].as_u64().is_some_and(|n| n > 0), "{view}");
+        // Strokes carry no area in the paper scene. Measure the projected section that supplied them.
+        let section = drawn_view(&s, s.drawing("test").unwrap(), id).unwrap();
+        let source = shown(&s);
+        let (set, extents) = measured(&source, &section).unwrap();
+        let frame = view_frame(&section, &extents.model, cad_values::Vec2::ZERO, "test").unwrap();
+        let hatch = hatches(&set, section.cut.as_ref().unwrap(), &frame, section.line_group.value);
+        assert_eq!(hatch.bodies.len(), 1);
+        assert_eq!(hatch.bodies[0].regions.len(), 1);
+        hatch.bodies[0].regions[0].area()
+    } else {
+        assert_eq!(fills.len(), 1);
+        fills[0].area()
+    };
+    assert!((area - expected_area).abs() < 1e-4, "section area {area} mm², expected {expected_area} mm²");
 
     let pdf = exported(&mut s, json!({"sheet": "Sheet 1", "format": "pdf"}));
     assert!(pdf.starts_with(b"%PDF-"));

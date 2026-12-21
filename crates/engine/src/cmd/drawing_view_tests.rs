@@ -7131,8 +7131,8 @@ fn a_cut_tapped_hole_draws_its_thread_over_the_hatching() {
     assert!(ends.iter().any(|(p, q)| p.x.min(q.x) < 2.0 && p.x.max(q.x) > 2.0), "the root line lies on the hatching: {ends:?}");
 }
 
-/// A plate 0.5 mm thick, cut across: its cut face is 0.25 mm wide on paper at 1:2, too thin for a
-/// hatch line, so it is painted solid.
+/// The 0.5 mm plate is 0.25 mm wide at 1:2. It takes solid paint by default and
+/// clipped strokes when thin-face hatching is explicitly selected.
 #[test]
 fn a_thin_cut_face_is_filled() {
     let mut s = Session::default();
@@ -7140,7 +7140,13 @@ fn a_thin_cut_face_is_filled() {
     let (s, cut) = front_section(s, &[[20.0, -10.0], [20.0, 10.0]]);
     let (set, hatches) = drawn_hatches(&s, cut);
     let plate = hatch_of(&set, &hatches, "Plate");
-    assert!(plate.filled && plate.strokes.is_empty() && plate.regions.len() == 1, "{plate:?}");
+    assert_eq!(plate.regions.len(), 1);
+    if !cfg!(target_arch = "wasm32") && std::env::var("SOLIDCRAFT_THIN_SECTION_HATCH").as_deref() == Ok("1") {
+        assert!(!plate.filled && !plate.strokes.is_empty(), "{plate:?}");
+        assert_hatching_inside(plate);
+    } else {
+        assert!(plate.filled && plate.strokes.is_empty(), "{plate:?}");
+    }
 }
 
 /// Only the bodies the section cuts are hatched: not a mesh body, which is drawn whole, nor a

@@ -14,8 +14,8 @@
 //! - The base spacing is [`SPACING_LINES`] narrow line widths of the view's line group, so a
 //!   heavier line group hatches more openly.
 //! - **The lines come from the drawing's hatcher** ([`Pattern::marks`], #7064), one
-//!   plain family per body. It takes straight-sided outlines, so each cut face's outline is followed
-//!   to within [`FLATTEN_MM`] on paper as a closed polygon, under the line that draws it. A body the hatcher
+//!   plain family per body. Most outlines are followed to within [`FLATTEN_MM`] on paper as a
+//!   closed polygon. Thin-section strokes can also use the hatcher's exact circular boundaries. A body the hatcher
 //!   refuses (a budget, an uncertain contact) is drawn unhatched, and the view says which and why.
 //! - A cut face narrower than its spacing everywhere would get one line at most, so it is painted
 //!   solid instead, as drafting does for thin parts.
@@ -137,6 +137,11 @@ impl CoplanarFace {
 /// `group`: each body whose cut faces read exactly, in the shown set's order. A body is hatched
 /// whole or not at all.
 pub fn hatches(set: &ShownSet, cut: &Cut, frame: &ViewFrame, group: LineGroup) -> Hatching {
+    let thin_lines = !cfg!(target_arch = "wasm32") && std::env::var("SOLIDCRAFT_THIN_SECTION_HATCH").as_deref() == Ok("1");
+    hatches_with_mode(set, cut, frame, group, thin_lines)
+}
+
+fn hatches_with_mode(set: &ShownSet, cut: &Cut, frame: &ViewFrame, group: LineGroup, thin_lines: bool) -> Hatching {
     let Ok(planes) = cut.line.planes(&cut.parent) else {
         return Hatching::default();
     };
@@ -200,13 +205,10 @@ pub fn hatches(set: &ShownSet, cut: &Cut, frame: &ViewFrame, group: LineGroup) -
             (shown, regions, angle, spacing_mm, tolerance_mm)
         })
         .collect();
-    // Opt in on native drawing sessions. The standard thin-part convention and
-    // the common phase of an offset section remain untouched otherwise.
-    let thin_lines = !cfg!(target_arch = "wasm32") && !offset && std::env::var("SOLIDCRAFT_THIN_SECTION_HATCH").as_deref() == Ok("1");
-    let hatched = solidcraft_kernel::map_on_threads(&jobs, crate::mesh_lines::WORKERS, |(_, regions, angle, spacing_mm, _)| {
-        if thin_lines && regions.iter().any(|region| thin(region, *spacing_mm)) {
-            let lines = thin_face_lines(regions, *angle, *spacing_mm).ok_or_else(|| "no reliable thin-section hatch could be drawn".to_string());
-            return (false, lines);
+    let hatched = solidcraft_kernel::map_on_threads(&jobs, crate::mesh_lines::WORKERS, |(_, regions, angle, spacing_mm, tolerance_mm)| {
+        // Offset legs must keep their common pattern phase.
+        if thin_lines && !offset && regions.iter().any(|region| thin(region, *spacing_mm)) {
+            return (false, thin_face_lines(regions, *angle, *spacing_mm, *tolerance_mm));
         }
         let filled = regions.iter().all(|r| thin(r, *spacing_mm));
         let strokes = if filled { Ok(Vec::new()) } else { lines_across(regions, *angle, *spacing_mm, offset) };
@@ -215,7 +217,9 @@ pub fn hatches(set: &ShownSet, cut: &Cut, frame: &ViewFrame, group: LineGroup) -
     for ((shown, mut regions, angle, spacing_mm, tolerance_mm), result) in jobs.into_iter().zip(hatched) {
         match result {
             Some((filled, Ok(strokes))) => {
-                if filled {
+                // Keep the projected source loops closed for callers inspecting the original
+                // cut faces, even when the paper renderer receives only clipped strokes.
+                if filled || (thin_lines && !offset) {
                     for region in &mut regions {
                         for ring in std::iter::once(&mut region.outer).chain(&mut region.holes) {
                             close_fill_loop(ring, tolerance_mm);
@@ -231,25 +235,25 @@ pub fn hatches(set: &ShownSet, cut: &Cut, frame: &ViewFrame, group: LineGroup) -
     out
 }
 
+/// Apply the same gap limit to solid paint and clipped strokes, including each hole.
+fn projection_closes(ring: &Loop2, tolerance_mm: f64) -> bool {
+    ring.is_closed(if tolerance_mm.is_finite() { tolerance_mm.max(EPS) } else { EPS })
+}
+
 /// Independently projected edges can miss at a shared vertex. Join those ends within the
 /// body's projection tolerance on paper, leaving any loop with a larger gap for the paper
 /// validator to reject.
 fn close_fill_loop(ring: &mut Loop2, tolerance_mm: f64) {
-    if !tolerance_mm.is_finite() || ring.is_closed(EPS) {
+    if ring.is_closed(EPS) || !projection_closes(ring, tolerance_mm) {
         return;
     }
     let mut closed = Vec::with_capacity(ring.segs.len());
     for (seg, next) in ring.segs.iter().zip(ring.segs.iter().cycle().skip(1)) {
         closed.push(*seg);
         let (a, b) = (seg.end(), next.start());
-        let gap = a.dist(b);
-        if gap <= EPS {
-            continue;
+        if a.dist(b) > EPS {
+            closed.push(Seg2::Line { a, b });
         }
-        if !gap.is_finite() || gap > tolerance_mm {
-            return;
-        }
-        closed.push(Seg2::Line { a, b });
     }
     ring.segs = closed;
 }
@@ -259,44 +263,88 @@ fn close_fill_loop(ring: &mut Loop2, tolerance_mm: f64) {
 fn lines_across(regions: &[Region2], angle: f64, spacing_mm: f64, offset: bool) -> std::result::Result<Vec<Seg2>, String> {
     let polygons: Vec<_> = regions.iter().map(polygonal).collect();
     let origin = if offset { offset_hatch_origin(&polygons, angle, spacing_mm) } else { Vec2::ZERO };
-    polygon_lines(&polygons, angle, spacing_mm, origin)
+    clipped_lines(&polygons, angle, spacing_mm, origin)
+}
+
+/// A full turn or one ordered partition of it. The kernel's arc partition check
+/// takes counter-clockwise endpoints. Keep the exact stored centre and radius
+/// and rule out reversals and extra turns before discarding the sweep fields.
+fn full_circle(ring: &Loop2) -> Option<(Vec2, f64)> {
+    use std::f64::consts::TAU;
+
+    let &Seg2::Arc { center, radius, start, sweep } = ring.segs.first()? else { return None };
+    if !center.is_finite() || !radius.is_finite() || radius <= 0.0 || !start.is_finite() {
+        return None;
+    }
+    if ring.segs.len() == 1 {
+        return (sweep.abs() == TAU).then_some((center, radius));
+    }
+    // Match closed_arc_circle's input cap before allocating its endpoint list.
+    if ring.segs.len() > 512 || !ring.is_closed(EPS) {
+        return None;
+    }
+    let mut arcs = Vec::new();
+    for seg in &ring.segs {
+        let &Seg2::Arc { center: c, radius: r, sweep: turn, .. } = seg else { return None };
+        if c != center || r != radius || !turn.is_finite() || turn == 0.0 || turn.abs() >= TAU || turn.is_sign_positive() != sweep.is_sign_positive()
+        {
+            return None;
+        }
+        arcs.push(if turn > 0.0 { (center, seg.start(), seg.end()) } else { (center, seg.end(), seg.start()) });
+    }
+    cad_geom::sketch::closed_arc_circle(&arcs)?;
+    Some((center, radius))
+}
+
+/// Flattening two almost coincident circles independently can make the polygons cross.
+/// A full turn has the same boundary at any seam. Give the clipper its canonical encoding
+/// for discs and concentric rings, retaining the original radii and centre exactly.
+fn circular_boundary(region: &Region2) -> Option<Region2> {
+    let (center, radius) = full_circle(&region.outer)?;
+    let holes = match region.holes.as_slice() {
+        [] => Vec::new(),
+        [hole] => {
+            let (inner, r) = full_circle(hole)?;
+            if inner != center {
+                return None;
+            }
+            vec![Loop2::circle(inner, r).reversed()]
+        }
+        _ => return None,
+    };
+    Some(Region2 { outer: Loop2::circle(center, radius), holes })
 }
 
 /// A small island can fit entirely in a gap of the global pattern. Centre
 /// the pattern on that island only when no stroke crosses it. Clipping is
 /// still done by the regular hatcher, including interior holes.
-fn thin_face_lines(regions: &[Region2], angle: f64, spacing_mm: f64) -> Option<Vec<Seg2>> {
+fn thin_face_lines(regions: &[Region2], angle: f64, spacing_mm: f64, tolerance_mm: f64) -> std::result::Result<Vec<Seg2>, String> {
     let mut all = Vec::new();
     for region in regions {
-        if region.loops().any(|ring| !ring.is_closed(EPS)) {
-            return None;
+        if !region.loops().all(|ring| projection_closes(ring, tolerance_mm)) {
+            return Err("a thin-section outline exceeds the projection tolerance".into());
         }
-        let polygon = polygonal(region);
-        let mut lines = polygon_lines(std::slice::from_ref(&polygon), angle, spacing_mm, Vec2::ZERO).ok()?;
+        // Loop2::polyline joins each edge directly to the next start. Once the gaps are
+        // certified, this closes the polygon without adding tiny overlapping return edges.
+        let boundary = circular_boundary(region).unwrap_or_else(|| polygonal(region));
+        let mut lines = clipped_lines(std::slice::from_ref(&boundary), angle, spacing_mm, Vec2::ZERO)?;
         if lines.is_empty() {
-            let mut vertices = polygon.outer.segs.iter().map(|seg| seg.start());
-            let first = vertices.next()?;
-            let (mut lo, mut hi) = (first, first);
-            for p in vertices {
-                lo = Vec2::new(lo.x.min(p.x), lo.y.min(p.y));
-                hi = Vec2::new(hi.x.max(p.x), hi.y.max(p.y));
-            }
-            lines = polygon_lines(std::slice::from_ref(&polygon), angle, spacing_mm, (lo + hi) * 0.5).ok()?;
+            lines = clipped_lines(std::slice::from_ref(&boundary), angle, spacing_mm, boundary.bounds().center())?;
         }
         if lines.is_empty() {
-            return None;
+            return Err("no reliable thin-section hatch could be drawn".into());
         }
         all.extend(lines);
     }
-    (!all.is_empty()).then_some(all)
+    Ok(all)
 }
 
-fn polygon_lines(polygons: &[Region2], angle: f64, spacing_mm: f64, origin: Vec2) -> std::result::Result<Vec<Seg2>, String> {
+fn clipped_lines(boundaries: &[Region2], angle: f64, spacing_mm: f64, origin: Vec2) -> std::result::Result<Vec<Seg2>, String> {
     let family = LineFamily { angle, origin, delta_x: 0.0, delta_y: spacing_mm, dashes: Vec::new() };
     let pattern = Pattern { name: "SECTION".into(), description: "A section's plain hatch lines".into(), families: vec![family] };
     let mut out = Vec::new();
-    for polygon in polygons {
-        let marks = pattern.marks(polygon).map_err(|e| e.to_string())?;
+    for boundary in boundaries {
+        let marks = pattern.marks(boundary).map_err(|e| e.to_string())?;
         out.extend(marks.into_iter().filter_map(|mark| match mark {
             Mark::Line { a, b } => Some(Seg2::Line { a, b }),
             Mark::Dot { .. } => None,
@@ -731,10 +779,77 @@ mod tests {
         let strip = region(0.0, 0.0, 0.8, 18.0);
         let island = region(7.0, 1.0, 0.35, 0.35);
         assert!(thin(&strip, 2.5) && thin(&island, 2.5));
-        let lines = thin_face_lines(&[strip, island], std::f64::consts::FRAC_PI_4, 2.5).unwrap();
+        let lines = thin_face_lines(&[strip, island], std::f64::consts::FRAC_PI_4, 2.5, EPS).unwrap();
         assert!(lines.iter().filter(|s| s.start().x < 1.0).count() >= 4);
         assert!(lines.iter().any(|s| s.start().x > 6.9 && s.end().x > 6.9));
         assert!(lines.iter().all(|s| s.start().dist(s.end()) > EPS));
+    }
+
+    #[test]
+    fn thin_section_hatches_close_only_tolerated_outer_and_hole_gaps() {
+        let face = |outer_gap, hole_gap| {
+            let ring = |x: f64, y: f64, gap: f64| {
+                let mut ring = Loop2::polygon(&[Vec2::new(-x, -y), Vec2::new(x, -y), Vec2::new(x, y), Vec2::new(-x, y)]);
+                ring.segs[3] = Seg2::Line { a: Vec2::new(-x, y), b: Vec2::new(-x, -y + gap) };
+                ring
+            };
+            Region2 { outer: ring(5.0, 0.5, outer_gap), holes: vec![ring(2.0, 0.25, hole_gap).reversed()] }
+        };
+        let lines = thin_face_lines(&[face(4.8e-5, 4.8e-5)], 0.0, 2.5, 5e-5).unwrap();
+        // The only member at this spacing is y = 0. It crosses material on [-5,-2] and [2,5].
+        assert_eq!(lines.len(), 2);
+        assert!(lines.iter().any(|s| (s.start().x + 5.0).abs() < EPS && (s.end().x + 2.0).abs() < EPS));
+        assert!(lines.iter().any(|s| (s.start().x - 2.0).abs() < EPS && (s.end().x - 5.0).abs() < EPS));
+        for open in [face(5.1e-5, 0.0), face(0.0, 5.1e-5)] {
+            let why = thin_face_lines(&[open], 0.0, 2.5, 5e-5).unwrap_err();
+            assert!(why.contains("projection tolerance"));
+        }
+    }
+
+    #[test]
+    fn thin_section_hatches_keep_the_exact_annular_gap() {
+        // At 0.05 mm flattening, the 11-gon for R=1.03 has apothem 1.03 cos(pi/11)
+        // below the hole's R=1.00. Its left edge crosses the 10-gon's left vertex.
+        for seam in [0.0, 0.3] {
+            let annulus =
+                Region2 { outer: Loop2::circle_from(Vec2::ZERO, 1.03, seam), holes: vec![Loop2::circle_from(Vec2::ZERO, 1.0, seam).reversed()] };
+            assert!(thin(&annulus, 2.5));
+            let lines = thin_face_lines(&[annulus], 0.0, 2.5, EPS).unwrap();
+            assert_eq!(lines.len(), 2);
+            assert!(lines.iter().any(|s| (s.start().x + 1.03).abs() < EPS && (s.end().x + 1.0).abs() < EPS));
+            assert!(lines.iter().any(|s| (s.start().x - 1.0).abs() < EPS && (s.end().x - 1.03).abs() < EPS));
+        }
+    }
+
+    #[test]
+    fn thin_section_hatches_recognise_only_a_single_continuous_turn() {
+        use std::f64::consts::{FRAC_PI_2, PI, TAU};
+
+        let arc = |radius, start, sweep| Seg2::Arc { center: Vec2::ZERO, radius, start, sweep };
+        let half = |radius| Loop2 { segs: vec![arc(radius, 0.0, PI), arc(radius, PI, PI)] };
+        let quarters = Loop2 { segs: (0..4).map(|i| arc(1.03, 0.3 + f64::from(i) * FRAC_PI_2, FRAC_PI_2)).collect() };
+        for outer in [half(1.03), quarters] {
+            let annulus = Region2 { outer, holes: vec![half(1.0).reversed()] };
+            let lines = thin_face_lines(&[annulus], 0.0, 2.5, EPS).unwrap();
+            assert_eq!(lines.len(), 2);
+            assert!(lines.iter().any(|s| (s.start().x + 1.03).abs() < EPS && (s.end().x + 1.0).abs() < EPS));
+            assert!(lines.iter().any(|s| (s.start().x - 1.0).abs() < EPS && (s.end().x - 1.03).abs() < EPS));
+        }
+
+        let first = arc(1.0, 0.0, PI);
+        for other in [
+            first,
+            arc(1.0, PI, -PI),
+            arc(1.0, PI, PI + TAU),
+            arc(1.0, PI, PI - 1e-6),
+            arc(1.0 + 1e-12, PI, PI),
+            Seg2::Arc { center: Vec2::new(1e-12, 0.0), radius: 1.0, start: PI, sweep: PI },
+            Seg2::Line { a: first.end(), b: first.start() },
+        ] {
+            assert!(full_circle(&Loop2 { segs: vec![first, other] }).is_none(), "{other:?}");
+        }
+        let twice = Loop2 { segs: half(1.0).segs.repeat(2) };
+        assert!(full_circle(&twice).is_none());
     }
 
     #[test]
@@ -838,7 +953,7 @@ mod tests {
         let mut cut_map = BTreeMap::new();
         for i in 0..10 {
             let x0 = (i * 30) as f64;
-            // Make two thin strips (solid-filled) and eight full blocks (line-hatched).
+            // The three 0.8 mm strips are filled by default. The other seven are always hatched.
             let width = if i % 4 == 0 { 0.8 } else { 20.0 };
             let raw = box_solid(Vec3::new(x0, 0.0, 0.0), Vec3::new(x0 + width, 20.0, 20.0)).unwrap();
             let (kept, _) = half_space(&raw, &plane, true).unwrap();
@@ -855,7 +970,7 @@ mod tests {
         let set = ShownSet { state, bodies: shown_bodies, uncut: None, closed: None, cut: cut_map, section_edges: BTreeMap::new() };
         let frame = ViewFrame::new(plane, "1:1".parse().unwrap(), Vec2::new(150.0, 10.0), Vec2::new(200.0, 150.0)).unwrap();
 
-        let parallel = hatches(&set, &cut, &frame, LineGroup::DEFAULT);
+        let parallel = hatches_with_mode(&set, &cut, &frame, LineGroup::DEFAULT, false);
 
         // Serial reference matching the exact single-threaded algorithm.
         let (basis, map) = (frame.basis(), frame.paper_map());
@@ -892,5 +1007,16 @@ mod tests {
         assert!(parallel.bodies.len() >= 8, "refused={:?}", parallel.refused);
         assert!(parallel.bodies.iter().any(|b| b.filled));
         assert!(parallel.bodies.iter().any(|b| !b.filled && !b.strokes.is_empty()));
+
+        // Every long strip crosses the unshifted family. Its serial reference can use
+        // ordinary clipping directly, independent of the thin-face phase selection.
+        for body in serial.bodies.iter_mut().filter(|b| b.filled) {
+            body.filled = false;
+            body.strokes = lines_across(&body.regions, body.angle, body.spacing_mm, false).unwrap();
+            assert!(!body.strokes.is_empty());
+        }
+        let opted_in = hatches_with_mode(&set, &cut, &frame, LineGroup::DEFAULT, true);
+        assert_eq!(opted_in, serial);
+        assert!(opted_in.bodies.iter().all(|b| !b.filled && !b.strokes.is_empty()));
     }
 }
