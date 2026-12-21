@@ -589,7 +589,10 @@ already touching at `from`, such as parts joined face to face or a door resting 
 listed in `touching_at_start` and stop the sweep only once they pass into each other, deeper than
 they start. Of those, a part that only turns about its own axis of revolution, such as a shaft in
 its bearing, stands as it started: it is not measured, and the pair is listed in
-`turning_in_place`. The sweep runs on a copy (closed loops follow, contact sets don't stop it) and
+`turning_in_place`. A pair of bodies declared intended, for the session (`inspect.interference`'s
+`exclude_pairs` with a reason) or saved in the design (`assembly.intended_contact.add`), such as a
+bolt threaded into a horn of another part, never stops it: only those two bodies are left out, and
+the pair is listed in `intended` with its reason. The sweep runs on a copy (closed loops follow, contact sets don't stop it) and
 leaves the design as it was unless `apply` is true.
 
 **Find Limits.** In **Edit Joint**, the **Limits** section's **Find Limits** button fills in each
@@ -609,7 +612,8 @@ its `min` and `max` (`null` where a distance meets nothing), what stopped each s
 `max_by`: the two parts and where they touch, or `"loop"`, `"limit"` (the limit of
 another of its values, or of another joint through a motion link), `"turn"` or `"range"`), the `range` searched, and the parts `touching_at_start`
 and `overlapping_at_start` (with `depth_mm`). The joint's own limits are left out of the search,
-closed loops follow, and each side is bisected to `refine` as `joint.sweep` does.
+closed loops follow, each side is bisected to `refine` as `joint.sweep` does, and pairs declared
+intended are left out and listed in `intended`, as there.
 
 **Insert Design** (`component.insert_design {path, translate?}`, on the **ASSEMBLE** panel and
 in the **File** menu) adds a component linked to another saved design, so each part can live in

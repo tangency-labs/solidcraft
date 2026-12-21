@@ -5250,6 +5250,7 @@ mod tests {
                 ErrorKind::NotFound,
                 SM_ERR,
             ),
+            (RemovalStop::SplitRailNotJoined, ErrorKind::Failed, SM_ERR),
             (
                 RemovalStop::TangentIntersectionNotFound,
                 ErrorKind::NotFound,
