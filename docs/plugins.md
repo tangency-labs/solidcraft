@@ -2320,7 +2320,9 @@ contains `clock`, approved `command_groups`, `folders` (only `name`, `read`, and
 `write`), and supported requested `capabilities`, including optional capabilities.
 It never returns folder paths or another plugin's approvals. Outside a plugin run,
 `grants` is null. Each run reads the current approvals, including folders approved
-since installation.
+since installation. The result says what the user approved, not what this run may
+do: a read entry or workspace hook still sees `write: true` for a folder approved
+for writing, although that run cannot write.
 
 Wasm plugins declaring `host@0.1` may import `craft:host/grants@0.1.0` and call
 `get` for the same JSON object. Hosts without that interface refuse the import;
