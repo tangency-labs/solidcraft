@@ -110,7 +110,7 @@ fn row<'de, D: Deserializer<'de>>(d: D) -> Result<RowRef, D::Error> {
     RowRef::read(&Value::deserialize(d)?).ok_or_else(|| D::Error::custom(whole("`row` is required")))
 }
 
-/// Add columns to the configuration table: parameters, feature and joint suppressions, and bodies' and
+/// Add columns to the configuration table: parameters, feature, occurrence and joint suppressions, and bodies' and
 /// components' materials and looks, each filled in every row with the design's current value. A
 /// column the table has is left as it is. With no rows yet, a "Default" row takes the current
 /// values and becomes the active row. One undo step.
@@ -129,6 +129,10 @@ pub struct ConfigConfigureParams {
     #[serde(default, deserialize_with = "joint_keys", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "joint_keys_schema")]
     pub joints: Option<Vec<JointKey>>,
+    /// Occurrences whose suppression to configure, by placement id. At most 500.
+    #[serde(default, deserialize_with = "occurrence_ids", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Vec<u64>", length(max = 500))]
+    pub occurrences: Option<Vec<u64>>,
     /// Bodies whose material to configure, by name.
     #[serde(default)]
     pub materials: Option<NameList>,
@@ -152,7 +156,7 @@ pub struct ConfigConfigureParams {
 }
 
 /// Add a column to the configuration table, or delete one: give exactly one of `param`,
-/// `feature`, `joint`, `material`, `appearance`, `component_appearance`, `face_appearance` and `folder`.
+/// `feature`, `joint`, `occurrence`, `material`, `appearance`, `component_appearance`, `face_appearance` and `folder`.
 /// An added column is filled in every row with the design's current value; the rows are checked
 /// against the table's rules afterwards. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -170,6 +174,10 @@ pub struct ConfigColumnParams {
     #[serde(default, deserialize_with = "some_joint_key", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "JointKey")]
     pub joint: Option<JointKey>,
+    /// An occurrence's placement id, to suppress just that copy in a row.
+    #[serde(default, deserialize_with = "some_occurrence_id", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "u64")]
+    pub occurrence: Option<u64>,
     /// A body, by name: its material in each row.
     #[serde(default, deserialize_with = "target_name", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
@@ -474,6 +482,15 @@ fn joint_keys<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<JointKey>>, 
         .map(Some)
 }
 
+fn some_occurrence_id<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    Value::deserialize(d)?.as_u64().map(Some).ok_or_else(|| D::Error::custom(whole("`occurrence` must be a placement id")))
+}
+
+fn occurrence_ids<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<u64>>, D::Error> {
+    let list = bounded_targets(Value::deserialize(d)?).map_err(D::Error::custom)?;
+    list.iter().map(|v| v.as_u64().ok_or_else(|| D::Error::custom(whole("`occurrence` must be a placement id")))).collect::<Result<_, _>>().map(Some)
+}
+
 fn joint_keys_schema(generator: &mut SchemaGenerator) -> Schema {
     let key = generator.subschema_for::<JointKey>();
     json_schema!({"type": "array", "items": key, "maxItems": MAX_COLUMNS})
@@ -604,7 +621,7 @@ fn target_name<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Err
 /// `config.column` takes exactly one target, as the handler counts them. (A target given as
 /// `null` counts, and its reader refuses it.)
 fn exactly_one_target(schema: &mut Schema) {
-    let one: Vec<Value> = ["param", "feature", "joint", "material", "appearance", "component_appearance", "face_appearance", "folder"]
+    let one: Vec<Value> = ["param", "feature", "joint", "occurrence", "material", "appearance", "component_appearance", "face_appearance", "folder"]
         .iter()
         .map(|key| serde_json::json!({"required": [key]}))
         .collect();
@@ -688,7 +705,7 @@ fn row_values<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Map<String, Valu
 
 fn row_values_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({
-        "description": "Cells to set, by column key as `config.table` lists it (`param:W`, `suppress:Block`, `suppress_joint:Angle1`, `material:Body1`…), or by a parameter's, suppressed feature's, or suppressed joint's name. A cell is an expression for a parameter, true or false (suppressed) for a feature or joint, a material's name for a material column, and a look's name or a look object for a look column; at most 4096 bytes. Each key must be a column the table has.",
+        "description": "Cells to set, by column key as `config.table` lists it (`param:W`, `suppress:Block`, `suppress_joint:Angle1`, `suppress_occurrence:42`, `material:Body1`…), or by a parameter's, suppressed feature's, or suppressed joint's name. A cell is an expression for a parameter, true or false (suppressed) for a feature, occurrence or joint, a material's name for a material column, and a look's name or a look object for a look column; at most 4096 bytes. Each key must be a column the table has.",
         "type": "object",
         "additionalProperties": {"type": ["string", "boolean", "number", "object"]}
     })
@@ -789,7 +806,7 @@ fn rule_index<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> 
 /// returns it after the switch.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ConfigTable {
-    /// Each column's key: `param:<name>`, `suppress:<feature>`, `suppress_joint:<joint>`, or a
+    /// Each column's key: `param:<name>`, `suppress:<feature>`, `suppress_joint:<joint>`, `suppress_occurrence:<id>`, or a
     /// material or appearance column's.
     pub columns: Vec<String>,
     /// Each column: its key, a label to show, and what it drives.
