@@ -323,7 +323,7 @@ pub fn snapshot(set: Set) -> Option<Snapshot> {
             edge_max_add: checked(40.0, TABLE_3_3, EN_1993),
             stagger_gauge: checked(1.2, NOTE_5, EN_1993),
             stagger_pair: checked(2.4, NOTE_5, EN_1993),
-            punch: checked(1.4, "EN 1090-2 6.6.3", EN_1090),
+            punch: checked(1.0, "EN 1090-2 6.6.3", EN_1090),
             setscrew_engagement: Some(checked(1.11, "EN 1993-1-8:2024 5.9.3 Table 5.10", "EN 1993-1-8:2024")),
             company: None,
         }),
@@ -525,12 +525,13 @@ mod tests {
         assert_eq!(s.edge_max(20.0, true), Some(120.0));
     }
 
-    /// Punching only when t ≤ 1.4 d₀ (EN 1090-2 6.6.3).
+    /// Punching only when t ≤ d₀: the nominal thickness no greater than the nominal hole
+    /// diameter (EN 1090-2 6.6.3).
     #[test]
-    fn punching_needs_t_at_most_1_4_d0() {
+    fn punching_needs_t_at_most_d0() {
         let s = eurocode();
-        assert!(s.punch_allowed(30.0, 22.0));
-        assert!(!s.punch_allowed(31.0, 22.0));
+        assert!(s.punch_allowed(22.0, 22.0));
+        assert!(!s.punch_allowed(23.0, 22.0));
     }
 
     /// Minimum is the limits; Typical is 1.25 × them up to a whole 5 mm; Custom has none.

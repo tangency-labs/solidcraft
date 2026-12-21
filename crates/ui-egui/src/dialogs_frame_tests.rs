@@ -4327,6 +4327,41 @@ fn editing_a_plate_of_too_many_joints_refuses_rather_than_drop_them() {
     assert_eq!(k.note.as_deref(), Some(e.as_str()));
 }
 
+/// An edit keeps the values saved in rows it hides: a plate without hole lines keeps its 18 mm
+/// hole and 25 mm edge distance, and a fitted plate its typed reach `2 * 75 mm`, through an
+/// unrelated edit of the thickness, so turning hole lines back on, or the fit off, finds them.
+#[test]
+fn an_edit_keeps_the_values_of_hidden_rows_as_saved() {
+    let (mut app, m) = joint_plate_k();
+    let face = chord_top(&app, &m[0]);
+    let mut d = joint_plate_dialog(&mut app, face);
+    let k = joint_plate(&mut d);
+    k.lines = 0;
+    let c = apply_commands(&app, &d).unwrap();
+    run_all(&mut app, c);
+    let edit = |app: &SolveApp, change: &dyn Fn(&mut serde_json::Value)| {
+        let f = app.session.doc.features.last().unwrap().clone();
+        let mut kind = serde_json::to_value(&f.kind).unwrap();
+        change(&mut kind);
+        let kind: FeatureKind = serde_json::from_value(kind).unwrap();
+        let (k, inputs, extra) = crate::dialogs_joint_plate::for_feature(app, f.id, &kind, f.component, &solidcraft_engine::doc::IDENTITY).unwrap();
+        let Kind::JointPlate(mut k) = k else { panic!("{k:?}") };
+        k.thickness = "12 mm".into();
+        crate::dialogs_joint_plate::commands(app, &k, &inputs, &extra).unwrap().remove(0).1
+    };
+    let sent = edit(&app, &|kind| {
+        kind["hole_diameter"] = json!("18 mm");
+        kind["edge_distance"] = json!("25 mm");
+    });
+    assert_eq!((&sent["lines"], &sent["hole_diameter"], &sent["edge_distance"]), (&json!("none"), &json!("18 mm"), &json!("25 mm")), "{sent}");
+    let sent = edit(&app, &|kind| {
+        kind["lines"] = json!("one");
+        kind["fit_holes"] = json!(3);
+        kind["reach"] = json!("2 * 75 mm");
+    });
+    assert_eq!((&sent["fit_holes"], &sent["reach"]), (&json!(3), &json!("2 * 75 mm")), "{sent}");
+}
+
 /// A member face selected before Joint Plate starts is its Face pick, which lists the joints.
 #[test]
 fn a_preselected_member_face_is_the_joint_plates_face() {

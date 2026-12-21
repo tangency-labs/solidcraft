@@ -954,6 +954,16 @@ fn rule_checks(kind: &FeatureKind, laid: &[Laid], settings: &recipe::Settings, f
                     format!("Punched holes not reamed don't suit fatigue loading, slip-resistant joints or lap joints with {grade} bolts ({exc})");
                 notes.push(Check::rule(Level::Info, text, &s.punch));
             }
+            if matches!(rules.exc, Exc::Exc3 | Exc::Exc4) {
+                let exc = if rules.exc == Exc::Exc3 { "EXC3" } else { "EXC4" };
+                out.push(Check {
+                    level: Level::Info,
+                    text: format!("{exc}: what EN 1090-2 6.6.3 asks of punched holes in this class (reaming) isn't confirmed here; check it by hand"),
+                    clause: Some("EN 1090-2 6.6.3".into()),
+                    edition: None,
+                    confidence: Some(Confidence::Unconfirmed),
+                });
+            }
         }
     }
     // The tapped wall holds the setscrew's thread: Appendix A confirms Table 5.10 for 8.8 in S355
