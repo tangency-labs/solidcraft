@@ -218,6 +218,8 @@ fn open_in_form(s: &mut Session, p: &Value) -> Result<Value> {
         symmetry: None,
         hierarchy: None,
         frozen: Default::default(),
+        // Finish makes an Edit Face, not a Form: there is no Solid or Surface to choose.
+        result: None,
     };
     let mut form = crate::forms_prototype::Form::from_definition(definition, 2, None).map_err(|e| bad(cmd, e.to_string()))?;
     form.authoring_component = s.active_component;

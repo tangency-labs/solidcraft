@@ -2724,6 +2724,10 @@ pub struct ProtoTopologyManager<O> {
     /// vertex tolerance that `same_contact` combining may introduce (`Test #82`).
     min_brep_tol: f64,
     max_brep_tol: f64,
+    /// Not upstream (#33616): how many crossings classified onto a vertex of each B-rep were
+    /// left without a proto vertex because the two vertices lie farther apart than their
+    /// intersection tolerance (`find_or_create_proto_vertex_crossing`).
+    pub(crate) apart_vertex_crossings: usize,
     /// `m_dCaptureDistance`.
     capture_distance: f64,
     /// `m_sPVs`.
@@ -2989,6 +2993,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             tol,
             min_brep_tol: min2(b1.tolerance(), b2.tolerance()),
             max_brep_tol: max2(b1.tolerance(), b2.tolerance()),
+            apart_vertex_crossings: 0,
             capture_distance,
             pvs: Vec::new(),
             pes: Vec::new(),

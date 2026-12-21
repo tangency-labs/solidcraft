@@ -197,6 +197,7 @@ mod kit_gallery_tests;
 #[cfg(test)]
 mod kit_host_tests;
 mod length_input;
+mod library_picks;
 mod library_places;
 #[cfg(test)]
 mod library_places_tests;
@@ -3077,6 +3078,11 @@ impl SolveApp {
                 library_places::adopt(self);
                 Ok(v)
             }
+            // And the user's library picks: a star, and a copy of a library entry.
+            Ok(v) if library_picks::takes(id) => {
+                library_picks::command(self, id, &v);
+                Ok(v)
+            }
             // The view navigator is the app's too.
             Ok(v) if id == "view.navigator" => view_gizmo::command(self, &v),
             // The History timeline bar is a panel of the layout: closing it from its host menu
@@ -4336,7 +4342,10 @@ impl SolveApp {
             return;
         }
         if id == "form.prototype.create" {
-            if let Err(error) = self.run(id, json!({})) {
+            // One Form mode with two doors: the Model tab starts a solid Form, the Surface tab a
+            // surface Form. The Form's card switches it after.
+            let result = if self.ui.tab == "SURFACE" { "surface" } else { "solid" };
+            if let Err(error) = self.run(id, json!({"result": result})) {
                 self.set_status(error, true);
             }
             return;
@@ -6252,6 +6261,7 @@ impl SolveApp {
         }
         prefs::apply(self, ctx);
         library_places::sync(self, ctx);
+        library_picks::sync(self);
         control_switch::tick(self, ctx.input(|i| i.time), Some(ctx));
         self.apply_look(ctx);
         self.publish_tab_accent(ctx);

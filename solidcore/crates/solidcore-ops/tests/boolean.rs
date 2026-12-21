@@ -15939,6 +15939,51 @@ fn a_union_whose_face_loops_would_touch_is_refused_not_returned_invalid() {
     }
 }
 
+/// Two equal balls of radius 5, the second moved 3e-5 along y (#33616): their union is
+/// 2V − lens, their common part the lens π(4r + d)(2r − d)²/12, and each less the other the
+/// crescent V − lens, about 2.4e-3. The circle they meet in runs within the tolerance of both
+/// balls' poles, which lie 3e-5 apart, farther than the 2e-5 that would make them one vertex,
+/// so no piece of the circle was imprinted and every operation gave one ball back unchanged
+/// (the crescent came back as the whole ball). Each answer is now the closed form or a refusal,
+/// never an operand given back as the result.
+#[test]
+fn balls_a_hair_apart_never_give_an_operand_back() {
+    all_fixes();
+    let (r, d) = (5.0, 3e-5);
+    let ball = 4.0 / 3.0 * PI * r * r * r;
+    let lens = PI * (4.0 * r + d) * (2.0 * r - d) * (2.0 * r - d) / 12.0;
+    for first_a in [true, false] {
+        for (op, want) in [
+            (BooleanOp::Union, 2.0 * ball - lens),
+            (BooleanOp::Intersect, lens),
+            (BooleanOp::Subtract, ball - lens),
+        ] {
+            let a = make_sphere([0.0, 0.0, 5.0], r).unwrap();
+            let b = make_sphere([0.0, d, 5.0], r).unwrap();
+            let (x, y) = if first_a { (a, b) } else { (b, a) };
+            match boolean(x, y, op) {
+                // the one refusal this case may give: the intersection, found but not imprinted
+                Err(e) => assert!(
+                    matches!(
+                        e,
+                        Error::Refused { reason, .. }
+                            if reason == solidcore::error::boolean::BooleanFailure::INTERSECTION_NOT_IMPRINTED
+                    ),
+                    "{op:?} (A first {first_a}): {e:?}"
+                ),
+                Ok(None) => panic!("{op:?} (A first {first_a}): empty, the answer is {want}"),
+                Ok(Some(body)) => {
+                    let v = body.volume(1e-10).unwrap();
+                    assert!(
+                        (v - want).abs() <= 1e-9 * ball,
+                        "{op:?} (A first {first_a}): {v} against {want}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// The cube (-5,-5,-10)-(5,5,0) less the half-space below the plane z = s·y (a block turned
 /// atan(s) about the x axis): the wedge under the half of the top where y < 0, of volume
 /// 10 · 5 · 5s / 2 = 125 s, 5s thick at its end. The top lies within the tolerance of the
