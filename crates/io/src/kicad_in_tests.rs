@@ -2534,6 +2534,107 @@ fn inner_copper_sits_inside_the_board_at_its_own_depth() {
     assert!(ys(body("Copper In2.Cu")).iter().any(|y| *y < -8.0), "the In2 pour is on In2");
 }
 
+/// Each copper layer is as thick as the board's stackup says (KiCad 10's demo boards have 18 µm
+/// outer and 15.2 µm inner foils); a layer the stackup gives no usable thickness keeps 35 µm.
+#[test]
+fn modelled_copper_takes_each_layers_thickness_from_the_stackup() {
+    let stackup = r#"(setup (stackup
+      (layer "F.Cu" (type "copper") (thickness 0.018))
+      (layer "dielectric 1" (type "prepreg") (thickness 0.1))
+      (layer "In1.Cu" (type "copper") (thickness 0.0152))
+      (layer "dielectric 2" (type "core") (thickness 0.78))
+      (layer "In2.Cu" (type "copper") (thickness 0.0152))
+      (layer "dielectric 3" (type "prepreg") (thickness 0.1))
+      (layer "B.Cu" (type "copper") (thickness 0.07))))"#;
+    let source = FOUR_LAYERS.replacen("(gr_rect", &format!("{stackup}\n  (gr_rect"), 1);
+    let (meshes, warnings) = modelled_copper(&source);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let range = |name: &str| z_range(meshes.iter().find(|mesh| mesh.name == name).unwrap_or_else(|| panic!("no {name}")));
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-4;
+    let front = range("Copper F.Cu");
+    assert!(near(front.0, 1.6) && near(front.1, 1.618), "{front:?}");
+    let back = range("Copper B.Cu");
+    assert!(near(back.0, -0.07) && near(back.1, 0.0), "{back:?}");
+    for name in ["Copper In1.Cu", "Copper In2.Cu"] {
+        let inner = range(name);
+        assert!(near(inner.1 - inner.0, 0.0152), "{name}: {inner:?}");
+    }
+
+    // A thickness that is missing, unreadable or past any real foil is not read.
+    let odd =
+        stackup.replace("(thickness 0.018)", "(thickness 5)").replace("(thickness 0.07)", "").replacen("(thickness 0.0152)", "(thickness nan)", 1);
+    let board = parse_kicad_board(FOUR_LAYERS.replacen("(gr_rect", &format!("{odd}\n  (gr_rect"), 1).as_bytes(), "b.kicad_pcb").unwrap();
+    assert_eq!(board.copper_thicknesses, [("In2.Cu".to_string(), 0.0152)]);
+    let (meshes, _) = modelled_copper(&FOUR_LAYERS.replacen("(gr_rect", &format!("{odd}\n  (gr_rect"), 1));
+    let front = z_range(meshes.iter().find(|mesh| mesh.name == "Copper F.Cu").unwrap());
+    assert!(near(front.1 - front.0, COPPER_THICKNESS), "{front:?}");
+    // Two 15.2 µm inner foils do not fit in a 0.02 mm board: they are left out, as on a board
+    // thinner than one foil, rather than drawn inside each other.
+    let options = KicadOptions { copper: KicadCopper::Mesh, components: false, silkscreen: false, thickness: Some(0.02), ..Default::default() };
+    let mut load = |_: &str| Err("not used".to_string());
+    let imported = read_kicad(source.as_bytes(), "thin.kicad_pcb", &options, &mut load).unwrap();
+    let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = imported.feature.kind else { panic!("expected a mesh import") };
+    assert!(!meshes.iter().any(|mesh| mesh.name.contains("In1") || mesh.name.contains("In2")));
+    assert!(imported.feature.warnings.iter().any(|w| w.contains("thinner")), "{:?}", imported.feature.warnings);
+
+    // Foils that fit together but would sit in each other where they are placed are left out too:
+    // with no dielectric thicknesses the layers are spaced evenly, and in a 0.12 mm board a 0.09 mm
+    // In1 reaches down into a 0.01 mm In2.
+    let uneven = r#"(setup (stackup
+      (layer "In1.Cu" (type "copper") (thickness 0.09))
+      (layer "dielectric 1" (type "core"))
+      (layer "In2.Cu" (type "copper") (thickness 0.01))))"#;
+    let source = FOUR_LAYERS.replacen("(gr_rect", &format!("{uneven}\n  (gr_rect"), 1);
+    let options = KicadOptions { thickness: Some(0.12), ..options };
+    let imported = read_kicad(source.as_bytes(), "uneven.kicad_pcb", &options, &mut load).unwrap();
+    let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = imported.feature.kind else { panic!("expected a mesh import") };
+    assert!(!meshes.iter().any(|mesh| mesh.name.contains("In1") || mesh.name.contains("In2")));
+
+    // One layer written two ways (`In01.Cu`, `In1.Cu`) is one layer: its first usable row counts.
+    let twice = stackup.replacen(
+        r#"(layer "In1.Cu" (type "copper") (thickness 0.0152))"#,
+        r#"(layer "In01.Cu" (type "copper") (thickness 0.02)) (layer "In1.Cu" (type "copper") (thickness 0.0152))"#,
+        1,
+    );
+    let board = parse_kicad_board(FOUR_LAYERS.replacen("(gr_rect", &format!("{twice}\n  (gr_rect"), 1).as_bytes(), "b.kicad_pcb").unwrap();
+    assert_eq!(
+        board.copper_thicknesses.iter().filter(|(name, _)| name.contains("In0") || name == "In1.Cu").count(),
+        1,
+        "{:?}",
+        board.copper_thicknesses
+    );
+    assert!(board.copper_thicknesses.contains(&("In01.Cu".to_string(), 0.02)), "{:?}", board.copper_thicknesses);
+}
+
+/// A pad in a mask opening shows the board's surface finish (`copper_finish`): gold for the gold
+/// finishes, a silver grey for solder levelling, tin, silver and nickel, bare copper under OSP.
+/// KiCad's default `None`, no finish at all and a finish it does not know keep gold.
+#[test]
+fn bare_pads_take_the_colour_of_the_board_finish() {
+    let pads = |finish: &str| {
+        let source = format!(
+            r#"(kicad_pcb (general (thickness 1.6))
+      (setup (stackup (layer "F.Cu" (type "copper") (thickness 0.035)) {finish}))
+      (gr_rect (start 0 0) (end 20 10) (layer "Edge.Cuts"))
+      (footprint "test:SMD" (layer "F.Cu") (at 15 5)
+        (property "Reference" "R1")
+        (pad "1" smd rect (at 0 0) (size 2 1) (layers "F.Cu" "F.Paste" "F.Mask"))))"#
+        );
+        let (meshes, _) = modelled_copper(&source);
+        meshes.iter().find(|m| m.name == "Copper F.Cu pads").and_then(|m| m.color)
+    };
+    for finish in ["ENIG", "ENEPIG", "Hard gold", "Immersion gold", "None", "Some new finish"] {
+        assert_eq!(pads(&format!(r#"(copper_finish "{finish}")"#)), Some(PAD_COLOR), "{finish}");
+    }
+    assert_eq!(pads(""), Some(PAD_COLOR), "no finish");
+    for finish in ["HAL SnPb", "HAL lead-free", "Immersion tin", "Immersion silver", "Immersion nickel"] {
+        assert_eq!(pads(&format!(r#"(copper_finish "{finish}")"#)), Some(TIN_COLOR), "{finish}");
+    }
+    for finish in ["OSP", "HT_OSP"] {
+        assert_eq!(pads(&format!(r#"(copper_finish "{finish}")"#)), Some(COPPER_COLOR), "{finish}");
+    }
+}
+
 #[test]
 fn an_overlay_leaves_the_inner_copper_out_and_says_so() {
     let mut load = |_: &str| Err("not used".to_string());

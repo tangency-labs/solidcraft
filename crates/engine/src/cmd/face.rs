@@ -135,6 +135,10 @@ pub(crate) fn transform_face_owner<'a>(
     };
     if let Some(name) = body {
         let b = st.body(name).ok_or_else(|| bad(cmd, super::no_body(name, st.bodies.iter().map(|b| b.name.as_str()))))?;
+        // A mesh body has no faces: name it and the way out, not the picked point (#33734).
+        if b.body.is_mesh() {
+            return Err(bad(cmd, format!("`{name}` is a mesh body, which has no faces; use Convert Mesh to make it a solid first")));
+        }
         return holds(b)?.then_some(b).ok_or_else(|| bad(cmd, format!("the picked point is not on a face of `{name}`")));
     }
     let mut owner: Option<&solidcraft_doc::ModelBody> = None;
@@ -146,7 +150,10 @@ pub(crate) fn transform_face_owner<'a>(
             owner = Some(b);
         }
     }
-    owner.ok_or_else(|| bad(cmd, "the picked point is not on a body face"))
+    owner.ok_or_else(|| {
+        let why = solidcraft_doc::construct::mesh_pick_refusal(st, point);
+        bad(cmd, why.as_deref().unwrap_or("the picked point is not on a body face"))
+    })
 }
 
 /// The body a command that works on one body's faces applies to: `body` when given, or else the
