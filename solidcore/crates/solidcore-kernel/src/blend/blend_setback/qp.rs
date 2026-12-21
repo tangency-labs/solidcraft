@@ -162,6 +162,9 @@ fn dual_run(
     };
     let max_steps = 50 * (m + n) + 1000;
     for _ in 0..max_steps {
+        if super::attempt_stopped() {
+            return Err(super::attempt_stop_error());
+        }
         *steps = steps.saturating_add(1);
         let mut p = m;
         let mut worst = -tol;
