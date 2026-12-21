@@ -3906,6 +3906,29 @@ pub(super) fn follow_rebuilt_faces(s: &mut Session, old: &[(u64, &'static str)],
     }
 }
 
+/// If `name` is `default` or a `copy_name` of it (`default (2)`, `default (2)(2)`), returns the
+/// trailing copy suffix (empty for an exact match); otherwise `None`.
+fn default_name_copy_suffix<'a>(name: &'a str, default: &str) -> Option<&'a str> {
+    let rest = name.strip_prefix(default)?;
+    if rest.is_empty() {
+        return Some("");
+    }
+    let mut tail = if default.ends_with(')') { rest } else { rest.strip_prefix(' ')? };
+    if tail.is_empty() {
+        return None;
+    }
+    while !tail.is_empty() {
+        let inner = tail.strip_prefix('(')?;
+        let end = inner.find(')')?;
+        let digits = &inner[..end];
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        tail = &inner[end + 1..];
+    }
+    Some(rest)
+}
+
 fn resize(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "parts.resize";
     let key = match p.get("component") {
@@ -3936,7 +3959,9 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
         None => part_name(&part.family, size, sh),
     };
     let old_default = shape(&part.family, &part.size, part.length).ok().map(|old| named(&part.size, &old));
-    let follows = old_name.is_some() && old_name == old_default;
+    let copy_suffix =
+        old_name.as_deref().zip(old_default.as_deref()).and_then(|(name, default)| default_name_copy_suffix(name, default)).map(str::to_string);
+    let follows = copy_suffix.is_some();
     // The placed bodies as they are named now, to keep links to them (sketches, combine tools) through the rename.
     let before = follows.then(|| {
         let st = s.model.state();
@@ -3984,8 +4009,8 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
         .parts
         .insert(comp, solidcraft_doc::StandardPart { family: part.family.clone(), size: size.clone(), length: shape_len(&sh), thread: mode.saved() });
     let mut name = old_name.clone().unwrap_or_else(|| default_name.clone());
-    if let (true, Some(old)) = (follows, old_name.as_deref()) {
-        name = default_name.clone();
+    if let (Some(suffix), Some(old)) = (copy_suffix.as_deref(), old_name.as_deref()) {
+        name = format!("{default_name}{suffix}");
         let d = s.doc_mut();
         if let Some(c) = d.components.iter_mut().find(|c| c.id == comp) {
             c.name = name.clone();
@@ -6264,6 +6289,46 @@ mod tests {
         assert_ne!(a_occ[0], format!("{b_name}:1"));
         assert!(a_occ[0].starts_with(&format!("{b_name}:")));
         assert_eq!(names_of(&s, b).1, b_occ);
+    }
+
+    /// #36033: a `Paste New` copy of a default-named standard part (`Hex Bolt M8x25 8.8 (2)`) still
+    /// follows Change Part Size while keeping its copy suffix, whereas a custom suffix stays.
+    #[test]
+    fn resize_renames_a_pasted_copy_and_keeps_its_copy_suffix() {
+        let mut s = Session::default();
+        let orig =
+            run(&mut s, "parts.insert", json!({"family": "hex_bolt", "size": "M8", "length": 25, "grade": "8.8"}))["component"].as_u64().unwrap();
+        let copy = run(&mut s, "component.paste_new", json!({"component": orig, "translate": [40, 0, 0]}))["component"].as_u64().unwrap();
+        assert_eq!(names_of(&s, copy), ("Hex Bolt M8x25 8.8 (2)".to_string(), vec!["Hex Bolt M8x25 8.8 (2):1".to_string()]));
+        let r = run(&mut s, "parts.resize", json!({"component": copy, "size": "M6", "length": 35}));
+        assert_eq!(r["name"], "Hex Bolt M6x35 8.8 (2)", "{r}");
+        assert_eq!(names_of(&s, copy), ("Hex Bolt M6x35 8.8 (2)".to_string(), vec!["Hex Bolt M6x35 8.8 (2):1".to_string()]));
+
+        // A copy of a copy (`(2)(2)`) also updates its size while keeping its suffix.
+        let copy2 = run(&mut s, "component.paste_new", json!({"component": copy, "translate": [40, 0, 0]}))["component"].as_u64().unwrap();
+        assert_eq!(names_of(&s, copy2).0, "Hex Bolt M6x35 8.8 (2)(2)");
+        let r2 = run(&mut s, "parts.resize", json!({"component": copy2, "size": "M10", "length": 40}));
+        assert_eq!(r2["name"], "Hex Bolt M10x40 8.8 (2)(2)", "{r2}");
+        assert_eq!(names_of(&s, copy2), ("Hex Bolt M10x40 8.8 (2)(2)".to_string(), vec!["Hex Bolt M10x40 8.8 (2)(2):1".to_string()]));
+
+        // A non-numeric suffix is a user-chosen name and survives resize.
+        run(&mut s, "component.rename", json!({"component": copy, "name": "Hex Bolt M6x35 8.8 (custom)"}));
+        let r3 = run(&mut s, "parts.resize", json!({"component": copy, "size": "M8", "length": 30}));
+        assert_eq!(r3["name"], "Hex Bolt M6x35 8.8 (custom)", "{r3}");
+    }
+
+    #[test]
+    fn default_name_copy_suffix_matches_exact_and_numbered_copies_only() {
+        use super::default_name_copy_suffix;
+        assert_eq!(default_name_copy_suffix("Hex Bolt M8x25 8.8", "Hex Bolt M8x25 8.8"), Some(""));
+        assert_eq!(default_name_copy_suffix("Hex Bolt M8x25 8.8 (2)", "Hex Bolt M8x25 8.8"), Some(" (2)"));
+        assert_eq!(default_name_copy_suffix("Hex Bolt M8x25 8.8 (2)(2)", "Hex Bolt M8x25 8.8"), Some(" (2)(2)"));
+        assert_eq!(default_name_copy_suffix("Hex Bolt M8x25 (12)", "Hex Bolt M8x25"), Some(" (12)"));
+        assert_eq!(default_name_copy_suffix("Hex Bolt M8x25 (custom)", "Hex Bolt M8x25"), None);
+        assert_eq!(default_name_copy_suffix("Hex Bolt M8x25 (2) left", "Hex Bolt M8x25"), None);
+        assert_eq!(default_name_copy_suffix("Hex Bolt M8x25 ()", "Hex Bolt M8x25"), None);
+        assert_eq!(default_name_copy_suffix("Hex Bolt M8x25(2)", "Hex Bolt M8x25"), None);
+        assert_eq!(default_name_copy_suffix("Custom Bolt (2)", "Hex Bolt M8x25"), None);
     }
 
     /// A 40 x 30 plate from z0, `t` thick, as its own body, with a Ø6.4 hole through it at (20, 15).
